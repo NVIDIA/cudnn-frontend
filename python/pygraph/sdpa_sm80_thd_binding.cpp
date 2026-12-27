@@ -232,10 +232,24 @@ class SdpaSm80GraphThdBinder : private FixedSdpaOperands {
             invalid(slot.name + " base address must be " + std::to_string(slot.alignment) + "-byte aligned");
         const auto span = elements(f, slot);
         if (slot.capacity) return true;
-        if (span >= 0 && (slot.exact ? span != slot.required : span < slot.required))
-            invalid(slot.name + (slot.exact
-                                     ? " must be a contiguous " + std::to_string(slot.required) + "-element buffer"
-                                     : " storage is smaller than its declared span"));
+        if (slot.exact) {
+            if (f.observed_contiguous == 0 || (f.observed_numel >= 0 && f.observed_numel != slot.required) ||
+                (span >= 0 && span != slot.required)) {
+                std::string detail;
+                if (f.observed_contiguous == 0) {
+                    detail = "non-contiguous view";
+                    if (f.observed_numel >= 0) detail += ", got " + std::to_string(f.observed_numel) + " elements";
+                } else if (f.observed_numel >= 0 && f.observed_numel != slot.required) {
+                    detail = "got " + std::to_string(f.observed_numel) + " elements";
+                } else {
+                    detail = "got " + std::to_string(span) + "-element span";
+                }
+                invalid(slot.name + " must be a contiguous " + std::to_string(slot.required) + "-element buffer (" +
+                        detail + ")");
+            }
+        } else if (span >= 0 && span < slot.required) {
+            invalid(slot.name + " storage is smaller than its declared span");
+        }
         // An operand nothing is read from (empty Stats) may be a null address.
         if (slot.required) {
             if (!f.pointer) invalid(slot.name + " has a null address");

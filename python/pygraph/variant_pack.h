@@ -24,6 +24,8 @@ struct NativeOperandView {
     bool filled            = false;
     std::span<const int64_t> shape;
     std::span<const int64_t> stride;  // empty means compact, as in DLPack
+    int64_t observed_numel     = -1;  // producer's logical element count (-1: unknown)
+    int8_t observed_contiguous = -1;  // -1: unknown, 0: non-contiguous, 1: row-major contiguous
 };
 
 std::vector<NativeOperandView>
