@@ -1722,7 +1722,7 @@ def test_sm80_paged_decode_split_model_covers_its_fitted_domain(monkeypatch):
 @pytest.mark.host_only(100)
 def test_sm89_fp8_kv_paged_decode_takes_its_own_split_constants():
     """On cc 8.9, E4M3 paged K/V under half Q in the SM80 paged decode domain splits with _SM89_FP8_KV_PAGED_DECODE_SPLIT; half K/V
-    there, E5M2 K/V, E4M3 K/V on cc 8.0, and a query block past the domain keep theirs."""
+    there, E5M2 K/V, D64, E4M3 K/V on cc 8.0, and a query block past the domain keep theirs."""
     from dataclasses import replace
 
     import cudnn
@@ -1751,6 +1751,7 @@ def test_sm89_fp8_kv_paged_decode_takes_its_own_split_constants():
     for f in (
         replace(facts, kv_dtype=cudnn.data_type.BFLOAT16),
         replace(facts, kv_dtype=cudnn.data_type.FP8_E5M2),
+        replace(facts, d_qk=64, d_v=64),
         replace(facts, device_cc=(8, 0), device_sm_count=108),
     ):
         assert H._split_model_overrides(caps, f, 128) == H._SM80_PAGED_DECODE_SPLIT, f
