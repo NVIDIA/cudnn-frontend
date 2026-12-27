@@ -1816,6 +1816,21 @@ def test_sm90_bounded_thd_lists_the_multi_q_owner_and_leads_loose_declarations_b
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("h_q, h_kv", [(32, 8), (32, 32), (64, 8)])
+@pytest.mark.parametrize("s_q", [1, 128])
+def test_sm100_bounded_thd_decode_and_short_q_lead_at_any_declared_batch(h_q, h_kv, s_q):
+    """FlashInfer's THD override form on B200 (no total-Q bound, declared S_kv 65536) declared at a decode or short-Q extent runs
+    a FROST plan first whatever the declared batch, ahead of the backend's engine 10."""
+    graph = dict(h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=65536, thd=True, padded=True, shape_overrides=True, backend_lead_engine=10)
+
+    def frost_first(b, **over):
+        plans = heuristics.propose("A", _facts(b=b, **{**graph, **over}), _OFFERED)
+        return bool(plans) and not is_backend_block(plans[0])
+
+    assert all(frost_first(b) for b in (1, 8, 32, 128, 4096))
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("b", [1, 64, 4096])
 @pytest.mark.parametrize("engine", [8, 9])
 @pytest.mark.parametrize("causal", [False, True])
