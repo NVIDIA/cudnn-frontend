@@ -25,7 +25,6 @@ from .dsa_bwd_sm90 import (
     _FlashAttentionDSABackwardPreprocessSm90,
 )
 from ._sm90_relay import (
-    SM90_CONFLICT_RANK_TICKET_PHASES,
     SM90_DEFAULT_DETERMINISTIC_RELAY_CLUSTER_SIZE,
     normalize_sm90_relay_cluster_size,
     sm90_deterministic_relay_layout,
@@ -72,7 +71,6 @@ class _Sm90MainCompileKey(NamedTuple):
     q_wave_ctas: int
     padded_head_dim: int
     direct_dkv: bool
-    first_writer_stores: bool
 
 
 def _round_up(value: int, multiple: int) -> int:
@@ -372,7 +370,6 @@ def flash_attn_bwd_sm90(
     PdS_stage = 1
     SdP_swapAB = False
     dKV_swapAB = False
-    dQ_swapAB = False
     seqlen_k = total_S_kv
 
     dtype = torch2cute_dtype_map[q.dtype]
@@ -452,13 +449,10 @@ def flash_attn_bwd_sm90(
     have_topk_length = tlen4 is not None
     # else: mTopkLength is read only under const_expr(have_topk_length); None at compile and launch (Rule 8).
 
-    # Native 32-head Hopper tile (SdP_swapAB + dQ_swapAB) halves wasted compute on H<=32
-    # and on the partial <=32-head tail of H96 (and other H%64 in 1..32).
     use_tile_m32_single = num_head <= 32 and cli_target is None
-    split_tail_32 = (
-        num_head > 64 and 0 < (num_head % 64) <= 32 and (num_head % 4) == 0 and cli_target is None and (not deterministic or (conflict_rank and num_head <= 96))
-    )
-    relay_head_tiles = 1 if (conflict_rank and split_tail_32) else num_head_tiles
+    # In records mode both head tiles of a query must update its plane before the next
+    # writer. Splitting passes can round away later queries before the tail cancels the main tile.
+    split_tail_32 = not deterministic and num_head > 64 and 0 < (num_head % 64) <= 32 and num_head % 4 == 0 and cli_target is None
 
     if deterministic:
         compile_key_relay_masks = (
@@ -466,7 +460,7 @@ def flash_attn_bwd_sm90(
             relay_cluster_size,
             have_topk_length,
             max_topk,
-            relay_head_tiles,
+            num_head_tiles,
             head_dim_rounded,
             sort_rows,
         )
@@ -477,7 +471,7 @@ def flash_attn_bwd_sm90(
             relay_masks = _FlashAttentionDSABackwardRelayMasksSm90(
                 relay_cluster_size=relay_cluster_size,
                 q_wave_ctas=_DETERMINISTIC_Q_WAVE_CTAS,
-                num_head_tiles=relay_head_tiles,
+                num_head_tiles=num_head_tiles,
                 padded_head_dim=head_dim_rounded,
                 conflict_rank=conflict_rank,
                 sorted_topk=max_topk if sort_rows else 0,
@@ -488,11 +482,11 @@ def flash_attn_bwd_sm90(
                 topk_idxs_tensor,
                 topk_length_tensor,
                 to_cute_tensor(sorted_topk4) if sort_rows else None,
-                to_cute_tensor(rank_codes4) if conflict_rank else None,
                 cutlass.Int32(0),
                 cutlass.Int32(0),
                 cutlass.Int32(0),
                 current_stream,
+                to_cute_tensor(rank_codes4) if conflict_rank else None,
                 options="--enable-tvm-ffi",
             )
         flash_attn_bwd_sm90.compile_cache_relay_masks[compile_key_relay_masks](
@@ -500,11 +494,11 @@ def flash_attn_bwd_sm90(
             topk4,
             tlen4,
             sorted_topk4,
-            rank_codes4,
             num_relay_waves,
             total_S_kv,
             seqlen_k_rounded,
             current_stream,
+            rank_codes4,
         )
         if sort_rows:
             topk4 = sorted_topk4
@@ -518,7 +512,6 @@ def flash_attn_bwd_sm90(
         pass_qhpkv: int,
         pass_tile_m: int,
         pass_swap_ab: bool,
-        pass_first_writer_stores: bool,
     ):
         pass_kv_stage = 2 if (pass_tile_m == 32 and not conflict_rank) else KV_stage
         compile_key = _Sm90MainCompileKey(
@@ -547,7 +540,6 @@ def flash_attn_bwd_sm90(
             _DETERMINISTIC_Q_WAVE_CTAS if deterministic else 1,
             head_dim_rounded if deterministic else 0,
             direct_dkv,
-            pass_first_writer_stores,
         )
         if compile_key not in flash_attn_bwd_sm90.compile_cache:
             q_tensor = to_cute_tensor(q_slice)
@@ -585,7 +577,6 @@ def flash_attn_bwd_sm90(
                 emit_cli_target=cli_target is not None,
                 physical_relay_cluster_size=physical_relay_cluster_size,
                 direct_dkv=direct_dkv,
-                first_writer_stores=pass_first_writer_stores,
             )
             flash_attn_bwd_sm90.compile_cache[compile_key] = cute.compile(
                 fa_bwd_obj,
@@ -597,7 +588,6 @@ def flash_attn_bwd_sm90(
                 dq_tensor,
                 dkv_accum_tensor,
                 topk_idxs_tensor,
-                rank_codes_tensor,
                 topk_length_tensor,
                 cli_target_tensor,
                 cutlass.Int32(cli_target_head_count),
@@ -605,6 +595,7 @@ def flash_attn_bwd_sm90(
                 cutlass.Int32(0),
                 softmax_scale,
                 current_stream,
+                rank_codes_tensor,
                 options="--enable-tvm-ffi",
             )
         with torch.cuda.nvtx.range("flash_attn_bwd_sm90_kernel"):
@@ -617,7 +608,6 @@ def flash_attn_bwd_sm90(
                 dq_slice,
                 dkv_accum,
                 topk4,
-                rank_codes4,
                 tlen4,
                 cli_target.unsqueeze(0) if cli_target is not None else None,
                 cli_target_head_count,
@@ -625,11 +615,11 @@ def flash_attn_bwd_sm90(
                 seqlen_k_rounded if deterministic else 0,
                 softmax_scale,
                 current_stream,
+                rank_codes4,
             )
 
-    default_first_writer_stores = conflict_rank and cli_target is None
     if use_tile_m32_single:
-        _run_main_pass(q4, dout4, dq4, lse_log2, dpsum, qhead_per_kvhead, 32, True, default_first_writer_stores)
+        _run_main_pass(q4, dout4, dq4, lse_log2, dpsum, qhead_per_kvhead, 32, True)
     elif split_tail_32:
         full_64_heads = (num_head // 64) * 64
         tail_heads = num_head - full_64_heads
@@ -642,14 +632,7 @@ def flash_attn_bwd_sm90(
             full_64_heads,
             64,
             False,
-            default_first_writer_stores,
         )
-        if conflict_rank:
-            # Reset only the per-plane ticket counters and work claim counter so the
-            # tail pass replays the exact query chain order on top of the initialized planes.
-            tickets_offset = seqlen_k_rounded * head_dim_rounded + num_relay_waves * seqlen_k_rounded + (num_relay_waves + 1) * (seqlen_k_rounded // 4)
-            tickets = dkv_accum[0, :, tickets_offset : tickets_offset + SM90_CONFLICT_RANK_TICKET_PHASES * seqlen_k_rounded + 4]
-            fill_word_strided_async(tickets.data_ptr(), tickets.shape, tickets.stride(), tickets.element_size(), 0, int(current_stream))
         _run_main_pass(
             q4[:, :, full_64_heads:, :],
             dout4[:, :, full_64_heads:, :],
@@ -659,10 +642,9 @@ def flash_attn_bwd_sm90(
             tail_heads,
             32,
             True,
-            False,
         )
     else:
-        _run_main_pass(q4, dout4, dq4, lse_log2, dpsum, qhead_per_kvhead, m_block_size, SdP_swapAB, default_first_writer_stores)
+        _run_main_pass(q4, dout4, dq4, lse_log2, dpsum, qhead_per_kvhead, m_block_size, SdP_swapAB)
 
     if direct_dkv:
         return dq, dkv, d_sink

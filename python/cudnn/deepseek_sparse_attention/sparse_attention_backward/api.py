@@ -580,10 +580,10 @@ class SparseAttentionBackward(APIBase):
         SM90 deterministic layouts add one int32 per top-k slot for each
         query's rows in ascending order, and conflict-rank ``records`` adds a
         second int32 per top-k slot for precomputed rank codes. Ordinary SM90
-        and two-CTA plans with
-        direct FP32 deposits need only the LSE/OdO statistics workspace. The
-        returned size is authoritative for this plan. ``execute()`` accepts a larger
-        contiguous uint8 buffer on the plan device but never allocates one.
+        and two-CTA plans with direct FP32 deposits need only the LSE/OdO
+        statistics workspace. The returned size is authoritative for this plan.
+        ``execute()`` accepts a larger contiguous uint8 buffer on the plan
+        device but never allocates one.
         """
         self._ensure_support_checked()
         major, _ = device_capability(self.q_desc.device)

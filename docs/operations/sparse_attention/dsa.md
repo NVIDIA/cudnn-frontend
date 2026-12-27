@@ -396,6 +396,9 @@ in public column order in FP32 scratch; the final kernel rounds once to BF16.
 Short query batches split each query's top-k range across otherwise idle
 two-SM clusters. The plan fixes the split count at compile time.
 
+On SM90, non-deterministic H96 backward without `cli_target` runs an M64
+pass and an M32 tail pass on the same stream.
+
 On SM90, `deterministic=True` and the default
 `deterministic_dkv_mode='records'` use conflict-rank dKV storage for
 H16/H32/H64/H96/H128. A setup kernel builds an immutable 128-bit
@@ -407,13 +410,13 @@ per `(query, slot)` so the main kernel loads rank metadata without per-row
 random bitmap reads. The queries that select a KV row are ranked in query
 order. Rank `r` accumulates into dense FP32 plane `r % 4` after rank `r - 4`
 publishes the row's ticket on that plane, so each plane chains a quarter of the
-row's queries. Queries with `H <= 32` use a native M32 head tile, and
-`64 < H <= 96` (such as H96) runs an M64 pass followed by an M32 tail pass on
-the same stream after resetting only the ticket and claim counters; wider head
-counts chain their M64 head tiles on each plane. Each row keeps one ticket per
-column phase, so a later rank starts a phase as soon as the earlier rank
-publishes it. The plan uses `min(4, 1024 / top-k)` phases, at least one. Each
-launch covers every query and its head tiles, and each CTA claims the next
+row's queries. H16 and H32 use a native M32 head tile. H96 and H128 chain
+both M64 tiles of each query on its plane before the next writer on that
+plane updates the same columns. This lets the two contributions cancel
+before smaller updates from later queries arrive. Each row keeps one ticket
+per column phase, so a later rank starts a phase as soon as the earlier rank
+publishes it. The plan uses `min(4, max(1, 1024 // max(1, topk_max)))` phases.
+Each launch covers every query and its head tiles, and each CTA claims the next
 `(query, head tile)` item from a counter, so every writer it can wait for is
 already running or done; this needs no co-residency and no cooperative launch.
 Every CTA walks its rows in ascending order, so a writer reaches a shared row
@@ -453,7 +456,7 @@ same row, and the postprocess combines `128 / C` planes. Its allocation is
 rows, `total_S_q * topk_max * sizeof(int32)` bytes after the dKV allocation,
 and `'records'` adds `total_S_q * topk_max * sizeof(int32)` bytes for the
 precomputed per-slot conflict-rank codes.
-The caller-owned workspace is cleared and the masks are rebuilt on every
+The masks and rank codes used by the plan are rebuilt on every
 execution, so changing `topk_idxs` or `topk_length` between launches is safe.
 After one eager execution populates the SM90 concrete-tensor compile caches,
 the caller-owned output/workspace path is CUDA Graph capturable. Replay keeps
@@ -467,8 +470,8 @@ accumulates dKV either in private FP32 slots or in conflict-rank storage
 each update a fixed accumulation order, and fixed-order reductions produce
 `dKV` and `d_sink`. With either H128 two-CTA layout, duplicate indices within a
 query row are inside the deterministic contract, as with the generic M64
-conflict-rank layouts (below) and unlike its shard and relay layouts and the
-SM90 deterministic path. The plan option `deterministic_dkv_mode` (below)
+conflict-rank layouts (below). SM100 shard and relay layouts and SM90 with
+`cli_target` require unique indices. The plan option `deterministic_dkv_mode` (below)
 picks the layout of H128 two-CTA plans: under `'records'` (the default) the
 plan chooses between the two layouts from the shapes, `'shards'` keeps the
 private-plane layout for every shape, and `'chain'` is rejected. The

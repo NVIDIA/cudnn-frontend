@@ -7723,18 +7723,68 @@ def test_DSA_sparse_attention_backward_sm90_execute_allocates_nothing_and_never_
         plan.execute(*inputs, dq, torch.empty_like(dkv, dtype=torch.float32), topk_length=topk_length, workspace=workspace, d_sink=ds)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_DSA_sparse_attention_backward_sm90_positional_rank_buffers():
+    """Existing direct kernel callers can omit the optional rank-code buffer."""
+    _require_sm90_relay_dsl()
+    module = _import_or_skip("cudnn.deepseek_sparse_attention.sparse_attention_backward.dsa_bwd_sm90")
+    for kernel, argc in ((module.FlashAttentionDSABackwardSm90, 15), (module._FlashAttentionDSABackwardRelayMasksSm90, 8)):
+        stream = object()
+        signature = inspect.signature(kernel.__call__)
+        bound = signature.bind(None, *([None] * (argc - 1)), stream)
+        bound.apply_defaults()
+        assert bound.arguments["stream"] is stream
+        assert bound.arguments["mRankCodes"] is None
+
+
+@pytest.mark.L0
+def test_DSA_sparse_attention_backward_sm90_h96_records_cancellation():
+    """Large, opposite contributions from one query must cancel before the next writer."""
+    _require_sm90_deterministic_relay()
+    from cudnn import DSA
+
+    q = torch.zeros((256, 96, 512), device="cuda", dtype=torch.bfloat16)
+    kv = torch.zeros((64, 512), device=q.device, dtype=q.dtype)
+    sink = torch.zeros(96, device=q.device, dtype=torch.float32)
+    idx = torch.full((256, 64), -1, device=q.device, dtype=torch.int32)
+    idx[:, 0] = 0
+    # One valid zero logit and a zero sink give P = 1/2. V and O are zero, so dS = 0.
+    # The first writer of each plane contributes +65536 then -65536. Each later
+    # writer contributes 1/512, too small to change 65536 in FP32.
+    dout = torch.zeros_like(q)
+    dout[:4, :32, 0] = 4096
+    dout[:4, 64:, 0] = -4096
+    dout[4:, 0, 0] = 2**-8
+    result = DSA.sparse_attention_backward_wrapper(
+        q,
+        kv,
+        torch.zeros_like(q),
+        dout,
+        torch.zeros(q.shape[:2], device=q.device, dtype=torch.float32),
+        sink,
+        idx,
+        dkv=torch.empty_like(kv, dtype=torch.float32),
+        deterministic=True,
+        deterministic_dkv_mode="records",
+    )
+    expected = torch.zeros_like(kv, dtype=torch.float32)
+    expected[0, 0] = (q.size(0) - 4) / 512
+    torch.testing.assert_close(result["dkv"], expected, rtol=0, atol=0)
+
+
 @pytest.mark.L0
 @torch_fork_set_rng(seed=93)
 @pytest.mark.parametrize("num_heads", [32, 96], ids=["h32", "h96"])
 @pytest.mark.parametrize("dkv_mode", ["records", "shards"])
 def test_DSA_sparse_attention_backward_sm90_deterministic_empty_topk(num_heads, dkv_mode):
-    """Empty Top-K (max_topk == 0) deterministic SM90 runs stay allocation-free and zero outputs."""
+    """Empty Top-K (max_topk == 0) deterministic SM90 runs zero all caller outputs."""
+    _require_sm90_deterministic_relay()
     from cudnn.deepseek_sparse_attention.sparse_attention_backward._interface_sm90 import (
         flash_attn_bwd_sm90,
         flash_attn_bwd_sm90_workspace_size,
     )
 
-    _require_sm90_deterministic_relay()
     s_q, s_kv, head_dim = 64, 256, 576
     device = torch.device("cuda")
     q = torch.randn(s_q, num_heads, head_dim, device=device, dtype=torch.bfloat16) * 0.2
@@ -7784,13 +7834,13 @@ def test_DSA_sparse_attention_backward_sm90_deterministic_empty_topk(num_heads, 
 @torch_fork_set_rng(seed=94)
 @pytest.mark.parametrize("num_heads,head_dim", [(32, 576), (96, 576), (96, 512)], ids=["h32-d576", "h96-d576", "h96-d512"])
 def test_DSA_sparse_attention_backward_sm90_m32_and_h96_records_duplicates_and_cuda_graph(num_heads, head_dim):
-    """Native M32 and H96 M64+M32 conflict-rank paths handle duplicates, ragged lengths, and changed-input graph replay."""
+    """Native M32 and H96 multi-tile conflict-rank paths handle duplicates, ragged lengths, and changed-input graph replay."""
+    _require_sm90_deterministic_relay()
     from cudnn.deepseek_sparse_attention.sparse_attention_backward._interface_sm90 import (
         flash_attn_bwd_sm90,
         flash_attn_bwd_sm90_workspace_size,
     )
 
-    _require_sm90_deterministic_relay()
     s_q, s_kv, max_topk = 160, 512, 192
     head_dim_v = 512 if head_dim == 576 else head_dim
     device = torch.device("cuda")

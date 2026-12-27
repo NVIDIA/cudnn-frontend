@@ -644,6 +644,71 @@ class _FlashAttentionDSABackwardDSinkSm90:
     kernel.set_name_prefix("cudnn")
 
 
+@cute.jit
+def _query_rank_code(
+    tail,
+    rows: cute.Tensor,
+    slot: Int32,
+    kv_row: Int32,
+    wave_idx: Int32,
+    ordinal: Int32,
+    num_waves: Int32,
+    padded_seqlen_kv: Int32,
+    num_head_tiles: cutlass.Constexpr[int],
+    first_writer_stores: cutlass.Constexpr[bool],
+):
+    """Pack a valid slot's query rank and identify the first copy of a duplicate first writer."""
+    need_zero = Boolean(False)
+    rank = Int32(0)
+    if wave_idx > Int32(0):
+        rank = Int32(cute.arch.load(_rank_count_ptr(tail, wave_idx, kv_row, num_waves, padded_seqlen_kv), Uint32))
+    if ordinal > Int32(0):
+        bitmap_ptr = _rank_bitmap_ptr(tail, wave_idx, kv_row, padded_seqlen_kv)
+        if ordinal <= Int32(32):
+            b0 = cute.arch.load(bitmap_ptr, Uint32)
+            mask0 = Uint32(0xFFFFFFFF) >> Uint32(Int32(32) - ordinal)
+            rank += Int32(cute.arch.popc(b0 & mask0))
+        elif ordinal <= Int32(64):
+            b0, b1 = _load_u32x2(bitmap_ptr)
+            mask1 = Uint32(0xFFFFFFFF) >> Uint32(Int32(64) - ordinal)
+            rank += Int32(cute.arch.popc(b0) + cute.arch.popc(b1 & mask1))
+        else:
+            b0, b1, b2, b3 = _load_u32x4(bitmap_ptr)
+            rank += Int32(cute.arch.popc(b0) + cute.arch.popc(b1))
+            if ordinal >= Int32(96):
+                rank += Int32(cute.arch.popc(b2))
+                if ordinal > Int32(96):
+                    mask3 = Uint32(0xFFFFFFFF) >> Uint32(Int32(128) - ordinal)
+                    rank += Int32(cute.arch.popc(b3 & mask3))
+            else:
+                mask2 = Uint32(0xFFFFFFFF) >> Uint32(Int32(96) - ordinal)
+                rank += Int32(cute.arch.popc(b2 & mask2))
+    total = Int32(cute.arch.load(_rank_count_ptr(tail, num_waves, kv_row, num_waves, padded_seqlen_kv), Uint32))
+    plane = rank & (SM90_CONFLICT_RANK_PLANES - 1)
+    q_chain = rank >> _RANK_PLANE_BITS
+    continues = Boolean(False)
+    if slot > Int32(0):
+        continues = rows[slot - Int32(1)] == kv_row
+    store_bit = Int32(0)
+    if cutlass.const_expr(first_writer_stores):
+        if q_chain == Int32(0) and not continues:
+            repeated = Boolean(False)
+            if slot + Int32(1) < rows.shape[0]:
+                repeated = rows[slot + Int32(1)] == kv_row
+            if not repeated:
+                store_bit = Int32(1)
+            else:
+                need_zero = Boolean(True)
+    has_next_q = Int32(1) if (rank + SM90_CONFLICT_RANK_PLANES < total) else Int32(0)
+    if cutlass.const_expr(num_head_tiles == 1):
+        has_succ = has_next_q if not continues else Int32(0)
+        code = (q_chain << _RANK_CHAIN_SHIFT) | (store_bit << _RANK_STORE_BIT) | (plane << Int32(1)) | has_succ
+    else:
+        cont_bit = Int32(1) if continues else Int32(0)
+        code = (q_chain << Int32(5)) | (cont_bit << Int32(4)) | (store_bit << _RANK_STORE_BIT) | (plane << Int32(1)) | has_next_q
+    return code, need_zero, plane
+
+
 class _FlashAttentionDSABackwardRelayMasksSm90:
     """Build packed per-wave row ownership masks for the SM90 dKV relay and sort each query's rows."""
 
@@ -682,13 +747,16 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
         mTopkIdxs: cute.Tensor,
         mTopkLength: Optional[cute.Tensor],
         mSortedIdxs: Optional[cute.Tensor],
-        mRankCodes: Optional[cute.Tensor],
         num_waves: Int32,
         seqlen_kv: Int32,
         padded_seqlen_kv: Int32,
         stream: cuda.CUstream,
+        mRankCodes: Optional[cute.Tensor] = None,
     ):
-        """Launch mask-builder, wave prefix-count, and per-slot conflict-rank code precomputation."""
+        """Build relay masks and, for conflict ranks, count earlier writers and initialize duplicate rows.
+
+        Pass an int32 buffer matching mTopkIdxs as mRankCodes to cache per-slot codes for the main kernel.
+        """
         self.kernel(mdKVaccum, mTopkIdxs, mTopkLength, mSortedIdxs, num_waves, seqlen_kv, padded_seqlen_kv).launch(
             grid=[mTopkIdxs.shape[1], 1, mTopkIdxs.shape[0]],
             block=[self.num_threads, 1, 1],
@@ -815,7 +883,7 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
         mTopkIdxs: cute.Tensor,
         mTopkLength: Optional[cute.Tensor],
         mSortedIdxs: Optional[cute.Tensor],
-        mRankCodes: cute.Tensor,
+        mRankCodes: Optional[cute.Tensor],
         num_waves: Int32,
         seqlen_kv: Int32,
         padded_seqlen_kv: Int32,
@@ -851,59 +919,22 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
                 kv_row = src_idxs[batch_idx, query_idx, slot]
                 if kv_row >= Int32(0) and kv_row < seqlen_kv:
                     tail = _rank_tail_ptr(mdKVaccum[batch_idx, kv_row % _RANK_BITMAP_WORDS, None], padded_seqlen_kv, self.padded_head_dim)
-                    rank = Int32(0)
-                    if wave_idx > Int32(0):
-                        rank = Int32(cute.arch.load(_rank_count_ptr(tail, wave_idx, kv_row, num_waves, padded_seqlen_kv), Uint32))
-                    if ordinal > Int32(0):
-                        bitmap_ptr = _rank_bitmap_ptr(tail, wave_idx, kv_row, padded_seqlen_kv)
-                        if ordinal <= Int32(32):
-                            b0 = cute.arch.load(bitmap_ptr, Uint32)
-                            mask0 = Uint32(0xFFFFFFFF) >> Uint32(Int32(32) - ordinal)
-                            rank += Int32(cute.arch.popc(b0 & mask0))
-                        elif ordinal <= Int32(64):
-                            b0, b1 = _load_u32x2(bitmap_ptr)
-                            mask1 = Uint32(0xFFFFFFFF) >> Uint32(Int32(64) - ordinal)
-                            rank += Int32(cute.arch.popc(b0) + cute.arch.popc(b1 & mask1))
-                        else:
-                            b0, b1, b2, b3 = _load_u32x4(bitmap_ptr)
-                            rank += Int32(cute.arch.popc(b0) + cute.arch.popc(b1))
-                            if ordinal >= Int32(96):
-                                rank += Int32(cute.arch.popc(b2))
-                                if ordinal > Int32(96):
-                                    mask3 = Uint32(0xFFFFFFFF) >> Uint32(Int32(128) - ordinal)
-                                    rank += Int32(cute.arch.popc(b3 & mask3))
-                            else:
-                                mask2 = Uint32(0xFFFFFFFF) >> Uint32(Int32(96) - ordinal)
-                                rank += Int32(cute.arch.popc(b2 & mask2))
-                    total = Int32(cute.arch.load(_rank_count_ptr(tail, num_waves, kv_row, num_waves, padded_seqlen_kv), Uint32))
-                    plane = rank & (SM90_CONFLICT_RANK_PLANES - 1)
-                    q_chain = rank >> _RANK_PLANE_BITS
-                    continues = Boolean(False)
-                    if slot > Int32(0):
-                        continues = src_idxs[batch_idx, query_idx, slot - Int32(1)] == kv_row
-                    store_bit = Int32(0)
-                    if cutlass.const_expr(first_writer_stores):
-                        if q_chain == Int32(0) and not continues:
-                            repeated = Boolean(False)
-                            if slot + Int32(1) < max_slots:
-                                repeated = src_idxs[batch_idx, query_idx, slot + Int32(1)] == kv_row
-                            if not repeated:
-                                store_bit = Int32(1)
-                            else:
-                                # Only a plane's first writer (q_chain == 0) with duplicate copies needs
-                                # that specific plane pre-zeroed; later writers add on top of it.
-                                need_zero = Boolean(True)
-                                zero_row = kv_row
-                                zero_plane = plane
-                    has_next_q = Int32(1) if (rank + SM90_CONFLICT_RANK_PLANES < total) else Int32(0)
-                    if cutlass.const_expr(self.num_head_tiles == 1):
-                        has_succ = has_next_q if not continues else Int32(0)
-                        code = (q_chain << _RANK_CHAIN_SHIFT) | (store_bit << _RANK_STORE_BIT) | (plane << Int32(1)) | has_succ
-                    else:
-                        cont_bit = Int32(1) if continues else Int32(0)
-                        code = (q_chain << Int32(5)) | (cont_bit << Int32(4)) | (store_bit << _RANK_STORE_BIT) | (plane << Int32(1)) | has_next_q
-            if slot < max_slots:
-                mRankCodes[batch_idx, query_idx, slot] = code
+                    code, need_zero, zero_plane = _query_rank_code(
+                        tail,
+                        src_idxs[batch_idx, query_idx, None],
+                        slot,
+                        kv_row,
+                        wave_idx,
+                        ordinal,
+                        num_waves,
+                        padded_seqlen_kv,
+                        self.num_head_tiles,
+                        first_writer_stores,
+                    )
+                    zero_row = kv_row
+            if cutlass.const_expr(mRankCodes is not None):
+                if slot < max_slots:
+                    mRankCodes[batch_idx, query_idx, slot] = code
             if cutlass.const_expr(first_writer_stores):
                 pending = Uint32(cute.arch.vote_ballot_sync(need_zero))
                 while pending != Uint32(0):
@@ -950,7 +981,6 @@ class FlashAttentionDSABackwardSm90:
         emit_cli_target: bool = False,
         physical_relay_cluster_size: Optional[int] = None,
         direct_dkv: bool = False,
-        first_writer_stores: Optional[bool] = None,
     ):
         """Specialize the Hopper backward kernel and optional deterministic relay."""
         self.dtype = dtype
@@ -983,7 +1013,7 @@ class FlashAttentionDSABackwardSm90:
         self.emit_cli_target = emit_cli_target
         self.direct_dkv = direct_dkv
         # CLI targets keep slot order, so a repeated row cannot be found from its neighbors.
-        self.first_writer_stores = (conflict_rank and not emit_cli_target) if first_writer_stores is None else first_writer_stores
+        self.first_writer_stores = conflict_rank and not emit_cli_target
         self.deterministic = deterministic
         self.conflict_rank = conflict_rank
         self.num_dkv_shards = num_dkv_shards
@@ -1013,9 +1043,8 @@ class FlashAttentionDSABackwardSm90:
 
         self.hdim_chunk = min(64, self.tile_hdim)  # hdim chunking for dKV GEMM3/5
         self.N_hdim_chunks = self.tile_hdim // self.hdim_chunk
-        # A writer holds a row's plane from its first add until it publishes. A query that walks fewer than 16
-        # blocks staggers its successors too little to hide a whole-block hold, so short walks publish per column
-        # phase; every extra phase costs one handoff per block.
+        # Short top-k walks leave little work between successive writers of a row.
+        # Publishing columns in phases lets the next writer start sooner at the cost of extra handoffs.
         self.conflict_ticket_phases = min(SM90_CONFLICT_RANK_TICKET_PHASES, max(1, 1024 // max(max_topk, 1))) if conflict_rank else 1
         self.hdim_chunk_dq = min(128, self.tile_hdim)  # hdim chunking for dQ GEMM4 (each WG does 2 quarter GEMMs)
         self.N_dQ_chunks = self.tile_hdim // self.hdim_chunk_dq
@@ -1247,7 +1276,6 @@ class FlashAttentionDSABackwardSm90:
         mdQ: cute.Tensor,
         mdKV: cute.Tensor,
         mTopkIdxs: cute.Tensor,  # (batch, seqlen_q, topk_max) int32
-        mRankCodes: Optional[cute.Tensor],  # (batch, seqlen_q, topk_max) int32 or None
         mTopkLength: cute.Tensor,  # (batch, seqlen_q) int32, per-q valid KV count
         mCliTarget: Optional[cute.Tensor],
         cli_target_head_count: Int32,
@@ -1255,8 +1283,14 @@ class FlashAttentionDSABackwardSm90:
         padded_seqlen_kv: Int32,
         softmax_scale: Float32,
         stream: cuda.CUstream,
+        mRankCodes: Optional[cute.Tensor] = None,
     ):
-        """Prepare TMA descriptors and launch the SM90 DSA backward kernel."""
+        """Prepare TMA descriptors and launch the SM90 DSA backward kernel.
+
+        For conflict-rank execution, mRankCodes may supply one packed int32 per
+        mTopkIdxs slot from the matching relay setup. Without it, derive the
+        codes from the same bitmap and prefix counts during the gather.
+        """
         self._check_type(*(t.element_type for t in (mQ, mKV, mdO, mLSE, mdPsum, mdQ, mdKV)))
 
         # Assume all strides are divisible by 128 bits except the last stride.
@@ -1285,11 +1319,8 @@ class FlashAttentionDSABackwardSm90:
         accum_transpose = [2, 1, 0]  # (b, n_kv, s*h) -> (s*h, n_kv, b)
         mdKV = select(mdKV, accum_transpose)
 
-        # Keep query position separate from the query-head tile. A Hopper MMA
-        # still consumes 64 rows, but qhpkv=32 is represented as a 32-row
-        # tensor extent so TMA zero-fills the remaining rows. This makes every
-        # CTA consume exactly one query's top-k row instead of letting a packed
-        # 64-row tile straddle two queries.
+        # Keep query position separate so TMA zero-fills the unused heads in a partial
+        # M32 or M64 tile instead of reading heads from the next query with a different top-k row.
         qhpkv = self.qhead_per_kvhead
         num_head_kv = mKV.shape[2]
         mQ, mdO, mdQ = [
@@ -1640,6 +1671,7 @@ class FlashAttentionDSABackwardSm90:
                 relay_rank_offset,
                 TileSchedulerCls,
                 sRank,
+                (mdKV, num_waves, padded_seqlen_kv) if const_expr(self.conflict_rank and mRankCodes is None) else None,
             )
         else:
             cute.arch.setmaxregister_increase(self.num_mma_regs)
@@ -1903,6 +1935,7 @@ class FlashAttentionDSABackwardSm90:
         relay_rank_offset: Int32,
         TileSchedulerCls: Callable,
         sRank: cute.Tensor,
+        inline_rank_metadata,
     ):
         """WG0 mainloop: dQ[0:256] = 128+128 (RS for M64, SS for M32)."""
         wg_tidx = tidx % self.num_threads_per_warp_group  # 0..127
@@ -2069,13 +2102,16 @@ class FlashAttentionDSABackwardSm90:
 
             mKV_cur = mKV[None, None, head_idx_kv, batch_idx]
             mTopkIdxs_cur = mTopkIdxs[batch_idx, seq_idx, None]
-            mRankCodes_row_ptr = mRankCodes[batch_idx, seq_idx, None].iterator if const_expr(self.conflict_rank) else None
+            mRankCodes_row_ptr = mRankCodes[batch_idx, seq_idx, None].iterator if const_expr(mRankCodes is not None) else None
             gather_kv_fn = partial(
                 self._gather_kv_block,
                 wg_tidx=wg_tidx,
                 mKV_cur=mKV_cur,
                 mTopkIdxs_cur=mTopkIdxs_cur,
                 mRankCodes_row_ptr=mRankCodes_row_ptr,
+                inline_rank_metadata=inline_rank_metadata,
+                query_idx=seq_idx,
+                batch_idx=batch_idx,
                 head_idx=head_idx,
                 sKV=sKV,
                 sValid=sValid,
@@ -2394,6 +2430,9 @@ class FlashAttentionDSABackwardSm90:
         mKV_cur: cute.Tensor,  # (s_kv, headdim) gmem
         mTopkIdxs_cur: cute.Tensor,  # (topk,) gmem
         mRankCodes_row_ptr: Optional[cute.Pointer],  # (topk,) precomputed conflict-rank codes or None
+        inline_rank_metadata,
+        query_idx: Int32,
+        batch_idx: Int32,
         head_idx: Int32,
         sKV: cute.Tensor,  # (tile_n, headdim) swizzled smem
         sValid: cute.Tensor,  # four packed row-validity words
@@ -2445,7 +2484,27 @@ class FlashAttentionDSABackwardSm90:
                 row_is_active = wg_tidx < num_valid_rows or all_rows_active
                 code = Int32(0)
                 if row_is_active:
-                    q_code = cute.arch.load(mRankCodes_row_ptr + (n_block * self.tile_n + wg_tidx), Int32)
+                    slot = n_block * self.tile_n + wg_tidx
+                    if const_expr(inline_rank_metadata is None):
+                        q_code = cute.arch.load(mRankCodes_row_ptr + slot, Int32)
+                    else:
+                        accum, waves, padded_kv = inline_rank_metadata
+                        q_code = Int32(0) if const_expr(self.qhead_tiles == 1) else Int32(-1)
+                        kv_row = mTopkIdxs_cur[slot]
+                        if kv_row >= Int32(0) and kv_row < mKV_cur.shape[0]:
+                            tail = _rank_tail_ptr(accum[None, kv_row % _RANK_BITMAP_WORDS, batch_idx], padded_kv, self.padded_head_dim)
+                            q_code, _, _ = _query_rank_code(
+                                tail,
+                                mTopkIdxs_cur,
+                                slot,
+                                kv_row,
+                                query_idx // self.q_wave_ctas,
+                                query_idx % self.q_wave_ctas,
+                                waves,
+                                padded_kv,
+                                self.qhead_tiles,
+                                self.first_writer_stores,
+                            )
                     if cutlass.const_expr(self.qhead_tiles == 1):
                         code = q_code
                     elif q_code >= Int32(0):

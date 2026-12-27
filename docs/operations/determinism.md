@@ -1227,7 +1227,10 @@ for replay, batch-invariance, and stress-test results.
   conflict-rank planes: the queries that select a KV row are ranked in query
   order, rank `r` adds to plane `r % 4` after rank `r - 4` publishes a
   column-phase ticket, and a query's head tiles follow each other on its
-  plane. One launch claims `(query, head tile)` items in order, so it needs
+  plane. At H96, each writer accumulates its 64-head tile and its 32
+  remaining heads before the next writer on that plane updates the same
+  columns. The H96 cancellation test is unverified on Hopper.
+  One launch claims `(query, head tile)` items in order, so it needs
   no co-resident wave or cooperative launch. An explicit
   `deterministic_relay_cluster_size` selects the shard relay instead. H100 SXM
   BF16 H64/D512 and D576 high-conflict replay/reference and changed-input CUDA

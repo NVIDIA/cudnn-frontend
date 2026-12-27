@@ -10596,6 +10596,16 @@ python -m pytest "$d/test_DSA_sparse_attention_backward.py" -m 'L0 or L1' -rs \
   -k 'sm90 or fp32_dkv_writeback or fp32_dkv_full_tiles or fp32_dkv_captured_plan'
 ```
 
+#### SM90 H96 records cancellation
+
+The SM90 selection above includes `test_DSA_sparse_attention_backward_sm90_h96_records_cancellation`.
+For BF16 H96 D512 with FP32 dKV, the first four queries each select the same
+row and contribute +65536 and -65536 on their respective planes. The next
+252 queries each contribute 1/512. The exact result is 0.4921875. Processing
+the first head tile of every query before any second tile loses all 252
+small contributions. This accuracy case is unverified on Hopper and does
+not extend the H64 replay coverage.
+
 ### SM100 D512 and D576 FP32 dKV writeback
 
 On SM100 (CC 10.0, PyTorch 2.11.0+cu130, CUDA 13.0, CuTe DSL 4.8.1),
