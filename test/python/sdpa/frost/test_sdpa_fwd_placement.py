@@ -1861,8 +1861,8 @@ def test_sm90_bounded_dense_d128_leads_on_the_multi_q_owner(b, engine, causal):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("b, s_q, s_kv", [(32, 2, 8192), (8, 8, 8192), (1, 32, 16384)])
-def test_sm90_bounded_dense_short_q_declaration_proposes_three_wg_packgqa_first(b, s_q, s_kv):
+@pytest.mark.parametrize("b, s_q, s_kv, split", [(32, 2, 8192, False), (8, 8, 8192, True), (1, 32, 16384, True)])
+def test_sm90_bounded_dense_short_q_declaration_proposes_three_wg_packgqa_first(b, s_q, s_kv, split):
     """A dense D128 GQA graph with shape overrides declared at a decode or short-Q extent takes the declaration's fixed-shape
     candidate order: the three-warpgroup owner's PackGQA plan (split or not) in NATURAL order first, the multi-Q owner still a candidate."""
     three_wg, multi_q = "sdpa_fwd_sm90_f16_three_wg", "sdpa_fwd_sm90_d128_multi_q"
@@ -1882,11 +1882,16 @@ def test_sm90_bounded_dense_short_q_declaration_proposes_three_wg_packgqa_first(
 
     operands = dict(q_t=_Bshd(32, s_q), k_t=_Bshd(8, s_kv), v_t=_Bshd(8, s_kv), o_t=_Bshd(32, s_q))
     graph = dict(b=b, h_q=32, h_kv=8, s_q=s_q, s_kv=s_kv, causal=True, bottom_right=True, device_cc=(9, 0), device_sm_count=132, **operands)
-    plans = heuristics.propose("A", _facts(shape_overrides=True, **graph), _OFFERED)
+    facts = _facts(shape_overrides=True, **graph)
+    plans = heuristics.propose("A", facts, _OFFERED)
     frost = [p for p in plans if not is_backend_block(p)]
     assert frost and frost[0].engine_id == _OFFERED[three_wg], plans
     assert frost[0].knobs.pack_gqa and frost[0].knobs.sched_policy == 0, frost[0]
     assert _OFFERED[multi_q] in [p.engine_id for p in frost], plans
+    if split:
+        # The bounded three-warpgroup split binds the live S_q, so a run shorter than the declaration keeps it.
+        recommended = heuristics.recommend("A", facts, _OFFERED)
+        assert any(p.engine_id == _OFFERED[three_wg] and (p.knobs.split_kv or 1) > 1 for p in recommended), recommended
 
 
 @pytest.mark.L0

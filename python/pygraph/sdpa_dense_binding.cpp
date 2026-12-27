@@ -306,7 +306,17 @@ class SdpaDenseBinder {
             auto os              = py::cast<std::array<int64_t, 4>>(partial_o.attr("strides"));
             partial_o_strides_   = py::make_tuple(os[0], os[2], os[1]);
             partial_lse_strides_ = py::cast<py::tuple>(partial_lse.attr("strides"));
-            const auto rows      = multiply(multiply(split_, b_), multiply(qh_, sq_));
+            if (split_live_s_q_) {
+                // The combine states its partial layout at a launch's S_q: base + slope * S_q per stride.
+                const auto live = combine.attr("live_s_q_strides");
+                if (live.is_none()) invalid("a live-S_q split requires the combine's live partial strides");
+                const auto parts = py::cast<py::tuple>(live);
+                live_o_base_     = py::cast<std::array<int64_t, 4>>(parts[0]);
+                live_o_slope_    = py::cast<std::array<int64_t, 4>>(parts[1]);
+                live_lse_base_   = py::cast<std::array<int64_t, 3>>(parts[2]);
+                live_lse_slope_  = py::cast<std::array<int64_t, 3>>(parts[3]);
+            }
+            const auto rows = multiply(multiply(split_, b_), multiply(qh_, sq_));
             if (lse_offset_ < multiply(multiply(rows, d_v_), partial_bytes) || lse_offset_ % 16)
                 invalid("invalid native split workspace layout");
             workspace_bytes_ = add(lse_offset_, multiply(rows, 4 * stats_planes_));
@@ -695,9 +705,18 @@ class SdpaDenseBinder {
             put(frame, OPtr, py::int_(workspace));
             if (fp32_partial_) put(frame, PartialOPtr, py::int_(workspace));
             if (split_live_s_q_) {
-                // The shape-generic combine reads partials compact at the shape it runs.
-                put(frame, OStrides, py::make_tuple(multiply(multiply(sq, qh_), d_v_), multiply(qh_, d_v_), d_v_));
-                put(frame, LSEStrides, py::make_tuple(multiply(qh_, sq), sq, 1));
+                const auto at = [sq](int64_t base, int64_t slope) { return add(base, multiply(slope, sq)); };
+                // The frame's O strides are (batch, S_q, head), as for the declared layout.
+                put(frame,
+                    OStrides,
+                    py::make_tuple(at(live_o_base_[0], live_o_slope_[0]),
+                                   at(live_o_base_[2], live_o_slope_[2]),
+                                   at(live_o_base_[1], live_o_slope_[1])));
+                put(frame,
+                    LSEStrides,
+                    py::make_tuple(at(live_lse_base_[0], live_lse_slope_[0]),
+                                   at(live_lse_base_[1], live_lse_slope_[1]),
+                                   at(live_lse_base_[2], live_lse_slope_[2])));
             } else {
                 put(frame, OStrides, partial_o_strides_);
                 put(frame, LSEStrides, partial_lse_strides_);
@@ -1159,6 +1178,8 @@ class SdpaDenseBinder {
     std::array<size_t, 4> sf_index_{SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
     bool fused_split_    = false;
     bool split_live_s_q_ = false;
+    std::array<int64_t, 4> live_o_base_{}, live_o_slope_{};
+    std::array<int64_t, 3> live_lse_base_{}, live_lse_slope_{};
 };
 }  // namespace
 void
