@@ -2147,7 +2147,7 @@ def test_DSA_sparse_attention_backward_h96_d576_conflict_rank_deterministic(topk
         from cudnn import DSA
         from cudnn.deepseek_sparse_attention.sparse_attention_backward import _interface_sm100_d576 as d576
     except ImportError:
-        return pytest.skip("Environment not supported: cudnn[cutedsl] or cuda-python not installed")
+        raise pytest.skip.Exception("Environment not supported: cudnn[cutedsl] or cuda-python not installed") from None
     _require_h128_two_cta()
 
     # Cross the first wave even for the long three-round plan (at most 224 queries).
@@ -4825,9 +4825,14 @@ def _stress_d576_refill(rows, heads, *, deterministic):
     plan = DSA.SparseAttentionBackward(*inputs, softmax_scale=1 / 512, deterministic=deterministic)
     assert plan.check_support()
     if deterministic:
+        from cudnn.deepseek_sparse_attention.sparse_attention_backward.dsa_bwd_sm100_rank_shard_m64 import rank_m64_wave
+
         assert plan._backend == "generic_m64" and plan._deterministic_dkv_route() == "records"
+        # H32 and H64 launch one CTA per query in a fixed-size wave, including the last partial wave.
+        thread_blocks = rank_m64_wave(heads, q.shape[-1], topk, rows, kv.shape[0])
     else:
         assert plan._backend == "h96_d576_2cta_m64"
+        thread_blocks = cluster * rows
     plan.compile()
     workspace = torch.empty(plan.scratch_workspace_bytes(), dtype=torch.uint8, device=q.device)
     dq, dkv, d_sink = torch.empty_like(q), torch.empty_like(kv), torch.empty_like(sink)
@@ -4849,7 +4854,7 @@ def _stress_d576_refill(rows, heads, *, deterministic):
         launch=launch,
         outputs={"dq": dq, "dkv": dkv, "d_sink": d_sink},
         reference={"dq": expected_dq, "dkv": expected_dkv, "d_sink": torch.zeros_like(sink)},
-        thread_blocks=cluster * rows,
+        thread_blocks=thread_blocks,
         refills_per_launch=topk // 64 - (1 if deterministic else 3),
     )
     assert_warm_stress(case, validation=stress_validation(cluster=cluster))
