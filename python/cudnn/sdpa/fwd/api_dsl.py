@@ -4680,8 +4680,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         S_q x packed-heads rows fit the line's routed envelope -- the 16-wide N
         tile on SM100 / SM103 (config_sm100.D256_DECODE_ROUTED_MAX_Q_ROWS; the
         32-wide tile is issue-bound per CTA and is routed there only for a launch
-        big enough to be HBM-bound, config_sm100.d256_wide_decode_launch), on
-        cc 10.7 also the 32-wide tile in up to two TOKEN UNITS of the
+        big enough to be HBM-bound, config_sm100.d256_wide_decode_launch; D192 /
+        V128 MTP rides it at its real widths up to 64 rows in up to two token units,
+        swap_ab contract.d192_decline), on cc 10.7 also the 32-wide tile in up to two TOKEN UNITS of the
         kernel for a packed MTP step (config_sm107.decode_d256_q_tile; the value
         is the rows of ONE unit); everything else (THD, quantized, larger S_q,
         the pre-folded scale, the fused epilogue gate at split_kv == 1) stays on

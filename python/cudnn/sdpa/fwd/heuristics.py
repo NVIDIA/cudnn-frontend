@@ -5445,7 +5445,9 @@ def sm100_d192_swap_ab_geometry(facts, pack_gqa):
 
 
 def select_sm100_d192_half_geometry(facts, knobs):
-    """Name the existing D192 body choice before entering a fixed engine."""
+    """Name the D192 body before entering a fixed engine: the D256 swap-AB decode geometry where
+    :func:`sm100_d192_swap_ab_geometry` admits the knob set (MTP, contract.d192_decline), else the
+    multi-Q / single-Q D192 body."""
     from .kernels.sm100.d192_half_contract import in_domain
     from .kernels.sm100.d192_f16_multi_q.contract import Geometry as MultiQ
     from .kernels.sm100.d128_f16_single_q.contract import Geometry as SingleQ

@@ -93,6 +93,8 @@ def d512_decline(facts, group: int):
 # D192 / V128 rides the D256 envelope at its real widths (TMA zero-fills K / Q past 192, the epilogue stores d_v columns) up to
 # this many packed query rows: two token units of the 32-column tile. Past it the multi-Q body is faster.
 D192_MAX_ROWS = 64
+# The measured MTP range. Longer query blocks at G <= 2 fit the rows but stream the full KV range once per 32-column token unit.
+D192_MAX_S_Q = 8
 
 
 def d192_rows(s_q: int, group: int) -> int:
@@ -107,8 +109,9 @@ def d192_query_tile(s_q: int, group: int) -> int:
 
 def d192_decline(facts, group: int):
     """Why the D256 envelope does not serve this D192 / V128 graph with ``group`` packed heads (1 = unpacked), or None: exact
-    D192 / V128 half Q/K/V/O on cc 10.0 / 10.3, multi-token (s_q >= 2) dense queries over paged K/V of at least 16-key pages,
-    unmasked or bottom-right causal, a whole group per unit (unpacked only at MHA) within ``D192_MAX_ROWS`` rows."""
+    D192 / V128 half Q/K/V/O on cc 10.0 / 10.3, MTP (2 <= s_q <= ``D192_MAX_S_Q``) dense queries over paged K/V of at least
+    16-key pages, unmasked or bottom-right causal, a whole group per unit (unpacked only at MHA) of a size dividing 128 (the
+    groups the D192 policy packs) within ``D192_MAX_ROWS`` rows."""
     from cudnn import data_type
 
     if (facts.d_qk, facts.d_v) != (192, 128):
@@ -117,9 +120,9 @@ def d192_decline(facts, group: int):
         return "D192 half swap-AB is measured on compute capability 10.0 and 10.3"
     if facts.dtype not in (data_type.HALF, data_type.BFLOAT16) or facts.is_fp8 or facts.is_mxfp8 or not facts.uniform_dtype or facts.batch_invariant:
         return "D192 half swap-AB serves matching FP16/BF16 Q/K/V/O outside the batch-invariant class"
-    if facts.s_q < 2:
+    if not 2 <= facts.s_q <= D192_MAX_S_Q:
         # Single-token D192 decode keeps the multi-Q body and its placement until measured on its own.
-        return "D192 half swap-AB serves multi-token queries (s_q >= 2)"
+        return f"D192 half swap-AB serves MTP query blocks (2 <= s_q <= {D192_MAX_S_Q})"
     if facts.thd or not facts.has_paged_kv or facts.page_size < 16:
         return "D192 half swap-AB requires dense queries over paged K/V with pages of at least 16 keys"
     if not ((facts.causal and facts.bottom_right) or (not facts.causal and facts.right_bound is None)) or facts.window_left is not None:
@@ -131,6 +134,9 @@ def d192_decline(facts, group: int):
     full = facts.h_q // facts.h_kv if facts.h_kv > 0 and facts.h_q % facts.h_kv == 0 else 0
     if not full or group not in (1, full) or (group == 1 and full > 1):
         return "D192 half swap-AB packs the whole KV-head group (unpacked only when every query head has its own KV head)"
+    if 128 % full:
+        # The D192 policy proposes only unpacked sets for these groups, so a pinned swap-AB plan would run untested tail rows.
+        return "D192 half swap-AB packs only groups that divide 128"
     if full > 32 or d192_rows(facts.s_q, group) > D192_MAX_ROWS:
         return f"D192 half swap-AB serves at most {D192_MAX_ROWS} packed query rows of a group of at most 32 heads"
     return None
