@@ -477,11 +477,17 @@ def test_device_resident_scale_rows():
     assert ga.runtime_scale_decline(facts) is not None and ga.runtime_scale_decline(facts, device_ok=True) is None
     rows = {spec.name: spec for spec in ENGINE_SPECS}
     assert rows["sdpa_fwd_sm100_d128_multi_q"].capabilities.device_scale
+    lookahead = rows["sdpa_fwd_sm100_d256_lookahead"].capabilities
+    assert not lookahead.device_scale
     wide, _, _, _ = _Thd(256, False).graph(None, None, device=True)
     wide.validate()
     wide.build_operation_graph()
-    reason = mismatch(rows["sdpa_fwd_sm100_d256_lookahead"].capabilities, ga.analyze(wide), None)
-    assert reason is not None and "device-resident" in reason, reason
+    wide_facts = ga.analyze(wide)
+    assert "device-resident" in (ga.runtime_scale_decline(wide_facts, device_ok=lookahead.device_scale) or "")
+    if _SM in (100, 103):
+        # Off these parts the row declines on the device first.
+        reason = mismatch(lookahead, wide_facts, None)
+        assert reason is not None and "device-resident" in reason, reason
 
 
 # TransformerEngine's packed QKV layouts: the slices of one buffer it binds AS THEY ARE, (B, S, H, D) or (S, B, H, D)
