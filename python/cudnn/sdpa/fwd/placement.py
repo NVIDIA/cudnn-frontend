@@ -142,6 +142,10 @@ sm120_paged_mtp_d192_20261225, groups 8 / 16, b 1-128, KV 2k-131k, pages of 16, 
 once b * h_kv reaches 16. 250 of 640 train cells changed at 0.26 of the default's time (worst 1.02); at b * h_kv 8-15 they ran up
 to 1.31x. A 192-cell seeded holdout (pages 16-64, windows none to 511, KV 1k-131k) changed 101 at 0.23 / 0.22 (worst 0.63 / 0.64;
 cuDNN 9.30.0.32 / 9.24.0.43).
+D192 / V128 MTP past the decode tile (``_sm120_paged_mtp_d192x128``: bottom-right causal or unmasked) leads when its first plan packs
+the group; an unpacked first plan reads K/V once per query head and trails eng8 (0.63x on one holdout cell). ABBA holdouts on
+RTX PRO 6000 Server, cuDNN 9.30.0.32: 100 cells changed at 7.27x (packed split 9.86x, packed unsplit 3.67x); a second draw of 104
+under the packed condition changed 99 at 6.80x, worst 1.99x.
 THD queries over paged K/V (D <= 256) are placed by ``_sm120_paged_thd_lead`` (study
 sm120_paged_thd_prefill_20261207, RTX PRO 6000 Server, CUDA-graph replay, FROST against cuDNN 9.24.0.43 / 9.30.0.22, both
 leading eng8 here). The unpacked 128-row tile reads the cache once per query head, so it wins only when the backend leaves SMs
