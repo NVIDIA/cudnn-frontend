@@ -1721,8 +1721,8 @@ def test_sm80_paged_decode_split_model_covers_its_fitted_domain(monkeypatch):
 
 @pytest.mark.host_only(100)
 def test_sm80_paged_thd_split_model_is_its_own_and_monotone_in_cache():
-    """SM80 paged THD-Q prefill (_sm80_paged_thd_split) prices splits with its own constants, not the paged decode model's, and its
-    split never shrinks as the cache grows."""
+    """SM80 paged THD-Q prefill (_sm80_paged_thd_split) prices splits on A100 with its own constants, not the paged decode model's,
+    and its split never shrinks as the cache grows. cc 8.9 / 8.6, untimed, keep the paged decode constants."""
     from dataclasses import replace
     from types import SimpleNamespace
 
@@ -1757,6 +1757,8 @@ def test_sm80_paged_thd_split_model_is_its_own_and_monotone_in_cache():
     )
     assert H._sm80_paged_thd_split(caps, facts)
     assert H._split_model_overrides(caps, facts, None) == H._SM80_PAGED_THD_SPLIT != H._SM80_PAGED_DECODE_SPLIT
+    for cc, sms in (((8, 9), 142), ((8, 6), 84)):  # untimed parts keep the constants they ran before the A100 refit
+        assert H._split_model_overrides(caps, replace(facts, device_cc=cc, device_sm_count=sms), None) == H._SM80_PAGED_DECODE_SPLIT
     splits = [H._split_points(caps, replace(facts, s_kv=kv), None, None, None, h_q // h_kv)[0] for kv in (256, 1024, 4096, 16384, 65536, 131072)]
     assert splits == sorted(splits) and splits[-1] > 1, splits
 

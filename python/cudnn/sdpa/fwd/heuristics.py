@@ -346,7 +346,8 @@ _SM89_FP8_KV_PAGED_DECODE_SPLIT = {
 # SM80 paged THD-Q (serving prefill / mixed batches, _sm80_paged_thd_split), on the THD launch (one CTA per tile_m packed rows of
 # the longest sequence): one CTA per SM per wave, a CTA re-pays four KV tiles, and any split pays four more once for its metadata and
 # combine kernels, so a launch that fits one wave stays unsplit unless the split shortens its walk by more than that. Fitted on a
-# forced split ladder 1-128 (study sm80_paged_thd_split_refit_20261227, D64 / D128 / D256).
+# forced split ladder 1-128 (study sm80_paged_thd_split_refit_20261227, D64 / D128 / D256) on A100 only: cc 8.6 / 8.9 are untimed
+# and keep _SM80_PAGED_DECODE_SPLIT, the constants they ran before.
 _SM80_PAGED_THD_SPLIT = dict(ctas_per_sm=1, cta_cost=4.0, combine_cost=0.0, combine_floor=0.0, min_tiles=1, combine_launch=4.0)
 # SM100 / SM103 paged per-tensor FP8 D64 decode on the swap-AB tile (_sm100_fp8_paged_d64_swap_split): waves count two light CTAs
 # per SM, a CTA re-pays eight KV tiles, each partial costs a tenth of a tile in the combine, and a split keeps two KV tiles.
@@ -3655,7 +3656,7 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
     if _sm80_chunk_split(caps, facts, tile_m):
         return dict(cta_cost=_SM80_SPLIT_KV_CTA_COST, combine_cost=_SM80_SPLIT_KV_COMBINE_COST)
     if _sm80_paged_thd_split(caps, facts):
-        return dict(_SM80_PAGED_THD_SPLIT)
+        return dict(_SM80_PAGED_THD_SPLIT if facts.device_cc == (8, 0) else _SM80_PAGED_DECODE_SPLIT)
     if _sm80_paged_decode_split(caps, facts):
         if facts.device_cc == (8, 9) and facts.kv_dtype == cudnn.data_type.FP8_E4M3 and facts.d_qk in _SM89_FP8_KV_PAGED_DECODE_SPLIT:
             return dict(_SM89_FP8_KV_PAGED_DECODE_SPLIT[facts.d_qk])
