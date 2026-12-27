@@ -184,6 +184,41 @@ def test_graph_thd_execute_refuses_a_table_view_shorter_than_declared(frost_opt_
 
 
 @pytest.mark.L0
+def test_graph_thd_execute_refuses_a_bare_address_stats(frost_opt_in, cudnn_handle):
+    """Stats capacity bounds the split combine's row stores, so a Stats without an observed span is refused."""
+    graph, pack, buffers, workspace, t = _graph((32, 17), (1024, 300), stats=True)
+    pack[t["stats"]] = buffers["stats"].data_ptr()
+    o_before = buffers["o"].clone()
+    with pytest.raises(ValueError, match="Stats"):
+        graph.execute(pack, workspace, handle=cudnn_handle)
+    assert torch.equal(buffers["o"], o_before)
+
+
+@pytest.mark.L0
+def test_graph_thd_execute_refuses_an_undersized_page_pool(frost_opt_in, cudnn_handle):
+    graph, pack, buffers, workspace, t = _graph((32, 17), (1024, 300))
+    pack[t["k"]] = buffers["k"].view(-1)[:-8]
+    o_before = buffers["o"].clone()
+    with pytest.raises(ValueError, match="storage"):
+        graph.execute(pack, workspace, handle=cudnn_handle)
+    assert torch.equal(buffers["o"], o_before)
+
+
+@pytest.mark.L0
+def test_graph_thd_execute_takes_an_integer_workspace(frost_opt_in, cudnn_handle):
+    """An integer workspace address (capacity the caller's responsibility) runs the same launch as the tensor."""
+    graph, pack, buffers, workspace, t = _graph((32, 17), (1024, 300), stats=True)
+    graph.execute(pack, workspace, handle=cudnn_handle)
+    torch.cuda.synchronize()
+    expected = buffers["o"].clone(), buffers["stats"].clone()
+    buffers["o"].fill_(7.0)
+    buffers["stats"].fill_(7.0)
+    graph.execute(pack, workspace.data_ptr(), handle=cudnn_handle)
+    torch.cuda.synchronize()
+    assert torch.equal(buffers["o"], expected[0]) and torch.equal(buffers["stats"], expected[1])
+
+
+@pytest.mark.L0
 def test_graph_thd_execute_refuses_overrides(frost_opt_in, cudnn_handle):
     graph, pack, buffers, workspace, t = _graph((32, 17), (1024, 300))
     q = t["q"]

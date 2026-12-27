@@ -335,7 +335,10 @@ class SdpaSm80GraphThdBinder : private FixedSdpaOperands {
         int64_t stats_cap = 0;
         if (slots_[STATS].enabled) {
             check(slots_[STATS], f[STATS]);
-            const auto span     = elements(f[STATS], slots_[STATS]);
+            const auto span = elements(f[STATS], slots_[STATS]);
+            // The split combine bounds every Stats row by the observed capacity: a bare address would leave Stats
+            // unwritten.
+            if (span < 0) invalid("Stats was passed as a bare address; a packed Stats needs a sized buffer");
             const auto required = t_q == 0 ? 0 : multiply(h_ - 1, lse_hs_) + multiply(t_q - 1, lse_ts_) + 1;
             if (span >= 0 && span < required)
                 invalid("SM80 THD Stats storage capacity " + std::to_string(span) +
