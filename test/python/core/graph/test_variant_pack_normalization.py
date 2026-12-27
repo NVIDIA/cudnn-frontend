@@ -696,6 +696,10 @@ def test_a_lazy_negative_view_is_refused_and_its_resolved_copy_runs(operand):
     g, (Q, K, V, S, O), (q, k, v, scale, o), ws = _sdpa_device_scale_graph()
     pack = {Q: q, K: k, V: v, S: scale, O: o}
     node, base = (Q, q) if operand == "q" else (S, scale)
+    if operand != "q":
+        # The stored scale is negative, so the negated view (and its resolved copy) is the positive scale: the backend
+        # gives NaN for a device-resident attn_scale <= 0 (a documented limitation), and on some parts it serves this graph.
+        scale.neg_()
     view = base._neg_view()
     assert view.is_neg() and view.data_ptr() == base.data_ptr()
     pack[node] = _ArrayInterfaceView(base) if operand == "scale_fallback" else view
@@ -708,6 +712,7 @@ def test_a_lazy_negative_view_is_refused_and_its_resolved_copy_runs(operand):
     g.execute(pack, ws)
     torch.cuda.synchronize()
     want = _sdpa_reference(-q if operand == "q" else q, k, v, -scale if operand != "q" else scale)
+    assert (operand == "q") or (-scale).item() > 0
     torch.testing.assert_close(o.float(), want, atol=2e-2, rtol=2e-2)
 
 
