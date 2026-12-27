@@ -1229,7 +1229,7 @@ for replay, batch-invariance, and stress-test results.
   column-phase ticket, and a query's head tiles follow each other on its
   plane. At H96, each writer accumulates its 64-head tile and its 32
   remaining heads before the next writer on that plane updates the same
-  columns. The H96 cancellation test is unverified on Hopper.
+  columns.
   One launch claims `(query, head tile)` items in order, so it needs
   no co-resident wave or cooperative launch. An explicit
   `deterministic_relay_cluster_size` selects the shard relay instead. H100 SXM

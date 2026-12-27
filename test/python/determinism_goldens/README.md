@@ -10596,15 +10596,31 @@ python -m pytest "$d/test_DSA_sparse_attention_backward.py" -m 'L0 or L1' -rs \
   -k 'sm90 or fp32_dkv_writeback or fp32_dkv_full_tiles or fp32_dkv_captured_plan'
 ```
 
-#### SM90 H96 records cancellation
+#### SM90 H96 cancellation and H32 KV refill
 
-The SM90 selection above includes `test_DSA_sparse_attention_backward_sm90_h96_records_cancellation`.
-For BF16 H96 D512 with FP32 dKV, the first four queries each select the same
-row and contribute +65536 and -65536 on their respective planes. The next
-252 queries each contribute 1/512. The exact result is 0.4921875. Processing
-the first head tile of every query before any second tile loses all 252
-small contributions. This accuracy case is unverified on Hopper and does
-not extend the H64 replay coverage.
+On H20-3e with PyTorch 2.9.1+cu128, driver 570.133.20 and CuTe DSL 4.8.0
+(CUDA 12.9 compiler), the following selection passed all 16 cases with the
+single-launch H96 atomic path. Run from `test/python`:
+
+```bash
+python -m pytest -q -rs deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py \
+  -k 'sm90_m32_shards_kv_refill or sm90_h96_cancellation or sm90_ragged_kv_blocks or sm90_m32_and_h96_records_duplicates_and_cuda_graph or sm90_deterministic_empty_topk'
+```
+
+Both H96 D512 BF16 cases check FP32 dKV for one shared row. In `records`,
+the first four queries each contribute +65536 and -65536 on their respective
+planes. The next 252 queries each contribute 1/512, giving 0.4921875. In
+atomic mode, 8,192 queries each contribute 31.501953125 and -31.5, giving
+16. Both results matched exactly. These are accuracy checks. Atomic updates
+remain unordered.
+
+For H32 D576 BF16 `shards`, 128 queries each select all 256 KV rows. Each
+CTA refills both KV stages. dQ, dKV and dSink matched the independent
+reference byte for byte across 3,000 warm and 3,000 poisoned launches.
+The control failed 200 of 200 launches. The shard wave uses 128 CTAs
+(1.64 per SM), below the control's three per SM. The eight SM90
+forward/backward determinism cases above skipped because forward requires
+the CUDA 13 compiler.
 
 ### SM100 D512 and D576 FP32 dKV writeback
 

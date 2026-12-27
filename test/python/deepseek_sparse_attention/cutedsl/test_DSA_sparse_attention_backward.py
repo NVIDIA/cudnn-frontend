@@ -4648,21 +4648,39 @@ def test_DSA_sparse_attention_backward_sm100_h96_native_boundaries(has_topk_leng
 def test_DSA_sparse_attention_backward_sm100_h96_index_refill():
     """Distinct KV values per tile expose stale indices in the ordinary unsplit gather."""
     _require_sm100_family()
+    _check_kv_refill(rows=160, heads=96, tile_values=[1, -1, 2, -2, 4, -4, 8, -8], stages=3, blocks_per_query=2)
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+def test_DSA_sparse_attention_backward_sm90_m32_shards_kv_refill():
+    """One full shard wave reads four valid tiles, overwriting both KV stages."""
+    _require_sm90_deterministic_relay()
+    _check_kv_refill(rows=128, heads=32, tile_values=[1, -1, 2, -2], stages=2, blocks_per_query=1, shards=True)
+
+
+def _check_kv_refill(*, rows, heads, tile_values, stages, blocks_per_query, shards=False):
+    """Use opposite constant tiles and all valid slots so premature reuse changes dQ."""
     from cuda.bindings import driver as cuda
     from cudnn import DSA
     from warm_stress import StressCase, assert_warm_stress, stress_validation
 
-    rows, heads, topk = 160, 96, 512
+    topk = 64 * len(tile_values)
     q = torch.zeros((rows, heads, 576), device="cuda", dtype=torch.bfloat16)
-    kv = q.new_tensor([1, -1, 2, -2, 4, -4, 8, -8]).repeat_interleave(64)[:, None].expand(topk, 576).contiguous()
+    kv = q.new_tensor(tile_values).repeat_interleave(64)[:, None].expand(topk, 576).contiguous()
     indices = torch.arange(topk, device=q.device, dtype=torch.int32).expand(rows, topk).contiguous()
     out = q.new_zeros((rows, heads, 512))
     lse = torch.full((rows, heads), math.log(topk), dtype=torch.float32, device=q.device)
     sink = lse.new_full((heads,), -math.inf)
     inputs = (q, kv, out, torch.ones_like(out), lse, sink, indices)
-    plan = DSA.SparseAttentionBackward(*inputs, softmax_scale=1 / 512)
+    options = dict(deterministic=True, deterministic_dkv_mode="shards", deterministic_relay_cluster_size=4) if shards else {}
+    plan = DSA.SparseAttentionBackward(*inputs, softmax_scale=1 / 512, **options)
     assert plan.check_support()
-    assert plan._backend == "h96_d576_2cta_m64"
+    if shards:
+        assert plan._deterministic_dkv_route() == "shards"
+    else:
+        assert plan._backend == "h96_d576_2cta_m64"
     plan.compile()
     workspace = torch.empty(plan.scratch_workspace_bytes(), dtype=torch.uint8, device=q.device)
     dq, dkv, d_sink = torch.empty_like(q), torch.empty_like(kv), torch.empty_like(sink)
@@ -4675,15 +4693,17 @@ def test_DSA_sparse_attention_backward_sm100_h96_index_refill():
     # to dKV, with identical powers of two so atomic addition is exact.
     expected_dkv = torch.zeros_like(kv)
     expected_dkv[:, :512] = rows * heads / topk
+    mean_square = sum(x * x for x in tile_values) / len(tile_values)
     case = StressCase(
-        name="D576 H96 Top-K index refill",
+        name=f"D576 H{heads} KV refill",
         launch=launch,
         outputs={"dq": dq, "dkv": dkv, "d_sink": d_sink},
-        reference={"dq": torch.full_like(q, (1 + 4 + 16 + 64) / 4), "dkv": expected_dkv, "d_sink": torch.zeros_like(sink)},
-        thread_blocks=2 * rows,
-        refills_per_launch=topk // 64 - 3,
+        reference={"dq": torch.full_like(q, mean_square), "dkv": expected_dkv, "d_sink": torch.zeros_like(sink)},
+        thread_blocks=blocks_per_query * rows,
+        refills_per_launch=len(tile_values) - stages,
     )
-    assert_warm_stress(case, validation=stress_validation(cluster=2))
+    # SM90 refills KV within a single CTA. Its four-CTA relay only coordinates dKV updates.
+    assert_warm_stress(case, validation=stress_validation(cluster=blocks_per_query))
 
 
 @pytest.mark.parametrize(
@@ -7739,23 +7759,39 @@ def test_DSA_sparse_attention_backward_sm90_positional_rank_buffers():
 
 
 @pytest.mark.L0
-def test_DSA_sparse_attention_backward_sm90_h96_records_cancellation():
-    """Large, opposite contributions from one query must cancel before the next writer."""
-    _require_sm90_deterministic_relay()
+@pytest.mark.parametrize("deterministic", [True, False], ids=["records", "atomic"])
+def test_DSA_sparse_attention_backward_sm90_h96_cancellation(deterministic):
+    """Check the residual of opposite head tiles that update one shared KV row."""
+    if deterministic:
+        _require_sm90_deterministic_relay()
+    else:
+        _require_sm90()
     from cudnn import DSA
 
-    q = torch.zeros((256, 96, 512), device="cuda", dtype=torch.bfloat16)
+    rows = 256 if deterministic else 8192
+    q = torch.zeros((rows, 96, 512), device="cuda", dtype=torch.bfloat16)
     kv = torch.zeros((64, 512), device=q.device, dtype=q.dtype)
     sink = torch.zeros(96, device=q.device, dtype=torch.float32)
-    idx = torch.full((256, 64), -1, device=q.device, dtype=torch.int32)
+    idx = torch.full((rows, 64), -1, device=q.device, dtype=torch.int32)
     idx[:, 0] = 0
     # One valid zero logit and a zero sink give P = 1/2. V and O are zero, so dS = 0.
-    # The first writer of each plane contributes +65536 then -65536. Each later
-    # writer contributes 1/512, too small to change 65536 in FP32.
     dout = torch.zeros_like(q)
-    dout[:4, :32, 0] = 4096
-    dout[:4, 64:, 0] = -4096
-    dout[4:, 0, 0] = 2**-8
+    expected = torch.zeros_like(kv, dtype=torch.float32)
+    if deterministic:
+        # The first writer on each plane contributes +65536 then -65536.
+        # Each later writer contributes 1/512, too small to change 65536 in FP32.
+        dout[:4, :32, 0] = 4096
+        dout[:4, 64:, 0] = -4096
+        dout[4:, 0, 0] = 2**-8
+        expected[0, 0] = (rows - 4) / 512
+    else:
+        # Each query adds 31.501953125 and -31.5. Accumulating all positive
+        # tiles before any negative tile rounds away most of the 1/512 residuals.
+        dout[:, :63, 0] = 1
+        dout[:, 63, 0] = 2**-8
+        dout[:, 64:95, 0] = -2
+        dout[:, 95, 0] = -1
+        expected[0, 0] = rows / 512
     result = DSA.sparse_attention_backward_wrapper(
         q,
         kv,
@@ -7765,11 +7801,9 @@ def test_DSA_sparse_attention_backward_sm90_h96_records_cancellation():
         sink,
         idx,
         dkv=torch.empty_like(kv, dtype=torch.float32),
-        deterministic=True,
+        deterministic=deterministic,
         deterministic_dkv_mode="records",
     )
-    expected = torch.zeros_like(kv, dtype=torch.float32)
-    expected[0, 0] = (q.size(0) - 4) / 512
     torch.testing.assert_close(result["dkv"], expected, rtol=0, atol=0)
 
 
@@ -8002,8 +8036,8 @@ def test_DSA_sparse_attention_backward_sm90_m32_and_h96_records_duplicates_and_c
         pytest.param(32, 256, True, "shards", id="h32-nb4-shards"),
     ],
 )
-def test_DSA_sparse_attention_backward_sm90_m32_nondet_kv_stage2(num_heads, max_topk, deterministic, dkv_mode):
-    """M32 (and H96 tail) KV_stage=2 double buffering matches reference across 1..4 KV blocks (non-det and shards)."""
+def test_DSA_sparse_attention_backward_sm90_ragged_kv_blocks(num_heads, max_topk, deterministic, dkv_mode):
+    """Check ragged M32 and multi-tile H96 against the reference with up to four KV blocks."""
     if deterministic:
         _require_sm90_deterministic_relay()
     else:

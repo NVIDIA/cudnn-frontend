@@ -396,8 +396,10 @@ in public column order in FP32 scratch; the final kernel rounds once to BF16.
 Short query batches split each query's top-k range across otherwise idle
 two-SM clusters. The plan fixes the split count at compile time.
 
-On SM90, non-deterministic H96 backward without `cli_target` runs an M64
-pass and an M32 tail pass on the same stream.
+On SM90, non-deterministic H96 backward schedules both M64 tiles of each
+query in one main kernel launch. This avoids accumulating the first 64 heads
+of every query before any of the remaining 32 heads can contribute to dKV.
+Atomic updates can still arrive in different orders across runs.
 
 On SM90, `deterministic=True` and the default
 `deterministic_dkv_mode='records'` use conflict-rank dKV storage for

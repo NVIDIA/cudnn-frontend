@@ -755,7 +755,9 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
     ):
         """Build relay masks and, for conflict ranks, count earlier writers and initialize duplicate rows.
 
-        Pass an int32 buffer matching mTopkIdxs as mRankCodes to cache per-slot codes for the main kernel.
+        For conflict ranks, mRankCodes may be a separate contiguous int32 output matching mTopkIdxs.
+        Codes follow mSortedIdxs when supplied, otherwise the original slot order. Keep this buffer
+        live until the main kernel finishes on the same stream. Omitting it leaves rank lookup to the gather.
         """
         self.kernel(mdKVaccum, mTopkIdxs, mTopkLength, mSortedIdxs, num_waves, seqlen_kv, padded_seqlen_kv).launch(
             grid=[mTopkIdxs.shape[1], 1, mTopkIdxs.shape[0]],
@@ -1288,8 +1290,9 @@ class FlashAttentionDSABackwardSm90:
         """Prepare TMA descriptors and launch the SM90 DSA backward kernel.
 
         For conflict-rank execution, mRankCodes may supply one packed int32 per
-        mTopkIdxs slot from the matching relay setup. Without it, derive the
-        codes from the same bitmap and prefix counts during the gather.
+        mTopkIdxs slot from the matching relay setup. Use the same slot
+        order and a contiguous buffer distinct from the indices. Without it,
+        derive the codes from the same bitmap and prefix counts during the gather.
         """
         self._check_type(*(t.element_type for t in (mQ, mKV, mdO, mLSE, mdPsum, mdQ, mdKV)))
 

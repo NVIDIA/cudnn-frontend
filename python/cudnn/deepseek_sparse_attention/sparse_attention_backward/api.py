@@ -79,8 +79,8 @@ class SparseAttentionBackward(APIBase):
 
         ``deterministic_relay_cluster_size`` optionally requests an exact
         4-, 8-, 16-, 32-, or 64-CTA logical deterministic dKV relay. SM90
-        uses this relay only when the option is explicit; otherwise the default
-        ``'records'`` mode uses conflict-rank storage. SM100 generic-M64
+        uses this relay for an explicit width or ``'shards'``. With no explicit
+        width, ``'records'`` uses conflict-rank storage. SM100 generic-M64
         large-context plans retain their automatic relay policy. The widest
         launchable physical C16/C8/C4 cluster is selected for an SM90 relay;
         wider logical relays use ordered same-stream phases. The logical choice
@@ -836,7 +836,13 @@ def sparse_attention_backward_wrapper(
     return_cli_target: bool = False,
     cli_target_head_count: Optional[int] = None,
 ) -> TupleDict:
-    """High-level wrapper. Returns ``{'dq', 'dkv', 'd_sink'}``.
+    """Return ``dq``, ``dkv`` and ``d_sink``, plus ``cli_target`` when requested.
+
+    On SM90 with one 64-head block, ``return_cli_target=True`` also returns
+    contiguous FP32 probabilities in the shape and slot order of ``topk_idxs``,
+    averaged over ``cli_target_head_count`` real heads (1..64, default 64).
+    Deterministic execution with this output requires unique valid indices
+    per query.
 
     On SM90 and SM100-family D512 and D576 plans, pass an FP32 ``dkv`` buffer
     shaped like KV to retain the FP32 accumulator at writeback. With no buffer
