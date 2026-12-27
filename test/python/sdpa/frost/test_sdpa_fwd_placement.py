@@ -1861,6 +1861,35 @@ def test_sm90_bounded_dense_d128_leads_on_the_multi_q_owner(b, engine, causal):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("b, s_q, s_kv", [(32, 2, 8192), (8, 8, 8192), (1, 32, 16384)])
+def test_sm90_bounded_dense_short_q_declaration_proposes_three_wg_packgqa_first(b, s_q, s_kv):
+    """A dense D128 GQA graph with shape overrides declared at a decode or short-Q extent takes the declaration's fixed-shape
+    candidate order: the three-warpgroup owner's unsplit PackGQA plan in NATURAL order first, the multi-Q owner still a candidate."""
+    three_wg, multi_q = "sdpa_fwd_sm90_f16_three_wg", "sdpa_fwd_sm90_d128_multi_q"
+
+    class _Bshd:
+        def __init__(self, h, s):
+            self.dim, self.stride = [b, h, s, 128], [s * h * 128, 128, h * 128, 1]
+
+        def get_dim(self):
+            return self.dim
+
+        def get_stride(self):
+            return self.stride
+
+        def get_data_type(self):
+            return cudnn.data_type.BFLOAT16
+
+    operands = dict(q_t=_Bshd(32, s_q), k_t=_Bshd(8, s_kv), v_t=_Bshd(8, s_kv), o_t=_Bshd(32, s_q))
+    graph = dict(b=b, h_q=32, h_kv=8, s_q=s_q, s_kv=s_kv, causal=True, bottom_right=True, device_cc=(9, 0), device_sm_count=132, **operands)
+    plans = heuristics.propose("A", _facts(shape_overrides=True, **graph), _OFFERED)
+    frost = [p for p in plans if not is_backend_block(p)]
+    assert frost and frost[0].engine_id == _OFFERED[three_wg], plans
+    assert frost[0].knobs.pack_gqa and (frost[0].knobs.split_kv or 1) == 1 and frost[0].knobs.sched_policy == 0, frost[0]
+    assert _OFFERED[multi_q] in [p.engine_id for p in frost], plans
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("engine", [8, 9])
 def test_sm90_bounded_thd_leads_behind_engine_8_only_on_the_listed_backends(monkeypatch, engine):
     """Behind engine 8 the multi-Q owner leads bounded THD at every declared batch, only on the backend versions the interim
