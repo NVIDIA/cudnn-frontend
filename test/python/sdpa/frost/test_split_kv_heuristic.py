@@ -1719,6 +1719,46 @@ def test_sm80_paged_decode_split_model_covers_its_fitted_domain(monkeypatch):
     assert fitted >= H._split_points(caps, facts, 128, 64, 1, 8)[0] > 1
 
 
+@pytest.mark.host_only(100)
+def test_sm89_fp8_kv_paged_decode_takes_its_own_split_constants():
+    """On cc 8.9, E4M3 paged K/V under half Q in the SM80 paged decode domain splits with _SM89_FP8_KV_PAGED_DECODE_SPLIT; half K/V
+    there, E5M2 K/V, E4M3 K/V on cc 8.0, and a query block past the domain keep theirs."""
+    from dataclasses import replace
+
+    import cudnn
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd import heuristics as H
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    caps = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm80_f16_k_prefetch").capabilities
+    facts = ga.SdpaGraphFacts(
+        b=1,
+        h_q=32,
+        h_kv=8,
+        s_q=1,
+        s_kv=4096,
+        d_qk=128,
+        d_v=128,
+        dtype=cudnn.data_type.BFLOAT16,
+        kv_dtype=cudnn.data_type.FP8_E4M3,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        device_sm_count=142,
+        device_cc=(8, 9),
+    )
+    assert H._split_model_overrides(caps, facts, 128) == H._SM89_FP8_KV_PAGED_DECODE_SPLIT
+    for f in (
+        replace(facts, kv_dtype=cudnn.data_type.BFLOAT16),
+        replace(facts, kv_dtype=cudnn.data_type.FP8_E5M2),
+        replace(facts, device_cc=(8, 0), device_sm_count=108),
+    ):
+        assert H._split_model_overrides(caps, f, 128) == H._SM80_PAGED_DECODE_SPLIT, f
+    assert H._split_model_overrides(caps, replace(facts, s_q=H._SM80_PAGED_DECODE_MAX_S_Q + 1, causal=True, bottom_right=True), 128) != (
+        H._SM89_FP8_KV_PAGED_DECODE_SPLIT
+    )
+
+
 @pytest.mark.cpu_only_test
 def test_sm80_small_grid_split_fills_two_ctas_per_sm(monkeypatch):
     """A100 paged PackGQA decode on at most _SM80_SMALL_GRID_MAX_UNITS launch units splits to fill two CTAs per SM, bounded by
