@@ -572,6 +572,7 @@ def test_adapter_passes_the_keywords_only_for_a_requested_plan(stats, requested)
         _paged_pool_stride=lambda desc: (1, 2, 3, 4),
         k_desc=None,
         use_pdl=False,
+        device_scale=False,
         stats_log2=False,
         key_mask_desc=None,
         gate_desc=None,
