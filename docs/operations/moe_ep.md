@@ -624,7 +624,9 @@ cuDNN-allocated `forward_input`, `forward_input_scale`, `backward_input`,
 `backward_input_scale`, `output`, `grad_activation`, and `dprob` tensors for
 the instance; quantize directly into the input pairs and bind the returned output
 tensors in the public output bundles. The caller allocates the remaining
-entries of the requirements mapping. cuDNN validates exact shape, stride,
+entries of the requirements mapping (or calls `op.alloc_training_forward_outputs()`
+and `op.alloc_training_backward_outputs()` to construct properly bound and
+strided bundles directly). cuDNN validates exact shape, stride,
 dtype, alignment, device, and non-aliasing before launch.
 
 `device=None` binds the current CUDA device. An explicit CUDA device takes
@@ -1145,7 +1147,10 @@ requirements apply.
     `experts_per_rank <= 256`; accepts either `MoeEpNvfp4FusedForwardWeights`
     (TRT-native 16-row gate/up interleaved payload with `F8_128x4` scales via
     `from_master_2d`, `from_logical`, or `from_trtllm`) or logical K-packed
-    `MoeEpNvfp4ForwardWeights`.
+    `MoeEpNvfp4ForwardWeights`. Both `from_master_2d` constructors accept either
+    3D `[E, 2I, H]` / `[E, H, I]` CUDA tensors or per-expert sequences (including
+    `torch.nn.ParameterList`) of `E` 2D CUDA tensors `(2I, H)` / `(H, I)`, viewing
+    contiguous 16-byte-aligned slabs zero-copy without stacking.
   - `nvfp4_fused_forward=False`: uses the unfused NVFP4 forward requiring `H` and
     `I` divisible by 32 and logical `MoeEpNvfp4ForwardWeights` (allocating full
     routed-capacity `fc1_a`/`fc1_sfa`).
@@ -1155,7 +1160,9 @@ requirements apply.
 - **Forward output bundle & compaction**: `prepare_training()` returns contracts
   for `output`, `fc1_a`, `fc1_sfa`, `route_slots`, `valid_route_counts`,
   `expert_offsets`, and `activation_norms`, plus `fc1_preact`, `saved_a`, and
-  `saved_sfa` when `recompute_fc1=False`. `compact_training_record(record)` trims
+  `saved_sfa` when `recompute_fc1=False`. Call `op.alloc_training_forward_outputs()`
+  and `op.alloc_training_backward_outputs(inline_wgrad=...)` to allocate matching
+  bundles without inspecting requirements manually. `compact_training_record(record)` trims
   a live NVFP4 forward record to its active routed tiles (at least 1 tile / 256
   rows); it performs a D2H sync on `expert_offsets[-1]`, raises `RuntimeError`
   during CUDA Graph capture, and raises `ValueError` on MXFP8 instances.
@@ -1184,9 +1191,13 @@ requirements apply.
   configured via `dy_norm`, `dgu_norm`, `x_wgrad_norm`, and `a_wgrad_norm`;
   `stochastic_rounding=True` accepts integer `rng_seed` and `rng_offset` in
   `[0, 2**31 - 1]`, and `rht_wgrad=True` applies the 16-point Random Hadamard
-  Transform (`rht_sign_mask`, default `0xB4D2`) on WGrad operands. When WGrad runs
-  inline (`dw1` and `dw2` supplied), `out` may omit all eight WGrad operand
-  buffers (`MoeEpTrainingBackwardOutputs(grad_activation=..., dprob=...)`),
+  Transform (`rht_sign_mask`, default `0xB4D2`) on WGrad operands. Passing
+  `out=None` to NVFP4 `training_backward()` auto-allocates a fresh bundle via
+  `op.alloc_training_backward_outputs(inline_wgrad=(dw1 is not None))` (a minimal
+  `grad_activation`/`dprob` bundle when `dw1` and `dw2` are supplied, or the full
+  deferred-WGrad bundle when omitted). When WGrad runs inline (`dw1` and `dw2`
+  supplied), `out` may also explicitly omit all eight WGrad operand buffers
+  (`MoeEpTrainingBackwardOutputs(grad_activation=..., dprob=...)`),
   writing K-grouped operands directly into the plan workspace and returning
   `operands=None` (used automatically by `nvfp4_moe_ep_apply` when
   `backward_out=None`; on scalar-fallback shapes where `fused_grouped_out=False`,

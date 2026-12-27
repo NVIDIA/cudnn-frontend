@@ -14,7 +14,7 @@ import contextlib
 import threading
 import warnings
 import weakref
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING, Literal, Mapping, Sequence
 
 import torch
@@ -150,6 +150,18 @@ def _training_prepare_signature(resolved: ResolvedMoeEpConfig) -> tuple[object, 
         parallel.token_padding_size,
         parallel.sf_padding_size,
     )
+
+
+def _alloc_training_tensor(
+    name: str,
+    spec: tuple[tuple[int, ...], tuple[int, ...], torch.dtype, int],
+    device: torch.device,
+) -> torch.Tensor:
+    shape, stride, dtype, alignment = spec
+    tensor = torch.empty_strided(shape, stride, dtype=dtype, device=device)
+    if alignment > 1 and tensor.data_ptr() % alignment:
+        raise RuntimeError(f"training output {name} is not {alignment}-byte aligned")
+    return tensor
 
 
 def _named_moe_tensors(
@@ -1239,6 +1251,100 @@ class MoeEp:
             assert self._training_state is not None
             return self._training_state.public_symmetric_buffers()
 
+    def _alloc_training_forward_outputs_locked(self) -> MoeEpTrainingForwardOutputs:
+        assert self._training_state is not None
+        assert self._training_requirements is not None
+        reqs = self._training_requirements
+        if self.config.data_path.compute_format is MoeFormat.NVFP4:
+            device = self._training_state.device
+            return MoeEpTrainingForwardOutputs(
+                **{f.name: _alloc_training_tensor(f.name, reqs[f.name], device) for f in fields(MoeEpTrainingForwardOutputs) if f.name in reqs}
+            )
+        execution_state = self._execution_state
+        assert execution_state.backend is not None
+        device = execution_state.backend.device
+        symmetric = self._training_state.public_symmetric_buffers()
+        if self.config.data_path.operand_format is MoeFormat.BF16:
+            return MoeEpTrainingForwardOutputs(
+                output=symmetric["output"],
+                fc1_preact=_alloc_training_tensor("fc1_preact", reqs["fc1_preact"], device),
+                fc1_a=_alloc_training_tensor("fc1_a", reqs["fc1_a"], device),
+            )
+        return MoeEpTrainingForwardOutputs(
+            output=symmetric["output"],
+            fc1_preact=_alloc_training_tensor("fc1_preact", reqs["fc1_preact"], device),
+            fc1_a=_alloc_training_tensor("fc1_a", reqs["fc1_a"], device),
+            fc1_sfa=_alloc_training_tensor("fc1_sfa", reqs["fc1_sfa"], device),
+            valid_route_counts=_alloc_training_tensor("valid_route_counts", reqs["valid_route_counts"], device),
+            expert_offsets=_alloc_training_tensor("expert_offsets", reqs["expert_offsets"], device),
+        )
+
+    def alloc_training_forward_outputs(self) -> MoeEpTrainingForwardOutputs:
+        """Allocate a :class:`MoeEpTrainingForwardOutputs` bundle for this prepared instance.
+
+        Requires :meth:`prepare_training` to have been called first. For ``MoeFormat.NVFP4``,
+        allocates fresh CUDA buffers matching the prepared requirements (omitting ``fc1_preact``,
+        ``saved_a``, and ``saved_sfa`` when ``recompute_fc1=True``). For ``MoeFormat.BF16`` and
+        ``MoeFormat.MXFP8``, binds ``output`` to ``training_symmetric_buffers()["output"]`` and
+        allocates the remaining required caller-owned buffers with exact shapes and strides.
+        """
+
+        with self._lifecycle_lock:
+            self._require_training_prepared()
+            return self._alloc_training_forward_outputs_locked()
+
+    def _alloc_training_backward_outputs_locked(
+        self,
+        *,
+        inline_wgrad: bool = False,
+    ) -> MoeEpTrainingBackwardOutputs:
+        if not isinstance(inline_wgrad, bool):
+            raise TypeError("inline_wgrad must be a bool")
+        assert self._training_state is not None
+        assert self._training_requirements is not None
+        reqs = self._training_requirements
+        if self.config.data_path.compute_format is MoeFormat.NVFP4:
+            return self._training_state.alloc_backward_outputs(inline_wgrad=inline_wgrad)
+        if self.config.data_path.operand_format is MoeFormat.BF16:
+            raise NotImplementedError("BF16 training supports forward only; training_backward() is not supported")
+        if inline_wgrad:
+            raise ValueError("inline_wgrad=True is only supported for NVFP4 training")
+        execution_state = self._execution_state
+        assert execution_state.backend is not None
+        device = execution_state.backend.device
+        symmetric = self._training_state.public_symmetric_buffers()
+        return MoeEpTrainingBackwardOutputs(
+            grad_activation=symmetric["grad_activation"],
+            dprob=symmetric["dprob"],
+            fc1_b=_alloc_training_tensor("fc1_b", reqs["fc1_b"], device),
+            fc1_sfb=_alloc_training_tensor("fc1_sfb", reqs["fc1_sfb"], device),
+            fc2_a=_alloc_training_tensor("fc2_a", reqs["fc2_a"], device),
+            fc2_sfa=_alloc_training_tensor("fc2_sfa", reqs["fc2_sfa"], device),
+            fc2_b=_alloc_training_tensor("fc2_b", reqs["fc2_b"], device),
+            fc2_sfb=_alloc_training_tensor("fc2_sfb", reqs["fc2_sfb"], device),
+        )
+
+    def alloc_training_backward_outputs(
+        self,
+        *,
+        inline_wgrad: bool = False,
+    ) -> MoeEpTrainingBackwardOutputs:
+        """Allocate a :class:`MoeEpTrainingBackwardOutputs` bundle for this prepared instance.
+
+        Requires :meth:`prepare_training` to have been called first. For ``MoeFormat.NVFP4``,
+        ``inline_wgrad=True`` allocates a minimal bundle containing only ``grad_activation`` and
+        ``dprob`` (for use with ``training_backward(..., dw1=..., dw2=...)``); ``inline_wgrad=False``
+        (default) allocates the full deferred-WGrad bundle including WGrad operands and metadata.
+        For ``MoeFormat.MXFP8``, ``inline_wgrad=True`` raises ``ValueError``, and
+        ``inline_wgrad=False`` binds ``grad_activation`` and ``dprob`` to
+        :meth:`training_symmetric_buffers` and allocates the six caller-owned WGrad buffers.
+        For ``MoeFormat.BF16``, raises ``NotImplementedError``.
+        """
+
+        with self._lifecycle_lock:
+            self._require_training_prepared()
+            return self._alloc_training_backward_outputs_locked(inline_wgrad=inline_wgrad)
+
     def _require_matching_mxfp8(self, operation: str) -> None:
         if not self.config.data_path._uses_mxfp8_training_kernel:
             raise NotImplementedError(f"{operation} requires matching MXFP8 activation and weight formats")
@@ -1616,9 +1722,11 @@ class MoeEp:
         are rejected with ``ValueError``.
 
         For ``MoeFormat.NVFP4``, pass ``forward_record`` (from :meth:`training_forward`),
-        ``weights`` (:class:`MoeEpNvfp4BackwardWeights`), and ``out``
+        ``weights`` (:class:`MoeEpNvfp4BackwardWeights`), and optional ``out``
         (:class:`MoeEpTrainingBackwardOutputs`); MXFP8-only positional/record kwargs
-        must be ``None``. On EP2+, NVFP4 backward validates arguments and buffers
+        must be ``None``. When ``out`` is omitted (``None``), a fresh bundle is
+        allocated automatically via :meth:`alloc_training_backward_outputs` with
+        ``inline_wgrad=(dw1 is not None)``. On EP2+, NVFP4 backward validates arguments and buffers
         rank-locally before peer barriers and provides no coordinated retry guarantee;
         callers must ensure every rank supplies valid matching buffers before entry.
         Optional NVFP4 arguments:

@@ -714,6 +714,20 @@ class Nvfp4Training:
     def public_symmetric_buffers(self):
         return {**self.buffers, "backward_input": self.exchange.dy, "dprob": self.exchange.dp}
 
+    def alloc_backward_outputs(self, *, inline_wgrad: bool = False) -> MoeEpTrainingBackwardOutputs:
+        if inline_wgrad:
+            names = ("grad_activation", "dprob")
+        else:
+            names = tuple(f.name for f in fields(MoeEpTrainingBackwardOutputs) if f.name in self.requirements)
+        tensors = {}
+        for name in names:
+            shape, stride, dtype, alignment = self.requirements[name]
+            tensor = torch.empty_strided(shape, stride, dtype=dtype, device=self.device)
+            if alignment > 1 and tensor.data_ptr() % alignment:
+                raise RuntimeError(f"training output {name} is not {alignment}-byte aligned")
+            tensors[name] = tensor
+        return MoeEpTrainingBackwardOutputs(**tensors)
+
     def validate_bundle(self, bundle, cls, *, retained=False, inline_wgrad=False):
         if not isinstance(bundle, cls):
             raise TypeError(f"expected {cls.__name__}")
@@ -946,8 +960,13 @@ class Nvfp4Training:
             if isinstance(rng_val, bool) or not isinstance(rng_val, int) or not (0 <= rng_val <= 0x7FFFFFFF):
                 raise ValueError(f"{rng_name} must be an integer in [0, 2**31 - 1]; got {rng_val!r}")
         saved = self.validate_bundle(record, MoeEpTrainingForwardOutputs, retained=True)
-        writable = self.validate_bundle(out, MoeEpTrainingBackwardOutputs, inline_wgrad=dw1 is not None)
-        inline_only = out.fc1_b is None
+        auto_alloc_out = out is None
+        if auto_alloc_out:
+            inline_only = dw1 is not None
+            writable = None
+        else:
+            writable = self.validate_bundle(out, MoeEpTrainingBackwardOutputs, inline_wgrad=dw1 is not None)
+            inline_only = out.fc1_b is None
         capturing = torch.cuda.is_current_stream_capturing()
         if inline_only and not self.fused_grouped_out and self._inline_fallback_wgrad is None and capturing:
             raise RuntimeError("warm up minimal inline-WGrad backward once before CUDA Graph capture on scalar-fallback shapes")
@@ -958,20 +977,23 @@ class Nvfp4Training:
         divisor2 = None if w2_norm_t else positive_fp32(self.path.dy_norm * weights.w2_norm, "FC2 dgrad divisor")
         if self.recompute_fc1 and forward_weights is None:
             raise ValueError("recompute_fc1=True requires forward_weights to be passed to training_backward")
+        fw_tensors = self.check_weight(forward_weights, False) if self.recompute_fc1 else None
         if dw1 is not None:
             self.check_gradients(dw1, dw2)
+        validate_training_non_aliasing(saved)
+        if auto_alloc_out:
+            out = self.alloc_backward_outputs(inline_wgrad=inline_only)
+            writable = self.validate_bundle(out, MoeEpTrainingBackwardOutputs, inline_wgrad=inline_only)
         out_targets = dict(writable)
         if dw1 is not None:
             out_targets["dw1"] = dw1
             out_targets["dw2"] = dw2
         validate_training_non_aliasing(out_targets)
-        validate_training_non_aliasing(saved)
         # Read-only inputs (including dy aliasing saved record.output, e.g. y.backward(y.detach()))
         # may overlap each other, but must never overlap any writable backward output or wgrad target.
         readonly_inputs = dict(saved, dy=dy, ids=ids, prob=prob, **weight_tensors)
         validate_readonly_against_outputs(readonly_inputs, out_targets)
         if self.recompute_fc1:
-            fw_tensors = self.check_weight(forward_weights, False)
             validate_readonly_against_outputs(dict(fw_tensors, fc31_alpha=forward_weights.fc31_alpha), out_targets)
         if dw1 is not None and accumulate_wgrad:
             for g_op in self.grouped:
