@@ -54,6 +54,7 @@ import cudnn
 from cudnn.engines.base import PlanConfig
 from .implementation_selection import select_sm107_d512_geometry
 from cudnn.frost.tile_dsl.constants import (
+    DECODE_COMBINE_LEAN_GROUP,
     DECODE_COMBINE_MAX_LEAN_BLOCKS,
     DTYPE_BF16,
     DTYPE_E4M3,
@@ -363,8 +364,9 @@ _SM90_DECODE_SPLIT_D_SHAPES = frozenset({(64, 64), (128, 128), (192, 128), (192,
 # One CTA is resident per SM, so a launch runs ceil(CTAs / SMs) waves. A CTA pays a fixed cost plus its KV tiles at a per-tile time:
 # the row compute at its N (the table, keyed by the padded query rows per CTA; ``two_chunk`` scales it where two CTAs share a KV
 # head's K/V) soft-maxed with its wave's share of HBM bandwidth (``beta`` per CTA). The combine is priced per form split_combine
-# takes: lean (S_q <= 2, split <= 16), decode (S_q <= 2, split > 16), serial (S_q >= 3). Fitted on a forced split ladder on
+# takes: lean (S_q <= 2, split <= DECODE_COMBINE_LEAN_GROUP), decode (S_q <= 2, past it), serial (S_q >= 3). Fitted on a forced split ladder on
 # H100 NVL (study sm90_fp8_decode_wave_20261227).
+# Measured per-N tile times, not a curve: N 40 and 56 run slower than 48 and 64 on the timed part. Do not smooth them.
 _SM90_FP8_DECODE_SPLIT_TILE_US = {8: 1.01975, 16: 1.09882, 24: 1.22996, 32: 1.33331, 40: 1.67784, 48: 1.61943, 56: 2.11853, 64: 1.9187}
 _SM90_FP8_DECODE_SPLIT = dict(
     k=3.50308,
@@ -3375,7 +3377,7 @@ def _sm90_fp8_decode_split_us(facts, split: int, sm_count: int) -> float:
     if facts.s_q >= _SERIAL_COMBINE_MIN_SQ:
         a, b, c, e = m["serial"]
         return us + a + b * max(0, split - 8) + c * rows * split + e * rows
-    if split > 16:
+    if split > DECODE_COMBINE_LEAN_GROUP:
         a, b, c = m["decode"]
         return us + a + b * split + c * rows * split
     a, c, e = m["lean"]
