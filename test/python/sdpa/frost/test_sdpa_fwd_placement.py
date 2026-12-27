@@ -1816,6 +1816,25 @@ def test_sm90_bounded_thd_lists_the_multi_q_owner_and_leads_loose_declarations_b
 
 
 @pytest.mark.L0
+def test_sm90_bounded_thd_leads_a_loose_kv_declaration_at_any_declared_batch(monkeypatch):
+    """Behind engine 9 the multi-Q owner leads a THD override graph whose declared KV cache reaches the threshold, below the
+    declared-batch threshold too; the lead is monotone in the declared KV."""
+    owner = "sdpa_fwd_sm90_d128_multi_q"
+    offered = {owner: _OFFERED[owner]}
+    graph = dict(h_q=32, h_kv=8, s_q=128, thd=True, padded=True, shape_overrides=True, device_cc=(9, 0), device_sm_count=132)
+    kv = placement.SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV
+    monkeypatch.setattr(cudnn, "backend_version", lambda: placement.SM90_THD_OVERRIDE_ENG8_BACKENDS[1])
+
+    def leads(b, s_kv):
+        plans = heuristics.propose("A", _facts(b=b, s_kv=s_kv, backend_lead_engine=9, **graph), offered)
+        return bool(plans) and is_backend_block(plans[-1])
+
+    for b in (1, 8, placement.SM90_THD_OVERRIDE_LEAD_MIN_DECL_B - 1):
+        order = [leads(b, s) for s in (1024, kv // 2, kv - 1, kv, 2 * kv)]
+        assert order == sorted(order) and order[-1] and not order[0], (b, order)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("b", [1, 64, 4096])
 @pytest.mark.parametrize("engine", [8, 9])
 @pytest.mark.parametrize("causal", [False, True])

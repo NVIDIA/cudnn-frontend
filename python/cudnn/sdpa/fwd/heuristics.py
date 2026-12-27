@@ -6139,8 +6139,16 @@ def recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     plans = _recommend(kind, facts, offered)
     if kind == "A" and not plans and facts.has_bias:
         plans = _recommend("FALLBACK", facts, offered)
+    if _override_may_shorten_split(facts):
+        # A dense split launches exactly the declared S_q and refuses a shorter run; an explicitly built split stays legal.
+        plans = [p for p in plans if (getattr(p.knobs, "split_kv", None) or 1) == 1]
     later = _sm80_later_part_plan(facts, offered)
     return [p for p in plans if p.engine_id not in {q.engine_id for q in later}] + later
+
+
+def _override_may_shorten_split(facts) -> bool:
+    """A dense graph with shape overrides declared at more than one query row: a run may use fewer rows than declared."""
+    return bool(facts.shape_overrides and not facts.thd and facts.s_q > 1)
 
 
 def _sm80_later_part_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
