@@ -1651,8 +1651,8 @@ def _ragged_lse(spec: DenseLaunchSpec, lse: Optional[BufferFacts], *, required: 
 def _bias_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], b: int, s_q: int, s_kv: int):
     """The additive bias of a dense launch: ``(ptr, (batch, head, row) element strides, (B_b, H_b) extents)``.
 
-    ``[B_b, H_b, S_q, S_kv]`` in the io dtype with ``B_b`` in {1, b} and ``H_b`` in {1, QH} (the broadcast forms the kernel
-    serves by clamping its coordinates), the key dim contiguous, every other live stride a 16-byte multiple (the TMA
+    ``[B_b, H_b, S_b, S_kv]`` in the io dtype with ``B_b`` in {1, b}, ``H_b`` in {1, QH} and ``S_b`` in {1, S_q} (an extent of 1
+    binds stride 0: one row broadcast), the key dim contiguous, every other live stride a 16-byte multiple (the TMA
     global-stride rule at 2 B/elem -- ``S_kv % 8 == 0`` for a compact bias), 16-byte aligned base, on the plan's device;
     a buffer smaller than its geometry claims is rejected."""
     f = facts.get("bias")
@@ -1662,8 +1662,8 @@ def _bias_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], b
         raise ValueError(f"cudnn.sdpa: bias: runtime buffer dtype {f.dtype} does not match its declaration ({spec.bias_expect})")
     _on_plan_device(spec, "bias", f)
     shape, st = tuple(int(x) for x in f.shape), tuple(int(x) for x in f.strides)
-    if len(shape) != 4 or shape[2:] != (s_q, s_kv) or shape[0] not in (1, b) or shape[1] not in (1, spec.qh):
-        raise ValueError(f"cudnn.sdpa: bias must be (1|{b}, 1|{spec.qh}, {s_q}, {s_kv}); got {shape}")
+    if len(shape) != 4 or shape[3] != s_kv or shape[0] not in (1, b) or shape[1] not in (1, spec.qh) or shape[2] not in (1, s_q):
+        raise ValueError(f"cudnn.sdpa: bias must be (1|{b}, 1|{spec.qh}, 1|{s_q}, {s_kv}); got {shape}")
     if st[3] != 1:
         raise ValueError(f"cudnn.sdpa: bias must have its key dim contiguous (stride 1); got strides {st}")
     if getattr(spec, "bias_granules", False) and s_kv % (_ALIGN_TMA // 2):

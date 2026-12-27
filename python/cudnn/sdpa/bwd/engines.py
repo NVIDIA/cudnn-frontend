@@ -488,7 +488,7 @@ class Capabilities:
     delegated: frozenset[str] = frozenset()
     # cc codes outside [sm_lo, sm_hi] the row also serves (Thor on the SM100-line rows, cc 8.6 on the SM89 rows).
     sm_extra: frozenset[int] = frozenset()
-    # A ``bias`` row that reads the bias through its declared strides: ``(1|B, 1|H_q, S_q, S_kv)``, a stride-0 batch /
+    # A ``bias`` row that reads the bias through its declared strides: ``(1|B, 1|H_q, 1|S_q, S_kv)``, a stride-0 batch /
     # head / query axis broadcasting.  False = the compact ``(1|B, H_q, S_q, S_kv)`` bias.
     bias_strided: bool = False
     # dSink from the shared fixed-order pass after the row's launch (``bwd/dsink_pass.py``); the row's adapter is then built
@@ -850,8 +850,8 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         dim = tuple(bias_like_t.get_dim())
         if capabilities.bias_strided and label == "bias":
             stride = tuple(bias_like_t.get_stride())
-            if len(dim) != 4 or dim[0] not in (1, facts.b) or dim[1] not in (1, facts.h_q) or dim[2:] != (facts.s_q, facts.s_kv):
-                return f"bias must be (1|B, 1|H_q, S_q, S_kv) = (1|{facts.b}, 1|{facts.h_q}, {facts.s_q}, {facts.s_kv}); got {dim}"
+            if len(dim) != 4 or dim[0] not in (1, facts.b) or dim[1] not in (1, facts.h_q) or dim[2] not in (1, facts.s_q) or dim[3] != facts.s_kv:
+                return f"bias must be (1|B, 1|H_q, 1|S_q, S_kv) = (1|{facts.b}, 1|{facts.h_q}, 1|{facts.s_q}, {facts.s_kv}); got {dim}"
             if any(st < 0 for st in stride) or (facts.s_kv > 1 and stride[3] == 0):
                 return f"bias strides must be non-negative with a stepping key axis; got {stride}"
             if bias_like_t.get_data_type() not in (facts.dtype, cudnn.data_type.FLOAT):
@@ -2494,7 +2494,7 @@ def _sm100_d256_spec() -> EngineSpec:
     Tensor maps retain each operand's actual width; delta and GQA fold use the value width. Any S_q / S_kv (padded to 128 / 256 and masked), dense, top-left and bottom-right causal,
     sliding window (left), MHA / GQA / MQA, contiguous fp32 Stats, bf16 / fp16.  Dense io takes any nonoverlapping B/H/S
     stride order with 16-byte pitches (``dense_flex``), port by port; packed THD io stays BSHD rows.  A dense additive
-    bias ``(1|B, 1|H_q, S_q, S_kv)`` in the io dtype or fp32 is read through its declared strides (``bias_strided``): one
+    bias ``(1|B, 1|H_q, 1|S_q, S_kv)`` in the io dtype or fp32 is read through its declared strides (``bias_strided``): one
     value per key row when the query axis broadcasts, one per cell otherwise.  Declined, each
     asserted by a test (``test_sdpa_bwd_d256_sm100.py``): dense padding masks, dBias, right-band
     widening and decode shapes. Dense and THD deterministic requests use the same fixed-order chain.  Sink / dSink: the

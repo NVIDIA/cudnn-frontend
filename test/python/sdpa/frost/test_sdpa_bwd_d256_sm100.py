@@ -265,8 +265,9 @@ def test_reject_gqa_ratio_not_integer(monkeypatch):
         ((2, 2, 256, 256), (131072, 65536, 256, 1), cudnn.data_type.FLOAT),
         ((2, 1, 256, 256), (256, 256, 0, 1), None),
         ((2, 2, 256, 256), (256, 0, 0, 1), None),
+        ((1, 1, 1, 256), (256, 256, 256, 1), None),
     ],
-    ids=["compact", "per-head-fp32", "per-key", "per-key-head-broadcast"],
+    ids=["compact", "per-head-fp32", "per-key", "per-key-head-broadcast", "one-query-row"],
 )
 def test_accept_bias(monkeypatch, dim, stride, dtype):
     assert _decline_reason(monkeypatch, bias=(dim, stride, dtype)) is None
@@ -473,6 +474,15 @@ _BIAS_FORMS = {
 def test_additive_bias(dt, form):
     lead, expand = _BIAS_FORMS[form]
     _run(dt=dt, bias=_additive_bias(lead, expand, 512, 512, dt)).check()
+
+
+@requires_pre_rubin_blackwell
+@pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
+def test_additive_bias_declared_with_one_query_row(dt):
+    """The bias declared ``[B, 1, 1, S_kv]`` (TransformerEngine's 111s form), not expanded over the queries."""
+    bias = _additive_bias((2, 1, 1), (2, 1), 1, 512, dt)
+    assert bias.shape == (2, 1, 1, 512)
+    _run(dt=dt, bias=bias).check()
 
 
 @requires_pre_rubin_blackwell
