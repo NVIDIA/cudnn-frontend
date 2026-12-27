@@ -95,6 +95,7 @@ from cudnn.sdpa.fwd.config_sm120 import (
     SEQ_Q_TILES as _SEQ_Q_TILES,
     GENERAL_HEAD_TILES as _SUPPORTED_HEAD_TILES,
     TemplateParams,
+    bias_decline,
     paged_head_dims_supported,
     register_budgets,
     validate_params,
@@ -2037,10 +2038,10 @@ def compile(  # noqa: A001
         raise ValueError("SM120 tensor compilation was retired; bind runtime strides through the prepared pointer entry")
     if PARAMS.page_size and not paged_head_dims_supported(d_qk, d_v):
         raise NotImplementedError("SM120 paged KV requires head dims divisible by 8 through 256")
-    if bias_dtype is not None and (
-        (d_qk, d_v) != (128, 128) or PARAMS.thd_varlen or PARAMS.page_size or PARAMS.pack_gqa or PARAMS.split_kv != 1 or thd_origin_specs is not None
-    ):
-        raise NotImplementedError("SM120 additive bias requires dense exact D128, unpaged, unsplit, unpacked prefill")
+    if bias_dtype is not None:
+        why = bias_decline(d_qk, d_v, thd=PARAMS.thd_varlen, paged=bool(PARAMS.page_size), split_kv=PARAMS.split_kv, pack_gqa=PARAMS.pack_gqa)
+        if why is not None or thd_origin_specs is not None:
+            raise NotImplementedError(why or "SM120 additive bias requires dense prefill without THD origins")
     if bias_dtype not in (None, "float32", "io"):
         raise ValueError("SM120 bias dtype must be float32 or io")
     kernel = SM120FusedMultiHeadAttentionForward(

@@ -465,6 +465,8 @@ _IN_BUDGET = [
     "bias_head_broadcast",
     "bias_per_batch",
     "bias_per_batch_head_broadcast",
+    "bias_key_row",
+    "bias_per_batch_key_row_tail_200",
     "bias_x10",
     "bias_neg1e9_key_fold",
     "d64_dense_128",

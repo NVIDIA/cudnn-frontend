@@ -34,7 +34,7 @@ def simplified_sparse_attention_forward(query, key, value, q_idx, k_idx, metadat
     """Return BF16 ``output`` and FP32 ``indexer_loss``, with PyTorch autograd.
 
     Q is [Tq, Hq, 256], K/V are [Tk, 1, 256], and indexer Q/K are
-    [Tq, 128]/[Tk, 128]. All inputs are BF16 on SM100 or SM103.
+    [Tq, 128]/[Tk, 128]. All inputs are BF16 on SM100, SM103 or SM107.
     Hq is 16, 32, or 96; topk is 512, 1024, or 2048. Metadata supplies
     per-query key bounds, valid rows, and the global loss denominator.
     The loss already includes ``loss_coeff`` and that denominator.
@@ -64,7 +64,7 @@ def simplified_sparse_attention_selected_forward(query, key, value, indices, len
     copy). ``indices`` is int32 [R, topk] of key rows and ``lengths`` int32 [R]
     the number of leading index slots each row attends to, in [1, topk]. Every
     index slot, used or not, must name a key row in [0, Tk). Hq is 16, 32, or
-    96; topk is 512, 1024, or 2048; SM100 or SM103.
+    96; topk is 512, 1024, or 2048; SM100, SM103 or SM107.
 
     Each row's output and LSE are bitwise independent of the other rows in the
     call (batch composition, order, and count). There is no indexer and no
