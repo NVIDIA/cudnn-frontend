@@ -4019,17 +4019,11 @@ def _split_points(
             sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) == 8
             or (facts.b * (facts.h_q // swap_pack_g) <= _D128_SWAP_AB_FUSED_PRICED_UNITS and any(sm == sm_count for sm, _ in FUSED_D128_SWAP_AB_UNIT_BOUND))
         )
-        # the measured domain: eight live columns, or sixteen up to the priced units on a part with fitted reduce rows; single-token D128 / D128 decode over the
-        # whole cache (no top-left causal diagonal or band, which leaves only the first keys visible), no window or sink, every
-        # unit owning its KV head's stream (packed, or MHA); an unpacked GQA unit shares the stream with its group's other heads,
-        # and that sharing is not modeled
-        and facts.s_q == 1
-        and (facts.d_qk, facts.d_v) == (128, 128)
-        # (a right bound reaching the last key binds nothing)
-        and (facts.bottom_right or not (facts.causal or (facts.right_band_widening and (facts.right_bound or 0) < facts.s_kv - 1)))
+        # the measured domain: eight live columns, or sixteen up to the priced units on a part with fitted reduce rows; every unit
+        # owning its KV head's stream (packed, or MHA): an unpacked GQA unit shares the stream with its group's other heads, and
+        # that sharing is not modeled
+        and _d128_full_cache_decode(facts)
         and swap_pack_g * facts.h_kv == facts.h_q
-        and facts.window_left is None
-        and not facts.has_sink
     ):
         # The D128 swap-AB decode tile is the d256 decode tile's machine at half the bytes per KV tile: one CTA per
         # (KV-head group, batch, split) streaming 128-key tiles, HBM-bound. The shared wave model (fitted on the single-Q
@@ -5321,6 +5315,19 @@ def resolve_sm100_half_multi_q_geometry(facts, knobs, *, d_flavor):
     return Geometry(d_flavor=d_flavor, cga=cga, tile_n=tile_n)
 
 
+def _d128_full_cache_decode(facts) -> bool:
+    """A single-token D128 / D128 decode over the whole cache: no top-left causal diagonal or band (which leaves only the
+    first keys visible; a right bound reaching the last key binds nothing), no window and no sink. The domain the D128
+    swap-AB split model and its reduce rows were measured in."""
+    return (
+        facts.s_q == 1
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and (facts.bottom_right or not (facts.causal or (facts.right_band_widening and (facts.right_bound or 0) < facts.s_kv - 1)))
+        and facts.window_left is None
+        and not facts.has_sink
+    )
+
+
 def sm100_d128_paged_swap_ab(facts, s_q: int, group: int, cga: Optional[int]) -> int:
     """The live Q columns of the swap-AB decode tile (sm100/d256_f16_swap_ab at head_dim 128) a D128 half set of ``s_q``
     rows x the packed ``group`` at ``cga`` runs on, 0 when it does not: the body :func:`select_sm100_small_half_geometry`
@@ -5535,8 +5542,9 @@ FUSED_D128_SWAP_AB_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (148, 8): 64,
     (148, 16): 12,
 }
-# Rows past what a set of more than one query token was measured at: such a set keeps this bound.
-FUSED_D128_SWAP_AB_MULTI_TOKEN_UNIT_BOUND: Dict[Tuple[int, int], int] = {
+# Rows past what a set outside the single-token full-cache decode (:func:`_d128_full_cache_decode`) was measured at: such a
+# set (MTP, a window) keeps this bound.
+FUSED_D128_SWAP_AB_UNMEASURED_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (148, 16): 8,
 }
 
@@ -5660,8 +5668,8 @@ def _swap_ab_fused_admitted(facts, tile_m: int, split: int) -> bool:
     units = int(facts.b) * (int(facts.h_q) // pack_g) * decode_d256_q_units(facts.s_q, pack_g, tile_m)
     if tuple(padded_shape(facts)) == (128, 128):
         bound = FUSED_D128_SWAP_AB_UNIT_BOUND.get((sm_count, split), 0)
-        if facts.s_q > 1:
-            bound = FUSED_D128_SWAP_AB_MULTI_TOKEN_UNIT_BOUND.get((sm_count, split), bound)
+        if not _d128_full_cache_decode(facts):
+            bound = FUSED_D128_SWAP_AB_UNMEASURED_UNIT_BOUND.get((sm_count, split), bound)
     else:
         bound = fused_cluster_bound(sm_count, split)
     if units <= 0 or units > bound:
