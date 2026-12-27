@@ -653,7 +653,7 @@ def _paged_fused_fixture(stats):
     path = Path(prep.__file__).parent / "kernels/sm100/d256_f16_swap_ab/kernel.py"
     host = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == "_host")
     values = dict(zip(spec.order, spec.template))
-    spec.order = [arg.arg for arg in host.args.args if "Constexpr" not in ast.unparse(arg.annotation)]
+    spec.order = [arg.arg for arg in host.args.args if arg.annotation is None or "Constexpr" not in ast.unparse(arg.annotation)]
     # The low-bit side-scale slots sit between the final O / Stats and the stream; a half plan binds them as None.
     tail = ["final_o_ptr", "final_lse_ptr", "final_o_strides", "final_lse_strides", "sf_k_ptr", "sf_v_ptr", "sf_k_strides", "sf_v_strides", "stream"]
     assert spec.order[-len(tail) :] == tail
@@ -859,6 +859,16 @@ def test_d128_swap_ab_rule_follows_the_recorded_rows(monkeypatch, heads):
         assert not heur.fused_selected(d128_swap_facts(1, sm=sm, heads=heads), dataclasses.replace(k, pack_gqa=False))
     monkeypatch.setattr(heur, "FUSED_D128_SWAP_AB_UNIT_BOUND", {})
     assert not heur.fused_selected(d128_swap_facts(1, heads=heads), dataclasses.replace(knobs, split_kv=4))
+
+
+def test_d128_swap_ab_sets_outside_the_measured_decode_keep_the_split16_bound():
+    """The 16-chunk row past eight units is a single-token full-cache measurement: a Q2 x G8 set on the same 16-column tile,
+    and a windowed Q1 set, keep the two launches past eight units, where the full-cache Q1 x G16 set reduces in-launch."""
+    k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=16)
+    assert heur.fused_selected(d128_swap_facts(9, heads=(16, 1)), k)
+    assert [heur.fused_selected(d128_swap_facts(b, heads=(8, 1), s_q=2), k) for b in (8, 9)] == [True, False]
+    windowed = dict(heads=(8, 1), s_kv=65536, causal=True, bottom_right=True, window_left=32767)
+    assert [heur.fused_selected(d128_swap_facts(b, **windowed), k) for b in (8, 9)] == [True, False]
 
 
 def test_d128_swap_ab_default_plan_marks_inside_the_rows_only():

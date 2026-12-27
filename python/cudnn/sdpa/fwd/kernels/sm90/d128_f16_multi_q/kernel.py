@@ -3640,6 +3640,13 @@ def compile(  # noqa: A001
         # THD reads every length from the setup metadata and sizes its grid at launch, so the declared S never reaches
         # the build: a shape override's declarations share one compile.
         s_q = s_kv = 0
+        if PARAMS.persistent:
+            # A persistent launch takes its live batch at the call. The declared B still picks reuse_q
+            # (B x H_q within the CTA cap) and the compact-K/V arm (B > 8), so B keys as the smallest batch with both.
+            canonical = 9 if b > 8 else 1
+            if b * h_q > persistent_ctas:
+                canonical = max(canonical, persistent_ctas // h_q + 1)
+            b = canonical
     elif PARAMS.dense_bounded and PARAMS.sched_policy == SCHED_NATURAL and not PARAMS.persistent and not PARAMS.has_bias and b > 1:
         # A bounded NATURAL launch takes its grid and lengths from the bound views and every stride at runtime: the
         # declaration reaches the build only through the TMA mode order, so declarations that share that order share one

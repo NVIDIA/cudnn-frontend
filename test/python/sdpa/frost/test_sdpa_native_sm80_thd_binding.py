@@ -76,7 +76,7 @@ def test_packed_native_frames_match_host_signature_and_rebind(dtype, prefix_dtyp
     spec, launch, facts, frames = _fixture(dtype, prefix_dtype, sink, wide)
     path = Path(prepared_sm80_thd.__file__).parent / "kernels/sm80/prepared_host.py"
     host = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == "thd_host")
-    names = [a.arg for a in host.args.args if "Constexpr" not in ast.unparse(a.annotation)]
+    names = [a.arg for a in host.args.args if a.annotation is None or "Constexpr" not in ast.unparse(a.annotation)]
     assert names == [
         *ROLES,
         "t_q",

@@ -76,7 +76,7 @@ from cutlass.utils.blackwell_helpers import (
 import cutlass.utils.blackwell_helpers as sm100_utils_basic
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator
 
-from cudnn.deepseek_sparse_attention.utils.compiler import compile_options
+from cudnn.deepseek_sparse_attention.utils.compiler import compile_options, gpu_arch_flag
 
 from cudnn.deepseek_sparse_attention.utils.copy import cpasync_reduce_bulk_add_f32
 from cudnn.deepseek_sparse_attention.utils.seqlen import seqlen_info as _seqlen_info
@@ -2254,7 +2254,9 @@ def _build_cute_dsl_kernel(batch, max_seqlen_q, max_seqlen_k, heads, dim, sm_sca
     # Only params that change generated code. max_seqlen_q/k are now runtime
     # Int32 args to ScoreGradDense (drive the launch grid + causal-mask bound)
     # and to the GEMM, so neither is keyed; batch/sm_scale likewise runtime.
-    compile_key = (is_varlen, heads, dim, block_I, ratio, bool(has_q_causal_offsets))
+    gpu_arch = gpu_arch_flag()
+    # The compiled object targets this arch (--gpu-arch); a process driving two parts must not share it.
+    compile_key = (gpu_arch, is_varlen, heads, dim, block_I, ratio, bool(has_q_causal_offsets))
 
     def _ensure_compiled_score_grad(
         IdxScoreRaw,
@@ -2300,7 +2302,7 @@ def _build_cute_dsl_kernel(batch, max_seqlen_q, max_seqlen_k, heads, dim, sm_sca
                 cutlass.Int32(max_seqlen_q),
                 cutlass.Int32(max_seqlen_k),
                 s,
-                options=compile_options("--opt-level 3"),
+                options=compile_options("--opt-level 3", gpu_arch=gpu_arch),
             )
 
     def _ensure_compiled_gemm(
@@ -2342,7 +2344,7 @@ def _build_cute_dsl_kernel(batch, max_seqlen_q, max_seqlen_k, heads, dim, sm_sca
                 cutlass.Int32(max_seqlen_q),
                 cutlass.Int32(max_seqlen_k),
                 s,
-                options=compile_options("--opt-level 3"),
+                options=compile_options("--opt-level 3", gpu_arch=gpu_arch),
             )
 
     def _run_gemm_only(

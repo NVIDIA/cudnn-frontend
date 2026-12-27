@@ -1007,19 +1007,33 @@ def test_unbounded_override_offers_no_split_without_an_unsplit_sibling():
 
 @pytest.mark.skipif(_SM != 90, reason="requires Hopper")
 @requires_dsl
-def test_sm90_thd_override_declarations_share_one_compile(monkeypatch, tmp_path):
-    """Two shape-override THD graphs that declare different S_q, S_kv and ragged strides build the second plan with
-    compiles refused, and both run a live problem smaller than either declaration correctly."""
+@pytest.mark.parametrize(
+    "decls",
+    [
+        pytest.param([(8, 96, 320), (8, 40, 712)], id="lengths"),
+        # At 8 heads and a 132-CTA cap, B x H_q stays within the cap through B = 16.
+        pytest.param([(4, 96, 320), (8, 40, 712)], id="small_batch"),
+        pytest.param([(64, 96, 320), (4096, 40, 712)], id="large_batch"),
+    ],
+)
+def test_sm90_thd_override_declarations_share_one_compile(monkeypatch, tmp_path, decls):
+    """Two shape-override THD graphs that declare different S_q, S_kv, ragged strides and, within one launch class,
+    batch build the second plan with compiles refused, and both run a live problem smaller than either declaration
+    correctly. A batch of another class (B > 8 within the CTA cap) compiles its own plan."""
     from cudnn.frost import compiled_cache
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    # The classes follow the CTA cap; pin it so the pairs above hold on any partition.
+    monkeypatch.setattr(SdpaFwdDslSm90, "_persistent_ctas", lambda self, device: 132)
 
     # The memo hit and the recorded entry are the properties under test: a private persistent cache with the memo on.
     monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
     monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", raising=False)
     monkeypatch.setattr(compiled_cache, "_dir_override", tmp_path)
     compiled_cache.clear_memo()
-    hq, hk, d, b = 8, 2, 128, 8
+    hq, hk, d = 8, 2, 128
     entries = []
-    for i, (ql, kl) in enumerate([(96, 320), (40, 712)]):
+    for i, (b, ql, kl) in enumerate(decls):
         hits = compiled_cache.stats()["memo_hits"]
         with compiled_cache.refuse_compiles() if i else contextlib.nullcontext():
             g, t = _thd_graph(b, ql, kl, hq, hk, d, override_enabled=True, arch="sm90")
@@ -1028,7 +1042,8 @@ def test_sm90_thd_override_declarations_share_one_compile(monkeypatch, tmp_path)
             # The reuse came from the device-keyed cache, which also records the entry this graph serializes.
             assert compiled_cache.stats()["memo_hits"] > hits
         entries.append(g._plan_kernel_entries[g._plan_index])
-        b2, ql2, kl2 = 3, 17, 129
+        # Under the large declarations the live batch exceeds the class's key (17).
+        b2, ql2, kl2 = 40 if b >= 64 else 3, 17, 129
         live = _buffers(b2, ql2, kl2, hq, hk, d, seed=11 + i)
         uids = [t[n].get_uid() for n in ("q", "k", "v", "o", "stats", "cu_q", "cu_kv", "off_q", "off_kv", "off_lse")]
         shapes = [[b2, hq, ql2, d], [b2, hk, kl2, d], [b2, hk, kl2, d], [b2, hq, ql2, d], [b2, hq, ql2, 1]] + [[b2 + 1, 1, 1, 1]] * 5
@@ -1040,6 +1055,8 @@ def test_sm90_thd_override_declarations_share_one_compile(monkeypatch, tmp_path)
         torch.testing.assert_close(live["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(live["lse"], lse_ref, atol=1e-3, rtol=1e-3)
     assert entries[0] and entries[1] == entries[0]
+    g, _ = _thd_graph(9, 96, 320, hq, hk, d, override_enabled=True, arch="sm90")
+    assert g._plan_kernel_entries[g._plan_index] != entries[0]
 
 
 @requires_pre_rubin_blackwell

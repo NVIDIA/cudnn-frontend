@@ -136,7 +136,7 @@ def test_thd_wrapper_artifact_survives_capacity_change(cache_mode, d, dv, tmp_pa
     if cache_mode == "disabled":
         monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", "1")
     elif cache_mode == "unknown_manifest":
-        monkeypatch.setattr(compiled_cache, "environment_manifest", lambda: {"cuda_driver": "unknown"})
+        monkeypatch.setattr(compiled_cache, "environment_manifest", lambda device=None, portable=False: {"cuda_driver": "unknown"})
     a = _inputs(d, dv, torch.float16)
     lq, lk = (96, 129), (65, 193)
     cq, ck = _prefix(lq), _prefix(lk)
@@ -389,7 +389,7 @@ def test_dense_native_process_reuse_without_persistence(d, dv, cache_mode, tmp_p
     if cache_mode == "disabled":
         monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", "1")
     else:
-        monkeypatch.setattr(compiled_cache, "environment_manifest", lambda: {"cuda_driver": "unknown"})
+        monkeypatch.setattr(compiled_cache, "environment_manifest", lambda device=None, portable=False: {"cuda_driver": "unknown"})
     for reload in (0, 1):
         _sm80_wrapper_cache.clear()
         with pytest.MonkeyPatch.context() as patch:
