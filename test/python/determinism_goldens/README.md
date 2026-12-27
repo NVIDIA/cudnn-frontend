@@ -17907,3 +17907,21 @@ K/V at D256 (20574). Each block-scale or per-key scale tensor shares its K / V t
 | same | same | `pytest -m L0` over `test_sdpa_fwd_bi.py`, `test_sdpa_graph_analyzer.py`, `test_placement_near_best.py`, `test_sdpa_fwd_thd_origins.py`, `test_sdpa_physical_origins_shared.py`, `test_sdpa_native_thd_binding.py`, `test_sdpa_fwd_paged_thd_origins.py`, `test_sdpa_fwd_decode_d256_sm100.py` | first run: 1454 of 1582 ran (1409 passed, 45 skipped, 0 failed) before a compiled-cache file read stalled on NFS (outside the code under test); the last five files (595 tests) rerun with a local cache: 580 passed, 15 skipped, 0 failed |
 
 SM103 is admitted on the same kernels and unverified; SM90 and SM107 rows do not list block scales over ragged K/V.
+
+## SM100 D128 multi-Q forward with a device-resident attn_scale — 2026-12-26 (PT)
+
+`test_thd_whole_pack_batch_and_golden` in `sdpa/frost/test_sdpa_fwd_thd_whole_pack_sm100_determinism.py` gains two L0
+cases that bind `attn_scale` as a device-resident FP32 `(1, 1, 1, 1)` tensor, which engine 20535 loads at launch:
+`bf16-g5-natural-device-negative` (scale -1/sqrt(128)) and `fp16-g3-lpt-device-zero` (scale 0, equal weight on the live
+keys). The checks are those of the existing cases: replays under concurrent work, packing, reordering, duplication, a
+changed neighbour, the FP64 reference at the bound scale and the golden. The scale tensor is part of the golden's inputs.
+
+Runtime: NVIDIA DRIVE P2021 (cc 10.0, 68 SMs), driver CUDA 13.5, PyTorch 2.14.1+cu130, CUDA 13.0, cuDNN 93000, CuTe DSL
+4.8.0. The goldens are 2 new files in `7e4799ac8e754656/`.
+
+```
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+D=sdpa/frost/test_sdpa_fwd_thd_whole_pack_sm100_determinism.py
+CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q $D -k device   # 2 passed
+```

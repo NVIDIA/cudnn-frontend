@@ -9,6 +9,11 @@ reference, and each nonzero value also byte for byte against the plan of a graph
 
 The dense forward rows TransformerEngine reaches also run over its packed QKV layouts, whose Q / K / V it binds as
 strided slices of one buffer, under a static and a runtime scale.
+
+A device-resident FP32 (1, 1, 1, 1) attn_scale (the form FlashInfer binds when its Q / K calibration scales are tensors)
+is read by the SM100 D128 multi-Q kernel at launch: values written to the same device buffer between executes and between
+CUDA Graph replays, negative and zero included, are each checked against the reference. Zero is attention with equal weight
+on the live keys.
 """
 
 import re
@@ -111,9 +116,9 @@ class _Thd:
                 outs[name].append(t.grad.transpose(0, 1))
         return {name: torch.cat(parts) for name, parts in outs.items()}
 
-    def graph(self, scale, stats):
-        """The graph, its variant pack and its outputs. ``scale`` None declares a runtime (pass-by-value) scale; ``stats``
-        is the forward Stats a backward graph reads."""
+    def graph(self, scale, stats, device=False):
+        """The graph, its variant pack and its outputs. ``scale`` None declares a runtime (pass-by-value) scale, or with
+        ``device`` a device-resident one; ``stats`` is the forward Stats a backward graph reads."""
         d, B, T = self.d, len(LENGTHS), self.T
         g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
         pack = {}
@@ -137,8 +142,9 @@ class _Thd:
 
         q, k, v = ragged("q", self.q, HQ, d), ragged("k", self.k, HKV, d), ragged("v", self.v, HKV, d)
         if scale is None:
-            attn_scale = g.tensor(name="attn_scale", dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
-            pack[attn_scale] = torch.zeros(1, dtype=torch.float32)  # rebound per execute
+            attn_scale = g.tensor(name="attn_scale", dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=not device)
+            # Rebound per execute; the device buffer is rewritten in place.
+            pack[attn_scale] = torch.zeros(1, 1, 1, 1, dtype=torch.float32, device="cuda") if device else torch.zeros(1, dtype=torch.float32)
         else:
             attn_scale = scale
         kw = dict(attn_scale=attn_scale, use_padding_mask=True, diagonal_alignment=cudnn.diagonal_alignment.TOP_LEFT, diagonal_band_right_bound=0)
@@ -287,21 +293,74 @@ def test_constant_scale_row_declines_a_runtime_scale(direction, engine, sms, d):
     _check(_run(gs, ps, os_, _build(gs, engine)), ref, f"{engine} static scale {scale:+.4f}")
 
 
+DEVICE_SCALE_ROWS = (
+    # (engine, device ccs, head dim)
+    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), 128),
+    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), 64),
+)
+
+
 @requires_dsl
 @pytest.mark.L0
-def test_device_resident_runtime_scale_is_declined():
-    """A tensor attn_scale bound on the device would need a host sync to read: no FROST row admits it."""
-    from cudnn.sdpa import graph_analyzer as ga
+@pytest.mark.parametrize("engine, sms, d", DEVICE_SCALE_ROWS, ids=[f"{c[0]}-d{c[2]}" for c in DEVICE_SCALE_ROWS])
+def test_device_scale_changes_between_executes_and_replays(engine, sms, d):
+    if _SM not in sms:
+        pytest.skip(f"{engine}: a device attn_scale is read on sm_{sms}; have sm_{_SM}")
+    case = _Thd(d, False)
+    g, pack, out, scale_t = case.graph(None, None, device=True)
+    ws = _build(g, engine)
+    value = pack[scale_t]
+    for scale, huge in [(scale, False) for scale in _scales(d)] + [(0.0, True)]:
+        if huge:
+            # Raw logits +-2^100: at scale 0 every unmasked key still gets equal weight.
+            case.q[..., 0] = 2.0**50
+            case.k[..., 0] = torch.where(torch.arange(case.T, device="cuda")[:, None] % 2 == 0, 2.0**50, -(2.0**50))
+        value.fill_(scale)
+        got = _run(g, pack, out, ws)
+        ref = case.reference(scale)
+        _check(got, ref, f"{engine} device scale {scale:+.4f}{' (logits 2^100)' if huge else ''}")
 
-    if _SM not in (100, 103, 107):
-        pytest.skip("the runtime scale rows are SM100 / SM103 / SM107")
+    # A CUDA Graph captured once reads the device scale at every replay.
+    case = _Thd(d, False)
+    g, pack, out, scale_t = case.graph(None, None, device=True)
+    ws = _build(g, engine)
+    value = pack[scale_t]
+    value.fill_(1.0)
+    g.execute(pack, ws)  # warm: compile and first-launch work stay out of the capture
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        g.execute(pack, ws)
+    for scale in _scales(d):
+        value.fill_(scale)
+        for buf in out.values():
+            buf.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        _check({k: v.clone() for k, v in out.items()}, case.reference(scale), f"{engine} device scale {scale:+.4f} (graph replay)")
+
+
+@requires_dsl
+@pytest.mark.L0
+def test_device_resident_scale_rows():
+    """The D128 multi-Q row reads a device-resident attn_scale; a row without the load declines it."""
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch
+
     case = _Thd(128, False)
-    g, pack, out, scale_t = case.graph(None, None)
-    scale_t.set_is_pass_by_value(False)
+    g, pack, out, scale_t = case.graph(None, None, device=True)
     g.validate()
     g.build_operation_graph()
     facts = ga.analyze(g)
-    assert facts.dynamic_scale and ga.runtime_scale_decline(facts) is not None
+    assert facts.dynamic_scale and ga.device_scale(facts)
+    assert ga.runtime_scale_decline(facts) is not None and ga.runtime_scale_decline(facts, device_ok=True) is None
+    rows = {spec.name: spec for spec in ENGINE_SPECS}
+    assert rows["sdpa_fwd_sm100_d128_multi_q"].capabilities.device_scale
+    wide, _, _, _ = _Thd(256, False).graph(None, None, device=True)
+    wide.validate()
+    wide.build_operation_graph()
+    reason = mismatch(rows["sdpa_fwd_sm100_d256_lookahead"].capabilities, ga.analyze(wide), None)
+    assert reason is not None and "device-resident" in reason, reason
 
 
 # TransformerEngine's packed QKV layouts: the slices of one buffer it binds AS THEY ARE, (B, S, H, D) or (S, B, H, D)

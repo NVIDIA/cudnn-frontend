@@ -843,7 +843,12 @@ def _kernel(
     kv_mask_tensor: Optional[cute.Tensor] = None,
     inv_scale_softmax: Optional[cutlass.Float32] = None,
     thd_origins: Optional[cute.Tensor] = None,
+    # A device-resident FP32 attn_scale (APPENDED; None folds the load out): the host passes log2(e) as scale_softmax_log2
+    # and every thread scales it by the loaded value, whose sign and zero the runtime-scale helpers then handle.
+    attn_scale_tensor: Optional[cute.Tensor] = None,
 ) -> None:
+    if cutlass.const_expr(attn_scale_tensor is not None):
+        scale_softmax_log2 = scale_softmax_log2 * cutlass.Float32(cutlass.make_array_view(attn_scale_tensor)[0])
     if cutlass.const_expr(PARAMS.thd_batch_one):
         # Specialize only declared batch capacity; Q/KV lengths remain live.
         n_batch = cutlass.Int32(1)
@@ -4355,6 +4360,7 @@ def _host(
     inv_scale_softmax: cutlass.Float32,
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
+    attn_scale_ptr: Optional[cute.Pointer] = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """Host entry: device pointers, runtime extents and strides in, TMA encodes and launches out.
@@ -4599,6 +4605,7 @@ def _host(
         kv_mask_tensor,
         inv_scale_arg,
         thd_origins=origins if cutlass.const_expr(thd_origin_ptrs is not None) else None,
+        attn_scale_tensor=(cute.make_tensor(attn_scale_ptr, cute.make_layout((1,), stride=(1,))) if cutlass.const_expr(attn_scale_ptr is not None) else None),
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
@@ -4623,6 +4630,7 @@ def compile(  # noqa: A001
     has_bias: bool = False,
     has_kv_mask: bool = False,
     thd_origin_specs=None,
+    has_device_scale: bool = False,
 ) -> Callable:
     """Compile the host entry for one layout kind.
 
@@ -4673,6 +4681,9 @@ def compile(  # noqa: A001
             f"compile(has_bias={has_bias}, has_kv_mask={has_kv_mask}) disagrees with the module's CFG.BIAS_MODE={CFG.BIAS_MODE} / "
             f"CFG.KV_MASK_FORM={CFG.KV_MASK_FORM}: the TemplateParams decide the traced arm, the key must bind the operands it reads"
         )
+    if has_device_scale and (has_bias or has_kv_mask):
+        # The additive arms fold 1 / scale on the host; a device scale has no host value.  Declined by the engine row first.
+        raise ValueError("a device attn_scale is not wired on the bias / kv_mask arms")
     if _INF_MASK_ARM and (has_score_max or has_score_sum_exp):
         # The -inf body does not publish the true max.  Declined by the engine row (the bias / kv_mask legs select no score flavor); a backstop.
         raise ValueError("score_max / score_sum_exp are not wired on the bias / kv_mask arms")
@@ -4732,6 +4743,7 @@ def compile(  # noqa: A001
             else None
         ),
         thd_origin_specs=thd_origin_specs,
+        attn_scale_ptr=P(cutlass.Float32, 4) if has_device_scale else None,
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
