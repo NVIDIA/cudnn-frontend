@@ -787,9 +787,11 @@ def test_a_rejected_bundle_entry_is_reported_once_naming_the_difference(tmp_path
     monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
     monkeypatch.setattr(cc, "_warned_foreign_environment", False)
     description, data = cc.read_entry(_fake_entry(tmp_path / "producer", dict(manifest, cudnn_frontend="0.9")))
+    other_part = cc.read_entry(_fake_entry(tmp_path / "other_part", dict(manifest, compute_capability="9.0")))
     cc.set_cache_dir(tmp_path / "consumer")
     try:
         with caplog.at_level("WARNING", logger=cc._LOG.name):
+            assert not cc.seed_entry(*other_part)  # a bundle for another part is no reason to warn
             assert not cc.seed_entry(description, data)
             assert not cc.seed_entry(description, data)
     finally:

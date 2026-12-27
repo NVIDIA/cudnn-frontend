@@ -1058,7 +1058,7 @@ def seed_entry(description: Dict[str, Any], data: bytes, device: Optional[int] =
         or record.get("schema") != _SCHEMA
     ):
         _count("seed_rejected")
-        if isinstance(environment, dict) and environment != manifest:
+        if isinstance(environment, dict) and environment != manifest and all(environment.get(k) == manifest.get(k) for k in _IDENTITY_FIELDS):
             _warn_once(
                 "a compiled-kernel bundle entry was built under another environment (%s) and is ignored, so its kernels compile "
                 "on first use. Rebuild the bundle with the installed versions.",
