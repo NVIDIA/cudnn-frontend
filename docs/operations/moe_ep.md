@@ -626,7 +626,10 @@ the instance; quantize directly into the input pairs and bind the returned outpu
 tensors in the public output bundles. The caller allocates the remaining
 entries of the requirements mapping (or calls `op.alloc_training_forward_outputs()`
 and `op.alloc_training_backward_outputs()` to construct properly bound and
-strided bundles directly). cuDNN validates exact shape, stride,
+strided bundles directly). For MXFP8 the symmetric output and gradients are
+shared between bundles. Copy any results needed after the next call. BF16
+training binds only the symmetric forward output and does not support
+backward allocation. cuDNN validates exact shape, stride,
 dtype, alignment, device, and non-aliasing before launch.
 
 `device=None` binds the current CUDA device. An explicit CUDA device takes
@@ -1149,8 +1152,11 @@ requirements apply.
     `from_master_2d`, `from_logical`, or `from_trtllm`) or logical K-packed
     `MoeEpNvfp4ForwardWeights`. Both `from_master_2d` constructors accept either
     3D `[E, 2I, H]` / `[E, H, I]` CUDA tensors or per-expert sequences (including
-    `torch.nn.ParameterList`) of `E` 2D CUDA tensors `(2I, H)` / `(H, I)`, viewing
-    contiguous 16-byte-aligned slabs zero-copy without stacking.
+    `torch.nn.ParameterList`) of `E` 2D CUDA tensors `(2I, H)` / `(H, I)`. Each
+    sequence must use one dtype and device. Adjacent, contiguous expert slices
+    in order share a 16-byte-aligned slab without copying. Separate allocations,
+    reordered, misaligned or lazy-negative slices and non-contiguous views
+    use a temporary stack. The factories stage one projection at a time.
   - `nvfp4_fused_forward=False`: uses the unfused NVFP4 forward requiring `H` and
     `I` divisible by 32 and logical `MoeEpNvfp4ForwardWeights` (allocating full
     routed-capacity `fc1_a`/`fc1_sfa`).

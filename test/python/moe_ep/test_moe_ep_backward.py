@@ -555,7 +555,7 @@ def test_training_bundle_fields_match_public_contracts():
 @pytest.mark.L0
 def test_alloc_training_outputs_mxfp8_and_bf16_contracts(monkeypatch):
     """Verify alloc_training_forward_outputs / alloc_training_backward_outputs for MXFP8 and BF16."""
-    import cudnn.moe_ep.api as api_module
+    from cudnn.moe_ep import _types
 
     seen_devices = []
 
@@ -564,7 +564,7 @@ def test_alloc_training_outputs_mxfp8_and_bf16_contracts(monkeypatch):
         shape, stride, dtype, _ = spec
         return torch.empty_strided(shape, stride, dtype=dtype, device="cpu")
 
-    monkeypatch.setattr(api_module, "_alloc_training_tensor", fake_alloc)
+    monkeypatch.setattr(_types, "_alloc_training_tensor", fake_alloc)
     fake_cuda = torch.device("cuda", 0)
 
     op_mxfp8 = MoeEp(_training_public_config())
@@ -3009,13 +3009,13 @@ def test_blackwell_ep1_backward_after_batch_invariant_forward_matches_reference(
 
     config = _training_public_config(batch_invariant=True, operand_format=operand_format, max_tokens_per_rank=tokens, physical_recv_pool_rows=None)
     with MoeEp(config) as op:
-        requirements = op.prepare_training(device=device)
+        op.prepare_training(device=device)
         source = _fixed_training_weights(args)
         forward, backward = _allocate_training_weight_staging(source)
         weights = op.pack_forward_weights(source[0], out=forward), op.pack_backward_weights(source[1], out=backward)
 
         def run(dy):
-            outputs = _allocate_stateless_training_outputs(requirements, device, op.training_symmetric_buffers())
+            outputs = op.alloc_training_forward_outputs(), op.alloc_training_backward_outputs()
             y, dx, dprob, operands = _run_stateless_training_step(op, args, dy, weights, outputs)
             _assert_matches_reference(y, expected_y)
             # FP32 dprob uses atomic reductions and is checked numerically on each launch.

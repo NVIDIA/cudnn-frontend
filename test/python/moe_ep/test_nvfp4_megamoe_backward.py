@@ -1795,6 +1795,19 @@ def test_nvfp4_megamoe_public_output_allocators_and_optional_backward_out(recomp
         assert ops_in_auto is None
         assert_bitwise(dict(dx=dx_in_auto, dp=dp_in_auto, dw1=dw1_in_auto, dw2=dw2_in_auto), ref_inline)
 
+        # Captured allocations must keep the deferred operands alive until WGrad reads them.
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph):
+                dx_graph, dp_graph, ops_graph = op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, **fw_kw)
+                op.training_wgrad(ops_graph, dw1=dw1_auto, dw2=dw2_auto)
+            dw1_auto.fill_(float("nan"))
+            dw2_auto.fill_(float("nan"))
+            graph.replay()
+            assert_bitwise(dict(dx=dx_graph, dp=dp_graph, dw1=dw1_auto, dw2=dw2_auto), ref_deferred)
+        finally:
+            graph.reset()
+
         # Validation with out=None preserves input-first exception ordering and allocates zero outputs on failure.
         alloc_calls = 0
         orig_alloc = op._training_state.alloc_backward_outputs
@@ -1817,6 +1830,12 @@ def test_nvfp4_megamoe_public_output_allocators_and_optional_backward_out(recomp
             if recompute_fc1:
                 with pytest.raises(ValueError, match="forward_weights"):
                     op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec)
+            with pytest.raises(ValueError, match="alias"):
+                overlap_dw2 = dw1_in_auto.flatten()[: dw2_in_auto.numel()].view_as(dw2_in_auto)
+                op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, dw1=dw1_in_auto, dw2=overlap_dw2, **fw_kw)
+            with pytest.raises(ValueError, match="alias"):
+                overlap_dy = dw1_in_auto.view(torch.bfloat16).flatten()[: dy.numel()].view_as(dy)
+                op.training_backward(overlap_dy, topk_idx, topk_weights, weights=bw, forward_record=rec, dw1=dw1_in_auto, dw2=dw2_in_auto, **fw_kw)
             assert alloc_calls == 0
         finally:
             op._training_state.alloc_backward_outputs = orig_alloc
@@ -1829,11 +1848,14 @@ def test_nvfp4_megamoe_public_output_allocators_and_optional_backward_out(recomp
         op.alloc_training_backward_outputs()
 
 
-def test_nvfp4_megamoe_from_master_2d_per_expert_sequences():
+def test_nvfp4_megamoe_from_master_2d_per_expert_sequences(monkeypatch):
     """Verify per-expert Sequence/ParameterList inputs and zero-copy slab detection in from_master_2d."""
     _require_sm100()
     from cudnn.moe_ep import MoeEpNvfp4FusedForwardWeights
-    from cudnn.moe_ep._types import _coerce_master_weights
+    from cudnn.moe_ep._types import _inspect_master_weights, _materialize_master_weights
+
+    def coerce(weights):
+        return _materialize_master_weights(_inspect_master_weights(weights)[2])
 
     torch.manual_seed(123)
     e, h, i = 4, 256, 256
@@ -1854,7 +1876,7 @@ def test_nvfp4_megamoe_from_master_2d_per_expert_sequences():
 
     # Zero-copy slab detection must preserve exact storage pointer and base address.
     for seq, expected in ((w1_slab_list, w1), (w2_slab_tuple, w2), (w1_param_list, w1), (w2_param_list, w2)):
-        coerced = _coerce_master_weights(seq)
+        coerced = coerce(seq)
         assert coerced.shape == expected.shape and coerced.is_contiguous()
         assert coerced.data_ptr() == expected.data_ptr()
         assert coerced.untyped_storage().data_ptr() == expected.untyped_storage().data_ptr()
@@ -1897,6 +1919,10 @@ def test_nvfp4_megamoe_from_master_2d_per_expert_sequences():
         g.replay()
         torch.cuda.synchronize()
         assert_packs_equal(fw_g, bw_g, fw_ref_fused, bw_ref_fused)
+        w1.neg_()
+        g.replay()
+        assert_packs_equal(fw_g, bw_g, *MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=True))
+        w1.neg_()
     finally:
         g.reset()
 
@@ -1904,7 +1930,7 @@ def test_nvfp4_megamoe_from_master_2d_per_expert_sequences():
     #    and misaligned flat-buffer slices must safely fall back to stacking and match bitwise.
     w1_sep = [t.clone() for t in w1.unbind(0)]
     w2_sep = [t.clone() for t in w2.unbind(0)]
-    assert _coerce_master_weights(w1_sep).data_ptr() != w1_sep[0].data_ptr()
+    assert coerce(w1_sep).data_ptr() != w1_sep[0].data_ptr()
     assert_packs_equal(*MoeEpNvfp4ForwardWeights.from_master_2d(w1_sep, w2_sep, fused_forward=True), fw_ref_fused, bw_ref_fused)
     assert_packs_equal(MoeEpNvfp4FusedForwardWeights.from_master_2d(w1_sep, w2_sep), None, fw_only_ref, None)
 
@@ -1913,7 +1939,8 @@ def test_nvfp4_megamoe_from_master_2d_per_expert_sequences():
     assert not w1_noncontig[0].is_contiguous()
     assert_packs_equal(*MoeEpNvfp4ForwardWeights.from_master_2d(w1_noncontig, w2_noncontig, fused_forward=True), fw_ref_fused, bw_ref_fused)
 
-    w1_partial_neg = [-w1[0], w1[1], -w1[2], w1[3]]
+    w1_partial_neg = [torch._neg_view(w1[0]), w1[1], torch._neg_view(w1[2]), w1[3]]
+    assert w1_partial_neg[0].is_neg()
     w1_partial_neg_ref = torch.stack([t.resolve_neg() for t in w1_partial_neg], dim=0)
     assert_packs_equal(
         *MoeEpNvfp4ForwardWeights.from_master_2d(w1_partial_neg, w2_slab_tuple, fused_forward=True),
@@ -1921,7 +1948,7 @@ def test_nvfp4_megamoe_from_master_2d_per_expert_sequences():
     )
 
     w1_dup = [w1[0], w1[0], w1[0], w1[0]]
-    assert _coerce_master_weights(w1_dup).data_ptr() != w1[0].data_ptr()
+    assert coerce(w1_dup).data_ptr() != w1[0].data_ptr()
     assert_packs_equal(
         *MoeEpNvfp4ForwardWeights.from_master_2d(w1_dup, w2_slab_tuple, fused_forward=True),
         *MoeEpNvfp4ForwardWeights.from_master_2d(torch.stack(w1_dup, dim=0), w2, fused_forward=True),
@@ -1930,7 +1957,7 @@ def test_nvfp4_megamoe_from_master_2d_per_expert_sequences():
     w1_misaligned_3d = flat_w1[1 : 1 + w1_elems].view(e, 2 * i, h)
     assert w1_misaligned_3d.data_ptr() % 16 != 0
     w1_misaligned_list = list(w1_misaligned_3d.unbind(0))
-    coerced_misaligned = _coerce_master_weights(w1_misaligned_list)
+    coerced_misaligned = coerce(w1_misaligned_list)
     assert coerced_misaligned.data_ptr() % 16 == 0 and coerced_misaligned.data_ptr() != w1_misaligned_3d.data_ptr()
     assert_packs_equal(
         *MoeEpNvfp4ForwardWeights.from_master_2d(w1_misaligned_list, w2_slab_tuple, fused_forward=True),
@@ -1957,22 +1984,25 @@ def test_nvfp4_megamoe_from_master_2d_per_expert_sequences():
             MoeEpNvfp4FusedForwardWeights.from_master_2d(bad, w2_slab_tuple)
 
     # Pre-materialization validation: invalid norms or mismatched w2 must not trigger torch.stack on w1_sep.
-    orig_stack = torch.stack
-    stack_called = False
+    def unexpected_stack(*args, **kwargs):
+        pytest.fail("invalid master weights must fail before torch.stack")
 
-    def spy_stack(*args, **kwargs):
-        nonlocal stack_called
-        stack_called = True
-        return orig_stack(*args, **kwargs)
+    monkeypatch.setattr(torch, "stack", unexpected_stack)
+    with pytest.raises(ValueError):
+        MoeEpNvfp4ForwardWeights.from_master_2d(w1_sep, w2_sep[:-1], fused_forward=True)
+    with pytest.raises(ValueError):
+        MoeEpNvfp4ForwardWeights.from_master_2d(w1_sep, w2_sep, w1_norm=-1.0, fused_forward=True)
+    with pytest.raises(ValueError):
+        MoeEpNvfp4FusedForwardWeights.from_master_2d(w1_sep, w2_sep, input_norm=torch.ones((2,), device=dev))
+    for factory in (MoeEpNvfp4ForwardWeights.from_master_2d, MoeEpNvfp4FusedForwardWeights.from_master_2d):
+        with pytest.raises(ValueError, match="contiguous"):
+            factory(w1_sep, w2.transpose(1, 2))
+        with pytest.raises(ValueError, match="align"):
+            factory(w1_misaligned_3d, w2_sep)
+        with pytest.raises(ValueError, match="bf16/fp16/fp32"):
+            factory(w1_sep, w2.int())
 
-    torch.stack = spy_stack
-    try:
-        with pytest.raises(ValueError):
-            MoeEpNvfp4ForwardWeights.from_master_2d(w1_sep, w2_sep[:-1], fused_forward=True)
-        with pytest.raises(ValueError):
-            MoeEpNvfp4ForwardWeights.from_master_2d(w1_sep, w2_sep, w1_norm=-1.0, fused_forward=True)
-        with pytest.raises(ValueError):
-            MoeEpNvfp4FusedForwardWeights.from_master_2d(w1_sep, w2_sep, input_norm=torch.ones((2,), device=dev))
-        assert not stack_called
-    finally:
-        torch.stack = orig_stack
+        # Expanded views expose an invalid CUDA grid without allocating large weights.
+        too_wide = 65536 * 128
+        with pytest.raises(ValueError, match="grid"):
+            factory([w1[0, :1, :1].expand(256, too_wide)], [w2[0, :1, :1].expand(too_wide, 128)])

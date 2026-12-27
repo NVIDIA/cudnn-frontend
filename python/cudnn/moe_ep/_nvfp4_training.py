@@ -18,6 +18,7 @@ from ._config import _required_padded_rows, MoeEpFc1WeightLayout
 from ._math import positive_fp32
 from ._nvfp4 import TileGemm, mma_operand
 from ._types import (
+    _alloc_training_bundle,
     MoeEpNvfp4BackwardWeights,
     MoeEpNvfp4ForwardWeights,
     MoeEpNvfp4FusedForwardWeights,
@@ -715,18 +716,10 @@ class Nvfp4Training:
         return {**self.buffers, "backward_input": self.exchange.dy, "dprob": self.exchange.dp}
 
     def alloc_backward_outputs(self, *, inline_wgrad: bool = False) -> MoeEpTrainingBackwardOutputs:
+        requirements = self.requirements
         if inline_wgrad:
-            names = ("grad_activation", "dprob")
-        else:
-            names = tuple(f.name for f in fields(MoeEpTrainingBackwardOutputs) if f.name in self.requirements)
-        tensors = {}
-        for name in names:
-            shape, stride, dtype, alignment = self.requirements[name]
-            tensor = torch.empty_strided(shape, stride, dtype=dtype, device=self.device)
-            if alignment > 1 and tensor.data_ptr() % alignment:
-                raise RuntimeError(f"training output {name} is not {alignment}-byte aligned")
-            tensors[name] = tensor
-        return MoeEpTrainingBackwardOutputs(**tensors)
+            requirements = {name: requirements[name] for name in ("grad_activation", "dprob")}
+        return _alloc_training_bundle(MoeEpTrainingBackwardOutputs, requirements, self.device)
 
     def validate_bundle(self, bundle, cls, *, retained=False, inline_wgrad=False):
         if not isinstance(bundle, cls):
@@ -960,12 +953,11 @@ class Nvfp4Training:
             if isinstance(rng_val, bool) or not isinstance(rng_val, int) or not (0 <= rng_val <= 0x7FFFFFFF):
                 raise ValueError(f"{rng_name} must be an integer in [0, 2**31 - 1]; got {rng_val!r}")
         saved = self.validate_bundle(record, MoeEpTrainingForwardOutputs, retained=True)
-        auto_alloc_out = out is None
-        if auto_alloc_out:
+        if out is None:
+            out_targets = {}
             inline_only = dw1 is not None
-            writable = None
         else:
-            writable = self.validate_bundle(out, MoeEpTrainingBackwardOutputs, inline_wgrad=dw1 is not None)
+            out_targets = self.validate_bundle(out, MoeEpTrainingBackwardOutputs, inline_wgrad=dw1 is not None)
             inline_only = out.fc1_b is None
         capturing = torch.cuda.is_current_stream_capturing()
         if inline_only and not self.fused_grouped_out and self._inline_fallback_wgrad is None and capturing:
@@ -977,24 +969,23 @@ class Nvfp4Training:
         divisor2 = None if w2_norm_t else positive_fp32(self.path.dy_norm * weights.w2_norm, "FC2 dgrad divisor")
         if self.recompute_fc1 and forward_weights is None:
             raise ValueError("recompute_fc1=True requires forward_weights to be passed to training_backward")
-        fw_tensors = self.check_weight(forward_weights, False) if self.recompute_fc1 else None
         if dw1 is not None:
             self.check_gradients(dw1, dw2)
-        validate_training_non_aliasing(saved)
-        if auto_alloc_out:
-            out = self.alloc_backward_outputs(inline_wgrad=inline_only)
-            writable = self.validate_bundle(out, MoeEpTrainingBackwardOutputs, inline_wgrad=inline_only)
-        out_targets = dict(writable)
-        if dw1 is not None:
             out_targets["dw1"] = dw1
             out_targets["dw2"] = dw2
         validate_training_non_aliasing(out_targets)
+        validate_training_non_aliasing(saved)
         # Read-only inputs (including dy aliasing saved record.output, e.g. y.backward(y.detach()))
         # may overlap each other, but must never overlap any writable backward output or wgrad target.
         readonly_inputs = dict(saved, dy=dy, ids=ids, prob=prob, **weight_tensors)
         validate_readonly_against_outputs(readonly_inputs, out_targets)
         if self.recompute_fc1:
+            fw_tensors = self.check_weight(forward_weights, False)
             validate_readonly_against_outputs(dict(fw_tensors, fc31_alpha=forward_weights.fc31_alpha), out_targets)
+        # Fresh buffers cannot overlap live inputs. Reject all caller-owned
+        # aliases before allocating even the minimal inline bundle.
+        if out is None:
+            out = self.alloc_backward_outputs(inline_wgrad=inline_only)
         if dw1 is not None and accumulate_wgrad:
             for g_op in self.grouped:
                 g_op.prepare_accumulate()
