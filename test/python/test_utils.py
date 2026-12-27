@@ -125,15 +125,3 @@ class OperandGpuNotCurrent:
     def expected_events(self):
         """One compile and one launch, both with the operands' GPU current, the launch on its current stream."""
         return [("compile", self.operand), ("launch", self.operand, [torch.cuda.current_stream(self.operand).cuda_stream])]
-
-
-def skip_if_backend_guards_dense_overrides():
-    """Skip a test that pins a backend plan on a dense half-precision SDPA forward graph with shape overrides where
-    ``cudnn.sdpa.fwd.backend_guard`` keeps the backend off such graphs (cc 8.x below the recorded fix)."""
-    import pytest
-    import cudnn
-    from cudnn.sdpa.fwd import backend_guard
-
-    fixed_in = backend_guard.DENSE_OVERRIDE_WRONG_O_FIXED_IN
-    if torch.cuda.get_device_capability() in backend_guard.DENSE_OVERRIDE_WRONG_O_DEVICES and (fixed_in is None or cudnn.backend_version() < fixed_in):
-        pytest.skip(f"cuDNN {cudnn.backend_version()} is not consulted for dense shape-override graphs on this part (backend_guard)")

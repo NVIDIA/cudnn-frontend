@@ -39,7 +39,7 @@ import torch
 import cudnn
 from cudnn._pygraph import pygraph
 from cudnn.engines import is_python_engine
-from test_utils import skip_if_backend_guards_dense_overrides
+from cudnn.sdpa.fwd import backend_guard
 
 if not torch.cuda.is_available():
     pytest.skip("needs a CUDA GPU", allow_module_level=True)
@@ -54,6 +54,14 @@ S_MAX = 256
 DT = cudnn.data_type.HALF
 _SCALE = 1.0 / math.sqrt(D)
 _ATOL = 5e-3
+
+
+def skip_if_backend_guards_dense_overrides():
+    """Skip a test that pins a backend plan on a dense half-precision forward graph with shape overrides where
+    ``backend_guard`` keeps the backend off such graphs (cc 8.x below the recorded fix)."""
+    fixed_in = backend_guard.DENSE_OVERRIDE_WRONG_O_FIXED_IN
+    if torch.cuda.get_device_capability() in backend_guard.DENSE_OVERRIDE_WRONG_O_DEVICES and (fixed_in is None or cudnn.backend_version() < fixed_in):
+        pytest.skip(f"cuDNN {cudnn.backend_version()} is not consulted for dense shape-override graphs on this part (backend_guard)")
 
 
 def _reference(q, k, v, causal):

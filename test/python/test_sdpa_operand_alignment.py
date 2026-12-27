@@ -24,7 +24,7 @@ import torch
 import cudnn
 from cudnn._pygraph import pygraph
 from cudnn.engines import is_python_engine
-from test_utils import skip_if_backend_guards_dense_overrides
+from test_sdpa_shape_override_contract import skip_if_backend_guards_dense_overrides
 
 if not torch.cuda.is_available():
     pytest.skip("needs a CUDA GPU", allow_module_level=True)
