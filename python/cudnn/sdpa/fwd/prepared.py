@@ -863,6 +863,9 @@ def device_scale_address(spec, f: Optional[BufferFacts]) -> int:
         raise ValueError("cudnn.sdpa: this plan reads attn_scale from device memory; bind a CUDA FP32 (1, 1, 1, 1) tensor")
     if f.dtype != "float32" or f.numel != 1:
         raise ValueError(f"cudnn.sdpa: a device attn_scale must be one FP32 element; got {f.dtype} {f.shape}")
+    if 0 <= f.span < 1:
+        # An override can describe an empty producer as one element; the kernel loads element 0 unconditionally.
+        raise ValueError(f"cudnn.sdpa: a device attn_scale's producer spans {f.span} elements; the kernel reads one")
     _on_plan_device(spec, "attn_scale", f)
     if f.ptr % _ALIGN_F32:
         raise ValueError("cudnn.sdpa: a device attn_scale must be 4-byte aligned")

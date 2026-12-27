@@ -4379,7 +4379,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
 
         if self.device_scale:
             # The kernel multiplies the template's scale by the loaded one, so the template carries scale 1.
-            self._not_implemented_error_if(self.scale_softmax is not None, "a device_scale specialization takes no constructor scale_softmax")
+            self._not_implemented_error_if(self._scale_softmax_requested, "a device_scale specialization takes no constructor scale_softmax")
             self.scale_softmax = 1.0
         elif self.scale_softmax is None:
             self.scale_softmax = 1.0 / math.sqrt(d_qk)
@@ -5856,6 +5856,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             "attn_scale_tensor is required by a device_scale specialization and taken by no other",
         )
         self._value_error_if(self.device_scale and scale_softmax is not None, "a device_scale specialization takes no host scale_softmax")
+        self._value_error_if(
+            attn_scale_tensor is not None and attn_scale_tensor.is_neg(),
+            "attn_scale_tensor has torch's lazy negative bit set (its storage holds the opposite sign); pass attn_scale_tensor.resolve_neg()",
+        )
         if self.device_scale:
             # The kernel multiplies log2(e) by the loaded scale; its sign and zero are handled on the device.
             scale_val = 1.0

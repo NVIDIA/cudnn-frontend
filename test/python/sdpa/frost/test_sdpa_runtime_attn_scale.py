@@ -435,6 +435,32 @@ def test_dense_device_scale_on_the_multi_q_row(feature):
             _check(live, {name: want[name][b] for name in want}, f"{engine} dense {feature} device scale {scale:+.4f} batch {b}")
 
 
+@pytest.mark.L0
+def test_device_scale_refuses_a_producer_shorter_than_one_element():
+    """An override can describe an empty FP32 producer as the (1, 1, 1, 1) scale: the address is aligned and non-null but
+    spans no element, and the kernel loads element 0 unconditionally. Reading the scale refuses it; a producer of one
+    element, and a bare address of unknown span, pass. Host metadata only: nothing is launched."""
+    from types import SimpleNamespace
+
+    from cudnn import _pybind_module as native
+    from cudnn.sdpa.fwd.prepared import DeviceScale
+
+    spec, addr, unit = SimpleNamespace(device_index=0), 0x10000, [1, 1, 1, 1]
+    reader = DeviceScale.__new__(DeviceScale)
+    reader._index = 0
+
+    def read(shape, span_bytes):
+        pack = native.VariantPackNative(1)
+        pack.set_operand(0, addr, shape, [1] * len(shape), 2, 32, 1, span_bytes, 2, 0)  # FP32 on CUDA device 0
+        pack.override_operand(0, unit, unit, 2, 32, 1)
+        return reader.read(spec, SimpleNamespace(native=pack))
+
+    with pytest.raises(ValueError, match="spans 0 elements"):
+        read([0], 0)
+    assert read(unit, 4) == addr
+    assert read(unit, -1) == addr
+
+
 @requires_dsl
 @pytest.mark.L0
 def test_device_resident_scale_rows():
