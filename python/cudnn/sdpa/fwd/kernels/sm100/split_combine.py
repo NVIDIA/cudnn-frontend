@@ -4039,6 +4039,8 @@ def compile_ptr(
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
+        # The combine bakes no device fact: the key names its form, and the grid choice is a runtime compare.
+        portable=True,
         symbol="frost_sdpa_fwd_combine_ptr",
         **({"sinks_ptr": P(cutlass.Float32)} if (has_sink and (packed or quantized)) else {}),
         **({"q_lens_ptr": P(cutlass.Int32)} if (has_q_lens and quantized) else {}),

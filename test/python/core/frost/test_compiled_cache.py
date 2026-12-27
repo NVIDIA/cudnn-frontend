@@ -675,6 +675,11 @@ def _fake_entry(root, manifest, key="k|kernel|--enable-tvm-ffi"):
     return entry
 
 
+def _loaded_from(entry):
+    """A stand-in for a kernel reloaded from ``entry``."""
+    return type("Loaded", (), {"_compiled_cache_entry": str(entry)})()
+
+
 @pytest.mark.cpu_only_test
 def test_a_reloaded_kernel_names_the_kernels_it_launches(tmp_path, monkeypatch):
     """The launch-facts symbols of a compiled host function survive the disk round trip, in launch order."""
@@ -710,8 +715,7 @@ def test_a_key_requested_under_both_tiers_is_persisted_and_recorded_under_each(t
 
     def persistent(fn, args, kwargs, *, cache_key, symbol, options, portable=False):
         tiers.append(portable)
-        _fake_entry(tmp_path, manifests[portable])
-        return object()
+        return _loaded_from(_fake_entry(tmp_path, manifests[portable]))
 
     monkeypatch.setattr(cc, "_compile_persistent", persistent)
     monkeypatch.setattr(cc, "memo_enabled", lambda: True)
@@ -753,23 +757,17 @@ def test_seed_installs_an_entry_only_under_an_identical_environment(tmp_path, mo
 
 
 @pytest.mark.cpu_only_test
-def test_record_entries_collects_only_persisted_entries(tmp_path, monkeypatch):
-    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"}
-    monkeypatch.setattr(cc, "environment_manifest", lambda device=None: dict(manifest))
-    cc.set_cache_dir(tmp_path)
-    try:
-        entry = _fake_entry(tmp_path, manifest)
-        with cc.record_entries() as outer:
-            cc._record("k", "kernel", "--enable-tvm-ffi")
-            cc._record("absent", "kernel", "--enable-tvm-ffi")
-            cc._record("k", "kernel", "")  # not exportable: never persisted
-            with cc.record_entries() as inner:
-                cc._record("k", "kernel", "--enable-tvm-ffi")
-            cc._record("k", "kernel", "--enable-tvm-ffi")
-        assert outer == [entry] and inner == [entry]
-        cc._record("k", "kernel", "--enable-tvm-ffi")  # outside any block: a no-op
-    finally:
-        cc.set_cache_dir(None)
+def test_record_entries_collects_only_persisted_entries(tmp_path):
+    entry = _fake_entry(tmp_path, {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"})
+    with cc.record_entries() as outer:
+        cc._record(_loaded_from(entry))
+        cc._record(_loaded_from(tmp_path / "absent"))
+        cc._record(object())  # compiled in process: never persisted
+        with cc.record_entries() as inner:
+            cc._record(_loaded_from(entry))
+        cc._record(_loaded_from(entry))
+    assert outer == [entry] and inner == [entry]
+    cc._record(_loaded_from(entry))  # outside any block: a no-op
 
 
 @pytest.mark.cpu_only_test
@@ -871,6 +869,52 @@ def test_an_environment_pruned_during_the_scan_does_not_fail_the_compile(tmp_pat
     finally:
         cc.set_cache_dir(None)
     assert len(calls) == 1
+
+
+@pytest.mark.cpu_only_test
+def test_a_lookup_root_serves_a_miss_without_copying_or_compiling(tmp_path, monkeypatch):
+    """A read-only bundle directory answers a cache miss in place: nothing compiles and nothing lands in the cache."""
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"}
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
+    monkeypatch.setattr(cc, "_LOOKUP_ROOTS", ())
+    calls = []
+    _fake_compile(monkeypatch, calls)
+    bundle, cache = tmp_path / "bundle", tmp_path / "cache"
+    monkeypatch.setattr(cc, "_try_load", lambda entry, key, symbol: "bundled" if bundle in entry.parents and key == "k" else None)
+    cc.set_cache_dir(cache)
+    try:
+        cc.reset_stats()
+        cc.add_lookup_root(bundle)
+        cc.add_lookup_root(bundle)
+        assert cc.compile_cached(lambda: None, cache_key="k", options="--enable-tvm-ffi") == "bundled"
+        assert calls == [] and cc.stats()["lookup_hits"] == 1 and len(cc._LOOKUP_ROOTS) == 1
+        assert not cache.exists() or not any(p.is_file() for p in cache.rglob("*"))
+        assert cc.compile_cached(lambda: None, cache_key="other", options="--enable-tvm-ffi", symbol="s") is not None
+        assert len(calls) == 1  # a key the bundle lacks still compiles
+    finally:
+        cc.set_cache_dir(None)
+
+
+@pytest.mark.cpu_only_test
+def test_record_entries_names_the_lookup_root_entry_it_loaded(tmp_path, monkeypatch):
+    """A kernel served from a lookup root is recorded at the bundle's entry, so a serialized plan carries it, even when
+    the cache root holds a file for the same key that failed to load."""
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"}
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
+    monkeypatch.setattr(cc, "_LOOKUP_ROOTS", ())
+    monkeypatch.setattr(cc, "memo_enabled", lambda: False)
+    bundle, cache = tmp_path / "bundle", tmp_path / "cache"
+    _fake_entry(cache, manifest)  # present on disk, rejected by the load below
+    served = _fake_entry(bundle, manifest)
+    monkeypatch.setattr(cc, "_try_load", lambda e, key, symbol: _loaded_from(e) if e == served else None)
+    cc.set_cache_dir(cache)
+    try:
+        cc.add_lookup_root(bundle)
+        with cc.record_entries() as used:
+            assert cc.compile_cached(lambda: None, cache_key="k", options="--enable-tvm-ffi")._compiled_cache_entry == str(served)
+        assert used == [served]
+    finally:
+        cc.set_cache_dir(None)
 
 
 @pytest.mark.cpu_only_test
