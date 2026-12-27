@@ -546,12 +546,29 @@ def test_ampere_parts_borrow_the_transferred_studies(part):
             continue
         twin = key[:1] + (part,) + key[2:]
         assert twin not in pt.TABLE, key  # the part answers only through the transfer
+        entry = pt.TRANSFER_RETAINED.get(key, entry)  # a class refit on the base part alone lends the entry the transfer validated
         kept = key[:1] + key[3:9] in held
         held_seen |= {key[:1] + key[3:9]} if kept else set()
         assert (pt._class_entry(twin) is entry) == (entry.study in studies and not kept), key
         assert not kept or pt._class_entry(twin[:2] + ("f16",) + twin[3:]) is None, key  # f16 borrows through the bf16 class
         borrowed |= {entry.study} & studies
     assert borrowed == set(studies) and held_seen == set(held)
+
+
+@pytest.mark.L0
+def test_transfer_retained_entries_answer_the_borrowers_not_the_base_part():
+    """A retained class answers its base part from the table, and its part / dtype borrowers from the entry their transfer study
+    validated (a study in their transfer), never from the base part's newer entry."""
+    assert pt.TRANSFER_RETAINED
+    for key, kept in pt.TRANSFER_RETAINED.items():
+        assert pt._class_entry(key) is pt.TABLE[key] and pt.TABLE[key] != kept, key
+        for part, (base, studies) in pt.PART_TRANSFERS.items():
+            if base == key[1] and kept.study in studies:
+                assert pt._class_entry(key[:1] + (part,) + key[2:]) is kept, (part, key)
+        for (row, dtype), (base, studies) in pt.DTYPE_TRANSFERS.items():
+            twin = key[:2] + (dtype,) + key[3:]
+            if row == key[0] and base == key[2] and kept.study in studies and twin not in pt.TABLE and not pt._timed_in_own_dtype(twin):
+                assert pt._class_entry(twin) is kept, (dtype, key)
 
 
 @pytest.mark.L0
@@ -575,6 +592,7 @@ def test_f16_borrows_the_transferred_studies(row):
         if twin in pt.TABLE:
             assert pt._class_entry(twin) is pt.TABLE[twin], key
             continue
+        entry = pt.TRANSFER_RETAINED.get(key, entry)
         lends = entry.study in studies and not pt._timed_in_own_dtype(twin)
         assert (pt._class_entry(twin) is entry) == lends, key
         borrowed |= {entry.study} if lends else set()
