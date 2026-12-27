@@ -15403,6 +15403,24 @@ The ordinary numerical and integration controls are
 `test_sdpa_graph_analyzer.py`, `test_heuristic_geometry.py` and
 `test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_native_rebind_replay`.
 
+## 2026-12-26 — SM120 additive bias at D64/D72/D80
+
+`test_frost_sdpa_bias_sm120_determinism.py` adds eight L0 cases, D64 M128
+causal and D80 M64 dense, over both input and bias dtypes;
+`test_frost_sdpa_bias_sm120_stress.py` adds a BF16 D64 case. On RTX PRO 6000
+Blackwell Server Edition (cc 12.0, 188 SMs), driver API 13050, Torch
+2.14.1+cu130, cuDNN 9.30.0, CuTe DSL 4.8.0 (CUDA 13.4 compiler):
+
+| Scope | Result |
+|---|---|
+| bias, determinism, API contract and analyzer suites, all levels | 722 passed, 16 skipped |
+| three warm/poisoned stress cases | 3 passed; zero wrong of 3000 + 3000 launches each |
+
+The 16 skips are golden comparisons: this runtime has no committed key, and
+no goldens were recorded. Their replay, batch-isolation and FP64 reference
+checks ran and passed before the skip. Strict golden qualification on the
+`0c261da063500aab` runtime and D72 replay coverage are unverified.
+
 ## SM90 explicit D64 forward owners (2026-11-14)
 
 This implementation-isolation batch moves exact D64/V64 graph records to

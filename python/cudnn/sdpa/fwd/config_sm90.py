@@ -771,7 +771,7 @@ class TemplateParams:
     # api_dsl.D128_CLAIM_MIN_ROUNDS rounds of items per CTA. D512 refuses it.
     causal_claim: int = 0
     # Additive score bias, appended so every earlier specialization keeps its defaults. ``has_bias`` binds one
-    # [1|B, 1|H_q, S_q, S_kv] operand (key dim contiguous) whose element is added to scale * Q.K in natural units before
+    # [1|B, 1|H_q, 1|S_q, S_kv] operand (key dim contiguous) whose element is added to scale * Q.K in natural units before
     # masking and softmax (SDPA Rule S17); ``bias_fp32`` loads it as FP32 instead of the Q/K/V dtype. The bias leg is
     # dense, nonpaged, unsplit and unpacked, and FP32 only on the D512 body below its 512-column storage (a staged FP32
     # tile fits beside neither that storage nor the D128 template's, D128_NOT_SERVED); validate_params refuses the rest.

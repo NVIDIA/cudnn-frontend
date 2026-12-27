@@ -1657,10 +1657,12 @@ KV-mask vector, the one-CTA D192/V128 plan with a bias, other runtimes and
 cross-GPU byte identity are unverified. The backward of a graph with a bias is
 described under the SM100 D256 backward section below.
 
-## SM120 D128 additive-bias forward
+## SM120 D64/D72/D80/D128 additive-bias forward
 
 FP16/BF16 dense D128 forward with FP32 or matching-input bias is repeatable
 and batch invariant for the tested fixed M64 dense and M128 causal plans.
+The same holds for D64 (M128 causal) and D80 (M64 dense); D72 is
+unverified for repeatability and checked for numerics only.
 O and FP32 Stats preserve their bytes across fresh allocations, concurrent
 work, isolated/reordered/duplicated batches, changed neighbors and CUDA Graph
 replay on SM120 (cc 12.0). The M128 path also passes sustained K/V stage-refill

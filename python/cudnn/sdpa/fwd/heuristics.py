@@ -4038,17 +4038,16 @@ def _split_points(
     if (
         _sm100_f16(caps, facts)
         and _selected_d_shape(caps, facts) == (128, 128)
-        and sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) == 8
-        # the measured domain: eight live columns, single-token D128 / D128 decode over the whole cache (no top-left causal diagonal or
-        # band, which leaves only the first keys visible), no window or sink, every unit owning its KV head's stream (packed, or MHA);
-        # an unpacked GQA unit shares the stream with its group's other heads, and that sharing is not modeled
-        and facts.s_q == 1
-        and (facts.d_qk, facts.d_v) == (128, 128)
-        # (a right bound reaching the last key binds nothing)
-        and (facts.bottom_right or not (facts.causal or (facts.right_band_widening and (facts.right_bound or 0) < facts.s_kv - 1)))
+        and sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) in (8, 16)
+        and (
+            sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) == 8
+            or (facts.b * (facts.h_q // swap_pack_g) <= _D128_SWAP_AB_FUSED_PRICED_UNITS and any(sm == sm_count for sm, _ in FUSED_D128_SWAP_AB_UNIT_BOUND))
+        )
+        # the measured domain: eight live columns, or sixteen up to the priced units on a part with fitted reduce rows; every unit
+        # owning its KV head's stream (packed, or MHA): an unpacked GQA unit shares the stream with its group's other heads, and
+        # that sharing is not modeled
+        and _d128_full_cache_decode(facts)
         and swap_pack_g * facts.h_kv == facts.h_q
-        and facts.window_left is None
-        and not facts.has_sink
     ):
         # The D128 swap-AB decode tile is the d256 decode tile's machine at half the bytes per KV tile: one CTA per
         # (KV-head group, batch, split) streaming 128-key tiles, HBM-bound. The shared wave model (fitted on the single-Q
@@ -4062,8 +4061,13 @@ def _split_points(
             combine_grid=(int(facts.b), int(facts.h_q), int(facts.s_q)),
             stream_bytes=facts.d_v / 256,
         )
-        eager = choose_decode_tile_split_kv(**geometry, launch_cost=decode_tile_split_launch_cost(caps))
+        eager_cost = decode_tile_split_launch_cost(caps)
+        eager = choose_decode_tile_split_kv(**geometry, launch_cost=eager_cost)
         captured = choose_decode_tile_split_kv(**geometry, launch_cost=0.0)
+        if pack_g > 1 and _decode_tile_blackwell_line(geometry["device_cc"]):
+            # priced at the swap-AB tile the resolved set carries, not this policy set's tile_m
+            eager = _d128_swap_ab_fused_split(facts, geometry["q_tile"], geometry, eager, eager_cost)
+            captured = _d128_swap_ab_fused_split(facts, geometry["q_tile"], geometry, captured, 0.0)
         lead, runner = (captured, eager) if facts.cuda_graph_replay else (eager, captured)
         points = [lead]
         for split in (runner, no_split):
@@ -5335,6 +5339,19 @@ def resolve_sm100_half_multi_q_geometry(facts, knobs, *, d_flavor):
     return Geometry(d_flavor=d_flavor, cga=cga, tile_n=tile_n)
 
 
+def _d128_full_cache_decode(facts) -> bool:
+    """A single-token D128 / D128 decode over the whole cache: no top-left causal diagonal or band (which leaves only the
+    first keys visible; a right bound reaching the last key binds nothing), no window and no sink. The domain the D128
+    swap-AB split model and its reduce rows were measured in."""
+    return (
+        facts.s_q == 1
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and (facts.bottom_right or not (facts.causal or (facts.right_band_widening and (facts.right_bound or 0) < facts.s_kv - 1)))
+        and facts.window_left is None
+        and not facts.has_sink
+    )
+
+
 def sm100_d128_paged_swap_ab(facts, s_q: int, group: int, cga: Optional[int]) -> int:
     """The live Q columns of the swap-AB decode tile (sm100/d256_f16_swap_ab at head_dim 128) a D128 half set of ``s_q``
     rows x the packed ``group`` at ``cga`` runs on, 0 when it does not: the body :func:`select_sm100_small_half_geometry`
@@ -5562,8 +5579,54 @@ FUSED_D128_SWAP_AB_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (148, 2): 256,
     (148, 4): 128,
     (148, 8): 64,
+    (148, 16): 12,
+}
+# Rows past what a set outside the single-token full-cache decode (:func:`_d128_full_cache_decode`) was measured at: such a
+# set (MTP, a window) keeps this bound.
+FUSED_D128_SWAP_AB_UNMEASURED_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (148, 16): 8,
 }
+
+
+# The in-launch reduce of the D128 swap-AB tile in lone-CTA tile times, in place of the combine pass (_DECODE_TILE_COMBINE_COST and
+# _DECODE_TILE_COMBINE_PER_SPLIT per partial) and the second launch.
+_D128_SWAP_AB_FUSED_REDUCE_COST = 0.5
+_D128_SWAP_AB_FUSED_PER_SPLIT = 0.14
+# The most grid units (batch x KV heads) at which the reduce is priced and the sixteen-live-column tile takes this split model:
+# past it the reduce at 2 / 4 chunks and the model's shallower G16 splits lose to the two launches.
+_D128_SWAP_AB_FUSED_PRICED_UNITS = 64
+
+
+def _d128_swap_ab_fused_split(facts, tile_m: int, geometry: dict, split: int, launch_cost: float) -> int:
+    """The D128 swap-AB decode split once the in-launch reduce is priced: ``split`` (the two-launch model's pick,
+    :func:`choose_decode_tile_split_kv` on the Blackwell line) or a split the form admits at this launch
+    (:func:`_swap_ab_fused_admitted`), whichever :func:`_decode_tile_cost` prices lower. A form split pays the reduce in place of
+    the combine pass and the second launch; the per-tile streaming and saturation terms are the two-launch model's."""
+    kw = dict(
+        units=geometry["units"],
+        kv_tiles=geometry["kv_tiles"],
+        sm_count=geometry["sm_count"],
+        tile_cost=1.0,
+        launch_cost=launch_cost,
+        per_split=_DECODE_TILE_COMBINE_PER_SPLIT,
+        blackwell=True,
+        stream_bytes=geometry["stream_bytes"],
+    )
+    best, best_cost = split, _decode_tile_cost(split, **kw)
+    if geometry["units"] > _D128_SWAP_AB_FUSED_PRICED_UNITS:
+        return best
+    for s in sorted(s for (sm, s) in FUSED_D128_SWAP_AB_UNIT_BOUND if sm == geometry["sm_count"]):
+        if s <= geometry["kv_tiles"] and _swap_ab_fused_admitted(facts, tile_m, s):
+            cost = (
+                _decode_tile_cost(s, **kw)
+                - _DECODE_TILE_COMBINE_COST
+                - launch_cost
+                + _D128_SWAP_AB_FUSED_REDUCE_COST
+                + s * (_D128_SWAP_AB_FUSED_PER_SPLIT - _DECODE_TILE_COMBINE_PER_SPLIT)
+            )
+            if cost < best_cost:
+                best, best_cost = s, cost
+    return best
 
 
 def _fused_fp8_swap_ab_selected(facts, knobs: SdpaFwdKnobs) -> bool:
@@ -5595,15 +5658,13 @@ def fused_selected(facts, knobs: SdpaFwdKnobs, implementation: Optional[str] = N
     ``implementation`` (the set's resolved geometry) routes the D128 single-Q tile's sets to :func:`_fused_single_q_selected`.
 
     A pure function of the facts, the set and the installed extension: the form's own domain (the swap-AB contract's
-    ``cluster_reduce_decline``: the part, the 16-column tile, 2 .. 8 chunks, one token unit, a head width of whole warps, no fold
+    ``cluster_reduce_decline``: the part, the 16-column tile, 2 .. 16 chunks, one token unit, a head width of whole warps, no fold
     the separate pass carries); an extension
     that binds the reduced launch; the packed whole-group set of any head ratio and token count whose rows fit one tile (an
     unpacked set has no recorded cell and takes the form by an explicit knob only); and at most the recorded cluster count
     of the part for the set's split (``units <= fused_cluster_bound``: past one wave of clusters a chunk that ended would
     hold its SM until its cluster's slowest chunk ends, where the two-launch form frees it at once). The split is the set's
     own, so the summation order of a default plan is what it was."""
-    from .kernels.sm100.d256_f16_swap_ab.contract import cluster_reduce_decline
-    from .kernels.sm100.half_flavor_contract import padded_shape
     from .kernels.sm100.d128_f16_single_q.contract import NAME as SINGLE_Q
     from .kernels.sm100.d128_fp8_swap_ab.contract import NAME as FP8_SWAP_AB
     from .kernels.sm107.d128_fp8_swap_ab.contract import NAME as SM107_FP8_SWAP_AB
@@ -5613,14 +5674,25 @@ def fused_selected(facts, knobs: SdpaFwdKnobs, implementation: Optional[str] = N
     if implementation in (FP8_SWAP_AB, SM107_FP8_SWAP_AB):
         return _fused_fp8_swap_ab_selected(facts, knobs)
     split = int(knobs.split_kv or 1)
+    if split < 2 or knobs.tile_m is None or not (knobs.pack_gqa and facts.h_kv):
+        return False
+    return _swap_ab_fused_admitted(facts, knobs.tile_m, split)
+
+
+def _swap_ab_fused_admitted(facts, tile_m: int, split: int) -> bool:
+    """Whether the packed whole-group set of the SM100 D256 swap-AB engine at ``tile_m`` and ``split`` takes the in-launch
+    reduce: :func:`fused_selected`'s reading, also what the D128 split rule prices (:func:`_d128_swap_ab_fused_split`)."""
+    from .kernels.sm100.d256_f16_swap_ab.contract import cluster_reduce_decline
+    from .kernels.sm100.half_flavor_contract import padded_shape
+
     sm_count = int(facts.device_sm_count or 0)
-    if split < 2 or sm_count <= 0 or knobs.tile_m is None or not (knobs.pack_gqa and facts.h_kv):
+    if split < 2 or sm_count <= 0:
         return False
     pack_g = facts.h_q // facts.h_kv
     declined = cluster_reduce_decline(
         device_cc=facts.device_cc,
         d_shape=padded_shape(facts),
-        tile=knobs.tile_m,
+        tile=tile_m,
         split_kv=split,
         q_rows=facts.s_q * pack_g,
         d_v=facts.d_v,
@@ -5632,8 +5704,13 @@ def fused_selected(facts, knobs: SdpaFwdKnobs, implementation: Optional[str] = N
     )
     if declined is not None:
         return False
-    units = int(facts.b) * (int(facts.h_q) // pack_g) * decode_d256_q_units(facts.s_q, pack_g, knobs.tile_m)
-    bound = FUSED_D128_SWAP_AB_UNIT_BOUND.get((sm_count, split), 0) if tuple(padded_shape(facts)) == (128, 128) else fused_cluster_bound(sm_count, split)
+    units = int(facts.b) * (int(facts.h_q) // pack_g) * decode_d256_q_units(facts.s_q, pack_g, tile_m)
+    if tuple(padded_shape(facts)) == (128, 128):
+        bound = FUSED_D128_SWAP_AB_UNIT_BOUND.get((sm_count, split), 0)
+        if not _d128_full_cache_decode(facts):
+            bound = FUSED_D128_SWAP_AB_UNMEASURED_UNIT_BOUND.get((sm_count, split), bound)
+    else:
+        bound = fused_cluster_bound(sm_count, split)
     if units <= 0 or units > bound:
         return False
     # A static property of the installed extension, not a device query: an older extension keeps every set unmarked, so a
