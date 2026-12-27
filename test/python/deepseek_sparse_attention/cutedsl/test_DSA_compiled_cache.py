@@ -59,6 +59,7 @@ def test_dsa_sm90_backward_disk_keys_follow_the_stage_contract(monkeypatch):
     calls = {}
 
     def capture(kernel, *args, symbol, cache_key, options):
+        assert "--gpu-arch sm_90a" in options
         calls[symbol] = cache_key
         return object()
 
@@ -90,7 +91,7 @@ def test_dsa_sm90_backward_disk_keys_follow_the_stage_contract(monkeypatch):
 def _step(*, warm):
     import torch
     import cutlass.cute as cute
-    from cudnn import DSA
+    import cudnn
     from cudnn.frost import compiled_cache as cc
 
     torch.manual_seed(421)
@@ -105,9 +106,9 @@ def _step(*, warm):
     lse = torch.empty(sq, heads, device="cuda", dtype=torch.float32)
     max_logits = torch.empty_like(lse)
     dq, dkv, ds = torch.empty_like(q), torch.empty_like(kv), torch.empty_like(sink)
-    fwd = DSA.SparseAttentionForward(q, kv, indices, sink, lengths)
+    fwd = cudnn.DSA.SparseAttentionForward(q, kv, indices, sink, lengths)
     inputs = (q, kv, out, dout, lse, sink, indices)
-    bwd = DSA.SparseAttentionBackward(*inputs, sample_topk_length=lengths, deterministic=True)
+    bwd = cudnn.DSA.SparseAttentionBackward(*inputs, sample_topk_length=lengths, deterministic=True)
     for plan in (fwd, bwd):
         assert plan.check_support()
         plan.compile()
@@ -118,7 +119,7 @@ def _step(*, warm):
     if warm:
         # Removing the optional lengths changes the host signature. A fresh
         # process must refuse a miss instead of accepting the wrong object.
-        other = DSA.SparseAttentionForward(q, kv, indices, sink)
+        other = cudnn.DSA.SparseAttentionForward(q, kv, indices, sink)
         assert other.check_support()
         with pytest.raises(cc.CompileRefused, match="dsa_fwd_"):
             other.compile()

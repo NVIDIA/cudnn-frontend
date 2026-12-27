@@ -14,7 +14,7 @@ from cudnn.deepseek_sparse_attention.utils.runtime import (
     device_major as _get_device_capability,
     resolve_stream,
 )
-from cudnn.deepseek_sparse_attention.utils.compiler import compile_dsa
+from cudnn.deepseek_sparse_attention.utils.compiler import compile_dsa, compile_options
 from cudnn.deepseek_sparse_attention.utils.tensor_conversion import fake_cute_tensor
 from cudnn.frost.buffers import fill_word_strided_async, memset_zero_async
 
@@ -173,6 +173,12 @@ def _binding(q, kv, topk_idxs, dkv_dtype, have_topk_length):
     return q.device, q.dtype, q.shape, kv.shape[0], topk_idxs.shape[1], dkv_dtype, have_topk_length
 
 
+def _validate_relay_indexing(num_dkv_shards, physical_plane_elems):
+    indexing_error = sm90_deterministic_relay_indexing_error(num_dkv_shards * physical_plane_elems)
+    if indexing_error is not None:
+        raise ValueError(indexing_error)
+
+
 def compile_sparse_attention_backward_sm90(
     q,
     kv,
@@ -219,6 +225,7 @@ def compile_sparse_attention_backward_sm90(
             relay_cluster_size,
             conflict_rank=conflict_rank,
         )
+        _validate_relay_indexing(num_dkv_shards, physical_plane_elems)
     else:
         conflict_rank = False
         relay_cluster_size = 1
@@ -227,9 +234,6 @@ def compile_sparse_attention_backward_sm90(
         num_relay_waves = 1
         num_head_tiles = 1
         num_dkv_shards = 1
-    indexing_error = sm90_deterministic_relay_indexing_error(num_dkv_shards * physical_plane_elems) if deterministic else None
-    if indexing_error is not None:
-        raise ValueError(indexing_error)
     max_topk = topk_idxs.shape[-1]
     direct_dkv = _use_direct_dkv(total_S_q, total_S_kv, num_head, max_topk, deterministic, dkv_dtype)
     m_block_size = _M_BLOCK_SIZE
@@ -253,7 +257,7 @@ def compile_sparse_attention_backward_sm90(
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
             symbol=f"dsa_bwd_sm90_{name}",
             specialization=key[1:],
-            options="--enable-tvm-ffi",
+            options=compile_options(gpu_arch="sm_90a"),
         )
 
     # --- preprocess ---
@@ -593,6 +597,9 @@ def flash_attn_bwd_sm90(
             deterministic_dkv_mode,
             physical_relay_cluster_size,
         )
+    elif deterministic:
+        _validate_relay_indexing(plan.num_dkv_shards, plan.physical_plane_elems)
+
     seqlen_q_rounded, seqlen_k_rounded, head_dim_rounded = _workspace_extents(total_S_q, total_S_kv, head_dim)
     num_dkv_shards, physical_plane_elems, num_relay_waves = plan.num_dkv_shards, plan.physical_plane_elems, plan.num_relay_waves
     direct_dkv = plan.direct_dkv
