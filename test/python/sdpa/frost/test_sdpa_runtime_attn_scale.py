@@ -340,6 +340,101 @@ def test_device_scale_changes_between_executes_and_replays(engine, sms, d):
         _check({k: v.clone() for k, v in out.items()}, case.reference(scale), f"{engine} device scale {scale:+.4f} (graph replay)")
 
 
+DENSE_LENGTHS = (150, 77)  # padded (B, H, S, D) with S = 192: rows and keys past each length are padding
+DENSE_S = 192
+DENSE_FEATURES = ("padded", "sink", "score_outputs", "stats_log2")
+
+
+def _dense_device_case(feature, d=128):
+    """A padded dense causal graph with a device-resident attn_scale and ``feature``; its pack, outputs, scale buffer and
+    an FP64 reference ``ref(scale)`` over the live rows."""
+    torch.manual_seed(0)
+    B, S, bf = len(DENSE_LENGTHS), DENSE_S, torch.bfloat16
+    q = torch.randn(B, HQ, S, d, device="cuda", dtype=bf)
+    k = torch.randn(B, HKV, S, d, device="cuda", dtype=bf)
+    v = torch.randn(B, HKV, S, d, device="cuda", dtype=bf)
+    sink = torch.linspace(-1.0, 2.0, HQ, device="cuda", dtype=torch.float32).view(1, HQ, 1, 1)
+    lens = torch.tensor(DENSE_LENGTHS, dtype=torch.int32, device="cuda").view(-1, 1, 1, 1)
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    pack = {}
+
+    def inp(name, t, dt=None):
+        node = g.tensor(name=name, dim=tuple(t.shape), stride=tuple(t.stride()), data_type=dt or _dtype(t))
+        pack[node] = t
+        return node
+
+    qn, kn, vn = inp("q", q), inp("k", k), inp("v", v)
+    scale_t = g.tensor(name="attn_scale", dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=False)
+    value = torch.zeros(1, 1, 1, 1, dtype=torch.float32, device="cuda")
+    pack[scale_t] = value
+    sq, skv = inp("sq", lens, cudnn.data_type.INT32), inp("skv", lens, cudnn.data_type.INT32)
+    out = {"o": torch.empty_like(q), "lse": torch.empty(B, HQ, S, 1, dtype=torch.float32, device="cuda")}
+    kw = dict(
+        attn_scale=scale_t,
+        use_padding_mask=True,
+        seq_len_q=sq,
+        seq_len_kv=skv,
+        diagonal_alignment=cudnn.diagonal_alignment.TOP_LEFT,
+        diagonal_band_right_bound=0,
+        generate_stats=True,
+        stats_use_log2=feature == "stats_log2",
+    )
+    if feature == "sink":
+        kw["sink_token"] = inp("sink", sink)
+    if feature == "score_outputs":
+        for name in ("score_max", "score_sum_exp"):
+            node = g.tensor(name=name, dim=(B, HQ, S, 1), stride=(HQ * S, S, 1, 1), data_type=cudnn.data_type.FLOAT)
+            node.set_output(True)
+            out[name] = torch.empty(B, HQ, S, 1, dtype=torch.float32, device="cuda")
+            pack[node] = out[name]
+            kw[name] = node
+    o, lse = g.sdpa(qn, kn, vn, **kw)
+    o.set_output(True).set_dim(tuple(q.shape)).set_stride(tuple(q.stride())).set_data_type(cudnn.data_type.BFLOAT16)
+    lse.set_output(True).set_dim((B, HQ, S, 1)).set_stride((HQ * S, S, 1, 1)).set_data_type(cudnn.data_type.FLOAT)
+    pack[o], pack[lse] = out["o"], out["lse"]
+
+    def ref(scale):
+        r = {name: [] for name in out}
+        rep = HQ // HKV
+        for b, n in enumerate(DENSE_LENGTHS):
+            qb, kb, vb = (t[b, :, :n].double() for t in (q, k, v))
+            s = (qb @ kb.repeat_interleave(rep, 0).transpose(-1, -2)) * scale
+            s = s.masked_fill(torch.ones(n, n, dtype=torch.bool, device="cuda").triu(1), float("-inf"))
+            if feature == "sink":
+                s = torch.cat([s, sink.double().view(HQ, 1, 1).expand(HQ, n, 1)], -1)
+            p = torch.softmax(s, -1)[..., :n]
+            r["o"].append(p @ vb.repeat_interleave(rep, 0))
+            lse_b = torch.logsumexp(s, -1, keepdim=True)
+            r["lse"].append(lse_b * (1.4426950408889634 if feature == "stats_log2" else 1.0))
+            if feature == "score_outputs":
+                m = s.amax(-1, keepdim=True)
+                r["score_max"].append(m)
+                r["score_sum_exp"].append(torch.exp(s - m).sum(-1, keepdim=True))
+        return r
+
+    return g, pack, out, value, ref
+
+
+@requires_dsl
+@pytest.mark.L0
+@pytest.mark.parametrize("feature", DENSE_FEATURES)
+def test_dense_device_scale_on_the_multi_q_row(feature):
+    """The dense (padded) launch of the D128 multi-Q row reads a device-resident attn_scale, alone and with each output or
+    operand the row admits beside it; every live row is checked against the FP64 reference at each sign and at zero."""
+    engine = "sdpa_fwd_sm100_d128_multi_q"
+    if _SM not in (100, 103):
+        pytest.skip(f"{engine}: a device attn_scale is read on sm_100 / sm_103; have sm_{_SM}")
+    g, pack, out, value, ref = _dense_device_case(feature)
+    ws = _build(g, engine)
+    for scale in _scales(128):
+        value.fill_(scale)
+        got = _run(g, pack, out, ws)
+        want = ref(scale)
+        for b, n in enumerate(DENSE_LENGTHS):
+            live = {name: got[name][b, :, :n] for name in got}
+            _check(live, {name: want[name][b] for name in want}, f"{engine} dense {feature} device scale {scale:+.4f} batch {b}")
+
+
 @requires_dsl
 @pytest.mark.L0
 def test_device_resident_scale_rows():
