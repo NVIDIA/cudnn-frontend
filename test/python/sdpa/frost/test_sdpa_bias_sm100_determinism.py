@@ -23,10 +23,10 @@ _ROWS = {128: "sdpa_fwd_sm100_d128_multi_q", 192: "sdpa_fwd_sm100_d192_multi_q",
 _B, _H_Q, _H_KV, _S_Q, _S_KV, _BIAS_PITCH = 3, 4, 2, 129, 264, 272
 
 
-def _check_determinism(dtype, d, operands, causal, *, golden):
+def _check_determinism(dtype, d, operands, causal, *, golden, bias_dtype=None):
     """Replays, batch reordering and insertion with changed neighbours, captured replay and the golden for the unsplit
     plan of the row that serves head width ``d`` (the value width is 128 under the 192-wide head). ``operands`` names
-    what the graph carries: ``bias``, ``kv_mask`` or both."""
+    what the graph carries: ``bias``, ``kv_mask`` or both; ``bias_dtype`` overrides the bias dtype (the io dtype by default)."""
     import cudnn
 
     d_v = 128 if d == 192 else d
@@ -43,7 +43,7 @@ def _check_determinism(dtype, d, operands, causal, *, golden):
         bias = torch.randn(_B, _H_Q, _S_Q, _BIAS_PITCH, generator=gen) * 0.7
         bias.masked_fill_(torch.rand(_B, _H_Q, _S_Q, _BIAS_PITCH, generator=gen) < 0.1, -torch.inf)
         bias[:, :, 0] = -torch.inf
-        base["bias"] = bias.to(dtype).cuda()
+        base["bias"] = bias.to(bias_dtype or dtype).cuda()
     if "kv_mask" in operands:
         keep = torch.rand(_B, 1, 1, _S_KV, generator=gen) >= 0.3
         keep[..., 0] = True
@@ -122,6 +122,21 @@ def test_sm100_bias_forward_determinism(dtype, d):
     from cutlass.base_dsl.version_info import CUDA_VERSION
 
     _check_determinism(dtype, d, ("bias",), False, golden=f"sdpa_sm100_bias_fwd_{str(dtype).split('.')[-1]}_d{d}_cuda{CUDA_VERSION.major}{CUDA_VERSION.minor}")
+
+
+@pytest.mark.parametrize("d", [128, 192, 256], ids=["d128", "d192v128", "d256"])
+def test_sm100_fp32_bias_forward_determinism(d):
+    """An FP32 bias over BF16 Q/K/V: every softmax lane reads its own FP32 row from global memory."""
+    from cutlass.base_dsl.version_info import CUDA_VERSION
+
+    _check_determinism(
+        torch.bfloat16,
+        d,
+        ("bias",),
+        False,
+        golden=f"sdpa_sm100_fp32_bias_fwd_bfloat16_d{d}_cuda{CUDA_VERSION.major}{CUDA_VERSION.minor}",
+        bias_dtype=torch.float32,
+    )
 
 
 @pytest.mark.parametrize("operands", [("kv_mask",), ("bias", "kv_mask")], ids=["kv-mask", "bias-kv-mask"])

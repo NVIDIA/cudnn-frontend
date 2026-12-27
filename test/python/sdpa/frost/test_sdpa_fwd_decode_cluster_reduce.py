@@ -871,21 +871,50 @@ def test_d128_swap_ab_sets_outside_the_measured_decode_keep_the_split16_bound():
     assert [heur.fused_selected(d128_swap_facts(b, **windowed), k) for b in (8, 9)] == [True, False]
 
 
+def test_d128_swap_ab_single_token_decode_reduces_four_chunks_up_to_one_resident_wave():
+    """Clusters of four do not all stay resident at 72 units x 4 chunks on 148 SMs (the two-CTA wave of 296 slots does), so the
+    single-token full-cache decode reduces four chunks in-launch up to 68 units and takes the two launches at 72; an MTP set
+    keeps its 128-unit bound."""
+    k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=4)
+    assert [heur.fused_selected(d128_swap_facts(b, heads=(16, 2)), k) for b in (34, 36)] == [True, False]
+    assert [heur.fused_selected(d128_swap_facts(b, heads=(8, 1), s_q=2), k) for b in (72, 128, 129)] == [True, True, False]
+    # 152 SMs: 72 units x 4 chunks still fit one wave of clusters of four; 74 do not.
+    assert [heur.fused_selected(d128_swap_facts(b, sm=152, heads=(16, 2)), k) for b in (36, 37)] == [True, False]
+
+
+def test_d128_swap_ab_reduce_takes_no_more_cluster_waves_than_the_two_launches():
+    """On 152 SMs the form reduces only where its clusters fit in as many resident waves as the same CTAs as two launches:
+    38 units x 8 chunks fill one wave of CTAs but not of clusters of eight; 36 and 40 units do not lose a wave."""
+    k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=8)
+    assert [heur.fused_selected(d128_swap_facts(b, sm=152, heads=(16, 2)), k) for b in (18, 19, 20)] == [True, False, True]
+
+
+def test_d128_swap_ab_sets_outside_the_full_cache_decode_keep_two_launches_on_152_sms():
+    """An MTP or windowed D128 swap-AB set on 152 SMs keeps the two launches at every split; on 148 SMs it reduces."""
+    for split in (2, 4, 8, 16):
+        k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=split)
+        assert not heur.fused_selected(d128_swap_facts(1, sm=152, heads=(8, 1), s_q=2), k)
+        assert not heur.fused_selected(d128_swap_facts(1, s_kv=65536, sm=152, heads=(8, 1), causal=True, bottom_right=True, window_left=4095), k)
+    k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=4)
+    assert heur.fused_selected(d128_swap_facts(1, heads=(8, 1), s_q=2), k)
+
+
 def test_d128_swap_ab_default_plan_marks_inside_the_rows_only():
     """The ranked list marks a D128 swap-AB set only at a split and unit count of a recorded row, and the marked set is one
     the row admits."""
     caps = SPECS[SWAP_AB].capabilities
-    marked = 0
-    for heads in ((16, 2), (32, 8), (16, 1)):
-        for b in (1, 2, 4, 8, 16, 32, 64, 128):
-            for s_kv in (1024, 2048, 8192, 32768):
-                f = d128_swap_facts(b, s_kv=s_kv, heads=heads)
-                for name, k in _plans(f):
-                    if name == SWAP_AB and k.cluster_reduce:
-                        assert engines.mismatch(caps, f, k) is None, (heads, b, s_kv, k)
-                        assert f.b * f.h_kv <= heur.FUSED_D128_SWAP_AB_UNIT_BOUND[(148, k.split_kv)], (heads, b, s_kv, k)
-                        marked += 1
-    assert marked
+    marked = {148: 0, 152: 0}
+    for sm in marked:
+        for heads in ((16, 2), (32, 8), (16, 1)):
+            for b in (1, 2, 4, 8, 16, 32, 64, 128):
+                for s_kv in (1024, 2048, 8192, 32768):
+                    f = d128_swap_facts(b, s_kv=s_kv, sm=sm, heads=heads)
+                    for name, k in _plans(f):
+                        if name == SWAP_AB and k.cluster_reduce:
+                            assert engines.mismatch(caps, f, k) is None, (sm, heads, b, s_kv, k)
+                            assert f.b * f.h_kv <= heur.FUSED_D128_SWAP_AB_UNIT_BOUND[(sm, k.split_kv)], (sm, heads, b, s_kv, k)
+                            marked[sm] += 1
+    assert all(marked.values()), marked
 
 
 # --- the D128 FP8 swap-AB tile ----------------------------------------------------------------------------------------
