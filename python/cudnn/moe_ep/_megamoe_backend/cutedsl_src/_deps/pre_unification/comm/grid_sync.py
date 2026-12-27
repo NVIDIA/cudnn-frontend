@@ -14,7 +14,7 @@ which both signals completion and primes the slot for the next round.
 """
 
 from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import dsl_user_op, Int32
+from cutlass.cutlass_dsl import dsl_user_op, Int32, Uint32
 
 import cutlass
 import cutlass.cute as cute
@@ -85,15 +85,9 @@ def software_grid_sync(counter_ptr, sm_idx, num_sms, tid_in_group,
         cute.arch.barrier(barrier_id=barrier_id, number_of_threads=num_threads,
                           loc=loc, ip=ip)
 
-    # PTX add.u32 treats the operand as a raw 32-bit bit pattern so signed
-    # underflow of (kFinishSumTag - (num_sms - 1)) is benign and matches mega_moe.
-    if cutlass.const_expr(isinstance(num_sms, int)):
-        sm_zero_bits = (_FINISH_SUM_TAG - (num_sms - 1)) & 0xFFFFFFFF
-        if cutlass.const_expr(sm_zero_bits >= 0x80000000):
-            sm_zero_bits -= 0x100000000
-        sm_zero_delta = Int32(sm_zero_bits)
-    else:
-        sm_zero_delta = Int32(-_FINISH_SUM_TAG) - (Int32(num_sms) - Int32(1))
+    # PTX add.u32 treats the operand as a raw 32-bit bit pattern; compute in Uint32
+    # so compile-time and runtime num_sms >= 1 stay in-range without signed underflow.
+    sm_zero_delta = Uint32(_FINISH_SUM_TAG) - (Uint32(num_sms) - Uint32(1))
     other_delta = Int32(1)
 
     # Accept either a Pointer (which has `.toint()`) or a cute.Tensor (which
