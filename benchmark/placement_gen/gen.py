@@ -65,7 +65,9 @@ def _bottom_right(c, causal):
         return c["mask"] == "bottom_right"
     from pathlib import Path
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
     from benchmark.attention_inference.config_types import attn_mask
 
     return attn_mask(c.get("phase", "context"), True, c["q"], c["kv"], c.get("window")) == "bottom_right"

@@ -39,9 +39,11 @@ is the same at every tile width (one 4-warp group over 32 columns was
 issue-bound and lost to the prefill tile on the S_q = 2 MTP shape).  Even so
 the 32-column tile streams a KV tile 1.6x slower per CTA than the 16-column
 one (2.8 vs 1.75 us; 90 us unsplit at b=32 x 2 KV heads x 4096 keys where the
-prefill tile takes 66 us), so it compiles and is tested at the template level
-but the Blackwell adapter does not route it (config_sm100.D256_DECODE_ROUTED_MAX_Q_ROWS);
-its per-CTA issue rate is the open kernel item here.  The Rubin sibling
+prefill tile takes 66 us), so for D256 the Blackwell adapter routes it only for a
+launch big enough to be HBM-bound (config_sm100.d256_wide_decode_launch); its per-CTA
+issue rate is the open kernel item here.  D192 / V128 MTP on cc 10.0 / 10.3 rides this
+tile at its real widths and takes the 32-column tile in up to two token units
+(contract.d192_decline, d192_query_tile).  The Rubin sibling
 (sm107/d256_f16_swap_ab/kernel.py) IS routed onto it, in up to two TOKEN UNITS for a
 packed MTP step (config_sm107.decode_d256_q_tile, measured on cc 10.7 at the
 24/2 geometry; the other geometries inside that route ride the rule unmeasured).
@@ -105,9 +107,8 @@ NVFP4 K/V (NVFP4_KV) runs the same slots: each half holds the packed e2m1 bytes 
 the half's E4M3 block-scale rows, which the converters multiply in exactly.
 
 Not served here (the adapter keeps these on the prefill tile): THD queries,
-S_q * pack_g > 16 rows on the Blackwell line (N_Q = 32 compiles but is not
-routed there, see above; the body's token-unit axis is exercised by the Rubin
-route), FP8 / MXFP8 Q, and low-bit K/V outside the batch-invariant class or with a key mask.
+D256 S_q * pack_g > 16 rows on the Blackwell line outside the wide-launch route
+(see above; D192 / V128 MTP is routed up to 64 rows), FP8 / MXFP8 Q, and low-bit K/V outside the batch-invariant class or with a key mask.
 """
 
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
