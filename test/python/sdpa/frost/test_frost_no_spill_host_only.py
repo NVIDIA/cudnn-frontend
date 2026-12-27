@@ -86,14 +86,15 @@ elif body == "sm100_bwd":
     from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.prepared_host import compile_host_accum
 
     compile_host_accum(bwd_geometry(), workspace_layout(B, HQ, S, d)[0], CDT, causal, int(arch[3:6]), 0)
-elif body == "sm120_fwd":
+elif body in ("sm120_fwd", "sm120_fwd_bias"):
     from cudnn.sdpa.fwd.api_dsl import _load_sm120_kernel_module
     from cudnn.sdpa.fwd.config_sm120 import TemplateParams
 
     tiles = {256: {"q_tile": 64, "kv_tile": 64}, 512: {"q_tile": 64, "kv_tile": 32}}.get(d, {})
     params = TemplateParams(dtype_qkv=DT, dtype_o=DT, window_right=0 if causal else None, **tiles)
     mod = _load_sm120_kernel_module({256: (256, 256), 512: (512, 512)}.get(d), params)  # None: the general template
-    mod.compile((12, 0), b=B, qh=HQ, kh=HKV, sq=S, skv=S, d_qk=d, d_v=dv)
+    bias = {"bias_dtype": "float32"} if body == "sm120_fwd_bias" else {}
+    mod.compile((12, 0), b=B, qh=HQ, kh=HKV, sq=S, skv=S, d_qk=d, d_v=dv, **bias)
 elif body == "sm120_bwd":
     import os
 
@@ -151,6 +152,10 @@ _CASES = [
     ("sm_120a", "sm120_fwd", 128, 128, 8),
     ("sm_120a", "sm120_fwd", 256, 256, 8),
     ("sm_120a", "sm120_fwd", 512, 512, 8),
+    ("sm_120a", "sm120_fwd_bias", 64, 64, 8),
+    ("sm_120a", "sm120_fwd_bias", 72, 72, 8),
+    ("sm_120a", "sm120_fwd_bias", 80, 80, 8),
+    ("sm_120a", "sm120_fwd_bias", 128, 128, 8),
     ("sm_120a", "sm120_bwd", 128, 128, 8),
     ("sm_120a", "sm120_bwd", 256, 256, 8),
     ("sm_120a", "sm120_bwd_wide", 512, 512, 8),
