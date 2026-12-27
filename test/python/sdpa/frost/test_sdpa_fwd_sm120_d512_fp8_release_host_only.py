@@ -93,18 +93,13 @@ def _id(spec):
     return "-".join(parts)
 
 
-def unfenced_stage_releases(sass_lines) -> list:
-    """Return ``(idx, bar_id, kinds)`` for stage release barriers reachable from an unfenced shared load.
-
-    Tracks CFG reachability across labels, predicated ``EXIT``/``RET``/``BRA``, and conditional ``BRA.U``
-    within each main kernel section. Unpredicated ``FENCE.VIEW.ASYNC`` clears both ``ldsm`` and ``lds``;
-    barrier ``0x1`` requires ``ldsm`` fenced (so epilogue ``LDS.128`` and THD ``_slot`` loads do not
-    false-positive), while ``0x2`` and ``0x3`` require both fenced.
-    """
+def _parse_kernel_sections(sass_lines, *, allow_unsectioned: bool = False):
     sections = []
     cur = None
+    saw_section = False
     for idx, line in enumerate(sass_lines):
         if ".section" in line:
+            saw_section = True
             if cur is not None:
                 sections.append(cur)
             cur = [] if "SM120FusedMultiHeadAttentionForward" in line else None
@@ -127,6 +122,79 @@ def unfenced_stage_releases(sass_lines) -> list:
         cur.append(("ins", idx, None if guard in ("@PT", "@UPT") else guard, ins))
     if cur is not None:
         sections.append(cur)
+    if allow_unsectioned and not saw_section:
+        items = []
+        for idx, line in enumerate(sass_lines):
+            stripped = line.strip()
+            lbl = re.match(r"^(\.L[\w.]+):$", stripped)
+            if lbl:
+                items.append(("label", idx, lbl.group(1)))
+                continue
+            m = re.search(r"/\*[0-9a-f]{4,}\*/\s+(.*?);", line)
+            if not m:
+                continue
+            body = m.group(1).strip()
+            g = re.match(r"^(@!?U?P[T\d]+)\s+(.*)$", body)
+            guard, ins = (g.group(1), g.group(2)) if g else (None, body)
+            if guard in ("@!PT", "@!UPT"):
+                continue
+            items.append(("ins", idx, None if guard in ("@PT", "@UPT") else guard, ins))
+        if items:
+            sections.append(items)
+    return sections
+
+
+def _build_cfg(items):
+    blocks = []
+    label_to_bb = {}
+    cur_bb = []
+    for item in items:
+        if item[0] == "label":
+            if cur_bb:
+                blocks.append(cur_bb)
+                cur_bb = []
+            label_to_bb[item[2]] = len(blocks)
+        else:
+            cur_bb.append(item)
+            op = item[3].partition(" ")[0]
+            if op.startswith(("BRA", "EXIT", "RET")):
+                blocks.append(cur_bb)
+                cur_bb = []
+    if cur_bb:
+        blocks.append(cur_bb)
+    succ = [[] for _ in blocks]
+    for bi, bb in enumerate(blocks):
+        _, _, guard, last_ins = bb[-1]
+        op, _, rest = last_ins.partition(" ")
+        if op.startswith(("EXIT", "RET")):
+            if guard is not None and bi + 1 < len(blocks):
+                succ[bi].append(bi + 1)
+            continue
+        if op.startswith("BRA"):
+            tm = re.search(r"(\.L[\w.]+)", rest)
+            if tm and tm.group(1) in label_to_bb:
+                succ[bi].append(label_to_bb[tm.group(1)])
+            # Predicated BRA or conditional BRA.U UPx, (.L_target) can fall through.
+            if (guard is not None or "," in rest) and bi + 1 < len(blocks):
+                succ[bi].append(bi + 1)
+        elif bi + 1 < len(blocks):
+            succ[bi].append(bi + 1)
+    return blocks, succ
+
+
+def unfenced_stage_releases(sass_lines, stats: dict | None = None) -> list:
+    """Return ``(idx, bar_id, kinds)`` for stage release barriers reachable from an unfenced shared load.
+
+    Tracks CFG reachability across labels, predicated ``EXIT``/``RET``/``BRA``, and conditional ``BRA.U``
+    within each main kernel section. Unpredicated ``FENCE.VIEW.ASYNC`` clears both ``ldsm`` and ``lds``;
+    barrier ``0x1`` requires ``ldsm`` fenced (so epilogue ``LDS.128`` and THD ``_slot`` loads do not
+    false-positive), while ``0x2`` and ``0x3`` require both fenced. When ``stats`` is given, populates
+    ``stats["sections"]`` and ``stats["bar_counts"]`` for reachable barriers.
+    """
+    if stats is not None:
+        stats.setdefault("sections", 0)
+        stats.setdefault("bar_counts", {})
+    sections = _parse_kernel_sections(sass_lines)
 
     def _step(st, guard, ins):
         op = ins.partition(" ")[0]
@@ -140,43 +208,11 @@ def unfenced_stage_releases(sass_lines) -> list:
 
     found = []
     for items in sections:
-        blocks = []
-        label_to_bb = {}
-        cur_bb = []
-        for item in items:
-            if item[0] == "label":
-                if cur_bb:
-                    blocks.append(cur_bb)
-                    cur_bb = []
-                label_to_bb[item[2]] = len(blocks)
-            else:
-                cur_bb.append(item)
-                op = item[3].partition(" ")[0]
-                if op.startswith(("BRA", "EXIT", "RET")):
-                    blocks.append(cur_bb)
-                    cur_bb = []
-        if cur_bb:
-            blocks.append(cur_bb)
+        blocks, succ = _build_cfg(items)
         if not blocks:
             continue
-
-        succ = [[] for _ in blocks]
-        for bi, bb in enumerate(blocks):
-            _, _, guard, last_ins = bb[-1]
-            op, _, rest = last_ins.partition(" ")
-            if op.startswith(("EXIT", "RET")):
-                if guard is not None and bi + 1 < len(blocks):
-                    succ[bi].append(bi + 1)
-                continue
-            if op.startswith("BRA"):
-                tm = re.search(r"(\.L[\w.]+)", rest)
-                if tm and tm.group(1) in label_to_bb:
-                    succ[bi].append(label_to_bb[tm.group(1)])
-                # Predicated BRA or conditional BRA.U UPx, (.L_target) can fall through.
-                if (guard is not None or "," in rest) and bi + 1 < len(blocks):
-                    succ[bi].append(bi + 1)
-            elif bi + 1 < len(blocks):
-                succ[bi].append(bi + 1)
+        if stats is not None:
+            stats["sections"] += 1
 
         # Monotone union fixpoint over reachable blocks starting with clean block 0.
         in_state = [None] * len(blocks)
@@ -202,6 +238,8 @@ def unfenced_stage_releases(sass_lines) -> list:
                 op, _, rest = ins.partition(" ")
                 if op.startswith(("BAR.SYNC", "BAR.ARV")):
                     bar_id = rest.split(",", 1)[0].strip()
+                    if stats is not None and bar_id in ("0x1", "0x2", "0x3"):
+                        stats["bar_counts"][bar_id] = stats["bar_counts"].get(bar_id, 0) + 1
                     hit = st & {"ldsm"} if bar_id == "0x1" else st if bar_id in ("0x2", "0x3") else frozenset()
                     if hit:
                         found.append((idx, bar_id, tuple(sorted(hit))))
@@ -211,54 +249,87 @@ def unfenced_stage_releases(sass_lines) -> list:
 
 
 def unread_pair_lds_loads(sass_lines) -> list:
-    """Return ``(instruction, reason)`` for any ``LDS`` whose destination regs are unread at a 0x40 pair barrier."""
-    code = []
-    for line in sass_lines:
-        m = re.search(r"/\*[0-9a-f]{4,}\*/\s+(.*?);", line)
+    """Return ``(idx, reason)`` for any ``LDS`` destination register still unread at a 0x40 pair barrier.
+
+    Tracks ``(reg, load_guard)`` pairs across CFG branches without clearing on overwrite, so both
+    branch-bypass and clobber-before-read paths fail conservatively. A predicated read only clears
+    a pending register loaded under the exact same guard while that predicate remains unmodified.
+    """
+    sections = _parse_kernel_sections(sass_lines, allow_unsectioned=True)
+
+    def _pred_reg(guard):
+        return guard.lstrip("@!") if guard else None
+
+    def _written_preds(op, ops):
+        if op.startswith(("FSEL", "SEL", "ST", "RED", "ATOM", "BAR", "BRA", "EXIT", "RET", "BSYNC", "WARPSYNC")):
+            return set()
+        if op.startswith("R2P"):
+            return {"P0", "P1", "P2", "P3", "P4", "P5", "P6"}
+        out = set()
+        for o in ops[:2]:
+            out.update(re.findall(r"\bU?P\d+\b", o))
+        return out
+
+    def _step_lds(pending, guard, ins):
+        op, _, rest = ins.partition(" ")
+        ops = [o.strip() for o in rest.split(",")]
+        nd = 0 if op.startswith(("ST", "RED", "ATOM")) else 1
+        wide = re.search(r"\.(64|128)\b", op)
+        op_width = {None: 1, "64": 2, "128": 4}[wide.group(1) if wide else None]
+
+        def cover(k):
+            if k >= len(ops):
+                return set()
+            w = 1 if "[" in ops[k] else op_width
+            return {int(r) + d for r in re.findall(r"\bR(\d+)\b", ops[k]) for d in range(w)}
+
+        if pending:
+            read_regs = set().union(set(), *(cover(k) for k in range(nd, len(ops))))
+            if read_regs:
+                if guard is None:
+                    pending = frozenset((r, g) for r, g in pending if r not in read_regs)
+                else:
+                    pending = frozenset((r, g) for r, g in pending if not (r in read_regs and g == guard))
+            wpreds = _written_preds(op, ops)
+            if wpreds:
+                # Once a load's guard predicate is modified, require an unpredicated read.
+                pending = frozenset((r, None if _pred_reg(g) in wpreds else g) for r, g in pending)
+        m = re.match(r"(LDS(?:\.\S*)?)\s+R(\d+),", ins)
         if m:
-            g = re.match(r"^(@!?U?P[T\d]+)\s+(.*)$", m.group(1).strip())
-            guard, body = (g.group(1), g.group(2)) if g else (None, m.group(1).strip())
-            if guard in ("@!PT", "@!UPT"):
-                continue
-            code.append((None if guard in ("@PT", "@UPT") else guard, body))
+            op_name = m.group(1)
+            width = 4 if ".128" in op_name else 2 if ".64" in op_name else 1
+            pending = pending | frozenset((int(m.group(2)) + d, guard) for d in range(width))
+        return pending
+
     found = []
-    for i, (load_guard, ins) in enumerate(code):
-        m = re.match(r"(LDS\S*)\s+R(\d+),", ins)
-        if not m:
+    for items in sections:
+        blocks, succ = _build_cfg(items)
+        if not blocks:
             continue
-        op_name = m.group(1)
-        width = 4 if ".128" in op_name else 2 if ".64" in op_name else 1
-        pending = {int(m.group(2)) + k for k in range(width)}
-        pred = re.search(r"U?P\d+", load_guard).group(0) if load_guard else None
-        same_guard = load_guard
-        for guard, later in code[i + 1 :]:
-            op, _, rest = later.partition(" ")
-            if op.startswith("BAR"):
-                if re.search(r",\s*0x40\b", rest):
-                    found.append(((load_guard + " " if load_guard else "") + ins, f"R{sorted(pending)} unread at {later}"))
-                break
-            if op.startswith(("BRA", "EXIT", "RET", "CALL", "BSYNC", "WARPSYNC")):
-                break
-            ops = [o.strip() for o in rest.split(",")]
-            nd = 0 if op.startswith(("ST", "RED", "ATOM")) else 1
-            wide = re.search(r"\.(64|128)\b", op)
-            op_width = {None: 1, "64": 2, "128": 4}[wide.group(1) if wide else None]
-
-            def cover(k):
-                w = 1 if "[" in ops[k] else op_width
-                return {int(r) + d for r in re.findall(r"\bR(\d+)\b", ops[k]) for d in range(w)}
-
-            if guard is None or guard == same_guard:
-                pending -= set().union(set(), *(cover(k) for k in range(nd, len(ops))))
-            if pred and (pred in ops[:3] or op.startswith("R2P")):
-                same_guard = None
-            if not pending:
-                break
-            overwritten = pending & set().union(set(), *(cover(k) for k in range(nd)))
-            if overwritten:
-                pending -= overwritten
-                if not pending:
-                    break
+        in_state = [None] * len(blocks)
+        in_state[0] = frozenset()
+        work = [0]
+        while work:
+            bi = work.pop()
+            st = in_state[bi]
+            for _, _, guard, ins in blocks[bi]:
+                st = _step_lds(st, guard, ins)
+            for nb in succ[bi]:
+                prev = in_state[nb]
+                nxt = st if prev is None else (prev | st)
+                if prev is None or nxt != prev:
+                    in_state[nb] = nxt
+                    work.append(nb)
+        for bi, bb in enumerate(blocks):
+            st = in_state[bi]
+            if st is None:
+                continue
+            for _, idx, guard, ins in bb:
+                op, _, rest = ins.partition(" ")
+                if op.startswith("BAR") and re.search(r",\s*0x40\b", rest) and st:
+                    found.append((idx, f"R{sorted({r for r, _ in st})} unread at {ins}"))
+                else:
+                    st = _step_lds(st, guard, ins)
     return found
 
 
@@ -303,7 +374,13 @@ def test_d512_fp8_mxfp8_loads_consumed_and_fenced_before_release(spec, tmp_path)
     assert not unread, f"{len(unread)} of {loads} matrix loads unread before release:\n" + "\n".join(f"  {i} :: {r}" for i, r in unread[:20])
     unread_pair = unread_pair_lds_loads(sass)
     assert not unread_pair, f"{len(unread_pair)} LDS loads unread before 0x40 pair barrier:\n" + "\n".join(f"  {i} :: {r}" for i, r in unread_pair[:20])
-    unfenced = unfenced_stage_releases(sass)
+    stats = {}
+    unfenced = unfenced_stage_releases(sass, stats=stats)
+    assert stats["sections"] >= 1, "no SM120FusedMultiHeadAttentionForward section matched in disassembly"
+    assert stats["bar_counts"].get("0x2", 0) >= 1, f"K release barrier 0x2 not visited: {stats}"
+    assert stats["bar_counts"].get("0x3", 0) >= 1, f"V release barrier 0x3 not visited: {stats}"
+    if not spec.get("thd"):
+        assert stats["bar_counts"].get("0x1", 0) >= 1, f"dense TMA-Q handoff barrier 0x1 not visited: {stats}"
     assert not unfenced, f"{len(unfenced)} stage release barriers lack FENCE.VIEW.ASYNC.S: {unfenced[:10]}"
 
 
@@ -336,7 +413,30 @@ def test_qmma_and_async_fence_detectors():
     assert unread_pair_lds_loads([lds_pair, *read_3, bar_pair])
     read_4 = [*read_3, "        /*002c*/                   FADD R33, R33, R7 ;"]
     assert unread_pair_lds_loads([lds_pair, *read_4, bar_pair]) == []
+    # Branch bypass: taken edge skips fallthrough reads and reaches pair barrier with R4..R7 unread.
+    branch_bypass = [
+        lds_pair,
+        "        /*0018*/               @P0 BRA `(.L_pair) ;",
+        *read_4,
+        ".L_pair:",
+        bar_pair,
+    ]
+    assert unread_pair_lds_loads(branch_bypass)
+    # Overwrite without reading must stay flagged.
+    assert unread_pair_lds_loads([lds_pair, "        /*0018*/                   MOV R4, RZ ;", *read_4[1:], bar_pair])
+    # Same-guard predicated load/store clears only while the guard predicate is unmodified.
+    p_lds = "        /*0010*/              @!P3 LDS.128 R4, [R6] ;"
+    p_stg = "        /*0020*/              @!P3 STG.E.128 [R8.64], R4 ;"
+    p_clob = "        /*0018*/                   ISETP.GT.AND P3, PT, R1, RZ, PT ;"
+    p_other = "        /*0020*/              @!P2 STG.E.128 [R8.64], R4 ;"
+    assert unread_pair_lds_loads([p_lds, p_stg, bar_pair]) == []
+    assert unread_pair_lds_loads([p_lds, p_clob, p_stg, bar_pair])
+    assert unread_pair_lds_loads([p_lds, p_other, bar_pair])
     sec = ".section .text.cudnn_sdpa_fwd_sm120_d512_fp8_paired_kernel_SM120FusedMultiHeadAttentionForward"
+    # Renamed section must report zero matched sections instead of silently passing.
+    renamed_stats = {}
+    assert unfenced_stage_releases([".section .text.renamed_kernel", ld_q, qmma, bar], stats=renamed_stats) == []
+    assert renamed_stats["sections"] == 0
     assert unfenced_stage_releases([sec, ld_q, qmma, fence, bar]) == []
     assert unfenced_stage_releases([sec, ld_q, qmma, bar]) == [(3, "0x1", ("ldsm",))]
     lds_sf = "        /*0010*/                   LDS.U8 R4, [R6] ;"
