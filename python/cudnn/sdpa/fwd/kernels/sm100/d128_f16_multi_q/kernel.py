@@ -691,6 +691,8 @@ LAYOUT = KernelTmemLayout()
 # The bias read per lane from GMEM (CFG.BIAS_MODE == 4, the 128-wide tile): no block, no barrier row, no TMA descriptor -- the -inf body
 # with one more FFMA per pair.  _BIAS_ARM names the SMEM-staged forms only.
 _BIAS_GMEM = CFG.BIAS_MODE == BIAS_MODE_GMEM
+# The bias read from GMEM loads FP32 granules for an FP32 bias over half Q/K/V (TemplateParams.bias_f32).
+BIAS_DTYPE = cutlass.Float32 if PARAMS.bias_f32 else STORAGE_DTYPE
 _BIAS_ARM = bool(CFG.BIAS_MODE) and not _BIAS_GMEM
 _BIAS_RESIDENT = CFG.BIAS_MODE == BIAS_MODE_RESIDENT
 _BIAS_STREAMED = CFG.BIAS_MODE in BIAS_STREAMED_MODES
@@ -3232,10 +3234,10 @@ def _softmax_kv_body_inf(
             # The calling lane's bias row, this chunk's 64 values straight from GMEM.
             s_chunk = additive_vec_fma_chunk(
                 raw,
-                additive_vec_granules(bias_tensor, batch_idx, kv_col_base + cutlass.Int32(c * CHUNK), eff_seqlen_kv, CHUNK, dtype=STORAGE_DTYPE, row=bias_row),
+                additive_vec_granules(bias_tensor, batch_idx, kv_col_base + cutlass.Int32(c * CHUNK), eff_seqlen_kv, CHUNK, dtype=BIAS_DTYPE, row=bias_row),
                 inv_scale,
                 CHUNK,
-                dtype=STORAGE_DTYPE,
+                dtype=BIAS_DTYPE,
             )
         else:
             s_chunk = raw
@@ -4731,7 +4733,7 @@ def compile(  # noqa: A001
         P(cutlass.Float32, 4) if has_score_sum_exp else None,
         i64_3,
         i64_3,
-        P(STORAGE_DTYPE) if has_bias else None,
+        P(BIAS_DTYPE) if has_bias else None,
         i64_3,
         (1, 1),
         P(KV_MASK_DTYPE, 1 if _KV_MASK_BOOL else 16) if has_kv_mask else None,
