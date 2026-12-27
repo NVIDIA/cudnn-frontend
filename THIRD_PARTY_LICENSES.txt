@@ -547,3 +547,78 @@ The port contains no code from Mixture-of-Kittens' ThunderKittens dependency.
 Copyright 2026 Cursor Research
 
 License: Apache License 2.0 (same text as this repository's LICENSE.txt)
+
+-------------------------------------------------------------------------------
+15. cuLA (inclusionAI/cuLA)
+    https://github.com/inclusionAI/cuLA/tree/8ceeabdedbac76700c339a80e51b7ad9eb40cc3f
+
+The host helpers _layout.py, _metadata.py, _planner.py, _routing.py and
+_windows.py under python/cudnn/csa/selection_cp/ adapt cuLA's packed THD
+layouts, row redistribution and causal selection windows. The training
+example in benchmark/csa/selection_cp_training.py adapts the upstream
+benchmarks/bench_full_csa_cp.py example.
+
+Copyright 2025-2026 Ant Group Co., Ltd.
+
+License: Apache License 2.0 (same text as this repository's LICENSE.txt)
+
+-------------------------------------------------------------------------------
+16. ASpec (inclusionAI/ASpec)
+    https://github.com/inclusionAI/ASpec
+
+The virtual-row GQA backward layout helpers and backward kernel folding paths in
+the following Flex Attention files adapt ASpec's CuTe DSL GQA backward
+implementation under aspec/kernels/cutedsl/cudnn_gqa/, pinned to commit
+80a780b6b47682abf69cbed4f23db1193ee322c9:
+
+- python/cudnn/flex_attention/kernels/common/pack_gqa.py (from helpers.py)
+- python/cudnn/flex_attention/kernels/common/backward_preprocess.py (from preprocess.py)
+- python/cudnn/flex_attention/kernels/common/backward_postprocess.py (from postprocess.py)
+- python/cudnn/flex_attention/kernels/sm100/bwd/backward.py (from backward.py)
+- python/cudnn/flex_attention/kernels/sm90/bwd/backward.py (from backward_sm90.py)
+
+Those files retain their pre-existing BSD-3-Clause notices and the upstream
+ASpec attribution ('ASpec modifications Copyright (c) 2026 Ant Group Co., Ltd.')
+in their file headers. The cuDNN Frontend port generalizes the fixed group size
+(GROUP = 4) to arbitrary power-of-two group sizes dividing tile_m and integrates
+virtual-row folding directly into MaskPlan and FlexAttentionBwd.
+
+Copyright (c) 2026 Ant Group Co., Ltd.
+
+License: Apache License 2.0 (same text as this repository's LICENSE.txt);
+pre-existing kernel code retains BSD-3-Clause terms (see entry 2).
+
+-------------------------------------------------------------------------------
+17. NVIDIA TensorRT-LLM Blackwell CuTeDSL MegaMoE
+
+Source: https://github.com/NVIDIA/TensorRT-LLM/tree/50251c23a58de21e6a7a853007eb8ffb8255a060/tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe
+Port location: python/cudnn/moe_ep/_trt_blackwell
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+Files marked Apache-2.0 use the Apache License 2.0 in LICENSE.txt. Files
+marked BSD-3-Clause use the following terms.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* Neither the name of the copyright holder nor the names of its
+  contributors may be used to endorse or promote products derived from
+  this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE, ARISING FROM, OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

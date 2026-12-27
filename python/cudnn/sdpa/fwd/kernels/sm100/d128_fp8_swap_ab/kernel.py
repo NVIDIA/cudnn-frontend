@@ -2034,8 +2034,8 @@ def _rows_softmax(
             vals.append(val * output_scale)
         vec_ok = d0 < cutlass.Int32(0)  # False
         out_base = o_tensor.iterator.toint()
+        esz = cutlass.const_expr(O_ET.width // 8)
         if cutlass.const_expr(O_VEC):
-            esz = cutlass.const_expr(O_ET.width // 8)
             strides = cutlass.Int64(o_tensor.stride[0]) | cutlass.Int64(o_tensor.stride[1]) | cutlass.Int64(o_tensor.stride[2])
             # A slice reaching past the logical V width takes the guarded scalar stores below.
             vec_ok = (
@@ -2045,7 +2045,6 @@ def _rows_softmax(
                 & (((strides * cutlass.Int64(esz)) & cutlass.Int64(15)) == cutlass.Int64(0))
             )
         if vec_ok:
-            esz = cutlass.const_expr(O_ET.width // 8)
             o_idx = cute.crd2idx((o_batch, q_tok, head_idx * G + row % G, d0), o_tensor.layout)
             addr = out_base + cutlass.Int64(o_idx) * cutlass.Int64(esz)
             if cutlass.const_expr(O_ET == cutlass.Float32):

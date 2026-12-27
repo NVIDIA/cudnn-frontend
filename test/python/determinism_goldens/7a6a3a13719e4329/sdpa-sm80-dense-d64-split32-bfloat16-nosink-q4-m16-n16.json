@@ -1,0 +1,65 @@
+{
+  "inputs": {
+    "k": {
+      "dtype": "torch.bfloat16",
+      "sha256": "c7b46624491c3f66fa1dbc229c1a020c3ab73671ebddca9a8744593b9692bd24",
+      "shape": [
+        2,
+        1024,
+        64
+      ]
+    },
+    "q": {
+      "dtype": "torch.bfloat16",
+      "sha256": "22afab8df98db680e4492aaad03c0384cfe3e4e85c19ed42654f8de7a5ad0315",
+      "shape": [
+        8,
+        4,
+        64
+      ]
+    },
+    "v": {
+      "dtype": "torch.bfloat16",
+      "sha256": "61bb4fb6e7624b68813fa5f324eabfd39e23e5c4b4e13144d70444e1b1d6c724",
+      "shape": [
+        2,
+        1024,
+        64
+      ]
+    }
+  },
+  "outputs": {
+    "lse": {
+      "dtype": "torch.float32",
+      "sha256": "242241c5f84a5781961c148f41528ad2ab136e60db6af98a529513879a94733e",
+      "shape": [
+        8,
+        4
+      ]
+    },
+    "o": {
+      "dtype": "torch.bfloat16",
+      "sha256": "b495609066a6548b47ee414da597c5ad2182563cd94ed32c7c3787089e81da83",
+      "shape": [
+        8,
+        4,
+        64
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13050,
+    "cudnn": 93000,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA A100-PCIE-40GB",
+    "sm": [
+      8,
+      0
+    ],
+    "sm_count": 108,
+    "torch": "2.14.1+cu130",
+    "tvm_ffi": "0.1.14.post1"
+  },
+  "schema": 1
+}

@@ -2075,6 +2075,9 @@ def _run_graph_fp8(
                 # then create/replay the canonical fixed implementation record.
                 knobs = replace(knobs, tile_m=128)
                 if in_rubin_domain(facts):
+                    if explicit_cga is None and "swap_ab" in g.get_plan_name_at_index(g._plan_index):
+                        # swap-AB's one-CTA knob is not a CGA request for the body the overrides may resolve to.
+                        knobs = replace(knobs, cga=None)
                     geometry = select_sm107_small_fp8_geometry(facts, knobs)
                 else:
                     geometry = SwapAB(d_flavor=d) if explicit_swap_ab == 1 else select_sm100_small_fp8_geometry(facts, knobs)

@@ -28,6 +28,7 @@ New APIs follow the [Python API Naming Conventions](/operations/api_conventions)
 The experimental API catalog includes:
 - [Causal Conv1d](/operations/CausalConv1d/causal_conv1d) and [Decode Update](/operations/CausalConv1d/causal_conv1d_update)
 - [FLA Integration Shims](/operations/LinearAttention/fla)
+- [packed KDA context parallelism](/operations/LinearAttention/kda_cp) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/kda_cp.md)) — explicit forward and backward on equal contiguous NCCL shards.
 - [Linear Attention in JAX](/operations/LinearAttention/linear_attention_jax) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/linear_attention_jax.md)) — Gated DeltaNet, Kimi Delta Attention, Gated DeltaNet v2, Gated DeltaProduct, and Mamba-2, and the context-parallel summaries of all five families
 - [Fused GDN Decode / Verify Steps as a FlashInfer Backend (SM100 / SM120)](/operations/LinearAttention/gdn_decode_flashinfer_backend) — the fused Gated DeltaNet decode step and MTP verify step of a Qwen 3.5-architecture dense model's GDN sub-layer as one FROST launch each, registered as the `frost_fe` backend of FlashInfer's experimental Qwen 3.5 GDN block (bf16 operands, fp32 state, FP8 output)
 - [Batch-invariant recurrent KDA forward](/operations/LinearAttention/batch_invariant_recurrent_kda) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/batch_invariant_recurrent_kda.md)) — class `kda.bf16.c16` prefill, chunked prefill, decode, multi-token extend, speculative verify/accept, and stateless 16-token state checkpointing on SM100, SM103, and SM107
@@ -102,6 +103,8 @@ The experimental API catalog includes:
 - [Fused Conv3D + Bias + Residual + RMSNorm + SiLU](/operations/Convolutions/conv3d_postops)
 - [NVFP4 Block-Scale Conversion](/operations/BlockScaling/nvfp4_block_scale_conversion)
 - [Fused NVFP4 Quantize-Dequantize (QDQ)](/operations/BlockScaling/nvfp4_qdq) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/block_scaling/nvfp4_qdq.md))
+- [NVFP4 Training Quantization (Rowwise, Dual Row+Col, 2D Weights)](/operations/BlockScaling/nvfp4_training_quantize) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/block_scaling/nvfp4_training_quantize.md))
+- [Fused NVFP4 Training Ops (RMSNorm, SwiGLU, AdamW)](/operations/BlockScaling/nvfp4_fused_training_ops) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/block_scaling/nvfp4_fused_training_ops.md))
 - [Batch-invariant MXFP8, MXFP4 and NVFP4 quantization](/operations/BlockScaling/batch_invariant_mx_quantize)
 - [FP4 Row Quantization Decode Step (SM100-class)](/operations/BlockScaling/row_quantize_fp4_decode)
 - [FP8 Row Quantization Decode Step (SM100-class)](/operations/Pointwise/row_quantize_fp8_decode)

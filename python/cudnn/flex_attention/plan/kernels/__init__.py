@@ -278,6 +278,7 @@ def normalize_arbitrary_block_sparse_config_bwd(
     expected_spt: bool = False,
     expected_fixed_total_n_blocks: int | None = None,
     require_dq_write_order: bool = True,
+    expected_pack_gqa: bool = False,
 ) -> BlockSparseTensorsTorch:
     """Validate a compact K-to-Q arbitrary-mask backward plan."""
 
@@ -289,8 +290,10 @@ def normalize_arbitrary_block_sparse_config_bwd(
         expected_hmask=expected_hmask,
         context="arbitrary backward plan",
     )
-    if tensors.pack_gqa is not None:
-        raise ValueError("arbitrary backward plan requires pack_gqa=None")
+    if tensors.pack_gqa is not None and tensors.pack_gqa != expected_pack_gqa:
+        raise ValueError(f"arbitrary backward plan pack_gqa={tensors.pack_gqa} does not match " f"the resolved consumer pack_gqa={expected_pack_gqa}")
+    if tensors.pack_gqa is None and expected_pack_gqa:
+        raise ValueError("arbitrary backward plan requires pack_gqa=True for packed-GQA backward")
     if tensors.bwd_tensors is not None:
         raise ValueError("nested arbitrary backward plans are not supported")
     if expected_fixed_total_n_blocks is not None and total_n_blocks != expected_fixed_total_n_blocks:

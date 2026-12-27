@@ -17,7 +17,7 @@ WHAT THIS MODULE EMITS.  Every form computes
 and arrives on ``addr``.  ``release_zero`` is a kernel argument that the kernel's own host passes as the literal 0, so
 ``off`` is 0 for every data value and the arrive lands exactly where the plain arrive would.  Neither the optimizer nor the
 assembler knows the argument's value, so the address register of the arrive is computed from every loaded register: each of
-them is read in front of the release in the generated code.  For W loaded 32-bit words the cost is ceil(W / 2) + 2 integer
+them is read in front of the release in the generated code.  For W 32-bit words passed in ``consumed`` the cost is ceil(W / 2) + 2 integer
 instructions per release (three-input adds, one AND, one multiply-add); no load, no store, no shared-memory word.
 
 THE CONTRACT.
@@ -28,6 +28,11 @@ THE CONTRACT.
   (a difference, a negation, a checksum of other passed values): a derived term can cancel the term it was computed from and
   leave that load unread, with no error anywhere.  ``None``, an empty sequence, a Python number, a compile-time constant, a
   Boolean and the same value twice are refused at trace time.
+  ONE EXCEPTION: loaded fragments that are register operands of ``mma`` instructions may be represented by one final word
+  of every independent accumulator chain they feed.  Each ``mma`` reads all of its operand and accumulator registers, so
+  that word cannot be formed before every fragment of its chain is read; a fragment split across two chains needs a word
+  from each.  The exception covers ``mma`` chains only (no other arithmetic), and the
+  disassembly proof of the site stays required.
 * ``zero`` is REQUIRED: the :class:`ReleaseZero` made by :func:`release_zero` from the kernel's release-zero argument.
 * THE RELEASE-ZERO ARGUMENT HAS EXACTLY ONE USE IN THE KERNEL: ``release_zero(arg)``.  Never compare it, branch on it, assert
   or assume its value, or use it in any other expression.  A kernel that knows the value has no ordering left: an entry guard

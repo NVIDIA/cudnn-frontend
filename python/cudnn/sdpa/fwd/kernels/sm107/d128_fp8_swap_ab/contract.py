@@ -26,8 +26,6 @@ def geometry(facts, knobs) -> Geometry:
 def mismatch(facts, knobs):
     if not in_domain(facts) or padded_shape(facts) not in ((64, 64), (128, 128)):
         return "swap-AB requires a D64 or D128 per-tensor FP8 envelope on SM107"
-    if facts.has_paged_kv and padded_shape(facts) != (128, 128):
-        return "swap-AB on SM107 takes paged KV only at D128"
     if facts.has_paged_kv and knobs is not None and not knobs.pack_gqa and facts.h_kv > 0 and facts.h_q != facts.h_kv:
         return "paged swap-AB requires a packed GQA group: an unpacked unit re-reads its KV head's pages once per query head"
     return unit_mismatch(facts, knobs)

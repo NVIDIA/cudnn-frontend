@@ -191,7 +191,8 @@ class LaGraphFacts:
     batch_invariant: bool = False
     call_invariant: bool = False  # a token's bytes do not depend on the call around it (GDP sets it)
     has_open_chunk: bool = False  # the open_chunk operand: the pool rows are slots (GDP)
-    has_positions: bool = False  # the positions operand of the slots
+    has_positions: bool = False  # the positions operand of the slots, or of a span call (GDP)
+    has_open_piece: bool = False  # the open_piece operand of a span call (GDP)
     has_num_accepted_tokens: bool = False  # the accepted counts of a window call on the slots (GDP)
     num_accepted_tokens_dtype: Optional[object] = None
     slot_ports: tuple = ()  # (port, dtype, dims) of open_chunk, positions, num_accepted_tokens and the state pool, as declared
@@ -433,10 +434,16 @@ def analyze(graph: "cudnn.pygraph") -> Optional[LaGraphFacts]:
         if thd_layout:
             _, h_q, d_qk = (int(d) for d in q.dim)
             h_k = int(k.dim[-2])
-            h_v, d_v = int(do.dim[1]), int(do.dim[2])
+            h_do, d_v = int(do.dim[1]), int(do.dim[2])
+            # KDA summaries have no V input. When Hk differs from Hq the contract fixes Hv = Hk.
+            # Otherwise Hv = Hout is a compatible representative for the shared head-count checks.
+            h_v = h_k if op == "KDA_SUMMARY" and h_k != h_q else h_do
         else:
             h_q = h_k = h_v = d_qk = d_v = 0
         h_o = int(g.dim[1]) if g.dim and len(g.dim) > 1 else max(h_q, h_v)
+        if op == "KDA_SUMMARY" and thd_layout:
+            if min(h_q, h_k, h_v) <= 0 or h_do != h_o or h_do != max(h_q, h_v):
+                return LaGraphFacts(invalid="KDA_SUMMARY_BWD requires dO and gates at Hout = max(Hq, Hv), with Hk equal to Hq or Hv", op=op, is_bwd=True)
         total_t = int(g.dim[0]) if g.dim else 0
     elif is_summary:
         g = ins["g"]
@@ -559,6 +566,7 @@ def analyze(graph: "cudnn.pygraph") -> Optional[LaGraphFacts]:
         call_invariant=bool(params.get("call_invariant", False)),
         has_open_chunk="open_chunk" in ins,
         has_positions="positions" in ins,
+        has_open_piece="open_piece" in ins,
         has_num_accepted_tokens="num_accepted_tokens" in ins,
         num_accepted_tokens_dtype=in_dt.get("num_accepted_tokens"),
         slot_ports=tuple(

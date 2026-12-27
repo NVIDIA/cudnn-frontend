@@ -5,13 +5,14 @@
 checks of the slot operands that need no value from the device.  The row layout is ``frost/common/gdp_slot.py``'s; the
 engine reads and writes the slots on the device (``frost/kernel/gdp_open_chunk_f16.py``, ``frost/kernel/gdp_step_f16.py``)."""
 
+import math
 import numbers
 from typing import Optional
 
 import torch
 
 from cudnn._buffer_utils import check_buffers_disjoint, tensor_byte_span
-from ..frost.common.gdp_slot import BLOCK_TOKENS, DTYPE_CODES, KEY_DIM, LONG_FROM, MAX_ROW_PITCH, MAX_SEQUENCES, MAX_TOKENS, STEPS, VALUE_DIM
+from ..frost.common.gdp_slot import BLOCK_TOKENS, DTYPE_CODES, KEY_DIM, LONG_FROM, MAX_ROW_PITCH, MAX_SEQUENCES, MAX_TOKENS, OPEN_PIECE_ROWS, STEPS, VALUE_DIM
 from ..frost.common.gdp_slot import WINDOW_LONG_ROWS, row_pitch_served, slot_tables
 from ..frost.common.gdp_slot import window_limit as slot_window_limit
 
@@ -39,9 +40,13 @@ def dtype_name(dtype: torch.dtype) -> str:
     return str(dtype).split(".")[-1]
 
 
-def check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, state_indices, num_householder, use_qk_l2norm_in_kernel=False, others=()) -> None:
+def check_open_chunk(
+    open_chunk, positions, q, k, v, g, beta, initial_state, state_indices, num_householder, use_qk_l2norm_in_kernel=False, others=(), given=None
+) -> None:
     """Validate the slot operands of a call from their shapes, dtypes, strides and addresses; ``positions`` is the device
-    tensor of :func:`device_positions` and ``others`` the call's further ``(name, tensor)`` operands that the kernels read."""
+    tensor of :func:`device_positions` and ``others`` the call's further ``(name, tensor)`` operands that the kernels read.
+    ``given``: the caller's ``(k, v, beta)`` where the launch reads a copy of one (a zero-stride view): the overlap check
+    holds the tensors as given."""
     name = "gated_delta_product"
     if positions is None:
         raise ValueError(f"{name}: open_chunk requires positions (the tokens each sequence has consumed)")
@@ -80,6 +85,7 @@ def check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, sta
     if not 1 <= N <= MAX_SEQUENCES:
         raise ValueError(f"{name}: open_chunk serves calls of 1 to {MAX_SEQUENCES} sequences, got {N}")
     written = [("open_chunk", open_chunk), ("initial_state", initial_state)]
+    k, v, beta = given or (k, v, beta)
     read = [("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta), ("state_indices", state_indices), ("positions", positions), *others]
     spans = [byte_span(t) for _, t in written + read if t is not None]
     for i in (0, 1):
@@ -124,6 +130,82 @@ def device_positions(positions, state_indices, cu_seqlens, total, device, long_s
                 )
             )
             + f", got {int((host + cu[1:] - cu[:-1]).max())}"
+        )
+    return host.to(device)
+
+
+def check_span(
+    open_piece, positions, q, k, v, g, beta, initial_state, state_indices, num_sequences, num_householder, use_qk_l2norm_in_kernel=False, others=(), given=None
+) -> None:
+    """Validate the carry operands of a span call (``positions`` without ``open_chunk``) from their shapes, dtypes, strides
+    and addresses; ``positions`` is the device tensor of :func:`span_positions` and ``others`` the call's further
+    ``(name, tensor)`` operands that the kernels read.  ``given``: the caller's ``(k, v, beta)`` where the launch reads a
+    copy of one (a zero-stride view): the alignment checks hold the launch's operands, the overlap check the tensors as given."""
+    name = "gated_delta_product"
+    if state_indices is not None:
+        raise ValueError(f"{name}: a span call (positions without open_chunk) takes one initial_state row per sequence, not a pool with state_indices")
+    if initial_state is None or open_piece is None:
+        raise ValueError(
+            f"{name}: a span call (positions without open_chunk) requires initial_state and open_piece: the carry each sequence starts from and leaves"
+        )
+    K, V = q.shape[-1], v.shape[-1]
+    if int(num_householder) != STEPS or K != KEY_DIM or V != VALUE_DIM:
+        raise ValueError(f"{name}: a span call runs rows of num_householder = {STEPS}, K = {KEY_DIM}, V = {VALUE_DIM}; got {num_householder}, {K}, {V}")
+    if use_qk_l2norm_in_kernel:
+        raise ValueError(f"{name}: a span call runs the rows as given: normalize q and k before the call (use_qk_l2norm_in_kernel=False)")
+    N, HO = int(num_sequences), max(q.shape[1], v.shape[-2])
+    if not 1 <= N <= MAX_SEQUENCES:
+        raise ValueError(f"{name}: a span call serves 1 to {MAX_SEQUENCES} sequences, got {N}")
+    for label, tensor, shape in (("initial_state", initial_state, (N, HO, V, K)), ("open_piece", open_piece, (N, HO, OPEN_PIECE_ROWS, K))):
+        dense = tuple(math.prod(shape[axis + 1 :]) for axis in range(4))  # by stride: is_contiguous passes any stride of a one-row axis
+        if tensor.dtype != torch.float32 or tuple(tensor.shape) != shape or tuple(tensor.stride()) != dense or tensor.data_ptr() % 16:
+            raise ValueError(
+                f"{name}: {label} of a span call must be a contiguous, 16-byte aligned float32 {list(shape)} tensor, "
+                f"got {tensor.dtype} {tuple(tensor.shape)} with strides {tuple(tensor.stride())}"
+            )
+        if tensor.device != q.device:
+            raise ValueError(f"{name}: {label} must be on q's device ({q.device}); got {tensor.device}")
+    if positions.dtype not in (torch.int32, torch.int64) or positions.dim() != 1 or positions.shape[0] != N:
+        raise ValueError(f"{name}: positions must be [N] = [{N}] non-negative int32 or int64 token counts, got {positions.dtype} {tuple(positions.shape)}")
+    for label, tensor in (("q", q), ("g", g), ("beta", beta)):  # the chain's launch takes them at this alignment
+        if tensor.data_ptr() % 16:
+            raise ValueError(f"{name}: {label} of a span call must start at a 16-byte aligned address, got data_ptr % 16 = {tensor.data_ptr() % 16}")
+    written = [("open_piece", open_piece), ("initial_state", initial_state)]
+    k, v, beta = given or (k, v, beta)
+    read = [("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta), ("positions", positions), *others]
+    spans = [byte_span(t) for _, t in written + read if t is not None]
+    for i in (0, 1):
+        lo, hi = spans[i]
+        if any(lo < other_hi and other_lo < hi for other_lo, other_hi in spans[i + 1 :]):
+            check_buffers_disjoint(written, read, what=f"the span kernels of {name}")
+
+
+def span_positions(positions, cu_seqlens, total, device, long_sequences=False) -> torch.Tensor:
+    """``positions`` of a span call as an int32 or int64 ``[N]`` tensor on ``device``.  A CUDA tensor is passed through
+    and checked on the device alone.  Host values (a sequence or a CPU tensor) are checked here against ``cu_seqlens``,
+    which is read back (one synchronization), and copied.  ``long_sequences``: the plan serves sequences past the
+    first piece (a plan of the one-token step)."""
+    name = "gated_delta_product"
+    if isinstance(positions, torch.Tensor) and (positions.is_floating_point() or positions.dtype == torch.bool):
+        raise TypeError(f"{name}: positions must be integers, got {positions.dtype}")
+    if isinstance(positions, torch.Tensor) and positions.is_cuda:
+        return positions
+    host = torch.as_tensor(positions)
+    if host.is_floating_point() or host.dtype == torch.bool:
+        raise TypeError(f"{name}: positions must be integers, got {host.dtype}")
+    host = host.to(torch.int64)
+    N = cu_seqlens.shape[0] - 1
+    if host.dim() != 1 or host.shape[0] != N or (N and (int(host.min()) < 0 or int((host % BLOCK_TOKENS).max()) != 0)):
+        raise ValueError(f"{name}: positions of a span call must be [N] = [{N}] non-negative multiples of {BLOCK_TOKENS} (a span starts on a block boundary)")
+    cu = cu_seqlens.to("cpu", torch.int64)
+    if int(cu[0]) != 0 or int(cu[-1]) != total or (N and int((cu[1:] - cu[:-1]).min()) < 0):
+        raise ValueError(f"{name}: cu_seqlens must rise from 0 to the {total} tokens of q over {N} sequences")
+    limit = MAX_TOKENS if long_sequences else LONG_FROM
+    if N and bool((host > limit - (cu[1:] - cu[:-1])).any()):  # no sum: a position near 2^63 would wrap
+        raise ValueError(
+            f"{name}: a span call serves sequences of at most {limit} tokens"
+            + ("" if long_sequences else " for this call's dtypes, gate form and head counts")
+            + f", got positions up to {int(host.max())}"
         )
     return host.to(device)
 

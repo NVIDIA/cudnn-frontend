@@ -54,8 +54,8 @@ def _runner(
     arch = "sm107" if torch.cuda.get_device_capability() == (10, 7) else "sm100"
     if arch == "sm107" and body == "swap_ab" and max(d, dv) <= 64:
         pytest.skip("cc 10.7 serves paged per-tensor FP8 D64 on its multi-Q body only")
-    if arch == "sm107" and body not in ("swap_ab", "multi_q"):
-        pytest.skip("cc 10.7 serves paged per-tensor FP8 on its swap-AB and multi-Q bodies")
+    if arch == "sm107" and body not in ("swap_ab", "multi_q", "d256"):
+        pytest.skip("cc 10.7 serves paged per-tensor FP8 on its swap-AB, multi-Q and D256 bodies")
     if arch == "sm107" and body == "multi_q" and d == 128 and cga != 2:
         pytest.skip("the cc 10.7 D128 multi-Q body runs two-CTA clusters")
 
@@ -175,15 +175,16 @@ def _runner(
                 from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_multi_q.contract import Geometry as MultiQ
                 from cudnn.sdpa.fwd.kernels.sm100.d256_fp8_single_q.contract import Geometry as D256
                 from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q.contract import Geometry as RubinMultiQ
+                from cudnn.sdpa.fwd.kernels.sm107.d256_fp8_single_q.contract import Geometry as RubinD256
 
                 if arch == "sm107":
-                    api._selected_kernel = RubinMultiQ(d_flavor=d, cga=cga)
+                    api._selected_kernel = RubinD256() if body == "d256" else RubinMultiQ(d_flavor=d, cga=cga)
                 else:
                     api._selected_kernel = {"dual_kv": DualKv(), "d256": D256()}.get(body) or MultiQ(d_flavor=d, cga=cga)
             api.check_support()
             api.compile()
             source = "sm100" if body == "swap_ab" else arch
-            assert api._k_mod.__file__.endswith("sm100/d256_fp8_single_q/kernel.py" if body == "d256" else f"{source}/d128_fp8_{body}/kernel.py")
+            assert api._k_mod.__file__.endswith(f"{arch}/d256_fp8_single_q/kernel.py" if body == "d256" else f"{source}/d128_fp8_{body}/kernel.py")
             if body == "swap_ab":
                 # Nine or more packed rows fill sixteen live columns on cc 10.0 / 10.3 (D64: a group dividing 8, two groups past 16
                 # rows) and, at D128, on cc 10.7.
@@ -274,8 +275,9 @@ def test_replay_batch(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2):
         ("multi_q", torch.float8_e5m2, torch.float8_e4m3fn, 8, 10, 64, 1, 1),
         ("multi_q", torch.float8_e4m3fn, torch.bfloat16, 4, 6, 128, 4, 2),
         ("d256", torch.float8_e4m3fn, torch.bfloat16, 4, 6, 256, 2, 1),
+        ("d256", torch.float8_e4m3fn, torch.bfloat16, 1, 6, 256, 1, 1),
     ],
-    ids=["dual_kv-g6-q4-split4", "multi_q-d64-g10-q8", "multi_q-cga2-g6-q4-split4", "d256-g6-q4-split2"],
+    ids=["dual_kv-g6-q4-split4", "multi_q-d64-g10-q8", "multi_q-cga2-g6-q4-split4", "d256-g6-q4-split2", "d256-g6-q1-single-tile"],
 )
 def test_whole_group_replay_batch(body, dtype, out_dtype, sq, h, d, split, cga):
     """Groups that do not divide the 128-row tile pack whole; the dead tail rows leave every live row's bytes unchanged."""
