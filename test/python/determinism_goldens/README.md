@@ -18008,3 +18008,21 @@ python -m pytest -m L0 -q -rs $D                                                
 
 The 12 skips are the existing io-dtype bias and KV-mask cases, which pass their
 byte checks and have no golden for this runtime.
+
+## SM100 D128 multi-Q forward with a device-resident attn_scale — 2026-12-26 (PT)
+
+`test_thd_whole_pack_batch_and_golden` in `sdpa/frost/test_sdpa_fwd_thd_whole_pack_sm100_determinism.py` gains two L0
+cases that bind `attn_scale` as a device-resident FP32 `(1, 1, 1, 1)` tensor, which engine 20535 loads at launch:
+`bf16-g5-natural-device-negative` (scale -1/sqrt(128)) and `fp16-g3-lpt-device-zero` (scale 0, equal weight on the live
+keys). The checks are those of the existing cases: replays under concurrent work, packing, reordering, duplication, a
+changed neighbour, the FP64 reference at the bound scale and the golden. The scale tensor is part of the golden's inputs.
+
+Runtime: NVIDIA DRIVE P2021 (cc 10.0, 68 SMs), driver CUDA 13.5, PyTorch 2.14.1+cu130, CUDA 13.0, cuDNN 93000, CuTe DSL
+4.8.0. The goldens are 2 new files in `7e4799ac8e754656/`.
+
+```
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+D=sdpa/frost/test_sdpa_fwd_thd_whole_pack_sm100_determinism.py
+CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q $D -k device   # 2 passed
+```
