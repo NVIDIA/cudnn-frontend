@@ -2541,8 +2541,8 @@ def test_d128_swap_ab_g16_decode_splits_like_g8_on_the_same_grid():
     both take the same split and the same reduce, eager or replayed."""
     from dataclasses import replace
 
-    for units in (2, 4, 8, 12, 16, 24, 32, 64):
-        for s_kv in (4096, 16384, 65536):
+    for units in (2, 4, 8, 12, 16, 24, 32, 64, 72, 160, 320):
+        for s_kv in (4096, 16384, 65536) if units <= 64 else (16384, 65536):
             for replay in (False, True):
                 g16, g8 = (
                     _first_plan(replace(_bf16_facts((10, 0), B200_SMS, b, 16, hkv, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay))
@@ -2550,6 +2550,20 @@ def test_d128_swap_ab_g16_decode_splits_like_g8_on_the_same_grid():
                 )
                 got = [(p[2].split_kv, bool(p[2].cluster_reduce)) for p in (g16, g8)]
                 assert got[0] == got[1], f"{units} units, {s_kv} keys, replay={replay}: G16 {got[0]} != G8 {got[1]}"
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+def test_d128_swap_ab_decode_just_past_a_wave_of_resident_ctas_splits():
+    """Two D128 swap-AB CTAs stay resident per SM, so an unsplit launch of 320 or 600 units on 148 SMs ends in a short tail
+    wave that streams at a lone CTA's rate: the decode splits it, eager or replayed, with eight or sixteen live columns."""
+    from dataclasses import replace
+
+    for b, hq, hkv in ((40, 32, 8), (75, 32, 8), (320, 16, 1)):
+        for s_kv in (16384, 65536):
+            for replay in (False, True):
+                p = _first_plan(replace(_bf16_facts((10, 0), B200_SMS, b, hq, hkv, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay))
+                assert (p[2].split_kv or 1) > 1, (b, hq, hkv, s_kv, replay, p[2])
 
 
 @pytest.mark.host_only(100)
