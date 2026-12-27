@@ -815,7 +815,10 @@ def compress_stage2_topk(
     kvl_cute = _to_cute_tensor(kv_lens, assumed_align=4, leading_dim=0) if kv_lens is not None else None
 
     stream = resolve_stream(stream, device)
+    gpu_arch = gpu_arch_flag(device)
+    # The compiled object targets this arch (--gpu-arch); a process driving two parts must not share it.
     compile_key = (
+        gpu_arch,
         bs,
         seqlen_q,
         seqlen_k if kv_lens is None else None,  # paged: the key extent is a runtime bound
@@ -845,7 +848,7 @@ def compress_stage2_topk(
             qco_cute,
             softmax_cute,
             kvl_cute,
-            options=compile_options("--opt-level 3"),
+            options=compile_options("--opt-level 3", gpu_arch=gpu_arch),
         )
 
     _compile_cache[compile_key](

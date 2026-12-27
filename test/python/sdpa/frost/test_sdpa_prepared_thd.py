@@ -190,6 +190,11 @@ def _thd_graph(
     g.create_execution_plans([cudnn.heur_mode.A])
     if not select:
         return g, None
+    if select == "ranked":  # FROST's plans in heuristic order: a plan that declines at build yields to the next
+        g.deselect_engines(["eng"])
+        g.check_support()
+        g.build_plans()
+        return g, dict(q=tq, k=tk, v=tv, o=to, stats=ts, cu_q=t_cu_q, cu_kv=t_cu_kv, off_q=off_q, off_kv=off_kv, off_lse=off_lse)
     if explicit_engine is not None:
         from cudnn.engines.manifest import family_for
 
@@ -941,10 +946,12 @@ def _override_execute(g, t, live, b, ql, kl, hq, hk, d, ws=None):
 
 
 def _split_count_word(g, ws, hq):
-    """The count a device split publishes after its partial Stats (poison the workspace first to see whether it ran)."""
+    """The FP32 count a device split publishes after its partial Stats, and its raw bits (poison the workspace first to see
+    whether the split ran)."""
     split = g._compiled_plans[g._plan_index]._prepared.spec.split_workspace
     off = split.off_lse + split.rows * hq * 4
-    return int(ws[off : off + 4].view(torch.int32).item())
+    word = ws[off : off + 4]
+    return float(word.view(torch.float32).item()), int(word.view(torch.int32).item())
 
 
 @requires_pre_rubin_blackwell
@@ -964,7 +971,8 @@ def test_unbounded_override_declaration_splits_short_q_and_runs_long_prefill_on_
         short = _buffers(b, ql, kl, hq, hk, d, seed=21)
         ws = torch.full((max(g.get_workspace_size(), 1),), 0xFF, device=DEV, dtype=torch.uint8)
         _override_execute(g, t, short, b, ql, kl, hq, hk, d, ws=ws)
-        assert _split_count_word(g, ws, hq) >= 2
+        count, bits = _split_count_word(g, ws, hq)
+        assert 2 <= count <= prep_mod.DEVICE_SPLIT_MAX and count == int(count), (count, hex(bits & 0xFFFFFFFF))
         o_ref, lse_ref = _reference(short, b, ql, kl, hq, hk, d, bottom_right=True)
         torch.testing.assert_close(short["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(short["lse"], lse_ref, atol=1e-3, rtol=1e-3)
@@ -980,7 +988,7 @@ def test_unbounded_override_declaration_splits_short_q_and_runs_long_prefill_on_
         ws = torch.full((max(graph.get_workspace_size(), 1),), 0xFF, device=DEV, dtype=torch.uint8)
         _override_execute(graph, tensors, long, b, ql, kl, hq, hk, d, ws=ws)
         if not pinned:
-            assert _split_count_word(graph, ws, hq) == -1  # the split never ran
+            assert _split_count_word(graph, ws, hq)[1] == -1  # the split never ran
         runs.append(long)
     o_ref, lse_ref = _reference(runs[0], b, ql, kl, hq, hk, d, bottom_right=True)
     torch.testing.assert_close(runs[0]["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
@@ -999,19 +1007,33 @@ def test_unbounded_override_offers_no_split_without_an_unsplit_sibling():
 
 @pytest.mark.skipif(_SM != 90, reason="requires Hopper")
 @requires_dsl
-def test_sm90_thd_override_declarations_share_one_compile(monkeypatch, tmp_path):
-    """Two shape-override THD graphs that declare different S_q, S_kv and ragged strides build the second plan with
-    compiles refused, and both run a live problem smaller than either declaration correctly."""
+@pytest.mark.parametrize(
+    "decls",
+    [
+        pytest.param([(8, 96, 320), (8, 40, 712)], id="lengths"),
+        # At 8 heads and a 132-CTA cap, B x H_q stays within the cap through B = 16.
+        pytest.param([(4, 96, 320), (8, 40, 712)], id="small_batch"),
+        pytest.param([(64, 96, 320), (4096, 40, 712)], id="large_batch"),
+    ],
+)
+def test_sm90_thd_override_declarations_share_one_compile(monkeypatch, tmp_path, decls):
+    """Two shape-override THD graphs that declare different S_q, S_kv, ragged strides and, within one launch class,
+    batch build the second plan with compiles refused, and both run a live problem smaller than either declaration
+    correctly. A batch of another class (B > 8 within the CTA cap) compiles its own plan."""
     from cudnn.frost import compiled_cache
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    # The classes follow the CTA cap; pin it so the pairs above hold on any partition.
+    monkeypatch.setattr(SdpaFwdDslSm90, "_persistent_ctas", lambda self, device: 132)
 
     # The memo hit and the recorded entry are the properties under test: a private persistent cache with the memo on.
     monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
     monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", raising=False)
     monkeypatch.setattr(compiled_cache, "_dir_override", tmp_path)
     compiled_cache.clear_memo()
-    hq, hk, d, b = 8, 2, 128, 8
+    hq, hk, d = 8, 2, 128
     entries = []
-    for i, (ql, kl) in enumerate([(96, 320), (40, 712)]):
+    for i, (b, ql, kl) in enumerate(decls):
         hits = compiled_cache.stats()["memo_hits"]
         with compiled_cache.refuse_compiles() if i else contextlib.nullcontext():
             g, t = _thd_graph(b, ql, kl, hq, hk, d, override_enabled=True, arch="sm90")
@@ -1020,7 +1042,8 @@ def test_sm90_thd_override_declarations_share_one_compile(monkeypatch, tmp_path)
             # The reuse came from the device-keyed cache, which also records the entry this graph serializes.
             assert compiled_cache.stats()["memo_hits"] > hits
         entries.append(g._plan_kernel_entries[g._plan_index])
-        b2, ql2, kl2 = 3, 17, 129
+        # Under the large declarations the live batch exceeds the class's key (17).
+        b2, ql2, kl2 = 40 if b >= 64 else 3, 17, 129
         live = _buffers(b2, ql2, kl2, hq, hk, d, seed=11 + i)
         uids = [t[n].get_uid() for n in ("q", "k", "v", "o", "stats", "cu_q", "cu_kv", "off_q", "off_kv", "off_lse")]
         shapes = [[b2, hq, ql2, d], [b2, hk, kl2, d], [b2, hk, kl2, d], [b2, hq, ql2, d], [b2, hq, ql2, 1]] + [[b2 + 1, 1, 1, 1]] * 5
@@ -1032,6 +1055,33 @@ def test_sm90_thd_override_declarations_share_one_compile(monkeypatch, tmp_path)
         torch.testing.assert_close(live["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(live["lse"], lse_ref, atol=1e-3, rtol=1e-3)
     assert entries[0] and entries[1] == entries[0]
+    g, _ = _thd_graph(9, 96, 320, hq, hk, d, override_enabled=True, arch="sm90")
+    assert g._plan_kernel_entries[g._plan_index] != entries[0]
+
+
+@requires_pre_rubin_blackwell
+@requires_dsl
+@pytest.mark.parametrize("h", [512, 256], ids=["zero_rows", "one_row"])
+def test_unbounded_override_split_declines_a_row_budget_below_two_rows(monkeypatch, h):
+    """The fixed row budget (3 x SMs x 128 rows per head) holds fewer than two rows once the heads outnumber 192 per SM (here
+    one SM of the build's partition: 512 heads give zero rows, 256 give one): the split declines and the unsplit plan serves
+    the graph."""
+    from cudnn.sdpa.fwd import api_dsl
+
+    monkeypatch.setattr(api_dsl, "_device_sm_count", lambda device: 1)
+    B, SQ, SKV, d = 4096, 128, 65536, 128
+    kw = dict(override_enabled=True, bottom_right=True, declare_totals=False)
+    with pytest.raises(NotImplementedError, match="fewer than two partial rows"):
+        _thd_graph(B, SQ, SKV, h, h, d, **kw, explicit_plan=lambda n: "SPLIT_KV_RUNTIME=1" in n)
+    g, t = _thd_graph(B, SQ, SKV, h, h, d, **kw, select="ranked")
+    name = g.get_plan_name_at_index(g._plan_index)
+    assert "SPLIT_KV_RUNTIME" not in name, name
+    b, ql, kl = 1, 16, 256
+    bufs = _buffers(b, ql, kl, h, h, d, seed=23)
+    _override_execute(g, t, bufs, b, ql, kl, h, h, d)
+    o_ref, lse_ref = _reference(bufs, b, ql, kl, h, h, d, bottom_right=True)
+    torch.testing.assert_close(bufs["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(bufs["lse"], lse_ref, atol=1e-3, rtol=1e-3)
 
 
 @requires_pre_rubin_blackwell

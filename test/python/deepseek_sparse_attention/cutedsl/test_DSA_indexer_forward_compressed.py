@@ -844,7 +844,9 @@ def test_DSA_compressed_stage2_deterministic_ties(
     assert len(compress_top_k_sm100._compile_cache) == cache_size
     torch.cuda.synchronize()
 
-    matching_cache_keys = [key for key in compress_top_k_sm100._compile_cache if key[:9] == (batch, seqlen_q, seqlen_k, top_k, ratio, 512, False, False, False)]
+    matching_cache_keys = [
+        key for key in compress_top_k_sm100._compile_cache if key[1:10] == (batch, seqlen_q, seqlen_k, top_k, ratio, 512, False, False, False)
+    ]
     assert {key[-1] for key in matching_cache_keys} == {False, True}
 
     rows = torch.arange(seqlen_q, device=device)

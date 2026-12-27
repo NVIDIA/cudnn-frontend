@@ -259,14 +259,21 @@ from whatever GPU you have.**
 - A twin side with no changed holdout cell is untested: it keeps its entry and ships when neither side fails.
 - When a study fails on a few cells, pool train and holdout and score once on a fresh holdout at new head pairs.
 - Time on a full-power board; record `power.limit` per shard.
+- Warm the clock before timing a leg: run the plan back to back for ~0.3 s before each timed attempt, keep the GPU loaded
+  between timed calls instead of idle, and record the NVML SM clock per call. A leg timed right after its JIT compile
+  otherwise runs at a lower SM clock. Re-time a leg of 50 us or more whose lowest clock is under 0.97x the part's maximum.
+  Detector: two legs that run the same plan (FROST-first and a FROST default) agree within 5%.
 - A NON-MONOTONE class needs a finer key.
 - Deterministic graphs are unmeasured except `placement_table.DETERMINISTIC_KEYED_ROWS` (phase `<phase>_det`); add a row
   only with a study against the backend's deterministic engine.
 - The key omits the GQA group: the train grid spans small (2/3), non-power-of-two (5/6/7), served groups and, for tiled
   kernels, groups that do not divide the tile.
 - The off-tile twin needs its own train lattice.
-- Fit under the criterion: print changed-train worst before reading the holdout; prefer constrained fits (changed train
-  worst <= 1.05) and one-parameter changes. Holdout gate is worst <= 1.10.
+- Judge the train fit and the holdout by net value over the changed cells (new default over old): geomean <= 0.97, net time
+  saved > 0, and no changed cell above 1.5x; the fit keeps the rule that saves the most time and prints its train numbers
+  before the holdout is read. Always report the losing-cell count, the worst ratio and the worst absolute loss (us).
+  Detector: `gen.py --constrained --net` and `--score --net` print, per side, saved, lost and net us, the worst ratio,
+  the losing count and the worst absolute loss.
 - A dtype transfer (`DTYPE_TRANSFERS`) is gated against its twin: a changed cell above 1.10 passes when its regret is
   within 1.10x of the same cell's regret in the source dtype, which is timed in the same holdout. Detector: the score
   prints each changed cell beside its twin's regret.

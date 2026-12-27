@@ -286,8 +286,11 @@ def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D25
     b = bpe(params.dtype_qkv)
     softmax_warps = 4 * (int(params.decode_q_tile) // 16)
     decode_head_dim = getattr(params, "decode_head_dim", 256)
-    if decode_head_dim not in (128, 256):
-        raise ValueError("swap-AB decode: head-dimension envelope must be 128 or 256")
+    if decode_head_dim not in (128, 256, 512):
+        raise ValueError("swap-AB decode: head-dimension envelope must be 128, 256 or 512")
+    if decode_head_dim == 512 and (params.batch_invariant or int(params.decode_q_tile) != 16 or (params.paged_kv and int(params.page_size) in BI_GATHER_PAGES)):
+        # Q (16 KiB), the three 64 KiB half-tile slots and P fill the shared memory at the 16-row tile.
+        raise ValueError("swap-AB decode: the D512 envelope serves the 16-row tile outside the batch-invariant class, pages of 8+ keys")
     bi = _bi_fields(params, decode_head_dim)
     if not bi and params.paged_kv and int(params.page_size) in BI_GATHER_PAGES:
         bi = dict(GATHER_WARPS=_BI_GATHER_WARPS)

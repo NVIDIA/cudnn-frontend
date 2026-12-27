@@ -35,10 +35,14 @@ SM100 f16/bf16 row (B200; SM103 runs the same thresholds, not re-measured there)
   this and the d256 rule rely on split-KV: an ``s_kv`` off the KV tile cannot split, and unsplit
   small launches lose (b = 3, h_kv = 1, kv 12000: 1.98x d512; 12 units: 2.03x d256), so those need
   16 units (d512) or 32 (d256).
-- ``s_q == 1``, PAGED d512 (the d512 kernel's PAGED_KV specialization, #1093): no d512 decode
-  tile exists, so the role-split prefill tile serves it and loses to the backend's paged decode
-  engine on the FlashInfer shape (B200, public cuDNN 9.26.0.51, this tree, CUDA-graph replay,
-  kernel time, 2026-10-07; b = 8, 64/1 and 64/8 heads, page 16, bf16, mixed KV <= 4096:
+- ``s_q == 1``, PAGED d512 on the swap-AB decode tile (bf16, cc 10.0, GQA group <= 16, pages >= 8 keys): LEAD.
+  Pre-registered holdout (B200 1000 W, cuDNN 9.30, CUDA-graph replay of HBM-cold layers, 2026-12-23; 47 cells, heads
+  8/1 16/2 32/4 16/1 8/2 8/4, b 1-160, KV 1.5k-200k off the tile, pages 16-64): FROST's first plan ran 0.39 of the
+  backend's pick at the geomean, worst 0.76; same-plan control spread <= 1.3 %. A second fresh holdout (41 cells, b 4-256,
+  KV 1k-160k) ran 0.37, worst 0.49. f16, cc 10.3 and wider groups were not measured and keep the rules below.
+- ``s_q == 1``, PAGED d512 off that envelope (the d512 kernel's PAGED_KV specialization, #1093): the role-split
+  prefill tile serves it and loses to the backend's paged decode engine on the FlashInfer shape (B200, public cuDNN
+  9.26.0.51, CUDA-graph replay, kernel time, 2026-10-07; b = 8, 64/1 and 64/8 heads, page 16, bf16, mixed KV <= 4096:
   77.8 vs 65.1 us and 136.9 vs 102.5 us) -> TRAIL; the
   dense d512 rule above was fitted on dense K/V and does not transfer. Multi-token paged d512
   keeps the decode-shaped LEAD (the backend's multi-token path is prefill-class there too).
@@ -795,8 +799,9 @@ SM120 MXFP8 row (``sdpa_fwd_prefill_sm120_mxfp8``, offered by default): the back
 SDPA on cc 12.x ("MXFP8 SDPA is only supported on Blackwell Data Center architectures"), so the row is the only
 provider there and leads every graph it admits.
 
-Rows with no measurement rank after the backend (``TRAIL_ONLY_ROWS``): SM80, and the SM100 MXFP8 explicit owners
-(offered by default since 2026-11-16) together with the opt-in MXFP8 row they split, outside the windowed squares above.
+Rows with no measurement rank after the backend (``TRAIL_ONLY_ROWS``): SM80, the SM100 MXFP8 explicit owners
+(offered by default since 2026-11-16) together with the opt-in MXFP8 row they split, outside the windowed squares above,
+and the SM107 D64 / D128 swap-AB decode row until a placement fit says where it leads.
 On cc 12.0 the SM80 later-parts body leads causal bf16 D512 GQA THD prefill of at least 128 query rows over paged K/V without a window or sink
 (``_sm120_later_parts_d512_thd_lead``; study sm120_later_parts_d512_thd_20261225, RTX PRO 6000 Server, b 1 / 4, groups 8, s_q
 128-32k, KV up to 131k, eng8 leading): all 172 train cells ran 0.63 of the backend's time (worst 0.89). A 64-cell seeded holdout
@@ -1428,6 +1433,7 @@ TRAIL_ONLY_ROWS = frozenset(
         "sdpa_fwd_sm100_d192_mxfp8_multi_q",
         "sdpa_fwd_sm100_d512_mxfp8_slice_recompute",
         "sdpa_fwd_sm100_d512_mxfp8_retained_p",
+        "sdpa_fwd_sm107_shared_swap_ab",
     }
 )
 """Default-offered rows with no hand-written lead shard: offered after the backend's block, so they serve a graph only when
@@ -1486,6 +1492,8 @@ def place(spec, facts, knobs=None) -> str:
     if _sm100_paged_d192x128_behind_fast_backend(facts):
         return TRAIL
     if _sm120_paged_body_split_lead(spec, facts):
+        return LEAD
+    if _sm100_d512_swap_ab_decode_lead(spec, facts):
         return LEAD
     measured = placement_table.lookup(spec.name, facts)
     if measured is not None:
@@ -1731,6 +1739,9 @@ def _sm107_paged_d256_decode_tile_leads(caps: Capabilities, facts) -> bool:
         return False
     units = facts.b * facts.h_kv
     if facts.causal or facts.page_size not in SM107_PAGED_D256_DECODE_PAGE_SIZES or not d256_decode_tile_selected(caps, facts, group):
+        return False
+    if _selected_d_shape(caps, facts) != (256, 256):
+        # The bands were measured on D256 graphs; a D192/V128 graph on the same tile is placed by the table.
         return False
     kv_lo, kv_hi = SM107_PAGED_D256_DECODE_KV_TOKENS
     if not kv_lo <= facts.s_kv <= kv_hi:
@@ -2764,6 +2775,25 @@ def _runtime_scale_behind_backend(spec, facts) -> bool:
     from .kernels.sm100.d256_f16_contract import LOOKAHEAD
 
     return facts.dynamic_scale and facts.device_cc == (10, 3) and spec.capabilities.implementation in (SMALL_HALF_MULTI_Q, LOOKAHEAD)
+
+
+def _sm100_d512_swap_ab_decode_lead(spec, facts) -> bool:
+    """Paged bf16 exact-D512 single-row decode on cc 10.0 whose packed group fits the swap-AB decode tile (module
+    docstring): this class leads ahead of the role-split body's generated entry."""
+    from .heuristics import sm100_d512_swap_ab_geometry
+    from .kernels.sm100.d256_f16_contract import SWAP_AB
+
+    return (
+        (spec.name == "sdpa_fwd_prefill_sm100" or spec.capabilities.implementation == SWAP_AB)
+        and facts.device_cc == (10, 0)
+        and facts.dtype == cudnn.data_type.BFLOAT16
+        and facts.s_q == 1
+        and facts.has_paged_kv
+        and (facts.d_qk, facts.d_v) == (512, 512)
+        and facts.h_q % facts.h_kv == 0
+        and facts.h_q // facts.h_kv <= 16
+        and sm100_d512_swap_ab_geometry(facts, True) is not None
+    )
 
 
 def _sm100_paged_d192x128_behind_fast_backend(facts) -> bool:

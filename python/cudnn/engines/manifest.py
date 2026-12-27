@@ -415,6 +415,8 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm107_bi_lookahead": EngineSlot(84, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
             "sdpa_fwd_sm107_bi_swap": EngineSlot(85, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
             "sdpa_fwd_sm107_bi_quad": EngineSlot(86, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            # Rubin half D64/D128 decode on the SM100 swap-AB body's 128-wide rendering.
+            "sdpa_fwd_sm107_shared_swap_ab": EngineSlot(88),
             # The SM80 half bodies compiled for a later part; it lists after the rows written for that part.
             "sdpa_fwd_prefill_sm80_later_parts": EngineSlot(81),
         },

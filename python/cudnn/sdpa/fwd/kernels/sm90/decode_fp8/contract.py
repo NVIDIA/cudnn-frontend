@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """SM90 per-tensor FP8 decode identity: D128 E4M3 / E5M2 Q/K/V, dense Q with at most 128 query rows per KV head, dense or
-paged K/V, split-KV."""
+paged K/V, split-KV, causal with an optional sliding window."""
 
 from dataclasses import dataclass, replace
 
@@ -116,6 +116,8 @@ def declaration_mismatch(facts):
         return f"{NAME} serves dense Q"
     if query_rows(facts) > MAX_QUERY_ROWS:
         return f"{NAME} serves at most {MAX_QUERY_ROWS} query rows per KV head (H_q / H_kv x S_q); graph has {query_rows(facts)}"
+    if facts.window_left is not None and not facts.causal:
+        return f"{NAME} serves a sliding window only on the causal diagonal (right bound 0)"
     grid = grid_mismatch(facts.b, facts.h_q, facts.h_kv, facts.s_q)
     if grid is not None:
         return grid

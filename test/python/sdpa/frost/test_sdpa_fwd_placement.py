@@ -1620,7 +1620,6 @@ def _sm107_paged_d256_decode_facts(**over):
         dict(h_q=2),  # MHA: not measured
         dict(h_q=36, h_kv=8),  # a partial group
         dict(d_qk=128, d_v=128),  # the d128 flavor has no paged decode tile on cc 10.7
-        dict(d_qk=192, d_v=128),
         dict(dtype=cudnn.data_type.FLOAT),
         dict(wants_stats=True),
         dict(has_sink=True),
@@ -1642,7 +1641,6 @@ def _sm107_paged_d256_decode_facts(**over):
         "mha",
         "partial_group",
         "d128",
-        "d192",
         "fp32",
         "stats",
         "sink",
@@ -1674,6 +1672,8 @@ def test_sm107_paged_d256_decode_tile_shard_stays_inside_its_measured_shape(outs
         # dense K/V leaves the shard: the dense d256 decode arm leads this cell (64 planned CTAs)
         assert placement.place(spec, _sm107_paged_d256_decode_facts(b=32, has_paged_kv=False, page_size=0, padded=False)) == placement.LEAD
         assert placement.place(spec, _sm107_paged_d256_decode_facts(b=32, h_q=64)) == placement.LEAD  # group 32 inside its band (64 units x 8k)
+        # paged bf16 d192 x 128 decode leaves the shard: study sm107_decode_q1_20261226 (table) leads it
+        assert placement.place(spec, _sm107_paged_d256_decode_facts(b=32, d_qk=192, d_v=128)) == placement.LEAD
         assert placement.place(spec, _sm107_paged_d256_decode_facts(b=32, h_q=64, dtype=cudnn.data_type.HALF)) == placement.LEAD  # its f16 twin
         assert placement.place(spec, _sm107_paged_d256_decode_facts(b=32, dtype=cudnn.data_type.HALF)) == placement.LEAD
         assert placement.place(spec, _sm107_paged_d256_decode_facts(b=32, page_size=32)) == placement.LEAD
@@ -2175,3 +2175,19 @@ def test_sm100_thd_mask_free_bounded_short_q_keeps_its_own_phase(cc):
     assert placement.place(row, f(128)) == placement.TRAIL
     assert placement_table.class_key(_SM100, f(129))[4] == "prefill"
     assert placement.place(row, f(129)) == placement.LEAD
+
+
+@pytest.mark.L0
+def test_sm100_paged_d512_decode_leads_on_the_swap_ab_tile():
+    """Paged bf16 D512 single-row decode on cc 10.0 leads where the packed group fits the swap-AB decode tile, whatever the
+    batch or cache; a wider group, f16, cc 10.3 and small pages keep their earlier verdicts."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm100")
+    base = dict(s_q=1, d_qk=512, d_v=512, has_paged_kv=True, page_size=16, padded=True, causal=False, bottom_right=False)
+    for b, h_q, h_kv, s_kv in ((1, 8, 1, 1536), (8, 16, 2, 4096), (160, 16, 1, 2048), (5, 32, 4, 200000)):
+        assert placement.place(spec, _facts(**base, b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv)) == placement.LEAD, (b, h_q, h_kv, s_kv)
+    small = dict(base, b=1, h_q=8, h_kv=1, s_kv=1536)
+    off = (dict(h_q=64), dict(dtype=cudnn.data_type.HALF), dict(device_cc=(10, 3)), dict(page_size=4))
+    for over in off:
+        assert not placement._sm100_d512_swap_ab_decode_lead(spec, _facts(**{**small, **over})), over

@@ -199,6 +199,20 @@ def test_two_condition_entry_leads_only_where_both_hold(monkeypatch):
 
 
 @pytest.mark.L0
+def test_window_share_feature_splits_one_class_by_window(monkeypatch):
+    """``kvw``: 0 without a window or when it spans every key, one more per halving of the window at one S_kv; a ``ge`` entry on it
+    leads under a class's narrow window and not under its wide one."""
+    dense = dict(s_q=4096, s_kv=4096, d_qk=128, d_v=128, h_kv=64, has_paged_kv=False, causal=True)
+    wide, narrow = _facts(window_left=2047, **dense), _facts(window_left=511, **dense)
+    assert pt.log2_kv_over_window(_facts(**dense)) == 0 == pt.log2_kv_over_window(_facts(window_left=8191, **dense))
+    assert pt.log2_kv_over_window(wide) == 1 and pt.log2_kv_over_window(narrow) == 3
+    key = pt.class_key(ROW, wide)
+    assert pt.class_key(ROW, narrow) == key
+    _install(monkeypatch, {key: pt.Entry("ge", 2.0, "synthetic", "kvw")})
+    assert pt.lookup(ROW, narrow) is True and pt.lookup(ROW, wide) is False
+
+
+@pytest.mark.L0
 def test_cost_proxy_is_byte_bound_for_decode_and_flop_bound_for_prefill():
     """Decode cost follows KV bytes (independent of h_q at a fixed group of KV heads); prefill follows FLOPs."""
     dec = dict(d_qk=256, d_v=256, s_q=1, h_kv=1, b=16, s_kv=32768)
@@ -597,6 +611,37 @@ def test_square_only_backward_entry_answers_only_full_length_squares(monkeypatch
     assert H._leads(spec, square) is True
     assert H._leads(spec, short_q) is False
     assert H._leads(spec, dataclasses.replace(square, padded=True)) is False
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "row, cc, window_left, study",
+    [
+        ("sdpa_bwd_sm80", (8, 0), 1023, "sm80_det_bwd_"),
+        ("sdpa_bwd_sm80", (8, 0), 255, "sm80_det_bwd_"),
+        ("sdpa_bwd_sm89", (8, 9), 1023, "sm89_bwd_grad_"),
+        ("sdpa_bwd_sm100_d128", (10, 0), 1023, "sm100_det_bwd_"),
+        ("sdpa_bwd_sm120", (12, 0), 1023, "sm120_det_bwd_"),
+        ("sdpa_bwd_sm120", (12, 1), 1023, "sm121_bwd_"),
+    ],
+)
+def test_causal_window_only_backward_entry_answers_only_causal_windows(monkeypatch, row, cc, window_left, study):
+    """A backward entry whose study timed causal windows only does not answer a left-only window of its class: the row trails the
+    backend there."""
+    import dataclasses
+
+    from cudnn.sdpa.bwd import heuristics as H
+
+    spec = next(s for s in H.ENGINE_SPECS if H._placement_row(s) == row)
+    causal = _facts(b=1, h_q=32, h_kv=8, s_q=4096, s_kv=4096, d_qk=128, d_v=128, has_paged_kv=False, is_backward=True, device_cc=cc)
+    causal = dataclasses.replace(causal, causal=True, window_left=window_left, deterministic=True)
+    key = pt.class_key(H._placement_row(spec), causal)
+    assert study in H.CAUSAL_WINDOW_ONLY_STUDIES
+    _install(monkeypatch, {key: pt.Entry("always", None, study + "synthetic")})
+    left_only = dataclasses.replace(causal, causal=False)
+    assert key is not None and pt.class_key(H._placement_row(spec), left_only) == key
+    assert H._leads(spec, causal) is True
+    assert H._leads(spec, left_only) is False
 
 
 @pytest.mark.L0

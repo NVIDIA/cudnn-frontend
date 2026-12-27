@@ -14,7 +14,8 @@ split into equal chunks of ``N`` rows (chunk ``c`` holds rows ``[c N, c N + N)``
 - WG2: O^T += V^T P^T (M = head dim), rescaled per column; the epilogue.
 
 Contract: dense K/V ``(B, H_kv, S_kv, D)`` or paged pools ``(pages, H_kv, page, D)`` with a ``(B, max_pages)`` table;
-optional per-batch Q / KV lengths; causal, aligned bottom-right or top-left; ``SPLIT_KV`` splits write FP32 partials normalized by their
+optional per-batch Q / KV lengths; causal, aligned bottom-right or top-left, optionally with a sliding window (a row sees keys
+``[diagonal - window_left, diagonal]``; a chunk walks only the tiles its rows can see); ``SPLIT_KV`` splits write FP32 partials normalized by their
 own sum, before the O gain and scale_o, plus the shared split combine's raw-max Stats slab (``RAW_STATS_PLANES``): the raw score
 maximum, the base-2 log-sum (-inf and 0 when empty, padded query rows included), the base-2 score scale and the O gain
 (descale_v * descale_s * scale_s). The combine applies the gain to the folded row, takes Amax_O, applies scale_o and casts to O. Unsplit, O = PV / l * descale_v * descale_s * scale_s, Amax_O over
@@ -67,21 +68,52 @@ LN_2 = 0.6931471805599453
 FLT_MIN = 1.1754943508222875e-38
 
 
-def kv_tile_range(kv_len, split, n_split):
-    """Split ``split``'s 128-key tiles ``[t0, t1)`` of a ``kv_len``-key sequence; empty when ``t0 >= t1``.
+def kv_tile_range(kv_len, split, n_split, first=None, end=None):
+    """Split ``split``'s 128-key tiles ``[t0, t1)`` of a ``kv_len``-key sequence, or of its tiles ``[first, end)``; empty when
+    ``t0 >= t1``.
 
     The tile count rounds up in 64 bits: a paged capacity reaches ``2^31 - page``, past which Int32 ``kv_len + 127`` wraps."""
     n_tiles = cutlass.Int32((cutlass.Int64(kv_len) + (KT - 1)) // KT)
-    per = (n_tiles + n_split - 1) // n_split
-    t0 = cutlass.min(split * per, n_tiles)
+    if end is not None:
+        n_tiles = cutlass.min(n_tiles, end)
+    lo = 0 if first is None else cutlass.min(first, n_tiles)
+    per = (n_tiles - lo + n_split - 1) // n_split
+    t0 = cutlass.min(lo + split * per, n_tiles)
     t1 = cutlass.min(n_tiles, t0 + per)
     return t0, t1
+
+
+def tile_needs_mask(base, lim_lo, start_hi, windowed):
+    """Whether some column's bounds cut the 128-key tile at ``base``: the tile reaches past the smallest causal limit
+    ``lim_lo``, or (windowed) starts before the largest window start ``start_hi``. Compares ``lim_lo - base``, not
+    ``base + 128``, which wraps in Int32 on the last tile of a paged capacity (``2^31 - page``)."""
+    edge = lim_lo - base < KT
+    if cutlass.const_expr(windowed):
+        edge = edge | (base < start_hi)
+    return edge
+
+
+def window_tiles(kv_len, q_len, first_tok, last_tok, window_left, top_left):
+    """A windowed chunk's first visible key and its tiles ``[first, end)``: from token ``first_tok``'s window start to token
+    ``last_tok``'s diagonal, clamped to ``kv_len``.
+
+    The bounds are computed in 64 bits and narrowed after the clamp: near the paged capacity ``2^31 - page`` a diagonal plus
+    127 wraps in Int32."""
+    shift = cutlass.Int64(0)
+    if cutlass.const_expr(not top_left):
+        shift = cutlass.Int64(kv_len) - cutlass.Int64(q_len)
+    kv = cutlass.Int64(kv_len)
+    lo_key = cutlass.min(cutlass.max(cutlass.Int64(first_tok) + shift - window_left, 0), kv)
+    hi_key = cutlass.min(cutlass.max(cutlass.Int64(last_tok) + shift + 1, 0), kv)
+    return cutlass.Int32(lo_key), cutlass.Int32(lo_key // KT), cutlass.Int32((hi_key + (KT - 1)) // KT)
 
 
 class SM90DecodeFp8:
     """The decode body for one declared problem; see the module docstring."""
 
-    def __init__(self, problem, *, page_size, split_kv, causal, seq_q_lens_present, seq_kv_lens_present, has_lse, stats_log2, has_amax, top_left=False):
+    def __init__(
+        self, problem, *, page_size, split_kv, causal, seq_q_lens_present, seq_kv_lens_present, has_lse, stats_log2, has_amax, top_left=False, window_left=None
+    ):
         self.b, self.h_q, self.h_kv, self.s_q, self.s_kv = problem
         self.G = self.h_q // self.h_kv
         if self.G * self.s_q > _template_contract.MAX_QUERY_ROWS:
@@ -90,10 +122,18 @@ class SM90DecodeFp8:
         if grid is not None:
             raise ValueError(grid)
         self.chunks, self.N = _template_contract.row_chunks(self.h_q, self.h_kv, self.s_q)
+        # Two consumer warpgroups, each running QK, the softmax and PV for half the chunk's rows, when each half holds at least
+        # 16 rows (8-row halves are slower than the one-consumer body); otherwise WG1 runs the softmax and WG2 PV over all N rows.
+        self.H = 2 if self.N % 16 == 0 and self.N >= 32 else 1
+        self.Nh = self.N // self.H
         self.page_size = page_size
         self.split_kv = split_kv
         self.causal = causal
         self.top_left = causal and top_left
+        # A sliding window on the causal diagonal: a row sees keys [diagonal - window_left, diagonal].
+        if window_left is not None and not causal:
+            raise ValueError("sdpa_fwd_sm90_decode_fp8: a sliding window needs the causal right bound")
+        self.window_left = window_left
         self.q_lens_present = seq_q_lens_present
         self.kv_lens_present = seq_kv_lens_present
         # The prepared host binds the Stats view when this is set: the caller's Stats, or a split's LSE partials.
@@ -147,11 +187,13 @@ class SM90DecodeFp8:
         def atom(t):
             return cute.nvgpu.warpgroup.make_smem_layout_atom(cute.nvgpu.warpgroup.SmemLayoutAtomKind.K_SW128, t)
 
-        sq_l = cute.tile_to_shape(atom(qdt), (N, D), order=(0, 1))
+        Nh, H = self.Nh, self.H
+        # (rows, D[, half]): with D = 128 bytes per row, half h's row r sits at row h * Nh + r of the (N, D) tile.
+        sq_l = cute.tile_to_shape(atom(qdt), (N, D), order=(0, 1)) if H == 1 else cute.tile_to_shape(atom(qdt), (Nh, D, H), order=(0, 1, 2))
         sk_l = cute.tile_to_shape(atom(kdt), (KT, D, self.stages), order=(0, 1, 2))
         sr_l = cute.tile_to_shape(atom(vdt), (KT, D, self.stages), order=(0, 1, 2))
         sv_l = cute.tile_to_shape(atom(vdt), (D, KT, self.stages), order=(0, 1, 2))
-        sp_l = cute.tile_to_shape(atom(pdt), (N, KT, self.pstages), order=(0, 1, 2))
+        sp_l = cute.tile_to_shape(atom(pdt), (N, KT, self.pstages), order=(0, 1, 2)) if H == 1 else cute.tile_to_shape(atom(pdt), (Nh, KT, H), order=(0, 1, 2))
 
         @cute.struct
         class Storage:
@@ -169,8 +211,12 @@ class SM90DecodeFp8:
             v: cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, cute.cosize(sv_l)], 1024]
             p: cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, cute.cosize(sp_l)], 1024]
 
-        qk = hopper.make_trivial_tiled_mma(kdt, qdt, cute.nvgpu.OperandMajorMode.K, cute.nvgpu.OperandMajorMode.K, cutlass.Float32, (1, 1, 1), tiler_mn=(64, N))
-        pv = hopper.make_trivial_tiled_mma(vdt, pdt, cute.nvgpu.OperandMajorMode.K, cute.nvgpu.OperandMajorMode.K, cutlass.Float32, (1, 1, 1), tiler_mn=(64, N))
+        qk = hopper.make_trivial_tiled_mma(
+            kdt, qdt, cute.nvgpu.OperandMajorMode.K, cute.nvgpu.OperandMajorMode.K, cutlass.Float32, (1, 1, 1), tiler_mn=(64, Nh)
+        )
+        pv = hopper.make_trivial_tiled_mma(
+            vdt, pdt, cute.nvgpu.OperandMajorMode.K, cute.nvgpu.OperandMajorMode.K, cutlass.Float32, (1, 1, 1), tiler_mn=(64, Nh)
+        )
         # TMA over (rows, D, H_kv, batch-or-page) views of the BHSD ports.
         k_v = cute.make_tensor(k.iterator, cute.select(k.layout, mode=[2, 3, 1, 0]))
         v_v = cute.make_tensor(v.iterator, cute.select(v.layout, mode=[2, 3, 1, 0]))
@@ -269,7 +315,7 @@ class SM90DecodeFp8:
             barrier_storage=smem.k_bar.data_ptr(),
             num_stages=self.stages,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
-            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 4),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 4 * self.H),
             tx_count=KT * D,
         )
         vrpipe = pipeline.PipelineTmaAsync.create(
@@ -283,7 +329,7 @@ class SM90DecodeFp8:
             barrier_storage=smem.v_bar.data_ptr(),
             num_stages=self.stages,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 64),
-            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 128),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 128 * self.H),
         )
         ppipe = pipeline.PipelineAsync.create(
             barrier_storage=smem.p_bar.data_ptr(),
@@ -297,7 +343,13 @@ class SM90DecodeFp8:
         kv_len = cutlass.Int32(self.s_kv)
         if cutlass.const_expr(self.kv_lens_present):
             kv_len = cutlass.min(cutlass.Int32(seq_kv_lens[b]), kv_len)
-        t0, t1 = kv_tile_range(kv_len, split, self.split_kv)
+        first, end = None, None
+        lo_key = cutlass.Int32(0)
+        if cutlass.const_expr(self.window_left is not None):
+            # Only the tiles from the chunk's first token's window start to its last token's diagonal hold a visible key.
+            last_tok = (cutlass.min(row0 + N, G * self.s_q) - 1) // G
+            lo_key, first, end = window_tiles(kv_len, q_len, row0 // G, last_tok, self.window_left, self.top_left)
+        t0, t1 = kv_tile_range(kv_len, split, self.split_kv, first, end)
         # A runtime descale product can underflow to zero, and (-inf) * 0 would turn the empty running maximum and masked
         # keys into NaN; the smallest normal scale gives the same weights and keeps them at zero. A NaN descale fails the
         # comparison and is not clamped.
@@ -313,57 +365,72 @@ class SM90DecodeFp8:
                 cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.mbarrier_arrive(qbar.get_barrier(0))
             else:
-                self.transpose_v(smem, vrpipe, vpipe, warp - 2, t0, t1, kv_len)
-        elif warp < 8:
-            cute.arch.setmaxregister_increase(232)
-            qbar.wait(0, 0)
-            self.scores(sq, sk, sp, colmax, alpha_s, fin, qk, kpipe, ppipe, scale_log2, t0, t1, kv_len, q_len, row0)
+                self.transpose_v(smem, vrpipe, vpipe, warp - 2, t0, t1, kv_len, lo_key)
         else:
             cute.arch.setmaxregister_increase(232)
-            self.values(
-                o,
-                lse,
-                sv,
-                sp,
-                alpha_s,
-                fin,
-                pv,
-                vpipe,
-                ppipe,
-                # descale_s * scale_s first: a reciprocal pair stays 1 where descale_v * descale_s would underflow.
-                dv[0] * (ds[0] * ss[0]),
-                scale_log2,
-                scale_o,
-                amax_o,
-                split,
-                kh,
-                b,
-                t0,
-                t1,
-                q_len,
-                row0,
-            )
+            if cutlass.const_expr(self.H == 2):
+                qbar.wait(0, 0)
+                # One trace for both consumer warpgroups: the tiled MMAs carry per-trace accumulate state.
+                self.consume(
+                    (warp - 4) // 4, sq, sk, sv, sp, colmax, alpha_s, fin, qk, pv, kpipe, vpipe, o, lse,
+                    dv[0] * (ds[0] * ss[0]), scale_log2, scale_o, amax_o, split, kh, b, t0, t1, kv_len, q_len, row0,
+                )  # fmt: skip
+            else:
+                if warp < 8:
+                    qbar.wait(0, 0)
+                    self.scores(sq, sk, sp, colmax, alpha_s, fin, qk, kpipe, ppipe, scale_log2, t0, t1, kv_len, q_len, row0)
+                else:
+                    self.values(
+                        o,
+                        lse,
+                        sv,
+                        sp,
+                        alpha_s,
+                        fin,
+                        pv,
+                        vpipe,
+                        ppipe,
+                        # descale_s * scale_s first: a reciprocal pair stays 1 where descale_v * descale_s would underflow.
+                        dv[0] * (ds[0] * ss[0]),
+                        scale_log2,
+                        scale_o,
+                        amax_o,
+                        split,
+                        kh,
+                        b,
+                        t0,
+                        t1,
+                        q_len,
+                        row0,
+                    )
 
     kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def load_q(self, q, sq_ptr, kh, b, row0):
         """Warp 1: the chunk's rows ``row0 + n = s * G + g`` as 16-byte chunks into the SW128 tile (row n at n * 128 bytes,
-        chunk c at (c ^ n % 8) * 16); rows past the problem stay zero."""
+        chunk c at (c ^ n % 8) * 16); rows past the problem stay zero. All copies are issued before the first wait: the binder
+        holds Q's base and token / head strides to 16-byte multiples, which the 16-byte cp.async needs."""
         lane = cute.arch.lane_idx()
         N, G = self.N, self.G
         qb = cute.recast_ptr(q.iterator, dtype=cutlass.Uint8)
-        for c in cutlass.range(lane, N * (D // 16), 32, unroll=1):
+        atom = cute.make_copy_atom(cute.nvgpu.cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.GLOBAL), cutlass.Uint8, num_bits_per_copy=128)
+        for i in cutlass.range_constexpr(N * (D // 16) // 32):
+            c = lane + 32 * i
             n = c // (D // 16)
             chunk = c % (D // 16)
             s = (row0 + n) // G
             g = (row0 + n) % G
-            dst = cute.make_tensor(sq_ptr + n * 128 + ((chunk ^ (n % 8)) * 16), cute.make_layout(16))
+            dst_addr = (sq_ptr + n * 128 + ((chunk ^ (n % 8)) * 16)).toint()
+            dst = cute.make_tensor(cute.make_ptr(cutlass.Uint8, dst_addr, cute.AddressSpace.smem, assumed_align=16), cute.make_layout(16))
             if s < self.s_q:
-                src = cute.make_tensor(qb + cute.crd2idx((b, kh * G + g, s, chunk * 16), q.layout), cute.make_layout(16))
-                dst.store(src.load())
+                src_addr = (qb + cute.crd2idx((b, kh * G + g, s, chunk * 16), q.layout)).toint()
+                src = cute.make_tensor(cute.make_ptr(cutlass.Uint8, src_addr, cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(16))
+                cute.copy(atom, src, dst)
             else:
                 dst.fill(0)
+        cute.arch.cp_async_commit_group()
+        cute.arch.cp_async_wait_group(0)
 
     @cute.jit
     def load_kv(self, k, v, table, table_v, ak, av, sk, sr, kpipe, vrpipe, kh, b, t0, t1, kv_len):
@@ -415,9 +482,10 @@ class SM90DecodeFp8:
         return page_k, page_v
 
     @cute.jit
-    def transpose_v(self, smem, vrpipe, vpipe, part, t0, t1, kv_len):
-        """Warps 2 and 3: V^T of each raw tile, head columns [64 part, 64 part + 64); rows past the KV length are
-        zeroed first, so a NaN byte there cannot reach P V."""
+    def transpose_v(self, smem, vrpipe, vpipe, part, t0, t1, kv_len, lo_key):
+        """Warps 2 and 3: V^T of each raw tile, head columns [64 part, 64 part + 64); rows past the KV length, and under a
+        window the rows before ``lo_key`` (the chunk's first visible key, left of every row's window), are zeroed first, so
+        a NaN byte there (a recycled page) cannot reach P V as 0 x NaN."""
         lane = cute.arch.lane_idx()
         lane_parts = [fp8_transpose_lane(part * 64 + 32 * blk, lane, KT * 128) for blk in range(2)]
         rst = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.stages)
@@ -434,6 +502,14 @@ class SM90DecodeFp8:
                     c = part * 4 + idx % 4
                     cute.make_tensor(raw + r * 128 + ((c ^ (r % 8)) * 16), cute.make_layout(16)).fill(0)
                 cute.arch.sync_warp()
+            if cutlass.const_expr(self.window_left is not None):
+                dead = cutlass.min(lo_key - t * KT, KT)
+                if dead > 0:
+                    for idx in cutlass.range(lane, dead * 4, 32, unroll=1):
+                        r = idx // 4
+                        c = part * 4 + idx % 4
+                        cute.make_tensor(raw + r * 128 + ((c ^ (r % 8)) * 16), cute.make_layout(16)).fill(0)
+                    cute.arch.sync_warp()
             src = cutlass.Int32(raw.toint())
             dst = cutlass.Int32((smem.v.data_ptr() + hst.index * (KT * D)).toint())
             for blk in cutlass.range_constexpr(2):
@@ -465,19 +541,32 @@ class SM90DecodeFp8:
         nkeys = cute.size(s_mn, mode=[0])
         mx = cute.make_rmem_tensor(cute.make_layout(ncols), cutlass.Float32)
         den = cute.make_rmem_tensor(cute.make_layout(ncols), cutlass.Float32)
-        # Each column's visible keys end at the KV length or, under causal, at its token's diagonal.
+        # Each column's visible keys end at the KV length or, under causal, at its token's diagonal; a window starts them at
+        # the diagonal minus window_left.
+        windowed = cutlass.const_expr(self.window_left is not None)
         limit = cute.make_rmem_tensor(cute.make_layout(ncols), cutlass.Int32)
+        start = cute.make_rmem_tensor(cute.make_layout(ncols), cutlass.Int32)
         for j in cutlass.range_constexpr(ncols):
             mx[j] = -cutlass.Float32.inf
             den[j] = 0.0
             limit[j] = kv_len
+            start[j] = 0
             if cutlass.const_expr(self.causal):
                 tok = (row0 + c_mn[0, j][1]) // G
                 if tok < q_len:
-                    if cutlass.const_expr(self.top_left):
-                        limit[j] = cutlass.min(kv_len, tok + 1)
-                    else:
-                        limit[j] = cutlass.min(kv_len, kv_len - q_len + tok + 1)
+                    diag = tok
+                    if cutlass.const_expr(not self.top_left):
+                        diag = kv_len - q_len + tok
+                    limit[j] = cutlass.min(kv_len, diag + 1)
+                    if cutlass.const_expr(windowed):
+                        start[j] = diag - self.window_left
+        # A tile inside every one of this thread's column ranges needs no per-key mask.
+        lim_lo = kv_len
+        start_hi = cutlass.Int32(0)
+        for j in cutlass.range_constexpr(ncols):
+            lim_lo = cutlass.min(lim_lo, limit[j])
+            if cutlass.const_expr(windowed):
+                start_hi = cutlass.max(start_hi, start[j])
         kst = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.stages)
         pst = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.pstages)
         for t in cutlass.range(t0, t1, unroll=1):
@@ -493,12 +582,19 @@ class SM90DecodeFp8:
             kst.advance()
             par = (t - t0) % 2
             base = t * KT
+            if tile_needs_mask(base, lim_lo, start_hi, windowed):
+                for j in cutlass.range_constexpr(ncols):
+                    bound = limit[j] - base
+                    low = start[j] - base
+                    for i in cutlass.range_constexpr(nkeys):
+                        if cutlass.const_expr(windowed):
+                            if (c_mn[i, j][0] >= bound) | (c_mn[i, j][0] < low):
+                                s_mn[i, j] = -cutlass.Float32.inf
+                        elif c_mn[i, j][0] >= bound:
+                            s_mn[i, j] = -cutlass.Float32.inf
             for j in cutlass.range_constexpr(ncols):
-                bound = limit[j] - base
                 m = -cutlass.Float32.inf
                 for i in cutlass.range_constexpr(nkeys):
-                    if c_mn[i, j][0] >= bound:
-                        s_mn[i, j] = -cutlass.Float32.inf
                     m = cute.arch.fmax(m, s_mn[i, j])
                 for off in cutlass.range_constexpr(3):
                     m = cute.arch.fmax(m, cute.arch.shuffle_sync_bfly(m, offset=4 << off))
@@ -580,13 +676,20 @@ class SM90DecodeFp8:
             ppipe.consumer_release(pst)
             pst.advance()
         cute.arch.barrier(barrier_id=2, number_of_threads=256)
+        self.epilogue(o, lse, o_mn, c_mn, fin, o_gain, scale_log2, scale_o, amax_o, split, kh, b, q_len, row0, 0, mtid)
+
+    @cute.jit
+    def epilogue(self, o, lse, o_mn, oc_mn, fin, o_gain, scale_log2, scale_o, amax_o, split, kh, b, q_len, rbase, nbase, mtid):
+        """Normalize the rows ``rbase + n`` held in ``o_mn`` (column n, fin row ``nbase + n``) and write O, Stats and Amax_O."""
+        N, G = self.N, self.G
+        acc = o_mn
         amax = cutlass.Float32(0.0)
         plane = b + split * self.b
         unsplit = cutlass.const_expr(self.split_kv == 1)
         for j in cutlass.range_constexpr(cute.size(o_mn, mode=[1])):
-            n = c_mn[0, j][1]
-            live = (row0 + n < G * self.s_q) & ((row0 + n) // G < q_len)
-            l_sum = fin[n, 0] + fin[n, 1] + fin[n, 2] + fin[n, 3]
+            n = oc_mn[0, j][1]
+            live = (rbase + n < G * self.s_q) & ((rbase + n) // G < q_len)
+            l_sum = fin[nbase + n, 0] + fin[nbase + n, 1] + fin[nbase + n, 2] + fin[nbase + n, 3]
             inv = cutlass.Float32(0.0)
             if (l_sum != 0.0) & live:
                 # A split leaves the gain to the combine, which applies it after the fold.
@@ -606,25 +709,25 @@ class SM90DecodeFp8:
         out.store(acc.load().to(o.element_type))
         out_mn = cute.make_tensor(out.iterator, o_mn.layout)
         for j in cutlass.range_constexpr(cute.size(o_mn, mode=[1])):
-            n = c_mn[0, j][1]
-            tok = (row0 + n) // G
-            head = kh * G + (row0 + n) % G
+            n = oc_mn[0, j][1]
+            tok = (rbase + n) // G
+            head = kh * G + (rbase + n) % G
             # A split writes its padded query rows too, as empty partials, so the combine's Amax_O never reads them.
-            row_ok = row0 + n < G * self.s_q
+            row_ok = rbase + n < G * self.s_q
             if cutlass.const_expr(unsplit):
                 row_ok = row_ok & (tok < q_len)
             if row_ok:
                 for i in cutlass.range_constexpr(cute.size(o_mn, mode=[0])):
-                    o[plane, head, tok, c_mn[i, j][0]] = out_mn[i, j]
+                    o[plane, head, tok, oc_mn[i, j][0]] = out_mn[i, j]
                 if cutlass.const_expr(self.writes_lse):
                     if mtid < 4:
-                        l_sum = fin[n, 0] + fin[n, 1] + fin[n, 2] + fin[n, 3]
+                        l_sum = fin[nbase + n, 0] + fin[nbase + n, 1] + fin[nbase + n, 2] + fin[nbase + n, 3]
                         live = (l_sum != 0.0) & (tok < q_len)
                         if cutlass.const_expr(unsplit):
                             # Natural-log Stats, or base-2 when asked.
                             lse2 = -cutlass.Float32.inf
                             if live:
-                                lse2 = fin[n, 4] * scale_log2 + cute.math.log2(l_sum, fastmath=True) - P_CAST_LOG2
+                                lse2 = fin[nbase + n, 4] * scale_log2 + cute.math.log2(l_sum, fastmath=True) - P_CAST_LOG2
                             if cutlass.const_expr(self.stats_log2):
                                 lse[plane, head, tok] = lse2
                             else:
@@ -635,7 +738,7 @@ class SM90DecodeFp8:
                             hi = -cutlass.Float32.inf
                             lo = cutlass.Float32(0.0)
                             if live:
-                                hi = fin[n, 4]
+                                hi = fin[nbase + n, 4]
                                 lo = cute.math.log2(l_sum, fastmath=True) - P_CAST_LOG2
                             plane_rows = self.b * self.split_kv
                             lse[plane, head, tok] = hi
@@ -647,6 +750,175 @@ class SM90DecodeFp8:
                 amax = cute.arch.fmax(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << off))
             if cute.arch.lane_idx() == 0:
                 prims.atomicrmw(prims.AtomicOp.MAX, Pointer(amax_o.iterator.raw_ptr(), dtype=cutlass.Int32), amax.bitcast(cutlass.Int32))
+
+    @cute.jit
+    def consume(
+        self,
+        h,
+        sq,
+        sk,
+        sv,
+        sp,
+        colmax,
+        alpha_s,
+        fin,
+        qk,
+        pv,
+        kpipe,
+        vpipe,
+        o,
+        lse,
+        o_gain,
+        scale_log2,
+        scale_o,
+        amax_o,
+        split,
+        kh,
+        b,
+        t0,
+        t1,
+        kv_len,
+        q_len,
+        row0,
+    ):
+        """Consumer warpgroup ``h`` of two: S^T, masks, the column softmax, P into its own buffer and O^T += V^T P^T for the
+        chunk's rows [h Nh, h Nh + Nh), then their epilogue. Shared smem arrays index rows by h Nh + n."""
+        Nh, G = self.Nh, self.G
+        pdt = cutlass.Float8E4M3FN
+        mtid = cute.arch.thread_idx()[0] - 128 - 128 * h
+        w = mtid // 32
+        lane = cute.arch.lane_idx()
+        rbase = row0 + h * Nh
+        nbase = h * Nh
+        bar_max, bar_p, bar_fin = 1 + h, 3 + h, 5 + h
+        thr = qk.get_slice(mtid)
+        ra = qk.make_fragment_A(thr.partition_A(sk))
+        rb = qk.make_fragment_B(thr.partition_B(sq[None, None, h]))
+        s = cute.make_rmem_tensor(thr.partition_shape_C((KT, Nh)), cutlass.Float32)
+        s_mn = cute.make_tensor(s.iterator, _layout_acc_mn(qk, s.layout))
+        c_mn = cute.make_tensor(
+            thr.partition_C(cute.make_identity_tensor((KT, Nh))).iterator, _layout_acc_mn(qk, thr.partition_C(cute.make_identity_tensor((KT, Nh))).layout)
+        )
+        thv = pv.get_slice(mtid)
+        va = pv.make_fragment_A(thv.partition_A(sv))
+        vb = pv.make_fragment_B(thv.partition_B(sp[None, None, h]))
+        acc = cute.make_rmem_tensor(thv.partition_shape_C((D, Nh)), cutlass.Float32)
+        o_mn = cute.make_tensor(acc.iterator, _layout_acc_mn(pv, acc.layout))
+        oc_mn = cute.make_tensor(
+            thv.partition_C(cute.make_identity_tensor((D, Nh))).iterator, _layout_acc_mn(pv, thv.partition_C(cute.make_identity_tensor((D, Nh))).layout)
+        )
+        acc.fill(0.0)
+        pv.set(cute.nvgpu.warpgroup.Field.ACCUMULATE, True)
+        ncols = cute.size(s_mn, mode=[1])
+        nkeys = cute.size(s_mn, mode=[0])
+        mx = cute.make_rmem_tensor(cute.make_layout(ncols), cutlass.Float32)
+        den = cute.make_rmem_tensor(cute.make_layout(ncols), cutlass.Float32)
+        windowed = cutlass.const_expr(self.window_left is not None)
+        limit = cute.make_rmem_tensor(cute.make_layout(ncols), cutlass.Int32)
+        start = cute.make_rmem_tensor(cute.make_layout(ncols), cutlass.Int32)
+        for j in cutlass.range_constexpr(ncols):
+            mx[j] = -cutlass.Float32.inf
+            den[j] = 0.0
+            limit[j] = kv_len
+            start[j] = 0
+            if cutlass.const_expr(self.causal):
+                tok = (rbase + c_mn[0, j][1]) // G
+                if tok < q_len:
+                    diag = tok
+                    if cutlass.const_expr(not self.top_left):
+                        diag = kv_len - q_len + tok
+                    limit[j] = cutlass.min(kv_len, diag + 1)
+                    if cutlass.const_expr(windowed):
+                        start[j] = diag - self.window_left
+        lim_lo = kv_len
+        start_hi = cutlass.Int32(0)
+        for j in cutlass.range_constexpr(ncols):
+            lim_lo = cutlass.min(lim_lo, limit[j])
+            if cutlass.const_expr(windowed):
+                start_hi = cutlass.max(start_hi, start[j])
+        kst = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.stages)
+        vst = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.stages)
+        for t in cutlass.range(t0, t1, unroll=1):
+            kpipe.consumer_wait(kst)
+            cute.nvgpu.warpgroup.fence()
+            qk.set(cute.nvgpu.warpgroup.Field.ACCUMULATE, False)
+            for kk in cutlass.range_constexpr(cute.size(ra.shape[2])):
+                cute.gemm(qk, s, ra[None, None, kk, kst.index], rb[None, None, kk], s)
+                qk.set(cute.nvgpu.warpgroup.Field.ACCUMULATE, True)
+            cute.nvgpu.warpgroup.commit_group()
+            cute.nvgpu.warpgroup.wait_group(0)
+            kpipe.consumer_release(kst)
+            kst.advance()
+            par = (t - t0) % 2
+            base = t * KT
+            if tile_needs_mask(base, lim_lo, start_hi, windowed):
+                for j in cutlass.range_constexpr(ncols):
+                    bound = limit[j] - base
+                    low = start[j] - base
+                    for i in cutlass.range_constexpr(nkeys):
+                        if cutlass.const_expr(windowed):
+                            if (c_mn[i, j][0] >= bound) | (c_mn[i, j][0] < low):
+                                s_mn[i, j] = -cutlass.Float32.inf
+                        elif c_mn[i, j][0] >= bound:
+                            s_mn[i, j] = -cutlass.Float32.inf
+            for j in cutlass.range_constexpr(ncols):
+                m = -cutlass.Float32.inf
+                for i in cutlass.range_constexpr(nkeys):
+                    m = cute.arch.fmax(m, s_mn[i, j])
+                for off in cutlass.range_constexpr(3):
+                    m = cute.arch.fmax(m, cute.arch.shuffle_sync_bfly(m, offset=4 << off))
+                if lane < 4:
+                    colmax[nbase + c_mn[0, j][1], w, par] = m
+            cute.arch.barrier(barrier_id=bar_max, number_of_threads=128)
+            for j in cutlass.range_constexpr(ncols):
+                n = nbase + c_mn[0, j][1]
+                m_new = cute.arch.fmax(cute.arch.fmax(colmax[n, 0, par], colmax[n, 1, par]), cute.arch.fmax(colmax[n, 2, par], colmax[n, 3, par]))
+                m_new = cute.arch.fmax(m_new, mx[j])
+                m_ref = m_new
+                if m_new == -cutlass.Float32.inf:
+                    m_ref = 0.0
+                a = cute.math.exp2((mx[j] - m_ref) * scale_log2, fastmath=True)
+                mx[j] = m_new
+                accum = den[j] * a
+                for i in cutlass.range_constexpr(nkeys):
+                    p = cute.math.exp2(cute.math.fma(s_mn[i, j] - m_ref, scale_log2, P_CAST_LOG2), fastmath=True)
+                    s_mn[i, j] = p
+                    accum += p
+                den[j] = accum
+                if w == 0 and lane < 4:
+                    alpha_s[n, 0] = a
+            p8 = cute.make_rmem_tensor_like(s, pdt)
+            p8.store(s.load().to(pdt))
+            p8_mn = cute.make_tensor(p8.iterator, s_mn.layout)
+            for j in cutlass.range_constexpr(ncols):
+                for i in cutlass.range_constexpr(nkeys):
+                    key = c_mn[i, j][0]
+                    col = (key & ~15) | (4 * ((key & 7) >> 1)) | (key & 1) | (2 * ((key >> 3) & 1))
+                    sp[c_mn[i, j][1], col, h] = p8_mn[i, j]
+            cute.arch.fence_proxy("async.shared", space="cta")
+            cute.arch.barrier(barrier_id=bar_p, number_of_threads=128)
+            for j in cutlass.range_constexpr(cute.size(o_mn, mode=[1])):
+                a = alpha_s[nbase + oc_mn[0, j][1], 0]
+                for i in cutlass.range_constexpr(cute.size(o_mn, mode=[0])):
+                    o_mn[i, j] = o_mn[i, j] * a
+            vpipe.consumer_wait(vst)
+            cute.nvgpu.warpgroup.fence()
+            for kk in cutlass.range_constexpr(cute.size(va.shape[2])):
+                cute.gemm(pv, acc, va[None, None, kk, vst.index], vb[None, None, kk], acc)
+            cute.nvgpu.warpgroup.commit_group()
+            cute.nvgpu.warpgroup.wait_group(0)
+            vpipe.consumer_release(vst)
+            vst.advance()
+        for j in cutlass.range_constexpr(ncols):
+            l_sum = den[j]
+            for off in cutlass.range_constexpr(3):
+                l_sum = l_sum + cute.arch.shuffle_sync_bfly(l_sum, offset=4 << off)
+            if lane < 4:
+                fin[nbase + c_mn[0, j][1], w] = l_sum
+            if w == 0 and lane < 4:
+                fin[nbase + c_mn[0, j][1], 4] = mx[j]
+        cute.arch.barrier(barrier_id=bar_fin, number_of_threads=128)
+        self.epilogue(o, lse, o_mn, oc_mn, fin, o_gain, scale_log2, scale_o, amax_o, split, kh, b, q_len, rbase, nbase, mtid)
 
 
 def _layout_acc_mn(tiled_mma, layout):
@@ -686,6 +958,7 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         split_kv=PARAMS.split_kv,
         causal=PARAMS.causal,
         top_left=PARAMS.bottom_right is False,
+        window_left=PARAMS.window_left,
         seq_q_lens_present=PARAMS.seq_q_lens_present,
         seq_kv_lens_present=PARAMS.seq_kv_lens_present,
         has_lse=PARAMS.has_lse,

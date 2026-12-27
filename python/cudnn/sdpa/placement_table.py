@@ -711,7 +711,23 @@ def log2_cluster_waves(facts) -> float:
     return math.log2(max(1, PAGED_UNPACKED_CLUSTER_CTAS * clusters) / sms) if sms else math.inf
 
 
-FEATURES = {"cost": log2_work, "tiles": log2_tiles, "rows": log2_q_rows, "kv": log2_kv, "q": log2_q, "waves": log2_cluster_waves, "kv_tiles": log2_kv_tiles}
+def log2_kv_over_window(facts) -> float:
+    """log2 of the KV tokens per key a left window spans: how much of the score matrix the window masks; 0 without a window or when it
+    spans every key."""
+    s_kv = max(1, facts.s_kv)
+    return 0.0 if facts.window_left is None else math.log2(s_kv / min(s_kv, facts.window_left + 1))
+
+
+FEATURES = {
+    "cost": log2_work,
+    "tiles": log2_tiles,
+    "rows": log2_q_rows,
+    "kv": log2_kv,
+    "q": log2_q,
+    "waves": log2_cluster_waves,
+    "kv_tiles": log2_kv_tiles,
+    "kvw": log2_kv_over_window,
+}
 """The scalars a class may be thresholded on; the generator picks, per class, the one its data is monotone in."""
 
 
@@ -2266,11 +2282,15 @@ TABLE: Dict[Tuple, Entry] = {
     # d128 prefill (changed cells at geomean 0.33-0.68 of the measured default, worst 0.78) and d64 mtp. The d64 mtp key holds
     # sm80_gen_gaps_20261117's entries, which cc 8.6 / 8.9 and f16 borrow, so it stays. The other classes failed or had a side with
     # no changed cell, and keep their entries or the hand rules.
+    # study sm80_paged_d128_prefill_v4_20261226 (A100-SXM4-80GB, cuDNN 9.24.0.43 and 9.30.0.32) replaces that study's d128 pair: 288
+    # train cells (THD-Q context and padded-Q generation, S_q 17-4096, KV 256-128k), fit for the largest net time saved, and a 64-cell
+    # holdout at fresh head pairs, scored once per tier. FROST leads from ~23 KV tiles on the 128-key tile and ~111 off it; smaller
+    # launches keep the backend, where FROST's metadata and split-combine kernels outweigh its main kernel.
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
-        "le", 4.544, "sm80_paged_thd_splitpack_20261223", "q"
+        "ge", 4.5, "sm80_paged_d128_prefill_v4_20261226", "kv_tiles"
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
-        "le", 6.5, "sm80_paged_thd_splitpack_20261223", "tiles"
+        "ge", 6.798, "sm80_paged_d128_prefill_v4_20261226", "kv_tiles"
     ),
     # study sm80_paged_d64_swa_pcie_20261118 (A100 80GB PCIe 300 W; paged THD-Q d64 sliding-window prefill, 80 train cells per class):
     # with or without a sink, FROST leads from 256 query tokens per request (without a sink, off the tile, from 2^6.5 parallel tiles).
@@ -2771,6 +2791,12 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "q1", "paged", "none", False, "gqa", True): Entry("always", None, "sm107_decode_q1_20261112"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", False): Entry("always", None, "sm107_decode_q1_20261112"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", True): Entry("always", None, "sm107_decode_q1_20261112"),
+    # study sm107_decode_q1_20261226 (208 / 216-SM Rubin, cuDNN 9.30.0.32; benchmark/attention_inference's generation graph, s_q == 1,
+    # bf16: 588 cells of the near-best fixture re-timed, constrained single-feature fit, then a 192-cell seeded holdout off the train
+    # lattice scored once). Only the paged d192 x 128 GQA twin passed: 10 changed holdout cells at 0.639 of the measured default,
+    # worst 0.914. The other head pairs keep their hand rules.
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 128), "q1", "paged", "none", False, "gqa", False): Entry("always", None, "sm107_decode_q1_20261226"),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 128), "q1", "paged", "none", False, "gqa", True): Entry("always", None, "sm107_decode_q1_20261226"),
     # study sm107_d128_paged_q1_lead_20261223 (212-SM Rubin, cuDNN 9.30.0, FE 7c9dd7e478; paged dense-Q d128 s_q == 1 over the
     # split-KV decode model of sm107_d128_decode_split_partials_20261223; GQA 4-16, h_kv 1-8, b 1-64, KV 4k-131k on and off the tile,
     # page 16 / 32 / 64; 360 train cells, constrained fit): one parallel tile from KV 2^15 leads (changed train 0.741, worst 1.013);
@@ -3456,7 +3482,8 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm120", (12, 0), "bf16", (64, 64), "prefill", "dense", "window", False, "mha", False): Entry("always", None, "sm120_bwd_bf16_20261107"),
     ("sdpa_bwd_sm120", (12, 0), "bf16", (64, 64), "prefill", "dense", "window", False, "mha", True): Entry("always", None, "sm120_bwd_bf16_20261107"),
     # study sm80_bwd_grad_20261225 (A100 80GB and 40GB PCIe, cuDNN 9.24.0.43 and 9.30.0.26; dense BSHD squares, d64 / d128, MHA / GQA,
-    # bf16 and f16, holdout scored once). Its other in-scope classes (non-deterministic and deterministic `window`) trail the backend.
+    # bf16 and f16, holdout scored once). Its non-deterministic `window` classes trail the backend; deterministic `window` is answered by
+    # sm80_det_bwd_window_20261226 below.
     # Of its `window_narrow` fit only D128 MHA ships: no feature of the fit sees the window, so the other narrow-window classes keep
     # the entries below. Squares only (bwd/heuristics.SQUARE_ONLY_STUDIES).
     ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window_narrow", False, "mha", False): Entry(
@@ -3475,6 +3502,58 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill", "dense", "none", False, "mha", True): Entry("never", None, "sm80_bwd_grad_20261225"),
     ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill", "dense", "none", False, "mha", False): Entry("always", None, "sm80_bwd_grad_20261225"),
     ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill", "dense", "none", False, "mha", True): Entry("never", None, "sm80_bwd_grad_20261225"),
+    # study sm80_det_bwd_window_20261226 (A100 80GB and 40GB PCIe, cuDNN 9.24.0.43 and 9.30.0.26; deterministic backward under a left
+    # window of at least 385 keys, dense BSHD squares, d64 / d128, MHA / GQA, on and off the tile; 240 train cells on an S_kv x window
+    # lattice, one rule per class fitted on bf16 and f16 together, 128-cell holdout scored once). FROST leads where the window masks
+    # most of the keys (`kvw`). Squares only (bwd/heuristics.SQUARE_ONLY_STUDIES).
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window", False, "gqa", False): Entry(
+        "ge", 10.292, "sm80_det_bwd_window_20261226", "kv", also=("ge", 1.085, "kvw")
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window", False, "gqa", True): Entry(
+        "ge", 10.208, "sm80_det_bwd_window_20261226", "kv", also=("ge", 0.916, "kvw")
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill_det", "dense", "window", False, "gqa", False): Entry(
+        "ge", 10.292, "sm80_det_bwd_window_20261226", "kv", also=("ge", 1.085, "kvw")
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill_det", "dense", "window", False, "gqa", True): Entry(
+        "ge", 10.208, "sm80_det_bwd_window_20261226", "kv", also=("ge", 0.916, "kvw")
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window", False, "mha", False): Entry(
+        "ge", 32.315, "sm80_det_bwd_window_20261226", "cost", also=("ge", 1.085, "kvw")
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (64, 64), "prefill_det", "dense", "window", False, "mha", True): Entry(
+        "ge", 32.209, "sm80_det_bwd_window_20261226", "cost", also=("ge", 0.916, "kvw")
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill_det", "dense", "window", False, "mha", False): Entry(
+        "ge", 32.315, "sm80_det_bwd_window_20261226", "cost", also=("ge", 1.085, "kvw")
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill_det", "dense", "window", False, "mha", True): Entry(
+        "ge", 32.209, "sm80_det_bwd_window_20261226", "cost", also=("ge", 0.916, "kvw")
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window", False, "gqa", False): Entry(
+        "ge", 1.228, "sm80_det_bwd_window_20261226", "kvw"
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window", False, "gqa", True): Entry(
+        "ge", 1.708, "sm80_det_bwd_window_20261226", "kvw"
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "f16", (128, 128), "prefill_det", "dense", "window", False, "gqa", False): Entry(
+        "ge", 1.228, "sm80_det_bwd_window_20261226", "kvw"
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "f16", (128, 128), "prefill_det", "dense", "window", False, "gqa", True): Entry(
+        "ge", 1.708, "sm80_det_bwd_window_20261226", "kvw"
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window", False, "mha", False): Entry(
+        "ge", 33.315, "sm80_det_bwd_window_20261226", "cost", also=("ge", 1.085, "kvw")
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "bf16", (128, 128), "prefill_det", "dense", "window", False, "mha", True): Entry(
+        "ge", 1.708, "sm80_det_bwd_window_20261226", "kvw"
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "f16", (128, 128), "prefill_det", "dense", "window", False, "mha", False): Entry(
+        "ge", 33.315, "sm80_det_bwd_window_20261226", "cost", also=("ge", 1.085, "kvw")
+    ),
+    ("sdpa_bwd_sm80", (8, 0), "f16", (128, 128), "prefill_det", "dense", "window", False, "mha", True): Entry(
+        "ge", 1.708, "sm80_det_bwd_window_20261226", "kvw"
+    ),
     # study sm80_det_bwd_narrow_window_20261117 (A100, cuDNN 9.24.0.43, FE 7c63bf4ff; deterministic backward at windows of up to ~384
     # keys, d64 / d128, MHA and GQA; the earlier A100 studies' narrow-window cells plus 128 short-S cells (S 256-1024) as train, fitted
     # under the criterion; a 56-cell holdout scored once). Narrow windows lead from S ~900 (the `window` class from S ~3k), so
