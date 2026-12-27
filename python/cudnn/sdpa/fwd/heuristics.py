@@ -5622,6 +5622,9 @@ FUSED_D128_SWAP_AB_UNMEASURED_UNIT_BOUND: Dict[Tuple[int, int], int] = {
 # Clusters of the D128 swap-AB form resident in one wave, keyed (SM count, split): where the form's clusters need more waves
 # than the same CTAs as two launches (_D128_SWAP_AB_CTAS_PER_SM per SM), it trails them.
 FUSED_D128_SWAP_AB_RESIDENT_CLUSTERS: Dict[Tuple[int, int], int] = {
+    (148, 4): 70,
+    (148, 8): 33,
+    (148, 16): 14,
     (152, 2): 152,
     (152, 4): 72,
     (152, 8): 36,
