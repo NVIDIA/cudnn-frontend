@@ -186,7 +186,7 @@ studies timed s_q == s_kv only, and an earlier single-timing sweep had 2 of 200 
 (cc 12.1) studies are not listed: their entries keep answering for non-square graphs as merged."""
 
 
-CAUSAL_WINDOW_ONLY_STUDIES = ("sm80_det_bwd_window_",)
+CAUSAL_WINDOW_ONLY_STUDIES = ("sm80_det_bwd_", "sm80_bwd_grad_", "sm89_bwd_grad_", "sm100_det_bwd_", "sm120_bwd_", "sm120_det_bwd_", "sm121_bwd_")
 """Study name prefixes whose windowed cases all had a causal right bound. ``class_key`` files a left-only window (future keys
 visible) under the same ``window`` mask, so such a graph that one of their entries answers for keeps trailing."""
 

@@ -246,7 +246,7 @@ arbitrary user callbacks.
 | FROST SM90 dedicated D128 owner with additive bias (engine 20541; exact dense D128, 128 x 128 tile; unsplit, unpacked) | fprop | matching FP16/BF16 Q/K/V/O; bias in the Q/K/V dtype; FP32 Stats | Supported (tested noncausal and top-left causal configurations) | Unsupported for this owner | Unsupported for this owner |
 | FROST SM90 dedicated D192/V128 owner (engine 20579; exact dense (192,128), 128 x 96 tile; unpacked, no bias; at a fixed `SPLIT_KV`) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Supported (tested noncausal and top-left causal, GQA 4, with and without per-request Q/KV lengths, unsplit and `SPLIT_KV=3`) | Unsupported for this owner | Unsupported for this owner |
 | FROST SM90 multi-Q owner at exact D192 and D256 (engine 20541 with `TILE_M=128`; dense, 128 x 64 tile; unsplit, unpacked, no bias) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Supported (tested noncausal and top-left causal, GQA 4, with and without per-request Q/KV lengths) | Unsupported for this owner | Unsupported for this owner |
-| FROST SM100/SM103 D128 multi-Q, D192/V128 multi-Q and D256 lookahead with additive bias and/or boolean per-key KV mask (engines 20535, 20531, 20519; dense, unsplit, unpacked) | fprop | matching FP16/BF16 Q/K/V/O; bias in the Q/K/V dtype; FP32 Stats | Unsupported for these owners | SM100: Supported (tested unmasked and top-left causal configurations); SM103 unverified | Unsupported for these owners |
+| FROST SM100/SM103 D128 multi-Q, D192/V128 multi-Q and D256 lookahead with additive bias and/or boolean per-key KV mask (engines 20535, 20531, 20519; dense, unsplit, unpacked) | fprop | matching FP16/BF16 Q/K/V/O; bias in the Q/K/V dtype or FP32; FP32 Stats | Unsupported for these owners | SM100: Supported (tested unmasked and top-left causal configurations; FP32 bias tested in BF16); SM103 unverified | Unsupported for these owners |
 | FROST SM100/SM103 D128 multi-Q packing an odd GQA group whole (engine 20535 with `PACK_GQA=1`, G 3, 5, 7, ...; nonpaged, unsplit THD, natural and LPT schedulers) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this owner | SM100: Supported (tested ragged THD with empty and one-token sequences); SM103 unverified | Unsupported for this owner |
 | FROST SM100/SM103 paged THD packing a GQA group the 128-row tile does not divide whole (engine 20532 at D64 / D128 with `SPLIT_KV` > 1, engine 20535 at D128 unsplit, engine 20519 at D256; `PACK_GQA=1`, G 3, 5, 6, 7 tested) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for these owners | SM100: Supported (tested ragged paged THD with empty and one-token sequences, a window, fixed split counts 1-9); SM103 unverified | Unsupported for these owners |
 | FROST grid / lean-walk split-combine component (fixed reducer form and split count) | fprop combine only | FP32 partial O/LSE, FP16/BF16 O | Unverified | Supported (tested configurations) | Supported (tested configurations) |
@@ -1644,14 +1644,15 @@ FP16/BF16 dense forward on the SM100 D128 multi-Q, D192/V128 multi-Q and D256
 lookahead bodies (engines 20535, 20531, 20519) with a bias in the Q/K/V dtype is
 repeatable and batch invariant for the tested unmasked configurations; BF16
 with a boolean per-key KV mask, alone and under a bias, for the tested top-left
-causal configurations. O and FP32 Stats keep their bytes across fresh outputs,
+causal configurations; BF16 with an FP32 bias for the tested unmasked
+configurations at D128, D192/V128 and D256. O and FP32 Stats keep their bytes across fresh outputs,
 isolated, reordered and duplicated batches, changed neighbors and CUDA Graph
 replay on SM100 (cc 10.0), with partial query and key tiles, a bias row pitch
 wider than S_kv and an empty row. Each softmax lane reads its bias row from
 global memory, and the mask stages nothing in shared memory, so these operands
 add no refilled stage to the bodies.
 
-This covers dense, unpaged, unsplit, unpacked forward. SM103, an additive
+This covers dense, unpaged, unsplit, unpacked forward. FP16 under an FP32 bias, SM103, an additive
 KV-mask vector, the one-CTA D192/V128 plan with a bias, other runtimes and
 cross-GPU byte identity are unverified. The backward of a graph with a bias is
 described under the SM100 D256 backward section below.
@@ -1922,6 +1923,7 @@ which is faster at large B but is Replay only.
 - eager calls and CUDA-graph replays into poisoned outputs, for aligned,
   tail and causal shapes, including the amax outputs;
 - fresh allocations under concurrent GPU work;
+- outputs written into pinned host memory against outputs in device memory;
 - a B = 2 problem against two B = 1 problems;
 - a B = 8 problem (4/2 heads, S = 1024) against eight B = 1 problems, where
   the default plan would differ.

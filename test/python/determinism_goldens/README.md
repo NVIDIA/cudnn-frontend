@@ -4,6 +4,52 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### FP8 / MXFP8 backward: persistent rows' gradients in host memory (2026-12-27 PT)
+
+`sdpa/test_sdpa_fp8_bwd_determinism.py::test_gradients_in_host_memory_match_device_memory` (L1) runs each persistent
+FP8 / MXFP8 backward row once into device memory and once with dQ, dK and dV bound to pinned host memory, and compares
+the raw bytes (the accumulation row: dK and dV, its dQ partials add in arbitrary order). Rows: `sdpa_bwd_sm100_d128_mxfp8`,
+`sdpa_bwd_sm100_mxfp8_pair`, `sdpa_bwd_sm100_d256_mxfp8`, `sdpa_bwd_sm100_d128_fp8_pair`, `sdpa_bwd_sm100_d192_fp8`,
+`sdpa_bwd_sm100_d256_fp8`, `sdpa_bwd_sm100_d128_fp8_accumulation`, `sdpa_bwd_sm107_fp8`, `sdpa_bwd_sm107_mxfp8`.
+The control reverts the D128 MXFP8 dQ staging fix (`dq.py` and `geometry.py` at its parent).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| GB300 (cc 10.3) | cuDNN 9.30.0.32, torch 2.14.1+cu130, CuTe DSL 4.9.0 | `pytest -m "L0 or L1" sdpa/test_sdpa_fp8_bwd_determinism.py` | 15 passed, 3 skipped (SM107 rows, Hopper case) |
+| same | same | `... -k host_memory`, control | `sdpa_bwd_sm100_d128_mxfp8` failed (dQ), 6 passed, 2 skipped |
+| B200 (cc 10.0, 1000 W) | same | the file | 15 passed, 3 skipped |
+| same | same | `... -k host_memory`, control | `sdpa_bwd_sm100_d128_mxfp8` failed (dQ), 6 passed, 2 skipped |
+| SM100, 68 SMs (functional) | cuDNN 9.30.0.38, torch 2.13.0+cu130, CuTe DSL 4.9.0 | the file | 15 passed, 3 skipped |
+| same | same | `... -k host_memory`, control | `sdpa_bwd_sm100_d128_mxfp8` failed (`dq: 918897/8388608 bytes differ`), 6 passed, 2 skipped |
+| SM107 (cc 10.7) | cuDNN 9.27, torch 2.15.0a0, CuTe DSL 4.8.0a0 | the file | 14 passed, 4 skipped (the three SM100-only rows, Hopper case) |
+
+Not covered: B300; SM103 parts other than GB300.
+
+### SM100 / SM103 D128 MXFP8 backward: last dQ tile of a cluster raced its own staging (2026-12-26 PT)
+
+`sdpa_bwd_sm100_d128_mxfp8`'s persistent dQ kernel carries each unit's bf16 dQ tile out through the Q / dO staging
+buffer. A cluster's last unit stages nothing after it, so its epilogue could overwrite the buffer while the TMA store
+of the tile before it was still reading, and that tile reached dQ partly with the last unit's values. Causal plans only
+(their units are handed out longest first, so clusters end on short units); dK, dV and the amax outputs were never
+affected. On the CI sm103 lane it showed as `test_repeat_and_graph_replay` byte mismatches under four workers per GPU.
+
+The new `test_outputs_in_host_memory_match_device_memory` binds dQ, dK and dV to pinned host memory and compares them
+with the device-memory outputs of the same plan; the slow destination keeps the stores reading for long enough that the
+race corrupts causal dQ on every launch.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| GB300 (cc 10.3, 152 SMs) | cuDNN 9.30.0.32, torch 2.14.1+cu130, CuTe DSL 4.9.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py::test_outputs_in_host_memory_match_device_memory`, without the fix | 2 failed (causal S 1024 and S 1000 tail: dQ on launch 0), 1 passed (dense) |
+| same | same | same, with the fix | 3 passed |
+| same | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py sdpa/frost/test_sdpa_mxfp8_own_block_determinism.py sdpa/frost/test_sdpa_fwd_mxfp8_sm100.py` | 465 passed, 34 skipped (25 goldens without a record for this runtime, 4 without `nvdisasm`, 5 other-architecture cases) |
+| B200 (cc 10.0, 148 SMs) | same | the host-memory test, without the fix | 2 failed (causal S 1024 and S 1000 tail: dQ on launch 0), 1 passed (dense); the defect is latent on SM100 too |
+| same | same | same, with the fix | 3 passed |
+| same | same | the three files above | 465 passed, 34 skipped (25 goldens without a record for this runtime, 4 without `nvdisasm`, 5 other-architecture cases) |
+| GB300, B200 | same | the row's four golden cases recorded at the parent revision, checked strictly with the fix | 4 passed on each |
+| GB300 | same | 16 processes (4 per GPU) repeating five causal cases 144,000 times each, raw bytes against the first launch | before: 196 mismatches in 720,000 launches, all dQ; after: 0, one byte pattern per output, equal to the pattern before the fix |
+
+Not covered: B300; the race on SM100 parts in device memory (never seen on B200: 0 in 280,000 concurrent launches).
+
 ### SM100 / SM103 D256 batch-invariant lookahead: low-bit K/V over pages copied with `cp.async` (2026-12-26 PT)
 
 Engine 20574 (`sdpa_fwd_sm100_bi_lookahead`) now serves FP8 K/V over pages of 1 key and NVFP4 K/V over pages of 1 or 2
@@ -17917,3 +17963,30 @@ K/V at D256 (20574). Each block-scale or per-key scale tensor shares its K / V t
 | same | same | `pytest -m L0` over `test_sdpa_fwd_bi.py`, `test_sdpa_graph_analyzer.py`, `test_placement_near_best.py`, `test_sdpa_fwd_thd_origins.py`, `test_sdpa_physical_origins_shared.py`, `test_sdpa_native_thd_binding.py`, `test_sdpa_fwd_paged_thd_origins.py`, `test_sdpa_fwd_decode_d256_sm100.py` | first run: 1454 of 1582 ran (1409 passed, 45 skipped, 0 failed) before a compiled-cache file read stalled on NFS (outside the code under test); the last five files (595 tests) rerun with a local cache: 580 passed, 15 skipped, 0 failed |
 
 SM103 is admitted on the same kernels and unverified; SM90 and SM107 rows do not list block scales over ragged K/V.
+
+## SM100 forward with an FP32 bias over BF16 Q/K/V — 2026-12-26 (PT)
+
+`sdpa/frost/test_sdpa_bias_sm100_determinism.py` gains
+`test_sm100_fp32_bias_forward_determinism`, 3 L0 cases on the bodies that read
+the bias from global memory (engines 20535, 20531, 20519) at D128, D192/V128
+and D256: BF16 Q/K/V with an FP32 bias. The checks are those of the existing
+bias cases: replays, fresh outputs, isolated, reordered and duplicated batches,
+changed neighbors, CUDA Graph replay, partial tiles, a padded bias row pitch,
+an empty row and the golden. FP16 under an FP32 bias is checked for numerics
+only.
+
+Runtime: NVIDIA DRIVE P2021 (cc 10.0, 68 SMs), driver CUDA 13.5, PyTorch
+2.14.1+cu130, CUDA 13.0, cuDNN 93000, CuTe DSL 4.8.0. The goldens are 3 new
+files `sdpa_sm100_fp32_bias_fwd_bfloat16_d{128,192,256}_cuda134.json` in
+`7e4799ac8e754656/`.
+
+```
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+D=sdpa/frost/test_sdpa_bias_sm100_determinism.py
+CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q -rs $D -k fp32   # 3 passed
+python -m pytest -m L0 -q -rs $D                                                     # 3 passed, 12 skipped
+```
+
+The 12 skips are the existing io-dtype bias and KV-mask cases, which pass their
+byte checks and have no golden for this runtime.
