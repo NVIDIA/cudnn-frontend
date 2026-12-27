@@ -378,8 +378,11 @@ class Nvfp4Training:
         self.eager_wgrad_graphs = OrderedDict()
         self.eager_deferred_wgrad_graphs = OrderedDict()
         self._retired_graphs = []
-        self._eager_graph_limit = 8
+        self._eager_graph_limit = 256
+        self._eager_direct_weights_per_dw_limit = 8
         self._eager_direct_evictions = 0
+        self._eager_dw_evictions = 0
+        self._fixed_dw = None
         self._eager_banks = tuple(
             (self.gemms[TILE, n, kk].fallback_weights.view(torch.float4_e2m1fn_x2).permute(1, 2, 0), self.gemms[TILE, n, kk].expert_sf)
             for n, kk in ((h, 2 * i), (i, h))
@@ -414,6 +417,15 @@ class Nvfp4Training:
             graph.reset()
         else:
             self._retired_graphs.append((graph, done_event))
+
+    def _get_fixed_dw(self):
+        if self._fixed_dw is None:
+            e = self.topology.experts_per_rank
+            self._fixed_dw = (
+                torch.empty((e, 2 * self.i, self.h), dtype=torch.float32, device=self.device),
+                torch.empty((e, self.h, self.i), dtype=torch.float32, device=self.device),
+            )
+        return self._fixed_dw
 
     def _capture_eager_graph(
         self,
@@ -460,12 +472,22 @@ class Nvfp4Training:
                 graph.capture_end()
         entry = (graph, done_event)
         self.eager_graphs[key] = entry
+        fixed_dw_key = None if self._fixed_dw is None else (self._fixed_dw[0].data_ptr(), self._fixed_dw[1].data_ptr())
+        if weight_key is not None and ((not self.windowed_wgrad) or (dw_key != (0, 0) and dw_key != fixed_dw_key)):
+            same_dw_direct = [k for k in self.eager_graphs if k[:5] == key[:5] and k[5] is not None]
+            while len(same_dw_direct) > self._eager_direct_weights_per_dw_limit:
+                evict = same_dw_direct.pop(0)
+                if evict[5] != weight_key:
+                    self._eager_direct_evictions += 1
+                self._retire_graph(self.eager_graphs.pop(evict))
         if wgrad_mode != "none" or weight_key is not None:
             dynamic_keys = [k for k in self.eager_graphs if k[2] != "none" or k[5] is not None]
             while len(dynamic_keys) > self._eager_graph_limit:
                 evict = dynamic_keys.pop(0)
                 if evict[5] is not None and evict[5] != weight_key:
                     self._eager_direct_evictions += 1
+                if evict[3:5] != (0, 0) and evict[3:5] != dw_key:
+                    self._eager_dw_evictions += 1
                 self._retire_graph(self.eager_graphs.pop(evict))
         return entry
 
@@ -488,7 +510,9 @@ class Nvfp4Training:
         entry = (graph, done_event)
         self.eager_wgrad_graphs[key] = entry
         while len(self.eager_wgrad_graphs) > self._eager_graph_limit:
-            _, old = self.eager_wgrad_graphs.popitem(last=False)
+            evict_key, old = self.eager_wgrad_graphs.popitem(last=False)
+            if evict_key[1:3] != key[1:3]:
+                self._eager_dw_evictions += 1
             self._retire_graph(old)
         return entry
 
@@ -510,7 +534,9 @@ class Nvfp4Training:
         entry = (graph, done_event)
         self.eager_deferred_wgrad_graphs[key] = entry
         while len(self.eager_deferred_wgrad_graphs) > self._eager_graph_limit:
-            _, old = self.eager_deferred_wgrad_graphs.popitem(last=False)
+            evict_key, old = self.eager_deferred_wgrad_graphs.popitem(last=False)
+            if evict_key[1:3] != key[1:3]:
+                self._eager_dw_evictions += 1
             self._retire_graph(old)
         return entry
 
@@ -547,6 +573,7 @@ class Nvfp4Training:
                 graph.reset()
             self._retired_graphs.clear()
             self._inline_fallback_wgrad = None
+            self._fixed_dw = None
             self._release_weight_stream()
             self._release_capture_stream()
             self.conditions.close()
@@ -991,10 +1018,12 @@ class Nvfp4Training:
         # capture on a cache miss (in which case use the pre-captured fallback graph).
         wgrad_mode = "none" if (not self.windowed_wgrad or dw1 is None) else ("accum" if accumulate_wgrad else "overwrite")
         use_fixed_weights = (not capturing) and (self._eager_direct_evictions >= 4)
+        use_fixed_dw = (not capturing) and (wgrad_mode != "none") and (self._eager_dw_evictions >= 4)
+        graph_dw1, graph_dw2 = self._get_fixed_dw() if use_fixed_dw else (dw1, dw2)
         if (not capturing) and (not use_fixed_weights) and torch.cuda.get_sync_debug_mode() != 0:
             # Avoid triggering a new graph capture under strict zero-sync debug mode
             # when caller passes freshly allocated weight pointers not yet in the cache.
-            dw_key = (0, 0) if (wgrad_mode == "none" or dw1 is None) else (dw1.data_ptr(), dw2.data_ptr())
+            dw_key = (0, 0) if (wgrad_mode == "none" or graph_dw1 is None) else (graph_dw1.data_ptr(), graph_dw2.data_ptr())
             if self.recompute_fc1 and isinstance(forward_weights, MoeEpNvfp4FusedForwardWeights):
                 f_inter = True
                 w_t = forward_weights.fc1_weight
@@ -1065,7 +1094,11 @@ class Nvfp4Training:
         if not capturing:
             if use_fixed_weights:
                 eager_main_entry = self._capture_eager_graph(
-                    overlap, fc1_interleaved, wgrad_mode, dw1 if wgrad_mode != "none" else None, dw2 if wgrad_mode != "none" else None
+                    overlap,
+                    fc1_interleaved,
+                    wgrad_mode,
+                    graph_dw1 if wgrad_mode != "none" else None,
+                    graph_dw2 if wgrad_mode != "none" else None,
                 )
             else:
                 g1 = self.gemms[TILE, self.h, 2 * self.i]
@@ -1088,22 +1121,26 @@ class Nvfp4Training:
                 )
                 if weight_key == fallback_wkey:
                     eager_main_entry = self._capture_eager_graph(
-                        overlap, fc1_interleaved, wgrad_mode, dw1 if wgrad_mode != "none" else None, dw2 if wgrad_mode != "none" else None
+                        overlap,
+                        fc1_interleaved,
+                        wgrad_mode,
+                        graph_dw1 if wgrad_mode != "none" else None,
+                        graph_dw2 if wgrad_mode != "none" else None,
                     )
                 else:
                     eager_main_entry = self._capture_eager_graph(
                         overlap,
                         fc1_interleaved,
                         wgrad_mode,
-                        dw1 if wgrad_mode != "none" else None,
-                        dw2 if wgrad_mode != "none" else None,
+                        graph_dw1 if wgrad_mode != "none" else None,
+                        graph_dw2 if wgrad_mode != "none" else None,
                         banks=banks,
                         fc1_fwd_bank=fc1_fwd_bank,
                         fc1_fwd_sf=fc1_fwd_sf,
                         weight_key=weight_key,
                     )
             if self.windowed_wgrad and dw1 is not None:
-                eager_wgrad_entry = self._capture_eager_wgrad_graph(wgrad_mode, dw1, dw2)
+                eager_wgrad_entry = self._capture_eager_wgrad_graph(wgrad_mode, graph_dw1, graph_dw2)
         exchange.begin(dy, prob, overlap)
         torch.searchsorted(record.expert_offsets, self.tile_starts, right=True, out=self.tile_experts)
         torch.div(record.expert_offsets[-1], TILE, rounding_mode="floor", out=self.live_tiles)
@@ -1189,6 +1226,9 @@ class Nvfp4Training:
                 accum_init=accumulate_wgrad,
             )
         else:
+            if use_fixed_dw and accumulate_wgrad:
+                graph_dw1.copy_(dw1)
+                graph_dw2.copy_(dw2)
             eager_main_graph, eager_main_done = eager_main_entry
             eager_main_graph.replay()
             eager_main_done.record(main)
@@ -1203,6 +1243,13 @@ class Nvfp4Training:
                     else:
                         eager_wgrad_graph, eager_wgrad_done = eager_wgrad_entry
                         eager_wgrad_graph.replay()
+                        if use_fixed_dw:
+                            dw1.copy_(graph_dw1)
+                            dw2.copy_(graph_dw2)
+                            dw1.record_stream(worker)
+                            dw2.record_stream(worker)
+                            graph_dw1.record_stream(worker)
+                            graph_dw2.record_stream(worker)
                         eager_wgrad_done.record(worker)
                 else:
                     if self.recompute_fc1 and not self.fused_recomp_grouped:
@@ -1398,8 +1445,16 @@ class Nvfp4Training:
         if torch.cuda.is_current_stream_capturing():
             self._run_deferred_wgrad_loop(dw1, dw2, accumulate=accumulate)
         else:
-            graph, done_event = self._capture_eager_deferred_wgrad_graph(accumulate, dw1, dw2)
+            use_fixed_dw = self._eager_dw_evictions >= 4
+            graph_dw1, graph_dw2 = self._get_fixed_dw() if use_fixed_dw else (dw1, dw2)
+            if use_fixed_dw and accumulate:
+                graph_dw1.copy_(dw1)
+                graph_dw2.copy_(dw2)
+            graph, done_event = self._capture_eager_deferred_wgrad_graph(accumulate, graph_dw1, graph_dw2)
             graph.replay()
+            if use_fixed_dw:
+                dw1.copy_(graph_dw1)
+                dw2.copy_(graph_dw2)
             done_event.record(torch.cuda.current_stream())
 
     def _bind_saved_wgrad(self, ends, x, sx, a, sa):
