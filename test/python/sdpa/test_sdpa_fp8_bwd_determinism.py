@@ -286,6 +286,7 @@ _PERSISTENT_ROWS = {
     "sdpa_bwd_sm107_fp8": ("fp8", dict(d=256, bshd=True, deterministic=False), ("dq", "dk", "dv")),
     "sdpa_bwd_sm107_mxfp8": ("mxfp8", dict(d=256, bshd=True, amax=False, deterministic=False), ("dq", "dk", "dv")),
 }
+_ROW_SM_HI = {"sdpa_bwd_sm100_d256_mxfp8": 103}  # from cc 10.7 the D256 MXFP8 graph belongs to sdpa_bwd_sm107_mxfp8
 PERSISTENT_BATCH = 16  # more work units than any part has SMs, so every CTA runs several
 
 
@@ -300,8 +301,9 @@ def test_gradients_in_host_memory_match_device_memory(engine, monkeypatch):
 
     caps = next(spec for spec in ENGINE_SPECS if spec.name == engine).capabilities
     major, minor = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
-    if not caps.sm_lo <= 10 * major + minor <= caps.sm_hi:
-        pytest.skip(f"{engine} serves SM{caps.sm_lo}-{caps.sm_hi}")
+    sm_hi = min(caps.sm_hi, _ROW_SM_HI.get(engine, caps.sm_hi))
+    if not caps.sm_lo <= 10 * major + minor <= sm_hi:
+        pytest.skip(f"{engine} serves this graph on SM{caps.sm_lo}-{sm_hi}")
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     mode, options, grads = _PERSISTENT_ROWS[engine]
     shape = {k: options[k] for k in ("d", "d_v", "heads") if k in options}
