@@ -1945,6 +1945,7 @@ def _auto_dy_ep8_worker(rank, init_file, fused_fwd):
     from unittest.mock import patch
 
     from cutlass import cute
+    from determinism_utils import assert_replays
     import torch.distributed as dist
 
     dev = torch.device("cuda", rank)
@@ -1983,31 +1984,34 @@ def _auto_dy_ep8_worker(rank, init_file, fused_fwd):
                         sync_mode = torch.cuda.get_sync_debug_mode()
                         try:
                             torch.cuda.set_sync_debug_mode("error")
-                            _, replay_dp, replay = backward()
+                            replay_dx, replay_dp, replay = backward()
                         finally:
                             torch.cuda.set_sync_debug_mode(sync_mode)
                     _, dp, operands = backward()
                     eager_dw2, eager_dp = dw2.clone(), dp.clone()
                     dy.mul_(2)
                     dw2.fill_(float("nan"))
-                    graph.replay()
-                    doubled_dw2, doubled_dp = dw2.clone(), replay_dp.clone()
-                    doubled_norm = replay.encoding_norms[3].clone()
+
+                    def replay_backward():
+                        graph.replay()
+                        return dict(dx=replay_dx, dp=replay_dp, dw1=dw1, dw2=dw2, dy_norm=replay.encoding_norms[3])
+
+                    doubled = assert_replays(replay_backward)
                     dy.zero_()
                     graph.replay()
                     torch.cuda.synchronize()
                     reduce.assert_not_called()
                     compile_kernel.assert_not_called()
                 assert operands.encoding_norms[3].item() == 672.0 * 2**14
-                assert doubled_norm.item() == 672.0 * 2**13
+                assert doubled["dy_norm"].item() == 672.0 * 2**13
                 assert replay.encoding_norms[3].item() == 1.0
                 assert torch.count_nonzero(dw2).item() == 0
                 if rank == 0:
                     assert torch.count_nonzero(eager_dw2).item() > 0
                 if rank == 1:
                     assert torch.count_nonzero(eager_dp).item() > 0
-                torch.testing.assert_close(doubled_dw2, 2 * eager_dw2, rtol=1e-5, atol=0)
-                torch.testing.assert_close(doubled_dp, 2 * eager_dp, rtol=1e-5, atol=0)
+                torch.testing.assert_close(doubled["dw2"], 2 * eager_dw2, rtol=1e-5, atol=0)
+                torch.testing.assert_close(doubled["dp"], 2 * eager_dp, rtol=1e-5, atol=0)
             finally:
                 graph.reset()
     finally:
