@@ -1704,9 +1704,10 @@ def test_nonpositive_scale_engine_guard_is_current(monkeypatch):
 
 
 # ------------------------------------------------------------------------------------------ cc 8.x dense override guard
-# On cc 8.x a dense half-precision graph with execute-time shape overrides runs on the backend only, and below the
-# 9.30.0.38 release its engine 8 reads the unused Q/K/V rows and writes O past the live extent. sdpa/fwd/backend_guard.py
-# keeps the backend off those graphs below DENSE_OVERRIDE_WRONG_O_FIXED_IN, so the graph is refused instead of answered wrongly.
+# On cc 8.x a dense half-precision graph with execute-time shape overrides runs on the backend or the K-prefetch body, and
+# below the 9.30.0.38 release the backend's engine 8 reads the unused Q/K/V rows and writes O past the live extent.
+# sdpa/fwd/backend_guard.py keeps the backend off those graphs below DENSE_OVERRIDE_WRONG_O_FIXED_IN, so the graph runs on the
+# K-prefetch body, or is refused where that body does not serve it, instead of being answered wrongly.
 
 _OVERRIDE = dict(
     is_mxfp8=False, dtype=cudnn.data_type.BFLOAT16, dtype_o=cudnn.data_type.BFLOAT16, s_q=512, s_kv=512, device_cc=(8, 0),
@@ -1814,19 +1815,15 @@ def _run_dense_override(g, declared, d, mask, b, s_q, s_kv, index=None):
 
 
 @pytest.mark.parametrize("d,mask,b,s_q,s_kv", _OVERRIDE_RUNS)
-def test_dense_override_default_is_right_or_refused(monkeypatch, d, mask, b, s_q, s_kv):
-    """Whatever the installed backend, the default walk either refuses the graph naming the defect (guard armed) or returns
-    the right live O over NaN tails."""
+def test_dense_override_default_is_right(monkeypatch, d, mask, b, s_q, s_kv):
+    """Whatever the installed backend, the default walk returns the right live O over NaN tails; with the guard armed no
+    backend plan is offered and the K-prefetch body serves the graph."""
     _requires_dense_override_device()
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     g, declared = _dense_override_graph(d, mask)
-    if cudnn.backend_version() < _bg.DENSE_OVERRIDE_WRONG_O_FIXED_IN:
-        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="execute-time shape overrides"):
-            g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-            g.check_support()
-            g.build_plans()
-        return
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    if cudnn.backend_version() < _bg.DENSE_OVERRIDE_WRONG_O_FIXED_IN:
+        assert all(is_python_engine(p.engine_id) for p in g.plans), [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
     g.check_support()
     g.build_plans()
     assert _run_dense_override(g, declared, d, mask, b, s_q, s_kv) < 0.05
