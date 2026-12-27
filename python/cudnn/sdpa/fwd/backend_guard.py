@@ -5,8 +5,9 @@
 (``cudnn.engines.manifest.EngineFamily.backend_guard``), and backend engines it keeps off a graph
 (``EngineFamily.backend_engine_guard``).
 
-Two documented defects.  The second (wrong single-query per-tensor FP8 output on cc 10.0 / 10.3) is described at
-``FP8_SQ1_WRONG_O_FIXED_IN`` below.  The first: on cc 10.7 the backend kills the process while planning or building a block-scale MXFP8
+Three documented defects.  The second (wrong single-query per-tensor FP8 output on cc 10.0 / 10.3) is described at
+``FP8_SQ1_WRONG_O_FIXED_IN`` below, the third (wrong dense shape-override output on cc 8.0 / 8.9) at
+``DENSE_OVERRIDE_WRONG_O_FIXED_IN``.  The first: on cc 10.7 the backend kills the process while planning or building a block-scale MXFP8
 (``sdpa_mxfp8``) forward graph with a single query row and no sink token.  Measured on cuDNN 9.26.0.51 and 9.27.0.28
 over the 21-contract trigger matrix of the detector named below: the heuristics SIGSEGV on every d128 contract (dense
 BSHD and BHSD, THD (ragged) queries, Stats on or off, batch 1 / 2 / 4 and one head, KV length 128 / 2048 / 4096, no
@@ -100,16 +101,45 @@ def _fp8_sq1_wrong_o(facts) -> Optional[str]:
     )
 
 
+# On cc 8.0 / 8.9 a dense half-precision forward graph with execute-time shape overrides has no FROST plan (the SM80 rows have no
+# override executor), and the backend's engine 8 serves a run shorter than the declaration wrongly: it reads the unused Q/K/V rows
+# past the live extent and writes O over the whole declaration, so a non-finite tail (a fresh torch.empty) turns live O rows into
+# NaN. Measured on A100 and L40S with declaration-sized buffers, BF16 GQA 8/2, D64 / D128, no mask and causal top-left /
+# bottom-right, NaN tails: 9.30.0.32 is wrong on 48 of 60 runs below the declaration, the 9.30.0.38 release right on all 60.
+# Every 9.30.0 build reports 93000, so 9.30.0 development builds before .38 (.32 among them, still wrong) pass this bound too.
+DENSE_OVERRIDE_WRONG_O_FIXED_IN: Optional[int] = 93000
+DENSE_OVERRIDE_WRONG_O_DEVICES = frozenset({(8, 0), (8, 9)})
+
+
+def _dense_override_wrong_o(facts) -> Optional[str]:
+    import cudnn
+
+    if not facts.shape_overrides or facts.device_cc not in DENSE_OVERRIDE_WRONG_O_DEVICES:
+        return None
+    if facts.thd or facts.padded or facts.has_paged_kv or facts.window_left is not None or facts.right_bound not in (None, 0):
+        return None
+    if facts.has_bias or facts.has_dropout or facts.has_alibi or facts.has_score_mod or facts.has_sink:
+        return None
+    if DENSE_OVERRIDE_WRONG_O_FIXED_IN is not None and cudnn.backend_version() >= DENSE_OVERRIDE_WRONG_O_FIXED_IN:
+        return None
+    return (
+        f"cuDNN {cudnn.backend_version_string()} backend returns a wrong O for dense SDPA forward graphs with execute-time shape "
+        f"overrides on cc 8.0 / 8.9 when a run is shorter than the declaration (engine 8 reads Q/K/V rows and writes O past the live "
+        f"extent; fixed in the 9.30.0.38 release), and no frontend engine serves shape overrides on this device: use cuDNN 9.30.0.38 "
+        f"or later, or build the graph at the run's shape without overrides; the backend is not consulted for this graph"
+    )
+
+
 def backend_guard(graph, facts) -> Optional[str]:
     """The reason the backend must not be consulted for ``graph`` (its SDPA facts), or None."""
     import cudnn
 
     if facts is None or facts.invalid is not None or facts.is_backward:
         return None
+    if not (facts.is_fp8 or facts.is_mxfp8):
+        return _dense_override_wrong_o(facts)
     if facts.is_fp8:
         return _fp8_sq1_wrong_o(facts)
-    if not facts.is_mxfp8:
-        return None
     if facts.device_cc not in SQ1_MXFP8_CRASH_DEVICES or facts.s_q != 1 or facts.has_sink or facts.has_paged_kv:
         return None
     if SQ1_MXFP8_PLANNING_CRASH_FIXED_IN is not None and cudnn.backend_version() >= SQ1_MXFP8_PLANNING_CRASH_FIXED_IN:
