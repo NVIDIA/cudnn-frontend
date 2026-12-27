@@ -675,6 +675,11 @@ def _fake_entry(root, manifest, key="k|kernel|--enable-tvm-ffi"):
     return entry
 
 
+def _loaded_from(entry):
+    """A stand-in for a kernel reloaded from ``entry``."""
+    return type("Loaded", (), {"_compiled_cache_entry": str(entry)})()
+
+
 @pytest.mark.cpu_only_test
 def test_a_key_requested_under_both_tiers_is_persisted_and_recorded_under_each(tmp_path, monkeypatch):
     """The memo is per tier: a kernel first compiled environment-keyed and then requested portable reaches the portable
@@ -688,8 +693,7 @@ def test_a_key_requested_under_both_tiers_is_persisted_and_recorded_under_each(t
 
     def persistent(fn, args, kwargs, *, cache_key, symbol, options, portable=False):
         tiers.append(portable)
-        _fake_entry(tmp_path, manifests[portable])
-        return object()
+        return _loaded_from(_fake_entry(tmp_path, manifests[portable]))
 
     monkeypatch.setattr(cc, "_compile_persistent", persistent)
     monkeypatch.setattr(cc, "memo_enabled", lambda: True)
@@ -731,23 +735,17 @@ def test_seed_installs_an_entry_only_under_an_identical_environment(tmp_path, mo
 
 
 @pytest.mark.cpu_only_test
-def test_record_entries_collects_only_persisted_entries(tmp_path, monkeypatch):
-    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"}
-    monkeypatch.setattr(cc, "environment_manifest", lambda device=None: dict(manifest))
-    cc.set_cache_dir(tmp_path)
-    try:
-        entry = _fake_entry(tmp_path, manifest)
-        with cc.record_entries() as outer:
-            cc._record("k", "kernel", "--enable-tvm-ffi")
-            cc._record("absent", "kernel", "--enable-tvm-ffi")
-            cc._record("k", "kernel", "")  # not exportable: never persisted
-            with cc.record_entries() as inner:
-                cc._record("k", "kernel", "--enable-tvm-ffi")
-            cc._record("k", "kernel", "--enable-tvm-ffi")
-        assert outer == [entry] and inner == [entry]
-        cc._record("k", "kernel", "--enable-tvm-ffi")  # outside any block: a no-op
-    finally:
-        cc.set_cache_dir(None)
+def test_record_entries_collects_only_persisted_entries(tmp_path):
+    entry = _fake_entry(tmp_path, {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"})
+    with cc.record_entries() as outer:
+        cc._record(_loaded_from(entry))
+        cc._record(_loaded_from(tmp_path / "absent"))
+        cc._record(object())  # compiled in process: never persisted
+        with cc.record_entries() as inner:
+            cc._record(_loaded_from(entry))
+        cc._record(_loaded_from(entry))
+    assert outer == [entry] and inner == [entry]
+    cc._record(_loaded_from(entry))  # outside any block: a no-op
 
 
 @pytest.mark.cpu_only_test
@@ -877,24 +875,22 @@ def test_a_lookup_root_serves_a_miss_without_copying_or_compiling(tmp_path, monk
 
 @pytest.mark.cpu_only_test
 def test_record_entries_names_the_lookup_root_entry_it_loaded(tmp_path, monkeypatch):
-    """A kernel served from a lookup root is recorded at the bundle's entry, so a serialized plan carries it."""
+    """A kernel served from a lookup root is recorded at the bundle's entry, so a serialized plan carries it, even when
+    the cache root holds a file for the same key that failed to load."""
     manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"}
     monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
     monkeypatch.setattr(cc, "_LOOKUP_ROOTS", ())
     monkeypatch.setattr(cc, "memo_enabled", lambda: False)
     bundle, cache = tmp_path / "bundle", tmp_path / "cache"
-    options = "--enable-tvm-ffi"
-    entry = cc._entry_dir(bundle, manifest, f"k|kernel|{options}")
-    entry.mkdir(parents=True)
-    (entry / cc._ENTRY).write_text("{}")
-    (entry / cc._OBJECT).write_bytes(b"o")
-    monkeypatch.setattr(cc, "_try_load", lambda e, key, symbol: "bundled" if e == entry else None)
+    _fake_entry(cache, manifest)  # present on disk, rejected by the load below
+    served = _fake_entry(bundle, manifest)
+    monkeypatch.setattr(cc, "_try_load", lambda e, key, symbol: _loaded_from(e) if e == served else None)
     cc.set_cache_dir(cache)
     try:
         cc.add_lookup_root(bundle)
         with cc.record_entries() as used:
-            assert cc.compile_cached(lambda: None, cache_key="k", options=options) == "bundled"
-        assert used == [entry]
+            assert cc.compile_cached(lambda: None, cache_key="k", options="--enable-tvm-ffi")._compiled_cache_entry == str(served)
+        assert used == [served]
     finally:
         cc.set_cache_dir(None)
 
