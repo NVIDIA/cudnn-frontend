@@ -335,9 +335,11 @@ _SM80_SPLIT_KV_COMBINE_COST = 0.02
 # holdout cells, 1.267 -> 1.005 on the A100 nightly's 114 shapes; no changed cell past 1.030 / 1.008 / 1.017 of the previous choice.
 _SM80_PAGED_DECODE_SPLIT = dict(ctas_per_sm=2, cta_cost=1.0, combine_cost=0.0, combine_floor=0.0, min_tiles=2)
 _SM80_PAGED_DECODE_MAX_S_Q = 8
-# SM80 paged THD-Q (serving prefill / mixed batches, _sm80_paged_thd_split): the paged decode model's constants on the THD launch
-# (one CTA per tile_m packed rows of the longest sequence).
-_SM80_PAGED_THD_SPLIT = dict(_SM80_PAGED_DECODE_SPLIT)
+# SM80 paged THD-Q (serving prefill / mixed batches, _sm80_paged_thd_split), on the THD launch (one CTA per tile_m packed rows of
+# the longest sequence): one CTA per SM per wave, a CTA re-pays four KV tiles, and any split pays four more once for its metadata and
+# combine kernels, so a launch that fits one wave stays unsplit unless the split shortens its walk by more than that. Fitted on a
+# forced split ladder 1-128 (study sm80_paged_thd_split_refit_20261227, D64 / D128 / D256).
+_SM80_PAGED_THD_SPLIT = dict(ctas_per_sm=1, cta_cost=4.0, combine_cost=0.0, combine_floor=0.0, min_tiles=1, combine_launch=4.0)
 # SM100 / SM103 paged per-tensor FP8 D64 decode on the swap-AB tile (_sm100_fp8_paged_d64_swap_split): waves count two light CTAs
 # per SM, a CTA re-pays eight KV tiles, each partial costs a tenth of a tile in the combine, and a split keeps two KV tiles.
 # Fitted on a forced split ladder (study f12_sm100_fp8_d64_swap_split, B200 + B300, one constant set for both parts).

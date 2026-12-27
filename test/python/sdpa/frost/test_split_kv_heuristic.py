@@ -1719,6 +1719,48 @@ def test_sm80_paged_decode_split_model_covers_its_fitted_domain(monkeypatch):
     assert fitted >= H._split_points(caps, facts, 128, 64, 1, 8)[0] > 1
 
 
+@pytest.mark.host_only(100)
+def test_sm80_paged_thd_split_model_is_its_own_and_monotone_in_cache():
+    """SM80 paged THD-Q prefill (_sm80_paged_thd_split) prices splits with its own constants, not the paged decode model's, and its
+    split never shrinks as the cache grows."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    import cudnn
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd import heuristics as H
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    caps = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm80_f16_k_prefetch").capabilities
+    b, h_q, h_kv, s_q, d = 4, 32, 4, 64, 128
+    ragged = SimpleNamespace(get_data_type=lambda: cudnn.data_type.INT64)
+    o_t = SimpleNamespace(get_dim=lambda: (b, h_q, s_q, d), get_stride=lambda: (s_q * h_q * d, d, h_q * d, 1), get_data_type=lambda: cudnn.data_type.BFLOAT16)
+    o_t.ragged_offset, o_t.get_ragged_offset_multiplier = ragged, lambda: 1
+    facts = ga.SdpaGraphFacts(
+        b=b,
+        h_q=h_q,
+        h_kv=h_kv,
+        s_q=s_q,
+        s_kv=4096,
+        d_qk=d,
+        d_v=d,
+        dtype=cudnn.data_type.BFLOAT16,
+        causal=True,
+        bottom_right=True,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        thd=True,
+        o_t=o_t,
+        device_sm_count=108,
+        device_cc=(8, 0),
+    )
+    assert H._sm80_paged_thd_split(caps, facts)
+    assert H._split_model_overrides(caps, facts, None) == H._SM80_PAGED_THD_SPLIT != H._SM80_PAGED_DECODE_SPLIT
+    splits = [H._split_points(caps, replace(facts, s_kv=kv), None, None, None, h_q // h_kv)[0] for kv in (256, 1024, 4096, 16384, 65536, 131072)]
+    assert splits == sorted(splits) and splits[-1] > 1, splits
+
+
 @pytest.mark.cpu_only_test
 def test_sm80_small_grid_split_fills_two_ctas_per_sm(monkeypatch):
     """A100 paged PackGQA decode on at most _SM80_SMALL_GRID_MAX_UNITS launch units splits to fill two CTAs per SM, bounded by
