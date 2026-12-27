@@ -3245,7 +3245,12 @@ class pygraph:
 
             return cudnn._pybind_module._get_data_ptr(d)  # dlpack fallback
 
-        return {uid: _ptr(d) for uid, d in uid_to_data.items()}, (_ptr(workspace) if workspace is not None else 0)
+        def _operand_ptr(uid, d):
+            if type(d) is not int:
+                _refuse_lazy_bits(d, uid)
+            return _ptr(d)
+
+        return {uid: _operand_ptr(uid, d) for uid, d in uid_to_data.items()}, (_ptr(workspace) if workspace is not None else 0)
 
     def get_cuda_graph_retention(self):
         """The CUDA graph retention mode in effect for this graph: the one passed as
