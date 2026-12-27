@@ -38,7 +38,7 @@ from ._support import (
     resolve_paged_k as _resolve_paged_k,
     validate_qhead_per_kv_head as _validate_indexer_qhead_per_kv_head,
 )
-from cudnn.deepseek_sparse_attention.utils.compiler import compile_options
+from cudnn.deepseek_sparse_attention.utils.compiler import compile_options, gpu_arch_flag
 from cudnn._torch_stream import copy_into_on_stream
 from cudnn.deepseek_sparse_attention.utils.runtime import (
     ceil_div as _ceil_div,
@@ -571,7 +571,10 @@ def _indexer_fwd_bound(
 
     if precision in BLOCK_SCALED_FORMATS:
         assert q_scale is not None and k_scale is not None
+        gpu_arch = gpu_arch_flag(q.device)
+        # The compiled object targets this arch (--gpu-arch); a process driving two parts must not share it.
         compile_key = (
+            gpu_arch,
             precision,
             q.dtype,
             k.dtype,
@@ -639,7 +642,7 @@ def _indexer_fwd_bound(
                 cu_k_scale_cute,
                 q_offsets_cute,
                 current_stream,
-                options=compile_options(),
+                options=compile_options(gpu_arch=gpu_arch),
             )
 
         with _torch_stream_context(current_stream):
@@ -670,7 +673,9 @@ def _indexer_fwd_bound(
 
     head_dim_padded = (head_dim + 15) // 16 * 16
     k_block_size = 64 if head_dim_padded % 64 == 0 else head_dim_padded
+    gpu_arch = gpu_arch_flag(q.device)
     compile_key = (
+        gpu_arch,
         "bf16",
         q.dtype,
         w.dtype,
@@ -732,7 +737,7 @@ def _indexer_fwd_bound(
             None,
             bt_cute,
             kvl_cute,
-            options=compile_options(),
+            options=compile_options(gpu_arch=gpu_arch),
         )
 
     # Init to -inf: skipped causal n-blocks and masked positions stay -inf

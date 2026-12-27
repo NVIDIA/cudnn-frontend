@@ -2345,9 +2345,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             return _BIAS_MODE_GMEM if self.bias_mode in (None, _BIAS_MODE_GMEM) else _BIAS_MODE_NONE
         _cga = self._resident_arm_cga()
         if self._device_cc != (10, 7):
-            # The SM100 line: the RESIDENT block only (the streamed / multicast ring is not on the SM100 file yet) -- the budget pick at this
-            # width (config_sm100.sm100_bias_mode_pick) when it is the resident block, else 0 (check_support declines typed; a ring REQUEST
-            # is declined by name there).
+            # The SM100 line: the resident block or the streamed ring, the budget pick at this width (config_sm100.sm100_bias_mode_pick);
+            # the multicast ring is not on the SM100 file, so a request for it is declined by name in check_support.
             _mode = _sm100_bias_mode_pick(self.flavor[0], _cga, int(self.k_desc.shape[2]), tile_n=self._effective_tile_n(), request=self.bias_mode)
             return _mode if _mode in (_BIAS_MODE_RESIDENT, _BIAS_MODE_STREAMED) else _BIAS_MODE_NONE
         return _sm107_bias_mode_pick(
@@ -3728,9 +3727,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 f"the {_what} is served by the Rubin and SM100 f16/bf16 engines' 32- / 64-wide tiles only",
             )
             if self._device_cc != (10, 7):
-                # The SM100 line serves the RESIDENT block of the one-batch-entry item at TILE_N 128 so far (the port's first body seam):
-                # the streamed / multicast ring, the (n, n+1) pair item, the 64-wide KV tile and the fp32 additive vector WITH a bias (served
-                # at that tile only) are typed declines until they land -- the engine row's _bias_arm_decline is the twin (rule 8b).
+                # The SM100 line serves the one-batch-entry item with the resident block or the streamed ring. The multicast ring and the
+                # (n, n+1) pair item are typed declines, and the fp32 additive vector with a bias is served at the 64-wide KV tile only;
+                # the engine row's _bias_arm_decline is the twin (rule 8b).
                 self._not_implemented_error_if(
                     self.bias_mode == _BIAS_MODE_STREAMED_MULTICAST,
                     f"bias_mode={self.bias_mode} (the multicast bias ring) is not on the SM100 file yet; the resident block (1) and the streamed ring (2) are",
@@ -8928,7 +8927,6 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         self._params = None
         self._sm80_spec = None
         self._lse_stride: Optional[tuple[int, int, int]] = None
-        self._thd_meta_fn = None
         self._thd_lse_head_stride = 0
         self._thd_lse_token_major = False
         self._thd_lse_raw_storage = False
@@ -9400,9 +9398,8 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             from cudnn.frost.compiled_cache import memo_device
             from cudnn.sdpa.fwd.kernels.sm80.prepared_host import compile_thd_host
 
-            self._sm80_extended_origins = (
-                self.paged or self.split_kv > 1 or self._sm80_origin_geometry is not None or any(s is not None for s in self._thd_origin_batch_strides)
-            )
+            # The cumulative offsets are built inside the launch, which takes the extended signature.
+            self._sm80_extended_origins = True
             self._compiled_kernel, self._thd_launch = compile_thd_host(
                 self._k_mod,
                 self.h_q,
@@ -9428,34 +9425,18 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                 origin_batch_strides=self._thd_origin_batch_strides,
                 split_rows=self.s_q_max if self.split_kv > 1 else 0,
                 combine_divs=self._thd_combine_divs,
+                meta_lens_form=self._thd_lens_form,
             )
-            self._compile_thd_meta()
             self._logger.debug("compile completed")
             return
         self._sm80_spec = build_spec(self)
         self._compiled_kernel = self._sm80_spec.artifact
         self._logger.debug("compile completed")
 
-    def _compile_thd_meta(self) -> None:
-        """Build the device-side lengths-to-cumulative-offsets launch at plan time."""
-        import cutlass
-        from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
-
-        from cudnn.frost.tile_dsl.thd import THD_META_WORDS
-        from cudnn.sdpa.bwd.kernels.thd_helpers import thd_meta_host
-
-        b = self.batch_size
-        i32 = lambda n: make_fake_compact_tensor(cutlass.Int32, (n,), stride_order=(0,), assumed_align=4)  # noqa: E731
-        self._thd_meta_fn = cutlass.cute.compile(
-            thd_meta_host,
-            i32(THD_META_WORDS(b)),
-            i32(b + 1 if self.cu_seq_q_lens else b),
-            i32(b + 1 if self.cu_seq_kv_lens else b),
-            cutlass.Int32(0),
-            cutlass.Int32(0),
-            make_fake_stream(use_tvm_ffi_env_stream=False),
-            options="--enable-tvm-ffi" + (f" --gpu-arch={self._packed_gpu_arch}" if self._packed_gpu_arch else ""),
-        )
+    @property
+    def _thd_lens_form(self) -> int:
+        """Bit 0: Q lengths are cumulative; bit 1: KV lengths are cumulative."""
+        return (1 if self.cu_seq_q_lens else 0) | (2 if self.cu_seq_kv_lens else 0)
 
     def scratch_workspace_bytes(self) -> int:
         """Split partials and packed length metadata use caller-owned scratch."""
@@ -9493,9 +9474,6 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         sinks: Optional[torch.Tensor] = None,
     ) -> None:
         """Bind native packed buffers and launch the already-compiled THD artifact."""
-        import cutlass
-        from cutlass.cute.runtime import from_dlpack as from_dlpack_raw
-
         device = self.q_desc.device
         self._value_error_if((sinks is not None) != self.has_sink, "SM80 THD sink presence must match the compiled plan")
         sink_stride = 1
@@ -9634,11 +9612,8 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         )
         scale = _sm80_cfg.kernel_scale(logical_scale)
         launch_stream = self._get_default_stream(current_stream)
-        tvm = lambda tensor: from_dlpack_raw(tensor, enable_tvm_ffi=True)  # noqa: E731
 
         with _torch_stream_context(current_stream, device):
-            lens_form = (1 if self.cu_seq_q_lens else 0) | (2 if self.cu_seq_kv_lens else 0)
-            self._thd_meta_fn(tvm(meta), tvm(q_lens), tvm(kv_lens), cutlass.Int32(lens_form), cutlass.Int32(b), launch_stream)
             self._thd_launch(
                 q_tensor.data_ptr(),
                 k_tensor.data_ptr(),
@@ -9673,6 +9648,9 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                     if self._sm80_extended_origins
                     else ()
                 ),
+                meta.data_ptr(),
+                q_lens.data_ptr(),
+                kv_lens.data_ptr(),
             )
 
     def _check_sm80_origins(self, tensors):

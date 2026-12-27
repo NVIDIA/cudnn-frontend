@@ -2631,6 +2631,55 @@ def test_d128_swap_ab_g16_decode_takes_the_priced_model_only_on_a_fitted_part(mo
     assert priced == leads()
 
 
+def _d64_quadrant_decode_leads(cells):
+    return [(cell, _first_plan(f)[2].split_kv) for cell, f in cells]
+
+
+def _d64_quadrant_decode_cells(**over):
+    from dataclasses import replace
+
+    for b in (1, 3, 8, 26, 64, 160):
+        for hq, hkv in ((16, 2), (32, 4), (64, 2)):
+            for s_kv in (600, 2048, 9000, 40000):
+                yield (b, hq, hkv, s_kv), replace(_bf16_facts((10, 0), B200_SMS, b, hq, hkv, 1, s_kv, 64, 64, paged=True), **over)
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+def test_d64_quadrant_decode_split_stays_on_its_ladder():
+    """A single-row paged GQA D64 decode on the quadrant tile splits only into a count of its split ladder, and every chunk
+    keeps at least the shared minimum of KV tiles."""
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import heuristics
+
+    quad = next(fam for fam in MANIFEST if fam.name == "frost_sdpa_fwd").offered_ids()["sdpa_fwd_sm100_d64_quadrant"]
+    ladder = heuristics._SM100_D64_QUADRANT_DECODE_SPLIT["candidates"]
+    for cell, f in _d64_quadrant_decode_cells():
+        _, engine, knobs = _first_plan(f)
+        split = knobs.split_kv or 1
+        assert engine == quad, cell
+        assert split in ladder and (split == 1 or -(-f.s_kv // 128) // split >= heuristics._SPLIT_KV_MIN_TILES), (cell, split)
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "outside",
+    [dict(device_sm_count=152), dict(window_left=256, causal=True, bottom_right=True), dict(has_sink=True)],
+    ids=["152_sms", "window", "sink"],
+)
+def test_d64_quadrant_decode_takes_its_split_model_only_in_its_domain(monkeypatch, outside):
+    """The D64 quadrant decode split model applies only to the measured domain: outside it the plans are those of the tree
+    with that model switched off; inside it the model moves some split."""
+    from cudnn.sdpa.fwd import heuristics
+
+    inside = _d64_quadrant_decode_leads(_d64_quadrant_decode_cells())
+    moved = _d64_quadrant_decode_leads(_d64_quadrant_decode_cells(**outside))
+    monkeypatch.setattr(heuristics, "_sm100_d64_quadrant_decode_split", lambda *a, **k: False)
+    assert moved == _d64_quadrant_decode_leads(_d64_quadrant_decode_cells(**outside))
+    assert inside != _d64_quadrant_decode_leads(_d64_quadrant_decode_cells())
+
+
 @pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)], ids=["sm100", "sm103"])

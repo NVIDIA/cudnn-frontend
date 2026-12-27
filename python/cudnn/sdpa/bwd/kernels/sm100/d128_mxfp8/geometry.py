@@ -130,7 +130,8 @@ SMEM_A = max(SMEM_A_SIZE + 1024, 120 * 1024)  # dynamic smem the dK/dV kernels r
 #   the staging buffer through consume_then_arrive on st_empty (lane 0 arrives; every lane's fold runs in front of it).
 # - stsf, kv, kt, sfkv, sfkt: read only by the tensor cores (tcgen05.cp, descriptors: async proxy); released by commits.
 # - stq as the bf16 dQ tile: written by the softmax warps, read by the TMA store (async proxy); bulk_wait_read0 before
-#   the unit warp restages it.
+#   the unit warp restages it, then an arrive on dq_read before the softmax warps write the next tile (a cluster's last
+#   unit stages nothing after it, so restaging alone does not order that write).
 # - tmem_base: read once per launch, never refilled.
 SMEM_P_FIELDS = (
     ("kv", 1, P_KV * 2 * B_TILE),  # K, V tiles (S, dP operands): released once S/dP are done
@@ -155,6 +156,7 @@ SMEM_P_FIELDS = (
     ("st_empty", 8, 8),
     ("q_ready", 8, 8),
     ("dq_staged", 8, 8),
+    ("dq_read", 8, 8),
     ("sched_full", 8, 2 * 8),
     ("sched_empty", 8, 2 * 8),
     ("tmem_base", 4, 4),

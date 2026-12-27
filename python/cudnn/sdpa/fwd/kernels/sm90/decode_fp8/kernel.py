@@ -409,21 +409,28 @@ class SM90DecodeFp8:
     @cute.jit
     def load_q(self, q, sq_ptr, kh, b, row0):
         """Warp 1: the chunk's rows ``row0 + n = s * G + g`` as 16-byte chunks into the SW128 tile (row n at n * 128 bytes,
-        chunk c at (c ^ n % 8) * 16); rows past the problem stay zero."""
+        chunk c at (c ^ n % 8) * 16); rows past the problem stay zero. All copies are issued before the first wait: the binder
+        holds Q's base and token / head strides to 16-byte multiples, which the 16-byte cp.async needs."""
         lane = cute.arch.lane_idx()
         N, G = self.N, self.G
         qb = cute.recast_ptr(q.iterator, dtype=cutlass.Uint8)
-        for c in cutlass.range(lane, N * (D // 16), 32, unroll=1):
+        atom = cute.make_copy_atom(cute.nvgpu.cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.GLOBAL), cutlass.Uint8, num_bits_per_copy=128)
+        for i in cutlass.range_constexpr(N * (D // 16) // 32):
+            c = lane + 32 * i
             n = c // (D // 16)
             chunk = c % (D // 16)
             s = (row0 + n) // G
             g = (row0 + n) % G
-            dst = cute.make_tensor(sq_ptr + n * 128 + ((chunk ^ (n % 8)) * 16), cute.make_layout(16))
+            dst_addr = (sq_ptr + n * 128 + ((chunk ^ (n % 8)) * 16)).toint()
+            dst = cute.make_tensor(cute.make_ptr(cutlass.Uint8, dst_addr, cute.AddressSpace.smem, assumed_align=16), cute.make_layout(16))
             if s < self.s_q:
-                src = cute.make_tensor(qb + cute.crd2idx((b, kh * G + g, s, chunk * 16), q.layout), cute.make_layout(16))
-                dst.store(src.load())
+                src_addr = (qb + cute.crd2idx((b, kh * G + g, s, chunk * 16), q.layout)).toint()
+                src = cute.make_tensor(cute.make_ptr(cutlass.Uint8, src_addr, cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(16))
+                cute.copy(atom, src, dst)
             else:
                 dst.fill(0)
+        cute.arch.cp_async_commit_group()
+        cute.arch.cp_async_wait_group(0)
 
     @cute.jit
     def load_kv(self, k, v, table, table_v, ak, av, sk, sr, kpipe, vrpipe, kh, b, t0, t1, kv_len):

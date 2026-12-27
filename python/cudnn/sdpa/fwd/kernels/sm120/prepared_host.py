@@ -1139,5 +1139,7 @@ def compile_host(
         *((False, kernel_shared) if kernel_shared is not None else ()),
         options="--enable-tvm-ffi",
         cache_key=cache_key,
+        # The caller's key carries every device fact its kernel bakes (a baked SM count is a key value: one entry per part).
+        portable=True,
         symbol="frost_sdpa_fwd_prepared",
     )

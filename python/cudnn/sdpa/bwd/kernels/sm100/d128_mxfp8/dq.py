@@ -177,6 +177,7 @@ def _store_dq(g, sm, dq_map, crank, ku, pu):
     _tma_store_rows(g, dq_map, 64, h, s0, _a(sm, "stq", 1, _G.B_TILE))
     cute.arch.cp_async_bulk_commit_group()
     cute.arch.cp_async_bulk_wait_group(0, read=True)
+    _mbar_arrive(_a(sm, "dq_read"))
 
 
 @cute.jit
@@ -283,6 +284,7 @@ def dq_kernel(
         prims.mbarrier_init(_mbar_ptr(_a(sm, "st_empty")), _G.NSMX_B * 32 + 1)
         prims.mbarrier_init(_mbar_ptr(_a(sm, "q_ready")), _G.NSMX_B)
         prims.mbarrier_init(_mbar_ptr(_a(sm, "dq_staged")), _G.NSMX_B)  # softmax warps: unit's bf16 dQ tile written into the staging buffer
+        prims.mbarrier_init(_mbar_ptr(_a(sm, "dq_read")), 1)  # unit warp: the TMA store has read the unit's dQ tile out of staging
         for i in cutlass.range_constexpr(2):
             prims.mbarrier_init(_mbar_ptr(_a(sm, "sched_full", i, 8)), 1)
             prims.mbarrier_init(_mbar_ptr(_a(sm, "sched_empty", i, 8)), _G.P_READERS)
@@ -570,6 +572,8 @@ def dq_kernel(
                 for i in cutlass.range_constexpr(32):
                     amq = _max_ftz(amq, _abs_ftz(acc[i]))
             pk = [fp32_to_fp16(acc[2 * i], acc[2 * i + 1], dtype=cutlass.BFloat16) for i in range(16)]
+            # unit k-1's tile must be read out first: after the cluster's last unit no restage orders this write
+            _mbar_wait_if(Uint32(k > 0), _a(sm, "dq_read"), Uint32(k - 1) & Uint32(1))
             hb = _a(sm, "stq") + (cq >> 1) * Uint32(B_TILE) + r * Uint32(128)
             for i in cutlass.range_constexpr(4):
                 c = (cq & Uint32(1)) * Uint32(4) + Uint32(i)
