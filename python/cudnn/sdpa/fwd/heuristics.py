@@ -118,6 +118,7 @@ from cudnn.sdpa.fwd.config_sm120 import (
     tile_domain,
 )
 from cudnn.sdpa.fwd.engines import (
+    LIVE_S_Q_SPLIT_OWNERS,
     device_split_domain,
     unbounded_override_split,
     select_sm107_half_geometry,
@@ -6248,8 +6249,10 @@ def recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     if kind == "A" and not plans and facts.has_bias:
         plans = _recommend("FALLBACK", facts, offered)
     if _override_may_shorten_split(facts):
-        # A dense split launches exactly the declared S_q and refuses a shorter run; an explicitly built split stays legal.
-        plans = [p for p in plans if (getattr(p.knobs, "split_kv", None) or 1) == 1]
+        # A dense split launches exactly the declared S_q and refuses a shorter run, except on an owner whose split binds the
+        # live S_q; an explicitly built split stays legal.
+        live_s_q = {offered[name] for name in LIVE_S_Q_SPLIT_OWNERS if name in offered}
+        plans = [p for p in plans if (getattr(p.knobs, "split_kv", None) or 1) == 1 or p.engine_id in live_s_q]
     later = _sm80_later_part_plan(facts, offered)
     return [p for p in plans if p.engine_id not in {q.engine_id for q in later}] + later
 

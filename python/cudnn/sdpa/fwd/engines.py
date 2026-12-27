@@ -1293,6 +1293,11 @@ def thd_split_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> 
     )
 
 
+# Under dense shape overrides these owners compile the bounded body, whose split partials bind at the live S_q
+# (PREPARED_SPLIT_LIVE_S_Q): their dense split serves a run shorter than the declaration.
+LIVE_S_Q_SPLIT_OWNERS = (_sm90_three_wg_owner.NAME,)
+
+
 def _sm90_three_wg_dense_bounded(facts: "ga.SdpaGraphFacts") -> bool:
     """Whether the three-warpgroup body's bounded dense plan serves this shape-override graph: half precision, unpaged, with
     a plain causal / no mask and no sink, bias, window or score outputs. A split runs and combines at the live extents."""
