@@ -1,11 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import atexit
 import cudnn
 from contextlib import contextmanager
 from typing import Optional, List, Union, Callable
 from functools import wraps
 import warnings
+
+_GRAPH_CACHES: List[dict] = []
+
+
+@atexit.register
+def _release_graph_caches() -> None:
+    # Cached graphs hold binding objects. Left to module teardown, they outlive the binding library's shutdown check,
+    # which then reports every cached graph of a normal exit as a leak.
+    for cache in _GRAPH_CACHES:
+        cache.clear()
 
 
 def graph_cache(key_fn, maxsize=256):
@@ -18,6 +29,7 @@ def graph_cache(key_fn, maxsize=256):
 
     def decorator(func):
         cache = {}
+        _GRAPH_CACHES.append(cache)
 
         @wraps(func)
         def wrapper(*args, **kwargs):

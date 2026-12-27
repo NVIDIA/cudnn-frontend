@@ -15403,6 +15403,15 @@ no goldens were recorded. Their replay, batch-isolation and FP64 reference
 checks ran and passed before the skip. Strict golden qualification on the
 `0c261da063500aab` runtime and D72 replay coverage are unverified.
 
+Reproduce from `test/python`:
+
+```bash
+pytest -o addopts= -m "L0 or L1 or L2 or L3 or L4" sdpa/frost/test_frost_sdpa_bias_sm120.py \
+  sdpa/frost/test_frost_sdpa_bias_sm120_determinism.py sdpa/frost/test_sdpa_fwd_api_contract.py \
+  sdpa/frost/test_sdpa_graph_analyzer.py
+pytest -o addopts= -m L0 sdpa/frost/test_frost_sdpa_bias_sm120_stress.py
+```
+
 ## SM90 explicit D64 forward owners (2026-11-14)
 
 This implementation-isolation batch moves exact D64/V64 graph records to
