@@ -2322,8 +2322,8 @@ class UnifiedSDPABackwardNode : public SDPABackwardNodeBase<UnifiedSDPABackwardN
     }
 
     // The operation's determinism attribute makes the engines offer only deterministic plans, so nothing is pinned
-    // here, except on SM90: with a dense layout the engine's default deterministic plan spills dS to a workspace that
-    // is quadratic in the sequence. CUDNN_FRONTEND_ATTN_DP_WORKSPACE_LIMIT caps it (same opt-in as the composite node),
+    // here, except on SM90: the engine's default deterministic plan spills dS to a workspace that is quadratic in the
+    // sequence. CUDNN_FRONTEND_ATTN_DP_WORKSPACE_LIMIT caps it (same opt-in as the composite node),
     // and above the cap the kv-ordered dQ reduction (STAGES = 4, workspace linear in the sequence) is asked for.
     PreferredConfigRank
     preferred_config_rank() const override final {
