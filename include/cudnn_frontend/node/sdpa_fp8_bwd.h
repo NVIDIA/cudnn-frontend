@@ -1518,6 +1518,11 @@ class UnifiedSDPAFP8BackwardNode : public NodeCRTP<UnifiedSDPAFP8BackwardNode> {
         };
         auto in  = [&](input_names name) { return has_input(name) ? attributes.inputs.at(name) : nullptr; };
         auto out = [&](output_names name) { return has_output(name) ? attributes.outputs.at(name) : nullptr; };
+        // The operation takes no virtual amax, so an amax the caller did not mark as a graph output is left out.
+        auto amax = [&](output_names name) {
+            auto tensor = out(name);
+            return tensor != nullptr && !tensor->get_is_virtual() ? tensor : nullptr;
+        };
 
         bool const mxfp8 = is_mxfp8_scaling();
         // The dO the dot(dO, O) pre-pass reads: MXFP8's 16-bit copy goes to DO_F16, the FP8 dO to DODDESC.
@@ -1540,9 +1545,9 @@ class UnifiedSDPAFP8BackwardNode : public NodeCRTP<UnifiedSDPAFP8BackwardNode> {
             {in(input_names::Descale_K), CUDNN_ATTR_OPERATION_SDPA_BWD_DESCALE_KDESC},
             {in(input_names::Descale_V), CUDNN_ATTR_OPERATION_SDPA_BWD_DESCALE_VDESC},
             {in(input_names::Descale_dO), CUDNN_ATTR_OPERATION_SDPA_BWD_DESCALE_DODESC},
-            {out(output_names::Amax_dQ), CUDNN_ATTR_OPERATION_SDPA_BWD_AMAX_DQDESC},
-            {out(output_names::Amax_dK), CUDNN_ATTR_OPERATION_SDPA_BWD_AMAX_DKDESC},
-            {out(output_names::Amax_dV), CUDNN_ATTR_OPERATION_SDPA_BWD_AMAX_DVDESC},
+            {amax(output_names::Amax_dQ), CUDNN_ATTR_OPERATION_SDPA_BWD_AMAX_DQDESC},
+            {amax(output_names::Amax_dK), CUDNN_ATTR_OPERATION_SDPA_BWD_AMAX_DKDESC},
+            {amax(output_names::Amax_dV), CUDNN_ATTR_OPERATION_SDPA_BWD_AMAX_DVDESC},
         };
         if (mxfp8) {
             ports.insert(ports.end(),
@@ -1563,7 +1568,7 @@ class UnifiedSDPAFP8BackwardNode : public NodeCRTP<UnifiedSDPAFP8BackwardNode> {
                           {in(input_names::Scale_dQ), CUDNN_ATTR_OPERATION_SDPA_BWD_SCALE_DQDESC},
                           {in(input_names::Scale_dK), CUDNN_ATTR_OPERATION_SDPA_BWD_SCALE_DKDESC},
                           {in(input_names::Scale_dV), CUDNN_ATTR_OPERATION_SDPA_BWD_SCALE_DVDESC},
-                          {out(output_names::Amax_dP), CUDNN_ATTR_OPERATION_SDPA_BWD_AMAX_DPDESC}});
+                          {amax(output_names::Amax_dP), CUDNN_ATTR_OPERATION_SDPA_BWD_AMAX_DPDESC}});
         }
         for (auto const& [tensor, attr] : ports) {
             CHECK_CUDNN_FRONTEND_ERROR(set_desc(tensor, attr));

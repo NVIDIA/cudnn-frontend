@@ -197,10 +197,12 @@ def _reference(data):
     return torch.cat(o), torch.cat(stats), {n: torch.cat(x) for n, x in grads.items()}
 
 
-def _runner(mode, b, engine=None, deterministic=True, d=D, d_v=None, heads=(H_Q, H_K), bshd=False, amax=True):
+def _runner(
+    mode, b, engine=None, deterministic=True, d=D, d_v=None, heads=(H_Q, H_K), bshd=False, amax=True, implementation=cudnn.attention_implementation.AUTO
+):
     """Builds the graph at batch b on its backend plan, or on the first plan of the frontend engine named; returns
     run(data, o, stats, into=None) -> outputs. ``into`` binds dq / dk / dv to caller buffers by address."""
-    g, handle, ports, dims = _graph(mode, b, deterministic=deterministic, d=d, d_v=d_v, heads=heads, bshd=bshd, amax=amax)
+    g, handle, ports, dims = _graph(mode, b, deterministic=deterministic, d=d, d_v=d_v, heads=heads, bshd=bshd, amax=amax, implementation=implementation)
     if engine is None:
         index = _backend_plans(g)[0][0]
     else:
@@ -277,6 +279,23 @@ def test_deterministic_backward_replays_and_is_batch_invariant(mode):
     reordered = snapshot(run3(data, o, stats))
     for pos, i in enumerate((2, 0, 1)):
         assert_bitwise({n: reordered[n][pos : pos + 1] for n in grads}, {n: together[n][i : i + 1] for n in grads}, f"sequence {i} reordered")
+
+
+@pytest.mark.L0
+@blackwell_only
+@pytest.mark.skipif(cudnn.backend_version() < 93000, reason="the unified FP8 backward needs cuDNN 9.30+")
+@pytest.mark.parametrize("mode", ["fp8", "mxfp8"])
+def test_unified_backward_without_amax_outputs(mode):
+    """The amax outputs are optional: a graph that leaves them virtual builds and produces the same gradients."""
+    data = _inputs(2, 5)
+    o, stats, ref = _reference(data)
+    unified = dict(implementation=cudnn.attention_implementation.UNIFIED)
+    grads = {amax: snapshot(_runner(mode, 2, amax=amax, **unified)(data, o, stats)) for amax in (True, False)}
+    assert set(grads[False]) == {"dq", "dk", "dv"}
+    assert_bitwise({n: grads[True][n] for n in ref}, grads[False], f"{mode} with vs without amax")
+    for name in ref:
+        rel = _rel(mode, grads[False][name], ref[name])
+        assert rel < TOL, f"{mode} {name}: rms relative error {rel:.3f} against the fp32 reference"
 
 
 # Persistent frontend rows: engine -> (mode, runner options, gradients compared). Each is a configuration its row serves.
