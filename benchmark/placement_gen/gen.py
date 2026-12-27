@@ -195,19 +195,26 @@ def harness_operands(f):
     K / V likewise or, paged, the head-major page pool of ``paged_pool_counts`` pages (1 where no count was recorded). K / V
     carry ``kv_dtype`` when it is set (FP8-KV); O carries ``dtype_o`` except on the per-tensor FP8 backward, where O is a
     payload in Q's dtype and ``dtype_o`` names the gradients. Placement and admissibility read their geometry and dtype.
-    Captured FP8 graphs record no operands, so they get these too."""
+    THD Q / O carry the harnesses' ragged offsets, which the THD split plans' admission reads. Captured FP8 graphs record no
+    operands, so they get these too."""
     from types import SimpleNamespace
 
-    def tensor(dims, strides, dtype=f.dtype):
-        return SimpleNamespace(get_dim=lambda: dims, get_stride=lambda: strides, get_data_type=lambda: dtype)
+    import cudnn
+
+    def tensor(dims, strides, dtype=f.dtype, ragged=False):
+        t = SimpleNamespace(get_dim=lambda: dims, get_stride=lambda: strides, get_data_type=lambda: dtype)
+        if ragged:  # the harnesses bind int64 offsets in elements (multiplier 1) to THD Q / O
+            t.ragged_offset = SimpleNamespace(get_data_type=lambda: cudnn.data_type.INT64)
+            t.get_ragged_offset_multiplier = lambda: 1
+        return t
 
     kv_dtype = f.kv_dtype or f.dtype
 
-    def bshd(h, s, d, dtype=f.dtype):
-        return tensor((f.b, h, s, d), (s * h * d, d, h * d, 1), dtype)
+    def bshd(h, s, d, dtype=f.dtype, ragged=False):
+        return tensor((f.b, h, s, d), (s * h * d, d, h * d, 1), dtype, ragged)
 
     o_dtype = f.dtype if f.is_fp8 and f.is_backward else (f.dtype_o or f.dtype)
-    kw = dict(q_t=bshd(f.h_q, f.s_q, f.d_qk), o_t=bshd(f.h_q, f.s_q, f.d_v, o_dtype))
+    kw = dict(q_t=bshd(f.h_q, f.s_q, f.d_qk, ragged=f.thd), o_t=bshd(f.h_q, f.s_q, f.d_v, o_dtype, ragged=f.thd))
     if f.has_paged_kv:
         page = f.page_size
         for name, d, pages in (("k_t", f.d_qk, f.paged_pool_counts[0]), ("v_t", f.d_v, f.paged_pool_counts[1])):
