@@ -1362,10 +1362,8 @@ class RankShardReduction:
                 words = cute.recast_ptr(mRows.iterator, dtype=Uint32)
                 tail_counters = counters + Int64(Int32(4) * ((step - Int32(1)) % Int32(RANK_COUNTER_BLOCKS)))
                 overflow_rows, _, duplicate_rows, long_rows = _rank_load_u32x4_cg(words + tail_counters)
-                needed_ctas = Int32(0)
-                if long_rows != Uint32(0):
-                    needed_ctas = nblocks
-                else:
+                needed_ctas = nblocks
+                if long_rows == Uint32(0):
                     tail_split = Int32(self.rank_record // 128)
                     max_items = max(Int32(overflow_rows) * tail_split, Int32(duplicate_rows))
                     warps_per_cta = Int32(RANK_SETUP_THREADS // 32)
