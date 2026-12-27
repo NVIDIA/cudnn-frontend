@@ -1619,7 +1619,8 @@ class MoeEp:
         For ``MoeFormat.NVFP4``, pass ``forward_record`` (from :meth:`training_forward`),
         ``weights`` (:class:`MoeEpNvfp4BackwardWeights`), and ``out``
         (:class:`MoeEpTrainingBackwardOutputs`); MXFP8-only positional/record kwargs
-        must be ``None``. On EP8, automatic ``dy_norm`` adds a scalar MAX all-reduce.
+        must be ``None``. On EP8, automatic ``dy_norm`` uses the maximum absolute
+        gradient across all ranks, shared through the existing input barrier.
         NVFP4 backward validates arguments and buffers rank-locally before EP8
         communication and provides no coordinated retry guarantee. Callers must
         ensure every rank supplies valid matching buffers before entry.

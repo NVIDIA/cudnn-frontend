@@ -126,9 +126,11 @@ class MoeEpDataPathConfig:
             ``nvfp4_fused_forward=True``).
         dy_norm: Positive finite FP32 global scale for ``dY`` quantization in NVFP4 backward,
             or ``None`` to scale by the maximum absolute gradient on each backward call
-            (NVFP4 only, one scalar MAX all-reduce on EP8).
+            (NVFP4 only, shared across EP8 ranks through symmetric memory).
         dgu_norm: Positive finite FP32 global scale for ``dGU`` quantization in NVFP4 backward,
-            or ``None`` to compute automatically on GPU per backward call (NVFP4 only).
+            or ``None`` to derive it from ``dy_norm`` on each backward call (NVFP4 only).
+            A float ``w2_norm`` leaves the scale unchanged before clamping. A tensor
+            ``w2_norm`` multiplies it by ``w2_norm / (672 * sqrt(H))``.
         x_wgrad_norm: Positive finite FP32 global scale for repacked ``X`` WGrad operands,
             or ``None`` to derive automatically on GPU from ``forward_record.activation_norms``
             (NVFP4 only).

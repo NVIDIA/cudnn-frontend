@@ -1940,25 +1940,29 @@ def test_nvfp4_auto_backward_norms_deferred_wgrad_parity_and_contracts(dy_only):
         assert torch.equal(dw2_m, dw2_in_a)
 
 
-def _auto_dy_ep8_worker(rank, init_file):
+def _auto_dy_ep8_worker(rank, init_file, fused_fwd):
     from datetime import timedelta
+    from unittest.mock import patch
+
+    from cutlass import cute
     import torch.distributed as dist
 
     dev = torch.device("cuda", rank)
     torch.cuda.set_device(dev)
-    dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=8, device_id=dev, timeout=timedelta(seconds=240))
+    dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=8, timeout=timedelta(seconds=240))
     try:
         torch.manual_seed(231)
         t, e, h, i, k = 64, 4, 256, 256, 2
-        cfg = _make_cfg(e=8 * e, fused_fwd=False, validation_mode="trusted")
+        cfg = _make_cfg(e=8 * e, fused_fwd=fused_fwd, validation_mode="trusted")
         cfg = replace(cfg, parallel=MoeEpParallelConfig(ep_group=dist.group.WORLD, max_tokens_per_rank=t), data_path=replace(cfg.data_path, dy_norm=None))
-        x = torch.randn((t, h), device=dev, dtype=torch.bfloat16) * 0.5
+        # Rank 0 owns the experts receiving rank 1's gradients but has no local tokens.
+        n = (0, t, 1, 17, 31, 32, 63, t)[rank]
+        x = torch.randn((n, h), device=dev, dtype=torch.bfloat16) * 0.5
         w1 = torch.randn((e, 2 * i, h), device=dev, dtype=torch.bfloat16) * 0.05
         w2 = torch.randn((e, h, i), device=dev, dtype=torch.bfloat16) * 0.05
-        fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=False)
-        # Only rank 1 has a gradient. Its tokens all go to rank 0, which sees zero local dy.
-        ids = torch.arange(t * k, dtype=torch.int32, device=dev).reshape(t, k) % e + ((rank - 1) % 8) * e
-        prob = torch.full((t, k), 0.5, device=dev)
+        fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=fused_fwd)
+        ids = torch.arange(n * k, dtype=torch.int32, device=dev).reshape(n, k) % e + ((rank - 1) % 8) * e
+        prob = torch.full((n, k), 0.5, device=dev)
         dy = torch.full_like(x, 2**-14 if rank == 1 else 0.0)
         with MoeEp(cfg) as op:
             reqs = op.prepare_training(device=dev)
@@ -1967,29 +1971,52 @@ def _auto_dy_ep8_worker(rank, init_file):
             dw1 = torch.empty_like(w1, dtype=torch.float32)
             dw2 = torch.empty_like(w2, dtype=torch.float32)
             op.training_forward(x, ids, prob, weights=fw, out=rec)
-            _, _, operands = op.training_backward(dy, ids, prob, weights=bw, forward_record=rec, out=out, dw1=dw1, dw2=dw2)
-            norm = operands.encoding_norms[3].item()
-            # Capture on all ranks, then change the source gradient before replay.
+
+            def backward():
+                return op.training_backward(dy, ids, prob, weights=bw, forward_record=rec, out=out, dw1=dw1, dw2=dw2)
+
+            # Capture the first backward before an eager call can initialize collectives.
             graph = torch.cuda.CUDAGraph()
             try:
-                with torch.cuda.graph(graph):
-                    _, _, replay = op.training_backward(dy, ids, prob, weights=bw, forward_record=rec, out=out, dw1=dw1, dw2=dw2)
-                dy.mul_(2)
-                graph.replay()
-                replay_norm = replay.encoding_norms[3].item()
+                with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce, patch.object(cute, "compile", wraps=cute.compile) as compile_kernel:
+                    with torch.cuda.graph(graph):
+                        sync_mode = torch.cuda.get_sync_debug_mode()
+                        try:
+                            torch.cuda.set_sync_debug_mode("error")
+                            _, replay_dp, replay = backward()
+                        finally:
+                            torch.cuda.set_sync_debug_mode(sync_mode)
+                    _, dp, operands = backward()
+                    eager_dw2, eager_dp = dw2.clone(), dp.clone()
+                    dy.mul_(2)
+                    dw2.fill_(float("nan"))
+                    graph.replay()
+                    doubled_dw2, doubled_dp = dw2.clone(), replay_dp.clone()
+                    doubled_norm = replay.encoding_norms[3].clone()
+                    dy.zero_()
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    reduce.assert_not_called()
+                    compile_kernel.assert_not_called()
+                assert operands.encoding_norms[3].item() == 672.0 * 2**14
+                assert doubled_norm.item() == 672.0 * 2**13
+                assert replay.encoding_norms[3].item() == 1.0
+                assert torch.count_nonzero(dw2).item() == 0
+                if rank == 0:
+                    assert torch.count_nonzero(eager_dw2).item() > 0
+                if rank == 1:
+                    assert torch.count_nonzero(eager_dp).item() > 0
+                torch.testing.assert_close(doubled_dw2, 2 * eager_dw2, rtol=1e-5, atol=0)
+                torch.testing.assert_close(doubled_dp, 2 * eager_dp, rtol=1e-5, atol=0)
             finally:
                 graph.reset()
-            nonzero = torch.count_nonzero(dw2)
-            dist.broadcast(nonzero, src=0)
-            assert nonzero.item() > 0, "rank 0 lost the gradient from rank 1"
-            assert norm == 672.0 * 2**14
-            assert replay_norm == 672.0 * 2**13
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.gpu_exclusive
-def test_nvfp4_auto_dy_ep8(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fused_fwd", [True, False], ids=["fused", "logical"])
+def test_nvfp4_auto_dy_ep8(tmp_path, monkeypatch, fused_fwd):
     """Remote experts must scale received gradients even when local dy is zero."""
     from moe_ep.moe_ep_test_support import _join_spawned_with_deadline
 
@@ -1999,5 +2026,5 @@ def test_nvfp4_auto_dy_ep8(tmp_path, monkeypatch):
     if not all(torch.cuda.can_device_access_peer(i, j) for i in range(8) for j in range(8) if i != j):
         pytest.skip("EP8 requires peer access across all eight GPUs")
     monkeypatch.setenv("NVIDIA_IMEX_CHANNELS", "0")
-    workers = torch.multiprocessing.spawn(_auto_dy_ep8_worker, args=(str(tmp_path / "init"),), nprocs=8, join=False)
+    workers = torch.multiprocessing.spawn(_auto_dy_ep8_worker, args=(str(tmp_path / "init"), fused_fwd), nprocs=8, join=False)
     _join_spawned_with_deadline(workers, timeout_seconds=360, what="NVFP4 automatic dy scaling")

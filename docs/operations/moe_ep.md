@@ -1198,10 +1198,15 @@ requirements apply.
   ```
 
   Automatic `dy_norm` targets `672 / max(abs(dY))` and uses `1.0` for a zero
-  maximum. On EP8 this adds one FP32 scalar MAX all-reduce per backward
-  call because experts quantize gradients from all ranks. Automatic `dgu_norm`
-  starts from `dy_norm` and multiplies by `w2_norm / (672 * sqrt(H))` when
-  `w2_norm` is a tensor. Automatic `x_wgrad_norm` and `a_wgrad_norm` use the
+  maximum. On EP8 each rank publishes one FP32 maximum alongside its
+  gradients using the existing input barrier. Ranks with no tokens publish
+  zero. Each expert rank reads all eight values from symmetric memory, so
+  automatic scaling needs no additional barrier or NCCL collective.
+
+  With a Python `float` for `w2_norm`, automatic `dgu_norm` is the effective
+  `dy_norm` clamped to `[2**-30, 2**30]`. With a tensor for `w2_norm`, it
+  uses `dy_norm * w2_norm / (672 * sqrt(H))` before clamping.
+  Automatic `x_wgrad_norm` and `a_wgrad_norm` use the
   recorded input norm and minimum FC1 norm respectively, each divided by
   four when `rht_wgrad=True`. Automatic scales are clamped to
   `[2**-30, 2**30]`. A fixed scale can still underflow on small gradients.

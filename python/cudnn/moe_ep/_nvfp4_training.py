@@ -1122,9 +1122,9 @@ class Nvfp4Training:
                     )
             if self.windowed_wgrad and dw1 is not None:
                 eager_wgrad_entry = self._capture_eager_wgrad_graph(wgrad_mode, dw1, dw2)
-        if self._has_auto_norms:
-            self._update_auto_backward_norms(dy[:count], record, weights)
         exchange.begin(dy, prob, overlap)
+        if self._has_auto_norms:
+            self._update_auto_backward_norms(record, weights)
         torch.searchsorted(record.expert_offsets, self.tile_starts, right=True, out=self.tile_experts)
         torch.div(record.expert_offsets[-1], TILE, rounding_mode="floor", out=self.live_tiles)
         self.group_ends.copy_(record.expert_offsets)
@@ -1387,18 +1387,10 @@ class Nvfp4Training:
             self._assert_positive_finite(self._auto_tmp, "NVFP4 1 / (dy_norm * a_wgrad_norm) must be finite positive FP32")
             self.grouped[1].scale_a.copy_(self._auto_tmp.expand_as(self.grouped[1].scale_a))
 
-    def _update_auto_backward_norms(self, dy: torch.Tensor, record, weights) -> None:
+    def _update_auto_backward_norms(self, record, weights) -> None:
         rht_factor = 0.25 if self.path.rht_wgrad else 1.0
         if self.path.dy_norm is None:
-            # Experts quantize raw gradients received from other ranks. Even an
-            # empty source rank can own active experts and must join the MAX.
-            if dy.numel() == 0:
-                amax = self.norm_slots["dy"].zero_()
-            else:
-                lo, hi = dy.aminmax()
-                amax = torch.maximum(hi.float(), -lo.float()).reshape(1)
-            if self.topology.ep_size > 1:
-                dist.all_reduce(amax, op=dist.ReduceOp.MAX, group=self.group)
+            amax = self.exchange.dy_amax
             positive = amax > 0.0
             safe_amax = torch.where(positive, amax, self._auto_one)
             torch.reciprocal(safe_amax, out=self._auto_tmp)
