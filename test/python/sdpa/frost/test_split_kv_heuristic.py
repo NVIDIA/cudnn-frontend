@@ -1721,8 +1721,8 @@ def test_sm80_paged_decode_split_model_covers_its_fitted_domain(monkeypatch):
 
 @pytest.mark.host_only(100)
 def test_sm80_paged_thd_split_model_is_its_own_and_monotone_in_cache():
-    """SM80 paged THD-Q prefill (_sm80_paged_thd_split) prices splits with its own constants, not the paged decode model's, and its
-    split never shrinks as the cache grows."""
+    """SM80 paged THD-Q prefill (_sm80_paged_thd_split) prices splits on A100 with its own constants, not the paged decode model's,
+    and its split never shrinks as the cache grows. cc 8.9 / 8.6, untimed, keep the paged decode constants."""
     from dataclasses import replace
     from types import SimpleNamespace
 
@@ -1757,8 +1757,52 @@ def test_sm80_paged_thd_split_model_is_its_own_and_monotone_in_cache():
     )
     assert H._sm80_paged_thd_split(caps, facts)
     assert H._split_model_overrides(caps, facts, None) == H._SM80_PAGED_THD_SPLIT != H._SM80_PAGED_DECODE_SPLIT
+    for cc, sms in (((8, 9), 142), ((8, 6), 84)):  # untimed parts keep the constants they ran before the A100 refit
+        assert H._split_model_overrides(caps, replace(facts, device_cc=cc, device_sm_count=sms), None) == H._SM80_PAGED_DECODE_SPLIT
     splits = [H._split_points(caps, replace(facts, s_kv=kv), None, None, None, h_q // h_kv)[0] for kv in (256, 1024, 4096, 16384, 65536, 131072)]
     assert splits == sorted(splits) and splits[-1] > 1, splits
+
+
+@pytest.mark.host_only(100)
+def test_sm89_fp8_kv_paged_decode_takes_its_own_split_constants():
+    """On cc 8.9, E4M3 paged K/V under half Q in the SM80 paged decode domain splits with its head width's _SM89_FP8_KV_PAGED_DECODE_SPLIT
+    entry (D64 and D128 differ); half K/V there, E5M2 K/V, E4M3 K/V on cc 8.0, and a query block past the domain keep theirs."""
+    from dataclasses import replace
+
+    import cudnn
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd import heuristics as H
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    caps = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm80_f16_k_prefetch").capabilities
+    facts = ga.SdpaGraphFacts(
+        b=1,
+        h_q=32,
+        h_kv=8,
+        s_q=1,
+        s_kv=4096,
+        d_qk=128,
+        d_v=128,
+        dtype=cudnn.data_type.BFLOAT16,
+        kv_dtype=cudnn.data_type.FP8_E4M3,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        device_sm_count=142,
+        device_cc=(8, 9),
+    )
+    d64 = replace(facts, d_qk=64, d_v=64)
+    assert H._split_model_overrides(caps, facts, 128) == H._SM89_FP8_KV_PAGED_DECODE_SPLIT[128]
+    assert H._split_model_overrides(caps, d64, 128) == H._SM89_FP8_KV_PAGED_DECODE_SPLIT[64] != H._SM89_FP8_KV_PAGED_DECODE_SPLIT[128]
+    for base in (facts, d64):
+        for f in (
+            replace(base, kv_dtype=cudnn.data_type.BFLOAT16),
+            replace(base, kv_dtype=cudnn.data_type.FP8_E5M2),
+            replace(base, device_cc=(8, 0), device_sm_count=108),
+        ):
+            assert H._split_model_overrides(caps, f, 128) == H._SM80_PAGED_DECODE_SPLIT, f
+        past = replace(base, s_q=H._SM80_PAGED_DECODE_MAX_S_Q + 1, causal=True, bottom_right=True)
+        assert H._split_model_overrides(caps, past, 128) not in H._SM89_FP8_KV_PAGED_DECODE_SPLIT.values()
 
 
 @pytest.mark.cpu_only_test

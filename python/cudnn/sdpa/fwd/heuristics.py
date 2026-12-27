@@ -335,10 +335,19 @@ _SM80_SPLIT_KV_COMBINE_COST = 0.02
 # holdout cells, 1.267 -> 1.005 on the A100 nightly's 114 shapes; no changed cell past 1.030 / 1.008 / 1.017 of the previous choice.
 _SM80_PAGED_DECODE_SPLIT = dict(ctas_per_sm=2, cta_cost=1.0, combine_cost=0.0, combine_floor=0.0, min_tiles=2)
 _SM80_PAGED_DECODE_MAX_S_Q = 8
+# SM89 (L40S, 142 SMs) under BF16 / FP16 Q with E4M3 paged K/V in the same domain, by head width. D128: one CTA per SM per wave, a CTA
+# re-pays eight KV tiles, and a split keeps one KV tile; the A100 constants under-split small launches (study
+# sm89_fp8kv_decode_split_20261226). D64: two CTAs per SM, half a KV tile per CTA, a 0.02-tile combine per partial with a 0.1 floor,
+# one KV tile per split (study sm89_fp8kv_d64_decode_split_20261227). Each fitted on a forced split ladder with a fresh holdout.
+_SM89_FP8_KV_PAGED_DECODE_SPLIT = {
+    128: dict(ctas_per_sm=1, cta_cost=8.0, combine_cost=0.0, combine_floor=0.0, min_tiles=1),
+    64: dict(ctas_per_sm=2, cta_cost=0.5, combine_cost=0.02, combine_floor=0.1, min_tiles=1),
+}
 # SM80 paged THD-Q (serving prefill / mixed batches, _sm80_paged_thd_split), on the THD launch (one CTA per tile_m packed rows of
 # the longest sequence): one CTA per SM per wave, a CTA re-pays four KV tiles, and any split pays four more once for its metadata and
 # combine kernels, so a launch that fits one wave stays unsplit unless the split shortens its walk by more than that. Fitted on a
-# forced split ladder 1-128 (study sm80_paged_thd_split_refit_20261227, D64 / D128 / D256).
+# forced split ladder 1-128 (study sm80_paged_thd_split_refit_20261227, D64 / D128 / D256) on A100 only: cc 8.6 / 8.9 are untimed
+# and keep _SM80_PAGED_DECODE_SPLIT, the constants they ran before.
 _SM80_PAGED_THD_SPLIT = dict(ctas_per_sm=1, cta_cost=4.0, combine_cost=0.0, combine_floor=0.0, min_tiles=1, combine_launch=4.0)
 # SM100 / SM103 paged per-tensor FP8 D64 decode on the swap-AB tile (_sm100_fp8_paged_d64_swap_split): waves count two light CTAs
 # per SM, a CTA re-pays eight KV tiles, each partial costs a tenth of a tile in the combine, and a split keeps two KV tiles.
@@ -3647,8 +3656,10 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
     if _sm80_chunk_split(caps, facts, tile_m):
         return dict(cta_cost=_SM80_SPLIT_KV_CTA_COST, combine_cost=_SM80_SPLIT_KV_COMBINE_COST)
     if _sm80_paged_thd_split(caps, facts):
-        return dict(_SM80_PAGED_THD_SPLIT)
+        return dict(_SM80_PAGED_THD_SPLIT if facts.device_cc == (8, 0) else _SM80_PAGED_DECODE_SPLIT)
     if _sm80_paged_decode_split(caps, facts):
+        if facts.device_cc == (8, 9) and facts.kv_dtype == cudnn.data_type.FP8_E4M3 and facts.d_qk in _SM89_FP8_KV_PAGED_DECODE_SPLIT:
+            return dict(_SM89_FP8_KV_PAGED_DECODE_SPLIT[facts.d_qk])
         return dict(_SM80_PAGED_DECODE_SPLIT)
     if _sm100_fp8_paged_d64_swap_split(caps, facts, pack_g, cga):
         return dict(_SM100_FP8_D64_PAGED_SWAP_SPLIT)
@@ -4012,6 +4023,8 @@ def _split_points(
             # Cost the same immutable geometry that becomes the public plan;
             # there is no adapter route to predict for these candidates.
             decode_q_tile = select_sm100_d256_geometry(facts, decode_pack_g > 1).query_tile
+        elif caps.sm_lo == 100 and sm100_d192_swap_ab_geometry(facts, decode_pack_g > 1) is not None:
+            decode_q_tile = sm100_d192_swap_ab_geometry(facts, decode_pack_g > 1).query_tile
         elif caps.sm_lo == 100 and sm100_d512_swap_ab_geometry(facts, decode_pack_g > 1) is not None:
             d512_units = facts.b * (facts.h_q // decode_pack_g)
             d512_tiles = _swa_kv_tiles(facts, token_span=16 // decode_pack_g, tile_n=tile_n or 128)
@@ -5473,14 +5486,31 @@ def select_sm90_geometry(facts, knobs):
     return d128.geometry(facts) if 128 in (knobs.tile_m, knobs.tile_n) else three_wg.Geometry()
 
 
+def sm100_d192_swap_ab_geometry(facts, pack_gqa):
+    """The swap-AB decode geometry (the D256 envelope at the real widths) of a D192 / V128 half graph whose packed rows it serves,
+    else None: it leads the multi-Q body there."""
+    from .kernels.sm100.d256_f16_contract import D256Geometry, SWAP_AB
+    from .kernels.sm100.d256_f16_swap_ab.contract import d192_decline, d192_query_tile
+
+    group = facts.h_q // facts.h_kv if pack_gqa and facts.h_kv else 1
+    if d192_decline(facts, group) is not None:
+        return None
+    return D256Geometry(SWAP_AB, d192_query_tile(facts.s_q, group))
+
+
 def select_sm100_d192_half_geometry(facts, knobs):
-    """Name the existing D192 body choice before entering a fixed engine."""
+    """Name the D192 body before entering a fixed engine: the D256 swap-AB decode geometry where
+    :func:`sm100_d192_swap_ab_geometry` admits the knob set (MTP, contract.d192_decline), else the
+    multi-Q / single-Q D192 body."""
     from .kernels.sm100.d192_half_contract import in_domain
     from .kernels.sm100.d192_f16_multi_q.contract import Geometry as MultiQ
     from .kernels.sm100.d128_f16_single_q.contract import Geometry as SingleQ
 
     if not in_domain(facts):
         raise ValueError("D192 half selection requires SM100/SM103 half inputs covered by D192/V128")
+    swap = sm100_d192_swap_ab_geometry(facts, knobs.pack_gqa)
+    if swap is not None:
+        return swap
     cga = 2 if knobs.cga is None else knobs.cga
     if facts.thd and not facts.has_paged_kv and cga == 1:
         return SingleQ()
@@ -5624,6 +5654,9 @@ FUSED_D128_SWAP_AB_UNMEASURED_UNIT_BOUND: Dict[Tuple[int, int], int] = {
 # Clusters of the D128 swap-AB form resident in one wave, keyed (SM count, split): where the form's clusters need more waves
 # than the same CTAs as two launches (_D128_SWAP_AB_CTAS_PER_SM per SM), it trails them.
 FUSED_D128_SWAP_AB_RESIDENT_CLUSTERS: Dict[Tuple[int, int], int] = {
+    (148, 4): 70,
+    (148, 8): 33,
+    (148, 16): 14,
     (152, 2): 152,
     (152, 4): 72,
     (152, 8): 36,
@@ -6240,8 +6273,16 @@ def recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     plans = _recommend(kind, facts, offered)
     if kind == "A" and not plans and facts.has_bias:
         plans = _recommend("FALLBACK", facts, offered)
+    if _override_may_shorten_split(facts):
+        # A dense split launches exactly the declared S_q and refuses a shorter run; an explicitly built split stays legal.
+        plans = [p for p in plans if (getattr(p.knobs, "split_kv", None) or 1) == 1]
     later = _sm80_later_part_plan(facts, offered)
     return [p for p in plans if p.engine_id not in {q.engine_id for q in later}] + later
+
+
+def _override_may_shorten_split(facts) -> bool:
+    """A dense graph with shape overrides declared at more than one query row: a run may use fewer rows than declared."""
+    return bool(facts.shape_overrides and not facts.thd and facts.s_q > 1)
 
 
 def _sm80_later_part_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
