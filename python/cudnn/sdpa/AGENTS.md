@@ -272,7 +272,8 @@ from whatever GPU you have.**
 - Judge the train fit and the holdout by net value over the changed cells (new default over old): geomean <= 0.97, net time
   saved > 0, and no changed cell above 1.5x; the fit keeps the rule that saves the most time and prints its train numbers
   before the holdout is read. Always report the losing-cell count, the worst ratio and the worst absolute loss (us).
-  Detector: each side's score line prints saved, lost and net us, the worst ratio, the losing count and the worst absolute loss.
+  Detector: `gen.py --constrained --net` and `--score --net` print, per side, saved, lost and net us, the worst ratio,
+  the losing count and the worst absolute loss.
 - A dtype transfer (`DTYPE_TRANSFERS`) is gated against its twin: a changed cell above 1.10 passes when its regret is
   within 1.10x of the same cell's regret in the source dtype, which is timed in the same holdout. Detector: the score
   prints each changed cell beside its twin's regret.
