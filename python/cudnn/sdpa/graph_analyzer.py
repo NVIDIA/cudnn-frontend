@@ -322,7 +322,6 @@ class SdpaGraphFacts:
     device_cc: Optional[tuple] = None  # current CUDA device capability
     device_sm_count: Optional[int] = None  # current CUDA device SM count
     device_l2_bytes: Optional[int] = None  # current CUDA device L2 size
-    device_name: Optional[str] = None  # current CUDA device name (cuDeviceGetName)
     # The engine of the backend's own first (mode A / B) plan for this graph, set by engines.heuristics.rank from the backend's
     # plan list (None: the backend proposes nothing, or no plan list was asked for). Placement reads it where the backend's
     # speed depends on which engine it picks.
@@ -504,6 +503,8 @@ class SdpaGraphFacts:
     key_mask_stride: tuple = ()
     # Build-local copy only. The caller may change the hard limit after ranking.
     build_workspace_limit: Optional[int] = None
+    # Name of the device the facts describe (cudnn._device.device_info, cuDeviceGetName); keys the per-part split models.
+    device_name: Optional[str] = None
 
     def __post_init__(self):
         # Facts built directly with batch_invariant=True (not by the analyzer) name the default class.
