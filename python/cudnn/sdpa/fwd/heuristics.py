@@ -5578,11 +5578,22 @@ FUSED_D128_SWAP_AB_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (152, 16): 12,
 }
 # Rows past what a set outside the single-token full-cache decode (:func:`_d128_full_cache_decode`) was measured at: such a
-# set (MTP, a window) keeps this bound.
+# set (MTP, a window) keeps this bound. On 152 SMs those sets keep the two launches.
 FUSED_D128_SWAP_AB_UNMEASURED_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (148, 4): 128,
     (148, 16): 8,
-    (152, 16): 8,
+    (152, 2): 0,
+    (152, 4): 0,
+    (152, 8): 0,
+    (152, 16): 0,
+}
+# Clusters of the D128 swap-AB form resident in one wave, keyed (SM count, split): where the form's clusters need more waves
+# than the same CTAs as two launches (_D128_SWAP_AB_CTAS_PER_SM per SM), it trails them.
+FUSED_D128_SWAP_AB_RESIDENT_CLUSTERS: Dict[Tuple[int, int], int] = {
+    (152, 2): 152,
+    (152, 4): 72,
+    (152, 8): 36,
+    (152, 16): 14,
 }
 
 
@@ -5728,6 +5739,9 @@ def _swap_ab_fused_admitted(facts, tile_m: int, split: int) -> bool:
         bound = FUSED_D128_SWAP_AB_UNIT_BOUND.get((sm_count, split), 0)
         if not _d128_full_cache_decode(facts):
             bound = FUSED_D128_SWAP_AB_UNMEASURED_UNIT_BOUND.get((sm_count, split), bound)
+        resident = FUSED_D128_SWAP_AB_RESIDENT_CLUSTERS.get((sm_count, split))
+        if resident and _ceil_div(units, resident) > _ceil_div(units * split, _D128_SWAP_AB_CTAS_PER_SM * sm_count):
+            return False
     else:
         bound = fused_cluster_bound(sm_count, split)
     if units <= 0 or units > bound:

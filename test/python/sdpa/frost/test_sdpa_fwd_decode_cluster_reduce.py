@@ -882,6 +882,23 @@ def test_d128_swap_ab_single_token_decode_reduces_four_chunks_up_to_one_resident
     assert [heur.fused_selected(d128_swap_facts(b, sm=152, heads=(16, 2)), k) for b in (36, 37)] == [True, False]
 
 
+def test_d128_swap_ab_reduce_takes_no_more_cluster_waves_than_the_two_launches():
+    """On 152 SMs the form reduces only where its clusters fit in as many resident waves as the same CTAs as two launches:
+    38 units x 8 chunks fill one wave of CTAs but not of clusters of eight; 36 and 40 units do not lose a wave."""
+    k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=8)
+    assert [heur.fused_selected(d128_swap_facts(b, sm=152, heads=(16, 2)), k) for b in (18, 19, 20)] == [True, False, True]
+
+
+def test_d128_swap_ab_sets_outside_the_full_cache_decode_keep_two_launches_on_152_sms():
+    """An MTP or windowed D128 swap-AB set on 152 SMs keeps the two launches at every split; on 148 SMs it reduces."""
+    for split in (2, 4, 8, 16):
+        k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=split)
+        assert not heur.fused_selected(d128_swap_facts(1, sm=152, heads=(8, 1), s_q=2), k)
+        assert not heur.fused_selected(d128_swap_facts(1, s_kv=65536, sm=152, heads=(8, 1), causal=True, bottom_right=True, window_left=4095), k)
+    k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=4)
+    assert heur.fused_selected(d128_swap_facts(1, heads=(8, 1), s_q=2), k)
+
+
 def test_d128_swap_ab_default_plan_marks_inside_the_rows_only():
     """The ranked list marks a D128 swap-AB set only at a split and unit count of a recorded row, and the marked set is one
     the row admits."""
