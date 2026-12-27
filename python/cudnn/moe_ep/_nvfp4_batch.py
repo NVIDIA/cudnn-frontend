@@ -134,11 +134,16 @@ class BackwardWindow:
                 fields=0 if self.recompute_fc1 else state.read_window.count,
             )
         self.recomp_gather = None
+        self.recomp_gathered = None
         self.recomp_pack_a = None
         self.recomp_pre_deint = None
         self.recomp_da_scaled = None
         if self.recompute_fc1:
             self.recomp_gather = GatherSwizzleX(h, rows, device, indirect_k=state.k if state.compact_fc1_a else 0, masked=state.bounded_groups)
+            self.recomp_gathered = [
+                (self.recomp_gather.payload, self.recomp_gather.sf),
+                (torch.empty_like(self.recomp_gather.payload), torch.zeros_like(self.recomp_gather.sf)),
+            ]
             self.recomp_gemm = state.recomp_fc1_gemm
             self.recomp_direct = self.recomp_gemm.compile_dgrad(state.topology.experts_per_rank, 2 * i, h, tiles, live=state.bounded_groups)
             self.recomp_pre = torch.empty((1, rows, 2 * i), dtype=torch.float32, device=device).permute(1, 2, 0)
@@ -169,6 +174,8 @@ class BackwardWindow:
         else:
             self.get, self.put = state.exchange.compile_transfer(k, rows, scale_dx=True)
         self.received = [torch.cuda.Event() for _ in self.p]
+        self.gathered = [torch.cuda.Event() for _ in self.p]
+        self.recomp_done = [torch.cuda.Event() for _ in self.p]
         self.mma_ready = [torch.cuda.Event() for _ in self.p]
         self.ready = [torch.cuda.Event() for _ in self.p]
         self.sent = [torch.cuda.Event() for _ in self.p]
@@ -231,6 +238,11 @@ class BackwardWindow:
                     group_ends=g_ends if state.fused_grouped_out else None,
                 )
             self.received[buffer].record(reader)
+            if self.recompute_fc1:
+                if group >= 2:
+                    reader.wait_event(self.recomp_done[buffer])
+                self.recomp_gather.run(state.recomp_x_ptrs, slots, base, group * t, out=self.recomp_gathered[buffer], stream=reader)
+                self.gathered[buffer].record(reader)
 
         def publish(group, dx):
             slots = record.route_slots[group * rows : (group + 1) * rows]
@@ -276,7 +288,8 @@ class BackwardWindow:
             slots_g = record.route_slots[group * rows : (group + 1) * rows]
             pre_source = state.read_window.external
             if self.recompute_fc1:
-                rx, rxsf = self.recomp_gather.run(state.recomp_x_ptrs, slots_g, base, offset)
+                main.wait_event(self.gathered[buffer])
+                rx, rxsf = self.recomp_gathered[buffer]
                 self.recomp_direct(
                     mma_operand(rx),
                     fc1_fwd_bank,
@@ -288,6 +301,7 @@ class BackwardWindow:
                     e,
                     *route,
                 )
+                self.recomp_done[buffer].record(main)
                 pre_2d = self.recomp_pre.squeeze(-1)
                 if self.activation is not None:
                     if fc1_interleaved:
@@ -354,4 +368,5 @@ class BackwardWindow:
             self.ready[buffer].record(main)
             writer.wait_event(self.ready[buffer])
             publish(group, dx)
+        main.wait_stream(reader)
         main.wait_stream(writer)

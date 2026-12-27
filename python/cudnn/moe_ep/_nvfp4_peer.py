@@ -36,7 +36,9 @@ class PeerDgradStore:
         row_base = tile[0] * cta_shape[0] + subtile % rows_per_column * m
         col_base = tile[1] * cta_shape[1] + subtile // rows_per_column * n
         div_val = divisor[0]
-        has_div = div_val != 1.0
+        use_inv_div = (div_val != cutlass.Float32(1.0)) & (div_val >= cutlass.Float32(2.0**-110)) & (div_val <= cutlass.Float32(2.0**110))
+        inv_div = div_rn_f32(cutlass.Float32(1.0), div_val) if use_inv_div else cutlass.Float32(1.0)
+        has_div = div_val != cutlass.Float32(1.0)
         vec = 8 if (n % 8 == 0 and (m * n) % (threads * 8) == 0) else 4
         for part in cutlass.range_constexpr(m * n // (threads * vec)):
             element = (part * threads + thread) * vec
@@ -48,7 +50,11 @@ class PeerDgradStore:
                 values = cute.make_rmem_tensor((vec,), cutlass.Float32)
                 for j in cutlass.range_constexpr(vec):
                     values[j] = shared[row, col + j, stage]
-                if has_div:
+                if use_inv_div:
+                    inv2 = (inv_div, inv_div)
+                    for j in cutlass.range_constexpr(0, vec, 2):
+                        values[j], values[j + 1] = cute.arch.mul_packed_f32x2((values[j], values[j + 1]), inv2, rnd="rn", ftz=False)
+                elif has_div:
                     for j in cutlass.range_constexpr(vec):
                         values[j] = div_rn_f32(values[j], div_val)
                 out_bf16 = cute.make_rmem_tensor((vec,), cutlass.BFloat16)
@@ -124,15 +130,23 @@ class PeerKernels:
             local = slot % (self.tokens * self.k)
             if cutlass.const_expr(self.local_reduce):
                 dst_bf16 = cute.make_ptr(cutlass.BFloat16, peer + self.dx, AddressSpace.gmem)
+                if cutlass.const_expr(divisor is not None):
+                    div_val = divisor[0]
+                    use_inv_div = (div_val != cutlass.Float32(1.0)) & (div_val >= cutlass.Float32(2.0**-110)) & (div_val <= cutlass.Float32(2.0**110))
+                    inv_div = div_rn_f32(cutlass.Float32(1.0), div_val) if use_inv_div else cutlass.Float32(1.0)
                 for part in cutlass.range_constexpr(self.chunk // (4 * self.threads)):
                     col = chunk * self.chunk + (part * self.threads + lane) * 4
                     if col < self.h:
                         vals = cute.make_rmem_tensor((4,), cutlass.Float32)
                         cute.autovec_copy(cute.make_tensor((dx.iterator + row * self.h + col).align(16), cute.make_layout(4)), vals)
                         if cutlass.const_expr(divisor is not None):
-                            if divisor[0] != 1.0:
+                            if use_inv_div:
+                                inv2 = (inv_div, inv_div)
+                                vals[0], vals[1] = cute.arch.mul_packed_f32x2((vals[0], vals[1]), inv2, rnd="rn", ftz=False)
+                                vals[2], vals[3] = cute.arch.mul_packed_f32x2((vals[2], vals[3]), inv2, rnd="rn", ftz=False)
+                            elif div_val != cutlass.Float32(1.0):
                                 for j in cutlass.range_constexpr(4):
-                                    vals[j] = div_rn_f32(vals[j], divisor[0])
+                                    vals[j] = div_rn_f32(vals[j], div_val)
                         out_bf16 = cute.make_rmem_tensor((4,), cutlass.BFloat16)
                         out_bf16.store(vals.load().to(cutlass.BFloat16))
                         cute.autovec_copy(out_bf16, cute.make_tensor((dst_bf16 + local * self.h + col).align(8), cute.make_layout(4)))
