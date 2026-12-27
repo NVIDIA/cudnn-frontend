@@ -2568,6 +2568,22 @@ def test_d128_swap_ab_decode_just_past_a_wave_of_resident_ctas_splits():
 
 @pytest.mark.host_only(100)
 @pytest.mark.L0
+@pytest.mark.parametrize("sms", [B200_SMS, 152])
+def test_d128_swap_ab_decode_split_does_not_land_just_past_a_resident_wave(sms):
+    """Under 64 units over a long cache, the D128 swap-AB decode does not take a split whose CTAs (two resident per SM) land
+    just past a full wave: that tail streams at a lone CTA's rate."""
+    from dataclasses import replace
+
+    for b, hq, hkv in ((5, 32, 8), (40, 8, 1), (20, 32, 2)):
+        for s_kv in (49152, 65536):
+            for replay in (False, True):
+                p = _first_plan(replace(_bf16_facts((10, 0), sms, b, hq, hkv, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay))
+                ctas = b * hkv * (p[2].split_kv or 1)
+                assert not 2 * sms < ctas <= 2.2 * sms, (b, hq, hkv, s_kv, replay, p[2])
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
 def test_d128_swap_ab_g16_decode_takes_the_priced_model_only_on_a_fitted_part(monkeypatch):
     """The sixteen-live-column decode takes the D128 swap-AB split model only on a part whose reduce rows were fitted: on a
     cc 10.0 part of another SM count its plans are those of the tree with that model switched off."""
