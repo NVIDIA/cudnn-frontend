@@ -4016,6 +4016,8 @@ def _split_points(
             # Cost the same immutable geometry that becomes the public plan;
             # there is no adapter route to predict for these candidates.
             decode_q_tile = select_sm100_d256_geometry(facts, decode_pack_g > 1).query_tile
+        elif caps.sm_lo == 100 and sm100_d192_swap_ab_geometry(facts, decode_pack_g > 1) is not None:
+            decode_q_tile = sm100_d192_swap_ab_geometry(facts, decode_pack_g > 1).query_tile
         elif caps.sm_lo == 100 and sm100_d512_swap_ab_geometry(facts, decode_pack_g > 1) is not None:
             d512_units = facts.b * (facts.h_q // decode_pack_g)
             d512_tiles = _swa_kv_tiles(facts, token_span=16 // decode_pack_g, tile_n=tile_n or 128)
@@ -5477,14 +5479,31 @@ def select_sm90_geometry(facts, knobs):
     return d128.geometry(facts) if 128 in (knobs.tile_m, knobs.tile_n) else three_wg.Geometry()
 
 
+def sm100_d192_swap_ab_geometry(facts, pack_gqa):
+    """The swap-AB decode geometry (the D256 envelope at the real widths) of a D192 / V128 half graph whose packed rows it serves,
+    else None: it leads the multi-Q body there."""
+    from .kernels.sm100.d256_f16_contract import D256Geometry, SWAP_AB
+    from .kernels.sm100.d256_f16_swap_ab.contract import d192_decline, d192_query_tile
+
+    group = facts.h_q // facts.h_kv if pack_gqa and facts.h_kv else 1
+    if d192_decline(facts, group) is not None:
+        return None
+    return D256Geometry(SWAP_AB, d192_query_tile(facts.s_q, group))
+
+
 def select_sm100_d192_half_geometry(facts, knobs):
-    """Name the existing D192 body choice before entering a fixed engine."""
+    """Name the D192 body before entering a fixed engine: the D256 swap-AB decode geometry where
+    :func:`sm100_d192_swap_ab_geometry` admits the knob set (MTP, contract.d192_decline), else the
+    multi-Q / single-Q D192 body."""
     from .kernels.sm100.d192_half_contract import in_domain
     from .kernels.sm100.d192_f16_multi_q.contract import Geometry as MultiQ
     from .kernels.sm100.d128_f16_single_q.contract import Geometry as SingleQ
 
     if not in_domain(facts):
         raise ValueError("D192 half selection requires SM100/SM103 half inputs covered by D192/V128")
+    swap = sm100_d192_swap_ab_geometry(facts, knobs.pack_gqa)
+    if swap is not None:
+        return swap
     cga = 2 if knobs.cga is None else knobs.cga
     if facts.thd and not facts.has_paged_kv and cga == 1:
         return SingleQ()
