@@ -1568,19 +1568,20 @@ Gaps:
 
 - **Sinks on the backend.** On engines 5, 6 and 7 (cuDNN 9.24.0.43 and 9.30.0.26) and on SM107's engines 17 and 7
   (cuDNN 9.27.0) dQ / dK / dV repeat but dSink changed between launches in every sink cell. A 20-launch probe on SM100
-  (cuDNN 9.30.0.26) gave 20 different dSink byte patterns, within a relative 1e-6 of its magnitude. The backend sink
-  cells xfail on this. The backend's dSink repeats from cuDNN 9.30.0 (one byte pattern in 20 launches on engines 5 and 7
-  on SM100 and 6 and 7 on SM90, nightly builds 9.30.0.27 and 9.30.0.31).
-  Below cuDNN 9.30.0 the frontend declines a deterministic backward with `dSink_token` on the backend, so only the
-  FROST plans serve it. Backend packed THD with a sink has no plan below cuDNN 9.26. The FROST plans serve every sink
-  cell their no-sink twin serves and repeat dSink ([dSink](#attention-sinks-in-the-frost-backward)).
+  (cuDNN 9.30.0.26) gave 20 different dSink byte patterns, within a relative 1e-6 of its magnitude. The backend's dSink
+  repeats from cuDNN 9.30.0 (one byte pattern in 20 launches on engines 5 and 7 on SM100 and 6 and 7 on SM90, nightly
+  builds 9.30.0.27 and 9.30.0.31). Below cuDNN 9.30.0 the frontend declines a deterministic backward with `dSink_token`
+  on the backend, so only the FROST plans serve it; on cuDNN 9.30.0 and newer, the backend sink cells assert bitwise
+  dSink replay alongside dQ / dK / dV. Backend packed THD with a sink has no plan below cuDNN 9.26. The FROST plans
+  serve every sink cell their no-sink twin serves and repeat dSink ([dSink](#attention-sinks-in-the-frost-backward)).
 - **SM90 packed THD.** `sdpa_bwd_sm90` serves dense graphs only, so packed THD runs on backend engine 6, which passes.
   With a sink this cell has no plan below cuDNN 9.30.0.
 - **SM120 / SM121 packed THD.** No plan: the FROST THD row declines deterministic mode and the backend has no
   deterministic THD backward on SM8x / SM12x (GitHub #3659). Dense cells pass on GB10 (cc 12.1, cuDNN 9.29); the backend
-  sink cells xfail on dSink.
+  sink cells skip below cuDNN 9.30.0 and assert bitwise dSink replay on 9.30.0 and newer.
 - **SM107** passes at D64 and D128; D256 pairing is unverified. No deterministic FROST row serves packed THD at those
-  widths, so THD runs on backend engine 17. The backend sink cells xfail on dSink; the FROST sink cells repeat it.
+  widths, so THD runs on backend engine 17. The backend sink cells skip below cuDNN 9.30.0 and assert bitwise dSink
+  replay on 9.30.0 and newer; the FROST sink cells repeat it.
 
 ## Attention sinks in the FROST backward
 
