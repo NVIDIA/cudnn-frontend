@@ -2266,11 +2266,15 @@ TABLE: Dict[Tuple, Entry] = {
     # d128 prefill (changed cells at geomean 0.33-0.68 of the measured default, worst 0.78) and d64 mtp. The d64 mtp key holds
     # sm80_gen_gaps_20261117's entries, which cc 8.6 / 8.9 and f16 borrow, so it stays. The other classes failed or had a side with
     # no changed cell, and keep their entries or the hand rules.
+    # study sm80_paged_d128_prefill_v4_20261226 (A100-SXM4-80GB, cuDNN 9.24.0.43 and 9.30.0.32) replaces that study's d128 pair: 288
+    # train cells (THD-Q context and padded-Q generation, S_q 17-4096, KV 256-128k), fit for the largest net time saved, and a 64-cell
+    # holdout at fresh head pairs, scored once per tier. FROST leads from ~23 KV tiles on the 128-key tile and ~111 off it; smaller
+    # launches keep the backend, where FROST's metadata and split-combine kernels outweigh its main kernel.
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
-        "le", 4.544, "sm80_paged_thd_splitpack_20261223", "q"
+        "ge", 4.5, "sm80_paged_d128_prefill_v4_20261226", "kv_tiles"
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
-        "le", 6.5, "sm80_paged_thd_splitpack_20261223", "tiles"
+        "ge", 6.798, "sm80_paged_d128_prefill_v4_20261226", "kv_tiles"
     ),
     # study sm80_paged_d64_swa_pcie_20261118 (A100 80GB PCIe 300 W; paged THD-Q d64 sliding-window prefill, 80 train cells per class):
     # with or without a sink, FROST leads from 256 query tokens per request (without a sink, off the tile, from 2^6.5 parallel tiles).
