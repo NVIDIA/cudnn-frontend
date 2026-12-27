@@ -873,20 +873,23 @@ def test_d128_swap_ab_sets_outside_the_measured_decode_keep_the_split16_bound():
 
 def test_d128_swap_ab_single_token_decode_reduces_four_chunks_up_to_one_resident_wave():
     """Clusters of four do not all stay resident at 72 units x 4 chunks on 148 SMs (the two-CTA wave of 296 slots does), so the
-    single-token full-cache decode reduces four chunks in-launch up to 68 units and takes the two launches at 72; an MTP set
-    keeps its 128-unit bound."""
+    single-token full-cache decode reduces four chunks in-launch up to 68 units and takes the two launches at 72."""
     k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=4)
     assert [heur.fused_selected(d128_swap_facts(b, heads=(16, 2)), k) for b in (34, 36)] == [True, False]
-    assert [heur.fused_selected(d128_swap_facts(b, heads=(8, 1), s_q=2), k) for b in (72, 128, 129)] == [True, True, False]
+    # An MTP set keeps its 128-unit bound, less the units where its clusters of four lose a wave (72 x 4 CTAs fit one wave of
+    # 296 slots; 72 clusters do not).
+    assert [heur.fused_selected(d128_swap_facts(b, heads=(8, 1), s_q=2), k) for b in (68, 72, 96, 128, 129)] == [True, False, True, True, False]
     # 152 SMs: 72 units x 4 chunks still fit one wave of clusters of four; 74 do not.
     assert [heur.fused_selected(d128_swap_facts(b, sm=152, heads=(16, 2)), k) for b in (36, 37)] == [True, False]
 
 
 def test_d128_swap_ab_reduce_takes_no_more_cluster_waves_than_the_two_launches():
-    """On 152 SMs the form reduces only where its clusters fit in as many resident waves as the same CTAs as two launches:
+    """The form reduces only where its clusters fit in as many resident waves as the same CTAs as two launches: on 152 SMs
     38 units x 8 chunks fill one wave of CTAs but not of clusters of eight; 36 and 40 units do not lose a wave."""
     k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=8)
     assert [heur.fused_selected(d128_swap_facts(b, sm=152, heads=(16, 2)), k) for b in (18, 19, 20)] == [True, False, True]
+    # 148 SMs: 33 clusters of eight fit one wave, 34 do not, though 272 CTAs fill under one wave of 296 slots.
+    assert [heur.fused_selected(d128_swap_facts(b, heads=(8, 1)), k) for b in (33, 34, 38)] == [True, False, True]
 
 
 def test_d128_swap_ab_sets_outside_the_full_cache_decode_keep_two_launches_on_152_sms():
