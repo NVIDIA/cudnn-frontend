@@ -400,6 +400,31 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -q -c /dev/null --confcutdir=li
     linear_attention/frost/test_kda_determinism.py::TestKDA::test_summary_replay_and_batch_invariance
 ```
 
+### SM100 KDA forward summary decay-split opt-in
+
+`linear_attention/frost/test_kda_decay_probe.py` (L0; `sm100_plans` patches `compute_capability` to `(10, 0)` on the
+tested FROST lane) covers replay of the opt-in `enable_gate_decay_split=True` path when `batch_invariant=False`,
+distinct from the `batch_invariant=True` path in `test_kda_determinism.py::TestKDA::test_summary_replay_and_batch_invariance`
+and `linear_attention/jax/test_kda_jax.py::test_chain_route_forward_and_gradients`, which keep the full summary history
+(`prune_prefix=False`):
+
+- `test_summary_decay_probe_replay`: CUDA Graph replay of `prune_summary_prefix` across alternating surviving channels
+  (`-20`) vs zero-gate strong decay (`0`), a mixed batch of threshold-crossing (`-3.140625`, pruned to `64` chunks) and
+  weak (`-8`, unpruned) gates plus a partial-chunk row, and a canary row.
+- `test_cross_channel_history_at_piece_boundary` (`dim` in `{64, 128}`): CUDA Graph replay of
+  `kimi_delta_attention(..., enable_gate_decay_split=True)` checking raw-byte replay (`assert_bitwise`) of `out` and
+  `final_state` across repeated `(True, False, True, False)` gate patterns and an analytical impulse recurrence.
+- `test_summary_decay_requires_opt_in`: confirms omitting `enable_gate_decay_split` or passing `False` reuses the
+  unpruned plan while `True` selects `prune_prefix=True`.
+
+Run from `test/python`:
+
+```bash
+python -m pytest -m L0 linear_attention/frost/test_kda_decay_probe.py
+```
+
+No goldens were modified; GPU qualification on the merged revision is pending CI.
+
 ### Batch-invariant forward paired with the deterministic backward (2026-12-15 PT)
 
 `sdpa/frost/test_sdpa_bi_fwd_det_bwd.py::test_bi_forward_feeds_deterministic_backward` (L0, 24 cells) builds
