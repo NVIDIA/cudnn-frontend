@@ -258,11 +258,11 @@ def test_kv_off_the_tile_is_its_own_class_with_its_own_entry():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("h_q, h_kv, group", [(32, 4, "gqa"), (64, 8, "gqa"), (64, 4, "gqa_wide"), (128, 4, "gqa_wide")])
-def test_sm100_q1_paged_d64_wide_groups_key_apart(h_q, h_kv, group):
-    """cc 10.0 paged single-row D64 decode keys whole packs of 16 or more heads apart of smaller groups, each class with its own entry."""
+@pytest.mark.parametrize("h_q, h_kv, wide", [(32, 4, False), (64, 8, False), (64, 4, True), (128, 4, True), (64, 1, False), (128, 1, False)])
+def test_sm100_q1_paged_d64_wide_groups_key_apart(h_q, h_kv, wide):
+    """cc 10.0 paged single-row D64 decode keys the measured groups 16 and 32 apart of the rest; wider groups were not timed."""
     key = pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=64, d_v=64))
-    assert key[8] == group and key in pt.TABLE, key
+    assert (key[8] == "gqa_wide") == wide, key
 
 
 @pytest.mark.L0

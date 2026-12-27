@@ -293,9 +293,9 @@ def _sm100_q1_paged_decode_partial_pack(row: str, facts) -> bool:
 
 
 def _sm100_q1_paged_d64_wide_group(row: str, facts) -> bool:
-    """A :func:`_sm100_q1_paged_decode` graph at a GQA group of 16 or more: FROST's lead there runs past the cost ceiling where
-    smaller groups trail, so it keys apart."""
-    return _sm100_q1_paged_decode(row, facts) and facts.h_q // max(1, facts.h_kv) >= 16
+    """A :func:`_sm100_q1_paged_decode` graph at GQA group 16 or 32, the groups sm100_q1_paged_d64_wide_group_v3_20261227 timed:
+    FROST's lead there runs past the cost ceiling where smaller groups trail, so it keys apart. Wider groups stay unmeasured."""
+    return _sm100_q1_paged_decode(row, facts) and facts.h_q // max(1, facts.h_kv) in (16, 32)
 
 
 def _sm107_verify_partial_pack(row: str, facts) -> bool:
@@ -1265,7 +1265,7 @@ TABLE: Dict[Tuple, Entry] = {
         "le", 30.427, "sm100_q1_paged_d64_d128_v2_20261227", "cost", ("ge", 9.908, "kv")
     ),
     # study sm100_q1_paged_d64_wide_group_v3_20261227 (B200 1000 W, cold timing, cuDNN 9.24.0.43 fit, 9.24 + 9.30.0.32 holdout, GB200 check):
-    # whole packs at GQA group >= 16 (`_sm100_q1_paged_d64_wide_group`); FROST leads the whole class.
+    # whole packs at GQA group 16 / 32 (`_sm100_q1_paged_d64_wide_group`); FROST leads the whole class.
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa_wide", False): Entry(
         "always", None, "sm100_q1_paged_d64_wide_group_v3_20261227"
     ),
