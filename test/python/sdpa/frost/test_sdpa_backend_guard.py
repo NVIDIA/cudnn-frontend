@@ -1703,8 +1703,8 @@ def test_nonpositive_scale_engine_guard_is_current(monkeypatch):
         assert not wrong, f"cuDNN {cudnn.backend_version()} (scale, engine, wrong) {outcomes} at or above the recorded fix {recorded}"
 
 
-# ------------------------------------------------------------------------------------- cc 8.0 / 8.9 dense override guard
-# On cc 8.0 / 8.9 a dense half-precision graph with execute-time shape overrides runs on the backend only, and below the
+# ------------------------------------------------------------------------------------------ cc 8.x dense override guard
+# On cc 8.x a dense half-precision graph with execute-time shape overrides runs on the backend only, and below the
 # 9.30.0.38 release its engine 8 reads the unused Q/K/V rows and writes O past the live extent. sdpa/fwd/backend_guard.py
 # keeps the backend off those graphs below DENSE_OVERRIDE_WRONG_O_FIXED_IN, so the graph is refused instead of answered wrongly.
 
@@ -1715,7 +1715,7 @@ _OVERRIDE = dict(
 
 
 @pytest.mark.cpu_only_test
-@pytest.mark.parametrize("cc", [(8, 0), (8, 9)])
+@pytest.mark.parametrize("cc", [(8, 0), (8, 6), (8, 7), (8, 9)])
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("over", [{}, dict(causal=True, right_bound=0)], ids=["no_mask", "causal"])
 def test_dense_override_guard_arms_below_9_30(monkeypatch, cc, d, over):
@@ -1737,7 +1737,7 @@ def test_dense_override_guard_arms_below_9_30(monkeypatch, cc, d, over):
         dict(has_bias=True),
         dict(has_dropout=True),
         dict(has_sink=True),
-        dict(device_cc=(8, 6)),
+        dict(device_cc=(7, 5)),
         dict(device_cc=(9, 0)),
         dict(device_cc=(10, 0)),
         dict(is_backward=True),
@@ -1761,7 +1761,7 @@ def _requires_dense_override_device():
     import torch
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in _bg.DENSE_OVERRIDE_WRONG_O_DEVICES:
-        pytest.skip("the dense override guard covers cc 8.0 / 8.9 devices")
+        pytest.skip("the dense override guard covers cc 8.x devices")
 
 
 # (d, mask, live b, live s_q, live s_kv) under a B 4, S 512 declaration: below the declaration in batch, length or both.
