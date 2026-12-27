@@ -38,6 +38,9 @@ Layout, and the rules that keep a stale artifact from ever being reused:
   config, dtypes, fusion chain and ``--gpu-arch`` -- plus the exported symbol
   and the compile options. ``entry.json`` embeds the full key and is compared
   on load, so a hash collision or a foreign file is a miss.
+- **Lookup roots** (:func:`add_lookup_root`) are read-only directories in this
+  layout, such as an ahead-of-time bundle shipped in a wheel, consulted after
+  the cache misses. Nothing is copied from them or written to them.
 - Missing, unreadable, mismatched: a miss, never an error. The object is
   written to a temporary name and renamed into place; ``entry.json`` is written
   after it, so a crash never leaves a loadable entry without its key.
@@ -122,7 +125,18 @@ _LOCK = threading.Lock()
 # session before accessing session data" on 4.8.0). Reentrant: a build may compile a nested kernel.
 _DSL_COMPILE_LOCK = threading.RLock()
 _dir_override: Optional[Path] = None
-_stats = {"hits": 0, "misses": 0, "bypassed": 0, "invalid": 0, "export_failed": 0, "pruned": 0, "memo_hits": 0, "seeded": 0, "seed_rejected": 0}
+_stats = {
+    "hits": 0,
+    "misses": 0,
+    "bypassed": 0,
+    "invalid": 0,
+    "export_failed": 0,
+    "pruned": 0,
+    "memo_hits": 0,
+    "seeded": 0,
+    "seed_rejected": 0,
+    "lookup_hits": 0,
+}
 _pruned_this_process = False
 _warned_foreign_environment = False
 _unusable_roots_reported: set = set()  # every lookup re-resolves the root; say each unusable one once
@@ -136,6 +150,7 @@ _unusable_roots_reported: set = set()  # every lookup re-resolves the root; say 
 # would need a reuse pattern to evict by and would reintroduce the full recompile the memo exists to avoid; a caller
 # that mints ever-new keys (a sweep over shapes) pays a compile per key anyway and has clear_memo() as the release valve.
 _MEMO: Dict[tuple, Any] = {}
+_LOOKUP_ROOTS: Tuple[Path, ...] = ()
 # Per-thread stack of lists that record_entries() hands out; compile_cached appends to the innermost.
 _RECORDING = threading.local()
 # Per-thread depth of refuse_compiles() scopes; nonzero makes a cache miss raise instead of compiling.
@@ -177,6 +192,19 @@ def set_cache_dir(path) -> None:
     global _dir_override
     with _LOCK:
         _dir_override = None if path is None else Path(path)
+
+
+def add_lookup_root(path) -> None:
+    """Also look up entries under ``path``, a read-only directory in this module's layout (an ahead-of-time bundle).
+
+    Consulted after the cache misses and before compiling; never written, pruned or copied from. An entry there
+    loads only under the same environment and key rules as one in the cache.
+    """
+    global _LOOKUP_ROOTS
+    root = Path(path)
+    with _LOCK:
+        if root not in _LOOKUP_ROOTS:
+            _LOOKUP_ROOTS = (*_LOOKUP_ROOTS, root)
 
 
 def get_cache_dir() -> Path:
@@ -817,7 +845,7 @@ def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: s
             memo = _MEMO.get(memo_key)
         if memo is not None:
             _count("memo_hits")
-            _record(cache_key, symbol, options, portable)
+            _record(memo)
             return memo
     compiled = _compile_persistent(fn, args, kwargs, cache_key=cache_key, symbol=symbol, options=options, portable=portable)
     if memo_key is not None:
@@ -825,7 +853,7 @@ def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: s
             # Threads that raced on an empty slot each compiled once (one after another); every one of them leaves with the
             # FIRST object stored, so one key means one object for the rest of the process.
             compiled = _MEMO.setdefault(memo_key, compiled)
-    _record(cache_key, symbol, options, portable)
+    _record(compiled)
     return compiled
 
 
@@ -850,6 +878,11 @@ def _compile_persistent(fn: Callable, args: tuple, kwargs: Dict[str, Any], *, ca
     if loaded is not None:
         _count("hits")
         return loaded
+    for lookup in _LOOKUP_ROOTS:
+        loaded = _try_load(_entry_dir(lookup, manifest, f"{cache_key}|{symbol}|{options}"), cache_key, symbol)
+        if loaded is not None:
+            _count("lookup_hits")
+            return loaded
     with _entry_lock(root, entry):
         # Another process may have published this exact artifact while we
         # waited. Warm loads above need no lock, and different keys can compile
@@ -860,7 +893,8 @@ def _compile_persistent(fn: Callable, args: tuple, kwargs: Dict[str, Any], *, ca
             _count("hits")
             return loaded
         _refuse_compile(symbol)
-        _warn_foreign_environment_once(root, manifest)
+        for scanned in (root, *_LOOKUP_ROOTS):
+            _warn_foreign_environment_once(scanned, manifest)
         return _compile_and_export(fn, args, kwargs, root, entry, cache_key, symbol, manifest)
 
 
@@ -1011,14 +1045,13 @@ def record_entries():
         stack.pop()
 
 
-def _record(cache_key: str, symbol: str, options: str, portable: bool = False) -> None:
+def _record(compiled: Any) -> None:
+    """Record the entry ``compiled`` was loaded from: only that one is known to pass the key check."""
     stack = getattr(_RECORDING, "stack", None)
-    if not stack or not enabled() or "--enable-tvm-ffi" not in options:
+    entry = getattr(compiled, "_compiled_cache_entry", None)
+    if not stack or entry is None:
         return
-    manifest = environment_manifest(portable=True) if portable else environment_manifest()
-    if any(v == "unknown" for v in manifest.values()):
-        return
-    entry = _entry_dir(get_cache_dir(), manifest, f"{cache_key}|{symbol}|{options}")
+    entry = Path(entry)
     if (entry / _ENTRY).is_file() and (entry / _OBJECT).is_file() and entry not in stack[-1]:
         stack[-1].append(entry)
 
