@@ -90,6 +90,49 @@ def d512_decline(facts, group: int):
     return None
 
 
+# D192 / V128 rides the D256 envelope at its real widths (TMA zero-fills K / Q past 192, the epilogue stores d_v columns) up to
+# this many packed query rows: two token units of the 32-column tile. Past it the multi-Q body is faster.
+D192_MAX_ROWS = 64
+
+
+def d192_rows(s_q: int, group: int) -> int:
+    """Query rows one (KV head, batch) unit carries: the packed group's, or one head's at group 1."""
+    return int(s_q) * max(1, int(group))
+
+
+def d192_query_tile(s_q: int, group: int) -> int:
+    """The swap-AB Q tile for D192 / V128 rows: 16 up to 16 rows, else 32 (in token units)."""
+    return 16 if d192_rows(s_q, group) <= 16 else 32
+
+
+def d192_decline(facts, group: int):
+    """Why the D256 envelope does not serve this D192 / V128 graph with ``group`` packed heads (1 = unpacked), or None: exact
+    D192 / V128 half Q/K/V/O on cc 10.0 / 10.3, dense queries over paged K/V of at least 16-key pages, unmasked or bottom-right
+    causal, a whole group per unit (unpacked only at MHA) within ``D192_MAX_ROWS`` rows."""
+    from cudnn import data_type
+
+    if (facts.d_qk, facts.d_v) != (192, 128):
+        return "D192 half swap-AB serves exact D192/V128"
+    if tuple(facts.device_cc or ()) not in ((10, 0), (10, 3)):
+        return "D192 half swap-AB is measured on compute capability 10.0 and 10.3"
+    if facts.dtype not in (data_type.HALF, data_type.BFLOAT16) or facts.is_fp8 or facts.is_mxfp8 or not facts.uniform_dtype or facts.batch_invariant:
+        return "D192 half swap-AB serves matching FP16/BF16 Q/K/V/O outside the batch-invariant class"
+    if facts.thd or not facts.has_paged_kv or facts.page_size < 16:
+        return "D192 half swap-AB requires dense queries over paged K/V with pages of at least 16 keys"
+    if not ((facts.causal and facts.bottom_right) or (not facts.causal and facts.right_bound is None)) or facts.window_left is not None:
+        return "D192 half swap-AB serves unmasked or bottom-right causal graphs without a window"
+    if facts.has_sink or facts.right_band_widening or facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp:
+        return "D192 half swap-AB has no sink, band widening, bias, KV-mask or score-output stores"
+    if facts.has_epilogue_gate or facts.attn_scale_prefolded:
+        return "D192 half swap-AB has no epilogue gate and applies the scale in-kernel"
+    full = facts.h_q // facts.h_kv if facts.h_kv > 0 and facts.h_q % facts.h_kv == 0 else 0
+    if not full or group not in (1, full) or (group == 1 and full > 1):
+        return "D192 half swap-AB packs the whole KV-head group (unpacked only when every query head has its own KV head)"
+    if full > 32 or d192_rows(facts.s_q, group) > D192_MAX_ROWS:
+        return f"D192 half swap-AB serves at most {D192_MAX_ROWS} packed query rows of a group of at most 32 heads"
+    return None
+
+
 def d128_live_columns(s_q: int, group: int, device_cc) -> int:
     """The D128 envelope's live Q columns for ``s_q`` tokens of ``group`` packed heads, or 0 where it does not serve them: up
     to eight rows on two four-warp softmax groups; nine to sixteen on one, on ``D128_LIVE16_CCS`` and for a group that divides
@@ -150,6 +193,14 @@ def mismatch(facts, knobs):
         if tile != 16:
             return "D512 half swap-AB requires TILE_M=16"
         reason = d512_decline(facts, group)
+        if reason is not None:
+            return reason
+    if padded_shape(facts) == (192, 128):
+        if knobs is None:
+            # Graph admission: D192 always packs the whole group, on the tile that holds its rows.
+            group = facts.h_q // facts.h_kv
+            tile = d192_query_tile(facts.s_q, group)
+        reason = d192_decline(facts, group)
         if reason is not None:
             return reason
     if group > tile:

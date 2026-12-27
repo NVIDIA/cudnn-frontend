@@ -1163,6 +1163,10 @@ def d256_decode_tile_selected(capabilities: Capabilities, facts: "ga.SdpaGraphFa
         return select_sm100_d256_geometry(facts, pack_g=pack_g).implementation == _D256_SWAP_AB
     if capabilities.implementation in _D512_IMPLEMENTATIONS:
         return False
+    if not capabilities.implementation and capabilities.sm_lo == 100 and facts.device_cc in ((10, 0), (10, 3)) and (facts.d_qk, facts.d_v) == (192, 128):
+        from .heuristics import sm100_d192_swap_ab_geometry
+
+        return sm100_d192_swap_ab_geometry(facts, pack_g > 1) is not None
     if not capabilities.implementation and capabilities.sm_lo == 100 and facts.device_cc in ((10, 0), (10, 3)) and (facts.d_qk, facts.d_v) == (512, 512):
         from .heuristics import sm100_d512_swap_ab_geometry
 
@@ -4366,8 +4370,9 @@ def _sm100_d256_specs():
     swap_ab = replace(
         base,
         implementation=_D256_SWAP_AB,
-        d_shapes=frozenset({(128, 128), (256, 256), (512, 512)}),
-        paged_d_shapes=frozenset({(128, 128), (256, 256), (512, 512)}),
+        # D192 / V128 rides the D256 envelope at its real widths (swap_ab.d192_decline holds its domain).
+        d_shapes=frozenset({(128, 128), (192, 128), (256, 256), (512, 512)}),
+        paged_d_shapes=frozenset({(128, 128), (192, 128), (256, 256), (512, 512)}),
         thd=False,
         thd_padded_stats=False,
         cgas=frozenset({1}),

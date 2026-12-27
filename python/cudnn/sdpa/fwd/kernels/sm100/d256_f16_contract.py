@@ -104,7 +104,8 @@ def mismatch(implementation, facts, knobs):
 
     small_swap = implementation == SWAP_AB and padded_shape(facts) == (128, 128) and in_small_domain(facts) and facts.uniform_dtype
     wide_swap = implementation == SWAP_AB and in_wide_half_domain(facts) and padded_shape(facts) == (512, 512)
-    if not (in_pilot_domain(facts) or small_swap or wide_swap):
+    d192_swap = implementation == SWAP_AB and padded_shape(facts) == (192, 128)  # the swap-AB contract checks the D192 domain
+    if not (in_pilot_domain(facts) or small_swap or wide_swap or d192_swap):
         return "this implementation serves the D256 half envelope on SM100/SM103"
     if facts.has_epilogue_gate or facts.attn_scale_prefolded:
         return "the SM100 D256 half implementations do not carry a gate or pre-folded scale"

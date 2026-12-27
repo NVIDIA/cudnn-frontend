@@ -3251,6 +3251,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             if getattr(getattr(self, "_selected_kernel", None), "implementation", None) == _SM107_SWAP_AB:
                 # The Rubin swap-AB tile is one D256 envelope; a narrower graph (D192/V128) rides it at its real widths.
                 self.flavor = (256, 256)
+        if self._device_cc in ((10, 0), (10, 3)) and not self._fp8 and self.flavor == (192, 128):
+            from .kernels.sm100.d256_f16_swap_ab.contract import NAME as _SM100_SWAP_AB
+
+            if getattr(getattr(self, "_selected_kernel", None), "implementation", None) == _SM100_SWAP_AB:
+                # The swap-AB tile is one D256 envelope; D192/V128 rides it at its real widths.
+                self.flavor = (256, 256)
         if self.flavor == SM100_NATIVE_D576_SHAPE:
             from cudnn import _pybind_module
 

@@ -1516,9 +1516,13 @@ def place(spec, facts, knobs=None) -> str:
         # An explicitly requested alternative has no inherited LEAD claim.
         if knobs is None:
             return TRAIL
-        from .heuristics import select_sm100_d256_geometry
+        from .heuristics import select_sm100_d192_half_geometry, select_sm100_d256_geometry, sm100_d192_swap_ab_geometry
 
-        selected = select_sm100_d256_geometry(facts, knobs.pack_gqa)
+        if sm100_d192_swap_ab_geometry(facts, knobs.pack_gqa) is not None:
+            # D192 / V128 on the swap-AB tile keeps the D192 class's placement (the multi-Q body's verdict).
+            selected = select_sm100_d192_half_geometry(facts, knobs)
+        else:
+            selected = select_sm100_d256_geometry(facts, knobs.pack_gqa)
         if selected.implementation != spec.capabilities.implementation or selected.query_tile != knobs.tile_m:
             return TRAIL
         spec = sm100_legacy_policy_spec()
