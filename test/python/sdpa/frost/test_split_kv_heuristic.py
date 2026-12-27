@@ -2583,8 +2583,8 @@ def test_d128_swap_ab_g16_decode_splits_like_g8_on_the_same_grid():
     both take the same split and the same reduce, eager or replayed."""
     from dataclasses import replace
 
-    for units in (2, 4, 8, 12, 16, 24, 32, 64):
-        for s_kv in (4096, 16384, 65536):
+    for units in (2, 4, 8, 12, 16, 24, 32, 64, 72, 160, 320):
+        for s_kv in (4096, 16384, 65536) if units <= 64 else (16384, 65536):
             for replay in (False, True):
                 g16, g8 = (
                     _first_plan(replace(_bf16_facts((10, 0), B200_SMS, b, 16, hkv, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay))
@@ -2592,6 +2592,61 @@ def test_d128_swap_ab_g16_decode_splits_like_g8_on_the_same_grid():
                 )
                 got = [(p[2].split_kv, bool(p[2].cluster_reduce)) for p in (g16, g8)]
                 assert got[0] == got[1], f"{units} units, {s_kv} keys, replay={replay}: G16 {got[0]} != G8 {got[1]}"
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+def test_d128_swap_ab_decode_just_past_a_wave_of_resident_ctas_splits():
+    """Two D128 swap-AB CTAs stay resident per SM, so an unsplit launch of 320 or 600 units on 148 SMs ends in a short tail
+    wave that streams at a lone CTA's rate: the decode splits it, eager or replayed, with eight or sixteen live columns."""
+    from dataclasses import replace
+
+    for b, hq, hkv in ((40, 32, 8), (75, 32, 8), (320, 16, 1)):
+        for s_kv in (16384, 65536):
+            for replay in (False, True):
+                p = _first_plan(replace(_bf16_facts((10, 0), B200_SMS, b, hq, hkv, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay))
+                assert (p[2].split_kv or 1) > 1, (b, hq, hkv, s_kv, replay, p[2])
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+@pytest.mark.parametrize("sms", [B200_SMS, 152])
+def test_d128_swap_ab_decode_split_does_not_land_just_past_a_resident_wave(sms):
+    """Under 64 units over a long cache, the D128 swap-AB decode does not take a split whose CTAs (two resident per SM) land
+    just past a full wave: that tail streams at a lone CTA's rate."""
+    from dataclasses import replace
+
+    for b, hq, hkv in ((5, 32, 8), (40, 8, 1), (20, 32, 2)):
+        for s_kv in (49152, 65536):
+            for replay in (False, True):
+                p = _first_plan(replace(_bf16_facts((10, 0), sms, b, hq, hkv, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay))
+                ctas = b * hkv * (p[2].split_kv or 1)
+                assert not 2 * sms < ctas <= 2.2 * sms, (b, hq, hkv, s_kv, replay, p[2])
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+@pytest.mark.parametrize("sms", [B200_SMS, 152])
+def test_d128_swap_ab_sm103_decode_ranks_without_the_cc100_measurements(monkeypatch, sms):
+    """The 152-SM rows and the wave term at 64 units or fewer were timed on cc 10.0: a cc 10.3 D128 swap-AB decode at those
+    units ranks the same with the 152-SM rows removed and the wave term off."""
+    from dataclasses import replace
+
+    from cudnn.sdpa.fwd import heuristics
+
+    def leads():
+        out = []
+        for b, hq, hkv in ((1, 16, 1), (9, 16, 2), (5, 32, 8), (40, 8, 1), (20, 32, 2)):
+            for s_kv in (16384, 65536):
+                for replay in (False, True):
+                    p = _first_plan(replace(_bf16_facts((10, 3), sms, b, hq, hkv, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay))
+                    out.append((b, hq, hkv, s_kv, replay, p[1], p[2].split_kv, bool(p[2].cluster_reduce)))
+        return out
+
+    ranked = leads()
+    monkeypatch.setattr(heuristics, "FUSED_D128_SWAP_AB_UNIT_BOUND", {k: v for k, v in heuristics.FUSED_D128_SWAP_AB_UNIT_BOUND.items() if k[0] != 152})
+    monkeypatch.setattr(heuristics, "_D128_SWAP_AB_WAVE_MIN_TILES", 1 << 30)
+    assert ranked == leads()
 
 
 @pytest.mark.host_only(100)
@@ -2608,7 +2663,7 @@ def test_d128_swap_ab_g16_decode_takes_the_priced_model_only_on_a_fitted_part(mo
         for b in (1, 4, 8, 16, 32):
             for s_kv in (4096, 16384, 65536):
                 for replay in (False, True):
-                    f = replace(_bf16_facts((10, 0), 152, b, 16, 1, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay)
+                    f = replace(_bf16_facts((10, 0), 140, b, 16, 1, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay)
                     p = _first_plan(f)
                     out.append((b, s_kv, replay, p[2].split_kv, bool(p[2].cluster_reduce)))
         return out
