@@ -1290,13 +1290,12 @@ def thd_split_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> 
     )
 
 
-def _sm90_three_wg_dense_bounded(facts: "ga.SdpaGraphFacts", split_kv: Optional[int]) -> bool:
-    """Whether the three-warpgroup body's bounded dense plan serves this shape-override graph: half precision, unpaged,
-    unsplit, with a plain causal / no mask and no sink, bias, window or score outputs."""
+def _sm90_three_wg_dense_bounded(facts: "ga.SdpaGraphFacts") -> bool:
+    """Whether the three-warpgroup body's bounded dense plan serves this shape-override graph: half precision, unpaged, with
+    a plain causal / no mask and no sink, bias, window or score outputs. A split runs and combines at the live extents."""
     return (
         not facts.thd
         and not facts.has_paged_kv
-        and (split_kv or 1) == 1
         and not (facts.has_bias or facts.has_score_max or facts.has_score_sum_exp or facts.has_sink or facts.is_fp8 or facts.is_mxfp8)
         and getattr(facts, "kv_dtype", None) not in (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2)
         and facts.kv_block_descale_k_t is None
@@ -1324,7 +1323,7 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
             # Dense overrides use the bounded half-precision body without additive bias or score outputs.
             and (facts.thd or not (facts.has_bias or facts.has_score_max or facts.is_fp8 or facts.is_mxfp8))
         )
-        and not (capabilities.implementation == _sm90_three_wg_owner.NAME and _sm90_three_wg_dense_bounded(facts, split_kv))
+        and not (capabilities.implementation == _sm90_three_wg_owner.NAME and _sm90_three_wg_dense_bounded(facts))
     ):
         return "SM90 prepared launch retains fixed graph geometry; shape/stride overrides are unsupported"
     if capabilities.sm_lo == 90 and facts.shape_overrides and not facts.thd and max(facts.b, facts.h_q) > _GRID_YZ_MAX:

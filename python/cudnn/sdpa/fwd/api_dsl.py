@@ -7064,7 +7064,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self._not_implemented_error_if(
                 self.thd
                 or self.paged
-                or self.split_kv > 1
+                or (self.split_kv > 1 and not three_wg)
                 or self.bias_desc is not None
                 or self.batch_invariant
                 or (self.pack_gqa and not three_wg)
@@ -7072,7 +7072,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 or self._mixed_fp8_kv
                 or self._nvfp4_kv
                 or (self.flavor not in _SM90_MULTI_Q_GEOMETRY and not three_wg),
-                "SM90 dense shape overrides run the half-precision multi-Q body unpacked or the three-warpgroup body, unsplit, unpaged and unbiased",
+                "SM90 dense shape overrides run the half-precision multi-Q body unpacked and unsplit or the three-warpgroup body, unpaged and unbiased",
             )
             self._not_implemented_error_if(self.sched_policy not in (None, SCHED_NATURAL), "SM90 dense shape overrides launch the live tiles in NATURAL order")
             self._not_implemented_error_if(max(b, h_q) > 65535, "SM90 dense shape overrides launch heads and the live batch on grid y/z, each at most 65535")

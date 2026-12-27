@@ -1126,6 +1126,9 @@ class DenseLaunchSpec:
         "window_right",
         "shape_fixed",
         "lpt_grid_fixed",
+        # A split whose kernel and combine follow the live S_q (PREPARED_SPLIT_LIVE_S_Q): the native binder binds partials
+        # compact at the live (B, S_q) and runs the combine at that shape. The python frame runs only the declared S_q.
+        "split_live_s_q",
         "dense_flex",
         "device_index",
         # A persistent SM90 D128 causal record's work-item claim counter (TemplateParams.causal_claim): word 0 of the
@@ -1280,6 +1283,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     s.lpt_grid_fixed = int(getattr(params, "lpt_head_group", 1)) > 1 or int(getattr(params, "lpt_q_tiles", 0)) > 0
     if getattr(km, "PREPARED_FIXED_SHAPE", False):
         s.shape_fixed = s.lpt_grid_fixed = True
+    s.split_live_s_q = bool(getattr(km, "PREPARED_SPLIT_LIVE_S_Q", False)) and s.split > 1
     if s.quant is not None and (s.quant.sf_sizes or s.quant.block_output is not None):
         s.shape_fixed = s.lpt_grid_fixed = True  # dense SF batch/head pitches are plan-fixed
         if s.paged:

@@ -1864,7 +1864,7 @@ def test_sm90_bounded_dense_d128_leads_on_the_multi_q_owner(b, engine, causal):
 @pytest.mark.parametrize("b, s_q, s_kv", [(32, 2, 8192), (8, 8, 8192), (1, 32, 16384)])
 def test_sm90_bounded_dense_short_q_declaration_proposes_three_wg_packgqa_first(b, s_q, s_kv):
     """A dense D128 GQA graph with shape overrides declared at a decode or short-Q extent takes the declaration's fixed-shape
-    candidate order: the three-warpgroup owner's unsplit PackGQA plan in NATURAL order first, the multi-Q owner still a candidate."""
+    candidate order: the three-warpgroup owner's PackGQA plan (split or not) in NATURAL order first, the multi-Q owner still a candidate."""
     three_wg, multi_q = "sdpa_fwd_sm90_f16_three_wg", "sdpa_fwd_sm90_d128_multi_q"
 
     class _Bshd:
@@ -1885,7 +1885,7 @@ def test_sm90_bounded_dense_short_q_declaration_proposes_three_wg_packgqa_first(
     plans = heuristics.propose("A", _facts(shape_overrides=True, **graph), _OFFERED)
     frost = [p for p in plans if not is_backend_block(p)]
     assert frost and frost[0].engine_id == _OFFERED[three_wg], plans
-    assert frost[0].knobs.pack_gqa and (frost[0].knobs.split_kv or 1) == 1 and frost[0].knobs.sched_policy == 0, frost[0]
+    assert frost[0].knobs.pack_gqa and frost[0].knobs.sched_policy == 0, frost[0]
     assert _OFFERED[multi_q] in [p.engine_id for p in frost], plans
 
 

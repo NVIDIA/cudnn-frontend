@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Hopper dense graphs with execute-time shape overrides, live extents below the declaration: the multi-Q owner (D128, D192,
-D256) and the three-warpgroup owner (D128, D256, D512; PackGQA on and off)."""
+D256) and the three-warpgroup owner (D128, D256, D512; PackGQA on and off; split-KV)."""
 
 import itertools
 
@@ -18,8 +18,9 @@ pytestmark = [requires_dsl, pytest.mark.skipif(_SM != 90, reason="requires Hoppe
 _SENTINEL = -7.0
 _GUARD = 1 << 16
 _MULTI_Q, _THREE_WG = "sdpa_fwd_sm90_d128_multi_q", "sdpa_fwd_sm90_f16_three_wg"
-# Owner engines, each pinned: the multi-Q owner on its default knobs, the three-warpgroup owner with this PackGQA value.
-_ENGINES = {"multi_q": None, "three_wg": 0, "three_wg_pack": 1}
+# Owner engines, each pinned: the multi-Q owner on its default knobs, the three-warpgroup owner with these (PackGQA,
+# split-KV) knobs. A split writes and combines its partials at the live extents.
+_ENGINES = {"multi_q": None, "three_wg": (0, 1), "three_wg_pack": (1, 1), "three_wg_split": (1, 4)}
 # One L0 case per dtype x (engine, flavor, mask, storage, lengths) path; the full product is L1.
 _L0 = {
     ("multi_q", 128, "tl", "run_sized", False),
@@ -28,6 +29,7 @@ _L0 = {
     ("multi_q", 256, "tl", "run_sized", True),
     ("three_wg_pack", 128, "br", "run_sized", False),
     ("three_wg", 256, "tl", "declared", True),
+    ("three_wg_split", 128, "br", "run_sized", True),
 }
 _CASES = [
     pytest.param(
@@ -78,11 +80,11 @@ def _graph(B, hq, hk, S, d, io, mask, padded, engine="multi_q"):
     from cudnn.engines.manifest import family_for
 
     g = _declare(B, hq, hk, S, d, io, mask, padded)
-    pack = _ENGINES[engine]
-    owner = family_for(g).offered_ids()[_MULTI_Q if pack is None else _THREE_WG]
-    g.create_execution_plan(owner, {} if pack is None else {cudnn.knob_type.PACK_GQA: pack})
+    knobs = _ENGINES[engine]
+    owner = family_for(g).offered_ids()[_MULTI_Q if knobs is None else _THREE_WG]
+    g.create_execution_plan(owner, {} if knobs is None else {cudnn.knob_type.PACK_GQA: knobs[0], cudnn.knob_type.SPLIT_KV: knobs[1]})
     g.check_support()
-    assert (_MULTI_Q if pack is None else _THREE_WG) in g.get_plan_name_at_index(0), g.get_plan_name_at_index(0)
+    assert (_MULTI_Q if knobs is None else _THREE_WG) in g.get_plan_name_at_index(0), g.get_plan_name_at_index(0)
     g.build_plan_at_index(0)
     return g
 
@@ -198,7 +200,7 @@ def test_bounded_adapter_declared_batch_fits_the_grid(B):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("engine", ["multi_q", "three_wg_pack"])
+@pytest.mark.parametrize("engine", ["multi_q", "three_wg_pack", "three_wg_split"])
 @pytest.mark.parametrize("padded", [False, True], ids=["dense", "lengths"])
 @torch_fork_set_rng(seed=2311)
 def test_dense_override_declarations_share_one_compile(monkeypatch, tmp_path, padded, engine):

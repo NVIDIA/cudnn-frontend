@@ -132,6 +132,8 @@ PREPARED_FIXED_BATCH = not PARAMS.dense_bounded
 PREPARED_WORKSPACE_ALIGNMENT = 128
 PREPARED_DENSE_FLEX = True
 PREPARED_FIXED_SHAPE = not PARAMS.dense_bounded
+# A bounded split writes its partials, and the combine reads them, at the live (B, S_q).
+PREPARED_SPLIT_LIVE_S_Q = PARAMS.dense_bounded and PARAMS.split_kv > 1
 PREPARED_KV_TAIL_NATIVE = True
 
 STORAGE_DTYPE = {DTYPE_FP16: cutlass.Float16, DTYPE_BF16: cutlass.BFloat16}[PARAMS.dtype_qkv]
@@ -361,8 +363,8 @@ class SM90FusedMultiHeadAttentionForward:
         self.runtime_s = not thd_varlen and page_size == 0
         # Dense shape overrides: ``shape`` is the declared envelope; the grid's batch and every length follow the live
         # views, so no declared length fact (whole Q tiles, square, KV-tile aligned) may fold.
-        if dense_bounded and not (self.runtime_s and split_kv == 1 and sched_policy == SCHED_NATURAL and not batch_invariant):
-            raise ValueError("prefill_d512_f16_sm90: dense shape overrides run the dense unpaged body unsplit in NATURAL order")
+        if dense_bounded and not (self.runtime_s and sched_policy == SCHED_NATURAL and not batch_invariant):
+            raise ValueError("prefill_d512_f16_sm90: dense shape overrides run the dense unpaged body in NATURAL order")
         self.dense_bounded = dense_bounded
         self.kv_tma_rows = min(page_size, self.KV_TILE) if page_size else self.KV_TILE
         # Pages below the 8-row swizzle atom on 128-column tiles: the producer warpgroup gathers K/V rows with 16 B cp.async
@@ -1805,7 +1807,11 @@ class SM90FusedMultiHeadAttentionForward:
                 skip = cute.math.min(split * span, iterations)
                 kv_right = kv_right - skip
                 iterations = cute.math.min(span, iterations - skip)
-            output_batch = split if cutlass.const_expr(self.thd_varlen) else batch + split * self.b
+            batches = self.b
+            if cutlass.const_expr(self.dense_bounded):
+                # The live batch the flat grid launched: partial planes are split-major over it.
+                batches = cute.arch.grid_dim()[0] // (((q_extent + self.tokens_per_tile - 1) // self.tokens_per_tile) * self.heads)
+            output_batch = split if cutlass.const_expr(self.thd_varlen) else batch + split * batches
         kv_head = head * self.heads_per_tile // self.qh_per_kh
         # Paged: tokens before this request's first visible page load as TMA-OOB zeros (see swa_first_page).
         kv_first = cutlass.Int32(0)
@@ -2707,9 +2713,10 @@ class SM90FusedMultiHeadAttentionForward:
                 *extents,
                 lpt_l2_launch(cutlass.Int32(self.heads), cutlass.Int32(self.b), q_tiles, self.heads // self.h_kv, extents[1], row_bytes, SCHED_L2_BUDGET_BYTES),
             )
-        grid = (q_tiles, self.heads, cutlass.Int32(q.shape[0]) if cutlass.const_expr(self.dense_bounded) else self.b)
+        batches = cutlass.Int32(q.shape[0]) if cutlass.const_expr(self.dense_bounded) else self.b
+        grid = (q_tiles, self.heads, batches)
         if cutlass.const_expr(self.sched_policy != SCHED_NATURAL or self.split_kv > 1):
-            grid = (q_tiles * self.heads * self.b, 1, self.split_kv)
+            grid = (q_tiles * self.heads * batches, 1, self.split_kv)
         if cutlass.const_expr(self.thd_varlen):
             meta_words = thd_meta_words(self.b, self.thd_origins is not None)
             if cutlass.const_expr(tuple(seq_kv_lens.shape) != (meta_words,)):

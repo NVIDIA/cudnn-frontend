@@ -212,8 +212,12 @@ class SdpaDenseBinder {
         ragged_q_lens_ = py::hasattr(spec, "ragged_q_lens") ? integer("ragged_q_lens") : 0;
         if (ragged_q_lens_ < 0 || ragged_q_lens_ > 2 || (ragged_q_lens_ && !ragged_))
             invalid("ragged Q lengths require a ragged decode plan");
-        split_         = integer("split");
-        fused_split_   = py::hasattr(spec, "fused_split") && flag("fused_split");
+        split_       = integer("split");
+        fused_split_ = py::hasattr(spec, "fused_split") && flag("fused_split");
+        // A split whose kernel and combine follow the live S_q: partials are bound compact at the live (B, S_q).
+        split_live_s_q_ = py::hasattr(spec, "split_live_s_q") && flag("split_live_s_q");
+        if (split_live_s_q_ && (split_ < 2 || fused_split_ || ragged_ || bi_split_ || quantized_ || stats_planes_ != 1))
+            invalid("a live-S_q split binds plain dense split partials only");
         b_             = integer("b");
         qh_            = integer("qh");
         kh_            = integer("kh");
@@ -510,8 +514,10 @@ class SdpaDenseBinder {
             o  = geometry(facts[O], O);
             b  = q.extent0;
             sq = q.extent1;
-            if (split_ > 1 && (b > b_ || sq != sq_))
-                invalid("a split launch runs the declared query extent and at most the declared batch");
+            if (split_ > 1 && (b > b_ || (split_live_s_q_ ? sq > sq_ : sq != sq_)))
+                invalid(split_live_s_q_
+                            ? "a split launch runs at most the declared query extent and batch"
+                            : "a split launch runs the declared query extent and at most the declared batch");
             // Quantized scalars and a combine gate are bound at the declared shape.
             if (split_ > 1 && b != b_ && (quantized_ || combine_gate_))
                 invalid("a split launch of a quantized or gate-in-combine plan runs exactly the declared batch");
@@ -661,7 +667,7 @@ class SdpaDenseBinder {
             cf.append(partial_lse);
             cf.append(facts[O].pointer);
             cf.append(frame[index_[LSEPtr]]);
-            cf.append(py::make_tuple(b, qh_, sq_, d_v_));
+            cf.append(py::make_tuple(b, qh_, split_live_s_q_ ? sq : sq_, d_v_));
             cf.append(split_);
             cf.append(py::make_tuple(os[0], os[1], os[2], 1));
             cf.append(frame[index_[LSEStrides]]);
@@ -688,9 +694,15 @@ class SdpaDenseBinder {
             }
             put(frame, OPtr, py::int_(workspace));
             if (fp32_partial_) put(frame, PartialOPtr, py::int_(workspace));
-            put(frame, OStrides, partial_o_strides_);
+            if (split_live_s_q_) {
+                // The shape-generic combine reads partials compact at the shape it runs.
+                put(frame, OStrides, py::make_tuple(multiply(multiply(sq, qh_), d_v_), multiply(qh_, d_v_), d_v_));
+                put(frame, LSEStrides, py::make_tuple(multiply(qh_, sq), sq, 1));
+            } else {
+                put(frame, OStrides, partial_o_strides_);
+                put(frame, LSEStrides, partial_lse_strides_);
+            }
             put(frame, LSEPtr, py::int_(partial_lse));
-            put(frame, LSEStrides, partial_lse_strides_);
         }
         const auto identity = quantized_ ? bind_quantized_scalars(facts, frame, combine_frame, workspace, stream) : 0;
         return {py::tuple(frame), combine_frame, identity};
@@ -1145,7 +1157,8 @@ class SdpaDenseBinder {
     int64_t kv_pack_      = 1;
     bool side_scales_     = false;
     std::array<size_t, 4> sf_index_{SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
-    bool fused_split_ = false;
+    bool fused_split_    = false;
+    bool split_live_s_q_ = false;
 };
 }  // namespace
 void
