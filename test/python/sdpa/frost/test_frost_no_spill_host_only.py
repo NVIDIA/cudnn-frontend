@@ -61,7 +61,7 @@ elif body == "sm90_bwd":
     from cudnn.sdpa.bwd.kernels.sm90 import prepared_host
 
     prepared_host.compile_host(bwd_geometry(), relay_workspace_layout(B, HQ, S, d)[0], CDT, 0 if causal else None, ratio=HQ // HKV)
-elif body in ("sm100_fwd", "sm100_fwd_decode"):
+elif body in ("sm100_fwd", "sm100_fwd_decode", "sm100_fwd_bias", "sm100_fwd_bias_f32"):
     import inspect
 
     from cudnn.sdpa.fwd.api_dsl import _exp2_fma_split_for, _load_kernel_template, _load_sm100_kernel_module, supported_cgas_for
@@ -73,14 +73,16 @@ elif body in ("sm100_fwd", "sm100_fwd_decode"):
         params = TemplateParams(dtype_qkv=DT, dtype_o=DT, cta_mma=1, **mask)
     else:
         cta = max(supported_cgas_for((d, dv), fp8=False, device_cc=cc))
-        params = TemplateParams(dtype_qkv=DT, dtype_o=DT, cta_mma=cta, qh_per_kh=HQ // HKV, exp2_fma_split=_exp2_fma_split_for(cc, kind="f16", flavor=(d, dv)), **mask)
+        bias = {"bias_mode": 4, "bias_f32": int(body == "sm100_fwd_bias_f32")} if body.startswith("sm100_fwd_bias") else {}
+        params = TemplateParams(dtype_qkv=DT, dtype_o=DT, cta_mma=cta, qh_per_kh=HQ // HKV, exp2_fma_split=_exp2_fma_split_for(cc, kind="f16", flavor=(d, dv)), **mask, **bias)
     if (d, dv) == (192, 128):
         from cudnn.sdpa.fwd.kernels.sm100.d192_f16_multi_q.contract import KERNEL_FILE, NAME, Geometry
 
         mod = _load_kernel_template(KERNEL_FILE, Geometry(cga=params.cta_mma).configure_params(params), NAME)
     else:
         mod = _load_sm100_kernel_module((d, dv), params, fp8=False, pertensor=False, rubin=False)
-    mod.compile(**{k: v for k, v in {"d_qk": d, "d_v": dv}.items() if k in inspect.signature(mod.compile).parameters})
+    kw = {"d_qk": d, "d_v": dv, "has_bias": body.startswith("sm100_fwd_bias")}
+    mod.compile(**{k: v for k, v in kw.items() if k in inspect.signature(mod.compile).parameters})
 elif body == "sm100_bwd":
     from cudnn.sdpa.bwd.d128_contract import workspace_layout
     from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.prepared_host import compile_host_accum
@@ -146,6 +148,9 @@ _CASES = [
     ("sm_100a", "sm100_fwd", 256, 256, 8),
     ("sm_100a", "sm100_fwd", 512, 512, 8),
     ("sm_100a", "sm100_fwd_decode", 128, 128, 8),
+    ("sm_100a", "sm100_fwd_bias_f32", 128, 128, 8),
+    ("sm_100a", "sm100_fwd_bias_f32", 192, 128, 8),
+    ("sm_100a", "sm100_fwd_bias_f32", 256, 256, 8),
     ("sm_100a", "sm100_bwd", 128, 128, 1),
     ("sm_103a", "sm100_fwd", 128, 128, 8),
     ("sm_103a", "sm100_bwd", 128, 128, 1),
@@ -170,6 +175,8 @@ _ALLOWED = {
     ("sm_103a", "sm100_fwd", 128, 128): (112, "pre-existing: 64-bit values of one role's item loop go to the stack on every supported DSL"),
     ("sm_100a", "sm100_fwd", 256, 256): (24, "pre-existing frame on every supported DSL"),
     ("sm_100a", "sm100_fwd_decode", 128, 128): (8, "pre-existing frame on every supported DSL"),
+    ("sm_100a", "sm100_fwd_bias_f32", 128, 128): (112, "the plain body's pre-existing frame; the FP32 bias read adds none"),
+    ("sm_100a", "sm100_fwd_bias_f32", 256, 256): (24, "the plain body's pre-existing frame; the FP32 bias read adds none"),
 }
 
 # Called subroutines with frames of their own that never run on the steady-state path: the IEEE-division slow path (only

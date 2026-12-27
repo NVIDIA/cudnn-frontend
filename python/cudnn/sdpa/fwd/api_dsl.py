@@ -3859,7 +3859,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                         _n_chunks > 65535,
                         f"the pair item's chunk index rides the 16-bit batch field of the scheduler payload: ceil(B / n_chunk) = {_n_chunks} > 65535",
                     )
-                self._check_dtype(self.bias_desc, self.q_desc.dtype, name="bias")
+                # The bias read from global memory also loads an FP32 bias; the SMEM-staged forms hold the io dtype only.
+                self._check_dtype(self.bias_desc, [self.q_desc.dtype, torch.float32] if _gmem else self.q_desc.dtype, name="bias")
                 _bd, _bs = tuple(int(x) for x in self.bias_desc.shape), tuple(int(x) for x in self.bias_desc.stride)
                 self._value_error_if(
                     len(_bd) != 4 or _bd[3] != int(s_kv) or _bd[2] not in (1, int(s_qo)) or _bd[0] not in (1, int(b)) or _bd[1] not in (1, int(h_qo)),
@@ -3867,8 +3868,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 )
                 self._value_error_if(_bs[3] != 1, f"bias must have its key dim contiguous (stride 1); got strides {_bs}")
                 self._value_error_if(
-                    any(n > 1 and (s * 2) % 16 for n, s in zip(_bd[:3], _bs[:3])),
-                    f"every live bias stride must be a 16-byte multiple for TMA (S_kv % 8 == 0 for a compact bias); got strides {_bs}",
+                    any(n > 1 and (s * self.bias_desc.dtype.itemsize) % 16 for n, s in zip(_bd[:3], _bs[:3])),
+                    f"every live bias stride must be a 16-byte multiple (S_kv % 8 == 0 for a compact bias); got strides {_bs}",
                 )
             if self.kv_mask_desc is not None:
                 # A byte mask (the bit word) or the ADDITIVE vector in the io dtype / fp32 (never the other half dtype).
@@ -4919,6 +4920,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             ),
             # The bias arms (resident block / streamed ring): a compile-time axis of the d128 file (check_support admitted the operands and the form).
             bias_mode=self._resident_arm_bias_mode(),
+            bias_f32=int(self._resident_arm_bias_mode() == _BIAS_MODE_GMEM and self.bias_desc.dtype == torch.float32),
             kv_mask_form=self._kv_mask_form(),
             # The KV tile width (the TILE_N knob): 128 on every record so far, 64 on the Rubin small tiles (check_support validated it).
             tile_n=self._effective_tile_n(),
