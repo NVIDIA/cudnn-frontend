@@ -4246,6 +4246,7 @@ def _sm100_small_half_specs():
         d_shapes=frozenset({(128, 128), (64, 64)}),
         d_pad_multiple=0,
         zero_scale=False,
+        device_scale=False,
         split_kv_supported=False,
         split_d_shapes=frozenset(),
         dense_only_d_shapes=frozenset(),

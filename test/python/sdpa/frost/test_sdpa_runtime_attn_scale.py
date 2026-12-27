@@ -477,6 +477,7 @@ def test_device_resident_scale_rows():
     assert ga.runtime_scale_decline(facts) is not None and ga.runtime_scale_decline(facts, device_ok=True) is None
     rows = {spec.name: spec for spec in ENGINE_SPECS}
     assert rows["sdpa_fwd_sm100_d128_multi_q"].capabilities.device_scale
+    assert not rows["sdpa_fwd_sm100_bi_multi_q"].capabilities.device_scale
     lookahead = rows["sdpa_fwd_sm100_d256_lookahead"].capabilities
     assert not lookahead.device_scale
     wide, _, _, _ = _Thd(256, False).graph(None, None, device=True)
