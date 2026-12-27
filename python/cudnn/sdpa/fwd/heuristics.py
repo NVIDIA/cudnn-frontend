@@ -4046,8 +4046,8 @@ def _split_points(
         and sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) in (8, 16)
         and (
             sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) == 8
-            or (facts.b * (facts.h_q // swap_pack_g) <= _D128_SWAP_AB_FUSED_PRICED_UNITS and any(sm == sm_count for sm, _ in FUSED_D128_SWAP_AB_UNIT_BOUND))
-            or _d128_swap_ab_wave_priced(_ceil_div(facts.s_kv, 128), sm_count)
+            or (facts.b * (facts.h_q // swap_pack_g) <= _D128_SWAP_AB_FUSED_PRICED_UNITS and _d128_swap_ab_fitted(sm_count, facts.device_cc))
+            or _d128_swap_ab_wave_priced(facts.b * (facts.h_q // swap_pack_g), _ceil_div(facts.s_kv, 128), sm_count, facts.device_cc)
         )
         # the measured domain: eight live columns, or sixteen up to the priced units or under the wave term on a part with fitted
         # reduce rows; every unit
@@ -5609,9 +5609,26 @@ _D128_SWAP_AB_CTAS_PER_SM = 2
 _D128_SWAP_AB_WAVE_MIN_TILES = 64
 
 
-def _d128_swap_ab_wave_priced(kv_tiles: int, sm_count: int) -> bool:
+# SM counts whose D128 swap-AB rows were timed on one compute capability only: a part of that SM count on another keeps the two
+# launches and the two-launch split.
+_D128_SWAP_AB_ROWS_CC: Dict[int, Tuple[int, int]] = {152: (10, 0)}
+# The compute capability on which the wave term also prices launches of at most _D128_SWAP_AB_FUSED_PRICED_UNITS units.
+_D128_SWAP_AB_SHORT_WAVE_CC = (10, 0)
+
+
+def _d128_swap_ab_fitted(sm_count: int, device_cc) -> bool:
+    """Whether the D128 swap-AB rows hold on this part: its SM count has rows, timed on its compute capability."""
+    cc = _D128_SWAP_AB_ROWS_CC.get(sm_count)
+    return any(sm == sm_count for sm, _ in FUSED_D128_SWAP_AB_UNIT_BOUND) and (cc is None or tuple(device_cc or ()) == cc)
+
+
+def _d128_swap_ab_wave_priced(units: int, kv_tiles: int, sm_count: int, device_cc) -> bool:
     """Whether the D128 swap-AB split rule prices this launch with the wave term (:func:`_d128_swap_ab_fused_split`)."""
-    return kv_tiles >= _D128_SWAP_AB_WAVE_MIN_TILES and any(sm == sm_count for sm, _ in FUSED_D128_SWAP_AB_UNIT_BOUND)
+    return (
+        kv_tiles >= _D128_SWAP_AB_WAVE_MIN_TILES
+        and _d128_swap_ab_fitted(sm_count, device_cc)
+        and (units > _D128_SWAP_AB_FUSED_PRICED_UNITS or tuple(device_cc or ()) == _D128_SWAP_AB_SHORT_WAVE_CC)
+    )
 
 
 def _d128_swap_ab_fused_split(facts, tile_m: int, geometry: dict, split: int, launch_cost: float) -> int:
@@ -5639,7 +5656,7 @@ def _d128_swap_ab_fused_split(facts, tile_m: int, geometry: dict, split: int, la
         + _D128_SWAP_AB_FUSED_REDUCE_COST
         + s * (_D128_SWAP_AB_FUSED_PER_SPLIT - _DECODE_TILE_COMBINE_PER_SPLIT)
     )
-    if _d128_swap_ab_wave_priced(geometry["kv_tiles"], geometry["sm_count"]):
+    if _d128_swap_ab_wave_priced(geometry["units"], geometry["kv_tiles"], geometry["sm_count"], facts.device_cc):
         # Every split at its wave cost, in the form the plan runs it: the reduce where the form admits the split.
         kw["ctas_per_sm"] = _D128_SWAP_AB_CTAS_PER_SM
         best, best_cost = 1, _decode_tile_cost(1, **kw)
@@ -5648,7 +5665,7 @@ def _d128_swap_ab_fused_split(facts, tile_m: int, geometry: dict, split: int, la
             if cost < best_cost:
                 best, best_cost = s, cost
         return best
-    if geometry["units"] > _D128_SWAP_AB_FUSED_PRICED_UNITS:
+    if geometry["units"] > _D128_SWAP_AB_FUSED_PRICED_UNITS or not _d128_swap_ab_fitted(geometry["sm_count"], facts.device_cc):
         return split
     best, best_cost = split, _decode_tile_cost(split, **kw)
     for s in sorted(s for (sm, s) in FUSED_D128_SWAP_AB_UNIT_BOUND if sm == geometry["sm_count"]):
@@ -5736,7 +5753,7 @@ def _swap_ab_fused_admitted(facts, tile_m: int, split: int) -> bool:
         return False
     units = int(facts.b) * (int(facts.h_q) // pack_g) * decode_d256_q_units(facts.s_q, pack_g, tile_m)
     if tuple(padded_shape(facts)) == (128, 128):
-        bound = FUSED_D128_SWAP_AB_UNIT_BOUND.get((sm_count, split), 0)
+        bound = FUSED_D128_SWAP_AB_UNIT_BOUND.get((sm_count, split), 0) if _d128_swap_ab_fitted(sm_count, facts.device_cc) else 0
         if not _d128_full_cache_decode(facts):
             bound = FUSED_D128_SWAP_AB_UNMEASURED_UNIT_BOUND.get((sm_count, split), bound)
         resident = FUSED_D128_SWAP_AB_RESIDENT_CLUSTERS.get((sm_count, split))

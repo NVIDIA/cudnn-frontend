@@ -2584,6 +2584,31 @@ def test_d128_swap_ab_decode_split_does_not_land_just_past_a_resident_wave(sms):
 
 @pytest.mark.host_only(100)
 @pytest.mark.L0
+@pytest.mark.parametrize("sms", [B200_SMS, 152])
+def test_d128_swap_ab_sm103_decode_ranks_without_the_cc100_measurements(monkeypatch, sms):
+    """The 152-SM rows and the wave term at 64 units or fewer were timed on cc 10.0: a cc 10.3 D128 swap-AB decode at those
+    units ranks the same with the 152-SM rows removed and the wave term off."""
+    from dataclasses import replace
+
+    from cudnn.sdpa.fwd import heuristics
+
+    def leads():
+        out = []
+        for b, hq, hkv in ((1, 16, 1), (9, 16, 2), (5, 32, 8), (40, 8, 1), (20, 32, 2)):
+            for s_kv in (16384, 65536):
+                for replay in (False, True):
+                    p = _first_plan(replace(_bf16_facts((10, 3), sms, b, hq, hkv, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay))
+                    out.append((b, hq, hkv, s_kv, replay, p[1], p[2].split_kv, bool(p[2].cluster_reduce)))
+        return out
+
+    ranked = leads()
+    monkeypatch.setattr(heuristics, "FUSED_D128_SWAP_AB_UNIT_BOUND", {k: v for k, v in heuristics.FUSED_D128_SWAP_AB_UNIT_BOUND.items() if k[0] != 152})
+    monkeypatch.setattr(heuristics, "_D128_SWAP_AB_WAVE_MIN_TILES", 1 << 30)
+    assert ranked == leads()
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
 def test_d128_swap_ab_g16_decode_takes_the_priced_model_only_on_a_fitted_part(monkeypatch):
     """The sixteen-live-column decode takes the D128 swap-AB split model only on a part whose reduce rows were fitted: on a
     cc 10.0 part of another SM count its plans are those of the tree with that model switched off."""
