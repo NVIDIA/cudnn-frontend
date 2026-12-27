@@ -86,10 +86,32 @@ compatible_api(DLPackExchangeAPI *api) {
 // protocol at a version we speak. A missing attribute is the common case for
 // older frameworks, not an error, so the python exception it raises is
 // swallowed and the caller falls back to reading the buffer from python.
+// The probes are borrowed from the cache, which never evicts, or owned by the entry for a type the full cache
+// could not take.
 struct ExchangeEntry {
     DLPackExchangeAPI *api = nullptr;
-    PyObject *is_neg       = nullptr;  // borrowed from the cache, which never evicts
+    PyObject *is_neg       = nullptr;
     PyObject *is_conj      = nullptr;
+    bool owned             = false;
+
+    ExchangeEntry() = default;
+    ExchangeEntry(DLPackExchangeAPI *a, PyObject *neg, PyObject *conj, bool own = false)
+        : api(a), is_neg(neg), is_conj(conj), owned(own) {}
+    ExchangeEntry(const ExchangeEntry &) = delete;
+    ExchangeEntry &
+    operator=(const ExchangeEntry &) = delete;
+    ExchangeEntry(ExchangeEntry &&other) noexcept
+        : api(other.api), is_neg(other.is_neg), is_conj(other.is_conj), owned(other.owned) {
+        other.owned = false;
+    }
+    ExchangeEntry &
+    operator=(ExchangeEntry &&) = delete;
+    ~ExchangeEntry() {
+        if (owned) {
+            Py_XDECREF(is_neg);
+            Py_XDECREF(is_conj);
+        }
+    }
 };
 
 // A callable attribute of the type, as a new reference, or null.
@@ -113,7 +135,7 @@ exchange_entry_for(PyObject *obj) {
     TypeCache &cache    = type_cache();
     const int published = cache.count.load(std::memory_order_acquire);
     for (int i = 0; i < published; i++) {
-        if (cache.types[i] == type) return ExchangeEntry{cache.apis[i], cache.is_neg[i], cache.is_conj[i]};
+        if (cache.types[i] == type) return ExchangeEntry(cache.apis[i], cache.is_neg[i], cache.is_conj[i]);
     }
     // Attribute lookup and capsule destruction can run Python and re-enter
     // this function. Never hold the cache mutex across either operation.
@@ -147,7 +169,7 @@ exchange_entry_for(PyObject *obj) {
             if (cache.types[i] == type) {
                 Py_XDECREF(is_neg);
                 Py_XDECREF(is_conj);
-                return ExchangeEntry{cache.apis[i], cache.is_neg[i], cache.is_conj[i]};
+                return ExchangeEntry(cache.apis[i], cache.is_neg[i], cache.is_conj[i]);
             }
         }
         if (count < kTypeCacheSlots) {
@@ -157,13 +179,11 @@ exchange_entry_for(PyObject *obj) {
             cache.is_neg[count]  = is_neg;
             cache.is_conj[count] = is_conj;
             cache.count.store(count + 1, std::memory_order_release);
-            return ExchangeEntry{api, is_neg, is_conj};
+            return ExchangeEntry(api, is_neg, is_conj);
         }
     }
-    // An uncached type keeps no probes: it is read as the vtable exports it.
-    Py_XDECREF(is_neg);
-    Py_XDECREF(is_conj);
-    return ExchangeEntry{api};
+    // The cache is full: this read owns the probes.
+    return ExchangeEntry{api, is_neg, is_conj, true};
 }
 
 DLPackExchangeAPI *

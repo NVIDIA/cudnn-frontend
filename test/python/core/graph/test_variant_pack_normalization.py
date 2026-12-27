@@ -722,3 +722,35 @@ def test_a_lazy_conjugate_view_is_refused_by_the_native_reader():
         pack.read_from({7: z.conj()}, [7])
     pack = native_mod.VariantPackNative(1)
     assert pack.read_from({7: z.conj().resolve_conj()}, [7]) == []
+
+
+_PAST_THE_TYPE_CACHE = """
+import torch
+from cudnn import _pybind_module as native_mod
+
+# More producer types than the reader's per-type cache holds: the last ones are read without a cache slot.
+kinds = [type(f"Throwaway{i}", (torch.Tensor,), {}) for i in range(12)]
+for kind in kinds:
+    base = torch.ones(2).as_subclass(kind)
+    view = base._neg_view()
+    assert type(view) is kind and view.is_neg(), (type(view), view.is_neg())
+    try:
+        native_mod.VariantPackNative(1).read_from({3: view}, [3])
+    except ValueError as e:
+        assert "uid 3" in str(e) and "negative bit" in str(e), e
+    else:
+        raise AssertionError(f"{kind.__name__}: a negated view was read")
+    assert native_mod.VariantPackNative(1).read_from({3: view.resolve_neg()}, [3]) == []
+print("ok")
+"""
+
+
+@pytest.mark.L0
+def test_a_lazy_negative_view_is_refused_past_the_type_cache():
+    """The refusal holds for a producer type the reader's per-type cache has no slot for. Run in a fresh interpreter:
+    the throwaway types would otherwise occupy this process's cache slots for every later test."""
+    import subprocess
+    import sys
+
+    run = subprocess.run([sys.executable, "-c", _PAST_THE_TYPE_CACHE], capture_output=True, text=True, timeout=300)
+    assert run.returncode == 0 and run.stdout.strip().endswith("ok"), run.stdout + run.stderr
