@@ -2541,8 +2541,8 @@ def test_d128_swap_ab_g16_decode_splits_like_g8_on_the_same_grid():
     both take the same split and the same reduce, eager or replayed."""
     from dataclasses import replace
 
-    for units in (2, 4, 8, 12, 16, 24, 32, 64):
-        for s_kv in (4096, 16384, 65536):
+    for units in (2, 4, 8, 12, 16, 24, 32, 64, 72, 160, 320):
+        for s_kv in (4096, 16384, 65536) if units <= 64 else (16384, 65536):
             for replay in (False, True):
                 g16, g8 = (
                     _first_plan(replace(_bf16_facts((10, 0), B200_SMS, b, 16, hkv, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay))
@@ -2550,6 +2550,61 @@ def test_d128_swap_ab_g16_decode_splits_like_g8_on_the_same_grid():
                 )
                 got = [(p[2].split_kv, bool(p[2].cluster_reduce)) for p in (g16, g8)]
                 assert got[0] == got[1], f"{units} units, {s_kv} keys, replay={replay}: G16 {got[0]} != G8 {got[1]}"
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+def test_d128_swap_ab_decode_just_past_a_wave_of_resident_ctas_splits():
+    """Two D128 swap-AB CTAs stay resident per SM, so an unsplit launch of 320 or 600 units on 148 SMs ends in a short tail
+    wave that streams at a lone CTA's rate: the decode splits it, eager or replayed, with eight or sixteen live columns."""
+    from dataclasses import replace
+
+    for b, hq, hkv in ((40, 32, 8), (75, 32, 8), (320, 16, 1)):
+        for s_kv in (16384, 65536):
+            for replay in (False, True):
+                p = _first_plan(replace(_bf16_facts((10, 0), B200_SMS, b, hq, hkv, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay))
+                assert (p[2].split_kv or 1) > 1, (b, hq, hkv, s_kv, replay, p[2])
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+@pytest.mark.parametrize("sms", [B200_SMS, 152])
+def test_d128_swap_ab_decode_split_does_not_land_just_past_a_resident_wave(sms):
+    """Under 64 units over a long cache, the D128 swap-AB decode does not take a split whose CTAs (two resident per SM) land
+    just past a full wave: that tail streams at a lone CTA's rate."""
+    from dataclasses import replace
+
+    for b, hq, hkv in ((5, 32, 8), (40, 8, 1), (20, 32, 2)):
+        for s_kv in (49152, 65536):
+            for replay in (False, True):
+                p = _first_plan(replace(_bf16_facts((10, 0), sms, b, hq, hkv, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay))
+                ctas = b * hkv * (p[2].split_kv or 1)
+                assert not 2 * sms < ctas <= 2.2 * sms, (b, hq, hkv, s_kv, replay, p[2])
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+@pytest.mark.parametrize("sms", [B200_SMS, 152])
+def test_d128_swap_ab_sm103_decode_ranks_without_the_cc100_measurements(monkeypatch, sms):
+    """The 152-SM rows and the wave term at 64 units or fewer were timed on cc 10.0: a cc 10.3 D128 swap-AB decode at those
+    units ranks the same with the 152-SM rows removed and the wave term off."""
+    from dataclasses import replace
+
+    from cudnn.sdpa.fwd import heuristics
+
+    def leads():
+        out = []
+        for b, hq, hkv in ((1, 16, 1), (9, 16, 2), (5, 32, 8), (40, 8, 1), (20, 32, 2)):
+            for s_kv in (16384, 65536):
+                for replay in (False, True):
+                    p = _first_plan(replace(_bf16_facts((10, 3), sms, b, hq, hkv, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay))
+                    out.append((b, hq, hkv, s_kv, replay, p[1], p[2].split_kv, bool(p[2].cluster_reduce)))
+        return out
+
+    ranked = leads()
+    monkeypatch.setattr(heuristics, "FUSED_D128_SWAP_AB_UNIT_BOUND", {k: v for k, v in heuristics.FUSED_D128_SWAP_AB_UNIT_BOUND.items() if k[0] != 152})
+    monkeypatch.setattr(heuristics, "_D128_SWAP_AB_WAVE_MIN_TILES", 1 << 30)
+    assert ranked == leads()
 
 
 @pytest.mark.host_only(100)
@@ -2566,7 +2621,7 @@ def test_d128_swap_ab_g16_decode_takes_the_priced_model_only_on_a_fitted_part(mo
         for b in (1, 4, 8, 16, 32):
             for s_kv in (4096, 16384, 65536):
                 for replay in (False, True):
-                    f = replace(_bf16_facts((10, 0), 152, b, 16, 1, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay)
+                    f = replace(_bf16_facts((10, 0), 140, b, 16, 1, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay)
                     p = _first_plan(f)
                     out.append((b, s_kv, replay, p[2].split_kv, bool(p[2].cluster_reduce)))
         return out
@@ -2574,6 +2629,55 @@ def test_d128_swap_ab_g16_decode_takes_the_priced_model_only_on_a_fitted_part(mo
     priced = leads()
     monkeypatch.setattr(heuristics, "_D128_SWAP_AB_FUSED_PRICED_UNITS", 0)
     assert priced == leads()
+
+
+def _d64_quadrant_decode_leads(cells):
+    return [(cell, _first_plan(f)[2].split_kv) for cell, f in cells]
+
+
+def _d64_quadrant_decode_cells(**over):
+    from dataclasses import replace
+
+    for b in (1, 3, 8, 26, 64, 160):
+        for hq, hkv in ((16, 2), (32, 4), (64, 2)):
+            for s_kv in (600, 2048, 9000, 40000):
+                yield (b, hq, hkv, s_kv), replace(_bf16_facts((10, 0), B200_SMS, b, hq, hkv, 1, s_kv, 64, 64, paged=True), **over)
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+def test_d64_quadrant_decode_split_stays_on_its_ladder():
+    """A single-row paged GQA D64 decode on the quadrant tile splits only into a count of its split ladder, and every chunk
+    keeps at least the shared minimum of KV tiles."""
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import heuristics
+
+    quad = next(fam for fam in MANIFEST if fam.name == "frost_sdpa_fwd").offered_ids()["sdpa_fwd_sm100_d64_quadrant"]
+    ladder = heuristics._SM100_D64_QUADRANT_DECODE_SPLIT["candidates"]
+    for cell, f in _d64_quadrant_decode_cells():
+        _, engine, knobs = _first_plan(f)
+        split = knobs.split_kv or 1
+        assert engine == quad, cell
+        assert split in ladder and (split == 1 or -(-f.s_kv // 128) // split >= heuristics._SPLIT_KV_MIN_TILES), (cell, split)
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "outside",
+    [dict(device_sm_count=152), dict(window_left=256, causal=True, bottom_right=True), dict(has_sink=True)],
+    ids=["152_sms", "window", "sink"],
+)
+def test_d64_quadrant_decode_takes_its_split_model_only_in_its_domain(monkeypatch, outside):
+    """The D64 quadrant decode split model applies only to the measured domain: outside it the plans are those of the tree
+    with that model switched off; inside it the model moves some split."""
+    from cudnn.sdpa.fwd import heuristics
+
+    inside = _d64_quadrant_decode_leads(_d64_quadrant_decode_cells())
+    moved = _d64_quadrant_decode_leads(_d64_quadrant_decode_cells(**outside))
+    monkeypatch.setattr(heuristics, "_sm100_d64_quadrant_decode_split", lambda *a, **k: False)
+    assert moved == _d64_quadrant_decode_leads(_d64_quadrant_decode_cells(**outside))
+    assert inside != _d64_quadrant_decode_leads(_d64_quadrant_decode_cells())
 
 
 @pytest.mark.host_only(100)

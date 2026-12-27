@@ -589,9 +589,27 @@ def _thd_host(
     split_rows: cutlass.Constexpr = 0,
     combine_divs: cutlass.Constexpr = (1, 1),
     combine_caps: tuple = (0, 0),
+    meta: Optional[cute.Pointer] = None,
+    q_lens: Optional[cute.Pointer] = None,
+    kv_lens: Optional[cute.Pointer] = None,
+    meta_lens_form: cutlass.Constexpr = None,
 ):
     p = module.PARAMS
     d_qk, d_v = dimensions
+    if cutlass.const_expr(meta_lens_form is not None):
+        # Lengths -> cumulative offsets in the caller's workspace (``cu_q`` / ``cu_k`` point into ``meta``), launched
+        # ahead of the main kernel on the same stream.
+        from cudnn.frost.tile_dsl.thd import THD_META_WORDS
+        from cudnn.sdpa.bwd.kernels.thd_helpers import thd_meta_host
+
+        thd_meta_host(
+            _view(meta, ((THD_META_WORDS(n_seq),), (1,))),
+            _view(q_lens, ((n_seq + 1 if meta_lens_form & 1 else n_seq,), (1,))),
+            _view(kv_lens, ((n_seq + 1 if meta_lens_form & 2 else n_seq,), (1,))),
+            cutlass.Int32(meta_lens_form),
+            cutlass.Int32(n_seq),
+            stream,
+        )
     dtype = cutlass.BFloat16 if p.io_bf16 else cutlass.Float16
     mask = (MASK_CAUSAL if p.is_causal else MASK_NONE) | (MASK_SWA if p.has_swa else 0)
     output_stride = (0, h * d_v, d_v, 1) if o_stride is None else (0, o_stride[0], o_stride[1], 1)
@@ -798,10 +816,13 @@ def compile_thd_host(
     device_key=None,
     split_rows=0,
     combine_divs=(1, 1),
+    meta_lens_form=None,
 ):
     """One pointer artifact per immutable flavor/head/mask contract, compile target and device context. ``gpu_arch``
     None compiles for the device's own target. ``device_key`` is the device pair ``compile_cached`` keys its memo by
-    (``compiled_cache.memo_device()``): an artifact built in one device context is not handed to another."""
+    (``compiled_cache.memo_device()``): an artifact built in one device context is not handed to another.
+    ``meta_lens_form`` (bit 0: cumulative Q lengths, bit 1: cumulative KV lengths) builds the cumulative offsets from the
+    lengths inside the same launch: the extended signature then ends with the metadata, Q-length and KV-length pointers."""
     p = module.PARAMS
     dimensions = (p.d_qk, p.d_v) if dimensions is None else tuple(dimensions)
     dtype = cutlass.BFloat16 if p.io_bf16 else cutlass.Float16
@@ -841,10 +862,17 @@ def compile_thd_host(
             origin_batch_strides=origin_batch_strides,
             split_rows=split_rows,
             combine_divs=combine_divs,
+            meta_lens_form=meta_lens_form,
         ),
         "prepared_thd",
     )
-    extended = bool(p.paged_page_size) or ragged_geometry is not None or any(s is not None for s in origin_batch_strides) or p.split_kv > 1
+    extended = (
+        bool(p.paged_page_size)
+        or ragged_geometry is not None
+        or any(s is not None for s in origin_batch_strides)
+        or p.split_kv > 1
+        or meta_lens_form is not None
+    )
     extra = ()
     if p.paged_page_size or extended:
         table_ptr = lambda: cute.runtime.make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4)
@@ -857,6 +885,9 @@ def compile_thd_host(
         ) + (ragged_geometry, origin_batch_strides)
         workspace = cute.runtime.make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16) if p.split_kv > 1 else None
         extra += (workspace, split_rows, tuple(combine_divs), (cutlass.Int32(0), cutlass.Int32(0)))
+        if meta_lens_form is not None:
+            word = lambda: cute.runtime.make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4)  # noqa: E731
+            extra += (word(), word(), word(), int(meta_lens_form))
     artifact = compile_cached(
         _thd_host if p.paged_page_size or extended else thd_host,
         *pointers,

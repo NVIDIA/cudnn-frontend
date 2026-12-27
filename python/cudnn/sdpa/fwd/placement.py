@@ -300,6 +300,16 @@ causal, BF16 and FP16, live batches of 1-256 sequences of 64-4096 tokens, declar
 23-31x slower). The worst cells are 64-129-token sequences, which half-fill the owner's 128-row tile, and batches of one
 to four sequences (2-8 us of fixed cost); no declared fact separates them, so no declared-batch floor helps.
 
+SM100 bf16 nonpaged D128 THD with shape overrides and no total-Q bound (FlashInfer's THD override form) leads on cc 10.0
+up to a declared S_q of ``SM100_THD_OVERRIDE_LEAD_MAX_DECL_S_Q`` at any declared batch, on GQA groups 1 / 4 / 8
+(``SM100_THD_OVERRIDE_LEAD_GROUPS``): the default ran the backend's engine 10 at small declared batches. B200, cuDNN 9.24.0.43,
+9.29.0.40 and 9.30.0.38, bottom-right causal, H_q/H_kv 32/8, 32/32 and 64/8, graph replay, declared S_kv 65536 at the
+power-of-two declared batch and at 4096. Declared S_q 1 (live b 1-128, S_kv 1024-16384, 42 cells per backend): engine 10 ran
+10-180x slower than the device-split single-Q plan (2.7 ms vs 0.12 ms at b 32 x 4096), the same without overrides, and failed to
+build on 9.24; regret of the old default geomean 9.3-9.5, worst 181, -> 1.000. Declared S_q 128 (live S_q 4 / 16, 30 cells):
+engine 10 (engine 8 on 9.24) ran 1.1-8x slower; geomean 1.47-1.55, worst 5.3-6.9 -> 1.000. Prefill declarations (S_q 65536)
+keep their rules: FROST already leads there, and MHA and single 512-token sequences trail engine 10 by 1.07-1.39.
+
 SM90 f16/bf16 nonpaged dense graphs with shape overrides lead on correctness wherever the multi-Q owner serves them
 (D128, D192, D256 on its pinned 128-row tile). Engine 9 stores past the live extent (a
 run-sized output with a guard after it had the whole 1M-word guard overwritten, then a later illegal address) and engine 8
@@ -1222,6 +1232,9 @@ SM90_THD_OVERRIDE_LEAD_MIN_DECL_B = 256
 SM90_THD_OVERRIDE_DECL_B_SLOW_ENGINES = (9,)
 # Behind engine 8 on these backend versions [lo, hi) FROST leads at every declared batch: an interim below the near-best bar.
 SM90_THD_OVERRIDE_ENG8_BACKENDS = (92400, 92500)
+# SM100 nonpaged D128 THD with shape overrides and no total-Q bound leads up to this declared S_q, on these GQA groups (module docstring).
+SM100_THD_OVERRIDE_LEAD_MAX_DECL_S_Q = 128
+SM100_THD_OVERRIDE_LEAD_GROUPS = (1, 4, 8)
 SM90_BIAS_MIN_S_Q = 32  # biased dense d128 / d256: the smallest query length study sm90_bias_fwd_20261123 timed
 D512_SWA_MIN_S_Q = 128  # d512 sliding-window prefill: measured from this query length ...
 D512_SWA_MIN_KV = 1024  # ... and this cache length (B200 / H100 / Rubin 0.18-0.97, module docstring)
@@ -1502,6 +1515,8 @@ def place(spec, facts, knobs=None) -> str:
     if _sm100_d512_swap_ab_decode_lead(spec, facts):
         return LEAD
     if _sm100_d192_swap_ab_decode_lead(spec, facts):
+        return LEAD
+    if _sm100_thd_override_short_q_lead(spec, facts):
         return LEAD
     measured = placement_table.lookup(spec.name, facts)
     if measured is not None:
@@ -2819,6 +2834,30 @@ def _sm100_d192_swap_ab_decode_lead(spec, facts) -> bool:
         and facts.s_q == 1
         and facts.h_kv > 0
         and sm100_d192_swap_ab_geometry(facts, facts.h_q != facts.h_kv) is not None
+    )
+
+
+def _sm100_thd_override_short_q_lead(spec, facts) -> bool:
+    """Bf16 bottom-right causal D128 THD on cc 10.0 with shape overrides, nonpaged and without a total-Q bound (the device-split
+    single-Q plan), declared at most SM100_THD_OVERRIDE_LEAD_MAX_DECL_S_Q query rows: leads at any declared batch (module docstring)."""
+    from .heuristics import _sm100_f16
+
+    group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
+    return (
+        _sm100_f16(spec.capabilities, facts)
+        and facts.device_cc == (10, 0)
+        and facts.dtype == cudnn.data_type.BFLOAT16
+        and facts.thd
+        and facts.shape_overrides
+        and not facts.has_paged_kv
+        and facts.max_total_seq_len_q is None
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and 1 <= facts.s_q <= SM100_THD_OVERRIDE_LEAD_MAX_DECL_S_Q
+        and group in SM100_THD_OVERRIDE_LEAD_GROUPS
+        and facts.causal
+        and facts.bottom_right
+        and facts.window_left is None
+        and not (facts.has_sink or facts.right_band_widening or facts.has_epilogue_gate or facts.has_bias or facts.has_dropout)
     )
 
 

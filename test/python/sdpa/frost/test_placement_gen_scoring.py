@@ -60,3 +60,16 @@ def test_emitted_block_keeps_every_fitted_verdict(gen):
     finally:
         pt.TABLE.clear()
         pt.TABLE.update(saved)
+
+
+@pytest.mark.L0
+def test_net_value_bar(gen):
+    """--net passes a rule on the time it saves over its changed cells, and refuses one with a changed cell above 1.5x."""
+    x = lambda be, fr, au, dflt: dict(be=be, fr=fr, au=au, dflt=dflt, **dict.fromkeys(gen.pt.FEATURES, 0.0))  # noqa: E731
+    xs = [x(2.0, 1.0, 2.0, False), x(1.0, 1.2, 1.0, False), x(1.0, 1.0, 1.0, True)]
+    n = gen._net(xs, ("always", None))
+    assert (n["changed"], n["losing"], round(n["saved"]), round(n["lost"]), round(n["worst_abs"])) == (2, 1, 1000, 200, 200)
+    assert gen._net_passes(n)
+    assert not gen._net_passes(gen._net([*xs, x(1.0, 1.6, 1.0, False)], ("always", None)))
+    assert not gen._net_passes(gen._net(xs, ("never", None)))
+    assert gen.constrained_fit(xs, net=True) == ("always", None, None)
