@@ -1,0 +1,2 @@
+# Near-best placement fixture shards (written by benchmark/placement_gen/near_best_cells.py): collapsed in GitHub diffs, merged as text.
+test/python/sdpa/frost/placement_cells/*.jsonl linguist-generated=true
