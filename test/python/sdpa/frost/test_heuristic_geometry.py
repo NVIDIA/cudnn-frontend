@@ -1235,7 +1235,7 @@ def test_rubin_d192_v128_rides_the_swap_ab_tile_for_single_token_only(monkeypatc
 @pytest.mark.parametrize(
     ("h_q", "h_kv", "s_q", "over", "lead"),
     [
-        (64, 4, 1, {}, True),
+        (64, 4, 1, {}, False),
         (64, 4, 4, {}, True),
         (64, 8, 2, {}, True),
         (64, 2, 2, {}, True),
@@ -1248,9 +1248,9 @@ def test_rubin_d192_v128_rides_the_swap_ab_tile_for_single_token_only(monkeypatc
     ids=["g16_sq1", "g16_sq4", "g8_sq2", "g32_sq2", "mha_sq3", "g8_sq8_nomask", "rows128", "window", "dense_kv"],
 )
 def test_sm100_d192_v128_mtp_leads_the_swap_ab_tile_to_64_packed_rows(device_cc, h_q, h_kv, s_q, over, lead):
-    """Half paged D192 / V128 decode and MTP on cc 10.0 / 10.3 leads with the D256 swap-AB tile up to 64 packed rows (bottom-right causal or
+    """Half paged D192 / V128 MTP on cc 10.0 / 10.3 leads with the D256 swap-AB tile up to 64 packed rows (bottom-right causal or
     unmasked), packed on a 16-row tile up to 16 rows and a 32-row tile past them, unpacked only for MHA; more rows, a window or a
-    dense cache stay on the multi-Q body."""
+    dense cache, or single-token decode, stay on the multi-Q body."""
     kw = dict(causal=True, bottom_right=True, has_paged_kv=True, page_size=16, padded=True)
     kw.update(over)
     facts = _facts(b=1, h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=131072, d_qk=192, d_v=128, device_cc=device_cc, device_sm_count=148, **kw)

@@ -107,8 +107,8 @@ def d192_query_tile(s_q: int, group: int) -> int:
 
 def d192_decline(facts, group: int):
     """Why the D256 envelope does not serve this D192 / V128 graph with ``group`` packed heads (1 = unpacked), or None: exact
-    D192 / V128 half Q/K/V/O on cc 10.0 / 10.3, dense queries over paged K/V of at least 16-key pages, unmasked or bottom-right
-    causal, a whole group per unit (unpacked only at MHA) within ``D192_MAX_ROWS`` rows."""
+    D192 / V128 half Q/K/V/O on cc 10.0 / 10.3, multi-token (s_q >= 2) dense queries over paged K/V of at least 16-key pages,
+    unmasked or bottom-right causal, a whole group per unit (unpacked only at MHA) within ``D192_MAX_ROWS`` rows."""
     from cudnn import data_type
 
     if (facts.d_qk, facts.d_v) != (192, 128):
@@ -117,6 +117,9 @@ def d192_decline(facts, group: int):
         return "D192 half swap-AB is measured on compute capability 10.0 and 10.3"
     if facts.dtype not in (data_type.HALF, data_type.BFLOAT16) or facts.is_fp8 or facts.is_mxfp8 or not facts.uniform_dtype or facts.batch_invariant:
         return "D192 half swap-AB serves matching FP16/BF16 Q/K/V/O outside the batch-invariant class"
+    if facts.s_q < 2:
+        # Single-token D192 decode keeps the multi-Q body and its placement until measured on its own.
+        return "D192 half swap-AB serves multi-token queries (s_q >= 2)"
     if facts.thd or not facts.has_paged_kv or facts.page_size < 16:
         return "D192 half swap-AB requires dense queries over paged K/V with pages of at least 16 keys"
     if not ((facts.causal and facts.bottom_right) or (not facts.causal and facts.right_bound is None)) or facts.window_left is not None:

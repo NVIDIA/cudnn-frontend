@@ -640,7 +640,7 @@ def _exec_sdpa_on_frost(
         (32, 32): small_owners,
         (64, 64): small_owners,
         (128, 128): small_owners,
-        # Exact D192/V128 paged decode / MTP rides the D256 swap-AB tile at its envelope.
+        # Exact D192/V128 paged MTP (s_q >= 2) rides the D256 swap-AB tile at its envelope.
         (192, 128): {"prefill_d192_d128_f16": "sdpa_fwd_sm100_d192_multi_q",
                      "decode_d128_f16": "sdpa_fwd_sm100_d128_single_q",
                      "decode_d256_f16": "sdpa_fwd_sm100_d256_swap_ab"},

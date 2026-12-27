@@ -47,9 +47,9 @@ rendering. Forward only; no golden recorded.
 
 Not covered: goldens, SM107 parts with other SM counts, D64 and FP16 in the determinism cases (the numerics cases run both).
 
-### SM100 / SM103 D192/V128 half paged decode and MTP on the D256 swap-AB tile (2026-12-26 PT)
+### SM100 / SM103 D192/V128 half paged MTP on the D256 swap-AB tile (2026-12-26 PT)
 
-Half paged D192/V128 decode and MTP with at most 64 packed query rows now runs on the SM100 swap-AB tile at its D256
+Half paged D192/V128 MTP (S_Q >= 2) with at most 64 packed query rows now runs on the SM100 swap-AB tile at its D256
 envelope (TMA zero-fills K/Q past 192; the epilogue stores the 128 V columns). Forward only; no golden recorded.
 
 - `test_sdpa_fwd_decode_d256_sm100.py::test_decode_graph_d192_v128_mtp_determinism` pins the packed swap-AB plan (64/4
