@@ -877,7 +877,8 @@ def test_a_frost_compile_prints_no_divmod_migration_notice(capfd):
     import cutlass
     import cutlass.cute as cute
 
-    pytest.importorskip("cutlass.base_dsl.compiler").__dict__.get("DivmodSemantics") or pytest.skip("this CuTe DSL has no divmod-semantics option")
+    if not cc._dsl_has_divmod_semantics():
+        pytest.skip("not a public CuTe DSL wheel with the divmod-semantics option")
 
     @cute.jit
     def signed_mod(a: cutlass.Int32, b: cutlass.Int32):

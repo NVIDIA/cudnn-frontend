@@ -751,13 +751,18 @@ def memo_device() -> Tuple[Optional[int], Optional[int]]:
 _DIVMOD_FLAG = "--divmod-semantics"
 
 
+_DIVMOD_DSL = (4, 9, 0)  # the first public CuTe DSL with the option
+
+
 @functools.lru_cache(maxsize=None)
 def _dsl_has_divmod_semantics() -> bool:
     try:
-        from cutlass.base_dsl.compiler import DivmodSemantics  # noqa: F401
-    except Exception:  # noqa: BLE001 -- a DSL without the option keeps its only behaviour
+        from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
+    except ImportError:  # this module loaded on its own: compile as the DSL defaults
         return False
-    return True
+    # Internal builds number their own releases, so only a public wheel is known to take the option.
+    version = cutedsl_state()[1]
+    return bool(version) and version[0] == "nvidia-cutlass-dsl" and not cutedsl_too_old(version, _DIVMOD_DSL)
 
 
 def _with_declared_divmod(kwargs: Dict[str, Any]) -> Dict[str, Any]:
