@@ -1052,9 +1052,13 @@ def _record(cache_key: str, symbol: str, options: str, portable: bool = False) -
     manifest = environment_manifest(portable=True) if portable else environment_manifest()
     if any(v == "unknown" for v in manifest.values()):
         return
-    entry = _entry_dir(get_cache_dir(), manifest, f"{cache_key}|{symbol}|{options}")
-    if (entry / _ENTRY).is_file() and (entry / _OBJECT).is_file() and entry not in stack[-1]:
-        stack[-1].append(entry)
+    # the first root holding the entry, in the order _compile_persistent loads from
+    for root in (get_cache_dir(), *_LOOKUP_ROOTS):
+        entry = _entry_dir(root, manifest, f"{cache_key}|{symbol}|{options}")
+        if (entry / _ENTRY).is_file() and (entry / _OBJECT).is_file():
+            if entry not in stack[-1]:
+                stack[-1].append(entry)
+            return
 
 
 def read_entry(entry: Path) -> Optional[Tuple[Dict[str, Any], bytes]]:

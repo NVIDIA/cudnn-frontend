@@ -876,6 +876,30 @@ def test_a_lookup_root_serves_a_miss_without_copying_or_compiling(tmp_path, monk
 
 
 @pytest.mark.cpu_only_test
+def test_record_entries_names_the_lookup_root_entry_it_loaded(tmp_path, monkeypatch):
+    """A kernel served from a lookup root is recorded at the bundle's entry, so a serialized plan carries it."""
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"}
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
+    monkeypatch.setattr(cc, "_LOOKUP_ROOTS", ())
+    monkeypatch.setattr(cc, "memo_enabled", lambda: False)
+    bundle, cache = tmp_path / "bundle", tmp_path / "cache"
+    options = "--enable-tvm-ffi"
+    entry = cc._entry_dir(bundle, manifest, f"k|kernel|{options}")
+    entry.mkdir(parents=True)
+    (entry / cc._ENTRY).write_text("{}")
+    (entry / cc._OBJECT).write_bytes(b"o")
+    monkeypatch.setattr(cc, "_try_load", lambda e, key, symbol: "bundled" if e == entry else None)
+    cc.set_cache_dir(cache)
+    try:
+        cc.add_lookup_root(bundle)
+        with cc.record_entries() as used:
+            assert cc.compile_cached(lambda: None, cache_key="k", options=options) == "bundled"
+        assert used == [entry]
+    finally:
+        cc.set_cache_dir(None)
+
+
+@pytest.mark.cpu_only_test
 def test_compiles_declare_the_divmod_semantics_the_kernels_are_written_for(monkeypatch):
     """Where the DSL offers the choice, every compile states C-truncating ``%`` / ``//`` (the DSL's legacy behaviour) unless
     the caller chose; a DSL without the option gets the caller's options unchanged."""
