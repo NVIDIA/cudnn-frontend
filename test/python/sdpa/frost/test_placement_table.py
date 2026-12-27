@@ -257,6 +257,15 @@ def test_kv_off_the_tile_is_its_own_class_with_its_own_entry():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("thd", [False, True])
+def test_sm100_q1_paged_d64_entry_covers_padded_q_only(thd):
+    """The cc 10.0 paged single-row D64 GQA entries were timed on padded Q; a THD Q over the same page pool keys apart of them."""
+    f = _facts(h_q=32, h_kv=4, d_qk=64, d_v=64, thd=thd, max_total_seq_len_q=8 if thd else None)
+    key = pt.class_key(ROW, f)
+    assert (key[8] == "gqa") != thd and (key in pt.TABLE) != thd, key
+
+
+@pytest.mark.L0
 def test_rubin_paged_thd_prefill_keys_its_pack_regime():
     """Rubin THD prefill over page pools at D512 / D192x192 keys `prefill_thd` (dense-Q prefill and verify keep `prefill`) and splits
     whole, partial and unpacked GQA packs: a partial pack (D512 2x2: 8 of 24 heads per tile) and an unpacked group (D192 G = 12) run
