@@ -3869,7 +3869,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 self._value_error_if(_bs[3] != 1, f"bias must have its key dim contiguous (stride 1); got strides {_bs}")
                 self._value_error_if(
                     any(n > 1 and (s * self.bias_desc.dtype.itemsize) % 16 for n, s in zip(_bd[:3], _bs[:3])),
-                    f"every live bias stride must be a 16-byte multiple (S_kv % 8 == 0 for a compact bias); got strides {_bs}",
+                    f"every live bias stride must be a 16-byte multiple (S_kv % {16 // self.bias_desc.dtype.itemsize} == 0 for a compact "
+                    f"{self.bias_desc.dtype.itemsize}-byte bias); got strides {_bs}",
                 )
             if self.kv_mask_desc is not None:
                 # A byte mask (the bit word) or the ADDITIVE vector in the io dtype / fp32 (never the other half dtype).

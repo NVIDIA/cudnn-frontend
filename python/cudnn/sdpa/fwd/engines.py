@@ -2174,7 +2174,10 @@ def _bias_arm_decline(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kn
         if len(st) == 4 and st[3] != 1:
             return f"the bias must have its key dim contiguous (stride 1); got strides {st}"
         if len(st) == 4 and any(n > 1 and (s * elem) % 16 for n, s in zip(dims[:3], st[:3])):
-            return f"every live bias stride must be a 16-byte multiple for TMA (S_kv % 8 == 0 for a compact bias); got dims {dims} strides {st}"
+            return (
+                f"every live bias stride must be a 16-byte multiple for TMA (S_kv % {16 // elem} == 0 for a compact {elem}-byte bias); "
+                f"got dims {dims} strides {st}"
+            )
     if facts.has_kv_mask:
         if facts.kv_mask_dtype not in capabilities.kv_mask_dtypes:
             return f"kv_mask dtype {facts.kv_mask_dtype} not in {sorted(str(d) for d in capabilities.kv_mask_dtypes)}"

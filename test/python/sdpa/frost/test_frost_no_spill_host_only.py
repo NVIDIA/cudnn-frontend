@@ -61,7 +61,7 @@ elif body == "sm90_bwd":
     from cudnn.sdpa.bwd.kernels.sm90 import prepared_host
 
     prepared_host.compile_host(bwd_geometry(), relay_workspace_layout(B, HQ, S, d)[0], CDT, 0 if causal else None, ratio=HQ // HKV)
-elif body in ("sm100_fwd", "sm100_fwd_decode", "sm100_fwd_bias", "sm100_fwd_bias_f32"):
+elif body in ("sm100_fwd", "sm100_fwd_decode", "sm100_fwd_bias_f32"):
     import inspect
 
     from cudnn.sdpa.fwd.api_dsl import _exp2_fma_split_for, _load_kernel_template, _load_sm100_kernel_module, supported_cgas_for
