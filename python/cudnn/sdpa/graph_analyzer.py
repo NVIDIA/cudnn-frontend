@@ -322,6 +322,7 @@ class SdpaGraphFacts:
     device_cc: Optional[tuple] = None  # current CUDA device capability
     device_sm_count: Optional[int] = None  # current CUDA device SM count
     device_l2_bytes: Optional[int] = None  # current CUDA device L2 size
+    device_name: Optional[str] = None  # current CUDA device name (cuDeviceGetName)
     # The engine of the backend's own first (mode A / B) plan for this graph, set by engines.heuristics.rank from the backend's
     # plan list (None: the backend proposes nothing, or no plan list was asked for). Placement reads it where the backend's
     # speed depends on which engine it picks.
@@ -1099,6 +1100,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         device_cc=_device_cc(),
         device_sm_count=_device_sm_count(),
         device_l2_bytes=_device_l2_bytes(),
+        device_name=_device_fact("device_name"),
         q_t=q,
         k_t=k,
         v_t=v,

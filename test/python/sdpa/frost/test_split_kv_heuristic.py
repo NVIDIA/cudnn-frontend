@@ -2846,9 +2846,11 @@ def test_sm107_fp8_window_split_counts_the_window(b, s_q, h_q, window, d_qk, d_v
 
 
 def test_sm90_fp8_paged_decode_prices_its_split_in_waves(monkeypatch):
-    """The SM90 FP8 decode body on paged K/V (pages 16 / 32 / 64, S_q <= 8, no window, sink or THD) splits by
+    """The SM90 FP8 decode body on a measured part (_SM90_FP8_DECODE_SPLIT_DEVICES) on paged K/V (pages 16 / 32 / 64, S_q <= 8,
+    no window, sink or THD) splits by
     _sm90_fp8_decode_split_us: a candidate of the shared list, a launch whose unsplit grid already fills whole waves stays
-    unsplit, one KV head over a long cache splits, and a longer cache never splits less. Off that domain the shared model holds."""
+    unsplit, one KV head over a long cache splits, and a longer cache never splits less. Off that domain, another part
+    included, the shared model holds."""
     from dataclasses import replace
 
     import cudnn
@@ -2871,8 +2873,13 @@ def test_sm90_fp8_paged_decode_prices_its_split_in_waves(monkeypatch):
         padded=True,
         device_sm_count=132,
         device_cc=(9, 0),
+        device_name="NVIDIA H100 NVL",
     )
-    domain = [facts, replace(facts, page_size=16, s_q=8, h_q=16, h_kv=2, causal=True, bottom_right=True), replace(facts, page_size=64, b=7)]
+    domain = [
+        facts,
+        replace(facts, page_size=16, s_q=8, h_q=16, h_kv=2, causal=True, bottom_right=True),
+        replace(facts, page_size=64, b=7, device_name="NVIDIA H200"),
+    ]
     for f in domain:
         split = H._split_points(caps, f, 64, 128, 1, f.h_q // f.h_kv)[0]
         assert split == H._sm90_fp8_decode_wave_split_choice(f, 132)
@@ -2888,6 +2895,8 @@ def test_sm90_fp8_paged_decode_prices_its_split_in_waves(monkeypatch):
         replace(facts, s_q=H._SM90_FP8_DECODE_SPLIT_MAX_S_Q + 1, causal=True, bottom_right=True),
         replace(facts, window_left=128, causal=True, bottom_right=True),
         replace(facts, has_sink=True),
+        replace(facts, device_name="NVIDIA H100 80GB HBM3"),
+        replace(facts, device_name=None),
     )
     monkeypatch.setattr(H, "_sm90_fp8_decode_wave_split_choice", lambda *a: pytest.fail("priced off its domain"))
     for f in outside:

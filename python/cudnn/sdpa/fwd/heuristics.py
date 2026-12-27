@@ -378,6 +378,9 @@ _SM90_FP8_DECODE_SPLIT = dict(
     decode=(4.21522, 0.0534157, 0.000191619),
     serial=(2.05137, 0.323991, 0.00021983, 0.000462411),
 )
+# The parts the model passed its holdout on. beta and the tile times are per part: on H100 SXM (same cc and SM count, less HBM
+# bandwidth) the same frozen model missed the bar, so every part not named here keeps the shared constants.
+_SM90_FP8_DECODE_SPLIT_DEVICES = frozenset({"NVIDIA H100 NVL", "NVIDIA H200"})
 _SM90_FP8_DECODE_SPLIT_PAGES = frozenset({16, 32, 64})
 _SM90_FP8_DECODE_SPLIT_MAX_S_Q = 8
 _SM90_FP8_DECODE_SPLIT_MIN_TILES = 2
@@ -3345,9 +3348,11 @@ def _sm90_decode_fp8_kv_tiles(facts, tile_n: int) -> int:
 
 
 def _sm90_fp8_decode_wave_split(caps: Capabilities, facts) -> bool:
-    """The domain of _sm90_fp8_decode_split_us: the SM90 FP8 decode body on the measured pages, S_q <= 8, no window or sink."""
+    """The domain of _sm90_fp8_decode_split_us: the SM90 FP8 decode body on a part it was measured on, on the measured pages,
+    S_q <= 8, no window or sink."""
     return (
         caps.implementation == _sm90_decode_fp8.NAME
+        and facts.device_name in _SM90_FP8_DECODE_SPLIT_DEVICES
         and facts.has_paged_kv
         and facts.page_size in _SM90_FP8_DECODE_SPLIT_PAGES
         and facts.s_q <= _SM90_FP8_DECODE_SPLIT_MAX_S_Q
