@@ -349,7 +349,8 @@ def backend_engine_guard(graph, facts) -> Dict[int, str]:
 # Q/K/V/O and a score_max and / or score_sum_exp output (undefined registers at the output stores), so auto-build falls
 # back to the SM80 engine (global 8, backend 1); every plan of that engine is affected (NVIDIA/cudnn-frontend#3085). Dense graphs and ragged
 # graphs without those outputs build. Measured on an H100 at d64, d128 and d192 x 128: 9.19.0.56 builds and runs it, 9.20.0.48
-# through 9.29.0.40 fail, 9.30.0 builds every plan.
+# through 9.29.0.40 fail, 9.30.0 builds every plan (the 9.30.0.38 release; also .22, .26 and .32). Every 9.30.0 build reports
+# 93000, so earlier 9.30.0 development builds (9.30.0.17, still failing) pass this bound too.
 SM90_RAGGED_SCORE_NVRTC_ENGINE = 9
 # A graph lowered as COMPOSITE lists the backend's own engine ids, where the same engine is 2.
 SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE = 2

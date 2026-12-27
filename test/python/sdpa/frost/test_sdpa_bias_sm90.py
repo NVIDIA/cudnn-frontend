@@ -28,9 +28,10 @@ def _case(
     stats_log2=False,
     sink=False,
     engine=THREE_WG,
+    bias_rows=SQ,
 ):
     """A graph pinned to ``engine`` (20540 at 64 x 64, or 20541 at 128 x 128) over strided Q/K/V/O, a key-padded bias
-    view and strided Stats."""
+    view of ``bias_rows`` query rows (1: one row for every query) and strided Stats."""
     torch.manual_seed(381)
     d_qk, d_v = d
     io = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
@@ -46,7 +47,7 @@ def _case(
             tensors[name] = g.tensor_like(buf, name=name)
             vp[tensors[name]] = buf
     bdtype = torch.float32 if bias_fp32 else dtype
-    raw = torch.randn(*broadcast, SQ, PITCH, dtype=bdtype, device="cuda") * 1.5
+    raw = torch.randn(*broadcast, bias_rows, PITCH, dtype=bdtype, device="cuda") * 1.5
     bufs["bias"], storage["bias"] = raw[..., :SK], raw
     tensors["bias"] = g.tensor_like(bufs["bias"], name="bias")
     vp[tensors["bias"]] = bufs["bias"]
@@ -204,6 +205,16 @@ def test_sm90_bias_rebind_capture(engine, dtype, bias_fp32, broadcast, mask, mon
         assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
     finally:
         torch.cuda.set_sync_debug_mode("default")
+
+
+@requires_hopper
+@pytest.mark.parametrize("engine,bias_fp32,broadcast", [(THREE_WG, True, (1, 1)), (D128, False, (2, 1))], ids=["three_wg-1x1", "d128-Bx1"])
+def test_sm90_bias_key_row(engine, bias_fp32, broadcast):
+    """A bias declared with one query row ``[1|B, 1, 1, S_kv]`` (TransformerEngine's 111s form) adds that row to every query."""
+    g, vp, ws, bufs, _, storage = _case(torch.bfloat16, bias_fp32, broadcast, "causal", engine=engine, bias_rows=1)
+    assert tuple(bufs["bias"].shape[2:]) == (1, SK)
+    g.execute(vp, ws)
+    _check(bufs, storage, "causal")
 
 
 @requires_hopper

@@ -1234,7 +1234,7 @@ class SdpaFwdDsl(APIBase):
         kv_mask vector or without either arm.  Performance-only (the same function, within fp32 rounding of the exp2 arguments).
 
         ``sample_bias`` / ``sample_kv_mask`` (APPENDED, optional): the additive attention bias
-        ``[1|B, 1|H_q, S_q, S_kv]`` in the Q/K/V dtype (added to the scaled scores before the softmax,
+        ``[1|B, 1|H_q, 1|S_q, S_kv]`` in the Q/K/V dtype (added to the scaled scores before the softmax,
         broadcast over the dims declared 1) and the per-key boolean mask ``[1|B, 1, 1, S_kv]``
         (``torch.bool``; a False key is masked for every query, a query whose every key is masked reads
         O = 0 / LSE = -inf).  Plan-time state like ``sample_lse``: their presence is a compile-time arm of
@@ -3046,9 +3046,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 or (int(d_qk), int(d_v)) not in nvfp4_flavors,
                 "half-Q/NVFP4-KV requires SM100/SM103 D128, or D64 / D128 in the SM100 / SM107 batch-invariant class (D256 on SM100 / SM103)",
             )
+            ragged_nvfp4 = getattr(_pybind_module._SdpaThdBinder, "supports_ragged_nvfp4_kv", False)
             self._not_implemented_error_if(
-                (self.thd or self.cu_seq_kv_lens) and not self.paged,
-                "half-Q/NVFP4-KV serves dense K/V with dense Q, or paged K/V (no ragged K/V addressing for the block scales)",
+                not self.paged and ((self.thd and not ragged_nvfp4) or (self.cu_seq_kv_lens and not self.thd)),
+                "half-Q/NVFP4-KV serves dense K/V with dense Q, paged K/V, or ragged K/V with ragged Q",
             )
             self._not_implemented_error_if(
                 self.paged and self.nvfp4_v_sf_swizzled and self.paged_page_size % 4 != 0,
@@ -3861,8 +3862,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 self._check_dtype(self.bias_desc, self.q_desc.dtype, name="bias")
                 _bd, _bs = tuple(int(x) for x in self.bias_desc.shape), tuple(int(x) for x in self.bias_desc.stride)
                 self._value_error_if(
-                    len(_bd) != 4 or _bd[2:] != (int(s_qo), int(s_kv)) or _bd[0] not in (1, int(b)) or _bd[1] not in (1, int(h_qo)),
-                    f"bias must be (1|B, 1|H_q, S_q, S_kv) = (1|{b}, 1|{h_qo}, {s_qo}, {s_kv}); got {_bd}",
+                    len(_bd) != 4 or _bd[3] != int(s_kv) or _bd[2] not in (1, int(s_qo)) or _bd[0] not in (1, int(b)) or _bd[1] not in (1, int(h_qo)),
+                    f"bias must be (1|B, 1|H_q, 1|S_q, S_kv) = (1|{b}, 1|{h_qo}, 1|{s_qo}, {s_kv}); got {_bd}",
                 )
                 self._value_error_if(_bs[3] != 1, f"bias must have its key dim contiguous (stride 1); got strides {_bs}")
                 self._value_error_if(
@@ -5738,7 +5739,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         ``descale_s`` / ``scale_s`` (APPENDED, per-tensor FP8): one-element fp32 device scalars; O is scaled by their
         product, as on the backend engines (1 when omitted). P keeps the kernel's own cast scale.
 
-        ``bias_tensor`` / ``kv_mask_tensor`` (APPENDED): the additive bias ``[1|B, 1|H_q, S_q, S_kv]`` and the per-key
+        ``bias_tensor`` / ``kv_mask_tensor`` (APPENDED): the additive bias ``[1|B, 1|H_q, 1|S_q, S_kv]`` and the per-key
         boolean mask ``[1|B, 1, 1, S_kv]`` of a specialization constructed with ``sample_bias`` / ``sample_kv_mask``,
         bound through (never copied), required iff the matching sample was given (the LSE's presence contract).
 
@@ -6567,7 +6568,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
     views over caller storage, with no BSHD gather. Dtype, shape, band,
     lengths, sink, Stats, bias and the sign of ``scale_softmax`` are compile-time
     specializations; an explicit zero scale stays zero. An additive ``sample_bias``
-    ``[1|B, 1|H_q, S_q, S_kv]`` (FP32 or the Q/K/V dtype, contiguous keys, 16-byte
+    ``[1|B, 1|H_q, 1|S_q, S_kv]`` (FP32 or the Q/K/V dtype, contiguous keys, 16-byte
     outer pitches) runs on the D512 body for dense, nonpaged, unsplit, unpacked
     declarations; ``execute(bias_tensor=...)`` binds its declared storage. Contradictory
     declarations raise ValueError, unserved ones NotImplementedError.
@@ -6882,8 +6883,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self._check_dtype(self.bias_desc, [torch.float32, self.q_desc.dtype], name="bias")
             bd, bs = tuple(self.bias_desc.shape), tuple(self.bias_desc.stride)
             self._value_error_if(
-                len(bd) != 4 or bd[2:] != (s_q, s_kv) or bd[0] not in (1, b) or bd[1] not in (1, h_q),
-                f"bias must have shape (1|{b}, 1|{h_q}, {s_q}, {s_kv}); got {bd}",
+                len(bd) != 4 or bd[3] != s_kv or bd[2] not in (1, s_q) or bd[0] not in (1, b) or bd[1] not in (1, h_q),
+                f"bias must have shape (1|{b}, 1|{h_q}, 1|{s_q}, {s_kv}); got {bd}",
             )
             elem = self.bias_desc.dtype.itemsize
             self._not_implemented_error_if(
@@ -7632,9 +7633,9 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
     It retains equal K/V page capacities
     and the shared page-size domain.
 
-    Additive ``sample_bias`` is served on dense exact D128 FP16/BF16,
+    Additive ``sample_bias`` is served on dense exact D64/D72/D80/D128 FP16/BF16,
     unsplit, unpacked prefill (tile_m 64 / 128). Bias is FP32 or the input
-    dtype with shape (1|B, 1|H_q, S_q, S_kv), contiguous keys and 16-byte
+    dtype with shape (1|B, 1|H_q, 1|S_q, S_kv), contiguous keys and 16-byte
     outer pitches; ``execute(bias_tensor=...)`` binds its declared storage.
 
     Half and per-tensor FP8 THD and zero-copy dense plans use a
@@ -7938,8 +7939,8 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             self._check_dtype(self.bias_desc, [torch.float32, self.dtype], name="bias")
             bd, bs = tuple(self.bias_desc.shape), tuple(self.bias_desc.stride)
             self._value_error_if(
-                len(bd) != 4 or bd[2:] != (s_q, s_kv) or bd[0] not in (1, b) or bd[1] not in (1, h_q),
-                f"bias must have shape (1|{b}, 1|{h_q}, {s_q}, {s_kv}); got {bd}",
+                len(bd) != 4 or bd[3] != s_kv or bd[2] not in (1, s_q) or bd[0] not in (1, b) or bd[1] not in (1, h_q),
+                f"bias must have shape (1|{b}, 1|{h_q}, 1|{s_q}, {s_kv}); got {bd}",
             )
             elem = 4 if self.bias_desc.dtype == torch.float32 else 2
             self._value_error_if(
