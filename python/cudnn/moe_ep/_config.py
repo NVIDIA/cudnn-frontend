@@ -125,7 +125,8 @@ class MoeEpDataPathConfig:
             forward record to reduce saved-activation memory (requires
             ``nvfp4_fused_forward=True``).
         dy_norm: Positive finite FP32 global scale for ``dY`` quantization in NVFP4 backward,
-            or ``None`` to compute automatically on GPU per backward call (NVFP4 only).
+            or ``None`` to scale by the maximum absolute gradient on each backward call
+            (NVFP4 only, one scalar MAX all-reduce on EP8).
         dgu_norm: Positive finite FP32 global scale for ``dGU`` quantization in NVFP4 backward,
             or ``None`` to compute automatically on GPU per backward call (NVFP4 only).
         x_wgrad_norm: Positive finite FP32 global scale for repacked ``X`` WGrad operands,

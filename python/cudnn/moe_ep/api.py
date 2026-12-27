@@ -1619,9 +1619,10 @@ class MoeEp:
         For ``MoeFormat.NVFP4``, pass ``forward_record`` (from :meth:`training_forward`),
         ``weights`` (:class:`MoeEpNvfp4BackwardWeights`), and ``out``
         (:class:`MoeEpTrainingBackwardOutputs`); MXFP8-only positional/record kwargs
-        must be ``None``. On EP2+, NVFP4 backward validates arguments and buffers
-        rank-locally before peer barriers and provides no coordinated retry guarantee;
-        callers must ensure every rank supplies valid matching buffers before entry.
+        must be ``None``. On EP8, automatic ``dy_norm`` adds a scalar MAX all-reduce.
+        NVFP4 backward validates arguments and buffers rank-locally before EP8
+        communication and provides no coordinated retry guarantee. Callers must
+        ensure every rank supplies valid matching buffers before entry.
         Optional NVFP4 arguments:
 
         - ``overlap``: Overlap peer transport and WGrad repacking across streams (default ``True``).

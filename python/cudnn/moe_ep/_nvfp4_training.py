@@ -30,10 +30,8 @@ from ._types import (
 from ._validation import _validate_named_buffers, validate_readonly_against_outputs, validate_training_input, validate_training_non_aliasing
 
 TILE = 256
-# Target max FP8 E4M3 block scale of 112 (= 448 / 4) so 16-pt RHT (up to 4x)
-# and EP peer-rank variance never clip, while keeping 7,168x headroom above
-# FP8 E4M3's minimum normal (2^-6). Clamp auto norms to [2^-30, 2^30] so every
-# product and reciprocal stays strictly normal positive FP32.
+# Target an FP8 E4M3 block scale of 112 (= 448 / 4) to allow for
+# up to 4x growth from the 16-point Random Hadamard Transform.
 _AUTO_NORM_TARGET = 672.0  # 112.0 * 6.0 (FP4 max)
 _AUTO_NORM_MIN = 2.0**-30
 _AUTO_NORM_MAX = 2.0**30
@@ -1002,8 +1000,6 @@ class Nvfp4Training:
         if self.path.stochastic_rounding:
             self.rng_state[0].fill_(rng_seed)
             self.rng_state[1].fill_(rng_offset)
-        if self._has_auto_norms:
-            self._update_auto_backward_norms(dy[:count], record, weights)
         main = torch.cuda.current_stream()
         worker = self.weight_stream if overlap else main
         exchange = self.exchange
@@ -1126,6 +1122,8 @@ class Nvfp4Training:
                     )
             if self.windowed_wgrad and dw1 is not None:
                 eager_wgrad_entry = self._capture_eager_wgrad_graph(wgrad_mode, dw1, dw2)
+        if self._has_auto_norms:
+            self._update_auto_backward_norms(dy[:count], record, weights)
         exchange.begin(dy, prob, overlap)
         torch.searchsorted(record.expert_offsets, self.tile_starts, right=True, out=self.tile_experts)
         torch.div(record.expert_offsets[-1], TILE, rounding_mode="floor", out=self.live_tiles)
@@ -1392,15 +1390,20 @@ class Nvfp4Training:
     def _update_auto_backward_norms(self, dy: torch.Tensor, record, weights) -> None:
         rht_factor = 0.25 if self.path.rht_wgrad else 1.0
         if self.path.dy_norm is None:
+            # Experts quantize raw gradients received from other ranks. Even an
+            # empty source rank can own active experts and must join the MAX.
             if dy.numel() == 0:
-                self.norm_slots["dy"].fill_(1.0)
+                amax = self.norm_slots["dy"].zero_()
             else:
                 lo, hi = dy.aminmax()
-                amax = torch.maximum(hi.to(torch.float32), -lo.to(torch.float32)).reshape(1)
-                safe_amax = torch.where(amax > 0.0, amax, self._auto_one)
-                torch.reciprocal(safe_amax, out=self._auto_tmp)
-                self._auto_tmp.mul_(_AUTO_NORM_TARGET).clamp_(_AUTO_NORM_MIN, _AUTO_NORM_MAX)
-                torch.where(amax > 0.0, self._auto_tmp, self._auto_one, out=self.norm_slots["dy"])
+                amax = torch.maximum(hi.float(), -lo.float()).reshape(1)
+            if self.topology.ep_size > 1:
+                dist.all_reduce(amax, op=dist.ReduceOp.MAX, group=self.group)
+            positive = amax > 0.0
+            safe_amax = torch.where(positive, amax, self._auto_one)
+            torch.reciprocal(safe_amax, out=self._auto_tmp)
+            self._auto_tmp.mul_(_AUTO_NORM_TARGET).clamp_(_AUTO_NORM_MIN, _AUTO_NORM_MAX)
+            torch.where(positive, self._auto_tmp, self._auto_one, out=self.norm_slots["dy"])
         if self.path.x_wgrad_norm is None:
             torch.mul(record.activation_norms[0:1, 0], rht_factor, out=self.norm_slots["x_wgrad"])
             self.norm_slots["x_wgrad"].clamp_(_AUTO_NORM_MIN, _AUTO_NORM_MAX)
