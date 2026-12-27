@@ -418,13 +418,17 @@ class Nvfp4Training:
         else:
             self._retired_graphs.append((graph, done_event))
 
-    def _get_fixed_dw(self):
+    def _get_fixed_dw(self, dw1, dw2):
+        """Check both copy-back targets and reuse staging across caller inference modes."""
+        if not torch.is_inference_mode_enabled() and (dw1.is_inference() or dw2.is_inference()):
+            raise RuntimeError("copying staged gradients into inference tensors requires inference mode")
         if self._fixed_dw is None:
             e = self.topology.experts_per_rank
-            self._fixed_dw = (
-                torch.empty((e, 2 * self.i, self.h), dtype=torch.float32, device=self.device),
-                torch.empty((e, self.h, self.i), dtype=torch.float32, device=self.device),
-            )
+            with torch.inference_mode(False):
+                self._fixed_dw = (
+                    torch.empty((e, 2 * self.i, self.h), dtype=torch.float32, device=self.device),
+                    torch.empty((e, self.h, self.i), dtype=torch.float32, device=self.device),
+                )
         return self._fixed_dw
 
     def _capture_eager_graph(
@@ -1019,7 +1023,7 @@ class Nvfp4Training:
         wgrad_mode = "none" if (not self.windowed_wgrad or dw1 is None) else ("accum" if accumulate_wgrad else "overwrite")
         use_fixed_weights = (not capturing) and (self._eager_direct_evictions >= 4)
         use_fixed_dw = (not capturing) and (wgrad_mode != "none") and (self._eager_dw_evictions >= 4)
-        graph_dw1, graph_dw2 = self._get_fixed_dw() if use_fixed_dw else (dw1, dw2)
+        graph_dw1, graph_dw2 = self._get_fixed_dw(dw1, dw2) if use_fixed_dw else (dw1, dw2)
         if (not capturing) and (not use_fixed_weights) and torch.cuda.get_sync_debug_mode() != 0:
             # Avoid triggering a new graph capture under strict zero-sync debug mode
             # when caller passes freshly allocated weight pointers not yet in the cache.
@@ -1446,7 +1450,7 @@ class Nvfp4Training:
             self._run_deferred_wgrad_loop(dw1, dw2, accumulate=accumulate)
         else:
             use_fixed_dw = self._eager_dw_evictions >= 4
-            graph_dw1, graph_dw2 = self._get_fixed_dw() if use_fixed_dw else (dw1, dw2)
+            graph_dw1, graph_dw2 = self._get_fixed_dw(dw1, dw2) if use_fixed_dw else (dw1, dw2)
             if use_fixed_dw and accumulate:
                 graph_dw1.copy_(dw1)
                 graph_dw2.copy_(dw2)

@@ -1633,7 +1633,8 @@ class MoeEp:
           For windowed WGrad, repeated gradient graph evictions can cause eager
           inline and deferred calls to share a lazily allocated pair of FP32 buffers.
           The plan copies existing gradients in only for accumulation and copies
-          results back in both modes. Caller capture bypasses this staging.
+          results back in both modes. Copying back to inference tensors requires
+          inference mode. Caller capture bypasses this staging.
         - ``accumulate_wgrad``: Accumulate inline WGrad into ``dw1``/``dw2`` via TMA reduce-add
           (requires ``dw1`` and ``dw2``; warm up once before CUDA Graph capture).
         - ``rng_seed``, ``rng_offset``: Non-bool integers in ``[0, 2**31 - 1]`` for Philox4x32-7

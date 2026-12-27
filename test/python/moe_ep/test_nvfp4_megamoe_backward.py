@@ -2188,8 +2188,12 @@ def test_nvfp4_megamoe_fixed_dw_fallback_and_deferred_wgrad():
 
         # Pass fresh live dw buffers until fixed_dw fallback activates.
         live_dws = [(torch.empty_like(init_dw1), torch.empty_like(init_dw2)) for _ in range(10)]
-        for dw1_tmp, dw2_tmp in live_dws:
-            op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout, dw1=dw1_tmp, dw2=dw2_tmp, forward_weights=fw)
+        # A warmup under inference mode must not make the plan's buffers read-only
+        # for subsequent accumulation outside that mode.
+        with torch.inference_mode():
+            for dw1_tmp, dw2_tmp in live_dws:
+                op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout, dw1=dw1_tmp, dw2=dw2_tmp, forward_weights=fw)
+            inference_dw2 = torch.empty_like(init_dw2)
         assert state._eager_dw_evictions >= 4
         assert state._fixed_dw is not None
 
@@ -2218,6 +2222,12 @@ def test_nvfp4_megamoe_fixed_dw_fallback_and_deferred_wgrad():
         assert torch.equal(def_ov_2, ref_dw2_ov)
         assert torch.equal(def_acc_1, ref_dw1_acc)
         assert torch.equal(def_acc_2, ref_dw2_acc)
+
+        # Check both targets before copying either staged gradient back.
+        untouched = init_dw1.clone()
+        with pytest.raises(RuntimeError, match="inference"):
+            op.training_wgrad(wgrad_ops, dw1=untouched, dw2=inference_dw2, accumulate=False)
+        assert torch.equal(untouched, init_dw1)
 
         # Further ephemeral dw buffers must trigger ZERO graph captures and remain bitwise identical.
         captures = 0
