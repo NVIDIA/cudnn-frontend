@@ -1620,7 +1620,6 @@ def _sm107_paged_d256_decode_facts(**over):
         dict(h_q=2),  # MHA: not measured
         dict(h_q=36, h_kv=8),  # a partial group
         dict(d_qk=128, d_v=128),  # the d128 flavor has no paged decode tile on cc 10.7
-        dict(d_qk=192, d_v=128),
         dict(dtype=cudnn.data_type.FLOAT),
         dict(wants_stats=True),
         dict(has_sink=True),
@@ -1642,7 +1641,6 @@ def _sm107_paged_d256_decode_facts(**over):
         "mha",
         "partial_group",
         "d128",
-        "d192",
         "fp32",
         "stats",
         "sink",
@@ -1674,6 +1672,8 @@ def test_sm107_paged_d256_decode_tile_shard_stays_inside_its_measured_shape(outs
         # dense K/V leaves the shard: the dense d256 decode arm leads this cell (64 planned CTAs)
         assert placement.place(spec, _sm107_paged_d256_decode_facts(b=32, has_paged_kv=False, page_size=0, padded=False)) == placement.LEAD
         assert placement.place(spec, _sm107_paged_d256_decode_facts(b=32, h_q=64)) == placement.LEAD  # group 32 inside its band (64 units x 8k)
+        # paged bf16 d192 x 128 decode leaves the shard: study sm107_decode_q1_20261226 (table) leads it
+        assert placement.place(spec, _sm107_paged_d256_decode_facts(b=32, d_qk=192, d_v=128)) == placement.LEAD
         assert placement.place(spec, _sm107_paged_d256_decode_facts(b=32, h_q=64, dtype=cudnn.data_type.HALF)) == placement.LEAD  # its f16 twin
         assert placement.place(spec, _sm107_paged_d256_decode_facts(b=32, dtype=cudnn.data_type.HALF)) == placement.LEAD
         assert placement.place(spec, _sm107_paged_d256_decode_facts(b=32, page_size=32)) == placement.LEAD

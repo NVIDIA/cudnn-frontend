@@ -2771,6 +2771,12 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "q1", "paged", "none", False, "gqa", True): Entry("always", None, "sm107_decode_q1_20261112"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", False): Entry("always", None, "sm107_decode_q1_20261112"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", True): Entry("always", None, "sm107_decode_q1_20261112"),
+    # study sm107_decode_q1_20261226 (208 / 216-SM Rubin, cuDNN 9.30.0.32; benchmark/attention_inference's generation graph, s_q == 1,
+    # bf16: 588 cells of the near-best fixture re-timed, constrained single-feature fit, then a 192-cell seeded holdout off the train
+    # lattice scored once). Only the paged d192 x 128 GQA twin passed: 10 changed holdout cells at 0.639 of the measured default,
+    # worst 0.914. The other head pairs keep their hand rules.
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 128), "q1", "paged", "none", False, "gqa", False): Entry("always", None, "sm107_decode_q1_20261226"),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 128), "q1", "paged", "none", False, "gqa", True): Entry("always", None, "sm107_decode_q1_20261226"),
     # study sm107_d128_paged_q1_lead_20261223 (212-SM Rubin, cuDNN 9.30.0, FE 7c9dd7e478; paged dense-Q d128 s_q == 1 over the
     # split-KV decode model of sm107_d128_decode_split_partials_20261223; GQA 4-16, h_kv 1-8, b 1-64, KV 4k-131k on and off the tile,
     # page 16 / 32 / 64; 360 train cells, constrained fit): one parallel tile from KV 2^15 leads (changed train 0.741, worst 1.013);
