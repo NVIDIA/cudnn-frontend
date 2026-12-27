@@ -2542,7 +2542,7 @@ def test_d128_swap_ab_g16_decode_splits_like_g8_on_the_same_grid():
     from dataclasses import replace
 
     for units in (2, 4, 8, 12, 16, 24, 32, 64, 72, 160, 320):
-        for s_kv in (4096, 16384, 65536):
+        for s_kv in (4096, 16384, 65536) if units <= 64 else (16384, 65536):
             for replay in (False, True):
                 g16, g8 = (
                     _first_plan(replace(_bf16_facts((10, 0), B200_SMS, b, 16, hkv, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay))

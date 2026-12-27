@@ -872,10 +872,11 @@ def test_d128_swap_ab_sets_outside_the_measured_decode_keep_the_split16_bound():
 
 
 def test_d128_swap_ab_single_token_decode_reduces_four_chunks_up_to_one_resident_wave():
-    """Clusters of four stay resident below the two-CTA wave of 296 slots on 148 SMs, so the single-token full-cache decode
-    reduces four chunks in-launch up to 64 units and takes the two launches at 72; an MTP set keeps its 128-unit bound."""
+    """Clusters of four do not all stay resident at 72 units x 4 chunks on 148 SMs (the two-CTA wave of 296 slots does), so the
+    single-token full-cache decode reduces four chunks in-launch up to 68 units and takes the two launches at 72; an MTP set
+    keeps its 128-unit bound."""
     k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=4)
-    assert [heur.fused_selected(d128_swap_facts(b, heads=(32, 8)), k) for b in (8, 9)] == [True, False]
+    assert [heur.fused_selected(d128_swap_facts(b, heads=(16, 2)), k) for b in (34, 36)] == [True, False]
     assert [heur.fused_selected(d128_swap_facts(b, heads=(8, 1), s_q=2), k) for b in (72, 128, 129)] == [True, True, False]
 
 
