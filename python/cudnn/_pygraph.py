@@ -75,6 +75,15 @@ def _default_backend_handle() -> int:
 _IN_DEVICE_SCOPE: contextvars.ContextVar = contextvars.ContextVar("cudnn_pygraph_in_device_scope", default=False)
 
 
+def _refuse_lazy_bits(data: Any, uid: int) -> None:
+    """Refuse a torch view with the lazy negative / conjugate bit: its memory holds the opposite values. The native
+    reader applies the same rule to the buffers it reads."""
+    for bit, remedy in (("is_neg", "negative bit set (resolve it with .resolve_neg())"), ("is_conj", "conjugate bit set (resolve it with .resolve_conj())")):
+        probe = getattr(data, bit, None)
+        if probe is not None and probe():
+            raise ValueError(f"the buffer for tensor uid {uid} is a lazy view whose memory holds the opposite values: it has the {remedy}")
+
+
 def _device_scope(handle: Any, stream: Any = None):
     """Scope device facts and JIT builds to ``handle``'s GPU (no device scope without a handle) and
     to the green-context partition of ``stream`` (default: the handle's, else the caller's)."""
@@ -2929,6 +2938,8 @@ class pygraph:
                 continue
             if type(data) is int:
                 from_graph.append(i)
+            else:
+                _refuse_lazy_bits(data, order[i])
             ptr, tensor, (dev_type, dev_id), observed = self._describe_observed(data, order[i])
             if (observed is not None and observed < 0) or any(extent < 0 for extent in tensor.dim):
                 raise ValueError(f"the buffer for tensor uid {order[i]} reports a negative size")
