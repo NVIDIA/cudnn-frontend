@@ -525,6 +525,8 @@ def _compile_pointer_host(entry, module, params, geometry, swa_window, right_bou
         *((cute.runtime.make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),) if params.split_kv > 1 else ()),
         options="--enable-tvm-ffi",
         cache_key=cache_key,
+        # The caller's key carries every device fact its kernel bakes (a baked SM count is a key value: one entry per part).
+        portable=True,
         symbol="frost_sdpa_fwd",
     )
 
@@ -876,6 +878,8 @@ def compile_thd_host(
         *extra,
         options="--enable-tvm-ffi" + (f" --gpu-arch={gpu_arch}" if gpu_arch else ""),
         cache_key=key,
+        # The caller's key carries every device fact its kernel bakes (a baked SM count is a key value: one entry per part).
+        portable=True,
         symbol="frost_sdpa_fwd_thd",
     )
     fn = positional_entry(artifact)

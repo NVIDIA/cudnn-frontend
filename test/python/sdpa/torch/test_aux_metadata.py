@@ -269,6 +269,28 @@ def test_forward_metadata_explicit_operand_target(monkeypatch):
     assert observed == [f"--enable-tvm-ffi --gpu-arch sm_{major}{minor}"]
 
 
+def test_forward_metadata_entry_is_shared_by_every_gpu_of_the_part(tmp_path, monkeypatch):
+    """The compiled object targets an arch, not an ordinal: another GPU of the same part loads it from disk."""
+    _require_prepared()
+    from cudnn.frost import compiled_cache as cc
+    from cudnn.sdpa.fwd.kernels import forward_metadata as kernel
+
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "0")
+    major, minor = torch.cuda.get_device_capability()
+    dtypes, arch = ("torch.int64", None, None), f"sm_{major}{minor}"
+    kernel.compile_metadata.cache_clear()
+    cc.set_cache_dir(tmp_path)
+    try:
+        kernel.compile_metadata(dtypes, 0, arch)
+        before = cc.stats()
+        kernel.compile_metadata(dtypes, 1, arch)
+        after = cc.stats()
+    finally:
+        cc.set_cache_dir(None)
+        kernel.compile_metadata.cache_clear()
+    assert after["hits"] == before["hits"] + 1 and after["misses"] == before["misses"]
+
+
 @pytest.mark.parametrize("device", [0, 1])
 def test_forward_metadata_operand_device_and_stream(device):
     if torch.cuda.device_count() < 2:
