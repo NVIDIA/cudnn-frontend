@@ -25,6 +25,7 @@ def _case(
     stats=True,
     stats_log2=False,
     sink=False,
+    bias_rows=None,
 ):
     torch.manual_seed(381)
     b, h, hk, sq, sk = 2, 4, 2, 67, 139
@@ -41,7 +42,7 @@ def _case(
             tensors[name] = g.tensor_like(buf, name=name)
             vp[tensors[name]] = buf
     bdtype = torch.float32 if bias_fp32 else dtype
-    raw = torch.randn(*broadcast, sq, 144, dtype=bdtype, device="cuda") * 1.5
+    raw = torch.randn(*broadcast, sq if bias_rows is None else bias_rows, 144, dtype=bdtype, device="cuda") * 1.5
     bufs["bias"], storage["bias"] = raw[..., :sk], raw
     if wide_bias:
         stride = list(bufs["bias"].stride())
@@ -315,6 +316,15 @@ def test_frost_sm120_bias_mask_composition(dtype, mask):
     bufs["bias"][:, :, 0, :] = -float("inf")
     g.execute(vp, ws)
     _check(bufs, storage, mask)
+
+
+@pytest.mark.parametrize("dtype,broadcast", [(torch.bfloat16, (1, 1)), (torch.float16, (2, 1))])
+def test_frost_sm120_bias_key_row(dtype, broadcast):
+    """A bias declared with one query row ``[1|B, 1, 1, S_kv]`` (TransformerEngine's 111s form) adds that row to every query."""
+    g, vp, ws, bufs, _, storage = _case(dtype, True, broadcast, "causal", bias_rows=1)
+    assert tuple(bufs["bias"].shape[2:]) == (1, 139)
+    g.execute(vp, ws)
+    _check(bufs, storage, "causal")
 
 
 @pytest.mark.parametrize("wide_bias,broadcast", [(1, (2, 1)), (2, (1, 4))])
