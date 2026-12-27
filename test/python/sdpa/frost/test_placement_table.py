@@ -90,7 +90,7 @@ def test_entries_are_well_formed_and_name_known_rows():
             mask in ("none", "window", "window_narrow", "causal_br", "causal_tl")
             and isinstance(sink, bool)
             and (
-                group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache", "gqa_fill")
+                group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache", "gqa_fill", "gqa_wide")
                 or _SM120_PLAN_GROUP.fullmatch(group)
             )
         )
@@ -107,6 +107,7 @@ def test_entries_are_well_formed_and_name_known_rows():
             or sm100_window_q1
             or sm107_paged_thd
         ), key
+        assert group != "gqa_wide" or (row, heads, phase, layout) == ("sdpa_fwd_prefill_sm100", (64, 64), "q1", "paged"), key
         assert group != "gqa_long_cache" or (row, heads, layout, mask, kv_off_tile) == ("sdpa_fwd_prefill_sm100", (192, 128), "dense", "window", False), key
         assert isinstance(kv_off_tile, bool)
         assert entry.direction in ("always", "never", "ge", "le") and entry.study
@@ -254,6 +255,14 @@ def test_kv_off_the_tile_is_its_own_class_with_its_own_entry():
             continue
         twin = key[:-1] + (not key[-1],)
         assert twin in pt.TABLE or twin in pt.HAND_RULE_SIDES, key
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("h_q, h_kv, group", [(32, 4, "gqa"), (64, 8, "gqa"), (64, 4, "gqa_wide"), (128, 4, "gqa_wide")])
+def test_sm100_q1_paged_d64_wide_groups_key_apart(h_q, h_kv, group):
+    """cc 10.0 paged single-row D64 decode keys whole packs of 16 or more heads apart of smaller groups, each class with its own entry."""
+    key = pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=64, d_v=64))
+    assert key[8] == group and key in pt.TABLE, key
 
 
 @pytest.mark.L0

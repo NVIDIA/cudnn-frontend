@@ -1013,6 +1013,8 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # sm100_d128_window_prefill_unpacked_20261118 failed (1.04, worst 1.11; its bf16 twins lose there too) and is not transferred.
     # sm100_q1_paged_d64_d128_v2_20261227: its 144 holdout cells timed in f16 (B200, cuDNN 9.24.0.43, cold) passed the bf16 rules'
     # net-value bar on both D64 class sides (changed-cell geomean 0.938 / 0.888, net time saved > 0).
+    # sm100_q1_paged_d64_wide_group_v3_20261227: its 96 holdout cells timed in f16 (same board and backend) passed the same bar on both
+    # sides (changed-cell geomean 0.603 / 0.617, no losing cell).
     ("sdpa_fwd_prefill_sm100", "f16"): (
         "bf16",
         frozenset(
@@ -1030,6 +1032,7 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm100_paged_unpacked_short_q_20261128",
                 "sm100_prefill_d192_gaps_20261118",
                 "sm100_q1_paged_d64_d128_v2_20261227",
+                "sm100_q1_paged_d64_wide_group_v3_20261227",
                 "sm100_swa_prefill_20261031",
                 "sm100_window_decode_v2_20261121",
                 "sm103_swa_prefill_20261031",
@@ -1261,12 +1264,13 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa", True): Entry(
         "le", 30.427, "sm100_q1_paged_d64_d128_v2_20261227", "cost", ("ge", 9.908, "kv")
     ),
-    # Whole packs at GQA group >= 16 (`_sm100_q1_paged_d64_wide_group`) inherit the same rules until a study fits them apart.
+    # study sm100_q1_paged_d64_wide_group_v3_20261227 (B200 1000 W, cold timing, cuDNN 9.24.0.43 fit, 9.24 + 9.30.0.32 holdout, GB200 check):
+    # whole packs at GQA group >= 16 (`_sm100_q1_paged_d64_wide_group`); FROST leads the whole class.
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa_wide", False): Entry(
-        "le", 29.181, "sm100_q1_paged_d64_d128_v2_20261227", "cost", ("ge", 9.989, "kv")
+        "always", None, "sm100_q1_paged_d64_wide_group_v3_20261227"
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa_wide", True): Entry(
-        "le", 30.427, "sm100_q1_paged_d64_d128_v2_20261227", "cost", ("ge", 9.908, "kv")
+        "always", None, "sm100_q1_paged_d64_wide_group_v3_20261227"
     ),
     # study sm100_window_decode_v2_20261121: windowed paged single-row decode, each cc fit on its own board (B200 for cc 10.0, B300
     # for cc 10.3). FROST leads between a grid floor and a rows / cost ceiling; partial packs key apart (`_sm100_window_decode_partial_pack`),
