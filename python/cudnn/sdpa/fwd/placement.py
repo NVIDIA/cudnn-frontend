@@ -1666,7 +1666,7 @@ def place(spec, facts, knobs=None) -> str:
         if measured is not None:
             return LEAD if measured else TRAIL
         if spec.name == "sdpa_fwd_prefill_sm107":
-            return _place_sm107_f16(spec.capabilities, facts)
+            return _place_sm107_f16(spec.capabilities, facts, knobs=knobs)
         if spec.name == "sdpa_fwd_prefill_sm107_mxfp8":
             return _place_sm107_mxfp8(spec.capabilities, facts)
         if spec.name == "sdpa_fwd_prefill_sm100":
@@ -1678,7 +1678,7 @@ def place(spec, facts, knobs=None) -> str:
                 # Historical study queries can still use the old row name. Its
                 # class and hand-rule fallback must use the same policy domain.
                 spec = sm100_legacy_policy_spec()
-            return _place_sm100_f16(spec.capabilities, facts)
+            return _place_sm100_f16(spec.capabilities, facts, knobs=knobs)
         if spec.name == "sdpa_fwd_prefill_sm120":
             return _place_sm120_f16(spec.capabilities, facts)
         if spec.name == "sdpa_fwd_prefill_sm90":
@@ -1831,7 +1831,7 @@ def _sm107_verdict(caps: Capabilities, facts, key) -> str:
     return _place_sm107_f16(caps, facts, key)
 
 
-def _place_sm107_f16(caps: Capabilities, facts, key=None) -> str:
+def _place_sm107_f16(caps: Capabilities, facts, key=None, knobs=None) -> str:
     from cudnn.sdpa import placement_table
     from .heuristics import _prefer_paged_d256_lpt, nonpaged_thd_split_choice, paged_d256_prefix_launch, paged_thd_split_choice
 
@@ -1886,9 +1886,13 @@ def _place_sm107_f16(caps: Capabilities, facts, key=None) -> str:
         return LEAD
     if _prefer_paged_d256_lpt(facts):
         return LEAD
+    unsplit = hasattr(knobs, "split_kv") and knobs.split_kv in (None, 1)
     # A full first wave can still favor FROST even when splitting adds cost.
-    # Share the qualified prefix envelope with candidate generation.
-    if paged_d256_prefix_launch(caps, facts) is not None or nonpaged_thd_split_choice(caps, facts)[0] > 1 or paged_thd_split_choice(caps, facts)[0] > 1:
+    # Share the qualified prefix envelope with candidate generation; skip split-only
+    # LEAD checks when placing an explicitly unsplit candidate plan.
+    if paged_d256_prefix_launch(caps, facts) is not None or (
+        not unsplit and (nonpaged_thd_split_choice(caps, facts)[0] > 1 or paged_thd_split_choice(caps, facts)[0] > 1)
+    ):
         return LEAD
     if _d128_one_decode_tile_wave(caps, facts):
         return LEAD
@@ -2813,19 +2817,21 @@ def _sm100_paged_d192x128_behind_fast_backend(facts) -> bool:
     return bool(facts.device_sm_count) and -(-facts.s_q // 128) * facts.b * facts.h_q > facts.device_sm_count
 
 
-def _place_sm100_f16(caps: Capabilities, facts) -> str:
+def _place_sm100_f16(caps: Capabilities, facts, knobs=None) -> str:
     from .heuristics import _prefer_thd_pack_gqa, nonpaged_thd_split_choice, paged_thd_split_choice, sm100_paged_tail_split_domain
 
     if facts.device_cc == (11, 0):
         return TRAIL  # Thor: offered after the backend plans
+    unsplit = hasattr(knobs, "split_kv") and knobs.split_kv in (None, 1)
     # The prepared single-CTA split removes the underfilled paged D128 launch, and the packed split the underfilled
-    # D64 / D256 one. Placement and the concrete split share one bounded rule.
-    if paged_thd_split_choice(caps, facts)[0] > 1:
+    # D64 / D256 one. Placement and the concrete split share one bounded rule; skip split-only LEAD checks when
+    # placing an explicitly unsplit candidate plan.
+    if not unsplit and paged_thd_split_choice(caps, facts)[0] > 1:
         return LEAD
     if facts.d_qk == 256 and facts.h_q == facts.h_kv and sm100_paged_tail_split_domain(caps, facts):
         # Unsplit too: FROST's D256 pair tile ran 0.45-0.51 of the backend on every MHA prefix of study sm100_paged_split_v2_20261112.
         return LEAD
-    if nonpaged_thd_split_choice(caps, facts)[0] > 1:
+    if not unsplit and nonpaged_thd_split_choice(caps, facts)[0] > 1:
         return LEAD
     if _sm100_paged_gqa_prefill(facts) or _sm100_paged_full_square(facts) or _sm100_paged_d128_prefix(facts) or _sm100_paged_mha_prefill(facts):
         return LEAD

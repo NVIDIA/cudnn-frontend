@@ -6479,9 +6479,18 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     rest = [p for p in ours if p not in last]
     if not rest:
         return [BACKEND, LAST_RESORT] + last
-    spec = next(s for s in ENGINE_SPECS if offered.get(s.name) == rest[0].engine_id)
-    position = place(spec, facts, rest[0].knobs) if spec.capabilities.implementation else place(spec, facts)
-    placed = rest + [BACKEND] if position == LEAD else [BACKEND] + rest
+
+    def _position(plan: PlanConfig) -> str:
+        spec = spec_of[plan.engine_id]
+        return place(spec, facts, plan.knobs) if spec.capabilities.implementation else place(spec, facts)
+
+    if _position(rest[0]) != LEAD:
+        placed = [BACKEND] + rest
+    else:
+        leading, trailing = [rest[0]], []
+        for plan in rest[1:]:
+            (leading if _position(plan) == LEAD else trailing).append(plan)
+        placed = leading + [BACKEND] + trailing
     return placed + [LAST_RESORT] + last if last else placed
 
 

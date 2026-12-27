@@ -2191,3 +2191,104 @@ def test_sm100_paged_d512_decode_leads_on_the_swap_ab_tile():
     off = (dict(h_q=64), dict(dtype=cudnn.data_type.HALF), dict(device_cc=(10, 3)), dict(page_size=4))
     for over in off:
         assert not placement._sm100_d512_swap_ab_decode_lead(spec, _facts(**{**small, **over})), over
+
+
+def _sm100_paged_bf16_d128_facts(b, h_q, h_kv, s_q=64, s_kv=8192, page_size=32):
+    pool = _hnd_pool(h_kv, page_size, d=128)
+    return _sm107_paged_facts(
+        b=b,
+        h_q=h_q,
+        h_kv=h_kv,
+        s_q=s_q,
+        s_kv=s_kv,
+        page_size=page_size,
+        dtype_o=cudnn.data_type.BFLOAT16,
+        k_t=pool,
+        v_t=pool,
+        device_cc=(10, 0),
+        device_sm_count=148,
+        max_total_seq_len_q=b * s_q,
+    )
+
+
+def _assert_split_before_backend_unsplit_after(facts):
+    ours = heuristics.recommend("A", facts, _OFFERED)
+    assert (ours[0].knobs.split_kv or 1) > 1
+    assert any((p.knobs.split_kv or 1) <= 1 for p in ours[1:])
+    plans = heuristics.propose("A", facts, _OFFERED)
+    assert sum(is_backend_block(p) for p in plans) == 1
+    be_idx = next(i for i, p in enumerate(plans) if is_backend_block(p))
+    assert all((p.knobs.split_kv or 1) > 1 for p in plans[:be_idx])
+    assert all((p.knobs.split_kv or 1) <= 1 for p in plans[be_idx + 1 :])
+    assert plans[:be_idx] + plans[be_idx + 1 :] == ours
+    return ours
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("b,h_q,h_kv,raise_cap", [(64, 16, 8, False), (128, 64, 32, True), (256, 16, 8, True)])
+def test_propose_places_trailing_unsplit_runner_ups_behind_backend(monkeypatch, b, h_q, h_kv, raise_cap):
+    """When a split plan leads on a paged SM100 D128 G2 graph whose unsplit runner-ups trail, BACKEND sits between them."""
+    if raise_cap:
+        monkeypatch.setattr(heuristics, "SM100_PAGED_D128_PACKED_SPLIT_BYTES", 1 << 32)
+    facts = _sm100_paged_bf16_d128_facts(b, h_q, h_kv)
+    ours = _assert_split_before_backend_unsplit_after(facts)
+
+    spec_of = {s.name: s for s in heuristics.ENGINE_SPECS}
+    id_to_name = {v: k for k, v in _OFFERED.items()}
+    unsplit = next(p for p in ours if (p.knobs.split_kv or 1) <= 1)
+    assert placement.place(spec_of[id_to_name[unsplit.engine_id]], facts, unsplit.knobs) == placement.TRAIL
+    assert placement.place(spec_of[_SM100], facts) == placement.LEAD
+
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    assert heuristics.propose("A", facts, _OFFERED) == ours + [BACKEND]
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_propose_keeps_leading_unsplit_runner_ups_ahead_of_backend():
+    """On a paged SM100 D128 G4 prefix where unsplit plans also lead, all candidates stay ahead of BACKEND."""
+    facts = _sm100_paged_bf16_d128_facts(16, 16, 4)
+    ours = heuristics.recommend("A", facts, _OFFERED)
+    assert (ours[0].knobs.split_kv or 1) > 1
+    assert any((p.knobs.split_kv or 1) <= 1 for p in ours[1:])
+    assert heuristics.propose("A", facts, _OFFERED) == ours + [BACKEND]
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_propose_keeps_backend_first_when_primary_trails(monkeypatch):
+    """When rest[0] trails, propose keeps [BACKEND] + rest even if a later candidate would lead."""
+    facts = _sm100_paged_bf16_d128_facts(128, 64, 32)
+    ours = heuristics.recommend("A", facts, _OFFERED)
+    assert heuristics.propose("A", facts, _OFFERED) == [BACKEND] + ours
+
+    plans = [PlanConfig(_OFFERED[_SM100], object()), PlanConfig(_OFFERED[_SM100], object())]
+    monkeypatch.setattr(heuristics, "recommend", Mock(return_value=plans))
+    verdicts = iter([placement.TRAIL, placement.LEAD])
+    monkeypatch.setattr(placement, "place", lambda *args: next(verdicts))
+    assert heuristics.propose("A", _facts(), {_SM100: _OFFERED[_SM100]}) == [BACKEND] + plans
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_propose_places_sm107_trailing_unsplit_runner_ups_behind_backend():
+    """On an SM107 nonpaged THD graph where only the split choice leads, unsplit runner-ups sit behind BACKEND."""
+    facts = _facts(
+        b=1,
+        h_q=16,
+        h_kv=4,
+        s_q=64,
+        s_kv=8192,
+        d_qk=128,
+        d_v=128,
+        dtype=cudnn.data_type.BFLOAT16,
+        dtype_o=cudnn.data_type.BFLOAT16,
+        causal=True,
+        bottom_right=True,
+        thd=True,
+        device_cc=(10, 7),
+        device_sm_count=216,
+        max_total_seq_len_q=64,
+    )
+    _assert_split_before_backend_unsplit_after(facts)
