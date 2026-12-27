@@ -917,7 +917,8 @@ def test_sm120_paged_mtp_body_small_launch_leads_on_the_packed_split():
 def test_sm120_paged_mtp_d192x128_past_the_decode_tile_leads_frost():
     """SM120 paged D192 / V128 MTP whose packed rows pass the decode tile, causal bottom-right or unmasked: FROST leads the backend
     exactly when its first plan packs the group; a small launch leads with the packed KV split on the smallest packed tile holding the
-    rows at its narrowest KV tile, a filled launch keeps its unsplit first plan; a window, a sink or FP8 K/V leave the domain."""
+    rows at its narrowest KV tile, a filled launch keeps its unsplit first plan; a window, a sink, FP8 K/V or GB10 (cc 12.1, unmeasured)
+    leave the domain."""
     from cudnn.sdpa.fwd import placement
 
     spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
@@ -946,7 +947,7 @@ def test_sm120_paged_mtp_d192x128_past_the_decode_tile_leads_frost():
             assert knobs.tile_n == min(same_tile), (h_q, h_kv, s_q, b, mask)
     knobs, lead, _ = first(h_q=128, h_kv=8, s_q=6, b=16, s_kv=163947, page_size=64, **masks[1])
     assert not knobs.pack_gqa and not lead
-    for over in (dict(window_left=1023), dict(has_sink=True), dict(kv_dtype=cudnn.data_type.FP8_E4M3)):
+    for over in (dict(window_left=1023), dict(has_sink=True), dict(kv_dtype=cudnn.data_type.FP8_E4M3), dict(device_cc=(12, 1), device_sm_count=48)):
         facts = _facts(**{**base, "h_q": 64, "h_kv": 4, "s_q": 4, "causal": True, "bottom_right": True, **over})
         assert not heur._sm120_paged_mtp_d192x128(facts), over
 

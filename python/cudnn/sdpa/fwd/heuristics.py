@@ -1476,13 +1476,15 @@ def _sm120_paged_mtp_off_decode(facts) -> bool:
 
 
 def _sm120_paged_mtp_d192x128(facts) -> bool:
-    """Dense-Q paged D192 / V128 MTP whose packed rows pass the decode tile (``s_q * G`` past 32), unmasked or bottom-right causal, over
-    same-dtype K/V: the packed KV split on the smallest tile holding the rows leads it (:func:`_sm120_paged_body_split`) and FROST leads
-    the backend there (``placement._sm120_paged_dense_q_lead``)."""
+    """Dense-Q paged D192 / V128 MTP on cc 12.0 whose packed rows pass the decode tile (``s_q * G`` past 32), unmasked or bottom-right
+    causal, over same-dtype K/V: the packed KV split on the smallest tile holding the rows leads it (:func:`_sm120_paged_body_split`) and
+    FROST leads the backend there (``placement._sm120_paged_dense_q_lead``). Measured on RTX PRO 6000 only, so GB10 (cc 12.1) keeps
+    the prior order."""
     from .placement import DECODE_SHAPED_MAX_S_Q
 
     return (
-        facts.has_paged_kv
+        tuple(facts.device_cc or ()) == (12, 0)
+        and facts.has_paged_kv
         and not (facts.thd or facts.is_fp8 or facts.is_mxfp8)
         and (facts.d_qk, facts.d_v) == (192, 128)
         and 0 < facts.h_kv
