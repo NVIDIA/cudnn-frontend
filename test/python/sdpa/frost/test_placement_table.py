@@ -614,18 +614,20 @@ def test_square_only_backward_entry_answers_only_full_length_squares(monkeypatch
 
 
 @pytest.mark.L0
-def test_causal_window_only_backward_entry_answers_only_causal_windows(monkeypatch):
+@pytest.mark.parametrize("row, cc, window_left", [("sdpa_bwd_sm80", (8, 0), 1023), ("sdpa_bwd_sm80", (8, 0), 255), ("sdpa_bwd_sm89", (8, 9), 1023)])
+def test_causal_window_only_backward_entry_answers_only_causal_windows(monkeypatch, row, cc, window_left):
     """A backward entry whose study timed causal windows only does not answer a left-only window of its class: the row trails the
     backend there."""
     import dataclasses
 
     from cudnn.sdpa.bwd import heuristics as H
 
-    spec = next(s for s in H.ENGINE_SPECS if H._placement_row(s) == "sdpa_bwd_sm80")
-    causal = _facts(b=1, h_q=32, h_kv=8, s_q=4096, s_kv=4096, d_qk=128, d_v=128, has_paged_kv=False, is_backward=True, device_cc=(8, 0))
-    causal = dataclasses.replace(causal, causal=True, window_left=1023, deterministic=True)
+    spec = next(s for s in H.ENGINE_SPECS if H._placement_row(s) == row)
+    causal = _facts(b=1, h_q=32, h_kv=8, s_q=4096, s_kv=4096, d_qk=128, d_v=128, has_paged_kv=False, is_backward=True, device_cc=cc)
+    causal = dataclasses.replace(causal, causal=True, window_left=window_left, deterministic=True)
     key = pt.class_key(H._placement_row(spec), causal)
-    _install(monkeypatch, {key: pt.Entry("always", None, H.CAUSAL_WINDOW_ONLY_STUDIES[0] + "synthetic")})
+    study = next(p for p in H.CAUSAL_WINDOW_ONLY_STUDIES if p.startswith(row[len("sdpa_bwd_") :]))
+    _install(monkeypatch, {key: pt.Entry("always", None, study + "synthetic")})
     left_only = dataclasses.replace(causal, causal=False)
     assert key is not None and pt.class_key(H._placement_row(spec), left_only) == key
     assert H._leads(spec, causal) is True
