@@ -1840,6 +1840,8 @@ def test_sm90_bounded_thd_leads_a_loose_kv_declaration_at_any_declared_batch(mon
 def test_sm100_bounded_thd_decode_and_short_q_lead_at_any_declared_batch(h_q, h_kv, s_q):
     """FlashInfer's THD override form on B200 (no total-Q bound, declared S_kv 65536) declared at a decode or short-Q extent runs
     a FROST plan first whatever the declared batch, ahead of the backend's engine 10."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
     graph = dict(h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=65536, thd=True, padded=True, shape_overrides=True, backend_lead_engine=10)
 
     def frost_first(b, **over):
@@ -1847,6 +1849,8 @@ def test_sm100_bounded_thd_decode_and_short_q_lead_at_any_declared_batch(h_q, h_
         return bool(plans) and not is_backend_block(plans[0])
 
     assert all(frost_first(b) for b in (1, 8, 32, 128, 4096))
+    quantized = [spec for spec in ENGINE_SPECS if spec.capabilities.sm_lo == 100 and (spec.capabilities.is_fp8 or spec.capabilities.is_mxfp8)]
+    assert quantized and all(placement.place(spec, _facts(b=8, **graph)) == placement.TRAIL for spec in quantized)
 
 
 @pytest.mark.L0

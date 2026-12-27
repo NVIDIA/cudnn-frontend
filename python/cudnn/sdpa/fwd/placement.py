@@ -2826,6 +2826,7 @@ def _sm100_thd_override_short_q_lead(spec, facts) -> bool:
     group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
     return (
         _sm100_f16(spec.capabilities, facts)
+        and not (spec.capabilities.is_fp8 or spec.capabilities.is_mxfp8)
         and facts.device_cc == (10, 0)
         and facts.dtype == cudnn.data_type.BFLOAT16
         and facts.thd
