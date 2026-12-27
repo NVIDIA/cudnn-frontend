@@ -126,14 +126,17 @@ def _leads(spec: EngineSpec, facts) -> bool:
     still trail the backend there.
 
     A measured entry in ``cudnn.sdpa.placement_table`` answers first, except where its study is in :data:`SQUARE_ONLY_STUDIES`
-    and the graph is not a full-length square; the rules above decide every other graph."""
+    and the graph is not a full-length square, or in :data:`CAUSAL_WINDOW_ONLY_STUDIES` and its window has no causal right bound;
+    the rules above decide every other graph."""
     from cudnn.sdpa import placement_table
 
     name = policy_name(spec)
     row = _placement_row(spec)
     measured = placement_table.lookup(row, facts)
     entry = placement_table.matched_entry(row, facts) if measured is not None else None
-    if entry is not None and entry.study.startswith(SQUARE_ONLY_STUDIES) and (facts.s_q != facts.s_kv or _runtime_lengths(facts)):
+    if entry is not None and (
+        entry.study.startswith(SQUARE_ONLY_STUDIES) and (facts.s_q != facts.s_kv or _runtime_lengths(facts)) or _untimed_window(entry, facts)
+    ):
         measured = None
     if measured is not None:
         return measured
@@ -183,17 +186,27 @@ studies timed s_q == s_kv only, and an earlier single-timing sweep had 2 of 200 
 (cc 12.1) studies are not listed: their entries keep answering for non-square graphs as merged."""
 
 
+CAUSAL_WINDOW_ONLY_STUDIES = ("sm80_det_bwd_window_",)
+"""Study name prefixes whose windowed cases all had a causal right bound. ``class_key`` files a left-only window (future keys
+visible) under the same ``window`` mask, so such a graph that one of their entries answers for keeps trailing."""
+
+
+def _untimed_window(entry, facts) -> bool:
+    return entry.study.startswith(CAUSAL_WINDOW_ONLY_STUDIES) and facts.window_left is not None and not facts.causal
+
+
 def _measured_lead(spec: EngineSpec, facts) -> bool:
     """A trail-only row whose class a ``placement_table`` study measured as a lead goes ahead of the backend like any row. A
     BSHD graph with runtime lengths (a padding mask, or ``seq_len_q`` without one) keeps trailing: ``class_key`` files it with
     the full-length graphs its class's study timed and does not see the lengths. A THD graph keys ``thd`` / ``thd_ragged``,
     classes only a study that timed THD graphs answers, so it follows its entry. A non-square graph whose entry comes from a
-    study in :data:`SQUARE_ONLY_STUDIES` keeps trailing too."""
+    study in :data:`SQUARE_ONLY_STUDIES` keeps trailing too, as does a window without a causal right bound whose entry comes from
+    a study in :data:`CAUSAL_WINDOW_ONLY_STUDIES`."""
     from cudnn.sdpa import placement_table
 
     name = _placement_row(spec)
     entry = placement_table.matched_entry(name, facts)
-    if entry is not None and facts.s_q != facts.s_kv and entry.study.startswith(SQUARE_ONLY_STUDIES):
+    if entry is not None and (facts.s_q != facts.s_kv and entry.study.startswith(SQUARE_ONLY_STUDIES) or _untimed_window(entry, facts)):
         return False
     return not _runtime_lengths(facts) and placement_table.lookup(name, facts) is True
 

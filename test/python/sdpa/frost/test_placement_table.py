@@ -614,6 +614,25 @@ def test_square_only_backward_entry_answers_only_full_length_squares(monkeypatch
 
 
 @pytest.mark.L0
+def test_causal_window_only_backward_entry_answers_only_causal_windows(monkeypatch):
+    """A backward entry whose study timed causal windows only does not answer a left-only window of its class: the row trails the
+    backend there."""
+    import dataclasses
+
+    from cudnn.sdpa.bwd import heuristics as H
+
+    spec = next(s for s in H.ENGINE_SPECS if H._placement_row(s) == "sdpa_bwd_sm80")
+    causal = _facts(b=1, h_q=32, h_kv=8, s_q=4096, s_kv=4096, d_qk=128, d_v=128, has_paged_kv=False, is_backward=True, device_cc=(8, 0))
+    causal = dataclasses.replace(causal, causal=True, window_left=1023, deterministic=True)
+    key = pt.class_key(H._placement_row(spec), causal)
+    _install(monkeypatch, {key: pt.Entry("always", None, H.CAUSAL_WINDOW_ONLY_STUDIES[0] + "synthetic")})
+    left_only = dataclasses.replace(causal, causal=False)
+    assert key is not None and pt.class_key(H._placement_row(spec), left_only) == key
+    assert H._leads(spec, causal) is True
+    assert H._leads(spec, left_only) is False
+
+
+@pytest.mark.L0
 def test_sm120_dense_q_long_cache_keys_only_the_classes_its_study_passed(monkeypatch):
     """Past SM120_DENSE_Q_PLAN_LONG_KV a dense-query plan class keys only on a part listed in SM120_DENSE_Q_PLAN_LONG_KV_CLASSES and
     when its (dtype, head dim, group) is listed for that part; the rest keep the shape's class. Up to it every plan class keys."""
