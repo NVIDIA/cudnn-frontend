@@ -291,6 +291,12 @@ def _sm100_q1_paged_decode_partial_pack(row: str, facts) -> bool:
     return pack is not None and 1 < pack < facts.h_q // facts.h_kv
 
 
+def _sm100_q1_paged_d64_wide_group(row: str, facts) -> bool:
+    """A :func:`_sm100_q1_paged_decode` graph at a GQA group of 16 or more: FROST's lead there runs past the cost ceiling where
+    smaller groups trail, so it keys apart."""
+    return _sm100_q1_paged_decode(row, facts) and facts.h_q // max(1, facts.h_kv) >= 16
+
+
 def _sm107_verify_partial_pack(row: str, facts) -> bool:
     """Rubin padded-Q spec-decode verify whose GQA group the row packs only in part (2 of 6 or 10 heads, 4 of 12 per tile): group 6 ran
     1.04-1.09x the backend at b >= 16 where whole packs ran 0.20-0.66 (sm107_d192x128_sink_verify_20261118), so it keys apart."""
@@ -638,6 +644,8 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         group = "gqa_unpacked"
     if group == "gqa" and _sm120_paged_body(row, facts):
         group = "gqa_body"
+    if group == "gqa" and _sm100_q1_paged_d64_wide_group(row, facts):
+        group = "gqa_wide"
     if group in ("gqa", "mha") and phase == "prefill" and layout == "paged" and mask == "causal_br" and not facts.has_sink:
         plan = _sm120_dense_q_plan(row, facts)
         group = f"{group}_{plan}" if plan else group
@@ -1248,6 +1256,13 @@ TABLE: Dict[Tuple, Entry] = {
         "le", 29.181, "sm100_q1_paged_d64_d128_v2_20261227", "cost", ("ge", 9.989, "kv")
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa", True): Entry(
+        "le", 30.427, "sm100_q1_paged_d64_d128_v2_20261227", "cost", ("ge", 9.908, "kv")
+    ),
+    # Whole packs at GQA group >= 16 (`_sm100_q1_paged_d64_wide_group`) inherit the same rules until a study fits them apart.
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa_wide", False): Entry(
+        "le", 29.181, "sm100_q1_paged_d64_d128_v2_20261227", "cost", ("ge", 9.989, "kv")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa_wide", True): Entry(
         "le", 30.427, "sm100_q1_paged_d64_d128_v2_20261227", "cost", ("ge", 9.908, "kv")
     ),
     # study sm100_window_decode_v2_20261121: windowed paged single-row decode, each cc fit on its own board (B200 for cc 10.0, B300
