@@ -1119,9 +1119,13 @@ def _sdpa_kernel(
     # between them run a second trace of the body without it. A runtime ``if`` around the mask is if-converted into
     # predicated-off compares and selects that still issue on every iter. Iters walk kv_right - 1 down to kv_left, so
     # loop counters [0, top_end) are the masked top, [top_end, mid_end) the interior [unmasked_lo, unmasked_hi), and
-    # [mid_end, iter_count) the masked bottom, which only a window produces.
+    # [mid_end, iter_count) the masked bottom, which only a window produces. A paged window launch on the 64-row query
+    # tile (short packed queries) runs one masked phase instead: there the three traces of the body cost more than the
+    # unmasked interior saves, at any window length.
     if cutlass.const_expr(_effective_mask == MASK_NONE):
         loop_phases = ((False, cutlass.Int32(0), iter_count),)
+    elif cutlass.const_expr((_effective_mask & MASK_SWA) != 0 and PARAMS.paged_page_size and tile_m == 64):
+        loop_phases = ((True, cutlass.Int32(0), iter_count),)
     else:
         hi_c = _imin_i32(_imax_i32(unmasked_hi, kv_left), kv_right)
         lo_c = _imin_i32(_imax_i32(unmasked_lo, kv_left), hi_c)

@@ -3,7 +3,7 @@
 
 """The SDPA default dispatch picks a near-best plan on recorded cells.
 
-``placement_cells.json.gz`` holds graph facts plus two timings per cell, as ratios to the faster one: the backend's own
+``placement_cells/`` holds graph facts plus two timings per cell, as ratios to the faster one: the backend's own
 pick (``be``) and the FROST plan ``plan`` that the default dispatch runs (``fr``). Two sources:
 
 - nightly cases (inference and training forward / backward, 16-bit, six boards). Every cell's verdict at its nightly's commit
@@ -29,8 +29,12 @@ them; any choice at least that good passes, including fixing the gap.
 A FROST verdict is priced only while the default's first FROST plan is still ``plan``. A cell whose plan changed (an
 engine, split or tile refit) is stale: it is not priced, and more than ``STALE_BOUND`` of them fails the test. Regenerate
 the fixture with ``benchmark/placement_gen/near_best_cells.py`` (extract -> verdicts at each nightly's commit -> study ->
-freeze -> publish). The checked-in file holds released parts only, with no model names; ``CUDNN_FE_PLACEMENT_CELLS`` (paths
-joined by ``os.pathsep``) adds the private cells of the other parts.
+freeze -> publish). The checked-in cells cover released parts only, with no model names; ``CUDNN_FE_PLACEMENT_CELLS`` (paths
+joined by ``os.pathsep``, shard directories or ``.json.gz`` files) adds the private cells of the other parts.
+
+The fixture is one JSON-lines shard per board and per study (``read_fixture``), so placement PRs that touch different
+studies or cells merge line by line. A shard's first line is its meta, every later line one cell; edit them with
+``near_best_cells.py`` (``shard``), not by hand.
 """
 
 import functools
@@ -53,7 +57,8 @@ from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 # GPU lanes deselect cpu_only_test, so that marker would leave this to the separately gated CPU lane.
 pytestmark = pytest.mark.host_only(100)
 
-FIXTURE = os.path.join(os.path.dirname(__file__), "placement_cells.json.gz")
+FIXTURE = os.path.join(os.path.dirname(__file__), "placement_cells")
+REPLAY_SHARD = "study_replay.jsonl"  # one study-replay commit per line, sorted
 PRIVATE_FIXTURES = "CUDNN_FE_PLACEMENT_CELLS"
 CLASS_GEOMEAN_BOUND = 1.05
 STUDY_CLASS_GEOMEAN_BOUND = 1.10  # study cells cluster at their entry's threshold, where the two legs are close calls
@@ -73,13 +78,44 @@ _SIG = (
 )
 
 
+def read_fixture(path):
+    """``{"meta", "cells"}`` of a shard directory or a ``.json.gz`` file. A board shard's first line is
+    ``{"board", "cc", "sm", "cells"}``, a study shard's ``{"study", "sm", "cells"}``; later lines are cells, in file order.
+    A shard whose cell count is not its head's ``cells`` (truncated or hand-edited) is refused."""
+    if not os.path.isdir(path):
+        with gzip.open(path, "rt") as fh:
+            data = json.load(fh)
+        rows = defaultdict(int)
+        for cell in data["cells"]:
+            rows[cell.get("study")] += 1
+        off = {k: (v.get("cells"), rows[k]) for k, v in data["meta"].get("studies", {}).items() if v.get("cells") != rows[k]}
+        if off:
+            raise ValueError(f"{path}: study heads that do not count their cells: {off}")
+        return data
+    meta, cells = {"studies": {}}, []
+    for name in sorted(n for n in os.listdir(path) if n.endswith(".jsonl")):
+        with open(os.path.join(path, name)) as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        if name == REPLAY_SHARD:
+            meta["study_replay"] = rows
+            continue
+        head, body = rows[0], rows[1:]
+        if head.get("cells") != len(body):
+            raise ValueError(f"{name}: its head counts {head.get('cells')} cells, the shard holds {len(body)}")
+        if "study" in head:
+            meta["studies"][head.pop("study")] = head
+        else:
+            meta[head.pop("board")] = head
+        cells += body
+    return {"meta": meta, "cells": cells}
+
+
 @functools.lru_cache(maxsize=1)
 def _fixture():
     paths = [FIXTURE] + [p for p in os.environ.get(PRIVATE_FIXTURES, "").split(os.pathsep) if p]
     data = {"meta": {"studies": {}}, "cells": []}
     for path in paths:
-        with gzip.open(path, "rt") as fh:
-            part = json.load(fh)
+        part = read_fixture(path)
         data["meta"]["studies"].update(part["meta"].pop("studies", {}))
         data["meta"].update(part["meta"])
         data["cells"] += part["cells"]
@@ -269,15 +305,120 @@ def test_backend_tier_splits_at_the_oldest_supported_backend():
     assert cell_class(dict(_fixture()["cells"][0], backend="9.24.0.43")) != cell_class(dict(_fixture()["cells"][0], backend="9.29.0.40"))
 
 
-@pytest.mark.L0
-def test_fixture_operands_round_trip_their_page_pools_and_port_dtypes():
-    """The builder writes each paged K / V with its recorded pool size and each port with its own dtype; the reader returns both."""
+def _builder():
     import importlib.util
     from pathlib import Path
 
     spec = importlib.util.spec_from_file_location("near_best_cells", Path(__file__).resolve().parents[4] / "benchmark" / "placement_gen" / "near_best_cells.py")
     builder = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(builder)
+    return builder
+
+
+@pytest.mark.L0
+def test_fixture_shards_are_canonical():
+    """Every checked-in shard is exactly what the builder writes for the fixture it holds (meta first, sorted keys, cells in
+    the builder's order), so placement PRs that edit different cells touch different lines."""
+    builder = _builder()
+    data = read_fixture(FIXTURE)
+    boards = {tuple(v["cc"]) for k, v in data["meta"].items() if k not in ("studies", "study_replay")}
+    assert boards == builder.PUBLIC_CC, f"a public part has no board shard, or a board shard is not public: {boards ^ builder.PUBLIC_CC}"
+    files = builder.shard_files(data)
+    on_disk = sorted(os.listdir(FIXTURE))
+    assert sorted(files) == on_disk
+    for name in on_disk:
+        with open(os.path.join(FIXTURE, name)) as fh:
+            assert fh.read() == files[name], f"{name} is not in the builder's form; rewrite it with near_best_cells.py shard"
+
+
+@pytest.mark.L0
+def test_shard_edits_carry_onto_a_fixture_that_moved(tmp_path):
+    """``shard --base``: a branch's edits (a re-priced cell, a new study, a replay commit) land on shards that gained other
+    cells since, and a removed cell the shards no longer hold is refused."""
+    builder = _builder()
+    cell = lambda s_q, fr=1.0, study=None: dict(  # noqa: E731
+        board="study" if study else "gb200",
+        dir="fwd",
+        train=False,
+        facts={"s_q": s_q},
+        be=1.0,
+        fr=fr,
+        dflt="backend",
+        plan="p",
+        backend="9.30",
+        fe="abc1234",
+        fe_timed=True,
+        **({"study": study} if study else {}),
+    )
+    base = {"meta": {"gb200": {"cc": [10, 0], "sm": 152}, "studies": {}, "study_replay": ["r0"]}, "cells": [cell(1), cell(2)]}
+    edited = {
+        "meta": {"gb200": {"cc": [10, 0], "sm": 152}, "studies": {"s_new": {"sm": 152, "cells": 1}}, "study_replay": ["r0", "r1"]},
+        "cells": [cell(1), cell(2, fr=1.2), cell(5, study="s_new")],
+    }
+    moved = dict(base, cells=base["cells"] + [cell(3)])
+    builder.write_shards(moved, str(tmp_path))
+    out = builder.apply_edits(base, edited, read_fixture(str(tmp_path)))
+    assert sorted(map(builder._line, out["cells"])) == sorted(map(builder._line, [cell(1), cell(2, fr=1.2), cell(3), cell(5, study="s_new")]))
+    assert out["meta"]["studies"] == {"s_new": {"sm": 152, "cells": 1}} and out["meta"]["study_replay"] == ["r0", "r1"]
+    builder.write_shards(out, str(tmp_path))
+    assert sorted(os.listdir(tmp_path)) == ["gb200.jsonl", "s_new.jsonl", "study_replay.jsonl"]
+    with pytest.raises(SystemExit, match="not in the current fixture"):
+        builder.apply_edits(base, edited, dict(moved, cells=[cell(1), cell(3)]))
+    other = dict(moved, meta=dict(moved["meta"], studies={"s_new": {"sm": 152, "cells": 1}}), cells=moved["cells"] + [cell(6, study="s_new")])
+    with pytest.raises(SystemExit, match="changed or added too"):
+        builder.apply_edits(base, edited, other)
+
+
+@pytest.mark.L0
+def test_shard_writer_touches_only_its_own_shards(tmp_path):
+    """The writer refuses, before changing anything, a directory holding files it did not write (a raw capture, a file
+    under a shard's name) and an input with no cells; it removes a stale shard of its own."""
+    builder = _builder()
+    data = read_fixture(FIXTURE)
+    small = {"meta": {"a100": data["meta"]["a100"], "studies": {}}, "cells": [c for c in data["cells"] if c["board"] == "a100"][:3]}
+    builder.write_shards(
+        dict(
+            small,
+            meta=dict(small["meta"], studies={"old_study": {"sm": 108, "cells": 1}}),
+            cells=small["cells"] + [dict(small["cells"][0], board="study", study="old_study")],
+        ),
+        str(tmp_path),
+    )
+    assert (tmp_path / "old_study.jsonl").exists()
+    builder.write_shards(small, str(tmp_path))
+    assert sorted(os.listdir(tmp_path)) == ["a100.jsonl"], "a stale shard of the writer's own stays"
+    cell_line = json.dumps(dict(small["cells"][0], board="gb200")) + "\n"
+    foreign = (
+        ("cap_x.jsonl", '{"key": 1, "facts": {}}\n'),
+        ("holdout.json", "{}"),
+        ("gb200.jsonl", '{"key": 2}\n'),
+        ("gb200.jsonl", cell_line),  # a capture whose first line is a cell, not a head
+        ("study_replay.jsonl", '{"key": 3}\n'),
+    )
+    for name, text in foreign:
+        (tmp_path / name).write_text(text)
+        before = {p.name: p.read_text() for p in tmp_path.iterdir()}
+        with pytest.raises(SystemExit, match="not fixture shards"):
+            builder.write_shards(dict(small, meta=dict(small["meta"], gb200=data["meta"]["gb200"])), str(tmp_path))
+        assert {p.name: p.read_text() for p in tmp_path.iterdir()} == before, f"{name}: the refused write changed the directory"
+        (tmp_path / name).unlink()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(SystemExit, match="no fixture cells"):
+        builder.shard(str(empty), str(tmp_path))
+    miscounted = tmp_path / "private.json.gz"
+    with gzip.open(miscounted, "wt") as fh:
+        json.dump({"meta": {"studies": {"old_study": {"sm": 108, "cells": 2}}}, "cells": [dict(small["cells"][0], board="study", study="old_study")]}, fh)
+    with pytest.raises(ValueError, match="do not count their cells"):
+        read_fixture(str(miscounted))
+    miscounted.unlink()
+    assert sorted(os.listdir(tmp_path)) == ["a100.jsonl", "empty"] and (tmp_path / "a100.jsonl").read_text() == builder.shard_files(small)["a100.jsonl"]
+
+
+@pytest.mark.L0
+def test_fixture_operands_round_trip_their_page_pools_and_port_dtypes():
+    """The builder writes each paged K / V with its recorded pool size and each port with its own dtype; the reader returns both."""
+    builder = _builder()
     fp8, bf16 = cudnn.data_type.FP8_E4M3, cudnn.data_type.BFLOAT16
     facts = SdpaGraphFacts(
         device_cc=(10, 0),
@@ -331,7 +472,7 @@ def test_stale_cells_carry_no_weight_in_the_pooled_geomean():
 # FROST plan vs the best FROST plan. ``frost_plan_cells.json.gz`` (built by ``benchmark/placement_gen/frost_plan_cells.py``) holds
 # study-lattice cells, not nightly ones: every FROST plan a first-K study timed on the same inputs, as ratios to the cell's fastest
 # (``plans``), on the board, cuDNN and frontend commit each cell names. The default's first FROST plan is priced from ``plans``
-# whatever the verdict, so a FROST default that runs a slower FROST plan shows here even where placement_cells.json.gz cannot see it.
+# whatever the verdict, so a FROST default that runs a slower FROST plan shows here even where placement_cells/ cannot see it.
 # ``base`` is that regret at the fixture's freeze: every cell stays within max(CELL_BOUND, base), every class's geomean within
 # max(CLASS_GEOMEAN_BOUND, its base geomean). A first plan the cell did not time is unpriced; past FROST_UNPRICED_BOUND, rebuild.
 FROST_FIXTURE = os.path.join(os.path.dirname(__file__), "frost_plan_cells.json.gz")
