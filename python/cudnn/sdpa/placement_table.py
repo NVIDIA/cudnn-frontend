@@ -269,14 +269,15 @@ def _sm100_window_decode_partial_pack(row: str, facts) -> bool:
     return pack is not None and 1 < pack < facts.h_q // facts.h_kv
 
 
-def _sm100_q1_paged_decode(row: str, facts) -> bool:
-    """cc 10.0 unwindowed paged single-row GQA decode at D64 (the part of sm100_q1_paged_d64_d128_v2_20261227's domain that ships)."""
+def _sm100_q1_paged_decode(row: str, facts, thd: bool = False) -> bool:
+    """cc 10.0 unwindowed paged single-row GQA decode at D64 (the part of sm100_q1_paged_d64_d128_v2_20261227's domain that ships),
+    with a padded Q, or with a THD Q when ``thd``."""
     return (
         row == "sdpa_fwd_prefill_sm100"
         and tuple(facts.device_cc or ()) == (10, 0)
         and facts.s_q == 1
         and facts.has_paged_kv
-        and not facts.thd
+        and bool(facts.thd) == thd
         and facts.window_left is None
         and (facts.d_qk, facts.d_v) == (64, 64)
     )
@@ -638,6 +639,8 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         group = "gqa_unpacked"
     if group == "gqa" and _sm120_paged_body(row, facts):
         group = "gqa_body"
+    if group == "gqa" and _sm100_q1_paged_decode(row, facts, thd=True):
+        group = "gqa_thd"  # the study timed padded Q only
     if group in ("gqa", "mha") and phase == "prefill" and layout == "paged" and mask == "causal_br" and not facts.has_sink:
         plan = _sm120_dense_q_plan(row, facts)
         group = f"{group}_{plan}" if plan else group
