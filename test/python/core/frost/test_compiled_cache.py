@@ -852,6 +852,30 @@ def test_an_environment_pruned_during_the_scan_does_not_fail_the_compile(tmp_pat
 
 
 @pytest.mark.cpu_only_test
+def test_a_lookup_root_serves_a_miss_without_copying_or_compiling(tmp_path, monkeypatch):
+    """A read-only bundle directory answers a cache miss in place: nothing compiles and nothing lands in the cache."""
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"}
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
+    monkeypatch.setattr(cc, "_LOOKUP_ROOTS", ())
+    calls = []
+    _fake_compile(monkeypatch, calls)
+    bundle, cache = tmp_path / "bundle", tmp_path / "cache"
+    monkeypatch.setattr(cc, "_try_load", lambda entry, key, symbol: "bundled" if bundle in entry.parents and key == "k" else None)
+    cc.set_cache_dir(cache)
+    try:
+        cc.reset_stats()
+        cc.add_lookup_root(bundle)
+        cc.add_lookup_root(bundle)
+        assert cc.compile_cached(lambda: None, cache_key="k", options="--enable-tvm-ffi") == "bundled"
+        assert calls == [] and cc.stats()["lookup_hits"] == 1 and len(cc._LOOKUP_ROOTS) == 1
+        assert not cache.exists() or not any(p.is_file() for p in cache.rglob("*"))
+        assert cc.compile_cached(lambda: None, cache_key="other", options="--enable-tvm-ffi", symbol="s") is not None
+        assert len(calls) == 1  # a key the bundle lacks still compiles
+    finally:
+        cc.set_cache_dir(None)
+
+
+@pytest.mark.cpu_only_test
 def test_compiles_declare_the_divmod_semantics_the_kernels_are_written_for(monkeypatch):
     """Where the DSL offers the choice, every compile states C-truncating ``%`` / ``//`` (the DSL's legacy behaviour) unless
     the caller chose; a DSL without the option gets the caller's options unchanged."""
