@@ -878,12 +878,6 @@ TRANSFER_RETAINED: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "prefill", "dense", "causal_br", False, "gqa", True): Entry(
         "ge", 5.782, "sm80_dense_prefill_20261031", "tiles"
     ),
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", False): Entry(
-        "le", 6.453, "sm80_dense_d128_gqa_v4_split_20261117", "tiles", ("ge", 10.5, "kv")
-    ),
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", True): Entry(
-        "le", 13.497, "sm80_dense_d128_gqa_v4_split_20261117", "rows"
-    ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "dense", "causal_br", False, "gqa", False): Entry(
         "ge", 23.904, "sm80_dense_chunk_20261117"
     ),
@@ -2182,12 +2176,17 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80_later_parts", (9, 0), "bf16", (576, 512), "prefill", "dense", "none", False, "mha", True): Entry(
         "always", None, "h200_d576_later_parts_20261222"
     ),
-    # study sm80_dense_d128_gqa_v4_split_20261117, refit by sm80_dense_chunk_v2_20261227 (below) on A100 bf16 (A100 80GB PCIe 300 W,
-    # cuDNN 9.24.0.43, FE 0f8b0426d; dense BSHD d128 GQA causal
+    # study sm80_dense_d128_gqa_v4_split_20261117 (A100 80GB PCIe 300 W, cuDNN 9.24.0.43, FE 0f8b0426d; dense BSHD d128 GQA causal
     # prefill, refit on the 252 v3 cells at the SM80 split fix (FROST timed at the split the fixed planner picks)). On the tile: lead
     # iff launch tiles <= 2^6.453 and KV >= 2^10.5; off it: iff b * h_q * S_q <= 2^13.497. Holdout at 8 fresh head pairs, measured at
     # 0f8b0426d and scored once: 4 changed at 0.974 (worst 1.041) / 8 changed at 0.916 (worst 1.098). Supersedes v2's
     # rows <= 2^12.79 and KV >= 2^10.5 (fit on a 275 W board).
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", False): Entry(
+        "le", 6.453, "sm80_dense_d128_gqa_v4_split_20261117", "tiles", ("ge", 10.5, "kv")
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", True): Entry(
+        "le", 13.497, "sm80_dense_d128_gqa_v4_split_20261117", "rows"
+    ),
     # study sm80_dense_d128_split_key_v2_20261122: A100 dense d128 GQA causal prefill that k_prefetch splits >= 4 ways over KV keys
     # `gqa_split` (`_sm80_dense_split`); FROST leads it below a launch-tile ceiling. Graphs split fewer ways keep v4's entries above.
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa_split", False): Entry(
@@ -2448,15 +2447,10 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "prefill", "dense", "causal_br", False, "mha", True): Entry("ge", 20.329, "sm80_dense_chunk_20261117"),
     # study sm80_dense_chunk_v2_20261227 (A100-SXM4 80GB, cuDNN 9.24.0.43 and 9.30.0.32; the inference harness's dense BSHD causal prefill:
     # chunks S_q 5-4096 over KV 256-128k and squares 128-8192, on and off the tile; sm80_dense_chunk_20261117's 672 cells re-timed busy-warm
-    # as train, a 192-cell holdout at fresh heads scored once per tier). d128, d256 and d64 GQA lead from the floors below (holdout over
-    # the 10 changed sides: net +42.1 ms on 9.24, worst 1.348). d64 MHA failed and keeps the entries above. Timed on A100 bf16 only: the
-    # parts and dtype that borrowed the entries it replaced keep them (TRANSFER_RETAINED).
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", False): Entry(
-        "ge", 23.172, "sm80_dense_chunk_v2_20261227"
-    ),
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", True): Entry(
-        "ge", 26.63, "sm80_dense_chunk_v2_20261227"
-    ),
+    # as train, a 192-cell holdout at fresh heads scored once per tier). d128 MHA, d256 and d64 GQA lead from the floors below (holdout
+    # over these 8 sides: net +38.8 ms on 9.24, worst 1.348). d64 MHA failed and keeps the entries above. d128 GQA passed the holdout but
+    # moves recorded cells past the near-best cell bound: it keeps sm80_dense_d128_gqa_v4_split_20261117's entries. Timed on A100 bf16
+    # only: the parts and dtype that borrowed the entries it replaced keep them (TRANSFER_RETAINED).
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "mha", False): Entry(
         "ge", 25.344, "sm80_dense_chunk_v2_20261227"
     ),
