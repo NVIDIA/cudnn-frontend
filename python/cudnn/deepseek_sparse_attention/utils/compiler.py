@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared cute.compile option helpers.
+"""Shared CuTe compilation and persistent artifact caching for DSA.
 
 The cute DSL compiler accepts ``--gpu-arch <sm_XXX>`` to lock SASS to a
 specific architecture. Without it, the compiler falls back to the device
@@ -74,3 +74,16 @@ def compile_options(extra: str = "", *, gpu_arch: str | None = None) -> str:
     if extra:
         parts.append(extra)
     return " ".join(parts)
+
+
+def compile_dsa(kernel, *args, symbol: str, specialization: tuple, options: str):
+    """Persist one DSA host under its kernel class and static launch contract.
+
+    The caller selects the CUDA device and keeps its context-local fast path.
+    Only pass process-independent specialization values here. The shared cache
+    adds the symbol, options (including the target), package and device facts.
+    """
+    from cudnn.frost.compiled_cache import compile_cached
+
+    cls = type(kernel)
+    return compile_cached(kernel, *args, cache_key=repr((cls.__module__, cls.__qualname__, specialization)), symbol=symbol, options=options)

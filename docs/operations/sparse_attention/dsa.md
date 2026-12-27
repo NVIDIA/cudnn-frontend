@@ -275,11 +275,35 @@ attention sink participates only in the output denominator, not in any stats.
   outputs remain valid.
 - **Empty rows** — `out=0`, `max_logits=-inf`, `lse=+inf`; an enabled
   `lse_indexer` is also `+inf`.
-- **Compilation lifecycle** — on SM90, `SparseAttentionForward.compile()`
-  compiles a storage-free symbolic plan and `execute()` only launches it with
-  caller-owned outputs. The convenience wrapper allocates outputs and stages
-  layouts before calling the same plan. The existing SM100 direct path retains
-  its concrete-tensor cache and first-execute compilation.
+- **Compilation lifecycle** — `SparseAttentionForward.compile()` prepares a
+  symbolic kernel from tensor metadata on SM90 and SM100. SM90 requires
+  caller-owned outputs. SM100 still normalizes inputs and pads indices at
+  execution time. Empty SM100 calls only fill outputs and skip compilation.
+- **Persistent cache** — sparse attention forward and backward use the shared
+  cuDNN FE compiled cache. Set `CUDNN_FRONTEND_COMPILED_CACHE` to a writable
+  directory to reuse exported kernels across processes. A different compiler,
+  device configuration, or frontend source digest selects a new cache.
+  Missing or incompatible entries compile on demand. Set
+  `CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1` to disable disk reuse.
+- **Ahead-of-time bundles** — during image preparation, set
+  `CUDNN_FRONTEND_COMPILED_CACHE` to a staging directory and call
+  `check_support()` and `compile()` on the forward and backward plans for
+  each required specialization. Use the same frontend sources, toolchain
+  and GPU configuration as the deployment. Ship the complete directory
+  and register it before building any plans in the new process.
+
+  ```python
+  from cudnn.frost import compiled_cache
+
+  compiled_cache.add_lookup_root("/opt/dsa-kernels")
+  with compiled_cache.refuse_compiles():
+      forward_plan.compile()
+      backward_plan.compile()
+  ```
+
+  The writable cache is checked first. Matching bundle entries load in
+  place. The optional `refuse_compiles()` scope raises `CompileRefused` on
+  a miss so a deployment can verify coverage before serving requests.
 - **CUDA Graph and workspace** — the prepared SM90 `execute()` path is
   allocation-free, performs no host read or JIT, and requires no workspace.
   Compile before capture and provide preallocated outputs. Runtime `total_S_q`,
@@ -447,8 +471,8 @@ same row, and the postprocess combines `128 / C` planes. Its allocation is
 rows, `total_S_q * topk_max * sizeof(int32)` bytes after the dKV allocation.
 The caller-owned workspace is cleared and the masks are rebuilt on every
 execution, so changing `topk_idxs` or `topk_length` between launches is safe.
-After one eager execution populates the SM90 concrete-tensor compile caches,
-the caller-owned output/workspace path is CUDA Graph capturable. Replay keeps
+After `compile()`, the SM90 caller-owned output/workspace path is CUDA Graph
+capturable for the declared geometry. Replay keeps
 the declared tensor shapes and addresses fixed while allowing tensor contents,
 including `topk_idxs` and `topk_length`, to change.
 On SM100/SM103, `deterministic=True` retains the two-CTA Tensor Core kernels
@@ -756,11 +780,10 @@ the launch stream. Routes that accumulate `d_sink` atomically also clear it.
 `execute(q, kv, out, dout, lse, attn_sink, topk_idxs, dq, dkv,
 ..., d_sink=...)` requires caller-provided `dq`, `dkv`, and the keyword-only
 `d_sink` on every backend and never allocates or copies during execution.
-Every SM100 plan compiles its selected ordinary, deterministic, two-CTA, or
-adaptive-pair artifact in `compile()` from storage-free tensor metadata, so
-its first `execute()` performs no CuTe JIT and may be captured directly. The
-SM90 implementation retains its concrete-tensor compile caches and compiles on
-its first execution. The high-level wrapper allocates the outputs and the
+On both SM90 and SM100, `compile()` prepares the selected stages from tensor
+metadata. The first `execute()` with the declared geometry performs no CuTe JIT
+and may be captured directly. A different geometry on SM90 can select different
+stages and require another compilation. The high-level wrapper allocates the outputs and the
 scratch on the launch stream when they are omitted. Inputs, outputs, and the
 live workspace must not alias; concurrent executions need distinct output and
 workspace storage.

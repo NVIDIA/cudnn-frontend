@@ -2,7 +2,7 @@
 # Copyright (c) 2026, Jerry Chen
 # SPDX-License-Identifier: MIT
 import math
-from typing import NamedTuple, Optional, Tuple
+from typing import Callable, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -14,7 +14,8 @@ from cudnn.deepseek_sparse_attention.utils.runtime import (
     device_major as _get_device_capability,
     resolve_stream,
 )
-from cudnn.deepseek_sparse_attention.utils.tensor_conversion import to_cute_tensor
+from cudnn.deepseek_sparse_attention.utils.compiler import compile_dsa
+from cudnn.deepseek_sparse_attention.utils.tensor_conversion import fake_cute_tensor
 from cudnn.frost.buffers import fill_word_strided_async, memset_zero_async
 
 from .dsa_bwd_sm90 import (
@@ -48,6 +49,7 @@ _WORKSPACE_OWNER = "SparseAttentionBackward (SM90)"
 class _Sm90MainCompileKey(NamedTuple):
     """Named cache identity; tests must not infer fields from tuple offsets."""
 
+    device_index: int
     dtype: object
     head_dim: int
     head_dim_v: int
@@ -150,6 +152,313 @@ def flash_attn_bwd_sm90_workspace_size(
     return 2 * stats_bytes + ws_align(dkv_elems * torch.float32.itemsize) + sorted_rows_bytes
 
 
+class _Sm90Plan(NamedTuple):
+    """Launchables and scratch geometry for one declaration, without tensor storage."""
+
+    binding: tuple
+    num_dkv_shards: int
+    physical_plane_elems: int
+    num_relay_waves: int
+    direct_dkv: bool
+    preprocess: Callable
+    dsink: Optional[Callable]
+    relay_masks: Optional[Callable]
+    main: Callable
+    postprocess: Optional[Callable]
+
+
+def _binding(q, kv, topk_idxs, dkv_dtype, have_topk_length):
+    # The scratch layout depends on runtime extents. The compiled objects below
+    # depend only on the specialization selected by that layout.
+    return q.device, q.dtype, q.shape, kv.shape[0], topk_idxs.shape[1], dkv_dtype, have_topk_length
+
+
+def compile_sparse_attention_backward_sm90(
+    q,
+    kv,
+    topk_idxs,
+    dkv_dtype,
+    have_topk_length,
+    emit_cli_target,
+    deterministic,
+    deterministic_relay_cluster_size,
+    deterministic_dkv_mode,
+    physical_relay_cluster_size,
+) -> _Sm90Plan:
+    """Prepare every stage from tensor descriptors under the caller's device guard."""
+    total_S_q, num_head, head_dim = q.shape
+    total_S_kv = kv.shape[0]
+    head_dim_v = 512
+    qhead_per_kvhead = num_head
+    device_index = q.device.index
+    binding = _binding(q, kv, topk_idxs, dkv_dtype, have_topk_length)
+    sort_rows = deterministic and not emit_cli_target
+    _, seqlen_k_rounded, head_dim_rounded = _workspace_extents(total_S_q, total_S_kv, head_dim)
+    if deterministic:
+        relay_cluster_size = normalize_sm90_relay_cluster_size(deterministic_relay_cluster_size)
+        conflict_rank = deterministic_dkv_mode == "records"
+        if conflict_rank:
+            physical_relay_cluster_size = 1
+        else:
+            if physical_relay_cluster_size is None:
+                physical_relay_cluster_size = sm90_physical_relay_cluster_size(relay_cluster_size, q.device)
+            if (
+                physical_relay_cluster_size not in (4, 8, 16)
+                or physical_relay_cluster_size > relay_cluster_size
+                or relay_cluster_size % physical_relay_cluster_size != 0
+            ):
+                raise ValueError(
+                    "physical_relay_cluster_size must be a launchable C4, C8, or C16 divisor "
+                    f"of logical relay C{relay_cluster_size}, got {physical_relay_cluster_size!r}"
+                )
+        num_dkv_shards, physical_plane_elems, _, num_relay_waves, num_head_tiles = _deterministic_relay_layout(
+            total_S_q,
+            total_S_kv,
+            head_dim,
+            num_head,
+            relay_cluster_size,
+            conflict_rank=conflict_rank,
+        )
+    else:
+        conflict_rank = False
+        relay_cluster_size = 1
+        physical_relay_cluster_size = 1
+        physical_plane_elems = seqlen_k_rounded * head_dim_rounded
+        num_relay_waves = 1
+        num_head_tiles = 1
+        num_dkv_shards = 1
+    indexing_error = sm90_deterministic_relay_indexing_error(num_dkv_shards * physical_plane_elems) if deterministic else None
+    if indexing_error is not None:
+        raise ValueError(indexing_error)
+    max_topk = topk_idxs.shape[-1]
+    direct_dkv = _use_direct_dkv(total_S_q, total_S_kv, num_head, max_topk, deterministic, dkv_dtype)
+    m_block_size = _M_BLOCK_SIZE
+    n_block_size = _N_BLOCK_SIZE
+    KV_stage = 1
+    PdS_stage = 1
+    SdP_swapAB = False
+    dKV_swapAB = False
+    dQ_swapAB = False
+
+    dtype = torch2cute_dtype_map[q.dtype]
+    arch = 90
+    num_threads = 256
+
+    # The first field of each local key owns the CUDA context. Identical
+    # devices share the exported object, never a live launchable.
+    def stage(name, key, kernel, *args):
+        return compile_dsa(
+            kernel,
+            *args,
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
+            symbol=f"dsa_bwd_sm90_{name}",
+            specialization=key[1:],
+            options="--enable-tvm-ffi",
+        )
+
+    # --- preprocess ---
+    compile_key_pre = (
+        device_index,
+        dtype,
+        head_dim_v,
+        m_block_size,
+        num_threads,
+        deterministic,
+    )
+    if compile_key_pre not in flash_attn_bwd_sm90.compile_cache_pre:
+        fa_bwd_pre = _FlashAttentionDSABackwardPreprocessSm90(
+            dtype,
+            head_dim_v,
+            arch,
+            m_block_size,
+            num_threads=num_threads,
+        )
+        flash_attn_bwd_sm90.compile_cache_pre[compile_key_pre] = stage(
+            "pre",
+            compile_key_pre,
+            fa_bwd_pre,
+            fake_cute_tensor(dtype, 4),
+            fake_cute_tensor(dtype, 4),
+            fake_cute_tensor(cutlass.Float32, 3),
+            fake_cute_tensor(cutlass.Float32, 3, assumed_align=4),
+            fake_cute_tensor(cutlass.Float32, 3),
+            fake_cute_tensor(cutlass.Float32, 1),
+            None if deterministic else fake_cute_tensor(cutlass.Float32, 1),
+            None,
+            None,
+            None,
+        )
+
+    if deterministic:
+        compile_key_dsink = (device_index, num_head)
+        if compile_key_dsink not in flash_attn_bwd_sm90.compile_cache_dsink:
+            flash_attn_bwd_sm90.compile_cache_dsink[compile_key_dsink] = stage(
+                "dsink",
+                compile_key_dsink,
+                _FlashAttentionDSABackwardDSinkSm90(),
+                fake_cute_tensor(cutlass.Float32, 3),
+                fake_cute_tensor(cutlass.Float32, 3, assumed_align=4),
+                fake_cute_tensor(cutlass.Float32, 1),
+                fake_cute_tensor(cutlass.Float32, 1),
+            )
+
+        compile_key_relay_masks = (
+            device_index,
+            conflict_rank,
+            relay_cluster_size,
+            have_topk_length,
+            max_topk,
+            num_head_tiles,
+            head_dim_rounded,
+            sort_rows,
+        )
+        if compile_key_relay_masks not in flash_attn_bwd_sm90.compile_cache_relay_masks:
+            relay_masks = _FlashAttentionDSABackwardRelayMasksSm90(
+                relay_cluster_size=relay_cluster_size,
+                q_wave_ctas=_DETERMINISTIC_Q_WAVE_CTAS,
+                num_head_tiles=num_head_tiles,
+                padded_head_dim=head_dim_rounded,
+                conflict_rank=conflict_rank,
+                sorted_topk=max_topk if sort_rows else 0,
+            )
+            flash_attn_bwd_sm90.compile_cache_relay_masks[compile_key_relay_masks] = stage(
+                "relay_masks",
+                compile_key_relay_masks,
+                relay_masks,
+                _dkv_accum_compile_tensor(),
+                fake_cute_tensor(cutlass.Int32, 3),
+                fake_cute_tensor(cutlass.Int32, 2) if have_topk_length else None,
+                fake_cute_tensor(cutlass.Int32, 3) if sort_rows else None,
+                cutlass.Int32(0),
+                cutlass.Int32(0),
+                cutlass.Int32(0),
+            )
+
+    compile_key = _Sm90MainCompileKey(
+        device_index,
+        dtype,
+        head_dim,
+        head_dim_v,
+        # The kernel specializes its query-head tile and masks unused MMA rows.
+        # Keep this explicit even though tensor shapes also differ by head count.
+        qhead_per_kvhead,
+        m_block_size,
+        n_block_size,
+        num_threads,
+        KV_stage,
+        PdS_stage,
+        SdP_swapAB,
+        dKV_swapAB,
+        dQ_swapAB,
+        have_topk_length,
+        max_topk,
+        emit_cli_target,
+        deterministic,
+        conflict_rank,
+        num_dkv_shards,
+        relay_cluster_size,
+        physical_relay_cluster_size,
+        _DETERMINISTIC_Q_WAVE_CTAS if deterministic else 1,
+        head_dim_rounded if deterministic else 0,
+        direct_dkv,
+    )
+    if compile_key not in flash_attn_bwd_sm90.compile_cache:
+        fa_bwd_obj = FlashAttentionDSABackwardSm90(
+            dtype,
+            head_dim,
+            head_dim_v,
+            qhead_per_kvhead,
+            tile_m=m_block_size,
+            tile_n=n_block_size,
+            KV_stage=KV_stage,
+            PdS_stage=PdS_stage,
+            SdP_swapAB=SdP_swapAB,
+            dKV_swapAB=dKV_swapAB,
+            dQ_swapAB=dQ_swapAB,
+            num_threads=num_threads,
+            have_topk_length=have_topk_length,
+            max_topk=max_topk,
+            deterministic=deterministic,
+            conflict_rank=conflict_rank,
+            num_dkv_shards=num_dkv_shards,
+            relay_cluster_size=relay_cluster_size,
+            q_wave_ctas=_DETERMINISTIC_Q_WAVE_CTAS if deterministic else 1,
+            padded_head_dim=head_dim_rounded if deterministic else 0,
+            emit_cli_target=emit_cli_target,
+            physical_relay_cluster_size=physical_relay_cluster_size,
+            direct_dkv=direct_dkv,
+        )
+        flash_attn_bwd_sm90.compile_cache[compile_key] = stage(
+            "main",
+            compile_key,
+            fa_bwd_obj,
+            fake_cute_tensor(dtype, 4),
+            fake_cute_tensor(dtype, 4),
+            fake_cute_tensor(dtype, 4),
+            fake_cute_tensor(cutlass.Float32, 3),
+            fake_cute_tensor(cutlass.Float32, 3),
+            fake_cute_tensor(dtype, 4),
+            _dkv_accum_compile_tensor(direct_dkv=direct_dkv),
+            fake_cute_tensor(cutlass.Int32, 3),
+            fake_cute_tensor(cutlass.Int32, 2) if have_topk_length else None,
+            fake_cute_tensor(cutlass.Float32, 3) if emit_cli_target else None,
+            cutlass.Int32(0),
+            cutlass.Int32(0),
+            cutlass.Int32(0),
+            cutlass.Float32(1.0),
+        )
+
+    dkv_type = torch2cute_dtype_map[dkv_dtype]
+    hdim_chunk = 64 if head_dim == 576 else min(128, head_dim)
+    N_hdim_chunks = head_dim // hdim_chunk
+    num_threads_post = hdim_chunk
+
+    compile_key_post = (
+        device_index,
+        dkv_type,
+        hdim_chunk,
+        n_block_size,
+        head_dim,
+        num_threads_post,
+        N_hdim_chunks,
+        num_dkv_shards,
+        conflict_rank,
+    )
+    if not direct_dkv and compile_key_post not in flash_attn_bwd_sm90.compile_cache_post:
+        postprocess = _FlashAttentionDSABackwardPostprocessSm90(
+            dkv_type,
+            hdim_chunk=hdim_chunk,
+            tile_n=n_block_size,
+            head_dim=head_dim,
+            num_threads=num_threads_post,
+            N_hdim_chunks=N_hdim_chunks,
+            num_dkv_shards=num_dkv_shards,
+            conflict_rank=conflict_rank,
+        )
+        flash_attn_bwd_sm90.compile_cache_post[compile_key_post] = stage(
+            "post",
+            compile_key_post,
+            postprocess,
+            _dkv_accum_compile_tensor(),
+            fake_cute_tensor(dkv_type, 4, assumed_align=dkv_dtype.itemsize),
+            cutlass.Int32(0),
+            cutlass.Int32(0),
+            cutlass.Int32(0),
+        )
+    return _Sm90Plan(
+        binding,
+        num_dkv_shards,
+        physical_plane_elems,
+        num_relay_waves,
+        direct_dkv,
+        flash_attn_bwd_sm90.compile_cache_pre[compile_key_pre],
+        flash_attn_bwd_sm90.compile_cache_dsink[compile_key_dsink] if deterministic else None,
+        flash_attn_bwd_sm90.compile_cache_relay_masks[compile_key_relay_masks] if deterministic else None,
+        flash_attn_bwd_sm90.compile_cache[compile_key],
+        None if direct_dkv else flash_attn_bwd_sm90.compile_cache_post[compile_key_post],
+    )
+
+
 def flash_attn_bwd_sm90(
     q: torch.Tensor,
     kv: torch.Tensor,  # K=V unified tensor
@@ -172,6 +481,7 @@ def flash_attn_bwd_sm90(
     cli_target: Optional[torch.Tensor] = None,
     cli_target_head_count: int = 0,
     physical_relay_cluster_size: Optional[int] = None,
+    _compiled_plan: Optional[_Sm90Plan] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """FlashAttention (DSA) Backward Pass for Hopper (SM90), with K=V.
 
@@ -209,6 +519,7 @@ def flash_attn_bwd_sm90(
         physical_relay_cluster_size: Preselected physical C4/C8/C16 launch
             width. ``None`` queries the current device before compilation.
             Prepared plans pass their cached support-check result here.
+        _compiled_plan: device-local stages for the original declared geometry.
 
     Returns:
         (dq, dkv, d_sink) -- flat layout gradients
@@ -218,7 +529,6 @@ def flash_attn_bwd_sm90(
 
     total_S_q, num_head, head_dim = q.shape
     total_S_kv = kv.shape[0]
-    head_dim_v = 512 if head_dim == 576 else head_dim
     num_head_kv = 1
 
     assert q.dtype in [torch.float16, torch.bfloat16]
@@ -257,7 +567,6 @@ def flash_attn_bwd_sm90(
 
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
-    qhead_per_kvhead = num_head // num_head_kv
 
     current_stream = resolve_stream(current_stream)
     if cli_target is not None:
@@ -268,45 +577,27 @@ def flash_attn_bwd_sm90(
     elif cli_target_head_count:
         raise ValueError("cli_target_head_count requires a preallocated cli_target")
 
-    seqlen_q_rounded, seqlen_k_rounded, head_dim_rounded = _workspace_extents(total_S_q, total_S_kv, head_dim)
-    if deterministic:
-        relay_cluster_size = normalize_sm90_relay_cluster_size(deterministic_relay_cluster_size)
-        conflict_rank = deterministic_dkv_mode == "records"
-        if conflict_rank:
-            physical_relay_cluster_size = 1
-        else:
-            if physical_relay_cluster_size is None:
-                physical_relay_cluster_size = sm90_physical_relay_cluster_size(relay_cluster_size, q.device)
-            if (
-                physical_relay_cluster_size not in (4, 8, 16)
-                or physical_relay_cluster_size > relay_cluster_size
-                or relay_cluster_size % physical_relay_cluster_size != 0
-            ):
-                raise ValueError(
-                    "physical_relay_cluster_size must be a launchable C4, C8, or C16 divisor "
-                    f"of logical relay C{relay_cluster_size}, got {physical_relay_cluster_size!r}"
-                )
-        num_dkv_shards, physical_plane_elems, _, num_relay_waves, num_head_tiles = _deterministic_relay_layout(
-            total_S_q,
-            total_S_kv,
-            head_dim,
-            num_head,
-            relay_cluster_size,
-            conflict_rank=conflict_rank,
+    plan = _compiled_plan
+    if plan is None or plan.binding != _binding(q, kv, topk_idxs, dkv.dtype, topk_length is not None):
+        # Low-level callers and legacy plans rebound to a different geometry
+        # select their own scratch layout and reuse the same stage caches.
+        plan = compile_sparse_attention_backward_sm90(
+            q,
+            kv,
+            topk_idxs,
+            dkv.dtype,
+            topk_length is not None,
+            cli_target is not None,
+            deterministic,
+            deterministic_relay_cluster_size,
+            deterministic_dkv_mode,
+            physical_relay_cluster_size,
         )
-    else:
-        conflict_rank = False
-        relay_cluster_size = 1
-        physical_relay_cluster_size = 1
-        physical_plane_elems = seqlen_k_rounded * head_dim_rounded
-        num_relay_waves = 1
-        num_head_tiles = 1
-        num_dkv_shards = 1
-    indexing_error = sm90_deterministic_relay_indexing_error(num_dkv_shards * physical_plane_elems) if deterministic else None
-    if indexing_error is not None:
-        raise ValueError(indexing_error)
+    seqlen_q_rounded, seqlen_k_rounded, head_dim_rounded = _workspace_extents(total_S_q, total_S_kv, head_dim)
+    num_dkv_shards, physical_plane_elems, num_relay_waves = plan.num_dkv_shards, plan.physical_plane_elems, plan.num_relay_waves
+    direct_dkv = plan.direct_dkv
+    conflict_rank = deterministic and deterministic_dkv_mode == "records"
     max_topk = topk_idxs.shape[-1]
-    direct_dkv = _use_direct_dkv(total_S_q, total_S_kv, num_head, max_topk, deterministic, dkv.dtype)
     carver = WorkspaceCarver(
         workspace,
         flash_attn_bwd_sm90_workspace_size(
@@ -359,56 +650,7 @@ def flash_attn_bwd_sm90(
     tlen4 = topk_length.unsqueeze(0) if topk_length is not None else None  # (1, total_S_q)
     dq4 = dq.unsqueeze(0)  # (1, total_S_q, H, D)
 
-    m_block_size = _M_BLOCK_SIZE
-    n_block_size = _N_BLOCK_SIZE
-    KV_stage = 1
-    PdS_stage = 1
-    SdP_swapAB = False
-    dKV_swapAB = False
-    dQ_swapAB = False
-    seqlen_k = total_S_kv
-
-    dtype = torch2cute_dtype_map[q.dtype]
-    arch = 90
-    num_threads = 256
-
-    # --- preprocess ---
-    compile_key_pre = (
-        dtype,
-        head_dim_v,
-        m_block_size,
-        num_threads,
-        deterministic,
-    )
-    if compile_key_pre not in flash_attn_bwd_sm90.compile_cache_pre:
-        o_tensor, do_tensor = [to_cute_tensor(t) for t in (out4, dout4)]
-        dpsum_tensor, lse_log2_tensor = [to_cute_tensor(t) for t in (dpsum, lse_log2)]
-        lse_tensor = to_cute_tensor(lse4, assumed_align=4)
-        attn_sink_tensor = to_cute_tensor(attn_sink)
-        d_sink_tensor = None if deterministic else to_cute_tensor(d_sink)
-        fa_bwd_pre = _FlashAttentionDSABackwardPreprocessSm90(
-            dtype,
-            head_dim_v,
-            arch,
-            m_block_size,
-            num_threads=num_threads,
-        )
-        flash_attn_bwd_sm90.compile_cache_pre[compile_key_pre] = cute.compile(
-            fa_bwd_pre,
-            o_tensor,
-            do_tensor,
-            dpsum_tensor,
-            lse_tensor,
-            lse_log2_tensor,
-            attn_sink_tensor,
-            d_sink_tensor,
-            None,
-            None,
-            None,
-            current_stream,
-            options="--enable-tvm-ffi",
-        )
-    flash_attn_bwd_sm90.compile_cache_pre[compile_key_pre](
+    plan.preprocess(
         out4,
         dout4,
         dpsum,
@@ -423,63 +665,9 @@ def flash_attn_bwd_sm90(
     )
 
     if deterministic:
-        compile_key_dsink = (num_head,)
-        if compile_key_dsink not in flash_attn_bwd_sm90.compile_cache_dsink:
-            dpsum_tensor = to_cute_tensor(dpsum)
-            lse_tensor = to_cute_tensor(lse4, assumed_align=4)
-            attn_sink_tensor = to_cute_tensor(attn_sink)
-            d_sink_tensor = to_cute_tensor(d_sink)
-            dsink_reduce = _FlashAttentionDSABackwardDSinkSm90()
-            flash_attn_bwd_sm90.compile_cache_dsink[compile_key_dsink] = cute.compile(
-                dsink_reduce,
-                dpsum_tensor,
-                lse_tensor,
-                attn_sink_tensor,
-                d_sink_tensor,
-                current_stream,
-                options="--enable-tvm-ffi",
-            )
-        flash_attn_bwd_sm90.compile_cache_dsink[compile_key_dsink](dpsum, lse4, attn_sink, d_sink, current_stream)
+        plan.dsink(dpsum, lse4, attn_sink, d_sink, current_stream)
 
-    # --- main kernel ---
-    have_topk_length = tlen4 is not None
-    # else: mTopkLength is read only under const_expr(have_topk_length); None at compile and launch (Rule 8).
-
-    if deterministic:
-        compile_key_relay_masks = (
-            conflict_rank,
-            relay_cluster_size,
-            have_topk_length,
-            max_topk,
-            num_head_tiles,
-            head_dim_rounded,
-            sort_rows,
-        )
-        if compile_key_relay_masks not in flash_attn_bwd_sm90.compile_cache_relay_masks:
-            dkv_accum_tensor = _dkv_accum_compile_tensor()
-            topk_idxs_tensor = to_cute_tensor(topk4)
-            topk_length_tensor = to_cute_tensor(tlen4) if have_topk_length else None
-            relay_masks = _FlashAttentionDSABackwardRelayMasksSm90(
-                relay_cluster_size=relay_cluster_size,
-                q_wave_ctas=_DETERMINISTIC_Q_WAVE_CTAS,
-                num_head_tiles=num_head_tiles,
-                padded_head_dim=head_dim_rounded,
-                conflict_rank=conflict_rank,
-                sorted_topk=max_topk if sort_rows else 0,
-            )
-            flash_attn_bwd_sm90.compile_cache_relay_masks[compile_key_relay_masks] = cute.compile(
-                relay_masks,
-                dkv_accum_tensor,
-                topk_idxs_tensor,
-                topk_length_tensor,
-                to_cute_tensor(sorted_topk4) if sort_rows else None,
-                cutlass.Int32(0),
-                cutlass.Int32(0),
-                cutlass.Int32(0),
-                current_stream,
-                options="--enable-tvm-ffi",
-            )
-        flash_attn_bwd_sm90.compile_cache_relay_masks[compile_key_relay_masks](
+        plan.relay_masks(
             dkv_accum,
             topk4,
             tlen4,
@@ -492,90 +680,8 @@ def flash_attn_bwd_sm90(
         if sort_rows:
             topk4 = sorted_topk4
 
-    compile_key = _Sm90MainCompileKey(
-        dtype,
-        head_dim,
-        head_dim_v,
-        # The kernel specializes its query-head tile and masks unused MMA rows.
-        # Keep this explicit even though tensor shapes also differ by head count.
-        qhead_per_kvhead,
-        m_block_size,
-        n_block_size,
-        num_threads,
-        KV_stage,
-        PdS_stage,
-        SdP_swapAB,
-        dKV_swapAB,
-        dQ_swapAB,
-        have_topk_length,
-        max_topk,
-        cli_target is not None,
-        deterministic,
-        conflict_rank,
-        num_dkv_shards,
-        relay_cluster_size,
-        physical_relay_cluster_size,
-        _DETERMINISTIC_Q_WAVE_CTAS if deterministic else 1,
-        head_dim_rounded if deterministic else 0,
-        direct_dkv,
-    )
-    if compile_key not in flash_attn_bwd_sm90.compile_cache:
-        q_tensor = to_cute_tensor(q4)
-        kv_tensor = to_cute_tensor(kv4)
-        do_tensor = to_cute_tensor(dout4)
-        dpsum_tensor, lse_log2_tensor = [to_cute_tensor(t) for t in (dpsum, lse_log2)]
-        dq_tensor = to_cute_tensor(dq4)
-        dkv_accum_tensor = _dkv_accum_compile_tensor(direct_dkv=direct_dkv)
-        topk_idxs_tensor = to_cute_tensor(topk4)
-        topk_length_tensor = to_cute_tensor(tlen4) if have_topk_length else None
-        cli_target_tensor = to_cute_tensor(cli_target.unsqueeze(0)) if cli_target is not None else None
-
-        fa_bwd_obj = FlashAttentionDSABackwardSm90(
-            dtype,
-            head_dim,
-            head_dim_v,
-            qhead_per_kvhead,
-            tile_m=m_block_size,
-            tile_n=n_block_size,
-            KV_stage=KV_stage,
-            PdS_stage=PdS_stage,
-            SdP_swapAB=SdP_swapAB,
-            dKV_swapAB=dKV_swapAB,
-            dQ_swapAB=dQ_swapAB,
-            num_threads=num_threads,
-            have_topk_length=have_topk_length,
-            max_topk=max_topk,
-            deterministic=deterministic,
-            conflict_rank=conflict_rank,
-            num_dkv_shards=num_dkv_shards,
-            relay_cluster_size=relay_cluster_size,
-            q_wave_ctas=_DETERMINISTIC_Q_WAVE_CTAS if deterministic else 1,
-            padded_head_dim=head_dim_rounded if deterministic else 0,
-            emit_cli_target=cli_target is not None,
-            physical_relay_cluster_size=physical_relay_cluster_size,
-            direct_dkv=direct_dkv,
-        )
-        flash_attn_bwd_sm90.compile_cache[compile_key] = cute.compile(
-            fa_bwd_obj,
-            q_tensor,
-            kv_tensor,
-            do_tensor,
-            lse_log2_tensor,
-            dpsum_tensor,
-            dq_tensor,
-            dkv_accum_tensor,
-            topk_idxs_tensor,
-            topk_length_tensor,
-            cli_target_tensor,
-            cutlass.Int32(cli_target_head_count),
-            cutlass.Int32(0),
-            cutlass.Int32(0),
-            softmax_scale,
-            current_stream,
-            options="--enable-tvm-ffi",
-        )
     with torch.cuda.nvtx.range("flash_attn_bwd_sm90_kernel"):
-        flash_attn_bwd_sm90.compile_cache[compile_key](
+        plan.main(
             q4,
             kv4,
             dout4,
@@ -597,49 +703,10 @@ def flash_attn_bwd_sm90(
         return dq, dkv, d_sink
 
     dkv4 = dkv.unsqueeze(0).unsqueeze(2)  # (1, total_S_kv, 1, D)
-    dkv_dtype = torch2cute_dtype_map[dkv.dtype]
-    hdim_chunk = 64 if head_dim == 576 else min(128, head_dim)
-    N_hdim_chunks = head_dim // hdim_chunk
-    num_threads_post = hdim_chunk
-
-    compile_key_post = (
-        dkv_dtype,
-        hdim_chunk,
-        n_block_size,
-        head_dim,
-        num_threads_post,
-        N_hdim_chunks,
-        num_dkv_shards,
-        conflict_rank,
-    )
-    if compile_key_post not in flash_attn_bwd_sm90.compile_cache_post:
-        dkv_accum_tensor = _dkv_accum_compile_tensor()
-        dkv_tensor = to_cute_tensor(dkv4, assumed_align=dkv.element_size())
-
-        postprocess = _FlashAttentionDSABackwardPostprocessSm90(
-            dkv_dtype,
-            hdim_chunk=hdim_chunk,
-            tile_n=n_block_size,
-            head_dim=head_dim,
-            num_threads=num_threads_post,
-            N_hdim_chunks=N_hdim_chunks,
-            num_dkv_shards=num_dkv_shards,
-            conflict_rank=conflict_rank,
-        )
-        flash_attn_bwd_sm90.compile_cache_post[compile_key_post] = cute.compile(
-            postprocess,
-            dkv_accum_tensor,
-            dkv_tensor,
-            cutlass.Int32(0),
-            cutlass.Int32(0),
-            cutlass.Int32(0),
-            current_stream,
-            options="--enable-tvm-ffi",
-        )
-    flash_attn_bwd_sm90.compile_cache_post[compile_key_post](
+    plan.postprocess(
         dkv_accum,
         dkv4,
-        seqlen_k,
+        total_S_kv,
         num_relay_waves,
         seqlen_k_rounded,
         current_stream,

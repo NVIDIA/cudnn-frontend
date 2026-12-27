@@ -435,11 +435,9 @@ class SparseAttentionBackward(APIBase):
     def compile(self) -> None:
         """Compile every artifact required by the selected prepared plan.
 
-        SM100 compilation uses only stored tensor metadata and completes before
-        ``execute()`` or CUDA Graph capture. The compiled artifact belongs to
-        the sample tensors' CUDA device; keep this plan alive while a graph
-        that launches it may replay. The legacy SM90 interface still compiles
-        from concrete tensors on its first execution.
+        Both architectures use stored tensor metadata. The compiled artifacts
+        belong to the sample tensors' CUDA device. Keep this plan alive while
+        a graph that launches it may replay.
         """
         self._ensure_support_checked()
         if self.q_cluster_mode == "adaptive_pair":
@@ -466,6 +464,7 @@ class SparseAttentionBackward(APIBase):
             rank_rounds = _iface_d576._rank_shard_rounds(*rank_args)
             with torch.cuda.device(self.q_desc.device):
                 self._compiled_kernel = _iface_d576._compile_d576_2cta(
+                    self.q_desc.device.index,
                     torch.cuda.get_device_capability(self.q_desc.device),
                     self.topk_idxs_desc.shape[1],
                     self.topk_length_desc is not None,
@@ -550,8 +549,21 @@ class SparseAttentionBackward(APIBase):
                     ),
                 )
             return
-        # SM90 owns concrete-tensor caches and retains first-execute JIT.
-        self._compiled_kernel = True
+        from . import _interface_sm90 as _iface_sm90
+
+        with torch.cuda.device(self.q_desc.device):
+            self._compiled_kernel = _iface_sm90.compile_sparse_attention_backward_sm90(
+                self.q_desc,
+                self.kv_desc,
+                self.topk_idxs_desc,
+                self._dkv_dtype,
+                self.topk_length_desc is not None,
+                self.return_cli_target,
+                self.deterministic,
+                self._sm90_deterministic_relay_cluster_size,
+                self._dkv_mode,
+                self._sm90_physical_relay_cluster_size,
+            )
 
     def scratch_workspace_bytes(self) -> int:
         """Return the minimum reusable per-execution workspace in bytes.
@@ -694,9 +706,8 @@ class SparseAttentionBackward(APIBase):
         pairing makes its overlap decision on device and launches only stages
         compiled by ``compile()``, so replay needs no host branch or D2H read.
         SM100 runtime inputs must match the sample contract used to compile the
-        plan. SM90 retains its legacy first-execute compilation behavior; after
-        one eager warm-up, its allocation-free execute path is CUDA Graph
-        capturable with fixed tensor addresses.
+        plan. SM90 prepares the declared geometry at compile time and can
+        reselect stages when rebound to a different geometry.
         Inputs, outputs, and the live workspace must not overlap; concurrent
         executions need distinct output and workspace storage.
         """
@@ -710,6 +721,8 @@ class SparseAttentionBackward(APIBase):
             if not isinstance(tensor, torch.Tensor):
                 raise ValueError(f"{name} must be preallocated; use sparse_attention_backward_wrapper for automatic output allocation")
         scale = self.softmax_scale if softmax_scale is None else softmax_scale
+        if self._device_major == 9 and q.device != self.q_desc.device:
+            raise ValueError(f"SM90 Q must be on the compiled plan's device {self.q_desc.device}")
         if self._device_major == 10:
             if self._compiled_kernel is None:
                 raise RuntimeError("call compile() before execute()")
@@ -785,6 +798,7 @@ class SparseAttentionBackward(APIBase):
                     cli_target=cli_target,
                     cli_target_head_count=(self.cli_target_head_count if self.return_cli_target else 0),
                     physical_relay_cluster_size=self._sm90_physical_relay_cluster_size,
+                    _compiled_plan=self._compiled_kernel,
                 )
             return _iface_sm100.flash_attn_bwd_sm100(
                 q,
@@ -847,10 +861,9 @@ def sparse_attention_backward_wrapper(
     ``workspace`` must hold at least
     ``SparseAttentionBackward.scratch_workspace_bytes()`` bytes.
 
-    An SM100 ``SparseAttentionBackward.execute()`` is capture-safe after
-    ``compile()``. Warm this convenience wrapper before capture so its cached
-    plan has already been constructed and compiled. SM90 still requires one
-    eager execution to populate its concrete-tensor compile caches.
+    ``SparseAttentionBackward.execute()`` is capture-safe for the declared
+    inputs after ``compile()``. Warm this convenience wrapper before capture
+    so its cached plan has already been constructed and compiled.
 
     ``q_cluster_mode='adaptive_pair'`` partitions each adjacent query pair on
     the GPU and evaluates a profitable shared KV segment once. The opt-in

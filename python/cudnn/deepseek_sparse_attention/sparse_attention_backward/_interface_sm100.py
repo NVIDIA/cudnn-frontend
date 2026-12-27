@@ -9,9 +9,9 @@ import torch
 import cutlass
 import cutlass.cute as cute
 
-from cudnn.deepseek_sparse_attention.utils.compiler import compile_options
+from cudnn.deepseek_sparse_attention.utils.compiler import compile_dsa, compile_options
 from cudnn.deepseek_sparse_attention.utils.runtime import device_capability as _device_capability, resolve_stream
-from cudnn.deepseek_sparse_attention.utils.tensor_conversion import to_cute_tensor
+from cudnn.deepseek_sparse_attention.utils.tensor_conversion import fake_cute_tensor, to_cute_tensor
 from cudnn.frost.buffers import cutedsl_requirement_error, memset_zero_async
 from ._interface_sm100_common import (
     _BLACKWELL_CAPABILITIES,
@@ -311,15 +311,6 @@ def _fake_compact_tensor(dtype, shape, alignment=16):
     )
 
 
-def _fake_runtime_tensor(dtype, rank, *, divisibility=1, alignment=16):
-    """Mirror the dynamic DLPack tensor type rebound by the plan executor."""
-    shape = [cute.sym_int() for _ in range(rank)]
-    if divisibility != 1:
-        shape[-1] = cute.sym_int(divisibility=divisibility)
-    stride = [cute.sym_int64(divisibility=divisibility) for _ in range(rank - 1)] + [1]
-    return cute.runtime.make_fake_tensor(dtype, tuple(shape), tuple(stride), assumed_align=alignment)
-
-
 def _compile_sm100_artifact(
     device_index: int,
     device_capability: Tuple[int, int],
@@ -344,18 +335,18 @@ def _compile_sm100_artifact(
     dkv_alignment = output_type.width // 8
     total_s_q, total_s_kv = cute.sym_int(), cute.sym_int()
     if wide_addressing:
-        q = _fake_runtime_tensor(element_dtype, 3, divisibility=head_dim)
-        kv = _fake_runtime_tensor(element_dtype, 2, divisibility=head_dim)
-        out = _fake_runtime_tensor(element_dtype, 3, divisibility=head_dim_v)
-        dout = _fake_runtime_tensor(element_dtype, 3, divisibility=head_dim_v)
-        lse = _fake_runtime_tensor(cutlass.Float32, 2, alignment=8)
-        sink = _fake_runtime_tensor(cutlass.Float32, 1)
-        lengths = _fake_runtime_tensor(cutlass.Int32, 1, alignment=4) if has_topk_length else None
-        dq = _fake_runtime_tensor(element_dtype, 3, divisibility=head_dim)
-        dkv = _fake_runtime_tensor(output_type, 2, divisibility=head_dim, alignment=dkv_alignment)
-        d_sink = _fake_runtime_tensor(cutlass.Float32, 1)
-        workspace_lse = _fake_runtime_tensor(cutlass.Uint8, 4)
-        workspace_dkv = _fake_runtime_tensor(cutlass.Uint8, 4)
+        q = fake_cute_tensor(element_dtype, 3, divisibility=head_dim)
+        kv = fake_cute_tensor(element_dtype, 2, divisibility=head_dim)
+        out = fake_cute_tensor(element_dtype, 3, divisibility=head_dim_v)
+        dout = fake_cute_tensor(element_dtype, 3, divisibility=head_dim_v)
+        lse = fake_cute_tensor(cutlass.Float32, 2, assumed_align=8)
+        sink = fake_cute_tensor(cutlass.Float32, 1)
+        lengths = fake_cute_tensor(cutlass.Int32, 1, assumed_align=4) if has_topk_length else None
+        dq = fake_cute_tensor(element_dtype, 3, divisibility=head_dim)
+        dkv = fake_cute_tensor(output_type, 2, divisibility=head_dim, assumed_align=dkv_alignment)
+        d_sink = fake_cute_tensor(cutlass.Float32, 1)
+        workspace_lse = fake_cute_tensor(cutlass.Uint8, 4)
+        workspace_dkv = fake_cute_tensor(cutlass.Uint8, 4)
         indices = cute.runtime.make_fake_tensor(
             cutlass.Int32,
             (cute.sym_int(), max_topk),
@@ -390,7 +381,7 @@ def _compile_sm100_artifact(
         **_kernel_plan_kwargs(kernel_cls, num_heads, rank_wave, rank_mode),
     )
     with torch.cuda.device(device_index):
-        return cute.compile(
+        return compile_dsa(
             kernel,
             problem_shape,
             q,
@@ -408,6 +399,22 @@ def _compile_sm100_artifact(
             None if direct_dkv else workspace_dkv,
             cutlass.Float32(1.0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
+            symbol="dsa_bwd_sm100_prepared",
+            specialization=(
+                element_dtype,
+                head_dim,
+                head_dim_v,
+                num_heads,
+                max_topk,
+                has_topk_length,
+                block_tile,
+                dkv_planes,
+                wide_addressing,
+                fp32_dkv,
+                direct_dkv,
+                rank_wave,
+                rank_mode,
+            ),
             options=compile_options(gpu_arch=_sm100_gpu_arch_flag(device_capability)),
         )
 
@@ -792,7 +799,7 @@ def flash_attn_bwd_sm100(
     # layout select the kernel class; conflict-rank records plans add their wave
     # configuration. The tail stays ``(max_topk, has_topk_length)`` for the
     # dispatch tests that inspect it.
-    compile_key = (
+    disk_key = (
         backend,
         deterministic,
         dtype,
@@ -805,7 +812,6 @@ def flash_attn_bwd_sm100(
         getattr(kernel_cls, "rank_fused", False),
         getattr(kernel_cls, "rank_few_planes", False),
         selected_dkv_layout,
-        device.index,
         pool_size,
         rank_wave,
         rank_mode,
@@ -814,6 +820,7 @@ def flash_attn_bwd_sm100(
         max_topk,
         has_topk_length,
     )
+    compile_key = (device.index, *disk_key)
     if pool_target is not None:
         if pool_size not in (4, 16) or backend != "generic_m64" or deterministic:
             raise ValueError("pool_target requires pool_size in (4, 16), the generic M64 backend and non-deterministic execution")
@@ -853,8 +860,8 @@ def flash_attn_bwd_sm100(
         )
         pool_target_compile_args = (to_cute_tensor(pool_target, assumed_align=8),) if pool_size else ()
 
-        with torch.cuda.nvtx.range("flash_attn_bwd_sm100_compile"):
-            flash_attn_bwd_sm100.compile_cache[compile_key] = cute.compile(
+        with torch.cuda.device(device), torch.cuda.nvtx.range("flash_attn_bwd_sm100_compile"):
+            flash_attn_bwd_sm100.compile_cache[compile_key] = compile_dsa(
                 kernel_obj,
                 problem_shape,
                 q_tensor,
@@ -873,6 +880,8 @@ def flash_attn_bwd_sm100(
                 softmax_scale,
                 current_stream,
                 *pool_target_compile_args,
+                symbol="dsa_bwd_sm100_direct",
+                specialization=disk_key,
                 options=compile_options(gpu_arch=_sm100_gpu_arch_flag(device_capability)),
             )
     if compiled_kernel is None:

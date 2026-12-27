@@ -17,7 +17,8 @@ import torch
 
 from cudnn._torch_stream import as_torch_stream
 
-from cudnn.deepseek_sparse_attention.utils.tensor_conversion import to_cute_tensor
+from cudnn.deepseek_sparse_attention.utils.compiler import compile_dsa
+from cudnn.deepseek_sparse_attention.utils.tensor_conversion import fake_cute_tensor
 
 _compile_cache: dict = {}
 _ARCH_FLAGS = {
@@ -109,44 +110,41 @@ def _make_kernel(variant: str, head_dim: int, indexer_topk: int):
     raise AssertionError(f"Unknown kernel variant {variant}")
 
 
-def _compile_kernel(
-    kernel_obj,
-    q,
-    kv,
-    indices,
-    out,
-    max_logits,
-    lse,
-    lse_indexer,
-    attn_sink,
-    topk_length,
-    softmax_scale: float,
-    stream,
-    device: torch.device,
-):
-    """Compile both variants through their shared flat-tensor call contract."""
-    # PyTorch allows any outer stride for a single query. CuTe needs a
-    # compact stride order at compile time, even when that stride is unused.
-    if out.shape[0] == 1:
-        out = out.as_strided(out.shape, _contiguous_strides(out.shape))
-    return cute.compile(
-        kernel_obj,
-        to_cute_tensor(q, divisibility=q.shape[-1]),
-        to_cute_tensor(kv, divisibility=kv.shape[-1]),
-        to_cute_tensor(indices, assumed_align=4),
-        to_cute_tensor(out, divisibility=out.shape[-1]),
-        to_cute_tensor(max_logits, assumed_align=4),
-        to_cute_tensor(lse, assumed_align=4),
-        to_cute_tensor(lse_indexer, assumed_align=4) if lse_indexer is not None else None,
-        to_cute_tensor(attn_sink, assumed_align=4) if attn_sink is not None else None,
-        to_cute_tensor(topk_length, assumed_align=4) if topk_length is not None else None,
-        cutlass.Float32(softmax_scale),
-        stream,
+def _compile_kernel(device, variant, head_dim, dtype, has_sink, has_lengths, indexer_topk):
+    """Compile against the normalized layout, independently of the first batch."""
+    element = {torch.float16: cutlass.Float16, torch.bfloat16: cutlass.BFloat16}[dtype]
+    return compile_dsa(
+        _make_kernel(variant, head_dim, indexer_topk),
+        fake_cute_tensor(element, 3, divisibility=head_dim),
+        fake_cute_tensor(element, 2, divisibility=head_dim),
+        fake_cute_tensor(cutlass.Int32, 2, assumed_align=4),
+        fake_cute_tensor(element, 3, divisibility=512),
+        fake_cute_tensor(cutlass.Float32, 2, assumed_align=4),
+        fake_cute_tensor(cutlass.Float32, 2, assumed_align=4),
+        fake_cute_tensor(cutlass.Float32, 2, assumed_align=4) if indexer_topk else None,
+        fake_cute_tensor(cutlass.Float32, 1, assumed_align=4) if has_sink else None,
+        fake_cute_tensor(cutlass.Int32, 1, assumed_align=4) if has_lengths else None,
+        cutlass.Float32(1.0),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
+        symbol="dsa_fwd_sm100",
+        specialization=(variant, head_dim, str(dtype), has_sink, has_lengths, indexer_topk),
         # CuTe DSL defaults to O3, but these large persistent kernels get a
         # worse CFG/register allocation at that level.  Keep O2 explicit: it
         # is both faster and smaller on the target SM103 (B300) compiler.
         options=_compile_options(device),
     )
+
+
+def compile_sparse_attention_forward_sm100(device, variant, head_dim, dtype, has_sink, has_lengths, indexer_topk):
+    """Reuse one device-local launchable across dynamic lengths and H96/H128."""
+    args = (variant, head_dim, dtype, has_sink, has_lengths, indexer_topk)
+    key = (device, _validated_device_capability(device.index), *args)
+    compiled = _compile_cache.get(key)
+    if compiled is None:
+        with torch.cuda.device(device), torch.cuda.nvtx.range("dsa_sparse_attention_forward_compile"):
+            compiled = _compile_kernel(device, *args)
+        _compile_cache[key] = compiled
+    return compiled
 
 
 def _check_output(
@@ -297,6 +295,7 @@ def sparse_attention_forward_sm100(
     lse: Optional[torch.Tensor] = None,
     lse_indexer: Optional[torch.Tensor] = None,
     current_stream=None,
+    compiled_kernel=None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Normalize, compile, and launch one SM100 sparse-prefill variant."""
     if q.device.type != "cuda":
@@ -304,7 +303,7 @@ def sparse_attention_forward_sm100(
     device = q.device
     # Architecture is immutable for a concrete device ordinal, including for
     # zero-size calls which must still reject unsupported devices.
-    capability = _validated_device_capability(device.index)
+    _validated_device_capability(device.index)
     with _launch_context(device, current_stream) as (current_stream, consumer):
         q, kv, topk_idxs, attn_sink, topk_length, variant, logical_topk = _normalize_and_validate(
             q,
@@ -349,34 +348,12 @@ def sparse_attention_forward_sm100(
             )
             return out, max_logits, lse, lse_indexer
 
-        # ``cutlass.Float32(scale)`` is a TVM-FFI runtime scalar argument, as
-        # in the existing DSA indexer-forward interface; it intentionally does
-        # not specialize generated code or enter this cache key.
-        # ``to_cute_tensor`` makes the sequence/top-k extents and their
-        # normalized layouts runtime-dynamic.  Cache only properties that
-        # change the generated kernel or its optional-argument signature.
-        # H96 and H128 share one kernel with a dynamic TMA head extent.
+        if compiled_kernel is None:
+            compiled_kernel = compile_sparse_attention_forward_sm100(
+                device, variant, head_dim, q.dtype, attn_sink is not None, topk_length is not None, int(indexer_topk)
+            )
         tensors = (q, kv, topk_idxs, out, max_logits, lse, lse_indexer, attn_sink, topk_length)
-        compile_key = (
-            device,
-            capability,
-            variant,
-            int(head_dim),
-            q.dtype,
-            kv.dtype,
-            topk_idxs.dtype,
-            attn_sink is not None,
-            topk_length is not None,
-            int(indexer_topk),
-        )
-        compiled = _compile_cache.get(compile_key)
-        if compiled is None:
-            kernel_obj = _make_kernel(variant, head_dim, int(indexer_topk))
-            with torch.cuda.nvtx.range("dsa_sparse_attention_forward_compile"):
-                compiled = _compile_kernel(kernel_obj, *tensors, scale, current_stream, device)
-            _compile_cache[compile_key] = compiled
-
         with torch.cuda.nvtx.range("dsa_sparse_attention_forward_kernel"):
-            compiled(*tensors, cutlass.Float32(scale), current_stream)
+            compiled_kernel(*tensors, cutlass.Float32(scale), current_stream)
         _record_stream(tensors, consumer)
         return out, max_logits, lse, lse_indexer

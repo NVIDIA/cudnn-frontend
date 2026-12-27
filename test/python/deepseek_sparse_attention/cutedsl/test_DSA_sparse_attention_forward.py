@@ -258,14 +258,16 @@ def test_DSA_sparse_attention_forward_singleton_output(heads, monkeypatch):
 
     singleton = torch.empty_strided((1, heads, 512), (0, 512, 1), device=q.device, dtype=q.dtype)
     compact = torch.empty(singleton.shape, device=q.device, dtype=q.dtype)
+    # The prepared plan must own the launchable independently of the
+    # first runtime output's stride and of the process-wide cache.
+    monkeypatch.setattr(_interface_sm100, "_compile_cache", {})
     for outputs in ((singleton, compact), (compact, singleton)):
-        monkeypatch.setattr(_interface_sm100, "_compile_cache", {})
         for out in outputs:
             out.fill_(float("nan"))
             result = plan.execute(q, kv, indices, out=out)
             assert result[0] is out
             assert torch.all(out == 1)
-        assert len(_interface_sm100._compile_cache) == 1
+        assert not _interface_sm100._compile_cache
 
 
 @pytest.mark.L0

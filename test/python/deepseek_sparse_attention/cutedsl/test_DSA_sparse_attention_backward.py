@@ -538,8 +538,10 @@ def test_DSA_sparse_attention_backward_deterministic_compile_cache_is_device_sco
     from contextlib import contextmanager
 
     from cudnn.deepseek_sparse_attention.sparse_attention_backward import _interface_sm100 as interface
+    from cudnn.frost import compiled_cache
 
     compiled = []
+    keys = []
     current_device = [None]
 
     @contextmanager
@@ -561,6 +563,7 @@ def test_DSA_sparse_attention_backward_deterministic_compile_cache_is_device_sco
     def fake_compile(*args, **kwargs):
         """Record the guarded device and return a unique launchable stand-in."""
         artifact = object()
+        keys.append(kwargs["cache_key"])
         compiled.append((current_device[0], kwargs["options"], artifact))
         return artifact
 
@@ -570,7 +573,7 @@ def test_DSA_sparse_attention_backward_deterministic_compile_cache_is_device_sco
     monkeypatch.setattr(interface, "_fake_compact_tensor", lambda *args, **kwargs: object())
     monkeypatch.setattr(interface.cute, "sym_int", lambda: object())
     monkeypatch.setattr(interface.cute.runtime, "make_fake_stream", lambda **kwargs: object())
-    monkeypatch.setattr(interface.cute, "compile", fake_compile)
+    monkeypatch.setattr(compiled_cache, "compile_cached", fake_compile)
     monkeypatch.setattr(torch.cuda, "device", device_context)
 
     def build(device, capability=(10, 0), relay_cluster_size=1):
@@ -589,6 +592,7 @@ def test_DSA_sparse_attention_backward_deterministic_compile_cache_is_device_sco
 
     assert device0_cluster4 is not device0
     assert device0 is not device1
+    assert keys[0] == keys[2], "the disk identity must not include the device ordinal"
     assert device1_again is device1
     assert sm103 is not device1
     assert sm107 is not sm103
@@ -3695,35 +3699,41 @@ def test_DSA_sparse_attention_backward_sm100_compile_cache_is_device_and_address
 def test_DSA_sparse_attention_backward_sm100_d576_compile_cache_separates_output_types_and_address_width(monkeypatch):
     """D576 artifacts distinguish both address width and the dKV output ABI."""
     from cudnn.deepseek_sparse_attention.sparse_attention_backward import _interface_sm100_d576 as interface
+    from cudnn.frost import compiled_cache
 
     compile_artifact = interface._compile_d576_2cta
     compiled = []
+    keys = []
 
     def fake_compile(*args, **kwargs):
+        keys.append(kwargs["cache_key"])
         compiled.append(object())
         return compiled[-1]
 
     compile_artifact.cache_clear()
-    monkeypatch.setattr(interface.cute, "compile", fake_compile)
+    monkeypatch.setattr(compiled_cache, "compile_cached", fake_compile)
     monkeypatch.setattr(interface, "compile_options", lambda: "")
     args = ((10, 3), 2048, True, False, False, True, 96, 76)
     try:
         for wide in (False, True):
             for dtype in (torch.bfloat16, torch.float32):
-                artifact = compile_artifact(*args, wide, dkv_dtype=dtype)
-                assert compile_artifact(*args, wide, dkv_dtype=dtype) is artifact
+                artifact = compile_artifact(0, *args, wide, dkv_dtype=dtype)
+                assert compile_artifact(0, *args, wide, dkv_dtype=dtype) is artifact
         for topk in (128, 512):
             assert not interface._logical_dkv(128, 8191, 128, topk, False, torch.float32)
             assert interface._logical_dkv(128, 8192, 128, topk, False, torch.float32)
         ordinary = ((10, 0), 128, True, False, False, False, 128, 74)
         for dtype in (torch.bfloat16, torch.float32):
             for logical in (False, True):
-                artifact = compile_artifact(*ordinary, dkv_dtype=dtype, logical_dkv=logical)
-                assert compile_artifact(*ordinary, dkv_dtype=dtype, logical_dkv=logical) is artifact
+                artifact = compile_artifact(0, *ordinary, dkv_dtype=dtype, logical_dkv=logical)
+                assert compile_artifact(0, *ordinary, dkv_dtype=dtype, logical_dkv=logical) is artifact
+        other_device = compile_artifact(1, *ordinary, dkv_dtype=torch.float32, logical_dkv=True)
+        assert other_device is not artifact and keys[-1] == keys[-2]
     finally:
         compile_artifact.cache_clear()
 
-    assert len(compiled) == 8
+    assert len(compiled) == 9
+    assert len(set(keys)) == 8
 
 
 @pytest.mark.cpu_only_test
@@ -3837,6 +3847,10 @@ def test_DSA_sparse_attention_backward_sm100_direct_interface_stays_lazy(monkeyp
         has_topk_length=True,
         compile_plan=False,
     )
+    # Exercise an actual cold miss even when another test populated the
+    # process memo or a previous run exported this specialization.
+    monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", "1")
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "0")
     compile_cache = interface.flash_attn_bwd_sm100.compile_cache
     saved_cache = compile_cache.copy()
     compile_cache.clear()
@@ -5077,9 +5091,7 @@ def test_DSA_sparse_attention_backward_fp32_dkv_captured_plan(heads, topk, dim):
     kwargs = dict(topk_length=lengths, softmax_scale=scale, workspace=workspace, d_sink=ds)
     with pytest.raises(ValueError, match="dkv dtype must match the compiled plan"):
         plan.execute(*inputs, dq, torch.empty_like(inputs[1]), **kwargs)
-    if sm90:
-        # SM90 compiles on first execution. Keep the SM100 cold-capture check.
-        _assert_execute_allocates_nothing_and_never_synchronizes(plan, inputs, (dq, dkv, ds), lengths, scale, workspace)
+    # Capture the first execution on both architectures.
     graph = torch.cuda.CUDAGraph()
     try:
         with torch.cuda.graph(graph):
@@ -5092,6 +5104,8 @@ def test_DSA_sparse_attention_backward_fp32_dkv_captured_plan(heads, topk, dim):
         torch.testing.assert_close(dkv, -before, rtol=0, atol=0)
     finally:
         graph.reset()
+    if sm90:
+        _assert_execute_allocates_nothing_and_never_synchronizes(plan, inputs, (dq, dkv, ds), lengths, scale, workspace)
 
 
 @pytest.mark.L0
@@ -8012,7 +8026,7 @@ def test_DSA_sparse_attention_backward_sm90_relay_cuda_graph(relay_cluster_size)
 
     with torch.cuda.stream(launch_stream):
         poison()
-        execute()  # Populate the legacy SM90 concrete-tensor compile caches.
+        execute()  # Reference for changed-buffer replay.
         eager = tuple(tensor.clone() for tensor in outputs)
     torch.cuda.synchronize()
 

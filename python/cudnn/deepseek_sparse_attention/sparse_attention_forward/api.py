@@ -20,15 +20,15 @@ from ._support_sm90 import sm90_dsa_cutedsl_requirement_error
 _SUPPORTED_VARIANTS = {(h, d): _iface_sm100._INDEXER_TOPKS for h in (64, 96, 128) for d in (512, 576)}
 _SM90_SUPPORTED_HEADS = (16, 32, 64, 96, 128)
 _SM90_SUPPORTED_HEAD_DIMS = (512, 576)
+_EMPTY_SM100 = object()
 
 
 class SparseAttentionForward(APIBase):
     """Sparse prefill forward for the supported Hopper and Blackwell shapes.
 
-    SM90 ``compile()`` builds a storage-free symbolic launchable; its
-    ``execute()`` requires caller-owned outputs and performs no allocation or
-    JIT. The SM100 interface retains its concrete-tensor cache. Runtime
-    sequence and top-k extents remain dynamic on both architectures.
+    Both architectures compile from metadata with dynamic sequence and
+    top-k extents. SM90 execution requires caller-owned outputs. SM100
+    normalizes and pads inputs at execution time.
 
     The KV pool is a ``(S_kv, D_qk)`` tensor of Q's dtype; a
     ``float8_e4m3fn`` ``(S_kv, D_qk)`` tensor with its FP32 ``(1,)``
@@ -272,7 +272,7 @@ class SparseAttentionForward(APIBase):
             self._value_error_if(length_desc.shape != (total_s_q,), f"extra_topk_length must have shape {(total_s_q,)}, got {length_desc.shape}")
 
     def compile(self) -> None:
-        """Compile the SM90 symbolic plan or prime the existing SM100 path."""
+        """Prepare the symbolic launchable before binding any runtime tensors."""
         self._ensure_support_checked()
         if self._device_major == 9:
             from . import _interface_sm90 as _iface_sm90
@@ -286,9 +286,20 @@ class SparseAttentionForward(APIBase):
                 self.indexer_topk,
             )
             return
-        # The interface compiles from concrete execute-time tensors after
-        # stream-ordered normalization and top-k padding.
-        self._compiled_kernel = True
+        if not self.q_desc.shape[0] or not self.kv_desc.shape[0] or not self.logical_topk:
+            # An empty call only fills the outputs. A later nonempty call
+            # through the shape-dynamic wrapper can still populate the cache.
+            self._compiled_kernel = _EMPTY_SM100
+            return
+        self._compiled_kernel = _iface_sm100.compile_sparse_attention_forward_sm100(
+            self.q_desc.device,
+            _iface_sm100._kernel_variant(self.num_heads, self.head_dim),
+            self.head_dim,
+            self.q_desc.dtype,
+            self.attn_sink_desc is not None,
+            self.topk_length_desc is not None,
+            self.indexer_topk,
+        )
 
     def execute(
         self,
@@ -349,6 +360,8 @@ class SparseAttentionForward(APIBase):
                 kv.dtype,
                 topk_idxs.dtype,
             )
+            if q.device != self.q_desc.device:
+                raise ValueError(f"SM90 Q must be on the compiled plan's device {self.q_desc.device}")
             if actual != expected:
                 raise ValueError(f"SM90 runtime (H, Dqk, Q dtype, KV dtype, index dtype) {actual} does not match the compiled plan {expected}")
             if (attn_sink is not None) != (self.attn_sink_desc is not None):
@@ -371,6 +384,16 @@ class SparseAttentionForward(APIBase):
                 current_stream=current_stream,
                 compiled_kernel=self._compiled_kernel,
             )
+        # Keep a prepared launchable alive independently of the module cache.
+        # SM100 also accepts a new declaration through the direct interface.
+        matches = (
+            self._compiled_kernel is not _EMPTY_SM100
+            and q.device == self.q_desc.device
+            and q.dtype == self.q_desc.dtype
+            and q.shape[1:] == self.q_desc.shape[1:]
+            and (attn_sink is not None) == (self.attn_sink_desc is not None)
+            and (topk_length is not None) == (self.topk_length_desc is not None)
+        )
         return _iface_sm100.sparse_attention_forward_sm100(
             q,
             kv,
@@ -384,6 +407,7 @@ class SparseAttentionForward(APIBase):
             lse=lse,
             lse_indexer=lse_indexer,
             current_stream=current_stream,
+            compiled_kernel=self._compiled_kernel if matches else None,
         )
 
 

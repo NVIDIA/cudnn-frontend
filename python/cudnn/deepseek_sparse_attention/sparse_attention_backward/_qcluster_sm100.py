@@ -11,7 +11,7 @@ import cutlass.cute as cute
 import torch
 
 from cudnn.api_base import WorkspaceCarver
-from cudnn.deepseek_sparse_attention.utils.compiler import compile_options
+from cudnn.deepseek_sparse_attention.utils.compiler import compile_dsa, compile_options
 from cudnn.deepseek_sparse_attention.utils.runtime import resolve_stream
 
 from ._interface_sm100 import _align_workspace_bytes, _workspace_shapes_sm100
@@ -81,9 +81,18 @@ def _set_policy(
     return kernel
 
 
-def _compile_stage(kernel, problem_shape, tensors, stream):
+def _compile_stage(stage, specialization, kernel, problem_shape, tensors, stream):
     """Compile one launch stage from graph metadata."""
-    return cute.compile(kernel, problem_shape, *tensors, cutlass.Float32(1.0), stream, options=compile_options())
+    return compile_dsa(
+        kernel,
+        problem_shape,
+        *tensors,
+        cutlass.Float32(1.0),
+        stream,
+        symbol=f"dsa_bwd_sm100_qcluster_{stage}",
+        specialization=specialization,
+        options=compile_options(),
+    )
 
 
 class QClusterPlanSm100:
@@ -240,7 +249,7 @@ def _validate_execute(plan, q, kv, out, dout, lse, sink, indices, lengths, dq, d
 
 
 @lru_cache(maxsize=None)
-def _compile_artifacts(device_capability, heads: int, dim: int, max_topk: int, has_topk_length: bool, dkv_dtype=torch.bfloat16):
+def _compile_artifacts(device_index: int, device_capability, heads: int, dim: int, max_topk: int, has_topk_length: bool, dkv_dtype=torch.bfloat16):
     """Compile shape-dynamic stages from the immutable tensor contract."""
     if device_capability not in ((10, 0), (10, 3)) or heads not in (16, 32) or dim != 576:
         raise ValueError("adaptive q-cluster requires SM100/SM103 BF16 H16/H32 Dqk576")
@@ -263,7 +272,11 @@ def _compile_artifacts(device_capability, heads: int, dim: int, max_topk: int, h
     packed = _fake(cutlass.Int32, (sq, max_topk + shared_capacity), (packed_stride, 1))
     unique_lengths = _fake(cutlass.Int32, (sq,), alignment=4)
     shared_lengths = _fake(cutlass.Int32, (pair_count,), alignment=4)
-    transform = cute.compile(
+    # device_index partitions live handles only. The stage identifies its
+    # launch policy, including prelude/epilogue which share a kernel class.
+    transform_key = (heads, max_topk, has_topk_length)
+    stage_key = (*transform_key, dim, str(dkv_dtype))
+    transform = compile_dsa(
         QPairTopKTransformSm100(max_topk, shared_capacity, tile, threshold_divisor),
         indices,
         packed,
@@ -273,6 +286,8 @@ def _compile_artifacts(device_capability, heads: int, dim: int, max_topk: int, h
         input_lengths,
         cutlass.Int32(1),
         stream,
+        symbol="dsa_bwd_sm100_qcluster_transform",
+        specialization=transform_key,
         options=compile_options(),
     )
 
@@ -281,11 +296,16 @@ def _compile_artifacts(device_capability, heads: int, dim: int, max_topk: int, h
     problem = (cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(dim), (cutlass.Int32(heads), cutlass.Int32(1)))
     base_tensors = (q, kv, out, out, lse, sink, indices, input_lengths, q, dkv, sink, workspace_lse, workspace_dkv)
     prelude = _compile_stage(
-        _set_policy(base_cls(dtype, dim, 512, base_block, max_topk), initialize=True, sum_odo=True, dsink=True), problem, base_tensors, stream
+        "prelude",
+        stage_key,
+        _set_policy(base_cls(dtype, dim, 512, base_block, max_topk), initialize=True, sum_odo=True, dsink=True),
+        problem,
+        base_tensors,
+        stream,
     )
     unique_indices = _fake(cutlass.Int32, (sq, max_topk), (packed_stride, 1))
     unique_tensors = (q, kv, out, out, lse, sink, unique_indices, unique_lengths, q, dkv, sink, workspace_lse, workspace_dkv)
-    unique = _compile_stage(_set_policy(base_cls(dtype, dim, 512, base_block, max_topk), bwd=True), problem, unique_tensors, stream)
+    unique = _compile_stage("unique", stage_key, _set_policy(base_cls(dtype, dim, 512, base_block, max_topk), bwd=True), problem, unique_tensors, stream)
 
     merged_heads = 2 * heads
     pair_q = _fake(dtype, (pair_count, merged_heads, dim))
@@ -310,6 +330,8 @@ def _compile_artifacts(device_capability, heads: int, dim: int, max_topk: int, h
         workspace_dkv,
     )
     shared = _compile_stage(
+        "shared",
+        stage_key,
         _set_policy(
             shared_cls(dtype, dim, 512, 64, shared_capacity),
             bwd=True,
@@ -321,7 +343,7 @@ def _compile_artifacts(device_capability, heads: int, dim: int, max_topk: int, h
         shared_tensors,
         stream,
     )
-    epilogue = _compile_stage(_set_policy(base_cls(dtype, dim, 512, base_block, max_topk), finalize=True), problem, base_tensors, stream)
+    epilogue = _compile_stage("epilogue", stage_key, _set_policy(base_cls(dtype, dim, 512, base_block, max_topk), finalize=True), problem, base_tensors, stream)
     return transform, prelude, unique, shared, epilogue
 
 
@@ -334,5 +356,5 @@ def compile_plan(device_capability, total_q: int, total_kv: int, heads: int, dim
     _, shared_capacity, _, _ = _layout(max_topk, heads)
     if total_q < 2 or not shared_capacity:
         return None
-    plans = _compile_artifacts(device_capability, heads, dim, max_topk, has_topk_length, dkv_dtype)
+    plans = _compile_artifacts(torch.cuda.current_device(), device_capability, heads, dim, max_topk, has_topk_length, dkv_dtype)
     return QClusterPlanSm100(total_q, total_kv, heads, dim, max_topk, has_topk_length, plans, dkv_dtype)
