@@ -335,6 +335,10 @@ _SM80_SPLIT_KV_COMBINE_COST = 0.02
 # holdout cells, 1.267 -> 1.005 on the A100 nightly's 114 shapes; no changed cell past 1.030 / 1.008 / 1.017 of the previous choice.
 _SM80_PAGED_DECODE_SPLIT = dict(ctas_per_sm=2, cta_cost=1.0, combine_cost=0.0, combine_floor=0.0, min_tiles=2)
 _SM80_PAGED_DECODE_MAX_S_Q = 8
+# SM89 (L40S, 142 SMs) under BF16 / FP16 Q with E4M3 paged K/V in the same domain, D128 only (D64 is untimed and keeps the A100
+# constants): one CTA per SM per wave, a CTA re-pays eight KV tiles, and a split keeps one KV tile; the A100 constants under-split
+# small launches. Fitted on a forced split ladder (study sm89_fp8kv_decode_split_20261226, 290 train cells, 96-cell holdout).
+_SM89_FP8_KV_PAGED_DECODE_SPLIT = dict(ctas_per_sm=1, cta_cost=8.0, combine_cost=0.0, combine_floor=0.0, min_tiles=1)
 # SM80 paged THD-Q (serving prefill / mixed batches, _sm80_paged_thd_split): the paged decode model's constants on the THD launch
 # (one CTA per tile_m packed rows of the longest sequence).
 _SM80_PAGED_THD_SPLIT = dict(_SM80_PAGED_DECODE_SPLIT)
@@ -3647,6 +3651,8 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
     if _sm80_paged_thd_split(caps, facts):
         return dict(_SM80_PAGED_THD_SPLIT)
     if _sm80_paged_decode_split(caps, facts):
+        if facts.device_cc == (8, 9) and facts.kv_dtype == cudnn.data_type.FP8_E4M3 and facts.d_qk == 128:
+            return dict(_SM89_FP8_KV_PAGED_DECODE_SPLIT)
         return dict(_SM80_PAGED_DECODE_SPLIT)
     if _sm100_fp8_paged_d64_swap_split(caps, facts, pack_g, cga):
         return dict(_SM100_FP8_D64_PAGED_SWAP_SPLIT)
@@ -5641,6 +5647,9 @@ FUSED_D128_SWAP_AB_UNMEASURED_UNIT_BOUND: Dict[Tuple[int, int], int] = {
 # Clusters of the D128 swap-AB form resident in one wave, keyed (SM count, split): where the form's clusters need more waves
 # than the same CTAs as two launches (_D128_SWAP_AB_CTAS_PER_SM per SM), it trails them.
 FUSED_D128_SWAP_AB_RESIDENT_CLUSTERS: Dict[Tuple[int, int], int] = {
+    (148, 4): 70,
+    (148, 8): 33,
+    (148, 16): 14,
     (152, 2): 152,
     (152, 4): 72,
     (152, 8): 36,
@@ -6257,8 +6266,16 @@ def recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     plans = _recommend(kind, facts, offered)
     if kind == "A" and not plans and facts.has_bias:
         plans = _recommend("FALLBACK", facts, offered)
+    if _override_may_shorten_split(facts):
+        # A dense split launches exactly the declared S_q and refuses a shorter run; an explicitly built split stays legal.
+        plans = [p for p in plans if (getattr(p.knobs, "split_kv", None) or 1) == 1]
     later = _sm80_later_part_plan(facts, offered)
     return [p for p in plans if p.engine_id not in {q.engine_id for q in later}] + later
+
+
+def _override_may_shorten_split(facts) -> bool:
+    """A dense graph with shape overrides declared at more than one query row: a run may use fewer rows than declared."""
+    return bool(facts.shape_overrides and not facts.thd and facts.s_q > 1)
 
 
 def _sm80_later_part_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:

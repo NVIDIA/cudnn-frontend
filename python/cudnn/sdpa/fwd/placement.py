@@ -292,6 +292,11 @@ live batch (a per-CTA prologue that fences every declared entry's TMA descriptor
 power-of-two bound, 256, 4096): the owner ran 0.02-0.83 of engine 9 at declared batch >= 256 except a tight 256 declaration
 of 64- / 256-token sequences (1.09-1.14), and 0.94-1.18 at tighter declarations. Leading from 256: worst regret 1.136,
 geomean 1.0095 (engine 9 everywhere: 53.8, 1.77) -> LEAD. Paged K/V was not measured -> the rules below.
+At FlashInfer's loose declarations (``SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV``: S_kv 65536, S_q 128 or 65536) the owner also
+leads below that declared batch. H100 NVL, cuDNN 9.29.0.40 and 9.30.0.38, BF16 bottom-right causal D128, H_q/H_kv 32/8,
+32/32 and 64/8, graph replay, 27 cells per backend of live b 1-32 x S_q 4-2048 x S_kv 512-16384 at the power-of-two
+declared batch: owner first regret geomean 1.020 / 1.008, worst 1.17 / 1.15 (many query rows on MHA or wide heads), against
+engine 9's 1.128 / 1.221 and 1.32 / 1.68. Decode (S_q 1) declarations list no owner plan.
 Behind engine 8, on cuDNN 9.24 only (``SM90_THD_OVERRIDE_ENG8_BACKENDS``), the owner leads at every declared batch as an
 interim that does NOT meet the near-best bar. H200 SXM and H100 SXM, 9.24.0.43, graph replay, 3+3 ABBA, 312 / 324 of 364
 cells (the rest unrun behind an engine-8 fault on a 3.2 GB Q): D64, D128, D192/V128 and D256, MHA and GQA, unmasked and
@@ -1230,6 +1235,8 @@ SM100_PAGED_D192X128_FAST_BACKEND_MAX_S_Q = 256
 # live batch (a per-CTA prologue), FROST's multi-Q owner does not. From this declared batch FROST leads.
 SM90_THD_OVERRIDE_LEAD_MIN_DECL_B = 256
 SM90_THD_OVERRIDE_DECL_B_SLOW_ENGINES = (9,)
+# ... and from this declared KV cache (FlashInfer's bound) at any declared batch: engine 9 also pays for the declared extents.
+SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV = 65536
 # Behind engine 8 on these backend versions [lo, hi) FROST leads at every declared batch: an interim below the near-best bar.
 SM90_THD_OVERRIDE_ENG8_BACKENDS = (92400, 92500)
 # SM100 nonpaged D128 THD with shape overrides and no total-Q bound leads up to this declared S_q, on these GQA groups (module docstring).
@@ -2546,7 +2553,7 @@ def _sm90_backend_tile_use(facts) -> float:
 
 def _sm90_thd_override_leads(facts) -> bool:
     if facts.backend_lead_engine in SM90_THD_OVERRIDE_DECL_B_SLOW_ENGINES:
-        return facts.b >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_B
+        return facts.b >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_B or facts.s_kv >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV
     if facts.backend_lead_engine == 8:
         lo, hi = SM90_THD_OVERRIDE_ENG8_BACKENDS
         return lo <= cudnn.backend_version() < hi
@@ -2845,6 +2852,7 @@ def _sm100_thd_override_short_q_lead(spec, facts) -> bool:
     group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
     return (
         _sm100_f16(spec.capabilities, facts)
+        and not (spec.capabilities.is_fp8 or spec.capabilities.is_mxfp8)
         and facts.device_cc == (10, 0)
         and facts.dtype == cudnn.data_type.BFLOAT16
         and facts.thd
