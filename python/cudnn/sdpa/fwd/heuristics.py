@@ -342,6 +342,10 @@ _SM80_PAGED_THD_SPLIT = dict(_SM80_PAGED_DECODE_SPLIT)
 # per SM, a CTA re-pays eight KV tiles, each partial costs a tenth of a tile in the combine, and a split keeps two KV tiles.
 # Fitted on a forced split ladder (study f12_sm100_fp8_d64_swap_split, B200 + B300, one constant set for both parts).
 _SM100_FP8_D64_PAGED_SWAP_SPLIT = dict(ctas_per_sm=2, cta_cost=8.0, combine_cost=0.1, combine_floor=0.0, min_tiles=2)
+# cc 10.0 half paged single-row GQA decode on the D64 quadrant tile (_sm100_d64_quadrant_decode_split): a CTA re-pays six KV tiles and
+# the combine's second launch six more, and the split may take any count of the measured ladder, not only powers of two. The shared
+# constants price no second launch, so a short cache split in two where one kernel is faster.
+_SM100_D64_QUADRANT_DECODE_SPLIT = dict(cta_cost=6.0, combine_floor=0.2, combine_launch=6.0, candidates=[1, 2, 3, 4, 6, 8, 12, 16, 32])
 # SM90 (H200, 132 SMs) half decode without a window (_sm90_decode_split): the shared model with these constants in place of SM100's.
 # With no per-wave combine term, the floor prices every partial. Fitted on a forced split ladder (study sm90_decode_split_cal_20261123,
 # two timing passes): regret 1.080 -> 1.052 on 157 train cells and 1.099 -> 1.073 on 64 holdout cells, no changed cell past 1.027 /
@@ -3650,6 +3654,8 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
         )
     if _sm100_half_decode_split(caps, facts, cga):
         return dict(_SM100_DECODE_SPLIT)
+    if _sm100_d64_quadrant_decode_split(caps, facts, tile_m, tile_n, pack_g, cga):
+        return dict(_SM100_D64_QUADRANT_DECODE_SPLIT, candidates=list(_SM100_D64_QUADRANT_DECODE_SPLIT["candidates"]))
     if _sm107_half_decode_split(caps, facts):
         return dict(_SM107_DECODE_SPLIT)
     return {}
@@ -3713,6 +3719,32 @@ def _sm100_half_decode_split(caps: Capabilities, facts, cga: Optional[int]) -> b
         and not facts.thd
         and facts.s_q <= _SM100_DECODE_SPLIT_MAX_S_Q
     )
+
+
+def _sm100_d64_quadrant_decode_split(caps: Capabilities, facts, tile_m: Optional[int], tile_n: Optional[int], pack_g: int, cga: Optional[int]) -> bool:
+    """A cc 10.0 half paged single-row GQA decode candidate, packed over the whole group, that select_sm100_small_half_geometry
+    resolves to the D64 quadrant tile, on the timed part's SM count, no window or sink: the domain of
+    _SM100_D64_QUADRANT_DECODE_SPLIT. The split is chosen before the body is resolved, so this asks the selector."""
+    if not (
+        _sm100_f16(caps, facts)
+        and tuple(facts.device_cc or ()) == (10, 0)
+        and facts.device_sm_count == _SM100_DECODE_SPLIT_SM_COUNT
+        and (facts.d_qk, facts.d_v) == (64, 64)
+        and facts.has_paged_kv
+        and not facts.thd
+        and facts.s_q == 1
+        and facts.window_left is None
+        and not facts.has_sink
+        and facts.h_kv
+        and facts.h_q > facts.h_kv
+        and pack_g * facts.h_kv == facts.h_q
+    ):
+        return False
+    from .kernels.sm100.small_half_contract import in_domain
+    from .kernels.sm100.d64_f16_quadrant.contract import Geometry as Quadrant
+
+    knobs = SdpaFwdKnobs(tile_m=tile_m, tile_n=tile_n, cga=cga, pack_gqa=True, split_kv=2)
+    return in_domain(facts) and isinstance(select_sm100_small_half_geometry(facts, knobs), Quadrant)
 
 
 def _sm80_paged_decode_split(caps: Capabilities, facts) -> bool:
