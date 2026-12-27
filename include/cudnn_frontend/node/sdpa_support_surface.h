@@ -1247,9 +1247,8 @@ SDPA_backward_attributes::verify_sdpa_backward_support_surface_for_implementatio
             }
 
             // Ragged (THD) layouts on the unified engine: every one of Q, K, V, O, dO, dQ, dK and dV is ragged or none
-            // is, Stats is packed like Q, and the kernels that compute dQ outside the main kernel do not serve a
-            // ragged dQ. Those are the deterministic plans on SM10x (and on SM9x when dBias is requested, which keeps
-            // the dS workspace) and the d = 256 plan on SM10x. The composite node serves these graphs where it can.
+            // is, and Stats is packed like Q. On SM9x the deterministic plan with dBias keeps the dS workspace, whose
+            // dQ kernel does not serve a ragged dQ. AUTO sends the graphs declined here to the composite node.
             bool any_ragged = false;
             bool all_ragged = true;
             for (auto const name : {input_names::Q, input_names::K, input_names::V, input_names::O, input_names::dO}) {
