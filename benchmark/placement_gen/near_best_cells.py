@@ -207,7 +207,7 @@ def extract(boards, out, fp8_facts=()):
                 hkv=int(d["num_kv_heads"]),
                 d_qk=int(d["head_dim_qk"]),
                 d_v=int(d["head_dim_vo"] or d["head_dim_qk"]),
-                mask="none" if d["attn_mask"] == "no_mask" else "causal",
+                mask={"no_mask": "none", "top_left": "top_left", "bottom_right": "bottom_right"}.get(d["attn_mask"], "causal"),
                 layout=layout,
                 page=int(float(d["page_size"] or 16)),
                 window=_window(d["sliding_window_size"]),

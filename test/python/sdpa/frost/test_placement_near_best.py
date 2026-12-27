@@ -359,6 +359,59 @@ def test_recorded_thd_facts_plan_like_the_live_graph():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("s_q", [1024, 128], ids=["square", "chunk"])
+def test_recorded_context_facts_keep_the_harness_alignment(s_q):
+    """The inference harness builds a context square (s_q == s_kv) top-left and a chunk bottom-right; THD split admission reads
+    the alignment, so the facts the study adapter records carry the alignment of the graph the harness timed."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from cudnn.sdpa import graph_analyzer as ga
+
+    root = Path(__file__).resolve().parents[4]
+    sys.path.insert(0, str(root))
+    from benchmark.attention_inference.config_types import attn_mask
+
+    spec = importlib.util.spec_from_file_location("placement_gen_gen", root / "benchmark" / "placement_gen" / "gen.py")
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    b, h_q, h_kv, s_kv, d, page = 2, 16, 2, 1024, 128, 64
+    pages = b * s_kv // page
+    top_left = attn_mask("context", True, s_q, s_kv, None) == "top_left"
+    bf16, i32, i64 = cudnn.data_type.BFLOAT16, cudnn.data_type.INT32, cudnn.data_type.INT64
+    g = cudnn.pygraph(io_data_type=bf16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    q = g.tensor(dim=(b, h_q, s_q, d), stride=(s_q * h_q * d, d, h_q * d, 1), data_type=bf16)
+    q.set_ragged_offset(g.tensor(dim=(b + 1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=i64))
+    k = g.tensor(dim=(pages, h_kv, page, d), stride=(h_kv * page * d, page * d, d, 1), data_type=bf16)
+    v = g.tensor(dim=(pages, h_kv, page, d), stride=(h_kv * page * d, page * d, d, 1), data_type=bf16)
+    table = (b, 1, s_kv // page, 1), (s_kv // page, s_kv // page, 1, 1)
+    seq = (b, 1, 1, 1), (1, 1, 1, 1)
+    o, _ = g.sdpa(
+        q=q,
+        k=k,
+        v=v,
+        generate_stats=False,
+        attn_scale=d**-0.5,
+        diagonal_band_right_bound=0,
+        diagonal_alignment=cudnn.diagonal_alignment.TOP_LEFT if top_left else cudnn.diagonal_alignment.BOTTOM_RIGHT,
+        use_padding_mask=True,
+        seq_len_q=g.tensor(dim=seq[0], stride=seq[1], data_type=i32),
+        seq_len_kv=g.tensor(dim=seq[0], stride=seq[1], data_type=i32),
+        paged_attention_k_table=g.tensor(dim=table[0], stride=table[1], data_type=i32),
+        paged_attention_v_table=g.tensor(dim=table[0], stride=table[1], data_type=i32),
+        paged_attention_max_seq_len_kv=s_kv,
+    )
+    o.set_output(True).set_dim((b, h_q, s_q, d)).set_stride((s_q * h_q * d, d, h_q * d, 1))
+    o.set_ragged_offset(g.tensor(dim=(b + 1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=i64))
+    live = ga.analyze(g)
+    assert live is not None and live.thd and live.causal
+    case = dict(b=b, q=s_q, kv=s_kv, hq=h_q, hkv=h_kv, d_qk=d, d_v=d, layout="paged", page=page, phase="context")
+    recorded = gen.ADAPTERS["inference_context"](case, dict(device_cc=(8, 0), dtype="bf16", device_sm_count=108))
+    assert recorded.causal and bool(recorded.bottom_right) == bool(live.bottom_right) == (not top_left)
+
+
+@pytest.mark.L0
 def test_a_moved_frost_plan_is_stale_not_priced():
     """Same leg, another FROST plan: the recorded timing no longer prices it, whichever leg was faster."""
     by_class = {k: v[:1] for k, v in list(_selected("L0").items())[:4]}

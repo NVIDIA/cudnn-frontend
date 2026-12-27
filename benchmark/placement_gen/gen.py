@@ -55,11 +55,27 @@ from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 _DTYPES = {"bf16": cudnn.data_type.BFLOAT16, "f16": cudnn.data_type.HALF}
 
 
+def _bottom_right(c, causal):
+    """The harness's diagonal alignment of a causal case: ``mask`` "top_left" / "bottom_right" when the row records it, else the
+    harness's own rule (``attn_mask``): a context square is top-left, a chunk or a decode row bottom-right. THD split admission
+    reads the alignment, so a square recorded bottom-right plans unlike the graph the harness timed."""
+    if not causal:
+        return False
+    if c.get("mask") in ("top_left", "bottom_right"):
+        return c["mask"] == "bottom_right"
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from benchmark.attention_inference.config_types import attn_mask
+
+    return attn_mask(c.get("phase", "context"), True, c["q"], c["kv"], c.get("window")) == "bottom_right"
+
+
 def _facts_inference(c, s):
     """Inference harness: q tokens per request, dense or paged KV, head pair and mask (case fields, else the study default).
-    ``mask`` "none" is a non-causal context; any other value is the harness's causal band, bottom-right (a square reads the
-    same from either corner). A single-row decode carries no band unless windowed, as the harness builds it: its bottom-right
-    band would cover the KV tail and admit a split the executed graph cannot take off the tile."""
+    ``mask`` "none" is a non-causal context; any other value is the harness's causal band, aligned as :func:`_bottom_right`
+    says. A single-row decode carries no band unless windowed, as the harness builds it: its bottom-right band would cover the
+    KV tail and admit a split the executed graph cannot take off the tile."""
     paged = c.get("layout", s.get("layout", "dense")) == "paged"
     causal = c.get("mask", "causal") != "none" and (c["q"] > 1 or c.get("window") is not None)
     return SdpaGraphFacts(
@@ -72,7 +88,7 @@ def _facts_inference(c, s):
         d_v=c.get("d_v", s.get("d_v")),
         dtype=_DTYPES[s["dtype"]],
         causal=causal,
-        bottom_right=causal,
+        bottom_right=_bottom_right(c, causal),
         window_left=c.get("window"),
         has_sink=bool(c.get("sink")),
         has_paged_kv=paged,
@@ -103,7 +119,7 @@ def _facts_inference_context(c, s):
     d_qk, d_v, page = c.get("d_qk", c.get("dqk", s.get("d_qk"))), c.get("d_v", c.get("dv", s.get("d_v"))), c.get("page", 64)
     args = Namespace(batch_size=c["b"], q_tokens=c["q"], kv_len=c["kv"], phase="context", kv_min_fill=c.get("fill", 1.0), q_min_fill=c.get("qfill", 1.0))
     q_lens, _ = request_lens(args)
-    causal = c.get("causal", True)
+    causal = c.get("causal", c.get("mask", "causal") != "none")
     return SdpaGraphFacts(
         b=c["b"],
         h_q=c["hq"],
@@ -114,7 +130,7 @@ def _facts_inference_context(c, s):
         d_v=d_v,
         dtype=_DTYPES[s["dtype"]],
         causal=causal,
-        bottom_right=causal,
+        bottom_right=_bottom_right(c, causal),
         window_left=c.get("window"),
         has_sink=bool(c.get("sink")),
         has_paged_kv=True,
