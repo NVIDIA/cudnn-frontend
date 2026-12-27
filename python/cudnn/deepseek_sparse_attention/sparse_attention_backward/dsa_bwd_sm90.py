@@ -14,7 +14,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils.hopper_helpers as sm90_utils_basic
-from cutlass import Boolean, Float32, Int32, Int64, Uint32, Uint64, const_expr
+from cutlass import Boolean, Float32, Float64, Int32, Int64, Uint32, Uint64, const_expr
 from cutlass._mlir.dialects import arith, llvm, nvvm
 from cutlass.cute.nvgpu import cpasync, warpgroup
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -636,10 +636,10 @@ class _FlashAttentionDSABackwardDSinkSm90:
             partials[warp] = acc
         cute.arch.sync_threads()
         if tidx == Int32(0):
-            total = Float32(0.0)
+            total = Float64(0.0)
             for w in cutlass.range_constexpr(self._NUM_WARPS):
-                total += partials[w]
-            mdSink[head_idx] = total
+                total += Float64(partials[w])
+            mdSink[head_idx] = Float32(total)
 
     kernel.set_name_prefix("cudnn")
 
@@ -771,11 +771,12 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
                 block=[self.num_threads, 1, 1],
                 stream=stream,
             )
-            self.code_kernel(mdKVaccum, mTopkIdxs, mTopkLength, mSortedIdxs, mRankCodes, num_waves, seqlen_kv, padded_seqlen_kv).launch(
-                grid=[mTopkIdxs.shape[1], 1, mTopkIdxs.shape[0]],
-                block=[self.num_threads, 1, 1],
-                stream=stream,
-            )
+            if cutlass.const_expr(mRankCodes is not None or mSortedIdxs is not None):
+                self.code_kernel(mdKVaccum, mTopkIdxs, mTopkLength, mSortedIdxs, mRankCodes, num_waves, seqlen_kv, padded_seqlen_kv).launch(
+                    grid=[mTopkIdxs.shape[1], 1, mTopkIdxs.shape[0]],
+                    block=[self.num_threads, 1, 1],
+                    stream=stream,
+                )
 
     @cute.jit
     def _mask_word_ptr(
@@ -835,7 +836,10 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
             for slot in cutlass.range(tidx, self.sorted_topk, self.num_threads):
                 kv_row = keys[slot]
                 if kv_row != Int32(SORT_SENTINEL):
-                    if slot == Int32(0) or kv_row != keys[slot - 1]:
+                    is_first = Boolean(True)
+                    if slot > Int32(0):
+                        is_first = kv_row != keys[slot - Int32(1)]
+                    if is_first:
                         row_shift = mask_dtype(0 if cutlass.const_expr(self.conflict_rank) else (kv_row % self.mask_rows_per_word) * self.relay_cluster_size)
                         bit = rank_bit << row_shift
                         for head_tile in cutlass.range_constexpr(1 if self.conflict_rank else self.num_head_tiles):
@@ -3496,6 +3500,7 @@ class _FlashAttentionDSABackwardPostprocessSm90:
         self.head_dim_rounded = int(math.ceil(head_dim / hdim_multiple_of) * hdim_multiple_of)
         assert hdim_chunk % 16 == 0, "hdim_chunk must be a multiple of 16"
         assert num_threads == hdim_chunk, "num_threads must equal hdim_chunk so each thread handles one fake-col"
+        assert not conflict_rank or head_dim % 64 == 0, "conflict_rank postprocess requires head_dim to be a multiple of 64"
 
     _CONFLICT_ROWS_PER_BLOCK = 8
 

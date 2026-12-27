@@ -428,7 +428,8 @@ when a plane's first writer selects a row more than once, the code-builder pass
 zeroes that specific plane row and every copy adds into it. The postprocess
 kernel combines, in fixed order, the planes a row's ranks reached. One CTA (8
 warps) per head computes `d_sink` with a fixed strided-lane/tree reduction
-order. A duplicate valid top-k index publishes its row only after the query's
+order, combining the eight warp partials in FP64. A duplicate valid top-k index
+publishes its row only after the query's
 last copy. With `cli_target`, rows keep slot order, every plane is zeroed, and
 duplicate valid top-k indices within one query row remain outside this
 deterministic contract.

@@ -7759,6 +7759,246 @@ def test_DSA_sparse_attention_backward_sm90_positional_rank_buffers():
 
 
 @pytest.mark.L0
+def test_DSA_sparse_attention_backward_sm90_deterministic_dsink_cross_warp_cancellation():
+    """Keep the exact d_sink residual when opposite warp partials cancel across the 8-warp reduction."""
+    _require_sm90_deterministic_relay()
+    from cudnn import DSA
+
+    rows, heads, dim = 256, 32, 512
+    q = torch.zeros((rows, heads, dim), device="cuda", dtype=torch.bfloat16)
+    kv = torch.zeros((64, dim), device=q.device, dtype=q.dtype)
+    out = torch.zeros_like(q)
+    dout = torch.zeros_like(q)
+    # lse = sink = 0 gives p_sink = 1/2. Queries 0, 32 and 224 land in warps 0, 1 and 7,
+    # contributing +65536, +2**-9 and -65536; FP32 cross-warp summation loses the +2**-9 residual.
+    out[0, :, :256] = 16.0
+    dout[0, :, :256] = -32.0
+    out[32, :, 0] = 2**-4
+    dout[32, :, 0] = -(2**-4)
+    out[224, :, :256] = 16.0
+    dout[224, :, :256] = 32.0
+    lse = torch.zeros((rows, heads), device=q.device, dtype=torch.float32)
+    sink = torch.zeros(heads, device=q.device, dtype=torch.float32)
+    idx = torch.full((rows, 64), -1, device=q.device, dtype=torch.int32)
+    result = DSA.sparse_attention_backward_wrapper(
+        q,
+        kv,
+        out,
+        dout,
+        lse,
+        sink,
+        idx,
+        deterministic=True,
+        deterministic_dkv_mode="records",
+    )
+    expected = torch.full((heads,), 2**-9, device=q.device, dtype=torch.float32)
+    torch.testing.assert_close(result["d_sink"], expected, rtol=0, atol=0)
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=96)
+@pytest.mark.parametrize("num_heads", [32, 96], ids=["h32", "h96"])
+def test_DSA_sparse_attention_backward_sm90_inline_rank_codes_fallback(num_heads):
+    """Direct SM90 conflict-rank kernel calls omitting mRankCodes match the precomputed-code path bitwise."""
+    _require_sm90_deterministic_relay()
+    import cutlass
+    import cutlass.cute as cute
+    from cudnn.deepseek_sparse_attention.sparse_attention_backward._interface_sm90 import (
+        _DETERMINISTIC_Q_WAVE_CTAS,
+        _M_BLOCK_SIZE,
+        _N_BLOCK_SIZE,
+        _deterministic_relay_layout,
+        _dkv_accum_compile_tensor,
+        _workspace_extents,
+        flash_attn_bwd_sm90,
+        flash_attn_bwd_sm90_workspace_size,
+        torch2cute_dtype_map,
+    )
+    from cudnn.deepseek_sparse_attention.sparse_attention_backward.dsa_bwd_sm90 import (
+        FlashAttentionDSABackwardSm90,
+        _FlashAttentionDSABackwardPostprocessSm90,
+        _FlashAttentionDSABackwardPreprocessSm90,
+        _FlashAttentionDSABackwardRelayMasksSm90,
+    )
+    from cudnn.deepseek_sparse_attention.utils.runtime import resolve_stream
+    from cudnn.deepseek_sparse_attention.utils.tensor_conversion import to_cute_tensor
+    from cudnn.frost.buffers import fill_word_strided_async
+
+    s_q, s_kv, head_dim, head_dim_v, max_topk = 64, 256, 576, 512, 128
+    device = torch.device("cuda")
+    q = torch.randn(s_q, num_heads, head_dim, device=device, dtype=torch.bfloat16) * 0.2
+    kv = torch.randn(s_kv, head_dim, device=device, dtype=torch.bfloat16) * 0.2
+    dout = torch.randn(s_q, num_heads, head_dim_v, device=device, dtype=torch.bfloat16) * 0.2
+    attn_sink = torch.randn(num_heads, device=device, dtype=torch.float32) * 0.1
+    softmax_scale = 1.0 / math.sqrt(head_dim)
+    topk_idxs = torch.randint(0, s_kv - 16, (s_q, max_topk), device=device, dtype=torch.int32)
+    topk_idxs[:, 1::5] = topk_idxs[:, 0::5][:, : topk_idxs[:, 1::5].shape[1]]
+    topk_idxs[:, 2::9] = -1
+    topk_length = torch.randint(0, max_topk + 1, (s_q,), device=device, dtype=torch.int32)
+    topk_length[0] = 0
+    topk_length[-1] = max_topk
+    out, lse = ref_sparse_attention_forward_chunked(q, kv, attn_sink, topk_idxs, topk_length=topk_length, softmax_scale=softmax_scale)
+
+    ws_bytes = flash_attn_bwd_sm90_workspace_size(
+        s_q,
+        s_kv,
+        head_dim,
+        num_heads,
+        deterministic=True,
+        deterministic_dkv_mode="records",
+        max_topk=max_topk,
+        dkv_dtype=kv.dtype,
+    )
+    workspace = torch.full((ws_bytes,), 0xA5, device=device, dtype=torch.uint8)
+    dq_ref, dkv_ref, ds_ref = torch.empty_like(q), torch.empty_like(kv), torch.empty_like(attn_sink)
+    flash_attn_bwd_sm90(
+        q,
+        kv,
+        out,
+        dout,
+        lse,
+        attn_sink,
+        topk_idxs,
+        dq_ref,
+        dkv_ref,
+        ds_ref,
+        workspace,
+        softmax_scale=softmax_scale,
+        topk_length=topk_length,
+        deterministic=True,
+        deterministic_dkv_mode="records",
+    )
+
+    seqlen_q_rounded, seqlen_k_rounded, head_dim_rounded = _workspace_extents(s_q, s_kv, head_dim)
+    num_dkv_shards, physical_plane_elems, _, num_waves, num_head_tiles = _deterministic_relay_layout(s_q, s_kv, head_dim, num_heads, 16, conflict_rank=True)
+    stream = resolve_stream(None)
+    dtype = torch2cute_dtype_map[q.dtype]
+    dpsum = torch.empty((1, seqlen_q_rounded, num_heads), device=device, dtype=torch.float32)
+    lse_log2 = torch.empty((1, seqlen_q_rounded, num_heads), device=device, dtype=torch.float32)
+    dkv_accum = torch.full((1, num_dkv_shards, physical_plane_elems), float("nan"), device=device, dtype=torch.float32)
+    tails = dkv_accum[0, :, seqlen_k_rounded * head_dim_rounded :]
+    fill_word_strided_async(tails.data_ptr(), tails.shape, tails.stride(), tails.element_size(), 0, int(stream))
+    sorted_topk4 = torch.empty((1, s_q, max_topk), device=device, dtype=torch.int32)
+    dq = torch.empty_like(q)
+    dkv = torch.empty_like(kv)
+    q4, kv4 = q.unsqueeze(0), kv.unsqueeze(0).unsqueeze(2)
+    out4, dout4, lse4 = out.unsqueeze(0), dout.unsqueeze(0), lse.unsqueeze(0)
+    topk4, tlen4, dq4 = topk_idxs.unsqueeze(0), topk_length.unsqueeze(0), dq.unsqueeze(0)
+    dkv4 = dkv.unsqueeze(0).unsqueeze(2)
+
+    pre = cute.compile(
+        _FlashAttentionDSABackwardPreprocessSm90(dtype, head_dim_v, 90, _M_BLOCK_SIZE, num_threads=256),
+        to_cute_tensor(out4),
+        to_cute_tensor(dout4),
+        to_cute_tensor(dpsum),
+        to_cute_tensor(lse4, assumed_align=4),
+        to_cute_tensor(lse_log2),
+        to_cute_tensor(attn_sink),
+        None,
+        None,
+        None,
+        None,
+        stream,
+        options="--enable-tvm-ffi",
+    )
+    pre(out4, dout4, dpsum, lse4, lse_log2, attn_sink, None, None, None, None, stream)
+
+    # Positional 8-arg call omits optional mRankCodes.
+    relay_masks = cute.compile(
+        _FlashAttentionDSABackwardRelayMasksSm90(
+            relay_cluster_size=16,
+            q_wave_ctas=_DETERMINISTIC_Q_WAVE_CTAS,
+            num_head_tiles=num_head_tiles,
+            padded_head_dim=head_dim_rounded,
+            conflict_rank=True,
+            sorted_topk=max_topk,
+        ),
+        _dkv_accum_compile_tensor(),
+        to_cute_tensor(topk4),
+        to_cute_tensor(tlen4),
+        to_cute_tensor(sorted_topk4),
+        cutlass.Int32(0),
+        cutlass.Int32(0),
+        cutlass.Int32(0),
+        stream,
+        options="--enable-tvm-ffi",
+    )
+    relay_masks(dkv_accum, topk4, tlen4, sorted_topk4, num_waves, s_kv, seqlen_k_rounded, stream)
+
+    use_m32 = num_heads <= 32
+    main = cute.compile(
+        FlashAttentionDSABackwardSm90(
+            dtype,
+            head_dim,
+            head_dim_v,
+            num_heads,
+            tile_m=32 if use_m32 else _M_BLOCK_SIZE,
+            tile_n=_N_BLOCK_SIZE,
+            KV_stage=1,
+            PdS_stage=1,
+            SdP_swapAB=use_m32,
+            dKV_swapAB=False,
+            dQ_swapAB=use_m32,
+            num_threads=256,
+            have_topk_length=True,
+            max_topk=max_topk,
+            deterministic=True,
+            conflict_rank=True,
+            num_dkv_shards=num_dkv_shards,
+            relay_cluster_size=16,
+            q_wave_ctas=_DETERMINISTIC_Q_WAVE_CTAS,
+            padded_head_dim=head_dim_rounded,
+            emit_cli_target=False,
+            physical_relay_cluster_size=1,
+            direct_dkv=False,
+        ),
+        to_cute_tensor(q4),
+        to_cute_tensor(kv4),
+        to_cute_tensor(dout4),
+        to_cute_tensor(lse_log2),
+        to_cute_tensor(dpsum),
+        to_cute_tensor(dq4),
+        _dkv_accum_compile_tensor(),
+        to_cute_tensor(sorted_topk4),
+        to_cute_tensor(tlen4),
+        None,
+        cutlass.Int32(0),
+        cutlass.Int32(0),
+        cutlass.Int32(0),
+        softmax_scale,
+        stream,
+        options="--enable-tvm-ffi",
+    )
+    # Positional 15-arg call omits optional mRankCodes.
+    main(q4, kv4, dout4, lse_log2, dpsum, dq4, dkv_accum, sorted_topk4, tlen4, None, 0, num_waves, seqlen_k_rounded, softmax_scale, stream)
+
+    post = cute.compile(
+        _FlashAttentionDSABackwardPostprocessSm90(
+            dtype,
+            hdim_chunk=64,
+            tile_n=_N_BLOCK_SIZE,
+            head_dim=head_dim,
+            num_threads=64,
+            N_hdim_chunks=head_dim // 64,
+            num_dkv_shards=num_dkv_shards,
+            conflict_rank=True,
+        ),
+        _dkv_accum_compile_tensor(),
+        to_cute_tensor(dkv4, assumed_align=dkv.element_size()),
+        cutlass.Int32(0),
+        cutlass.Int32(0),
+        cutlass.Int32(0),
+        stream,
+        options="--enable-tvm-ffi",
+    )
+    post(dkv_accum, dkv4, s_kv, num_waves, seqlen_k_rounded, stream)
+    torch.cuda.synchronize()
+
+    assert torch.equal(bitwise_bits(dq), bitwise_bits(dq_ref))
+    assert torch.equal(bitwise_bits(dkv), bitwise_bits(dkv_ref))
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("deterministic", [True, False], ids=["records", "atomic"])
 def test_DSA_sparse_attention_backward_sm90_h96_cancellation(deterministic):
     """Check the residual of opposite head tiles that update one shared KV row."""

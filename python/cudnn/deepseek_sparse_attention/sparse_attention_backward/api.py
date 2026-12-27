@@ -841,8 +841,9 @@ def sparse_attention_backward_wrapper(
     On SM90 with one 64-head block, ``return_cli_target=True`` also returns
     contiguous FP32 probabilities in the shape and slot order of ``topk_idxs``,
     averaged over ``cli_target_head_count`` real heads (1..64, default 64).
-    Deterministic execution with this output requires unique valid indices
-    per query.
+    When using fewer than 64 real heads, pad unused heads with zero in ``q``
+    and ``dout`` and ``+inf`` in ``lse``. Deterministic execution with this
+    output requires unique valid indices per query.
 
     On SM90 and SM100-family D512 and D576 plans, pass an FP32 ``dkv`` buffer
     shaped like KV to retain the FP32 accumulator at writeback. With no buffer

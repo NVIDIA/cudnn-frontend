@@ -10599,12 +10599,14 @@ python -m pytest "$d/test_DSA_sparse_attention_backward.py" -m 'L0 or L1' -rs \
 #### SM90 H96 cancellation and H32 KV refill
 
 On H20-3e with PyTorch 2.9.1+cu128, driver 570.133.20 and CuTe DSL 4.8.0
-(CUDA 12.9 compiler), the following selection passed all 16 cases with the
-single-launch H96 atomic path. Run from `test/python`:
+(CUDA 12.9 compiler), the following selection passed all 19 cases with the
+single-launch H96 atomic path (322 passed, 466 skipped, 0 failed across the
+`L0 or L1` DSA suite and 162 passed on `cpu_only_test`). Run from
+`test/python`:
 
 ```bash
 python -m pytest -q -rs deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py \
-  -k 'sm90_m32_shards_kv_refill or sm90_h96_cancellation or sm90_ragged_kv_blocks or sm90_m32_and_h96_records_duplicates_and_cuda_graph or sm90_deterministic_empty_topk'
+  -k 'sm90_m32_shards_kv_refill or sm90_h96_cancellation or sm90_deterministic_dsink_cross_warp_cancellation or sm90_inline_rank_codes_fallback or sm90_ragged_kv_blocks or sm90_m32_and_h96_records_duplicates_and_cuda_graph or sm90_deterministic_empty_topk'
 ```
 
 Both H96 D512 BF16 cases check FP32 dKV for one shared row. In `records`,
@@ -10612,7 +10614,10 @@ the first four queries each contribute +65536 and -65536 on their respective
 planes. The next 252 queries each contribute 1/512, giving 0.4921875. In
 atomic mode, 8,192 queries each contribute 31.501953125 and -31.5, giving
 16. Both results matched exactly. These are accuracy checks. Atomic updates
-remain unordered.
+remain unordered. The H32 D512 BF16 `d_sink` cross-warp cancellation case
+recovers the exact `2**-9` residual across warps 0, 1 and 7 via FP64 warp
+summation, and the H32/H96 inline `mRankCodes=None` fallback matches the
+precomputed-code path byte for byte.
 
 For H32 D576 BF16 `shards`, 128 queries each select all 256 KV rows. Each
 CTA refills both KV stages. dQ, dKV and dSink matched the independent

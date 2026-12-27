@@ -219,8 +219,10 @@ def flash_attn_bwd_sm90(
             storage. This low-level entry point defaults to ``shards``, the
             logical cluster relay. The public plan defaults to ``records``.
         cli_target: optional contiguous FP32 output shaped like topk_idxs for
-            a single 64-head block. Preserves slot order. Deterministic use
-            requires unique valid indices per query.
+            a single 64-head block. Preserves slot order. When using fewer than
+            64 real heads, pad unused heads with zero in ``q`` and ``dout`` and
+            ``+inf`` in ``lse``. Deterministic use requires unique valid indices
+            per query.
         cli_target_head_count: number of real heads (1..64) for cli_target,
             or zero when cli_target is omitted.
         physical_relay_cluster_size: Preselected physical C4/C8/C16 launch
