@@ -215,19 +215,16 @@ def _quantize_master_pair(w1, w2, input_norm, fc1_norm_const, w1_norm, w2_norm, 
 
     def validate_tensor(spec):
         if not isinstance(spec, torch.Tensor):
-            return spec
+            return
         if spec.dtype not in _MASTER_WEIGHT_DTYPES:
             raise ValueError(f"nvfp4_weight_2d_quantize_forward supports bf16/fp16/fp32; got {spec.dtype}")
-        # Preserve the 3D path's alignment and stride checks after resolving lazy negatives.
-        spec = spec.resolve_neg()
         if spec.layout is not torch.strided or not spec.is_contiguous():
             raise ValueError("weight must be C-contiguous")
         if spec.data_ptr() % 16:
             raise ValueError(f"weight pointer must be 16-byte aligned; got 0x{spec.data_ptr():x}")
-        return spec
 
-    w1_spec = validate_tensor(w1_spec)
-    w2_spec = validate_tensor(w2_spec)
+    validate_tensor(w1_spec)
+    validate_tensor(w2_spec)
     in_norm = torch.ones((1,), dtype=torch.float32, device=dev) if input_norm is None else input_norm.to(device=dev, dtype=torch.float32).reshape(1)
     a1_norm = torch.ones((e,), dtype=torch.float32, device=dev) if fc1_norm_const is None else fc1_norm_const.to(device=dev, dtype=torch.float32).reshape(e)
     enc1 = None if w1_n_arg is None else torch.tensor([w1_n_arg], dtype=torch.float32, device=dev)

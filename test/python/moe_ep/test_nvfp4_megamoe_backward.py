@@ -1801,6 +1801,8 @@ def test_nvfp4_megamoe_public_output_allocators_and_optional_backward_out(recomp
             with torch.cuda.graph(graph):
                 dx_graph, dp_graph, ops_graph = op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, **fw_kw)
                 op.training_wgrad(ops_graph, dw1=dw1_auto, dw2=dw2_auto)
+            dx_graph.fill_(float("nan"))
+            dp_graph.fill_(float("nan"))
             dw1_auto.fill_(float("nan"))
             dw2_auto.fill_(float("nan"))
             graph.replay()
@@ -1931,8 +1933,30 @@ def test_nvfp4_megamoe_from_master_2d_per_expert_sequences(monkeypatch):
     w1_sep = [t.clone() for t in w1.unbind(0)]
     w2_sep = [t.clone() for t in w2.unbind(0)]
     assert coerce(w1_sep).data_ptr() != w1_sep[0].data_ptr()
-    assert_packs_equal(*MoeEpNvfp4ForwardWeights.from_master_2d(w1_sep, w2_sep, fused_forward=True), fw_ref_fused, bw_ref_fused)
+
+    # Staging one projection at a time: W1's temporary stack must be released before W2 stacks.
+    orig_stack = torch.stack
+    stacked_refs = []
+
+    def tracking_stack(*args, **kwargs):
+        if stacked_refs:
+            assert stacked_refs[-1]() is None, "previous projection stack must be released before stacking the next"
+        res = orig_stack(*args, **kwargs)
+        stacked_refs.append(weakref.ref(res))
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "stack", tracking_stack)
+        assert_packs_equal(*MoeEpNvfp4ForwardWeights.from_master_2d(w1_sep, w2_sep, fused_forward=True), fw_ref_fused, bw_ref_fused)
+    assert len(stacked_refs) == 2 and stacked_refs[-1]() is None
     assert_packs_equal(MoeEpNvfp4FusedForwardWeights.from_master_2d(w1_sep, w2_sep), None, fw_only_ref, None)
+
+    w1_neg_3d, w2_neg_3d = torch._neg_view(w1), torch._neg_view(w2)
+    assert w1_neg_3d.is_neg() and w2_neg_3d.is_neg()
+    assert_packs_equal(
+        *MoeEpNvfp4ForwardWeights.from_master_2d(w1_neg_3d, w2_neg_3d, fused_forward=True),
+        *MoeEpNvfp4ForwardWeights.from_master_2d(-w1, -w2, fused_forward=True),
+    )
 
     w1_noncontig = [t.t().contiguous().t() for t in w1.unbind(0)]
     w2_noncontig = [t.t().contiguous().t() for t in w2.unbind(0)]
@@ -1994,6 +2018,8 @@ def test_nvfp4_megamoe_from_master_2d_per_expert_sequences(monkeypatch):
         MoeEpNvfp4ForwardWeights.from_master_2d(w1_sep, w2_sep, w1_norm=-1.0, fused_forward=True)
     with pytest.raises(ValueError):
         MoeEpNvfp4FusedForwardWeights.from_master_2d(w1_sep, w2_sep, input_norm=torch.ones((2,), device=dev))
+    w1_noncontig_neg_3d = torch._neg_view(w1.transpose(1, 2).contiguous().transpose(1, 2))
+    w1_misaligned_neg_3d = torch._neg_view(w1_misaligned_3d)
     for factory in (MoeEpNvfp4ForwardWeights.from_master_2d, MoeEpNvfp4FusedForwardWeights.from_master_2d):
         with pytest.raises(ValueError, match="contiguous"):
             factory(w1_sep, w2.transpose(1, 2))
@@ -2001,6 +2027,16 @@ def test_nvfp4_megamoe_from_master_2d_per_expert_sequences(monkeypatch):
             factory(w1_misaligned_3d, w2_sep)
         with pytest.raises(ValueError, match="bf16/fp16/fp32"):
             factory(w1_sep, w2.int())
+
+        # Lazy-negative 3D validation must not allocate GPU memory before rejecting invalid pairs or layouts.
+        allocs_before = torch.cuda.memory_stats(dev)["allocation.all.allocated"]
+        with pytest.raises(ValueError, match="contiguous"):
+            factory(w1_neg_3d, w2.transpose(1, 2))
+        with pytest.raises(ValueError, match="contiguous"):
+            factory(w1_noncontig_neg_3d, w2)
+        with pytest.raises(ValueError, match="align"):
+            factory(w1_misaligned_neg_3d, w2)
+        assert torch.cuda.memory_stats(dev)["allocation.all.allocated"] == allocs_before
 
         # Expanded views expose an invalid CUDA grid without allocating large weights.
         too_wide = 65536 * 128

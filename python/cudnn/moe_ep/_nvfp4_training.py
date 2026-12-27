@@ -982,13 +982,13 @@ class Nvfp4Training:
         if self.recompute_fc1:
             fw_tensors = self.check_weight(forward_weights, False)
             validate_readonly_against_outputs(dict(fw_tensors, fc31_alpha=forward_weights.fc31_alpha), out_targets)
-        # Fresh buffers cannot overlap live inputs. Reject all caller-owned
-        # aliases before allocating even the minimal inline bundle.
-        if out is None:
-            out = self.alloc_backward_outputs(inline_wgrad=inline_only)
         if dw1 is not None and accumulate_wgrad:
             for g_op in self.grouped:
                 g_op.prepare_accumulate()
+        # Fresh buffers cannot overlap live inputs. Reject all caller-owned
+        # aliases and capture warmup guards before allocating even the minimal inline bundle.
+        if out is None:
+            out = self.alloc_backward_outputs(inline_wgrad=inline_only)
         if record.route_slots.numel() < self.rows:
             torch.le(record.expert_offsets[-1], record.route_slots.numel(), out=self.more_tiles)
             torch._assert_async(self.more_tiles, "NVFP4 expert offsets exceed retained record capacity")
