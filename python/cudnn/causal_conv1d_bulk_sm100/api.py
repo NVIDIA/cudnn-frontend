@@ -31,6 +31,7 @@ from cudnn._causal_conv1d_arch import (
     uses_vec8_schedule,
 )
 from cudnn.frost.buffers import CUTEDSL_MIN_VERSION, cutedsl_state, cutedsl_too_old
+from cudnn.frost.compiled_cache import compile_cached
 
 _API_CACHE = OrderedDict()
 _API_CACHE_LOCK = threading.Lock()
@@ -448,8 +449,28 @@ class CausalConv1dBulkFwdSm100(APIBase):
 
         kernel = CausalConv1dBulkForwardKernel(use_vec8=self.use_vec8_schedule)
         dense_tokens_per_sequence = self.sample_sequence_length if not self.is_packed else 0
+
+        def layout(desc, packed=False):  # packed states fix their stride and leave N symbolic
+            if desc is None:
+                return None
+            return (desc.shape[1:], str(desc.dtype)) if packed else (desc.shape, desc.stride, str(desc.dtype))
+
+        states = (self.initial_state_desc, self.final_state_desc)
+        descs = [layout(self.weight_desc), layout(self.bias_desc), *(layout(d, self.is_packed) for d in states)]
+        # Every fact the trace bakes: the static layouts, the dtypes of the token-dynamic tensors and the schedule.
+        key = repr(
+            (
+                __name__,
+                self.use_vec8_schedule,
+                self.is_packed,
+                self.n_channels,
+                str(self.x_desc.dtype),
+                str(self.output_desc.dtype),
+                descs,
+            )
+        )
         with torch.cuda.device(self.x_desc.device):
-            self._compiled_kernel = cute.compile(
+            self._compiled_kernel = compile_cached(
                 kernel,
                 fake_x,
                 fake_weight,
@@ -463,6 +484,9 @@ class CausalConv1dBulkFwdSm100(APIBase):
                 cutlass.Int32(self.n_channels),
                 fake_stream,
                 options="--enable-tvm-ffi --generate-line-info",
+                cache_key=key,
+                symbol="causal_conv1d_bulk",
+                portable=True,
             )
 
     @staticmethod
