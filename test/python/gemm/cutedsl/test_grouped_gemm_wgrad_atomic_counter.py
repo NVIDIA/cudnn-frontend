@@ -319,7 +319,7 @@ def test_counter_claim_slot_warm_stress(monkeypatch, precision):
     final empty claim. The TMA descriptors in front of the counter are rebuilt by the helper kernel on every launch and
     are not part of the claim; they are not compared."""
     import cutlass
-    from warm_stress import StressCase, assert_warm_stress
+    from warm_stress import StressCase, Validation, assert_warm_stress
 
     monkeypatch.delenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", raising=False)
     config = ((256, 256), (2, 1))
@@ -359,7 +359,8 @@ def test_counter_claim_slot_warm_stress(monkeypatch, precision):
                 thread_blocks=2 * clusters,
                 refills_per_launch=(tiles + clusters) // clusters,
                 reference=reference,
-            )
+            ),
+            validation=Validation(False, "the calibration control (the unsafe twin ring) is not run in this suite"),
         )
         print(report.text())
     finally:
