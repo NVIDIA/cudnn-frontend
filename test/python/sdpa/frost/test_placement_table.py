@@ -199,6 +199,20 @@ def test_two_condition_entry_leads_only_where_both_hold(monkeypatch):
 
 
 @pytest.mark.L0
+def test_window_share_feature_splits_one_class_by_window(monkeypatch):
+    """``kvw``: 0 without a window or when it spans every key, one more per halving of the window at one S_kv; a ``ge`` entry on it
+    leads under a class's narrow window and not under its wide one."""
+    dense = dict(s_q=4096, s_kv=4096, d_qk=128, d_v=128, h_kv=64, has_paged_kv=False, causal=True)
+    wide, narrow = _facts(window_left=2047, **dense), _facts(window_left=511, **dense)
+    assert pt.log2_kv_over_window(_facts(**dense)) == 0 == pt.log2_kv_over_window(_facts(window_left=8191, **dense))
+    assert pt.log2_kv_over_window(wide) == 1 and pt.log2_kv_over_window(narrow) == 3
+    key = pt.class_key(ROW, wide)
+    assert pt.class_key(ROW, narrow) == key
+    _install(monkeypatch, {key: pt.Entry("ge", 2.0, "synthetic", "kvw")})
+    assert pt.lookup(ROW, narrow) is True and pt.lookup(ROW, wide) is False
+
+
+@pytest.mark.L0
 def test_cost_proxy_is_byte_bound_for_decode_and_flop_bound_for_prefill():
     """Decode cost follows KV bytes (independent of h_q at a fixed group of KV heads); prefill follows FLOPs."""
     dec = dict(d_qk=256, d_v=256, s_q=1, h_kv=1, b=16, s_kv=32768)
