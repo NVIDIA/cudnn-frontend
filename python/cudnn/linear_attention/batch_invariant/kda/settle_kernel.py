@@ -313,7 +313,8 @@ FROST_SOURCE_DIGEST = _source_digest()
 
 def compile_settle_kernel(device: int):
     """Compile (or reload from ``compiled_cache``) ``_settle_launch`` on CUDA ordinal ``device``."""
-    cache_key = template_key(globals(), locals(), "compile_settle_kernel")
+    # The ordinal is not part of the kernel (the arch is in the options): another GPU of this part reuses the entry.
+    cache_key = template_key(globals(), {k: v for k, v in locals().items() if k != "device"}, "compile_settle_kernel")
     ordinal = int(device)
     major, minor = compute_capability(ordinal)
     opts = f"--gpu-arch=sm_{major}{minor}a --enable-tvm-ffi --opt-level 3"
