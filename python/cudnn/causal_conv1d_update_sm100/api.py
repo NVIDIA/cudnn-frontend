@@ -26,6 +26,7 @@ from cudnn._causal_conv1d_arch import (
     supported_causal_conv1d_update_compute_capabilities_text,
 )
 from cudnn.api_base import APIBase, TensorDesc
+from cudnn.frost.compiled_cache import compile_cached
 from cudnn.ops._causal_conv1d_update import _is_supported_state_stride
 
 from .kernel import _CausalConv1dUpdateKernel
@@ -379,8 +380,11 @@ class _CausalConv1dUpdatePlan(APIBase):
         )
         # CuTe DSL targets the current CUDA device.  Honor the sample tensor's
         # device even when a multi-GPU caller has another device current.
+        descs = (self.x_desc, self.weight_desc, self.bias_desc, self.state_desc, self.output_desc, self.state_indices_desc)
+        # Every fact the trace bakes: the fake tensors' static layouts and the kernel's flags.
+        key = repr((__name__, self.activation == "silu", self.state_len, [None if d is None else (d.shape, d.stride, str(d.dtype)) for d in descs]))
         with torch.cuda.device(self.x_desc.device):
-            self._compiled_kernel = cute.compile(
+            self._compiled_kernel = compile_cached(
                 kernel,
                 fake_x,
                 fake_weight,
@@ -393,6 +397,9 @@ class _CausalConv1dUpdatePlan(APIBase):
                 cutlass.Int32(-1),
                 fake_stream,
                 options="--enable-tvm-ffi --generate-line-info",
+                cache_key=key,
+                symbol="causal_conv1d_update",
+                portable=True,
             )
 
     @staticmethod

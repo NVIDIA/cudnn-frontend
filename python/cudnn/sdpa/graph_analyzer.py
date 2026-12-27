@@ -352,7 +352,7 @@ class SdpaGraphFacts:
     score_max_t: Any = None
     score_sum_exp_t: Any = None
     # The additive bias's geometry, DESCRIBED for the rows that TMA-load it (the Rubin resident row-block): its rank-4
-    # dims (every legal bias is ``[1|B, 1|H_q, S_q, S_kv]`` -- anything else is ``invalid``), its element strides and
+    # dims (every legal bias is ``[1|B, 1|H_q, 1|S_q, S_kv]`` -- anything else is ``invalid``), its element strides and
     # its cudnn.data_type.  () / None without a bias.
     bias_dim: tuple = ()
     bias_stride: tuple = ()
@@ -753,18 +753,18 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     if h_q % h_kv != 0:
         return _invalid("H_q must be divisible by H_kv (GQA / MQA)")
 
-    # Additive bias: the forward's shape contract is ``[1|B, 1|H_q, S_q, S_kv]`` (the four broadcast forms the operation
-    # documents) -- a bias of another rank or with a score extent that is not (S_q, S_kv) is malformed for EVERY engine,
-    # so it is ``invalid`` here (not a per-row decline); the broadcast dims, strides and dtype are facts the rows judge.
+    # Additive bias: the forward's shape contract is ``[1|B, 1|H_q, 1|S_q, S_kv]`` -- a bias of another rank or with a key
+    # extent that is not S_kv is malformed for EVERY engine, so it is ``invalid`` here (not a per-row decline); the broadcast
+    # dims, strides and dtype are facts the rows judge.  A query extent of 1 is one row shared by every query.
     bias = rec.get("bias")
     bias_dim = tuple(int(x) for x in bias.get_dim()) if bias is not None else ()
     bias_stride = tuple(int(x) for x in bias.get_stride()) if bias is not None else ()
     bias_dtype = bias.get_data_type() if bias is not None else None
     if bias is not None and not is_backward:
         if len(bias_dim) != 4 or len(bias_stride) != 4:
-            return _invalid(f"bias must be rank-4 (1|B, 1|H_q, S_q, S_kv); got dims {bias_dim}")
-        if bias_dim[2:] != (s_q, s_kv) or bias_dim[0] not in (1, b) or bias_dim[1] not in (1, h_q):
-            return _invalid(f"bias dims {bias_dim} must be (1|B, 1|H_q, S_q, S_kv) = (1|{b}, 1|{h_q}, {s_q}, {s_kv})")
+            return _invalid(f"bias must be rank-4 (1|B, 1|H_q, 1|S_q, S_kv); got dims {bias_dim}")
+        if bias_dim[3] != s_kv or bias_dim[0] not in (1, b) or bias_dim[1] not in (1, h_q) or bias_dim[2] not in (1, s_q):
+            return _invalid(f"bias dims {bias_dim} must be (1|B, 1|H_q, 1|S_q, S_kv) = (1|{b}, 1|{h_q}, 1|{s_q}, {s_kv})")
     # Per-key boolean mask (python-only input): rank-4 like every graph tensor, (1|B, 1, 1, S_kv); malformed for everyone
     # otherwise (no engine can read a mask whose key extent is not S_kv).
     kv_mask = rec.get("kv_mask")

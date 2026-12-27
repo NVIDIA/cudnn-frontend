@@ -281,7 +281,7 @@ class TemplateParams:
     # column group over the 16 columns (16 warps, the pre-split body).  A template-cache axis like mma_2x2 (two coexisting renderings of one file);
     # APPEND-ONLY, default inert; every dense template declines a non-zero value together with the other qsa_* fields.
     qsa_softmax_groups: int = 0
-    # Additive attention bias (the graph's ``bias`` operand, ``[1|B, 1|H_q, S_q, S_kv]`` in the io dtype) on the Rubin
+    # Additive attention bias (the graph's ``bias`` operand, ``[1|B, 1|H_q, 1|S_q, S_kv]`` in the io dtype) on the Rubin
     # f16/bf16 d128-file tiles: 0 = none (every existing record renders byte-identically), 2 = the STREAMED ring (one bias
     # tile per kv tile through a ``bias_stages``-deep SMEM ring, any S_kv -- the fallback above the resident budget), 1 = the RESIDENT row-block --
     # the TMA-LDG warp loads the CTA's ``TILES_Q * TILE_M`` bias rows for its whole KV range into SMEM once per work
@@ -652,7 +652,10 @@ def _validate_params(
         # box must never straddle a page, and the 128 B swizzle atom is 8 rows.
         p = k.page_size
         # Pages of 1 / 2 / 4 keys: the half D128 single-Q body (and the batch-invariant D64 one) gathers K / V with cp.async (TMA_GATHER).
-        small_page = p in (1, 2, 4) and k.cta_mma == 1 and ((flavor == "d128" and k.d_flavor == 128) or (flavor == "d64" and k.batch_invariant))
+        small_page = p in (1, 2, 4) and (
+            (k.cta_mma == 1 and ((flavor == "d128" and k.d_flavor == 128) or (flavor == "d64" and k.batch_invariant)))
+            or (flavor == "d256" and k.cta_mma == 2 and k.batch_invariant)
+        )
         if not small_page and (p < 8 or p % 8 != 0):
             raise ValueError(f"{flavor}: page_size must be a positive multiple of 8; got {p}")
         if (p < 128 and 128 % p != 0) or (p > 128 and p % 128 != 0):

@@ -290,7 +290,7 @@ def _positional_order(api) -> Tuple[Any, Any, List[str]]:
     if getattr(api, "kv_mask_desc", None) is not None and hasattr(km, "_host_kv_mask"):
         host = km._host_kv_mask
     if (getattr(api, "score_max_desc", None) is not None or getattr(api, "score_sum_exp_desc", None) is not None) and hasattr(km, "_host_scores"):
-        host = km._host_scores
+        host = km._host_scores if api.thd else km._host_bias
     if getattr(api, "key_mask_desc", None) is not None:
         host = km._host_key_mask
     if getattr(api, "packed_thd_split", False):
@@ -718,24 +718,32 @@ class KvDescale:
         return scale, (None if iv is None else read_runtime_scale(pack, iv, "descale_v"))
 
 
+# Ragged side scales: the largest scale element index the 32-bit row arithmetic of the scale staging reaches, and the dead
+# keys past a sequence's last key it may address (a key tile plus the D256 pair's row offset).
+_SCALE_ROW_LIMIT = 2**31 - 1
+_SCALE_ROW_SLACK = 256
+
+
 class KvBlockScales:
     """K / V side scales bound per call: NVFP4's E4M3 block scales, or (``per_key``) the FP32 per-(token, KV head)
     scales of FP8 K / V. Holds the graph-declared geometry (fixed at plan time) and, per call, the bound addresses, as
     ``(sf_k_ptr, sf_k_strides, sf_v_ptr, sf_v_strides)`` for the native dense binder. Strides are the kernel's
     (batch-or-page, seq-or-row, head) elements; the last axis is unit-stride or extent 1 (checked by the engine row)."""
 
-    __slots__ = ("_uids", "_index", "_strides", "_spans", "_names", "_ragged", "_kv_index")
+    __slots__ = ("_uids", "_index", "_strides", "_spans", "_names", "_ragged", "_kv_index", "_itemsize")
 
     def __init__(self, sf_k, sf_v, per_key: bool = False, kv=None):
         self._uids = (sf_k.get_uid(), sf_v.get_uid())
         self._names = ("descale_k", "descale_v") if per_key else ("block_descale_k", "block_descale_v")
-        itemsize = 4 if per_key else 1
+        itemsize = self._itemsize = 4 if per_key else 1
+        # K / V bytes per declared element: FP8 one, NVFP4 half (the packed buffer binds in bytes).
+        kv_pack = 1 if per_key else 2
         self._strides, self._spans = [], []
-        # Ragged per-key scales sit at K's / V's token origins, so no declared span bounds them. Each is instead held to
-        # the token capacity of its K / V buffer (``kv``: the FP8 K and V, one byte per element), measured per call on
-        # the geometry the native THD binder addresses: every key row inside K / V then has its scale inside the scale
-        # buffer. K / V must bind at their declared token stride: the scale rows follow the declared token units.
-        # Per side: ((token stride, row elements) of the scale, (uid, declared token stride) of K / V), or None.
+        # Ragged scales sit at K's / V's token origins, so no declared span bounds them. Each is instead held to the token
+        # capacity of its K / V buffer (``kv``), measured per call in bytes on the geometry the native THD binder
+        # addresses: every key row inside K / V then has its scale inside the scale buffer. K / V must bind at their
+        # declared token stride: the scale rows follow the declared token units.
+        # Per side: ((token stride, row elements) of the scale, (uid, declared token stride in bytes) of K / V), or None.
         self._ragged = []
         for t, x in zip((sf_k, sf_v), kv or (None, None)):
             dims, st = [int(d) for d in t.get_dim()], [int(v) for v in t.get_stride()]
@@ -743,9 +751,10 @@ class KvBlockScales:
             ragged = getattr(t, "ragged_offset", None) is not None
             self._spans.append(0 if ragged else itemsize * (1 + sum((d - 1) * v for d, v in zip(dims, st))))
             if ragged:
-                if x is None:
-                    raise ValueError("cudnn.sdpa: ragged per-key scales need their K / V tensors")
-                self._ragged.append(((st[2], (dims[1] - 1) * st[1] + 1), (x.get_uid(), int(x.get_stride()[2]))))
+                if x is None or getattr(x, "ragged_offset", None) is None:
+                    raise ValueError("cudnn.sdpa: scales with a ragged offset tensor need ragged (nonpaged THD) K / V")
+                row = (dims[1] - 1) * st[1] + (dims[3] - 1) * st[3] + 1
+                self._ragged.append(((st[2], row), (x.get_uid(), int(x.get_stride()[2]) // kv_pack)))
             else:
                 self._ragged.append(None)
         self._index = None
@@ -797,9 +806,13 @@ class KvBlockScales:
                 kv_have = pack.observed_bytes(kv_i)
                 if have < 0 or kv_have < 0:
                     raise ValueError(f"cudnn.sdpa: ragged {name} and its K / V need sized buffers, not bare addresses")
-                tokens, kv_tokens = self._tokens(have // 4, ts, row), self._bound_tokens(pack.native, kv_i, kv_have, kv_ts, name)
+                tokens, kv_tokens = self._tokens(have // self._itemsize, ts, row), self._bound_tokens(pack.native, kv_i, kv_have, kv_ts, name)
                 if tokens < kv_tokens:
                     raise ValueError(f"cudnn.sdpa: ragged {name} holds {tokens} tokens; its K / V buffer holds {kv_tokens}")
+                # The kernels stage a scale at row (token origin + key) in 32-bit arithmetic: every row a key of this K / V
+                # buffer can reach, plus a tile of dead keys past it, must stay below 2^31 scale elements.
+                if (kv_tokens + _SCALE_ROW_SLACK) * ts + row > _SCALE_ROW_LIMIT:
+                    raise ValueError(f"cudnn.sdpa: ragged {name}'s K / V buffer holds {kv_tokens} tokens; its scale rows must stay below 2^31 elements")
             out += [ptr, strides]
         return tuple(out)
 
@@ -1089,7 +1102,7 @@ class DenseLaunchSpec:
         "bi_split",
         # A split whose kernel types its O port FP32 itself (no separate partial slot): the native binder sizes the partials so.
         "fp32_o_port",
-        # Planes of the split Stats region (2: the batch-invariant (ms, L) or the FP8 decode (max, log-sum)): the native binder sizes it so.
+        # Planes of the split Stats region (2: the batch-invariant (ms, L); 4: the FP8 decode's raw-max slab): the native binder sizes it so.
         "stats_planes",
         "bi_om_bytes",
         "bi_om_lock_words",
@@ -1440,17 +1453,19 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     s.template = t
     # Every admitted dense template, including staged compact cores, owns
     # the native contract. The constructor validates its complete host ABI.
-    # One exception: the score side outputs and the resident-block arms (bias / kv_mask) bind through the python frame
-    # (``bind_dense`` below) -- the native binder's slot vocabulary predates their host slots (it copies the template's
-    # None / zero slots untouched), so a plan that requests them keeps ``native`` None and ``bind_dense`` fills the
-    # pointer / stride slots per call.
-    if s.has_score_max or s.has_score_sum_exp or s.has_bias or s.has_kv_mask or s.has_key_mask:
+    from cudnn import _pybind_module
+
+    # The SM90 dense score host can bind the maximum natively. Older extensions and
+    # other score, bias and mask plans keep the Python frame.
+    native_max = s.has_score_max and hasattr(km, "_host_scores") and getattr(_pybind_module._SdpaDenseBinder, "supports_score_max", False)
+    if (s.has_score_max and not native_max) or s.has_score_sum_exp or s.has_bias or s.has_kv_mask or s.has_key_mask:
         if s.claim_counter:
             raise NotImplementedError(f"{km.__name__}: a work-item claim counter binds through the native dense binder only")
         s.native = None
         return s
-    from cudnn import _pybind_module
-
+    if native_max:
+        s.native_roles += ("score_max",)
+        s.native_indices = tuple(range(len(s.native_roles)))
     if s.bi_om_bytes and not getattr(_pybind_module._SdpaDenseBinder, "supports_bi_om_locks", False):
         raise NotImplementedError(f"{km.__name__}: this extension's native dense binder does not reset the merged-O scratch's slot locks")
 
@@ -1649,8 +1664,8 @@ def _ragged_lse(spec: DenseLaunchSpec, lse: Optional[BufferFacts], *, required: 
 def _bias_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], b: int, s_q: int, s_kv: int):
     """The additive bias of a dense launch: ``(ptr, (batch, head, row) element strides, (B_b, H_b) extents)``.
 
-    ``[B_b, H_b, S_q, S_kv]`` in the io dtype with ``B_b`` in {1, b} and ``H_b`` in {1, QH} (the broadcast forms the kernel
-    serves by clamping its coordinates), the key dim contiguous, every other live stride a 16-byte multiple (the TMA
+    ``[B_b, H_b, S_b, S_kv]`` in the io dtype with ``B_b`` in {1, b}, ``H_b`` in {1, QH} and ``S_b`` in {1, S_q} (an extent of 1
+    binds stride 0: one row broadcast), the key dim contiguous, every other live stride a 16-byte multiple (the TMA
     global-stride rule at 2 B/elem -- ``S_kv % 8 == 0`` for a compact bias), 16-byte aligned base, on the plan's device;
     a buffer smaller than its geometry claims is rejected."""
     f = facts.get("bias")
@@ -1660,8 +1675,8 @@ def _bias_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], b
         raise ValueError(f"cudnn.sdpa: bias: runtime buffer dtype {f.dtype} does not match its declaration ({spec.bias_expect})")
     _on_plan_device(spec, "bias", f)
     shape, st = tuple(int(x) for x in f.shape), tuple(int(x) for x in f.strides)
-    if len(shape) != 4 or shape[2:] != (s_q, s_kv) or shape[0] not in (1, b) or shape[1] not in (1, spec.qh):
-        raise ValueError(f"cudnn.sdpa: bias must be (1|{b}, 1|{spec.qh}, {s_q}, {s_kv}); got {shape}")
+    if len(shape) != 4 or shape[3] != s_kv or shape[0] not in (1, b) or shape[1] not in (1, spec.qh) or shape[2] not in (1, s_q):
+        raise ValueError(f"cudnn.sdpa: bias must be (1|{b}, 1|{spec.qh}, 1|{s_q}, {s_kv}); got {shape}")
     if st[3] != 1:
         raise ValueError(f"cudnn.sdpa: bias must have its key dim contiguous (stride 1); got strides {st}")
     if getattr(spec, "bias_granules", False) and s_kv % (_ALIGN_TMA // 2):
@@ -1850,6 +1865,8 @@ def _dense_lse(spec: DenseLaunchSpec, lse: Optional[BufferFacts], b: int, s_q: i
         _on_plan_device(spec, name, lse)
         if lse.dtype != "float32":
             raise ValueError(f"cudnn.sdpa: {name} must be float32; got {lse.dtype}")
+        if not lse.ptr and b and spec.qh and s_q:
+            raise ValueError(f"cudnn.sdpa: {name} must have a non-null address")
         if lse.ptr % _ALIGN_F32 != 0:
             raise ValueError(f"cudnn.sdpa: {name} must be 4-byte aligned")
         strides, need = _dense_lse_layout(tuple(lse.shape), tuple(lse.strides), b, s_q, spec.qh, name)

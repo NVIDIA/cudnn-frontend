@@ -54,7 +54,7 @@ def _select(index, consulted, heuristic_only=False):
 
     ``consulted`` is set once the build reaches plan selection; a graph no engine proposes a plan for fails before it."""
 
-    def select(graph, _name):
+    def select(graph, _name, **_pins):
         consulted.append(index)
         count = graph.get_execution_plan_count()
         if index < count:
@@ -115,6 +115,8 @@ def _enumerate_and_run(monkeypatch, lens, mask, d, h, hkv, dtype, stats, sink=Fa
                 print(f"TRACE decline {index}: {declined[-1][1]}", flush=True)
         except Exception as e:  # noqa: BLE001  an untyped failure is reported, not silently skipped
             wrong.append((index, f"untyped {type(e).__name__}: {str(e)[:120]}"))
+            if not consulted:
+                break  # the failure precedes plan selection, so every later index would repeat it
         else:
             try:
                 name = hh.g.get_plan_name_at_index(hh.g._plan_index)
@@ -173,7 +175,7 @@ def _pin_d64_multi_q(monkeypatch, knobs):
         pytest.skip("the D64 multi-Q leg is SM100 / SM103")
     monkeypatch.setattr(padded, "_D", 64)
 
-    def pin(graph, _name):
+    def pin(graph, _name, **_pins):
         from cudnn.engines.manifest import family_for
 
         graph.create_execution_plan(family_for(graph).offered_ids(graph)["sdpa_fwd_sm100_d128_multi_q"], knobs)

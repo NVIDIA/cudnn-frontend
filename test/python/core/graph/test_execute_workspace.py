@@ -256,3 +256,53 @@ def test_conv_wgrad_checks_workspace_capacity(entry, dtype, cudnn_handle):
             _assert_short_workspace(graph, tensors, values, entry, False, "native", cudnn_handle)
             return
     pytest.fail(f"No backend wgrad plan with scratch: {errors}")
+
+
+@pytest.mark.parametrize("entry", ["mapping", "ordered", "mapping_at_index", "ordered_at_index", "deserialized_mapping", "deserialized_ordered"])
+@pytest.mark.parametrize("overriding", [False, True])
+def test_every_backend_transport_refuses_a_lazy_negative_operand(entry, overriding, cudnn_handle):
+    """A torch view with the lazy negative bit shares memory with the un-negated values. Every backend transport,
+    with and without shape overrides and on a deserialized plan, refuses it naming the tensor uid before anything
+    launches, and runs its resolve_neg() copy at the negated value."""
+    deserialized = entry.startswith("deserialized")
+    if overriding and deserialized:
+        pytest.skip("the deserialized plan is executed without overrides")
+    graph, tensors, values = _build(cudnn_handle, True)
+    if overriding:
+        values = [value[:1] for value in values]
+    overrides = (
+        dict(override_uids=[t.get_uid() for t in tensors], override_shapes=[list(t.shape) for t in values], override_strides=[list(t.stride()) for t in values])
+        if overriding
+        else {}
+    )
+    workspace = torch.empty(
+        max(graph.get_workspace_size_plan_at_index(graph._plan_index, handle=cudnn_handle, **overrides), 1), device="cuda", dtype=torch.uint8
+    )
+    cudnn.set_stream(cudnn_handle, torch.cuda.current_stream().cuda_stream)
+    if deserialized:
+        replica = cudnn.pygraph(handle=cudnn_handle)
+        replica.deserialize(graph.serialize())
+
+    def run(q):
+        bound = [q] + values[1:]
+        if deserialized:
+            uids = [t.get_uid() for t in tensors]
+            if entry == "deserialized_mapping":
+                replica.execute_plan_at_index(dict(zip(uids, bound)), workspace, index=0, handle=cudnn_handle)
+            else:
+                replica.execute_plan_at_index(list(bound), workspace, index=0, handle=cudnn_handle, tensor_uids=uids)
+        else:
+            _call(graph, tensors, bound, workspace, cudnn_handle, entry, overrides)
+        torch.cuda.synchronize()
+
+    run(torch.neg(values[0]))
+    want = values[-1].clone()
+    assert torch.isfinite(want).all().item()
+    negated = values[0]._neg_view()
+    values[-1].fill_(123)
+    with pytest.raises(ValueError, match=f"uid {tensors[0].get_uid()}.*negative bit"):
+        run(negated)
+    torch.cuda.synchronize()
+    assert torch.all(values[-1] == 123).item(), "a refused execute launched"
+    run(negated.resolve_neg())
+    torch.testing.assert_close(values[-1], want, atol=0, rtol=0)

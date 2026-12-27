@@ -719,34 +719,82 @@ def test_paged_d512_paired_honors_sm_count():
 @_gpu[0]
 @_gpu[1]
 @_gpu[2]
-def test_carved_out_plan_serialize_deserialize_enforce_precompiled(monkeypatch, tmp_path):
-    from cudnn.frost import compiled_cache as cc
+def test_carved_out_plan_serialize_deserialize_enforce_precompiled(tmp_path):
+    """Serialize a carved-out THD plan in a clean producer process, assert the main kernel is
+    embedded, and restore it with enforce_precompiled=True in a clean consumer process with an
+    empty compiled cache (so neither _MEMO nor an outer template lru_cache can mask a miss)."""
+    import json
+    import os
+    import subprocess
+
+    import cudnn._plan_serdes as ps
 
     budget = _device_sms() // 2
-    monkeypatch.setenv(cc._ENV_DIR, str(tmp_path / "src"))
-    monkeypatch.setattr(cc, "_MEMO", {})
-    # Populate an uncarved memo entry first so carved-out THD recording must not reuse it.
-    _thd_half_graph(b=4, hq=8, hk=4, seq=256, d=128, sm_count=None)
-    g, vp, ws, (o_ref, lse_ref) = _thd_half_graph(b=4, hq=8, hk=4, seq=256, d=128, sm_count=budget)
+    blob_path = tmp_path / "carved_thd.bin"
+    test_dir = os.path.dirname(os.path.abspath(__file__))
+    test_root = os.path.dirname(os.path.dirname(test_dir))
+    py_dir = os.path.dirname(os.path.dirname(os.path.abspath(cudnn.__file__)))
+    producer = f"""
+import hashlib, json, sys, torch
+sys.path.insert(0, {test_root!r})
+sys.path.insert(0, {test_dir!r})
+import test_sdpa_sm120_sm_carveout as T
+g, vp, ws, (o, lse) = T._thd_half_graph(b=4, hq=8, hk=4, seq=256, d=128, sm_count={budget})
+grids = T._record_grids(lambda: g.execute(vp, ws))
+if grids is not None:
+    assert all(grid[0] <= {budget} for _, grid in grids), f"producer grid exceeded {budget}: {{grids}}"
+else:
     g.execute(vp, ws)
-    blob = g.serialize(include_kernels=True)
+torch.cuda.synchronize()
+blob = bytes(g.serialize(include_kernels=True))
+open({str(blob_path)!r}, "wb").write(blob)
+def sha(t):
+    return hashlib.sha256(t.contiguous().view(torch.uint8).cpu().numpy().tobytes()).hexdigest()
+print(json.dumps({{"engine": g.selected_engine.name, "o_sha": sha(o), "lse_sha": sha(lse)}}))
+"""
+    src_env = dict(os.environ, PYTHONPATH=py_dir, CUDNN_FRONTEND_COMPILED_CACHE=str(tmp_path / "src"))
+    src_env.pop("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", None)
+    p1 = subprocess.run([sys.executable, "-c", producer], env=src_env, capture_output=True, text=True, timeout=600)
+    assert p1.returncode == 0, p1.stderr[-3000:]
+    meta = json.loads(p1.stdout.strip().splitlines()[-1])
 
-    monkeypatch.setenv(cc._ENV_DIR, str(tmp_path / "dst"))
-    monkeypatch.setattr(cc, "_MEMO", {})
-    restored = cudnn.pygraph()
-    restored.deserialize(blob, enforce_precompiled=True)
-    assert restored.selected_engine.name == g.selected_engine.name
-    o_r = torch.full_like(o_ref, float("nan"))
-    lse_r = torch.full_like(lse_ref, float("nan"))
-    vp_r = {restored._tensor_by_uid[t.uid]: (o_r if buf is o_ref else lse_r if buf is lse_ref else buf) for t, buf in vp.items()}
-    ws_r = torch.empty(max(restored.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
-    grids = _record_grids(lambda: restored.execute(vp_r, ws_r))
-    if grids is not None:
-        assert all(grid[0] <= budget for _, grid in grids), f"deserialized THD grid exceeded sm_count={budget}: {grids}"
-    else:
-        restored.execute(vp_r, ws_r)
-    torch.testing.assert_close(o_r, o_ref, atol=0, rtol=0)
-    torch.testing.assert_close(lse_r, lse_ref, atol=0, rtol=0)
+    blob = blob_path.read_bytes()
+    start = len(ps.MAGIC) + ps._LEN.size
+    (hlen,) = ps._LEN.unpack_from(blob, len(ps.MAGIC))
+    header = json.loads(blob[start : start + hlen].decode("utf-8"))
+    symbols = [k.get("record", {}).get("symbol") for k in header["kernels"]]
+    assert "frost_sdpa_fwd_prepared" in symbols, f"blob missing main kernel: {symbols}"
+
+    consumer = f"""
+import hashlib, json, sys, torch, cudnn
+sys.path.insert(0, {test_root!r})
+sys.path.insert(0, {test_dir!r})
+import test_sdpa_sm120_sm_carveout as T
+restored = cudnn.pygraph()
+restored.deserialize(open({str(blob_path)!r}, "rb").read(), enforce_precompiled=True)
+assert restored.selected_engine.name == {meta['engine']!r}
+g_in, vp_in, _, (o_ref, lse_ref) = T._thd_half_graph(b=4, hq=8, hk=4, seq=256, d=128, sm_count={budget})
+o_r = torch.full_like(o_ref, float("nan"))
+lse_r = torch.full_like(lse_ref, float("nan"))
+vp_r = {{restored._tensor_by_uid[t.uid]: (o_r if buf is o_ref else lse_r if buf is lse_ref else buf) for t, buf in vp_in.items()}}
+ws_r = torch.empty(max(restored.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
+grids = T._record_grids(lambda: restored.execute(vp_r, ws_r))
+if grids is not None:
+    assert all(grid[0] <= {budget} for _, grid in grids), f"consumer grid exceeded {budget}: {{grids}}"
+else:
+    restored.execute(vp_r, ws_r)
+torch.cuda.synchronize()
+def sha(t):
+    return hashlib.sha256(t.contiguous().view(torch.uint8).cpu().numpy().tobytes()).hexdigest()
+print(json.dumps({{"o_sha": sha(o_r), "lse_sha": sha(lse_r)}}))
+"""
+    dst_env = dict(os.environ, PYTHONPATH=py_dir, CUDNN_FRONTEND_COMPILED_CACHE=str(tmp_path / "dst"))
+    dst_env.pop("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", None)
+    p2 = subprocess.run([sys.executable, "-c", consumer], env=dst_env, capture_output=True, text=True, timeout=600)
+    assert p2.returncode == 0, p2.stderr[-3000:]
+    got = json.loads(p2.stdout.strip().splitlines()[-1])
+    assert got["o_sha"] == meta["o_sha"]
+    assert got["lse_sha"] == meta["lse_sha"]
 
 
 @_gpu[0]
@@ -837,7 +885,7 @@ def _probe_kernels():
     return drv, delay_mark, stamp, mark, smem
 
 
-@_gpu[0]
+@pytest.mark.L2
 @_gpu[1]
 @_gpu[2]
 @pytest.mark.gpu_exclusive

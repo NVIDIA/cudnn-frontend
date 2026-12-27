@@ -103,6 +103,8 @@ The experimental API catalog includes:
 - [Fused Conv3D + Bias + Residual + RMSNorm + SiLU](/operations/Convolutions/conv3d_postops)
 - [NVFP4 Block-Scale Conversion](/operations/BlockScaling/nvfp4_block_scale_conversion)
 - [Fused NVFP4 Quantize-Dequantize (QDQ)](/operations/BlockScaling/nvfp4_qdq) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/block_scaling/nvfp4_qdq.md))
+- [NVFP4 Training Quantization (Rowwise, Dual Row+Col, 2D Weights)](/operations/BlockScaling/nvfp4_training_quantize) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/block_scaling/nvfp4_training_quantize.md))
+- [Fused NVFP4 Training Ops (RMSNorm, SwiGLU, AdamW)](/operations/BlockScaling/nvfp4_fused_training_ops) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/block_scaling/nvfp4_fused_training_ops.md))
 - [Batch-invariant MXFP8, MXFP4 and NVFP4 quantization](/operations/BlockScaling/batch_invariant_mx_quantize)
 - [FP4 Row Quantization Decode Step (SM100-class)](/operations/BlockScaling/row_quantize_fp4_decode)
 - [FP8 Row Quantization Decode Step (SM100-class)](/operations/Pointwise/row_quantize_fp8_decode)

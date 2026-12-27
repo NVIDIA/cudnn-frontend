@@ -1105,7 +1105,8 @@ def _options(device: int) -> str:
 
 def compile_step_kernel(name: str, device: int):
     """Compile (or reload from ``compiled_cache``) ``step``, ``span``, or ``begin`` on CUDA ordinal ``device``."""
-    cache_key = template_key(globals(), locals(), "compile_step_kernel")
+    # The ordinal is not part of the kernel (the arch is in the options): another GPU of this part reuses the entry.
+    cache_key = template_key(globals(), {k: v for k, v in locals().items() if k != "device"}, "compile_step_kernel")
     ordinal = int(device)
     opts = _options(ordinal)
     with device_context(ordinal):
