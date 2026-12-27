@@ -2345,9 +2345,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             return _BIAS_MODE_GMEM if self.bias_mode in (None, _BIAS_MODE_GMEM) else _BIAS_MODE_NONE
         _cga = self._resident_arm_cga()
         if self._device_cc != (10, 7):
-            # The SM100 line: the RESIDENT block only (the streamed / multicast ring is not on the SM100 file yet) -- the budget pick at this
-            # width (config_sm100.sm100_bias_mode_pick) when it is the resident block, else 0 (check_support declines typed; a ring REQUEST
-            # is declined by name there).
+            # The SM100 line: the resident block or the streamed ring, the budget pick at this width (config_sm100.sm100_bias_mode_pick);
+            # the multicast ring is not on the SM100 file, so a request for it is declined by name in check_support.
             _mode = _sm100_bias_mode_pick(self.flavor[0], _cga, int(self.k_desc.shape[2]), tile_n=self._effective_tile_n(), request=self.bias_mode)
             return _mode if _mode in (_BIAS_MODE_RESIDENT, _BIAS_MODE_STREAMED) else _BIAS_MODE_NONE
         return _sm107_bias_mode_pick(
@@ -3734,9 +3733,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 f"the {_what} is served by the Rubin and SM100 f16/bf16 engines' 32- / 64-wide tiles only",
             )
             if self._device_cc != (10, 7):
-                # The SM100 line serves the RESIDENT block of the one-batch-entry item at TILE_N 128 so far (the port's first body seam):
-                # the streamed / multicast ring, the (n, n+1) pair item, the 64-wide KV tile and the fp32 additive vector WITH a bias (served
-                # at that tile only) are typed declines until they land -- the engine row's _bias_arm_decline is the twin (rule 8b).
+                # The SM100 line serves the one-batch-entry item with the resident block or the streamed ring. The multicast ring and the
+                # (n, n+1) pair item are typed declines, and the fp32 additive vector with a bias is served at the 64-wide KV tile only;
+                # the engine row's _bias_arm_decline is the twin (rule 8b).
                 self._not_implemented_error_if(
                     self.bias_mode == _BIAS_MODE_STREAMED_MULTICAST,
                     f"bias_mode={self.bias_mode} (the multicast bias ring) is not on the SM100 file yet; the resident block (1) and the streamed ring (2) are",

@@ -2216,10 +2216,10 @@ def _bias_arm_decline(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kn
                         f"spills on the softmax role; got TILE_N {_tile_n}"
                     )
     if capabilities.sm_lo == 100:
-        # The SM100 line (cc 10.0 / 10.3): the RESIDENT block of the one-batch-entry item at TILE_N 128 -- the first body seam of the
-        # port; the streamed ring, the (n, n+1) pair item and the 64-wide KV tile are not on the SM100 file yet, so a graph the resident
-        # block does not hold at ANY width of the flavor's domain is a typed decline here (the adapter's check_support is the twin, rule
-        # 8b), through config_sm100.sm100_bias_resident_s_kv_max -- the budget arithmetic the heuristics' width pick reads too (rule 8b').
+        # The SM100 line (cc 10.0 / 10.3): the one-batch-entry item with the resident block or the streamed ring, at TILE_N 128 or 64.
+        # The (n, n+1) pair item is not on the SM100 file, so a graph no form holds at ANY width of the flavor's domain is a typed
+        # decline here (the adapter's check_support is the twin, rule 8b), through the budget arithmetic the heuristics' width pick
+        # reads too (rule 8b').
         _tile_ns = effective_tile_ns(capabilities, facts, knobs)
         if knobs is not None and knobs.tile_n is not None and knobs.tile_n not in _tile_ns:
             return f"the {what} is served at TILE_N {sorted(_tile_ns)} on this arch line; got TILE_N {knobs.tile_n}"
@@ -4013,10 +4013,9 @@ def _sm100_spec() -> EngineSpec:
             # domain) is routed past it to the native d64 flavor -- see the field's doc.  ONE constant
             # with the adapter's pool (config_sm100, rule 8b').
             dense_only_d_shapes=SM100_DENSE_ONLY_D_SHAPES,
-            # The additive bias / per-key kv_mask arms of the small tiles on this arch line (the port's first body seam): the RESIDENT
-            # block of the 32-wide tile at cga1 (S_kv <= 256) and of the 64-wide tile at cga2 (S_kv <= 128), the kv_mask in every form at
-            # any S_kv, TILE_N 128, the one-batch-entry item.  The streamed ring, the pair item and the 64-wide KV tile are typed declines
-            # until they land (_bias_arm_decline's SM100 branch; config_sm100.SM100_BIAS_D_SHAPES / sm100_bias_resident_s_kv_max, rule 8b').
+            # The additive bias / per-key kv_mask arms of the small tiles on this arch line: the one-batch-entry item with the resident
+            # block where it holds S_kv, else the streamed ring (config_sm100.sm100_bias_mode_pick), and the kv_mask in every form at any
+            # S_kv. The pair item and the multicast ring are typed declines (_bias_arm_decline's SM100 branch, rule 8b').
             # The shapes of config_sm100.SM100_GMEM_BIAS_D_SHAPES stage nothing: their bodies read the bias per lane from global memory.
             bias=True,
             bias_d_shapes=SM100_MASKED_D_SHAPES,

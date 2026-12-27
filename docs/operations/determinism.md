@@ -1923,6 +1923,7 @@ which is faster at large B but is Replay only.
 - eager calls and CUDA-graph replays into poisoned outputs, for aligned,
   tail and causal shapes, including the amax outputs;
 - fresh allocations under concurrent GPU work;
+- outputs written into pinned host memory against outputs in device memory;
 - a B = 2 problem against two B = 1 problems;
 - a B = 8 problem (4/2 heads, S = 1024) against eight B = 1 problems, where
   the default plan would differ.

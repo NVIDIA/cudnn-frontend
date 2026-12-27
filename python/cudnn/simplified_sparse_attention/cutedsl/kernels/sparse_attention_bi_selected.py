@@ -50,6 +50,7 @@ NEG = float("-inf")
 GD = 128  # head-dim depth of one gathered granule (128 slots x 128 d, 32 KiB)
 AHEAD_WALK = 2  # granules issued ahead of the one being consumed (a pipeline knob; bits do not depend on it)
 AHEAD_SPLIT = 3
+AHEAD_WALK_ONE = 3  # Hq32 walk with one chunk per row: items are short, so a deeper issue keeps the ring full
 WALK, SPLIT = 0, 1
 FIX_NT = 256
 
@@ -188,6 +189,8 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
     OR_COL = 2 * HG  # running O (BIG only)
     NCH = mIdx.shape[1] // CHUNK
     AHEAD = AHEAD_WALK if MODE == WALK else AHEAD_SPLIT
+    if cutlass.const_expr(MODE == WALK and NCH == 1 and not BIG):
+        AHEAD = AHEAD_WALK_ONE
 
     tidx, _, _ = cute.arch.thread_idx()
     blk, _, _ = cute.arch.block_idx()

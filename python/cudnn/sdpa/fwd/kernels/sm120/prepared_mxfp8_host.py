@@ -242,5 +242,7 @@ def compile_host(
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=cache_key,
+        # The caller's key carries every device fact its kernel bakes (a baked SM count is a key value: one entry per part).
+        portable=True,
         symbol="frost_sdpa_fwd_prepared_mxfp8",
     )

@@ -4,6 +4,31 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 / SM103 D128 MXFP8 backward: last dQ tile of a cluster raced its own staging (2026-12-26 PT)
+
+`sdpa_bwd_sm100_d128_mxfp8`'s persistent dQ kernel carries each unit's bf16 dQ tile out through the Q / dO staging
+buffer. A cluster's last unit stages nothing after it, so its epilogue could overwrite the buffer while the TMA store
+of the tile before it was still reading, and that tile reached dQ partly with the last unit's values. Causal plans only
+(their units are handed out longest first, so clusters end on short units); dK, dV and the amax outputs were never
+affected. On the CI sm103 lane it showed as `test_repeat_and_graph_replay` byte mismatches under four workers per GPU.
+
+The new `test_outputs_in_host_memory_match_device_memory` binds dQ, dK and dV to pinned host memory and compares them
+with the device-memory outputs of the same plan; the slow destination keeps the stores reading for long enough that the
+race corrupts causal dQ on every launch.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| GB300 (cc 10.3, 152 SMs) | cuDNN 9.30.0.32, torch 2.14.1+cu130, CuTe DSL 4.9.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py::test_outputs_in_host_memory_match_device_memory`, without the fix | 2 failed (causal S 1024 and S 1000 tail: dQ on launch 0), 1 passed (dense) |
+| same | same | same, with the fix | 3 passed |
+| same | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py sdpa/frost/test_sdpa_mxfp8_own_block_determinism.py sdpa/frost/test_sdpa_fwd_mxfp8_sm100.py` | 465 passed, 34 skipped (25 goldens without a record for this runtime, 4 without `nvdisasm`, 5 other-architecture cases) |
+| B200 (cc 10.0, 148 SMs) | same | the host-memory test, without the fix | 2 failed (causal S 1024 and S 1000 tail: dQ on launch 0), 1 passed (dense); the defect is latent on SM100 too |
+| same | same | same, with the fix | 3 passed |
+| same | same | the three files above | 465 passed, 34 skipped (25 goldens without a record for this runtime, 4 without `nvdisasm`, 5 other-architecture cases) |
+| GB300, B200 | same | the row's four golden cases recorded at the parent revision, checked strictly with the fix | 4 passed on each |
+| GB300 | same | 16 processes (4 per GPU) repeating five causal cases 144,000 times each, raw bytes against the first launch | before: 196 mismatches in 720,000 launches, all dQ; after: 0, one byte pattern per output, equal to the pattern before the fix |
+
+Not covered: B300; the race on SM100 parts in device memory (never seen on B200: 0 in 280,000 concurrent launches).
+
 ### SM100 / SM103 D256 batch-invariant lookahead: low-bit K/V over pages copied with `cp.async` (2026-12-26 PT)
 
 Engine 20574 (`sdpa_fwd_sm100_bi_lookahead`) now serves FP8 K/V over pages of 1 key and NVFP4 K/V over pages of 1 or 2
@@ -2348,7 +2373,8 @@ invariant at two splits over pages of 16 (2026-12-26 PT, same part and stack). A
 splits over pages of 16 (2026-12-26 PT, same part and stack). The two-consumer body (32 or more rows per CTA: G8 over four
 and eight tokens) replays at four splits with E4M3 O and, under a 200-key window, at eight splits with BF16 O; it stays batch
 invariant at two splits over pages of 16 and, under a 100-key window, at three splits over pages of 32 (2026-12-26 PT, same
-part and stack). The paged reference tests also replay the same
+part and stack). With Q loaded by asynchronous 16-byte copies (all in flight before one wait), every replay and
+batch-invariance case above passes again (2026-12-26 PT, same part and stack). The paged reference tests also replay the same
 bytes at pages of 16, 64 and 256 with ragged Q / KV lengths. A
 warm-stress check (64 sequences, 4096 keys, unsplit and two splits) matched the cold launch on every warm launch. The tests
 assert bytes directly and record no goldens.
@@ -15421,6 +15447,15 @@ The 16 skips are golden comparisons: this runtime has no committed key, and
 no goldens were recorded. Their replay, batch-isolation and FP64 reference
 checks ran and passed before the skip. Strict golden qualification on the
 `0c261da063500aab` runtime and D72 replay coverage are unverified.
+
+Reproduce from `test/python`:
+
+```bash
+pytest -o addopts= -m "L0 or L1 or L2 or L3 or L4" sdpa/frost/test_frost_sdpa_bias_sm120.py \
+  sdpa/frost/test_frost_sdpa_bias_sm120_determinism.py sdpa/frost/test_sdpa_fwd_api_contract.py \
+  sdpa/frost/test_sdpa_graph_analyzer.py
+pytest -o addopts= -m L0 sdpa/frost/test_frost_sdpa_bias_sm120_stress.py
+```
 
 ## SM90 explicit D64 forward owners (2026-11-14)
 
