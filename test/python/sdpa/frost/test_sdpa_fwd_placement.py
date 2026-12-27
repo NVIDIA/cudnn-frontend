@@ -2191,3 +2191,23 @@ def test_sm100_paged_d512_decode_leads_on_the_swap_ab_tile():
     off = (dict(h_q=64), dict(dtype=cudnn.data_type.HALF), dict(device_cc=(10, 3)), dict(page_size=4))
     for over in off:
         assert not placement._sm100_d512_swap_ab_decode_lead(spec, _facts(**{**small, **over})), over
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)], ids=["cc100", "cc103"])
+def test_sm100_paged_d192_decode_leads_on_the_swap_ab_tile_from_its_kv_work(device_cc):
+    """Paged half D192 / V128 single-row decode on cc 10.0 / 10.3 leads on the swap-AB decode tile from the contract's KV-work
+    bound (b * h_kv * s_kv), MHA or a group dividing 128; below the bound, other groups, small pages and a window do not."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import D192_DECODE_MIN_KV_WORK as T
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d256_swap_ab")
+    base = dict(s_q=1, d_qk=192, d_v=128, has_paged_kv=True, page_size=16, padded=True, device_cc=device_cc)
+    lead = ((1, 64, 4, T // 4), (128, 16, 1, 1024), (2, 32, 32, 2048), (8, 128, 4, 4096), (1, 16, 1, T))
+    for b, h_q, h_kv, s_kv in lead:
+        facts = _facts(**base, b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv)
+        assert b * h_kv * s_kv >= T and placement.place(spec, facts) == placement.LEAD, (b, h_q, h_kv, s_kv)
+    big = dict(base, b=1, h_q=64, h_kv=4, s_kv=T // 4)
+    off = (dict(s_kv=T // 4 - 1), dict(h_q=48), dict(page_size=8), dict(window_left=511), dict(dtype=cudnn.data_type.FLOAT))
+    for over in off:
+        assert not placement._sm100_d192_swap_ab_decode_lead(spec, _facts(**{**big, **over})), over
