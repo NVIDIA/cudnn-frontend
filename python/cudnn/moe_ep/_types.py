@@ -381,6 +381,13 @@ class MoeEpBackwardWeightStaging:
     w1_transpose_scale: torch.Tensor
 
 
+def _master_norm(value: torch.Tensor | None, count: int, device: torch.device, *, fresh: bool) -> torch.Tensor:
+    """Fresh packs own writable norms. Repacking can read the destination slot directly."""
+    if value is None:
+        return torch.ones(count, dtype=torch.float32, device=device)
+    return value.to(device=device, dtype=torch.float32, copy=fresh, memory_format=torch.contiguous_format).reshape(count)
+
+
 def _check_out_tensor(
     t: torch.Tensor,
     *,
@@ -668,13 +675,19 @@ class MoeEpNvfp4ForwardWeights:
         directly in Blackwell F8_128x4 layout. Each transpose records the layout
         so its ``dequantize()`` can restore logical scale order.
 
+        Fresh packs own contiguous FP32 copies of ``input_norm`` (one element) and
+        ``fc1_norm_const`` (E elements) on the weights' device. Both default to ones
+        on every call and must be finite and positive (checked asynchronously).
+        Pass the corresponding output fields to reuse their values when repacking.
+
         When ``out=(fw, bw)`` is supplied, validates that ``fw`` and ``bw`` match the
         requested geometry, device, layout, contiguity, alignment, and non-aliasing
         contracts, updates their tensors in place (preserving device addresses so
         direct-weight CUDA graphs stay cached across optimizer steps), and returns
         ``out``. Auto-amax quantization (``w1_norm=None`` / ``w2_norm=None``) requires
         tensor ``bw.w1_norm`` / ``bw.w2_norm`` fields; explicit float norms must match
-        any frozen float norm fields on ``bw``.
+        any frozen float norm fields on ``bw``. Finish using the old weights before
+        repacking. Writes run on the current stream and affect all views of ``out``.
         """
         if (
             not isinstance(w1, torch.Tensor)
@@ -726,8 +739,8 @@ class MoeEpNvfp4ForwardWeights:
         require_nvfp4_cutedsl("NVFP4 master weight quantization", dev)
         from cudnn.ops import nvfp4_weight_2d_quantize_forward
 
-        in_norm = torch.ones((1,), dtype=torch.float32, device=dev) if input_norm is None else input_norm.to(device=dev, dtype=torch.float32).reshape(1)
-        a1_norm = torch.ones((e,), dtype=torch.float32, device=dev) if fc1_norm_const is None else fc1_norm_const.to(device=dev, dtype=torch.float32).reshape(e)
+        in_norm = _master_norm(input_norm, 1, dev, fresh=out is None)
+        a1_norm = _master_norm(fc1_norm_const, e, dev, fresh=out is None)
         enc1 = None if w1_n_arg is None else torch.tensor([w1_n_arg], dtype=torch.float32, device=dev)
         enc2 = None if w2_n_arg is None else torch.tensor([w2_n_arg], dtype=torch.float32, device=dev)
         w1 = w1.resolve_neg()
@@ -867,7 +880,8 @@ class MoeEpNvfp4FusedForwardWeights:
         """Pack logical K-axis ``MoeEpNvfp4ForwardWeights`` into TRT-native fused layout.
 
         Requires ``H`` and ``I`` divisible by 128 on an SM100-family GPU with CuTeDSL
-        support. Materialize once per weight version before CUDA Graph capture.
+        support. The fused pack owns its norm and alpha buffers so either pack can
+        be refreshed independently. Materialize once per weight version before CUDA Graph capture.
         """
         if not isinstance(weights, MoeEpNvfp4ForwardWeights):
             raise TypeError(f"expected MoeEpNvfp4ForwardWeights, got {type(weights).__name__}")
@@ -880,7 +894,16 @@ class MoeEpNvfp4FusedForwardWeights:
         banks = make_native_banks(e, 2 * b, n // 2, weights.fc1.device)
         pack_weights(weights, banks)
         (w1, s1), (w2, s2) = banks
-        return cls(w1, s1.view(e, -1), w2, s2.view(e, -1), weights.input_norm, weights.fc1_norm_const, weights.fc31_alpha, weights.fc2_alpha)
+        return cls(
+            w1,
+            s1.view(e, -1),
+            w2,
+            s2.view(e, -1),
+            weights.input_norm.clone(),
+            weights.fc1_norm_const.clone(memory_format=torch.contiguous_format),
+            weights.fc31_alpha.clone(memory_format=torch.contiguous_format),
+            weights.fc2_alpha.clone(memory_format=torch.contiguous_format),
+        )
 
     @classmethod
     @torch.no_grad()
@@ -905,6 +928,11 @@ class MoeEpNvfp4FusedForwardWeights:
         auto-amax 2D block scaling is computed on device. When ``out`` is supplied, validates
         its geometry, device, contiguity, alignment, and non-aliasing contracts, updates its
         tensors in place while preserving device addresses, and returns ``out``.
+
+        Fresh packs own contiguous copies of both activation norms. Omitted norms
+        default to ones even when repacking. Pass the corresponding output fields to
+        reuse their values. Finish using the old weights before repacking. Writes
+        run on the current stream and affect all views of ``out``.
         """
         if (
             not isinstance(w1, torch.Tensor)
@@ -951,8 +979,8 @@ class MoeEpNvfp4FusedForwardWeights:
         require_nvfp4_cutedsl("NVFP4 master weight quantization", dev)
         from cudnn.ops import nvfp4_weight_2d_quantize_forward
 
-        in_norm = torch.ones((1,), dtype=torch.float32, device=dev) if input_norm is None else input_norm.to(device=dev, dtype=torch.float32).reshape(1)
-        a1_norm = torch.ones((e,), dtype=torch.float32, device=dev) if fc1_norm_const is None else fc1_norm_const.to(device=dev, dtype=torch.float32).reshape(e)
+        in_norm = _master_norm(input_norm, 1, dev, fresh=out is None)
+        a1_norm = _master_norm(fc1_norm_const, e, dev, fresh=out is None)
         enc1 = None if w1_norm_f is None else torch.tensor([w1_norm_f], dtype=torch.float32, device=dev)
         enc2 = None if w2_norm_f is None else torch.tensor([w2_norm_f], dtype=torch.float32, device=dev)
         w1 = w1.resolve_neg()

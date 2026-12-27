@@ -1704,6 +1704,57 @@ def test_nvfp4_megamoe_preswizzled_scales_and_direct_weight_eager_cache():
             g_unpad.expert_sf_pad = orig_pad
 
 
+@pytest.mark.parametrize("layout", ["logical", "fused", "fused_only"])
+def test_nvfp4_repack_preserves_other_layer_norms_and_forward(layout):
+    """Repacking one layer must leave its norm sources and other packs unchanged."""
+    _require_sm100()
+    from cudnn.moe_ep import MoeEpNvfp4FusedForwardWeights
+
+    torch.manual_seed(102)
+    t, e, h, i, k = 64, 4, 256, 256, 2
+    w1 = torch.randn(e, 2 * i, h, device="cuda", dtype=torch.bfloat16) * 0.1
+    w2 = torch.randn(e, h, i, device="cuda", dtype=torch.bfloat16) * 0.1
+    x = torch.randn(t, h, device="cuda", dtype=torch.bfloat16) * 0.5
+    ids = torch.arange(t * k, device="cuda", dtype=torch.int32).reshape(t, k) % e
+    prob = torch.full((t, k), 1.0 / k, device="cuda")
+    input_norm = torch.full((1,), 2.0, device="cuda")
+    fc1_norm = torch.full((e,), 2.0, device="cuda")
+    norms = dict(input_norm=input_norm, fc1_norm_const=fc1_norm)
+    fused = layout != "logical"
+    if layout == "fused_only":
+        pack = MoeEpNvfp4FusedForwardWeights.from_master_2d
+        a = target = pack(w1, w2, **norms)
+        b = pack(w1, w2, **norms)
+        kwargs = {}
+    else:
+        pack = MoeEpNvfp4ForwardWeights.from_master_2d
+        kwargs = dict(fused_forward=fused)
+        target = pack(w1, w2, **kwargs, **norms)
+        a = target[0]
+        b, _ = pack(w1, w2, **kwargs, **norms)
+
+    protected = (input_norm, fc1_norm, b.input_norm, b.fc1_norm_const, b.fc31_alpha, b.fc2_alpha)
+    if not fused:
+        converted = MoeEpNvfp4FusedForwardWeights.from_logical(a)
+        protected += (converted.input_norm, converted.fc1_norm_const, converted.fc31_alpha, converted.fc2_alpha)
+    before = [v.clone() for v in protected]
+    with MoeEp(_make_cfg(t=t, e=e, h=h, i=i, k=k, fused_fwd=fused)) as op:
+        rec = _alloc_bundle(op.prepare_training(device="cuda"), MoeEpTrainingForwardOutputs, x.device)
+        expected = op.training_forward(x, ids, prob, weights=b, out=rec).clone()
+        pack(w1, w2, out=target, **kwargs)
+        assert torch.equal(a.input_norm, torch.ones_like(input_norm))
+        assert torch.equal(a.fc1_norm_const, torch.ones_like(fc1_norm))
+        for current, original in zip(protected, before):
+            assert torch.equal(current, original)
+        actual = op.training_forward(x, ids, prob, weights=b, out=rec)
+        assert torch.equal(actual, expected)
+
+    strided = pack(w1, w2, fc1_norm_const=fc1_norm.repeat_interleave(2)[::2], **kwargs)
+    strided_fw = strided if layout == "fused_only" else strided[0]
+    assert strided_fw.fc1_norm_const.is_contiguous()
+    assert torch.equal(strided_fw.fc1_norm_const, fc1_norm)
+
+
 def test_nvfp4_from_master_2d_inplace_out_contracts():
     """from_master_2d(..., out=...) preserves addresses, matches fresh packing bitwise, and rejects invalid targets."""
     _require_sm100()
@@ -1830,11 +1881,14 @@ def test_nvfp4_from_master_2d_inplace_out_contracts():
     fw_g, bw_g = MoeEpNvfp4ForwardWeights.from_master_2d(w1_a, w2_a, fused_forward=True)
     g = torch.cuda.CUDAGraph()
     torch.cuda.synchronize()
-    with torch.cuda.graph(g):
-        MoeEpNvfp4ForwardWeights.from_master_2d(w1_b, w2_b, fused_forward=True, out=(fw_g, bw_g))
-    g.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(fw_g.fc1_weight, fw_only_ref.fc1_weight)
+    try:
+        with torch.cuda.graph(g):
+            MoeEpNvfp4ForwardWeights.from_master_2d(w1_b, w2_b, fused_forward=True, out=(fw_g, bw_g))
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(fw_g.fc1_weight, fw_only_ref.fc1_weight)
+    finally:
+        g.reset()
 
     # Negative boundary checks: reject before mutating target buffers.
     fw_f, bw_f = MoeEpNvfp4ForwardWeights.from_master_2d(w1_a, w2_a, fused_forward=True)
@@ -2010,6 +2064,18 @@ def test_nvfp4_megamoe_multilayer_eager_graph_cache_and_inplace_repack():
         assert torch.equal(snap_last[1], fresh_dp)
         assert torch.equal(snap_last[2], fresh_dw1)
         assert torch.equal(snap_last[3], fresh_dw2)
+
+        # Rotate live weight packs over stable gradient pairs. Together with the 96
+        # warm entries this exceeds 256 main keys, while all WGrad keys still fit.
+        for shift in range(1, 5):
+            for layer, (dw1, dw2) in enumerate(layer_grads):
+                fw, bw = layer_weights[(layer + shift) % num_layers]
+                op.training_forward(x, topk_idx, topk_weights, weights=fw, out=rec)
+                op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout, dw1=dw1, dw2=dw2, forward_weights=fw)
+        assert state._eager_direct_evictions >= 4
+        assert len(state.eager_wgrad_graphs) == 2 * num_layers + 1
+        assert state._eager_dw_evictions == 0
+        assert state._fixed_dw is None
 
     # Also verify multi-layer deferred WGrad (dw1=None, dw2=None + training_wgrad) across 16 layers
     # does not trigger per-dw direct-weight eviction or steady-state recaptures.

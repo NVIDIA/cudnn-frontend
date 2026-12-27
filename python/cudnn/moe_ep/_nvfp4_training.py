@@ -486,8 +486,8 @@ class Nvfp4Training:
                 evict = dynamic_keys.pop(0)
                 if evict[5] is not None and evict[5] != weight_key:
                     self._eager_direct_evictions += 1
-                if evict[3:5] != (0, 0) and evict[3:5] != dw_key:
-                    self._eager_dw_evictions += 1
+                # Changing weights alone can evict a main graph. Only the WGrad
+                # caches measure pressure on gradient addresses independently.
                 self._retire_graph(self.eager_graphs.pop(evict))
         return entry
 
