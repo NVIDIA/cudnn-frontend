@@ -498,7 +498,7 @@ def main():
     ap.add_argument("--net", action="store_true", help="--constrained / --score: the net-value bar (AGENTS.md S12)")
     ap.add_argument("--rules-out", help="--constrained: write the fitted rules (JSON) for --score")
     ap.add_argument("--score", help="score these frozen rules (JSON) on the holdout files given as paths")
-    args = ap.parse_args()
+    args = ap.parse_intermixed_args()  # holdout paths may follow the options
     s = json.load(open(args.study))
     if args.constrained or args.score:
         return constrained_main(args, s)
