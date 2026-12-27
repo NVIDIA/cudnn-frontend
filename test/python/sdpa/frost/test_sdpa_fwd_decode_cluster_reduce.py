@@ -861,6 +861,14 @@ def test_d128_swap_ab_rule_follows_the_recorded_rows(monkeypatch, heads):
     assert not heur.fused_selected(d128_swap_facts(1, heads=heads), dataclasses.replace(knobs, split_kv=4))
 
 
+def test_d128_swap_ab_multi_token_sets_keep_the_split16_bound():
+    """The 16-chunk row past eight units is a single-token measurement: a Q2 x G8 set on the same 16-column tile keeps the two
+    launches past eight units, where the Q1 x G16 set reduces in-launch."""
+    k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=16)
+    assert heur.fused_selected(d128_swap_facts(9, heads=(16, 1)), k)
+    assert [heur.fused_selected(d128_swap_facts(b, heads=(8, 1), s_q=2), k) for b in (8, 9)] == [True, False]
+
+
 def test_d128_swap_ab_default_plan_marks_inside_the_rows_only():
     """The ranked list marks a D128 swap-AB set only at a split and unit count of a recorded row, and the marked set is one
     the row admits."""

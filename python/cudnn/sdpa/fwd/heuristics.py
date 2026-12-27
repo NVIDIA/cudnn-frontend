@@ -4015,8 +4015,11 @@ def _split_points(
         _sm100_f16(caps, facts)
         and _selected_d_shape(caps, facts) == (128, 128)
         and sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) in (8, 16)
-        and (sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) == 8 or facts.b * (facts.h_q // swap_pack_g) <= _D128_SWAP_AB_FUSED_PRICED_UNITS)
-        # the measured domain: eight live columns, or sixteen up to the priced units; single-token D128 / D128 decode over the
+        and (
+            sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) == 8
+            or (facts.b * (facts.h_q // swap_pack_g) <= _D128_SWAP_AB_FUSED_PRICED_UNITS and any(sm == sm_count for sm, _ in FUSED_D128_SWAP_AB_UNIT_BOUND))
+        )
+        # the measured domain: eight live columns, or sixteen up to the priced units on a part with fitted reduce rows; single-token D128 / D128 decode over the
         # whole cache (no top-left causal diagonal or band, which leaves only the first keys visible), no window or sink, every
         # unit owning its KV head's stream (packed, or MHA); an unpacked GQA unit shares the stream with its group's other heads,
         # and that sharing is not modeled
@@ -5532,6 +5535,10 @@ FUSED_D128_SWAP_AB_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (148, 8): 64,
     (148, 16): 12,
 }
+# Rows past what a set of more than one query token was measured at: such a set keeps this bound.
+FUSED_D128_SWAP_AB_MULTI_TOKEN_UNIT_BOUND: Dict[Tuple[int, int], int] = {
+    (148, 16): 8,
+}
 
 
 # The in-launch reduce of the D128 swap-AB tile in lone-CTA tile times, in place of the combine pass (_DECODE_TILE_COMBINE_COST and
@@ -5651,7 +5658,12 @@ def _swap_ab_fused_admitted(facts, tile_m: int, split: int) -> bool:
     if declined is not None:
         return False
     units = int(facts.b) * (int(facts.h_q) // pack_g) * decode_d256_q_units(facts.s_q, pack_g, tile_m)
-    bound = FUSED_D128_SWAP_AB_UNIT_BOUND.get((sm_count, split), 0) if tuple(padded_shape(facts)) == (128, 128) else fused_cluster_bound(sm_count, split)
+    if tuple(padded_shape(facts)) == (128, 128):
+        bound = FUSED_D128_SWAP_AB_UNIT_BOUND.get((sm_count, split), 0)
+        if facts.s_q > 1:
+            bound = FUSED_D128_SWAP_AB_MULTI_TOKEN_UNIT_BOUND.get((sm_count, split), bound)
+    else:
+        bound = fused_cluster_bound(sm_count, split)
     if units <= 0 or units > bound:
         return False
     # A static property of the installed extension, not a device query: an older extension keeps every set unmarked, so a

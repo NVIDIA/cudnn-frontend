@@ -2554,6 +2554,30 @@ def test_d128_swap_ab_g16_decode_splits_like_g8_on_the_same_grid():
 
 @pytest.mark.host_only(100)
 @pytest.mark.L0
+def test_d128_swap_ab_g16_decode_takes_the_priced_model_only_on_a_fitted_part(monkeypatch):
+    """The sixteen-live-column decode takes the D128 swap-AB split model only on a part whose reduce rows were fitted: on a
+    cc 10.0 part of another SM count its plans are those of the tree with that model switched off."""
+    from dataclasses import replace
+
+    from cudnn.sdpa.fwd import heuristics
+
+    def leads():
+        out = []
+        for b in (1, 4, 8, 16, 32):
+            for s_kv in (4096, 16384, 65536):
+                for replay in (False, True):
+                    f = replace(_bf16_facts((10, 0), 152, b, 16, 1, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay)
+                    p = _first_plan(f)
+                    out.append((b, s_kv, replay, p[2].split_kv, bool(p[2].cluster_reduce)))
+        return out
+
+    priced = leads()
+    monkeypatch.setattr(heuristics, "_D128_SWAP_AB_FUSED_PRICED_UNITS", 0)
+    assert priced == leads()
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)], ids=["sm100", "sm103"])
 @pytest.mark.parametrize("page", [1, 2, 4])
 def test_bi_d128_decode_over_warp_gathered_pages_leads_swap_ab(device_cc, page):
