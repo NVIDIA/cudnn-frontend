@@ -1094,10 +1094,12 @@ def _sm120_paged_dense_q_lead(facts) -> bool:
     """Whether FROST leads a dense-query (padded, non-THD) paged-KV half graph on the SM120 prefill body (module docstring)."""
     if (facts.d_qk, facts.d_v) == SM120_PAGED_MTP_D192 and 1 < facts.s_q <= DECODE_SHAPED_MAX_S_Q:
         return _sm120_paged_mtp_d192_lead(facts)
-    from .heuristics import _sm120_paged_mtp_d192x128
+    from .heuristics import _sm120_paged_mtp_d192x128, planned_plan
 
     if _sm120_paged_mtp_d192x128(facts):
-        return True
+        # An unpacked held plan re-reads K/V once per query head and trails the backend.
+        plan = planned_plan(facts)
+        return plan is not None and bool(plan[1].pack_gqa)
     if not (
         facts.kv_dtype == facts.dtype
         and facts.d_qk == facts.d_v
