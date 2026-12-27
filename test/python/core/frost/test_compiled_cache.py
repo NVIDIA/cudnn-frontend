@@ -674,6 +674,28 @@ def _fake_entry(root, manifest, key="k|kernel|--enable-tvm-ffi"):
 
 
 @pytest.mark.cpu_only_test
+def test_a_reloaded_kernel_names_the_kernels_it_launches(tmp_path, monkeypatch):
+    """The launch-facts symbols of a compiled host function survive the disk round trip, in launch order."""
+    import cutlass
+
+    from cudnn.frost.launch_facts import kernel_symbols
+
+    class Compiled:
+        kernel_info = {"second_kernel": object(), "first_kernel": object()}
+
+        def export_to_c(self, path, function_name):
+            pathlib.Path(path).write_bytes(b"\x7fELF object")
+
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"}
+    entry = cc._entry_dir(tmp_path, manifest, "k|kernel|--enable-tvm-ffi")
+    spec = {"arg_names": ["a"], "arg_defaults": [], "kwonly_names": [], "kwonly_defaults": {}}
+    cc._export(entry, Compiled(), "k", "kernel", manifest, spec)
+    monkeypatch.setattr(cutlass.runtime, "load_module", lambda path, enable_tvm_ffi: type("Module", (), {"kernel": staticmethod(lambda a: a)}))
+    reloaded = cc._try_load(entry, "k", "kernel")
+    assert kernel_symbols([reloaded], "test") == ("second_kernel", "first_kernel")
+
+
+@pytest.mark.cpu_only_test
 def test_a_key_requested_under_both_tiers_is_persisted_and_recorded_under_each(tmp_path, monkeypatch):
     """The memo is per tier: a kernel first compiled environment-keyed and then requested portable reaches the portable
     directory too, so a plan recorded under each tier carries an entry."""

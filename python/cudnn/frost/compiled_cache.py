@@ -99,7 +99,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 _SCHEMA = "v2"  # v2: the record carries the runtime wrapper spec, not a Python signature
 _ENV_DIR = "CUDNN_FRONTEND_COMPILED_CACHE"
@@ -618,6 +618,8 @@ def _try_load(entry: Path, key: str, symbol: str):
         wrapper._compiled_cache_module = module  # keep the engine alive as long as the callable
         wrapper._compiled_cache_entry = str(entry)
         wrapper._compiled_cache_raw = raw  # positional-only tvm_ffi.Function, for a prepared lane
+        if isinstance(record.get("kernels"), list):
+            wrapper.kernel_info = dict.fromkeys(record["kernels"])
         from cudnn.cpp_launcher import watch
 
         return watch(wrapper)
@@ -687,6 +689,9 @@ def _export(entry: Path, compiled: Any, key: str, symbol: str, manifest: Dict[st
         if tmp.exists():
             tmp.unlink()
     record = {"schema": _SCHEMA, "key": key, "symbol": symbol, "wrapper": wrapper}
+    kernels = getattr(compiled, "kernel_info", None)
+    if isinstance(kernels, Mapping) and all(isinstance(name, str) for name in kernels):
+        record["kernels"] = list(kernels)  # the launch-facts symbols (cudnn.frost.launch_facts), in launch order
     _write_atomic(entry / _ENTRY, json.dumps(record, indent=1, sort_keys=True).encode("utf-8"))
 
 
