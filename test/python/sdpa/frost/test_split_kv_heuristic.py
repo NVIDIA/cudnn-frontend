@@ -2580,7 +2580,7 @@ def test_d128_swap_ab_g16_decode_takes_the_priced_model_only_on_a_fitted_part(mo
         for b in (1, 4, 8, 16, 32):
             for s_kv in (4096, 16384, 65536):
                 for replay in (False, True):
-                    f = replace(_bf16_facts((10, 0), 152, b, 16, 1, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay)
+                    f = replace(_bf16_facts((10, 0), 140, b, 16, 1, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay)
                     p = _first_plan(f)
                     out.append((b, s_kv, replay, p[2].split_kv, bool(p[2].cluster_reduce)))
         return out

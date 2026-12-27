@@ -5572,12 +5572,17 @@ FUSED_D128_SWAP_AB_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (148, 4): 68,
     (148, 8): 64,
     (148, 16): 12,
+    (152, 2): 152,
+    (152, 4): 128,
+    (152, 8): 64,
+    (152, 16): 12,
 }
 # Rows past what a set outside the single-token full-cache decode (:func:`_d128_full_cache_decode`) was measured at: such a
 # set (MTP, a window) keeps this bound.
 FUSED_D128_SWAP_AB_UNMEASURED_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (148, 4): 128,
     (148, 16): 8,
+    (152, 16): 8,
 }
 
 
