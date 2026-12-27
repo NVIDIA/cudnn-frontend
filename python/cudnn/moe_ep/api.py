@@ -1630,6 +1630,10 @@ class MoeEp:
           populated), inline WGrad writes directly into internal grouped operands and returns
           ``(grad_x, grad_p, None)``; on scalar-fallback shapes (``fused_grouped_out=False``),
           warm up minimal inline-WGrad backward once before CUDA Graph capture.
+          For windowed WGrad, repeated gradient graph evictions can cause eager
+          inline and deferred calls to share a lazily allocated pair of FP32 buffers.
+          The plan copies existing gradients in only for accumulation and copies
+          results back in both modes. Caller capture bypasses this staging.
         - ``accumulate_wgrad``: Accumulate inline WGrad into ``dw1``/``dw2`` via TMA reduce-add
           (requires ``dw1`` and ``dw2``; warm up once before CUDA Graph capture).
         - ``rng_seed``, ``rng_offset``: Non-bool integers in ``[0, 2**31 - 1]`` for Philox4x32-7
@@ -1902,9 +1906,9 @@ class MoeEp:
         ``ValueError``.
 
         For ``MoeFormat.NVFP4``, pass either ``out=MoeEpTrainingWgradOutputs(fc1, fc2)``
-        (each a 16-byte-aligned non-negative-view FP32 tensor in zero-copy transposed
-        ``WEIGHT_ROW_MAJOR`` layout or contiguous ``GEMM_ROW_MAJOR`` ``(E_local, H, 2I)`` /
-        ``(E_local, I, H)`` layout, which stages and copies back) OR direct contiguous
+        (each a 16-byte-aligned non-negative-view FP32 tensor in transposed
+        ``WEIGHT_ROW_MAJOR`` layout (a view) or contiguous ``GEMM_ROW_MAJOR`` ``(E_local, H, 2I)`` /
+        ``(E_local, I, H)`` layout, which stages and copies back) or contiguous
         16-byte-aligned non-negative-view FP32 master-layout buffers ``dw1``
         ``(E_local, 2I, H)`` and ``dw2`` ``(E_local, H, I)`` (mutually exclusive). Returns
         ``out`` when ``out`` is provided, or ``None`` when ``dw1``/``dw2`` are provided.
@@ -1912,7 +1916,10 @@ class MoeEp:
         (passing ``accumulate=True`` with ``accumulate_wgrad=False`` raises ``ValueError``;
         warm up ``accumulate=True`` once before CUDA Graph capture). With windowed
         NVFP4 WGrad, deferred reduction follows the inline window and tail groups
-        for the same routing and prepared plan.
+        for the same routing and prepared plan. In either layout or with ``dw1``/``dw2``,
+        eager windowed WGrad may also stage gradients after repeated graph evictions
+        as described in :meth:`training_backward`. Caller capture bypasses this extra
+        staging but still requires layout conversion for ``GEMM_ROW_MAJOR``.
         """
 
         with self._lifecycle_lock:

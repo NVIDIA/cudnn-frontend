@@ -1912,9 +1912,18 @@ def test_nvfp4_from_master_2d_inplace_out_contracts():
         MoeEpNvfp4ForwardWeights.from_master_2d(w1_b, w2_b, w1_norm=4.0, w2_norm=3.0, fused_forward=True, out=(fw_float, bw_float))
     # Explicit matching float norms succeed in place.
     MoeEpNvfp4ForwardWeights.from_master_2d(w1_b, w2_b, w1_norm=2.0, w2_norm=3.0, fused_forward=True, out=(fw_float, bw_float))
-    # Reject internal aliasing among writable out tensors.
-    from dataclasses import replace
+    # An inference tensor in a later slot must be rejected before any earlier copy.
+    with torch.inference_mode():
+        inference_alpha = fw_f.fc2_alpha.clone()
+    mixed_fw = replace(fw_f, fc2_alpha=inference_alpha)
+    with pytest.raises(RuntimeError, match="inference"):
+        MoeEpNvfp4ForwardWeights.from_master_2d(w1_b, w2_b, fused_forward=True, out=(mixed_fw, bw_f))
+    assert torch.equal(fw_f.fc1_weight, snap_fc1)
+    with torch.inference_mode():
+        assert MoeEpNvfp4FusedForwardWeights.from_master_2d(w1_a, w2_a, out=mixed_fw) is mixed_fw
+    assert torch.equal(inference_alpha, fw_f.fc2_alpha)
 
+    # Reject internal aliasing among writable out tensors.
     aliased_fw = replace(fw_f, fc2_alpha=fw_f.fc31_alpha)
     with pytest.raises(ValueError, match="overlap|alias"):
         MoeEpNvfp4ForwardWeights.from_master_2d(w1_b, w2_b, fused_forward=True, out=(aliased_fw, bw_f))

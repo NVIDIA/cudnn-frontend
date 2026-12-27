@@ -481,6 +481,10 @@ def _validate_out_aliasing(
 ) -> None:
     from ._validation import validate_readonly_against_outputs, validate_training_non_aliasing
 
+    if not torch.is_inference_mode_enabled():
+        for name, tensor in writable.items():
+            if tensor.is_inference():
+                raise RuntimeError(f"out.{name} is an inference tensor and can only be updated in inference mode")
     validate_training_non_aliasing(writable)
     validate_readonly_against_outputs({"w1": w1, "w2": w2}, writable)
     if input_norm is not None:
@@ -688,6 +692,7 @@ class MoeEpNvfp4ForwardWeights:
         tensor ``bw.w1_norm`` / ``bw.w2_norm`` fields; explicit float norms must match
         any frozen float norm fields on ``bw``. Finish using the old weights before
         repacking. Writes run on the current stream and affect all views of ``out``.
+        Outputs containing inference tensors require ``torch.inference_mode()``.
         """
         if (
             not isinstance(w1, torch.Tensor)
@@ -932,7 +937,8 @@ class MoeEpNvfp4FusedForwardWeights:
         Fresh packs own contiguous copies of both activation norms. Omitted norms
         default to ones even when repacking. Pass the corresponding output fields to
         reuse their values. Finish using the old weights before repacking. Writes
-        run on the current stream and affect all views of ``out``.
+        run on the current stream and affect all views of ``out``. Outputs containing
+        inference tensors require ``torch.inference_mode()``.
         """
         if (
             not isinstance(w1, torch.Tensor)
