@@ -826,3 +826,29 @@ def test_training_dispatch_keys_and_forwards_torch_deterministic_mode(monkeypatc
     finally:
         torch.use_deterministic_algorithms(previous, warn_only=previous_warn_only)
     assert observed == [False, True]
+
+
+def test_bulk_routing_accepts_aligned_padded_btd_slices_and_keys_on_row_stride(monkeypatch):
+    module = _ops_module()
+    _device_with_dsl(monkeypatch, module, (10, 3), None)
+    properties = SimpleNamespace(major=10, minor=3, multi_processor_count=152)
+    monkeypatch.setattr(module.torch.cuda, "get_device_properties", lambda device: properties)
+
+    parent = torch.randn(1, 16, 64, dtype=torch.bfloat16)
+    x_padded = parent[:, :, 16:48].transpose(1, 2)
+    x_contig = x_padded.transpose(1, 2).contiguous().transpose(1, 2)
+    weight = torch.randn(32, 4, dtype=torch.bfloat16)
+
+    assert module._btd_row_stride_if_supported(x_padded.transpose(1, 2)) == 64
+    assert module._btd_row_stride_if_supported(x_contig.transpose(1, 2)) == 32
+
+    unaligned_row = torch.randn(1, 16, 34, dtype=torch.bfloat16)[:, :, :32]
+    assert module._btd_row_stride_if_supported(unaligned_row) is None
+
+    extra_batch_pad = torch.randn(2, 17, 64, dtype=torch.bfloat16)[:, :16, 16:48]
+    assert module._btd_row_stride_if_supported(extra_batch_pad) is None
+
+    key_padded = module._causal_conv1d_training_key(x_padded.transpose(1, 2), weight, None, None)
+    key_contig = module._causal_conv1d_training_key(x_contig.transpose(1, 2), weight, None, None)
+    assert key_padded != key_contig
+

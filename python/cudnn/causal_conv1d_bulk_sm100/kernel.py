@@ -60,7 +60,67 @@ VEC_THREADS = 128
 VEC_CHANNELS_PER_THREAD = 8
 VEC_CHANNELS_PER_CTA = VEC_THREADS * VEC_CHANNELS_PER_THREAD
 VEC_TOKENS_PER_CTA = 8
+VEC_PIPELINED_TOKENS_PER_CTA = 64
+VEC_PIPELINED_PREFETCH = 4
+VEC_PIPELINED_MIN_TOKENS = 128
 WIDTH = 4
+
+
+@cute.jit
+def _load_bf16x8_packed_nc(address):
+    """Load eight aligned BF16 values as four packed words via non-coherent read-only cache."""
+
+    return inline_ptx(
+        "ld.global.nc.v4.b32 {$0, $1, $2, $3}, [$4];",
+        write_only_types=[cutlass.Int32, cutlass.Int32, cutlass.Int32, cutlass.Int32],
+        read_only_args=[address],
+    )
+
+
+@cute.jit
+def _store_bf16x8_packed_cs(address, word_0, word_1, word_2, word_3):
+    """Store eight packed BF16 values with one streaming 16-byte transaction."""
+
+    inline_ptx(
+        "st.global.cs.v4.b32 [$0], {$1, $2, $3, $4};",
+        read_only_args=[address, word_0, word_1, word_2, word_3],
+    )
+
+
+@cute.jit
+def _compute_vec8_pair(
+    h0_word,
+    h1_word,
+    h2_word,
+    cur_word,
+    w0_lo,
+    w0_hi,
+    w1_lo,
+    w1_hi,
+    w2_lo,
+    w2_hi,
+    w3_lo,
+    w3_hi,
+    bias_lo,
+    bias_hi,
+    has_bias: cutlass.Constexpr,
+):
+    """Compute one BF16x2 channel pair using packed FP32x2 arithmetic and SiLU."""
+
+    h0_lo, h0_hi = f16x2_to_f32(h0_word, dtype=cutlass.BFloat16)
+    h1_lo, h1_hi = f16x2_to_f32(h1_word, dtype=cutlass.BFloat16)
+    h2_lo, h2_hi = f16x2_to_f32(h2_word, dtype=cutlass.BFloat16)
+    c_lo, c_hi = f16x2_to_f32(cur_word, dtype=cutlass.BFloat16)
+    acc_lo, acc_hi = fmul2(h0_lo, h0_hi, w0_lo, w0_hi)
+    acc_lo, acc_hi = ffma2(h1_lo, h1_hi, w1_lo, w1_hi, acc_lo, acc_hi)
+    acc_lo, acc_hi = ffma2(h2_lo, h2_hi, w2_lo, w2_hi, acc_lo, acc_hi)
+    acc_lo, acc_hi = ffma2(c_lo, c_hi, w3_lo, w3_hi, acc_lo, acc_hi)
+    if cutlass.const_expr(has_bias):
+        acc_lo = acc_lo + bias_lo
+        acc_hi = acc_hi + bias_hi
+    gate_lo, gate_hi = sigmoid2(acc_lo, acc_hi)
+    out_lo, out_hi = fmul2(acc_lo, acc_hi, gate_lo, gate_hi)
+    return fp32_to_fp16(out_lo, out_hi, dtype=cutlass.BFloat16)
 
 
 @cute.jit
@@ -646,6 +706,209 @@ def _causal_conv1d_bulk_vec8_fwd_kernel(
             _write_tile_empty_final_states_vec8(initial_state, final_state, cu_seqlens, num_sequences, start_sequence, first_token, tile_end, channel_base)
 
 
+@cute.kernel
+def _causal_conv1d_bulk_vec8_pipelined_fwd_kernel(
+    x: cute.Tensor,
+    weight: cute.Tensor,
+    bias: Optional[cute.Tensor],
+    output: cute.Tensor,
+    tokens_per_sequence: cutlass.Int32,
+    tiles_per_sequence: cutlass.Int32,
+    n_channels: cutlass.Int32,
+) -> None:
+    """Low-register 4-token-pipelined vec8 forward for stateless dense sequences."""
+
+    channel_tile = cutlass.Int32(cute.arch.block_idx()[0])
+    linear_tile = cutlass.Int32(cute.arch.block_idx()[1])
+    tidx = cutlass.Int32(cute.arch.thread_idx()[0])
+    channel_base = channel_tile * cutlass.Int32(VEC_CHANNELS_PER_CTA) + tidx * cutlass.Int32(VEC_CHANNELS_PER_THREAD)
+
+    if channel_base < n_channels:
+        sequence = linear_tile // tiles_per_sequence
+        local_tile = linear_tile - sequence * tiles_per_sequence
+        sequence_start = sequence * tokens_per_sequence
+        local_first = local_tile * cutlass.Int32(VEC_PIPELINED_TOKENS_PER_CTA)
+        local_end = local_first + cutlass.Int32(VEC_PIPELINED_TOKENS_PER_CTA)
+        if local_end > tokens_per_sequence:
+            local_end = tokens_per_sequence
+        tile_len = local_end - local_first
+        first_token = sequence_start + local_first
+        last_valid_token = sequence_start + tokens_per_sequence - cutlass.Int32(1)
+
+        weight_0 = cute.make_rmem_tensor((VEC_CHANNELS_PER_THREAD,), cutlass.Float32)
+        weight_1 = cute.make_rmem_tensor((VEC_CHANNELS_PER_THREAD,), cutlass.Float32)
+        weight_2 = cute.make_rmem_tensor((VEC_CHANNELS_PER_THREAD,), cutlass.Float32)
+        weight_3 = cute.make_rmem_tensor((VEC_CHANNELS_PER_THREAD,), cutlass.Float32)
+        bias_values = cute.make_rmem_tensor((VEC_CHANNELS_PER_THREAD,), cutlass.Float32)
+        zero = opaque_f32_zero()
+
+        if cutlass.const_expr(weight.element_type == cutlass.Float32):
+            for channel_offset in cutlass.range_constexpr(VEC_CHANNELS_PER_THREAD):
+                w_addr = weight.iterator.toint() + cutlass.Int64(channel_base + cutlass.Int32(channel_offset)) * cutlass.Int64(WIDTH * 4)
+                w0, w1, w2, w3 = _load_f32x4(w_addr)
+                weight_0[channel_offset] = w0
+                weight_1[channel_offset] = w1
+                weight_2[channel_offset] = w2
+                weight_3[channel_offset] = w3
+        else:
+            for channel_pair in cutlass.range_constexpr(VEC_CHANNELS_PER_THREAD // 2):
+                pair_channel = channel_base + cutlass.Int32(2 * channel_pair)
+                w_addr = weight.iterator.toint() + cutlass.Int64(pair_channel) * cutlass.Int64(WIDTH * 2)
+                values = _load_bf16x8(w_addr)
+                lo = 2 * channel_pair
+                weight_0[lo] = values[0]
+                weight_1[lo] = values[1]
+                weight_2[lo] = values[2]
+                weight_3[lo] = values[3]
+                weight_0[lo + 1] = values[4]
+                weight_1[lo + 1] = values[5]
+                weight_2[lo + 1] = values[6]
+                weight_3[lo + 1] = values[7]
+
+        if cutlass.const_expr(bias is not None):
+            bias_loaded = _load_bf16x8(bias.iterator.toint() + cutlass.Int64(channel_base) * cutlass.Int64(2))
+            for channel_offset in cutlass.range_constexpr(VEC_CHANNELS_PER_THREAD):
+                bias_values[channel_offset] = bias_loaded[channel_offset]
+        else:
+            for channel_offset in cutlass.range_constexpr(VEC_CHANNELS_PER_THREAD):
+                bias_values[channel_offset] = zero
+
+        x_row_bytes = cutlass.Int64(x.stride[0]) * cutlass.Int64(2)
+        out_row_bytes = cutlass.Int64(output.stride[0]) * cutlass.Int64(2)
+        x_ch_base = x.iterator.toint() + cutlass.Int64(channel_base) * cutlass.Int64(2)
+        out_ch_base = output.iterator.toint() + cutlass.Int64(channel_base) * cutlass.Int64(2)
+
+        zero_word = cutlass.Int32(0)
+        h0 = cute.make_rmem_tensor((4,), cutlass.Int32)
+        h1 = cute.make_rmem_tensor((4,), cutlass.Int32)
+        h2 = cute.make_rmem_tensor((4,), cutlass.Int32)
+        for p in cutlass.range_constexpr(4):
+            h0[p] = zero_word
+            h1[p] = zero_word
+            h2[p] = zero_word
+
+        if local_first >= cutlass.Int32(3):
+            a0, a1, a2, a3 = _load_bf16x8_packed_nc(x_ch_base + cutlass.Int64(first_token - cutlass.Int32(3)) * x_row_bytes)
+            h0[0] = a0
+            h0[1] = a1
+            h0[2] = a2
+            h0[3] = a3
+        if local_first >= cutlass.Int32(2):
+            b0, b1, b2, b3 = _load_bf16x8_packed_nc(x_ch_base + cutlass.Int64(first_token - cutlass.Int32(2)) * x_row_bytes)
+            h1[0] = b0
+            h1[1] = b1
+            h1[2] = b2
+            h1[3] = b3
+        if local_first >= cutlass.Int32(1):
+            c0, c1, c2, c3 = _load_bf16x8_packed_nc(x_ch_base + cutlass.Int64(first_token - cutlass.Int32(1)) * x_row_bytes)
+            h2[0] = c0
+            h2[1] = c1
+            h2[2] = c2
+            h2[3] = c3
+
+        pf = cute.make_rmem_tensor((VEC_PIPELINED_PREFETCH, 4), cutlass.Int32)
+        for k in cutlass.range_constexpr(VEC_PIPELINED_PREFETCH):
+            load_tok = first_token + cutlass.Int32(k)
+            if load_tok > last_valid_token:
+                load_tok = last_valid_token
+            w0, w1, w2, w3 = _load_bf16x8_packed_nc(x_ch_base + cutlass.Int64(load_tok) * x_row_bytes)
+            pf[k, 0] = w0
+            pf[k, 1] = w1
+            pf[k, 2] = w2
+            pf[k, 3] = w3
+
+        has_bias = bias is not None
+        out_ptr = out_ch_base + cutlass.Int64(first_token) * out_row_bytes
+        safe_tokens = tile_len - cutlass.Int32(VEC_PIPELINED_PREFETCH)
+        if safe_tokens < cutlass.Int32(0):
+            safe_tokens = cutlass.Int32(0)
+        full_chunks = safe_tokens // cutlass.Int32(VEC_PIPELINED_PREFETCH)
+        x_pf_ptr = x_ch_base + cutlass.Int64(first_token + cutlass.Int32(VEC_PIPELINED_PREFETCH)) * x_row_bytes
+
+        for _ in cutlass.range(full_chunks, unroll=1):
+            for k in cutlass.range_constexpr(VEC_PIPELINED_PREFETCH):
+                nw0, nw1, nw2, nw3 = _load_bf16x8_packed_nc(x_pf_ptr)
+                x_pf_ptr = x_pf_ptr + x_row_bytes
+                o0 = _compute_vec8_pair(
+                    h0[0], h1[0], h2[0], pf[k, 0],
+                    weight_0[0], weight_0[1], weight_1[0], weight_1[1],
+                    weight_2[0], weight_2[1], weight_3[0], weight_3[1],
+                    bias_values[0], bias_values[1], has_bias,
+                )
+                o1 = _compute_vec8_pair(
+                    h0[1], h1[1], h2[1], pf[k, 1],
+                    weight_0[2], weight_0[3], weight_1[2], weight_1[3],
+                    weight_2[2], weight_2[3], weight_3[2], weight_3[3],
+                    bias_values[2], bias_values[3], has_bias,
+                )
+                o2 = _compute_vec8_pair(
+                    h0[2], h1[2], h2[2], pf[k, 2],
+                    weight_0[4], weight_0[5], weight_1[4], weight_1[5],
+                    weight_2[4], weight_2[5], weight_3[4], weight_3[5],
+                    bias_values[4], bias_values[5], has_bias,
+                )
+                o3 = _compute_vec8_pair(
+                    h0[3], h1[3], h2[3], pf[k, 3],
+                    weight_0[6], weight_0[7], weight_1[6], weight_1[7],
+                    weight_2[6], weight_2[7], weight_3[6], weight_3[7],
+                    bias_values[6], bias_values[7], has_bias,
+                )
+                _store_bf16x8_packed_cs(out_ptr, o0, o1, o2, o3)
+                out_ptr = out_ptr + out_row_bytes
+                for p in cutlass.range_constexpr(4):
+                    h0[p] = h1[p]
+                    h1[p] = h2[p]
+                    h2[p] = pf[k, p]
+                pf[k, 0] = nw0
+                pf[k, 1] = nw1
+                pf[k, 2] = nw2
+                pf[k, 3] = nw3
+
+        processed = full_chunks * cutlass.Int32(VEC_PIPELINED_PREFETCH)
+        rem = tile_len - processed
+        for r in cutlass.range(rem, unroll=1):
+            cur_tok = first_token + processed + r
+            cw0, cw1, cw2, cw3 = _load_bf16x8_packed_nc(x_ch_base + cutlass.Int64(cur_tok) * x_row_bytes)
+            o0 = _compute_vec8_pair(
+                h0[0], h1[0], h2[0], cw0,
+                weight_0[0], weight_0[1], weight_1[0], weight_1[1],
+                weight_2[0], weight_2[1], weight_3[0], weight_3[1],
+                bias_values[0], bias_values[1], has_bias,
+            )
+            o1 = _compute_vec8_pair(
+                h0[1], h1[1], h2[1], cw1,
+                weight_0[2], weight_0[3], weight_1[2], weight_1[3],
+                weight_2[2], weight_2[3], weight_3[2], weight_3[3],
+                bias_values[2], bias_values[3], has_bias,
+            )
+            o2 = _compute_vec8_pair(
+                h0[2], h1[2], h2[2], cw2,
+                weight_0[4], weight_0[5], weight_1[4], weight_1[5],
+                weight_2[4], weight_2[5], weight_3[4], weight_3[5],
+                bias_values[4], bias_values[5], has_bias,
+            )
+            o3 = _compute_vec8_pair(
+                h0[3], h1[3], h2[3], cw3,
+                weight_0[6], weight_0[7], weight_1[6], weight_1[7],
+                weight_2[6], weight_2[7], weight_3[6], weight_3[7],
+                bias_values[6], bias_values[7], has_bias,
+            )
+            _store_bf16x8_packed_cs(out_ptr, o0, o1, o2, o3)
+            out_ptr = out_ptr + out_row_bytes
+            h0[0] = h1[0]
+            h1[0] = h2[0]
+            h2[0] = cw0
+            h0[1] = h1[1]
+            h1[1] = h2[1]
+            h2[1] = cw1
+            h0[2] = h1[2]
+            h1[2] = h2[2]
+            h2[2] = cw2
+            h0[3] = h1[3]
+            h1[3] = h2[3]
+            h2[3] = cw3
+
+
 class CausalConv1dBulkForwardKernel:
     """Host launcher for the BF16-activation, width-four forward slice.
 
@@ -685,22 +948,56 @@ class CausalConv1dBulkForwardKernel:
             )
 
         if cutlass.const_expr(self.use_vec8 and x.shape[1] % VEC_CHANNELS_PER_THREAD == 0):
-            _causal_conv1d_bulk_vec8_fwd_kernel(
-                x,
-                weight,
-                bias,
-                initial_state,
-                cu_seqlens,
-                output,
-                final_state,
-                num_sequences,
-                tokens_per_sequence,
-                n_channels,
-            ).launch(
-                grid=(cute.ceil_div(x.shape[0], VEC_TOKENS_PER_CTA), cute.ceil_div(x.shape[1], VEC_CHANNELS_PER_CTA), 1),
-                block=(VEC_THREADS, 1, 1),
-                stream=stream,
-            )
+            if cutlass.const_expr(cu_seqlens is None and initial_state is None and final_state is None):
+                if tokens_per_sequence >= cutlass.Int32(VEC_PIPELINED_MIN_TOKENS):
+                    tiles_per_seq = cute.ceil_div(tokens_per_sequence, VEC_PIPELINED_TOKENS_PER_CTA)
+                    _causal_conv1d_bulk_vec8_pipelined_fwd_kernel(
+                        x,
+                        weight,
+                        bias,
+                        output,
+                        tokens_per_sequence,
+                        tiles_per_seq,
+                        n_channels,
+                    ).launch(
+                        grid=(cute.ceil_div(x.shape[1], VEC_CHANNELS_PER_CTA), num_sequences * tiles_per_seq, 1),
+                        block=(VEC_THREADS, 1, 1),
+                        stream=stream,
+                    )
+                else:
+                    _causal_conv1d_bulk_vec8_fwd_kernel(
+                        x,
+                        weight,
+                        bias,
+                        initial_state,
+                        cu_seqlens,
+                        output,
+                        final_state,
+                        num_sequences,
+                        tokens_per_sequence,
+                        n_channels,
+                    ).launch(
+                        grid=(cute.ceil_div(x.shape[0], VEC_TOKENS_PER_CTA), cute.ceil_div(x.shape[1], VEC_CHANNELS_PER_CTA), 1),
+                        block=(VEC_THREADS, 1, 1),
+                        stream=stream,
+                    )
+            else:
+                _causal_conv1d_bulk_vec8_fwd_kernel(
+                    x,
+                    weight,
+                    bias,
+                    initial_state,
+                    cu_seqlens,
+                    output,
+                    final_state,
+                    num_sequences,
+                    tokens_per_sequence,
+                    n_channels,
+                ).launch(
+                    grid=(cute.ceil_div(x.shape[0], VEC_TOKENS_PER_CTA), cute.ceil_div(x.shape[1], VEC_CHANNELS_PER_CTA), 1),
+                    block=(VEC_THREADS, 1, 1),
+                    stream=stream,
+                )
         else:
             _causal_conv1d_bulk_fwd_kernel(
                 x,

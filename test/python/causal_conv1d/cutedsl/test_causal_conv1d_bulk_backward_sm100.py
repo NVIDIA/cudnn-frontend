@@ -398,3 +398,124 @@ def test_initial_state_gradient_without_final_state_output():
     torch.testing.assert_close(initial_state.grad.float(), reference_initial_state.grad, atol=5e-2, rtol=5e-2)
     # Lane zero is observable only through a zero-length sequence's final state.
     torch.testing.assert_close(initial_state.grad[..., 0].float(), reference_initial_state.grad[..., 0], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize(
+    "schedule,tokens,channels",
+    [
+        ("t64-partial", 128, 256),
+        ("v4-stream", 256, 512),
+        ("v2-cpasync", 512, 512),
+        ("v2-nc", 512, 512),
+        ("v2-nc", 1031, 512),
+    ],
+    ids=["t64-partial-padded", "v4-stream-padded", "v2-cpasync-padded", "v2-nc-padded", "v2-nc-odd-len-padded"],
+)
+def test_padded_channel_last_backward_matches_contiguous_and_captures_cuda_graph(schedule, tokens, channels):
+    capability = torch.cuda.get_device_capability()
+    if not is_functional_arch(capability):
+        pytest.skip(f"unsupported compute capability {capability}")
+    if schedule in ("v2-cpasync", "v2-nc") and capability not in F32X2_COMPUTE_CAPABILITIES:
+        pytest.skip(f"{schedule} requires packed-f32x2 support")
+
+    from cudnn.causal_conv1d_bulk_sm100.backward import CausalConv1dBulkBwdPrototype as api_class
+    generator = torch.Generator(device="cuda").manual_seed(20260911)
+    row_stride = channels + 128
+    parent_x = torch.randn(1, tokens, row_stride, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+    parent_dy = torch.randn(1, tokens, row_stride, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+    x_padded = parent_x[:, :, 64 : 64 + channels]
+    dy_padded = parent_dy[:, :, 16 : 16 + channels]
+    x_contig = x_padded.contiguous()
+    dy_contig = dy_padded.contiguous()
+    weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+
+    api_padded = api_class(x_padded, weight, dy_padded, schedule=schedule, deterministic=True)
+    assert api_padded.check_support()
+    api_padded.compile()
+    dx_padded = torch.empty(1, tokens, channels, device="cuda", dtype=torch.bfloat16)
+    dw_padded = torch.empty(channels, 4, device="cuda", dtype=torch.float32)
+    ws_padded = torch.empty(api_padded.dweight_workspace_numel, device="cuda", dtype=torch.float32) if api_padded.dweight_workspace_numel else None
+    api_padded.execute(x_padded, weight, dy_padded, dx_padded, dw_padded, dweight_workspace=ws_padded)
+
+    api_contig = api_class(x_contig, weight, dy_contig, schedule=schedule, deterministic=True)
+    assert api_contig.check_support()
+    api_contig.compile()
+    dx_contig = torch.empty(1, tokens, channels, device="cuda", dtype=torch.bfloat16)
+    dw_contig = torch.empty(channels, 4, device="cuda", dtype=torch.float32)
+    ws_contig = torch.empty(api_contig.dweight_workspace_numel, device="cuda", dtype=torch.float32) if api_contig.dweight_workspace_numel else None
+    api_contig.execute(x_contig, weight, dy_contig, dx_contig, dw_contig, dweight_workspace=ws_contig)
+
+    torch.testing.assert_close(dx_padded, dx_contig, atol=0, rtol=0)
+    torch.testing.assert_close(dw_padded, dw_contig, atol=0, rtol=0)
+
+    ref_x = x_contig.detach().float().requires_grad_()
+    ref_w = weight.detach().float().requires_grad_()
+    ref_y, _ = causal_conv1d_bulk_reference(ref_x, ref_w)
+    ref_y.backward(dy_contig.float())
+    torch.testing.assert_close(dx_padded.float(), ref_x.grad, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(dw_padded, ref_w.grad, atol=1e-1, rtol=5e-2)
+
+    # Verify bitwise determinism and sync-free CUDA graph capture + replay.
+    dx_repeat = torch.empty_like(dx_padded)
+    dw_repeat = torch.empty_like(dw_padded)
+    api_padded.execute(x_padded, weight, dy_padded, dx_repeat, dw_repeat, dweight_workspace=ws_padded)
+    torch.testing.assert_close(dx_repeat, dx_padded, atol=0, rtol=0)
+    torch.testing.assert_close(dw_repeat, dw_padded, atol=0, rtol=0)
+
+    capture_stream = torch.cuda.Stream()
+    capture_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(capture_stream):
+        api_padded.execute(x_padded, weight, dy_padded, dx_padded, dw_padded, dweight_workspace=ws_padded)
+    torch.cuda.current_stream().wait_stream(capture_stream)
+
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph, stream=capture_stream):
+            previous_sync_mode = torch.cuda.get_sync_debug_mode()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                api_padded.execute(x_padded, weight, dy_padded, dx_padded, dw_padded, dweight_workspace=ws_padded)
+            finally:
+                torch.cuda.set_sync_debug_mode(previous_sync_mode)
+
+        parent_x.normal_(generator=generator).mul_(0.25)
+        parent_dy.normal_(generator=generator).mul_(0.25)
+        dx_padded.zero_()
+        dw_padded.zero_()
+        graph.replay()
+
+        api_padded.execute(x_padded, weight, dy_padded, dx_repeat, dw_repeat, dweight_workspace=ws_padded)
+        torch.testing.assert_close(dx_padded, dx_repeat, atol=0, rtol=0)
+        torch.testing.assert_close(dw_padded, dw_repeat, atol=0, rtol=0)
+    finally:
+        graph.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_public_causal_conv1d_autograd_on_padded_btd_slice():
+    capability = torch.cuda.get_device_capability()
+    if not is_functional_arch(capability):
+        pytest.skip(f"unsupported compute capability {capability}")
+
+    from cudnn.ops import causal_conv1d
+
+    generator = torch.Generator(device="cuda").manual_seed(20260912)
+    parent = (torch.randn(1, 256, 640, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25).requires_grad_()
+    x_bdt = parent[:, :, 64:576].transpose(1, 2)
+    weight = (torch.randn(512, 4, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25).requires_grad_()
+    dy_bdt = torch.randn(1, 256, 512, device="cuda", dtype=torch.bfloat16, generator=generator).transpose(1, 2) * 0.25
+
+    y_bdt = causal_conv1d(x_bdt, weight, activation="silu")
+    y_bdt.backward(dy_bdt)
+
+    ref_x = parent.detach()[:, :, 64:576].contiguous().float().requires_grad_()
+    ref_w = weight.detach().float().requires_grad_()
+    ref_y, _ = causal_conv1d_bulk_reference(ref_x, ref_w)
+    ref_y.backward(dy_bdt.transpose(1, 2).contiguous().float())
+
+    torch.testing.assert_close(y_bdt.transpose(1, 2).float(), ref_y, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(parent.grad[:, :, 64:576].float(), ref_x.grad, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(parent.grad[:, :, :64], torch.zeros_like(parent.grad[:, :, :64]), atol=0, rtol=0)
+    torch.testing.assert_close(parent.grad[:, :, 576:], torch.zeros_like(parent.grad[:, :, 576:]), atol=0, rtol=0)
+    torch.testing.assert_close(weight.grad.float(), ref_w.grad, atol=1e-1, rtol=5e-2)

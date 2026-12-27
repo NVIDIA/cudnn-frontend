@@ -26,11 +26,18 @@ from .backward import (
 
 
 def row_major_view(tensor: torch.Tensor) -> torch.Tensor:
-    """A contiguous ``tensor`` with the row-major strides the backend compares exactly.
+    """Return a canonical stride view of ``tensor`` without copying.
 
-    PyTorch leaves the stride of a size-1 dimension free: a ``[B, 1, D]`` tensor with strides ``(D, 1, 1)`` is contiguous, and
-    a channel-last ``[B, D, T]`` input with ``T == 1`` transposes to one.  Flattening and re-viewing gives the canonical strides
-    over the same storage, without a copy."""
+    For contiguous tensors, PyTorch leaves the stride of a size-1 dimension
+    free: a ``[B, 1, D]`` tensor with strides ``(D, 1, 1)`` is contiguous, and
+    a channel-last ``[B, D, T]`` input with ``T == 1`` transposes to one.
+    Flattening and re-viewing gives the canonical strides over the same storage
+    without a copy.  Padded channel-last ``[B, T, D]`` views (e.g. a channel
+    slice from a fused projection) are returned unchanged so no copy or extra
+    autograd view node is introduced.
+    """
+    if not tensor.is_contiguous():
+        return tensor
     expected = []
     running = 1
     for size in reversed(tensor.shape):

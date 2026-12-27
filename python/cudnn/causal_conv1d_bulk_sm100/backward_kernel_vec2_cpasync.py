@@ -209,13 +209,21 @@ def _causal_conv1d_bulk_bwd_vec2_cpasync_kernel(
     token_tile = cutlass.Int32(cute.arch.block_idx()[1])
 
     channel_vectors = n_channels // _VEC
-    data_layout = cute.make_layout(
+    x_data_layout = cute.make_layout(
         (sequence_length, channel_vectors, _VEC),
-        stride=(n_channels, _VEC, 1),
+        stride=(x.stride[0], _VEC, 1),
     )
-    global_x = cute.make_tensor(x.iterator, data_layout)
-    global_dy = cute.make_tensor(dy.iterator, data_layout)
-    global_dx = cute.make_tensor(dx.iterator, data_layout)
+    dy_data_layout = cute.make_layout(
+        (sequence_length, channel_vectors, _VEC),
+        stride=(dy.stride[0], _VEC, 1),
+    )
+    dx_data_layout = cute.make_layout(
+        (sequence_length, channel_vectors, _VEC),
+        stride=(dx.stride[0], _VEC, 1),
+    )
+    global_x = cute.make_tensor(x.iterator, x_data_layout)
+    global_dy = cute.make_tensor(dy.iterator, dy_data_layout)
+    global_dx = cute.make_tensor(dx.iterator, dx_data_layout)
     global_weight = cute.make_tensor(
         weight.iterator,
         cute.make_layout((channel_vectors, _WIDTH * _VEC), stride=(_WIDTH * _VEC, 1)),
@@ -228,9 +236,13 @@ def _causal_conv1d_bulk_bwd_vec2_cpasync_kernel(
         ),
     )
 
-    packed_layout = cute.make_layout(
+    x_packed_layout = cute.make_layout(
         (sequence_length, n_channels // 8, 8),
-        stride=(n_channels, 8, 1),
+        stride=(x.stride[0], 8, 1),
+    )
+    dy_packed_layout = cute.make_layout(
+        (sequence_length, n_channels // 8, 8),
+        stride=(dy.stride[0], 8, 1),
     )
     # DLPack-backed tensors carry generic pointers; cp.async requires a
     # global-address-space source and the API has already checked 16B alignment.
@@ -246,8 +258,8 @@ def _causal_conv1d_bulk_bwd_vec2_cpasync_kernel(
         cute.AddressSpace.gmem,
         assumed_align=16,
     )
-    global_x_16b = cute.make_tensor(x_global_pointer, packed_layout)
-    global_dy_16b = cute.make_tensor(dy_global_pointer, packed_layout)
+    global_x_16b = cute.make_tensor(x_global_pointer, x_packed_layout)
+    global_dy_16b = cute.make_tensor(dy_global_pointer, dy_packed_layout)
 
     register_load = cute.make_copy_atom(
         cute.nvgpu.CopyG2ROp(),

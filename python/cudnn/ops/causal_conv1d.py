@@ -304,6 +304,45 @@ def _per_sequence_plan_signature(tensor: Optional[Tensor]):
     )
 
 
+def _btd_row_stride_if_supported(x_btd: Tensor) -> Optional[int]:
+    """Return the validated channel-last row stride of ``x_btd``, or ``None``.
+
+    Admits contiguous ``[B, T, D]`` views and 16-byte-aligned row-padded slices
+    whose channel stride is unit and whose batch stride folds into ``[B * T, D]``.
+    """
+
+    batch, tokens, channels = x_btd.shape
+    batch_stride, row_stride, channel_stride = x_btd.stride()
+    if channels > 1 and channel_stride != 1:
+        return None
+    if tokens > 1:
+        effective_row_stride = row_stride
+    elif batch > 1:
+        effective_row_stride = batch_stride
+    else:
+        effective_row_stride = channels
+    if effective_row_stride < channels:
+        return None
+    if batch > 1 and batch_stride != tokens * effective_row_stride:
+        return None
+    if effective_row_stride > channels and effective_row_stride % 8 != 0:
+        return None
+    return effective_row_stride
+
+
+def _btd_plan_signature(x_btd: Tensor):
+    row_stride = _btd_row_stride_if_supported(x_btd)
+    if row_stride is None:
+        return _tensor_plan_signature(x_btd)
+    _, tokens, _ = x_btd.shape
+    return (
+        tuple(x_btd.shape),
+        (tokens * row_stride, row_stride, 1),
+        x_btd.dtype,
+        x_btd.device,
+    )
+
+
 def _causal_conv1d_training_key(
     x_btd: Tensor,
     weight: Tensor,
@@ -330,7 +369,7 @@ def _causal_conv1d_training_key(
     return (
         "bf16-width4-silu",
         "packed" if cu_seqlens is not None else "dense",
-        _tensor_plan_signature(x_btd),
+        _btd_plan_signature(x_btd),
         _tensor_plan_signature(weight),
         _tensor_plan_signature(bias),
         _per_sequence_plan_signature(cu_seqlens),
@@ -509,7 +548,9 @@ def _can_route_causal_conv1d_bulk(
         return False
 
     x_btd = x.transpose(1, 2)
-    if not x_btd.is_contiguous() or x_btd.data_ptr() != x.data_ptr():
+    if _btd_row_stride_if_supported(x_btd) is None or x_btd.data_ptr() != x.data_ptr():
+        return False
+    if any(tensor.is_neg() for tensor in tensors):
         return False
     if not weight.is_contiguous() or (bias is not None and not bias.is_contiguous()):
         return False
@@ -733,7 +774,9 @@ def _run_causal_conv1d_sequence_backend(
     else:
         output_btd = result
         public_final_state = None
-    output = _match_causal_conv1d_output_layout(output_btd.transpose(1, 2), x)
+    output = output_btd.transpose(1, 2)
+    if x.transpose(1, 2).is_contiguous():
+        output = _match_causal_conv1d_output_layout(output, x)
     return output, public_final_state
 
 

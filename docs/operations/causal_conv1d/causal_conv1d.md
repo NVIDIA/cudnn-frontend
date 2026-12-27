@@ -14,10 +14,12 @@ interface:
 - packed state: optional `initial_states[N, D, W - 1]` and returned
   `final_states[N, D, W - 1]`, where `N = len(cu_seqlens) - 1`
 
-Model implementations that already own contiguous `[B, T, D]` storage pass
-its `transpose(1, 2)` view. The public shape stays `[B, D, T]`, while the
-current native implementation receives the original contiguous storage
-without a copy.
+Model implementations that already own contiguous or padded channel-last
+`[B, T, D]` storage (for example a channel slice `zVKQba[:, :, offset : offset + D]`
+whose channel stride is 1, whose token stride `stride(-2) >= D` is 16-byte aligned,
+and whose batch stride equals `T * stride(-2)` when `B > 1`) pass its
+`transpose(1, 2)` view. The public shape stays `[B, D, T]`, while the current
+native implementation reads the original strided storage without a copy.
 
 ```python
 from cudnn.ops import causal_conv1d
@@ -137,7 +139,9 @@ scratch, has no device allocation or host synchronization, and supports capture
 and the selected Torch stream. Forward clears its work counters on that stream.
 Every buffer is validated before launch; output/scratch storage must not overlap
 any input or each other. Concurrent calls require separate scratch. The semantic
-wrapper allocates outputs and scratch on the current stream.
+wrapper (`backend="cake"`) caches plans and dense prefix tensors per shape/dtype/device
+so warmed-up calls are also safe to capture in CUDA Graphs; it allocates outputs
+and scratch on the current stream.
 
 The deterministic package is copied unchanged from
 [miles-ext-kernels at f55fb996](https://github.com/radixark/miles-ext-kernels/tree/f55fb99674be5edb0e1f6a0e4d6a911335da86ce/miles_ext_kernels/cake/_vendor/cake_causal_conv1d_det_train),

@@ -506,3 +506,38 @@ for name in (
         capture_output=True,
         text=True,
     )
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_support_accepts_padded_channel_last_row_strides(monkeypatch):
+    _, api_class, _ = _load_private_backend()
+    import cudnn.causal_conv1d_bulk_sm100.api as api_module
+
+    monkeypatch.setattr(api_module, "cutedsl_state", lambda: (True, None))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 3))
+
+    parent = torch.zeros(2, 16, 64, dtype=torch.bfloat16)
+    x_padded = parent[:, :, 16:48]
+    weight = torch.zeros(32, 4, dtype=torch.bfloat16)
+    output = torch.empty(2, 16, 32, dtype=torch.bfloat16)
+    api = api_class(x_padded, weight, output)
+    monkeypatch.setattr(api, "_require_cuda", lambda desc, name: None)
+    assert api.check_support()
+    assert api.x_row_stride == 64
+    assert api.output_row_stride == 32
+
+    bad_stride_parent = torch.zeros(1, 16, 34, dtype=torch.bfloat16)
+    x_unaligned_stride = bad_stride_parent[:, :, :32]
+    api_bad = api_class(x_unaligned_stride, weight, torch.empty(1, 16, 32, dtype=torch.bfloat16))
+    monkeypatch.setattr(api_bad, "_require_cuda", lambda desc, name: None)
+    with pytest.raises(ValueError, match="16-byte-aligned"):
+        api_bad.check_support()
+
+    bad_batch = torch.zeros(2, 17, 64, dtype=torch.bfloat16)[:, :16, 16:48]
+    api_bad_batch = api_class(bad_batch, weight, output)
+    monkeypatch.setattr(api_bad_batch, "_require_cuda", lambda desc, name: None)
+    with pytest.raises(ValueError, match="channel-last"):
+        api_bad_batch.check_support()
+

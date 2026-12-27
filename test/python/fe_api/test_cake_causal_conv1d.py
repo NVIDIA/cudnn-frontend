@@ -186,3 +186,53 @@ def test_public_rejections(torch_cuda):
         causal_conv1d(x, w, backend="cake")
     with pytest.raises(ValueError, match="channel-last"):
         causal_conv1d(x.contiguous(), w, activation="silu", backend="cake")
+
+
+def test_cake_autograd_caches_plan_and_captures_cuda_graph(torch_cuda):
+    torch = torch_cuda
+    from cudnn.causal_conv1d_cake import autograd as cake_autograd
+    from cudnn.ops.causal_conv1d import causal_conv1d
+
+    torch.manual_seed(17)
+    x = (torch.randn((2, 32, 256), dtype=torch.bfloat16, device="cuda") * 0.25).requires_grad_()
+    w = (torch.randn((256, 4), dtype=torch.float32, device="cuda") * 0.25).requires_grad_()
+    dy = torch.randn_like(x) * 0.25
+
+    plan_first = cake_autograd._get_cached_plan(64, 256, 2, x.device, w.dtype, None)
+    plan_second = cake_autograd._get_cached_plan(64, 256, 2, x.device, w.dtype, None)
+    assert plan_first is plan_second
+    cu_first = cake_autograd._get_dense_cu_seqlens(2, 32, x.device)
+    cu_second = cake_autograd._get_dense_cu_seqlens(2, 32, x.device)
+    assert cu_first is cu_second
+
+    capture_stream = torch.cuda.Stream()
+    capture_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(capture_stream):
+        y_warm = causal_conv1d(x.transpose(1, 2), w, None, "silu", backend="cake")
+        torch.autograd.grad(y_warm, (x, w), dy.transpose(1, 2))
+    torch.cuda.current_stream().wait_stream(capture_stream)
+
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph, stream=capture_stream):
+            previous_sync_mode = torch.cuda.get_sync_debug_mode()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                y_cap = causal_conv1d(x.transpose(1, 2), w, None, "silu", backend="cake")
+                dx_cap, dw_cap = torch.autograd.grad(y_cap, (x, w), dy.transpose(1, 2))
+            finally:
+                torch.cuda.set_sync_debug_mode(previous_sync_mode)
+
+        with torch.no_grad():
+            x.normal_().mul_(0.25)
+            dy.normal_().mul_(0.25)
+        graph.replay()
+
+        y_ref = causal_conv1d(x.transpose(1, 2), w, None, "silu", backend="cake")
+        dx_ref, dw_ref = torch.autograd.grad(y_ref, (x, w), dy.transpose(1, 2))
+        torch.testing.assert_close(y_cap, y_ref, atol=0, rtol=0)
+        torch.testing.assert_close(dx_cap, dx_ref, atol=0, rtol=0)
+        torch.testing.assert_close(dw_cap, dw_ref, atol=0, rtol=0)
+    finally:
+        graph.reset()
+

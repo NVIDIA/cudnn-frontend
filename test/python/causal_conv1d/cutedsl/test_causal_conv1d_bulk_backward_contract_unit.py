@@ -680,3 +680,84 @@ def test_deterministic_warn_only_mode_warns_and_keeps_atomic_dbias(monkeypatch):
     finally:
         torch.use_deterministic_algorithms(previous, warn_only=previous_warn_only)
     assert api.dweight_mode == backward._DWEIGHT_PARTIAL
+
+
+@pytest.mark.cpu_only_test
+def test_auto_schedule_selects_v2_nc_on_sm107_and_v2_cpasync_on_sm103(monkeypatch):
+    backward, *_ = _load_backward()
+
+    sm107_api, *_ = _support_checked_api(
+        monkeypatch,
+        tokens=8192,
+        channels=512,
+        schedule="auto",
+        capability=(10, 7),
+        sm_count=212,
+    )
+    assert sm107_api.schedule == "v2-nc"
+    assert sm107_api.dweight_mode == backward._DWEIGHT_PARTIAL
+
+    sm107_det, *_ = _support_checked_api(
+        monkeypatch,
+        tokens=8192,
+        channels=512,
+        schedule="auto",
+        capability=(10, 7),
+        sm_count=212,
+        deterministic=True,
+    )
+    assert sm107_det.schedule == "v2-nc"
+
+    sm103_api, *_ = _support_checked_api(
+        monkeypatch,
+        tokens=8192,
+        channels=512,
+        schedule="auto",
+        capability=(10, 3),
+        sm_count=152,
+    )
+    assert sm103_api.schedule == "v2-cpasync"
+
+    with pytest.raises(ValueError, match="v2-nc requires T>=64"):
+        _support_checked_api(monkeypatch, tokens=32, channels=512, schedule="v2-nc", capability=(10, 7), sm_count=212)
+    with pytest.raises(ValueError, match="v2-nc requires D divisible by 256"):
+        _support_checked_api(monkeypatch, tokens=128, channels=128, schedule="v2-nc", capability=(10, 7), sm_count=212)
+    with pytest.raises(ValueError, match="v2-nc currently supports dense input only"):
+        _support_checked_api(monkeypatch, tokens=128, channels=256, num_sequences=2, schedule="v2-nc", capability=(10, 7), sm_count=212)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("schedule", ["t64", "v4-stream", "v2-cpasync", "v2-nc"])
+def test_backward_support_accepts_padded_channel_last_row_strides(monkeypatch, schedule):
+    backward, *_ = _load_backward()
+    api_class = backward.CausalConv1dBulkBwdPrototype
+
+    parent_x = torch.zeros(1, 128, 640, dtype=torch.bfloat16)
+    x = parent_x[:, :, 64:576]
+    parent_dy = torch.zeros(1, 128, 640, dtype=torch.bfloat16)
+    dy = parent_dy[:, :, 16:528]
+    weight = torch.zeros(512, 4, dtype=torch.bfloat16)
+
+    api = api_class(x, weight, dy, schedule=schedule)
+    monkeypatch.setattr(backward, "cutedsl_state", lambda: (True, None))
+    monkeypatch.setattr(backward, "cutedsl_target_requirement_error", lambda capability: None)
+    monkeypatch.setattr(api, "_require_cuda", lambda desc, name: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 7))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device=None: type("Props", (), {"multi_processor_count": 212})(),
+    )
+
+    assert api.check_support()
+    assert api.x_row_stride == 640
+    assert api.dy_row_stride == 640
+    assert api.dx_row_stride == 512
+
+    bad_x = torch.zeros(1, 128, 514, dtype=torch.bfloat16)[:, :, :512]
+    bad_api = api_class(bad_x, weight, dy, schedule=schedule)
+    monkeypatch.setattr(bad_api, "_require_cuda", lambda desc, name: None)
+    with pytest.raises(ValueError, match="16-byte-aligned"):
+        bad_api.check_support()
+
