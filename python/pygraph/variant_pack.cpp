@@ -596,6 +596,15 @@ class OperandBuffer {
         return make_metadata_view(shape, strides, source_geometry());
     }
 
+    // The same slots read as another type of the same width: an fp4 output is written through an int8 carrier.
+    OperandBuffer *
+    storage_view(int dtype_code, int dtype_bits) const {
+        if (dtype_bits != 8 * element_size()) throw py::value_error("storage view must keep the slot width");
+        Operand out = operand_;
+        out.dtype   = DLDataType{static_cast<uint8_t>(dtype_code), static_cast<uint8_t>(dtype_bits), 1};
+        return new OperandBuffer(std::move(out), tensor_.device.device_id);
+    }
+
     // Fold only affine leading batch axes. Unlike reshape, this preserves the
     // matrix strides and gaps between matrices; it never copies or owns storage.
     OperandBuffer *
@@ -1838,6 +1847,7 @@ capsule built in python.
                                       return self.reshape(std::move(shape));
                                   })
                              .def("flatten_batch", &OperandBuffer::flatten_batch)
+                             .def("storage_view", &OperandBuffer::storage_view)
                              .def("metadata_view", &OperandBuffer::metadata_view)
                              .def("permute",
                                   [](const OperandBuffer &self, py::args axes) {

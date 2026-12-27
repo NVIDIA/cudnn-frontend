@@ -124,13 +124,13 @@ def test_only_the_split_decode_rows_carry_the_form():
 @pytest.mark.parametrize(
     "overrides,knobs,reason",
     [
-        ({}, dict(split_kv=1), "needs 2 to 8 KV chunks"),
-        ({}, dict(split_kv=16), "needs 2 to 8 KV chunks"),
+        ({}, dict(split_kv=1), "needs 2 to 16 KV chunks"),
+        ({}, dict(split_kv=32), "needs 2 to 16 KV chunks"),
         ({}, dict(split_kv=2, tile_m=32), "16-column D256 and the paged D128"),
         (dict(cc=(10, 3)), dict(split_kv=8), "verified on compute capability 10.0 only"),
         (dict(has_stats_log2=True), dict(split_kv=4), "does not carry a sink, base-2 Stats"),
     ],
-    ids=["unsplit", "split16", "tile32", "cc103", "log2-stats"],
+    ids=["unsplit", "split32", "tile32", "cc103", "log2-stats"],
 )
 def test_row_declines_a_request_outside_the_form(overrides, knobs, reason):
     caps = SPECS[SWAP_AB].capabilities
@@ -151,7 +151,7 @@ def test_row_declines_a_request_outside_the_form(overrides, knobs, reason):
         (dict(use_pdl=True), "programmatic-dependent-launch"),
         (dict(d_shape=(192, 192)), "16-column D256"),
         (dict(d_shape=(128, 128), tile=32), "16-column D256"),
-        (dict(split_kv=9), "2 to 8"),
+        (dict(split_kv=17), "2 to 16"),
         (dict(q_rows=17), "one token unit per head group"),
         (dict(d_v=200), "multiples of 32"),
         (dict(d_v=136), "multiples of 32"),
@@ -161,7 +161,7 @@ def test_contract_predicate_rows(kwargs, reason):
     base = dict(device_cc=(10, 0), d_shape=(256, 256), tile=16, split_kv=8)
     assert swap_ab.cluster_reduce_decline(**base) is None
     assert swap_ab.cluster_reduce_decline(**{**base, "d_shape": (128, 128), "d_v": 128}) is None
-    assert all(swap_ab.cluster_reduce_decline(**{**base, "split_kv": s}) is None for s in range(2, 9))
+    assert all(swap_ab.cluster_reduce_decline(**{**base, "split_kv": s}) is None for s in range(2, 17))
     assert swap_ab.cluster_reduce_decline(**{**base, "q_rows": 16}) is None
     assert all(swap_ab.cluster_reduce_decline(**{**base, "d_v": d}) is None for d in (160, 192, 224, 256))
     assert reason in swap_ab.cluster_reduce_decline(**{**base, **kwargs})
@@ -531,9 +531,9 @@ def test_cluster_barrier_is_one_ordered_pair_behind_every_role():
 
 @pytest.mark.host_only(80)
 def test_form_holds_the_split_counts_of_the_lean_group():
-    """The contract's split range is the lean group of the separate pass (read from its source: the module needs the DSL)."""
+    """The contract's split range is the lean wide group of the separate pass (read from its source: the module needs the DSL)."""
     combine = ast.parse((Path(prep.__file__).parent / "kernels/sm100/split_combine.py").read_text())
-    lean = next(n.value.value for n in combine.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "G_LEAN_SMALL")
+    lean = next(n.value.value for n in combine.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "G_S")
     assert swap_ab.CLUSTER_REDUCE_SPLITS == (2, lean)
 
 
@@ -606,7 +606,7 @@ def test_adapter_passes_the_keywords_only_for_a_requested_plan(stats, requested)
         ("rubin", "does not lower onto either"),
         ("pdl", "programmatic-dependent-launch"),
         ("sink", "does not carry a sink"),
-        ("split16", "2 to 8 KV chunks"),
+        ("split32", "2 to 16 KV chunks"),
     ],
 )
 def test_standalone_adapter_declines_like_the_row_and_adds_the_installation_checks(monkeypatch, change, reason):
@@ -632,7 +632,7 @@ def test_standalone_adapter_declines_like_the_row_and_adds_the_installation_chec
         h_kv=4,
         head_dim_v=256,
         pack_gqa=True,
-        split_kv=16 if change == "split16" else 8,
+        split_kv=32 if change == "split32" else 8,
         thd=False,
         has_sink=change == "sink",
         stats_log2=False,
@@ -654,7 +654,9 @@ def _paged_fused_fixture(stats):
     host = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == "_host")
     values = dict(zip(spec.order, spec.template))
     spec.order = [arg.arg for arg in host.args.args if "Constexpr" not in ast.unparse(arg.annotation)]
-    assert spec.order[-5:] == ["final_o_ptr", "final_lse_ptr", "final_o_strides", "final_lse_strides", "stream"]
+    # The low-bit side-scale slots sit between the final O / Stats and the stream; a half plan binds them as None.
+    tail = ["final_o_ptr", "final_lse_ptr", "final_o_strides", "final_lse_strides", "sf_k_ptr", "sf_v_ptr", "sf_k_strides", "sf_v_strides", "stream"]
+    assert spec.order[-len(tail) :] == tail
     spec.index = {name: i for i, name in enumerate(spec.order)}
     spec.template = [values.get(name) for name in spec.order]
     spec.fused_split = True

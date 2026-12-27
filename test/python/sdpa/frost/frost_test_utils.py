@@ -300,11 +300,12 @@ def mxfp8_engine_name(arch, d_qk, d_v) -> str:
     return sm120_owner(f"sdpa_fwd_prefill_{arch}_mxfp8", d_qk, d_v) if arch == "sm120" else f"sdpa_fwd_prefill_{arch}_mxfp8"
 
 
-def sm80_owner(d_qk, d_v, paged=False):
-    """The SM80 forward engine that serves these head dims over dense or paged KV (legality only, no ranking)."""
+def sm80_owner(d_qk, d_v, facts=None):
+    """The SM80 forward engine that serves these head dims, for this graph's KV layout when facts are given (legality only, no ranking)."""
     from cudnn.sdpa.fwd.kernels.sm80 import half_flavor_contract as half
 
-    return half.implementation_for(d_qk, d_v, bool(paged)) or half.LEGACY_ROW
+    rows = None if facts is None else half.paged_q_rows(facts.b, facts.h_q, facts.s_q, facts.has_paged_kv)
+    return half.implementation_for(d_qk, d_v, rows) or half.LEGACY_ROW
 
 
 def sm120_owner(row, d_qk, d_v, tile_m=None):
@@ -360,7 +361,7 @@ def fp8_engine_names(arch="sm100") -> tuple[str, ...]:
     if arch == "sm120":
         return ("sdpa_fwd_prefill_sm120_fp8", "sdpa_fwd_sm120_d512_fp8_paired", "sdpa_fwd_sm120_fp8_general")
     if arch == "sm90":
-        return ("sdpa_fwd_sm90_d128_fp8",)
+        return ("sdpa_fwd_sm90_decode_fp8", "sdpa_fwd_sm90_d128_fp8")
     if arch == "sm107":
         return (
             "sdpa_fwd_prefill_sm107_fp8",

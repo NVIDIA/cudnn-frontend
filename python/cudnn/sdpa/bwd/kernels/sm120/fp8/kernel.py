@@ -92,7 +92,8 @@ def kernel(
         gradv[i] = cutlass.Float32(0.0)
     dqscale, dkscale, dvscale, ds_descale, s_scale, do_descale, dp_descale, g_scale, v_scale, dp_scale = tuple(_scalar(t) for t in scales)
     score_scale = scale * dqscale * dkscale
-    delta_scale = scale * ds_descale * dp_scale
+    # Delta and P are unscaled; the P scale is applied only for the dV product.
+    delta_scale = scale * dp_scale
     dp_factor = delta_scale * dvscale * do_descale
     maximum = cutlass.Float32(0.0)
     lo = cutlass.Int32(0)
@@ -134,11 +135,10 @@ def kernel(
                         prob, dsval = cutlass.Float32(0.0), cutlass.Float32(0.0)
                         if live:
                             idx = nf * 4 + half * 2 + j
-                            prob = (
-                                cute.math.exp2((scores[idx] * score_scale - lse[batch, hq, qi]) * cutlass.Float32(1.4426950408889634), fastmath=True) * s_scale
-                            )
+                            prob = cute.math.exp2((scores[idx] * score_scale - lse[batch, hq, qi]) * cutlass.Float32(1.4426950408889634), fastmath=True)
                             dsval = (deriv[idx] * dp_factor - delta[batch, hq, qi] * delta_scale) * prob
-                        ps.append(prob)
+                        if cutlass.const_expr(not dq):
+                            ps.append(prob * s_scale)
                         dss.append(dsval)
                         maximum = fmax_f32(maximum, cute.math.abs(dsval))
                     Pointer(ds.subview(r * N + col).data_ptr(), dtype=cutlass.Uint16).store(fp32_to_fp8x2(*dss))

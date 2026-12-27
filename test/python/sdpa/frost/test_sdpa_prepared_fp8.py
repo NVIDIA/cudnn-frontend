@@ -53,6 +53,7 @@ def _case(
     output_batch_stride=0,
     page_size=0,
     runtime_scale=False,
+    attn_scale=None,
 ):
     dv = d if dv is None else dv
     torch.manual_seed(827)
@@ -122,7 +123,7 @@ def _case(
         t = g.tensor_like(sink)
         buffers["sinks"], tensors["sinks"], vp[t] = sink, t, sink
         kwargs["sink_token"] = t
-    attn_scale = 1 / math.sqrt(d)
+    attn_scale = 1 / math.sqrt(d) if attn_scale is None else attn_scale
     if runtime_scale:
         # TransformerEngine's form: a pass-by-value FP32 scalar, read on the host at execute.
         value = torch.full((1, 1, 1, 1), attn_scale, dtype=torch.float32)

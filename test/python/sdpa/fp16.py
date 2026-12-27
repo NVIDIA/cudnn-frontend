@@ -1511,7 +1511,7 @@ KNOWN_ISSUES = [
     # these SM100-line rows still read them into P.V.
     KnownIssue(
         "#3194",
-        r"^sdpa_fwd_sm10[07]_(d128_multi_q|d256_swap_ab)",
+        r"^sdpa_fwd_sm10[07]_(d128_multi_q|d256_swap_ab|shared_swap_ab)",
         r"mismatches",
         lambda cfg, cc: (cc in _SM10X or cc == (10, 7)) and _paged_window_nan(cfg, cc) and cfg.paged_nan_tail_rows and not cfg.batch_invariant,
     ),
