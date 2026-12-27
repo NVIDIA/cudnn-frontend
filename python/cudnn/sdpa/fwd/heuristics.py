@@ -1060,19 +1060,26 @@ def _decode_tile_cost(
     wave_term: bool = True,
     blackwell: bool = False,
     stream_bytes: float = 1.0,
+    ctas_per_sm: int = 0,
 ) -> float:
     """One split's cost on either line.  ``blackwell`` prices the Blackwell line: every CTA streams at a
     lone CTA's rate or at the rate the launch's streams set against the saturation point, one tile of
     fixed cost per CTA, the combine at ``per_split`` per partial (its decode or serial form's price) --
     the B200 / B300 fit, which ignores ``grid`` / ``q_tile`` / ``token_units``; ``stream_bytes`` scales each stream's
-    bytes per KV tile against that fit's d256 tile on either line.  Otherwise the cc 10.7
+    bytes per KV tile against that fit's d256 tile on either line.  ``ctas_per_sm`` (Blackwell line) adds the wave
+    term for a tile that many CTAs of which stay resident on an SM: the launch pays each full wave of
+    ``ctas_per_sm x sm_count`` CTAs and its tail wave, each at the rate its own streams set.  Otherwise the cc 10.7
     line: the wave term (below) with the per-width CTA cost, or -- ``wave_term=False`` -- the
     saturation-only pricing (:func:`_decode_tile_saturation_cost`), both pricing the combine by the form
     its ``grid`` takes (:func:`_decode_tile_combine_cost`, ``per_split`` the lean forms' per-partial)."""
     if blackwell:
-        streams = units * split * stream_bytes
-        per_tile = max(tile_cost, streams / (_DECODE_TILE_SATURATION_FRACTION * sm_count))
-        cost = (_ceil_div(kv_tiles, split) + _DECODE_TILE_UNIT_CTA_COST) * per_tile
+        rate = lambda ctas: max(tile_cost, ctas * stream_bytes / (_DECODE_TILE_SATURATION_FRACTION * sm_count))  # noqa: E731
+        per_cta = _ceil_div(kv_tiles, split) + _DECODE_TILE_UNIT_CTA_COST
+        if ctas_per_sm > 0:
+            full_waves, tail = divmod(units * split, ctas_per_sm * sm_count)
+            cost = per_cta * (full_waves * rate(ctas_per_sm * sm_count) + (rate(tail) if tail else 0.0))
+        else:
+            cost = per_cta * rate(units * split)
         if split > 1:
             cost += _DECODE_TILE_COMBINE_COST + launch_cost + split * per_split
         return cost
@@ -4037,11 +4044,8 @@ def _split_points(
         _sm100_f16(caps, facts)
         and _selected_d_shape(caps, facts) == (128, 128)
         and sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) in (8, 16)
-        and (
-            sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) == 8
-            or (facts.b * (facts.h_q // swap_pack_g) <= _D128_SWAP_AB_FUSED_PRICED_UNITS and any(sm == sm_count for sm, _ in FUSED_D128_SWAP_AB_UNIT_BOUND))
-        )
-        # the measured domain: eight live columns, or sixteen up to the priced units on a part with fitted reduce rows; every unit
+        and (sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) == 8 or any(sm == sm_count for sm, _ in FUSED_D128_SWAP_AB_UNIT_BOUND))
+        # the measured domain: eight live columns, or sixteen on a part with fitted reduce rows; every unit
         # owning its KV head's stream (packed, or MHA): an unpacked GQA unit shares the stream with its group's other heads, and
         # that sharing is not modeled
         and _d128_full_cache_decode(facts)
@@ -5560,13 +5564,14 @@ FUSED_FP8_SWAP_AB_UNIT_BOUND: Dict[Tuple[Tuple[int, int], int, int, int], int] =
 # grid units (batch x KV head) up to which the form leads the two launches. Same reading as FUSED_FP8_SWAP_AB_UNIT_BOUND.
 FUSED_D128_SWAP_AB_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (148, 2): 256,
-    (148, 4): 128,
+    (148, 4): 64,
     (148, 8): 64,
     (148, 16): 12,
 }
 # Rows past what a set outside the single-token full-cache decode (:func:`_d128_full_cache_decode`) was measured at: such a
 # set (MTP, a window) keeps this bound.
 FUSED_D128_SWAP_AB_UNMEASURED_UNIT_BOUND: Dict[Tuple[int, int], int] = {
+    (148, 4): 128,
     (148, 16): 8,
 }
 
@@ -5575,16 +5580,19 @@ FUSED_D128_SWAP_AB_UNMEASURED_UNIT_BOUND: Dict[Tuple[int, int], int] = {
 # _DECODE_TILE_COMBINE_PER_SPLIT per partial) and the second launch.
 _D128_SWAP_AB_FUSED_REDUCE_COST = 0.5
 _D128_SWAP_AB_FUSED_PER_SPLIT = 0.14
-# The most grid units (batch x KV heads) at which the reduce is priced and the sixteen-live-column tile takes this split model:
-# past it the reduce at 2 / 4 chunks and the model's shallower G16 splits lose to the two launches.
+# The most grid units (batch x KV heads) priced without the wave term; past it the launch spans waves of the tile's resident
+# CTAs (_D128_SWAP_AB_CTAS_PER_SM per SM: its ring and Q / P slots take under half of an SM's shared memory).
 _D128_SWAP_AB_FUSED_PRICED_UNITS = 64
+_D128_SWAP_AB_CTAS_PER_SM = 2
 
 
 def _d128_swap_ab_fused_split(facts, tile_m: int, geometry: dict, split: int, launch_cost: float) -> int:
     """The D128 swap-AB decode split once the in-launch reduce is priced: ``split`` (the two-launch model's pick,
     :func:`choose_decode_tile_split_kv` on the Blackwell line) or a split the form admits at this launch
     (:func:`_swap_ab_fused_admitted`), whichever :func:`_decode_tile_cost` prices lower. A form split pays the reduce in place of
-    the combine pass and the second launch; the per-tile streaming and saturation terms are the two-launch model's."""
+    the combine pass and the second launch; the per-tile streaming and saturation terms are the two-launch model's. Past
+    :data:`_D128_SWAP_AB_FUSED_PRICED_UNITS` units every candidate split is priced with the wave term instead: a launch just past
+    a wave of resident CTAs runs its tail at a lone CTA's rate, so a full launch can still gain from a split."""
     kw = dict(
         units=geometry["units"],
         kv_tiles=geometry["kv_tiles"],
@@ -5595,18 +5603,28 @@ def _d128_swap_ab_fused_split(facts, tile_m: int, geometry: dict, split: int, la
         blackwell=True,
         stream_bytes=geometry["stream_bytes"],
     )
-    best, best_cost = split, _decode_tile_cost(split, **kw)
+    reduce_cost = lambda s: (  # noqa: E731
+        _decode_tile_cost(s, **kw)
+        - _DECODE_TILE_COMBINE_COST
+        - launch_cost
+        + _D128_SWAP_AB_FUSED_REDUCE_COST
+        + s * (_D128_SWAP_AB_FUSED_PER_SPLIT - _DECODE_TILE_COMBINE_PER_SPLIT)
+    )
     if geometry["units"] > _D128_SWAP_AB_FUSED_PRICED_UNITS:
+        if not any(sm == geometry["sm_count"] for sm, _ in FUSED_D128_SWAP_AB_UNIT_BOUND):
+            return split
+        # Every split at its wave cost, in the form the plan runs it: the reduce where the form admits the split.
+        kw["ctas_per_sm"] = _D128_SWAP_AB_CTAS_PER_SM
+        best, best_cost = 1, _decode_tile_cost(1, **kw)
+        for s in split_kv_candidates(sm_count=geometry["sm_count"], kv_tiles=geometry["kv_tiles"])[1:]:
+            cost = reduce_cost(s) if _swap_ab_fused_admitted(facts, tile_m, s) else _decode_tile_cost(s, **kw)
+            if cost < best_cost:
+                best, best_cost = s, cost
         return best
+    best, best_cost = split, _decode_tile_cost(split, **kw)
     for s in sorted(s for (sm, s) in FUSED_D128_SWAP_AB_UNIT_BOUND if sm == geometry["sm_count"]):
         if s <= geometry["kv_tiles"] and _swap_ab_fused_admitted(facts, tile_m, s):
-            cost = (
-                _decode_tile_cost(s, **kw)
-                - _DECODE_TILE_COMBINE_COST
-                - launch_cost
-                + _D128_SWAP_AB_FUSED_REDUCE_COST
-                + s * (_D128_SWAP_AB_FUSED_PER_SPLIT - _DECODE_TILE_COMBINE_PER_SPLIT)
-            )
+            cost = reduce_cost(s)
             if cost < best_cost:
                 best, best_cost = s, cost
     return best
