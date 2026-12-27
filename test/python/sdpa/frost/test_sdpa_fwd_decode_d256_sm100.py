@@ -470,9 +470,9 @@ def _d192_mtp_execute(q, k, v, lens, *, page, split_kv):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("split_kv", [1, 4], ids=["unsplit", "split4"])
-@pytest.mark.parametrize(("s_q", "S"), [(4, 1100), (1, 8192)], ids=["mtp", "decode"])
+@pytest.mark.parametrize(("s_q", "S"), [(4, 1100), (1, 32768)], ids=["mtp", "decode"])
 def test_decode_graph_d192_v128_mtp_determinism(split_kv, s_q, S):
-    """The packed D192/V128 swap-AB plan (64/4 heads; S_q 4: 64 rows on the 32-row tile; S_q 1 over an 8k cache: the 16-row tile;
+    """The packed D192/V128 swap-AB plan (64/4 heads; S_q 4: 64 rows on the 32-row tile; S_q 1 over a 32k cache, so every batch subset stays above the KV-work bound: the 16-row tile;
     page 16) at a pinned split: bitwise
     replays with fresh outputs under concurrent work, each sequence's bytes unchanged alone, reordered, duplicated and beside
     changed neighbors, inputs preserved; the fp32 reference checks the values."""
