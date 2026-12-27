@@ -85,6 +85,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import inspect
 import json
@@ -123,6 +124,8 @@ _DSL_COMPILE_LOCK = threading.RLock()
 _dir_override: Optional[Path] = None
 _stats = {"hits": 0, "misses": 0, "bypassed": 0, "invalid": 0, "export_failed": 0, "pruned": 0, "memo_hits": 0, "seeded": 0, "seed_rejected": 0}
 _pruned_this_process = False
+_warned_foreign_environment = False
+_unusable_roots_reported: set = set()  # every lookup re-resolves the root; say each unusable one once
 # The in-process memo: (target device, live device, cache_key, symbol, options) -> the object compile_cached handed out
 # for it in THIS process, whatever the files did (a reloaded artifact or the in-process object); the two devices are
 # _memo_device()'s. Guarded by _LOCK like the counters.
@@ -197,7 +200,11 @@ def get_cache_dir() -> Path:
         suffix = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
         fallback = Path(tempfile.gettempdir()) / f"cudnn_frontend_compiled_plans{suffix}"
         fallback.mkdir(parents=True, exist_ok=True)
-        _LOG.warning("compiled-plan cache %s is unusable (%s); using %s. Set %s to choose another location.", root, exc, fallback, _ENV_DIR)
+        with _LOCK:
+            first = root not in _unusable_roots_reported
+            _unusable_roots_reported.add(root)
+        if first:
+            _LOG.warning("compiled-plan cache %s is unusable (%s); using %s. Set %s to choose another location.", root, exc, fallback, _ENV_DIR)
         return fallback
 
 
@@ -741,9 +748,37 @@ def memo_device() -> Tuple[Optional[int], Optional[int]]:
     return _memo_device()
 
 
+_DIVMOD_FLAG = "--divmod-semantics"
+
+
+_DIVMOD_DSL = (4, 9, 0)  # the first public CuTe DSL with the option
+
+
+@functools.lru_cache(maxsize=None)
+def _dsl_has_divmod_semantics() -> bool:
+    try:
+        from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
+    except ImportError:  # this module loaded on its own: compile as the DSL defaults
+        return False
+    # Internal builds number their own releases, so only a public wheel is known to take the option.
+    version = cutedsl_state()[1]
+    return bool(version) and version[0] == "nvidia-cutlass-dsl" and not cutedsl_too_old(version, _DIVMOD_DSL)
+
+
+def _with_declared_divmod(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """FROST kernels are written for C-truncating ``%`` / ``//`` on signed integers, the DSL's ``legacy`` semantics. A DSL
+    that offers the choice warns on every unspecified compile and will change the default; declaring it keeps the traced
+    code identical, so it is not part of any cache key."""
+    options = str(kwargs.get("options") or "")
+    if _DIVMOD_FLAG in options or not _dsl_has_divmod_semantics():
+        return kwargs
+    return {**kwargs, "options": f"{options} {_DIVMOD_FLAG}=legacy".strip()}
+
+
 def _locked_compile(cute, fn, args, kwargs):
     """``cute.compile`` under :func:`dsl_compile_lock`. Two keys may miss at once, but their traces must not overlap in
     one process (see ``_DSL_COMPILE_LOCK``); other processes are unaffected."""
+    kwargs = _with_declared_divmod(kwargs)
     with _DSL_COMPILE_LOCK:
         return cute.compile(fn, *args, **kwargs)
 
@@ -825,7 +860,54 @@ def _compile_persistent(fn: Callable, args: tuple, kwargs: Dict[str, Any], *, ca
             _count("hits")
             return loaded
         _refuse_compile(symbol)
+        _warn_foreign_environment_once(root, manifest)
         return _compile_and_export(fn, args, kwargs, root, entry, cache_key, symbol, manifest)
+
+
+_IDENTITY_FIELDS = ("tier", "compute_capability", "device_name", "sm_count", "l2_bytes", "host_arch")
+
+
+def _mismatch(theirs: Dict[str, Any], ours: Dict[str, str]) -> str:
+    return ", ".join(f"{k} {theirs.get(k)!r} here {ours.get(k)!r}" for k in sorted(set(theirs) | set(ours)) if theirs.get(k) != ours.get(k))
+
+
+def _warn_once(text: str, *args: Any) -> None:
+    """One warning per process: a cold start that misses everything otherwise misses silently, kernel after kernel."""
+    global _warned_foreign_environment
+    with _LOCK:
+        if _warned_foreign_environment:
+            return
+        _warned_foreign_environment = True
+    _LOG.warning(text, *args)
+
+
+def _warn_foreign_environment_once(root: Path, manifest: Dict[str, str]) -> None:
+    """Name the reason when entries for this very part exist under another software environment (an upgraded frontend,
+    CuTe DSL, tvm-ffi or driver): they can never load here, and every kernel compiles again."""
+    if _warned_foreign_environment:
+        return
+    try:
+        envs = [p for p in (root / _SCHEMA).iterdir() if _DIGEST_DIR.fullmatch(p.name)]
+    except OSError:
+        return
+    ours = _digest(_canonical(manifest))
+    foreign = []
+    for env in envs:
+        theirs = _read_json(env / _MANIFEST)
+        if env.name == ours or not isinstance(theirs, dict):
+            continue
+        if all(theirs.get(k) == manifest.get(k) for k in _IDENTITY_FIELDS):
+            try:
+                foreign.append((env.stat().st_mtime, theirs))
+            except OSError:  # pruned by another process since the listing
+                continue
+    if foreign:
+        _warn_once(
+            "compiled-plan cache %s holds kernels for this GPU built under another environment (%s); they cannot be reused, "
+            "so kernels compile on first use. Rebuild ahead-of-time bundles with the installed versions.",
+            root,
+            _mismatch(max(foreign, key=lambda f: f[0])[1], manifest),
+        )
 
 
 @contextmanager
@@ -981,6 +1063,12 @@ def seed_entry(description: Dict[str, Any], data: bytes, device: Optional[int] =
         or record.get("schema") != _SCHEMA
     ):
         _count("seed_rejected")
+        if isinstance(environment, dict) and environment != manifest and all(environment.get(k) == manifest.get(k) for k in _IDENTITY_FIELDS):
+            _warn_once(
+                "a compiled-kernel bundle entry was built under another environment (%s) and is ignored, so its kernels compile "
+                "on first use. Rebuild the bundle with the installed versions.",
+                _mismatch(environment, manifest),
+            )
         return False
     entry = get_cache_dir() / _SCHEMA / _digest(_canonical(manifest)) / name
     if (entry / _ENTRY).is_file() and (entry / _OBJECT).is_file():

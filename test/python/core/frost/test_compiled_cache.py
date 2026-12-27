@@ -8,6 +8,8 @@ hands one object per kernel per process."""
 
 import json
 import pathlib
+import subprocess
+import sys
 
 import pytest
 
@@ -776,3 +778,131 @@ def test_in_process_memo_separates_forced_architecture(monkeypatch):
     assert family is not native
     monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100a")
     assert cc.compile_cached(lambda: None, cache_key="arch-test") is native
+
+
+@pytest.mark.cpu_only_test
+def test_a_rejected_bundle_entry_is_reported_once_naming_the_difference(tmp_path, monkeypatch, caplog):
+    """A bundle built under another frontend misses every kernel; the process says so once, naming the field."""
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "cuda_driver": "13020"}
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
+    monkeypatch.setattr(cc, "_warned_foreign_environment", False)
+    description, data = cc.read_entry(_fake_entry(tmp_path / "producer", dict(manifest, cudnn_frontend="0.9")))
+    other_part = cc.read_entry(_fake_entry(tmp_path / "other_part", dict(manifest, compute_capability="9.0")))
+    cc.set_cache_dir(tmp_path / "consumer")
+    try:
+        with caplog.at_level("WARNING", logger=cc._LOG.name):
+            assert not cc.seed_entry(*other_part)  # a bundle for another part is no reason to warn
+            assert not cc.seed_entry(description, data)
+            assert not cc.seed_entry(description, data)
+    finally:
+        cc.set_cache_dir(None)
+    warnings = [r.getMessage() for r in caplog.records]
+    assert len(warnings) == 1 and "cudnn_frontend '0.9' here '1.0'" in warnings[0]
+
+
+@pytest.mark.cpu_only_test
+def test_a_miss_beside_another_environment_of_this_part_is_reported_once(tmp_path, monkeypatch, caplog):
+    """Entries of this part under an older stack cannot load: the first miss names why, later misses stay quiet, and
+    entries of another part are no reason to warn."""
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "compute_capability": "10.0", "device_name": "B200"}
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
+    monkeypatch.setattr(cc, "_warned_foreign_environment", False)
+    _fake_compile(monkeypatch, [])
+    _fake_entry(tmp_path, dict(manifest, compute_capability="9.0", device_name="H100"))
+    cc.set_cache_dir(tmp_path)
+    try:
+        with caplog.at_level("WARNING", logger=cc._LOG.name):
+            cc.compile_cached(lambda: None, cache_key="a", options="--enable-tvm-ffi")
+            assert not caplog.records
+            _fake_entry(tmp_path, dict(manifest, cudnn_frontend="0.9"))
+            cc.compile_cached(lambda: None, cache_key="b", options="--enable-tvm-ffi")
+            cc.compile_cached(lambda: None, cache_key="c", options="--enable-tvm-ffi")
+    finally:
+        cc.set_cache_dir(None)
+    warnings = [r.getMessage() for r in caplog.records]
+    assert len(warnings) == 1 and "cudnn_frontend '0.9' here '1.0'" in warnings[0]
+
+
+@pytest.mark.cpu_only_test
+def test_an_environment_pruned_during_the_scan_does_not_fail_the_compile(tmp_path, monkeypatch):
+    """Another process may prune a foreign environment directory between the listing and its stat: the compile still runs."""
+    import shutil
+
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "compute_capability": "10.0", "device_name": "B200"}
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
+    monkeypatch.setattr(cc, "_warned_foreign_environment", False)
+    calls = []
+    _fake_compile(monkeypatch, calls)
+    _fake_entry(tmp_path, dict(manifest, cudnn_frontend="0.9"))
+    read_json = cc._read_json
+
+    def read_then_prune(path):
+        value = read_json(path)
+        if path.name == cc._MANIFEST and value != manifest:
+            shutil.rmtree(path.parent)
+        return value
+
+    monkeypatch.setattr(cc, "_read_json", read_then_prune)
+    cc.set_cache_dir(tmp_path)
+    try:
+        cc.compile_cached(lambda: None, cache_key="a", options="--enable-tvm-ffi")
+    finally:
+        cc.set_cache_dir(None)
+    assert len(calls) == 1
+
+
+@pytest.mark.cpu_only_test
+def test_compiles_declare_the_divmod_semantics_the_kernels_are_written_for(monkeypatch):
+    """Where the DSL offers the choice, every compile states C-truncating ``%`` / ``//`` (the DSL's legacy behaviour) unless
+    the caller chose; a DSL without the option gets the caller's options unchanged."""
+    calls = []
+    _fake_compile(monkeypatch, calls)
+    monkeypatch.setenv(cc._ENV_DISABLE, "1")
+    monkeypatch.setattr(cc, "_dsl_has_divmod_semantics", lambda: True)
+    cc.compile_cached(lambda: None, cache_key="a", options="--enable-tvm-ffi")
+    cc.compile_cached(lambda: None, cache_key=None)
+    cc.compile_cached(lambda: None, cache_key="b", options="--enable-tvm-ffi --divmod-semantics=python")
+    monkeypatch.setattr(cc, "_dsl_has_divmod_semantics", lambda: False)
+    cc.compile_cached(lambda: None, cache_key="c", options="--enable-tvm-ffi")
+    assert [k.get("options") for _, _, k in calls] == [
+        "--enable-tvm-ffi --divmod-semantics=legacy",
+        "--divmod-semantics=legacy",
+        "--enable-tvm-ffi --divmod-semantics=python",
+        "--enable-tvm-ffi",
+    ]
+
+
+def test_a_frost_compile_prints_no_divmod_migration_notice(capfd):
+    """Signed ``%`` in a kernel compiled through the cache prints nothing (the DSL writes the notice to stderr directly)."""
+    import cutlass
+    import cutlass.cute as cute
+
+    if not cc._dsl_has_divmod_semantics():
+        pytest.skip("not a public CuTe DSL wheel with the divmod-semantics option")
+
+    @cute.jit
+    def signed_mod(a: cutlass.Int32, b: cutlass.Int32):
+        cute.printf("%d", a % b)
+
+    cc.compile_cached(signed_mod, cutlass.Int32(7), cutlass.Int32(3), cache_key=None)
+    assert "DivmodMigration" not in capfd.readouterr().err
+
+
+@pytest.mark.cpu_only_test
+def test_graph_cache_releases_its_graphs_when_the_interpreter_exits(tmp_path):
+    """Cached graphs hold binding objects; one still alive at teardown is reported by the bindings as a leak on every
+    normal exit, so the cache lets go of them first -- even when the caching function itself outlives teardown."""
+    script = tmp_path / "child.py"
+    script.write_text(
+        "import atexit, builtins, weakref\n"
+        "refs = []\n"
+        "atexit.register(lambda: print('released' if refs[0]() is None else 'held'))\n"  # registered first: runs last
+        "import cudnn\n"
+        "class Built: pass\n"
+        "@cudnn.graph_cache(key_fn=lambda: 0)\n"
+        "def build(): return Built()\n"
+        "refs.append(weakref.ref(build()))\n"
+        "builtins._kept_until_teardown = build\n"
+    )
+    out = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=True).stdout
+    assert out.strip().splitlines()[-1] == "released"
