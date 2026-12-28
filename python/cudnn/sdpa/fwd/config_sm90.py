@@ -25,6 +25,7 @@ from typing import NamedTuple, Optional
 
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_FP16, DTYPE_KV_NVFP4, SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
 from cudnn.sdpa.fwd.config_common import pack_gqa_group_size
+from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import contract as _three_wg_contract
 
 SCALE_POSITIVE = 1
 SCALE_ZERO = 0
@@ -901,7 +902,7 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         or params.causal_claim
         or params.sched_policy != SCHED_NATURAL
         or params.page_size
-        or (params.split_kv != 1 and flavor != D512_FLAVOR)
+        or (params.split_kv != 1 and not (flavor == D512_FLAVOR and _three_wg_contract.BOUNDED_SPLIT))
         or params.has_bias
         or params.batch_invariant
         or (params.pack_gqa and flavor != D512_FLAVOR)

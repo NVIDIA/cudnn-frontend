@@ -1125,6 +1125,11 @@ def _tmaldg_warp_group(
                         h * SLOT_K,
                     )
                 kv_state = advance(kv_state, STAGES)
+        # Exit drain: the MMA warp frees each slot with an async tcgen05.commit on kv_empty and nothing above waits for the
+        # last STAGES of them; wait here so none lands on this CTA's shared memory after it has exited.
+        for _s in cutlass.range_constexpr(STAGES):
+            bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
+            kv_state = advance(kv_state, STAGES)
 
 
 @cute.jit
@@ -1269,6 +1274,15 @@ def _bi_tma_segment(
 
 
 @cute.jit
+def _bi_drain(bars, ld):
+    """Exit drain of the BI walker's K / V ring at running load count ``ld``: wait for the MMA warp's last STAGES async
+    kv_empty commits (a position no load reached passes at once) so none lands after the CTA has exited."""
+    for s in cutlass.range_constexpr(STAGES):
+        pos = ld + cutlass.Int32(s)
+        bars.mb_kv_empty[pos % cutlass.Int32(STAGES)].wait(((pos // cutlass.Int32(STAGES)) & cutlass.Int32(1)) ^ cutlass.Int32(1))
+
+
+@cute.jit
 def _bi_tmaldg_warp_group(
     tma_q_desc,
     tma_k_desc,
@@ -1367,6 +1381,11 @@ def _bi_tmaldg_warp_group(
             )
         if cutlass.const_expr(LOW_BIT_KV):
             _bi_fp8_stop(fp8, cutlass.Int32(2) * t0)
+        else:
+            _bi_drain(bars, cutlass.Int32(2) * t0)
+            # The last segment's q_empty commit is likewise waited by nobody else.
+            if seg > cutlass.Int32(0):
+                q_empty.wait((seg - cutlass.Int32(1)) & cutlass.Int32(1))
     else:
         if cutlass.const_expr(LOW_BIT_KV):
             # A skipped unit's converters skip too: no fill, no stop.
@@ -1397,7 +1416,7 @@ def _bi_tmaldg_warp_group(
                 _bi_fp8_stop(fp8, cutlass.Int32(2) * t_all)
         else:
             if not skip:
-                _bi_tma_segment(
+                t_all = _bi_tma_segment(
                     tma_q,
                     tma_k,
                     tma_v,
@@ -1419,6 +1438,7 @@ def _bi_tmaldg_warp_group(
                     block_table_tensor,
                     block_table_v_tensor,
                 )
+                _bi_drain(bars, cutlass.Int32(2) * t_all)
 
 
 @cute.jit

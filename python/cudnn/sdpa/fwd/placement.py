@@ -735,6 +735,10 @@ transfer to 3.5-9.9x. 120 d128 prefix cells (S_q 1-2048, b 1-64): groups 3-7 2.1
 backend's time, so those trail. A 270-cell holdout at fresh head pairs (36/12, 20/4, 30/5, 28/4, 60/10, 16/4 control; S_q 1-1000,
 b 2-32), scored once: the 139 changed cells came to 0.213 of develop's time (geomean), worst 1.045.
 
+Long prefixes (``_sm100_paged_d128_long_prefix``): on cc 10.0, bf16 THD Q, GQA 4 / 8, head-major pages 16 / 64 and
+S_kv <= 32768, the prefix lead extends from S_q 2048 to S_q 4096. The range stops at the measured scope; outside it these
+graphs keep the backend.
+
 SM100 paged bf16 d128 full squares (2026-10-25, ``_sm100_paged_full_square``): Q = KV per graph (full paged prefill),
 b 1-4, page 16, head-major in-page K, causal, no window / sink: GQA 4 / 8 / 16 lead for 1024 <= S <= 8192. A
 legal-pool sweep over mixed-length full prefills found FROST's first plan ahead of engine 10 on these shapes, and a
@@ -1340,6 +1344,9 @@ SM100_PAGED_D128_PREFIX_MAX_B = 64  # SM100 paged bf16 d128 GQA prefix lead: mea
 SM100_PAGED_D128_PREFIX_Q = (1, 2048)  # declared S_q 1-15: study sm100_paged_short_declared_q_20261211, THD Q only
 SM100_PAGED_D128_PREFIX_SHORT_MIN_KV = 2048  # S_q 1-15: the paged split envelopes' S_kv floor
 SM100_PAGED_D128_PREFIX_MAX_KV = 131072
+SM100_PAGED_D128_LONG_PREFIX_Q = 4096  # measured scope of the long-prefix lead (module docstring)
+SM100_PAGED_D128_LONG_PREFIX_MAX_KV = 32768
+SM100_PAGED_D128_LONG_PREFIX_PAGES = (16, 64)
 SM100_PAGED_D128_PREFIX_PAGES = (16, 32, 64, 128)
 SM100_PAGED_D128_PREFILL_CCS = ((10, 0), (10, 3))  # the paged bf16 d128 GQA prefill / full-square leads: measured on both parts
 # Paged full squares widened by study sm100_paged_full_prefill_20261112 (module docstring): d128 GQA 4 / 8 and d256 MHA.
@@ -1711,7 +1718,7 @@ def place(spec, facts, knobs=None) -> str:
         if measured is not None:
             return LEAD if measured else TRAIL
         if spec.name == "sdpa_fwd_prefill_sm107":
-            return _place_sm107_f16(spec.capabilities, facts)
+            return _place_sm107_f16(spec.capabilities, facts, knobs=knobs)
         if spec.name == "sdpa_fwd_prefill_sm107_mxfp8":
             return _place_sm107_mxfp8(spec.capabilities, facts)
         if spec.name == "sdpa_fwd_prefill_sm100":
@@ -1723,7 +1730,7 @@ def place(spec, facts, knobs=None) -> str:
                 # Historical study queries can still use the old row name. Its
                 # class and hand-rule fallback must use the same policy domain.
                 spec = sm100_legacy_policy_spec()
-            return _place_sm100_f16(spec.capabilities, facts)
+            return _place_sm100_f16(spec.capabilities, facts, knobs=knobs)
         if spec.name == "sdpa_fwd_prefill_sm120":
             return _place_sm120_f16(spec.capabilities, facts)
         if spec.name == "sdpa_fwd_prefill_sm90":
@@ -1876,7 +1883,7 @@ def _sm107_verdict(caps: Capabilities, facts, key) -> str:
     return _place_sm107_f16(caps, facts, key)
 
 
-def _place_sm107_f16(caps: Capabilities, facts, key=None) -> str:
+def _place_sm107_f16(caps: Capabilities, facts, key=None, knobs=None) -> str:
     from cudnn.sdpa import placement_table
     from .heuristics import _prefer_paged_d256_lpt, nonpaged_thd_split_choice, paged_d256_prefix_launch, paged_thd_split_choice
 
@@ -1931,9 +1938,13 @@ def _place_sm107_f16(caps: Capabilities, facts, key=None) -> str:
         return LEAD
     if _prefer_paged_d256_lpt(facts):
         return LEAD
+    unsplit = hasattr(knobs, "split_kv") and knobs.split_kv in (None, 1)
     # A full first wave can still favor FROST even when splitting adds cost.
-    # Share the qualified prefix envelope with candidate generation.
-    if paged_d256_prefix_launch(caps, facts) is not None or nonpaged_thd_split_choice(caps, facts)[0] > 1 or paged_thd_split_choice(caps, facts)[0] > 1:
+    # Share the qualified prefix envelope with candidate generation; skip split-only
+    # LEAD checks when placing an explicitly unsplit candidate plan.
+    if paged_d256_prefix_launch(caps, facts) is not None or (
+        not unsplit and (nonpaged_thd_split_choice(caps, facts)[0] > 1 or paged_thd_split_choice(caps, facts)[0] > 1)
+    ):
         return LEAD
     if _d128_one_decode_tile_wave(caps, facts):
         return LEAD
@@ -2738,6 +2749,21 @@ def _sm100_paged_gqa_prefill(facts) -> bool:
     )
 
 
+def _sm100_paged_d128_long_prefix(facts, group: int) -> bool:
+    """S_q past SM100_PAGED_D128_PREFIX_Q, inside the measured scope only: cc 10.0 bf16 THD, G4 / G8, head-major pages."""
+    return (
+        facts.device_cc == (10, 0)
+        and facts.thd
+        and facts.dtype == cudnn.data_type.BFLOAT16
+        and group in (4, 8)
+        and facts.s_q <= SM100_PAGED_D128_LONG_PREFIX_Q
+        and facts.s_kv <= SM100_PAGED_D128_LONG_PREFIX_MAX_KV
+        and facts.page_size in SM100_PAGED_D128_LONG_PREFIX_PAGES
+        and facts.k_t is not None
+        and facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
+    )
+
+
 def _sm100_paged_d128_prefix(facts) -> bool:
     """cc 10.0 / 10.3 paged bf16 d128 GQA prefix, S_q < S_kv, exact declaration with or without a total-Q (module docstring).
     Groups 3-7 lead up to one 128-token tile, where single-Q (S_q = 1) and multi-Q pack them whole."""
@@ -2750,7 +2776,8 @@ def _sm100_paged_d128_prefix(facts) -> bool:
         and (facts.d_qk, facts.d_v) == (128, 128)
         and (group in (4, 8, 16) or (3 <= group <= 7 and facts.s_q <= 128))
         and 1 <= facts.b <= SM100_PAGED_D128_PREFIX_MAX_B
-        and SM100_PAGED_D128_PREFIX_Q[0] <= facts.s_q <= SM100_PAGED_D128_PREFIX_Q[1]
+        and SM100_PAGED_D128_PREFIX_Q[0] <= facts.s_q
+        and (facts.s_q <= SM100_PAGED_D128_PREFIX_Q[1] or _sm100_paged_d128_long_prefix(facts, group))
         and (facts.s_q >= 16 or (facts.thd and facts.s_kv >= SM100_PAGED_D128_PREFIX_SHORT_MIN_KV))
         and facts.s_q < facts.s_kv <= SM100_PAGED_D128_PREFIX_MAX_KV
         and facts.page_size in SM100_PAGED_D128_PREFIX_PAGES
@@ -2897,19 +2924,21 @@ def _sm100_paged_d192x128_behind_fast_backend(facts) -> bool:
     return bool(facts.device_sm_count) and -(-facts.s_q // 128) * facts.b * facts.h_q > facts.device_sm_count
 
 
-def _place_sm100_f16(caps: Capabilities, facts) -> str:
+def _place_sm100_f16(caps: Capabilities, facts, knobs=None) -> str:
     from .heuristics import _prefer_thd_pack_gqa, nonpaged_thd_split_choice, paged_thd_split_choice, sm100_paged_tail_split_domain
 
     if facts.device_cc == (11, 0):
         return TRAIL  # Thor: offered after the backend plans
+    unsplit = hasattr(knobs, "split_kv") and knobs.split_kv in (None, 1)
     # The prepared single-CTA split removes the underfilled paged D128 launch, and the packed split the underfilled
-    # D64 / D256 one. Placement and the concrete split share one bounded rule.
-    if paged_thd_split_choice(caps, facts)[0] > 1:
+    # D64 / D256 one. Placement and the concrete split share one bounded rule; skip split-only LEAD checks when
+    # placing an explicitly unsplit candidate plan.
+    if not unsplit and paged_thd_split_choice(caps, facts)[0] > 1:
         return LEAD
     if facts.d_qk == 256 and facts.h_q == facts.h_kv and sm100_paged_tail_split_domain(caps, facts):
         # Unsplit too: FROST's D256 pair tile ran 0.45-0.51 of the backend on every MHA prefix of study sm100_paged_split_v2_20261112.
         return LEAD
-    if nonpaged_thd_split_choice(caps, facts)[0] > 1:
+    if not unsplit and nonpaged_thd_split_choice(caps, facts)[0] > 1:
         return LEAD
     if _sm100_paged_gqa_prefill(facts) or _sm100_paged_full_square(facts) or _sm100_paged_d128_prefix(facts) or _sm100_paged_mha_prefill(facts):
         return LEAD
