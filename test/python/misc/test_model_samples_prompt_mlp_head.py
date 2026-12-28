@@ -573,7 +573,8 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     remainder and a prompt whose passes are all above 64 rows name the block once, among the kernels.  A pass above 64
     rows names it once more, in the list of the interim rows -- with the passes that ran it there where a shorter part
     did not --, by the attribute of its row and not by what the row says it serves: a time of such a prompt is no
-    figure of record, though none of its blocks is on a fallback row.  The down
+    figure of record, though none of its blocks is on a fallback row.  A prompt of one token is a decode step and ran
+    no pass: its lists are the full chunk's three, and no interim row is named for a request that ran on none.  The down
     multiply and the head, whose rows serve every pass, are named alike for every part, and so is the
     in-projection: its entry serves up to 32 rows and the graph's row behind it every pass above them, a kernel either
     way.  On the stack of the entries the out-projection is on its chain below the graph's first row count and is
@@ -646,6 +647,12 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     assert loop.pass_blocks_text(fed(native, ONE_TILE + 1)[1]) == above, "one row above a token tile: the line of a pass names no chain, and the interim row"
     for tokens, parts in ((65, "65 tokens"), (8192, "8,192 tokens"), (8192 + 65, "8,192 + 65 tokens"), (2 * 8192 + 1, "2 x 8,192 tokens + 1 decode step")):
         assert fed(native, tokens) == (parts, nominal), tokens
+    # a prompt of one token is a decode step: no pass ran, so its lists are the full chunk's three without the interim row -- what a
+    # pass would run on, and no row that keeps the time of a request that ran on none from being a figure of record
+    parts, of_none = fed(native, 1)
+    assert parts == "1 decode step" and loop.fed_counts(native.prompt_parts(1)) == (0, 1), "one decode step, no pass"
+    assert of_none == on_the_steps_rows and loop.pass_interim(of_none) == [] == loop.pass_fallbacks(of_none), "the kernels of a full chunk, no interim row"
+    assert loop.pass_blocks_text(of_none) == said and native.pass_blocks() == nominal, "the full chunk's own list, of the line before the load, keeps the row"
     # a full chunk and a short remainder: the block is on the interim row in one pass and on a row of the step in the other -- the entry in
     # both, named once among the kernels, and on the interim row with the pass that ran it there; so is the in-projection named once, on its
     # entry in the remainder and on the graph in the full chunk
@@ -688,6 +695,8 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     assert fed(entries, 26)[1]["kernels"] == [norm, in_projection, recurrence, gate_up, attention, quantise]
     assert fed(entries, 26)[1]["chains"] == [out_projection, down, head] == loop.pass_fallbacks(fed(entries, 26)[1])
     assert fed(entries, 65)[1] == fed(entries, 8192)[1] == entries.pass_blocks() and loop.pass_fallbacks(entries.pass_blocks()) == [down, head]
+    # one token on this stack: the three lists of the full chunk as they are, its chains among them, and no interim row
+    assert fed(entries, 1) == ("1 decode step", {kind: labels for kind, labels in entries.pass_blocks().items() if kind != "interim"})
     said = loop.pass_blocks_text(entries.pass_blocks())
     assert said == (
         f"of a pass a kernel serves {', '.join(entries.pass_blocks()['kernels'])}; of them on an interim row: {gate_up}; a reference chain serves {down}, {head}"

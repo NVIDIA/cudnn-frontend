@@ -519,8 +519,10 @@ prefill kernel of its own for that block. The entry states no measurement of tha
 row does not make the time a figure of record either: the row carries an attribute that says what it is, the line
 names the block once more (`of them on an interim row: mlp.gate_up`) and keeps `not a time to first token of
 record`, the file lists it (`pass_blocks.interim`), and the run's class is `orientation` with a reason of its own,
-`blocks of a prompt pass on interim rows`. No time of the route has been measured, and this file states no speed and
-no time of it.
+`blocks of a prompt pass on interim rows`. All three are of a pass that ran on that row: a prompt of one token is a
+decode step and runs no pass, so its line and its file name no interim row and its class has no such reason, while
+the file's three lists still say what a pass would run on. No time of the route has been measured, and this file
+states no speed and no time of it.
 
 ### With draft tokens
 

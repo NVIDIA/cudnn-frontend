@@ -258,7 +258,12 @@ from . import FP8_ROW, PYTORCH_CHAIN, PYTORCH_CHAIN_WITH_MULTIPLY, BlockBase, Gd
 #: ``__init__.py`` of every package such an import runs.  The rule names one module more, without its packages:
 #: ``linear_attention/frost/gdn_tickets.py``, beside the two recurrence entries.  The kernels are built from those modules and
 #: launched through them: an edit of one of them changes what a run launches, and the hash a run prints says so.  What a listed
-#: file imports under none of these names is outside the hash.  A host test forms the fixed point again from the files
+#: file imports under none of these names is outside the hash.  One kernel module is among those, and stays outside by the same
+#: reading: ``gated_attention_block/kernels/quantize_mxfp8.py``, from which the listed ``qk_norm_rope_tma.py`` takes the layout of
+#: the scale factors of its block-scaled epilogue.  The forward block this adapter declares compiles that kernel without the
+#: epilogue -- the backward of the block-scaled format alone traces it --, so no edit of the file changes what a run of this
+#: adapter launches; it joins the list with the first row whose block traces it.  A host test forms the fixed point again from
+#: the files
 SOURCE_FILES = (
     "__init__.py",
     "linear_attention/frost/gdn_decode_fused.py",

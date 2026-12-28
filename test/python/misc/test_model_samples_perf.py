@@ -752,6 +752,67 @@ def test_the_mode_on_route_prompt_pass_times_the_route_and_holds_its_passes(monk
     assert not any(line.startswith("[00] performance mode: a warm-up request") for line in failed)
 
 
+def test_the_interim_reason_of_a_run_on_route_prompt_pass_needs_a_pass_that_ran(monkeypatch, capsys, tmp_path):
+    """``main()`` with ``--perf --prompt-route prompt-pass`` on the CPU, the seeded tiny model on the stand-ins, on a table
+    whose passes have a kernel row under every block and an interim row under one of them at every row count -- planted
+    here: ``loop.served_by`` reads every plan of a pass so.  A prompt of one token is a decode step and runs no pass:
+    the file's ``pass_blocks`` are the three lists of the full chunk -- what a pass would run on -- without
+    ``interim``, the class has no reason of an interim row, and the first-token line names the kernels of a pass and
+    ends there.  A prompt of 65 tokens is one pass, on that row: the file lists the block (``pass_blocks.interim``),
+    the class has the reason, and the line names the block once more and ends in ``not a time to first token of
+    record``."""
+    from model_samples import loop, perf
+
+    served_by, lists = loop.served_by, []
+
+    def stood_in(plan):
+        """The lists of ``plan`` read as a kernel row under every block of it, the second of them an interim row."""
+        labels = [label for kind in ("kernels", "copies", "chains") for label in served_by(plan)[kind]]
+        lists.append({"kernels": labels, "copies": [], "chains": [], "interim": labels[1:2]})
+        return lists[-1]
+
+    def first_token(screen):
+        """The line of the time to first token of a screen with what is wrapped under it, as one line."""
+        at = screen.index(_line(screen, "time to first token   "))
+        more = next(index for index in range(at + 1, len(screen)) if not screen[index].startswith(" "))
+        return " ".join(line.strip() for line in screen[at:more])
+
+    monkeypatch.setattr(loop, "served_by", stood_in)
+    sample = _sample_on_the_cpu(monkeypatch, [])
+    model_samples = importlib.import_module("model_samples")
+    monkeypatch.chdir(tmp_path)
+    arguments = ["--perf", "--prompt-route", "prompt-pass", "--perf-steps", "6", "--perf-requests", "2", "--perf-warmup", "2"]
+    interim, fallback, caveat = perf.PASS_INTERIM_ROWS, perf.PASS_FALLBACK_ROWS, "; not a time to first token of record)"
+    ran = {}
+    for name, tokens in (("one_token", 1), ("one_pass", 65)):
+        capsys.readouterr()
+        with monkeypatch.context() as patched:
+            patched.setattr(model_samples.TextIO, "render_chat", lambda self, *arguments, tokens=tokens, **options: "7" * tokens)
+            code = sample.main([*arguments, "--perf-report", f"{name}.json"])
+        shown = capsys.readouterr().err.splitlines()
+        assert code == 0 and shown[-1] == "[00] PASS", "\n".join(shown[-12:])
+        data = json.loads((tmp_path / f"{name}.json").read_text())
+        ran[name] = (data["protocol"]["prompt"], data["record"], first_token(shown[shown.index("cuDNN Frontend model sample: decode performance report") :]))
+    kernels = lists[0]["kernels"]
+    assert len(kernels) >= 3 and all(found == lists[0] for found in lists), "every plan of a pass of this run is read alike: an interim row at every row count"
+    named = f"of a pass a kernel serves {', '.join(kernels)}"
+
+    # one token: a decode step, no pass -- the three lists of the full chunk, no interim row, no reason of one, and the line ends behind the kernels
+    prompt, record, line = ran["one_token"]
+    assert (prompt["tokens"], prompt["passes"], prompt["decode_steps"], prompt["parts"]) == (1, 0, 1, "1 decode step")
+    assert prompt["pass_blocks"] == {"kernels": kernels, "copies": [], "chains": []}, "what a pass would run on, without the interim row no request ran on"
+    assert interim not in record["reasons"] and fallback not in record["reasons"], record
+    assert line.endswith(f" ms for a 1-token prompt (route prompt-pass: 1 decode step; {named})") and "interim" not in line, line
+    assert perf.interim_reason(prompt["pass_blocks"]) == "" and loop.pass_interim(prompt["pass_blocks"]) == []
+
+    # 65 tokens: one pass, on the interim row -- the file lists the block, the class has the reason, the line names the block and keeps its last words
+    prompt, record, line = ran["one_pass"]
+    assert (prompt["tokens"], prompt["passes"], prompt["decode_steps"], prompt["parts"]) == (65, 1, 0, "65 tokens")
+    assert prompt["pass_blocks"] == {"kernels": kernels, "copies": [], "chains": [], "interim": kernels[1:2]}
+    assert record["class"] == "orientation" and record["reasons"][-1] == interim and fallback not in record["reasons"], record
+    assert line.endswith(f" ms for a 65-token prompt (route prompt-pass: 1 pass, 65 tokens; {named}; of them on an interim row: {kernels[1]}{caveat}"), line
+
+
 def test_no_profiler_before_the_last_timed_request(monkeypatch, tmp_path):
     """The first profiler pass of the process starts behind the last stamp of the last timed request -- behind the traced
     request's own prompt and first read -- and PyTorch's profiler is constructed by nothing but that door."""

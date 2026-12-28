@@ -1224,13 +1224,15 @@ class Session:
         read from the plan of THAT pass (``pass_plan`` of its tokens per sequence), never from the full chunk's --
         what a run says of a prompt it fed and timed.  Where the passes of the prompt do not serve a block alike, the
         block stands in each of its lists with its passes behind it (``served_by_passes``).  Parts without a pass -- a
-        prompt of one token is a decode step -- have the full chunk's lists: no pass ran, and the lists say what one
-        would run.  ``None`` on route ``decode-step``."""
+        prompt of one token is a decode step -- have the full chunk's three lists: no pass ran, and the lists say what
+        one would run.  They have no ``interim`` list: an interim row is named for the passes that ran on it, and a
+        request that ran no pass ran on none, so that row keeps no time of it from being a figure of record
+        (``pass_interim``).  ``None`` on route ``decode-step``."""
         if self.pass_model is None:
             return None
         sizes = dict.fromkeys(tokens for _, tokens in parts if tokens > 1)
         if not sizes:
-            return self.pass_blocks()
+            return {kind: labels for kind, labels in self.pass_blocks().items() if kind != "interim"}
         return served_by_passes({tokens: self.pass_plan(tokens) for tokens in sizes})
 
     def prompt_parts(self, tokens: int) -> List[tuple]:
