@@ -735,6 +735,17 @@ transfer to 3.5-9.9x. 120 d128 prefix cells (S_q 1-2048, b 1-64): groups 3-7 2.1
 backend's time, so those trail. A 270-cell holdout at fresh head pairs (36/12, 20/4, 30/5, 28/4, 60/10, 16/4 control; S_q 1-1000,
 b 2-32), scored once: the 139 changed cells came to 0.213 of develop's time (geomean), worst 1.045.
 
+Long prefixes (2026-12-28, ``_sm100_paged_d128_long_prefix``): on cc 10.0, bf16 THD Q, GQA 4 / 8, head-major pages 16 / 64,
+the prefix lead extends from S_q 2048 to S_q 4096 with S_kv <= 32768. Past S_q 2048 those graphs fell to the backend's
+engine 10 unless another rule covered them. Study COSTMODEL e2e (pre-registered; B200 1000 W, cuDNN 9.30.0.32, develop
+45e3ef75c5, the inference harness's paged legs with ragged lengths, CUDA-graph replay, every multi-Q / single-Q knob plan
+timed per cell): 140 seeded cells (train heads 32/8, 64/8, 16/4, 32/4; holdout 48/12, 16/2, 40/5, 24/6; b 1-64, S_q 128-4096,
+S_kv/S_q 1-16, fill 0.5-1). The range was read off both sets after scoring, so its 20 changed cells (11 + 9) are timed
+confirmations, not a holdout. They ran FROST's first plan
+(packed, unsplit cga2) at 0.905 of engine 10 (geomean), worst 0.963, 9.97 ms saved in total; none slower. Cells in the range
+another rule already led are unchanged. Small squares (S_q = S_kv 128-448) also fell to engine 10, but one of three ran
+1.16x slower on FROST, so they keep the backend. B300 and fp16 were not measured.
+
 SM100 paged bf16 d128 full squares (2026-10-25, ``_sm100_paged_full_square``): Q = KV per graph (full paged prefill),
 b 1-4, page 16, head-major in-page K, causal, no window / sink: GQA 4 / 8 / 16 lead for 1024 <= S <= 8192. A
 legal-pool sweep over mixed-length full prefills found FROST's first plan ahead of engine 10 on these shapes, and a
@@ -1340,6 +1351,9 @@ SM100_PAGED_D128_PREFIX_MAX_B = 64  # SM100 paged bf16 d128 GQA prefix lead: mea
 SM100_PAGED_D128_PREFIX_Q = (1, 2048)  # declared S_q 1-15: study sm100_paged_short_declared_q_20261211, THD Q only
 SM100_PAGED_D128_PREFIX_SHORT_MIN_KV = 2048  # S_q 1-15: the paged split envelopes' S_kv floor
 SM100_PAGED_D128_PREFIX_MAX_KV = 131072
+SM100_PAGED_D128_LONG_PREFIX_Q = 4096  # cc 10.0 bf16 G4 / G8, head-major pages 16 / 64, S_kv <= 32768 (module docstring)
+SM100_PAGED_D128_LONG_PREFIX_MAX_KV = 32768
+SM100_PAGED_D128_LONG_PREFIX_PAGES = (16, 64)
 SM100_PAGED_D128_PREFIX_PAGES = (16, 32, 64, 128)
 SM100_PAGED_D128_PREFILL_CCS = ((10, 0), (10, 3))  # the paged bf16 d128 GQA prefill / full-square leads: measured on both parts
 # Paged full squares widened by study sm100_paged_full_prefill_20261112 (module docstring): d128 GQA 4 / 8 and d256 MHA.
@@ -2742,6 +2756,21 @@ def _sm100_paged_gqa_prefill(facts) -> bool:
     )
 
 
+def _sm100_paged_d128_long_prefix(facts, group: int) -> bool:
+    """S_q past SM100_PAGED_D128_PREFIX_Q, inside the measured scope only: cc 10.0 bf16 THD, G4 / G8, head-major pages."""
+    return (
+        facts.device_cc == (10, 0)
+        and facts.thd
+        and facts.dtype == cudnn.data_type.BFLOAT16
+        and group in (4, 8)
+        and facts.s_q <= SM100_PAGED_D128_LONG_PREFIX_Q
+        and facts.s_kv <= SM100_PAGED_D128_LONG_PREFIX_MAX_KV
+        and facts.page_size in SM100_PAGED_D128_LONG_PREFIX_PAGES
+        and facts.k_t is not None
+        and facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
+    )
+
+
 def _sm100_paged_d128_prefix(facts) -> bool:
     """cc 10.0 / 10.3 paged bf16 d128 GQA prefix, S_q < S_kv, exact declaration with or without a total-Q (module docstring).
     Groups 3-7 lead up to one 128-token tile, where single-Q (S_q = 1) and multi-Q pack them whole."""
@@ -2754,7 +2783,8 @@ def _sm100_paged_d128_prefix(facts) -> bool:
         and (facts.d_qk, facts.d_v) == (128, 128)
         and (group in (4, 8, 16) or (3 <= group <= 7 and facts.s_q <= 128))
         and 1 <= facts.b <= SM100_PAGED_D128_PREFIX_MAX_B
-        and SM100_PAGED_D128_PREFIX_Q[0] <= facts.s_q <= SM100_PAGED_D128_PREFIX_Q[1]
+        and SM100_PAGED_D128_PREFIX_Q[0] <= facts.s_q
+        and (facts.s_q <= SM100_PAGED_D128_PREFIX_Q[1] or _sm100_paged_d128_long_prefix(facts, group))
         and (facts.s_q >= 16 or (facts.thd and facts.s_kv >= SM100_PAGED_D128_PREFIX_SHORT_MIN_KV))
         and facts.s_q < facts.s_kv <= SM100_PAGED_D128_PREFIX_MAX_KV
         and facts.page_size in SM100_PAGED_D128_PREFIX_PAGES

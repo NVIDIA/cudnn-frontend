@@ -14,6 +14,7 @@ record replays on a fresh graph.
 """
 
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -1949,7 +1950,7 @@ def test_paged_pool_the_binder_cannot_bind_is_declined_at_admission(cc):
     "over",
     [
         dict(s_q=64, s_kv=64),  # a square: tiny squares trail 1.3-2.0x
-        dict(s_q=2049),  # past the measured S_q
+        dict(s_q=4097),  # past the measured S_q
         dict(device_cc=(10, 7), device_sm_count=208),
         dict(b=65),
         dict(s_kv=131073),
@@ -1962,7 +1963,7 @@ def test_paged_pool_the_binder_cannot_bind_is_declined_at_admission(cc):
         dict(s_q=8, s_kv=8192, thd=False, padded=False, max_total_seq_len_q=None),
         dict(s_q=8, s_kv=2047),
     ],
-    ids=["square", "q2049", "rubin", "b65", "kv_past_128k", "page8", "mha", "dense_q1_kv16", "dense_q1_kv257", "dense_q1_kv8192", "dense_q8", "thd_q8_kv2047"],
+    ids=["square", "q4097", "rubin", "b65", "kv_past_128k", "page8", "mha", "dense_q1_kv16", "dense_q1_kv257", "dense_q1_kv8192", "dense_q8", "thd_q8_kv2047"],
 )
 def test_b200_paged_d128_prefix_rule_stays_inside_its_study(over):
     from cudnn.sdpa.fwd import placement
@@ -1971,6 +1972,37 @@ def test_b200_paged_d128_prefix_rule_stays_inside_its_study(over):
     values.update(over)
     h_q, h_kv = values.pop("h_q"), values.pop("h_kv")
     assert not placement._sm100_paged_d128_prefix(_sm100_paged_prefix(128, h_q, h_kv, **values))
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+@pytest.mark.parametrize("s_q,s_kv,h_q", [(2049, 2050, 32), (4096, 32768, 64)])
+def test_b200_paged_d128_prefix_rule_admits_long_prefixes(s_q, s_kv, h_q):
+    from cudnn.sdpa.fwd import placement
+
+    assert placement._sm100_paged_d128_prefix(_sm100_paged_prefix(128, h_q, 8, b=4, s_q=s_q, s_kv=s_kv, page_size=64, max_total_seq_len_q=None))
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "over",
+    [
+        dict(device_cc=(10, 3), device_sm_count=152),
+        dict(h_q=128),  # group 16
+        dict(s_kv=32769),
+        dict(page_size=32),
+        dict(dtype=cudnn.data_type.HALF),
+        dict(k_t=SimpleNamespace(get_stride=lambda: (16 * 128 * 8, 128, 8 * 128, 1))),  # token-major (NHD) pool
+    ],
+    ids=["cc103", "g16", "kv32769", "page32", "fp16", "nhd"],
+)
+def test_b200_paged_d128_long_prefix_stays_inside_its_study(over):
+    from cudnn.sdpa.fwd import placement
+
+    values = dict(b=4, h_q=64, s_q=3000, s_kv=8192, max_total_seq_len_q=None)
+    values.update(over)
+    assert not placement._sm100_paged_d128_prefix(_sm100_paged_prefix(128, values.pop("h_q"), 8, **values))
 
 
 @pytest.mark.host_only(100)
