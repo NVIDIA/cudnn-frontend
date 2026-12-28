@@ -55,11 +55,29 @@ from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 _DTYPES = {"bf16": cudnn.data_type.BFLOAT16, "f16": cudnn.data_type.HALF}
 
 
+def _bottom_right(c, causal):
+    """The harness's diagonal alignment of a causal case: ``mask`` "top_left" / "bottom_right" when the row records it, else the
+    harness's own rule (``attn_mask``): a context square is top-left, a chunk or a decode row bottom-right. THD split admission
+    reads the alignment, so a square recorded bottom-right plans unlike the graph the harness timed."""
+    if not causal:
+        return False
+    if c.get("mask") in ("top_left", "bottom_right"):
+        return c["mask"] == "bottom_right"
+    from pathlib import Path
+
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from benchmark.attention_inference.config_types import attn_mask
+
+    return attn_mask(c.get("phase", "context"), True, c["q"], c["kv"], c.get("window")) == "bottom_right"
+
+
 def _facts_inference(c, s):
     """Inference harness: q tokens per request, dense or paged KV, head pair and mask (case fields, else the study default).
-    ``mask`` "none" is a non-causal context; any other value is the harness's causal band, bottom-right (a square reads the
-    same from either corner). A single-row decode carries no band unless windowed, as the harness builds it: its bottom-right
-    band would cover the KV tail and admit a split the executed graph cannot take off the tile."""
+    ``mask`` "none" is a non-causal context; any other value is the harness's causal band, aligned as :func:`_bottom_right`
+    says. A single-row decode carries no band unless windowed, as the harness builds it: its bottom-right band would cover the
+    KV tail and admit a split the executed graph cannot take off the tile."""
     paged = c.get("layout", s.get("layout", "dense")) == "paged"
     causal = c.get("mask", "causal") != "none" and (c["q"] > 1 or c.get("window") is not None)
     return SdpaGraphFacts(
@@ -72,7 +90,7 @@ def _facts_inference(c, s):
         d_v=c.get("d_v", s.get("d_v")),
         dtype=_DTYPES[s["dtype"]],
         causal=causal,
-        bottom_right=causal,
+        bottom_right=_bottom_right(c, causal),
         window_left=c.get("window"),
         has_sink=bool(c.get("sink")),
         has_paged_kv=paged,
@@ -103,7 +121,7 @@ def _facts_inference_context(c, s):
     d_qk, d_v, page = c.get("d_qk", c.get("dqk", s.get("d_qk"))), c.get("d_v", c.get("dv", s.get("d_v"))), c.get("page", 64)
     args = Namespace(batch_size=c["b"], q_tokens=c["q"], kv_len=c["kv"], phase="context", kv_min_fill=c.get("fill", 1.0), q_min_fill=c.get("qfill", 1.0))
     q_lens, _ = request_lens(args)
-    causal = c.get("causal", True)
+    causal = c.get("causal", c.get("mask", "causal") != "none")
     return SdpaGraphFacts(
         b=c["b"],
         h_q=c["hq"],
@@ -114,7 +132,7 @@ def _facts_inference_context(c, s):
         d_v=d_v,
         dtype=_DTYPES[s["dtype"]],
         causal=causal,
-        bottom_right=causal,
+        bottom_right=_bottom_right(c, causal),
         window_left=c.get("window"),
         has_sink=bool(c.get("sink")),
         has_paged_kv=True,
@@ -201,19 +219,24 @@ def harness_operands(f):
     K / V likewise or, paged, the head-major page pool of ``paged_pool_counts`` pages (1 where no count was recorded). K / V
     carry ``kv_dtype`` when it is set (FP8-KV); O carries ``dtype_o`` except on the per-tensor FP8 backward, where O is a
     payload in Q's dtype and ``dtype_o`` names the gradients. Placement and admissibility read their geometry and dtype.
-    Captured FP8 graphs record no operands, so they get these too."""
+    THD Q / O carry the harnesses' ragged offsets, which the THD split plans' admission reads. Captured FP8 graphs record no
+    operands, so they get these too."""
     from types import SimpleNamespace
 
-    def tensor(dims, strides, dtype=f.dtype):
-        return SimpleNamespace(get_dim=lambda: dims, get_stride=lambda: strides, get_data_type=lambda: dtype)
+    def tensor(dims, strides, dtype=f.dtype, ragged=False):
+        t = SimpleNamespace(get_dim=lambda: dims, get_stride=lambda: strides, get_data_type=lambda: dtype)
+        if ragged:  # the harnesses bind int64 offsets in elements (multiplier 1) to THD Q / O
+            t.ragged_offset = SimpleNamespace(get_data_type=lambda: cudnn.data_type.INT64)
+            t.get_ragged_offset_multiplier = lambda: 1
+        return t
 
     kv_dtype = f.kv_dtype or f.dtype
 
-    def bshd(h, s, d, dtype=f.dtype):
-        return tensor((f.b, h, s, d), (s * h * d, d, h * d, 1), dtype)
+    def bshd(h, s, d, dtype=f.dtype, ragged=False):
+        return tensor((f.b, h, s, d), (s * h * d, d, h * d, 1), dtype, ragged)
 
     o_dtype = f.dtype if f.is_fp8 and f.is_backward else (f.dtype_o or f.dtype)
-    kw = dict(q_t=bshd(f.h_q, f.s_q, f.d_qk), o_t=bshd(f.h_q, f.s_q, f.d_v, o_dtype))
+    kw = dict(q_t=bshd(f.h_q, f.s_q, f.d_qk, ragged=f.thd), o_t=bshd(f.h_q, f.s_q, f.d_v, o_dtype, ragged=f.thd))
     if f.has_paged_kv:
         page = f.page_size
         for name, d, pages in (("k_t", f.d_qk, f.paged_pool_counts[0]), ("v_t", f.d_v, f.paged_pool_counts[1])):

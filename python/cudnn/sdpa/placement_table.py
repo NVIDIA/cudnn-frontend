@@ -299,10 +299,10 @@ def _sm100_q1_paged_d64_wide_group(row: str, facts) -> bool:
 
 
 def _sm100_q1_paged_d128_untimed_group(row: str, facts) -> bool:
-    """A D128 :func:`_sm100_q1_paged_decode` graph whose GQA group is not a power of two: sm100_q1_paged_d128_v4_20261227 timed groups
-    2-32 only, and odd groups run other kernels and splits (G10 on the single-row tile ran 2.8x the backend on GB200), so they key apart."""
+    """A D128 :func:`_sm100_q1_paged_decode` graph at a GQA group sm100_q1_paged_d128_v4_20261227 did not time: it timed the powers of
+    two 2-32 only, and other groups run other kernels and splits (G10 on the single-row tile ran 2.8x the backend on GB200)."""
     g = facts.h_q // max(1, facts.h_kv)
-    return _sm100_q1_paged_decode(row, facts) and facts.d_qk == 128 and g & (g - 1) != 0
+    return _sm100_q1_paged_decode(row, facts) and facts.d_qk == 128 and (g & (g - 1) != 0 or g > 32)
 
 
 def _sm107_verify_partial_pack(row: str, facts) -> bool:
@@ -655,7 +655,7 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
     if group == "gqa" and _sm100_q1_paged_d64_wide_group(row, facts):
         group = "gqa_wide"
     if group == "gqa" and _sm100_q1_paged_d128_untimed_group(row, facts):
-        group = "gqa_npow2"
+        group = "gqa_untimed"
     if group == "gqa" and _sm100_q1_paged_decode(row, facts, thd=True):
         group = "gqa_thd"  # the study timed padded Q only
     if group in ("gqa", "mha") and phase == "prefill" and layout == "paged" and mask == "causal_br" and not facts.has_sink:
