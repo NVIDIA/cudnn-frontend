@@ -241,8 +241,8 @@ serves ...`):
 ```
 
 Where a kernel row serves a block of a pass -- on compute capability 10.0, 10.3 and 10.7 in the provider stacks --
-the same words name it instead: on the stack `fe-cublas`, where the recurrence alone has a kernel row, `of a pass a
-kernel serves linear_attention.prompt; a reference chain serves add_norm_quantize, projection.fp8.in, ...`.
+the same words name it instead: on the stack `fe-cublas`, where the linear-attention layer alone is on a kernel row,
+`of a pass a kernel serves linear_attention.prompt; a reference chain serves add_norm_quantize, projection.fp8.in, ...`.
 
 The first states the decoding rule beside what the checkpoint's `generation_config.json` names, so a run
 never differs from those settings silently. The second states what a prompt costs here: no stack of

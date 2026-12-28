@@ -5731,10 +5731,10 @@ PASS_OUT_BLOCK = "projection.fp8.out"  # a block of a short pass that the librar
 PASS_OUT_ENTRY = "flashinfer.gemm.bmm_fp8"  # ... and the call the run's table of a pass names in the row of that block
 PASS_IN_BLOCK = "projection.fp8.in"  # the in-projection of a linear-attention layer: on its entry in a pass of up to 32 rows; with the out-projection, on a graph of the sample's own in a full pass
 PASS_GRAPH_ENTRY = "cudnn.pygraph matmul"  # ... and how the entry the run's table of a pass names in the rows of those two blocks begins
-#: the blocks of the MLP and of the head, in the order of the table of a pass: on the decode step's kernel rows on compute capability 10.0 -- the
-#: down multiply and the head on the library's, on the sample's stack; the gate / up on its entry at every row count of a pass (above 64 rows
-#: on its interim row) and the quantise of the head's operand on its entry at one sequence, in the stacks ``native`` and ``fe-entries`` -- and
-#: on their chains elsewhere
+#: the blocks of the MLP and of the head, in the order of the table of a pass: on the decode step's kernel rows on compute capability 10.0,
+#: 10.3 and 10.7 -- the down multiply and the head on the library's, on the sample's stack; the gate / up on its entry at every row count of
+#: a pass (above 64 rows on its interim row) and the quantise of the head's operand on its entry at one sequence, in the stacks ``native``
+#: and ``fe-entries`` -- and on their chains elsewhere
 PASS_BEHIND_BLOCKS = ("mlp.gate_up", "mlp.down", "output_head.quantize", "output_head")
 PASS_NORM_BLOCK = "add_norm_quantize"  # a block of a pass that a decode step's entry serves at the rows of a pass, where its stack has the row
 #: block -> the entry a run's table of a pass names where a kernel row serves the block, in the order of the table
@@ -6491,9 +6491,9 @@ def test_a_run_on_route_prompt_pass_holds_its_passes_against_decode_steps_in_its
     checks behind the prompt and its kernel check, and its last line also stands on the pass check: the whole prompt
     against decode steps of the reference stack on the same load, the parts, the position, the recurrent states, the
     history, the attention cache, the last rows and the first new token, every byte line gated, at both counts.  The
-    table of a pass is printed for both counts and says of every block what serves it.  On compute capability 10.0
-    it names the block for the attention layer at both counts, and the pass check holds that pass by the lines of its
-    kernel rows, by the pass as the run makes it and by the ids of that feed (``_pass_check_lines``)."""
+    table of a pass is printed for both counts and says of every block what serves it.  On compute capability 10.0,
+    10.3 and 10.7 it names the block for the attention layer at both counts, and the pass check holds that pass by the
+    lines of its kernel rows, by the pass as the run makes it and by the ids of that feed (``_pass_check_lines``)."""
     _needs_the_library()
     all_kernels = _in_projection_class()  # compute capability 10.0, 10.3 and 10.7: the in-projection on its entry, and with it every row of the stack
     out = _run(None, capsys, ROUTED, "native", NATIVE_ALL_KERNELS if all_kernels else NATIVE, unobserved=True)
@@ -6538,8 +6538,9 @@ def test_a_pass_that_hands_over_no_recurrent_state_fails_the_verdict_of_a_run_on
     so both sides are wrong alike and ``recorded step`` (or ``replay``), ``blocks`` and ``tokens`` hold.  The pass
     check feeds decode steps of the reference stack: its ``recurrent state`` line fails, no other line of the run
     does, and the run's last line is ``[00] FAIL`` with exit code 1.  Where kernel rows serve blocks of that pass
-    (compute capability 10.0: the recurrence, and the attention layer on the gated attention block), the pass check
-    holds a held pass -- the chain's results go on -- so its byte lines stay gated and the line fails all the same."""
+    (compute capability 10.0, 10.3 and 10.7: the recurrence, and the attention layer on the gated attention block), the
+    pass check holds a held pass -- the chain's results go on -- so its byte lines stay gated and the line fails all the
+    same."""
     import cudnn
 
     _needs_the_library()
@@ -6659,9 +6660,9 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     sides of the run's rule (``perf.passes_reason``).  Where a block of this pass is on a fallback row -- the cuDNN
     Frontend rows alone, whose multiplies of the library's stay chains, and every stack on a class without the rows --
     it names the chains and ends in the caveat, and the reason of the route is among the run's reasons.  Where every
-    block is on a kernel row -- the sample's stack on compute capability 10.0 -- it names no chain and has no caveat,
-    and the reason is not among them.  Which side a run was on, and on which device, goes to the record.  No time of
-    it is held against anything."""
+    block is on a kernel row -- the sample's stack on compute capability 10.0, 10.3 and 10.7 -- it names no chain and
+    has no caveat, and the reason is not among them.  Which side a run was on, and on which device, goes to the
+    record.  No time of it is held against anything."""
     import json
 
     if not torch.cuda.is_available():  # decided here, before a child is started

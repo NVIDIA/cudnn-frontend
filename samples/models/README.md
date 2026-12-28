@@ -499,8 +499,8 @@ reads `8 passes, 8 x ... tokens`, so a row of a chart says whether its prompt we
 
 Its words about a prefill kernel are read from the plan of the pass: block by block, what a kernel serves, what a
 library call over a copy of the weights and what a reference chain. The line above is the one of a pass on reference
-chains alone; with the kernel row of the recurrence alone (compute capability 10.0, 10.3 and 10.7, the stack
-`fe-cublas`) it reads `of
+chains alone; with a kernel row under the linear-attention layer alone (compute capability 10.0, 10.3 and 10.7, the
+stack `fe-cublas`) it reads `of
 a pass a kernel serves linear_attention.prompt; a reference chain serves add_norm_quantize, projection.fp8.in, ...`,
 and in `fe-entries` on those classes at one sequence, in a pass of more than 64 rows, where the norm has its row (the
 stacks `native` and `fe-entries`), a graph the sample builds serves the two projections of a pass, the MLP's gate / up
