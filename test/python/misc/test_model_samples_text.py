@@ -1298,6 +1298,42 @@ def _checkpoint_directory(directory: Path, generation=None, drafter=False) -> Pa
     return directory
 
 
+def _stated_clock(monkeypatch) -> tuple:
+    """The clock a chat template reads (``strftime_now``), stated here: ``(clock, renders, at_load)``.  ``clock["minute"]``
+    is the minute every read gets; from the first load of a session on it is ``clock["behind_the_load"]`` where a test
+    sets one -- a text that moves once, behind the run's own read of its prompts.  ``renders`` fills with the minute
+    of every read, ``at_load`` with the count of reads at every load."""
+    import datetime
+
+    from model_samples import loop
+
+    clock, renders, at_load, real, load = {"minute": 4}, [], [], datetime.datetime, loop.Session.load
+
+    class Stated(real):
+        @classmethod
+        def now(cls, tz=None):
+            renders.append(clock["minute"])
+            return real(2000, 1, 1, 0, clock["minute"])
+
+    def loaded(self):
+        clock["minute"] = clock.get("behind_the_load", clock["minute"])
+        at_load.append(len(renders))
+        return load(self)
+
+    monkeypatch.setattr(datetime, "datetime", Stated)
+    monkeypatch.setattr(loop.Session, "load", loaded)
+    return clock, renders, at_load
+
+
+def _template_that_prints_the_time(directory: Path, of_one_message_only: bool = False) -> None:
+    """The chat template of the generated checkpoint ``directory`` made to print the time, as a checkpoint's own template
+    may (``strftime_now``): behind the messages' contents it writes the word of the minute, so a prompt ends in one
+    token more, the minute's id -- with ``of_one_message_only`` only where the request has one message."""
+    minute = "w{{ strftime_now('%M') | int }}"
+    minute = "{% if messages | length == 1 %}" + minute + "{% endif %}" if of_one_message_only else minute
+    (directory / "chat_template.jinja").write_text("{% for message in messages %}{{ message.content + ' ' }}{% endfor %}" + minute)
+
+
 def _sample_on_the_cpu(monkeypatch, loads=True):
     """The sample's program as a module whose runs stay on the CPU: stated device facts (compute capability 10.0), every
     session on the CPU, and the environment check answered.  With ``loads`` false a load is an ``AssertionError``: what

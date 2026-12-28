@@ -391,7 +391,8 @@ def _draft_arguments(parser, args) -> None:
         for flag, (default, _) in PERF_COUNTS.items():
             setattr(args, flag[2:].replace("-", "_"), default if counts[flag] is None else counts[flag])
         if args.perf_warmup < 1 or args.perf_steps < 2 or args.perf_requests < 1:
-            parser.error("--perf-warmup and --perf-requests take positive integers, --perf-steps an integer from 2")
+            steps = "" if args.benchmark is not None else ", --perf-steps an integer from 2"  # beside a card the cell names the steps
+            parser.error(f"--perf-warmup and --perf-requests take positive integers{steps}")
         if args.perf_clock_lock is not None and args.perf_clock_lock < 1:
             parser.error("--perf-clock-lock takes the declared SM clock in MHz, a positive integer")
         args.force_tokens = args.perf_steps + 1  # a request: the first new token and that many new tokens behind it
@@ -471,7 +472,8 @@ def _perf_arguments(parser, args) -> None:
     for flag, (default, _) in PERF_COUNTS.items():
         setattr(args, flag[2:].replace("-", "_"), default if counts[flag] is None else counts[flag])
     if args.perf_warmup < 1 or args.perf_steps < 2 or args.perf_requests < 1 or args.perf_trace_records < 1:
-        parser.error("--perf-warmup, --perf-requests and --perf-trace-records take positive integers, --perf-steps an integer from 2")
+        steps = "" if args.benchmark is not None else ", --perf-steps an integer from 2"  # beside a card the cell names the steps
+        parser.error(f"--perf-warmup, --perf-requests and --perf-trace-records take positive integers{steps}")
     if args.perf_clock_lock is not None and args.perf_clock_lock < 1:
         parser.error("--perf-clock-lock takes the declared SM clock in MHz, a positive integer")
     args.sequences = "1" if args.sequences is None else args.sequences  # one count: the seeded default of an ordinary run is a list

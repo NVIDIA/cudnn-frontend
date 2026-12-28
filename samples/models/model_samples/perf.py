@@ -74,7 +74,11 @@ several prompts.  The checked request, the warm-up request and the traced reques
 every statistic above; the timed requests go in **rounds** -- every prompt of the cell once, in the cell's order, each
 from the state zeroed in place -- and the checks after also hold that the rounds of a prompt behind the first made one
 list of ids and left one state.  The file's ``benchmark_card`` section is made by the caller from the span, the steps
-and the new ids of every timed request (``card``); a run without a card writes ``null`` there.
+and the new ids of every timed request (``card``); a run without a card writes ``null`` there.  A request renders and
+tokenizes for itself, behind the caller's own read of the prompts, and a chat template may print the time: where the
+caller hands the ids every prompt of the cell became at that read (``prompt_ids``), the checks after hold what every
+request fed its session against them.  A request of other ids fails the second statement and the run states no rate
+(``NOT_THE_PROMPT``): the section keeps the digest that was recorded, and nothing is corrected.
 
 **What a run may call itself** (``record_class``).  A run is a ``controlled`` run only when it observed every condition
 itself -- a checkpoint, no block on a fallback row, a captured launch sequence, the three statements of its ``checks``
@@ -111,6 +115,7 @@ ORIENTATION, CONTROLLED = "orientation", "controlled"
 PASS, FAIL, NOT_OBSERVED = census.PASS, census.FAIL, census.NOT_OBSERVED
 GIB = 2.0**30
 NOT_COMPUTED = "the timed requests did not compute the checked request's tokens"
+NOT_THE_PROMPT = "a request did not run the ids its prompt became before the load"  # of a run of a benchmark card
 CLOCK = "time.perf_counter, one process"  # of every statistic that is taken from stamps
 NOT_THE_PLAN = "the kernels of the traced steps are not the plan's"
 #: what launch overhead is wherever it is printed or stored, and why: the file's ``label`` and the line under the equation
@@ -340,6 +345,7 @@ class Request:
     t_token: List[float] = field(default_factory=list)
     ids: List[List[int]] = field(default_factory=list)
     state: str = ""  # the SHA-256 of the state the request left; "" where it was not taken
+    prompts: list = field(default_factory=list)  # what its own text path made and its session was fed: one prompt per sequence
 
     def intervals_ms(self) -> List[float]:
         """The time between the host reads of two consecutive tokens, one per forced step."""
@@ -958,6 +964,7 @@ def run(
     pass_tokens: Optional[int] = None,
     further: Sequence[Callable[[], list]] = (),
     card: Optional[Callable[[list, str], dict]] = None,
+    prompt_ids: Optional[Sequence[Sequence[int]]] = None,
 ) -> Outcome:
     """One run of the mode on a loaded session (the module docstring has the phases).  ``tokenize()`` is the text path of
     the request -- render and tokenize -- and returns one prompt per sequence; ``say`` prints a line of the run;
@@ -970,6 +977,9 @@ def run(
     round behind the first prompt's timed request, and ``card(rounds, rate_missing)`` makes the file's
     ``benchmark_card`` section -- ``rounds[round][prompt]`` is ``{"span_ms", "steps", "new_ids"}`` of one timed request,
     sequence 0's ids, and ``rate_missing`` why the run states no rate.  Without ``card`` the section is ``None``.
+    ``prompt_ids`` are the ids every prompt of the cell became where the caller read them, before the load -- the first
+    prompt's, then one list per entry of ``further``: the checks after hold what every request's own text path made
+    against the list of its prompt (``None``: they are not held).
 
     A session that feeds its prompt in prompt passes (route ``prompt-pass``) runs the same requests: every request feeds
     its prompt by the route, so the time to first token is the route's.  Its record holds the steps behind the
@@ -991,7 +1001,8 @@ def run(
         """A request up to its first new token, and the loop body of its forced steps (``encoded``: its text path)."""
         made = Request(kind)
         made.t_request = now()
-        ids = [session.prefill(encoded())]  # render, tokenize, the copy of the ids, the prompt's decode steps
+        made.prompts = encoded()  # render, tokenize: kept as fed, and read behind the last request
+        ids = [session.prefill(made.prompts)]  # the copy of the ids, the prompt's decode steps
         made.ids.append(session.read(ids[0]))  # the host read of the first new token
         made.t_first = now()
 
@@ -1139,6 +1150,16 @@ def run(
     # phase 10: the checks after
     with stages.stage("the checks after"):
         held, missing = PASS, ""  # statement 2, and where it does not hold why no rate is printed: the first thing that differs
+        if prompt_ids is not None:  # of a benchmark card: every request fed the ids its prompt became where the caller read them
+            asked = [("the report's prompt", prompts, 0), ("checked request", checked.prompts, 0), ("warm-up request", requests[1].prompts, 0)]
+            for number, (made, round_) in enumerate(zip(timed, others), 1):
+                asked += [(f"request {number}", made.prompts, 0)]
+                asked += [(f"prompt {index + 2} of the cell, round {number}", other.prompts, index + 1) for index, other in enumerate(round_)]
+            asked += [("traced request", traced.prompts, 0), *([("replayed traced request", again.prompts, 0)] if again is not None else [])]
+            recorded_ids = [[int(token) for token in ids] for ids in prompt_ids]
+            differing = next((label for label, fed, index in asked if any(prompt.tolist() != recorded_ids[index] for prompt in fed)), None)
+            if differing is not None:
+                held, missing = f"FAIL ({differing}, prompt ids)", NOT_THE_PROMPT
         for number, made in enumerate([*timed, traced, *([again] if again is not None else [])], 1):
             who = f"request {number}" if made.kind == "timed" else ("traced request" if made.kind == "traced" else "replayed traced request")
             differs = next((index for index, read in enumerate(made.ids) if read != checked.ids[index]), None)

@@ -9209,6 +9209,54 @@ def test_the_performance_mode_with_draft_tokens_on_a_benchmark_card_to_its_last_
 
 
 @pytest.mark.cpu_only_test
+def test_the_performance_mode_with_draft_tokens_on_a_benchmark_card_renders_no_prompt_behind_the_load(monkeypatch, capsys, tmp_path):
+    """The performance mode with draft tokens is handed the ids the run recorded before the load, and its requests render
+    and tokenize nothing: its time to first token starts at the request handed to the session.  ``main()`` on a cell
+    with draft tokens, on a checkpoint whose chat template prints the time (``strftime_now``), with the ids digest of
+    both prompts pinned and the time moved during the load: nothing reads the template behind the first load, the run
+    is ``[02] PASS`` with the cell's rate, and the report's prompt is the one the section records.  So a text that
+    moves behind the run's own read of its prompts cannot make a request of this mode another prompt."""
+    from test_model_samples_text import (
+        CARD_PROMPTS,
+        WORDS,
+        _card_file,
+        _checkpoint_directory,
+        _ids_digest,
+        _stated_clock,
+        _template_that_prints_the_time,
+    )
+
+    from model_samples import observe
+
+    monkeypatch.setattr(observe, "TOOL", "a-driver-tool-this-machine-does-not-have")  # the observation asks nothing of the machine the test runs on
+    directory = _checkpoint_directory(tmp_path / "tiny-checkpoint", drafter=True)
+    _template_that_prints_the_time(directory)
+    clock, renders, at_load = _stated_clock(monkeypatch)
+    clock["behind_the_load"] = 6
+    recorded = {"nines": [7, 9, 9, 4], "pi": [3, 1, 4, 1, 5, 4]}  # the words of each prompt and the word of the minute, 4
+    prompts = {name: {**CARD_PROMPTS[name], "ids_sha256": _ids_digest(ids)} for name, ids in recorded.items()}
+    listed = json.dumps(list(range(0, WORDS + 1, 2))).encode()
+    cell = {"prompts": ["nines", "pi"], "new_tokens": 11, "sampling": "greedy", "draft_tokens": 3, "statistic": "median_of_medians"}
+    cell["draft_list"] = {"file": "list.json", "sha256": hashlib.sha256(listed).hexdigest()}
+    card = _card_file(tmp_path / "cards", prompts, {"drafted": cell})
+    (tmp_path / "cards" / "list.json").write_bytes(listed)
+    monkeypatch.chdir(tmp_path)
+    of_cell = ["--model", str(directory), "--stack", "native", "--benchmark-card", str(card), "--benchmark-cell", "drafted"]
+    mode = [*of_cell, "--perf", "--perf-requests", "2", "--perf-warmup", "4", "--perf-report", "report.json", "--dump-tokens", "timed.json"]
+    code, lines, _ = _speculative_run(monkeypatch, capsys, mode)
+    assert (code, lines[-1]) == (0, "[02] PASS"), lines[-6:]
+    assert at_load and set(renders) == {4} and len(renders) == at_load[0] == 2, "one read of the template per prompt, each in front of the first load"
+    assert clock["minute"] == 6, "the text did move: a render behind the load would have made another prompt"
+    data = json.loads((tmp_path / "report.json").read_text())
+    block = data["benchmark_card"]
+    assert data["checks"]["timed_requests"] == "PASS" and block["reason"] is None
+    assert block["tokens_per_second"] == pytest.approx(1000 / block["time_per_output_token_ms"])
+    assert [prompt["ids_sha256"] for prompt in block["prompts"]] == [_ids_digest(recorded["nines"]), _ids_digest(recorded["pi"])]
+    assert (data["protocol"]["prompt"]["tokens"], data["protocol"]["prompt"]["ids_sha256"]) == (4, _ids_digest(recorded["nines"]))
+    assert json.loads((tmp_path / "timed.json").read_text())["runs"][0]["prompt_ids"] == [recorded["nines"]]
+
+
+@pytest.mark.cpu_only_test
 def test_the_speculative_sample_on_native_to_its_last_line(monkeypatch, capsys):
     """``main()`` of a run with draft tokens with ``--stack native``, on stand-in providers and the stand-in profiler,
     to its last line.  The kernel check runs without a flag, on whole steps -- the lookups of the drafter's passes and

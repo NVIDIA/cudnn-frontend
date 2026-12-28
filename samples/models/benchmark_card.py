@@ -31,8 +31,9 @@ An id is 1 to 60 of the characters ``A-Z a-z 0-9 _ . -``.  ``messages`` is what 
 list of token ids in a file beside the card (a plain file name) with the SHA-256 of that file's bytes.
 
 What two JSON readers take differently is refused as well, by name: a name written twice in one object (one reader
-keeps the first, another the last), ``NaN``, ``Infinity`` and a number beyond a 64-bit float (no JSON value), and
-text of a prompt that has no UTF-8 bytes (an escape of half a surrogate pair), over which no digest can be formed.
+keeps the first, another the last), ``NaN``, ``Infinity`` and a number written with a fraction or an exponent that is
+beyond a 64-bit float (no JSON value; a whole number is read at any size), and text of a prompt that has no UTF-8
+bytes (an escape of half a surrogate pair), over which no digest can be formed.
 
 ``new_tokens`` is **forced**: every request makes exactly that count of new tokens, and an end token does not end it.
 What a reader does with the end tokens while it forces a count is not named by a cell, and it changes the tokens a
@@ -123,6 +124,8 @@ LINES = {
     "statistic": "statistic: {statistic}: {definition}",
 }
 NOT_PINNED = "not pinned"  # in the place of a pinned ids digest, on the line of a prompt the card pins none for
+NESTED = "the file nests its values deeper than this reader follows"  # of a card and of a result file alike
+NOT_STATED = "the stop is not stated"  # on the line of a result none of whose prompts carries a stop
 _ID = re.compile(r"[A-Za-z0-9_.-]{1,60}")
 _HEX = re.compile(r"[0-9a-f]{64}")
 
@@ -323,7 +326,8 @@ def _cell(where: str, cell_id: str, value, prompts: dict) -> Cell:
 def _loaded(where: str, text: str):
     """The JSON value of a card's text.  What two JSON readers take differently is a ``CardError`` that names it, not a
     value: a name written twice in one object (one reader keeps the first, another the last -- two benchmarks under one
-    card digest), ``NaN`` and ``Infinity`` (no JSON value), and a number beyond a 64-bit float (read as infinity)."""
+    card digest), ``NaN`` and ``Infinity`` (no JSON value), and a number written with a fraction or an exponent that is
+    beyond a 64-bit float (read as infinity).  A whole number is read at any size."""
 
     def named_once(pairs):
         held = {}
@@ -355,6 +359,8 @@ def parse(data: bytes, file: str, folder: str = "") -> Card:
         body = _loaded(where, data.decode("utf-8"))
     except CardError:  # a name written twice, a number that is no JSON value: said by name
         raise
+    except RecursionError:  # values nested deeper than the interpreter follows
+        raise CardError(f"{where}: {NESTED}") from None
     except ValueError as error:  # bytes that are not text, text that is not JSON
         raise CardError(f"{where}: the file does not hold JSON ({error})") from None
     held = _fields(where, body, CARD_FIELDS)
@@ -526,8 +532,10 @@ class Resolved:
         ``span_ms`` from its first new token to its last, ``steps`` its steps behind the first new token, ``new_ids`` its
         new ids.  Per prompt: the stop read from the ids, whether its rounds made one list of ids, and per round the
         span, the steps, tokens a step, ms a step and ms a token; of the cell: its statistics from those spans.
-        ``rate_missing``: why the run states no rate (``""``: it states one); ``sequences``: as in ``result``."""
-        prompts, intervals = [], []
+        ``rate_missing``: why the run states no rate (``""``: it states one); ``sequences``: as in ``result``.
+        ``every_request_made_the_cells_new_tokens`` is held on every request of every round: the stop of a prompt is
+        read from its first round, and a later round of another count would not show there."""
+        prompts, intervals, counted = [], [], True
         for index, prompt in enumerate(self.prompts_run):
             made = [one[index] for one in rounds]
             count = len(made[0]["new_ids"]) - 1
@@ -542,16 +550,16 @@ class Resolved:
                 "ms_per_token": statistics.median(span / count for span in spans),
             }
             agree = all(one["new_ids"] == made[0]["new_ids"] for one in made)
+            counted = counted and all(len(one["new_ids"]) == self.cell.new_tokens for one in made)  # every round, not the first alone
             prompts.append({**prompt, "stop": end_id_read(made[0]["new_ids"], end_ids), "rounds_agree": agree, **timing})
         stats = cell_statistics([[one["span_ms"] for one in made] for made in rounds], intervals, self.cell.statistics())
         value = stats[self.cell.statistic]["time_per_output_token_ms"]
-        held = all(prompt["stop"]["new_ids"] == self.cell.new_tokens for prompt in prompts)
         block = {
             **self.identity(),
             "sequences": [int(count) for count in sequences],
             "rounds": len(rounds),
             "prompts": prompts,
-            "every_request_made_the_cells_new_tokens": held,
+            "every_request_made_the_cells_new_tokens": counted,
             "statistics": stats,
             "statistic": self.cell.statistic,
             "time_per_output_token_ms": value,
@@ -597,13 +605,18 @@ def batch_text(sequences) -> str:
 
 def read_result(path: str) -> Tuple[str, Optional[dict]]:
     """``(the file's own name, its benchmark_card field)`` of a result file a run wrote.  ``CardError`` for a file that
-    cannot be read, that holds no JSON object, or that has no such field: a result of a version without the word."""
+    cannot be read, that holds no JSON object, or that has no such field: a result of a version without the word.  What
+    ``table`` reads of the field is held here too, so a file that a run of this program did not write is refused in a
+    sentence and never ends in a traceback: ``prompts``, where the field has it, is a list of objects that each name
+    their prompt by an ``id``, and a field that states a time per token states the ``rounds`` it is formed over."""
     file = os.path.basename(os.path.normpath(path))
     try:
         with open(path, "rb") as stream:
             data = json.loads(stream.read().decode("utf-8"))
     except OSError as error:
         raise CardError(f"{file}: {error.strerror or type(error).__name__}") from None
+    except RecursionError:
+        raise CardError(f"{file}: {NESTED}") from None
     except ValueError as error:
         raise CardError(f"{file}: the file does not hold JSON ({error})") from None
     if not isinstance(data, dict) or "benchmark_card" not in data:
@@ -617,6 +630,12 @@ def read_result(path: str) -> Tuple[str, Optional[dict]]:
                 raise CardError(f'{file}: "benchmark_card" has no field "{name}": it does not name its benchmark')
         if block["format"] != FORMAT:
             raise CardError(f'{file}: "benchmark_card": "format": {_shown(block["format"])} is not read by this version, which reads {FORMAT}')
+        prompts = block.get("prompts", [])
+        if not isinstance(prompts, list) or not all(isinstance(prompt, dict) and isinstance(prompt.get("id"), str) for prompt in prompts):
+            raise CardError(f'{file}: "benchmark_card": "prompts" is not a list of JSON objects that each name their prompt by an "id"')
+        rounds = block.get("rounds")
+        if (rounds is not None or block.get("time_per_output_token_ms") is not None) and (type(rounds) is not int or rounds < 1):
+            raise CardError(f'{file}: "benchmark_card": "rounds": {_shown(rounds)} is not a whole number from 1: a time per token is formed over rounds')
     return file, block
 
 
@@ -628,7 +647,8 @@ def table(paths: Sequence[str]) -> List[dict]:
     A row carries what a reader needs before it reads the figure as the cell's: ``rounds`` (the figure is formed over
     them, and they are the run's, not the cell's); ``reason`` (why the run states no rate: a check of it did not hold),
     ``rounds_agree`` and ``every_request_made_the_cells_new_tokens`` of a timed result; and the stop read from the new
-    ids -- ``end_id_among_new_ids``, the prompts whose new ids hold an end id, and ``no_new_ids``, those that made none."""
+    ids -- ``end_id_among_new_ids``, the prompts whose new ids hold an end id, ``no_new_ids``, those that made none, and
+    ``stop_stated``, whether any prompt of the result carries a stop at all."""
     rows = []
     for path in paths:
         file, block = read_result(path)
@@ -640,6 +660,7 @@ def table(paths: Sequence[str]) -> List[dict]:
         prompts = block.get("prompts") or []
         row["end_id_among_new_ids"] = [prompt["id"] for prompt in prompts if (prompt.get("stop") or {}).get("end_id_among_new_ids")]
         row["no_new_ids"] = [prompt["id"] for prompt in prompts if prompt.get("stop") is None]
+        row["stop_stated"] = any(prompt.get("stop") is not None for prompt in prompts)  # False: nothing to read an end id from
         row["rounds_agree"] = all(prompt.get("rounds_agree") for prompt in prompts) if "rounds" in block else None
         carried = ("statistic", "time_per_output_token_ms", "tokens_per_second", "rounds", "reason", "every_request_made_the_cells_new_tokens")
         rows.append({**row, **{key: block.get(key) for key in carried}})
@@ -661,7 +682,8 @@ def table_lines(rows: Sequence[dict]) -> List[str]:
     """The print of ``table``: one line per result, a result without a card labelled ``DIAGNOSTIC`` in the place of a cell.
     A timed result says its figure with the rounds it is formed over -- or, where the run states no rate, the run's
     reason in the place of the figure: a run whose check did not hold has no figure of the cell -- and every result
-    of a card says whether an end id is among its new ids."""
+    of a card says whether an end id is among its new ids, or that it states no stop (``NOT_STATED``): a result that
+    carries no stop is never said to hold no end id."""
     lines = []
     for row in rows:
         if row["label"] == DIAGNOSTIC:
@@ -679,6 +701,7 @@ def table_lines(rows: Sequence[dict]) -> List[str]:
                     figure += " (NOT one list of the cell's new tokens per prompt: rounds_agree, every_request_made_the_cells_new_tokens)"
         ended, none = row.get("end_id_among_new_ids") or [], row.get("no_new_ids") or []
         stop = f"an end id among the new ids of {', '.join(ended)}" if ended else "no end id among the new ids"
+        stop = stop if row.get("stop_stated", True) else NOT_STATED  # a row made by hand without the key: as before
         stop += f" (no new ids of {', '.join(none)})" if none else ""
         batch = batch_text(row.get("sequences"))
         named = f"card sha256 {row['card_sha256'][:12]}, cell sha256 {row['cell_sha256'][:12]}{', ' + batch if batch else ''}"

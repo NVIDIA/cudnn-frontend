@@ -666,8 +666,9 @@ sentence.
 is missing and a field the format does not have are both errors that name it -- nothing in a card is ignored, because
 a field one reader skipped is a benchmark two readers do not share. What two JSON readers take differently is refused
 the same way, by name: a name written twice in one object (one reader keeps the first, another the last), `NaN`,
-`Infinity` and a number beyond a 64-bit float (none is a JSON value), and text of a prompt that has no UTF-8 bytes --
-an escape of half a surrogate pair -- over which no digest can be formed.
+`Infinity` and a number written with a fraction or an exponent that is beyond a 64-bit float (none is a JSON value),
+and text of a prompt that has no UTF-8 bytes -- an escape of half a surrogate pair -- over which no digest can be
+formed. A whole number is read at any size. A file nested deeper than the reader follows is refused in a sentence.
 
 ```
 {"format": "model-sample-benchmark-card/1",
@@ -694,7 +695,8 @@ card's list and is refused before anything is read of the checkpoint. A cell nam
 What a reader does with the end tokens while it forces a count -- decodes past one it chose, or keeps them out of
 the token choice -- is not named by a cell, and it changes the tokens a request makes. So a result states it: per
 prompt, whether an end id is among the new ids and where (`stop`), read from the ids and from nothing else, and the
-reader of results says it in every row. Two results of one cell digest that differ there decoded under two rules.
+reader of results says it in every row. Two results of one cell digest that differ there may have decoded under
+two rules: hold the stop before the figures.
 
 **The digests** are lower-case hex SHA-256.
 
@@ -735,7 +737,7 @@ of what was typed. Otherwise the field holds
 | `sequences` | the sequence counts of the run, as run. A cell is one request at a time, `[1]`; a plain run of more sequences (`--sequences N`) is a fixed batch of every prompt, started together, and its lines say so: the same cell by its digest, another run |
 | `prompts` | per prompt of the cell, in order: `id`, `tokens` and `ids_sha256` of the ids it became, `chat_template_kwargs` as run, and `stop` -- the stop read from its new ids and from nothing else: `new_ids`, `new_ids_sha256`, `end_id_among_new_ids`, and `first_end_id_position` counted from 1 (`null` where no end id is among them) |
 | in the performance mode, per prompt | `span_ms` and `steps` of every round, `intervals`, `rounds_agree` (its rounds made one list of ids), and the medians over its rounds of `tokens_per_step`, `ms_per_step` and `ms_per_token` -- with draft tokens a step yields several tokens, so the last two differ |
-| in the performance mode, of the cell | `rounds`; `statistics`: per statistic its `definition`, `unit`, `time_per_output_token_ms` and the per-prompt medians or per-round medians it was formed from; `statistic`, `time_per_output_token_ms` and `tokens_per_second` of the one the cell names (`null` with a `reason` where the run states no rate); `every_request_made_the_cells_new_tokens` |
+| in the performance mode, of the cell | `rounds`; `statistics`: per statistic its `definition`, `unit`, `time_per_output_token_ms` and the per-prompt medians or per-round medians it was formed from; `statistic`, `time_per_output_token_ms` and `tokens_per_second` of the one the cell names (`null` with a `reason` where the run states no rate); `every_request_made_the_cells_new_tokens`, held on every request of every round |
 | `lines` | what the run printed of its benchmark |
 
 **In the performance mode** a cell of several prompts is timed in rounds: every prompt of the cell is one timed
@@ -743,8 +745,13 @@ request a round, in the cell's order, each from the state zeroed in place, and `
 rounds. The checked request, the warm-up request and the traced request are the cell's first prompt, and so is every
 line and every section a run without a card has -- the reference checks, the kernel check, the time to first token,
 the per-kernel table; the checks also hold that the rounds of every other prompt made one list of tokens, and a run
-in which they did not prints no rate. The report says the cell's figure under `benchmark card`, the statistic the
-cell names first. A run says before the load which benchmark it is, in one line with both digests.
+in which they did not prints no rate. Every request of the mode renders and tokenizes its prompt for itself, behind
+the read that recorded the prompt's ids and held a pinned digest, and a chat template may print the time: the checks
+hold what every request made against the ids recorded for its prompt, and a run in which one made other ids fails
+that statement and prints no rate -- `not printed: a request did not run the ids its prompt became before the load`.
+The result keeps the digest that was recorded; nothing is corrected. (With draft tokens the mode is handed those
+ids and renders nothing.) The report says the cell's figure under `benchmark card`, the statistic the cell names
+first. A run says before the load which benchmark it is, in one line with both digests.
 
 **Two readers.** A second reader of a card -- a client written for another program -- derives from the same file
 the same benchmark. `benchmark_card.protocol_lines(card, cell)` is the print of what the program's reader derived:
@@ -779,7 +786,9 @@ results of two cards in one table are refused. A row of a timed result carries t
 formed over -- the rounds are the run's (`--perf-requests`), not the cell's -- and its line says the figure with
 them. Where the run states no rate, because a check of it did not hold, the line says `no figure of` the statistic
 and the run's `reason` in the place of the figure: such a run has no figure of the cell. Every row of a card says
-whether an end id is among the new ids, and of which prompts (`end_id_among_new_ids`).
+whether an end id is among the new ids, and of which prompts (`end_id_among_new_ids`); a result none of whose
+prompts carries a stop says `the stop is not stated`, never that it holds no end id. A file that a run of this
+program did not write is refused in a sentence where its `prompts` or its `rounds` are not what a result holds.
 
 **The example card**, `benchmark_card_example.json`, shows the format on two prompts the family README already
 uses -- the program's default prompt and the request of its `--messages` example, template option included -- in

@@ -20,7 +20,8 @@ FILE --benchmark-cell ID`` of ``samples/models/run.py``).
 * the statistics: both forms from one set of spans, on constructed spans; per prompt tokens a step and ms a step; the
   stop read from the new ids;
 * the reader of a result: a result without a card is labelled ``DIAGNOSTIC``, results of two cards share no table; a
-  run that states no rate gets its reason in the place of a figure, and every row says the stop read from the new ids.
+  run that states no rate gets its reason in the place of a figure, and every row says the stop read from the new ids
+  or that none is stated; a file no run writes is refused in a sentence.
 
 No GPU, no checkpoint, no PyTorch: the module and the flags import the standard library only.  The runs of a card --
 the prompts as ids, the report of the performance mode -- are tested beside the harness of each
@@ -247,11 +248,12 @@ def test_a_file_that_is_no_card_and_a_cell_the_card_does_not_hold_are_refused(tm
 def test_what_two_json_readers_take_differently_is_refused_by_name(tmp_path, capsys):
     """Nothing in a card is ignored, and a card means one thing to every reader.  A name written twice in one JSON object
     -- a field of a cell, a cell id, a prompt id, a field of a prompt, a name inside a message -- is kept once by every
-    reader, the first by one and the last by another: refused with the name.  ``NaN``, ``Infinity`` and a number beyond
-    a 64-bit float are no JSON values and would be written into the canonical form: refused.  Text of a prompt that has
-    no UTF-8 bytes (an escape of half a surrogate pair) has no digest: refused where the card is read, with the prompt
-    named, not where a run forms the digest.  A draft list under a name no file can have is refused when the cell is
-    resolved.  Each is one sentence, and through the flags a usage error."""
+    reader, the first by one and the last by another: refused with the name.  ``NaN``, ``Infinity`` and a number
+    written with a fraction or an exponent that is beyond a 64-bit float are no JSON values and would be written into
+    the canonical form: refused (a whole number is read at any size).  Text of a prompt that has no UTF-8 bytes (an
+    escape of half a surrogate pair) has no digest: refused where the card is read, with the prompt named, not where a
+    run forms the digest.  A draft list under a name no file can have is refused when the cell is resolved.  A file
+    nested deeper than the reader follows is refused too.  Each is one sentence, and through the flags a usage error."""
     import benchmark_card
 
     whole = json.dumps(_card())
@@ -295,6 +297,11 @@ def test_what_two_json_readers_take_differently_is_refused_by_name(tmp_path, cap
     (tmp_path / "card.json").write_text(changed('"new_tokens": 257', '"new_tokens": 257, "new_tokens": 5'), encoding="utf-8")
     said = _usage_error(capsys, ["--model", "checkpoint", "--benchmark-card", tmp_path / "card.json", "--benchmark-cell", "plain"])
     assert said == f'--benchmark-card card.json: the name "new_tokens" {twice}'
+    # values nested deeper than the interpreter follows: one sentence where the card is read, and a usage error through the flags
+    deep = changed('"enable_thinking": false', '"enable_thinking": ' + "[" * 100_000 + "]" * 100_000)
+    nested = "--benchmark-card card.json: the file nests its values deeper than this reader follows"
+    assert refused(deep) == nested
+    assert _usage_error(capsys, ["--model", "checkpoint", "--benchmark-card", tmp_path / "card.json", "--benchmark-cell", "plain"]) == nested
     # what IS text and what IS a number stays a card: a whole surrogate pair, a float, a whole number of any size
     kept = changed('"content": "Why is the sky blue?"', '"content": "Why \\ud83d\\ude00 ?"').replace(
         '"enable_thinking": false', '"budget": 0.5, "seed": 1' + "0" * 30
@@ -411,6 +418,22 @@ def test_the_two_flags_go_together_need_a_checkpoint_and_a_card_that_is_one(tmp_
     short["cells"]["plain"]["new_tokens"] = 2
     arguments = ["--model", "checkpoint", "--benchmark-card", _written(tmp_path, short, "short.json"), "--benchmark-cell", "plain"]
     assert _usage_error(capsys, [*arguments, "--perf"]) == "--benchmark-cell plain: 2 new tokens; --perf times a request of 3 new tokens or more"
+
+
+def test_a_count_of_the_mode_that_is_refused_beside_a_card_names_no_flag_the_card_refuses(tmp_path, capsys):
+    """The counts of the performance mode a card run takes are flags of the run (``--perf-warmup``, ``--perf-requests``,
+    ``--perf-trace-records``); its steps are the cell's, and ``--perf-steps`` is a usage error beside a card.  So the
+    sentence that refuses a count that is no positive integer lists, beside a card, the flags the run takes and not
+    the one the card refuses -- for a plain cell and for a cell with draft tokens.  Without a card it is as it was."""
+    card = _written(tmp_path)
+    of_cell = ["--model", "checkpoint", "--benchmark-card", card, "--benchmark-cell"]
+    plain, draft = "--perf-warmup, --perf-requests and --perf-trace-records take positive integers", "--perf-warmup and --perf-requests take positive integers"
+    for typed in (["--perf-warmup", "0"], ["--perf-requests", "0"], ["--perf-trace-records", "0"]):
+        assert _usage_error(capsys, [*of_cell, "plain", "--perf", *typed]) == plain, typed
+    for typed in (["--perf-warmup", "0"], ["--perf-requests", "0"]):
+        assert _usage_error(capsys, [*of_cell, "draft", "--perf", *typed]) == draft, typed
+    assert _usage_error(capsys, ["--perf", "--perf-warmup", "0"]) == plain + ", --perf-steps an integer from 2"
+    assert _usage_error(capsys, ["--draft-tokens", "5", "--perf", "--perf-requests", "0"]) == draft + ", --perf-steps an integer from 2"
 
 
 def test_what_the_cell_names_stands_where_the_flags_that_would_name_it_stand(tmp_path, capsys):
@@ -719,12 +742,52 @@ def test_the_result_of_the_performance_mode_names_the_cell_and_gives_per_prompt_
     other[1][2]["new_ids"] = [31, 32, 33, 34]
     differing = resolved.timed_result(other, [end])
     assert [prompt["rounds_agree"] for prompt in differing["prompts"]] == [True, True, False]
+    assert differing["every_request_made_the_cells_new_tokens"] is False, "a round behind the first made four ids in a cell of five"
     short = resolved.timed_result([[dict(one, new_ids=one["new_ids"][:4]) for one in rounds[0]]], [end])
     assert short["every_request_made_the_cells_new_tokens"] is False and short["prompts"][0]["intervals"] == 3
     # the cell that names the sum of spans is given that one alone
     alone = _resolved_small(tmp_path / "alone", "sum_of_spans").timed_result(rounds, [end])
     assert list(alone["statistics"]) == ["sum_of_spans"] and alone["time_per_output_token_ms"] == pytest.approx(94 / 12)
     assert alone["lines"][1] == "3 prompts x 2 rounds of 5 new tokens: sum_of_spans 7.833 ms per token (127.7 tokens/s)" and len(alone["lines"]) == 3
+
+
+def test_the_count_of_new_tokens_is_held_on_every_request_of_every_round(tmp_path):
+    """``every_request_made_the_cells_new_tokens`` says what its name says.  The stop of a prompt is read from its first
+    round, so a count read from the stop would miss a later round: in a cell of five new tokens, three prompts and
+    three rounds, a request of four ids -- or of six -- in ANY round of ANY prompt makes the statement false, while the
+    stop of that prompt still says five where the round is not the first.  Other ids of the same count leave it true
+    and are said by ``rounds_agree``: the two say two things.  The reader of results carries both into the row and
+    says them on the line."""
+    import benchmark_card
+
+    resolved = _resolved_small(tmp_path)
+    new = [[11, 12, 13, 14, 15], [21, 22, 23, 24, 25], [31, 32, 33, 34, 35]]
+    rounds = [[{"span_ms": 40.0 + round_, "steps": 4, "new_ids": list(ids)} for ids in new] for round_ in range(3)]
+    whole = resolved.timed_result(rounds, [])
+    assert whole["every_request_made_the_cells_new_tokens"] is True and all(prompt["rounds_agree"] for prompt in whole["prompts"])
+    for round_ in range(3):
+        for prompt in range(3):
+            for ids in (new[prompt][:4], [*new[prompt], 99]):  # one id fewer than the cell's count, and one more
+                changed = copy.deepcopy(rounds)
+                changed[round_][prompt]["new_ids"] = ids
+                block = resolved.timed_result(changed, [])
+                assert block["every_request_made_the_cells_new_tokens"] is False, (round_, prompt, len(ids))
+                assert block["prompts"][prompt]["stop"]["new_ids"] == (len(ids) if round_ == 0 else 5), "the stop is the first round's"
+                assert [one["rounds_agree"] for one in block["prompts"]] == [index != prompt for index in range(3)]
+            same_count = copy.deepcopy(rounds)
+            same_count[round_][prompt]["new_ids"] = [*new[prompt][:4], 77]  # another last id, the cell's count
+            block = resolved.timed_result(same_count, [])
+            assert block["every_request_made_the_cells_new_tokens"] is True, (round_, prompt)
+            assert [one["rounds_agree"] for one in block["prompts"]] == [index != prompt for index in range(3)]
+    # the case of the review: the third prompt makes four ids in round two of a five-token cell
+    short = copy.deepcopy(rounds[:2])
+    short[1][2]["new_ids"] = new[2][:4]
+    block = resolved.timed_result(short, [])
+    assert (block["every_request_made_the_cells_new_tokens"], block["prompts"][2]["rounds_agree"], block["prompts"][2]["stop"]["new_ids"]) == (False, False, 5)
+    (tmp_path / "short.json").write_text(json.dumps({"benchmark_card": block}))
+    (row,) = benchmark_card.table([str(tmp_path / "short.json")])
+    assert (row["every_request_made_the_cells_new_tokens"], row["rounds_agree"]) == (False, False)
+    assert "(NOT one list of the cell's new tokens per prompt: rounds_agree, every_request_made_the_cells_new_tokens)" in benchmark_card.table_lines([row])[0]
 
 
 def test_the_result_of_a_run_without_timings_names_the_cell_and_reads_the_stop_from_the_ids(tmp_path):
@@ -886,3 +949,57 @@ def test_the_reader_of_results_gives_a_run_without_a_rate_its_reason_and_every_r
     # one round is said as one round
     single = benchmark_card.table_lines(benchmark_card.table([written("single.json", resolved.timed_result(rounds[:1], [end]))]))[0]
     assert " tokens/s over 1 round; an end id among the new ids of accents, sky" in single
+
+
+def test_the_reader_of_results_refuses_what_no_run_writes_and_says_where_the_stop_is_not_stated(tmp_path):
+    """The reader of results holds what it reads of a file before it reads it.  A file that a run of this program did
+    not write -- ``prompts`` that is no list, an entry of it that is no object or names no prompt, a time per token
+    without the rounds it is formed over, rounds that are no count, values nested deeper than the reader follows --
+    is refused in one sentence that names the file by its own name, never a traceback.  A result that names its
+    benchmark and carries no stop -- the identity alone, or prompts that made no ids -- is a row, and its line says
+    that the stop is not stated: it is never said to hold no end id."""
+    import benchmark_card
+
+    resolved = _resolved_small(tmp_path)
+    block = resolved.timed_result([[{"span_ms": 40.0, "steps": 4, "new_ids": [1, 2, 3, 4, 5]}] * 3], [])
+    identity = resolved.identity()
+
+    def lines(name, value):
+        (tmp_path / name).write_text(json.dumps({"benchmark_card": value}))
+        return benchmark_card.table_lines(benchmark_card.table([str(tmp_path / name)]))
+
+    def refused(value) -> str:
+        with pytest.raises(benchmark_card.CardError) as said:
+            lines("other.json", value)
+        assert str(tmp_path) not in str(said.value) and "\n" not in str(said.value), "one sentence, the file by its own name"
+        return str(said.value)
+
+    listed = 'other.json: "benchmark_card": "prompts" is not a list of JSON objects that each name their prompt by an "id"'
+    for prompts in ([{"stop": block["prompts"][0]["stop"]}], [1], "x", {"id": "sky"}, [{"id": 7}], None):
+        assert refused({**block, "prompts": prompts}) == listed, prompts
+    formed = "is not a whole number from 1: a time per token is formed over rounds"
+    assert refused({key: value for key, value in block.items() if key != "rounds"}) == f'other.json: "benchmark_card": "rounds": null {formed}'
+    for rounds, shown in ((0, "0"), (True, "true"), (2.0, "2.0"), ("2", '"2"')):
+        assert refused({**block, "rounds": rounds}) == f'other.json: "benchmark_card": "rounds": {shown} {formed}', rounds
+    assert refused({**identity, "rounds": "two"}) == f'other.json: "benchmark_card": "rounds": "two" {formed}', "also where no time is stated"
+    (tmp_path / "deep.json").write_text('{"benchmark_card": ' + "[" * 100_000 + "]" * 100_000 + "}")
+    with pytest.raises(benchmark_card.CardError) as said:
+        benchmark_card.table([str(tmp_path / "deep.json")])
+    assert str(said.value) == "deep.json: the file nests its values deeper than this reader follows"
+    # what a run writes is read as before
+    named = f"BENCHMARK cell rounds (card sha256 {block['card_sha256'][:12]}, cell sha256 {block['cell_sha256'][:12]})"
+    assert lines("timed.json", block) == [
+        f"timed.json: {named}: median_of_medians 10.000 ms per token, 100.0 tokens/s over 1 round; no end id among the new ids"
+    ]
+    # a result that carries no stop: the identity alone, no prompts, prompts that made no ids
+    assert lines("identity.json", identity) == [f"identity.json: {named}; the stop is not stated"]
+    assert lines("empty.json", {**identity, "prompts": []}) == [f"empty.json: {named}; the stop is not stated"]
+    silent = resolved.result([], [])
+    assert [prompt["stop"] for prompt in silent["prompts"]] == [None, None, None]
+    assert lines("silent.json", silent) == [f"silent.json: {named}; the stop is not stated (no new ids of product, accents, sky)"]
+    (row,) = benchmark_card.table([str(tmp_path / "silent.json")])
+    assert (row["stop_stated"], row["end_id_among_new_ids"], row["no_new_ids"]) == (False, [], ["product", "accents", "sky"])
+    # one prompt with a stop is a stop stated: the others are named as before
+    partly = resolved.result([[5, 6, 7, 8, 9]], [])
+    assert lines("partly.json", partly) == [f"partly.json: {named}; no end id among the new ids (no new ids of accents, sky)"]
+    assert benchmark_card.table([str(tmp_path / "partly.json")])[0]["stop_stated"] is True

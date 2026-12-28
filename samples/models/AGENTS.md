@@ -1279,8 +1279,9 @@ card") is one file that defines a benchmark for this program and for any other r
 - Nothing in a card is ignored: a missing field and a field the format does not have are both refused by name, in every
   object of the file. A reader that skips a field it does not know runs another benchmark under the same digest. The
   same holds for what two JSON readers take differently: a name written twice in one object, `NaN`, `Infinity`, a
-  number beyond a 64-bit float, text without UTF-8 bytes. Refuse each where the card is read, never where a run first
-  forms a digest. Detector: `test_what_two_json_readers_take_differently_is_refused_by_name`.
+  number written with a fraction or an exponent that is beyond a 64-bit float, text without UTF-8 bytes. Refuse each
+  where the card is read, never where a run first forms a digest. Detector:
+  `test_what_two_json_readers_take_differently_is_refused_by_name`.
 - Equal digests do not show that two readers derived one benchmark: compare what each DERIVED. The second reader of the
   host test is written from the README's description and from no name of the module -- the wording of its lines is
   read from the README's "Two readers", so a line the README does not hold cannot be compared -- and the comparison is
@@ -1290,7 +1291,10 @@ card") is one file that defines a benchmark for this program and for any other r
   what was typed, and a reader of results labels such a run and refuses results of two cards in one table. A new result
   file gets the field; a schema that gains it is a schema step, with the file of the version before refused by name.
   A reader of results never prints a figure for a run that states no rate: it prints the run's reason in its place.
-  Detector: `test_the_reader_of_results_gives_a_run_without_a_rate_its_reason_and_every_row_the_stop`.
+  Detector: `test_the_reader_of_results_gives_a_run_without_a_rate_its_reason_and_every_row_the_stop`. It holds what it
+  reads of a file before it reads it: a file no run of this program wrote ends in a sentence, never in a traceback,
+  and a result that carries no stop is not said to hold no end id. Detector:
+  `test_the_reader_of_results_refuses_what_no_run_writes_and_says_where_the_stop_is_not_stated`.
 - The stop of a request is read from its new ids -- is an end id among them, and where -- never from what the loop
   meant to do; the ids digest of every prompt is of the ids as run, and a digest the card pins is held before the load.
   The end ids of that read are the checkpoint's, on every path of the program. Detector:
@@ -1298,6 +1302,8 @@ card") is one file that defines a benchmark for this program and for any other r
 - An error of a card run names the cell, never a flag the card refuses: a count beyond the context length is the
   cell's, and the remedy the sentence offers is one the run takes (`--max-model-len`, `--perf-warmup`). Detector:
   `test_model_samples_text.py::test_a_count_of_a_cell_beyond_the_context_names_the_cell_and_no_flag_the_card_refuses`.
+  The same holds for a sentence that lists a family of flags: beside a card it lists the ones the run takes. Detector:
+  `test_a_count_of_the_mode_that_is_refused_beside_a_card_names_no_flag_the_card_refuses`.
 - The helper layer never imports the program's modules: the performance mode is handed the other prompts of the cell
   and a function that makes the section from the span, the steps and the new ids of every timed request, and the
   section carries its own lines, so the screen is still rendered from the file's data alone (rule 19).
@@ -1308,5 +1314,19 @@ card") is one file that defines a benchmark for this program and for any other r
   it was read, behind every timed request. A host run of the mode on a cell of several prompts found it; one prompt
   never enters the loop. Detector: `test_model_samples_perf.py::test_a_run_of_a_benchmark_card_times_every_prompt_of_the_cell_once_a_round`.
 - What the host cannot show of a card run of the performance mode: prompts behind the first on a stack that replays a
-  recorded step, and the mode with draft tokens through the program (no stand-in serves a drafter's rows). The mode's
-  own functions are held on the host for both; the program's path with draft tokens is a device row.
+  recorded step. The mode's own functions are held on the host for it. The program's path with draft tokens is held
+  on the host, on stand-ins, to its last line:
+  `test_model_samples_census.py::test_the_performance_mode_with_draft_tokens_on_a_benchmark_card_to_its_last_line`.
+- A digest that was held before the load says nothing of a request that renders behind it. The plain performance mode
+  renders and tokenizes in every request (the text path is inside its time to first token), and a chat template may
+  print the time: the ids a request ran are held against the ids the run recorded for its prompt, request by request,
+  and a run in which one differs states no rate. The rate is withheld and nothing is corrected: a result that moved
+  its digest to what ran would name another prompt under the card's pin. Rounds that agree with each other show
+  nothing here -- a template that moves once during the load makes every round the same other prompt. The mode with
+  draft tokens is handed the recorded ids and renders nothing. Detectors:
+  `test_model_samples_perf.py::test_perf_main_on_a_benchmark_card_holds_the_ids_every_request_ran_against_the_ids_it_recorded`,
+  `test_model_samples_census.py::test_the_performance_mode_with_draft_tokens_on_a_benchmark_card_renders_no_prompt_behind_the_load`.
+- A statement about every request is formed over every request. `every_request_made_the_cells_new_tokens` was read
+  from the stop of each prompt, which is the first round's: a later round of another count left it true. A test of
+  such a flag changes a round behind the first, and holds both sides -- false for another count, true for other ids
+  of the same count. Detector: `test_the_count_of_new_tokens_is_held_on_every_request_of_every_round`.

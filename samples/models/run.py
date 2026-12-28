@@ -752,6 +752,8 @@ def _plain_run(args) -> int:
                     observer=observer,
                     pass_tokens=pass_tokens,
                     further=[text_path(request) for request in requests[1:]] if card is not None else (),
+                    # every request renders and tokenizes for itself: the mode holds what each made against the ids the card recorded above
+                    prompt_ids=None if card is None else [ids.tolist() for ids, _, _ in sets],
                     card=None if card is None else (lambda rounds, missing: card.timed_result(rounds, text.eos_ids, missing, [session.sequences])),
                 )
                 ok, blocks_judged, produced = outcome.passed, outcome.judged, outcome.produced
