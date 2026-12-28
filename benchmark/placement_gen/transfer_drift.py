@@ -5,13 +5,17 @@
 Transfers lend by study id, so replacing a lent entry with a study the transfer never timed silently drops the borrower to the default.
 Keep the replaced entry in ``TRANSFER_RETAINED`` (or time the borrower and add the new study to the transfer).
 
-Usage: transfer_drift.py [base-ref]   (default origin/develop; compares the working tree's placement_table.py against base-ref's)"""
+Usage: transfer_drift.py [--lost-only] [base-ref]   (default origin/develop; compares the working tree's placement_table.py against
+base-ref's). Exits 1 when a borrower changed; with ``--lost-only`` only when one resolves to no entry at all, the form the pre-commit
+hook ``placement-transfer-drift`` runs against HEAD on a staged table: a borrower moved to another entry was put there by a transfer
+edit."""
 
 import importlib.util
 import os
 import subprocess
 import sys
 import tempfile
+import types
 
 TABLE_PATH = "python/cudnn/sdpa/placement_table.py"
 
@@ -35,6 +39,8 @@ def drift(old, new):
 
 
 def _load(path, name):
+    # The table imports cudnn only for lookups this tool never calls; a stub keeps the check free of the build and the GPU.
+    sys.modules.setdefault("cudnn", types.ModuleType("cudnn"))
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
@@ -43,18 +49,28 @@ def _load(path, name):
 
 
 def main(argv):
-    ref = argv[1] if len(argv) > 1 else "origin/develop"
+    args = argv[1:]
+    lost_only = "--lost-only" in args
+    args = [a for a in args if a != "--lost-only"]
+    ref = args[0] if args else "origin/develop"
     root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+    base = subprocess.run(["git", "show", f"{ref}:{TABLE_PATH}"], capture_output=True, text=True, cwd=root)
+    if base.returncode != 0:
+        print(f"{ref} has no {TABLE_PATH}; nothing to compare")
+        return 0
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
-        fh.write(subprocess.check_output(["git", "show", f"{ref}:{TABLE_PATH}"], text=True, cwd=root))
+        fh.write(base.stdout)
     try:
         changed = drift(borrowed(_load(fh.name, "_placement_base")), borrowed(_load(os.path.join(root, TABLE_PATH), "_placement_head")))
     finally:
         os.unlink(fh.name)
     for key, was, now in changed:
         print(f"{key}: {was} -> {now}")
-    print(f"{len(changed)} borrower(s) changed against {ref}")
-    return 1 if changed else 0
+    lost = [c for c in changed if c[2] is None]
+    print(f"{len(changed)} borrower(s) changed against {ref}, {len(lost)} left with no entry")
+    if lost_only and lost:
+        print("Keep each replaced lent entry in TRANSFER_RETAINED, or time the borrower and add the new study to its transfer.")
+    return 1 if (lost if lost_only else changed) else 0
 
 
 if __name__ == "__main__":
