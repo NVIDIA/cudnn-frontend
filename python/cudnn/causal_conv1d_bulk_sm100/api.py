@@ -172,9 +172,7 @@ def _channel_last_row_stride(
             f"(expected batch stride {sequence_length * effective_row_stride}, got {batch_stride})"
         )
     if effective_row_stride > n_channels and effective_row_stride % 8 != 0:
-        raise ValueError(
-            f"{name} padded row stride must be 16-byte-aligned (multiple of 8 BF16 elements), " f"got {effective_row_stride}"
-        )
+        raise ValueError(f"{name} padded row stride must be 16-byte-aligned (multiple of 8 BF16 elements), " f"got {effective_row_stride}")
     return effective_row_stride
 
 
@@ -516,6 +514,8 @@ class CausalConv1dBulkFwdSm100(APIBase):
                 self.use_vec8_schedule,
                 self.is_packed,
                 self.n_channels,
+                self.x_row_stride,
+                self.output_row_stride,
                 str(self.x_desc.dtype),
                 str(self.output_desc.dtype),
                 descs,

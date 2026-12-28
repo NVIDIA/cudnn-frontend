@@ -235,4 +235,3 @@ def test_cake_autograd_caches_plan_and_captures_cuda_graph(torch_cuda):
         torch.testing.assert_close(dw_cap, dw_ref, atol=0, rtol=0)
     finally:
         graph.reset()
-

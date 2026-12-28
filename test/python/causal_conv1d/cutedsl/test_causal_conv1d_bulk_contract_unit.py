@@ -541,3 +541,39 @@ def test_support_accepts_padded_channel_last_row_strides(monkeypatch):
     with pytest.raises(ValueError, match="channel-last"):
         api_bad_batch.check_support()
 
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_compile_cached_key_distinguishes_padded_row_strides(monkeypatch):
+    _, api_class, _ = _load_private_backend()
+    import contextlib
+    import cudnn.causal_conv1d_bulk_sm100.api as api_module
+
+    captured_keys = []
+
+    def fake_compile_cached(*args, **kwargs):
+        captured_keys.append(kwargs["cache_key"])
+        return object()
+
+    monkeypatch.setattr(api_module, "cutedsl_state", lambda: (True, None))
+    monkeypatch.setattr(api_module, "compile_cached", fake_compile_cached)
+    monkeypatch.setattr(api_module, "make_fake_stream", lambda **kwargs: object())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 3))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+
+    weight = torch.zeros(32, 4, dtype=torch.bfloat16)
+    x_contig = torch.zeros(1, 16, 32, dtype=torch.bfloat16)
+    y_contig = torch.empty(1, 16, 32, dtype=torch.bfloat16)
+    x_padded = torch.zeros(1, 16, 64, dtype=torch.bfloat16)[:, :, :32]
+    y_padded = torch.empty(1, 16, 64, dtype=torch.bfloat16)[:, :, :32]
+
+    for sample_x, sample_y in ((x_contig, y_contig), (x_padded, y_contig), (x_contig, y_padded)):
+        api = api_class(sample_x, weight, sample_y)
+        monkeypatch.setattr(api, "_require_cuda", lambda desc, name: None)
+        monkeypatch.setattr(api, "_make_fake_cute_tensor", lambda **kwargs: kwargs)
+        monkeypatch.setattr(api, "_make_fake_cute_tensor_from_desc", lambda desc, **kwargs: desc)
+        assert api.check_support()
+        api.compile()
+
+    assert len(set(captured_keys)) == 3

@@ -647,9 +647,7 @@ def test_invalid_cu_seqlens_fail_closed_in_fresh_process(case):
     ],
     ids=["vec8-dense-padded", "vec8-batched-bias-padded", "scalar-padded"],
 )
-def test_padded_channel_last_forward_matches_contiguous_and_captures_cuda_graph(
-    batch, tokens, channels, row_stride, offset, with_bias
-):
+def test_padded_channel_last_forward_matches_contiguous_and_captures_cuda_graph(batch, tokens, channels, row_stride, offset, with_bias):
     api_class = _load_class()
     generator = torch.Generator(device="cuda").manual_seed(20260910)
     parent = torch.randn(batch, tokens, row_stride, device="cuda", dtype=torch.bfloat16, generator=generator)
@@ -699,4 +697,3 @@ def test_padded_channel_last_forward_matches_contiguous_and_captures_cuda_graph(
         torch.testing.assert_close(out_padded, expected_replay, atol=3e-2, rtol=3e-2)
     finally:
         graph.reset()
-
