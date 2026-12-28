@@ -127,13 +127,19 @@ def _facts(kw) -> SdpaGraphFacts:
     out = {}
     for k, v in kw.items():
         if k.endswith("_t"):
-            # A declared operand: its geometry (and its dtype where that is not Q's) when recorded, else only its presence.
-            dtype = getattr(cudnn.data_type, v[2][3:]) if isinstance(v, list) and len(v) > 2 else q_dtype
-            out[k] = (
-                SimpleNamespace(get_dim=lambda d=tuple(v[0]): d, get_stride=lambda s=tuple(v[1]): s, get_data_type=lambda t=dtype: t)
-                if isinstance(v, list)
-                else SimpleNamespace()
-            )
+            # A declared operand: its geometry (plus its dtype where that is not Q's, and its ragged offset) when recorded,
+            # else only its presence.
+            if not isinstance(v, list):
+                out[k] = SimpleNamespace()
+                continue
+            extra = v[2:]
+            dtype = next((getattr(cudnn.data_type, x[3:]) for x in extra if isinstance(x, str)), q_dtype)
+            t = SimpleNamespace(get_dim=lambda d=tuple(v[0]): d, get_stride=lambda s=tuple(v[1]): s, get_data_type=lambda t=dtype: t)
+            ragged = next((x for x in extra if isinstance(x, dict)), None)
+            if ragged is not None:
+                t.ragged_offset = SimpleNamespace(get_data_type=lambda r=getattr(cudnn.data_type, ragged["ragged"][3:]): r)
+                t.get_ragged_offset_multiplier = lambda m=ragged["mult"]: m
+            out[k] = t
         elif isinstance(v, str) and v.startswith("dt:"):
             out[k] = getattr(cudnn.data_type, v[3:])
         else:
@@ -441,6 +447,109 @@ def test_fixture_operands_round_trip_their_page_pools_and_port_dtypes():
         back = read(json.loads(json.dumps(builder._facts_json(builder._tensors(facts)))))
         assert (back.k_t.get_dim()[0], back.v_t.get_dim()[0]) == (300, 200)
         assert [t.get_data_type() for t in (back.q_t, back.k_t, back.v_t, back.o_t)] == [fp8, fp8, fp8, bf16]
+
+
+@pytest.mark.L0
+def test_recorded_thd_facts_plan_like_the_live_graph():
+    """A THD graph's recorded facts keep the ragged offsets of Q / O, which THD split admission reads: the plan the reader returns
+    is the live graph's, and the harness operands carry the offsets the harnesses bind."""
+    import importlib.util
+    from pathlib import Path
+
+    from cudnn.sdpa import graph_analyzer as ga
+
+    spec = importlib.util.spec_from_file_location("near_best_cells", Path(__file__).resolve().parents[4] / "benchmark" / "placement_gen" / "near_best_cells.py")
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    b, h_q, h_kv, s_q, s_kv, d, page = 4, 8, 1, 128, 8192, 128, 16
+    pages = b * s_kv // page
+    bf16, i32, i64 = cudnn.data_type.BFLOAT16, cudnn.data_type.INT32, cudnn.data_type.INT64
+    g = cudnn.pygraph(io_data_type=bf16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    q = g.tensor(dim=(b, h_q, s_q, d), stride=(s_q * h_q * d, d, h_q * d, 1), data_type=bf16)
+    q.set_ragged_offset(g.tensor(dim=(b + 1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=i64))
+    k = g.tensor(dim=(pages, h_kv, page, d), stride=(h_kv * page * d, page * d, d, 1), data_type=bf16)
+    v = g.tensor(dim=(pages, h_kv, page, d), stride=(h_kv * page * d, page * d, d, 1), data_type=bf16)
+    table = (b, 1, s_kv // page, 1), (s_kv // page, s_kv // page, 1, 1)
+    seq = (b, 1, 1, 1), (1, 1, 1, 1)
+    o, _ = g.sdpa(
+        q=q,
+        k=k,
+        v=v,
+        generate_stats=False,
+        attn_scale=d**-0.5,
+        diagonal_band_right_bound=0,
+        diagonal_alignment=cudnn.diagonal_alignment.BOTTOM_RIGHT,
+        use_padding_mask=True,
+        seq_len_q=g.tensor(dim=seq[0], stride=seq[1], data_type=i32),
+        seq_len_kv=g.tensor(dim=seq[0], stride=seq[1], data_type=i32),
+        paged_attention_k_table=g.tensor(dim=table[0], stride=table[1], data_type=i32),
+        paged_attention_v_table=g.tensor(dim=table[0], stride=table[1], data_type=i32),
+        paged_attention_max_seq_len_kv=s_kv,
+    )
+    o.set_output(True).set_dim((b, h_q, s_q, d)).set_stride((s_q * h_q * d, d, h_q * d, 1))
+    o.set_ragged_offset(g.tensor(dim=(b + 1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=i64))
+    live = ga.analyze(g)
+    assert live is not None and live.thd and live.o_t.ragged_offset is not None
+    recorded = json.loads(json.dumps(builder._facts_json(live)))
+    for read in (_facts, builder.facts_from_json):
+        back = read(recorded)
+        assert back.o_t.ragged_offset.get_data_type() == i64 and back.o_t.get_ragged_offset_multiplier() == 1
+        assert first_leg(back, "fwd") == first_leg(live, "fwd")
+    harness = builder._tensors(back)
+    assert all(t.ragged_offset.get_data_type() == i64 for t in (harness.q_t, harness.o_t))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("s_q", [1024, 128], ids=["square", "chunk"])
+def test_recorded_context_facts_keep_the_harness_alignment(s_q):
+    """The inference harness builds a context square (s_q == s_kv) top-left and a chunk bottom-right; THD split admission reads
+    the alignment, so the facts the study adapter records carry the alignment of the graph the harness timed."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from cudnn.sdpa import graph_analyzer as ga
+
+    root = Path(__file__).resolve().parents[4]
+    sys.path.insert(0, str(root))
+    from benchmark.attention_inference.config_types import attn_mask
+
+    spec = importlib.util.spec_from_file_location("placement_gen_gen", root / "benchmark" / "placement_gen" / "gen.py")
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    b, h_q, h_kv, s_kv, d, page = 2, 16, 2, 1024, 128, 64
+    pages = b * s_kv // page
+    top_left = attn_mask("context", True, s_q, s_kv, None) == "top_left"
+    bf16, i32, i64 = cudnn.data_type.BFLOAT16, cudnn.data_type.INT32, cudnn.data_type.INT64
+    g = cudnn.pygraph(io_data_type=bf16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    q = g.tensor(dim=(b, h_q, s_q, d), stride=(s_q * h_q * d, d, h_q * d, 1), data_type=bf16)
+    q.set_ragged_offset(g.tensor(dim=(b + 1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=i64))
+    k = g.tensor(dim=(pages, h_kv, page, d), stride=(h_kv * page * d, page * d, d, 1), data_type=bf16)
+    v = g.tensor(dim=(pages, h_kv, page, d), stride=(h_kv * page * d, page * d, d, 1), data_type=bf16)
+    table = (b, 1, s_kv // page, 1), (s_kv // page, s_kv // page, 1, 1)
+    seq = (b, 1, 1, 1), (1, 1, 1, 1)
+    o, _ = g.sdpa(
+        q=q,
+        k=k,
+        v=v,
+        generate_stats=False,
+        attn_scale=d**-0.5,
+        diagonal_band_right_bound=0,
+        diagonal_alignment=cudnn.diagonal_alignment.TOP_LEFT if top_left else cudnn.diagonal_alignment.BOTTOM_RIGHT,
+        use_padding_mask=True,
+        seq_len_q=g.tensor(dim=seq[0], stride=seq[1], data_type=i32),
+        seq_len_kv=g.tensor(dim=seq[0], stride=seq[1], data_type=i32),
+        paged_attention_k_table=g.tensor(dim=table[0], stride=table[1], data_type=i32),
+        paged_attention_v_table=g.tensor(dim=table[0], stride=table[1], data_type=i32),
+        paged_attention_max_seq_len_kv=s_kv,
+    )
+    o.set_output(True).set_dim((b, h_q, s_q, d)).set_stride((s_q * h_q * d, d, h_q * d, 1))
+    o.set_ragged_offset(g.tensor(dim=(b + 1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=i64))
+    live = ga.analyze(g)
+    assert live is not None and live.thd and live.causal
+    case = dict(b=b, q=s_q, kv=s_kv, hq=h_q, hkv=h_kv, d_qk=d, d_v=d, layout="paged", page=page, phase="context")
+    recorded = gen.ADAPTERS["inference_context"](case, dict(device_cc=(8, 0), dtype="bf16", device_sm_count=108))
+    assert recorded.causal and bool(recorded.bottom_right) == bool(live.bottom_right) == (not top_left)
 
 
 @pytest.mark.L0

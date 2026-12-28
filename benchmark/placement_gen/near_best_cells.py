@@ -115,9 +115,15 @@ def _legs(rows):
 
 
 def _tensor_json(t, q_dtype):
+    """[dims, strides] plus the dtype where it is not Q's and, for a ragged tensor, {"ragged": offset dtype, "mult": multiplier}."""
     out = [list(t.get_dim()), list(t.get_stride())]
     dtype = t.get_data_type() if hasattr(t, "get_data_type") else q_dtype
-    return out + ["dt:" + dtype.name] if dtype is not None and dtype != q_dtype else out
+    if dtype is not None and dtype != q_dtype:
+        out.append("dt:" + dtype.name)
+    off = getattr(t, "ragged_offset", None)
+    if off is not None:
+        out.append({"ragged": "dt:" + off.get_data_type().name, "mult": int(t.get_ragged_offset_multiplier() or 1)})
+    return out
 
 
 def _facts_json(f) -> dict:
@@ -208,7 +214,7 @@ def extract(boards, out, fp8_facts=()):
                 hkv=int(d["num_kv_heads"]),
                 d_qk=int(d["head_dim_qk"]),
                 d_v=int(d["head_dim_vo"] or d["head_dim_qk"]),
-                mask="none" if d["attn_mask"] == "no_mask" else "causal",
+                mask={"no_mask": "none", "top_left": "top_left", "bottom_right": "bottom_right"}.get(d["attn_mask"], "causal"),
                 layout=layout,
                 page=int(float(d["page_size"] or 16)),
                 window=_window(d["sliding_window_size"]),
@@ -296,6 +302,22 @@ def _cell(board, direction, suite, phase, f, legs, prov):
     )
 
 
+def _tensor_from_json(v, q_dtype):
+    """The operand :func:`_tensor_json` recorded: geometry, dtype, and the ragged offset's dtype and multiplier when present."""
+    from types import SimpleNamespace
+
+    import cudnn
+
+    extra = v[2:]
+    dtype = next((getattr(cudnn.data_type, x[3:]) for x in extra if isinstance(x, str)), q_dtype)
+    t = SimpleNamespace(get_dim=lambda d=tuple(v[0]): d, get_stride=lambda s=tuple(v[1]): s, get_data_type=lambda t=dtype: t)
+    ragged = next((x for x in extra if isinstance(x, dict)), None)
+    if ragged is not None:
+        t.ragged_offset = SimpleNamespace(get_data_type=lambda r=getattr(cudnn.data_type, ragged["ragged"][3:]): r)
+        t.get_ragged_offset_multiplier = lambda m=ragged["mult"]: m
+    return t
+
+
 def facts_from_json(kw):
     """SdpaGraphFacts from :func:`_facts_json` output, dropping fields the importable tree does not know."""
     from types import SimpleNamespace
@@ -308,12 +330,7 @@ def facts_from_json(kw):
     out = {}
     for k, v in kw.items():
         if k.endswith("_t"):
-            dtype = getattr(cudnn.data_type, v[2][3:]) if isinstance(v, list) and len(v) > 2 else q_dtype
-            out[k] = (
-                SimpleNamespace(get_dim=lambda d=tuple(v[0]): d, get_stride=lambda s=tuple(v[1]): s, get_data_type=lambda t=dtype: t)
-                if isinstance(v, list)
-                else SimpleNamespace()
-            )
+            out[k] = _tensor_from_json(v, q_dtype) if isinstance(v, list) else SimpleNamespace()
             continue
         if k not in names:
             continue

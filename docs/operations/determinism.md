@@ -1731,6 +1731,12 @@ divide (dead tail rows: BF16 D128 and D256 at group 5, FP16 D256 at group 6,
 the D256 tile included) keep the same properties. SM121 and cross-runtime
 identity remain unverified.
 
+The general tile (engine 20544) also reads a device-resident FP32 `attn_scale`.
+THD-paged plans at a bound negative scale (BF16 D128 unpacked, FP16 D128
+unpacked at split 3) and at scale zero (FP16 D64 packed) keep the same
+properties on RTX PRO 6000, with the FP64 reference taken at the bound scale.
+SM121 remains unverified.
+
 Dense-query paged plans on the general tile also split the KV walk (FP16/BF16
 D64 unpacked M64, D64 packed M64 at group 4, D120/V88 packed M128 and D128
 packed M64 at group 5, all at split 3, sinks folded once by the combine). With
