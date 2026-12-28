@@ -730,6 +730,11 @@ def _tmaldg_warp_group(
                             bars.mb_kv_full[kv_state.idx].smem_ptr,
                         )
                     kv_state = advance(kv_state, STAGES)
+        # Exit drain: the MMA warp frees each slot with an async tcgen05.commit on kv_empty and nothing above waits for the
+        # last STAGES of them; wait here so none lands on this CTA's shared memory after it has exited.
+        for _s in cutlass.range_constexpr(STAGES):
+            bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
+            kv_state = advance(kv_state, STAGES)
 
 
 @cute.jit
@@ -1622,6 +1627,11 @@ def _rows_tmaldg(
                     first_page_b,
                     lane,
                 )
+        # Exit drain: the MMA warp frees each slot with an async tcgen05.commit on kv_empty and nothing above waits for the
+        # last STAGES of them; wait here so none lands on this CTA's shared memory after it has exited.
+        for _s in cutlass.range_constexpr(STAGES):
+            bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
+            kv_state = advance(kv_state, STAGES)
 
 
 @cute.jit
