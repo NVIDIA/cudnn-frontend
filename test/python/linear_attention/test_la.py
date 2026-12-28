@@ -8386,9 +8386,9 @@ def test_gdp_open_chunk_window_refusals_on_long_rows(backend, route):
 def test_gdp_open_chunk_window_stops_at_token_8192_of_long_sequences(backend, route):
     """On rows of the default size window calls run inside a sequence's first 8192 tokens.  One that ends on token 8192
     returns the one call's bytes; one that would pass it, and one at token 8192, is refused on the device like a
-    position past the slot's
-    token range (NaN rows for that sequence, its slot invalid), on both routes of a window call, while the sequence
-    beside it keeps its bytes and the pool and buffer rows beside the two slots are not written."""
+    position past the slot's token range (NaN rows for that sequence, its slot invalid), on both routes of a window
+    call, while the sequence beside it keeps its bytes and the pool and buffer rows beside the two slots are not
+    written."""
     case = step_case(seq_lens=[8192, 100], H=2)
     state = random_state(case)
     whole = slot_run(case, state, [[8192, 100]])[0]

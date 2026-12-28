@@ -20,8 +20,9 @@ supersedes three test names of the record of 2026-12-23 below, which described t
 `test_a_window_call_on_rows_of_the_long_size_is_declined_by_name` is now
 `test_a_window_call_takes_rows_of_either_size_on_the_host`.
 
-Suites, all raw-byte comparisons against the one call over the sequence and against the same tokens fed one per call (rows,
-pool row, live slot bytes with the long region):
+Suites, raw-byte comparisons against the one call over the sequence (kept rows, and where the test names them the pool
+row and the live slot bytes with the long region); the every-count cases also compare with the same tokens fed one per
+call:
 
 - `linear_attention/test_la.py`: `test_gdp_open_chunk_window_on_long_rows_every_accepted_count` (windows of 1, 5 and 20
   drafts with every count of kept tokens, first token inside a block and on the token that closes a block at 8192, 8256,
