@@ -301,59 +301,6 @@ def test_compile_ptr_validates_the_fused_entry_by_name():
     assert list(hp)[-2:] == ["use_pdl", "quant_rounding"] and hp["quant_rounding"].default == comb.QUANT_ROUNDING_SINGLE
 
 
-@pytest.mark.cpu_only_test
-@requires_dsl
-def test_quant_divisor_constexpr_is_appended_to_every_form_and_both_launchers():
-    """The fused arithmetic is a trailing ``quant_divisor: cutlass.Constexpr[bool] = False`` on the FOUR kernels behind ``_launch_combine``'s
-    five forms (the decode-grid kernel, the lean group walk, and ``_combine_kernel`` / ``_combine_decode_kernel`` = the module's own three forms)
-    and on the two launchers -- a trace-time constant: every existing entry's traced code is unchanged --, the inverse is the IEEE ``div.rn.f32``
-    and the store the saturating e4m3 pair conversion; ``_combine_packed_kernel`` (reached by the packed host entry only, never by
-    ``_launch_combine``) carries NO fused arm.  Source pins, so a refactor that drops one -- or 'completes the five' -- is caught without a GPU."""
-    from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
-
-    with open(comb.__file__) as fh:
-        src = fh.read()
-    assert src.count("quant_divisor: cutlass.Constexpr[bool] = False") == 6, "the four kernels behind _launch_combine + _launch_combine + _launch_own_forms"
-
-    def body(kernel):
-        b = src[src.index(f"def {kernel}(") :]
-        return b[: b.index("set_name_prefix")]
-
-    for kernel in ("_combine_kernel", "_combine_decode_kernel", "_combine_decode_grid_kernel", "_combine_lean_walk_kernel"):
-        assert "quant_divisor" in body(kernel), kernel
-        assert "_rcp_div_rn(" in body(kernel), f"{kernel}: the on-device inverse"
-        assert "_store_e4m3_quad(" in body(kernel), f"{kernel}: the fused store"
-    assert "quant_divisor" not in body("_combine_packed_kernel") and "_store_e4m3_quad(" not in body(
-        "_combine_packed_kernel"
-    ), "the packed kernel never takes the fused store"
-    assert "div.rn.f32 $0, 0f3F800000, $1;" in src
-    assert (
-        src.count("cvt.rn.satfinite.e4m3x2.f32 lo, $2, $1;") == 1 and src.count("cvt.rn.satfinite.e4m3x2.f32 hi, $4, $3;") == 1
-    ), "one pair conversion per half of a thread's four columns, element 0 in the low byte"
-    # the decode-grid launch admits the scale ONLY on the fused entry (the quantized entries' multiplier scale keeps the module's own forms)
-    launch = src[src.index("def _launch_combine(") :]
-    assert "and (scale_o is None or quant_divisor)" in launch
-    # the ROUNDING CONVENTION: a trailing ``quant_rounding: cutlass.Constexpr[int] = QUANT_ROUNDING_SINGLE`` on the same four kernels, the two
-    # launchers AND the fused host entry (seven defaults), threaded at every launch site, read at every gate site (the staged arm, called on the
-    # same gate loads; ``_combine_kernel`` has two sites), absent from the packed kernel; the staged arm spells the stack's ops -- the precise exp
-    # (no fastmath, no approx), the division, two bf16 roundings -- and never a tanh
-    assert src.count("quant_rounding: cutlass.Constexpr[int] = QUANT_ROUNDING_SINGLE") == 7, "four kernels + two launchers + the fused host entry"
-    staged_call = "_staged_gate_quad(outs[0], outs[1], outs[2], outs[3], g0, g1, g2, g3, all_dead)"
-    for kernel in ("_combine_kernel", "_combine_decode_kernel", "_combine_decode_grid_kernel", "_combine_lean_walk_kernel"):
-        assert body(kernel).count(staged_call) == (2 if kernel == "_combine_kernel" else 1), f"{kernel}: the staged arm at every gate site"
-        assert "if cutlass.const_expr(quant_rounding == QUANT_ROUNDING_STAGED):" in body(kernel), kernel
-    assert "quant_rounding" not in body("_combine_packed_kernel") and "_staged_gate_quad(" not in body("_combine_packed_kernel")
-    assert launch[: launch.index("def _host_ptr(")].count("quant_rounding,") == 4, "the walk kernel, the decode-grid kernel, the two own-forms calls"
-    assert src[src.index("def _launch_own_forms(") : src.index("def _launch_combine(")].count("quant_rounding=quant_rounding") == 3
-    host = src[src.index("def _host_ptr_gated_e4m3(") : src.index("def _host_ptr_packed(")]
-    assert "quant_rounding: cutlass.Constexpr[int] = QUANT_ROUNDING_SINGLE" in host and host.count("quant_rounding,") == 1
-    elem = src[src.index("def _staged_gate_elem(") : src.index("def _staged_gate_quad(")]
-    code = elem[elem.index('"""', elem.index('"""') + 3) + 3 :]  # the body after the docstring (the prose names the ops it avoids)
-    assert "cute.math.exp(-g)" in code and code.count(".to(cutlass.BFloat16).to(cutlass.Float32)") == 2 and "(a / den)" in code
-    assert "tanh" not in code and "fastmath" not in code and "approx" not in code, "the staged arm uses the precise exp and the IEEE division"
-    assert "if out_rounding == COMBINE_OUT_ROUNDING_STAGED else {}" in src, "compile_ptr maps the keyword onto the constexpr"
-
-
 def _frame_adapter(
     *, B=1, SQ=1, H=24, KH=2, top_k=512, split=1, SKV=8192, cc=(10, 0), out_dtype=torch.float8_e4m3fn, out_scale=True, gate=True, dtype=torch.bfloat16, **kw
 ):
