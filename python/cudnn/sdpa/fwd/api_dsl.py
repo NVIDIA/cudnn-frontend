@@ -74,6 +74,7 @@ from cudnn.sdpa.fwd.config_sm90 import (
     pick_flavor as _sm90_pick_flavor,
     validate_params as _sm90_validate_params,
 )
+from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import contract as _sm90_three_wg_contract
 from cudnn.sdpa.fwd.config_sm107 import supports_native_small_half_dense_paged
 from cudnn.sdpa.fwd.config_sm107 import SM107_F16_THD_SHAPES as _SM107_F16_THD_SHAPES
 from cudnn.sdpa.fwd import config_sm107 as _config_sm107
@@ -7117,7 +7118,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self._not_implemented_error_if(
                 self.thd
                 or self.paged
-                or (self.split_kv > 1 and not three_wg)
+                or (self.split_kv > 1 and not (three_wg and _sm90_three_wg_contract.BOUNDED_SPLIT))
                 or self.bias_desc is not None
                 or self.batch_invariant
                 or (self.pack_gqa and not three_wg)
