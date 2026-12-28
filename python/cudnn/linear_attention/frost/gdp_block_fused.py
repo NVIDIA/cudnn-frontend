@@ -940,7 +940,7 @@ class GdpBlockFused:
             raise NotImplementedError(msg)
         _phase.at = None
         try:
-            with device_context(index), torch.no_grad(), cpp_launcher.building():
+            with device_context(index), torch.no_grad(), cpp_launcher._building():
                 call()
         finally:
             _phase.at = None

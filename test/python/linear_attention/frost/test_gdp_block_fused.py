@@ -959,13 +959,13 @@ def test_compile_of_a_call_the_launcher_replays_launches_nothing():
     if cpp_launcher.ENABLED and not cpp_launcher.VERIFY:
         assert any(not isinstance(seen, int) for seen in recordings.values()), "the steps were never recorded"
     assert all(bits_equal(got, plain) for got, plain in zip(*runs))
-    with cpp_launcher.building(), pytest.raises(RuntimeError, match="building"):
+    with cpp_launcher._building(), pytest.raises(RuntimeError, match="building"):
         model.block.compile(*positional, **keyword)
 
 
 @pytest.mark.cpu_only_test
 def test_building_holds_the_launches_of_its_thread_only():
-    """Inside ``cpp_launcher.building()`` a launch on the calling thread does not run and one on another thread does;
+    """Inside ``cpp_launcher._building()`` a launch on the calling thread does not run and one on another thread does;
     nesting is refused, and the launcher is as it was behind the block, also when the block raises."""
     import threading
 
@@ -978,18 +978,18 @@ def test_building_holds_the_launches_of_its_thread_only():
         return name
 
     assert cpp_launcher.launch(kernel, "before") == "before"
-    with cpp_launcher.building():
+    with cpp_launcher._building():
         assert cpp_launcher.launch(kernel, "inside") is None
         other = threading.Thread(target=cpp_launcher.launch, args=(kernel, "another thread"))
         other.start()
         other.join()
         with pytest.raises(RuntimeError, match="building"):
-            with cpp_launcher.building():
+            with cpp_launcher._building():
                 pass
         assert cpp_launcher.launch(kernel, "behind the refused block") is None
     assert cpp_launcher.launch(kernel, "behind") == "behind"
     with pytest.raises(KeyError):
-        with cpp_launcher.building():
+        with cpp_launcher._building():
             raise KeyError("raised inside")
     assert cpp_launcher.launch(kernel, "behind a raise") == "behind a raise"
     assert ran == ["before", "another thread", "behind", "behind a raise"]
