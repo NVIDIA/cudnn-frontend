@@ -30,6 +30,7 @@ from ._sm90_relay import (
     sm90_deterministic_relay_indexing_error,
     sm90_deterministic_relay_requirement_error,
     sm90_physical_relay_cluster_size,
+    validate_sm90_backward_extents,
 )
 
 
@@ -333,6 +334,11 @@ class SparseAttentionBackward(APIBase):
             self._value_error_if(
                 self.topk_length_desc.shape != (total_s_q,),
                 f"topk_length must have shape {(total_s_q,)}, got {self.topk_length_desc.shape}",
+            )
+
+        if major == 9:
+            validate_sm90_backward_extents(
+                total_s_q, self.kv_desc.shape[0], self.topk_idxs_desc.shape[1], sort_rows=self.deterministic and not self.return_cli_target
             )
 
         # Resolve the SM100 backend once so compile()/execute() and the wrapper
@@ -696,7 +702,8 @@ class SparseAttentionBackward(APIBase):
         pairing makes its overlap decision on device and launches only stages
         compiled by ``compile()``, so replay needs no host branch or D2H read.
         SM100 runtime inputs must match the sample contract used to compile the
-        plan. SM90 retains its legacy first-execute compilation behavior; after
+        plan. SM90 checks companion shapes against the runtime Q and KV extents
+        before using scratch. It compiles on the first execution. After
         one eager warm-up, its allocation-free execute path is CUDA Graph
         capturable with fixed tensor addresses.
         Inputs, outputs, and the live workspace must not overlap; concurrent
@@ -838,6 +845,10 @@ def sparse_attention_backward_wrapper(
 ) -> TupleDict:
     """Return ``dq``, ``dkv`` and ``d_sink``, plus ``cli_target`` when requested.
 
+    SM90 requires positive Q and KV sequence extents. In deterministic
+    mode without a CLI target, the shared-memory sort accepts a Top-K
+    width from 0 through 32768.
+
     On SM90 with one 64-head block, ``return_cli_target=True`` also returns
     contiguous FP32 probabilities in the shape and slot order of ``topk_idxs``,
     averaged over ``cli_target_head_count`` real heads (1..64, default 64).
@@ -916,7 +927,7 @@ def sparse_attention_backward_wrapper(
         lse.shape,
         attn_sink.shape,
         topk_idxs.shape,
-        topk_length is not None,
+        topk_length.shape if topk_length is not None else None,
         int(block_tile),
         softmax_scale,
         bool(deterministic),

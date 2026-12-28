@@ -30,6 +30,7 @@ from ._sm90_relay import (
     sm90_deterministic_relay_layout,
     sm90_deterministic_relay_indexing_error,
     sm90_physical_relay_cluster_size,
+    validate_sm90_backward_extents,
 )
 
 torch2cute_dtype_map = {
@@ -185,7 +186,9 @@ def flash_attn_bwd_sm90(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """FlashAttention (DSA) Backward Pass for Hopper (SM90), with K=V.
 
-    Accepts flat (unbatched) contiguous tensors with global topk indices.
+    Accepts flat contiguous tensors on Q's device with positive Q and KV
+    extents. Deterministic calls without a CLI target sort up to 32768
+    slots per query, including zero-width rows.
     Internally wraps as batch=1 for the CuTe DSL kernel. Never allocates:
     the outputs are caller-provided and the FP32 scratch is carved from
     ``workspace`` (sized by ``flash_attn_bwd_sm90_workspace_size``).
@@ -236,35 +239,39 @@ def flash_attn_bwd_sm90(
     compute_capability = _get_device_capability()
     assert compute_capability == 9, f"Only SM90, got SM{compute_capability}0"
 
+    if q.ndim != 3 or not q.is_cuda or q.dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError("q must be a 3-D CUDA FP16 or BF16 tensor")
     total_S_q, num_head, head_dim = q.shape
+    if kv.ndim != 2:
+        raise ValueError("kv must have shape (total_S_kv, head_dim)")
+    if topk_idxs.ndim != 2:
+        raise ValueError("topk_idxs must have shape (total_S_q, topk_max)")
     total_S_kv = kv.shape[0]
+    max_topk = topk_idxs.shape[1]
+    validate_sm90_backward_extents(total_S_q, total_S_kv, max_topk, sort_rows=deterministic and cli_target is None)
     head_dim_v = 512 if head_dim == 576 else head_dim
     num_head_kv = 1
-
-    assert q.dtype in [torch.float16, torch.bfloat16]
-    assert q.dtype == kv.dtype == out.dtype == dout.dtype
-    assert lse.dtype == torch.float32
-    assert attn_sink.dtype == torch.float32
-    assert attn_sink.shape == (num_head,)
-    assert topk_idxs.dtype == torch.int32
-    if topk_length is not None:
-        assert topk_length.dtype == torch.int32
-    assert all(t.is_cuda for t in (q, kv, out, dout, lse, attn_sink, topk_idxs))
     assert num_head > num_head_kv, "MLA/MQA requires num_head > num_head_kv"
     assert head_dim in [512, 576]
 
-    # check_support() declines strided inputs; execute re-validates (Rule 1) and never repacks (Rule 2).
-    for name, tensor in (
-        ("q", q),
-        ("kv", kv),
-        ("out", out),
-        ("dout", dout),
-        ("lse", lse),
-        ("attn_sink", attn_sink),
-        ("topk_idxs", topk_idxs),
-        ("topk_length", topk_length),
+    # Stats and rank storage are sized from Q. Check the runtime operands that
+    # determine each launch grid before carving scratch or touching any output.
+    out_shape = (total_S_q, num_head, head_dim_v)
+    for name, tensor, shape, dtype in (
+        ("q", q, q.shape, q.dtype),
+        ("kv", kv, (total_S_kv, head_dim), q.dtype),
+        ("out", out, out_shape, q.dtype),
+        ("dout", dout, out_shape, q.dtype),
+        ("lse", lse, (total_S_q, num_head), torch.float32),
+        ("attn_sink", attn_sink, (num_head,), torch.float32),
+        ("topk_idxs", topk_idxs, (total_S_q, max_topk), torch.int32),
+        ("topk_length", topk_length, (total_S_q,), torch.int32),
     ):
-        if tensor is not None and not tensor.is_contiguous():
+        if tensor is None and name == "topk_length":
+            continue
+        if tensor.shape != shape or tensor.dtype != dtype or tensor.device != q.device:
+            raise ValueError(f"{name} must have shape {tuple(shape)}, dtype {dtype}, and device {q.device}")
+        if not tensor.is_contiguous():
             raise ValueError(f"{name} must be contiguous; got shape {tuple(tensor.shape)} strides {tuple(tensor.stride())}")
     for name, tensor, reference in (("dq", dq, q), ("dkv", dkv, kv), ("d_sink", d_sink, attn_sink)):
         if not isinstance(tensor, torch.Tensor):
@@ -325,7 +332,6 @@ def flash_attn_bwd_sm90(
     indexing_error = sm90_deterministic_relay_indexing_error(num_dkv_shards * physical_plane_elems) if deterministic else None
     if indexing_error is not None:
         raise ValueError(indexing_error)
-    max_topk = topk_idxs.shape[-1]
     direct_dkv = _use_direct_dkv(total_S_q, total_S_kv, num_head, max_topk, deterministic, dkv.dtype)
     carver = WorkspaceCarver(
         workspace,

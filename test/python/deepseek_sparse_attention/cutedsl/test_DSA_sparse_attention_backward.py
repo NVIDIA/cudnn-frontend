@@ -8052,6 +8052,75 @@ def test_DSA_sparse_attention_backward_sm90_h96_cancellation(deterministic):
 
 
 @pytest.mark.L0
+def test_DSA_sparse_attention_backward_sm90_runtime_row_extents(monkeypatch):
+    """Mismatched launch grids must fail before scratch carving, even on a warm wrapper call."""
+    _require_sm90_deterministic_relay()
+    from cudnn import DSA
+    from cudnn.deepseek_sparse_attention.sparse_attention_backward import _interface_sm90
+
+    q = torch.zeros(4, 32, 512, device="cuda", dtype=torch.bfloat16)
+    kv = q.new_zeros((64, 512))
+    sink = torch.zeros(32, device=q.device)
+    indices = torch.zeros(4, 65, device=q.device, dtype=torch.int32)
+    lengths = indices.new_ones((4,))
+    inputs = (q, kv, q.clone(), q.clone(), sink.new_zeros((4, 32)), sink, indices)
+    plan = DSA.SparseAttentionBackward(*inputs, sample_topk_length=lengths, deterministic=True)
+    assert plan.check_support()
+    plan.compile()
+    DSA.sparse_attention_backward_wrapper(*inputs, topk_length=lengths, deterministic=True)
+    scratch = torch.empty(plan.scratch_workspace_bytes(), dtype=torch.uint8, device=q.device)
+    outputs = [torch.full_like(t, 123) for t in (q, kv, sink)]
+    monkeypatch.setattr(_interface_sm90, "WorkspaceCarver", lambda *args: pytest.fail("invalid input reached scratch setup"))
+
+    def execute(args, lens):
+        plan.execute(*args, *outputs[:2], d_sink=outputs[2], topk_length=lens, workspace=scratch)
+
+    for pos, name, bad in (
+        (6, "topk_idxs", indices.repeat(2, 1)),
+        (6, "topk_idxs", indices.flatten()),
+        (1, "kv", kv.flatten()),
+        (2, "out", inputs[2][:-1]),
+        (3, "dout", inputs[3][:-1]),
+        (4, "lse", inputs[4][:-1]),
+    ):
+        with pytest.raises(ValueError, match=name):
+            execute((*inputs[:pos], bad, *inputs[pos + 1 :]), lengths)
+    for bad in (lengths[:-1], lengths[:, None], lengths.cpu()):
+        with pytest.raises(ValueError, match="topk_length"):
+            execute(inputs, bad)
+    with pytest.raises(ValueError, match="topk_length"):
+        DSA.sparse_attention_backward_wrapper(*inputs, topk_length=lengths[:-1], deterministic=True)
+    assert all(torch.all(t == 123) for t in outputs)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("rows,kv_rows,width", [(0, 64, 0), (4, 0, 64), (4, 64, 32769)])
+def test_DSA_sparse_attention_backward_sm90_launch_limits(rows, kv_rows, width, monkeypatch):
+    """Reject empty grids and an oversized sort before launching or modifying outputs."""
+    _require_sm90_deterministic_relay()
+    from cudnn import DSA
+    from cudnn.deepseek_sparse_attention.sparse_attention_backward import _interface_sm90
+
+    q = torch.empty(rows, 64, 512, device="cuda", dtype=torch.bfloat16)
+    kv = q.new_empty((kv_rows, 512))
+    sink = torch.empty(64, device=q.device)
+    indices = torch.empty(rows, width, dtype=torch.int32, device=q.device)
+    inputs = (q, kv, torch.empty_like(q), torch.empty_like(q), sink.new_empty((rows, 64)), sink, indices)
+    if width > 32768:
+        assert DSA.SparseAttentionBackward(*inputs).check_support()
+        assert DSA.SparseAttentionBackward(*inputs, deterministic=True, return_cli_target=True, cli_target_head_count=64).check_support()
+        assert DSA.SparseAttentionBackward(*inputs[:-1], indices.new_empty((rows, 32768)), deterministic=True).check_support()
+    monkeypatch.setattr(_interface_sm90, "WorkspaceCarver", lambda *args: pytest.fail("invalid launch reached scratch setup"))
+    message = "topk_max" if width > 32768 else "sequence extents must be positive"
+    with pytest.raises(ValueError, match=message):
+        DSA.SparseAttentionBackward(*inputs, deterministic=True).check_support()
+    with pytest.raises(ValueError, match=message):
+        _interface_sm90.flash_attn_bwd_sm90(
+            *inputs, torch.empty_like(q), torch.empty_like(kv), torch.empty_like(sink), None, deterministic=True, deterministic_dkv_mode="records"
+        )
+
+
+@pytest.mark.L0
 @torch_fork_set_rng(seed=93)
 @pytest.mark.parametrize("num_heads", [32, 96], ids=["h32", "h96"])
 @pytest.mark.parametrize("dkv_mode", ["records", "shards"])

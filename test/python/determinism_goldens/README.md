@@ -10599,15 +10599,20 @@ python -m pytest "$d/test_DSA_sparse_attention_backward.py" -m 'L0 or L1' -rs \
 #### SM90 H96 cancellation and H32 KV refill
 
 On H20-3e with PyTorch 2.9.1+cu128, driver 570.133.20 and CuTe DSL 4.8.0
-(CUDA 12.9 compiler), the `L0 or L1` DSA suite passed 322 tests with 466
-skipped. All 162 CPU tests and all 19 focused cases passed, including the
+(CUDA 12.9 compiler), the `L0 or L1` DSA suite passed 326 tests with 466
+skipped. All 162 CPU tests and all 23 focused cases passed, including the
 FP32 sink-gradient replay and accuracy checks. Run the focused cases from
 `test/python` with the following command.
 
 ```bash
 python -m pytest -q -rs deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py \
-  -k 'sm90_m32_shards_kv_refill or sm90_h96_cancellation or sm90_deterministic_dsink_cross_warp_cancellation or sm90_inline_rank_codes_fallback or sm90_ragged_kv_blocks or sm90_m32_and_h96_records_duplicates_and_cuda_graph or sm90_deterministic_empty_topk'
+  -k 'sm90_m32_shards_kv_refill or sm90_h96_cancellation or sm90_deterministic_dsink_cross_warp_cancellation or sm90_inline_rank_codes_fallback or sm90_ragged_kv_blocks or sm90_m32_and_h96_records_duplicates_and_cuda_graph or sm90_deterministic_empty_topk or sm90_launch_limits or sm90_runtime_row_extents'
 ```
+
+At `7fa84efc2`, a mismatched Top-K row count reached scratch setup.
+The support check also accepted empty Q or KV sequences and a 32,769-slot
+sort. All four regression cases now reject the invalid inputs before
+launch. Empty Top-K remains valid for positive sequence extents.
 
 Both H96 D512 BF16 cases check FP32 dKV for one shared row. In `records`,
 the first four queries each contribute +65536 and -65536 on their respective

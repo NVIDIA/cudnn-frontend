@@ -338,10 +338,17 @@ Backward pass for DeepSeek Sparse Attention. Expects the forward wrapper's
   - `attn_sink`: `(H,)` FP32
   - `topk_idxs`: `(total_S_q, topk_max)` INT32 (global)
   - `topk_length` (optional): `(total_S_q,)` INT32 — per-query valid count.
-    The H128 two-CTA backends (D512 and D576) clamp it to `[0, topk_max]`
+    SM90 and the H128 two-CTA backends (D512 and D576) clamp it to `[0, topk_max]`
     and ignore every slot after that prefix, including valid indices pointing
     to nonfinite KV rows; the other backends expect `topk_length <= topk_max`.
     Omitting this tensor uses all `topk_max` slots.
+
+On SM90, both `total_S_q` and `total_S_kv` must be positive. An empty
+selection can use `topk_max = 0` or a zero per-query length. Deterministic
+backward without a CLI target sorts each row in shared memory and supports
+widths up to 32,768. The atomic and CLI target paths skip that sort.
+At execution, `topk_idxs` and the optional `topk_length` must each have
+one row per query.
 
 On Blackwell SM100/SM103, the public backward entry point automatically selects
 the tuned kernel from the device, dtype, and tensor shape. On SM100 (10, 0) and
