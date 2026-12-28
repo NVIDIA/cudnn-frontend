@@ -240,9 +240,9 @@ serves ...`):
 [00] first token: a prompt goes through prompt passes (--prompt-route prompt-pass), a part of two tokens or more as one pass: 58 tokens of the default prompt as 58 tokens; every block of a pass is a reference chain: no prefill kernel. No text is written until then; the first token line of the report has the time
 ```
 
-Where a kernel row serves a block of a pass -- the attention layer on compute capability 10.0, at one and at four
-sequences -- the same words name it instead: `of a pass a kernel serves attention.prompt; a reference chain serves
-add_norm_quantize, projection.fp8.in, linear_attention.prompt, ...`.
+Where a kernel row serves a block of a pass -- on compute capability 10.0, 10.3 and 10.7 in the provider stacks --
+the same words name it instead: on the stack `fe-cublas`, where the recurrence alone has a kernel row, `of a pass a
+kernel serves linear_attention.prompt; a reference chain serves add_norm_quantize, projection.fp8.in, ...`.
 
 The first states the decoding rule beside what the checkpoint's `generation_config.json` names, so a run
 never differs from those settings silently. The second states what a prompt costs here: no stack of

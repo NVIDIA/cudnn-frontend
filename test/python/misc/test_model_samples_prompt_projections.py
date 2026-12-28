@@ -17,9 +17,9 @@ Stand-ins for the two adapters run here: the reference multiply under the row's 
 With them a pass leaves the bytes of the reference chain, so these tests hold everything of the rows but the kernels'
 own arithmetic -- which the GPU cells of ``test/python/linear_attention/frost`` judge in the band of the rows:
 
-* the rows: each is the step's row in key, band, form, call sites, widths and stacks, on compute capability 10.0
-  alone, from two rows of a pass up to the step's own ceiling; where each is selected and where the chain below it
-  serves -- by rows, not by tokens --, in every stack and on the other 10.x classes;
+* the rows: each is the step's row in key, band, form, call sites, widths and stacks, on compute capability 10.0,
+  10.3 and 10.7, from two rows of a pass up to the step's own ceiling; where each is selected and where the chain
+  below it serves -- by rows, not by tokens --, in every stack and on the GPU classes the rows do not name;
 * the plan of a pass on stated device facts: the adapters, what the run says of its prefill kernels, the kernels the
   kernel check expects at every call, and the library that is not installed -- a decline by name, never the chain;
 * the checks of a pass on the rows: the held pass and its seven byte lines, one line per row with the band's words and

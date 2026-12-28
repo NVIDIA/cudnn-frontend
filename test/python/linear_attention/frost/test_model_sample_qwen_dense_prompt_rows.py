@@ -61,8 +61,10 @@ LINES = ("parts", "position", "recurrent state", "history", "attention cache", "
 BYTE_LINES = LINES[2:]
 #: the classes on which a row of the gated attention block serves the attention layer of a pass of the sample's stack (the cells
 #: of the block in ``test_model_sample_qwen_dense``): there the pass against smaller passes is held by the ids and by the block's
-#: own lines.  A list of this module's own, on purpose not read from the row: on a class the row names and this list does not,
-#: the cell of the sample's stack fails until it has run there and the class is added here
+#: own lines.  A list of this module's own, on purpose not read from the row.  A host cell of ``test_model_sample_qwen_dense``
+#: (``test_the_class_lists_of_the_pass_cells_are_the_classes_the_kernel_rows_of_a_pass_name``) holds it to the classes the kernel
+#: rows of a pass name: a list that differs from the rows fails there, without a GPU, and the cell of the sample's stack, where
+#: it runs, on a GPU of the class the two differ in
 BLOCK_CLASSES = ((10, 0), (10, 3), (10, 7))
 
 ROWS_PROGRAM = """

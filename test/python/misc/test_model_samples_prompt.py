@@ -536,19 +536,38 @@ def test_the_kernel_check_of_a_pass_reads_the_librarys_4_bit_multiply_on_every_c
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_family_readme_names_every_class_of_the_kernel_rows_where_it_says_on_which_class_a_row_serves_a_pass():
-    """The family README says in two places on which GPU classes a kernel row serves a block of a pass: where it
-    introduces the route (``Nine blocks of a pass have a kernel row on ...``) and where it shows what a run prints of
-    its passes (``Where a kernel row serves a block of the run's passes -- on ...``).  Each names the classes of
+    """The family README says in three places on which GPU classes a kernel row serves a block of a pass: where it
+    introduces the route (``Nine blocks of a pass have a kernel row on ...``), where it shows what a run prints of
+    its passes (``Where a kernel row serves a block of the run's passes -- on ...``) and under the first-token line
+    of a run (``Where a kernel row serves a block of a pass -- on ...``).  Each names the classes of
     ``configs.PASS_KERNEL_CLASSES``, all of them and in the list's order: a sentence left at the first class alone
-    tells the reader of that place that a pass on the other classes is on its chains."""
+    tells the reader of that place that a pass on the other classes is on its chains.  The README of the samples
+    names them the same way where it says on which classes the GPU cells of a pass's rows run -- eight rows of its
+    table of tests, by the words each opens that statement with -- and where it quotes the first-token line of a pass
+    with the recurrence's row alone: a row left at the first class alone tells a reader that the cells skip on a class
+    where they run on kernel rows."""
     from model_samples.qwen_dense import configs
 
     numbers = [label[2:] for label in configs.PASS_KERNEL_CLASSES]
     classes = "compute capability " + ", ".join(numbers[:-1]) + " and " + numbers[-1]
     assert classes == "compute capability 10.0, 10.3 and 10.7"
     text = " ".join((MODELS / "qwen_dense" / "README.md").read_text().split())
-    for opening in ("Nine blocks of a pass have a kernel row on ", "Where a kernel row serves a block of the run's passes -- on "):
+    for opening in (
+        "Nine blocks of a pass have a kernel row on ",
+        "Where a kernel row serves a block of the run's passes -- on ",
+        "Where a kernel row serves a block of a pass -- on ",
+    ):
         assert text.count(opening) == 1 and text.count(opening + classes + " ") == 1, opening
+    samples = " ".join((MODELS / "README.md").read_text().split())
+    places = {  # the words in front of the classes, and in how many places of the file they stand
+        "a GPU class the row names (": 3,
+        "a GPU class the rows name (": 3,
+        "the GPU classes a row of the block claims (": 1,
+        "where a kernel row serves a block of a pass (": 1,
+        "with the kernel row of the recurrence alone (": 1,
+    }
+    for opening, count in places.items():
+        assert samples.count(opening) == count and samples.count(opening + classes) == count, opening
 
 
 # ---------------------------------------------------------------------- the plan of a pass
@@ -559,7 +578,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
     facts in every stack and for every GPU class; every block has a reference chain but the lookup and the token
     choice, named as one on its row, and it is the block's last row; the two provider keys a pass added to the closed
     list; 421 block calls at the published 64 layers, where a decode step has 485; the rows of every call; and the
-    table rendered from the data.  The rows above a chain are kernel rows, on compute capability 10.0 alone, and which
+    table rendered from the data.  The rows above a chain are kernel rows, on compute capability 10.0, 10.3 and 10.7, and which
     of them serves follows the stack, the sequence count and the rows of the pass: the two of the linear-attention
     block in the provider stacks (``test_model_samples_prompt_op.py``); those of the two projections of a
     linear-attention layer -- the decode step's row in front of the graph's first row count (the out-projection's in

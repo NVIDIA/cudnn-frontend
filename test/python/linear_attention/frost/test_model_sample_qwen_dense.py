@@ -5941,8 +5941,8 @@ def _pass_judged_rows(on_rows, with_library, stack, rows, with_block=False, behi
     and ``with_library``, the library's row of the out-projection): the in-projection is on a kernel row at every row count where the table
     names the graph for it -- its entry serves a pass of up to 32 rows, the graph one of 33 or more -- and in a pass of up to 32 rows where it
     does not; the out-projection where the table names the library's row, and, where it names the graph, in a pass of 64 rows or more -- on
-    the sample's stack at every row count: the library's row serves below the graph's first.  The class of those rows is the one of the rows
-    ``on_rows`` names (compute capability 10.0).  The projections are calls of a linear-attention layer and count beside the recurrence's row
+    the sample's stack at every row count: the library's row serves below the graph's first.  The classes of those rows are the ones of the rows
+    ``on_rows`` names (compute capability 10.0, 10.3 and 10.7).  The projections are calls of a linear-attention layer and count beside the recurrence's row
     alone; the MLP is a call of every layer, so its entry counts beside any row of ``on_rows`` (a model without a linear-attention layer: the
     norm's)."""
     entries = stack in ("native", "fe-entries")  # the stacks of the entries of a short pass and of the graph
