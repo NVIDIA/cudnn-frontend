@@ -2274,6 +2274,68 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "mha", True): Entry(
         "le", 30.551, "sm100_thd_short_q_lead_20261225", "cost", also=("ge", 10.758, "kv")
     ),
+    # studies sm100_thd_short_q_{d64_bf16,d64_f16,d128_f16}_20261227 (B200 1000 W, cuDNN 9.30): the same native nonpaged THD graphs
+    # at 1-4 query rows for D64 BF16 / FP16 and D128 FP16. FROST leads every q1 graph and D64 mtp GQA; D128 FP16 mtp GQA takes the
+    # BF16 study's launch-cost thresholds, re-scored on FP16. Keys a pre-registered holdout failed (mtp MHA, D64 mtp `gqa_unpacked`)
+    # have no entry and keep the backend.
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "mtp", "thd", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm100_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "mtp", "thd", "causal_br", False, "gqa", True): Entry(
+        "always", None, "sm100_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "thd", "none", False, "gqa", False): Entry(
+        "always", None, "sm100_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "thd", "none", False, "gqa", True): Entry(
+        "always", None, "sm100_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "thd", "none", False, "gqa_unpacked", False): Entry(
+        "always", None, "sm100_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "thd", "none", False, "gqa_unpacked", True): Entry(
+        "always", None, "sm100_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "thd", "none", False, "mha", False): Entry(
+        "always", None, "sm100_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "thd", "none", False, "mha", True): Entry(
+        "always", None, "sm100_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "f16", (64, 64), "mtp", "thd", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm100_thd_short_q_d64_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "f16", (64, 64), "mtp", "thd", "causal_br", False, "gqa", True): Entry(
+        "always", None, "sm100_thd_short_q_d64_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "f16", (64, 64), "q1", "thd", "none", False, "gqa", False): Entry("always", None, "sm100_thd_short_q_d64_f16_20261227"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "f16", (64, 64), "q1", "thd", "none", False, "gqa", True): Entry("always", None, "sm100_thd_short_q_d64_f16_20261227"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "f16", (64, 64), "q1", "thd", "none", False, "gqa_unpacked", False): Entry(
+        "always", None, "sm100_thd_short_q_d64_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "f16", (64, 64), "q1", "thd", "none", False, "gqa_unpacked", True): Entry(
+        "always", None, "sm100_thd_short_q_d64_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "f16", (64, 64), "q1", "thd", "none", False, "mha", False): Entry("always", None, "sm100_thd_short_q_d64_f16_20261227"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "f16", (64, 64), "q1", "thd", "none", False, "mha", True): Entry("always", None, "sm100_thd_short_q_d64_f16_20261227"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "f16", (128, 128), "mtp", "thd", "causal_br", False, "gqa", False): Entry(
+        "ge", 24.511, "sm100_thd_short_q_d128_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "f16", (128, 128), "mtp", "thd", "causal_br", False, "gqa", True): Entry(
+        "ge", 24.138, "sm100_thd_short_q_d128_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "f16", (128, 128), "q1", "thd", "none", False, "gqa", False): Entry(
+        "always", None, "sm100_thd_short_q_d128_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "f16", (128, 128), "q1", "thd", "none", False, "gqa", True): Entry(
+        "always", None, "sm100_thd_short_q_d128_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "f16", (128, 128), "q1", "thd", "none", False, "mha", False): Entry(
+        "always", None, "sm100_thd_short_q_d128_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "f16", (128, 128), "q1", "thd", "none", False, "mha", True): Entry(
+        "always", None, "sm100_thd_short_q_d128_f16_20261227"
+    ),
     # study s21_thd_gqa_packed_20261215 (GB200 cuDNN 9.24 / 9.29, B200 1000 W 9.24 / 9.30, B300 SXM6 1100 W 9.30): nonpaged THD
     # mask-free GQA whose first FROST candidate packs leads at every length, exact or under a declared envelope. Graphs whose first
     # candidate runs unpacked key `gqa_unpacked` and keep the backend. A declared envelope of at most 128 query rows keys
