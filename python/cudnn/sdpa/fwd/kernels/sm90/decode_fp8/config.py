@@ -8,15 +8,12 @@ from dataclasses import asdict, dataclass
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_FP16
 from cudnn.sdpa.fwd.config_sm90 import TemplateParams as SharedTemplateParams
 
+from .contract import page_served
+
 
 @dataclass(frozen=True)
 class TemplateParams(SharedTemplateParams):
     """The shared SM90 fields; :func:`validate` names the ones this body reads."""
-
-
-def page_served(page_size: int) -> bool:
-    """Dense K/V (0), a page that divides the 128-key tile (at least the 8-row swizzle atom), or whole tiles per page."""
-    return page_size == 0 or (8 <= page_size <= 128 and 128 % page_size == 0) or (page_size > 128 and page_size % 128 == 0)
 
 
 def validate(params) -> None:
@@ -25,8 +22,10 @@ def validate(params) -> None:
         raise ValueError(f"{name} serves per-tensor FP8 (E4M3 / E5M2) Q/K/V")
     if params.dtype_o not in (-1, DTYPE_E4M3, DTYPE_E5M2, DTYPE_BF16, DTYPE_FP16):
         raise ValueError(f"{name} O dtype must be E4M3, E5M2, BF16 or FP16")
-    if params.thd_varlen or params.has_sink or params.has_bias or params.batch_invariant or params.window_left is not None or params.window_right is not None:
-        raise ValueError(f"{name} serves dense Q without sinks, windows, bias or the batch-invariant class")
+    if params.thd_varlen or params.has_sink or params.has_bias or params.batch_invariant or params.window_right is not None:
+        raise ValueError(f"{name} serves dense Q without sinks, right-band widening, bias or the batch-invariant class")
+    if params.window_left is not None and not params.causal:
+        raise ValueError(f"{name} serves a sliding window only on the causal diagonal")
     if params.has_score_max or params.has_score_sum_exp or params.kv_scale_th or params.o_scale:
         raise ValueError(f"{name} has no score outputs or low-bit K/V scales")
     if not page_served(params.page_size):

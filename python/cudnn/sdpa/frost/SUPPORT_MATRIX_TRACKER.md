@@ -392,8 +392,9 @@ row max (the sink folded in as one more column) and the row-sum of `exp(s − ma
 the two operands the LSE is built from, so `Stats = score_max + ln(score_sum_exp)`
 to fp32 rounding; a keyless row reads `−inf` / `0` (with a sink `sink_logit` / `1`),
 `stats_use_log2` leaves them untouched. Dense, unsplit, unpaged plans of the 2-CTA
-prefill tile only; every other flavor / arch declines them (the backend serves those
-graphs). The graph-level contract and the masked-row conventions of the other
+prefill tile on those architectures. [SM90](support/sm90.md) also serves a fixed-shape dense
+`score_max` with optional Stats and nonpaged packed score outputs with shared
+row-statistic offsets (unsplit FP16/BF16 forward). The graph-level contract and the masked-row conventions of the other
 implementations are in `docs/operations/Attention.md`.
 
 **An explicit `attn_scale = 0`** (`zero_scale`) is a zero scale (uniform P), never the 1/sqrt(d) default.

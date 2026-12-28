@@ -648,3 +648,171 @@ def test_override_many_matches_the_per_operand_path():
     assert storage_geometry([1, 8, 7], [56, 7, 1], fp4) is None
     with pytest.raises(ValueError, match="fp4"):
         pk.override_many(layout, [0], [[1, 8, 7]], [[56, 7, 1]])
+
+
+def _sdpa_device_scale_graph(b=1, h=2, s=128, d=64):
+    """A causal SDPA forward graph with a device-resident attn_scale, and its buffers."""
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(b, h, s, d, dtype=torch.bfloat16, device="cuda") for _ in range(3))
+    scale = torch.full((1, 1, 1, 1), d**-0.5, dtype=torch.float32, device="cuda")
+    o = torch.empty_like(q)
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    Q, K, V = g.tensor_like(q), g.tensor_like(k), g.tensor_like(v)
+    S = g.tensor(dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=False)
+    O, _ = g.sdpa(Q, K, V, attn_scale=S, generate_stats=False, diagonal_band_right_bound=0)
+    O.set_output(True).set_dim(tuple(o.shape)).set_stride(tuple(o.stride())).set_data_type(cudnn.data_type.BFLOAT16)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    g.check_support()
+    g.build_plans()
+    ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    return g, (Q, K, V, S, O), (q, k, v, scale, o), ws
+
+
+def _sdpa_reference(q, k, v, scale):
+    s = (q.float() @ k.float().transpose(-1, -2)) * scale
+    s = s.masked_fill(torch.ones(s.shape[-2:], dtype=torch.bool, device="cuda").triu(1), float("-inf"))
+    return torch.softmax(s, -1) @ v.float()
+
+
+class _ArrayInterfaceView:
+    """A producer read by the python fallback (no DLPack exchange vtable) that reports torch's lazy negative bit."""
+
+    def __init__(self, t):
+        self._t = t
+        self.__cuda_array_interface__ = t.__cuda_array_interface__
+
+    def is_neg(self):
+        return True
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("operand", ["q", "scale", "scale_fallback"])
+def test_a_lazy_negative_view_is_refused_and_its_resolved_copy_runs(operand):
+    """A torch view with the lazy negative bit shares memory with the un-negated values; DLPack exports that memory
+    without the bit, so execute would read the opposite sign. It is refused before any launch, naming the tensor's uid,
+    and its ``resolve_neg()`` copy runs at the negated value."""
+    g, (Q, K, V, S, O), (q, k, v, scale, o), ws = _sdpa_device_scale_graph()
+    pack = {Q: q, K: k, V: v, S: scale, O: o}
+    node, base = (Q, q) if operand == "q" else (S, scale)
+    if operand != "q":
+        # The stored scale is negative, so the negated view (and its resolved copy) is the positive scale: the backend
+        # gives NaN for a device-resident attn_scale <= 0 (a documented limitation), and on some parts it serves this graph.
+        scale.neg_()
+    view = base._neg_view()
+    assert view.is_neg() and view.data_ptr() == base.data_ptr()
+    pack[node] = _ArrayInterfaceView(base) if operand == "scale_fallback" else view
+    o.fill_(float("nan"))
+    with pytest.raises(ValueError, match=f"uid {node.get_uid()}.*negative bit"):
+        g.execute(pack, ws)
+    torch.cuda.synchronize()
+    assert o.isnan().all(), "a refused execute launched"
+    pack[node] = view.resolve_neg()
+    g.execute(pack, ws)
+    torch.cuda.synchronize()
+    want = _sdpa_reference(-q if operand == "q" else q, k, v, -scale if operand != "q" else scale)
+    assert (operand == "q") or (-scale).item() > 0
+    torch.testing.assert_close(o.float(), want, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.L0
+def test_a_lazy_conjugate_view_is_refused_by_the_native_reader():
+    """The conjugate bit of a complex view is the same trap for the imaginary part; a plain complex tensor reads."""
+    from cudnn import _pybind_module as native_mod
+
+    z = torch.ones(2, dtype=torch.complex64, device="cuda")
+    pack = native_mod.VariantPackNative(1)
+    with pytest.raises(ValueError, match="uid 7.*conjugate bit"):
+        pack.read_from({7: z.conj()}, [7])
+    pack = native_mod.VariantPackNative(1)
+    assert pack.read_from({7: z.conj().resolve_conj()}, [7]) == []
+
+
+_PAST_THE_TYPE_CACHE = """
+import torch
+from cudnn import _pybind_module as native_mod
+
+# More producer types than the reader's per-type cache holds: the last ones are read without a cache slot.
+kinds = [type(f"Throwaway{i}", (torch.Tensor,), {}) for i in range(12)]
+for kind in kinds:
+    base = torch.ones(2).as_subclass(kind)
+    view = base._neg_view()
+    assert type(view) is kind and view.is_neg(), (type(view), view.is_neg())
+    try:
+        native_mod.VariantPackNative(1).read_from({3: view}, [3])
+    except ValueError as e:
+        assert "uid 3" in str(e) and "negative bit" in str(e), e
+    else:
+        raise AssertionError(f"{kind.__name__}: a negated view was read")
+    assert native_mod.VariantPackNative(1).read_from({3: view.resolve_neg()}, [3]) == []
+print("ok")
+"""
+
+
+@pytest.mark.L0
+def test_a_lazy_negative_view_is_refused_past_the_type_cache():
+    """The refusal holds for a producer type the reader's per-type cache has no slot for. Run in a fresh interpreter:
+    the throwaway types would otherwise occupy this process's cache slots for every later test."""
+    import subprocess
+    import sys
+
+    run = subprocess.run([sys.executable, "-c", _PAST_THE_TYPE_CACHE], capture_output=True, text=True, timeout=300)
+    assert run.returncode == 0 and run.stdout.strip().endswith("ok"), run.stdout + run.stderr
+
+
+@pytest.mark.L0
+def test_every_python_plan_refuses_a_lazy_negative_operand_in_both_pack_forms():
+    """A python plan that is handed the caller's uid map unread refuses a lazy negative view as the plans that read a
+    normalized pack do, in the map form and the ordered form alike, and runs the resolved copy as it runs the explicitly
+    negated tensor. Swept over every python plan this device builds for an RMSNorm forward graph."""
+    from cudnn.engines import manifest
+    from cudnn.engines.engine_ids import is_backend_engine
+
+    torch.manual_seed(0)
+    rows, hidden = 64, 1024
+    x = torch.randn(rows, hidden, 1, 1, dtype=torch.bfloat16, device="cuda")
+    w = torch.randn(1, hidden, 1, 1, dtype=torch.bfloat16, device="cuda")
+    eps = torch.full((1, 1, 1, 1), 1e-5, dtype=torch.float32)
+    y = torch.empty_like(x)
+    g = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    X, W, E = g.tensor_like(x), g.tensor_like(w), g.tensor_like(eps)
+    Y, _ = g.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=X, scale=W, bias=None, epsilon=E)
+    Y.set_output(True).set_dim(tuple(y.shape)).set_stride(tuple(y.stride())).set_data_type(cudnn.data_type.BFLOAT16)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    nodes = (X, W, E, Y)
+    uids = [t.get_uid() for t in nodes]
+    served = []
+    for engine in manifest.engines_for(g):
+        if is_backend_engine(engine.engine_id):
+            continue
+        try:
+            g.create_execution_plan(engine.engine_id, {})
+            index = g.get_execution_plan_count() - 1
+            g.build_plan_at_index(index)
+        except (cudnn.cudnnGraphNotSupportedError, NotImplementedError, ValueError):
+            continue
+        ws = torch.empty(max(g.get_workspace_size_plan_at_index(index), 1), dtype=torch.uint8, device="cuda")
+
+        def run(inp, form):
+            bound = [inp, w, eps, y]
+            if form == "map":
+                g.execute_plan_at_index(dict(zip(uids, bound)), ws, index=index)
+            else:
+                g.execute_plan_at_index(bound, ws, index=index, tensor_uids=uids)
+            torch.cuda.synchronize()
+
+        run(torch.neg(x), "map")
+        want = y.clone()
+        for form in ("map", "ordered"):
+            y.fill_(123)
+            with pytest.raises(ValueError, match=f"uid {X.get_uid()}.*negative bit"):
+                run(x._neg_view(), form)
+            assert torch.all(y == 123).item(), f"{engine.name} ({form}): a refused execute launched"
+        run(x._neg_view().resolve_neg(), "map")
+        torch.testing.assert_close(y, want, atol=0, rtol=0)
+        served.append(engine.name)
+    if not served:
+        pytest.skip("this device builds no python plan for the RMSNorm graph")

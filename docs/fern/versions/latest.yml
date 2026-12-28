@@ -76,6 +76,9 @@ navigation:
           - page: Simplified Sparse Attention
             path: ../../operations/sparse_attention/simplified_sparse_attention.md
             slug: simplified_sparse_attention
+          - page: Batch-invariant sparse MLA forward
+            path: ../../operations/sparse_attention/sparse_mla.md
+            slug: sparse_mla
           - page: DeepSeek Sparse Attention (DSA)
             path: ../../operations/sparse_attention/dsa.md
             slug: dsa
@@ -122,6 +125,12 @@ navigation:
           - page: Fused NVFP4 Quantize-Dequantize (QDQ)
             path: ../../operations/block_scaling/nvfp4_qdq.md
             slug: nvfp4_qdq
+          - page: NVFP4 Training Quantization
+            path: ../../operations/block_scaling/nvfp4_training_quantize.md
+            slug: nvfp4_training_quantize
+          - page: Fused NVFP4 Training Ops
+            path: ../../operations/block_scaling/nvfp4_fused_training_ops.md
+            slug: nvfp4_fused_training_ops
           - page: Batch-invariant MXFP8, MXFP4 and NVFP4 quantization
             path: ../../operations/block_scaling/batch_invariant_mx_quantize.md
             slug: batch_invariant_mx_quantize

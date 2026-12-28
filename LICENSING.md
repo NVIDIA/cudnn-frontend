@@ -56,6 +56,11 @@ BSD-3-Clause notice of FlashInfer's `kda_chunked_bt16.py` and applies Apache-2.0
 to local changes. Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)
 identifies the sources.
 
+The batch-invariant sparse MLA implementation in `python/cudnn/sparse_mla/`, its
+reference cases and Lean model in `test/python/sparse_mla/` adapt FlashInfer's
+Apache-2.0 sources. Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)
+identifies the original kernel and tests.
+
 The batch-invariant Gated Delta Net (`gdn.bf16.c64`) implementation in `python/cudnn/linear_attention/batch_invariant/gdn/`
 and its Lean model and tests in `test/python/linear_attention/batch_invariant/gdn/` adapt FlashInfer's Apache-2.0
 batch-invariant GDN step kernel, Q/K L2 normalization and pool/stateless orchestration, together with FlashInfer's

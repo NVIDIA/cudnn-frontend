@@ -533,11 +533,15 @@ def test_sm120_dense_decode_split_prices_each_kv_stream_once():
 
     choose = heuristics.choose_sm120_decode_split_kv
     stage = decode_stage_bytes(64, 64)
+    sharing_changes_split = False
     for streams in (8, 16, 64):
         for kv_stages in (32, 128, 1024):
             for q_tiles in (2, 4):
                 kw = dict(units=q_tiles * streams, kv_stages=kv_stages, stage_bytes=stage, d_v=64, sm_count=188)
-                assert choose(**kw, streams=streams) >= choose(**kw), (streams, kv_stages, q_tiles)
+                shared, independent = choose(**kw, streams=streams), choose(**kw)
+                assert shared >= independent, (streams, kv_stages, q_tiles)
+                sharing_changes_split |= shared > independent
+    assert sharing_changes_split
     lead = heuristics._knob_sets(_spec(), _facts(h_q=64, h_kv=8, s_q=8, s_kv=32768, d_qk=64, d_v=64))[0]
     assert (lead.tile_m, lead.pack_gqa) == (32, True) and lead.split_kv > 1, lead
 
