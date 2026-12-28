@@ -4529,7 +4529,7 @@ def compile(  # noqa: A001
             else None
         ),
         thd_origin_specs=thd_origin_specs,
-        bi_om_slots=cutlass.Int32(0) if BI_FOLD else None,
+        bi_om_slots=cutlass.Int32(0),
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
