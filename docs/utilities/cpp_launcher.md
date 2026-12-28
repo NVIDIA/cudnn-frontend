@@ -48,13 +48,14 @@ def my_op(x, *, alpha):
   buffer of its own in its place. Without the declaration such a buffer declines the
   recording.
 - `building()` is a context manager for an API's warm-up: inside it, on the calling
-  thread, `launch()` returns without launching, so a `cpp_launched` function called there
-  compiles and caches what a real call would. Only `launch()` is held: a kernel launched
-  any other way, and the function's torch allocations and fills, still run; what a held
-  launch would have written (an output, a buffer the function keeps) is left unwritten,
-  so it is only for functions whose launches initialise nothing a later call trusts. No call is
-  recorded or replayed inside it (a call there may still be counted towards the 16). It cannot start inside
-  a recording or inside another `building()` block.
+  thread, `launch()` returns without launching, so a `cpp_launched` function called
+  there compiles and caches what a real call would. Only `launch()` is held: a kernel
+  launched any other way, and the function's torch allocations and fills, still run;
+  what a held launch would have written (an output, a buffer the function keeps) is left
+  unwritten, so it is only for functions whose launches initialise nothing a later call
+  trusts. No call is recorded or replayed inside it (a call there may still be counted
+  towards the 16). It cannot start inside a recording or inside another `building()`
+  block.
   `GdpBlockFused.compile()` uses it.
 
 ## What happens per call

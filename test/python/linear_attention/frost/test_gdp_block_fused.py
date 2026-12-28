@@ -940,7 +940,8 @@ def test_compile_of_a_call_the_launcher_replays_launches_nothing():
     from cudnn import cpp_launcher
 
     device = served_device()
-    steps, runs = cpp_launcher.HOT_CALLS + 8, []
+    steps, runs, recordings = cpp_launcher.HOT_CALLS + 8, [], getattr(entry.block_call, "recordings", {})
+    recordings.clear()  # what is recorded below is this test's signature
     for compiled in (True, False):
         model = warm_model("decode", device)
         positional, keyword = call_operands(model, "decode")
@@ -956,8 +957,10 @@ def test_compile_of_a_call_the_launcher_replays_launches_nothing():
             outs.append(model.block(*positional, **keyword).clone())
         runs.append(outs)
     if cpp_launcher.ENABLED and not cpp_launcher.VERIFY:
-        assert any(not isinstance(seen, int) for seen in entry.block_call.recordings.values()), "the steps were never recorded"
+        assert any(not isinstance(seen, int) for seen in recordings.values()), "the steps were never recorded"
     assert all(bits_equal(got, plain) for got, plain in zip(*runs))
+    with cpp_launcher.building(), pytest.raises(RuntimeError, match="building"):
+        model.block.compile(*positional, **keyword)
 
 
 @pytest.mark.cpu_only_test
@@ -1097,7 +1100,7 @@ def test_the_first_call_behind_compile_builds_nothing(case, tmp_path):
 
     served_device()
     here, limit = os.path.dirname(os.path.abspath(__file__)), 900
-    roots = [os.path.dirname(os.path.dirname(os.path.abspath(cudnn.__file__))), os.path.dirname(os.path.dirname(os.path.dirname(here)))]
+    roots = [os.path.dirname(os.path.dirname(os.path.abspath(cudnn.__file__))), os.path.dirname(os.path.dirname(here))]
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([*roots, os.environ.get("PYTHONPATH", "")]))
     seen = {}
     for mode in ("compile", "call"):
@@ -1110,7 +1113,7 @@ def test_the_first_call_behind_compile_builds_nothing(case, tmp_path):
         lines = [line.split(maxsplit=4) for line in run.stdout.splitlines() if line.startswith("WARM ")]
         assert run.returncode == 0 and len(lines) == 1, run.stdout[-2000:] + run.stderr[-3000:]
         seen[mode] = (int(lines[0][1]), lines[0][2])
-        assert lines[0][4] == entry.__file__, "the fresh process imported another tree"
+        assert os.path.realpath(lines[0][4]) == os.path.realpath(entry.__file__), "the fresh process imported another tree"
         assert lines[0][3] == "True", "compile(), first in its process, changed a byte or a version of an operand"
     assert seen["compile"][0] == 0, f"the first call ({case}) behind compile() built {seen['compile'][0]} kernels or plans"
     assert seen["call"][0] > 0, "the count sees the builds of a first call"
