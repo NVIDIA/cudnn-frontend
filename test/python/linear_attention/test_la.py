@@ -8265,13 +8265,20 @@ def test_gdp_open_chunk_window_loop_rebuilds_behind_a_block_it_closed_on_long_ro
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
-def test_gdp_open_chunk_window_on_long_rows_under_a_plan_without_the_step(backend):
+@pytest.mark.parametrize("plan", ["sigmoid", "fp16", "safe_gate", "mixed_heads"])
+def test_gdp_open_chunk_window_on_long_rows_under_a_plan_without_the_step(backend, plan):
     """Window calls on rows of the long size under a plan the one-token step does not serve (beta's sigmoid in the
-    kernel): every window replays, and the sequence stays inside its first 8192 tokens, as on rows of the default
-    size.  The kept rows and the pool row are the one call's, across block closes; a window that would pass token
-    8192 gives NaN rows and an invalid slot, and the rows beside the slot are not written."""
-    kw = dict(use_beta_sigmoid_in_kernel=True)
-    case = step_case(seq_lens=[8192], H=2)
+    kernel, FP16 rows, ``safe_gate``, other head counts of k and v): every window replays, and the sequence stays
+    inside its first 8192 tokens, as on rows of the default size.  The kept rows and the pool row are the one call's,
+    across block closes; a window that would pass token 8192 gives NaN rows and an invalid slot, and the rows beside
+    the slot are not written."""
+    kw = dict(use_beta_sigmoid_in_kernel=True) if plan == "sigmoid" else {}
+    if plan == "fp16":
+        case = make_case("gdp", torch.float16, K=128, V=64, seq_lens=[8192], H=2)
+    else:
+        case = step_case(seq_lens=[8192], **(dict(H=4, HK=2, HV=2) if plan == "mixed_heads" else dict(H=2)))
+    if plan == "safe_gate":
+        kw = dict(safe_gate=True, a_log=torch.full((case.HO,), -3.0, device="cuda"), dt_bias=torch.zeros(case.HO, device="cuda"))
     state = random_state(case)
     whole = slot_run(case, state, [[8192]], long=True, **kw)
     slots = new_slots(case, 3, long=True)  # rows 0 and 2 stand guard
@@ -8297,6 +8304,81 @@ def test_gdp_open_chunk_window_on_long_rows_under_a_plan_without_the_step(backen
     assert_bitwise("the sequence again, to token 8192", torch.cat(again), whole[0])
     assert_bitwise("the pool row", slots[0][1:2], whole[1])
     assert torch.equal(slots[0][[0, 2]], guard[0]) and torch.equal(slots[1][[0, 2]], guard[1]), "the rows beside the slot"
+
+
+@pytest.mark.gpu_exclusive(own_device=True)
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_window_loop_fold_warm_stress(backend, monkeypatch):
+    """Warm stress of the token loop's fold on rows of the long size (Rule 11): 96 sequences whose window's first
+    token closes the block at 8256, so that every thread block refills the shared-memory tiles behind the token's
+    step, launched again and again from the same slots.  The output is bound to one tensor so that the helper compares
+    the storage the kernel writes.  Every launch's rows and pool rows are those of the same tokens fed one per call,
+    and its slot rows those of one sequence's window alone (their long regions those of the one-token feed)."""
+    from cudnn.linear_attention.frost.kernel import gdp_window_step_f16 as loop_kernels
+    from cudnn.linear_attention.frost.common.gdp_slot import LONG_BYTES, slot_tables
+    from cudnn.linear_attention.ops import gdp as gdp_ops
+    from warm_stress import StressCase, assert_warm_stress
+
+    start, width, heads, sequences = 8255, 6, 6, 96
+    case = step_case(seq_lens=[start + width], H=heads)
+    slots = new_slots(case, sequences + 1, long=True)
+    one = torch.ones(1, dtype=torch.int32, device="cuda")
+    for at in range(0, start, 4096):
+        window_call(case, slots, one, [list(range(at, min(at + 4096, start)))], [at])
+    base = slots[0][1].clone(), slots[1][1].clone()
+    fed = torch.cat([window_call(case, slots, one, [[t]], [t])[0] for t in range(start, start + width)])
+    fed_pool, fed_row = slots[0][1].clone(), slots[1][1].clone()
+
+    def reset():
+        slots[0][1:] = base[0]
+        slots[1][1:] = base[1]
+
+    reset()
+    window = list(range(start, start + width))
+    solo = window_call(case, slots, one, [window], [start], [1])[0]
+    solo_row = slots[1][1].clone()
+    long = slot_tables(heads, heads, heads, True).long
+    assert_bitwise("one sequence's window vs one token per call", solo, fed)
+    assert_bitwise("its pool row", slots[0][1], fed_pool)
+    assert_bitwise("its long region", solo_row[long : long + heads * LONG_BYTES], fed_row[long : long + heads * LONG_BYTES])
+
+    q, k, v, g, beta = thd_tensors(case)
+    ids = torch.tensor(window * sequences, dtype=torch.int64, device="cuda")
+    rows = [t.view(-1, r, *t.shape[1:])[ids].flatten(0, 1) for t, r in ((q, 1), (k, case.n), (v, case.n), (g, 1), (beta, case.n))]
+    operands = dict(
+        initial_state=slots[0],
+        state_indices=torch.arange(1, sequences + 1, dtype=torch.int32, device="cuda"),
+        open_chunk=slots[1],
+        positions=torch.full((sequences,), start, dtype=torch.int64, device="cuda"),
+        num_accepted_tokens=torch.ones(sequences, dtype=torch.int32, device="cuda"),
+        batch_invariant=True,
+        call_invariant=True,
+    )
+    cu = torch.arange(0, sequences * width + 1, width, dtype=torch.int32, device="cuda")
+    out = torch.empty(sequences * width, *fed.shape[1:], dtype=fed.dtype, device="cuda")
+    forward = gdp_ops.run_gdp_fwd
+    monkeypatch.setattr(gdp_ops, "run_gdp_fwd", lambda *args, **kw: forward(*args, **{**kw, "output": out}))
+
+    def launch():  # the slots are the call's input too: restored behind the helper's fill
+        reset()
+        return op("gdp")(*rows, cu, case.n, **operands)[0]
+
+    blocks = []
+    run_window_step = loop_kernels.run_window_step
+    monkeypatch.setattr(loop_kernels, "run_window_step", lambda *args, **kw: (blocks.append(kw["num_ctas"]), run_window_step(*args, **kw))[1])
+    assert launch().data_ptr() == out.data_ptr(), "the call writes the bound output"
+    assert blocks and set(blocks) == {sequences * heads}, "the call took the token loop, one thread block per sequence and head"
+    assert_warm_stress(
+        StressCase(
+            "gdp-window-loop-fold-long-rows",
+            launch,
+            {"o": out, "pool": slots[0][1:], "open_chunk": slots[1][1:]},
+            thread_blocks=sequences * heads,
+            refills_per_launch=1,
+            reference={"o": fed.repeat(sequences, 1, 1), "pool": fed_pool.repeat(sequences, 1, 1, 1), "open_chunk": solo_row.repeat(sequences, 1)},
+        )
+    )
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)

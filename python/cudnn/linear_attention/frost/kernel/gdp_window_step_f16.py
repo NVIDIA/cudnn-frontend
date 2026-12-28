@@ -16,7 +16,8 @@ block (``gdp_open_chunk_f16.py``).  Two launches:
   rows in the slot and writes the header and the window words.  A sequence the call brings no token keeps its slot.
   Over rows of the long size a token that closes a 64-token block past the first piece folds it into the head's long
   region, as the one-token step does; a draft that stays droppable closes none, so a rewind finds that region as the
-  slot's last block boundary left it.
+  slot's last block boundary left it.  The fold refills the shared-memory tiles behind the CTA barrier that follows the
+  token's step, and the step stores its results in front of that barrier (Rule 11).
 
 The step kernel's file is not changed by this one: a call without counts compiles what it compiled before.
 """
