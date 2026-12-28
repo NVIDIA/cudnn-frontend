@@ -471,6 +471,17 @@ def _entry(key, rule, study):
     return f"    {key!r}: Entry({', '.join(args)}),"
 
 
+def _side_verdict(xs, rule, net=False, cell_bound=None):
+    """One holdout side under a frozen rule: VACUOUS if it changes no cell, else PASS when the bar ``net`` selects holds and, with
+    ``cell_bound``, every cell is within it (the same bound the fit applies)."""
+    _, ch = _changed(xs, rule)
+    if not ch:
+        return "VACUOUS"
+    passed = _net_passes(_net(xs, rule)) if net else _geo(ch) <= 1.0 and max(ch) <= 1.10
+    bounded = cell_bound is None or _within_cell_bound(xs, rule, cell_bound)
+    return "PASS" if passed and bounded else "FAIL"
+
+
 def constrained_main(args, s):
     if args.score:
         rules = {tuple(tuple(v) if isinstance(v, list) else v for v in json.loads(k)): tuple(r) for k, r in json.load(open(args.score)).items()}
@@ -480,15 +491,11 @@ def constrained_main(args, s):
             if rule is None:
                 continue
             _, ch = _changed(xs, rule)
+            verdicts[key[3:]] = _side_verdict(xs, rule, args.net, args.cell_bound)
             if args.net:
-                n = _net(xs, rule)
-                bounded = args.cell_bound is None or _within_cell_bound(xs, rule, args.cell_bound)
-                verdicts[key[3:]] = "VACUOUS" if not ch else ("PASS" if _net_passes(n) and bounded else "FAIL")
-                print(f"  {key[3:]}  n={len(xs)}  {rule}  {_net_line(n)}  {verdicts[key[3:]]}")
-                continue
-            passed = bool(ch) and _geo(ch) <= 1.0 and max(ch) <= 1.10
-            verdicts[key[3:]] = "PASS" if passed else ("VACUOUS" if not ch else "FAIL")
-            print(f"  {key[3:]}  n={len(xs)}  {rule}  changed {len(ch)} geo {_geo(ch):.3f} worst {max(ch, default=1.0):.3f}  {verdicts[key[3:]]}")
+                print(f"  {key[3:]}  n={len(xs)}  {rule}  {_net_line(_net(xs, rule))}  {verdicts[key[3:]]}")
+            else:
+                print(f"  {key[3:]}  n={len(xs)}  {rule}  changed {len(ch)} geo {_geo(ch):.3f} worst {max(ch, default=1.0):.3f}  {verdicts[key[3:]]}")
         twins = collections.defaultdict(list)
         for tail, v in verdicts.items():
             twins[tail[:-1]].append(v)
