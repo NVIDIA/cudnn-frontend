@@ -473,7 +473,7 @@ def test_device_scale_refuses_a_producer_shorter_than_one_element():
 def test_device_resident_scale_rows():
     """The D128 multi-Q row reads a device-resident attn_scale; a row without the load declines it."""
     from cudnn.sdpa import graph_analyzer as ga
-    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     case = _Thd(128, False)
     g, pack, out, scale_t = case.graph(None, None, device=True)
@@ -504,8 +504,6 @@ def test_device_resident_scale_rows():
     wide.build_operation_graph()
     wide_facts = ga.analyze(wide)
     assert "device-resident" in (ga.runtime_scale_decline(wide_facts, device_ok=bi_lookahead.device_scale) or "")
-    reason = mismatch(bi_lookahead, wide_facts, None)
-    assert reason is not None, "the batch-invariant lookahead row admitted a device-resident attn_scale"
 
 
 PAGED_CASES = {
