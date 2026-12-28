@@ -111,7 +111,6 @@ from cudnn.sdpa.fwd.config_d128_family import (  # noqa: F401 -- re-exports
     D128_CORRECTION_WARPS as _D128_CORRECTION_WARPS,
     D128_OTHER_WARPS as _D128_OTHER_WARPS,
     D128_SOFTMAX_WG_WARPS as _D128_SOFTMAX_WG_WARPS,
-    D128FamilyArch,
     D128FamilySmallTileFields,
     D128FamilyTmemLayout,
     DEAD_SUBTILE_QUIET_FORMS,
@@ -587,7 +586,7 @@ def sm107_f16_tile_width(d_qk: int, d_v: int, *, leg: Optional[str] = None, cga:
 #
 # The bias / kv_mask / ring / row-max vocabulary (BIAS_MODE_*, BIAS_MODES, BIAS_STREAMED_MODES, BIAS_MCAST_CTAS, BIAS_RING_STAGES,
 # KV_MASK_*, BIAS_MAX_*, KV_MASK_ADDITIVE_GRANULE_ELEMS) is defined ONCE in config_d128_family (its docstrings carry the forms) and
-# re-exported above; the Rubin-MEASURED picks that read it stay in this module.
+# re-exported above; the Rubin-MEASURED picks that read it live in this module or kernels/sm107/small_half_policy.py (re-exported above).
 # The KV tile width (TemplateParams.tile_n) each native flavor of the sm107 f16/bf16 row renders: the small tiles take 64 or 128
 # (the one-chunk arm the softmax body carries, validated and trace-compiled at both), the d128 / d192 / d256 / d512 renderings keep
 # 128; 256 is refused by _validate_tile_n at two sub-tiles (2 x 256 S columns + the O slots + STATS exceed the 576-column TMEM).
@@ -1963,7 +1962,7 @@ _D128_READ_TILE_ARRIVERS = 15
 
 # The flavors that serve the bias / kv_mask at SOME validated cga -- DERIVED from the resident budget (the d128 tile has no
 # spare for a block at either cga: its Q / O / K / V sum to 256 KiB).  The engine row's ``bias_d_shapes`` and the adapter
-# read this set (rule 8b').  Defined here, after the ring-depth rule the budget reads.
+# read this set (rule 8b').
 SM107_BIAS_D_SHAPES = frozenset(
     shape
     for shape in SM107_F16_SMALL_D_SHAPES | {(128, 128)}
