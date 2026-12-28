@@ -301,6 +301,14 @@ leads below that declared batch. H100 NVL, cuDNN 9.29.0.40 and 9.30.0.38, BF16 b
 32/32 and 64/8, graph replay, 27 cells per backend of live b 1-32 x S_q 4-2048 x S_kv 512-16384 at the power-of-two
 declared batch: owner first regret geomean 1.020 / 1.008, worst 1.17 / 1.15 (many query rows on MHA or wide heads), against
 engine 9's 1.128 / 1.221 and 1.32 / 1.68. Decode (S_q 1) declarations list no owner plan.
+At tight chunked declarations (``SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV_PER_Q``: declared S_kv at least 32x the declared S_q, up to
+``SM90_THD_OVERRIDE_CHUNK_MAX_DECL_S_Q``, the declared S_q timed) the owner leads below that declared batch too; squares stay behind
+engine 9. H100 NVL, BF16 bottom-right causal D128, H_q/H_kv
+32/8, 32/32 and 64/8, graph replay, 30 changed cells per backend of live b 1-32 x S_q 4-16 x S_kv 4096-16384, declared S_q 128 and
+S_kv the power-of-two bound, at the power-of-two declared batch and 128: owner/engine 9 geomean 0.801 (9.30.0.38) / 0.872
+(9.29.0.40), net time saved 1060 / 137 us, 4 / 9 slower cells, worst 1.10 / 1.19 (+86 / +142 us, MHA 32 x 4-token chunks on a
+4096-token cache). Tight squares (S 64-4096, live b 8-128, GQA 32/8 and MHA 32/32, 9.30.0.38, 38 cells) sat at parity, owner
+regret geomean 1.020 against engine 9's 1.026, the owner up to 1.14 slower at S 64 -> left on engine 9.
 Behind engine 8, on cuDNN 9.24 only (``SM90_THD_OVERRIDE_ENG8_BACKENDS``), the owner leads at every declared batch as an
 interim that does NOT meet the near-best bar. H200 SXM and H100 SXM, 9.24.0.43, graph replay, 3+3 ABBA, 312 / 324 of 364
 cells (the rest unrun behind an engine-8 fault on a 3.2 GB Q): D64, D128, D192/V128 and D256, MHA and GQA, unmasked and
@@ -831,6 +839,11 @@ provider there and leads every graph it admits.
 Rows with no measurement rank after the backend (``TRAIL_ONLY_ROWS``): SM80, the SM100 MXFP8 explicit owners
 (offered by default since 2026-11-16) together with the opt-in MXFP8 row they split, outside the windowed squares above,
 and the SM107 D64 / D128 swap-AB decode row until a placement fit says where it leads.
+On cc 8.x the K-prefetch body's bounded dense plan leads half-precision dense graphs with shape overrides
+(``_sm80_dense_override_leads``). The backend's engine 8 is right there only when the override strides equal the declared
+ones (cuDNN 9.30.0.38), and below that build the guard leaves no backend plan. Study PREREG_SM80OVR_20261227 (A100, L40S;
+cuDNN 9.30.0.38, declared-stride buffers): BF16 train 144 cells geomean 0.861 of eng8, 5 slower, worst 1.074; FP16 holdout
+96 cells geomean 0.799, 3 slower, worst 1.044. cc 8.6 / 8.7 were not timed.
 On cc 12.0 the SM80 later-parts body leads causal bf16 D512 GQA THD prefill of at least 128 query rows over paged K/V without a window or sink
 (``_sm120_later_parts_d512_thd_lead``; study sm120_later_parts_d512_thd_20261225, RTX PRO 6000 Server, b 1 / 4, groups 8, s_q
 128-32k, KV up to 131k, eng8 leading): all 172 train cells ran 0.63 of the backend's time (worst 0.89). A 64-cell seeded holdout
@@ -1252,6 +1265,10 @@ SM90_THD_OVERRIDE_LEAD_MIN_DECL_B = 256
 SM90_THD_OVERRIDE_DECL_B_SLOW_ENGINES = (9,)
 # ... and from this declared KV cache (FlashInfer's bound) at any declared batch: engine 9 also pays for the declared extents.
 SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV = 65536
+# ... and when the declared KV cache is at least this many times the declared S_q (a chunked declaration), at any declared batch,
+# up to this declared S_q (the one timed; the owner's slow regime is many query rows).
+SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV_PER_Q = 32
+SM90_THD_OVERRIDE_CHUNK_MAX_DECL_S_Q = 128
 # Behind engine 8 on these backend versions [lo, hi) FROST leads at every declared batch: an interim below the near-best bar.
 SM90_THD_OVERRIDE_ENG8_BACKENDS = (92400, 92500)
 # SM100 nonpaged D128 THD with shape overrides and no total-Q bound leads up to this declared S_q, on these GQA groups (module docstring).
@@ -1519,6 +1536,8 @@ def place(spec, facts, knobs=None) -> str:
     from .kernels.sm120.d512_f16_paired.contract import NAME as SM120_D512_PAIRED, LEGACY_ROW as SM120_LEGACY_ROW
 
     if _backend_misreads_dense_overrides(facts):
+        return LEAD
+    if _sm80_dense_override_leads(spec, facts):
         return LEAD
     if _runtime_scale_behind_backend(spec, facts):
         return TRAIL
@@ -2575,7 +2594,11 @@ def _sm90_backend_tile_use(facts) -> float:
 
 def _sm90_thd_override_leads(facts) -> bool:
     if facts.backend_lead_engine in SM90_THD_OVERRIDE_DECL_B_SLOW_ENGINES:
-        return facts.b >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_B or facts.s_kv >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV
+        return (
+            facts.b >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_B
+            or facts.s_kv >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV
+            or (facts.s_q <= SM90_THD_OVERRIDE_CHUNK_MAX_DECL_S_Q and facts.s_kv >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV_PER_Q * facts.s_q)
+        )
     if facts.backend_lead_engine == 8:
         lo, hi = SM90_THD_OVERRIDE_ENG8_BACKENDS
         return lo <= cudnn.backend_version() < hi
@@ -2838,6 +2861,13 @@ def _backend_misreads_dense_overrides(facts) -> bool:
         and not (facts.thd or facts.has_paged_kv or facts.is_fp8 or facts.is_mxfp8)
         and not (facts.has_bias or facts.has_dropout or facts.has_sink)
     )
+
+
+def _sm80_dense_override_leads(spec, facts) -> bool:
+    """The engine admits only dense half-precision graphs without bias, sink or window (``engines._sm80_dense_override_decline``)."""
+    from .kernels.sm80.f16_k_prefetch.contract import NAME as SM80_K_PREFETCH
+
+    return bool(facts.shape_overrides and not facts.thd and (facts.device_cc or (0,))[0] == 8 and spec.capabilities.implementation == SM80_K_PREFETCH)
 
 
 def _runtime_scale_behind_backend(spec, facts) -> bool:
