@@ -304,54 +304,110 @@ def test_compile_ptr_validates_the_fused_entry_by_name():
 @pytest.mark.cpu_only_test
 @requires_dsl
 def test_quant_divisor_constexpr_is_appended_to_every_form_and_both_launchers():
-    """The fused arithmetic is a trailing ``quant_divisor: cutlass.Constexpr[bool] = False`` on the FOUR kernels behind ``_launch_combine``'s
-    five forms (the decode-grid kernel, the lean group walk, and ``_combine_kernel`` / ``_combine_decode_kernel`` = the module's own three forms)
-    and on the two launchers -- a trace-time constant: every existing entry's traced code is unchanged --, the inverse is the IEEE ``div.rn.f32``
-    and the store the saturating e4m3 pair conversion; ``_combine_packed_kernel`` (reached by the packed host entry only, never by
-    ``_launch_combine``) carries NO fused arm.  Source pins, so a refactor that drops one -- or 'completes the five' -- is caught without a GPU."""
+    """The fused arithmetic is a trailing ``quant_divisor: Constexpr[bool]`` and ``quant_rounding: Constexpr[int]`` pair on the FOUR kernels
+    behind ``_launch_combine``'s forms (the decode-grid kernel, the lean group walk, and ``_combine_kernel`` /
+    ``_combine_decode_kernel`` = the module's own three forms), on the two launchers, and the rounding alone on the fused host entry -- a
+    trace-time constant: every existing entry's traced code is unchanged --, threaded at every call site of those kernels and launchers, and
+    absent from ``_combine_packed_kernel`` (reached by the packed host entry only, never by ``_launch_combine``), which carries NO fused arm.
+    The checks parse the module's AST and inspect call sites, so a comment naming a parameter or a legitimately added call site (threaded
+    like the others) needs no edit here, while a dropped parameter or an unthreaded site fails without a GPU. The numerics the constants
+    select are pinned by the GPU behavior tests in this module (``test_fused_matches_the_unfused_path_within_one_ulp_on_every_form`` for
+    ``quant_divisor`` and ``test_staged_rounding_matches_the_stack_convention_on_every_form`` for the staged rounding) and the generated
+    instructions by ``test_fused_entry_host_renders_with_the_inverse_and_the_packed_e4m3_store``."""
+    import ast
+
     from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
 
     with open(comb.__file__) as fh:
-        src = fh.read()
-    assert src.count("quant_divisor: cutlass.Constexpr[bool] = False") == 6, "the four kernels behind _launch_combine + _launch_combine + _launch_own_forms"
+        tree = ast.parse(fh.read())
+    functions = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    kernels = ("_combine_kernel", "_combine_decode_kernel", "_combine_decode_grid_kernel", "_combine_lean_walk_kernel")
+    launchers = ("_launch_own_forms", "_launch_combine")
 
-    def body(kernel):
-        b = src[src.index(f"def {kernel}(") :]
-        return b[: b.index("set_name_prefix")]
+    def param_names(name):
+        return [arg.arg for arg in functions[name].args.args]
 
-    for kernel in ("_combine_kernel", "_combine_decode_kernel", "_combine_decode_grid_kernel", "_combine_lean_walk_kernel"):
-        assert "quant_divisor" in body(kernel), kernel
-        assert "_rcp_div_rn(" in body(kernel), f"{kernel}: the on-device inverse"
-        assert "_store_e4m3_quad(" in body(kernel), f"{kernel}: the fused store"
-    assert "quant_divisor" not in body("_combine_packed_kernel") and "_store_e4m3_quad(" not in body(
-        "_combine_packed_kernel"
+    def defaults(name):
+        fn = functions[name]
+        names = param_names(name)
+        return dict(zip(names[len(names) - len(fn.args.defaults) :], fn.args.defaults))
+
+    # the trailing constexpr pair on the four kernels and both launchers (``lse_planes`` trails it on the module's own forms and the
+    # launchers; the decode-grid and lean-walk kernels end at the pair); the rounding alone, after ``use_pdl``, on the fused host entry
+    # (append-only: the positional frames are unchanged)
+    for name in kernels + launchers:
+        assert param_names(name)[-2:] == ["quant_divisor", "quant_rounding"] or param_names(name)[-3:] == [
+            "quant_divisor",
+            "quant_rounding",
+            "lse_planes",
+        ], name
+        d = defaults(name)
+        assert ast.unparse(d["quant_divisor"]) == "False" and ast.unparse(d["quant_rounding"]) == "QUANT_ROUNDING_SINGLE", name
+    assert param_names("_host_ptr_gated_e4m3")[-2:] == ["use_pdl", "quant_rounding"]
+    assert ast.unparse(defaults("_host_ptr_gated_e4m3")["quant_rounding"]) == "QUANT_ROUNDING_SINGLE"
+    assert "quant_divisor" not in param_names("_combine_packed_kernel") and "quant_rounding" not in param_names("_combine_packed_kernel")
+
+    def names_used(name):
+        return {node.id for node in ast.walk(functions[name]) if isinstance(node, ast.Name)}
+
+    # each kernel computes the on-device inverse and the fused store, and reads the rounding at its gate site(s) (``_combine_kernel``
+    # has two); the packed kernel reads none of the fused arm
+    for kernel in kernels:
+        used = names_used(kernel)
+        assert {"_rcp_div_rn", "_store_e4m3_quad"} <= used, kernel
+        staged_sites = [
+            node
+            for node in ast.walk(functions[kernel])
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_staged_gate_quad"
+        ]
+        assert len(staged_sites) == (2 if kernel == "_combine_kernel" else 1), f"{kernel}: the staged arm at every gate site"
+        assert any(
+            ast.unparse(node) == "quant_rounding == QUANT_ROUNDING_STAGED" for node in ast.walk(functions[kernel]) if isinstance(node, ast.Compare)
+        ), kernel
+    assert not (
+        {"quant_divisor", "quant_rounding", "_rcp_div_rn", "_store_e4m3_quad", "_staged_gate_quad"} & names_used("_combine_packed_kernel")
     ), "the packed kernel never takes the fused store"
-    assert "div.rn.f32 $0, 0f3F800000, $1;" in src
-    assert (
-        src.count("cvt.rn.satfinite.e4m3x2.f32 lo, $2, $1;") == 1 and src.count("cvt.rn.satfinite.e4m3x2.f32 hi, $4, $3;") == 1
-    ), "one pair conversion per half of a thread's four columns, element 0 in the low byte"
+
+    def threaded_calls(caller, targets):
+        """Every call to a ``targets`` callee inside ``caller``, and whether it passes the caller's ``quant_rounding`` (positionally at
+        the callee's parameter index, or by keyword; a ``*args`` prefix makes the positional index meaningless, so the keyword is required)."""
+        seen = {}
+        for node in ast.walk(functions[caller]):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or node.func.id not in targets:
+                continue
+            callee = node.func.id
+            idx = param_names(callee).index("quant_rounding")
+            by_position = (
+                idx < len(node.args)
+                and not any(isinstance(arg, ast.Starred) for arg in node.args[: idx + 1])
+                and isinstance(node.args[idx], ast.Name)
+                and node.args[idx].id == "quant_rounding"
+            )
+            by_keyword = any(kw.arg == "quant_rounding" and isinstance(kw.value, ast.Name) and kw.value.id == "quant_rounding" for kw in node.keywords)
+            seen.setdefault(callee, []).append(by_position or by_keyword)
+        return seen
+
+    # the walk and decode-grid kernels and every own-forms fallback inside ``_launch_combine`` thread the rounding, as do the module's
+    # own three forms inside ``_launch_own_forms`` and the fused host entry's launch
+    calls = threaded_calls("_launch_combine", set(kernels) | set(launchers))
+    assert set(calls) == {"_combine_decode_grid_kernel", "_combine_lean_walk_kernel", "_launch_own_forms"}, calls
+    assert all(all(sites) for sites in calls.values()), calls
+    calls = threaded_calls("_launch_own_forms", set(kernels))
+    assert set(calls) == {"_combine_kernel", "_combine_decode_kernel"}, calls
+    assert all(all(sites) for sites in calls.values()), calls
+    calls = threaded_calls("_host_ptr_gated_e4m3", {"_launch_combine"})
+    assert set(calls) == {"_launch_combine"} and all(all(sites) for sites in calls.values()), calls
+
     # the decode-grid launch admits the scale ONLY on the fused entry (the quantized entries' multiplier scale keeps the module's own forms)
-    launch = src[src.index("def _launch_combine(") :]
-    assert "and (scale_o is None or quant_divisor)" in launch
-    # the ROUNDING CONVENTION: a trailing ``quant_rounding: cutlass.Constexpr[int] = QUANT_ROUNDING_SINGLE`` on the same four kernels, the two
-    # launchers AND the fused host entry (seven defaults), threaded at every launch site, read at every gate site (the staged arm, called on the
-    # same gate loads; ``_combine_kernel`` has two sites), absent from the packed kernel; the staged arm spells the stack's ops -- the precise exp
-    # (no fastmath, no approx), the division, two bf16 roundings -- and never a tanh
-    assert src.count("quant_rounding: cutlass.Constexpr[int] = QUANT_ROUNDING_SINGLE") == 7, "four kernels + two launchers + the fused host entry"
-    staged_call = "_staged_gate_quad(outs[0], outs[1], outs[2], outs[3], g0, g1, g2, g3, all_dead)"
-    for kernel in ("_combine_kernel", "_combine_decode_kernel", "_combine_decode_grid_kernel", "_combine_lean_walk_kernel"):
-        assert body(kernel).count(staged_call) == (2 if kernel == "_combine_kernel" else 1), f"{kernel}: the staged arm at every gate site"
-        assert "if cutlass.const_expr(quant_rounding == QUANT_ROUNDING_STAGED):" in body(kernel), kernel
-    assert "quant_rounding" not in body("_combine_packed_kernel") and "_staged_gate_quad(" not in body("_combine_packed_kernel")
-    assert launch[: launch.index("def _host_ptr(")].count("quant_rounding,") == 4, "the walk kernel, the decode-grid kernel, the two own-forms calls"
-    assert src[src.index("def _launch_own_forms(") : src.index("def _launch_combine(")].count("quant_rounding=quant_rounding") == 3
-    host = src[src.index("def _host_ptr_gated_e4m3(") : src.index("def _host_ptr_packed(")]
-    assert "quant_rounding: cutlass.Constexpr[int] = QUANT_ROUNDING_SINGLE" in host and host.count("quant_rounding,") == 1
-    elem = src[src.index("def _staged_gate_elem(") : src.index("def _staged_gate_quad(")]
-    code = elem[elem.index('"""', elem.index('"""') + 3) + 3 :]  # the body after the docstring (the prose names the ops it avoids)
-    assert "cute.math.exp(-g)" in code and code.count(".to(cutlass.BFloat16).to(cutlass.Float32)") == 2 and "(a / den)" in code
-    assert "tanh" not in code and "fastmath" not in code and "approx" not in code, "the staged arm uses the precise exp and the IEEE division"
-    assert "if out_rounding == COMBINE_OUT_ROUNDING_STAGED else {}" in src, "compile_ptr maps the keyword onto the constexpr"
+    assert any(
+        isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and {ast.unparse(value) for value in node.values} == {"scale_o is None", "quant_divisor"}
+        for node in ast.walk(functions["_launch_combine"])
+    ), "the decode-grid kernel admits scale_o only under quant_divisor"
+    # ``compile_ptr`` maps the ``out_rounding`` keyword onto the constexpr
+    assert any(
+        isinstance(node, ast.Dict) and any(isinstance(key, ast.Constant) and key.value == "quant_rounding" for key in node.keys if key is not None)
+        for node in ast.walk(functions["compile_ptr"])
+    )
 
 
 def _frame_adapter(
