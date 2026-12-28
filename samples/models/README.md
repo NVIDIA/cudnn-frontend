@@ -14,7 +14,8 @@ out on a checkpoint from local disk, with the checkpoint's own tokenizer and cha
 chat client sends, and the generated text goes to standard output while every line of the run goes to standard error.
 By default a prompt goes through the decode step, one step per prompt token (`--prompt-route decode-step`), so a
 prompt of N tokens takes as long as N new tokens before the first new token appears. `--prompt-route prompt-pass` feeds
-it in prompt passes instead, a chunk of every sequence at once; on compute capability 10.0 the blocks of a pass have
+it in prompt passes instead, a chunk of every sequence at once; on compute capability 10.0, 10.3 and 10.7 the blocks
+of a pass have
 kernel rows -- the recurrence of a linear-attention layer in the provider stacks, its two projections, the add +
 RMSNorm + quantise, the attention layer at one sequence and at four, the MLP and the head in the stacks `native` and
 `fe-entries` -- each where its row serves, and a reference chain elsewhere; no time of that route has been measured,
@@ -199,7 +200,8 @@ the helper layer messages, tool schemas and template options.
 
 A session can feed its prompt in prompt passes instead of one decode step per token (`Session(prefill="prompt-pass")`,
 where the family has a prompt pass): a chunk of every sequence at once, with a plan and a printed table of its own, held
-byte for byte to the decode steps of its tokens on the reference stack. On compute capability 10.0, in the provider
+byte for byte to the decode steps of its tokens on the reference stack. On compute capability 10.0, 10.3 and 10.7, in
+the provider
 stacks and at the published head counts, the recurrence of a linear-attention layer over a pass of two tokens per
 sequence or more is one call of cuDNN Frontend's public operation `cudnn.linear_attention.gated_delta_net` in its
 default form, held to the band that operation's own tests hold it to, and the causal conv and the gated RMSNorm with
@@ -512,6 +514,7 @@ block of a pass is on a fallback row -- a reference chain, a library call over a
 first token of record` and the run's class is `orientation` with the reason `blocks of a prompt pass on fallback
 rows`: kernel rows beside chains do not
 make that time a figure of record. One shape of a pass has a kernel row under every block: on compute capability 10.0,
+10.3 and 10.7,
 the stack `native` at one sequence, at every row count of a pass. There the line names every block behind `a kernel
 serves`, and up to 64 rows it carries neither those words nor that reason. Above 64 rows the gate / up of that pass
 is on an interim row: the decode step's entry in one launch, the kernel a step of 64 rows runs, until a pass has a

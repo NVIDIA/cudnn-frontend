@@ -24,7 +24,7 @@ weights, two layers:
 * **the sample's stack** -- the same prompt as one pass, twelve decode steps on the kernels of the stack behind it under
   the run's own checks, and the pass against the eight smaller ones.  Where every block of a pass is a reference
   chain on this stack too, all seven lines are gated byte for byte.  Where a kernel row serves a block of a pass (on
-  compute capability 10.0: the recurrence of a linear-attention layer on cuDNN Frontend's operation, and the
+  compute capability 10.0, 10.3 and 10.7: the recurrence of a linear-attention layer on cuDNN Frontend's operation, and the
   attention layer on ``cudnn.GatedAttentionBlockFwd`` -- ``BLOCK_CLASSES``) they are too: both sides are fed with
   the chain's result going on, every kernel row is judged in its band at every call of both sizes, and the one pass
   as the run makes it is held to the smaller ones on the line ``hand-over`` -- and, with the block, by its ids on
@@ -63,7 +63,7 @@ BYTE_LINES = LINES[2:]
 #: of the block in ``test_model_sample_qwen_dense``): there the pass against smaller passes is held by the ids and by the block's
 #: own lines.  A list of this module's own, on purpose not read from the row: on a class the row names and this list does not,
 #: the cell of the sample's stack fails until it has run there and the class is added here
-BLOCK_CLASSES = ((10, 0),)
+BLOCK_CLASSES = ((10, 0), (10, 3), (10, 7))
 
 ROWS_PROGRAM = """
 import faulthandler, sys, time

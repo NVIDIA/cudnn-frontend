@@ -243,11 +243,11 @@ def _verdicts(checks):
 # ---------------------------------------------------------------------- the row
 def test_the_row_of_the_operation_and_where_it_serves():
     """The second row of a pass's linear-attention block is the operation's between the chain's functions: compute
-    capability 10.0 -- the class the row has run on --, the three provider stacks, a pass of two tokens per sequence or
+    capability 10.0, 10.3 and 10.7 -- the classes the row names --, the three provider stacks, a pass of two tokens per sequence or
     more at up to ``PASS_ROWS`` rows, the published head counts, the default form -- no field -- and the band
     ``gdn_prompt_op``.  A plan takes the first row that serves: where the row above serves -- the one that also runs
     the conv and the gated norm on entries -- a pass is on that row, and on this one by an override of the block.
-    Everywhere else the chain below it serves: another GPU class, the other 10.x classes included, the reference
+    Everywhere else the chain below it serves: another GPU class, a 10.x class the row does not name included, the reference
     stack, another head count; and an override of the block puts a pass back on the chain where the row would serve.
     The key is in the closed list with its factory and its entry text; it is no row of a step."""
     from model_samples import blocks, providers, tie_out
@@ -263,7 +263,7 @@ def test_the_row_of_the_operation_and_where_it_serves():
     )  # above it: the row that also runs the conv and the gated norm on entries, the default of a pass where it serves
     assert above.key == ENTRIES
     assert (row.key, chain.key) == (KEY, CHAIN) and chain.band == "same" and chain.stacks == configs.EVERY and len(rows) == 3
-    assert row.classes == ("cc10.0",) and row.stacks == configs.PROVIDER_STACKS and "reference" not in row.stacks
+    assert row.classes == above.classes == ("cc10.0", "cc10.3", "cc10.7") and row.stacks == configs.PROVIDER_STACKS and "reference" not in row.stacks
     # the row's ceiling is the configuration's, never a number of the row
     assert (row.sequences, row.tokens, row.rows) == ((1, None), (2, None), (2, configs.PASS_ROWS))
     assert row.serves == f"2 to {configs.PASS_ROWS:,} rows, two tokens per sequence or more, where the row above does not serve"
@@ -289,15 +289,16 @@ def test_the_row_of_the_operation_and_where_it_serves():
     for stack in configs.PROVIDER_STACKS:
         full = published.chunk  # the tokens per sequence of the longest pass, by the configuration
         for sequences, tokens in ((1, full(1)), (16, full(16)), (4, full(4)), (1, 2), (3, 7)):
-            assert selected((10, 0), sequences, tokens, stack, key=KEY) == KEY, (stack, sequences, tokens)
-            assert selected((10, 0), sequences, tokens, stack) == ENTRIES, "the default of a pass is the row above, where that row serves"
-        for cc in ((8, 0), (9, 0), (10, 3), (10, 7), (12, 0), (12, 1)):
-            assert selected(cc, 4, 256, stack) == CHAIN, "another GPU class, one the row has not run on: the chain"
+            for cc in ((10, 0), (10, 3), (10, 7)):
+                assert selected(cc, sequences, tokens, stack, key=KEY) == KEY, (stack, cc, sequences, tokens)
+                assert selected(cc, sequences, tokens, stack) == ENTRIES, "the default of a pass is the row above, where that row serves"
+        for cc in ((8, 0), (9, 0), (10, 1), (10, 2), (12, 0), (12, 1)):
+            assert selected(cc, 4, 256, stack) == CHAIN, "another GPU class, one the row does not name: the chain"
         assert selected((10, 0), 4, 256, stack, model=tiny) == CHAIN, "another head count: the chain"
         assert selected((10, 0), 4, 256, stack, key=CHAIN) == CHAIN, "an override of the block: the chain"
     assert selected((10, 0), 4, 256, "reference") == CHAIN
-    for cc in ((12, 0), (10, 3)):
-        with pytest.raises(NotImplementedError, match=rf"serves compute capability 10\.0; this device is {cc[0]}\.{cc[1]}"):
+    for cc in ((12, 0), (10, 1)):
+        with pytest.raises(NotImplementedError, match=rf"serves compute capability 10\.0 or 10\.3 or 10\.7; this device is {cc[0]}\.{cc[1]}"):
             selected(cc, 4, 256, "native", key=KEY)
     with pytest.raises(NotImplementedError, match="serves la_key_heads 16, la_value_heads 48, la_head_dim 128; this model has"):
         selected((10, 0), 4, 256, "native", key=KEY, model=tiny)
@@ -306,7 +307,8 @@ def test_the_row_of_the_operation_and_where_it_serves():
     of_pass = dict(table=configs.PROMPT_PROVIDERS, titles=configs.PROMPT_BLOCK_TITLES, per="pass (64 layers)", tokens=64, tokens_of=published.tokens_of)
     served = configs.readme_table(calls, "native", (10, 0), **of_pass)  # ... which is the row above this one: the table is the default's
     assert f"| linear-attention layer over the tokens of a pass | 48 | `{ENTRIES}` | {providers.ENTRY_NAMES[ENTRIES]} |" in served
-    for stack, cc in (("native", (12, 0)), ("native", (10, 7)), ("reference", (10, 0))):
+    assert all(configs.readme_table(calls, "native", cc, **of_pass) == served for cc in ((10, 3), (10, 7))), "the other two classes the rows name"
+    for stack, cc in (("native", (12, 0)), ("native", (10, 1)), ("reference", (10, 7))):
         assert f"| linear-attention layer over the tokens of a pass | 48 | `{CHAIN}` | " in configs.readme_table(calls, stack, cc, **of_pass)
 
 
@@ -1674,7 +1676,7 @@ def test_an_override_of_a_block_only_a_pass_has_selects_its_row_in_the_passes():
         Session(model, TextIO.synthetic(272), overrides={BLOCK: CHAIN}, **common).resolve()
     with pytest.raises(ValueError, match=rf"--provider {BLOCK}=torch_ref.linear: not a declared row of this block"):
         Session(model, TextIO.synthetic(272), prefill=ROUTE, overrides={BLOCK: "torch_ref.linear"}, **common).resolve()
-    with pytest.raises(NotImplementedError, match=r"serves compute capability 10\.0; this device is 0\.0"):
+    with pytest.raises(NotImplementedError, match=r"serves compute capability 10\.0 or 10\.3 or 10\.7; this device is 0\.0"):
         Session(model, TextIO.synthetic(272), prefill=ROUTE, overrides={BLOCK: KEY}, **common).resolve()
 
 

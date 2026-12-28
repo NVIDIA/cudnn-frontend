@@ -517,7 +517,7 @@ def _the_passes_are_planned_for_a_provider_stack(monkeypatch):
 
 def test_a_run_with_a_drafter_takes_the_row_a_pass_takes_by_default_and_is_held_on_it(monkeypatch):
     """Draft tokens take no part in the choice of a row of a prompt pass.  At the published widths, on the stated facts of a
-    device of compute capability 10.0 and in every provider stack, the plan of the full pass of a session with a
+    device of compute capability 10.0, 10.3 or 10.7 and in every provider stack, the plan of the full pass of a session with a
     drafter on the route is, row for row, that of a session without draft tokens: a linear-attention layer on the
     first row of its block -- the conv, the recurrence and the gated norm on their entries, band
     ``gdn_prompt_entries`` --; the drafter's call behind that pass keeps its chains, and nothing is refused.  On a
@@ -538,7 +538,8 @@ def test_a_run_with_a_drafter_takes_the_row_a_pass_takes_by_default_and_is_held_
     # the plans, at the published widths: the rows of the family's table as they are
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
-    for cc, served in (((10, 0), (ENTRIES, "gdn_prompt_entries")), ((10, 7), None)):
+    on_entries = (ENTRIES, "gdn_prompt_entries")
+    for cc, served in (((10, 0), on_entries), ((10, 3), on_entries), ((10, 7), on_entries), ((10, 1), None)):
         with monkeypatch.context() as stated:
             stated.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device, cc=cc: cls(cc, "stated device", 148, 0, 200 << 30)))
             for stack in configs.PROVIDER_STACKS:
