@@ -926,6 +926,19 @@ TRANSFER_RETAINED: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "dense", "causal_br", False, "gqa", True): Entry(
         "ge", 28.406, "sm80_dense_chunk_20261117"
     ),
+    # sm80_d64_sink_mtp_v2_20261228 (A100 bf16 only) replaced these; cc 8.9 / 8.6 (PART_TRANSFERS) and f16 (DTYPE_TRANSFERS) borrowed them.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "mtp", "dense", "causal_br", True, "gqa", False): Entry("ge", 3.5, "sm80_decode_20261112", "tiles"),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "mtp", "dense", "causal_br", True, "gqa", True): Entry("ge", 3.5, "sm80_decode_20261112", "tiles"),
+    # sm90_paged_verify_window_sink_20261228 (H200 bf16 only) replaced these; f16 (DTYPE_TRANSFERS) borrowed them.
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", True): Entry(
+        "ge", 1.5, "sm90_paged_window_mtp_gaps_20261121", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "window", True, "gqa", False): Entry(
+        "le", 31.153, "sm90_d64_decode_pack_split_20261201"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "window", True, "gqa", True): Entry(
+        "ge", 3.5, "sm90_d64_decode_pack_split_20261201", "q"
+    ),
 }
 """Base-part classes whose transfer borrowers (a part transfer or a dtype transfer) keep the entry they were validated with, after a
 later study timed on the base part alone replaced it there."""
