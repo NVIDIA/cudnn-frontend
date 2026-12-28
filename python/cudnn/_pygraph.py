@@ -2804,6 +2804,11 @@ class pygraph:
                     self._normalize_ordered(tensor_dict, tensor_uids, workspace, None, None, None)
                     uid_to_data = dict(self._data_bindings)
                     uid_to_data.update(zip(tensor_uids, tensor_dict))
+                else:
+                    # The map reaches this plan unread: apply the readers' lazy-bit refusal here.
+                    for uid, data in uid_to_data.items():
+                        if type(data) is not int:
+                            _refuse_lazy_bits(data, uid)
                 plan.execute(self, uid_to_data, ctx)
             return
 

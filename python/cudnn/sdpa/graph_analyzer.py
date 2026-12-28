@@ -1441,15 +1441,23 @@ def _host_fp32_scalar(t) -> bool:
     return bool(by_value) and t.get_data_type() == cudnn.data_type.FLOAT and all(int(d) == 1 for d in t.get_dim())
 
 
-def runtime_scale_decline(facts: SdpaGraphFacts) -> Optional[str]:
-    """Why a runtime attn_scale cannot be served by an engine that reads it on the host at execute, or None.
+def device_scale(facts: SdpaGraphFacts) -> bool:
+    """Whether the graph's attn_scale is a device-resident tensor (not a pass-by-value host scalar)."""
+    return facts.scale_t is not None and not _host_fp32_scalar(facts.scale_t)
 
-    Only a pass-by-value FP32 (1, 1, 1, 1) scalar is read: its value is in host memory at execute, so no device sync."""
+
+def runtime_scale_decline(facts: SdpaGraphFacts, device_ok: bool = False) -> Optional[str]:
+    """Why a runtime attn_scale cannot be served, or None.
+
+    A pass-by-value FP32 (1, 1, 1, 1) scalar is read on the host at execute, with no device sync. A device-resident FP32
+    (1, 1, 1, 1) tensor is served only by an engine whose kernel loads it (``device_ok``)."""
     t = facts.scale_t
-    if t is None:
+    if t is None or _host_fp32_scalar(t):
         return None
-    if not _host_fp32_scalar(t):
-        return "a tensor attn_scale is served only as a pass-by-value FP32 (1, 1, 1, 1) scalar (a device-resident scale would need a host sync)"
+    if not device_ok:
+        return "a device-resident tensor attn_scale is not read by this engine (it serves a pass-by-value FP32 (1, 1, 1, 1) scalar)"
+    if t.get_data_type() != cudnn.data_type.FLOAT or any(int(d) != 1 for d in t.get_dim()):
+        return f"a device-resident attn_scale must be FP32 (1, 1, 1, 1); got {t.get_data_type()} {tuple(t.get_dim())}"
     return None
 
 

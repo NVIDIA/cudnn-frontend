@@ -1719,6 +1719,48 @@ def test_sm80_paged_decode_split_model_covers_its_fitted_domain(monkeypatch):
     assert fitted >= H._split_points(caps, facts, 128, 64, 1, 8)[0] > 1
 
 
+@pytest.mark.host_only(100)
+def test_sm89_fp8_kv_paged_decode_takes_its_own_split_constants():
+    """On cc 8.9, E4M3 paged K/V under half Q in the SM80 paged decode domain splits with its head width's _SM89_FP8_KV_PAGED_DECODE_SPLIT
+    entry (D64 and D128 differ); half K/V there, E5M2 K/V, E4M3 K/V on cc 8.0, and a query block past the domain keep theirs."""
+    from dataclasses import replace
+
+    import cudnn
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd import heuristics as H
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    caps = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm80_f16_k_prefetch").capabilities
+    facts = ga.SdpaGraphFacts(
+        b=1,
+        h_q=32,
+        h_kv=8,
+        s_q=1,
+        s_kv=4096,
+        d_qk=128,
+        d_v=128,
+        dtype=cudnn.data_type.BFLOAT16,
+        kv_dtype=cudnn.data_type.FP8_E4M3,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        device_sm_count=142,
+        device_cc=(8, 9),
+    )
+    d64 = replace(facts, d_qk=64, d_v=64)
+    assert H._split_model_overrides(caps, facts, 128) == H._SM89_FP8_KV_PAGED_DECODE_SPLIT[128]
+    assert H._split_model_overrides(caps, d64, 128) == H._SM89_FP8_KV_PAGED_DECODE_SPLIT[64] != H._SM89_FP8_KV_PAGED_DECODE_SPLIT[128]
+    for base in (facts, d64):
+        for f in (
+            replace(base, kv_dtype=cudnn.data_type.BFLOAT16),
+            replace(base, kv_dtype=cudnn.data_type.FP8_E5M2),
+            replace(base, device_cc=(8, 0), device_sm_count=108),
+        ):
+            assert H._split_model_overrides(caps, f, 128) == H._SM80_PAGED_DECODE_SPLIT, f
+        past = replace(base, s_q=H._SM80_PAGED_DECODE_MAX_S_Q + 1, causal=True, bottom_right=True)
+        assert H._split_model_overrides(caps, past, 128) not in H._SM89_FP8_KV_PAGED_DECODE_SPLIT.values()
+
+
 @pytest.mark.cpu_only_test
 def test_sm80_small_grid_split_fills_two_ctas_per_sm(monkeypatch):
     """A100 paged PackGQA decode on at most _SM80_SMALL_GRID_MAX_UNITS launch units splits to fill two CTAs per SM, bounded by
@@ -2568,6 +2610,47 @@ def test_d128_swap_ab_decode_just_past_a_wave_of_resident_ctas_splits():
 
 @pytest.mark.host_only(100)
 @pytest.mark.L0
+@pytest.mark.parametrize("sms", [B200_SMS, 152])
+def test_d128_swap_ab_decode_split_does_not_land_just_past_a_resident_wave(sms):
+    """Under 64 units over a long cache, the D128 swap-AB decode does not take a split whose CTAs (two resident per SM) land
+    just past a full wave: that tail streams at a lone CTA's rate."""
+    from dataclasses import replace
+
+    for b, hq, hkv in ((5, 32, 8), (40, 8, 1), (20, 32, 2)):
+        for s_kv in (49152, 65536):
+            for replay in (False, True):
+                p = _first_plan(replace(_bf16_facts((10, 0), sms, b, hq, hkv, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay))
+                ctas = b * hkv * (p[2].split_kv or 1)
+                assert not 2 * sms < ctas <= 2.2 * sms, (b, hq, hkv, s_kv, replay, p[2])
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+@pytest.mark.parametrize("sms", [B200_SMS, 152])
+def test_d128_swap_ab_sm103_decode_ranks_without_the_cc100_measurements(monkeypatch, sms):
+    """The 152-SM rows and the wave term at 64 units or fewer were timed on cc 10.0: a cc 10.3 D128 swap-AB decode at those
+    units ranks the same with the 152-SM rows removed and the wave term off."""
+    from dataclasses import replace
+
+    from cudnn.sdpa.fwd import heuristics
+
+    def leads():
+        out = []
+        for b, hq, hkv in ((1, 16, 1), (9, 16, 2), (5, 32, 8), (40, 8, 1), (20, 32, 2)):
+            for s_kv in (16384, 65536):
+                for replay in (False, True):
+                    p = _first_plan(replace(_bf16_facts((10, 3), sms, b, hq, hkv, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay))
+                    out.append((b, hq, hkv, s_kv, replay, p[1], p[2].split_kv, bool(p[2].cluster_reduce)))
+        return out
+
+    ranked = leads()
+    monkeypatch.setattr(heuristics, "FUSED_D128_SWAP_AB_UNIT_BOUND", {k: v for k, v in heuristics.FUSED_D128_SWAP_AB_UNIT_BOUND.items() if k[0] != 152})
+    monkeypatch.setattr(heuristics, "_D128_SWAP_AB_WAVE_MIN_TILES", 1 << 30)
+    assert ranked == leads()
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
 def test_d128_swap_ab_g16_decode_takes_the_priced_model_only_on_a_fitted_part(monkeypatch):
     """The sixteen-live-column decode takes the D128 swap-AB split model only on a part whose reduce rows were fitted: on a
     cc 10.0 part of another SM count its plans are those of the tree with that model switched off."""
@@ -2580,7 +2663,7 @@ def test_d128_swap_ab_g16_decode_takes_the_priced_model_only_on_a_fitted_part(mo
         for b in (1, 4, 8, 16, 32):
             for s_kv in (4096, 16384, 65536):
                 for replay in (False, True):
-                    f = replace(_bf16_facts((10, 0), 152, b, 16, 1, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay)
+                    f = replace(_bf16_facts((10, 0), 140, b, 16, 1, 1, s_kv, 128, 128, paged=True), cuda_graph_replay=replay)
                     p = _first_plan(f)
                     out.append((b, s_kv, replay, p[2].split_kv, bool(p[2].cluster_reduce)))
         return out
