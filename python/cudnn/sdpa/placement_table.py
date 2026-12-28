@@ -948,6 +948,10 @@ TRANSFER_RETAINED: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "window", True, "gqa", True): Entry(
         "ge", 3.5, "sm90_d64_decode_pack_split_20261201", "q"
     ),
+    # sm80_d256_paged_prefill_v8_20261228 (A100 bf16 only) replaced this; cc 8.9 / 8.6 (PART_TRANSFERS) and f16 (DTYPE_TRANSFERS) borrowed it.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
+        "ge", 35.357, "sm80_paged_d256_v7_pcie_20261118", "cost", ("ge", 6.5, "q")
+    ),
 }
 """Base-part classes whose transfer borrowers (a part transfer or a dtype transfer) keep the entry they were validated with, after a
 later study timed on the base part alone replaced it there."""
@@ -2690,11 +2694,15 @@ TABLE: Dict[Tuple, Entry] = {
     # (v3 was fit on a 275 W board that slowed the FROST leg), same form, on 198 cells. qwen3.5 rows at cost 2^36.0 ran the backend at
     # 1.14-1.47x. Fresh on-tile holdout incl. single-KV-head pairs, scored once: 13 changed at 0.702 (worst 0.896); the nightly rows
     # it moves run at 0.780 of the backend (worst 0.872). Off the tile v3 stays: a lower floor there lost 1.33x on a single-KV-head chunk.
+    # study sm80_d256_paged_prefill_v8_20261228 (A100-SXM4 80GB, cuDNN 9.24.0.43 + 9.30.0.38 pooled fit, 9.29.0.40 scored; paged
+    # THD-Q d256 GQA causal prefill under the refit SM80 paged THD split chooser, chunks of 17-2048 queries over 8k-131k keys and
+    # squares; 200 train cells, a 64-cell holdout at fresh head pairs scored once per backend). Holdout changed cells: on the tile
+    # 0.38 of the old default with no loser; off the tile 0.45-0.54, worst 1.22.
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
-        "ge", 35.357, "sm80_paged_d256_v7_pcie_20261118", "cost", ("ge", 6.5, "q")
+        "ge", 4.5, "sm80_d256_paged_prefill_v8_20261228", "kv_tiles"
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
-        "ge", 36.454, "sm80_paged_d256_d192_v3_20261117", "cost", ("ge", 6.5, "q")
+        "ge", 4.5, "sm80_d256_paged_prefill_v8_20261228", "kv_tiles"
     ),
     # study sm80_paged_d256_swa_v4_pcie_20261121: windowed d256 prefill. `cost` ignores the window, so the floors also need a wide grid:
     # with few parallel tiles FROST's time stays flat as heads drop while the backend's falls. Off the tile the grid alone decides.
