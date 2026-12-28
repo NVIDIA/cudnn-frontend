@@ -728,10 +728,10 @@ def _causal_conv1d_bulk_vec8_pipelined_fwd_kernel(
         local_tile = linear_tile - sequence * tiles_per_sequence
         sequence_start = sequence * tokens_per_sequence
         local_first = local_tile * cutlass.Int32(VEC_PIPELINED_TOKENS_PER_CTA)
-        local_end = local_first + cutlass.Int32(VEC_PIPELINED_TOKENS_PER_CTA)
-        if local_end > tokens_per_sequence:
-            local_end = tokens_per_sequence
-        tile_len = local_end - local_first
+        remaining = tokens_per_sequence - local_first
+        tile_len = cutlass.Int32(VEC_PIPELINED_TOKENS_PER_CTA)
+        if remaining < tile_len:
+            tile_len = remaining
         first_token = sequence_start + local_first
         last_valid_token = sequence_start + tokens_per_sequence - cutlass.Int32(1)
 
@@ -823,7 +823,7 @@ def _causal_conv1d_bulk_vec8_pipelined_fwd_kernel(
         if safe_tokens < cutlass.Int32(0):
             safe_tokens = cutlass.Int32(0)
         full_chunks = safe_tokens // cutlass.Int32(VEC_PIPELINED_PREFETCH)
-        x_pf_ptr = x_ch_base + cutlass.Int64(first_token + cutlass.Int32(VEC_PIPELINED_PREFETCH)) * x_row_bytes
+        x_pf_ptr = x_ch_base + (cutlass.Int64(first_token) + cutlass.Int64(VEC_PIPELINED_PREFETCH)) * x_row_bytes
 
         for _ in cutlass.range(full_chunks, unroll=1):
             for k in cutlass.range_constexpr(VEC_PIPELINED_PREFETCH):
@@ -1038,7 +1038,7 @@ class CausalConv1dBulkForwardKernel:
         if cutlass.const_expr(self.use_vec8 and x.shape[1] % VEC_CHANNELS_PER_THREAD == 0):
             if cutlass.const_expr(cu_seqlens is None and initial_state is None and final_state is None):
                 if tokens_per_sequence >= cutlass.Int32(VEC_PIPELINED_MIN_TOKENS):
-                    tiles_per_seq = cute.ceil_div(tokens_per_sequence, VEC_PIPELINED_TOKENS_PER_CTA)
+                    tiles_per_seq = (tokens_per_sequence - cutlass.Int32(1)) // cutlass.Int32(VEC_PIPELINED_TOKENS_PER_CTA) + cutlass.Int32(1)
                     _causal_conv1d_bulk_vec8_pipelined_fwd_kernel(
                         x,
                         weight,

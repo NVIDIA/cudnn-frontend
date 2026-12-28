@@ -499,7 +499,7 @@ def test_public_causal_conv1d_autograd_on_padded_btd_slice():
     if not is_functional_arch(capability):
         pytest.skip(f"unsupported compute capability {capability}")
 
-    from cudnn.ops import causal_conv1d
+    from cudnn.ops.causal_conv1d import causal_conv1d
 
     generator = torch.Generator(device="cuda").manual_seed(20260912)
     parent = (torch.randn(1, 256, 640, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25).requires_grad_()
@@ -529,7 +529,7 @@ def test_public_causal_conv1d_deterministic_with_bias_dense_and_packed(packed):
     if not is_functional_arch(capability):
         pytest.skip(f"unsupported compute capability {capability}")
 
-    from cudnn.ops import causal_conv1d, causal_conv1d_is_supported
+    from cudnn.ops.causal_conv1d import causal_conv1d, causal_conv1d_is_supported
 
     generator = torch.Generator(device="cuda").manual_seed(20260913 + int(packed))
     batch, tokens, channels = (1, 512, 256) if packed else (2, 512, 256)
@@ -578,7 +578,7 @@ def test_public_causal_conv1d_training_cache_reuses_padded_b1_with_different_bat
     if not is_functional_arch(capability):
         pytest.skip(f"unsupported compute capability {capability}")
 
-    from cudnn.ops import causal_conv1d
+    from cudnn.ops.causal_conv1d import causal_conv1d
 
     generator = torch.Generator(device="cuda").manual_seed(20260915)
     weight = (torch.randn(512, 4, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25).requires_grad_()

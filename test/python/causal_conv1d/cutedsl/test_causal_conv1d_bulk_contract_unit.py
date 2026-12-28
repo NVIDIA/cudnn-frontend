@@ -511,7 +511,7 @@ for name in (
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_support_accepts_padded_channel_last_row_strides(monkeypatch):
-    _, api_class, _ = _load_private_backend()
+    api_class = _load_private_backend()[1]
     import cudnn.causal_conv1d_bulk_sm100.api as api_module
 
     monkeypatch.setattr(api_module, "cutedsl_state", lambda: (True, None))
@@ -545,7 +545,7 @@ def test_support_accepts_padded_channel_last_row_strides(monkeypatch):
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_compile_cached_key_distinguishes_padded_row_strides(monkeypatch):
-    _, api_class, _ = _load_private_backend()
+    api_class = _load_private_backend()[1]
     import contextlib
     import cudnn.causal_conv1d_bulk_sm100.api as api_module
 
@@ -577,3 +577,23 @@ def test_compile_cached_key_distinguishes_padded_row_strides(monkeypatch):
         api.compile()
 
     assert len(set(captured_keys)) == 3
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_pipelined_final_tile_int32_bounds_do_not_overflow():
+    import numpy as np
+
+    tile = np.int32(64)
+    for tokens in (64, 65, 2**31 - 64, 2**31 - 63, 2**31 - 16, 2**31 - 1):
+        t = np.int32(tokens)
+        tiles_per_seq = np.int32((t - np.int32(1)) // tile + np.int32(1))
+        last_tile = np.int32(tiles_per_seq - np.int32(1))
+        local_first = np.int32(last_tile * tile)
+        remaining = np.int32(t - local_first)
+        tile_len = tile if remaining >= tile else remaining
+        expected_len = tokens - ((tokens - 1) // 64) * 64
+        assert int(tiles_per_seq) == (tokens + 63) // 64
+        assert int(local_first) == ((tokens - 1) // 64) * 64
+        assert int(tile_len) == expected_len
+        assert 1 <= int(tile_len) <= 64

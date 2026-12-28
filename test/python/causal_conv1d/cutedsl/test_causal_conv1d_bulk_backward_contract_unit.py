@@ -658,7 +658,7 @@ def test_deterministic_auto_keeps_the_partial_streaming_schedule(monkeypatch):
 
 @pytest.mark.cpu_only_test
 def test_deterministic_auto_with_bias_selects_partial_reduction(monkeypatch):
-    backward, *_ = _load_backward()
+    backward = _load_backward()[0]
     api_no_bias, *_ = _support_checked_api(monkeypatch, schedule="auto", with_bias=False, deterministic=True)
     api_bias, *_ = _support_checked_api(monkeypatch, schedule="auto", with_bias=True, deterministic=True)
     assert api_bias.dweight_mode == backward._DWEIGHT_PARTIAL
@@ -673,7 +673,7 @@ def test_deterministic_strict_mode_rejects_explicit_atomic_schedule(monkeypatch)
 
 @pytest.mark.cpu_only_test
 def test_deterministic_warn_only_mode_warns_on_explicit_atomic_schedule(monkeypatch):
-    backward, *_ = _load_backward()
+    backward = _load_backward()[0]
     previous = torch.are_deterministic_algorithms_enabled()
     previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
     torch.use_deterministic_algorithms(True, warn_only=True)
@@ -687,7 +687,7 @@ def test_deterministic_warn_only_mode_warns_on_explicit_atomic_schedule(monkeypa
 
 @pytest.mark.cpu_only_test
 def test_auto_schedule_selects_v2_nc_on_sm107_and_v2_cpasync_on_sm103(monkeypatch):
-    backward, *_ = _load_backward()
+    backward = _load_backward()[0]
 
     sm107_api, *_ = _support_checked_api(
         monkeypatch,
@@ -732,7 +732,7 @@ def test_auto_schedule_selects_v2_nc_on_sm107_and_v2_cpasync_on_sm103(monkeypatc
 @pytest.mark.cpu_only_test
 @pytest.mark.parametrize("schedule", ["t64", "v4-stream", "v2-cpasync", "v2-nc"])
 def test_backward_support_accepts_padded_channel_last_row_strides(monkeypatch, schedule):
-    backward, *_ = _load_backward()
+    backward = _load_backward()[0]
     api_class = backward.CausalConv1dBulkBwdPrototype
 
     parent_x = torch.zeros(1, 128, 640, dtype=torch.bfloat16)
