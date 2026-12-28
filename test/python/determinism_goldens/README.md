@@ -16369,16 +16369,24 @@ table. The midpoint probe compares that table with the 16-element reference.
 BF16 blocks with a single NaN must match the scalar payload and scale bytes.
 The packed SwiGLU case checks dprob rounding and the gate and up gradients
 at and beyond the clamp endpoints in adjacent lanes.
+The gather test starts one tile into a window and checks that the masked
+tile stays untouched. At width 3072, each warp needs multiple iterations
+to copy the payload and scales. Both repack tests cover a 32-channel tail.
 
-On NVIDIA B300, CUDA 13.0, cuDNN 9.20.0, PyTorch 2.12.1+cu130 and CuTe DSL
-4.8.0, the following command from `test/python` passed 17 cases with 28
-deselected. Persistent DualPack and both direct and indirect RepackSaved
+At revision `9b3e7bcd9`, the command below from `test/python` passed 24 cases
+with 40 deselected for each combination of CuTe DSL 4.8.0, 4.8.1 and 4.9.0
+with the CUDA 12.9 and 13.4 compilers. Each run used a separate process
+and cache on NVIDIA B300, driver 580.173.02, PyTorch 2.12.1+cu130, CUDA 13.0,
+NVRTC 13.0.88 and cuDNN 9.20.0. The `_cutlass_ir.cu12` and `_cutlass_ir.cu13`
+extensions both ran with CUDA 13 PyTorch.
+
+Persistent DualPack and both direct and indirect RepackSaved
 matched the separate grouped reorder kernel. Each matched its cold result
-on 3,000 warm and 3,000 poisoned launches. The control reproduced on 200 of
-200 launches. SM100, SM107, batch invariance and cross-version golden
-comparisons remain unverified.
+on 3,000 warm and 3,000 poisoned launches. The intentionally unsafe control
+failed on all 200 launches. The replay case uses `batch_invariant=False`. SM100,
+SM107 and cross-version golden comparisons remain unverified.
 
-For each of the CUDA 12.9 and 13.4 DSL compilers, the SM103 disassembly
+For each of the six compiler and DSL combinations, the SM103 disassembly
 check covered 24 DualPack variants (local, FP32, peer and grouped paths
 with SR and RHT independently toggled) and 12 grouped RepackSaved variants
 (direct and indirect pointers, three routing modes, RHT on and off).
@@ -16389,8 +16397,8 @@ before a persistent CTA refills it for the next job.
 
 ```bash
 CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n 0 -m L0 -q -rs --disable-warnings \
-  moe_ep/test_nvfp4_megamoe_backward.py \
-  -k "rht16_matches or gather_swizzle_masked_tail or repack_saved or recompute_replay_without_recompile or backward_pack_rounding_boundaries or peer_dx_rounds or swiglu_dprob_divides or dual_pack_stage_reuse or bf16_pack_mixed_nan or recompute_dequant_order"
+  moe_ep/test_nvfp4_megamoe_backward.py moe_ep/test_nvfp4_megamoe_forward.py \
+  -k "bf16_pack_mixed_nan or recompute_dequant_order or rht16_matches or gather_swizzle_masked_tail or repack_saved or recompute_replay_without_recompile or backward_pack_rounding_boundaries or peer_dx_rounds or swiglu_dprob_divides or dual_pack_stage_reuse or megamoe_forward_odd_and_even_route_capacities or megamoe_backward_and_wgrad_accuracy"
 ```
 
 ## MoE MXFP8 scale-row offsets — 2026-11-21
