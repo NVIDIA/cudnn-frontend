@@ -351,6 +351,8 @@ class Sm107Mxfp8DgluDfc21Kernel:
         # completion of remote dprob adds is fenced and published via EarlyTail.epilogue_dprob_done_arrive once all
         # dFC2-role CTAs finish dFC2 (hidden behind the dFC1 tail).
         self.sm_specialized_dispatch: bool = False
+        self.grad_y2_col_quant_mode: str = "standalone"
+        self.grad_y2_col_quant = None
         self.dgrad_epilogue_class = DgluMxfp8Epilogue
         # SM-specialized dispatch, dFC1 B-reuse unit ring (``_plan_unit_ring`` of the MegaMoE kernel; False keeps the
         # fixed AB ring). sA and sB alias one pool of ``unit_ring_units`` operand
@@ -956,6 +958,24 @@ class Sm107Mxfp8DgluDfc21Kernel:
         pass
 
     @cute.jit
+    def token_comm_hook_kernel_tail_fused_y2(
+        self,
+        token_comm_args,
+        token_comm_storage,
+        *,
+        sA_base_smem,
+        grad_y2,
+        grad_y2_sf,
+        tma_atom_y2_ld,
+        tma_tensor_y2_ld,
+        tma_atom_y2_st,
+        tma_tensor_y2_st,
+        tidx,
+    ):
+        """All-warp kernel tail for fused post-epilogue grad_y2 col_quant.  No-op base."""
+        pass
+
+    @cute.jit
     def __call__(
         self,
         activation: cute.Tensor,            # (token_sum_padded, hidden) grad_out
@@ -996,6 +1016,8 @@ class Sm107Mxfp8DgluDfc21Kernel:
         mega_pre_reduced_activation_sf: Optional[cute.Tensor] = None,
         mega_combine_row_pool: Optional[cute.Tensor] = None,
         weight_descriptor_workspace: Optional[cute.Pointer] = None,
+        mega_grad_y2: Optional[cute.Tensor] = None,
+        mega_grad_y2_sf: Optional[cute.Tensor] = None,
     ) -> None:
         """Launch the fused dfc2+dfc1 dGLU MXFP8 (backward) kernel."""
         if cutlass.const_expr(
@@ -1557,6 +1579,18 @@ class Sm107Mxfp8DgluDfc21Kernel:
         )
         grid = self.scheduler.get_grid_shape(max_active_clusters=max_active_clusters)
 
+        tma_atom_grad_y2_ld = None
+        tma_tensor_grad_y2_ld = None
+        tma_atom_grad_y2_st = None
+        tma_tensor_grad_y2_st = None
+        if cutlass.const_expr(self.grad_y2_col_quant_mode == "fusion"):
+            (
+                tma_atom_grad_y2_ld,
+                tma_tensor_grad_y2_ld,
+                tma_atom_grad_y2_st,
+                tma_tensor_grad_y2_st,
+            ) = self.grad_y2_col_quant.make_tma_atoms(activation, mega_grad_y2)
+
         self.kernel(
             tiled_mma,
             tiled_mma_sfb,
@@ -1631,6 +1665,12 @@ class Sm107Mxfp8DgluDfc21Kernel:
             mega_pre_reduced_activation_sf,
             mega_combine_row_pool,
             weight_descriptor_workspace,
+            mega_grad_y2,
+            mega_grad_y2_sf,
+            tma_atom_grad_y2_ld,
+            tma_tensor_grad_y2_ld,
+            tma_atom_grad_y2_st,
+            tma_tensor_grad_y2_st,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1717,6 +1757,12 @@ class Sm107Mxfp8DgluDfc21Kernel:
         mega_pre_reduced_activation_sf: Optional[cute.Tensor] = None,
         mega_combine_row_pool: Optional[cute.Tensor] = None,
         weight_descriptor_workspace: Optional[cute.Pointer] = None,
+        mega_grad_y2: Optional[cute.Tensor] = None,
+        mega_grad_y2_sf: Optional[cute.Tensor] = None,
+        tma_atom_grad_y2_ld: Optional[cute.CopyAtom] = None,
+        tma_tensor_grad_y2_ld: Optional[cute.Tensor] = None,
+        tma_atom_grad_y2_st: Optional[cute.CopyAtom] = None,
+        tma_tensor_grad_y2_st: Optional[cute.Tensor] = None,
     ):
         """Device kernel for fused fc1+fc2 swap-AB GLU MXFP8 grouped GEMM."""
         a_smem_layout = cute.slice_(a_smem_layout_staged, (None, None, None, 0))
@@ -3606,9 +3652,23 @@ class Sm107Mxfp8DgluDfc21Kernel:
             # ════════════════════════════════════════════════════════════════════
             # Kernel tail hook (MegaMoE-only; lean base = no-op)
             # ════════════════════════════════════════════════════════════════════
-            self.token_comm_hook_kernel_tail(
-                token_comm_args,
-                warp_idx=warp_idx,
-                lane_idx=tidx if cutlass.const_expr(self.sm_specialized_dispatch) else cute.arch.lane_idx(),
-                tidx=tidx,
-            )
+            if cutlass.const_expr(self.grad_y2_col_quant_mode == "fusion"):
+                self.token_comm_hook_kernel_tail_fused_y2(
+                    token_comm_args,
+                    token_comm_storage,
+                    sA_base_smem=sA.iterator.toint(),
+                    grad_y2=mega_grad_y2,
+                    grad_y2_sf=mega_grad_y2_sf,
+                    tma_atom_y2_ld=tma_atom_grad_y2_ld,
+                    tma_tensor_y2_ld=tma_tensor_grad_y2_ld,
+                    tma_atom_y2_st=tma_atom_grad_y2_st,
+                    tma_tensor_y2_st=tma_tensor_grad_y2_st,
+                    tidx=tidx,
+                )
+            else:
+                self.token_comm_hook_kernel_tail(
+                    token_comm_args,
+                    warp_idx=warp_idx,
+                    lane_idx=tidx if cutlass.const_expr(self.sm_specialized_dispatch) else cute.arch.lane_idx(),
+                    tidx=tidx,
+                )

@@ -139,12 +139,15 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             "phase_interleave_defer_consumers_until_full": OptionalRequirement(bool),
             "phase_interleave_fuse_ready_probe_and_producer_claim": OptionalRequirement(bool),
             "enable_grad_y2_col_quant": bool,
+            # Execution scheme for grad_y2 MXFP8 col_quant: "standalone" (separate Mxfp8ColRequant
+            # launch, default) or "fusion" (fused post-epilogue reusing sA on sm_specialized).
+            "grad_y2_col_quant_mode": OptionalRequirement(str),
             "weight_storage_mode": OptionalRequirement(str),
             "input_dedup_mode": OptionalRequirement(str),
             "dfc1_m_group": OptionalRequirement(int),
             "gate_up_interleaved": OptionalRequirement(bool),
             # SM-specialized dispatch: tunable dFC2-role cluster count K, clamped into [ceil(N / 3), N - 1]
-            # Tune per model, EP size and dedup mode. None falls back to N // 2 (sm_dispatch/plan.py).
+            # Tune per model, EP size and deduplication mode. None selects the default split.
             "dfc2_role_clusters": OptionalRequirement(Optional[int]),
             # The dgrad's dispatch (``Sm107MegaMoEMxfp8DgluKernel._DISPATCH_MODES``; absent == "warp_specialized"). "sm_specialized" needs
             # token_back_mode None.
@@ -176,6 +179,7 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             + ("" if self.gate_up_interleaved else "_gusplit")
             + (f"_pool{self.pool_token_capacity}" if self.token_comm.physical_capacity_mode else "")
             + ("_cleary2tail1" if self.clear_grad_y2_stale_tail else "")
+            + f"_grad_y2_{self.grad_y2_col_quant_mode}_col_quant"
             + (f"_dfc1mg{self.dfc1_m_group}" if self.dfc1_m_group != 1 else "")
             + ("_inputdedup_rank_batched_rows" if self.token_comm.input_dedup_mode != "off" else "")
             + (f"_tpad{self.token_padding_block}_sfpad{self.sf_padding_block}"
@@ -315,8 +319,7 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         schedule_mode "auto" picks phase_interleave when the shape fits it (N256 tiles, N a
         multiple of 128 with a possibly partial last tile, one ready bit per CTA and N tile in
         a positive Int32) and load balancing is not pinned to static, else
-        grouped. The phase-interleaved defaults are the tuned DeepSeek-V3 schedule
-        except that
+        grouped. With phase interleaving,
         partial few-chunk shapes stream dFC1 unless ``streaming_admission`` is False.
         """
         grouped = dict(
@@ -401,6 +404,7 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         resolved = dict(
             token_back_mode="epi_warps",
             dispatch_mode="warp_specialized",
+            grad_y2_col_quant_mode="standalone",
             epi_flag_batch=(1, 1),
             flag_batch=1,
             token_in_async_flags=False,
@@ -453,6 +457,11 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
                 raise ValueError(f"group_hint must be a positive int or None, got {_gh!r}")
         if resolved["dispatch_mode"] not in Sm107MegaMoEMxfp8DgluKernel._DISPATCH_MODES:
             raise ValueError(f"dispatch_mode must be one of {Sm107MegaMoEMxfp8DgluKernel._DISPATCH_MODES}, got {resolved['dispatch_mode']!r}")
+        if resolved["grad_y2_col_quant_mode"] not in ("standalone", "fusion"):
+            raise ValueError(
+                f"grad_y2_col_quant_mode must be one of ('standalone', 'fusion'), "
+                f"got {resolved['grad_y2_col_quant_mode']!r}"
+            )
         sm_path = resolved["dispatch_mode"] == "sm_specialized"
         if not sm_path and resolved.get("dfc2_role_clusters") is not None:
             raise ValueError(
@@ -579,6 +588,7 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         dfc2_recompute: bool = False,
         dfc2_col_output: bool = False,
         enable_grad_y2_col_quant: bool = False,
+        grad_y2_col_quant_mode: Literal["standalone", "fusion"] = "standalone",
         schedule_mode: Literal["auto", "grouped", "phase_interleave"] = _UNSPECIFIED,
         dfc2_subtile_publish: bool = _UNSPECIFIED,
         dfc2_c_pipe_stages: int = _UNSPECIFIED,
@@ -659,6 +669,7 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
                     phase_interleave_fuse_ready_probe_and_producer_claim
                 ),
                 "enable_grad_y2_col_quant": enable_grad_y2_col_quant,
+                "grad_y2_col_quant_mode": grad_y2_col_quant_mode,
                 "weight_storage_mode": weight_storage_mode,
                 "input_dedup_mode": input_dedup_mode,
                 "dfc1_m_group": dfc1_m_group,
@@ -798,6 +809,25 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         self.sm_specialized_dispatch = sm_dispatch_role_clusters is not None
         self.sm_dfc2_role_clusters = sm_dispatch_role_clusters
         self.sm_dfc2_role_mask = sm_role_mask
+        grad_y2_col_quant_mode = impl_desc["grad_y2_col_quant_mode"]
+        if grad_y2_col_quant_mode == "fusion":
+            if not self.enable_grad_y2_col_quant:
+                raise ValueError(
+                    "grad_y2_col_quant_mode='fusion' requires enable_grad_y2_col_quant=True."
+                )
+            if not self.sm_specialized_dispatch:
+                raise ValueError(
+                    "grad_y2_col_quant_mode='fusion' requires dispatch_mode='sm_specialized' "
+                    f"(fallback reason: {sm_fallback})."
+                )
+            if token_padding_block != sf_padding_block:
+                raise ValueError(
+                    "grad_y2_col_quant_mode='fusion' requires "
+                    f"token_padding_block == sf_padding_block, got "
+                    f"token_padding_block={token_padding_block} and sf_padding_block={sf_padding_block}."
+                )
+        self.grad_y2_col_quant_mode = grad_y2_col_quant_mode
+        self._grad_y2_col_quant_work_id_region = "rubin.dglu_mxfp8.mega.grad_y2_col_quant_work_id"
 
         # --- Warp topology (realigned for next's TokenCommDeterministic). ---
         # Dispatch owns a contiguous block beginning at warp 8.  TokenComm derives
@@ -960,6 +990,8 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         self._topk_reduce = None if self.token_back_mode is None else TopkReduce(hidden, num_topk, combine_format)
 
         # --- Device workspace (next model): dGLU pools + token_comm regions. ---
+        if self.grad_y2_col_quant_mode == "fusion":
+            self.token_comm.publish_dispatch_done = True
         self._mega_device_workspace = self._build_megamoe_device_workspace()
 
         # --- Bind every KernelClass schema field under its schema name. ---
@@ -984,8 +1016,8 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         self.dfc2_col_output = dfc2_col_output
         self.use_2cta_instrs = use_2cta_instrs
 
-        # Optional post-kernel token-axis MXFP8 requantization of the routed
-        # grad_out pool consumed as the dfc2 input.
+        # Optional token-axis MXFP8 requantization of the routed grad_out pool
+        # consumed as the dfc2 input: standalone launch or fused post-epilogue tail.
         if self.enable_grad_y2_col_quant:
             col_quant_type = "mxfp8_e4m3" if ab_dtype is cutlass.Float8E4M3FN else "mxfp8_e5m2"
             self.grad_y2_col_quant = Mxfp8ColRequant(
@@ -1202,6 +1234,15 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         self.unit_ring_lend_units = lend
         self.unit_ring_unit_bytes = unit
         self.unit_ring_pad_bytes = pad
+        if self.grad_y2_col_quant_mode == "fusion":
+            self.grad_y2_col_quant.configure_fused_tail(
+                units * unit,
+                threads_per_cta=self.threads_per_cta,
+                total_ctas=self.token_comm.promised_launchable_sm_count,
+                producer_warp_id=self.mma_warp_id,
+                consumer_reg_cnt=self.epi_reg_cnt,
+                clear_retired_tail=self.clear_grad_y2_stale_tail,
+            )
         self.unit_ring_pre_offset = u2 * unit
         self.unit_ring_d_offset = u2 * unit + self.c_bytes_total
         self.num_ab_stage = self.num_a_stage = self.num_b_stage = units
@@ -1350,11 +1391,20 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
                 byte_alignment=16,
                 reset="zero_on_first_allocate" if self.clear_grad_y2_stale_tail else "data",
             )
-            if self.clear_grad_y2_stale_tail:
+            if self.clear_grad_y2_stale_tail and self.grad_y2_col_quant_mode == "standalone":
                 dw.register(
                     self.grad_y2_previous_sizes_region, cutlass.Int32,
                     (self.num_experts_per_rank,), buffer_space="local",
                     byte_alignment=16, reset="zero_on_first_allocate",
+                )
+            if self.grad_y2_col_quant_mode == "fusion":
+                dw.register(
+                    self._grad_y2_col_quant_work_id_region,
+                    cutlass.Int32,
+                    (1,),
+                    buffer_space="local",
+                    byte_alignment=16,
+                    reset="tail_reset",
                 )
         if self.weight_storage_mode == "discrete":
             dw.register(
@@ -1459,6 +1509,58 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         cute.arch.sync_threads()
         if (warp_idx >= self.dispatch_warp_id[0]) & (warp_idx <= self.dispatch_warp_id[-1]):
             self.token_comm.reset_tail()
+        self.token_comm.remove_device_members()
+
+    @cute.jit
+    def token_comm_hook_kernel_tail_fused_y2(
+        self,
+        token_comm_args,
+        token_comm_storage,
+        *,
+        sA_base_smem,
+        grad_y2,
+        grad_y2_sf,
+        tma_atom_y2_ld,
+        tma_tensor_y2_ld,
+        tma_atom_y2_st,
+        tma_tensor_y2_st,
+        tidx,
+    ):
+        """Post-epilogue 2D-TMA grad_y2 col_quant reusing sA, followed by grid tail reset."""
+        dw = self._mega_device_workspace
+        post_warp_idx = cute.arch.make_warp_uniform(tidx // Int32(32))
+        smem_base = token_comm_storage.buffer.data_ptr()
+        owned_sizes = self.tc_smem_ws.tensor(self.token_comm.expert_sizes_smem_region, smem_base)
+        cute.arch.sync_threads()
+        self.grad_y2_col_quant.run_device_fused_tail(
+            smem_base_1024=sA_base_smem,
+            owned_sizes=owned_sizes,
+            src_sf_base=dw.ptr(self.token_comm.fc1_activation_sf_region).toint(),
+            dispatch_done_ptr=dw.ptr(self.token_comm.tail_dispatch_done_region),
+            work_counter_ptr=dw.ptr(self._grad_y2_col_quant_work_id_region),
+            previous_expert_sizes=dw.tensor(self.grad_y2_sizes_region),
+            dst_data=grad_y2,
+            dst_sf_u8=grad_y2_sf,
+            tma_atom_ld=tma_atom_y2_ld,
+            tma_tensor_ld=tma_tensor_y2_ld,
+            tma_atom_st=tma_atom_y2_st,
+            tma_tensor_st=tma_tensor_y2_st,
+            tidx=tidx,
+            warp_idx=post_warp_idx,
+            lane_idx=self.token_comm._lane_idx,
+            linear_cta_idx=self.token_comm._linear_cta_idx,
+        )
+        cute.arch.sync_threads()
+        if (post_warp_idx >= self.dispatch_warp_id[0]) & (post_warp_idx <= self.dispatch_warp_id[-1]):
+            self.token_comm.reset_tail()
+            if self.token_comm._linear_cta_idx == Int32(0):
+                snapshot = dw.tensor(self.grad_y2_sizes_region)
+                expert_idx = (
+                    self.token_comm._transfer_warp_idx * Int32(32) + self.token_comm._lane_idx
+                )
+                while expert_idx < Int32(self.num_experts_per_rank):
+                    snapshot[expert_idx] = Int32(owned_sizes[expert_idx])
+                    expert_idx = expert_idx + Int32(self.token_comm.transfer_thread_count)
         self.token_comm.remove_device_members()
 
     @cute.jit
@@ -1652,15 +1754,20 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             mega_pre_reduced_activation_sf=pre_reduced_sf,
             mega_combine_row_pool=combine_row_pool,
             weight_descriptor_workspace=weight_descriptor_workspace,
+            mega_grad_y2=grad_y2 if cutlass.const_expr(self.grad_y2_col_quant_mode == "fusion") else None,
+            mega_grad_y2_sf=grad_y2_sf if cutlass.const_expr(self.grad_y2_col_quant_mode == "fusion") else None,
         )
 
         # Post-kernel top-k reduction: dequant + K-sum into the final output.
         if cutlass.const_expr(self.token_back_mode is not None):
             self._topk_reduce(pre_reduced, pre_reduced_sf, output_activation, None, stream)
 
-        # Export the routed dfc2 input in token-axis MXFP8 form. The source
-        # grad_out pool and its row-wise SF remain resident after reset_tail.
-        if cutlass.const_expr(self.enable_grad_y2_col_quant):
+        # Export the routed dfc2 input in token-axis MXFP8 form. On SM-specialized
+        # dispatch with grad_y2_col_quant_mode="fusion" this runs fused
+        # inside the main kernel above; "standalone" launches Mxfp8ColRequant here.
+        if cutlass.const_expr(
+            self.enable_grad_y2_col_quant and self.grad_y2_col_quant_mode == "standalone"
+        ):
             lw = local_workspace
             data_offset = dw.offset(self.token_comm.fc1_activation_region)
             sf_offset = dw.offset(self.token_comm.fc1_activation_sf_region)

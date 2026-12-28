@@ -65,6 +65,8 @@ class MegaMoeArchitecture:
         """Check backward transport modes outside the existing Blackwell presets."""
         if self.supports_backward_transport_options:
             return
+        if tuning.dgrad_optimization == "sm_specialized":
+            raise NotImplementedError("sm_specialized dispatch requires Rubin SM107")
         if tuning.token_back_mode != "epi_warps":
             raise NotImplementedError(f"MoeEp training_backward_tuning.token_back_mode={tuning.token_back_mode!r} is not supported on {self.name}")
         if tuning._effective_input_dedup_mode == "rank" and tuning.dgrad_optimization != "ds3_ep4_pattern":

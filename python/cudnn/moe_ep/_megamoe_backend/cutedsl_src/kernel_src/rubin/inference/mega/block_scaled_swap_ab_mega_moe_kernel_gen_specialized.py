@@ -83,6 +83,7 @@ the host places on that die, and ``off`` leaves the shared tiles die-blind.
 import hashlib
 import math
 import os
+import dataclasses
 from typing import ClassVar, Optional, Tuple, Union
 
 import cuda.bindings.driver as cuda
@@ -150,6 +151,17 @@ def _register_limit_from_env(name: str, default: int) -> int:
         raise ValueError(f"{name} must be a multiple of 8 in [24, 120], got {count}.")
     return count
 
+
+
+@dataclasses.dataclass(frozen=True)
+class _AdaptiveTileVariant:
+    tile_n: int
+    mainloop: object
+    epilogue: object
+    scheduler: object
+    smem_workspace: object
+    decode_lead: Optional[int]
+    active_gather_b_warp_count: int
 
 class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     """Compose generation-phase dispatch, persistent FC12, and the return path."""
@@ -284,6 +296,16 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             "epilogue_entry_prefetch_mb": OptionalRequirement(Optional[int]),
             "peer_ring_order": OptionalRequirement(bool),
             "peer_split_pushers": OptionalRequirement(bool),
+            "alternate_token_tile_n": OptionalRequirement(Optional[int]),
+            "alternate_decode_lead": OptionalRequirement(Optional[int]),
+            "alternate_weight_evict": OptionalRequirement(Optional[str]),
+            "alternate_fc2_tma_stages": OptionalRequirement(Optional[int]),
+            "alternate_epi_flag_batches": OptionalRequirement(Optional[tuple]),
+            "runtime_tile_gate_role": OptionalRequirement(Optional[str]),
+            "runtime_tile_mode": OptionalRequirement(Optional[str]),
+            "workspace_strided_n192": OptionalRequirement(Optional[bool]),
+            "skip_token_comm": OptionalRequirement(Optional[bool]),
+            "skip_topk_reduce": OptionalRequirement(Optional[bool]),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -491,6 +513,21 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             tmem_plan = self._merge_shared_tmem_plan(tmem_plan, mma_cta_count)
         self.cta_tile_m = self.mma_tiler_mnk[0] // mma_cta_count
         self.cta_tile_n = self.mma_tiler_mnk[1]
+        self.alternate_token_tile_n = impl_desc.get("alternate_token_tile_n", None)
+        self.alternate_decode_lead = impl_desc.get("alternate_decode_lead", None)
+        self.alternate_weight_evict = impl_desc.get("alternate_weight_evict", None)
+        self.alternate_fc2_tma_stages = impl_desc.get("alternate_fc2_tma_stages", None)
+        self.alternate_epi_flag_batches = impl_desc.get("alternate_epi_flag_batches", None)
+        self.runtime_tile_gate_role = impl_desc.get("runtime_tile_gate_role", None)
+        self.skip_token_comm = bool(impl_desc.get("skip_token_comm", False))
+        self.skip_topk_reduce = bool(impl_desc.get("skip_topk_reduce", False))
+        self.workspace_strided_n192 = bool(impl_desc.get("workspace_strided_n192", self.cta_tile_n == 192))
+        self._runtime_tile_mode = impl_desc.get("runtime_tile_mode", None) or (
+            "n128_n64" if (self.cta_tile_n == 128 and self.alternate_token_tile_n == 64)
+            else ("n192_n128" if (self.cta_tile_n == 192 and self.alternate_token_tile_n == 128) else None)
+        )
+        if self.alternate_token_tile_n is not None and self._runtime_tile_mode is None:
+            raise ValueError(f"Unsupported single-kernel alternate pair: primary={self.cta_tile_n}, alt={self.alternate_token_tile_n}")
 
         token_comm_impl_desc = ImplDesc(
             {
@@ -499,6 +536,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 "refine_participant_groups": self.refine_participant_groups,
                 "refine_output_stages": self.refine_output_stages,
                 "strided_n192": self.cta_tile_n == 192,
+                **({"runtime_tile_mode": self._runtime_tile_mode, "workspace_strided_n192": self.workspace_strided_n192} if self._runtime_tile_mode is not None else {}),
                 **({"pinned_expert_count": self.start_prefetch_experts, "pin_max_tokens_per_rank": 512} if self.start_prefetch_experts is not None else {}),
             }
         )
@@ -575,6 +613,76 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         self._make_shared_epilogue(fc12_problem_desc, resolved_impl_desc)
         self._device_workspace = self._build_device_workspace()
         self._mainloop, self._smem_workspace = self._build_mainloop_and_smem(fc12_problem_desc, resolved_impl_desc)
+        self._prim_variant = _AdaptiveTileVariant(
+            tile_n=self.cta_tile_n,
+            mainloop=self._mainloop,
+            epilogue=self.epilogue,
+            scheduler=self.scheduler,
+            smem_workspace=self._smem_workspace,
+            decode_lead=self.decode_lead,
+            active_gather_b_warp_count=self.active_gather_b_warp_count,
+        )
+        self._alt_variant = None
+        if self.alternate_token_tile_n is not None:
+            alt_n = int(self.alternate_token_tile_n)
+            alt_tiler = (self.mma_tiler_mnk[0], alt_n, self.mma_tiler_mnk[2])
+            alt_inst = (self.mma_instruction_mnk[0], alt_n, self.mma_instruction_mnk[2])
+            alt_mma_inst = Tcgen05MmaInstruction(
+                a_type=self.a_dtype, b_type=self.b_dtype, acc_type=self.acc_dtype,
+                instruction_mnk=alt_inst, participates=mma_cta_count,
+                sfa_type=self.sf_dtype, sfb_type=self.sf_dtype, sf_vec_size=self.sf_vec_size,
+            )
+            alt_tmem_plan = make_tcgen05_tmem_plan(alt_mma_inst, self.architecture, alt_tiler)
+            alt_lead = self.alternate_decode_lead
+            alt_evict = self.alternate_weight_evict or self.weight_evict
+            alt_epi_flags = self.alternate_epi_flag_batches or self.epi_flag_batches
+            alt_active_gather = 2 if (alt_n == 64 and self.cluster_shape_mn == (4, 1)) else 4
+            alt_sched_consumers = (len(self.epilogue_warp_ids) + 3 + alt_active_gather) * 32
+            alt_impl_dict = {
+                **resolved_impl_desc,
+                "mma_instruction_mnk": alt_inst,
+                "mma_tiler_mnk": alt_tiler,
+                "tmem_plan": alt_tmem_plan,
+                "num_scheduler_consumer_threads": alt_sched_consumers,
+                "schedule_policy": ("decode", alt_lead),
+                "decode_lead": alt_lead,
+                "fc1_epi_flag_batch": alt_epi_flags[0],
+                "fc2_epi_flag_batch": alt_epi_flags[1],
+                "weight_evict": alt_evict,
+            }
+            if self.alternate_fc2_tma_stages is not None:
+                alt_impl_dict["fc2_tma_stages"] = self.alternate_fc2_tma_stages
+            else:
+                alt_impl_dict.pop("fc2_tma_stages", None)
+            alt_resolved = ImplDesc(alt_impl_dict)
+            alt_scheduler = GenphaseDecodeFc12Scheduler(fc12_problem_desc, alt_resolved)
+            alt_epilogue = SwapABGatedActEpilogue(fc12_problem_desc, alt_resolved)
+            # Build alt mainloop & smem with alt_epilogue and alt_scheduler
+            smem_limit = utils.get_smem_capacity_in_bytes(self.architecture) // self.occupancy
+            alt_smem = SmemWorkspace()
+            alt_scheduler.register_smem_regions(alt_smem)
+            alt_epilogue.register_smem_regions(alt_smem, **self._shared_smem_kwargs())
+            alt_smem.register_mbarrier(self.tma_a_progress_region, 1)
+            alt_fixed = alt_smem.estimate_total_bytes()
+            alt_align_shift = max(r.byte_alignment for r in alt_smem.regions())
+            alt_ml_budget = smem_limit - alt_fixed - alt_align_shift
+            alt_ml_desc = ImplDesc({
+                **alt_resolved,
+                "mainloop_smem_budget_bytes": alt_ml_budget,
+                **({"weight_evict": alt_evict} if alt_evict != "normal" else {}),
+            })
+            alt_mainloop = BlockScaledSwapAbFc12MainloopGenSpecialized(fc12_problem_desc, alt_ml_desc)
+            alt_mainloop.register_smem_regions(alt_smem)
+            alt_smem.finalize(max_bytes=smem_limit)
+            self._alt_variant = _AdaptiveTileVariant(
+                tile_n=alt_n,
+                mainloop=alt_mainloop,
+                epilogue=alt_epilogue,
+                scheduler=alt_scheduler,
+                smem_workspace=alt_smem,
+                decode_lead=alt_lead,
+                active_gather_b_warp_count=alt_active_gather,
+            )
         self.masks_invalid_combine_slots = not self.reduce_topk_in_kernel
         if self.epilogue.combine_ll_encoded != (not self.reduce_topk_in_kernel and not self.batch_invariant):
             raise ValueError("The standalone top-k reduce expects the self-validating bf16 combine plane.")
@@ -596,7 +704,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 rms_norm=self.rms_norm,
                 # Small buckets spread a token over a CTA cluster (more SMs per token); from 256 tokens per rank one
                 # CTA per token wins: the reduce starts under the producer tail, where a cluster waits for a GPC to
-                # free all its SMs at once (measured on Rubin, K3.1 gen-phase: EP16 t512 -5.8 us with the cluster).
+                # free all its SMs at once.
                 rms_cluster=None if self.max_tokens_per_rank <= 128 else 1,
             )
         )
@@ -760,7 +868,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         max_sf_rows = self.token_comm.worst_case_sf_rows
         # One slot per token block across every local expert, which is the space
         # `cumulative_token_block_count + tile_n_idx` indexes.
-        counter_slot_count = self.token_comm.worst_case_padded_rows(self.cta_tile_n) // self.cta_tile_n
+        _cnt_tile = self.alternate_token_tile_n if self.alternate_token_tile_n is not None else (64 if self._runtime_tile_mode == "n128_n64" else (128 if self._runtime_tile_mode == "n192_n128" else self.cta_tile_n))
+        counter_slot_count = self.token_comm.worst_case_padded_rows(_cnt_tile) // _cnt_tile
 
         device_workspace = DeviceWorkspace()
         device_workspace.register(
@@ -903,6 +1012,10 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             + (f"_epipf{self.epilogue_entry_prefetch_mb}" if self.epilogue_entry_prefetch_mb is not None else "")
             + ("_ring" if self.token_comm.peer_ring_order else "")
             + ("_ps" if self.token_comm.peer_split_pushers else "")
+            + (f"_altn4_{self.alternate_token_tile_n}" if self.alternate_token_tile_n is not None else "")
+            + (f"_g{self._runtime_tile_mode}_{self.runtime_tile_gate_role}" if self.runtime_tile_gate_role is not None else "")
+            + ("_notc" if self.skip_token_comm else "")
+            + ("_notr" if self.skip_topk_reduce else "")
             # The shared epilogue bakes the SiTU betas and the tanh sigmoid in at codegen time, so they must key the
             # compiled kernel; only non-default values change the name, so SwiGLU kernels keep their keys.
             + (
@@ -1202,33 +1315,34 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
 
         local_rank = peer_rank_ptr_mapper_host.rank
         router_topk_scores = topk_scores if cutlass.const_expr(self.apply_topk_at_fc1) else None
-        self.token_comm.launch(
-            GenphaseTokenCommArgs(
-                topk_indices=topk_indices,
-                topk_scores=router_topk_scores,
-                activation=activation,
-                activation_sf=activation_sf,
-                adaptive_route=(
-                    (
-                        adaptive_route_tables,
-                        adaptive_route_stats,
-                        adaptive_route_forwards,
-                        adaptive_route_stats_enabled,
-                        adaptive_route_live_word,
-                        adaptive_route_stats_tokens,
-                        adaptive_route_stats_first,
-                    )
-                    if self.adaptive_route_experts > 0
-                    else None
+        if cutlass.const_expr(not self.skip_token_comm):
+            self.token_comm.launch(
+                GenphaseTokenCommArgs(
+                    topk_indices=topk_indices,
+                    topk_scores=router_topk_scores,
+                    activation=activation,
+                    activation_sf=activation_sf,
+                    adaptive_route=(
+                        (
+                            adaptive_route_tables,
+                            adaptive_route_stats,
+                            adaptive_route_forwards,
+                            adaptive_route_stats_enabled,
+                            adaptive_route_live_word,
+                            adaptive_route_stats_tokens,
+                            adaptive_route_stats_first,
+                        )
+                        if self.adaptive_route_experts > 0
+                        else None
+                    ),
                 ),
-            ),
-            local_rank,
-            local_workspace,
-            shared_workspace,
-            peer_rank_ptr_mapper_host,
-            self._device_workspace,
-            stream,
-        )
+                local_rank,
+                local_workspace,
+                shared_workspace,
+                peer_rank_ptr_mapper_host,
+                self._device_workspace,
+                stream,
+            )
 
         self._device_workspace.assign_device_members(local_workspace, shared_workspace)
         peer_rank_ptr_mapper = peer_rank_ptr_mapper_host.make_device_object()
@@ -1432,55 +1546,145 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 f"{self.launch_cluster_count} x {self.cluster_size}, {self.promised_launchable_sm_count}."
             )
         self._device_workspace.remove_device_members()
-        self._kernel(
-            fc1_tma_a_tensor,
-            fc1_tma_a_atom,
-            fc1_tma_sfa_tensor,
-            fc1_tma_sfa_atom,
-            fc2_tma_a_tensor,
-            fc2_tma_a_atom,
-            fc2_tma_sfa_tensor,
-            fc2_tma_sfa_atom,
-            fc1_tma_b_atom,
-            fc1_tma_sfb_tensor,
-            fc1_tma_sfb_atom,
-            fc2_tma_b_tensor,
-            fc2_tma_b_atom,
-            fc2_tma_sfb_tensor,
-            fc2_tma_sfb_atom,
-            fc1_output_tma_atom,
-            fc1_output_tma_tensor,
-            fc2_output,
-            (experts, intermediate_gateup, hidden),
-            scheduler_expert_sizes,
-            peer_rank_ptr_mapper,
-            local_workspace,
-            shared_workspace,
-            fc1_alpha,
-            fc2_alpha,
-            fc1_norm_const,
-            fc1_bias,
-            fc2_bias,
-            hot_expert_weight_ready_flags,
-            hot_expert_weight_ready_generation,
-            (fc1_weight.iterator.toint(), fc1_weight_sf.iterator.toint()),
-            # Shared FC1's (tensor, atom) pairs, then shared FC2's atoms only (coordinates from the FC1 views).
-            *shared_tma_params[:8],
-            *shared_tma_params[9::2],
-            shared_fc1_output_tma_atom,
-            shared_fc1_output_tma_tensor,
-            shared_fc2_output_tma_atom,
-            shared_fc2_output_tma_tensor,
-            shared_fc2_output,
-        ).launch(
-            grid=grid,
-            block=[self.threads_per_cta, 1, 1],
-            cluster=(*self.cluster_shape_mn, 1),
-            stream=stream,
-            min_blocks_per_mp=self.occupancy,
-            use_pdl=True,
-        )
-        if cutlass.const_expr(not self.reduce_topk_in_kernel):
+        if cutlass.const_expr(self._alt_variant is None and self.runtime_tile_gate_role is None):
+            self._kernel(
+                fc1_tma_a_tensor,
+                fc1_tma_a_atom,
+                fc1_tma_sfa_tensor,
+                fc1_tma_sfa_atom,
+                fc2_tma_a_tensor,
+                fc2_tma_a_atom,
+                fc2_tma_sfa_tensor,
+                fc2_tma_sfa_atom,
+                fc1_tma_b_atom,
+                fc1_tma_sfb_tensor,
+                fc1_tma_sfb_atom,
+                fc2_tma_b_tensor,
+                fc2_tma_b_atom,
+                fc2_tma_sfb_tensor,
+                fc2_tma_sfb_atom,
+                fc1_output_tma_atom,
+                fc1_output_tma_tensor,
+                fc2_output,
+                (experts, intermediate_gateup, hidden),
+                scheduler_expert_sizes,
+                peer_rank_ptr_mapper,
+                local_workspace,
+                shared_workspace,
+                fc1_alpha,
+                fc2_alpha,
+                fc1_norm_const,
+                fc1_bias,
+                fc2_bias,
+                hot_expert_weight_ready_flags,
+                hot_expert_weight_ready_generation,
+                (fc1_weight.iterator.toint(), fc1_weight_sf.iterator.toint()),
+                # Shared FC1's (tensor, atom) pairs, then shared FC2's atoms only (coordinates from the FC1 views).
+                *shared_tma_params[:8],
+                *shared_tma_params[9::2],
+                shared_fc1_output_tma_atom,
+                shared_fc1_output_tma_tensor,
+                shared_fc2_output_tma_atom,
+                shared_fc2_output_tma_tensor,
+                shared_fc2_output,
+            ).launch(
+                grid=grid,
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(*self.cluster_shape_mn, 1),
+                stream=stream,
+                min_blocks_per_mp=self.occupancy,
+                use_pdl=True,
+            )
+        elif cutlass.const_expr(self.runtime_tile_gate_role is not None):
+            self._kernel_gated(
+                fc1_tma_a_tensor,
+                fc1_tma_a_atom,
+                fc1_tma_sfa_tensor,
+                fc1_tma_sfa_atom,
+                fc2_tma_a_tensor,
+                fc2_tma_a_atom,
+                fc2_tma_sfa_tensor,
+                fc2_tma_sfa_atom,
+                fc1_tma_b_atom,
+                fc1_tma_sfb_tensor,
+                fc1_tma_sfb_atom,
+                fc2_tma_b_tensor,
+                fc2_tma_b_atom,
+                fc2_tma_sfb_tensor,
+                fc2_tma_sfb_atom,
+                fc1_output_tma_atom,
+                fc1_output_tma_tensor,
+                fc2_output,
+                (experts, intermediate_gateup, hidden),
+                scheduler_expert_sizes,
+                peer_rank_ptr_mapper,
+                local_workspace,
+                shared_workspace,
+                fc1_alpha,
+                fc2_alpha,
+                fc1_norm_const,
+                fc1_bias,
+                fc2_bias,
+                hot_expert_weight_ready_flags,
+                hot_expert_weight_ready_generation,
+                (fc1_weight.iterator.toint(), fc1_weight_sf.iterator.toint()),
+                # Shared FC1's (tensor, atom) pairs, then shared FC2's atoms only (coordinates from the FC1 views).
+                *shared_tma_params[:8],
+                *shared_tma_params[9::2],
+                shared_fc1_output_tma_atom,
+                shared_fc1_output_tma_tensor,
+                shared_fc2_output_tma_atom,
+                shared_fc2_output_tma_tensor,
+                shared_fc2_output,
+            ).launch(
+                grid=grid,
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(*self.cluster_shape_mn, 1),
+                stream=stream,
+                min_blocks_per_mp=self.occupancy,
+                use_pdl=True,
+            )
+        else:
+            self._alt_variant.mainloop.materialize_codegen_members()
+            (
+                _, _, _, _, _, _, _, _,
+                alt_fc1_tma_b_atom,
+                alt_fc1_tma_sfb_tensor,
+                alt_fc1_tma_sfb_atom,
+                alt_fc2_tma_b_tensor,
+                alt_fc2_tma_b_atom,
+                alt_fc2_tma_sfb_tensor,
+                alt_fc2_tma_sfb_atom,
+            ) = self._alt_variant.mainloop.prepare_tma_load_params(
+                fc1_a=fc1_a, fc1_b=fc1_b, fc1_sfa=fc1_sfa, fc1_sfb=fc1_sfb,
+                fc2_a=fc2_a, fc2_b=fc2_b, fc2_sfa=fc2_sfa, fc2_sfb=fc2_sfb,
+            )
+            (alt_fc1_output_tma_atom, alt_fc1_output_tma_tensor, _, _) = self._alt_variant.epilogue.prepare_tma_store_params(
+                fc1_output_gemm, fc2_output
+            )
+            self._kernel_adaptive(
+                fc1_tma_a_tensor, fc1_tma_a_atom, fc1_tma_sfa_tensor, fc1_tma_sfa_atom,
+                fc2_tma_a_tensor, fc2_tma_a_atom, fc2_tma_sfa_tensor, fc2_tma_sfa_atom,
+                fc1_tma_b_atom, fc1_tma_sfb_tensor, fc1_tma_sfb_atom,
+                fc2_tma_b_tensor, fc2_tma_b_atom, fc2_tma_sfb_tensor, fc2_tma_sfb_atom,
+                fc1_output_tma_atom, fc1_output_tma_tensor,
+                alt_fc1_tma_b_atom, alt_fc1_tma_sfb_tensor, alt_fc1_tma_sfb_atom,
+                alt_fc2_tma_b_tensor, alt_fc2_tma_b_atom, alt_fc2_tma_sfb_tensor, alt_fc2_tma_sfb_atom,
+                alt_fc1_output_tma_atom, alt_fc1_output_tma_tensor,
+                fc2_output, (experts, intermediate_gateup, hidden), scheduler_expert_sizes,
+                peer_rank_ptr_mapper, local_workspace, shared_workspace,
+                fc1_alpha, fc2_alpha, fc1_norm_const, fc1_bias, fc2_bias,
+                hot_expert_weight_ready_flags, hot_expert_weight_ready_generation,
+                (fc1_weight.iterator.toint(), fc1_weight_sf.iterator.toint()),
+            ).launch(
+                grid=grid,
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(*self.cluster_shape_mn, 1),
+                stream=stream,
+                min_blocks_per_mp=self.occupancy,
+                use_pdl=True,
+            )
+        if cutlass.const_expr(not self.reduce_topk_in_kernel and not self.skip_topk_reduce):
             reduce_scores = None if cutlass.const_expr(self.apply_topk_at_fc1) else topk_scores
             self._topk_reduce(
                 pre_reduced_activation,
@@ -2277,6 +2481,894 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                             # write here (the ready counters) is never reset.
                             self.tail.advance_epoch(self._device_workspace, epoch)
                     iket.range_pop()
+
+        self._device_workspace.remove_device_members()
+
+
+
+
+    @cute.kernel
+    def _kernel_gated(
+        self,
+        fc1_tma_a_tensor: cute.Tensor,
+        fc1_tma_a_atom: cute.CopyAtom,
+        fc1_tma_sfa_tensor: cute.Tensor,
+        fc1_tma_sfa_atom: cute.CopyAtom,
+        fc2_tma_a_tensor: cute.Tensor,
+        fc2_tma_a_atom: cute.CopyAtom,
+        fc2_tma_sfa_tensor: cute.Tensor,
+        fc2_tma_sfa_atom: cute.CopyAtom,
+        fc1_tma_b_atom: cute.CopyAtom,
+        fc1_tma_sfb_tensor: cute.Tensor,
+        fc1_tma_sfb_atom: cute.CopyAtom,
+        fc2_tma_b_tensor: cute.Tensor,
+        fc2_tma_b_atom: cute.CopyAtom,
+        fc2_tma_sfb_tensor: cute.Tensor,
+        fc2_tma_sfb_atom: cute.CopyAtom,
+        fc1_output_tma_atom: cute.CopyAtom,
+        fc1_output_tma_tensor: cute.Tensor,
+        fc2_output: cute.Tensor,
+        actual_expert_shape: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
+        # Per-expert sizes in the order the scheduler walks them, which is the
+        # slot order rather than the expert order.
+        scheduler_expert_sizes: cute.Tensor,
+        peer_rank_ptr_mapper: SymmetricBufferDevice,
+        local_workspace: cute.Pointer,
+        shared_workspace: cute.Pointer,
+        fc1_alpha: Optional[cute.Tensor],
+        fc2_alpha: Optional[cute.Tensor],
+        fc1_norm_const: Optional[cute.Tensor],
+        fc1_bias: Optional[cute.Tensor],
+        fc2_bias: Optional[cute.Tensor],
+        hot_expert_weight_ready_flags: Optional[cute.Pointer],
+        hot_expert_weight_ready_generation: Optional[cutlass.Uint64],
+        weight_bases: Tuple[Int64, Int64],
+        # Shared expert operands (all None when disabled).
+        shared_fc1_tma_a_tensor: Optional[cute.Tensor],
+        shared_fc1_tma_a_atom: Optional[cute.CopyAtom],
+        shared_fc1_tma_sfa_tensor: Optional[cute.Tensor],
+        shared_fc1_tma_sfa_atom: Optional[cute.CopyAtom],
+        shared_fc1_tma_b_tensor: Optional[cute.Tensor],
+        shared_fc1_tma_b_atom: Optional[cute.CopyAtom],
+        shared_fc1_tma_sfb_tensor: Optional[cute.Tensor],
+        shared_fc1_tma_sfb_atom: Optional[cute.CopyAtom],
+        shared_fc2_tma_a_atom: Optional[cute.CopyAtom],
+        shared_fc2_tma_sfa_atom: Optional[cute.CopyAtom],
+        shared_fc2_tma_b_atom: Optional[cute.CopyAtom],
+        shared_fc2_tma_sfb_atom: Optional[cute.CopyAtom],
+        shared_fc1_output_tma_atom: Optional[cute.CopyAtom],
+        shared_fc1_output_tma_tensor: Optional[cute.Tensor],
+        shared_fc2_output_tma_atom: Optional[cute.CopyAtom],
+        shared_fc2_output_tma_tensor: Optional[cute.Tensor],
+        shared_fc2_output: Optional[cute.Tensor],
+    ):
+        """Compose scheduler, mainloop, epilogue, and the workspace tail reset."""
+        self._device_workspace.assign_device_members(local_workspace, shared_workspace)
+        _tidx, _, _ = cute.arch.thread_idx()
+        if cutlass.const_expr(self.runtime_tile_gate_role == "primary"):
+            if _tidx == Int32(0):
+                spin_wait(self._device_workspace.ptr(self.token_comm.sizes_ready_region), lambda v: v == Int32(1), scope="gpu", sleep_cycles=150)
+            cute.arch.sync_threads()
+        _choice = cute.arch.make_warp_uniform(self._device_workspace.tensor(self.token_comm.runtime_tile_choice_region)[Int32(0)])
+        _run_fc12 = (_choice == Int32(0)) if cutlass.const_expr(self.runtime_tile_gate_role == "primary") else (_choice != Int32(0))
+        if _run_fc12:
+            self._mainloop.materialize_codegen_members()
+            storage_type = self._smem_workspace.storage_class()
+            smem_allocator = utils.SmemAllocator()
+            storage = smem_allocator.allocate(storage_type)
+            smem_base = storage.buffer.data_ptr()
+            self._device_workspace.assign_device_members(local_workspace, shared_workspace)
+
+            fc1_done_counter = self._device_workspace.tensor(self.fc1_done_counter_region)
+            fc1_output_sf_storage = self._device_workspace.tensor(self.fc1_output_sf_region)
+            if cutlass.const_expr(isinstance(self.hidden_size, int)):
+                hidden = self.hidden_size
+            else:
+                hidden = actual_expert_shape[2]
+            if cutlass.const_expr(isinstance(self.intermediate_gateup_size, int)):
+                intermediate_gateup = self.intermediate_gateup_size
+            else:
+                intermediate_gateup = actual_expert_shape[1]
+            fc1_output_sf = cute.make_tensor(
+                fc1_output_sf_storage.iterator,
+                blockscaled_utils.tile_atom_to_shape_SF(
+                    (fc1_output_sf_storage.shape[0], intermediate_gateup // 2, cutlass.Int32(1)), self.epilogue.sf_vec_size
+                ),
+            )
+            shared_fc1_done_counter_pointer, shared_fc2_spin_threshold = self._shared_counter_bindings()
+
+            thread_idx, _, _ = cute.arch.thread_idx()
+            warp_idx = cute.arch.make_warp_uniform(thread_idx // 32)
+            block_idx = cute.arch.block_idx()
+            cta_rank_in_cluster = cute.arch.block_idx_in_cluster()
+            cta_coord_in_cluster = (
+                cta_rank_in_cluster % self.cluster_shape_mn[0],
+                cta_rank_in_cluster // self.cluster_shape_mn[0],
+                cutlass.Int32(0),
+            )
+            linear_cta_idx = cta_rank_in_cluster + block_idx[2] * Int32(self.cluster_size)
+
+            token_src_metadata = self.token_comm.token_src_metadata_tensor(self._device_workspace)
+            gather_index = self.token_comm.gather_index_tensor(self._device_workspace)
+            pool_topk_scores = self.token_comm.fc1_topk_scores_tensor(self._device_workspace)
+
+            # Under the split-depth plan the weights and the tokens ride separate
+            # pipelines of different depth; under the shared plan `token_pipeline` is
+            # the same object, so every role below reads the same as it did before.
+            if cutlass.const_expr(self._mainloop.uses_asymmetric_ab_stages):
+                ab_pipeline = self._mainloop.create_weight_pipeline(self._smem_workspace, smem_base)
+                token_pipeline = self._mainloop.create_token_pipeline(self._smem_workspace, smem_base)
+            else:
+                ab_pipeline = self._mainloop.create_ab_pipeline(self._smem_workspace, smem_base)
+                token_pipeline = ab_pipeline
+            tma_a_pipeline_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Producer, self._mainloop.num_weight_ab_stages
+            )
+            tma_b_pipeline_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Producer, self._mainloop.num_token_ab_stages
+            )
+            gather_b_pipeline_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Producer, self._mainloop.num_token_ab_stages
+            )
+            mma_pipeline_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Consumer, self._mainloop.num_weight_ab_stages
+            )
+            mma_token_pipeline_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Consumer, self._mainloop.num_token_ab_stages
+            )
+            acc_pipeline = self._mainloop.create_acc_pipeline(self._smem_workspace, smem_base)
+            tmem_allocator = self._mainloop.create_tmem_allocator(
+                self._smem_workspace, smem_base, allocator_warp_id=self.epilogue_warp_ids[0]
+            )
+            # The scheduler enumerates slots; the extension maps a slot to its expert through this remap, and so
+            # does the expert_half scheduler to tell which die owns a slot.
+            expert_remap = self.token_comm.slot_to_expert_tensor(self._device_workspace)
+            die = None
+            if cutlass.const_expr(self.die_aware != "off"):
+                # %locality_domain_id is the die of this CTA's SM; a cluster lies within one GPC, so within one die.
+                die = cute.arch.make_warp_uniform(cute.arch.locality_domain_id())
+            self.scheduler.assign_device_members(
+                expert_token_sizes=scheduler_expert_sizes,
+                block_idx=block_idx,
+                smem_workspace=self._smem_workspace,
+                smem_base=smem_base,
+                device_workspace=self._device_workspace,
+                expert_remap=expert_remap,
+                die=die,
+            )
+            scheduler = self.scheduler
+
+            fc2_spin_threshold = (intermediate_gateup + self._mainloop.cta_tile_m - 1) // self._mainloop.cta_tile_m
+            # No FC1 ready counter: readiness is published per rank, not per tile, and
+            # the waits below cover it once per warp.
+            helper_weight_ready_gate = None
+            if cutlass.const_expr(self.helper_expert_count > 0):
+                helper_weight_ready_gate = make_helper_weight_ready_generation_gate(
+                    memory_slot_count=self.local_expert_count,
+                    helper_count=self.helper_expert_count,
+                    source_count=self.world_size,
+                    terminal_flags=hot_expert_weight_ready_flags,
+                    expected_generation=hot_expert_weight_ready_generation,
+                )
+            kernel_extension = BlockScaledSwapAbFc12Extension(
+                sf_vec_size=self.sf_vec_size,
+                fc1_done_counter_pointer=fc1_done_counter.iterator,
+                fc2_spin_threshold=fc2_spin_threshold,
+                fc1_ready_counter_pointer=None,
+                expert_remap=expert_remap,
+                n_split=self.n_split,
+                local_expert_count=self.local_expert_count,
+                fc1_half_cta_tiles=(self._n_split_half_rows(self.intermediate_gateup_size) if self.n_split else self.intermediate_gateup_size // 2) // self._mainloop.cta_tile_m,
+                fc2_half_cta_tiles=(self._n_split_half_rows(self.hidden_size) if self.n_split else self.hidden_size // 2) // self._mainloop.cta_tile_m,
+                shared_fc1_done_counter_pointer=shared_fc1_done_counter_pointer,
+                shared_fc2_spin_threshold=shared_fc2_spin_threshold,
+            )
+            optional_epilogue_args = GatedActEpilogueArgs(
+                fc1_alpha=fc1_alpha,
+                fc2_alpha=fc2_alpha,
+                fc1_norm_const=fc1_norm_const,
+                topk_scores=pool_topk_scores,
+                fc1_bias=fc1_bias,
+                fc2_bias=fc2_bias,
+            )
+            shared_kernel_extension, shared_epilogue_bindings = self._shared_device_bindings(
+                kernel_extension,
+                shared_fc1_output_tma_atom,
+                shared_fc1_output_tma_tensor,
+                shared_fc2_output_tma_atom,
+                shared_fc2_output_tma_tensor,
+                shared_fc2_output,
+            )
+
+            tma_a_progress = self._smem_workspace.ptr(self.tma_a_progress_region, smem_base)
+            if warp_idx == self.scheduler_warp_id:
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_init(tma_a_progress, 1)
+            cute.arch.mbarrier_init_fence()
+            pipeline_init_arrive(cluster_shape_mn=self.cluster_shape_mn, is_relaxed=True)
+            self._mainloop.assign_device_members(
+                self._smem_workspace, smem_base, cta_coord_in_cluster, hidden, intermediate_gateup
+            )
+            pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
+
+            if warp_idx == self.scheduler_warp_id:
+                cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+                iket.range_push("genphase.scheduler")
+                published = Int32(0)
+                if cutlass.const_expr(self.shared_expert):
+                    # The shared FC1 and early shared FC2 units need no expert sizes: they run ahead of W3.
+                    iket.range_push("scheduler.shared_prologue")
+                    shared_tile = scheduler.gen_next_shared_work()
+                    while shared_tile.is_valid_tile:
+                        scheduler.publish_work(kernel_extension.prepare_work_tile(shared_tile))
+                        published = published + Int32(1)
+                        self._wait_claim_gate(tma_a_progress, published)
+                        shared_tile = scheduler.gen_next_shared_work()
+                    iket.range_pop()
+                # The decode scheduler has no expert-sizes gate of its own: wait for the published sizes here.
+                iket.range_push("scheduler.wait_sizes_ready")
+                spin_wait(
+                    self._device_workspace.ptr(self.token_comm.sizes_ready_region),
+                    lambda value: value == Int32(1),
+                    scope="gpu",
+                    sleep_cycles=150,
+                )
+                iket.range_pop()
+                if cutlass.const_expr(self.decode_lead is not None):
+                    # Mandatory for a decode lead: the exact layout's K per stream (decode scheduler docstring), once,
+                    # all lanes, before the first claim. Without a lead: no code.
+                    iket.range_push("scheduler.stream_token_blocks")
+                    scheduler.compute_stream_token_blocks()
+                    iket.range_pop()
+                iket.range_push("scheduler.gen_work")
+                work_tile = scheduler.gen_next_work()
+                iket.range_pop()
+                helper_ready_latched = Int32(0)
+                while work_tile.is_valid_tile:
+                    iket.range_push("scheduler.publish_work")
+                    prepared_tile = kernel_extension.prepare_work_tile(work_tile)
+                    if cutlass.const_expr(helper_weight_ready_gate is not None):
+                        helper_ready_latched = helper_weight_ready_gate.wait_before_first_helper_publish(
+                            prepared_tile.expert_idx, helper_ready_latched
+                        )
+                    scheduler.publish_work(prepared_tile)
+                    published = published + Int32(1)
+                    iket.range_pop()
+                    # Unit j is claimed once TMA-A has opened the gate on unit j - 1 (waiting from unit 1 keeps the parity
+                    # exact): at most one unit of lookahead for the weight stream (less with a late gate), and claims in
+                    # start order.
+                    if cutlass.const_expr(self.claim_gate_enabled):
+                        if published >= Int32(1):
+                            self._wait_claim_gate(tma_a_progress, published)
+                    iket.range_push("scheduler.gen_work")
+                    work_tile = scheduler.gen_next_work()
+                    iket.range_pop()
+                iket.range_push("scheduler.publish_tail")
+                scheduler.publish_work(work_tile)
+                scheduler.produce_tail()
+                # Drain peers' DSMEM arrives before the leader can exit; see finish_claim_channel.
+                scheduler.finish_claim_channel()
+                iket.range_pop()
+                iket.range_pop()
+
+            if warp_idx == self.tma_a_warp_id:
+                cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+                iket.range_push("genphase.tma_a")
+                sched_consumer = scheduler.make_consumer()
+                self._mainloop.run_tma_a(
+                    fc1_tma_a_tensor=fc1_tma_a_tensor,
+                    fc1_tma_a_atom=fc1_tma_a_atom,
+                    fc1_tma_sfa_tensor=fc1_tma_sfa_tensor,
+                    fc1_tma_sfa_atom=fc1_tma_sfa_atom,
+                    fc2_tma_a_tensor=fc2_tma_a_tensor,
+                    fc2_tma_a_atom=fc2_tma_a_atom,
+                    fc2_tma_sfa_tensor=fc2_tma_sfa_tensor,
+                    fc2_tma_sfa_atom=fc2_tma_sfa_atom,
+                    ab_pipeline=ab_pipeline,
+                    ab_pipeline_state=tma_a_pipeline_state,
+                    sched_consumer=sched_consumer,
+                    kernel_extension=kernel_extension,
+                    trigger_dependents_when_drained=not self.reduce_topk_in_kernel,
+                    progress_mbarrier=tma_a_progress if self.claim_gate_enabled else None,
+                    late_claim_gate_k_tiles=self.late_claim_gate_k_tiles,
+                    shared_fc1_tma_a_tensor=shared_fc1_tma_a_tensor,
+                    shared_fc1_tma_a_atom=shared_fc1_tma_a_atom,
+                    shared_fc1_tma_sfa_tensor=shared_fc1_tma_sfa_tensor,
+                    shared_fc1_tma_sfa_atom=shared_fc1_tma_sfa_atom,
+                    shared_fc2_tma_a_atom=shared_fc2_tma_a_atom,
+                    shared_fc2_tma_sfa_atom=shared_fc2_tma_sfa_atom,
+                    shared_kernel_extension=shared_kernel_extension,
+                )
+                iket.range_pop()
+
+            if warp_idx == self.tma_b_warp_id:
+                cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+                iket.range_push("genphase.tma_b")
+                sched_consumer = scheduler.make_consumer()
+                self._mainloop.run_tma_b(
+                    fc1_tma_sfb_tensor=fc1_tma_sfb_tensor,
+                    fc1_tma_sfb_atom=fc1_tma_sfb_atom,
+                    fc2_tma_b_tensor=fc2_tma_b_tensor,
+                    fc2_tma_b_atom=fc2_tma_b_atom,
+                    fc2_tma_sfb_tensor=fc2_tma_sfb_tensor,
+                    fc2_tma_sfb_atom=fc2_tma_sfb_atom,
+                    ab_pipeline=token_pipeline,
+                    ab_pipeline_state=tma_b_pipeline_state,
+                    sched_consumer=sched_consumer,
+                    kernel_extension=kernel_extension,
+                    fc1_done_counter_pointer=fc1_done_counter.iterator,
+                    fc2_spin_threshold=fc2_spin_threshold,
+                    fc1_sf_ready_pointer=self._device_workspace.ptr(self.token_comm.fc1_sf_ready_region),
+                    expert_sizes=self._device_workspace.tensor(self.token_comm.expert_sizes_region),
+                    fc1_sf_parts_per_block=self.token_comm.refine_parts_per_block,
+                    shared_fc1_tma_b_tensor=shared_fc1_tma_b_tensor,
+                    shared_fc1_tma_b_atom=shared_fc1_tma_b_atom,
+                    shared_fc1_tma_sfb_tensor=shared_fc1_tma_sfb_tensor,
+                    shared_fc1_tma_sfb_atom=shared_fc1_tma_sfb_atom,
+                    shared_fc2_tma_b_atom=shared_fc2_tma_b_atom,
+                    shared_fc2_tma_sfb_atom=shared_fc2_tma_sfb_atom,
+                    shared_kernel_extension=shared_kernel_extension,
+                    shared_fc1_done_counter_pointer=shared_fc1_done_counter_pointer,
+                    shared_fc2_spin_threshold=shared_fc2_spin_threshold,
+                )
+                iket.range_pop()
+
+            if warp_idx == self.mma_warp_id:
+                cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+                iket.range_push("genphase.mma")
+                sched_consumer = scheduler.make_consumer()
+                if cutlass.const_expr(self._mainloop.uses_asymmetric_ab_stages):
+                    self._mainloop.run_mma_asymmetric(
+                        tmem_allocator=tmem_allocator,
+                        weight_pipeline=ab_pipeline,
+                        weight_pipeline_state=mma_pipeline_state,
+                        token_pipeline=token_pipeline,
+                        token_pipeline_state=mma_token_pipeline_state,
+                        acc_pipeline=acc_pipeline,
+                        sched_consumer=sched_consumer,
+                    )
+                else:
+                    self._mainloop.run_mma(
+                        tmem_allocator=tmem_allocator,
+                        ab_pipeline=ab_pipeline,
+                        ab_pipeline_state=mma_pipeline_state,
+                        acc_pipeline=acc_pipeline,
+                        sched_consumer=sched_consumer,
+                    )
+                iket.range_pop()
+
+            if warp_idx < len(self.epilogue_warp_ids):
+                cute.arch.warpgroup_reg_alloc(self.epilogue_register_count)
+                iket.range_push("genphase.epilogue")
+                epilogue_ready_kwargs = {}
+                if cutlass.const_expr(self.epilogue_entry_prefetch_mb is not None):
+                    tmem_allocator.allocate(self._mainloop.num_tmem_alloc_cols)
+                    barrier_sync_unaligned(self._mainloop.tmem_allocation_barrier_id, 32 * (1 + self._mainloop.num_accumulator_consumer_warps_per_cta))
+                    self._prefetch_entry_from_epilogue(linear_cta_idx, warp_idx, weight_bases)
+                    if cutlass.const_expr(self.lazy_comm_waits):
+                        epilogue_ready_kwargs = dict(routed_ready_flag=self._metadata_ready_flag())
+                    else:
+                        wait_ready(self._metadata_ready_flag())
+                    sched_consumer = scheduler.make_consumer()
+                else:
+                    if cutlass.const_expr(self.lazy_comm_waits):
+                        epilogue_ready_kwargs = dict(routed_ready_flag=self._metadata_ready_flag())
+                    else:
+                        iket.range_push("epilogue.wait_metadata_ready")
+                        wait_ready(self._metadata_ready_flag())
+                        iket.range_pop()
+                    sched_consumer = scheduler.make_consumer()
+                    tmem_allocator.allocate(self._mainloop.num_tmem_alloc_cols)
+                    barrier_sync_unaligned(self._mainloop.tmem_allocation_barrier_id, 32 * (1 + self._mainloop.num_accumulator_consumer_warps_per_cta))
+                tmem_pointer = tmem_allocator.retrieve_ptr(self.acc_dtype)
+                self.epilogue.run(
+                    self._smem_workspace,
+                    smem_base,
+                    tmem_pointer,
+                    acc_pipeline,
+                    sched_consumer,
+                    kernel_extension,
+                    fc1_output_tma_atom,
+                    fc1_output_tma_tensor,
+                    fc1_output_sf,
+                    None,
+                    None,
+                    fc2_output,
+                    fc1_done_counter,
+                    thread_idx,
+                    token_src_metadata,
+                    None,
+                    None,
+                    peer_rank_ptr_mapper,
+                    optional_epilogue_args,
+                    shared=shared_epilogue_bindings,
+                    **epilogue_ready_kwargs,
+                )
+                tmem_allocator.relinquish_alloc_permit()
+                tmem_allocator.free(tmem_allocator.retrieve_ptr(self.acc_dtype), self._mainloop.num_tmem_alloc_cols)
+
+                iket.range_pop()
+
+            if (warp_idx >= Int32(self.gather_b_warp_ids[0])) & (warp_idx <= Int32(self.gather_b_warp_ids[-1])):
+                cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+                if cutlass.const_expr(self.epilogue_entry_prefetch_mb is None and self._start_prefetch_enabled and self._start_prefetch_on_idle_warp):
+                    # An inactive Gather-B warp issues the start prefetch, so the L2-prefetch / gather warp is not
+                    # delayed by it on its way to the sizes / metadata / payload waits.
+                    if warp_idx == Int32(self.gather_b_warp_ids[-1]):
+                        self._prefetch_leading_experts(linear_cta_idx, weight_bases)
+                # Every gather warp deallocates its registers; only the active ones (two at
+                # tile N 64, four otherwise) consume work and issue Gather4.
+                if warp_idx < Int32(self.gather_b_warp_ids[0] + self.active_gather_b_warp_count):
+                    iket.range_push("genphase.gather_b1")
+                    if cutlass.const_expr(
+                        self.epilogue_entry_prefetch_mb is None
+                        and self._start_prefetch_enabled
+                        and not self._start_prefetch_on_idle_warp
+                        and self.start_prefetch_experts is not None
+                    ):
+                        self._prefetch_leading_experts(
+                            linear_cta_idx, weight_bases, warp_idx - Int32(self.gather_b_warp_ids[0]), self.active_gather_b_warp_count
+                        )
+                    if warp_idx == Int32(self.gather_b_warp_ids[0]) and cutlass.const_expr(
+                        self.epilogue_entry_prefetch_mb is None and self.l2_prefetch_budget_bytes > 0 and not self.lazy_comm_waits
+                    ):
+                        iket.range_push("gather_b1.l2_prefetch")
+                        if cutlass.const_expr(
+                            self._start_prefetch_enabled
+                            and not self._start_prefetch_on_idle_warp
+                            and self.start_prefetch_experts is None
+                        ):
+                            self._prefetch_leading_experts(linear_cta_idx, weight_bases)
+                        spin_wait(
+                            self._device_workspace.ptr(self.token_comm.sizes_ready_region),
+                            lambda value: value == Int32(1),
+                            scope="gpu",
+                        )
+                        # Held until the metadata is ready: the weight stream then fills the idle
+                        # window before the first MMA instead of slowing the dispatch's
+                        # latency-bound memory round trips.
+                        wait_ready(self._metadata_ready_flag())
+                        self._prefetch_first_waves(linear_cta_idx, weight_bases)
+                        iket.range_pop()
+                    # Lazy-wait builds take the payload / metadata waits on the first routed FC1 tile instead.
+                    gather_ready_kwargs = {}
+                    if cutlass.const_expr(self.lazy_comm_waits):
+                        gather_ready_kwargs = dict(
+                            routed_input_ready_flag=self._payload_ready_flag(),
+                            routed_metadata_ready_flag=self._metadata_ready_flag(),
+                        )
+                    else:
+                        iket.range_push("gather_b1.wait_input_ready")
+                        # `gather_index` is local, published by this rank's sort workers.
+                        wait_ready(self._payload_ready_flag())
+                        wait_ready(self._metadata_ready_flag())
+                        iket.range_pop()
+                    sched_consumer = scheduler.make_consumer()
+                    self._mainloop.run_tma_gather_b1(
+                        fc1_tma_b_atom=fc1_tma_b_atom,
+                        gather_index=gather_index,
+                        ab_pipeline=token_pipeline,
+                        ab_pipeline_state=gather_b_pipeline_state,
+                        sched_consumer=sched_consumer,
+                        gather_warp_idx=warp_idx - Int32(self.gather_b_warp_ids[0]),
+                        **gather_ready_kwargs,
+                    )
+                    iket.range_pop()
+
+            # CTAs with no work can finish the epilogue before gather warps pass
+            # their readiness waits. Join every role before clearing those flags.
+            cute.arch.sync_threads()
+            # No CTA may leave while a cluster peer can still touch its shared memory: the
+            # scheduler's work-id broadcast releases, the pipelines' consumer releases and the
+            # multicast legs arrive on peer CTAs, and the last of them are issued after the
+            # peer's own last tile is done. A CTA pair with little or no work can finish its
+            # epilogue before then, and a remote operation on a CTA that has already exited
+            # faults (cluster target block not present). The tail below only touches global
+            # memory, so no cluster barrier follows it.
+            # Release / acquire (the defaults of barrier.cluster.arrive / wait): a relaxed
+            # arrive would order nothing, so a peer's remote mbarrier arrive issued before its
+            # arrive could still land after this CTA's wait returns.
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+            if warp_idx < len(self.epilogue_warp_ids):
+                epilogue_thread_count = 32 * len(self.epilogue_warp_ids)
+
+                # Every epilogue warp of this CTA has drained its stores; one arrival per CTA.
+                iket.range_push("tail.arrive")
+                cute.arch.barrier(barrier_id=self.tail_barrier_id, number_of_threads=epilogue_thread_count)
+                iket.range_pop()
+                # Release the top-k reduce launch: it is a programmatic dependent that waits
+                # for this grid's completion itself, so it can be resident before the tail ends.
+                cute.arch.griddepcontrol_launch_dependents()
+                if warp_idx == Int32(self.epilogue_warp_ids[0]):
+                    lane_idx = cute.arch.lane_idx()
+                    is_last = Int32(0)
+                    if lane_idx == Int32(0):
+                        if self.tail.arrive(self._device_workspace, Int32(self.promised_launchable_sm_count)):
+                            is_last = Int32(1)
+                    is_last = Int32(cute.arch.shuffle_sync(is_last, Int32(0)))
+                    if is_last != Int32(0):
+                        # The last arriver has acquired every other CTA's arrival, so nothing on
+                        # this rank reads the tail span any more: reset it, then advance the epoch
+                        # (in-kernel reduce: after meeting the peers).
+                        if cutlass.const_expr(self.lazy_comm_waits):
+                            # No CTA may have waited on the comm flags yet: drain them before the reset clears them.
+                            iket.range_push("tail.wait_comm_complete")
+                            wait_ready(self._payload_ready_flag())
+                            wait_ready(self._metadata_ready_flag())
+                            iket.range_pop()
+                        iket.range_push("tail.reset_workspace")
+                        self.tail.reset_tail_space(self._device_workspace, lane_idx, 32)
+                        cute.arch.sync_warp()
+                        iket.range_pop()
+                        iket.range_push("tail.nvlink_barrier")
+                        if lane_idx == Int32(0):
+                            epoch = self.tail.read_epoch(self._device_workspace)
+                            if cutlass.const_expr(self.reduce_topk_in_kernel):
+                                # Peers reduce-add straight into this rank's output, so the
+                                # call is complete only once every rank is through.
+                                self.tail.cross_rank_barrier(self._device_workspace, peer_rank_ptr_mapper, epoch)
+                            else:
+                                # The standalone reduce polls its cells itself, so nothing in this call waits for
+                                # the peers, and the peers have nothing to wait for either: the only state they
+                                # write here (the ready counters) is never reset.
+                                self.tail.advance_epoch(self._device_workspace, epoch)
+                        iket.range_pop()
+
+            self._device_workspace.remove_device_members()
+
+
+        else:
+            cute.arch.griddepcontrol_launch_dependents()
+            self._device_workspace.remove_device_members()
+
+    def _adaptive_smem_storage_class(self) -> type:
+        storage_bytes = max(
+            self._prim_variant.smem_workspace._total_bytes,
+            self._alt_variant.smem_workspace._total_bytes,
+            1,
+        )
+        base_alignment = max(
+            self._prim_variant.smem_workspace.base_alignment,
+            self._alt_variant.smem_workspace.base_alignment,
+        )
+
+        @cute.struct
+        class AdaptiveSmemStorage:
+            buffer: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Int8, storage_bytes],
+                base_alignment,
+            ]
+            choice_flag: cutlass.Int32
+
+        return AdaptiveSmemStorage
+
+    @cute.jit
+    def _run_adaptive_variant(
+        self,
+        variant: _AdaptiveTileVariant,
+        smem_base: cute.Pointer,
+        fc1_tma_a_tensor: cute.Tensor, fc1_tma_a_atom: cute.CopyAtom,
+        fc1_tma_sfa_tensor: cute.Tensor, fc1_tma_sfa_atom: cute.CopyAtom,
+        fc2_tma_a_tensor: cute.Tensor, fc2_tma_a_atom: cute.CopyAtom,
+        fc2_tma_sfa_tensor: cute.Tensor, fc2_tma_sfa_atom: cute.CopyAtom,
+        fc1_tma_b_atom: cute.CopyAtom, fc1_tma_sfb_tensor: cute.Tensor, fc1_tma_sfb_atom: cute.CopyAtom,
+        fc2_tma_b_tensor: cute.Tensor, fc2_tma_b_atom: cute.CopyAtom,
+        fc2_tma_sfb_tensor: cute.Tensor, fc2_tma_sfb_atom: cute.CopyAtom,
+        fc1_output_tma_atom: cute.CopyAtom, fc1_output_tma_tensor: cute.Tensor,
+        fc2_output: cute.Tensor,
+        fc1_done_counter: cute.Tensor,
+        fc1_output_sf: cute.Tensor,
+        hidden, intermediate_gateup,
+        scheduler_expert_sizes: cute.Tensor,
+        peer_rank_ptr_mapper: SymmetricBufferDevice,
+        fc1_alpha, fc2_alpha, fc1_norm_const, fc1_bias, fc2_bias,
+        hot_expert_weight_ready_flags, hot_expert_weight_ready_generation,
+        weight_bases: Tuple[Int64, Int64],
+        thread_idx, warp_idx, block_idx, cta_rank_in_cluster, cta_coord_in_cluster, linear_cta_idx,
+        token_src_metadata, gather_index, pool_topk_scores, expert_remap,
+    ):
+
+        if cutlass.const_expr(variant.mainloop.uses_asymmetric_ab_stages):
+            ab_pipeline = variant.mainloop.create_weight_pipeline(variant.smem_workspace, smem_base)
+            token_pipeline = variant.mainloop.create_token_pipeline(variant.smem_workspace, smem_base)
+        else:
+            ab_pipeline = variant.mainloop.create_ab_pipeline(variant.smem_workspace, smem_base)
+            token_pipeline = ab_pipeline
+        tma_a_pipeline_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, variant.mainloop.num_weight_ab_stages)
+        tma_b_pipeline_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, variant.mainloop.num_token_ab_stages)
+        gather_b_pipeline_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, variant.mainloop.num_token_ab_stages)
+        mma_pipeline_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, variant.mainloop.num_weight_ab_stages)
+        mma_token_pipeline_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, variant.mainloop.num_token_ab_stages)
+        acc_pipeline = variant.mainloop.create_acc_pipeline(variant.smem_workspace, smem_base)
+        tmem_allocator = variant.mainloop.create_tmem_allocator(variant.smem_workspace, smem_base, allocator_warp_id=self.epilogue_warp_ids[0])
+        die = None
+        if cutlass.const_expr(self.die_aware != "off"):
+            die = cute.arch.make_warp_uniform(cute.arch.locality_domain_id())
+        variant.scheduler.assign_device_members(
+            expert_token_sizes=scheduler_expert_sizes,
+            block_idx=block_idx,
+            smem_workspace=variant.smem_workspace,
+            smem_base=smem_base,
+            device_workspace=self._device_workspace,
+            expert_remap=expert_remap,
+            die=die,
+        )
+        fc2_spin_threshold = (intermediate_gateup + variant.mainloop.cta_tile_m - 1) // variant.mainloop.cta_tile_m
+        kernel_extension = BlockScaledSwapAbFc12Extension(
+            sf_vec_size=self.sf_vec_size,
+            fc1_done_counter_pointer=fc1_done_counter.iterator,
+            fc2_spin_threshold=fc2_spin_threshold,
+            fc1_ready_counter_pointer=None,
+            expert_remap=expert_remap,
+            n_split=self.n_split,
+            local_expert_count=self.local_expert_count,
+            fc1_half_cta_tiles=(self._n_split_half_rows(self.intermediate_gateup_size) if self.n_split else self.intermediate_gateup_size // 2) // variant.mainloop.cta_tile_m,
+            fc2_half_cta_tiles=(self._n_split_half_rows(self.hidden_size) if self.n_split else self.hidden_size // 2) // variant.mainloop.cta_tile_m,
+            shared_fc1_done_counter_pointer=None,
+            shared_fc2_spin_threshold=None,
+        )
+        optional_epilogue_args = GatedActEpilogueArgs(
+            fc1_alpha=fc1_alpha, fc2_alpha=fc2_alpha, fc1_norm_const=fc1_norm_const,
+            topk_scores=pool_topk_scores, fc1_bias=fc1_bias, fc2_bias=fc2_bias,
+        )
+
+        tma_a_progress = variant.smem_workspace.ptr(self.tma_a_progress_region, smem_base)
+        if warp_idx == self.scheduler_warp_id:
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_init(tma_a_progress, 1)
+        cute.arch.mbarrier_init_fence()
+        pipeline_init_arrive(cluster_shape_mn=self.cluster_shape_mn, is_relaxed=True)
+        variant.mainloop.assign_device_members(variant.smem_workspace, smem_base, cta_coord_in_cluster, hidden, intermediate_gateup)
+        pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
+
+        if warp_idx == self.scheduler_warp_id:
+            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+            scheduler = variant.scheduler
+            published = Int32(0)
+            if cutlass.const_expr(variant.decode_lead is not None):
+                scheduler.compute_stream_token_blocks()
+            work_tile = scheduler.gen_next_work()
+            while work_tile.is_valid_tile:
+                prepared_tile = kernel_extension.prepare_work_tile(work_tile)
+                scheduler.publish_work(prepared_tile)
+                published = published + Int32(1)
+                if cutlass.const_expr(self.claim_gate_enabled):
+                    if published >= Int32(1):
+                        self._wait_claim_gate(tma_a_progress, published)
+                work_tile = scheduler.gen_next_work()
+            scheduler.publish_work(work_tile)
+            scheduler.produce_tail()
+            scheduler.finish_claim_channel()
+
+        if warp_idx == self.tma_a_warp_id:
+            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+            sched_consumer = variant.scheduler.make_consumer()
+            variant.mainloop.run_tma_a(
+                fc1_tma_a_tensor=fc1_tma_a_tensor, fc1_tma_a_atom=fc1_tma_a_atom,
+                fc1_tma_sfa_tensor=fc1_tma_sfa_tensor, fc1_tma_sfa_atom=fc1_tma_sfa_atom,
+                fc2_tma_a_tensor=fc2_tma_a_tensor, fc2_tma_a_atom=fc2_tma_a_atom,
+                fc2_tma_sfa_tensor=fc2_tma_sfa_tensor, fc2_tma_sfa_atom=fc2_tma_sfa_atom,
+                ab_pipeline=ab_pipeline, ab_pipeline_state=tma_a_pipeline_state,
+                sched_consumer=sched_consumer, kernel_extension=kernel_extension,
+                trigger_dependents_when_drained=not self.reduce_topk_in_kernel,
+                progress_mbarrier=tma_a_progress if self.claim_gate_enabled else None,
+                late_claim_gate_k_tiles=self.late_claim_gate_k_tiles,
+            )
+
+        if warp_idx == self.tma_b_warp_id:
+            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+            sched_consumer = variant.scheduler.make_consumer()
+            variant.mainloop.run_tma_b(
+                fc1_tma_sfb_tensor=fc1_tma_sfb_tensor, fc1_tma_sfb_atom=fc1_tma_sfb_atom,
+                fc2_tma_b_tensor=fc2_tma_b_tensor, fc2_tma_b_atom=fc2_tma_b_atom,
+                fc2_tma_sfb_tensor=fc2_tma_sfb_tensor, fc2_tma_sfb_atom=fc2_tma_sfb_atom,
+                ab_pipeline=token_pipeline, ab_pipeline_state=tma_b_pipeline_state,
+                sched_consumer=sched_consumer, kernel_extension=kernel_extension,
+                fc1_done_counter_pointer=fc1_done_counter.iterator,
+                fc2_spin_threshold=fc2_spin_threshold,
+                fc1_sf_ready_pointer=self._device_workspace.ptr(self.token_comm.fc1_sf_ready_region),
+                expert_sizes=self._device_workspace.tensor(self.token_comm.expert_sizes_region),
+                fc1_sf_parts_per_block=self.token_comm.refine_parts_per_block,
+            )
+
+        if warp_idx == self.mma_warp_id:
+            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+            sched_consumer = variant.scheduler.make_consumer()
+            if cutlass.const_expr(variant.mainloop.uses_asymmetric_ab_stages):
+                variant.mainloop.run_mma_asymmetric(
+                    tmem_allocator=tmem_allocator, weight_pipeline=ab_pipeline,
+                    weight_pipeline_state=mma_pipeline_state, token_pipeline=token_pipeline,
+                    token_pipeline_state=mma_token_pipeline_state, acc_pipeline=acc_pipeline,
+                    sched_consumer=sched_consumer,
+                )
+            else:
+                variant.mainloop.run_mma(
+                    tmem_allocator=tmem_allocator, ab_pipeline=ab_pipeline,
+                    ab_pipeline_state=mma_pipeline_state, acc_pipeline=acc_pipeline,
+                    sched_consumer=sched_consumer,
+                )
+
+        if warp_idx < len(self.epilogue_warp_ids):
+            cute.arch.warpgroup_reg_alloc(self.epilogue_register_count)
+            tmem_allocator.allocate(variant.mainloop.num_tmem_alloc_cols)
+            barrier_sync_unaligned(variant.mainloop.tmem_allocation_barrier_id, 32 * (1 + variant.mainloop.num_accumulator_consumer_warps_per_cta))
+            epilogue_ready_kwargs = {}
+            if cutlass.const_expr(self.lazy_comm_waits):
+                epilogue_ready_kwargs = dict(routed_ready_flag=self._metadata_ready_flag())
+            else:
+                wait_ready(self._metadata_ready_flag())
+            sched_consumer = variant.scheduler.make_consumer()
+            tmem_pointer = tmem_allocator.retrieve_ptr(self.acc_dtype)
+            variant.epilogue.run(
+                variant.smem_workspace, smem_base, tmem_pointer, acc_pipeline, sched_consumer, kernel_extension,
+                fc1_output_tma_atom, fc1_output_tma_tensor, fc1_output_sf,
+                None, None, fc2_output, fc1_done_counter, thread_idx, token_src_metadata,
+                None, None, peer_rank_ptr_mapper, optional_epilogue_args,
+                shared=None, **epilogue_ready_kwargs,
+            )
+            tmem_allocator.relinquish_alloc_permit()
+            tmem_allocator.free(tmem_allocator.retrieve_ptr(self.acc_dtype), variant.mainloop.num_tmem_alloc_cols)
+
+        if (warp_idx >= Int32(self.gather_b_warp_ids[0])) & (warp_idx <= Int32(self.gather_b_warp_ids[-1])):
+            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+            if warp_idx < Int32(self.gather_b_warp_ids[0] + variant.active_gather_b_warp_count):
+                gather_ready_kwargs = {}
+                if cutlass.const_expr(self.lazy_comm_waits):
+                    gather_ready_kwargs = dict(
+                        routed_input_ready_flag=self._payload_ready_flag(),
+                        routed_metadata_ready_flag=self._metadata_ready_flag(),
+                    )
+                else:
+                    wait_ready(self._payload_ready_flag())
+                    wait_ready(self._metadata_ready_flag())
+                sched_consumer = variant.scheduler.make_consumer()
+                variant.mainloop.run_tma_gather_b1(
+                    fc1_tma_b_atom=fc1_tma_b_atom, gather_index=gather_index,
+                    ab_pipeline=token_pipeline, ab_pipeline_state=gather_b_pipeline_state,
+                    sched_consumer=sched_consumer,
+                    gather_warp_idx=warp_idx - Int32(self.gather_b_warp_ids[0]),
+                    **gather_ready_kwargs,
+                )
+
+    @cute.kernel
+    def _kernel_adaptive(
+        self,
+        fc1_tma_a_tensor: cute.Tensor, fc1_tma_a_atom: cute.CopyAtom,
+        fc1_tma_sfa_tensor: cute.Tensor, fc1_tma_sfa_atom: cute.CopyAtom,
+        fc2_tma_a_tensor: cute.Tensor, fc2_tma_a_atom: cute.CopyAtom,
+        fc2_tma_sfa_tensor: cute.Tensor, fc2_tma_sfa_atom: cute.CopyAtom,
+        fc1_tma_b_atom: cute.CopyAtom, fc1_tma_sfb_tensor: cute.Tensor, fc1_tma_sfb_atom: cute.CopyAtom,
+        fc2_tma_b_tensor: cute.Tensor, fc2_tma_b_atom: cute.CopyAtom,
+        fc2_tma_sfb_tensor: cute.Tensor, fc2_tma_sfb_atom: cute.CopyAtom,
+        fc1_output_tma_atom: cute.CopyAtom, fc1_output_tma_tensor: cute.Tensor,
+        alt_fc1_tma_b_atom: cute.CopyAtom, alt_fc1_tma_sfb_tensor: cute.Tensor, alt_fc1_tma_sfb_atom: cute.CopyAtom,
+        alt_fc2_tma_b_tensor: cute.Tensor, alt_fc2_tma_b_atom: cute.CopyAtom,
+        alt_fc2_tma_sfb_tensor: cute.Tensor, alt_fc2_tma_sfb_atom: cute.CopyAtom,
+        alt_fc1_output_tma_atom: cute.CopyAtom, alt_fc1_output_tma_tensor: cute.Tensor,
+        fc2_output: cute.Tensor,
+        actual_expert_shape: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
+        scheduler_expert_sizes: cute.Tensor,
+        peer_rank_ptr_mapper: SymmetricBufferDevice,
+        local_workspace: cute.Pointer,
+        shared_workspace: cute.Pointer,
+        fc1_alpha: Optional[cute.Tensor], fc2_alpha: Optional[cute.Tensor],
+        fc1_norm_const: Optional[cute.Tensor], fc1_bias: Optional[cute.Tensor], fc2_bias: Optional[cute.Tensor],
+        hot_expert_weight_ready_flags: Optional[cute.Pointer],
+        hot_expert_weight_ready_generation: Optional[cutlass.Uint64],
+        weight_bases: Tuple[Int64, Int64],
+    ):
+        """Single-kernel runtime-adaptive entry: 100% TokenComm<->FC12 PDL overlap + zero-tax tile_n switch."""
+        self._prim_variant.mainloop.materialize_codegen_members()
+        self._alt_variant.mainloop.materialize_codegen_members()
+        storage_type = self._adaptive_smem_storage_class()
+        smem_allocator = utils.SmemAllocator()
+        storage = smem_allocator.allocate(storage_type)
+        smem_base = storage.buffer.data_ptr()
+        self._device_workspace.assign_device_members(local_workspace, shared_workspace)
+
+        fc1_done_counter = self._device_workspace.tensor(self.fc1_done_counter_region)
+        fc1_output_sf_storage = self._device_workspace.tensor(self.fc1_output_sf_region)
+        hidden = self.hidden_size if cutlass.const_expr(isinstance(self.hidden_size, int)) else actual_expert_shape[2]
+        intermediate_gateup = self.intermediate_gateup_size if cutlass.const_expr(isinstance(self.intermediate_gateup_size, int)) else actual_expert_shape[1]
+        fc1_output_sf = cute.make_tensor(
+            fc1_output_sf_storage.iterator,
+            blockscaled_utils.tile_atom_to_shape_SF(
+                (fc1_output_sf_storage.shape[0], intermediate_gateup // 2, cutlass.Int32(1)), self.epilogue.sf_vec_size
+            ),
+        )
+
+        thread_idx, _, _ = cute.arch.thread_idx()
+        warp_idx = cute.arch.make_warp_uniform(thread_idx // 32)
+        block_idx = cute.arch.block_idx()
+        cta_rank_in_cluster = cute.arch.block_idx_in_cluster()
+        cta_coord_in_cluster = (
+            cta_rank_in_cluster % self.cluster_shape_mn[0],
+            cta_rank_in_cluster // self.cluster_shape_mn[0],
+            cutlass.Int32(0),
+        )
+        linear_cta_idx = cta_rank_in_cluster + block_idx[2] * Int32(self.cluster_size)
+
+        token_src_metadata = self.token_comm.token_src_metadata_tensor(self._device_workspace)
+        gather_index = self.token_comm.gather_index_tensor(self._device_workspace)
+        pool_topk_scores = self.token_comm.fc1_topk_scores_tensor(self._device_workspace)
+        expert_remap = self.token_comm.slot_to_expert_tensor(self._device_workspace)
+
+        # Overlap FC1 weight L2 entry prefetch with TokenComm BEFORE waiting on sizes_ready!
+        if cutlass.const_expr(self.epilogue_entry_prefetch_mb is not None):
+            if warp_idx < len(self.epilogue_warp_ids):
+                self._prefetch_entry_from_epilogue(linear_cta_idx, warp_idx, weight_bases)
+        elif cutlass.const_expr(self._start_prefetch_enabled):
+            if warp_idx == Int32(self.gather_b_warp_ids[-1]):
+                self._prefetch_leading_experts(linear_cta_idx, weight_bases)
+
+        if thread_idx == Int32(0):
+            spin_wait(
+                self._device_workspace.ptr(self.token_comm.sizes_ready_region),
+                lambda value: value == Int32(1),
+                scope="gpu",
+                sleep_cycles=150,
+            )
+        cute.arch.sync_threads()
+        use_alt = cute.arch.make_warp_uniform(
+            self._device_workspace.tensor(self.token_comm.runtime_tile_choice_region)[Int32(0)]
+        )
+
+        common_tail_args = (
+            fc2_output, fc1_done_counter, fc1_output_sf, hidden, intermediate_gateup,
+            scheduler_expert_sizes, peer_rank_ptr_mapper,
+            fc1_alpha, fc2_alpha, fc1_norm_const, fc1_bias, fc2_bias,
+            hot_expert_weight_ready_flags, hot_expert_weight_ready_generation, weight_bases,
+            thread_idx, warp_idx, block_idx, cta_rank_in_cluster, cta_coord_in_cluster, linear_cta_idx,
+            token_src_metadata, gather_index, pool_topk_scores, expert_remap,
+        )
+        if use_alt != Int32(0):
+            self._run_adaptive_variant(
+                self._alt_variant, smem_base,
+                fc1_tma_a_tensor, fc1_tma_a_atom, fc1_tma_sfa_tensor, fc1_tma_sfa_atom,
+                fc2_tma_a_tensor, fc2_tma_a_atom, fc2_tma_sfa_tensor, fc2_tma_sfa_atom,
+                alt_fc1_tma_b_atom, alt_fc1_tma_sfb_tensor, alt_fc1_tma_sfb_atom,
+                alt_fc2_tma_b_tensor, alt_fc2_tma_b_atom, alt_fc2_tma_sfb_tensor, alt_fc2_tma_sfb_atom,
+                alt_fc1_output_tma_atom, alt_fc1_output_tma_tensor,
+                *common_tail_args,
+            )
+        else:
+            self._run_adaptive_variant(
+                self._prim_variant, smem_base,
+                fc1_tma_a_tensor, fc1_tma_a_atom, fc1_tma_sfa_tensor, fc1_tma_sfa_atom,
+                fc2_tma_a_tensor, fc2_tma_a_atom, fc2_tma_sfa_tensor, fc2_tma_sfa_atom,
+                fc1_tma_b_atom, fc1_tma_sfb_tensor, fc1_tma_sfb_atom,
+                fc2_tma_b_tensor, fc2_tma_b_atom, fc2_tma_sfb_tensor, fc2_tma_sfb_atom,
+                fc1_output_tma_atom, fc1_output_tma_tensor,
+                *common_tail_args,
+            )
+
+        cute.arch.sync_threads()
+        cute.arch.cluster_arrive()
+        cute.arch.cluster_wait()
+        if warp_idx < len(self.epilogue_warp_ids):
+            epilogue_thread_count = 32 * len(self.epilogue_warp_ids)
+            cute.arch.barrier(barrier_id=self.tail_barrier_id, number_of_threads=epilogue_thread_count)
+            cute.arch.griddepcontrol_launch_dependents()
+            if warp_idx == Int32(self.epilogue_warp_ids[0]):
+                lane_idx = cute.arch.lane_idx()
+                is_last = Int32(0)
+                if lane_idx == Int32(0):
+                    if self.tail.arrive(self._device_workspace, Int32(self.promised_launchable_sm_count)):
+                        is_last = Int32(1)
+                is_last = Int32(cute.arch.shuffle_sync(is_last, Int32(0)))
+                if is_last != Int32(0):
+                    if cutlass.const_expr(self.lazy_comm_waits):
+                        wait_ready(self._payload_ready_flag())
+                        wait_ready(self._metadata_ready_flag())
+                    self.tail.reset_tail_space(self._device_workspace, lane_idx, 32)
+                    cute.arch.sync_warp()
+                    if lane_idx == Int32(0):
+                        epoch = self.tail.read_epoch(self._device_workspace)
+                        if cutlass.const_expr(self.reduce_topk_in_kernel):
+                            self.tail.cross_rank_barrier(self._device_workspace, peer_rank_ptr_mapper, epoch)
+                        else:
+                            self.tail.advance_epoch(self._device_workspace, epoch)
 
         self._device_workspace.remove_device_members()
 

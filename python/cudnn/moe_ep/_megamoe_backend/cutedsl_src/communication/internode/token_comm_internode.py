@@ -26,14 +26,25 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 from cutlass.cute.typing import AddressSpace
-from cutlass.cutlass_dsl import Boolean, Int32, Int64, Uint64
+from cutlass.cutlass_dsl import Boolean, Int32, Int64, Uint64, extract_mlir_values, new_from_mlir_values
 
 import dataclasses
 import functools
 
-from ...helpers.flag_batch import SysReleaseFlagBatchTracker
+from ...helpers.ptx_helpers import add_rn_bf16x2_words, cp_async_bulk_s2g, tma_load_1d
+from ...helpers.macro_batch import macro_batch_geometry
+from ...helpers.relay_implementation import relay_implementation
+from ...helpers.flag_batch import SysReleaseFlagBatchTracker, make_flag_batch_tracker
+from ...helpers.dsl_helpers import mark_alignment
 from ...helpers.iket_compat import iket
-from ...helpers.ptx_helpers import nanosleep, read_clock64, red_add_relaxed_sys_s32, stg_b64, stg_f32
+from ...helpers.ptx_helpers import (
+    read_globaltimer_ns,
+    nanosleep,
+    read_clock64,
+    red_add_relaxed_sys_s32,
+    stg_b64,
+    stg_f32,
+)
 from .lsa_peer_mapper import _device_trap
 from .router_internode import GIN_SIGNAL_OP_ADD
 from ..token_protocol import TokenSrcMetadata
@@ -42,9 +53,29 @@ from ...api import ImplDesc, OptionalRequirement, ProblemDesc
 from ...helpers.device_workspace import DeviceWorkspace
 from ...helpers.smem_workspace import SmemWorkspace
 from ...helpers.utils import ceil_div
-from ..nvlink_domain.token_comm import TokenCommArgs, TokenCommNonDeterministic
+from ..nvlink_domain.token_comm import TokenCommArgs, TokenCommNonDeterministic, _copy_atom
 from .node_local_barrier import NodeLocalNvlinkBarrier
 from .router_internode import InternodeMetadataRouter
+
+
+class _InputQueueState:
+    """Two monotonic cursors: expert, dense row, token/SF/ready-slot bases."""
+
+    def __init__(self, fields):
+        self.fields = tuple(fields)
+
+    def __extract_mlir_values__(self):
+        return [v for field in self.fields for v in extract_mlir_values(field)]
+
+    def __new_from_mlir_values__(self, values):
+        result = []
+        offset = 0
+        for field in self.fields:
+            count = len(extract_mlir_values(field))
+            result.append(new_from_mlir_values(field, values[offset:offset + count]))
+            offset += count
+        assert offset == len(values)
+        return type(self)(result)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -109,6 +140,36 @@ class _FanoutSysReleaseFlagBatchTracker(SysReleaseFlagBatchTracker):
                         red_add_relaxed_sys_s32(mirror_address + offsets[peer], Int32(1))
 
 
+
+    @cute.jit
+    def publish_local_fc2_arrival_gpu(self, expert_address: Int64, arrival_address: Int64,
+                                      target: Int32, next_phase: Int32):
+        # No early gather observes local-only tiles. Peer stores are drained
+        # before entry and published by the unchanged grid/node tail.
+        return self._make(flag_address=Int64(0), accumulated_flags=Int32(0), phase=next_phase)
+
+    @cute.jit
+    def publish_fc2_arrival_and_mirrors(self, expert_address: Int64, arrival_address: Int64,
+                                    target: Int32, mirror_address: Int64, next_phase: Int32):
+        # All stores are drained and CTA-synchronized before entry. Each task
+        # immediately contributes to a GPU acquire/release RMW chain. Writers
+        # are in this same fused-kernel memory synchronization domain.
+        if self.thread_idx == Int32(0):
+            arrival = cute.make_ptr(Int32, arrival_address, AddressSpace.gmem, assumed_align=4)
+            prior = cute.arch.atomic_add(arrival, Int32(1), sem="acq_rel", scope="gpu")
+            if prior == target - Int32(1):
+                # The final acquire imports every prior arrival's stores.
+                # Cumulativity carries them through this SYS release pattern
+                # to gather's existing system acquire. No next-task/phase wait.
+                cute.arch.fence_acq_rel_sys()
+                red_add_relaxed_sys_s32(expert_address, target)
+                offsets = (self.off0, self.off1, self.off2, self.off3, self.off4, self.off5, self.off6, self.off7)
+                for peer in cutlass.range_constexpr(self.fanout_ranks):
+                    red_add_relaxed_sys_s32(mirror_address + offsets[peer], target)
+        return self._make(flag_address=Int64(0), accumulated_flags=Int32(0), phase=next_phase)
+
+
+
 @functools.lru_cache(maxsize=None)
 def _fanout_tracker_class(fanout_ranks: int):
     if not 1 <= fanout_ranks <= 8:
@@ -169,20 +230,18 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
     # Relay warps -> transfer warps handoff before the tail: the tail's counter reset must not race the
     # relay group's combine (its completion counters and this rank's send counts are still in use).
     relay_done_barrier_id: ClassVar[int] = 15
-    # Rail barrier spin bound before trapping (about 30 s at 2 GHz): a hang here means a remote node
-    # never reached its tail, which is a protocol error, not a slow peer.
+    # Bound the spin in SM cycles so a missing peer at the tail triggers a trap.
     rail_barrier_timeout_cycles: ClassVar[int] = 60_000_000_000
     # Combine gather-reduce chunk: hidden elements per pass of one warp (32 per lane, 64 B BF16 per
     # top-k slot). 512 and 256 were measured neutral to worse at N2R4 and N4R8.
     combine_chunk_elements: ClassVar[int] = 1024
     # Per-CTA SMEM cache of the owners' fc2_done targets and "seen done" flags, indexed by node
     # expert (owner in node x experts + local expert): the gather decodes a route with SMEM reads
-    # instead of two NVLink round trips per top-k slot (phase stamps: 69 us of gather after the last
-    # FC2 tile at N4R8 against legacy's 8 us before the cache).
+    # instead of two NVLink round trips per top-k slot.
     relay_fc2_target_smem_region: ClassVar[str] = "internode.relay_smem.fc2_targets"
     relay_fc2_done_smem_region: ClassVar[str] = "internode.relay_smem.fc2_done"
     # Chunk groups per message in the gather: work item = (message, group); more groups = more NVLink
-    # round trips in flight per message across warps (IKET: about 3 us per 1024-element chunk).
+    # round trips in flight per message across warps.
     combine_gather_groups: ClassVar[int] = 4
     # Named barrier on which the relay warps arrive after the SMEM cache build and the epilogue warps
     # wait before joining the gather. Id 11 is the NVLink component's standalone_size_barrier_id,
@@ -197,14 +256,34 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
             **super().impl_desc_require(),
             "ranks_per_node": int,
             "enable_nccl_gin": bool,
+            "relay_implementation": OptionalRequirement(str),
+            "tile_queue_policy": OptionalRequirement(str),
+            "token_in_queue_policy": OptionalRequirement(str),
+            "macro_batch_mode": OptionalRequirement(str),
+            "macro_batch_size": OptionalRequirement(int),
             "relay_warp_count": OptionalRequirement(int),
             "fc2_done_release_scope": OptionalRequirement(str),
             "router_pack_cta_count": OptionalRequirement(int),
             "phase_stamps": OptionalRequirement(bool),
         }
 
+    def _make_router(self, problem_desc: ProblemDesc, impl_desc: ImplDesc):
+        return InternodeMetadataRouter(problem_desc, impl_desc)
+
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
         super().__init__(problem_desc, impl_desc)
+        self.relay_implementation = relay_implementation(impl_desc)
+        self.macro_batch_mode = impl_desc.get("macro_batch_mode", "off")
+        self.macro_batch_size = impl_desc.get("macro_batch_size", 8192)
+        self.macro_count, self.macro_chunks = macro_batch_geometry(
+            problem_desc["max_tokens_per_rank"], self.macro_batch_mode, self.macro_batch_size)
+        self.tile_queue_policy = impl_desc.get("tile_queue_policy", "fifo")
+        self.token_in_queue_policy = impl_desc.get(
+            "token_in_queue_policy", "relay_first" if self.tile_queue_policy == "relay_first" else "dense")
+        if self.token_in_queue_policy not in ("dense", "relay_first"):
+            raise ValueError("token_in_queue_policy must be dense or relay_first")
+        if self.token_in_queue_policy == "relay_first" and self.tile_queue_policy != "relay_first":
+            raise ValueError("relay-first token input requires tile_queue_policy=relay_first")
         self.ranks_per_node = impl_desc["ranks_per_node"]
         self.enable_nccl_gin = impl_desc["enable_nccl_gin"]
         self.relay_warp_count = impl_desc.get("relay_warp_count", 4 if self.enable_nccl_gin else 0)
@@ -212,8 +291,11 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         # mode keeps the GPU scope unless a test forces "sys".
         self._fc2_done_release_scope = impl_desc.get("fc2_done_release_scope", "sys" if self.enable_nccl_gin else "gpu")
         self._validate_internode_configuration()
-        # The node-scoped router that also builds the remote-node dispatch metadata (Steps 1/2).
-        self._router = InternodeMetadataRouter(problem_desc, impl_desc)
+        self.nccl_device_bitcode = None
+        if self.enable_nccl_gin:
+            from ...helpers.nccl_device_bitcode import use_inline_nccl_device_bitcode
+            self.nccl_device_bitcode = use_inline_nccl_device_bitcode(
+                mode="stock" if self.relay_implementation == "legacy" else None)
         # The all-rank barrier of the NVLink-domain protocol becomes a node-local barrier:
         # same sense-reversing scheme, peers = the ranks_per_node ranks of this rank's node.
         self._nvlink_barrier = NodeLocalNvlinkBarrier(
@@ -239,6 +321,16 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
             raise ValueError("More than one NVLink domain requires enable_nccl_gin.")
         if self.relay_warp_count > 0 and self.token_back_mode == "standalone_warps":
             raise ValueError("Relay warps 12-15 and token_back_mode='standalone_warps' both need warps 12-15.")
+        if self.num_nodes > 1 and self.token_back_mode != "epi_warps":
+            # The relay landing scatter lives in the direct FC2 epilogue.
+            # Dispatch token_back skips relay records and cannot replace it.
+            # Relay-first also elides local expert-completion increments used
+            # only by dispatch token_back. Reject this unsupported contract
+            # before a device launch can wait on missing rows or counters.
+            raise NotImplementedError(
+                "Internode relay requires token_back_mode='epi_warps'; dispatch token return "
+                "does not publish relay landing rows or the relay-first local completion contract."
+            )
         if self._fc2_done_release_scope not in ("gpu", "sys"):
             raise ValueError(f"fc2_done_release_scope must be 'gpu' or 'sys', got {self._fc2_done_release_scope!r}.")
         if self.enable_nccl_gin and self._fc2_done_release_scope != "sys":
@@ -272,6 +364,10 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
             f"comminode_rpn{self.ranks_per_node}_gin{int(self.enable_nccl_gin)}_relay{self.relay_warp_count}"
             f"_fc2{self._fc2_done_release_scope}_pack{self._router.router_pack_cta_count}"
             f"_stamps{int(self._router.phase_stamps)}"
+            + ("_legacy_v1" if self.relay_implementation == "legacy" else "")
+            + (f"_bc{self.nccl_device_bitcode['mode']}{self.nccl_device_bitcode['sha256'][:12]}" if self.nccl_device_bitcode else "")
+            + (f"_macro{self.macro_count}x{self.macro_batch_size}_{self.macro_batch_mode}_interonly_v4" if self.macro_batch_mode != "off" else "")
+            + ("_inputq_v1" if self.ready_first_token_in else "")
         )
 
     @property
@@ -400,6 +496,383 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         return self._router.fc1_topk_scores_tensor(device_workspace)
 
     @cute.jit
+    def token_in(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer) -> None:
+        if cutlass.const_expr(self.ready_first_token_in):
+            self._ready_first_token_in(smem_workspace, smem_base)
+        else:
+            TokenCommNonDeterministic.token_in(self, smem_workspace, smem_base)
+
+    @cute.jit
+    def _ready_first_token_in(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer) -> None:
+        """Wait for pushed metadata, then pull activation payloads into local pools."""
+        transfer_warp_idx = self._dispatch_warp_idx
+        dispatch_worker_idx = self._dispatch_worker_idx
+        lane_idx = self._lane_idx
+        global_warp_idx = dispatch_worker_idx
+        global_warp_count = Int32(self.dispatch_cta_count * self.dispatch_warp_count)
+
+        pool_expert_bases = self.pool_expert_base_tensor(self._device_workspace)
+        token_metadata_pointer = self.token_src_metadata_pointer(self._device_workspace)
+
+        iket.range_push("token_in.wait_sizes_ready")
+        self.wait_for_sizes_ready(self._device_workspace)
+        iket.range_pop()
+        iket.range_push("token_in.stage_sizes")
+        owned_sizes = smem_workspace.tensor(self.expert_sizes_smem_region, smem_base)
+        source_sizes = self.local_expert_sizes(self._device_workspace, self._local_rank)
+        copy_elements = 4 if self.experts_per_rank % 4 == 0 else 1
+        source_size_vectors = cute.zipped_divide(
+            (mark_alignment(source_sizes, 16) if cutlass.const_expr(copy_elements == 4) else source_sizes),
+            (copy_elements,),
+        )
+        destination_size_vectors = cute.zipped_divide(owned_sizes, (copy_elements,))
+        size_vector_count = cute.size(destination_size_vectors, mode=[1])
+        size_copy_atom = _copy_atom(cutlass.Int32, copy_elements * 32)
+        # Stride by the role's own thread count, not the class constant: with a split dispatch owns
+        # twelve warps rather than the fused world's four, and the barrier below counts the same set.
+        dispatch_thread_count = self.dispatch_warp_count * 32
+        size_copy_rounds = ceil_div(size_vector_count, dispatch_thread_count)
+        size_copy_registers = cute.make_rmem_tensor((copy_elements, size_copy_rounds), cutlass.Int32)
+        transfer_thread_idx = transfer_warp_idx * Int32(32) + lane_idx
+        for size_copy_round in cutlass.range_constexpr(size_copy_rounds):
+            vector_idx = Int32(size_copy_round * dispatch_thread_count) + transfer_thread_idx
+            if vector_idx < Int32(size_vector_count):
+                cute.copy(
+                    size_copy_atom,
+                    source_size_vectors[None, vector_idx],
+                    size_copy_registers[None, size_copy_round],
+                )
+        iket.range_pop()
+
+        iket.range_push("token_in.wait_metadata_ready")
+        self._router.wait_for_metadata_ready(self._device_workspace)
+        # The peers' rows this flag publishes were written with generic stores; token_in pulls them below
+        # with TMA (async proxy), so the acquire is followed by a proxy fence, as the router's size exchange does.
+        cute.arch.fence_proxy("async.global")
+        iket.range_pop()
+
+        for size_copy_round in cutlass.range_constexpr(size_copy_rounds):
+            vector_idx = Int32(size_copy_round * dispatch_thread_count) + transfer_thread_idx
+            if vector_idx < Int32(size_vector_count):
+                cute.copy(
+                    size_copy_atom,
+                    size_copy_registers[None, size_copy_round],
+                    destination_size_vectors[None, vector_idx],
+                )
+        iket.range_push("token_in.size_barrier")
+        token_in_size_barrier = pipeline.NamedBarrier(
+            barrier_id=self.token_in_size_barrier_id,
+            num_threads=dispatch_thread_count,
+        )
+        token_in_size_barrier.arrive_and_wait()
+        iket.range_pop()
+        if cutlass.const_expr(not self.cta_specialized and self.token_back_mode in self.standalone_combine_modes):
+            sizes_ready_barrier = pipeline.NamedBarrier(
+                barrier_id=self.standalone_size_barrier_id,
+                num_threads=2 * self.transfer_thread_count,
+            )
+            sizes_ready_barrier.arrive()
+
+        if cutlass.const_expr(self.dispatch_stage_depth > 1):
+            self._token_in_multi_stage(
+                smem_workspace,
+                smem_base,
+                owned_sizes,
+                pool_expert_bases,
+                transfer_warp_idx,
+                lane_idx,
+                global_warp_idx,
+                global_warp_count,
+            )
+            self._publish_dispatch_done(lane_idx)
+            if cutlass.const_expr(self.token_back_enabled and self.token_back_mode != "standalone_warps"):
+                # The staged loop drained every group, so its stages are free for the combine laid over them.
+                iket.range_push("token_in.transfer_barrier")
+                pipeline.NamedBarrier(
+                    barrier_id=self.transfer_lifetime_barrier_id,
+                    num_threads=dispatch_thread_count,
+                ).arrive_and_wait()
+                iket.range_pop()
+            return
+
+        token_in_mbarriers = smem_workspace.ptr(self.token_in_mbarrier_region, smem_base)
+        token_in_activation = smem_workspace.tensor(self.token_in_activation_smem_region, smem_base)
+        warp_mbarrier = token_in_mbarriers + transfer_warp_idx
+        warp_activation_stage = token_in_activation[transfer_warp_idx, None]
+        if cutlass.const_expr(self.activation_is_quantized):
+            token_in_sf = smem_workspace.tensor(self.token_in_sf_smem_region, smem_base)
+            warp_sf_stage = token_in_sf[transfer_warp_idx, (None, None)]
+        if lane_idx == Int32(0):
+            cute.arch.mbarrier_init(warp_mbarrier, 1)
+        cute.arch.sync_warp()
+
+        fc1_activation_pointer = self._device_workspace.ptr(self.fc1_activation_region)
+        fc1_ready_counter = self._device_workspace.ptr(self.fc1_ready_region)
+        activation_bytes = cute.cosize(warp_activation_stage) * int(self.activation_dtype.width) // 8
+        activation_sf_bytes = 0
+        if cutlass.const_expr(self.activation_is_quantized):
+            fc1_activation_sf = self.fc1_activation_sf_tensor(self._device_workspace)
+            activation_sf_bytes = cute.cosize(warp_sf_stage) * int(self.activation_sf_dtype.width) // 8
+            sf_copy_elements = 4
+            source_sf_values = cute.slice_(warp_sf_stage, (0, None))
+            source_sf_vectors = cute.zipped_divide(source_sf_values, (sf_copy_elements,))
+            sf_copy_atom = _copy_atom(self.activation_sf_dtype, sf_copy_elements * int(self.activation_sf_dtype.width))
+
+        pull_phase = Int32(0)
+        next_dense_token = global_warp_idx
+        expert_valid_begin = Int32(0)
+        if cutlass.const_expr(self.activation_is_quantized):
+            expert_sf_begin = Int32(0)
+        expert_ready_slot_begin = Int32(0)
+        flag_tracker = make_flag_batch_tracker(
+            use_async=self.token_in_flag_batch == 1,
+            flag_address=Int64(0),
+            accumulated_flags=Int32(0),
+            phase=Int32(0),
+            thread_idx=lane_idx,
+        )
+
+        local_expert = Int32(0)
+        more_work = local_expert < Int32(self.experts_per_rank)
+        input_queues = self.make_input_queues(global_warp_idx)
+        while more_work:
+            more_work, local_expert, next_dense_token, expert_valid_begin, expert_sf_begin, expert_ready_slot_begin, input_queues = self.next_input_work(
+                input_queues, owned_sizes, global_warp_count)
+            pull_count = Int32(more_work)
+
+            for pull_round in cutlass.range(pull_count, unroll=1):
+                dense_token_idx = next_dense_token + Int32(pull_round) * global_warp_count
+                token_in_expert = dense_token_idx - expert_valid_begin
+                pool_token_idx = pool_expert_bases[local_expert] + token_in_expert
+                ready_slot_idx = expert_ready_slot_begin + token_in_expert // Int32(self.tokens_per_fc1_ready_slot)
+                # Row of this token in the dispatch pool (the metadata stays indexed by pool_token_idx).
+                pool_row_idx = pool_token_idx
+
+                self.wait_for_pool_record(local_expert, token_in_expert)
+                metadata = TokenSrcMetadata.load(
+                    token_metadata_pointer.toint() + Int64(pool_token_idx) * Int64(TokenSrcMetadata.nbytes),
+                    wide_topk=self.wide_topk_records,
+                )
+                peer_offset = self._token_comm_args.peer_rank_ptr_mapper.map(Int64(0), metadata.src_rank, Int64(0))
+                remote_activation_address, remote_sf_address = self.pull_source_addresses(metadata, peer_offset)
+
+                if cutlass.const_expr(self.token_in_stage_split):
+                    # Chunked pull: the halved stage bounces each token row in two pieces,
+                    # trading one extra NVLink round trip per token for SMEM.
+                    for chunk_idx in cutlass.range_constexpr(self._token_in_stage_chunk_count):
+                        chunk_offset = Int64(chunk_idx) * Int64(activation_bytes)
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive_and_expect_tx(warp_mbarrier, Int32(activation_bytes))
+                            tma_load_1d(
+                                warp_activation_stage.iterator,
+                                Int64(remote_activation_address) + chunk_offset,
+                                warp_mbarrier,
+                                Int32(activation_bytes),
+                            )
+                        cute.arch.sync_warp()
+                        cute.arch.mbarrier_wait(warp_mbarrier, pull_phase)
+                        pull_phase = pull_phase ^ Int32(1)
+
+                        chunk_destination = cute.make_ptr(
+                            self.activation_dtype,
+                            fc1_activation_pointer.toint()
+                            + Int64(pool_row_idx) * Int64(self.bytes_per_token)
+                            + chunk_offset,
+                            AddressSpace.gmem,
+                            assumed_align=16,
+                        )
+                        with cute.arch.elect_one():
+                            cp_async_bulk_s2g(chunk_destination, warp_activation_stage.iterator, Int32(activation_bytes))
+                        cute.arch.sync_warp()
+                        cute.arch.cp_async_bulk_commit_group()
+                        # The next chunk reuses the stage once this store has read it; the flag below
+                        # waits for the stores themselves.
+                        cute.arch.cp_async_bulk_wait_group(0, read=True)
+                        cute.arch.sync_warp()
+                else:
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive_and_expect_tx(
+                            warp_mbarrier, Int32(activation_bytes + activation_sf_bytes)
+                        )
+                        tma_load_1d(
+                            warp_activation_stage.iterator,
+                            Int64(remote_activation_address),
+                            warp_mbarrier,
+                            Int32(activation_bytes),
+                        )
+                        if cutlass.const_expr(self.activation_is_quantized):
+                            tma_load_1d(
+                                warp_sf_stage.iterator, remote_sf_address, warp_mbarrier, Int32(activation_sf_bytes)
+                            )
+                    cute.arch.sync_warp()
+                    cute.arch.mbarrier_wait(warp_mbarrier, pull_phase)
+
+                    destination_activation = cute.make_ptr(
+                        self.activation_dtype,
+                        fc1_activation_pointer.toint() + Int64(pool_row_idx) * Int64(self.bytes_per_token),
+                        AddressSpace.gmem,
+                        assumed_align=16,
+                    )
+                    with cute.arch.elect_one():
+                        cp_async_bulk_s2g(destination_activation, warp_activation_stage.iterator, Int32(activation_bytes))
+                    cute.arch.sync_warp()
+                    cute.arch.cp_async_bulk_commit_group()
+
+                if cutlass.const_expr(self.activation_is_quantized):
+                    sf_token_idx = expert_sf_begin + token_in_expert
+                    destination_sf_row = fc1_activation_sf[Int64(sf_token_idx), ((None, None), None)]
+                    destination_sf_values = cute.slice_(destination_sf_row, (0, None, None))
+                    destination_sf_values = cute.group_modes(destination_sf_values, 0, 2)
+                    destination_sf_vectors = cute.zipped_divide(destination_sf_values, (sf_copy_elements,))
+                    sf_vector_count = cute.size(destination_sf_vectors, mode=[1])
+                    for sf_round in cutlass.range_constexpr(ceil_div(sf_vector_count, 32)):
+                        sf_vector_idx = Int32(sf_round * 32) + lane_idx
+                        if sf_vector_idx < Int32(sf_vector_count):
+                            cute.copy(
+                                sf_copy_atom,
+                                source_sf_vectors[None, sf_vector_idx],
+                                destination_sf_vectors[None, sf_vector_idx],
+                            )
+
+                # The FC1 GEMM TMA-loads a row once a flag covering it is visible. .read only means the
+                # bulk store has read the stage, so a row whose accumulate() publishes waits for the
+                # stores to complete, which also completes the batch's earlier rows.
+                if flag_tracker.publishes_on_accumulate(Int32(0), self.token_in_flag_batch):
+                    cute.arch.cp_async_bulk_wait_group(0)
+                else:
+                    if cutlass.const_expr(not self.token_in_stage_split):
+                        cute.arch.cp_async_bulk_wait_group(0, read=True)
+                cute.arch.sync_warp()
+                ready_address = (fc1_ready_counter + ready_slot_idx).toint()
+                flag_tracker = flag_tracker.accumulate(Int32(0), self.token_in_flag_batch, ready_address)
+                cute.arch.sync_warp()
+                if cutlass.const_expr(not self.token_in_stage_split):
+                    pull_phase = pull_phase ^ Int32(1)
+
+
+        cute.arch.cp_async_bulk_wait_group(0)
+        cute.arch.sync_warp()
+        flag_tracker.fire()
+        cute.arch.sync_warp()
+        self._publish_dispatch_done(lane_idx)
+        if cutlass.const_expr(self.token_back_enabled and self.token_back_mode != "standalone_warps"):
+            iket.range_push("token_in.transfer_barrier")
+            transfer_lifetime_barrier = pipeline.NamedBarrier(
+                barrier_id=self.transfer_lifetime_barrier_id,
+                num_threads=dispatch_thread_count,
+            )
+            transfer_lifetime_barrier.arrive_and_wait()
+            iket.range_pop()
+
+
+    @property
+    def ready_first_token_in(self) -> bool:
+        return self.token_in_queue_policy == "relay_first"
+
+    @cute.jit
+    def make_input_queues(self, worker: Int32):
+        return _InputQueueState([Int32(0), worker, Int32(0), Int32(0), Int32(0)] * ((getattr(self, "macro_count", 2) + 1) if getattr(self, "macro_batch_mode", "off") != "off" else 2))
+
+    @cute.jit
+    def _advance_input_cursor(self, cursor, sizes, stride: Int32, relay: bool, macro: int = -1):
+        expert, dense, token_base, sf_base, ready_base = cursor.fields
+        intra = self._router.intra_count_tensor(self._device_workspace)
+        found = Boolean(False)
+        while expert < Int32(self.experts_per_rank) and not found:
+            total = sizes[expert]
+            begin = token_base
+            end = token_base + total
+            if cutlass.const_expr(relay):
+                begin = begin + intra[expert]
+            else:
+                end = token_base + intra[expert]
+            if cutlass.const_expr(macro >= 0):
+                if expert // Int32(self.experts_per_rank // (getattr(self, "macro_count", 2) + 1)) != Int32(macro):
+                    end = begin
+            if dense < begin:
+                dense = dense + ((begin - dense + stride - Int32(1)) // stride) * stride
+            if dense < end:
+                found = Boolean(True)
+            else:
+                token_base = token_base + total
+                sf_base = sf_base + ((total + Int32(self.sf_padding_block - 1)) // Int32(self.sf_padding_block)) * Int32(self.sf_padding_block)
+                ready_base = ready_base + ((total + Int32(self.tokens_per_fc1_ready_slot - 1)) // Int32(self.tokens_per_fc1_ready_slot))
+                expert = expert + Int32(1)
+        return _InputQueueState([expert, dense, token_base, sf_base, ready_base])
+
+    @cute.jit
+    def next_input_work(self, queues, sizes, stride: Int32):
+        if cutlass.const_expr(getattr(self, "macro_batch_mode", "off") != "off"):
+            return self._next_macro_input_work(queues, sizes, stride)
+        local = self._advance_input_cursor(_InputQueueState(queues.fields[:5]), sizes, stride, False)
+        relay = self._advance_input_cursor(_InputQueueState(queues.fields[5:]), sizes, stride, True)
+        intra = self._router.intra_count_tensor(self._device_workspace)
+        resolved = Boolean(False)
+        valid = Boolean(False)
+        selected = local
+        while not resolved:
+            relay_ready = Boolean(False)
+            if relay.fields[0] < Int32(self.experts_per_rank):
+                if self._lane_idx == Int32(0):
+                    expert = relay.fields[0]
+                    address = self._device_workspace.ptr(self._router.relay_written_region) + expert * Int32(self._router.relay_written_stride)
+                    relay_ready = cute.arch.load(address, Int32, sem="acquire", scope="sys") >= sizes[expert] - intra[expert]
+                relay_ready = cute.arch.shuffle_sync(Int32(relay_ready), Int32(0)) != Int32(0)
+            if relay_ready:
+                selected = relay
+                relay = _InputQueueState([relay.fields[0], relay.fields[1] + stride, *relay.fields[2:]])
+                valid = Boolean(True)
+                resolved = Boolean(True)
+            elif local.fields[0] < Int32(self.experts_per_rank):
+                selected = local
+                local = _InputQueueState([local.fields[0], local.fields[1] + stride, *local.fields[2:]])
+                valid = Boolean(True)
+                resolved = Boolean(True)
+            elif relay.fields[0] >= Int32(self.experts_per_rank):
+                resolved = Boolean(True)
+            else:
+                nanosleep(200)
+        expert, dense, token_base, sf_base, ready_base = selected.fields
+        return valid, expert, dense, token_base, sf_base, ready_base, _InputQueueState([*local.fields, *relay.fields])
+
+    @cute.jit
+    def _next_macro_input_work(self, queues, sizes, stride: Int32):
+        for index in cutlass.range_constexpr(getattr(self, "macro_count", 2) + 1):
+            cursor = self._advance_input_cursor(_InputQueueState(queues.fields[index*5:index*5+5]),
+                                                sizes, stride, index < self.macro_count, index + 1 if index < self.macro_count else 0)
+            queues = _InputQueueState([*queues.fields[:index*5], *cursor.fields, *queues.fields[index*5+5:]])
+        resolved = Boolean(False)
+        valid = Boolean(False)
+        selected = _InputQueueState(queues.fields[:5])
+        while not resolved:
+            exhausted = Boolean(True)
+            for index in cutlass.range_constexpr(self.macro_count + 1):
+                cursor = _InputQueueState(queues.fields[index*5:index*5+5])
+                expert = cursor.fields[0]
+                if expert < Int32(self.experts_per_rank):
+                    exhausted = Boolean(False)
+                    ready = Boolean(True)
+                    if cutlass.const_expr(index < self.macro_count):
+                        ready = Boolean(False)
+                        if self._lane_idx == Int32(0):
+                            address = self._device_workspace.ptr(self._router.relay_written_region) + expert * Int32(self._router.relay_written_stride)
+                            ready = cute.arch.load(address, Int32, sem="acquire", scope="sys") >= sizes[expert] - self._router.intra_count_tensor(self._device_workspace)[expert]
+                        ready = cute.arch.shuffle_sync(Int32(ready), Int32(0)) != Int32(0)
+                    if ready and not resolved:
+                        selected = cursor
+                        cursor = _InputQueueState([expert, cursor.fields[1] + stride, *cursor.fields[2:]])
+                        queues = _InputQueueState([*queues.fields[:index*5], *cursor.fields, *queues.fields[index*5+5:]])
+                        resolved = Boolean(True)
+                        valid = Boolean(True)
+            if exhausted:
+                resolved = Boolean(True)
+            if not resolved:
+                nanosleep(200)
+        expert, dense, token_base, sf_base, ready_base = selected.fields
+        return valid, expert, dense, token_base, sf_base, ready_base, queues
+
+
+    @cute.jit
     def wait_for_pool_record(self, local_expert: Int32, token_in_expert: Int32) -> None:
         if cutlass.const_expr(self.relays):
             intra_count = self._router.intra_count_tensor(self._device_workspace)
@@ -523,7 +996,10 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
                 self._linear_cta_idx,
                 transfer_thread_idx,
                 prologue_grid_sync=True,
-                epilogue_grid_sync=False,
+                # Only CTA0 waits for node peers inside arrive_and_wait.
+                # Fanout mirrors may target an otherwise idle peer, so every
+                # reset CTA must wait for CTA0's node-wide drain observation.
+                epilogue_grid_sync=self.tile_queue_policy == "relay_first",
             )
             iket.range_pop()
             iket.range_push("tail.rail_barrier")
@@ -579,7 +1055,7 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
 
     def register_smem_regions(self, workspace: SmemWorkspace) -> None:
         TokenCommNonDeterministic.register_smem_regions(self, workspace)
-        if self.relays:
+        if self.relays and self.tile_queue_policy != "relay_first":
             entries = self.ranks_per_node * self.experts_per_rank
             workspace.register_tensor(self.relay_fc2_target_smem_region, cutlass.Int32, (entries,), byte_alignment=16)
             workspace.register_tensor(self.relay_fc2_done_smem_region, cutlass.Int32, (entries,), byte_alignment=16)
@@ -772,6 +1248,23 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
                 carry = carry + cute.arch.shuffle_sync(prefix, Int32(31))
             cute.arch.sync_warp()
         group_barrier.arrive_and_wait()
+        if cutlass.const_expr(self.tile_queue_policy == "relay_first"):
+            if relay_warp == Int32(0):
+                if lane == Int32(0):
+                    layout = workspace.tensor("relay_first.layout")
+                    tile_base = Int32(0)
+                    for expert in range(experts):
+                        total = router.final_sizes_tensor(workspace)[expert]
+                        intra = router.intra_count_tensor(workspace)[expert]
+                        tiles = (total + Int32(self.tokens_per_fc1_ready_slot - 1)) // Int32(self.tokens_per_fc1_ready_slot)
+                        local_tiles = intra // Int32(self.tokens_per_fc1_ready_slot)
+                        if intra == total:
+                            local_tiles = tiles
+                        layout[expert, Int32(0)] = local_tiles
+                        layout[expert, Int32(1)] = tiles - local_tiles
+                        layout[expert, Int32(2)] = tile_base
+                        tile_base = tile_base + tiles
+            group_barrier.arrive_and_wait()
         iket.range_pop()
         if relay_warp == Int32(0):
             if lane == Int32(0):
@@ -779,8 +1272,8 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         iket.range_push("relay.copy_intra_records")
         # Copy the intra records (and scores) from the router's staging layout into the final layout:
         # one pass over the intra positions of the rank, the expert of a position found against the
-        # running prefix of the intra counts held in registers, four positions in flight per thread
-        # (the per-expert loop with its dependent base loads took 16 us at N2R4 T=256 under IKET).
+        # running prefix of the intra counts held in registers. Keep four positions in flight
+        # per thread to avoid a sequence of dependent per-expert base loads.
         intra_count = router.intra_count_tensor(workspace)
         final_bases = router.final_pool_base_tensor(workspace)
         staging_bases = router.pool_expert_base_tensor(workspace)
@@ -788,38 +1281,49 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         final_records = router.final_records_tensor(workspace)
         relay_thread = relay_warp * Int32(32) + lane
         relay_threads = self.relay_warp_count * 32
-        expert_counts = []
-        expert_prefix_end = []
-        expert_final_base = []
-        expert_staging_base = []
-        total_intra = Int32(0)
-        for local_expert in cutlass.range_constexpr(experts):
-            count = intra_count[local_expert]
-            expert_counts.append(count)
-            expert_final_base.append(final_bases[local_expert])
-            expert_staging_base.append(staging_bases[local_expert])
-            total_intra = total_intra + count
-            expert_prefix_end.append(total_intra)
-        copy_rounds = (total_intra + Int32(relay_threads - 1)) // Int32(relay_threads)
-        for copy_round in cutlass.range(copy_rounds, unroll=4):
-            position = Int32(copy_round) * Int32(relay_threads) + relay_thread
-            if position < total_intra:
-                expert_index = Int32(0)
-                for local_expert in cutlass.range_constexpr(experts):
-                    if position >= expert_prefix_end[local_expert]:
-                        expert_index = expert_index + Int32(1)
-                source_index = Int32(0)
-                destination_index = Int32(0)
-                for local_expert in cutlass.range_constexpr(experts):
-                    if expert_index == Int32(local_expert):
-                        offset = position - (expert_prefix_end[local_expert] - expert_counts[local_expert])
-                        source_index = expert_staging_base[local_expert] + offset
-                        destination_index = expert_final_base[local_expert] + offset
-                final_records[destination_index] = staging_records[source_index]
-                if cutlass.const_expr(self.apply_topk_at_fc1):
-                    router.final_scores_tensor(workspace)[destination_index] = router.fc1_topk_scores_tensor(workspace)[
-                        source_index
-                    ]
+        if cutlass.const_expr(self.macro_batch_mode != "off"):
+            # Group zero owns the global intra pool; macro groups have no intra rows.
+            for local_expert in cutlass.range(experts // (self.macro_count + 1), unroll=1):
+                count = intra_count[local_expert]
+                for position in cutlass.range(relay_thread, count, relay_threads, unroll=1):
+                    source_index = staging_bases[local_expert] + position
+                    destination_index = final_bases[local_expert] + position
+                    final_records[destination_index] = staging_records[source_index]
+                    if cutlass.const_expr(self.apply_topk_at_fc1):
+                        router.final_scores_tensor(workspace)[destination_index] = router.fc1_topk_scores_tensor(workspace)[source_index]
+        else:
+            expert_counts = []
+            expert_prefix_end = []
+            expert_final_base = []
+            expert_staging_base = []
+            total_intra = Int32(0)
+            for local_expert in cutlass.range_constexpr(experts):
+                count = intra_count[local_expert]
+                expert_counts.append(count)
+                expert_final_base.append(final_bases[local_expert])
+                expert_staging_base.append(staging_bases[local_expert])
+                total_intra = total_intra + count
+                expert_prefix_end.append(total_intra)
+            copy_rounds = (total_intra + Int32(relay_threads - 1)) // Int32(relay_threads)
+            for copy_round in cutlass.range(copy_rounds, unroll=4):
+                position = Int32(copy_round) * Int32(relay_threads) + relay_thread
+                if position < total_intra:
+                    expert_index = Int32(0)
+                    for local_expert in cutlass.range_constexpr(experts):
+                        if position >= expert_prefix_end[local_expert]:
+                            expert_index = expert_index + Int32(1)
+                    source_index = Int32(0)
+                    destination_index = Int32(0)
+                    for local_expert in cutlass.range_constexpr(experts):
+                        if expert_index == Int32(local_expert):
+                            offset = position - (expert_prefix_end[local_expert] - expert_counts[local_expert])
+                            source_index = expert_staging_base[local_expert] + offset
+                            destination_index = expert_final_base[local_expert] + offset
+                    final_records[destination_index] = staging_records[source_index]
+                    if cutlass.const_expr(self.apply_topk_at_fc1):
+                        router.final_scores_tensor(workspace)[destination_index] = router.fc1_topk_scores_tensor(workspace)[
+                            source_index
+                        ]
         group_barrier.arrive_and_wait()
         iket.range_pop()
         if relay_thread == Int32(0):
@@ -841,9 +1345,7 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
             payload_coop = nccl_cute.thread()
             recv_splits = workspace.tensor(router.recv_splits_region)
             for src_slot in cutlass.range_constexpr(slots):
-                credit = Int32(0)
-                for node_expert in cutlass.range_constexpr(router.node_experts):
-                    credit = credit + recv_splits[Int32(src_slot), Int32(node_expert)]
+                credit = router.relay_expert_credit(recv_splits, Int32(src_slot))
                 credit_signal = Int32(router.relay_node_signal_base + src_slot)
                 credit_shadow = payload_gin.signal_shadow_pointer(signal=credit_signal)
                 old_credit = cute.arch.atomic_add(credit_shadow, Uint64(credit), sem="relaxed", scope="gpu")
@@ -886,22 +1388,42 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         and waits for the credits of the nodes this rank sent to (I5, I8).
         """
         self._build_fc2_cache(relay_warp, lane, smem_workspace, smem_base, group_barrier)
-        self._gather_items(relay_warp, lane, smem_workspace, smem_base)
+        if cutlass.const_expr(self.macro_batch_mode != "off"):
+            # Keep the existing sender available while B computes. Letting it
+            # claim even one B gather item could defer every A put until B FC2.
+            if self._linear_cta_idx != Int32(0) or relay_warp != Int32(0):
+                self._gather_items(relay_warp, lane, smem_workspace, smem_base)
+        else:
+            self._gather_items(relay_warp, lane, smem_workspace, smem_base)
         self._finish_gather_worker(lane)
         if self._linear_cta_idx == Int32(0):
             if relay_warp == Int32(0):
                 self._return_partials_and_wait(lane)
 
     @cute.jit
+    def input_gather_tail_body(self, smem_workspace, smem_base):
+        # These warps already drained their token-in tasks. They keep their
+        # original finalize/reset participation and do not join the separate
+        # relay/epilogue cache barrier or legacy worker-exit counter.
+        if cutlass.const_expr(self.relays and self.tile_queue_policy == "relay_first"):
+            router = self._router
+            workspace = self._device_workspace
+            router.wait_for_layout_ready(workspace)
+            messages = Int32(0)
+            for slot in cutlass.range_constexpr(router.remote_node_count):
+                messages = messages + workspace.tensor(router.recv_splits_region)[Int32(slot), Int32(router.node_experts)]
+            if messages >= Int32(self.relay_warp_total):
+                worker = Int32(self.relay_warp_count + self.combine_epilogue_worker_warps) + self._transfer_warp_idx
+                self._gather_items(worker, self._lane_idx, smem_workspace, smem_base)
+
+    @cute.jit
     def epilogue_tail_body(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer, epilogue_warp: Int32) -> None:
         """Epilogue warp after its last tile: join the gather as combine worker ``relay_warp_count + epilogue_warp``.
 
-        The epilogue warps are idle from their last FC2 tile to the kernel end, which is exactly the
-        window in which the gather runs (phase_interleave finishes every expert together, so the items
-        become ready only at the end of FC2): joining doubles the worker warps (N4R8 phase stamps
-        before the join: 32 us after the last FC2 tile for about 4.3 items per relay warp). The join
-        barrier orders the relay warps' SMEM cache build before the first epilogue-warp read; the
-        relay warps only arrive on it.
+        Epilogue warps can join the gather after their last FC2 tile. With phase_interleave,
+        all experts finish together, so gather items become ready at the end of FC2.
+        The join doubles the worker warps. Relay warps arrive at the join barrier after
+        building the SMEM cache. Epilogue warps wait there before reading the cache.
         """
         if cutlass.const_expr(self.relays):
             thread_idx, _, _ = cute.arch.thread_idx()
@@ -948,25 +1470,28 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         relay_threads = self.relay_warp_count * 32
         sizes_address = self._device_workspace.ptr(router.layout_sizes_region).toint()
         iket.range_push("relay.gather_cache_build")
-        fc2_targets = smem_workspace.tensor(self.relay_fc2_target_smem_region, smem_base)
-        fc2_seen = smem_workspace.tensor(self.relay_fc2_done_smem_region, smem_base)
         relay_thread = relay_warp * Int32(32) + lane
         entry_count = ranks_per_node * experts
-        entry = relay_thread
-        while entry < Int32(entry_count):
-            owner_in_node = entry // Int32(experts)
-            local_expert = entry % Int32(experts)
-            owner_offset = mapper.map(Int64(0), node_base + owner_in_node, Int64(0))
-            owner_size = cute.arch.load(
-                cute.make_ptr(Int32, sizes_address + owner_offset + Int64(local_expert) * Int64(4), AddressSpace.gmem, assumed_align=4),
-                Int32,
-                sem="relaxed",
-                scope="sys",
-            )
-            tiles = (owner_size + Int32(self.tokens_per_fc1_ready_slot - 1)) // Int32(self.tokens_per_fc1_ready_slot)
-            fc2_targets[entry] = tiles * Int32(self.fc2_done_signals_per_token_tile)
-            fc2_seen[entry] = Int32(0)
-            entry = entry + Int32(relay_threads)
+        # Tile-based relay-first readiness never reads this expert cache.
+        # The join synchronization below still orders epilogue helpers.
+        if cutlass.const_expr(self.tile_queue_policy != "relay_first"):
+            fc2_targets = smem_workspace.tensor(self.relay_fc2_target_smem_region, smem_base)
+            fc2_seen = smem_workspace.tensor(self.relay_fc2_done_smem_region, smem_base)
+            entry = relay_thread
+            while entry < Int32(entry_count):
+                owner_in_node = entry // Int32(experts)
+                local_expert = entry % Int32(experts)
+                owner_offset = mapper.map(Int64(0), node_base + owner_in_node, Int64(0))
+                owner_size = cute.arch.load(
+                    cute.make_ptr(Int32, sizes_address + owner_offset + Int64(local_expert) * Int64(4), AddressSpace.gmem, assumed_align=4),
+                    Int32,
+                    sem="relaxed",
+                    scope="sys",
+                )
+                tiles = (owner_size + Int32(self.tokens_per_fc1_ready_slot - 1)) // Int32(self.tokens_per_fc1_ready_slot)
+                fc2_targets[entry] = tiles * Int32(self.fc2_done_signals_per_token_tile)
+                fc2_seen[entry] = Int32(0)
+                entry = entry + Int32(relay_threads)
         group_barrier.arrive_and_wait()
         cute.arch.fence_acq_rel_cta()
         self._combine_join_barrier().arrive()
@@ -974,17 +1499,40 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
 
     @cute.jit
     def _finish_gather_worker(self, lane: Int32) -> None:
-        """One combine worker warp is done: system fence (the NIC reads the partial rows after SM0 posts the
-        range puts), then one arrival on ``combine_reduce_done`` (Combine Stage 2 rendezvous of all workers)."""
+        """Retire a gather worker without delaying relay-first puts on worker exits.
+
+        Legacy gather publishes rows here. Relay-first already released every
+        partial to SM0 and uses one final system fence at the put boundary.
+        All modes retain the worker arrival for the existing tail protocol.
+        """
         cute.arch.sync_warp()
         if lane == Int32(0):
-            cute.arch.fence_acq_rel_sys()
+            if cutlass.const_expr(self.tile_queue_policy != "relay_first"):
+                cute.arch.fence_acq_rel_sys()
             cute.arch.atomic_add(
                 self._device_workspace.ptr(self._router.combine_reduce_done_region), Int32(1), sem="release", scope="gpu"
             )
 
     @cute.jit
+    def _gather_groups_for_messages(self, message_count: Int32) -> Int32:
+        groups = Int32(self.combine_gather_groups)
+        if cutlass.const_expr(self.tile_queue_policy == "relay_first" and self._router.remote_node_count * self._router.max_relay_tokens_per_node >= self.relay_warp_total):
+            # Once every early relay worker can own a whole message, splitting
+            # each message across warps only repeats route/ready/queue work.
+            if message_count >= Int32(self.relay_warp_total):
+                groups = Int32(1)
+        return groups
+
+    @cute.jit
     def _gather_items(self, worker: Int32, lane: Int32, smem_workspace: SmemWorkspace, smem_base: cute.Pointer) -> None:
+        if cutlass.const_expr(getattr(self, "relay_implementation", "optimized") == "legacy"):
+            self._legacy_gather_items(worker, lane, smem_workspace, smem_base)
+        else:
+            self._optimized_gather_items(worker, lane, smem_workspace, smem_base)
+
+    # Retained verbatim from 213c5ef, apart from the method name.
+    @cute.jit
+    def _legacy_gather_items(self, worker: Int32, lane: Int32, smem_workspace: SmemWorkspace, smem_base: cute.Pointer) -> None:
         """Combine worker ``worker`` of this CTA: its grid-strided (message, chunk group) items of every source slot."""
         router = self._router
         workspace = self._device_workspace
@@ -993,7 +1541,7 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         chunk_elements = self.combine_chunk_elements
         lane_elements = chunk_elements // 32
         lane_bytes = lane_elements * 2
-        # Worker numbering (2026-10-23, seed EP 64 gather): every relay warp of the grid comes first, then
+        # Worker numbering: every relay warp of the grid comes first, then
         # every epilogue warp. The relay warps are free as soon as their scan is done, the epilogue warps
         # only after their last FC2 tile, so with few items (small T) the gather no longer waits for FC2 to
         # end. SM0's relay warps are numbered last among the relay warps: they also carry the layout,
@@ -1048,9 +1596,7 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
             # Route decode once per message (warp-uniform values). Every route word and weight
             # is loaded before any dependent use (one round trip for the message instead of one per
             # slot), and the owners' completion is checked by one lane per top-k slot at the same
-            # time (one round trip instead of four in sequence): the decode used to cost more
-            # than the row gather itself (N4R8 phase stamps: 39 us after FC2 for about 4.3 items
-            # per warp).
+            # time, so the completion checks share a single round trip.
             iket.range_push("relay.gather_route_decode")
             route_words = []
             raw_weights = []
@@ -1133,9 +1679,8 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
                 acc = cute.make_rmem_tensor((lane_elements,), cutlass.Float32)
                 for element in cutlass.range_constexpr(lane_elements):
                     acc[element] = cutlass.Float32(0.0)
-                # Latency-bound gather (NVLink loads from the owners): issue every slot's vectors of
-                # the chunk before the first FMA so the chunk costs one round trip, not one per slot
-                # (2026-09-28 IKET: 25-30 us per message with per-slot load -> FMA -> load).
+                # Issue NVLink loads for every slot in the chunk before the first FMA
+                # to overlap the round trips to the owners.
                 chunk_values = []
                 for topk_slot in cutlass.range_constexpr(self.topk):
                     values = cute.make_rmem_tensor((lane_elements,), cutlass.BFloat16)
@@ -1166,7 +1711,377 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
             work = work + total_workers
 
     @cute.jit
-    def _issue_return_put(self, src_slot: Int32) -> None:
+    def _optimized_gather_items(self, worker: Int32, lane: Int32, smem_workspace: SmemWorkspace, smem_base: cute.Pointer) -> None:
+        if cutlass.const_expr(self.tile_queue_policy == "relay_first" and self._router.remote_node_count * self._router.max_relay_tokens_per_node >= self.relay_warp_total):
+            router = self._router
+            splits = self._device_workspace.tensor(router.recv_splits_region)
+            messages = Int32(0)
+            for slot in cutlass.range_constexpr(router.remote_node_count):
+                messages = messages + splits[Int32(slot), Int32(router.node_experts)]
+            if self._gather_groups_for_messages(messages) == Int32(1):
+                self._gather_items_for_groups(worker, lane, smem_workspace, smem_base, 1)
+            else:
+                self._gather_items_for_groups(worker, lane, smem_workspace, smem_base, self.combine_gather_groups)
+        else:
+            self._gather_items_for_groups(worker, lane, smem_workspace, smem_base, self.combine_gather_groups)
+
+    @cute.jit
+    def _gather_items_for_groups(self, worker: Int32, lane: Int32, smem_workspace: SmemWorkspace, smem_base: cute.Pointer, gather_groups: cutlass.Constexpr[int]) -> None:
+        """Combine worker ``worker`` of this CTA: its grid-strided (message, chunk group) items of every source slot."""
+        router = self._router
+        workspace = self._device_workspace
+        mapper = self._token_comm_args.peer_rank_ptr_mapper
+        experts = self.experts_per_rank
+        slots = router.remote_node_count
+        ranks_per_node = self.ranks_per_node
+        node_base = (self._local_rank // Int32(ranks_per_node)) * Int32(ranks_per_node)
+        hidden = self.hidden_size
+        chunk_elements = self.combine_chunk_elements
+        lane_elements = chunk_elements // 32
+        lane_bytes = lane_elements * 2
+        # Worker numbering: every relay warp of the grid comes first, then
+        # every epilogue warp. The relay warps are free as soon as their scan is done, the epilogue warps
+        # only after their last FC2 tile, so with few items (small T) the gather no longer waits for FC2 to
+        # end. SM0's relay warps are numbered last among the relay warps: they also carry the layout,
+        # return-put and origin-wait duties.
+        relay_warps = self.relay_warp_count
+        sm_count = Int32(self.promised_launchable_sm_count)
+        relay_cta = self._linear_cta_idx - Int32(1)
+        if self._linear_cta_idx == Int32(0):
+            relay_cta = sm_count - Int32(1)
+        # (DSL: a value assigned under a dynamic branch must exist before it.)
+        global_worker = sm_count * Int32(relay_warps) + self._linear_cta_idx * Int32(
+            self.combine_epilogue_worker_warps
+        ) + (worker - Int32(relay_warps))
+        if worker < Int32(relay_warps):
+            global_worker = relay_cta * Int32(relay_warps) + worker
+        total_workers = Int32(self.combine_worker_total)
+        recv_splits = workspace.tensor(router.recv_splits_region)
+        landing_address = workspace.ptr(router.combine_landing_rows_region).toint()
+        # Local mirror of every node peer's fc2_done (fanned out by the owners' epilogues), indexed by node expert.
+        mirror_address = workspace.ptr(router.fc2_done_mirror_region).toint()
+        partial_address = workspace.ptr(router.intra_node_reduce_region).toint()
+        load_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=128)
+        chunk_count = hidden // chunk_elements
+        chunks_per_group = ceil_div(chunk_count, gather_groups)
+        if cutlass.const_expr(self.tile_queue_policy != "relay_first"):
+            fc2_targets = smem_workspace.tensor(self.relay_fc2_target_smem_region, smem_base)
+            fc2_seen = smem_workspace.tensor(self.relay_fc2_done_smem_region, smem_base)
+        # One flattened (slot, message, chunk group) index space over every source slot (the per-slot
+        # loop restarted the grid stride at worker 0 for each slot, so with a few messages per slot the
+        # whole gather landed on the first two CTAs, half of it on their epilogue warps).
+        slot_counts = []
+        total_messages = Int32(0)
+        for slot_index in cutlass.range_constexpr(slots):
+            slot_count = recv_splits[Int32(slot_index), Int32(router.node_experts)]
+            slot_counts.append(slot_count)
+            total_messages = total_messages + slot_count
+        work = global_worker
+        if cutlass.const_expr(self.tile_queue_policy == "relay_first"):
+            work = self._claim_gather(lane)
+        while work < total_messages * Int32(gather_groups):
+            message = work // Int32(gather_groups)
+            chunk_group = work % Int32(gather_groups)
+            # Locate the slot of the flat message index (slots are constexpr, counts dynamic).
+            src_slot = Int32(0)
+            for slot_index in cutlass.range_constexpr(slots):
+                if src_slot == Int32(slot_index):
+                    if message >= slot_counts[slot_index]:
+                        message = message - slot_counts[slot_index]
+                        src_slot = src_slot + Int32(1)
+            if cutlass.const_expr(self.macro_batch_mode != "off"):
+                flat = work // Int32(gather_groups)
+                located = Boolean(False)
+                for macro in cutlass.range_constexpr(self.macro_count):
+                    for slot_index in cutlass.range_constexpr(slots):
+                        begin = Int32(0)
+                        for previous in cutlass.range_constexpr(macro):
+                            begin = begin + workspace.tensor(router.recv_splits_region)[Int32(slot_index), Int32(router.node_experts + 1 + previous)]
+                        count = workspace.tensor(router.recv_splits_region)[Int32(slot_index), Int32(router.node_experts + 1 + macro)]
+                        if not located:
+                            if flat < count:
+                                src_slot = Int32(slot_index)
+                                message = begin + flat
+                                located = Boolean(True)
+                            else:
+                                flat = flat - count
+            if True:
+                # Route words and weights come from the landed header plane (local memory, visible
+                # since layout_ready); the gather reads no message bytes.
+                header_address = self._relay_header_address(Int32(src_slot), message)
+                partial_row = partial_address + Int64(src_slot) * Int64(router.combine_range_bytes) + Int64(message) * Int64(router.combine_row_bytes)
+                # Route decode once per message (warp-uniform values). Every route word and weight
+                # is loaded before any dependent use (one round trip for the message instead of one per
+                # slot), and the owners' completion is checked by one lane per top-k slot at the same
+                # time, so the completion checks share a single round trip.
+                iket.range_push("relay.gather_route_decode")
+                route_words = []
+                raw_weights = []
+                for topk_slot in cutlass.range_constexpr(self.topk):
+                    route_words.append(
+                        cute.arch.load(
+                            cute.make_ptr(Int32, header_address + Int64(topk_slot * 4), AddressSpace.gmem, assumed_align=4),
+                            Int32,
+                            sem="relaxed",
+                            scope="gpu",
+                        )
+                    )
+                if cutlass.const_expr(not router.apply_topk_at_fc1):
+                    # Unrouted slots hold an unused weight inside the header; the load is unconditional.
+                    for topk_slot in cutlass.range_constexpr(self.topk):
+                        raw_weights.append(
+                            cute.arch.load(
+                                cute.make_ptr(
+                                    cutlass.Float32,
+                                    header_address + Int64(router.relay_header_weights_offset + topk_slot * 4),
+                                    AddressSpace.gmem,
+                                    assumed_align=4,
+                                ),
+                                cutlass.Float32,
+                                sem="relaxed",
+                                scope="gpu",
+                            )
+                        )
+                # The owner's completion (I9), lane k for top-k slot k, read from this rank's local mirror
+                # (the owner's epilogue fans its increments out to every node peer): the CTA cache
+                # short-circuits the system-scope acquire once any warp of the CTA observed the target
+                # (CTA release/acquire pair); the warp barrier below orders every lane's row loads after
+                # the acquires.
+                if cutlass.const_expr(self.tile_queue_policy == "relay_first"):
+                    mapped = workspace.tensor("relay_first.route_mapped")
+                    if lane == Int32(0):
+                        while cute.arch.load(mapped.iterator + src_slot * Int32(router.max_relay_tokens_per_node) + message,
+                                             Int32, sem="acquire", scope="gpu") == Int32(0):
+                            nanosleep(200)
+                    cute.arch.sync_warp()
+                lane_route_word = route_words[0]
+                for topk_slot in cutlass.range_constexpr(1, self.topk):
+                    if lane == Int32(topk_slot):
+                        lane_route_word = route_words[topk_slot]
+                if lane < Int32(self.topk):
+                    if lane_route_word != Int32(router.unrouted_route_word):
+                        if cutlass.const_expr(self.tile_queue_policy == "relay_first"):
+                            done_address = workspace.tensor("relay_first.route_done_ptr")[src_slot, message, lane]
+                            done_pointer = cute.make_ptr(Int32, done_address, AddressSpace.gmem, assumed_align=4)
+                            while cute.arch.load(done_pointer, Int32, sem="acquire", scope="sys") < Int32(self.fc2_done_signals_per_token_tile):
+                                nanosleep(200)
+                        else:
+                            lane_node_expert = lane_route_word & Int32(0xFFFF)
+                            seen_pointer = fc2_seen.iterator + lane_node_expert
+                            if cute.arch.load(seen_pointer, Int32, sem="acquire", scope="cta") == Int32(0):
+                                target = fc2_targets[lane_node_expert]
+                                done_pointer = cute.make_ptr(
+                                    Int32, mirror_address + Int64(lane_node_expert) * Int64(4), AddressSpace.gmem, assumed_align=4
+                                )
+                                while cute.arch.load(done_pointer, Int32, sem="acquire", scope="sys") < target:
+                                    nanosleep(200)
+                                cute.arch.atomic_add(seen_pointer, Int32(1), sem="release", scope="cta")
+                cute.arch.sync_warp()
+                route_valid = []
+                route_row_address = []
+                route_weight = []
+                for topk_slot in cutlass.range_constexpr(self.topk):
+                    valid = route_words[topk_slot] != Int32(router.unrouted_route_word)
+                    # Unrouted slots read the message's own partial row (local, never used): every
+                    # slot's loads are issued unconditionally so one chunk costs one round trip.
+                    row_address = partial_row
+                    weight = cutlass.Float32(1.0)
+                    if valid:
+                        # The owner pushed this route's FC2 row into this rank's landing cell (slot, message, k).
+                        row_address = landing_address + (
+                            (Int64(src_slot) * Int64(router.max_relay_tokens_per_node) + Int64(message)) * Int64(self.topk)
+                            + Int64(topk_slot)
+                        ) * Int64(hidden * 2)
+                        if cutlass.const_expr(not router.apply_topk_at_fc1):
+                            weight = raw_weights[topk_slot]
+                    route_valid.append(valid)
+                    route_row_address.append(row_address)
+                    route_weight.append(weight)
+                route_count = Int32(0)
+                first_row = partial_row
+                second_row = partial_row
+                for topk_slot in cutlass.range_constexpr(self.topk):
+                    if route_valid[topk_slot]:
+                        if route_count == Int32(0):
+                            first_row = route_row_address[topk_slot]
+                        if route_count == Int32(1):
+                            second_row = route_row_address[topk_slot]
+                        route_count = route_count + Int32(1)
+                iket.range_pop()
+                iket.range_push("relay.gather_rows")
+                use_packed_bf16 = Boolean(False)
+                if cutlass.const_expr(gather_groups == 1 and self.tile_queue_policy == "relay_first" and router.apply_topk_at_fc1):
+                    use_packed_bf16 = route_count <= Int32(2)
+                    if use_packed_bf16:
+                        word_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), Int32, num_bits_per_copy=128)
+                        for chunk_local in cutlass.range_constexpr(chunks_per_group):
+                            chunk_idx = chunk_group * Int32(chunks_per_group) + Int32(chunk_local)
+                            if chunk_idx < Int32(chunk_count):
+                                chunk_offset = Int64(chunk_idx) * Int64(chunk_elements * 2) + Int64(lane) * Int64(lane_bytes)
+                                result = cute.make_rmem_tensor((lane_elements // 2,), Int32)
+                                for word in cutlass.range_constexpr(lane_elements // 2):
+                                    result[word] = Int32(0)
+                                if route_count > Int32(0):
+                                    row0 = cute.make_tensor(cute.make_ptr(Int32, first_row + chunk_offset, AddressSpace.gmem, assumed_align=16), cute.make_layout((lane_elements // 2,), stride=(1,)))
+                                    cute.copy(word_atom, row0, result)
+                                if route_count == Int32(2):
+                                    other = cute.make_rmem_tensor((lane_elements // 2,), Int32)
+                                    row1 = cute.make_tensor(cute.make_ptr(Int32, second_row + chunk_offset, AddressSpace.gmem, assumed_align=16), cute.make_layout((lane_elements // 2,), stride=(1,)))
+                                    cute.copy(word_atom, row1, other)
+                                    for word in cutlass.range_constexpr(lane_elements // 2):
+                                        result[word] = add_rn_bf16x2_words(result[word], other[word])
+                                destination = cute.make_tensor(cute.make_ptr(Int32, partial_row + chunk_offset, AddressSpace.gmem, assumed_align=16), cute.make_layout((lane_elements // 2,), stride=(1,)))
+                                cute.copy(word_atom, result, destination)
+
+                if not use_packed_bf16:
+                    for chunk_local in cutlass.range_constexpr(chunks_per_group):
+                        chunk_idx = chunk_group * Int32(chunks_per_group) + Int32(chunk_local)
+                        chunk_valid = chunk_idx < Int32(chunk_count)
+                        # Out-of-range chunks of the last group read and write chunk 0 with weight 0 (see below).
+                        chunk_offset = Int64(chunk_idx) * Int64(chunk_elements * 2) + Int64(lane) * Int64(lane_bytes)
+                        if chunk_idx >= Int32(chunk_count):
+                            chunk_offset = Int64(lane) * Int64(lane_bytes)
+                        acc = cute.make_rmem_tensor((lane_elements,), cutlass.Float32)
+                        for element in cutlass.range_constexpr(lane_elements):
+                            acc[element] = cutlass.Float32(0.0)
+                        # Latency-bound gather (NVLink loads from the owners): issue every slot's vectors of
+                        # the chunk before the first FMA so the chunk costs one round trip, not one per slot
+                        chunk_values = []
+                        for topk_slot in cutlass.range_constexpr(self.topk):
+                            values = cute.make_rmem_tensor((lane_elements,), cutlass.BFloat16)
+                            source = cute.make_tensor(
+                                cute.make_ptr(cutlass.BFloat16, route_row_address[topk_slot] + chunk_offset, AddressSpace.gmem, assumed_align=16),
+                                cute.make_layout((lane_elements,), stride=(1,)),
+                            )
+                            cute.copy(load_atom, source, values)
+                            chunk_values.append(values)
+                        for topk_slot in cutlass.range_constexpr(self.topk):
+                            if route_valid[topk_slot]:
+                                values = chunk_values[topk_slot]
+                                weight_pair = (route_weight[topk_slot], route_weight[topk_slot])
+                                for element in cutlass.range_constexpr(0, lane_elements, 2):
+                                    value_pair = (cutlass.Float32(values[element]), cutlass.Float32(values[element + 1]))
+                                    acc[element], acc[element + 1] = cute.arch.fma_packed_f32x2(
+                                        value_pair, weight_pair, (acc[element], acc[element + 1])
+                                    )
+                        if chunk_valid:
+                            partial = cute.make_rmem_tensor((lane_elements,), cutlass.BFloat16)
+                            partial.store(acc.load().to(cutlass.BFloat16))
+                            destination = cute.make_tensor(
+                                cute.make_ptr(cutlass.BFloat16, partial_row + chunk_offset, AddressSpace.gmem, assumed_align=16),
+                                cute.make_layout((lane_elements,), stride=(1,)),
+                            )
+                            cute.copy(load_atom, partial, destination)
+                iket.range_pop()
+                if cutlass.const_expr(self.tile_queue_policy == "relay_first"):
+                    # All partial stores are local to this GPU. The warp sync
+                    # carries every lane's stores to the elected release RMW.
+                    # SM0 acquires the complete RMW chain, then publishes the
+                    # partials to the NIC with one system fence before the puts.
+                    cute.arch.sync_warp()
+                    if lane == Int32(0):
+                        if cutlass.const_expr(self.macro_batch_mode != "off"):
+                            self._publish_macro_message(src_slot, message, Int32(gather_groups))
+                        cute.arch.atomic_add(workspace.ptr("relay_first.gather_done"), Int32(1), sem="release", scope="gpu")
+                    work = self._claim_gather(lane)
+                else:
+                    work = work + total_workers
+
+    @cute.jit
+    def _publish_macro_message(self, slot: Int32, message: Int32, groups: Int32):
+        """Lane 0, after warp-sync: join ALL hidden groups before counting a row.
+
+        Acq_rel RMWs carry every producer's stores into the final group's
+        release, and then into both the chunk and whole-macro RMW chains.
+        The sender's acquire and system fence publish that chain to the NIC.
+        """
+        workspace = self._device_workspace
+        router = self._router
+        arrived = cute.arch.atomic_add(
+            workspace.tensor("macro.message_groups").iterator
+            + slot * Int32(router.max_relay_tokens_per_node) + message,
+            Int32(1), sem="acq_rel", scope="gpu")
+        if arrived + Int32(1) == groups:
+            macro = Int32(0)
+            relative = message
+            prefix = Int32(0)
+            for index in cutlass.range_constexpr(getattr(self, "macro_count", 2)):
+                size = workspace.tensor(router.recv_splits_region)[slot, Int32(router.node_experts + 1 + index)]
+                if message >= prefix and message < prefix + size:
+                    macro = Int32(index)
+                    relative = message - prefix
+                prefix = prefix + size
+            chunk = relative // Int32(64)
+            cute.arch.atomic_add(
+                workspace.tensor("macro.chunk_ready").iterator
+                + (slot * Int32(getattr(self, "macro_count", 2)) + macro) * Int32(getattr(self, "macro_chunks", 128)) + chunk,
+                Int32(1), sem="acq_rel", scope="gpu")
+            cute.arch.atomic_add(workspace.tensor("macro.ready").iterator
+                + slot * Int32(getattr(self, "macro_count", 2)) + macro, Int32(1), sem="acq_rel", scope="gpu")
+
+    @cute.jit
+    def _send_macro_partials(self, slot: Int32):
+        """One existing GIN sender lane per peer; no cross-peer ready barrier."""
+        workspace = self._device_workspace
+        router = self._router
+        total = workspace.tensor(router.recv_splits_region)[slot, Int32(router.node_experts)]
+        begin = Int32(0)
+        for macro in cutlass.range_constexpr(getattr(self, "macro_count", 2)):
+            count = workspace.tensor(router.recv_splits_region)[slot, Int32(router.node_experts + 1 + macro)]
+            sent = Int32(0)
+            while sent < count:
+                rows = count
+                if cutlass.const_expr(self.macro_batch_mode == "whole"):
+                    ready = workspace.tensor("macro.ready").iterator + slot * Int32(getattr(self, "macro_count", 2)) + Int32(macro)
+                    while cute.arch.load(ready, Int32, sem="acquire", scope="gpu") < count:
+                        nanosleep(200)
+                else:
+                    chunk = sent // Int32(64)
+                    chunk_count = (count + Int32(63)) // Int32(64)
+                    ready_base = (workspace.tensor("macro.chunk_ready").iterator
+                        + (slot * Int32(getattr(self, "macro_count", 2)) + Int32(macro)) * Int32(getattr(self, "macro_chunks", 128)))
+                    expected = cutlass.min(Int32(64), count - sent)
+                    while cute.arch.load(ready_base + chunk, Int32, sem="acquire", scope="gpu") < expected:
+                        nanosleep(200)
+                    end_chunk = chunk + Int32(1)
+                    consecutive = Boolean(True)
+                    for extra in cutlass.range_constexpr(15):
+                        candidate = chunk + Int32(extra + 1)
+                        if candidate < chunk_count and consecutive:
+                            expected_next = cutlass.min(Int32(64), count - candidate * Int32(64))
+                            if cute.arch.load(ready_base + candidate, Int32, sem="acquire", scope="gpu") >= expected_next:
+                                end_chunk = candidate + Int32(1)
+                            else:
+                                consecutive = Boolean(False)
+                    rows = cutlass.min(count, end_chunk * Int32(64)) - sent
+                # The complete local producer chain was acquired above. Publish
+                # it system-wide before handing a source range to the NIC.
+                cute.arch.fence_acq_rel_sys()
+                # Same peer and sender lane: the final put's total credit
+                # certifies preceding ranges in this invocation's generation.
+                final = begin + sent + rows == total
+                self._issue_return_put(slot, begin + sent, rows, final)
+                sent = sent + rows
+            begin = begin + count
+
+    @cute.jit
+    def _claim_gather(self, lane: Int32) -> Int32:
+        claim = Int32(0)
+        if lane == Int32(0):
+            claim = cute.arch.atomic_add(self._device_workspace.ptr("relay_first.gather_claim"),
+                                         Int32(1), sem="relaxed", scope="gpu")
+        return cute.arch.shuffle_sync(claim, Int32(0))
+
+    @cute.jit
+    def _issue_return_put(self, src_slot: Int32, begin: Int32 = Int32(0), rows: Int32 = Int32(-1), final: Boolean = Boolean(True)) -> None:
+        if cutlass.const_expr(getattr(self, "relay_implementation", "optimized") == "legacy"):
+            self._legacy_issue_return_put(src_slot)
+        else:
+            self._optimized_issue_return_put(src_slot, begin, rows, final)
+
+    # Retained verbatim from 213c5ef, apart from the method name.
+    @cute.jit
+    def _legacy_issue_return_put(self, src_slot: Int32) -> None:
         """One coalesced return put: this rank's partials of source slot ``src_slot`` to that node's landing range.
 
         The GIN handle is rebuilt here from the entry-materialized pointer: a ``Gin`` object must not
@@ -1206,6 +2121,49 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
             )
 
     @cute.jit
+    def _optimized_issue_return_put(self, src_slot: Int32, begin: Int32 = Int32(0), rows: Int32 = Int32(-1), final: Boolean = Boolean(True)) -> None:
+        """One coalesced return put: this rank's partials of source slot ``src_slot`` to that node's landing range.
+
+        The GIN handle is rebuilt here from the entry-materialized pointer: a ``Gin`` object must not
+        cross a nested JIT boundary (MLIR dominance failure).
+        """
+        from nccl.core.device import cute as nccl_cute
+        from nccl.core.device.cute.gin import Gin
+
+        router = self._router
+        workspace = self._device_workspace
+        gin = Gin(ptr=self._gin_gpu_ptr)
+        coop = nccl_cute.thread()
+        source_node, my_slot_at_source = router._remote_slot_geometry_for(src_slot, self._local_rank)
+        recv_splits = workspace.tensor(router.recv_splits_region)
+        message_count = recv_splits[src_slot, Int32(router.node_experts)]
+        count = message_count
+        if rows >= Int32(0):
+            count = rows
+        if count > Int32(0):
+            range_layout = cute.make_layout((count * Int32(router.combine_row_bytes),), stride=(1,))
+            src_range = self._window_tensor(
+                router.intra_node_reduce_region, Int64(src_slot) * Int64(router.combine_range_bytes) + Int64(begin) * Int64(router.combine_row_bytes), cutlass.Uint8, range_layout, 16
+            )
+            dst_range = self._window_tensor(
+                router.combine_landing_region, Int64(my_slot_at_source) * Int64(router.combine_range_bytes) + Int64(begin) * Int64(router.combine_row_bytes), cutlass.Uint8, range_layout, 16
+            )
+            gin.put(
+                self._team_rail_value,
+                source_node,
+                self._gin_window,
+                dst_range,
+                self._gin_window,
+                src_range,
+                coop,
+                is_signal=final,
+                signal_id=Int32(router.combine_arrival_signal_base) + my_slot_at_source,
+                signal_op=GIN_SIGNAL_OP_ADD,
+                signal_op_arg=Int64(message_count),
+                given_release=nccl_cute.ThreadScope.THREAD,
+            )
+
+    @cute.jit
     def _return_partials_and_wait(self, lane: Int32) -> None:
         """SM0 relay warp 0: one coalesced return put per source node (lanes), then the origin's credit waits."""
         from nccl.core.device import cute as nccl_cute
@@ -1216,11 +2174,23 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         slots = router.remote_node_count
         gin = Gin(ptr=self._gin_gpu_ptr)
         coop = nccl_cute.thread()
+        if cutlass.const_expr(self.macro_batch_mode != "off"):
+            if lane < Int32(slots):
+                self._send_macro_partials(lane)
+            cute.arch.sync_warp()
         # Lane 0 acquires the rendezvous; the warp barrier orders the issuing lanes after it.
         iket.range_push("relay.wait_reduce_done")
         if lane == Int32(0):
             reduce_done = workspace.ptr(router.combine_reduce_done_region)
-            while cute.arch.load(reduce_done, Int32, sem="acquire", scope="gpu") != Int32(self.combine_worker_total):
+            target = Int32(self.combine_worker_total)
+            if cutlass.const_expr(self.tile_queue_policy == "relay_first"):
+                reduce_done = workspace.ptr("relay_first.gather_done")
+                messages = Int32(0)
+                for slot in cutlass.range_constexpr(slots):
+                    messages = messages + workspace.tensor(router.recv_splits_region)[Int32(slot), Int32(router.node_experts)]
+                # Every worker selects its groups from these same immutable counts.
+                target = messages * self._gather_groups_for_messages(messages)
+            while cute.arch.load(reduce_done, Int32, sem="acquire", scope="gpu") != target:
                 nanosleep(200)
             router.stamp(workspace, 11)
         cute.arch.sync_warp()
@@ -1232,8 +2202,9 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         iket.range_pop()
         iket.range_push("relay.return_put")
         # One lane per source node; a sequential node-rotated issue order was measured to land no earlier.
-        if lane < Int32(slots):
-            self._issue_return_put(lane)
+        if cutlass.const_expr(self.macro_batch_mode == "off"):
+            if lane < Int32(slots):
+                self._issue_return_put(lane)
         cute.arch.sync_warp()
         if lane == Int32(0):
             router.stamp(workspace, 12)
@@ -1300,7 +2271,7 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         if cutlass.const_expr(self._router.phase_stamps):
             router = self._router
             workspace = self._device_workspace
-            for local_expert in cutlass.range_constexpr(self.experts_per_rank):
+            for local_expert in cutlass.range(self.experts_per_rank, unroll=1):
                 router.wait_for_relay_records(workspace, Int32(local_expert))
             if lane == Int32(0):
                 router.stamp(workspace, 16)
@@ -1317,9 +2288,11 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
             workspace = self._device_workspace
             sizes = router.final_sizes_tensor(workspace)
             fc2_done = workspace.ptr(self.fc2_done_region)
-            for local_expert in cutlass.range_constexpr(self.experts_per_rank):
+            for local_expert in cutlass.range(self.experts_per_rank, unroll=1):
                 size = sizes[local_expert]
                 tiles = (size + Int32(self.tokens_per_fc1_ready_slot - 1)) // Int32(self.tokens_per_fc1_ready_slot)
+                if cutlass.const_expr(self.tile_queue_policy == "relay_first"):
+                    tiles = workspace.tensor("relay_first.layout")[local_expert, Int32(1)]
                 target = tiles * Int32(self.fc2_done_signals_per_token_tile)
                 while cute.arch.load(fc2_done + local_expert, Int32, sem="acquire", scope="sys") < target:
                     nanosleep(200)
@@ -1350,9 +2323,9 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         """Every relay warp of every CTA (but SM0 warp 0): push the relay records of this rank's landed messages to their owners.
 
         Thread ``g`` of the grid-wide scanner space handles messages ``g, g + G, ...`` of every
-        source slot landed at THIS rank (the pull-style scan of every node message by every rank
-        took up to 340 us at N4R8 under IKET). The route words and weights are read from the header
-        plane that landed with the Step 3 row, so the scan overlaps the payload flight. A route word naming an expert of node-local
+        source slot that landed at this rank. Each rank scans only its own messages.
+        Route words and weights come from the header plane that landed with the Step 3 row,
+        so the scan overlaps the payload flight. A route word naming an expert of node-local
         owner ``o`` becomes one record at the next free row of the owner's (expert, slot, this rank)
         bucket: the owner's published ``relay_base`` plus this rank's fill counter of the (owner,
         expert, slot) bucket (rows of a bucket are filled in arrival order, which does not matter for
@@ -1382,9 +2355,8 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         push_fill = workspace.tensor(router.layout_push_fill_region)
         records_address = workspace.ptr(router.final_records_region).toint()
         written_address = workspace.ptr(router.relay_written_region).toint()
-        # One flattened (slot, message) index space: at T=256 the 525 messages of a rank at N4R8 fit one
-        # per thread (the per-slot loop gave the same threads one message per slot, serially: SM0's
-        # scan took 43 us in the N4R8 phase stamps against 17 us at N2R4).
+        # Flatten (slot, message) so threads can scan messages from different slots
+        # in parallel without a serial loop over slots.
         slot_counts = []
         total_messages = Int32(0)
         for slot_index in cutlass.range_constexpr(slots):
@@ -1444,6 +2416,17 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
                         scope="sys",
                     )
                     row = base + fill
+                    if cutlass.const_expr(self.tile_queue_policy == "relay_first"):
+                        layout_address = workspace.ptr("relay_first.layout").toint() + owner_offset
+                        tile_base = cute.arch.load(cute.make_ptr(Int32,
+                            layout_address + Int64(local_expert * Int32(3) + Int32(2)) * Int64(4),
+                            AddressSpace.gmem, assumed_align=4), Int32, sem="relaxed", scope="sys")
+                        pool_base = cute.arch.load(cute.make_ptr(Int32,
+                            workspace.ptr(router.layout_pool_base_region).toint() + owner_offset + Int64(local_expert) * Int64(4),
+                            AddressSpace.gmem, assumed_align=4), Int32, sem="relaxed", scope="sys")
+                        tile_slot = tile_base + (row - pool_base) // Int32(self.tokens_per_fc1_ready_slot)
+                        workspace.tensor("relay_first.route_done_ptr")[src_slot, message, Int32(topk_slot)] = (
+                            workspace.ptr("relay_first.fc2_ready_mirror").toint() + Int64(owner_in_node) * Int64(self.max_fc1_ready_slot_count * 32 * 4) + Int64(tile_slot) * Int64(32 * 4))
                     stg_b64(
                         records_address + owner_offset + Int64(row) * Int64(TokenSrcMetadata.nbytes),
                         TokenSrcMetadata(
@@ -1476,6 +2459,11 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
             # and its local reverse-map stores; the relaxed increments of the owners' per-expert
             # counters are what the owners' acquire loads synchronize with (I9 chain:
             # relay_written -> pull -> tile -> fc2_done).
+            if cutlass.const_expr(self.tile_queue_policy == "relay_first"):
+                cute.arch.fence_acq_rel_sys()
+                mapped = workspace.tensor("relay_first.route_mapped")
+                cute.arch.atomic_add(mapped.iterator + src_slot * Int32(router.max_relay_tokens_per_node) + message,
+                                     Int32(1), sem="release", scope="gpu")
             wrote_any = Boolean(False)
             for topk_slot in cutlass.range_constexpr(self.topk):
                 wrote_any = wrote_any | wrote_record[topk_slot]

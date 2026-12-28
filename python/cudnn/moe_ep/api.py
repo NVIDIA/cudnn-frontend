@@ -26,7 +26,14 @@ from ._config import (
     ResolvedMoeEpConfig,
     resolve_moe_ep_config,
 )
-from ._contracts import gather_training_preflight, training_collective_device, training_preflight, validate_training_device
+from ._contracts import (
+    _TrainingCollectiveError,
+    gather_training_preflight,
+    training_collective_device,
+    training_peer_preparation,
+    training_preflight,
+    validate_training_device,
+)
 from ._tuning import (
     MoeEpAutotuneCandidateResult,
     MoeEpAutotuneResult,
@@ -57,6 +64,7 @@ from ._types import (
     MoeTensor,
 )
 from ._validation import (
+    shared_activation_scale_spec,
     validate_backward_source_weights,
     validate_forward,
     validate_forward_source_weights,
@@ -64,6 +72,7 @@ from ._validation import (
     validate_native_discrete_backward_weights,
     validate_native_discrete_forward_weights,
     validate_native_forward_weights,
+    validate_shared_activation_scale,
     validate_training_backward_outputs,
     validate_training_discrete_wgrad_outputs,
     validate_training_forward_outputs,
@@ -249,11 +258,11 @@ class MoeEp:
     aliasing, and overflow checks remain enabled in both modes.
 
     ``physical_recv_pool_rows`` is the exact number of physical padded
-    receive-pool rows. An explicit value ``P`` must satisfy ``P % 128 == 0``;
-    the backend derives an operation-scoped logical route limit without
-    shrinking the requested backing pool. ``None`` selects a static canonical
-    pool that covers both inference and training padding policies. BF16,
-    FP4 and mixed-format calls require this automatic pool.
+    receive-pool rows. An explicit value ``P`` must satisfy ``P % 128 == 0``.
+    Only complete token padding blocks are usable. Overflow depends on the
+    actual padded rows per destination. ``None`` selects a static canonical
+    pool that covers both inference and training padding policies.
+    BF16, FP4 and mixed-format calls require this automatic pool.
     """
 
     def __init__(self, config: MoeEpConfig) -> None:
@@ -276,6 +285,7 @@ class MoeEp:
             int,
             tuple[weakref.ReferenceType[torch.Tensor], int, int],
         ] = {}
+        self._failed_training_backend = None
         self._poisoned = False
         self._closed = False
 
@@ -510,7 +520,7 @@ class MoeEp:
             if self._closed:
                 raise RuntimeError("MoeEp is closed")
             if self._poisoned:
-                raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
+                raise RuntimeError("MoeEp is unusable after a runtime failure; close the instance")
             from . import _backend
 
             state = self._execution_state
@@ -551,7 +561,7 @@ class MoeEp:
             if self._closed:
                 raise RuntimeError("MoeEp is closed")
             if self._poisoned:
-                raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
+                raise RuntimeError("MoeEp is unusable after a runtime failure; close the instance")
             resolved = self._execution_state.resolved_config
             preflight = contextlib.nullcontext()
             # Request validation must participate again if a later local pack
@@ -621,6 +631,8 @@ class MoeEp:
         )
 
         with self._lifecycle_lock:
+            if self._poisoned:
+                raise RuntimeError("MoeEp is unusable after a runtime failure; close the instance")
             state = self._execution_state
             # Keep the active backend alive until a winner passes final
             # validation. Candidate failure must not invalidate its warmed
@@ -631,8 +643,6 @@ class MoeEp:
             try:
                 if self._closed:
                     raise RuntimeError("MoeEp is closed")
-                if self._poisoned:
-                    raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
                 if self._training_state is not None:
                     raise RuntimeError("autotune_inference must be called before " "prepare_training()")
                 if self.config.data_path.compute_format is MoeFormat.NVFP4:
@@ -828,6 +838,8 @@ class MoeEp:
         )
 
         with self._lifecycle_lock:
+            if self._poisoned:
+                raise RuntimeError("MoeEp is unusable after a runtime failure; close the instance")
             execution_state = self._execution_state
             resolved = execution_state.resolved_config
             weight_storage_mode = resolved.public_config.training_weight_storage_mode
@@ -841,8 +853,6 @@ class MoeEp:
             try:
                 if self._closed:
                     raise RuntimeError("MoeEp is closed")
-                if self._poisoned:
-                    raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
                 if self._training_state is not None:
                     raise RuntimeError(f"autotune_{phase_name} must be called before " "prepare_training()")
                 if resolved.public_config.data_path.compute_format is MoeFormat.NVFP4:
@@ -866,6 +876,8 @@ class MoeEp:
                     max_candidates=max_candidates,
                     key=tuning_key,
                 )
+                if phase_name == "training_backward" and any(t.dgrad_optimization == "sm_specialized" for t in (baseline_tuning, *normalized)):
+                    raise NotImplementedError("sm_specialized requires manual tuning, including dfc2_role_clusters")
             except BaseException as exc:
                 entry_error = exc
             with training_collective_device(group, device):
@@ -1036,6 +1048,7 @@ class MoeEp:
                         )
                         execution = training_state.views(token_count=token_count)
 
+                        # Autotune owns a fresh private workspace that callers cannot alias.
                         def run_forward():
                             return launch_training_forward(
                                 training_state,
@@ -1045,6 +1058,7 @@ class MoeEp:
                                 topk_weights,
                                 weights=forward_weights,
                                 out=forward_out,
+                                caller_tensors=None,
                             )
 
                         def run_backward():
@@ -1063,6 +1077,7 @@ class MoeEp:
                                 valid_route_counts=forward_out.valid_route_counts,
                                 expert_offsets=forward_out.expert_offsets,
                                 out=backward_out,
+                                caller_tensors=None,
                             )
 
                         if phase_name == "training_forward":
@@ -1102,9 +1117,7 @@ class MoeEp:
                     if group is not None:
                         dist.barrier(group=group)
                 except BaseException as exc:
-                    if backend is not None:
-                        with contextlib.suppress(Exception):
-                            backend.close()
+                    self._discard_training_backend(backend, exc)
                     raise RuntimeError(f"MoeEp autotune_{phase_name} candidate {index} " f"{tuning!r} failed during {phase}: {exc}") from exc
 
             winner = select_winner(results)
@@ -1212,7 +1225,7 @@ class MoeEp:
             if self._closed:
                 raise RuntimeError("MoeEp is closed")
             if self._poisoned:
-                raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
+                raise RuntimeError("MoeEp is unusable after a runtime failure; close the instance")
             output = self(
                 activation,
                 fc1_weight,
@@ -1224,6 +1237,18 @@ class MoeEp:
             device = activation.device
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
+
+    def training_shared_activation_scale_spec(self) -> tuple[tuple[int, int], tuple[int, int], torch.dtype, int]:
+        """Return shape, stride, dtype and byte alignment for the blocked shared input scales.
+
+        The rank-two tensor describes storage. Pack logical scales in 128x4 tiles
+        as documented for Shared Expert forward, including capacity padding.
+        """
+        with self._lifecycle_lock:
+            self._require_training_prepared()
+            if not getattr(self._training_state, "shared_enabled", False):
+                raise RuntimeError("shared activation scales require prepare_training(enable_shared_expert=True)")
+            return shared_activation_scale_spec(self._execution_state.resolved_config)
 
     def training_symmetric_buffers(
         self,
@@ -1243,11 +1268,21 @@ class MoeEp:
         if not self.config.data_path._uses_mxfp8_training_kernel:
             raise NotImplementedError(f"{operation} requires matching MXFP8 activation and weight formats")
 
+    @contextlib.contextmanager
+    def _guard_training_preparation(self):
+        try:
+            yield
+        except _TrainingCollectiveError:
+            # Releasing local resources does not restore a failed process group.
+            self._poisoned = True
+            raise
+
     def prepare_training(
         self,
         *,
         device: torch.device | str | int | None = None,
         enable_combine_wgrad: bool = False,
+        enable_shared_expert: bool = False,
     ) -> Mapping[
         str,
         tuple[tuple[int, ...], tuple[int, ...], torch.dtype, int],
@@ -1275,31 +1310,49 @@ class MoeEp:
         overrides are validated symmetrically across ranks during preflight. The
         prepared mode is fixed for the lifetime of the training instance.
 
+        Set ``enable_shared_expert=True`` on every EP rank for the shared
+        forward mode. It returns forward-only requirements, including the local shared
+        output and three caller-owned shared saved tensors. Query the input
+        scale layout with :meth:`training_shared_activation_scale_spec`.
+
         All training work for this instance must execute sequentially on one
         CUDA stream. This contract is documented but not checked at runtime.
         """
         from . import _backend
 
-        with self._lifecycle_lock:
+        with self._lifecycle_lock, self._guard_training_preparation():
+            if self._poisoned:
+                raise RuntimeError("MoeEp is unusable after a runtime failure; close the instance")
             execution_state = self._execution_state
             resolved = execution_state.resolved_config
             weight_storage_mode = resolved.public_config.training_weight_storage_mode.value
+            nvfp4_env_sig = None
             resolved_device = None
             entry_error = None
             try:
                 if self._closed:
                     raise RuntimeError("MoeEp is closed")
-                if self._poisoned:
-                    raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
                 if self._training_state is not None:
                     raise RuntimeError("MoeEp training is already prepared")
                 if not isinstance(enable_combine_wgrad, bool):
                     raise TypeError("enable_combine_wgrad must be a bool")
+                if not isinstance(enable_shared_expert, bool):
+                    raise TypeError("enable_shared_expert must be a bool")
+                if enable_shared_expert and enable_combine_wgrad:
+                    raise ValueError("enable_shared_expert and enable_combine_wgrad are mutually exclusive")
                 is_nvfp4 = resolved.public_config.data_path.compute_format is MoeFormat.NVFP4
                 if is_nvfp4:
+                    if enable_shared_expert:
+                        raise NotImplementedError("Shared Expert requires MXFP8 training")
+                    if resolved.public_config.training_backward_tuning.dgrad_optimization == "sm_specialized":
+                        raise NotImplementedError("sm_specialized requires Rubin MXFP8 training")
+                    if resolved.public_config.training_forward_tuning.shared_expert_token_back_warps is not None:
+                        raise ValueError("shared_expert_token_back_warps requires Shared Expert forward")
                     if enable_combine_wgrad:
                         raise ValueError("enable_combine_wgrad is not supported for NVFP4 MegaMoE")
                 elif self.config.data_path.operand_format is MoeFormat.BF16:
+                    if enable_shared_expert:
+                        raise NotImplementedError("Shared Expert requires MXFP8 training")
                     if self.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_THEN_UP:
                         raise ValueError("BF16 prepare_training requires fc1_weight_layout=GATE_THEN_UP")
                     if self.training_weight_storage_mode is not MoeEpNativeWeightStorageMode.CONTIGUOUS:
@@ -1312,7 +1365,6 @@ class MoeEp:
                         raise ValueError("prepare_training requires fc1_weight_layout=GATE_UP_INTERLEAVED_32")
                 resolved_device = _resolve_training_device(device)
                 validate_training_device(resolved, resolved_device)
-                nvfp4_env_sig = None
                 if is_nvfp4:
                     from ._nvfp4_compat import (
                         env_preflight_signature,
@@ -1334,26 +1386,38 @@ class MoeEp:
                     nvfp4_env_sig = env_preflight_signature(nvfp4_env)
             except BaseException as exc:
                 entry_error = exc
-                nvfp4_env_sig = None
-            mode = (weight_storage_mode, enable_combine_wgrad)
+            mode = (weight_storage_mode, enable_combine_wgrad, enable_shared_expert)
             modes = gather_training_preflight(resolved, mode, device=resolved_device, stage="prepare_training entry", error=entry_error)
             if any(value[0] != weight_storage_mode for value in modes):
                 raise RuntimeError("MoeEpConfig.training_weight_storage_mode must match " "on every expert-parallel rank; modes by rank: " f"{modes}")
-            if any(value != mode for value in modes):
+            if any(value[1] != enable_combine_wgrad for value in modes):
                 raise RuntimeError("enable_combine_wgrad must match on every expert-parallel rank")
+            if any(value[2] != enable_shared_expert for value in modes):
+                raise RuntimeError("enable_shared_expert must match on every expert-parallel rank")
             assert resolved_device is not None
             signature = (_training_prepare_signature(resolved), nvfp4_env_sig)
             if any(value != signature for value in gather_training_preflight(resolved, signature, device=resolved_device, stage="prepare_training config")):
                 raise RuntimeError("MoeEp prepare_training config must match on every expert-parallel rank")
 
             if resolved.public_config.data_path.compute_format is MoeFormat.NVFP4:
-                from ._nvfp4_training import Nvfp4Training
+                training_state = None
+                try:
+                    with training_peer_preparation(resolved, resolved_device) as peers, torch.cuda.device(resolved_device):
+                        from ._nvfp4_training import Nvfp4Training
 
-                with torch.cuda.device(resolved_device):
-                    training_state = Nvfp4Training(resolved, resolved_device)
+                        training_state = Nvfp4Training(resolved, resolved_device, peers=peers)
+                        requirements = training_state.public_requirements()
+                except BaseException as exc:
+                    if training_state is not None:
+                        try:
+                            training_state.close()
+                        except Exception as cleanup:
+                            self._poisoned = True
+                            _backend._note_cleanup_error(exc, cleanup)
+                    raise
                 self._training_state = training_state
-                self._training_requirements = training_state.public_requirements()
-                return self._training_requirements
+                self._training_requirements = requirements
+                return requirements
 
             backend = execution_state.backend
             next_execution_state = execution_state
@@ -1369,23 +1433,43 @@ class MoeEp:
                         raise ValueError(f"MoeEp backend is bound to {backend.device}; got {resolved_device}")
                 assert backend is not None
                 with torch.cuda.device(resolved_device):
-                    training_state = backend.prepare_training(enable_combine_wgrad=True) if enable_combine_wgrad else backend.prepare_training()
+                    if enable_shared_expert:
+                        training_state = backend.prepare_training(enable_shared_expert=True)
+                    elif enable_combine_wgrad:
+                        training_state = backend.prepare_training(enable_combine_wgrad=True)
+                    else:
+                        training_state = backend.prepare_training()
                 requirements = training_state.public_requirements()
-            except BaseException:
-                if backend is not None and backend is not execution_state.backend:
-                    with contextlib.suppress(Exception):
-                        backend.close()
+            except BaseException as exc:
+                self._discard_training_backend(backend, exc)
                 raise
             self._execution_state = next_execution_state
             self._training_state = training_state
             self._training_requirements = requirements
             return requirements
 
+    def _discard_training_backend(self, backend, primary: BaseException) -> None:
+        """Keep a close-only owner for failed initialization, even for temporary candidates."""
+        from ._backend import _note_cleanup_error
+
+        if backend is None:
+            return
+        if getattr(backend, "_failed_training_state", None) is None:
+            if backend is self._execution_state.backend:
+                return
+            try:
+                backend.close()
+                return
+            except Exception as exc:
+                _note_cleanup_error(primary, exc)
+        self._failed_training_backend = backend
+        self._poisoned = True
+
     def _require_training_prepared(self) -> None:
         if self._closed:
             raise RuntimeError("MoeEp is closed")
         if self._poisoned:
-            raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
+            raise RuntimeError("MoeEp is unusable after a runtime failure; close the instance")
         if self._training_state is None or self._training_requirements is None:
             raise RuntimeError("prepare_training() must be called first")
 
@@ -1442,6 +1526,8 @@ class MoeEp:
         *,
         weights: MoeEpForwardWeights | MoeEpNativeForwardWeights | MoeEpNativeDiscreteForwardWeights | MoeEpNvfp4ForwardWeights | MoeEpNvfp4FusedForwardWeights,
         out: MoeEpTrainingForwardOutputs,
+        shared_weights: MoeEpNativeForwardWeights | None = None,
+        shared_activation_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run forward sequentially on this instance's training CUDA stream.
 
@@ -1455,6 +1541,11 @@ class MoeEp:
 
         MXFP8 requires kernel-native weights and the full forward output bundle.
 
+        Return the active routed BF16 rows. Shared forward also writes
+        unweighted local rows to ``out.shared_output``. Supply one expert in
+        ``shared_weights`` and blocked E8M0 ``shared_activation_scale`` matching
+        the quantized activation on every call, including graph replay.
+
         For ``MoeFormat.NVFP4``, ``activation`` must be a BF16 CUDA tensor ``(T, H)``,
         ``weights`` must be :class:`MoeEpNvfp4FusedForwardWeights` or logical
         :class:`MoeEpNvfp4ForwardWeights`, and ``out`` must supply all buffers listed by
@@ -1467,6 +1558,8 @@ class MoeEp:
             assert self._training_state is not None
             assert self._training_requirements is not None
             if self.config.data_path.compute_format is MoeFormat.NVFP4:
+                if shared_weights is not None or shared_activation_scale is not None:
+                    raise ValueError("shared inputs require enable_shared_expert=True")
                 with torch.cuda.device(self._training_state.device):
                     return self._training_state.forward(activation, topk_idx, topk_weights, weights, out)
             execution_state = self._execution_state
@@ -1480,6 +1573,8 @@ class MoeEp:
                             raise RuntimeError("MoeEp must be warmed up before CUDA Graph capture")
                     preflight = training_preflight(execution_state.resolved_config, device=device, stage="first BF16 training request")
                 with preflight:
+                    if shared_weights is not None or shared_activation_scale is not None:
+                        raise ValueError("shared inputs require enable_shared_expert=True")
                     if not isinstance(weights, MoeEpForwardWeights):
                         raise TypeError("BF16 training weights must be a MoeEpForwardWeights")
                     request = validate_forward(
@@ -1493,7 +1588,7 @@ class MoeEp:
                     )
                     self._get_backend(request)
                     validate_training_forward_outputs(out, self._training_requirements, device=device)
-                    for name in ("fc1_sfa", "valid_route_counts", "expert_offsets"):
+                    for name in ("fc1_sfa", "valid_route_counts", "expert_offsets", "shared_output", "shared_fc1_preact", "shared_fc1_a", "shared_fc1_sfa"):
                         if getattr(out, name) is not None:
                             raise ValueError(f"BF16 training requires out.{name} to be None")
                     for name in self._training_requirements:
@@ -1516,43 +1611,55 @@ class MoeEp:
                 with torch.cuda.device(device):
                     return self._training_state.training_forward(request, out)
 
-            token_count = validate_training_input(
-                execution_state.resolved_config,
-                "activation",
-                activation,
-                topk_idx,
-                topk_weights,
-                device=device,
-                validate_expert_ids=self.validation_mode == "strict",
-            )
-            if self._training_state.weight_storage_mode == "discrete":
-                self._validate_discrete_pointer_lifetime(
-                    weights,
-                    validate=validate_native_discrete_forward_weights,
-                    device=device,
-                )
-            else:
-                validate_native_forward_weights(
+            shared_enabled = getattr(self._training_state, "shared_enabled", False)
+            cold = shared_enabled and self._training_state.shared_compiled is None
+            if cold:
+                with torch.cuda.device(device):
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError("shared expert forward must be compiled before CUDA Graph capture")
+
+            # The first shared launch closes this scope immediately before publishing
+            # the compiled callable. Any earlier local exception joins the same exchange.
+            with contextlib.ExitStack() if cold else contextlib.nullcontext() as cold_start:
+                if cold_start is not None:
+                    cold_start.enter_context(training_preflight(execution_state.resolved_config, device=device, stage="prepare shared expert forward"))
+                token_count = validate_training_input(
                     execution_state.resolved_config,
-                    weights,
+                    "activation",
+                    activation,
+                    topk_idx,
+                    topk_weights,
+                    device=device,
+                    validate_expert_ids=self.validation_mode == "strict",
+                )
+                if self._training_state.weight_storage_mode == "discrete":
+                    self._validate_discrete_pointer_lifetime(
+                        weights,
+                        validate=validate_native_discrete_forward_weights,
+                        device=device,
+                    )
+                else:
+                    validate_native_forward_weights(
+                        execution_state.resolved_config,
+                        weights,
+                        device=device,
+                    )
+                shared_names = ("shared_fc1_preact", "shared_fc1_a", "shared_fc1_sfa", "shared_output")
+                forward_names = ("output", "fc1_preact", "fc1_a", "fc1_sfa", "valid_route_counts", "expert_offsets")
+                validate_training_forward_outputs(
+                    out,
+                    self._training_requirement_subset(forward_names + shared_names if shared_enabled else forward_names),
                     device=device,
                 )
-            validate_training_forward_outputs(
-                out,
-                self._training_requirement_subset(
-                    (
-                        "output",
-                        "fc1_preact",
-                        "fc1_a",
-                        "fc1_sfa",
-                        "valid_route_counts",
-                        "expert_offsets",
-                    )
-                ),
-                device=device,
-            )
-            validate_training_non_aliasing(
-                {
+                shared_tensors = {f"out.{name}": getattr(out, name) for name in shared_names}
+                shared_tensors["shared_activation_scale"] = shared_activation_scale
+                if shared_enabled:
+                    validate_shared_activation_scale(execution_state.resolved_config, shared_activation_scale, device=device)
+                    validate_native_forward_weights(execution_state.resolved_config, shared_weights, device=device, shared=True)
+                    shared_tensors.update({f"shared_{name}": tensor for name, tensor in self._native_weight_tensors(shared_weights).items()})
+                elif shared_weights is not None or any(tensor is not None for tensor in shared_tensors.values()):
+                    raise ValueError("shared weights, activation scale and destinations require prepare_training(enable_shared_expert=True)")
+                aliases = {
                     **_named_moe_tensors("activation", activation),
                     "topk_idx": topk_idx,
                     "topk_weights": topk_weights,
@@ -1563,25 +1670,29 @@ class MoeEp:
                     "out.fc1_sfa": out.fc1_sfa,
                     "out.valid_route_counts": out.valid_route_counts,
                     "out.expert_offsets": out.expert_offsets,
+                    **shared_tensors,
                 }
-            )
-            from ._megamoe_backend.mxfp8._training_execute import (
-                launch_training_forward,
-            )
+                from ._megamoe_backend.mxfp8._training_execute import (
+                    launch_training_forward,
+                )
 
-            with torch.cuda.device(device):
-                execution = self._training_state.views(
-                    token_count=token_count,
-                )
-                return launch_training_forward(
-                    self._training_state,
-                    execution,
-                    activation,
-                    topk_idx,
-                    topk_weights,
-                    weights=weights,
-                    out=out,
-                )
+                with torch.cuda.device(device):
+                    execution = self._training_state.views(
+                        token_count=token_count,
+                    )
+                    return launch_training_forward(
+                        self._training_state,
+                        execution,
+                        activation,
+                        topk_idx,
+                        topk_weights,
+                        weights=weights,
+                        out=out,
+                        shared_weights=shared_weights,
+                        shared_activation_scale=shared_activation_scale,
+                        cold_start=cold_start,
+                        caller_tensors=aliases,
+                    )
 
     def training_backward(
         self,
@@ -1761,6 +1872,8 @@ class MoeEp:
             self._require_training_prepared()
             self._require_matching_mxfp8("training_backward_with_wgrad" if combined else "training_backward")
             assert self._training_state is not None
+            if getattr(self._training_state, "shared_enabled", False):
+                raise NotImplementedError("training backward is unavailable with enable_shared_expert=True")
             if self.config.data_path.compute_format is MoeFormat.NVFP4:
                 raise NotImplementedError("NVFP4 MoeEp does not support training_backward_with_wgrad; pass dw1 and dw2 to training_backward()")
             prepared_for_combine = getattr(self._training_state, "combine_prepared", None) is not None
@@ -1854,7 +1967,6 @@ class MoeEp:
                 if any(contract != (torch.bfloat16, MoeEpWgradLayout.GEMM_ROW_MAJOR) for contract in layouts.values()):
                     raise ValueError("wgrad_out must use dense BF16 GEMM_ROW_MAJOR buffers")
                 aliases.update({"wgrad_out.fc1": wgrad_out.fc1, "wgrad_out.fc2": wgrad_out.fc2})
-            validate_training_non_aliasing(aliases)
             from ._megamoe_backend.mxfp8._training_execute import (
                 launch_training_backward,
             )
@@ -1876,6 +1988,7 @@ class MoeEp:
                     valid_route_counts=valid_route_counts,
                     expert_offsets=expert_offsets,
                     out=backward_output,
+                    caller_tensors=aliases,
                     **({"wgrad_out": wgrad_out} if combined else {}),
                 )
 
@@ -1919,6 +2032,8 @@ class MoeEp:
             self._require_training_prepared()
             self._require_matching_mxfp8("training_wgrad")
             assert self._training_state is not None
+            if getattr(self._training_state, "shared_enabled", False):
+                raise NotImplementedError("training WGrad is unavailable with enable_shared_expert=True")
             if self.config.data_path.compute_format is MoeFormat.NVFP4:
                 if not isinstance(accumulate, bool):
                     raise TypeError(f"accumulate must be a bool, got {type(accumulate).__name__}")
@@ -2057,6 +2172,10 @@ class MoeEp:
                 if close_training is not None:
                     close_training()
             state = self._execution_state
+            if self._failed_training_backend is not None:
+                if self._failed_training_backend is not state.backend:
+                    self._failed_training_backend.close()
+                self._failed_training_backend = None
             if state.backend is not None:
                 close_backend = getattr(state.backend, "close", None)
                 if close_backend is not None:
@@ -2073,12 +2192,18 @@ class MoeEp:
             if self._closed:
                 raise RuntimeError("MoeEp is closed")
             if self._poisoned:
-                raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
+                raise RuntimeError("MoeEp is unusable after a runtime failure; close the instance")
             return self
 
     def __exit__(self, exc_type, exc_value, traceback) -> bool:
-        del exc_type, exc_value, traceback
-        self.close()
+        try:
+            self.close()
+        except Exception as cleanup:
+            if exc_value is None:
+                raise
+            from ._backend import _note_cleanup_error
+
+            _note_cleanup_error(exc_value, cleanup)
         return False
 
     def __del__(self) -> None:

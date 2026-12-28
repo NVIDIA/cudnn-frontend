@@ -5,17 +5,14 @@ before ``cute.compile`` from the span of shared memory the host gives the push:
 
     [ mbarriers | destination slots | route table | ring: chains x stages x row_bytes ]
 
-Each chain is one thread running g2s -> s2g one row at a time, so throughput scales with the chain count. The
-``PushRingPlan`` constants were measured on GR100 EP4 (warps, ``CHUNK_ROWS`` and ring depth checked at T 1024-8192):
+Each chain is one thread moving one row at a time from global to shared memory and back.
+The plan balances concurrent copies against shared memory use and the work left at the tail.
 
-* warps per CTA (``default_push_warps``): 16 fill NVLink (8 / 16 / 32 warps: 756 / 855 / no gain GB/s); rows under
-  3 KB (``SMALL_ROW_BYTES``) get 32, since the ~1 us per-row cost leaves 16 short (NVFP4 Kimi K3 816 -> 979 GB/s).
-* ``CHUNK_ROWS``: rows claimed per atomic; a bigger chunk leaves a longer tail. 80 cases (10 shapes x T 1024-8192 x
-  2 routings), 2 / 3 / 4 interleaved: 2 is worst 1.8% from the per-case best, 3 3.4%, 4 5.8%; 8 lost up to 17%.
-* ``RING_STAGES_MAX``: a serial chain gains nothing past 2 slots; 1..5 slots -> 946 / 965 / 953 / 938 / 922 GB/s.
-* ``WARP_CHAIN_BYTES``: auto chains per warp (a host with few warps and a large span: the overlap kernel) = the most
-  whose rows together stay within it. Overlap stage, T 2048-8192: qwen3_next MXFP8 (2112 B) best at 4
-  chains, bf16 (4096 B) and V4 Flash MXFP8 (4224 B) at 1-2; this rule is within 1% of the best everywhere.
+* ``default_push_warps`` uses 16 warps per CTA and doubles that count for rows smaller
+  than ``SMALL_ROW_BYTES`` to hide the fixed cost of each copy.
+* ``CHUNK_ROWS`` limits the number of rows claimed per atomic to keep the tail short.
+* ``RING_STAGES_MAX`` bounds the storage used by each serial chain.
+* ``WARP_CHAIN_BYTES`` limits how many rows a warp can keep in flight across its chains.
 """
 from __future__ import annotations
 
@@ -27,8 +24,7 @@ from ....quant_def import CombineFormat
 
 @dataclass(frozen=True)
 class PushRingPlan:
-    """Byte layout of the push inside its span (offsets relative to the 128 B aligned span start), and the measured
-    constants of the plan (module docstring)."""
+    """Push layout with byte offsets relative to the 128 B aligned span start."""
 
     SPAN_ALIGN = 128            # bulk-copy alignment of the span start and of the ring
     CHUNK_ROWS = 2

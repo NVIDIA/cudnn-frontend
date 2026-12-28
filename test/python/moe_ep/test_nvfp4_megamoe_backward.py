@@ -1165,7 +1165,7 @@ def test_nvfp4_megamoe_backward_review_guards():
 
         neg_grad_act = torch._neg_view(bout.grad_activation)
         assert neg_grad_act.is_neg()
-        with pytest.raises(ValueError, match="lazy-negative view"):
+        with pytest.raises(ValueError, match="grad_activation must not be a negative view"):
             op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=replace(bout, grad_activation=neg_grad_act))
 
         unaligned_buf = torch.zeros(rm_fc1.numel() + 1, dtype=torch.float32, device=x.device)

@@ -22,6 +22,12 @@ def _config(operand_format):
     )
 
 
+def test_bf16_training_rejects_shared_expert_before_device_setup():
+    with MoeEp(_config(MoeFormat.BF16)) as op:
+        with pytest.raises(NotImplementedError, match="Shared Expert"):
+            op.prepare_training(device="cpu", enable_shared_expert=True)
+
+
 def test_activation_format_defaults_to_operand_format():
     config = _config(MoeFormat.MXFP8)
     assert config.data_path._activation_format is MoeFormat.MXFP8

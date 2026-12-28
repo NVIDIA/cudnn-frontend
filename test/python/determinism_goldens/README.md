@@ -3312,6 +3312,58 @@ shared-memory-poisoned launches matched the independent reference bitwise.
 The unsafe control produced a mismatch in all 200 launches. SM103 and SM107
 remain unverified.
 
+### MoeEP batch-invariant forward on GB200 and Rubin (2026-12-23 PT)
+
+Two initial EP1 rollout checks per GPU skipped because the exact runtime
+had no golden. Separate recording runs passed all selected replay and
+reference checks. The new files preserve the actual runtime of each run.
+All input and output tensor names, shapes, dtypes and hashes matched the
+existing files for the same architecture listed below.
+
+| GPU | Driver API | Recorded key | Cases passed / failed / skipped | Compared with |
+|---|---:|---|---:|---|
+| GB200, SM100, 152 SMs | 13020 | `b57269458cfe13ee` | 8 / 0 / 0 | `230d54c985db5154` |
+| Rubin, SM107, 212 SMs | 13050 | `03a2f87f98852976` | 9 / 0 / 0 | `3429d4edc2f899ac` |
+
+Both used CUDA 13.2, cuDNN 9.22, CuTe DSL 4.8.1 and TVM FFI 0.1.16.
+Separate strict runs using the committed files passed all 8 GB200 and
+9 Rubin golden checks with no failures or skips. These checks cover
+forward outputs only.
+From `test/python`, run the following with `CUDNN_DETERMINISM_RECORD`
+unset. Omit the final exclusion on SM107 to include the MXFP4 case.
+
+```sh
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -m "" \
+    moe_ep/test_moe_ep_batch_invariance.py moe_ep/test_megamoe_bf16_bi.py \
+    moe_ep/test_megamoe_inference_bi.py \
+    -k '(batch_invariant_rollout_matches_training and ep1 or bf16_rollout_matches_training or megamoe_inference_batch_invariance) and not [mxfp4]'
+```
+
+### Rubin Shared Expert forward
+
+`moe_ep/test_moe_ep_shared_expert_abi.py` checks the opt-in CTA-Sp E4M3
+forward with BF16 combine, caller-provided blocked scales and separate
+routed and shared destinations. The L0 test compares twenty fixed-input
+CUDA Graph replays to eager bytes, then changes operands in place.
+On 2026-12-21 the single-host Rubin EP4 run (SM107, CUDA 13.2,
+public CuTe DSL 4.8.1) passed the private ABI test and all five public
+cases on each rank. H=1024 used default, 2, 4 and 8 token-back warps.
+H=1280 used 8 and 40 compact scale columns. Both used I=512 and T=129.
+Reproduce on four GPUs from `test/python` with
+`torchrun --standalone --nproc-per-node=4 -m pytest moe_ep/test_moe_ep_shared_expert_abi.py -k 'not ep32 and not cross'`.
+On 2026-12-22, the same single-host cases and a two-host EP4 run passed
+on SM107 with CUDA 13.2 and public CuTe DSL 4.8.1. For the two-host case,
+run `test_shared_expert_bf16_public_forward[cross]` with two workers per
+host in a single direct NVLink domain. Each rank targets both remote
+ranks across two route patterns with H=1024, I=512, capacity 129 and the
+default token-back setting.
+On eight Rubin nodes with four GPUs each, all 32 ranks passed the public
+`test_shared_expert_bf16_public_forward[ep32]` case with default token-back
+tuning, H=1024, I=512 and a capacity of 129 tokens per rank. This includes
+20 fixed-input byte replays and cross-host routing. This test establishes
+neither a cross-version golden nor batch invariance. Shared backward and
+WGrad are unavailable.
+
 ### MoeEp staging and Blackwell EP1 backward (2026-12-16 UTC)
 
 The staging fixes on top of `093679382` were tested with cuDNN 9.29.0,
@@ -3557,6 +3609,14 @@ intermediate size 512. EP1 covered `baseline + off` and `rolling + rank` with
 Two-node EP8 also passed on both DSL versions with 20 alternating full-step
 replays per format. The EP8 test fixes the shapes and storage addresses
 while changing cross-node routes and expert boundaries.
+
+On Rubin with CuTe DSL 4.8.1, four-node EP16 (four ranks per host)
+passed the same replay checks with both combine formats for
+`baseline + off`, `rolling + rank` and `sm_specialized` with deduplication
+off and by rank. Each rank routed to the peer eight ranks away. The
+test verified source rank, token and top-k slot for every active row
+across 20 alternating graph replays per configuration.
+
 The checks compare output, activation gradient and both dense weight
 gradients by raw bytes, and FP32 dprob by numerical tolerance. Independent
 reference checks run separately. Batch invariance and golden recording are

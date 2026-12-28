@@ -297,6 +297,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
     # Local regions: produced and consumed on this rank only.
     expert_sizes_region: ClassVar[str] = "genphase.token_comm.expert_sizes"
     sizes_ready_region: ClassVar[str] = "genphase.token_comm.sizes_ready"
+    runtime_tile_choice_region: ClassVar[str] = "genphase.token_comm.runtime_tile_choice"
     source_expert_base_region: ClassVar[str] = "genphase.token_comm.source_expert_base"
     slot_to_expert_region: ClassVar[str] = "genphase.token_comm.slot_to_expert"
     expert_sizes_by_slot_region: ClassVar[str] = "genphase.token_comm.expert_sizes_by_slot"
@@ -402,6 +403,8 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         return {
             "token_padding_block": int,
             "strided_n192": OptionalRequirement(bool),
+            "workspace_strided_n192": OptionalRequirement(Optional[bool]),
+            "runtime_tile_mode": OptionalRequirement(Optional[str]),
             "peer_ring_order": OptionalRequirement(bool),
             "peer_split_pushers": OptionalRequirement(bool),
             "sf_padding_block": int,
@@ -451,6 +454,8 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
 
         self.token_padding_block = impl_desc["token_padding_block"]
         self.strided_n192 = bool(impl_desc.get("strided_n192", False))
+        self.workspace_strided_n192 = bool(impl_desc.get("workspace_strided_n192", self.strided_n192))
+        self.runtime_tile_mode = impl_desc.get("runtime_tile_mode", None)
         self.peer_ring_order = bool(impl_desc.get("peer_ring_order", False))
         self.peer_split_pushers = bool(impl_desc.get("peer_split_pushers", False))
         self.sf_padding_block = impl_desc["sf_padding_block"]
@@ -850,13 +855,13 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
 
     @property
     def worst_case_data_rows(self) -> int:
-        if self.strided_n192:
+        if self.workspace_strided_n192:
             return (self.worst_case_padded_rows(192) // 192) * 256
         return self.worst_case_padded_rows(self.token_padding_block)
 
     @property
     def worst_case_sf_rows(self) -> int:
-        if self.strided_n192:
+        if self.workspace_strided_n192:
             return self.worst_case_data_rows
         return self.worst_case_padded_rows(self.sf_padding_block)
 
@@ -1133,6 +1138,15 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
             buffer_space="local",
             byte_alignment=128,
         )
+        if self.runtime_tile_mode is not None:
+            workspace.register(
+                self.runtime_tile_choice_region,
+                cutlass.Int32,
+                (1,),
+                buffer_space="local",
+                byte_alignment=16,
+                reset="zero_on_first_allocate",
+            )
         for region_name in (
             self.sizes_ready_region,
             self.prefix_ready_region,
@@ -2590,7 +2604,16 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                 if buckets[route_round] != Int32(self.trash_bucket_index):
                     source_token = route // Int32(self.topk)
                     source_slot = route % Int32(self.topk)
-                    if cutlass.const_expr(self.strided_n192):
+                    pool_row = Int32(0)
+                    if cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+                        if device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] == Int32(0):
+                            _bkt = buckets[route_round]
+                            _r = base_row[_bkt] + offsets[route_round]
+                            _db = device_workspace.tensor(self.data_expert_base_region)[_bkt]
+                            pool_row = _db + (_r // Int32(192)) * Int32(256) + (_r % Int32(192))
+                        else:
+                            pool_row = base_row[buckets[route_round]] + offsets[route_round]
+                    elif cutlass.const_expr(self.strided_n192):
                         _bkt = buckets[route_round]
                         _r = base_row[_bkt] + offsets[route_round]
                         _db = device_workspace.tensor(self.data_expert_base_region)[_bkt]
@@ -2679,6 +2702,32 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
             if bucket < Int32(self.experts_per_rank):
                 expert_sizes[bucket] = totals[bucket]
         cute.arch.sync_threads()
+        if cutlass.const_expr(self.runtime_tile_mode == "n128_n64"):
+            if thread_idx == Int32(0):
+                _t64 = Int32(0)
+                _t128 = Int32(0)
+                for _e in cutlass.range_constexpr(self.experts_per_rank):
+                    _v = totals[Int32(_e)]
+                    if _v > Int32(0):
+                        _t64 = _t64 + (_v + Int32(63)) // Int32(64)
+                        _t128 = _t128 + (_v + Int32(127)) // Int32(128)
+                device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] = (
+                    Int32(1) if (_t128 * Int32(100) > _t64 * Int32(85)) else Int32(0)
+                )
+            cute.arch.sync_threads()
+        elif cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+            if thread_idx == Int32(0):
+                _t128 = Int32(0)
+                _t192 = Int32(0)
+                for _e in cutlass.range_constexpr(self.experts_per_rank):
+                    _v = totals[Int32(_e)]
+                    if _v > Int32(0):
+                        _t128 = _t128 + (_v + Int32(127)) // Int32(128)
+                        _t192 = _t192 + (_v + Int32(191)) // Int32(192)
+                device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] = (
+                    Int32(1) if (_t192 * Int32(100) > _t128 * Int32(85)) else Int32(0)
+                )
+            cute.arch.sync_threads()
         if thread_idx == Int32(0):
             red_async_add_release_gpu_s32(device_workspace.ptr(self.sizes_ready_region), Int32(1))
         iket.range_pop()
@@ -2935,7 +2984,12 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         for bucket_round in cutlass.range_constexpr(bucket_rounds):
             scan_entry = Int32(bucket_round * self.threads_per_cta) + thread_idx
             if scan_entry < Int32(self.local_expert_bucket_count):
-                if cutlass.const_expr(self.strided_n192):
+                if cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+                    if device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] == Int32(0):
+                        scan_input[scan_entry] = ceil_div(loads_in_scan_order[scan_entry], Int32(192)) * Int32(256)
+                    else:
+                        scan_input[scan_entry] = padded_expert_rows(loads_in_scan_order[scan_entry], padding_block)
+                elif cutlass.const_expr(self.strided_n192):
                     scan_input[scan_entry] = ceil_div(loads_in_scan_order[scan_entry], Int32(192)) * Int32(256)
                 else:
                     scan_input[scan_entry] = padded_expert_rows(loads_in_scan_order[scan_entry], padding_block)
@@ -2983,7 +3037,12 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         for bucket_round in cutlass.range_constexpr(bucket_rounds):
             scan_entry = Int32(bucket_round * self.threads_per_cta) + thread_idx
             if scan_entry < Int32(self.local_expert_bucket_count):
-                if cutlass.const_expr(self.strided_n192):
+                if cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+                    if device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] == Int32(0):
+                        scan_input[scan_entry] = ceil_div(loads_in_scan_order[scan_entry], Int32(192)) * Int32(2)
+                    else:
+                        scan_input[scan_entry] = ceil_div(loads_in_scan_order[scan_entry], Int32(self.sf_padding_block))
+                elif cutlass.const_expr(self.strided_n192):
                     scan_input[scan_entry] = ceil_div(loads_in_scan_order[scan_entry], Int32(192)) * Int32(2)
                 else:
                     scan_input[scan_entry] = ceil_div(loads_in_scan_order[scan_entry], Int32(self.sf_padding_block))
@@ -3019,7 +3078,11 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         for bucket_round in cutlass.range_constexpr(ceil_div(self.local_expert_bucket_count, self.threads_per_cta)):
             bucket = Int32(bucket_round * self.threads_per_cta) + thread_idx
             if bucket < Int32(self.local_expert_bucket_count):
-                segment_begin = Int32(0) if cutlass.const_expr(self.strided_n192) else data_expert_base[bucket]
+                segment_begin = Int32(0)
+                if cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+                    segment_begin = Int32(0) if device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] == Int32(0) else data_expert_base[bucket]
+                else:
+                    segment_begin = Int32(0) if cutlass.const_expr(self.strided_n192) else data_expert_base[bucket]
                 for ring_position in cutlass.range_constexpr(self.world_size):
                     source_rank = (local_rank + Int32(ring_position)) % Int32(self.world_size)
                     source_expert_base[source_rank, bucket] = segment_begin
@@ -3082,7 +3145,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
 
         fc1_sf_ready = device_workspace.ptr(self.fc1_sf_ready_region)
         owning_expert = self._claim_next_block(
-            claim, expert_table, work_counter, block_total, group_idx, thread_in_group, group_barrier, group_threads
+            device_workspace, claim, expert_table, work_counter, block_total, group_idx, thread_in_group, group_barrier, group_threads
         )
         cute.copy(claim_atom, claim[group_idx, None], claimed)
 
@@ -3149,7 +3212,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                 red_async_add_release_gpu_s32(fc1_sf_ready + owning_expert, Int32(1))
             iket.range_pop()
             owning_expert = self._claim_next_block(
-                claim, expert_table, work_counter, block_total, group_idx, thread_in_group, group_barrier, group_threads
+                device_workspace, claim, expert_table, work_counter, block_total, group_idx, thread_in_group, group_barrier, group_threads
             )
             cute.copy(claim_atom, claim[group_idx, None], claimed)
             if cutlass.const_expr(self.sf_plain_transport):
@@ -3192,6 +3255,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
     @cute.jit
     def _claim_next_block(
         self,
+        device_workspace: DeviceWorkspace,
         claim: cute.Tensor,
         expert_table: cute.Tensor,
         work_counter: cute.Pointer,
@@ -3235,7 +3299,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                 block_rows = Int32(self.sf_padding_block)
                 # `claimed_block` is the work item; the rows are its block's.
                 item_block = claimed_block // Int32(self.refine_parts_per_block)
-                owning_expert = self._resolve_block_expert(expert_table, item_block, thread_in_group)
+                owning_expert = self._resolve_block_expert(device_workspace, expert_table, item_block, thread_in_group)
                 local_block = item_block - expert_table[self.refine_table_block_base, owning_expert]
                 rows_before = local_block * block_rows
                 expert_size = expert_table[self.refine_table_expert_size, owning_expert]
@@ -3243,7 +3307,17 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                 sf_base = expert_table[self.refine_table_sf_base, owning_expert]
                 resolved[self.refine_claim_data_row] = data_base + rows_before
                 resolved[self.refine_claim_sf_row] = sf_base + rows_before
-                if cutlass.const_expr(self.strided_n192):
+                if cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+                    if device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] == Int32(0):
+                        tile_i = local_block // Int32(2)
+                        sub_i = local_block % Int32(2)
+                        logical_start = tile_i * Int32(192) + sub_i * Int32(128)
+                        max_sub = Int32(128) - sub_i * Int32(64)
+                        rem = expert_size - logical_start
+                        resolved[self.refine_claim_live_rows] = cutlass.max(Int32(0), cutlass.min(rem, max_sub))
+                    else:
+                        resolved[self.refine_claim_live_rows] = cutlass.min(expert_size - rows_before, block_rows)
+                elif cutlass.const_expr(self.strided_n192):
                     tile_i = local_block // Int32(2)
                     sub_i = local_block % Int32(2)
                     logical_start = tile_i * Int32(192) + sub_i * Int32(128)
@@ -3345,7 +3419,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         return stage_state
 
     @cute.jit
-    def _resolve_block_expert(self, expert_table: cute.Tensor, block_index: Int32, lane_idx: Int32) -> Int32:
+    def _resolve_block_expert(self, device_workspace: DeviceWorkspace, expert_table: cute.Tensor, block_index: Int32, lane_idx: Int32) -> Int32:
         """Which local expert owns a linear refine block.
 
         One lane per bucket, so the answer comes out of a ballot rather than a scan
@@ -3364,7 +3438,15 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
             bucket_owns_block = cutlass.Boolean(False)
             if bucket < Int32(self.local_expert_bucket_count):
                 bucket_base = expert_table[self.refine_table_block_base, bucket]
-                if cutlass.const_expr(self.strided_n192):
+                bucket_blocks = Int32(0)
+                if cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+                    if device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] == Int32(0):
+                        bucket_blocks = ceil_div(expert_table[self.refine_table_expert_size, bucket], Int32(192)) * Int32(2)
+                    else:
+                        bucket_blocks = ceil_div(
+                            expert_table[self.refine_table_expert_size, bucket], Int32(self.sf_padding_block)
+                        )
+                elif cutlass.const_expr(self.strided_n192):
                     bucket_blocks = ceil_div(expert_table[self.refine_table_expert_size, bucket], Int32(192)) * Int32(2)
                 else:
                     bucket_blocks = ceil_div(
