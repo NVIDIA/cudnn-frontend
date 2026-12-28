@@ -90,13 +90,19 @@ def test_hybrid_is_served_only_by_this_row(row, monkeypatch, engine, d, d_v):
     assert reason is not None, engine
 
 
-@pytest.mark.parametrize("payload", list(_PAYLOADS))
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e5m2], ids=["bf16", "e5m2"])
+_NUMERICS_PAYLOADS = {**_PAYLOADS, "e4m3": (torch.float8_e4m3fn, torch.float8_e4m3fn)}
+_GRADS = {"bf16": torch.bfloat16, "e5m2": torch.float8_e5m2}
+_NUMERICS_CASES = [(p, g) for p in _PAYLOADS for g in _GRADS] + [("e4m3", "e5m2")]
+
+
+@pytest.mark.parametrize("payload,grad", _NUMERICS_CASES, ids=[f"{p}-{g}" for p, g in _NUMERICS_CASES])
 @pytest.mark.parametrize("shape", [(256, 256, 2, 2, False), (257, 129, 2, 1, True)], ids=["mha-full", "gqa-causal-tail"])
-def test_e5m2_payload_numerics(row, payload, dtype, shape):
+def test_e5m2_payload_numerics(row, payload, grad, shape):
     sq, sk, hq, hk, causal = shape
-    q_dtype, do_dtype = _PAYLOADS[payload]
-    run = row._run_fp8(sq=sq, skv=sk, hq=hq, hkv=hk, causal=causal, grad_dtype=dtype, runs=2, ws_poison=255, input_dtype=q_dtype, do_dtype=do_dtype).check()
+    q_dtype, do_dtype = _NUMERICS_PAYLOADS[payload]
+    run = row._run_fp8(
+        sq=sq, skv=sk, hq=hq, hkv=hk, causal=causal, grad_dtype=_GRADS[grad], runs=2, ws_poison=255, input_dtype=q_dtype, do_dtype=do_dtype
+    ).check()
     assert run.graph.selected_engine.name == _ENGINE
     for name in run.outs[0]:
         assert torch.equal(run.outs[0][name].view(torch.uint8), run.outs[1][name].view(torch.uint8)), name
