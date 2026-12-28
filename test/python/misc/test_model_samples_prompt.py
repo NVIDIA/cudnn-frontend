@@ -483,6 +483,74 @@ def test_every_kernel_row_of_a_pass_names_three_gpu_classes_and_serves_each_as_t
             assert all(rows[block].band != "same" for block in every), (cc, count)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_the_kernel_check_of_a_pass_reads_the_librarys_4_bit_multiply_on_every_class_its_rows_name():
+    """The library's 4-bit multiply under a pass -- the MLP's down multiply and the output head on the stack ``native``
+    -- on every class the kernel rows of a pass name, on stated devices without a GPU.  The library keeps the kernels
+    of that multiply in one module per GPU class: every 10.x class launches from the module of 10.0, and on a newer
+    class a call can launch a kernel of the class's own module instead.  A row of a pass that names a class therefore
+    needs a kernel check that reads that module as the row's kernel on the class; without it a pass there fails its
+    check by the kernel's name, where the chain it had before passed.  For each class of
+    ``configs.PASS_KERNEL_CLASSES``, at 33 and at 8,192 rows of one sequence and at 64 sequences: the plan of a pass
+    has both blocks on the library's rows, each call states the multiply as its one exact kernel, and the call-by-call
+    check of a pass (``census.TracedPass``) holds a launch from the first module and one from the class's own, and
+    fails by name on a launch from the module of a class the plan does not state.  The kernel names are formed from
+    the library's naming, not read from a run."""
+    from model_samples import census
+    from model_samples.blocks import DeviceFacts, plan
+    from model_samples.qwen_dense import QwenDense, configs
+
+    table, passes = configs.PROMPT_PROVIDERS, QwenDense().pass_model()
+    library = {"mlp.down": "flashinfer.mm_fp4", "output_head": "flashinfer.mm_fp4_head"}
+    # every other block of the pass on its chain, by name: the entries of their kernel rows state their launches from a device
+    on_chains = {block: rows[-1].key for block, rows in table.items() if block not in library and len(rows) > 1}
+    classes = [(major, minor) for major in (10, 12) for minor in range(10)]
+    named = [cc for cc in classes if all(row.serves_class(cc) for block in library for row in table[block][:-1])]
+    assert [f"cc{major}.{minor}" for major, minor in named] == list(configs.PASS_KERNEL_CLASSES), "the classes the library's rows of a pass name"
+
+    def launch(cc):  # a kernel of the module the library names by a GPU class
+        module = f"sm{cc[0]}{cc[1]}"
+        name = f"kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_{module}{module.capitalize()}_a_made_up_tail"
+        return census.Launch(name, "kernel", 0.0, 1.0)
+
+    for cc in named:
+        for sequences, tokens in ((1, 33), (1, 8192), (64, 64)):
+            where = (cc, sequences, tokens)
+            resolved = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, "native", on_chains, model=passes)
+            sites = census.expected(resolved, passes)
+            for block, key in library.items():
+                assert resolved.rows[block].key == key, (where, block)
+                calls = [site for site in sites if site.block == block]
+                assert calls and not any(site.wrong for site in calls), (where, block)
+                for site in (calls[0], calls[-1]):
+                    assert [(kernel.id, kernel.launches) for kernel in site.kernels if kernel.relation == "exact"] == [("fi_mm_fp4", 1)], (where, block)
+                    for module in ((10, 0), cc):  # the first class's module, and the class's own
+                        assert census.TracedPass([site], [[launch(module)]]).judge() == (census.PASS, []), (where, block, module)
+                    for module in ((10, 3), (10, 7), (12, 0)):
+                        if module != cc:  # the module of a class the plan does not state
+                            status, sentences = census.TracedPass([site], [[launch(module)]]).judge()
+                            assert status == census.FAIL and "launched a kernel that no pattern names" in sentences[0], (where, block, module)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_the_family_readme_names_every_class_of_the_kernel_rows_where_it_says_on_which_class_a_row_serves_a_pass():
+    """The family README says in two places on which GPU classes a kernel row serves a block of a pass: where it
+    introduces the route (``Nine blocks of a pass have a kernel row on ...``) and where it shows what a run prints of
+    its passes (``Where a kernel row serves a block of the run's passes -- on ...``).  Each names the classes of
+    ``configs.PASS_KERNEL_CLASSES``, all of them and in the list's order: a sentence left at the first class alone
+    tells the reader of that place that a pass on the other classes is on its chains."""
+    from model_samples.qwen_dense import configs
+
+    numbers = [label[2:] for label in configs.PASS_KERNEL_CLASSES]
+    classes = "compute capability " + ", ".join(numbers[:-1]) + " and " + numbers[-1]
+    assert classes == "compute capability 10.0, 10.3 and 10.7"
+    text = " ".join((MODELS / "qwen_dense" / "README.md").read_text().split())
+    for opening in ("Nine blocks of a pass have a kernel row on ", "Where a kernel row serves a block of the run's passes -- on "):
+        assert text.count(opening) == 1 and text.count(opening + classes + " ") == 1, opening
+
+
 # ---------------------------------------------------------------------- the plan of a pass
 @pytest.mark.cpu_only_test
 @pytest.mark.L0

@@ -3132,7 +3132,7 @@ prompt passes against decode steps (4 sequences, a prompt of 26 tokens fed as 26
   ...
 ```
 
-Where a kernel row serves a block of the run's passes -- on compute capability 10.0 the recurrence of a
+Where a kernel row serves a block of the run's passes -- on compute capability 10.0, 10.3 and 10.7 the recurrence of a
 linear-attention layer in the provider stacks, the two projections around it on their rows and, in the stacks
 `native` and `fe-entries`, the add + RMSNorm + quantise, at one sequence and at four the attention layer on the gated
 attention block, and blocks of the MLP and of the head -- the table

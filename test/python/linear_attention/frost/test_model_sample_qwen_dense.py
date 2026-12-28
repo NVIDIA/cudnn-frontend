@@ -236,7 +236,8 @@ DRAFT_ROW_SCALED_CLASSES = ((10, 0), (10, 3), (10, 7))
 
 #: the classes the kernel rows of a prompt pass name (the family's ``PASS_KERNEL_CLASSES``): on them the cell of the passes on a
 #: state of several tokens per sequence holds the recurrence and the gated attention block among the kernel rows of its plans and
-#: every pass check on its lines of a pass.  A list of this module's own, as the two above
+#: every pass check on its lines of a pass.  A list of this module's own, as the two above; a host cell holds it, and the list
+#: of the cell of a pass against smaller passes, to the classes the rows name
 PASS_ROW_CLASSES = ((10, 0), (10, 3), (10, 7))
 
 
@@ -7121,6 +7122,39 @@ def test_a_prompt_pass_on_token_0_of_a_state_of_several_tokens_leaves_the_bytes_
     ), "every pass check judges the kernel rows of its passes, or none has one"
     assert len(judged) == checks or tuple(torch.cuda.get_device_capability()) not in PASS_ROW_CLASSES, judged
     frost_routing.measured(key + ": the three states against the state of one token", "; ".join(held))
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_the_class_lists_of_the_pass_cells_are_the_classes_the_kernel_rows_of_a_pass_name(sample):
+    """On which classes the GPU cells of the prompt passes hold the kernel rows of a pass, without a GPU: on stated
+    device facts.  Two cells read a class list of their module where they run: the cell of the passes on a state of
+    several tokens per sequence reads ``PASS_ROW_CLASSES`` of this module, the cell of a pass against smaller passes
+    reads ``BLOCK_CLASSES`` of its own.  Neither list is read from a row, and no cell on a GPU can tell that one is
+    short: on a class a list leaves out, its cell passes without asking one kernel row of the plans it prints.  Held
+    here: every kernel row of a pass names the same classes, the family's ``PASS_KERNEL_CLASSES``; both lists are
+    those classes and no other; and by the plan of a pass of the sample's stack those are the classes -- of 10.x and
+    of 12.x -- on which the recurrence and the gated attention block, the two blocks the cells ask by name, are on a
+    kernel row."""
+    from model_samples import blocks  # on the path while the fixture holds the program
+    from model_samples.qwen_dense import QwenDense, configs
+
+    from linear_attention.frost import test_model_sample_qwen_dense_prompt_rows as against_smaller_passes
+
+    table, passes = configs.PROMPT_PROVIDERS, QwenDense().pass_model()
+    classes = [(major, minor) for major in (8, 9, 10, 12) for minor in range(10)]
+    kernel_rows = [row for rows in table.values() for row in rows if row.band != "same"]
+    named = tuple(cc for cc in classes if all(row.serves_class(cc) for row in kernel_rows))
+    assert named == tuple(cc for cc in classes if any(row.serves_class(cc) for row in kernel_rows)), "every kernel row of a pass names the same classes"
+    assert [f"cc{major}.{minor}" for major, minor in named] == list(configs.PASS_KERNEL_CLASSES)
+    assert PASS_ROW_CLASSES == named, "the list of the cell of the passes on a state of several tokens: the classes the rows name"
+    assert against_smaller_passes.BLOCK_CLASSES == named, "the list of the cell of a pass against smaller passes: the classes the rows name"
+
+    def on_kernel_rows(cc):  # the two blocks the cells ask by name, in a pass of one page of one sequence on the sample's stack
+        rows = blocks.plan(table, passes.regimes, blocks.DeviceFacts(cc), 1, 64, "native", model=passes).rows
+        return [rows[block].band != "same" for block in (PASS_KERNEL_BLOCK, "attention.prompt")]
+
+    assert all(on_kernel_rows(cc) == [cc in PASS_ROW_CLASSES] * 2 for cc in classes if cc[0] >= 10)
 
 
 @pytest.mark.L0
