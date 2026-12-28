@@ -8228,10 +8228,11 @@ def test_gdp_open_chunk_window_loop_closes_blocks_on_long_rows(backend, monkeypa
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("boundary", [8192, 10240])
 def test_gdp_open_chunk_window_loop_rebuilds_behind_a_block_it_closed_on_long_rows(backend, monkeypatch, boundary):
-    """The token loop closes a block on a boundary of the schedule with a window's first token and steps 29 drafts
-    into the new block; the next window keeps six tokens and drops the rest, which lie in a later 64-row chunk, so
-    the loop rebuilds the head's rows from the pool row the boundary left.  The kept rows, the pool row and the live
-    slot bytes are the one call's, for that sequence and for those beside it."""
+    """The token loop closes a block on a boundary of the schedule with a window's first token and steps 29 more
+    tokens into the new block, 24 of them drafts; the next window keeps six tokens and drops the rest.  The head's
+    rows then stand a 64-row chunk further on than the window's position, so the loop rebuilds them from the pool row
+    the boundary left.  The kept rows, the pool row and the live slot bytes are the one call's, for that sequence and
+    for those beside it."""
     from cudnn.linear_attention.frost.kernel import gdp_window_step_f16 as loop_kernels
 
     recorded_graph(monkeypatch)  # every forward runs its Python, where the route is seen
@@ -8383,8 +8384,9 @@ def test_gdp_open_chunk_window_refusals_on_long_rows(backend, route):
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("route", ["step", "replay"])
 def test_gdp_open_chunk_window_stops_at_token_8192_of_long_sequences(backend, route):
-    """On rows of the default size window calls run inside a sequence's first 8192 tokens.  One that ends on token 8192 returns the one call's
-    bytes; one that would pass it, and one at token 8192, is refused on the device like a position past the slot's
+    """On rows of the default size window calls run inside a sequence's first 8192 tokens.  One that ends on token 8192
+    returns the one call's bytes; one that would pass it, and one at token 8192, is refused on the device like a
+    position past the slot's
     token range (NaN rows for that sequence, its slot invalid), on both routes of a window call, while the sequence
     beside it keeps its bytes and the pool and buffer rows beside the two slots are not written."""
     case = step_case(seq_lens=[8192, 100], H=2)

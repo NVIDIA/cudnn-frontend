@@ -4,6 +4,66 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### GDP window calls on rows of the long size (2026-12-28 PT)
+
+A window call (`num_accepted_tokens`) of `gated_delta_product(..., call_invariant=True, open_chunk=...)` and of
+`GdpBlockFused` is served on `open_chunk` rows of the long size, at any position such a row holds: inside a sequence's
+first 8192 tokens, across token 8192 and past it. The long region of a row changes only when a 64-token block closes and
+a window starts at or behind the slot's last block boundary, so a dropped draft leaves that region as the boundary did;
+the window's token loop (`kernel/gdp_window_step_f16.py`) folds a block its token closes past the first piece, as the
+one-token step does, and the replay route runs the long row's forward from the position the call names. Row sizes and
+layout versions are unchanged, and rows of the default size keep their kernels, launches and bytes. This record
+supersedes three test names of the record of 2026-12-23 below, which described the refusal:
+`test_gdp_open_chunk_window_on_long_rows_is_refused_by_name` is now `test_gdp_open_chunk_window_on_long_rows_is_served`,
+`test_a_window_call_takes_rows_of_the_default_size_and_stops_at_token_8192` is now
+`test_a_window_call_on_rows_of_the_default_size_stops_at_token_8192`, and
+`test_a_window_call_on_rows_of_the_long_size_is_declined_by_name` is now
+`test_a_window_call_takes_rows_of_either_size_on_the_host`.
+
+Suites, all raw-byte comparisons against the one call over the sequence and against the same tokens fed one per call (rows,
+pool row, live slot bytes with the long region):
+
+- `linear_attention/test_la.py`: `test_gdp_open_chunk_window_on_long_rows_every_accepted_count` (windows of 1, 5 and 20
+  drafts with every count of kept tokens, first token inside a block and on the token that closes a block at 8192, 8256,
+  10240 and 32768), `test_gdp_open_chunk_window_walk_on_long_rows_matches_one_call` (walks across 8192, 10240, 16384 and
+  32768), `test_gdp_open_chunk_window_packed_on_long_rows_matches_solo` (2 and 6 heads, permuted slots, each sequence
+  alone), `test_gdp_open_chunk_window_then_steps_and_windows_on_long_rows` (windows, one-token steps and further windows
+  around 128, 8192, 8256, 10240 and 32768), `test_gdp_open_chunk_window_loop_closes_blocks_on_long_rows`,
+  `test_gdp_open_chunk_window_loop_rebuilds_behind_a_block_it_closed_on_long_rows`,
+  `test_gdp_open_chunk_window_refusals_on_long_rows` (counts and positions the slot cannot serve, both routes, guard
+  rows), `test_gdp_open_chunk_window_direct_graph_on_long_rows` (the graph executed directly on guarded storage as a
+  torch tensor, a DLPack object, an array interface object and a bare address),
+  `test_gdp_open_chunk_window_on_long_rows_under_a_plan_without_the_step` (beta's sigmoid in the kernel: such a plan
+  holds a sequence to 8192 tokens at either row size), and the window case of
+  `test_gdp_open_chunk_direct_graph_refuses_slot_buffers_of_another_size` now also binds rows of the default size under
+  a window plan for rows of the long size.
+- `linear_attention/frost/test_gdp_block_fused.py`:
+  `test_window_calls_on_rows_of_the_long_size_return_the_bytes_of_a_prefill`,
+  `test_a_window_on_rows_of_the_long_size_serves_every_accepted_count`,
+  `test_packed_window_calls_on_rows_of_the_long_size_return_each_sequence_solo_bytes`,
+  `test_window_calls_on_rows_of_the_long_size_mix_with_decode_calls_across_a_boundary`.
+- `linear_attention/frost/test_gdp_determinism.py`: `test_call_invariant_window_calls_past_token_8192` (four executions
+  from fresh slots across token 8192; outputs, pool, headers and long regions replay, kept rows equal the one call).
+
+No golden is recorded: every case compares calls with each other on the device it runs on. The backward stays declined.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B100 (cc 10.0, 148 SMs) | cuDNN frontend 1.36.0, Torch 2.15.0+cu134, CUDA 13.4 | `pytest -m L0 linear_attention/test_la.py -k "window and gdp"` | 57 passed |
+| B100 (same) | same | `pytest -m L0 linear_attention/test_la.py -k "open_chunk and not window"`; `-k "call_invariant and not open_chunk"` | 88 passed; 26 passed |
+| B100 (same) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py`; `linear_attention/frost/test_gdp_determinism.py` | 218 passed; 48 passed, 2 skipped |
+| B300 (cc 10.3, 148 SMs) | same | the same five commands | 57 passed; 88 passed; 26 passed; 218 passed; 48 passed, 2 skipped |
+| R100 (cc 10.7, 216 SMs) | same | the same five commands | 57 passed; 88 passed; 26 passed; 218 passed; 48 passed, 2 skipped |
+
+The window selection and the block file also pass under `CUDNN_FRONTEND_CPP_LAUNCHER=verify` on the three devices (57 passed;
+217 passed, 1 skipped). Warm stress of the loop's block close on rows of the long size (96 sequences at 6 and 24 heads, a
+window whose first token closes the block at 8256, 10240 and 32768, 2000 launches each from the same slots): every launch
+returned the rows, pool rows and long regions of the one-token feed on the three devices.
+
+Not covered: the disassembly proof of the loop's barrier in front of the fold in the long build (the site is the one-token
+step's, `kernel/gdp_step_f16.py`, rendered inside the loop; it is held by the warm stress above), FP16 rows, `safe_gate`
+and mixed head counts with counts on rows of the long size, GB200 / GB300 / VR200.
+
 ### SM100 / SM103 / SM107 paged D128 FP8 64-row in-launch reduction (2026-12-26 PT)
 
 The paged D128 per-tensor FP8 swap-AB tile's 64-row body (33-64 packed rows) reduces 2 to 16 KV chunks inside the launch
