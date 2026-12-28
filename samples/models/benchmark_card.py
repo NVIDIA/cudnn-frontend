@@ -70,6 +70,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import statistics
@@ -603,12 +604,25 @@ def batch_text(sequences) -> str:
     return f"a fixed batch of {', '.join(str(count) for count in counts)} sequences of every prompt, started together"
 
 
+def _figure(value) -> bool:
+    """Whether ``value`` is a figure of a result as its print forms it: a number a 64-bit float holds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:  # a whole number beyond a 64-bit float
+        return False
+
+
 def read_result(path: str) -> Tuple[str, Optional[dict]]:
     """``(the file's own name, its benchmark_card field)`` of a result file a run wrote.  ``CardError`` for a file that
     cannot be read, that holds no JSON object, or that has no such field: a result of a version without the word.  What
-    ``table`` reads of the field is held here too, so a file that a run of this program did not write is refused in a
-    sentence and never ends in a traceback: ``prompts``, where the field has it, is a list of objects that each name
-    their prompt by an ``id``, and a field that states a time per token states the ``rounds`` it is formed over."""
+    ``table`` and its print compute with is held here too, so a field in which one of these is not what a run writes
+    is refused in a sentence and does not end in a traceback: ``prompts``, where the field has it, is a list of
+    objects that each name their prompt by an ``id`` and whose ``stop`` is an object or null; a field that states a
+    time per token states the ``rounds`` it is formed over; ``time_per_output_token_ms`` and ``tokens_per_second`` are
+    each null or a number a 64-bit float holds; ``sequences`` is null or a list of whole numbers from 1.  What is only
+    printed -- the ``statistic``, the ``reason`` -- is not held: it is printed as the file has it."""
     file = os.path.basename(os.path.normpath(path))
     try:
         with open(path, "rb") as stream:
@@ -633,9 +647,17 @@ def read_result(path: str) -> Tuple[str, Optional[dict]]:
         prompts = block.get("prompts", [])
         if not isinstance(prompts, list) or not all(isinstance(prompt, dict) and isinstance(prompt.get("id"), str) for prompt in prompts):
             raise CardError(f'{file}: "benchmark_card": "prompts" is not a list of JSON objects that each name their prompt by an "id"')
+        if not all(prompt.get("stop") is None or isinstance(prompt["stop"], dict) for prompt in prompts):
+            raise CardError(f'{file}: "benchmark_card": "prompts": a "stop" is neither null nor a JSON object')
         rounds = block.get("rounds")
         if (rounds is not None or block.get("time_per_output_token_ms") is not None) and (type(rounds) is not int or rounds < 1):
             raise CardError(f'{file}: "benchmark_card": "rounds": {_shown(rounds)} is not a whole number from 1: a time per token is formed over rounds')
+        for name in ("time_per_output_token_ms", "tokens_per_second"):
+            if block.get(name) is not None and not _figure(block[name]):
+                raise CardError(f'{file}: "benchmark_card": "{name}": {_shown(block[name])} is neither null nor a number a 64-bit float holds')
+        sequences = block.get("sequences")
+        if sequences is not None and not (isinstance(sequences, list) and sequences and all(type(count) is int and count >= 1 for count in sequences)):
+            raise CardError(f'{file}: "benchmark_card": "sequences": {_shown(sequences)} is not a list of whole numbers from 1')
     return file, block
 
 

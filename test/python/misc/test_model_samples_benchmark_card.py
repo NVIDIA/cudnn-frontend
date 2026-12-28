@@ -952,12 +952,13 @@ def test_the_reader_of_results_gives_a_run_without_a_rate_its_reason_and_every_r
 
 
 def test_the_reader_of_results_refuses_what_no_run_writes_and_says_where_the_stop_is_not_stated(tmp_path):
-    """The reader of results holds what it reads of a file before it reads it.  A file that a run of this program did
-    not write -- ``prompts`` that is no list, an entry of it that is no object or names no prompt, a time per token
-    without the rounds it is formed over, rounds that are no count, values nested deeper than the reader follows --
-    is refused in one sentence that names the file by its own name, never a traceback.  A result that names its
-    benchmark and carries no stop -- the identity alone, or prompts that made no ids -- is a row, and its line says
-    that the stop is not stated: it is never said to hold no end id."""
+    """The reader of results holds what it computes with before it computes with it.  A file that a run of this program
+    did not write -- ``prompts`` that is no list, an entry of it that is no object or names no prompt, a time per token
+    without the rounds it is formed over, rounds that are no count, a stop that is neither an object nor null, a time
+    per token or a rate that is no number a 64-bit float holds, sequences that are no list of counts, values nested
+    deeper than the reader follows -- is refused in one sentence that names the file by its own name, never a
+    traceback.  A result that names its benchmark and carries no stop -- the identity alone, or prompts that made no
+    ids -- is a row, and its line says that the stop is not stated: it is never said to hold no end id."""
     import benchmark_card
 
     resolved = _resolved_small(tmp_path)
@@ -982,15 +983,42 @@ def test_the_reader_of_results_refuses_what_no_run_writes_and_says_where_the_sto
     for rounds, shown in ((0, "0"), (True, "true"), (2.0, "2.0"), ("2", '"2"')):
         assert refused({**block, "rounds": rounds}) == f'other.json: "benchmark_card": "rounds": {shown} {formed}', rounds
     assert refused({**identity, "rounds": "two"}) == f'other.json: "benchmark_card": "rounds": "two" {formed}', "also where no time is stated"
+    # the stop of a prompt is read as an object: any other value but null is refused, an empty or a false one too
+    for stop in ("x", [1], 7, True, 0, "", [], False):
+        prompts = [{**block["prompts"][0], "stop": stop}, *block["prompts"][1:]]
+        assert refused({**block, "prompts": prompts}) == 'other.json: "benchmark_card": "prompts": a "stop" is neither null nor a JSON object', stop
+    # the two figures are formed as numbers: text, a list, a truth value, what no 64-bit float holds
+    number = "is neither null nor a number a 64-bit float holds"
+    beyond = "1" + "0" * 56 + "..."  # a whole number of 401 digits, as an error shows a long value
+    for name in ("time_per_output_token_ms", "tokens_per_second"):
+        for value, shown in (("fast", '"fast"'), ([10.0], "[10.0]"), (True, "true"), (float("inf"), "Infinity"), (float("nan"), "NaN"), (10**400, beyond)):
+            assert refused({**block, name: value}) == f'other.json: "benchmark_card": "{name}": {shown} {number}', (name, value)
+    # the sequences are counts of a run: a list of whole numbers from 1, not empty
+    counts = "is not a list of whole numbers from 1"
+    for sequences, shown in (
+        (5, "5"),
+        ("two", '"two"'),
+        (True, "true"),
+        ([], "[]"),
+        ([0], "[0]"),
+        ([2.5], "[2.5]"),
+        ([1, "2"], '[1, "2"]'),
+        ([True], "[true]"),
+    ):
+        assert refused({**block, "sequences": sequences}) == f'other.json: "benchmark_card": "sequences": {shown} {counts}', sequences
     (tmp_path / "deep.json").write_text('{"benchmark_card": ' + "[" * 100_000 + "]" * 100_000 + "}")
     with pytest.raises(benchmark_card.CardError) as said:
         benchmark_card.table([str(tmp_path / "deep.json")])
     assert str(said.value) == "deep.json: the file nests its values deeper than this reader follows"
     # what a run writes is read as before
     named = f"BENCHMARK cell rounds (card sha256 {block['card_sha256'][:12]}, cell sha256 {block['cell_sha256'][:12]})"
-    assert lines("timed.json", block) == [
-        f"timed.json: {named}: median_of_medians 10.000 ms per token, 100.0 tokens/s over 1 round; no end id among the new ids"
-    ]
+    figure = "median_of_medians 10.000 ms per token, 100.0 tokens/s over 1 round; no end id among the new ids"
+    assert lines("timed.json", block) == [f"timed.json: {named}: {figure}"]
+    # ... and so is a figure written as a whole number, a result without its sequences, and a fixed batch
+    assert lines("whole.json", {**block, "time_per_output_token_ms": 10, "tokens_per_second": 100}) == [f"whole.json: {named}: {figure}"]
+    assert lines("unsaid.json", {**block, "sequences": None}) == [f"unsaid.json: {named}: {figure}"]
+    batch = f"{named[:-1]}, a fixed batch of 2, 3 sequences of every prompt, started together)"
+    assert lines("batch.json", {**block, "sequences": [2, 3]}) == [f"batch.json: {batch}: {figure}"]
     # a result that carries no stop: the identity alone, no prompts, prompts that made no ids
     assert lines("identity.json", identity) == [f"identity.json: {named}; the stop is not stated"]
     assert lines("empty.json", {**identity, "prompts": []}) == [f"empty.json: {named}; the stop is not stated"]

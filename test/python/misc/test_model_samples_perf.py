@@ -1469,7 +1469,10 @@ def test_a_run_of_a_benchmark_card_holds_what_every_request_rendered_against_the
     request -- and the run states no rate, with the reason of a withheld rate, in its statistics and in the section
     of the card.  The section keeps the digest of the ids that were recorded.  The reads of a three-prompt cell in two
     rounds, in order: 0 the report's prompt, 1 the checked request, 2 the warm-up request, 3 to 5 round one, 6 to 8
-    round two, 9 the traced request.  Without the ids the mode holds nothing of it, as before."""
+    round two, 9 the traced request.  A run whose steps are replays of a recorded step makes one request more, the
+    replayed traced request, and holds its ids too: no host run makes that request, so it is NOT exercised here (ten
+    reads, held below) -- a device run of a card on such a stack shows it.  Without the ids the mode holds nothing of
+    it, as before."""
     from model_samples import perf
 
     reason = "not printed: a request did not run the ids its prompt became before the load"

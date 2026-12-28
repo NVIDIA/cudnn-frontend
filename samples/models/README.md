@@ -788,7 +788,10 @@ them. Where the run states no rate, because a check of it did not hold, the line
 and the run's `reason` in the place of the figure: such a run has no figure of the cell. Every row of a card says
 whether an end id is among the new ids, and of which prompts (`end_id_among_new_ids`); a result none of whose
 prompts carries a stop says `the stop is not stated`, never that it holds no end id. A file that a run of this
-program did not write is refused in a sentence where its `prompts` or its `rounds` are not what a result holds.
+program did not write is refused in a sentence where what the reader computes with is not what a result holds: its
+`prompts` and the `stop` of each, its `rounds`, its `time_per_output_token_ms` and `tokens_per_second` (each `null`
+or a number a 64-bit float holds) and, where it has them, its `sequences` (a list of whole numbers from 1). The
+`statistic` and the `reason` are printed as the file has them.
 
 **The example card**, `benchmark_card_example.json`, shows the format on two prompts the family README already
 uses -- the program's default prompt and the request of its `--messages` example, template option included -- in

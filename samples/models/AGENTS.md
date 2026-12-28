@@ -1292,9 +1292,10 @@ card") is one file that defines a benchmark for this program and for any other r
   file gets the field; a schema that gains it is a schema step, with the file of the version before refused by name.
   A reader of results never prints a figure for a run that states no rate: it prints the run's reason in its place.
   Detector: `test_the_reader_of_results_gives_a_run_without_a_rate_its_reason_and_every_row_the_stop`. It holds what it
-  reads of a file before it reads it: a file no run of this program wrote ends in a sentence, never in a traceback,
-  and a result that carries no stop is not said to hold no end id. Detector:
-  `test_the_reader_of_results_refuses_what_no_run_writes_and_says_where_the_stop_is_not_stated`.
+  computes with before it computes with it -- the prompts and their stop, the rounds, the two figures, the sequences:
+  a file in which one of these is not what a run writes ends in a sentence, never in a traceback (the statistic and
+  the reason are only printed, as the file has them), and a result that carries no stop is not said to hold no end
+  id. Detector: `test_the_reader_of_results_refuses_what_no_run_writes_and_says_where_the_stop_is_not_stated`.
 - The stop of a request is read from its new ids -- is an end id among them, and where -- never from what the loop
   meant to do; the ids digest of every prompt is of the ids as run, and a digest the card pins is held before the load.
   The end ids of that read are the checkpoint's, on every path of the program. Detector:
@@ -1313,9 +1314,11 @@ card") is one file that defines a benchmark for this program and for any other r
   on: a loop variable named like the dictionary of the text path's seconds replaced it, and the report failed where
   it was read, behind every timed request. A host run of the mode on a cell of several prompts found it; one prompt
   never enters the loop. Detector: `test_model_samples_perf.py::test_a_run_of_a_benchmark_card_times_every_prompt_of_the_cell_once_a_round`.
-- What the host cannot show of a card run of the performance mode: prompts behind the first on a stack that replays a
-  recorded step. The mode's own functions are held on the host for it. The program's path with draft tokens is held
-  on the host, on stand-ins, to its last line:
+- What the host cannot show of a card run of the performance mode is on a stack that replays a recorded step: prompts
+  behind the first, and the replayed traced request -- no host run makes one, so no host test fails where its prompt
+  ids are no longer held. Read both in a device run of a card with `--perf` on that stack: the second statement
+  holds, and the file's `raw.requests` end in a request of kind `traced replay`. The mode's own functions are held on
+  the host for it; the program's path with draft tokens is held on the host, on stand-ins, to its last line:
   `test_model_samples_census.py::test_the_performance_mode_with_draft_tokens_on_a_benchmark_card_to_its_last_line`.
 - A digest that was held before the load says nothing of a request that renders behind it. The plain performance mode
   renders and tokenizes in every request (the text path is inside its time to first token), and a chat template may
