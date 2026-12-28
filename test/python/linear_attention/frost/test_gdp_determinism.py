@@ -390,6 +390,17 @@ class TestGDP(LinearAttentionDeterminism):
         assert_bitwise({name: actual[name] for name in expected}, expected, "with train_states vs without")
         used = sum(-(-sample["q"].shape[0] // 64) for sample in samples)
         assert (actual["train_states"][used:] == -7.25).all(), "rows behind the last sequence's were written"
+        series, row = [], 0
+        for sample in samples:
+            blocks = -(-sample["q"].shape[0] // 64)
+            series += [(sample, 64 * j, row + j) for j in range(1, blocks)]
+            assert (actual["train_states"][row] == 0).all(), "a sequence's first row is not the zero state"
+            row += blocks
+        firsts = pack([{name: sample[name][: tokens * r] for name, r in ROWS} for sample, tokens, _ in series])
+        with torch.no_grad():
+            _, front = gated_delta_product(*(firsts[name] for name, _ in ROWS), firsts["cu"], 3, output_final_state=True, batch_invariant=True, **STEP)
+        stored = {"train_states": actual["train_states"][[at for _, _, at in series]]}
+        assert_bitwise(stored, {"train_states": front}, "stored rows vs the final states of the calls that end there")
         assert_golden(f"gdp-train-states-h{heads}-fprop", inputs, actual)
 
     @pytest.mark.L0
@@ -409,6 +420,12 @@ class TestGDP(LinearAttentionDeterminism):
         actual = assert_replays(fed, repeats=3)
         block_reference(model, rows, actual["out"])
         assert_bitwise({"out": actual["out"]}, {"out": model.stateless(x, lengths)}, "prefill on slots vs stateless call")
+        for buffer in (model.state, model.open_chunk, model.conv_state):
+            buffer.zero_()
+        model.call(torch.cat([rows[0][:100], rows[1], rows[2][:3]]), [100, 64, 3], [2, 0, 3], [0, 0, 0])
+        model.call(torch.cat([rows[0][100:], rows[2][3:]]), [50, 6], [2, 3], [100, 3])
+        rows_left = {"state": actual["state"], "conv_state": actual["conv_state"]}
+        assert_bitwise(rows_left, {"state": model.state, "conv_state": model.conv_state}, "one prefill vs a prefill in two calls")
         assert_golden(f"gdp-block-prefill-h{heads}-fprop", {"x": x, **dict(zip(block.NAMES[2:], model.weights))}, actual)
 
     @pytest.mark.L0

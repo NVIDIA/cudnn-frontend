@@ -21,8 +21,8 @@ the suite already holds, and only then looks up its record, so a mismatch reads 
 | `test_call_invariant_window_golden` | `gdp-window-h{2,24}-fprop` | window calls (`num_accepted_tokens`): kept rows against the one call; pool and headers against one prefill of the slots | kept `O`, the pool, the slots' headers |
 | `test_call_invariant_long_rows_golden` | `gdp-long-rows-h2-fprop` | 8300 tokens on rows of the long size: a prefill to 8190, six one-token calls across 8192, the rest; against the one call and one prefill of the slot | `O`, the pool, the slot's live bytes |
 | `test_call_invariant_span_golden` | `gdp-span-h2-fprop` | span calls (`positions`, `open_piece`) cut at 4096 and 8192 against the one call; carry rows against a slot's | `O`, the carried state, the piece |
-| `test_call_invariant_train_states_golden` | `gdp-train-states-h{2,24}-fprop` | `O` and the final state against the call without the buffer; the rows behind the stored ones keep their fill | `O`, final state, the buffer |
-| `test_block_prefill_golden` | `gdp-block-prefill-h{2,24}-fprop` | a packed prefill on slots against the stateless call | `out`, state and convolution rows |
+| `test_call_invariant_train_states_golden` | `gdp-train-states-h{2,24}-fprop` | `O` and the final state against the call without the buffer; the rows behind the stored ones keep their fill, each stored row is zero or the final state of the call that ends there | `O`, final state, the buffer |
+| `test_block_prefill_golden` | `gdp-block-prefill-h{2,24}-fprop` | a packed prefill on slots against the stateless call; state and convolution rows against a prefill in two calls | `out`, state and convolution rows |
 | `test_block_decode_golden` | `gdp-block-decode-h{2,24}-fprop` | a prefill and six one-token calls against the stateless call; state and convolution rows against one prefill of the slots | `out`, state and convolution rows |
 
 Host dependence of the shared inputs. `sequences()` draws the log gate as `uniform_(lo, 1).log()` on the host, and the
@@ -50,7 +50,7 @@ twice in fresh processes with an empty kernel cache; whole file `pytest -m L0 li
 | GPU | Runtime | Record and two checks, recording node | Strict from the repository directory | Whole file |
 | --- | --- | --- | --- | --- |
 | B100 (SM100, 148 SMs) | cuDNN frontend 1.36.0, cuDNN 9.26.0, Torch 2.15.0+cu134, CuTe DSL 4.8.0 (CUDA 13.4), driver API 13.4 | 18 passed, three times | 16 passed, twice (a second node) | 63 passed, 2 skipped |
-| B100 (SM100, 148 SMs) | same, driver API 13.5 | 18 passed, three times | 16 passed, twice (the recording node; no second node with this driver was found) | not run |
+| B100 (SM100, 148 SMs) | same, driver API 13.5 | 18 passed, three times | 16 passed, twice (the recording node; no second node with this driver was found) | 63 passed, 2 skipped |
 | B200 (SM100, 148 SMs) | same, driver API 13.5 | 18 passed, three times | 16 passed, twice (a second node) | 63 passed, 2 skipped |
 | B300 (SM103, 148 SMs) | same, driver API 13.5 | 18 passed, three times | 16 passed, twice (a second node, another CPU model) | 63 passed, 2 skipped |
 | R100 (SM107, 216 SMs) | same, driver API 13.5 | 16 passed, three times | 16 passed, twice (the recording node) | 63 passed, 2 skipped |
