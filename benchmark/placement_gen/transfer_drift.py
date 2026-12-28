@@ -17,15 +17,24 @@ TABLE_PATH = "python/cudnn/sdpa/placement_table.py"
 
 
 def borrowed(pt):
-    """``{borrower key: Entry}`` for every class a part or dtype transfer of ``pt`` lends, resolved by ``pt``'s own lookup."""
+    """``{borrower key: Entry}`` for every class a part or dtype transfer of ``pt`` lends, resolved by ``pt``'s own lookup. A verify
+    graph whose own class has no entry falls back to its prefill class at the verify phase (``_matched_entry``); such a borrower is
+    keyed as its verify class with ``"prefill"`` appended."""
     out = {}
     for key in set(pt.TABLE) | set(pt.TRANSFER_RETAINED):
         twins = [key[:1] + (part,) + key[2:] for part, (base, _) in pt.PART_TRANSFERS.items() if base == key[1]]
         twins += [t[:2] + (dtype,) + t[3:] for t in [key] + twins for (row, dtype), (src, _) in pt.DTYPE_TRANSFERS.items() if (row, src) == (t[0], t[2])]
         for twin in twins:
-            entry = None if twin in pt.TABLE else pt._class_entry(twin)
+            if twin in pt.TABLE:
+                continue
+            entry = pt._class_entry(twin)
             if entry is not None:
                 out[twin] = entry
+            verify = twin[:4] + ("verify",) + twin[5:]
+            if twin[4] == "prefill" and pt._class_entry(verify) is None:
+                entry = pt._class_entry(twin, phase="verify")
+                if entry is not None:
+                    out[verify + ("prefill",)] = entry
     return out
 
 

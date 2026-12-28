@@ -812,6 +812,18 @@ def test_replacing_a_lent_entry_drops_its_borrowers_unless_retained(monkeypatch,
 
 
 @pytest.mark.L0
+def test_transfer_drift_tracks_verify_borrowers_that_fall_back_to_prefill(monkeypatch):
+    """A verify graph with no entry of its own answers from its prefill class at the verify phase, so a transfer lends to it through
+    that class: replacing every lent entry must drop those borrowers too."""
+    td = _transfer_drift()
+    fallback = {k for k in td.borrowed(pt) if len(k) == 11 and k[4] == "verify" and k[10] == "prefill"}
+    assert fallback
+    monkeypatch.setattr(pt, "TABLE", {k: pt.Entry("always", None, "synthetic_refit") for k in pt.TABLE})
+    monkeypatch.setattr(pt, "TRANSFER_RETAINED", {})
+    assert not fallback & set(td.borrowed(pt))
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize(
     "key", sorted(pt.TRANSFER_RETAINED, key=str), ids=lambda k: f"{k[0].rsplit('_', 1)[1]}-{k[3][0]}-{k[4]}-{k[5]}-{k[8]}-{'off' if k[9] else 'on'}"
 )
