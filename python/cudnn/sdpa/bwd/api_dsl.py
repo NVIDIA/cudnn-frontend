@@ -1484,7 +1484,15 @@ class SdpaBwdDslSm80(SdpaBwdDsl):
         self._value_error_if(reason is not None, f"{reason} on {device}")
 
     _native_flavor_dims = _SM80_BWD_FLAVOR_DIMS
+    # Renderings with the Rule 11 SASS check behind ``qo_early_reload``, as part -> physical (D_QK, D_V): the body
+    # specializes on the physical widths, so a padded head is its own rendering. Read from the class's own namespace: a
+    # subclass renders differently and declares its own. Bias, sinks and THD are not covered.
+    _QO_EARLY_RELOAD = {(8, 0): frozenset({(160, 160), (192, 192), (224, 224), (256, 256)})}
     _d64_body = True  # False on a row that owns the two-subgroup body alone
+
+    def _qo_early_reload(self):
+        proven = type(self).__dict__.get("_QO_EARLY_RELOAD", {}).get(self._device_cc, ())
+        return (self.head_dim_qk, self.head_dim_v) in proven and not (self._has_bias or self.sink_desc is not None or self.thd)
 
     def _check_native_tiles(self):
         self._value_error_if(self.tile_m is not None or self.tile_n is not None, "SM80 BPROP wires no tile knobs; tile_m/tile_n must be unset")
@@ -1526,6 +1534,7 @@ class SdpaBwdDslSm80(SdpaBwdDsl):
             deterministic=self.deterministic,
             thd_varlen=self.thd,
             sched_policy=sched,
+            qo_early_reload=self._qo_early_reload(),
             **dict(getattr(self, "_native_template_overrides", ())),
         )
         # RoPE preconditions the old backward() asserted (the params validator
@@ -2379,7 +2388,11 @@ class SdpaBwdDslSm100(SdpaBwdDsl):
         #   3. under THD with a sliding window the trim is switched off outright
         #      (below), so stage 3 reads EVERY k tile of the group, skipped ones
         #      included.
-        self._zero_ws = self.is_causal
+        # A sliding window WITHOUT the causal mask needs it too: stage 2 still
+        # skips the k tiles left of the window (MASK_SWA in
+        # `compute_kv_loop_bounds`), but stage 3 renders CAUSAL_K_NONE and reads
+        # every k tile, dense and THD alike.
+        self._zero_ws = self.is_causal or self.window_size_left is not None
         # THD: the trim is PER SEQUENCE, and the same arithmetic as the dense
         # path's.  Every bound in `_causal_k_range` is a sequence-relative row
         # once the kernel hands it the tile's M base inside its sequence and the

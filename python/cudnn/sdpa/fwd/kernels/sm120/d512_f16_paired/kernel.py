@@ -19,8 +19,10 @@ the largest K plus V tile that fits SMEM next to the staged Q fragments and the
 exchange buffer.
 
 The kernel implements key optimizations including:
-- All warps compute; warp 0 loads K/V with dense TMA or predicated paged
-  cp.async copies. Paged K/V barriers expect all 32 lane arrivals
+- All warps compute; warp 0 loads dense K/V with TMA. Paged D576/V512 K/V use
+  predicated cp.async copies shared by the first ``PAGED_LOAD_WARPS`` warps,
+  published through the K/V mbarriers (one arrival per load lane) rather than
+  drained; paged D512, whose Q rides the K/V slab, keeps warp 0's drained copies
 - Dense Q tiles arrive by one TMA copy into the K/V slab (free until the first
   K/V tile); each warp reads its A fragments with ``ldmatrix`` and a CTA
   barrier hands the slab to the K/V pipeline. PackGQA tiles use a G-heads x
@@ -55,6 +57,13 @@ Q/K use a 64-byte swizzle that divides that half-head, while V retains its
 three in SMEM. O stages through the drained K/V slab because the reduced
 Q/exchange allocation cannot hold the epilogue. Dense D512 retains Q TMA
 and overlap with its original epilogue storage.
+
+Paged exact D576/V512 also compiles a shared-K/V tile for an MLA latent cache,
+whose V is the first 512 columns of K's own records. Each K tile is copied
+once, PV reads V from the same slot through K's 64-byte swizzle, and the V
+storage becomes a second K slot: a two-slot ring on the K/V mbarriers, refilled
+once every warp is past PV. Its Q keeps two fragments in SMEM, not three. The
+host launches it per call when V and its page table alias K's.
 
 Constraints:
 - Supported input dtypes: Float16 and BFloat16, output dtype must match input dtype
@@ -92,6 +101,7 @@ from cudnn.frost.tile_dsl.scheduler import (
     lpt_tile_coords,
     lpt_l2_tile_coords,
 )
+from cudnn.frost.tile_dsl.consume import consumed_zero, release_zero
 from cudnn.frost.tile_dsl.mma import mma_m16n8k16_f32
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor
 from cudnn.sdpa.fwd.kernels.thd_helpers import (
@@ -166,6 +176,8 @@ fma2 = partial(prims.fma_packed_f32x2, ftz=False, rnd=prims.FPRoundingMode.RN)
 
 
 class SM120FusedMultiHeadAttentionForward:
+    PAGED_LOAD_WARPS = 8
+    PAGED_ASYNC_PUBLICATION = True
     """Configure and launch the SM120/SM121 FP16/BF16 FMHA prefill kernel."""
 
     SEQ_Q_TILES = _SEQ_Q_TILES
@@ -236,10 +248,14 @@ class SM120FusedMultiHeadAttentionForward:
         qh_per_kh: int = 1,
         stats_log2: bool = False,
         page_size: int = 0,
+        shared_kv: bool = False,
     ):
         """Initialize the FMHA prefill kernel configuration.
 
         :param page_size: Tokens per K/V page; zero selects dense K/V.
+        :param shared_kv: Paged exact D576/V512 whose V is the first 512 columns of K's own records: each K tile is
+            loaded once and PV reads V from it, and the freed V storage becomes a second K slot. The host launches
+            it only when V and its page table alias K's.
         :param in_dtype: Q/K/V element type (Float16 or BFloat16).
         :param out_dtype: O element type. Must match ``in_dtype``.
         :param is_causal: Apply an upper causal bound to QK.
@@ -300,6 +316,10 @@ class SM120FusedMultiHeadAttentionForward:
         if page_size and (thd_varlen or not seq_kv_lens_present):
             raise ValueError("SM120 D512 paged KV requires dense queries and device KV lengths")
         self.page_size = page_size
+        if shared_kv and (not page_size or (head_tile_qk, head_tile_v) != D576_FLAVOR):
+            raise ValueError("SM120 D512 shared K/V serves paged D576/V512 only")
+        self.shared_kv = shared_kv
+        self.kv_tile_step = self.compute_one_shared_kv_tile if shared_kv else self.compute_one_kv_tile
         self.in_dtype = in_dtype
         self.out_dtype = in_dtype
         self.is_causal = is_causal
@@ -331,6 +351,13 @@ class SM120FusedMultiHeadAttentionForward:
         # global loads.
         # The D576 Q tile is larger than the aliased K/V slab.
         self.tma_q = not thd_varlen and (head_tile_qk, head_tile_v) == D512_FLAVOR
+        # Paged K/V copies are a latency-bound per-vector chain (page lookup, address, cp.async), so the first
+        # PAGED_LOAD_WARPS compute warps share them, and the copies publish through the mbarrier instead of a
+        # cp.async drain: the issuing warps go back to their own MMAs while the tile lands. Only where Q does not
+        # ride the slab: each such rendering's stage loads are read before the consumed barriers in its disassembly
+        # (test_sdpa_fwd_sm120_d512_paged_release_host_only.py).
+        self.shared_paged_loads = bool(page_size) and not self.tma_q
+        self.num_load_warps = self.PAGED_LOAD_WARPS if self.shared_paged_loads else 1
         # A packed tile holds q_tile // G whole tokens; when G does not divide
         # the tile, its rows past that many tokens x G are dead: zero Q, never
         # stored (G = 6 at 64 rows: 10 tokens, 60 live rows).
@@ -373,6 +400,8 @@ class SM120FusedMultiHeadAttentionForward:
         # Tiling
         self.k_tile_elems = self.kv_tile * self.head_tile_qk
         self.v_tile_elems = self.kv_tile * self.head_tile_v
+        # Shared K/V: two K slots, the second where the V tile otherwise lives.
+        self.slab_elems = self.k_tile_elems * 2 if self.shared_kv else self.k_tile_elems + self.v_tile_elems
 
         # MMA, per warp: its head-dim half of Q/K (QK^T) and of V/O (P@V).
         self.qk_k_frags = self.kv_tile // self.MMA_TILER[1]
@@ -384,7 +413,7 @@ class SM120FusedMultiHeadAttentionForward:
         self.k_half_elems = self.k_tile_elems // self.HEAD_SPLIT
         self.v_half_elems = self.v_tile_elems // self.HEAD_SPLIT
         # Q d-fragments past q_reg_frags stay in shared memory.
-        self.q_smem_frags = wide_q_smem_frags((self.head_tile_qk, self.head_tile_v))
+        self.q_smem_frags = wide_q_smem_frags((self.head_tile_qk, self.head_tile_v), shared_kv=self.shared_kv)
         self.q_reg_frags = self.qk_d_frags - self.q_smem_frags
         # SMEM: the K + V tile, the staged Q fragments ([warp][frag][lane][4]
         # Int32) and the partial-S exchange ([warp][k_frag][lane][4] fp32) --
@@ -409,6 +438,13 @@ class SM120FusedMultiHeadAttentionForward:
 
         self.k_tma_swizzle, self.k_tma_swizzle_chunks, self.k_swizzle_chunk_elems = get_swizzle(self.head_tile_qk)
         self.v_tma_swizzle, self.v_tma_swizzle_chunks, self.v_swizzle_chunk_elems = get_swizzle(self.head_tile_v)
+        # Shared K/V reads V through K's swizzle. A column-chunk-major tile puts V's column half at the same element
+        # offset under either chunk width, so v_half_elems holds for both.
+        self.v_read_chunk_elems = self.k_swizzle_chunk_elems if self.shared_kv else self.v_swizzle_chunk_elems
+
+    def is_load_warp(self, warp):
+        """Whether compute warp ``warp`` issues K/V copies (a plain trace-time helper)."""
+        return warp == 0 if self.num_load_warps == 1 else warp < self.num_load_warps
 
     def kv_first_row(self, seqlen_q, seqlen_k):
         """First K/V row of the request's first visible page under a left window (paged only; see swa_first_page)."""
@@ -475,6 +511,8 @@ class SM120FusedMultiHeadAttentionForward:
                 self.kv_tile,
                 self.head_tile_v if is_v else self.head_tile_qk,
                 self.v_swizzle_chunk_elems if is_v else self.k_swizzle_chunk_elems,
+                producer_warps=self.num_load_warps,
+                async_publication=self.PAGED_ASYNC_PUBLICATION and self.shared_paged_loads,
                 first_row=first_row,
             )
         else:
@@ -669,6 +707,7 @@ class SM120FusedMultiHeadAttentionForward:
         basic_params: SimpleNamespace,
         mma_params: SimpleNamespace,
         q_regs: cutlass.Array,
+        slot_off=0,
     ):
         """Compute ``S = Q @ K.T``.
 
@@ -699,6 +738,7 @@ class SM120FusedMultiHeadAttentionForward:
             k_physical_row = k_chunk * self.kv_tile + k_row_in_cta
             k_smem_ptr = (
                 mma_params.sK.data_ptr()
+                + slot_off
                 + basic_params.k_half_off
                 + k_physical_row * self.k_swizzle_chunk_elems
                 + swizzle_xor(
@@ -908,6 +948,7 @@ class SM120FusedMultiHeadAttentionForward:
         basic_params: SimpleNamespace,
         mma_params: SimpleNamespace,
         p_regs: cutlass.Array,
+        slot_off=0,
     ) -> None:
         """Compute ``O += P @ V``.
 
@@ -926,17 +967,18 @@ class SM120FusedMultiHeadAttentionForward:
         def load_v_frag_pair(v_frag: cutlass.Constexpr[int], d_frag_pair: cutlass.Constexpr[int]):
             v_row_in_cta = v_frag * 16 + v_row_in_frag_pair
             v_col_in_cta = d_frag_pair * 16 + v_col_in_frag_pair
-            v_chunk = v_col_in_cta // self.v_swizzle_chunk_elems
-            v_col_in_chunk = v_col_in_cta % self.v_swizzle_chunk_elems
+            v_chunk = v_col_in_cta // self.v_read_chunk_elems
+            v_col_in_chunk = v_col_in_cta % self.v_read_chunk_elems
             v_physical_row = v_chunk * self.kv_tile + v_row_in_cta
             sV_ptr = (
-                mma_params.sV.data_ptr()
+                (mma_params.sK if cutlass.const_expr(self.shared_kv) else mma_params.sV).data_ptr()
+                + slot_off
                 + basic_params.v_half_off
-                + v_physical_row * self.v_swizzle_chunk_elems
+                + v_physical_row * self.v_read_chunk_elems
                 + swizzle_xor(
                     v_physical_row,
                     v_col_in_chunk,
-                    self.v_swizzle_chunk_elems,
+                    self.v_read_chunk_elems,
                     self.in_dtype.bytes,
                 )
             )
@@ -979,27 +1021,16 @@ class SM120FusedMultiHeadAttentionForward:
                 )
 
     @cute.jit
-    def exchange_partial_s(
+    def publish_partial_s(
         self,
         basic_params: SimpleNamespace,
         s_regs: cutlass.Array,
     ) -> None:
-        """Sum the two head-dim halves of ``S`` across the warps of a Q slab.
-
-        Each warp publishes its partial scores in its own ``sX`` slots
-        (``[warp][k_frag][lane][4]``, one 16-byte store per fragment), meets its
-        partner on the slab's named barrier, and adds the partner's slots in
-        place. The buffer is single-buffered. Both loaders need an explicit
-        pair barrier after the generic shared reads: a K/V copy's completion
-        does not complete the partner warp's reads of these score slots.
-
-        :param basic_params: Lane mapping, warp-pair indices, and ``sX``.
-        :param s_regs: This warp's partial QK scores; the full scores on return.
-        """
+        """Store this warp's partial scores in its own ``sX`` slots (``[warp][k_frag][lane][4]``, one 16-byte store per
+        fragment). The stores read every QK result, so a release behind them follows every ``ldmatrix`` of the K stage."""
         # sX is Int32 storage shared with the Q staging; the fp32 partials
         # travel as bit patterns (16-byte stores / loads with a vector bitcast).
         own_base = basic_params.sX.data_ptr() + (basic_params.compute_warp_idx * self.qk_k_frags * 32 + basic_params.lane) * 4
-        partner_base = basic_params.sX.data_ptr() + (basic_params.partner_warp_idx * self.qk_k_frags * 32 + basic_params.lane) * 4
         for k_frag in cutlass.range_constexpr(self.qk_k_frags):
             s_off = k_frag * 4
             (own_base + k_frag * 32 * 4).store(
@@ -1008,6 +1039,23 @@ class SM120FusedMultiHeadAttentionForward:
                 ),
                 alignment=16,
             )
+
+    @cute.jit
+    def combine_partial_s(
+        self,
+        basic_params: SimpleNamespace,
+        s_regs: cutlass.Array,
+    ) -> None:
+        """Sum the two head-dim halves of ``S`` across the warps of a Q slab, after :meth:`publish_partial_s`.
+
+        Meets the partner on the slab's named barrier and adds the partner's slots in place. The buffer is
+        single-buffered. Both loaders need an explicit pair barrier after the generic shared reads: a K/V copy's
+        completion does not complete the partner warp's reads of these score slots.
+
+        :param basic_params: Lane mapping, warp-pair indices, and ``sX``.
+        :param s_regs: This warp's partial QK scores; the full scores on return.
+        """
+        partner_base = basic_params.sX.data_ptr() + (basic_params.partner_warp_idx * self.qk_k_frags * 32 + basic_params.lane) * 4
         prims.barrier_cta_sync(self.bar_pair_base + basic_params.slab, thread_count=self.HEAD_SPLIT * cute.arch.WARP_SIZE)
         for k_frag in cutlass.range_constexpr(self.qk_k_frags):
             s_off = k_frag * 4
@@ -1018,6 +1066,14 @@ class SM120FusedMultiHeadAttentionForward:
         # necessary for dense/THD TMA as well as paged cp.async: a producer
         # handoff orders its K/V slab, not this separate single-buffered tile.
         prims.barrier_cta_sync(self.bar_pair_base + basic_params.slab, thread_count=self.HEAD_SPLIT * cute.arch.WARP_SIZE)
+
+    def pv_release_id(self, barrier_id: int, basic_params: SimpleNamespace, mma_params: SimpleNamespace):
+        """``barrier_id`` after PV, computed from one word of every PV result fragment where several warps refill the stage
+        (Rule 11): each result is written by the last MMA that read its V fragments, so the barrier cannot run before them.
+        Results, not the V fragments themselves: the O accumulators are live anyway, the fragments would have to be kept."""
+        if basic_params.rz is None:
+            return barrier_id
+        return barrier_id + consumed_zero([mma_params.o_regs[f * 4] for f in range(self.pv_d_frags)], basic_params.rz)
 
     @cute.jit
     def compute_one_kv_tile(
@@ -1053,9 +1109,10 @@ class SM120FusedMultiHeadAttentionForward:
             pass
 
         s_regs = self.mma_qk(basic_params, mma_params, q_regs)
-        # Warp 0 waits until every warp has read sK, then issues the next K tile's
-        # TMA load while the other warps run softmax.
-        if basic_params.compute_warp_idx == 0:
+        self.publish_partial_s(basic_params, s_regs)
+        # The load warps wait until every warp has read sK, then issue the next K
+        # tile while the other warps run softmax.
+        if self.is_load_warp(basic_params.compute_warp_idx):
             prims.barrier_cta_sync(self.bar_k_consumed, thread_count=self.threads_kv_pipeline)
             if kv_tile_idx - 1 >= basic_params.min_kv_tile:
                 self.load_one_kv_tile(
@@ -1080,7 +1137,7 @@ class SM120FusedMultiHeadAttentionForward:
 
         # Full scores = this warp's head-dim half + the partner's. The exchange
         # explicitly releases both reads before the next iteration reuses sX.
-        self.exchange_partial_s(basic_params, s_regs)
+        self.combine_partial_s(basic_params, s_regs)
 
         p_regs = self.online_softmax(
             basic_params,
@@ -1110,8 +1167,8 @@ class SM120FusedMultiHeadAttentionForward:
                 )
             prims.barrier_cta_sync(self.bar_compute_sync, thread_count=self.threads_compute)
         self.mma_pv(basic_params, mma_params, p_regs)
-        if basic_params.compute_warp_idx == 0:
-            prims.barrier_cta_sync(self.bar_v_consumed, thread_count=self.threads_kv_pipeline)
+        if self.is_load_warp(basic_params.compute_warp_idx):
+            prims.barrier_cta_sync(self.pv_release_id(self.bar_v_consumed, basic_params, mma_params), thread_count=self.threads_kv_pipeline)
             if kv_tile_idx - 1 >= basic_params.min_kv_tile:
                 self.load_one_kv_tile(
                     mma_params.sV,
@@ -1128,7 +1185,91 @@ class SM120FusedMultiHeadAttentionForward:
                     first_row=basic_params.kv_first_row,
                 )
         else:
-            prims.barrier_cta_arrive(self.bar_v_consumed, self.threads_kv_pipeline)
+            prims.barrier_cta_arrive(self.pv_release_id(self.bar_v_consumed, basic_params, mma_params), self.threads_kv_pipeline)
+
+    @cute.jit
+    def load_shared_kv_slot(self, basic_params: SimpleNamespace, mma_params: SimpleNamespace, slot, kv_tile_idx: cutlass.Int32) -> None:
+        """Copy K tile ``kv_tile_idx`` into ring slot ``slot`` (0: ``sK`` and the K mbarrier, 1: ``sV`` and the V one)."""
+        row = basic_params.kv_row_base + kv_tile_idx * self.kv_tile
+        if slot == 0:
+            self.load_one_kv_tile(
+                mma_params.sK,
+                None,
+                basic_params.k_tma_mbar,
+                basic_params.tma_batch_idx,
+                basic_params.kv_head_idx,
+                row,
+                is_v=False,
+                envelope=False,
+                pool=basic_params.k_pool,
+                page_table=basic_params.block_table,
+                seqlen_k=basic_params.seqlen_k,
+                first_row=basic_params.kv_first_row,
+            )
+        else:
+            self.load_one_kv_tile(
+                mma_params.sV,
+                None,
+                basic_params.v_tma_mbar,
+                basic_params.tma_batch_idx,
+                basic_params.kv_head_idx,
+                row,
+                is_v=False,
+                envelope=False,
+                pool=basic_params.k_pool,
+                page_table=basic_params.block_table,
+                seqlen_k=basic_params.seqlen_k,
+                first_row=basic_params.kv_first_row,
+            )
+
+    @cute.jit
+    def compute_one_shared_kv_tile(
+        self,
+        basic_params: SimpleNamespace,
+        mma_params: SimpleNamespace,
+        softmax_params: SimpleNamespace,
+        q_regs: cutlass.Array,
+        num_kv_tiles: cutlass.Int32,
+        kv_tile_idx: cutlass.Int32,
+        in_mask_steps: cutlass.Constexpr[bool],
+        is_first_kv_tile: cutlass.Constexpr[bool],
+    ) -> None:
+        """``compute_one_kv_tile`` over the shared-K/V ring: QK and PV both read the tile's slot.
+
+        Load iteration ``j`` lands in slot ``j % 2`` and completes that slot's mbarrier for the ``j // 2``-th time. The
+        load warps refill the slot with tile ``kv_tile_idx - 2`` once every warp is past PV; the other slot's tile,
+        issued one iteration earlier, lands meanwhile.
+        """
+        j = basic_params.phase_base + num_kv_tiles - 1 - kv_tile_idx
+        slot = j & cutlass.Int32(1)
+        parity = (j >> 1) & cutlass.Int32(1)
+        if slot == 0:
+            while not prims.mbarrier_try_wait_parity(basic_params.k_tma_mbar, parity):
+                pass
+        else:
+            while not prims.mbarrier_try_wait_parity(basic_params.v_tma_mbar, parity):
+                pass
+        slot_off = slot * self.k_tile_elems
+
+        s_regs = self.mma_qk(basic_params, mma_params, q_regs, slot_off)
+        self.publish_partial_s(basic_params, s_regs)
+        self.combine_partial_s(basic_params, s_regs)
+        p_regs = self.online_softmax(
+            basic_params,
+            mma_params,
+            softmax_params,
+            s_regs,
+            kv_tile_idx * self.kv_tile,
+            in_mask_steps,
+            is_first_kv_tile,
+        )
+        self.mma_pv(basic_params, mma_params, p_regs, slot_off)
+        if self.is_load_warp(basic_params.compute_warp_idx):
+            prims.barrier_cta_sync(self.pv_release_id(self.bar_k_consumed, basic_params, mma_params), thread_count=self.threads_kv_pipeline)
+            if kv_tile_idx - 2 >= basic_params.min_kv_tile:
+                self.load_shared_kv_slot(basic_params, mma_params, slot, kv_tile_idx - 2)
+        else:
+            prims.barrier_cta_arrive(self.pv_release_id(self.bar_k_consumed, basic_params, mma_params), self.threads_kv_pipeline)
 
     @cute.jit
     def _dense_unit_coords(
@@ -1247,6 +1388,7 @@ class SM120FusedMultiHeadAttentionForward:
         n_q_tiles,
         thd_origins=None,
         thd_origin_specs: cutlass.Constexpr = None,
+        rz=None,
     ) -> cutlass.Int32:
         """Compute one (Q tile, sequence, head) unit, optionally within a KV split.
 
@@ -1452,6 +1594,7 @@ class SM120FusedMultiHeadAttentionForward:
             v_pool=v,
             block_table=block_table,
             block_table_v=block_table_v,
+            rz=rz,
         )
         mma_params = SimpleNamespace(
             sK=sK,
@@ -1483,9 +1626,14 @@ class SM120FusedMultiHeadAttentionForward:
                 self.negate_q_frags(basic_params, q_regs)
             prims.barrier_cta_sync(self.bar_compute_sync, thread_count=self.threads_compute)
 
-        # Warp 0 issues the first K/V tile's TMA loads; compute_one_kv_tile
+        # The load warps issue the first K/V tile's loads; compute_one_kv_tile
         # issues the rest.
-        if warp == 0 and has_kv_work:
+        if cutlass.const_expr(self.shared_kv):
+            if self.is_load_warp(warp) and has_kv_work:
+                self.load_shared_kv_slot(basic_params, mma_params, phase_base & cutlass.Int32(1), num_kv_tiles - 1)
+                if num_kv_tiles - 2 >= min_kv_tile:
+                    self.load_shared_kv_slot(basic_params, mma_params, (phase_base + 1) & cutlass.Int32(1), num_kv_tiles - 2)
+        elif self.is_load_warp(warp) and has_kv_work:
             if cutlass.const_expr(not self.tma_q):
                 kv_seq_idx = (num_kv_tiles - 1) * self.kv_tile
             self.load_one_kv_tile(
@@ -1539,7 +1687,7 @@ class SM120FusedMultiHeadAttentionForward:
         # Phase 1: potentially masked iterations.
         for step in cutlass.range_constexpr(mask_steps):
             if kv_tile_idx >= min_kv_tile:
-                self.compute_one_kv_tile(
+                self.kv_tile_step(
                     basic_params,
                     mma_params,
                     softmax_params,
@@ -1553,7 +1701,7 @@ class SM120FusedMultiHeadAttentionForward:
 
         # Phase 2: remaining fully unmasked iterations.
         while kv_tile_idx > min_kv_tile + (left_mask_steps - 1):
-            self.compute_one_kv_tile(
+            self.kv_tile_step(
                 basic_params,
                 mma_params,
                 softmax_params,
@@ -1570,7 +1718,7 @@ class SM120FusedMultiHeadAttentionForward:
         if cutlass.const_expr(self.window_size_left is not None):
             for _ in cutlass.range_constexpr(left_mask_steps):
                 if kv_tile_idx >= min_kv_tile:
-                    self.compute_one_kv_tile(
+                    self.kv_tile_step(
                         basic_params,
                         mma_params,
                         softmax_params,
@@ -1587,7 +1735,7 @@ class SM120FusedMultiHeadAttentionForward:
             # begins partway into the KV range -- and warp 0 bounds the K/V
             # refills it issues by min_kv_tile.
             if kv_tile_idx >= min_kv_tile:
-                self.compute_one_kv_tile(
+                self.kv_tile_step(
                     basic_params,
                     mma_params,
                     softmax_params,
@@ -1693,8 +1841,8 @@ class SM120FusedMultiHeadAttentionForward:
                 if prims.elect_sync():
                     prims.mbarrier_inval(k_tma_mbar)
                     prims.mbarrier_inval(v_tma_mbar)
-                    prims.mbarrier_init(k_tma_mbar, 32 if self.page_size else 1)
-                    prims.mbarrier_init(v_tma_mbar, 32 if self.page_size else 1)
+                    prims.mbarrier_init(k_tma_mbar, 32 * self.num_load_warps if self.page_size else 1)
+                    prims.mbarrier_init(v_tma_mbar, 32 * self.num_load_warps if self.page_size else 1)
                 prims.fence_mbarrier_init()
         if cutlass.const_expr(self.tma_q):
             next_unit = self._next_dense_unit(unit_idx)
@@ -1812,6 +1960,7 @@ class SM120FusedMultiHeadAttentionForward:
         n_q_tiles: cutlass.Int32,
         thd_origins=None,
         thd_origin_specs: cutlass.Constexpr = None,
+        rz_arg: Optional[cutlass.Int32] = None,
     ) -> None:
         """SM120 FMHA prefill kernel.
 
@@ -1832,21 +1981,28 @@ class SM120FusedMultiHeadAttentionForward:
         :param tma_q_desc: Tensor map descriptor for Q (dense path; the K
             descriptor stands in when Q loads per lane).
         :param softmax_scale_log2: ``softmax_scale * log2(e)``, pre-folded host-side.
+        :param rz_arg: The release-zero (``cudnn.frost.tile_dsl.consume``): 0 from the host, where several warps refill
+            the paged K/V stages; ``None`` elsewhere.
         """
         tidx, _, _ = cute.arch.thread_idx()
         lane = tidx % cute.arch.WARP_SIZE
         warp = cute.arch.warp_idx()
+        rz = release_zero(rz_arg) if cutlass.const_expr(self.shared_paged_loads) else None
 
         # Shared-memory layout:
         #   sK: one kv_tile x head_tile_qk K tile
-        #   sV: one kv_tile x head_tile_v V tile
+        #   sV: one kv_tile x head_tile_v V tile (shared K/V: the second K slot)
+        #   Release (Rule 11): bar_k_consumed / bar_v_consumed hand sK / sV to the load warps' refill (shared K/V: one
+        #   bar_k_consumed after PV per slot). The partial-S stores, which read every QK result, precede bar_k_consumed;
+        #   where several warps refill, the PV releases take their barrier id from the PV results (pv_release_id). Shown
+        #   per paged rendering by test_sdpa_fwd_sm120_d512_paged_release_host_only.py.
         #   sAux: sQ (every warp's staged Q d-fragments) followed by sX (every
         #         warp's partial-S exchange slots)
         # The epilogue stages O through sAux (in two rounds) while the K/V
         # storage may already be receiving the next unit's Q tile.
         sKV = cutlass.Array(
             self.in_dtype,
-            self.k_tile_elems + self.v_tile_elems,
+            self.slab_elems,
             space=cutlass.AddressSpace.smem,
             alignment=128,
         )
@@ -1874,8 +2030,8 @@ class SM120FusedMultiHeadAttentionForward:
                     prims.prefetch_tensormap(tma_v_desc.get_ptr())
                 if cutlass.const_expr(self.tma_q):
                     prims.prefetch_tensormap(tma_q_desc.get_ptr())
-                prims.mbarrier_init(k_tma_mbar, 32 if self.page_size else 1)
-                prims.mbarrier_init(v_tma_mbar, 32 if self.page_size else 1)
+                prims.mbarrier_init(k_tma_mbar, 32 * self.num_load_warps if self.page_size else 1)
+                prims.mbarrier_init(v_tma_mbar, 32 * self.num_load_warps if self.page_size else 1)
                 prims.mbarrier_init(q_tma_mbar, 1)
         prims.fence_mbarrier_init()
         prims.barrier_cta_sync(0)
@@ -1939,6 +2095,7 @@ class SM120FusedMultiHeadAttentionForward:
                     n_q_tiles,
                     thd_origins=thd_origins,
                     thd_origin_specs=thd_origin_specs,
+                    rz=rz,
                 )
                 _uid = thd_claim_next(seq_kv_lens, cutlass.Int32(4 * _nb + 3), _slot, cutlass.Int32(tidx))
         else:
@@ -1997,6 +2154,7 @@ class SM120FusedMultiHeadAttentionForward:
                     n_q_tiles,
                     thd_origins=thd_origins,
                     thd_origin_specs=thd_origin_specs,
+                    rz=rz,
                 )
                 _uid = self._next_dense_unit(_uid)
 
@@ -2275,6 +2433,7 @@ class SM120FusedMultiHeadAttentionForward:
             cutlass.Int32(n_q_tiles),
             thd_origins=thd_origins,
             thd_origin_specs=thd_origin_specs,
+            rz_arg=cutlass.Int32(0) if cutlass.const_expr(self.shared_paged_loads) else None,
         ).launch(
             grid=grid,
             block=(self.threads_per_cta, 1, 1),
@@ -2285,6 +2444,14 @@ class SM120FusedMultiHeadAttentionForward:
 
 # Profilers and nsys report the owning engine's name; a symbol change, not a program change.
 SM120FusedMultiHeadAttentionForward.kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}")
+
+
+class SM120SharedKVForward(SM120FusedMultiHeadAttentionForward):
+    """The shared-K/V tile. A class of its own because the kernel symbol carries the class name, which tells the two tiles
+    apart in a profile."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs, shared_kv=True)
 
 
 @lru_cache(maxsize=None)
@@ -2318,7 +2485,7 @@ def compile(  # noqa: A001
     flavor = pick_flavor(d_qk, d_v, fp8=False)
     if flavor not in WIDE_F16_FLAVORS:
         raise ValueError(f"SM120 SDPA wide kernel: head dimensions must fit D512 or D576/V512; got ({d_qk}, {d_v})")
-    kernel = SM120FusedMultiHeadAttentionForward(
+    kernel_args = dict(
         in_dtype=STORAGE_DTYPE,
         out_dtype=STORAGE_DTYPE,
         is_causal=PARAMS.window_right is not None,
@@ -2343,6 +2510,12 @@ def compile(  # noqa: A001
         qh_per_kh=qh // kh,
         page_size=PARAMS.page_size,
     )
+    kernel = SM120FusedMultiHeadAttentionForward(**kernel_args)
+    # MLA latent cache: V may be K's first 512 columns. The plan compiles the shared-K/V tile too, and each call launches
+    # it only when the bound V and its page table alias K.
+    kernel_shared = None
+    if PARAMS.page_size and (d_qk, d_v) == D576_FLAVOR and KV_STORAGE_DTYPE is STORAGE_DTYPE:
+        kernel_shared = SM120SharedKVForward(**kernel_args)
     return _compile_prepared_host(
         kernel,
         STORAGE_DTYPE,
@@ -2356,4 +2529,5 @@ def compile(  # noqa: A001
         thd_max_sq=sq if PARAMS.thd_varlen else 0,
         kv_dtype=KV_STORAGE_DTYPE,
         thd_origin_specs=thd_origin_specs,
+        kernel_shared=kernel_shared,
     )

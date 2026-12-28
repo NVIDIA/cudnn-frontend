@@ -34,7 +34,9 @@ there, so the kept tokens' bytes are those of any other cut of the sequence.  Dr
 64-token block is open (:func:`cudnn.linear_attention.gated_delta_product_window_limit`) and while ``conv_state``
 holds their inputs (``num_spec_tokens`` of them); a call that starts further back, or whose count does not lead to
 its position, is refused like a position that does not match.  A window call of few tokens steps them one by one from its
-position; a longer one replays the open block (same bytes).
+position; a longer one replays the open block (same bytes).  A window call runs inside a sequence's first 8192 tokens,
+on ``open_chunk`` rows of the default size: rows of the ``long_sequences`` size are refused by name (``ValueError``),
+and a window that would pass token 8192 is refused like a position that does not match.
 
 A call on slots launches ``pre`` (the prep and restart thread blocks), the recurrence (the op's slot forward, which allocates
 its output and workspace through torch as it always does) and ``post`` (the norm and convolution-state thread blocks),
@@ -57,9 +59,14 @@ Not served (typed declines): an odd head count or one outside 2 .. 80, a part ou
 A call without the slot operands is stateless (whole sequences from a zero state, the same bytes); with grad enabled
 it carries a backward whose gradients are those of :func:`torch_block`.  ``saved=`` hands such a call a caller-owned
 :class:`GdpBlockSaved`; the kernels write the call's intermediate rows into it in place of their own buffers.
+
+A call with ``open_piece`` is a span call (:func:`span_call`): every sequence of the call is a run of a longer
+sequence's tokens from a 64-token block boundary, as one rank of a context-parallel run holds it, started from and
+leaving one row each of ``state``, ``conv_state`` and ``open_piece``.  Forward only; it takes ``saved`` as well.
 """
 
 import dataclasses
+import math
 import threading
 from typing import Optional, Tuple
 
@@ -212,6 +219,9 @@ def check_binding(
     if x.dim() != 2 or x.shape[0] < 1 or x.shape[1] != row:
         raise ValueError(f"{NAME}: x must be [tokens, {row}] with at least one token ({heads} heads); got {tuple(x.shape)}")
     tokens = int(x.shape[0])
+    if tokens * STEPS * heads * KEY_DIM >= 1 << 31:
+        most = ((1 << 31) - 1) // (STEPS * heads * KEY_DIM)
+        raise ValueError(f"{NAME}: a call holds at most {most} tokens at {heads} heads (its k rows are addressed by element in 31 bits); got {tokens}")
     if cu_seqlens.dim() != 1 or cu_seqlens.shape[0] < 2:
         raise ValueError(f"{NAME}: cu_seqlens must be [sequences + 1] with at least one sequence; got {tuple(cu_seqlens.shape)}")
     seqs = int(cu_seqlens.shape[0]) - 1
@@ -241,6 +251,11 @@ def check_binding(
             )
         if open_chunk.dim() != 2 or open_chunk.shape[0] != slots:
             raise ValueError(f"{NAME}: open_chunk must be [n_slots, open_chunk_size] with n_slots = {slots}; got {tuple(open_chunk.shape)}")
+        if num_accepted_tokens is not None:
+            from .common.gdp_slot import WINDOW_LONG_ROWS, slot_tables
+
+            if open_chunk.shape[1] == slot_tables(heads, heads, heads, True).size:
+                raise ValueError(f"{NAME}: {WINDOW_LONG_ROWS}")
     if tuple(out.shape) != (tokens, width):
         raise ValueError(f"{NAME}: out must be [tokens, {width}] = [{tokens}, {width}]; got {tuple(out.shape)}")
     for name in ("conv_weight", "A_log", "dt_bias", "norm_weight", "out", "cu_seqlens", "state_indices", "positions", "num_accepted_tokens"):
@@ -527,6 +542,123 @@ def stateless_call(
     return out
 
 
+SPAN_NAMES = ("state", "conv_state", "positions", "open_piece")
+OPEN_PIECE_ROWS = 256  # rows of K fp32 values per head: the open piece's start state and its two summaries
+MAX_SPAN_SEQUENCES = 4096  # sequences of one span call, as of one slot call (common/gdp_slot.py)
+
+
+def check_span_binding(heads, x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, state, conv_state, positions, open_piece, out, device=None, saved=()):
+    """The binding checks of a span call, run before every launch: those of a stateless call for the operands both
+    take, then the four carry operands (one row per sequence of the call) and the disjointness of everything the call
+    writes.  Returns ``(tokens, sequences)``.  Host-only metadata arithmetic: no value of a device tensor is read."""
+    import torch
+
+    from cudnn._buffer_utils import check_buffers_disjoint
+
+    tokens, seqs = check_binding(heads, x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, None, None, None, None, None, out, device=device)
+    carry = dict(state=state, conv_state=conv_state, positions=positions, open_piece=open_piece)
+    for name, t in carry.items():
+        if not isinstance(t, torch.Tensor):
+            raise TypeError(f"{NAME}: a span call takes all of {', '.join(SPAN_NAMES)}; {name} must be a torch.Tensor, got {type(t).__name__}")
+    named = dict(x=x, cu_seqlens=cu_seqlens, conv_weight=conv_weight, A_log=a_log, dt_bias=dt_bias, norm_weight=norm_weight, out=out, **carry)
+    if torch.is_grad_enabled() and any(t.requires_grad for t in named.values()):
+        name = next(name for name, t in named.items() if t.requires_grad)
+        raise NotImplementedError(f"{NAME}: a span call is forward only: {name} requires grad; call it under torch.no_grad() or detach the operand")
+    _refuse_lazy_negative(carry.items())
+    conv = conv_channels(heads)
+    shapes = dict(
+        state=((seqs, heads, VALUE_DIM, KEY_DIM), (torch.float32,)),
+        conv_state=((seqs, TAPS - 1, conv), (torch.bfloat16,)),
+        positions=((seqs,), (torch.int32, torch.int64)),
+        open_piece=((seqs, heads, OPEN_PIECE_ROWS, KEY_DIM), (torch.float32,)),
+    )
+    for name, (shape, allowed) in shapes.items():
+        t = carry[name]
+        if t.device != x.device:
+            raise ValueError(f"{NAME}: every operand must live on one device ({x.device}); {name} is on {t.device}")
+        if t.dtype not in allowed:
+            raise TypeError(f"{NAME}: {name} must be {' or '.join(str(d) for d in allowed)}, got {t.dtype}")
+        dense = tuple(math.prod(shape[axis + 1 :]) for axis in range(len(shape)))  # is_contiguous passes any stride of a one-row axis
+        if tuple(t.shape) != shape or tuple(t.stride()) != dense or (name != "positions" and t.data_ptr() % ALIGN_BYTES):
+            raise ValueError(
+                f"{NAME}: {name} of a span call must be a contiguous{'' if name == 'positions' else ', 16-byte aligned'} {list(shape)} tensor "
+                f"(one row per sequence of the call); got {tuple(t.shape)} with strides {tuple(t.stride())}"
+            )
+    written = [("out", out), ("conv_state", conv_state), ("state", state), ("open_piece", open_piece), *zip(SAVED_NAMES, saved)]
+    read = [(name, t) for name, t in named.items() if name not in ("out", "conv_state", "state", "open_piece")]
+    check_buffers_disjoint(written, read, what=f"the kernels of {NAME}")
+    return tokens, seqs
+
+
+@cpp_launched
+def span_call(
+    x,
+    cu_seqlens,
+    conv_weight,
+    a_log,
+    dt_bias,
+    norm_weight,
+    state,
+    conv_state,
+    positions,
+    open_piece,
+    rows_of,
+    out,
+    heads: int,
+    device_index: int,
+    q=None,
+    k=None,
+    v=None,
+    gate=None,
+    beta=None,
+    core=None,
+):
+    """One span call of the block on the current stream; returns ``out``.  Sequence ``i`` of the call starts at token
+    ``positions[i]`` of its sequence (a multiple of 64) from row ``i`` of ``state``, ``conv_state`` and ``open_piece``
+    and leaves the three rows for the span behind it.  ``rows_of`` is the table ``0 .. sequences - 1``: the kernels of a
+    call on slots run with it as the slot indices.  ``q`` .. ``core`` are the buffers of a :class:`GdpBlockSaved`."""
+    import torch
+
+    from cudnn.linear_attention.ops.gdp import run_gdp_fwd
+    from cudnn.linear_attention.ops.gdp_open_chunk import check_span
+
+    if getattr(_phase, "at", None) is None:
+        _phase.at = "checks"
+    device = torch.device("cuda", device_index) if device_index >= 0 else torch.device("cpu")
+    carried = (state, conv_state, positions, open_piece)
+    saved = tuple(t for t in (q, k, v, gate, beta, core) if t is not None)
+    tokens, seqs = check_span_binding(heads, x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, *carried, out, device=device, saved=saved)
+    if (device_index, heads) not in _served:
+        check_support(heads, x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, None, None, None, None, None, out, device=device)
+        msg = _dsl_error(torch.cuda.get_device_capability(device))
+        if msg is not None:
+            raise NotImplementedError(msg)
+        _served.add((device_index, heads))
+    from .kernel import gdp_block_f16 as kernels
+
+    rows = None
+    if saved:
+        operands = (x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight)
+        rows = check_saved(heads, GdpBlockSaved(q, k, v, gate, beta, core), operands, out, device)
+    buffers = stateless_buffers(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out, heads, tokens, device, rows)
+    buffers.update(positions=positions, state_indices=rows_of, conv_state=conv_state, state=state)
+    held = (buffers["q"], buffers["k"], buffers["v"], buffers["gate"], buffers["beta"])
+    # the op's own checks of its carry operands, in front of the first launch: a call it would decline writes no row
+    check_span(open_piece, positions, *held, state, None, seqs, STEPS, False, (("cu_seqlens", cu_seqlens),))
+    stream = torch.cuda.current_stream(device).cuda_stream
+    compiled = kernels.build_block(buffers, heads=heads, device=device_index, stream=stream, span=True)
+    _phase.at = "launch"
+    kernels.run_pre(compiled, buffers, heads=heads, stream=stream)
+    # what gated_delta_product(..., call_invariant=True, positions=, open_piece=) runs under its custom op
+    buffers["o"] = run_gdp_fwd(
+        q=held[0], k=held[1], v=held[2], g=held[3], beta=held[4], cu_seqlens=buffers["cu_safe"], num_householder=STEPS, scale=KEY_DIM**-0.5,
+        initial_state=state, batch_invariant=True, gate_domain="linear", output_final_state=True, final_state_out=state,
+        call_invariant=True, positions=positions, open_piece=open_piece, output=core,
+    )[0]  # fmt: skip
+    kernels.run_post(compiled, buffers, heads=heads, stream=stream)
+    return out
+
+
 def stateless_buffers(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out, heads, tokens, device, saved=None):
     """The kernels' buffers of a stateless call; the slot operands, which that build never reads, are stand-ins.
     ``saved``: the caller's ``(q, k, v, gate, beta, core)`` in place of the call's own rows."""
@@ -640,6 +772,7 @@ class GdpBlockFused:
         self.batch_invariant = True
         self.call_invariant = True
         self.conv_channels = conv_channels(self.heads)
+        self._rows_of = None  # the sequences of a span call as slot indices, made by the first span call
         self.row_channels = row_channels(self.heads)
         self.out_channels = out_channels(self.heads)
 
@@ -680,6 +813,47 @@ class GdpBlockFused:
                 return rows
         check_binding(self.heads, *operands, device=self.device)
         return self._saved_rows(saved, operands)
+
+    def _span(self, x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out, saved, open_piece):
+        """A span call: its checks in front of the launcher, the launched call, and the version bumps of what it wrote."""
+        import torch
+
+        if open_chunk is not None or state_indices is not None:
+            raise TypeError(f"{NAME}: a span call (open_piece) takes {', '.join(SPAN_NAMES)} and neither open_chunk nor state_indices")
+        if out is None:
+            out = self._stateless_out(x)
+        carried = (state, conv_state, positions, open_piece)
+        operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight)
+        _refuse_out_grad(out)
+        rows = ()
+        if saved is not None:
+            check_span_binding(self.heads, *operands, *carried, out, device=self.device)
+            rows = self._saved_rows(saved, (*operands, None, None, None, None, None, out))
+        tokens, seqs = check_span_binding(self.heads, *operands, *carried, out, device=self.device, saved=rows)
+        if self.device_index < 0:
+            check_support(self.heads, *operands, None, None, None, None, None, out, device=self.device)
+            raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built for {self.device}")
+        if seqs > MAX_SPAN_SEQUENCES:
+            raise ValueError(f"{NAME}: a span call serves 1 to {MAX_SPAN_SEQUENCES} sequences, got {seqs}")
+        if torch.cuda.is_current_stream_capturing():  # a table of the capture's own: the graph fills it on every replay
+            rows_of = torch.arange(seqs, dtype=torch.int32, device=self.device)
+        else:
+            if self._rows_of is None:  # filled once and waited for, so no later call reads it across streams unfilled
+                table = torch.arange(MAX_SPAN_SEQUENCES, dtype=torch.int32, device=self.device)
+                torch.cuda.synchronize(self.device)
+                self._rows_of = table
+            rows_of = self._rows_of[:seqs]
+        written = (out, state, conv_state, open_piece, *rows)
+        _phase.at = None
+        try:
+            with device_context(self.device_index):
+                span_call(*operands, *carried, rows_of, out, self.heads, self.device_index, *rows)
+        except BaseException:
+            if _wrote():
+                _bump_each(written)
+            raise
+        _bump_each(written)
+        return out
 
     def compile(
         self,
@@ -757,6 +931,7 @@ class GdpBlockFused:
         out=None,
         saved=None,
         num_accepted_tokens=None,
+        open_piece=None,
     ):
         """Run the block over the call's rows and return ``out``.  A call in which every sequence holds one token is a
         decode step, any other a prefill; both give a token the same bytes.  ``state``, ``open_chunk`` and
@@ -766,7 +941,20 @@ class GdpBlockFused:
         the same kernels write in place of their own: the call's intermediate rows, for a backward the caller runs.
         ``num_accepted_tokens`` (a call on slots only; int32 ``[sequences]``) makes the call a window call: each sequence
         starts that many tokens behind the first token of its slot's last window call (one behind the last token of any
-        other call), and what the slot held behind that position is dropped."""
+        other call), and what the slot held behind that position is dropped.
+        With ``open_piece`` (fp32 ``[sequences, heads, 256, 128]``) the call is a span call: sequence ``i`` is a run of
+        a longer sequence's tokens from token ``positions[i]``, a multiple of 64, and row ``i`` of ``state`` (fp32
+        ``[sequences, heads, 64, 128]``), of ``conv_state`` (``[sequences, 3, conv_channels]``) and of ``open_piece`` is
+        what the span in front of it left; the three rows are updated in place for the span behind it (the state at
+        the span's last 64-token boundary, the last three input rows, the open piece of a sequence past token 8192).
+        At position 0 the rows are not read.  Spans cut at multiples of 64 and run in order return the bytes of the
+        stateless call over the whole sequences.  It takes ``saved`` as the stateless call does and is forward only."""
+        if open_piece is not None:
+            if num_accepted_tokens is not None:
+                raise TypeError(f"{NAME}: num_accepted_tokens are the counts of a window call on slots; a span call (open_piece) takes none")
+            return self._span(
+                x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out, saved, open_piece
+            )
         if state is not None:  # a call on slots
             operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
             if saved is not None:

@@ -13,6 +13,7 @@ from ._tuning import (
     MoeEpAutotuneResult,
     MoeEpTuningConfig,
 )
+from ._nvfp4_autograd import nvfp4_moe_ep_apply
 from ._types import (
     BlockScaledTensor,
     MoeEpBackwardWeightStaging,
@@ -27,6 +28,9 @@ from ._types import (
     MoeEpNativeWeight,
     MoeEpNativeWeightLayout,
     MoeEpNativeWeightStorageMode,
+    MoeEpNvfp4BackwardWeights,
+    MoeEpNvfp4ForwardWeights,
+    MoeEpNvfp4FusedForwardWeights,
     MoeEpTrainingBackwardOutputs,
     MoeEpTrainingDiscreteWgradOutputs,
     MoeEpTrainingForwardOutputs,
@@ -60,6 +64,9 @@ __all__ = [
     "MoeEpNativeWeight",
     "MoeEpNativeWeightLayout",
     "MoeEpNativeWeightStorageMode",
+    "MoeEpNvfp4BackwardWeights",
+    "MoeEpNvfp4ForwardWeights",
+    "MoeEpNvfp4FusedForwardWeights",
     "MoeEpTrainingBackwardOutputs",
     "MoeEpTrainingDiscreteWgradOutputs",
     "MoeEpTrainingForwardOutputs",
@@ -69,6 +76,7 @@ __all__ = [
     "MoeEpWgradLayout",
     "MoeFormat",
     "MoeTensor",
+    "nvfp4_moe_ep_apply",
     "pack_backward_weights",
     "pack_forward_weights",
 ]

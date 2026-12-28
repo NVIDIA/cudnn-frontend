@@ -19,6 +19,8 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
     py::object fn_, owner_;
     std::vector<Carrier> carriers_;
     double scale_;
+    // FP8 K/V plans take descale_v (o_scale) after inv_scale.
+    bool o_scale_slot_;
 
     int64_t
     numel(std::span<const int64_t> shape) const {
@@ -42,7 +44,8 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
         : FixedSdpaOperands("sdpa_fwd_sm80", py::cast<int64_t>(spec.attr("device_index"))),
           fn_(spec.attr("fn")),
           owner_(spec.attr("artifact")),
-          scale_(py::cast<double>(spec.attr("scale"))) {
+          scale_(py::cast<double>(spec.attr("scale"))),
+          o_scale_slot_(py::hasattr(spec, "kv_fp8") && py::cast<bool>(spec.attr("kv_fp8"))) {
         const auto ops = py::cast<py::tuple>(spec.attr("operands"));
         std::vector<std::string> roles{"q", "k", "v", "o", "stats", "seq_kv", "seq_q", "sink", "bias"};
         if (ops.size() == 11) {
@@ -80,8 +83,10 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
          int64_t stream,
          const py::object &scale,
          const std::vector<int64_t> &overridden,
-         bool raw_storage) const {
+         bool raw_storage,
+         const py::object &o_scale = py::none()) const {
         if (indices.size() != operands_.size()) invalid("incorrect native forward role indices");
+        if (!o_scale_slot_ && !o_scale.is_none()) invalid("o_scale (descale_v) is served by FP8 K/V plans only");
         const auto facts = read_native_operand_views(pack, indices);
         py::list frame;
         for (size_t i = 0; i < operands_.size(); ++i) {
@@ -129,6 +134,7 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
         const double kernel_scale = current_scale == 0.0 ? 1.0 : std::fabs(current_scale);
         frame.append(py::float_(kernel_scale * 1.4426950408889634));
         frame.append(py::float_(1.0 / kernel_scale));
+        if (o_scale_slot_) frame.append(py::float_(o_scale.is_none() ? 1.0 : py::cast<double>(o_scale)));
         frame.append(py::int_(stream));
         return py::tuple(frame);
     }
@@ -139,8 +145,9 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
             int64_t stream,
             const py::object &scale,
             const std::vector<int64_t> &overridden,
-            bool raw_storage) const {
-        const auto frame = bind(pack, indices, stream, scale, overridden, raw_storage);
+            bool raw_storage,
+            const py::object &o_scale = py::none()) const {
+        const auto frame = bind(pack, indices, stream, scale, overridden, raw_storage, o_scale);
         auto result      = py::steal<py::object>(PyObject_CallObject(fn_.ptr(), frame.ptr()));
         if (!result) throw py::python_error();
     }
@@ -151,6 +158,7 @@ void
 init_sdpa_sm80_binding(py::module_ &m) {
     py::class_<SdpaSm80FwdBinder>(m, "_SdpaSm80FwdBinder")
         .def_prop_ro_static("supports_paged_kv", [](py::handle) { return true; })
+        .def_prop_ro_static("supports_fp8_kv", [](py::handle) { return true; })
         .def(py::init<const py::object &>())
         .def("bind",
              &SdpaSm80FwdBinder::bind,
@@ -159,7 +167,8 @@ init_sdpa_sm80_binding(py::module_ &m) {
              py::arg("stream"),
              py::arg("scale").none(),
              py::arg("overridden"),
-             py::arg("raw_storage"))
+             py::arg("raw_storage"),
+             py::arg("o_scale").none() = py::none())
         .def("execute",
              &SdpaSm80FwdBinder::execute,
              py::arg("pack"),
@@ -167,7 +176,8 @@ init_sdpa_sm80_binding(py::module_ &m) {
              py::arg("stream"),
              py::arg("scale").none(),
              py::arg("overridden"),
-             py::arg("raw_storage"));
+             py::arg("raw_storage"),
+             py::arg("o_scale").none() = py::none());
 }
 }  // namespace python_bindings
 }  // namespace cudnn_frontend

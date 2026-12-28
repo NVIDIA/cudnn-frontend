@@ -22,8 +22,23 @@ from sm107_half_test_utils import _rubin_only
     ],
 )
 def test_thd_batch_and_golden(
-    dtype_name, cga, packed, tile_n, kv_name=None, split_kv=1, d=64, arch="sm107", tile_m=None, d_v=None, stats_log2=False, h=8, kh=2
+    dtype_name,
+    cga,
+    packed,
+    tile_n,
+    kv_name=None,
+    split_kv=1,
+    d=64,
+    arch="sm107",
+    tile_m=None,
+    d_v=None,
+    stats_log2=False,
+    h=8,
+    kh=2,
+    k_nhd=False,
+    device_scale=None,
 ):
+    """``device_scale`` (a float): the plan reads a device-resident FP32 attn_scale holding it, part of the golden's inputs."""
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100, SdpaFwdDslSm120
 
     if arch == "sm107":
@@ -37,12 +52,18 @@ def test_thd_batch_and_golden(
     rng = torch.Generator().manual_seed(93612)
     q = (torch.randn(5, h, sq, d, generator=rng) * 0.3).to(dtype).cuda()
     k = (torch.randn(89, kh, page, d, generator=rng) * 0.3).to(kv_dtype).cuda()
+    if k_nhd:  # the same values in a token-major pool
+        k = k.transpose(1, 2).contiguous().transpose(1, 2)
     v = (torch.randn(89, page, kh, d_v, generator=rng) * 0.3).to(kv_dtype).cuda().transpose(1, 2)
     kt = torch.stack([torch.randperm(89, generator=rng)[:blocks] for _ in range(5)]).int().cuda()
     vt = torch.stack([torch.randperm(89, generator=rng)[:blocks] for _ in range(5)]).int().cuda()
     qlens, klens = [17, 9, 0, 1, 16], [257, 1, 0, 33, 129]
     sink = torch.linspace(-0.5, 0.5, h, device="cuda")
     inputs = dict(q=q, k=k, v=v, kt=kt, vt=vt, sink=sink)
+    scale = d**-0.5
+    if device_scale is not None:
+        scale = device_scale
+        inputs["attn_scale"] = torch.full((1, 1, 1, 1), device_scale, dtype=torch.float32, device="cuda")
     before = {n: t.clone() for n, t in inputs.items()}
     plans = {}
 
@@ -85,6 +106,7 @@ def test_thd_batch_and_golden(
                 tile_n=tile_n,
                 stats_log2=stats_log2,
                 **({"tile_m": tile_m} if tile_m is not None else {}),
+                **({"device_scale": True} if device_scale is not None else {}),
             )
             api.check_support()
             api.compile()
@@ -123,6 +145,7 @@ def test_thd_batch_and_golden(
             block_table=tables[0],
             block_table_v=tables[1],
             workspace=ws,
+            **({"attn_scale_tensor": inputs["attn_scale"]} if device_scale is not None else {}),
         )
         assert torch.all(oflat[total:] == -123), "packed output capacity tail was written"
         assert torch.all(lflat[total:] == -123), "packed Stats capacity tail was written"
@@ -135,7 +158,7 @@ def test_thd_batch_and_golden(
             qq = q[sequence, :, :nq].cpu().double()
             kk = k[kt[sequence].long()].cpu().transpose(0, 1).reshape(kh, page * blocks, d)[:, :nk].double().repeat_interleave(h // kh, 0)
             vv = v[vt[sequence].long()].cpu().transpose(0, 1).reshape(kh, page * blocks, d_v)[:, :nk].double().repeat_interleave(h // kh, 0)
-            scores = qq @ kk.transpose(-1, -2) * d**-0.5
+            scores = qq @ kk.transpose(-1, -2) * scale
             diagonal = torch.arange(nq)[:, None] + nk - nq
             keys = torch.arange(nk)[None, :]
             scores.masked_fill_((keys > diagonal) | (keys < diagonal - 73), -torch.inf)
@@ -159,8 +182,10 @@ def test_thd_batch_and_golden(
     actual = assert_replays(lambda: run([0, 1, 2]), repeats=3)
     storage = f"-{kv_name}" if kv_name is not None else ""
     split_tag = f"-split{split_kv}" if split_kv > 1 else ""
-    arch_tag = {"sm107": "", "sm100": f"-sm100-g{h // kh}"}.get(arch, f"-{arch}-m{tile_m}")
+    arch_tag = {"sm107": "", "sm100": f"-sm100-g{h // kh}"}.get(arch, f"-{arch}-m{tile_m}" + (f"-g{h // kh}" if h // kh != 4 else ""))
     width = f"d{d}" if d_v == d else f"d{d}v{d_v}"
+    if device_scale is not None:
+        arch_tag += f"-device-scale{device_scale:+.4f}"
     if stats_log2:  # the goldens record natural-log Stats; the reference above checks the base
         return
     assert_golden(f"sdpa-half-{width}-thd-paged-{dtype_name}{storage}-cga{cga}-pack{int(packed)}-n{tile_n}{split_tag}{arch_tag}", inputs, actual)

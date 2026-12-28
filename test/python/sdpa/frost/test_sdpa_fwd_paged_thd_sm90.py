@@ -28,6 +28,18 @@ def test_origins_rebind_and_capture(dim, dtype_name, pool_layout, stats_layout, 
 
 
 @pytest.mark.parametrize(
+    "dim,dtype_name,kv_dtype_name,pool_layout,splits,pack_gqa",
+    [
+        pytest.param(128, "bfloat16", "float8_e4m3fn", "hnd", 5, True, marks=pytest.mark.L0, id="bf16_e4m3_d128_split5_packed"),
+        pytest.param(64, "float16", "float8_e5m2", "nhd", 1, False, marks=pytest.mark.L1, id="fp16_e5m2_d64_unsplit"),
+    ],
+)
+def test_origins_fp8_kv(dim, dtype_name, kv_dtype_name, pool_layout, splits, pack_gqa):
+    """Half Q over FP8 K/V pages outside the batch-invariant class."""
+    _check_origins(dim, dtype_name, pool_layout, "token", 1, splits, pack_gqa, page_size=16, kv_bound=1024, allow_sm90=True, kv_dtype_name=kv_dtype_name)
+
+
+@pytest.mark.parametrize(
     "dim,heads,q_bound,splits,pack_gqa",
     [
         pytest.param(128, 16, 1, 8, True, marks=pytest.mark.L0, id="d128_g4_decode_split8_packed"),

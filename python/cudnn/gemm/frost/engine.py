@@ -5,8 +5,9 @@
 
 from typing import TYPE_CHECKING, List
 
-from cudnn import behavior_note
+from cudnn import behavior_note, data_type
 from cudnn.engines.base import BaseEngine, CompiledPlan, ExecutionContext, PlanConfig
+from cudnn.frost.buffers import DTYPES
 from cudnn.frost.workspace import Workspace
 
 if TYPE_CHECKING:
@@ -21,6 +22,9 @@ class _FrostGemmPlan(CompiledPlan):
     def __init__(self, compiled):
         self._compiled = compiled
         self._tensors = list(compiled.binding.bound_tensors())
+        outputs = {id(t) for t in compiled.binding.outputs}
+        # The kernel stores an fp4 output through an int8 carrier; the pack describes it as declared.
+        self._fp4_outputs = tuple(i for i, t in enumerate(self._tensors) if id(t) in outputs and t.get_data_type() == data_type.FP4_E2M1)
         self._operand_indices = None
         self._lowered = getattr(compiled, "lowered", None)
         self._launch = self._lowered
@@ -43,6 +47,8 @@ class _FrostGemmPlan(CompiledPlan):
             except KeyError as exc:
                 raise ValueError(f"frost_gemm: tensor uid {exc} is bound by the kernel but is not an operand of this graph") from exc
         operands = variant_pack.operands(indices)
+        for i in self._fp4_outputs:
+            operands[i] = operands[i].storage_view(*DTYPES["int8"])
         graph_order = None
         borrowed = variant_pack.graph_described
         if borrowed:

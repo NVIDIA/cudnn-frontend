@@ -186,10 +186,12 @@ def frost_gdp_window_step(
 
     total = I32(mO.shape[0])
     position = I64(mPos[b])
-    first = I32(mCu[b])
-    length = I32(mCu[b + I32(1)]) - first
+    first_row = I64(mCu[b])
+    end_row = I64(mCu[b + I32(1)])
+    in_call = (first_row >= I64(0)) and (end_row >= first_row) and (end_row <= I64(total))
+    first = first_row.to(I32) if in_call else I32(0)
+    length = (end_row - first_row).to(I32) if in_call else I32(0)
     region = ldg_b64(a_step + I64(STEP_POSITION))
-    in_call = (first >= I32(0)) and (length >= I32(0)) and (first + length <= total)
     in_range = in_call and (position >= I64(0)) and (position + I64(length) <= I64(max_tokens))
     matches = I32(mGood[b]) != I32(0)  # the verdict launch read the header in front of every write of this one
     good = slot_ok and in_range and matches and (twice == I32(0))

@@ -141,6 +141,22 @@ That is 1552 bytes per token and head (about 36 KiB per token at 24 heads). `q`,
 
 A stateless call launches `pre` with the offsets check as its only restart work, the op's `call_invariant` forward without slots, and `post` without its state blocks. A sequence may have any length there and runs as one work item per head.
 
+## Span call (context parallelism)
+
+A call with `open_piece` is a span call: every sequence of the call is a run of a longer sequence's tokens that starts at token `positions[i]` of it, a multiple of 64, as one rank of a context-parallel run holds it. The carry is one row per sequence of the call in three caller-owned buffers, read at the span's start (not at position 0) and updated in place at its end: `state` (fp32 `[sequences, heads, 64, 128]`, the state at the span's last 64-token boundary), `conv_state` (`[sequences, 3, conv_channels]`, the last three input rows, the row of token `t` at index `t % 3`) and `open_piece` (fp32 `[sequences, heads, 256, 128]`, the open piece of a sequence past token 8192; see [Linear Attention](../LinearAttention.md), span calls). These are the bytes a slot's `state` row, `conv_state` row (three rows, a pool without draft rows) and the long region of a row of the `long_sequences` size hold after a prefill of the same tokens. Spans cut at multiples of 64 and run in order, each from the rows the span in front of it left, return the bytes of the stateless call over the whole sequences. A sequence's last span may end at any token.
+
+```python
+state = torch.zeros(1, heads, 64, 128, device="cuda")
+conv_state = torch.zeros(1, 3, block.conv_channels, dtype=torch.bfloat16, device="cuda")
+open_piece = torch.zeros(1, heads, 256, 128, device="cuda")
+for start, end in ((0, 8192), (8192, 16384), (16384, tokens)):  # one rank after the other
+    position = torch.tensor([start], dtype=torch.int64, device="cuda")
+    cu = torch.tensor([0, end - start], dtype=torch.int32, device="cuda")
+    out[start:end] = block(x[start:end], cu, conv_weight, A_log, dt_bias, norm_weight, state=state, conv_state=conv_state, positions=position, open_piece=open_piece)
+```
+
+Between ranks the three rows are what one rank sends to the next. A span call takes neither `open_chunk` nor `state_indices` nor `num_accepted_tokens` (a window call runs on slots; `TypeError`), takes `saved=` as the stateless call does (the record's rows are the stateless call's rows of the same tokens), and is forward only: an operand that requires grad is declined, and the backward of a context-parallel run is the caller's, per rank, from the saved rows and the handed state. It launches `pre` and `post` as a call on slots does, with the sequences of the call as the slots, and the op's span call between them. A position that is no multiple of 64, negative or past the token range gives that sequence NaN rows and leaves NaN in its `state` row and its `open_piece` row (its `conv_state` row is unspecified), so the span behind it returns NaN; a sequence without tokens keeps its three rows at a position a span may start at, position 0 included (the zero state a span at position 0 starts from is written only where the sequence has tokens; a call on slots zeroes the pool row of every sequence at position 0, as before), and gets the same NaN `state` and `open_piece` rows at a refused one; offsets that do not rise from 0 to the call's rows (read in 64 bits) give every row of `out` and every `state` and `open_piece` row of the call NaN. A call without any token is declined on the host as every call of the block is (`x` holds at least one token, `ValueError`), whatever its positions say: it runs nothing and the three rows keep their bytes.
+
 ## Operands
 
 | Operand | Shape | Dtype | Notes |
@@ -157,9 +173,10 @@ A stateless call launches `pre` with the offsets check as its only restart work,
 | `positions` | `[sequences]` | int32 or int64 | The tokens each sequence has consumed before this call. |
 | `out` | `[tokens, 64 H]` | bf16 | Written and returned. |
 | `num_accepted_tokens` | `[sequences]` | int32 | Optional, a call on slots only: makes the call a window call. The tokens of each slot's last window call that are kept, its first included (1 behind any other call). Contiguous. |
-| `saved` | a `GdpBlockSaved` | | Optional, a stateless call only: caller-owned buffers the call writes its intermediate rows into (see above). |
+| `saved` | a `GdpBlockSaved` | | Optional, a stateless call or a span call: caller-owned buffers the call writes its intermediate rows into (see above). |
+| `open_piece` | `[sequences, heads, 256, 128]` | fp32 | Optional: makes the call a span call (see above); `state`, `conv_state` and `positions` then hold one row per sequence of the call. Updated in place. |
 
-`state`, `open_chunk`, `conv_state`, `state_indices`, `positions`, `out` and `num_accepted_tokens` are keyword arguments; a call passes all five slot operands or none of them (the stateless call). Every operand is a tensor on the entry's device, and `cu_seqlens`, `state_indices`, `positions` and `num_accepted_tokens` are read on the device: no forward reads a device value on the host.
+`state`, `open_chunk`, `conv_state`, `state_indices`, `positions`, `out`, `num_accepted_tokens`, `saved` and `open_piece` are keyword arguments; a call passes all five slot operands, none of them (the stateless call), or `state`, `conv_state` and `positions` with `open_piece` (a span call). Every operand is a tensor on the entry's device, and `cu_seqlens`, `state_indices`, `positions` and `num_accepted_tokens` are read on the device: no forward reads a device value on the host.
 
 ## Slots
 
@@ -197,11 +214,11 @@ The whole call is one function of the [C++ launcher](../../utilities/cpp_launche
 
 Every decline is typed and names the operand.
 
-- `NotImplementedError`: a head count that is odd or outside 2 to 80; a part outside compute capability 10.x; operands off a CUDA device; a CuTe DSL older than 4.8.0 or missing; an operand of a call on slots that requires grad outside `torch.no_grad()` (also on a call replayed from C++); an operand with torch's lazy negative bit (`Tensor.is_neg()`, also on a replayed call: the kernels read the stored bytes); a CuTe DSL whose compiler cannot target the part; `batch_invariant` or `call_invariant` other than `True`; a `conv_state` of more than 23 rows per slot.
-- `TypeError`: an operand that is not a tensor, one of another dtype than the table's, a call with some of the five slot operands and not the others, or a stateless call with `num_accepted_tokens`.
-- `ValueError`: a shape, stride, alignment or device other than the table's, a slot pool without a slot, a written buffer (`out`, `conv_state`, `state`, `open_chunk`) that shares bytes with another operand, and the backward of a stateless call whose offsets did not partition its rows.
+- `NotImplementedError`: a head count that is odd or outside 2 to 80; a part outside compute capability 10.x; operands off a CUDA device; a CuTe DSL older than 4.8.0 or missing; an operand of a call on slots or of a span call that requires grad outside `torch.no_grad()` (also on a call replayed from C++); an operand with torch's lazy negative bit (`Tensor.is_neg()`, also on a replayed call: the kernels read the stored bytes); a CuTe DSL whose compiler cannot target the part; `batch_invariant` or `call_invariant` other than `True`; a `conv_state` of more than 23 rows per slot.
+- `TypeError`: an operand that is not a tensor, one of another dtype than the table's, a call with some of the five slot operands and not the others, or a stateless call or a span call with `num_accepted_tokens`.
+- `ValueError`: a shape, stride, alignment or device other than the table's, a slot pool without a slot, a written buffer (`out`, `conv_state`, `state`, `open_chunk`, `open_piece`, the rows of `saved`) that shares bytes with another operand, and the backward of a stateless call whose offsets did not partition its rows.
 
-The recurrence's limits hold: a sequence over a slot holds at most 8192 tokens, and a call holds 1 to 4096 sequences.
+A call holds at most `(2^31 - 1) // (384 H)` tokens (233016 at 24 heads): the block addresses its k rows by element in 31 bits, and a larger call raises `ValueError`. The recurrence's limits hold: a call holds 1 to 4096 sequences, and a sequence over a slot holds at most 8192 tokens in `open_chunk` rows of the default size. With rows of `gated_delta_product_open_chunk_size(H, long_sequences=True)` (131072 bytes per head larger) a sequence may pass 8192 tokens, as it may in the stateless call: the recurrence then cuts it by the fixed schedule of `call_invariant` (a boundary at token 8192, then every 2048 tokens up to 32768, then every 8192), and prefill, chunked prefill and decode across those boundaries still return the same bytes. A window call (`num_accepted_tokens`) runs inside a sequence's first 8192 tokens, on rows of the default size: rows of the long size raise `ValueError`, and a window that would pass token 8192 is refused like a position that does not match.
 
 Not served: the backward of a call on slots, an output mask, a quantized output, and a draft that crosses a 64-token block boundary and is dropped afterwards.
 

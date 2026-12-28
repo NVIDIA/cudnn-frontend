@@ -108,7 +108,7 @@ def _stream_context(stream: Optional[cuda.CUstream | torch.cuda.Stream], device:
 
 def _plan_tensors(mask_plan: MaskPlan, *, deterministic: bool = False) -> tuple[torch.Tensor, ...]:
     packed_plan, cu_seqlens_q, cu_seqlens_k = mask_plan._backward_runtime_args(deterministic)
-    tensors = [cu_seqlens_q, cu_seqlens_k]
+    tensors = [cu_seqlens_q, mask_plan._cu_seqlens_q_bwd, cu_seqlens_k]
     for plan in (packed_plan, getattr(packed_plan, "bwd_tensors", None), getattr(packed_plan, "dq_tensors", None)):
         if plan is not None:
             tensors.extend(_block_sparse_runtime_tuple(plan))
@@ -362,7 +362,14 @@ class FlexAttentionFwd(APIBase):
 
 
 class FlexAttentionBwd(APIBase):
-    """Explicit compile/execute API for reusable-plan Flex Attention backward."""
+    """Compile backward for nonempty FP16/BF16 BSHD or THD inputs and a backward-enabled MaskPlan.
+
+    Use the forward Q, K, V, O, FP32 LSE and matching upstream dO. Optional
+    FP32 dLSE matches LSE. The plan selects query-head folding internally.
+    The caller always supplies dQ, dK and dV matching Q, K and V respectively.
+    Call ``check_support()`` and ``compile()`` before reading ``workspace_size``.
+    Set ``deterministic=True`` to request ordered reductions.
+    """
 
     def __init__(
         self,
@@ -426,6 +433,7 @@ class FlexAttentionBwd(APIBase):
             _native_inputs=True,
             _validate_only=validate_only,
             _compile_outputs=compile_outputs,
+            _cu_seqlens_q_bwd=mask_plan._cu_seqlens_q_bwd,
         )
 
     def check_support(self) -> bool:
@@ -506,6 +514,15 @@ class FlexAttentionBwd(APIBase):
         softmax_scale: Optional[float] = None,
         current_stream: Optional[cuda.CUstream | torch.cuda.Stream] = None,
     ) -> None:
+        """Enqueue backward and overwrite dQ, dK and dV in place, returning None.
+
+        Match the compiled shapes, strides, dtypes, CUDA device, dLSE presence
+        and plan configuration. Use the forward scale (default ``1 / sqrt(Dqk)``).
+        Supply distinct output buffers and a contiguous, 128-byte-aligned CUDA
+        workspace of at least ``workspace_size`` bytes. Keep them separate from
+        inputs and live until work on ``current_stream`` (by default the current
+        PyTorch stream) completes. Concurrent launches need separate storage.
+        """
         if self._compiled_kernel is None:
             raise RuntimeError("FlexAttentionBwd kernels are not compiled")
         _validate_plan(mask_plan)
