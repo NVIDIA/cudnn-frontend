@@ -334,12 +334,14 @@ def test_short_q_nonpaged_thd_split_obeys_launch_budget(d, h_q, h_kv, b, s_q, s_
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("h_q,h_kv", [(64, 8), (32, 32)])
 def test_short_q_nonpaged_thd_overfull_launch_halves_a_long_cache_only(d, h_q, h_kv):
-    """A short-Q launch past the wave budget still halves a long cache (packed for GQA), and keeps a short one unsplit."""
+    """A cc 10.0 short-Q launch past the wave budget still halves a long cache (packed for GQA), and keeps a short one unsplit;
+    cc 10.3 keeps the budget's choice."""
     tiles = 2 * heur.SM100_THD_SHORT_Q_OVERFULL_MIN_TILES
     long_kv = _short_q_thd(b=64, h_q=h_q, h_kv=h_kv, s_q=7, s_kv=128 * tiles, d_qk=d, d_v=d)
     short_kv = _short_q_thd(b=64, h_q=h_q, h_kv=h_kv, s_q=7, s_kv=128 * (tiles - 1), d_qk=d, d_v=d)
     assert heur.nonpaged_thd_split_choice(SPEC.capabilities, long_kv) == (2, h_q > h_kv)
     assert heur.nonpaged_thd_split_choice(SPEC.capabilities, short_kv) == (1, False)
+    assert heur.nonpaged_thd_split_choice(SPEC.capabilities, replace(long_kv, device_cc=(10, 3))) == (1, False)
 
 
 @requires_dsl
