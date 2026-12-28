@@ -530,6 +530,11 @@ def _bias_log2(value):
     return cute.math.max(value.to(cutlass.Float32), cutlass.Float32(-1.0e30)) * cutlass.Float32(_LOG2E)
 
 
+def _flip_masked_lse(lse):
+    """LSE of a query row under an additive bias: ``-inf`` (the bias masks every key) becomes ``+inf``, so the row's P is zero."""
+    return cutlass.Float32(arith.select((lse == cutlass.Float32(float("-inf"))).ir_value(), cutlass.Float32(float("inf")).ir_value(), lse.ir_value()))
+
+
 # ============================================================================
 # Bars -- barrier inventory (init counts are the named constants above; see the table)
 # ============================================================================
@@ -1922,10 +1927,10 @@ def _compute_warp(
             nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)
             bars.mb_s_acc_empty[s_bar0 + s_slot].arrive(leader_cta_id=leader_cta_id, cta_group=CFG.CTA_MMA)
             s_full_state = advance(s_full_state, CFG.STAGES_TMEM_S)
-            lse_vec = cutlass.Vector.from_elements(
-                tuple(sStats_raw.subview(stats_base + cutlass.Int32(STATS_LSE_OFF + i)).load() for i in range(COLS_PER_LANE)),
-                cutlass.Float32,
-            )
+            lse = tuple(sStats_raw.subview(stats_base + cutlass.Int32(STATS_LSE_OFF + i)).load() for i in range(COLS_PER_LANE))
+            if cutlass.const_expr(bias_tensor is not None):
+                lse = tuple(_flip_masked_lse(x) for x in lse)
+            lse_vec = cutlass.Vector.from_elements(lse, cutlass.Float32)
             score = reg_S.vec * attn_scale_log2e - lse_vec
             if cutlass.const_expr(bias_tensor is not None):
                 if cutlass.const_expr(bias_bcast[2]):

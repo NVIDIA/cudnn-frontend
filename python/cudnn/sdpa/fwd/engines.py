@@ -3575,8 +3575,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if ga.device_scale(facts) and (facts.has_bias or facts.has_kv_mask):
             # The additive arms fold 1 / attn_scale on the host.
             return "a device-resident attn_scale is not wired with the bias / kv_mask arms"
-        if ga.device_scale(facts) and _mixed_fp8_kv(capabilities, facts):
-            return "a device-resident attn_scale is not wired with FP8 K/V under half Q"
+        if ga.device_scale(facts) and (_low_bit_kv(capabilities, facts) or _has_kv_descale(facts)):
+            return "a device-resident attn_scale is not wired with FP8 / NVFP4 K/V or K/V descales under half Q"
 
     if facts.has_score_max or facts.has_score_sum_exp:
         if facts.thd and not capabilities.score_stats_thd:
@@ -4153,6 +4153,8 @@ def _sm100_d192_half_specs():
         small_pages=frozenset({1, 2, 4}),
         # CLUSTER_K_REDUCE: the D128 flavor's in-launch split reduction (contract.cluster_reduce_decline is its domain).
         cluster_reduces=frozenset({False, True}),
+        # A device-resident FP32 attn_scale of any sign, half K/V only (the mismatch rule declines low-bit K/V and K/V descales).
+        device_scale=True,
     )
     specs = tuple(
         EngineSpec(
@@ -4181,6 +4183,7 @@ def _sm100_d192_half_specs():
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
         key_mask=True,
         key_mask_thd=True,
         # D64 / D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
@@ -6201,9 +6204,11 @@ def _sm120_d256_all_compute_spec() -> EngineSpec:
     from .kernels.sm120.d256_f16_all_compute.contract import QUERY_TILES
     from .kernels.sm120.d256_f16_all_compute import host
 
-    return _sm120_explicit_spec(
+    spec = _sm120_explicit_spec(
         _sm120_spec(), _SM120_D256_ALL_COMPUTE, {_SM120_D256}, QUERY_TILES, host.lower, packed_hn_stats_override=host.PACKED_HN_STATS_OVERRIDE
     )
+    # The D256 body loads a device-resident attn_scale like the general body (sm120/_common.device_scale_terms).
+    return replace(spec, capabilities=replace(spec.capabilities, device_scale=True))
 
 
 def _sm120_f16_general_spec() -> EngineSpec:
@@ -6218,7 +6223,7 @@ def _sm120_f16_general_spec() -> EngineSpec:
         host.lower,
         packed_hn_stats_override=host.PACKED_HN_STATS_OVERRIDE,
     )
-    # The general body loads a device-resident attn_scale (sm120/_common.device_scale_terms); the other SM120 bodies do not.
+    # The general body loads a device-resident attn_scale (sm120/_common.device_scale_terms), as does the D256 body.
     return replace(spec, capabilities=replace(spec.capabilities, device_scale=True))
 
 

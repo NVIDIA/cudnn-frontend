@@ -775,9 +775,19 @@ def test_sm120_mxfp8_without_frost_declines_cleanly(monkeypatch, d):
         graph.build_plans()
     assert "COMPILATION_FAILED" not in str(exc_info.value)
 
-    # On a BHSD graph that FROST declines, planning itself declines with the guard's message.
-    bhsd_graph = _sm120_mxfp8_graph(d, stride_fn=lambda sh: [sh[1] * sh[2] * sh[3], sh[2] * sh[3], sh[3], 1])
-    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="fails NVRTC compilation") as bhsd_exc:
+    # On a BHSD graph that FROST declines, planning itself declines. The guard's message appears only where the backend
+    # proposes engine 7; later backends decline MXFP8 backward on cc 12.0 themselves.
+    bhsd_strides = lambda sh: [sh[1] * sh[2] * sh[3], sh[2] * sh[3], sh[3], 1]
+    with monkeypatch.context() as lifted:
+        lifted.setattr(guard, "SM120_MXFP8_BWD_NVRTC_FIXED_IN", 0)
+        probe = _sm120_mxfp8_graph(d, stride_fn=bhsd_strides)
+        try:
+            probe.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+            backend_offers_eng7 = any(int(plan.engine_id) == 7 for plan in probe.plans)
+        except cudnn.cudnnGraphNotSupportedError:
+            backend_offers_eng7 = False
+    bhsd_graph = _sm120_mxfp8_graph(d, stride_fn=bhsd_strides)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="fails NVRTC compilation" if backend_offers_eng7 else None) as bhsd_exc:
         bhsd_graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     assert "COMPILATION_FAILED" not in str(bhsd_exc.value)
 
