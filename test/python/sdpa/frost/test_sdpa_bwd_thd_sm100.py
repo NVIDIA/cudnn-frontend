@@ -514,7 +514,9 @@ def _build_thd_bwd_graph(case, *, stats_layout="head_major", declare_totals=True
     return g, vp, (dq_t, dk_t, dv_t)
 
 
-def _run_graph(lens_q, lens_kv, *, h=2, hkv=None, d=_D, dtype=torch.bfloat16, stats_layout="head_major", poison=False, pad_cap=0, check=True, **kw):
+def _run_graph(
+    lens_q, lens_kv, *, h=2, hkv=None, d=_D, dtype=torch.bfloat16, stats_layout="head_major", poison=False, pad_cap=0, check=True, ws_fill=None, **kw
+):
     """Build the ragged graph, PIN the engine, execute, compare per sequence.
 
     ``use_causal_mask`` / ``use_causal_mask_bottom_right`` thread through ``kw``
@@ -525,7 +527,14 @@ def _run_graph(lens_q, lens_kv, *, h=2, hkv=None, d=_D, dtype=torch.bfloat16, st
     ``check=False`` skips the per-sequence comparison (a caller that inspects the
     workspace words first and wants the gradient verdict separately); the
     returned ``case`` carries the executed ``workspace`` either way.
+
+    ``ws_fill`` pre-fills the workspace with that byte, as a reused buffer would hold stale data.
     """
+    causal = bool(kw.get("use_causal_mask") or kw.get("use_causal_mask_bottom_right") or kw.get("diagonal_band_right_bound") is not None)
+    window_right = kw.get("diagonal_band_right_bound")
+    if not causal and kw.get("sliding_window_length") is not None:
+        # A left window alone: the reference band with a right bound past every key is that mask.
+        causal, window_right = True, max(lens_kv)
     case = _thd_case(
         lens_q,
         lens_kv,
@@ -535,10 +544,10 @@ def _run_graph(lens_q, lens_kv, *, h=2, hkv=None, d=_D, dtype=torch.bfloat16, st
         cap_q=sum(lens_q) + pad_cap,
         cap_kv=sum(lens_kv) + pad_cap,
         poison=poison,
-        causal=bool(kw.get("use_causal_mask") or kw.get("use_causal_mask_bottom_right") or kw.get("diagonal_band_right_bound") is not None),
+        causal=causal,
         bottom_right=bool(kw.get("use_causal_mask_bottom_right")),
         window_left=kw.get("sliding_window_length"),
-        window_right=kw.get("diagonal_band_right_bound"),
+        window_right=window_right,
         hkv=hkv,
     )
     g, vp, (dq_t, dk_t, dv_t) = _build_thd_bwd_graph(case, stats_layout=stats_layout, hkv=hkv, **kw)
@@ -557,6 +566,8 @@ def _run_graph(lens_q, lens_kv, *, h=2, hkv=None, d=_D, dtype=torch.bfloat16, st
     dk, dv = (torch.zeros(1, case.cap_kv, _kvh, d, device="cuda", dtype=dtype) for _ in range(2))
     vp.update({dq_t: dq, dk_t: dk, dv_t: dv})
     ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
+    if ws_fill is not None:
+        ws.fill_(ws_fill)
     g.execute(vp, ws)
     torch.cuda.synchronize()
     case.workspace, case.graph, case.vp = ws, g, vp
@@ -844,6 +855,16 @@ def test_graph_thd_causal_swa(stage2_datapath):
     ``_kv_tile_bounds`` under packed lengths.
     """
     _run_graph((300, 128, 200), (300, 128, 200), use_causal_mask=True, sliding_window_length=64)
+
+
+def test_graph_thd_sliding_window_without_causal_over_dirty_workspace(stage2_datapath):
+    """A left window with no causal mask, over a workspace filled with 0xFF (a reused buffer).
+
+    Stage 2 skips the k tiles left of the window, but a windowed packed graph renders stage 3 untrimmed and reads every
+    k tile, so the adapter must zero-fill the S/dS workspace here as it does for the causal family; without the fill
+    those tiles read as NaN.
+    """
+    _run_graph((512, 300, 200), (512, 300, 200), sliding_window_length=64, ws_fill=0xFF)
 
 
 def test_graph_thd_causal_right_band(stage2_datapath):
