@@ -477,14 +477,15 @@ def test_the_prompt_plan_its_table_and_its_keys():
         "output_head": "torch_ref.linear",
         "token_choice": "torch.argmax",
     }
-    entries_key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # the first kernel row of one block: a pass is on it where it serves
-    op_key = "fe.gated_delta_net+torch_ref.gdn_chains"  # ... and the kernel row below it, above the chain
+    entries_key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+fe.batch_invariant_matmul_bf16"  # the first kernel row of one block: a pass is on it where it serves
+    gates_key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # ... the kernel row below it: the same entries, the gate values the chain's function
+    op_key = "fe.gated_delta_net+torch_ref.gdn_chains"  # ... and the kernel row below that, above the chain
     in_key, out_key = "fe.fp8_projection_decode", "flashinfer.bmm_fp8"  # ... and the decode step's rows of two more, at the rows of a pass
     graph_key = "fe.batch_invariant_matmul_fp8"  # ... with a graph the sample builds above each of the two, at the rows behind them
     norm_key = "fe.add_norm_quant_decode"  # ... and the decode step's row of the add + RMSNorm + quantise, at the rows of a pass
     # ... and the decode step's kernel rows of the MLP and the head, above theirs (``test_model_samples_prompt_mlp_head.py``)
     above = {
-        "linear_attention.prompt": [entries_key, op_key],
+        "linear_attention.prompt": [entries_key, gates_key, op_key],
         "projection.fp8.in": [in_key, graph_key],
         "projection.fp8.out": [out_key, graph_key],
         "attention.prompt": [block_key, block_key],

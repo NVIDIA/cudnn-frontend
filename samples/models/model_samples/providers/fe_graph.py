@@ -34,6 +34,18 @@ never builds: one at another row count than its plan's is a ``ValueError`` that 
 The kernel accumulates in fp32 and rounds once, as the reference multiply does in its own precision: the reference
 block of the same name is the twin.  Which kernels the engine launches for a shape, and how many, is its plan and no
 fact of a row: the census entry is ``engine`` (``census.Kernel``).
+
+:class:`MatmulBf16Graph` is the same engine's plain multiply of bf16 rows by a bf16 weight, ``out[t, n] = bf16(sum_k
+activation[t, k] * weight[n, k])``, as a graph of ONE operation::
+
+    y = matmul(activation, weight)
+
+``activation`` is ``[rows, K]`` bf16 in row order, ``weight`` the stored ``[N, K]`` bf16 weight handed over as its
+transposed view ``[K, N]``, and ``y`` ``[rows, N]`` bf16, a buffer of the call's own: no scale, no copy, fp32 sums and
+one rounding.  It is built, planned, held to :data:`ENGINE` and kept as the graph above is -- one per ``(device, rows,
+N, K)`` (:data:`_BF16_GRAPHS`) -- and it is no block of a plan: it serves ONE part of a block, for the adapter that owns
+it.  :class:`GdnPromptGraphGatesBlock` is that adapter: the linear-attention layer of a prompt pass on its three
+entries (``fe.GdnPromptEntriesBlock``) with the beta / alpha projection on this multiply.
 """
 
 from __future__ import annotations
@@ -42,8 +54,8 @@ from typing import NamedTuple
 
 from ..census import Kernel
 from ..weights import BandOrderRows, BandOrderWeight, ScaledTensor
-from . import BlockBase
-from .fe import DSL_FLOOR, _ordinal, serves_floor
+from . import PYTORCH_CHAIN, BlockBase
+from .fe import DSL_FLOOR, GdnPromptEntriesBlock, _ordinal, serves_floor
 
 #: the engine a graph of this module is held to, by the name the graph states for its selected plan
 ENGINE = "batch_invariant_gemm"
@@ -51,6 +63,11 @@ ENGINE = "batch_invariant_gemm"
 SHAPE_FIELDS = ("OUT_FEATURES", "IN_FEATURES")
 #: the graphs of the process, one per (device, rows, out features, in features): built once, shared by every session
 _GRAPHS: dict = {}
+#: the bf16 graphs of the process (:class:`MatmulBf16Graph`), by the same four: built once, shared by every session
+_BF16_GRAPHS: dict = {}
+#: the band the values of the bf16 multiply are held in against a reference multiply that rounds once (``tie_out.BANDS``):
+#: the band of the 8-bit graph's rows (``configs._graph_row``), by its name
+BF16_BAND = "bf16_rounding"
 
 
 def _named(device) -> str:
@@ -315,3 +332,177 @@ class MatmulFp8GraphBlock(BlockBase):
         """The rows with their columns in the checkpoint's order -- the order of the reference's rows, a multiply over the
         bf16 copy: the rows themselves, unless they were written on codes in a provider's band order."""
         return out.row_major() if isinstance(out, BandOrderRows) else out
+
+
+class BuiltBf16(NamedTuple):
+    """A planned bf16 graph with the tensors a call binds, its workspace and the engine it states."""
+
+    graph: object
+    activation: object
+    weight: object
+    out: object
+    workspace: object
+    engine: str
+
+
+class MatmulBf16Graph:
+    """``y = matmul(activation, weight)`` on bf16 operands under the numerical note ``BATCH_INVARIANT``, built with
+    ``cudnn.pygraph`` for one row count and one weight shape; one ``execute`` per call.  ``block`` is the adapter this
+    multiply serves a part of: its row, its device facts and its options are what a sentence here names."""
+
+    entry = "cudnn.pygraph matmul of bf16 operands, numerical note BATCH_INVARIANT"
+
+    def __init__(self, block):
+        self.block = block
+
+    def _cudnn(self):
+        import cudnn  # before torch in a sample's own imports; here torch is already loaded by the sample
+
+        return cudnn
+
+    def _on(self, device):
+        """The context a graph of ``device`` is planned and executed in: ``device`` as the current CUDA device."""
+        import torch
+
+        return torch.cuda.device(device)
+
+    def declines(self) -> tuple:
+        """The graph's typed declines: an engine's ``NotImplementedError`` and the graph's own "not supported"."""
+        return (NotImplementedError, self._cudnn().cudnnGraphNotSupportedError)
+
+    def installed(self) -> None:
+        """A ``NotImplementedError`` (a SKIP) where the installed cuDNN Frontend has no graph that takes the note.  The CuTe
+        DSL the engine builds its kernel with is the owning adapter's to ask for."""
+        cudnn = self._cudnn()
+        if not hasattr(cudnn, "pygraph") or getattr(getattr(cudnn, "numerical_note", None), "BATCH_INVARIANT", None) is None:
+            raise NotImplementedError(
+                f"needs nvidia-cudnn-frontend whose graph takes the numerical note BATCH_INVARIANT on bf16 operands; this is {cudnn.__version__}: "
+                "install from the checkout (see README)"
+            )
+
+    def build(self, device, rows: int, n: int, k: int) -> BuiltBf16:
+        """The graph of ``rows`` rows by a weight ``n`` x ``k`` on ``device``: declared, planned under the note and held
+        to the engine's name -- once per process."""
+        import torch
+
+        device = torch.device(device)
+        key = (_named(device), int(rows), int(n), int(k))
+        if key not in _BF16_GRAPHS:
+            cudnn = self._cudnn()
+            kinds = cudnn.data_type
+            with self._on(device):  # a graph is planned for the current device
+                graph = cudnn.pygraph(intermediate_data_type=kinds.FLOAT, compute_data_type=kinds.FLOAT)
+                activation = graph.tensor(name="activation", dim=[int(rows), k], stride=[k, 1], data_type=kinds.BFLOAT16)
+                weight = graph.tensor(name="weight", dim=[k, n], stride=[1, k], data_type=kinds.BFLOAT16)  # the stored [n, k] rows, transposed in place
+                out = graph.matmul(A=activation, B=weight)
+                out.set_output(True).set_data_type(kinds.BFLOAT16)
+                graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+                graph.build()
+                engine = getattr(graph.selected_engine, "name", None) or ""
+                if engine != ENGINE:
+                    raise OtherEngine(
+                        f"the bf16 graph of {rows} rows x weight {n} x {k} is planned on {engine or 'a plan that states no engine of the package'} "
+                        f"under the note BATCH_INVARIANT; the row of {self.block.row.key} is held to {ENGINE}"
+                    )
+                workspace = torch.empty(int(graph.get_workspace_size()), dtype=torch.uint8, device=device)
+            _BF16_GRAPHS[key] = BuiltBf16(graph, activation, weight, out, workspace, engine)
+        return _BF16_GRAPHS[key]
+
+    def first_use(self, device, rows: int, n: int, k: int) -> None:
+        """While the plan is resolved: build the graph (a build takes no operand).  The engine builds its kernel there
+        and gates the installed toolchain: a ``NotImplementedError`` (a SKIP) where the installation does not meet a
+        requirement the owning adapter can name (``_unmet``) or plans the graph on another engine; a ``ValueError``
+        (an ERROR) for any other decline -- the row then names rows or widths the engine does not serve."""
+        try:
+            self.build(device, rows, n, k)
+        except OtherEngine:
+            raise
+        except self.declines() as error:
+            if self.block._unmet():
+                raise NotImplementedError(f"{self.entry} declines this installation at its first use: {error}") from None
+            raise ValueError(
+                f"the provider table is wrong: the row of {self.block.row.key} names {rows} rows x weight {n} x {k} for its bf16 multiply, and no "
+                f"plan under the note BATCH_INVARIANT serves that graph: {error}"
+            ) from None
+
+    def __call__(self, activation, weight):
+        """``activation`` ``[rows, K]`` bf16 by the stored ``weight`` ``[N, K]`` bf16 -> ``[rows, N]`` bf16, a buffer of
+        the call's own, in one ``execute`` of the graph a plan built.  Both operands are read where they stand, so
+        each is one contiguous block in row order: anything else is a ``ValueError`` that names it -- nothing is
+        copied here.  A call never builds: one at a row count no plan has built the graph of is a ``ValueError`` that
+        names the count."""
+        import torch
+
+        device, rows = activation.device, int(activation.shape[0])
+        n, k = (int(extent) for extent in weight.shape)
+        bf16 = activation.dtype == weight.dtype == torch.bfloat16
+        if not bf16 or tuple(activation.shape) != (rows, k) or not activation.is_contiguous() or not weight.is_contiguous():
+            raise ValueError(
+                f"{self.entry} multiplies contiguous bf16 rows of {k} values by a contiguous bf16 weight {n} x {k}, both in row order; this call has "
+                f"an operand {tuple(activation.shape)} {activation.dtype}{'' if activation.is_contiguous() else ', not contiguous'} and a weight "
+                f"{tuple(weight.shape)} {weight.dtype}{'' if weight.is_contiguous() else ', not contiguous'}"
+            )
+        built = _BF16_GRAPHS.get((_named(device), rows, n, k))
+        if built is None:  # no plan made its first use at these rows
+            raise ValueError(
+                f"{self.entry} is one graph per row count, built with the plan of its pass; this call has {rows:,} rows x weight {n} x {k}, and no "
+                "plan has built that graph: a pass of another size has a plan, and a graph, of its own (Session.pass_plan)"
+            )
+        out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)  # this call's own
+        with self._on(device):
+            built.graph.execute({built.activation: activation, built.weight: weight.t(), built.out: out}, built.workspace)
+        return out
+
+
+class GdnPromptGraphGatesBlock(GdnPromptEntriesBlock):
+    """The linear-attention layer of a prompt pass with all four of its parts on cuDNN Frontend, each ONE call a layer for
+    every row of the pass: the conv, the recurrence and the gated norm + quantise on their entries, as the block this
+    one extends calls them, and the beta / alpha projection on the bf16 multiply of a graph this sample builds
+    (:class:`MatmulBf16Graph`).  The queries, keys and values go to the recurrence as columns of the conv's rows where
+    they stand."""
+
+    #: the three entries, the engine of the bf16 multiply -- which of its kernels a call launches is its plan for the
+    #: shape -- and around them PyTorch's own launches: the copy of the rows in front of the conv, the history read and
+    #: written, the copies of the beta and alpha logits, ``cu_seqlens``.  No multiply of a library is left in a call
+    kernels = (
+        Kernel("causal_conv1d", "cuDNN FE", "engine"),
+        Kernel("gdn_forward", "cuDNN FE", "engine"),
+        Kernel("gated_norm_quant_prefill", "cuDNN FE", "exact", 1),
+        Kernel(ENGINE, "cuDNN FE", "engine"),
+        *PYTORCH_CHAIN,
+    )
+    #: a kernel makes the gate values: a checked pass holds them to the chain's in that kernel's band, by its name
+    gate_values_band = BF16_BAND
+    _multiply = None  # the bf16 multiply of this block, from its first use on
+
+    def _gates(self) -> MatmulBf16Graph:
+        if self._multiply is None:
+            self._multiply = MatmulBf16Graph(self)
+        return self._multiply
+
+    def _installed(self) -> None:
+        super()._installed()
+        self._gates().installed()
+
+    def first_use(self, sequences: int, tokens: int) -> None:
+        """While the run is planned, on a real CUDA device: the graph of the gate values at the rows of the plan, built
+        in front of the block's own first use, which calls it on scratch operands with the three entries."""
+        import torch
+
+        if self.facts.total_bytes and "device" in self.options and torch.device(self.options["device"]).type in self.first_use_devices:
+            g = self.model.geometry
+            self._gates().first_use(self.options["device"], sequences * tokens, 2 * g.la_value_heads, g.hidden)
+        super().first_use(sequences, tokens)
+
+    def _logits(self, hidden, p, sequences: int, tokens: int):
+        """The beta / alpha logits of every row of the pass -> ``[rows, 2 V]`` bf16, the beta logits first: ONE call of
+        the bf16 multiply on the normed rows and the stored weight where they stand, whatever precision the reference
+        accumulates in.  The kernel sums in fp32 and rounds once; a checked pass holds its values to the chain's,
+        token by token, in the band ``gate_values_band`` names (``compared``, ``tie_out``: the line ``gate values``)."""
+        self._asked = self._gates().entry
+        return self._gates()(hidden, p.ba_weight)
+
+    def _heads(self, columns, heads: int, dim: int):
+        """Columns of the conv's rows as an operand of the recurrence -> ``[rows, heads, dim]``, a view: the operation
+        reads a column slice of a wider per-token buffer where it stands."""
+        return columns.unflatten(1, (heads, dim))

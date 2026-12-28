@@ -33,7 +33,9 @@ judge in the band of the rows:
   profiler that writes what each call of the graph did: a kernel of the engine and nothing else, for the plan of the
   load and for one resolved behind it;
 * the lines the table renders of the rows for a README (``configs.readme_table``): the graph's from the first row
-  count of each row, and the line of the row in front of it below.
+  count of each row, and the line of the row in front of it below;
+* the bf16 multiply beside the block (``fe_graph.MatmulBf16Graph``), which makes the gate values of a linear-attention
+  layer of a pass: the graph of one operation as it is declared, both operands read where they stand, and every decline.
 
 No GPU, no weights on disk, no profiler."""
 
@@ -102,9 +104,9 @@ def no_graph_is_kept(helper_layer):
     """The graphs of the process are the adapter's own cache: each test starts with none and leaves none behind."""
     from model_samples.providers import fe_graph
 
-    fe_graph._GRAPHS.clear()
+    fe_graph._GRAPHS.clear(), fe_graph._BF16_GRAPHS.clear()
     yield
-    fe_graph._GRAPHS.clear()
+    fe_graph._GRAPHS.clear(), fe_graph._BF16_GRAPHS.clear()
 
 
 # ---------------------------------------------------------------------- the stand-in package
@@ -164,10 +166,13 @@ class _Graph:
             raise self.package.refuse
         named = self.tensors
         activation, weight = pack[named["activation"]], pack[named["weight"]]
-        scales = pack[named["activation_scale"]], pack[named["weight_scale"]]
+        # a graph of the multiply alone declares no scale element: its sums are the output
+        scales = tuple(pack[named[name]] for name in ("activation_scale", "weight_scale") if name in named)
         out = pack[self.nodes[-1][-1]]
         self.package.handed.append((activation, weight, *scales, out, workspace))
-        product = (activation.to(torch.float64) @ weight.to(torch.float64)) * (float(scales[0]) * float(scales[1]))
+        product = activation.to(torch.float64) @ weight.to(torch.float64)
+        if scales:
+            product = product * (float(scales[0]) * float(scales[1]))
         if self.package.spoil is not None:
             product = self.package.spoil(tuple(weight.shape), product)
         out.copy_(product.to(torch.bfloat16))
@@ -1286,3 +1291,120 @@ def test_the_readme_names_the_rows_of_the_graph_as_the_table_renders_them():
     for stack, cc in (("fe-cublas", (10, 0)), ("reference", (10, 0)), ("native", (10, 3)), ("fe-entries", (12, 0))):
         lines = rendered(stack, configs.PASS_ROWS, cc)
         assert all(f"| `{CHAIN_KEY}` | " in lines[block] and lines[block].endswith("fallback: reference chain |") for block in (IN, OUT)), (stack, cc)
+
+
+# ---------------------------------------------------------------------- the bf16 multiply of one part of a block
+BF16_KEY = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+fe.batch_invariant_matmul_bf16"  # the row whose adapter owns it
+BF16_ENTRY = "cudnn.pygraph matmul of bf16 operands, numerical note BATCH_INVARIANT"
+
+
+def _bf16_multiply(package):
+    """``fe_graph.MatmulBf16Graph`` on ``package``, on the CPU, where no device is made the current one.  The adapter that
+    owns it is a stand-in: the key of its row, and what it says of the installation's toolchain."""
+    from model_samples.providers import fe_graph
+
+    class OnAStandIn(fe_graph.MatmulBf16Graph):
+        def _cudnn(self):
+            return package
+
+        def _on(self, device):
+            return contextlib.nullcontext()
+
+    return OnAStandIn(types.SimpleNamespace(row=types.SimpleNamespace(key=BF16_KEY), _unmet=lambda: package.unmet))
+
+
+@pytest.mark.cpu_only_test
+def test_the_bf16_multiply_declares_one_operation_and_reads_both_operands_where_they_stand():
+    """``fe_graph.MatmulBf16Graph``, the multiply the linear-attention layer of a prompt pass makes its gate values with:
+    a graph of ONE operation under the note ``BATCH_INVARIANT`` -- bf16 rows in row order, the stored bf16 weight as
+    its transposed view, a bf16 output, fp32 between them, no scale --, built once per row count and weight shape, its
+    engine read back and held.  A call binds the rows it is handed and the weight's own storage: no copy of either."""
+    from model_samples.providers import fe_graph
+
+    package = _package()
+    multiply = _bf16_multiply(package)
+    assert multiply.entry == BF16_ENTRY and multiply.installed() is None
+    rows, n, k = 6, 4, 16
+    multiply.first_use("cpu", rows, n, k)
+    multiply.first_use("cpu", rows, n, k)  # found, not built again
+    assert len(package.graphs) == 1 and list(fe_graph._BF16_GRAPHS) == [("cpu", rows, n, k)] and not fe_graph._GRAPHS, "one graph, in a cache of its own"
+    graph = package.graphs[0]
+    assert graph.kinds == dict(intermediate_data_type="FLOAT", compute_data_type="FLOAT") and graph.notes == ["BATCH_INVARIANT"] and graph.built
+    activation, weight = graph.tensors["activation"], graph.tensors["weight"]
+    assert (activation.dim, activation.stride, activation.data_type) == ([rows, k], [k, 1], "BFLOAT16")
+    assert (weight.dim, weight.stride, weight.data_type) == ([k, n], [1, k], "BFLOAT16"), "the stored [n, k] rows, transposed in place"
+    assert len(graph.tensors) == 2 and [node[0] for node in graph.nodes] == ["matmul"], "one operation: no scale element, no second multiply"
+    out = graph.nodes[0][-1]
+    assert graph.nodes[0][1:3] == (activation, weight) and out.output and out.data_type == "BFLOAT16"
+    assert fe_graph._BF16_GRAPHS[("cpu", rows, n, k)].engine == ENGINE
+    generator = torch.Generator().manual_seed(4)
+    x = torch.randn((rows, k), generator=generator).to(torch.bfloat16)
+    w = torch.randn((n, k), generator=generator).to(torch.bfloat16)
+    made = multiply(x, w)
+    handed = package.handed[-1]
+    assert handed[0] is x and tuple(handed[1].shape) == (k, n) and handed[1].untyped_storage().data_ptr() == w.untyped_storage().data_ptr(), "no copy"
+    assert made.shape == (rows, n) and made.dtype == torch.bfloat16 and handed[2] is made, "the output is a buffer of the call's own"
+    assert torch.equal(made, (x.double() @ w.double().T).to(torch.bfloat16))
+
+
+@pytest.mark.cpu_only_test
+def test_the_bf16_multiply_declines_by_name_and_never_builds_in_a_call():
+    """What the multiply declines.  A call at a row count no plan built the graph of is a ``ValueError`` that names
+    the count, and builds nothing; an operand that is not bf16, not one contiguous block or not of the weight's width
+    is a ``ValueError`` that names it -- nothing is copied to make it fit, and nothing is executed.  At its first use:
+    a plan on another engine under the note is a SKIP that names both engines; a graph nothing plans is the
+    installation's (a SKIP) where the owning adapter says its toolchain is unmet and a wrong table (an ERROR)
+    otherwise; and a package whose graph takes no such note is a SKIP that names it."""
+    import re
+
+    from model_samples.providers import fe_graph
+
+    package = _package()
+    multiply = _bf16_multiply(package)
+    x, w = torch.zeros((6, 16), dtype=torch.bfloat16), torch.zeros((4, 16), dtype=torch.bfloat16)
+    not_built = r"is one graph per row count, built with the plan of its pass; this call has 6 rows x weight 4 x 16, and no plan has built that graph"
+    with pytest.raises(ValueError, match=not_built):
+        multiply(x, w)
+    assert not package.graphs and not fe_graph._BF16_GRAPHS, "a call never builds"
+    multiply.first_use("cpu", 6, 4, 16)
+    for operand, weight, said in (
+        (x.float(), w, r"an operand \(6, 16\) torch\.float32 and a weight \(4, 16\) torch\.bfloat16$"),
+        (
+            torch.zeros((6, 32), dtype=torch.bfloat16)[:, ::2],
+            w,
+            r"an operand \(6, 16\) torch\.bfloat16, not contiguous and a weight \(4, 16\) torch\.bfloat16$",
+        ),
+        (
+            x,
+            torch.zeros((4, 32), dtype=torch.bfloat16)[:, ::2],
+            r"an operand \(6, 16\) torch\.bfloat16 and a weight \(4, 16\) torch\.bfloat16, not contiguous$",
+        ),
+        (
+            x,
+            torch.zeros((4, 8), dtype=torch.bfloat16),
+            r"bf16 rows of 8 values by a contiguous bf16 weight 4 x 8, .* an operand \(6, 16\) torch\.bfloat16 and a weight \(4, 8\)",
+        ),
+    ):
+        with pytest.raises(ValueError, match=said):
+            multiply(operand, weight)
+    assert not package.handed, "nothing was executed"
+    other = _package(engine="another_engine")
+    said = f"the bf16 graph of 7 rows x weight 4 x 16 is planned on another_engine under the note BATCH_INVARIANT; the row of {BF16_KEY} is held to {ENGINE}"
+    with pytest.raises(fe_graph.OtherEngine, match=re.escape(said)):
+        _bf16_multiply(other).first_use("cpu", 7, 4, 16)
+    assert ("cpu", 7, 4, 16) not in fe_graph._BF16_GRAPHS, "a graph on another engine is not kept"
+    declining = _package()
+    declining.decline = declining.cudnnGraphNotSupportedError("no engine serves this graph")
+    said = (
+        f"the provider table is wrong: the row of {BF16_KEY} names 8 rows x weight 4 x 16 for its bf16 multiply, and no plan under the note "
+        "BATCH_INVARIANT serves that graph: no engine serves this graph"
+    )
+    with pytest.raises(ValueError, match=re.escape(said)):
+        _bf16_multiply(declining).first_use("cpu", 8, 4, 16)
+    declining.unmet = True
+    with pytest.raises(NotImplementedError, match=rf"^{re.escape(BF16_ENTRY)} declines this installation at its first use: no engine serves this graph$"):
+        _bf16_multiply(declining).first_use("cpu", 8, 4, 16)
+    bare = _package()
+    del bare.numerical_note
+    with pytest.raises(NotImplementedError, match="whose graph takes the numerical note BATCH_INVARIANT on bf16 operands; this is a stand-in"):
+        _bf16_multiply(bare).installed()

@@ -234,10 +234,10 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
     # the forward kernels of cuDNN Frontend's causal conv over the tokens of a call (the public operation's route): which of
     # the two a call launches is the operation's choice for the GPU class and the channel count
     ("causal_conv1d", re.compile(r"causal_conv1d_bulk_(?:vec8_)?fwd_kernel")),
-    # the kernels of cuDNN Frontend's batch-invariant multiply on quantised operands with scalar or block scales (the engine
-    # that serves a matmul graph under the numerical note BATCH_INVARIANT).  A name carries the tile of its multiply, never
-    # the rows or the weight of a call: which of them a call launches is the engine's plan for the call's shape
-    ("batch_invariant_gemm", re.compile(r"^cudnn_kernel_cutlass_kernel_cudnngemmbatch_invariant_quantizedkernelScaledBlockGemm_")),
+    # the kernels of cuDNN Frontend's batch-invariant multiply on quantised operands with scalar or block scales and on bf16
+    # operands without one (the engine that serves a matmul graph under the numerical note BATCH_INVARIANT).  A name carries
+    # the tile of its multiply, never the rows or the weight of a call: which of them a call launches is the engine's plan for the call's shape
+    ("batch_invariant_gemm", re.compile(r"^cudnn_kernel_cutlass_kernel_cudnngemmbatch_invariant_quantizedkernel(?:Scaled)?BlockGemm_")),
     ("gate_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_quant_")),
     ("gate_row_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_row_quant_")),
     ("add_norm_quant", re.compile(r"^cudnn_kernel_cutlass_frost_add_rms_norm_quant_")),

@@ -203,6 +203,22 @@ four products in fp32 without a rounding in between, where the chain rounds ever
 normalises in fp32 and rounds once: the adapter names its twin, the chain of a pass that also keeps each part at the
 entry's rounding points and the gate values token by token (``torch_ref.GdnPromptEntries``; band ``gdn_prompt_entries``).
 
+``fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+fe.batch_invariant_matmul_bf16`` is that block with its
+fourth part on the package as well: the beta / alpha projection is ONE call of a bf16 multiply this sample builds with
+the public graph API under the numerical note ``BATCH_INVARIANT`` (``fe_graph.MatmulBf16Graph``,
+``fe_graph.GdnPromptGraphGatesBlock``).  Its adapter differs from the block above in two statements and in nothing
+else.  The gate values are the graph's, on the normed rows and the stored bf16 weight where they stand, whatever
+precision the reference accumulates in -- the kernel sums in fp32 and rounds once, so a checked pass holds them to the
+chain's values in the band of that multiply and no longer byte for byte (``gate_values_band``; ``tie_out``: ``gate
+values``).  And the recurrence is handed the queries, keys and values as the columns of the conv's rows where the conv
+entry wrote them, with no copy: the operation documents that it takes a column slice of a wider per-token buffer whose
+token pitch and column offset are multiples of 16 bytes (``docs/operations/LinearAttention.md``, "Operands may be
+strided views"), and the head counts the row names give that.  Nothing writes the conv's rows behind the conv entry:
+they are a buffer of the call's own, and between that entry and the recurrence stand launches of PyTorch's (the copies
+of the beta and alpha logits, ``cu_seqlens``), which start once every kernel in front of them has ended.  The copy of
+the rows of the pass in front of the conv stays: the conv entry reads contiguous channel-last storage and declines a
+slice of the in-projection's rows.
+
 A provider row says in which form its entry is called (``row.form``: fields of the entry's own form, under the entry's names).
 An adapter passes exactly those to the entry and nothing else that fixes the kernel, so the row is the whole statement;
 ``launch_facts`` hands the kernel check the entry's own answers for a row count -- the symbols of the kernels it compiled, its
@@ -1046,6 +1062,9 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
     conv = None  # of a compared call: the conv's rows ``[rows, channels]`` bf16, as the entry returned them
     normed = None  # of a compared call: the gated norm's rows ``[rows, V * D]`` bf16, as the entry wrote them
     gate_values = None  # of a compared call: the beta / alpha logits ``[rows, 2 V]`` bf16, as the one call of the chain's function made them
+    #: how a checked pass holds those values to the chain's token by token, by the name of a band (``tie_out.BANDS``):
+    #: byte for byte where they are the chain's own function in one call; an adapter whose values a kernel makes names that kernel's band
+    gate_values_band = "bitwise"
     _asked = "cudnn.linear_attention.gated_delta_net"  # the entry the last call reached last: whose answer a decline is
 
     def _declining(self) -> str:
@@ -1146,6 +1165,22 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
             gates.take(gdn_gates(hs[:, t], p, self.acc, rounded=False))
         return gates.rows()  # every value the chain's bf16 value, rounded once a group of tokens
 
+    def _logits(self, hidden, p, sequences: int, tokens: int):
+        """The beta / alpha logits a call feeds its recurrence -> ``[rows, 2 V]`` bf16.  The projection has no entry on
+        this row: the chain's function -- one call for the rows of the pass where the run accumulates in fp64
+        (``_gate_values``), the chain's calls token by token, rounded once a group of tokens, where it accumulates in
+        fp32 (``_gate_values_by_token``)."""
+        import torch
+
+        if self.acc == torch.float64:
+            return self._gate_values(hidden, p)
+        return self._gate_values_by_token(hidden, p, sequences, tokens)
+
+    def _heads(self, columns, heads: int, dim: int):
+        """Columns of the conv's rows as an operand of the recurrence -> ``[rows, heads, dim]``: a contiguous copy of the
+        call's own."""
+        return columns.unflatten(1, (heads, dim)).contiguous()
+
     def compared(self, out):
         """What the block check compares with the twin: the rows the operation returned and the codes of the call, as the
         block above hands them, then the conv's rows and the gated norm's rows -- each as its entry wrote it -- and the
@@ -1170,15 +1205,10 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
         try:
             self._asked = "cudnn.ops.causal_conv1d"
             c = self._conv_rows(x, slot_ids, p, slots, sequences, tokens)
-            # the beta / alpha projection has no entry: the chain's function -- one call for the rows of the pass where the
-            # run accumulates in fp64, the chain's calls token by token, rounded once a group of tokens, where it accumulates in fp32
-            if self.acc == torch.float64:
-                ba = self._gate_values(hidden, p)
-            else:
-                ba = self._gate_values_by_token(hidden, p, sequences, tokens)
-            q = c[:, :K0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
-            k = c[:, K0:V0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
-            v = c[:, V0:].unflatten(1, (p.value_heads, p.head_dim)).contiguous()
+            ba = self._logits(hidden, p, sequences, tokens)  # the beta / alpha logits, as the row makes them
+            q = self._heads(c[:, :K0], p.key_heads, p.head_dim)
+            k = self._heads(c[:, K0:V0], p.key_heads, p.head_dim)
+            v = self._heads(c[:, V0:], p.value_heads, p.head_dim)
             g, beta = ba[:, p.value_heads :].contiguous(), ba[:, : p.value_heads].contiguous()
             cu_seqlens = torch.arange(0, (sequences + 1) * tokens, tokens, dtype=torch.int32, device=x.device)
             self._asked = "cudnn.linear_attention.gated_delta_net"
