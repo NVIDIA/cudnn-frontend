@@ -1018,7 +1018,7 @@ def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
     for key in placement.THD_Q1_BEHIND_FAST_BACKEND_KEYS:
         assert key[0] == placement.THD_Q1_FAST_BACKEND_ROWS[key[1]] and key[4:7] == ("q1", "thd", "none"), key
 
-    unsplit = [dict(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=4096) for d in (64, 128) for h_q, h_kv, b in ((32, 8, 64), (32, 32, 32))]
+    unsplit = [dict(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=1536) for d in (64, 128) for h_q, h_kv, b in ((32, 8, 64), (32, 32, 32))]
     for cell in unsplit:
         f = _facts(**thd, **cell, backend_lead_engine=fast)
         assert not placement_table._sm100_thd_split(_SM100, f), cell
