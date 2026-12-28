@@ -9086,7 +9086,7 @@ def test_the_performance_mode_with_draft_tokens_to_its_last_line(monkeypatch, ca
     ), "the mode's report, not the ordinary one"
     (written,) = list(tmp_path.glob("report-*.json"))
     data = json.loads(written.read_text())
-    assert data["schema"] == "model-sample-performance-draft/1" and data["environment"]["stack"] == "native" and data["checks"]["kernels"] == "PASS"
+    assert data["schema"] == "model-sample-performance-draft/2" and data["environment"]["stack"] == "native" and data["checks"]["kernels"] == "PASS"
     assert data["record"]["class"] == "orientation" and "launched from Python" in data["record"]["reasons"] and not data["record"]["performance_claim_eligible"]
     assert (data["protocol"]["draft_tokens"], data["protocol"]["acceptance"], data["protocol"]["traced_steps"]) == (3, "scheduled", 4)
     assert len(data["model"]["drafter_served_by"]) == 13 and data["model"]["drafter_served_by"]["draft.silu_mul"] == "torch_ref.silu_mul"

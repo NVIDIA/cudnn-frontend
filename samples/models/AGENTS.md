@@ -9,7 +9,9 @@ verbatim: run them after editing it.
 The program is three files by role -- `run.py`, the entry point and the phases of a run; `run_options.py`, its flags, help
 text and refusals between flags; `run_report.py`, what a run prints and writes beside its phases -- and at module level each
 imports the standard library and the modules beside it, never `cudnn`, PyTorch or the helper layer (a host test loads the
-program in a fresh interpreter and holds it).
+program in a fresh interpreter and holds it). Two modules beside it read what a user hands a run as data, each with the
+standard library alone: `serving_options.py`, a request body and its options (rule 18), and `benchmark_card.py`, a
+benchmark card ("What the benchmark card taught").
 
 ## The tripwire
 
@@ -920,7 +922,7 @@ configuration key by key, the comparison with decode steps and the checks of eve
 ## What the performance mode with draft tokens taught
 
 `run.py --perf --draft-tokens N` reports the decode rate of the loop of speculative decoding at one count of draft
-tokens (`model_samples/perf_draft.py`; schema `model-sample-performance-draft/1`). The detectors are host tests of
+tokens (`model_samples/perf_draft.py`; schema `model-sample-performance-draft/2`). The detectors are host tests of
 `test/python/misc/test_model_samples_perf_draft.py` unless another file is named.
 
 - A second mode is a second module with a schema of its own. It reads the plain mode's public helpers
@@ -1259,3 +1261,41 @@ test, by its line).
   with the greedy id of the row the step in front kept. Detector:
   `test_a_run_whose_verify_steps_were_replays_says_what_it_recorded_and_what_it_did_not` (the fourth `recorded step`
   line fails at the step whose window was changed).
+
+## What the benchmark card taught
+
+A benchmark card (`benchmark_card.py`; `--benchmark-card FILE --benchmark-cell ID`; the README's section "The benchmark
+card") is one file that defines a benchmark for this program and for any other reader. Host tests:
+`test/python/misc/test_model_samples_benchmark_card.py` unless another file is named.
+
+- What a cell names has ONE source. The prompts, the count of new tokens, the sampling, the draft tokens and their list
+  are the cell's, and a flag that would name one of them beside the card is a usage error by name, never an override and
+  never a silent tie. A new flag that changes what a request is joins `benchmark_card.OWNED` with its case. Detector:
+  `test_a_flag_whose_value_the_cell_names_is_a_usage_error_beside_the_card`.
+- One resolver for both kinds of run and the performance mode of each: the cell is read where the flags are
+  (`run_options._card_arguments`) and what it names stands where those flags stand, so no run has a second path for a
+  card; the prompts come from one function (`run._requests`). Detector:
+  `test_what_the_cell_names_stands_where_the_flags_that_would_name_it_stand`.
+- Nothing in a card is ignored: a missing field and a field the format does not have are both refused by name, in every
+  object of the file. A reader that skips a field it does not know runs another benchmark under the same digest.
+- Equal digests do not show that two readers derived one benchmark: compare what each DERIVED. The second reader of the
+  host test is written from the README's description and from no name of the module, and the comparison is shown to see
+  a reader that takes the count from elsewhere, another canonical form, another order of the prompts. Detector:
+  `test_two_readers_of_one_card_print_the_same_protocol_for_every_cell`.
+- A result names its benchmark or says it has none: every result file carries `benchmark_card`, `null` for a run of
+  what was typed, and a reader of results labels such a run and refuses results of two cards in one table. A new result
+  file gets the field; a schema that gains it is a schema step, with the file of the version before refused by name.
+- The stop of a request is read from its new ids -- is an end id among them, and where -- never from what the loop
+  meant to do; the ids digest of every prompt is of the ids as run, and a digest the card pins is held before the load.
+- The helper layer never imports the program's modules: the performance mode is handed the other prompts of the cell
+  and a function that makes the section from the span, the steps and the new ids of every timed request, and the
+  section carries its own lines, so the screen is still rendered from the file's data alone (rule 19).
+- Both statistics of a cell are formed from the same spans, each with its definition in the result; a rate is 1000 over
+  a time per token, never a mean of rates. The definitions are text of the format: the README holds them word for word.
+- A keyword of a mode's `run` that carries the name of something the function already holds is that thing from then
+  on: a loop variable named like the dictionary of the text path's seconds replaced it, and the report failed where
+  it was read, behind every timed request. A host run of the mode on a cell of several prompts found it; one prompt
+  never enters the loop. Detector: `test_model_samples_perf.py::test_a_run_of_a_benchmark_card_times_every_prompt_of_the_cell_once_a_round`.
+- What the host cannot show of a card run of the performance mode: prompts behind the first on a stack that replays a
+  recorded step, and the mode with draft tokens through the program (no stand-in serves a drafter's rows). The mode's
+  own functions are held on the host for both; the program's path with draft tokens is a device row.

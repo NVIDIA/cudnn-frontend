@@ -294,7 +294,8 @@ def test_no_profiler_before_the_last_timed_request_and_the_run_says_its_steps_ar
     written = report.read_text()
     data = json.loads(written, parse_constant=lambda name: pytest.fail(f"the file holds {name}"))
     assert data == json.loads(json.dumps(outcome.data)) and perf_draft.screen(data) == screen, "the screen is rendered from the file's data and nothing else"
-    assert data["schema"] == perf_draft.SCHEMA == "model-sample-performance-draft/1" and data["kind"] == "run" and data["report_file"] == "report.json"
+    assert data["schema"] == perf_draft.SCHEMA == "model-sample-performance-draft/2" and data["kind"] == "run" and data["report_file"] == "report.json"
+    assert "benchmark_card" in data and data["benchmark_card"] is None, "a run without a benchmark card says so in its file: a run of what was typed"
     assert str(tmp_path) not in written and os.sep + "home" + os.sep not in written
     assert data["record"] == {"class": "orientation", "reasons": data["record"]["reasons"], "timing_role": "orientation", "performance_claim_eligible": False}
     assert data["record"]["reasons"][:2] == ["reduced model", "fallback rows present"] or data["record"]["reasons"][:2] == [
@@ -324,6 +325,12 @@ def test_no_profiler_before_the_last_timed_request_and_the_run_says_its_steps_ar
         ValueError, match=r"^a report file of schema 'model-sample-performance/5' is not read by this version of the performance mode with draft"
     ):
         perf_draft.screen({"schema": "model-sample-performance/5"})
+    # nor is this mode's own file of the version before, which cannot say whether its run was the cell of a benchmark card
+    before = {key: value for key, value in data.items() if key != "benchmark_card"}
+    with pytest.raises(
+        ValueError, match=r"^a report file of schema 'model-sample-performance-draft/1' is not read by this version .* 'model-sample-performance-draft/2'$"
+    ):
+        perf_draft.screen({**before, "schema": "model-sample-performance-draft/1"})
 
 
 def test_a_model_that_is_not_reduced_prints_its_rate_and_still_calls_itself_orientation(monkeypatch, tmp_path):
@@ -485,6 +492,106 @@ def test_a_timed_request_that_does_not_give_the_checked_requests_tokens_prints_n
     late, said_late, _, late_report = _mode(monkeypatch, tmp_path, reduced=False, accepted=planted(3 + 6 + 6 + 2), name="late.json")
     assert not late.passed and json.loads(late_report.read_text())["checks"]["timed_requests"].startswith("FAIL (traced request, ")
     assert "decode rate           not printed: the traced request did not compute the checked request's tokens" in said_late
+
+
+def test_a_run_of_a_benchmark_card_with_draft_tokens_times_every_prompt_of_the_cell_once_a_round(monkeypatch, tmp_path):
+    """The mode on the cell of a benchmark card with 3 draft tokens, three prompts, two rounds, the drafter's own proposals
+    (as on a checkpoint).  The warm-up and the traced request are the first prompt's; a round is one timed request of
+    every prompt, each behind a zeroing of its own.  The file's ``benchmark_card`` section names the card and the cell by
+    their digests -- the draft tokens and the digest of their list in the protocol -- and holds per prompt the ids
+    digest as run, the stop read from its new ids, and per round the span from the first new token to the last and the
+    steps it took: tokens a step AND ms a step, which the count of new tokens alone does not give.  The cell's statistic
+    is formed from those spans, the rate from it.  A prompt whose rounds kept other counts fails the run's second
+    statement, and the rate with it."""
+    import hashlib
+    import statistics
+
+    import benchmark_card
+    from model_samples import perf, perf_draft, sampling
+
+    first = torch.randint(0, 272, (4,), generator=torch.Generator().manual_seed(1))  # the prompt of this module's session
+    others = [torch.tensor([7, 8, 9]), torch.tensor([200, 100])]
+    listed = json.dumps(list(range(0, 272, 2))).encode()
+    cell = {"prompts": ["p0", "p1", "p2"], "new_tokens": 13, "sampling": "greedy", "draft_tokens": 3, "statistic": "sum_of_spans"}
+    cell["draft_list"] = {"file": "list.json", "sha256": hashlib.sha256(listed).hexdigest()}
+    prompts = {f"p{index}": {"messages": [{"role": "user", "content": f"prompt {index}"}]} for index in range(3)}
+
+    def run(directory, **more):
+        """The mode on the card written into ``directory``, the cell resolved and told its prompts as the program does."""
+        directory.mkdir()
+        (directory / "list.json").write_bytes(listed)
+        (directory / "card.json").write_text(
+            json.dumps({"format": "model-sample-benchmark-card/1", "name": "made-up", "prompts": prompts, "cells": {"drafted": cell}})
+        )
+        resolved = benchmark_card.resolve(str(directory / "card.json"), "drafted")
+        for index, ids in enumerate([first, *others]):
+            resolved.ran(index, ids.tolist(), {})
+        section = lambda rounds, missing: resolved.timed_result(rounds, (271,), missing)
+        return _mode(monkeypatch, directory, reduced=False, scheduled=False, further=others, card=section, **more)
+
+    outcome, said, events, report = run(tmp_path / "card")
+    timed = [("reset", False, False), ("timed", 13)]
+    assert events == [("reset", False, False), ("warm-up", 5)] + timed * 6 + [("reset", False, True), ("traced", 13), ("trace", 4)], "two rounds of three"
+    written = report.read_text()
+    data = json.loads(written, parse_constant=lambda name: pytest.fail(f"the file holds {name}"))
+    assert outcome.passed and data == json.loads(json.dumps(outcome.data)) and str(tmp_path) not in written
+    assert [made["kind"] for made in data["requests"]] == ["warm-up", "timed", "timed", "traced"], "the requests section is the first prompt's"
+    block = data["benchmark_card"]
+    assert (block["file"], block["card"], block["cell"], block["rounds"]) == ("card.json", "made-up", "drafted", 2)
+    assert block["card_sha256"] == hashlib.sha256((tmp_path / "card" / "card.json").read_bytes()).hexdigest() and len(block["cell_sha256"]) == 64
+    assert block["protocol"] == {
+        "new_tokens": 13,
+        "intervals": 12,
+        "sampling": "greedy",
+        "draft_tokens": 3,
+        "draft_list_sha256": cell["draft_list"]["sha256"],
+        "statistic": "sum_of_spans",
+        "concurrency": 1,
+    }
+    assert (block["protocol"]["draft_tokens"], block["protocol"]["new_tokens"]) == (data["protocol"]["draft_tokens"], data["protocol"]["new_tokens"])
+    assert [(prompt["id"], prompt["tokens"]) for prompt in block["prompts"]] == [("p0", 4), ("p1", 3), ("p2", 2)]
+    for prompt, ids in zip(block["prompts"], [first, *others]):
+        assert prompt["ids_sha256"] == hashlib.sha256(b"".join(int(token).to_bytes(4, "little") for token in ids)).hexdigest()
+        assert (prompt["stop"]["new_ids"], prompt["intervals"], prompt["rounds_agree"]) == (13, 12, True) and len(prompt["span_ms"]) == 2
+        steps = prompt["steps"]
+        assert steps[0] == steps[1] and 3 <= steps[0] <= 12, "a step yields one to four tokens"
+        assert prompt["tokens_per_step"] == 12 / steps[0] and prompt["ms_per_token"] == statistics.median(span / 12 for span in prompt["span_ms"])
+        assert prompt["ms_per_step"] == statistics.median(span / steps[0] for span in prompt["span_ms"])
+        assert prompt["ms_per_step"] == pytest.approx(prompt["ms_per_token"] * prompt["tokens_per_step"]), "a step's time is its tokens' time"
+    head = block["prompts"][0]
+    assert head["ids_sha256"] == data["protocol"]["prompt"]["ids_sha256"] and head["stop"]["new_ids_sha256"] == data["checks"]["new_tokens_sha256"]
+    assert head["steps"] == [len(made["kept"]) for made in data["requests"][1:3]]
+    for span, made in zip(head["span_ms"], data["requests"][1:3]):  # the first prompt's spans are those of the run's own timed requests
+        assert span == pytest.approx((made["t_token_s"][-1] - made["t_first_s"]) * 1e3, abs=1e-6)
+    value = sum(statistics.median(prompt["span_ms"]) for prompt in block["prompts"]) / 36
+    assert list(block["statistics"]) == ["sum_of_spans"] and block["time_per_output_token_ms"] == pytest.approx(value)
+    assert block["tokens_per_second"] == pytest.approx(1000 / value) and block["reason"] is None and block["every_request_made_the_cells_new_tokens"]
+    screen = perf_draft.screen(data)
+    at = next(index for index, line in enumerate(screen) if line.startswith("benchmark card  "))
+    lines = " ".join(" ".join(screen[at:-2]).split())
+    assert lines.startswith(f"benchmark card card.json, cell drafted: card sha256 {block['card_sha256'][:12]}, cell sha256 {block['cell_sha256'][:12]} "), lines
+    assert f"3 prompts x 2 rounds of 13 new tokens: sum_of_spans {value:.3f} ms per token ({1000 / value:.1f} tokens/s)" in lines
+    assert all(len(line) <= perf.WIDTH for line in screen) and screen == said[said.index(screen[0]) :][: len(screen)]
+
+    # the first step of the second prompt's second round keeps another count than the comparison gave: its rounds are not one request
+    warm, own, second, third = len(data["requests"][0]["kept"]), head["steps"][0], block["prompts"][1]["steps"][0], block["prompts"][2]["steps"][0]
+    calls = []
+
+    def planted(window, greedy):
+        calls.append(1)
+        kept = sampling.accepted(window, greedy)
+        return (kept + 1) % 4 if len(calls) == warm + (own + second + third) + own + 1 else kept
+
+    failed, said_failed, _, failed_report = run(tmp_path / "differs", accepted=planted)
+    checks = json.loads(failed_report.read_text())
+    assert not failed.passed and checks["checks"]["timed_requests"] == "FAIL (prompt 2 of the cell, its rounds)"
+    reason = "not printed: the timed requests of one prompt did not compute one list of tokens"
+    assert checks["statistics"]["decode_rate"]["reason"] == reason and f"decode rate           {reason}" in said_failed
+    section = checks["benchmark_card"]
+    assert (section["tokens_per_second"], section["reason"]) == (None, reason) and not any("tokens/s" in line for line in said_failed)
+    one, two, three = section["prompts"]
+    assert not two["rounds_agree"] or two["steps"][0] != two["steps"][1], "other tokens, or the same tokens in other steps"
+    assert one["rounds_agree"] and three["rounds_agree"] and one["steps"] == [own, own] and three["steps"] == [third, third]
 
 
 def _sample_script(monkeypatch):

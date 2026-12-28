@@ -19,6 +19,7 @@ last line, on a checkpoint directory generated here, with a request body from a 
 The tests that need ``jinja2``, ``tokenizers`` or ``safetensors`` skip visibly where a package is missing."""
 
 import errno
+import hashlib
 import importlib.util
 import io
 import json
@@ -126,11 +127,12 @@ WEATHER = {"type": "function", "function": {"name": "weather", "description": "W
 @pytest.fixture(scope="module", autouse=True)
 def helper_layer():
     """``samples/models`` on ``sys.path`` for this module only: the path, every ``model_samples`` module, ``serving_options``
-    and the program's two modules beside it (``run_options``, ``run_report``) leave with it."""
+    and the program's modules beside it (``run_options``, ``run_report``, ``benchmark_card``) leave with it."""
     sys.path.insert(0, str(MODELS))
     yield
     sys.path.remove(str(MODELS))
-    for name in [n for n in sys.modules if n in ("model_samples", "serving_options", "run_options", "run_report") or n.startswith("model_samples.")]:
+    program = ("model_samples", "serving_options", "run_options", "run_report", "benchmark_card")
+    for name in [n for n in sys.modules if n in program or n.startswith("model_samples.")]:
         del sys.modules[name]
 
 
@@ -1859,6 +1861,210 @@ def test_both_kinds_of_run_hand_the_context_length_to_every_session_they_build(m
                 assert {session.max_model_len for session in built[-2:]} == {fits} and "ERROR" not in capsys.readouterr().err
 
 
+# ----------------------------------------------------------------------------------- a run of a benchmark card, on the CPU
+def _card_file(directory: Path, prompts: dict, cells: dict, name: str = "card.json") -> Path:
+    """A benchmark card of the format ``model-sample-benchmark-card/1`` written into ``directory``."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / name).write_text(json.dumps({"format": "model-sample-benchmark-card/1", "name": "made-up", "prompts": prompts, "cells": cells}))
+    return directory / name
+
+
+def _ids_digest(ids) -> str:
+    """The digest of token ids as the card's format describes it: SHA-256 over four bytes per id, little-endian."""
+    return hashlib.sha256(b"".join(int(token).to_bytes(4, "little") for token in ids)).hexdigest()
+
+
+def _stop_read(new: list) -> dict:
+    """The stop of a request as a result of a card run states it, read here from the new ids the run dumped."""
+    end = new.index(WORDS) + 1 if WORDS in new else None
+    return {"new_ids": len(new), "new_ids_sha256": _ids_digest(new), "end_id_among_new_ids": end is not None, "first_end_id_position": end}
+
+
+CARD_PROMPTS = {
+    "pi": {"messages": [{"role": "user", "content": "w3 w1 w4 w1 w5"}]},
+    "nines": {"messages": [{"role": "system", "content": "w7"}, {"role": "user", "content": "w9 w9"}], "chat_template_kwargs": {"enable_thinking": False}},
+}
+
+
+def test_a_run_of_a_benchmark_card_takes_its_prompts_and_its_count_from_the_cell_and_names_the_cell_in_what_it_writes(tmp_path, monkeypatch, capsys):
+    """``main()`` with ``--benchmark-card FILE --benchmark-cell ID`` on the CPU, on a checkpoint directory generated here,
+    on the reference stack, to its last line.  The requests are the cell's prompts in the cell's order, each with its
+    template options, and every one makes the cell's count of new tokens; the run names its benchmark before the load,
+    and the file of ``--dump-tokens`` holds a ``benchmark_card`` field: the digest of the card's bytes and of the cell's
+    canonical definition (both formed here), every prompt with the digest of the ids it became and the template options
+    as run, and the stop read from its new ids.  A card that pins the ids digests of this checkpoint runs the same; a
+    pin that is not the prompt's is one ERROR line before the load.  A run without the two flags writes ``null``."""
+    directory = _checkpoint_directory(tmp_path / "tiny-checkpoint")
+    sample = _sample_on_the_cpu(monkeypatch)
+    cell = {"prompts": ["nines", "pi"], "new_tokens": 6, "sampling": "greedy", "draft_tokens": 0, "draft_list": None, "statistic": "sum_of_spans"}
+    card = _card_file(tmp_path / "cards", CARD_PROMPTS, {"c": cell, "another": {**cell, "new_tokens": 4}})
+    arguments = ["--model", str(directory), "--stack", "reference", "--dump-tokens", str(tmp_path / "ids.json")]
+    capsys.readouterr()
+    code = sample.main([*arguments, "--benchmark-card", str(card), "--benchmark-cell", "c"])
+    out, err = capsys.readouterr()
+    lines = err.splitlines()
+    assert code == 0 and lines[-1] == "[00] RAN reference stack (no provider checked)", err[-3000:]
+    assert str(tmp_path) not in out + err, "the card is named by its file's own name"
+    dumped = json.loads((tmp_path / "ids.json").read_text())
+    runs, block = dumped["runs"], dumped["benchmark_card"]
+    assert [run["prompt_ids"] for run in runs] == [[[7, 9, 9]], [[3, 1, 4, 1, 5]]], "the cell's prompts, in the cell's order"
+    assert [len(run["ids"][0]) for run in runs] == [6, 6] and out.count("\n") == 2, "the cell's count of new tokens, for every prompt"
+    # the identity, formed here: the bytes of the file, the canonical definition of the cell
+    digest = hashlib.sha256(card.read_bytes()).hexdigest()
+    named = [{"id": "nines", **CARD_PROMPTS["nines"], "ids_sha256": None}, {"id": "pi", **CARD_PROMPTS["pi"], "chat_template_kwargs": {}, "ids_sha256": None}]
+    protocol = {"new_tokens": 6, "sampling": "greedy", "draft_tokens": 0, "draft_list_sha256": None, "statistic": "sum_of_spans"}
+    definition = {"format": "model-sample-benchmark-card/1", "prompts": named, **protocol}
+    of_cell = hashlib.sha256(json.dumps(definition, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    assert {key: block[key] for key in ("format", "file", "card", "card_sha256", "cell", "cell_sha256")} == {
+        "format": "model-sample-benchmark-card/1",
+        "file": "card.json",
+        "card": "made-up",
+        "card_sha256": digest,
+        "cell": "c",
+        "cell_sha256": of_cell,
+    }
+    assert block["protocol"] == {**protocol, "intervals": 5, "concurrency": 1}
+    # every prompt as run: the ids it became, the template options, and the stop read from its new ids
+    assert block["prompts"] == [
+        {
+            "id": "nines",
+            "tokens": 3,
+            "ids_sha256": _ids_digest([7, 9, 9]),
+            "chat_template_kwargs": {"enable_thinking": False},
+            "stop": _stop_read(runs[0]["ids"][0]),
+        },
+        {"id": "pi", "tokens": 5, "ids_sha256": _ids_digest([3, 1, 4, 1, 5]), "chat_template_kwargs": {}, "stop": _stop_read(runs[1]["ids"][0])},
+    ]
+    # the lines: the benchmark before the load, the result behind the runs
+    before = "[00] benchmark card card.json, cell c: 2 prompts, 6 new tokens each (forced), greedy, plain decode, statistic sum_of_spans; "
+    before += f"card sha256 {digest[:12]}, cell sha256 {of_cell[:12]}"
+    table = next(index for index, line in enumerate(lines) if line.startswith("served by (decided before the load"))
+    assert lines.index(before) < table and "the default prompt" not in err
+    behind = [line[len("[00] benchmark card: ") :] for line in lines if line.startswith("[00] benchmark card: ")]
+    assert behind == block["lines"] and behind[0] == f"card.json, cell c: card sha256 {digest[:12]}, cell sha256 {of_cell[:12]}"
+    assert behind[1].startswith("an end id among the new ids: ") and len(behind) == 2
+
+    # the other cell of the same card: the same card digest, another cell digest, its own count
+    code = sample.main([*arguments, "--benchmark-card", str(card), "--benchmark-cell", "another"])
+    capsys.readouterr()
+    other = json.loads((tmp_path / "ids.json").read_text())
+    assert code == 0 and [len(run["ids"][0]) for run in other["runs"]] == [4, 4]
+    assert other["benchmark_card"]["card_sha256"] == digest and other["benchmark_card"]["cell_sha256"] != of_cell
+    assert [run["ids"][0] for run in other["runs"]] == [run["ids"][0][:4] for run in runs], "the same prompts: the same tokens, as far as they go"
+
+    assert block["sequences"] == [1] and other["benchmark_card"]["sequences"] == [1]
+    # two sequences: a fixed batch of every prompt -- the same benchmark by its digests, and the result and the run's lines say it
+    code = sample.main([*arguments, "--benchmark-card", str(card), "--benchmark-cell", "c", "--sequences", "2"])
+    batch_err = capsys.readouterr().err.splitlines()
+    batch = json.loads((tmp_path / "ids.json").read_text())
+    assert code == 0 and [len(run["ids"]) for run in batch["runs"]] == [2, 2] and batch["benchmark_card"]["sequences"] == [2]
+    assert (batch["benchmark_card"]["cell_sha256"], batch["benchmark_card"]["protocol"]) == (of_cell, block["protocol"])
+    said = "[00] benchmark card: a fixed batch of 2 sequences of every prompt, started together: the cell is one request at a time, "
+    assert said + "and a figure of this run is per sequence of a batch" in batch_err
+
+    # a card that pins the ids digests of this checkpoint: the same run, under the digest of a cell that holds the pins
+    pins = {"pi": _ids_digest([3, 1, 4, 1, 5]), "nines": _ids_digest([7, 9, 9])}
+    pinned = _card_file(tmp_path / "cards", {name: {**prompt, "ids_sha256": pins[name]} for name, prompt in CARD_PROMPTS.items()}, {"c": cell}, "pinned.json")
+    code = sample.main([*arguments, "--benchmark-card", str(pinned), "--benchmark-cell", "c"])
+    capsys.readouterr()
+    held = json.loads((tmp_path / "ids.json").read_text())
+    assert code == 0 and held["runs"] == runs and [prompt["ids_sha256"] for prompt in held["benchmark_card"]["prompts"]] == [pins["nines"], pins["pi"]]
+    assert held["benchmark_card"]["cell_sha256"] != of_cell, "a pin is part of the cell's definition"
+    # a pin that is not the digest of what the prompt becomes here: the run's prompt is not the card's, said before the load
+    wrong = {"pi": {**CARD_PROMPTS["pi"], "ids_sha256": _ids_digest([3, 1, 4, 1, 6])}, "nines": CARD_PROMPTS["nines"]}
+    (tmp_path / "ids.json").rename(tmp_path / "ids_of_the_pinned_run.json")
+    code = sample.main([*arguments, "--benchmark-card", str(_card_file(tmp_path / "cards", wrong, {"c": cell}, "wrong.json")), "--benchmark-cell", "c"])
+    refused = capsys.readouterr().err.splitlines()
+    sentence = f"[00] ERROR --benchmark-cell c, prompt pi: the card pins ids_sha256 {_ids_digest([3, 1, 4, 1, 6])} and this checkpoint's chat template and "
+    sentence += f"tokenizer make 5 ids of sha256 {pins['pi']}: not the prompt of the card"
+    assert code == 1 and refused[-1] == sentence, refused[-3:]
+    assert not any(line.startswith(("served by (decided before the load", "[00] stage ")) for line in refused) and not (tmp_path / "ids.json").exists()
+
+    # a run without the two flags is a run of what was typed, and its file says so
+    code = sample.main([*arguments, "--prompt", "w3 w1 w4 w1 w5", "--force-tokens", "6"])
+    typed = capsys.readouterr().err
+    plain = json.loads((tmp_path / "ids.json").read_text())
+    assert code == 0 and "benchmark_card" in plain and plain["benchmark_card"] is None and "benchmark card" not in typed
+    assert plain["runs"][0]["ids"] == runs[1]["ids"], "the same prompt and count typed by hand: the same tokens, and nothing that says which benchmark"
+    # the flags a cell stands for are refused beside it by the program's own usage error
+    typed_beside = ["--model", str(directory), "--benchmark-card", str(card), "--benchmark-cell", "c", "--prompt", "w3"]
+    sentence = "--prompt does not apply beside --benchmark-card: the card's cell names the prompts of the run, and nothing else does"
+    _is_the_usage_error(sample, monkeypatch, capsys, typed_beside, sentence)
+
+
+def test_a_run_of_a_benchmark_card_with_draft_tokens_takes_the_count_and_the_list_from_the_cell(tmp_path, monkeypatch, capsys):
+    """``main()`` on the cell of a card that names draft tokens, on the CPU, on a checkpoint directory with a drafter, on
+    the reference stack: the run is the run with draft tokens -- the cell's count a step, proposed from the list the
+    card names beside itself and whose bytes it states -- on every prompt of the cell, each making the cell's count of
+    new tokens.  The file of ``--dump-tokens`` names the card and the cell, the draft tokens and the digest of their
+    list.  More than one sequence stays refused, in the session's own sentence."""
+    from model_samples import loop, sampling
+
+    directory = _checkpoint_directory(tmp_path / "tiny-checkpoint", drafter=True)
+    listed = json.dumps(list(range(0, WORDS + 1, 2))).encode()
+    cell = {"prompts": ["pi", "nines"], "new_tokens": 9, "sampling": "greedy", "draft_tokens": 3, "statistic": "median_of_medians"}
+    cell["draft_list"] = {"file": "draft_vocab.json", "sha256": hashlib.sha256(listed).hexdigest()}
+    card = _card_file(tmp_path / "cards", CARD_PROMPTS, {"drafted": cell})
+    (tmp_path / "cards" / "draft_vocab.json").write_bytes(listed)
+    sample = _sample_on_the_cpu(monkeypatch)
+    arguments = ["--model", str(directory), "--stack", "reference", "--benchmark-card", str(card), "--benchmark-cell", "drafted"]
+    windows, compared = [], sampling.accepted
+    monkeypatch.setattr(sampling, "accepted", lambda window, greedy: compared(window, greedy) if windows.append(list(window)) is None else None)
+    capsys.readouterr()
+    code = sample.main([*arguments, "--dump-tokens", str(tmp_path / "ids.json")])
+    out, err = capsys.readouterr()
+    lines = err.splitlines()
+    assert code == 0 and lines[-1] == "[02] RAN reference stack (no provider checked)", err[-3000:]
+    assert str(tmp_path) not in out + err
+    drafts = [token for window in windows for token in window[1:]]
+    assert len(drafts) == 3 * len(windows) > 0 and all(token % 2 == 0 for token in drafts), "3 draft tokens a step, proposed from the card's list"
+    dumped = json.loads((tmp_path / "ids.json").read_text())
+    runs, block = dumped["runs"], dumped["benchmark_card"]
+    assert (dumped["sample"], dumped["draft_tokens"]) == ("qwen_dense/02_speculative_decode", 3)
+    assert [run["prompt_ids"] for run in runs] == [[[3, 1, 4, 1, 5]], [[7, 9, 9]]] and [len(run["ids"][0]) for run in runs] == [9, 9]
+    digest = hashlib.sha256(card.read_bytes()).hexdigest()
+    assert (block["file"], block["card_sha256"], block["cell"]) == ("card.json", digest, "drafted")
+    assert block["protocol"] == {
+        "new_tokens": 9,
+        "intervals": 8,
+        "sampling": "greedy",
+        "draft_tokens": 3,
+        "draft_list_sha256": cell["draft_list"]["sha256"],
+        "statistic": "median_of_medians",
+        "concurrency": 1,
+    }
+    assert block["prompts"] == [
+        {"id": "pi", "tokens": 5, "ids_sha256": _ids_digest([3, 1, 4, 1, 5]), "chat_template_kwargs": {}, "stop": _stop_read(runs[0]["ids"][0])},
+        {
+            "id": "nines",
+            "tokens": 3,
+            "ids_sha256": _ids_digest([7, 9, 9]),
+            "chat_template_kwargs": {"enable_thinking": False},
+            "stop": _stop_read(runs[1]["ids"][0]),
+        },
+    ]
+    before = "[02] benchmark card card.json, cell drafted: 2 prompts, 9 new tokens each (forced), greedy, 3 draft tokens a step, statistic median_of_medians; "
+    before += f"card sha256 {digest[:12]}, cell sha256 {block['cell_sha256'][:12]}"
+    listing = "[02] draft vocabulary draft_vocab.json: 136 ids of the model's 272, in ascending order (136 entries listed, none dropped)"
+    table = next(index for index, line in enumerate(lines) if line.startswith("served by (decided before the load"))
+    assert lines.index(before) < table and lines.index(listing) < table and "1 sequence, 3 drafted tokens a step | stack reference" in lines[1]
+    assert [line[len("[02] benchmark card: ") :] for line in lines if line.startswith("[02] benchmark card: ")] == block["lines"]
+    # concurrency stays 1: a cell with draft tokens and more than one sequence is the session's refusal, as without a card
+    code = sample.main([*arguments, "--sequences=2"])
+    out, err = capsys.readouterr()
+    assert (code, out, err.splitlines()[-1]) == (1, "", f"[02] ERROR --sequences 2: {loop.ONE_SEQUENCE}")
+    # a list that is not the bytes the card states is not the card's list: a usage error, before anything is read of the checkpoint
+    (tmp_path / "cards" / "draft_vocab.json").write_bytes(listed + b"\n")
+    with pytest.raises(SystemExit) as stop:
+        sample.main(arguments)
+    said = capsys.readouterr().err.splitlines()[-1]
+    assert (
+        stop.value.code == 2
+        and ' error: --benchmark-card card.json: cell drafted: "draft_list": draft_vocab.json has sha256 ' in said
+        and said.endswith(": not the list of this card")
+    )
+
+
 def _sample_and_the_sessions_of_its_runs(monkeypatch):
     """The sample's program on the CPU, where a load is an ``AssertionError``, and the list that every session a
     call of its ``main()`` builds is added to."""
@@ -2700,7 +2906,7 @@ def test_the_lines_behind_the_load_and_of_the_first_launches_are_those_of_the_ki
 def test_the_program_and_its_flags_import_neither_cudnn_nor_pytorch_and_a_run_imports_cudnn_first():
     """The import contract of the program, in a fresh interpreter.  Loading it, reading the flags of a plain run and of a
     run with draft tokens, and printing the help import the standard library, the program's own ``run_options`` and
-    ``run_report``, and ``serving_options``, and nothing else:
+    ``run_report``, ``serving_options`` and ``benchmark_card``, and nothing else:
     not PyTorch, not ``cudnn``, no module of the helper layer.  A run then asks for ``cudnn`` before anything else of
     the three, in both kinds: with a finder that records what is asked for and has no ``cudnn`` to give, each run is
     its one ``SKIP`` line, exit code 0, and PyTorch and the helper layer were never asked for."""
@@ -2738,7 +2944,7 @@ for flags in ([], ["--draft-tokens", "5"]):
     print(program.main(flags), asked)
 """
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
-    loaded = "['run_options', 'run_report', 'serving_options']"  # beyond the standard library: the program's own modules and no other
+    loaded = "['benchmark_card', 'run_options', 'run_report', 'serving_options']"  # beyond the standard library: the program's own modules and no other
     assert (done.returncode, done.stdout) == (0, f"[False, True, True] 0 True [] {loaded}\n0 ['cudnn']\n0 ['cudnn']\n"), done.stderr[-2000:]
     skip = " SKIP needs nvidia-cudnn-frontend and PyTorch (No module named 'cudnn'): see samples/models/README.md"
     assert done.stderr.splitlines() == ["[00]" + skip, "[02]" + skip]

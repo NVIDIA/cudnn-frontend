@@ -195,7 +195,10 @@ stack and no plan on stated device facts imports it.
 
 The request body of a chat client, and the option names the program takes for one, are not read in the helper layer.
 They are parsed beside the program (`serving_options.py`), which hands
-the helper layer messages, tool schemas and template options.
+the helper layer messages, tool schemas and template options. A benchmark card is read beside the program as well
+(`benchmark_card.py`, the standard library alone; "The benchmark card" below): the helper layer is handed prompts
+and, in the performance mode, a function that makes the `benchmark_card` section of the report file from the spans
+of the timed requests, and imports nothing of it.
 
 A session can feed its prompt in prompt passes instead of one decode step per token (`Session(prefill="prompt-pass")`,
 where the family has a prompt pass): a chunk of every sequence at once, with a plan and a printed table of its own, held
@@ -413,8 +416,9 @@ positions; GPU busy, idle time, kernels and copies of every traced step; the res
 stamps as found), `per_kernel` (every row of the table: its blocks, its launches against the planned ones, the added
 and the recorded time of a launch, its time per step as median and as mean, its share, the launch shapes of an exact
 row and of a library's row, there with the name of the kernel the library launched), `memory`, `startup` (the seconds
-of every stage) and `text_path`. The file's first field names its schema,
-`model-sample-performance/7`. The screen is rendered from the data of a file of this schema (`screen` in
+of every stage) and `text_path`; and `benchmark_card`, behind `protocol`: `null` for a run of what was typed, the
+cell of a benchmark card where the run is one ("The benchmark card" below). The file's first field names its schema,
+`model-sample-performance/8`. The screen is rendered from the data of a file of this schema (`screen` in
 `model_samples/perf.py`); handed a file of another schema, written by another version of the mode, it renders nothing
 and says so in one sentence that names both schemas.
 
@@ -616,14 +620,136 @@ verify step and the decode step may launch other kernels for a block, so on a ch
 and a plain run can choose another token at a near tie and part from there; the rate is the rate of this run's
 tokens. On the seeded model the ids of a run with draft tokens are held to the plain run's of the same process.
 
-The file has a schema of its own, `model-sample-performance-draft/1`: the record class and its reasons, the model
+The file has a schema of its own, `model-sample-performance-draft/2`: the record class and its reasons, the model
 and which row served each block of the drafter, the environment, the protocol, the three statements of the checks,
 every statistic with its definition and unit, the observation of the GPU, and per request its stamps relative to its
-start, the count every step kept and a hash of its ids. Without `--model` the run is the seeded one: its acceptance
+start, the count every step kept and a hash of its ids; and `benchmark_card`, `null` for a run of what was typed and
+the cell of a benchmark card where the run is one ("The benchmark card" below). Without `--model` the run is the seeded one: its acceptance
 is scheduled, not measured, so it prints no rate, and every time carries `reduced model:`. Every step of it copies
 the scheduled tokens into the window, a launch from Python between the two replays that no recorded sequence holds:
 its `launch path` line ends `..., and the copy of the scheduled tokens into the window, launched from Python between
 the two replays`.
+
+## The benchmark card
+
+A run that is typed by hand is a benchmark of whatever was typed, and nothing in its result says what that was. A
+**benchmark card** states a benchmark once: one JSON file of named prompts and named **cells**, read by the program
+(`--benchmark-card FILE --benchmark-cell ID`) and readable by any other program. A cell is one benchmark -- its prompts
+in order, the count of new tokens of a request, the sampling, the draft tokens of a step with the list they are
+proposed from, and the statistic its figure is formed by -- and every result a run of it writes names the card and
+the cell by a digest, so two results can be shown to be one benchmark before their figures are read.
+
+```bash
+# a cell as an ordinary run: every prompt of the cell, each to the cell's count of new tokens
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --dump-tokens ids.json \
+    --benchmark-card samples/models/benchmark_card_example.json --benchmark-cell plain
+# the same cell in the performance mode: every prompt is a timed request once a round, --perf-requests rounds
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --perf \
+    --benchmark-card samples/models/benchmark_card_example.json --benchmark-cell plain
+```
+
+With the two flags the prompts, the count of new tokens, the sampling, the draft tokens and their list are read from
+the cell and from nowhere else. A flag that would name one of them -- `--prompt`, `--messages`, `--max-tokens`
+(`--max-new-tokens`), `--force-tokens`, `--perf-steps`, `--temperature`, `--draft-tokens`, `--speculative-config`,
+`--draft-vocab` -- is a usage error beside `--benchmark-card`, in a sentence that names the flag and says that the
+card's cell names the value. The two flags go together and need `--model`: the prompts of a card are language. One
+resolver serves both kinds of run and the performance mode of each: the cell is read while the flags are, and what it
+names stands where those flags stand, so a run of a cell is the run of the flags the cell stands for. What a cell
+does not name stays a flag of the run and is in the run's own lines and files: the stack, the context length
+(`--max-model-len`), the prompt route, the sequences of a plain run, and in the performance mode the warm-up and the
+count of rounds (`--perf-warmup`, `--perf-requests`). A cell's requests are one at a time. A plain run of more
+sequences is a fixed batch of every prompt, not a request more, and its result says so (`sequences`); a cell with
+draft tokens runs one sequence, as every run with draft tokens does: more than one is refused in that run's own
+sentence.
+
+**The file** (format `model-sample-benchmark-card/1`). Every field is required unless it says optional; a field that
+is missing and a field the format does not have are both errors that name it -- nothing in a card is ignored, because
+a field one reader skipped is a benchmark two readers do not share.
+
+```
+{"format": "model-sample-benchmark-card/1",
+ "name": "<a word for the card>",
+ "prompts": {"<prompt id>": {"messages": [{"role": "user", "content": "..."}],
+                             "chat_template_kwargs": {},        optional: the options of the chat template
+                             "ids_sha256": "<64 hex digits>"}}, optional: the digest of the prompt's token ids
+ "cells": {"<cell id>": {"prompts": ["<prompt id>", ...],       in the order they run
+                         "new_tokens": 257,                     new tokens of every request, forced; at least 2
+                         "sampling": "greedy",                  the one value of this format
+                         "draft_tokens": 0,                     0: plain decode; N: N draft tokens a step
+                         "draft_list": null,                    with draft tokens: {"file": "...", "sha256": "..."}
+                         "statistic": "sum_of_spans"}}}         or "median_of_medians"
+```
+
+An id is 1 to 60 of the characters `A-Z a-z 0-9 _ . -`. `messages` is what a chat template is given and
+`chat_template_kwargs` its options: a reader hands both to its own chat template unchanged, with the generation
+prompt added, and the program reads them as the request body they are ("A request body and its options" in the
+family README), so a result records the template options as run. `draft_list` names a JSON list of token ids, in a
+file beside the card under a plain file name, with the SHA-256 of that file's bytes; a file of other bytes is not the
+card's list and is refused before anything is read of the checkpoint. A cell names a prompt once.
+
+**The digests** are lower-case hex SHA-256.
+
+| digest | formed over |
+|---|---|
+| card | the bytes of the file |
+| cell | the canonical JSON of the cell's definition: `{"format", "prompts", "new_tokens", "sampling", "draft_tokens", "draft_list_sha256", "statistic"}`, where `prompts` is the list of the cell's prompts written out in order, each `{"id", "messages", "chat_template_kwargs", "ids_sha256"}` (`{}` and `null` where the card leaves the optional fields out) and `draft_list_sha256` is the list's digest or `null`. Canonical: keys sorted, no white space (separators `,` and `:`), text as UTF-8 and not escaped |
+| ids of a prompt | its token ids, four bytes each, little-endian, in order |
+
+So a change of one field of a cell, or of a prompt it names, moves that cell's digest and no other cell's; white space
+and the order of keys in the file move the card digest and no cell digest. The ids digest belongs to the tokenizer and
+the chat template of one checkpoint: a card pins it (`ids_sha256`) only for the checkpoint it was written for, and a
+run whose prompt becomes other ids is then one `ERROR` line before the load -- the run's prompt is not the card's.
+Every result states the ids digest of every prompt as run, pinned or not.
+
+**The statistics.** The *span* of a request is the time from its first new token to its last; it has one interval
+fewer than new tokens. A *round* is every prompt of the cell once. Both statistics are formed from the same spans,
+each is a time per new token, and a rate is 1000 over it -- never a mean of rates:
+
+- `sum_of_spans`: The span of a request is the time from the ids of its first new token on the host to the ids of
+  its last. Per prompt: the median of its span over the rounds. Of the cell: the sum of those over the prompts / the
+  sum of the prompts' intervals (new tokens - 1 each). Never a mean of rates.
+- `median_of_medians`: Per request: its span / (new tokens - 1). Per round (every prompt of the cell once): the
+  median over its requests. Of the cell: the median over the rounds.
+
+A cell names one of them, and its result states the figure under that name. A result of a cell that names
+`median_of_medians` holds `sum_of_spans` as well, from the same spans; the two are other numbers of one run.
+
+**What a run writes.** Every result file of a run has a `benchmark_card` field: the file of `--dump-tokens` and the
+report file of the performance mode, in both of its schemas. A run without the two flags writes `null` there: a run
+of what was typed. Otherwise the field holds
+
+| field | what |
+|---|---|
+| `format`, `file`, `card`, `card_sha256`, `cell`, `cell_sha256` | the card by its file's own name, its name and its digest; the cell by its id and its digest |
+| `protocol` | what the reader derived from the cell: `new_tokens`, `intervals`, `sampling`, `draft_tokens`, `draft_list_sha256`, `statistic`, `concurrency` (1) |
+| `sequences` | the sequence counts of the run, as run. A cell is one request at a time, `[1]`; a plain run of more sequences (`--sequences N`) is a fixed batch of every prompt, started together, and its lines say so: the same cell by its digest, another run |
+| `prompts` | per prompt of the cell, in order: `id`, `tokens` and `ids_sha256` of the ids it became, `chat_template_kwargs` as run, and `stop` -- the stop read from its new ids and from nothing else: `new_ids`, `new_ids_sha256`, `end_id_among_new_ids`, and `first_end_id_position` counted from 1 (`null` where no end id is among them) |
+| in the performance mode, per prompt | `span_ms` and `steps` of every round, `intervals`, `rounds_agree` (its rounds made one list of ids), and the medians over its rounds of `tokens_per_step`, `ms_per_step` and `ms_per_token` -- with draft tokens a step yields several tokens, so the last two differ |
+| in the performance mode, of the cell | `rounds`; `statistics`: per statistic its `definition`, `unit`, `time_per_output_token_ms` and the per-prompt medians or per-round medians it was formed from; `statistic`, `time_per_output_token_ms` and `tokens_per_second` of the one the cell names (`null` with a `reason` where the run states no rate); `every_request_made_the_cells_new_tokens` |
+| `lines` | what the run printed of its benchmark |
+
+**In the performance mode** a cell of several prompts is timed in rounds: every prompt of the cell is one timed
+request a round, in the cell's order, each from the state zeroed in place, and `--perf-requests` is the count of
+rounds. The checked request, the warm-up request and the traced request are the cell's first prompt, and so is every
+line and every section a run without a card has -- the reference checks, the kernel check, the time to first token,
+the per-kernel table; the checks also hold that the rounds of every other prompt made one list of tokens, and a run
+in which they did not prints no rate. The report says the cell's figure under `benchmark card`, the statistic the
+cell names first. A run says before the load which benchmark it is, in one line with both digests.
+
+**Two readers.** A second reader of a card -- a client written for another program -- derives from the same file
+the same benchmark. `benchmark_card.protocol_lines(card, cell)` is the print of what the program's reader derived:
+both digests, every prompt with its digest, its template options and its pinned ids digest, the counts, the sampling,
+the draft tokens, and the statistics by name with their definitions. A second reader prints the same lines from the
+same file, and the two prints are compared before two results are; equal digests alone would not show that both
+derived the same counts. `benchmark_card.table(files)` reads results back: a result whose `benchmark_card` is `null`
+is labelled `DIAGNOSTIC`, results of one card are rows of one table, and results of two cards in one table are refused.
+
+**The example card**, `benchmark_card_example.json`, shows the format on two prompts the family README already
+uses -- the program's default prompt and the request of its `--messages` example, template option included -- in
+two cells: `plain` (257 new tokens, `sum_of_spans`) and `plain-rounds` (256 new tokens, `median_of_medians`, which a
+result states with `sum_of_spans` beside it). It pins no ids digest and names no draft
+tokens: a draft list belongs to one checkpoint ("The checkpoint's drafter" in the family README has the recipe), and
+a card for one is written beside that list.
 
 ## What is verified where
 

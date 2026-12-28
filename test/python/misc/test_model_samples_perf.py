@@ -35,6 +35,7 @@ No GPU, no weights on disk, no profiler."""
 
 import ast
 import contextlib
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -54,6 +55,10 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("cudnn")
 
 pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
+
+# of the module beside this one (the directory of a test module is on ``sys.path`` while it is collected): a checkpoint directory
+# generated in the test, and a benchmark card of two prompts in that checkpoint's words
+from test_model_samples_text import CARD_PROMPTS, _card_file, _checkpoint_directory, _ids_digest  # noqa: E402
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 SCRIPT = MODELS / "run.py"  # the sample's program
@@ -327,7 +332,7 @@ def test_the_report_of_a_run_whose_steps_are_replays():
     assert "all 314, and leave the same state: FAIL (first at step 61)" in _flat(" ".join(perf.screen(data)))
     python = perf.screen(_checkpoint_form())
     assert _line(python, "protocol").endswith("| launched from Python, not captured") and not any("the replayed steps are" in line for line in python)
-    assert any("launch overhead" in line for line in python) and perf.SCHEMA == "model-sample-performance/7"
+    assert any("launch overhead" in line for line in python) and perf.SCHEMA == "model-sample-performance/8"
     assert perf.REPLAYED_TRACED == 16 and "gpu_busy_replayed" in perf.DEFINITIONS
 
 
@@ -528,13 +533,14 @@ class _Sink:
         self.written.append(text)
 
 
-def _mode(monkeypatch, tmp_path, steps=6, requests=2, warmup=2, sequences=1, budget=160_000, real=False, on_say=None, eos=None, **session_options):
+def _mode(monkeypatch, tmp_path, steps=6, requests=2, warmup=2, sequences=1, budget=160_000, real=False, on_say=None, eos=None, cell=None, **session_options):
     """One run of the mode on the stand-ins: ``(outcome, the lines it said, events, sink)``.  ``events`` holds, in order,
     every stamp the mode took (``"stamp"``), every decode step (``_session``, which takes ``session_options``), every
     line (``("say", line)``), every decoder made for a text (``"decoder"``) and every profiler pass (``"profiler"``).
     ``on_say(line)`` is called with every line: a test switches a defect on at the line that says which phase comes
     next.  ``real`` runs the text path of a checkpoint (the text written once, to the sink), with ``eos`` as the text's
-    end tokens."""
+    end tokens.  ``cell`` (``benchmark_card.Resolved``) makes it the run of a benchmark card as the program makes one:
+    the prompts are the cell's -- the content of each is the text that is encoded -- and the section is the resolver's."""
     from model_samples import Environment, blocks, perf
 
     events, lines, sink = [], [], _Sink()
@@ -562,10 +568,18 @@ def _mode(monkeypatch, tmp_path, steps=6, requests=2, warmup=2, sequences=1, bud
 
     monkeypatch.setattr(perf, "now", stamped)
     monkeypatch.setattr(text, "decoder", decoded)
+    tokenize, card = (lambda: [text.encode("ab" + str(s) + "xy") for s in range(sequences)]), {}
+    if cell is not None:  # every prompt of the cell as ids, told to the resolver; the first is the mode's prompt, the others its further ones
+        words = [prompt.messages[-1]["content"] for prompt in cell.cell.prompts]
+        for index, word in enumerate(words):
+            cell.ran(index, text.encode(word).tolist(), {})
+        tokenize = lambda: [text.encode(words[0])] * sequences
+        card["further"] = [lambda word=word: [text.encode(word)] * sequences for word in words[1:]]
+        card["card"] = lambda rounds, missing: cell.timed_result(rounds, text.eos_ids, missing, [sequences])
     outcome = perf.run(
         session,
         text,
-        lambda: [text.encode("ab" + str(s) + "xy") for s in range(sequences)],
+        tokenize,
         perf.Protocol(warmup, steps, requests, budget),
         say,
         name="tiny model, reduced model",
@@ -577,6 +591,7 @@ def _mode(monkeypatch, tmp_path, steps=6, requests=2, warmup=2, sequences=1, bud
         real=real,
         source="the seeded prompt",
         text_path={"render": 0.001, "tokenize": 0.002},
+        **card,
     )
     return outcome, lines, events, sink
 
@@ -1199,9 +1214,10 @@ def test_file_strict_json_definitions_no_path(monkeypatch, tmp_path):
 
     data = json.loads(text, parse_constant=refuse)
     assert data == json.loads(json.dumps(outcome.data)) and outcome.unwritten == ""
-    sections = "schema kind written_utc report_file record model environment observation kernels protocol checks statistics raw traced per_kernel memory"
-    sections += " startup text_path"
-    assert list(data) == sections.split() and data["schema"] == "model-sample-performance/7" and data["kind"] == "run"
+    sections = "schema kind written_utc report_file record model environment observation kernels protocol benchmark_card checks statistics raw traced"
+    sections += " per_kernel memory startup text_path"
+    assert list(data) == sections.split() and data["schema"] == "model-sample-performance/8" and data["kind"] == "run"
+    assert data["benchmark_card"] is None, "a run without a benchmark card says so in its file: a run of what was typed"
     assert "fingerprints" not in data and "report_text" not in data, "of later versions"
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", data["written_utc"]) and data["report_file"] == "report.json"
     assert str(tmp_path) not in text and os.sep + "home" + os.sep not in text and str(MODELS) not in text, "a file is named by its own name"
@@ -1256,10 +1272,144 @@ def test_file_strict_json_definitions_no_path(monkeypatch, tmp_path):
     assert re.fullmatch(r"report-\d{8}T\d{6}Z\.json", perf.default_report_name())
 
 
+def _cell_of(directory, words, steps, statistic="sum_of_spans"):
+    """A benchmark card written into ``directory`` -- one prompt per entry of ``words``, one cell ``c`` of ``steps + 1``
+    new tokens that names them all -- and its cell, resolved as the program's flags resolve it."""
+    import benchmark_card
+
+    prompts = {f"p{index}": {"messages": [{"role": "user", "content": word}]} for index, word in enumerate(words)}
+    cell = {"prompts": list(prompts), "new_tokens": steps + 1, "sampling": "greedy", "draft_tokens": 0, "draft_list": None, "statistic": statistic}
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "card.json").write_text(json.dumps({"format": "model-sample-benchmark-card/1", "name": "made-up", "prompts": prompts, "cells": {"c": cell}}))
+    return benchmark_card.resolve(str(directory / "card.json"), "c")
+
+
+def test_a_run_of_a_benchmark_card_times_every_prompt_of_the_cell_once_a_round(monkeypatch, tmp_path):
+    """The mode on the cell of a benchmark card, three prompts, two rounds.  The checked, the warm-up and the traced request
+    are the first prompt's, and so is every section a run without a card writes; each round also times the other two
+    prompts, one request each.  The file's ``benchmark_card`` section names the card and the cell by their digests and
+    holds, per prompt, the ids digest as run, the stop read from its new ids, and per round the span from the first new
+    token to the last with its steps -- tokens a step and ms a step among them; of the cell, the statistic it names and
+    the sum of spans beside the median form, each equal to what the definitions give for the spans the section holds.
+    The screen says it from the file's data, on lines no wider than the rest.  A run without a card writes ``null``
+    and makes no request more; a prompt whose rounds made other tokens fails the run's second statement and its rate."""
+    import statistics
+
+    from model_samples import perf
+
+    cell = _cell_of(tmp_path / "card", ["ab0xy", "cdxyz", "bat"], steps=6, statistic="median_of_medians")
+    outcome, lines, events, _ = _mode(monkeypatch, tmp_path / "card", cell=cell)
+    data, text = outcome.data, (tmp_path / "card" / "report.json").read_text(encoding="utf-8")
+    block = data["benchmark_card"]
+    assert outcome.passed and data["checks"]["timed_requests"] == "PASS" and json.loads(text) == json.loads(json.dumps(data, allow_nan=False))
+    assert str(tmp_path) not in text, "the card is named by its file's own name"
+    # what a run without a card writes is the first prompt's, request for request
+    assert [request["kind"] for request in data["raw"]["requests"]] == ["checked", "warm-up", "timed", "timed", "traced"]
+    assert (data["protocol"]["timed_requests"], data["protocol"]["new_tokens_per_request"], data["protocol"]["prompt"]["tokens"]) == (2, 7, 5)
+    # the identity: the digests of the file and of the cell, formed here; the protocol as the cell names it
+    card = json.loads((tmp_path / "card" / "card.json").read_text())
+    named = [{"id": name, "messages": prompt["messages"], "chat_template_kwargs": {}, "ids_sha256": None} for name, prompt in card["prompts"].items()]
+    definition = {"format": card["format"], "prompts": named, "new_tokens": 7, "sampling": "greedy", "draft_tokens": 0, "draft_list_sha256": None}
+    canonical = json.dumps({**definition, "statistic": "median_of_medians"}, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    assert (block["file"], block["card"], block["cell"]) == ("card.json", "made-up", "c")
+    assert block["card_sha256"] == hashlib.sha256((tmp_path / "card" / "card.json").read_bytes()).hexdigest()
+    assert block["cell_sha256"] == hashlib.sha256(canonical).hexdigest()
+    assert block["protocol"] == {**{key: definition[key] for key in ("new_tokens", "sampling", "draft_tokens", "draft_list_sha256")}, "intervals": 6} | {
+        "statistic": "median_of_medians",
+        "concurrency": 1,
+    }
+    # per prompt: the ids as run, the stop read from the new ids, the rounds
+    assert block["rounds"] == 2 and [(prompt["id"], prompt["tokens"]) for prompt in block["prompts"]] == [("p0", 5), ("p1", 5), ("p2", 3)]
+    for prompt, word in zip(block["prompts"], ("ab0xy", "cdxyz", "bat")):
+        assert prompt["ids_sha256"] == hashlib.sha256(b"".join(byte.to_bytes(4, "little") for byte in word.encode())).hexdigest(), "the byte-level tokenizer"
+        assert (prompt["stop"]["new_ids"], prompt["intervals"], prompt["steps"], prompt["rounds_agree"]) == (7, 6, [6, 6], True)
+        assert len(prompt["span_ms"]) == 2 and all(span > 0 for span in prompt["span_ms"])
+        assert prompt["tokens_per_step"] == 1.0 and prompt["ms_per_step"] == prompt["ms_per_token"] == statistics.median(span / 6 for span in prompt["span_ms"])
+        assert prompt["stop"]["end_id_among_new_ids"] is (prompt["stop"]["first_end_id_position"] is not None)
+    first = block["prompts"][0]
+    assert first["ids_sha256"] == data["protocol"]["prompt"]["sha256"] and first["stop"]["new_ids_sha256"] == data["raw"]["requests"][2]["ids_sha256"]
+    for span, request in zip(first["span_ms"], data["raw"]["requests"][2:4]):  # the first prompt's spans are those of the run's own timed requests
+        assert span == pytest.approx((request["t_token_s"][-1] - request["t_first_s"]) * 1e3, abs=1e-6)
+    assert len({prompt["stop"]["new_ids_sha256"] for prompt in block["prompts"]}) == 3, "three prompts, three lists of new ids"
+    # of the cell: the statistic it names, and the sum of spans from the same spans
+    spans = [[prompt["span_ms"][round_] for prompt in block["prompts"]] for round_ in range(2)]
+    median_form = statistics.median(statistics.median(span / 6 for span in round_) for round_ in spans)
+    sum_form = sum(statistics.median(prompt["span_ms"]) for prompt in block["prompts"]) / 18
+    assert list(block["statistics"]) == ["median_of_medians", "sum_of_spans"] and block["statistic"] == "median_of_medians"
+    assert block["statistics"]["median_of_medians"]["time_per_output_token_ms"] == pytest.approx(median_form) == block["time_per_output_token_ms"]
+    assert block["statistics"]["sum_of_spans"]["time_per_output_token_ms"] == pytest.approx(sum_form)
+    assert block["every_request_made_the_cells_new_tokens"] is True
+    assert (block["tokens_per_second"], block["reason"]) == (None, "not printed for a reduced model"), "the run's own rule for a rate"
+    # the screen: the section's lines, from the file's data
+    screen = perf.screen(data)
+    at = next(index for index, line in enumerate(screen) if line.startswith("benchmark card  "))
+    said = " ".join(" ".join(screen[at : at + 2]).split())  # the label, its column, and what the first line of the section says
+    assert said.startswith(f"benchmark card card.json, cell c: card sha256 {block['card_sha256'][:12]}, cell sha256 {block['cell_sha256'][:12]}"), said
+    assert any(line.strip().startswith("3 prompts x 2 rounds of 7 new tokens: median_of_medians ") for line in screen[at:]), screen[at:]
+    assert any(line.strip().startswith("an end id among the new ids: ") for line in screen[at:]) and screen[at - 1] == ""
+    assert max(len(line) for line in screen) <= 110 and perf.screen(json.loads(text)) == screen and screen == lines[lines.index(screen[0]) :][: len(screen)]
+    assert not any("tokens/s" in line for line in screen[at:]), "no rate of a reduced model, on the card's lines either"
+
+    # a run without a card: null in the file, no line on the screen, and the two prompts more of a round were not run
+    plain, _, plain_events, _ = _mode(monkeypatch, tmp_path / "plain")
+    assert plain.data["benchmark_card"] is None and not any(line.startswith("benchmark card") for line in perf.screen(plain.data))
+    steps = [sum(1 for event in run if event[0] == "step") for run in (events, plain_events)]
+    assert steps[0] - steps[1] == 2 * ((5 + 6) + (3 + 6)), "per round: the decode steps of two prompts more, 5 and 3 tokens, and 6 steps behind each"
+    assert {key: value for key, value in data["protocol"].items() if key != "prompt"}.keys() == plain.data["protocol"].keys() - {"prompt"}
+    # a cell of one prompt is a run of that prompt, with its section
+    alone = _cell_of(tmp_path / "alone", ["ab0xy"], steps=6)
+    single, _, single_events, _ = _mode(monkeypatch, tmp_path / "alone", cell=alone)
+    assert sum(1 for event in single_events if event[0] == "step") == steps[1] and single.data["benchmark_card"]["rounds"] == 2
+    assert list(single.data["benchmark_card"]["statistics"]) == ["sum_of_spans"] and len(single.data["benchmark_card"]["prompts"]) == 1
+
+    # two sequences: a fixed batch of every prompt, which the section and the screen say; the cell stays one request at a time
+    assert block["sequences"] == [1] and single.data["benchmark_card"]["sequences"] == [1]
+    pair = _cell_of(tmp_path / "pair", ["ab0xy", "cdxyz"], steps=6)
+    batch, _, _, _ = _mode(monkeypatch, tmp_path / "pair", cell=pair, sequences=2)
+    section = batch.data["benchmark_card"]
+    assert batch.passed and section["sequences"] == [2] and section["protocol"]["concurrency"] == 1 and batch.data["model"]["sequences"] == 2
+    said = " ".join(" ".join(perf.screen(batch.data)).split())
+    assert "a fixed batch of 2 sequences of every prompt, started together: the cell is one request at a time" in said
+    assert max(len(line) for line in perf.screen(batch.data)) <= 110
+
+    # the second prompt makes another token in its second round: the statement of the timed requests fails, and with it the rate
+    defect = {}
+
+    def one_other_token(line):
+        """From the warm-up request on, token choice 55 returns another id: 7 of the warm-up request (5 prompt steps and 2), 31 of
+        round one (11, 11 and 9), 11 of the first prompt of round two, and the sixth of the second prompt -- its first step."""
+        if "a warm-up request" in line:
+            defect["token"] = _Nth(7 + 31 + 11 + 6)
+
+    differs = _cell_of(tmp_path / "differs", ["ab0xy", "cdxyz", "bat"], steps=6, statistic="median_of_medians")
+    failed, said, _, _ = _mode(monkeypatch, tmp_path / "differs", cell=differs, defect=defect, on_say=one_other_token)
+    assert not failed.passed and failed.data["checks"]["timed_requests"] == "FAIL (prompt 2 of the cell, its rounds)"
+    reason = "not printed: the timed requests of one prompt did not compute one list of tokens"
+    assert failed.data["statistics"]["decode_rate"]["reason"] == reason and f"decode rate           {reason}" in said
+    section = failed.data["benchmark_card"]
+    assert [prompt["rounds_agree"] for prompt in section["prompts"]] == [True, False, True] and (section["tokens_per_second"], section["reason"]) == (
+        None,
+        reason,
+    )
+    assert failed.data["checks"]["last_line"] == "[00] FAIL" and "a check did not hold" in failed.data["record"]["reasons"]
+
+
+def _schema_7(data):
+    """The report file of the same run as the mode wrote it before a run could be the cell of a benchmark card, schema
+    ``model-sample-performance/7``: 18 sections, none of them ``benchmark_card`` -- a file that cannot say whether its
+    run was one."""
+    import copy
+
+    older = copy.deepcopy(data)
+    older["schema"] = "model-sample-performance/7"
+    del older["benchmark_card"]
+    return older
+
+
 def _schema_6(data):
-    """The report file of the same run as the mode wrote it before a prompt could be fed in prompt passes, schema
-    ``model-sample-performance/6``: a ``protocol.prompt`` that names its tokens, its hash and its source and nothing of a
-    route, and ``checks`` without a pass check."""
+    """From a file of schema ``model-sample-performance/7`` (``_schema_7``), the report file of the same run as the mode
+    wrote it before a prompt could be fed in prompt passes, schema ``model-sample-performance/6``: a ``protocol.prompt``
+    that names its tokens, its hash and its source and nothing of a route, and ``checks`` without a pass check."""
     import copy
 
     older = copy.deepcopy(data)
@@ -1356,9 +1506,9 @@ def test_a_file_of_another_schema_is_refused_in_one_sentence(monkeypatch, tmp_pa
 
     outcome, lines, events, _ = _mode(monkeypatch, tmp_path)
     data = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
-    assert list(data)[0] == "schema" and data["schema"] == perf.SCHEMA == "model-sample-performance/7"
+    assert list(data)[0] == "schema" and data["schema"] == perf.SCHEMA == "model-sample-performance/8"
     assert perf.screen(data) == perf.screen(outcome.data) and perf.screen(data)[0] in lines, "a file of this schema is rendered: the screen of its run"
-    refusal = "a report file of schema {} is not read by this version of the performance mode, which reads and writes 'model-sample-performance/7'"
+    refusal = "a report file of schema {} is not read by this version of the performance mode, which reads and writes 'model-sample-performance/8'"
 
     def refused(file):
         with pytest.raises(ValueError) as said:  # a KeyError is not one: it would pass through and fail the test
@@ -1366,24 +1516,30 @@ def test_a_file_of_another_schema_is_refused_in_one_sentence(monkeypatch, tmp_pa
         return str(said.value)
 
     # the files of the versions before, each written and read back as a file: 18 sections and 16 statistics twice, and 17 and 10,
-    # where the version before this one had 18 and 17 and this one has 18 and 18
-    sixth = _schema_6(data)
+    # where the three versions before this one had 18 and 17 and 18 and 18 twice, and this one has 19 and 18
+    seventh = _schema_7(data)
+    sixth = _schema_6(seventh)
     fifth = _schema_5(sixth)
     third = _schema_3(fifth)
     second = _schema_2(third)
     older = _schema_1(second)
-    counts = [(len(file), len(file["statistics"])) for file in (older, second, third, fifth, sixth, data)]
-    assert counts == [(17, 10), (18, 16), (18, 16), (18, 17), (18, 18), (18, 18)]
-    # the file of the version before this one: every section and every statistic of this version's, a prompt that names no route and
+    counts = [(len(file), len(file["statistics"])) for file in (older, second, third, fifth, sixth, seventh, data)]
+    assert counts == [(17, 10), (18, 16), (18, 16), (18, 17), (18, 18), (18, 18), (19, 18)]
+    # the file of the version before this one: every section of this version's but the one that says whether the run was the cell of a
+    # benchmark card -- this version would label it a run without a card, which the file cannot say; refused by its name
+    assert list(seventh) == [name for name in data if name != "benchmark_card"] and seventh["statistics"] == data["statistics"]
+    assert perf.write_report(str(tmp_path / "schema_7.json"), seventh) == ""
+    assert refused(json.loads((tmp_path / "schema_7.json").read_text(encoding="utf-8"))) == refusal.format("'model-sample-performance/7'")
+    # the file of the version before that one: every section and every statistic of the seventh, a prompt that names no route and
     # no pass check -- this version would print it as a run on route decode-step that it cannot tell from one; refused by its name
-    assert list(sixth["protocol"]["prompt"]) == ["tokens", "sha256", "source"] and "passes" not in sixth["checks"] and list(sixth) == list(data)
+    assert list(sixth["protocol"]["prompt"]) == ["tokens", "sha256", "source"] and "passes" not in sixth["checks"] and list(sixth) == list(seventh)
     assert perf.write_report(str(tmp_path / "schema_6.json"), sixth) == ""
     assert refused(json.loads((tmp_path / "schema_6.json").read_text(encoding="utf-8"))) == refusal.format("'model-sample-performance/6'")
     assert perf.write_report(str(tmp_path / "schema_5.json"), fifth) == ""
     assert refused(json.loads((tmp_path / "schema_5.json").read_text(encoding="utf-8"))) == refusal.format("'model-sample-performance/5'")
-    assert "gpu_busy_replayed" not in fifth["statistics"] and list(fifth) == list(data)
+    assert "gpu_busy_replayed" not in fifth["statistics"] and list(fifth) == list(seventh)
     assert list(older["traced"])[-2:] == ["gpu_busy_ms", "gpu_busy_reason"] and len(older["traced"]) == 7
-    assert list(third) == list(second) == list(data) and len(third["observation"]) == 5 and list(third["protocol"]["in_a_timed_request"])[-1] == "text"
+    assert list(third) == list(second) == list(seventh) and len(third["observation"]) == 5 and list(third["protocol"]["in_a_timed_request"])[-1] == "text"
     for number, file in ((1, older), (2, second), (3, third)):
         assert file["schema"] == f"model-sample-performance/{number}" and perf.write_report(str(tmp_path / f"schema_{number}.json"), file) == ""
         read = json.loads((tmp_path / f"schema_{number}.json").read_text(encoding="utf-8"))
@@ -1394,7 +1550,7 @@ def test_a_file_of_another_schema_is_refused_in_one_sentence(monkeypatch, tmp_pa
     # the file that took launch overhead from three medians: every section, every statistic and every field name this version reads is
     # there, and the numbers behind three of them are others -- it is refused by its name, not rendered under this version's
     as_two = _schema_2(_schema_5(sixth))
-    assert (len(as_two), len(as_two["statistics"]), list(as_two)) == (18, 17, list(data)) and perf.write_report(str(tmp_path / "as_two.json"), as_two) == ""
+    assert (len(as_two), len(as_two["statistics"]), list(as_two)) == (18, 17, list(seventh)) and perf.write_report(str(tmp_path / "as_two.json"), as_two) == ""
     was, now = as_two["statistics"]["launch_overhead"], data["statistics"]["launch_overhead"]
     assert set(now) - set(was) == {"label", "n", "median", "mean", "minimum", "maximum", "p90", "p99"} and not set(was) - set(now)
     assert refused(json.loads((tmp_path / "as_two.json").read_text(encoding="utf-8"))) == refusal.format("'model-sample-performance/2'")
@@ -2704,6 +2860,71 @@ def test_perf_main_on_cpu(monkeypatch, capsys, tmp_path):
     )
     assert "decode rate           not printed: the timed requests did not compute the checked request's tokens" in failed
     assert json.loads((tmp_path / "failed.json").read_text())["checks"]["last_line"] == "[00] FAIL", "the file's last line is the run's"
+
+
+def test_perf_main_on_a_benchmark_card_on_cpu(monkeypatch, capsys, tmp_path):
+    """``main()`` with ``--perf --benchmark-card FILE --benchmark-cell ID`` on the CPU, on a checkpoint directory generated
+    here, on the stand-ins, to its last line.  The cell names the request: its count of new tokens is the first new
+    token and the mode's steps, its first prompt is the mode's prompt, and every prompt of it is timed once a round --
+    said before the load.  The report file and the file of ``--dump-tokens`` hold ONE ``benchmark_card`` section: the
+    card and the cell by their digests, every prompt with the ids it became and its template options, per round its
+    span and steps, the cell's statistic with the sum of spans beside it.  The new ids the mode's rounds made for a
+    prompt are those of an ordinary run of the same cell.  The section is said once, by the report."""
+    directory = _checkpoint_directory(tmp_path / "tiny-checkpoint")
+    cell = {"prompts": ["nines", "pi"], "new_tokens": 7, "sampling": "greedy", "draft_tokens": 0, "draft_list": None, "statistic": "median_of_medians"}
+    card = _card_file(tmp_path / "cards", CARD_PROMPTS, {"c": cell})
+    sample = _sample_on_the_cpu(monkeypatch, [])
+    monkeypatch.chdir(tmp_path)
+    of_cell = ["--model", str(directory), "--benchmark-card", str(card), "--benchmark-cell", "c"]
+    capsys.readouterr()
+    code = sample.main([*of_cell, "--perf", "--perf-requests", "2", "--perf-warmup", "2", "--perf-report", "report.json", "--dump-tokens", "timed.json"])
+    out, err = capsys.readouterr()
+    lines = err.splitlines()
+    assert code == 0 and lines[-1] == "[00] PASS", err[-4000:]
+    assert str(tmp_path) not in err
+    # before the load: the benchmark, the request the cell names, and what the mode times of a cell of two prompts
+    table = next(index for index, line in enumerate(lines) if line.startswith("served by (decided before the load"))
+    named = next(index for index, line in enumerate(lines) if line.startswith("[00] benchmark card card.json, cell c: 2 prompts, 7 new tokens each (forced), "))
+    mode = next(index for index, line in enumerate(lines) if line.startswith("[00] performance mode: at most "))
+    assert "2 timed requests of 6 decode steps each" in lines[mode] and "a prompt of 3 tokens is 3 decode steps in front of each" in lines[mode]
+    rounds = "[00] performance mode on a benchmark card: every prompt of the cell is a timed request once a round, 2 prompts x 2 rounds (--perf-requests); "
+    rounds += "the checked request, the warm-up request and the traced request are the first prompt's, and the counts of the line above are that prompt's"
+    assert named < mode < lines.index(rounds) < table
+    data = json.loads((tmp_path / "report.json").read_text())
+    block = data["benchmark_card"]
+    assert data["schema"] == "model-sample-performance/8" and data["checks"]["last_line"] == "[00] PASS" and data["checks"]["timed_requests"] == "PASS"
+    protocol = data["protocol"]
+    assert (protocol["new_tokens_per_request"], protocol["timed_steps"], protocol["timed_requests"], protocol["stop_rule"]) == (7, 6, 2, "forced")
+    assert (protocol["prompt"]["tokens"], protocol["prompt"]["source"]) == (3, "--benchmark-cell c, prompt nines"), "the cell's first prompt is the mode's"
+    assert (block["file"], block["cell"], block["rounds"], block["statistic"]) == ("card.json", "c", 2, "median_of_medians")
+    assert block["card_sha256"] == hashlib.sha256(card.read_bytes()).hexdigest() and block["protocol"]["new_tokens"] == 7
+    shown = [(prompt["id"], prompt["tokens"], prompt["ids_sha256"], prompt["chat_template_kwargs"]) for prompt in block["prompts"]]
+    assert shown == [("nines", 3, _ids_digest([7, 9, 9]), {"enable_thinking": False}), ("pi", 5, _ids_digest([3, 1, 4, 1, 5]), {})]
+    assert all(prompt["stop"]["new_ids"] == 7 and prompt["steps"] == [6, 6] and prompt["rounds_agree"] for prompt in block["prompts"])
+    assert block["prompts"][0]["stop"]["new_ids_sha256"] == data["raw"]["requests"][2]["ids_sha256"], "the first prompt's rounds are the run's timed requests"
+    assert list(block["statistics"]) == ["median_of_medians", "sum_of_spans"] and block["reason"] is None
+    assert block["tokens_per_second"] == pytest.approx(
+        1000 / block["time_per_output_token_ms"]
+    ), "a checkpoint's run states a rate, formed from the cell's statistic"
+    # one section in both result files, and said once: by the report
+    dumped = json.loads((tmp_path / "timed.json").read_text())
+    assert dumped["benchmark_card"] == block and len(dumped["runs"]) == 1, "the dump holds the checked request's ids; the section names every prompt"
+    report = lines.index("cuDNN Frontend model sample: decode performance report")
+    said = [index for index, line in enumerate(lines) if line.startswith("benchmark card  ")]
+    assert len(said) == 1 and said[0] > report and not any(line.startswith("[00] benchmark card: ") for line in lines)
+    assert lines[said[0]].split("  ")[-1].strip() == f"card.json, cell c: card sha256 {block['card_sha256'][:12]}, cell sha256 {block['cell_sha256'][:12]}"
+    # an ordinary run of the same cell: the same benchmark by its digests, and the new ids of each prompt are those the mode's rounds made
+    code = sample.main([*of_cell, "--dump-tokens", "ordinary.json"])
+    ordinary_err = capsys.readouterr().err.splitlines()
+    ordinary = json.loads((tmp_path / "ordinary.json").read_text())
+    assert code == 0 and [run["prompt_ids"] for run in ordinary["runs"]] == [[[7, 9, 9]], [[3, 1, 4, 1, 5]]]
+    section = ordinary["benchmark_card"]
+    assert (section["card_sha256"], section["cell_sha256"], section["protocol"]) == (block["card_sha256"], block["cell_sha256"], block["protocol"])
+    assert [prompt["stop"] for prompt in section["prompts"]] == [prompt["stop"] for prompt in block["prompts"]]
+    assert [prompt["stop"]["new_ids_sha256"] for prompt in section["prompts"]] == [_ids_digest(run["ids"][0]) for run in ordinary["runs"]]
+    assert len({prompt["stop"]["new_ids_sha256"] for prompt in section["prompts"]}) == 2, "two prompts, two lists of new ids"
+    assert [line[len("[00] benchmark card: ") :] for line in ordinary_err if line.startswith("[00] benchmark card: ")] == section["lines"]
+    assert "rounds" not in section and "statistics" not in section, "a run that times nothing states no figure"
 
 
 def _capacities(monkeypatch):

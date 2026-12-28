@@ -49,6 +49,13 @@ With a checkpoint it says that the tokens of its run are not compared with a pla
 decode step may launch other kernels for a block, so on a checkpoint the two runs' tokens may differ, and the rate
 is the rate of this run's tokens.
 
+**A run of a benchmark card** (``run(further=..., card=...)``; the program's ``--benchmark-card``).  The checked request,
+the warm-up request and the traced request are the first prompt of the card's cell, and so is every statistic above;
+the timed requests go in **rounds** -- every prompt of the cell once, in the cell's order, each from the state zeroed
+in place -- and the checks after also hold that the rounds of a prompt behind the first made one list of ids and kept
+one list of counts.  The file's ``benchmark_card`` section is made by the caller from the span, the steps and the new
+ids of every timed request; a run without a card writes ``null`` there.
+
 **On route ``prompt-pass``** the requests feed their prompt as the run does: in prompt passes, the drafter called once
 behind every pass and for one pass in front of every part but the first.  The line before the load, the screen
 and the file name the route, the parts and what served the blocks of the passes (``protocol.prompt``), and the
@@ -72,7 +79,7 @@ from . import observe, perf, tie_out
 from .loop import PROMPT_PASS, fed_counts, fed_text, parts_text, pass_blocks_text, pass_fallbacks
 from .timing import now
 
-SCHEMA = "model-sample-performance-draft/1"
+SCHEMA = "model-sample-performance-draft/2"
 #: why no figure of this mode is a controlled figure yet: said on the screen, in the file and as a reason of the record class
 FROM_PYTHON = (
     "every step is launched from Python -- the drafter's passes and the verify step are not one recorded launch sequence -- so the time "
@@ -356,6 +363,7 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
         route += "; not a time to first token of record)" if pass_fallbacks(blocks) or written else ")"
     lines += wrapped("time to first token", f"{prefix}{stats['time_to_first_token']['value']:.1f}  ms for a {prompt}-token prompt {route}")
     lines += wrapped("plain decode", data["plain_decode"])
+    lines += perf.card_lines(data["benchmark_card"])
     if unwritten:
         return lines + [""] + wrapped("report file", f"not written: {unwritten}")
     return lines + [""] + packed("report file", [data["report_file"], "(every number, its definition, the protocol, the environment)"], joint=" ")
@@ -394,6 +402,8 @@ def run(
     observer: Optional[observe.Observer] = None,
     sink=None,
     text: Optional[str] = None,
+    further: Sequence = (),
+    card: Optional[Callable[[list, str], dict]] = None,
 ) -> Outcome:
     """The mode behind the checked request of a run with draft tokens, on its loaded session (the module docstring has the
     phases).  ``prompt`` is the prompt's ids; ``checked`` the new tokens of the checked request and the count every step
@@ -402,7 +412,10 @@ def run(
     verdict of the checked request's checks and the provider blocks they judged; ``forced`` the schedule of a seeded
     run; ``traced_steps`` the steps of the traced pass.  ``sink`` takes ``text``, the text of the checked request of a
     checkpoint, once, behind the report: nothing of it is written before the checks and the report (a seeded run has
-    no language and hands none)."""
+    no language and hands none).  A run of a benchmark card: ``further`` are the ids of the cell's prompts behind the
+    first, each timed once a round, and ``card(rounds, rate_missing)`` makes the file's ``benchmark_card`` section
+    (``rounds[round][prompt]``: ``{"span_ms", "steps", "new_ids"}`` of one timed request); without it the section is
+    ``None``."""
     import torch
 
     model, device, stages, drafted = session.model, session.device, session.stages, session.draft_tokens
@@ -430,10 +443,16 @@ def run(
     requests = []
     with stages.stage("the warm-up request"):
         requests.append(request(session, prompt, min(protocol.warmup + 1, limit), accepted, forced, "warm-up"))
+    others: List[List[Request]] = []  # of a run of a benchmark card: per round, the timed requests of the cell's prompts behind the first
     for _ in range(protocol.requests):
         zeroed()
         with stages.stage("the timed requests"):
             requests.append(request(session, prompt, limit, accepted, forced))
+        others.append([])
+        for other in further:  # a round is every prompt of the cell once
+            zeroed()
+            with stages.stage("the timed requests"):
+                others[-1].append(request(session, other, limit, accepted))
     timed = requests[1:]
     peak = torch.cuda.max_memory_reserved(device) if cuda else None
     watch.read("behind the last timed request")
@@ -445,7 +464,8 @@ def run(
         session.trace(traced_steps)
     requests.append(traced)
     watch.stop()
-    watched = watch.section([(made.kind, made.t_request, made.t_token[-1] if made.t_token else made.t_first) for made in requests])
+    sampled = sorted([*requests, *(made for round_ in others for made in round_)], key=lambda made: made.t_request)  # every request behind the sampler's start
+    watched = watch.section([(made.kind, made.t_request, made.t_token[-1] if made.t_token else made.t_first) for made in sampled])
 
     with stages.stage("the checks after"):
         same, missing = perf.PASS, ""
@@ -454,6 +474,10 @@ def run(
             if (made.ids != ids or made.kept != kept) and same == perf.PASS:
                 what = "tokens" if made.ids != ids else "kept counts"
                 same, missing = f"FAIL ({who}, {what})", NOT_COMPUTED if made.kind == "timed" else NOT_COMPUTED.replace("timed requests", who)
+        for index in range(len(further)):  # of a benchmark card: the rounds of a prompt behind the first made one list of ids and of kept counts
+            rounds = [round_[index] for round_ in others]
+            if any(made.ids != rounds[0].ids or made.kept != rounds[0].kept for made in rounds[1:]) and same == perf.PASS:
+                same, missing = f"FAIL (prompt {index + 2} of the cell, its rounds)", "the timed requests of one prompt did not compute one list of tokens"
         changed = tie_out.changed_weights(session.weights)
         if changed and same == perf.PASS:
             same, missing = f"FAIL (stored weights: {', '.join(changed)})", "a stored weight no longer holds the bytes of its load"
@@ -476,7 +500,7 @@ def run(
     written = write_fallbacks(session, parts) if routed else []
     plans = [session.plan, session.prefill_plan, session.draft_plan, session.draft_first_plan]
     fallback = any(row.fallback for plan in plans if plan is not None for _, _, _, row, _ in plan.parts())
-    path, note, own = launch_path(session, timed, forced is not None)
+    path, note, own = launch_path(session, [*timed, *(made for round_ in others for made in round_)], forced is not None)
     kind, reasons = perf.record_class(
         reduced, fallback, not own, failed, observe.others_reason(watched), observe.clock_reasons(watched), passes_reasons(pass_blocks, written)
     )
@@ -491,6 +515,11 @@ def run(
         stamps = {"t_first_s": made.t_first - made.t_request, "t_launch_s": [t - made.t_request for t in made.t_launch]}
         stamps["t_token_s"] = [t - made.t_request for t in made.t_token]
         raw.append({"kind": made.kind, "t_request_s": 0.0, **stamps, "kept": made.kept, "new_tokens": len(made.ids), "ids_sha256": made.ids_digest()})
+    section = None  # of a run of a benchmark card: the cell, the prompts as run, the stop read from the ids, the spans and the cell's statistics
+    if card is not None:
+        spans = [[first, *rest] for first, rest in zip(timed, others)]  # per round: the cell's prompts in order
+        timings = [[{"span_ms": (made.t_token[-1] - made.t_first) * 1e3, "steps": len(made.kept), "new_ids": made.ids} for made in round_] for round_ in spans]
+        section = card(timings, rate_missing)
     data = {
         "schema": SCHEMA,
         "kind": "run",
@@ -548,6 +577,7 @@ def run(
                 "drafter_call_fallbacks": written if routed else None,
             },
         },
+        "benchmark_card": section,  # None: a run without a card, a run of what was typed
         "checks": {
             "checked_request": perf.PASS if held else "FAIL (the lines of the checks above name it)",
             "provider_blocks_judged": judged,

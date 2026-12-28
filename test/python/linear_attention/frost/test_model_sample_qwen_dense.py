@@ -755,7 +755,7 @@ def test_the_performance_mode_of_the_seeded_run_reports_and_writes_its_file(stac
         raise AssertionError(f"the report file holds {constant}")
 
     data = json.loads(report.read_text(encoding="utf-8"), parse_constant=refuse)
-    assert data["schema"] == "model-sample-performance/7" and data["record"]["class"] == "orientation" and data["checks"]["last_line"] == verdict
+    assert data["schema"] == "model-sample-performance/8" and data["record"]["class"] == "orientation" and data["checks"]["last_line"] == verdict
     assert data["protocol"]["stack"] == stack and str(tmp_path) not in report.read_text(encoding="utf-8"), "no path in the file"
     requests = data["raw"]["requests"]
     assert [request["kind"] for request in requests] == ["checked", "warm-up", "timed", "timed", "traced", *(["traced replay"] if replayed else [])]
@@ -4460,7 +4460,7 @@ def _draft_mode_asserts(out, data, drafted=5):
     assert ("kernels, traced steps: NOT OBSERVED (" if unobserved else "kernels, traced steps: PASS") in said
     assert "plain decode          not run by this mode: --perf without draft tokens reports it, in a run of its own" in screen
     assert any(line.startswith("report file           report.json ") for line in screen) and not any(line.startswith("text out  ") for line in screen)
-    assert data["schema"] == "model-sample-performance-draft/1" and data["record"]["class"] == "orientation"
+    assert data["schema"] == "model-sample-performance-draft/2" and data["record"]["class"] == "orientation"
     assert data["record"]["reasons"][0] == "reduced model"
     assert data["record"]["performance_claim_eligible"] is False and data["statistics"]["decode_rate"]["value"] is None
     protocol = data["protocol"]
@@ -7352,7 +7352,7 @@ def test_the_performance_mode_with_draft_tokens_on_route_prompt_pass_names_the_r
     assert (prompt["drafter_passes"], prompt["drafter_calls"]) == (0, 1), "one part: no pass of the drafter in front of it, one call behind its pass"
     assert prompt["drafter_call_fallbacks"] == ["draft.pre_fc_norm", "draft.projection", "draft.norm_quantize", "draft.attention.prepare"]
     assert not set(prompt["pass_blocks"]["kernels"]) & set(prompt["pass_blocks"]["chains"]), prompt["pass_blocks"]
-    assert data["schema"] == "model-sample-performance-draft/1" and data["record"]["class"] == "orientation"
+    assert data["schema"] == "model-sample-performance-draft/2" and data["record"]["class"] == "orientation"
     assert data["record"]["performance_claim_eligible"] is False
     assert "blocks of the drafter's call behind a prompt pass on fallback rows" in data["record"]["reasons"], data["record"]["reasons"]
     first = data["statistics"]["time_to_first_token"]
