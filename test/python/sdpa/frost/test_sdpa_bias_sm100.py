@@ -39,7 +39,8 @@ def _caps():
 @pytest.mark.cpu_only_test
 def test_row_claims_the_resident_bias_on_the_derived_shapes_and_budgets():
     """The SM100 row claims the bias on the shapes the SM100 budget derives (``SM100_BIAS_D_SHAPES`` = the 32- and the 64-wide tile: the
-    staged forms) and on the shapes that read it from global memory, the io-dtype bias only, the kv_mask in its four dtypes; the
+    staged forms) and on the shapes that read it from global memory, the io-dtype bias on the staged forms and an FP32 one too on the
+    global-memory forms, the kv_mask in its four dtypes; the
     resident S_kv budgets are the shared arithmetic at 227 KiB: 256 at the 32-wide tile's cga1, none at the 64-wide tile's cga1, 128
     at its cga2."""
     import cudnn
@@ -47,6 +48,7 @@ def test_row_claims_the_resident_bias_on_the_derived_shapes_and_budgets():
 
     caps = _caps()
     assert caps.bias is True and caps.kv_mask is True and caps.bias_io_dtype_only is True
+    assert caps.bias_f32_d_shapes == c0.SM100_GMEM_BIAS_D_SHAPES
     assert c0.SM100_BIAS_D_SHAPES == frozenset({(32, 32), (64, 64)})
     # the 128-wide tile, the D192 / V128 multi-Q body and the D256 lookahead body stage nothing: the bias is read per lane from global memory
     assert c0.SM100_GMEM_BIAS_D_SHAPES == frozenset({(128, 128), (192, 128), (256, 256)})
@@ -465,6 +467,8 @@ _IN_BUDGET = [
     "bias_head_broadcast",
     "bias_per_batch",
     "bias_per_batch_head_broadcast",
+    "bias_key_row",
+    "bias_per_batch_key_row_tail_200",
     "bias_x10",
     "bias_neg1e9_key_fold",
     "d64_dense_128",
@@ -877,6 +881,43 @@ def test_fp16_bias_read_from_global_memory_with_masked_cells_and_keyless_rows_on
     out = _run(q, k, v, row=row, **kw)
     ref = _t7._ref_of(c, q, k, v, kw)
     assert ref["empty"][:, :, 5].all() and ref["empty"][:, 0, 200].all() and not ref["empty"][:, :, 6].any()
+    _t7._check(out, ref)
+
+
+_FP32_BIAS_CASES = [
+    "d128_dense_nkv2_256",
+    "d128_padded_zero_batch_fold_904",
+    "d192_causal_gqa_per_batch_640",
+    "d192_window_causal_one_bias_640",
+    "d256_one_q_row_nkv8_1024",
+    "d256_causal_sink_padded_q_trim",
+    "d96_dense_nkv3_384",
+    "d224_dense_nkv3_384",
+]
+
+
+@requires_sm100_line
+# The -1e9 key fold overflows FP16, so that case runs in BF16 only.
+@pytest.mark.parametrize(
+    "case,dtype",
+    [
+        pytest.param(c, dt, id=f"{c}-{name}")
+        for c in _FP32_BIAS_CASES
+        for dt, name in ((torch.bfloat16, "bf16"), (torch.float16, "fp16"))
+        if not (dt == torch.float16 and _GMEM_BIAS_CASES[c].get("neg_fold"))
+    ],
+)
+def test_fp32_bias_read_from_global_memory_matches_the_fp64_oracle_on_sm100(case, dtype):
+    """An FP32 bias over half Q/K/V on the bodies that read the bias from global memory. The bias sits where the io dtype's
+    values are 2 apart (256 for BF16, 2048 for FP16), so a body that rounded it to the io dtype misses the oracle."""
+    c, q, k, v, kw, row = _gmem_bias_inputs(case, dtype)
+    bias = kw["bias"].float() + (256.0 if dtype == torch.bfloat16 else 2048.0) + 2.0 * torch.rand(kw["bias"].shape, device="cuda")
+    kw["bias"] = bias
+    ref = _t7._ref_of(c, q, k, v, kw)
+    rounded = _t7._ref_of(c, q, k, v, dict(kw, bias=bias.to(dtype).float()))
+    live = ~ref["empty"]
+    assert (rounded["o"][live] - ref["o"][live]).abs().max() > 3 * _t7._TOL_O["atol"], "the case must tell an FP32 bias from a rounded one"
+    out = _run(q, k, v, row=row, **kw)
     _t7._check(out, ref)
 
 

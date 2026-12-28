@@ -1609,6 +1609,7 @@ def grouped_gemm_dglu_wrapper_sm100(
             sfb_ptrs=sfb_ptrs,
             b_major=b_major,
             use_dynamic_sched=use_dynamic_sched,
+            allow_dynamic_sched=True,
             use_single_group_runtime_offsets=use_single_group_runtime_offsets,
             sf_fp8_dtype_override=sf_fp8_dtype_override,
             sf_vec_sizes=(16, 32),
@@ -1649,6 +1650,7 @@ def grouped_gemm_dglu_wrapper_sm100(
             sf_vec_size=sf_vec_size,
             situ_beta1=situ_beta1,
             situ_beta2=situ_beta2,
+            use_dynamic_sched=use_dynamic_sched,
         )
     # Hot-loop memo; same shape as the unfused and GLU wrappers. Everything from here to
     # execute() is derivation -- dtype resolution, DgluCall construction, normalization and

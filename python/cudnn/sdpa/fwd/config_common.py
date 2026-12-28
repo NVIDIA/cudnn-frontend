@@ -281,7 +281,7 @@ class TemplateParams:
     # column group over the 16 columns (16 warps, the pre-split body).  A template-cache axis like mma_2x2 (two coexisting renderings of one file);
     # APPEND-ONLY, default inert; every dense template declines a non-zero value together with the other qsa_* fields.
     qsa_softmax_groups: int = 0
-    # Additive attention bias (the graph's ``bias`` operand, ``[1|B, 1|H_q, S_q, S_kv]`` in the io dtype) on the Rubin
+    # Additive attention bias (the graph's ``bias`` operand, ``[1|B, 1|H_q, 1|S_q, S_kv]`` in the io dtype) on the Rubin
     # f16/bf16 d128-file tiles: 0 = none (every existing record renders byte-identically), 2 = the STREAMED ring (one bias
     # tile per kv tile through a ``bias_stages``-deep SMEM ring, any S_kv -- the fallback above the resident budget), 1 = the RESIDENT row-block --
     # the TMA-LDG warp loads the CTA's ``TILES_Q * TILE_M`` bias rows for its whole KV range into SMEM once per work
@@ -417,6 +417,9 @@ class TemplateParams:
     # (APPENDED) The batch-invariant D256 split's chunks per CTA pair: > 1 walks that many consecutive absolute chunks, each
     # stored raw at its own partial. 1 renders every record byte-identically.
     bi_walk_chunks: int = 1
+    # (APPENDED) An FP32 additive bias over half Q/K/V: 1 = the bias read from global memory (``bias_mode = 4``) loads FP32
+    # granules instead of the io dtype. 0 renders every record byte-identically.
+    bias_f32: int = 0
     # (APPENDED) Blackwell Thread-Block-Cluster Distributed Shared Memory (DSM) in-launch split-KV reduction on the D128
     # single-Q tile: eliminates global Partial O / Partial LSE workspace and the separate combine kernel launch.
     dsm_cluster: bool = False
@@ -493,6 +496,11 @@ def _validate_params(
         raise ValueError(f"{flavor}: dsm_cluster requires the D128 cga1 single-Q split tile without device_split, ragged_q, or batch-invariant")
     if k.runtime_split and (k.key_mask or k.kv_scale_th or k.dtype_kv == DTYPE_KV_NVFP4):
         raise ValueError(f"{flavor}: runtime_split binds no key mask or K/V side-scale pointers (NVFP4, kv_scale_th)")
+    if k.bias_f32:
+        from cudnn.sdpa.fwd.config_d128_family import BIAS_MODE_GMEM
+
+        if k.bias_mode != BIAS_MODE_GMEM:
+            raise ValueError(f"{flavor}: bias_f32 is the form of the bias read from global memory (bias_mode {BIAS_MODE_GMEM}); got bias_mode {k.bias_mode}")
     if k.device_split and not k.runtime_split:
         raise ValueError(f"{flavor}: device_split requires runtime_split")
     # Low-bit K/V is widened exactly into the half KV ring: FP8 or NVFP4 on the single-Q body, FP8 on the lookahead pair; the
@@ -659,7 +667,10 @@ def _validate_params(
         # box must never straddle a page, and the 128 B swizzle atom is 8 rows.
         p = k.page_size
         # Pages of 1 / 2 / 4 keys: the half D128 single-Q body (and the batch-invariant D64 one) gathers K / V with cp.async (TMA_GATHER).
-        small_page = p in (1, 2, 4) and k.cta_mma == 1 and ((flavor == "d128" and k.d_flavor == 128) or (flavor == "d64" and k.batch_invariant))
+        small_page = p in (1, 2, 4) and (
+            (k.cta_mma == 1 and ((flavor == "d128" and k.d_flavor == 128) or (flavor == "d64" and k.batch_invariant)))
+            or (flavor == "d256" and k.cta_mma == 2 and k.batch_invariant)
+        )
         if not small_page and (p < 8 or p % 8 != 0):
             raise ValueError(f"{flavor}: page_size must be a positive multiple of 8; got {p}")
         if (p < 128 and 128 % p != 0) or (p > 128 and p % 128 != 0):

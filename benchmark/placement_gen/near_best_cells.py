@@ -7,7 +7,8 @@
     python benchmark/placement_gen/near_best_cells.py verdicts <cells.json> --out verdicts.json   # in the tree under test
     python benchmark/placement_gen/near_best_cells.py study <study.json> [...] --out study_cells.json      # in the tree under test
     python benchmark/placement_gen/near_best_cells.py freeze <cells.json> <board>=<verdicts.json> [...] --studies study_cells.json --out fixture.json.gz
-    python benchmark/placement_gen/near_best_cells.py publish fixture.json.gz --out placement_cells.json.gz --private private_cells.json.gz
+    python benchmark/placement_gen/near_best_cells.py publish fixture.json.gz --out <shard dir> --private private_cells.json.gz
+    python benchmark/placement_gen/near_best_cells.py shard <fixture.json.gz or shard dir> --out <shard dir> [--base <its base>]
 
 ``extract`` reads a nightly run's 16-bit inference rows and training fwd / bwd rows that timed all three legs (``cudnn``
 backend only, ``cudnn_oss`` FROST only, ``cudnn_auto`` default dispatch) and maps each case to graph facts with the
@@ -17,6 +18,12 @@ leg the nightly's default measured; a cell that does not is an offline fact gap,
 cell prices a FROST verdict at the default's own FROST time when the nightly default ran FROST, else at ``cudnn_oss``.
 ``publish`` writes the checked-in fixture: cells of ``PUBLIC_CC`` parts only, without suite (model) names, timings as
 ratios to the cell's faster leg. Cells of other parts go to the private file, which stays off the public tree.
+
+The checked-in fixture is ``test/python/sdpa/frost/placement_cells/``: one JSON-lines shard per board and per study, its
+meta on the first line, one cell per line with sorted keys, lines in ``_cell_order`` (see ``read_fixture`` in the test).
+``shard X --out DIR`` rewrites DIR as X's shards. ``shard X --base B --out DIR`` instead applies the cell and meta edits that
+turn B into X onto DIR, so a branch whose edits were made on an older fixture (for example one ``.json.gz``) can carry them
+onto the current shards; it refuses when DIR no longer holds a cell the edits remove or replace.
 
 Every cell carries ``backend`` (the cuDNN version its backend leg was timed on) and ``fe`` (the frontend commit whose
 default FROST plan its FROST leg prices): a nightly's from its ``gpu_info.json``, a study's from the study JSON's
@@ -618,6 +625,138 @@ def freeze(cells_path, verdict_paths, out, studies=None):
 PUBLIC_CC = {(8, 0), (9, 0), (10, 0), (10, 3), (10, 7), (12, 0)}
 
 
+REPLAY_SHARD = "study_replay.jsonl"
+
+
+def _line(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def _cell_order(cell):
+    """Lines sort by shape, then the rest of the cell: a re-priced cell keeps its place, so edits to different cells of
+    one shard land on different lines."""
+    return (_line(cell["facts"]), cell["dir"], cell["train"], cell["backend"], _line(cell))
+
+
+def _shard_name(cell) -> str:
+    return cell["study"] if cell["board"] == "study" else cell["board"]
+
+
+def shard_files(data) -> dict:
+    """``{file name: text}`` of the fixture ``data`` (``{"meta", "cells"}``) as shards. Each head records its shard's cell
+    count (``cells``), which ``read_fixture`` checks, so a truncated shard fails to load."""
+    meta = data["meta"]
+    studies = meta.get("studies", {})
+    boards = {k: v for k, v in meta.items() if k not in ("studies", "study_replay")}
+    clash = set(studies) & (set(boards) | {REPLAY_SHARD[: -len(".jsonl")]})
+    assert not clash, f"study names that are also board names: {clash}"
+    by = collections.defaultdict(list)
+    for c in data["cells"]:
+        by[_shard_name(c)].append(c)
+    unknown = set(by) - set(studies) - set(boards)
+    assert not unknown, f"cells whose board or study has no meta: {unknown}"
+    files = {}
+    for name in sorted(set(by) | set(studies) | set(boards)):
+        assert re.fullmatch(r"[A-Za-z0-9_.-]+", name), name
+        head = dict(studies[name], study=name) if name in studies else dict(boards[name], board=name)
+        head["cells"] = len(by[name])
+        files[f"{name}.jsonl"] = "".join(_line(r) + "\n" for r in [head] + sorted(by[name], key=_cell_order))
+    if meta.get("study_replay"):
+        files[REPLAY_SHARD] = "".join(_line(r) + "\n" for r in sorted(set(meta["study_replay"])))
+    return files
+
+
+_HEAD_KEYS = {"board", "study", "cc", "sm", "cells"}
+
+
+def _is_shard(path, name) -> bool:
+    """Whether ``path`` is a shard this writer wrote: the replay shard holds only commit strings; any other is
+    ``<name>.jsonl`` whose first line is a head (only head keys, one of ``board`` / ``study`` naming ``name``), not a cell."""
+    try:
+        with open(path) as fh:
+            if name == REPLAY_SHARD:
+                return all(isinstance(json.loads(line), str) for line in fh if line.strip())
+            head = json.loads(fh.readline())
+    except (OSError, ValueError):
+        return False
+    if not (name.endswith(".jsonl") and isinstance(head, dict) and set(head) <= _HEAD_KEYS and "cells" in head):
+        return False
+    return ("board" in head) != ("study" in head) and f"{head.get('board') or head.get('study')}.jsonl" == name
+
+
+def write_shards(data, out_dir):
+    """Rewrite ``out_dir`` as the shards of ``data``; a shard ``data`` no longer has is removed. Refuses, before touching
+    anything, a fixture with no cells or a directory holding anything but shards."""
+    if not data["cells"]:
+        raise SystemExit("refusing to write a fixture with no cells")
+    files = shard_files(data)
+    present = sorted(os.listdir(out_dir)) if os.path.isdir(out_dir) else []
+    foreign = [name for name in present if not _is_shard(os.path.join(out_dir, name), name)]
+    if foreign:
+        raise SystemExit(f"{out_dir} holds entries that are not fixture shards; move them first: {foreign[:10]}")
+    os.makedirs(out_dir, exist_ok=True)
+    for name in present:  # only entries checked above, never one that appeared since
+        if name not in files:
+            os.remove(os.path.join(out_dir, name))
+    for name, text in files.items():
+        with open(os.path.join(out_dir, name), "w") as fh:
+            fh.write(text)
+    print(out_dir, len(files), "shards,", len(data["cells"]), "cells", file=sys.stderr)
+
+
+def read_fixture(path):
+    """The test's reader (``test_placement_near_best.read_fixture``): one definition of the format's read side."""
+    sys.path.insert(0, os.path.join(_HERE, "..", "..", "test", "python", "sdpa", "frost"))
+    import test_placement_near_best as nb
+
+    return nb.read_fixture(path)
+
+
+def apply_edits(base, edited, current):
+    """``current`` with the edits that turn ``base`` into ``edited``: cells (as lines, with multiplicity) removed or added,
+    board and study meta replaced, added or dropped, replay commits added. Cell counts are not compared (the writer
+    derives them). Raises on a removed cell ``current`` does not hold, on a board or study whose meta both sides changed,
+    and on one both sides added."""
+    lines = lambda d: collections.Counter(_line(c) for c in d["cells"])  # noqa: E731
+    gone, new, have = lines(base) - lines(edited), lines(edited) - lines(base), lines(current)
+    missing = gone - have
+    if missing:
+        raise SystemExit(f"{sum(missing.values())} cells the edits remove or replace are not in the current fixture (edited there too): {list(missing)[:5]}")
+    cells = have - gone + new
+    meta = json.loads(json.dumps(current["meta"]))
+    uncounted = lambda v: None if v is None else {k: x for k, x in v.items() if k != "cells"}  # noqa: E731
+    both = []
+    for key in ("studies", None):
+        old = base["meta"].get(key, {}) if key else {k: v for k, v in base["meta"].items() if k not in ("studies", "study_replay")}
+        mine = edited["meta"].get(key, {}) if key else {k: v for k, v in edited["meta"].items() if k not in ("studies", "study_replay")}
+        into = meta.setdefault("studies", {}) if key else meta
+        for k in set(old) | set(mine):
+            o, m, c = uncounted(old.get(k)), uncounted(mine.get(k)), uncounted(into.get(k))
+            if o == m:
+                continue
+            if c not in (o, m) or (o is None and c is not None):
+                both.append(k)  # the current fixture changed or added this board or study too (e.g. another branch's study)
+            elif m is not None:
+                into[k] = mine[k]
+            else:
+                into.pop(k, None)
+    if both:
+        raise SystemExit(f"boards or studies the edits change that the current fixture changed or added too: {sorted(both)}")
+    replay = set(meta.get("study_replay", [])) | (set(edited["meta"].get("study_replay", [])) - set(base["meta"].get("study_replay", [])))
+    if replay:
+        meta["study_replay"] = sorted(replay)
+    return {"meta": meta, "cells": [json.loads(line) for line in cells.elements()]}
+
+
+def shard(src, out_dir, base=None):
+    data = read_fixture(src)
+    if not data["cells"]:
+        raise SystemExit(f"{src} holds no fixture cells")
+    if base is not None:
+        data = apply_edits(read_fixture(base), data, read_fixture(out_dir))
+    write_shards(data, out_dir)
+
+
 def publish(frozen, out, private_out):
     data = json.load(gzip.open(frozen, "rt"))
     split = {True: [], False: []}
@@ -630,7 +769,7 @@ def publish(frozen, out, private_out):
             be=round(c["be"] / best, 4), fr=round(c["fr"] / best, 4), dflt=c["dflt"], plan=c["plan"], backend=c["backend"], fe=c["fe"], fe_timed=c["fe_timed"]
         )
         split[tuple(c["facts"]["device_cc"]) in PUBLIC_CC].append(cell)
-    for public, path in ((True, out), (False, private_out)):
+    for public, path in ((True, out), (False, private_out)):  # public: a shard directory; private: one .json.gz
         cells = split[public]
         boards = {c["board"] for c in cells}
         studies = collections.Counter(c["study"] for c in cells if "study" in c)
@@ -638,6 +777,9 @@ def publish(frozen, out, private_out):
         meta["studies"] = {k: dict(sm=v["sm"], cells=studies[k]) for k, v in data["meta"].get("studies", {}).items() if studies[k]}
         if studies:
             meta["study_replay"] = data["meta"].get("study_replay", [])
+        if public:
+            write_shards(dict(meta=meta, cells=cells), path)
+            continue
         with gzip.open(path, "wt") as fh:
             json.dump(dict(meta=meta, cells=cells), fh, separators=(",", ":"))
         print(path, len(cells), "cells", file=sys.stderr)
@@ -665,6 +807,10 @@ def main():
     pb.add_argument("frozen")
     pb.add_argument("--out", required=True)
     pb.add_argument("--private", required=True)
+    sh = sub.add_parser("shard")
+    sh.add_argument("src", help="a fixture: a shard directory or a .json.gz file")
+    sh.add_argument("--out", required=True, help="the shard directory to write")
+    sh.add_argument("--base", help="the fixture src was edited from: apply only those edits onto --out")
     a = p.parse_args()
     if a.cmd == "extract":
         extract(a.boards, a.out, a.fp8_facts)
@@ -672,6 +818,8 @@ def main():
         extract_studies(a.studies, a.out)
     elif a.cmd == "publish":
         publish(a.frozen, a.out, a.private)
+    elif a.cmd == "shard":
+        shard(a.src, a.out, a.base)
     elif a.cmd == "verdicts":
         verdicts(a.cells, a.out)
     else:

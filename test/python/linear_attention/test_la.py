@@ -5084,6 +5084,1442 @@ def test_gdp_open_chunk_spaced_rows_past_the_first_boundary(backend):
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("carried", ["row", "live-bytes"])
+@pytest.mark.parametrize(
+    "cuts",
+    [[4096], [8192], [9216], [8192, 10240], [9216, 10240, 10304], [64, 8128, 10368]],
+    ids=["first-piece", "on-the-first", "inside-a-piece", "boundaries", "mixed", "block-ends"],
+)
+def test_gdp_open_chunk_slot_moves_between_buffers(backend, cuts, carried):
+    """A sequence handed from one pair of slot buffers to another at 64-token cuts, as one rank of a context-parallel
+    run hands its span's end to the next: each span runs in buffers of its own that receive the slot's pool row and
+    its ``open_chunk`` row (the whole row, or its live bytes alone).  The spans' outputs joined, the last pool row and
+    the last live slot bytes are those of the one call over the sequence."""
+    length = 10400
+    case = step_case(seq_lens=[length], H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[length]], long=True)
+    outs, at, last = [], 0, None
+    for cut in cuts + [length]:
+        pool, chunk = new_slots(case, 1, long=True)
+        if at:
+            pool.copy_(last[3])
+            chunk.copy_(last[4] if carried == "row" else live_rows(case, last[4], [at]))
+        last = slot_run(case, None if at else state, [[cut]], slots=(pool, chunk), start=[at], long=True)
+        outs.append(last[0])
+        at = cut
+    assert_slot_bitwise(f"spans cut at {cuts}, slot carried by {carried}", (torch.cat(outs), last[1], last[2]), whole)
+
+
+def new_carry(case, rows):
+    """The two carry buffers of a span call of ``rows`` sequences: zero states and ``open_piece`` rows of ``PIECE_FILL``,
+    a finite value, so a row the call left and a row a refusal filled with NaN differ."""
+    state = torch.zeros(rows, case.HO, case.V, case.K, device="cuda")
+    return state, torch.full((rows, case.HO, 256, case.K), PIECE_FILL, device="cuda")
+
+
+PIECE_FILL = 5.0
+
+
+def piece_kept(piece) -> bool:
+    return bool((piece == PIECE_FILL).all())
+
+
+def span_call(case, spans, state, piece, *, on_device=False, walls=None, **kw):
+    """One span call over ``spans``, ``(sequence, first token, end token)`` runs of the packed case's sequences, from
+    the rows of ``state`` and ``piece``; ``on_device`` passes the positions as a CUDA tensor.  ``walls`` (a list): every
+    operand lies between 64 rows of another value, and the list receives each storage and its copy.  Returns ``O``."""
+    q, k, v, g, beta = thd_tensors(case)
+    n, bounds = case.n, case.cu.tolist()
+    rows = [(bounds[i] + a, bounds[i] + b) for i, a, b in spans]
+    cu = torch.tensor([0] + [b - a for a, b in rows], dtype=torch.int32, device="cuda").cumsum(0, dtype=torch.int32)
+    positions = [a for _, a, _ in spans]
+    if on_device:
+        positions = torch.tensor(positions, dtype=torch.int64, device="cuda")
+    operands = [torch.cat([t[a * r : b * r] for a, b in rows]) for t, r in ((q, 1), (k, n), (v, n), (g, 1), (beta, n))]
+    if walls is not None:
+        for i, t in enumerate(operands):
+            wide = torch.full((t.shape[0] + 128, *t.shape[1:]), 0.5, dtype=t.dtype, device="cuda")
+            wide[64:-64] = t
+            operands[i] = wide[64:-64]
+            walls.append((wide, wide.clone()))
+    o, back = op("gdp")(*operands, cu, n, initial_state=state, positions=positions, open_piece=piece, **{"batch_invariant": True, "call_invariant": True, **kw})
+    assert back is state
+    return o
+
+
+def slot_long_region(case, chunk_row):
+    """A long-size slot row's long region as fp32 ``[HO, 256, K]``: the layout of an ``open_piece`` row."""
+    from cudnn.linear_attention.frost.common.gdp_slot import LONG_BYTES, slot_tables
+
+    start = slot_tables(case.HK, case.HV, case.HO, True).long
+    return chunk_row[start : start + case.HO * LONG_BYTES].clone().view(torch.float32).view(case.HO, 256, case.K)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("on_device", [False, True], ids=["host-positions", "device-positions"])
+@pytest.mark.parametrize(
+    "cuts",
+    [[4096], [8192], [9216], [8192, 10240], [9216, 10240, 10304], [64, 8128, 10368]],
+    ids=["first-piece", "on-the-first", "inside-a-piece", "boundaries", "mixed", "block-ends"],
+)
+def test_gdp_span_calls_match_one_call(backend, cuts, on_device):
+    """A sequence run as span calls (``positions`` and ``open_piece`` without slots), cut at multiples of 64, each span
+    in buffers of its own that receive the rows the span in front left.  The outputs joined are the one call's bytes.
+    The state row a span leaves is the state at its last 64-token boundary, and past token 8192 its ``open_piece`` row
+    is the long region of a slot after a prefill of the same tokens."""
+    length = 10400
+    case = step_case(seq_lens=[length], H=2)
+    start = random_state(case)
+    plain = step_fwd(case, start, call_invariant=True)
+    outs, at, state, piece = [], 0, None, None
+    for cut in cuts + [length]:
+        last = (state, piece)
+        state, piece = new_carry(case, 1)
+        state.copy_(last[0] if at else start)
+        if at >= 8192:
+            piece.copy_(last[1])
+        outs.append(span_call(case, [(0, at, cut)], state, piece, on_device=on_device))
+        boundary = cut // 64 * 64
+        assert_bitwise(f"state row after tokens {at}..{cut}", state, step_fwd(window(case, 0, boundary), start, call_invariant=True)[1])
+        if boundary >= 8192:
+            slot = slot_run(case, start, [[cut]], long=True)
+            assert_bitwise(f"open_piece row after tokens {at}..{cut}", piece[0], slot_long_region(case, slot[4][0]))
+        at = cut
+    assert_bitwise(f"spans cut at {cuts}", torch.cat(outs), plain[0])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("on_device", [False, True], ids=["host-positions", "device-positions"])
+def test_gdp_span_calls_packed_spans_match_solo(backend, on_device):
+    """Spans of several sequences in one call (a span past the first boundary, whole short sequences, a one-token
+    sequence, a span inside the first piece), then the rest of each: every sequence's joined rows are the one call's,
+    and a span returns in a packed call the bytes and carry rows it returns alone."""
+    seq_lens = [10400, 300, 1, 9000]
+    case = step_case(seq_lens=seq_lens, H=2)
+    start = random_state(case)
+    plain = step_fwd(case, start, call_invariant=True)[0]
+    bounds = case.cu.tolist()
+    first = [(0, 0, 8192), (1, 0, 300), (2, 0, 1), (3, 0, 4096)]
+    second = [(3, 4096, 9000), (0, 8192, 10400)]
+    state_a, piece_a = new_carry(case, 4)
+    state_a.copy_(start)
+    o_a = span_call(case, first, state_a, piece_a, on_device=on_device)
+    state_b, piece_b = new_carry(case, 2)
+    state_b.copy_(state_a[[3, 0]])
+    piece_b[1].copy_(piece_a[0])
+    o_b = span_call(case, second, state_b, piece_b, on_device=on_device)
+    pieces = dict(zip([s[:2] for s in first], o_a.split([b - a for _, a, b in first]))) | dict(
+        zip([s[:2] for s in second], o_b.split([b - a for _, a, b in second]))
+    )
+    for i, length in enumerate(seq_lens):
+        joined = torch.cat([pieces[key] for key in sorted(pieces) if key[0] == i])
+        assert_bitwise(f"sequence {i} joined", joined, plain[bounds[i] : bounds[i + 1]])
+    for (i, a, b), row_state, row_piece, row_o in zip(second, state_b, piece_b, o_b.split([b - a for _, a, b in second])):
+        state, piece = new_carry(case, 1)
+        state.copy_(state_a[3 if i == 3 else 0])
+        if a >= 8192:
+            piece.copy_(piece_a[0])
+        solo = span_call(case, [(i, a, b)], state, piece, on_device=on_device)
+        assert_bitwise(f"sequence {i} span alone", solo, row_o)
+        assert_bitwise(f"sequence {i} state row alone", state[0], row_state)
+        if b // 64 * 64 >= 8192:
+            assert_bitwise(f"sequence {i} open_piece row alone", piece[0], row_piece)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_span_call_repeats_follow_the_carry(backend):
+    """A span call repeated with the same shapes past the launcher's recording threshold, from other carry rows and
+    other positions each time, returns each time the bytes of its own span."""
+    length = 9216 + 20 * 128
+    case = step_case(seq_lens=[length], H=2)
+    start = random_state(case)
+    plain = step_fwd(case, start, call_invariant=True)[0]
+    state, piece = new_carry(case, 1)
+    state.copy_(start)
+    assert_bitwise("first span", span_call(case, [(0, 0, 9216)], state, piece, on_device=True), plain[:9216])
+    for at in range(9216, length, 128):
+        assert_bitwise(f"span at {at}", span_call(case, [(0, at, at + 128)], state, piece, on_device=True), plain[at : at + 128])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize(
+    "seq_lens, cuts",
+    [([12288], [8192, 10240]), ([8192], [4096]), ([12288], [9216, 11264]), ([10304], [8192, 8256])],
+    ids=["boundaries", "first-piece", "inside-later-pieces", "boundary-then-block"],
+)
+def test_gdp_span_calls_backward_chains_the_default_op(backend, seq_lens, cuts):
+    """The backward of a run of span calls is the caller's: per span, last to first, the default op's forward from the
+    state the span was handed and its autograd backward, with the gradient of that state passed to the span in front
+    as its final-state gradient.  The gradients summed over the spans are those of the default op's one call to the
+    tolerance of two forwards that round differently, also in the tokens in front of each cut, where a chain that
+    drops the state gradient is far off; the gradient of the first span's state is the one call's.  No gradient
+    flows through ``open_piece``."""
+    length = seq_lens[0]
+    case = step_case(seq_lens=seq_lens, H=2)
+    start = random_state(case)
+    q, k, v, g, beta = thd_tensors(case)
+    n = case.n
+    set_seed(SEED + 11)
+    d_o = (torch.randn(length, case.HO, case.V, device="cuda") * 0.1).to(q.dtype)
+    kw = dict(batch_invariant=True, output_final_state=True)
+
+    def leaves(a, b):
+        return [t[a * r : b * r].detach().clone().requires_grad_(True) for t, r in ((q, 1), (k, n), (v, n), (g, 1), (beta, n))]
+
+    whole, seed = leaves(0, length), start.clone().requires_grad_(True)
+    o, _ = op("gdp")(*whole, case.cu, n, initial_state=seed, **kw)[:2]
+    *want, want_state = torch.autograd.grad(o, [*whole, seed], d_o)
+
+    handed, at = {0: start.clone()}, 0
+    state, piece = new_carry(case, 1)
+    state.copy_(start)
+    for cut in cuts + [length]:
+        span_call(case, [(0, at, cut)], state, piece, on_device=True)
+        handed[cut] = state.clone()
+        at = cut
+    edges = [0, *cuts, length]
+
+    def chained(pass_state_gradient):
+        got = [torch.zeros_like(t, dtype=torch.float32) for t in whole]
+        d_state = None
+        for a, b in reversed(list(zip(edges[:-1], edges[1:]))):
+            rows = leaves(a, b)
+            seed = handed[a].clone().requires_grad_(True)
+            cu = torch.tensor([0, b - a], dtype=torch.int32, device="cuda")
+            o_r, final = op("gdp")(*rows, cu, n, initial_state=seed, **kw)[:2]
+            outs, grads = ([o_r], [d_o[a:b]]) if d_state is None or not pass_state_gradient else ([o_r, final], [d_o[a:b], d_state])
+            *d_rows, d_state = torch.autograd.grad(outs, [*rows, seed], grads)
+            for total, part, r in zip(got, d_rows, (1, n, n, 1, n)):
+                total[a * r : b * r] += part.float()
+        return got, d_state
+
+    def error(a, b):
+        return float((a - b.float()).norm() / b.float().norm())
+
+    def near_cuts(t, r):
+        return torch.cat([t[(cut - 8) * r : cut * r] for cut in cuts])
+
+    got, d_state = chained(True)
+    dropped, _ = chained(False)
+    for name, a, b in zip(("q", "k", "v", "g", "beta"), got, want):
+        assert error(a, b) < 1e-2, f"d{name}: relative error {error(a, b):.3e} against the one call"
+    assert error(d_state, want_state) < 5e-2, f"d initial_state: relative error {error(d_state, want_state):.3e}"
+    for name, a, lost, b, r in zip(("k", "v"), got[1:3], dropped[1:3], want[1:3], (n, n)):
+        with_state, without = error(near_cuts(a, r), near_cuts(b, r)), error(near_cuts(lost, r), near_cuts(b, r))
+        assert (
+            with_state < 5e-2 and without > 4 * with_state
+        ), f"d{name} in the 8 tokens in front of each cut: {with_state:.3e} chained, {without:.3e} without the state gradient"
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_span_call_refusals(backend):
+    """What a span call refuses.  On the host, by name and before a kernel runs: positions that are negative, no
+    multiple of 64 or past the token range, q, g or beta off 16-byte alignment, a missing ``open_piece`` or ``initial_state``, ``state_indices``, a call without ``call_invariant``,
+    ``open_piece`` without positions or beside ``open_chunk``, carry buffers of another shape, and a carry buffer that
+    shares bytes with an operand.  On the device: such a position gives that sequence NaN rows and leaves the other
+    sequences' bytes and the spare rows; offsets that do not partition the call's tokens give every row NaN."""
+    seq_lens = [200, 130]
+    case = step_case(seq_lens=seq_lens, H=2)
+    start = random_state(case)
+    plain = step_fwd(case, start, call_invariant=True)[0]
+    q, k, v, g, beta = thd_tensors(case)
+    kw = dict(batch_invariant=True, call_invariant=True)
+
+    def carry():
+        state, piece = new_carry(case, 2)
+        state.copy_(start)
+        return state, piece
+
+    state, piece = carry()
+    for bad in ([32, 0], [-64, 0], [0, 1]):
+        with pytest.raises(ValueError, match="multiples of 64"):
+            op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, positions=bad, open_piece=piece, **kw)
+    for bad in ([2**31, 0], [0, 2**40], [2**63 - 64, 0]):
+        with pytest.raises(ValueError, match="at most"):
+            op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, positions=bad, open_piece=piece, **kw)
+    with pytest.raises(ValueError, match="open_piece"):
+        pool, chunk = new_slots(case, 2)
+        indices = torch.arange(2, dtype=torch.int32, device="cuda")
+        op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=pool, state_indices=indices, open_chunk=chunk, positions=[0, 0], open_piece=piece, **kw)
+    with pytest.raises(ValueError, match="span call"):
+        op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, positions=[0, 0], **kw)
+    with pytest.raises(ValueError, match="span call"):
+        op("gdp")(q, k, v, g, beta, case.cu, case.n, positions=[0, 0], open_piece=piece, **kw)
+    with pytest.raises(ValueError, match="span call"):
+        indices = torch.arange(2, dtype=torch.int32, device="cuda")
+        op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, state_indices=indices, positions=[0, 0], open_piece=piece, **kw)
+    with pytest.raises(ValueError, match="span call"):
+        op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, positions=[0, 0], open_piece=piece, batch_invariant=True)
+    with pytest.raises(ValueError, match="open_piece"):
+        op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, open_piece=piece, **kw)
+    for wrong_piece in (piece[:1], piece[:, :, :128], piece.half(), piece[:, :, :, ::2]):
+        with pytest.raises(ValueError, match="span call must be a contiguous, 16-byte aligned float32"):
+            op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, positions=[0, 0], open_piece=wrong_piece, **kw)
+    one = step_case(seq_lens=[200], H=2)
+    wide_state = torch.zeros(2, one.HO, one.V, one.K, device="cuda")[::2]
+    wide_piece = torch.full((2, one.HO, 256, one.K), float("nan"), device="cuda")[::2]
+    for kept, wrong in ((wide_state, dict(initial_state=wide_state)), (wide_piece, dict(open_piece=wide_piece))):
+        rows = dict(initial_state=torch.zeros(1, one.HO, one.V, one.K, device="cuda"), open_piece=torch.zeros(1, one.HO, 256, one.K, device="cuda")) | wrong
+        held = kept.clone()
+        with pytest.raises(ValueError, match="span call must be a contiguous, 16-byte aligned float32"):  # the host's wording, not the engine's
+            op("gdp")(*thd_tensors(one), one.cu, one.n, positions=[0], **rows, **kw)
+        assert_bitwise("a one-row carry buffer with a row stride of two rows is refused unwritten", kept, held)
+    wrong_states = (
+        (state[:1], ValueError, "initial_state must carry one state per sequence"),
+        (state.double(), TypeError, "initial_state must be torch.float32 or"),
+        (state.bfloat16(), ValueError, "initial_state of a span call must be a contiguous, 16-byte aligned float32"),
+    )
+    for wrong_state, error, message in wrong_states:
+        with pytest.raises(error, match=message):
+            op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=wrong_state, positions=[0, 0], open_piece=piece, **kw)
+    shared = torch.zeros(piece.numel() + state.numel() + 64, device="cuda")
+    aliased = shared[: piece.numel()].view_as(piece)
+    inside_g = shared[: g.numel()].view_as(g)
+    with pytest.raises(ValueError, match="alias"):
+        op("gdp")(q, k, v, inside_g, beta, case.cu, case.n, initial_state=state, positions=[0, 0], open_piece=aliased, **kw)
+    with pytest.raises(ValueError, match="alias"):
+        op("gdp")(q, k, v, inside_g, beta, case.cu, case.n, initial_state=shared[: state.numel()].view_as(state), positions=[0, 0], open_piece=piece, **kw)
+    with pytest.raises(ValueError, match="alias"):
+        op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=shared[64 : 64 + state.numel()].view_as(state), positions=[0, 0], open_piece=aliased, **kw)
+    for name, index in (("q", 0), ("g", 3), ("beta", 4)):
+        rows = [q, k, v, g, beta]
+        flat = torch.zeros(rows[index].numel() + 8, dtype=rows[index].dtype, device="cuda")
+        shift = 4 // rows[index].element_size()
+        rows[index] = flat[shift : shift + rows[index].numel()].view_as(rows[index]).copy_(rows[index])
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            op("gdp")(*rows, case.cu, case.n, initial_state=state, positions=[0, 0], open_piece=piece, **kw)
+    assert_bitwise("states untouched by the refused calls", state, start)
+    assert piece_kept(piece), "open_piece untouched by the refused calls"
+
+    other_state = step_fwd(window(sequence_window(case, 1, 2), 0, 128), start[1:2], call_invariant=True)[1]
+    for dtype in (torch.int64, torch.int32):
+        for bad in (32, -64, 2**31 - 64, 2**40, 2**63 - 64, -(2**63)):
+            if dtype == torch.int32 and abs(bad) >= 2**31:
+                continue
+            state, piece = new_carry(case, 4)
+            state[1:3].copy_(start)
+            spare = state.clone()
+            positions = torch.tensor([bad, 0], dtype=dtype, device="cuda")
+            o, _ = op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state[1:3], positions=positions, open_piece=piece[1:3], **kw)
+            assert torch.isnan(o[:200].float()).all(), bad
+            assert torch.isnan(state[1]).all() and torch.isnan(piece[1]).all(), f"the carry rows of the span refused at position {bad}"
+            assert_bitwise(f"the other sequence beside position {bad}", o[200:], plain[200:])
+            assert_bitwise(f"the other sequence's state row beside position {bad}", state[2:3], other_state)
+            for row in (0, 3):
+                assert_bitwise(f"spare state row {row}", state[row], spare[row])
+                assert piece_kept(piece[row]), f"spare open_piece row {row}"
+            assert piece_kept(piece[2]), f"the other sequence's open_piece row beside position {bad}"
+    for offsets in ([0, 200, 190], [0, 400, 330], [5, 200, 330], [0, 200, 329], [0, -5, 330]):
+        for dtype in (torch.int32, torch.int64):
+            state, piece = carry()
+            cu = torch.tensor(offsets, dtype=dtype, device="cuda")
+            zeros = torch.zeros(2, dtype=torch.int64, device="cuda")
+            got, _ = op("gdp")(q, k, v, g, beta, cu, case.n, initial_state=state, positions=zeros, open_piece=piece, **kw)
+            assert torch.isnan(got.float()).all(), offsets
+            assert torch.isnan(state).all() and torch.isnan(piece).all(), f"the carry rows of the call refused whole, {offsets}"
+
+
+def guarded(t):
+    """``t``'s values as a view inside flat storage with 64 elements of another value on both sides: ``(storage, view)``."""
+    fill = 0.5 if t.dtype.is_floating_point else 77
+    store = torch.full((t.numel() + 128,), fill, dtype=t.dtype, device=t.device)
+    store[64 : 64 + t.numel()] = t.reshape(-1)
+    return store, store[64 : 64 + t.numel()].view(t.shape)
+
+
+def guarded_span(case, gate="log"):
+    """The operands of one span call over the case's sequences from position 0, each inside guarded storage:
+    ``(views by name, storages by name, keywords)``.  ``gate``: ``log``, ``safe`` (with ``a_log`` and ``dt_bias``) or
+    ``linear``."""
+    q, k, v, g, beta = thd_tensors(case)
+    rows = dict(q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=case.cu, positions=torch.zeros(case.N, dtype=torch.int64, device="cuda"))
+    kw = dict(batch_invariant=True, call_invariant=True)
+    if gate == "safe":
+        set_seed(SEED + 3)
+        rows.update(g=torch.randn_like(g), a_log=torch.randn(case.HO, device="cuda") * 0.3, dt_bias=torch.randn(case.HO, device="cuda") * 0.3)
+        kw["safe_gate"] = True
+    elif gate == "linear":
+        rows["g"] = g.exp()
+        kw["gate_domain"] = "linear"
+    rows["initial_state"], rows["open_piece"] = random_state(case), torch.full((case.N, case.HO, 256, case.K), PIECE_FILL, device="cuda")
+    stores, views = {}, {}
+    for name, t in rows.items():
+        stores[name], views[name] = guarded(t)
+    return views, stores, kw
+
+
+def guarded_span_call(views, kw):
+    rows = dict(views)
+    leaves = [rows.pop(name) for name in ("q", "k", "v", "g", "beta", "cu_seqlens")]
+    return op("gdp")(*leaves, HOUSEHOLDER, **rows, **kw)[0]
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("gate", ["log", "safe", "linear"])
+def test_gdp_span_call_refuses_operands_of_other_extents(backend, gate):
+    """A span call holds every operand to the element type and the extents its graph declares, by name and before a
+    kernel runs: ``a_log`` / ``dt_bias`` of another length than the heads, ``g`` or beta with other columns, k or v in
+    another dtype than q's, k with other values per row than q's ``K``, v with other values per row than the state's
+    ``V`` (v at ``V = 64`` beside q and k at ``K = 128`` is the call), ``cu_seqlens`` of another rank, positions of
+    another length.
+    After each refusal every operand, both carry buffers and the elements on both sides of each hold their bytes; the
+    call with the operands as declared runs inside the same storage and leaves the elements around them."""
+    case = step_case(seq_lens=[64, 128], H=2)
+    views, stores, kw = guarded_span(case, gate)
+    kept = {name: store.clone() for name, store in stores.items()}
+    q, k, v, g, beta = (views[name] for name in ("q", "k", "v", "g", "beta"))
+    wrong = [
+        ("g", g[:, :1], ValueError, "g must be [192, 2]"),
+        ("g", torch.cat([g, g[:, :1]], 1), ValueError, "g must be [192, 2]"),
+        ("g", g[:-1], ValueError, "g must carry 192 rows"),
+        ("beta", beta[:, :1], ValueError, "beta must hold 2 values per row"),
+        ("beta", torch.cat([beta, beta], 1), ValueError, "beta must hold 2 values per row"),
+        ("k", k.half(), TypeError, "k must have q's dtype"),
+        ("v", v.half(), TypeError, "v must have q's dtype"),
+        ("q", q.half(), TypeError, "k must have q's dtype"),
+        ("k", k[..., :120], ValueError, "k must hold q's 128 values per row"),
+        ("v", v[..., :56], ValueError, "v holds 56 values per row and the rows of initial_state hold 64"),
+        ("cu_seqlens", views["cu_seqlens"].unsqueeze(1), ValueError, "cu_seqlens must be [N + 1] offsets"),
+        ("positions", views["positions"][:1], ValueError, "positions must be [N] = [2]"),
+    ]
+    for name in ("a_log", "dt_bias") if gate == "safe" else ():
+        t = views[name]
+        wrong += [(name, t[:1], ValueError, f"{name} must be [2]"), (name, torch.cat([t, t]), ValueError, f"{name} must be [2]")]
+        wrong += [(name, t.view(1, 2), ValueError, f"{name} must be [2]")]
+    for name, tensor, error, message in wrong:
+        held, view = guarded(tensor)
+        was = held.clone()
+        with pytest.raises(error, match=re.escape(message)):
+            guarded_span_call({**views, name: view}, kw)
+        assert_bitwise(f"the refused {name} {tuple(tensor.shape)} {tensor.dtype} and the elements around it", held, was)
+        for other, store in stores.items():
+            assert_bitwise(f"{other} and the elements around it after the refusal of {name} {tuple(tensor.shape)} {tensor.dtype}", store, kept[other])
+    o = guarded_span_call(views, kw)
+    assert bool(torch.isfinite(o.float()).all())
+    for name, store in stores.items():
+        assert_bitwise(f"the elements around {name} after the call", torch.cat([store[:64], store[-64:]]), torch.cat([kept[name][:64], kept[name][-64:]]))
+        if name not in ("initial_state", "open_piece"):
+            assert_bitwise(f"{name} after the call", store, kept[name])
+    assert not torch.equal(stores["initial_state"], kept["initial_state"]), "the call wrote its state rows"
+
+
+def declared_gdp_graph(operands, changes=()):
+    """A ``graph.gdp`` graph of a ``call_invariant`` forward under ``safe_gate`` that writes its state in place, declared
+    port by port as a caller of the graph API builds one: every port from the operand of its name, ``changes`` giving
+    other ``(dims, torch dtype)`` by port.  Returns ``(graph, ports by name, the node's outputs)``."""
+    from cudnn.linear_attention.ops.common import torch_dtype_to_cudnn
+
+    declared = {name: (tuple(t.shape), t.dtype) for name, t in operands.items()}
+    declared.update(changes)
+    graph = cudnn.pygraph()
+    kind = lambda dtype: cudnn.data_type.UINT8 if dtype == torch.uint8 else torch_dtype_to_cudnn(dtype)  # noqa: E731
+    ports = {name: graph.tensor([int(d) for d in dims], data_type=kind(dtype), name=name) for name, (dims, dtype) in declared.items()}
+    outputs = graph.gdp(
+        **ports, num_householder=HOUSEHOLDER, scale=operands["q"].shape[-1] ** -0.5, output_final_state=True, use_qk_l2norm=False,
+        batch_invariant=True, safe_gate=True, overwrite_initial_state=True, call_invariant=True, name="gdp",
+    )  # fmt: skip
+    return graph, ports, outputs
+
+
+def execute_declared(graph, ports, outputs, operands, out):
+    """Execute a :func:`declared_gdp_graph` on ``operands`` by port, with ``out`` as ``O`` and the state written in place."""
+    from cudnn.linear_attention.ops import gdp
+
+    pack = {ports[name]: operands[name] for name in ports}
+    pack[outputs[0]], pack[outputs[1]] = out, operands["initial_state"]
+    workspace, handle = gdp.make_execution_resources(graph, torch.device("cuda", torch.cuda.current_device()))
+    graph.execute(pack, workspace=workspace, handle=handle)
+    torch.cuda.synchronize()
+
+
+def of_shape(t, dims, dtype):
+    """``t``'s values cut, repeated or reshaped to ``dims`` in ``dtype``: a tensor that matches another declaration."""
+    if len(dims) != t.dim():
+        return t.reshape(dims).to(dtype)
+    for axis, (have, want) in enumerate(zip(t.shape, dims)):
+        t = t.narrow(axis, 0, want) if want <= have else torch.cat([t, t.narrow(axis, 0, want - have)], axis)
+    return t.to(dtype).contiguous()
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("call", ["span", "slot"])
+def test_gdp_direct_graph_refuses_declarations_that_are_not_the_calls(backend, monkeypatch, call):
+    """A graph built on ``graph.gdp`` runs none of the op's checks, and a tensor bound as its port declares passes the
+    binding checks: the engine's gate and the plan constructor hold the declarations themselves to q, v and
+    ``cu_seqlens``, by which the kernels index every operand.  ``a_log`` or ``dt_bias`` declared with one element for
+    two heads (read past its end at head 1 otherwise), with three, or with an axis more; ``g`` or beta with other
+    columns; ``cu_seqlens`` of two axes; k narrower than q; v in another dtype than q's; a state, an ``open_piece`` or
+    positions that are not the call's are declined by ``gdp_step_frost`` and refused by ``build_gdn``, by name.  The
+    graph executed with tensors of the declared extents raises before a launch, and every operand and the elements on
+    both sides of it keep their bytes.  The declarations of the call build, run inside their storage and write the
+    state rows (a span) or the slot rows."""
+    from cudnn.linear_attention.frost import gdn_engine
+    from cudnn.linear_attention.ops.common import select_plan
+
+    case = step_case(seq_lens=[64, 70] if call == "span" else [5, 9], H=2)
+    q, k, v, g, beta = thd_tensors(case)
+    set_seed(SEED + 3)
+    rows = dict(q=q, k=k, v=v, g=torch.randn_like(g), beta=beta, cu_seqlens=case.cu)
+    rows.update(a_log=torch.randn(case.HO, device="cuda") * 0.3, dt_bias=torch.randn(case.HO, device="cuda") * 0.3)
+    rows["positions"] = torch.zeros(case.N, dtype=torch.int64, device="cuda")
+    if call == "span":
+        rows.update(initial_state=random_state(case), open_piece=torch.full((case.N, case.HO, 256, case.K), PIECE_FILL, device="cuda"))
+    else:
+        pool, chunk = new_slots(case, 3)
+        rows.update(initial_state=pool, open_chunk=chunk, state_indices=torch.tensor([1, 0], dtype=torch.int32, device="cuda"))
+    rows["O"] = torch.zeros(q.shape[0], case.HO, case.V, dtype=q.dtype, device="cuda")
+    stores, views = {}, {}
+    for name, t in rows.items():
+        stores[name], views[name] = guarded(t)
+    out = views.pop("O")
+    kept = {name: store.clone() for name, store in stores.items()}
+    launched = []
+    inner = gdn_engine.CompiledGdn.run
+    monkeypatch.setattr(gdn_engine.CompiledGdn, "run", lambda self, *args, **kw: launched.append(1) or inner(self, *args, **kw))
+    T, R, N, HO, K, V = q.shape[0], k.shape[0], case.N, case.HO, case.K, case.V
+    heads, types = "g/beta must carry HO = max(q, v) heads (2)", "q/k/v dtypes must match"  # the gates in front of the operand rule
+    wrong = [
+        ("a_log", (1,), None, "a_log must be [2]", None),
+        ("dt_bias", (1,), None, "dt_bias must be [2]", None),
+        ("a_log", (3,), None, "a_log must be [2]", None),
+        ("dt_bias", (2, 1), None, "dt_bias must be [2]", None),
+        ("g", (T, 1), None, f"g must be [{T}, 2]", heads),
+        ("g", (T, 3), None, f"g must be [{T}, 2]", heads),
+        ("beta", (R, 1), None, "beta must hold 2 values per row", heads),
+        ("cu_seqlens", (N + 1, 1), None, "cu_seqlens must be [N + 1] offsets", None),
+        ("k", (R, 2, 120), None, "k must hold q's 128 values per row", None),
+        ("v", (R, 2, V), torch.float16, "v must have q's dtype", types),
+        ("initial_state", (views["initial_state"].shape[0], 1, V, K), None, "initial_state must be [", None),
+        ("positions", (1,), None, "positions must be int32 or int64 [N] = [2]", None),
+    ]
+    if call == "span":
+        wrong.append(("open_piece", (N, 1, 256, K), None, "open_piece must be fp32 [2, 2, 256, 128]", None))
+    for name, dims, dtype, message, gate in wrong:
+        tensor = of_shape(views[name], dims, dtype or views[name].dtype)
+        held, view = guarded(tensor)
+        was = held.clone()
+        bound = {**views, name: view}
+        change = {name: (dims, tensor.dtype)}
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="GdpStepFrostEngine: " + re.escape(gate or message)):
+            select_plan(declared_gdp_graph(views, change)[0], "gdp_step_frost")
+        with pytest.raises(ValueError, match=re.escape(message)):
+            gdn_engine.build_gdn(declared_gdp_graph(views, change)[0])
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+            execute_declared(*declared_gdp_graph(views, change), bound, out)
+        assert not launched, f"{name} declared {dims}: a launch ran"
+        assert_bitwise(f"the tensor bound as {name} {dims} and the elements around it", held, was)
+        for other, store in stores.items():
+            assert_bitwise(f"{other} and the elements around it after the refusal of {name} declared {dims}", store, kept[other])
+    built = declared_gdp_graph(views)
+    select_plan(declared_gdp_graph(views)[0], "gdp_step_frost")
+    gdn_engine.build_gdn(declared_gdp_graph(views)[0])
+    execute_declared(*built, views, out)
+    assert launched and bool(torch.isfinite(out.float()).all())
+    for name, store in stores.items():
+        assert_bitwise(f"the elements around {name} after the call", torch.cat([store[:64], store[-64:]]), torch.cat([kept[name][:64], kept[name][-64:]]))
+    written = "initial_state" if call == "span" else "open_chunk"
+    assert not torch.equal(stores[written], kept[written]), f"the call wrote its {written} rows"
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("call", ["stateless", "pool", "state"])
+def test_gdp_forward_refuses_operands_of_other_extents_on_every_call(backend, call):
+    """The op holds the operands of every forward call to the rule a span call's are held to, not only a span call's:
+    a stateless ``call_invariant`` call, a call on a state pool and a call from one state per sequence refuse
+    ``a_log`` / ``dt_bias`` of another length than the heads, ``g`` or beta with other columns, k or v in another dtype
+    than q's, k narrower than q and a state of other heads or rows than ``[HO, V, K]``, by name; every operand and the
+    elements around it keep their bytes, and the call as declared runs."""
+    case = step_case(seq_lens=[64, 70], H=2)
+    q, k, v, g, beta = thd_tensors(case)
+    set_seed(SEED + 3)
+    rows = dict(q=q, k=k, v=v, g=torch.randn_like(g), beta=beta, cu_seqlens=case.cu)
+    rows.update(a_log=torch.randn(case.HO, device="cuda") * 0.3, dt_bias=torch.randn(case.HO, device="cuda") * 0.3)
+    kw = dict(batch_invariant=True, safe_gate=True)
+    if call == "stateless":
+        kw.update(call_invariant=True, output_final_state=True)
+    elif call == "state":
+        rows["initial_state"] = random_state(case)
+        kw["output_final_state"] = True
+    else:
+        set_seed(SEED + 7)
+        rows.update(initial_state=torch.randn(3, case.HO, case.V, case.K, device="cuda"), state_indices=torch.tensor([1, 0], dtype=torch.int32, device="cuda"))
+    stores, views = {}, {}
+    for name, t in rows.items():
+        stores[name], views[name] = guarded(t)
+    kept = {name: store.clone() for name, store in stores.items()}
+
+    def run(operands):
+        operands = dict(operands)
+        leaves = [operands.pop(name) for name in ("q", "k", "v", "g", "beta", "cu_seqlens")]
+        return op("gdp")(*leaves, HOUSEHOLDER, **operands, **kw)[0]
+
+    g, beta, k, v = (views[name] for name in ("g", "beta", "k", "v"))
+    wrong = [
+        ("a_log", views["a_log"][:1], ValueError, "a_log must be [2]"),
+        ("dt_bias", torch.cat([views["dt_bias"]] * 2), ValueError, "dt_bias must be [2]"),
+        ("g", g[:, :1], ValueError, "g must be [134, 2]"),
+        ("beta", torch.cat([beta, beta], 1), ValueError, "beta must hold 2 values per row"),
+        ("k", k.half(), TypeError, "k must have q's dtype"),
+        ("v", v.half(), TypeError, "v must have q's dtype"),
+        ("k", k[..., :120], ValueError, "k must hold q's 128 values per row"),
+        ("cu_seqlens", views["cu_seqlens"].unsqueeze(1), ValueError, "cu_seqlens must be [N + 1] offsets"),
+    ]
+    if call == "pool":
+        wrong.append(("initial_state", views["initial_state"][:, :1], ValueError, "state_indices requires a pool of"))
+        wrong.append(("initial_state", torch.cat([views["initial_state"]] * 2, 1)[:, :3], ValueError, "initial_state must be [rows, 2, 64, 128]"))
+    elif call == "state":
+        wrong.append(("initial_state", views["initial_state"][:, :1], ValueError, "initial_state must be [2, 2, 64, 128]"))
+        wrong.append(("initial_state", views["initial_state"][:, :, :63], ValueError, "initial_state must be [2, 2, 64, 128]"))
+    for name, tensor, error, message in wrong:
+        held, view = guarded(tensor)
+        was = held.clone()
+        with pytest.raises(error, match=re.escape(message)):
+            run({**views, name: view})
+        assert_bitwise(f"the refused {name} {tuple(tensor.shape)} {tensor.dtype} and the elements around it", held, was)
+        for other, store in stores.items():
+            assert_bitwise(f"{other} and the elements around it after the refusal of {name} {tuple(tensor.shape)} {tensor.dtype}", store, kept[other])
+    o = run(views)
+    assert bool(torch.isfinite(o.float()).all())
+    for name, store in stores.items():
+        assert_bitwise(f"the elements around {name} after the call", torch.cat([store[:64], store[-64:]]), torch.cat([kept[name][:64], kept[name][-64:]]))
+
+
+GDP_NODE_ATTRIBUTES = (
+    "num_householder scale output_final_state use_qk_l2norm checkpoint_every_n_tokens checkpoint_after_block use_beta_sigmoid allow_neg_eigval "
+    "safe_gate gate_domain batch_invariant overwrite_initial_state input_context output_context qk_l2norm_eps call_invariant"
+).split()
+
+
+def redeclared_gdp_graph(held, override=False, changes=(), out_dims=None, on_port=(), types=(), typed=False):
+    """The GDP graph of the op's last call declared again port by port, as a caller of the graph API builds one:
+    ``(graph, ports by name with "O" and "final_state", operands by name as the op bound them)``.  ``changes`` gives
+    an input other ``(dims, element type)``; an output gets other dims through ``out_dims`` (the keyword of
+    ``graph.gdp``) or ``on_port`` (``set_dim`` on the returned port) and another element type through ``types``.
+    ``typed``: on a graph context that carries element types (fp16 for a graph tensor, fp32 for a virtual one)."""
+    (node,) = list(held["graph"].nodes)
+    uid = lambda t: getattr(t, "uid", t)  # noqa: E731
+    named = {uid(t): name for name, t in (*node.inputs.items(), *node.outputs.items()) if t is not None}
+    operands = {named[uid(port)]: tensor for port, tensor in held["pack"].items()}
+    kinds = dict(io_data_type=cudnn.data_type.HALF, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT) if typed else {}
+    graph = cudnn.pygraph(is_override_shape_enabled=True) if override else cudnn.pygraph(**kinds)
+    declared = {name: ([int(d) for d in t.dim], t.get_data_type()) for name, t in node.inputs.items() if t is not None}
+    declared.update(changes)
+    ports = {name: graph.tensor(list(dims), data_type=kind, name=name) for name, (dims, kind) in declared.items()}
+    attributes = {name: node.params.get(name) for name in GDP_NODE_ATTRIBUTES if node.params.get(name) is not None}
+    outputs = graph.gdp(**ports, **attributes, name="gdp", **({"out_dims": out_dims} if out_dims is not None else {}))
+    made = dict(zip(("O", "final_state"), outputs))
+    for name, dims in dict(on_port).items():
+        made[name].set_dim(list(dims)).set_stride([math.prod(dims[axis + 1 :]) for axis in range(len(dims))])
+    for name, kind in dict(types).items():
+        made[name].set_data_type(kind)
+    ports["O"] = outputs[0]
+    if "final_state" in operands:
+        ports["final_state"] = outputs[1]
+    return graph, ports, operands
+
+
+def execute_redeclared(graph, ports, operands, **overrides):
+    from cudnn.linear_attention.ops import gdp
+
+    workspace, handle = gdp.make_execution_resources(graph, torch.device("cuda", torch.cuda.current_device()))
+    graph.execute({ports[name]: operands[name] for name in ports}, workspace=workspace, handle=handle, **overrides)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("call", ["stateless", "pool", "train_states"])
+def test_gdp_call_invariant_graph_holds_the_bound_shapes_on_every_execute(backend, monkeypatch, call):
+    """A ``call_invariant`` graph of at most 8192 tokens built on ``graph.gdp`` and executed with ``O``, ``g`` or a
+    state bound with a row fewer than its port declares raises by name, as the graph's first execute and after it has
+    run: the kernels index every operand by the declared extents, so a final state of one sequence fewer would be
+    written past its end.  Every operand and the elements on both sides of it keep their bytes, and the graph bound
+    as declared runs inside the same storage."""
+    held = recorded_graph(monkeypatch)
+    case = step_case(seq_lens=[64, 70], H=2)
+    kw = dict(batch_invariant=True, call_invariant=True)
+    if call == "stateless":
+        kw["output_final_state"] = True
+    elif call == "pool":
+        set_seed(SEED + 7)
+        kw.update(initial_state=torch.randn(3, case.HO, case.V, case.K, device="cuda"), state_indices=torch.tensor([1, 0], dtype=torch.int32, device="cuda"))
+    else:
+        kw.update(output_final_state=True, train_states=train_buffer(case))
+    before = {id(t): t.clone() for t in kw.values() if isinstance(t, torch.Tensor)}  # the call writes its pool rows
+    op("gdp")(*op_args(case), **kw)
+    graph, ports, operands = redeclared_gdp_graph(held)
+    stores, views = {}, {}
+    for name, t in operands.items():
+        shared = next((first for first in views if operands[first] is t), None)  # the state written in place
+        stores[name], views[name] = (stores[shared], views[shared]) if shared else guarded(before.get(id(t), t))
+    states = [name for name in ("initial_state", "final_state") if name in views]
+    short = ["O", "g", states[-1]]
+    wrote = [name for name in ("O", *states, "train_states") if name in views]  # what the op's call left there is the reference
+    for stage in ("the first execute", "an execute after a run"):
+        kept = {name: store.clone() for name, store in stores.items()}
+        for name in short:
+            store, bound = guarded(torch.ones_like(views[name][:-1]))
+            was = store.clone()
+            group = [port for port in views if views[port] is views[name]]
+            message = f"({'|'.join(group)}) is {re.escape(str(list(bound.shape)))}, the plan was built for"
+            with pytest.raises(ValueError, match=message):
+                execute_redeclared(graph, ports, {port: bound if port in group else views[port] for port in views})
+            assert_bitwise(f"{stage}: the shorter {name} and the elements around it", store, was)
+            for port, held_store in stores.items():
+                assert_bitwise(f"{stage}: {port} and the elements around it after the refusal of a shorter {name}", held_store, kept[port])
+        for name in wrote:  # the bytes in front of the op's call where it read them, another value where it only wrote
+            first = before.get(id(operands[name]))
+            views[name].copy_(first) if first is not None else views[name].fill_(9.0)
+        execute_redeclared(graph, ports, views)
+        for name in wrote:
+            assert_bitwise(f"{stage}: {name} against the op's call", views[name], operands[name])
+        for name, store in stores.items():
+            assert_bitwise(f"the elements around {name} after the call", torch.cat([store[:64], store[-64:]]), torch.cat([kept[name][:64], kept[name][-64:]]))
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("call", ["stateless", "pool", "span", "slot", "train_states"])
+def test_gdp_direct_graph_refuses_output_declarations_that_are_not_the_calls(backend, monkeypatch, call):
+    """``graph.gdp`` keeps the dims a caller gives an output (``out_dims``, or ``set_dim`` on the port), and a tensor
+    of those dims passes every binding check, so the operand rule holds the outputs to their whole shape as it holds
+    the inputs: ``final_state`` is a row per sequence (the pool's rows with ``state_indices``) and ``O`` a row per
+    token.  A final state declared with one row for three sequences (the forward would store the others behind it),
+    with a row fewer or more, with an axis more or two axes as one, ``O`` with a token fewer, an axis more or two axes
+    as one, ``O`` in another element type than q's, a final state in another than its seed's, a pool without rows and
+    a ``train_states`` buffer below the block starts are declined by ``gdp_step_frost`` and refused by ``build_gdn``,
+    by name; the graph executed with a tensor of the declared dims raises before a launch, and every operand and the
+    elements on both sides of it keep their bytes.  An output whose dims were removed is refused by ``build_gdn``; the
+    graph infers the call's dims for it when it validates, and the plan refuses a one-row tensor bound to it.  The graph
+    as the call declares it returns the op's bytes."""
+    from cudnn.linear_attention.frost import gdn_engine
+    from cudnn.linear_attention.ops.common import select_plan
+
+    held = recorded_graph(monkeypatch)
+    case = step_case(seq_lens=[5, 9, 4] if call == "slot" else [64, 64, 70], H=2)
+    kw = dict(batch_invariant=True, call_invariant=True)
+    index = torch.tensor([3, 0, 1], dtype=torch.int32, device="cuda")
+    at = torch.zeros(case.N, dtype=torch.int64, device="cuda")
+    if call == "stateless":
+        kw["output_final_state"] = True
+    elif call == "pool":
+        set_seed(SEED + 7)
+        kw.update(initial_state=torch.randn(5, case.HO, case.V, case.K, device="cuda"), state_indices=index, output_final_state=True)
+    elif call == "span":
+        kw.update(initial_state=random_state(case), positions=at, open_piece=torch.full((case.N, case.HO, 256, case.K), PIECE_FILL, device="cuda"))
+    elif call == "slot":
+        pool, chunk = new_slots(case, 5)
+        kw.update(initial_state=pool, open_chunk=chunk, state_indices=index, positions=at)
+    else:
+        kw.update(output_final_state=True, train_states=train_buffer(case))
+    before = {id(t): t.clone() for t in kw.values() if isinstance(t, torch.Tensor)}
+    op("gdp")(*op_args(case), **kw)
+    graph, ports, operands = redeclared_gdp_graph(held)
+    stores, views = {}, {}
+    for name, t in operands.items():
+        shared = next((first for first in views if operands[first] is t), None)  # the state written in place
+        stores[name], views[name] = (stores[shared], views[shared]) if shared else guarded(before.get(id(t), t))
+    kept = {name: store.clone() for name, store in stores.items()}
+    launched = []
+    inner = gdn_engine.CompiledGdn.run
+    monkeypatch.setattr(gdn_engine.CompiledGdn, "run", lambda self, *args, **rest: launched.append(1) or inner(self, *args, **rest))
+    T, N, HO, V, K = operands["q"].shape[0], case.N, case.HO, case.V, case.K
+    rows = operands["initial_state"].shape[0] if "state_indices" in operands else N
+    final, out = [rows, HO, V, K], [T, HO, V]
+    whose = f"final_state must be {final}"
+    wrong = [
+        (dict(final_state=[1, HO, V, K]), whose),
+        (dict(final_state=[rows - 1, HO, V, K]), whose),
+        (dict(final_state=[rows + 1, HO, V, K]), whose),
+        (dict(final_state=[1, *final]), whose),
+        (dict(final_state=[rows * HO, V, K]), whose),
+        (dict(O=[T - 1, HO, V]), f"O must be {out}"),
+        (dict(O=[1, *out]), f"O must be {out}"),
+        (dict(O=[T, HO * V]), f"O must be {out}"),
+    ]
+    cells = [(dict(out_dims=dims), dims, message, True) for dims, message in wrong] + [(dict(on_port=dims), dims, message, True) for dims, message in wrong]
+    for how in ("out_dims", "on_port"):  # no dims: the graph infers the call's when it validates
+        cells.append(({how: dict(final_state=[])}, dict(final_state=[1, HO, V, K]), whose, None))
+        cells.append(({how: dict(O=[])}, dict(O=[1, HO, V]), f"O must be {out}", None))
+    if "initial_state" in operands:  # the support gates name the pair of state types in front of the rule
+        cells.append((dict(types=dict(final_state=cudnn.data_type.BFLOAT16)), {}, f"{whose} (", False))
+    if call == "stateless":  # offsets for no sequence beside the call's tokens
+        alone = dict(cu_seqlens=([1], cudnn.data_type.INT32))
+        cells.append((dict(changes=alone), dict(cu_seqlens=[1]), "cu_seqlens must be [N + 1] offsets in int32 or int64 (a sequence or more for", True))
+    if call == "pool":
+        none, text = dict(initial_state=([0, HO, V, K], cudnn.data_type.FLOAT)), f"initial_state must be [rows, {HO}, {V}, {K}] (rows of [HO, V, K], 1 or more)"
+        cells.append((dict(changes=none), dict(initial_state=[0, HO, V, K]), text, False))
+    if call == "train_states":
+        need = la_ops.gated_delta_product_train_state_slots(T, N)
+        few = dict(train_states=([need - 1, HO, V, K], cudnn.data_type.FLOAT))
+        cells.append((dict(changes=few), dict(train_states=[need - 1, HO, V, K]), f"train_states must be [rows, {HO}, {V}, {K}] with rows >= {need}", True))
+    for how, dims, message, named in cells:
+        if named is None:  # selected with the inferred dims, which the plan holds the one-row tensor to at execute
+            select_plan(redeclared_gdp_graph(held, **how)[0], "gdp_step_frost")
+        else:
+            with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="GdpStepFrostEngine: " + (re.escape(message) if named else "")):
+                select_plan(redeclared_gdp_graph(held, **how)[0], "gdp_step_frost")
+        with pytest.raises(ValueError, match=re.escape(message)):
+            gdn_engine.build_gdn(redeclared_gdp_graph(held, **how)[0])
+        bound, guards = dict(views), {}
+        for name, shape in dims.items():
+            guards[name], bound[name] = guarded(torch.zeros(shape, dtype=views[name].dtype, device="cuda"))
+        for name, kind in how.get("types", {}).items():
+            other = torch.float32 if kind == cudnn.data_type.FLOAT else torch.bfloat16
+            guards[name], bound[name] = guarded(torch.zeros(views[name].shape, dtype=other, device="cuda"))
+        was = {name: store.clone() for name, store in guards.items()}
+        built = redeclared_gdp_graph(held, **how)
+        with pytest.raises(ValueError if named is None else cudnn.cudnnGraphNotSupportedError):
+            execute_redeclared(built[0], built[1], bound)
+        assert named is None or not launched, f"{how}: a launch ran"
+        launched.clear()  # the plan's own refusal of a bound shape is raised inside run, in front of its launches
+        for name, store in guards.items():
+            assert_bitwise(f"the tensor bound as {name} under {how} and the elements around it", store, was[name])
+        for other, store in stores.items():
+            assert_bitwise(f"{other} and the elements around it after the refusal of {how}", store, kept[other])
+    wrote = [name for name in ("O", "initial_state", "final_state", "train_states", "open_chunk", "open_piece") if name in views]
+    for name in wrote:
+        first = before.get(id(operands[name]))
+        views[name].copy_(first) if first is not None else views[name].fill_(9.0)
+    kept = {name: store.clone() for name, store in stores.items()}
+    select_plan(redeclared_gdp_graph(held)[0], "gdp_step_frost")
+    gdn_engine.build_gdn(redeclared_gdp_graph(held)[0])
+    execute_redeclared(graph, ports, views)
+    assert launched
+    for name in wrote:
+        assert_bitwise(f"{name} of the graph as the call declares it against the op's call", views[name], operands[name])
+    for name, store in stores.items():
+        assert_bitwise(f"the elements around {name} after the call", torch.cat([store[:64], store[-64:]]), torch.cat([kept[name][:64], kept[name][-64:]]))
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("call", ["plain", "call_invariant"])
+def test_gdp_graph_on_a_typed_context_runs_with_the_outputs_left_untyped(backend, monkeypatch, call):
+    """A graph context may carry element types (``cudnn.pygraph(io_data_type=..., intermediate_data_type=...)``), and
+    the graph gives an output the caller left untyped the context's type when it validates.  That type is not a
+    declaration: a GDP graph built on such a context with bf16 q, k and v and with ``O`` and ``final_state`` as
+    ``graph.gdp`` returns them selects ``gdp_frost`` (``gdp_step_frost`` with ``call_invariant``) and returns the
+    bytes of the same graph on a context without types, which are the op's, inside the bound storage."""
+    from cudnn.linear_attention.ops.common import select_plan
+
+    held = recorded_graph(monkeypatch)
+    case = step_case(seq_lens=[64, 70], H=2)
+    kw = dict(batch_invariant=True, output_final_state=True, **(dict(call_invariant=True) if call == "call_invariant" else {}))
+    op("gdp")(*op_args(case), **kw)
+    engine = "gdp_step_frost" if call == "call_invariant" else "gdp_frost"
+    ran = {}
+    for typed in (False, True):
+        graph, ports, operands = redeclared_gdp_graph(held, typed=typed)
+        stores, views = {}, {}
+        for name, t in operands.items():
+            stores[name], views[name] = guarded(t)
+        for name in ("O", "final_state"):
+            views[name].fill_(9.0)
+        kept = {name: store.clone() for name, store in stores.items()}
+        select_plan(graph, engine)
+        if typed:  # a virtual tensor's type on this context, filled in when the graph validated
+            assert [ports[name].get_data_type() for name in ("O", "final_state")] == [cudnn.data_type.FLOAT] * 2
+        execute_redeclared(graph, ports, views)
+        ran[typed] = {name: views[name].clone() for name in ("O", "final_state")}
+        for name, store in stores.items():
+            around = torch.cat([store[:64], store[-64:]]), torch.cat([kept[name][:64], kept[name][-64:]])
+            assert_bitwise(f"the elements around {name}, typed context {typed}", *around)
+            if name not in ("O", "final_state"):
+                assert_bitwise(f"{name} after the call, typed context {typed}", store, kept[name])
+    for name in ("O", "final_state"):
+        assert_bitwise(f"{name} of the graph on the typed context against the untyped one", ran[True][name], ran[False][name])
+        assert_bitwise(f"{name} of the graph on the typed context against the op's call", ran[True][name], operands[name])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_plan_without_call_invariant_serves_an_override_to_fewer_tokens(backend, monkeypatch):
+    """A ``batch_invariant`` GDP graph without ``call_invariant``, built with shape overrides enabled and executed with
+    overrides that name fewer tokens on every operand over the buffers it was built for, returns the bytes of a graph
+    built for those tokens and leaves the rows behind them, and the elements around every operand, as they were."""
+    held = recorded_graph(monkeypatch)
+    case = step_case(seq_lens=[64, 70], H=2)
+    state = random_state(case)
+    step_fwd(case, state.clone())
+    graph, ports, operands = redeclared_gdp_graph(held, override=True)
+    tokens, rows = 64 + 30, (64 + 30) * HOUSEHOLDER
+    cu = torch.tensor([0, 64, tokens], dtype=torch.int32, device="cuda")
+    q, k, v, g, beta = (operands[name] for name in ("q", "k", "v", "g", "beta"))
+    want = op("gdp")(
+        q[:tokens], k[:rows], v[:rows], g[:tokens], beta[:rows], cu, HOUSEHOLDER, initial_state=state.clone(), batch_invariant=True, output_final_state=True
+    )
+    bound = {**operands, "cu_seqlens": cu, "initial_state": state.clone(), "O": torch.full_like(operands["O"], 9.0)}
+    in_place = operands["final_state"] is operands["initial_state"]
+    bound["final_state"] = bound["initial_state"] if in_place else torch.zeros_like(operands["final_state"])
+    stores, views = {}, {}
+    for name, t in bound.items():
+        shared = next((first for first in views if bound[first] is t), None)
+        stores[name], views[name] = (stores[shared], views[shared]) if shared else guarded(t)
+    kept = {name: store.clone() for name, store in stores.items()}
+    shapes = {"q": q[:tokens].shape, "k": k[:rows].shape, "v": v[:rows].shape, "g": g[:tokens].shape, "beta": beta[:rows].shape, "O": (tokens, case.HO, case.V)}
+    dense = lambda shape: [math.prod(shape[axis + 1 :]) for axis in range(len(shape))]  # noqa: E731
+    overrides = dict(override_uids=[getattr(ports[name], "uid", ports[name]) for name in shapes], override_shapes=[list(shape) for shape in shapes.values()])
+    execute_redeclared(graph, ports, views, **overrides, override_strides=[dense(shape) for shape in shapes.values()])
+    assert_bitwise("O of the override against the graph built for its tokens", views["O"][:tokens], want[0])
+    assert_bitwise("the final state", views["final_state"], want[1])
+    assert_bitwise("the rows of O behind the override's tokens", views["O"][tokens:], torch.full_like(views["O"][tokens:], 9.0))
+    for name, store in stores.items():
+        assert_bitwise(f"the elements around {name}", torch.cat([store[:64], store[-64:]]), torch.cat([kept[name][:64], kept[name][-64:]]))
+        if name not in ("O", "final_state", "initial_state"):
+            assert_bitwise(f"{name} after the call", store, kept[name])
+
+
+def zero_stride_view(target, like):
+    """Row 0 of ``like`` stored in ``target``'s first bytes and expanded over ``like``'s rows with a zero stride."""
+    row = like[:1]
+    base = target.view(-1).view(torch.uint8)[: row.numel() * row.element_size()].view(like.dtype).view(row.shape)
+    base.copy_(row)
+    return base.expand(like.shape)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_span_call_refuses_a_zero_stride_operand_that_views_the_carry(backend):
+    """k, v or beta given as a zero-stride (expanded) view of bytes of ``initial_state`` or ``open_piece`` is refused
+    by name although the launch reads a dense copy of it: the overlap check holds the operands as given.  Both carry
+    buffers, the operands and the elements around each hold their bytes."""
+    case = step_case(seq_lens=[64], H=2)
+    for name in ("k", "v", "beta"):
+        for target in ("initial_state", "open_piece"):
+            views, stores, kw = guarded_span(case)
+            view = zero_stride_view(views[target], views[name])
+            kept = {other: store.clone() for other, store in stores.items()}
+            with pytest.raises(ValueError, match=f"{target} must not alias {name}"):
+                guarded_span_call({**views, name: view}, kw)
+            for other, store in stores.items():
+                assert_bitwise(f"{other} and the elements around it, {name} a view of {target}", store, kept[other])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_refuses_a_zero_stride_operand_that_views_the_slots(backend):
+    """k, v or beta given as a zero-stride (expanded) view of bytes of the state pool or of ``open_chunk`` is refused
+    by name, as in a span call; the pool, the slot rows and the elements around both hold their bytes."""
+    case = step_case(seq_lens=[64], H=2)
+    rows = dict(zip(("q", "k", "v", "g", "beta"), thd_tensors(case)))
+    index, at = torch.zeros(1, dtype=torch.int32, device="cuda"), torch.zeros(1, dtype=torch.int64, device="cuda")
+    for name in ("k", "v", "beta"):
+        for target in ("initial_state", "open_chunk"):
+            pool, chunk = new_slots(case, 2)
+            stores, slots = {}, {}
+            for label, t in (("initial_state", pool), ("open_chunk", chunk)):
+                stores[label], slots[label] = guarded(t)
+            view = zero_stride_view(slots[target], rows[name])
+            kept = {label: store.clone() for label, store in stores.items()}
+            leaves = [view if label == name else t for label, t in rows.items()]
+            with pytest.raises(ValueError, match=f"{target} must not alias {name}"):
+                op("gdp")(*leaves, case.cu, case.n, state_indices=index, positions=at, batch_invariant=True, call_invariant=True, **slots)
+            for label, store in stores.items():
+                assert_bitwise(f"{label} and the elements around it, {name} a view of {target}", store, kept[label])
+
+
+def test_gdp_span_call_open_piece_follows_the_earlier_parameters():
+    """``open_piece`` is the last parameter of ``gated_delta_product`` and of the state-overwriting op, so every
+    parameter in front of it keeps the position it had: a positional ``train_states`` or ``num_accepted_tokens``
+    binds as before."""
+    import inspect
+
+    earlier = (
+        "q k v g beta cu_seqlens num_householder scale initial_state output_final_state use_qk_l2norm_in_kernel batch_invariant "
+        "use_beta_sigmoid_in_kernel allow_neg_eigval safe_gate gate_domain a_log dt_bias checkpoint_every_n_tokens checkpoint_dtype plan_name "
+        "overwrite_initial_state state_indices preceding_state_update preceding_transition context checkpoint_after_block output_context "
+        "qk_l2norm_eps call_invariant open_chunk positions train_states num_accepted_tokens"
+    ).split()
+    assert list(inspect.signature(la_ops.gated_delta_product).parameters) == earlier + ["open_piece"]
+    earlier = (
+        "q k v g beta cu_seqlens num_householder scale initial_state use_qk_l2norm_in_kernel batch_invariant use_beta_sigmoid_in_kernel "
+        "allow_neg_eigval safe_gate gate_domain a_log dt_bias checkpoint_every_n_tokens checkpoint_dtype plan_name state_indices "
+        "output_final_state context checkpoint_after_block qk_l2norm_eps call_invariant open_chunk positions num_accepted_tokens"
+    ).split()
+    schema = torch.ops.cudnn.gated_delta_product_fwd_overwrite_state.default._schema
+    assert [argument.name for argument in schema.arguments] == earlier + ["open_piece"]
+    fake = importlib.import_module("cudnn.linear_attention.ops.gdp").gdp_fwd_overwrite_state_fake
+    assert list(inspect.signature(fake).parameters) == earlier + ["open_piece"]
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_span_call_graph_executed_directly_refuses_other_operands(backend, monkeypatch):
+    """The graph of a span call executed itself, without the op's checks, raises before a kernel runs for a carry
+    buffer of another extent, element type, row stride or alignment, for fewer or narrower positions and for any shape
+    override; the rows around every replacement, the output and the bound carry keep their bytes.  Executed with its
+    own operands it returns the op's bytes."""
+    from cudnn.linear_attention.ops import gdp
+
+    case = step_case(seq_lens=[264, 136], H=2)
+    q, k, v, g, beta = thd_tensors(case)
+    start = random_state(case)
+    state, piece = new_carry(case, 2)
+    state.copy_(start)
+    positions = torch.zeros(2, dtype=torch.int64, device="cuda")
+    original = gdp.cudnn.pygraph
+    monkeypatch.setattr(gdp.cudnn, "pygraph", lambda *args, **kwargs: original(*args, is_override_shape_enabled=True, **kwargs))
+    held = recorded_graph(monkeypatch)
+    try:
+        o, _ = op("gdp")(
+            q, k, v, g, beta, case.cu, case.n, initial_state=state, positions=positions, open_piece=piece, batch_invariant=True, call_invariant=True
+        )
+        want, after = o.clone(), state.clone()
+        state.copy_(start)
+        piece.fill_(PIECE_FILL)
+        guard_state = torch.full((4, *state.shape[1:]), 3.0, device="cuda")
+        guard_piece = torch.full((4, *piece.shape[1:]), 5.0, device="cuda")
+        flat_state = torch.full((state.numel() + 8,), 3.0, device="cuda")
+        flat_piece = torch.full((piece.numel() + 8,), 5.0, device="cuda")
+        guards = (guard_state, guard_piece, flat_state, flat_piece)
+        bound, dense = "must be bound as", "16-byte aligned"
+        swaps = {
+            "one state row": (state, guard_state[1:2], f"initial_state {bound}"),
+            "one piece row": (piece, guard_piece[1:2], f"open_piece {bound}"),
+            "a narrower piece": (piece, guard_piece[1:3, :, :128], f"open_piece {bound}"),
+            "state rows two apart": (state, guard_state[::2], f"initial_state of a span call must be dense and {dense}"),
+            "piece rows two apart": (piece, guard_piece[::2], f"open_piece must be dense and {dense}"),
+            "a bf16 state": (state, guard_state[1:3].bfloat16(), f"initial_state {bound}"),
+            "an fp16 piece": (piece, guard_piece[1:3].half(), f"open_piece {bound}"),
+            "a state 4 bytes off alignment": (state, flat_state[1 : 1 + state.numel()].view_as(state), f"buffer for 'initial_state' needs {dense}"),
+            "a piece 4 bytes off alignment": (piece, flat_piece[1 : 1 + piece.numel()].view_as(piece), f"open_piece must be dense and {dense}"),
+            "one position": (positions, positions[:1], f"positions {bound}"),
+            "int32 positions": (positions, positions.int(), f"positions {bound}"),
+        }
+        for label, (old, new, message) in swaps.items():
+            with pytest.raises(ValueError, match=message):
+                execute_recorded(held, [(old, new)])
+            assert all(bool((t == t.flatten()[0]).all()) for t in guards), label
+            assert_bitwise(f"the output after {label}", o, want)
+            assert_bitwise(f"the bound state after {label}", state, start)
+            assert piece_kept(piece), label
+        (port,) = [port for port, tensor in held["pack"].items() if tensor is o]
+        own = dict(override_uids=[getattr(port, "uid", port)], override_shapes=[list(o.shape)], override_strides=[list(o.stride())])
+        few = torch.ones(o.shape[0] - 8, *o.shape[1:], dtype=o.dtype, device="cuda")
+        for bound in (torch.empty_like(o), few):
+            with pytest.raises(ValueError, match="a span call takes each operand's extents from the buffer bound, so execute-time shape or stride overrides"):
+                execute_recorded(held, [(o, bound)], **own)
+        assert bool((few == 1).all())
+        assert_bitwise("the bound state after the overrides", state, start)
+        o.zero_()
+        execute_recorded(held, [])
+        assert_bitwise("the graph executed with its own operands", o, want)
+        assert_bitwise("its state row", state, after)
+    finally:
+        gdp.fprop_cache.pop(next(key for key, (graph, _) in gdp.fprop_cache.items() if graph is held["graph"]))
+
+
+def span_producers():
+    """A torch tensor and the same storage as an object that speaks DLPack only or the CUDA array interface only."""
+    return {
+        "torch": lambda t: t,
+        "dlpack": lambda t: SimpleNamespace(__dlpack__=t.__dlpack__, __dlpack_device__=t.__dlpack_device__),
+        "array interface": lambda t: SimpleNamespace(__cuda_array_interface__=t.__cuda_array_interface__),
+    }
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_span_call_direct_graph_refuses_carry_buffers_of_another_size(backend, monkeypatch):
+    """A span graph executed directly takes ``open_piece`` and ``initial_state`` as it declares them, as a slot graph
+    takes its slot rows and pool.  Storage that holds more than the declaration (rows twice as long, more rows) would
+    run at the declared row pitch, across the caller's rows; a view of another shape or axis order (other extents with
+    as many elements, one row of elements, an axis more) would be read as the declaration; rows that share bytes or
+    lie apart are not the dense rows the chain addresses; and a carry buffer must not share bytes with the other one,
+    an input or the output.  Each is refused before a kernel runs, as a torch tensor, a DLPack object and an array
+    interface object, with nothing written to the storage, around it or to the plan's own buffers.  The declared rows
+    inside larger storage run and return the op's bytes; a bare address states no size and is taken as given."""
+    recorded = recorded_graph(monkeypatch)
+    case = step_case(seq_lens=[8320, 130], H=2)
+    q, k, v, g, beta = thd_tensors(case)
+    start = random_state(case)
+    state, piece = new_carry(case, 2)
+    state.copy_(start)
+    positions = torch.zeros(2, dtype=torch.int64, device="cuda")
+    o, _ = op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, positions=positions, open_piece=piece, batch_invariant=True, call_invariant=True)
+    want = o.clone(), state.clone(), piece.clone()
+    assert torch.isfinite(piece[0]).all() and not piece_kept(piece[0]) and piece_kept(piece[1]), "the span past token 8192 wrote its open_piece row"
+    H, K, V, T = case.HO, case.K, case.V, q.shape[0]
+    row, state_row = H * 256 * K, H * V * K
+    piece_shape, state_shape = tuple(piece.shape), tuple(state.shape)
+
+    def reset():
+        state.copy_(start)
+        piece.fill_(PIECE_FILL)
+        o.zero_()
+
+    def untouched():
+        return torch.equal(state, start) and piece_kept(piece) and not bool(o.float().abs().sum())
+
+    def refusal(swaps):
+        try:
+            execute_recorded(recorded, swaps)
+        except ValueError as error:
+            return str(error)
+        return "(the graph ran)"
+
+    more, view = "is bound to storage of", "is bound through a view of another shape or axis order"
+    dense = "must be dense and 16-byte aligned"
+    shaped = (
+        ("open_piece rows twice as long", piece, 4 * row, lambda t: t.view(2, H, 512, K), f"open_piece {more}"),
+        ("open_piece of four rows", piece, 4 * row, lambda t: t.view(4, H, 256, K), f"open_piece {more}"),
+        ("open_piece as one row of elements", piece, 2 * row, lambda t: t, f"open_piece {view}"),
+        ("open_piece with an axis more", piece, 2 * row, lambda t: t.view(1, *piece_shape), f"open_piece {view}"),
+        ("open_piece under another shape", piece, 2 * row, lambda t: t.view(2, H, 128, 2 * K), f"open_piece {view}"),
+        ("open_piece with its sequence and head axes swapped", piece, 2 * row, lambda t: t.view(H, 2, 256, K).transpose(0, 1), f"open_piece {dense}"),
+        ("open_piece rows that share bytes", piece, 2 * row, lambda t: t.as_strided(piece_shape, (row // 2, 256 * K, K, 1)), f"open_piece {dense}"),
+        ("open_piece rows two apart", piece, 4 * row, lambda t: t.as_strided(piece_shape, (2 * row, 256 * K, K, 1)), f"open_piece {dense}"),
+        ("open_piece of one row", piece, row, lambda t: t.view(1, H, 256, K), "open_piece must be bound as"),
+        ("initial_state rows twice as long", state, 4 * state_row, lambda t: t.view(2, H, 2 * V, K), f"initial_state {more}"),
+        ("initial_state of four rows", state, 4 * state_row, lambda t: t.view(4, H, V, K), f"initial_state {more}"),
+        ("initial_state as one row of elements", state, 2 * state_row, lambda t: t, f"initial_state {view}"),
+        ("initial_state with an axis more", state, 2 * state_row, lambda t: t.view(1, *state_shape), f"initial_state {view}"),
+        ("initial_state under another shape", state, 2 * state_row, lambda t: t.view(2, H, K, V), f"initial_state {view}"),
+        (
+            "initial_state with its sequence and head axes swapped",
+            state,
+            2 * state_row,
+            lambda t: t.view(H, 2, V, K).transpose(0, 1),
+            f"initial_state of a span call {dense}",
+        ),
+        (
+            "initial_state rows that share bytes",
+            state,
+            2 * state_row,
+            lambda t: t.as_strided(state_shape, (state_row // 2, V * K, K, 1)),
+            f"initial_state of a span call {dense}",
+        ),
+        ("initial_state of one row", state, state_row, lambda t: t.view(1, H, V, K), "initial_state must be bound as"),
+    )
+    guard = 4096
+    for kind, producer in span_producers().items():
+        for name, bound, count, shape, message in shaped:
+            reset()
+            base = torch.full((count + 2 * guard,), 0.25, device="cuda")
+            said = refusal([(bound, producer(shape(base[guard:-guard])))])
+            assert bool((base == 0.25).all()), f"{name} as {kind}: the storage and the elements around it ({said})"
+            assert message in said, f"{name} as {kind}: {said}"
+            assert untouched(), f"{name} as {kind}: the plan's own buffers"
+        # carry buffers that share bytes with each other, with an input and with the output
+        reset()
+        base = torch.full((2 * row + 2 * state_row + T * H * K + 2 * guard,), 0.25, device="cuda")
+        inside = base[guard:-guard]
+        own_state = inside[: 2 * state_row].view(state_shape)
+        own_state.copy_(start)
+        held = base.clone()
+        shares = (
+            ("open_piece and initial_state", [(state, own_state), (piece, inside[2 * state_row - 64 :][: 2 * row].view(piece_shape))], "open_piece is written"),
+            (
+                "open_piece and q",
+                [(piece, inside[: 2 * row].view(piece_shape)), (q, inside[2 * row - 64 :][: T * H * K // 2].view(q.dtype).view(q.shape))],
+                "open_piece",
+            ),
+            (
+                "initial_state and the output",
+                [(state, own_state), (o, inside[2 * state_row - 64 :][: T * H * V // 2].view(o.dtype).view(o.shape))],
+                "initial_state",
+            ),
+        )
+        for name, swaps, message in shares:
+            said = refusal([(old, producer(new) if old is state or old is piece else new) for old, new in swaps])
+            assert f"{message}" in said and "span kernels and must not share bytes" in said, f"{name} sharing bytes as {kind}: {said}"
+            assert torch.equal(base, held) and untouched(), f"{name} sharing bytes as {kind}: nothing is written"
+    # the declared rows inside larger storage, and a bare address
+    for bound, inner in ((piece, lambda t: t), (piece, lambda t: t.data_ptr())):
+        reset()
+        base = torch.full((2 * row + 2 * guard,), 0.25, device="cuda")
+        rows = base[guard:-guard].view(piece_shape)
+        rows.fill_(float("nan"))
+        execute_recorded(recorded, [(bound, inner(rows))])
+        assert_bitwise("the declared open_piece rows inside larger storage: o", o, want[0])
+        assert_bitwise("the declared open_piece rows inside larger storage: the state rows", state, want[1])
+        assert_bitwise("the declared open_piece rows inside larger storage: the row of the span past token 8192", rows[0], want[2][0])
+        assert bool((base[:guard] == 0.25).all()) and bool((base[-guard:] == 0.25).all()), "the elements around the rows"
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_span_call_takes_no_window_counts(backend):
+    """``num_accepted_tokens`` (a window call on slots) beside ``open_piece`` is refused by name: by the op before a
+    kernel runs, with the carry unwritten, by the engine's gate and by the plan for a graph built on ``graph.gdp``."""
+    from cudnn.linear_attention.frost.gdn_engine import build_gdn
+    from cudnn.linear_attention.ops.common import select_plan, torch_dtype_to_cudnn
+
+    case = step_case(seq_lens=[200, 130], H=2)
+    q, k, v, g, beta = thd_tensors(case)
+    start = random_state(case)
+    state, piece = new_carry(case, 2)
+    state.copy_(start)
+    counts = torch.ones(2, dtype=torch.int32, device="cuda")
+    kw = dict(batch_invariant=True, call_invariant=True)
+    for positions in ([0, 0], torch.zeros(2, dtype=torch.int64, device="cuda")):
+        with pytest.raises(ValueError, match="open_piece cannot combine with num_accepted_tokens"):
+            op("gdp")(q, k, v, g, beta, case.cu, case.n, initial_state=state, positions=positions, open_piece=piece, num_accepted_tokens=counts, **kw)
+    with pytest.raises(ValueError, match="open_piece cannot combine with num_accepted_tokens"):
+        run_gdp = importlib.import_module("cudnn.linear_attention.ops.gdp").run_gdp_fwd
+        run_gdp(
+            q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=case.cu, num_householder=case.n, scale=1.0, initial_state=state, batch_invariant=True,
+            output_final_state=True, final_state_out=state, call_invariant=True, positions=torch.zeros(2, dtype=torch.int64, device="cuda"),
+            open_piece=piece, num_accepted_tokens=counts,
+        )  # fmt: skip
+    assert_bitwise("the state rows after the refusals", state, start)
+    assert piece_kept(piece)
+
+    size = la_ops.gated_delta_product_open_chunk_size(case.H, case.HV, case.HK)
+    kinds = cudnn.data_type
+
+    def graph(counts_port=False, positions=kinds.INT64, **more):
+        built = cudnn.pygraph()
+        port = lambda name, dims, dtype: built.tensor([int(d) for d in dims], data_type=dtype, name=name)  # noqa: E731
+        ports = {name: port(name, t.shape, torch_dtype_to_cudnn(t.dtype)) for name, t in (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta))}
+        ports["cu_seqlens"] = port("cu_seqlens", [3], kinds.INT32)
+        ports["initial_state"] = port("initial_state", state.shape, kinds.FLOAT)
+        ports["positions"] = port("positions", [2], positions)
+        ports["open_piece"] = port("open_piece", piece.shape, kinds.FLOAT)
+        if counts_port:
+            ports["num_accepted_tokens"] = port("num_accepted_tokens", [2], kinds.INT32)
+        for name, (dims, dtype) in more.items():
+            ports[name] = port(name, dims, dtype)
+        built.gdp(
+            **ports, num_householder=case.n, scale=1.0, output_final_state=True, use_qk_l2norm=False, batch_invariant=True,
+            overwrite_initial_state=True, call_invariant=True, name="gdp",
+        )  # fmt: skip
+        return built
+
+    select_plan(graph(False), "gdp_step_frost")
+    build_gdn(graph(False))
+    with pytest.raises(
+        cudnn.cudnnGraphNotSupportedError,
+        match="GdpStepFrostEngine: open_piece is the carry of a span call: .* cannot combine with open_chunk or num_accepted_tokens",
+    ):
+        select_plan(graph(True), "gdp_step_frost")
+    with pytest.raises(ValueError, match="num_accepted_tokens are the counts of a window call on open_chunk slots"):
+        build_gdn(graph(True))
+    # the other operands a span graph built on graph.gdp cannot hold, by the gate and by a plan built past it
+    declined = (
+        (dict(positions=kinds.FLOAT), "positions of a span call must be int32 or int64", "positions must be int32 or int64"),
+        (
+            dict(state_indices=([2], kinds.INT32)),
+            "a span call .positions without open_chunk. requires open_piece and an fp32 initial_state",
+            "not a pool with state_indices",
+        ),
+        (
+            dict(state_indices=([2], kinds.INT32), open_chunk=([2, size], kinds.UINT8)),
+            "open_piece is the carry of a span call: .* cannot combine with open_chunk",
+            "open_piece is the carry of a span call: it requires positions and cannot combine with open_chunk",
+        ),
+        (
+            dict(train_states=([8, case.HO, case.V, case.K], kinds.FLOAT)),
+            "train_states is written by a stateless call",
+            "train_states is written by a call_invariant forward",
+        ),
+    )
+    for change, gate, plan in declined:
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=f"GdpStepFrostEngine: {gate}"):
+            select_plan(graph(**change), "gdp_step_frost")
+        with pytest.raises(ValueError, match=plan):
+            build_gdn(graph(**change))
+    select_plan(graph(positions=kinds.INT32), "gdp_step_frost")
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("on_device", [False, True], ids=["host-positions", "device-positions"])
+def test_gdp_span_call_offsets_that_wrap_in_32_bits(backend, on_device):
+    """``cu_seqlens`` that fall, leave the call's rows or wrap in 32 bits (int32 and int64) in a span call: the offsets
+    are read in 64 bits, so a call whose offsets do not rise from 0 to its tokens is refused whole.  With positions on
+    the host it raises; with positions on the device every row of the output is NaN, and nothing is written around
+    the inputs or the carry rows.  Offsets in range still run."""
+    case = step_case(seq_lens=[4, 4], H=2)
+    start = random_state(case)
+    plain = step_fwd(case, start, call_invariant=True)[0]
+    inputs = []
+    for t in thd_tensors(case):  # every input between guard rows
+        wide = torch.full((t.shape[0] + 16, *t.shape[1:]), 0.5, dtype=t.dtype, device="cuda")
+        wide[8:-8] = t
+        inputs.append(wide)
+    kept = [t.clone() for t in inputs]
+    patterns = (
+        ([0, 4, 2**32 + 8], torch.int64),
+        ([2**32, 2**32 + 4, 2**32 + 8], torch.int64),
+        ([0, 2**32 + 4, 8], torch.int64),
+        ([0, 8, 4], torch.int64),
+        ([0, 8, 4], torch.int32),
+        ([-4, 4, 8], torch.int32),
+        ([0, 4, 100], torch.int32),
+        ([2**31 - 1, -(2**31), 8], torch.int32),
+        ([0, 4, 8], torch.int64),
+    )
+    for offsets, dtype in patterns:
+        name = f"cu_seqlens {offsets} ({dtype})"
+        cu = torch.tensor(offsets, dtype=dtype, device="cuda")
+        state, piece = new_carry(case, 4)  # rows 0 and 3 stand guard
+        state[1:3].copy_(start)
+        spare = state.clone()
+        positions = torch.zeros(2, dtype=torch.int64, device="cuda") if on_device else [0, 0]
+        call = lambda: op("gdp")(  # noqa: E731
+            *(t[8:-8] for t in inputs),
+            cu,
+            case.n,
+            initial_state=state[1:3],
+            positions=positions,
+            open_piece=piece[1:3],
+            batch_invariant=True,
+            call_invariant=True,
+        )[0]
+        if offsets == [0, 4, 8]:
+            assert_bitwise(f"{name}: offsets in range", call(), plain)
+        elif on_device:
+            assert torch.isnan(call().float()).all(), f"{name}: every row of the output"
+            assert torch.isnan(state[1:3]).all() and torch.isnan(piece[1:3]).all(), f"{name}: the carry rows of the refused call"
+        else:
+            with pytest.raises(ValueError, match="cu_seqlens must rise from 0"):
+                call()
+            assert_bitwise(f"{name}: the state rows after the refusal", state, spare)
+        for row in (0, 3):
+            assert_bitwise(f"{name}: spare state row {row}", state[row], spare[row])
+        assert piece_kept(piece[0]) and piece_kept(piece[3]), f"{name}: the spare open_piece rows"
+        if not on_device or offsets == [0, 4, 8]:
+            assert piece_kept(piece), f"{name}: the open_piece rows"
+        assert all(torch.equal(t, was) for t, was in zip(inputs, kept)), f"{name}: the inputs and the rows around them"
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("bad", [10272, -64, 2**40], ids=["off-a-boundary", "negative", "past-the-range"])
+def test_gdp_span_call_refused_on_the_device_leaves_a_nan_carry(backend, bad):
+    """A span refused on the device (a position that is no multiple of 64, negative or past the range) leaves NaN in
+    its ``initial_state`` row and its ``open_piece`` row, so the span behind it, at a good position, returns NaN and
+    not the bytes of another position; the sequence beside it in the same call keeps its bytes and its carry rows, and
+    the rows around the call's carry rows keep theirs."""
+    seq_lens = [14336, 200]
+    case = step_case(seq_lens=seq_lens, H=2)
+    start = random_state(case)
+    plain = step_fwd(case, start, call_invariant=True)[0]
+    state, piece = new_carry(case, 4)  # rows 0 and 3 stand guard
+    state[1:3].copy_(start)
+    spare = state.clone()
+    assert_bitwise("rank 1", span_call(case, [(0, 0, 10240)], state[1:2], piece[1:2], on_device=True), plain[:10240])
+    other_piece = piece[2].clone()
+    q, k, v, g, beta = thd_tensors(case)
+    n = case.n
+    rows = [torch.cat([t[10240 * r : 12288 * r], t[14336 * r :]]) for t, r in ((q, 1), (k, n), (v, n), (g, 1), (beta, n))]
+    cu = torch.tensor([0, 2048, 2248], dtype=torch.int32, device="cuda")
+    positions = torch.tensor([bad, 0], dtype=torch.int64, device="cuda")
+    o, _ = op("gdp")(*rows, cu, n, initial_state=state[1:3], positions=positions, open_piece=piece[1:3], batch_invariant=True, call_invariant=True)
+    assert torch.isnan(o[:2048].float()).all(), "the refused span's rows"
+    assert torch.isnan(state[1]).all() and torch.isnan(piece[1]).all(), "the refused span's carry rows"
+    assert_bitwise("the sequence beside the refused span", o[2048:], plain[14336:])
+    assert_bitwise("its state row", state[2], step_fwd(window(sequence_window(case, 1, 2), 0, 192), start[1:2], call_invariant=True)[1][0])
+    assert_bitwise("its open_piece row", piece[2], other_piece)
+    for row in (0, 3):
+        assert_bitwise(f"spare state row {row}", state[row], spare[row])
+        assert piece_kept(piece[row]), f"spare open_piece row {row}"
+    behind = span_call(case, [(0, 12288, 14336)], state[1:2], piece[1:2], on_device=True)
+    assert torch.isnan(behind.float()).all(), "the span behind the refused one"
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("on_device", [False, True], ids=["host-positions", "device-positions"])
+def test_gdp_span_call_sequence_without_tokens_keeps_its_carry(backend, on_device):
+    """A sequence without tokens in a span call of several sequences is not run: at a position a span may start at, its
+    ``initial_state`` row and its ``open_piece`` row keep their bytes.  At a position that is refused (no multiple of
+    64, negative) the host raises and the device fills both rows with NaN.  The sequences around it return the bytes
+    they return without it."""
+    seq_lens = [10304, 130]
+    case = step_case(seq_lens=seq_lens, H=2)
+    start = random_state(case)
+    plain = step_fwd(case, start, call_invariant=True)[0]
+    q, k, v, g, beta = thd_tensors(case)
+    n = case.n
+    cu = torch.tensor([0, 10304, 10304, 10304, 10434], dtype=torch.int32, device="cuda")
+    for held in ([0, 0, 64, 0], [0, 8192, 10240, 0], [0, 32, -64, 0], [0, 64, 2**40, 0]):
+        bad = [at % 64 != 0 or at < 0 or at > 2**31 for at in held]
+        state, piece = new_carry(case, 4)
+        state[0].copy_(start[0])
+        state[3].copy_(start[1])
+        kept = state.clone()
+        positions = torch.tensor(held, dtype=torch.int64, device="cuda") if on_device else held
+        operands = dict(initial_state=state, positions=positions, open_piece=piece, batch_invariant=True, call_invariant=True)
+        call = lambda: op("gdp")(q, k, v, g, beta, cu, n, **operands)  # noqa: E731
+        if any(bad) and not on_device:
+            with pytest.raises(ValueError, match="multiples of 64|at most"):
+                call()
+            assert_bitwise(f"the state rows after the host refusal of {held}", state, kept)
+            assert piece_kept(piece), f"the open_piece rows after the host refusal of {held}"
+            continue
+        o, _ = call()
+        assert_bitwise(f"the sequences around the empty ones at {held}", o, plain)
+        for row in (1, 2):
+            if bad[row]:
+                filled = torch.isnan(state[row]).all() and torch.isnan(piece[row]).all()
+                assert filled, f"carry rows of the sequence without tokens refused at position {held[row]}"
+            else:
+                assert_bitwise(f"state row of the sequence without tokens at position {held[row]}", state[row], kept[row])
+                assert piece_kept(piece[row]), f"open_piece row of the sequence without tokens at position {held[row]}"
+        assert torch.isfinite(piece[0]).all() and not piece_kept(piece[0]) and piece_kept(piece[3]), "the span past token 8192 wrote its open_piece row"
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_span_call_without_any_token_runs_nothing(backend):
+    """A span call without any token runs nothing: it returns an empty ``O`` and both carry buffers keep their bytes,
+    whatever positions held on the device say.  Positions passed on the host are still checked and raise."""
+    case = step_case(seq_lens=[130], H=2)
+    q, k, v, g, beta = (t[:0] for t in thd_tensors(case))
+    cu = torch.zeros(3, dtype=torch.int32, device="cuda")
+    for held in ([0, 64], [32, -64], [0, 2**40]):
+        state, piece = new_carry(case, 2)
+        state.normal_(generator=torch.Generator(device="cuda").manual_seed(5))
+        kept = state.clone()
+        operands = dict(initial_state=state, open_piece=piece, batch_invariant=True, call_invariant=True)
+        o, back = op("gdp")(q, k, v, g, beta, cu, case.n, positions=torch.tensor(held, dtype=torch.int64, device="cuda"), **operands)
+        assert back is state and tuple(o.shape) == (0, case.HO, case.V), held
+        if held != [0, 64]:
+            with pytest.raises(ValueError, match="multiples of 64|at most"):
+                op("gdp")(q, k, v, g, beta, cu, case.n, positions=held, **operands)
+        assert_bitwise(f"the state rows after calls without tokens at {held}", state, kept)
+        assert piece_kept(piece), f"the open_piece rows after calls without tokens at {held}"
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_span_calls_under_a_plan_without_the_step(backend):
+    """Span calls under a plan the one-token step does not serve (beta's sigmoid in the kernel) stay inside the first
+    8192 tokens: spans of a sequence that ends on token 8192 return the one call's bytes and state, a span that would
+    pass it is refused by name on the host, and on the device it gets NaN rows while the sequence beside it, the
+    spare carry rows, the operands and the rows around them keep their bytes."""
+    kw = dict(use_beta_sigmoid_in_kernel=True)
+    case = step_case(seq_lens=[8192], H=2)
+    start = random_state(case)
+    plain = step_fwd(case, start, call_invariant=True, **kw)
+    state, piece = new_carry(case, 1)
+    state.copy_(start)
+    parts = [span_call(case, [(0, a, b)], state, piece, on_device=a > 0, **kw) for a, b in ((0, 4096), (4096, 8128), (8128, 8192))]
+    assert_bitwise("spans inside the first 8192 tokens", torch.cat(parts), plain[0])
+    assert_bitwise("the state behind token 8192", state, plain[1])
+
+    long = step_case(seq_lens=[8400, 130], H=2)
+    start = random_state(long)
+    alone = step_fwd(sequence_window(long, 1, 2), start[1:2], call_invariant=True, **kw)[0]
+    alone_state = step_fwd(window(sequence_window(long, 1, 2), 0, 128), start[1:2], call_invariant=True, **kw)[1]
+    state, piece = new_carry(long, 2)
+    with pytest.raises(ValueError, match="for this call's dtypes, gate form and head counts"):
+        span_call(long, [(0, 0, 8400), (1, 0, 130)], state, piece, **kw)
+    with pytest.raises(ValueError, match="for this call's dtypes, gate form and head counts"):
+        span_call(long, [(0, 8128, 8400), (1, 0, 130)], state, piece, **kw)
+    for spans in ([(0, 0, 8400), (1, 0, 130)], [(0, 8128, 8400), (1, 0, 130)], [(1, 0, 130), (0, 0, 8400)]):
+        state, piece = new_carry(long, 4)
+        state.normal_(generator=torch.Generator(device="cuda").manual_seed(5))
+        refused = [i for i, span in enumerate(spans) if span[0] == 0][0]
+        state[2 - refused].copy_(start[1])
+        spare = state.clone()
+        walls = []
+        o = span_call(long, spans, state[1:3], piece[1:3], on_device=True, walls=walls, **kw)
+        for name, (wide, was) in zip(("q", "k", "v", "g", "beta"), walls):
+            assert_bitwise(f"{name} and the rows around it {spans}", wide, was)
+        rows = spans[refused][2] - spans[refused][1]
+        mine, other = (o[:rows], o[rows:]) if refused == 0 else (o[130:], o[:130])
+        assert torch.isnan(mine.float()).all(), spans
+        assert_bitwise(f"the sequence beside the refused span {spans}", other, alone)
+        assert_bitwise(f"its state row {spans}", state[2 - refused], alone_state[0])
+        for row in (0, 3):
+            assert_bitwise(f"spare state row {row} {spans}", state[row], spare[row])
+            assert piece_kept(piece[row]), f"spare open_piece row {row} {spans}"
+        assert piece_kept(piece[2 - refused]), f"the open_piece row of the sequence beside the refused span {spans}"
+        assert torch.isnan(state[1 + refused]).all() and torch.isnan(piece[1 + refused]).all(), f"the refused span's carry rows {spans}"
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_open_chunk_row_size_sets_the_token_range(backend):
     """The size of the buffer's rows says what a slot holds.  Rows of the default size refuse a sequence that would pass
     8192 tokens, on the host by name and on the device with NaN rows; rows of the long size take it, return the short
@@ -5858,7 +7294,7 @@ def test_gdp_open_chunk_declines_by_name(backend):
         op("gdp")(*args, initial_state=pool, open_chunk=chunk, positions=[0], **kw)
     with pytest.raises(ValueError, match="open_chunk requires positions"):
         op("gdp")(*args, initial_state=pool, state_indices=indices, open_chunk=chunk, **kw)
-    with pytest.raises(ValueError, match="positions are the token counts of open_chunk"):
+    with pytest.raises(ValueError, match="positions without open_chunk make a span call"):
         op("gdp")(*args, initial_state=pool, state_indices=indices, positions=[0], **kw)
     with pytest.raises(ValueError, match="open_chunk must be uint8"):
         op("gdp")(*args, initial_state=pool, state_indices=indices, open_chunk=chunk[:, :-16], positions=[0], **kw)
@@ -7518,6 +8954,8 @@ def test_gdp_train_states_declines_by_name(backend):
     for options in (dict(positions=[0, 0]), dict(checkpoint_dtype=torch.float32), dict(checkpoint_after_block=True)):
         with pytest.raises(ValueError, match="train_states cannot combine with positions, checkpoint_dtype or checkpoint_after_block"):
             call(states, **options)
+    with pytest.raises(ValueError, match="train_states cannot combine with open_piece"):
+        call(states, open_piece=torch.zeros(2, case.HO, 256, case.K, device="cuda"))
     with pytest.raises(ValueError, match="train_states cannot combine with num_accepted_tokens"):
         call(states, num_accepted_tokens=torch.ones(2, dtype=torch.int32, device="cuda"))
     assert torch.equal(store, held), "the buffer after the refused counts"
@@ -7629,7 +9067,7 @@ def test_gdp_train_states_version_moves_only_for_a_call_that_wrote(backend):
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_train_states_graph_checks_its_buffer(backend, monkeypatch):
-    """A graph with the ``train_states`` port protects the buffer without the wrapper: it does not build with fewer rows
+    """A graph with the ``train_states`` port protects the buffer without the wrapper: it is not supported with fewer rows
     than the call can store, and each execute refuses a bound buffer of another dtype or extent, with spaced rows, off a
     16-byte boundary or sharing bytes with an operand, on a cold plan and behind many rebinds.  A lazily negated read
     operand is refused behind a warm launcher as on the first call, and ``train_states`` is a keyword of the builder."""
@@ -7645,7 +9083,7 @@ def test_gdp_train_states_graph_checks_its_buffer(backend, monkeypatch):
     short = torch.full((3, *shape[1:]), TRAIN_FILL, device="cuda")
     with monkeypatch.context() as patched:
         patched.setattr(gdp_ops, "check_train_states", lambda *args, **kwargs: None)
-        with pytest.raises(ValueError, match="train_states must be \\[rows, .* with rows >= 2"):
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="train_states must be \\[rows, .* with rows >= 2"):
             train_fwd(case, short[1:2], output_final_state=False)
     assert bool((short == TRAIN_FILL).all())
 

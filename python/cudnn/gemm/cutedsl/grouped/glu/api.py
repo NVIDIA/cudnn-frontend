@@ -1446,6 +1446,7 @@ def grouped_gemm_glu_wrapper_sm100(
             sfb_ptrs=sfb_ptrs,
             b_major=b_major,
             use_dynamic_sched=use_dynamic_sched,
+            allow_dynamic_sched=True,
             use_single_group_runtime_offsets=use_single_group_runtime_offsets,
             sf_fp8_dtype_override=sf_fp8_dtype_override,
             scheduler_counter_tensor=scheduler_counter_tensor,
@@ -1474,6 +1475,7 @@ def grouped_gemm_glu_wrapper_sm100(
             sf_vec_size=sf_vec_size,
             situ_beta1=situ_beta1,
             situ_beta2=situ_beta2,
+            use_dynamic_sched=use_dynamic_sched,
         )
     # Hot-loop memo; see wrapper_operand_meta for the rationale. Everything
     # from here to api.execute() is derivation -- dtype resolution, GluCall construction,

@@ -225,6 +225,8 @@ constexpr std::array<HostSlot, 4> stride_slots            = {QStrides, KStrides,
 struct BoundLaunch {
     py::object frame;
     int64_t identity = 0, amax = 0, padded_lse = 0;
+    // The launch runs the plan's unsplit sibling (set_unsplit_sibling): nothing was bound here.
+    bool sibling = false;
 };
 
 class SdpaThdBinder {
@@ -262,14 +264,14 @@ class SdpaThdBinder {
         if (paged_ && page_size_ <= 0) invalid("page_size must be positive for a paged plan");
         // K / V side scales, bound per call: NVFP4 (K / V bind as packed bytes, two values each, plus E4M3 block
         // scales) or per-(token, KV head) FP32 scales over FP8 K / V. Paged: the kernel addresses them through the page
-        // table; ragged (per-key scales only): through K's and V's token origins.
+        // table; ragged: through K's and V's token origins.
         kv_pack_     = py::hasattr(spec, "nvfp4_kv") && py::cast<bool>(spec.attr("nvfp4_kv")) ? 2 : 1;
         side_scales_ = kv_pack_ == 2 || (py::hasattr(spec, "kv_scale_th") && py::cast<bool>(spec.attr("kv_scale_th")));
-        if (side_scales_ && (quantized_ || (!paged_ && kv_pack_ == 2)))
-            invalid(
-                "THD K/V side scales bind a half plan: NVFP4 over paged K/V, per-key scales over paged or ragged K/V");
+        if (side_scales_ && quantized_) invalid("THD K/V side scales bind a half plan");
         // The per-row key mask (padded (B, 1, S_q_max, W) int32 words), bound per call like the side scales.
-        key_mask_ = py::hasattr(spec, "has_key_mask") && py::cast<bool>(spec.attr("has_key_mask"));
+        key_mask_     = py::hasattr(spec, "has_key_mask") && py::cast<bool>(spec.attr("has_key_mask"));
+        device_scale_ = py::hasattr(spec, "has_device_scale") && py::cast<bool>(spec.attr("has_device_scale"));
+        if (device_scale_ && quantized_) invalid("a device attn_scale binds a half plan");
         if (key_mask_ && quantized_) invalid("a THD key mask binds a half plan");
         fixed_batch_         = py::hasattr(spec, "fixed_batch") && py::cast<bool>(spec.attr("fixed_batch"));
         workspace_alignment_ = py::hasattr(spec, "workspace_alignment") ? integer(spec, "workspace_alignment") : 16;
@@ -472,6 +474,11 @@ class SdpaThdBinder {
             if (key_mask_ && found == order.end()) invalid("a key-mask plan's host has no key_mask slots");
             key_mask_index_[i] = found == order.end() ? SIZE_MAX : static_cast<size_t>(found - order.begin());
         }
+        // A device-resident attn_scale: the FP32 scalar's address, written per call into attn_scale_ptr.
+        if (auto found = std::find(order.begin(), order.end(), "attn_scale_ptr"); found != order.end())
+            attn_scale_index_ = static_cast<size_t>(found - order.begin());
+        if (device_scale_ && attn_scale_index_ == SIZE_MAX)
+            invalid("a device attn_scale plan's host has no attn_scale_ptr");
         // The batch-invariant D256 prefill's merged-O scratch, at this workspace offset, bound in o_partial_ptr. Its
         // leading bi_om_lock_words Int32 slot locks are zeroed on the launch stream before every launch.
         bi_om_offset_     = py::hasattr(spec, "bi_om_offset") ? integer(spec, "bi_om_offset") : -1;
@@ -568,7 +575,9 @@ class SdpaThdBinder {
          int64_t gate_index) const {
         if (bi_om_offset_ >= 0)
             invalid("a plan with a merged-O scratch binds through execute (its slot locks are reset there)");
-        return bind_launch(pack, indices, workspace, std::move(stream), std::move(scale), gate_index).frame;
+        auto bound = bind_launch(pack, indices, workspace, std::move(stream), std::move(scale), gate_index);
+        if (bound.sibling) invalid("this launch runs the plan's unsplit sibling, which binds through execute");
+        return bound.frame;
     }
 
     py::tuple
@@ -599,8 +608,10 @@ class SdpaThdBinder {
         if (has_gate_ && !gate.filled)
             invalid("gate is required by this compiled specialization (constructed with sample_gate)");
         if (!has_gate_ && gate.filled) invalid("this specialization was compiled without an epilogue gate");
-        BoundLaunch bound{
-            bind_facts(facts, has_gate_ ? &gate : nullptr, workspace, std::move(stream), std::move(scale))};
+        BoundLaunch bound;
+        bound.frame = bind_facts(
+            facts, has_gate_ ? &gate : nullptr, workspace, std::move(stream), std::move(scale), &bound.sibling);
+        if (bound.sibling) return bound;
         if (quantized_) bind_quantized_scalars(facts, bound, workspace);
         if (has_lse_ && lse_padded_) bound.padded_lse = facts[LSE].pointer;
         return bound;
@@ -611,7 +622,8 @@ class SdpaThdBinder {
                const NativeOperandView *gate,
                int64_t workspace,
                py::object stream,
-               py::object scale) const {
+               py::object scale,
+               bool *sibling) const {
         std::array<Geometry, 4> geometry;
         for (size_t i = Q; i <= O; ++i) {
             const auto &f = required(facts, i);
@@ -735,6 +747,11 @@ class SdpaThdBinder {
         if (total_q_ >= 0) tq = std::min(tq, total_q_);
         if (lse_capacity >= 0) tq = std::min(tq, lse_capacity);
         // Spare backing storage does not enlarge the declared live-Q bound.
+        // Fewer than two partials of a fixed row budget: the unsplit sibling serves the launch.
+        if (splits_ > 1 && split_rows_ && !unsplit_sibling_.is_none() && split_rows_ / std::max<int64_t>(tq, 1) < 2) {
+            *sibling = true;
+            return py::none();
+        }
         if (splits_ > 1) tq = std::min(tq, split_rows_ ? split_rows_ : split_capacity_);
         // Head padding occupies storage, not logical tokens. Keep the full
         // observed-span check above and check logical rows against bounded Q.
@@ -811,7 +828,7 @@ class SdpaThdBinder {
             tkv = 1;
             put(frame, KPtr, py::int_(facts[Q].pointer));
             put(frame, VPtr, py::int_(facts[O].pointer));
-            const int64_t dk = declarations_[K][1], dv = declarations_[V][1];
+            const int64_t dk = declarations_[K][1] / kv_pack_, dv = declarations_[V][1] / kv_pack_;
             put(frame, KStrides, py::make_tuple(multiply(kh_, dk), multiply(kh_, dk), dk));
             put(frame, VStrides, py::make_tuple(multiply(kh_, dv), multiply(kh_, dv), dv));
         }
@@ -852,7 +869,8 @@ class SdpaThdBinder {
             int64_t gate_index,
             py::object o_scale         = py::none(),
             py::object kv_block_scales = py::none(),
-            py::object key_mask        = py::none()) const {
+            py::object key_mask        = py::none(),
+            py::object attn_scale      = py::none()) const {
         if (o_scale.is_none() != (o_scale_index_ == SIZE_MAX))
             invalid(o_scale.is_none() ? "this plan needs its o_scale (descale_v) per call"
                                       : "this plan takes no o_scale");
@@ -861,9 +879,26 @@ class SdpaThdBinder {
                                               : "this plan takes no K/V side scales");
         if (key_mask.is_none() == key_mask_)
             invalid(key_mask.is_none() ? "this plan needs its key_mask per call" : "this plan takes no key_mask");
-        auto bound = bind_launch(pack, indices, workspace, stream, std::move(scale), gate_index);
-        if ((!o_scale.is_none() || !kv_block_scales.is_none() || !key_mask.is_none()) && !bound.frame.is_none()) {
+        if (attn_scale.is_none() == device_scale_)
+            invalid(attn_scale.is_none() ? "this plan needs its device attn_scale per call"
+                                         : "this plan takes no device attn_scale");
+        auto bound = bind_launch(pack, indices, workspace, stream, scale, gate_index);
+        if (bound.sibling)
+            return py::cast<const SdpaThdBinder &>(unsplit_sibling_)
+                .execute(pack,
+                         indices,
+                         workspace,
+                         stream,
+                         scale,
+                         gate_index,
+                         o_scale,
+                         kv_block_scales,
+                         key_mask,
+                         attn_scale);
+        if ((!o_scale.is_none() || !kv_block_scales.is_none() || !key_mask.is_none() || !attn_scale.is_none()) &&
+            !bound.frame.is_none()) {
             py::list args(bound.frame);
+            if (!attn_scale.is_none()) args[attn_scale_index_] = attn_scale;
             if (!o_scale.is_none()) args[o_scale_index_] = o_scale;
             if (!kv_block_scales.is_none()) {
                 // (sf_k_ptr, sf_k_strides, sf_v_ptr, sf_v_strides), validated against the graph's declaration in
@@ -911,6 +946,15 @@ class SdpaThdBinder {
     }
 
     void
+    set_unsplit_sibling(py::object sibling) {
+        if (!split_rows_ || !py::isinstance<SdpaThdBinder>(sibling) ||
+            py::cast<const SdpaThdBinder &>(sibling).splits_ != 1 ||
+            py::cast<const SdpaThdBinder &>(sibling).scratch_bytes_ > scratch_bytes_)
+            invalid("an unsplit sibling serves a device-chosen split within its workspace");
+        unsplit_sibling_ = std::move(sibling);
+    }
+
+    void
     reset_bi_om_locks(int64_t locks, const py::object &stream) const {
         // Every slot starts free for this launch, on its stream. Never left to the kernel: the caller's workspace is
         // uninitialized at first use and other plans write it between launches.
@@ -950,7 +994,7 @@ class SdpaThdBinder {
                                          &workspace_device);
         // Complete unsupported producer protocols in the existing shared Python
         // normalizer. Never re-read supported operands or discard observations.
-        if (scratch_bytes_ < 0 || o_scale_index_ != SIZE_MAX || side_scales_ || key_mask_ ||
+        if (scratch_bytes_ < 0 || o_scale_index_ != SIZE_MAX || side_scales_ || key_mask_ || device_scale_ ||
             !py::cast<py::list>(read[1]).empty() || read[2].is_none())
             return read;
         const auto extent = py::cast<py::tuple>(read[2]);
@@ -1077,6 +1121,12 @@ class SdpaThdBinder {
     }
     Geometry
     resolve(const NativeOperandView &f, size_t role, int64_t b) const {
+        if (kv_pack_ == 2 && (role == K || role == V)) {
+            // NVFP4: the declaration counts values; the packed buffer, its strides and the kernel's TMA count bytes.
+            auto decl = declarations_[role];
+            for (size_t axis : {1, 2, 3}) decl[axis] /= kv_pack_;
+            return resolve_declared(f, names[role], decl, dtype_bits_[role], b);
+        }
         return resolve_declared(f, names[role], declarations_[role], dtype_bits_[role], b);
     }
     Geometry
@@ -1239,6 +1289,8 @@ class SdpaThdBinder {
     std::array<size_t, 4> sf_index_{SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
     bool key_mask_ = false;
     std::array<size_t, 2> key_mask_index_{SIZE_MAX, SIZE_MAX};
+    bool device_scale_       = false;
+    size_t attn_scale_index_ = SIZE_MAX;
     std::array<size_t, NumHostSlots> index_;
     std::array<std::array<int64_t, 6>, 4> declarations_;
     std::array<int, 4> dtype_code_, dtype_bits_;
@@ -1262,7 +1314,8 @@ class SdpaThdBinder {
     int64_t wave_envelope_ = 0, resident_units_ = 0, initial_wave_limit_ = 0;
     int64_t unit_rows_, unit_heads_;
     int64_t splits_ = 1, split_capacity_ = 0, off_partial_o_ = 0, off_partial_lse_ = 0, split_rows_ = 0;
-    bool pointer_split_ = false;  // the spec's pointer_split: partials of a pointer host without tensor maps
+    py::object unsplit_sibling_ = py::none();
+    bool pointer_split_         = false;  // the spec's pointer_split: partials of a pointer host without tensor maps
     int64_t sq_max_ = 0, lse_elements_ = 0, lse_span_ = 0, live_sq_max_ = -1;
     std::array<int64_t, 3> lse_strides_{};
     bool lse_padded_    = false;
@@ -1290,6 +1343,9 @@ init_sdpa_thd_binding(py::module_ &m) {
              py::arg("indices"),
              py::arg("stream").none())
         .def_prop_ro_static("supports_physical_origins", [](py::object) { return true; })
+        // A device-chosen split whose bound Q tokens leave fewer than two partials runs set_unsplit_sibling's plan.
+        .def_prop_ro_static("supports_unsplit_sibling", [](py::object) { return true; })
+        .def("set_unsplit_sibling", &SdpaThdBinder::set_unsplit_sibling, py::arg("sibling"))
         // The batch-invariant D256 prefill's merged-O scratch (bi_om_offset spec attribute) in o_partial_ptr.
         .def_prop_ro_static("supports_bi_om_scratch", [](py::object) { return true; })
         // ... and the reset of its leading slot locks (bi_om_lock_words) before every launch.
@@ -1305,8 +1361,12 @@ init_sdpa_thd_binding(py::module_ &m) {
         .def_prop_ro_static("supports_kv_side_scales", [](py::object) { return true; })
         // Per-(token, KV head) scales over ragged (nonpaged THD) FP8 K / V.
         .def_prop_ro_static("supports_ragged_kv_scale_th", [](py::object) { return true; })
+        // NVFP4 K / V (packed bytes with E4M3 block scales) over ragged (nonpaged THD) K / V.
+        .def_prop_ro_static("supports_ragged_nvfp4_kv", [](py::object) { return true; })
         // The batch-invariant class's per-row key mask over THD queries, bound per call (``key_mask`` of execute).
         .def_prop_ro_static("supports_key_mask_thd", [](py::object) { return true; })
+        // A device-resident FP32 attn_scale, bound per call (``attn_scale`` of execute) into attn_scale_ptr.
+        .def_prop_ro_static("supports_device_attn_scale", [](py::object) { return true; })
         .def_prop_ro_static("supports_native_d576_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_thd_score_outputs", [](py::object) { return true; })
@@ -1364,7 +1424,8 @@ init_sdpa_thd_binding(py::module_ &m) {
              py::arg("gate")            = -1,
              py::arg("o_scale")         = py::none(),
              py::arg("kv_block_scales") = py::none(),
-             py::arg("key_mask")        = py::none());
+             py::arg("key_mask")        = py::none(),
+             py::arg("attn_scale")      = py::none());
 }
 
 }  // namespace python_bindings

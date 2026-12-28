@@ -13,7 +13,7 @@ from cudnn.engines.base import CompiledPlan, bind_ports
 from cudnn.frost import buffers
 from cudnn.frost.workspace import Workspace
 
-from .common.gdp_slot import SLOT_OVERRIDES, slot_call_refusal
+from .common.gdp_slot import SLOT_OVERRIDES, SPAN_OVERRIDES, slot_call_refusal, span_checked
 
 DTYPE_NAMES = {code_bits: name for name, code_bits in buffers.DTYPES.items()}
 
@@ -22,13 +22,8 @@ def operand_facts(*fields):
     return fields
 
 
-def frost_la_gate(engine: str, facts, op: str) -> None:
-    """The FROST LA engines' shared check_support core: the analyzer record,
-    the device/DSL environment, and the gates common to every family."""
-    if facts is None or facts.op != op:
-        raise NotImplementedError(f"{engine} supports exactly one {op}/{op}_BWD node")
-    if facts.invalid:
-        raise NotImplementedError(f"{engine}: {facts.invalid}")
+def check_frost_la_runtime(engine: str) -> None:
+    """Check the device and installed CuTeDSL version before planning FROST linear attention."""
     sm = buffers.current_sm()
     if sm is None or not (100 <= sm <= 103 or sm == 107):
         raise NotImplementedError(f"{engine} requires SM100 / SM103 / SM107 (found {sm})")
@@ -38,6 +33,20 @@ def frost_la_gate(engine: str, facts, op: str) -> None:
     if buffers.cutedsl_too_old(version):
         want = ".".join(str(v) for v in buffers.CUTEDSL_MIN_VERSION)
         raise NotImplementedError(f"{engine} requires nvidia-cutlass-dsl >= {want}; found {version[1]}")
+    cc = divmod(sm, 10)
+    target_error = buffers.cutedsl_arch_requirement_error(cc) or buffers.cutedsl_compiler_requirement_error(cc)
+    if target_error:
+        raise NotImplementedError(f"{engine}: {target_error}")
+
+
+def frost_la_gate(engine: str, facts, op: str) -> None:
+    """The FROST LA engines' shared check_support core: the analyzer record,
+    the device/DSL environment, and the gates common to every family."""
+    if facts is None or facts.op != op:
+        raise NotImplementedError(f"{engine} supports exactly one {op}/{op}_BWD node")
+    if facts.invalid:
+        raise NotImplementedError(f"{engine}: {facts.invalid}")
+    check_frost_la_runtime(engine)
     if not facts.uniform_io:
         raise NotImplementedError(f"{engine}: q/k/v dtypes must match")
     if facts.io_dtype not in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF, None):
@@ -274,7 +283,7 @@ class FrostLaPlan(CompiledPlan):
         self.tma_indices = []
         self.indices = None
         self.context_size = int(getattr(compiled, "context_size", 0))
-        self.slot_bindings = None  # (port, declared dims, declared dtype) of a plan on open_chunk slots
+        self.slot_bindings = None  # (port, declared dims, declared dtype) of a plan on open_chunk slots or of a span plan
         self.check_producers = getattr(compiled, "check_producers", None)
 
     def get_workspace_size(self) -> int:
@@ -298,17 +307,19 @@ class FrostLaPlan(CompiledPlan):
             tma_ports = getattr(self.compiled, "tma_ports", frozenset())
             self.tma_indices = [slot for direction in (slots.inputs, slots.outputs) for port, slot in direction.items() if port in tma_ports]
             self.compiled.bind(names)
-            if getattr(self.compiled, "open_chunk", False):
+            if getattr(self.compiled, "open_chunk", False) or getattr(self.compiled, "span", False):
                 self.slot_bindings = [(name, *self.compiled.slot_geometry.get(name, ((), None))) for name in names]
             self.ports = ports  # last: a concurrent execute reads the fields above once this is set
-        if self.slot_bindings is not None:
-            if variant_pack.overridden:
-                raise ValueError(f"{self.compiled.plan_name}: {SLOT_OVERRIDES}")
+        span = self.slot_bindings is not None and getattr(self.compiled, "span", False)
+        if self.slot_bindings is not None and variant_pack.overridden:
+            raise ValueError(f"{self.compiled.plan_name}: {SPAN_OVERRIDES if span else SLOT_OVERRIDES}")
+        if self.slot_bindings is not None and not (span and span_checked.on):  # the op's span call was held by check_span
             facts = variant_pack.native._facts_as(self.indices, operand_facts, DTYPE_NAMES)  # read every call, nothing kept
             described = variant_pack.graph_described  # empty unless the pack read an operand as its declaration
             if described:
                 described = [binding[0] for binding, slot in zip(self.slot_bindings, self.indices) if slot in described]
-            refusal = slot_call_refusal(facts, self.slot_bindings, self.compiled.device, self.compiled.slot_bytes, described)
+            size = 0 if span else self.compiled.slot_bytes
+            refusal = slot_call_refusal(facts, self.slot_bindings, self.compiled.device, size, described, "span" if span else "slot")
             if refusal:
                 raise ValueError(f"{self.compiled.plan_name}: {refusal}")
         ok, offender = variant_pack.all_dense_layout()

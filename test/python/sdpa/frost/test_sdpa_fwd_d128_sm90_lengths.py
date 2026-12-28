@@ -310,7 +310,6 @@ def test_d128_thd_graph_engine_pin(dtype, d, dv):
     not that engine (THD placement on it is pin-only)."""
     import cudnn
     from cudnn.engines.manifest import MANIFEST
-    from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
 
     h_q, h_kv = 4, 2
     b, s_q, s_kv = len(_THD_Q), max(_THD_Q), max(_THD_KV)
@@ -322,7 +321,7 @@ def test_d128_thd_graph_engine_pin(dtype, d, dv):
     stats = torch.full((q.shape[0], h_q, 1), float("nan"), dtype=torch.float32, device="cuda")
     d128_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()["sdpa_fwd_sm90_d128_multi_q"]
 
-    def graph(pin):
+    def graph(knobs=None):
         g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
         vp = {}
 
@@ -359,17 +358,23 @@ def test_d128_thd_graph_engine_pin(dtype, d, dv):
         vp.update({out: o, st: stats})
         g.validate()
         g.build_operation_graph()
-        if pin:
-            g.create_execution_plan(d128_id, SdpaFwdKnobs(tile_m=128, cga=1, pack_gqa=False, split_kv=1))
+        if knobs is not None:
+            g.create_execution_plan(d128_id, knobs)
             g.select_plan(len(g.plans) - 1)
         else:
             g.create_execution_plans([cudnn.heur_mode.A])
         g.check_support()
         return g, vp
 
-    auto, _ = graph(pin=False)
+    auto, _ = graph()
     assert auto.get_engine_and_knobs_at_index(0)[0] != d128_id
-    g, vp = graph(pin=True)
+    knobs = {cudnn.knob_type.TILE_M: 128}
+    if d == 192:
+        with pytest.raises(NotImplementedError, match="(?i)tile_n"):
+            rejected, _ = graph({**knobs, cudnn.knob_type.TILE_N: 96})
+            rejected.build_plans()
+        knobs[cudnn.knob_type.TILE_N] = 128
+    g, vp = graph(knobs)
     assert g.get_engine_and_knobs_at_index(g._plan_index)[0] == d128_id
     g.build_plans()
     ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")

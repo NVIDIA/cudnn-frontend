@@ -25,6 +25,7 @@ from cudnn.flex_attention.plan.mask_plan import (
     ArbitraryPlanSignature,
     ArbitraryPlanTopology,
     canonical_blackwell_arch_family,
+    resolve_arbitrary_bwd_pack_gqa,
 )
 
 _SM100_GENERIC_BWD_TILE_M = 128
@@ -61,6 +62,7 @@ class _ResolvedSm100BwdConsumerConfig:
     tmem_load_atom_id: str
     payload_layout_id: str
     spt: bool
+    pack_gqa: bool = False
 
     @property
     def topology(self) -> ArbitraryPlanTopology:
@@ -69,7 +71,7 @@ class _ResolvedSm100BwdConsumerConfig:
             tile_n=self.tile_n,
             q_stage=self.subtile_factor,
             cta_group_size=self.cta_group_size,
-            pack_gqa=False,
+            pack_gqa=self.pack_gqa,
             qhead_per_kvhead=self.qhead_per_kvhead,
             cluster_axis=self.cluster_axis,
         )
@@ -85,7 +87,7 @@ class _ResolvedSm100BwdConsumerConfig:
             self.tile_m,
             self.tile_n,
             self.is_varlen,
-            False,
+            self.pack_gqa,
             self.qhead_per_kvhead,
             self.subtile_factor,
             self.cta_group_size,
@@ -139,6 +141,8 @@ def resolve_sm100_bwd_consumer_config(
     num_q_heads: int,
     num_kv_heads: int,
     is_varlen: bool,
+    hmask: int = 1,
+    pack_gqa: bool | None = False,
 ) -> _ResolvedSm100BwdConsumerConfig:
     """Resolve a generic SM100 backward topology.
 
@@ -163,6 +167,13 @@ def resolve_sm100_bwd_consumer_config(
     requires_cooperative_ctas = is_d192_v128 or is_d128
     tile_m = _SM100_GENERIC_BWD_TILE_M
     tile_n = _SM100_GENERIC_BWD_TILE_N
+    resolved_pack_gqa, qhead_per_kvhead = resolve_arbitrary_bwd_pack_gqa(
+        requested_pack_gqa=pack_gqa,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        hmask=hmask,
+        tile_m=tile_m,
+    )
     cta_group_size = 2 if requires_cooperative_ctas else 1
     cluster_axis = "n"
     sparse_tile_n = tile_n * cta_group_size
@@ -180,7 +191,7 @@ def resolve_sm100_bwd_consumer_config(
         head_dim_v=head_dim_v,
         num_q_heads=num_q_heads,
         num_kv_heads=num_kv_heads,
-        qhead_per_kvhead=num_q_heads // num_kv_heads,
+        qhead_per_kvhead=qhead_per_kvhead,
         is_varlen=is_varlen,
         tile_m=tile_m,
         tile_n=tile_n,
@@ -198,6 +209,7 @@ def resolve_sm100_bwd_consumer_config(
         payload_layout_id=payload_layout_id,
         # Deterministic mode uses the native descending-K scheduler.
         spt=True,
+        pack_gqa=resolved_pack_gqa,
     )
 
 

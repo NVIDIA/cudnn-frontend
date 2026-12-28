@@ -1593,6 +1593,10 @@ _BIAS_ACCEPT = {
     "per_batch_head [B, H, S, S]": ((B, H, S, S), _compact((B, H, S, S))),
     "head_broadcast [1, 1, S, S]": ((1, 1, S, S), _compact((1, 1, S, S))),
     "batch_head_broadcast [B, 1, S, S]": ((B, 1, S, S), _compact((B, 1, S, S))),
+    # one row shared by every query: TransformerEngine's 111s post-scale bias and a per-batch key padding bias
+    "key_row [1, 1, 1, S]": ((1, 1, 1, S), _compact((1, 1, 1, S))),
+    "per_batch_key_row [B, 1, 1, S]": ((B, 1, 1, S), _compact((B, 1, 1, S))),
+    "per_batch_head_key_row [B, H, 1, S]": ((B, H, 1, S), _compact((B, H, 1, S))),
     # the strided OUTER axes: a [B, S_q, H, S_kv]-physical bias (the head stride below the row stride) and a padded row stride
     "outer_permuted [B, S_q, H, S_kv]-physical": ((B, H, S, S), (S * H * S, S, H * S, 1)),
     "padded_row_stride": ((1, H, S, S), (H * S * (S + 64), S * (S + 64), S + 64, 1)),
@@ -1602,7 +1606,7 @@ _BIAS_ACCEPT = {
 @pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", list(_BIAS_ACCEPT))
 def test_fwd_bias_is_described_as_facts_in_every_broadcast_form_and_outer_layout(name):
-    """The analyzer DESCRIBES a well-formed forward bias (the four broadcast forms, any outer stride order, a padded row
+    """The analyzer DESCRIBES a well-formed forward bias (every broadcast form, any outer stride order, a padded row
     stride) -- dims, strides and dtype as facts, never a judgment; a permuted outer layout is a fact the rows judge, not a
     reshape the analyzer performs."""
     dims, strides = _BIAS_ACCEPT[name]
@@ -1624,7 +1628,7 @@ _BIAS_REJECT = {
 @pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", list(_BIAS_REJECT))
 def test_fwd_bias_of_another_rank_or_score_extent_is_invalid_for_every_engine(name):
-    """A forward bias that is not ``[1|B, 1|H_q, S_q, S_kv]`` is malformed for EVERY engine (plan risk 9: the validation the graph
+    """A forward bias that is not ``[1|B, 1|H_q, 1|S_q, S_kv]`` is malformed for EVERY engine (plan risk 9: the validation the graph
     layer lacked): ``invalid`` names the bias, and no FROST row is eligible."""
     dims, strides = _BIAS_REJECT[name]
     g = _mk_small_d_graph(bias=(dims, strides, cudnn.data_type.BFLOAT16))
