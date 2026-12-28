@@ -35,6 +35,8 @@ class LaunchSpec:
     workspace_bytes: int = 0
     # FP8 K/V: the frame carries o_scale (descale_v) after inv_scale.
     kv_fp8: bool = False
+    # Dense shape overrides: the binder reads each operand's live extent and strides (within the declaration) into the frame.
+    bounded: bool = False
     native: object = field(init=False, default=None, repr=False, compare=False)
 
     def __post_init__(self):
@@ -53,7 +55,7 @@ def native_layouts(api):
 def build_spec(api):
     from cudnn.frost.buffers import is_contiguous
     from cudnn.frost.compiled_cache import template_key
-    from cudnn.sdpa.fwd.kernels.sm80.prepared_host import compile_host
+    from cudnn.sdpa.fwd.kernels.sm80.prepared_host import compile_bounded_host, compile_host
 
     operands, geometry = [], []
 
@@ -108,12 +110,28 @@ def build_spec(api):
         ),
         "prepared_dense",
     )
-    artifact = compile_host(api._k_mod, api._params, geometry, api.swa_window_runtime, api.right_bound_runtime, key, api.s_k_max if api.paged else None)
+    bounded = bool(getattr(api, "dense_bounded", False))
+    if bounded:
+        key = template_key(
+            vars(api._k_mod),
+            dict(heads=(api.h_q, api.h_kv), dimensions=(api.head_dim_qk, api.head_dim_v), right_bound=api.right_bound_runtime),
+            "prepared_dense_bounded",
+        )
+        artifact = compile_bounded_host(api._k_mod, api._params, (api.h_q, api.h_kv), (api.head_dim_qk, api.head_dim_v), api.right_bound_runtime, key)
+    else:
+        artifact = compile_host(api._k_mod, api._params, geometry, api.swa_window_runtime, api.right_bound_runtime, key, api.s_k_max if api.paged else None)
     fn = positional_entry(artifact)
     if fn is None:
         raise NotImplementedError("SM80 prepared forward requires a positional tvm-ffi entry")
     return LaunchSpec(
-        artifact, fn, tuple(operands), int(api.q_desc.device.index or 0), api.scale_softmax, api.scratch_workspace_bytes(), kv_fp8=bool(api._params.kv_fp8)
+        artifact,
+        fn,
+        tuple(operands),
+        int(api.q_desc.device.index or 0),
+        api.scale_softmax,
+        api.scratch_workspace_bytes(),
+        kv_fp8=bool(api._params.kv_fp8),
+        bounded=bounded,
     )
 
 
