@@ -37,7 +37,8 @@ def test_replay_batch_and_golden(d512, dtype):
     _check_replay_batch_and_golden(d512, dtype)
 
 
-def _check_replay_batch_and_golden(d512, dtype):
+def _check_replay_batch_and_golden(d512, dtype, payload_dtypes=None):
+    """``payload_dtypes`` (Q/K/V/O dtype, dO dtype) overrides the harness's payload; its goldens carry a payload tag."""
     import cudnn
     from cudnn.datatypes import torch_to_cudnn_data_type
     from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
@@ -46,8 +47,11 @@ def _check_replay_batch_and_golden(d512, dtype):
     left = getattr(d512, "_REPLAY_LEFT", 9)  # the D128 pair serves no window; D64 runs it with this one
     split = getattr(d512, "_SPLIT_K", None)  # a pinned SPLIT_K_SLC knob, on every graph of the check
     pinned = {} if split is None else {"split_k": split}
+    if payload_dtypes is not None:
+        pinned.update(input_dtype=payload_dtypes[0], do_dtype=payload_dtypes[1])
     run = d512._run_fp8(b=3, hq=2, hkv=1, sq=17, skv=33, causal=True, left=left, grad_dtype=dtype, seed=91457, **pinned).check()
     payload = run.inputs["q"].dtype
+    do_payload = run.inputs["dO"].dtype
     sources = {name: value.clone() for name, value in run.inputs.items()}
     scalars = {name: run.pack[run.ts[name]].clone() for name in d512._SCALARS}
     before = snapshot({**sources, **scalars})
@@ -63,6 +67,7 @@ def _check_replay_batch_and_golden(d512, dtype):
                 17,
                 d512._D,
                 fp8=torch_to_cudnn_data_type(payload),
+                do_dtype=torch_to_cudnn_data_type(do_payload),
                 hkv=1,
                 skv=33,
                 causal=True,
@@ -139,7 +144,8 @@ def _check_replay_batch_and_golden(d512, dtype):
     if golden is False:  # a configuration with no recorded baseline: the replay and batch checks above are the test
         return
     if golden is not None:
-        assert_golden(f"{golden}_" + str(dtype).split(".")[-1], before, baseline)
+        tag = "" if payload_dtypes is None else ("hybrid_" if payload != do_payload else str(payload).split(".")[-1] + "_")
+        assert_golden(f"{golden}_{tag}" + str(dtype).split(".")[-1], before, baseline)
     elif d512._D in (512, 128, 64):
         assert_golden(f"sdpa_d{d512._D}_fp8_bwd_" + str(dtype).split(".")[-1], before, baseline)
     elif dtype == torch.bfloat16:
