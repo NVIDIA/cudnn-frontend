@@ -270,8 +270,8 @@ def _sm100_window_decode_partial_pack(row: str, facts) -> bool:
 
 
 def _sm100_q1_paged_decode(row: str, facts, thd: bool = False) -> bool:
-    """cc 10.0 unwindowed paged single-row GQA decode at D64 (the part of sm100_q1_paged_d64_d128_v2_20261227's domain that ships),
-    with a padded Q, or with a THD Q when ``thd``."""
+    """cc 10.0 unwindowed paged single-row GQA decode at D64 or D128 (the domain of sm100_q1_paged_d64_d128_v2_20261227 and its D128
+    re-score sm100_q1_paged_d128_v4_20261227), with a padded Q, or with a THD Q when ``thd``."""
     return (
         row == "sdpa_fwd_prefill_sm100"
         and tuple(facts.device_cc or ()) == (10, 0)
@@ -279,7 +279,7 @@ def _sm100_q1_paged_decode(row: str, facts, thd: bool = False) -> bool:
         and facts.has_paged_kv
         and bool(facts.thd) == thd
         and facts.window_left is None
-        and (facts.d_qk, facts.d_v) == (64, 64)
+        and (facts.d_qk, facts.d_v) in ((64, 64), (128, 128))
     )
 
 
@@ -295,7 +295,14 @@ def _sm100_q1_paged_decode_partial_pack(row: str, facts) -> bool:
 def _sm100_q1_paged_d64_wide_group(row: str, facts) -> bool:
     """A :func:`_sm100_q1_paged_decode` graph at GQA group 16 or 32, the groups sm100_q1_paged_d64_wide_group_v3_20261227 timed:
     FROST's lead there runs past the cost ceiling where smaller groups trail, so it keys apart. Wider groups stay unmeasured."""
-    return _sm100_q1_paged_decode(row, facts) and facts.h_q // max(1, facts.h_kv) in (16, 32)
+    return _sm100_q1_paged_decode(row, facts) and facts.d_qk == 64 and facts.h_q // max(1, facts.h_kv) in (16, 32)
+
+
+def _sm100_q1_paged_d128_untimed_group(row: str, facts) -> bool:
+    """A D128 :func:`_sm100_q1_paged_decode` graph whose GQA group is not a power of two: sm100_q1_paged_d128_v4_20261227 timed groups
+    2-32 only, and odd groups run other kernels and splits (G10 on the single-row tile ran 2.8x the backend on GB200), so they key apart."""
+    g = facts.h_q // max(1, facts.h_kv)
+    return _sm100_q1_paged_decode(row, facts) and facts.d_qk == 128 and g & (g - 1) != 0
 
 
 def _sm107_verify_partial_pack(row: str, facts) -> bool:
@@ -647,6 +654,8 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         group = "gqa_body"
     if group == "gqa" and _sm100_q1_paged_d64_wide_group(row, facts):
         group = "gqa_wide"
+    if group == "gqa" and _sm100_q1_paged_d128_untimed_group(row, facts):
+        group = "gqa_npow2"
     if group == "gqa" and _sm100_q1_paged_decode(row, facts, thd=True):
         group = "gqa_thd"  # the study timed padded Q only
     if group in ("gqa", "mha") and phase == "prefill" and layout == "paged" and mask == "causal_br" and not facts.has_sink:
@@ -1047,6 +1056,8 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # net-value bar on both D64 class sides (changed-cell geomean 0.938 / 0.888, net time saved > 0).
     # sm100_q1_paged_d64_wide_group_v3_20261227: its 96 holdout cells timed in f16 (same board and backend) passed the same bar on both
     # sides (changed-cell geomean 0.603 / 0.617, no losing cell).
+    # sm100_q1_paged_d128_v4_20261227: its 168 holdout cells timed in f16 (same board and backend) passed the same bar on both D128
+    # sides (changed-cell geomean 0.886 / 0.928).
     ("sdpa_fwd_prefill_sm100", "f16"): (
         "bf16",
         frozenset(
@@ -1063,6 +1074,7 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm100_paged_d64_d256_prefill_20261111",
                 "sm100_paged_unpacked_short_q_20261128",
                 "sm100_prefill_d192_gaps_20261118",
+                "sm100_q1_paged_d128_v4_20261227",
                 "sm100_q1_paged_d64_d128_v2_20261227",
                 "sm100_q1_paged_d64_wide_group_v3_20261227",
                 "sm100_swa_prefill_20261031",
@@ -1290,13 +1302,21 @@ TABLE: Dict[Tuple, Entry] = {
         "always", None, "sm100_d256_decode_v4_924_20261116"
     ),
     # study sm100_q1_paged_d64_d128_v2_20261227 (B200 1000 W, cold timing, cuDNN 9.24.0.43 fit, 9.24 + 9.30.0.32 holdout): unwindowed paged single-row
-    # packed GQA decode at D64, FE-native and FlashInfer graphs; FROST leads up to a cost ceiling, from a cache floor. Its D128 entries passed on
-    # B200 and failed on GB200 (152 SMs) and do not ship.
+    # packed GQA decode at D64, FE-native and FlashInfer graphs; FROST leads up to a cost ceiling, from a cache floor. Its D128 rules ship
+    # under sm100_q1_paged_d128_v4_20261227 below.
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa", False): Entry(
         "le", 29.181, "sm100_q1_paged_d64_d128_v2_20261227", "cost", ("ge", 9.989, "kv")
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa", True): Entry(
         "le", 30.427, "sm100_q1_paged_d64_d128_v2_20261227", "cost", ("ge", 9.908, "kv")
+    ),
+    # study sm100_q1_paged_d128_v4_20261227 (B200 1000 W, cold timing; GB200 check): sm100_q1_paged_d64_d128_v2_20261227's frozen D128 rules,
+    # re-scored on fresh head pairs (G2-G32) and re-timed v2 holdout cells with the cluster-reduce split at 148 and 152 SMs.
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "none", False, "gqa", False): Entry(
+        "le", 30.195, "sm100_q1_paged_d128_v4_20261227", "cost", ("ge", 9.696, "kv")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "none", False, "gqa", True): Entry(
+        "le", 15.364, "sm100_q1_paged_d128_v4_20261227", "kv"
     ),
     # study sm100_q1_paged_d64_wide_group_v3_20261227 (B200 1000 W, cold timing, cuDNN 9.24.0.43 fit, 9.24 + 9.30.0.32 holdout, GB200 check):
     # whole packs at GQA group 16 / 32 (`_sm100_q1_paged_d64_wide_group`); FROST leads the whole class.

@@ -118,6 +118,7 @@ from cudnn.sdpa.fwd.config_sm120 import (
     tile_domain,
 )
 from cudnn.sdpa.fwd.engines import (
+    LIVE_S_Q_SPLIT_OWNERS,
     device_split_domain,
     unbounded_override_split,
     select_sm107_half_geometry,
@@ -6298,8 +6299,10 @@ def recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     if kind == "A" and not plans and facts.has_bias:
         plans = _recommend("FALLBACK", facts, offered)
     if _override_may_shorten_split(facts):
-        # A dense split launches exactly the declared S_q and refuses a shorter run; an explicitly built split stays legal.
-        plans = [p for p in plans if (getattr(p.knobs, "split_kv", None) or 1) == 1]
+        # A dense split launches exactly the declared S_q and refuses a shorter run, except on an owner whose split binds the
+        # live S_q; an explicitly built split stays legal.
+        live_s_q = {offered[name] for name in LIVE_S_Q_SPLIT_OWNERS if name in offered}
+        plans = [p for p in plans if (getattr(p.knobs, "split_kv", None) or 1) == 1 or p.engine_id in live_s_q]
     later = _sm80_later_part_plan(facts, offered)
     return [p for p in plans if p.engine_id not in {q.engine_id for q in later}] + later
 
@@ -6328,6 +6331,22 @@ def _sm80_later_part_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
         if knobs is not None:
             return [PlanConfig(engine_id, knobs)]
     return []
+
+
+def _sm90_dense_override_plans(kind, facts, offered: Dict[str, int]) -> List[PlanConfig]:
+    """The declaration's fixed-shape candidates, in their order, that a bounded SM90 owner serves: the policy row declines
+    overrides, and a bounded dense plan launches its live tiles in NATURAL order."""
+    fixed = _recommend_sm100_implementation(
+        kind, replace(facts, shape_overrides=False), offered, select_sm90_geometry, policy=sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90")
+    )
+    by_id = {engine_id: spec for spec in ENGINE_SPECS for name, engine_id in offered.items() if name == spec.name}
+    out: List[PlanConfig] = []
+    for plan in fixed:
+        knobs = replace(plan.knobs, sched_policy=SCHED_NATURAL)
+        bounded = PlanConfig(plan.engine_id, knobs)
+        if bounded not in out and plan.engine_id in by_id and mismatch(by_id[plan.engine_id].capabilities, facts, knobs) is None:
+            out.append(bounded)
+    return out
 
 
 def _sm90_override_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
@@ -6497,6 +6516,9 @@ def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
         return _recommend_sm100_implementation(kind, facts, offered, sm120_half.select_geometry, policy=sm100_legacy_policy_spec(sm120_half.LEGACY_ROW))
     if facts.device_cc == (9, 0) and not (facts.is_fp8 or facts.is_mxfp8 or facts.is_backward):
         plans = _recommend_sm100_implementation(kind, facts, offered, select_sm90_geometry, policy=sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90"))
+        if not plans and facts.shape_overrides and not facts.thd:
+            plans = _sm90_dense_override_plans(kind, facts, offered)
+            plans += [p for p in _sm90_override_plan(facts, offered) if p not in plans]
         return plans or _sm90_override_plan(facts, offered)
     out: List[PlanConfig] = []
     for engine_id, spec in _eligible(facts, offered):

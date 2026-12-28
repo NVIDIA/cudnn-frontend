@@ -18027,3 +18027,23 @@ export CUBLAS_WORKSPACE_CONFIG=:4096:8
 D=sdpa/frost/test_sdpa_fwd_thd_whole_pack_sm100_determinism.py
 CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q $D -k device   # 2 passed
 ```
+
+## SM120 FP16/BF16 general tile with a device-resident attn_scale — 2026-12-27 (PT)
+
+`test_sm120_frost_paged_thd_device_scale_determinism` in `sdpa/frost/test_sdpa_fwd_paged_sm120.py` adds three L0 THD-paged
+cases on engine 20544 (M128/N64) that bind `attn_scale` as a device-resident FP32 `(1, 1, 1, 1)` tensor:
+`bf16-d128-negative` (scale -1/sqrt(128)), `fp16-d64-packed-zero` (scale 0, equal weight on the live keys) and
+`fp16-d128-split3-negative` (scale -0.0625, split 3). The checks are those of `test_thd_batch_and_golden`: replay,
+reordered/duplicated batches, a sequence alone, changed neighbours, the FP64 reference at the bound scale and the golden.
+The scale tensor is part of the golden's inputs.
+
+Runtime: NVIDIA RTX PRO 6000 Blackwell Server Edition (cc 12.0, 188 SMs), driver 620.70.10, PyTorch 2.14.1+cu130,
+CUDA 13.0, cuDNN 9.30.0, CuTe DSL 4.8.0. The goldens are 3 new files in `3e72ab63e9e2215d/`.
+
+```
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+D=sdpa/frost/test_sdpa_fwd_paged_sm120.py
+CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q $D -k device_scale     # 3 passed
+CUDNN_DETERMINISM_GOLDENS=<that directory> python -m pytest -m L0 -q $D -k device_scale   # 3 passed
+```
