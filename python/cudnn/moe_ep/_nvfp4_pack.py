@@ -734,18 +734,18 @@ class DualPack:
         row = rb * 16 + warp
         inner = self.width // 2
         tile_base = base[0] + offset
-        if cutlass.const_expr(self.local_pre):
-            pre_ptr = pre.iterator + row * self.width
-        else:
-            pre_ptr = cute.make_ptr(cutlass.Float32, pre[self.pre_field], AddressSpace.gmem)
-            pre_ptr = pre_ptr + (tile_base * 256 + row) * self.width
         pitch = 260
         smem = SmemAllocator()
         slabs = 3 if self.local_pre else 2
         sm = smem.allocate_tensor(cutlass.Float32, cute.make_layout(slabs * 16 * pitch), byte_alignment=16)
         if cutlass.const_expr(self.local_pre):
+            pre_ptr = pre.iterator + row * self.width
             lut_one = smem.allocate_tensor(cutlass.Float32, cute.make_layout(128), byte_alignment=16)
             lut_1p5 = smem.allocate_tensor(cutlass.Float32, cute.make_layout(128), byte_alignment=16)
+        else:
+            pre_ptr = cute.make_ptr(cutlass.Float32, pre[self.pre_field], AddressSpace.gmem)
+            pre_ptr = pre_ptr + (tile_base * 256 + row) * self.width
+            lut_one = lut_1p5 = None
         active = True
         if cutlass.const_expr(self.masked):
             active = tile_base + rb // 16 < base[1]
