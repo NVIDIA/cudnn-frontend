@@ -682,12 +682,14 @@ def test_paged_thd_device_scale_determinism(engine, case_id, scale):
     golden. These rows' split counts follow the batch, so batch invariance is outside their contract."""
     import determinism_utils as det
 
-    d, prefix, _ = _paged_row(engine)
+    d, prefix, must_split = _paged_row(engine)
     q_lens, kv_lens, page = PAGED_CASES[case_id]
     case = _PagedThd(q_lens, kv_lens, page, d=d)
     g, pack, out, value = case.graph()
     plans = _ranked(g, engine)
-    plan = next((i for i in plans if (g.plans[i].knobs.split_kv or 1) > 1), plans[0])
+    split_plans = [i for i in plans if (g.plans[i].knobs.split_kv or 1) > 1]
+    assert split_plans or not must_split, f"{engine} {case_id}: no split plan ranked"
+    plan = (split_plans or plans)[0]
     g.select_plan(plan)
     g.check_support()
     g.build_plans()
