@@ -140,6 +140,7 @@ class BackwardWindow:
         self.recomp_da_scaled = None
         if self.recompute_fc1:
             self.recomp_gather = GatherSwizzleX(h, rows, device, indirect_k=state.k if state.compact_fc1_a else 0, masked=state.bounded_groups)
+            self.gathered = [torch.cuda.Event() for _ in range(2)]
             self.recomp_gathered = [
                 (self.recomp_gather.payload, self.recomp_gather.sf),
                 (torch.empty_like(self.recomp_gather.payload), torch.zeros_like(self.recomp_gather.sf)),
@@ -174,8 +175,6 @@ class BackwardWindow:
         else:
             self.get, self.put = state.exchange.compile_transfer(k, rows, scale_dx=True)
         self.received = [torch.cuda.Event() for _ in self.p]
-        self.gathered = [torch.cuda.Event() for _ in self.p]
-        self.recomp_done = [torch.cuda.Event() for _ in self.p]
         self.mma_ready = [torch.cuda.Event() for _ in self.p]
         self.ready = [torch.cuda.Event() for _ in self.p]
         self.sent = [torch.cuda.Event() for _ in self.p]
@@ -239,8 +238,6 @@ class BackwardWindow:
                 )
             self.received[buffer].record(reader)
             if self.recompute_fc1:
-                if group >= 2:
-                    reader.wait_event(self.recomp_done[buffer])
                 self.recomp_gather.run(state.recomp_x_ptrs, slots, base, group * t, out=self.recomp_gathered[buffer], stream=reader)
                 self.gathered[buffer].record(reader)
 
@@ -277,8 +274,9 @@ class BackwardWindow:
             else:
                 da = self.fc2.multiply(banks[1], e, self.mma_ready[buffer], packed=self.packed[buffer], route=route)
             if group + 1 < groups:
-                # FC2 begins after the previous activation consumed this input
-                # buffer. The next transfer can reuse it during the current MMA.
+                # The previous group's FC1 recompute and activation precede
+                # this event on main. The reader can reuse both of that
+                # group's buffers while the current FC2 MMA runs.
                 reader.wait_event(self.mma_ready[buffer])
                 receive(group + 1)
             if group >= 2:
@@ -301,7 +299,6 @@ class BackwardWindow:
                     e,
                     *route,
                 )
-                self.recomp_done[buffer].record(main)
                 pre_2d = self.recomp_pre.squeeze(-1)
                 if self.activation is not None:
                     if fc1_interleaved:
@@ -368,5 +365,4 @@ class BackwardWindow:
             self.ready[buffer].record(main)
             writer.wait_event(self.ready[buffer])
             publish(group, dx)
-        main.wait_stream(reader)
         main.wait_stream(writer)

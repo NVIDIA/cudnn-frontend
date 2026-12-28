@@ -156,6 +156,13 @@ def _roundtrip_nvfp4_4lane(av, fc1_enc, *, use_lut=None, lut_one=None, lut_1p5=N
 
 
 @cute.jit
+def _backward_scale(amax, encode):
+    # Keep scalar and batched packs on the same side of E4M3 midpoints.
+    scaled = div_rn_f32(amax * encode, opaque_f32_bits(_FP4_MAX_BITS))
+    return cutlass.Float32(cute.math.min(scaled, cutlass.Float32(448))).to(cutlass.Float8E4M3FN)
+
+
+@cute.jit
 def _backward_payload(
     values,
     encode,
@@ -175,7 +182,8 @@ def _backward_payload(
             values[j], values[j + 1] = cute.arch.mul_packed_f32x2((values[j], values[j + 1]), scale512, rnd="rn", ftz=False)
     inv = cutlass.Float32(0)
     if scale > 0.0:
-        inv = cute.arch.fmin(encode * cute.arch.rcp_approx(scale), cutlass.Float32(3.4028234663852886e38))
+        # A rounded reciprocal can move a tie across an E2M1 rounding boundary.
+        inv = div_rn_f32(encode, scale)
     if cutlass.const_expr(sr):
         seed = rng_state[0].bitcast(cutlass.Uint32)
         off = rng_state[1].bitcast(cutlass.Uint32)
@@ -276,9 +284,7 @@ class PackTile:
                 packed.store(((vals.load() * pre_scale) * inv).to(cutlass.Float4E2M1FN))
                 word = cute.recast_tensor(packed, cutlass.Int64)[0]
             else:
-                rounded = cutlass.Float32(cute.math.min(div_rn_f32(amax * encode, opaque_f32_bits(_FP4_MAX_BITS)), cutlass.Float32(448))).to(
-                    cutlass.Float8E4M3FN
-                )
+                rounded = _backward_scale(amax, encode)
                 global_tile = (tile_base[0].to(cutlass.Int32) + tile_offset + tile) if cutlass.const_expr(self.sr) else (tile_offset + tile)
                 word = _backward_payload(
                     vals,
@@ -387,8 +393,8 @@ def _swiglu_grad_and_act_x2(g0, g1, u0, u1, grad0, grad1, prob, total, limit: cu
     act0, act1 = cute.arch.mul_packed_f32x2((ug0, ug1), (sig0, sig1), rnd="rn", ftz=False)
     prob2 = (prob, prob)
     ds0, ds1 = cute.arch.mul_packed_f32x2((grad0, grad1), prob2, rnd="rn", ftz=False)
-    ga0, ga1 = cute.arch.mul_packed_f32x2((grad0, grad1), (act0, act1), rnd="rn", ftz=False)
-    total = total + ga0 + ga1
+    total += grad0 * act0
+    total += grad1 * act1
     om0, om1 = cute.arch.sub_packed_f32x2((cutlass.Float32(1.0), cutlass.Float32(1.0)), (sig0, sig1), rnd="rn", ftz=False)
     der0, der1 = cute.arch.fma_packed_f32x2((silu0, silu1), (om0, om1), (sig0, sig1), rnd="rn", ftz=False)
     dsu0, dsu1 = cute.arch.mul_packed_f32x2((ds0, ds1), (uc0, uc1), rnd="rn", ftz=False)
@@ -559,7 +565,7 @@ def _encode_block(
         maximum = precomputed_amax
     else:
         maximum = cute.math.abs(values.load()).reduce(cute.ReductionOp.MAX, cutlass.Float32(0), 0)
-    scale = cutlass.Float32(cute.math.min((maximum * norm) * cute.arch.rcp_approx(cutlass.Float32(6.0)), cutlass.Float32(448))).to(cutlass.Float8E4M3FN)
+    scale = _backward_scale(maximum, norm)
     return _backward_payload(values, norm, scale.to(cutlass.Float32), sr=sr, rng_state=rng_state, c0=c0, c1=c1, k1_const=k1_const), scale
 
 
@@ -748,8 +754,6 @@ class DualPack:
             active = tile_base + rb // 16 < base[1]
         if active:
             div_val = divisor[0]
-            use_inv_div = (div_val != cutlass.Float32(1.0)) & (div_val >= cutlass.Float32(2.0**-110)) & (div_val <= cutlass.Float32(2.0**110))
-            inv_div = div_rn_f32(cutlass.Float32(1.0), div_val) if use_inv_div else cutlass.Float32(1.0)
             norm_val = norm[0]
             p_row = prob[row]
             valid_row = slots[row] >= cutlass.Int64(0)
@@ -787,11 +791,7 @@ class DualPack:
                         for j in cutlass.range_constexpr(0, 4, 2):
                             gv[j], gv[j + 1] = cute.arch.mul_packed_f32x2((gv[j], gv[j + 1]), as2, rnd="rn", ftz=False)
                             uv[j], uv[j + 1] = cute.arch.mul_packed_f32x2((uv[j], uv[j + 1]), as2, rnd="rn", ftz=False)
-                    if use_inv_div:
-                        inv2 = (inv_div, inv_div)
-                        dv[0], dv[1] = cute.arch.mul_packed_f32x2((dv[0], dv[1]), inv2, rnd="rn", ftz=False)
-                        dv[2], dv[3] = cute.arch.mul_packed_f32x2((dv[2], dv[3]), inv2, rnd="rn", ftz=False)
-                    elif div_val != cutlass.Float32(1.0):
+                    if div_val != cutlass.Float32(1.0):
                         for j in cutlass.range_constexpr(4):
                             dv[j] = div_rn_f32(dv[j], div_val)
                     for j in cutlass.range_constexpr(0, 4, 2):
@@ -1718,7 +1718,8 @@ class GatherSwizzleX:
             src_sf_u32 = cute.make_ptr(cutlass.Uint32, src_ptrs[1], AddressSpace.gmem)
         dst_sf_base = dst_sf.iterator.toint()
         base_row = (base[0] + cutlass.Int64(tile_offset)) * cutlass.Int64(256)
-        vec_pairs = self.groups // 2
+        # Odd group counts give alternating rows only 8-byte alignment.
+        vec = 2 if self.groups % 2 == 0 else 1
 
         row = cute.arch.block_idx()[0] * 4 + warp
         step = cute.arch.grid_dim()[0] * 4
@@ -1731,22 +1732,17 @@ class GatherSwizzleX:
             sf_row_block = (row // 128) * self.sf_blocks
             sf_row_sub = (row % 32) * 16 + ((row % 128) // 32) * 4
 
-            # Coalesced 128-bit payload gather/store across all 32 warp lanes (zero sync_threads).
-            v = lane
-            if src_row >= cutlass.Int64(0):
-                src_row_off = src_row * cutlass.Int64(self.groups)
-                while v < vec_pairs:
-                    pair = cute.make_rmem_tensor((2,), cutlass.Int64)
-                    cute.autovec_copy(cute.make_tensor((src_x + src_row_off + cutlass.Int64(v * 2)).align(16), cute.make_layout(2)), pair)
-                    cute.autovec_copy(pair, cute.make_tensor((dst_x.iterator + dst_row_off + cutlass.Int64(v * 2)).align(16), cute.make_layout(2)))
-                    v += 32
-            else:
-                zero2 = cute.make_rmem_tensor((2,), cutlass.Int64)
-                zero2[0] = cutlass.Int64(0)
-                zero2[1] = cutlass.Int64(0)
-                while v < vec_pairs:
-                    cute.autovec_copy(zero2, cute.make_tensor((dst_x.iterator + dst_row_off + cutlass.Int64(v * 2)).align(16), cute.make_layout(2)))
-                    v += 32
+            v = lane * vec
+            while v < self.groups:
+                words = cute.make_rmem_tensor((vec,), cutlass.Int64)
+                if src_row >= cutlass.Int64(0):
+                    src = src_x + src_row * cutlass.Int64(self.groups) + cutlass.Int64(v)
+                    cute.autovec_copy(cute.make_tensor(src.align(8 * vec), cute.make_layout(vec)), words)
+                else:
+                    words.fill(0)
+                dst = dst_x.iterator + dst_row_off + cutlass.Int64(v)
+                cute.autovec_copy(words, cute.make_tensor(dst.align(8 * vec), cute.make_layout(vec)))
+                v += 32 * vec
 
             # Coalesced 32-bit scale gather + F8_128x4 swizzled store.
             g4 = lane
@@ -1762,7 +1758,7 @@ class GatherSwizzleX:
                             if grp0 + k_sub < self.groups:
                                 sb = cute.arch.load(src_sf + src_base + cutlass.Int64(k_sub), cutlass.Uint8).to(cutlass.Uint32)
                                 sf_u32 = sf_u32 | (sb << cutlass.Uint32(k_sub * 8))
-                sf_off = cutlass.Int64((sf_row_block + g4) * 512 + sf_row_sub)
+                sf_off = cutlass.Int64(sf_row_block + g4) * 512 + sf_row_sub
                 st_global_u32(dst_sf_base + sf_off, sf_u32)
                 g4 += 32
             row += step
@@ -1775,6 +1771,13 @@ class GatherSwizzleX:
         self.kernel(src_ptrs, slots, dst_x, dst_sf, base, tile_offset).launch(grid=(grid_x, 1, 1), block=(128, 1, 1), stream=stream)
 
     def run(self, src_ptrs, slots, base, tile_offset: int = 0, *, out=None, stream=None):
+        """Enqueue a gather and return the payload and swizzled scales.
+
+        Pass a pair matching the plan's contiguous, 16-byte aligned CUDA buffers
+        or omit it to reuse them. Padding slots are zeroed and rows outside the
+        live window retain their contents. The caller orders producers and
+        consumers on the supplied PyTorch stream (default: current stream).
+        """
         payload, sf = (self.payload, self.sf) if out is None else out
         cu_stream = cuda.CUstream((torch.cuda.current_stream() if stream is None else stream).cuda_stream)
         self.fn(

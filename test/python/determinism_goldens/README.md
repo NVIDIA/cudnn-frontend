@@ -16353,6 +16353,31 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_TEST_NO_ISOLATION=1 \
   -m pytest -p no:cacheprovider -v --tb=short --maxfail=1 -m L0 moe_ep/cutemok/test_cutemok.py
 ```
 
+## NVFP4 MegaMoE backward packing and FC1 recomputation
+
+The L0 cases in `moe_ep/test_nvfp4_megamoe_backward.py` exercise the windowed
+backward kernels and the shared 16-point RHT. The EP1 replay case uses
+`T=2816, E=4, H=512, I=256, K=4`, BF16 inputs, fixed routing, fused forward,
+FC1 recomputation, inline WGrad, RHT and stochastic rounding with seed 19
+and offset 3. Its 44 live tiles reuse the first gather buffer in a partial
+third group. It compares the forward record and all four gradients across
+fresh allocations under concurrent work, then compares the gradients from
+serial execution and CUDA Graph replay, including a changed forward input.
+The rounding cases check E2M1, E4M3, BF16 dX and FP32 dprob independently.
+
+On NVIDIA B300, CUDA 13.0, cuDNN 9.20.0, PyTorch 2.12.1+cu130 and CuTe DSL
+4.8.0, the following command from `test/python` passed 13 cases with 29
+deselected. Both DualPack and RepackSaved agreed with cold launches on
+3,000 warm and 3,000 poisoned launches each. The control reproduced on
+200 of 200 launches. The stress checks measure repeatability. SM100, SM107,
+batch invariance and cross-version golden comparisons remain unverified.
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n 0 -m L0 -q -rs --disable-warnings \
+  moe_ep/test_nvfp4_megamoe_backward.py \
+  -k "rht16_matches or gather_swizzle_masked_tail or repack_saved or recompute_replay_without_recompile or backward_pack_rounding_boundaries or peer_dx_rounds or swiglu_dprob_divides or dual_pack_stage_reuse"
+```
+
 ## MoE MXFP8 scale-row offsets — 2026-11-21
 
 The fused Gate/Up scale loader shifted a blocked scale layout by a signed

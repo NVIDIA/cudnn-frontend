@@ -173,7 +173,8 @@ arbitrary user callbacks.
 | `MoeEp.training_forward`, default mode | fprop | MXFP8 compute; BF16 or MXFP8 combine; BF16 out | Unsupported | SM100: Unverified; SM103: Unsupported | Unverified |
 | `MoeEp.training_backward` | bprop | MXFP8 compute, FP32 dprob | Unsupported | Unverified (SM103 requires batch-invariant forward) | Unverified, including standalone combine with rank input deduplication |
 | `MoeEp.training_wgrad` | wgrad | MXFP8 E4M3 operands, BF16 or FP32 dW | Unsupported | Unsupported | Supported for the tested configurations. Replay, expert invariance and warm stress passed. |
-| `MoeEp.training_backward` with inline WGrad and `MoeEp.training_wgrad` (fixed routes, seed and offset) | wgrad | NVFP4 operands, FP32 weight gradients | Unsupported | Unverified | Unverified |
+| `MoeEp.training_forward` and `MoeEp.training_backward` with FC1 recomputation, RHT and inline WGrad | fprop, bprop and wgrad | NVFP4 operands, BF16 output and dX, FP32 dprob and weight gradients | Unsupported | Fixed-input repeatability verified on SM103 at EP1 with fixed routes, seed and offset. Batch invariance and SM100 unverified. | Unverified |
+| `MoeEp.training_wgrad` (deferred) | wgrad | NVFP4 operands, FP32 weight gradients | Unsupported | Unverified | Unverified |
 | `MoeEp.training_backward_with_wgrad` | bprop and wgrad | MXFP8 E4M3 compute, BF16 or MXFP8 combine, BF16 dW, FP32 dprob | Unsupported | Unsupported | Graph replay repeatability verified for the tested EP1/EP2/EP4 and two-node EP8 cases on DSL 4.8.0 and 4.8.1. FP32 dprob uses a numerical tolerance. Batch invariance is unverified. |
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
 | `AttentionGateRowQuantDecode` (attention gate + per-row FP8 quantization of decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out | Unsupported | SM100: Supported; SM103: Supported | Supported |
@@ -862,8 +863,8 @@ for replay, batch-invariance, and stress-test results.
   excludes saved training tensors, which depend on the routed rows.
   SM100 inference and all SM103 execution require this mode.
 
-  Default-mode forward and training backward remain unverified.
-  Training backward uses FP32 atomics to reduce per-tile dprob partials,
+  For MXFP8, default-mode forward and training backward remain unverified.
+  MXFP8 training backward uses FP32 atomics to reduce per-tile dprob partials,
   so their summation order can vary.
   In `training_wgrad`, each output tile is reduced by one CTA
   over its expert's whole padded segment, with no split-K and no atomics.
@@ -883,6 +884,10 @@ for replay, batch-invariance, and stress-test results.
   inputs. They do not establish batch invariance or backward determinism.
   The routing-tail replay and WGrad determinism tests passed on SM107.
   The forward goldens cover only batch-invariant mode.
+- NVFP4 MegaMoE training with fused forward and FC1 recomputation uses a
+  fixed routing order and fixed Philox seed and offset for the repeatability
+  check. CUDA Graph replay reuses the captured seed and offset. Moving tokens
+  between 16-row quantization blocks can change their scales and RHT inputs.
 - Attention gate + quantize decode step (`AttentionGateQuantDecode`): no
   determinism switch and no numerics knob. The kernel has no reduction, so a
   row's bytes are a function of its own operand values and of the scale: a

@@ -362,8 +362,8 @@ def rht16_inplace(values, sign_mask: cutlass.Constexpr):
     applying this identically to both GEMM reduction operands preserves inner products:
     (A Q^T)(B Q^T)^T = A B^T.
 
-    Stages 2–4 use packed ``f32x2`` instructions (IEEE-754 RN, bitwise identical to scalar)
-    for 2x FMA pipe throughput on SM100+.
+    Stages 2–4 pair independent FP32 butterflies on SM100+ while preserving
+    the scalar operation order and round-to-nearest mode in each lane.
     """
     for i in cutlass.range_constexpr(16):
         if cutlass.const_expr((sign_mask >> i) & 1):
