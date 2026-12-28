@@ -1590,7 +1590,7 @@ def test_fp8_thd_d192_hang_engine_guard_arms(monkeypatch, cc, engines, over):
     monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
     monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.30.0")
     excluded = _bg.backend_engine_guard(None, _facts(**{**_FP8_THD_D192, **over, "device_cc": cc}))
-    assert set(excluded) == engines and all("hangs the GPU" in excluded[e] and "FROST serves" in excluded[e] for e in engines)
+    assert set(excluded) == engines and all("hangs the GPU" in excluded[e] and "otherwise the graph is declined" in excluded[e] for e in engines)
 
 
 @pytest.mark.cpu_only_test
@@ -1602,6 +1602,7 @@ def test_fp8_thd_d192_hang_engine_guard_arms(monkeypatch, cc, engines, over):
         dict(thd=False, padded=False),
         dict(has_paged_kv=True, page_size=64),
         dict(thd=False, mixed_qkv_ragged=True),
+        dict(mixed_qkv_ragged=True),  # ragged Q, dense K / V: not packed
         dict(is_fp8=False, dtype=cudnn.data_type.BFLOAT16),
         dict(is_fp8=False, is_mxfp8=True),
         dict(is_backward=True),
