@@ -3057,12 +3057,13 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
     )
 
 
+SM100_THD_SHORT_Q_CCS = ((10, 0), (10, 3))  # nonpaged THD pack-first and short-Q split; B300 unmeasured
 SM100_THD_D64_PACK_MAX_S_Q = 128  # past it packed and unpacked d64 multi-Q tie
 SM100_THD_MASK_FREE_PACK_MAX_S_Q = 128  # past it mask-free d128 FP16 unpacked multi-Q leads
 
 
 def _sm100_nonpaged_thd_pack_first(caps: Capabilities, facts) -> bool:
-    """Nonpaged causal or mask-free half THD GQA on cc 10.0 where the packed multi-Q plan leads the unpacked one beyond the groups
+    """Nonpaged causal or mask-free half THD GQA on cc 10.0 / 10.3 where the packed multi-Q plan leads the unpacked one beyond the groups
     _prefer_thd_pack_gqa and _sm100_mask_free_thd_pack name: every integral d128 group up to 16, and d64 up to
     SM100_THD_D64_PACK_MAX_S_Q query rows. Mask-free (no window, sink or right band) graphs pack up to
     SM100_THD_MASK_FREE_PACK_MAX_S_Q query rows."""
@@ -3070,7 +3071,7 @@ def _sm100_nonpaged_thd_pack_first(caps: Capabilities, facts) -> bool:
     mask_free = facts.window_left is None and not (facts.right_band_widening or facts.has_sink) and facts.s_q <= SM100_THD_MASK_FREE_PACK_MAX_S_Q
     return (
         _sm100_f16(caps, facts)
-        and tuple(facts.device_cc or ()) == (10, 0)
+        and tuple(facts.device_cc or ()) in SM100_THD_SHORT_Q_CCS
         and facts.thd
         and not facts.has_paged_kv
         and (facts.causal or mask_free)
@@ -4791,14 +4792,14 @@ SM100_THD_SHORT_Q_SPLIT_MAX_S_Q = 7  # nonpaged_thd_split_choice's prefill band 
 
 
 def _sm100_short_q_thd_split(caps: Capabilities, facts) -> bool:
-    """Native nonpaged half THD at 1-7 query rows on cc 10.0, d64 or d128, MHA or an integral group up to 16, any batch: the
+    """Native nonpaged half THD at 1-7 query rows on cc 10.0 / 10.3, d64 or d128, MHA or an integral group up to 16, any batch: the
     split single-Q plan leads the unsplit multi-Q tile here, and nonpaged_thd_split_choice's budget picks its split. Declared
     envelopes take the runtime split instead (device_split_domain)."""
     group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
     d64 = (facts.d_qk, facts.d_v) == (64, 64)
     return (
         _sm100_f16(caps, facts)
-        and tuple(facts.device_cc or ()) == (10, 0)
+        and tuple(facts.device_cc or ()) in SM100_THD_SHORT_Q_CCS
         and bool(facts.device_sm_count)
         and facts.thd
         and not facts.has_paged_kv
