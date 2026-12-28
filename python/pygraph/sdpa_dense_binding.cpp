@@ -565,12 +565,17 @@ class SdpaDenseBinder {
                 invalid("k / v must match q batch and share sequence extent");
             sk = k.extent1;
         }
-        if (shape_fixed_ && (sq != sq_ || sk != sk_))
+        if (shape_fixed_ && (sq != sq_ || (paged_ ? sk < sk_ : sk != sk_))) {
+            if (paged_)
+                invalid("this artifact was lowered for S_q=" + std::to_string(sq_) + ", S_kv=" + std::to_string(sk_) +
+                        " (page-table capacity must be at least " + std::to_string(sk_) + "); it does not serve (" +
+                        std::to_string(sq) + ", " + std::to_string(sk) + ")");
             invalid("this artifact was lowered for exactly S_q=" + std::to_string(sq_) +
                     ", S_kv=" + std::to_string(sk_) +
                     " (a square-mask / schedule canonicalization read the declared extents); "
                     "it does not serve (" +
                     std::to_string(sq) + ", " + std::to_string(sk) + ")");
+        }
         if (lpt_fixed_ && (b != b_ || sq != sq_))
             invalid("this artifact's grouped LPT schedule was compiled for exactly batch=" + std::to_string(b_) +
                     ", S_q=" + std::to_string(sq_) + "; it does not serve batch=" + std::to_string(b) +

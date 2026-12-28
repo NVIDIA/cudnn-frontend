@@ -2034,7 +2034,12 @@ def bind_dense(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], s
         s_kv = k.s
         frame[ix["k_ptr"]], frame[ix["k_strides"]] = k.ptr, k.strides
         frame[ix["v_ptr"]], frame[ix["v_strides"]] = v.ptr, v.strides
-    if spec.shape_fixed and (s_q, s_kv) != (spec.s_q_max, spec.s_k_max):
+    if spec.shape_fixed and (s_q != spec.s_q_max or (s_kv < spec.s_k_max if spec.paged else s_kv != spec.s_k_max)):
+        if spec.paged:
+            raise ValueError(
+                f"cudnn.sdpa: this artifact was lowered for S_q={spec.s_q_max}, S_kv={spec.s_k_max} "
+                f"(page-table capacity must be at least {spec.s_k_max}); it does not serve ({s_q}, {s_kv})"
+            )
         raise ValueError(
             f"cudnn.sdpa: this artifact was lowered for exactly S_q={spec.s_q_max}, S_kv={spec.s_k_max} (a square-mask / schedule canonicalization "
             f"read the declared extents); it does not serve ({s_q}, {s_kv})"
