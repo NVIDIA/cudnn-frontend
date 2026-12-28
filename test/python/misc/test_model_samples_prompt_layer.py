@@ -1145,10 +1145,12 @@ def test_the_row_of_the_multiplys_gate_values_and_where_it_serves():
 
     for stack in configs.PROVIDER_STACKS:
         assert selected((10, 0), stack) == GATES and selected((10, 0), stack, key=KEY) == KEY, "the default; the row below by an override"
-        for cc in ((9, 0), (10, 3), (10, 7), (12, 0)):
-            assert selected(cc, stack) == CHAIN, f"compute capability {cc}: neither row of the entries names it"
+        for cc in ((9, 0), (10, 3), (10, 7), (12, 0)):  # a class the row does not name: the block is where the rows below it put it
+            without = blocks.select_row(BLOCK, rows[1:], DeviceFacts(cc), 4, 256, stack, None, published).key
+            assert selected(cc, stack) == without != GATES, f"compute capability {cc}: the row moves nothing there"
             with pytest.raises(NotImplementedError, match=rf"serves compute capability 10\.0; this device is {cc[0]}\.{cc[1]}"):
                 selected(cc, stack, key=GATES)
+        assert selected((9, 0), stack) == selected((12, 0), stack) == CHAIN, "a class no row above the chain names"
     assert selected((10, 0), "reference") == CHAIN
     with pytest.raises(NotImplementedError, match="serves hidden 5120, la_key_heads 16, la_value_heads 48, la_head_dim 128, la_conv_width 4; this model has"):
         selected((10, 0), "native", key=GATES, model=_tiny_model().pass_model())
@@ -1367,6 +1369,147 @@ def test_a_decline_of_the_multiply_is_named_by_the_multiply():
         with pytest.raises(RuntimeError, match=said) as raised:
             served(*served._scratch(2, 4))
         assert isinstance(raised.value.__cause__, NotImplementedError) and served._declining() == _Multiply.entry
+
+
+def _graph_package():
+    """A stand-in for the installed package as far as the adapter's own multiply reads it (``fe_graph.MatmulBf16Graph``): a
+    graph that is planned on the engine the row is held to and executes the reference multiply on the tensors it is
+    handed.  ``handed`` keeps the shape of the rows of every execute."""
+    from model_samples.providers import fe_graph
+
+    package = SimpleNamespace(
+        __version__="a stand-in",
+        data_type=SimpleNamespace(FLOAT="FLOAT", BFLOAT16="BFLOAT16"),
+        numerical_note=SimpleNamespace(BATCH_INVARIANT="BATCH_INVARIANT"),
+        cudnnGraphNotSupportedError=type("NotSupported", (Exception,), {}),
+        handed=[],
+    )
+
+    class Product:
+        def set_output(self, flag):
+            return self
+
+        def set_data_type(self, kind):
+            return self
+
+    class Graph:
+        selected_engine = SimpleNamespace(name=fe_graph.ENGINE)
+
+        def __init__(self, **kinds):
+            self.out = Product()
+
+        def tensor(self, name, dim, stride, data_type):
+            return name
+
+        def matmul(self, A, B):
+            return self.out
+
+        def select_numeric_notes(self, notes):
+            return None
+
+        def build(self):
+            return None
+
+        def get_workspace_size(self):
+            return 0
+
+        def execute(self, pack, workspace):
+            package.handed.append(tuple(pack["activation"].shape))
+            pack[self.out].copy_((pack["activation"].double() @ pack["weight"].double()).to(torch.bfloat16))
+
+    package.pygraph = Graph
+    return package
+
+
+def test_a_block_of_the_row_is_held_to_the_rows_of_its_plan_where_the_graph_of_another_plan_exists(monkeypatch):
+    """The graphs of the bf16 multiply are a cache of the process, which outlives the block that built them.  The
+    multiply of a block serves the rows the block's plan was checked for (``check_support``) and no other count: a
+    block of the plan of another pass, and one no plan checked, called at the rows of a graph ANOTHER block's plan
+    built, are a ``ValueError`` of the multiply that names both counts -- as a block at its own rows is whose graph
+    no first use built.  None of them launches the graph or builds one."""
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import fe_graph
+    from model_samples.qwen_dense import configs
+
+    package = _graph_package()
+
+    class OnAStandIn(fe_graph.MatmulBf16Graph):
+        def _cudnn(self):
+            return package
+
+        def _on(self, device):
+            return contextlib.nullcontext()
+
+    monkeypatch.setattr(fe_graph, "_BF16_GRAPHS", {})  # the cache of the process: this cell starts with none and leaves none
+    row = next(row for row in configs.PROMPT_PROVIDERS[BLOCK] if row.key == GATES)
+    model = _tiny_model()
+    shape = (2 * model.geometry.la_value_heads, model.geometry.hidden)
+    stated, on_a_device = DeviceFacts((10, 0)), dataclasses.replace(DeviceFacts((10, 0)), total_bytes=1 << 30)
+    with _the_entries_are(key=GATES) as cls:
+
+        class WithItsMultiply(cls):  # the stand-ins of the three entries; the multiply is the adapter's own, on the stand-in package
+            def _gates(self):
+                if self._multiply is None:
+                    self._multiply = OnAStandIn(self)
+                return self._multiply
+
+        def block(facts, plan=None):
+            made = WithItsMultiply(row, model, facts, {"device": "cpu"})
+            if plan is not None:
+                made.check_support(*plan)
+                made.first_use(*plan)
+            return made
+
+        builder = block(on_a_device, plan=(2, 70))  # the plan of a pass of 140 rows builds the graph of 140 rows and calls it once
+        assert list(fe_graph._BF16_GRAPHS) == [("cpu", 140, *shape)] and package.handed == [(140, shape[1])]
+        builder(*builder._scratch(2, 70))
+        assert package.handed == [(140, shape[1])] * 2, "a call at the rows of its own plan is served"
+        said = "is one graph per row count, built with the plan of its pass; this multiply is of the plan of {} and is called with {} rows x weight "
+        other = block(stated, plan=(2, 4))  # the plan of a pass of 8 rows on stated device facts: nothing built
+        with pytest.raises(ValueError, match=said.format("a pass of 8 rows", 140)):
+            other(*other._scratch(2, 70))  # the graph of 140 rows is in the process: it is another plan's
+        unchecked = block(on_a_device)
+        with pytest.raises(ValueError, match=said.format("no pass", 140)):
+            unchecked(*unchecked._scratch(2, 70))
+        with pytest.raises(ValueError, match=said.format("a pass of 8 rows", 8)):
+            other(*other._scratch(2, 4))  # its own rows: no first use built that graph, and a call builds none
+        assert package.handed == [(140, shape[1])] * 2 and list(fe_graph._BF16_GRAPHS) == [("cpu", 140, *shape)], "no refused call launched or built a graph"
+
+
+def _every_value_one_step(values):
+    """A change of the values of a call, in place: every value that is not zero moved ONE bf16 value, up and down in
+    turn -- each of them inside the band of the row whose values a kernel makes."""
+    bits = values.view(torch.int16).view(-1)
+    bits += torch.where(torch.arange(bits.numel()) % 2 == 0, 1, -1).to(torch.int16) * (values.view(-1) != 0).to(torch.int16)
+
+
+def test_the_recurrence_of_the_row_of_the_multiply_is_judged_on_the_gate_values_it_was_handed():
+    """Every part of the row is judged on the operands its entry was handed.  The recurrence of this row is handed the
+    KERNEL's gate values, so the chain's recurrence its two ratios are taken against is fed those values, as it is
+    fed the block's own conv rows: with every gate value of a call one bf16 value off -- inside the band of the line
+    ``gate values``, which counts every one of them against the chain's OWN values -- the ratios of the recurrence
+    are what they are with the multiply's own values.  The 2e-2 of that line is the operation's band on its own
+    operands and takes up no difference of the gate values; what the moved values add up to behind the block is the
+    hand-over's to judge, and it does."""
+    import re
+
+    from model_samples import tie_out
+
+    def run(spoil):
+        with _the_entries_are(conv=_conv(chain_rounding=True), key=GATES, multiply=_Multiply(spoil=spoil)):
+            decode, passes = _pair(2, 80, key=GATES)
+            checks = tie_out.prompt_checks(passes, decode, _prompts(2, 70))
+        judged = _judged(checks)
+        return checks, re.findall(r"rms ratio ([0-9.e+-]+)", judged)[:2], judged.rsplit("  ", 1)[-1]
+
+    clean, own, verdict = run(None)
+    assert clean.ok and verdict == "PASS" and len(own) == 2, clean.text()
+    moved, ratios, verdict = run(_every_value_one_step)
+    line = _gate_line(moved)
+    assert line.endswith("0 outside it; 1,120 are another byte than the chain's, the largest distance 1 bf16 units    PASS"), line
+    assert (ratios, verdict) == (own, "PASS"), f"the recurrence's ratios moved with the gate values: {own} -> {ratios}"
+    verdicts = _verdicts(moved)
+    assert verdicts["blocks of a pass"] == "PASS" and verdicts["hand-over"] == "FAIL" and not moved.ok, moved.text()
 
 
 GEMM_KERNEL = "cudnn_kernel_cutlass_kernel_cudnngemmbatch_invariant_quantizedkernelBlockGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____"

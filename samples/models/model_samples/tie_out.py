@@ -340,7 +340,10 @@ their bytes are the kernel's arithmetic and not the chain's: the line prints how
 largest distance in units, and gates the count outside the band, at zero.  The chain's side is unchanged and
 independent of the kernel: the twin makes its own values with its own function, token by token, in the run's
 accumulation.  It is ONE line that changed its rule for ONE kind of row; a row on the chain's function is held byte
-for byte as before, and no other line, band or number moved.
+for byte as before, and no other line, band or number moved.  The recurrence of such a row reads the kernel's
+values, so the chain's recurrence its band is taken against is fed those values as it is fed the block's conv rows
+(``torch_ref.GdnPromptEntries``): the operation's band stays a statement on its own operands, and the distance of
+the gate values is not charged to it -- it is this line's, and what it adds up to behind the block the hand-over's.
 """
 
 from __future__ import annotations
@@ -1315,7 +1318,7 @@ def _judge_prompt_entries(stats: BlockStats, out, ref, state, ref_state, twin, l
     stats.conv_chain_equal += int((conv_rows.view(torch.int16) == twin.chain_conv.view(torch.int16)).sum())
     stats.conv_units = _largest(stats.conv_units, float(bf16_units(conv_rows, twin.conv_rows).amax()))
     stats.conv_equal = stats.conv_equal and bytes_equal(conv, ref_conv)
-    # the recurrence: the operation's band against the chain's recurrence on the block's own conv rows
+    # the recurrence: the operation's band against the chain's recurrence on the block's own conv rows (and gate values, where a kernel made them)
     stats.rows_rms = _largest(stats.rows_rms, rms_ratio(rows, twin.forced_rows))
     stats.state_rms = _largest(stats.state_rms, rms_ratio(recurrent[slots], twin.forced_state))
     stats.chain_rows_rms = _largest(stats.chain_rows_rms, rms_ratio(rows, ref_rows))

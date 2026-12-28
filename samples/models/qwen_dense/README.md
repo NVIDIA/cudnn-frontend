@@ -2693,7 +2693,8 @@ row above with two changes; every other call of it is that row's:
   the normed rows of the pass `[rows, 5120]` and the stored weight `[96, 5120]` as its transposed view, each read
   where it stands, into `[rows, 96]` bf16. The engine the package plans the graph on is read back and held to
   `batch_invariant_gemm`; it sums in fp32 and rounds once. The graph is built while the run is planned, one per row
-  count, and a call never builds. No multiply of a library is left in a call of the block.
+  count; a call never builds and is held to the rows of its own plan, so a graph another plan built in the same
+  process serves none of its calls. No multiply of a library is left in a call of the block.
 * **the queries, keys and values** go to the recurrence as three column ranges of the conv's rows where they stand,
   not as three copies: the operation reads a column slice of a wider per-token buffer whose token pitch and column
   offset are multiples of 16 bytes (`docs/operations/LinearAttention.md`), and a row of the conv is 20,480 bytes with
@@ -2709,7 +2710,9 @@ accumulation, independent of the kernel -- in the band of every multiply that ro
 value finite and within one bf16 unit of the chain's. It prints the count compared and the count outside the band,
 which gates at zero, and beside them the count of another byte than the chain's and the largest distance in units,
 which gate nothing. This is the one line whose rule differs between the two rows: on the row above, whose values are
-the chain's function in one call, it is a line of bytes as before, and no other line, band or number moved. In the
+the chain's function in one call, it is a line of bytes as before, and no other line, band or number moved. The
+recurrence of the row reads the kernel's values, so the chain's recurrence it is held to is fed those values too, as
+it is fed the block's conv rows: its band stays the operation's own, on the operands it was handed. In the
 kernel check of a traced pass a call of the block launches at least one kernel of the conv, of the recurrence and of
 the multiply, and exactly one of the gated norm's entry. Where the row does not serve -- another GPU class, another
 width -- the block is on the row below it that does, by the table of the pass, which every run prints: nothing is

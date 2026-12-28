@@ -1298,9 +1298,11 @@ BF16_KEY = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+fe.b
 BF16_ENTRY = "cudnn.pygraph matmul of bf16 operands, numerical note BATCH_INVARIANT"
 
 
-def _bf16_multiply(package):
+def _bf16_multiply(package, rows=None):
     """``fe_graph.MatmulBf16Graph`` on ``package``, on the CPU, where no device is made the current one.  The adapter that
-    owns it is a stand-in: the key of its row, and what it says of the installation's toolchain."""
+    owns it is a stand-in: the key of its row, and what it says of the installation's toolchain.  ``rows``: the rows of
+    the pass that adapter's plan was checked for, as its ``check_support`` states them; without them it is the
+    multiply of no plan."""
     from model_samples.providers import fe_graph
 
     class OnAStandIn(fe_graph.MatmulBf16Graph):
@@ -1310,7 +1312,10 @@ def _bf16_multiply(package):
         def _on(self, device):
             return contextlib.nullcontext()
 
-    return OnAStandIn(types.SimpleNamespace(row=types.SimpleNamespace(key=BF16_KEY), _unmet=lambda: package.unmet))
+    made = OnAStandIn(types.SimpleNamespace(row=types.SimpleNamespace(key=BF16_KEY), _unmet=lambda: package.unmet))
+    if rows is not None:
+        made.rows = rows
+    return made
 
 
 @pytest.mark.cpu_only_test
@@ -1322,9 +1327,9 @@ def test_the_bf16_multiply_declares_one_operation_and_reads_both_operands_where_
     from model_samples.providers import fe_graph
 
     package = _package()
-    multiply = _bf16_multiply(package)
-    assert multiply.entry == BF16_ENTRY and multiply.installed() is None
     rows, n, k = 6, 4, 16
+    multiply = _bf16_multiply(package, rows=rows)
+    assert multiply.entry == BF16_ENTRY and multiply.installed() is None
     multiply.first_use("cpu", rows, n, k)
     multiply.first_use("cpu", rows, n, k)  # found, not built again
     assert len(package.graphs) == 1 and list(fe_graph._BF16_GRAPHS) == [("cpu", rows, n, k)] and not fe_graph._GRAPHS, "one graph, in a cache of its own"
@@ -1349,8 +1354,8 @@ def test_the_bf16_multiply_declares_one_operation_and_reads_both_operands_where_
 
 @pytest.mark.cpu_only_test
 def test_the_bf16_multiply_declines_by_name_and_never_builds_in_a_call():
-    """What the multiply declines.  A call at a row count no plan built the graph of is a ``ValueError`` that names
-    the count, and builds nothing; an operand that is not bf16, not one contiguous block or not of the weight's width
+    """What the multiply declines.  A call at the rows of its plan whose graph no first use built is a ``ValueError``
+    that names the count, and builds nothing; an operand that is not bf16, not one contiguous block or not of the weight's width
     is a ``ValueError`` that names it -- nothing is copied to make it fit, and nothing is executed.  At its first use:
     a plan on another engine under the note is a SKIP that names both engines; a graph nothing plans is the
     installation's (a SKIP) where the owning adapter says its toolchain is unmet and a wrong table (an ERROR)
@@ -1360,9 +1365,12 @@ def test_the_bf16_multiply_declines_by_name_and_never_builds_in_a_call():
     from model_samples.providers import fe_graph
 
     package = _package()
-    multiply = _bf16_multiply(package)
+    multiply = _bf16_multiply(package, rows=6)
     x, w = torch.zeros((6, 16), dtype=torch.bfloat16), torch.zeros((4, 16), dtype=torch.bfloat16)
-    not_built = r"is one graph per row count, built with the plan of its pass; this call has 6 rows x weight 4 x 16, and no plan has built that graph"
+    not_built = (
+        "is one graph per row count, built with the plan of its pass; this multiply is of the plan of a pass of 6 rows and is called with 6 rows x "
+        "weight 4 x 16: a pass of another size has a plan, and a graph, of its own"
+    )
     with pytest.raises(ValueError, match=not_built):
         multiply(x, w)
     assert not package.graphs and not fe_graph._BF16_GRAPHS, "a call never builds"
@@ -1408,3 +1416,29 @@ def test_the_bf16_multiply_declines_by_name_and_never_builds_in_a_call():
     del bare.numerical_note
     with pytest.raises(NotImplementedError, match="whose graph takes the numerical note BATCH_INVARIANT on bf16 operands; this is a stand-in"):
         _bf16_multiply(bare).installed()
+
+
+@pytest.mark.cpu_only_test
+def test_a_call_of_the_bf16_multiply_is_held_to_the_rows_of_its_plan():
+    """The built graphs are a cache of the process, which outlives the multiply that built them: a graph of a call's
+    shape can be there and be another plan's.  A multiply serves the row count its owning adapter's plan was checked
+    for and no other.  One of no plan, and one of the plan of another pass, called where the graph of the call's rows
+    exists, are a ``ValueError`` that names both counts; so is one at its own rows whose graph no first use built.
+    None of them executes a graph or builds one."""
+    import re
+
+    from model_samples.providers import fe_graph
+
+    package = _package()
+    x, w = torch.ones((6, 16), dtype=torch.bfloat16), torch.ones((4, 16), dtype=torch.bfloat16)
+    planned = _bf16_multiply(package, rows=6)
+    planned.first_use("cpu", 6, 4, 16)
+    assert tuple(planned(x, w).shape) == (6, 4) and len(package.handed) == 1, "the rows of its own plan: served"
+    said = "is one graph per row count, built with the plan of its pass; this multiply is of the plan of {} and is called with 6 rows x weight 4 x 16: "
+    with pytest.raises(ValueError, match=f"^{re.escape(BF16_ENTRY)} {said.format('no pass')}a pass of another size has a plan, and a graph, of its own"):
+        _bf16_multiply(package)(x, w)  # no plan checked this one: the graph of 6 rows in the process is another's
+    with pytest.raises(ValueError, match=said.format("a pass of 8 rows")):
+        _bf16_multiply(package, rows=8)(x, w)  # the plan of another pass
+    with pytest.raises(ValueError, match="this multiply is of the plan of a pass of 8 rows and is called with 8 rows x weight 4 x 16: "):
+        _bf16_multiply(package, rows=8)(torch.ones((8, 16), dtype=torch.bfloat16), w)  # its own rows: a call does not build the graph
+    assert len(package.handed) == 1 and list(fe_graph._BF16_GRAPHS) == [("cpu", 6, 4, 16)], "no refused call executed or built a graph"

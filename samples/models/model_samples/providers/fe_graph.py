@@ -351,6 +351,9 @@ class MatmulBf16Graph:
     multiply serves a part of: its row, its device facts and its options are what a sentence here names."""
 
     entry = "cudnn.pygraph matmul of bf16 operands, numerical note BATCH_INVARIANT"
+    #: the rows of the pass the owning adapter's plan was checked for, as that adapter states them (its ``check_support``): a
+    #: call is held to them, whatever graphs the process keeps.  None, and this is the multiply of no plan: it serves no call
+    rows = None
 
     def __init__(self, block):
         self.block = block
@@ -429,8 +432,9 @@ class MatmulBf16Graph:
         """``activation`` ``[rows, K]`` bf16 by the stored ``weight`` ``[N, K]`` bf16 -> ``[rows, N]`` bf16, a buffer of
         the call's own, in one ``execute`` of the graph a plan built.  Both operands are read where they stand, so
         each is one contiguous block in row order: anything else is a ``ValueError`` that names it -- nothing is
-        copied here.  A call never builds: one at a row count no plan has built the graph of is a ``ValueError`` that
-        names the count."""
+        copied here.  A call is held to the rows of this multiply's own plan (``rows``) and never builds: at another
+        row count -- although a graph of that count may exist in the process, built for another plan --, for a
+        multiply of no plan, and where no first use built the graph, it is a ``ValueError`` that names both counts."""
         import torch
 
         device, rows = activation.device, int(activation.shape[0])
@@ -443,10 +447,11 @@ class MatmulBf16Graph:
                 f"{tuple(weight.shape)} {weight.dtype}{'' if weight.is_contiguous() else ', not contiguous'}"
             )
         built = _BF16_GRAPHS.get((_named(device), rows, n, k))
-        if built is None:  # no plan made its first use at these rows
+        if rows != self.rows or built is None:  # a multiply no plan checked has no rows, and serves none
+            planned = "no pass" if self.rows is None else f"a pass of {self.rows:,} rows"
             raise ValueError(
-                f"{self.entry} is one graph per row count, built with the plan of its pass; this call has {rows:,} rows x weight {n} x {k}, and no "
-                "plan has built that graph: a pass of another size has a plan, and a graph, of its own (Session.pass_plan)"
+                f"{self.entry} is one graph per row count, built with the plan of its pass; this multiply is of the plan of {planned} and is called "
+                f"with {rows:,} rows x weight {n} x {k}: a pass of another size has a plan, and a graph, of its own (Session.pass_plan)"
             )
         out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)  # this call's own
         with self._on(device):
@@ -483,6 +488,10 @@ class GdnPromptGraphGatesBlock(GdnPromptEntriesBlock):
     def _installed(self) -> None:
         super()._installed()
         self._gates().installed()
+
+    def check_support(self, sequences: int, tokens: int) -> None:
+        super().check_support(sequences, tokens)
+        self._gates().rows = sequences * tokens  # of this plan's pass: its multiply serves a call of that row count and of no other
 
     def first_use(self, sequences: int, tokens: int) -> None:
         """While the run is planned, on a real CUDA device: the graph of the gate values at the rows of the plan, built

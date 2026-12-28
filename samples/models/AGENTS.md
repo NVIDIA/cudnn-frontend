@@ -508,6 +508,7 @@ does not hold is printed as not known and ignored, so a new name for one of them
       values byte for byte in every checked pass, on a line of its own that one planted value fails (`gate values`).
       Where a KERNEL makes those values the same line holds them in that kernel's band, named by the row's adapter
       (`gate_values_band`); the reference keeps its own values, and the band is seen biting: one unit passes, two fail.
+      A part that reads the kernel's values is judged on them: the reference's recurrence is fed the block's values there.
       `test/python/misc/test_model_samples_prompt_block.py` holds the kernel row of the attention layer: its rows,
       its twin, one planted defect per gated item of its band and per rule of the kernel check; the
       attention-block cells of the GPU test hold the block itself, on the device.
