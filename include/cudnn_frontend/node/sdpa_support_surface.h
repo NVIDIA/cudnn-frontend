@@ -960,9 +960,12 @@ SDPA_backward_attributes::validate_sdpa_backward_support_surface(const detail::C
     }
 
     if (detail::get_backend_version() >= 91801) {
-        RETURN_CUDNN_FRONTEND_ERROR_IF(is_ragged && (8 == prop_major || 12 == prop_major) && deterministic,
-                                    error_code_t::GRAPH_NOT_SUPPORTED,
-                                    "Deterministic algorithm is not supported for bprop thd on SM8X and SM12X GPUs");
+        // cuDNN 9.30 computes deterministic dQ for packed layouts on SM8X and SM12X.
+        RETURN_CUDNN_FRONTEND_ERROR_IF(is_ragged && (8 == prop_major || 12 == prop_major) && deterministic &&
+                                           detail::get_backend_version() < 93000,
+                                       error_code_t::GRAPH_NOT_SUPPORTED,
+                                       "Deterministic algorithm is not supported for bprop thd on SM8X and SM12X GPUs "
+                                       "with cuDNN versions below 9.30.0");
 
         // The composite (legacy) SM8X/SM12X kernels need a dense Stats tensor for THD; the unified backward
         // engine requires the packed one, so this rule only applies when the composite path is selected.
