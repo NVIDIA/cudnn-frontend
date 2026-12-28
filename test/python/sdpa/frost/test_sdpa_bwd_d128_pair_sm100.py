@@ -92,6 +92,7 @@ def test_deterministic_request_selects_the_pair(monkeypatch, d, left):
     from test_sdpa_bwd_dsl_sm107 import _adapter
 
     monkeypatch.setattr(device, "compute_capability", lambda device: (10, 0))
+    monkeypatch.setattr(device, "multiprocessor_count", lambda device: 148)
     monkeypatch.setattr(_pybind_module, "_SdpaBwdBinder", SimpleNamespace(supports_zero_workspace=True))
     monkeypatch.setattr(api_dsl_sm100_d128, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.1")), raising=False)
     monkeypatch.setattr(buffers, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.1")))
