@@ -755,14 +755,18 @@ def test_every_lent_study_still_lends_a_class_to_its_borrower():
 @pytest.mark.parametrize("retain", [False, True], ids=["replaced", "retained"])
 def test_replacing_a_lent_entry_drops_its_borrowers_unless_retained(monkeypatch, retain):
     """Transfers lend by study id: a base-part refit under a new study drops every borrower of the replaced entry to the default unless
-    the replaced entry moves to TRANSFER_RETAINED. ``transfer_drift.py <base-ref>`` reports such drops between two tables."""
+    the replaced entry moves to TRANSFER_RETAINED. ``transfer_drift.py <base-ref>`` reports such drops between two tables. Every lent
+    base entry is replaced at once, so the check does not depend on which borrower comes first."""
     td = _transfer_drift()
     before = td.borrowed(pt)
-    borrower, lent = next((k, e) for k, e in sorted(before.items(), key=str) if k[1] == (8, 9) and k[2] == "bf16")
-    base = borrower[:1] + ((8, 0),) + borrower[2:]
-    assert pt.TABLE[base] is lent and base not in pt.TRANSFER_RETAINED
-    monkeypatch.setattr(pt, "TABLE", {**pt.TABLE, base: pt.Entry("always", None, "synthetic_refit")})
+    kept = set(pt.TRANSFER_RETAINED.values())
+    lent = {k: e for k, e in pt.TABLE.items() if k not in pt.TRANSFER_RETAINED}
+    monkeypatch.setattr(pt, "TABLE", {k: pt.Entry("always", None, "synthetic_refit") for k in pt.TABLE})
     if retain:
-        monkeypatch.setattr(pt, "TRANSFER_RETAINED", {**pt.TRANSFER_RETAINED, base: lent})
-    changed = td.drift(before, td.borrowed(pt))
-    assert (changed == []) if retain else (borrower in {k for k, _, _ in changed})
+        monkeypatch.setattr(pt, "TRANSFER_RETAINED", {**lent, **pt.TRANSFER_RETAINED})
+    after = td.borrowed(pt)
+    changed = {k for k, _, _ in td.drift(before, after)}
+    if retain:
+        assert before and not changed
+    else:  # only retained entries still lend, and drift names every borrower that lost its entry
+        assert set(after.values()) <= kept and changed == set(before) - set(after) and changed
