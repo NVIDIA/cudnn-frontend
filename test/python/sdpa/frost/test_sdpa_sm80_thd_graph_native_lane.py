@@ -117,15 +117,24 @@ def _reference(buffers, q_lens, kv_lens, sink=False):
     return out, lse
 
 
+def _execute(graph, pack, workspace, ordered, **kwargs):
+    """graph.execute by uid map, or in FlashInfer's ordered form (buffers listed with their tensor_uids)."""
+    if ordered:
+        return graph.execute(list(pack.values()), workspace, tensor_uids=[k.get_uid() for k in pack], **kwargs)
+    return graph.execute(pack, workspace, **kwargs)
+
+
 @pytest.fixture
 def frost_opt_in(monkeypatch):
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("ordered", [False, True], ids=["uid_map", "ordered"])
 @pytest.mark.parametrize("q_lens,kv_lens,stats,sink", [((32, 17), (1024, 300), False, False), ((24, 24), (256, 256), True, True)])
-def test_graph_thd_execute_binds_natively(frost_opt_in, monkeypatch, cudnn_handle, q_lens, kv_lens, stats, sink):
-    """The eager graph execute never enters the adapter's per-call Python binder; the output still matches float64."""
+def test_graph_thd_execute_binds_natively(frost_opt_in, monkeypatch, cudnn_handle, q_lens, kv_lens, stats, sink, ordered):
+    """The eager graph execute never enters the adapter's per-call Python binder, and the ordered form never enters the
+    graph's Python normalizer; the output still matches float64."""
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm80
 
     graph, pack, buffers, workspace, _ = _graph(q_lens, kv_lens, stats=stats, sink=sink)
@@ -134,8 +143,10 @@ def test_graph_thd_execute_binds_natively(frost_opt_in, monkeypatch, cudnn_handl
         raise AssertionError("the graph THD execute re-entered the Python adapter binder")
 
     monkeypatch.setattr(SdpaFwdDslSm80, "_execute_thd", refuse)
+    if ordered:
+        monkeypatch.setattr(graph, "_normalize_ordered", refuse)
     for _ in range(2):  # the second call binds through the indices the first prepared
-        graph.execute(pack, workspace, handle=cudnn_handle)
+        _execute(graph, pack, workspace, ordered, handle=cudnn_handle)
     torch.cuda.synchronize()
     ref, ref_lse = _reference(buffers, q_lens, kv_lens, sink=sink)
     torch.testing.assert_close(buffers["o"].view(-1, H, D).double(), ref, atol=2e-2, rtol=2e-2)
@@ -155,18 +166,21 @@ _REFUSALS = {
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("case", [*_REFUSALS, "workspace_misaligned"])
-def test_graph_thd_execute_keeps_refusals(frost_opt_in, cudnn_handle, case):
-    """Each refusal of the adapter's binder still fires through graph.execute, before any launch."""
+@pytest.mark.parametrize("ordered", [False, True], ids=["uid_map", "ordered"])
+@pytest.mark.parametrize("case", [*_REFUSALS, "workspace_misaligned", "workspace_undersized"])
+def test_graph_thd_execute_keeps_refusals(frost_opt_in, cudnn_handle, case, ordered):
+    """Each refusal of the adapter's binder still fires through graph.execute, in both call forms, before any launch."""
     graph, pack, buffers, workspace, t = _graph((32, 17), (1024, 300), stats=case == "stats_undersized", sink=case == "sink_float16")
     if case == "workspace_misaligned":
         workspace, match = torch.empty(workspace.numel() + 8, dtype=torch.uint8, device="cuda")[8:], "workspace|align"
+    elif case == "workspace_undersized":
+        workspace, match = workspace[:-16], "workspace"
     else:
         name, replace, match = _REFUSALS[case]
         pack[t[name]] = replace(buffers)
     o_before = buffers["o"].clone()
     with pytest.raises((ValueError, RuntimeError), match=match):
-        graph.execute(pack, workspace, handle=cudnn_handle)
+        _execute(graph, pack, workspace, ordered, handle=cudnn_handle)
     torch.cuda.synchronize()
     assert torch.equal(buffers["o"], o_before), "a refused execute must not launch"
 
@@ -205,22 +219,26 @@ def test_graph_thd_execute_refuses_an_undersized_page_pool(frost_opt_in, cudnn_h
 
 
 @pytest.mark.L0
-def test_graph_thd_execute_takes_an_integer_workspace(frost_opt_in, cudnn_handle):
+@pytest.mark.parametrize("ordered", [False, True], ids=["uid_map", "ordered"])
+def test_graph_thd_execute_takes_an_integer_workspace(frost_opt_in, cudnn_handle, ordered):
     """An integer workspace address (capacity the caller's responsibility) runs the same launch as the tensor."""
     graph, pack, buffers, workspace, t = _graph((32, 17), (1024, 300), stats=True)
-    graph.execute(pack, workspace, handle=cudnn_handle)
+    _execute(graph, pack, workspace, ordered, handle=cudnn_handle)
     torch.cuda.synchronize()
     expected = buffers["o"].clone(), buffers["stats"].clone()
     buffers["o"].fill_(7.0)
     buffers["stats"].fill_(7.0)
-    graph.execute(pack, workspace.data_ptr(), handle=cudnn_handle)
+    _execute(graph, pack, workspace.data_ptr(), ordered, handle=cudnn_handle)
     torch.cuda.synchronize()
     assert torch.equal(buffers["o"], expected[0]) and torch.equal(buffers["stats"], expected[1])
 
 
 @pytest.mark.L0
-def test_graph_thd_execute_refuses_overrides(frost_opt_in, cudnn_handle):
+@pytest.mark.parametrize("ordered", [False, True], ids=["uid_map", "ordered"])
+def test_graph_thd_execute_refuses_overrides(frost_opt_in, cudnn_handle, ordered):
     graph, pack, buffers, workspace, t = _graph((32, 17), (1024, 300))
     q = t["q"]
     with pytest.raises(ValueError, match="override"):
-        graph.execute(pack, workspace, handle=cudnn_handle, override_uids=[q.get_uid()], override_shapes=[q.get_dim()], override_strides=[q.get_stride()])
+        _execute(
+            graph, pack, workspace, ordered, handle=cudnn_handle, override_uids=[q.get_uid()], override_shapes=[q.get_dim()], override_strides=[q.get_stride()]
+        )
