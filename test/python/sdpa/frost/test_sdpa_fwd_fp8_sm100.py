@@ -2693,15 +2693,16 @@ class TestDenseFp8SwapAB:
 
 
 @pytest.mark.L0
-@requires_blackwell
+@requires_pre_rubin_blackwell
 class TestFp8ClusterReduce:
-    """The FP8 swap-AB split tile's in-launch reduction (CLUSTER_K_REDUCE) on the SM100 and SM107 engines: one cell of each form,
-    batch invariance and replay."""
+    """The FP8 swap-AB split tile's in-launch reduction (CLUSTER_K_REDUCE) on the SM100 engine: one cell of each form, batch
+    invariance and replay. test_sdpa_fp8_sm107.py runs the same checks on the SM107 engine."""
 
     from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
 
     test_reduction_smoke = staticmethod(_checks.test_fp8_reduction_smoke)
     test_batch_invariance_and_replay = staticmethod(_checks.test_fp8_batch_invariance_and_replay)
+    test_body64_cluster_bound_fits_the_device = staticmethod(_checks.test_fp8_body64_cluster_bound_fits_the_device)
 
 
 @pytest.mark.L1

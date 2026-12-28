@@ -219,14 +219,15 @@ def host_pertensor(
     )
 
 
-def compile_host_pertensor(dq_kernel, dkdv_kernel, problem, geometry, regions, causal, grad_dtype, sm, amax_requested, cache_key):
-    """Declare pointers only; ``amax_requested`` flags (dQ, dK, dV, dP) select which amax pointers exist."""
+def compile_host_pertensor(dq_kernel, dkdv_kernel, problem, geometry, regions, causal, grad_dtype, sm, amax_requested, cache_key, fp8_dtypes=None):
+    """Declare pointers only; ``amax_requested`` flags (dQ, dK, dV, dP) select which amax pointers exist. ``fp8_dtypes`` is
+    (Q/K/V/O dtype, dO dtype), E4M3 for both by default."""
 
     def pointer(t, align=16):
         return cute.runtime.make_ptr(t, 16, cute.AddressSpace.gmem, assumed_align=align)
 
-    fp8 = cutlass.Float8E4M3FN
-    args = [pointer(t, 4 if i == 5 else 16) for i, t in enumerate((fp8,) * 5 + (cutlass.Float32,) + (grad_dtype,) * 3)]
+    qk, do = (cutlass.Float8E4M3FN,) * 2 if fp8_dtypes is None else fp8_dtypes
+    args = [pointer(t, 4 if i == 5 else 16) for i, t in enumerate((qk,) * 4 + (do, cutlass.Float32) + (grad_dtype,) * 3)]
     args += [pointer(cutlass.Float32, 4) for _ in range(12)]
     args += [pointer(cutlass.Float32, 4) if flag else None for flag in amax_requested]
     return compile_cached(

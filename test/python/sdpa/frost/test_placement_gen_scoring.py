@@ -60,3 +60,42 @@ def test_emitted_block_keeps_every_fitted_verdict(gen):
     finally:
         pt.TABLE.clear()
         pt.TABLE.update(saved)
+
+
+@pytest.mark.L0
+def test_net_value_bar(gen):
+    """--net passes a rule on the time it saves over its changed cells, and refuses one with a changed cell above 1.5x."""
+    x = lambda be, fr, au, dflt: dict(be=be, fr=fr, au=au, dflt=dflt, **dict.fromkeys(gen.pt.FEATURES, 0.0))  # noqa: E731
+    xs = [x(2.0, 1.0, 2.0, False), x(1.0, 1.2, 1.0, False), x(1.0, 1.0, 1.0, True)]
+    n = gen._net(xs, ("always", None))
+    assert (n["changed"], n["losing"], round(n["saved"]), round(n["lost"]), round(n["worst_abs"])) == (2, 1, 1000, 200, 200)
+    assert gen._net_passes(n)
+    assert not gen._net_passes(gen._net([*xs, x(1.0, 1.6, 1.0, False)], ("always", None)))
+    assert not gen._net_passes(gen._net(xs, ("never", None)))
+    assert gen.constrained_fit(xs, net=True) == ("always", None, None)
+
+
+@pytest.mark.L0
+def test_cell_bound_refuses_a_rule_that_pushes_a_cell_past_it(gen):
+    """--cell-bound: a rule that passes the net bar is refused when one cell's regret exceeds max(bound, its default's regret)."""
+    x = lambda be, fr, dflt: dict(be=be, fr=fr, au=fr if dflt else be, dflt=dflt, **dict.fromkeys(gen.pt.FEATURES, 0.0))  # noqa: E731
+    xs = [x(2.0, 1.0, False), x(2.0, 1.0, False), x(1.0, 1.3, False)]
+    assert gen.constrained_fit(xs, net=True) == ("always", None, None)
+    assert not gen._within_cell_bound(xs, ("always", None), 1.25) and gen._within_cell_bound(xs, ("always", None), 1.5)
+    assert gen.constrained_fit(xs, net=True, cell_bound=1.25) is None
+    assert gen._within_cell_bound([x(1.0, 1.4, True)], ("always", None), 1.25)  # the default already ran it at 1.4
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("net", [True, False])
+def test_score_applies_the_cell_bound_the_fit_applies(gen, net):
+    """--score --cell-bound: a holdout side that passes its bar still FAILs when one cell exceeds the bound, with or without --net."""
+    x = lambda be, fr, dflt: dict(be=be, fr=fr, au=fr if dflt else be, dflt=dflt, **dict.fromkeys(gen.pt.FEATURES, 0.0))  # noqa: E731
+    if net:
+        xs = [x(2.0, 1.0, False), x(2.0, 1.0, False), x(1.0, 1.3, False)]
+    else:  # under the 1.10 bar a changed cell can only exceed a bound below 1.10
+        xs = [x(2.0, 1.0, False), x(1.0, 1.08, False)]
+    bound = 1.25 if net else 1.05
+    assert gen._side_verdict(xs, ("always", None), net) == "PASS"
+    assert gen._side_verdict(xs, ("always", None), net, cell_bound=bound) == "FAIL"
+    assert gen._side_verdict(xs, ("never", None), net, cell_bound=bound) == "VACUOUS"

@@ -187,7 +187,7 @@ from pathlib import Path
 
 from cudnn.sdpa.fwd.kernels._quantized import _unscale_amax_kernel
 from cudnn.sdpa.fwd.prepared import DEVICE_SPLIT_MAX
-from cudnn.frost.tile_dsl.constants import DECODE_COMBINE_MAX_LEAN_BLOCKS as _DECODE_COMBINE_MAX_LEAN_BLOCKS
+from cudnn.frost.tile_dsl.constants import DECODE_COMBINE_LEAN_GROUP, DECODE_COMBINE_MAX_LEAN_BLOCKS as _DECODE_COMBINE_MAX_LEAN_BLOCKS
 from cudnn.sdpa.fwd.sparse_tile_rules import COMBINE_OUT_ROUNDING_SINGLE, COMBINE_OUT_ROUNDING_STAGED, COMBINE_OUT_ROUNDINGS
 from cudnn._cutlass_compat import SmemAllocator
 
@@ -219,7 +219,7 @@ ROWS_PER_BLOCK = THREADS // 32
 # this group (n_splits <= G_S): every load goes out at once, one memory round trip, which beats the serial form there (B300, d256 S_q = 4, 6-8 splits:
 # 2.9 us against 4.7) and the decode form's three dependent trips (S_q = 1, 16 splits: 4.7 us against 2.9).  Past it the serial / decode forms' walks are
 # far ahead.  A row with at most G_LEAN_SMALL splits loads only that many (the wide group's extra clamped slots cost ~0.4 us at 8 splits).
-G_S = 16
+G_S = DECODE_COMBINE_LEAN_GROUP
 # The narrow group: rows with at most this many splits load only this many (every extra clamped slot costs a load pair and an exp: ~0.4 us at 8 splits).
 G_LEAN_SMALL = 8
 # Unroll depth of the decode form's O pass: this many splits' partial-O loads of one warp are in flight together (B200, S_q = 1, b = 1: 4 -> 8 takes the

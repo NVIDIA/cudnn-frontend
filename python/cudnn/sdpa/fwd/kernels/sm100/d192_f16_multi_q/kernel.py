@@ -2242,6 +2242,8 @@ def _mma_warp_group(
 # The bit word's keep words AND into the band words; the additive vector and the bias row add to the raw scores pre-scale. A row
 # whose every key is masked ends with total_sum == 0.
 _BIAS_GMEM = CFG.BIAS_MODE == BIAS_MODE_GMEM
+# The bias read from GMEM loads FP32 granules for an FP32 bias over half Q/K/V (TemplateParams.bias_f32).
+BIAS_DTYPE = cutlass.Float32 if PARAMS.bias_f32 else STORAGE_DTYPE
 _KV_MASK_ARM = bool(CFG.KV_MASK_FORM)
 _KV_MASK_BOOL = CFG.KV_MASK_FORM == KV_MASK_BOOL_WORD
 _KV_MASK_ADD = CFG.KV_MASK_FORM in (KV_MASK_ADDITIVE_16, KV_MASK_ADDITIVE_F32)
@@ -2257,8 +2259,8 @@ def _kv_mask_scores(raw, kv_mask_tensor, batch_idx, kv_col, eff_seqlen_kv, inv_s
     """Trace-time: the raw score chunk with the calling lane's bias row and the additive kv_mask vector folded in pre-scale (the bit
     word leaves it as is)."""
     if _BIAS_GMEM:
-        granules = additive_vec_granules(bias_tensor, batch_idx, kv_col, eff_seqlen_kv, chunk, dtype=STORAGE_DTYPE, row=bias_row)
-        raw = additive_vec_fma_chunk(raw, granules, inv_scale, chunk, dtype=STORAGE_DTYPE)
+        granules = additive_vec_granules(bias_tensor, batch_idx, kv_col, eff_seqlen_kv, chunk, dtype=BIAS_DTYPE, row=bias_row)
+        raw = additive_vec_fma_chunk(raw, granules, inv_scale, chunk, dtype=BIAS_DTYPE)
     if not _KV_MASK_ADD:
         return raw
     granules = additive_vec_granules(kv_mask_tensor, batch_idx, kv_col, eff_seqlen_kv, chunk, dtype=KV_MASK_DTYPE)
@@ -3763,7 +3765,7 @@ def compile(  # noqa: A001
     thd = bool(CFG.THD_VARLEN)
     masked_slots = (
         (
-            P(STORAGE_DTYPE) if has_bias else None,
+            P(BIAS_DTYPE) if has_bias else None,
             i64_3,
             (1, 1),
             P(KV_MASK_DTYPE, 1 if _KV_MASK_BOOL else 16) if has_kv_mask else None,

@@ -505,6 +505,41 @@ def test_dsl_sm100_omitted_attn_scale_is_no_scaling(d):
 
 
 @pytest.mark.L0
+def test_dsl_sm100_device_attn_scale_standalone():
+    """A device_scale adapter passes check_support twice and reads attn_scale_tensor at each execute, at each sign and at
+    zero. A tensor with torch's lazy negative bit shares its storage with the positive value it negates: it is refused
+    before any launch, and its resolve_neg() copy runs at the negative value."""
+    _require_dsl()
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    if _SM not in (100, 103):
+        pytest.skip(f"a device attn_scale is read on sm_100 / sm_103; have sm_{_SM}")
+    b, h, s, d = 1, 2, 256, 128
+    q, k, v = (_bhsd(b, h, s, d, torch.bfloat16) for _ in range(3))
+    o = torch.empty_like(q)
+    api = SdpaFwdDslSm100(sample_q=q, sample_k=k, sample_v=v, sample_o=o, device_scale=True)
+    assert api.check_support() and api.check_support()
+    api.compile()
+    value = torch.empty(1, device="cuda", dtype=torch.float32)
+    for scale in (d**-0.5, -(d**-0.5), 0.0):
+        value.fill_(scale)
+        api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, attn_scale_tensor=value)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(o, _ref_sdpa_full(q, k, v, scale=scale), atol=5e-2, rtol=3e-2)
+    value.fill_(d**-0.5)
+    negated = value._neg_view()
+    assert negated.is_neg() and negated.data_ptr() == value.data_ptr() and negated.item() == -value.item()
+    o.fill_(float("nan"))
+    with pytest.raises(ValueError, match="attn_scale_tensor"):
+        api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, attn_scale_tensor=negated)
+    torch.cuda.synchronize()
+    assert o.isnan().all(), "a refused execute launched"
+    api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, attn_scale_tensor=negated.resolve_neg())
+    torch.cuda.synchronize()
+    torch.testing.assert_close(o, _ref_sdpa_full(q, k, v, scale=-(d**-0.5)), atol=5e-2, rtol=3e-2)
+
+
+@pytest.mark.L0
 def test_dsl_sm100_zero_attn_scale():
     """An explicit scale_softmax = 0.0 is a zero scale, not the 1/sqrt(d) default the adapter used to substitute. A plan is
     not compiled for it (0 * -inf on masked scores, #1435); a positive plan whose kernel takes a signed runtime scale serves
@@ -3758,3 +3793,54 @@ def test_dense_override_pinned_lowering_refuses_a_changed_run(monkeypatch):
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     with pytest.raises(Exception, match="S_q"):
         _override_default_plan_case((192, 128), 8192)
+
+
+@pytest.mark.skipif(_SM not in (100, 103), reason="SM100 / SM103 dense split-KV plans")
+@pytest.mark.parametrize(
+    "b,s_q,s_kv,decl_s_q,decl_s_kv",
+    [
+        pytest.param(1, 16, 8192, 32, 16384, marks=pytest.mark.L0, id="b1_short_q"),
+        pytest.param(8, 4, 4096, 8, 8192, marks=pytest.mark.L1, id="b8_short_q"),
+    ],
+)
+def test_dense_override_default_plan_serves_a_shorter_query_run(b, s_q, s_kv, decl_s_q, decl_s_kv, monkeypatch):
+    """Short-Q dense GQA declared at a bucket and run at fewer query rows: the default plan serves the run. A split-KV plan
+    launches only the declared S_q, so overrides may not offer one."""
+    import cudnn
+
+    _require_dsl()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    hq, hk, d = 32, 8, 128
+    st = lambda h, s: [s * h * d, d, h * d, 1]  # noqa: E731  declaration-sized BSHD storage
+    q = torch.randn(b, decl_s_q, hq, d, device="cuda", dtype=torch.bfloat16)
+    k, v = (torch.randn(b, decl_s_kv, hk, d, device="cuda", dtype=torch.bfloat16) for _ in range(2))
+    g = cudnn.pygraph(
+        io_data_type=cudnn.data_type.BFLOAT16,
+        intermediate_data_type=cudnn.data_type.FLOAT,
+        compute_data_type=cudnn.data_type.FLOAT,
+        is_override_shape_enabled=True,
+    )
+    tq = g.tensor(dim=[b, hq, decl_s_q, d], stride=st(hq, decl_s_q), data_type=cudnn.data_type.BFLOAT16)
+    tk, tv = (g.tensor(dim=[b, hk, decl_s_kv, d], stride=st(hk, decl_s_kv), data_type=cudnn.data_type.BFLOAT16) for _ in range(2))
+    to, _ = g.sdpa(q=tq, k=tk, v=tv, generate_stats=False, attn_scale=d**-0.5, use_causal_mask_bottom_right=True)
+    to.set_output(True).set_dim([b, hq, decl_s_q, d]).set_stride(st(hq, decl_s_q)).set_data_type(cudnn.data_type.BFLOAT16)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    g.check_support()
+    g.build_plans()
+    ov = dict(
+        override_uids=[t.get_uid() for t in (tq, tk, tv, to)],
+        override_shapes=[[b, hq, s_q, d], [b, hk, s_kv, d], [b, hk, s_kv, d], [b, hq, s_q, d]],
+        override_strides=[st(hq, decl_s_q), st(hk, decl_s_kv), st(hk, decl_s_kv), st(hq, decl_s_q)],
+    )
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        q[:, :s_q].transpose(1, 2).float(),
+        *(x[:, :s_kv].transpose(1, 2).float().repeat_interleave(hq // hk, dim=1) for x in (k, v)),
+        attn_mask=torch.ones(s_q, s_kv, dtype=torch.bool, device="cuda").tril(s_kv - s_q),
+    ).transpose(1, 2)
+    ws = torch.empty(max(1, g.get_workspace_size(**ov)), device="cuda", dtype=torch.uint8)
+    o = torch.full((b, decl_s_q, hq, d), -7.0, device="cuda", dtype=torch.bfloat16)
+    g.execute({tq: q, tk: k, tv: v, to: o}, ws, **ov)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(o[:, :s_q].float(), ref, atol=2e-2, rtol=2e-2)

@@ -229,6 +229,8 @@ class ThdLaunchSpec:
         "origin_specs",
         "has_key_mask",
         "key_mask_s_kv",
+        # A device-resident FP32 attn_scale: its address is bound per call into attn_scale_ptr.
+        "has_device_scale",
     )
 
 
@@ -240,7 +242,7 @@ _FILLED_AT_BUILD = frozenset(
     "final_o_ptr final_lse_ptr final_o_strides final_lse_strides "
     # The bias / kv_mask slots of the sm107 f16 d128-file host (dense-only arms; a THD plan never requests them).
     "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax o_scale "
-    "sf_k_ptr sf_v_ptr sf_k_strides sf_v_strides".split()
+    "sf_k_ptr sf_v_ptr sf_k_strides sf_v_strides attn_scale_ptr".split()
 )
 _FILLED_PER_CALL = frozenset(
     "q_ptr k_ptr v_ptr o_ptr lse_ptr sinks_ptr meta_ptr o_desc_ptr problem_size k_strides v_strides lse_ext n_pages thd_q_lens_ptr thd_kv_lens_ptr "
@@ -376,6 +378,7 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     # The batch-invariant class's per-row key mask: a per-call operand (thd_key_mask_role) in its padded (B, 1, S_q_max, W)
     # form; its words cover the declared S_kv, or the bound table's capacity when paged.
     s.has_key_mask = getattr(api, "key_mask_desc", None) is not None
+    s.has_device_scale = bool(getattr(api, "device_scale", False))
     s.key_mask_s_kv = int(api.k_desc.shape[2])
     scale = float(api.scale_softmax if scale_softmax is None else scale_softmax)
 
@@ -442,6 +445,7 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     put("inv_scale_softmax", 1.0)
     put("key_mask_ptr", None)  # a key-mask plan's binder fills both per call (s.has_key_mask)
     put("key_mask_strides", (0, 0))
+    put("attn_scale_ptr", None)  # a device-scale plan's binder fills it per call (s.has_device_scale)
     split_slots = {"lse_partial_ptr", "partial_o_strides"} if s.split_workspace is not None else set()
     unfilled = sorted(set(order) - _FILLED_AT_BUILD - _FILLED_PER_CALL - _quant_slots(s.quant) - split_slots)
     if unfilled:
@@ -457,6 +461,8 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
             "cudnn.sdpa: the prepared THD binder of this build has no epilogue-gate role (the pybind extension predates the THD gate "
             "descriptor); rebuild the extension, or run the gate as its own stage"
         )
+    if s.has_device_scale and not getattr(_pybind_module._SdpaThdBinder, "supports_device_attn_scale", False):
+        raise NotImplementedError("cudnn.sdpa: a device attn_scale requires rebuilding the native extension (its THD binder has no attn_scale role)")
     if s.has_key_mask and not getattr(_pybind_module._SdpaThdBinder, "supports_key_mask_thd", False):
         # The binder of an older extension has no key-mask role: the plan would launch with a null mask pointer.
         raise NotImplementedError("cudnn.sdpa: a THD key_mask requires rebuilding the native extension (its THD binder has no key_mask role)")
@@ -630,7 +636,9 @@ def _native_pack_from_facts(facts, roles=_NATIVE_THD_ROLES):
     return _pybind_module._native_pack_from_facts(facts, roles, _buffers.DTYPES, _buffers.DTYPE_ITEMSIZE)
 
 
-def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, lse_bhs_geometry=None, gate=None, scores=(None, None), key_mask=None):
+def execute_native_thd_tensors(
+    spec, buffers, workspace_ptr, stream, scale, *, lse_bhs_geometry=None, gate=None, scores=(None, None), key_mask=None, attn_scale=None
+):
     """Standalone observation, shared native validation/launch with graph.execute.
 
     Each invocation owns its pack and frame. Frameworks without the DLPack
@@ -643,6 +651,7 @@ def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, l
     origin suffix, so a caller that has no score outputs is unchanged; the score slots are spliced in after the prefix here.
     ``key_mask`` (appended): the padded ``(B, 1, S_q_max, W)`` keep words of a key-mask plan (``spec.has_key_mask``),
     checked by :func:`thd_key_mask_role`; the binder refuses a mask on a plan without one and a missing one on a plan with one.
+    ``attn_scale`` (appended): the device-resident FP32 scale of a device-scale plan (``spec.has_device_scale``).
     """
     from cudnn import _pybind_module
 
@@ -676,6 +685,8 @@ def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, l
     extra = {}
     if key_mask is not None:
         extra["key_mask"] = thd_key_mask_role(spec, facts_of_tensor(key_mask), facts_of_tensor(buffers[8]) if spec.paged else None)
+    if attn_scale is not None:
+        extra["attn_scale"] = device_scale_address(spec, facts_of_tensor(attn_scale))
     if gate_index >= 0:
         return spec.native.execute(pack, tuple(range(len(roles))), workspace_ptr, stream, scale, gate_index, **extra)
     return spec.native.execute(pack, tuple(range(len(roles))), workspace_ptr, stream, scale, **extra)
@@ -846,6 +857,38 @@ class ThdKeyMask:
         return thd_key_mask_role(spec, facts[0], facts[1] if len(facts) > 1 else None)
 
 
+def device_scale_address(spec, f: Optional[BufferFacts]) -> int:
+    """The address of a device-resident attn_scale: one FP32 element on the plan's device, read by the kernel itself."""
+    if f is None or not f.ptr:
+        raise ValueError("cudnn.sdpa: this plan reads attn_scale from device memory; bind a CUDA FP32 (1, 1, 1, 1) tensor")
+    if f.dtype != "float32" or f.numel != 1:
+        raise ValueError(f"cudnn.sdpa: a device attn_scale must be one FP32 element; got {f.dtype} {f.shape}")
+    if 0 <= f.span < 1:
+        # An override can describe an empty producer as one element; the kernel loads element 0 unconditionally.
+        raise ValueError(f"cudnn.sdpa: a device attn_scale's producer spans {f.span} elements; the kernel reads one")
+    _on_plan_device(spec, "attn_scale", f)
+    if f.ptr % _ALIGN_F32:
+        raise ValueError("cudnn.sdpa: a device attn_scale must be 4-byte aligned")
+    return f.ptr
+
+
+class DeviceScale:
+    """A plan's device-resident attn_scale bound per call: its facts read from the pack and checked by
+    :func:`device_scale_address`."""
+
+    __slots__ = ("_uid", "_index")
+
+    def __init__(self, binding):
+        self._uid = binding.attn_scale.get_uid()
+        self._index = None
+
+    def prepare(self, index_of) -> None:
+        self._index = index_of(self._uid)
+
+    def read(self, spec, pack) -> int:
+        return device_scale_address(spec, facts_of_roles(pack, [self._index])[0])
+
+
 class PreparedThdLaunch:
     """The graph plan's THD f16 launch: the spec plus this graph's operand uids."""
 
@@ -865,6 +908,10 @@ class PreparedThdLaunch:
         self._scale_index = None
         # The batch-invariant class's per-row key mask: a per-call operand, so the ordered native lane is off for it.
         self._key_mask = ThdKeyMask(binding, spec.paged) if getattr(spec, "has_key_mask", False) else None
+        # A device-resident attn_scale: a per-call address (never with a host runtime_scale).
+        self._device_scale = DeviceScale(binding) if getattr(spec, "has_device_scale", False) else None
+        if self._device_scale is not None and (runtime_scale is not None or kv_descale is not None):
+            raise NotImplementedError("cudnn.sdpa: a device attn_scale plan reads no host scale")
         if stats_stride_override and spec.has_lse and spec.lse_head_major and not spec.lse_padded and spec.quant is None:
             # Keep the standalone adapter's declared-stride contract immutable.
             # Only override-enabled graph plans bind an effective HN stride.
@@ -933,17 +980,27 @@ class PreparedThdLaunch:
             self._kv_block_scales.prepare(index_of)
         if self._key_mask is not None:
             self._key_mask.prepare(index_of)
+        if self._device_scale is not None:
+            self._device_scale.prepare(index_of)
 
     @property
     def reads_runtime_scale(self) -> bool:
         """Whether execute reads a per-call operand outside the native roles (attn_scale, K / V descales and scales, the key
         mask) from the pack (the plan then skips the ordered native lane)."""
-        return self._runtime_scale is not None or self._kv_descale is not None or self._kv_block_scales is not None or self._key_mask is not None
+        return (
+            self._runtime_scale is not None
+            or self._kv_descale is not None
+            or self._kv_block_scales is not None
+            or self._key_mask is not None
+            or self._device_scale is not None
+        )
 
     def execute(self, pack, workspace_ptr: int, stream, stream_int: int) -> None:
         if self._native_indices is None:
             self._prepare_indices(pack.index_of)
         extra = {} if self._key_mask is None else {"key_mask": self._key_mask.read(self.spec, pack)}
+        if self._device_scale is not None:
+            extra["attn_scale"] = self._device_scale.read(self.spec, pack)
         if self._kv_descale is not None or self._kv_block_scales is not None:
             scale = o_scale = None
             if self._kv_descale is not None:
@@ -967,7 +1024,7 @@ _FILLED_AT_BUILD_DENSE = frozenset(
     "block_table_ptr block_table_v_ptr table_strides table_v_strides n_pages gate_ptr gate_strides ragged_q_addr ragged_q_div "
     "score_max_ptr score_sum_exp_ptr score_max_strides score_sum_exp_strides "
     "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax o_scale key_mask_ptr key_mask_strides "
-    "sf_k_ptr sf_v_ptr sf_k_strides sf_v_strides".split()
+    "sf_k_ptr sf_v_ptr sf_k_strides sf_v_strides attn_scale_ptr".split()
 )
 _FILLED_PER_CALL_DENSE = frozenset(
     "q_ptr k_ptr v_ptr o_ptr q_strides k_strides v_strides o_strides lse_ptr lse_strides sinks_ptr meta_ptr o_desc_ptr problem_size seq_q_lens_addr "
@@ -992,6 +1049,9 @@ class SplitCombineSpec(NamedTuple):
     output_dtype: str
     has_stats: bool
     gate: Any = None
+    # A live-S_q split (DenseLaunchSpec.split_live_s_q): the partial strides at a launch's S_q are ``base + slope * S_q``,
+    # as (o_base, o_slope, lse_base, lse_slope) in the order of ``o.strides`` / ``lse.strides``.
+    live_s_q_strides: Any = None
 
 
 class CombineGate:
@@ -1094,6 +1154,8 @@ class DenseLaunchSpec:
         "kv_mask_expect",
         # The batch-invariant class's per-row key mask (int32 keep words): python frame only, like the kv_mask.
         "has_key_mask",
+        # A device-resident FP32 attn_scale: its address is bound per call into attn_scale_ptr.
+        "has_device_scale",
         "seq_kv_present",
         "seq_q_present",
         "gate_expect",
@@ -1126,6 +1188,9 @@ class DenseLaunchSpec:
         "window_right",
         "shape_fixed",
         "lpt_grid_fixed",
+        # A split whose kernel and combine follow the live S_q (PREPARED_SPLIT_LIVE_S_Q): the native binder binds partials
+        # compact at the live (B, S_q) and runs the combine at that shape. The python frame runs only the declared S_q.
+        "split_live_s_q",
         "dense_flex",
         "device_index",
         # A persistent SM90 D128 causal record's work-item claim counter (TemplateParams.causal_claim): word 0 of the
@@ -1252,6 +1317,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     # The kv_mask's declared dtype: a byte mask (bool / int8 / uint8 -> the bit word) or the ADDITIVE vector's io / fp32 dtype.
     s.kv_mask_expect = str(_kv_mask_desc.dtype).split(".")[-1] if _kv_mask_desc is not None else None
     s.has_key_mask = getattr(api, "key_mask_desc", None) is not None
+    s.has_device_scale = bool(getattr(api, "device_scale", False))
     s.seq_kv_present, s.seq_q_present = bool(api.seq_kv_lens_present), bool(api.seq_q_lens_present)
     # The kernel's epilogue gate.  A gate that rides the split COMBINE instead
     # (api._gate_in_combine: the d256 decode tile, split > 1) is NOT the binder's
@@ -1280,6 +1346,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     s.lpt_grid_fixed = int(getattr(params, "lpt_head_group", 1)) > 1 or int(getattr(params, "lpt_q_tiles", 0)) > 0
     if getattr(km, "PREPARED_FIXED_SHAPE", False):
         s.shape_fixed = s.lpt_grid_fixed = True
+    s.split_live_s_q = bool(getattr(km, "PREPARED_SPLIT_LIVE_S_Q", False)) and s.split > 1
     if s.quant is not None and (s.quant.sf_sizes or s.quant.block_output is not None):
         s.shape_fixed = s.lpt_grid_fixed = True  # dense SF batch/head pitches are plan-fixed
         if s.paged:
@@ -1379,15 +1446,25 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
         device = (_DLPACK_CUDA, s.device_index)
         combine_gate = CombineGate(fn, gate_dtype, (s.b, h, sq, d), device) if gate_in_combine else None
         o_size, lse_size = rows * sq * h * d, rows * h * sq
+
+        def partial_strides(s_q):
+            # O partials (rows, H, S_q, D) BSHD-strided; Stats partials (rows, H, S_q) contiguous.
+            return (s_q * h * d, d, h * d, 1), (h * s_q, s_q, 1)
+
+        live_s_q_strides = None
+        if s.split_live_s_q:
+            (o0, l0), (o1, l1) = partial_strides(0), partial_strides(1)
+            live_s_q_strides = (o0, tuple(b - a for a, b in zip(o0, o1)), l0, tuple(b - a for a, b in zip(l0, l1)))
         s.combine = SplitCombineSpec(
             combine_gate if combine_gate is not None else fn,
             owner,
-            BufferFacts(0, s.expect["o"], device, o_size, (rows, h, sq, d), (sq * h * d, d, h * d, 1)),
-            BufferFacts(0, "float32", device, lse_size, (rows, h, sq), (h * sq, sq, 1)),
+            BufferFacts(0, s.expect["o"], device, o_size, (rows, h, sq, d), partial_strides(sq)[0]),
+            BufferFacts(0, "float32", device, lse_size, (rows, h, sq), partial_strides(sq)[1]),
             ws_align(o_size * s.elem_bytes["o"]),
             str(api.o_desc.dtype).split(".")[-1],
             api.lse_desc is not None,
             combine_gate,
+            live_s_q_strides,
         )
     scale = float(api.scale_softmax if scale_softmax is None else scale_softmax)
 
@@ -1418,6 +1495,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     put("kv_mask_batch_stride", 0)
     put("key_mask_ptr", None)
     put("key_mask_strides", (0, 0))
+    put("attn_scale_ptr", None)  # a device-scale plan binds it per call (s.has_device_scale)
     # Plans with negate_scores (SM100/SM107/SM120) run at |scale| (#1435): BMM1 negates S, and EVERY per-score constant of the kernel is
     # bound at that one effective positive magnitude -- the exp2 scale and the additive arms' 1 / scale alike.  The bias / additive kv_mask
     # arms fold their operand pre-scale as ``S_raw + bias * inv_scale``; with S_raw = -(Q.K) and inv_scale = 1 / |scale| that is
@@ -1472,6 +1550,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     if s.claim_counter and not getattr(_pybind_module._SdpaDenseBinder, "supports_claim_counter", False):
         raise NotImplementedError(f"{km.__name__}: this extension's native dense binder has no work-item claim counter role")
     _require_s_scale_roles(s.quant, _pybind_module._SdpaDenseBinder)
+    if s.has_device_scale and not getattr(_pybind_module._SdpaDenseBinder, "supports_device_attn_scale", False):
+        raise NotImplementedError("cudnn.sdpa: a device attn_scale requires rebuilding the native extension (its dense binder has no attn_scale role)")
     s.native = _pybind_module._SdpaDenseBinder(s)
     return s
 
@@ -2190,6 +2270,10 @@ class PreparedDenseLaunch:
         self._kv_descale = kv_descale
         self._scale_uid = binding.attn_scale.get_uid() if runtime_scale is not None else None
         self._scale_index = None
+        # A device-resident attn_scale: a per-call address (never with a host runtime_scale).
+        self._device_scale = DeviceScale(binding) if getattr(spec, "has_device_scale", False) else None
+        if self._device_scale is not None and (runtime_scale is not None or kv_descale is not None):
+            raise NotImplementedError("cudnn.sdpa: a device attn_scale plan reads no host scale")
         uids = {"q": binding.q.get_uid(), "k": binding.k.get_uid(), "v": binding.v.get_uid(), "o": binding.o.get_uid()}
         if binding.stats is not None:
             uids["lse"] = binding.stats.get_uid()
@@ -2251,12 +2335,14 @@ class PreparedDenseLaunch:
             self._kv_descale.prepare(index_of)
         if self._kv_block_scales is not None:
             self._kv_block_scales.prepare(index_of)
+        if self._device_scale is not None:
+            self._device_scale.prepare(index_of)
         return self._indices
 
     @property
     def reads_runtime_scale(self) -> bool:
         """Whether execute reads a runtime scalar (attn_scale, K / V descales) from the pack (the plan then skips the ordered native lane)."""
-        return self._runtime_scale is not None or self._kv_descale is not None or self._kv_block_scales is not None
+        return self._runtime_scale is not None or self._kv_descale is not None or self._kv_block_scales is not None or self._device_scale is not None
 
     def execute(self, pack, workspace_ptr: int, stream, stream_int: int) -> None:
         indices = self._indices
@@ -2274,8 +2360,10 @@ class PreparedDenseLaunch:
             extra = {} if self._kv_block_scales is None else {"kv_block_scales": self._kv_block_scales.read(pack)}
             self.spec.native.execute(pack.native, self._native_indices, stream, scale, workspace=workspace_ptr, o_scale=o_scale, **extra)
             return
+        device_scale = None if self._device_scale is None else self._device_scale.read(self.spec, pack)
         if self.spec.native is not None:
-            self.spec.native.execute(pack.native, self._native_indices, stream, scale, workspace=workspace_ptr)
+            extra = {} if device_scale is None else {"attn_scale": device_scale}
+            self.spec.native.execute(pack.native, self._native_indices, stream, scale, workspace=workspace_ptr, **extra)
             return
         # The plans without a native binder (the score side outputs, the bias / kv_mask arms -- build_dense_spec leaves
         # ``native`` None for exactly those; always dense half plans, never quantized) bind through the python frame from
@@ -2286,11 +2374,16 @@ class PreparedDenseLaunch:
             if bound is None:
                 return  # ragged-Q leg: no addressable token / empty producer -> no launch
             frame, combine_args = bound
+            if device_scale is not None:
+                frame[self.spec.index["attn_scale_ptr"]] = device_scale
             self.spec.fn(*_with_scale(self.spec, frame, scale, natural))
             if not self.spec.fused_split:
                 self.spec.combine.fn(*combine_args)
         else:
-            self.spec.fn(*_with_scale(self.spec, bind_dense(self.spec, facts, stream, stream_int, workspace_ptr), scale, natural))
+            frame = bind_dense(self.spec, facts, stream, stream_int, workspace_ptr)
+            if device_scale is not None:
+                frame[self.spec.index["attn_scale_ptr"]] = device_scale
+            self.spec.fn(*_with_scale(self.spec, frame, scale, natural))
 
 
 def _with_scale(spec, frame, scale, natural):
@@ -2327,8 +2420,9 @@ _NATIVE_DENSE_ROLES = (
 _NATIVE_DENSE_INDICES = tuple(range(len(_NATIVE_DENSE_ROLES)))
 
 
-def execute_native_dense_tensors(spec, buffers, stream, scale, workspace_ptr=0):
-    """Observe standalone buffers once; scale uses the selected host's units."""
+def execute_native_dense_tensors(spec, buffers, stream, scale, workspace_ptr=0, attn_scale=None):
+    """Observe standalone buffers once; scale uses the selected host's units. ``attn_scale`` (appended): the
+    device-resident FP32 scale of a device-scale plan."""
     from cudnn import _pybind_module
 
     buffers = tuple(buffers) + (None,) * (len(_NATIVE_DENSE_ROLES) - len(buffers))
@@ -2342,4 +2436,6 @@ def execute_native_dense_tensors(spec, buffers, stream, scale, workspace_ptr=0):
     for index in unread:
         _set_native_fact(pack, index, facts_of_tensor(buffers[index]))
     indices = tuple(range(len(buffers))) if spec.quant is not None else _NATIVE_DENSE_INDICES
+    if attn_scale is not None:
+        return spec.native.execute(pack, indices, stream, scale, workspace_ptr, attn_scale=device_scale_address(spec, facts_of_tensor(attn_scale)))
     return spec.native.execute(pack, indices, stream, scale, workspace_ptr)
