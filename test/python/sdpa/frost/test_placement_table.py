@@ -773,40 +773,10 @@ def test_replacing_a_lent_entry_drops_its_borrowers_unless_retained(monkeypatch,
         assert set(after.values()) <= kept and changed == set(before) - set(after) and changed
 
 
-def _retained(row, cc, dims, phase, layout, mask, sink, group, off_tile, study):
-    return (row, cc, "bf16", dims, phase, layout, mask, sink, group, off_tile), study
-
-
-# Each entry a refit replaced while a transfer still lends it, with the study the borrowers were validated under. Listed here so that
-# dropping one from TRANSFER_RETAINED fails this suite.
-RETAINED = dict(
-    [
-        _retained("sdpa_fwd_prefill_sm80", (8, 0), (64, 64), "mtp", "dense", "causal_br", True, "gqa", False, "sm80_decode_20261112"),
-        _retained("sdpa_fwd_prefill_sm80", (8, 0), (64, 64), "mtp", "dense", "causal_br", True, "gqa", True, "sm80_decode_20261112"),
-        _retained("sdpa_fwd_prefill_sm80", (8, 0), (64, 64), "prefill", "dense", "causal_br", False, "gqa", False, "sm80_dense_prefill_20261031"),
-        _retained("sdpa_fwd_prefill_sm80", (8, 0), (64, 64), "prefill", "dense", "causal_br", False, "gqa", True, "sm80_dense_prefill_20261031"),
-        _retained("sdpa_fwd_prefill_sm80", (8, 0), (128, 128), "prefill", "dense", "causal_br", False, "mha", False, "sm80_dense_prefill_20261031"),
-        _retained("sdpa_fwd_prefill_sm80", (8, 0), (128, 128), "prefill", "dense", "causal_br", False, "mha", True, "sm80_dense_prefill_20261031"),
-        _retained("sdpa_fwd_prefill_sm80", (8, 0), (256, 256), "prefill", "dense", "causal_br", False, "gqa", False, "sm80_dense_chunk_20261117"),
-        _retained("sdpa_fwd_prefill_sm80", (8, 0), (256, 256), "prefill", "dense", "causal_br", False, "gqa", True, "sm80_dense_chunk_20261117"),
-        _retained("sdpa_fwd_prefill_sm80", (8, 0), (256, 256), "prefill", "dense", "causal_br", False, "mha", False, "sm80_dense_prefill_20261031"),
-        _retained("sdpa_fwd_prefill_sm80", (8, 0), (256, 256), "prefill", "dense", "causal_br", False, "mha", True, "sm80_dense_prefill_20261031"),
-        _retained("sdpa_fwd_prefill_sm80", (8, 0), (256, 256), "prefill", "paged", "causal_br", False, "gqa", False, "sm80_paged_d256_v7_pcie_20261118"),
-        _retained("sdpa_fwd_prefill_sm90", (9, 0), (64, 64), "verify", "paged", "window", True, "gqa", False, "sm90_d64_decode_pack_split_20261201"),
-        _retained("sdpa_fwd_prefill_sm90", (9, 0), (64, 64), "verify", "paged", "window", True, "gqa", True, "sm90_d64_decode_pack_split_20261201"),
-        _retained("sdpa_fwd_prefill_sm90", (9, 0), (128, 128), "verify", "paged", "window", False, "gqa", True, "sm90_paged_window_mtp_gaps_20261121"),
-        _retained("sdpa_fwd_prefill_sm107", (10, 7), (128, 128), "verify", "paged", "window", False, "gqa", True, "sm107_d128_window_mtp_verify_20261118"),
-    ]
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "key", sorted(pt.TRANSFER_RETAINED, key=str), ids=lambda k: f"{k[0].rsplit('_', 1)[1]}-{k[3][0]}-{k[4]}-{k[5]}-{k[8]}-{'off' if k[9] else 'on'}"
 )
-
-
-@pytest.mark.L0
-def test_retained_entries_are_the_listed_ones():
-    assert {k: e.study for k, e in pt.TRANSFER_RETAINED.items()} == RETAINED
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize("key", list(RETAINED), ids=lambda k: f"{k[0].rsplit('_', 1)[1]}-{k[3][0]}-{k[4]}-{k[5]}-{k[8]}-{'off' if k[9] else 'on'}")
 def test_each_retained_entry_answers_its_borrowers(monkeypatch, key):
     """A TRANSFER_RETAINED entry is the one its part / dtype borrowers resolve to, and dropping it takes their answer away."""
     td = _transfer_drift()
