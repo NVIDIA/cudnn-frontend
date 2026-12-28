@@ -300,6 +300,7 @@ DEVICE_SCALE_ROWS = (
     ("sdpa_fwd_sm120_f16_general", (120, 121), 128),
     ("sdpa_fwd_sm120_f16_general", (120, 121), 64),
     ("sdpa_fwd_sm120_d256_all_compute", (120, 121), 256),
+    ("sdpa_fwd_sm100_d256_lookahead", (100, 103), 256),
     ("sdpa_fwd_sm90_f16_three_wg", (90,), 128),
     ("sdpa_fwd_sm90_f16_three_wg", (90,), 256),
 )
@@ -494,17 +495,17 @@ def test_device_resident_scale_rows():
     for name in ("sdpa_fwd_prefill_sm120", "sdpa_fwd_sm120_bi"):
         assert not rows[name].capabilities.device_scale, name
     assert not rows["sdpa_fwd_sm100_bi_multi_q"].capabilities.device_scale
-    lookahead = rows["sdpa_fwd_sm100_d256_lookahead"].capabilities
-    assert not lookahead.device_scale
+    assert rows["sdpa_fwd_sm100_d256_lookahead"].capabilities.device_scale
+    # The batch-invariant placement derived from the lookahead row keeps a build-time scale.
+    bi_lookahead = rows["sdpa_fwd_sm100_bi_lookahead"].capabilities
+    assert not bi_lookahead.device_scale
     wide, _, _, _ = _Thd(256, False).graph(None, None, device=True)
     wide.validate()
     wide.build_operation_graph()
     wide_facts = ga.analyze(wide)
-    assert "device-resident" in (ga.runtime_scale_decline(wide_facts, device_ok=lookahead.device_scale) or "")
-    if _SM in (100, 103):
-        # Off these parts the row declines on the device first.
-        reason = mismatch(lookahead, wide_facts, None)
-        assert reason is not None and "device-resident" in reason, reason
+    assert "device-resident" in (ga.runtime_scale_decline(wide_facts, device_ok=bi_lookahead.device_scale) or "")
+    reason = mismatch(bi_lookahead, wide_facts, None)
+    assert reason is not None, "the batch-invariant lookahead row admitted a device-resident attn_scale"
 
 
 PAGED_CASES = {
@@ -518,6 +519,7 @@ PAGED_ROWS = {
     # whether a split plan must rank)
     "sdpa_fwd_sm100_d128_single_q": ((100, 103), 128, "sdpa-fwd-sm100-single-q", ("decode", "mtp"), True),
     "sdpa_fwd_sm120_d256_all_compute": ((120, 121), 256, "sdpa-fwd-sm120-d256-all-compute", ("prefill", "mtp"), False),
+    "sdpa_fwd_sm100_d256_lookahead": ((100, 103), 256, "sdpa-fwd-sm100-d256-lookahead", ("prefill", "mtp"), False),
     "sdpa_fwd_sm90_f16_three_wg": ((90,), 128, "sdpa-fwd-sm90-three-wg", ("decode", "mtp", "prefill"), False),
     # Exact D64 reaches the three-warpgroup body over paged K/V (FlashInfer's D64 batch prefill).
     "sdpa_fwd_sm90_f16_three_wg@d64": ((90,), 64, "sdpa-fwd-sm90-three-wg-d64", ("decode", "prefill"), False),
@@ -683,10 +685,21 @@ def test_paged_thd_device_scale(row, case_id):
         ("sdpa_fwd_sm100_d128_single_q", "mtp", 0.0),
         ("sdpa_fwd_sm120_d256_all_compute", "mtp", -0.0625),
         ("sdpa_fwd_sm120_d256_all_compute", "prefill", 0.0),
+        ("sdpa_fwd_sm100_d256_lookahead", "mtp", 0.0),
+        ("sdpa_fwd_sm100_d256_lookahead", "prefill", -0.0625),
         ("sdpa_fwd_sm90_f16_three_wg", "decode", -(128**-0.5)),
         ("sdpa_fwd_sm90_f16_three_wg@d64", "prefill", 0.0),
     ],
-    ids=["single_q-decode-negative", "single_q-mtp-zero", "d256-mtp-negative", "d256-prefill-zero", "three_wg-decode-negative", "three_wg-d64-prefill-zero"],
+    ids=[
+        "single_q-decode-negative",
+        "single_q-mtp-zero",
+        "d256-mtp-negative",
+        "d256-prefill-zero",
+        "lookahead-mtp-zero",
+        "lookahead-prefill-negative",
+        "three_wg-decode-negative",
+        "three_wg-d64-prefill-zero",
+    ],
 )
 def test_paged_thd_device_scale_determinism(row, case_id, scale):
     """Repeatability of a device-scale row's first ranked split plan (its first plan where none splits) with a device-resident
