@@ -76,8 +76,8 @@ class SinkGradLaunch:
         self.main = main
         self.sink_pass = sink_pass
         self.offset = offset
-        # (name, uid, declared bytes, itemsize) of the main chain's outputs (dQ / dK / dV, dBias) and of dSink: each part
-        # checks its own bindings, so the composite checks the outputs of one part against the other's.
+        # (name, uid, Operand) of the main chain's outputs (dQ / dK / dV, dBias) as its kernels address them, and of dSink: each
+        # part checks its own bindings, so the composite checks the outputs of one part against the other's.
         self._gradients = gradients
         self._dsink = dsink
         self._indices = None
@@ -100,20 +100,25 @@ class SinkGradLaunch:
         self.sink_pass.spec.fn(*frame)
 
     def _check_gradients(self, pack, scratch_ptr):
-        """The main chain guards its own carve and outputs; this guards the pass's scratch and dSink against them."""
+        """The main chain guards its own carve and outputs; this guards the pass's scratch and dSink against them. dSink may
+        sit in the unwritten gaps of a strided output (Rule S5), so that pair compares declared addresses, not spans."""
         from cudnn.sdpa.fwd.prepared import facts_of_roles
+
+        from .prepared import _gradients_overlap, bound_bytes
 
         entries = (*self._gradients, self._dsink)
         if self._indices is None:
-            self._indices = [pack.index_of(uid) for _, uid, _, _ in entries]
-        spans = []
-        for (name, _, declared, itemsize), f in zip(entries, facts_of_roles(pack, self._indices)):
-            spans.append((name, f.ptr, min(declared, f.span * itemsize) if f.span >= 0 else declared))
-        scratch = ("caller workspace", scratch_ptr, self.sink_pass.spec.workspace_bytes)
-        for name, ptr, extent in spans[:-1]:
-            for other, optr, oextent in (scratch, spans[-1]):
-                if extent > 0 and oextent > 0 and ptr < optr + oextent and optr < ptr + extent:
-                    raise ValueError(f"sdpa_bwd_dsink_pass: {other} overlaps {name}")
+            self._indices = [pack.index_of(uid) for _, uid, _ in entries]
+        bound = [(name, (f.ptr, bound_bytes(op, f.span), op)) for (name, _, op), f in zip(entries, facts_of_roles(pack, self._indices))]
+        scratch_bytes = self.sink_pass.spec.workspace_bytes
+        dsink = bound[-1][1]
+        for name, (ptr, extent, op) in bound[:-1]:
+            if extent <= 0:
+                continue
+            if scratch_bytes > 0 and ptr < scratch_ptr + scratch_bytes and scratch_ptr < ptr + extent:
+                raise ValueError(f"sdpa_bwd_dsink_pass: caller workspace overlaps {name}")
+            if dsink[1] > 0 and _gradients_overlap((ptr, extent, op), dsink):
+                raise ValueError(f"sdpa_bwd_dsink_pass: dsink overlaps {name}")
 
 
 def build_launch(facts, ports, stats_geom, ragged, main, main_workspace_bytes, device_index):
@@ -194,10 +199,17 @@ def build_launch(facts, ports, stats_geom, ragged, main, main_workspace_bytes, d
     )
     offset = -(-int(main_workspace_bytes) // _WORKSPACE_ALIGNMENT) * _WORKSPACE_ALIGNMENT
 
-    def extent(name, t):
-        itemsize = ga.to_torch_dtype(t.get_data_type()).itemsize
-        return name, t.get_uid(), _span(t.get_dim(), t.get_stride()) * itemsize, itemsize
+    # A gradient's addresses are its operand in the main spec (THD packs B x S into one token axis), not its declared geometry.
+    physical = dict(zip(main.spec.roles, main.spec.operands))
+
+    def addressed(name, t):
+        op = physical.get(name)
+        if op is None:
+            dim, stride = tuple(t.get_dim()), tuple(t.get_stride())
+            itemsize = ga.to_torch_dtype(t.get_data_type()).itemsize
+            op = Operand("", dim, stride, _span(dim, stride), itemsize, itemsize)
+        return name, t.get_uid(), op
 
     outputs = (("dq", facts.dq_t), ("dk", facts.dk_t), ("dv", facts.dv_t), ("dbias", facts.dbias_t))
-    gradients = tuple(extent(name, t) for name, t in outputs if t is not None)
-    return SinkGradLaunch(main, PreparedBwdLaunch(spec, binding), offset, gradients, extent("dsink", facts.dsink_t)), offset + workspace
+    gradients = tuple(addressed(name, t) for name, t in outputs if t is not None)
+    return SinkGradLaunch(main, PreparedBwdLaunch(spec, binding), offset, gradients, ("dsink", facts.dsink_t.get_uid(), dsink_op)), offset + workspace

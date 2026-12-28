@@ -108,7 +108,7 @@ def reference(inputs, grad_out=None, saved_out=None, saved_lse=None):
             dv[:, kv_head] += p.T @ do
     if grad_out is not None:
         return dq, dk, dv
-    return out.to(inputs["q"].dtype), out, lse
+    return out.to(inputs["q"].dtype), lse
 
 
 def assert_close(actual, expected):
@@ -127,7 +127,7 @@ def test_signature():
     tail = ["sel_blocks", "lo", "hi", "blk_base", "tok_base", "block_first", "block_last", "scale", "block_size"]
     for function, prefix, options in (
         (qsa_forward, ["q", "k", "v"], []),
-        (qsa_backward, ["grad_out", "q", "k", "v", "out_fp32", "lse"], ["deterministic"]),
+        (qsa_backward, ["grad_out", "q", "k", "v", "out", "lse"], ["deterministic"]),
     ):
         signature = inspect.signature(function)
         assert list(signature.parameters) == prefix + tail + options
@@ -179,15 +179,15 @@ def test_dsl_gate_before_kernel_import(supported_gpu, monkeypatch, state, match)
 def check_case(inputs):
     expected = reference(inputs)
     result = qsa_forward(**inputs)
-    assert list(result.keys()) == ["out", "out_fp32", "lse"]
+    assert list(result.keys()) == ["out", "lse"]
     for actual, ref in zip(result, expected):
         assert_close(actual, ref)
     assert result["out"].dtype == inputs["q"].dtype
-    assert result["out_fp32"].dtype == result["lse"].dtype == torch.float32
+    assert result["lse"].dtype == torch.float32
     grad_out = inputs["q"].flip(0).contiguous()
-    expected_grads = reference(inputs, grad_out, result["out_fp32"], result["lse"])
+    expected_grads = reference(inputs, grad_out, result["out"], result["lse"])
     skip_without_cuda13_for_12q1kv(inputs["k"].shape[1])
-    grads = qsa_backward(grad_out, **inputs, out_fp32=result["out_fp32"], lse=result["lse"])
+    grads = qsa_backward(grad_out, **inputs, out=result["out"], lse=result["lse"])
     assert list(grads.keys()) == ["dq", "dk", "dv"]
     for actual, ref in zip(grads, expected_grads):
         assert actual.dtype == inputs["q"].dtype
@@ -272,7 +272,7 @@ def test_forward_large_values(supported_gpu, heads, score, magnitude):
     value = float(inputs["v"][128, 0, 0]) / (1.0 + math.exp(-score))
     out = torch.full(inputs["q"].shape, value, dtype=torch.float64, device=inputs["q"].device)
     lse = torch.full((heads[0], 513), math.log(128.0) + math.log1p(math.exp(score)), dtype=torch.float64, device=out.device)
-    expected = (out.to(inputs["q"].dtype), out, lse)
+    expected = (out.to(inputs["q"].dtype), lse)
     for actual, ref in zip(qsa_forward(**inputs), expected):
         assert actual.isfinite().all()
         assert_close(actual, ref)
@@ -293,12 +293,12 @@ def test_masked_kv_poison(supported_gpu, heads, poison, dtype):
     inputs["hi"][:3] = 0
     clean = qsa_forward(**inputs)
     grad_out = inputs["q"].clone()
-    clean_grads = qsa_backward(grad_out, **inputs, out_fp32=clean["out_fp32"], lse=clean["lse"])
+    clean_grads = qsa_backward(grad_out, **inputs, out=clean["out"], lse=clean["lse"])
     saved_k, saved_v = inputs["k"].clone(), inputs["v"].clone()
     inputs["k"][1:] = poison[0]
     inputs["v"][1:] = poison[1]
     poisoned = qsa_forward(**inputs)
-    grads = qsa_backward(grad_out, **inputs, out_fp32=poisoned["out_fp32"], lse=poisoned["lse"])
+    grads = qsa_backward(grad_out, **inputs, out=poisoned["out"], lse=poisoned["lse"])
     for actual, expected in zip((*poisoned, *grads), (*clean, *clean_grads)):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     for grad in (grads["dk"], grads["dv"]):
@@ -310,7 +310,7 @@ def test_masked_kv_poison(supported_gpu, heads, poison, dtype):
     try:
         with torch.cuda.graph(graph, stream=stream):
             captured = qsa_forward(**inputs)
-            captured_grads = qsa_backward(grad_out, **inputs, out_fp32=captured["out_fp32"], lse=captured["lse"])
+            captured_grads = qsa_backward(grad_out, **inputs, out=captured["out"], lse=captured["lse"])
         for restore in (False, True):
             if restore:
                 inputs["k"].copy_(saved_k)
@@ -336,15 +336,15 @@ def test_changed_selection_replay(supported_gpu):
         with torch.cuda.stream(stream):
             for _ in range(2):
                 warm = qsa_forward(**inputs)
-                qsa_backward(inputs["q"], **inputs, out_fp32=warm["out_fp32"], lse=warm["lse"])
+                qsa_backward(inputs["q"], **inputs, out=warm["out"], lse=warm["lse"])
         stream.synchronize()
         with torch.cuda.graph(graph, stream=stream):
             result = qsa_forward(**inputs)
-            grads = qsa_backward(inputs["q"], **inputs, out_fp32=result["out_fp32"], lse=result["lse"])
+            grads = qsa_backward(inputs["q"], **inputs, out=result["out"], lse=result["lse"])
         inputs["sel_blocks"].zero_()
         graph.replay()
         torch.cuda.synchronize()
-        for tensor in (result["out"], result["out_fp32"], *grads):
+        for tensor in (result["out"], *grads):
             assert torch.count_nonzero(tensor).item() == 0
         assert torch.isneginf(result["lse"]).all()
         inputs["sel_blocks"].fill_(1)
@@ -352,7 +352,7 @@ def test_changed_selection_replay(supported_gpu):
         torch.cuda.synchronize()
         for actual, ref in zip(result, reference(inputs)):
             assert_close(actual, ref)
-        for actual, ref in zip(grads, reference(inputs, inputs["q"], result["out_fp32"], result["lse"])):
+        for actual, ref in zip(grads, reference(inputs, inputs["q"], result["out"], result["lse"])):
             assert_close(actual, ref)
     finally:
         graph.reset()
@@ -395,11 +395,11 @@ def test_paired_backward_mask_replay(supported_gpu, heads, lengths):
         with torch.cuda.stream(stream):
             for _ in range(2):
                 warm = qsa_forward(**inputs)
-                qsa_backward(grad, **inputs, out_fp32=warm["out_fp32"], lse=warm["lse"])
+                qsa_backward(grad, **inputs, out=warm["out"], lse=warm["lse"])
         stream.synchronize()
         with torch.cuda.graph(graph, stream=stream):
             result = qsa_forward(**inputs)
-            grads = qsa_backward(grad, **inputs, out_fp32=result["out_fp32"], lse=result["lse"])
+            grads = qsa_backward(grad, **inputs, out=result["out"], lse=result["lse"])
         for state in ("disjoint", *(f"member{member}-empty" for member in range(nq)), "partial", "restore"):
             inputs["sel_blocks"].copy_(selected)
             inputs["lo"].copy_(lower)
@@ -422,7 +422,7 @@ def test_paired_backward_mask_replay(supported_gpu, heads, lengths):
             stream.synchronize()
             for actual, ref in zip(result, expected):
                 assert_close(actual, ref)
-            expected_grads = reference(inputs, grad, result["out_fp32"], result["lse"])
+            expected_grads = reference(inputs, grad, result["out"], result["lse"])
             for actual, ref in zip(grads, expected_grads):
                 assert_close(actual, ref)
     finally:
@@ -446,11 +446,11 @@ def test_dense_gather_replay(supported_gpu, heads):
         with torch.cuda.stream(stream):
             for _ in range(2):
                 warm = qsa_forward(**inputs)
-                qsa_backward(grad, **inputs, out_fp32=warm["out_fp32"], lse=warm["lse"])
+                qsa_backward(grad, **inputs, out=warm["out"], lse=warm["lse"])
         stream.synchronize()
         with torch.cuda.graph(graph, stream=stream):
             result = qsa_forward(**inputs)
-            grads = qsa_backward(grad, **inputs, out_fp32=result["out_fp32"], lse=result["lse"])
+            grads = qsa_backward(grad, **inputs, out=result["out"], lse=result["lse"])
         for poisoned in (False, True, False):
             inputs["k"][-1].copy_(clean_k)
             inputs["v"][-1].copy_(clean_v)
@@ -466,7 +466,7 @@ def test_dense_gather_replay(supported_gpu, heads):
             # The unused tail is restored for the independent dense oracle.
             inputs["k"][-1].copy_(clean_k)
             inputs["v"][-1].copy_(clean_v)
-            expected_grads = reference(inputs, grad, result["out_fp32"], result["lse"])
+            expected_grads = reference(inputs, grad, result["out"], result["lse"])
             for actual, ref in zip(grads, expected_grads):
                 assert_close(actual, ref)
     finally:
@@ -487,10 +487,12 @@ def test_reject_before_launch(supported_gpu, monkeypatch):
         qsa_forward(**dict(inputs, sel_blocks=inputs["sel_blocks"].int()))
     with pytest.raises(NotImplementedError, match="block_size"):
         qsa_forward(**inputs, block_size=8)
+    with pytest.raises(ValueError, match="out"):
+        qsa_backward(inputs["q"], **inputs, out=inputs["q"].float(), lse=torch.empty((12, 17), device="cuda"))
     with pytest.raises(ValueError, match="lse"):
-        qsa_backward(inputs["q"], **inputs, out_fp32=inputs["q"].float(), lse=torch.empty((17, 12), device="cuda"))
+        qsa_backward(inputs["q"], **inputs, out=inputs["q"], lse=torch.empty((17, 12), device="cuda"))
     with pytest.raises(ValueError, match="deterministic"):
-        qsa_backward(inputs["q"], **inputs, out_fp32=inputs["q"].float(), lse=torch.empty((12, 17), device="cuda"), deterministic=1)
+        qsa_backward(inputs["q"], **inputs, out=inputs["q"], lse=torch.empty((12, 17), device="cuda"), deterministic=1)
     for heads in ((3, 1), (24, 1), (6, 2), (12, 2)):
         with pytest.raises(NotImplementedError, match="query/KV heads"):
             qsa_forward(**make_inputs((17,), *heads))
@@ -511,7 +513,7 @@ def test_paired_backward_nonfinite_isolation(supported_gpu, heads, packed):
     keep = 3 if packed else 1
     grad = inputs["q"].clone()
     clean = qsa_forward(**inputs)
-    expected = qsa_backward(grad, **inputs, out_fp32=clean["out_fp32"], lse=clean["lse"])
+    expected = qsa_backward(grad, **inputs, out=clean["out"], lse=clean["lse"])
     saved_k, saved_v = inputs["k"].clone(), inputs["v"].clone()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -519,7 +521,7 @@ def test_paired_backward_nonfinite_isolation(supported_gpu, heads, packed):
     try:
         with torch.cuda.graph(graph, stream=stream):
             out = qsa_forward(**inputs)
-            grads = qsa_backward(grad, **inputs, out_fp32=out["out_fp32"], lse=out["lse"])
+            grads = qsa_backward(grad, **inputs, out=out["out"], lse=out["lse"])
         for poisoned in (True, False, True):
             inputs["k"].copy_(saved_k)
             inputs["v"].copy_(saved_v)

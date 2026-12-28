@@ -291,6 +291,8 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         launch_pdl_dependents_at_entry: bool = False,
         compact_sfa_sf_warp: bool = False,
         producer_is_pdl_primary: bool = False,
+        descriptors_only: bool = False,
+        descriptors_prebuilt: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled grouped GEMM dGLU kernel.
 
@@ -337,18 +339,28 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
             raise ValueError("use_single_group_runtime_offsets requires exactly one expert")
         if not isinstance(weight_mode, MoEWeightMode):
             raise TypeError(f"weight_mode must be a MoEWeightMode, got {type(weight_mode)}")
+        if descriptors_only and descriptors_prebuilt:
+            raise ValueError("descriptors_only and descriptors_prebuilt are mutually exclusive")
+        if descriptors_only and use_pdl:
+            raise ValueError("descriptors_only runs without PDL")
+        if (descriptors_only or descriptors_prebuilt) and weight_mode != MoEWeightMode.DISCRETE:
+            raise ValueError("descriptors_only and descriptors_prebuilt require weight_mode=MoEWeightMode.DISCRETE")
+        self.descriptors_only = descriptors_only
+        self.descriptors_prebuilt = descriptors_prebuilt
         self.init_streaming_input_signal(
             streaming_signal_capacity,
             use_dynamic_sched=use_dynamic_sched,
             use_2cta_instrs=use_2cta_instrs,
             cluster_shape_mn=cluster_shape_mn,
             unmet_requirement=(
-                None if weight_mode == MoEWeightMode.DENSE and not use_single_group_runtime_offsets else "dense weights and padded_offsets in global memory"
+                None
+                if not use_single_group_runtime_offsets and (weight_mode == MoEWeightMode.DENSE or descriptors_prebuilt or descriptors_only)
+                else "dense weights (or prebuilt discrete descriptors) and padded_offsets in global memory"
             ),
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
             producer_is_pdl_primary=producer_is_pdl_primary,
-            launches_helper=weight_mode == MoEWeightMode.DISCRETE or (use_dynamic_sched and streaming_signal_capacity is None),
+            launches_helper=(weight_mode == MoEWeightMode.DISCRETE and not descriptors_prebuilt) or (use_dynamic_sched and streaming_signal_capacity is None),
         )
         check_compact_sfa_options(compact_sfa_sf_warp, sf_vec_size, use_2cta_instrs, cluster_shape_mn)
         self.compact_sfa_sf_warp = compact_sfa_sf_warp
@@ -713,7 +725,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         """
         expert_idx = cute.arch.block_idx()[0]
 
-        if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE):
+        if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt):
             b_tma_op_arg = sm100_utils.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, tiled_mma_arg.thr_id)
             sfb_tma_op_arg = sm100_utils.cluster_shape_to_tma_atom_SFB(self.cluster_shape_mn, tiled_mma_arg.thr_id)
 
@@ -770,7 +782,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
             store_tma_desc(tma_atom_sfb, workspace.get_ptr("sfb", expert_idx))
 
         # The signal scheduler's counter is reset by the caller together with signal[].
-        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched):
+        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched and not self.descriptors_only):
             if expert_idx == cutlass.Int32(0):
                 sched_counter = cute.make_tensor(
                     self._get_sched_counter_ptr(workspace_ptr),
@@ -834,8 +846,8 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         derivative. GeGLU parameters are ignored unless ``act_func == "dgeglu"``
         and SiTU parameters are ignored unless ``act_func == "dsituglu"``.
 
-        ``h_tensor`` and ``sfh_col_tensor`` (dswiglu with FP8 dH, both or neither): the epilogue also writes the
-        forward activation it recomputes, h = prob * silu(beta * gate) * (beta * up), column-quantized for the FC2
+        ``h_tensor`` and ``sfh_col_tensor`` (FP8 dH, both or neither): the epilogue also writes the
+        activation it recomputes, h = prob * GLU(gate, up), column-quantized for the FC2
         weight gradient: ``h_tensor`` row-major codes [rows, N] in D's FP8 dtype, each 32-row block of a column scaled
         by one E8M0 scale; ``sfh_col_tensor`` the scales, per expert (rows s .. s + n, n a multiple of 128) in the
         block-scaled MMA scale-factor layout of an N x n operand with K = rows: byte N * s / 32 + (c // 128) * 4 * n +
@@ -924,11 +936,11 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         m, n_d, l = cute.shape(d)
 
         # Setup sfd tensor by filling D tensor to scale factor atom layout
+        if cutlass.const_expr(self.generate_h != (sfh_col_tensor is not None)):
+            raise ValueError("h_tensor and sfh_col_tensor must be given together")
         if cutlass.const_expr(self.generate_h):
-            if cutlass.const_expr(sfh_col_tensor is None):
-                raise ValueError("h_tensor needs sfh_col_tensor, its column scales")
-            if cutlass.const_expr(self.act_func != "dswiglu" or not self.generate_sfd or h_tensor.element_type != self.d_dtype):
-                raise ValueError("h: dswiglu with an MXFP8 dH (FP8 D with E8M0 scales), h in D's dtype")
+            if cutlass.const_expr(not self.generate_sfd or h_tensor.element_type != self.d_dtype):
+                raise ValueError("h requires an MXFP8 dH (FP8 D with E8M0 scales), h in D's dtype")
         # discrete_col_sfd is enabled via __init__, padded_offsets contains the same info as m_split_cumsum
         # Set per trace, so discrete_col_sfd keeps its constructor value across compiles.
         self.use_discrete_col_sfd = self.generate_sfd_col and self.discrete_col_sfd
@@ -1179,16 +1191,17 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         # Initialize per-expert B/SFB TMA descriptors in workspace
         b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, None, 0))
         sfb_smem_layout = cute.slice_(self.sfb_smem_layout_staged, (None, None, None, 0))
-        _need_helper = cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE or (self.use_dynamic_sched and not self.use_streaming_signal_sched))
+        _need_desc_helper = self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt
+        _need_helper = cutlass.const_expr(_need_desc_helper or (self.use_dynamic_sched and not self.use_streaming_signal_sched))
         if cutlass.const_expr(_need_helper):
-            _helper_grid_x = self.expert_cnt if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else 1
+            _helper_grid_x = self.expert_cnt if cutlass.const_expr(_need_desc_helper) else 1
             _helper_args = (
-                b_from_call_arg if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
-                sfb_from_call_arg if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
-                n if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int32(0),
-                k if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int32(0),
-                b_stride_size if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int64(0),
-                b_major_mode if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else self.b_major_mode,
+                b_from_call_arg if cutlass.const_expr(_need_desc_helper) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
+                sfb_from_call_arg if cutlass.const_expr(_need_desc_helper) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
+                n if cutlass.const_expr(_need_desc_helper) else cutlass.Int32(0),
+                k if cutlass.const_expr(_need_desc_helper) else cutlass.Int32(0),
+                b_stride_size if cutlass.const_expr(_need_desc_helper) else cutlass.Int64(0),
+                b_major_mode if cutlass.const_expr(_need_desc_helper) else self.b_major_mode,
                 workspace_ptr,
                 tiled_mma,
                 tiled_mma_sfb,
@@ -1203,6 +1216,8 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                 stream=stream,
                 min_blocks_per_mp=1,
             )
+        if cutlass.const_expr(self.descriptors_only):
+            return
 
         # Launch the main kernel
         self.kernel(
@@ -1993,6 +2008,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         beta2: cutlass.Constexpr,
         dprob_swiglu: Optional[cute.Tensor] = None,
     ):
+        h_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32) if cutlass.const_expr(self.generate_h) else None
         dgate_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32)
         dup_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32)
         beta1_f32 = cutlass.Float32(beta1)
@@ -2082,13 +2098,18 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                 dup = fmul2(fmul2(activation_grad, gate_value), up_grad)
                 dgate_vec[i], dgate_vec[i + 1] = dgate
                 dup_vec[i], dup_vec[i + 1] = dup
+                if cutlass.const_expr(self.generate_h):
+                    h = fmul2(gate_value, up_value)
+                    if cutlass.const_expr(self.has_prob):
+                        h = fmul2(h, mprob2)
+                    h_vec[i], h_vec[i + 1] = h
                 if cutlass.const_expr(self.generate_dprob):
                     dprob = fmul2(fmul2(grad, gate_value), up_value)
                     dprob_swiglu[i], dprob_swiglu[i + 1] = dprob
 
             if cutlass.const_expr(self.generate_dprob):
                 dprob_swiglu = dprob_swiglu.load()
-            return dgate_vec.load(), dup_vec.load(), dprob_swiglu
+            return dgate_vec.load(), dup_vec.load(), dprob_swiglu, h_vec.load() if cutlass.const_expr(self.generate_h) else None
 
         for i in cutlass.range_constexpr(cute.size(acc_vec)):
             grad = acc_vec[i] * square_alpha_f32
@@ -2107,12 +2128,17 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                 activation_grad = grad * mprob_f32
             dgate_vec[i] = activation_grad * up_value * gate_grad
             dup_vec[i] = activation_grad * gate_value * up_grad
+            if cutlass.const_expr(self.generate_h):
+                h = gate_value * up_value
+                if cutlass.const_expr(self.has_prob):
+                    h = h * mprob_f32
+                h_vec[i] = h
             if cutlass.const_expr(self.generate_dprob):
                 dprob_swiglu[i] = grad * gate_value * up_value
 
         if cutlass.const_expr(self.generate_dprob):
             dprob_swiglu = dprob_swiglu.load()
-        return dgate_vec.load(), dup_vec.load(), dprob_swiglu
+        return dgate_vec.load(), dup_vec.load(), dprob_swiglu, h_vec.load() if cutlass.const_expr(self.generate_h) else None
 
     @cute.jit
     def dgeglu(
@@ -2128,6 +2154,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
         glu_clamp_min: Float32 = cutlass.Float32(-7.0),
         dprob_swiglu: Optional[cute.Tensor] = None,
     ):
+        h_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32) if cutlass.const_expr(self.generate_h) else None
         LOG2_E = cutlass.Float32(1.4426950408889634)
         x_dtype = x1_vec_load.element_type
         # Clamp limits as the input dtype for the bf16x2 fast path; the same
@@ -2204,6 +2231,11 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                 # y2 + linear_offset
                 y2_with_linear_offset_0, y2_with_linear_offset_1 = fadd2(y2, linear_offset2)
 
+                if cutlass.const_expr(self.generate_h):
+                    h = fmul2(fmul2(y1, (sigmoid_out_0, sigmoid_out_1)), (y2_with_linear_offset_0, y2_with_linear_offset_1))
+                    if cutlass.const_expr(self.has_prob):
+                        h = fmul2(h, mprob2)
+                    h_vec[i], h_vec[i + 1] = h
                 # dy1 = g * sigmoid_out * (y2 + linear_offset)
                 dy1_pre_0, dy1_pre_1 = fmul2(
                     (y2_with_linear_offset_0, y2_with_linear_offset_1),
@@ -2236,7 +2268,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
             dx2_vec = dx2_vec.load()
             if cutlass.const_expr(self.generate_dprob):
                 dprob_swiglu = dprob_swiglu.load()
-            return dx1_vec, dx2_vec, dprob_swiglu
+            return dx1_vec, dx2_vec, dprob_swiglu, h_vec.load() if cutlass.const_expr(self.generate_h) else None
         else:
             element_count = cute.size(x1_vec_load)
             acc_vec = acc_vec.load()
@@ -2257,6 +2289,11 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
 
                 sigmoid_out = sigmoid_f32(y1 * alpha, fastmath=True)
 
+                if cutlass.const_expr(self.generate_h):
+                    h = y1 * sigmoid_out * (y2 + linear_offset)
+                    if cutlass.const_expr(self.has_prob):
+                        h = h * mProb
+                    h_vec[i] = h
                 dy1 = g * sigmoid_out * (1 + alpha * y1 * (1 - sigmoid_out)) * (y2 + linear_offset)
                 dy2 = g * y1 * sigmoid_out
 
@@ -2272,7 +2309,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
 
             if cutlass.const_expr(self.generate_dprob):
                 dprob_swiglu = dprob_swiglu.load()
-            return dx1_vec.load(), dx2_vec.load(), dprob_swiglu
+            return dx1_vec.load(), dx2_vec.load(), dprob_swiglu, h_vec.load() if cutlass.const_expr(self.generate_h) else None
 
     # GPU device kernel
     @cute.kernel
@@ -3330,14 +3367,8 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                     square_alpha = alpha_val * alpha_val
                     if cutlass.const_expr(self.act_func == "dswiglu"):
                         d1_vec, d2_vec, dprob_swiglu, h_vec = self.dswiglu(acc_vec, ab1_vec_load, ab2_vec_load, mProb, beta_val, square_alpha, dprob_swiglu)
-                        if cutlass.const_expr(self.generate_h):
-                            # h's column scales (one per lane's column), its codes, then both stores.
-                            self.quant_sfd_col(0, tiled_copy_r2s, h_vec, tCrSFHCol_pvscale, norm_const, d_rcp_limits, tRS_rH, column_scratch)
-                            self.store_h_subtile(
-                                mH_mnl, mSFHCol, tRS_rH, tCrSFHCol_pvscale, epi_ext, mPosition, tidx, warp_idx, epi_work_tile_info, real_subtile_idx
-                            )
                     elif cutlass.const_expr(self.act_func == "dgeglu"):
-                        d1_vec, d2_vec, dprob_swiglu = self.dgeglu(
+                        d1_vec, d2_vec, dprob_swiglu, h_vec = self.dgeglu(
                             acc_vec,
                             ab1_vec_load,
                             ab2_vec_load,
@@ -3350,7 +3381,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                             dprob_swiglu,
                         )
                     elif cutlass.const_expr(self.act_func == "dsituglu"):
-                        d1_vec, d2_vec, dprob_swiglu = self.dsituglu(
+                        d1_vec, d2_vec, dprob_swiglu, h_vec = self.dsituglu(
                             acc_vec,
                             ab1_vec_load,
                             ab2_vec_load,
@@ -3360,6 +3391,13 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel(StreamingInputSignalMixin, Compac
                             situ_beta1,
                             situ_beta2,
                             dprob_swiglu,
+                        )
+
+                    if cutlass.const_expr(self.generate_h):
+                        # h's column scales (one per lane's column), its codes, then both stores.
+                        self.quant_sfd_col(0, tiled_copy_r2s, h_vec, tCrSFHCol_pvscale, norm_const, d_rcp_limits, tRS_rH, column_scratch)
+                        self.store_h_subtile(
+                            mH_mnl, mSFHCol, tRS_rH, tCrSFHCol_pvscale, epi_ext, mPosition, tidx, warp_idx, epi_work_tile_info, real_subtile_idx
                         )
 
                     if cutlass.const_expr(self.generate_dprob):

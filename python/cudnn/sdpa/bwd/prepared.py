@@ -157,6 +157,14 @@ def _gradients_overlap(a, b):
     return True
 
 
+def bound_bytes(op, observed_span):
+    """Bytes ``op`` occupies bound over ``observed_span`` elements of storage (-1 = unknown): its span, or the bound storage
+    when it may be bound below its declared capacity."""
+    if 0 <= op.min_span < op.span:
+        return (max(op.min_span, min(op.span, observed_span)) if observed_span >= 0 else op.span) * op.itemsize
+    return op.span * op.itemsize
+
+
 def _same_geometry(actual, expected):
     # Singleton strides do not address any second element. In particular Stats
     # may add or remove its trailing singleton dimension without changing layout.
@@ -236,15 +244,10 @@ def _bind_python(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry
         # capacity, which may run past the bound buffer into a caller workspace placed right after it
         if op.packed_tile_bytes and name in packed_tiles:
             extent = packed_tiles[name] * op.packed_tile_bytes
+        elif op.allowed_numels and f.shape and not raw_storage:
+            extent = f.numel * op.itemsize
         else:
-            if op.allowed_numels and f.shape and not raw_storage:
-                live = f.numel
-            elif 0 <= op.min_span < op.span:
-                # Bound below its declared capacity: it occupies the storage it was bound with (admission needs min_span only).
-                live = max(op.min_span, min(op.span, observed_span)) if observed_span >= 0 else op.span
-            else:
-                live = op.span
-            extent = live * op.itemsize
+            extent = bound_bytes(op, observed_span)
         if guard_bytes > 0 and guard_ptr < f.ptr + extent and f.ptr < guard_ptr + guard_bytes:
             raise ValueError(f"{spec.name}: caller workspace overlaps {name}")
         if name in ("dq", "dk", "dv"):
@@ -297,12 +300,13 @@ def execute(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry=None
 
 
 class PreparedBwdLaunch:
-    def __init__(self, spec, binding, *, runtime_scale=False, scale_refusal=None):
+    def __init__(self, spec, binding, *, runtime_scale=False, scale_refusal=None, any_sign_engine=None):
         self.spec = spec
         # A runtime attn_scale: read from the pack at every execute and handed to the binder in natural units.
         self._scale_uid = binding.attn_scale.get_uid() if runtime_scale else None
         # Why this plan refuses a runtime scale <= 0 (None = served): the row's constant-scale admission at -1.
         self._scale_refusal = scale_refusal
+        self._any_sign_engine = any_sign_engine
         self._scale_index = None
         # A role listed in ``BwdLaunchSpec.standalone_only_roles`` is ABSENT on the graph path (framed as None by ``bind``):
         # the sm107 half row's ``delta`` slot (``prepared_sm107.EXTERNAL_DELTA_ROLE``), which no graph declares.  Every
@@ -331,7 +335,7 @@ class PreparedBwdLaunch:
                 self._scale_index = pack.index_of(self._scale_uid)
         scale = None if self._scale_uid is None else read_runtime_scale(pack, self._scale_index)
         if scale is not None and self._scale_refusal is not None and not attn_scale_positive_in_fp32(scale):
-            raise positive_scale_refusal(scale, self._scale_refusal)
+            raise positive_scale_refusal(scale, self._scale_refusal, self._any_sign_engine)
         if self._native is not None:
             if self._native_indices is None:
                 indices = dict(zip(self._roles, self._indices))

@@ -248,21 +248,23 @@ def test_native_dense_geometry_cache_never_caches_observations(monkeypatch):
 @pytest.mark.cpu_only_test
 def test_native_dense_graph_hot_path_does_not_materialize_python_facts(monkeypatch):
     s, facts, frames = _fixture(paged=True)
-    launch = prep.PreparedDenseLaunch.__new__(prep.PreparedDenseLaunch)
-    launch.spec = s
-    launch._roles = prep._NATIVE_DENSE_ROLES
-    launch._uids = tuple(range(len(launch._roles)))
-    launch._indices = None
-    launch._native_indices = None
-    launch._runtime_scale = launch._scale_uid = launch._scale_index = None
-    launch._kv_descale = None
-    launch._kv_block_scales = None
+
+    def operand(role):  # its uid is its slot in the native pack, so the graph's index_of is the identity
+        return SimpleNamespace(get_uid=lambda: prep._NATIVE_DENSE_ROLES.index(role))
+
+    binding = SimpleNamespace(
+        **{role: operand(role) for role in ("q", "k", "v", "o")},
+        stats=operand("lse"),
+        paged_k_table=operand("block_table"),
+        paged_v_table=operand("block_table_v"),
+    )
+    launch = prep.PreparedDenseLaunch(s, binding, seq_kv_src=operand("seq_kv_lens"), seq_q_src=operand("seq_q_lens"))
     monkeypatch.setattr(prep, "facts_of_roles", lambda *args: pytest.fail("native graph path rebuilt Python facts"))
     monkeypatch.setattr(prep, "bind_dense", lambda *args: pytest.fail("native graph path used Python binder"), raising=False)
-    launch.execute(SimpleNamespace(native=_pack(facts), index_of=launch._uids.index), 0, 17, 17)
+    launch.execute(SimpleNamespace(native=_pack(facts), index_of=lambda uid: uid), 0, 17, 17)
     changed = dict(facts, q=facts["q"]._replace(span=1))
     with pytest.raises(ValueError):
-        launch.execute(SimpleNamespace(native=_pack(changed), index_of=launch._uids.index), 0, 23, 23)
+        launch.execute(SimpleNamespace(native=_pack(changed), index_of=lambda uid: uid), 0, 23, 23)
     assert len(frames) == 1
 
 
@@ -330,8 +332,18 @@ def test_native_dense_empty_geometry_and_observed_bytes():
 
 
 @pytest.mark.cpu_only_test
-def test_native_dense_shared_table_stride_host_contract():
+def test_native_dense_single_q_independent_table_strides():
     s, facts, _ = _fixture(paged=True)
+    first = _equal(s, facts)
+    changed = dict(facts, block_table_v=facts["block_table_v"]._replace(strides=(16, 2), span=63))
+    second = _equal(s, changed)
+    assert first[s.index["table_v_strides"]] == second[s.index["table_strides"]] == (8, 1)
+    assert second[s.index["table_v_strides"]] == (16, 2)
+
+
+@pytest.mark.cpu_only_test
+def test_native_dense_shared_table_stride_host_contract():
+    s, facts, _ = _fixture(paged=True, d=256)
     assert "table_v_strides" not in s.index
     _equal(s, facts)
     changed = dict(facts, block_table_v=facts["block_table_v"]._replace(strides=(16, 2), span=63))
@@ -856,3 +868,18 @@ def test_native_d576_dense_binding(paged, hnd, v_hnd, d, d_v):
 def test_native_d576_binding_rejects_outside_envelope(d, d_v):
     with pytest.raises(ValueError, match="supported half attention head dimension pair"):
         _fixture(d=d, d_v=d_v)
+
+
+@pytest.mark.parametrize("observed", [False, True])
+def test_bi_merged_o_scratch_overlap_rejects_before_resetting_locks(observed, monkeypatch):
+    fills = []
+    monkeypatch.setattr(prep._buffers, "fill_word_async", lambda *args: fills.append(args))
+    spec = SimpleNamespace(bi_om_bytes=4096, bi_om_lock_words=16, index={"o_partial_ptr": 0})
+    # A (2, 1, 65, 4) int32 key mask: 520 words from 0x100000; a bare address carries span -1.
+    mask = prep.BufferFacts(0x100000, "int32", (2, 0), 520 if observed else -1, (2, 1, 65, 4), (260, 260, 4, 1))
+    frame = [None]
+    with pytest.raises(ValueError, match="overlaps key_mask"):
+        prep._bind_bi_om(spec, frame, {"key_mask": mask}, 0x100400, 17)
+    assert fills == [] and frame == [None]
+    prep._bind_bi_om(spec, frame, {"key_mask": mask}, 0x100000 + 520 * 4 + 16, 17)
+    assert frame == [0x100000 + 520 * 4 + 16] and len(fills) == 1

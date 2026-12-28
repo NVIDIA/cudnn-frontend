@@ -38,7 +38,7 @@ Algorithm overview (per chunk c, tokens [cC, (c+1)C)):
   A (register MMA)  : A[BT,BT] = tril(Q decay @ K inv^T)
   K*state GEMM   : KS[BT,DV] = K decay @ S_prev    (erase-gated key applied to state)
   Q*state GEMM   : QS[BT,DV] = Q decay @ S_prev    (inter-chunk output)
-  U GEMM         : U[BT,DV]  = T_inv @ Y,  Y = W .* V - KS (BF16: fp32 residual, then one Y rounding)
+  U GEMM         : U[BT,DV]  = T_inv @ Y,  Y = W .* V - KS (fp32 residual, then one Y rounding)
   KV update GEMM : S_upd[DK,DV] = K restore^T @ U   (state update, BT contraction, left then right key half)
   QKV GEMM       : O_acc[BT,DV] = QS + A @ U        (intra + inter output)
 

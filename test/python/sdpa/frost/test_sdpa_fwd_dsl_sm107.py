@@ -843,7 +843,7 @@ def test_sm107_quantized_strided_stats_is_ported_for_all_flavors(family, monkeyp
     host_module = _fp8_host if family == "fp8" else _mxfp8_host
     load_kw = _DTYPE_FAMILIES[1 if family == "fp8" else 2][1]
     caps = _caps("sdpa_fwd_prefill_sm107_" + family)
-    flavors = [(64, 64)] + _FLAVORS if family == "fp8" else _FLAVORS
+    flavors = [(64, 64)] + _FLAVORS
     assert caps.stats is True and caps.d_shapes == frozenset(flavors)
     captured = []
     sentinel = object()
@@ -993,7 +993,7 @@ def test_rubin_mxfp8_forward_row_exists():
 
     caps = _caps("sdpa_fwd_prefill_sm107_mxfp8")
     assert caps.is_mxfp8 is True
-    assert caps.d_shapes == frozenset({(128, 128), (192, 128), (256, 256), (512, 512)})
+    assert caps.d_shapes == frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)})
     assert (512, 512) in _caps("sdpa_fwd_prefill_sm100_mxfp8").d_shapes
     assert (192, 128) in caps.d_shapes
     # (192, 128) takes NO cgas_by_d_shape entry, so it inherits the row default
@@ -1099,7 +1099,7 @@ def test_rubin_mxfp8_row_serves_paged_pools_on_d128_d256():
     assert half is None, half
     fp8 = _caps("sdpa_fwd_prefill_sm107_fp8")
     assert fp8.paged_kv
-    assert fp8.paged_d_shapes == frozenset({(64, 64), (128, 128), (256, 256), (512, 512)})
+    assert fp8.paged_d_shapes == frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)})
 
 
 @pytest.mark.cpu_only_test
@@ -3296,9 +3296,16 @@ def test_shared_d256_body_gate_is_wired_through_every_layer():
     assert "epilogue_gate=EPILOGUE_GATE" in src and src.count("issue_gate_load(") == 0  # the issue sites live in the TMA-LDG group
     assert inspect.getsource(mod._tmaldg_warp_group).count("issue_gate_load(sGate, tma_gate, bars.mb_gate_full") == 2, "both arms of the tile loop"
     kparams = inspect.signature(mod._kernel).parameters
-    # the gate descriptor and the origins, then the bias / kv_mask operands and the NVFP4 scale views appended after them
-    assert list(kparams)[-8:] == ["tma_gate_desc", "thd_origins", "kv_mask_tensor", "inv_scale_softmax", "bias_tensor", "o_scale", "sf_k_tensor", "sf_v_tensor"]
-    assert kparams["tma_gate_desc"].default is None
+    # the gate descriptor and the origins, then only Optional operands appended after them: the bias / kv_mask operands, the O
+    # scale, the per-row key_mask, the low-bit scale views, the scale ring's release-zero and the raw K/V pools the paged
+    # low-bit gather reads (a rendering without them keeps its signature, so nothing ahead of the gate moves)
+    names = list(kparams)
+    tail = names[names.index("tma_gate_desc") :]
+    appended = {"kv_mask_tensor", "inv_scale_softmax", "bias_tensor", "o_scale", "key_mask", "sf_k_tensor", "sf_v_tensor", "rz_arg"}
+    appended |= {"raw_k_tensor", "raw_v_tensor"}
+    assert tail[:2] == ["tma_gate_desc", "thd_origins"] and set(tail[2:]) <= appended, tail
+    assert {"kv_mask_tensor", "inv_scale_softmax", "bias_tensor", "o_scale"} <= set(tail), tail
+    assert all(kparams[n].default is None for n in tail), [n for n in tail if kparams[n].default is not None]
     hparams = list(inspect.signature(mod._host).parameters)
     assert hparams[-10:] == [
         "gate_ptr",
@@ -5204,6 +5211,7 @@ def test_softmax_lever_config_backstops_follow_the_flavor_tables():
         ("sm107 d192xd128", c.make_cfg_d192, {}),
         ("sm107 d256", c.make_cfg_d256, dict(cta_mma=2)),
         ("sm107 d512", c.make_cfg_d512, dict(cta_mma=2)),
+        ("sm107 d64 mxfp8", c.make_cfg_d64_mxfp8, {}),
         ("sm107 d128 mxfp8", c.make_cfg_d128_mxfp8, {}),
         ("sm107 d192xd128 mxfp8", c.make_cfg_d192_mxfp8, {}),
         ("sm107 d256 mxfp8", c.make_cfg_d256_mxfp8, dict(cta_mma=1)),

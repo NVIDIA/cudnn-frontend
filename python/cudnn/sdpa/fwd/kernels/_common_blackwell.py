@@ -880,6 +880,8 @@ def make_split_helpers(CFG, *, bounds_for_tile, dispatch_decode_initial, dispatc
     # The batch-invariant class splits by ABSOLUTE chunk (Cfg.BI_CHUNK_TILES tiles): split j walks tiles
     # [CT*j, CT*j + CT) of the masked range, so a chunk's state never depends on the range the mask left.
     BI_CHUNK_TILES = int(getattr(CFG, "BI_CHUNK_TILES", 0))
+    # A walking split (Cfg.BI_WALK_CHUNKS > 1) gives each CTA that many consecutive absolute chunks.
+    BI_SPAN_TILES = BI_CHUNK_TILES * int(getattr(CFG, "BI_WALK_CHUNKS", 1))
 
     @cute.jit
     def _split_chunk(left, right, split_idx, n_splits=None):
@@ -893,8 +895,8 @@ def make_split_helpers(CFG, *, bounds_for_tile, dispatch_decode_initial, dispatc
         log-sum-exp, so no special case is needed downstream.
         """
         if cutlass.const_expr(BI_CHUNK_TILES > 0):
-            lo = cute.math.max(left, split_idx * cutlass.Int32(BI_CHUNK_TILES))
-            hi = cute.math.min(right, (split_idx + cutlass.Int32(1)) * cutlass.Int32(BI_CHUNK_TILES))
+            lo = cute.math.max(left, split_idx * cutlass.Int32(BI_SPAN_TILES))
+            hi = cute.math.min(right, (split_idx + cutlass.Int32(1)) * cutlass.Int32(BI_SPAN_TILES))
             return lo, cute.math.max(lo, hi)
         n_tiles = right - left
         splits = cutlass.Int32(SPLIT_KV) if cutlass.const_expr(n_splits is None) else n_splits

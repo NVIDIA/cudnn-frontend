@@ -502,6 +502,11 @@ stream completes.
 
 ### Class-API workspace
 
+On each BF16 class API call, supply separate output ranges for `d_tensor` and, when enabled,
+`c_tensor`. Neither output may overlap an input, including the weights referenced by `b_ptrs`.
+Disjoint slices of one allocation are valid. The caller must ensure this separation because
+the workspace check only compares the scratch space with the operands.
+
 The BF16 `execute()` allocates nothing. It carves its scratch from `workspace=`, a keyword-only
 argument after `current_stream`:
 

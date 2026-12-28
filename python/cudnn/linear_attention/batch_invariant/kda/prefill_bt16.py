@@ -5912,7 +5912,8 @@ def compile_kda_engine(
     has_checkpoint_state_indices: bool = False,
 ):
     """Compile (or reload from ``compiled_cache``) one specialization of ``host_engine`` on CUDA ordinal ``device``."""
-    cache_key = template_key(globals(), locals(), "compile_kda_engine")
+    # The ordinal is not part of the kernel (the arch is in the options): another GPU of this part reuses the entry.
+    cache_key = template_key(globals(), {k: v for k, v in locals().items() if k != "device"}, "compile_kda_engine")
     cutlass_state_dtype = {"bf16": cutlass.BFloat16, "f32": cutlass.Float32}[state_dtype]
     gate_scale_log2 = float(gate_lower_bound) * LOG2_E
 

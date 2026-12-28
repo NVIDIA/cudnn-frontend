@@ -199,6 +199,7 @@ DEEPSEEK_V3_GROUPED = SIGMOID_BIAS_RENORM_SCALED.with_groups(8, 4)  # DeepSeek-V
 
 MAX_GROUPS = 16
 
+MAX_E = 1024  # Expert limit of the grouped scheduler's shared memory tables.
 MAX_TOP_K = 16
 
 

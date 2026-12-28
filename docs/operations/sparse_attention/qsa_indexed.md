@@ -15,13 +15,13 @@ requires the CUDA 13 build; Hopper SM90 supports both CUDA 12 and CUDA 13 builds
 ```python
 from cudnn.ops import qsa_indexed_forward, qsa_indexed_backward
 
-out, out_fp32, lse = qsa_indexed_forward(q, k, v, indices, scale=1 / 16)
-dq, dk, dv = qsa_indexed_backward(grad_out, q, k, v, out_fp32, lse, indices, scale=1 / 16)
+out, lse = qsa_indexed_forward(q, k, v, indices, scale=1 / 16)
+dq, dk, dv = qsa_indexed_backward(grad_out, q, k, v, out, lse, indices, scale=1 / 16)
 ```
 
 These explicit calls return `TupleDict` objects in the order shown. They do not
-register an autograd function. Save the original FP32 output and natural-log
-LSE; casting the BF16 or FP16 output back to FP32 is insufficient. Packed documents
+register an autograd function. Pass `out` and `lse` unchanged to backward.
+The row dot product uses the BF16 or FP16 output and accumulates in FP32. Packed documents
 reach the backward through `cu_seqlens` (int32 `[B + 1]` prefix sums) and
 `max_seq_len` with `selection_mode="causal_topk"` (below). Without `cu_seqlens`
 the rows are one sequence, which stays exact for packed documents but serves
@@ -32,7 +32,6 @@ only the first document on the dense prefix path.
 | Q, output, grad_out, dQ | `[T, Hq, 256]` | BF16 or FP16 |
 | K, V, dK, dV | `[Tk, Hkv, 256]` | Same as Q |
 | indices | `[T, W]` | int32 |
-| out_fp32 | `[T, Hq, 256]` | FP32 |
 | lse | `[Hq, T]` | FP32 |
 
 `Hq` / `Hkv` is 24 / 2, 16 / 2, 12 / 1, 8 / 1 or 6 / 1. All tensors are contiguous on one CUDA device. Data tensors
@@ -96,9 +95,9 @@ same public entry point:
 
 ```python
 # cu_seqlens is a CUDA int32 tensor, for example [0, 43691, 87382, 131072].
-out, out_fp32, lse = qsa_indexed_forward(q, k, v, indices)
+out, lse = qsa_indexed_forward(q, k, v, indices)
 dq, dk, dv = qsa_indexed_backward(
-    grad_out, q, k, v, out_fp32, lse, indices,
+    grad_out, q, k, v, out, lse, indices,
     selection_mode="causal_topk", cu_seqlens=cu_seqlens,
     max_seq_len=43691,
 )
@@ -107,7 +106,7 @@ dq, dk, dv = qsa_indexed_backward(
 `selection_mode="general"` remains the default. The `causal_topk` mode declares
 the following stricter input contract; it is never inferred from tensor shapes:
 
-- Q/K/V, grad_out and saved FP32 output are finite. LSE is finite and comes
+- Q/K/V, grad_out and saved output are finite. LSE is finite and comes
   from forward with the same indices and scale.
 - `W=2052` and `scale=1/16`. For query position `p` within its document, select
   exactly `min((p + 1) // 4, 512)` distinct, complete four-token blocks from

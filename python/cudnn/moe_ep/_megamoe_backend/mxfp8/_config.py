@@ -165,6 +165,13 @@ class Mxfp8KernelConfig:
         if self.dgrad_optimization == "ds3_ep4_pattern" and self.input_dedup_mode != "rank":
             raise ValueError("ds3_ep4_pattern requires rank input deduplication")
 
+    def receive_limits(self) -> dict[str, int]:
+        """Use the native physical pool unless MoeEp imposes a stricter route limit."""
+        limits = {"data_token_capacity": self.physical_recv_pool_size}
+        if self.max_recv_size_per_rank < self.world_size * self.max_tokens_per_rank * self.top_k:
+            limits["max_recv_size_per_rank"] = self.max_recv_size_per_rank
+        return limits
+
     @classmethod
     def _for_phase(
         cls,

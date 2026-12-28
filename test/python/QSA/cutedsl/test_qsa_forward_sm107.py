@@ -26,7 +26,7 @@ def native_forward(inputs):
     q, k, v = (inputs[name] for name in ("q", "k", "v"))
     stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
     ids, counts = compact(inputs["sel_blocks"], inputs["lo"], inputs["hi"], inputs["block_first"], inputs["block_last"], 107, stream)
-    outputs = (torch.empty_like(q), torch.empty_like(q, dtype=torch.float32), torch.empty((q.shape[1], q.shape[0]), device=q.device))
+    outputs = (torch.empty_like(q), torch.empty((q.shape[1], q.shape[0]), device=q.device))
     kernel = fprop_n64_sm107.compile_kernel(cutlass.BFloat16 if q.dtype == torch.bfloat16 else cutlass.Float16, q.shape[1], k.shape[1], 107)
     fprop_n64_sm107.launch(
         kernel, q, k, v, *outputs, ids, counts, inputs["lo"], inputs["hi"], inputs["block_first"], inputs["block_last"], inputs["scale"], stream
@@ -41,12 +41,12 @@ def native_forward(inputs):
 def test_native_forward_and_saved_state(rubin, heads, lengths, scale, dtype):
     inputs = make_inputs(lengths, *heads, empty=True, dtype=dtype)
     inputs["scale"] = scale
-    out, saved, lse = native_forward(inputs)
-    for actual, expected in zip((out, saved, lse), reference(inputs)):
+    out, lse = native_forward(inputs)
+    for actual, expected in zip((out, lse), reference(inputs)):
         assert_close(actual, expected)
     grad = inputs["q"].clone()
-    grads = qsa_backward(grad_out=grad, out_fp32=saved, lse=lse, **inputs)
-    for actual, expected in zip(grads, reference(inputs, grad, saved, lse)):
+    grads = qsa_backward(grad_out=grad, out=out, lse=lse, **inputs)
+    for actual, expected in zip(grads, reference(inputs, grad, out, lse)):
         assert_close(actual, expected)
 
 
@@ -57,9 +57,8 @@ def test_native_forward_masks_nonfinite_kv(rubin):
     inputs["k"][3:] = torch.nan
     inputs["v"][3:] = torch.inf
     actual = native_forward(inputs)
-    for got, ref in zip(actual[:2], expected[:2]):
-        assert_close(got[:3], ref[:3])
-    assert_close(actual[2][:, :3], expected[2][:, :3])
+    assert_close(actual[0][:3], expected[0][:3])
+    assert_close(actual[1][:, :3], expected[1][:, :3])
 
 
 @pytest.mark.parametrize("lengths", [(32768,), (16385, 16386)])
@@ -111,13 +110,11 @@ def test_bitmap_long_public_dispatch(rubin, lengths, dtype):
         keys = tokens[valid]
         if keys.numel() == 0:
             assert torch.count_nonzero(outputs["out"][row]) == 0
-            assert torch.count_nonzero(outputs["out_fp32"][row]) == 0
             assert torch.isneginf(outputs["lse"][:, row]).all()
             continue
         scores = (q[row].float() @ k[keys, 0].float().T) / 16
         expected = scores.softmax(-1) @ v[keys, 0].float()
-        assert_close(outputs["out"][row], expected.to(q.dtype))
-        assert_close(outputs["out_fp32"][row], expected)
+        assert_close(outputs["out"][row], expected)
         assert_close(outputs["lse"][:, row], scores.logsumexp(-1))
 
 
@@ -151,7 +148,7 @@ def test_indexed_long_packed_workspace_and_replay(rubin, monkeypatch, dtype):
             keys = keys[keys >= 0].long()
             scores = (q[row].float()[:, None, :] * k[keys, 0].float()[None, :, :]).sum(-1) / 16
             expected = (scores.softmax(-1)[:, :, None] * v[keys, 0].float()[None, :, :]).sum(1)
-            assert_close(outputs["out_fp32"][row], expected)
+            assert_close(outputs["out"][row], expected)
             assert_close(outputs["lse"][:, row], scores.logsumexp(-1))
 
     check()
@@ -177,7 +174,6 @@ def test_indexed_long_packed_workspace_and_replay(rubin, monkeypatch, dtype):
         graph.replay()
         torch.cuda.synchronize()
         assert torch.count_nonzero(outputs["out"]) == 0
-        assert torch.count_nonzero(outputs["out_fp32"]) == 0
         assert torch.isneginf(outputs["lse"]).all()
         indices.copy_(original)
         q.mul_(-1)

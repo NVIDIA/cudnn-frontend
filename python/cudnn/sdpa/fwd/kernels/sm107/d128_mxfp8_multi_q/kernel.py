@@ -57,13 +57,17 @@ from typing import NamedTuple
 # FROST_TEMPLATE_PARAMS before this body runs; the default keeps a plain
 # `import` usable as a standalone driver.
 from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
-from cudnn.sdpa.fwd.config_sm107 import TemplateParams, make_cfg_d128_mxfp8
+from cudnn.sdpa.fwd.config_sm107 import TemplateParams, make_cfg_d64_mxfp8, make_cfg_d128_mxfp8
 from cudnn.sdpa.fwd.kernels.sm107.d128_mxfp8_multi_q import contract as _implementation_contract
 
 TEMPLATE_NAME = _implementation_contract.TEMPLATE_NAME
 
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams())
-CFG, _TMA = make_cfg_d128_mxfp8(PARAMS)
+# One pipeline, two head-dim geometries (TemplateParams.d_flavor), as sm100/d128_mxfp8_multi_q/kernel.py.
+_MAKE_CFG = {64: make_cfg_d64_mxfp8, 128: make_cfg_d128_mxfp8}
+if PARAMS.d_flavor not in _MAKE_CFG:
+    raise ValueError(f"prefill_d128_mxfp8 (sm107): d_flavor must be 64 or 128; got {PARAMS.d_flavor}")
+CFG, _TMA = _MAKE_CFG[PARAMS.d_flavor](PARAMS)
 # Paged KV (CFG.PAGED_KV): K/V and their F8_128x4 scale-factor pools are addressed through the block tables -- the page
 # id is the TMA batch coordinate of the K/V AND SF descriptors and the tile inside the page the SF tile coordinate (the
 # SM100 sibling's specialization, sm100/d128_mxfp8_multi_q/kernel.py); page -1 past a sequence's live pages is TMA-OOB zero

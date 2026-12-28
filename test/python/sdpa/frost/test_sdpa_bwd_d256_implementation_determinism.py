@@ -3,7 +3,7 @@
 
 """Bounded repeatability and batch isolation for the fixed D256 and D192 backward bodies and the D64 / D128 deterministic pair.
 
-Engine 20607 is also covered on head pairs it serves through its 256/256 geometry and with a dense additive bias.
+Engines 20607 and 20638 are also covered on head pairs they serve through the 256/256 geometry and with a dense additive bias.
 Packed THD pairs of that envelope have no case here.
 """
 
@@ -147,6 +147,7 @@ def test_fixed_record_replay_batch_and_golden(dtype_name, hkv, record_id, d, dv)
     [
         pytest.param(96, 96, 2, None, id="d96-envelope-gqa"),
         pytest.param(200, 192, 4, None, id="d200v192-envelope-mha"),
+        pytest.param(64, 128, 4, None, id="d64v128-envelope-mha"),
         pytest.param(256, 256, 2, "cell", id="d256-cell-bias-gqa"),
         pytest.param(160, 160, 4, "key-fp32", id="d160-envelope-key-bias-fp32-mha"),
     ],
@@ -155,3 +156,20 @@ def test_sm100_d256_envelope_and_bias_replay_batch_and_golden(dtype_name, d, dv,
     """Engine 20607 below its native pairs (the 256/256 geometry serves them) and with a dense additive bias."""
     form = "nobias" if bias is None else bias.replace("-", "_")
     _check_fixed_record(dtype_name, hkv, 20607, d, dv, golden=f"sdpa_bwd_fixed_20607_d{d}v{dv}_{dtype_name}_hkv{hkv}_{form}", bias=bias)
+
+
+@requires_rubin
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"], ids=["fp16", "bf16"])
+@pytest.mark.parametrize(
+    "d,dv,hkv,bias",
+    [
+        pytest.param(96, 96, 2, None, id="d96-gqa"),
+        pytest.param(64, 128, 4, None, id="d64v128-mha"),
+        pytest.param(128, 128, 2, "cell", id="d128-cell-bias-gqa"),
+        pytest.param(160, 160, 4, "key-fp32", id="d160-key-bias-fp32-mha"),
+    ],
+)
+def test_sm107_d256_envelope_and_bias_replay_batch_and_golden(dtype_name, d, dv, hkv, bias):
+    """Engine 20638: the cc 10.7 head pairs below 256/256, served on that geometry, with and without a dense additive bias."""
+    form = "nobias" if bias is None else bias.replace("-", "_")
+    _check_fixed_record(dtype_name, hkv, 20638, d, dv, golden=f"sdpa_bwd_fixed_20638_d{d}v{dv}_{dtype_name}_hkv{hkv}_{form}", bias=bias)

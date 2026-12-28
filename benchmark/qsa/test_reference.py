@@ -52,9 +52,11 @@ def test_indexed_reference_packed_tail_padding_and_empty_rows():
     expected_lse = scores.logsumexp(-1)
     probabilities = torch.where(live[None, :, None], scores, 0).softmax(-1).masked_fill(~mask[None], 0)
     expected_out = torch.einsum("hts,shd->thd", probabilities, vf.expand(-1, heads, -1))
-    torch.testing.assert_close(actual_fwd[1], expected_out)
-    torch.testing.assert_close(actual_fwd[2], expected_lse)
-    expected_out.backward(grad.float())
-    actual_bwd = reference.backward_reference(**args, grad_out=grad, out_fp32=actual_fwd[1], lse=actual_fwd[2])
+    torch.testing.assert_close(actual_fwd[0], expected_out.to(q.dtype))
+    torch.testing.assert_close(actual_fwd[1], expected_lse)
+    # The LSE derivative adds P times the delta correction for the rounded saved output.
+    correction = ((expected_out.detach() - actual_fwd[0].float()) * grad.float()).sum(-1).T
+    torch.autograd.backward((expected_out, expected_lse[:, live]), (grad.float(), correction[:, live]))
+    actual_bwd = reference.backward_reference(**args, grad_out=grad, out=actual_fwd[0], lse=actual_fwd[1])
     for actual, expected in zip(actual_bwd, (qf.grad, kf.grad, vf.grad)):
         torch.testing.assert_close(actual, expected.bfloat16(), atol=0.004, rtol=0.01)

@@ -9,8 +9,8 @@ import cudnn
 import pytest
 import torch
 
+from cudnn.conv.frost.epilogue_contract import SUPPORTED_UNARY_EPILOGUES
 from cudnn.conv.frost.fprop_engine import FrostConvFpropEngine
-from cudnn.conv.frost.graph_analyzer import SUPPORTED_UNARY_EPILOGUES
 from epilogue_cases import EPILOGUE_CASES, EpilogueCase
 from utils import make_input, requires_dense_cutedsl, requires_sm100, select_and_build_frost_plan
 
@@ -54,9 +54,9 @@ def _make_operands(input_profile: str) -> tuple[torch.Tensor, torch.Tensor]:
 
 def test_epilogue_cases_match_the_engine_contract() -> None:
     """Adding an engine mode must also add an end-to-end case here."""
-    from cudnn.conv.frost.templates.epilogue import SUPPORTED_EPILOGUES
+    from cudnn.conv.frost.templates.epilogue import SUPPORTED_UNARY_EPILOGUES as TEMPLATE_UNARY_EPILOGUES
 
-    assert {case.mode for case in EPILOGUE_CASES} == set(SUPPORTED_UNARY_EPILOGUES) == set(SUPPORTED_EPILOGUES)
+    assert {case.mode for case in EPILOGUE_CASES} == set(SUPPORTED_UNARY_EPILOGUES) == set(TEMPLATE_UNARY_EPILOGUES)
 
 
 def test_plain_conv_does_not_require_a_float_intermediate() -> None:

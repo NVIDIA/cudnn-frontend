@@ -19,6 +19,8 @@ prompt pass  prompt_pass ``C`` per sequence, a chunk of  ``slots``: the slot of 
                          row of every sequence          one for a whole attention layer; the position moves on by ``C``
 draft pass   draft_pass  the rows a step hands over,    the drafter's own layer, on the drafter's own cache; ``draft`` is the
                          then one per sequence          passes of one step
+draft write  draft_write the rows of a prompt pass but  the calls of a draft pass up to its cache write: the keys and the
+                         the last of every sequence     values of the part's positions; a prompt position has no proposal
 ============ =========== ============================== ===================================================================
 
 Not in this file: geometry, tensor list and load (``model.py``, ``drafter.py``); which kernel serves a block
@@ -150,6 +152,23 @@ def draft_pass(call, d, cache, params, hidden, ids, position, index=0):
     return normed
 
 
+def draft_write(call, d, cache, params, hidden, ids, position):
+    """The drafter's call behind a prompt pass, the calls of a draft pass up to its cache write: ``hidden`` ``[rows, 5120]``
+    bf16 -- the model's final-norm rows at the positions of a part but the last of every sequence -- and ``ids``
+    ``[rows]`` int32, the prompt token that follows each.  Row ``t`` of a sequence stands at ``position + t`` of the
+    drafter's ``cache`` and has its key and its value there behind the last call.  Nothing is handed back: what a pass
+    computes behind the write is its proposal, and a prompt position has none.  The calls are made under pass 0.  The
+    cache is taken as a call takes it that writes through its accessors (``for_write``): at any row count, in either
+    layout."""
+    view = cache.for_write(hidden.shape[0] // cache.sequences)  # how many positions the call inserts is the call's
+    embedded = call("draft.embedding", 0, ids, d.embedding)  # bf16 [rows, 5120]
+    q = call("draft.pre_fc_norm", 0, embedded, hidden, d.pre_fc_norm_embedding, d.pre_fc_norm_hidden, ROW_QUANT)  # 8-bit [rows, 10240]
+    stream = call("draft.projection", 0, q, d.copies["fc"], "fc")  # bf16 [rows, 5120]
+    q, _, _ = call("draft.norm_quantize", 0, stream, None, d.input_norm, ROW_QUANT, "input")  # 8-bit [rows, 5120]; no add
+    row = call("draft.projection", 0, q, d.copies["qkv"], "qkv")  # bf16 [rows, 14336]
+    call("draft.attention.prepare", 0, row, view, position, params)  # writes the cache; the query and the gate rows are let go
+
+
 def draft_head(call, d, normed, index=0):
     """The head of draft pass ``index`` on its final-norm rows, one per sequence -> the proposed token of every sequence
     ``[sequences]`` int32."""
@@ -205,6 +224,8 @@ DRAFT_BODY = (
     ("draft.final_norm", ""),
 )
 DRAFT_HEAD = (("draft.head.quantize", ""), ("draft.head", ""), ("draft.token_choice", ""))
+#: the block calls of ``draft_write``: those of the body from its first to the one that writes the drafter's cache
+DRAFT_WRITE = DRAFT_BODY[: DRAFT_BODY.index(("draft.attention.prepare", "")) + 1]
 
 
 def _calls(kinds, per_kind):

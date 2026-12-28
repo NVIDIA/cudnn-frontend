@@ -11,13 +11,13 @@ from cudnn.sdpa.fwd import engines, heuristics, placement
 from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q import contract as d128
 from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import contract as wide
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
-from frost_test_utils import _SM, requires_dsl
+from frost_test_utils import _SM, SM80_BODY_TRAIL_ROWS, requires_dsl
 from determinism_utils import assert_bitwise, snapshot
 
 pytestmark = [pytest.mark.L0, requires_dsl]
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 FAMILY = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd")
-OFFERED = FAMILY.offered_ids()
+OFFERED = {name: engine_id for name, engine_id in FAMILY.offered_ids().items() if name not in SM80_BODY_TRAIL_ROWS}
 
 
 def _facts(**over):
@@ -58,6 +58,7 @@ def test_full_ownership_preserves_policy_candidates_and_placement(dims, features
 @pytest.mark.parametrize(
     "over",
     [
+        dict(thd=True, d_qk=192, d_v=192),
         dict(has_sink=True),
         dict(window_left=16),
         dict(has_paged_kv=True, padded=True, page_size=16),
@@ -70,8 +71,11 @@ def test_d128_declaration_declines_before_lowering(over):
 
 
 @pytest.mark.cpu_only_test
-def test_d128_declaration_admits_nonpaged_thd():
-    assert engines.mismatch(SPECS[d128.NAME].capabilities, _facts(thd=True)) is None
+@pytest.mark.parametrize("d,dv", [(64, 64), (128, 128), (192, 128), (256, 256)])
+def test_d128_declaration_admits_nonpaged_thd(d, dv):
+    caps = SPECS[d128.NAME].capabilities
+    facts = _facts(thd=True, d_qk=d, d_v=dv, shape_overrides=True)
+    assert engines.mismatch(caps, facts) is None
 
 
 @pytest.mark.cpu_only_test
@@ -212,8 +216,9 @@ def test_d128_compiled_identity_rejects_shared_and_sibling_records():
         ("f16_three_wg", False, 512),
         ("f16_three_wg", True, 512),
         ("d128_f16_multi_q", False, 128),
+        ("d128_f16_multi_q", True, 128),
     ],
-    ids=["native-d64", "three-wg-dense", "three-wg-thd", "dedicated-d128"],
+    ids=["native-d64", "three-wg-dense", "three-wg-thd", "dedicated-d128", "dedicated-d128-thd"],
 )
 def test_owned_artifact_reloads_without_jit_in_fresh_process(tmp_path, owner, thd, d):
     from test_sdpa_prepared_sm90 import test_prepared_artifact_reloads_in_fresh_process

@@ -1121,13 +1121,13 @@ def test_paged_graph_mtp_bottom_right_cga1(s_q, window_left, pack_gqa):
 
 
 @pytest.mark.L0
-def test_paged_graph_group_not_dividing_tile_runs_unpacked_cga1():
-    """H/H_kv = 3 shares no factor with the 128-row tile, so nothing packs (a
-    group with a common factor packs its largest divisor -- partial PackGQA,
-    test_paged_graph_partial_pack_gqa): each head is its own one-live-row
-    unit -- one decode tile's worth, so cga1 leads unpacked."""
+def test_paged_graph_group_not_dividing_tile_packs_whole_cga1():
+    """H/H_kv = 3 shares no factor with the 128-row tile. Its three rows fit the
+    paged D128 swap-AB tile's live columns, so the whole group packs into one
+    cga1 unit there (a group with a common factor packs its largest divisor on
+    the 128-row tile -- partial PackGQA, test_paged_graph_partial_pack_gqa)."""
     plan = _run_graph(4, 24, 8, D, 16, 64, [1000, 1, 0, 1024], hnd=True, dtype=torch.bfloat16, stats=True, want_cga=1)
-    assert plan.knobs.pack_gqa is False, plan.knobs
+    assert plan.knobs.pack_gqa is True, plan.knobs
 
 
 @pytest.mark.L0
@@ -2050,7 +2050,8 @@ def _run_graph_fp8(
         selected = g.plans[g._plan_index]
         knobs = replace(selected.knobs, sched_policy=0)
         if explicit_split is not None:
-            knobs = replace(knobs, split_kv=explicit_split)
+            fused = knobs.cluster_reduce if explicit_split == (knobs.split_kv or 1) else None
+            knobs = replace(knobs, split_kv=explicit_split, cluster_reduce=fused)
         if explicit_pack is not None:
             knobs = replace(knobs, pack_gqa=explicit_pack)
         if explicit_cga is not None:
@@ -2065,12 +2066,21 @@ def _run_graph_fp8(
             from cudnn.sdpa.fwd.kernels.sm100.small_fp8_contract import in_domain
             from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.contract import Geometry as SwapAB
 
+            from cudnn.sdpa.fwd.heuristics import select_sm107_small_fp8_geometry
+            from cudnn.sdpa.fwd.kernels.sm107.small_fp8_contract import in_domain as in_rubin_domain
+
             facts = graph_analyzer.analyze(g)
-            if in_domain(facts):
+            if in_domain(facts) or in_rubin_domain(facts):
                 # Fixture arguments describe a legacy body choice. Resolve them once,
                 # then create/replay the canonical fixed implementation record.
                 knobs = replace(knobs, tile_m=128)
-                geometry = SwapAB(d_flavor=d) if explicit_swap_ab == 1 else select_sm100_small_fp8_geometry(facts, knobs)
+                if in_rubin_domain(facts):
+                    if explicit_cga is None and "swap_ab" in g.get_plan_name_at_index(g._plan_index):
+                        # swap-AB's one-CTA knob is not a CGA request for the body the overrides may resolve to.
+                        knobs = replace(knobs, cga=None)
+                    geometry = select_sm107_small_fp8_geometry(facts, knobs)
+                else:
+                    geometry = SwapAB(d_flavor=d) if explicit_swap_ab == 1 else select_sm100_small_fp8_geometry(facts, knobs)
                 knobs = geometry.canonical_knobs(knobs)
                 engine_id = family_for(g).offered_ids()[geometry.implementation]
         g.create_execution_plan(engine_id, knobs.to_public())

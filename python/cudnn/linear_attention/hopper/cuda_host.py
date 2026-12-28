@@ -136,7 +136,7 @@ def launch(
     q_scale: float = DEFAULT_Q_SCALE,
     n_qk_heads: int = 0,
     scalar_gate: bool = False,
-    pieces: int = 0,
+    pieces: int = 1,
 ) -> None:
     """One ``kda_fused`` launch. All tensor arguments are device addresses.
 
@@ -146,8 +146,7 @@ def launch(
     (Gated DeltaNet) in place of the per-channel ``[T, H, 128]`` one.
     ``pieces`` fixes how many pieces each sequence is cut into; 0 picks
     ``pieces_per_sequence``. A piece after the first warms up from a history
-    truncated by a gate-only bound, so only ``pieces=1`` computes the full
-    recurrence for every input.
+    truncated by a gate bound. The default, one piece, retains all history.
     """
     smem = SMEM_BYTES
     func = _library(device, flags, (n_qk_heads or n_heads) != n_heads, scalar_gate).function(KERNEL_NAME, dynamic_smem=smem)

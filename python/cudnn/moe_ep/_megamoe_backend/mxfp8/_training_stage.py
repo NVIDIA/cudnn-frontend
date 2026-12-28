@@ -96,6 +96,8 @@ class Mxfp8TrainingStager:
         output_sf: torch.Tensor,
         output_topk_idx: torch.Tensor,
         output_topk_weights: torch.Tensor,
+        *,
+        batch_invariant: bool = False,
     ) -> None:
         """Enqueue the routing sentinel and fused quant-and-routing launch."""
 
@@ -138,6 +140,7 @@ class Mxfp8TrainingStager:
             self.hidden,
             self.top_k,
             output_sf.shape[1],
+            batch_invariant,
         )
         with self._lock:
             compiled = self._compiled.get(key)
@@ -148,7 +151,7 @@ class Mxfp8TrainingStager:
 
                 from ._training_stage_kernel import Mxfp8TrainingStageKernel
 
-                kernel = Mxfp8TrainingStageKernel(self.hidden, self.top_k)
+                kernel = Mxfp8TrainingStageKernel(self.hidden, self.top_k, batch_invariant=batch_invariant)
                 compiled = cute.compile(kernel, *args)
                 self._compiled[key] = compiled
         compiled(*args)

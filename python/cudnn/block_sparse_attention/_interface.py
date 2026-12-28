@@ -530,11 +530,12 @@ def _sm100_blk64_auto_fp8_kv_splits(
     topk_num: int,
     heads: int = 4,
     seqlen_q: int = 64,
+    batch_size: int = 1,
 ) -> int:
     """Choose Sage FP8 splits for short-Q launch parallelism."""
     topk_num = int(topk_num)
     heads = int(heads)
-    q_tiles = heads * _ceil_div_int(seqlen_q, 64)
+    q_tiles = batch_size * heads * _ceil_div_int(seqlen_q, 64)
     if q_tiles >= 512:
         return 4 if topk_num >= 900 else 1
     if topk_num < 128:
@@ -2052,6 +2053,7 @@ def bsa_attn_fwd_blk64_cutedsl(
                 uniform_block_sparse_num,
                 num_head,
                 seqlen_q,
+                batch_size=batch_size,
             )
         else:
             kv_splits_i = _sm100_blk64_auto_kv_splits(

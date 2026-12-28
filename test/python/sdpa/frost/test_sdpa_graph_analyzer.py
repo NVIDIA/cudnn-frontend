@@ -17,6 +17,9 @@ from cudnn.sdpa.bwd import engines as bwd_engines
 from cudnn.sdpa.fwd import engines
 
 
+from frost_test_utils import SM80_BODY_TRAIL_ROWS  # noqa: E402
+
+
 def _eligible(graph, knobs=None):
     """Names of the FROST SDPA engines whose caps match this graph.
 
@@ -24,7 +27,7 @@ def _eligible(graph, knobs=None):
     removed with the monkey-patch dispatch layer, and a knob request is a
     property of a PLAN (engines.base.PlanConfig.knobs), not of the graph.
     """
-    return {s.name for s in engines.ENGINE_SPECS if engines.analyze_for(s, graph, knobs)[1] is None}
+    return {s.name for s in engines.ENGINE_SPECS if engines.analyze_for(s, graph, knobs)[1] is None} - SM80_BODY_TRAIL_ROWS
 
 
 def _sm100_half_owner(graph):
@@ -230,7 +233,7 @@ def test_zero_attn_scale_declined_where_the_kernel_cannot_run_it(attn_scale):
 @pytest.mark.cpu_only_test
 def test_zero_attn_scale_claims():
     """The rows claiming zero_scale are those qualified at zero scale on GPU, masked and unmasked: SM80 / SM90 forward
-    (score_sign / SCALE_ZERO) and the SM80 / SM89 / SM90 / SM100 / SM107 backward families. A new row claims it only with that qualification."""
+    (score_sign / SCALE_ZERO) and the SM80 / SM89 / SM90 / SM100 / SM107 / SM120 backward families. A new row claims it only with that qualification."""
     fwd = {s.name for s in engines.ENGINE_SPECS if s.capabilities.zero_scale}
     bwd = {s.name for s in bwd_engines.ENGINE_SPECS if s.capabilities.zero_scale}
     assert fwd == {
@@ -242,6 +245,7 @@ def test_zero_attn_scale_claims():
         "sdpa_fwd_sm90_f16_three_wg",
         "sdpa_fwd_sm90_d128_multi_q",
         "sdpa_fwd_sm90_d192x128_multi_q",
+        "sdpa_fwd_prefill_sm80_later_parts",
     }
     assert bwd == {
         "sdpa_bwd_sm80",
@@ -261,6 +265,12 @@ def test_zero_attn_scale_claims():
         "sdpa_bwd_sm100_d256",
         "sdpa_bwd_sm107_d512",
         "sdpa_bwd_sm107_d192",
+        "sdpa_bwd_sm107_d256_envelope",
+        "sdpa_bwd_sm90_f16_two_subgroup",
+        "sdpa_bwd_sm100_f16_two_subgroup",
+        "sdpa_bwd_sm120",
+        "sdpa_bwd_sm120_f16_fused",
+        "sdpa_bwd_sm120_f16_two_subgroup",
     }
 
 
@@ -356,8 +366,7 @@ def test_sm120_override_admits_prepared_and_declines_legacy_routes(monkeypatch, 
     if d <= 128:
         # Tile-only knobs keep the default unsplit value (None) legal.
         assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64)) is None
-        reason = engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, split_kv=2))
-        assert reason is not None and "decode tile" in reason
+        assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, split_kv=2)) is None
     if d <= 256:
         assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=16, split_kv=2)) is None
     if d == 256:
@@ -1162,7 +1171,7 @@ def test_attn_scale_prefolded_is_an_op_attribute_not_a_knob(monkeypatch):
     # kernel folds descale_q * descale_k into the softmax scale, so the fold is a contract fork there).
     every = frozenset({(128, 128), (192, 128), (256, 256), (512, 512)})
     assert specs["sdpa_fwd_prefill_sm107"].capabilities.attn_scale_prefolded_d_shapes == every | {(576, 512)}
-    assert specs["sdpa_fwd_prefill_sm107_mxfp8"].capabilities.attn_scale_prefolded_d_shapes == every
+    assert specs["sdpa_fwd_prefill_sm107_mxfp8"].capabilities.attn_scale_prefolded_d_shapes == every | {(64, 64)}
     fp8 = specs["sdpa_fwd_sm107_d512_fp8_role_split"].capabilities
     assert fp8.attn_scale_prefolded_d_shapes is None
     fp8_facts = ga.SdpaGraphFacts(
@@ -1584,6 +1593,10 @@ _BIAS_ACCEPT = {
     "per_batch_head [B, H, S, S]": ((B, H, S, S), _compact((B, H, S, S))),
     "head_broadcast [1, 1, S, S]": ((1, 1, S, S), _compact((1, 1, S, S))),
     "batch_head_broadcast [B, 1, S, S]": ((B, 1, S, S), _compact((B, 1, S, S))),
+    # one row shared by every query: TransformerEngine's 111s post-scale bias and a per-batch key padding bias
+    "key_row [1, 1, 1, S]": ((1, 1, 1, S), _compact((1, 1, 1, S))),
+    "per_batch_key_row [B, 1, 1, S]": ((B, 1, 1, S), _compact((B, 1, 1, S))),
+    "per_batch_head_key_row [B, H, 1, S]": ((B, H, 1, S), _compact((B, H, 1, S))),
     # the strided OUTER axes: a [B, S_q, H, S_kv]-physical bias (the head stride below the row stride) and a padded row stride
     "outer_permuted [B, S_q, H, S_kv]-physical": ((B, H, S, S), (S * H * S, S, H * S, 1)),
     "padded_row_stride": ((1, H, S, S), (H * S * (S + 64), S * (S + 64), S + 64, 1)),
@@ -1593,7 +1606,7 @@ _BIAS_ACCEPT = {
 @pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", list(_BIAS_ACCEPT))
 def test_fwd_bias_is_described_as_facts_in_every_broadcast_form_and_outer_layout(name):
-    """The analyzer DESCRIBES a well-formed forward bias (the four broadcast forms, any outer stride order, a padded row
+    """The analyzer DESCRIBES a well-formed forward bias (every broadcast form, any outer stride order, a padded row
     stride) -- dims, strides and dtype as facts, never a judgment; a permuted outer layout is a fact the rows judge, not a
     reshape the analyzer performs."""
     dims, strides = _BIAS_ACCEPT[name]
@@ -1615,7 +1628,7 @@ _BIAS_REJECT = {
 @pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", list(_BIAS_REJECT))
 def test_fwd_bias_of_another_rank_or_score_extent_is_invalid_for_every_engine(name):
-    """A forward bias that is not ``[1|B, 1|H_q, S_q, S_kv]`` is malformed for EVERY engine (plan risk 9: the validation the graph
+    """A forward bias that is not ``[1|B, 1|H_q, 1|S_q, S_kv]`` is malformed for EVERY engine (plan risk 9: the validation the graph
     layer lacked): ``invalid`` names the bias, and no FROST row is eligible."""
     dims, strides = _BIAS_REJECT[name]
     g = _mk_small_d_graph(bias=(dims, strides, cudnn.data_type.BFLOAT16))
@@ -2674,7 +2687,7 @@ _BWD_D = 64
 
 def _bwd_eligible(graph, knobs=None):
     """Names of the FROST SDPA-backward engines whose caps match this graph."""
-    return {s.name for s in bwd_engines.ENGINE_SPECS if bwd_engines.analyze_for(s, graph, knobs)[1] is None}
+    return {s.name for s in bwd_engines.ENGINE_SPECS if bwd_engines.analyze_for(s, graph, knobs)[1] is None} - SM80_BODY_TRAIL_ROWS
 
 
 def _bshd_strides(h: int, s: int, d: int) -> tuple[int, int, int, int]:
@@ -2963,7 +2976,7 @@ def test_bwd_sm80_probe_accepts_the_sm120_rejections(monkeypatch):
 @pytest.mark.cpu_only_test
 def test_bwd_sm80_probe_rejections(monkeypatch):
     monkeypatch.setattr(ga, "_device_cc", lambda: (8, 0))
-    assert not _bwd_eligible(_mk_bwd_graph(s_q=1))  # decode-shaped: prefill kernels only
+    assert _bwd_eligible(_mk_bwd_graph(s_q=1))  # a single-query graph runs the two-subgroup body
     assert not _bwd_eligible(_mk_bwd_graph(d=257))  # beyond the qwen (256, 256) envelope
 
 
@@ -4018,7 +4031,12 @@ def test_fp8_bwd_every_other_row_declines_by_message(monkeypatch, cc):
     monkeypatch.setattr(ga, "_device_cc", lambda: cc)
     g, _ = _mk_fp8_bwd_graph(use_causal_mask=True)
     facts = _facts(g)
-    served = {(10, 0): {"sdpa_bwd_d512_fp8"}, (10, 3): {"sdpa_bwd_d512_fp8"}, (10, 7): {"sdpa_bwd_sm107_fp8"}, (12, 0): {"sdpa_bwd_sm120_fp8"}}.get(cc, set())
+    served = {
+        (10, 0): {"sdpa_bwd_d512_fp8", "sdpa_bwd_sm100_d256_fp8"},
+        (10, 3): {"sdpa_bwd_d512_fp8", "sdpa_bwd_sm100_d256_fp8"},
+        (10, 7): {"sdpa_bwd_sm107_fp8"},
+        (12, 0): {"sdpa_bwd_sm120_fp8"},
+    }.get(cc, set())
     assert _bwd_eligible(g) == served and not _eligible(g)
     sm = cc[0] * 10 + cc[1]
     for spec in bwd_engines.ENGINE_SPECS:

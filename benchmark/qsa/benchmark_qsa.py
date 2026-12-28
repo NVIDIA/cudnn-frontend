@@ -80,11 +80,11 @@ def load_implementation(args):
     def forward(q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size=4):
         ctx = Context()
         out = module._QSABlockSparseAttn.forward(ctx, q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size)
-        return out, ctx.saved_tensors[-2], ctx.saved_tensors[-1]
+        return out, ctx.saved_tensors[-1]
 
-    def backward(grad_out, q, k, v, out_fp32, lse, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size=4):
+    def backward(grad_out, q, k, v, out, lse, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size=4):
         ctx = SimpleNamespace(
-            saved_tensors=(q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, out_fp32, lse),
+            saved_tensors=(q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, out, lse),
             scale=scale,
             group=q.shape[1] // k.shape[1],
             block_size=block_size,
@@ -144,7 +144,7 @@ def native_components(inputs, backward_inputs, args):
     ids, counts = _metadata.compact(*compact_args, arch, stream)
     compact = _metadata.compile_kernel(arch)
     compiled_fwd = fprop.compile_kernel(cutlass.BFloat16, q.shape[1], k.shape[1], arch)
-    out, fp32 = torch.empty_like(q), torch.empty_like(q, dtype=torch.float32)
+    out = torch.empty_like(q)
     lse = torch.empty((q.shape[1], q.shape[0]), device=q.device, dtype=torch.float32)
 
     def timed(fn, before_each=None):
@@ -162,9 +162,7 @@ def native_components(inputs, backward_inputs, args):
         "boundary": "Diagnostic gather-only launches with warm caches and prebuilt IDs. Public forward may use dense tiles; these components do not describe that route.",
         "compact_with_allocation": timed(lambda: _metadata.compact(*compact_args, arch, stream)),
         "compact_preallocated": timed(lambda: compact(*compact_args, ids, counts, stream)),
-        "gather_fprop_preallocated": timed(
-            lambda: fprop.launch(compiled_fwd, q, k, v, out, fp32, lse, ids, counts, lo, hi, first, last, inputs["scale"], stream)
-        ),
+        "gather_fprop_preallocated": timed(lambda: fprop.launch(compiled_fwd, q, k, v, out, lse, ids, counts, lo, hi, first, last, inputs["scale"], stream)),
         "warm_fprop_compile_lookup": host_timed(lambda: fprop.compile_kernel(cutlass.BFloat16, q.shape[1], k.shape[1], arch)),
         "warm_compact_compile_lookup": host_timed(lambda: _metadata.compile_kernel(arch)),
     }
@@ -182,7 +180,7 @@ def native_components(inputs, backward_inputs, args):
     workspace = torch.empty(plan.workspace_bytes(), dtype=torch.uint8, device=q.device)
     scratch = plan.carve(WorkspaceCarver(workspace, plan.workspace_bytes(), "benchmark"))
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-    grad, saved_out, saved_lse = (backward_inputs[name] for name in ("grad_out", "out_fp32", "lse"))
+    grad, saved_out, saved_lse = (backward_inputs[name] for name in ("grad_out", "out", "lse"))
     result["bprop_preallocated_all_kernels"] = timed(
         lambda: engine.launch(
             plan,
@@ -292,10 +290,10 @@ def worker(args):
         actual = forward(**inputs)
         torch.cuda.synchronize()
         report["first_forward_with_compile_ms"] = (time.perf_counter() - before) * 1000
-        checks = reference.compare(dict(zip(("out", "out_fp32", "lse"), expected)), dict(zip(("out", "out_fp32", "lse"), actual)))
+        checks = reference.compare(dict(zip(("out", "lse"), expected)), dict(zip(("out", "lse"), actual)))
         del actual
-        backward_inputs = dict(grad_out=inputs["q"] * 0.125, out_fp32=expected[1], lse=expected[2], **inputs)
-        report["saved_state_sha256"] = {name: tensor_hash(backward_inputs[name]) for name in ("grad_out", "out_fp32", "lse")}
+        backward_inputs = dict(grad_out=inputs["q"] * 0.125, out=expected[0], lse=expected[1], **inputs)
+        report["saved_state_sha256"] = {name: tensor_hash(backward_inputs[name]) for name in ("grad_out", "out", "lse")}
         if args.directions == "both":
             report["phase"] = "reference_backward"
             save(args.output, report)
@@ -358,7 +356,7 @@ def main():
         "directions": args.directions,
         "seed": args.seed,
         "cases": [],
-        "correctness_contract": "All requested outputs checked before timing; both backward implementations use the same reference FP32 output and natural-log LSE.",
+        "correctness_contract": "All requested outputs checked before timing; both backward implementations use the same rounded reference output and natural-log LSE.",
         "selector": "Synthetic uniform-score top512 complete blocks plus partial causal tail; balanced packed lengths; block_size4; BF16 D256.",
     }
     for case in CASES:

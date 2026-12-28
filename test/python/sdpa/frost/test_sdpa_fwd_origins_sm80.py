@@ -8,8 +8,8 @@ import pytest
 import torch
 import cutlass.cute as cute
 import cudnn
-from frost_test_utils import requires_dsl
-from test_sdpa_fwd_thd_sm80 import _make_graph, _plan
+from frost_test_utils import requires_dsl, select_engine
+from test_sdpa_fwd_thd_sm80 import _engines, _make_graph, _plan
 
 pytestmark = [
     pytest.mark.L0,
@@ -21,7 +21,7 @@ pytestmark = [
 @pytest.mark.parametrize("d,dv", [(48, 32), (96, 80), (192, 128), (256, 256)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("token_major", [False, True])
-def test_independent_origins_rebind_replay(d, dv, dtype, token_major, cudnn_handle, monkeypatch, dense_o=False, single_q=False):
+def test_independent_origins_rebind_replay(d, dv, dtype, token_major, cudnn_handle, monkeypatch, dense_o=False, single_q=False, split_kv=None):
     torch.manual_seed(812 + d)
     h, hk, capacity = 4, 2, 160
     graph, vp, nodes, _ = _make_graph(
@@ -61,7 +61,17 @@ def test_independent_origins_rebind_replay(d, dv, dtype, token_major, cudnn_hand
             offset = None
         geometries.append((shape, strides, offset))
     graph_lifetimes = []
-    workspace = _plan(graph)
+    if split_kv is None:
+        workspace = _plan(graph)
+    else:
+        graph.validate()
+        graph.build_operation_graph()
+        graph.create_execution_plans([cudnn.heur_mode.A])
+        graph.create_execution_plan(select_engine(graph, _engines()).engine_id, {cudnn.knob_type.SPLIT_KV: split_kv})
+        graph.select_plan(len(graph.plans) - 1)
+        graph.check_support()
+        graph.build_plans()
+        workspace = torch.empty(max(graph.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
 
     def allocate():
         storage, views = [], []
@@ -173,3 +183,10 @@ def test_independent_origins_rebind_replay(d, dv, dtype, token_major, cudnn_hand
 @pytest.mark.parametrize("token_major", [False, True])
 def test_dense_o_keeps_batch_pitch_with_ragged_inputs(token_major, cudnn_handle, monkeypatch):
     test_independent_origins_rebind_replay(96, 80, torch.bfloat16, token_major, cudnn_handle, monkeypatch, dense_o=True)
+
+
+@pytest.mark.parametrize("d,dv", [(96, 80), (256, 256)])
+@pytest.mark.parametrize("token_major", [False, True])
+def test_independent_origins_split(d, dv, token_major, cudnn_handle, monkeypatch):
+    # The last sequence's O and Stats rows sit past the logical Q extent, and both offset vectors are strided.
+    test_independent_origins_rebind_replay(d, dv, torch.bfloat16, token_major, cudnn_handle, monkeypatch, split_kv=3)

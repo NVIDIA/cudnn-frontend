@@ -142,8 +142,9 @@ def _plan_index(g, name=None):
     return None
 
 
-def _run(b=2, hq=2, hkv=None, sq=512, skv=512, d=_D, keep=None, dt=torch.bfloat16, omit_scale=False, **sdpa_kwargs):
-    """Build, pin the engine, execute, and compare against fp32 torch."""
+def _run(b=2, hq=2, hkv=None, sq=512, skv=512, d=_D, keep=None, dt=torch.bfloat16, omit_scale=False, ws_fill=None, **sdpa_kwargs):
+    """Build, pin the engine, execute, and compare against fp32 torch.  ``ws_fill`` pre-fills the workspace with that
+    byte, as a reused buffer would hold stale data."""
     hkv = hq if hkv is None else hkv
     group = hq // hkv
     # None => omit attn_scale on the graph, which means no scaling (1.0), as on the backend.
@@ -161,6 +162,8 @@ def _run(b=2, hq=2, hkv=None, sq=512, skv=512, d=_D, keep=None, dt=torch.bfloat1
     g.check_support()
     g.build_plans()
     ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
+    if ws_fill is not None:
+        ws.fill_(ws_fill)
     dq, dk, dv = _bshd(b, sq, hq, d, dt=dt, fill=False), _bshd(b, skv, hkv, d, dt=dt, fill=False), _bshd(b, skv, hkv, d, dt=dt, fill=False)
     stats = (lse if all_masked is None else lse.masked_fill(all_masked, 0.0)).unsqueeze(-1).contiguous()
     g.execute(
@@ -323,6 +326,14 @@ def test_causal_bottom_right_rectangular(stage2_datapath):
 
 def test_sliding_window(stage2_datapath):
     _run(keep=_causal_keep(512, 512, left=256), use_causal_mask=True, diagonal_band_left_bound=256)
+
+
+@pytest.mark.parametrize("window", [1, 64])
+def test_sliding_window_without_causal_over_dirty_workspace(window, stage2_datapath):
+    """A left window with no causal mask, over a workspace filled with 0xFF (a reused buffer).  Stage 2 skips the k
+    tiles left of the window, but stage 3 is untrimmed and reads every k tile, so the adapter must zero-fill the S/dS
+    workspace here as it does for the causal family; without the fill those tiles read as NaN."""
+    _run(keep=_causal_keep(512, 512, left=window, right=512), sliding_window_length=window, ws_fill=0xFF)
 
 
 def test_right_band_widening(stage2_datapath):
@@ -517,13 +528,14 @@ def test_reject_head_dim_at_or_below_256(d):
 
 
 def test_d256_half_graph_is_offered_by_exactly_the_2x2_row():
-    """On the SM100 line the bf16 d256 backward is served by ``sdpa_bwd_sm100_d256`` (the 2x2-datapath body) and by NO other
-    python row -- this d512 row keeps declining it (the envelope floor is exclusive at 256)."""
+    """On the SM100 line the bf16 d256 backward is served by ``sdpa_bwd_sm100_d256`` (the 2x2-datapath body) and by no other
+    row written for the part -- this d512 row keeps declining it (the envelope floor is exclusive at 256)."""
     from cudnn.sdpa.bwd import engines as bwd_engines
+    from frost_test_utils import SM80_BODY_TRAIL_ROWS
 
     g = _build_graph_only(2, 2, 2, 256, 256, 256, 1.0 / math.sqrt(256))
     served = {s.name for s in bwd_engines.ENGINE_SPECS if bwd_engines.analyze_for(s, g, None)[1] is None}
-    assert served == {"sdpa_bwd_sm100_d256"}, served
+    assert served - SM80_BODY_TRAIL_ROWS == {"sdpa_bwd_sm100_d256"}, served
 
 
 def test_reject_head_dim_not_multiple_of_8():

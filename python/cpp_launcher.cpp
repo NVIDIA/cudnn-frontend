@@ -89,8 +89,9 @@ struct ErrorCell {  // the fields after the Object header
     ByteArray message;
 };
 
+constexpr int32_t kDLCUDA = 2;
 struct DLDevice {
-    int32_t device_type;  // kDLCUDA = 2
+    int32_t device_type;
     int32_t device_id;
 };
 struct DLDataType {
@@ -117,6 +118,7 @@ static_assert(sizeof(DLTensor) == 48, "DLPack DLTensor layout");
 // The tvm-ffi and CUDA driver entry points a recording calls, resolved once.
 struct Runtime {
     int (*call)(void *func, ffi::Any const *args, int32_t num_args, ffi::Any *result) = nullptr;
+    int (*set_stream)(int32_t, int32_t, void *, void **)                              = nullptr;
     int (*inc_ref)(void *obj)                                                         = nullptr;
     int (*dec_ref)(void *obj)                                                         = nullptr;
     void (*move_from_raised)(void **result)                                           = nullptr;
@@ -206,6 +208,7 @@ runtime() {
                                      "." + std::to_string(version.patch_number));
         }
         r.call             = reinterpret_cast<decltype(r.call)>(symbol("TVMFFIFunctionCall"));
+        r.set_stream       = reinterpret_cast<decltype(r.set_stream)>(symbol("TVMFFIEnvSetStream"));
         r.inc_ref          = reinterpret_cast<decltype(r.inc_ref)>(symbol("TVMFFIObjectIncRef"));
         r.dec_ref          = reinterpret_cast<decltype(r.dec_ref)>(symbol("TVMFFIObjectDecRef"));
         r.move_from_raised = reinterpret_cast<decltype(r.move_from_raised)>(symbol("TVMFFIErrorMoveFromRaised"));
@@ -276,7 +279,7 @@ class Launcher {
     //     {"stream": true}                                             the stream
     //     {"slot": s, "offset": o, "as": "tensor" | "int" | "pointer",
     //      "dim": [...], "stride": [...], "dtype": [code, bits, lanes]} an address in a slot; slot -1 is the null
-    //      address
+    //      address. A tensor with "env_stream": true supplies the stream through TVM-FFI.
     // ``i`` indexes the functions "cudnn.cpp_launcher.hold" took for ``token``.
     Launcher(std::string const &text, int64_t token) {
         runtime();
@@ -322,6 +325,7 @@ class Launcher {
             step.function       = functions_.handles.at(s.at("function").get<size_t>());
             auto const &records = s.at("args");
             step.proto.assign(records.size(), ffi::Any{});
+            bool explicit_stream = false;
             for (size_t i = 0; i < records.size(); i++) {
                 auto const &a = records[i];
                 if (a.is_null()) continue;
@@ -332,6 +336,7 @@ class Launcher {
                 } else if (a.contains("float_bits")) {
                     step.proto[i] = any(ffi::kFloat, a.at("float_bits").get<int64_t>());
                 } else if (a.contains("stream")) {
+                    explicit_stream = true;
                     step.binds.push_back(Bind{As::STREAM, static_cast<int>(i)});
                 } else {
                     Bind b          = place(a);
@@ -339,6 +344,7 @@ class Launcher {
                     auto const kind = a.at("as").get<std::string>();
                     b.as            = kind == "int" ? As::INT : kind == "pointer" ? As::POINTER : As::TENSOR;
                     if (b.as == As::TENSOR) {
+                        step.env_stream = step.env_stream || a.value("env_stream", false);
                         auto const &dim = a.at("dim"), &stride = a.at("stride"), &dtype = a.at("dtype");
                         if (dim.size() > 8 || stride.size() != dim.size()) {
                             throw std::invalid_argument("cudnn C++ launcher: malformed tensor argument " + a.dump());
@@ -353,7 +359,8 @@ class Launcher {
                     step.binds.push_back(b);
                 }
             }
-            max_args_ = std::max(max_args_, records.size());
+            step.env_stream = step.env_stream && !explicit_stream;
+            max_args_       = std::max(max_args_, records.size());
             steps_.push_back(std::move(step));
         }
     }
@@ -413,7 +420,7 @@ class Launcher {
                     auto &d           = tensors[t++];
                     d                 = {};
                     d.data            = reinterpret_cast<void *>(p);
-                    d.device          = {2, device_};
+                    d.device          = {ffi::kDLCUDA, device_};
                     d.ndim            = b.rank;
                     d.dtype           = b.dtype;
                     d.shape           = const_cast<int64_t *>(b.dim);
@@ -424,12 +431,22 @@ class Launcher {
                     args[b.arg] = any(b.as == As::INT ? ffi::kInt : ffi::kOpaquePtr, static_cast<int64_t>(p));
                 }
             }
-            ffi::Any result{};
-            if (rt.call(step.function, args.get(), static_cast<int32_t>(step.proto.size()), &result) != 0) {
-                throw std::runtime_error("cudnn C++ launcher: a kernel failed: " + take_error());
+            // The Python DLPack exchange supplies the torch stream to kernels
+            // without a stream parameter. Restore the caller's stream even on failure.
+            void *previous = nullptr;
+            if (step.env_stream && rt.set_stream(ffi::kDLCUDA, device_, stream, &previous) != 0) {
+                throw std::runtime_error("cudnn C++ launcher: cannot set the tvm-ffi stream: " + take_error());
             }
-            if (result.type_index >= ffi::kObject && result.v_obj != nullptr) {
+            ffi::Any result{};
+            int const status = rt.call(step.function, args.get(), static_cast<int32_t>(step.proto.size()), &result);
+            if (status == 0 && result.type_index >= ffi::kObject && result.v_obj != nullptr) {
                 rt.dec_ref(result.v_obj);
+            }
+            if (step.env_stream && previous != stream && rt.set_stream(ffi::kDLCUDA, device_, previous, nullptr) != 0) {
+                throw std::runtime_error("cudnn C++ launcher: cannot restore the tvm-ffi stream: " + take_error());
+            }
+            if (status != 0) {
+                throw std::runtime_error("cudnn C++ launcher: a kernel failed: " + take_error());
             }
         }
         return true;
@@ -449,7 +466,8 @@ class Launcher {
     };
 
     struct Step {
-        bool memset = false;
+        bool memset     = false;
+        bool env_stream = false;
         Bind target;  // memset: where
         int width      = 1;
         uint32_t value = 0;

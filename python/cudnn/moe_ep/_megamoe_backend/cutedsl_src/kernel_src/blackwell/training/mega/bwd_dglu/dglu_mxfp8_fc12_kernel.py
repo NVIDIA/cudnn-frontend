@@ -100,7 +100,6 @@ class Sm100Mxfp8DgluDfc21Kernel:
         phase_interleave_defer_linear1_until_input_ready: bool = False,
         prefetch_tma_descriptors: bool = False,
         dfc1_weight_l2_prefetch_depth: int = 0,
-        use_scaled_cvt: bool = False,
         weight_storage_mode: WeightStorageMode = "contiguous",
         gate_up_interleaved: bool = True,
     ) -> None:
@@ -117,14 +116,13 @@ class Sm100Mxfp8DgluDfc21Kernel:
                 "fc2_in_kernel_topk_reduce is unsupported in training GLU: "
                 "the in-kernel reduction is not deterministic."
             )
-        # Keep the SM100 geometry and conversion limits local to this constructor.
+        # Keep the SM100 geometry limits local to this constructor.
         for name, value, choices in (
             ("mma_tiler_mnk", mma_tiler_mnk, ((256, 256, 128),)),
             ("cluster_shape_mnk", cluster_shape_mnk, ((2, 1, 1),)),
             ("use_2cta_instrs", use_2cta_instrs, (True,)),
             ("token_padding_block", token_padding_block, (128,)),
             ("sf_padding_block", sf_padding_block, (128,)),
-            ("use_scaled_cvt", use_scaled_cvt, (False,)),
         ):
             if not any(type(value) is type(choice) and value == choice for choice in choices):
                 raise NotImplementedError(
@@ -228,10 +226,6 @@ class Sm100Mxfp8DgluDfc21Kernel:
             raise ValueError(
                 "phase_interleave_prologue_tiles=0 requires full-ready consumer admission."
             )
-        if not isinstance(use_scaled_cvt, bool):
-            raise TypeError("use_scaled_cvt must be a bool.")
-        # scaled::n1::ue8m0 conversion is not supported by the SM100 target;
-        # the entrypoint capability guard admits only portable conversion.
         if weight_storage_mode not in ("contiguous", "discrete"):
             raise ValueError(
                 "weight_storage_mode must be 'contiguous' or 'discrete'; "
@@ -326,7 +320,6 @@ class Sm100Mxfp8DgluDfc21Kernel:
         self.dfc2_subtile_publish = dfc2_subtile_publish
         self.dfc2_c_pipe_stages = dfc2_c_pipe_stages
         self.dfc2_d_pipe_stages = dfc2_d_pipe_stages
-        self.use_scaled_cvt = use_scaled_cvt
         self.fc2_in_kernel_topk_reduce = fc2_in_kernel_topk_reduce
         self.weight_storage_mode = weight_storage_mode
         self.gate_up_clamp = abs(gate_up_clamp) if gate_up_clamp is not None else None
@@ -597,10 +590,10 @@ class Sm100Mxfp8DgluDfc21Kernel:
             static_expert_shape=self.static_expert_shape,
             epi_flag_batch=self.epi_flag_batch,
             token_back_by_dispatch=self.token_back_by_dispatch,
+            rows_to_pool=getattr(self, "rows_to_pool", False),
             dfc2_recompute=self.dfc2_recompute,
             dfc2_col_output=self.dfc2_col_output,
             dfc2_subtile_publish=self.dfc2_subtile_publish,
-            use_scaled_cvt=self.use_scaled_cvt,
             fc2_in_kernel_topk_reduce=self.fc2_in_kernel_topk_reduce,
             combine_format=getattr(self, "combine_format", None),
             combine_hidden=getattr(self, "hidden", None),

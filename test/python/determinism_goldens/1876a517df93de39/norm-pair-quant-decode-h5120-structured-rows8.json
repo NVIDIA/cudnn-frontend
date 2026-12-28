@@ -1,0 +1,67 @@
+{
+  "inputs": {
+    "a": {
+      "dtype": "torch.bfloat16",
+      "sha256": "aba5ead2ff800bdaf57680754107bbde496e3ae0bd1fb4c7bf614c89c01d92ba",
+      "shape": [
+        8,
+        5120
+      ]
+    },
+    "b": {
+      "dtype": "torch.bfloat16",
+      "sha256": "4579ab73ac774909056ea12f3961fdd48e423f9b620aba31b56a7db0874a6a25",
+      "shape": [
+        8,
+        5120
+      ]
+    },
+    "weight_a": {
+      "dtype": "torch.bfloat16",
+      "sha256": "925cb525b571fa3bc96d16e558a80ac54a0a6cd99a30dbf3cc1f3e335ce87f8e",
+      "shape": [
+        5120
+      ]
+    },
+    "weight_b": {
+      "dtype": "torch.bfloat16",
+      "sha256": "a9e6f51448173442f68213c7daae3ca851e1946385ddbe8a78b9512767d49183",
+      "shape": [
+        5120
+      ]
+    }
+  },
+  "outputs": {
+    "codes": {
+      "dtype": "torch.float8_e4m3fn",
+      "sha256": "c79876c3e591cf40911807fd6b7bed09aa3f633de7f575155a7b90c60b5467e9",
+      "shape": [
+        8,
+        10240
+      ]
+    },
+    "scales": {
+      "dtype": "torch.float32",
+      "sha256": "11799ea81f3963a952fb2b4236ab39a1535e3d78a653bd3f7d6888da0de1464a",
+      "shape": [
+        8,
+        1
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13050,
+    "cudnn": 92700,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA VR NVL72",
+    "sm": [
+      10,
+      7
+    ],
+    "sm_count": 212,
+    "torch": "2.14.0+cu130",
+    "tvm_ffi": "0.1.14.post0"
+  },
+  "schema": 1
+}

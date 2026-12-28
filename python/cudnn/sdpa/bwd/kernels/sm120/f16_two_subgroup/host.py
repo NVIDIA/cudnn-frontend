@@ -10,5 +10,5 @@ def lower(spec, facts, knobs, *, lower_impl):
     # The registry supplies common framework services; this implementation
     # never imports the registry that owns it.
     if select_implementation(facts) != TWO_SUBGROUP:
-        raise ValueError(f"{TWO_SUBGROUP} lowers THD graphs and D_QK > 256 only")
+        raise ValueError(f"{TWO_SUBGROUP} lowers THD graphs and head dims above 256 only")
     return lower_impl(spec, facts, knobs)

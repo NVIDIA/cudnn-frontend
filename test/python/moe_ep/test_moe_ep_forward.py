@@ -438,11 +438,19 @@ def test_router_uses_independent_exact_physical_data_capacity():
     assert exact_router.logical_route_capacity == 10
     assert exact_router.worst_case_token_count == 384
 
+    # A capped non-BI pool keeps the logical overflow policy even when
+    # the actual distribution of expert counts fits the physical rows.
+    capped = {**problem, "max_recv_size_per_rank": 2, "data_token_capacity": 384}
+    router = _MetadataPushRouter(ProblemDesc(capped), ImplDesc(implementation))
+    assert router.capped_receive
+    assert router.logical_route_capacity == 2
+    assert router.worst_case_token_count == 384
     with pytest.raises(ValueError, match="must cover the padded logical"):
-        _MetadataPushRouter(
-            ProblemDesc({**problem, "data_token_capacity": 128}),
-            ImplDesc(implementation),
-        )
+        _MetadataPushRouter(ProblemDesc({**capped, "data_token_capacity": 128}), ImplDesc(implementation))
+    with pytest.raises(ValueError, match="batch_invariant"):
+        _MetadataPushRouter(ProblemDesc({**capped, "batch_invariant": True}), ImplDesc(implementation))
+    with pytest.raises(ValueError, match="batch_invariant"):
+        _MetadataPushRouter(ProblemDesc({**problem, "batch_invariant": True, "data_token_capacity": 128}), ImplDesc(implementation))
 
 
 @pytest.mark.cpu_only_test
@@ -456,9 +464,8 @@ def test_router_uses_independent_exact_physical_data_capacity():
         ("blackwell.training.mega.bwd_dglu.dglu_mxfp8_mega_moe_kernel", "Sm100MegaMoEMxfp8DgluKernel"),
     ],
 )
-def test_vendored_mega_kernels_keep_data_token_capacity_overlay(module_name, class_name):
-    # Each architecture's vendored copy carries its own overlay; an upstream
-    # sync that drops one copy must fail here rather than at kernel construction.
+def test_vendored_mega_kernels_support_data_token_capacity(module_name, class_name):
+    # Both architectures need the exact physical pool in forward and backward.
     from cudnn.moe_ep._megamoe_backend.mxfp8._cutedsl import (
         require_megamoe_cutedsl,
     )
@@ -1371,18 +1378,19 @@ def test_inference_ep_asymmetric_overflow_policy(
 
 @pytest.mark.L1
 @pytest.mark.gpu_exclusive
-@pytest.mark.parametrize("mismatch", ["drop_on_overflow", "forward_tuning"])
+@pytest.mark.parametrize("mismatch", ["drop_on_overflow", "forward_tuning", "combine_format", "bi_format"])
 def test_inference_ep2_rejects_overflow_policy_mismatch(tmp_path, mismatch):
     world_size = 2
     _require_distributed_sm107(world_size)
     os.environ.setdefault("NVIDIA_IMEX_CHANNELS", "0")
     init_file = tmp_path / "overflow_policy_mismatch.init"
-    mp.spawn(
+    workers = mp.spawn(
         _distributed_inference_policy_mismatch_worker,
         args=(world_size, str(init_file), mismatch),
         nprocs=world_size,
-        join=True,
+        join=False,
     )
+    _join_spawned_with_deadline(workers, timeout_seconds=180, what=f"EP2 inference {mismatch} mismatch")
 
 
 @pytest.mark.L1
@@ -1478,7 +1486,8 @@ def test_inference_activation_scale_uses_unpadded_prefix(monkeypatch):
     request = SimpleNamespace(
         token_count=1,
         activation=quantize_mxfp8(torch.zeros((1, hidden))),
-        topk_idx=torch.zeros((1, top_k), dtype=torch.int32),
+        topk_idx=torch.arange(top_k, dtype=torch.int64).view(1, top_k),
+        expert_ids_checked=False,
         topk_weights=torch.ones((1, top_k), dtype=torch.float32),
     )
     resources = SimpleNamespace(
@@ -1489,6 +1498,8 @@ def test_inference_activation_scale_uses_unpadded_prefix(monkeypatch):
 
     adapter = Mxfp8InputAdapter(MoeEpFc1WeightLayout.GATE_THEN_UP)
     monkeypatch.setattr(adapter, "_prepare_weights", lambda *_: weights)
+    # Staging a trusted Int64 route must not read device values back to the host.
+    monkeypatch.setattr(torch.Tensor, "item", lambda self: pytest.fail("unexpected scalar read"))
 
     launch = adapter.stage(
         request,
@@ -1504,6 +1515,7 @@ def test_inference_activation_scale_uses_unpadded_prefix(monkeypatch):
         col_quant_sf_elements=0,
     )
 
+    assert torch.equal(launch.topk_indices[:1], request.topk_idx.int())
     assert launch.activation_sf.shape == (capacity, 16)
     assert launch.activation_sf.data_ptr() == symmetric["activation_scale"].data_ptr()
     assert launch.overflow_ok is not None

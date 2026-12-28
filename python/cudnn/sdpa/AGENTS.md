@@ -31,9 +31,10 @@ General (unnumbered):
   `length + page_size - 1` (it leaves Int32 near INT32_MAX); `cute.ceil_div(Int32, Int32)` can fail with an illegal
   `cute.derefine` on CuTe DSL 4.8. Detector: page8 case in
   `TestNativeSingleQPaged`. For an opaque compiler failure, retain the module after the failing pass with line info.
-- **Backward band narrowing.** When narrowing a backward owner's mask flags with `dataclasses.replace`, pass
-  `band=None` so `BandSupport` is recomputed. The band matrix samples each owner's real non-mask domain. Detectors:
-  `test_every_row_carries_a_normalized_band_support`, `test_unmasked_baseline_is_accepted_by_every_row`.
+- **Band narrowing.** When narrowing an owner's mask flags with `dataclasses.replace`, pass `band=None` so
+  `BandSupport` is recomputed. Clear an inherited `thd_band` if the new owner lacks that specialization.
+  Detectors include `test_every_row_carries_a_normalized_band_support`, `test_unmasked_baseline_is_accepted_by_every_row`
+  and `test_sm90_multi_q_band_by_layout`.
 
 **Rule S1 — Respect the declared Stats (LSE) packing: packed and explicitly padded Stats are different contracts.**
 
@@ -51,6 +52,9 @@ General (unnumbered):
 
 Related Stats and packed-binding contracts:
 
+- The SM90 standalone dense score maximum binds the output view supplied to each execution. Exercise a compact
+  sample with a strided, nonzero-offset output, verify the neighboring elements, and reject an overlapping view
+  before launch. Detector: `test_standalone_score_max_rebinds_scale_and_storage`.
 - A `(T, H, 1)` carrier is valid for either packing: validate strides/capacity, bind without copying
   (`test_graph_thd_independent_pitches_rebind_replay`).
 - **Explicitly padded Stats** (no ragged offset, `thd_padded_stats=True`) address declared `(B, H, S_max)` strides even
@@ -255,14 +259,21 @@ from whatever GPU you have.**
 - A twin side with no changed holdout cell is untested: it keeps its entry and ships when neither side fails.
 - When a study fails on a few cells, pool train and holdout and score once on a fresh holdout at new head pairs.
 - Time on a full-power board; record `power.limit` per shard.
+- Warm the clock before timing a leg: run the plan back to back for ~0.3 s before each timed attempt, keep the GPU loaded
+  between timed calls instead of idle, and record the NVML SM clock per call. A leg timed right after its JIT compile
+  otherwise runs at a lower SM clock. Re-time a leg of 50 us or more whose lowest clock is under 0.97x the part's maximum.
+  Detector: two legs that run the same plan (FROST-first and a FROST default) agree within 5%.
 - A NON-MONOTONE class needs a finer key.
 - Deterministic graphs are unmeasured except `placement_table.DETERMINISTIC_KEYED_ROWS` (phase `<phase>_det`); add a row
   only with a study against the backend's deterministic engine.
 - The key omits the GQA group: the train grid spans small (2/3), non-power-of-two (5/6/7), served groups and, for tiled
   kernels, groups that do not divide the tile.
 - The off-tile twin needs its own train lattice.
-- Fit under the criterion: print changed-train worst before reading the holdout; prefer constrained fits (changed train
-  worst <= 1.05) and one-parameter changes. Holdout gate is worst <= 1.10.
+- Judge the train fit and the holdout by net value over the changed cells (new default over old): geomean <= 0.97, net time
+  saved > 0, and no changed cell above 1.5x; the fit keeps the rule that saves the most time and prints its train numbers
+  before the holdout is read. Always report the losing-cell count, the worst ratio and the worst absolute loss (us).
+  Detector: `gen.py --constrained --net` and `--score --net` print, per side, saved, lost and net us, the worst ratio,
+  the losing count and the worst absolute loss.
 - A dtype transfer (`DTYPE_TRANSFERS`) is gated against its twin: a changed cell above 1.10 passes when its regret is
   within 1.10x of the same cell's regret in the source dtype, which is timed in the same holdout. Detector: the score
   prints each changed cell beside its twin's regret.
@@ -271,9 +282,10 @@ from whatever GPU you have.**
 - Keep refinements local; an unqualified new class gets no entry. Check both sides of the first tile boundary
   (`test_short_square_class_does_not_reclassify_other_measured_rows`).
 - Test an entry by its effect, not a pinned verdict: add its study's cells to the near-best fixture
-  (`benchmark/placement_gen/near_best_cells.py`) and run `test_placement_near_best.py -m L1`. Hand-written placement tests
-  assert machinery (keys, transfers, fallbacks) on synthetic entries. Square causal canonicalizes to bottom-right; use
-  unequal Q/KV for top-left. Re-run placement tests on the develop integration when another study lands.
+  (`benchmark/placement_gen/near_best_cells.py`, one shard per study under `placement_cells/`) and run
+  `test_placement_near_best.py -m L1`. Hand-written placement tests assert machinery (keys, transfers, fallbacks) on
+  synthetic entries. Square causal canonicalizes to bottom-right; use unequal Q/KV for top-left. Re-run placement tests
+  on the develop integration when another study lands.
 - A near-best fixture cell is evidence only for the backend it was timed on: it records `backend` and `fe`, and a
   re-price that re-times a leg updates them. Price a lead on the oldest supported backend (9.24) and the latest one
   before deleting or widening a rule. Detector: `test_fixture_is_well_formed`; the L1 report counts classes timed on one
@@ -293,6 +305,9 @@ from whatever GPU you have.**
 
 **Rule S13 — Register redistribution must converge at warpgroup scope.**
 
+- Budget register redistribution per resident CTA. For SM90 packed MLA at two CTAs/SM, `cuobjdump --dump-resource-usage` reports
+  80 registers/thread. The producer, softmax and second PV warpgroups share `3 * 80 = 24 + 136 + 80` registers per lane across the
+  three roles. Check the compiled register count together with the SASS release/allocation operands when changing this partition.
 - All four warps of a warpgroup execute the same `setmaxnreg`. Put the shared service-role release before branching
   into role warps; keep the original register budget reachable by every releasing warp.
 - Detector: in PTX/SASS, one common `setmaxnreg.dec` / `USETMAXREG.DEALLOC` site before role dispatch; trace the release
@@ -583,6 +598,17 @@ Backward (d512 stage 2):
 - SM80 THD compiles explicitly for `sm_80` (`test_graph_thd_targets_nonzero_ordinal_a100`). After compiling
   `score_sign`, launch with `config_sm80.kernel_scale`; zero is a logical zero scale
   (`test_graph_thd_nonpositive_scale_and_replay`).
+- A kernel that multiplies a masked score by a runtime scale fills the mask with the infinity that scale turns into
+  `-inf`, or masks after scaling: `-inf * negative` is `+inf` and `-inf * 0` is NaN. At a zero scale, set the live
+  scores to zero and leave the fill unscaled, or zero the probability after the exponential; a small positive
+  multiplier in place of zero keeps a large finite score live. Run a negative and a zero scale over every mask path
+  (diagonal, window, padding, partial last key tile), and the zero scale with a score near the FP32 maximum.
+  Run them on every geometry an adapter compiles the body for: a declaration check can decline a sign the kernel
+  serves (`test_wide_dense_nonpositive_scale_matches_fp64`).
+  Detectors: `test_sdpa_bwd_dsl_sm120_nonpositive_scale`,
+  `test_sdpa_bwd_dsl_sm120_zero_scale_ignores_score_magnitude`. A
+  backend engine with this defect gets an engine guard and its re-measuring detector
+  (`NONPOSITIVE_SCALE_NAN_FIXED_IN` in `fwd/backend_guard.py` and `bwd/backend_guard.py`).
 - **SM120 shared-memory ownership.** A paged producer that zero-fills invalid rows does not also run compute-warp tail
   sanitation; one warp owns zero fill, then sync before PV. Per-thread `cp.async` publishes with
   `cp_async_mbarrier_arrive(noinc=True)`. Prefill keeps producer commit/wait-group completion (the K-only exception in

@@ -8,6 +8,8 @@ hands one object per kernel per process."""
 
 import json
 import pathlib
+import subprocess
+import sys
 
 import pytest
 
@@ -311,6 +313,43 @@ def test_the_manifest_carries_the_source_tree_not_a_commit(tmp_path):
     import cudnn
 
     assert cc.environment_manifest()["cudnn_source"] == cc.source_tree_digest(pathlib.Path(cudnn.__file__).resolve().parent)
+
+
+@pytest.mark.cpu_only_test
+def test_the_source_digest_follows_a_linked_package_directory(tmp_path):
+    """A subpackage linked in from a checkout -- a working tree inside an installed
+    wheel -- is source: an edit there lands in another environment directory, and
+    the linked tree hashes the same as a real copy."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "kernel.py").write_text("TILE = 64\n")
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "a.py").write_text("x = 1\n")
+    (pkg / "linked").symlink_to(checkout, target_is_directory=True)
+    (pkg / "linked_again").symlink_to(checkout, target_is_directory=True)  # not a cycle: hashed twice, like two copies
+    (checkout / "loop").symlink_to(pkg, target_is_directory=True)  # a cycle: the walk must still end
+    before = cc.source_tree_digest(pkg)
+    (checkout / "kernel.py").write_text("TILE = 128\n")  # a kernel edited in the checkout, no version bump
+    after = cc.source_tree_digest(pkg)
+    assert after != before
+    copy = tmp_path / "copy"
+    (copy / "linked").mkdir(parents=True)
+    (copy / "a.py").write_text("x = 1\n")
+    (copy / "linked" / "kernel.py").write_text("TILE = 128\n")
+    (copy / "linked_again").mkdir()
+    (copy / "linked_again" / "kernel.py").write_text("TILE = 128\n")
+    assert after == cc.source_tree_digest(copy)
+
+
+@pytest.mark.cpu_only_test
+def test_the_source_digest_matches_py_by_the_platforms_case_rule(tmp_path):
+    """Where ``*.py`` matches without case (Windows), ``kernel.PY`` imports as
+    source: the digest takes the same files ``rglob("*.py")`` takes."""
+    (tmp_path / "kernel.PY").write_text("TILE = 64\n")
+    before = cc.source_tree_digest(tmp_path)
+    (tmp_path / "kernel.PY").write_text("TILE = 128\n")
+    assert (cc.source_tree_digest(tmp_path) != before) == any(tmp_path.rglob("*.py"))
 
 
 @pytest.mark.cpu_only_test
@@ -632,8 +671,82 @@ def _fake_entry(root, manifest, key="k|kernel|--enable-tvm-ffi"):
     entry.mkdir(parents=True)
     (entry.parent / cc._MANIFEST).write_text(json.dumps(manifest))
     (entry / cc._OBJECT).write_bytes(b"\x7fELF object")
-    (entry / cc._ENTRY).write_text(json.dumps({"schema": cc._SCHEMA, "key": "k", "symbol": "kernel", "wrapper": {}}))
+    (entry / cc._ENTRY).write_text(json.dumps({"schema": cc._SCHEMA, "key": "k", "symbol": "kernel", "wrapper": {}, "host_cpu": []}))
     return entry
+
+
+def _loaded_from(entry):
+    """A stand-in for a kernel reloaded from ``entry``."""
+    return type("Loaded", (), {"_compiled_cache_entry": str(entry)})()
+
+
+@pytest.mark.cpu_only_test
+def test_a_reloaded_kernel_names_the_kernels_it_launches(tmp_path, monkeypatch):
+    """The launch-facts symbols of a compiled host function survive the disk round trip, in launch order."""
+    import cutlass
+
+    from cudnn.frost.launch_facts import kernel_symbols
+
+    class Compiled:
+        kernel_info = {"second_kernel": object(), "first_kernel": object()}
+
+        def export_to_c(self, path, function_name):
+            pathlib.Path(path).write_bytes(b"\x7fELF object")
+
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"}
+    entry = cc._entry_dir(tmp_path, manifest, "k|kernel|--enable-tvm-ffi")
+    spec = {"arg_names": ["a"], "arg_defaults": [], "kwonly_names": [], "kwonly_defaults": {}}
+    cc._export(entry, Compiled(), "k", "kernel", manifest, spec)
+    monkeypatch.setattr(cutlass.runtime, "load_module", lambda path, enable_tvm_ffi: type("Module", (), {"kernel": staticmethod(lambda a: a)}))
+    reloaded = cc._try_load(entry, "k", "kernel")
+    assert kernel_symbols([reloaded], "test") == ("second_kernel", "first_kernel")
+
+
+@pytest.mark.cpu_only_test
+def test_cpu_features_are_the_instruction_set_extensions():
+    x86 = "processor\t: 0\nmodel name\t: X\nflags\t\t: fpu sse4_2 avx512f avx2 constant_tsc ibrs\n\nprocessor\t: 1\nflags\t\t: amx_tile\n"
+    assert cc._parse_cpu_features(x86) == ("avx2", "avx512f", "sse4_2")
+    assert cc._parse_cpu_features("processor\t: 0\nFeatures\t: fp asimd sve\n") == ("asimd", "fp", "sve")
+    assert cc._parse_cpu_features("") == ()
+
+
+@pytest.mark.cpu_only_test
+def test_an_entry_built_for_a_newer_cpu_is_a_miss_and_is_replaced(tmp_path, monkeypatch):
+    """Hosts sharing a cache directory (a cluster's home directories) converge on an object all of them can execute."""
+    import cutlass
+
+    class Compiled:
+        def __init__(self, code):
+            self.code = code
+
+        def export_to_c(self, path, function_name):
+            pathlib.Path(path).write_bytes(self.code)
+
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "tier": "portable"}
+    entry = cc._entry_dir(tmp_path, manifest, "k|kernel|--enable-tvm-ffi")
+    spec = {"arg_names": ["a"], "arg_defaults": [], "kwonly_names": [], "kwonly_defaults": {}}
+    monkeypatch.setattr(cutlass.runtime, "load_module", lambda path, enable_tvm_ffi: type("Module", (), {"kernel": staticmethod(lambda a: a)}))
+    on_host = lambda *features: monkeypatch.setattr(cc, "_HOST_CPU_FEATURES", features)
+
+    on_host("avx2", "avx512f")
+    cc._export(entry, Compiled(b"avx512"), "k", "kernel", manifest, spec)
+    assert cc._try_load(entry, "k", "kernel") is not None
+    bundle = cc.read_entry(entry)
+
+    on_host("avx2")
+    cc.reset_stats()
+    assert cc._try_load(entry, "k", "kernel") is None and cc.stats()["foreign_host"] == 1
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
+    cc.set_cache_dir(tmp_path / "seeded")
+    try:
+        assert not cc.seed_entry(*bundle) and cc.stats()["seed_rejected"] == 1
+    finally:
+        cc.set_cache_dir(None)
+    cc._export(entry, Compiled(b"avx2"), "k", "kernel", manifest, spec)
+    assert cc._try_load(entry, "k", "kernel") is not None
+
+    on_host("avx2", "avx512f")
+    assert cc._try_load(entry, "k", "kernel") is not None and (entry / cc._OBJECT).read_bytes() == b"avx2"
 
 
 @pytest.mark.cpu_only_test
@@ -649,8 +762,7 @@ def test_a_key_requested_under_both_tiers_is_persisted_and_recorded_under_each(t
 
     def persistent(fn, args, kwargs, *, cache_key, symbol, options, portable=False):
         tiers.append(portable)
-        _fake_entry(tmp_path, manifests[portable])
-        return object()
+        return _loaded_from(_fake_entry(tmp_path, manifests[portable]))
 
     monkeypatch.setattr(cc, "_compile_persistent", persistent)
     monkeypatch.setattr(cc, "memo_enabled", lambda: True)
@@ -692,23 +804,17 @@ def test_seed_installs_an_entry_only_under_an_identical_environment(tmp_path, mo
 
 
 @pytest.mark.cpu_only_test
-def test_record_entries_collects_only_persisted_entries(tmp_path, monkeypatch):
-    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"}
-    monkeypatch.setattr(cc, "environment_manifest", lambda device=None: dict(manifest))
-    cc.set_cache_dir(tmp_path)
-    try:
-        entry = _fake_entry(tmp_path, manifest)
-        with cc.record_entries() as outer:
-            cc._record("k", "kernel", "--enable-tvm-ffi")
-            cc._record("absent", "kernel", "--enable-tvm-ffi")
-            cc._record("k", "kernel", "")  # not exportable: never persisted
-            with cc.record_entries() as inner:
-                cc._record("k", "kernel", "--enable-tvm-ffi")
-            cc._record("k", "kernel", "--enable-tvm-ffi")
-        assert outer == [entry] and inner == [entry]
-        cc._record("k", "kernel", "--enable-tvm-ffi")  # outside any block: a no-op
-    finally:
-        cc.set_cache_dir(None)
+def test_record_entries_collects_only_persisted_entries(tmp_path):
+    entry = _fake_entry(tmp_path, {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"})
+    with cc.record_entries() as outer:
+        cc._record(_loaded_from(entry))
+        cc._record(_loaded_from(tmp_path / "absent"))
+        cc._record(object())  # compiled in process: never persisted
+        with cc.record_entries() as inner:
+            cc._record(_loaded_from(entry))
+        cc._record(_loaded_from(entry))
+    assert outer == [entry] and inner == [entry]
+    cc._record(_loaded_from(entry))  # outside any block: a no-op
 
 
 @pytest.mark.cpu_only_test
@@ -739,3 +845,177 @@ def test_in_process_memo_separates_forced_architecture(monkeypatch):
     assert family is not native
     monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100a")
     assert cc.compile_cached(lambda: None, cache_key="arch-test") is native
+
+
+@pytest.mark.cpu_only_test
+def test_a_rejected_bundle_entry_is_reported_once_naming_the_difference(tmp_path, monkeypatch, caplog):
+    """A bundle built under another frontend misses every kernel; the process says so once, naming the field."""
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "cuda_driver": "13020"}
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
+    monkeypatch.setattr(cc, "_warned_foreign_environment", False)
+    description, data = cc.read_entry(_fake_entry(tmp_path / "producer", dict(manifest, cudnn_frontend="0.9")))
+    other_part = cc.read_entry(_fake_entry(tmp_path / "other_part", dict(manifest, compute_capability="9.0")))
+    cc.set_cache_dir(tmp_path / "consumer")
+    try:
+        with caplog.at_level("WARNING", logger=cc._LOG.name):
+            assert not cc.seed_entry(*other_part)  # a bundle for another part is no reason to warn
+            assert not cc.seed_entry(description, data)
+            assert not cc.seed_entry(description, data)
+    finally:
+        cc.set_cache_dir(None)
+    warnings = [r.getMessage() for r in caplog.records]
+    assert len(warnings) == 1 and "cudnn_frontend '0.9' here '1.0'" in warnings[0]
+
+
+@pytest.mark.cpu_only_test
+def test_a_miss_beside_another_environment_of_this_part_is_reported_once(tmp_path, monkeypatch, caplog):
+    """Entries of this part under an older stack cannot load: the first miss names why, later misses stay quiet, and
+    entries of another part are no reason to warn."""
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "compute_capability": "10.0", "device_name": "B200"}
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
+    monkeypatch.setattr(cc, "_warned_foreign_environment", False)
+    _fake_compile(monkeypatch, [])
+    _fake_entry(tmp_path, dict(manifest, compute_capability="9.0", device_name="H100"))
+    cc.set_cache_dir(tmp_path)
+    try:
+        with caplog.at_level("WARNING", logger=cc._LOG.name):
+            cc.compile_cached(lambda: None, cache_key="a", options="--enable-tvm-ffi")
+            assert not caplog.records
+            _fake_entry(tmp_path, dict(manifest, cudnn_frontend="0.9"))
+            cc.compile_cached(lambda: None, cache_key="b", options="--enable-tvm-ffi")
+            cc.compile_cached(lambda: None, cache_key="c", options="--enable-tvm-ffi")
+    finally:
+        cc.set_cache_dir(None)
+    warnings = [r.getMessage() for r in caplog.records]
+    assert len(warnings) == 1 and "cudnn_frontend '0.9' here '1.0'" in warnings[0]
+
+
+@pytest.mark.cpu_only_test
+def test_an_environment_pruned_during_the_scan_does_not_fail_the_compile(tmp_path, monkeypatch):
+    """Another process may prune a foreign environment directory between the listing and its stat: the compile still runs."""
+    import shutil
+
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "compute_capability": "10.0", "device_name": "B200"}
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
+    monkeypatch.setattr(cc, "_warned_foreign_environment", False)
+    calls = []
+    _fake_compile(monkeypatch, calls)
+    _fake_entry(tmp_path, dict(manifest, cudnn_frontend="0.9"))
+    read_json = cc._read_json
+
+    def read_then_prune(path):
+        value = read_json(path)
+        if path.name == cc._MANIFEST and value != manifest:
+            shutil.rmtree(path.parent)
+        return value
+
+    monkeypatch.setattr(cc, "_read_json", read_then_prune)
+    cc.set_cache_dir(tmp_path)
+    try:
+        cc.compile_cached(lambda: None, cache_key="a", options="--enable-tvm-ffi")
+    finally:
+        cc.set_cache_dir(None)
+    assert len(calls) == 1
+
+
+@pytest.mark.cpu_only_test
+def test_a_lookup_root_serves_a_miss_without_copying_or_compiling(tmp_path, monkeypatch):
+    """A read-only bundle directory answers a cache miss in place: nothing compiles and nothing lands in the cache."""
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"}
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
+    monkeypatch.setattr(cc, "_LOOKUP_ROOTS", ())
+    calls = []
+    _fake_compile(monkeypatch, calls)
+    bundle, cache = tmp_path / "bundle", tmp_path / "cache"
+    monkeypatch.setattr(cc, "_try_load", lambda entry, key, symbol: "bundled" if bundle in entry.parents and key == "k" else None)
+    cc.set_cache_dir(cache)
+    try:
+        cc.reset_stats()
+        cc.add_lookup_root(bundle)
+        cc.add_lookup_root(bundle)
+        assert cc.compile_cached(lambda: None, cache_key="k", options="--enable-tvm-ffi") == "bundled"
+        assert calls == [] and cc.stats()["lookup_hits"] == 1 and len(cc._LOOKUP_ROOTS) == 1
+        assert not cache.exists() or not any(p.is_file() for p in cache.rglob("*"))
+        assert cc.compile_cached(lambda: None, cache_key="other", options="--enable-tvm-ffi", symbol="s") is not None
+        assert len(calls) == 1  # a key the bundle lacks still compiles
+    finally:
+        cc.set_cache_dir(None)
+
+
+@pytest.mark.cpu_only_test
+def test_record_entries_names_the_lookup_root_entry_it_loaded(tmp_path, monkeypatch):
+    """A kernel served from a lookup root is recorded at the bundle's entry, so a serialized plan carries it, even when
+    the cache root holds a file for the same key that failed to load."""
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"}
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
+    monkeypatch.setattr(cc, "_LOOKUP_ROOTS", ())
+    monkeypatch.setattr(cc, "memo_enabled", lambda: False)
+    bundle, cache = tmp_path / "bundle", tmp_path / "cache"
+    _fake_entry(cache, manifest)  # present on disk, rejected by the load below
+    served = _fake_entry(bundle, manifest)
+    monkeypatch.setattr(cc, "_try_load", lambda e, key, symbol: _loaded_from(e) if e == served else None)
+    cc.set_cache_dir(cache)
+    try:
+        cc.add_lookup_root(bundle)
+        with cc.record_entries() as used:
+            assert cc.compile_cached(lambda: None, cache_key="k", options="--enable-tvm-ffi")._compiled_cache_entry == str(served)
+        assert used == [served]
+    finally:
+        cc.set_cache_dir(None)
+
+
+@pytest.mark.cpu_only_test
+def test_compiles_declare_the_divmod_semantics_the_kernels_are_written_for(monkeypatch):
+    """Where the DSL offers the choice, every compile states C-truncating ``%`` / ``//`` (the DSL's legacy behaviour) unless
+    the caller chose; a DSL without the option gets the caller's options unchanged."""
+    calls = []
+    _fake_compile(monkeypatch, calls)
+    monkeypatch.setenv(cc._ENV_DISABLE, "1")
+    monkeypatch.setattr(cc, "_dsl_has_divmod_semantics", lambda: True)
+    cc.compile_cached(lambda: None, cache_key="a", options="--enable-tvm-ffi")
+    cc.compile_cached(lambda: None, cache_key=None)
+    cc.compile_cached(lambda: None, cache_key="b", options="--enable-tvm-ffi --divmod-semantics=python")
+    monkeypatch.setattr(cc, "_dsl_has_divmod_semantics", lambda: False)
+    cc.compile_cached(lambda: None, cache_key="c", options="--enable-tvm-ffi")
+    assert [k.get("options") for _, _, k in calls] == [
+        "--enable-tvm-ffi --divmod-semantics=legacy",
+        "--divmod-semantics=legacy",
+        "--enable-tvm-ffi --divmod-semantics=python",
+        "--enable-tvm-ffi",
+    ]
+
+
+def test_a_frost_compile_prints_no_divmod_migration_notice(capfd):
+    """Signed ``%`` in a kernel compiled through the cache prints nothing (the DSL writes the notice to stderr directly)."""
+    import cutlass
+    import cutlass.cute as cute
+
+    if not cc._dsl_has_divmod_semantics():
+        pytest.skip("not a public CuTe DSL wheel with the divmod-semantics option")
+
+    @cute.jit
+    def signed_mod(a: cutlass.Int32, b: cutlass.Int32):
+        cute.printf("%d", a % b)
+
+    cc.compile_cached(signed_mod, cutlass.Int32(7), cutlass.Int32(3), cache_key=None)
+    assert "DivmodMigration" not in capfd.readouterr().err
+
+
+@pytest.mark.cpu_only_test
+def test_graph_cache_releases_its_graphs_when_the_interpreter_exits(tmp_path):
+    """Cached graphs hold binding objects; one still alive at teardown is reported by the bindings as a leak on every
+    normal exit, so the cache lets go of them first -- even when the caching function itself outlives teardown."""
+    script = tmp_path / "child.py"
+    script.write_text(
+        "import atexit, builtins, weakref\n"
+        "refs = []\n"
+        "atexit.register(lambda: print('released' if refs[0]() is None else 'held'))\n"  # registered first: runs last
+        "import cudnn\n"
+        "class Built: pass\n"
+        "@cudnn.graph_cache(key_fn=lambda: 0)\n"
+        "def build(): return Built()\n"
+        "refs.append(weakref.ref(build()))\n"
+        "builtins._kept_until_teardown = build\n"
+    )
+    out = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=True).stdout
+    assert out.strip().splitlines()[-1] == "released"

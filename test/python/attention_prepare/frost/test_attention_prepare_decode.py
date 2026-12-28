@@ -51,6 +51,7 @@ from attention_prepare_utils import (  # noqa: E402  (the form tables, the opera
     SECTION,
     SENTINEL_BITS,
     _device_or_skip,
+    assert_band,
     assert_twin,
     bind,
     bits,
@@ -61,9 +62,11 @@ from attention_prepare_utils import (  # noqa: E402  (the form tables, the opera
     make_entry,
     make_operands,
     pool_rows,
+    rotary_table,
     twin_rows,
     underflow_operands,
     underflow_rotary_bits,
+    unit,
 )
 
 from cudnn.attention_prepare.frost import prepare_decode as entry  # noqa: E402
@@ -1282,6 +1285,164 @@ def test_rendering_pins_the_convention(arch, cc, tmp_path):
     for form in FORMS:
         for arm_id in ("wait", "release-wait"):
             assert neutral[(form, arm_id)] == neutral[(form, "plain")], f"{arch} {form}: the {arm_id} arm holds other instructions than the plain launch"
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# host-only: the reference's band of a rotated element (the share of its two normalized operands), on seeded rows
+# ---------------------------------------------------------------------------------------------------------------------------
+def _neighbour(t, step):
+    """The bf16 values ``step`` units of their own away from ``t`` in magnitude (``+1``: away from zero, ``-1``: toward it), the
+    sign kept; a zero stays a zero toward zero."""
+    pattern = bits(t)
+    moved = (pattern & 0x8000) | ((pattern & 0x7FFF) + step).clamp(min=0)
+    return ((moved ^ 0x8000) - 0x8000).to(I16).view(BF16)
+
+
+def _rotary_case(x, weight, at, table):
+    """Head rows ``x`` ``[tokens, heads, D]`` on the host with token ``t`` at position ``at[t]`` on all three position rows: what
+    the reference states of them and the same written out here from the kernel's rotation, ``(ref, band, n, cos, sin, rotated)``.
+    ``ref`` / ``band`` are the twin's; ``n`` is the twin's normalized value of every element (the twin on a table of cosine one
+    and sine zero rotates nothing); ``cos`` / ``sin`` ``[tokens, 1, HALF]`` are the table rows of the tokens' positions;
+    ``rotated(n1, n2)`` writes the two rotary halves from normalized operands -- one fp32 product, the fused sum, one bf16 rounding."""
+    cfg = _cfg()
+    positions = at.expand(3, at.numel()).contiguous()
+    ref, band = twin_rows(x, weight, positions, table, cfg)
+    still = torch.cat([torch.ones(table.shape[0], HALF), torch.zeros(table.shape[0], HALF)], dim=1).bfloat16()
+    n = twin_rows(x, weight, positions, still, cfg)[0]
+    rows = table[at].float()
+    cos, sin = rows[:, None, :HALF], rows[:, None, HALF:]
+
+    def rotated(n1, n2):
+        n1, n2 = n1.float(), n2.float()
+        first = (n1.double() * cos.double() - (n2 * sin).double()).float().bfloat16()
+        second = (n2.double() * cos.double() + (n1 * sin).double()).float().bfloat16()
+        return torch.cat([first, second, ref[..., ROTARY:]], dim=-1)
+
+    assert bool((n[..., :ROTARY].float() != 0).all()), "the cell's rotary operands are not zero"
+    assert torch.equal(bits(rotated(n[..., :HALF], n[..., HALF:ROTARY])), bits(ref)), "the rotation written out here from the twin's operands is the twin"
+    return ref, band, n, cos, sin, rotated
+
+
+def _rotary_rows(kind):
+    """:func:`_rotary_case` of seeded query head rows, their weight and their table, each token at its drawn position."""
+    ops = make_operands(8, seed=31, kind=kind)
+    return _rotary_case(ops["q"], ops["q_weight"], ops["positions"][0].clone(), ops["cos_sin"])
+
+
+def _operand_terms(n, cos, sin):
+    """``(of_first, of_second)`` fp64 ``[tokens, heads, HALF]``: what the two normalized operands of ``out[r]`` and of ``out[r + HALF]``
+    may move the element by, each one unit off -- the unit of an operand, taken one unit up, times the magnitude of the factor that
+    multiplies THAT operand: ``out[r] = n[r] cos - n[r + HALF] sin`` and ``out[r + HALF] = n[r + HALF] cos + n[r] sin``."""
+    up = lambda v: unit(v.abs() + unit(v))  # noqa: E731
+    low, high = up(n[..., :HALF].double()), up(n[..., HALF:ROTARY].double())
+    return cos.double().abs() * low + sin.double().abs() * high, cos.double().abs() * high + sin.double().abs() * low
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("kind", ("random", "structured"))
+def test_band_holds_either_normalized_operand_one_unit_off_in_both_rotary_halves(kind):
+    """Statement 2 of the reference, held to what it says.  The kernel's normalized operand may be the bf16 neighbour of the twin's:
+    an element the kernel's rotation writes from the twin's two operands with ONE of them moved to a neighbour -- either operand,
+    either way -- is inside its band, in the first rotary half and in the second.  The second half multiplies the operands the
+    other way round (``n[r + HALF] cos + n[r] sin``), so the first half's term is not its term: these rows hold second-half elements
+    that the first half's term puts outside, and first-half elements that the second half's term puts outside."""
+    ref, band, n, cos, sin, rotated = _rotary_rows(kind)
+    n1, n2 = n[..., :HALF], n[..., HALF:ROTARY]
+    of_first, of_second = _operand_terms(n, cos, sin)
+    moved = second_under_first = first_under_second = 0
+    for name, step1, step2 in (("n[r] up", 1, 0), ("n[r] down", -1, 0), ("n[r + HALF] up", 0, 1), ("n[r + HALF] down", 0, -1)):
+        out = rotated(_neighbour(n1, step1) if step1 else n1, _neighbour(n2, step2) if step2 else n2)
+        moved += assert_band(out, ref, band, f"{kind}, {name}")  # raises on an element outside its band
+        distance = (out.double() - ref.double()).abs()
+        allowed = unit(torch.maximum(out.double().abs(), ref.double().abs()))
+        second_under_first += int((distance[..., HALF:ROTARY] > allowed[..., HALF:ROTARY] + of_first).sum())
+        first_under_second += int((distance[..., :HALF] > allowed[..., :HALF] + of_second).sum())
+    assert moved > n1.numel(), "the moved operands moved elements of both halves"
+    assert second_under_first > 0, "the rows hold second-half elements outside the FIRST half's term: the cell tells the two terms apart"
+    assert first_under_second > 0, "and first-half elements outside the SECOND half's term"
+
+
+@pytest.mark.cpu_only_test
+def test_band_holds_a_second_half_element_whose_sine_operand_rounds_from_a_bf16_midpoint():
+    """The same on one row CONSTRUCTED to the case, not left to a draw.  Every element of the row has magnitude 1024: the mean
+    square is 2^20, the root's inverse is 2^-10 in fp32, and the fp32 normalized value of an element is its gain ``1 + weight``
+    with the element's sign.  The gain of element 0 is ``1 + 17/256``, exactly half way between the bf16 values 1.0625 and
+    1.0703125: the twin rounds it to the even one, and a kernel whose approximate root lands a few parts in 10^7 on the other side
+    writes the other.  Position 5 turns the pair ``(0, HALF)`` by an angle of large sine and small cosine and the gain of element
+    ``HALF`` is small, so ``out[HALF] = n[HALF] cos + n[0] sin`` is carried by ``n[0] sin``: the neighbour moves it by two of its own
+    units -- inside its band, whose term holds ``|sin| unit(n[0])``, and outside what the first half's term
+    ``|cos| unit(n[0]) + |sin| unit(n[HALF])`` would allow it."""
+    x = torch.full((1, 1, D), 1024.0).bfloat16()
+    x[0, 0, 0] = x[0, 0, HALF] = -1024.0
+    weight = torch.zeros(D).bfloat16()
+    weight[0], weight[HALF] = 17 / 256, -49 / 64
+    ref, band, n, cos, sin, rotated = _rotary_case(x, weight, torch.tensor([5]), rotary_table())
+    even, odd = -1.0625, -1.0703125
+    normalized = (x.float() * 2.0**-10) * (weight.float() + 1.0)  # fp32, in the twin's order, before its one rounding
+    assert float(normalized[0, 0, 0]) == (even + odd) / 2, "the normalized value of element 0 is on the midpoint of two bf16 values"
+    assert (float(n[0, 0, 0]), float(n[0, 0, HALF])) == (even, -15 / 64), "the twin rounds it to the even neighbour"
+    assert abs(float(sin[0, 0, 0])) > 0.9 and abs(float(cos[0, 0, 0])) < 0.3, "the angle of the pair: a large sine, a small cosine"
+    n1 = n[..., :HALF].clone()
+    n1[0, 0, 0] = odd
+    got = rotated(n1, n[..., HALF:ROTARY])
+    distance = abs(float(got[0, 0, HALF]) - float(ref[0, 0, HALF]))
+    units = float(unit(torch.maximum(got[0, 0, HALF].double().abs(), ref[0, 0, HALF].double().abs())))
+    of_first, of_second = _operand_terms(n, cos, sin)
+    assert distance == 2 * units, "the other neighbour of n[0] moves out[HALF] by two units of the result"
+    assert distance > units + float(of_first[0, 0, 0]), "outside what the first half's term would allow"
+    assert distance <= units + float(of_second[0, 0, 0]), "inside what the second half's term allows"
+    assert assert_band(got, ref, band, "the sine operand on a midpoint") >= 1  # raises on an element outside its band
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("kind", ("random", "structured"))
+def test_band_of_a_rotary_half_is_the_term_of_its_own_two_products(kind):
+    """The band of every element, written out: the first half's operand term for ``out[r]``, the second half's for ``out[r + HALF]``,
+    zero behind the rotary part -- element for element, bit for bit, and the two terms are not one."""
+    _, band, n, cos, sin, _ = _rotary_rows(kind)
+    of_first, of_second = _operand_terms(n, cos, sin)
+    assert torch.equal(band[..., :HALF], of_first), "the first rotary half: |cos| unit(n[r]) + |sin| unit(n[r + HALF])"
+    assert torch.equal(band[..., HALF:ROTARY], of_second), "the second rotary half: |cos| unit(n[r + HALF]) + |sin| unit(n[r])"
+    assert not band[..., ROTARY:].any() and bool((band[..., :ROTARY] > 0).all()), "no operand term behind the rotary part"
+    assert not torch.equal(of_first, of_second), "the rows tell the two terms apart"
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("kind", ("random", "structured"))
+def test_band_is_a_bound_of_each_rotary_half_and_no_width_for_both(kind):
+    """An element moved toward zero by the most whole units its own band admits is inside and one unit more is outside: at a
+    second-half element whose term is SMALLER than the first half's term of its pair -- a distance the first half's term would
+    admit is outside there --, at one whose term is larger, and at a first-half element."""
+    ref, band, n, cos, sin, _ = _rotary_rows(kind)
+    of_first, of_second = _operand_terms(n, cos, sin)
+    value = ref[..., HALF:ROTARY].double()
+    units = unit(value)
+    admits, would = 1 + torch.floor(of_second / units), 1 + torch.floor(of_first / units)  # whole units inside `unit + term`, toward zero
+    clear = value.abs() > (torch.maximum(admits, would) + 2) * units  # the moved value keeps its sign: the unit of the pair stays the twin's
+
+    def held(at, steps):  # the twin with the element ``at`` moved toward zero by ``steps`` of its own units: inside its band?
+        got = ref.clone()
+        got[at] = float(ref[at].double() - torch.sign(ref[at].double()) * steps * unit(ref[at].double()))
+        try:
+            assert_band(got, ref, band, f"{kind}: element {at} moved by {steps} units")
+        except AssertionError as error:
+            assert "1 of " in str(error), error
+            return False
+        return True
+
+    for name, cells in (("smaller", clear & (admits < would)), ("larger", clear & (admits > would))):
+        assert cells.any(), f"{kind}: a second-half element whose term is {name} than the first half's term of its pair"
+        token, head, r = (int(i) for i in cells.nonzero()[0])
+        at, most = (token, head, HALF + r), int(admits[token, head, r])
+        assert held(at, most), f"a second-half element with the {name} term, moved by the {most} units its band admits: inside"
+        assert not held(at, most + 1), f"a second-half element with the {name} term, one unit past its band: outside"
+        if name == "smaller":
+            assert most + 1 <= int(would[token, head, r]), "that distance is one the first half's term would admit"
+    value, units = ref[..., :HALF].double(), unit(ref[..., :HALF].double())
+    admits = 1 + torch.floor(of_first / units)
+    token, head, r = (int(i) for i in (value.abs() > (admits + 2) * units).nonzero()[0])
+    most = int(admits[token, head, r])
+    assert held((token, head, r), most) and not held((token, head, r), most + 1), "a first-half element: the most units its band admits, and one more"
 
 
 # ---------------------------------------------------------------------------------------------------------------------------

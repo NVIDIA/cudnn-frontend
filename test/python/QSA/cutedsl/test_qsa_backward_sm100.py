@@ -44,7 +44,7 @@ def _inputs(lengths, h_kv, seed, grad_scale=1.0, h_q=None, dtype=torch.bfloat16)
     cu = [0]
     for length in lengths:
         cu.append(cu[-1] + length)
-    return make_inputs(cu[-1], seed=seed, h_kv=h_kv, cu_seqlens=cu, width=2052, saved_output_dtype=torch.float32, grad_scale=grad_scale, h_q=h_q, dtype=dtype)
+    return make_inputs(cu[-1], seed=seed, h_kv=h_kv, cu_seqlens=cu, width=2052, grad_scale=grad_scale, h_q=h_q, dtype=dtype)
 
 
 def _miles_metadata(idx, lengths):
@@ -344,7 +344,7 @@ def test_sparse_rows_reach_keys_after_the_query(h_kv):
     rows = torch.arange(20503, 23900, 700, device=idx.device)
     future = (rows + 64) // 4 * 4
     idx[rows, -4:] = (future[:, None] + torch.arange(4, device=idx.device)[None]).to(idx.dtype)
-    inputs["out"], lse = reference_forward(inputs["q"], inputs["k"], inputs["v"], idx, torch.float32)
+    inputs["out"], lse = reference_forward(inputs["q"], inputs["k"], inputs["v"], idx, inputs["q"].dtype)
     inputs["lse"] = lse.T.contiguous()
     meta = list(_miles_metadata(idx, (seq_len,)))
     meta[2][rows] = (future + 3).to(meta[2].dtype)
@@ -392,7 +392,7 @@ def test_sparse_rows_follow_bounds_and_scale(h_kv, scale):
     # the oracle's lists keep the selected tokens within the bounds
     idx.masked_fill_((idx < lo[:, None]) | (idx > hi[:, None]), -1)
     idx[empty] = -1
-    inputs["out"], lse = reference_forward(inputs["q"], inputs["k"], inputs["v"], idx, torch.float32, scale)
+    inputs["out"], lse = reference_forward(inputs["q"], inputs["k"], inputs["v"], idx, inputs["q"].dtype, scale)
     inputs["lse"] = lse.T.contiguous()
     _check(inputs, _bitmap_backward(inputs, meta, scale), scale)
 
@@ -426,11 +426,11 @@ def test_packed_bounds_past_the_query_cover_a_shared_key_tile():
     scale = inputs["scale"]
     saved = qsa_forward(**inputs)
     dout = torch.randn(inputs["q"].shape, device="cuda", generator=torch.Generator(device="cuda").manual_seed(7)).to(torch.bfloat16)
-    dq, dk, dv = qsa_backward(dout, out_fp32=saved["out_fp32"], lse=saved["lse"], **inputs)
+    dq, dk, dv = qsa_backward(dout, out=saved["out"], lse=saved["lse"], **inputs)
 
     q, k, v, do = (x.double() for x in (inputs["q"][:la], inputs["k"][:la, 0], inputs["v"][:la, 0], dout[:la]))
     lse = saved["lse"].double().t()[:la]
-    delta = (do * saved["out_fp32"][:la].double()).sum(-1)
+    delta = (do * saved["out"][:la].double()).sum(-1)
     a0 = la // 128 * 128
     p = torch.exp(torch.einsum("thd,jd->thj", q, k[a0:]) * scale - lse[..., None])
     ds = p * (torch.einsum("thd,jd->thj", do, v[a0:]) - delta[..., None])

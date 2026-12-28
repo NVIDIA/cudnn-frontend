@@ -7,6 +7,13 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import testing
 
+from ..epilogue_contract import (
+    BACKWARD_EPILOGUE_ATTRS as _BACKWARD_EPILOGUE_ATTRS,
+    SUPPORTED_BACKWARD_EPILOGUES,
+    SUPPORTED_UNARY_EPILOGUES,
+    UNARY_EPILOGUE_ATTRS as _UNARY_EPILOGUE_ATTRS,
+)
+
 _LOG2E = 1.4426950408889634
 _HALF_LOG2E = 0.7213475204444817
 _TWO_LOG2E = 2.8853900817779268
@@ -84,7 +91,7 @@ def _tan(x):
 
 # Stable module-level callables keep compile caches keyed by the semantic mode
 # string instead of a fresh function object created by each graph analysis.
-_EPILOGUE_OPS_WITHOUT_ATTRS = {
+_UNARY_EPILOGUE_OPS_WITHOUT_ATTRS = {
     "abs": cute.math.abs,
     "ceil": cute.math.ceil,
     "cos": cute.math.cos,
@@ -107,12 +114,6 @@ _EPILOGUE_OPS_WITHOUT_ATTRS = {
     "swish": _swish,
     "tan": _tan,
     "tanh": _tanh,
-}
-
-_EPILOGUE_ATTRS = {
-    "relu": frozenset(("negative_slope", "lower_clip", "upper_clip")),
-    "leaky_relu": frozenset(("negative_slope",)),
-    "swish": frozenset(("swish_beta",)),
 }
 
 
@@ -155,13 +156,16 @@ def _make_swish_epilogue(**kwargs):
     return op
 
 
-_EPILOGUE_OP_WITH_ATTRS_GETTERS = {
+_UNARY_EPILOGUE_OP_WITH_ATTRS_GETTERS = {
     "relu": _make_relu_epilogue,
     "leaky_relu": _make_leaky_relu_epilogue,
     "swish": _make_swish_epilogue,
 }
 
-SUPPORTED_EPILOGUES = frozenset(_EPILOGUE_OPS_WITHOUT_ATTRS) | frozenset(_EPILOGUE_OP_WITH_ATTRS_GETTERS)
+if frozenset(_UNARY_EPILOGUE_OPS_WITHOUT_ATTRS) | frozenset(_UNARY_EPILOGUE_OP_WITH_ATTRS_GETTERS) != SUPPORTED_UNARY_EPILOGUES or frozenset(
+    _UNARY_EPILOGUE_OP_WITH_ATTRS_GETTERS
+) != frozenset(_UNARY_EPILOGUE_ATTRS):
+    raise RuntimeError("templates.epilogue unary epilogue callables must match epilogue_contract")
 
 
 def _resolve_epilogue_op(
@@ -189,14 +193,14 @@ def _resolve_epilogue_op(
     return getter(**attrs)
 
 
-def get_epilogue_op(epilogue: str, epilogue_attrs: tuple[tuple[str, float], ...]):
+def get_unary_epilogue_op(epilogue: str, epilogue_attrs: tuple[tuple[str, float], ...]):
     """Return the CuTe elementwise callable for a graph epilogue."""
     return _resolve_epilogue_op(
         epilogue,
         epilogue_attrs,
-        _EPILOGUE_OPS_WITHOUT_ATTRS,
-        _EPILOGUE_ATTRS,
-        _EPILOGUE_OP_WITH_ATTRS_GETTERS,
+        _UNARY_EPILOGUE_OPS_WITHOUT_ATTRS,
+        _UNARY_EPILOGUE_ATTRS,
+        _UNARY_EPILOGUE_OP_WITH_ATTRS_GETTERS,
         "convolution epilogue",
     )
 
@@ -285,19 +289,16 @@ _BACKWARD_EPILOGUE_OPS_WITHOUT_ATTRS = {
     "tanh_backward": _tanh_backward,
 }
 
-_BACKWARD_EPILOGUE_ATTRS = {
-    "relu_backward": frozenset(("negative_slope", "lower_clip", "upper_clip")),
-    "leaky_relu_backward": frozenset(("negative_slope",)),
-    "swish_backward": frozenset(("swish_beta",)),
-}
-
 _BACKWARD_EPILOGUE_OP_WITH_ATTRS_GETTERS = {
     "relu_backward": _make_relu_backward_epilogue,
     "leaky_relu_backward": _make_leaky_relu_backward_epilogue,
     "swish_backward": _make_swish_backward_epilogue,
 }
 
-SUPPORTED_BACKWARD_EPILOGUES = frozenset(_BACKWARD_EPILOGUE_OPS_WITHOUT_ATTRS) | frozenset(_BACKWARD_EPILOGUE_OP_WITH_ATTRS_GETTERS)
+if frozenset(_BACKWARD_EPILOGUE_OPS_WITHOUT_ATTRS) | frozenset(_BACKWARD_EPILOGUE_OP_WITH_ATTRS_GETTERS) != SUPPORTED_BACKWARD_EPILOGUES or frozenset(
+    _BACKWARD_EPILOGUE_OP_WITH_ATTRS_GETTERS
+) != frozenset(_BACKWARD_EPILOGUE_ATTRS):
+    raise RuntimeError("templates.epilogue backward epilogue callables must match epilogue_contract")
 
 
 def get_backward_epilogue_op(epilogue: str, epilogue_attrs: tuple[tuple[str, float], ...]):
@@ -312,4 +313,4 @@ def get_backward_epilogue_op(epilogue: str, epilogue_attrs: tuple[tuple[str, flo
     )
 
 
-__all__ = ["SUPPORTED_BACKWARD_EPILOGUES", "SUPPORTED_EPILOGUES", "get_backward_epilogue_op", "get_epilogue_op"]
+__all__ = ["SUPPORTED_BACKWARD_EPILOGUES", "SUPPORTED_UNARY_EPILOGUES", "get_backward_epilogue_op", "get_unary_epilogue_op"]

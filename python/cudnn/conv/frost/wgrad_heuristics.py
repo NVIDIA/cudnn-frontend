@@ -45,13 +45,13 @@ def analyze_facts(graph):
         return None
 
 
-def _is_wgrad_candidate(config: ConvTileConfig, k: int, c: int, length: int, out_bits: int) -> bool:
+def _is_wgrad_candidate(config: ConvTileConfig, k: int, c: int, length: int) -> bool:
     """Filter CATALOG to legal wgrad tile configurations for the problem geometry."""
     target_k_bytes = 64 if length <= 256 else 128
     if config.cta_tile_k_bytes != target_k_bytes:
         return False
     # Epilogue TMEM/SMEM subtile divisibility constraint (matches check_config).
-    if config.cta_tile_m == 64 and ((config.cta_group == 2 and config.cta_tile_n % 64) or (config.cta_group == 1 and out_bits == 8 and config.cta_tile_n % 64)):
+    if config.cta_tile_m == 64 and config.cta_group == 2 and config.cta_tile_n % 64:
         return False
     target_group = 2 if k >= config.cta_tile_m * 2 and c >= 64 and length > 256 else 1
     if config.cta_group != target_group:
@@ -105,9 +105,7 @@ def _candidate_knobs(facts: WgradGraph, sm_count: int | None = None) -> list[dic
         return []
 
     active_sms = _sm_count() if sm_count is None else sm_count
-    out_dtype_name = _cudnn_to_frost_dtype_name(facts.weight.data_type)
-    out_bits = 8 * DTYPE_ITEMSIZE.get(out_dtype_name, 2)
-    candidates = [cfg for cfg in CATALOG if _is_wgrad_candidate(cfg, k, c, length, out_bits)]
+    candidates = [cfg for cfg in CATALOG if _is_wgrad_candidate(cfg, k, c, length)]
     if not candidates:
         return []
 

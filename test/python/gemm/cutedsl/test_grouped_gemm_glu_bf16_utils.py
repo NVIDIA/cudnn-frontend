@@ -19,6 +19,7 @@ def make_grouped_gemm_glu_bf16_problem(
     discrete: bool = False,
     b_major: str = "k",
     enable_bias: bool = False,
+    bias_dtype: torch.dtype = torch.bfloat16,
     alpha_values: tuple[float, ...] = (0.75, -1.25),
     scale: float = 0.125,
 ) -> dict[str, Any]:
@@ -60,7 +61,7 @@ def make_grouped_gemm_glu_bf16_problem(
                 (experts, n),
                 generator=generator,
                 device="cuda",
-                dtype=torch.bfloat16,
+                dtype=bias_dtype,
             )
             * scale
         ).t()

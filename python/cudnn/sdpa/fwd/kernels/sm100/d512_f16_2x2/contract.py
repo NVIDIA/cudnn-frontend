@@ -11,6 +11,9 @@ KERNEL_FILE = "sm100/d512_f16_2x2/kernel.py"
 QUERY_TILE = 64
 CTA_MMA = 2
 
+# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit): a plan serves any sign.
+RUNTIME_SCALE_SIGN = True
+
 
 def cluster_m(d_qk):
     return 2 if d_qk == 576 else 4

@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from cudnn.linear_attention.ops import gated_delta_product, gated_delta_product_open_chunk_size
+from cudnn.linear_attention.ops import gated_delta_product, gated_delta_product_open_chunk_size, gated_delta_product_window_limit
 from determinism_utils import assert_bitwise, assert_replays
 from linear_attention.determinism import LinearAttentionDeterminism, check_partitions, check_reference, pack, run, sequences
 
@@ -112,3 +112,58 @@ class TestGDP(LinearAttentionDeterminism):
         actual = assert_replays(fed, repeats=4)
         expected = run(self.variant, pack(samples), False, **STEP)
         assert_bitwise({"out": actual["out"]}, {"out": expected["out"]}, "slots vs one call")
+
+    @pytest.mark.L0
+    def test_call_invariant_window_calls(self):
+        """Window calls on ``open_chunk`` slots (``num_accepted_tokens``; BF16, fprop): three sequences prefilled to
+        tokens 21, 43 and 63 and decoded in windows of five drafts, of which the next call keeps one, three or all
+        tokens (a dropped draft is another token's rows), return for the kept tokens, in four executions from fresh
+        slots, the bytes of the one ``call_invariant`` call over the batch."""
+        samples = sequences(self.variant, (90, 110, 130), key_dim=128)
+        lengths = [sample["q"].shape[0] for sample in samples]
+        n = samples[0]["k"].shape[0] // lengths[0]
+        size = gated_delta_product_open_chunk_size(samples[0]["q"].shape[1])
+        indices = torch.tensor([2, 0, 3], dtype=torch.int32, device="cuda")
+        names = (("q", 1), ("k", n), ("v", n), ("g", 1), ("beta", n))
+
+        def fed():
+            pool = torch.zeros(4, *samples[0]["initial_state"].shape[1:], device="cuda")
+            pool[indices.long()] = torch.cat([sample["initial_state"] for sample in samples])
+            chunk = torch.zeros(4, size, dtype=torch.uint8, device="cuda")
+            at, kept, outs, first = [21, 43, 63], None, [[] for _ in samples], True
+            while first or any(a < length for a, length in zip(at, lengths)):
+                if first:
+                    tokens = [list(range(a)) for a in at]
+                    positions, counts, keep = [0, 0, 0], None, list(at)
+                else:
+                    limits = gated_delta_product_window_limit(at)
+                    rows = [min(6, limit, length - a) for limit, length, a in zip(limits, lengths, at)]
+                    keep = [min(k, r) for k, r in zip((1, 3, 6), rows)]
+                    tokens = [[a + j if j < k else (a + j + 11) % length for j in range(r)] for a, r, k, length in zip(at, rows, keep, lengths)]
+                    positions, counts = list(at), torch.tensor(kept, dtype=torch.int32, device="cuda")
+                ids = [torch.tensor(t, dtype=torch.int64, device="cuda") for t in tokens]
+                piece = [torch.cat([s[name].view(-1, r, *s[name].shape[1:])[i].flatten(0, 1) for s, i in zip(samples, ids)]) for name, r in names]
+                cu = torch.tensor([0] + [len(t) for t in tokens], dtype=torch.int32, device="cuda").cumsum(0, dtype=torch.int32)
+                out, _ = gated_delta_product(
+                    *piece,
+                    cu,
+                    n,
+                    initial_state=pool,
+                    state_indices=indices,
+                    open_chunk=chunk,
+                    positions=torch.tensor(positions, dtype=torch.int64, device="cuda"),
+                    num_accepted_tokens=counts,
+                    batch_invariant=True,
+                    call_invariant=True,
+                    plan_name="gdp_step_frost",
+                )
+                for parts, part, k in zip(outs, out.split([len(t) for t in tokens]), keep):
+                    parts.append(part[:k])
+                at = list(at) if first else [a + k for a, k in zip(at, keep)]
+                # a sequence that is done stays in the call without tokens, with the count it passed last
+                kept, first = ([1, 1, 1] if first else [k if t else old for k, t, old in zip(keep, tokens, kept)]), False
+            return {"out": torch.cat([part for parts in outs for part in parts]), "pool": pool, "open_chunk": chunk[:, :16]}
+
+        actual = assert_replays(fed, repeats=4)
+        expected = run(self.variant, pack(samples), False, **STEP)
+        assert_bitwise({"out": actual["out"]}, {"out": expected["out"]}, "kept window rows vs one call")
