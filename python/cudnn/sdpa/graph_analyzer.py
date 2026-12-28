@@ -224,9 +224,6 @@ class SdpaGraphFacts:
     # dtypes / layout
     dtype: Optional[Any] = None  # Q dtype as cudnn.data_type (None if unrecognized)
     uniform_dtype: bool = True  # K/V (and O, for half; O/dO too on the per-tensor FP8 backward) dtypes equal Q's
-    # Per-tensor FP8 backward only: E4M3 Q/K/V/O with an E5M2 dO, the node rounding dS to dO's dtype. ``uniform_dtype``
-    # is False for it, so a row serves this mix only by reading this fact.
-    fp8_hybrid: bool = False
     # Quantized graphs only: the half-precision operands (O; and dO_f16 / dQ /
     # dK / dV on the MXFP8 backward) share ``dtype_o``. Always True on half
     # graphs, where ``uniform_dtype`` already covers them.  On the per-tensor
@@ -508,6 +505,9 @@ class SdpaGraphFacts:
     build_workspace_limit: Optional[int] = None
     # Name of the device the facts describe (cudnn._device.device_info, cuDeviceGetName); keys the per-part split models.
     device_name: Optional[str] = None
+    # Per-tensor FP8 backward only: E4M3 Q/K/V/O with an E5M2 dO, the node rounding dS to dO's dtype. ``uniform_dtype``
+    # is False for it, so a row serves this mix only by reading this fact.
+    fp8_hybrid: bool = False
 
     def __post_init__(self):
         # Facts built directly with batch_invariant=True (not by the analyzer) name the default class.

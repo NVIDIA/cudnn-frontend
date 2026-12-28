@@ -358,8 +358,6 @@ class Capabilities:
     # half-precision gradients and do not produce these; a graph requesting
     # one (set_output(True)) is declined rather than left with garbage.
     amax_dgrad: bool = False
-    # Per-tensor FP8: also serve the HYBRID mix (``facts.fp8_hybrid``: E4M3 Q/K/V/O, E5M2 dO).
-    fp8_hybrid: bool = False
 
     # optional features a backward graph may request
     gqa: bool = False  # h_q != h_kv
@@ -498,6 +496,8 @@ class Capabilities:
     # "always": the row's kernels take no sink. "deterministic": the row's own dSink is not fixed-order, so the pass
     # replaces it only under ``use_deterministic_algorithm``.
     dsink_pass: str = ""
+    # Per-tensor FP8: also serve the HYBRID mix (``facts.fp8_hybrid``: E4M3 Q/K/V/O, E5M2 dO).
+    fp8_hybrid: bool = False
 
     def __post_init__(self) -> None:
         """Single normalization layer: legacy mask flags -> canonical band set."""
