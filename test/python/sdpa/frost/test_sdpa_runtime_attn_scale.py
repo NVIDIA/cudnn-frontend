@@ -300,6 +300,8 @@ DEVICE_SCALE_ROWS = (
     ("sdpa_fwd_sm120_f16_general", (120, 121), 128),
     ("sdpa_fwd_sm120_f16_general", (120, 121), 64),
     ("sdpa_fwd_sm120_d256_all_compute", (120, 121), 256),
+    ("sdpa_fwd_sm90_f16_three_wg", (90,), 128),
+    ("sdpa_fwd_sm90_f16_three_wg", (90,), 256),
 )
 
 
@@ -485,6 +487,9 @@ def test_device_resident_scale_rows():
     assert not rows["sdpa_fwd_sm100_bi"].capabilities.device_scale
     assert rows["sdpa_fwd_sm120_f16_general"].capabilities.device_scale
     assert rows["sdpa_fwd_sm120_d256_all_compute"].capabilities.device_scale
+    assert rows["sdpa_fwd_sm90_f16_three_wg"].capabilities.device_scale
+    # The SM90 batch-invariant class derived from the three-warpgroup row keeps a build-time scale.
+    assert not rows["sdpa_fwd_sm90_bi"].capabilities.device_scale
     # The SM120 rows beside the general body that do not load it, the batch-invariant class derived from it included.
     for name in ("sdpa_fwd_prefill_sm120", "sdpa_fwd_sm120_bi"):
         assert not rows[name].capabilities.device_scale, name
@@ -509,9 +514,13 @@ PAGED_CASES = {
     "prefill": ((37, 300, 1, 128), (37, 812, 64, 128), 16),
 }
 PAGED_ROWS = {
-    # engine: (device ccs, head dim, golden prefix, cases, whether a split plan must rank)
+    # row (the engine, "@d<head dim>" where one engine has several rows): (device ccs, head dim, golden prefix, cases,
+    # whether a split plan must rank)
     "sdpa_fwd_sm100_d128_single_q": ((100, 103), 128, "sdpa-fwd-sm100-single-q", ("decode", "mtp"), True),
     "sdpa_fwd_sm120_d256_all_compute": ((120, 121), 256, "sdpa-fwd-sm120-d256-all-compute", ("prefill", "mtp"), False),
+    "sdpa_fwd_sm90_f16_three_wg": ((90,), 128, "sdpa-fwd-sm90-three-wg", ("decode", "mtp", "prefill"), False),
+    # Exact D64 reaches the three-warpgroup body over paged K/V (FlashInfer's D64 batch prefill).
+    "sdpa_fwd_sm90_f16_three_wg@d64": ((90,), 64, "sdpa-fwd-sm90-three-wg-d64", ("decode", "prefill"), False),
 }
 
 
@@ -598,11 +607,12 @@ class _PagedThd:
         return g, pack, out, (pack[scale_t] if scale is None else None)
 
 
-def _paged_row(engine):
-    sms, d, prefix, _, must_split = PAGED_ROWS[engine]
+def _paged_row(row):
+    sms, d, prefix, _, must_split = PAGED_ROWS[row]
+    engine = row.partition("@")[0]
     if _SM not in sms:
         pytest.skip(f"{engine}: a device attn_scale is read on sm_{sms}; have sm_{_SM}")
-    return d, prefix, must_split
+    return engine, d, prefix, must_split
 
 
 def _ranked(g, engine):
@@ -614,12 +624,12 @@ def _ranked(g, engine):
 
 @requires_dsl
 @pytest.mark.L0
-@pytest.mark.parametrize("engine, case_id", [(e, c) for e, row in PAGED_ROWS.items() for c in row[3]])
-def test_paged_thd_device_scale(engine, case_id):
+@pytest.mark.parametrize("row, case_id", [(r, c) for r, spec in PAGED_ROWS.items() for c in spec[3]])
+def test_paged_thd_device_scale(row, case_id):
     """A device-scale row reads a device-resident attn_scale on FlashInfer's paged batch-prefill graph, through every ranked
     split of the row (the THD split hosts included), at each sign and at zero, and across CUDA Graph replays; the default
     plan of the device-scale graph is the default plan of the same graph at a float scale."""
-    d, _, must_split = _paged_row(engine)
+    engine, d, _, must_split = _paged_row(row)
     q_lens, kv_lens, page = PAGED_CASES[case_id]
     case = _PagedThd(q_lens, kv_lens, page, d=d)
 
@@ -667,22 +677,24 @@ def test_paged_thd_device_scale(engine, case_id):
 @requires_dsl
 @pytest.mark.L0
 @pytest.mark.parametrize(
-    "engine, case_id, scale",
+    "row, case_id, scale",
     [
         ("sdpa_fwd_sm100_d128_single_q", "decode", -(128**-0.5)),
         ("sdpa_fwd_sm100_d128_single_q", "mtp", 0.0),
         ("sdpa_fwd_sm120_d256_all_compute", "mtp", -0.0625),
         ("sdpa_fwd_sm120_d256_all_compute", "prefill", 0.0),
+        ("sdpa_fwd_sm90_f16_three_wg", "decode", -(128**-0.5)),
+        ("sdpa_fwd_sm90_f16_three_wg@d64", "prefill", 0.0),
     ],
-    ids=["single_q-decode-negative", "single_q-mtp-zero", "d256-mtp-negative", "d256-prefill-zero"],
+    ids=["single_q-decode-negative", "single_q-mtp-zero", "d256-mtp-negative", "d256-prefill-zero", "three_wg-decode-negative", "three_wg-d64-prefill-zero"],
 )
-def test_paged_thd_device_scale_determinism(engine, case_id, scale):
+def test_paged_thd_device_scale_determinism(row, case_id, scale):
     """Repeatability of a device-scale row's first ranked split plan (its first plan where none splits) with a device-resident
     attn_scale: raw-byte replays under concurrent work into fresh outputs, the FP64 reference at the bound scale, and the
     golden. These rows' split counts follow the batch, so batch invariance is outside their contract."""
     import determinism_utils as det
 
-    d, prefix, must_split = _paged_row(engine)
+    engine, d, prefix, must_split = _paged_row(row)
     q_lens, kv_lens, page = PAGED_CASES[case_id]
     case = _PagedThd(q_lens, kv_lens, page, d=d)
     g, pack, out, value = case.graph()

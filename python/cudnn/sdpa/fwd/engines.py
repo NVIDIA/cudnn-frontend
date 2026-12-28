@@ -3598,6 +3598,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             return "a device-resident attn_scale is not wired with the bias / kv_mask arms"
         if ga.device_scale(facts) and (_low_bit_kv(capabilities, facts) or _has_kv_descale(facts)):
             return "a device-resident attn_scale is not wired with FP8 / NVFP4 K/V or K/V descales under half Q"
+        if ga.device_scale(facts) and (facts.has_score_max or facts.has_score_sum_exp) and capabilities.sm_lo == 90:
+            return "a device-resident attn_scale is not wired with the SM90 score_max / score_sum_exp outputs"
 
     if facts.has_score_max or facts.has_score_sum_exp:
         if facts.thd and not capabilities.score_stats_thd:
@@ -7613,6 +7615,8 @@ def _sm90_specs():
                 # FP8 K/V widened by the producer warpgroup, per-tensor descales (the owner's mismatch keeps pages of at
                 # least 8 tokens and no bias).
                 kv_descales=frozenset({"tensor"}),
+                # A device-resident attn_scale over half K/V without bias or score outputs (any sign).
+                device_scale=True,
             )
         else:
             dim = 64 if owner is _sm90_d64_owner else 128
@@ -7678,6 +7682,7 @@ def _sm90_specs():
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
         score_max=False,
         score_sum_exp=False,
         score_stats_thd=False,

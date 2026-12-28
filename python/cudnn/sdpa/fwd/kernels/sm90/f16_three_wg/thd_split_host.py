@@ -52,6 +52,7 @@ def host_thd_split(
     sf_v_ptr: Optional[cute.Pointer],
     sf_k_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]],
     sf_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]],
+    attn_scale_ptr: Optional[cute.Pointer],
     kernel: cutlass.Constexpr,
     d_qk: cutlass.Constexpr[int],
     d_v: cutlass.Constexpr[int],
@@ -61,7 +62,8 @@ def host_thd_split(
     """THD split: the SM90 tile writes compact ``[split, token, head, D]`` partials (storage
     dtype O, natural-log FP32 Stats) in the binder's partial regions, then the shared packed
     combine folds sinks and the Stats base and writes the final rows at their origins. ``o_scale`` (FP8 K/V's V
-    descale, None unless compiled in) reaches the batch-invariant fixup, which applies it before the one rounding."""
+    descale, None unless compiled in) reaches the batch-invariant fixup, which applies it before the one rounding.
+    ``attn_scale_ptr`` (a device-scale plan's FP32 scale, else None) reaches the tile's launch."""
     b, qh, _, tq, _, _ = problem_size
     tokens, heads = cutlass.Int64(tq), cutlass.Int64(qh)
     host(
@@ -99,6 +101,7 @@ def host_thd_split(
         sf_v_ptr,
         sf_k_strides,
         sf_v_strides,
+        attn_scale_ptr,
         kernel,
         d_qk,
         d_v,
