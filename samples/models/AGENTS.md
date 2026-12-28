@@ -29,7 +29,10 @@ A forced count is a stop rule, not a filter on the output. While a count of new 
 seeded run, the performance mode) the end tokens are kept out of the token choice -- the model's choice and a drafter's
 proposals alike, and the same way in the reference stack of the checks -- so the forced tokens hold no end token and
 nothing is decoded past one. It has no flag and no field of a request body, it keeps no other id out, and where no count
-is forced the choice is among every id.
+is forced the choice is among every id. Leaving the end tokens out of a drafter's proposals is the sample's own part of
+the rule: it changes no token of a run and can raise the drafted tokens a step keeps, and a report with draft tokens
+says so in `protocol.stop_rule`. Host tests: `test/python/misc/test_model_samples_stop.py`, and in
+`test_model_samples_text.py` the program on a checkpoint, open-ended to its end token and forced past none.
 
 ## Rules
 

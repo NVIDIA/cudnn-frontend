@@ -478,11 +478,13 @@ def _on_chains(model):
     return {block: [replace(next(row for row in rows if "reference" in row.stacks), stack=configs.EVERY)] for block, rows in model.provider_table.items()}
 
 
-def _session(monkeypatch, calls, drafted=3, new=12, prompt=4, defect="", entries=("draft.activation_quantize",), page=None):
+def _session(monkeypatch, calls, drafted=3, new=12, prompt=4, defect="", entries=("draft.activation_quantize",), page=None, ends=None):
     """A plain session and a session with a drafter on its weights -- the stack ``native`` on the CPU, the tiny geometry,
     the model's blocks on their chains and the blocks ``entries`` of the drafter on the stand-in entry -- both loaded;
     the prompt; the plain run's new tokens.  ``page``: the attention preparation of the drafter's plans asks for a cache
-    in pages of that many positions, as the adapter of a kernel that writes a pool does."""
+    in pages of that many positions, as the adapter of a kernel that writes a pool does.  ``ends``: the end tokens of
+    the text side, and both sessions are told to keep them out of the token choice, as the program tells the sessions
+    of a run that forces its count of new tokens."""
     import cudnn
 
     from model_samples import Session, TextIO
@@ -498,6 +500,9 @@ def _session(monkeypatch, calls, drafted=3, new=12, prompt=4, defect="", entries
     drafter.provider_table = _served_table(drafter, entries)
     text = TextIO.synthetic(model.geometry.vocab)
     common = dict(sequences=1, stack="native", device="cpu", capacity=prompt + new + drafted)
+    if ends is not None:
+        text.eos_ids = tuple(int(i) for i in ends)
+        common["end_tokens_out"] = True
     plain = Session(model, text, **common)
     session = Session(model, text, share=plain, draft_tokens=drafted, drafter=drafter, **common)
     if page is not None:
@@ -1012,6 +1017,45 @@ def test_the_kernel_check_lists_the_launch_in_front_of_a_token_choice_that_keeps
     chains = _session(monkeypatch, [])[1]
     assert chains.draft_plan.rows["draft.token_choice"].key != "fe.row_argmax_decode"
     assert census.passes(chains.draft_plan, chains.drafter, 3, kept_out=True) == census.passes(chains.draft_plan, chains.drafter, 3)
+
+
+def test_a_session_hands_the_kernel_check_its_own_word_about_the_drafters_proposals(monkeypatch):
+    """The sites a session's traced pass is held against are the session's own statement: one that keeps an end token out
+    of its drafter's proposals -- told so, with an end token in the list its drafter's head is cut to -- makes the launch
+    in front of every token choice of a pass, and the sites of its traced pass list it in every pass.  A session that
+    was not told lists none, and neither does one that was told and whose list holds no end token: it makes no such
+    launch, so its kernel check allows none."""
+    from model_samples import census
+
+    entries = ("draft.activation_quantize", "draft.token_choice")
+
+    def traced_passes(ends):
+        _, session, prompts, stream = _session(monkeypatch, [], entries=entries, ends=ends)
+        _loop(session, prompts, stream)
+        session.trace(2, records=True)  # on the CPU nothing is observed: what the pass would be held against is kept
+        assert session.traced is not None and session.traced.missing
+        count = session.draft_tokens * session.drafter.calls_per_pass()
+        assert session.traced.sites[count:] == census.expected(session.plan, session.model)
+        return session, session.traced.sites[:count]
+
+    untold, bare = traced_passes(None)
+    assert untold.end_tokens_out is False and untold.draft_kept_out is None
+    listed = untold.draft_weights.head_ids.tolist()
+    inside, outside = listed[0], next(index for index in range(untold.model.geometry.vocab) if index not in set(listed))
+
+    told, sites = traced_passes((inside,))
+    assert told.end_tokens_out is True and told.draft_kept_out is not None
+    assert told.draft_weights.head_ids[told.draft_kept_out[0].nonzero().flatten()].tolist() == [inside]
+    assert sites == census.passes(told.draft_plan, told.drafter, 3, first=told.draft_first_plan, kept_out=True)
+    choice = [index for index, site in enumerate(sites) if site.block == "draft.token_choice"]
+    assert choice == [17, 35, 53] and all(sites[index].kernels[1] is census.CHOICE_LOGITS for index in choice), "the launch, listed in every pass"
+    assert [[kernel.relation for kernel in sites[index].kernels] for index in choice] == [["exact", "host"], ["exact", "host"], ["exact", "host", "host"]]
+    assert bare == census.passes(untold.draft_plan, untold.drafter, 3, first=untold.draft_first_plan)
+    assert [[kernel.relation for kernel in bare[index].kernels] for index in choice] == [["exact"], ["exact"], ["exact", "host"]], "the window alone"
+
+    nothing, none = traced_passes((outside,))
+    assert nothing.end_tokens_out is True and nothing.kept_out is not None and nothing.draft_kept_out is None, "the list holds no end token"
+    assert none == bare, "no launch is made in front of the drafter's token choice, and none is listed"
 
 
 def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):

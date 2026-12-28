@@ -12,9 +12,13 @@ so the N forced tokens hold no end token and nothing is decoded past one.
 * A plain run of the reduced seeded model on the CPU, through the sample's own loop function, on a schedule whose answer
   holds the end token where the choice is among every id: the forced run makes its N tokens, none of them an end token,
   equal to that answer up to the first position where it chose the end token; the head's logits stay as the head wrote
-  them and name the end token there; the run's checks against the reference stack pass, which chooses the same way.
+  them and name the end token there; the run's checks against the reference stack hold with every token equal: the
+  reference chooses the same way.  On route ``prompt-pass`` the first new token is a prompt pass's choice, and is no
+  end token either.
 * The token check of such a run decides a step by the reference's margin among the ids a token was chosen from.
-* The same with draft tokens: the seeded drafter proposes no end token and the kept tokens hold none.
+* The same with draft tokens: the seeded drafter proposes no end token and the kept tokens hold none.  Keeping the end
+  tokens out of the proposals is the sample's own part of the rule: without it the tokens are the same and the drafter
+  proposes an end token, which no step keeps.
 * Where no count is forced nothing changes: the choice is among every id, the token choice is handed the head's own
   logits, no launch is added, and an end token ends the sequence.
 * The program has no flag for it, and the documents of the sample say what a forced count does.
@@ -85,11 +89,13 @@ def _prompts(text, sequences):
     ]
 
 
-def _plain(text, rule, sequences=2, capacity=40):
-    """A loaded session of the reference stack on the CPU, built for ``rule`` as the program builds the sessions of a run."""
+def _plain(text, rule, sequences=2, capacity=40, route="decode-step"):
+    """A loaded session of the reference stack on the CPU, built for ``rule`` as the program builds the sessions of a run;
+    ``route``: how it feeds a prompt (``--prompt-route``)."""
     from model_samples import Session
 
-    session = Session(_tiny_model(), text, sequences=sequences, stack="reference", device="cpu", capacity=capacity, end_tokens_out=rule.end_tokens_out)
+    common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity, prefill=route)
+    session = Session(_tiny_model(), text, end_tokens_out=rule.end_tokens_out, **common)
     session.plan_table()
     session.load()
     return session
@@ -142,7 +148,9 @@ def test_a_forced_count_keeps_the_end_token_out_of_a_plain_run_and_of_its_refere
     among every id, 12 tokens, of which token 5 of sequence 0 is declared the end token.  A forced count of 12 then makes
     12 tokens of every sequence with no end token among them, equal to that answer up to the first position where it
     chose the end token; at that position the head's logits -- untouched, finite -- still name the end token as their
-    largest and the run took another id.  The run's checks pass: the reference stack chooses the same way."""
+    largest and the run took another id.  The run's checks hold with every token equal to the reference stack's: the
+    reference of the checks, built on the session's weights, chooses the same way -- one that chose among every id would
+    take the end token at that step and differ there."""
     from model_samples import StopRule, tie_out
 
     sample = _sample_script(monkeypatch)
@@ -181,7 +189,37 @@ def test_a_forced_count_keeps_the_end_token_out_of_a_plain_run_and_of_its_refere
     err = capsys.readouterr().err
     assert ok and judged == 0 and again == produced, err
     tokens = [line for line in err.splitlines() if line.strip().startswith("tokens")]
-    assert tokens and "greedy tokens equal to the reference stack's" in tokens[0] and tokens[0].rstrip().endswith(("PASS", "REPORTED")), tokens
+    steps = 2 * (prompt_tokens + NEW - 1)  # every step of both sequences: the prompt's and the forced ones behind the first new token
+    assert tokens and " ".join(tokens[0].split()).startswith(f"tokens {steps} of {steps} greedy tokens equal to the reference stack's; "), tokens
+    assert tokens[0].rstrip().endswith("PASS"), tokens
+
+
+def test_the_first_new_token_of_a_prompt_pass_is_no_end_token_either(monkeypatch):
+    """Route ``prompt-pass``: the first new token of a request is the choice of a prompt pass, not of a decode step.  The
+    schedule: the first new token of sequence 0, of a choice among every id, is declared the end token.  The forced run
+    on that route then starts with another id, holds no end token, and makes the tokens of the same request on the
+    route ``decode-step``, whose every choice is a decode step's."""
+    from model_samples import StopRule, tie_out
+
+    sample = _sample_script(monkeypatch)
+    nowhere = _text(())
+    prompts = _prompts(nowhere, 2)
+    open_rule = StopRule(nowhere.eos_ids, force_tokens=NEW)
+    free = _plain(nowhere, open_rule, route="prompt-pass")
+    _, _, answer, _ = sample._decode(free, nowhere, open_rule, prompts, tie_out, check=False, checked_steps=None)
+    end = answer[0][0]
+
+    text = _text((end,))
+    rule = StopRule(text.eos_ids, force_tokens=NEW)
+    made = {}
+    for route in ("prompt-pass", "decode-step"):
+        session = _plain(text, rule, route=route)
+        assert session.end_tokens_out and session.kept_out is not None
+        _, _, made[route], _ = sample._decode(session, text, rule, prompts, tie_out, check=False, checked_steps=None)
+    produced = made["prompt-pass"]
+    assert [len(ids) for ids in produced] == [NEW, NEW] and all(end not in ids for ids in produced), "the forced count, with no end token"
+    assert produced[0][0] != end == answer[0][0], "the first new token: the prompt pass took another id than the end token"
+    assert produced == made["decode-step"], "the same tokens on both routes"
 
 
 def test_the_reference_of_a_runs_checks_chooses_as_the_run_does_and_a_reference_that_does_not_is_seen():
@@ -258,7 +296,7 @@ def test_a_forced_count_keeps_the_end_tokens_out_of_the_drafters_proposals_and_o
     sample = _sample_script(monkeypatch)
     drafted = 3
 
-    def run(text, rule):
+    def run(text, rule, proposals_too=True):
         model = _tiny_model()
         prompt = _prompts(text, 1)[0]
         common = dict(sequences=1, stack="reference", device="cpu", capacity=int(prompt.numel()) + NEW + drafted, end_tokens_out=rule.end_tokens_out)
@@ -267,6 +305,8 @@ def test_a_forced_count_keeps_the_end_tokens_out_of_the_drafters_proposals_and_o
         plain.plan_table([session])
         plain.load()
         session.load()
+        if not proposals_too:  # the model's choice alone: the drafter reads its head's logits as they are
+            session.draft_kept_out = None
         produced, kept, _ = sample._speculate(session, text, rule, prompt, sampling, None, serving_options.TextSink(), traced=False, later=[])
         proposals = session.record.proposals[: session.record.count].reshape(-1).tolist()
         return plain, session, prompt, produced, kept, proposals
@@ -299,6 +339,13 @@ def test_a_forced_count_keeps_the_end_tokens_out_of_the_drafters_proposals_and_o
     checks = tie_out.speculative_checks(session, plain)
     assert checks.ok, checks.text()
     assert bool(torch.isfinite(session.record.logits[: session.record.count].float()).all())
+    # the drafter's part is the sample's own: with the model's choice alone the run makes the same tokens, and the drafter
+    # proposes an end token, which the model's choice never equals -- so the step that holds it keeps nothing behind it
+    _, alone, _, same, kept_alone, raw = run(text, rule, proposals_too=False)
+    assert alone.kept_out is not None and alone.draft_kept_out is None
+    assert same == produced, "the tokens of a forced run do not depend on what the drafter may propose"
+    assert raw[0] == drafted_id, "left alone the drafter proposes an end token"
+    assert kept_alone[0] == 0, "a proposed end token is never kept"
 
 
 def test_nothing_changes_where_no_count_is_forced(monkeypatch, capsys):
@@ -378,4 +425,6 @@ def test_the_program_has_no_flag_for_it_and_the_documents_say_what_a_forced_coun
         assert said in document, f"{name} says what a forced count does"
         assert "ignoring the end token" not in document and "end token ignored" not in document and "end token is ignored" not in document, name
     assert "A forced count is a stop rule, not a filter on the output" in guide
+    for name, document in (("qwen_dense/README.md", family), ("README.md", area), ("AGENTS.md", guide)):
+        assert "proposals is the sample's own part of the rule" in document, f"{name} says which part of the rule is the sample's own"
     assert f"`--force-tokens N` | `32` without `--model`, off with it | decode exactly N tokens per sequence, none of them an end token: {said}" in family

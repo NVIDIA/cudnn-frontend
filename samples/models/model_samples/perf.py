@@ -105,7 +105,10 @@ WIDTH = 110  # of the screen: no line is wider
 #: what that did with the end tokens is the session's: one that keeps them out of the token choice (``Session(end_tokens_out=True)``,
 #: what the program builds for a forced count) made no end token, and any other ignored the end token and decoded past it
 KEPT_OUT, IGNORED = "forced, end tokens kept out of the token choice", "forced"
-STOP_WORDS = {KEPT_OUT: "end tokens kept out", IGNORED: "end token ignored"}
+#: of the mode with draft tokens (``perf_draft``): such a session keeps them out of its drafter's proposals as well.  That part
+#: is the sample's own: it changes no token of a request, and a step can keep more drafted tokens than under the model's choice alone
+KEPT_OUT_OF_PROPOSALS = KEPT_OUT + " and of the drafter's proposals"
+STOP_WORDS = {KEPT_OUT: "end tokens kept out", KEPT_OUT_OF_PROPOSALS: "end tokens kept out", IGNORED: "end token ignored"}
 ORIENTATION, CONTROLLED = "orientation", "controlled"
 PASS, FAIL, NOT_OBSERVED = census.PASS, census.FAIL, census.NOT_OBSERVED
 GIB = 2.0**30

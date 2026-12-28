@@ -9089,8 +9089,9 @@ def test_the_performance_mode_with_draft_tokens_to_its_last_line(monkeypatch, ca
     assert data["schema"] == "model-sample-performance-draft/1" and data["environment"]["stack"] == "native" and data["checks"]["kernels"] == "PASS"
     assert data["record"]["class"] == "orientation" and "launched from Python" in data["record"]["reasons"] and not data["record"]["performance_claim_eligible"]
     assert (data["protocol"]["draft_tokens"], data["protocol"]["acceptance"], data["protocol"]["traced_steps"]) == (3, "scheduled", 4)
-    # the program built both sessions of the run for its forced count: the report says so, as its screen line above does
-    assert data["protocol"]["stop_rule"] == "forced, end tokens kept out of the token choice"
+    # the program built both sessions of the run for its forced count: the report says so, as its screen line above does,
+    # and names the drafter's proposals: leaving the end tokens out of them is the sample's own part of the rule
+    assert data["protocol"]["stop_rule"] == "forced, end tokens kept out of the token choice and of the drafter's proposals"
     assert len(data["model"]["drafter_served_by"]) == 13 and data["model"]["drafter_served_by"]["draft.silu_mul"] == "torch_ref.silu_mul"
     assert data["statistics"]["decode_rate"]["value"] is None and str(tmp_path) not in written.read_text()
 

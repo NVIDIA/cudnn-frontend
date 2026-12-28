@@ -8,7 +8,10 @@ A **step** of such a run is the drafter's passes, one verify step of the model a
 tokens the model would have chosen itself and one more, so a step yields between one new token and one more than the
 count of draft tokens.  A **timed request** is one prompt from a zero state, its first new token, then steps until the
 request holds the mode's count of new tokens (the program's sessions keep the end tokens out of the token choice, the
-model's and the drafter's proposals alike: none of its tokens is one; ``protocol.stop_rule``).  The program makes the checked request first --
+model's and the drafter's proposals alike: none of its tokens is one; ``protocol.stop_rule``).  Keeping them out of
+the proposals is the sample's own part of the rule: it changes no token of a request, and a step can keep more drafted
+tokens than where the model's choice alone leaves them out, because a proposal that could never be kept is not made --
+which the field says beside every rate of this report.  The program makes the checked request first --
 the request of an ordinary run with draft tokens, with every check of such a run but the kernel check, and no profiler
 pass -- and then hands the session to ``run``, which makes, in this order:
 
@@ -526,7 +529,8 @@ def run(
             "warmup_new_tokens": len(requests[0].ids),
             "new_tokens": limit,
             "timed_requests": protocol.requests,
-            "stop_rule": perf.KEPT_OUT if session.end_tokens_out else perf.IGNORED,  # of the forced count, as the plain mode's report says it
+            # of the forced count, as the plain mode's report says it -- and that the drafter's proposals leave the end tokens out too
+            "stop_rule": perf.KEPT_OUT_OF_PROPOSALS if session.end_tokens_out else perf.IGNORED,
             "traced_steps": len(session.traced.steps or []) if session.traced is not None else 0,
             "launch_path": path,
             "launch_path_note": note,
