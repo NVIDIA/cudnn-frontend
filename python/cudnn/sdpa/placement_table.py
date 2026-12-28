@@ -3369,6 +3369,20 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "window", False, "gqa", True): Entry(
         "always", None, "sm90_d64_decode_pack_split_20261201"
     ),
+    # study sm90_d512_paged_prefill_20261228 (H200, cuDNN 9.24.0.43 + 9.30.0.32 pooled fit, 9.29.0.40 scored; paged d512 context
+    # prefill, GQA and MLA head pairs; 100 train cells, a 48-cell holdout at fresh head pairs scored once per backend). FROST runs
+    # 0.19-0.23 of the backend on the holdout with no loser on any backend.
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (512, 512), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm90_d512_paged_prefill_20261228"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (512, 512), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
+        "always", None, "sm90_d512_paged_prefill_20261228"
+    ),
+    # study sm90_d64_sink_mtp_20261228 (H200, cuDNN 9.24.0.43 + 9.30.0.32 pooled fit, 9.29.0.40 scored; dense d64 GQA MTP with a
+    # sink, s_q 2-4, keys up to 131k; 320 train cells, a 96-cell holdout at fresh head pairs scored once per backend). FROST runs
+    # 0.11-0.16 of the backend on the holdout with no loser on any backend.
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "causal_br", True, "gqa", False): Entry("always", None, "sm90_d64_sink_mtp_20261228"),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "causal_br", True, "gqa", True): Entry("always", None, "sm90_d64_sink_mtp_20261228"),
     # study sm90_paged_verify_window_sink_20261228 (H200, cuDNN 9.24.0.43 + 9.30.0.32 pooled fit, 9.29.0.40 scored; paged padded-Q
     # spec-decode verify, page 16: d128 windowed and d64 windowed with a sink, 240 / 160 train cells, 32-cell holdouts at fresh head
     # pairs scored once per backend). FROST's split verify plans lead: holdout changed cells at 0.20-0.34 of the default. The d128
