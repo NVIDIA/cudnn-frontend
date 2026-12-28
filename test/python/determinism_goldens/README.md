@@ -16377,8 +16377,8 @@ At revision `9b3e7bcd9`, the command below from `test/python` passed 24 cases
 with 40 deselected for each combination of CuTe DSL 4.8.0, 4.8.1 and 4.9.0
 with the CUDA 12.9 and 13.4 compilers. Each run used a separate process
 and cache on NVIDIA B300, driver 580.173.02, PyTorch 2.12.1+cu130, CUDA 13.0,
-NVRTC 13.0.88 and cuDNN 9.20.0. The `_cutlass_ir.cu12` and `_cutlass_ir.cu13`
-extensions both ran with CUDA 13 PyTorch.
+NVRTC 13.0.88 and cuDNN 9.20.0. All six runs used the CUDA 13 build of
+PyTorch. CUDA 12 coverage was limited to the CuTe DSL compiler.
 
 Persistent DualPack and both direct and indirect RepackSaved
 matched the separate grouped reorder kernel. Each matched its cold result
