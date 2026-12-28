@@ -53,8 +53,8 @@ def uniform(shape, width, center=0.0, dtype=torch.float32):
 
 
 def golden_samples(lengths, heads, zero_state=False):
-    """``sequences`` in the ``call_invariant`` domain with every operand redrawn by ``uniform``: ``randn``, ``log`` and
-    a vectorized norm round differently between host CPUs, and a stored input hash must not depend on the host."""
+    """``sequences`` in the ``call_invariant`` domain with every operand redrawn by ``uniform``: the host's ``log`` rounds
+    differently between CPUs, and a stored input hash must not depend on a host math routine."""
     samples = sequences("gdp", lengths, heads=heads, key_dim=128)
     for index, sample in enumerate(samples):
         with torch.random.fork_rng(devices=[]):
@@ -316,6 +316,9 @@ class TestGDP(LinearAttentionDeterminism):
         expected = run(self.variant, inputs, False, **STEP)
         check_reference(self.variant, inputs, expected, False)
         assert_bitwise({"out": actual["out"]}, {"out": expected["out"]}, "kept window rows vs one call")
+        slots, chunk = slot_calls(samples, [[90, 110, 130]], torch.tensor([2, 0, 3], dtype=torch.int32, device="cuda"), 4)
+        kept = {"pool": actual["pool"], "open_chunk": actual["open_chunk"]}
+        assert_bitwise(kept, {"pool": slots["pool"], "open_chunk": chunk[:, :16]}, "window calls vs one prefill of the slots")
         assert_golden(f"gdp-window-h{heads}-fprop", inputs, actual)
 
     @pytest.mark.L0
@@ -385,7 +388,8 @@ class TestGDP(LinearAttentionDeterminism):
         expected = fed(stored=False)
         check_reference(self.variant, inputs, expected, False)
         assert_bitwise({name: actual[name] for name in expected}, expected, "with train_states vs without")
-        assert (actual["train_states"][-2:] == -7.25).all(), "rows behind the last sequence's were written"
+        used = sum(-(-sample["q"].shape[0] // 64) for sample in samples)
+        assert (actual["train_states"][used:] == -7.25).all(), "rows behind the last sequence's were written"
         assert_golden(f"gdp-train-states-h{heads}-fprop", inputs, actual)
 
     @pytest.mark.L0
@@ -435,4 +439,9 @@ class TestGDP(LinearAttentionDeterminism):
         whole = model.stateless(torch.cat(rows), lengths)
         block_reference(model, rows, whole)
         assert_bitwise({"out": actual["out"]}, {"out": call_order(whole.split(lengths))}, "prefill and decode on slots vs stateless call")
+        for buffer in (model.state, model.open_chunk, model.conv_state):
+            buffer.zero_()
+        model.call(torch.cat(rows), lengths, slots, [0, 0, 0])
+        rows_left = {"state": actual["state"], "conv_state": actual["conv_state"]}
+        assert_bitwise(rows_left, {"state": model.state, "conv_state": model.conv_state}, "prefill and decode vs one prefill of the slots")
         assert_golden(f"gdp-block-decode-h{heads}-fprop", {"x": ordered, **dict(zip(block.NAMES[2:], model.weights))}, actual)

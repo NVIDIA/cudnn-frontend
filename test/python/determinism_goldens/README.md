@@ -18,22 +18,22 @@ the suite already holds, and only then looks up its record, so a mismatch reads 
 | `test_call_invariant_golden` | `gdp-call-invariant-h{2,24}-fprop` | lengths 65, 17, 3, 192, 22; each sequence alone | `O`, final state |
 | `test_call_invariant_state_pool_golden` | `gdp-call-invariant-pool-h{2,24}-fprop` | the pool form (`state_indices`) against the stateless call; an unnamed row keeps its fill | `O`, the pool |
 | `test_call_invariant_open_chunk_golden` | `gdp-open-chunk-h{2,24}-fprop` | a prefill to tokens 101, 64, 3 and six one-token calls: `O` against the one call; `O`, pool and live slot bytes against one prefill of the slots | `O`, the pool, the slots' live bytes |
-| `test_call_invariant_window_golden` | `gdp-window-h{2,24}-fprop` | window calls (`num_accepted_tokens`): kept rows against the one call | kept `O`, the pool, the slots' headers |
+| `test_call_invariant_window_golden` | `gdp-window-h{2,24}-fprop` | window calls (`num_accepted_tokens`): kept rows against the one call; pool and headers against one prefill of the slots | kept `O`, the pool, the slots' headers |
 | `test_call_invariant_long_rows_golden` | `gdp-long-rows-h2-fprop` | 8300 tokens on rows of the long size: a prefill to 8190, six one-token calls across 8192, the rest; against the one call and one prefill of the slot | `O`, the pool, the slot's live bytes |
 | `test_call_invariant_span_golden` | `gdp-span-h2-fprop` | span calls (`positions`, `open_piece`) cut at 4096 and 8192 against the one call; carry rows against a slot's | `O`, the carried state, the piece |
-| `test_call_invariant_train_states_golden` | `gdp-train-states-h{2,24}-fprop` | `O` and the final state against the call without the buffer; the spare rows keep their fill | `O`, final state, the buffer |
+| `test_call_invariant_train_states_golden` | `gdp-train-states-h{2,24}-fprop` | `O` and the final state against the call without the buffer; the rows behind the stored ones keep their fill | `O`, final state, the buffer |
 | `test_block_prefill_golden` | `gdp-block-prefill-h{2,24}-fprop` | a packed prefill on slots against the stateless call | `out`, state and convolution rows |
-| `test_block_decode_golden` | `gdp-block-decode-h{2,24}-fprop` | a prefill and six one-token calls against the stateless call | `out`, state and convolution rows |
+| `test_block_decode_golden` | `gdp-block-decode-h{2,24}-fprop` | a prefill and six one-token calls against the stateless call; state and convolution rows against one prefill of the slots | `out`, state and convolution rows |
 
-Host dependence of the shared inputs. `sequences()` draws the log gate as `uniform_(lo, 1).log()` on the host, and
-the host's `log` rounds differently between CPUs: a first recording of these cases held another hash for `g` (and
-other output bytes with it) on Intel Xeon 8570 hosts than on AMD EPYC 9124 / 9335 hosts. The runtime key holds no
-host field, so a record made from such inputs fails as a mismatch, instead of skipping, on a host with the same GPU
-and software and another CPU. Every committed linear-attention record made through `gen_gates` (`gdp`, `kda`, `gdn2`,
-`gdn` and any other family it serves) carries this; it is left as it is here, and no default-form record (`gdp-fprop`, `gdp-bprop`) is added for the
-runtimes below. The new cases redraw every hashed operand from `torch.rand` and separately rounded operations
-(`golden_samples`, `block_model`: no `randn`, `log` or host-side norm), checked on the two AMD and two Intel CPU
-models of the nodes below; a host that is not x86-64 was not tried.
+Host dependence of the shared inputs. `sequences()` draws the log gate as `uniform_(lo, 1).log()` on the host, and the
+host's `log` rounds differently between CPUs: a first recording of these cases held another hash for `g` (and other
+output bytes with it) on Intel Xeon 8570 hosts than on AMD EPYC 9124 / 9335 hosts. The runtime key holds no host
+field, so a record made from such inputs fails as a mismatch, instead of skipping, on a host with the same GPU and
+software and another CPU. Every committed linear-attention record made through `gen_gates` (`gdp`, `kda`, `gdn2`,
+`gdn` and any other family it serves) carries this; it is left as it is here, and no default-form record (`gdp-fprop`,
+`gdp-bprop`) is added for the runtimes below. The new cases redraw every hashed operand from `torch.rand` and
+separately rounded operations (`golden_samples`, `block_model`: no `randn`, `log` or host-side norm), checked on the
+two AMD and two Intel CPU models of the nodes below; a host that is not x86-64 was not tried.
 
 Records, sixteen files each: `490be6607fba271d` (B100, driver API 13.4), `c229b2d1f5f3e225` (B100, driver API 13.5),
 `1c95a149849b36ae` (B200), `3a560d93e10b7383` (B300), `586d1da0b965ac0b` (R100, 216 SMs), `684f194a3bb7c1a3` (R100,
@@ -62,8 +62,7 @@ the new cases skip at the lookup after every check in front of it passed (B100 b
 this change's test files over a 1.36.0 package built from `develop` (`36ce689f7`). Not covered: 24 heads on the two
 cases past 8192 tokens (two heads keep them cheap), the block's `open_chunk` rows, its window and span calls, its
 `saved` record and its calls on rows of the long size, a write of zeros to the block's unused slot (its buffers start
-at zero), FP16; the window record does not compare the pool and headers
-with another path. Unsupported: the backward (declined), window calls on rows of the long size (declined), SM90.
+at zero), FP16. Unsupported: the backward (declined), window calls on rows of the long size (declined), SM90.
 
 ### SM100 / SM103 / SM107 paged D128 FP8 64-row in-launch reduction (2026-12-26 PT)
 
