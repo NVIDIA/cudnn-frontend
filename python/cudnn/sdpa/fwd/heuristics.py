@@ -3110,6 +3110,28 @@ def _sm100_nonpaged_thd_pack_first(caps: Capabilities, facts) -> bool:
     )
 
 
+def _sm100_paged_thd_d64_decode_pack_first(caps: Capabilities, facts) -> bool:
+    """Paged mask-free half THD D64 at one query row (a bottom-right causal row is mask-free) on cc 10.0 with an integral group
+    of 4 to 32, whose unpacked launch (one CTA per query head and sequence) is deeper than one wave: there the packed multi-Q plan
+    leads the unpacked single-Q one. Within one wave every unpacked CTA streams its KV head once in parallel and leads; group 2
+    past one wave is a wash."""
+    group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
+    return (
+        _sm100_f16(caps, facts)
+        and tuple(facts.device_cc or ()) == (10, 0)
+        and facts.thd
+        and facts.has_paged_kv
+        and (facts.d_qk, facts.d_v) == (64, 64)
+        and facts.s_q == 1
+        and (facts.bottom_right or not facts.causal)
+        and facts.window_left is None
+        and not (facts.right_band_widening or facts.has_sink or facts.has_epilogue_gate)
+        and (facts.d_qk, facts.d_v) in caps.thd_pack_gqa_d_shapes
+        and 4 <= group <= 32
+        and facts.b * facts.h_q > (facts.device_sm_count or _SM100_MEASURED_SMS)
+    )
+
+
 def _sm100_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
     """Nonpaged mask-free THD d128 bf16 GQA prefill on the SM100 half row: packing leads at every length (unpacked loses on short
     multi-sequence batches and only matches it on long ones), so a declared envelope gets the same order as exact lengths. A
@@ -3208,7 +3230,13 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
         # Other envelope widths, exact D256 included, keep their order (unmeasured as a default).
         packed_shape = _selected_d_shape(caps, facts, SdpaFwdKnobs(pack_gqa=True, split_kv=split_kv, cga=cga))
         measured = (facts.d_qk, facts.d_v) in ((192, 192), (512, 512)) and _rubin_paged_thd_pack(facts, packed_shape, split_kv, cga)
-        prefer = _prefer_thd_pack_gqa(caps, facts) or measured or _sm100_mask_free_thd_pack(caps, facts) or _sm100_nonpaged_thd_pack_first(caps, facts)
+        prefer = (
+            _prefer_thd_pack_gqa(caps, facts)
+            or measured
+            or _sm100_mask_free_thd_pack(caps, facts)
+            or _sm100_nonpaged_thd_pack_first(caps, facts)
+            or _sm100_paged_thd_d64_decode_pack_first(caps, facts)
+        )
         return (True, False) if prefer else (False, True)
     tile_q = _pack_gqa_tile_q(caps, facts, tile_m, cga)
     if caps.sm_lo == 90 and caps.sm_hi == 90:
