@@ -396,7 +396,8 @@ _SM90_FP8_DECODE_SPLIT_MIN_TILES = 2
 # its split below that until the kernel fix lands.
 _SM90_SPLIT_PARTIAL_ELEMENTS_LIMIT = 2**32
 # SM90 paged THD prefill on the three-WG body (sm90_paged_thd_split_20261130) takes the same constants with this many CTAs resident per
-# SM: the body is latency-bound (one K/V stage), so its best splits measured past one wave of single CTAs.
+# SM: the body is latency-bound (one K/V stage), so its best splits measured past one wave of single CTAs. Decode (S_q <= 16) prices
+# one CTA per SM (sm90_paged_thd_decode_waves_20261228): at three it over-splits, typically by 2x.
 _SM90_PAGED_THD_CTAS_PER_SM = 3
 SM90_PAGED_THD_DECODE_MAX_S_Q = 16
 SM90_PAGED_THD_DECODE_UNSPLIT_WAVES = 2
@@ -3889,7 +3890,7 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
             cta_cost=_SM90_SPLIT_KV_CTA_COST,
             combine_cost=_SM90_SPLIT_KV_COMBINE_COST,
             combine_floor=_SM90_SPLIT_KV_COMBINE_FLOOR,
-            ctas_per_sm=_SM90_PAGED_THD_CTAS_PER_SM if facts.thd else 1,
+            ctas_per_sm=_SM90_PAGED_THD_CTAS_PER_SM if facts.thd and facts.s_q > SM90_PAGED_THD_DECODE_MAX_S_Q else 1,
         )
     if _sm100_half_decode_split(caps, facts, cga):
         return dict(_SM100_DECODE_SPLIT)
