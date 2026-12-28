@@ -9626,6 +9626,59 @@ def test_a_kernel_name_is_read_on_the_gpu_class_the_plan_states(monkeypatch, cc)
 
 
 @pytest.mark.cpu_only_test
+def test_a_replayed_step_is_placed_on_the_plans_gpu_class_where_the_library_launches_from_that_classes_module():
+    """``census.recorded_step`` on a GPU class that has a kernel module of its own.  The stack ``native`` replays its step,
+    and a launch that a row states only a recording holds -- the fill of the fused step's reader tickets -- is placed
+    by the exact launches of the step launched from Python, found by their ids (``census._places``).  Those ids are
+    read on the class the plan states: on compute capability 10.7 the library launches its 4-bit multiply from the
+    module it names by that class, and read without the class such a launch is no exact launch of the plan, so
+    nothing could be placed and the line would fail.  On the step of the default plan for a stated device of 10.7
+    (``_both_forms``), its three multiplies launched from the class's own module: the replay passes with the fill at
+    its place, alone and through a traced pass, and still fails where the replay holds no fill.  The same step
+    launched from the module of another class is not the plan's and cannot be placed; nor can this one on sites that
+    state no class."""
+    from model_samples import census
+
+    cc = (10, 7)
+    plan, model = _stack_plan(2, cc=cc)
+    sites = census.expected(plan, model)
+    step, replayed, place = _both_forms(sites)
+    assert census.plan_class(sites) == cc and [sites[index].name for index, _ in census.recording_only(sites)] == ["linear_attention.step (layer 0)"]
+
+    def from_module(module, records):  # the same records, the library's multiplies launched from the module of this name
+        return [record._replace(name=_fi_module(module)) if record.name == FI_SPLIT_K else record for record in records]
+
+    own = census.class_module(cc)
+    python, replay = from_module(own, step), from_module(own, replayed())
+    assert sum(record.name == _fi_module(own) for record in python) == 3 and FI_SPLIT_K not in {record.name for record in (*python, *replay)}
+    count = len(step) - 1  # the kernels and copies of the step launched from Python, in front of its host read
+    held = "the fill of the reader tickets of cudnn.GdnDecodeFused, in front of linear_attention.step (layer 0)"
+    passes = (
+        "PASS",
+        f"the recorded step: 2 replayed steps launch the {count} kernels and copies of the same steps launched from Python, in their order and launch shapes, "
+        f"with 1 launch that only a recording holds -- {held} --, and behind them 1 copy of the chosen ids and 3 position updates",
+    )
+    assert census.recorded_step([python, python], [replay, replay], 1, 3, sites=sites) == passes
+    assert (
+        census.recorded_step([step, step], [replayed(), replayed()], 1, 3, sites=sites) == passes
+    ), "from the first module, as the class launches at other row counts"
+    assert census.Traced.of(sites, [[], []], [*python, *python, *replay, *replay], 2, "", 1, tail=2).recorded_step() == passes, "through a traced pass"
+    without = [*replay[: place + 1], *replay[place + 2 :]]  # the replay without its fill (it stands behind the copy of the ids the replay is fed)
+    status, line = census.recorded_step([python], [without], 1, 3, sites=sites)
+    assert status == "FAIL" and line.endswith(f"at launch {place}, where a recording holds {held}"), line
+    # a step that is not the plan's on this class: the fill has no place
+    unplaced = (
+        "FAIL",
+        "the recorded step: 1 replayed step: step 0 launched from Python does not launch the plan's exact kernels in the wiring order: "
+        "the fill of the reader tickets of cudnn.GdnDecodeFused cannot be placed",
+    )
+    for module in ("sm103", "sm120"):
+        assert census.recorded_step([from_module(module, step)], [from_module(module, replayed())], 1, 3, sites=sites) == unplaced, module
+    stated_no_class = [dataclasses.replace(site, cc=()) for site in sites]
+    assert census.recorded_step([python], [replay], 1, 3, sites=stated_no_class) == unplaced, "the class's module is the multiply's on that class alone"
+
+
+@pytest.mark.cpu_only_test
 def test_what_the_library_prints_to_standard_output_at_its_first_use_goes_to_standard_error(monkeypatch, capsys):
     """Standard output is the generated text of a run and nothing else, and a kernel class of the library can print a line
     while the library builds it: at the first use on a machine whose cache of the library does not hold the kernel yet.
