@@ -214,8 +214,12 @@ class SdpaDenseBinder {
         ragged_q_lens_ = py::hasattr(spec, "ragged_q_lens") ? integer("ragged_q_lens") : 0;
         if (ragged_q_lens_ < 0 || ragged_q_lens_ > 2 || (ragged_q_lens_ && !ragged_))
             invalid("ragged Q lengths require a ragged decode plan");
-        split_         = integer("split");
-        fused_split_   = py::hasattr(spec, "fused_split") && flag("fused_split");
+        split_       = integer("split");
+        fused_split_ = py::hasattr(spec, "fused_split") && flag("fused_split");
+        // A split whose kernel and combine follow the live S_q: partials are bound compact at the live (B, S_q).
+        split_live_s_q_ = py::hasattr(spec, "split_live_s_q") && flag("split_live_s_q");
+        if (split_live_s_q_ && (split_ < 2 || fused_split_ || ragged_ || bi_split_ || quantized_ || stats_planes_ != 1))
+            invalid("a live-S_q split binds plain dense split partials only");
         b_             = integer("b");
         qh_            = integer("qh");
         kh_            = integer("kh");
@@ -304,7 +308,17 @@ class SdpaDenseBinder {
             auto os              = py::cast<std::array<int64_t, 4>>(partial_o.attr("strides"));
             partial_o_strides_   = py::make_tuple(os[0], os[2], os[1]);
             partial_lse_strides_ = py::cast<py::tuple>(partial_lse.attr("strides"));
-            const auto rows      = multiply(multiply(split_, b_), multiply(qh_, sq_));
+            if (split_live_s_q_) {
+                // The combine states its partial layout at a launch's S_q: base + slope * S_q per stride.
+                const auto live = combine.attr("live_s_q_strides");
+                if (live.is_none()) invalid("a live-S_q split requires the combine's live partial strides");
+                const auto parts = py::cast<py::tuple>(live);
+                live_o_base_     = py::cast<std::array<int64_t, 4>>(parts[0]);
+                live_o_slope_    = py::cast<std::array<int64_t, 4>>(parts[1]);
+                live_lse_base_   = py::cast<std::array<int64_t, 3>>(parts[2]);
+                live_lse_slope_  = py::cast<std::array<int64_t, 3>>(parts[3]);
+            }
+            const auto rows = multiply(multiply(split_, b_), multiply(qh_, sq_));
             if (lse_offset_ < multiply(multiply(rows, d_v_), partial_bytes) || lse_offset_ % 16)
                 invalid("invalid native split workspace layout");
             workspace_bytes_ = add(lse_offset_, multiply(rows, 4 * stats_planes_));
@@ -517,8 +531,10 @@ class SdpaDenseBinder {
             o  = geometry(facts[O], O);
             b  = q.extent0;
             sq = q.extent1;
-            if (split_ > 1 && (b > b_ || sq != sq_))
-                invalid("a split launch runs the declared query extent and at most the declared batch");
+            if (split_ > 1 && (b > b_ || (split_live_s_q_ ? sq > sq_ : sq != sq_)))
+                invalid(split_live_s_q_
+                            ? "a split launch runs at most the declared query extent and batch"
+                            : "a split launch runs the declared query extent and at most the declared batch");
             // Quantized scalars and a combine gate are bound at the declared shape.
             if (split_ > 1 && b != b_ && (quantized_ || combine_gate_))
                 invalid("a split launch of a quantized or gate-in-combine plan runs exactly the declared batch");
@@ -668,7 +684,7 @@ class SdpaDenseBinder {
             cf.append(partial_lse);
             cf.append(facts[O].pointer);
             cf.append(frame[index_[LSEPtr]]);
-            cf.append(py::make_tuple(b, qh_, sq_, d_v_));
+            cf.append(py::make_tuple(b, qh_, split_live_s_q_ ? sq : sq_, d_v_));
             cf.append(split_);
             cf.append(py::make_tuple(os[0], os[1], os[2], 1));
             cf.append(frame[index_[LSEStrides]]);
@@ -695,9 +711,24 @@ class SdpaDenseBinder {
             }
             put(frame, OPtr, py::int_(workspace));
             if (fp32_partial_) put(frame, PartialOPtr, py::int_(workspace));
-            put(frame, OStrides, partial_o_strides_);
+            if (split_live_s_q_) {
+                const auto at = [sq](int64_t base, int64_t slope) { return add(base, multiply(slope, sq)); };
+                // The frame's O strides are (batch, S_q, head), as for the declared layout.
+                put(frame,
+                    OStrides,
+                    py::make_tuple(at(live_o_base_[0], live_o_slope_[0]),
+                                   at(live_o_base_[2], live_o_slope_[2]),
+                                   at(live_o_base_[1], live_o_slope_[1])));
+                put(frame,
+                    LSEStrides,
+                    py::make_tuple(at(live_lse_base_[0], live_lse_slope_[0]),
+                                   at(live_lse_base_[1], live_lse_slope_[1]),
+                                   at(live_lse_base_[2], live_lse_slope_[2])));
+            } else {
+                put(frame, OStrides, partial_o_strides_);
+                put(frame, LSEStrides, partial_lse_strides_);
+            }
             put(frame, LSEPtr, py::int_(partial_lse));
-            put(frame, LSEStrides, partial_lse_strides_);
         }
         const auto identity = quantized_ ? bind_quantized_scalars(facts, frame, combine_frame, workspace, stream) : 0;
         return {py::tuple(frame), combine_frame, identity};
@@ -1160,6 +1191,9 @@ class SdpaDenseBinder {
     bool fused_split_        = false;
     bool device_scale_       = false;
     size_t attn_scale_index_ = SIZE_MAX;
+    bool split_live_s_q_     = false;
+    std::array<int64_t, 4> live_o_base_{}, live_o_slope_{};
+    std::array<int64_t, 3> live_lse_base_{}, live_lse_slope_{};
 };
 }  // namespace
 void

@@ -1049,6 +1049,9 @@ class SplitCombineSpec(NamedTuple):
     output_dtype: str
     has_stats: bool
     gate: Any = None
+    # A live-S_q split (DenseLaunchSpec.split_live_s_q): the partial strides at a launch's S_q are ``base + slope * S_q``,
+    # as (o_base, o_slope, lse_base, lse_slope) in the order of ``o.strides`` / ``lse.strides``.
+    live_s_q_strides: Any = None
 
 
 class CombineGate:
@@ -1185,6 +1188,9 @@ class DenseLaunchSpec:
         "window_right",
         "shape_fixed",
         "lpt_grid_fixed",
+        # A split whose kernel and combine follow the live S_q (PREPARED_SPLIT_LIVE_S_Q): the native binder binds partials
+        # compact at the live (B, S_q) and runs the combine at that shape. The python frame runs only the declared S_q.
+        "split_live_s_q",
         "dense_flex",
         "device_index",
         # A persistent SM90 D128 causal record's work-item claim counter (TemplateParams.causal_claim): word 0 of the
@@ -1340,6 +1346,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     s.lpt_grid_fixed = int(getattr(params, "lpt_head_group", 1)) > 1 or int(getattr(params, "lpt_q_tiles", 0)) > 0
     if getattr(km, "PREPARED_FIXED_SHAPE", False):
         s.shape_fixed = s.lpt_grid_fixed = True
+    s.split_live_s_q = bool(getattr(km, "PREPARED_SPLIT_LIVE_S_Q", False)) and s.split > 1
     if s.quant is not None and (s.quant.sf_sizes or s.quant.block_output is not None):
         s.shape_fixed = s.lpt_grid_fixed = True  # dense SF batch/head pitches are plan-fixed
         if s.paged:
@@ -1439,15 +1446,25 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
         device = (_DLPACK_CUDA, s.device_index)
         combine_gate = CombineGate(fn, gate_dtype, (s.b, h, sq, d), device) if gate_in_combine else None
         o_size, lse_size = rows * sq * h * d, rows * h * sq
+
+        def partial_strides(s_q):
+            # O partials (rows, H, S_q, D) BSHD-strided; Stats partials (rows, H, S_q) contiguous.
+            return (s_q * h * d, d, h * d, 1), (h * s_q, s_q, 1)
+
+        live_s_q_strides = None
+        if s.split_live_s_q:
+            (o0, l0), (o1, l1) = partial_strides(0), partial_strides(1)
+            live_s_q_strides = (o0, tuple(b - a for a, b in zip(o0, o1)), l0, tuple(b - a for a, b in zip(l0, l1)))
         s.combine = SplitCombineSpec(
             combine_gate if combine_gate is not None else fn,
             owner,
-            BufferFacts(0, s.expect["o"], device, o_size, (rows, h, sq, d), (sq * h * d, d, h * d, 1)),
-            BufferFacts(0, "float32", device, lse_size, (rows, h, sq), (h * sq, sq, 1)),
+            BufferFacts(0, s.expect["o"], device, o_size, (rows, h, sq, d), partial_strides(sq)[0]),
+            BufferFacts(0, "float32", device, lse_size, (rows, h, sq), partial_strides(sq)[1]),
             ws_align(o_size * s.elem_bytes["o"]),
             str(api.o_desc.dtype).split(".")[-1],
             api.lse_desc is not None,
             combine_gate,
+            live_s_q_strides,
         )
     scale = float(api.scale_softmax if scale_softmax is None else scale_softmax)
 
