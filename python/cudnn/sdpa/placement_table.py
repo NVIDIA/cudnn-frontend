@@ -1078,6 +1078,8 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # 0.068, worst 0.966.
     # study rubin_f16_prefill_20261127: Rubin f16 prefill (paged THD, ragged THD, dense chunks) timed against the bf16 verdicts of the
     # prefill studies below, except the classes in DTYPE_TRANSFER_EXCLUDED, gated relative to the bf16 twin (S12).
+    # studies sm107_thd_short_q_{d64,d128}_f16_20261227: the same short-Q graphs timed in FP16 and held out pass every key the BF16
+    # studies lead.
     ("sdpa_fwd_prefill_sm107", "f16"): (
         "bf16",
         frozenset(
@@ -1095,6 +1097,8 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm107_paged_wide_gaps_20261118",
                 "sm107_thd_prefill_20261111",
                 "sm107_thd_ragged_gqa_v2_20261122",
+                "sm107_thd_short_q_d128_bf16_20261227",
+                "sm107_thd_short_q_d64_bf16_20261227",
                 "sm107_thd_te_prefill_20261122",
                 "sm107_window_gaps_20261118",
             }
@@ -2299,6 +2303,140 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd_ragged_bounded", "none", False, "gqa", True): Entry(
         "always", None, "s21_thd_gqa_packed_20261215"
+    ),
+    # studies sm103_thd_short_q_* (GB300 1400 W) and sm107_thd_short_q_* (cc 10.7), D64 / D128 x BF16 / FP16, _20261227 (cuDNN 9.30):
+    # native nonpaged THD at 1-4 query rows. FROST leads every q1 graph and mtp GQA; mtp MHA and cc 10.3 D64 q1 `gqa_unpacked` follow the
+    # fitted thresholds. Keys a pre-registered holdout failed (cc 10.3 D64 mtp `gqa_unpacked` and D128 mtp MHA, cc 10.7 D128 BF16 mtp
+    # MHA) have no entry and keep the backend. cc 10.7 FP16 answers through the BF16 studies (DTYPE_TRANSFERS).
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (64, 64), "mtp", "thd", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm103_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (64, 64), "mtp", "thd", "causal_br", False, "gqa", True): Entry(
+        "always", None, "sm103_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (64, 64), "mtp", "thd", "causal_br", False, "mha", False): Entry(
+        "le", 31.001, "sm103_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (64, 64), "mtp", "thd", "causal_br", False, "mha", True): Entry(
+        "le", 31.551, "sm103_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (64, 64), "q1", "thd", "none", False, "gqa", False): Entry(
+        "always", None, "sm103_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (64, 64), "q1", "thd", "none", False, "gqa", True): Entry(
+        "always", None, "sm103_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (64, 64), "q1", "thd", "none", False, "gqa_unpacked", False): Entry(
+        "always", None, "sm103_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (64, 64), "q1", "thd", "none", False, "gqa_unpacked", True): Entry(
+        "always", None, "sm103_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (64, 64), "q1", "thd", "none", False, "mha", False): Entry(
+        "always", None, "sm103_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (64, 64), "q1", "thd", "none", False, "mha", True): Entry(
+        "always", None, "sm103_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16", (64, 64), "mtp", "thd", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm103_thd_short_q_d64_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16", (64, 64), "mtp", "thd", "causal_br", False, "gqa", True): Entry(
+        "always", None, "sm103_thd_short_q_d64_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16", (64, 64), "mtp", "thd", "causal_br", False, "mha", False): Entry(
+        "le", 31.001, "sm103_thd_short_q_d64_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16", (64, 64), "mtp", "thd", "causal_br", False, "mha", True): Entry(
+        "le", 31.551, "sm103_thd_short_q_d64_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16", (64, 64), "q1", "thd", "none", False, "gqa", False): Entry("always", None, "sm103_thd_short_q_d64_f16_20261227"),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16", (64, 64), "q1", "thd", "none", False, "gqa", True): Entry("always", None, "sm103_thd_short_q_d64_f16_20261227"),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16", (64, 64), "q1", "thd", "none", False, "gqa_unpacked", False): Entry(
+        "always", None, "sm103_thd_short_q_d64_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16", (64, 64), "q1", "thd", "none", False, "gqa_unpacked", True): Entry(
+        "always", None, "sm103_thd_short_q_d64_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16", (64, 64), "q1", "thd", "none", False, "mha", False): Entry("always", None, "sm103_thd_short_q_d64_f16_20261227"),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16", (64, 64), "q1", "thd", "none", False, "mha", True): Entry("always", None, "sm103_thd_short_q_d64_f16_20261227"),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm103_thd_short_q_d128_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "gqa", True): Entry(
+        "always", None, "sm103_thd_short_q_d128_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (128, 128), "q1", "thd", "none", False, "gqa", False): Entry(
+        "always", None, "sm103_thd_short_q_d128_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (128, 128), "q1", "thd", "none", False, "gqa", True): Entry(
+        "always", None, "sm103_thd_short_q_d128_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (128, 128), "q1", "thd", "none", False, "mha", False): Entry(
+        "always", None, "sm103_thd_short_q_d128_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (128, 128), "q1", "thd", "none", False, "mha", True): Entry(
+        "always", None, "sm103_thd_short_q_d128_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16", (128, 128), "mtp", "thd", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm103_thd_short_q_d128_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16", (128, 128), "mtp", "thd", "causal_br", False, "gqa", True): Entry(
+        "always", None, "sm103_thd_short_q_d128_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16", (128, 128), "q1", "thd", "none", False, "gqa", False): Entry(
+        "always", None, "sm103_thd_short_q_d128_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16", (128, 128), "q1", "thd", "none", False, "gqa", True): Entry(
+        "always", None, "sm103_thd_short_q_d128_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16", (128, 128), "q1", "thd", "none", False, "mha", False): Entry(
+        "always", None, "sm103_thd_short_q_d128_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16", (128, 128), "q1", "thd", "none", False, "mha", True): Entry(
+        "always", None, "sm103_thd_short_q_d128_f16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "mtp", "thd", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm107_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "mtp", "thd", "causal_br", False, "gqa", True): Entry(
+        "always", None, "sm107_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "mtp", "thd", "causal_br", False, "mha", False): Entry(
+        "always", None, "sm107_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "mtp", "thd", "causal_br", False, "mha", True): Entry(
+        "always", None, "sm107_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "q1", "thd", "none", False, "gqa", False): Entry(
+        "always", None, "sm107_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "q1", "thd", "none", False, "gqa", True): Entry(
+        "always", None, "sm107_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "q1", "thd", "none", False, "mha", False): Entry(
+        "always", None, "sm107_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "q1", "thd", "none", False, "mha", True): Entry(
+        "always", None, "sm107_thd_short_q_d64_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm107_thd_short_q_d128_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "thd", "causal_br", False, "gqa", True): Entry(
+        "always", None, "sm107_thd_short_q_d128_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "q1", "thd", "none", False, "gqa", False): Entry(
+        "always", None, "sm107_thd_short_q_d128_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "q1", "thd", "none", False, "gqa", True): Entry(
+        "always", None, "sm107_thd_short_q_d128_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "q1", "thd", "none", False, "mha", False): Entry(
+        "always", None, "sm107_thd_short_q_d128_bf16_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "q1", "thd", "none", False, "mha", True): Entry(
+        "always", None, "sm107_thd_short_q_d128_bf16_20261227"
     ),
     # study dense_d128_split_key_bw_20261123: the same split class on B200 and Rubin (`_sm100_dense_split`). B200 is fit on
     # sm100_d128_dense_prefill_cc100_20261121's cells (cuDNN 9.24.0.43), Rubin on the sm107_dense_d128_longkv cells; FROST leads below a
