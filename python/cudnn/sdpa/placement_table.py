@@ -1035,6 +1035,8 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # sides (changed-cell geomean 0.603 / 0.617, no losing cell).
     # sm100_q1_paged_d128_v4_20261227: its 168 holdout cells timed in f16 (same board and backend) passed the same bar on both D128
     # sides (changed-cell geomean 0.886 / 0.928).
+    # sm100_q1_paged_untimed_v5_20261228: its 172 holdout cells timed in f16 (same board and backend) passed the same bar on all six class sides
+    # (changed-cell geomean 0.163-0.586, net time saved > 0).
     ("sdpa_fwd_prefill_sm100", "f16"): (
         "bf16",
         frozenset(
@@ -1054,6 +1056,7 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm100_q1_paged_d128_v4_20261227",
                 "sm100_q1_paged_d64_d128_v2_20261227",
                 "sm100_q1_paged_d64_wide_group_v3_20261227",
+                "sm100_q1_paged_untimed_v5_20261228",
                 "sm100_swa_prefill_20261031",
                 "sm100_window_decode_v2_20261121",
                 "sm103_swa_prefill_20261031",
@@ -1300,6 +1303,28 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa_wide", True): Entry(
         "always", None, "sm100_q1_paged_d64_wide_group_v3_20261227"
+    ),
+    # study sm100_q1_paged_untimed_v5_20261228 (B200 1000 W, cold timing, cuDNN 9.24.0.43 fit, 9.24 + 9.30.0.38 holdout, GB200 check): padded-Q D64 at
+    # GQA group 64 / 128 (`_sm100_q1_paged_d64_xwide_group`) and THD Q over the page pool at D64 (power-of-two groups 2-32) and D128
+    # (groups 2-32). FROST leads padded G64 / G128 always, THD D64 off the KV tile always and on it past a KV floor, THD D128 on the
+    # KV tile past a KV floor and off it up to a KV-tile ceiling.
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa_xwide", False): Entry(
+        "always", None, "sm100_q1_paged_untimed_v5_20261228"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa_xwide", True): Entry(
+        "always", None, "sm100_q1_paged_untimed_v5_20261228"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa_thd", False): Entry(
+        "ge", 10.629, "sm100_q1_paged_untimed_v5_20261228", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa_thd", True): Entry(
+        "always", None, "sm100_q1_paged_untimed_v5_20261228"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "none", False, "gqa_thd", False): Entry(
+        "ge", 9.696, "sm100_q1_paged_untimed_v5_20261228", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "none", False, "gqa_thd", True): Entry(
+        "le", 10.647, "sm100_q1_paged_untimed_v5_20261228", "tiles"
     ),
     # study sm100_window_decode_v2_20261121: windowed paged single-row decode, each cc fit on its own board (B200 for cc 10.0, B300
     # for cc 10.3). FROST leads between a grid floor and a rows / cost ceiling; partial packs key apart (`_sm100_window_decode_partial_pack`),

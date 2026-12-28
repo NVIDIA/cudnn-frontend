@@ -90,7 +90,21 @@ def test_entries_are_well_formed_and_name_known_rows():
             mask in ("none", "window", "window_narrow", "causal_br", "causal_tl")
             and isinstance(sink, bool)
             and (
-                group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache", "gqa_fill", "gqa_wide", "gqa_untimed")
+                group
+                in (
+                    "mha",
+                    "gqa",
+                    "gqa_unpacked",
+                    "gqa_split",
+                    "gqa_body",
+                    "gqa_partial",
+                    "gqa_long_cache",
+                    "gqa_fill",
+                    "gqa_wide",
+                    "gqa_untimed",
+                    "gqa_xwide",
+                    "gqa_thd",
+                )
                 or _SM120_PLAN_GROUP.fullmatch(group)
             )
         )
@@ -109,6 +123,8 @@ def test_entries_are_well_formed_and_name_known_rows():
         ), key
         assert group != "gqa_wide" or (row, heads, phase, layout) == ("sdpa_fwd_prefill_sm100", (64, 64), "q1", "paged"), key
         assert group != "gqa_untimed" or (row, heads, phase, layout) == ("sdpa_fwd_prefill_sm100", (128, 128), "q1", "paged"), key
+        assert group != "gqa_xwide" or (row, heads, phase, layout) == ("sdpa_fwd_prefill_sm100", (64, 64), "q1", "paged"), key
+        assert group != "gqa_thd" or (row, phase, layout) == ("sdpa_fwd_prefill_sm100", "q1", "paged"), key
         assert group != "gqa_long_cache" or (row, heads, layout, mask, kv_off_tile) == ("sdpa_fwd_prefill_sm100", (192, 128), "dense", "window", False), key
         assert isinstance(kv_off_tile, bool)
         assert entry.direction in ("always", "never", "ge", "le") and entry.study
@@ -301,10 +317,12 @@ def test_sm100_q1_paged_thd_keys_timed_groups_apart(d, h_q, h_kv, timed):
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("thd", [False, True])
 def test_sm100_q1_paged_entry_covers_padded_q_only(d, thd):
-    """The cc 10.0 paged single-row D64 / D128 GQA entries were timed on padded Q; a THD Q over the same page pool keys apart of them."""
+    """The cc 10.0 paged single-row D64 / D128 GQA entries were timed on padded Q; a THD Q over the same page pool keys apart of them
+    and takes the entries its own study timed."""
     f = _facts(h_q=32, h_kv=4, d_qk=d, d_v=d, thd=thd, max_total_seq_len_q=8 if thd else None)
     key = pt.class_key(ROW, f)
-    assert (key[8] == "gqa") != thd and (key in pt.TABLE) != thd, key
+    assert key[8] == ("gqa_thd" if thd else "gqa") and key in pt.TABLE, key
+    assert (pt.TABLE[key].study == "sm100_q1_paged_untimed_v5_20261228") == thd, key
 
 
 @pytest.mark.L0
