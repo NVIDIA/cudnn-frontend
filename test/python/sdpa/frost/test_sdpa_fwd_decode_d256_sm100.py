@@ -404,6 +404,17 @@ def test_decode_graph_d192_v128_mtp_rides_the_d256_envelope(H, KH, s_q, page, ca
     assert plan.knobs.tile_m == (16 if s_q * G <= 16 else 32)
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize(("H", "KH", "dtype"), [(64, 8, torch.bfloat16), (16, 16, torch.float16)], ids=["g8", "mha_f16"])
+def test_decode_graph_d192_v128_single_token_rides_the_d256_envelope(H, KH, dtype):
+    """Paged D192/V128 single-token decode leads with the swap-AB tile from the contract's KV-work bound (b * h_kv * s_kv): the
+    16-row tile, packed unless MHA; O / Stats match the fp32 reference, including a keyless sequence."""
+    lens = [8192 if KH == 16 else 4096, 0, 129, 640]
+    plan = _run_graph(B=4, H=H, KH=KH, s_q=1, lens=lens, d=192, d_v=128, page=16, dtype=dtype, causal_br=True)
+    assert plan.knobs.pack_gqa == (H > KH)
+    assert plan.knobs.tile_m == 16
+
+
 def _d192_mtp_execute(q, k, v, lens, *, page, split_kv):
     """Execute one paged D192/V128 bottom-right MTP graph on BSHD tensors with the packed swap-AB plan pinned at ``split_kv``;
     returns {"o", "lse"}."""
@@ -459,15 +470,17 @@ def _d192_mtp_execute(q, k, v, lens, *, page, split_kv):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("split_kv", [1, 4], ids=["unsplit", "split4"])
-def test_decode_graph_d192_v128_mtp_determinism(split_kv):
-    """The packed D192/V128 swap-AB MTP plan (64/4 heads, S_q 4, 64 rows on the 32-row tile, page 16) at a pinned split: bitwise
+@pytest.mark.parametrize(("s_q", "S"), [(4, 1100), (1, 32768)], ids=["mtp", "decode"])
+def test_decode_graph_d192_v128_mtp_determinism(split_kv, s_q, S):
+    """The packed D192/V128 swap-AB plan (64/4 heads; S_q 4: 64 rows on the 32-row tile; S_q 1 over a 32k cache, so every batch subset stays above the KV-work bound: the 16-row tile;
+    page 16) at a pinned split: bitwise
     replays with fresh outputs under concurrent work, each sequence's bytes unchanged alone, reordered, duplicated and beside
     changed neighbors, inputs preserved; the fp32 reference checks the values."""
     from determinism_utils import assert_bitwise, assert_replays, snapshot
 
     torch.manual_seed(11)
-    B, H, KH, s_q, S, dtype = 4, 64, 4, 4, 1100, torch.bfloat16
-    lens = [1100, 0, 129, 640]
+    B, H, KH, dtype = 4, 64, 4, torch.bfloat16
+    lens = [S, 0, 129, 640]
     q = torch.randn(B, s_q, H, 192, device="cuda", dtype=dtype)
     k = torch.randn(B, S, KH, 192, device="cuda", dtype=dtype)
     v = torch.randn(B, S, KH, 128, device="cuda", dtype=dtype)

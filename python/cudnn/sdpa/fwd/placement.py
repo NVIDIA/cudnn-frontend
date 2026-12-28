@@ -40,6 +40,12 @@ SM100 f16/bf16 row (B200; SM103 runs the same thresholds, not re-measured there)
   8/1 16/2 32/4 16/1 8/2 8/4, b 1-160, KV 1.5k-200k off the tile, pages 16-64): FROST's first plan ran 0.39 of the
   backend's pick at the geomean, worst 0.76; same-plan control spread <= 1.3 %. A second fresh holdout (41 cells, b 4-256,
   KV 1k-160k) ran 0.37, worst 0.49. f16, cc 10.3 and wider groups were not measured and keep the rules below.
+- ``s_q == 1``, PAGED d192 x 128 half on the swap-AB decode tile (cc 10.0 / 10.3, MHA or a group dividing 128, pages >= 16 keys,
+  ``b * h_kv * s_kv >= D192_DECODE_MIN_KV_WORK``; swap_ab ``contract.d192_decline``): LEAD. Train: 52 near_best cells
+  (B200 / GB300 / GB200, page 16) where the tile ran 0.43-0.78 of the backend at or above the bound (one cell 1.06) and
+  0.90-1.42 below it. Pre-registered holdout (2026-12-27, cuDNN 9.30.0.32, CUDA-graph replay; 120 seeded cells, b 1-128, KV 1k-262k,
+  pages 16-128, head pairs outside the train set): the 61 in-domain cells ran 0.634 (B200 1000 W) and 0.665 (GB300) of the backend
+  at the geomean, worst 0.917 / 0.952; the 59 others were unchanged.
 - ``s_q == 1``, PAGED d512 off that envelope (the d512 kernel's PAGED_KV specialization, #1093): the role-split
   prefill tile serves it and loses to the backend's paged decode engine on the FlashInfer shape (B200, public cuDNN
   9.26.0.51, CUDA-graph replay, kernel time, 2026-10-07; b = 8, 64/1 and 64/8 heads, page 16, bf16, mixed KV <= 4096:
@@ -1515,6 +1521,8 @@ def place(spec, facts, knobs=None) -> str:
         return LEAD
     if _sm100_d512_swap_ab_decode_lead(spec, facts):
         return LEAD
+    if _sm100_d192_swap_ab_decode_lead(spec, facts):
+        return LEAD
     if _sm100_thd_override_short_q_lead(spec, facts):
         return LEAD
     measured = placement_table.lookup(spec.name, facts)
@@ -2819,6 +2827,20 @@ def _sm100_d512_swap_ab_decode_lead(spec, facts) -> bool:
         and facts.h_q % facts.h_kv == 0
         and facts.h_q // facts.h_kv <= 16
         and sm100_d512_swap_ab_geometry(facts, True) is not None
+    )
+
+
+def _sm100_d192_swap_ab_decode_lead(spec, facts) -> bool:
+    """Paged half D192 / V128 single-row decode the swap-AB decode tile admits (from its KV-work bound; module docstring):
+    this class leads ahead of the D192 class entries."""
+    from .heuristics import sm100_d192_swap_ab_geometry
+    from .kernels.sm100.d256_f16_contract import SWAP_AB
+
+    return (
+        (spec.name == "sdpa_fwd_prefill_sm100" or spec.capabilities.implementation == SWAP_AB)
+        and facts.s_q == 1
+        and facts.h_kv > 0
+        and sm100_d192_swap_ab_geometry(facts, facts.h_q != facts.h_kv) is not None
     )
 
 
