@@ -148,6 +148,10 @@ sm120_paged_mtp_d192_20261225, groups 8 / 16, b 1-128, KV 2k-131k, pages of 16, 
 once b * h_kv reaches 16. 250 of 640 train cells changed at 0.26 of the default's time (worst 1.02); at b * h_kv 8-15 they ran up
 to 1.31x. A 192-cell seeded holdout (pages 16-64, windows none to 511, KV 1k-131k) changed 101 at 0.23 / 0.22 (worst 0.63 / 0.64;
 cuDNN 9.30.0.32 / 9.24.0.43).
+D192 / V128 MTP past the decode tile (``_sm120_paged_mtp_d192x128``: bottom-right causal or unmasked) leads when its first plan packs
+the group; an unpacked first plan reads K/V once per query head and trails eng8 (0.63x on one holdout cell). ABBA holdouts on
+RTX PRO 6000 Server, cuDNN 9.30.0.32: 100 cells changed at 7.27x (packed split 9.86x, packed unsplit 3.67x); a second draw of 104
+under the packed condition changed 99 at 6.80x, worst 1.99x.
 THD queries over paged K/V (D <= 256) are placed by ``_sm120_paged_thd_lead`` (study
 sm120_paged_thd_prefill_20261207, RTX PRO 6000 Server, CUDA-graph replay, FROST against cuDNN 9.24.0.43 / 9.30.0.22, both
 leading eng8 here). The unpacked 128-row tile reads the cache once per query head, so it wins only when the backend leaves SMs
@@ -1115,6 +1119,12 @@ def _sm120_paged_dense_q_lead(facts) -> bool:
     """Whether FROST leads a dense-query (padded, non-THD) paged-KV half graph on the SM120 prefill body (module docstring)."""
     if (facts.d_qk, facts.d_v) == SM120_PAGED_MTP_D192 and 1 < facts.s_q <= DECODE_SHAPED_MAX_S_Q:
         return _sm120_paged_mtp_d192_lead(facts)
+    from .heuristics import _sm120_paged_mtp_d192x128, planned_plan
+
+    if _sm120_paged_mtp_d192x128(facts):
+        # An unpacked held plan re-reads K/V once per query head and trails the backend.
+        plan = planned_plan(facts)
+        return plan is not None and bool(plan[1].pack_gqa)
     if not (
         facts.kv_dtype == facts.dtype
         and facts.d_qk == facts.d_v
@@ -1173,9 +1183,10 @@ def _sm120_paged_body_split_lead(spec, facts) -> bool:
     """Whether SM120 paged D128 MTP off the decode tile, or D64 / D128 MTP the decode tile declines, runs a KV-split first plan,
     which leads ahead of the class's entries (module docstring)."""
     from cudnn.sdpa import placement_table
-    from .heuristics import _sm120_paged_mtp_off_decode, planned_launch
+    from .heuristics import _sm120_paged_mtp_d192x128, _sm120_paged_mtp_off_decode, planned_launch
 
-    if spec.name != "sdpa_fwd_prefill_sm120" or not (placement_table._sm120_paged_body(spec.name, facts) or _sm120_paged_mtp_off_decode(facts)):
+    in_domain = placement_table._sm120_paged_body(spec.name, facts) or _sm120_paged_mtp_off_decode(facts) or _sm120_paged_mtp_d192x128(facts)
+    if spec.name != "sdpa_fwd_prefill_sm120" or not in_domain:
         return False
     launch = planned_launch(facts)
     return launch is not None and launch.split_kv > 1
