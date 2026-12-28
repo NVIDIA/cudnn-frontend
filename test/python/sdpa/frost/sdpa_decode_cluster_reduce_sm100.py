@@ -337,6 +337,10 @@ CELLS = {
     "bf16-q2-u-s2-dense-causal": dict(s_q=2, split=2, page=0, pack=False, causal=True, kv_lens=False, q_lens_present=False, lens=(2048, 2048)),
     "bf16-q2-p-s4-causal-top-left": dict(s_q=2, split=4, causal="top-left", lens=(2048, 700)),
     "bf16-q1-p-s8-window": dict(s_q=1, split=8, causal=True, window_left=300, lens=(2048, 700, 100)),
+    # past the lean small group: the 16-split group of a non-portable cluster
+    "bf16-q1-p-s16": dict(s_q=1, split=16, declared=4096, lens=(4096, 2047)),
+    "bf16-q2-p-s12-causal": dict(s_q=2, split=12, causal=True, declared=3072, lens=(3072, 1027), q_lens=(2, 1)),
+    "bf16-q1-p-s16-short-live": dict(s_q=1, split=16, declared=4096, lens=(0, 1, 129, 1000, 4096)),
 }
 
 
@@ -654,10 +658,10 @@ def test_default_plan_takes_the_form_inside_the_recorded_bound(heads, users, dec
 @pytest.mark.parametrize(
     "change,match",
     [
-        (dict(split=16), "2 to 8 KV chunks"),
-        (dict(split=1), "2 to 8 KV chunks"),
+        (dict(split=32), "2 to 16 KV chunks"),
+        (dict(split=1), "2 to 16 KV chunks"),
     ],
-    ids=["split16", "unsplit"],
+    ids=["split32", "unsplit"],
 )
 def test_explicit_record_outside_the_form_is_declined(change, match):
     """A public record asking for the knob where the form does not exist is refused when the plan is built; the same record
@@ -679,14 +683,14 @@ def test_explicit_record_outside_the_form_is_declined(change, match):
 @pytest.mark.parametrize(
     "kwargs,match,width",
     [
-        (dict(split_kv=16), "2 to 8 KV chunks", D),
-        (dict(split_kv=1), "2 to 8 KV chunks", D),
+        (dict(split_kv=32), "2 to 16 KV chunks", D),
+        (dict(split_kv=1), "2 to 16 KV chunks", D),
         (dict(split_kv=4, use_pdl=True), "programmatic-dependent-launch", D),
         (dict(split_kv=4, has_sink=True), "does not carry a sink", D),
         (dict(split_kv=4, stats_log2=True), "does not carry a sink", D),
         (dict(split_kv=8), "multiples of 32", 200),
     ],
-    ids=["split16", "unsplit", "pdl", "sink", "log2-stats", "width200"],
+    ids=["split32", "unsplit", "pdl", "sink", "log2-stats", "width200"],
 )
 def test_standalone_request_outside_the_form_is_declined(kwargs, match, width):
     """The standalone adapter's twin of the row decline: typed, before any kernel is built."""
@@ -835,6 +839,9 @@ D128_SWAP_CELLS = {
     "bf16-h16x1-q1-s8-live16": dict(heads=(16, 1), s_q=1, split=8, lens=(2048, 777)),
     "bf16-h8x2-q2-s4-causal": dict(heads=(8, 2), s_q=2, split=4, causal=True, lens=(2048, 513), q_lens=(2, 1)),
     "bf16-h16x2-q1-s3-page32": dict(heads=(16, 2), s_q=1, split=3, page=32, declared=1536, lens=(1536, 700)),
+    "bf16-h16x1-q1-s16-live16": dict(heads=(16, 1), s_q=1, split=16, declared=4096, lens=(4096, 1777)),
+    "f16-h16x2-q1-s12-short-live": dict(dtype=torch.float16, heads=(16, 2), s_q=1, split=12, declared=3072, lens=(0, 1, 129, 1000, 3072)),
+    "bf16-h32x8-q1-s9": dict(heads=(32, 8), s_q=1, split=9, declared=2304, lens=(2304, 1500)),
 }
 
 
@@ -855,8 +862,9 @@ def test_d128_swap_ab_byte_identity_element_budget():
     """Byte identity over enough elements to see a one-ulp difference of the fold order (full caches, 2, 4 and 8 chunks)."""
     _device()
     compared = 0
-    for i, split in enumerate((2, 4, 8)):
-        runner = Runner(d=128, heads=(16, 2), page=16, s_q=1, lens=[2048] * 128, seed=500 + i)
+    for i, split in enumerate((2, 4, 8, 16)):
+        keys = 2048 * max(1, split // 8)
+        runner = Runner(d=128, heads=(16, 2), page=16, s_q=1, declared=keys, lens=[keys] * 128, seed=500 + i)
         order = list(range(128))
         two, _ = _d128_swap_run(runner, order, split, None)
         one, _ = _d128_swap_run(runner, order, split, True)
@@ -866,7 +874,7 @@ def test_d128_swap_ab_byte_identity_element_budget():
     assert compared >= 750_000
 
 
-@pytest.mark.parametrize("split", [2, 8])
+@pytest.mark.parametrize("split", [2, 8, 16])
 def test_d128_swap_ab_batch_invariance_and_replay(split):
     """In the in-launch form, a sequence alone, among 8 and among 64, reordered and duplicated keeps its O and Stats bytes,
     and eight fresh-workspace launches of one batch store the same bytes."""
@@ -949,6 +957,12 @@ def _fp8_graph(runner, order, knobs):
         attn_scale=1.0 / math.sqrt(runner.d),
         generate_stats=runner.stats,
     )
+    if runner.causal:
+        align = cudnn.diagonal_alignment.BOTTOM_RIGHT if runner.causal is True else cudnn.diagonal_alignment.TOP_LEFT
+        kw.update(diagonal_alignment=align, diagonal_band_right_bound=0)
+    if runner.window_left is not None:
+        # The graph's left bound counts the diagonal's own key: keys [q - W, q] are W + 1 of them.
+        kw["diagonal_band_left_bound"] = runner.window_left + 1
     pack = {q: t["q"], k: t["k"], v: t["v"]}
     if runner.kv_lens:
         kw.update(use_padding_mask=True, seq_len_q=sq, seq_len_kv=sk)
@@ -1008,6 +1022,33 @@ FP8_CELLS = {
     # A launch past the small-launch bound (contract.d128_tile): 24 rows on the 32-column unit, 80 rows on 32-column token units.
     "q3-h8x1-s8-page16-tile32": dict(s_q=3, heads=(8, 1), split=8, page=16, tile_m=32, declared=8192, lens=(8192, 4000, 1, 0, 2047)),
     "q10-h8x1-s2-page16-tile32-token-units": dict(s_q=10, heads=(8, 1), split=2, page=16, tile_m=32, declared=8192, lens=(8192, 4000, 1, 0, 2047)),
+    # The 64-row body: 40 rows of a G = 8 group; 64 rows of a 96-wide V over sixteen chunks (owners past d_v receive nothing);
+    # 48 rows of a G = 12 group over pages of 64.
+    "q5-h8x1-s4-page16-tile64": dict(s_q=5, heads=(8, 1), split=4, page=16, tile_m=64, declared=8192, lens=(8192, 4000, 1, 0, 2047)),
+    "dv96-q8-h8x1-s16-page16-tile64": dict(d_v=96, s_q=8, heads=(8, 1), split=16, page=16, tile_m=64, declared=8192, lens=(8192, 2047, 1, 0)),
+    "q4-h48x4-s8-page64-tile64": dict(s_q=4, heads=(48, 4), split=8, page=64, tile_m=64, declared=8192, lens=(8192, 777, 2047)),
+    # A bottom-right window on the 64-row body: the chunks split the window's keys, a short sequence sits inside it.
+    "q4-h16x1-s2-page16-tile64-window": dict(
+        s_q=4, heads=(16, 1), split=2, page=16, tile_m=64, causal=True, window_left=1023, declared=8192, lens=(8192, 4000, 700, 1, 0)
+    ),
+    "q5-h8x1-s16-page16-tile64-window": dict(
+        s_q=5, heads=(8, 1), split=16, page=16, tile_m=64, causal=True, window_left=4095, declared=8192, lens=(8192, 5000, 2047, 1)
+    ),
+    # E5M2, an FP16 O without Stats, and a 12-wide slice that does not divide a softmax group's 64 d columns (one thread sends
+    # whole blocks) on the 64-row body.
+    "e5m2-f16-dv96-q5-h8x1-s8-page16-tile64-nostats": dict(
+        fp8=torch.float8_e5m2,
+        dtype=torch.float16,
+        d_v=96,
+        s_q=5,
+        heads=(8, 1),
+        split=8,
+        page=16,
+        tile_m=64,
+        stats=False,
+        declared=8192,
+        lens=(8192, 2047, 1, 0),
+    ),
 }
 # The parts the FP8 swap-AB tile's in-launch reduction is verified on.
 FP8_CCS = ((10, 0), (10, 3), (10, 7))
@@ -1047,22 +1088,56 @@ def test_fp8_byte_identity_element_budget():
     assert compared >= 1_000_000
 
 
-@pytest.mark.parametrize("split", [2, 8])
-def test_fp8_batch_invariance_and_replay(split):
+@pytest.mark.parametrize(
+    "split,s_q,tile_m,d_v", [(2, 1, 16, None), (8, 1, 16, None), (4, 5, 64, 96), (16, 8, 64, None)], ids=["s2", "s8", "body64-dv96-s4", "body64-s16"]
+)
+def test_fp8_batch_invariance_and_replay(split, s_q, tile_m, d_v):
     """In the in-launch form, a sequence alone, among 8 and among 64, reordered and duplicated keeps its O and Stats bytes,
-    and eight fresh-workspace launches of one batch store the same bytes."""
+    eight fresh-workspace launches of one batch store the same bytes while side-stream kernels share the SMs, and the two-launch
+    form stores them too: the default plan changes form at a fixed split once a batch passes one wave of clusters. The
+    sixteen-column tile and the 64-row body: its 96-wide V at four chunks sends whole blocks from one thread, at sixteen chunks a
+    batch of 64 needs more clusters than one wave holds, and its first sequence's chunks wrap the K/V ring the partials are
+    staged in."""
     _device(FP8_CCS)
     lens = [2048, 1000, 0, 129, 1536, 64, 2047, 1]
-    runner = Fp8Runner(d=128, heads=(8, 1), page=16, lens=lens, seed=453)
-    target = _fp8_run(runner, [0], split, True)
+    declared = 2048
+    if tile_m == 64:
+        lens[0], declared = 12000, 16384
+    runner = Fp8Runner(d=128, d_v=d_v, s_q=s_q, heads=(8, 1), page=16, declared=declared, lens=lens, seed=453)
+    target = _fp8_run(runner, [0], split, True, tile_m)
     orders = ([0, 1, 2, 3, 4, 5, 6, 7], [7, 6, 5, 4, 3, 2, 1, 0], [3, 0, 0, 5], [1, 4] * 16 + [0] + [6, 2] * 15 + [0])
     for order in orders:
-        actual = _fp8_run(runner, order, split, True)
+        actual = _fp8_run(runner, order, split, True, tile_m)
         for row, sequence in enumerate(order):
             if sequence == 0:
                 assert_bitwise({k: v[row : row + 1] for k, v in actual.items()}, target, f"sequence 0 at row {row} of {len(order)}")
     order = list(range(len(lens)))
-    first = _fp8_run(runner, order, split, True)
+    first = _fp8_run(runner, order, split, True, tile_m)
+    # A CTA that left while a peer's copy still read its staged partial would show once other kernels take its SM.
+    concurrent = torch.cuda.Stream()
+    noise = torch.zeros(1 << 24, device="cuda")
+    concurrent.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(concurrent):
+        for _ in range(256):
+            noise.add_(1)
     for i in range(7):
-        again = _fp8_run(runner, order, split, True)
+        again = _fp8_run(runner, order, split, True, tile_m)
         assert_bitwise(again, first, f"launch {i + 1} of a fixed batch")
+    torch.cuda.current_stream().wait_stream(concurrent)
+    assert_bitwise(_fp8_run(runner, order, split, None, tile_m), first, "the two-launch form of a fixed batch")
+
+
+def test_fp8_body64_cluster_bound_fits_the_device():
+    """The 64-row body's in-launch bound (one wave of one-SM clusters, scaled from the capability's measured parts) never
+    exceeds the clusters the device runs at once."""
+    import types
+
+    from cudnn.frost.occupancy import max_active_clusters
+    from cudnn.sdpa.fwd import heuristics as heur
+
+    _device(FP8_CCS)
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    facts = types.SimpleNamespace(device_cc=(props.major, props.minor), device_sm_count=props.multi_processor_count)
+    for split in (2, 4, 8, 16):
+        bound = heur.one_sm_clusters(facts, split)
+        assert 0 < bound <= max_active_clusters(split), (split, bound, max_active_clusters(split))

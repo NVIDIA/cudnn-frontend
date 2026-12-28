@@ -770,6 +770,37 @@ def test_every_launch_re_checks_the_binding():
 
 
 @pytest.mark.cpu_only_test
+@pytest.mark.parametrize("spare_first", [False, True])
+def test_an_entry_key_bakes_one_alignment_in_either_call_order(monkeypatch, spare_first):
+    """Compiled kernels are memoized under the entry key, which does not see how many slots ``idx`` holds, so the alignment a
+    placeholder assumes follows the operand's role: rows=1 with a one-slot ``idx`` and with spare slots bake the same alignments and
+    the same disk-key facts, whichever compiles first."""
+    import cutlass.cute.runtime as rt
+
+    baked = []
+
+    class StandIn:
+        def __init__(self, tensor, assumed_align):
+            baked[-1].append(assumed_align)
+
+        def mark_layout_dynamic(self):
+            return self
+
+    monkeypatch.setattr(rt, "from_dlpack", StandIn)
+    k = entry.GdnDecodeFused("cpu", 1e-6)
+    one = make_operands(rows=1)
+    spare = dict(one, idx=torch.arange(1, 5, dtype=torch.int32))
+    facts = []
+    for ops in (spare, one) if spare_first else (one, spare):
+        views = k._args(*_binding_args(ops))
+        baked.append([])
+        entry._placeholders(views)
+        facts.append(entry._operand_facts(views))
+    assert baked[0] == baked[1] and facts[0] == facts[1]
+    assert baked[0][6] == 4  # idx
+
+
+@pytest.mark.cpu_only_test
 def test_binding_check_requires_every_operand_on_the_given_device():
     """With the entry's device given (a concrete CUDA ordinal), every operand must live on exactly it, type AND index: CPU operands of
     the served shapes and strides are a ``ValueError`` naming the operand and both devices -- host-only, no CUDA needed."""

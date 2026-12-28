@@ -1267,6 +1267,23 @@ def test_sm120_frost_paged_thd_packed_determinism(dtype_name, d, tile_n, h, kh):
 
 
 @pytest.mark.parametrize(
+    "dtype_name,d,packed,split_kv,scale",
+    [
+        ("bfloat16", 128, False, 1, -(128**-0.5)),
+        ("float16", 64, True, 1, 0.0),
+        ("float16", 128, False, 3, -0.0625),
+    ],
+    ids=["bf16-d128-negative", "fp16-d64-packed-zero", "fp16-d128-split3-negative"],
+)
+def test_sm120_frost_paged_thd_device_scale_determinism(dtype_name, d, packed, split_kv, scale):
+    """THD queries over page pools on the half general tile with a device-resident attn_scale (negative, zero, split over
+    K/V): replay, packed-origin batch invariance, the FP64 reference at the bound scale and goldens."""
+    from native_d64_paged_thd_determinism import test_thd_batch_and_golden
+
+    test_thd_batch_and_golden(dtype_name, 1, packed, 64, d=d, arch="sm120", tile_m=128, split_kv=split_kv, device_scale=scale)
+
+
+@pytest.mark.parametrize(
     "dtype_name,d,packed,split_kv,tile_m",
     [("float16", 128, False, 3, 64), ("bfloat16", 64, True, 2, 128), ("float16", 256, False, 3, 64), ("bfloat16", 256, True, 2, 128)],
 )

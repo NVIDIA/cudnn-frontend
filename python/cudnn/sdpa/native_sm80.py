@@ -28,7 +28,8 @@ def part_mismatch(device_cc, what, parts=SM80_ROW_PARTS):
     return f"{what} requires {listed}; found SM{major}{minor}"
 
 
-def data_layout_mismatch(name, shape, stride, *, thd=False):
+def data_layout_mismatch(name, shape, stride, *, thd=False, step=8):
+    """``step``: the elements in one 16-byte copy (8 for half, 16 for FP8 K / V)."""
     from cudnn.sdpa.graph_analyzer import dense_layout_ok
 
     shape, stride = tuple(shape), tuple(stride)
@@ -39,8 +40,8 @@ def data_layout_mismatch(name, shape, stride, *, thd=False):
     if not thd and not dense_layout_ok(shape, stride):
         return f"SM80 {name}: native storage requires non-overlapping strides and contiguous head dimension; got stride {stride}"
     axes = (1, 2) if thd else (0, 1, 2)
-    if any((shape[i] > 1 or (thd and i == 2)) and stride[i] % 8 for i in axes):
-        return f"SM80 {name}: native storage requires stepped strides to be multiples of 8 elements; got stride {stride}"
+    if any((shape[i] > 1 or (thd and i == 2)) and stride[i] % step for i in axes):
+        return f"SM80 {name}: native storage requires stepped strides to be multiples of {step} elements; got stride {stride}"
     return None
 
 
@@ -65,7 +66,8 @@ def forward_adapter_mismatch(api):
         desc = getattr(api, role + "_desc")
         index = ("q", "k", "v", "o").index(role)
         thd = api.thd and not (api.paged and role in ("k", "v")) and getattr(api, "_thd_origin_batch_strides", (None,) * 5)[index] is None
-        reason = forward_thd_layout_mismatch(role, desc.shape, desc.stride) if thd else data_layout_mismatch(role, desc.shape, desc.stride)
+        step = 16 if getattr(desc.dtype, "itemsize", 2) == 1 else 8
+        reason = forward_thd_layout_mismatch(role, desc.shape, desc.stride) if thd else data_layout_mismatch(role, desc.shape, desc.stride, step=step)
         if reason is not None:
             return reason
     return None
@@ -84,11 +86,14 @@ def graph_mismatch(facts, _version=None):
             if tensor is not None
         )
     )
+    from cudnn import data_type
+
+    fp8_kv = not facts.is_backward and facts.kv_dtype in (data_type.FP8_E4M3, data_type.FP8_E5M2)
     for name, shape, stride in ports:
         packed = facts.thd
         if not facts.is_backward:
             packed = packed and getattr(getattr(facts, name + "_t"), "ragged_offset", None) is not None
-        reason = data_layout_mismatch(name, shape, stride, thd=packed)
+        reason = data_layout_mismatch(name, shape, stride, thd=packed, step=16 if fp8_kv and name in ("k", "v") else 8)
         if reason is not None:
             return reason
     if facts.is_backward:

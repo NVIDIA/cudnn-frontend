@@ -265,8 +265,9 @@ def test_reject_gqa_ratio_not_integer(monkeypatch):
         ((2, 2, 256, 256), (131072, 65536, 256, 1), cudnn.data_type.FLOAT),
         ((2, 1, 256, 256), (256, 256, 0, 1), None),
         ((2, 2, 256, 256), (256, 0, 0, 1), None),
+        ((1, 1, 1, 256), (256, 256, 256, 1), None),
     ],
-    ids=["compact", "per-head-fp32", "per-key", "per-key-head-broadcast"],
+    ids=["compact", "per-head-fp32", "per-key", "per-key-head-broadcast", "one-query-row"],
 )
 def test_accept_bias(monkeypatch, dim, stride, dtype):
     assert _decline_reason(monkeypatch, bias=(dim, stride, dtype)) is None
@@ -476,6 +477,15 @@ def test_additive_bias(dt, form):
 
 
 @requires_pre_rubin_blackwell
+@pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
+def test_additive_bias_declared_with_one_query_row(dt):
+    """The bias declared ``[B, 1, 1, S_kv]`` (TransformerEngine's 111s form), not expanded over the queries."""
+    bias = _additive_bias((2, 1, 1), (2, 1), 1, 512, dt)
+    assert bias.shape == (2, 1, 1, 512)
+    _run(dt=dt, bias=bias).check()
+
+
+@requires_pre_rubin_blackwell
 @pytest.mark.parametrize("lead", [(2, 1, 1), (2, 1, 512)], ids=["per-key", "per-cell"])
 def test_additive_bias_fp32(lead):
     _run(bias=_additive_bias(lead, (2, 1), 512, 512, torch.float32)).check()
@@ -491,6 +501,22 @@ def test_additive_bias_lowest_finite_value_masks(dt):
 @pytest.mark.parametrize("lead", [(3, 1, 1), (3, 4, 300)], ids=["per-key", "per-cell-head"])
 def test_additive_bias_gqa_ragged_seqlens(lead):
     _run(b=3, hq=4, hkv=2, sq=300, skv=777, bias=_additive_bias(lead, (3, lead[1]), 300, 777, torch.bfloat16)).check()
+
+
+@requires_pre_rubin_blackwell
+@pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
+@pytest.mark.parametrize("causal", [False, True], ids=["no-mask", "causal"])
+@pytest.mark.parametrize("lead", [(2, 1, 1), (2, 1, 300)], ids=["per-key", "per-cell"])
+def test_additive_bias_fully_masked_rows(dt, causal, lead):
+    """Query rows whose bias masks every key: the forward writes LSE = -inf and O = 0 there, and the rows must contribute zero to
+    every gradient. A per-key bias masks all rows of batch 0, a per-cell bias its first 64."""
+    sq = 300
+    bias = _additive_bias(lead, (2, 1), sq, sq, dt).clone()
+    dead_rows = sq if lead[2] == 1 else 64
+    bias[0, :, :dead_rows] = float("-inf")
+    masks = dict(keep=_causal_keep(sq, sq, causal=True), use_causal_mask=True) if causal else {}
+    run = _run(dt=dt, sq=sq, skv=sq, bias=bias, **masks).check()
+    assert not run.outs[0][0][0, :, :dead_rows].any(), "dQ of a fully masked row must be zero"
 
 
 @requires_pre_rubin_blackwell

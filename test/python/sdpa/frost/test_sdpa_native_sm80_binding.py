@@ -22,7 +22,7 @@ _INDICES = tuple(range(9))
 def _fixture(dtype="bfloat16", features=True, wide=0, planned=0.125):
     path = Path(prep.__file__).parent / "kernels/sm80/prepared_host.py"
     host = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == "host")
-    names = [a.arg for a in host.args.args if "Constexpr" not in ast.unparse(a.annotation)]
+    names = [a.arg for a in host.args.args if a.annotation is None or "Constexpr" not in ast.unparse(a.annotation)]
     roles = prep.ROLES
     assert tuple(names[:-3]) == roles
     assert names[-3:] == ["scale_log2", "inv_scale", "stream"]

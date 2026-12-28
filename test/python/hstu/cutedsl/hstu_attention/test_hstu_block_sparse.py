@@ -1127,6 +1127,78 @@ def test_bf16_forward_mixes_empty_and_nonempty_work_rows(head_dim):
     assert int(torch.count_nonzero(actual[q_work_tile:])) == 0
 
 
+def _qlen1_forward_in_guarded_o(q, k, v, cu_q, cu_k, func, max_seqlen_k, guard_rows=512):
+    o_storage = torch.full(
+        (guard_rows + q.shape[0] + guard_rows, *q.shape[1:]),
+        float("nan"),
+        dtype=q.dtype,
+        device=q.device,
+    )
+    o = o_storage[guard_rows : guard_rows + q.shape[0]]
+    fwd = HSTUFwdSm100(
+        sample_q=q,
+        sample_k=k,
+        sample_v=v,
+        sample_o=o,
+        sample_cu_seqlens_q=cu_q,
+        sample_cu_seqlens_k=cu_k,
+        max_seqlen_q=1,
+        max_seqlen_k=max_seqlen_k,
+        window_size=(-1, -1),
+        alpha=0.7,
+        scaling_seqlen=1.0,
+        sample_func=func,
+    )
+    assert fwd.check_support()
+    fwd.compile()
+    fwd.execute(q, k, v, o, cu_q, cu_k, func_tensor=func)
+    torch.cuda.synchronize()
+    assert bool(o_storage[:guard_rows].isnan().all()), "rows before o were written"
+    assert bool(o_storage[guard_rows + q.shape[0] :].isnan().all()), "rows after o were written"
+    return o.clone()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(not _IS_SM10X, reason="requires an SM10x Blackwell GPU")
+@pytest.mark.parametrize("empty_at", ["first", "middle", "last"])
+@pytest.mark.parametrize("pattern", ["full", "mask"])
+@pytest.mark.parametrize("head_dim", [32, 64, 128, 256])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_qlen1_forward_empty_sequence_writes_no_rows(dtype, head_dim, pattern, empty_at):
+    # The persistent qlen=1 kernel still schedules a tile for a zero-length
+    # query sequence.  Without the fix that tile reads another sequence's block
+    # counts and stores 128 rows before its own position: before o and into
+    # other sequences' rows, or it faults or hangs when the sequence is first.
+    # D256 does not use the persistent scheduler and is a control.
+    num_rows = 299
+    empty_idx = {"first": 0, "middle": num_rows // 2, "last": num_rows}[empty_at]
+    k_lengths = tuple(1 + (37 * b) % 256 for b in range(num_rows + 1))
+    q_lengths = tuple(0 if b == empty_idx else 1 for b in range(num_rows + 1))
+    max_seqlen_k = max(k_lengths)
+    q, k, v, cu_q, cu_k = _packed_qkv(q_lengths, k_lengths, head_dim=head_dim, dtype=dtype)
+    func = make_arbitrary_func(q_lengths, k_lengths, pattern=pattern, device=q.device)
+
+    o = _qlen1_forward_in_guarded_o(q, k, v, cu_q, cu_k, func, max_seqlen_k)
+    expected = arbitrary_forward_reference(q, k, v, cu_q, cu_k, func, alpha=0.7, scaling_seqlen=1.0)
+    torch.testing.assert_close(o.float(), expected, rtol=4e-2, atol=4e-2)
+
+    # Replay into a fresh buffer: same bytes.
+    o_replay = _qlen1_forward_in_guarded_o(q, k, v, cu_q, cu_k, func, max_seqlen_k)
+    assert torch.equal(o.view(torch.int16), o_replay.view(torch.int16))
+
+    # The same batch without the empty sequence: every row has the same bytes.
+    # The empty sequence has no query rows, so q, o and func rows are unchanged;
+    # only its keys are dropped.
+    k0, k1 = int(cu_k[empty_idx]), int(cu_k[empty_idx + 1])
+    keep_k = torch.cat([k[:k0], k[k1:]])
+    keep_v = torch.cat([v[:k0], v[k1:]])
+    keep_k_lengths = k_lengths[:empty_idx] + k_lengths[empty_idx + 1 :]
+    keep_cu_q = packed_cu_seqlens(q_lengths[:empty_idx] + q_lengths[empty_idx + 1 :], device=q.device)
+    keep_cu_k = packed_cu_seqlens(keep_k_lengths, device=q.device)
+    o_alone = _qlen1_forward_in_guarded_o(q, keep_k, keep_v, keep_cu_q, keep_cu_k, func, max(keep_k_lengths))
+    assert torch.equal(o.view(torch.int16), o_alone.view(torch.int16))
+
+
 @pytest.mark.L0
 @pytest.mark.skipif(not _IS_SM10X, reason="requires an SM10x Blackwell GPU")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

@@ -488,7 +488,7 @@ class Capabilities:
     delegated: frozenset[str] = frozenset()
     # cc codes outside [sm_lo, sm_hi] the row also serves (Thor on the SM100-line rows, cc 8.6 on the SM89 rows).
     sm_extra: frozenset[int] = frozenset()
-    # A ``bias`` row that reads the bias through its declared strides: ``(1|B, 1|H_q, S_q, S_kv)``, a stride-0 batch /
+    # A ``bias`` row that reads the bias through its declared strides: ``(1|B, 1|H_q, 1|S_q, S_kv)``, a stride-0 batch /
     # head / query axis broadcasting.  False = the compact ``(1|B, H_q, S_q, S_kv)`` bias.
     bias_strided: bool = False
     # dSink from the shared fixed-order pass after the row's launch (``bwd/dsink_pass.py``); the row's adapter is then built
@@ -850,8 +850,8 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         dim = tuple(bias_like_t.get_dim())
         if capabilities.bias_strided and label == "bias":
             stride = tuple(bias_like_t.get_stride())
-            if len(dim) != 4 or dim[0] not in (1, facts.b) or dim[1] not in (1, facts.h_q) or dim[2:] != (facts.s_q, facts.s_kv):
-                return f"bias must be (1|B, 1|H_q, S_q, S_kv) = (1|{facts.b}, 1|{facts.h_q}, {facts.s_q}, {facts.s_kv}); got {dim}"
+            if len(dim) != 4 or dim[0] not in (1, facts.b) or dim[1] not in (1, facts.h_q) or dim[2] not in (1, facts.s_q) or dim[3] != facts.s_kv:
+                return f"bias must be (1|B, 1|H_q, 1|S_q, S_kv) = (1|{facts.b}, 1|{facts.h_q}, 1|{facts.s_q}, {facts.s_kv}); got {dim}"
             if any(st < 0 for st in stride) or (facts.s_kv > 1 and stride[3] == 0):
                 return f"bias strides must be non-negative with a stepping key axis; got {stride}"
             if bias_like_t.get_data_type() not in (facts.dtype, cudnn.data_type.FLOAT):
@@ -2361,8 +2361,24 @@ def _d192_accumulation_serves(facts: "ga.SdpaGraphFacts", ccs=None, deterministi
     )
 
 
+def _dense_bshd_physical_mismatch(facts: "ga.SdpaGraphFacts", *, allow_batch_padding: bool = False) -> Optional[str]:
+    """Match ``api_dsl_sm107._bshd_physical_ok`` for dense ports without importing torch or cutlass."""
+    if facts.thd:
+        return None
+    from cudnn.sdpa.fwd.config_sm100 import canonical_bhsd_strides
+
+    for name, dim, stride in facts.port_layouts:
+        b, h, s, d = (int(x) for x in dim)
+        bs, hs, ss, ds = canonical_bhsd_strides((b, h, s, d), tuple(int(x) for x in stride))
+        batch_ok = (bs >= s * h * d and bs % 8 == 0) if allow_batch_padding else bs == s * h * d
+        if (hs, ss, ds) != (d, h * d, 1) or not batch_ok:
+            expect = "compact BSHD rows with 16-byte aligned batch pitch" if allow_batch_padding else "compact BSHD storage"
+            return f"{name} must use {expect}; got stride {tuple(stride)}"
+    return None
+
+
 def _sm107_mxfp8_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
-    return _sm107_chunk_launch_mismatch(facts, version) or _d256_mxfp8_scale_mismatch(facts)
+    return _sm107_chunk_launch_mismatch(facts, version) or _d256_mxfp8_scale_mismatch(facts) or _dense_bshd_physical_mismatch(facts)
 
 
 def _sm107_chunk_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
@@ -2385,7 +2401,11 @@ def _sm107_chunk_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optiona
 def _sm107_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     if facts.deterministic and facts.thd:
         return "the Rubin D256 half bodies serve use_deterministic_algorithm on dense graphs only"
-    return _sm107_chunk_launch_mismatch(facts, version)
+    return _sm107_chunk_launch_mismatch(facts, version) or _dense_bshd_physical_mismatch(facts)
+
+
+def _sm107_d192_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    return _native_d256_launch_mismatch(facts, version) or _dense_bshd_physical_mismatch(facts, allow_batch_padding=True)
 
 
 def _native_d256_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
@@ -2397,7 +2417,7 @@ def _sm107_fp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Opti
     # so a scale <= 0 is declined here (and a runtime one refused before launch) rather than failing at execute.
     if facts.thd and facts.scale is not None and not facts.scale > 0:
         return "the sm107 FP8 THD backward needs a positive attn_scale"
-    return _native_d256_launch_mismatch(facts, version)
+    return _native_d256_launch_mismatch(facts, version) or _dense_bshd_physical_mismatch(facts)
 
 
 def _native_d256_head_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
@@ -2495,7 +2515,7 @@ def _sm100_d256_spec() -> EngineSpec:
     Tensor maps retain each operand's actual width; delta and GQA fold use the value width. Any S_q / S_kv (padded to 128 / 256 and masked), dense, top-left and bottom-right causal,
     sliding window (left), MHA / GQA / MQA, contiguous fp32 Stats, bf16 / fp16.  Dense io takes any nonoverlapping B/H/S
     stride order with 16-byte pitches (``dense_flex``), port by port; packed THD io stays BSHD rows.  A dense additive
-    bias ``(1|B, 1|H_q, S_q, S_kv)`` in the io dtype or fp32 is read through its declared strides (``bias_strided``): one
+    bias ``(1|B, 1|H_q, 1|S_q, S_kv)`` in the io dtype or fp32 is read through its declared strides (``bias_strided``): one
     value per key row when the query axis broadcasts, one per cell otherwise.  Declined, each
     asserted by a test (``test_sdpa_bwd_d256_sm100.py``): dense padding masks, dBias, right-band
     widening and decode shapes. Dense and THD deterministic requests use the same fixed-order chain.  Sink / dSink: the
@@ -2551,7 +2571,7 @@ def _sm107_d192_spec() -> EngineSpec:
             sm_hi=_RUBIN[1],
             d=frozenset({128, 192}),
             dqk_ge_dv=True,
-            declaration_check=_native_d256_launch_mismatch,
+            declaration_check=_sm107_d192_mismatch,
             d_envelope=False,
             dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
             gqa=True,
@@ -2648,7 +2668,7 @@ def _sm107_d512_spec() -> EngineSpec:
         name="sdpa_bwd_sm107_d512",
         capabilities=Capabilities(
             implementation="sdpa_bwd_sm107_d512",
-            declaration_check=_d512_half_launch_mismatch,
+            declaration_check=_sm100_dense_layout_mismatch,
             zero_scale=True,
             sm_lo=_RUBIN[0],
             sm_hi=_RUBIN[1],

@@ -23,7 +23,8 @@ strided layouts, and the bitwise identity of O / Stats with the outputs off -- e
 
 import inspect
 import math
-from dataclasses import fields
+from dataclasses import fields, replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -71,7 +72,7 @@ def _caps(name):
 
 @pytest.mark.cpu_only_test
 def test_rows_claim_exactly_the_wired_flavors():
-    """SM100 and SM107 share the adapter's shape constants. Both SM90 half owners store scores only for THD graphs."""
+    """SM100 and SM107 share the adapter's shape constants. Both SM90 half owners support packed score outputs."""
     from cudnn.sdpa.fwd import engines
     from cudnn.sdpa.fwd.config_sm100 import SM100_SCORE_STATS_SHAPES
     from cudnn.sdpa.fwd.config_sm107 import SM107_SCORE_STATS_SHAPES
@@ -93,6 +94,119 @@ def test_rows_claim_exactly_the_wired_flavors():
     for spec in engines.ENGINE_SPECS:
         if spec.name not in (*_ROWS, "sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm107", *thd_rows):
             assert not spec.capabilities.score_max and not spec.capabilities.score_sum_exp, spec.name
+
+
+@pytest.mark.cpu_only_test
+def test_sm90_packed_mla_scheduler_domain():
+    from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_NATURAL
+    from cudnn.sdpa.fwd import engines, heuristics
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.contract import NAME
+
+    caps = _caps(NAME)
+    facts = _facts(device_cc=(9, 0), thd=True, causal=True, h_q=4, h_kv=4, s_q=8192, s_kv=8192, d_qk=192, has_score_sum_exp=False)
+    for change in (
+        {},
+        {"s_q": 128},
+        {"h_q": 128, "h_kv": 128},
+        {"window_left": 64},
+        {"has_score_sum_exp": True},
+        {"has_score_max": False, "has_score_sum_exp": True},
+        {"has_score_sum_exp": True, "wants_stats": True},
+    ):
+        case = replace(facts, **change)
+        domain = engines.effective_sched_policies(caps, case)
+        assert {SCHED_NATURAL, SCHED_LPT} <= domain
+        assert set(heuristics._sched_points(caps, case)) == domain
+    for change in ({"causal": False}, {"has_score_max": False}, {"d_qk": 128}, {"d_v": 192}):
+        assert engines.effective_sched_policies(caps, replace(facts, **change)) == {SCHED_NATURAL}
+
+
+@pytest.mark.parametrize("dims", [(64, 64), (128, 128), (192, 128)])
+@pytest.mark.cpu_only_test
+def test_sm90_score_max_selects_unsplit_three_wg(dims):
+    from cudnn.sdpa.fwd import engines, heuristics
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.contract import NAME
+
+    facts = _facts(device_cc=(9, 0), d_qk=dims[0], d_v=dims[1], has_score_sum_exp=False)
+    caps = _caps(NAME)
+    plans = heuristics.recommend("A", facts, {NAME: 20540})
+    assert plans and all(plan.engine_id == 20540 and (plan.knobs.split_kv or 1) == 1 for plan in plans)
+    for change in ({"has_paged_kv": True}, {"has_score_sum_exp": True}):
+        assert engines.mismatch(caps, replace(facts, **change)) is not None
+    assert engines.mismatch(caps, facts, engines.SdpaFwdKnobs(split_kv=2)) is not None
+
+
+@pytest.mark.parametrize("owner", ["sdpa_fwd_sm90_f16_three_wg", "sdpa_fwd_sm90_d128_multi_q"])
+@pytest.mark.cpu_only_test
+def test_sm90_dense_score_max_declines_ragged_offsets(owner):
+    from cudnn.sdpa.fwd import engines
+
+    facts = _facts(device_cc=(9, 0), d_qk=192, has_score_sum_exp=False, score_max_t=SimpleNamespace(ragged_offset=None))
+    caps = _caps(owner)
+    assert engines.mismatch(caps, facts) is None
+    mixed = replace(facts, score_max_t=SimpleNamespace(ragged_offset=object()))
+    assert "ragged" in (engines.mismatch(caps, mixed) or "")
+    assert "ragged" in (engines.mismatch(caps, replace(facts, wants_stats=True, stats_t=mixed.score_max_t)) or "")
+
+
+@pytest.mark.cpu_only_test
+def test_sm90_dense_mla_maximum_uses_row_split_geometry():
+    from cudnn.sdpa.fwd import engines, heuristics
+    from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q.contract import NAME
+
+    facts = _facts(device_cc=(9, 0), d_qk=192, h_q=128, h_kv=128, s_q=8192, s_kv=8192, has_score_sum_exp=False)
+    plans = heuristics.recommend("A", facts, {NAME: 20541})
+    assert plans
+    for plan in plans:
+        assert (plan.engine_id, plan.knobs.tile_m, plan.knobs.tile_n) == (20541, 128, 64)
+        assert engines.mismatch(_caps(NAME), facts, plan.knobs) is None
+        assert engines.mismatch(_caps(NAME), replace(facts, has_score_max=False), plan.knobs) is not None
+    assert "fixed graph geometry" in (engines.mismatch(_caps(NAME), replace(facts, shape_overrides=True)) or "")
+
+
+@pytest.mark.cpu_only_test
+def test_sm90_packed_mla_compile_key_buckets_query_work(monkeypatch):
+    from cudnn.sdpa.fwd.api_dsl import _load_sm90_kernel_module
+    from cudnn.sdpa.fwd.config_sm90 import D512_FLAVOR, TemplateParams
+
+    params = TemplateParams(thd_varlen=True, seq_kv_lens_present=True, has_score_max=True, head_tile=192)
+    module = _load_sm90_kernel_module(D512_FLAVOR, params)
+    monkeypatch.setattr(module, "_compile", lambda *args, **kwargs: (args, kwargs))
+
+    def key(sq):
+        qk, vo = (0, 192, 4 * 192, 1), (0, 128, 4 * 128, 1)
+        return module.compile(2, 4, 4, sq, sq, qk, qk, vo, vo, (0, 1, 4), d_qk=192, d_v=128)
+
+    small, large = key(2048), key(8192)
+    assert small == key(1024) and large == key(8193)
+    assert small[0] == large[0] and small[0][3:5] == (0, 0)
+    assert small[1]["two_ctas"] is False and large[1]["two_ctas"] is True
+
+
+@pytest.mark.cpu_only_test
+def test_sm90_native_mla_template_requires_score_output():
+    from cudnn.sdpa.fwd.config_sm90 import TemplateParams, validate_params
+
+    with pytest.raises(ValueError, match="native D192/V128 requires score_max"):
+        validate_params(TemplateParams(head_tile=192))
+
+
+@pytest.mark.cpu_only_test
+def test_sm90_dedicated_mla_rejects_score_outputs():
+    from cudnn.sdpa.fwd.kernels.sm90.d192x128_f16_multi_q.config import TemplateParams, validate_params
+
+    with pytest.raises(ValueError, match="score_max"):
+        validate_params(TemplateParams(head_tile=192, has_score_max=True))
+    with pytest.raises(ValueError, match="score_sum_exp"):
+        validate_params(TemplateParams(head_tile=192, has_score_sum_exp=True))
+
+
+@pytest.mark.cpu_only_test
+def test_sm90_score_max_rejected_by_native_d64():
+    from cudnn.sdpa.fwd.kernels.sm90.d64_f16_one_wg.config import TemplateParams, validate_params
+
+    with pytest.raises(ValueError, match="score_max"):
+        validate_params(TemplateParams(has_score_max=True))
 
 
 @pytest.mark.cpu_only_test
@@ -352,8 +466,7 @@ def test_adapter_check_support_declines_typed(monkeypatch, cc):
 
 
 def test_adapter_declines_on_the_other_arch_lines(monkeypatch):
-    """The SM120 / SM80 / SM90 adapters never see the samples (their rows decline the ports); the shared constructor still
-    records them, and the SM100-family adapter is the only one whose check_support can admit them."""
+    """The shared constructor records the samples even on SM120, whose adapter declines them."""
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDsl
 
     assert "sample_score_max" in inspect.signature(SdpaFwdDsl.__init__).parameters
