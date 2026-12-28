@@ -483,8 +483,9 @@ def test_the_card_digest_is_of_the_files_bytes_and_a_cell_digest_of_its_canonica
 
 def test_the_ids_digest_of_a_prompt_as_run_is_kept_and_held_against_the_digest_the_card_pins(tmp_path):
     """The ids digest is over four bytes per id, little-endian, in order.  A run tells the resolver the ids every prompt
-    of the cell became: the result names each prompt with its tokens, its ids digest and the template options as run;
-    where the card pins a digest for a prompt, ids of another digest are refused -- the run's prompt is not the card's."""
+    of the cell became: the result names each prompt with its tokens, its ids digest and the template options as run --
+    what the run says it gave the template, not a copy of what the card writes; where the card pins a digest for a
+    prompt, ids of another digest are refused -- the run's prompt is not the card's."""
     import benchmark_card
 
     ids = [3, 1, 4, 1, 5, 248046]
@@ -499,6 +500,14 @@ def test_the_ids_digest_of_a_prompt_as_run_is_kept_and_held_against_the_digest_t
         {"id": "product", "tokens": 2, "ids_sha256": benchmark_card.ids_sha256([7, 8]), "chat_template_kwargs": {"enable_thinking": False}},
         {"id": "accents", "tokens": 6, "ids_sha256": digest, "chat_template_kwargs": {}},
     ]
+    as_run = {"enable_thinking": True, "reasoning_effort": "low"}  # not the options the card writes for this prompt
+    resolved.ran(0, [7, 8], as_run)
+    assert resolved.cell.prompts[0].options == {"enable_thinking": False} and resolved.prompts_run[0]["chat_template_kwargs"] == as_run
+    as_run["enable_thinking"] = False
+    assert resolved.prompts_run[0]["chat_template_kwargs"]["enable_thinking"] is True, "a copy: what the run changes later is not what ran"
+    assert resolved.result([[1], [2]], [])["prompts"][0]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
+    resolved.ran(0, [7, 8], {"enable_thinking": False})
+    resolved.ran(1, ids, {})
     with pytest.raises(ValueError) as said:
         resolved.ran(1, ids[:-1], {})
     expected = f"--benchmark-cell rounds, prompt accents: the card pins ids_sha256 {digest} and this checkpoint's chat template and tokenizer make 5 ids of "

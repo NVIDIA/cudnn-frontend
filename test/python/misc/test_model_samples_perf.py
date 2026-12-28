@@ -2869,7 +2869,9 @@ def test_perf_main_on_a_benchmark_card_on_cpu(monkeypatch, capsys, tmp_path):
     said before the load.  The report file and the file of ``--dump-tokens`` hold ONE ``benchmark_card`` section: the
     card and the cell by their digests, every prompt with the ids it became and its template options, per round its
     span and steps, the cell's statistic with the sum of spans beside it.  The new ids the mode's rounds made for a
-    prompt are those of an ordinary run of the same cell.  The section is said once, by the report."""
+    prompt are those of an ordinary run of the same cell.  The section is said once, by the report.  With ``--sequences
+    2`` the run is a fixed batch of every prompt, and the section and the report say so beside the cell's one request
+    at a time."""
     directory = _checkpoint_directory(tmp_path / "tiny-checkpoint")
     cell = {"prompts": ["nines", "pi"], "new_tokens": 7, "sampling": "greedy", "draft_tokens": 0, "draft_list": None, "statistic": "median_of_medians"}
     card = _card_file(tmp_path / "cards", CARD_PROMPTS, {"c": cell})
@@ -2925,6 +2927,16 @@ def test_perf_main_on_a_benchmark_card_on_cpu(monkeypatch, capsys, tmp_path):
     assert len({prompt["stop"]["new_ids_sha256"] for prompt in section["prompts"]}) == 2, "two prompts, two lists of new ids"
     assert [line[len("[00] benchmark card: ") :] for line in ordinary_err if line.startswith("[00] benchmark card: ")] == section["lines"]
     assert "rounds" not in section and "statistics" not in section, "a run that times nothing states no figure"
+    # the same cell with --sequences 2: a fixed batch of every prompt, in the section as run and said by the report
+    code = sample.main([*of_cell, "--sequences", "2", "--perf", "--perf-requests", "2", "--perf-warmup", "2", "--perf-report", "batch.json"])
+    batch_err = " ".join(capsys.readouterr().err.split())
+    batch = json.loads((tmp_path / "batch.json").read_text())["benchmark_card"]
+    assert code == 0 and (block["sequences"], section["sequences"], batch["sequences"]) == ([1], [1], [2])
+    assert (batch["cell_sha256"], batch["protocol"]) == (block["cell_sha256"], block["protocol"]) and batch["protocol"]["concurrency"] == 1
+    label = (
+        "a fixed batch of 2 sequences of every prompt, started together: the cell is one request at a time, and a figure of this run is per sequence of a batch"
+    )
+    assert batch["lines"][-1] == label and label in batch_err and not any("fixed batch" in line for line in [*block["lines"], *section["lines"]])
 
 
 def _capacities(monkeypatch):

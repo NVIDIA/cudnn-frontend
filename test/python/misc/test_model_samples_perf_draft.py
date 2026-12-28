@@ -501,8 +501,9 @@ def test_a_run_of_a_benchmark_card_with_draft_tokens_times_every_prompt_of_the_c
     their digests -- the draft tokens and the digest of their list in the protocol -- and holds per prompt the ids
     digest as run, the stop read from its new ids, and per round the span from the first new token to the last and the
     steps it took: tokens a step AND ms a step, which the count of new tokens alone does not give.  The cell's statistic
-    is formed from those spans, the rate from it.  A prompt whose rounds kept other counts fails the run's second
-    statement, and the rate with it."""
+    is formed from those spans, the rate from it.  The new tokens of a timed request are those of its own prompt: three
+    prompts make three lists, and with the cell's prompts in another order every list follows its prompt.  A prompt
+    whose rounds kept other counts fails the run's second statement, and the rate with it."""
     import hashlib
     import statistics
 
@@ -516,18 +517,21 @@ def test_a_run_of_a_benchmark_card_with_draft_tokens_times_every_prompt_of_the_c
     cell["draft_list"] = {"file": "list.json", "sha256": hashlib.sha256(listed).hexdigest()}
     prompts = {f"p{index}": {"messages": [{"role": "user", "content": f"prompt {index}"}]} for index in range(3)}
 
-    def run(directory, **more):
-        """The mode on the card written into ``directory``, the cell resolved and told its prompts as the program does."""
+    def run(directory, order=(0, 1, 2), **more):
+        """The mode on the card written into ``directory``, the cell's prompts in ``order`` (the first one is the session's),
+        the cell resolved and told its prompts as the program does."""
         directory.mkdir()
         (directory / "list.json").write_bytes(listed)
+        held = {**cell, "prompts": [f"p{place}" for place in order]}
         (directory / "card.json").write_text(
-            json.dumps({"format": "model-sample-benchmark-card/1", "name": "made-up", "prompts": prompts, "cells": {"drafted": cell}})
+            json.dumps({"format": "model-sample-benchmark-card/1", "name": "made-up", "prompts": prompts, "cells": {"drafted": held}})
         )
         resolved = benchmark_card.resolve(str(directory / "card.json"), "drafted")
-        for index, ids in enumerate([first, *others]):
+        made = [[first, *others][place] for place in order]
+        for index, ids in enumerate(made):
             resolved.ran(index, ids.tolist(), {})
         section = lambda rounds, missing: resolved.timed_result(rounds, (271,), missing)
-        return _mode(monkeypatch, directory, reduced=False, scheduled=False, further=others, card=section, **more)
+        return _mode(monkeypatch, directory, reduced=False, scheduled=False, further=made[1:], card=section, **more)
 
     outcome, said, events, report = run(tmp_path / "card")
     timed = [("reset", False, False), ("timed", 13)]
@@ -572,6 +576,17 @@ def test_a_run_of_a_benchmark_card_with_draft_tokens_times_every_prompt_of_the_c
     assert lines.startswith(f"benchmark card card.json, cell drafted: card sha256 {block['card_sha256'][:12]}, cell sha256 {block['cell_sha256'][:12]} "), lines
     assert f"3 prompts x 2 rounds of 13 new tokens: sum_of_spans {value:.3f} ms per token ({1000 / value:.1f} tokens/s)" in lines
     assert all(len(line) <= perf.WIDTH for line in screen) and screen == said[said.index(screen[0]) :][: len(screen)]
+
+    # the new tokens of a timed request are its own prompt's: three lists, and in another order of the cell each follows its prompt
+    tokens = [prompt["stop"]["new_ids_sha256"] for prompt in block["prompts"]]
+    assert len(set(tokens)) == 3, "three prompts, three lists of new tokens"
+    _, _, _, swapped_report = run(tmp_path / "swapped", order=(0, 2, 1))
+    swapped = json.loads(swapped_report.read_text())["benchmark_card"]
+    assert [prompt["id"] for prompt in swapped["prompts"]] == ["p0", "p2", "p1"] and swapped["cell_sha256"] != block[
+        "cell_sha256"
+    ], "another order: another cell"
+    assert [prompt["stop"]["new_ids_sha256"] for prompt in swapped["prompts"]] == [tokens[0], tokens[2], tokens[1]]
+    assert [prompt["ids_sha256"] for prompt in swapped["prompts"]] == [block["prompts"][place]["ids_sha256"] for place in (0, 2, 1)]
 
     # the first step of the second prompt's second round keeps another count than the comparison gave: its rounds are not one request
     warm, own, second, third = len(data["requests"][0]["kept"]), head["steps"][0], block["prompts"][1]["steps"][0], block["prompts"][2]["steps"][0]
