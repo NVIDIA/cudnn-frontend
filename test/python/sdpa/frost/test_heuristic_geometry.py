@@ -400,18 +400,21 @@ def test_nonpaged_mask_free_thd_pack_first(d, dtype, s_q):
 
 
 def test_nonpaged_thd_pack_first_follows_the_measured_parts():
-    """cc 10.0, 10.3 and the cc 10.7 multi-Q body pack first; another SM100-row cc and the other cc 10.7 bodies keep the previous
-    pack order."""
+    """cc 10.0, 10.3 and the cc 10.7 multi-Q body (and the half row that plans it) pack first; another SM100-row cc and the other
+    cc 10.7 bodies keep the previous pack order."""
     multi_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_multi_q")
     assert (10, 3) in heur.SM100_THD_SHORT_Q_CCS
     for cc in heur.SM100_THD_SHORT_Q_CCS:
         assert heur._sm100_nonpaged_thd_pack_first(multi_q.capabilities, _short_q_thd(b=4, h_q=64, h_kv=8, s_q=32, d_qk=64, d_v=64, device_cc=cc))
     assert not heur._sm100_nonpaged_thd_pack_first(multi_q.capabilities, _short_q_thd(b=4, h_q=64, h_kv=8, s_q=32, d_qk=64, d_v=64, device_cc=(10, 1)))
-    rubin = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm107_d128_multi_q")
-    assert heur._sm100_nonpaged_thd_pack_first(rubin.capabilities, _short_q_thd(b=4, h_q=64, h_kv=8, s_q=4, device_cc=(10, 7)))
+    rubin = _short_q_thd(b=4, h_q=64, h_kv=8, s_q=4, device_cc=(10, 7))
+    for name in ("sdpa_fwd_prefill_sm107", "sdpa_fwd_sm107_d128_multi_q"):
+        caps = next(s for s in ENGINE_SPECS if s.name == name).capabilities
+        assert heur._sm100_nonpaged_thd_pack_first(caps, rubin)
+        assert heur._pack_gqa_points(caps, rubin, 128)[0] is True
     for name in ("sdpa_fwd_sm107_shared_single_q", "sdpa_fwd_sm107_d256_lookahead"):
         other = next(s for s in ENGINE_SPECS if s.name == name)
-        assert not heur._sm100_nonpaged_thd_pack_first(other.capabilities, _short_q_thd(b=4, h_q=64, h_kv=8, s_q=4, device_cc=(10, 7)))
+        assert not heur._sm100_nonpaged_thd_pack_first(other.capabilities, rubin)
 
 
 @requires_dsl

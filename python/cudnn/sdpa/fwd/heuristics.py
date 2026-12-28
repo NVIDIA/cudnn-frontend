@@ -3068,7 +3068,7 @@ SM100_THD_MASK_FREE_PACK_MAX_S_Q = 128  # past it mask-free d128 FP16 unpacked m
 
 
 def _sm100_nonpaged_thd_pack_first(caps: Capabilities, facts) -> bool:
-    """Nonpaged causal or mask-free half THD GQA on cc 10.0 / 10.3 and the cc 10.7 ordinary multi-Q body (20559) where the packed multi-Q plan leads the unpacked one beyond the groups
+    """Nonpaged causal or mask-free half THD GQA on cc 10.0 / 10.3 and the cc 10.7 half row's multi-Q body (20559) where the packed multi-Q plan leads the unpacked one beyond the groups
     _prefer_thd_pack_gqa and _sm100_mask_free_thd_pack name: every integral d128 group up to 16, and d64 up to
     SM100_THD_D64_PACK_MAX_S_Q query rows. Mask-free (no window, sink or right band) graphs pack up to
     SM100_THD_MASK_FREE_PACK_MAX_S_Q query rows."""
@@ -3077,7 +3077,8 @@ def _sm100_nonpaged_thd_pack_first(caps: Capabilities, facts) -> bool:
     return (
         (
             (_sm100_f16(caps, facts) and tuple(facts.device_cc or ()) in SM100_THD_SHORT_Q_CCS)
-            or (caps.implementation == _sm107_multi_q.NAME and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16))
+            # The unmigrated cc 10.7 half row plans this body before it picks an implementation, so it carries none.
+            or (caps.sm_lo == 107 and caps.implementation in ("", _sm107_multi_q.NAME) and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16))
         )
         and facts.thd
         and not facts.has_paged_kv
