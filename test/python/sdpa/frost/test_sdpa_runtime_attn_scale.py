@@ -348,8 +348,11 @@ def test_device_scale_changes_between_executes_and_replays(engine, sms, d):
 
 DENSE_LENGTHS = (150, 77)  # padded (B, H, S, D) with S = 192: rows and keys past each length are padding
 DENSE_S = 192
-DENSE_ROWS = tuple(("sdpa_fwd_sm100_d128_multi_q", (100, 103), f) for f in ("padded", "sink", "score_outputs", "stats_log2")) + tuple(
-    ("sdpa_fwd_sm120_f16_general", (120, 121), f) for f in ("padded", "sink", "stats_log2")
+DENSE_ROWS = (
+    tuple(("sdpa_fwd_sm100_d128_multi_q", (100, 103), f, 128) for f in ("padded", "sink", "score_outputs", "stats_log2"))
+    + tuple(("sdpa_fwd_sm120_f16_general", (120, 121), f, 128) for f in ("padded", "sink", "stats_log2"))
+    + tuple(("sdpa_fwd_sm90_f16_three_wg", (90,), f, 128) for f in ("padded", "sink", "stats_log2"))
+    + (("sdpa_fwd_sm90_f16_three_wg", (90,), "padded", 256),)
 )
 
 
@@ -425,15 +428,15 @@ def _dense_device_case(feature, d=128):
 
 @requires_dsl
 @pytest.mark.L0
-@pytest.mark.parametrize("engine, sms, feature", DENSE_ROWS, ids=[f"{c[0]}-{c[2]}" for c in DENSE_ROWS])
-def test_dense_device_scale(engine, sms, feature):
+@pytest.mark.parametrize("engine, sms, feature, d", DENSE_ROWS, ids=[f"{c[0]}-{c[2]}" + ("" if c[3] == 128 else f"-d{c[3]}") for c in DENSE_ROWS])
+def test_dense_device_scale(engine, sms, feature, d):
     """The dense (padded) launch of each device-scale row reads a device-resident attn_scale, alone and with each output or
     operand the row admits beside it; every live row is checked against the FP64 reference at each sign and at zero."""
     if _SM not in sms:
         pytest.skip(f"{engine}: a device attn_scale is read on sm_{sms}; have sm_{_SM}")
-    g, pack, out, value, ref = _dense_device_case(feature)
+    g, pack, out, value, ref = _dense_device_case(feature, d)
     ws = _build(g, engine)
-    for scale in _scales(128):
+    for scale in _scales(d):
         value.fill_(scale)
         got = _run(g, pack, out, ws)
         want = ref(scale)
