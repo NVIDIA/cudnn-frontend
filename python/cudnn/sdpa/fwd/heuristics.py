@@ -6604,6 +6604,20 @@ def _sm90_override_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
     return [PlanConfig(engine_id, knobs)] if mismatch(spec.capabilities, facts, knobs) is None else []
 
 
+def _sm80_override_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
+    """The SM80 K-prefetch body unsplit and unpacked in natural order, its tiles left to the adapter's shape rule, for a dense
+    graph with shape overrides: the SM80 policy row declines overrides, and this body is the one SM80 body with an override
+    executor."""
+    from .kernels.sm80.f16_k_prefetch.contract import NAME
+
+    engine_id = offered.get(NAME)
+    if engine_id is None or not facts.shape_overrides or facts.thd:
+        return []
+    spec = next(s for s in ENGINE_SPECS if s.name == NAME)
+    knobs = SdpaFwdKnobs(sched_policy=SCHED_NATURAL, pack_gqa=False, split_kv=1)
+    return [PlanConfig(engine_id, knobs)] if mismatch(spec.capabilities, facts, knobs) is None else []
+
+
 # The 128-wide swap-AB rendering streams half the D256 tile's bytes per KV tile: the decode-tile split model at this weight
 # (study l3 split rule, pre-registered seen / holdout fit).
 SM107_SHARED_SWAP_STREAM_BYTES = 0.5
@@ -6750,7 +6764,8 @@ def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     from .kernels.sm80 import half_flavor_contract as sm80_half
 
     if sm80_half.in_domain(facts):
-        return _recommend_sm100_implementation(kind, facts, offered, sm80_half.select_geometry, policy=sm100_legacy_policy_spec(sm80_half.LEGACY_ROW))
+        plans = _recommend_sm100_implementation(kind, facts, offered, sm80_half.select_geometry, policy=sm100_legacy_policy_spec(sm80_half.LEGACY_ROW))
+        return plans or _sm80_override_plan(facts, offered)
     from .kernels.sm120 import half_exact_contract as sm120_half
 
     if sm120_half.in_domain(facts):

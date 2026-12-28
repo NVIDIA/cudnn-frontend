@@ -839,6 +839,11 @@ provider there and leads every graph it admits.
 Rows with no measurement rank after the backend (``TRAIL_ONLY_ROWS``): SM80, the SM100 MXFP8 explicit owners
 (offered by default since 2026-11-16) together with the opt-in MXFP8 row they split, outside the windowed squares above,
 and the SM107 D64 / D128 swap-AB decode row until a placement fit says where it leads.
+On cc 8.x the K-prefetch body's bounded dense plan leads half-precision dense graphs with shape overrides
+(``_sm80_dense_override_leads``). The backend's engine 8 is right there only when the override strides equal the declared
+ones (cuDNN 9.30.0.38), and below that build the guard leaves no backend plan. Study PREREG_SM80OVR_20261227 (A100, L40S;
+cuDNN 9.30.0.38, declared-stride buffers): BF16 train 144 cells geomean 0.861 of eng8, 5 slower, worst 1.074; FP16 holdout
+96 cells geomean 0.799, 3 slower, worst 1.044. cc 8.6 / 8.7 were not timed.
 On cc 12.0 the SM80 later-parts body leads causal bf16 D512 GQA THD prefill of at least 128 query rows over paged K/V without a window or sink
 (``_sm120_later_parts_d512_thd_lead``; study sm120_later_parts_d512_thd_20261225, RTX PRO 6000 Server, b 1 / 4, groups 8, s_q
 128-32k, KV up to 131k, eng8 leading): all 172 train cells ran 0.63 of the backend's time (worst 0.89). A 64-cell seeded holdout
@@ -1531,6 +1536,8 @@ def place(spec, facts, knobs=None) -> str:
     from .kernels.sm120.d512_f16_paired.contract import NAME as SM120_D512_PAIRED, LEGACY_ROW as SM120_LEGACY_ROW
 
     if _backend_misreads_dense_overrides(facts):
+        return LEAD
+    if _sm80_dense_override_leads(spec, facts):
         return LEAD
     if _runtime_scale_behind_backend(spec, facts):
         return TRAIL
@@ -2854,6 +2861,13 @@ def _backend_misreads_dense_overrides(facts) -> bool:
         and not (facts.thd or facts.has_paged_kv or facts.is_fp8 or facts.is_mxfp8)
         and not (facts.has_bias or facts.has_dropout or facts.has_sink)
     )
+
+
+def _sm80_dense_override_leads(spec, facts) -> bool:
+    """The engine admits only dense half-precision graphs without bias, sink or window (``engines._sm80_dense_override_decline``)."""
+    from .kernels.sm80.f16_k_prefetch.contract import NAME as SM80_K_PREFETCH
+
+    return bool(facts.shape_overrides and not facts.thd and (facts.device_cc or (0,))[0] == 8 and spec.capabilities.implementation == SM80_K_PREFETCH)
 
 
 def _runtime_scale_behind_backend(spec, facts) -> bool:

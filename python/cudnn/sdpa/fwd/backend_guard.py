@@ -101,14 +101,14 @@ def _fp8_sq1_wrong_o(facts) -> Optional[str]:
     )
 
 
-# On cc 8.x a dense half-precision forward graph with execute-time shape overrides has no FROST plan (the SM80 rows have no
-# override executor), and the backend's engine 8 serves a run shorter than the declaration wrongly: it reads the unused Q/K/V rows
-# past the live extent and writes O over the whole declaration, so a non-finite tail (a fresh torch.empty) turns live O rows into
-# NaN. Measured on A100 and L40S with declaration-sized buffers, BF16 GQA 8/2, D64 / D128, no mask and causal top-left /
-# bottom-right, NaN tails: 9.30.0.32 is wrong on 48 of 60 runs below the declaration, the 9.30.0.38 release right on all 60.
-# 9.24.0.43 and 9.29.0.40 are wrong the same way on A100. cc 8.6 / 8.7 run the same engine 8 and are guarded on that ground,
-# not measured. Every 9.30.0 build reports 93000, so 9.30.0 development builds before .38 (.32 among them, still wrong) pass
-# this bound too.
+# On cc 8.x a dense half-precision forward graph with execute-time shape overrides has a FROST plan only on the
+# K-prefetch body's head dims (engines._sm80_dense_override_decline), and the backend's engine 8 serves a run shorter
+# than the declaration wrongly: it reads the unused Q/K/V rows past the live extent and writes O over the whole
+# declaration, so a non-finite tail (a fresh torch.empty) turns live O rows into NaN. Measured on A100 and L40S with
+# declaration-sized buffers, BF16 GQA 8/2, D64 / D128, no mask and causal top-left / bottom-right, NaN tails: 9.30.0.32
+# is wrong on 48 of 60 runs below the declaration, the 9.30.0.38 release right on all 60. 9.24.0.43 and 9.29.0.40 are
+# wrong the same way on A100. cc 8.6 / 8.7 run the same engine 8 and are guarded on that ground, not measured. Every
+# 9.30.0 build reports 93000, so 9.30.0 development builds before .38 (.32 among them, still wrong) pass this bound too.
 DENSE_OVERRIDE_WRONG_O_FIXED_IN: Optional[int] = 93000
 DENSE_OVERRIDE_WRONG_O_DEVICES = frozenset({(8, 0), (8, 6), (8, 7), (8, 9)})
 
@@ -127,8 +127,8 @@ def _dense_override_wrong_o(facts) -> Optional[str]:
     return (
         f"cuDNN {cudnn.backend_version_string()} backend returns a wrong O for dense SDPA forward graphs with execute-time shape "
         f"overrides on cc 8.x when a run is shorter than the declaration (engine 8 reads Q/K/V rows and writes O past the live "
-        f"extent; fixed in the 9.30.0.38 release), and no frontend engine serves shape overrides on this device: use cuDNN 9.30.0.38 "
-        f"or later, or build the graph at the run's shape without overrides; the backend is not consulted for this graph"
+        f"extent; fixed in the 9.30.0.38 release): use cuDNN 9.30.0.38 or later, or build the graph at the run's shape without "
+        f"overrides; the backend is not consulted for this graph"
     )
 
 
