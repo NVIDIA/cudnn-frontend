@@ -45,10 +45,10 @@ index 91ae83f47e0773bd373feae2cbfe0c0772cb1705..9e99985e60eca5c81b5756ff3ed0c10b
                  actual_expert_shape=None,
 diff --git a/sources/kernel_src/rubin/training/mega/fwd_glu/shared_expert_entry.py b/sources/kernel_src/rubin/training/mega/fwd_glu/shared_expert_entry.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..463f25b4b01e5591b3ff51bc131d6c96261d5f2f
+index 0000000000000000000000000000000000000000..e4bacb11e1bafdec3f98ba5e3b8ac6b8f917aba0
 --- /dev/null
 +++ b/sources/kernel_src/rubin/training/mega/fwd_glu/shared_expert_entry.py
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,165 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: BSD-3-Clause
 +"""TVM-FFI entry for fixed-capacity Rubin routed and shared training forward."""
@@ -208,10 +208,11 @@ index 0000000000000000000000000000000000000000..463f25b4b01e5591b3ff51bc131d6c96
 +    def _initialize(self, landing: cute.Pointer, count: cute.Pointer, tokens: Int32):
 +        block, _, _ = cute.arch.block_idx()
 +        thread, _, _ = cute.arch.thread_idx()
-+        idx = block * Int32(256) + thread
-+        if idx < Int32(self._landing_words):
++        # The full BF16 landing plane can exceed 2**31 words even with a capped receive pool.
++        idx = Int64(block) * Int64(256) + Int64(thread)
++        if idx < Int64(self._landing_words):
 +            cute.arch.store(landing + idx, cutlass.Uint32(0))
-+        if idx == Int32(0):
++        if idx == Int64(0):
 +            cute.arch.store(count, tokens)
 diff --git a/tests/test_training_export.py b/tests/test_training_export.py
 new file mode 100644

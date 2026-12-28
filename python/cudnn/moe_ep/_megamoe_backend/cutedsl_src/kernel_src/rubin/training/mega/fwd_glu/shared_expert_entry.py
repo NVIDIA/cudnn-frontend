@@ -157,8 +157,9 @@ class RubinTrainingSharedExpertFwd(KernelClass):
     def _initialize(self, landing: cute.Pointer, count: cute.Pointer, tokens: Int32):
         block, _, _ = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
-        idx = block * Int32(256) + thread
-        if idx < Int32(self._landing_words):
+        # The full BF16 landing plane can exceed 2**31 words even with a capped receive pool.
+        idx = Int64(block) * Int64(256) + Int64(thread)
+        if idx < Int64(self._landing_words):
             cute.arch.store(landing + idx, cutlass.Uint32(0))
-        if idx == Int32(0):
+        if idx == Int64(0):
             cute.arch.store(count, tokens)

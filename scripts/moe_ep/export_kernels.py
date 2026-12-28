@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 BASELINE = "2ff66aa301486a6fc8f88123ab7552f78b851342"
-PATCHED_TREE = "2c858c543520a1cfc03b649452358ed3098e54da"
+PATCHED_TREE = "0162c6a2115efa085478d1c8d779801159565f0a"
 KERNELS = (
     "BatchInvariantMegaMoE",
     "RubinTrainingFwdGluMegaMoE",

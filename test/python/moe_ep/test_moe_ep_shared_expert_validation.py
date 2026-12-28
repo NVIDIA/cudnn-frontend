@@ -253,6 +253,59 @@ def test_shared_expert_dense(torchrun_world, hidden, intermediate):
                 (Path(folder) / f"dense-{hidden}-rank{rank}.json").write_text(json.dumps(metrics, indent=2) + "\n")
 
 
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.parametrize("hidden", [8192, 9216], ids=["at-int32-boundary", "above-int32-boundary"])
+def test_shared_landing_clear_large_capacity(hidden):
+    """Exercise the actual initializer without allocating full training weights or peer workspaces."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) != (10, 7):
+        pytest.skip("Shared Expert forward requires Rubin SM107")
+
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+
+    from cudnn.moe_ep._megamoe_backend.mxfp8._shared_forward import prepare_shared_forward
+
+    capacity, top_k = 65536, 8
+    config = _training_config(
+        ep_size=4,
+        ep_global_ranks=(0, 1, 2, 3),
+        num_experts=32,
+        hidden_size=hidden,
+        intermediate_size=2048,
+        top_k=top_k,
+        max_tokens_per_rank=capacity,
+        physical_recv_pool_rows=4096,
+        drop_on_overflow=True,
+        combine_format="bf16",
+    )
+    entry = prepare_shared_forward(config, device).shared_expert
+    words = capacity * top_k * hidden // 2
+    assert entry._landing_words == words
+
+    @cute.jit
+    def clear(landing: cute.Pointer, count: cute.Pointer, stream: cuda.CUstream):
+        entry._initialize(landing, count, cutlass.Int32(1)).launch(grid=(words // 256, 1, 1), block=(256, 1, 1), stream=stream)
+
+    # Keep even a wrapped signed offset inside the allocation on a regression.
+    prefix = 1 << 31
+    storage = torch.full((prefix + words + 1,), -1, dtype=torch.int32, device=device)
+    plane = storage[prefix:-1]
+    count = torch.full((1,), -1, dtype=torch.int32, device=device)
+    clear(
+        cute.runtime.make_ptr(cutlass.Uint32, plane.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+        cute.runtime.make_ptr(cutlass.Int32, count.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+        cuda.CUstream(torch.cuda.current_stream(device).cuda_stream),
+    )
+    assert count.item() == 1
+    assert storage[-1].item() == -1
+    for region, expected in ((storage[:prefix], -1), (plane, 0)):
+        for chunk in region.split(1 << 27):
+            assert torch.count_nonzero(chunk != expected).item() == 0
+
+
 def _overflow_child(store, mode):
     from cudnn import MoeEp
     from cudnn.moe_ep._contracts import training_preflight

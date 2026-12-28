@@ -910,6 +910,8 @@ def _run_combine_wgrad_case(
                 for index, result in enumerate(replayed):
                     case = index % 2
                     _assert_backward_matches(result[1:], independent[case][1:3], routes[case])
+                    # Match the same routes and gates. Atomic FP32 dprob keeps its numerical check above.
+                    assert_bitwise({"dx": result[1]}, {"dx": snapshots[case][0][1]}, label=f"SM backward replay {index}, case {case}")
 
             _check_training_on_all_ranks(ep_group, check_ordinary)
             measure(ordinary, native, outputs, gradients, "dx")

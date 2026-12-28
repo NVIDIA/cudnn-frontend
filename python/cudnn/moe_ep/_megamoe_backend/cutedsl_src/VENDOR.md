@@ -26,10 +26,10 @@ documented in the parent backend `README.md`.
   FC12 files and the traditional WGrad kernel and mainloop import it there.
 - **Raw exported source files**: 196 plus 40 generated package markers.
 - **Raw Python tree SHA256**:
-  `8f04ef5659c4aa1b82d3eb2a6fa4baea511982f2b3e42ee54a551a4c56c6ba62`.
+  `473eb177ac41688d1464273bd65909920ddbcca3a1d23afba9f59ff8dce8a66a`.
 - **Expected vendored Python files**: 236 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `53893b7e6799a3e965d9606a2ae88e6404e5443a783fe94fa0b20799121a03a4`.
+  `365e0545acf844ad94ff0386c8a10fb2398d74c3c91afc908b424c06ff1bf03a`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
@@ -47,13 +47,19 @@ Post-export differences are listed separately below.
   in `export_src.py`. In `sources/kernel_src/rubin/training/mega/fwd_glu/`,
   add `shared_expert_entry.py` with a 32-offset TVM FFI signature, workspace
   checks and initialization of the BF16 landing area and local token count.
+  The clear uses a 64-bit word index and bound. Its length follows the
+  full token capacity, top-k and hidden size, even when few tokens are
+  active or the receive pool is capped. Widen the block index before
+  multiplication to avoid skipping the clear or writing outside the plane.
   In `glu_mxfp8_three_stage_kernel.py`, allow this entry to preserve that
   count instead of overwriting it with the fixed activation capacity.
   Other callers still use the activation extent. The export also brings in
   the upstream CTA-Sp kernel, CTA specialization and contiguous FC1 scheduler.
   Retire the adapter when main exports equivalent runtime count and output
   bindings. Check zero and uneven counts, overflow, saved layouts and replay
-  in `test_moe_ep_shared_expert_abi.py`.
+  in `test_moe_ep_shared_expert_abi.py`. Check the clear at and above
+  2^31 words in `test_moe_ep_shared_expert_validation.py` before replacing
+  the entry with its upstream equivalent.
 
 ### Retired adaptations
 
@@ -88,7 +94,7 @@ python scripts/moe_ep/export_kernels.py /path/to/cutedsl_megamoe /path/to/raw --
 The [helper](../../../../../scripts/moe_ep/export_kernels.py) verifies
 first-parent membership, applies the patch in a temporary clone and
 checks the resulting Git tree
-`2c858c543520a1cfc03b649452358ed3098e54da`. This tree ID is a check
+`0162c6a2115efa085478d1c8d779801159565f0a`. This tree ID is a check
 on the patched files. Only the main baseline needs to be available.
 The optional `--test` runs the host regression for the seven training names,
 K and MN layouts, and device queries with a current context, a visible

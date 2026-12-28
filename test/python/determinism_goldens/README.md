@@ -3364,6 +3364,36 @@ tuning, H=1024, I=512 and a capacity of 129 tokens per rank. This includes
 neither a cross-version golden nor batch invariance. Shared backward and
 WGrad are unavailable.
 
+The landing-clear regression reuses a populated buffer in the same graph.
+It changes the routes to force a drop, checks the overflow flag, counts
+and both outputs against independent references, then restores the routes
+and compares live outputs, operands and metadata to eager bytes. An
+initial EP4 compact-scale run found 17 differing bytes in the full scale
+buffer after restoring routes. The overflow step can populate scale
+groups that the restored routes leave unused. Recovery checks each
+expert's valid rows and scale groups. The fixed-input checks still
+compare the entire scale buffer.
+
+The large-capacity tests run the initializer alone on one GPU at and
+above 2³¹ 32-bit words. They check every cleared word, both guards and
+the active token count. The distributed tests use the smaller shapes above.
+
+On SM107 with CUDA 13.2 and public CuTe DSL 4.8.1, both initializer
+cases passed (H=8192 and 9216, capacity 65536, top-k 8). Run from
+`test/python` with
+`python -m pytest moe_ep/test_moe_ep_shared_expert_validation.py::test_shared_landing_clear_large_capacity`.
+
+The corrected drop and recovery test passed all five single-host EP4
+cases above and the two-host EP4 `cross` case (24 rank-level calls,
+no failures or skips). The EP32 result above predates the landing-clear
+change. EP32 was not repeated for this check. From `test/python`,
+run the single-host command once and the two-host command on each host.
+
+```bash
+torchrun --standalone --nproc-per-node=4 -m pytest moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_public_forward -k 'not ep32 and not cross'
+torchrun --nnodes=2 --nproc-per-node=2 --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" -m pytest 'moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_public_forward[cross]'
+```
+
 ### MoeEp staging and Blackwell EP1 backward (2026-12-16 UTC)
 
 The staging fixes on top of `093679382` were tested with cuDNN 9.29.0,
@@ -3599,6 +3629,32 @@ one peer. Replay compares the output, activation gradient, route counts,
 offsets, valid WGrad payloads and scales, and dense weight gradients as bytes.
 The FP32 `dprob` comparison uses a numerical tolerance for reduction-order
 variation. GPU results and goldens for these configurations are unverified.
+
+### MoeEp SM-specialized backward with standalone combine
+
+The SM cases in the Combine–WGrad suite also run a separate
+`enable_combine_wgrad=False` step. Each replay alternates between two
+routing and gate inputs. It compares BF16 `dx` byte for byte with the
+matching eager snapshot. Both gradients must also match an independent
+numerical reference. FP32 `dprob` uses atomic accumulation and is checked
+with a tolerance. Batch invariance and cross-version goldens are unverified.
+
+On SM107 with CUDA 13.2 and public CuTe DSL 4.8.1, six cases passed
+(26 rank-level calls, no failures or skips). Both BF16 and MXFP8 combine
+ran four alternating replays per configuration at EP1 and single-host EP4,
+and twenty at two-host EP8 with rank deduplication. EP4 includes an empty
+source rank. The EP1 cases exercise deduplication both off and by rank.
+These focused checks used the landing-clear and replay changes on top of
+`e3db9f03b`. They do not cover EP32 or other GPU architectures.
+
+Run from `test/python` on SM107. For EP8, set the rendezvous address,
+port and node rank on both hosts.
+
+```bash
+python -m pytest moe_ep/test_moe_ep_combine_wgrad.py::test_combine_wgrad_sm_ep1
+torchrun --standalone --nproc-per-node=4 -m pytest -m L1 moe_ep/test_moe_ep_combine_wgrad.py::test_combine_wgrad_sm_single_node
+torchrun --nnodes=2 --nproc-per-node=4 --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" -m pytest -m L1 'moe_ep/test_moe_ep_multinode.py::test_combine_wgrad_multinode[combine-wgrad-ep8-world8-sm-rank-bf16]' 'moe_ep/test_moe_ep_multinode.py::test_combine_wgrad_multinode[combine-wgrad-ep8-world8-sm-rank-mxfp8]'
+```
 
 ### MoeEp fused backward and WGrad
 

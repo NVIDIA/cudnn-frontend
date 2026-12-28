@@ -13,7 +13,7 @@ import torch
 import torch.distributed as dist
 
 from determinism_utils import assert_bitwise, snapshot
-from moe_ep.moe_ep_test_support import _training_config, quantize_mxfp8
+from moe_ep.moe_ep_test_support import _training_config, _training_operand_replay_tensors, quantize_mxfp8
 from moe_ep.test_moe_ep_multinode import torchrun_world as torchrun_world
 
 
@@ -673,10 +673,7 @@ def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch, ep_size,
                     "y": result,
                     "shared_output": out.shared_output,
                     "fc1_preact": torch.cat((out.fc1_preact[:capacity], out.fc1_preact[256 : 256 + capacity])),
-                    "fc1_a": torch.cat((out.fc1_a[:capacity].view(torch.uint8), out.fc1_a[256 : 256 + capacity].view(torch.uint8))),
-                    "fc1_sfa": out.fc1_sfa,
-                    "counts": out.valid_route_counts,
-                    "offsets": out.expert_offsets,
+                    **_training_operand_replay_tensors(out, ("fc1_a",)),
                     "shared_preact": out.shared_fc1_preact[:capacity],
                     "shared_a": out.shared_fc1_a[:capacity],
                     "shared_sfa": out.shared_fc1_sfa,
@@ -688,6 +685,8 @@ def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch, ep_size,
             torch.testing.assert_close(result, expected, atol=0.0625, rtol=0.05)
             torch.testing.assert_close(result + out.shared_output, expected + shared_reference, atol=0.125, rtol=0.05)
             eager = replay_snapshot()
+            # Fixed-input replays also check the entire scale allocation, including padding.
+            fixed_scales = snapshot({"fc1_sfa": out.fc1_sfa})
         graph = torch.cuda.CUDAGraph()
         try:
             with torch.cuda.graph(graph, stream=stream):
@@ -696,6 +695,7 @@ def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch, ep_size,
                 graph.replay()
                 with preflight(stage="public shared L0 byte replay"):
                     assert_bitwise(replay_snapshot(), eager)
+                    assert_bitwise({"fc1_sfa": out.fc1_sfa}, fixed_scales)
 
             # Keep each rank's raw CUDA event samples alongside the sync-test evidence.
             import os
@@ -739,6 +739,7 @@ def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch, ep_size,
                     filename = f"shared-{hidden}-{token_back_warps or 'default'}-rank{rank}.csv"
                     (Path(folder) / filename).write_text("\n".join(rows) + "\n")
                     assert_bitwise(replay_snapshot(), eager)
+                    assert_bitwise({"fc1_sfa": out.fc1_sfa}, fixed_scales)
 
             if ep_size == 4 and token_back_warps is None and folder:
                 with torch.profiler.profile(
@@ -754,6 +755,23 @@ def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch, ep_size,
                 if rank == 0:
                     Path(folder).mkdir(parents=True, exist_ok=True)
                     profiler.export_chrome_trace(str(Path(folder) / "shared-trace.json"))
+
+            # Reuse the populated landing plane with a dropped second route, then restore the captured inputs.
+            balanced_routes = routes.clone()
+            routes.copy_(overflow_routes)
+            graph.replay()
+            with preflight(stage="public shared graph dropped route"):
+                assert overflow_flag.item() == 1
+                assert out.valid_route_counts.tolist() == ([admitted, 0] if rank == 0 else [0, 0])
+                torch.testing.assert_close(result, overflow_reference, atol=0.0625, rtol=0.05)
+                torch.testing.assert_close(out.shared_output, shared_reference, atol=0.0625, rtol=0.05)
+            routes.copy_(balanced_routes)
+            graph.replay()
+            with preflight(stage="public shared graph recovery"):
+                assert overflow_flag.item() == 0
+                # Overflow can populate previously unused scale blocks. Only live routes
+                # and their scale groups are defined after restoring the original layout.
+                assert_bitwise(replay_snapshot(), eager)
 
             def check_updated_replay(stage, routed_fc2=(1.0, 1.0), shared_fc2=2.0):
                 graph.replay()
