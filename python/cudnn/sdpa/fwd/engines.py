@@ -6201,9 +6201,11 @@ def _sm120_d256_all_compute_spec() -> EngineSpec:
     from .kernels.sm120.d256_f16_all_compute.contract import QUERY_TILES
     from .kernels.sm120.d256_f16_all_compute import host
 
-    return _sm120_explicit_spec(
+    spec = _sm120_explicit_spec(
         _sm120_spec(), _SM120_D256_ALL_COMPUTE, {_SM120_D256}, QUERY_TILES, host.lower, packed_hn_stats_override=host.PACKED_HN_STATS_OVERRIDE
     )
+    # The D256 body loads a device-resident attn_scale like the general body (sm120/_common.device_scale_terms).
+    return replace(spec, capabilities=replace(spec.capabilities, device_scale=True))
 
 
 def _sm120_f16_general_spec() -> EngineSpec:
@@ -6218,7 +6220,7 @@ def _sm120_f16_general_spec() -> EngineSpec:
         host.lower,
         packed_hn_stats_override=host.PACKED_HN_STATS_OVERRIDE,
     )
-    # The general body loads a device-resident attn_scale (sm120/_common.device_scale_terms); the other SM120 bodies do not.
+    # The general body loads a device-resident attn_scale (sm120/_common.device_scale_terms), as does the D256 body.
     return replace(spec, capabilities=replace(spec.capabilities, device_scale=True))
 
 
