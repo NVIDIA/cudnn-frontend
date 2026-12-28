@@ -124,8 +124,9 @@ class _Building:
 @contextlib.contextmanager
 def building():
     """Run this thread's calls inside the block without launching a kernel: every :func:`launch` returns at once, so what
-    the calls compile and cache is all they leave on the device.  Only :func:`launch` is held: a kernel launched any
-    other way and the calls' own torch work (allocations, fills) still run.  No call is recorded or replayed inside
+    the calls compile and cache is what they leave behind.  Only :func:`launch` is held: a kernel launched any
+    other way and the calls' own torch work (allocations, fills) still run, and what a held launch would have written
+    stays unwritten (only for functions whose launches initialise nothing a later call trusts).  No call is recorded or replayed inside
     it (a call there may still be counted towards ``HOT_CALLS``).  Not inside a recording, and not nested."""
     if getattr(_state, "capture", None) is not None:
         raise RuntimeError("cpp_launcher.building() cannot start inside a recording or another building() block")

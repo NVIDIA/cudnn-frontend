@@ -853,6 +853,8 @@ def test_compile_declines_what_the_call_declines(case):
 
 WARM_KINDS = ("stateless", "slots", "decode", "window", "span")
 WARM_LENS = {"decode": [1, 1], "window": [3, 2]}
+WARM_CLASSES = {kind: (kind, None, False) for kind in WARM_KINDS}  # name -> kind, lens, slot rows of the long size
+WARM_CLASSES.update({"slots-long": ("slots", None, True), "stateless-past-8192": ("stateless", [8300], False)})
 
 
 def call_operands(model, kind, lens=None, seed=41):
@@ -874,8 +876,8 @@ def call_operands(model, kind, lens=None, seed=41):
     return [model.rows(tokens, seed), cu, *model.weights], keyword
 
 
-def warm_model(kind, device):
-    return Model(6, 3, device, spec=3 if kind == "window" else 0)
+def warm_model(kind, device, long=False):
+    return Model(6, 3, device, spec=3 if kind == "window" else 0, long=long)
 
 
 def guarded(t):
@@ -930,6 +932,32 @@ def test_compile_of_a_call_with_grad_records_nothing():
         plain = model.block(*positional)
     got = model.block(*leaves, out=out)
     assert got.requires_grad and bits_equal(got.detach(), plain)
+
+
+def test_compile_of_a_call_the_launcher_replays_launches_nothing():
+    """``compile()`` between the one-token steps of a signature the launcher already replays: it replays nothing, so no
+    operand byte or version moves, and every step returns the bytes of the run without it."""
+    from cudnn import cpp_launcher
+
+    device = served_device()
+    steps, runs = cpp_launcher.HOT_CALLS + 8, []
+    for compiled in (True, False):
+        model = warm_model("decode", device)
+        positional, keyword = call_operands(model, "decode")
+        tensors, outs = (*positional, *keyword.values()), []
+        for step in range(steps):
+            keyword["positions"].fill_(step)
+            if compiled and step in (2, steps - 4):
+                torch.cuda.synchronize()
+                kept = [(t.clone(), t._version) for t in tensors]
+                assert model.block.compile(*positional, **keyword) is None
+                torch.cuda.synchronize()
+                assert all(bits_equal(t, was) and t._version == version for t, (was, version) in zip(tensors, kept)), step
+            outs.append(model.block(*positional, **keyword).clone())
+        runs.append(outs)
+    if cpp_launcher.ENABLED and not cpp_launcher.VERIFY:
+        assert any(not isinstance(seen, int) for seen in entry.block_call.recordings.values()), "the steps were never recorded"
+    assert all(bits_equal(got, plain) for got, plain in zip(*runs))
 
 
 @pytest.mark.cpu_only_test
@@ -1014,20 +1042,26 @@ def test_compile_declines_on_the_device_what_the_call_declines():
 
 
 WARM_PROCESS = """
+import faulthandler
 import hashlib
+import json
 import sys
 
+faulthandler.dump_traceback_later(float(sys.argv[5]))
+import cudnn
 import torch
 
-sys.path.insert(0, sys.argv[1])
+cudnn.__path__[:] = json.loads(sys.argv[1])
+sys.path.insert(0, sys.argv[2])
 import test_gdp_block_fused as t
 from cudnn.frost import compiled_cache
 from cudnn.linear_attention.ops import gdp
 
-kind = sys.argv[2]
+kind, lens, long = t.WARM_CLASSES[sys.argv[3]]
 device = torch.device("cuda", 0)
-model = t.warm_model(kind, device)
-positional, keyword = t.call_operands(model, kind)
+model = t.warm_model(kind, device, long)
+positional, keyword = t.call_operands(model, kind, lens)
+operands = [*positional, *keyword.values()]
 
 
 def digest_of(tensors):
@@ -1037,40 +1071,48 @@ def digest_of(tensors):
     return digest.hexdigest()
 
 
-held = digest_of([*positional, *keyword.values()])
-if sys.argv[3] == "compile":
+held, versions = digest_of(operands), [t._version for t in operands]
+if sys.argv[4] == "compile":
     model.block.compile(*positional, **keyword)
     torch.cuda.synchronize()
-kept = digest_of([*positional, *keyword.values()]) == held
+kept = digest_of(operands) == held and [t._version for t in operands] == versions
 before, plans = dict(compiled_cache.stats()), len(gdp.fprop_cache)
 out = model.block(*positional, **keyword)
 torch.cuda.synchronize()
 after = compiled_cache.stats()
 built = sum(after[name] - before[name] for name in ("hits", "misses", "bypassed", "memo_hits", "lookup_hits")) + len(gdp.fprop_cache) - plans
-print("WARM", built, digest_of([keyword[name] for name in sorted(keyword)]), kept)
+print("WARM", built, digest_of([keyword[name] for name in sorted(keyword)]), kept, t.entry.__file__)
 """
 
 
-@pytest.mark.parametrize("kind", WARM_KINDS)
-def test_the_first_call_behind_compile_builds_nothing(kind):
-    """In a fresh process, ``compile()`` of each kind of call changes no byte of its operands, the first call behind it
-    loads or compiles no kernel and builds no plan (the same call without ``compile()`` does), and that call returns
-    and leaves the bytes of the call alone."""
+@pytest.mark.parametrize("case", sorted(WARM_CLASSES))
+def test_the_first_call_behind_compile_builds_nothing(case, tmp_path):
+    """In a fresh process, ``compile()`` of each kind and size class of call changes no byte or version of its operands,
+    the first call behind it loads or compiles no kernel and builds no plan (the same call without ``compile()`` does),
+    and that call returns and leaves the bytes of the call alone."""
+    import json
     import os
     import subprocess
     import sys
 
     served_device()
+    here, limit = os.path.dirname(os.path.abspath(__file__)), 900
+    roots = [os.path.dirname(os.path.dirname(os.path.abspath(cudnn.__file__))), os.path.dirname(os.path.dirname(os.path.dirname(here)))]
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([*roots, os.environ.get("PYTHONPATH", "")]))
     seen = {}
     for mode in ("compile", "call"):
-        run = subprocess.run(
-            [sys.executable, "-c", WARM_PROCESS, os.path.dirname(os.path.abspath(__file__)), kind, mode], capture_output=True, text=True, timeout=900
-        )
-        lines = [line.split() for line in run.stdout.splitlines() if line.startswith("WARM ")]
-        assert run.returncode == 0 and len(lines) == 1, run.stderr[-3000:]
+        command = [sys.executable, "-c", WARM_PROCESS, json.dumps(list(cudnn.__path__)), here, case, mode, str(limit * 0.9)]
+        try:
+            run = subprocess.run(command, env=env, cwd=tmp_path, capture_output=True, text=True, timeout=limit)
+        except subprocess.TimeoutExpired as late:
+            text = [part.decode(errors="replace") if isinstance(part, bytes) else part or "" for part in (late.stdout, late.stderr)]
+            raise AssertionError(f"the {mode} process of {case} timed out\n{text[0][-2000:]}\n{text[1][-6000:]}") from None
+        lines = [line.split(maxsplit=4) for line in run.stdout.splitlines() if line.startswith("WARM ")]
+        assert run.returncode == 0 and len(lines) == 1, run.stdout[-2000:] + run.stderr[-3000:]
         seen[mode] = (int(lines[0][1]), lines[0][2])
-        assert lines[0][3] == "True", "compile(), first in its process, changed a byte of an operand"
-    assert seen["compile"][0] == 0, f"the first {kind} call behind compile() built {seen['compile'][0]} kernels or plans"
+        assert lines[0][4] == entry.__file__, "the fresh process imported another tree"
+        assert lines[0][3] == "True", "compile(), first in its process, changed a byte or a version of an operand"
+    assert seen["compile"][0] == 0, f"the first call ({case}) behind compile() built {seen['compile'][0]} kernels or plans"
     assert seen["call"][0] > 0, "the count sees the builds of a first call"
     assert seen["compile"][1] == seen["call"][1], "the bytes of the call behind compile() are those of the call alone"
 
