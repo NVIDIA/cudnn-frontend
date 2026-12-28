@@ -1721,8 +1721,8 @@ def test_sm80_paged_decode_split_model_covers_its_fitted_domain(monkeypatch):
 
 @pytest.mark.host_only(100)
 def test_sm89_fp8_kv_paged_decode_takes_its_own_split_constants():
-    """On cc 8.9, E4M3 paged K/V under half Q in the SM80 paged decode domain splits with _SM89_FP8_KV_PAGED_DECODE_SPLIT; half K/V
-    there, E5M2 K/V, D64, E4M3 K/V on cc 8.0, and a query block past the domain keep theirs."""
+    """On cc 8.9, E4M3 paged K/V under half Q in the SM80 paged decode domain splits with its head width's _SM89_FP8_KV_PAGED_DECODE_SPLIT
+    entry (D64 and D128 differ); half K/V there, E5M2 K/V, E4M3 K/V on cc 8.0, and a query block past the domain keep theirs."""
     from dataclasses import replace
 
     import cudnn
@@ -1747,17 +1747,18 @@ def test_sm89_fp8_kv_paged_decode_takes_its_own_split_constants():
         device_sm_count=142,
         device_cc=(8, 9),
     )
-    assert H._split_model_overrides(caps, facts, 128) == H._SM89_FP8_KV_PAGED_DECODE_SPLIT
-    for f in (
-        replace(facts, kv_dtype=cudnn.data_type.BFLOAT16),
-        replace(facts, kv_dtype=cudnn.data_type.FP8_E5M2),
-        replace(facts, d_qk=64, d_v=64),
-        replace(facts, device_cc=(8, 0), device_sm_count=108),
-    ):
-        assert H._split_model_overrides(caps, f, 128) == H._SM80_PAGED_DECODE_SPLIT, f
-    assert H._split_model_overrides(caps, replace(facts, s_q=H._SM80_PAGED_DECODE_MAX_S_Q + 1, causal=True, bottom_right=True), 128) != (
-        H._SM89_FP8_KV_PAGED_DECODE_SPLIT
-    )
+    d64 = replace(facts, d_qk=64, d_v=64)
+    assert H._split_model_overrides(caps, facts, 128) == H._SM89_FP8_KV_PAGED_DECODE_SPLIT[128]
+    assert H._split_model_overrides(caps, d64, 128) == H._SM89_FP8_KV_PAGED_DECODE_SPLIT[64] != H._SM89_FP8_KV_PAGED_DECODE_SPLIT[128]
+    for base in (facts, d64):
+        for f in (
+            replace(base, kv_dtype=cudnn.data_type.BFLOAT16),
+            replace(base, kv_dtype=cudnn.data_type.FP8_E5M2),
+            replace(base, device_cc=(8, 0), device_sm_count=108),
+        ):
+            assert H._split_model_overrides(caps, f, 128) == H._SM80_PAGED_DECODE_SPLIT, f
+        past = replace(base, s_q=H._SM80_PAGED_DECODE_MAX_S_Q + 1, causal=True, bottom_right=True)
+        assert H._split_model_overrides(caps, past, 128) not in H._SM89_FP8_KV_PAGED_DECODE_SPLIT.values()
 
 
 @pytest.mark.cpu_only_test
