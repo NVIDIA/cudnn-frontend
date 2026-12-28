@@ -126,8 +126,9 @@ def _arguments(argv):
         type=int,
         default=None,
         metavar="N",
-        help="decode exactly N tokens, ignoring the end token (default without --model: 32; with it: off); with draft tokens the default "
-        "without --model is 32, or as many as the scheduled steps need to keep every count of drafted tokens once",
+        help="decode exactly N tokens, none of them an end token: while a count is forced the end tokens are kept out of the token choice "
+        "(default without --model: 32; with it: off); with draft tokens the default without --model is 32, or as many as the scheduled steps "
+        "need to keep every count of drafted tokens once",
     )
     parser.add_argument(
         "--sequences",
@@ -327,7 +328,7 @@ def _draft_arguments(parser, args) -> None:
             parser.error("--perf times a provider stack and holds it against the reference; --stack reference has no provider to time")
         if args.limit_given or args.force_tokens is not None:
             parser.error(
-                "--perf produces a fixed count: the first new token and --perf-steps new tokens behind it, the end token ignored; "
+                "--perf produces a fixed count: the first new token and --perf-steps new tokens behind it, none of them an end token; "
                 f"{args.limit_flag if args.limit_given else '--force-tokens'} does not apply beside it"
             )
         if len(args.prompt) + len(args.messages) > 1:
@@ -368,7 +369,8 @@ def _perf_flags(parser) -> None:
         action="store_true",
         help="the performance mode: one checked request, a warm-up request, timed requests with nothing but the step inside, then one traced "
         "request and the kernel check on it; prints the decode performance report and writes a report file. Implies one sequence count, the "
-        "kernel check, forced steps with the end token ignored, and the text written once, after the report; not with --stack reference. "
+        "kernel check, forced steps that make no end token (the end tokens are kept out of the token choice), and the text written once, after the "
+        "report; not with --stack reference. "
         "With --draft-tokens N: the decode rate at N draft tokens; the report says what the steps of its timed requests launched from Python, "
         "by a count; --perf-steps then counts the new tokens of a request behind its first",
     )
@@ -405,7 +407,7 @@ def _perf_arguments(parser, args) -> None:
         parser.error("--perf times a provider stack and holds it against the reference; --stack reference has no provider to time")
     if args.limit_given or args.force_tokens is not None:
         parser.error(
-            "--perf decodes a fixed count: the first new token and --perf-steps forced steps behind it, the end token ignored; "
+            "--perf decodes a fixed count: the first new token and --perf-steps forced steps behind it, none of them an end token; "
             f"{args.limit_flag if args.limit_given else '--force-tokens'} does not apply beside it"
         )
     if args.sequences is not None and "," in str(args.sequences):

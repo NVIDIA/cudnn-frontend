@@ -947,6 +947,73 @@ def test_the_kernel_check_lists_the_window_behind_a_token_choice_on_an_entry(mon
     assert [kernel.relation for kernel in on_chain[53].kernels] == ["fallback"] and on_chain[53].kernels == on_chain[17].kernels
 
 
+def test_the_kernel_check_lists_the_launch_in_front_of_a_token_choice_that_keeps_the_end_tokens_out(monkeypatch):
+    """A session that keeps the end tokens out of its drafter's proposals -- a run that forces its count of new tokens --
+    forms, in front of every token choice of a pass, the logits without those ids: one launch of PyTorch's own, between
+    the call in front of the token choice and the token choice.  A token choice on an entry is an exact kernel: its site
+    of EVERY pass then carries the session's host path (``census.passes(kept_out=True)``, which a session hands its own
+    word to), so a step with that launch holds -- and where the word is not given, the same launch in front of an exact
+    token choice behind an exact kernel is a kernel no row declares.  A token choice on its chain declares PyTorch's
+    kernels itself, and its sites are the row's with the word and without it."""
+    from model_samples import census
+
+    plain, session, prompts, stream = _session(monkeypatch, [], entries=("draft.activation_quantize", "draft.token_choice"))
+    assert session.end_tokens_out is False and session.draft_kept_out is None, "a session that was not told keeps nothing out"
+    bare = census.passes(session.draft_plan, session.drafter, 3, first=session.draft_first_plan)
+    told = census.passes(session.draft_plan, session.drafter, 3, first=session.draft_first_plan, kept_out=True)
+    choice = [index for index, site in enumerate(told) if site.block == "draft.token_choice"]
+    assert choice == [17, 35, 53]
+    assert [[kernel.relation for kernel in told[index].kernels] for index in choice] == [["exact", "host"], ["exact", "host"], ["exact", "host", "host"]]
+    assert told[17].kernels[1] is census.CHOICE_LOGITS and told[53].kernels[1:] == (census.CHOICE_LOGITS, census.WINDOW)
+    assert census.CHOICE_LOGITS == census.Kernel("pytorch", "PyTorch", "host")
+    assert [site for index, site in enumerate(told) if index not in choice] == [site for index, site in enumerate(bare) if index not in choice]
+    assert census.recorded_passes(session.draft_plan, session.drafter, 3, None, True) == census.passes(session.draft_plan, session.drafter, 3, kept_out=True)
+    select = (
+        "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::(anonymous namespace)::where_kernel_impl(...)>(...)>(...)"
+    )
+
+    def step(sites, front):
+        """The launch records of one step on ``sites``: the exact kernels of every call in wiring order and, in front of
+        the calls ``front`` names (site index -> count), that many selects of PyTorch's own."""
+        records = []
+        for index, site in enumerate(sites):
+            records += [census.Launch(select, "kernel", 0.0, 0.5, (1, 1, 1), (128, 1, 1), 0, 32)] * front.get(index, 0)
+            for kernel in site.kernels:
+                if kernel.relation == "exact":
+                    name, shape = (site.facts.symbols[0], site.facts.shape) if site.facts is not None else (GATHER, ((1, 1, 1), (128, 1, 1), 0))
+                    records.append(census.Launch(name, "kernel", 0.0, 0.5, *shape, 32))
+        return records
+
+    model = census.expected(session.plan, session.model)
+    with_word = told + model
+    assert census.check_forms(with_word) == []
+    quiet, held = census.compare([step(with_word, {})], with_word), census.compare([step(with_word, {17: 1, 35: 1, 53: 1})], with_word)
+    assert quiet.ok and held.ok, held.sentences()
+    assert held.launches[0] == quiet.launches[0] + 3 and held.families["pytorch"][0] == quiet.families["pytorch"][0] + 3
+
+    # the head of a pass on an exact kernel, as the table of a checkpoint has it (the library's multiply), stated here with the
+    # facts of the token choice's own entry: the select then stands between two exact kernels, and only the word declares it
+    def on_a_kernel(sites):
+        return [replace(site, kernels=sites[17].kernels[:1], facts=sites[17].facts) if site.block == "draft.head" else site for site in sites]
+
+    said, unsaid = on_a_kernel(told) + model, on_a_kernel(bare) + model
+    assert [[kernel.relation for kernel in said[index - 1].kernels] for index in choice] == [["exact"]] * 3
+    selects = {17: 1, 35: 1, 53: 1}
+    held = census.compare([step(said, selects)], said)
+    assert held.ok, held.sentences()
+    refused = census.compare([step(unsaid, selects)], unsaid)
+    assert [sentence.split(" between ", 1)[1] for _, sentence in refused.failures] == [
+        f"draft.head (layer {index}) and draft.token_choice (layer {index}): a kernel of the fallback family pytorch, which no row there declares; "
+        "nothing may sit between two exact rows"
+        for index in (0, 1)  # the last pass's token choice carries the window's host path, which is the same family
+    ], refused.sentences()
+
+    # a token choice on its chain: the row's own entry declares the family, with the word and without it
+    chains = _session(monkeypatch, [])[1]
+    assert chains.draft_plan.rows["draft.token_choice"].key != "fe.row_argmax_decode"
+    assert census.passes(chains.draft_plan, chains.drafter, 3, kept_out=True) == census.passes(chains.draft_plan, chains.drafter, 3)
+
+
 def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):
     """The two sentences of ``run.py --draft-tokens N`` about its drafter.  The first line of a run on a checked stack says
     that the drafter runs on the rows of its own table -- the plan, printed below it, decides them -- and the last line of

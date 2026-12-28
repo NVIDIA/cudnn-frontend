@@ -7,7 +7,8 @@ the decode rate at one count of draft tokens, a report on the screen and a repor
 A **step** of such a run is the drafter's passes, one verify step of the model and ONE host read; it keeps the drafted
 tokens the model would have chosen itself and one more, so a step yields between one new token and one more than the
 count of draft tokens.  A **timed request** is one prompt from a zero state, its first new token, then steps until the
-request holds the mode's count of new tokens (the end token is ignored).  The program makes the checked request first --
+request holds the mode's count of new tokens (the program's sessions keep the end tokens out of the token choice, the
+model's and the drafter's proposals alike: none of its tokens is one; ``protocol.stop_rule``).  The program makes the checked request first --
 the request of an ordinary run with draft tokens, with every check of such a run but the kernel check, and no profiler
 pass -- and then hands the session to ``run``, which makes, in this order:
 
@@ -321,7 +322,7 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     seen = f"other compute processes: {observe.others_text(data['observation'])}"
     lines += packed("GPU", [f"{gpu['name']}, compute capability {gpu['compute_capability']}, {gpu['sm_count']} SMs", seen], 12)
     lines += packed("", [f"clocks observed: {observe.clocks_text(data['observation'])}", observe.host_text(data["observation"])], 12)
-    timed = f"timed {protocol['new_tokens']} new tokens x {protocol['timed_requests']} requests, end token ignored"
+    timed = f"timed {protocol['new_tokens']} new tokens x {protocol['timed_requests']} requests, {perf.STOP_WORDS[protocol['stop_rule']]}"
     captured = protocol["launch_path"] == "captured"
     path = "both parts of a step replayed, no block call from Python" if captured else "launched from Python, not captured"
     lines += packed("protocol", [f"warm-up {protocol['warmup_new_tokens']} new tokens", timed, path], 12)
@@ -525,6 +526,7 @@ def run(
             "warmup_new_tokens": len(requests[0].ids),
             "new_tokens": limit,
             "timed_requests": protocol.requests,
+            "stop_rule": perf.KEPT_OUT if session.end_tokens_out else perf.IGNORED,  # of the forced count, as the plain mode's report says it
             "traced_steps": len(session.traced.steps or []) if session.traced is not None else 0,
             "launch_path": path,
             "launch_path_note": note,

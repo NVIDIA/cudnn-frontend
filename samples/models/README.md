@@ -260,7 +260,8 @@ is, one reason no timing here is a measurement of record. *Teacher-forced*: a pr
 run on the same operands and the same state, call by call, so that an error cannot accumulate from block to block.
 
 Words of the performance mode (`--perf`; "The performance mode" below). *Timed request*: one prompt from a zero state,
-its first new token, then a fixed number of forced decode steps. *Judged
+its first new token, then a fixed number of forced decode steps; while a count is forced the end tokens are kept out of the token choice, so none of
+those tokens is one. *Judged
 position*: a position of a request at which every provider block is held against its reference block. *Token-to-token
 interval*: the time between the host reads of two consecutive tokens of a timed request. *Launch overhead*: the part
 of a step in which the GPU waited for the next launch, or the host for the read. It is an estimate: a timed step
@@ -433,7 +434,7 @@ GPU         <name>, compute capability ..., ... SMs | other compute processes: n
             clocks observed: yes (SM ... MHz median, ... min; no limit reported) | host load ... on ... cores
 kernels     ... launches per step on exact rows: cuDNN Frontend ..., FlashInfer ..., PyTorch ...
             no block calls on fallback rows; a step also launches ... kernels and ... copies
-protocol    warm-up ... steps | timed ... steps x ..., end token ignored | launched from Python, not captured
+protocol    warm-up ... steps | timed ... steps x ..., end tokens kept out | launched from Python, not captured
 checks      blocks against the reference at positions ...: PASS
             timed requests give the checked request's tokens and state: PASS | kernels, traced steps: PASS
 
@@ -539,8 +540,8 @@ request and the traced request produced the checked request's token ids and kept
 the stored weights still hold the bytes of their load. Then the report, and behind it the text of the checked
 request.
 
-**The protocol.** A request is the prompt, its first new token and `--perf-steps` new tokens behind it, the end
-token ignored (default 256: 257 new tokens); `--perf-warmup` bounds the warm-up request the same way,
+**The protocol.** A request is the prompt, its first new token and `--perf-steps` new tokens behind it, none of them
+an end token -- the model's choice and the drafter's proposals leave the end tokens out -- (default 256: 257 new tokens); `--perf-warmup` bounds the warm-up request the same way,
 `--perf-requests` is the number of timed requests, `--perf-report` and `--perf-clock-lock` are those of the plain
 mode. `--perf-trace-records`, `--stack reference`, `--force-tokens`, a limit flag and a second prompt do not apply
 and are usage errors by their own sentences; a flag of the mode without `--perf` is one too.
@@ -585,7 +586,7 @@ model       ..., 64 layers | 1 sequence | greedy verification of the drafted tok
 drafter     qwen_dense drafter, 18 block calls a pass; draft vocabulary ...
 GPU         ..., compute capability ..., ... SMs | other compute processes: ...
             clocks observed: ... | host load ... on ... cores
-protocol    warm-up ... new tokens | timed 257 new tokens x 3 requests, end token ignored
+protocol    warm-up ... new tokens | timed 257 new tokens x 3 requests, end tokens kept out
             both parts of a step replayed, no block call from Python
 checks      the checked request, against decode steps of the same tokens and against the reference: PASS
             timed requests give the checked request's tokens and kept counts: PASS

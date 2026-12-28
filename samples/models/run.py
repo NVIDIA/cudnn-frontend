@@ -118,7 +118,8 @@ runs: replays of the recorded step on the stack ``native``, steps launched from 
 functional-validation stack.  One checked request
 with the reference checks on it, also at four positions of the timed steps; a warm-up request (``--perf-warmup`` forced
 steps, default 32); ``--perf-requests`` timed requests (default 3), each the prompt, its first new token and
-``--perf-steps`` forced decode steps (default 256, the end token ignored) with nothing but the step inside; only then
+``--perf-steps`` forced decode steps (default 256; the end tokens are kept out of the token choice, so none of the
+tokens is one) with nothing but the step inside; only then
 the profiler, for one traced request of as many of those steps as ``--perf-trace-records`` launch records hold (default
 160000), and the kernel check on it.  The report goes to standard error and, with every number, its definition, the
 protocol and the environment, into a report file (``--perf-report FILE``; default ``report-<UTC time>.json`` in the
@@ -578,6 +579,8 @@ def _plain_run(args) -> int:
                 record_steps=_record_steps(real, args.perf, longest if replayed else 0, ATTENTION_PAGE if replayed else None, routed),
                 check_kernels=args.check_kernels,
                 capture=replayed,
+                # a forced count: the end tokens are kept out of the token choice, so the forced tokens hold none
+                end_tokens_out=all(rule.end_tokens_out for _, _, rule in prompt_sets),
             )
         except RouteRefused as error:  # what route prompt-pass does not serve, in the session's sentence: before anything is planned or loaded
             _say(f"{TAG} ERROR --prompt-route {args.prompt_route}: {error}")
@@ -1170,6 +1173,8 @@ def _draft_run(args) -> int:
         capacity=max(int(ids.numel()) + rule.limit for ids, _, rule in sets) + drafted - 1,
         max_model_len=args.max_model_len,
         check_kernels=args.check_kernels,
+        # a forced count: the end tokens are kept out of the token choice -- the model's and the drafter's proposals -- on both sessions
+        end_tokens_out=all(rule.end_tokens_out for _, _, rule in sets),
     )
     # the plain session loads: it is handed the checkpoint.  It makes the token stream of a seeded run and is what every run is compared with
     # ... on the model's rows alone: a --provider that names a block of the drafter selects a row of the drafter's plan, which the

@@ -755,9 +755,14 @@ def recorded_launches(nodes: Sequence[Tuple[str, str]], sites: Sequence[Site], c
 #: chain, the row declares PyTorch's kernels in that place itself; where it is an exact kernel, its site of the LAST pass
 #: carries this entry beside it (:func:`passes`): the window is listed there, and behind no earlier pass
 WINDOW = Kernel("pytorch", "PyTorch", "host")
+#: what a session that keeps the end tokens out of its token choice launches in front of every token choice of a draft pass:
+#: the logits without those ids, one select of PyTorch's own on the device (``sampling.without``).  It is the session's host
+#: path and no block's.  Where the token choice of a pass is a chain, the row declares PyTorch's kernels in that place itself;
+#: where it is an exact kernel, its site of EVERY pass carries this entry beside it (:func:`passes`, ``kept_out``)
+CHOICE_LOGITS = Kernel("pytorch", "PyTorch", "host")
 
 
-def passes(plan, drafter, count: int, first=None) -> List[Site]:
+def passes(plan, drafter, count: int, first=None, kept_out: bool = False) -> List[Site]:
     """The block calls of the ``count`` draft passes of a step of speculative decoding, in the order a step makes them: the
     wiring of one pass (:func:`expected` on the drafter's plan) once per pass, with the pass's number, from 0, in the place
     of the layer.  The sites of such a step are these and then the model's.
@@ -766,14 +771,22 @@ def passes(plan, drafter, count: int, first=None) -> List[Site]:
     last call of that pass and the model's lookup, which is an exact kernel; where that last call declares exact kernels
     alone, no row would declare them, so its site carries the loop's host path -- in the last pass alone.
 
+    ``kept_out``: the session keeps the end tokens out of the drafter's proposals (a run that forces its count of new
+    tokens), so in front of the last call of every pass -- its token choice -- stands the launch that forms the logits
+    without them (:data:`CHOICE_LOGITS`).  Where that call declares exact kernels alone its site carries the session's
+    host path, in every pass; left out, nothing may sit in front of such a call.
+
     ``first``: the drafter's plan at the rows of a verify step.  Behind such a step the body of pass 0 -- its first
     ``drafter.body_calls()`` calls -- runs at those rows, and behind the prompt at the rows of ``plan``; every other call of
     a step's passes runs at the rows of ``plan``.  Those sites of pass 0 then carry what the entry states at the rows of
     ``first`` beside its facts at the rows of ``plan`` (``Site.at_rows``), and a traced call is held to the facts of the
     rows it logged (:func:`compare`).  An entry that states no launch at those rows is a wrong table there (``wrong``)."""
     one = expected(plan, drafter)
+    alone = bool(one) and all(kernel.relation == "exact" for kernel in one[-1].kernels)  # the token choice of a pass: exact kernels alone
+    if kept_out and alone:
+        one = [*one[:-1], replace(one[-1], kernels=(*one[-1].kernels, CHOICE_LOGITS))]
     sites = [replace(site, layer=index) for index in range(count) for site in one]
-    if sites and all(kernel.relation == "exact" for kernel in sites[-1].kernels):
+    if sites and alone:
         sites[-1] = replace(sites[-1], kernels=(*sites[-1].kernels, WINDOW))
     if first is None or first is plan or not count:
         return sites
@@ -786,14 +799,15 @@ def passes(plan, drafter, count: int, first=None) -> List[Site]:
     return sites
 
 
-def recorded_passes(plan, drafter, count: int, first=None) -> List[Site]:
+def recorded_passes(plan, drafter, count: int, first=None, kept_out: bool = False) -> List[Site]:
     """The block calls of the ``count`` draft passes of a step as the RECORDED sequence of those passes holds them
     (``loop.RecordedDraft``): :func:`passes`, with the body of pass 0 as the plan at the rows of a verify step declares
     it (``first``: the passes of a step behind a verify step; ``None``: those of the first step behind a prompt, whose
     every call runs at the rows of ``plan``).  A recorded sequence holds the launches of ONE row count per call, where
     :func:`passes` keeps the facts of both for a traced call: what the sequence holds is counted against these sites
-    (:func:`recorded_launches`)."""
-    sites = passes(plan, drafter, count)
+    (:func:`recorded_launches`).  ``kept_out`` as in :func:`passes`: the launch in front of every token choice is one of
+    PyTorch's own, counted with them."""
+    sites = passes(plan, drafter, count, kept_out=kept_out)
     if first is None or first is plan or not count:
         return sites
     wide = [replace(site, layer=0) for site in expected(first, drafter)[: drafter.body_calls()]]

@@ -4,8 +4,9 @@
 """The performance mode of a model sample: timed requests of the decode loop, one definition per statistic, a report on the
 screen and a report file.
 
-A **timed request** is one prompt from a zero state, its first new token, then a fixed number of forced decode steps (the
-end token is ignored).  A run of the mode (``run``) is one process and makes, in this order:
+A **timed request** is one prompt from a zero state, its first new token, then a fixed number of forced decode steps.  The
+program's session keeps the end tokens out of the token choice, so none of those tokens is one; the report says which of
+the two a run was (``protocol.stop_rule``).  A run of the mode (``run``) is one process and makes, in this order:
 
 1. the **checked request**, with the recorder of the checks on, and the reference checks on it (``tie_out.run_checks``):
    replay over the whole request, every provider block against the reference at the **judged positions**
@@ -100,6 +101,11 @@ from .timing import now, step_facts
 SCHEMA = "model-sample-performance/7"
 REPLAYED_TRACED = 16  # the steps of the second traced request of a run whose steps are replays
 WIDTH = 110  # of the screen: no line is wider
+#: ``protocol.stop_rule`` of a report, and the words of its screen line.  The count of new tokens of a timed request is forced;
+#: what that did with the end tokens is the session's: one that keeps them out of the token choice (``Session(end_tokens_out=True)``,
+#: what the program builds for a forced count) made no end token, and any other ignored the end token and decoded past it
+KEPT_OUT, IGNORED = "forced, end tokens kept out of the token choice", "forced"
+STOP_WORDS = {KEPT_OUT: "end tokens kept out", IGNORED: "end token ignored"}
 ORIENTATION, CONTROLLED = "orientation", "controlled"
 PASS, FAIL, NOT_OBSERVED = census.PASS, census.FAIL, census.NOT_OBSERVED
 GIB = 2.0**30
@@ -691,7 +697,7 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     lines += _wrapped("kernels", f"{exact:,} launch{'es' if exact != 1 else ''} per step on exact rows: {providers}", 12)
     lines += _packed("", [calls, beside], 12, "; ")
     path = "launch sequence captured" if protocol["launch_path"] == "captured" else "launched from Python, not captured"
-    timed = f"timed {protocol['timed_steps']} steps x {protocol['timed_requests']}, end token ignored"
+    timed = f"timed {protocol['timed_steps']} steps x {protocol['timed_requests']}, {STOP_WORDS[protocol['stop_rule']]}"
     lines += _packed("protocol", [f"warm-up {protocol['warmup_steps']} steps", timed, path], 12)
     lines += _checks_lines(data["checks"]) + [""]
     rate, tpot = stats["decode_rate"], stats["time_per_output_token"]
@@ -1217,7 +1223,7 @@ def run(
             "new_tokens_per_request": protocol.steps + 1,
             "intervals_per_request": protocol.steps,
             "profiler_first_started": "behind the last timed request, in the traced request" if covered else None,  # None: no traced step was observed
-            "stop_rule": "forced",
+            "stop_rule": KEPT_OUT if session.end_tokens_out else IGNORED,
             "in_a_timed_request": {
                 "recorder": "off (a record of 0 steps)",
                 "call_log": "off",

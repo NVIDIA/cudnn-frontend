@@ -744,7 +744,7 @@ def test_the_performance_mode_of_the_seeded_run_reports_and_writes_its_file(stac
     assert ("kernels, traced steps: NOT OBSERVED (" if unobserved else "kernels, traced steps: PASS") in said
     replayed = stack == "native" and _in_projection_class()  # every row a kernel: the step is recorded and replayed
     path = "launch sequence captured" if replayed else "launched from Python, not captured"
-    assert f"protocol    warm-up 4 steps | timed 16 steps x 2, end token ignored | {path}" in screen
+    assert f"protocol    warm-up 4 steps | timed 16 steps x 2, end tokens kept out | {path}" in screen
     if replayed:
         assert "the replayed steps are the same steps launched from Python, ids and logits, all " in said and "and leave the same state: PASS" in said
         assert any(line.startswith("[00] step recorded: ") for line in tagged) and not any("launch overhead" in line for line in screen)

@@ -25,6 +25,12 @@ processors, tool-call parsing of the output, automatic choice of a stack or a ro
 for one of them is a row of the table of rule 18 and is refused there by name, never served in part. A field that table
 does not hold is printed as not known and ignored, so a new name for one of them goes into the table.
 
+A forced count is a stop rule, not a filter on the output. While a count of new tokens is forced (`--force-tokens N`, the
+seeded run, the performance mode) the end tokens are kept out of the token choice -- the model's choice and a drafter's
+proposals alike, and the same way in the reference stack of the checks -- so the forced tokens hold no end token and
+nothing is decoded past one. It has no flag and no field of a request body, it keeps no other id out, and where no count
+is forced the choice is among every id.
+
 ## Rules
 
 1. **Run or skip cleanly.** Before any load, check the GPU, the library versions and the free memory for every sequence
