@@ -1,15 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM80 graph THD execute binds the normalized variant pack natively and keeps the adapter's refusals."""
+"""SM80-row graph THD execute binds the normalized variant pack natively and keeps the adapter's refusals."""
 
 import math
 
 import pytest
 import torch
 
-from frost_test_utils import _SM, requires_dsl
+from cudnn.sdpa.native_sm80 import SM80_ROW_PARTS
+from frost_test_utils import requires_dsl
 
-pytestmark = [requires_dsl, pytest.mark.skipif(_SM != 80, reason="requires SM80")]
+pytestmark = [requires_dsl, pytest.mark.skipif(torch.cuda.get_device_capability() not in SM80_ROW_PARTS, reason="requires an SM80-row part")]
 
 H, HK, D, PAGE = 8, 2, 128, 16
 
