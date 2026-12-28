@@ -1763,7 +1763,7 @@ def test_nvfp4_rht16_matches_scalar_butterflies():
     assert torch.equal(y_rht.cpu().view(torch.int32), ref_rht.view(torch.int32))
 
 
-@pytest.mark.parametrize("width", [128, 96, 16])
+@pytest.mark.parametrize("width", [3072, 96, 16])
 def test_nvfp4_gather_swizzle_masked_tail(width):
     _require_sm100()
     from cudnn.moe_ep._nvfp4_pack import GatherSwizzleX
@@ -1780,13 +1780,14 @@ def test_nvfp4_gather_swizzle_masked_tail(width):
     slots[:200] = torch.randint(0, tokens * k_top, (200,), dtype=torch.int64, device=dev)
     slots[256:350] = torch.randint(0, tokens * k_top, (94,), dtype=torch.int64, device=dev)
     ptrs = torch.tensor([src_x.data_ptr(), src_sf.data_ptr()], dtype=torch.int64, device=dev)
-    bounds = torch.tensor([0, 1], dtype=torch.int64, device=dev)  # Only tile 0 is live (rows 0..255)
+    # Starting one tile into [2, 4) leaves one live tile. Width 3072 takes multiple warp iterations for both copies.
+    bounds = torch.tensor([2, 4], dtype=torch.int64, device=dev)
     op_g = GatherSwizzleX(width, rows, dev, indirect_k=k_top, masked=True)
     out_x = torch.full_like(op_g.payload, 0x5A)
     out_sf = torch.empty_like(op_g.sf)
     out_sf.view(torch.uint8).fill_(0x5A)
     side_stream.wait_stream(torch.cuda.current_stream())
-    op_g.run(ptrs, slots, bounds, 0, out=(out_x, out_sf), stream=side_stream)
+    op_g.run(ptrs, slots, bounds, tile_offset=1, out=(out_x, out_sf), stream=side_stream)
     torch.cuda.current_stream().wait_stream(side_stream)
 
     ref_x = torch.zeros((256, width // 2), dtype=torch.uint8, device=dev)
@@ -1813,7 +1814,7 @@ def test_nvfp4_repack_saved_norms(indirect):
 
     dev = torch.device("cuda")
     torch.manual_seed(137)
-    width = 128
+    width = 160  # One full 128-channel block and a partial block.
     repack = RepackSaved(width, 0, mask_padding=True, indirect_ptrs=indirect)
     scalar = PackTile(width, torch.float32, token_axis=True, dequantize=True)
     raw = torch.randint(0, 256, (256, width // 2), dtype=torch.uint8, device=dev)
