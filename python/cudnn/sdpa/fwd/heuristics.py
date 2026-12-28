@@ -54,6 +54,7 @@ import cudnn
 from cudnn.engines.base import PlanConfig
 from .implementation_selection import select_sm107_d512_geometry
 from cudnn.frost.tile_dsl.constants import (
+    DECODE_COMBINE_LEAN_GROUP,
     DECODE_COMBINE_MAX_LEAN_BLOCKS,
     DTYPE_BF16,
     DTYPE_E4M3,
@@ -367,6 +368,30 @@ _SM90_SPLIT_KV_CTA_COST = 16.0
 _SM90_SPLIT_KV_COMBINE_COST = 0.0
 _SM90_SPLIT_KV_COMBINE_FLOOR = 0.2
 _SM90_DECODE_SPLIT_D_SHAPES = frozenset({(64, 64), (128, 128), (192, 128), (192, 192), (256, 256), (576, 512)})
+# The SM90 FP8 decode body (_sm90_decode_fp8) on paged KV prices its split in microseconds instead (_sm90_fp8_decode_split_us).
+# One CTA is resident per SM, so a launch runs ceil(CTAs / SMs) waves. A CTA pays a fixed cost plus its KV tiles at a per-tile time:
+# the row compute at its N (the table, keyed by the padded query rows per CTA; ``two_chunk`` scales it where two CTAs share a KV
+# head's K/V) soft-maxed with its wave's share of HBM bandwidth (``beta`` per CTA). The combine is priced per form split_combine
+# takes: lean (S_q <= 2, split <= DECODE_COMBINE_LEAN_GROUP), decode (S_q <= 2, past it), serial (S_q >= 3). Fitted on a forced split ladder on
+# H100 NVL (study sm90_fp8_decode_wave_20261227).
+# Measured per-N tile times, not a curve: N 40 and 56 run slower than 48 and 64 on the timed part. Do not smooth them.
+_SM90_FP8_DECODE_SPLIT_TILE_US = {8: 1.01975, 16: 1.09882, 24: 1.22996, 32: 1.33331, 40: 1.67784, 48: 1.61943, 56: 2.11853, 64: 1.9187}
+_SM90_FP8_DECODE_SPLIT = dict(
+    k=3.50308,
+    two_chunk=0.955102,
+    beta=0.00829812,
+    f0=1.22358,
+    f1=0.0670688,
+    lean=(2.71581, 8.70157e-05, 0.0027091),
+    decode=(4.21522, 0.0534157, 0.000191619),
+    serial=(2.05137, 0.323991, 0.00021983, 0.000462411),
+)
+# The parts the model passed its holdout on. beta and the tile times are per part: on H100 SXM (same cc and SM count, less HBM
+# bandwidth) the same frozen model missed the bar, so every part not named here keeps the shared constants.
+_SM90_FP8_DECODE_SPLIT_DEVICES = frozenset({"NVIDIA H100 NVL", "NVIDIA H200"})
+_SM90_FP8_DECODE_SPLIT_PAGES = frozenset({16, 32, 64})
+_SM90_FP8_DECODE_SPLIT_MAX_S_Q = 8
+_SM90_FP8_DECODE_SPLIT_MIN_TILES = 2
 # SM90 split partials (B * H_Q * S_q * split rows of D_V) at 2^32 elements or more fault with an illegal address; the planner keeps
 # its split below that until the kernel fix lands.
 _SM90_SPLIT_PARTIAL_ELEMENTS_LIMIT = 2**32
@@ -3359,6 +3384,56 @@ def _sm90_decode_fp8_kv_tiles(facts, tile_n: int) -> int:
     return max(0, longest)
 
 
+def _sm90_fp8_decode_wave_split(caps: Capabilities, facts) -> bool:
+    """The domain of _sm90_fp8_decode_split_us: the SM90 FP8 decode body on a part it was measured on, on the measured pages,
+    S_q <= 8, no window or sink."""
+    return (
+        caps.implementation == _sm90_decode_fp8.NAME
+        and facts.device_name in _SM90_FP8_DECODE_SPLIT_DEVICES
+        and facts.has_paged_kv
+        and facts.page_size in _SM90_FP8_DECODE_SPLIT_PAGES
+        and facts.s_q <= _SM90_FP8_DECODE_SPLIT_MAX_S_Q
+        and facts.window_left is None
+        and not facts.has_sink
+        and not facts.thd
+    )
+
+
+def _sm90_fp8_decode_split_us(facts, split: int, sm_count: int) -> float:
+    """Modelled latency in us of the SM90 FP8 decode body plus its combine at ``split`` (_SM90_FP8_DECODE_SPLIT)."""
+    m = _SM90_FP8_DECODE_SPLIT
+    chunks, n = _sm90_decode_fp8.row_chunks(facts.h_q, facts.h_kv, facts.s_q)
+    tiles_per_cta = _ceil_div(_ceil_div(facts.s_kv, _sm90_decode_fp8.KV_TILE), split)
+    t_n = _SM90_FP8_DECODE_SPLIT_TILE_US[n] * (m["two_chunk"] if chunks == 2 else 1.0)
+    cta_us = m["f0"] + m["f1"] * n
+
+    def wave_us(ctas: int) -> float:
+        tau = (t_n ** m["k"] + (ctas * m["beta"]) ** m["k"]) ** (1.0 / m["k"])
+        return cta_us + tiles_per_cta * tau
+
+    full, tail = divmod(facts.b * facts.h_kv * chunks * split, sm_count)
+    us = full * wave_us(sm_count) + (wave_us(tail) if tail else 0.0)
+    if split == 1:
+        return us
+    rows = facts.s_q * facts.h_q * facts.b
+    if facts.s_q >= _SERIAL_COMBINE_MIN_SQ:
+        a, b, c, e = m["serial"]
+        return us + a + b * max(0, split - 8) + c * rows * split + e * rows
+    if split > DECODE_COMBINE_LEAN_GROUP:
+        a, b, c = m["decode"]
+        return us + a + b * split + c * rows * split
+    a, c, e = m["lean"]
+    return us + a + c * rows * split + e * rows
+
+
+def _sm90_fp8_decode_wave_split_choice(facts, sm_count: int) -> int:
+    if sm_count <= 0:
+        return 1
+    kv_tiles = _ceil_div(facts.s_kv, _sm90_decode_fp8.KV_TILE)
+    candidates = split_kv_candidates(sm_count=sm_count, kv_tiles=kv_tiles, min_tiles=_SM90_FP8_DECODE_SPLIT_MIN_TILES)
+    return min(candidates, key=lambda s: _sm90_fp8_decode_split_us(facts, s, sm_count))
+
+
 def _sm80_d256_decode_split(caps: Capabilities, facts, tile_m: Optional[int]) -> bool:
     """SM80 half d256 decode on the short-d256 tile, the domain of _sm80_d256_decode_split_choice: paged at S_q <= 16, dense at S_q 1,
     no window. A window caps the keys each row reads, but the rule counts the whole cache, so windowed and longer padded graphs keep the
@@ -4306,6 +4381,8 @@ def _split_points(
             split = max(split, model)
     elif _sm80_d256_decode_split(caps, facts, tile_m):
         split = _sm80_d256_decode_split_choice(facts, tile_m, tile_n, pack_g, sm_count)
+    elif _sm90_fp8_decode_wave_split(caps, facts):
+        split = _sm90_fp8_decode_wave_split_choice(facts, sm_count)
     else:
         split = _choose(physical=True)
     if _sm90_paged_thd_split(caps, facts) and facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q:
