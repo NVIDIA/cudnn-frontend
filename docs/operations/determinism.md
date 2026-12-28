@@ -1744,6 +1744,11 @@ THD-paged plans at a bound negative scale (BF16 D128 unpacked, FP16 D128
 unpacked at split 3) and at scale zero (FP16 D64 packed) keep the same
 properties on RTX PRO 6000, with the FP64 reference taken at the bound scale.
 SM121 remains unverified.
+The D256 all-compute tile (engine 20537) reads it too: paged THD plans with
+BF16 Q/K/V at a bound negative scale (four-token MTP, the first ranked split
+plan) and at scale zero (ragged prefill) replay bitwise on RTX PRO 6000, with
+the FP64 reference taken at the bound scale. Batch invariance is not claimed
+for this owner. SM121 remains unverified.
 
 Dense-query paged plans on the general tile also split the KV walk (FP16/BF16
 D64 unpacked M64, D64 packed M64 at group 4, D120/V88 packed M128 and D128
