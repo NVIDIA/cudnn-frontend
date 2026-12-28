@@ -586,6 +586,7 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     A block that is served two ways among the passes of a prompt is named in both lists, each time with the passes it
     is said of: the out-projection on the stack of the entries and, on the table without the interim row, the gate /
     up -- there a full chunk keeps the block on its chain and a part behind a step's override runs on that row.
+    The two sentences of a pass above 64 rows that the sample's README shows are the printed ones.
     Stated device facts, no load."""
     from model_samples import Session, TextIO, blocks, loop
     from model_samples.qwen_dense import QwenDense, configs
@@ -691,6 +692,12 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     assert said == (
         f"of a pass a kernel serves {', '.join(entries.pass_blocks()['kernels'])}; of them on an interim row: {gate_up}; a reference chain serves {down}, {head}"
     )
+    # the sample's README shows the words of a run for a pass above 64 rows: this stack's sentence whole, and that of the stack
+    # ``native`` at four sequences with the kernels between the first and the last left out -- both as they are printed here
+    page = " ".join((MODELS / "README.md").read_text(encoding="utf-8").split())
+    shortened = loop.pass_blocks_text(four.pass_blocks()).replace(", ".join(four.pass_blocks()["kernels"][1:-1]), "...")
+    assert said in page, "the README's sentence of this stack is the printed one"
+    assert shortened.startswith(f"of a pass a kernel serves {norm}, ..., {head}; ") and shortened in page, "... and so is the one of four sequences"
     assert "interim" not in fed(entries, 26)[1], "a pass of 26 rows: the entry on the row of its token tile"
     both = fed(entries, 8192 + 26)[1]
     assert both["kernels"] == [norm, in_projection, recurrence, of_passes(out_projection, "8,192"), gate_up, attention, quantise]

@@ -1022,8 +1022,10 @@ rule (`fe.SOURCE_FILES`); an override by key takes the row of the run's stack wh
 - A hash names what ran only if an edit of what ran moves it: the list is closed to its fixed point, the `__init__.py`
   of every package on the way included, and a host test forms the fixed point again from the files. A module imported
   inside a function is outside the rule. The module a hashed file launches its kernel through is inside it by name
-  (`cpp_launcher.py`), as the stream's is: a launch that moves out of a hashed file leaves the hash until the rule
-  follows it.
+  (`cpp_launcher.py`), as the stream's is, and so are the module it imports (`_tupledict.py`) and the one beside an
+  entry that makes an operand of its launch (`gdn_tickets.py`): a launch that moves out of a hashed file leaves the
+  hash until the rule follows it. A rule by names is closed over those names alone: when a file joins the list, walk
+  its module-level imports without the names, and say of the hash which modules it covers.
 - "Dropped when the checks return" is a sentence about references: hold it with weak references while Python's
   collection of reference cycles is off, break a cycle where it is made (the stage clock is handed the device, not the
   session), and never hide one behind a collection. A census of live objects must not keep them alive: a list of the

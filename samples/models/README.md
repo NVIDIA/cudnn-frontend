@@ -503,10 +503,10 @@ and in `fe-entries` on that class at one sequence, in a pass of more than 64 row
 stacks `native` and `fe-entries`), a graph the sample builds serves the two projections of a pass, the MLP's gate / up
 is on the decode step's entry and the attention layer of the pass is on the gated attention block (the stacks
 `native` and `fe-entries`, one and four sequences), `of a pass a kernel serves add_norm_quantize, projection.fp8.in,
-linear_attention.prompt, projection.fp8.out, mlp.gate_up, attention.prompt, output_head.quantize; a reference chain
-serves mlp.down, output_head` -- in `native`, where the MLP's down multiply and the head have their rows too, at four
-sequences `of a pass a kernel serves add_norm_quantize, ..., output_head; a reference chain serves
-output_head.quantize` --, with the file's
+linear_attention.prompt, projection.fp8.out, mlp.gate_up, attention.prompt, output_head.quantize; of them on an
+interim row: mlp.gate_up; a reference chain serves mlp.down, output_head` -- in `native`, where the MLP's down
+multiply and the head have their rows too, at four sequences `of a pass a kernel serves add_norm_quantize, ...,
+output_head; of them on an interim row: mlp.gate_up; a reference chain serves output_head.quantize` --, with the file's
 `pass_blocks.kernels` naming the same blocks. While a
 block of a pass is on a fallback row -- a reference chain, a library call over a copy -- the line keeps `not a time to
 first token of record` and the run's class is `orientation` with the reason `blocks of a prompt pass on fallback
