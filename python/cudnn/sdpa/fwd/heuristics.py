@@ -118,6 +118,7 @@ from cudnn.sdpa.fwd.config_sm120 import (
     tile_domain,
 )
 from cudnn.sdpa.fwd.engines import (
+    LIVE_S_Q_SPLIT_OWNERS,
     device_split_domain,
     unbounded_override_split,
     select_sm107_half_geometry,
@@ -343,9 +344,12 @@ _SM89_FP8_KV_PAGED_DECODE_SPLIT = {
     128: dict(ctas_per_sm=1, cta_cost=8.0, combine_cost=0.0, combine_floor=0.0, min_tiles=1),
     64: dict(ctas_per_sm=2, cta_cost=0.5, combine_cost=0.02, combine_floor=0.1, min_tiles=1),
 }
-# SM80 paged THD-Q (serving prefill / mixed batches, _sm80_paged_thd_split): the paged decode model's constants on the THD launch
-# (one CTA per tile_m packed rows of the longest sequence).
-_SM80_PAGED_THD_SPLIT = dict(_SM80_PAGED_DECODE_SPLIT)
+# SM80 paged THD-Q (serving prefill / mixed batches, _sm80_paged_thd_split), on the THD launch (one CTA per tile_m packed rows of
+# the longest sequence): one CTA per SM per wave, a CTA re-pays four KV tiles, and any split pays four more once for its metadata and
+# combine kernels, so a launch that fits one wave stays unsplit unless the split shortens its walk by more than that. Fitted on a
+# forced split ladder 1-128 (study sm80_paged_thd_split_refit_20261227, D64 / D128 / D256) on A100 only: cc 8.6 / 8.9 are untimed
+# and keep _SM80_PAGED_DECODE_SPLIT, the constants they ran before.
+_SM80_PAGED_THD_SPLIT = dict(ctas_per_sm=1, cta_cost=4.0, combine_cost=0.0, combine_floor=0.0, min_tiles=1, combine_launch=4.0)
 # SM100 / SM103 paged per-tensor FP8 D64 decode on the swap-AB tile (_sm100_fp8_paged_d64_swap_split): waves count two light CTAs
 # per SM, a CTA re-pays eight KV tiles, each partial costs a tenth of a tile in the combine, and a split keeps two KV tiles.
 # Fitted on a forced split ladder (study f12_sm100_fp8_d64_swap_split, B200 + B300, one constant set for both parts).
@@ -3058,18 +3062,22 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
 
 
 SM100_THD_D64_PACK_MAX_S_Q = 128  # past it packed and unpacked d64 multi-Q tie
+SM100_THD_MASK_FREE_PACK_MAX_S_Q = 128  # past it mask-free d128 FP16 unpacked multi-Q leads
 
 
 def _sm100_nonpaged_thd_pack_first(caps: Capabilities, facts) -> bool:
-    """Nonpaged causal half THD GQA on cc 10.0 where the packed multi-Q plan leads the unpacked one beyond the groups
-    _prefer_thd_pack_gqa names: every integral d128 group up to 16, and d64 up to SM100_THD_D64_PACK_MAX_S_Q query rows."""
+    """Nonpaged causal or mask-free half THD GQA on cc 10.0 where the packed multi-Q plan leads the unpacked one beyond the groups
+    _prefer_thd_pack_gqa and _sm100_mask_free_thd_pack name: every integral d128 group up to 16, and d64 up to
+    SM100_THD_D64_PACK_MAX_S_Q query rows. Mask-free (no window, sink or right band) graphs pack up to
+    SM100_THD_MASK_FREE_PACK_MAX_S_Q query rows."""
     group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
+    mask_free = facts.window_left is None and not (facts.right_band_widening or facts.has_sink) and facts.s_q <= SM100_THD_MASK_FREE_PACK_MAX_S_Q
     return (
         _sm100_f16(caps, facts)
         and tuple(facts.device_cc or ()) == (10, 0)
         and facts.thd
         and not facts.has_paged_kv
-        and facts.causal
+        and (facts.causal or mask_free)
         and not facts.has_epilogue_gate
         and (facts.d_qk, facts.d_v) in caps.thd_pack_gqa_d_shapes
         and 2 <= group <= 16
@@ -3677,7 +3685,7 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
     if _sm80_chunk_split(caps, facts, tile_m):
         return dict(cta_cost=_SM80_SPLIT_KV_CTA_COST, combine_cost=_SM80_SPLIT_KV_COMBINE_COST)
     if _sm80_paged_thd_split(caps, facts):
-        return dict(_SM80_PAGED_THD_SPLIT)
+        return dict(_SM80_PAGED_THD_SPLIT if facts.device_cc == (8, 0) else _SM80_PAGED_DECODE_SPLIT)
     if _sm80_paged_decode_split(caps, facts):
         if facts.device_cc == (8, 9) and facts.kv_dtype == cudnn.data_type.FP8_E4M3 and facts.d_qk in _SM89_FP8_KV_PAGED_DECODE_SPLIT:
             return dict(_SM89_FP8_KV_PAGED_DECODE_SPLIT[facts.d_qk])
@@ -4800,7 +4808,6 @@ def _sm100_short_q_thd_split(caps: Capabilities, facts) -> bool:
         and not facts.has_paged_kv
         and not facts.shape_overrides
         and (d64 or (facts.d_qk, facts.d_v) == (128, 128))
-        and (facts.dtype == cudnn.data_type.BFLOAT16 or not d64)
         and 1 <= facts.s_q <= SM100_THD_SHORT_Q_SPLIT_MAX_S_Q
         and 1 <= group <= 16
         and (not facts.causal or facts.bottom_right)
@@ -6295,8 +6302,10 @@ def recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     if kind == "A" and not plans and facts.has_bias:
         plans = _recommend("FALLBACK", facts, offered)
     if _override_may_shorten_split(facts):
-        # A dense split launches exactly the declared S_q and refuses a shorter run; an explicitly built split stays legal.
-        plans = [p for p in plans if (getattr(p.knobs, "split_kv", None) or 1) == 1]
+        # A dense split launches exactly the declared S_q and refuses a shorter run, except on an owner whose split binds the
+        # live S_q; an explicitly built split stays legal.
+        live_s_q = {offered[name] for name in LIVE_S_Q_SPLIT_OWNERS if name in offered}
+        plans = [p for p in plans if (getattr(p.knobs, "split_kv", None) or 1) == 1 or p.engine_id in live_s_q]
     later = _sm80_later_part_plan(facts, offered)
     return [p for p in plans if p.engine_id not in {q.engine_id for q in later}] + later
 
@@ -6325,6 +6334,22 @@ def _sm80_later_part_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
         if knobs is not None:
             return [PlanConfig(engine_id, knobs)]
     return []
+
+
+def _sm90_dense_override_plans(kind, facts, offered: Dict[str, int]) -> List[PlanConfig]:
+    """The declaration's fixed-shape candidates, in their order, that a bounded SM90 owner serves: the policy row declines
+    overrides, and a bounded dense plan launches its live tiles in NATURAL order."""
+    fixed = _recommend_sm100_implementation(
+        kind, replace(facts, shape_overrides=False), offered, select_sm90_geometry, policy=sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90")
+    )
+    by_id = {engine_id: spec for spec in ENGINE_SPECS for name, engine_id in offered.items() if name == spec.name}
+    out: List[PlanConfig] = []
+    for plan in fixed:
+        knobs = replace(plan.knobs, sched_policy=SCHED_NATURAL)
+        bounded = PlanConfig(plan.engine_id, knobs)
+        if bounded not in out and plan.engine_id in by_id and mismatch(by_id[plan.engine_id].capabilities, facts, knobs) is None:
+            out.append(bounded)
+    return out
 
 
 def _sm90_override_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
@@ -6509,6 +6534,9 @@ def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
         return _recommend_sm100_implementation(kind, facts, offered, sm120_half.select_geometry, policy=sm100_legacy_policy_spec(sm120_half.LEGACY_ROW))
     if facts.device_cc == (9, 0) and not (facts.is_fp8 or facts.is_mxfp8 or facts.is_backward):
         plans = _recommend_sm100_implementation(kind, facts, offered, select_sm90_geometry, policy=sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90"))
+        if not plans and facts.shape_overrides and not facts.thd:
+            plans = _sm90_dense_override_plans(kind, facts, offered)
+            plans += [p for p in _sm90_override_plan(facts, offered) if p not in plans]
         return plans or _sm90_override_plan(facts, offered)
     out: List[PlanConfig] = []
     for engine_id, spec in _eligible(facts, offered):

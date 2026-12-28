@@ -326,10 +326,23 @@ def test_short_q_nonpaged_thd_split_obeys_launch_budget(d, h_q, h_kv, b, s_q, s_
 
 
 @requires_dsl
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF])
 @pytest.mark.parametrize("d", [64, 128])
-def test_short_q_nonpaged_thd_split_serves_underfilled_long_cache(d):
+def test_short_q_nonpaged_thd_split_serves_underfilled_long_cache(d, dtype):
     """One query row per request over a long cache on a launch far below one wave splits the cache."""
-    assert heur.nonpaged_thd_split_choice(SPEC.capabilities, _short_q_thd(d_qk=d, d_v=d))[0] > 1
+    assert heur.nonpaged_thd_split_choice(SPEC.capabilities, _short_q_thd(d_qk=d, d_v=d, dtype=dtype))[0] > 1
+
+
+@requires_dsl
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF])
+@pytest.mark.parametrize("s_q", [1, 4])
+def test_mask_free_short_q_split_keeps_the_lead_under_pack_first(dtype, s_q):
+    """A mask-free short-Q graph the native split serves still leads with its split set; pack-first orders only the unsplit sets."""
+    facts = _short_q_thd(b=4, h_q=64, h_kv=8, s_q=s_q, s_kv=8192, d_qk=64, d_v=64, dtype=dtype, causal=False, bottom_right=False)
+    splits, packed = heur.nonpaged_thd_split_choice(SPEC.capabilities, facts)
+    assert splits > 1
+    lead = heur._knob_sets(SPEC, facts)[0]
+    assert (lead.split_kv, lead.pack_gqa) == (splits, packed)
 
 
 @requires_dsl
@@ -343,7 +356,6 @@ def test_short_q_nonpaged_thd_split_serves_underfilled_long_cache(d):
         dict(window_left=127),
         dict(has_sink=True),
         dict(bottom_right=False),
-        dict(d_qk=64, d_v=64, dtype=cudnn.data_type.HALF),
         dict(d_qk=192, d_v=128),
     ],
 )
@@ -370,6 +382,21 @@ def test_nonpaged_thd_pack_first_follows_group_and_length(d, h_q, h_kv, s_q, pac
     multi_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_multi_q")
     facts = _short_q_thd(b=4, h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=4096, d_qk=d, d_v=d)
     assert heur._pack_gqa_points(multi_q.capabilities, facts, 128)[0] is packed_first
+
+
+@requires_dsl
+@pytest.mark.parametrize(
+    "d,dtype,s_q",
+    [(64, cudnn.data_type.BFLOAT16, 1), (64, cudnn.data_type.HALF, 1), (64, cudnn.data_type.HALF, 4), (128, cudnn.data_type.HALF, 2)],
+)
+def test_nonpaged_mask_free_thd_pack_first(d, dtype, s_q):
+    """Mask-free nonpaged THD (a single-row causal graph reads as mask-free) lists packing first up to its query-length bound; a sink
+    or a longer query keeps the previous order."""
+    multi_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_multi_q")
+    facts = _short_q_thd(b=4, h_q=64, h_kv=8, s_q=s_q, s_kv=4096, d_qk=d, d_v=d, dtype=dtype, causal=False, bottom_right=False)
+    assert heur._pack_gqa_points(multi_q.capabilities, facts, 128)[0] is True
+    assert not heur._sm100_nonpaged_thd_pack_first(multi_q.capabilities, replace(facts, has_sink=True))
+    assert not heur._sm100_nonpaged_thd_pack_first(multi_q.capabilities, replace(facts, s_q=2 * heur.SM100_THD_MASK_FREE_PACK_MAX_S_Q))
 
 
 def test_nonpaged_thd_pack_first_is_cc100_only():

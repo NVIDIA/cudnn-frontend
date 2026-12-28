@@ -110,6 +110,7 @@ arbitrary user callbacks.
 | `ops.rmsnorm_rht_nvfp4_quantize_forward`, `ops.swiglu_nvfp4_quantize_forward`, `ops.swiglu_nvfp4_quantize_backward`, `ops.nvfp4_adamw_step_forward` | fprop / bprop / step | BF16, FP16, FP32 inputs -> NVFP4 (`E2M1` codes, `E4M3` 128x4/linear scales; deterministic counter-based Philox4x32-7 SR with fixed `(rng_seed, rng_offset)`) | Unsupported | Unverified (replay-repeatable on tested SM100/SM103 shapes; batch invariance not claimed for `collect_amax` / multi-block reductions) | Unverified at runtime (compiles for `sm_107a` with CUDA >= 13.4) |
 | `ops.moe_forward` with `batch_invariant=True` (weights from `ops.moe_prepare_weights`) | fprop | BF16, per-tensor E4M3, NVFP4 (per-token and static intermediate), MXFP4 and MXFP4 weights with MXFP8 or BF16 activations. BF16 output. | Unsupported | Replay and batch invariance supported for tested SM100 configurations, including slot-order combine at `top_k=3`. SM103 unverified | Unverified |
 | `ops.kimi_delta_attention_forward`, `ops.kimi_delta_attention_extend_forward` and `ops.kimi_delta_attention_verify_forward` with `batch_invariant=True`, `ops.kimi_delta_attention_accept_tokens`, `ops.kimi_delta_attention_reset_state` ([usage](/operations/LinearAttention/batch_invariant_recurrent_kda), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/batch_invariant_recurrent_kda.md)) | fprop | BF16 Q/K/V/G/beta, FP32 `A_log` and `dt_bias` (fused L2-norm, bounded sigmoid gate and beta sigmoid, head dim 128), BF16 output, FP32 boundary state pool `[slots, H, 128, 128]`, optional stateless BF16/FP32 16-token `state_checkpoints` | Unsupported | Supported on SM100 for the tested configurations (prefill, chunked prefill, decode, open-chunk extend, speculative verify/accept, and stateless checkpoints). SM103 unverified | Unverified |
+| `ops.sparse_mla_forward` with `batch_invariant=True` ([usage](/operations/sparse_attention/sparse_mla), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/sparse_attention/sparse_mla.md)) | fprop only | BF16 or FP8 E4M3 query and KV, BF16 output and FP32 LSE, D512 and D576 | Unsupported | SM100 replay and batch invariance supported with CuTe DSL 4.8 and 4.9, SM103 unverified | Unverified |
 | `ops.gated_delta_net_forward` with `batch_invariant=True` (`gdn.bf16.c64`, pooled prefill / span / decode and stateless `train_states`; [usage](/operations/LinearAttention/batch_invariant_gated_delta_net), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/batch_invariant_gated_delta_net.md)) | fprop; bprop unsupported | BF16 Q/K/V (`head_dim=128`, `HV % HQ == 0`, in-kernel Q/K L2-norm), FP32 log-domain `g` and `beta`, BF16 output, FP32 64-token boundary state pool and `train_states` | Unsupported | Supported on SM100 for the tested configurations (replay, batch/slot invariance, prefill/span/decode equivalence, and stage hand-back warm stress). SM103 unverified | Unverified |
 | `Conv3dRawSm100`, `Conv3dRmsNormSiluSm100`, `Conv3dRmsNormSiluPadSm100`, `Conv3dBiasResidualPadSm100`, `CausalConv3dWithCacheSm100` and their wrappers | fprop | BF16; FP32 with `allow_tf32=True` | Unsupported | Supported on SM100 | Unsupported |
 | `RmsNormSiluPadSm100` and its wrapper | fprop | BF16, FP32 | Unsupported | Supported on SM100 | Unsupported |
@@ -1726,6 +1727,12 @@ launch size. Packed THD plans that hold a GQA group the 128-row tile does not
 divide (dead tail rows: BF16 D128 and D256 at group 5, FP16 D256 at group 6,
 the D256 tile included) keep the same properties. SM121 and cross-runtime
 identity remain unverified.
+
+The general tile (engine 20544) also reads a device-resident FP32 `attn_scale`.
+THD-paged plans at a bound negative scale (BF16 D128 unpacked, FP16 D128
+unpacked at split 3) and at scale zero (FP16 D64 packed) keep the same
+properties on RTX PRO 6000, with the FP64 reference taken at the bound scale.
+SM121 remains unverified.
 
 Dense-query paged plans on the general tile also split the KV walk (FP16/BF16
 D64 unpacked M64, D64 packed M64 at group 4, D120/V88 packed M128 and D128

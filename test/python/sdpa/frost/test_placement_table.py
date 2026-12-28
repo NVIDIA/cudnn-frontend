@@ -90,7 +90,7 @@ def test_entries_are_well_formed_and_name_known_rows():
             mask in ("none", "window", "window_narrow", "causal_br", "causal_tl")
             and isinstance(sink, bool)
             and (
-                group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache", "gqa_fill", "gqa_wide")
+                group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache", "gqa_fill", "gqa_wide", "gqa_untimed")
                 or _SM120_PLAN_GROUP.fullmatch(group)
             )
         )
@@ -108,6 +108,7 @@ def test_entries_are_well_formed_and_name_known_rows():
             or sm107_paged_thd
         ), key
         assert group != "gqa_wide" or (row, heads, phase, layout) == ("sdpa_fwd_prefill_sm100", (64, 64), "q1", "paged"), key
+        assert group != "gqa_untimed" or (row, heads, phase, layout) == ("sdpa_fwd_prefill_sm100", (128, 128), "q1", "paged"), key
         assert group != "gqa_long_cache" or (row, heads, layout, mask, kv_off_tile) == ("sdpa_fwd_prefill_sm100", (192, 128), "dense", "window", False), key
         assert isinstance(kv_off_tile, bool)
         assert entry.direction in ("always", "never", "ge", "le") and entry.study
@@ -263,13 +264,25 @@ def test_sm100_q1_paged_d64_wide_groups_key_apart(h_q, h_kv, wide):
     """cc 10.0 paged single-row D64 decode keys the measured groups 16 and 32 apart of the rest; wider groups were not timed."""
     key = pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=64, d_v=64))
     assert (key[8] == "gqa_wide") == wide, key
+    assert pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=128, d_v=128))[8] != "gqa_wide"  # D128 timed groups 2-32 as one class
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize(
+    "h_q, h_kv, timed", [(16, 8, True), (32, 4, True), (64, 2, True), (40, 8, False), (80, 8, False), (6, 1, False), (64, 1, False), (128, 1, False)]
+)
+def test_sm100_q1_paged_d128_entry_covers_timed_groups_only(h_q, h_kv, timed):
+    """The cc 10.0 paged single-row D128 GQA entries were timed at power-of-two groups 2-32; other groups key apart of them."""
+    key = pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=128, d_v=128))
+    assert (key[8] == "gqa" and key in pt.TABLE) == timed and (key[8] == "gqa_untimed") != timed, key
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("thd", [False, True])
-def test_sm100_q1_paged_d64_entry_covers_padded_q_only(thd):
-    """The cc 10.0 paged single-row D64 GQA entries were timed on padded Q; a THD Q over the same page pool keys apart of them."""
-    f = _facts(h_q=32, h_kv=4, d_qk=64, d_v=64, thd=thd, max_total_seq_len_q=8 if thd else None)
+def test_sm100_q1_paged_entry_covers_padded_q_only(d, thd):
+    """The cc 10.0 paged single-row D64 / D128 GQA entries were timed on padded Q; a THD Q over the same page pool keys apart of them."""
+    f = _facts(h_q=32, h_kv=4, d_qk=d, d_v=d, thd=thd, max_total_seq_len_q=8 if thd else None)
     key = pt.class_key(ROW, f)
     assert (key[8] == "gqa") != thd and (key in pt.TABLE) != thd, key
 
