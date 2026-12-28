@@ -582,15 +582,6 @@ class _FlashAttentionDSABackwardPreprocessSm90:
     kernel.set_name_prefix("cudnn")
 
 
-@cute.jit
-def _two_sum(a: Float32, b: Float32):
-    """Return the FP32 sum and its rounding error for finite, non-overflowing inputs."""
-    total = a + b
-    b_rounded = total - a
-    error = (a - (total - b_rounded)) + (b - b_rounded)
-    return total, error
-
-
 class _FlashAttentionDSABackwardDSinkSm90:
     """Deterministic fixed-order dSink reduction for Hopper DSA backward."""
 
@@ -627,11 +618,10 @@ class _FlashAttentionDSABackwardDSinkSm90:
         warp = tidx // Int32(32)
         lane = tidx % Int32(32)
         smem = SmemAllocator()
-        partials = smem.allocate_tensor(Float32, cute.make_layout((self._NUM_WARPS, 2)), byte_alignment=16)
+        partials = smem.allocate_tensor(Float32, cute.make_layout((self._NUM_WARPS,)), byte_alignment=16)
         LOG2_E = math.log2(math.e)
         sink_log2 = mAttnSink[head_idx] * LOG2_E
         acc = Float32(0.0)
-        correction = Float32(0.0)
         for q_idx in cutlass.range(tidx, mLSE.shape[1], self._NUM_THREADS):
             lse_row = mLSE[batch_idx, q_idx, head_idx]
             p_sink = Float32(0.0)
@@ -640,8 +630,7 @@ class _FlashAttentionDSABackwardDSinkSm90:
                 p_sink = Float32(1.0) / (Float32(1.0) + cute.math.exp2(lse_log2 - sink_log2))
                 if lse_log2 == sink_log2:
                     p_sink = Float32(0.5)
-            acc, error = _two_sum(acc, -p_sink * mdPsum[batch_idx, q_idx, head_idx])
-            correction += error
+            acc += -p_sink * mdPsum[batch_idx, q_idx, head_idx]
 
         if mLSE.shape[1] <= cute.arch.WARP_SIZE:
             # Keep the original FP32 tree when all queries fit in a single warp.
@@ -649,24 +638,16 @@ class _FlashAttentionDSABackwardDSinkSm90:
             if tidx == Int32(0):
                 mdSink[head_idx] = result
         else:
-            # Fixed lane pairs and ascending warp order make the sum repeatable.
-            # Carry rounding errors separately until opposite warp sums cancel.
-            for step in cutlass.range_constexpr(5):
-                other = cute.arch.shuffle_sync_bfly(acc, offset=1 << step)
-                other_correction = cute.arch.shuffle_sync_bfly(correction, offset=1 << step)
-                acc, error = _two_sum(acc, other)
-                correction = (correction + other_correction) + error
+            # Match the SM100 H128 D576 records tree and fold the warp sums in order.
+            acc = cute.arch.warp_reduction_sum(acc, threads_in_group=32)
             if lane == Int32(0):
-                partials[warp, 0] = acc
-                partials[warp, 1] = correction
+                partials[warp] = acc
             cute.arch.sync_threads()
             if tidx == Int32(0):
-                total = partials[0, 0]
-                residual = partials[0, 1]
+                total = partials[0]
                 for w in cutlass.range_constexpr(1, self._NUM_WARPS):
-                    total, error = _two_sum(total, partials[w, 0])
-                    residual += partials[w, 1] + error
-                mdSink[head_idx] = total + residual
+                    total += partials[w]
+                mdSink[head_idx] = total
 
     kernel.set_name_prefix("cudnn")
 

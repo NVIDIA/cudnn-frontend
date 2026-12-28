@@ -1239,10 +1239,10 @@ for replay, batch-invariance, and stress-test results.
   assignment follows query order, so dKV stays batch dependent and the
   SM90 BF16 status stays **Replay only**.
   Both deterministic SM90 modes reduce `d_sink` in FP32. Up to 32 queries
-  use one warp. For longer inputs, eight warps use fixed lane pairs and
-  one thread combines their sums in warp order. An FP32 correction term
-  reduces rounding error during cancellation. Changing the query count
-  can still change rounding even at a fixed query offset.
+  use one warp. For longer inputs, eight warps use a fixed butterfly
+  reduction and one thread combines their sums in warp order. The result
+  repeats for a fixed input and shape. Changing the query count can
+  change rounding even at a fixed query offset.
   Duplicate active indices within one query are supported except with
   `cli_target`. With the default dKV dtype, FP16 and other SM90 head-count
   and dimension combinations remain unverified for this records path.

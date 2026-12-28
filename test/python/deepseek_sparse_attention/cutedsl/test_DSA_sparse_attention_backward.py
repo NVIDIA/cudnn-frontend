@@ -7762,7 +7762,7 @@ def test_DSA_sparse_attention_backward_sm90_positional_rank_buffers():
 
 @pytest.mark.L0
 def test_DSA_sparse_attention_backward_sm90_deterministic_dsink_cross_warp_cancellation():
-    """Preserve small d_sink contributions before, within and after each warp reduction."""
+    """Check fixed FP32 addition order within lanes, across lanes and across warps."""
     _require_sm90_deterministic_relay()
     from cudnn import DSA
     from determinism_utils import assert_replays
@@ -7775,21 +7775,27 @@ def test_DSA_sparse_attention_backward_sm90_deterministic_dsink_cross_warp_cance
     idx = torch.full((rows, 64), -1, device=q.device, dtype=torch.int32)
     idx[:, 0] = 0
     # One zero logit and a zero sink give P = p_sink = 1/2 and O = 1.
-    # Rows 0 and 224 contribute +65536 and -65536 in warps 0 and 7.
     out = torch.ones_like(q)
     dout = torch.zeros_like(q)
-    dout[0] = -256
-    dout[224] = 256
-    # Add 2**-9 in the same lane as row 0, a neighboring lane, or another warp.
-    dout[256, 0::3, 0] = -(2**-8)
-    dout[1, 1::3, 0] = -(2**-8)
-    dout[32, 2::3, 0] = -(2**-8)
+    dout[0] = -256  # +65536
+    dout[224] = 256  # -65536 in the last warp
+    # The first three groups add a small term to +65536 before cancellation,
+    # in the same lane, in the same warp, or in the next warp respectively.
+    small = torch.full((heads,), 2**-9, device=q.device, dtype=torch.float32)
+    small[heads // 2 :] = 2**-7  # One FP32 ulp at 65536.
+    for group, row in enumerate((256, 1, 32)):
+        dout[row, group::4, 0] = -2 * small[group::4]
+    # The SM100 butterfly pairs lanes 0 and 16 before adding lane 1.
+    dout[224, 3::4] = 0
+    dout[16, 3::4] = 256
+    dout[1, 3::4, 0] = -2 * small[3::4]
 
     def run():
         return DSA.sparse_attention_backward_wrapper(q, kv, out, dout, lse, sink, idx, deterministic=True, deterministic_dkv_mode="records")
 
     result = assert_replays(run)
-    expected = torch.full((heads,), 2**-9, device=q.device, dtype=torch.float32)
+    expected = (65536.0 + small) - 65536.0
+    expected[3::4] = small[3::4]
     torch.testing.assert_close(result["d_sink"], expected, rtol=0, atol=0)
 
 

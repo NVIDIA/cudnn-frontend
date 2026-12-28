@@ -432,11 +432,11 @@ unique per query.
 
 Both deterministic SM90 modes compute `d_sink` in FP32 with one CTA per
 head. Up to 32 queries use a single warp reduction. For longer inputs,
-each of the 256 threads visits every 256th query. Each warp combines
-fixed pairs of lanes, then thread 0 adds the eight partial sums in
-ascending warp order. This fixes the reduction order across replays.
-To preserve small contributions during cancellation, each sum carries a
-separate FP32 correction computed with TwoSum.
+thread `t` adds queries `t, t + 256, ...` in order. Each warp reduces its
+32 lane sums with a butterfly tree, then thread 0 adds the eight warp
+sums in ascending warp order. This matches the SM100 H128 D576
+`records` reduction order. Small contributions can round away before
+larger terms cancel.
 
 The conflict-rank dKV allocation is
 `4 * (K64 + mask_rows) * D32 * sizeof(float)`, where
