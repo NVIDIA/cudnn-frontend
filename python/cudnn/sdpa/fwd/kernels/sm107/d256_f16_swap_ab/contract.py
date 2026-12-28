@@ -3,7 +3,6 @@
 
 """Local identity and admission for the native SM107 d256_f16_swap_ab body."""
 
-from cudnn.sdpa.fwd.config_sm107 import decode_d256_wide_tile_admits
 from ..half_flavor_contract import padded_shape
 
 NAME = "sdpa_fwd_sm107_d256_swap_ab"
@@ -11,6 +10,12 @@ NAME = "sdpa_fwd_sm107_d256_swap_ab"
 ENVELOPES = ((256, 256), (192, 128))
 TEMPLATE_NAME = "decode_d256_f16"
 KERNEL_FILE = "sm107/d256_f16_swap_ab/kernel.py"
+_D256_DECODE_WIDE_PACK_MIN = 2
+
+
+def decode_d256_wide_tile_admits(pack_g: int, paged: bool, masked: bool) -> bool:
+    """Whether the 64-column decode tile accepts this form: packed group >= 2, and causal/window mask when paged."""
+    return int(pack_g) >= _D256_DECODE_WIDE_PACK_MIN and (not bool(paged) or bool(masked))
 
 
 def mismatch(facts, knobs):

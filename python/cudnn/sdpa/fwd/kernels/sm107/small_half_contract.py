@@ -6,7 +6,7 @@
 from dataclasses import dataclass, replace
 from cudnn import data_type
 from cudnn.sdpa import band
-from ... import config_sm107 as config
+from . import small_half_policy as config
 from .d128_f16_multi_q import contract as ordinary
 from .d192_f16_multi_q import contract as d192
 from .small_f16_batch_pair import contract as pair

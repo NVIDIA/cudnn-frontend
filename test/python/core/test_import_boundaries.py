@@ -550,15 +550,14 @@ def test_kernel_host_import_pulls_no_registry_kernel_or_framework(module):
     kernels = {m for m in loaded if m.startswith("cudnn.sdpa.fwd.kernels.") and m.endswith(".kernel")}
     assert not (registry & loaded) and not kernels, sorted((registry & loaded) | kernels)
     arch = module.split(".")[4]
-    if arch != "sm107":  # the sm107 half hosts still derive their configuration from config_sm107
-        folder = module.rsplit(".", 1)[0]
-        shared = {
-            m
-            for m in loaded
-            if m == f"cudnn.sdpa.fwd.config_{arch}"
-            or (m.endswith((".config", ".host")) and m.startswith("cudnn.sdpa.fwd.kernels.") and not m.startswith(folder + "."))
-        }
-        assert not shared, sorted(shared)
+    folder = module.rsplit(".", 1)[0]
+    shared = {
+        m
+        for m in loaded
+        if m == f"cudnn.sdpa.fwd.config_{arch}"
+        or (m.endswith((".config", ".host")) and m.startswith("cudnn.sdpa.fwd.kernels.") and not m.startswith(folder + "."))
+    }
+    assert not shared, sorted(shared)
 
 
 @pytest.mark.L0
