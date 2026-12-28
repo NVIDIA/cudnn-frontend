@@ -913,6 +913,45 @@ def test_sm120_paged_mtp_body_small_launch_leads_on_the_packed_split():
             assert heur._sm120_paged_body_split(facts, heur._knob_sets(spec, facts)) is None, (h_q, h_kv, s_q, over)
 
 
+@pytest.mark.L0
+def test_sm120_paged_mtp_d192x128_past_the_decode_tile_leads_frost():
+    """SM120 paged D192 / V128 MTP whose packed rows pass the decode tile, causal bottom-right or unmasked: FROST leads the backend
+    exactly when its first plan packs the group; a small launch leads with the packed KV split on the smallest packed tile holding the
+    rows at its narrowest KV tile, a filled launch keeps its unsplit first plan; a window, a sink, FP8 K/V or GB10 (cc 12.1, unmeasured)
+    leave the domain."""
+    from cudnn.sdpa.fwd import placement
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
+    general = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm120_f16_general")
+    base = dict(has_paged_kv=True, page_size=16, padded=True, device_cc=(12, 0), device_sm_count=188, s_kv=131072, b=1, d_qk=192, d_v=128)
+    masks = (dict(causal=True, bottom_right=True), dict(causal=False, bottom_right=False))
+    max_units = heur._SM120_PAGED_BODY_SPLIT_MAX_UNITS
+
+    def first(**over):
+        facts = _facts(**{**base, **over})
+        sets = heur._knob_sets(spec, facts)
+        with heur.holding_plan(facts, general, sets[0]):
+            return sets[0], placement.place(spec, facts) == placement.LEAD, sets
+
+    for (h_q, h_kv, s_q), b, mask in product(((64, 4, 4), (64, 4, 8), (64, 8, 8), (32, 2, 3), (128, 8, 16)), (1, 8, 64), masks):
+        rows = s_q * (h_q // h_kv)
+        assert rows > 32
+        knobs, lead, sets = first(h_q=h_q, h_kv=h_kv, s_q=s_q, b=b, **mask)
+        assert lead == bool(knobs.pack_gqa), (h_q, h_kv, s_q, b, mask)
+        small = b * h_kv * -(-rows // 128) <= max_units
+        assert (knobs.split_kv > 1) == small, (h_q, h_kv, s_q, b, mask)
+        if small:
+            assert knobs.pack_gqa and knobs.tile_m >= min(rows, 128), (h_q, h_kv, s_q, b, mask)
+            assert not any(k.pack_gqa and k.split_kv > 1 and rows <= k.tile_m < knobs.tile_m for k in sets), (h_q, h_kv, s_q, b, mask)
+            same_tile = [k.tile_n for k in sets if k.pack_gqa and k.split_kv > 1 and k.tile_m == knobs.tile_m]
+            assert knobs.tile_n == min(same_tile), (h_q, h_kv, s_q, b, mask)
+    knobs, lead, _ = first(h_q=128, h_kv=8, s_q=6, b=16, s_kv=163947, page_size=64, **masks[1])
+    assert not knobs.pack_gqa and not lead
+    for over in (dict(window_left=1023), dict(has_sink=True), dict(kv_dtype=cudnn.data_type.FP8_E4M3), dict(device_cc=(12, 1), device_sm_count=48)):
+        facts = _facts(**{**base, "h_q": 64, "h_kv": 4, "s_q": 4, "causal": True, "bottom_right": True, **over})
+        assert not heur._sm120_paged_mtp_d192x128(facts), over
+
+
 @requires_dsl
 @pytest.mark.L0
 def test_sm120_paged_mtp_decode_shaped_small_launch_takes_the_packed_split():
@@ -1235,7 +1274,8 @@ def test_rubin_d192_v128_rides_the_swap_ab_tile_for_single_token_only(monkeypatc
 @pytest.mark.parametrize(
     ("h_q", "h_kv", "s_q", "over", "lead"),
     [
-        (64, 4, 1, {}, False),
+        (64, 4, 1, {}, True),
+        (64, 4, 1, dict(s_kv=32767), False),
         (64, 4, 4, {}, True),
         (64, 8, 2, {}, True),
         (64, 2, 2, {}, True),
@@ -1250,16 +1290,32 @@ def test_rubin_d192_v128_rides_the_swap_ab_tile_for_single_token_only(monkeypatc
         (64, 4, 4, dict(window_left=511), False),
         (64, 4, 4, dict(has_paged_kv=False, page_size=0), False),
     ],
-    ids=["g16_sq1", "g16_sq4", "g8_sq2", "g32_sq2", "mha_sq3", "g8_sq8_nomask", "g2_sq8", "rows128", "mha_sq16", "g2_sq16", "g3", "g12", "window", "dense_kv"],
+    ids=[
+        "g16_sq1",
+        "g16_sq1_below_kv_work",
+        "g16_sq4",
+        "g8_sq2",
+        "g32_sq2",
+        "mha_sq3",
+        "g8_sq8_nomask",
+        "g2_sq8",
+        "rows128",
+        "mha_sq16",
+        "g2_sq16",
+        "g3",
+        "g12",
+        "window",
+        "dense_kv",
+    ],
 )
 def test_sm100_d192_v128_mtp_leads_the_swap_ab_tile_to_64_packed_rows(device_cc, h_q, h_kv, s_q, over, lead):
     """Half paged D192 / V128 MTP on cc 10.0 / 10.3 leads with the D256 swap-AB tile up to 64 packed rows (bottom-right causal or
     unmasked) at s_q 2-8 and a group dividing 128, packed on a 16-row tile up to 16 rows and a 32-row tile past them, unpacked only
-    for MHA; more rows, longer query blocks, other groups, a window or a dense cache, or single-token decode, stay on the multi-Q
-    body."""
-    kw = dict(causal=True, bottom_right=True, has_paged_kv=True, page_size=16, padded=True)
+    for MHA, and single-token decode from the contract's KV-work bound (b * h_kv * s_kv); more rows, longer query blocks, other groups,
+    a window or a dense cache, or a smaller decode launch, stay on the multi-Q body."""
+    kw = dict(causal=True, bottom_right=True, has_paged_kv=True, page_size=16, padded=True, s_kv=131072)
     kw.update(over)
-    facts = _facts(b=1, h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=131072, d_qk=192, d_v=128, device_cc=device_cc, device_sm_count=148, **kw)
+    facts = _facts(b=1, h_q=h_q, h_kv=h_kv, s_q=s_q, d_qk=192, d_v=128, device_cc=device_cc, device_sm_count=148, **kw)
     offered = _rubin_offered()
     plans = heur.recommend("A", facts, offered)
     assert plans and (plans[0].engine_id == offered["sdpa_fwd_sm100_d256_swap_ab"]) == lead

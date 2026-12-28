@@ -1956,6 +1956,7 @@ def test_packed_thd_split_declines_a_requested_pdl_form(pdl):
         packed_thd_split=True,
         paged=False,
         use_pdl=pdl,
+        device_scale=False,
         lse_desc=object(),
         thd_stats_head_major=True,
         flavor=(128, 128),
