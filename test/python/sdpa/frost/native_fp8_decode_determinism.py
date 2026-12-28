@@ -364,8 +364,9 @@ _WIDE_ORDERS = _SMALL_ORDERS + ([1] * 10 + [0] + [2] * 10, [0] + [3] * 20, [4] *
         (torch.float8_e5m2, torch.float8_e4m3fn, 3, 8, 128, 4, 32),
         (torch.float8_e4m3fn, torch.float16, 5, 8, 96, 4, 64),
         (torch.float8_e5m2, torch.bfloat16, 10, 8, 128, 1, 32),
+        (torch.float8_e4m3fn, torch.float8_e4m3fn, 5, 8, 128, 1, 64),
     ],
-    ids=["r24-unit32-split4", "r40-body64-v96-split4", "r80-token-units32"],
+    ids=["r24-unit32-split4", "r40-body64-v96-split4", "r80-token-units32", "r40-body64-fp8o-unsplit"],
 )
 def test_wide_d128_swap_ab_replay_batch(dtype, out_dtype, sq, h, dv, split, n_q):
     """Past sixteen packed rows the paged D128 swap-AB tile (cc 10.0, 10.3, 10.7) follows the row count alone (contract.d128_tile): 17-32
