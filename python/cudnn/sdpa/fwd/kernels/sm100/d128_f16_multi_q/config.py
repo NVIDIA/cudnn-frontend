@@ -459,7 +459,7 @@ def _bi_fields(params: TemplateParams) -> dict:
         raise ValueError("2-Q batch-invariant: the decode-optimized class runs D128 only")
     if params.bi_om_slots <= 0:
         raise ValueError("2-Q batch-invariant: the decode-optimized class merges its chunks through a slotted merged-O scratch")
-    return dict(BI=1, BI_CHUNK_TILES=chunk_tiles(128), BI_OM_SLOTS=int(params.bi_om_slots))
+    return dict(BI=1, BI_CHUNK_TILES=chunk_tiles(128))
 
 
 @dataclass(frozen=True)

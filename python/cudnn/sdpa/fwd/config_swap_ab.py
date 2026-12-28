@@ -238,7 +238,6 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
         GATHER_WARPS=gather,
         BI_CPC=1,
         BI_PERSIST=int(persist),
-        BI_PERSIST_CTAS=ctas if persist else 0,
         PDL_EARLY_RELEASE=int(getattr(params, "decode_pdl_early_release", 0)),
         **fp8_fields,
     )
