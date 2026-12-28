@@ -7338,9 +7338,10 @@ def test_gdp_open_chunk_state_output_is_the_pool(backend):
 # ---------------------------------------------------------------------------
 
 
-def window_call(case, slots, indices, tokens, positions, accepted=None):
+def window_call(case, slots, indices, tokens, positions, accepted=None, **kw):
     """One slot call: sequence ``i`` (slot ``indices[i]``) receives the case's packed tokens ``tokens[i]`` at
-    ``positions[i]``; ``accepted`` makes it a window call.  Returns each sequence's rows of ``O``."""
+    ``positions[i]``; ``accepted`` makes it a window call; ``kw``: further keywords of the op.  Returns each
+    sequence's rows of ``O``."""
     q, k, v, g, beta = thd_tensors(case)
     n = case.n
     ids = torch.tensor([t for seq in tokens for t in seq], dtype=torch.int64, device="cuda")
@@ -7358,6 +7359,7 @@ def window_call(case, slots, indices, tokens, positions, accepted=None):
         batch_invariant=True,
         call_invariant=True,
         **extra,
+        **kw,
     )[0]
     return o.split([len(seq) for seq in tokens])
 
@@ -8069,8 +8071,7 @@ def test_gdp_open_chunk_window_on_long_rows_is_served(backend):
         build_gdn(direct_slot_graph(case, sequences=2, pool_rows=3, chunk=None, counts=[2]))
 
 
-# the first token of the windows: inside the first piece, on the last token in front of the first boundary of the
-# anchored schedule, of a block behind it, of a later boundary and of the boundary where the schedule's step changes
+# first tokens of the windows: inside a block (100, 10250) and on a token that closes one (a boundary of the schedule, or not)
 LONG_WINDOW_STARTS = [100, 8191, 8255, 10239, 10250, 32767]
 
 
@@ -8192,6 +8193,112 @@ def test_gdp_open_chunk_window_then_steps_and_windows_on_long_rows(backend, boun
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_window_loop_closes_blocks_on_long_rows(backend, monkeypatch):
+    """A window call steps its tokens when it holds at most 8 per sequence on average, so one sequence's many tokens
+    among one-token windows run through the token loop: on a row of the long size the loop closes three blocks for
+    it behind token 8192, the first on a boundary of the schedule.  Its rows, pool row and live slot bytes are the one
+    call's, and so are those of the sequences beside it."""
+    from cudnn.linear_attention.frost.kernel import gdp_window_step_f16 as loop_kernels
+
+    recorded_graph(monkeypatch)  # every forward runs its Python, where the route is seen
+    lengths = [10400] + [30] * 19
+    case = step_case(seq_lens=lengths, H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [lengths], long=True)
+    bounds = case.cu.tolist()
+    slots = new_slots(case, case.N, long=True)
+    slots[0][:] = state
+    indices = torch.arange(case.N, dtype=torch.int32, device="cuda")
+    span = lambda i, lo, hi: list(range(bounds[i] + lo, bounds[i] + hi))  # noqa: E731
+    outs = [[piece] for piece in window_call(case, slots, indices, [span(0, 0, 10230)] + [span(i, 0, 10) for i in range(1, 20)], [0] * 20)]
+    stepped = []
+    run_window_step = loop_kernels.run_window_step
+    monkeypatch.setattr(loop_kernels, "run_window_step", lambda *args, **kw: (stepped.append(1), run_window_step(*args, **kw))[1])
+    pieces = window_call(case, slots, indices, [span(0, 10230, 10370)] + [span(i, 10, 11) for i in range(1, 20)], [10230] + [10] * 19, [1] * 20)
+    assert stepped, "the call took the token loop"
+    for parts, piece in zip(outs, pieces):
+        parts.append(piece)
+    pieces = window_call(case, slots, indices, [span(0, 10370, 10400)] + [span(i, 11, 30) for i in range(1, 20)], [10370] + [11] * 19, [140] + [1] * 19)
+    for parts, piece in zip(outs, pieces):
+        parts.append(piece)
+    got = torch.cat([piece for parts in outs for piece in parts]), slots[0].clone(), live_rows(case, slots[1], lengths)
+    assert_slot_bitwise("many tokens of one sequence through the loop", got, whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("boundary", [8192, 10240])
+def test_gdp_open_chunk_window_loop_rebuilds_behind_a_block_it_closed_on_long_rows(backend, monkeypatch, boundary):
+    """The token loop closes a block on a boundary of the schedule with a window's first token and steps 29 drafts
+    into the new block; the next window keeps six tokens and drops the rest, which lie in a later 64-row chunk, so
+    the loop rebuilds the head's rows from the pool row the boundary left.  The kept rows, the pool row and the live
+    slot bytes are the one call's, for that sequence and for those beside it."""
+    from cudnn.linear_attention.frost.kernel import gdp_window_step_f16 as loop_kernels
+
+    recorded_graph(monkeypatch)  # every forward runs its Python, where the route is seen
+    b = boundary
+    lengths = [b + 60] + [40] * 4
+    case = step_case(seq_lens=lengths, H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [lengths], long=True)
+    bounds = case.cu.tolist()
+    slots = new_slots(case, case.N, long=True)
+    slots[0][:] = state
+    indices = torch.arange(case.N, dtype=torch.int32, device="cuda")
+    span = lambda i, lo, hi: list(range(bounds[i] + lo, bounds[i] + hi))  # noqa: E731
+    outs = [[piece] for piece in window_call(case, slots, indices, [span(0, 0, b - 1)] + [span(i, 0, 10) for i in range(1, 5)], [0] * 5)]
+    stepped = []
+    run_window_step = loop_kernels.run_window_step
+    monkeypatch.setattr(loop_kernels, "run_window_step", lambda *args, **kw: (stepped.append(1), run_window_step(*args, **kw))[1])
+    drafts = [(7 * j + 11) % 100 for j in range(24)]
+    pieces = window_call(case, slots, indices, [span(0, b - 1, b + 5) + drafts] + [span(i, 10, 11) for i in range(1, 5)], [b - 1] + [10] * 4, [1] * 5)
+    kept = [pieces[0][:6]] + list(pieces[1:])
+    pieces = window_call(case, slots, indices, [span(0, b + 5, b + 9)] + [span(i, 11, 12) for i in range(1, 5)], [b + 5] + [11] * 4, [6] + [1] * 4)
+    assert len(stepped) == 2, "both windows took the token loop"
+    for parts, first, second in zip(outs, kept, pieces):
+        parts += [first, second]
+    pieces = window_call(case, slots, indices, [span(0, b + 9, b + 60)] + [span(i, 12, 40) for i in range(1, 5)], [b + 9] + [12] * 4, [4] + [1] * 4)
+    for parts, piece in zip(outs, pieces):
+        parts.append(piece)
+    got = torch.cat([piece for parts in outs for piece in parts]), slots[0].clone(), live_rows(case, slots[1], lengths)
+    assert_slot_bitwise(f"a rebuild behind the block the loop closed at {boundary}", got, whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_window_on_long_rows_under_a_plan_without_the_step(backend):
+    """Window calls on rows of the long size under a plan the one-token step does not serve (beta's sigmoid in the
+    kernel): every window replays, and the sequence stays inside its first 8192 tokens, as on rows of the default
+    size.  The kept rows and the pool row are the one call's, across block closes; a window that would pass token
+    8192 gives NaN rows and an invalid slot, and the rows beside the slot are not written."""
+    kw = dict(use_beta_sigmoid_in_kernel=True)
+    case = step_case(seq_lens=[8192], H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[8192]], long=True, **kw)
+    slots = new_slots(case, 3, long=True)  # rows 0 and 2 stand guard
+    guard = slots[0][[0, 2]].clone(), slots[1][[0, 2]].clone()
+    slots[0][1] = state[0]
+    index = torch.ones(1, dtype=torch.int32, device="cuda")
+    call = lambda tokens, position, count=None: window_call(case, slots, index, [tokens], [position], None if count is None else [count], **kw)[0]  # noqa: E731
+    outs = [call(list(range(100)), 0)]
+    outs.append(call([100, 101, 102, 5, 6, 7], 100, 1)[:3])
+    outs.append(call([103], 103, 3))  # one token: drops the three drafts
+    outs.append(call(list(range(104, 127)), 104, 1)[:20])
+    outs.append(call(list(range(124, 200)), 124, 20))  # past two block closes
+    outs.append(call(list(range(200, 8188)), 200, 76))
+    outs.append(call([8188, 8189, 8190], 8188, 7988))
+    assert_bitwise("the kept rows", torch.cat(outs), whole[0][:8191])
+    held = slots[0][1].clone()
+    refused = call([8191, 8191], 8191, 3)
+    assert torch.isnan(refused.float()).all(), "a window that would pass token 8192"
+    assert int(slots[1][1, :8].view(torch.int64)[0]) == -1, "the refused sequence's slot is invalid"
+    assert_bitwise("the pool row behind the refusal", slots[0][1], held)
+    slots[0][1] = state[0]
+    again = [call(list(range(8191)), 0, 1), call([8191], 8191, 8191)]
+    assert_bitwise("the sequence again, to token 8192", torch.cat(again), whole[0])
+    assert_bitwise("the pool row", slots[0][1:2], whole[1])
+    assert torch.equal(slots[0][[0, 2]], guard[0]) and torch.equal(slots[1][[0, 2]], guard[1]), "the rows beside the slot"
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("route", ["step", "replay"])
 def test_gdp_open_chunk_window_direct_graph_on_long_rows(backend, monkeypatch, route):
     """The graph of a window call on rows of the long size, executed directly past token 8192 on other storage of the
@@ -8276,7 +8383,7 @@ def test_gdp_open_chunk_window_refusals_on_long_rows(backend, route):
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("route", ["step", "replay"])
 def test_gdp_open_chunk_window_stops_at_token_8192_of_long_sequences(backend, route):
-    """Window calls run inside a sequence's first 8192 tokens.  One that ends on token 8192 returns the one call's
+    """On rows of the default size window calls run inside a sequence's first 8192 tokens.  One that ends on token 8192 returns the one call's
     bytes; one that would pass it, and one at token 8192, is refused on the device like a position past the slot's
     token range (NaN rows for that sequence, its slot invalid), on both routes of a window call, while the sequence
     beside it keeps its bytes and the pool and buffer rows beside the two slots are not written."""

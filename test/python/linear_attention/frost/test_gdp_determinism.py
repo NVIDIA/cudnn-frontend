@@ -160,7 +160,10 @@ class TestGDP(LinearAttentionDeterminism):
                 at = list(at) if first else [a + k for a, k in zip(at, keep)]
                 # a sequence that is done stays in the call without tokens, with the count it passed last
                 kept, first = ([1, 1, 1] if first else [k if t else old for k, t, old in zip(keep, tokens, kept)]), False
-            return {"out": torch.cat([part for parts in outs for part in parts]), "pool": pool, "open_chunk": chunk[:, :16]}
+            fed_rows = {"out": torch.cat([part for parts in outs for part in parts]), "pool": pool, "open_chunk": chunk[:, :16]}
+            if long_sequences:  # the heads' long regions lie behind the rows of the default size
+                fed_rows["long"] = chunk[indices.long(), gated_delta_product_open_chunk_size(samples[0]["q"].shape[1]) :]
+            return fed_rows
 
         actual = assert_replays(fed, repeats=4)
         expected = run(self.variant, pack(samples), False, **STEP)

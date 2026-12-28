@@ -666,7 +666,7 @@ class CompiledGdn:
                 self.long_slots = int(node.inputs["open_chunk"].dim[-1]) == long_tables(HK, int(v.dim[-2]), HO, True).size
             step_served = self.io_name == "bfloat16" and not self.safe_gate and not self.use_beta_sigmoid and HK == HO == HQ == int(v.dim[-2])
             # the calls that step their tokens (the one-token step, a short window call) run no chain
-            stepped = step_served and (self.q_rows == B or (self.window and self.q_rows <= window_step_tokens * B))
+            stepped = step_served and (self.q_rows <= window_step_tokens * B if self.window else self.q_rows == B)
             carried = self.span or (self.long_slots and self.q_rows >= 2 and not stepped)
             self.rest_pieces = anchor_capacity(num_seqs=B, total_tokens=self.q_rows, carried=True) if carried else 0
             factor_pieces = max(self.num_pieces, self.rest_pieces)

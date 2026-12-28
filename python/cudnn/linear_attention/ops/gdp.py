@@ -1888,8 +1888,8 @@ def gated_delta_product_open_chunk_size(
     matter.  The head counts are the call's (the heads of one rank under tensor parallelism).  ``long_sequences``: the
     row for sequences past 8192 tokens, 131072 bytes per head larger (it keeps the open piece of the schedule
     ``call_invariant`` cuts such a sequence by); a buffer of the default size holds sequences of up to 8192 tokens, and
-    a call takes the path of the size its buffer has.  A window call (``num_accepted_tokens``) takes rows of the
-    default size."""
+    a call takes the path of the size its buffer has.  A window call (``num_accepted_tokens``) takes rows of either
+    size."""
     return open_chunk_size(num_heads, num_v_heads, num_k_heads, long_sequences)
 
 
@@ -2097,8 +2097,9 @@ def gated_delta_product(
             behind the tokens the slot holds or in front of its last block boundary is refused as a position
             mismatch is (NaN rows, the slot invalid).  A window call runs on rows of either size.  On rows of the
             default size a window that would take the sequence past 8192 tokens is refused as a position past the
-            slot's token range is; on rows of the ``long_sequences`` size a window runs at any position, before and
-            past 8192 tokens, with the bytes of the same tokens fed one call at a time.
+            slot's token range is; on rows of the ``long_sequences`` size a window runs at any position the rows
+            serve (before and past 8192 tokens under the dtypes, gate form and head counts that take a sequence
+            past them), with the bytes of the same tokens fed one call at a time.
         train_states: with ``call_invariant`` and no ``initial_state``, a caller-owned fp32 buffer
             ``[slots, HO, 64, 128]`` (:func:`gated_delta_product_train_state_slots` rows or more, contiguous, 16-byte
             aligned, sharing no bytes with another operand) that the forward's own launch fills with the state each

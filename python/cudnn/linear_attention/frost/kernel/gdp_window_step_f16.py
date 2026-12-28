@@ -374,7 +374,8 @@ def build_window_step(buffers, *, log_gate, heads, device, stream, long_rows=Fal
     """Compile (cached per gate domain, head count, row size, dtypes, ranks and device) the verdict and loop launches of
     a window call over ``buffers`` (``WINDOW_BUFFERS``).  ``long_rows``: the loop over rows of the long size, which
     folds the blocks it closes past the first piece."""
-    disk_key = (bool(log_gate), int(heads), bool(long_rows), tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) for name in WINDOW_BUFFERS))
+    sized = ("long_rows",) if long_rows else ()  # the build over rows of the default size keeps its key
+    disk_key = (bool(log_gate), int(heads), *sized, tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) for name in WINDOW_BUFFERS))
     key = (*disk_key, int(device))
     if key not in window_cache:
         placed = [
