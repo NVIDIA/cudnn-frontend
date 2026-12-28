@@ -343,7 +343,6 @@ def test_short_q_nonpaged_thd_split_serves_underfilled_long_cache(d):
         dict(window_left=127),
         dict(has_sink=True),
         dict(bottom_right=False),
-        dict(d_qk=64, d_v=64, dtype=cudnn.data_type.HALF),
         dict(d_qk=192, d_v=128),
     ],
 )

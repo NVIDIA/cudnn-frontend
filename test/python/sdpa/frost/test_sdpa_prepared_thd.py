@@ -24,6 +24,7 @@ import torch
 
 import cudnn
 from cudnn.sdpa.fwd import prepared as prep_mod
+from cudnn.engines.engine_ids import is_python_engine
 from cudnn.sdpa.fwd.engines import engine_name
 from frost_test_utils import _dsl_installed, requires_blackwell, requires_blackwell_geforce, requires_dsl, requires_pre_rubin_blackwell
 
@@ -379,6 +380,24 @@ def test_thd_f16_plan_is_prepared_and_binds_the_variant_pack():
     g.execute(_pack(t, bufs), ws)
     torch.cuda.synchronize()
     o_ref, lse_ref = _reference(bufs, b, ql, kl, hq, hk, d)
+    torch.testing.assert_close(bufs["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(bufs["lse"], lse_ref, atol=1e-3, rtol=1e-3)
+
+
+@requires_pre_rubin_blackwell
+@requires_dsl
+def test_d64_f16_short_q_thd_leads_with_the_kv_split_and_matches_reference():
+    """Native nonpaged FP16 D64 THD at one query row: on cc 10.0 the first plan is FROST's KV split, and its output matches fp32."""
+    b, ql, kl, hq, hk, d = 4, 1, 4096, 32, 8, 64
+    g, t = _thd_graph(b, ql, kl, hq, hk, d, dtype=cudnn.data_type.HALF, bottom_right=True, select="ranked")
+    if torch.cuda.get_device_capability() == (10, 0):
+        eid, knobs = g.get_engine_and_knobs_at_index(0)
+        assert is_python_engine(eid) and knobs[cudnn.knob_type.SPLIT_KV] > 1, engine_name(eid)
+    bufs = _buffers(b, ql, kl, hq, hk, d, dtype=torch.float16)
+    ws = torch.empty(max(g.get_workspace_size(), 1), device=DEV, dtype=torch.uint8)
+    g.execute(_pack(t, bufs), ws)
+    torch.cuda.synchronize()
+    o_ref, lse_ref = _reference(bufs, b, ql, kl, hq, hk, d, bottom_right=True)
     torch.testing.assert_close(bufs["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(bufs["lse"], lse_ref, atol=1e-3, rtol=1e-3)
 

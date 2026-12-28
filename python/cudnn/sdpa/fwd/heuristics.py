@@ -4804,7 +4804,6 @@ def _sm100_short_q_thd_split(caps: Capabilities, facts) -> bool:
         and not facts.has_paged_kv
         and not facts.shape_overrides
         and (d64 or (facts.d_qk, facts.d_v) == (128, 128))
-        and (facts.dtype == cudnn.data_type.BFLOAT16 or not d64)
         and 1 <= facts.s_q <= SM100_THD_SHORT_Q_SPLIT_MAX_S_Q
         and 1 <= group <= 16
         and (not facts.causal or facts.bottom_right)
