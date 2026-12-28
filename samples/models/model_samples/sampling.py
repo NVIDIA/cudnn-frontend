@@ -7,9 +7,10 @@ Greedy only for now: the id of the largest logit of every sequence, int32, witho
 logits the choice is PyTorch's; the tie-out counts such a step as a near-tie.  Sampling with temperature, top-k and top-p arrives
 as one option with the stack that needs it.
 
-A run that forces its count of new tokens keeps the end tokens out of the choice (``kept_out``, ``without``): the logits a
-choice reads then hold ``-inf`` where an end token stands, so the choice is the largest logit of every other id and no end
-token is among the forced tokens.  It is the stop rule of such a run and nothing else: no other id is ever kept out.
+A run that forces its count of new tokens keeps the end tokens out of the model's choice (``kept_out``, ``without``): the
+logits that choice reads then hold ``-inf`` where an end token stands, so the choice is the largest logit of every other id
+and no end token is among the forced tokens.  It is the stop rule of such a run and nothing else: no other id is ever kept
+out, and a drafter's proposals are chosen from its head's logits as they are.
 """
 
 from __future__ import annotations
@@ -33,21 +34,15 @@ def greedy(logits: torch.Tensor) -> torch.Tensor:
     return torch.argmax(logits, dim=-1).to(torch.int32)
 
 
-def kept_out(ids: Sequence[int], width: int, device, listed: Optional[torch.Tensor] = None) -> Optional[tuple]:
+def kept_out(ids: Sequence[int], width: int, device) -> Optional[tuple]:
     """What :func:`without` reads beside the logits of a token choice that never takes one of ``ids`` (the end tokens of a
-    run that forces its count of new tokens): ``(mask, floor)`` -- ``[width]`` bool on ``device``, true in the columns that
-    stand for those ids, and the 0-dim bf16 ``-inf`` such a column is read as.  Column ``c`` stands for the id ``c``; with
-    ``listed`` (``[width]`` ids, the rows a head is cut to) for the id ``listed[c]``.  ``None`` where no column stands for
-    one of the ids: that choice reads its logits as they are, with no launch more.  Made once with a load, outside every
-    recording: a recorded step then forms the logits it chooses from in one launch, from tensors alone."""
-    out = sorted({int(i) for i in ids})
-    if listed is None:
-        mask = torch.zeros(int(width), dtype=torch.bool)
-        mask[[i for i in out if 0 <= i < int(width)]] = True
-    else:
-        if listed.dim() != 1 or int(listed.numel()) != int(width):
-            raise ValueError(f"the listed ids of a head cut to {int(width)} rows are one id per row; got {list(listed.shape)}")
-        mask = torch.isin(listed.detach().to("cpu", torch.int64), torch.tensor(out, dtype=torch.int64))
+    run that forces its count of new tokens): ``(mask, floor)`` -- ``[width]`` bool on ``device``, true in the columns of
+    those ids (column ``c`` stands for the id ``c``), and the 0-dim bf16 ``-inf`` such a column is read as.  ``None``
+    where no column stands for one of the ids: that choice reads its logits as they are, with no launch more.  Made once
+    with a load, outside every recording: a recorded step then forms the logits it chooses from in one launch, from
+    tensors alone."""
+    mask = torch.zeros(int(width), dtype=torch.bool)
+    mask[sorted({int(i) for i in ids if 0 <= int(i) < int(width)})] = True
     if not bool(mask.any()):
         return None
     return mask.to(device), torch.full((), float("-inf"), dtype=torch.bfloat16, device=device)

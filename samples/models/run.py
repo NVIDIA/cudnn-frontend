@@ -1173,7 +1173,7 @@ def _draft_run(args) -> int:
         capacity=max(int(ids.numel()) + rule.limit for ids, _, rule in sets) + drafted - 1,
         max_model_len=args.max_model_len,
         check_kernels=args.check_kernels,
-        # a forced count: the end tokens are kept out of the token choice -- the model's and the drafter's proposals -- on both sessions
+        # a forced count: the end tokens are kept out of the model's token choice on both sessions; the drafter's proposals are not touched
         end_tokens_out=all(rule.end_tokens_out for _, _, rule in sets),
     )
     # the plain session loads: it is handed the checkpoint.  It makes the token stream of a seeded run and is what every run is compared with

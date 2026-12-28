@@ -163,9 +163,10 @@ CHECK_POOL = 0.4
 
 #: the steps of a traced pass that a session which replays its step runs once more as replays, behind those launched from Python
 REPLAYED_TRACED = 2
-#: the blocks that choose a token of every row from its logits, their first operand: a model's and a drafter's.  A session that
-#: keeps the end tokens out of the token choice (``Session(end_tokens_out=True)``) hands them the logits without those ids
-TOKEN_CHOICE, DRAFT_TOKEN_CHOICE = "token_choice", "draft.token_choice"
+#: the block that chooses a token of every row of the model from its logits, its first operand.  A session that keeps the end
+#: tokens out of the token choice (``Session(end_tokens_out=True)``) hands it the logits without those ids; the token choice
+#: of a drafter is another block and reads its head's logits as they are
+TOKEN_CHOICE = "token_choice"
 #: why a session's steps are launched from Python where recording was not asked for
 NOT_ASKED = "recording the step was not asked for (Session(capture=True))"
 #: the draft tokens of a step up to which the verify step of a session with a drafter is recorded: the recorded verify
@@ -741,14 +742,15 @@ class Session:
         page of the attention cache to the family's (which it is where the word is left out).  A smaller number feeds
         the prompt in smaller passes by the same rule -- for a GPU that does not hold the working memory of a full
         pass, and for a check that holds a pass of one size against passes of another (``tie_out.pass_size_checks``).
-        ``end_tokens_out``: no token choice of this session takes an end token of ``text`` -- the model's choice of every
-        step and pass and, with a drafter, every proposal of the drafter.  The logits such a choice reads hold ``-inf`` in
-        the columns of the end tokens (``sampling.without``: one launch of PyTorch's own in front of the choice, the
-        session's and no block's); the logits a step returns and records are the head's, untouched.  It is what a run
-        that forces its count of new tokens asks for (``StopRule.end_tokens_out``): its tokens then hold no end token.
-        Left out, a session on shared weights (``share=``) takes it from the session it shares with -- the reference
-        session of a run's checks chooses as that run does -- and any other session chooses among every id, with no
-        launch more.
+        ``end_tokens_out``: the model's token choice of this session takes no end token of ``text``, in every step and
+        pass.  The logits that choice reads hold ``-inf`` in the columns of the end tokens (``sampling.without``: one
+        launch of PyTorch's own in front of the choice, the session's and no block's); the logits a step returns and
+        records are the head's, untouched.  A drafter's proposals are not touched: its token choice reads its head's
+        logits as they are, so a proposal may be an end token, which the model's choice never equals and no step keeps.
+        It is what a run that forces its count of new tokens asks for (``StopRule.end_tokens_out``): its tokens then
+        hold no end token.  Left out, a session on shared weights (``share=``) takes it from the session it shares
+        with -- the reference session of a run's checks chooses as that run does -- and any other session chooses
+        among every id, with no launch more.
 
         On a session with a drafter ``capture`` records two launch sequences: the verify step, replayed once per step of
         ``speculate`` behind the drafter's passes -- which are launched from Python, block call by block call --, and the
@@ -861,12 +863,11 @@ class Session:
         self.overrides, self.reference_precision, self.capacity = dict(overrides or {}), reference_precision, int(capacity)
         self.max_model_len = self.capacity if max_model_len is None else max_model_len  # of the run: what a kernel that is told a maximum length is told
         self.checkpoint, self.seed, self.merge_rule, self._share = checkpoint, seed, merge_rule, share
-        #: whether no token choice of this session takes an end token: told, or as the session whose weights it runs on
+        #: whether the model's token choice of this session takes no end token: told, or as the session whose weights it runs on
         self.end_tokens_out = bool(share.end_tokens_out if end_tokens_out is None and share is not None else end_tokens_out)
-        #: of such a session, made by its load: what ``sampling.without`` reads beside the logits of the model's token choice and
-        #: of its drafter's (the columns of the listed ids that are end tokens); None: that choice reads its logits as they are
+        #: of such a session, made by its load: what ``sampling.without`` reads beside the logits of the model's token choice;
+        #: None: that choice reads its logits as they are
         self.kept_out: Optional[tuple] = None
-        self.draft_kept_out: Optional[tuple] = None
         self.record_steps = self.capacity if record_steps is None else max(1, min(int(record_steps), self.capacity))
         self.check_kernels = bool(check_kernels) or stack in getattr(model, "checked_stacks", ())
         self.on_demand = on_demand  # the maker of the bf16 copies this session's blocks read and its weights do not hold
@@ -1840,11 +1841,7 @@ class Session:
             more = {"layouts": layouts} if layouts else {}
             self.draft_weights = self.drafter.load(checkpoint, self.device, self.stages, embedding=self.weights.embedding, **more)
         if self.end_tokens_out:  # the columns of the end tokens: made here, in front of the warm-up and of every recording
-            ends = self.text.eos_ids
-            self.kept_out = kept_out(ends, self.model.geometry.vocab, self.device)
-            if self.drafter is not None:
-                listed = self.draft_weights.head_ids
-                self.draft_kept_out = kept_out(ends, int(listed.numel()), self.device, listed)
+            self.kept_out = kept_out(self.text.eos_ids, self.model.geometry.vocab, self.device)
         # every kind of step this session runs, then its drafter's passes at their row counts and its drafter's call behind a prompt
         # pass at the rows of a full chunk but the last: each block's compile is a stage named with its rows
         for each, tokens in (*self._kinds(), *reversed(self._draft_kinds()), *self._write_kinds()):
@@ -2191,7 +2188,7 @@ class Session:
         # then the moves -- an add per row of a cursor and pass, and behind a wide pass its adds and the rows set from it
         moves = row.launches() * k if first else wide.launches() + row.launches() * k
         tail = (2 if first else 3, moves)
-        sites = census.recorded_passes(self.draft_plan, self.drafter, k, None if first else self.draft_first_plan, self.draft_kept_out is not None)
+        sites = census.recorded_passes(self.draft_plan, self.drafter, k, None if first else self.draft_first_plan)
         launches, differs, nodes = None, [], graph.nodes()
         if nodes is not None:
             held, differs = census.recorded_launches(nodes, sites, copies=tail[0], updates=tail[1])
@@ -2795,8 +2792,6 @@ class Session:
             self.draft_called.add(name)
             first = self.draft_first_plan is not None and self._draft_rows == self.sequences * self.tokens
             block = (self.draft_first_plan if first else self.draft_plan)[name]
-        if self.draft_kept_out is not None and name == DRAFT_TOKEN_CHOICE:  # a forced count: no proposal is an end token
-            operands = (without(operands[0], self.draft_kept_out), *operands[1:])
         # the tap is built on the drafter's own plans: a block of the call behind a pass is a chain of another table and is not handed to it
         tapped = self.draft_tap is not None and self._written is None
         out = self.draft_tap(name, index, block, operands) if tapped else block(*operands)
@@ -3102,7 +3097,7 @@ class Session:
         records = self.check_kernels if records is None else bool(records)
         passes = []
         if records and self.drafter is not None:  # the body of the first pass at both of its row counts, where the session has both plans
-            passes = census.passes(self.draft_plan, self.drafter, self.draft_tokens, first=self.draft_first_plan, kept_out=self.draft_kept_out is not None)
+            passes = census.passes(self.draft_plan, self.drafter, self.draft_tokens, first=self.draft_first_plan)
         sites = passes + census.expected(self.plan, self.model) if records else []
         self._closed("a traced pass")
         count = min(steps, self.record.count, self.record.inputs.shape[0])

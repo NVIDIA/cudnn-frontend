@@ -952,86 +952,33 @@ def test_the_kernel_check_lists_the_window_behind_a_token_choice_on_an_entry(mon
     assert [kernel.relation for kernel in on_chain[53].kernels] == ["fallback"] and on_chain[53].kernels == on_chain[17].kernels
 
 
-def test_the_kernel_check_lists_the_launch_in_front_of_a_token_choice_that_keeps_the_end_tokens_out(monkeypatch):
-    """A session that keeps the end tokens out of its drafter's proposals -- a run that forces its count of new tokens --
-    forms, in front of every token choice of a pass, the logits without those ids: one launch of PyTorch's own, between
-    the call in front of the token choice and the token choice.  A token choice on an entry is an exact kernel: its site
-    of EVERY pass then carries the session's host path (``census.passes(kept_out=True)``, which a session hands its own
-    word to), so a step with that launch holds -- and where the word is not given, the same launch in front of an exact
-    token choice behind an exact kernel is a kernel no row declares.  A token choice on its chain declares PyTorch's
-    kernels itself, and its sites are the row's with the word and without it."""
-    from model_samples import census
-
-    plain, session, prompts, stream = _session(monkeypatch, [], entries=("draft.activation_quantize", "draft.token_choice"))
-    assert session.end_tokens_out is False and session.draft_kept_out is None, "a session that was not told keeps nothing out"
-    bare = census.passes(session.draft_plan, session.drafter, 3, first=session.draft_first_plan)
-    told = census.passes(session.draft_plan, session.drafter, 3, first=session.draft_first_plan, kept_out=True)
-    choice = [index for index, site in enumerate(told) if site.block == "draft.token_choice"]
-    assert choice == [17, 35, 53]
-    assert [[kernel.relation for kernel in told[index].kernels] for index in choice] == [["exact", "host"], ["exact", "host"], ["exact", "host", "host"]]
-    assert told[17].kernels[1] is census.CHOICE_LOGITS and told[53].kernels[1:] == (census.CHOICE_LOGITS, census.WINDOW)
-    assert census.CHOICE_LOGITS == census.Kernel("pytorch", "PyTorch", "host")
-    assert [site for index, site in enumerate(told) if index not in choice] == [site for index, site in enumerate(bare) if index not in choice]
-    assert census.recorded_passes(session.draft_plan, session.drafter, 3, None, True) == census.passes(session.draft_plan, session.drafter, 3, kept_out=True)
-    select = (
-        "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::(anonymous namespace)::where_kernel_impl(...)>(...)>(...)"
-    )
-
-    def step(sites, front):
-        """The launch records of one step on ``sites``: the exact kernels of every call in wiring order and, in front of
-        the calls ``front`` names (site index -> count), that many selects of PyTorch's own."""
-        records = []
-        for index, site in enumerate(sites):
-            records += [census.Launch(select, "kernel", 0.0, 0.5, (1, 1, 1), (128, 1, 1), 0, 32)] * front.get(index, 0)
-            for kernel in site.kernels:
-                if kernel.relation == "exact":
-                    name, shape = (site.facts.symbols[0], site.facts.shape) if site.facts is not None else (GATHER, ((1, 1, 1), (128, 1, 1), 0))
-                    records.append(census.Launch(name, "kernel", 0.0, 0.5, *shape, 32))
-        return records
-
-    model = census.expected(session.plan, session.model)
-    with_word = told + model
-    assert census.check_forms(with_word) == []
-    quiet, held = census.compare([step(with_word, {})], with_word), census.compare([step(with_word, {17: 1, 35: 1, 53: 1})], with_word)
-    assert quiet.ok and held.ok, held.sentences()
-    assert held.launches[0] == quiet.launches[0] + 3 and held.families["pytorch"][0] == quiet.families["pytorch"][0] + 3
-
-    # the head of a pass on an exact kernel, as the table of a checkpoint has it (the library's multiply), stated here with the
-    # facts of the token choice's own entry: the select then stands between two exact kernels, and only the word declares it
-    def on_a_kernel(sites):
-        return [replace(site, kernels=sites[17].kernels[:1], facts=sites[17].facts) if site.block == "draft.head" else site for site in sites]
-
-    said, unsaid = on_a_kernel(told) + model, on_a_kernel(bare) + model
-    assert [[kernel.relation for kernel in said[index - 1].kernels] for index in choice] == [["exact"]] * 3
-    selects = {17: 1, 35: 1, 53: 1}
-    held = census.compare([step(said, selects)], said)
-    assert held.ok, held.sentences()
-    refused = census.compare([step(unsaid, selects)], unsaid)
-    assert [sentence.split(" between ", 1)[1] for _, sentence in refused.failures] == [
-        f"draft.head (layer {index}) and draft.token_choice (layer {index}): a kernel of the fallback family pytorch, which no row there declares; "
-        "nothing may sit between two exact rows"
-        for index in (0, 1)  # the last pass's token choice carries the window's host path, which is the same family
-    ], refused.sentences()
-
-    # a token choice on its chain: the row's own entry declares the family, with the word and without it
-    chains = _session(monkeypatch, [])[1]
-    assert chains.draft_plan.rows["draft.token_choice"].key != "fe.row_argmax_decode"
-    assert census.passes(chains.draft_plan, chains.drafter, 3, kept_out=True) == census.passes(chains.draft_plan, chains.drafter, 3)
-
-
-def test_a_session_hands_the_kernel_check_its_own_word_about_the_drafters_proposals(monkeypatch):
-    """The sites a session's traced pass is held against are the session's own statement: one that keeps an end token out
-    of its drafter's proposals -- told so, with an end token in the list its drafter's head is cut to -- makes the launch
-    in front of every token choice of a pass, and the sites of its traced pass list it in every pass.  A session that
-    was not told lists none, and neither does one that was told and whose list holds no end token: it makes no such
-    launch, so its kernel check allows none."""
+def test_a_session_that_keeps_the_end_tokens_out_states_no_launch_in_front_of_its_drafters_token_choice(monkeypatch):
+    """A run that forces its count of new tokens keeps the end tokens out of the model's token choice and leaves its
+    drafter's proposals alone: nothing is launched between the drafter's head and its token choice.  So the sites a
+    session's traced pass is held against are the same for a session that was not told, for one that was told and whose
+    drafter's list holds an end token, and for one whose list holds none -- a token choice on an entry declares its
+    exact kernel alone, and in the last pass the window behind it -- and the drafter's token choice of every one of
+    them is handed the very tensor its head returned."""
     from model_samples import census
 
     entries = ("draft.activation_quantize", "draft.token_choice")
 
     def traced_passes(ends):
         _, session, prompts, stream = _session(monkeypatch, [], entries=entries, ends=ends)
+        head, choice = [], []
+
+        def tap(name, index, block, operands):
+            out = block(*operands)
+            if name == "draft.head":
+                head.append(out)
+            elif name == "draft.token_choice":
+                choice.append(operands[0])
+            return out
+
+        session.draft_tap = tap
         _loop(session, prompts, stream)
+        session.draft_tap = None
+        assert len(head) == len(choice) > 0 and all(a is b for a, b in zip(head, choice)), "the token choice reads the head's own logits"
         session.trace(2, records=True)  # on the CPU nothing is observed: what the pass would be held against is kept
         assert session.traced is not None and session.traced.missing
         count = session.draft_tokens * session.drafter.calls_per_pass()
@@ -1039,23 +986,18 @@ def test_a_session_hands_the_kernel_check_its_own_word_about_the_drafters_propos
         return session, session.traced.sites[:count]
 
     untold, bare = traced_passes(None)
-    assert untold.end_tokens_out is False and untold.draft_kept_out is None
+    assert untold.end_tokens_out is False and untold.kept_out is None
     listed = untold.draft_weights.head_ids.tolist()
     inside, outside = listed[0], next(index for index in range(untold.model.geometry.vocab) if index not in set(listed))
-
-    told, sites = traced_passes((inside,))
-    assert told.end_tokens_out is True and told.draft_kept_out is not None
-    assert told.draft_weights.head_ids[told.draft_kept_out[0].nonzero().flatten()].tolist() == [inside]
-    assert sites == census.passes(told.draft_plan, told.drafter, 3, first=told.draft_first_plan, kept_out=True)
-    choice = [index for index, site in enumerate(sites) if site.block == "draft.token_choice"]
-    assert choice == [17, 35, 53] and all(sites[index].kernels[1] is census.CHOICE_LOGITS for index in choice), "the launch, listed in every pass"
-    assert [[kernel.relation for kernel in sites[index].kernels] for index in choice] == [["exact", "host"], ["exact", "host"], ["exact", "host", "host"]]
     assert bare == census.passes(untold.draft_plan, untold.drafter, 3, first=untold.draft_first_plan)
+    choice = [index for index, site in enumerate(bare) if site.block == "draft.token_choice"]
+    assert choice == [17, 35, 53]
     assert [[kernel.relation for kernel in bare[index].kernels] for index in choice] == [["exact"], ["exact"], ["exact", "host"]], "the window alone"
 
-    nothing, none = traced_passes((outside,))
-    assert nothing.end_tokens_out is True and nothing.kept_out is not None and nothing.draft_kept_out is None, "the list holds no end token"
-    assert none == bare, "no launch is made in front of the drafter's token choice, and none is listed"
+    for end in (inside, outside):
+        told, sites = traced_passes((end,))
+        assert told.end_tokens_out is True and told.kept_out is not None, "the model's token choice keeps the end token out"
+        assert sites == bare, "and the drafter's sites are those of a session that keeps nothing out"
 
 
 def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):

@@ -935,10 +935,8 @@ def test_a_session_that_keeps_the_end_tokens_out_makes_none_and_the_report_says_
     assert "protocol    warm-up 2 steps | timed 6 steps x 2, end tokens kept out | launched from Python, not captured" in lines
     assert outcome.data["text_path"]["tokens_written"] == 7 and outcome.data["text_path"]["cut_at_an_end_token"] is False
     assert _line(lines, "text out ") == "text out              sequence 0, all 7 new tokens (no end token): goes to stdout after this report"
-    assert len(sink.written) == 1 and set(perf.STOP_WORDS) == {perf.KEPT_OUT, perf.KEPT_OUT_OF_PROPOSALS, perf.IGNORED}
-    # the mode with draft tokens names the drafter's part of the rule in the field, under the same words of the screen
-    assert perf.KEPT_OUT_OF_PROPOSALS == "forced, end tokens kept out of the token choice and of the drafter's proposals"
-    assert perf.STOP_WORDS[perf.KEPT_OUT_OF_PROPOSALS] == perf.STOP_WORDS[perf.KEPT_OUT] == "end tokens kept out"
+    # the two values of the field, of the plain mode and of the mode with draft tokens alike
+    assert len(sink.written) == 1 and perf.STOP_WORDS == {perf.KEPT_OUT: "end tokens kept out", perf.IGNORED: "end token ignored"}
 
 
 def test_checks_lines_say_what_was_judged(monkeypatch, tmp_path):

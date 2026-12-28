@@ -3,12 +3,11 @@
 
 """Host-only tests of what a forced count of new tokens does in the model samples (``samples/models``): while a count is
 forced (``--force-tokens N``, the seeded run's default, the performance mode) the end tokens are kept out of the token
-choice -- the model's choice and a drafter's proposals alike, and the same way in the reference stack of a run's checks --
-so the N forced tokens hold no end token and nothing is decoded past one.
+choice -- the model's choice, and the same way in the reference stack of a run's checks -- so the N forced tokens hold
+no end token and nothing is decoded past one.  A drafter's proposals are not touched.
 
 * The rule and its constants: ``StopRule.end_tokens_out``, ``sampling.kept_out`` and ``sampling.without`` on stated
-  logits -- the columns of the end tokens, of a vocabulary and of a head cut to listed rows; the largest logit of the
-  other ids; the logits themselves untouched.
+  logits -- the columns of the end tokens; the largest logit of the other ids; the logits themselves untouched.
 * A plain run of the reduced seeded model on the CPU, through the sample's own loop function, on a schedule whose answer
   holds the end token where the choice is among every id: the forced run makes its N tokens, none of them an end token,
   equal to that answer up to the first position where it chose the end token; the head's logits stay as the head wrote
@@ -16,9 +15,9 @@ so the N forced tokens hold no end token and nothing is decoded past one.
   reference chooses the same way.  On route ``prompt-pass`` the first new token is a prompt pass's choice, and is no
   end token either.
 * The token check of such a run decides a step by the reference's margin among the ids a token was chosen from.
-* The same with draft tokens: the seeded drafter proposes no end token and the kept tokens hold none.  Keeping the end
-  tokens out of the proposals is the sample's own part of the rule: without it the tokens are the same and the drafter
-  proposes an end token, which no step keeps.
+* The same with draft tokens: the forced tokens hold no end token, and the drafter's proposals are not touched -- its
+  token choice reads its head's own logits, it proposes an end token where that is its best id, and no step keeps one:
+  every kept count is the greedy rule's on the recorded proposals.
 * Where no count is forced nothing changes: the choice is among every id, the token choice is handed the head's own
   logits, no launch is added, and an end token ends the sequence.
 * The program has no flag for it, and the documents of the sample say what a forced count does.
@@ -108,9 +107,8 @@ def _first(ids, ends):
 
 def test_the_rule_and_the_columns_a_forced_count_keeps_out_of_a_choice():
     """``StopRule.end_tokens_out`` is the forced count and nothing else.  ``sampling.kept_out`` marks the columns of the end
-    tokens -- column = id for a vocabulary, the listed id of a column for a head cut to listed rows -- and
-    ``sampling.without`` hands the choice the logits with ``-inf`` there, in a tensor of its own: the choice is then the
-    largest logit of the other ids, and the logits it was handed are not written."""
+    tokens -- column = id -- and ``sampling.without`` hands the choice the logits with ``-inf`` there, in a tensor of its
+    own: the choice is then the largest logit of the other ids, and the logits it was handed are not written."""
     from model_samples import StopRule, sampling
 
     assert StopRule((7, 9), force_tokens=5).end_tokens_out is True and StopRule((7, 9), max_new_tokens=5).end_tokens_out is False
@@ -132,15 +130,6 @@ def test_the_rule_and_the_columns_a_forced_count_keeps_out_of_a_choice():
     assert sampling.without(logits, None) is logits, "nothing kept out: the logits themselves, and no launch"
     # no column stands for one of the ids: nothing to keep out, said as None; an id outside the vocabulary is no column
     assert sampling.kept_out((), 6, "cpu") is None and sampling.kept_out((6, 99), 6, "cpu") is None
-    # a head cut to listed rows: column c stands for the id listed[c]
-    listed = torch.tensor([40, 7, 12, 9, 3, 11], dtype=torch.int32)
-    mask, _ = sampling.kept_out((9, 7, 100), 6, "cpu", listed)
-    assert mask.tolist() == [False, True, False, True, False, False]
-    assert sampling.kept_out((100,), 6, "cpu", listed) is None, "a list that holds no end token"
-    with pytest.raises(ValueError, match="one id per row"):
-        sampling.kept_out((9,), 5, "cpu", listed)
-    chosen = listed[torch.argmax(sampling.without(logits, sampling.kept_out((9, 7), 6, "cpu", listed)), dim=-1)]
-    assert chosen.tolist() == [11, 40], "row 0: its best column holds 7 and the next 9, both end tokens, so the third best is taken; row 1: its own best"
 
 
 def test_a_forced_count_keeps_the_end_token_out_of_a_plain_run_and_of_its_reference(monkeypatch, capsys):
@@ -283,12 +272,14 @@ def test_the_token_check_takes_a_steps_margin_among_the_ids_a_token_was_chosen_f
     assert bool(torch.isfinite(logits).all()), "the logits handed to the check are the heads': nothing is written into them"
 
 
-def test_a_forced_count_keeps_the_end_tokens_out_of_the_drafters_proposals_and_of_the_kept_tokens(monkeypatch, capsys):
+def test_a_forced_count_leaves_the_drafters_proposals_as_they_are_and_no_step_keeps_an_end_token(monkeypatch, capsys):
     """A session with the seeded drafter of the tiny model on the CPU, through the loop function of a run with draft
     tokens, on the drafter's own proposals.  The schedule: of a run whose choice is among every id, a token the model
     chose and a token the drafter proposed are declared the end tokens.  The forced run then makes its 12 tokens with
-    neither among them, equal to that run up to the first position where it chose one; no proposal of the drafter is an
-    end token; and its comparison with the plain run's decode steps holds, which chose the same way."""
+    neither among them, equal to that run up to the first position where it chose one.  The drafter's proposals are not
+    touched: its token choice is handed the very tensor its head returned, so it proposes that end token again, and the
+    step that verifies it keeps nothing; every kept count is the greedy rule's on the recorded proposals and the
+    model's own choices.  The comparison with the plain run's decode steps holds, which chose the same way."""
     import serving_options
     from model_samples import Session, StopRule, sampling, tie_out
     from model_samples.qwen_dense import QwenDenseDrafter
@@ -296,7 +287,7 @@ def test_a_forced_count_keeps_the_end_tokens_out_of_the_drafters_proposals_and_o
     sample = _sample_script(monkeypatch)
     drafted = 3
 
-    def run(text, rule, proposals_too=True):
+    def run(text, rule):
         model = _tiny_model()
         prompt = _prompts(text, 1)[0]
         common = dict(sequences=1, stack="reference", device="cpu", capacity=int(prompt.numel()) + NEW + drafted, end_tokens_out=rule.end_tokens_out)
@@ -305,15 +296,26 @@ def test_a_forced_count_keeps_the_end_tokens_out_of_the_drafters_proposals_and_o
         plain.plan_table([session])
         plain.load()
         session.load()
-        if not proposals_too:  # the model's choice alone: the drafter reads its head's logits as they are
-            session.draft_kept_out = None
+        head, choice = [], []  # of every pass: what the drafter's head returned, and what its token choice was handed
+
+        def tap(name, index, block, operands):
+            out = block(*operands)
+            if name == "draft.head":
+                head.append(out)
+            elif name == "draft.token_choice":
+                choice.append(operands[0])
+            return out
+
+        session.draft_tap = tap
         produced, kept, _ = sample._speculate(session, text, rule, prompt, sampling, None, serving_options.TextSink(), traced=False, later=[])
-        proposals = session.record.proposals[: session.record.count].reshape(-1).tolist()
-        return plain, session, prompt, produced, kept, proposals
+        session.draft_tap = None
+        assert len(head) == len(choice) > 0 and all(a is b for a, b in zip(head, choice)), "nothing stands between the drafter's head and its token choice"
+        return plain, session, produced, kept
 
     nowhere = _text(())
-    _, free, _, answer, _, proposed = run(nowhere, StopRule((), force_tokens=NEW))
-    assert len(answer) == NEW and free.kept_out is None and free.draft_kept_out is None
+    _, free, answer, _ = run(nowhere, StopRule((), force_tokens=NEW))
+    proposed = free.record.proposals[: free.record.count].reshape(-1).tolist()
+    assert len(answer) == NEW and free.kept_out is None
     chosen, drafted_id = answer[5], proposed[0]
     assert chosen != drafted_id
     ends = (chosen, drafted_id)
@@ -323,29 +325,25 @@ def test_a_forced_count_keeps_the_end_tokens_out_of_the_drafters_proposals_and_o
     text = _text(ends)
     rule = StopRule(text.eos_ids, force_tokens=NEW)
     capsys.readouterr()
-    plain, session, prompt, produced, kept, proposals = run(text, rule)
+    plain, session, produced, kept = run(text, rule)
     assert plain.end_tokens_out and session.end_tokens_out, "both sessions of the run"
-    assert sorted(session.kept_out[0].nonzero().flatten().tolist()) == sorted(ends)
-    listed = session.draft_weights.head_ids
-    in_list = sorted(set(ends) & set(listed.tolist()))  # the drafter's head is cut to listed ids: an end token outside the list has no column
-    assert drafted_id in in_list and session.draft_kept_out is not None
-    assert sorted(listed[session.draft_kept_out[0].nonzero().flatten()].tolist()) == in_list, "the columns of the listed ids that are end tokens"
+    assert sorted(session.kept_out[0].nonzero().flatten().tolist()) == sorted(ends), "the columns of the model's token choice"
+    assert drafted_id in session.draft_weights.head_ids.tolist(), "the list the drafter's head is cut to holds that end token"
     assert len(produced) == NEW and not set(produced) & set(ends), "the forced count is made, with no end token among its tokens"
     assert produced[:at] == answer[:at] and produced[at] != answer[at], "equal up to the first position where the other run chose an end token"
-    assert proposals and not set(proposals) & set(ends), "no proposal of the drafter is an end token"
-    assert proposed[0] == drafted_id and proposals[0] != drafted_id, "where the drafter's best id is an end token it proposes its next"
-    assert sum(kept) + len(kept) >= NEW - 1 and session.record.count == len(kept)
-    # the comparison of the run with decode steps of the plain session, which keeps the end tokens out the same way
+    # the drafter's proposals as its head made them: the end token is proposed again, and the step that verifies it keeps nothing
+    record = session.record
+    proposals = record.proposals[: record.count, 0].tolist()
+    assert proposals[0][0] == drafted_id == proposed[0] and kept[0] == 0, "a proposed end token is never kept"
+    assert record.count == len(kept) and sum(kept) + len(kept) >= NEW - 1
+    for step, drafts in enumerate(proposals):  # the greedy rule: a drafted token is kept while it is the model's own choice of the row in front of it
+        own = record.outputs[step].tolist()
+        assert kept[step] == next((index for index in range(drafted) if drafts[index] != own[index]), drafted), step
+        assert not set(own[: kept[step] + 1]) & set(ends), "the model chooses no end token, so none is kept"
+    # the comparison of the run with decode steps of the plain session, which keeps the end tokens out of its choice the same way
     checks = tie_out.speculative_checks(session, plain)
     assert checks.ok, checks.text()
-    assert bool(torch.isfinite(session.record.logits[: session.record.count].float()).all())
-    # the drafter's part is the sample's own: with the model's choice alone the run makes the same tokens, and the drafter
-    # proposes an end token, which the model's choice never equals -- so the step that holds it keeps nothing behind it
-    _, alone, _, same, kept_alone, raw = run(text, rule, proposals_too=False)
-    assert alone.kept_out is not None and alone.draft_kept_out is None
-    assert same == produced, "the tokens of a forced run do not depend on what the drafter may propose"
-    assert raw[0] == drafted_id, "left alone the drafter proposes an end token"
-    assert kept_alone[0] == 0, "a proposed end token is never kept"
+    assert bool(torch.isfinite(record.logits[: record.count].float()).all())
 
 
 def test_nothing_changes_where_no_count_is_forced(monkeypatch, capsys):
@@ -371,7 +369,7 @@ def test_nothing_changes_where_no_count_is_forced(monkeypatch, capsys):
     rule = StopRule(text.eos_ids, max_new_tokens=NEW)
     assert rule.end_tokens_out is False
     session = _plain(text, rule, sequences=1)
-    assert session.end_tokens_out is False and session.kept_out is None and session.draft_kept_out is None
+    assert session.end_tokens_out is False and session.kept_out is None
     assert Session(_tiny_model(), text, device="cpu", stack="reference").end_tokens_out is False, "the default of a session: among every id"
 
     def tapped(each):
@@ -426,5 +424,12 @@ def test_the_program_has_no_flag_for_it_and_the_documents_say_what_a_forced_coun
         assert "ignoring the end token" not in document and "end token ignored" not in document and "end token is ignored" not in document, name
     assert "A forced count is a stop rule, not a filter on the output" in guide
     for name, document in (("qwen_dense/README.md", family), ("README.md", area), ("AGENTS.md", guide)):
-        assert "proposals is the sample's own part of the rule" in document, f"{name} says which part of the rule is the sample's own"
+        assert "drafter's proposals are not touched" in document, f"{name} says that the rule is the model's choice alone"
     assert f"`--force-tokens N` | `32` without `--model`, off with it | decode exactly N tokens per sequence, none of them an end token: {said}" in family
+    # no field of a request body either: of the two a client names for a fixed count, the one a forced count answers points at the flag
+    import serving_options
+
+    for name, value, points in (("min_tokens", 8, True), ("ignore_eos", True, False)):
+        with pytest.raises(ValueError, match=name) as refusal:
+            serving_options.parse_request({"messages": [{"role": "user", "content": "a"}], name: value}, "--messages body.json")
+        assert ("--force-tokens N" in str(refusal.value)) is points, str(refusal.value)
