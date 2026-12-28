@@ -87,11 +87,11 @@ recoverable Python exception; the process must discard that CUDA context before
 continuing GPU work.
 
 The backward honors `torch.use_deterministic_algorithms`. By default dweight
-accumulates with FP32 atomics and is not bitwise reproducible across launches.
-When deterministic algorithms are enabled, bias-free calls select a deterministic
-dweight route (unique FP32 partials followed by a fixed-order reduction). Calls
-with `bias` have no deterministic dbias route: they raise `RuntimeError`, or warn
-and run with atomics under `warn_only=True`, mirroring PyTorch's own semantics.
+and dbias accumulate with FP32 atomics in the scalar schedules (while the
+bias-free streaming schedules already use deterministic partial reductions).
+When deterministic algorithms are enabled, both bias-free and biased calls
+select a deterministic partial-reduction route (unique per-tile FP32 partials
+followed by a fixed-order reduction for dweight and optional dbias).
 
 ## Cake backend
 

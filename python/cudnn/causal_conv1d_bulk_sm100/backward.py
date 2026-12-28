@@ -15,12 +15,12 @@ Compilation is exact-shape except for packed N, which each call reads from
 ``cu_seqlens``. Packed metadata values stay on device: a small
 pre-kernel validates the prefix sums and builds a bounded per-sequence tile
 map, after which the dense backward math is reused without cross-sequence
-reads. The default schedules accumulate dweight with FP32 atomics; partial
-schedules use caller-owned FP32 partials and a second reduction. With
-``deterministic=True`` (the semantic op passes torch's deterministic-algorithms
-mode) ``auto`` selects a partial schedule, and any remaining atomic
-accumulation (an explicit atomic schedule, or dbias) raises, or warns under
-torch's warn-only mode. ``v4-stream`` is a dense, bias-free FE-native schedule
+reads. The default schedules accumulate dweight and dbias with FP32 atomics; partial
+schedules use caller-owned FP32 partials and a fixed-order second reduction for
+both dweight and optional dbias. With ``deterministic=True`` (the semantic op
+passes torch's deterministic-algorithms mode) ``auto`` selects a partial
+schedule, and any explicit atomic schedule raises, or warns under torch's
+warn-only mode. ``v4-stream`` is a dense, bias-free FE-native schedule
 derived from the operator math: each thread streams four adjacent channels,
 and a single occupancy formula chooses its token tile instead of maintaining a
 config zoo.
@@ -283,7 +283,8 @@ class CausalConv1dBulkBwdPrototype(APIBase):
         assert self.n_channels is not None
         partials = self.packed_tile_capacity_for(num_sequences) if self.is_packed else self.num_dweight_partials
         assert partials is not None
-        return partials * self.n_channels * _WIDTH
+        lanes = _WIDTH + (1 if self.bias_desc is not None else 0)
+        return partials * self.n_channels * lanes
 
     def runtime_num_sequences(self, cu_seqlens: torch.Tensor | None) -> int:
         """Packed N is read from each call's ``cu_seqlens``; the compiled plan is N-agnostic."""
@@ -315,13 +316,14 @@ class CausalConv1dBulkBwdPrototype(APIBase):
 
     @property
     def dweight_workspace_numel(self) -> int:
-        """Number of FP32 elements required by the selected dweight mode for the sample N."""
+        """Number of FP32 elements required by the selected partial reduction mode for the sample N."""
 
         if self.dweight_mode != _DWEIGHT_PARTIAL:
             return 0
         assert self.num_dweight_partials is not None
         assert self.n_channels is not None
-        return self.num_dweight_partials * self.n_channels * _WIDTH
+        lanes = _WIDTH + (1 if self.bias_desc is not None else 0)
+        return self.num_dweight_partials * self.n_channels * lanes
 
     @property
     def dweight_workspace_bytes(self) -> int:
@@ -521,11 +523,8 @@ class CausalConv1dBulkBwdPrototype(APIBase):
         else:
             schedule = self.requested_schedule
         config = _SCHEDULES[schedule]
-        if self.deterministic:
-            if config.dweight_mode == _DWEIGHT_ATOMIC:
-                _alert_nondeterministic(f"schedule {schedule!r} accumulates dweight with FP32 atomics")
-            if self.bias_desc is not None:
-                _alert_nondeterministic("dbias accumulates with FP32 atomics")
+        if self.deterministic and config.dweight_mode == _DWEIGHT_ATOMIC:
+            _alert_nondeterministic(f"schedule {schedule!r} accumulates gradients with FP32 atomics")
         kernel_variant = config.kernel_variant
         sm_count = None
         if config.kernel_variant in (_VEC4_STREAM_KERNEL, _VEC2_CPASYNC_KERNEL, _VEC2_NC_KERNEL):
@@ -951,10 +950,9 @@ class CausalConv1dBulkBwdPrototype(APIBase):
         else:
             launch_stream = current_stream
             torch_stream = _as_torch_stream(current_stream, x.device)
-        if self.dweight_mode == _DWEIGHT_ATOMIC or db_accum is not None:
+        if self.dweight_mode == _DWEIGHT_ATOMIC:
             with torch.cuda.stream(torch_stream):
-                if self.dweight_mode == _DWEIGHT_ATOMIC:
-                    dw_accum.zero_()
+                dw_accum.zero_()
                 if db_accum is not None:
                     db_accum.zero_()
         self._compiled_kernel(

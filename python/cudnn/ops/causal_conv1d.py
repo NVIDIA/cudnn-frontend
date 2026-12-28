@@ -949,9 +949,8 @@ def causal_conv1d(
     channel-last gradient. See the causal-convolution API guide for details.
 
     ``final_states_out`` must not share memory with any input. The default backend backward
-    honors ``torch.use_deterministic_algorithms``: bias-free calls switch to a
-    deterministic dweight schedule, while calls with ``bias`` raise (or warn
-    under ``warn_only=True``) because dbias accumulates with FP32 atomics.
+    honors ``torch.use_deterministic_algorithms``: deterministic mode selects a
+    fixed-order partial reduction schedule for both dweight and optional dbias.
     """
 
     if backend not in ("auto", "cake"):

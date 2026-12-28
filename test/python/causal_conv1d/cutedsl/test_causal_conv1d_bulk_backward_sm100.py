@@ -420,6 +420,7 @@ def test_padded_channel_last_backward_matches_contiguous_and_captures_cuda_graph
         pytest.skip(f"{schedule} requires packed-f32x2 support")
 
     from cudnn.causal_conv1d_bulk_sm100.backward import CausalConv1dBulkBwdPrototype as api_class
+
     generator = torch.Generator(device="cuda").manual_seed(20260911)
     row_stride = channels + 128
     parent_x = torch.randn(1, tokens, row_stride, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
@@ -519,3 +520,53 @@ def test_public_causal_conv1d_autograd_on_padded_btd_slice():
     torch.testing.assert_close(parent.grad[:, :, :64], torch.zeros_like(parent.grad[:, :, :64]), atol=0, rtol=0)
     torch.testing.assert_close(parent.grad[:, :, 576:], torch.zeros_like(parent.grad[:, :, 576:]), atol=0, rtol=0)
     torch.testing.assert_close(weight.grad.float(), ref_w.grad, atol=1e-1, rtol=5e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("packed", [False, True])
+def test_public_causal_conv1d_deterministic_with_bias_dense_and_packed(packed):
+    capability = torch.cuda.get_device_capability()
+    if not is_functional_arch(capability):
+        pytest.skip(f"unsupported compute capability {capability}")
+
+    from cudnn.ops import causal_conv1d, causal_conv1d_is_supported
+
+    generator = torch.Generator(device="cuda").manual_seed(20260913 + int(packed))
+    batch, tokens, channels = (1, 512, 256) if packed else (2, 512, 256)
+    cu_seqlens = torch.tensor([0, 73, 73, 257, 512], device="cuda", dtype=torch.int32) if packed else None
+    x_data = torch.randn(batch, tokens, channels, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+    w_data = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+    b_data = torch.randn(channels, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+    dy_bdt = torch.randn(batch, tokens, channels, device="cuda", dtype=torch.bfloat16, generator=generator).transpose(1, 2) * 0.25
+
+    previous = torch.are_deterministic_algorithms_enabled()
+    previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        assert causal_conv1d_is_supported(x_data.transpose(1, 2), w_data, b_data, activation="silu", cu_seqlens=cu_seqlens)
+
+        def run_once():
+            x = x_data.clone().requires_grad_()
+            w = w_data.clone().requires_grad_()
+            b = b_data.clone().requires_grad_()
+            y = causal_conv1d(x.transpose(1, 2), w, b, activation="silu", cu_seqlens=cu_seqlens)
+            y.backward(dy_bdt)
+            return x.grad, w.grad, b.grad
+
+        dx0, dw0, db0 = run_once()
+        for _ in range(3):
+            dx1, dw1, db1 = run_once()
+            torch.testing.assert_close(dx1, dx0, atol=0, rtol=0)
+            torch.testing.assert_close(dw1, dw0, atol=0, rtol=0)
+            torch.testing.assert_close(db1, db0, atol=0, rtol=0)
+    finally:
+        torch.use_deterministic_algorithms(previous, warn_only=previous_warn_only)
+
+    ref_x = x_data.detach().float().requires_grad_()
+    ref_w = w_data.detach().float().requires_grad_()
+    ref_b = b_data.detach().float().requires_grad_()
+    ref_y, _ = causal_conv1d_bulk_reference(ref_x, ref_w, bias=ref_b, cu_seqlens=cu_seqlens)
+    ref_y.backward(dy_bdt.transpose(1, 2).contiguous().float())
+    torch.testing.assert_close(dx0.float(), ref_x.grad, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(dw0.float(), ref_w.grad, atol=1e-1, rtol=5e-2)
+    torch.testing.assert_close(db0.float(), ref_b.grad, atol=1e-1, rtol=5e-2)

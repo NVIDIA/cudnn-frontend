@@ -453,12 +453,13 @@ def test_bias_and_dbias_presence_match_the_compiled_signature(monkeypatch):
         without_bias.execute(x, weight, dy, dx, dw, bias=bias, db_accum=db)
 
 
-def test_dbias_reuses_dweight_schedule_without_extra_workspace(monkeypatch):
+def test_dbias_shares_partial_reduction_workspace_with_dweight(monkeypatch):
     without_bias, *_ = _support_checked_api(monkeypatch, tokens=257, channels=8, num_sequences=4, schedule="t64-partial")
     with_bias, *_ = _support_checked_api(monkeypatch, tokens=257, channels=8, num_sequences=4, schedule="t64-partial", with_bias=True)
 
-    assert with_bias.dweight_workspace_bytes == without_bias.dweight_workspace_bytes
-    assert with_bias.total_workspace_bytes == without_bias.total_workspace_bytes
+    expected_extra_bytes = with_bias.num_dweight_partials * with_bias.n_channels * 4
+    assert with_bias.dweight_workspace_bytes == without_bias.dweight_workspace_bytes + expected_extra_bytes
+    assert with_bias.total_workspace_bytes == without_bias.total_workspace_bytes + expected_extra_bytes
 
 
 @pytest.mark.cpu_only_test
@@ -656,30 +657,32 @@ def test_deterministic_auto_keeps_the_partial_streaming_schedule(monkeypatch):
 
 
 @pytest.mark.cpu_only_test
-@pytest.mark.parametrize(
-    "kwargs, reason",
-    [
-        ({"schedule": "t64"}, "dweight with FP32 atomics"),
-        ({"schedule": "auto", "with_bias": True}, "dbias accumulates"),
-    ],
-)
-def test_deterministic_strict_mode_rejects_remaining_atomics(monkeypatch, kwargs, reason):
-    with pytest.raises(RuntimeError, match=reason):
-        _support_checked_api(monkeypatch, deterministic=True, **kwargs)
+def test_deterministic_auto_with_bias_selects_partial_reduction(monkeypatch):
+    backward, *_ = _load_backward()
+    api_no_bias, *_ = _support_checked_api(monkeypatch, schedule="auto", with_bias=False, deterministic=True)
+    api_bias, *_ = _support_checked_api(monkeypatch, schedule="auto", with_bias=True, deterministic=True)
+    assert api_bias.dweight_mode == backward._DWEIGHT_PARTIAL
+    assert api_bias.dweight_workspace_numel == api_no_bias.dweight_workspace_numel + api_bias.num_dweight_partials * api_bias.n_channels
 
 
 @pytest.mark.cpu_only_test
-def test_deterministic_warn_only_mode_warns_and_keeps_atomic_dbias(monkeypatch):
+def test_deterministic_strict_mode_rejects_explicit_atomic_schedule(monkeypatch):
+    with pytest.raises(RuntimeError, match="accumulates gradients with FP32 atomics"):
+        _support_checked_api(monkeypatch, schedule="t64", deterministic=True)
+
+
+@pytest.mark.cpu_only_test
+def test_deterministic_warn_only_mode_warns_on_explicit_atomic_schedule(monkeypatch):
     backward, *_ = _load_backward()
     previous = torch.are_deterministic_algorithms_enabled()
     previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
     torch.use_deterministic_algorithms(True, warn_only=True)
     try:
-        with pytest.warns(RuntimeWarning, match="dbias accumulates"):
-            api, *_ = _support_checked_api(monkeypatch, schedule="auto", with_bias=True, deterministic=True)
+        with pytest.warns(RuntimeWarning, match="accumulates gradients with FP32 atomics"):
+            api, *_ = _support_checked_api(monkeypatch, schedule="t64", with_bias=True, deterministic=True)
     finally:
         torch.use_deterministic_algorithms(previous, warn_only=previous_warn_only)
-    assert api.dweight_mode == backward._DWEIGHT_PARTIAL
+    assert api.dweight_mode == backward._DWEIGHT_ATOMIC
 
 
 @pytest.mark.cpu_only_test
@@ -760,4 +763,3 @@ def test_backward_support_accepts_padded_channel_last_row_strides(monkeypatch, s
     monkeypatch.setattr(bad_api, "_require_cuda", lambda desc, name: None)
     with pytest.raises(ValueError, match="16-byte-aligned"):
         bad_api.check_support()
-
