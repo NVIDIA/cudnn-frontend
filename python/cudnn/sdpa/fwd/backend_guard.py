@@ -357,6 +357,37 @@ def _nonpositive_scale_engine_guard(graph, facts) -> Dict[int, str]:
     }
 
 
+# The backend's per-tensor FP8 (``sdpa_fp8``) forward hangs the GPU on cc 10.0 / 10.7 for packed graphs (THD: ragged Q, K
+# and V, no page table) at d_qk 192 / d_v 128, in the unified engines and their composite counterparts (reported by the
+# backend team for every build up to 9.30.0.38, fixed in 9.30.0.39). The planner lists these engines first for such graphs
+# (prefill, MTP and GQA alike); it lists none at one query token per sequence. FROST serves the graph. cc 10.3 is guarded
+# with the same engines as cc 10.0 on the ground that it runs the same kernels. Every 9.30.0 build reports 93000, so the
+# bound is the next version: 9.30.0.39 carries the fix but cannot be told from 9.30.0.38 and stays guarded.
+FP8_THD_D192_HANG_ENGINES = {(10, 0): (10, 3), (10, 3): (10, 3), (10, 7): (18, 10, 16, 3)}
+FP8_THD_D192_HANG_FIXED_IN: Optional[int] = 93001
+FP8_THD_D192_HANG_DEVICES = frozenset(FP8_THD_D192_HANG_ENGINES)
+
+
+def _fp8_thd_d192_hang_engine_guard(graph, facts) -> Dict[int, str]:
+    import cudnn
+
+    if facts is None or facts.invalid is not None or facts.is_backward or not facts.is_fp8 or facts.is_mxfp8:
+        return {}
+    if facts.device_cc not in FP8_THD_D192_HANG_DEVICES or not facts.thd or facts.has_paged_kv or facts.mixed_qkv_ragged:
+        return {}
+    if (facts.d_qk, facts.d_v) != (192, 128):
+        return {}
+    if FP8_THD_D192_HANG_FIXED_IN is not None and cudnn.backend_version() >= FP8_THD_D192_HANG_FIXED_IN:
+        return {}
+    cc = "{}.{}".format(*facts.device_cc)
+    return {
+        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} hangs the GPU on per-tensor FP8 SDPA forward with packed (THD) "
+        f"Q / K / V at d_qk 192 / d_v 128 on cc {cc} (every build up to 9.30.0.38; fixed in 9.30.0.39, which reports the same version 9.30.0 "
+        f"and so stays guarded); FROST serves this graph"
+        for engine in FP8_THD_D192_HANG_ENGINES[facts.device_cc]
+    }
+
+
 def backend_engine_guard(graph, facts) -> Dict[int, str]:
     """Backend engines (global ids) that must not run ``graph`` (its SDPA facts), each with the reason."""
     excluded = _wide_v_engine_guard(graph, facts)
@@ -373,6 +404,8 @@ def backend_engine_guard(graph, facts) -> Dict[int, str]:
     for engine, reason in _sm90_ragged_score_engine_guard(graph, facts).items():
         excluded.setdefault(engine, reason)
     for engine, reason in _fp8_paged_sq1_bf16_o_engine_guard(graph, facts).items():
+        excluded.setdefault(engine, reason)
+    for engine, reason in _fp8_thd_d192_hang_engine_guard(graph, facts).items():
         excluded.setdefault(engine, reason)
     return excluded
 
