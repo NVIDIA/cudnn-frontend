@@ -399,6 +399,40 @@ def test_nonpaged_mask_free_thd_pack_first(d, dtype, s_q):
     assert not heur._sm100_nonpaged_thd_pack_first(multi_q.capabilities, replace(facts, s_q=2 * heur.SM100_THD_MASK_FREE_PACK_MAX_S_Q))
 
 
+@requires_dsl
+@pytest.mark.parametrize(
+    "b,h_q,h_kv,packed_first",
+    [(110, 32, 4, True), (5, 32, 4, True), (4, 32, 4, False), (5, 32, 8, True), (4, 32, 8, False), (7, 64, 2, True), (1, 32, 8, False)],
+)
+def test_paged_thd_d64_decode_packs_first_past_one_wave(b, h_q, h_kv, packed_first):
+    """Paged THD D64 at one query row lists packing first once the unpacked launch (b x h_q CTAs) is deeper than one wave."""
+    multi_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_multi_q")
+    facts = _short_q_thd(b=b, h_q=h_q, h_kv=h_kv, s_kv=4096, d_qk=64, d_v=64, has_paged_kv=True, page_size=32)
+    assert heur._pack_gqa_points(multi_q.capabilities, facts, 128)[0] is packed_first
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(device_cc=(10, 3)),
+        dict(s_q=2),
+        dict(d_qk=128, d_v=128),
+        dict(has_sink=True),
+        dict(window_left=256),
+        dict(bottom_right=False),
+        dict(h_q=128, h_kv=2),
+        dict(h_q=16, h_kv=8),
+        dict(has_paged_kv=False, page_size=0),
+    ],
+)
+def test_paged_thd_d64_decode_pack_first_scope(change):
+    """The rule covers the measured domain only: cc 10.0, one bottom-right or mask-free row, D64, groups 4 to 32, paged KV."""
+    multi_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_multi_q")
+    facts = _short_q_thd(b=110, h_q=32, h_kv=4, s_kv=4096, d_qk=64, d_v=64, has_paged_kv=True, page_size=32)
+    assert heur._sm100_paged_thd_d64_decode_pack_first(multi_q.capabilities, facts)
+    assert not heur._sm100_paged_thd_d64_decode_pack_first(multi_q.capabilities, replace(facts, **change))
+
+
 def test_nonpaged_thd_pack_first_follows_the_measured_parts():
     """cc 10.0, 10.3 and the cc 10.7 multi-Q body (and the half row that plans it) pack first; another SM100-row cc and the other
     cc 10.7 bodies keep the previous pack order."""
