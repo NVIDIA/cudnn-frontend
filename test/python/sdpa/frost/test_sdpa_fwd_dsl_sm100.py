@@ -505,6 +505,41 @@ def test_dsl_sm100_omitted_attn_scale_is_no_scaling(d):
 
 
 @pytest.mark.L0
+def test_dsl_sm100_device_attn_scale_standalone():
+    """A device_scale adapter passes check_support twice and reads attn_scale_tensor at each execute, at each sign and at
+    zero. A tensor with torch's lazy negative bit shares its storage with the positive value it negates: it is refused
+    before any launch, and its resolve_neg() copy runs at the negative value."""
+    _require_dsl()
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    if _SM not in (100, 103):
+        pytest.skip(f"a device attn_scale is read on sm_100 / sm_103; have sm_{_SM}")
+    b, h, s, d = 1, 2, 256, 128
+    q, k, v = (_bhsd(b, h, s, d, torch.bfloat16) for _ in range(3))
+    o = torch.empty_like(q)
+    api = SdpaFwdDslSm100(sample_q=q, sample_k=k, sample_v=v, sample_o=o, device_scale=True)
+    assert api.check_support() and api.check_support()
+    api.compile()
+    value = torch.empty(1, device="cuda", dtype=torch.float32)
+    for scale in (d**-0.5, -(d**-0.5), 0.0):
+        value.fill_(scale)
+        api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, attn_scale_tensor=value)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(o, _ref_sdpa_full(q, k, v, scale=scale), atol=5e-2, rtol=3e-2)
+    value.fill_(d**-0.5)
+    negated = value._neg_view()
+    assert negated.is_neg() and negated.data_ptr() == value.data_ptr() and negated.item() == -value.item()
+    o.fill_(float("nan"))
+    with pytest.raises(ValueError, match="attn_scale_tensor"):
+        api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, attn_scale_tensor=negated)
+    torch.cuda.synchronize()
+    assert o.isnan().all(), "a refused execute launched"
+    api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, attn_scale_tensor=negated.resolve_neg())
+    torch.cuda.synchronize()
+    torch.testing.assert_close(o, _ref_sdpa_full(q, k, v, scale=-(d**-0.5)), atol=5e-2, rtol=3e-2)
+
+
+@pytest.mark.L0
 def test_dsl_sm100_zero_attn_scale():
     """An explicit scale_softmax = 0.0 is a zero scale, not the 1/sqrt(d) default the adapter used to substitute. A plan is
     not compiled for it (0 * -inf on masked scores, #1435); a positive plan whose kernel takes a signed runtime scale serves
