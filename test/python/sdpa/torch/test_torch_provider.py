@@ -640,3 +640,128 @@ def test_sdpa_is_served_without_the_cutedsl_runtime():
     assert result["calls"]["fwd"] == 1 and result["calls"]["bwd"] == 1, result
     assert max(result["errors"]) < 2e-2, result  # relative to the largest reference value
     assert not result["cutlass"], result
+
+
+@pytest.mark.L0
+def test_dense_no_lse_returns_none_stats_and_zero_philox():
+    """compute_log_sumexp=False omits the empty stats tensor and returns zero int64 CUDA philox scalars."""
+    torch.manual_seed(0)
+    q = torch.randn(1, 14, 1, 64, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, 2, 128, 64, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(1, 2, 128, 64, device="cuda", dtype=torch.bfloat16)
+    out = torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, None, False, 0.0, False, False)
+    o_ref, _, _, _ = math_ref(q, k, v, False, None, enable_gqa=True)
+    assert (out[0].float() - o_ref).abs().max().item() < 2.5e-2
+    assert out[1] is None
+    for idx in (6, 7):
+        assert out[idx].shape == () and out[idx].dtype == torch.int64 and out[idx].device == q.device
+        assert out[idx].item() == 0
+    out_lse = torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, None, True, 0.0, False, False)
+    assert (out_lse[0].float() - o_ref).abs().max().item() < 2.5e-2
+    assert out_lse[1].shape == (1, 14, 1, 1) and out_lse[1].dtype == torch.float32 and torch.isfinite(out_lse[1]).all()
+
+
+@pytest.mark.L0
+def test_dense_provider_torch_compile_fwd_and_bwd():
+    """Bypassing the inner custom-op dispatcher keeps torch.compile tracing and autograd intact."""
+    torch.manual_seed(0)
+
+    @torch.compile
+    def run_sdpa(q, k, v):
+        with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
+            return F.scaled_dot_product_attention(q, k, v, is_causal=True)
+
+    q = torch.randn(1, 8, 64, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(1, 8, 64, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn(1, 8, 64, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    with torch.no_grad():
+        o_inf = run_sdpa(q, k, v)
+    o_ref, q_ref, k_ref, v_ref = math_ref(q, k, v, True, None)
+    assert (o_inf.float() - o_ref).abs().max().item() < 2.5e-2
+    o_tr = run_sdpa(q, k, v)
+    grad_o = torch.randn_like(o_tr)
+    o_tr.backward(grad_o)
+    o_ref.backward(grad_o.float())
+    for got, want in ((q.grad, q_ref.grad), (k.grad, k_ref.grad), (v.grad, v_ref.grad)):
+        assert (got.float() - want).abs().max().item() < 2.5e-2
+
+
+@pytest.mark.L0
+def test_dense_provider_cuda_graph_replay_and_no_sync():
+    """Dense forward captures and replays on changed inputs without host synchronization."""
+    torch.manual_seed(0)
+    q = torch.randn(1, 14, 1, 64, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, 2, 128, 64, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(1, 2, 128, 64, device="cuda", dtype=torch.bfloat16)
+    with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]), torch.no_grad():
+        _ = F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+    captured = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(captured), sdpa_kernel([SDPBackend.CUDNN_ATTENTION]), torch.no_grad():
+            out = F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+        q.copy_(torch.randn_like(q))
+        v.copy_(torch.randn_like(v))
+        captured.replay()
+        torch.cuda.synchronize()
+    finally:
+        captured.reset()
+    o_ref, _, _, _ = math_ref(q, k, v, False, None, enable_gqa=True)
+    assert (out.float() - o_ref).abs().max().item() < 2.5e-2
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]), torch.no_grad():
+            _ = F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+
+
+@pytest.mark.L0
+def test_handle_restreams_on_stream_switch():
+    """Switching torch's current stream across public SDPA calls re-binds the cached handle cleanly."""
+    torch.manual_seed(0)
+    side = torch.cuda.Stream()
+    q0 = torch.randn(1, 8, 64, 64, device="cuda", dtype=torch.bfloat16)
+    k0 = torch.randn(1, 8, 64, 64, device="cuda", dtype=torch.bfloat16)
+    v0 = torch.randn(1, 8, 64, 64, device="cuda", dtype=torch.bfloat16)
+    with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]), torch.no_grad():
+        o_def = F.scaled_dot_product_attention(q0, k0, v0)
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side), sdpa_kernel([SDPBackend.CUDNN_ATTENTION]), torch.no_grad():
+        q1 = torch.randn_like(q0)
+        k1 = torch.randn_like(k0)
+        v1 = torch.randn_like(v0)
+        o_side = F.scaled_dot_product_attention(q1, k1, v1)
+    side.synchronize()
+    q2 = torch.randn_like(q0)
+    k2 = torch.randn_like(k0)
+    v2 = torch.randn_like(v0)
+    with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]), torch.no_grad():
+        o_back = F.scaled_dot_product_attention(q2, k2, v2)
+    for (q, k, v), got in (((q0, k0, v0), o_def), ((q1, k1, v1), o_side), ((q2, k2, v2), o_back)):
+        o_ref, _, _, _ = math_ref(q, k, v, False, None)
+        assert (got.float() - o_ref).abs().max().item() < 2.5e-2
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "shape,enable_gqa",
+    [
+        pytest.param((1, 14, 2, 1, 512, 64), True, id="decode-backend"),
+        pytest.param((1, 8, 8, 256, 256, 128), False, id="prefill-frost"),
+    ],
+)
+def test_zero_workspace_executes_without_allocation(shape, enable_gqa):
+    """Both backend and FROST routes execute with workspace=None when the graph needs 0 scratch bytes."""
+    from cudnn.sdpa.fwd import torch_op
+
+    B, Hq, Hkv, Sq, Skv, D = shape
+    torch.manual_seed(0)
+    q = torch.randn(B, Hq, Sq, D, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(B, Hkv, Skv, D, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(B, Hkv, Skv, D, device="cuda", dtype=torch.bfloat16)
+    with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]), torch.no_grad():
+        o = F.scaled_dot_product_attention(q, k, v, enable_gqa=enable_gqa)
+    ws_sizes = [ws for key, (_g, ws, _u) in torch_op._graph_cache.items() if key[0] == "sdpa_fwd" and key[2:10] == (B, Hq, Hkv, Hkv, Sq, Skv, D, D)]
+    assert ws_sizes and 0 in ws_sizes, f"expected a 0-workspace graph for {shape}, got {ws_sizes}"
+    o_ref, _, _, _ = math_ref(q, k, v, False, None, enable_gqa=enable_gqa)
+    assert (o.float() - o_ref).abs().max().item() < 2.5e-2
