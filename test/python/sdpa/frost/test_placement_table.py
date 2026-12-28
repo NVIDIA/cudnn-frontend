@@ -765,3 +765,46 @@ def test_sm120_dense_q_long_cache_keys_only_the_classes_its_study_passed(monkeyp
     assert pt._sm120_dense_q_plan(row, f(s_kv=pt.SM120_DENSE_Q_PLAN_KV[1] + 64)) is None  # past the timed range
     assert pt._sm120_dense_q_plan(row, f(device_sm_count=170)) is None  # a part whose long caches no study timed
     assert pt._sm120_dense_q_plan(row, f(device_sm_count=170, s_kv=pt.SM120_DENSE_Q_PLAN_LONG_KV)) == "m128ps"
+
+
+def _transfer_drift():
+    from pathlib import Path
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[4] / "benchmark" / "placement_gen" / "transfer_drift.py"
+    spec = importlib.util.spec_from_file_location("placement_gen_transfer_drift", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.L0
+def test_every_lent_study_still_lends_a_class_to_its_borrower():
+    """A study a part or dtype transfer lists answers at least one borrower class: a listed study whose entries were all replaced is a
+    transfer that silently lends nothing."""
+    borrowed = _transfer_drift().borrowed(pt)
+    for part, (_, studies) in pt.PART_TRANSFERS.items():
+        assert set(studies) <= {e.study for k, e in borrowed.items() if k[1] == part}, part
+    for (row, dtype), (_, studies) in pt.DTYPE_TRANSFERS.items():
+        assert set(studies) <= {e.study for k, e in borrowed.items() if (k[0], k[2]) == (row, dtype)}, (row, dtype)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("retain", [False, True], ids=["replaced", "retained"])
+def test_replacing_a_lent_entry_drops_its_borrowers_unless_retained(monkeypatch, retain):
+    """Transfers lend by study id: a base-part refit under a new study drops every borrower of the replaced entry to the default unless
+    the replaced entry moves to TRANSFER_RETAINED. ``transfer_drift.py <base-ref>`` reports such drops between two tables. Every lent
+    base entry is replaced at once, so the check does not depend on which borrower comes first."""
+    td = _transfer_drift()
+    before = td.borrowed(pt)
+    kept = set(pt.TRANSFER_RETAINED.values())
+    lent = {k: e for k, e in pt.TABLE.items() if k not in pt.TRANSFER_RETAINED}
+    monkeypatch.setattr(pt, "TABLE", {k: pt.Entry("always", None, "synthetic_refit") for k in pt.TABLE})
+    if retain:
+        monkeypatch.setattr(pt, "TRANSFER_RETAINED", {**lent, **pt.TRANSFER_RETAINED})
+    after = td.borrowed(pt)
+    changed = {k for k, _, _ in td.drift(before, after)}
+    if retain:
+        assert before and not changed
+    else:  # only retained entries still lend, and drift names every borrower that lost its entry
+        assert set(after.values()) <= kept and changed == set(before) - set(after) and changed

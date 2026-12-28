@@ -463,7 +463,12 @@ def _kernel(
     # RAW_GATHER only: the K / V page pools as bytes, (pages, page, H_kv, bytes per key), for the TMA warp's cp.async copies.
     raw_k_tensor: Optional[cute.Tensor] = None,
     raw_v_tensor: Optional[cute.Tensor] = None,
+    # A device-resident FP32 attn_scale (APPENDED; None folds the load out): the host passes log2(e) as scale_softmax_log2
+    # and every thread scales it by the loaded value, whose sign and zero the runtime-scale helpers then handle.
+    attn_scale_tensor: Optional[cute.Tensor] = None,
 ) -> None:
+    if cutlass.const_expr(attn_scale_tensor is not None):
+        scale_softmax_log2 = scale_softmax_log2 * cutlass.Float32(cutlass.make_array_view(attn_scale_tensor)[0])
     rz = release_zero(rz_arg) if cutlass.const_expr(TH_KV) else None
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     tidx, _, _ = cute.arch.thread_idx()
@@ -3843,6 +3848,7 @@ def _host_chain(
     sf_v_strides=None,
     key_mask_ptr: Optional[cute.Pointer] = None,
     key_mask_strides=None,
+    attn_scale_ptr: Optional[cute.Pointer] = None,
 ) -> None:
     """Host entry: device pointers, runtime extents and strides in, TMA encodes and launches out.
 
@@ -4090,6 +4096,7 @@ def _host_chain(
         rz_arg=cutlass.Int32(0) if cutlass.const_expr(TH_KV) else None,
         raw_k_tensor=k_tensor if cutlass.const_expr(RAW_GATHER) else None,
         raw_v_tensor=v_tensor if cutlass.const_expr(RAW_GATHER) else None,
+        attn_scale_tensor=(cute.make_tensor(attn_scale_ptr, cute.make_layout((1,), stride=(1,))) if cutlass.const_expr(attn_scale_ptr is not None) else None),
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
@@ -4140,6 +4147,7 @@ def _host(
     sf_v_ptr: Optional[cute.Pointer] = None,
     sf_k_strides=None,
     sf_v_strides=None,
+    attn_scale_ptr: Optional[cute.Pointer] = None,
     bi_om_slots: Optional[cutlass.Int32] = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
@@ -4187,6 +4195,7 @@ def _host(
         sf_v_ptr=sf_v_ptr,
         sf_k_strides=sf_k_strides,
         sf_v_strides=sf_v_strides,
+        attn_scale_ptr=attn_scale_ptr,
     )
 
 
@@ -4377,8 +4386,13 @@ LSE_KINDS = ("dense", "token", "head", "padded")
 
 
 @lru_cache(maxsize=None)
-def compile_thd_split(*, has_lse: bool = True, lse_kind: str = "head", paged_hnd: bool = False, thd_origin_specs=None) -> Callable:
-    """Compile only from plan facts; every token capacity and stride is dynamic."""
+def compile_thd_split(
+    *, has_lse: bool = True, lse_kind: str = "head", paged_hnd: bool = False, thd_origin_specs=None, has_device_scale: bool = False
+) -> Callable:
+    """Compile only from plan facts; every token capacity and stride is dynamic. ``has_device_scale`` (APPENDED): as
+    :func:`compile`'s."""
+    if has_device_scale and (LOW_BIT_KV or O_SCALE):
+        raise ValueError("has_device_scale: half Q/K/V without O scaling")
     if not (CFG.THD_VARLEN and SPLIT_KV > 1 and CFG.TILE_O == 256 and CFG.TILE_K == 256):
         raise ValueError("packed D256 split requires THD and split_kv > 1")
     if thd_origin_specs is not None and len(thd_origin_specs) != 5:
@@ -4396,6 +4410,7 @@ def compile_thd_split(*, has_lse: bool = True, lse_kind: str = "head", paged_hnd
         ragged_q_slots=False,
         gate_slots=True,
         thd_origin_specs=thd_origin_specs,
+        device_scale=has_device_scale,
     )
 
 
@@ -4410,8 +4425,12 @@ def compile(  # noqa: A001
     has_bias: bool = False,
     has_kv_mask: bool = False,
     has_key_mask: bool = False,
+    has_device_scale: bool = False,
 ) -> Callable:
     """Compile the host entry for one layout kind.
+
+    ``has_device_scale`` (APPENDED) binds a device FP32 attn_scale through ``attn_scale_ptr``, of any sign; the host's
+    ``scale_softmax_log2`` then carries log2(e).
 
     ``has_bias`` / ``has_kv_mask`` (APPENDED) bind the bias (pointer + strides + extents) / the per-key kv_mask (pointer +
     batch stride) through :func:`_host_masked`; each must agree with the module's ``CFG.BIAS_MODE`` / ``CFG.KV_MASK_FORM``.
@@ -4485,6 +4504,8 @@ def compile(  # noqa: A001
         masked_slots = (P(cutlass.Int32, 4), (cutlass.Int64(0), cutlass.Int64(0)))
     if (has_bias or has_kv_mask) and LOW_BIT_KV:
         raise ValueError("d256 lookahead: low-bit K/V carries no bias or kv_mask")
+    if has_device_scale and (has_bias or has_kv_mask or has_key_mask or LOW_BIT_KV or O_SCALE):
+        raise ValueError("has_device_scale: half Q/K/V on the plain host, without bias, kv_mask, key_mask or O scaling")
     # The scale staging addresses keys through the page table, the dense (batch, row) view, or ragged K/V's token origins.
     if (NVFP4_KV or TH_KV) and thd_origin_specs is not None and not CFG.THD_VARLEN and not PAGED_KV:
         raise ValueError("NVFP4 K/V and per-key scales: dense K/V with dense Q, paged K/V, or ragged K/V")
@@ -4539,6 +4560,7 @@ def compile(  # noqa: A001
         **({"o_scale": cutlass.Float32(1.0)} if O_SCALE else {}),
         **({"sf_k_ptr": P(cutlass.Uint8, 1), "sf_v_ptr": P(cutlass.Uint8, 1), "sf_k_strides": i64_3, "sf_v_strides": i64_3} if NVFP4_KV else {}),
         **({"sf_k_ptr": P(cutlass.Float32, 4), "sf_v_ptr": P(cutlass.Float32, 4), "sf_k_strides": i64_3, "sf_v_strides": i64_3} if TH_KV else {}),
+        **({"attn_scale_ptr": P(cutlass.Float32, 4)} if has_device_scale else {}),
     )
 
 
