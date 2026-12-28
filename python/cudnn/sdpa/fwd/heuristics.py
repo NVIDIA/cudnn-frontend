@@ -3086,9 +3086,10 @@ def _sm100_nonpaged_thd_pack_first(caps: Capabilities, facts) -> bool:
 
 
 def _sm100_paged_thd_d64_decode_pack_first(caps: Capabilities, facts) -> bool:
-    """Paged mask-free half THD D64 at one query row on cc 10.0 with an integral group of 2 to 32, whose unpacked launch (one CTA
-    per query head and sequence) is deeper than one wave: there the packed multi-Q plan leads the unpacked single-Q one. Within one
-    wave every unpacked CTA streams its KV head once in parallel and leads."""
+    """Paged mask-free half THD D64 at one query row (a bottom-right causal row is mask-free) on cc 10.0 with an integral group
+    of 4 to 32, whose unpacked launch (one CTA per query head and sequence) is deeper than one wave: there the packed multi-Q plan
+    leads the unpacked single-Q one. Within one wave every unpacked CTA streams its KV head once in parallel and leads; group 2
+    past one wave is a wash."""
     group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
     return (
         _sm100_f16(caps, facts)
@@ -3097,10 +3098,11 @@ def _sm100_paged_thd_d64_decode_pack_first(caps: Capabilities, facts) -> bool:
         and facts.has_paged_kv
         and (facts.d_qk, facts.d_v) == (64, 64)
         and facts.s_q == 1
+        and (facts.bottom_right or not facts.causal)
         and facts.window_left is None
         and not (facts.right_band_widening or facts.has_sink or facts.has_epilogue_gate)
         and (facts.d_qk, facts.d_v) in caps.thd_pack_gqa_d_shapes
-        and 2 <= group <= 32
+        and 4 <= group <= 32
         and facts.b * facts.h_q > (facts.device_sm_count or _SM100_MEASURED_SMS)
     )
 
