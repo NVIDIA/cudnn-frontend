@@ -11,7 +11,7 @@ import torch
 
 from cudnn._cutlass_compat import AddressSpace, SmemAllocator
 from cudnn.frost.tile_dsl.pointwise import div_rn_f32, opaque_f32_bits
-from cudnn.quantize.nvfp4_training.primitives import pack_e2m1_16_rn, pack_e2m1_16_sr, philox4x32_7, raw_amax_16, rht16_inplace, st_global_u32
+from cudnn.quantize.nvfp4_training.primitives import pack_e2m1_16_rn, pack_e2m1_16_sr, philox4x32_7, rht16_inplace, st_global_u32
 
 DEFAULT_RHT_SIGN_MASK = 0xB4D2
 from ._math import NVFP4_INVERSE_SPLIT
@@ -557,14 +557,11 @@ def _encode_block(
     c0: cutlass.Uint32 = cutlass.Uint32(0),
     c1: cutlass.Uint32 = cutlass.Uint32(0),
     k1_const: cutlass.Constexpr = 0x13579BDF,
-    precomputed_amax=None,
 ):
     if cutlass.const_expr(rht):
         rht16_inplace(values, rht_sign_mask)
-    if cutlass.const_expr(precomputed_amax is not None):
-        maximum = precomputed_amax
-    else:
-        maximum = cute.math.abs(values.load()).reduce(cute.ReductionOp.MAX, cutlass.Float32(0), 0)
+    # Match PackTile for mixed NaN/finite blocks. Packed BF16 abs-max drops a lone NaN.
+    maximum = cute.math.abs(values.load()).reduce(cute.ReductionOp.MAX, cutlass.Float32(0), 0)
     scale = _backward_scale(maximum, norm)
     return _backward_payload(values, norm, scale.to(cutlass.Float32), sr=sr, rng_state=rng_state, c0=c0, c1=c1, k1_const=k1_const), scale
 
@@ -1128,7 +1125,6 @@ class DualPack:
                                     p = cute.arch.load(prob_ptr + slot % (self.top_k * self.tokens), cutlass.Float32)
                             if col == 0:
                                 prob[row] = p
-                        feat_amax = raw_amax_16(raw, cutlass.BFloat16) if cutlass.const_expr(self.dtype == cutlass.BFloat16) else None
                         vals.store(raw.load().to(cutlass.Float32))
                         feat_idx = row * (self.width // 16) + col // 16
                         packed, scale = _encode_block(
@@ -1139,7 +1135,6 @@ class DualPack:
                             c0=feat_idx.to(cutlass.Uint32),
                             c1=tile_base.to(cutlass.Uint32),
                             k1_const=self.philox_feat_key,
-                            precomputed_amax=feat_amax,
                         )
                         feature[feat_idx] = packed
                         sf_block = (row // 128) * ((self.width + 63) // 64) + col // 64
@@ -1224,7 +1219,6 @@ class DualPack:
                                     p = cute.arch.load(prob_ptr + slot % (self.top_k * self.tokens), cutlass.Float32)
                             if col == 0:
                                 prob[row] = p
-                        feat_amax = raw_amax_16(raw, cutlass.BFloat16) if cutlass.const_expr(self.dtype == cutlass.BFloat16) else None
                         vals.store(raw.load().to(cutlass.Float32))
                         feat_idx = row * (self.width // 16) + col // 16
                         packed, scale = _encode_block(
@@ -1235,7 +1229,6 @@ class DualPack:
                             c0=feat_idx.to(cutlass.Uint32),
                             c1=tile_base.to(cutlass.Uint32),
                             k1_const=self.philox_feat_key,
-                            precomputed_amax=feat_amax,
                         )
                         feature[feat_idx] = packed
                         sf_block = (row // 128) * ((self.width + 63) // 64) + col // 64

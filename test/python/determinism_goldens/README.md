@@ -16362,20 +16362,33 @@ FC1 recomputation, inline WGrad, RHT and stochastic rounding with seed 19
 and offset 3. Its 44 live tiles reuse the first gather buffer in a partial
 third group. It compares the forward record and all four gradients across
 fresh allocations under concurrent work, then compares the gradients from
-serial execution and CUDA Graph replay, including a changed forward input.
-The rounding cases check E2M1, E4M3, BF16 dX and FP32 dprob independently.
+serial execution and CUDA Graph replay. An intervening eager call changes
+the seed and offset before replay. A second replay changes the forward input.
+FC1 norms of 1, 3, 7 and 35 exercise both unit scaling and the division
+table. The midpoint probe compares that table with the 16-element reference.
+BF16 blocks with a single NaN must match the scalar payload and scale bytes.
 
 On NVIDIA B300, CUDA 13.0, cuDNN 9.20.0, PyTorch 2.12.1+cu130 and CuTe DSL
-4.8.0, the following command from `test/python` passed 13 cases with 29
-deselected. Both DualPack and RepackSaved agreed with cold launches on
-3,000 warm and 3,000 poisoned launches each. The control reproduced on
-200 of 200 launches. The stress checks measure repeatability. SM100, SM107,
-batch invariance and cross-version golden comparisons remain unverified.
+4.8.0, the following command from `test/python` passed 17 cases with 28
+deselected. Persistent DualPack and both direct and indirect RepackSaved
+matched the separate grouped reorder kernel. Each matched its cold result
+on 3,000 warm and 3,000 poisoned launches. The control reproduced on 200 of
+200 launches. SM100, SM107, batch invariance and cross-version golden
+comparisons remain unverified.
+
+For each of the CUDA 12.9 and 13.4 DSL compilers, the SM103 disassembly
+check covered 24 DualPack variants (local, FP32, peer and grouped paths
+with SR and RHT independently toggled) and 12 grouped RepackSaved variants
+(direct and indirect pointers, three routing modes, RHT on and off).
+The two transpose stages alternate. Each shared load feeds a register
+consumer before the next CTA barrier allows the old stage to be reused.
+The final substep barrier also follows the last reads of the division table
+before a persistent CTA refills it for the next job.
 
 ```bash
 CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n 0 -m L0 -q -rs --disable-warnings \
   moe_ep/test_nvfp4_megamoe_backward.py \
-  -k "rht16_matches or gather_swizzle_masked_tail or repack_saved or recompute_replay_without_recompile or backward_pack_rounding_boundaries or peer_dx_rounds or swiglu_dprob_divides or dual_pack_stage_reuse"
+  -k "rht16_matches or gather_swizzle_masked_tail or repack_saved or recompute_replay_without_recompile or backward_pack_rounding_boundaries or peer_dx_rounds or swiglu_dprob_divides or dual_pack_stage_reuse or bf16_pack_mixed_nan or recompute_dequant_order"
 ```
 
 ## MoE MXFP8 scale-row offsets — 2026-11-21
