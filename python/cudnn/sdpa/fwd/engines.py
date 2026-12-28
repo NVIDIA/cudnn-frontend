@@ -1300,8 +1300,9 @@ def thd_split_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> 
     )
 
 
-# The owners whose bounded dense split (shape overrides) binds the live S_q, as their contracts declare (BOUNDED_SPLIT).
-LIVE_S_Q_SPLIT_OWNERS = tuple(c.NAME for c in (_sm90_d128_owner, _sm90_three_wg_owner) if getattr(c, "BOUNDED_SPLIT", False))
+# The owners whose bounded dense split (shape overrides) binds the live S_q: the three-warpgroup owner, as its contract
+# declares (BOUNDED_SPLIT, which config_sm90.validate_params and the adapter also read).
+LIVE_S_Q_SPLIT_OWNERS = (_sm90_three_wg_owner.NAME,) if _sm90_three_wg_owner.BOUNDED_SPLIT else ()
 
 
 def _sm90_three_wg_dense_bounded(facts: "ga.SdpaGraphFacts") -> bool:
