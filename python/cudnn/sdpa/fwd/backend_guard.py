@@ -105,13 +105,14 @@ def _fp8_sq1_wrong_o(facts) -> Optional[str]:
 # On cc 10.0 / 10.7 the backend drops keys for a per-tensor FP8 (``sdpa_fp8``) forward graph with THD queries of one token per
 # sequence, d_qk <= 64 and no GQA: the decode kernel writes the Q rows of its 128-row tile 128 bytes apart, a 64-byte FP8 row
 # overflows the Q buffer into the first K tile, and the even-numbered keys among the first 128 of every sequence are ignored in
-# O and Stats (backend !5520). GQA graphs already run the prefill kernel. Measured on cc 10.0 (one key planted per sequence,
-# O must be 1), E4M3, bf16 O, b 4, s_kv 256, Stats on: 9.29.0.40 and 9.30.0.38 lose the key at positions 2 and 64 (odd position
-# 3 and position 130 are right) for d 32 / 48 / 64, heads 8/8 and 1/1, nonpaged and paged K/V (pages of 32 / 64); 9.30.0.39 is
-# right on all of them. GQA 8/2, dense queries and d 96 / 128 are right on all three. Engine 10 is the only plan offered and no
-# FROST row serves these graphs, so the guard declines them. cc 10.7 is guarded from the backend's own report (it names SM107;
-# not measured here), cc 10.3 on the ground that it runs the same decode kernel (not measured). Every 9.30.0 build reports
-# 93000, so the bound is the next version: 9.30.0.39 carries the fix but cannot be told from 9.30.0.38 and stays guarded.
+# O and Stats. GQA graphs already run the prefill kernel. Measured with one key planted per sequence (O must be 1), E4M3,
+# bf16 O, b 4, s_kv 256, Stats on, on B200 (cc 10.0; 9.29.0.40, 9.30.0.38, 9.30.0.39) and cc 10.7 (9.30.0.38, 9.30.0.39):
+# before 9.30.0.39 every backend plan (engine 10; engines 10 and 18 on cc 10.7) loses the key at positions 2 and 64 (odd
+# position 3 and position 130 are right) for d 32 / 48 / 64, heads 8/8 and 1/1, nonpaged and paged K/V (pages of 32 / 64);
+# 9.30.0.39 is right on all of them. GQA 8/2, dense queries and d 96 / 128 are right on every version. No FROST row serves
+# these graphs, so the guard declines them. cc 10.3 is guarded on the ground that it runs the same decode kernel (not
+# measured). Every 9.30.0 build reports 93000, so the bound is the next version: 9.30.0.39 carries the fix but cannot be told
+# from 9.30.0.38 and stays guarded.
 FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN: Optional[int] = 93001
 FP8_THD_SQ1_SMALL_D_WRONG_O_DEVICES = frozenset({(10, 0), (10, 3), (10, 7)})
 FP8_THD_SQ1_SMALL_D_WRONG_O_MAX_D = 64
