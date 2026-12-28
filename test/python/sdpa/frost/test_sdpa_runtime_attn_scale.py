@@ -11,7 +11,7 @@ The dense forward rows TransformerEngine reaches also run over its packed QKV la
 strided slices of one buffer, under a static and a runtime scale.
 
 A device-resident FP32 (1, 1, 1, 1) attn_scale (the form FlashInfer binds when its Q / K calibration scales are tensors)
-is read by the SM100 D128 multi-Q and SM120 general half kernels at launch: values written to the same device buffer between executes and between
+is read by the SM100 D128 multi-Q and single-Q and SM120 general half kernels at launch: values written to the same device buffer between executes and between
 CUDA Graph replays, negative and zero included, are each checked against the reference. Zero is attention with equal weight
 on the live keys.
 """
@@ -480,6 +480,8 @@ def test_device_resident_scale_rows():
     assert ga.runtime_scale_decline(facts) is not None and ga.runtime_scale_decline(facts, device_ok=True) is None
     rows = {spec.name: spec for spec in ENGINE_SPECS}
     assert rows["sdpa_fwd_sm100_d128_multi_q"].capabilities.device_scale
+    assert rows["sdpa_fwd_sm100_d128_single_q"].capabilities.device_scale
+    assert not rows["sdpa_fwd_sm100_bi"].capabilities.device_scale
     assert rows["sdpa_fwd_sm120_f16_general"].capabilities.device_scale
     # The SM120 rows beside the general body that do not load it, the batch-invariant class derived from it included.
     for name in ("sdpa_fwd_prefill_sm120", "sdpa_fwd_sm120_bi"):
@@ -496,6 +498,198 @@ def test_device_resident_scale_rows():
         # Off these parts the row declines on the device first.
         reason = mismatch(lookahead, wide_facts, None)
         assert reason is not None and "device-resident" in reason, reason
+
+
+PAGED_CASES = (
+    # (id, Q lengths, KV lengths, page): FlashInfer's batch-prefill graph over a paged cache at decode and MTP lengths.
+    ("decode", (1, 1, 1, 1, 1), (513, 2048, 7, 100, 4000), 16),
+    ("mtp", (4, 4, 4, 4), (700, 1900, 33, 4096), 64),
+)
+
+
+class _PagedThd:
+    """FlashInfer's cudnn_batch_prefill graph: ragged THD Q / O / Stats, paged K / V, per-request lengths, the bottom-right causal
+    diagonal and a device-resident (1, 1, 1, 1) FP32 attn_scale (or a float)."""
+
+    def __init__(self, q_lens, kv_lens, page, d=128, hq=8, hkv=2):
+        torch.manual_seed(0)
+        self.q_lens, self.kv_lens, self.page, self.d, self.hq, self.hkv = q_lens, kv_lens, page, d, hq, hkv
+        self.B, self.T = len(q_lens), sum(q_lens)
+        bf = torch.bfloat16
+        self.q = torch.randn(self.T, hq, d, device="cuda", dtype=bf)
+        pages = [-(-n // page) for n in kv_lens]
+        self.k_pool = torch.randn(sum(pages), hkv, page, d, device="cuda", dtype=bf)
+        self.v_pool = torch.randn(sum(pages), hkv, page, d, device="cuda", dtype=bf)
+        perm = torch.randperm(sum(pages), generator=torch.Generator().manual_seed(1)).to(torch.int32)
+        self.table = torch.zeros(self.B, 1, max(pages), 1, dtype=torch.int32)
+        start = 0
+        for b, n in enumerate(pages):
+            self.table[b, 0, :n, 0] = perm[start : start + n]
+            start += n
+        self.table = self.table.cuda()
+
+    def reference(self, scale):
+        o, lse = [], []
+        rep = self.hq // self.hkv
+        for b, (start, n, kv) in enumerate(zip(_prefix(self.q_lens), self.q_lens, self.kv_lens)):
+            ids = self.table[b, 0, : -(-kv // self.page), 0].long()
+            k, v = (pool[ids].permute(1, 0, 2, 3).reshape(self.hkv, -1, self.d)[:, :kv].double() for pool in (self.k_pool, self.v_pool))
+            q = self.q[start : start + n].double().transpose(0, 1)
+            s = (q @ k.repeat_interleave(rep, 0).transpose(-1, -2)) * scale
+            keep = torch.arange(kv, device="cuda")[None, :] <= torch.arange(n, device="cuda")[:, None] + (kv - n)
+            s = s.masked_fill(~keep, float("-inf"))
+            o.append((torch.softmax(s, -1) @ v.repeat_interleave(rep, 0)).transpose(0, 1))
+            lse.append(torch.logsumexp(s, -1).transpose(0, 1))
+        return {"o": torch.cat(o), "lse": torch.cat(lse)}
+
+    def graph(self, scale=None):
+        """``scale`` None declares the device-resident scale; a float declares it on the host."""
+        B, T, d, hq, hkv = self.B, self.T, self.d, self.hq, self.hkv
+        g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+        pack = {}
+
+        def offsets(name, width):
+            off = g.tensor(name=name + "_off", dim=(B + 1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.INT32)
+            pack[off] = torch.tensor([p * hq * width for p in _prefix(self.q_lens)], dtype=torch.int32, device="cuda")
+            return off
+
+        def inp(name, t, dt=cudnn.data_type.INT32):
+            node = g.tensor(name=name, dim=tuple(t.shape), stride=tuple(t.stride()), data_type=dt)
+            pack[node] = t
+            return node
+
+        q = g.tensor(name="q", dim=(B, hq, T, d), stride=(T * hq * d, d, hq * d, 1), data_type=cudnn.data_type.BFLOAT16)
+        q.set_ragged_offset(offsets("q", d))
+        pack[q] = self.q
+        k, v = inp("k", self.k_pool, cudnn.data_type.BFLOAT16), inp("v", self.v_pool, cudnn.data_type.BFLOAT16)
+        lens = lambda xs: torch.tensor(xs, dtype=torch.int32, device="cuda").view(-1, 1, 1, 1)  # noqa: E731
+        scale_t = scale
+        if scale is None:
+            scale_t = g.tensor(name="attn_scale", dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=False)
+            pack[scale_t] = torch.zeros(1, 1, 1, 1, dtype=torch.float32, device="cuda")
+        o, lse = g.sdpa(
+            q,
+            k,
+            v,
+            attn_scale=scale_t,
+            generate_stats=True,
+            use_padding_mask=True,
+            seq_len_q=inp("sq", lens(self.q_lens)),
+            seq_len_kv=inp("skv", lens(self.kv_lens)),
+            paged_attention_k_table=inp("tk", self.table),
+            paged_attention_v_table=inp("tv", self.table),
+            paged_attention_max_seq_len_kv=max(self.kv_lens),
+            use_causal_mask_bottom_right=True,
+        )
+        out = {"o": torch.empty_like(self.q), "lse": torch.empty(T, hq, 1, dtype=torch.float32, device="cuda")}
+        for name, node, width in (("o", o, d), ("stats", lse, 1)):
+            buf = out["o" if name == "o" else "lse"]
+            node.set_output(True).set_dim((B, hq, T, width)).set_stride((T * hq * width, width, hq * width, 1)).set_data_type(_dtype(buf))
+            node.set_ragged_offset(offsets(name, width))
+            pack[node] = buf
+        return g, pack, out, (pack[scale_t] if scale is None else None)
+
+
+@requires_dsl
+@pytest.mark.L0
+@pytest.mark.parametrize("q_lens, kv_lens, page", [c[1:] for c in PAGED_CASES], ids=[c[0] for c in PAGED_CASES])
+def test_paged_thd_single_q_device_scale(q_lens, kv_lens, page):
+    """The single-Q decode row reads a device-resident attn_scale on FlashInfer's paged batch-prefill graph, through every
+    ranked split of the row (the packed THD split host included), at each sign and at zero, and across CUDA Graph replays;
+    the default plan of the device-scale graph is the default plan of the same graph at a float scale."""
+    engine = "sdpa_fwd_sm100_d128_single_q"
+    if _SM not in (100, 103):
+        pytest.skip(f"{engine}: a device attn_scale is read on sm_100 / sm_103; have sm_{_SM}")
+    case = _PagedThd(q_lens, kv_lens, page)
+
+    def ranked(g):
+        g.validate()
+        g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A])
+        return [i for i in range(len(g.plans)) if g.get_plan_name_at_index(i).startswith(engine + "[")]
+
+    g_float = case.graph(scale=128**-0.5)[0]
+    ranked(g_float)
+    g_float.check_support()
+    g_float.build_plans()
+    g, pack, out, value = case.graph()
+    plans = ranked(g)
+    assert plans, f"{engine} declines the device-scale graph"
+    g.check_support()
+    g.build_plans()
+    assert getattr(g.selected_engine, "name", "backend") == getattr(g_float.selected_engine, "name", "backend")
+
+    seen = set()
+    for i in plans:
+        split = g.plans[i].knobs.split_kv
+        if split in seen:
+            continue
+        seen.add(split)
+        g.select_plan(i)
+        g.build_plans()
+        ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+        for scale in _scales(128):
+            value.fill_(scale)
+            _check(_run(g, pack, out, ws), case.reference(scale), f"{g.get_plan_name_at_index(i)} device scale {scale:+.4f}")
+    assert any((s or 1) > 1 for s in seen), f"no split plan ranked: {seen}"
+
+    # A CUDA Graph captured once reads the device scale at every replay.
+    value.fill_(1.0)
+    g.execute(pack, ws)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        g.execute(pack, ws)
+    for scale in _scales(128):
+        value.fill_(scale)
+        for buf in out.values():
+            buf.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        _check({k: v.clone() for k, v in out.items()}, case.reference(scale), f"{engine} device scale {scale:+.4f} (graph replay)")
+
+
+@requires_dsl
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "case_id, scale",
+    [("decode", -(128**-0.5)), ("mtp", 0.0)],
+    ids=["decode-split-negative", "mtp-split-zero"],
+)
+def test_paged_thd_single_q_device_scale_determinism(case_id, scale):
+    """Repeatability of the single-Q row's first ranked split plan with a device-resident attn_scale: raw-byte replays under
+    concurrent work into fresh outputs, the FP64 reference at the bound scale, and the golden. The row's split count
+    follows the batch, so batch invariance is outside its contract."""
+    import determinism_utils as det
+
+    engine = "sdpa_fwd_sm100_d128_single_q"
+    if _SM not in (100, 103):
+        pytest.skip(f"{engine}: a device attn_scale is read on sm_100 / sm_103; have sm_{_SM}")
+    q_lens, kv_lens, page = next(c[1:] for c in PAGED_CASES if c[0] == case_id)
+    case = _PagedThd(q_lens, kv_lens, page)
+    g, pack, out, value = case.graph()
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    plan = next(i for i in range(len(g.plans)) if g.get_plan_name_at_index(i).startswith(engine + "[") and (g.plans[i].knobs.split_kv or 1) > 1)
+    g.select_plan(plan)
+    g.check_support()
+    g.build_plans()
+    split = g.plans[plan].knobs.split_kv
+    ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    value.fill_(scale)
+    o_node, lse_node = (node for node, buf in pack.items() if buf is out["o"] or buf is out["lse"])
+
+    def run():
+        fresh = {"o": torch.full_like(out["o"], float("nan")), "lse": torch.full_like(out["lse"], float("nan"))}
+        g.execute({**pack, o_node: fresh["o"], lse_node: fresh["lse"]}, ws)
+        torch.cuda.synchronize()
+        return fresh
+
+    got = det.assert_replays(run)
+    _check(got, case.reference(scale), f"{engine} split {split} device scale {scale:+.4f}")
+    inputs = {"q": case.q, "k": case.k_pool, "v": case.v_pool, "block_table": case.table, "attn_scale": value}
+    det.assert_golden(f"sdpa-fwd-sm100-single-q-paged-thd-{case_id}-split{split}-device-scale{scale:+.4f}", inputs, got)
 
 
 # TransformerEngine's packed QKV layouts: the slices of one buffer it binds AS THEY ARE, (B, S, H, D) or (S, B, H, D)
