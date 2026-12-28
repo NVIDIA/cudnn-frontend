@@ -181,7 +181,7 @@ def test_graph_thd_execute_keeps_refusals(frost_opt_in, cudnn_handle, case, orde
     elif case == "workspace_none":
         workspace, match = None, "workspace"
     elif case == "workspace_cpu":
-        workspace, match = torch.empty(workspace.numel(), dtype=torch.uint8), "workspace|device"
+        workspace, match = torch.empty(workspace.numel(), dtype=torch.uint8, device="cpu"), "workspace|device"
     else:
         name, replace, match = _REFUSALS[case]
         pack[t[name]] = replace(buffers)
