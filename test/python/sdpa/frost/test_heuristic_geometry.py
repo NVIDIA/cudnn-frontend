@@ -310,19 +310,36 @@ def _short_q_thd(**kw):
 @pytest.mark.parametrize("d,h_q,h_kv", [(128, 32, 8), (128, 56, 8), (128, 32, 32), (64, 64, 8), (64, 16, 2)])
 @pytest.mark.parametrize("b,s_q,s_kv", [(1, 1, 8192), (2, 4, 4096), (64, 7, 32768), (8, 2, 1024), (2, 1, 300)])
 def test_short_q_nonpaged_thd_split_obeys_launch_budget(d, h_q, h_kv, b, s_q, s_kv):
-    """Native nonpaged THD at 1-7 query rows splits within the shared budget (two waves of CTAs, four KV tiles per split), and
-    the split set leads the row's sets on a plan the single-Q engine admits."""
+    """Native nonpaged THD at 1-7 query rows splits within the shared budget (two waves of CTAs, four KV tiles per split), or,
+    on a launch the budget cannot hold, in two halves of at least the overfull minimum of KV tiles; the split set leads the
+    row's sets on a plan the single-Q engine admits."""
     facts = _short_q_thd(b=b, h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=s_kv, d_qk=d, d_v=d)
     splits, packed = heur.nonpaged_thd_split_choice(SPEC.capabilities, facts)
     if splits == 1:
         return
     g = h_q // h_kv if packed else 1
-    assert facts.b * -(-s_q // (128 // g)) * (h_q // g) * splits <= 2 * facts.device_sm_count
-    assert -(-s_kv // 128) // splits >= 4
+    units = facts.b * -(-s_q // (128 // g)) * (h_q // g)
+    if units * splits > 2 * facts.device_sm_count:
+        assert splits == 2 and packed == (h_q > h_kv)
+        assert -(-s_kv // 128) // 2 >= heur.SM100_THD_SHORT_Q_OVERFULL_MIN_TILES
+    else:
+        assert -(-s_kv // 128) // splits >= 4
     lead = heur._knob_sets(SPEC, facts)[0]
     assert (lead.cga, lead.split_kv, lead.pack_gqa) == (1, splits, packed)
     single_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
     assert mismatch(single_q.capabilities, facts, lead) is None
+
+
+@requires_dsl
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("h_q,h_kv", [(64, 8), (32, 32)])
+def test_short_q_nonpaged_thd_overfull_launch_halves_a_long_cache_only(d, h_q, h_kv):
+    """A short-Q launch past the wave budget still halves a long cache (packed for GQA), and keeps a short one unsplit."""
+    tiles = 2 * heur.SM100_THD_SHORT_Q_OVERFULL_MIN_TILES
+    long_kv = _short_q_thd(b=64, h_q=h_q, h_kv=h_kv, s_q=7, s_kv=128 * tiles, d_qk=d, d_v=d)
+    short_kv = _short_q_thd(b=64, h_q=h_q, h_kv=h_kv, s_q=7, s_kv=128 * (tiles - 1), d_qk=d, d_v=d)
+    assert heur.nonpaged_thd_split_choice(SPEC.capabilities, long_kv) == (2, h_q > h_kv)
+    assert heur.nonpaged_thd_split_choice(SPEC.capabilities, short_kv) == (1, False)
 
 
 @requires_dsl
