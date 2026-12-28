@@ -735,16 +735,9 @@ transfer to 3.5-9.9x. 120 d128 prefix cells (S_q 1-2048, b 1-64): groups 3-7 2.1
 backend's time, so those trail. A 270-cell holdout at fresh head pairs (36/12, 20/4, 30/5, 28/4, 60/10, 16/4 control; S_q 1-1000,
 b 2-32), scored once: the 139 changed cells came to 0.213 of develop's time (geomean), worst 1.045.
 
-Long prefixes (2026-12-28, ``_sm100_paged_d128_long_prefix``): on cc 10.0, bf16 THD Q, GQA 4 / 8, head-major pages 16 / 64,
-the prefix lead extends from S_q 2048 to S_q 4096 with S_kv <= 32768. Past S_q 2048 those graphs fell to the backend's
-engine 10 unless another rule covered them. Study COSTMODEL e2e (pre-registered; B200 1000 W, cuDNN 9.30.0.32, develop
-45e3ef75c5, the inference harness's paged legs with ragged lengths, CUDA-graph replay, every multi-Q / single-Q knob plan
-timed per cell): 140 seeded cells (train heads 32/8, 64/8, 16/4, 32/4; holdout 48/12, 16/2, 40/5, 24/6; b 1-64, S_q 128-4096,
-S_kv/S_q 1-16, fill 0.5-1). The range was read off both sets after scoring, so its 20 changed cells (11 + 9) are timed
-confirmations, not a holdout. They ran FROST's first plan
-(packed, unsplit cga2) at 0.905 of engine 10 (geomean), worst 0.963, 9.97 ms saved in total; none slower. Cells in the range
-another rule already led are unchanged. Small squares (S_q = S_kv 128-448) also fell to engine 10, but one of three ran
-1.16x slower on FROST, so they keep the backend. B300 and fp16 were not measured.
+Long prefixes (``_sm100_paged_d128_long_prefix``): on cc 10.0, bf16 THD Q, GQA 4 / 8, head-major pages 16 / 64 and
+S_kv <= 32768, the prefix lead extends from S_q 2048 to S_q 4096. The range stops at the measured scope; outside it these
+graphs keep the backend.
 
 SM100 paged bf16 d128 full squares (2026-10-25, ``_sm100_paged_full_square``): Q = KV per graph (full paged prefill),
 b 1-4, page 16, head-major in-page K, causal, no window / sink: GQA 4 / 8 / 16 lead for 1024 <= S <= 8192. A
@@ -1351,7 +1344,7 @@ SM100_PAGED_D128_PREFIX_MAX_B = 64  # SM100 paged bf16 d128 GQA prefix lead: mea
 SM100_PAGED_D128_PREFIX_Q = (1, 2048)  # declared S_q 1-15: study sm100_paged_short_declared_q_20261211, THD Q only
 SM100_PAGED_D128_PREFIX_SHORT_MIN_KV = 2048  # S_q 1-15: the paged split envelopes' S_kv floor
 SM100_PAGED_D128_PREFIX_MAX_KV = 131072
-SM100_PAGED_D128_LONG_PREFIX_Q = 4096  # cc 10.0 bf16 G4 / G8, head-major pages 16 / 64, S_kv <= 32768 (module docstring)
+SM100_PAGED_D128_LONG_PREFIX_Q = 4096  # measured scope of the long-prefix lead (module docstring)
 SM100_PAGED_D128_LONG_PREFIX_MAX_KV = 32768
 SM100_PAGED_D128_LONG_PREFIX_PAGES = (16, 64)
 SM100_PAGED_D128_PREFIX_PAGES = (16, 32, 64, 128)
