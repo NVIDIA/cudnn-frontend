@@ -86,8 +86,7 @@ def _graph(B, hq, hk, S, d, io, mask, padded):
     names = [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
     index = next((i for i, name in enumerate(names) if _OWNER in name), None)
     assert index is not None, names
-    # Placement leads the Hopper owner; the K-prefetch body trails the backend wherever the backend may serve the graph.
-    assert index == 0 or _ARCH != 90, names
+    assert index == 0, names  # placement leads the override owner
     g.build_plan_at_index(index)
     return g, index
 

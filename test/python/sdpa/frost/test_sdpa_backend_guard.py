@@ -1816,14 +1816,16 @@ def _run_dense_override(g, declared, d, mask, b, s_q, s_kv, index=None):
 
 @pytest.mark.parametrize("d,mask,b,s_q,s_kv", _OVERRIDE_RUNS)
 def test_dense_override_default_is_right(monkeypatch, d, mask, b, s_q, s_kv):
-    """Whatever the installed backend, the default walk returns the right live O over NaN tails; with the guard armed no
-    backend plan is offered and the K-prefetch body serves the graph."""
+    """Whatever the installed backend, the default walk leads with the K-prefetch body and returns the right live O over NaN
+    tails; with the guard armed no backend plan is offered at all."""
     _requires_dense_override_device()
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     g, declared = _dense_override_graph(d, mask)
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+    assert is_python_engine(g.plans[0].engine_id), names
     if cudnn.backend_version() < _bg.DENSE_OVERRIDE_WRONG_O_FIXED_IN:
-        assert all(is_python_engine(p.engine_id) for p in g.plans), [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+        assert all(is_python_engine(p.engine_id) for p in g.plans), names
     g.check_support()
     g.build_plans()
     assert _run_dense_override(g, declared, d, mask, b, s_q, s_kv) < 0.05
