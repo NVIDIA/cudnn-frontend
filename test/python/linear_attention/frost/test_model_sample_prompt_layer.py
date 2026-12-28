@@ -548,23 +548,40 @@ def test_the_band_of_the_kernels_gate_values_bites():
     )
 
 
-#: the line of the gate values of the row above, in the words a case is held to, every figure made up: none outside the band, three of another byte
-GATES_LINE = (
-    f"  gate values       {BLOCK}: the beta / alpha logits of {{calls}} calls, each call's from ONE call of cuDNN Frontend's bf16 multiply over the rows of "
-    "its pass, a made-up tail: {values:,} values compared in the band bf16_rounding (finite and within one bf16 rounding), 0 outside it; 3 are another "
-    "byte than the chain's, the largest distance 1 bf16 units    PASS"
-)
+def _printed_gate_line(calls, values):
+    """The line of the gate values as the SAMPLE prints it for a row whose values a kernel made (``tie_out._gate_value_lines``),
+    from made-up counts: ``values`` values of ``calls`` calls held in the kernel's band, none outside it, three of another
+    byte than the chain's, the largest one unit off.  Asked of the sample, not written out here: the words a device cell
+    reads are the words a run prints."""
+    import sys
+
+    sys.path.insert(0, str(area.MODELS))
+    try:
+        from model_samples import tie_out
+
+        stats = tie_out.BlockStats("gdn_prompt_entries", calls=calls, gate_values=values)
+        stats.gate_values_banded, stats.gate_values_banded_differ, stats.gate_values_differ, stats.gate_values_units = values, 3, 3, 1.0
+        held, lines = tie_out._gate_value_lines({BLOCK: stats}, "fp64")
+    finally:
+        sys.path.remove(str(area.MODELS))
+        for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+            del sys.modules[name]
+    assert held and len(lines) == 1, lines
+    return lines[0]
+
+
 MULTIPLY_KERNEL = "      1 x 'a_made_up_batch_invariant_quantizedkernelBlockGemm_kernel'"
 
 
 def _made_up_run_of_the_row_above(sequences, calls, other):
-    """``_made_up_run`` as a run on the row above prints it: the row's key, its line of the gate values, three operations
-    with an engine of their own in a call and a kernel of the multiply among the kernels of the traced pass."""
+    """``_made_up_run`` as a run on the row above prints it: the row's key, its line of the gate values in the sample's own
+    words (``_printed_gate_line``), three operations with an engine of their own in a call and a kernel of the multiply
+    among the kernels of the traced pass."""
     values = sequences * sum(calls) * RECURRENT * GATE_VALUES
     out = _made_up_run(sequences, calls, other)
     for old, new in (
         (f"the row of {BLOCK}: {KEY},", f"the row of {BLOCK}: {GATES},"),
-        (GATE_LINE.format(calls=RECURRENT * len(calls), values=values), GATES_LINE.format(calls=RECURRENT * len(calls), values=values)),
+        (GATE_LINE.format(calls=RECURRENT * len(calls), values=values), _printed_gate_line(RECURRENT * len(calls), values)),
         (": its 2 operations with an engine of their own launched 2 kernels", ": its 3 operations with an engine of their own launched 3 kernels"),
         ("      1 x 'a_made_up_causal_conv1d_bulk_kernel'", "      1 x 'a_made_up_causal_conv1d_bulk_kernel'\n" + MULTIPLY_KERNEL),
     ):
@@ -577,7 +594,8 @@ def _made_up_run_of_the_row_above(sequences, calls, other):
 @pytest.mark.L0
 def test_the_gated_lines_of_an_accept_cell_of_the_row_above():
     """What an accept cell asks of a case on the row whose gate values a kernel makes (``_a_pass_holds`` with that row),
-    without a GPU, on made-up lines: the line of the gate values in the kernel's band with none outside it and a
+    without a GPU, on made-up lines -- the line of the gate values is the one the sample prints for such a row, from
+    made-up counts: the line of the gate values in the kernel's band with none outside it and a
     distance of one unit at most, three operations with an engine of their own in a call, a kernel of the multiply by
     name.  The lines of one row do not hold as the other's, in either direction; a value outside the band, a distance
     of two units or one that is no number, a failed line, a call without the multiply's kernel each fail the case.
