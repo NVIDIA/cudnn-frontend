@@ -161,7 +161,7 @@ def _operator_case(monkeypatch, check, **kwargs):
 
 @requires_rubin
 @pytest.mark.parametrize("layout", ["bshd", "bhsd-contiguous"])
-@pytest.mark.parametrize("bias_form", ["none", "per-cell", "per-key"])
+@pytest.mark.parametrize("bias_form", ["none", "per-cell", "per-key", "fully-masked-rows"])
 def test_operator_dense_layouts_and_additive_bias(monkeypatch, layout, bias_form):
     b, hq, hkv, sq, sk, d, dt = 2, 4, 2, 257, 384, 96, torch.bfloat16
     gen = torch.Generator(device="cpu").manual_seed(3)
@@ -176,12 +176,17 @@ def test_operator_dense_layouts_and_additive_bias(monkeypatch, layout, bias_form
         bias = (torch.randn(1, 1, sq, sk, generator=gen) * 0.5).to("cuda", dt)
     elif bias_form == "per-key":
         bias = (torch.randn(b, 1, 1, sk, generator=gen) * 0.5).to("cuda", dt).expand(b, 1, sq, sk)
+    elif bias_form == "fully-masked-rows":
+        bias = (torch.randn(1, 1, sq, sk, generator=gen) * 0.5).to("cuda", dt)
+        bias[:, :, :64] = float("-inf")  # O = 0 and LSE = -inf: no gradient from these rows
     q64, k64, v64 = (t.double().requires_grad_(True) for t in (q, k, v))
     group = hq // hkv
     scores = q64 @ k64.repeat_interleave(group, 1).transpose(-1, -2) / math.sqrt(d)
     if bias is not None:
         scores = scores + bias.double()
-    o64 = torch.softmax(scores, -1) @ v64.repeat_interleave(group, 1)
+    dead = scores.isneginf().all(-1, keepdim=True)
+    p = torch.softmax(scores.masked_fill(dead, 0.0), -1).masked_fill(dead, 0.0)
+    o64 = p @ v64.repeat_interleave(group, 1)
     want = torch.autograd.grad(o64, (q64, k64, v64), do.double())
     o = torch.empty_like(do).copy_(o64.detach())
     lse = torch.logsumexp(scores.detach(), -1, keepdim=True).float().contiguous()
