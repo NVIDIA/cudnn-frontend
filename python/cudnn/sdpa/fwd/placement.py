@@ -40,6 +40,12 @@ SM100 f16/bf16 row (B200; SM103 runs the same thresholds, not re-measured there)
   8/1 16/2 32/4 16/1 8/2 8/4, b 1-160, KV 1.5k-200k off the tile, pages 16-64): FROST's first plan ran 0.39 of the
   backend's pick at the geomean, worst 0.76; same-plan control spread <= 1.3 %. A second fresh holdout (41 cells, b 4-256,
   KV 1k-160k) ran 0.37, worst 0.49. f16, cc 10.3 and wider groups were not measured and keep the rules below.
+- ``s_q == 1``, PAGED d192 x 128 half on the swap-AB decode tile (cc 10.0 / 10.3, MHA or a group dividing 128, pages >= 16 keys,
+  ``b * h_kv * s_kv >= D192_DECODE_MIN_KV_WORK``; swap_ab ``contract.d192_decline``): LEAD. Train: 52 near_best cells
+  (B200 / GB300 / GB200, page 16) where the tile ran 0.43-0.78 of the backend at or above the bound (one cell 1.06) and
+  0.90-1.42 below it. Pre-registered holdout (2026-12-27, cuDNN 9.30.0.32, CUDA-graph replay; 120 seeded cells, b 1-128, KV 1k-262k,
+  pages 16-128, head pairs outside the train set): the 61 in-domain cells ran 0.634 (B200 1000 W) and 0.665 (GB300) of the backend
+  at the geomean, worst 0.917 / 0.952; the 59 others were unchanged.
 - ``s_q == 1``, PAGED d512 off that envelope (the d512 kernel's PAGED_KV specialization, #1093): the role-split
   prefill tile serves it and loses to the backend's paged decode engine on the FlashInfer shape (B200, public cuDNN
   9.26.0.51, CUDA-graph replay, kernel time, 2026-10-07; b = 8, 64/1 and 64/8 heads, page 16, bf16, mixed KV <= 4096:
@@ -286,6 +292,11 @@ live batch (a per-CTA prologue that fences every declared entry's TMA descriptor
 power-of-two bound, 256, 4096): the owner ran 0.02-0.83 of engine 9 at declared batch >= 256 except a tight 256 declaration
 of 64- / 256-token sequences (1.09-1.14), and 0.94-1.18 at tighter declarations. Leading from 256: worst regret 1.136,
 geomean 1.0095 (engine 9 everywhere: 53.8, 1.77) -> LEAD. Paged K/V was not measured -> the rules below.
+At FlashInfer's loose declarations (``SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV``: S_kv 65536, S_q 128 or 65536) the owner also
+leads below that declared batch. H100 NVL, cuDNN 9.29.0.40 and 9.30.0.38, BF16 bottom-right causal D128, H_q/H_kv 32/8,
+32/32 and 64/8, graph replay, 27 cells per backend of live b 1-32 x S_q 4-2048 x S_kv 512-16384 at the power-of-two
+declared batch: owner first regret geomean 1.020 / 1.008, worst 1.17 / 1.15 (many query rows on MHA or wide heads), against
+engine 9's 1.128 / 1.221 and 1.32 / 1.68. Decode (S_q 1) declarations list no owner plan.
 Behind engine 8, on cuDNN 9.24 only (``SM90_THD_OVERRIDE_ENG8_BACKENDS``), the owner leads at every declared batch as an
 interim that does NOT meet the near-best bar. H200 SXM and H100 SXM, 9.24.0.43, graph replay, 3+3 ABBA, 312 / 324 of 364
 cells (the rest unrun behind an engine-8 fault on a 3.2 GB Q): D64, D128, D192/V128 and D256, MHA and GQA, unmasked and
@@ -293,6 +304,16 @@ causal, BF16 and FP16, live batches of 1-256 sequences of 64-4096 tokens, declar
 1.024 / 1.029 and worst 1.67 / 1.77, against engine 8's 2.84 / 2.83 and 31.2 / 30.2 (it runs mixed 64-4096-token batches
 23-31x slower). The worst cells are 64-129-token sequences, which half-fill the owner's 128-row tile, and batches of one
 to four sequences (2-8 us of fixed cost); no declared fact separates them, so no declared-batch floor helps.
+
+SM100 bf16 nonpaged D128 THD with shape overrides and no total-Q bound (FlashInfer's THD override form) leads on cc 10.0
+up to a declared S_q of ``SM100_THD_OVERRIDE_LEAD_MAX_DECL_S_Q`` at any declared batch, on GQA groups 1 / 4 / 8
+(``SM100_THD_OVERRIDE_LEAD_GROUPS``): the default ran the backend's engine 10 at small declared batches. B200, cuDNN 9.24.0.43,
+9.29.0.40 and 9.30.0.38, bottom-right causal, H_q/H_kv 32/8, 32/32 and 64/8, graph replay, declared S_kv 65536 at the
+power-of-two declared batch and at 4096. Declared S_q 1 (live b 1-128, S_kv 1024-16384, 42 cells per backend): engine 10 ran
+10-180x slower than the device-split single-Q plan (2.7 ms vs 0.12 ms at b 32 x 4096), the same without overrides, and failed to
+build on 9.24; regret of the old default geomean 9.3-9.5, worst 181, -> 1.000. Declared S_q 128 (live S_q 4 / 16, 30 cells):
+engine 10 (engine 8 on 9.24) ran 1.1-8x slower; geomean 1.47-1.55, worst 5.3-6.9 -> 1.000. Prefill declarations (S_q 65536)
+keep their rules: FROST already leads there, and MHA and single 512-token sequences trail engine 10 by 1.07-1.39.
 
 SM90 f16/bf16 nonpaged dense graphs with shape overrides lead on correctness wherever the multi-Q owner serves them
 (D128, D192, D256 on its pinned 128-row tile). Engine 9 stores past the live extent (a
@@ -1214,8 +1235,13 @@ SM100_PAGED_D192X128_FAST_BACKEND_MAX_S_Q = 256
 # live batch (a per-CTA prologue), FROST's multi-Q owner does not. From this declared batch FROST leads.
 SM90_THD_OVERRIDE_LEAD_MIN_DECL_B = 256
 SM90_THD_OVERRIDE_DECL_B_SLOW_ENGINES = (9,)
+# ... and from this declared KV cache (FlashInfer's bound) at any declared batch: engine 9 also pays for the declared extents.
+SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV = 65536
 # Behind engine 8 on these backend versions [lo, hi) FROST leads at every declared batch: an interim below the near-best bar.
 SM90_THD_OVERRIDE_ENG8_BACKENDS = (92400, 92500)
+# SM100 nonpaged D128 THD with shape overrides and no total-Q bound leads up to this declared S_q, on these GQA groups (module docstring).
+SM100_THD_OVERRIDE_LEAD_MAX_DECL_S_Q = 128
+SM100_THD_OVERRIDE_LEAD_GROUPS = (1, 4, 8)
 SM90_BIAS_MIN_S_Q = 32  # biased dense d128 / d256: the smallest query length study sm90_bias_fwd_20261123 timed
 D512_SWA_MIN_S_Q = 128  # d512 sliding-window prefill: measured from this query length ...
 D512_SWA_MIN_KV = 1024  # ... and this cache length (B200 / H100 / Rubin 0.18-0.97, module docstring)
@@ -1495,6 +1521,10 @@ def place(spec, facts, knobs=None) -> str:
         return LEAD
     if _sm100_d512_swap_ab_decode_lead(spec, facts):
         return LEAD
+    if _sm100_d192_swap_ab_decode_lead(spec, facts):
+        return LEAD
+    if _sm100_thd_override_short_q_lead(spec, facts):
+        return LEAD
     measured = placement_table.lookup(spec.name, facts)
     if measured is not None:
         return LEAD if measured else TRAIL
@@ -1516,9 +1546,13 @@ def place(spec, facts, knobs=None) -> str:
         # An explicitly requested alternative has no inherited LEAD claim.
         if knobs is None:
             return TRAIL
-        from .heuristics import select_sm100_d256_geometry
+        from .heuristics import select_sm100_d192_half_geometry, select_sm100_d256_geometry, sm100_d192_swap_ab_geometry
 
-        selected = select_sm100_d256_geometry(facts, knobs.pack_gqa)
+        if sm100_d192_swap_ab_geometry(facts, knobs.pack_gqa) is not None:
+            # D192 / V128 on the swap-AB tile keeps the D192 class's placement (the multi-Q body's verdict).
+            selected = select_sm100_d192_half_geometry(facts, knobs)
+        else:
+            selected = select_sm100_d256_geometry(facts, knobs.pack_gqa)
         if selected.implementation != spec.capabilities.implementation or selected.query_tile != knobs.tile_m:
             return TRAIL
         spec = sm100_legacy_policy_spec()
@@ -2523,7 +2557,7 @@ def _sm90_backend_tile_use(facts) -> float:
 
 def _sm90_thd_override_leads(facts) -> bool:
     if facts.backend_lead_engine in SM90_THD_OVERRIDE_DECL_B_SLOW_ENGINES:
-        return facts.b >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_B
+        return facts.b >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_B or facts.s_kv >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV
     if facts.backend_lead_engine == 8:
         lo, hi = SM90_THD_OVERRIDE_ENG8_BACKENDS
         return lo <= cudnn.backend_version() < hi
@@ -2797,6 +2831,45 @@ def _sm100_d512_swap_ab_decode_lead(spec, facts) -> bool:
         and facts.h_q % facts.h_kv == 0
         and facts.h_q // facts.h_kv <= 16
         and sm100_d512_swap_ab_geometry(facts, True) is not None
+    )
+
+
+def _sm100_d192_swap_ab_decode_lead(spec, facts) -> bool:
+    """Paged half D192 / V128 single-row decode the swap-AB decode tile admits (from its KV-work bound; module docstring):
+    this class leads ahead of the D192 class entries."""
+    from .heuristics import sm100_d192_swap_ab_geometry
+    from .kernels.sm100.d256_f16_contract import SWAP_AB
+
+    return (
+        (spec.name == "sdpa_fwd_prefill_sm100" or spec.capabilities.implementation == SWAP_AB)
+        and facts.s_q == 1
+        and facts.h_kv > 0
+        and sm100_d192_swap_ab_geometry(facts, facts.h_q != facts.h_kv) is not None
+    )
+
+
+def _sm100_thd_override_short_q_lead(spec, facts) -> bool:
+    """Bf16 bottom-right causal D128 THD on cc 10.0 with shape overrides, nonpaged and without a total-Q bound (the device-split
+    single-Q plan), declared at most SM100_THD_OVERRIDE_LEAD_MAX_DECL_S_Q query rows: leads at any declared batch (module docstring)."""
+    from .heuristics import _sm100_f16
+
+    group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
+    return (
+        _sm100_f16(spec.capabilities, facts)
+        and not (spec.capabilities.is_fp8 or spec.capabilities.is_mxfp8)
+        and facts.device_cc == (10, 0)
+        and facts.dtype == cudnn.data_type.BFLOAT16
+        and facts.thd
+        and facts.shape_overrides
+        and not facts.has_paged_kv
+        and facts.max_total_seq_len_q is None
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and 1 <= facts.s_q <= SM100_THD_OVERRIDE_LEAD_MAX_DECL_S_Q
+        and group in SM100_THD_OVERRIDE_LEAD_GROUPS
+        and facts.causal
+        and facts.bottom_right
+        and facts.window_left is None
+        and not (facts.has_sink or facts.right_band_widening or facts.has_epilogue_gate or facts.has_bias or facts.has_dropout)
     )
 
 

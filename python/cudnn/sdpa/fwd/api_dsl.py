@@ -1206,6 +1206,9 @@ class SdpaFwdDsl(APIBase):
         # APPENDED: dense execute-time shape overrides. The kernel reads the live batch and sequence lengths from the bound
         # operands, each at most its declaration. Served by the SM90 multi-Q owner; the lowering sets it on no other adapter.
         dense_bounded: bool = False,
+        # APPENDED: the attn_scale is a device-resident FP32 scalar, read by the kernel at every launch (execute's
+        # attn_scale_tensor): any sign, no host read. Served by SM100 kernels whose compile() takes has_device_scale.
+        device_scale: bool = False,
     ) -> None:
         """Capture the common SDPA operation and tuning contract.
 
@@ -1458,6 +1461,9 @@ class SdpaFwdDsl(APIBase):
         self.kv_scale_th = bool(kv_scale_th)
         self.split_kv_runtime = bool(split_kv_runtime)
         self.dense_bounded = bool(dense_bounded)
+        if device_scale and not isinstance(self, SdpaFwdDslSm100):
+            raise NotImplementedError("a device-resident attn_scale (device_scale) is served by SM100 bodies only")
+        self.device_scale = bool(device_scale)
         # THD Stats declared WITHOUT ragged offsets: per-batch padded (b, s_max, h)
         # rows (FlashInfer's form). The kernel stores per batch; the adapter fills
         # the rows past each sequence's length with -inf, as the backend does.
@@ -3250,6 +3256,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             if getattr(getattr(self, "_selected_kernel", None), "implementation", None) == _SM107_SWAP_AB:
                 # The Rubin swap-AB tile is one D256 envelope; a narrower graph (D192/V128) rides it at its real widths.
                 self.flavor = (256, 256)
+        if self._device_cc in ((10, 0), (10, 3)) and not self._fp8 and self.flavor == (192, 128):
+            from .kernels.sm100.d256_f16_swap_ab.contract import NAME as _SM100_SWAP_AB
+
+            if getattr(getattr(self, "_selected_kernel", None), "implementation", None) == _SM100_SWAP_AB:
+                # The swap-AB tile is one D256 envelope; D192/V128 rides it at its real widths.
+                self.flavor = (256, 256)
         if self.flavor == SM100_NATIVE_D576_SHAPE:
             from cudnn import _pybind_module
 
@@ -3858,7 +3870,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                         _n_chunks > 65535,
                         f"the pair item's chunk index rides the 16-bit batch field of the scheduler payload: ceil(B / n_chunk) = {_n_chunks} > 65535",
                     )
-                self._check_dtype(self.bias_desc, self.q_desc.dtype, name="bias")
+                # The bias read from global memory also loads an FP32 bias; the SMEM-staged forms hold the io dtype only.
+                self._check_dtype(self.bias_desc, [self.q_desc.dtype, torch.float32] if _gmem else self.q_desc.dtype, name="bias")
                 _bd, _bs = tuple(int(x) for x in self.bias_desc.shape), tuple(int(x) for x in self.bias_desc.stride)
                 self._value_error_if(
                     len(_bd) != 4 or _bd[3] != int(s_kv) or _bd[2] not in (1, int(s_qo)) or _bd[0] not in (1, int(b)) or _bd[1] not in (1, int(h_qo)),
@@ -3866,8 +3879,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 )
                 self._value_error_if(_bs[3] != 1, f"bias must have its key dim contiguous (stride 1); got strides {_bs}")
                 self._value_error_if(
-                    any(n > 1 and (s * 2) % 16 for n, s in zip(_bd[:3], _bs[:3])),
-                    f"every live bias stride must be a 16-byte multiple for TMA (S_kv % 8 == 0 for a compact bias); got strides {_bs}",
+                    any(n > 1 and (s * self.bias_desc.dtype.itemsize) % 16 for n, s in zip(_bd[:3], _bs[:3])),
+                    f"every live bias stride must be a 16-byte multiple (S_kv % {16 // self.bias_desc.dtype.itemsize} == 0 for a compact "
+                    f"{self.bias_desc.dtype.itemsize}-byte bias); got strides {_bs}",
                 )
             if self.kv_mask_desc is not None:
                 # A byte mask (the bit word) or the ADDITIVE vector in the io dtype / fp32 (never the other half dtype).
@@ -4370,7 +4384,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 f"S_kv ({s_kv}) is not a multiple of {_SM100_TILE_N}: split-KV needs a padding mask (seq_len_kv) or a causal mask covering the KV tail",
             )
 
-        if self.scale_softmax is None:
+        if self.device_scale:
+            # The kernel multiplies the template's scale by the loaded one, so the template carries scale 1.
+            self._not_implemented_error_if(self._scale_softmax_requested, "a device_scale specialization takes no constructor scale_softmax")
+            self.scale_softmax = 1.0
+        elif self.scale_softmax is None:
             self.scale_softmax = 1.0 / math.sqrt(d_qk)
         self._not_implemented_error_if(self.scale_softmax == 0, _ZERO_SCALE_UNSUPPORTED)
         if self.softmax_scale_prefolded:
@@ -4673,8 +4691,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         S_q x packed-heads rows fit the line's routed envelope -- the 16-wide N
         tile on SM100 / SM103 (config_sm100.D256_DECODE_ROUTED_MAX_Q_ROWS; the
         32-wide tile is issue-bound per CTA and is routed there only for a launch
-        big enough to be HBM-bound, config_sm100.d256_wide_decode_launch), on
-        cc 10.7 also the 32-wide tile in up to two TOKEN UNITS of the
+        big enough to be HBM-bound, config_sm100.d256_wide_decode_launch; D192 /
+        V128 MTP rides it at its real widths up to 64 rows in up to two token units,
+        swap_ab contract.d192_decline), on cc 10.7 also the 32-wide tile in up to two TOKEN UNITS of the
         kernel for a packed MTP step (config_sm107.decode_d256_q_tile; the value
         is the rows of ONE unit); everything else (THD, quantized, larger S_q,
         the pre-folded scale, the fused epilogue gate at split_kv == 1) stays on
@@ -4918,6 +4937,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             ),
             # The bias arms (resident block / streamed ring): a compile-time axis of the d128 file (check_support admitted the operands and the form).
             bias_mode=self._resident_arm_bias_mode(),
+            bias_f32=int(self._resident_arm_bias_mode() == _BIAS_MODE_GMEM and self.bias_desc.dtype == torch.float32),
             kv_mask_form=self._kv_mask_form(),
             # The KV tile width (the TILE_N knob): 128 on every record so far, 64 on the Rubin small tiles (check_support validated it).
             tile_n=self._effective_tile_n(),
@@ -5334,6 +5354,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             self._not_implemented_error_if(
                 self.use_pdl, "use_pdl=True: the packed THD split host carries no programmatic-dependent-launch form; declare use_pdl=False"
             )
+            self._not_implemented_error_if(self.device_scale, "device_scale: the packed THD split host reads a host attn_scale only")
             ps = self._paged_pool_stride(self.k_desc) if self.paged else None
             return dict(
                 has_lse=self.lse_desc is not None,
@@ -5377,6 +5398,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             kw["has_key_mask"] = self.key_mask_desc is not None
         elif self.key_mask_desc is not None:
             raise NotImplementedError(f"{km.__name__}: this kernel carries no key_mask arm")
+        if self.device_scale:
+            if "has_device_scale" not in accepted or not self.runtime_scale_sign:
+                raise NotImplementedError(f"{km.__name__}: this kernel reads no device-resident attn_scale")
+            kw["has_device_scale"] = True
         if "static_lse_strides" in accepted and self.lse_desc is not None and not self.thd and self.split_kv == 1:
             # Plan metadata only. The compiled host retains a generic branch
             # for other legal runtime Stats strides. SM100 D512 half outputs
@@ -5472,6 +5497,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         bias=None,
         kv_mask=None,
         key_mask=None,
+        attn_scale=None,
     ) -> None:
         """Dense (padded) launch through the prepared native binder from this call's
         torch tensors. A split writes the
@@ -5507,6 +5533,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 bias,
                 kv_mask,
                 key_mask,
+                attn_scale,
             )
 
     def _execute_dense_prepared_on_stream(
@@ -5533,6 +5560,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         bias=None,
         kv_mask=None,
         key_mask=None,
+        attn_scale=None,
     ) -> None:
         from cudnn.sdpa.fwd.prepared import bind_dense, bind_dense_split, execute_native_dense_tensors, facts_of_tensor
 
@@ -5588,6 +5616,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 current_stream,
                 scale_softmax_log2,
                 workspace_ptr,
+                **({"attn_scale": attn_scale} if attn_scale is not None else {}),
             )
             if launched is False:
                 self._logger.debug("execute skipped: ragged-Q leg with no addressable token / empty producer")
@@ -5629,6 +5658,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             frame, combine_args = bound
         else:
             frame = bind_dense(spec, facts, current_stream, stream_int, workspace_ptr)
+        if attn_scale is not None:
+            from cudnn.sdpa.fwd.prepared import device_scale_address
+
+            frame[spec.index["attn_scale_ptr"]] = device_scale_address(spec, facts_of_tensor(attn_scale))
         if scale_softmax_log2 != spec.template[spec.index["scale_softmax_log2"]]:
             frame[spec.index["scale_softmax_log2"]] = scale_softmax_log2
         if "inv_scale_softmax" in spec.index:
@@ -5729,11 +5762,16 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         descale_s: Optional[torch.Tensor] = None,
         scale_s: Optional[torch.Tensor] = None,
         key_mask_tensor: Optional[torch.Tensor] = None,
+        attn_scale_tensor: Optional[torch.Tensor] = None,
     ) -> None:
         """Launch the compiled kernel.
 
         ``key_mask_tensor`` (APPENDED): the int32 keep words of a specialization constructed with ``sample_key_mask``;
         required iff the sample was given.
+
+        ``attn_scale_tensor`` (APPENDED): the FP32 one-element device scalar of a ``device_scale`` specialization, read by the
+        kernel at launch (so it may change between CUDA Graph replays); required iff ``device_scale``. ``scale_softmax`` is
+        then not taken.
 
         ``descale_s`` / ``scale_s`` (APPENDED, per-tensor FP8): one-element fp32 device scalars; O is scaled by their
         product, as on the backend engines (1 when omitted). P keeps the kernel's own cast scale.
@@ -5822,6 +5860,18 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             "softmax_scale_prefolded: an execute-time scale_softmax is not applied -- Q already carries attn_scale * log2(e)",
         )
         scale_val = self.scale_softmax if scale_softmax is None else float(scale_softmax)
+        self._value_error_if(
+            (attn_scale_tensor is None) == self.device_scale,
+            "attn_scale_tensor is required by a device_scale specialization and taken by no other",
+        )
+        self._value_error_if(self.device_scale and scale_softmax is not None, "a device_scale specialization takes no host scale_softmax")
+        self._value_error_if(
+            attn_scale_tensor is not None and attn_scale_tensor.is_neg(),
+            "attn_scale_tensor has torch's lazy negative bit set (its storage holds the opposite sign); pass attn_scale_tensor.resolve_neg()",
+        )
+        if self.device_scale:
+            # The kernel multiplies log2(e) by the loaded scale; its sign and zero are handled on the device.
+            scale_val = 1.0
         if self.runtime_scale_sign:
             # A signed runtime scale: the kernel negates S in BMM1 for a negative scale; at 0 it zero-fills Q and runs at
             # scale 1, so S = 0 exactly.
@@ -5997,6 +6047,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 gate=gate,
                 origins=origins,
                 key_mask=key_mask_tensor,
+                attn_scale=attn_scale_tensor,
             )
             return
 
@@ -6034,6 +6085,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             bias=bias_tensor,
             kv_mask=kv_mask_tensor,
             key_mask=key_mask_tensor,
+            attn_scale=attn_scale_tensor,
         )
 
     def _kernel_compile_accepts(self) -> frozenset:
@@ -6281,6 +6333,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         gate=None,
         origins=None,
         key_mask=None,
+        attn_scale=None,
     ):
         """THD / varlen execute (f16 kernels): shared packing + launch.
 
@@ -6326,6 +6379,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             scale_softmax_log2,
             gate=gate,
             key_mask=key_mask,
+            attn_scale=attn_scale,
         )
         if not launched:
             self._logger.debug("execute (THD): no addressable Q token, nothing to do")
