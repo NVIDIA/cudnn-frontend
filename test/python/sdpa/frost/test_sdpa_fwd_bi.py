@@ -1138,8 +1138,17 @@ def test_sm_count_launch_arguments_keep_the_kernel_and_the_bits(d, monkeypatch):
             "dense prefill over paged K/V": _dense(reqs, _full(reqs), d, dtype, page=16),
         }
 
+    persistent = set()
+
     def launch_all():
-        return {(label, run.g.get_plan_name_at_index(p)): run.launch(p) for label, run in runs().items() for p in run.plans}
+        rows = {}
+        for label, run in runs().items():
+            for p in run.plans:
+                name = run.g.get_plan_name_at_index(p)
+                if name.startswith(SWAP) and run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 2:
+                    persistent.add(label)
+                rows[label, name] = run.launch(p)
+        return rows
 
     reference = launch_all()
     loaded = len(template_loader._MODULES)
@@ -1154,6 +1163,7 @@ def test_sm_count_launch_arguments_keep_the_kernel_and_the_bits(d, monkeypatch):
     monkeypatch.setattr(swap_ab, "PERSIST_CTAS_PER_SM", swap_ab.PERSIST_CTAS_PER_SM + 1)
     rerun = launch_all()
     assert any(slots), "no slotted placement was lowered"
+    assert d != 256 or persistent, "no persistent swap-AB plan was lowered"
     assert rerun.keys() == reference.keys()
     for key, rows in rerun.items():
         _assert_rows_equal(reference[key], rows, f"{key[0]}, plan {key[1]}")

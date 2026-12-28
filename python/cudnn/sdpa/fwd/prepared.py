@@ -313,6 +313,20 @@ def _positional_order(api) -> Tuple[Any, Any, List[str]]:
     return raw, compiled, order
 
 
+def _bi_launch_counts(api):
+    """The batch-invariant merged-O slot count and persistent CTA count, launch arguments of a template rendered for them
+    (its ``bi_om_slots`` / ``decode_bi_persist_ctas`` marker). Such a template refuses a zero count: it would reach the
+    slot claim's modulus or launch an empty grid."""
+    params = getattr(getattr(api, "_k_mod", None), "FROST_TEMPLATE_PARAMS", None)
+    slots = int(api._bi_om_slots()) if hasattr(api, "_bi_om_slots") else 0
+    persist = int(getattr(getattr(api, "_selected_kernel", None), "persist_ctas", 0) or 0)
+    if getattr(params, "bi_om_slots", 0) and slots <= 0:
+        raise ValueError("cudnn.sdpa: the batch-invariant merged-O placement needs bi_om_slots > 0")
+    if getattr(params, "decode_bi_persist_ctas", 0) and persist <= 0:
+        raise ValueError("cudnn.sdpa: the batch-invariant persistent split needs bi_persist_ctas > 0")
+    return slots, persist or None
+
+
 def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     """The adapter's plan-time facts as a :class:`ThdLaunchSpec`; NotImplementedError when the
     artifact has no positional entry or the host signature is not the expected shape."""
@@ -414,8 +428,9 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     put("n_splits", 0 if device_split else int(api.split_kv))
     put("split_rows", int(s.split_workspace.rows) if device_split else 0)
     put("split_sm_count", int(api._device_sm_count_for_split()) if device_split else 0)
-    put("bi_om_slots", int(api._bi_om_slots()) if hasattr(api, "_bi_om_slots") else 0)
-    put("bi_persist_ctas", int(getattr(getattr(api, "_selected_kernel", None), "persist_ctas", 0) or 0) or None)
+    slots, persist = _bi_launch_counts(api)
+    put("bi_om_slots", slots)
+    put("bi_persist_ctas", persist)
     put("ragged_q_addr", 0)
     put("ragged_q_div", 1)
     put("seq_q_lens_addr", 0)
@@ -1498,8 +1513,9 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     put("key_mask_ptr", None)
     put("key_mask_strides", (0, 0))
     put("attn_scale_ptr", None)  # a device-scale plan binds it per call (s.has_device_scale)
-    put("bi_om_slots", int(api._bi_om_slots()) if hasattr(api, "_bi_om_slots") else 0)
-    put("bi_persist_ctas", int(getattr(getattr(api, "_selected_kernel", None), "persist_ctas", 0) or 0) or None)
+    slots, persist = _bi_launch_counts(api)
+    put("bi_om_slots", slots)
+    put("bi_persist_ctas", persist)
     # Plans with negate_scores (SM100/SM107/SM120) run at |scale| (#1435): BMM1 negates S, and EVERY per-score constant of the kernel is
     # bound at that one effective positive magnitude -- the exp2 scale and the additive arms' 1 / scale alike.  The bias / additive kv_mask
     # arms fold their operand pre-scale as ``S_raw + bias * inv_scale``; with S_raw = -(Q.K) and inv_scale = 1 / |scale| that is
