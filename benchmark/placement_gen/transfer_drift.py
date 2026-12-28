@@ -23,7 +23,7 @@ TABLE_PATH = "python/cudnn/sdpa/placement_table.py"
 def borrowed(pt):
     """``{borrower key: Entry}`` for every class a part or dtype transfer of ``pt`` lends, resolved by ``pt``'s own lookup."""
     out = {}
-    for key in set(pt.TABLE) | set(pt.TRANSFER_RETAINED):
+    for key in set(pt.TABLE) | set(getattr(pt, "TRANSFER_RETAINED", {})):
         twins = [key[:1] + (part,) + key[2:] for part, (base, _) in pt.PART_TRANSFERS.items() if base == key[1]]
         twins += [t[:2] + (dtype,) + t[3:] for t in [key] + twins for (row, dtype), (src, _) in pt.DTYPE_TRANSFERS.items() if (row, src) == (t[0], t[2])]
         for twin in twins:
@@ -36,6 +36,12 @@ def borrowed(pt):
 def drift(old, new):
     """``[(borrower key, old Entry, new Entry or None)]`` where a borrower ``old`` lent to now resolves differently in ``new``."""
     return sorted(((k, e, new.get(k)) for k, e in old.items() if new.get(k) != e), key=str)
+
+
+def lost(changed, new_pt):
+    """The borrowers of ``changed`` that ``new_pt`` resolves to no entry. ``borrowed`` leaves out a class with its own ``TABLE`` key,
+    so a borrower that gained a direct entry reads as changed to None in ``drift`` without being lost."""
+    return [c for c in changed if new_pt._class_entry(c[0]) is None]
 
 
 def _load(path, name):
@@ -61,16 +67,17 @@ def main(argv):
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
         fh.write(base.stdout)
     try:
-        changed = drift(borrowed(_load(fh.name, "_placement_base")), borrowed(_load(os.path.join(root, TABLE_PATH), "_placement_head")))
+        head = _load(os.path.join(root, TABLE_PATH), "_placement_head")
+        changed = drift(borrowed(_load(fh.name, "_placement_base")), borrowed(head))
     finally:
         os.unlink(fh.name)
     for key, was, now in changed:
         print(f"{key}: {was} -> {now}")
-    lost = [c for c in changed if c[2] is None]
-    print(f"{len(changed)} borrower(s) changed against {ref}, {len(lost)} left with no entry")
-    if lost_only and lost:
+    gone = lost(changed, head)
+    print(f"{len(changed)} borrower(s) changed against {ref}, {len(gone)} left with no entry")
+    if lost_only and gone:
         print("Keep each replaced lent entry in TRANSFER_RETAINED, or time the borrower and add the new study to its transfer.")
-    return 1 if (lost if lost_only else changed) else 0
+    return 1 if (gone if lost_only else changed) else 0
 
 
 if __name__ == "__main__":
