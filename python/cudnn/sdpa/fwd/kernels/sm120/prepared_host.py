@@ -100,6 +100,13 @@ def _operands(
     return q, k, v, o, lse, sinks, q_lens, kv_lens, thd_q_lens, thd_kv_lens, n_ctas
 
 
+def _attn_scale_kw(attn_scale_ptr):
+    """The kernel keyword of a device-resident FP32 attn_scale (none when the plan has no device scale)."""
+    if attn_scale_ptr is None:
+        return {}
+    return {"attn_scale": cute.make_tensor(attn_scale_ptr, cute.make_layout((1,), stride=(1,)))}
+
+
 @cute.jit
 def host(
     q_ptr: cute.Pointer,
@@ -133,6 +140,7 @@ def host(
     thd_origin_ptrs,
     thd_origin_caps,
     thd_origin_specs: cutlass.Constexpr,
+    attn_scale_ptr: Optional[cute.Pointer],
     stream: cuda_driver.CUstream,
     split_partials: cutlass.Constexpr[bool] = False,
 ):
@@ -186,6 +194,7 @@ def host(
         n_ctas,
         stream,
         prepared=True,
+        **_attn_scale_kw(attn_scale_ptr),
         **({"thd_origins": origins, "thd_origin_specs": thd_origin_specs} if cutlass.const_expr(thd_origin_specs is not None) else {}),
     )
 
@@ -228,6 +237,7 @@ def paged_host(
     thd_origin_ptrs,
     thd_origin_caps,
     thd_origin_specs: cutlass.Constexpr,
+    attn_scale_ptr: Optional[cute.Pointer],
     stream: cuda_driver.CUstream,
     split_partials: cutlass.Constexpr[bool] = False,
     kernel_shared: cutlass.Constexpr = None,
@@ -296,6 +306,7 @@ def paged_host(
             n_ctas,
             stream,
             prepared=True,
+            **_attn_scale_kw(attn_scale_ptr),
             **({"thd_origins": origins, "thd_origin_specs": thd_origin_specs} if cutlass.const_expr(thd_origin_specs is not None) else {}),
             block_table=table,
             block_table_v=table_v,
@@ -319,6 +330,7 @@ def paged_host(
             n_ctas,
             stream,
             prepared=True,
+            **_attn_scale_kw(attn_scale_ptr),
             **({"thd_origins": origins, "thd_origin_specs": thd_origin_specs} if cutlass.const_expr(thd_origin_specs is not None) else {}),
             block_table=table,
             block_table_v=table_v,
@@ -342,6 +354,7 @@ def paged_host(
             n_ctas,
             stream,
             prepared=True,
+            **_attn_scale_kw(attn_scale_ptr),
             **({"thd_origins": origins, "thd_origin_specs": thd_origin_specs} if cutlass.const_expr(thd_origin_specs is not None) else {}),
             block_table=table,
             block_table_v=table_v,
@@ -448,6 +461,7 @@ def thd_split_host(
     thd_origin_ptrs,
     thd_origin_caps,
     thd_origin_specs: cutlass.Constexpr,
+    attn_scale_ptr: Optional[cute.Pointer],
     stream: cuda_driver.CUstream,
 ):
     """THD split: the tile writes compact ``[split, token, head, D]`` partials (O dtype, natural-log
@@ -485,6 +499,7 @@ def thd_split_host(
         thd_origin_ptrs,
         thd_origin_caps,
         thd_origin_specs,
+        attn_scale_ptr,
         stream,
         split_partials=True,
     )
@@ -549,6 +564,7 @@ def thd_split_paged_host(
     thd_origin_ptrs,
     thd_origin_caps,
     thd_origin_specs: cutlass.Constexpr,
+    attn_scale_ptr: Optional[cute.Pointer],
     stream: cuda_driver.CUstream,
 ):
     """:func:`thd_split_host` over paged K/V."""
@@ -590,6 +606,7 @@ def thd_split_paged_host(
         thd_origin_ptrs,
         thd_origin_caps,
         thd_origin_specs,
+        attn_scale_ptr,
         stream,
         split_partials=True,
     )
@@ -1049,6 +1066,7 @@ def compile_host(
     thd_origin_specs=None,
     bias_dtype=None,
     kernel_shared=None,
+    has_device_scale=False,
 ):
     """Compile one pointer entry with Int64 stride leaves and a fixed head geometry. ``kernel_shared`` (appended) is
     :func:`paged_host`'s shared-K/V tile, dispatched per call."""
@@ -1065,6 +1083,8 @@ def compile_host(
     fp8 = output_dtype is not None
     if bias_dtype is not None and (fp8 or getattr(kernel, "page_size", 0) or thd_origin_specs is not None):
         raise NotImplementedError("SM120 additive bias requires dense unpaged FP16/BF16 without THD origins")
+    if has_device_scale and (fp8 or bias_dtype is not None):
+        raise NotImplementedError("SM120 device attn_scale: the plain FP16/BF16 hosts only")
     if kernel_shared is not None and (fp8 or thd_split or bias_dtype is not None or not getattr(kernel, "page_size", 0)):
         raise ValueError("SM120 shared K/V: the plain paged pointer host only")
     strides = (cutlass.Int64(0),) * 3
@@ -1135,6 +1155,8 @@ def compile_host(
         (cutlass.Int64(0),) * 5 if thd_origin_specs is not None else None,
         thd_origin_specs,
         *((ptr(bias_dtype), strides, (cutlass.Int32(0), cutlass.Int32(0))) if bias_dtype is not None else ()),
+        # attn_scale_ptr: the plain half hosts' slot (a device-resident attn_scale); absent from the bias and FP8 hosts.
+        *((ptr(cutlass.Float32, 4) if has_device_scale else None,) if not (fp8 or bias_dtype is not None) else ()),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         *((False, kernel_shared) if kernel_shared is not None else ()),
         options="--enable-tvm-ffi",

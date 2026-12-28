@@ -3575,6 +3575,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if ga.device_scale(facts) and (facts.has_bias or facts.has_kv_mask):
             # The additive arms fold 1 / attn_scale on the host.
             return "a device-resident attn_scale is not wired with the bias / kv_mask arms"
+        if ga.device_scale(facts) and _mixed_fp8_kv(capabilities, facts):
+            return "a device-resident attn_scale is not wired with FP8 K/V under half Q"
 
     if facts.has_score_max or facts.has_score_sum_exp:
         if facts.thd and not capabilities.score_stats_thd:
@@ -6208,7 +6210,7 @@ def _sm120_f16_general_spec() -> EngineSpec:
     from .kernels.sm120.f16_general.contract import QUERY_TILES
     from .kernels.sm120.f16_general import host
 
-    return _sm120_explicit_spec(
+    spec = _sm120_explicit_spec(
         _sm120_spec(),
         _SM120_F16_GENERAL,
         _SM120_HALF_EXACT_SHAPES - {_SM120_D256},
@@ -6216,6 +6218,8 @@ def _sm120_f16_general_spec() -> EngineSpec:
         host.lower,
         packed_hn_stats_override=host.PACKED_HN_STATS_OVERRIDE,
     )
+    # The general body loads a device-resident attn_scale (sm120/_common.device_scale_terms); the other SM120 bodies do not.
+    return replace(spec, capabilities=replace(spec.capabilities, device_scale=True))
 
 
 def _sm120_bi_spec() -> EngineSpec:
@@ -6240,6 +6244,7 @@ def _sm120_bi_spec() -> EngineSpec:
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
     )
     return EngineSpec(
         _sm120_bi_owner.NAME,
