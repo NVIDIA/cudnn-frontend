@@ -160,10 +160,9 @@ class CfgD256:
     HALF_FUSED_CORR_SPLIT_P: int = 0
 
     # The SM100 batch-invariant class (d256_f16_lookahead/batch_invariant.py): BI_CHUNK_TILES-tile absolute chunks merged
-    # into a global scratch of BI_OM_SLOTS slots, each claimed by one CTA for its lifetime (bi_lock_words). 0 = off.
+    # into a global scratch of slots, each claimed by one CTA for its lifetime (bi_lock_words); the slot count is a launch argument.
     BI: int = 0
     BI_CHUNK_TILES: int = 0
-    BI_OM_SLOTS: int = 0
     # The split's chunks per CTA pair (> 1: a walk storing each chunk raw at its own partial). Append-only.
     BI_WALK_CHUNKS: int = 1
 
@@ -278,7 +277,6 @@ def _bi_fields(params: TemplateParams) -> dict:
     return dict(
         BI=1,
         BI_CHUNK_TILES=chunk_tiles(256),
-        BI_OM_SLOTS=int(params.bi_om_slots),
         BI_WALK_CHUNKS=int(params.bi_walk_chunks),
         KEY_MASK=int(params.key_mask),
     )

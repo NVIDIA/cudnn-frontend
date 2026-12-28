@@ -80,9 +80,8 @@ class CfgD256DecodeBI(CfgD256Decode):
     GATHER_WARPS: int = 0
     # Absolute chunks per split CTA of the direct grid.
     BI_CPC: int = 1
-    # The persistent split (KV_CHUNK_SPLIT=2) and its fixed CTA count; 0 = the direct grid.
+    # The persistent split (KV_CHUNK_SPLIT=2); its fixed CTA count is a launch argument. 0 = the direct grid.
     BI_PERSIST: int = 0
-    BI_PERSIST_CTAS: int = 0
     # Under PDL, release the dependent fixup after the prologue (1) or at grid exit (0).
     PDL_EARLY_RELEASE: int = 0
     # Per-tensor FP8 K/V (E4M3 = 0 / E5M2 = 1; -1 = half): CONVERT_WARPS warps behind the TMA warp widen the RAW_STAGES raw

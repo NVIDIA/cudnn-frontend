@@ -391,7 +391,8 @@ class TemplateParams:
     # single-Q (D64 / D128) and D256 lookahead bodies; _validate_params refuses it elsewhere. 0 renders every record
     # byte-identically.
     batch_invariant: int = 0
-    # The batch-invariant D256 prefill's merged-O scratch: one slot per SM (the device's SM count); 0 elsewhere.
+    # 1 = a batch-invariant slotted merged-O placement (D128 2-Q, D256 lookahead); 0 elsewhere. The slot count is a launch
+    # argument, so the record stays the same across SM counts.
     bi_om_slots: int = 0
     # FP8 K/V's per-tensor V descale (APPENDED; the graph's descale_v): 1 = the host takes an FP32 ``o_scale`` that multiplies
     # O before its one rounding. Read by the SM100 half single-Q body over mixed FP8 K/V only; 0 renders every record

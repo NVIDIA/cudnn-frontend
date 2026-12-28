@@ -177,11 +177,10 @@ class CfgD128:
     PAGED_KV: int = 0
     PAGE_SIZE: int = 0
     DTYPE_KV: int = -1
-    # The batch-invariant class's 2-Q placement (batch_invariant.py): the absolute chunk in tiles and the merged-O scratch's
-    # slot count (one per SM of the build device); 0 = off.
+    # The batch-invariant class's 2-Q placement (batch_invariant.py): the absolute chunk in tiles; 0 = off. The merged-O
+    # scratch's slot count is a launch argument.
     BI: int = 0
     BI_CHUNK_TILES: int = 0
-    BI_OM_SLOTS: int = 0
     # Mixed FP8 K/V (half Q): a fifth warpgroup widens raw FP8 K/V slots (RAW_STAGES per side) into the half ring.
     CONVERT_WARPS: int = 0
     CONVERT_WARP_BASE: int = 0
@@ -563,7 +562,6 @@ class CfgD64:
     # The batch-invariant class (CfgD128's fields): D64 runs the prefill-optimized class only.
     BI: int = 0
     BI_CHUNK_TILES: int = 0
-    BI_OM_SLOTS: int = 0
 
 
 def _validate_cfg_d64(cfg: CfgD64) -> None:
