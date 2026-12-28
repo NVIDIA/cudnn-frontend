@@ -5896,15 +5896,16 @@ def test_gdp_direct_graph_refuses_output_declarations_that_are_not_the_calls(bac
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("call", ["slot", "window", "one token", "span", "past 8192", "stateless", "pool", "train_states"])
 def test_gdp_call_invariant_plans_refuse_an_output_of_another_element_type_before_a_launch(backend, monkeypatch, call):
-    """The ``O`` that ``graph.gdp`` returns carries no element type, and every ``call_invariant`` plan holds the buffer
-    bound to it to the type the kernels write, q's.  A float16 or int16 ``O`` under bfloat16 rows (the same width)
-    and a bare address, which states no type, raise by name before a kernel runs, as a torch tensor, a DLPack object
-    and an array interface object, on a graph's first execute and after it has run: the slot rows, the pool, every
-    other operand and the elements around each keep their bytes.  (A launch that was already compiled refused the
-    16-bit ``O``, on a slot call behind the kernel that writes the slot rows; one compiled by that execute took the
-    type as the output's, stored q's bits under it and refused q's type from then on.)  The pool of a slot or span
-    call bound again as ``final_state`` by its address runs, and the graph bound as declared, ``O`` as a torch
-    tensor or a DLPack object, returns the op's bytes."""
+    """Every ``call_invariant`` plan holds the buffer bound to ``O`` to the type the kernels write, q's, whatever
+    type the graph gives the port.  On the untyped ``O`` that ``graph.gdp`` returns, a float16 or int16 buffer under
+    bfloat16 rows (the same width) and a bare address, which states no type, raise by name before a kernel runs, as
+    a torch tensor, a DLPack object and an array interface object, on a freshly built graph and on one that has run.
+    So does every buffer on an ``O`` declared float16 on its port (the pack reads a 16-bit buffer as the port's
+    type) and a float32 buffer or a bare address on a typed graph context, which gives the port float32.  The slot
+    rows, the pool, every other operand and the elements around each keep their bytes.  The graph bound as declared,
+    ``O`` as a torch tensor or a DLPack object, the same binding on the typed context, a float16 buffer on an ``O``
+    declared bfloat16, and the pool of a slot or span call bound again as ``final_state`` by its address return the
+    op's bytes."""
     from cudnn.linear_attention.frost import gdn_engine
 
     held = recorded_graph(monkeypatch)
@@ -5942,9 +5943,13 @@ def test_gdp_call_invariant_plans_refuse_an_output_of_another_element_type_befor
     monkeypatch.setattr(gdn_engine.CompiledGdn, "run", lambda self, *args, **rest: launched.append(1) or inner(self, *args, **rest))
     producers = slot_producers()
     o_shape = tuple(views["O"].shape)
-    cells = [("O", torch.ones(o_shape, dtype=torch.float16, device="cuda"), kind) for kind in producers]
-    cells += [("O", torch.ones(o_shape, dtype=torch.int16, device="cuda"), kind) for kind in ("torch", "dlpack")]
-    cells.append(("O", torch.ones(o_shape, dtype=torch.bfloat16, device="cuda"), "address"))
+    none = " (the pack reads no element type from its producer)"
+    by_port = " (its port carries that type, and the pack reads a buffer of that width as it)"
+    untyped = [(torch.float16, kind, ", not float16") for kind in producers]
+    untyped += [(torch.int16, "torch", ", not int16"), (torch.int16, "dlpack", none), (torch.bfloat16, "address", none)]
+    as_half = [(dtype, kind, ", not float16" + by_port) for dtype in (torch.float16, torch.bfloat16) for kind in ("torch", "dlpack")]
+    on_context = [(torch.float32, "torch", ", not float32" + by_port), (torch.bfloat16, "address", None)]
+    fresh = lambda **how: lambda: redeclared_gdp_graph(held, **how)[:2]  # noqa: E731
 
     def reset():
         for name in wrote:
@@ -5952,38 +5957,46 @@ def test_gdp_call_invariant_plans_refuse_an_output_of_another_element_type_befor
             views[name].copy_(first) if first is not None else views[name].fill_(9.0)
         return {name: store.clone() for name, store in stores.items()}
 
-    def refusals(stage, built):
+    def refusals(stage, target, cells):
         kept = reset()
-        for port, tensor, kind in cells:
-            store, view = guarded(tensor)
+        for dtype, kind, stated in cells:
+            store, view = guarded(torch.ones(o_shape, dtype=dtype, device="cuda"))
             was = store.clone()
             bound = int(view.data_ptr()) if kind == "address" else producers[kind](view)
-            target = redeclared_gdp_graph(held)[:2] if built is None else built
-            stated = " (the pack reads no element type from its producer)" if kind == "address" else ""  # nor from an int16 capsule
-            with pytest.raises(ValueError, match=re.escape(f"{port} must have its declared element type{stated}")):
-                execute_redeclared(*target, {**views, port: bound})
-            assert not launched, f"{stage}, {port} as {tensor.dtype} through {kind}: a launch ran"
-            assert_bitwise(f"{stage}: the buffer bound as {port} ({tensor.dtype}, {kind}) and the elements around it", store, was)
+            text = "O must have q's element type, bfloat16" + ("" if stated is None else stated + "$")
+            with pytest.raises(ValueError, match=re.escape(text).replace("\\$", "$")):
+                execute_redeclared(*target(), {**views, "O": bound})
+            assert not launched, f"{stage}, O as {dtype} through {kind}: a launch ran"
+            assert_bitwise(f"{stage}: the buffer bound as O ({dtype}, {kind}) and the elements around it", store, was)
             for name, kept_store in kept.items():
-                assert_bitwise(f"{stage}: {name} and the elements around it after {port} as {tensor.dtype} through {kind}", stores[name], kept_store)
+                assert_bitwise(f"{stage}: {name} and the elements around it after O as {dtype} through {kind}", stores[name], kept_store)
 
-    def served(stage, bound):
+    def served(stage, target, bound, o=None):
         kept = reset()
-        execute_redeclared(graph, ports, bound)
+        execute_redeclared(*target, bound)
         assert launched, stage
         launched.clear()
         for name in wrote:
-            assert_bitwise(f"{stage}: {name} against the op's call", views[name], operands[name])
+            got = o.view(torch.bfloat16) if o is not None and name == "O" else views[name]
+            assert_bitwise(f"{stage}: {name} against the op's call", got, operands[name])
         for name, store in stores.items():
             assert_bitwise(f"{stage}: the elements around {name}", torch.cat([store[:64], store[-64:]]), torch.cat([kept[name][:64], kept[name][-64:]]))
 
-    refusals("a graph's first execute", None)
-    served("the graph as the call declares it", views)
-    served("O as a DLPack object", {**views, "O": producers["dlpack"](views["O"])})
-    refusals("a graph that has run", (graph, ports))
+    built = graph, ports
+    refusals("a freshly built graph", fresh(), untyped)
+    served("the graph as the call declares it", built, views)
+    served("O as a DLPack object", built, {**views, "O": producers["dlpack"](views["O"])})
+    refusals("a graph that has run", lambda: built, untyped)
+    refusals("O declared float16 on its port", fresh(types={"O": cudnn.data_type.HALF}), as_half)
+    refusals("a typed graph context", fresh(typed=True), on_context)
+    served("a typed graph context, O in q's type", fresh(typed=True)(), views)
+    half_store, half = guarded(torch.ones(o_shape, dtype=torch.float16, device="cuda"))
+    edges = torch.cat([half_store[:64], half_store[-64:]]).clone()
+    served("a float16 buffer on an O declared bfloat16", fresh(types={"O": cudnn.data_type.BFLOAT16})(), {**views, "O": half}, o=half)
+    assert_bitwise("the elements around the float16 buffer", torch.cat([half_store[:64], half_store[-64:]]), edges)
     if slots:
-        served("the pool bound again as final_state by its address", {**views, "final_state": int(views["initial_state"].data_ptr())})
-    served("the graph behind the refusals", views)
+        served("the pool bound again as final_state by its address", built, {**views, "final_state": int(views["initial_state"].data_ptr())})
+    served("the graph behind the refusals", built, views)
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -6757,7 +6770,7 @@ def test_gdp_call_invariant_plans_refuse_smaller_buffers_and_other_shapes(backen
     o_slots = next(tensor for tensor in held["pack"].values() if tuple(tensor.shape) == (8300, case.HO, case.V))
     with pytest.raises(ValueError, match="O must be bound as"):
         execute_recorded(held, [(o_slots, o_slots[:8000])])
-    with pytest.raises(ValueError, match="O must have its declared element type"):
+    with pytest.raises(ValueError, match="O must have q's element type, bfloat16"):
         execute_recorded(held, [(o_slots, torch.ones(tuple(o_slots.shape), dtype=torch.uint8, device="cuda"))])
     assert bool((small == SLOT_FILL).all()) and torch.equal(pool, kept[0]) and torch.equal(chunk, kept[1])
 
@@ -6778,7 +6791,7 @@ def test_gdp_call_invariant_plans_refuse_smaller_buffers_and_other_shapes(backen
         with pytest.raises(ValueError, match="final_state must have its declared element type"):
             execute_recorded(held, [(final, final.bfloat16())])
         as_int16 = torch.ones(tuple(o.shape), dtype=torch.int16, device="cuda")
-        with pytest.raises(ValueError, match="O must have its declared element type"):  # q's type, not its width alone
+        with pytest.raises(ValueError, match="O must have q's element type, bfloat16"):  # q's type, not its width alone
             execute_recorded(held, [(o, as_int16)])
         assert bool((as_int16 == 1).all())
         (port,) = [port for port, tensor in held["pack"].items() if tensor is o]
@@ -8602,7 +8615,7 @@ def test_gdp_open_chunk_pool_strides_of_an_axis_of_one_element_do_not_count(back
         o = next(t for t in recorded["pack"].values() if t.dtype == torch.bfloat16 and tuple(t.shape) == (rows_out, case.HO, case.V))
         half = torch.ones(tuple(o.shape), dtype=torch.float16, device="cuda")
         held = dense.clone(), chunk.clone()
-        with pytest.raises(ValueError, match="O must have its declared element type"):
+        with pytest.raises(ValueError, match="O must have q's element type, bfloat16"):
             execute_recorded(recorded, [(o, half)])
         assert bool((half == 1).all()) and torch.equal(dense, held[0]) and torch.equal(chunk, held[1]), f"{route}: a refused output writes nothing"
 
