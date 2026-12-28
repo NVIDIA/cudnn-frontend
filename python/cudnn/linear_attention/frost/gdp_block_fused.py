@@ -50,8 +50,10 @@ from C++ and skip this module's Python, the checks included -- a call whose oper
 differently than the recorded one runs the Python again.  No forward reads a device value on the host (the backward
 of a stateless call reads ``cu_seqlens``).
 
-No DSL import at module level: the kernels are imported inside :meth:`GdpBlockFused.compile`, behind the version and
-architecture gates.  The binding checks (:func:`check_binding`) run before every compile and every launch.
+No DSL import at module level: the kernels are imported by a call or by :meth:`GdpBlockFused.compile`, behind the version
+and architecture gates.  The binding checks (:func:`check_binding`) run before every compile and every launch.
+:meth:`GdpBlockFused.compile` runs the call its operands describe with every launch left out, so it builds what that
+call builds (the block's launches, the recurrence's plan and its launches) and the call behind it compiles nothing.
 
 Not served (typed declines): an odd head count or one outside 2 .. 80, a part outside compute capability 10.x, a
 ``conv_state`` of more than 23 rows, the output mask, a quantized output, the backward of a call on slots.
@@ -814,10 +816,10 @@ class GdpBlockFused:
         check_binding(self.heads, *operands, device=self.device)
         return self._saved_rows(saved, operands)
 
-    def _span(self, x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out, saved, open_piece):
-        """A span call: its checks in front of the launcher, the launched call, and the version bumps of what it wrote."""
-        import torch
-
+    def _span_operands(
+        self, x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out, saved, open_piece
+    ):
+        """The checks of a span call in front of the launcher; returns its operands, carry, ``out``, saved rows and sequences."""
         if open_chunk is not None or state_indices is not None:
             raise TypeError(f"{NAME}: a span call (open_piece) takes {', '.join(SPAN_NAMES)} and neither open_chunk nor state_indices")
         if out is None:
@@ -835,6 +837,13 @@ class GdpBlockFused:
             raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built for {self.device}")
         if seqs > MAX_SPAN_SEQUENCES:
             raise ValueError(f"{NAME}: a span call serves 1 to {MAX_SPAN_SEQUENCES} sequences, got {seqs}")
+        return operands, carried, out, rows, seqs
+
+    def _span(self, *call):
+        """A span call: its checks in front of the launcher, the launched call, and the version bumps of what it wrote."""
+        import torch
+
+        operands, carried, out, rows, seqs = self._span_operands(*call)
         if torch.cuda.is_current_stream_capturing():  # a table of the capture's own: the graph fills it on every replay
             rows_of = torch.arange(seqs, dtype=torch.int32, device=self.device)
         else:
@@ -843,7 +852,7 @@ class GdpBlockFused:
                 torch.cuda.synchronize(self.device)
                 self._rows_of = table
             rows_of = self._rows_of[:seqs]
-        written = (out, state, conv_state, open_piece, *rows)
+        written = (out, carried[0], carried[1], carried[3], *rows)
         _phase.at = None
         try:
             with device_context(self.device_index):
@@ -872,47 +881,69 @@ class GdpBlockFused:
         out=None,
         saved=None,
         num_accepted_tokens=None,
+        open_piece=None,
     ) -> None:
-        """Validate (typed declines, on every call), gate the DSL and compile the block's two launches for the operands'
-        dtypes.  Launches nothing and writes no operand; the recurrence compiles on the first call of a shape, as the
-        op does."""
+        """Validate (the typed declines of the call these operands describe, on every call), gate the DSL and build what
+        that call builds: the block's two launches, the recurrence's plan for the call's shape and the launches that
+        plan runs.  Launches nothing and writes no operand, so the same call behind it compiles nothing.  The operands
+        select the call as they do for a call: a stateless call, a call on slots, a window call (``num_accepted_tokens``)
+        or a span call (``open_piece``); no value of an operand is read (only its metadata and address), and the scratch
+        rows of a call of that size are allocated and dropped.  A later call of another shape builds its plan, and one
+        whose shape takes another path of the recurrence (one token per sequence, a window call, slot rows of the long
+        size, a stateless call past 8192 rows, a window call of many tokens, another sequence count at few heads)
+        compiles that path's launch, on its first call: compile once per kind and size class of call a server makes.
+        Not seen here: the two refusals torch raises while a stateless call records its graph (an ``out`` view or an
+        inference operand autograd cannot take), the backward of such a call, the table the first span call makes,
+        and another thread's cuDNN handle."""
         import torch
 
-        if state is None and out is None:
-            out = self._stateless_out(x)
-        operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
-        if state is None:
-            _refuse_out_grad(out)
-        if saved is not None:
-            if state is not None:
+        from cudnn import cpp_launcher
+
+        heads, index = self.heads, self.device_index
+        if open_piece is not None:
+            if num_accepted_tokens is not None:
+                raise TypeError(f"{NAME}: num_accepted_tokens are the counts of a window call on slots; a span call (open_piece) takes none")
+            operands, carried, out, rows, seqs = self._span_operands(
+                x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out, saved, open_piece
+            )
+            rows_of = torch.empty(seqs, dtype=torch.int32, device=self.device)  # nothing launches, so the table is not read
+            call = lambda: span_call(*operands, *carried, rows_of, out, heads, index, *rows)  # noqa: E731
+            checked = (*operands, None, None, None, None, None, out)
+            counts = None
+        elif state is not None:  # a call on slots
+            checked = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
+            if saved is not None:
                 raise NotImplementedError(f"{NAME}: saved is written by a stateless call only; a call on slots keeps no intermediate rows")
-            check_binding(self.heads, *operands, device=self.device)
-            self._saved_rows(saved, operands)
-        check_support(self.heads, *operands, device=self.device, num_accepted_tokens=num_accepted_tokens)
+            counts = num_accepted_tokens
+            _refuse_grad(checked)
+            given = () if counts is None else (counts,)
+            call = lambda: block_call(*checked, heads, index, *given)  # noqa: E731
+        else:
+            if out is None:
+                out = self._stateless_out(x)
+            checked = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
+            counts = num_accepted_tokens
+            if any(operand is not None for operand in checked[7:11]) or counts is not None:
+                check_binding(heads, *checked, device=self.device, num_accepted_tokens=counts)  # declined by name, as by the call
+            _refuse_lazy_negative((name, t) for name, t in zip(OPERAND_NAMES, checked) if isinstance(t, torch.Tensor))
+            differentiated = torch.is_grad_enabled() and any(isinstance(t, torch.Tensor) and t.requires_grad for t in checked[:6])
+            _refuse_out_grad(out)
+            rows = () if saved is None else self._saved_fields(saved, checked)
+            if differentiated and index >= 0:
+                check_binding(heads, *checked, device=self.device)
+                if out.is_inference() and not torch.is_inference_mode_enabled():
+                    raise NotImplementedError(f"{NAME}: out is an inference tensor, which a call that records a graph cannot write outside inference mode")
+            call = lambda: stateless_call(*(t.detach() for t in checked[:6]), out, heads, index, *rows)  # noqa: E731
+        check_support(heads, *checked, device=self.device, num_accepted_tokens=counts)
         msg = _dsl_error(torch.cuda.get_device_capability(self.device))
         if msg is not None:
             raise NotImplementedError(msg)
-        from .kernel import gdp_block_f16 as kernels
-
-        h = self.heads
-        rows = dict(
-            q=torch.empty(1, h, KEY_DIM, dtype=torch.bfloat16, device=self.device), k=torch.empty(STEPS, h, KEY_DIM, dtype=torch.bfloat16, device=self.device),
-            v=torch.empty(STEPS, h, VALUE_DIM, dtype=torch.bfloat16, device=self.device), gate=torch.empty(1, h, device=self.device), beta=torch.empty(STEPS, h, device=self.device),
-            cu_safe=torch.empty(cu_seqlens.shape[0], dtype=torch.int32, device=self.device),
-        )  # fmt: skip
-        window = num_accepted_tokens is not None
-        buffers = dict(
-            x=x, cu_seqlens=cu_seqlens, positions=positions, state_indices=state_indices, conv_weight=conv_weight, conv_state=conv_state,
-            a_log=A_log, dt_bias=dt_bias, norm_weight=norm_weight, out=out, state=state, o=out, open_chunk=open_chunk,
-            accepted=num_accepted_tokens if window else rows["cu_safe"], kept=rows["cu_safe"], **rows,
-        )  # fmt: skip
-        stateless = state is None
-        if stateless:
-            read = [t.detach() for t in (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight)]
-            buffers = stateless_buffers(*read, out, h, 1, self.device)
-        with device_context(self.device):
-            stream = torch.cuda.current_stream(self.device).cuda_stream
-            kernels.build_block(buffers, heads=h, device=self.device_index, stream=stream, stateless=stateless, window=window)
+        _phase.at = None
+        try:
+            with device_context(index), torch.no_grad(), cpp_launcher.building():
+                call()
+        finally:
+            _phase.at = None
 
     def __call__(
         self,

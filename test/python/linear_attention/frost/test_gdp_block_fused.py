@@ -777,6 +777,304 @@ def test_a_span_call_repeated_past_the_launcher_threshold_follows_its_carry():
         assert bits_equal(span(model, x[at : at + 64], [64], [at], carry), one[at : at + 64]), at
 
 
+def decline_of(run):
+    """``(type, message)`` of what ``run`` raises; ``None`` when it returns."""
+    try:
+        run()
+    except Exception as error:  # noqa: BLE001
+        return type(error), str(error)
+    return None
+
+
+def compile_cases():
+    """name -> a change of one call's ``(positional, keyword)``: the calls the host checks decline, of every kind of call."""
+
+    def stateless(p, k):
+        for name in SLOT_NAMES[:5]:
+            del k[name]
+
+    def span(p, k):
+        conv = entry.conv_channels(6)
+        del k["open_chunk"], k["state_indices"]
+        k.update(state=torch.zeros(1, 6, V, K), conv_state=torch.zeros(1, entry.TAPS - 1, conv, dtype=torch.bfloat16), open_piece=torch.zeros(1, 6, 256, K))
+
+    def after(first, then):
+        return lambda p, k: (first(p, k), then(p, k))
+
+    cases = {"served operands": lambda p, k: None, "stateless": stateless, "span": span}
+    for name, (operand, change, _) in mutations().items():
+        cases[name] = lambda p, k, operand=operand, change=change: (p if operand in p else k).__setitem__(operand, change(p, k))
+    cases.update(
+        {
+            "window counts": lambda p, k: k.update(num_accepted_tokens=torch.ones(1, dtype=torch.int32)),
+            "window counts int64": lambda p, k: k.update(num_accepted_tokens=torch.ones(1, dtype=torch.int64)),
+            "window counts of another length": lambda p, k: k.update(num_accepted_tokens=torch.ones(2, dtype=torch.int32)),
+            "saved on slots": lambda p, k: k.update(saved=saved_record(6, 5)),
+            "x requires grad": lambda p, k: p.update(x=p["x"].clone().requires_grad_(True)),
+            "state with the lazy negative bit": lambda p, k: k.update(state=torch._neg_view(k["state"])),
+            "stateless with one slot operand": lambda p, k: k.update(state=None),
+            "stateless with window counts": after(stateless, lambda p, k: k.update(num_accepted_tokens=torch.ones(1, dtype=torch.int32))),
+            "stateless x requires grad": after(stateless, lambda p, k: p.update(x=p["x"].clone().requires_grad_(True))),
+            "stateless out requires grad": after(stateless, lambda p, k: k.update(out=k["out"].clone().requires_grad_(True))),
+            "stateless out is no tensor": after(stateless, lambda p, k: k.update(out=[0.0])),
+            "stateless x with the lazy negative bit": after(stateless, lambda p, k: p.update(x=torch._neg_view(p["x"]))),
+            "stateless saved": after(stateless, lambda p, k: k.update(saved=saved_record(6, 5))),
+            "stateless saved of another length": after(stateless, lambda p, k: k.update(saved=saved_record(6, 4))),
+            "span with state_indices": after(span, lambda p, k: k.update(state_indices=torch.zeros(1, dtype=torch.int32))),
+            "span with open_chunk": after(span, lambda p, k: k.update(open_chunk=torch.zeros(1, 64, dtype=torch.uint8))),
+            "span with window counts": after(span, lambda p, k: k.update(num_accepted_tokens=torch.ones(1, dtype=torch.int32))),
+            "span without conv_state": after(span, lambda p, k: k.update(conv_state=None)),
+            "span without positions": after(span, lambda p, k: k.update(positions=None)),
+            "span open_piece fp16": after(span, lambda p, k: k.update(open_piece=k["open_piece"].half())),
+            "span open_piece of another length": after(span, lambda p, k: k.update(open_piece=torch.zeros(2, 6, 256, K))),
+            "span state of the slot pool": after(span, lambda p, k: k.update(state=torch.zeros(3, 6, V, K))),
+            "span x requires grad": after(span, lambda p, k: p.update(x=p["x"].clone().requires_grad_(True))),
+            "span out requires grad": after(span, lambda p, k: k.update(out=k["out"].clone().requires_grad_(True))),
+            "span state is open_piece": after(span, lambda p, k: k.update(state=k["open_piece"][:, :, :V])),
+            "span saved": after(span, lambda p, k: k.update(saved=saved_record(6, 5))),
+            "span saved of another length": after(span, lambda p, k: k.update(saved=saved_record(6, 4))),
+        }
+    )
+    return cases
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("case", sorted(compile_cases()))
+def test_compile_declines_what_the_call_declines(case):
+    """``compile()`` raises what the call of the same operands raises, type and message, for every kind of call."""
+    positional, keyword = operands()
+    compile_cases()[case](positional, keyword)
+    block = entry.GdpBlockFused("cpu", 6)
+    args = [positional[n] for n in NAMES]
+    called = decline_of(lambda: block(*args, **keyword))
+    assert called is not None, "an entry built for the CPU declines every call"
+    assert decline_of(lambda: block.compile(*args, **keyword)) == called
+
+
+WARM_KINDS = ("stateless", "slots", "decode", "window", "span")
+WARM_LENS = {"decode": [1, 1], "window": [3, 2]}
+
+
+def call_operands(model, kind, lens=None, seed=41):
+    """``(positional, keyword)`` of one call of ``kind`` of ``model``'s block: sequences of ``lens`` tokens from position 0."""
+    lens = lens or WARM_LENS.get(kind, [70, 9])
+    device, n, tokens = model.device, len(lens), sum(lens)
+    cu = torch.tensor([sum(lens[:i]) for i in range(n + 1)], dtype=torch.int32, device=device)
+    keyword = dict(out=torch.full((tokens, model.heads * V), 3.0, dtype=torch.bfloat16, device=device))
+    if kind == "span":
+        state, conv_state, open_piece = span_carry(model, n, seed)
+        keyword.update(state=state, conv_state=conv_state, positions=torch.zeros(n, dtype=torch.int64, device=device), open_piece=open_piece)
+    elif kind != "stateless":
+        keyword.update(
+            state=model.state, open_chunk=model.open_chunk, conv_state=model.conv_state,
+            state_indices=torch.arange(n, dtype=torch.int32, device=device), positions=torch.zeros(n, dtype=torch.int64, device=device),
+        )  # fmt: skip
+        if kind == "window":
+            keyword["num_accepted_tokens"] = torch.ones(n, dtype=torch.int32, device=device)
+    return [model.rows(tokens, seed), cu, *model.weights], keyword
+
+
+def warm_model(kind, device):
+    return Model(6, 3, device, spec=3 if kind == "window" else 0)
+
+
+def guarded(t):
+    """``t``'s values in the middle of a larger buffer of other bytes: ``(the view, the whole buffer)``."""
+    size = t.numel() * t.element_size()
+    whole = torch.full((size + 128,), 0xA5, dtype=torch.uint8, device=t.device)
+    view = whole[64 : 64 + size].view(t.dtype).view(t.shape)
+    view.copy_(t)
+    return view, whole
+
+
+@pytest.mark.parametrize("kind", WARM_KINDS)
+def test_compile_writes_no_operand_and_nothing_around_it(kind):
+    """``compile()`` of every kind of call, each operand a view inside a larger buffer: no byte of any operand or of the
+    storage around it changes and no version moves; the call behind it then returns the bytes
+    and leaves the slot or carry rows of the same call made without ``compile()``."""
+    device = served_device()
+    positional, keyword = call_operands(warm_model(kind, device), kind)
+    reference = call_operands(warm_model(kind, device), kind)
+    block = entry.GdpBlockFused(device, 6)
+    held = {name: guarded(t) for name, t in {**dict(zip(NAMES, positional)), **keyword}.items()}
+    was = {name: (whole.clone(), view._version) for name, (view, whole) in held.items()}
+    args, kw = [held[name][0] for name in NAMES], {name: held[name][0] for name in keyword}
+    for _ in range(2):  # in front of any call of this shape, then with everything built
+        assert block.compile(*args, **kw) is None
+        torch.cuda.synchronize()
+        for name, (view, whole) in held.items():
+            assert bits_equal(whole, was[name][0]), f"compile() changed bytes of {name} or around it"
+            assert view._version == was[name][1] and view.grad_fn is None and not view.requires_grad, name
+    got = block(*args, **kw)
+    expected = block(*reference[0], **reference[1])
+    assert bits_equal(got, expected)
+    for name in keyword:
+        assert bits_equal(held[name][0], reference[1][name]), f"{name} after the call"
+        assert bool((held[name][1][:64] == 0xA5).all()) and bool((held[name][1][-64:] == 0xA5).all()), f"the bytes around {name}"
+
+
+def test_compile_of_a_call_with_grad_records_nothing():
+    """``compile()`` of a stateless call whose operands require grad, grad enabled, into a caller's ``out``: no graph
+    reaches ``out``, no version moves and no byte changes; the call behind it records its graph and keeps its bytes."""
+    device = served_device()
+    model = warm_model("stateless", device)
+    positional, keyword = call_operands(model, "stateless", [33, 5])
+    leaves = [positional[0].clone().requires_grad_(True), positional[1], *(t.clone().requires_grad_(True) for t in positional[2:])]
+    out = keyword["out"]
+    kept, versions = out.clone(), [t._version for t in (*leaves, out)]
+    assert model.block.compile(*leaves, out=out) is None
+    torch.cuda.synchronize()
+    assert out.grad_fn is None and not out.requires_grad and bits_equal(out, kept)
+    assert [t._version for t in (*leaves, out)] == versions
+    with torch.no_grad():
+        plain = model.block(*positional)
+    got = model.block(*leaves, out=out)
+    assert got.requires_grad and bits_equal(got.detach(), plain)
+
+
+@pytest.mark.cpu_only_test
+def test_building_holds_the_launches_of_its_thread_only():
+    """Inside ``cpp_launcher.building()`` a launch on the calling thread does not run and one on another thread does;
+    nesting is refused, and the launcher is as it was behind the block, also when the block raises."""
+    import threading
+
+    from cudnn import cpp_launcher
+
+    ran = []
+
+    def kernel(name):
+        ran.append(name)
+        return name
+
+    assert cpp_launcher.launch(kernel, "before") == "before"
+    with cpp_launcher.building():
+        assert cpp_launcher.launch(kernel, "inside") is None
+        other = threading.Thread(target=cpp_launcher.launch, args=(kernel, "another thread"))
+        other.start()
+        other.join()
+        with pytest.raises(RuntimeError, match="building"):
+            with cpp_launcher.building():
+                pass
+        assert cpp_launcher.launch(kernel, "behind the refused block") is None
+    assert cpp_launcher.launch(kernel, "behind") == "behind"
+    with pytest.raises(KeyError):
+        with cpp_launcher.building():
+            raise KeyError("raised inside")
+    assert cpp_launcher.launch(kernel, "behind a raise") == "behind a raise"
+    assert ran == ["before", "another thread", "behind", "behind a raise"]
+
+
+def test_compile_declines_on_the_device_what_the_call_declines():
+    """The declines only a served device reaches (the grad refusals of each kind of call, a view with the lazy negative
+    bit, an inference-mode ``out`` of a call with grad, carry rows that share bytes, more sequences than a span call
+    serves, and declines raised behind the binding checks: the recurrence's slot checks, a saved record on the path
+    that skips its checks): ``compile()`` raises the call's error, and neither writes a row."""
+    device = served_device()
+    model = warm_model("slots", device)
+    cases = []
+    for kind in ("slots", "window", "span", "stateless"):
+        positional, keyword = call_operands(model if kind != "window" else warm_model(kind, device), kind)
+        if kind != "stateless":
+            cases.append((f"{kind}: x requires grad", [positional[0].clone().requires_grad_(True), *positional[1:]], keyword))
+        cases.append((f"{kind}: a weight with the lazy negative bit", [*positional[:3], torch._neg_view(positional[3]), *positional[4:]], keyword))
+        cases.append((f"{kind}: out requires grad", positional, {**keyword, "out": keyword["out"].clone().requires_grad_(True)}))
+    positional, keyword = call_operands(model, "stateless")
+    with torch.inference_mode():
+        made_in_inference = torch.zeros_like(keyword["out"])
+    cases.append(
+        ("stateless: an inference out of a call with grad", [positional[0].clone().requires_grad_(True), *positional[1:]], dict(out=made_in_inference))
+    )
+    positional, keyword = call_operands(model, "span")
+    cases.append(("span: state inside open_piece", positional, {**keyword, "state": keyword["open_piece"][:, :, :V]}))
+    many = entry.MAX_SPAN_SEQUENCES + 1
+    cu = torch.arange(many + 1, dtype=torch.int32, device=device)
+    carry = dict(
+        state=torch.zeros(many, 6, V, K, device=device), conv_state=torch.zeros(many, entry.TAPS - 1, entry.conv_channels(6), dtype=torch.bfloat16, device=device),
+        positions=torch.zeros(many, dtype=torch.int64, device=device), open_piece=torch.zeros(many, 6, 256, K, device=device),
+    )  # fmt: skip
+    cases.append(("span: too many sequences", [model.rows(many, 3), cu, *model.weights], carry))
+    positional, keyword = call_operands(model, "slots")
+    short = torch.zeros(3, model.open_chunk.shape[1] - 16, dtype=torch.uint8, device=device)
+    cases.append(("slots: open_chunk rows of another size", positional, {**keyword, "open_chunk": short}))
+    cases.append(("slots: x is no tensor", [[[0.0]], *positional[1:]], keyword))
+    long = Model(6, 3, device, spec=3, long=True)
+    positional, keyword = call_operands(long, "window")
+    cases.append(("window: slot rows of the long size", positional, keyword))
+    positional, keyword = call_operands(model, "stateless")
+    cases.append(("stateless: a saved record of another length", positional, {**keyword, "saved": saved_record(6, 78, device)}))
+    cases.append(("stateless: saved is no record", positional, {**keyword, "saved": (1, 2)}))
+    cases.append(("stateless: out is no tensor", positional, {"out": [0.0]}))
+    for name, args, kw in cases:
+        written = [t for t in kw.values() if isinstance(t, torch.Tensor) and t.shape[0] < many]
+        kept = [t.detach().clone() for t in written]
+        called = decline_of(lambda: model.block(*args, **kw))
+        assert called is not None and called[0] in (NotImplementedError, ValueError, TypeError), name
+        assert decline_of(lambda: model.block.compile(*args, **kw)) == called, name
+        assert all(bits_equal(t.detach(), was) for t, was in zip(written, kept)), name
+
+
+WARM_PROCESS = """
+import hashlib
+import sys
+
+import torch
+
+sys.path.insert(0, sys.argv[1])
+import test_gdp_block_fused as t
+from cudnn.frost import compiled_cache
+from cudnn.linear_attention.ops import gdp
+
+kind = sys.argv[2]
+device = torch.device("cuda", 0)
+model = t.warm_model(kind, device)
+positional, keyword = t.call_operands(model, kind)
+
+
+def digest_of(tensors):
+    digest = hashlib.sha256()
+    for t in tensors:
+        digest.update(t.contiguous().view(-1).view(torch.uint8).cpu().numpy().tobytes())
+    return digest.hexdigest()
+
+
+held = digest_of([*positional, *keyword.values()])
+if sys.argv[3] == "compile":
+    model.block.compile(*positional, **keyword)
+    torch.cuda.synchronize()
+kept = digest_of([*positional, *keyword.values()]) == held
+before, plans = dict(compiled_cache.stats()), len(gdp.fprop_cache)
+out = model.block(*positional, **keyword)
+torch.cuda.synchronize()
+after = compiled_cache.stats()
+built = sum(after[name] - before[name] for name in ("hits", "misses", "bypassed", "memo_hits", "lookup_hits")) + len(gdp.fprop_cache) - plans
+print("WARM", built, digest_of([keyword[name] for name in sorted(keyword)]), kept)
+"""
+
+
+@pytest.mark.parametrize("kind", WARM_KINDS)
+def test_the_first_call_behind_compile_builds_nothing(kind):
+    """In a fresh process, ``compile()`` of each kind of call changes no byte of its operands, the first call behind it
+    loads or compiles no kernel and builds no plan (the same call without ``compile()`` does), and that call returns
+    and leaves the bytes of the call alone."""
+    import os
+    import subprocess
+    import sys
+
+    served_device()
+    seen = {}
+    for mode in ("compile", "call"):
+        run = subprocess.run(
+            [sys.executable, "-c", WARM_PROCESS, os.path.dirname(os.path.abspath(__file__)), kind, mode], capture_output=True, text=True, timeout=900
+        )
+        lines = [line.split() for line in run.stdout.splitlines() if line.startswith("WARM ")]
+        assert run.returncode == 0 and len(lines) == 1, run.stderr[-3000:]
+        seen[mode] = (int(lines[0][1]), lines[0][2])
+        assert lines[0][3] == "True", "compile(), first in its process, changed a byte of an operand"
+    assert seen["compile"][0] == 0, f"the first {kind} call behind compile() built {seen['compile'][0]} kernels or plans"
+    assert seen["call"][0] > 0, "the count sees the builds of a first call"
+    assert seen["compile"][1] == seen["call"][1], "the bytes of the call behind compile() are those of the call alone"
+
+
 @pytest.mark.parametrize("heads", (6, 24))
 def test_a_stateless_call_returns_the_bytes_of_the_calls_on_slots(heads):
     """The call without slot operands (every sequence whole, from a zero state): one sequence against the prefill and
