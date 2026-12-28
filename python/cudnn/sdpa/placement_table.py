@@ -943,13 +943,9 @@ TRANSFER_RETAINED: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
         "ge", 35.357, "sm80_paged_d256_v7_pcie_20261118", "cost", ("ge", 6.5, "q")
     ),
-    # sm90_d128_window_q1_20261228 and sm90_paged_verify_window_sink_20261228 (H200 bf16 only) replaced these; f16 (DTYPE_TRANSFERS)
-    # borrowed them.
+    # sm90_d128_window_q1_20261228 (H200 bf16 only) replaced this; f16 (DTYPE_TRANSFERS) borrowed it.
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", False): Entry(
         "le", 6.161, "sm90_paged_window_mtp_gaps_20261121", "rows"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", False): Entry(
-        "ge", 9.246, "sm90_paged_decode_gaps_20261118", "rows"
     ),
     # sm107_d128_q1_window_mtp_verify_20261228 (Rubin bf16 only) replaced this; f16 (DTYPE_TRANSFERS) borrowed it.
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", True): Entry(
@@ -3260,12 +3256,15 @@ TABLE: Dict[Tuple, Entry] = {
     # query rows (step37 / ripple / laguna; holdout 0.32-0.48); d192 x 192 MTP / verify leads always, full cache or windowed, except
     # windowed MTP under 2^1.5 parallel tiles on the KV tile (step5; holdout 0.12-0.36). d256 single-row decode the row packs only in
     # part (gqa_partial) keeps the backend (qwen36_27b 24/4; holdout 0.380 / 0.426) off the KV tile; its on-tile twin moved to
-    # sm90_q1_whole_pack_refit_20261211. Its windowed d128 verify entry moved to sm90_paged_verify_window_sink_20261228.
+    # sm90_q1_whole_pack_refit_20261211.
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", False): Entry(
         "always", None, "sm90_paged_decode_gaps_20261118"
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", True): Entry(
         "always", None, "sm90_paged_decode_gaps_20261118"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", False): Entry(
+        "ge", 9.246, "sm90_paged_decode_gaps_20261118", "rows"
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 192), "mtp", "paged", "causal_br", False, "gqa", False): Entry(
         "always", None, "sm90_paged_decode_gaps_20261118"
@@ -3424,15 +3423,12 @@ TABLE: Dict[Tuple, Entry] = {
     # study sm90_paged_verify_window_sink_20261228 (H200, cuDNN 9.24.0.43 + 9.30.0.32 pooled fit, 9.29.0.40 scored; paged padded-Q
     # spec-decode verify, page 16: d128 windowed and d64 windowed with a sink, 240 / 160 train cells, 32-cell holdouts at fresh head
     # pairs scored once per backend). FROST's split verify plans lead: holdout changed cells at 0.20-0.34 of the default. The d64 causal
-    # sink twin had no feasible rule and keeps its entries. The d128 on-tile twin moved here after a re-time of every recorded cell
-    # of its class (sm90_d128_window_q1_20261228's recheck: worst 1.24 on 9.24, FROST faster in every cell on 9.29 / 9.30).
+    # sink twin had no feasible rule and keeps its entries. The d128 on-tile twin keeps its rows entry: on 9.24 a recorded b 1, 16/2,
+    # 8-row, window-128 cell runs FROST 1.24x the backend (ABBA re-time), within noise of the 1.25 cell bound.
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "window", True, "gqa", False): Entry(
         "always", None, "sm90_paged_verify_window_sink_20261228"
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "window", True, "gqa", True): Entry(
-        "always", None, "sm90_paged_verify_window_sink_20261228"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", False): Entry(
         "always", None, "sm90_paged_verify_window_sink_20261228"
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", True): Entry(
