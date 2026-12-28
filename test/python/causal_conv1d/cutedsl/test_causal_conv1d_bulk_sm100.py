@@ -467,6 +467,120 @@ def test_vec8_packed_short_sequences_match_reference_and_final_state_bits():
 
 
 @torch.no_grad()
+def _rows_at_a_pitch(values: torch.Tensor, pitch: int):
+    """``values[B, T, D]`` as a view of rows that stand ``pitch`` elements apart inside a wider buffer, and that buffer."""
+
+    batch, tokens, channels = values.shape
+    slab = torch.randn(batch, tokens, pitch, device=values.device, dtype=values.dtype)
+    slab[:, :, :channels] = values
+    return slab[:, :, :channels], slab
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("with_state", [True, False], ids=["state", "plain"])
+@pytest.mark.parametrize(
+    "batch,tokens,channels,pitch,lengths,weight_dtype,with_bias",
+    [
+        pytest.param(1, 8192, 10240, 16384, None, torch.bfloat16, False, id="dense-8192x10240-pitch16384"),
+        pytest.param(2, 9, 264, 272, None, torch.bfloat16, True, id="dense-two-sequences-pitch272-bias"),
+        pytest.param(1, 37, 264, 4096, None, torch.float32, False, id="dense-fp32-weight-pitch4096"),
+        pytest.param(1, 15, 264, 272, (1, 2, 3, 4, 5), torch.bfloat16, True, id="packed-pitch272-bias"),
+        pytest.param(1, 15, 264, 4096, (0, 7, 0, 8), torch.float32, False, id="packed-fp32-weight-pitch4096"),
+    ],
+)
+def test_rows_at_a_pitch_match_their_contiguous_copy_bitwise(batch, tokens, channels, pitch, lengths, weight_dtype, with_bias, with_state):
+    """The vector schedule reads token rows where they stand in a wider buffer: every byte of the output and of the final state
+    equals the call on a contiguous copy of the same rows, and the wider buffer is left as it was."""
+
+    wrapper = _load_wrapper()
+    from cudnn._causal_conv1d_arch import uses_vec8_schedule
+
+    torch.manual_seed(20261228 + pitch + tokens)
+    values = torch.randn(batch, tokens, channels, device="cuda", dtype=torch.bfloat16)
+    pitched, slab = _rows_at_a_pitch(values, pitch)
+    assert tuple(pitched.stride()) == (tokens * pitch, pitch, 1) and not pitched.is_contiguous()
+    slab_before = slab.clone()
+    weight = torch.randn(channels, 4, device="cuda", dtype=weight_dtype)
+    operands = {"output_final_state": with_state}
+    if with_bias:
+        operands["bias_tensor"] = torch.randn(channels, device="cuda", dtype=torch.bfloat16)
+    num_sequences = batch
+    if lengths is not None:
+        offsets = [0]
+        for length in lengths:
+            offsets.append(offsets[-1] + length)
+        operands["cu_seqlens_tensor"] = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+        num_sequences = len(lengths)
+    if with_state:
+        operands["initial_state_tensor"] = torch.randn(num_sequences, channels, 4, device="cuda", dtype=torch.bfloat16)
+
+    if not uses_vec8_schedule(torch.cuda.get_device_capability(), channels):
+        with pytest.raises(ValueError, match="scalar schedule requires contiguous X rows"):
+            wrapper(pitched, weight, **operands)
+        return
+
+    expected = wrapper(values, weight, **operands)
+    result = wrapper(pitched, weight, **operands)
+
+    assert result["output_tensor"].is_contiguous()
+    assert result["output_tensor"].shape == values.shape
+    _assert_state_bits_equal(result["output_tensor"], expected["output_tensor"])
+    assert result["final_state_tensor"].shape == expected["final_state_tensor"].shape
+    _assert_state_bits_equal(result["final_state_tensor"], expected["final_state_tensor"])
+    _assert_state_bits_equal(slab, slab_before)
+
+
+@torch.no_grad()
+def test_class_compiled_for_a_row_pitch_serves_that_pitch_only():
+    """The row pitch is a fact of the compiled object: it runs the rows of its pitch and turns every other layout away."""
+
+    api_class = _load_class()
+    from cudnn._causal_conv1d_arch import uses_vec8_schedule
+
+    torch.manual_seed(20261229)
+    batch, tokens, channels, pitch = 2, 9, 264, 272
+    values = torch.randn(batch, tokens, channels, device="cuda", dtype=torch.bfloat16)
+    pitched, _ = _rows_at_a_pitch(values, pitch)
+    weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
+    output = torch.empty_like(values)
+    expected = torch.empty_like(values)
+
+    api = api_class(sample_x=pitched, sample_weight=weight, sample_output=output)
+    if not uses_vec8_schedule(torch.cuda.get_device_capability(), channels):
+        with pytest.raises(ValueError, match="scalar schedule requires contiguous X rows"):
+            api.check_support()
+        return
+    assert api.check_support()
+    assert api.x_row_pitch == pitch
+    api.compile()
+    contiguous_api = api_class(sample_x=values, sample_weight=weight, sample_output=expected)
+    assert contiguous_api.check_support()
+    assert contiguous_api.x_row_pitch == channels
+    contiguous_api.compile()
+
+    assert api.execute(x_tensor=pitched, weight_tensor=weight, output_tensor=output)["output_tensor"] is output
+    contiguous_api.execute(x_tensor=values, weight_tensor=weight, output_tensor=expected)
+    _assert_state_bits_equal(output, expected)
+
+    # A longer run of rows at the same pitch reuses the object.
+    more_values = torch.randn(batch, tokens + 4, channels, device="cuda", dtype=torch.bfloat16)
+    more_pitched, _ = _rows_at_a_pitch(more_values, pitch)
+    more_output = torch.empty_like(more_values)
+    more_expected = torch.empty_like(more_values)
+    api.execute(x_tensor=more_pitched, weight_tensor=weight, output_tensor=more_output)
+    contiguous_api.execute(x_tensor=more_values, weight_tensor=weight, output_tensor=more_expected)
+    _assert_state_bits_equal(more_output, more_expected)
+
+    other_pitch, _ = _rows_at_a_pitch(values, pitch + 8)
+    for rejected in (values, other_pitch):
+        with pytest.raises(ValueError, match="X must keep the compiled row pitch"):
+            api.execute(x_tensor=rejected, weight_tensor=weight, output_tensor=output)
+    with pytest.raises(ValueError, match=r"X must be.*contiguous"):
+        contiguous_api.execute(x_tensor=pitched, weight_tensor=weight, output_tensor=expected)
+    with pytest.raises(ValueError, match=r"Output must be.*contiguous"):
+        api.execute(x_tensor=pitched, weight_tensor=weight, output_tensor=torch.empty_like(pitched))
+
+
 @pytest.mark.parametrize("channels", [264, 257], ids=["vec8-or-scalar", "scalar-tail"])
 @pytest.mark.parametrize("with_initial_state", [True, False], ids=["initial", "zero-initial"])
 @pytest.mark.parametrize(
@@ -512,6 +626,10 @@ def test_packed_zero_length_sequences_match_reference(lengths, with_initial_stat
         "x-dtype",
         "unsupported-weight-dtype",
         "x-stride",
+        "x-pitch-not-a-multiple-of-eight",
+        "x-pitch-under-the-channel-count",
+        "x-batch-axis-off-the-pitch",
+        "x-pitched-rows-off-the-16-byte-boundary",
         "weight-stride",
         "packed-batch",
         "cu-too-short",
@@ -540,6 +658,14 @@ def test_invalid_public_contract_is_rejected_before_launch(case):
         weight = weight.half()
     elif case == "x-stride":
         x = torch.empty(1, 8, 4, device="cuda", dtype=x.dtype).transpose(1, 2)
+    elif case == "x-pitch-not-a-multiple-of-eight":
+        x = torch.zeros(1, 4, 12, device="cuda", dtype=x.dtype)[:, :, :8]
+    elif case == "x-pitch-under-the-channel-count":
+        x = torch.zeros(1, 20, device="cuda", dtype=x.dtype).as_strided((1, 4, 8), (16, 4, 1))
+    elif case == "x-batch-axis-off-the-pitch":
+        x = torch.zeros(2, 5, 16, device="cuda", dtype=x.dtype)[:, :4, :8]
+    elif case == "x-pitched-rows-off-the-16-byte-boundary":
+        x = torch.zeros(1, 4, 16, device="cuda", dtype=x.dtype)[:, :, 1:9]
     elif case == "weight-stride":
         weight = torch.empty(8, 8, device="cuda", dtype=weight.dtype)[:, ::2]
     elif case == "packed-batch":

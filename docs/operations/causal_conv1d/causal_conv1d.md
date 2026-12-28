@@ -19,6 +19,25 @@ its `transpose(1, 2)` view. The public shape stays `[B, D, T]`, while the
 current native implementation receives the original contiguous storage
 without a copy.
 
+The token rows may also stand at a pitch inside a wider buffer: `x` is then the
+`transpose(1, 2)` view of `buffer[B, T, P][:, :, :D]`, where `P > D` is the
+number of elements from one token row to the next. The optimized inference
+route reads such rows where they are when
+
+- the channel stride is one and every token row, across batch rows as well,
+  starts `P` elements after the row before it (the batch axis steps `T * P`);
+- `P` is a multiple of eight elements and the first row is 16-byte aligned; and
+- the device runs the vector schedule: compute capability 10.0, 10.3, 10.7,
+  11.0, 12.0, or 12.1 with `D` divisible by eight.
+
+The result is a dense tensor of the call (`[B, D, T]` over contiguous
+`[B, T, D]` storage), produced without a copy before or after the convolution;
+the wider buffer is left as it is. The pitch is part of the compiled plan, so
+each distinct pitch compiles once. Rows at a pitch are served for inference
+only. A call that needs gradients, and every other non-contiguous layout, is
+not taken by the optimized route: a stateful or packed call then declines with
+`NotImplementedError`, and a plain call uses the cuDNN library's primitive.
+
 ```python
 from cudnn.ops import causal_conv1d
 

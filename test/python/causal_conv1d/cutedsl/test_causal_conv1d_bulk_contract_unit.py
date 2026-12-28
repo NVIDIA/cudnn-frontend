@@ -440,6 +440,239 @@ def test_support_accepts_metadata_only_tensor_descriptors(monkeypatch):
     assert api._sample_alignment_remainders == {}
 
 
+def _device_desc(shape, stride):
+    """Metadata of a BF16 device tensor: enough for the entry's support check and compilation, no storage."""
+
+    from cudnn.api_base import TensorDesc
+
+    order = tuple(sorted(range(len(stride)), key=lambda axis: stride[axis]))
+    return TensorDesc(dtype=torch.bfloat16, shape=tuple(shape), stride=tuple(stride), stride_order=order, device=torch.device("cuda"))
+
+
+def _pitched_rows(batch, tokens, channels, pitch, column=0):
+    """``[batch, tokens, channels]`` rows that stand at ``pitch`` elements inside a wider buffer, from ``column`` on."""
+
+    slab = torch.arange(batch * tokens * pitch, dtype=torch.float32).reshape(batch, tokens, pitch).to(torch.bfloat16)
+    return slab[:, :, column : column + channels]
+
+
+def _supported_entry(monkeypatch, x, capability=(10, 0), **samples):
+    """The entry for ``x`` and matching operands on a device of ``capability``, with only the device queries scripted."""
+
+    _, api_class, _ = _load_private_backend()
+    import cudnn.causal_conv1d_bulk_sm100.api as api_module
+
+    batch, tokens, channels = x.shape
+    if isinstance(x, torch.Tensor):
+        weight = torch.zeros(channels, 4, dtype=torch.bfloat16)
+        output = torch.empty(batch, tokens, channels, dtype=torch.bfloat16)
+    else:
+        weight = _device_desc((channels, 4), (4, 1))
+        output = _device_desc((batch, tokens, channels), (tokens * channels, channels, 1))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    api = api_class(x, weight, output, **samples)
+    monkeypatch.setattr(api_module, "cutedsl_state", lambda: (True, None))
+    monkeypatch.setattr(api_module, "cutedsl_target_requirement_error", lambda compute_capability: None)
+    monkeypatch.setattr(api, "_require_cuda", lambda desc, name: None)
+    return api, weight, output
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 7)])
+@pytest.mark.parametrize(
+    "shape,pitch",
+    [
+        ((1, 8192, 10240), 16384),  # the leading columns of a 16,384-wide buffer; the batch stride is 2**27 elements
+        ((2, 24, 64), 72),
+    ],
+)
+def test_support_accepts_x_rows_at_a_pitch(monkeypatch, capability, shape, pitch):
+    batch, tokens, channels = shape
+    x = _device_desc(shape, (tokens * pitch, pitch, 1))
+    api, _, _ = _supported_entry(monkeypatch, x, capability)
+
+    assert api.check_support()
+    assert api.use_vec8_schedule is True
+    assert api.x_row_pitch == pitch
+    assert api.output_desc.stride == (tokens * channels, channels, 1)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "case,match",
+    [
+        ("pitch-not-a-multiple-of-eight", r"P % 8 == 0"),
+        ("pitch-under-the-channel-count", r"X row pitch P must be at least D=64"),
+        ("batch-axis-off-the-pitch", r"strides \(T \* P, P, 1\)"),
+        ("channel-stride", r"strides \(T \* P, P, 1\)"),
+        ("unaligned-base", r"X data pointer must be 16-byte aligned"),
+        ("scalar-schedule-target", r"scalar schedule requires contiguous X rows"),
+        ("scalar-schedule-channels", r"scalar schedule requires contiguous X rows"),
+    ],
+)
+def test_support_rejects_every_other_x_layout(monkeypatch, case, match):
+    batch, tokens, channels, pitch = 2, 24, 64, 72
+    capability = (10, 0)
+    if case == "pitch-not-a-multiple-of-eight":
+        x = _device_desc((batch, tokens, channels), (tokens * 68, 68, 1))
+    elif case == "pitch-under-the-channel-count":
+        x = _device_desc((batch, tokens, channels), (tokens * 56, 56, 1))
+    elif case == "batch-axis-off-the-pitch":
+        x = _device_desc((batch, tokens, channels), ((tokens + 1) * pitch, pitch, 1))
+    elif case == "channel-stride":
+        x = _device_desc((batch, tokens, channels), (tokens * 2 * pitch, 2 * pitch, 2))
+    elif case == "unaligned-base":
+        x = _pitched_rows(batch, tokens, channels, pitch, column=1)
+        assert x.data_ptr() % 16 == 2 and tuple(x.stride()) == (tokens * pitch, pitch, 1)
+    elif case == "scalar-schedule-target":
+        capability = (9, 0)
+        x = _device_desc((batch, tokens, channels), (tokens * pitch, pitch, 1))
+    elif case == "scalar-schedule-channels":
+        channels = 60
+        x = _device_desc((batch, tokens, channels), (tokens * pitch, pitch, 1))
+    else:
+        raise AssertionError(f"unhandled case {case}")
+    api, _, _ = _supported_entry(monkeypatch, x, capability)
+
+    with pytest.raises(ValueError, match=match):
+        api.check_support()
+
+
+class _NoDeviceScope:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_row_pitch_is_a_compile_fact_of_the_entry(monkeypatch):
+    """The kernel steps the compiled row stride, so each pitch is its own compilation and contiguous rows keep theirs."""
+
+    _, _, _ = _load_private_backend()
+    import cudnn.causal_conv1d_bulk_sm100.api as api_module
+
+    batch, tokens, channels = 2, 24, 64
+    requests = {}
+
+    def record(kernel, fake_x, *operands, cache_key, **kwargs):
+        fake_output = operands[4]
+        requests[cache_key] = (tuple(fake_x.stride), tuple(fake_output.stride))
+        return object()
+
+    monkeypatch.setattr(api_module, "compile_cached", record)
+    monkeypatch.setattr(torch.cuda, "device", _NoDeviceScope)
+    keys = {}
+    for pitch in (channels, 72, 16384):
+        x = _device_desc((batch, tokens, channels), (tokens * pitch, pitch, 1))
+        api, _, _ = _supported_entry(monkeypatch, x)
+        assert api.check_support()
+        before = set(requests)
+        api.compile()
+        (keys[pitch],) = set(requests) - before
+        assert requests[keys[pitch]] == ((pitch, 1), (channels, 1))
+
+    assert len(set(keys.values())) == 3
+
+    # The object cache of the entry separates the same pitches.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    weight = torch.zeros(channels, 4, dtype=torch.bfloat16)
+    object_keys = {pitch: api_module._cache_key(_pitched_rows(batch, tokens, channels, pitch), weight, None, None, None, False) for pitch in (channels, 72, 80)}
+    assert len(set(object_keys.values())) == 3
+
+
+def _launch_recorder(monkeypatch, api):
+    import cudnn.causal_conv1d_bulk_sm100.api as api_module
+
+    launches = []
+    api._compiled_kernel = lambda *operands: launches.append(operands)
+    monkeypatch.setattr(api_module, "_as_torch_stream", lambda stream, device: None)
+    return launches
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_execute_hands_the_kernel_the_rows_where_they_stand(monkeypatch):
+    batch, tokens, channels, pitch = 2, 24, 64, 72
+    x = _pitched_rows(batch, tokens, channels, pitch)
+    api, weight, output = _supported_entry(monkeypatch, x)
+    assert api.check_support()
+    launches = _launch_recorder(monkeypatch, api)
+
+    result = api.execute(x, weight, output, current_stream=object())
+
+    ((flat_x, launched_weight, _, _, _, flat_output, *_),) = launches
+    assert flat_x.data_ptr() == x.data_ptr()
+    assert tuple(flat_x.shape) == (batch * tokens, channels) and tuple(flat_x.stride()) == (pitch, 1)
+    assert flat_output.data_ptr() == output.data_ptr()
+    assert tuple(flat_output.stride()) == (channels, 1)
+    assert launched_weight is weight
+    assert result["output_tensor"] is output
+
+    # The compiled pitch is the only pitch the object serves.
+    with pytest.raises(ValueError, match=r"compiled row pitch P=72"):
+        api.execute(_pitched_rows(batch, tokens, channels, 80), weight, output, current_stream=object())
+    with pytest.raises(ValueError, match=r"compiled row pitch P=72"):
+        api.execute(x.contiguous(), weight, output, current_stream=object())
+    with pytest.raises(ValueError, match=r"Output must be \[B, T, D\] contiguous"):
+        api.execute(x, weight, _pitched_rows(batch, tokens, channels, pitch), current_stream=object())
+    assert len(launches) == 1
+
+    contiguous = x.contiguous()
+    contiguous_api, _, _ = _supported_entry(monkeypatch, contiguous)
+    assert contiguous_api.check_support()
+    contiguous_launches = _launch_recorder(monkeypatch, contiguous_api)
+    with pytest.raises(ValueError, match=r"X must be \[B, T, D\] contiguous"):
+        contiguous_api.execute(x, weight, output, current_stream=object())
+    assert contiguous_launches == []
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("operand", ["output", "final-state"])
+def test_overlap_check_covers_the_bytes_between_pitched_rows(monkeypatch, operand):
+    """A buffer that starts behind the last element count of pitched rows can still lie inside the bytes they span."""
+
+    batch, tokens, channels, pitch = 1, 4, 64, 128
+    storage = torch.zeros(tokens * pitch + channels * 4, dtype=torch.bfloat16)
+    x = storage[: tokens * pitch].view(batch, tokens, pitch)[:, :, :channels]
+    weight = torch.zeros(channels, 4, dtype=torch.bfloat16)
+    inside = storage[tokens * channels : tokens * channels + channels * 4]
+    assert x.data_ptr() + x.numel() * 2 <= inside.data_ptr() < x.data_ptr() + ((tokens - 1) * pitch + channels) * 2
+    if operand == "output":
+        samples = {}
+        output = storage[tokens * channels : 2 * tokens * channels].view(batch, tokens, channels)
+        final_state = None
+    else:
+        final_state = inside.view(batch, channels, 4)
+        samples = {"sample_final_state": final_state}
+        output = torch.empty(batch, tokens, channels, dtype=torch.bfloat16)
+
+    _, api_class, _ = _load_private_backend()
+    import cudnn.causal_conv1d_bulk_sm100.api as api_module
+
+    api = api_class(x, weight, output, **samples)
+    monkeypatch.setattr(api_module, "cutedsl_state", lambda: (True, None))
+    monkeypatch.setattr(api, "_require_cuda", lambda desc, name: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    assert api.check_support()
+    launches = _launch_recorder(monkeypatch, api)
+
+    with pytest.raises(ValueError, match="must not overlap"):
+        api.execute(x, weight, output, final_state_tensor=final_state, current_stream=object())
+    assert launches == []
+
+
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 @pytest.mark.parametrize("missing_name", ["sample_x", "sample_weight", "sample_output"])

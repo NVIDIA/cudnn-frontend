@@ -699,6 +699,249 @@ def test_sm107_without_a_dsl_for_its_target_leaves_the_native_route(monkeypatch)
     assert module._get_causal_conv1d_last_route() is None
 
 
+def _pitched_operands(batch=1, tokens=5, channels=16, pitch=24, column=0):
+    """``x`` as the ``[B, D, T]`` view of rows that stand at ``pitch`` elements inside a wider buffer, from ``column`` on."""
+
+    slab = torch.randn(batch, tokens, pitch).to(torch.bfloat16).as_subclass(_OnDevice)
+    x = slab[:, :, column : column + channels].transpose(1, 2)
+    weight = torch.randn(channels, 4, dtype=torch.bfloat16).as_subclass(_OnDevice)
+    return x, weight
+
+
+def _recording_backend(monkeypatch, seen):
+    """A stand-in for the compiled entry that allocates its results as the entry does and records the rows it is handed."""
+
+    def forward(x_btd, weight, *, cu_seqlens_tensor=None, initial_state_tensor=None, output_final_state=False, bias_tensor=None):
+        seen.append(x_btd)
+        batch, tokens, channels = x_btd.shape
+        sequences = batch if cu_seqlens_tensor is None else cu_seqlens_tensor.shape[0] - 1
+        result = {"output_tensor": torch.empty(batch, tokens, channels, dtype=x_btd.dtype)}
+        result["final_state_tensor"] = torch.zeros(sequences, channels, 4, dtype=x_btd.dtype) if output_final_state else torch.empty(0)
+        seen.append(result["output_tensor"])
+        return result
+
+    fake_api = SimpleNamespace(causal_conv1d_bulk_fwd_wrapper_sm100=forward)
+    monkeypatch.setitem(sys.modules, "cudnn.causal_conv1d_bulk_sm100.api", fake_api)
+
+
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 7)])
+@pytest.mark.parametrize("tokens,channels,pitch", [(2, 10240, 16384), (5, 16, 24)])
+def test_route_check_takes_rows_at_a_pitch_on_the_vector_schedule(monkeypatch, capability, tokens, channels, pitch):
+    module = _ops_module()
+    x, weight = _pitched_operands(tokens=tokens, channels=channels, pitch=pitch)
+    assert not x.transpose(1, 2).is_contiguous()
+    _device_with_dsl(monkeypatch, module, capability, None)
+
+    assert module._can_route_causal_conv1d_bulk(x, weight, None, None, "silu") is True
+    with torch.no_grad():
+        assert module._can_route_causal_conv1d_bulk(x, weight.requires_grad_(), None, None, "silu") is True
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "pitch-not-a-multiple-of-eight",
+        "pitch-under-the-channel-count",
+        "batch-axis-off-the-pitch",
+        "channel-stride",
+        "unaligned-base",
+        "scalar-schedule-target",
+        "scalar-schedule-channels",
+        "training",
+    ],
+)
+def test_every_other_layout_stays_off_the_native_route(monkeypatch, case):
+    module = _ops_module()
+    capability = (10, 0)
+    x, weight = _pitched_operands(batch=2)
+    if case == "pitch-not-a-multiple-of-eight":
+        x, weight = _pitched_operands(batch=2, pitch=20)
+    elif case == "pitch-under-the-channel-count":
+        rows = torch.randn(2, 5 * 8 + 16).to(torch.bfloat16).as_subclass(_OnDevice).as_strided((2, 5, 16), (56, 8, 1))
+        x = rows.transpose(1, 2)
+    elif case == "batch-axis-off-the-pitch":
+        x = torch.randn(2, 6, 24).to(torch.bfloat16).as_subclass(_OnDevice)[:, :5, :16].transpose(1, 2)
+    elif case == "channel-stride":
+        x = torch.randn(2, 5, 32).to(torch.bfloat16).as_subclass(_OnDevice)[:, :, ::2].transpose(1, 2)
+    elif case == "unaligned-base":
+        x, weight = _pitched_operands(batch=2, column=1)
+    elif case == "scalar-schedule-target":
+        capability = (9, 0)
+    elif case == "scalar-schedule-channels":
+        x, weight = _pitched_operands(batch=2, channels=12)
+    elif case == "training":
+        weight.requires_grad_()
+    else:
+        raise AssertionError(f"unhandled case {case}")
+    expected = torch.empty_like(x)
+    _device_with_dsl(monkeypatch, module, capability, None)
+
+    def native(*args, **kwargs):
+        raise AssertionError("the native route must not run")
+
+    monkeypatch.setattr(module, "_run_causal_conv1d_bulk_backend", native)
+    monkeypatch.setattr(module.torch.ops.cudnn, "causal_conv1d_fwd_primitive", lambda *args: expected)
+
+    assert module._can_route_causal_conv1d_bulk(x, weight, None, None, "silu") is False
+    # A plain call keeps the library primitive, which takes any layout.
+    assert module.causal_conv1d(x, weight, activation="silu") is expected
+    assert module._get_causal_conv1d_last_route() == "generic-cudnn"
+    # A stateful or packed call has no other route: it declines.
+    with pytest.raises(NotImplementedError, match="cannot execute this stateful causal_conv1d call"):
+        module.causal_conv1d(x, weight, activation="silu", return_final_states=True)
+    if x.shape[0] == 1:
+        with pytest.raises(NotImplementedError, match="cannot execute this cu_seqlens-packed causal_conv1d call"):
+            module.causal_conv1d(x, weight, activation="silu", cu_seqlens=torch.tensor([0, 2, 5], dtype=torch.int32))
+
+
+def test_pitched_rows_with_a_differentiable_initial_state_decline(monkeypatch):
+    module = _ops_module()
+    x, weight = _pitched_operands()
+    initial_states = torch.randn(1, 16, 3).to(torch.bfloat16).requires_grad_()
+    _device_with_dsl(monkeypatch, module, (10, 0), None)
+    seen = []
+    _recording_backend(monkeypatch, seen)
+
+    with pytest.raises(NotImplementedError, match="served for inference only"):
+        module.causal_conv1d(x, weight, activation="silu", initial_states=initial_states, return_final_states=True)
+    assert seen == []
+    assert module._get_causal_conv1d_last_route() is None
+
+
+@pytest.mark.parametrize(
+    "mode,batch,tokens,channels,pitch",
+    [
+        ("plain", 1, 5, 16, 24),
+        ("stateful", 1, 5, 16, 24),
+        ("packed", 1, 5, 16, 24),
+        ("packed-stateful", 1, 5, 16, 24),
+        ("plain", 2, 5, 16, 24),
+        ("stateful", 2, 5, 16, 24),
+        ("stateful", 1, 2, 10240, 16384),
+        ("packed-stateful", 1, 2, 10240, 16384),
+        ("plain", 3, 1, 16, 24),
+        ("stateful", 3, 1, 16, 24),
+    ],
+)
+def test_pitched_rows_reach_the_backend_and_its_buffer_comes_back_without_a_copy(monkeypatch, mode, batch, tokens, channels, pitch):
+    module = _ops_module()
+    x, weight = _pitched_operands(batch=batch, tokens=tokens, channels=channels, pitch=pitch)
+    if tokens == 1:
+        # One token a sequence: the token axis is a size-1 dimension whose stride the caller's view leaves free.
+        x = x.transpose(1, 2)[:, 0, :].unsqueeze(1).transpose(1, 2)
+        assert tuple(x.transpose(1, 2).stride()) == (pitch, channels, 1)
+    _device_with_dsl(monkeypatch, module, (10, 0), None)
+    seen = []
+    _recording_backend(monkeypatch, seen)
+    keywords = {}
+    sequences = batch
+    if "packed" in mode:
+        keywords["cu_seqlens"] = torch.tensor([0, 2, tokens], dtype=torch.int32).as_subclass(_OnDevice)
+        sequences = 2
+    if "stateful" in mode:
+        keywords["initial_states"] = torch.randn(sequences, channels, 3).to(torch.bfloat16)
+        keywords["return_final_states"] = True
+        keywords["final_states_out"] = torch.empty(sequences, 3, channels, dtype=torch.bfloat16).transpose(1, 2)
+
+    with torch.no_grad():
+        result = module.causal_conv1d(x, weight, activation="silu", **keywords)
+
+    output = result[0] if "stateful" in mode else result
+    rows, backend_output = seen
+    assert rows.data_ptr() == x.data_ptr()
+    assert tuple(rows.shape) == (batch, tokens, channels) and tuple(rows.stride()) == (tokens * pitch, pitch, 1)
+    assert output.data_ptr() == backend_output.data_ptr()
+    assert tuple(output.shape) == tuple(x.shape)
+    assert tuple(output.transpose(1, 2).stride()) == (tokens * channels, channels, 1)
+    assert module._get_causal_conv1d_last_route() == "native-inference"
+    if "stateful" in mode:
+        assert result[1] is keywords["final_states_out"]
+
+
+def _tensor_work_of(call):
+    """Names of the tensor operations ``call`` runs that are not views: each allocates, or writes and so launches on a device."""
+
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    names = []
+
+    class Work(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if not func.is_view:
+                names.append(func.name())
+            return func(*args, **(kwargs or {}))
+
+    with Work(), torch.no_grad():
+        call()
+    return names
+
+
+@pytest.mark.parametrize("mode", ["plain", "stateful", "packed-stateful"])
+def test_a_call_on_pitched_rows_does_the_tensor_work_of_the_contiguous_call(monkeypatch, mode):
+    module = _ops_module()
+    batch, tokens, channels = 1, 5, 16
+    pitched, weight = _pitched_operands(batch=batch, tokens=tokens, channels=channels, pitch=24)
+    contiguous = pitched.transpose(1, 2).contiguous().as_subclass(_OnDevice).transpose(1, 2)
+    assert contiguous.transpose(1, 2).is_contiguous() and not pitched.transpose(1, 2).is_contiguous()
+    _device_with_dsl(monkeypatch, module, (10, 0), None)
+    _recording_backend(monkeypatch, [])
+
+    def call(x):
+        keywords = {}
+        sequences = batch
+        if "packed" in mode:
+            keywords["cu_seqlens"] = torch.tensor([0, 2, tokens], dtype=torch.int32).as_subclass(_OnDevice)
+            sequences = 2
+        if "stateful" in mode:
+            keywords["initial_states"] = torch.zeros(sequences, channels, 3, dtype=torch.bfloat16)
+            keywords["return_final_states"] = True
+            keywords["final_states_out"] = torch.empty(sequences, 3, channels, dtype=torch.bfloat16).transpose(1, 2)
+        return lambda: module.causal_conv1d(x, weight, activation="silu", **keywords)
+
+    contiguous_work = _tensor_work_of(call(contiguous))
+    pitched_work = _tensor_work_of(call(pitched))
+
+    assert pitched_work == contiguous_work
+    # The stand-in allocates the output and the state; the adapters of a stateful call pad the history and copy the state out.
+    expected = ["aten::empty.memory_format"] * 2
+    if "stateful" in mode:
+        expected = ["aten::zeros_like", "aten::cat", "aten::empty.memory_format", "aten::zeros", "aten::copy_"]
+    assert pitched_work == expected
+
+
+@pytest.mark.parametrize(
+    "layout",
+    ["row-major", "channel-last", "pitched", "pitched-batch", "pitched-one-token", "stepped-channels", "stepped-tokens", "one-token", "expanded"],
+)
+@pytest.mark.parametrize("producer", ["native", "generic"])
+def test_output_layout_adapter_returns_what_a_new_tensor_like_the_input_has(layout, producer):
+    """Whatever the input's layout, the result is laid out as ``torch.empty_like(x)``; a result that already is comes back as it is."""
+
+    module = _ops_module()
+    public_x = {
+        "row-major": lambda: torch.randn(2, 16, 5),
+        "channel-last": lambda: torch.randn(2, 5, 16).transpose(1, 2),
+        "pitched": lambda: torch.randn(1, 5, 24)[:, :, :16].transpose(1, 2),
+        "pitched-batch": lambda: torch.randn(2, 5, 24)[:, :, :16].transpose(1, 2),
+        "pitched-one-token": lambda: torch.randn(3, 24)[:, :16].unsqueeze(1).transpose(1, 2),
+        "stepped-channels": lambda: torch.randn(2, 5, 32)[:, :, ::2].transpose(1, 2),
+        "stepped-tokens": lambda: torch.randn(2, 16, 10)[:, :, ::2],
+        "one-token": lambda: torch.randn(2, 16, 1),
+        "expanded": lambda: torch.randn(1, 16, 5).expand(2, 16, 5),
+    }[layout]()
+    batch, channels, tokens = public_x.shape
+    backend_output = torch.randn(batch, tokens, channels).transpose(1, 2) if producer == "native" else torch.randn(batch, channels, tokens)
+
+    result = module._match_causal_conv1d_output_layout(backend_output, public_x)
+
+    torch.testing.assert_close(result, backend_output)
+    wanted = torch.empty_like(public_x)
+    observable = [axis for axis in range(3) if public_x.shape[axis] > 1]
+    assert [result.stride(axis) for axis in observable] == [wanted.stride(axis) for axis in observable]
+    if layout.startswith("pitched") and producer == "native":
+        assert result is backend_output
+
+
 def test_mixed_fp32_weight_declines_explicitly_when_native_layout_is_unavailable(
     monkeypatch,
 ):
