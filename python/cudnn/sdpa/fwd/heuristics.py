@@ -4940,7 +4940,7 @@ def nonpaged_thd_split_choice(caps: Capabilities, facts) -> Tuple[int, bool]:
     if _sm100_short_q_thd_split(caps, facts):
         kv_tiles = _ceil_div(facts.s_kv, 128)
         choice = _thd_split_wave_choice(facts, kv_tiles=kv_tiles, counted=True, rubin=False)
-        overfull = choice[0] == 1 and (kv_tiles // 2 >= SM100_THD_SHORT_Q_OVERFULL_MIN_TILES or (facts.s_q == 1 and kv_tiles >= 2))
+        overfull = choice[0] == 1 and (kv_tiles // 2 >= SM100_THD_SHORT_Q_OVERFULL_MIN_TILES or _sm100_q1_short_kv_split(facts, kv_tiles))
         if overfull and tuple(facts.device_cc or ()) == (10, 0):
             # Past the wave budget a 1-7 row launch is still bound by its KV loop: halving it beats the unsplit tile (cc 10.3 unmeasured).
             return 2, facts.h_q > facts.h_kv
@@ -5004,6 +5004,14 @@ def _thd_split_wave_choice(facts, *, kv_tiles: int, counted: bool, rubin: bool) 
 
 SM100_THD_SHORT_Q_SPLIT_MAX_S_Q = 7  # nonpaged_thd_split_choice's prefill band starts at 8 query rows
 SM100_THD_SHORT_Q_OVERFULL_MIN_TILES = 8  # KV tiles per half when the short-Q split overfills its wave budget
+
+
+def _sm100_q1_short_kv_split(facts, kv_tiles: int) -> bool:
+    """A one-row GQA launch whose cache is too short for the overfull halving still halves it on the packed single-Q split: the unsplit
+    multi-Q tile fills a few of its 128 rows per KV head, and at D64 reads K / V once per query head when the group does not divide
+    128. D64 power-of-two groups and MHA keep the unsplit tile, which keeps up with the split on caches under eight KV tiles."""
+    group = facts.h_q // facts.h_kv
+    return facts.s_q == 1 and kv_tiles >= 2 and group > 1 and (facts.d_qk == 128 or 128 % group != 0)
 
 
 def _sm100_short_q_thd_split(caps: Capabilities, facts) -> bool:
