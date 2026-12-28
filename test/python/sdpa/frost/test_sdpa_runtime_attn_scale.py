@@ -11,7 +11,7 @@ The dense forward rows TransformerEngine reaches also run over its packed QKV la
 strided slices of one buffer, under a static and a runtime scale.
 
 A device-resident FP32 (1, 1, 1, 1) attn_scale (the form FlashInfer binds when its Q / K calibration scales are tensors)
-is read by the SM100 D128 multi-Q and single-Q and SM120 general half kernels at launch: values written to the same device buffer between executes and between
+is read by the SM100 D128 multi-Q and single-Q and SM120 general and D256 half kernels at launch: values written to the same device buffer between executes and between
 CUDA Graph replays, negative and zero included, are each checked against the reference. Zero is attention with equal weight
 on the live keys.
 """
@@ -299,6 +299,7 @@ DEVICE_SCALE_ROWS = (
     ("sdpa_fwd_sm100_d128_multi_q", (100, 103), 64),
     ("sdpa_fwd_sm120_f16_general", (120, 121), 128),
     ("sdpa_fwd_sm120_f16_general", (120, 121), 64),
+    ("sdpa_fwd_sm120_d256_all_compute", (120, 121), 256),
 )
 
 
@@ -483,6 +484,7 @@ def test_device_resident_scale_rows():
     assert rows["sdpa_fwd_sm100_d128_single_q"].capabilities.device_scale
     assert not rows["sdpa_fwd_sm100_bi"].capabilities.device_scale
     assert rows["sdpa_fwd_sm120_f16_general"].capabilities.device_scale
+    assert rows["sdpa_fwd_sm120_d256_all_compute"].capabilities.device_scale
     # The SM120 rows beside the general body that do not load it, the batch-invariant class derived from it included.
     for name in ("sdpa_fwd_prefill_sm120", "sdpa_fwd_sm120_bi"):
         assert not rows[name].capabilities.device_scale, name
@@ -500,11 +502,17 @@ def test_device_resident_scale_rows():
         assert reason is not None and "device-resident" in reason, reason
 
 
-PAGED_CASES = (
-    # (id, Q lengths, KV lengths, page): FlashInfer's batch-prefill graph over a paged cache at decode and MTP lengths.
-    ("decode", (1, 1, 1, 1, 1), (513, 2048, 7, 100, 4000), 16),
-    ("mtp", (4, 4, 4, 4), (700, 1900, 33, 4096), 64),
-)
+PAGED_CASES = {
+    # FlashInfer's batch-prefill graph over a paged cache: (Q lengths, KV lengths, page).
+    "decode": ((1, 1, 1, 1, 1), (513, 2048, 7, 100, 4000), 16),
+    "mtp": ((4, 4, 4, 4), (700, 1900, 33, 4096), 64),
+    "prefill": ((37, 300, 1, 128), (37, 812, 64, 128), 16),
+}
+PAGED_ROWS = {
+    # engine: (device ccs, head dim, golden prefix, cases, whether a split plan must rank)
+    "sdpa_fwd_sm100_d128_single_q": ((100, 103), 128, "sdpa-fwd-sm100-single-q", ("decode", "mtp"), True),
+    "sdpa_fwd_sm120_d256_all_compute": ((120, 121), 256, "sdpa-fwd-sm120-d256-all-compute", ("prefill", "mtp"), False),
+}
 
 
 class _PagedThd:
@@ -590,30 +598,37 @@ class _PagedThd:
         return g, pack, out, (pack[scale_t] if scale is None else None)
 
 
+def _paged_row(engine):
+    sms, d, prefix, _, must_split = PAGED_ROWS[engine]
+    if _SM not in sms:
+        pytest.skip(f"{engine}: a device attn_scale is read on sm_{sms}; have sm_{_SM}")
+    return d, prefix, must_split
+
+
+def _ranked(g, engine):
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    return [i for i in range(len(g.plans)) if g.get_plan_name_at_index(i).startswith(engine + "[")]
+
+
 @requires_dsl
 @pytest.mark.L0
-@pytest.mark.parametrize("q_lens, kv_lens, page", [c[1:] for c in PAGED_CASES], ids=[c[0] for c in PAGED_CASES])
-def test_paged_thd_single_q_device_scale(q_lens, kv_lens, page):
-    """The single-Q decode row reads a device-resident attn_scale on FlashInfer's paged batch-prefill graph, through every
-    ranked split of the row (the packed THD split host included), at each sign and at zero, and across CUDA Graph replays;
-    the default plan of the device-scale graph is the default plan of the same graph at a float scale."""
-    engine = "sdpa_fwd_sm100_d128_single_q"
-    if _SM not in (100, 103):
-        pytest.skip(f"{engine}: a device attn_scale is read on sm_100 / sm_103; have sm_{_SM}")
-    case = _PagedThd(q_lens, kv_lens, page)
+@pytest.mark.parametrize("engine, case_id", [(e, c) for e, row in PAGED_ROWS.items() for c in row[3]])
+def test_paged_thd_device_scale(engine, case_id):
+    """A device-scale row reads a device-resident attn_scale on FlashInfer's paged batch-prefill graph, through every ranked
+    split of the row (the THD split hosts included), at each sign and at zero, and across CUDA Graph replays; the default
+    plan of the device-scale graph is the default plan of the same graph at a float scale."""
+    d, _, must_split = _paged_row(engine)
+    q_lens, kv_lens, page = PAGED_CASES[case_id]
+    case = _PagedThd(q_lens, kv_lens, page, d=d)
 
-    def ranked(g):
-        g.validate()
-        g.build_operation_graph()
-        g.create_execution_plans([cudnn.heur_mode.A])
-        return [i for i in range(len(g.plans)) if g.get_plan_name_at_index(i).startswith(engine + "[")]
-
-    g_float = case.graph(scale=128**-0.5)[0]
-    ranked(g_float)
+    g_float = case.graph(scale=d**-0.5)[0]
+    _ranked(g_float, engine)
     g_float.check_support()
     g_float.build_plans()
     g, pack, out, value = case.graph()
-    plans = ranked(g)
+    plans = _ranked(g, engine)
     assert plans, f"{engine} declines the device-scale graph"
     g.check_support()
     g.build_plans()
@@ -628,10 +643,10 @@ def test_paged_thd_single_q_device_scale(q_lens, kv_lens, page):
         g.select_plan(i)
         g.build_plans()
         ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
-        for scale in _scales(128):
+        for scale in _scales(d):
             value.fill_(scale)
             _check(_run(g, pack, out, ws), case.reference(scale), f"{g.get_plan_name_at_index(i)} device scale {scale:+.4f}")
-    assert any((s or 1) > 1 for s in seen), f"no split plan ranked: {seen}"
+    assert not must_split or any((s or 1) > 1 for s in seen), f"no split plan ranked: {seen}"
 
     # A CUDA Graph captured once reads the device scale at every replay.
     value.fill_(1.0)
@@ -640,7 +655,7 @@ def test_paged_thd_single_q_device_scale(q_lens, kv_lens, page):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         g.execute(pack, ws)
-    for scale in _scales(128):
+    for scale in _scales(d):
         value.fill_(scale)
         for buf in out.values():
             buf.fill_(float("nan"))
@@ -652,26 +667,27 @@ def test_paged_thd_single_q_device_scale(q_lens, kv_lens, page):
 @requires_dsl
 @pytest.mark.L0
 @pytest.mark.parametrize(
-    "case_id, scale",
-    [("decode", -(128**-0.5)), ("mtp", 0.0)],
-    ids=["decode-split-negative", "mtp-split-zero"],
+    "engine, case_id, scale",
+    [
+        ("sdpa_fwd_sm100_d128_single_q", "decode", -(128**-0.5)),
+        ("sdpa_fwd_sm100_d128_single_q", "mtp", 0.0),
+        ("sdpa_fwd_sm120_d256_all_compute", "mtp", -0.0625),
+        ("sdpa_fwd_sm120_d256_all_compute", "prefill", 0.0),
+    ],
+    ids=["single_q-decode-negative", "single_q-mtp-zero", "d256-mtp-negative", "d256-prefill-zero"],
 )
-def test_paged_thd_single_q_device_scale_determinism(case_id, scale):
-    """Repeatability of the single-Q row's first ranked split plan with a device-resident attn_scale: raw-byte replays under
-    concurrent work into fresh outputs, the FP64 reference at the bound scale, and the golden. The row's split count
-    follows the batch, so batch invariance is outside its contract."""
+def test_paged_thd_device_scale_determinism(engine, case_id, scale):
+    """Repeatability of a device-scale row's first ranked split plan (its first plan where none splits) with a device-resident
+    attn_scale: raw-byte replays under concurrent work into fresh outputs, the FP64 reference at the bound scale, and the
+    golden. These rows' split counts follow the batch, so batch invariance is outside their contract."""
     import determinism_utils as det
 
-    engine = "sdpa_fwd_sm100_d128_single_q"
-    if _SM not in (100, 103):
-        pytest.skip(f"{engine}: a device attn_scale is read on sm_100 / sm_103; have sm_{_SM}")
-    q_lens, kv_lens, page = next(c[1:] for c in PAGED_CASES if c[0] == case_id)
-    case = _PagedThd(q_lens, kv_lens, page)
+    d, prefix, _ = _paged_row(engine)
+    q_lens, kv_lens, page = PAGED_CASES[case_id]
+    case = _PagedThd(q_lens, kv_lens, page, d=d)
     g, pack, out, value = case.graph()
-    g.validate()
-    g.build_operation_graph()
-    g.create_execution_plans([cudnn.heur_mode.A])
-    plan = next(i for i in range(len(g.plans)) if g.get_plan_name_at_index(i).startswith(engine + "[") and (g.plans[i].knobs.split_kv or 1) > 1)
+    plans = _ranked(g, engine)
+    plan = next((i for i in plans if (g.plans[i].knobs.split_kv or 1) > 1), plans[0])
     g.select_plan(plan)
     g.check_support()
     g.build_plans()
@@ -689,7 +705,7 @@ def test_paged_thd_single_q_device_scale_determinism(case_id, scale):
     got = det.assert_replays(run)
     _check(got, case.reference(scale), f"{engine} split {split} device scale {scale:+.4f}")
     inputs = {"q": case.q, "k": case.k_pool, "v": case.v_pool, "block_table": case.table, "attn_scale": value}
-    det.assert_golden(f"sdpa-fwd-sm100-single-q-paged-thd-{case_id}-split{split}-device-scale{scale:+.4f}", inputs, got)
+    det.assert_golden(f"{prefix}-paged-thd-{case_id}-split{split}-device-scale{scale:+.4f}", inputs, got)
 
 
 # TransformerEngine's packed QKV layouts: the slices of one buffer it binds AS THEY ARE, (B, S, H, D) or (S, B, H, D)
