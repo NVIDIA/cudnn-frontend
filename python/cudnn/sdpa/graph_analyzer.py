@@ -503,6 +503,8 @@ class SdpaGraphFacts:
     key_mask_stride: tuple = ()
     # Build-local copy only. The caller may change the hard limit after ranking.
     build_workspace_limit: Optional[int] = None
+    # Name of the device the facts describe (cudnn._device.device_info, cuDeviceGetName); keys the per-part split models.
+    device_name: Optional[str] = None
 
     def __post_init__(self):
         # Facts built directly with batch_invariant=True (not by the analyzer) name the default class.
@@ -1099,6 +1101,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         device_cc=_device_cc(),
         device_sm_count=_device_sm_count(),
         device_l2_bytes=_device_l2_bytes(),
+        device_name=_device_fact("device_name"),
         q_t=q,
         k_t=k,
         v_t=v,
