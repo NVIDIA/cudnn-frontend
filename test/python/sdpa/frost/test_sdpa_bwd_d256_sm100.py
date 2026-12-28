@@ -504,6 +504,22 @@ def test_additive_bias_gqa_ragged_seqlens(lead):
 
 
 @requires_pre_rubin_blackwell
+@pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
+@pytest.mark.parametrize("causal", [False, True], ids=["no-mask", "causal"])
+@pytest.mark.parametrize("lead", [(2, 1, 1), (2, 1, 300)], ids=["per-key", "per-cell"])
+def test_additive_bias_fully_masked_rows(dt, causal, lead):
+    """Query rows whose bias masks every key: the forward writes LSE = -inf and O = 0 there, and the rows must contribute zero to
+    every gradient. A per-key bias masks all rows of batch 0, a per-cell bias its first 64."""
+    sq = 300
+    bias = _additive_bias(lead, (2, 1), sq, sq, dt).clone()
+    dead_rows = sq if lead[2] == 1 else 64
+    bias[0, :, :dead_rows] = float("-inf")
+    masks = dict(keep=_causal_keep(sq, sq, causal=True), use_causal_mask=True) if causal else {}
+    run = _run(dt=dt, sq=sq, skv=sq, bias=bias, **masks).check()
+    assert not run.outs[0][0][0, :, :dead_rows].any(), "dQ of a fully masked row must be zero"
+
+
+@requires_pre_rubin_blackwell
 def test_additive_bias_under_the_causal_mask():
     bias = _additive_bias((2, 1, 1), (2, 1), 512, 512, torch.bfloat16)
     _run(keep=_causal_keep(512, 512, causal=True), use_causal_mask=True, bias=bias).check()
