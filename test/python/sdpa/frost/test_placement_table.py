@@ -263,13 +263,15 @@ def test_sm100_q1_paged_d64_wide_groups_key_apart(h_q, h_kv, wide):
     """cc 10.0 paged single-row D64 decode keys the measured groups 16 and 32 apart of the rest; wider groups were not timed."""
     key = pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=64, d_v=64))
     assert (key[8] == "gqa_wide") == wide, key
+    assert pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=128, d_v=128))[8] != "gqa_wide"  # D128 timed groups 2-32 as one class
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("thd", [False, True])
-def test_sm100_q1_paged_d64_entry_covers_padded_q_only(thd):
-    """The cc 10.0 paged single-row D64 GQA entries were timed on padded Q; a THD Q over the same page pool keys apart of them."""
-    f = _facts(h_q=32, h_kv=4, d_qk=64, d_v=64, thd=thd, max_total_seq_len_q=8 if thd else None)
+def test_sm100_q1_paged_entry_covers_padded_q_only(d, thd):
+    """The cc 10.0 paged single-row D64 / D128 GQA entries were timed on padded Q; a THD Q over the same page pool keys apart of them."""
+    f = _facts(h_q=32, h_kv=4, d_qk=d, d_v=d, thd=thd, max_total_seq_len_q=8 if thd else None)
     key = pt.class_key(ROW, f)
     assert (key[8] == "gqa") != thd and (key in pt.TABLE) != thd, key
 
