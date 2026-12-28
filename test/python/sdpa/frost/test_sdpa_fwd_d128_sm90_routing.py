@@ -744,6 +744,7 @@ print("COMPILED")
 """
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("file, d", [("sm90/d128_f16_multi_q/kernel.py", 128), ("sm90/f16_three_wg/kernel.py", 256)], ids=["d128", "d512"])
 def test_sm90_templates_set_every_kernel_attribute_the_prepared_host_reads(tmp_path, file, d):
     """Both templates trace-compile a THD plan with per-port origins through the shared prepared host, for sm_90a in a child
