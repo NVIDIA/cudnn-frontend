@@ -250,11 +250,20 @@ def _select_i32(cond, a, b):
     return cutlass.Int32(arith.select(cond.ir_value(), cutlass.Int32(a).ir_value(), cutlass.Int32(b).ir_value()))
 
 
-# In-launch reduction (CLUSTER_K_REDUCE) through distributed shared memory: chunk s owns a DSM_SLICE-wide slice of d (a multiple of
-# four, the fold's quad), receives every chunk's FP32 partial of that slice ([split][d][column] words) and every chunk's COLS
-# partial LSEs ([split][column]) by st.async, and folds the slice once all bytes landed on its mbarrier.
-DSM_SLICE = 4 * ((TILE_O + 4 * SPLIT_KV - 1) // (4 * SPLIT_KV))
-DSM_COLS = COL_GROUPS * COLS  # every softmax group's columns, [split][d][column] and [split][column]
+# In-launch reduction (CLUSTER_K_REDUCE) through distributed shared memory: chunk s owns a slice of d (_dsm_slice), receives every
+# chunk's FP32 partial of that slice and every chunk's DSM_COLS partial LSEs ([split][column]), and folds the slice once all bytes
+# landed on its mbarrier. The 16- and 32-column units send [split][d][column] words by st.async; the 64-row body sends
+# [split][row][d] blocks by bulk copy (_dsm_bulk).
+
+
+def _dsm_slice(width: int) -> int:
+    """Each chunk's slice of ``width`` d columns: a multiple of four (the fold's quad), SPLIT_KV slices covering ``width``. The
+    senders, the owners' expected byte counts and the fold all read it; a mismatch leaves an owner waiting on its mbarrier."""
+    return 4 * ((width + 4 * SPLIT_KV - 1) // (4 * SPLIT_KV))
+
+
+DSM_SLICE = _dsm_slice(TILE_O)
+DSM_COLS = COL_GROUPS * COLS  # the unit's query columns (the 64-row body's rows): [split][column] LSEs
 DSM_O_WORDS = SPLIT_KV * DSM_SLICE * DSM_COLS
 DSM_LSE_WORDS = SPLIT_KV * DSM_COLS
 # The fold's group: the separate pass's lean group for this many chunks (G_LEAN_SMALL up to eight, G_S past it).
@@ -294,6 +303,22 @@ def _dsm_send1(dst, v0, bar, rank):
         " mov.b32 x0, {$r1};\n"
         " st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [ra], x0, [rb];\n}",
         read_only_args=[dst, v0, rank, bar],
+    )
+
+
+@cute.jit
+def _dsm_bulk(dst, src, n_bytes, bar, rank):
+    """cp.async.bulk ``n_bytes`` from this CTA's shared ``src`` to ``dst``'s offset in cluster CTA ``rank``'s shared memory,
+    completing them on its ``bar``. ``rank`` is another CTA of the cluster (this copy direction may not target the issuing CTA);
+    ``dst``, ``src`` and ``n_bytes`` are multiples of 16 bytes, and the caller fences its writes of ``src`` to the async proxy
+    first. The copy reads ``src`` after this returns and signals only the receiver, so this CTA
+    must not exit or reuse ``src`` until the receiver has observed ``bar``."""
+    nvvm.inline_ptx(
+        "{ .reg .b32 ra, rb;\n"
+        " mapa.shared::cluster.u32 ra, {$r0}, {$r3};\n"
+        " mapa.shared::cluster.u32 rb, {$r4}, {$r3};\n"
+        " cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes [ra], [{$r1}], {$r2}, [rb];\n}",
+        read_only_args=[dst, src, n_bytes, rank, bar],
     )
 
 
@@ -861,6 +886,102 @@ def _warp_reduce_max(x):
 
 
 @cute.jit
+def _dsm_fold(
+    dsm_o,
+    dsm_lse,
+    dsm_bar,
+    final_o_tensor,
+    final_lse_tensor,
+    tidx,
+    split_idx,
+    batch_idx,
+    tok0,
+    head_idx,
+    seqlen_q,
+    G,
+    rows_major: cutlass.Constexpr[bool],
+    exit_arrive: cutlass.Constexpr[bool] = False,
+):
+    """The in-launch reduction's fold of this chunk's d slice: the lean group's reduction over the words every chunk sent
+    (split_combine._lean_accumulate at the lean group _FOLD_G, operation for operation, split slots clamped as there), then the separate
+    pass's half store and Stats. The slab holds [split][d][column] words, or [split][row][d] when ``rows_major`` (the 64-row
+    body). With ``exit_arrive`` the CTA arrives on the cluster barrier once its slice has landed, or at once when it owns
+    none; the caller waits on it before exiting."""
+    ZERO = cutlass.Float32(0.0)
+    ONE = cutlass.Float32(1.0)
+    NEG_INF = cutlass.Float32(float("-inf"))
+    D_V = cutlass.const_expr(final_o_tensor.shape[3])
+    DSM_SLICE_V = _dsm_slice(D_V)
+    QUADS = DSM_SLICE_V // 4
+    n_own = cute.math.min(cute.math.max(cutlass.Int32(D_V) - split_idx * cutlass.Int32(DSM_SLICE_V), cutlass.Int32(0)), cutlass.Int32(DSM_SLICE_V))
+    if cutlass.const_expr(exit_arrive):
+        if n_own == cutlass.Int32(0):
+            nvvm.barrier_cluster_arrive_relaxed_aligned()
+    if n_own > cutlass.Int32(0):
+        # The peers' st.async stores and bulk copies complete this barrier with cluster-scope release; a cluster-scope acquire
+        # orders the reads.
+        wait_cluster_acquire(dsm_bar.smem_ptr, cutlass.Int32(0))
+        if cutlass.const_expr(exit_arrive):
+            nvvm.barrier_cluster_arrive_relaxed_aligned()
+        o_ptr = Pointer(dsm_o.data_ptr(), dtype=cutlass.Float32)
+        l_ptr = Pointer(dsm_lse.data_ptr(), dtype=cutlass.Float32)
+        if cutlass.const_expr(final_lse_tensor is not None):
+            final_lse = cutlass.make_array_view(final_lse_tensor)
+        neg_inf = NEG_INF
+        for item in cutlass.range_constexpr((Q_BOX_ROWS * QUADS + SOFTMAX_LANES - 1) // SOFTMAX_LANES):
+            flat = cutlass.Int32(item * SOFTMAX_LANES) + tidx
+            row = flat // cutlass.Int32(QUADS)
+            d0_loc = (flat % cutlass.Int32(QUADS)) * cutlass.Int32(4)
+            fold_tok = tok0 + row // G
+            fold_head = head_idx * G + row % G
+            if (row < cutlass.Int32(Q_BOX_ROWS)) & (d0_loc < n_own) & (fold_tok < seqlen_q):
+                lse_v = []
+                o_v = []
+                for sl in cutlass.range_constexpr(_FOLD_G):
+                    s_eff = min(sl, SPLIT_KV - 1)
+                    lse_v.append(cutlass.Float32((l_ptr + (cutlass.Int32(s_eff * DSM_COLS) + row)).load()))
+                    if cutlass.const_expr(rows_major):
+                        ob = (cutlass.Int32(s_eff * DSM_COLS) + row) * cutlass.Int32(DSM_SLICE_V) + d0_loc
+                        o_v.append([cutlass.Float32((o_ptr + (ob + cutlass.Int32(k))).load()) for k in range(4)])
+                    else:
+                        ob = (cutlass.Int32(s_eff * DSM_SLICE_V) + d0_loc) * cutlass.Int32(DSM_COLS) + row
+                        o_v.append([cutlass.Float32((o_ptr + (ob + cutlass.Int32(k * DSM_COLS))).load()) for k in range(4)])
+                m = neg_inf
+                for sl in cutlass.range_constexpr(_FOLD_G):
+                    m = cute.math.max(m, lse_v[sl])
+                all_dead = m == neg_inf
+                m_safe = _select_f32(all_dead, ZERO, m)
+                acc0 = ZERO
+                acc1 = ZERO
+                acc2 = ZERO
+                acc3 = ZERO
+                den = ZERO
+                for sl in cutlass.range_constexpr(_FOLD_G):
+                    lse_s = lse_v[sl]
+                    v = o_v[sl]
+                    live = (lse_s > neg_inf) & (cutlass.Int32(sl) < cutlass.Int32(SPLIT_KV))
+                    e = cute.math.exp(lse_s - m_safe, fastmath=True)
+                    w = _select_f32(live, e, ZERO)
+                    live = w > ZERO
+                    v0 = _select_f32(live, v[0], ZERO)
+                    v1 = _select_f32(live, v[1], ZERO)
+                    v2 = _select_f32(live, v[2], ZERO)
+                    v3 = _select_f32(live, v[3], ZERO)
+                    den = den + w
+                    acc0 = acc0 + w * v0
+                    acc1 = acc1 + w * v1
+                    acc2 = acc2 + w * v2
+                    acc3 = acc3 + w * v3
+                inv_den = ONE / cute.math.max(den, cutlass.Float32(1e-30))
+                inv_den = _select_f32(all_dead, ZERO, inv_den)
+                d0 = split_idx * cutlass.Int32(DSM_SLICE_V) + d0_loc
+                _store_half_quad(final_o_tensor, batch_idx, fold_tok, fold_head, d0, acc0 * inv_den, acc1 * inv_den, acc2 * inv_den, acc3 * inv_den)
+                if cutlass.const_expr(final_lse_tensor is not None):
+                    if d0 == cutlass.Int32(0):
+                        final_lse[batch_idx, fold_head, fold_tok] = lean_fold_stats(all_dead, den, m_safe)
+
+
+@cute.jit
 def _softmax_warp_group(
     tmem_ptr_i32,
     bars,
@@ -1304,7 +1425,7 @@ def _softmax_warp_group(
     if cutlass.const_expr(reduce_follows):
         # Every peer is past its main loop (its slab on the K/V ring is free) and its mbarrier is initialized.
         nvvm.barrier_cluster_wait_aligned()
-        DSM_SLICE_V = 4 * ((D_V + 4 * SPLIT_KV - 1) // (4 * SPLIT_KV))
+        DSM_SLICE_V = _dsm_slice(D_V)
         DSM_OWNERS = (D_V + DSM_SLICE_V - 1) // DSM_SLICE_V
         if lane < cutlass.Int32(D_V):
             owner = lane // cutlass.Int32(DSM_SLICE_V)
@@ -1337,66 +1458,7 @@ def _softmax_warp_group(
     bars.mb_tmem_dealloc.arrive()
 
     if cutlass.const_expr(reduce_follows):
-        # This chunk's slice: the lean group's reduction (split_combine._lean_accumulate at G_LEAN_SMALL, operation for operation,
-        # split slots clamped as there) over the words every chunk sent, then the separate pass's half store and Stats.
-        DSM_SLICE_V = 4 * ((D_V + 4 * SPLIT_KV - 1) // (4 * SPLIT_KV))
-        QUADS = DSM_SLICE_V // 4
-        n_own = cute.math.min(cute.math.max(cutlass.Int32(D_V) - split_idx * cutlass.Int32(DSM_SLICE_V), cutlass.Int32(0)), cutlass.Int32(DSM_SLICE_V))
-        if n_own > cutlass.Int32(0):
-            # The peers' st.async complete this barrier with cluster-scope release; a cluster-scope acquire orders the reads.
-            wait_cluster_acquire(dsm_bar.smem_ptr, cutlass.Int32(0))
-            o_ptr = Pointer(dsm_o.data_ptr(), dtype=cutlass.Float32)
-            l_ptr = Pointer(dsm_lse.data_ptr(), dtype=cutlass.Float32)
-            if cutlass.const_expr(final_lse_tensor is not None):
-                final_lse = cutlass.make_array_view(final_lse_tensor)
-            neg_inf = NEG_INF
-            for item in cutlass.range_constexpr((Q_BOX_ROWS * QUADS + SOFTMAX_LANES - 1) // SOFTMAX_LANES):
-                flat = cutlass.Int32(item * SOFTMAX_LANES) + tidx
-                row = flat // cutlass.Int32(QUADS)
-                d0_loc = (flat % cutlass.Int32(QUADS)) * cutlass.Int32(4)
-                fold_tok = tok0 + row // G
-                fold_head = head_idx * G + row % G
-                if (row < cutlass.Int32(Q_BOX_ROWS)) & (d0_loc < n_own) & (fold_tok < seqlen_q):
-                    lse_v = []
-                    o_v = []
-                    for sl in cutlass.range_constexpr(_FOLD_G):
-                        s_eff = min(sl, SPLIT_KV - 1)
-                        lse_v.append(cutlass.Float32((l_ptr + (cutlass.Int32(s_eff * DSM_COLS) + row)).load()))
-                        ob = (cutlass.Int32(s_eff * DSM_SLICE_V) + d0_loc) * cutlass.Int32(DSM_COLS) + row
-                        o_v.append([cutlass.Float32((o_ptr + (ob + cutlass.Int32(k * DSM_COLS))).load()) for k in range(4)])
-                    m = neg_inf
-                    for sl in cutlass.range_constexpr(_FOLD_G):
-                        m = cute.math.max(m, lse_v[sl])
-                    all_dead = m == neg_inf
-                    m_safe = _select_f32(all_dead, ZERO, m)
-                    acc0 = ZERO
-                    acc1 = ZERO
-                    acc2 = ZERO
-                    acc3 = ZERO
-                    den = ZERO
-                    for sl in cutlass.range_constexpr(_FOLD_G):
-                        lse_s = lse_v[sl]
-                        v = o_v[sl]
-                        live = (lse_s > neg_inf) & (cutlass.Int32(sl) < cutlass.Int32(SPLIT_KV))
-                        e = cute.math.exp(lse_s - m_safe, fastmath=True)
-                        w = _select_f32(live, e, ZERO)
-                        live = w > ZERO
-                        v0 = _select_f32(live, v[0], ZERO)
-                        v1 = _select_f32(live, v[1], ZERO)
-                        v2 = _select_f32(live, v[2], ZERO)
-                        v3 = _select_f32(live, v[3], ZERO)
-                        den = den + w
-                        acc0 = acc0 + w * v0
-                        acc1 = acc1 + w * v1
-                        acc2 = acc2 + w * v2
-                        acc3 = acc3 + w * v3
-                    inv_den = ONE / cute.math.max(den, cutlass.Float32(1e-30))
-                    inv_den = _select_f32(all_dead, ZERO, inv_den)
-                    d0 = split_idx * cutlass.Int32(DSM_SLICE_V) + d0_loc
-                    _store_half_quad(final_o_tensor, batch_idx, fold_tok, fold_head, d0, acc0 * inv_den, acc1 * inv_den, acc2 * inv_den, acc3 * inv_den)
-                    if cutlass.const_expr(final_lse_tensor is not None):
-                        if d0 == cutlass.Int32(0):
-                            final_lse[batch_idx, fold_head, fold_tok] = lean_fold_stats(all_dead, den, m_safe)
+        _dsm_fold(dsm_o, dsm_lse, dsm_bar, final_o_tensor, final_lse_tensor, tidx, split_idx, batch_idx, tok0, head_idx, seqlen_q, G, False)
 
 
 # === 64-row body (N_Q = 64) =================================================================================================
@@ -1413,6 +1475,9 @@ ROWS_K_AHEAD = 4
 ROWS_HALF = TILE_N // 2
 ROWS_P_WORDS = ROWS_HALF * BPE // 4
 ROWS_XCH_WORDS = 2 * ROWS_M * 2  # [group][row][max, sum]
+# The 64-row body's reduce slab ([split][row][d] words: each thread holds one row's 32 consecutive d) has its own bytes beside
+# Q, the K/V ring, the row exchange and the LSE slab, so every warp arrives on the cluster barrier at kernel start.
+_ROWS_REDUCE_SMEM_BYTES = (qBufferElems + STAGES * kvBufferElems) * 1 + (ROWS_XCH_WORDS + DSM_LSE_WORDS + DSM_O_WORDS) * 4 + 1024
 # A row's running max moves only when a tile's max exceeds it by more than this (log2 units of the scaled score): the exponents
 # of a stale max stay below 2^(P_CAST_LOG2_SCALE + ROWS_LAZY_MAX_LOG2), inside the FP8 P cast's range (E4M3 448 > 2^8.75).
 ROWS_LAZY_MAX_LOG2 = 0.75
@@ -1851,6 +1916,13 @@ def _rows_softmax(
     descale_s_t=None,
     scale_s_t=None,
     sinks_tensor=None,
+    reduce_follows: cutlass.Constexpr[bool] = False,
+    dsm_o=None,
+    dsm_lse=None,
+    dsm_bar=None,
+    final_o_tensor: Optional[cute.Tensor] = None,
+    final_lse_tensor: Optional[cute.Tensor] = None,
+    stage_smem=None,
 ):
     nvvm.barrier_cta_sync(barrier_id=_BAR_TMEM, thread_count=32 * (SOFTMAX_WARPS + 1))
     tidx = cute.arch.thread_idx()[0]
@@ -2023,7 +2095,69 @@ def _rows_softmax(
         nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)
     O_ET = o_tensor.element_type
     O_VEC = cutlass.const_expr(O_ET in (cutlass.BFloat16, cutlass.Float16, cutlass.Float32) and D_V % 32 == 0)
-    if live:
+    if cutlass.const_expr(reduce_follows):
+        # The partial this thread's row would store (a dead row's LSE is -inf, so the fold skips its words), sent as
+        # [split][row][d] words to the owner of each d slice, and the row's LSE to every owner.
+        vals = []
+        for c in cutlass.range_constexpr(32):
+            val = _select_f32(l0 > ZERO, cutlass.Float32(o0[c]) * w0, ZERO) + _select_f32(l1 > ZERO, cutlass.Float32(o1[c]) * w1, ZERO)
+            vals.append(_select_f32(dead, ZERO, val) * output_scale)
+        # Every peer's mbarrier is initialized.
+        nvvm.barrier_cluster_wait_aligned()
+        DSM_SLICE_V = _dsm_slice(D_V)
+        DSM_OWNERS = (D_V + DSM_SLICE_V - 1) // DSM_SLICE_V
+        # The partial travels to every other owner as bulk copies of [row][d slice] blocks, staged in the K/V ring (idle once O
+        # is final): its words land at the slab offsets a per-word store would use. The block this chunk owns is stored straight
+        # into its own slab, since a bulk copy of this direction may not target the issuing CTA. Columns past D_V inside an
+        # owner's slice travel with the block and are never read by the fold. When a slice divides the 64 d columns a softmax
+        # group holds, each warp pushes its own 16 rows to the owners of those columns after a warp-level sync; otherwise thread
+        # 0 pushes whole blocks after the softmax warps' named barrier.
+        BLOCK_WORDS = DSM_COLS * DSM_SLICE_V
+        PER_WARP = 64 % DSM_SLICE_V == 0
+        assert DSM_OWNERS * BLOCK_WORDS * 4 <= STAGES * kvBufferElems, "the staged partial blocks must fit in the K/V ring"
+        stage = Pointer(stage_smem.data_ptr(), dtype=cutlass.Float32)
+        own_slab = Pointer(dsm_o.data_ptr(), dtype=cutlass.Float32)
+        for q4 in cutlass.range_constexpr(8):
+            d = d0 + cutlass.Int32(4 * q4)
+            owner = d // cutlass.Int32(DSM_SLICE_V)
+            if owner < cutlass.Int32(DSM_OWNERS):
+                within = row * cutlass.Int32(DSM_SLICE_V) + d - owner * cutlass.Int32(DSM_SLICE_V)
+                quad = cutlass.Vector.from_elements((vals[4 * q4], vals[4 * q4 + 1], vals[4 * q4 + 2], vals[4 * q4 + 3]), cutlass.Float32)
+                if owner == split_idx:
+                    (own_slab + (split_idx * cutlass.Int32(BLOCK_WORDS) + within)).store(quad, alignment=16)
+                else:
+                    (stage + (owner * cutlass.Int32(BLOCK_WORDS) + within)).store(quad, alignment=16)
+        nvvm.fence_proxy("async.shared", space="cta")
+        if cutlass.const_expr(PER_WARP):
+            nvvm.bar_warp_sync(cute.arch.FULL_MASK)
+            if wl == cutlass.Int32(0):
+                SUB_WORDS = 16 * DSM_SLICE_V
+                for k in cutlass.range_constexpr(64 // DSM_SLICE_V):
+                    o = grp * cutlass.Int32(64 // DSM_SLICE_V) + cutlass.Int32(k)
+                    if (o < cutlass.Int32(DSM_OWNERS)) & (o != split_idx):
+                        _dsm_bulk(
+                            dsm_o.subview((split_idx * cutlass.Int32(BLOCK_WORDS) + wq * cutlass.Int32(SUB_WORDS)) * cutlass.Int32(4)),
+                            stage_smem.subview((o * cutlass.Int32(BLOCK_WORDS) + wq * cutlass.Int32(SUB_WORDS)) * cutlass.Int32(4)),
+                            cutlass.Int32(SUB_WORDS * 4),
+                            dsm_bar.smem_ptr,
+                            o,
+                        )
+        else:
+            nvvm.barrier_cta_sync(barrier_id=_BAR_SOFTMAX, thread_count=SOFTMAX_LANES)
+            if tidx == cutlass.Int32(0):
+                for o in cutlass.range_constexpr(DSM_OWNERS):
+                    if cutlass.Int32(o) != split_idx:
+                        _dsm_bulk(
+                            dsm_o.subview(split_idx * cutlass.Int32(BLOCK_WORDS * 4)),
+                            stage_smem.subview(cutlass.Int32(o * BLOCK_WORDS * 4)),
+                            cutlass.Int32(BLOCK_WORDS * 4),
+                            dsm_bar.smem_ptr,
+                            cutlass.Int32(o),
+                        )
+        if (grp == cutlass.Int32(0)) & (half == cutlass.Int32(0)):
+            for o in cutlass.range_constexpr(DSM_OWNERS):
+                _dsm_send1(dsm_lse.subview(split_idx * cutlass.Int32(DSM_COLS) + row), lse, dsm_bar.smem_ptr, cutlass.Int32(o))
+    elif live:
         vals = []
         for c in cutlass.range_constexpr(32):
             # Selects, not products: O of a dead or trimmed row, or of a group without a live key, can hold NaN.
@@ -2076,6 +2210,14 @@ def _rows_softmax(
             amax_ptr = Pointer(amax_o_tensor.iterator.raw_ptr(), dtype=cutlass.Int32)
             nvvm.atomicrmw(nvvm.AtomicOp.MAX, amax_ptr, amax_warp.bitcast(cutlass.Int32))
     bars.mb_tmem_dealloc.arrive()
+    if cutlass.const_expr(reduce_follows):
+        # The fold reads the rows of this chunk's own block that other softmax warps stored into the slab.
+        nvvm.barrier_cta_sync(barrier_id=_BAR_SOFTMAX, thread_count=SOFTMAX_LANES)
+        # Exit rendezvous: a bulk copy reads its sender's K/V ring after the issue and signals only the receiver, so no CTA of
+        # the cluster exits before every owner has observed its slice. The fold arrives once this CTA's slice has landed, so
+        # the barrier completes while the owners fold.
+        _dsm_fold(dsm_o, dsm_lse, dsm_bar, final_o_tensor, final_lse_tensor, tidx, split_idx, batch_idx, tok0, head_idx, seqlen_q, G, True, True)
+        nvvm.barrier_cluster_wait_aligned()
 
 
 @cute.jit
@@ -2111,9 +2253,24 @@ def _rows_kernel_body(
     descale_s_t,
     scale_s_t,
     sinks_tensor=None,
+    final_o_tensor: Optional[cute.Tensor] = None,
+    final_lse_tensor: Optional[cute.Tensor] = None,
 ):
-    """The 64-row body's shared memory, barriers and warp roles: SOFTMAX_WARPS softmax warps (two groups), the MMA warp, the TMA warp."""
+    """The 64-row body's shared memory, barriers and warp roles: SOFTMAX_WARPS softmax warps (two groups), the MMA warp, the TMA
+    warp. Under the in-launch reduction (``final_o_tensor``) the reduce slab has its own bytes."""
     xch_smem = cutlass.Array(cutlass.Float32, ROWS_XCH_WORDS, alignment=16, space=cutlass.AddressSpace.smem)
+    dsm_lse = None
+    dsm_bar = None
+    dsm_o = None
+    if cutlass.const_expr(final_o_tensor is not None):
+        if cutlass.const_expr(_ROWS_REDUCE_SMEM_BYTES > _SMEM_BUDGET_BYTES):
+            raise ValueError(
+                f"decode_d128_fp8: the 64-row body's reduce slab ({DSM_O_WORDS * 4} B) does not fit beside {STAGES} K/V stages "
+                f"({_ROWS_REDUCE_SMEM_BYTES} of {_SMEM_BUDGET_BYTES} B)"
+            )
+        dsm_o = cutlass.Array(cutlass.Uint8, DSM_O_WORDS * 4, alignment=16, space=cutlass.AddressSpace.smem)
+        dsm_lse = cutlass.Array(cutlass.Float32, DSM_LSE_WORDS, alignment=16, space=cutlass.AddressSpace.smem)
+        dsm_bar = MBarrier(cutlass.Array(cutlass.Int64, 1, alignment=16, space=cutlass.AddressSpace.smem), stages=1, init_count=1, producer=Producer.TMA_LOAD)
     tmem_ptr_i32 = cutlass.Array(cutlass.Int32, 1, alignment=16, space=cutlass.AddressSpace.smem)
     sQ = SmemTile(
         base=sQ_raw,
@@ -2162,6 +2319,16 @@ def _rows_kernel_body(
                 bars.mb_o_done[g].init()
             bars.mb_o_full.init()
             bars.mb_tmem_dealloc.init()
+            if cutlass.const_expr(final_o_tensor is not None):
+                # This chunk's slice arrives from every other chunk by bulk copy (its own block is stored in place), and every
+                # chunk's 64 LSEs, its own included, by st.async: (SPLIT_KV - 1) x a whole slice of d columns x 64 rows + SPLIT_KV x
+                # 64 words.
+                dsm_v = cutlass.const_expr(final_o_tensor.shape[3])
+                slice_v = _dsm_slice(dsm_v)
+                n_own = cute.math.min(cute.math.max(cutlass.Int32(dsm_v) - split_idx * cutlass.Int32(slice_v), cutlass.Int32(0)), cutlass.Int32(slice_v))
+                dsm_bar.init()
+                if n_own > cutlass.Int32(0):
+                    dsm_bar.arrive(n_bytes=cutlass.Int32(((SPLIT_KV - 1) * slice_v + SPLIT_KV) * DSM_COLS * 4))
     if cutlass.const_expr(Q_BOX_ROWS < N_Q):
         # Zero the Q rows the TMA box does not cover (a head group that does not divide 64), so their scores stay finite.
         if warp_idx < SOFTMAX_WARPS:
@@ -2177,6 +2344,9 @@ def _rows_kernel_body(
             nvvm.fence_proxy("async.shared", space="cta")
     nvvm.fence_mbarrier_init()
     nvvm.barrier_cta_sync()
+    if cutlass.const_expr(final_o_tensor is not None):
+        # Publishes this CTA's mbarrier init to the cluster before any peer's copy completes on it (waited before the sends).
+        nvvm.barrier_cluster_arrive_relaxed_aligned()
     if warp_idx < SOFTMAX_WARPS:
         _rows_softmax(
             tmem_ptr_i32,
@@ -2203,6 +2373,13 @@ def _rows_kernel_body(
             descale_s_t=descale_s_t,
             scale_s_t=scale_s_t,
             sinks_tensor=sinks_tensor,
+            reduce_follows=final_o_tensor is not None,
+            dsm_o=dsm_o,
+            dsm_lse=dsm_lse,
+            dsm_bar=dsm_bar,
+            final_o_tensor=final_o_tensor,
+            final_lse_tensor=final_lse_tensor,
+            stage_smem=sKV_raw,
         )
     elif warp_idx == MMA_WARP_ID:
         _rows_mma(sQ, sK, sVt, tmem_ptr_i32, bars, seq_kv_lens_tensor, seq_q_lens_addr, seqlen_q, seqlen_kv, batch_idx, split_idx, tok0, use_pdl=use_pdl)
@@ -2230,6 +2407,13 @@ def _rows_kernel_body(
             paged_hnd=paged_hnd,
             use_pdl=use_pdl,
         )
+    if cutlass.const_expr(final_o_tensor is not None):
+        if warp_idx >= SOFTMAX_WARPS:
+            # The MMA and TMA warps close their cluster-barrier phase (the softmax warps waited before their sends), then join the
+            # exit rendezvous the softmax warps arrive on in their fold.
+            nvvm.barrier_cluster_wait_aligned()
+            nvvm.barrier_cluster_arrive_relaxed_aligned()
+            nvvm.barrier_cluster_wait_aligned()
 
 
 @cute.kernel
@@ -2320,6 +2504,8 @@ def _kernel(
             descale_s_t,
             scale_s_t,
             sinks_tensor,
+            final_o_tensor=final_o_tensor,
+            final_lse_tensor=final_lse_tensor,
         )
         return
     sP_raw = cutlass.Array(cutlass.Int32, P_SLOTS * pBufferWords, alignment=1024, space=cutlass.AddressSpace.smem)
@@ -2405,7 +2591,7 @@ def _kernel(
             if cutlass.const_expr(final_o_tensor is not None):
                 # This chunk's slice arrives from every chunk (itself included): SPLIT_KV x (its d columns x COLS + COLS) words.
                 dsm_v = cutlass.const_expr(final_o_tensor.shape[3])
-                slice_v = 4 * ((dsm_v + 4 * SPLIT_KV - 1) // (4 * SPLIT_KV))
+                slice_v = _dsm_slice(dsm_v)
                 n_own = cute.math.min(cute.math.max(cutlass.Int32(dsm_v) - split_idx * cutlass.Int32(slice_v), cutlass.Int32(0)), cutlass.Int32(slice_v))
                 dsm_bar.init()
                 if n_own > cutlass.Int32(0):
@@ -2723,10 +2909,9 @@ CLUSTER_COMBINE_BY_KNOB = True
 
 def cluster_combine_supported(d_qk: int, d_v: int) -> bool:
     """Whether THIS rendering has the in-launch reduction: 2 .. ``_FOLD_MAX_SPLITS`` chunks (past eight a non-portable cluster),
-    the D128 rendering on a 16- or 32-column tile, a half O whose head width is whole warps, no sink and natural-log Stats."""
+    the D128 rendering on any of its tiles, a half O whose head width is whole warps, no sink and natural-log Stats."""
     return bool(
         2 <= SPLIT_KV <= _FOLD_MAX_SPLITS
-        and not ROWS
         and CFG.TILE_K == 128
         and CFG.TILE_O == 128
         and 0 < d_qk <= CFG.TILE_K

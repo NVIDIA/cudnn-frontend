@@ -27,6 +27,11 @@ from warm_stress import StressCase, assert_release_dependence, assert_warm_stres
 
 pytestmark = [pytest.mark.L0, requires_frost_conv_sm, requires_dense_cutedsl]
 
+_CTA_RELEASE_ARRIVE_OPCODES = (
+    "mbarrier.arrive.release.cta.shared::cluster.b64",
+    "mbarrier.arrive.shared::cluster.b64",
+)
+
 
 def _conv3d_exact_reference(image: torch.Tensor, weight: torch.Tensor, pre_padding: tuple[int, int, int], post_padding: tuple[int, int, int]) -> torch.Tensor:
     with torch.backends.cudnn.flags(allow_tf32=False):
@@ -120,7 +125,8 @@ def test_frost_fprop_release_rendering(tmp_path) -> None:
         'from cudnn.conv.frost.tile_config import by_name; compile(tile_config=by_name("CONFIG_sm100_128x128x128_128x128x32_cluster2x1_2ctamma"))',
     )
     peer_sites = _assert_tmem_release_order(peer_ptx, sites=1, words=32)
-    assert "mbarrier.arrive.release.cta.shared::cluster.b64" in peer_sites[0].text
+    # PTX defaults an unqualified mbarrier.arrive to release.cta.
+    assert peer_sites[0].text.split()[0] in _CTA_RELEASE_ARRIVE_OPCODES, peer_sites[0].text
     assert "mbarrier.arrive.release.cluster.shared::cluster.b64" not in peer_ptx
     assert "mbarrier.arrive.relaxed.cluster.shared::cluster.b64" in peer_ptx
 
@@ -133,7 +139,7 @@ def test_frost_fprop_release_rendering(tmp_path) -> None:
         "compile(ncdhw=(1, 96, 4, 16, 16), ktrs=(96, 3, 3, 3), lower_padding_dhw=(2, 1, 1), upper_padding_dhw=(0, 1, 1))",
     )
     c96_sites = _assert_tmem_release_order(c96_ptx, sites=4, words=32)
-    assert all("mbarrier.arrive.release.cta.shared::cluster.b64" in s.text for s in c96_sites)
+    assert all(s.text.split()[0] in _CTA_RELEASE_ARRIVE_OPCODES for s in c96_sites)
     assert "mbarrier.arrive.release.cluster.shared::cluster.b64" not in c96_ptx
 
     # Negative controls on captured PTX (no unsafe kernel execution): moving any

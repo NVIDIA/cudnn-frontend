@@ -76,6 +76,9 @@ navigation:
           - page: Simplified Sparse Attention
             path: ../../operations/sparse_attention/simplified_sparse_attention.md
             slug: simplified_sparse_attention
+          - page: Batch-invariant sparse MLA forward
+            path: ../../operations/sparse_attention/sparse_mla.md
+            slug: sparse_mla
           - page: DeepSeek Sparse Attention (DSA)
             path: ../../operations/sparse_attention/dsa.md
             slug: dsa
