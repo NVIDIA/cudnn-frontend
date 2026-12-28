@@ -254,6 +254,10 @@ class PromptPass:
     table_source = "model_samples/qwen_dense/configs.py"
     max_rows = configs.PASS_ROWS  # of a pass, sequences x tokens per sequence: the family's, or the smaller number a view was made with
     page = configs.ATTENTION_PAGE  # the positions a chunk border is a multiple of
+    #: the blocks whose bf16 copies a chain of ANOTHER block of a pass multiplies on: the chain of an attention layer
+    #: (``attention.prompt``) holds both of its projections.  The load of a run with a pass keeps these copies whatever
+    #: serves the projections' own calls (``Session.uncopied_weights``)
+    chain_copies = ("projection.fp8.in", "projection.fp8.out")
 
     def __init__(self, model: "QwenDense", pass_rows: Optional[int] = None):
         """``pass_rows``: the rows of a pass at most for the session this view is made for -- a whole number from one page
@@ -320,10 +324,17 @@ class PromptPass:
         """The call site of every call of ``wiring()``, by the names a step's calls have (``QwenDense.sites``)."""
         return _call_sites(self.geometry.layer_kinds, self.wiring())
 
+    def tokens_of(self, block: str, tokens: int) -> int:
+        """The tokens per sequence ``block`` is called with in a pass of ``tokens`` tokens per sequence: ``tokens``, and one
+        for the blocks of the head, which run on the last row of every sequence alone.  A plan of a pass selects the row
+        of a block, asks its entry whether it serves, makes its first use and compiles it at that count
+        (``blocks.plan``): the head of a pass of 8,192 rows is one row per sequence, never 8,192."""
+        return 1 if block in PASS_HEAD else tokens
+
     def rows(self, sequences: int, tokens: int) -> Tuple[int, ...]:
         """The rows of every call of ``wiring()`` in a pass of ``tokens`` tokens per sequence: ``sequences x tokens``, and
         ``sequences`` for the calls of the head."""
-        return tuple(sequences if block in PASS_HEAD else sequences * tokens for block, _ in self.wiring())
+        return tuple(sequences * self.tokens_of(block, tokens) for block, _ in self.wiring())
 
 
 @dataclass
@@ -500,6 +511,13 @@ class QwenDense:
         logits behind the part's last token (bf16) and the id fed there and the id chosen (int32 each)."""
         return rows * sequences * (2 * self.geometry.vocab + 8)
 
+    def pass_rows_bytes(self, sequences: int, tokens: int) -> int:
+        """What a prompt pass of ``sequences x tokens`` rows hands back where it hands back every row
+        (``prompt_pass(every_row=True)``), in bytes: its final-norm rows, bf16 -- the pass's own tensor, which its
+        caller holds behind the pass while a drafter writes its cache of the part from them.  Arithmetic on the one
+        tensor, with no headroom: 83,886,080 bytes (80 MiB) for a pass of 8,192 rows at the published width."""
+        return 2 * sequences * tokens * self.geometry.hidden
+
     def pass_bytes(self, sequences: int, tokens: int) -> int:
         """What a prompt pass of ``sequences x tokens`` rows on reference chains needs on the device beyond what is held, in
         bytes: an allowance, with a tenth of headroom, held against a measured pass (the GPU test of a prompt pass).
@@ -602,6 +620,36 @@ class QwenDense:
         ``"own_scale"``).  The out-projection's weight is one stored tensor: one scale under every rule.  A site this
         family does not know is answered as a merged weight."""
         return merge_rule != "largest_scale" and site not in OUT_PROJECTION_SITES.values()
+
+    def static_scales(self, weights: "Weights", block: str, site: str = "") -> Tuple[tuple, ...]:
+        """The static scales of every call of ``block`` at the call site ``site`` -- without one: at every call site of
+        the block -- on the weights of a load, a tuple per call: ``(the scale of the 8-bit operand, the scale of the
+        weight it multiplies)``, as the Python numbers the load fixed -- what a block whose entry binds a scale as an
+        element on the device is handed before its first call (``blocks.Plan.make_scale_elements``).  A step and a
+        pass call a block at one site with the same scales: the operand's is the static scale its producer quantises
+        at, whichever block produces it, and the weight's is the one of the stored tensor.  ``None`` in place of a
+        weight's scale where the weight has one per row; nothing for a site the layers of these weights have no call
+        at.  The gate / up block of the MLP, one call a layer at no call site of its own, reads a 4-bit operand and
+        writes quantised codes: its tuple has a third number, the static scale of the codes it writes.
+        ``ValueError`` for a block this family states no scales of."""
+        if block == "projection.fp8.in":
+            kinds = {name: kind for kind, name in IN_PROJECTION_SITES.items()}
+            calls = [(w.in_quant.scale, w.in_proj) for w in weights.layers if not site or w.kind == kinds.get(site)]
+        elif block == "projection.fp8.out":
+            kinds = {name: kind for kind, name in OUT_PROJECTION_SITES.items()}
+            of_kind = [w for w in weights.layers if not site or w.kind == kinds.get(site)]
+            calls = [(w.gdn.out_scale_value if w.kind == "linear_attention" else w.out_quant.scale, w.out_proj) for w in of_kind]
+        elif block == "mlp.gate_up":
+            calls = [(w.mlp_quant.scale, w.gate_up, w.down_quant.scale) for w in weights.layers if not site]
+        else:
+            named = ", ".join((*WEIGHT_SITES, "mlp.gate_up"))
+            raise ValueError(f"{self.name}: no static scales are stated for the calls of {scoped(block, site)}; they are for {named}")
+        stated = []
+        for operand, weight, *written in calls:
+            scale = weight.scale if getattr(weight, "stored", None) is None else weight.stored.scale
+            scale = float(scale) if isinstance(scale, (int, float)) else None  # a scale per row is a tensor
+            stated.append((float(operand), scale, *(float(each) for each in written)))
+        return tuple(stated)
 
     def _elements(self, blocks: Sequence[str]) -> int:
         """The weight elements the blocks ``blocks`` multiply in a step."""

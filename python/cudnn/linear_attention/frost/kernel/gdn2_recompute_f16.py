@@ -36,7 +36,7 @@ Algorithm overview (per chunk c, tokens [cC, (c+1)C)):
   KK (register MMA) : W_kk[BT,BT] = K decay @ K inv^T;  L = tril(W_kk, -1)
   T_inv (register MMA) : T_inv = (I + L)^-1 blockwise, 4x4 diagonal blocks then the 4 -> 8 and 8 -> 16 corrections
   K*state GEMM   : KS[BT,DV] = K decay @ S_prev    (erase-gated key applied to state)
-  U GEMM         : U[BT,DV]  = T_inv @ Y,  Y = W .* V - KS (BF16: fp32 residual, then one Y rounding)
+  U GEMM         : U[BT,DV]  = T_inv @ Y,  Y = W .* V - KS (fp32 residual, then one Y rounding)
   KV update GEMM : S_upd[DK,DV] = K restore^T @ U   (state update, BT contraction, left then right key half)
 
   Epilogue:

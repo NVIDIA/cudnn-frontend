@@ -15,7 +15,7 @@ features.** It means this new reference has not yet been checked for that scope.
 |---|---|---|
 | SM80 (cc 8.0; cc 8.6 and cc 8.9 forward) | [SM80 support](sm80.md) | FP16/BF16 forward and backward implementation identities, the cc 8.6 / 8.9 shared-memory budget and the D264–D576 wide backward on cc 8.0 documented; full backward feature reference pending |
 | SM89 (cc 8.9; cc 8.6 backward) | [SM89 support](sm89.md) | FP16/BF16 backward fixed-body identities, inherited feature scope and the D264–D576 wide backward documented; forward served by the SM80 rows |
-| SM90 (cc 9.0) | [SM90 support](sm90.md) | Forward including pinned multi-Q THD overrides, the FP16/BF16 D64/D128/D192-V128/D256 backward chain and the two-subgroup backward through D576 documented |
+| SM90 (cc 9.0) | [SM90 support](sm90.md) | Forward including dense score maxima, packed score outputs and pinned multi-Q THD overrides, the FP16/BF16 D64/D128/D192-V128/D256 backward chain and the two-subgroup backward through D576 documented |
 | SM100 / SM103 (cc 10.0 / 10.3) and Thor (SM110, cc 11.0) | [SM100 / SM103 support](sm100.md) | Thor admission, forward and FP16/BF16 D64/D128 recompute/pair/accumulation, D192/V128 accumulation, D192/V128–D256 two-by-two, D264–D512 and D520–D576 half backward documented, plus D256 per-tensor FP8 backward on SM100/SM103; other backward paths pending migration |
 | SM107 (cc 10.7) | [SM107 support](sm107.md) | Forward, shared D64/D128 recompute and D128 accumulation, native D192/V128, D256 and D264–D512 half backward, the shared D520–D576 row, the D256-geometry head-pair envelope, plus native per-tensor FP8 and MXFP8 backward documented; shared quantized feature reference pending |
 | SM120 / SM121 (cc 12.0, 12.1) | [SM120 support](sm120.md) | Forward and backward implementation identities documented; full backward feature reference pending |
@@ -79,11 +79,18 @@ every FROST engine its no-sink twin is offered).
 
 A pass-by-value `attn_scale` has no value at plan time, so plan selection cannot route on its sign: each architecture
 page states which rows serve a runtime value <= 0, and execute refuses it on the others with a `ValueError` naming
-`attn_scale`. Backend plans follow the same contract. From cuDNN 9.30.0, the engines that fold the scale into the softmax
+`attn_scale`. When an offered row whose plans all serve any sign admits the same graph, the error names it. No FROST
+forward row serves a runtime value <= 0 on SM80, SM120 or SM90 dense graphs (20541 serves it on THD). On SM107 below
+D512 only `sdpa_fwd_sm107_shared_d256_lookahead` / 20570 does, and only on the plans that load the SM100 D256 lookahead
+body (paged THD, or nonpaged THD with split-KV); the native `sdpa_fwd_sm107_d256_lookahead` / 20557 refuses it, and the
+error does not name 20570 ([SM107](sm107.md#runtime-attn_scale)). Bind the scale as a constant there. Backend plans
+follow the same contract. From cuDNN 9.30.0, the engines that fold the scale into the softmax
 decline a constant scale <= 0 at build, and FROST serves it; they reject a runtime one at execute ("SDPA requires a finite,
-positive attention scale"), and the frontend raises the same `ValueError` from exactly that rejection. Earlier backends,
-including early 9.30.0 builds, compute NaN or wrong values. The SM80 forward backend engines 1 and 8 serve any sign. Detector:
-`test_sdpa_backend_runtime_scale.py`.
+positive attention scale"), and the frontend raises the same `ValueError` from exactly that rejection. Earlier backends
+compute NaN or wrong values. The SM80 forward backend engines 1 and 8 serve any sign. Detector:
+`test_sdpa_backend_runtime_scale.py`. A device-resident `attn_scale` has no host value to check: on the forward
+backend engine 10 (cuDNN 9.30.0, SM100) a device value of zero or below gives NaN in O and Stats. FROST **20535**
+([SM100](sm100.md#runtime-attn_scale)) and **20544** ([SM120](sm120.md#runtime-attn_scale)) serve it at any sign.
 
 ## Compile target on a host with different GPUs
 

@@ -157,8 +157,10 @@ def draft_write(call, d, cache, params, hidden, ids, position):
     bf16 -- the model's final-norm rows at the positions of a part but the last of every sequence -- and ``ids``
     ``[rows]`` int32, the prompt token that follows each.  Row ``t`` of a sequence stands at ``position + t`` of the
     drafter's ``cache`` and has its key and its value there behind the last call.  Nothing is handed back: what a pass
-    computes behind the write is its proposal, and a prompt position has none.  The calls are made under pass 0."""
-    view = cache.for_pass(hidden.shape[0] // cache.sequences)  # how many positions the call inserts is the call's
+    computes behind the write is its proposal, and a prompt position has none.  The calls are made under pass 0.  The
+    cache is taken as a call takes it that writes through its accessors (``for_write``): at any row count, in either
+    layout."""
+    view = cache.for_write(hidden.shape[0] // cache.sequences)  # how many positions the call inserts is the call's
     embedded = call("draft.embedding", 0, ids, d.embedding)  # bf16 [rows, 5120]
     q = call("draft.pre_fc_norm", 0, embedded, hidden, d.pre_fc_norm_embedding, d.pre_fc_norm_hidden, ROW_QUANT)  # 8-bit [rows, 10240]
     stream = call("draft.projection", 0, q, d.copies["fc"], "fc")  # bf16 [rows, 5120]

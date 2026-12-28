@@ -153,6 +153,10 @@ def test_jax_tracing_emits_no_api_range(ranges):
         ("gqa_attention_forward", "torch"),
         ("gqa_attention_backward", "torch"),
         ("sparse_mla_forward", "torch"),
+        ("rmsnorm_rht_nvfp4_quantize_forward", "torch"),
+        ("swiglu_nvfp4_quantize_forward", "torch"),
+        ("swiglu_nvfp4_quantize_backward", "torch"),
+        ("nvfp4_adamw_step_forward", "torch"),
     ],
 )
 def test_first_marked_ops(name, framework):

@@ -46,24 +46,6 @@ def test_kernel_rule_applies_only_under_its_roots():
 
 
 @pytest.mark.parametrize(
-    "src, reported",
-    [
-        ('k.set_name_prefix("cudnn", remove_cutlass_symbol=True)\n', True),
-        ('k.set_name_prefix("cudnn", remove_cutlass_symbol=(True))\n', True),
-        ('k.set_name_prefix("cudnn", remove_cutlass_symbol=flag)\n', True),
-        ('k.set_name_prefix("cudnn", **{"remove_cutlass_symbol": True})\n', True),
-        ('k.set_name_prefix("cudnn", remove_cutlass_symbol=False)\n', False),
-        ('k.set_name_prefix("cudnn")  # never pass remove_cutlass_symbol=True\n', False),
-        ('"""Do not pass remove_cutlass_symbol=True."""\n', False),
-    ],
-)
-def test_cutlass_symbol_removal_is_read_from_the_call(src, reported):
-    errors = lint.check_file("python/cudnn/x.py", src)
-    assert bool(errors) == reported
-    assert all("remove_cutlass_symbol" in e for e in errors)
-
-
-@pytest.mark.parametrize(
     "call",
     [
         "torch.cuda.get_device_properties(0)",
@@ -294,7 +276,6 @@ def test_sm107_running_max_rule_only_on_kernel_bodies():
     assert lint.check_file("python/cudnn/sdpa/fwd/kernels/sm107/d128_x/host.py", "m = 1\n") == []
 
 
-def test_cutlass_symbol_component_stays():
+def test_cutlass_symbol_choice_is_per_kernel():
     src = 'k.set_name_prefix(f"cudnn_{NAME}", remove_cutlass_symbol=True)\n'
-    assert len(lint.check_file("python/cudnn/sdpa/fwd/x.py", src)) == 1
-    assert lint.check_file("python/cudnn/sdpa/fwd/x.py", 'k.set_name_prefix(f"cudnn_{NAME}")\n') == []
+    assert lint.check_file("python/cudnn/sdpa/fwd/x.py", src) == []

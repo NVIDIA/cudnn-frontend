@@ -175,10 +175,16 @@ def test_native_d256_pack_large_group_adapter(group, monkeypatch):
     _run_packed(case, torch.float8_e5m2, torch.bfloat16, monkeypatch, adapter=True)
 
 
+@pytest.mark.parametrize("group,sq,split", [(6, 1, 1), (6, 44, 1), (10, 8, 2), (3, 4, 4)], ids=["g6-q1", "g6-q44", "g10-q8-split2", "g3-q4-split4"])
+def test_native_d256_whole_group_pack(group, sq, split, monkeypatch):
+    """A per-tensor FP8 group that does not divide the 128-row tile packs whole; its dead tail rows store nothing (44 tokens
+    of G6 span three Q tiles, so a dead lane names the next tile's first token)."""
+    _run_packed((256, 256, group, sq, 1025, True, True, None, True, 0), torch.float8_e4m3fn, torch.bfloat16, monkeypatch, split=split)
+
+
 @pytest.mark.parametrize(
     "overrides, message",
     [
-        ({"qh_per_kh": 3}, "whole head group"),
         ({"qh_per_kh": 256}, "whole head group"),
         ({"thd_varlen": True, "seq_kv_lens_present": True}, "dense-only"),
         ({"epilogue_gate": True}, "gate"),

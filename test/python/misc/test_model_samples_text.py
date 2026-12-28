@@ -1168,7 +1168,8 @@ def test_the_request_flags_of_the_sample(monkeypatch, capsys):
     shown = " ".join(capsys.readouterr().out.split())  # argparse wraps its lines by the terminal's width
     assert stop.value.code == 0
     for part in (
-        "--max-tokens N, --max-new-tokens N",
+        # Python 3.13 prints the metavar of an option with two spellings once: "--max-tokens, --max-new-tokens N"
+        "--max-tokens N, --max-new-tokens N" if sys.version_info < (3, 13) else "--max-tokens, --max-new-tokens N",
         "the limit of a request that names none of its own",
         "--max-model-len N",
         "the positions a prompt and its new tokens share (default 2051)",
@@ -2795,7 +2796,7 @@ def test_one_help_text_holds_both_kinds_of_run_and_names_no_other_program(monkey
         "samples/models/qwen_dense/README.md",
     ):
         assert part in shown, part
-    assert shown.count("; not with draft tokens") == 3, "--prompt-route, --dump-census and --perf-trace-records: each flag such a run refuses says so"
+    assert shown.count("; not with draft tokens") == 2, "--dump-census and --perf-trace-records: each flag such a run refuses says so"
     assert "it traces the first that do; not with draft tokens (default 160000)" in shown
     assert (
         "With --draft-tokens N: the decode rate at N draft tokens; the report says what the steps of its timed requests launched from Python" in shown

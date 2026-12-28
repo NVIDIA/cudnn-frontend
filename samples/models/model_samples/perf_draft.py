@@ -48,6 +48,13 @@ figure of another GPU class.
 With a checkpoint it says that the tokens of its run are not compared with a plain run's: the verify step and the
 decode step may launch other kernels for a block, so on a checkpoint the two runs' tokens may differ, and the rate
 is the rate of this run's tokens.
+
+**On route ``prompt-pass``** the requests feed their prompt as the run does: in prompt passes, the drafter called once
+behind every pass and for one pass in front of every part but the first.  The line before the load, the screen
+and the file name the route, the parts and what served the blocks of the passes (``protocol.prompt``), and the
+definition of the time to first token is the route's.  While a block of a pass or of the drafter's call behind
+it is on a fallback row -- the call runs on reference chains alone -- that time is no figure of record: the
+record class is ``orientation`` with the reasons (``passes_reasons``), and the screen says so beside the time.
 """
 
 from __future__ import annotations
@@ -62,6 +69,7 @@ from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from . import observe, perf, tie_out
+from .loop import PROMPT_PASS, fed_counts, fed_text, parts_text, pass_blocks_text, pass_fallbacks
 from .timing import now
 
 SCHEMA = "model-sample-performance-draft/1"
@@ -120,6 +128,38 @@ DEFINITIONS = {
 }
 
 
+#: the definition of the time to first token of a run on route ``prompt-pass``, in the place of the one above
+FIRST_TOKEN_ROUTED = (
+    "from the request handed to the session to the first new token on the host: the copy of the ids, the parts of the prompt -- a prompt "
+    "pass and one call of the drafter behind it, or the decode step of a part of one token, every part but the first behind one pass of the "
+    "drafter -- and the first host read; the median over the timed requests"
+)
+#: the reason of class ``orientation`` of a run with draft tokens on route ``prompt-pass`` while a block of the drafter's call behind
+#: a pass is on a fallback row -- a reference chain: every block of it, while the call's table holds chains alone --, beside
+#: ``perf.PASS_FALLBACK_ROWS`` for the blocks of the pass itself
+WRITE_FALLBACK_ROWS = "blocks of the drafter's call behind a prompt pass on fallback rows"
+
+
+def write_fallbacks(session, parts: Sequence[tuple]) -> List[str]:
+    """The blocks of the drafter's call behind the prompt passes among ``parts`` that a fallback row serves, read from the plan
+    of the call of every pass that was fed (``Session.write_plan`` at the rows of the part but the last); ``[]`` without a pass."""
+    found = {}
+    for tokens in dict.fromkeys(tokens for _, tokens in parts if tokens > 1):
+        for label, _, _, row, _ in session.write_plan(tokens - 1).parts():
+            if row.fallback:
+                found[label] = None
+    return list(found)
+
+
+def passes_reasons(blocks, written: Sequence[str]) -> List[str]:
+    """The ``passes`` condition of ``perf.record_class`` for a run with draft tokens: ``blocks`` the blocks of its passes by
+    what served them (``Session.fed_blocks``; ``None`` on route ``decode-step``), ``written`` the blocks of the drafter's
+    call behind them on a fallback row (``write_fallbacks``).  One reason for each of the two that has such a block;
+    none once a kernel row serves every block of both, and on route ``decode-step``."""
+    reasons = [perf.passes_reason(blocks), WRITE_FALLBACK_ROWS if written else ""]
+    return [reason for reason in reasons if reason]
+
+
 #: what a step of the mode will be, by what the session decided before its load (``line``)
 STEPS = {
     None: "every step is launched from Python",
@@ -128,16 +168,23 @@ STEPS = {
 }
 
 
-def line(protocol: perf.Protocol, drafted: int, prompt_tokens: int, recorded: Optional[bool] = None) -> str:
+def line(protocol: perf.Protocol, drafted: int, prompt_tokens: int, recorded: Optional[bool] = None, parts: Sequence[tuple] = ()) -> str:
     """What a run of the mode will do, said before the load: a rule and counts, never a time.  ``recorded``: what the
     session decided before its load -- ``None``: it records no step (another stack, ``--no-capture``, a plan a recorded
     sequence cannot hold); ``False``: its verify step, and not its drafter's passes; ``True``: both.  What the session
-    then recorded is said behind the load, and what the timed requests launched from Python in the report."""
+    then recorded is said behind the load, and what the timed requests launched from Python in the report.  ``parts``: on
+    route ``prompt-pass`` the parts the prompt of every request is fed in (``Session.prompt_parts``)."""
     each = f"{protocol.requests} timed request{'s' if protocol.requests != 1 else ''} of {protocol.steps + 1} new tokens each"
+    fed = f"{prompt_tokens} decode steps in front of each, every one but the first behind one pass of the drafter"
+    if parts:
+        fed = (
+            f"fed as {parts_text(parts)} in front of each (route {PROMPT_PASS}), the drafter called once behind every pass and for one pass in "
+            "front of every part but the first"
+        )
     return (
         f"performance mode with {drafted} draft token{'s' if drafted != 1 else ''}: one checked request and its checks, one warm-up request of up to "
         f"{protocol.warmup + 1} new tokens, {each}, one traced request and the kernel check on its first steps; a prompt of {prompt_tokens} tokens is "
-        f"{prompt_tokens} decode steps in front of each, every one but the first behind one pass of the drafter; " + STEPS[recorded]
+        f"{fed}; " + STEPS[recorded]
     )
 
 
@@ -225,9 +272,10 @@ def _entry(key: str, **values) -> dict:
     return {"definition": definition, "unit": unit, **values}
 
 
-def statistics_of(timed: Sequence[Request], drafted: int, rate_missing: str) -> dict:
+def statistics_of(timed: Sequence[Request], drafted: int, rate_missing: str, routed: bool = False) -> dict:
     """The entries of the file's ``statistics`` section, each with its definition.  ``rate_missing``: why the run prints no
-    decode rate (``""``: it prints one)."""
+    decode rate (``""``: it prints one).  ``routed``: the requests fed their prompt on route ``prompt-pass``, and the time
+    to first token carries that route's definition (``FIRST_TOKEN_ROUTED``)."""
     per_token = [made.time_per_output_token_ms() for made in timed]
     value = statistics.median(per_token)
     spread = (max(per_token) - min(per_token)) / value * 100 if value else 0.0
@@ -242,7 +290,10 @@ def statistics_of(timed: Sequence[Request], drafted: int, rate_missing: str) -> 
         "step": _entry("step", **perf.summary(steps)),
         "tokens_per_step": _entry("tokens_per_step", value=statistics.fmean(yielded), per_request=yielded),
         "kept_per_step": _entry("kept_per_step", value=statistics.fmean(kept), of=drafted, counts={str(n): kept.count(n) for n in range(drafted + 1)}),
-        "time_to_first_token": _entry("time_to_first_token", value=statistics.median(first), per_request=first),
+        "time_to_first_token": {
+            **_entry("time_to_first_token", value=statistics.median(first), per_request=first),
+            **({"definition": FIRST_TOKEN_ROUTED} if routed else {}),
+        },
     }
 
 
@@ -275,7 +326,11 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     path = "both parts of a step replayed, no block call from Python" if captured else "launched from Python, not captured"
     lines += packed("protocol", [f"warm-up {protocol['warmup_new_tokens']} new tokens", timed, path], 12)
     checks = data["checks"]
-    lines += wrapped("checks", f"the checked request, against decode steps of the same tokens and against the reference: {checks['checked_request']}", 12)
+    routed = protocol["prompt"].get("route") == PROMPT_PASS  # a file of a run on the default route may hold no route
+    against = "against decode steps of the same tokens"
+    if routed:  # ... whose verdict holds the two checks of the route too
+        against += " behind the same prompt passes, with its pass check and its draft check,"
+    lines += wrapped("checks", f"the checked request, {against} and against the reference: {checks['checked_request']}", 12)
     second = f"timed requests give the checked request's tokens and kept counts: {checks['timed_requests']}"
     lines += packed("", [second, f"kernels, traced steps: {checks['kernels']}"], 12) + [""]
     rate, tpot = stats["decode_rate"], stats["time_per_output_token"]
@@ -292,6 +347,13 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     lines += [" " * 22 + f"new tokens per step: {yielded['value']:.2f} ({kept['value']:.2f} of {kept['of']} drafted tokens kept, {how})"]
     prompt = protocol["prompt"]["tokens"]
     route = f"({prompt} decode steps, each but the first behind one pass of the drafter)"
+    if routed:  # the route, how many passes, the parts, what served the blocks of those passes and of the drafter's call behind them
+        fed_as, blocks, written = protocol["prompt"]["parts"], protocol["prompt"]["pass_blocks"], protocol["prompt"]["drafter_call_fallbacks"]
+        fed = fed_text(protocol["prompt"]["passes"], protocol["prompt"]["decode_steps"])
+        route = f"(route {PROMPT_PASS}: {fed if fed == fed_as else f'{fed}, {fed_as}'}, the drafter called once behind every pass; {pass_blocks_text(blocks)}"
+        if written:  # while the call runs on reference chains
+            route += f"; a reference chain serves {len(written)} block{'s' if len(written) != 1 else ''} of the drafter's call"
+        route += "; not a time to first token of record)" if pass_fallbacks(blocks) or written else ")"
     lines += wrapped("time to first token", f"{prefix}{stats['time_to_first_token']['value']:.1f}  ms for a {prompt}-token prompt {route}")
     lines += wrapped("plain decode", data["plain_decode"])
     if unwritten:
@@ -406,10 +468,18 @@ def run(
     reduced = bool(getattr(model, "reductions", ()))
     rate_missing = f"not printed: {missing}" if same != perf.PASS else (f"not printed: {NOT_THE_PLAN}" if status == perf.FAIL else "")
     rate_missing = rate_missing or ("" if held else "not printed: a check of the checked request did not hold") or (SCHEDULED if reduced else "")
+    # on route prompt-pass: the parts every request fed its prompt in, what served the blocks of those passes, and the blocks of the
+    # drafter's call behind them that a fallback row serves -- read from the plans of the parts that were fed
+    routed = session.prefill_route == PROMPT_PASS
+    parts = session.prompt_parts(int(prompt.numel())) if routed else []
+    pass_blocks = session.fed_blocks(parts) if routed else None
+    written = write_fallbacks(session, parts) if routed else []
     plans = [session.plan, session.prefill_plan, session.draft_plan, session.draft_first_plan]
     fallback = any(row.fallback for plan in plans if plan is not None for _, _, _, row, _ in plan.parts())
     path, note, own = launch_path(session, timed, forced is not None)
-    kind, reasons = perf.record_class(reduced, fallback, not own, failed, observe.others_reason(watched), observe.clock_reasons(watched))
+    kind, reasons = perf.record_class(
+        reduced, fallback, not own, failed, observe.others_reason(watched), observe.clock_reasons(watched), passes_reasons(pass_blocks, written)
+    )
     if own:  # in the place of the plain mode's one reason: what this run launched from Python, with its count, and the mode's own conditions
         at = reasons.index("launched from Python")
         reasons[at : at + 1] = own
@@ -462,7 +532,21 @@ def run(
             "acceptance": "scheduled" if forced is not None else "measured",
             "clock": CLOCK,
             "in_a_request": watch.in_a_request(),
-            "prompt": {"tokens": int(prompt.numel()), "source": source, "ids_sha256": hashlib.sha256(perf.id_bytes(prompt.tolist())).hexdigest()},
+            "prompt": {
+                "tokens": int(prompt.numel()),
+                "source": source,
+                "ids_sha256": hashlib.sha256(perf.id_bytes(prompt.tolist())).hexdigest(),
+                "route": session.prefill_route,
+                "passes": fed_counts(parts)[0] if routed else 0,  # the prompt passes that feed the prompt of a request: none on route decode-step
+                "decode_steps": fed_counts(parts)[1] if routed else int(prompt.numel()),  # and the decode steps: every token on route decode-step
+                "parts": parts_text(parts) if routed else None,  # of a prompt fed in prompt passes: a part of two tokens or more is one pass
+                "pass_blocks": pass_blocks,  # ... the blocks of its passes by what served them (kernels, copies, chains)
+                # the drafter over the prompt: its passes -- in front of every prompt token but the first, on route prompt-pass in front of
+                # every part but the first -- and, on that route, its calls behind the passes with their blocks on a fallback row
+                "drafter_passes": (len(parts) if routed else int(prompt.numel())) - 1,
+                "drafter_calls": fed_counts(parts)[0] if routed else 0,
+                "drafter_call_fallbacks": written if routed else None,
+            },
         },
         "checks": {
             "checked_request": perf.PASS if held else "FAIL (the lines of the checks above name it)",
@@ -471,7 +555,7 @@ def run(
             "kernels": third,
             "new_tokens_sha256": hashlib.sha256(perf.id_bytes(ids)).hexdigest(),
         },
-        "statistics": statistics_of(timed, drafted, rate_missing),
+        "statistics": statistics_of(timed, drafted, rate_missing, routed),
         # a seeded run's ids are held to the plain run's of its process (the program's ``ids`` line); a checkpoint's run makes no plain run
         "plain_decode": PLAIN + (PLAIN_TOKENS if real else ""),
         "memory": {"peak_reserved_gib": None if peak is None else peak / perf.GIB},

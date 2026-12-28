@@ -166,6 +166,23 @@ def widen_in_kernel(m: int, n: int, chunks: int, sm_count: int) -> bool:
     return n <= TF32_WIDEN_KERNEL_NARROW_N and m >= TF32_WIDEN_KERNEL_NARROW_M
 
 
+def _bf16_decode(m, n, k, b_major, chunks, part, capacity):
+    """Use the narrowest of these SM103 BF16 tiles that covers the weight in one wave."""
+    if part.family != "sm_103" or b_major != "k" or chunks != 1:
+        return None
+    if m <= DECODE_M and 64 * capacity[1] < n <= 96 * capacity[1]:
+        # The general search jumps from 64 to 128 columns, leaving more SMs idle.
+        knobs = Knobs((64, 96), (1, 1), use_2cta_instrs=False)
+    elif DECODE_M < m <= TOKEN_BOX_ROWS and 32 * capacity[2] < n <= 64 * capacity[2]:
+        # Two blocks share the weight tile and cover all token rows together.
+        knobs = Knobs((128, 64), (2, 1), use_2cta_instrs=True)
+    else:
+        return None
+    if not knobs.well_formed("bf16") or not can_implement(knobs, m, n, k, b_major, chunks, "bf16"):
+        return None
+    return "", knobs
+
+
 def _router_decode(m, n, k, b_major, chunks, part, capacity):
     """BF16 activations and TF32 weights on SM103. Keep the weight's chunk count and ordered workspace fold.
 
@@ -269,7 +286,11 @@ def _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, c
     fmt = _instruction_format(in_fmt, n, k, part.family)
     chunks = chunks_for(n, k, fmt)
     widen = ("kernel" if widen_in_kernel(m, n, chunks, sm_count) else "prepass") if widen_a else ""
-    decode = _router_decode(m, n, k, b_major, chunks, part, capacity) if widen_a and fmt == "tf32" and batch == 1 else None
+    decode = None
+    if batch == 1 and fmt == "bf16":
+        decode = _bf16_decode(m, n, k, b_major, chunks, part, capacity)
+    elif batch == 1 and fmt == "tf32" and widen_a:
+        decode = _router_decode(m, n, k, b_major, chunks, part, capacity)
     if decode is not None:
         widen, knobs = decode
     else:

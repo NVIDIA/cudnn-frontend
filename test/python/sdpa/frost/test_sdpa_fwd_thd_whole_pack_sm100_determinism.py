@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """SM100 / SM103 D128 multi-Q nonpaged THD with a GQA group packed whole (no factor in common with the 128-row tile):
-replay, packing, reordering, duplication and neighbour isolation of O and Stats, through the graph with the engine pinned."""
+replay, packing, reordering, duplication and neighbour isolation of O and Stats, through the graph with the engine pinned.
+The device-scale cases bind attn_scale as a device-resident FP32 tensor (negative, and zero) that the kernel loads."""
 
 import math
 
@@ -18,11 +19,17 @@ SENTINEL = -123.0
 
 
 @pytest.mark.parametrize(
-    "dtype_name,h_q,h_kv,sched",
-    [("bfloat16", 10, 2, 0), ("float16", 6, 2, 1), ("bfloat16", 14, 2, 1)],
-    ids=["bf16-g5-natural", "fp16-g3-lpt", "bf16-g7-lpt"],
+    "dtype_name,h_q,h_kv,sched,device_scale",
+    [
+        ("bfloat16", 10, 2, 0, None),
+        ("float16", 6, 2, 1, None),
+        ("bfloat16", 14, 2, 1, None),
+        ("bfloat16", 10, 2, 0, -1 / math.sqrt(128)),
+        ("float16", 6, 2, 1, 0.0),
+    ],
+    ids=["bf16-g5-natural", "fp16-g3-lpt", "bf16-g7-lpt", "bf16-g5-natural-device-negative", "fp16-g3-lpt-device-zero"],
 )
-def test_thd_whole_pack_batch_and_golden(monkeypatch, dtype_name, h_q, h_kv, sched):
+def test_thd_whole_pack_batch_and_golden(monkeypatch, dtype_name, h_q, h_kv, sched, device_scale):
     import cudnn
     from cudnn.engines.manifest import family_for
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
@@ -48,6 +55,10 @@ def test_thd_whole_pack_batch_and_golden(monkeypatch, dtype_name, h_q, h_kv, sch
     k = [(torch.randn(n, h_kv, d, generator=rng) * 0.5).to(dtype).cuda() for n in klens]
     v = [(torch.randn(n, h_kv, d, generator=rng) * 0.5).to(dtype).cuda() for n in klens]
     inputs = {f"{name}{i}": t for name, ts in (("q", q), ("k", k), ("v", v)) for i, t in enumerate(ts)}
+    scale = 1 / math.sqrt(d) if device_scale is None else device_scale
+    scale_buf = None if device_scale is None else torch.full((1, 1, 1, 1), device_scale, device="cuda", dtype=torch.float32)
+    if scale_buf is not None:
+        inputs["attn_scale"] = scale_buf
     graphs = {}
     handle = cudnn.create_handle()
 
@@ -65,9 +76,10 @@ def test_thd_whole_pack_batch_and_golden(monkeypatch, dtype_name, h_q, h_kv, sch
         qt.set_ragged_offset(rq)
         kt.set_ragged_offset(rk)
         vt.set_ragged_offset(rv)
-        ot, st = gr.sdpa(
-            name="sdpa", q=qt, k=kt, v=vt, generate_stats=True, attn_scale=1 / math.sqrt(d), use_padding_mask=True, seq_len_q=sq_t, seq_len_kv=skv_t
-        )
+        attn_scale = 1 / math.sqrt(d)
+        if scale_buf is not None:
+            attn_scale = gr.tensor(name="attn_scale", dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, uid=13)
+        ot, st = gr.sdpa(name="sdpa", q=qt, k=kt, v=vt, generate_stats=True, attn_scale=attn_scale, use_padding_mask=True, seq_len_q=sq_t, seq_len_kv=skv_t)
         ot.set_uid(100).set_output(True).set_dim([b, h_q, s_q, d]).set_stride(sd(h_q, s_q)).set_data_type(io)
         ot.set_ragged_offset(ro)
         st.set_uid(101).set_output(True).set_dim([b, h_q, s_q, 1]).set_stride([s_q * h_q, 1, h_q, 1]).set_data_type(cudnn.data_type.FLOAT)
@@ -99,8 +111,12 @@ def test_thd_whole_pack_batch_and_golden(monkeypatch, dtype_name, h_q, h_kv, sch
         col = lambda t: t.view(-1, 1, 1, 1).contiguous()
         bufs = [qb, kb, vb, ob, col((cq[1:] - cq[:-1]).int()), col((ck[1:] - ck[:-1]).int()), col(cq * h_q * d), col(ck * h_kv * d), col(ck * h_kv * d)]
         bufs += [col(cq * h_q * d), lb, col(cq * h_q)]
+        uids = [1, 2, 3, 100, 5, 6, 7, 8, 11, 9, 101, 12]
+        if scale_buf is not None:
+            bufs.append(scale_buf)
+            uids.append(13)
         q_before = qb.clone()
-        gr.execute_plan_at_index(bufs, ws, 0, handle=handle, tensor_uids=[1, 2, 3, 100, 5, 6, 7, 8, 11, 9, 101, 12])
+        gr.execute_plan_at_index(bufs, ws, 0, handle=handle, tensor_uids=uids)
         torch.cuda.synchronize()
         assert torch.all(ob[tq:] == SENTINEL), "packed O capacity tail was written"
         assert torch.all(lb[tq:] == SENTINEL), "packed Stats capacity tail was written"
@@ -112,7 +128,7 @@ def test_thd_whole_pack_batch_and_golden(monkeypatch, dtype_name, h_q, h_kv, sch
                 qq = q[i].double().transpose(0, 1)
                 kk = k[i].double().transpose(0, 1).repeat_interleave(g, 0)
                 vv = v[i].double().transpose(0, 1).repeat_interleave(g, 0)
-                scores = qq @ kk.transpose(-1, -2) / math.sqrt(d)
+                scores = qq @ kk.transpose(-1, -2) * scale
                 ref_o = (scores.softmax(-1) @ vv).transpose(0, 1)
                 ref_lse = scores.logsumexp(-1).t()
                 torch.testing.assert_close(ob[offset : offset + nq].double(), ref_o, atol=0.004, rtol=0.02)
@@ -135,4 +151,48 @@ def test_thd_whole_pack_batch_and_golden(monkeypatch, dtype_name, h_q, h_kv, sch
     q[1].copy_(neighbour)
     assert compiled and all(c == (g, tokens * g) for c in compiled), compiled
     actual = assert_replays(lambda: run([0, 1, 2, 3, 4, 5]), repeats=3)
-    assert_golden(f"sdpa-sm100-half-d128-thd-whole-pack-{dtype_name}-g{g}-sched{sched}", inputs, actual)
+    suffix = "" if device_scale is None else f"-device-scale{device_scale:+.4f}"
+    assert_golden(f"sdpa-sm100-half-d128-thd-whole-pack-{dtype_name}-g{g}-sched{sched}{suffix}", inputs, actual)
+
+
+@pytest.mark.parametrize(
+    "dtype_name,d,cga,split_kv,h_q,h_kv",
+    [
+        ("bfloat16", 64, 1, 2, 10, 2),
+        ("float16", 64, 1, 9, 14, 2),
+        ("bfloat16", 128, 1, 3, 12, 2),
+        ("float16", 128, 1, 2, 6, 2),
+        ("bfloat16", 128, 2, 1, 10, 2),
+        ("float16", 128, 2, 1, 12, 2),
+        ("bfloat16", 256, 2, 1, 10, 2),
+        ("float16", 256, 2, 3, 12, 2),
+    ],
+    ids=[
+        "bf16-d64-g5-split2",
+        "fp16-d64-g7-split9",
+        "bf16-d128-g6-split3",
+        "fp16-d128-g3-split2",
+        "bf16-d128-multi-q-g5",
+        "fp16-d128-multi-q-g6",
+        "bf16-d256-g5",
+        "fp16-d256-g6-split3",
+    ],
+)
+def test_paged_whole_pack_batch_and_golden(dtype_name, d, cga, split_kv, h_q, h_kv):
+    """Paged THD: the packed split bodies (D64 / D128), the D128 multi-Q and the D256 lookahead pack a group the tile does not
+    divide whole."""
+    from native_d64_paged_thd_determinism import test_thd_batch_and_golden
+
+    test_thd_batch_and_golden(dtype_name, cga, True, 128, split_kv=split_kv, d=d, arch="sm100", h=h_q, kh=h_kv)
+
+
+@pytest.mark.parametrize(
+    "dtype_name,split_kv,h_q,h_kv",
+    [("bfloat16", 2, 8, 2), ("float16", 3, 16, 2)],
+    ids=["bf16-d128-g4-split2-nhd", "fp16-d128-g8-split3-nhd"],
+)
+def test_paged_nhd_split_batch_and_golden(dtype_name, split_kv, h_q, h_kv):
+    """Paged THD single-Q split over a token-major (NHD) K pool, FlashInfer's default cache layout."""
+    from native_d64_paged_thd_determinism import test_thd_batch_and_golden
+
+    test_thd_batch_and_golden(dtype_name, 1, True, 128, split_kv=split_kv, d=128, arch="sm100", h=h_q, kh=h_kv, k_nhd=True)

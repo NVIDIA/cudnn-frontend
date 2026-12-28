@@ -1895,6 +1895,41 @@ def test_a_session_with_draft_tokens_feeds_its_prompt_through_decode_steps_and_v
     assert _line(bare, "recorded").endswith("(0 of its prompt, 1 verify steps) are this replay's bytes    PASS")
 
 
+@pytest.mark.parametrize(
+    "near_tie, shift, new, held, verdict",
+    [
+        (1, 0, 24, "0 of 0", "REPORTED"),  # no step was held to its schedule: no pass ...
+        (1, 1, 24, "0 of 0", "REPORTED"),  # ... and the same line for a schedule that no step kept
+        (1, 0, 6, "0 of 0", "FAIL"),  # a count that was never kept fails there as everywhere
+        (2, 0, 24, "1 of 1", "PASS"),  # one step in front of the near-tie was held: a gate
+        (2, 1, 24, "0 of 1", "FAIL"),
+        (None, 0, 24, "10 of 10", "PASS"),  # no near-tie: every step is held
+        (None, 1, 24, "0 of 10", "FAIL"),
+    ],
+)
+def test_a_schedule_that_no_step_was_held_to_is_reported_and_never_passes(monkeypatch, near_tie, shift, new, held, verdict):
+    """The line ``acceptance`` holds the steps in front of the first near-tie among the compared rows to their schedule.
+    With that near-tie in the first step it holds none: the line then ends in REPORTED where every count was kept -- for
+    the schedule the run kept and for one that no step kept alike, which is why it is no pass -- and in FAIL where a count
+    was never kept; the near-tie alone never fails it.  With a step in front of the near-tie, and with no near-tie, the
+    line is a gate: ``shift`` moves every count of the schedule the comparison is handed, so that no step kept it."""
+    from model_samples import tie_out
+
+    plain, session, prompts, stream = _speculative(1, 3)
+    _, scheduled = _scheduled_loop(session, prompts, stream, new=new)
+    assert scheduled == ([0, 1, 2, 3, 0, 1, 2, 3, 0, 1] if new == 24 else [0, 1, 2])
+    if near_tie is not None:  # a band so wide that no margin decides a token; the steps in front of the near-tie are read as decided
+        decided, margin = iter([float("inf")] * (near_tie - 1)), tie_out.margin
+        monkeypatch.setattr(tie_out, "LOGITS_FACTOR", 1e30)
+        monkeypatch.setattr(tie_out, "margin", lambda logits: margin(logits) + next(decided, 0.0))  # read once per step, in the steps' order
+    checks = tie_out.speculative_checks(session, plain, [(count + shift) % 4 for count in scheduled])
+    ends = f" (the comparison ends at step {near_tie}: a near-tie among its compared rows)" if near_tie else ""
+    counts = "never kept: 3" if new == 6 else "every count from 0 to 3 was kept at least once"
+    assert _line(checks, "acceptance") == f"  acceptance        {held} steps kept the count they were scheduled to keep{ends}; {counts}    {verdict}"
+    # a reported line gates nothing: the comparison holds without it, and fails by the line that ends in FAIL alone
+    assert checks.ok == (verdict != "FAIL") and [line.split()[0] for line in checks.lines if line.endswith("    FAIL")] == ["acceptance"] * (verdict == "FAIL")
+
+
 def test_a_run_longer_than_its_record_is_compared_on_what_it_recorded(monkeypatch):
     """A session that records fewer steps than it runs (``record_steps=``): the comparison replays the recorded steps, holds
     them against the run byte for byte, and says of the position that where the run ended is not held -- the counts of

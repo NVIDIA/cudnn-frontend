@@ -26,6 +26,8 @@ from cutlass.cutlass_dsl import dsl_user_op, Int32 as _epi_Int32, Int64
 from cutlass.cute.typing import Float32
 
 from ......helpers.iket_compat import iket
+from ......helpers.bi_arithmetic.activation import ActivationVariant, PackedF32, activation_accumulator
+from ......helpers.training_fwd_batch_invariant import quantize_fc1, store_quantized_combine
 from ......helpers.tmem_transpose import _TmemTranspose16x32Core
 from ......helpers.flag_batch import GpuReleaseFlagBatchTracker
 from ......helpers.ptx_helpers import (
@@ -34,7 +36,7 @@ from ......helpers.ptx_helpers import (
     stg_e8m0_from_f32,
     stg_e8m0x8_from_f32,
 )
-from ..helpers.utils import quant_sfd_row, swiglu_act
+from ......helpers.act_quant import quant_sfd_row, swiglu_act
 from ......quant_def import CombineFormat
 from ......communication.token_protocol import TokenSrcMetadata
 from .....schedulers.fc12_mapping import BlockPhase
@@ -42,7 +44,6 @@ from .....schedulers.fc12_mapping import BlockPhase
 Fc1GateUpInterleave = 32
 EpilogueTileN = 32
 Fc1EpilogueOutputTileM = 256
-Fc1EpilogueOutputTileN = 128
 WarpThreadCount = 32
 EpiWarpCount = 4
 Fc1CTMAStages = 1
@@ -134,6 +135,8 @@ class GluMxfp8Epilogue:
         use_stg_fc1: bool = False,
         combine_format: Optional[Any] = None,
         act_func: str = "swiglu",
+        activation_variant: Optional[ActivationVariant] = None,
+        batch_invariant: bool = False,
         fc2_use_bulk: bool = False,
         fc2_tma_stages: Optional[int] = None,
         use_stg_fc1_c: bool = False,
@@ -142,6 +145,9 @@ class GluMxfp8Epilogue:
         # False: the fc1 tile holds gate in its first N/2 columns and up in its last N/2.
         self._gate_up_interleaved = gate_up_interleaved
         self._act_func = act_func
+        self.activation_variant = activation_variant
+        self.batch_invariant = batch_invariant
+        self._legacy_quant = activation_variant is not None and activation_variant.family == "mxfp8_legacy"
         self.fc1_output_dtype = fc1_output_dtype
         self.fc1_output_layout = fc1_output_layout
         self.acc_dtype = acc_dtype
@@ -166,8 +172,8 @@ class GluMxfp8Epilogue:
         else:
             self._fc2_stg_needs_predicate: bool = True
 
-        # TMA tile is (EpilogueTileN tokens, Fc1EpilogueOutputTileN intermediates)
-        self._epi_tile = (EpilogueTileN, Fc1EpilogueOutputTileN)
+        # SwiGLU folds one gate/up pair into each intermediate column.
+        self._epi_tile = (EpilogueTileN, self._cta_tile_n // 2)
         self._subtile_cnt = self._cta_tile_n // 2 // EpilogueTileN
 
         # SM100 uses two logical accumulators whose 32-column overlap is
@@ -197,7 +203,10 @@ class GluMxfp8Epilogue:
         if combine_format is None:
             combine_format = CombineFormat.parse("bf16")
         self._combine_format = combine_format
-        self._combine_mxfp8 = combine_format.is_quantized
+        self._bi_wire = None
+        if batch_invariant and combine_format.is_quantized:
+            self._bi_wire = "nvfp4" if combine_format.scale_block == 16 else "mxfp8"
+        self._combine_mxfp8 = combine_format.is_quantized and self._bi_wire is None
         # sf_block_pad for fc2 MXFP8 combine
         if self._combine_mxfp8 and static_expert_shape is not None:
             _hidden_fc2 = static_expert_shape[2]
@@ -679,7 +688,8 @@ class GluMxfp8Epilogue:
 
         if cutlass.const_expr(self.fc1_output_dtype.width == 8):
             layout_sf = cute.make_layout(4)
-            rmem_sf = cute.make_rmem_tensor(layout_sf.shape, self.acc_dtype)
+            scale_dtype = self.sf_dtype if cutlass.const_expr(self.batch_invariant) else self.acc_dtype
+            rmem_sf = cute.make_rmem_tensor(layout_sf.shape, scale_dtype)
         else:
             rmem_sf = None
 
@@ -751,7 +761,7 @@ class GluMxfp8Epilogue:
             for idx in cutlass.range_constexpr(EpiWarpCount):
                 g_fc1_output_warp_view = cute.local_tile(
                     real_fc1_output,
-                    (EpilogueTileN, Fc1EpilogueOutputTileN, 1),
+                    (EpilogueTileN, self._epi_tile[1], 1),
                     (base_token_tile + idx, work_tile_info.tile_n_idx, 0),
                 )
                 GluMxfp8Epilogue.tma_store_fc1_output(
@@ -772,7 +782,18 @@ class GluMxfp8Epilogue:
         prob: Optional[Float32] = None,
     ) -> None:
         """SwiGLU hook consumed by ``_run_fc1_subtile`` """
-        swiglu_act(t_swiglu, t_up, t_gate, prob)
+        if cutlass.const_expr(self.activation_variant is None):
+            swiglu_act(t_swiglu, t_up, t_gate, prob)
+        else:
+            weight = (prob, prob) if cutlass.const_expr(prob is not None) else None
+            for i in cutlass.range_constexpr(0, cute.size(t_swiglu), 2):
+                t_swiglu[i], t_swiglu[i + 1] = activation_accumulator(
+                    PackedF32,
+                    (t_gate[i], t_gate[i + 1]),
+                    (t_up[i], t_up[i + 1]),
+                    variant=self.activation_variant,
+                    weight=weight,
+                )
 
     @cute.jit
     def _run_fc1_subtile(
@@ -841,7 +862,7 @@ class GluMxfp8Epilogue:
                     c_pipeline=c_pipeline,
                 )
 
-        if cutlass.const_expr(self.glu_clamp is not None):
+        if cutlass.const_expr(self.glu_clamp is not None and self.activation_variant is None):
             for i in cutlass.range_constexpr(cute.size(r_up)):
                 r_gate[i] = cute.arch.fmin(r_gate[i], self.glu_clamp)
                 r_up[i] = cute.arch.fmin(r_up[i], self.glu_clamp)
@@ -863,7 +884,10 @@ class GluMxfp8Epilogue:
         c = cute.make_rmem_tensor(r_layout.shape, self.fc1_output_dtype)
         if cutlass.const_expr(self.fc1_output_dtype.width == 8):
             # Quantized hand-off: fp8 data + E8M0 block scale.
-            qpvscale = quant_sfd_row(swiglu, c, norm_const, self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype)
+            if cutlass.const_expr(self.batch_invariant):
+                qpvscale = quantize_fc1(swiglu, c, legacy=self._legacy_quant)
+            else:
+                qpvscale = quant_sfd_row(swiglu, c, norm_const, self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype)
             if subtile_idx == 0:
                 rmem_sf[0] = qpvscale
             elif subtile_idx == 1:
@@ -1025,7 +1049,14 @@ class GluMxfp8Epilogue:
         token_row_in_cta = cutlass.Int32(warp_idx * WarpThreadCount) + thread_in_warp
         valid_tokens = work_tile_info.valid_tokens_in_cta_tile
         if token_row_in_cta < valid_tokens and hidden_col_start < valid_hidden:
-            if cutlass.const_expr(
+            if cutlass.const_expr(self._bi_wire is not None):
+                pool_row = (
+                    work_tile_info.cumulative_data_physical_row
+                    + work_tile_info.tile_m_idx * cutlass.Int32(self._cta_tile_m)
+                    + token_row_in_cta
+                )
+                store_quantized_combine(r_acc, token_comm_args, pool_row, hidden_col_start, wire=self._bi_wire)
+            elif cutlass.const_expr(
                 token_comm_args is not None
                 and not self._token_back_by_dispatch
                 and self._combine_mxfp8
@@ -1575,7 +1606,6 @@ class GluMxfp8Epilogue:
         tidx,
     ) -> None:
         """Compute gmem SF tile coords and store fc1 scale factors to gmem."""
-        bx, _, _ = cute.arch.block_idx()
         sf_idx = work_tile_info.tile_n_idx
         token_idx = (
             work_tile_info.tile_m_idx * self._cta_tile_m
@@ -1585,18 +1615,20 @@ class GluMxfp8Epilogue:
             sf_base = cute.local_tile(
                 real_fc1_output_sf,
                 (1, 1, 1),
-                (token_idx, sf_idx * cutlass.Int32(Fc1EpilogueOutputTileN), cutlass.Int32(0)),
+                (token_idx, sf_idx * cutlass.Int32(self._epi_tile[1]), cutlass.Int32(0)),
             )
             sf_ptr = cute.make_ptr(
                 self.sf_dtype,
                 sf_base.iterator.toint(),
                 cute.AddressSpace.gmem,
-                assumed_align=4,
+                assumed_align=self._subtile_cnt,
             )
-            gmem_sf_f8 = cute.make_tensor(sf_ptr, cute.make_layout(4))
-            sf_layout = cute.make_layout(4)
+            # N=128 writes two scales. A four-byte store would overwrite the adjacent tile.
+            sf_layout = cute.make_layout(self._subtile_cnt)
+            gmem_sf_f8 = cute.make_tensor(sf_ptr, sf_layout)
             r_sf_f8 = cute.make_rmem_tensor(sf_layout.shape, self.sf_dtype)
-            r_sf_f8.store(rmem_sf_f32.load().to(self.sf_dtype))
+            scales = cute.make_tensor(rmem_sf_f32.iterator, sf_layout)
+            r_sf_f8.store(scales.load().to(self.sf_dtype))
             cute.autovec_copy(r_sf_f8, gmem_sf_f8)
 
 
@@ -1753,7 +1785,7 @@ class GluMxfp8Epilogue:
                 )
             else:
                 _fire_fc2_counter: cutlass.Constexpr = (
-                    (self._token_back_by_dispatch or self._combine_mxfp8)
+                    (self._token_back_by_dispatch or self._combine_format.is_quantized)
                     and token_comm_args is not None
                 )
                 if cutlass.const_expr(_fire_fc2_counter):

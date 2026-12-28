@@ -8,8 +8,10 @@ replays. No batch-invariance contract applies to gradients or saved buffers.
 """
 
 import os
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -138,6 +140,19 @@ def _check_rollout_and_training(rank, world_size, device, group, *, operand_form
     # A shorter rollout selects the same row alone, with new neighbors, out of order and twice.
     batches = ([64], [] if rank == 0 else [1], [128, 64, 0, 64, 1][: 4 + rank % 2])
     with MoeEp(replace(base, parallel=replace(base.parallel, max_tokens_per_rank=5))) as rollout:
+        if world_size == 2 and operand_format == "mxfp8":
+            from cudnn.moe_ep._megamoe_backend import _workspace
+            from cudnn.moe_ep._megamoe_backend.mxfp8 import _backend
+
+            # Fail before signature agreement, before symmetric allocation, and
+            # after allocation. Each retry reuses the same rollout instance.
+            for target, name in ((_backend, "prepare_kernel"), (_workspace, "_LocalSlab"), (_backend.Mxfp8InputAdapter, "_prepare_weights")):
+                failure = f"injected failure in {name}"
+                fault = patch.object(target, name, side_effect=ValueError(failure)) if rank == 0 else nullcontext()
+                with fault, pytest.raises(ValueError if rank == 0 else RuntimeError, match=failure):
+                    rollout(x[:1], fc1, fc2, ids[:1], scores[:1])
+            with pytest.raises(ValueError if rank == 0 else RuntimeError, match="topk_idx"):
+                rollout(x[:1], fc1, fc2, ids[:0] if rank == 0 else ids[:1], scores[:1])
         for selection in batches:
             rows = torch.tensor(selection, dtype=torch.int64, device=device)
             for fmt, activation in activations.items():
@@ -220,3 +235,39 @@ def test_batch_invariant_heterogeneous_device():
             _run_isolated(_check_nondefault_device, (ordinal,), what="batch-invariant forward on a nondefault GPU architecture")
             return
     pytest.skip("requires a supported device whose architecture differs from CUDA device zero")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("kind, payload_dtype", [("mxfp8_e4m3", torch.float8_e4m3fn), ("mxfp8_e5m2", torch.float8_e5m2)])
+def test_mxfp8_fused_staging_matches_megamoe_input_quantization(kind, payload_dtype):
+    """The standalone quantizer and MoeEp's fused route stage must encode the same logical rows."""
+    from cuda.bindings.driver import CUstream
+
+    from cudnn.moe_ep._megamoe_backend.mxfp8._cutedsl import require_megamoe_cutedsl
+
+    require_megamoe_cutedsl()
+
+    from cudnn.moe_ep._megamoe_backend.cutedsl_src.api import ProblemDesc
+    from cudnn.moe_ep._megamoe_backend.cutedsl_src.batch_invariant import BatchInvariantMegaMoE
+    from cudnn.moe_ep._megamoe_backend.mxfp8._training_stage import Mxfp8TrainingStager
+
+    device = _mxfp8_test_device(1, architectures=_SUPPORTED_ARCHITECTURES)
+    hidden, tokens, top_k = 128, 17, 2
+    problem = ProblemDesc(dict(batch_invariant=True, quant_kind=kind, hidden_size=hidden))
+    quantize = BatchInvariantMegaMoE.input_quantization(problem).aot_compile()
+    stager = Mxfp8TrainingStager(hidden, top_k)
+    x = torch.randn((tokens, hidden), device=device, dtype=torch.bfloat16, generator=torch.Generator(device=device).manual_seed(7436))
+    x[0].zero_()
+    x[1].mul_(2.0**-110)
+    ids = torch.ones((tokens, top_k), device=device, dtype=torch.int32)
+    scores = torch.ones((tokens, top_k), device=device)
+    payload = torch.empty_like(x, dtype=payload_dtype)
+    scales = torch.empty((128, 16), device=device, dtype=torch.float8_e8m0fnu)
+    stager.stage(x, ids, scores, payload, scales, ids, scores, batch_invariant=True)
+    for rows in (tokens, 1):
+        actual = torch.empty_like(payload[:rows])
+        actual_sf = torch.empty_like(scales[:rows])
+        actual_sf.view(torch.uint8).fill_(0x42)
+        quantize(x[:rows], actual, actual_sf, CUstream(torch.cuda.current_stream().cuda_stream), None)
+        assert_bitwise({"payload": actual, "scales": actual_sf[:, :4]}, {"payload": payload[:rows], "scales": scales[:rows, :4]}, kind)
+        assert not actual_sf[:, 4:].view(torch.uint8).any()

@@ -450,7 +450,7 @@ the default `--deterministic-dkv-mode records`.
 
 ##### SM90 conflict-rank H200 wave scheduling (2026-11-17)
 
-Measured on the AIStudio H200 allocation (runtime name `NVIDIA L20X`) with
+Measured on the AIStudio H200 allocation with
 BF16 H64, Q=16384, KV=262144, top-k 2048, full runtime lengths, synthetic
 forward statistics, five warmups, and 20 allocation-free calls. The environment
 used PyTorch 2.12.1+cu130, CuTe DSL 4.8.1 with its CUDA 13 extra (CUDA 13.4

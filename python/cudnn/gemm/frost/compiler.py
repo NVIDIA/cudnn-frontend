@@ -25,7 +25,7 @@ from cudnn.frost import buffers
 from cudnn.frost.workspace import Workspace
 
 from .arch_family import active_family
-from .dtypes import DTYPE_BYTES, DTYPE_TO_CUTLASS, _pow2_floor, tensor_alignment
+from .dtypes import DTYPE_BYTES, DTYPE_TO_CUTLASS, _pow2_floor, _tap_ptr_binding, tensor_alignment
 from .fusion_ir import Axis, FusionChain, MoeSwapAbSpec, TensorRef, segmented_row_scale_capacity_rows
 from .recipe import AX_MN, FROM_M, FROM_N, REDUCTION_INIT_VALUE, _output_rule, contiguous_modulus, expected_shape
 
@@ -247,7 +247,7 @@ def _splitk_epilogue_bindings(chain: FusionChain, n_taps: int) -> str:
     """Bind split-K reducer arguments to epilogue names."""
     lines = []
     for i in range(n_taps):
-        lines.append(f"gC_tap_{i}_ptr = taps[{i}].iterator.raw_ptr()")
+        lines.append(_tap_ptr_binding(i, f"taps[{i}].iterator", chain.outputs[i].dtype))
         lines.append(f"VEC_BYTES_TAP_{i} = vec_bytes_tap_{i}")
     for i, name in enumerate(_reduction_stride_names(chain)):
         lines.append(f"{name} = strides[{i}]")

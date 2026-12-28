@@ -491,6 +491,15 @@ class INode {
         return {-1, {}};
     }
 
+    // Where override_heuristics_query's config ranks in the plan list. AHEAD and BEHIND keep the heuristics' configs as
+    // candidates too, and the config stands alone when the heuristics have none; ONLY admits no other config, so a
+    // backend that does not serve it fails the query.
+    enum class PreferredConfigRank { AHEAD, BEHIND, ONLY };
+    virtual PreferredConfigRank
+    preferred_config_rank() const {
+        return PreferredConfigRank::AHEAD;
+    }
+
     // An SDPA forward with one query row (decode); Graph::create_execution_plans reads it.
     virtual bool
     is_single_row_sdpa_forward() const {

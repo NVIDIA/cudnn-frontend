@@ -37,7 +37,7 @@ Algorithm overview (per chunk c, iterated c = NT-1 .. 0):
   dU inter      : dU inter = dstate input(T) @ K inv
   dU intra      : dU intra += dO^T(S) @ A
   dstate Q-term : dstate Q-term += dO^T(S) @ Q decay
-  U             : U = Y(T) @ T^-1,  Y = W .* V - k state (BF16: fp32 residual, then one Y rounding)
+  U             : U = Y(T) @ T^-1,  Y = W .* V - k state (fp32 residual, then one Y rounding)
   dY            : dY = dU(T) @ T^-1
   dQ inter      : dQ inter = state(T) @ dO^T
   dK restore    : dK restore part = dstate(S) @ U^T

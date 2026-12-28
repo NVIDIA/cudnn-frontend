@@ -828,6 +828,7 @@ def build_descs_body(
     k_slots: cutlass.Constexpr[int] = 1,
     seq_plan=None,
     n_emit=None,
+    place=None,
 ) -> None:
     """Per-batch descriptor-array build on one warp, the K array then the tinv array.  ``seq_plan``: the sequence plan
     (``common/thd.py``) that places each sequence's k rows.  ``n_emit``: the sequences whose descriptors are emitted
@@ -843,8 +844,9 @@ def build_descs_body(
     desc_tinv_arr = cute.make_tensor(desc_workspace.iterator + family_arrays * arr_words, cute.make_layout((arr_words,), stride=(1,)))
     if widx == 0:
         emit_family_descs(
-            base_k, desc_k_arr, cu_seqlens, k, n_batch, b_t, k_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_K, late_words=late_words
-        )
+            base_k, desc_k_arr, cu_seqlens, k, n_batch, b_t, k_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_K, late_words=late_words,
+            place=place,
+        )  # fmt: skip
         emit_tile_seq_descs(base_tinv, desc_tinv_arr, cu_seqlens, tinv, n_batch, b_t, 3, expand_num, lanes=32)
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
 

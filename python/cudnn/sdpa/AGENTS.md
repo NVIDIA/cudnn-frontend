@@ -52,6 +52,9 @@ General (unnumbered):
 
 Related Stats and packed-binding contracts:
 
+- The SM90 standalone dense score maximum binds the output view supplied to each execution. Exercise a compact
+  sample with a strided, nonzero-offset output, verify the neighboring elements, and reject an overlapping view
+  before launch. Detector: `test_standalone_score_max_rebinds_scale_and_storage`.
 - A `(T, H, 1)` carrier is valid for either packing: validate strides/capacity, bind without copying
   (`test_graph_thd_independent_pitches_rebind_replay`).
 - **Explicitly padded Stats** (no ragged offset, `thd_padded_stats=True`) address declared `(B, H, S_max)` strides even
@@ -256,14 +259,21 @@ from whatever GPU you have.**
 - A twin side with no changed holdout cell is untested: it keeps its entry and ships when neither side fails.
 - When a study fails on a few cells, pool train and holdout and score once on a fresh holdout at new head pairs.
 - Time on a full-power board; record `power.limit` per shard.
+- Warm the clock before timing a leg: run the plan back to back for ~0.3 s before each timed attempt, keep the GPU loaded
+  between timed calls instead of idle, and record the NVML SM clock per call. A leg timed right after its JIT compile
+  otherwise runs at a lower SM clock. Re-time a leg of 50 us or more whose lowest clock is under 0.97x the part's maximum.
+  Detector: two legs that run the same plan (FROST-first and a FROST default) agree within 5%.
 - A NON-MONOTONE class needs a finer key.
 - Deterministic graphs are unmeasured except `placement_table.DETERMINISTIC_KEYED_ROWS` (phase `<phase>_det`); add a row
   only with a study against the backend's deterministic engine.
 - The key omits the GQA group: the train grid spans small (2/3), non-power-of-two (5/6/7), served groups and, for tiled
   kernels, groups that do not divide the tile.
 - The off-tile twin needs its own train lattice.
-- Fit under the criterion: print changed-train worst before reading the holdout; prefer constrained fits (changed train
-  worst <= 1.05) and one-parameter changes. Holdout gate is worst <= 1.10.
+- Judge the train fit and the holdout by net value over the changed cells (new default over old): geomean <= 0.97, net time
+  saved > 0, and no changed cell above 1.5x; the fit keeps the rule that saves the most time and prints its train numbers
+  before the holdout is read. Always report the losing-cell count, the worst ratio and the worst absolute loss (us).
+  Detector: `gen.py --constrained --net` and `--score --net` print, per side, saved, lost and net us, the worst ratio,
+  the losing count and the worst absolute loss.
 - A dtype transfer (`DTYPE_TRANSFERS`) is gated against its twin: a changed cell above 1.10 passes when its regret is
   within 1.10x of the same cell's regret in the source dtype, which is timed in the same holdout. Detector: the score
   prints each changed cell beside its twin's regret.
@@ -272,9 +282,10 @@ from whatever GPU you have.**
 - Keep refinements local; an unqualified new class gets no entry. Check both sides of the first tile boundary
   (`test_short_square_class_does_not_reclassify_other_measured_rows`).
 - Test an entry by its effect, not a pinned verdict: add its study's cells to the near-best fixture
-  (`benchmark/placement_gen/near_best_cells.py`) and run `test_placement_near_best.py -m L1`. Hand-written placement tests
-  assert machinery (keys, transfers, fallbacks) on synthetic entries. Square causal canonicalizes to bottom-right; use
-  unequal Q/KV for top-left. Re-run placement tests on the develop integration when another study lands.
+  (`benchmark/placement_gen/near_best_cells.py`, one shard per study under `placement_cells/`) and run
+  `test_placement_near_best.py -m L1`. Hand-written placement tests assert machinery (keys, transfers, fallbacks) on
+  synthetic entries. Square causal canonicalizes to bottom-right; use unequal Q/KV for top-left. Re-run placement tests
+  on the develop integration when another study lands.
 - A near-best fixture cell is evidence only for the backend it was timed on: it records `backend` and `fe`, and a
   re-price that re-times a leg updates them. Price a lead on the oldest supported backend (9.24) and the latest one
   before deleting or widening a rule. Detector: `test_fixture_is_well_formed`; the L1 report counts classes timed on one
@@ -294,6 +305,9 @@ from whatever GPU you have.**
 
 **Rule S13 — Register redistribution must converge at warpgroup scope.**
 
+- Budget register redistribution per resident CTA. For SM90 packed MLA at two CTAs/SM, `cuobjdump --dump-resource-usage` reports
+  80 registers/thread. The producer, softmax and second PV warpgroups share `3 * 80 = 24 + 136 + 80` registers per lane across the
+  three roles. Check the compiled register count together with the SASS release/allocation operands when changing this partition.
 - All four warps of a warpgroup execute the same `setmaxnreg`. Put the shared service-role release before branching
   into role warps; keep the original register budget reachable by every releasing warp.
 - Detector: in PTX/SASS, one common `setmaxnreg.dec` / `USETMAXREG.DEALLOC` site before role dispatch; trace the release

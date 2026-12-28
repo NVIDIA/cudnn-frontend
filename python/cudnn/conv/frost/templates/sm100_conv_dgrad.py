@@ -123,6 +123,7 @@ def _kernel(
 ) -> None:
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     thread_idx, _, _ = cute.arch.thread_idx()
+    is_elected = prims.elect_sync()
     # Release-zero argument for the TMEM slot release in the epilogue (Rule 11).
     # The host always passes the literal 0 and this kernel never tests it: its
     # single use is inside consume_then_arrive*, where it masks a fold of every
@@ -166,7 +167,7 @@ def _kernel(
     smem_b = cutlass.Array(cutlass.Int8, ab_stages * b_layout.stage_bytes, space=cutlass.AddressSpace.smem, alignment=_SMEM_ALIGNMENT)
     smem_c = cutlass.Array(c_dtype, c_stages * c_stage_elements, space=cutlass.AddressSpace.smem, alignment=_SMEM_ALIGNMENT)
     if warp_idx == _ALLOCATOR_WARP_ID:
-        if prims.elect_sync():
+        if is_elected:
             prims.mbarrier_init(tmem_dealloc_mbar, _WARP_SIZE)
             for stage_idx in cutlass.range_constexpr(ab_stages):
                 prims.mbarrier_init(ab_full_mbar.subview(stage_idx), 1)
@@ -206,7 +207,7 @@ def _kernel(
                 while not prims.mbarrier_try_wait_parity(ab_empty_mbar.subview(ab_stage_idx), ab_empty_phase, time_limit=_MBAR_WAIT_TIMEOUT):
                     pass
                 k_off = k_chunk_idx * k_tile
-                if prims.elect_sync():
+                if is_elected:
                     if is_leader_cta:
                         prims.mbarrier_arrive_expect_tx(mbar_full, (a_stage_bytes + b_layout.stage_bytes) * config.cta_group)
                     # A (dY): K-major im2col box of cta_tile_m pixels x k_tile channels.
@@ -297,6 +298,7 @@ def _kernel(
                     time_limit=_MBAR_WAIT_TIMEOUT,
                 ):
                     pass
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 acc_tmem_ptr = cutlass.Array(
                     tmem_base_ptr.data_ptr() + acc_stage_idx * cta_tile_n,
                     dtype=cutlass.Int32,
@@ -305,7 +307,7 @@ def _kernel(
                 for reduction_step in cutlass.range(reduction_tiles, unroll=1):
                     while not prims.mbarrier_try_wait_parity(ab_full_mbar.subview(ab_stage_idx), ab_full_phase, time_limit=_MBAR_WAIT_TIMEOUT):
                         pass
-                    if prims.elect_sync():
+                    if is_elected:
                         for mma_k_idx in cutlass.range_constexpr(config.cta_tile_k_bytes // _MMA_INST_K_BYTES):
                             prims.tcgen05_mma(
                                 _mma_kind_for_dtype(ab_dtype),
@@ -323,7 +325,7 @@ def _kernel(
                     if ab_stage_idx == ab_stages:
                         ab_stage_idx = 0
                         ab_full_phase ^= 1
-                if prims.elect_sync():
+                if is_elected:
                     prims.tcgen05_commit(
                         acc_full_mbar.subview(acc_stage_idx),
                         group=cta_group,
@@ -379,6 +381,8 @@ def _kernel(
                     num=epi_datapath.ldtm_repx,
                     offset=epi_datapath.ldtm_offset,
                 )
+                prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                 # Release the accumulator slot immediately after every register
                 # loaded from it has been read (Rule 11), before SMEM staging and
                 # TMA stores so the MMA warp can reuse the slot early.
@@ -423,7 +427,7 @@ def _kernel(
                 )
                 cute.arch.sync_warp()
                 cute.arch.fence_view_async_shared()
-                if prims.elect_sync():
+                if is_elected:
                     prims.cp_async_bulk_tensor_global_shared_cta(
                         dx_map.get_ptr(),
                         smem_c_stage.subview(warp_idx * warp_rows * epi_datapath.subtile_n),

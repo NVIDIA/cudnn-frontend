@@ -25,7 +25,7 @@ Algorithm overview (per chunk c, tokens [cC, (c+1)C); beta and the chunk inverse
   State  : S_prev[DK,DV]  (recurrent state, held in TMEM, fp32 carry; a b16 copy is the state GEMMs' A operand)
   K*state GEMM   : KS[BT,DV]  = k_decay @ S_prev
   Q*state GEMM   : QS[BT,DV]  = q_decay @ S_prev
-  Y              : Y = V - KS (BF16 path subtracts in fp32, then rounds once; beta is already folded into records)
+  Y              : Y = V - KS (fp32 residual, then one Y rounding; beta is already folded into records)
   KV update GEMM : S_upd[DK,DV] = T^T @ Y                         (the T record in the K restore slot; left then right key half)
   QKV GEMM       : O_acc[BT,DV] = QS + A @ Y
   Epilogue:
@@ -1162,9 +1162,9 @@ def compute2_warp_group(
 ) -> None:
     """Stage the state seed, right state half, Y, checkpoints and final state.
 
-    This CG2 role (warps 8-11) forms BF16-path Y = V - KS in FP32 before
-    packing. Prep records already incorporate beta, so do not scale Y again.
-    FP16 keeps the legacy packed subtraction and all TMEM handoffs are unchanged.
+    This CG2 role (warps 8-11) forms Y = V - KS in FP32 before packing for both
+    BF16 and FP16. Prep records already incorporate beta, so do not scale Y
+    again. All TMEM handoffs are unchanged.
     """
     nvvm.setmaxregister(
         cfg.num_regs_compute_group_2,

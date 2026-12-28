@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+import torch
 
 from determinism_utils import assert_bitwise, assert_replays
 from linear_attention.determinism import LinearAttentionDeterminism, pack, sequences
@@ -11,11 +12,12 @@ class TestKDA(LinearAttentionDeterminism):
     variant = "kda"
 
     @pytest.mark.L0
-    def test_summary_replay_and_batch_invariance(self):
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+    def test_summary_replay_and_batch_invariance(self, dtype):
         """Check H and M across stage reuse, an empty sequence and repeated batch entries."""
         from cudnn.linear_attention.ops import kimi_delta_attention_summary
 
-        samples = sequences("kda", (265, 0, 129, 17), key_dim=128, value_dim=64)
+        samples = sequences("kda", (265, 0, 129, 17), dtype=dtype, key_dim=128, value_dim=64)
 
         def summary(order):
             inputs = pack([samples[i] for i in order])

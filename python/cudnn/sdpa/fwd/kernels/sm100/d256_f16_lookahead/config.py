@@ -9,6 +9,7 @@ neither its role defaults nor its register tuning can change this body.
 
 from dataclasses import dataclass
 from typing import Tuple
+from .contract import packs_whole_group
 
 from cudnn.frost.tile_dsl.constants import (
     DTYPE_BF16,
@@ -170,6 +171,9 @@ class CfgD256:
     KV_MASK_FORM: int = 0
     # The bias form (0 none, 4 read per lane from GMEM). Append-only.
     BIAS_MODE: int = 0
+    # The batch-invariant class's per-row key mask (graph input ``key_mask``): every walked tile ANDs the row's keep words
+    # into its band. Append-only.
+    KEY_MASK: int = 0
 
 
 def d256_gate_smem_bytes(cfg: CfgD256) -> int:
@@ -271,7 +275,13 @@ def _bi_fields(params: TemplateParams) -> dict:
     split = params.split_kv > 1 and params.bi_om_slots == 0 and not params.thd_varlen
     if params.epilogue_gate or not (fused or split):
         raise ValueError("d256 batch-invariant: the fused fold over a slotted merged-O scratch, or the dense-Q chunk split; no gate")
-    return dict(BI=1, BI_CHUNK_TILES=chunk_tiles(256), BI_OM_SLOTS=int(params.bi_om_slots), BI_WALK_CHUNKS=int(params.bi_walk_chunks))
+    return dict(
+        BI=1,
+        BI_CHUNK_TILES=chunk_tiles(256),
+        BI_OM_SLOTS=int(params.bi_om_slots),
+        BI_WALK_CHUNKS=int(params.bi_walk_chunks),
+        KEY_MASK=int(params.key_mask),
+    )
 
 
 def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:
@@ -347,7 +357,20 @@ def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:
         SPLIT_KV=int(params.split_kv),
         PACK_GQA=int(params.pack_gqa),
         QH_PER_KH=int(params.qh_per_kh),
-        PACK_G=_pack_g(params, CfgD256.TILE_M, partial=True),
+        PACK_G=_pack_g(
+            params,
+            CfgD256.TILE_M,
+            partial=True,
+            # pack_g_divisor: the cc 10.7 rendering of this body keeps the divisor form.
+            requires_divisible=params.pack_g_divisor
+            or not packs_whole_group(
+                int(params.qh_per_kh),
+                thd=bool(params.thd_varlen),
+                paged=bool(params.paged_kv),
+                batch_invariant=bool(params.batch_invariant),
+                epilogue_gate=bool(params.epilogue_gate),
+            ),
+        ),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         EPILOGUE_GATE=int(params.epilogue_gate),

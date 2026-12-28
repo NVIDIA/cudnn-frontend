@@ -12,10 +12,10 @@ import jax.numpy as jnp
 from cudnn.ops import simplified_sparse_attention_forward_jax
 from cudnn.simplified_sparse_attention import jax_api
 from ssa_reference import pack, sample
-from test_simplified_sparse_attention import supported_gpu
-from test_simplified_sparse_attention_jax import jax_inputs, torch_outputs
+from test_simplified_sparse_attention import supported_gpu  # noqa: F401
+from test_simplified_sparse_attention_jax import jax_inputs, supported_jax_gpu, torch_outputs  # noqa: F401
 
-pytestmark = [pytest.mark.L1, pytest.mark.usefixtures("supported_gpu")]
+pytestmark = [pytest.mark.L1, pytest.mark.usefixtures("supported_jax_gpu")]
 
 
 def selected_reference(inputs, indices):

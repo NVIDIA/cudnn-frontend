@@ -27,7 +27,7 @@ into the records):
   State  : S_X[DK,DV]  (recurrent state, held in TMEM, fp32 carry; a b16 copy is the K*state GEMM's A operand; H from
                         zero / initial_state, M from I)
   K*state GEMM   : KS_X[BT,DV] = k_decay @ S_X
-  Y              : Y_H = V - KS_H, Y_M = 0 - KS_M   (BF16 path subtracts in fp32, then rounds once; beta is already folded
+  Y              : Y_H = V - KS_H, Y_M = 0 - KS_M   (fp32 residual, then one Y rounding; beta is already folded
                                                      into the records)
   KV update GEMM : S_upd_X[DK,DV] = T^T @ Y_X       (the T record in the K restore slot; left then right key half, H then
                                                      M per stage, so chain M trails H by one stage)
@@ -741,10 +741,10 @@ def compute1_warp_group(
     key half of both, staging the Y inputs of both chains (H first, M second at every stage) and storing H and M.
 
     H uses V - projection, M uses 0 - projection; the prep records already
-    incorporate beta, so Y is not scaled again. Both BF16 paths retain FP32
-    projection/residual arithmetic until Y packing; FP16 preserves packed
-    arithmetic. Initial and steady stages retain their projection-completion
-    waits and packed-operand publication protocol.
+    incorporate beta, so Y is not scaled again. Both BF16 and FP16 retain FP32
+    projection/residual arithmetic until Y packing. Initial and steady stages
+    retain their projection-completion waits and packed-operand publication
+    protocol.
     """
     nvvm.setmaxregister(
         cfg.num_regs_compute_group_1,

@@ -950,8 +950,8 @@ def test_sm90_deterministic_h32_topk512(dk_dtype):
 
     actual = assert_replays(lambda: run(inputs))
     backward_reference(inputs, actual, "sparse")
-    assert_golden(f"dsa-indexer-sm90-h32-topk512-{str(dk_dtype).removeprefix('torch.')}", inputs, actual)
     check_batch(samples, run)
+    assert_golden(f"dsa-indexer-sm90-h32-topk512-{str(dk_dtype).removeprefix('torch.')}", inputs, actual)
 
 
 def _sm90_dk_destination_case(s_q, dk_dtype, *, deterministic=False):

@@ -35,7 +35,6 @@ _DEFAULTS = dict(
     phase_interleave_prologue_tiles=None,
     phase_interleave_defer_consumers_until_full=False,
     phase_interleave_fuse_ready_probe_and_producer_claim=False,
-    use_scaled_cvt=False,
     num_ctas_grad_y2_col_quant=2368,
     input_dedup_mode="off",
     dfc1_m_group=1,
@@ -68,7 +67,6 @@ def resolve_dgrad_config(problem: Mapping, implementation: Mapping) -> dict:
     ``enable_dgrad_optimizations=True`` selects ``ds3_ep4_v1``. Its initial
     qualification is T4096/H7168/I2048/E32/K8, EP4, E4M3, quantized combine,
     unclamped SwiGLU, all three auxiliary outputs, and either weight layout.
-    Blackwell uses the portable FP8 conversion path (``use_scaled_cvt=False``).
     Unsupported problems/functions raise; there is no automatic partial preset.
 
     Omitted options use the preset; explicitly supplied options take precedence
@@ -103,6 +101,12 @@ def resolve_dgrad_config(problem: Mapping, implementation: Mapping) -> dict:
         resolved.update(_ROLLING_SCHEDULE)
     preset = {}
     if enabled:
+        if problem.get("max_recv_size_per_rank") is None and problem.get("data_token_capacity") is not None:
+            # The physical capacity mode applies no logical limit, i.e. L equals the raw route count.
+            problem = {
+                **problem,
+                "max_recv_size_per_rank": problem["world_size"] * problem["max_tokens_per_rank"] * problem["topk"],
+            }
         _require_values(problem, dict(
             world_size=4, expert_count=32, topk=8, max_tokens_per_rank=4096,
             max_recv_size_per_rank=131072, hidden_size=7168,
@@ -127,7 +131,7 @@ def resolve_dgrad_config(problem: Mapping, implementation: Mapping) -> dict:
                       epi_flag_batch=(4, 2), flag_batch=1, token_in_async_flags=True,
                       token_in_transfer_warp_count=4, token_back_mode="epi_warps",
                       input_dedup_mode="rank", dfc1_m_group=16,
-                      use_scaled_cvt=False, num_ctas_grad_y2_col_quant=-1)
+                      num_ctas_grad_y2_col_quant=-1)
         resolved.update(preset)
     # None is the explicit spelling of the hardware-resident group count.
     if explicit.get("group_hint", DGRAD_UNSPECIFIED) is None:

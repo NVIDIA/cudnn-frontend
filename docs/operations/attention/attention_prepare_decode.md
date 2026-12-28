@@ -183,9 +183,11 @@ inside a call of up to 1024 tokens.
 
 Against a PyTorch chain with the same rounding points whose mean and root are evaluated in fp64 (the suite's twin),
 every pass-through element is within one bf16 unit, the unit taken at the larger of the two magnitudes, and every
-rotated element inside `unit(out) + |cos| unit(n1) + |sin| unit(n2)` (its two normalized operands may each be one
-unit off): the root is approximate, so the kernel's normalized value differs from the twin's by a few parts in ten
-million before its rounding. The gate rows, the value rows and every pool row no live slot names are bitwise.
+rotated element inside `unit(out) + |cos| unit(a) + |sin| unit(b)`, where `a` is the normalized operand the cosine
+multiplies and `b` the one the sine multiplies: `n[r]` and `n[r + HALF]` for `out[r]`, `n[r + HALF]` and `n[r]` for
+`out[r + HALF]` (item 5; each may be one unit off). The root is approximate, so the kernel's normalized value differs
+from the twin's by a few parts in ten million before its rounding. The gate rows, the value rows and every pool row
+no live slot names are bitwise.
 
 The bytes follow the part's `div.full` and `rsqrt.approx.ftz` units. Equal bytes across GPU architectures are not
 part of the contract (see [determinism](/operations/determinism)).

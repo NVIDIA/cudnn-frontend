@@ -23,7 +23,7 @@ def _fused_fixture(stats):
     path = Path(prep.__file__).parent / "kernels/sm107/d256_f16_swap_ab/kernel.py"
     host = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == "_host")
     values = dict(zip(spec.order, spec.template))
-    spec.order = [arg.arg for arg in host.args.args if "Constexpr" not in ast.unparse(arg.annotation)]
+    spec.order = [arg.arg for arg in host.args.args if arg.annotation is None or "Constexpr" not in ast.unparse(arg.annotation)]
     spec.index = {name: i for i, name in enumerate(spec.order)}
     spec.template = [values.get(name) for name in spec.order]
     spec.fused_split = True
@@ -109,6 +109,7 @@ def test_cluster_compile_selection_preserves_other_plans(monkeypatch, stats, cha
         lse_desc=object() if stats else None,
         paged=False,
         use_pdl=change == "pdl",
+        device_scale=False,
         stats_log2=change == "log2",
         key_mask_desc=None,
         gate_desc=object() if change == "gate" else None,

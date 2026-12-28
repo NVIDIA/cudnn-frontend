@@ -406,6 +406,7 @@ def test_mxfp8_v_scale_plane_stride_multiplies_in_int64(d, monkeypatch):
     def uncached(fn, *args, **kwargs):
         kwargs.pop("cache_key", None)
         kwargs.pop("symbol", None)
+        kwargs.pop("portable", None)
         kwargs["options"] += " --gpu-arch=sm_100a"
         return cute.compile(fn, *args, **kwargs)
 

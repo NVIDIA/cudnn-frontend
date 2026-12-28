@@ -344,12 +344,15 @@ class Regime:
 class Plan(dict):
     """Block name -> :class:`Block`, with what was decided: the selected rows, the device facts and the run."""
 
-    def __init__(self, blocks, rows, calls, facts, sequences, tokens, stack, regime, source, overridden=(), declined=None):
+    def __init__(self, blocks, rows, calls, facts, sequences, tokens, stack, regime, source, overridden=(), declined=None, block_tokens=None):
         super().__init__(blocks)
         self.rows: Dict[str, ProviderRow] = rows
         self.calls: Mapping[str, str] = calls
         self.facts: DeviceFacts = facts
         self.sequences, self.tokens, self.stack = sequences, tokens, stack
+        #: the blocks the model calls with another count of tokens per sequence than the plan's, with that count (the head
+        #: of a prompt pass: one row per sequence); empty for a plan whose every block is called at the plan's own
+        self.block_tokens: Dict[str, int] = dict(block_tokens or {})
         self.regime: Optional[Regime] = regime
         self.source = source
         self.overridden: Tuple[str, ...] = tuple(overridden)  # the blocks whose row ``--provider`` selected: not the stack's own choice
@@ -365,9 +368,27 @@ class Plan(dict):
         loaded.  Raises as ``plan`` does: ``NotImplementedError`` (a SKIP) where the installation does not serve an entry,
         ``ValueError`` where an entry declines what its adapter built."""
         if not self.first_used:
-            for block in self.values():
-                block.first_use(self.sequences, self.tokens)
+            for name, block in self.items():
+                block.first_use(self.sequences, self.tokens_of(name))
             self.first_used = True
+
+    def make_scale_elements(self, scales: Callable[[str, str], Sequence[tuple]]) -> None:
+        """Before the first call of a block of this plan: every part whose block binds a static scale as an element on the
+        device (``scale_elements``) is handed the scales of its calls and makes their elements
+        (``make_scale_elements``).  ``scales(block, call site)``: for every call of that block at that site, the static
+        scales of the call -- the Python numbers the load fixed (a family's ``static_scales`` on the weights of the
+        session).  Whoever holds the plan and the weights calls this where no block is being called: a session at its
+        load, for every plan it has by then, and for a plan it resolves behind the load where it resolves it.  A
+        plan without such a block asks for nothing, and a second hand-over of a scale makes nothing."""
+        for _, name, site, row, block in self.parts():
+            if getattr(block, "scale_elements", False):
+                sites = (site,) if site else (row.served if row.sites else ("",))
+                block.make_scale_elements(name, [call for each in sites for call in scales(name, each)])
+
+    def tokens_of(self, name: str) -> int:
+        """The tokens per sequence block ``name`` is called with: the plan's, unless the model said otherwise when the plan
+        was resolved (``block_tokens``).  Its row was selected, its entry asked and its first use made at that count."""
+        return self.block_tokens.get(name, self.tokens)
 
     def at(self, name: str, site: str = "") -> Tuple[ProviderRow, "Block"]:
         """``(row, block)`` of what serves the call of block ``name`` at the call site ``site``: the block's row and block,
@@ -596,7 +617,12 @@ def plan(
     merge rule of the load (``options["merge_rule"]``) also selects: a row that multiplies on a merged weight with one
     scale is passed over under a rule that keeps one per weight row, and the table names it in the row that serves
     the block instead (``Plan.declined``).  Raises ``NotImplementedError`` (a SKIP) when a selected row declines and
-    ``ValueError`` for a contract violation."""
+    ``ValueError`` for a contract violation.
+
+    A model whose blocks are not all called with the plan's tokens per sequence says so (``model.tokens_of(block,
+    tokens)``: the head of a prompt pass runs on one row per sequence): the row of such a block is selected, and its
+    entry asked, at the count the block is called with, and the plan keeps it (``Plan.tokens_of``).  A model that does
+    not say is planned at ``tokens`` for every block."""
     from .providers import KEYS, factories as registry
 
     facts = device if isinstance(device, DeviceFacts) else DeviceFacts.probe(device)
@@ -610,10 +636,15 @@ def plan(
     build = dict(registry() if factories is None else factories)
     merge_rule = dict(options or {}).get("merge_rule", "largest_scale")
     blocks, selected, declined = {}, {}, {}
+    called_with = getattr(model, "tokens_of", None)  # a model whose blocks are not all called at the plan's tokens per sequence
+    block_tokens = {block: called_with(block, tokens) for block in provider_table} if callable(called_with) else {}
+    block_tokens = {block: count for block, count in block_tokens.items() if count != tokens}
+    plan_tokens = tokens
     for block, rows in provider_table.items():
         for r in rows:
             if r.key not in KEYS:
                 raise ValueError(f"block {block}: provider key {r.key!r} is not in the closed list of provider keys")
+        tokens = block_tokens.get(block, plan_tokens)  # of this block's calls: what its row is selected and its entry asked at
         row = select_row(block, rows, facts, sequences, tokens, stack, overrides.get(block), model, merge_rule)
         if block not in overrides and merge_rule != "largest_scale":  # the row of the default rule, where it is another: passed over
             first = select_row(block, rows, facts, sequences, tokens, stack, None, model)
@@ -648,4 +679,4 @@ def plan(
             at[(block, site)] = at.get((block, site), 0) + 1
         for block, built in blocks.items():
             calls.update({scoped(block, site): str(at.get((block, site), 0)) for site, _, _ in getattr(built, "parts", ())})
-    return Plan(blocks, selected, calls, facts, sequences, tokens, stack, regime, source, tuple(overrides), declined)
+    return Plan(blocks, selected, calls, facts, sequences, plan_tokens, stack, regime, source, tuple(overrides), declined, block_tokens)

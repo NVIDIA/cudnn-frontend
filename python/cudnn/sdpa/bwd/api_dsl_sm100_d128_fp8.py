@@ -54,9 +54,13 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
         amax_requested=(),
         external_delta=False,
         implementation=None,
+        pair_split=None,
+        batch_invariant=False,
     ):
         names = tuple(amax_requested)
         self._body = implementation
+        self._requested_split = None if pair_split is None else int(pair_split)
+        self._batch_invariant = bool(batch_invariant)
         unknown = [n for n in names if n not in FP8_AMAX]
         if unknown:
             raise ValueError(f"{self._NAME}: unknown amax outputs {unknown}; expected a subset of {FP8_AMAX}")
@@ -97,6 +101,7 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
     def _initialize_implementation(self):
         self._prepared = None
         self._implementation = None
+        self._pair_split = 1  # the pair's dK / dV head split (CTAs per key block and KV head)
 
     def _on_pair(self, head_dim):
         """Whether the dense graph runs the dK/dV + dQ pair: fixed by an explicit body engine, else by the declaration."""
@@ -183,8 +188,29 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
         implementation = select_implementation(cc, version, int(b), int(h), int(sq), int(sk), self.scale_softmax, d_qk=int(d), d_v=int(d), input_bytes=1)
         require(implementation == ACCUMULATION, "the declaration is outside the accumulation envelope")
         self._implementation = ACCUMULATION
+        if self._on_pair(d):
+            self._pair_split = self._choose_pair_split()
         self._is_supported = True
         return True
+
+    def _choose_pair_split(self):
+        """The dK / dV head split: the requested ``split_k`` knob, else :func:`fp8_pair_split` for this device."""
+        from cudnn.frost.device import multiprocessor_count, resolve_device
+        from .kernels.sm100.quantized_contract import FP8_PAIR_SPLITS, fp8_pair_split, fp8_pair_splits_serve
+
+        ratio = self.h_q // self.h_kv
+        serves = fp8_pair_splits_serve(self.head_dim_qk, self.window_size_left, self.thd)
+        split = self._requested_split
+        if split is None:
+            if not serves:
+                return 1
+            sms = multiprocessor_count(resolve_device(self.q_desc.device))
+            return fp8_pair_split(self.batch_size, self.h_kv, ratio, self.s_k_max, self.is_causal, sms, self._batch_invariant)
+        if split not in FP8_PAIR_SPLITS or ratio % split or (split > 1 and not serves):
+            raise NotImplementedError(
+                f"{self._NAME}: split_k={split} is outside {FP8_PAIR_SPLITS}, does not divide H_q / H_kv, or the graph is not dense unwindowed D64"
+            )
+        return split
 
     def compile(self):
         from .prepared_sm100_d128_fp8 import compile_plan, compile_plan_thd
@@ -200,7 +226,9 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
         if self._on_pair(self.head_dim_qk):
             from .kernels.sm100.prepared_d192_fp8_host import workspace_layout as pair_workspace_layout
 
-            return pair_workspace_layout(self.batch_size, self.h_q, self.s_q_max)[1]
+            return pair_workspace_layout(self.batch_size, self.h_q, self.s_q_max, self._pair_split, self.h_kv, self.s_k_max, self.head_dim_qk, self.head_dim_v)[
+                1
+            ]
         if self.h_q != self.h_kv:
             from .prepared_sm100_d128_fp8 import grouped_workspace_layout
 

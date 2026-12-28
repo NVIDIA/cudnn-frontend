@@ -44,7 +44,9 @@ def _check_replay_batch_and_golden(d512, dtype):
     from frost_test_utils import select_engine
 
     left = getattr(d512, "_REPLAY_LEFT", 9)  # the D128 pair serves no window; D64 runs it with this one
-    run = d512._run_fp8(b=3, hq=2, hkv=1, sq=17, skv=33, causal=True, left=left, grad_dtype=dtype, seed=91457).check()
+    split = getattr(d512, "_SPLIT_K", None)  # a pinned SPLIT_K_SLC knob, on every graph of the check
+    pinned = {} if split is None else {"split_k": split}
+    run = d512._run_fp8(b=3, hq=2, hkv=1, sq=17, skv=33, causal=True, left=left, grad_dtype=dtype, seed=91457, **pinned).check()
     payload = run.inputs["q"].dtype
     sources = {name: value.clone() for name, value in run.inputs.items()}
     scalars = {name: run.pack[run.ts[name]].clone() for name in d512._SCALARS}
@@ -72,10 +74,14 @@ def _check_replay_batch_and_golden(d512, dtype):
             graph.validate()
             graph.build_operation_graph()
             graph.create_execution_plans([cudnn.heur_mode.A])
-            select_engine(graph, d512._ENGINE)
+            selected = select_engine(graph, d512._ENGINE)
+            if split is not None:
+                graph.create_execution_plan(selected.engine_id, {cudnn.knob_type.SPLIT_K_SLC: split})
+                graph.select_plan(len(graph.plans) - 1)
             graph.check_support()
             graph.build_plans()
-            assert graph.get_workspace_size() < 4 * batch * 2 * 128 + 256
+            partials = 0 if split is None else 2 * 4 * split * batch * 128 * d512._D + 512  # 256-aligned fp32 dK and dV planes per split
+            assert graph.get_workspace_size() < 4 * batch * 2 * 128 + 256 + partials
             plans[batch] = graph, ports, torch.empty(graph.get_workspace_size(), device="cuda", dtype=torch.uint8)
         graph, ports, workspace = plans[batch]
         inputs = {name: torch.cat([value[i : i + 1] for i in order], 0) for name, value in sources.items()}
@@ -130,6 +136,8 @@ def _check_replay_batch_and_golden(d512, dtype):
             torch.cuda.set_sync_debug_mode("default")
     assert_bitwise(snapshot({**sources, **scalars}), before, "inputs preserved")
     golden = getattr(d512, "_GOLDEN", None)
+    if golden is False:  # a configuration with no recorded baseline: the replay and batch checks above are the test
+        return
     if golden is not None:
         assert_golden(f"{golden}_" + str(dtype).split(".")[-1], before, baseline)
     elif d512._D in (512, 128, 64):
@@ -147,3 +155,18 @@ def test_default_planning_serves_large_head(d512, monkeypatch):
     engine = run.graph.selected_engine
     assert engine is not None and engine.name == "sdpa_bwd_d512_fp8", engine
     run.check()
+
+
+@pytest.mark.parametrize("s_descale_mul", [0.25, 2.0])
+def test_non_reciprocal_s_scales(d512, s_descale_mul):
+    """dS uses unscaled P; only the dV path consumes the P scale pair."""
+    d512._run_fp8(
+        sq=256,
+        skv=200,
+        hq=4,
+        hkv=2,
+        causal=True,
+        left=127,
+        grad_dtype=torch.bfloat16,
+        s_descale_mul=s_descale_mul,
+    ).check()

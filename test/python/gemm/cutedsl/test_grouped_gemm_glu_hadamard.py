@@ -277,6 +277,7 @@ def _run_wrapper(
     sf_vec_size,
     act_func="swiglu",
     enable_bias=False,
+    bias_dtype=torch.bfloat16,
     situ_beta1=4.0,
     situ_beta2=25.0,
 ):
@@ -292,6 +293,7 @@ def _run_wrapper(
         m_aligned=cfg["m_aligned"],
         b_major=cfg["b_major"],
         enable_bias=enable_bias,
+        bias_dtype=bias_dtype,
     )
 
     from cudnn import grouped_gemm_glu_hadamard_wrapper_sm100
@@ -529,7 +531,8 @@ def test_grouped_gemm_glu_hadamard_wrapper_discrete_fp4(request):
 
 @pytest.mark.L0
 @torch_fork_set_rng(seed=0)
-def test_grouped_gemm_glu_hadamard_wrapper_with_bias(request):
+@pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float16, torch.float32], ids=["bias_bf16", "bias_fp16", "bias_fp32"])
+def test_grouped_gemm_glu_hadamard_wrapper_with_bias(request, bias_dtype):
     _run_wrapper(
         request,
         ab_dtype=torch.float4_e2m1fn_x2,
@@ -537,6 +540,7 @@ def test_grouped_gemm_glu_hadamard_wrapper_with_bias(request):
         sf_vec_size=16,
         act_func="swiglu",
         enable_bias=True,
+        bias_dtype=bias_dtype,
     )
 
 
