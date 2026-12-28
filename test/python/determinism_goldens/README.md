@@ -18256,3 +18256,28 @@ D=sdpa/frost/test_sdpa_runtime_attn_scale.py
 CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q $D -k "paged_thd_device_scale_determinism and d256"     # 2 passed
 CUDNN_DETERMINISM_GOLDENS=<that directory> python -m pytest -m L0 -q $D -k "paged_thd_device_scale_determinism and d256"   # 2 passed
 ```
+
+## SM100/SM103 per-tensor FP8 D256 chain backward with E5M2 and HYBRID payloads — 2026-12-28 (PT)
+
+`sdpa_bwd_sm100_d256_fp8` (20641) now serves uniform E5M2 payloads and the HYBRID mix (E4M3 Q/K/V/O, E5M2 dO; P rounds to
+E4M3 and dS to E5M2). `test_e5m2_payload_numerics` checks both against the FP32 per-tensor reference with that rounding, for
+BF16 and E5M2 gradients on an MHA and a causal GQA tail shape, with byte replay over a 0xFF workspace.
+`test_e5m2_payload_replay_batch_and_golden` runs the replay, batch and CUDA Graph checks of the
+[2026-12-17 record](#sm100sm103-per-tensor-fp8-d256-chain-backward--2026-12-17-pt) on each mix with BF16 gradients and adds
+the goldens `sdpa_d256_fp8_chain_bwd_float8_e5m2_bfloat16` and `sdpa_d256_fp8_chain_bwd_hybrid_bfloat16`.
+
+Goldens were recorded into a new directory per runtime and then checked with `CUDNN_DETERMINISM_GOLDENS` set. The four E4M3
+goldens re-recorded byte-identical on all three runtimes, so the E4M3 path is unchanged. The new goldens' dQ / dK / dV / amax
+hashes are the same on the three GPUs; only the runtime records differ.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| DRIVE P2021 (cc 10.0, 68 SMs) | torch 2.14.1+cu130, cuDNN 9.30.0.32, CuTe DSL 4.8.0 | row file 54 passed; 2 new goldens (`7e4799ac8e754656`); strict check of the row, MXFP8 sm100, runtime-scale, D512 / D192 FP8, FP8 sm100 / sm107 harness and THD pair suites: 476 passed, 0 golden mismatches; 39 cases of the other suites have no golden for this runtime and fail under the strict setting |
+| B200 (cc 10.0) | torch 2.14.1+cu130, cuDNN 9.30.0.26, CuTe DSL 4.8.0 | record 54 passed, check 54 passed (`4454e0954b1dcfc7`); D512 FP8, MXFP8 sm100, runtime-scale and D192 FP8 L0 226 passed, 12 skipped |
+| B300 (cc 10.3) | torch 2.14.1+cu130, cuDNN 9.30.0.26, CuTe DSL 4.8.0 | record 54 passed, check 54 passed (`7638ce16d5c43edb`); D512 FP8, MXFP8 sm100, runtime-scale and D192 FP8 L0 226 passed, 12 skipped |
+
+From `test/python`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest sdpa/frost/test_sdpa_bwd_d256_fp8_sm100.py -q -rs
+```
