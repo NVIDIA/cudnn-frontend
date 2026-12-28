@@ -7761,13 +7761,14 @@ def test_DSA_sparse_attention_backward_sm90_positional_rank_buffers():
 
 
 @pytest.mark.L0
-def test_DSA_sparse_attention_backward_sm90_deterministic_dsink_cross_warp_cancellation():
-    """Check fixed FP32 addition order within lanes, across lanes and across warps."""
+@pytest.mark.parametrize("rows,mode", [(257, "records"), (8192, "records"), (8192, "shards")])
+def test_DSA_sparse_attention_backward_sm90_deterministic_dsink_cross_warp_cancellation(rows, mode):
+    """Preserve the sink gradient through cancellation within lanes, across lanes and across warps."""
     _require_sm90_deterministic_relay()
     from cudnn import DSA
     from determinism_utils import assert_replays
 
-    rows, heads, dim = 257, 32, 512
+    heads, dim = 32, 512
     q = torch.zeros((rows, heads, dim), device="cuda", dtype=torch.bfloat16)
     kv = q.new_full((64, dim), 2.0)
     lse = torch.zeros((rows, heads), device=q.device, dtype=torch.float32)
@@ -7777,25 +7778,32 @@ def test_DSA_sparse_attention_backward_sm90_deterministic_dsink_cross_warp_cance
     # One zero logit and a zero sink give P = p_sink = 1/2 and O = 1.
     out = torch.ones_like(q)
     dout = torch.zeros_like(q)
-    dout[0] = -256  # +65536
-    dout[224] = 256  # -65536 in the last warp
-    # The first three groups add a small term to +65536 before cancellation,
-    # in the same lane, in the same warp, or in the next warp respectively.
-    small = torch.full((heads,), 2**-9, device=q.device, dtype=torch.float32)
-    small[heads // 2 :] = 2**-7  # One FP32 ulp at 65536.
-    for group, row in enumerate((256, 1, 32)):
-        dout[row, group::4, 0] = -2 * small[group::4]
-    # The SM100 butterfly pairs lanes 0 and 16 before adding lane 1.
-    dout[224, 3::4] = 0
-    dout[16, 3::4] = 256
-    dout[1, 3::4, 0] = -2 * small[3::4]
+    if rows == 257:
+        dout[0] = -256  # +65536
+        dout[224] = 256  # -65536 in the last warp
+        # Add the residual in the same lane, a different lane or a different warp.
+        expected = sink.new_full((heads,), 2**-9)
+        expected[heads // 2 :] = 2**-7
+        for group, row in enumerate((256, 1, 32)):
+            dout[row, group::4, 0] = -2 * expected[group::4]
+        # Also cancel within a warp, with the small term in lane 1.
+        dout[224, 3::4] = 0
+        dout[16, 3::4] = 256
+        dout[1, 3::4, 0] = -2 * expected[3::4]
+    else:
+        # Each lane reaches +4096 or -4096. The next 2048 positive contributions
+        # are each below half an ulp at +4096. Losing them reverses the sign.
+        groups = dout.view(32, 256, heads, dim)
+        groups[:16, :128] = -1
+        groups[:16, 128:] = 1
+        groups[16:, :128, :, 0] = -3 * 2**-13
+        dout[-1, :, 0] = 0.25
+        expected = sink.new_full((heads,), 2048 * 3 * 2**-14 - 0.125)
 
     def run():
-        return DSA.sparse_attention_backward_wrapper(q, kv, out, dout, lse, sink, idx, deterministic=True, deterministic_dkv_mode="records")
+        return DSA.sparse_attention_backward_wrapper(q, kv, out, dout, lse, sink, idx, deterministic=True, deterministic_dkv_mode=mode)
 
     result = assert_replays(run)
-    expected = (65536.0 + small) - 65536.0
-    expected[3::4] = small[3::4]
     torch.testing.assert_close(result["d_sink"], expected, rtol=0, atol=0)
 
 

@@ -408,8 +408,11 @@ class TestSM90FP32DKV:
         if reason:
             pytest.skip(reason)
 
-    def test_replay_and_packing(self, mode, dtype, dim):
-        samples = sequences((129, 3), dim=dim, dtype=dtype, selection="ragged")
+    @pytest.mark.parametrize("heads,topk", [(16, 256), (32, 256), (64, 64)], ids=["h16-k256", "h32-k256", "h64-k64"])
+    def test_replay_and_packing(self, mode, dtype, dim, heads, topk):
+        # The last ragged row uses all four blocks, refilling both M32 KV stages in shards mode.
+        layout = dict(heads=heads, dim=dim, topk=topk, dtype=dtype, selection="ragged")
+        samples = sequences((129, 3), **layout)
         inputs = pack(samples)
         fills = itertools.cycle((0xA5, 0x00, 0xFF))
         actual = assert_replays(lambda: run(inputs, True, dkv_mode=mode, fp32_dkv=True, workspace_fill=next(fills)), allowed_inf=ALLOWED_INF)
@@ -421,7 +424,7 @@ class TestSM90FP32DKV:
             return piece(result, batch, position)
 
         expected = target(samples)
-        neighbor = sequences((129, 3), dim=dim, dtype=dtype, selection="ragged", seed=812)[1]
+        neighbor = sequences((129, 3), seed=812, **layout)[1]
         for batch in (samples[:1], [samples[0], neighbor], [samples[0]] * 2):
             assert_bitwise(target(batch), expected, "fixed target position")
 

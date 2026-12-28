@@ -206,7 +206,7 @@ arbitrary user callbacks.
 | `DSA.sparse_attention_forward_wrapper` H64, H96 and H128 | fprop | FP16, BF16 | Unverified | Supported | Supported |
 | `DSA.sparse_attention_backward_wrapper` | bprop | FP16 dKV | Unverified | Replay only | Supported except H96 D576 (Replay only) |
 | `DSA.sparse_attention_backward_wrapper` | bprop | BF16 dKV | Replay only (tested configurations below) | Replay only | Replay only |
-| `DSA.sparse_attention_backward_wrapper` | bprop | FP16/BF16 inputs, FP32 dKV | Replay only (`records` and `shards`, H64 BF16 D512 and FP16 D576) | SM100: Replay only; SM103: Unverified | Unverified |
+| `DSA.sparse_attention_backward_wrapper` | bprop | FP16/BF16 inputs, FP32 dKV | Replay only (`records` and `shards`, H16/H32/H64 with BF16 D512 and FP16 D576) | SM100: Replay only; SM103: Unverified | Unverified |
 | `DSA.indexer_forward_wrapper` | fprop | BF16 Q/K; BF16 or FP32 weights | Unverified | Supported | Supported |
 | `DSA.indexer_forward_wrapper` | fprop | MXFP8 E4M3 Q/K; E8M0 scales; BF16 weights | Unsupported | Supported | Supported |
 | `DSA.indexer_forward_wrapper` | fprop | NVFP4 packed E2M1 Q/K; E4M3 scales; BF16 weights | Unsupported | Supported | Supported |
@@ -1240,16 +1240,18 @@ for replay, batch-invariance, and stress-test results.
   SM90 BF16 status stays **Replay only**.
   Both deterministic SM90 modes reduce `d_sink` in FP32. Up to 32 queries
   use one warp. For longer inputs, eight warps use a fixed butterfly
-  reduction and one thread combines their sums in warp order. The result
+  reduction and one thread combines their sums in warp order. Each stage
+  carries an FP32 correction to limit cancellation error. The result
   repeats for a fixed input and shape. Changing the query count can
   change rounding even at a fixed query offset.
   Duplicate active indices within one query are supported except with
   `cli_target`. With the default dKV dtype, FP16 and other SM90 head-count
   and dimension combinations remain unverified for this records path.
 - With FP32 dKV on SM90, both `records` and `shards` repeat for a fixed layout
-  at H64 with BF16 D512 or FP16 D576. The output dtype preserves the selected
-  accumulation order. Moving a sequence can change which planes receive its
-  dKV contributions and which lanes reduce its shared dSink.
+  at H16, H32 and H64 with BF16 D512 or FP16 D576. The output dtype
+  preserves the selected accumulation order. Moving a sequence can change
+  which planes receive its dKV contributions and which lanes reduce its
+  shared dSink.
   Only ordinary backward can accumulate directly into the FP32 output.
   Its atomic updates have no guaranteed order.
 - On SM100/SM103, `deterministic_dkv_mode` selects the sparse attention
