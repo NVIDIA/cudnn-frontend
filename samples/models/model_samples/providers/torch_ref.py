@@ -974,12 +974,17 @@ class GateUpFp4Bound(_Reference):
     fp32 sum of thousands of products.  This block is the twin of that entry's adapter, not a row of any table.  It
     returns the codes and block scales of the fp64 chain at the kernel's rounding points and keeps of the last call
     what the band of the entry is judged with (``tie_out``: ``swiglu_fp4``): ``bound`` = the fp64 value of every
-    element and its error bound, ``quant`` = the quantisation of the call."""
+    element and its error bound, ``quant`` = the quantisation of the call.  It keeps one thing more of the last call,
+    for the cosine bar of a pass (``tie_out.TIE_BRACKET_BANDS``): ``second_code`` = per element, the second code of the
+    bracket of this twin's own value under the block scales it returns (:func:`nvfp4_code_bracket`).  The code it
+    returns is the first; the two are one code wherever the scaled value is not within :data:`NVFP4_ENCODE_BOUND` of a
+    rounding midpoint, and within it a kernel's encode may write either.  Nothing of a kernel's output is in it."""
 
     entry = "torch_ref.linear + torch_ref.silu_mul_quantize at the kernel's rounding points"
     kernels = PYTORCH_CHAIN_WITH_MULTIPLY
     bound = None
     quant = None
+    second_code = None
 
     def __call__(self, qx, weight, quant):
         if quant is None or quant.fmt != "nvfp4":
@@ -989,7 +994,7 @@ class GateUpFp4Bound(_Reference):
         gate, up = bf16_bracket(gate)[0].double(), bf16_bracket(up)[0].double()  # each product rounded once to bf16
         nearest = bf16_bracket(gate * torch.sigmoid(gate) * up)[0]  # SiLU x up, the second rounding
         scales = nvfp4_block_scales(nearest.float().abs().unflatten(-1, (-1, BLOCK)).amax(-1), quant.scale)
-        low, _ = nvfp4_code_bracket(nearest, scales, quant.scale)
+        low, self.second_code = nvfp4_code_bracket(nearest, scales, quant.scale)
         return BlockScaledTensor(low[..., 0::2] | (low[..., 1::2] << 4), scales, float(quant.scale))
 
 

@@ -3000,7 +3000,19 @@ it has the two lines of cuDNN Frontend's entries, and the two multiplies stay on
   output of a call of such a row is held, row by row, to its twin's at a cosine above 0.999; the largest distance of
   an element is printed against 0.02 and gates nothing. A call that writes 4-bit codes with their block scales -- the
   gate / up entry, the head's quantise entry -- has no bf16 output: it is held at the same cosine on the rows its
-  codes stand for, every code times the scale of its block, against the same rows of its twin's. A held pass goes on
+  codes stand for, every code times the scale of its block, against the same rows of its twin's. The gate / up's
+  twin returns one code per element, and where its own scaled value is within the bound of the encode scale of the
+  midpoint of two codes -- `torch_ref.NVFP4_ENCODE_BOUND`, 5 x 2**-23 of the value; the midpoint itself included --
+  it lists both (`torch_ref.nvfp4_code_bracket`): the kernel's encode goes through two approximate reciprocals and
+  may write either. There the cosine reads the twin's row at the kernel's code where that code is the twin's second
+  one and the block has the twin's scale byte; a code off the bracket, and every code of a block with another scale
+  byte, is compared with the code the twin returned. One thing this reading cannot see: at an exact tie under a
+  static scale and a block scale that are powers of two the entry's page states one code (round to nearest even);
+  there the cosine takes either as well, and the tie rule is the entry's own suite's to hold. The bracket is formed
+  from the twin's values alone, the bar stays 0.999 and the band `swiglu_fp4` is judged as it is; the block's line
+  says behind the bar how many codes were read so
+  (`with <n> codes at a rounding tie of the fp64 chain read as the chain's`). The line of the head's quantise has
+  no such clause: its rows are held to the bytes its twin returned. A held pass goes on
   with the chain's own result behind such a call, so its byte lines stay gated. The `blocks of a pass` line of a run counts these rows beside the norm's, the recurrence's,
   the projections' and the gated attention block's -- `9 of 9 kernel rows` for one sequence in `native`, at 1,024
   tokens as at 64 --, with a line
