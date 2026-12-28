@@ -251,6 +251,14 @@ def test_compile_ptr_validates_the_fused_entry_by_name():
     for arm in ("quantized", "has_amax", "has_scale_o"):
         with pytest.raises(ValueError, match="gate_e4m3 appends its own scale"):
             comb.compile_ptr(**dict(base, dtype_o="e4m3"), gate_e4m3=True, **{arm: True})
+    # the packed THD entry (``_combine_packed_kernel``) has no fused arm: every way to ask it for the e4m3 store is refused before compiling
+    for rounding in _ROUNDINGS:
+        with pytest.raises(ValueError, match="no packed partials"):
+            comb.compile_ptr(**dict(base, dtype_o="e4m3"), gate_e4m3=True, packed=True, out_rounding=rounding)
+    with pytest.raises(ValueError, match="packed THD partials require the half pointer entry"):
+        comb.compile_ptr(dtype_o="e4m3", dtype_partial="f32", has_lse=True, quantized=True, packed=True)
+    with pytest.raises(ValueError, match="quantized pointer entry"):
+        comb.compile_ptr(dtype_o="e4m3", dtype_partial="f32", has_lse=True, packed=True)
     # the e4m3 output without the fused keyword keeps the former refusals (the quantized entry is the ungated store; the gate never quantizes)
     with pytest.raises(ValueError, match="quantized pointer entry"):
         comb.compile_ptr(**dict(base, dtype_o="e4m3"))

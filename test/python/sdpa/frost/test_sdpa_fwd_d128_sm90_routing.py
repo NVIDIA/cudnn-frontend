@@ -726,6 +726,40 @@ def test_d128_template_fits_the_shared_sm90_prepared_host():
     assert head == compile_args(d512) and set(extra) <= {"persistent_ctas"}, (compile_args(d128), compile_args(d512))
 
 
+_THD_ORIGINS_PROBE = r"""
+import sys
+from cudnn.frost.tile_dsl.constants import DTYPE_BF16
+from cudnn.sdpa.fwd.api_dsl import _load_kernel_template
+from cudnn.sdpa.fwd.config_sm90 import TemplateParams
+
+file, d = sys.argv[1], int(sys.argv[2])
+B, HQ, HKV, S = 2, 8, 2, 256
+params = TemplateParams(
+    dtype_qkv=DTYPE_BF16, causal=True, has_lse=True, qh_per_kh=HQ // HKV, thd_varlen=True, seq_kv_lens_present=True, thd_origins=((32, 1),) * 5
+)
+mod = _load_kernel_template(file, params, tag="sm90_thd_origins_host")
+bshd = lambda h: (S * h * d, d, h * d, 1)
+mod.compile(B, HQ, HKV, S, S, bshd(HQ), bshd(HKV), bshd(HKV), bshd(HQ), (HQ * S, 1, HQ), d_qk=d, d_v=d)
+print("COMPILED")
+"""
+
+
+@pytest.mark.parametrize("file, d", [("sm90/d128_f16_multi_q/kernel.py", 128), ("sm90/f16_three_wg/kernel.py", 256)], ids=["d128", "d512"])
+def test_sm90_templates_set_every_kernel_attribute_the_prepared_host_reads(tmp_path, file, d):
+    """Both templates trace-compile a THD plan with per-port origins through the shared prepared host, for sm_90a in a child
+    process with no GPU: the host reads ``kernel.<attribute>`` (``thd_origins`` among them) while it traces, so a template
+    that does not set one fails here with an AttributeError instead of at the first Hopper compile."""
+    import os
+    import subprocess
+    import sys
+
+    probe = tmp_path / "probe.py"  # a file, not -c: the DSL preprocessor re-reads kernel sources through inspect
+    probe.write_text(_THD_ORIGINS_PROBE)
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTE_DSL_ARCH="sm_90a", CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="1")
+    proc = subprocess.run([sys.executable, str(probe), file, str(d)], env=env, capture_output=True, text=True, timeout=1800)
+    assert proc.returncode == 0 and "COMPILED" in proc.stdout, f"{file}:\n{proc.stdout[-2000:]}\n{proc.stderr[-4000:]}"
+
+
 # --- D128 switches: intra_wg_overlap and persistent -------
 
 _SWITCHES = ("intra_wg_overlap", "persistent")
