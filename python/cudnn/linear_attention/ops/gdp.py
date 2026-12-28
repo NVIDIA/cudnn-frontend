@@ -35,7 +35,7 @@ from .common import (
     summary_setup_context,
     torch_dtype_to_cudnn,
 )
-from .gdp_open_chunk import OPEN_PIECE_ROWS, WINDOW_LONG_ROWS, check_accepted, check_open_chunk, check_span, device_positions, open_chunk_size
+from .gdp_open_chunk import OPEN_PIECE_ROWS, check_accepted, check_open_chunk, check_span, device_positions, open_chunk_size
 from .gdp_open_chunk import span_positions, window_limit
 from .gdp_train_states import OPERAND_NAMES, check_train_states, refuse_train_states_flags, train_state_rows, train_state_slots
 
@@ -2095,9 +2095,10 @@ def gated_delta_product(
             while the slot's 64-token block is open: :func:`gated_delta_product_window_limit` is the most tokens a
             window may hold for every draft to stay so.  A count that does not lead to the position, a position
             behind the tokens the slot holds or in front of its last block boundary is refused as a position
-            mismatch is (NaN rows, the slot invalid).  A window call runs inside a sequence's first 8192 tokens, on
-            rows of the default size: with rows of the ``long_sequences`` size it is a ``ValueError``, and a window
-            that would take the sequence past 8192 tokens is refused as a position past the slot's token range is.
+            mismatch is (NaN rows, the slot invalid).  A window call runs on rows of either size.  On rows of the
+            default size a window that would take the sequence past 8192 tokens is refused as a position past the
+            slot's token range is; on rows of the ``long_sequences`` size a window runs at any position, before and
+            past 8192 tokens, with the bytes of the same tokens fed one call at a time.
         train_states: with ``call_invariant`` and no ``initial_state``, a caller-owned fp32 buffer
             ``[slots, HO, 64, 128]`` (:func:`gated_delta_product_train_state_slots` rows or more, contiguous, 16-byte
             aligned, sharing no bytes with another operand) that the forward's own launch fills with the state each
@@ -2212,8 +2213,6 @@ def gated_delta_product(
             raise ValueError("gated_delta_product: output_context cannot combine with overwrite_initial_state or state_indices (inference only)")
         if open_chunk is not None:
             long_rows = open_chunk.dim() == 2 and open_chunk.shape[1] == open_chunk_size(q.shape[1], v.shape[-2], k.shape[-2], True)
-            if long_rows and num_accepted_tokens is not None:
-                raise ValueError(f"gated_delta_product: {WINDOW_LONG_ROWS}")
             stepped = q.dtype == torch.bfloat16 and not safe_gate and not use_beta_sigmoid_in_kernel and q.shape[1] == v.shape[-2] == k.shape[-2]
             positions = device_positions(positions, state_indices, cu_seqlens, q.shape[0], q.device, long_rows and stepped, long_rows)
             if q.shape[0] == 0:

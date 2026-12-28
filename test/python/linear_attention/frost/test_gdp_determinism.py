@@ -113,16 +113,14 @@ class TestGDP(LinearAttentionDeterminism):
         expected = run(self.variant, pack(samples), False, **STEP)
         assert_bitwise({"out": actual["out"]}, {"out": expected["out"]}, "slots vs one call")
 
-    @pytest.mark.L0
-    def test_call_invariant_window_calls(self):
-        """Window calls on ``open_chunk`` slots (``num_accepted_tokens``; BF16, fprop): three sequences prefilled to
-        tokens 21, 43 and 63 and decoded in windows of five drafts, of which the next call keeps one, three or all
-        tokens (a dropped draft is another token's rows), return for the kept tokens, in four executions from fresh
-        slots, the bytes of the one ``call_invariant`` call over the batch."""
-        samples = sequences(self.variant, (90, 110, 130), key_dim=128)
+    def window_calls(self, lengths, starts, long_sequences):
+        """Sequences of ``lengths`` tokens prefilled to ``starts`` and decoded in windows of five drafts, of which the
+        next call keeps one, three or all tokens (a dropped draft is another token's rows): the kept rows of four
+        executions from fresh slots against the one ``call_invariant`` call over the batch."""
+        samples = sequences(self.variant, lengths, key_dim=128)
         lengths = [sample["q"].shape[0] for sample in samples]
         n = samples[0]["k"].shape[0] // lengths[0]
-        size = gated_delta_product_open_chunk_size(samples[0]["q"].shape[1])
+        size = gated_delta_product_open_chunk_size(samples[0]["q"].shape[1], long_sequences=long_sequences)
         indices = torch.tensor([2, 0, 3], dtype=torch.int32, device="cuda")
         names = (("q", 1), ("k", n), ("v", n), ("g", 1), ("beta", n))
 
@@ -130,7 +128,7 @@ class TestGDP(LinearAttentionDeterminism):
             pool = torch.zeros(4, *samples[0]["initial_state"].shape[1:], device="cuda")
             pool[indices.long()] = torch.cat([sample["initial_state"] for sample in samples])
             chunk = torch.zeros(4, size, dtype=torch.uint8, device="cuda")
-            at, kept, outs, first = [21, 43, 63], None, [[] for _ in samples], True
+            at, kept, outs, first = list(starts), None, [[] for _ in samples], True
             while first or any(a < length for a, length in zip(at, lengths)):
                 if first:
                     tokens = [list(range(a)) for a in at]
@@ -167,3 +165,18 @@ class TestGDP(LinearAttentionDeterminism):
         actual = assert_replays(fed, repeats=4)
         expected = run(self.variant, pack(samples), False, **STEP)
         assert_bitwise({"out": actual["out"]}, {"out": expected["out"]}, "kept window rows vs one call")
+
+    @pytest.mark.L0
+    def test_call_invariant_window_calls(self):
+        """Window calls on ``open_chunk`` slots (``num_accepted_tokens``; BF16, fprop): three sequences prefilled to
+        tokens 21, 43 and 63 and decoded in windows of five drafts, of which the next call keeps one, three or all
+        tokens (a dropped draft is another token's rows), return for the kept tokens, in four executions from fresh
+        slots, the bytes of the one ``call_invariant`` call over the batch."""
+        self.window_calls((90, 110, 130), (21, 43, 63), False)
+
+    @pytest.mark.L0
+    def test_call_invariant_window_calls_past_token_8192(self):
+        """The same window calls on ``open_chunk`` rows of the long size, across token 8192 and the block close behind
+        it: three sequences prefilled to tokens 8170, 8191 and 8255 return for the kept tokens, in four executions
+        from fresh slots, the bytes of the one ``call_invariant`` call over the batch."""
+        self.window_calls((8260, 8300, 8330), (8170, 8191, 8255), True)

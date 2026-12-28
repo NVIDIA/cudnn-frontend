@@ -8029,41 +8029,248 @@ def test_gdp_slot_call_holds_the_slot_buffers_to_their_declaration():
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
-def test_gdp_open_chunk_window_on_long_rows_is_refused_by_name(backend):
-    """A window call takes rows without the long region.  On rows of the long size the op raises ``ValueError`` (with
-    tokens, without, and at position 0) and the engine's gate and the plan decline the graph; nothing is written, and
-    the rows serve calls without counts on."""
+def test_gdp_open_chunk_window_on_long_rows_is_served(backend):
+    """A window call takes rows of the long size as it takes rows of the default size: with tokens, without (the slot
+    is kept) and at position 0 (the slot restarts), by the op and by a graph through the engine's gate and the plan; the
+    kept rows are the one call's and the rows beside the slots are not written."""
     from cudnn.linear_attention.frost.gdn_engine import build_gdn
     from cudnn.linear_attention.ops.common import select_plan
 
     case = step_case(seq_lens=[20, 20], H=2)
     state = random_state(case)
-    whole = slot_run(case, state, [[20, 20]])
+    whole = slot_run(case, state, [[20, 20]], long=True)
     indices = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
     span = lambda a, b: [list(range(a, b)), list(range(20 + a, 20 + b))]  # noqa: E731
     pool, chunk = new_slots(case, 4, long=True)  # rows 0 and 3 stand guard
+    guard = pool[[0, 3]].clone(), chunk[[0, 3]].clone()
     pool[indices.long()] = state
-    window_call(case, (pool, chunk), indices, span(0, 6), [0, 0])
+    window_call(case, (pool, chunk), indices, span(0, 3), [0, 0], [1, 1])
+    pool[indices.long()] = state
+    a, b = window_call(case, (pool, chunk), indices, span(0, 6), [0, 0], [1, 1])  # position 0 restarts the slots
+    assert_bitwise("a window call at position 0", torch.cat([a, b]), torch.cat([whole[0][:6], whole[0][20:26]]))
     held = pool.clone(), chunk.clone()
-    for tokens, positions in ((span(6, 9), [6, 6]), ([[], []], [6, 6]), (span(0, 3), [0, 0])):
-        with pytest.raises(ValueError, match="num_accepted_tokens .a window call. is served on open_chunk rows without the long region"):
-            window_call(case, (pool, chunk), indices, tokens, positions, [1, 1])
+    a, b = window_call(case, (pool, chunk), indices, [[], []], [6, 6], [1, 1])
+    assert a.shape[0] == b.shape[0] == 0
+    assert_bitwise("pool after a window call without tokens", pool, held[0])
+    assert_bitwise("open_chunk after a window call without tokens", chunk, held[1])
+    a, b = window_call(case, (pool, chunk), indices, [[6, 7, 8, 1, 2], [26, 27, 3, 4, 5]], [6, 6], [1, 1])
+    assert_bitwise("the kept rows of a window", torch.cat([a[:3], b[:2]]), torch.cat([whole[0][6:9], whole[0][26:28]]))
+    a, b = window_call(case, (pool, chunk), indices, [list(range(9, 20)), list(range(28, 40))], [9, 8], [3, 2])
+    assert_bitwise("the rows behind the kept ones", torch.cat([a, b]), torch.cat([whole[0][9:20], whole[0][28:40]]))
+    assert_bitwise("pool rows", pool[indices.long()], whole[1])
+    assert_bitwise("live slot bytes", live_rows(case, chunk[indices.long()], [20, 20]), whole[2])
+    assert torch.equal(pool[[0, 3]], guard[0]) and torch.equal(chunk[[0, 3]], guard[1]), "the rows beside the slots"
     size = la_ops.gated_delta_product_open_chunk_size(case.H, case.HV, case.HK, long_sequences=True)
     good = dict(sequences=2, pool_rows=3, chunk=[3, size])
-    select_plan(direct_slot_graph(case, **good), "gdp_step_frost")
-    build_gdn(direct_slot_graph(case, **good))
-    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="GdpStepFrostEngine: num_accepted_tokens .a window call. is served on open_chunk rows without"):
-        select_plan(direct_slot_graph(case, **good, counts=[2]), "gdp_step_frost")
-    with pytest.raises(ValueError, match="rows without the long region"):
-        build_gdn(direct_slot_graph(case, **good, counts=[2]))
+    select_plan(direct_slot_graph(case, **good, counts=[2]), "gdp_step_frost")
+    build_gdn(direct_slot_graph(case, **good, counts=[2]))
     # counts without slots: a plan built past the engine's gate
     with pytest.raises(ValueError, match="num_accepted_tokens are the counts of a window call on open_chunk slots"):
         build_gdn(direct_slot_graph(case, sequences=2, pool_rows=3, chunk=None, counts=[2]))
-    assert_bitwise("pool after the declines", pool, held[0])
-    assert_bitwise("open_chunk after the declines", chunk, held[1])
-    a, b = window_call(case, (pool, chunk), indices, span(6, 20), [6, 6])
-    assert_bitwise("rows of the long size serve on without counts", torch.cat([a, b]), torch.cat([whole[0][6:20], whole[0][26:40]]))
-    assert torch.equal(pool[[0, 3]], held[0][[0, 3]]) and torch.equal(chunk[[0, 3]], held[1][[0, 3]]), "the rows beside the slots"
+
+
+# the first token of the windows: inside the first piece, on the last token in front of the first boundary of the
+# anchored schedule, of a block behind it, of a later boundary and of the boundary where the schedule's step changes
+LONG_WINDOW_STARTS = [100, 8191, 8255, 10239, 10250, 32767]
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("start", LONG_WINDOW_STARTS)
+def test_gdp_open_chunk_window_on_long_rows_every_accepted_count(backend, start):
+    """On rows of the long size, a window of 1, 5 and 20 drafts at ``start`` (where its first token closes a 64-token
+    block, the first boundary of the anchored schedule and later ones included, and inside a block), followed by every
+    count of kept tokens, a second window and a call of many tokens: the kept rows are the one call's, and the pool
+    row and the live slot bytes, long region included, are those the same tokens leave fed one per call."""
+    tail = 40
+    case = step_case(seq_lens=[start + tail], H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[start + tail]], long=True)[0]
+    slots = new_slots(case, 3, long=True)  # rows 0 and 2 stand guard
+    guard = slots[0][[0, 2]].clone(), slots[1][[0, 2]].clone()
+    slots[0][1] = state[0]
+    index = torch.ones(1, dtype=torch.int32, device="cuda")
+    assert_bitwise("the tokens in front", window_call(case, slots, index, [list(range(start))], [0])[0], whole[:start])
+    base = slots[0].clone(), slots[1].clone()
+    after = {}
+    for t in range(start, start + tail - 4):  # one token per call: the slot behind each token
+        assert_bitwise(f"token {t} in a call of its own", window_call(case, slots, index, [[t]], [t])[0], whole[t : t + 1])
+        after[t + 1] = slots[0][1].clone(), live_rows(case, slots[1][1:2], [t + 1])
+    other = lambda t: (7 * t + 11) % start  # noqa: E731  a dropped draft: another token's rows
+    for drafts in (1, 5, 20):
+        for kept in range(1, drafts + 2):
+            slots[0].copy_(base[0])
+            slots[1].copy_(base[1])
+            name = f"{drafts} drafts, {kept} kept"
+            first = [start + j if j < kept else other(start + j) for j in range(drafts + 1)]
+            outs = [window_call(case, slots, index, [first], [start], [1])[0][:kept]]
+            at = start + kept
+            outs.append(window_call(case, slots, index, [[at, at + 1, other(at + 2)]], [at], [kept])[0][:2])
+            outs.append(window_call(case, slots, index, [list(range(at + 2, at + 14))], [at + 2], [2])[0])
+            assert_bitwise(f"{name}: kept rows", torch.cat(outs), whole[start : at + 14])
+            assert_bitwise(f"{name}: pool row", slots[0][1], after[at + 14][0])
+            assert_bitwise(f"{name}: live slot bytes", live_rows(case, slots[1][1:2], [at + 14]), after[at + 14][1])
+    assert torch.equal(slots[0][[0, 2]], guard[0]) and torch.equal(slots[1][[0, 2]], guard[1]), "the rows beside the slot"
+
+
+# (first position, drafts per window, drafts kept)
+LONG_WINDOW_WALKS = [(8130, 1, "first"), (8150, 5, "random"), (8180, 20, "random"), (10200, 20, "all"), (16350, 5, "random"), (32700, 20, "random")]
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("start, drafts, accept", LONG_WINDOW_WALKS, ids=[f"{start}-{drafts}-{accept}" for start, drafts, accept in LONG_WINDOW_WALKS])
+def test_gdp_open_chunk_window_walk_on_long_rows_matches_one_call(backend, start, drafts, accept):
+    """A sequence on a row of the long size decoded in window calls across the boundaries of the anchored schedule
+    (8192, a later one, the one where the schedule's step changes) and the block closes between them: the kept rows are
+    the one call's, and so are the pool row and the live slot bytes, long region included."""
+    case = step_case(seq_lens=[start + 150], H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[start + 150]], long=True)
+    got = window_feed(case, state, [start], [drafts], [accept], slots=new_slots(case, 1, long=True))
+    assert_slot_bitwise(f"windows from {start} on a row of the long size", got, whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("H", [2, 6])
+def test_gdp_open_chunk_window_packed_on_long_rows_matches_solo(backend, H):
+    """Window calls of a packed batch on rows of the long size, whose sequences stand inside the first piece, in front
+    of the schedule's first boundary and behind later ones, over permuted slots of a larger pool: every sequence's
+    kept rows, pool row and live slot bytes are those of its one call and of its window calls alone, and the pool's
+    spare row is not written."""
+    lengths, starts = [8300, 200, 10300, 8200], [8170, 40, 10230, 8191]
+    drafts, accepts = [20, 5, 1, 3], ["random", "first", "all", "random"]
+    case = step_case(seq_lens=lengths, H=H)
+    state = random_state(case)
+    whole = slot_run(case, state, [lengths], long=True)
+    slots = new_slots(case, 5, long=True)
+    spare = slots[0][1].clone(), slots[1][1].clone()
+    indices = torch.tensor([2, 0, 4, 3], dtype=torch.int32, device="cuda")
+    got = window_feed(case, state, starts, drafts, accepts, slots=slots, indices=indices)
+    assert_slot_bitwise("packed windows on rows of the long size", got, whole)
+    assert_bitwise("spare pool row", slots[0][1], spare[0])
+    assert_bitwise("spare open_chunk row", slots[1][1], spare[1])
+    bounds = case.cu.tolist()
+    for i in range(case.N):
+        alone = sequence_window(case, i, i + 1)
+        solo = window_feed(alone, state[i : i + 1], starts[i : i + 1], drafts[i : i + 1], accepts[i : i + 1], slots=new_slots(alone, 1, long=True))
+        packed = got[0][bounds[i] : bounds[i + 1]], got[1][i : i + 1], got[2][i : i + 1]
+        assert_slot_bitwise(f"sequence {i} alone", solo, packed)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("boundary", [128, 8192, 8256, 10240, 32768])
+def test_gdp_open_chunk_window_then_steps_and_windows_on_long_rows(backend, boundary):
+    """On a row of the long size, around a block boundary (inside the first piece, the schedule's first boundary, a
+    block close behind it, later boundaries): windows in front of it, one-token steps across it, windows behind a
+    step, a window that drops drafts, one that replays and is cut back, one whose kept tokens pass the next block
+    close, and a call of many tokens.  Every kept row, the pool row and the live slot bytes are the one call's."""
+    length = boundary + 130
+    case = step_case(seq_lens=[length], H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[length]], long=True)
+    slots = new_slots(case, 1, long=True)
+    slots[0][0] = state[0]
+    index = torch.zeros(1, dtype=torch.int32, device="cuda")
+    b = boundary
+    span = lambda lo, hi: [list(range(lo, hi))]  # noqa: E731
+    outs = [window_call(case, slots, index, span(0, b - 7), [0])[0]]
+    outs.append(window_call(case, slots, index, span(b - 7, b - 1), [b - 7], [1])[0][:3])  # five drafts, two of them kept
+    outs.append(window_call(case, slots, index, span(b - 4, b - 1), [b - 4], [3])[0])  # the drafts again, all kept
+    outs.append(window_call(case, slots, index, span(b - 1, b), [b - 1])[0])  # the step that closes the block
+    outs.append(window_call(case, slots, index, span(b, b + 1), [b])[0])
+    outs.append(window_call(case, slots, index, span(b + 1, b + 6), [b + 1], [1])[0])  # a window behind a step, all kept
+    outs.append(window_call(case, slots, index, span(b + 6, b + 7), [b + 6])[0])  # the step behind it
+    outs.append(window_call(case, slots, index, [[b + 7, b + 8, 7, 8]], [b + 7], [1])[0][:2])
+    outs.append(window_call(case, slots, index, span(b + 9, b + 30), [b + 9], [2])[0][:10])  # 21 tokens replay, 10 kept
+    outs.append(window_call(case, slots, index, span(b + 19, b + 20), [b + 19], [10])[0])  # one token: drops the rest
+    outs.append(window_call(case, slots, index, span(b + 20, b + 21), [b + 20])[0])
+    outs.append(window_call(case, slots, index, span(b + 21, b + 27), [b + 21], [1])[0][:4])
+    outs.append(window_call(case, slots, index, span(b + 25, b + 70), [b + 25], [4])[0])  # a window past the next block close
+    outs.append(window_call(case, slots, index, span(b + 70, b + 76), [b + 70], [45])[0])  # every token of it kept
+    outs.append(window_call(case, slots, index, span(b + 76, length), [b + 76], [6])[0])
+    got = torch.cat(outs), slots[0][:1].clone(), live_rows(case, slots[1][:1], [length])
+    assert_slot_bitwise(f"windows and steps around token {boundary}", got, whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("route", ["step", "replay"])
+def test_gdp_open_chunk_window_direct_graph_on_long_rows(backend, monkeypatch, route):
+    """The graph of a window call on rows of the long size, executed directly past token 8192 on other storage of the
+    declared extents, bound as a torch tensor, a DLPack object, an array interface object and a bare address: the rows
+    are the one call's, the pool and the slot rows end as the op's own call leaves them, and nothing around the output,
+    the pool or the rows is written.  The window drops the draft of the window in front and its second token closes a
+    block behind the schedule's first boundary."""
+    recorded = recorded_graph(monkeypatch)
+    case = step_case(seq_lens=[8400], H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[8400]], long=True)[0]
+    size = la_ops.gated_delta_product_open_chunk_size(case.H, case.HV, case.HK, long_sequences=True)
+    index = torch.ones(1, dtype=torch.int32, device="cuda")
+    far = 19 if route == "replay" else 4
+    pool, chunk = new_slots(case, 3, long=True)
+    pool[1] = state[0]
+    window_call(case, (pool, chunk), index, [list(range(8253))], [0])
+    window_call(case, (pool, chunk), index, [[8253, 3]], [8253], [1])
+    held = pool.clone(), chunk.clone()
+    tokens = list(range(8254, 8254 + far))
+    want = window_call(case, (pool, chunk), index, [tokens], [8254], [1])[0]
+    assert_bitwise("the op's own window call", want, whole[8254 : 8254 + far])
+    after = pool.clone(), chunk.clone()
+    (bound,) = [t for t in recorded["pack"].values() if isinstance(t, torch.Tensor) and tuple(t.shape) == (far, case.HO, case.V)]
+    for name, producer in {**slot_producers(), "bare address": lambda t: t.data_ptr()}.items():
+        store = torch.full((5 * size,), SLOT_FILL, dtype=torch.uint8, device="cuda")
+        rows = store[size : 4 * size].view(3, size)
+        rows.copy_(held[1])
+        states = torch.full((5, *pool.shape[1:]), 0.25, device="cuda")
+        states[1:4].copy_(held[0])
+        guarded = torch.ones(far + 16, case.HO, case.V, dtype=want.dtype, device="cuda")
+        execute_recorded(recorded, [(pool, producer(states[1:4])), (chunk, producer(rows)), (bound, guarded[8 : 8 + far])])
+        assert_bitwise(f"{name}: the window's rows", guarded[8 : 8 + far], whole[8254 : 8254 + far])
+        assert bool((guarded[:8] == 1).all()) and bool((guarded[8 + far :] == 1).all()), f"{name}: rows around the output"
+        assert_bitwise(f"{name}: the pool", states[1:4], after[0])
+        assert_bitwise(f"{name}: the slot rows", rows, after[1])
+        assert bool((states[[0, 4]] == 0.25).all()), f"{name}: the rows around the pool"
+        assert bool((store[:size] == SLOT_FILL).all()) and bool((store[4 * size :] == SLOT_FILL).all()), f"{name}: the bytes around the rows"
+    assert_bitwise("the op's own pool", pool, after[0])
+    assert_bitwise("the op's own rows", chunk, after[1])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("route", ["step", "replay"])
+def test_gdp_open_chunk_window_refusals_on_long_rows(backend, route):
+    """Past token 8192 on rows of the long size a window call the slot cannot serve is refused as inside the first
+    piece, on both routes: a count of 0, a count past the last window's tokens, a count that does not lead to the
+    position, a position behind the tokens held, and one in front of the slot's last block boundary (a draft that
+    closed a block cannot be dropped).  The sequence gets NaN rows and an invalid slot, the sequence beside it keeps
+    its bytes, and the pool and buffer rows beside the two slots are not written; a restart serves again."""
+    case = step_case(seq_lens=[8400, 8400], H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[8400, 8400]], long=True)[0]
+    indices = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
+    slots = new_slots(case, 4, long=True)  # rows 0 and 3 stand guard
+    guard = slots[0][[0, 3]].clone(), slots[1][[0, 3]].clone()
+    far = 19 if route == "replay" else 4
+    wide = lambda at: list(range(at, at + far))  # noqa: E731
+    cases = (
+        ("a count of 0", 8200, far, 8200, 0),
+        ("a count past the window's tokens", 8200, far, 8200 + far + 1, far + 1),
+        ("a count that does not lead to the position", 8200, far, 8202, 3),
+        ("a position behind the tokens held", 8200, far, 8200 + far + 1, 1),
+        ("a position in front of the last block boundary", 8250, 10, 8252, 2),
+    )
+    for name, start, tokens, position, count in cases:
+        slots[0][indices.long()] = state
+        window_call(case, slots, indices, [list(range(start)), list(range(8400, 8400 + 8300))], [0, 0])
+        window_call(case, slots, indices, [list(range(start, start + tokens)), wide(8400 + 8300)], [start, 8300], [1, 1])
+        a, b = window_call(case, slots, indices, [wide(position), wide(8400 + 8301)], [position, 8301], [count, 1])
+        assert torch.isnan(a.float()).all(), name
+        assert int(slots[1][1, :8].view(torch.int64)[0]) == -1, f"{name}: the slot is invalid"
+        assert_bitwise(f"{name}: the sequence beside it", b, whole[8400 + 8301 : 8400 + 8301 + far])
+        again = window_call(case, slots, indices[:1], [[position]], [position], [1])[0]
+        assert torch.isnan(again.float()).all(), f"{name}: a later call on the refused slot"
+    slots[0][1] = state[0]
+    restarted = window_call(case, slots, indices[:1], [list(range(8210))], [0], [1])[0]
+    assert_bitwise("the slot restarted", restarted, whole[:8210])
+    assert torch.equal(slots[0][[0, 3]], guard[0]) and torch.equal(slots[1][[0, 3]], guard[1]), "the rows beside the slots"
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -8309,16 +8516,15 @@ def test_gdp_open_chunk_direct_graph_refuses_slot_buffers_of_another_size(backen
     assert torch.equal(store[:long], kept[1][:long]) and torch.equal(store[4 * long :], kept[1][4 * long :]), "a bare address: the bytes around the storage"
     store.copy_(kept[1])
     pool.copy_(kept[0])
-    if call != "window":  # rows of the long size take no window call
-        # a call on rows of the long size, then its graph on more rows of the default size (as many bytes and more)
-        own_pool, own = new_slots(case, 3, long=True)
-        window_call(case, (own_pool, own), indices[1:2], [tokens], [0])
-        count = -(-3 * long // short) + 1
-        many = torch.full(((count + 2) * short,), SLOT_FILL, dtype=torch.uint8, device="cuda")
-        for name, producer in slot_producers().items():
-            said = refusal([(own, producer(many[short:-short].view(count, short)))])
-            assert bool((many == SLOT_FILL).all()), f"more rows of the default size as {name}"
-            assert "open_chunk is bound to storage" in said, f"more rows of the default size as {name}: {said}"
+    # a call on rows of the long size, then its graph on more rows of the default size (as many bytes and more)
+    own_pool, own = new_slots(case, 3, long=True)
+    window_call(case, (own_pool, own), indices[1:2], [tokens], [0], counts)
+    count = -(-3 * long // short) + 1
+    many = torch.full(((count + 2) * short,), SLOT_FILL, dtype=torch.uint8, device="cuda")
+    for name, producer in slot_producers().items():
+        said = refusal([(own, producer(many[short:-short].view(count, short)))])
+        assert bool((many == SLOT_FILL).all()), f"more rows of the default size as {name}"
+        assert "open_chunk is bound to storage" in said, f"more rows of the default size as {name}: {said}"
     # the op itself refuses rows of another size or count by shape
     for rows in (torch.zeros(3, short + 16), torch.zeros(3, long + 16), torch.zeros(4, short), torch.zeros(-(-3 * long // short), short)):
         with pytest.raises(ValueError, match="open_chunk must be uint8"):
