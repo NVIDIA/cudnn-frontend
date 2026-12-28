@@ -253,10 +253,10 @@ from ..weights import (
 from . import FP8_ROW, PYTORCH_CHAIN, PYTORCH_CHAIN_WITH_MULTIPLY, BlockBase, GdnParams, attention_rows, split_qkvz
 
 #: the files of the package this adapter runs, relative to the ``cudnn`` package: the source hash of ``check_environment``.
-#: The list is closed under one rule, to its fixed point: a module under ``frost/``, ``_torch_stream.py`` or ``_cutlass_*``
-#: that a file of the list imports at module level is in the list, and so is the ``__init__.py`` of every package such an
-#: import runs.  The kernels are built from those modules: an edit of one of them changes what a run launches, and the
-#: hash a run prints says so.  A host test forms the fixed point again from the files
+#: The list is closed under one rule, to its fixed point: a module under ``frost/``, ``_torch_stream.py``, ``cpp_launcher.py``
+#: or ``_cutlass_*`` that a file of the list imports at module level is in the list, and so is the ``__init__.py`` of every
+#: package such an import runs.  The kernels are built from those modules and launched through them: an edit of one of them
+#: changes what a run launches, and the hash a run prints says so.  A host test forms the fixed point again from the files
 SOURCE_FILES = (
     "__init__.py",
     "linear_attention/frost/gdn_decode_fused.py",
@@ -271,6 +271,7 @@ SOURCE_FILES = (
     "frost/capture.py",  # what that module asks in front of a launch: whether the stream is being captured into a CUDA graph
     "_torch_stream.py",  # ... and the stream and the device context it puts the launch behind
     "frost/pdl.py",  # the process-wide PDL opt-out every entry clears its launch knobs through
+    "cpp_launcher.py",  # the launch of the two recurrence entries (``launch``): the call of the compiled kernel, or its record while a call is recorded
     "attention_gate/frost/gate_quant_decode.py",
     "attention_gate/frost/kernel/gate_quant_decode_config.py",
     "attention_gate/frost/kernel/gate_quant_decode_f16.py",

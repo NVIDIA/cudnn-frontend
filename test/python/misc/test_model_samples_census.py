@@ -11009,11 +11009,12 @@ def test_a_wrong_table_a_wrong_twin_and_a_wrong_accessor_each_fail_the_run(monke
 @pytest.mark.cpu_only_test
 def test_the_source_hash_covers_what_the_hashed_files_import():
     """The list of hashed files is closed under its rule, to the fixed point: every module under ``frost/``,
-    ``_torch_stream.py`` and ``_cutlass_*`` that a file of the list imports at module level is in the list, and so is
-    the ``__init__.py`` of every package such an import runs.  The fixed point is formed again here, from the files and
-    with ``ast``: a module a listed file starts to import turns this red until it is hashed, so the hash of a run
-    covers the modules its kernels are built from.  The two modules that ``frost/init_order.py`` imports are among
-    them, once each."""
+    ``_torch_stream.py``, ``cpp_launcher.py`` and ``_cutlass_*`` that a file of the list imports at module level is in
+    the list, and so is the ``__init__.py`` of every package such an import runs.  The fixed point is formed again
+    here, from the files and with ``ast``: a module a listed file starts to import turns this red until it is hashed,
+    so the hash of a run covers the modules its kernels are built from and launched through.  The two modules that
+    ``frost/init_order.py`` imports are among them, once each, and so is the module the two recurrence entries launch
+    their kernel through."""
     import ast
 
     import cudnn
@@ -11057,7 +11058,7 @@ def test_the_source_hash_covers_what_the_hashed_files_import():
         return found
 
     def under(name):
-        return name.startswith("frost/") or name == "_torch_stream.py" or name.startswith("_cutlass")
+        return name.startswith("frost/") or name in ("_torch_stream.py", "cpp_launcher.py") or name.startswith("_cutlass")
 
     def fixed_point(listed):
         closed, new = set(listed), list(listed)
@@ -11067,11 +11068,16 @@ def test_the_source_hash_covers_what_the_hashed_files_import():
         return closed
 
     listed = fe.SOURCE_FILES
-    assert len(listed) == len(set(listed)) == 73 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
+    assert all((package / name).is_file() for name in listed), "a file of the package"
     assert fixed_point(listed) == set(listed), f"imported by a hashed file and not hashed: {sorted(fixed_point(listed) - set(listed))}"
+    assert len(listed) == len(set(listed)) == 74, "every file once"
     # the rule finds a module that is left out, at the first level and behind it, and a package's own file
-    for name in ("frost/capture.py", "_torch_stream.py", "frost/tile_dsl/swizzle.py", "frost/buffers.py", "frost/__init__.py", "_cutlass_helpers/__init__.py"):
+    left_out = ("frost/capture.py", "_torch_stream.py", "cpp_launcher.py", "frost/tile_dsl/swizzle.py", "frost/buffers.py", "frost/__init__.py")
+    for name in (*left_out, "_cutlass_helpers/__init__.py"):
         assert name in fixed_point([each for each in listed if each != name]), f"{name}: a listed file imports it"
+    # the module a kernel is launched through: the two recurrence entries import it at module level, so the rule names it
+    for entry in ("linear_attention/frost/gdn_decode_fused.py", "linear_attention/frost/gdn_verify_fused.py"):
+        assert under("cpp_launcher.py") and "cpp_launcher.py" in imported(entry), entry
     assert not under("__init__.py") and "_device.py" not in listed, "outside the rule: the package's entry point, and a module imported inside a function"
     source = (package / "frost/init_order.py").read_text()
     assert re.search(r"^from cudnn\._torch_stream import ", source, re.M) and re.search(r"^from \. import capture\b", source, re.M)

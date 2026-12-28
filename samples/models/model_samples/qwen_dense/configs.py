@@ -971,7 +971,9 @@ def _step_rows(
     step's -- that last row once more, in key, stack, band, form and widths, for the row counts above its own.  It is
     for an entry that runs more rows than its last row of the step claims on the form of that row and in one launch
     (the gate / up entry: a grid of its widest token tile); the row is the last of the list, its range starts one row
-    above the step's last and overlaps none, and what it serves says ``one launch``.
+    above the step's last and overlaps none, what it serves says ``one launch``, and it is marked an interim row
+    (``ProviderRow.interim``): the entry's form is not measured at those rows, so no time of a pass on it is a figure
+    of record.
 
     ``ValueError`` for a wrong table: ``last`` where the block has not exactly one kernel row, a row that is left
     without a row count, and ``beyond`` at or below the last row count of the step's rows."""
@@ -1004,6 +1006,7 @@ def _step_rows(
                 serves=f"rows {low:,}-{high:,}{whole}{among}" + (", one launch" if index == lifted else ""),
                 measured=(),
                 batch_invariant=(),
+                interim=index == lifted,
             )
         )
     return rows
@@ -1114,7 +1117,9 @@ _OUT_PROJECTION_GRAPH_ROWS = [
 #: reads the whole weight once per token tile, and the entry states that its form is measured for 64 rows and for no
 #: more.  The row is here so that a long pass does not run the block on its reference chain until a kernel written
 #: for the rows of a pass exists; THAT KERNEL'S ROW REPLACES THIS ONE: a change of this one name in
-#: ``PROMPT_PROVIDERS`` (and no ``beyond`` below), with the four rows of the step and the chain as they are.  Launch
+#: ``PROMPT_PROVIDERS`` (and no ``beyond`` below), with the four rows of the step and the chain as they are.  Until
+#: then the row says of itself that it is an interim (``ProviderRow.interim``), and a run that has a pass on it says
+#: that its time to first token is no figure of record (``loop.pass_interim``, ``perf.PASS_INTERIM_ROWS``).  Launch
 #: order at these rows: as below 65 -- it is the same compiled kernel, a dependent launch that waits in front of its
 #: first read of the operand, behind the norm's kernel row as behind its chain, and signals early; the library's
 #: multiply behind it waits in front of its first load (``native``), a chain behind it is PyTorch's launches, which
