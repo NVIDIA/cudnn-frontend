@@ -2002,24 +2002,31 @@ def test_nvfp4_peer_dx_rounds_after_division():
     assert (heap[peer.dx : peer.dp].view(torch.bfloat16) == 1.0078125).all()
 
 
-def test_nvfp4_swiglu_dprob_divides_before_reduction():
+def test_nvfp4_swiglu_dprob_divides_before_reduction_at_clamp_boundaries():
     _require_sm100()
     from cudnn.moe_ep._nvfp4_pack import DualPack
 
-    # With one nonzero gradient and swish(32) * (1/32) == 1, dprob is exactly grad / 3.
+    # After clamping, both lanes contribute exactly +/-1024 times the rounded grad / 3.
     pre = torch.full((256, 512), 32.0, device="cuda")
-    pre[:, 256:] = 1.0 / 32
+    pre[:, 1] = pre[:, 256] = 33.0
+    pre[1::2, 256:] *= -1
     da = torch.zeros((256, 256), device=pre.device)
-    da[:, 0] = 3.03515625 - 2**-22
+    da[:, :2] = 3.03515625 - 2**-22
     prob = torch.ones(256, device=pre.device)
     dp = torch.empty_like(prob)
     slots = torch.arange(256, device=pre.device)
     bindings = SimpleNamespace(names=("fc1_b", "fc1_sfb"), count=2)
-    pack = DualPack(512, 256, pre.dtype, pre.device, bindings, "fc1_b", "fc1_sfb", activation=(None, 0, 1))
+    pack = DualPack(512, 256, pre.dtype, pre.device, bindings, "fc1_b", "fc1_sfb", activation=(32.0, 0, 1))
     pre_ptr = torch.tensor([pre.data_ptr()], device=pre.device)
     table = torch.zeros(2, dtype=torch.int64, device=pre.device)
     pack.run_swiglu(pre_ptr, da, prob, slots, torch.tensor([3.0], device=pre.device), prob[:1], table, slots[:1], 0, dp)
-    assert (dp == 1.01171875 - 2**-23).all()
+    expected = 2048 * (1.01171875 - 2**-23)
+    assert (dp[::2] == expected).all()
+    assert (dp[1::2] == -expected).all()
+    # Only the endpoint derivatives survive: dG in the low nibble, dU in the high nibble.
+    assert (pack.payload[::2, 0] == 0x07).all()
+    assert (pack.payload[1::2, 0] == 0x0F).all()
+    assert (pack.payload[:, 128] == 0x70).all()
 
 
 def _check_grouped_pack(grouped, data, sf, experts, ends):

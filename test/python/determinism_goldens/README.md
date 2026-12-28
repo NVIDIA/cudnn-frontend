@@ -16367,6 +16367,8 @@ the seed and offset before replay. A second replay changes the forward input.
 FC1 norms of 1, 3, 7 and 35 exercise both unit scaling and the division
 table. The midpoint probe compares that table with the 16-element reference.
 BF16 blocks with a single NaN must match the scalar payload and scale bytes.
+The packed SwiGLU case checks dprob rounding and the gate and up gradients
+at and beyond the clamp endpoints in adjacent lanes.
 
 On NVIDIA B300, CUDA 13.0, cuDNN 9.20.0, PyTorch 2.12.1+cu130 and CuTe DSL
 4.8.0, the following command from `test/python` passed 17 cases with 28
