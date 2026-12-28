@@ -67,6 +67,7 @@ from cudnn.sdpa.fwd import config_sm80 as _sm80_config
 from cudnn.sdpa.fwd.config_sm90 import d128_causal_route as _sm90_d128_causal_route, pack_group as sm90_pack_group
 from cudnn.sdpa.fwd.config_swap_ab import BI_GATHER_PAGES
 from cudnn.sdpa.fwd.kernels.sm90.decode_fp8 import contract as _sm90_decode_fp8
+from cudnn.sdpa.fwd.kernels.sm107.d128_f16_multi_q import contract as _sm107_multi_q
 from cudnn.sdpa.fwd.config_sm100 import (
     d256_mxfp8_pair_leg,
     FP8_DUAL_KV_STREAM_MAX_ROWS,
@@ -3067,7 +3068,7 @@ SM100_THD_MASK_FREE_PACK_MAX_S_Q = 128  # past it mask-free d128 FP16 unpacked m
 
 
 def _sm100_nonpaged_thd_pack_first(caps: Capabilities, facts) -> bool:
-    """Nonpaged causal or mask-free half THD GQA on cc 10.0 / 10.3 and the cc 10.7 row where the packed multi-Q plan leads the unpacked one beyond the groups
+    """Nonpaged causal or mask-free half THD GQA on cc 10.0 / 10.3 and the cc 10.7 ordinary multi-Q body (20559) where the packed multi-Q plan leads the unpacked one beyond the groups
     _prefer_thd_pack_gqa and _sm100_mask_free_thd_pack name: every integral d128 group up to 16, and d64 up to
     SM100_THD_D64_PACK_MAX_S_Q query rows. Mask-free (no window, sink or right band) graphs pack up to
     SM100_THD_MASK_FREE_PACK_MAX_S_Q query rows."""
@@ -3076,7 +3077,7 @@ def _sm100_nonpaged_thd_pack_first(caps: Capabilities, facts) -> bool:
     return (
         (
             (_sm100_f16(caps, facts) and tuple(facts.device_cc or ()) in SM100_THD_SHORT_Q_CCS)
-            or (caps.sm_lo == 107 and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16))
+            or (caps.implementation == _sm107_multi_q.NAME and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16))
         )
         and facts.thd
         and not facts.has_paged_kv
