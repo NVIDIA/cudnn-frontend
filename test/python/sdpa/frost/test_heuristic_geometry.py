@@ -378,12 +378,13 @@ def test_nonpaged_thd_pack_first_follows_group_and_length(d, h_q, h_kv, s_q, pac
     [(64, cudnn.data_type.BFLOAT16, 1), (64, cudnn.data_type.HALF, 1), (64, cudnn.data_type.HALF, 4), (128, cudnn.data_type.HALF, 2)],
 )
 def test_nonpaged_mask_free_thd_pack_first(d, dtype, s_q):
-    """Mask-free nonpaged THD (a single-row causal graph reads as mask-free) lists packing first within the causal bounds; a sink keeps
-    the previous order."""
+    """Mask-free nonpaged THD (a single-row causal graph reads as mask-free) lists packing first up to its query-length bound; a sink
+    or a longer query keeps the previous order."""
     multi_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_multi_q")
     facts = _short_q_thd(b=4, h_q=64, h_kv=8, s_q=s_q, s_kv=4096, d_qk=d, d_v=d, dtype=dtype, causal=False, bottom_right=False)
     assert heur._pack_gqa_points(multi_q.capabilities, facts, 128)[0] is True
     assert not heur._sm100_nonpaged_thd_pack_first(multi_q.capabilities, replace(facts, has_sink=True))
+    assert not heur._sm100_nonpaged_thd_pack_first(multi_q.capabilities, replace(facts, s_q=2 * heur.SM100_THD_MASK_FREE_PACK_MAX_S_Q))
 
 
 def test_nonpaged_thd_pack_first_is_cc100_only():
