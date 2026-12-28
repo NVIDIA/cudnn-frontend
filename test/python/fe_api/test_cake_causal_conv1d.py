@@ -205,6 +205,13 @@ def test_cake_autograd_caches_plan_and_captures_cuda_graph(torch_cuda):
     cu_second = cake_autograd._get_dense_cu_seqlens(2, 32, x.device)
     assert cu_first is cu_second
 
+    # Separate CUDA streams do not share eager cu_seqlens buffers without synchronization.
+    other_stream = torch.cuda.Stream()
+    with torch.cuda.stream(other_stream):
+        cu_other = cake_autograd._get_dense_cu_seqlens(2, 32, x.device)
+    assert cu_other is not cu_first
+    other_stream.synchronize()
+
     capture_stream = torch.cuda.Stream()
     capture_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(capture_stream):
@@ -222,6 +229,11 @@ def test_cake_autograd_caches_plan_and_captures_cuda_graph(torch_cuda):
                 dx_cap, dw_cap = torch.autograd.grad(y_cap, (x, w), dy.transpose(1, 2))
             finally:
                 torch.cuda.set_sync_debug_mode(previous_sync_mode)
+
+        # Evict every eager dense cu_seqlens entry before replay to verify graph-pool ownership.
+        for extra_tokens in range(33, 33 + cake_autograd._DENSE_CU_SEQLENS_CACHE_CAPACITY + 4):
+            cake_autograd._get_dense_cu_seqlens(2, extra_tokens, x.device)
+        torch.cuda.empty_cache()
 
         with torch.no_grad():
             x.normal_().mul_(0.25)

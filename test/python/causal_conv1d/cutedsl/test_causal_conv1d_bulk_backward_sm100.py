@@ -570,3 +570,39 @@ def test_public_causal_conv1d_deterministic_with_bias_dense_and_packed(packed):
     torch.testing.assert_close(dx0.float(), ref_x.grad, atol=5e-2, rtol=5e-2)
     torch.testing.assert_close(dw0.float(), ref_w.grad, atol=1e-1, rtol=5e-2)
     torch.testing.assert_close(db0.float(), ref_b.grad, atol=1e-1, rtol=5e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_public_causal_conv1d_training_cache_reuses_padded_b1_with_different_batch_strides():
+    capability = torch.cuda.get_device_capability()
+    if not is_functional_arch(capability):
+        pytest.skip(f"unsupported compute capability {capability}")
+
+    from cudnn.ops import causal_conv1d
+
+    generator = torch.Generator(device="cuda").manual_seed(20260915)
+    weight = (torch.randn(512, 4, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25).requires_grad_()
+    dy_bdt = torch.randn(1, 128, 512, device="cuda", dtype=torch.bfloat16, generator=generator).transpose(1, 2) * 0.25
+
+    # Two B=1 padded views with identical logical shape [1, 512, 128] and row stride 640
+    # but different singleton batch strides (128 * 640 vs 256 * 640).
+    parent_a = (torch.randn(1, 128, 640, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25).requires_grad_()
+    parent_b = (torch.randn(1, 256, 640, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25).requires_grad_()
+    x_a = parent_a[:, :, 64:576].transpose(1, 2)
+    x_b = parent_b[:, :128, 64:576].transpose(1, 2)
+    assert x_a.stride(0) != x_b.stride(0)
+
+    y_a = causal_conv1d(x_a, weight, activation="silu")
+    y_a.backward(dy_bdt)
+    weight.grad = None
+
+    y_b = causal_conv1d(x_b, weight, activation="silu")
+    y_b.backward(dy_bdt)
+
+    ref_x = parent_b.detach()[:, :128, 64:576].contiguous().float().requires_grad_()
+    ref_w = weight.detach().float().requires_grad_()
+    ref_y, _ = causal_conv1d_bulk_reference(ref_x, ref_w)
+    ref_y.backward(dy_bdt.transpose(1, 2).contiguous().float())
+    torch.testing.assert_close(y_b.transpose(1, 2).float(), ref_y, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(parent_b.grad[:, :128, 64:576].float(), ref_x.grad, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(weight.grad.float(), ref_w.grad, atol=1e-1, rtol=5e-2)

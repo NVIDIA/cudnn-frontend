@@ -548,17 +548,20 @@ def _can_route_causal_conv1d_bulk(
         return False
 
     x_btd = x.transpose(1, 2)
-    if _btd_row_stride_if_supported(x_btd) is None or x_btd.data_ptr() != x.data_ptr():
+    row_stride = _btd_row_stride_if_supported(x_btd)
+    if row_stride is None or x_btd.data_ptr() != x.data_ptr():
         return False
     if any(tensor.is_neg() for tensor in tensors):
         return False
-    if not weight.is_contiguous() or (bias is not None and not bias.is_contiguous()):
+    if tuple(weight.stride()) != (4, 1) or (bias is not None and tuple(bias.stride()) != (1,)):
+        return False
+    if cu_seqlens is not None and tuple(cu_seqlens.stride()) != (1,):
         return False
     if any(tensor.data_ptr() % 16 for tensor in tensors):
         return False
 
     try:
-        from cudnn._causal_conv1d_arch import cutedsl_target_requirement_error, is_functional_arch
+        from cudnn._causal_conv1d_arch import cutedsl_target_requirement_error, is_functional_arch, uses_vec8_schedule
         from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
 
         installed, version = cutedsl_state()
@@ -566,7 +569,12 @@ def _can_route_causal_conv1d_bulk(
         if not (installed and not cutedsl_too_old(version) and is_functional_arch(capability)):
             return False
         # A target the installed DSL cannot compile for stays off the route instead of failing inside kernel compilation.
-        return cutedsl_target_requirement_error(capability) is None
+        if cutedsl_target_requirement_error(capability) is not None:
+            return False
+        needs_backward = torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors)
+        if (needs_backward or not uses_vec8_schedule(capability, channels)) and batch * tokens * row_stride > (1 << 31) - 1:
+            return False
+        return True
     except (AttributeError, ImportError, OSError, RuntimeError):
         return False
 
@@ -650,6 +658,32 @@ def _can_route_causal_conv1d_cake(
         return False
 
 
+def _causal_conv1d_bulk_state_span_supported(
+    x: Tensor,
+    weight: Tensor,
+    bias: Optional[Tensor],
+    cu_seqlens: Optional[Tensor],
+    initial_states: Optional[Tensor],
+) -> bool:
+    batch, channels, tokens = x.shape
+    row_stride = _btd_row_stride_if_supported(x.transpose(1, 2))
+    if row_stride is None:
+        return False
+    span_limit = (1 << 31) - 1
+    num_sequences = batch if cu_seqlens is None else int(cu_seqlens.shape[0]) - 1
+    if batch * tokens * row_stride <= span_limit and num_sequences * channels * 4 <= span_limit:
+        return True
+    tensors = (x, weight) + (() if bias is None else (bias,)) + (() if initial_states is None else (initial_states,))
+    if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors):
+        return False
+    try:
+        from cudnn._causal_conv1d_arch import uses_vec8_schedule
+
+        return uses_vec8_schedule(torch.cuda.get_device_capability(x.device), channels)
+    except (AttributeError, ImportError, OSError, RuntimeError):
+        return False
+
+
 def causal_conv1d_is_supported(
     x: Tensor,
     weight: Tensor,
@@ -684,7 +718,8 @@ def causal_conv1d_is_supported(
         if initial_states is not None or return_final_states or final_states_out is not None:
             return False
         return _can_route_causal_conv1d_cake(x, weight, bias, cu_seqlens, normalized_activation)
-    if initial_states is not None or return_final_states or final_states_out is not None:
+    has_state = initial_states is not None or return_final_states or final_states_out is not None
+    if has_state:
         try:
             _validate_causal_conv1d_sequence_contract(
                 x,
@@ -698,7 +733,11 @@ def causal_conv1d_is_supported(
             )
         except (TypeError, ValueError):
             return False
-    return _can_route_causal_conv1d_bulk(x, weight, bias, cu_seqlens, normalized_activation)
+    if not _can_route_causal_conv1d_bulk(x, weight, bias, cu_seqlens, normalized_activation):
+        return False
+    if has_state and not _causal_conv1d_bulk_state_span_supported(x, weight, bias, cu_seqlens, initial_states):
+        return False
+    return True
 
 
 _BACKEND_STATUS_TEXT = re.compile(r"^(cudnn\w+) failed with status (\d+)$")
@@ -883,7 +922,9 @@ def _run_causal_conv1d_sequence_backend(
 
     if seq_idx is not None:
         raise NotImplementedError("the current backend does not yet implement seq_idx")
-    if not _can_route_causal_conv1d_bulk(x, weight, bias, cu_seqlens, activation):
+    if not _can_route_causal_conv1d_bulk(x, weight, bias, cu_seqlens, activation) or not _causal_conv1d_bulk_state_span_supported(
+        x, weight, bias, cu_seqlens, initial_states
+    ):
         raise NotImplementedError("the current backend cannot execute this stateful causal_conv1d call")
 
     full_width_initial_state = _to_causal_conv1d_full_width_state(initial_states)

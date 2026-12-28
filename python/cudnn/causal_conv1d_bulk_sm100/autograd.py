@@ -217,7 +217,15 @@ class CausalConv1dBulkAutogradPrototype:
         initial_state: torch.Tensor | None = None,
         output_final_state: bool | None = None,
     ) -> torch.Tensor | TupleDict:
-        self.backward_backend._validate_runtime_tensor(x, self.backward_backend.x_desc, "X")
+        assert self.backward_backend.x_row_stride is not None
+        self.backward_backend._validate_runtime_btd_tensor(
+            x,
+            self.backward_backend.x_desc.shape,
+            self.backward_backend.x_row_stride,
+            self.backward_backend.x_desc.dtype,
+            self.backward_backend.x_desc.device,
+            "X",
+        )
         self.backward_backend._validate_runtime_tensor(weight, self.backward_backend.weight_desc, "Weight")
         if (cu_seqlens is None) != (self.backward_backend.cu_seqlens_desc is None):
             raise ValueError("cu_seqlens presence must match the compiled signature")

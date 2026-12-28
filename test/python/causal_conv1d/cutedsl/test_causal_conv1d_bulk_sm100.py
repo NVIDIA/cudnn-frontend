@@ -697,3 +697,23 @@ def test_padded_channel_last_forward_matches_contiguous_and_captures_cuda_graph(
         torch.testing.assert_close(out_padded, expected_replay, atol=3e-2, rtol=3e-2)
     finally:
         graph.reset()
+
+
+@torch.no_grad()
+def test_pipelined_vec8_forward_handles_more_than_65535_token_tiles():
+    api_class = _load_class()
+    batch, tokens, channels = 128, 32768, 8  # 128 * (32768 / 64) == 65536 token tiles (> grid.y limit)
+    generator = torch.Generator(device="cuda").manual_seed(20260914)
+    x = torch.randn(batch, tokens, channels, device="cuda", dtype=torch.bfloat16, generator=generator)
+    weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16, generator=generator)
+    output = torch.empty_like(x)
+
+    api = api_class(x, weight, output)
+    assert api.check_support()
+    api.compile()
+    api.execute(x, weight, output)
+
+    # Spot-check boundary sequences (first and last, past tile 65535) against reference.
+    for seq_idx in (0, batch - 1):
+        expected, _ = causal_conv1d_bulk_reference(x[seq_idx : seq_idx + 1], weight)
+        torch.testing.assert_close(output[seq_idx : seq_idx + 1], expected, atol=3e-2, rtol=3e-2)

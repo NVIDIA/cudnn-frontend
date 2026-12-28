@@ -48,15 +48,18 @@ def _get_cached_plan(total_tokens: int, channels: int, sequences: int, device: t
 
 
 def _get_dense_cu_seqlens(batch: int, tokens: int, device: torch.device) -> torch.Tensor:
-    key = (batch, tokens, _device_key(device))
+    device_idx = _device_key(device)
+    with torch.cuda.device(device_idx):
+        if torch.cuda.is_current_stream_capturing():
+            return torch.arange(0, (batch + 1) * tokens, tokens, dtype=torch.int32, device=device)
+        stream_ptr = torch.cuda.current_stream().cuda_stream
+    key = (batch, tokens, device_idx, stream_ptr)
     with _CACHE_LOCK:
         cached = _DENSE_CU_SEQLENS_CACHE.get(key)
         if cached is not None:
             _DENSE_CU_SEQLENS_CACHE.move_to_end(key)
             return cached
     cu_seqlens = torch.arange(0, (batch + 1) * tokens, tokens, dtype=torch.int32, device=device)
-    if torch.cuda.is_current_stream_capturing():
-        return cu_seqlens
     with _CACHE_LOCK:
         cached = _DENSE_CU_SEQLENS_CACHE.get(key)
         if cached is not None:

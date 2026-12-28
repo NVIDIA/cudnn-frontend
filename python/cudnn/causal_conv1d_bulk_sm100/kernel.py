@@ -718,8 +718,8 @@ def _causal_conv1d_bulk_vec8_pipelined_fwd_kernel(
 ) -> None:
     """Low-register 4-token-pipelined vec8 forward for stateless dense sequences."""
 
-    channel_tile = cutlass.Int32(cute.arch.block_idx()[0])
-    linear_tile = cutlass.Int32(cute.arch.block_idx()[1])
+    linear_tile = cutlass.Int32(cute.arch.block_idx()[0])
+    channel_tile = cutlass.Int32(cute.arch.block_idx()[1])
     tidx = cutlass.Int32(cute.arch.thread_idx()[0])
     channel_base = channel_tile * cutlass.Int32(VEC_CHANNELS_PER_CTA) + tidx * cutlass.Int32(VEC_CHANNELS_PER_THREAD)
 
@@ -1048,7 +1048,7 @@ class CausalConv1dBulkForwardKernel:
                         tiles_per_seq,
                         n_channels,
                     ).launch(
-                        grid=(cute.ceil_div(x.shape[1], VEC_CHANNELS_PER_CTA), num_sequences * tiles_per_seq, 1),
+                        grid=(num_sequences * tiles_per_seq, cute.ceil_div(x.shape[1], VEC_CHANNELS_PER_CTA), 1),
                         block=(VEC_THREADS, 1, 1),
                         stream=stream,
                     )

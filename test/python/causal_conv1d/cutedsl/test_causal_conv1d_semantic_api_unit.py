@@ -885,3 +885,22 @@ def test_causal_conv1d_is_supported_matches_signature_and_native_route_contract(
     assert not module.causal_conv1d_is_supported(x_contig, weight, activation="silu", initial_states=bad_state)
     assert not module.causal_conv1d_is_supported(x_contig, weight, activation="silu", return_final_states=True, final_states_out=x_contig[..., :3])
     assert not module.causal_conv1d_is_supported(x_padded, weight, activation="silu", backend="cake")
+
+    # 1-channel weight with noncanonical stride (8, 1) is contiguous to PyTorch but rejected by api.py.
+    x_1ch = torch.randn(1, 16, 1, dtype=torch.bfloat16).as_subclass(_OnDevice).transpose(1, 2)
+    w_1ch_bad = torch.randn(2, 8, dtype=torch.bfloat16).as_subclass(_OnDevice)[:1, :4]
+    assert w_1ch_bad.is_contiguous() and w_1ch_bad.stride() == (8, 1)
+    assert not module.causal_conv1d_is_supported(x_1ch, w_1ch_bad, activation="silu")
+    w_1ch_ok = torch.randn(1, 4, dtype=torch.bfloat16).as_subclass(_OnDevice)
+    assert module.causal_conv1d_is_supported(x_1ch, w_1ch_ok, activation="silu")
+
+    # Span exceeding INT32_MAX is rejected for scalar forward and for training.
+    x_huge_scalar = torch.empty((1, 1 << 24, 129), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice).transpose(1, 2)
+    w_129 = torch.empty((129, 4), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice)
+    assert not module.causal_conv1d_is_supported(x_huge_scalar, w_129, activation="silu")
+
+    x_huge_vec8 = torch.empty((1, 1 << 24, 128), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice).transpose(1, 2)
+    w_128 = torch.empty((128, 4), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice)
+    assert module.causal_conv1d_is_supported(x_huge_vec8, w_128, activation="silu")
+    w_128_grad = w_128.clone().requires_grad_()
+    assert not module.causal_conv1d_is_supported(x_huge_vec8, w_128_grad, activation="silu")
