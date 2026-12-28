@@ -1319,9 +1319,9 @@ def _sm80_dense_override_decline(capabilities: Capabilities, facts: "ga.SdpaGrap
     return None
 
 
-# Under dense shape overrides these owners compile the bounded body, whose split partials bind at the live S_q
-# (PREPARED_SPLIT_LIVE_S_Q): their dense split serves a run shorter than the declaration.
-LIVE_S_Q_SPLIT_OWNERS = (_sm90_three_wg_owner.NAME,)
+# The owners whose bounded dense split (shape overrides) binds the live S_q: the three-warpgroup owner, as its contract
+# declares (BOUNDED_SPLIT, which config_sm90.validate_params and the adapter also read).
+LIVE_S_Q_SPLIT_OWNERS = (_sm90_three_wg_owner.NAME,) if _sm90_three_wg_owner.BOUNDED_SPLIT else ()
 
 
 def _sm90_three_wg_dense_bounded(facts: "ga.SdpaGraphFacts") -> bool:

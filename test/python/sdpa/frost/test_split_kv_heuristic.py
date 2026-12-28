@@ -2059,10 +2059,10 @@ def test_sm100_fp8_paged_swap_split_prices_only_swap_ab_plans(device_cc, monkeyp
     assert [k for e, k in before[-1] if e == swap] != [k for e, k in after[-1] if e == swap]
 
 
-# Recorded split x reduction-form ladders of the paged FP8 D128 swap-AB tile's 16- and 32-column units (GB200 and GB300, 152
-# SMs; Rubin, 212 SMs): every cell's time in us at each split, "<split>" over two launches and "<split>c" in-launch.
-# SM100_FP8_SWAP_AB_SPLIT_COSTS was fitted on the GB200 and GB300 cells, SM107_FP8_SWAP_AB_SPLIT_COSTS on the Rubin ones. Bounds sit
-# above the models' regret (geomean 1.003 / 1.005 / 1.004, worst 1.11).
+# Recorded split x reduction-form ladders of the paged FP8 D128 swap-AB tile (GB200 and GB300, 152 SMs; VR200, 212 SMs): every
+# cell's time in us at each split, "<split>" over two launches and "<split>c" in-launch; 16- and 32-column units first, then the
+# 64-row body. FP8_SWAP_AB_SPLIT_COSTS serves cc 10.0 and 10.3 with one model and cc 10.7 with its own; the bounds sit above
+# each capability's regret.
 _D128_SWAP_SPLIT_LADDERS = "swap_split_ladders_sm100_fp8_d128.json"
 _D128_SWAP_SPLIT_GEOMEAN_BOUND = 1.02
 _D128_SWAP_SPLIT_CELL_BOUND = 1.12
@@ -2130,12 +2130,13 @@ def test_sm100_fp8_d128_swap_split_counts_the_keys_it_walks(device_cc):
 
 @pytest.mark.host_only(100)
 def test_sm100_fp8_d128_swap_split_cost_orders_by_its_terms():
-    """The swap-AB split model's cost grows with the CTAs an SM runs in turn and with the reduction it adds: an in-launch split
-    costs less than the same split over two launches, a deeper split of a launch of whole waves costs more, and an unsplit
-    launch pays no reduction."""
-    from cudnn.sdpa.fwd.heuristics import SM100_FP8_SWAP_AB_SPLIT_COSTS, SM107_FP8_SWAP_AB_SPLIT_COSTS, fp8_swap_ab_split_cost
+    """The swap-AB split model's cost grows with the CTAs an SM runs in turn and with the reduction it adds: on every tile an
+    in-launch split costs less than the same split over two launches, a deeper split of a launch of whole waves costs more,
+    and an unsplit launch pays no reduction."""
+    from cudnn.sdpa.fwd import heuristics as H
+    from cudnn.sdpa.fwd.heuristics import fp8_swap_ab_split_cost
 
-    for (q_tile, live), costs in ((key, c) for c in (SM100_FP8_SWAP_AB_SPLIT_COSTS, SM107_FP8_SWAP_AB_SPLIT_COSTS) for key in c.cta):
+    for (q_tile, live), costs in ((key, c) for c in H.FP8_SWAP_AB_SPLIT_COSTS.values() for key in c.tiles):
         geometry = dict(costs=costs, kv_tiles=128, q_tile=q_tile, live=live, sm_count=152)
         for split in (2, 4, 8, 16):
             fold, combine = (fp8_swap_ab_split_cost(split, units=4, in_launch=f, **geometry) for f in (True, False))
@@ -2143,6 +2144,101 @@ def test_sm100_fp8_d128_swap_split_cost_orders_by_its_terms():
         assert fp8_swap_ab_split_cost(1, units=4, in_launch=True, **geometry) == fp8_swap_ab_split_cost(1, units=4, in_launch=False, **geometry)
         full = [fp8_swap_ab_split_cost(s, units=2 * 152, in_launch=False, **geometry) for s in (1, 2, 4, 8)]
         assert full == sorted(full), (q_tile, full)
+        if costs.tiles[(q_tile, live)].partial_bytes_per_us:
+            # The combine reads d_v-wide partials; the in-launch fold reads none.
+            narrow, wide = (fp8_swap_ab_split_cost(4, units=4, in_launch=False, d_v=d_v, **geometry) for d_v in (96, 128))
+            assert narrow < wide, (q_tile, narrow, wide)
+            folds = {fp8_swap_ab_split_cost(4, units=4, in_launch=True, d_v=d_v, **geometry) for d_v in (96, 128)}
+            assert len(folds) == 1, (q_tile, folds)
+
+
+_BODY64_PARTS = [((10, 0), 152), ((10, 3), 152), ((10, 7), 212)]
+
+
+def _body64_split(cc, sm, b, s_kv):
+    """The first FROST plan's split for a 40-row paged FP8 D128 decode (8 / 1 heads, 5 tokens: the 64-row body, b units)."""
+    from cudnn.engines.heuristics import is_backend_block
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import heuristics as H
+
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    facts = _fp8_paged_decode(dict(cc=cc, sm=sm, b=b, h_q=8, h_kv=1, s_q=5, s_kv=s_kv, d=128))
+    plan = next(p for p in H.recommend("A", facts, offered) if not is_backend_block(p))
+    assert plan.knobs.tile_m == 64, plan
+    return plan.knobs.split_kv or 1
+
+
+def _with_body64_entry(monkeypatch, cc, **change):
+    """Replace one field of capability ``cc``'s 64-row entry in the swap-AB split model."""
+    from cudnn.sdpa.fwd import heuristics as H
+
+    costs = H.fp8_swap_ab_split_costs(cc)
+    tiles = {**costs.tiles, (64, 16): costs.tiles[(64, 16)]._replace(**change)}
+    monkeypatch.setitem(H.FP8_SWAP_AB_SPLIT_COSTS, H.fp8_swap_ab_line(cc), costs._replace(tiles=tiles))
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.parametrize("cc, sm", _BODY64_PARTS)
+def test_fp8_d128_body64_split_model_prices_its_fitted_domain(cc, sm, monkeypatch):
+    """The 64-row entry prices launches inside the domain it was fitted on (up to one wave of units, a walk of up to
+    max_kv_tiles KV tiles): changing it moves the split of a launch at either edge and leaves a launch one unit or one KV tile
+    past it on the shared model."""
+    from cudnn.sdpa.fwd import engines
+    from cudnn.sdpa.fwd import heuristics as H
+
+    monkeypatch.setattr(engines, "cutedsl_arch_requirement_error", lambda c: None)
+    monkeypatch.setattr(engines, "cutedsl_compiler_requirement_error", lambda c: None)
+    longest = H.fp8_swap_ab_split_costs(cc).tiles[(64, 16)].max_kv_tiles * 128
+    cells = [(sm, 16384), (sm + 1, 16384), (sm, longest), (sm, longest + 128)]
+    before = [_body64_split(cc, sm, b, s_kv) for b, s_kv in cells]
+    _with_body64_entry(monkeypatch, cc, shared=0.25)
+    after = [_body64_split(cc, sm, b, s_kv) for b, s_kv in cells]
+    moved = [a != b for a, b in zip(after, before)]
+    assert moved == [True, False, True, False], (cells, before, after)
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.parametrize("cc, sm", _BODY64_PARTS)
+def test_fp8_d128_body64_two_launch_chunks_keep_the_thinnest(cc, sm, monkeypatch):
+    """Past the in-launch range a 64-row split keeps at least the entry's thinnest chunk of KV tiles, a rule that binds on a
+    long cache: without it the split goes deeper."""
+    from cudnn.sdpa.fwd import engines
+    from cudnn.sdpa.fwd import heuristics as H
+    from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.contract import CLUSTER_REDUCE_SPLITS
+
+    monkeypatch.setattr(engines, "cutedsl_arch_requirement_error", lambda c: None)
+    monkeypatch.setattr(engines, "cutedsl_compiler_requirement_error", lambda c: None)
+    s_kv = 65536
+    thinnest = H.fp8_swap_ab_split_costs(cc).tiles[(64, 16)].min_chunk_tiles
+    kept = _body64_split(cc, sm, 1, s_kv)
+    assert kept <= CLUSTER_REDUCE_SPLITS[1] or s_kv // 128 // kept >= thinnest, kept
+    _with_body64_entry(monkeypatch, cc, min_chunk_tiles=1)
+    assert _body64_split(cc, sm, 1, s_kv) > kept
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.parametrize("cc, sm", _BODY64_PARTS)
+def test_fp8_d128_body64_split_model_reads_the_graph_v_width(cc, sm, monkeypatch):
+    """The split model prices a 64-row launch with the graph's V width, which sets the partials a two-launch combine reads."""
+    from cudnn.engines.heuristics import is_backend_block
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import engines
+    from cudnn.sdpa.fwd import heuristics as H
+
+    monkeypatch.setattr(engines, "cutedsl_arch_requirement_error", lambda c: None)
+    monkeypatch.setattr(engines, "cutedsl_compiler_requirement_error", lambda c: None)
+    priced = H.fp8_swap_ab_split_cost
+    widths = set()
+
+    def spy(split, **kw):
+        widths.add(kw.get("d_v"))
+        return priced(split, **kw)
+
+    monkeypatch.setattr(H, "fp8_swap_ab_split_cost", spy)
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    facts = _fp8_paged_decode(dict(cc=cc, sm=sm, b=6, h_q=8, h_kv=1, s_q=5, s_kv=65536, d=128, d_v=96))
+    plan = next(p for p in H.recommend("A", facts, offered) if not is_backend_block(p))
+    assert plan.knobs.tile_m == 64 and widths == {96}, (plan.knobs, widths)
 
 
 @pytest.mark.host_only(100)
@@ -2203,9 +2299,9 @@ def _fp8_paged_decode(c):
 
     banded = c["s_q"] > 1
     return SdpaGraphFacts(
-        b=c["b"], h_q=c["h_q"], h_kv=c["h_kv"], s_q=c["s_q"], s_kv=c["s_kv"], d_qk=c["d"], d_v=c["d"], dtype=cudnn.data_type.FP8_E4M3,
+        b=c["b"], h_q=c["h_q"], h_kv=c["h_kv"], s_q=c["s_q"], s_kv=c["s_kv"], d_qk=c["d"], d_v=c.get("d_v", c["d"]), dtype=cudnn.data_type.FP8_E4M3,
         is_fp8=True, dtype_o=cudnn.data_type.BFLOAT16, causal=banded, bottom_right=banded, has_paged_kv=True, page_size=c.get("page", 16),
-        padded=True, device_cc=tuple(c["cc"]), device_sm_count=c.get("sm", B200_SMS),
+        padded=True, device_cc=tuple(c["cc"]), device_sm_count=c.get("sm", B200_SMS), window_left=c.get("window"),
     )  # fmt: skip
 
 
@@ -2888,3 +2984,62 @@ def test_sm107_fp8_window_split_counts_the_window(b, s_q, h_q, window, d_qk, d_v
 
     assert first_split(windowed) <= first_split(full)
     assert first_split(windowed) <= launch.kv_tiles
+
+
+def test_sm90_fp8_paged_decode_prices_its_split_in_waves(monkeypatch):
+    """The SM90 FP8 decode body on a measured part (_SM90_FP8_DECODE_SPLIT_DEVICES) on paged K/V (pages 16 / 32 / 64, S_q <= 8,
+    no window, sink or THD) splits by
+    _sm90_fp8_decode_split_us: a candidate of the shared list, a launch whose unsplit grid already fills whole waves stays
+    unsplit, one KV head over a long cache splits, and a longer cache never splits less. Off that domain, another part
+    included, the shared model holds."""
+    from dataclasses import replace
+
+    import cudnn
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd import heuristics as H
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    caps = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm90_decode_fp8").capabilities
+    facts = ga.SdpaGraphFacts(
+        b=1,
+        h_q=8,
+        h_kv=1,
+        s_q=1,
+        s_kv=65536,
+        d_qk=128,
+        d_v=128,
+        dtype=cudnn.data_type.FP8_E4M3,
+        has_paged_kv=True,
+        page_size=32,
+        padded=True,
+        device_sm_count=132,
+        device_cc=(9, 0),
+        device_name="NVIDIA H100 NVL",
+    )
+    domain = [
+        facts,
+        replace(facts, page_size=16, s_q=8, h_q=16, h_kv=2, causal=True, bottom_right=True),
+        replace(facts, page_size=64, b=7, device_name="NVIDIA H200"),
+    ]
+    for f in domain:
+        split = H._split_points(caps, f, 64, 128, 1, f.h_q // f.h_kv)[0]
+        assert split == H._sm90_fp8_decode_wave_split_choice(f, 132)
+        assert split in H.split_kv_candidates(sm_count=132, kv_tiles=-(-f.s_kv // 128), min_tiles=H._SM90_FP8_DECODE_SPLIT_MIN_TILES)
+    assert H._sm90_fp8_decode_wave_split_choice(facts, 132) > 1
+    assert H._sm90_fp8_decode_wave_split_choice(replace(facts, b=132), 132) == 1
+    splits = [H._sm90_fp8_decode_wave_split_choice(replace(facts, s_kv=kv), 132) for kv in (2048, 8192, 32768, 131072)]
+    assert splits == sorted(splits)
+
+    outside = (
+        replace(facts, has_paged_kv=False, page_size=0),
+        replace(facts, page_size=128),
+        replace(facts, s_q=H._SM90_FP8_DECODE_SPLIT_MAX_S_Q + 1, causal=True, bottom_right=True),
+        replace(facts, window_left=128, causal=True, bottom_right=True),
+        replace(facts, has_sink=True),
+        replace(facts, device_name="NVIDIA H100 80GB HBM3"),
+        replace(facts, device_name=None),
+    )
+    monkeypatch.setattr(H, "_sm90_fp8_decode_wave_split_choice", lambda *a: pytest.fail("priced off its domain"))
+    for f in outside:
+        assert not H._sm90_fp8_decode_wave_split(caps, f), f
+        H._split_points(caps, f, 64, 128, 1, f.h_q // f.h_kv)

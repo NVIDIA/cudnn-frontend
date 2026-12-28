@@ -105,6 +105,11 @@ def _graph(B, hq, hk, S, d, io, mask, padded, engine=_ENGINE):
     g.check_support()
     assert name in g.get_plan_name_at_index(0), g.get_plan_name_at_index(0)
     g.build_plan_at_index(0)
+    if knobs is not None and knobs[1] > 1:
+        from cudnn.sdpa.fwd.engines import LIVE_S_Q_SPLIT_OWNERS
+
+        # The proposal keeps a split under overrides exactly when the built plan binds it at the live S_q.
+        assert g._compiled_plans[0]._prepared.spec.split_live_s_q == (_THREE_WG in LIVE_S_Q_SPLIT_OWNERS)
     return g
 
 
