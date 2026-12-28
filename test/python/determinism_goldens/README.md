@@ -18209,3 +18209,24 @@ D=sdpa/frost/test_sdpa_runtime_attn_scale.py
 CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q $D -k single_q_device_scale_determinism     # 2 passed
 CUDNN_DETERMINISM_GOLDENS=<that directory> python -m pytest -m L0 -q $D -k single_q_device_scale_determinism   # 2 passed
 ```
+
+## SM120 D256 all-compute forward with a device-resident attn_scale — 2026-12-28 (PT)
+
+`test_paged_thd_device_scale_determinism` in `sdpa/frost/test_sdpa_runtime_attn_scale.py` adds two L0 cases on engine 20537
+over FlashInfer's batch-prefill graph (ragged THD Q / O / Stats, paged K/V, bottom-right causal, BF16, D256) with
+`attn_scale` bound as a device-resident FP32 `(1, 1, 1, 1)` tensor, each on the first ranked split plan (the first plan
+where none splits): `d256-mtp-negative` (four-token queries, pages of 64, scale -0.0625, split 16) and `d256-prefill-zero`
+(ragged prefill, pages of 16, scale 0, unsplit). The checks are raw-byte replays under concurrent work into fresh outputs,
+the FP64 reference at the bound scale and the golden; the scale tensor is part of the golden's inputs. The row's split
+count follows the batch, so batch invariance is outside its contract.
+
+Runtime: NVIDIA RTX PRO 6000 Blackwell Server Edition (cc 12.0, 188 SMs), driver 620.70.10, PyTorch 2.14.1+cu130,
+CUDA 13.0, cuDNN 9.30.0, CuTe DSL 4.8.0. The goldens are 2 new files in `3e72ab63e9e2215d/`.
+
+```
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+D=sdpa/frost/test_sdpa_runtime_attn_scale.py
+CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q $D -k paged_thd_device_scale_determinism     # 2 passed
+CUDNN_DETERMINISM_GOLDENS=<that directory> python -m pytest -m L0 -q $D -k paged_thd_device_scale_determinism   # 2 passed
+```
