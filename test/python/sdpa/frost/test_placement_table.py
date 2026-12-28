@@ -278,6 +278,26 @@ def test_sm100_q1_paged_d128_entry_covers_timed_groups_only(h_q, h_kv, timed):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("h_q, h_kv, xwide", [(64, 1, True), (256, 2, True), (192, 3, True), (128, 4, False), (96, 1, False), (256, 1, False)])
+def test_sm100_q1_paged_d64_xwide_groups_key_apart(h_q, h_kv, xwide):
+    """cc 10.0 paged single-row padded-Q D64 decode keys the timed groups 64 and 128 apart; D128 and THD Q never take that key."""
+    key = pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=64, d_v=64))
+    assert (key[8] == "gqa_xwide") == xwide, key
+    assert pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=128, d_v=128))[8] != "gqa_xwide"
+    assert pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=64, d_v=64, thd=True, max_total_seq_len_q=8))[8] != "gqa_xwide"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("h_q, h_kv, timed", [(16, 8, True), (32, 1, True), (64, 1, False), (128, 2, False)])
+def test_sm100_q1_paged_thd_keys_timed_groups_apart(d, h_q, h_kv, timed):
+    """THD Q over a paged cache keys groups 2-32 as gqa_thd and wider groups as gqa_untimed (D128 groups 3 / 6 / 12 were timed too)."""
+    key = pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=d, d_v=d, thd=True, max_total_seq_len_q=8))
+    assert key[8] == ("gqa_thd" if timed else "gqa_untimed"), key
+    assert pt.class_key(ROW, _facts(h_q=24, h_kv=8, d_qk=128, d_v=128, thd=True, max_total_seq_len_q=8))[8] == "gqa_thd"
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("thd", [False, True])
 def test_sm100_q1_paged_entry_covers_padded_q_only(d, thd):

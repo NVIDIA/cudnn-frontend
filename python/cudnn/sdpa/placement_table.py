@@ -298,6 +298,12 @@ def _sm100_q1_paged_d64_wide_group(row: str, facts) -> bool:
     return _sm100_q1_paged_decode(row, facts) and facts.d_qk == 64 and facts.h_q // max(1, facts.h_kv) in (16, 32)
 
 
+def _sm100_q1_paged_d64_xwide_group(row: str, facts) -> bool:
+    """A padded-Q D64 :func:`_sm100_q1_paged_decode` graph at GQA group 64 or 128, the groups sm100_q1_paged_untimed_v5 timed: past
+    the D64 entry's cost ceiling these ran the backend at up to 9.4x FROST's single-row plan, so they key apart."""
+    return _sm100_q1_paged_decode(row, facts) and facts.d_qk == 64 and facts.h_q // max(1, facts.h_kv) in (64, 128)
+
+
 def _sm100_q1_paged_d128_untimed_group(row: str, facts) -> bool:
     """A D128 :func:`_sm100_q1_paged_decode` graph at a GQA group sm100_q1_paged_d128_v4_20261227 did not time: it timed the powers of
     two 2-32 only, and other groups run other kernels and splits (G10 on the single-row tile ran 2.8x the backend on GB200)."""
@@ -654,10 +660,13 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         group = "gqa_body"
     if group == "gqa" and _sm100_q1_paged_d64_wide_group(row, facts):
         group = "gqa_wide"
+    if group == "gqa" and _sm100_q1_paged_d64_xwide_group(row, facts):
+        group = "gqa_xwide"
     if group == "gqa" and _sm100_q1_paged_d128_untimed_group(row, facts):
         group = "gqa_untimed"
     if group == "gqa" and _sm100_q1_paged_decode(row, facts, thd=True):
-        group = "gqa_thd"  # the study timed padded Q only
+        # THD Q keys apart of the padded-Q entries; sm100_q1_paged_untimed_v5 timed THD groups 2-32 only.
+        group = "gqa_untimed" if facts.h_q // max(1, facts.h_kv) > 32 else "gqa_thd"
     if group in ("gqa", "mha") and phase == "prefill" and layout == "paged" and mask == "causal_br" and not facts.has_sink:
         plan = _sm120_dense_q_plan(row, facts)
         group = f"{group}_{plan}" if plan else group
