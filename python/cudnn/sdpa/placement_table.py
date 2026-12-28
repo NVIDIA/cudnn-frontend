@@ -2566,12 +2566,28 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     # study sm80_thd_verify_d64_pcie_20261118 (A100 80GB PCIe 300 W, the nightly's board; the d64 train cells above re-timed, 120 cells):
     # no sink keeps the incumbent form with lower floors (rows 11.453 -> 9.877, cost 27.161 -> 24.455). Holdout at fresh heads, scored
-    # once: 0.889 / 0.991 (worst 1.028). The sink twin failed off the tile (1.150 at a 257-key cache; on the tile 0.861): no entry.
+    # once: 0.889 / 0.991 (worst 1.028). Its sink twin failed off the tile (1.150 at a 257-key cache); see sm80_thd_verify_sink_v2 below.
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "verify", "paged", "causal_br", False, "gqa_unpacked", False): Entry(
         "ge", 9.877, "sm80_thd_verify_d64_pcie_20261118", "rows"
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "verify", "paged", "causal_br", False, "gqa_unpacked", True): Entry(
         "ge", 24.455, "sm80_thd_verify_d64_pcie_20261118"
+    ),
+    # study sm80_thd_verify_sink_v2_20261227 (A100-SXM4 80GB, cuDNN 9.24.0.43 and 9.30.0.32; paged THD-Q d64 GQA verify with a sink, S_q
+    # 5-16, causal and a 128-key window; sm80_thd_verify_unpacked_20261117's 168 sink cells re-timed busy-warm as train, a 64-cell holdout
+    # at fresh heads scored once per tier). FROST leads past a cost floor (causal) and on window launches of >= 2^8.5 tiles on the tile
+    # or <= 2^13 keys off it. Holdout: 40 changed cells at 0.794-0.954 per side, net +20.8 ms, worst 1.182 (4 us).
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "verify", "paged", "causal_br", True, "gqa_unpacked", False): Entry(
+        "ge", 19.953, "sm80_thd_verify_sink_v2_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "verify", "paged", "causal_br", True, "gqa_unpacked", True): Entry(
+        "ge", 20.591, "sm80_thd_verify_sink_v2_20261227"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "verify", "paged", "window", True, "gqa_unpacked", False): Entry(
+        "ge", 8.5, "sm80_thd_verify_sink_v2_20261227", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "verify", "paged", "window", True, "gqa_unpacked", True): Entry(
+        "le", 13.0, "sm80_thd_verify_sink_v2_20261227", "kv"
     ),
     # study sm80_dense_chunk_20261117 (A100-SXM4 80GB, cuDNN 9.24.0.43, FE fa4f913c2; dense BSHD causal prefill over the whole range:
     # chunks S_q 5-4096 over KV 256-128k and squares 128-8192, on and off the tile, b 1-8; 480 train cells). Replaces the d256 GQA causal
