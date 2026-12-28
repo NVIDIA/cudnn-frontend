@@ -163,6 +163,19 @@ class TestNativeFp8WholeGroupPack:
 
 
 @requires_rubin
+@pytest.mark.L0
+class TestFp8ClusterReduceSm107:
+    """The FP8 swap-AB split tile's in-launch reduction (CLUSTER_K_REDUCE) on the SM107 engine: one cell of each form, batch
+    invariance and replay, and the 64-row body's cluster bound against the device."""
+
+    from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
+
+    test_reduction_smoke = staticmethod(_checks.test_fp8_reduction_smoke)
+    test_batch_invariance_and_replay = staticmethod(_checks.test_fp8_batch_invariance_and_replay)
+    test_body64_cluster_bound_fits_the_device = staticmethod(_checks.test_fp8_body64_cluster_bound_fits_the_device)
+
+
+@requires_rubin
 class TestNativeFp8PagedSwapAB:
     """Paged D128 per-tensor FP8 decode on the swap-AB body: replay, batch-order and warm-refill bytes; the graph routes (D128 past eight rows, D64 in one unit)."""
 

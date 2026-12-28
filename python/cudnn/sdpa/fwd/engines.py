@@ -1303,6 +1303,26 @@ def thd_split_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> 
     )
 
 
+# The owners whose bounded dense split (shape overrides) binds the live S_q: the three-warpgroup owner, as its contract
+# declares (BOUNDED_SPLIT, which config_sm90.validate_params and the adapter also read).
+LIVE_S_Q_SPLIT_OWNERS = (_sm90_three_wg_owner.NAME,) if _sm90_three_wg_owner.BOUNDED_SPLIT else ()
+
+
+def _sm90_three_wg_dense_bounded(facts: "ga.SdpaGraphFacts") -> bool:
+    """Whether the three-warpgroup body's bounded dense plan serves this shape-override graph: half precision, unpaged, with
+    a plain causal / no mask and no sink, bias, window or score outputs. A split runs and combines at the live extents."""
+    return (
+        not facts.thd
+        and not facts.has_paged_kv
+        and not (facts.has_bias or facts.has_score_max or facts.has_score_sum_exp or facts.has_sink or facts.is_fp8 or facts.is_mxfp8)
+        and getattr(facts, "kv_dtype", None) not in (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2)
+        and facts.kv_block_descale_k_t is None
+        and facts.window_left is None
+        and not facts.right_band_widening
+        and not facts.has_dropout
+    )
+
+
 def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", split_kv: Optional[int]) -> Optional[str]:
     """Pure admission for the graph's normalized VariantPack executor.
 
@@ -1321,6 +1341,7 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
             # Dense overrides use the bounded half-precision body without additive bias or score outputs.
             and (facts.thd or not (facts.has_bias or facts.has_score_max or facts.is_fp8 or facts.is_mxfp8))
         )
+        and not (capabilities.implementation == _sm90_three_wg_owner.NAME and _sm90_three_wg_dense_bounded(facts))
     ):
         return "SM90 prepared launch retains fixed graph geometry; shape/stride overrides are unsupported"
     if capabilities.sm_lo == 90 and facts.shape_overrides and not facts.thd and max(facts.b, facts.h_q) > _GRID_YZ_MAX:
@@ -1686,7 +1707,7 @@ def effective_sched_policies(capabilities: Capabilities, facts: "ga.SdpaGraphFac
         return frozenset({SCHED_NATURAL})
     if knobs is not None and sm120_decode_tile(capabilities, knobs.tile_m):
         return frozenset({SCHED_NATURAL})
-    if capabilities.implementation == _sm90_d128_owner.NAME and facts.shape_overrides and not facts.thd:
+    if capabilities.implementation in (_sm90_d128_owner.NAME, _sm90_three_wg_owner.NAME) and facts.shape_overrides and not facts.thd:
         # The bounded dense plan sizes its grid from the live extents on every launch.
         return frozenset({SCHED_NATURAL})
     selected = _selected_d_shape(capabilities, facts, knobs)
@@ -3563,6 +3584,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if ga.device_scale(facts) and (facts.has_bias or facts.has_kv_mask):
             # The additive arms fold 1 / attn_scale on the host.
             return "a device-resident attn_scale is not wired with the bias / kv_mask arms"
+        if ga.device_scale(facts) and _mixed_fp8_kv(capabilities, facts):
+            return "a device-resident attn_scale is not wired with FP8 K/V under half Q"
 
     if facts.has_score_max or facts.has_score_sum_exp:
         if facts.thd and not capabilities.score_stats_thd:
@@ -6216,7 +6239,7 @@ def _sm120_f16_general_spec() -> EngineSpec:
     from .kernels.sm120.f16_general.contract import QUERY_TILES
     from .kernels.sm120.f16_general import host
 
-    return _sm120_explicit_spec(
+    spec = _sm120_explicit_spec(
         _sm120_spec(),
         _SM120_F16_GENERAL,
         _SM120_HALF_EXACT_SHAPES - {_SM120_D256},
@@ -6225,6 +6248,8 @@ def _sm120_f16_general_spec() -> EngineSpec:
         packed_hn_stats_override=host.PACKED_HN_STATS_OVERRIDE,
         sm_carveout_mode="persistent_thd",
     )
+    # The general body loads a device-resident attn_scale (sm120/_common.device_scale_terms); the other SM120 bodies do not.
+    return replace(spec, capabilities=replace(spec.capabilities, device_scale=True))
 
 
 def _sm120_bi_spec() -> EngineSpec:
@@ -6249,6 +6274,7 @@ def _sm120_bi_spec() -> EngineSpec:
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
     )
     return EngineSpec(
         _sm120_bi_owner.NAME,
@@ -6556,8 +6582,8 @@ def lower_dsl_prefill(
         **({"use_pdl": True} if getattr(selected_kernel, "use_pdl", False) else {}),
         # BATCH_INVARIANT: forwarded only by a batch-invariant row, so only the adapter that serves the class sees it.
         **({"batch_invariant": True} if spec.capabilities.batch_invariant else {}),
-        # Dense shape overrides: forwarded only to the SM90 multi-Q owner, the one dense SM90 body that reads live extents.
-        **({"dense_bounded": True} if facts.shape_overrides and not facts.thd and spec.name == _sm90_d128_owner.NAME else {}),
+        # Dense shape overrides: forwarded only to the SM90 multi-Q and three-warpgroup owners, the dense SM90 bodies that read live extents.
+        **({"dense_bounded": True} if facts.shape_overrides and not facts.thd and spec.name in (_sm90_d128_owner.NAME, _sm90_three_wg_owner.NAME) else {}),
         # FP8 K/V descale_v: compiled in only when the graph declares it (kv_descales admitted the row).
         **({"o_scale": True} if facts.kv_descale_v_t is not None and not facts.kv_descale_token_head else {}),
         # Per-(token, KV head) FP8 K/V descales: forwarded only when SET (kv_descales admitted "token_head" on the row).

@@ -11,7 +11,7 @@ The dense forward rows TransformerEngine reaches also run over its packed QKV la
 strided slices of one buffer, under a static and a runtime scale.
 
 A device-resident FP32 (1, 1, 1, 1) attn_scale (the form FlashInfer binds when its Q / K calibration scales are tensors)
-is read by the SM100 D128 multi-Q kernel at launch: values written to the same device buffer between executes and between
+is read by the SM100 D128 multi-Q and SM120 general half kernels at launch: values written to the same device buffer between executes and between
 CUDA Graph replays, negative and zero included, are each checked against the reference. Zero is attention with equal weight
 on the live keys.
 """
@@ -297,6 +297,8 @@ DEVICE_SCALE_ROWS = (
     # (engine, device ccs, head dim)
     ("sdpa_fwd_sm100_d128_multi_q", (100, 103), 128),
     ("sdpa_fwd_sm100_d128_multi_q", (100, 103), 64),
+    ("sdpa_fwd_sm120_f16_general", (120, 121), 128),
+    ("sdpa_fwd_sm120_f16_general", (120, 121), 64),
 )
 
 
@@ -342,7 +344,9 @@ def test_device_scale_changes_between_executes_and_replays(engine, sms, d):
 
 DENSE_LENGTHS = (150, 77)  # padded (B, H, S, D) with S = 192: rows and keys past each length are padding
 DENSE_S = 192
-DENSE_FEATURES = ("padded", "sink", "score_outputs", "stats_log2")
+DENSE_ROWS = tuple(("sdpa_fwd_sm100_d128_multi_q", (100, 103), f) for f in ("padded", "sink", "score_outputs", "stats_log2")) + tuple(
+    ("sdpa_fwd_sm120_f16_general", (120, 121), f) for f in ("padded", "sink", "stats_log2")
+)
 
 
 def _dense_device_case(feature, d=128):
@@ -417,13 +421,12 @@ def _dense_device_case(feature, d=128):
 
 @requires_dsl
 @pytest.mark.L0
-@pytest.mark.parametrize("feature", DENSE_FEATURES)
-def test_dense_device_scale_on_the_multi_q_row(feature):
-    """The dense (padded) launch of the D128 multi-Q row reads a device-resident attn_scale, alone and with each output or
+@pytest.mark.parametrize("engine, sms, feature", DENSE_ROWS, ids=[f"{c[0]}-{c[2]}" for c in DENSE_ROWS])
+def test_dense_device_scale(engine, sms, feature):
+    """The dense (padded) launch of each device-scale row reads a device-resident attn_scale, alone and with each output or
     operand the row admits beside it; every live row is checked against the FP64 reference at each sign and at zero."""
-    engine = "sdpa_fwd_sm100_d128_multi_q"
-    if _SM not in (100, 103):
-        pytest.skip(f"{engine}: a device attn_scale is read on sm_100 / sm_103; have sm_{_SM}")
+    if _SM not in sms:
+        pytest.skip(f"{engine}: a device attn_scale is read on sm_{sms}; have sm_{_SM}")
     g, pack, out, value, ref = _dense_device_case(feature)
     ws = _build(g, engine)
     for scale in _scales(128):
@@ -477,6 +480,10 @@ def test_device_resident_scale_rows():
     assert ga.runtime_scale_decline(facts) is not None and ga.runtime_scale_decline(facts, device_ok=True) is None
     rows = {spec.name: spec for spec in ENGINE_SPECS}
     assert rows["sdpa_fwd_sm100_d128_multi_q"].capabilities.device_scale
+    assert rows["sdpa_fwd_sm120_f16_general"].capabilities.device_scale
+    # The SM120 rows beside the general body that do not load it, the batch-invariant class derived from it included.
+    for name in ("sdpa_fwd_prefill_sm120", "sdpa_fwd_sm120_bi"):
+        assert not rows[name].capabilities.device_scale, name
     assert not rows["sdpa_fwd_sm100_bi_multi_q"].capabilities.device_scale
     lookahead = rows["sdpa_fwd_sm100_d256_lookahead"].capabilities
     assert not lookahead.device_scale

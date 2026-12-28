@@ -1899,6 +1899,40 @@ def test_sm90_bounded_dense_d128_leads_on_the_multi_q_owner(b, engine, causal):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("b, s_q, s_kv, split", [(32, 2, 8192, False), (8, 8, 8192, True), (1, 32, 16384, True)])
+def test_sm90_bounded_dense_short_q_declaration_proposes_three_wg_packgqa_first(b, s_q, s_kv, split):
+    """A dense D128 GQA graph with shape overrides declared at a decode or short-Q extent takes the declaration's fixed-shape
+    candidate order: the three-warpgroup owner's PackGQA plan (split or not) in NATURAL order first, the multi-Q owner still a candidate."""
+    three_wg, multi_q = "sdpa_fwd_sm90_f16_three_wg", "sdpa_fwd_sm90_d128_multi_q"
+
+    class _Bshd:
+        def __init__(self, h, s):
+            self.dim, self.stride = [b, h, s, 128], [s * h * 128, 128, h * 128, 1]
+
+        def get_dim(self):
+            return self.dim
+
+        def get_stride(self):
+            return self.stride
+
+        def get_data_type(self):
+            return cudnn.data_type.BFLOAT16
+
+    operands = dict(q_t=_Bshd(32, s_q), k_t=_Bshd(8, s_kv), v_t=_Bshd(8, s_kv), o_t=_Bshd(32, s_q))
+    graph = dict(b=b, h_q=32, h_kv=8, s_q=s_q, s_kv=s_kv, causal=True, bottom_right=True, device_cc=(9, 0), device_sm_count=132, **operands)
+    facts = _facts(shape_overrides=True, **graph)
+    plans = heuristics.propose("A", facts, _OFFERED)
+    frost = [p for p in plans if not is_backend_block(p)]
+    assert frost and frost[0].engine_id == _OFFERED[three_wg], plans
+    assert frost[0].knobs.pack_gqa and frost[0].knobs.sched_policy == 0, frost[0]
+    assert _OFFERED[multi_q] in [p.engine_id for p in frost], plans
+    if split:
+        # The bounded three-warpgroup split binds the live S_q, so a run shorter than the declaration keeps it.
+        recommended = heuristics.recommend("A", facts, _OFFERED)
+        assert any(p.engine_id == _OFFERED[three_wg] and (p.knobs.split_kv or 1) > 1 for p in recommended), recommended
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("engine", [8, 9])
 def test_sm90_bounded_thd_leads_behind_engine_8_only_on_the_listed_backends(monkeypatch, engine):
     """Behind engine 8 the multi-Q owner leads bounded THD at every declared batch, only on the backend versions the interim
@@ -2229,3 +2263,124 @@ def test_sm100_paged_d512_decode_leads_on_the_swap_ab_tile():
     off = (dict(h_q=64), dict(dtype=cudnn.data_type.HALF), dict(device_cc=(10, 3)), dict(page_size=4))
     for over in off:
         assert not placement._sm100_d512_swap_ab_decode_lead(spec, _facts(**{**small, **over})), over
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)], ids=["cc100", "cc103"])
+def test_sm100_paged_d192_decode_leads_on_the_swap_ab_tile_from_its_kv_work(device_cc):
+    """Paged half D192 / V128 single-row decode on cc 10.0 / 10.3 leads on the swap-AB decode tile from the contract's KV-work
+    bound (b * h_kv * s_kv), MHA or a group dividing 128; below the bound, other groups, small pages and a window do not."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import D192_DECODE_MIN_KV_WORK as T
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d256_swap_ab")
+    base = dict(s_q=1, d_qk=192, d_v=128, has_paged_kv=True, page_size=16, padded=True, device_cc=device_cc)
+    lead = ((1, 64, 4, T // 4), (128, 16, 1, 1024), (2, 32, 32, 2048), (8, 128, 4, 4096), (1, 16, 1, T))
+    for b, h_q, h_kv, s_kv in lead:
+        facts = _facts(**base, b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv)
+        assert b * h_kv * s_kv >= T and placement.place(spec, facts) == placement.LEAD, (b, h_q, h_kv, s_kv)
+    big = dict(base, b=1, h_q=64, h_kv=4, s_kv=T // 4)
+    off = (dict(s_kv=T // 4 - 1), dict(h_q=48), dict(page_size=8), dict(window_left=511), dict(dtype=cudnn.data_type.FLOAT))
+    for over in off:
+        assert not placement._sm100_d192_swap_ab_decode_lead(spec, _facts(**{**big, **over})), over
+
+
+def _sm100_paged_bf16_d128_facts(b, h_q, h_kv, s_q=64, s_kv=8192, page_size=32):
+    pool = _hnd_pool(h_kv, page_size, d=128)
+    return _sm107_paged_facts(
+        b=b,
+        h_q=h_q,
+        h_kv=h_kv,
+        s_q=s_q,
+        s_kv=s_kv,
+        page_size=page_size,
+        dtype_o=cudnn.data_type.BFLOAT16,
+        k_t=pool,
+        v_t=pool,
+        device_cc=(10, 0),
+        device_sm_count=148,
+        max_total_seq_len_q=b * s_q,
+    )
+
+
+def _assert_split_before_backend_unsplit_after(facts):
+    ours = heuristics.recommend("A", facts, _OFFERED)
+    assert (ours[0].knobs.split_kv or 1) > 1
+    assert any((p.knobs.split_kv or 1) <= 1 for p in ours[1:])
+    plans = heuristics.propose("A", facts, _OFFERED)
+    assert sum(is_backend_block(p) for p in plans) == 1
+    be_idx = next(i for i, p in enumerate(plans) if is_backend_block(p))
+    assert all((p.knobs.split_kv or 1) > 1 for p in plans[:be_idx])
+    assert all((p.knobs.split_kv or 1) <= 1 for p in plans[be_idx + 1 :])
+    assert plans[:be_idx] + plans[be_idx + 1 :] == ours
+    return ours
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("b,h_q,h_kv,raise_cap", [(64, 16, 8, False), (128, 64, 32, True), (256, 16, 8, True)])
+def test_propose_places_trailing_unsplit_runner_ups_behind_backend(monkeypatch, b, h_q, h_kv, raise_cap):
+    """When a split plan leads on a paged SM100 D128 G2 graph whose unsplit runner-ups trail, BACKEND sits between them."""
+    if raise_cap:
+        monkeypatch.setattr(heuristics, "SM100_PAGED_D128_PACKED_SPLIT_BYTES", 1 << 32)
+    facts = _sm100_paged_bf16_d128_facts(b, h_q, h_kv)
+    ours = _assert_split_before_backend_unsplit_after(facts)
+
+    spec_of = {s.name: s for s in heuristics.ENGINE_SPECS}
+    id_to_name = {v: k for k, v in _OFFERED.items()}
+    unsplit = next(p for p in ours if (p.knobs.split_kv or 1) <= 1)
+    assert placement.place(spec_of[id_to_name[unsplit.engine_id]], facts, unsplit.knobs) == placement.TRAIL
+    assert placement.place(spec_of[_SM100], facts) == placement.LEAD
+
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    assert heuristics.propose("A", facts, _OFFERED) == ours + [BACKEND]
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_propose_keeps_leading_unsplit_runner_ups_ahead_of_backend():
+    """On a paged SM100 D128 G4 prefix where unsplit plans also lead, all candidates stay ahead of BACKEND."""
+    facts = _sm100_paged_bf16_d128_facts(16, 16, 4)
+    ours = heuristics.recommend("A", facts, _OFFERED)
+    assert (ours[0].knobs.split_kv or 1) > 1
+    assert any((p.knobs.split_kv or 1) <= 1 for p in ours[1:])
+    assert heuristics.propose("A", facts, _OFFERED) == ours + [BACKEND]
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_propose_keeps_backend_first_when_primary_trails(monkeypatch):
+    """When rest[0] trails, propose keeps [BACKEND] + rest even if a later candidate would lead."""
+    facts = _sm100_paged_bf16_d128_facts(128, 64, 32)
+    ours = heuristics.recommend("A", facts, _OFFERED)
+    assert heuristics.propose("A", facts, _OFFERED) == [BACKEND] + ours
+
+    plans = [PlanConfig(_OFFERED[_SM100], object()), PlanConfig(_OFFERED[_SM100], object())]
+    monkeypatch.setattr(heuristics, "recommend", Mock(return_value=plans))
+    verdicts = iter([placement.TRAIL, placement.LEAD])
+    monkeypatch.setattr(placement, "place", lambda *args: next(verdicts))
+    assert heuristics.propose("A", _facts(), {_SM100: _OFFERED[_SM100]}) == [BACKEND] + plans
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_propose_places_sm107_trailing_unsplit_runner_ups_behind_backend():
+    """On an SM107 nonpaged THD graph where only the split choice leads, unsplit runner-ups sit behind BACKEND."""
+    facts = _facts(
+        b=1,
+        h_q=16,
+        h_kv=4,
+        s_q=64,
+        s_kv=8192,
+        d_qk=128,
+        d_v=128,
+        dtype=cudnn.data_type.BFLOAT16,
+        dtype_o=cudnn.data_type.BFLOAT16,
+        causal=True,
+        bottom_right=True,
+        thd=True,
+        device_cc=(10, 7),
+        device_sm_count=216,
+        max_total_seq_len_q=64,
+    )
+    _assert_split_before_backend_unsplit_after(facts)
