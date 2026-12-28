@@ -18,6 +18,9 @@ no end token and nothing is decoded past one.  A drafter's proposals are not tou
 * The same with draft tokens: the forced tokens hold no end token, and the drafter's proposals are not touched -- its
   token choice reads its head's own logits, it proposes an end token where that is its best id, and no step keeps one:
   every kept count is the greedy rule's on the recorded proposals.
+* The kept counts of such a run are those of a drafter whose proposals are not touched: with a drafter that agrees with
+  the model, the step that verifies a proposed end token keeps the drafts in front of it and none from it on, and the
+  counts of the whole run are the list written out by hand.
 * Where no count is forced nothing changes: the choice is among every id, the token choice is handed the head's own
   logits, no launch is added, and an end token ends the sequence.
 * The program has no flag for it, and the documents of the sample say what a forced count does.
@@ -103,6 +106,27 @@ def _plain(text, rule, sequences=2, capacity=40, route="decode-step"):
 def _first(ids, ends):
     """The first position of ``ids`` that holds one of ``ends``, or ``None``."""
     return next((at for at, token in enumerate(ids) if token in ends), None)
+
+
+def _by_hand(prompt, ends, count):
+    """The rule written out by hand, on a session that keeps nothing out: ``count`` new tokens behind ``prompt``, each chosen
+    here, on the host, from the logits the session recorded -- the largest among the ids that are none of ``ends``, the
+    lowest id on a tie -- and fed to the next decode step.  ``(the logits of every new token as the head wrote them, the
+    id a choice among every id takes at each, the tokens)``."""
+    from model_samples import StopRule
+
+    engine = _plain(_text(()), StopRule((), max_new_tokens=count), sequences=1, capacity=int(prompt.numel()) + count)
+    engine.prefill([prompt])
+    others = [token for token in range(VOCAB) if token not in ends]
+    rows, best, tokens = [], [], []
+    for _ in range(count):
+        row = engine.record.logits[engine.record.count - 1, 0].clone()
+        values = row.float().tolist()
+        rows.append(row)
+        best.append(max(range(VOCAB), key=lambda token: (values[token], -token)))
+        tokens.append(max(others, key=lambda token: (values[token], -token)))
+        engine.step(torch.tensor([tokens[-1]], dtype=torch.int32))
+    return rows, best, tokens
 
 
 def test_the_rule_and_the_columns_a_forced_count_keeps_out_of_a_choice():
@@ -279,7 +303,10 @@ def test_a_forced_count_leaves_the_drafters_proposals_as_they_are_and_no_step_ke
     neither among them, equal to that run up to the first position where it chose one.  The drafter's proposals are not
     touched: its token choice is handed the very tensor its head returned, so it proposes that end token again, and the
     step that verifies it keeps nothing; every kept count is the greedy rule's on the recorded proposals and the
-    model's own choices.  The comparison with the plain run's decode steps holds, which chose the same way."""
+    model's own choices.  The comparison with the plain run's decode steps holds, which chose the same way.
+
+    The seeded drafter proposes the model's own choice in no row of this run, so every kept count here is 0 whatever
+    its proposals are read from; the counts of a drafter that agrees with the model are held by the next test."""
     import serving_options
     from model_samples import Session, StopRule, sampling, tie_out
     from model_samples.qwen_dense import QwenDenseDrafter
@@ -344,6 +371,69 @@ def test_a_forced_count_leaves_the_drafters_proposals_as_they_are_and_no_step_ke
     checks = tie_out.speculative_checks(session, plain)
     assert checks.ok, checks.text()
     assert bool(torch.isfinite(record.logits[: record.count].float()).all())
+
+
+def test_the_kept_counts_of_a_forced_run_are_those_of_a_drafter_whose_proposals_are_not_touched(monkeypatch):
+    """A drafter that agrees with the model, 3 draft tokens: it lists every id, and the tap of its passes hands its token
+    choice, as its head's logits, the model's own logits of the new token the pass predicts -- so it proposes what a
+    choice among every id takes there, an end token included.  The schedule: of the answer of a choice among every id,
+    ``answer[6]`` is the second draft of the second step and ``answer[7]`` its third; each in turn is the end token.  The
+    forced run makes the tokens of the rule written out by hand, and its drafter proposes, draft by draft, the id a
+    choice among every id takes.  The step that verifies the proposed end token keeps the drafts in front of it and none
+    from it on -- its kept count is the index of that proposal, 1 and 2 -- and the model's own token stands in its
+    place; every other step keeps all 3.  A drafter whose proposals had the end tokens kept out would propose the
+    model's token there, and every step would keep 3."""
+    import serving_options
+    from model_samples import Session, StopRule, sampling
+    from model_samples.qwen_dense import QwenDenseDrafter
+
+    sample = _sample_script(monkeypatch)
+    drafted = 3
+    prompt = _prompts(_text(()), 1)[0]
+    fed = int(prompt.numel())
+
+    def run(end, rows):
+        text = _text((end,))
+        rule = StopRule(text.eos_ids, force_tokens=NEW)
+        model = _tiny_model()
+        common = dict(sequences=1, stack="reference", device="cpu", capacity=fed + NEW + drafted, end_tokens_out=rule.end_tokens_out)
+        plain = Session(model, text, **common)
+        session = Session(model, text, share=plain, draft_tokens=drafted, drafter=QwenDenseDrafter.seeded(model, rows=VOCAB), **common)
+        plain.plan_table([session])
+        plain.load()
+        session.load()
+        assert session.kept_out[0].nonzero().flatten().tolist() == [end], "the column of the model's token choice"
+        assert session.draft_weights.head_ids.tolist() == list(range(VOCAB)), "the drafter lists every id: column = id"
+
+        def tap(name, index, block, operands):
+            out = block(*operands)
+            if name == "draft.head":  # pass ``index`` of a step predicts the new token ``index + 1`` behind the one the run kept last
+                out = rows[session.state.position - fed + 1 + index].to(out.dtype).reshape(out.shape)
+            return out
+
+        session.draft_tap = tap
+        produced, kept, _ = sample._speculate(session, text, rule, prompt, sampling, None, serving_options.TextSink(), traced=False, later=[])
+        session.draft_tap = None
+        record = session.record
+        assert record.count == len(kept)
+        return produced, kept, record.proposals[: record.count, 0].tolist(), [record.outputs[step].tolist() for step in range(record.count)]
+
+    _, _, answer = _by_hand(prompt, (), NEW)
+    for at, step, draft, by_hand in ((6, 1, 1, [3, 1, 3, 3]), (7, 1, 2, [3, 2, 3])):
+        end = answer[at]
+        rows, best, tokens = _by_hand(prompt, (end,), NEW + drafted)  # the passes of the last step predict up to 3 tokens past the count
+        assert tokens[:at] == answer[:at] and [i for i, token in enumerate(best) if token == end] == [at], "the schedule: the end token leads once, there"
+        starts = [1 + sum(count + 1 for count in by_hand[:s]) for s in range(len(by_hand))]  # the new token the first draft of a step predicts
+        assert starts[step] + draft == at, "the schedule: that token is draft 1 / draft 2 of the second step"
+        # the list by hand is the greedy rule on the rule's own tokens: a draft is kept while a choice among every id takes the rule's token
+        assert by_hand == [next((j for j in range(drafted) if best[n + j] != tokens[n + j]), drafted) for n in starts]
+
+        produced, kept, proposals, own = run(end, rows)
+        assert produced == tokens[:NEW] and end not in produced, "the tokens of the rule written out by hand, with no end token among them"
+        assert kept == by_hand, "the kept counts of a drafter whose proposals are not touched"
+        assert proposals == [best[n : n + drafted] for n in starts], "every proposal is what a choice among every id takes at its position"
+        assert proposals[step][draft] == end and kept[step] == draft, "the proposed end token is not kept, and the drafts in front of it are"
+        assert own[step][draft] == tokens[at] != end, "the model's own token stands in its place"
 
 
 def test_nothing_changes_where_no_count_is_forced(monkeypatch, capsys):

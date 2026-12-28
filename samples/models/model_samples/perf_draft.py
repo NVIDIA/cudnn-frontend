@@ -302,7 +302,9 @@ def statistics_of(timed: Sequence[Request], drafted: int, rate_missing: str, rou
 def screen(data: dict, unwritten: str = "") -> List[str]:
     """The screen of a run, rendered from the data the report file holds and from nothing else: at most ``perf.WIDTH``
     characters a line.  Every time of a reduced model carries ``reduced model:``, and such a run prints no rate.
-    ``unwritten``: why the run could not write that file.  ``ValueError`` for the data of a file of another schema."""
+    ``unwritten``: why the run could not write that file.  ``ValueError`` for the data of a file of another schema.  A
+    file of this schema without ``protocol.stop_rule`` was written before the field existed, by a run that ignored the
+    end token: its protocol line says so."""
     found = data.get("schema") if isinstance(data, dict) else None
     if found != SCHEMA:
         raise ValueError(f"a report file of schema {found!r} is not read by this version of the performance mode with draft tokens, which writes {SCHEMA!r}")
@@ -323,7 +325,8 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     seen = f"other compute processes: {observe.others_text(data['observation'])}"
     lines += packed("GPU", [f"{gpu['name']}, compute capability {gpu['compute_capability']}, {gpu['sm_count']} SMs", seen], 12)
     lines += packed("", [f"clocks observed: {observe.clocks_text(data['observation'])}", observe.host_text(data["observation"])], 12)
-    timed = f"timed {protocol['new_tokens']} new tokens x {protocol['timed_requests']} requests, {perf.STOP_WORDS[protocol['stop_rule']]}"
+    stop = perf.STOP_WORDS[protocol.get("stop_rule", perf.IGNORED)]  # a file from before the field: a run that ignored the end token
+    timed = f"timed {protocol['new_tokens']} new tokens x {protocol['timed_requests']} requests, {stop}"
     captured = protocol["launch_path"] == "captured"
     path = "both parts of a step replayed, no block call from Python" if captured else "launched from Python, not captured"
     lines += packed("protocol", [f"warm-up {protocol['warmup_new_tokens']} new tokens", timed, path], 12)

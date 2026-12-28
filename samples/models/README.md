@@ -550,7 +550,8 @@ and are usage errors by their own sentences; a flag of the mode without `--perf`
 The drafter's proposals are not touched: its token choice reads its head's logits as they are. A proposal may be an
 end token; the model never chooses one, so the step that verifies it keeps nothing from that proposal on. The report
 says which rule the run decoded under in `protocol.stop_rule`, with the value of the plain mode's report: `forced, end
-tokens kept out of the token choice`.
+tokens kept out of the token choice`. A file of this mode from before that field existed holds none: it is of a run
+that ignored the end token, and the protocol line of its screen says so.
 
 **The rate.** The decode rate of a request is its new tokens behind the first divided by the time from the host
 read of the first new token to the host read of its last step; the run's rate is formed from the median of that time
