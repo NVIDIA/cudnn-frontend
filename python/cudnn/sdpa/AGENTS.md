@@ -277,6 +277,10 @@ from whatever GPU you have.**
 - A dtype transfer (`DTYPE_TRANSFERS`) is gated against its twin: a changed cell above 1.10 passes when its regret is
   within 1.10x of the same cell's regret in the source dtype, which is timed in the same holdout. Detector: the score
   prints each changed cell beside its twin's regret.
+- Transfers (`PART_TRANSFERS`, `DTYPE_TRANSFERS`) lend by study id. A refit that replaces a lent entry moves the replaced
+  entry to `TRANSFER_RETAINED`, unless the borrower is timed and the new study is added to the transfer. Detector:
+  `benchmark/placement_gen/transfer_drift.py origin/develop` reports 0 changed borrowers;
+  `test_replacing_a_lent_entry_drops_its_borrowers_unless_retained`.
 - A split-chooser fit times every split `split_kv_candidates` can return, then runs the real-path check (new vs
   committed chooser on fresh cases) before commit.
 - Keep refinements local; an unqualified new class gets no entry. Check both sides of the first tile boundary
