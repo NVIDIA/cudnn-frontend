@@ -12,6 +12,9 @@ from frost_test_utils import requires_dsl
 
 _ENGINE = "sdpa_bwd_sm100_d256_fp8"
 _CCS = ((10, 0), (10, 3))
+_E4, _E5 = fp8.cudnn.data_type.FP8_E4M3, fp8.cudnn.data_type.FP8_E5M2
+# (Q/K/V/O, dO) payloads beyond uniform E4M3: uniform E5M2 and HYBRID (E5M2 dO, so dS rounds to E5M2).
+_PAYLOADS = {"e5m2": (torch.float8_e5m2, torch.float8_e5m2), "hybrid": (torch.float8_e4m3fn, torch.float8_e5m2)}
 
 pytestmark = [
     pytest.mark.L0,
@@ -34,7 +37,9 @@ def row(monkeypatch):
     "kwargs",
     [
         dict(left_bound=127),
-        dict(fp8=fp8.cudnn.data_type.FP8_E5M2),
+        dict(fp8=_E5, do_dtype=_E4),
+        dict(o_dtype=_E5, do_dtype=_E5),
+        dict(do_dtype=_E5, left_bound=127),
         dict(bottom_right=True),
         dict(right_bound=4),
         dict(padded=True),
@@ -42,7 +47,7 @@ def row(monkeypatch):
         dict(d=192),
         dict(stride_fn=fp8._bhsd),
     ],
-    ids=["window", "e5m2", "bottom-right", "right-band", "padded", "sink", "d192", "bhsd"],
+    ids=["window", "e5m2-q-e4m3-do", "hybrid-e5m2-o", "hybrid-window", "bottom-right", "right-band", "padded", "sink", "d192", "bhsd"],
 )
 def test_unsupported_graphs_decline(row, monkeypatch, kwargs):
     kwargs = {"d": 256, **kwargs}
@@ -68,6 +73,38 @@ def test_graph_numerics(row, dtype, shape):
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float16, torch.bfloat16], ids=["e4m3", "fp16", "bf16"])
 def test_replay_batch_and_golden(row, dtype):
     d512_checks._check_replay_batch_and_golden(row, dtype)
+
+
+@pytest.mark.parametrize(
+    "engine, d, d_v",
+    [
+        ("sdpa_bwd_d512_fp8", 256, None),
+        ("sdpa_bwd_d512_fp8", 512, None),
+        ("sdpa_bwd_sm100_d192_fp8", 192, 128),
+        ("sdpa_bwd_sm100_d128_fp8_pair", 128, None),
+        ("sdpa_bwd_sm100_d128_fp8_accumulation", 128, None),
+    ],
+)
+def test_hybrid_is_served_only_by_this_row(row, monkeypatch, engine, d, d_v):
+    reason = fp8._decline_reason(monkeypatch, engine=engine, cc=torch.cuda.get_device_capability(), d=d, d_v=d_v, causal=False, do_dtype=_E5)
+    assert reason is not None, engine
+
+
+@pytest.mark.parametrize("payload", list(_PAYLOADS))
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e5m2], ids=["bf16", "e5m2"])
+@pytest.mark.parametrize("shape", [(256, 256, 2, 2, False), (257, 129, 2, 1, True)], ids=["mha-full", "gqa-causal-tail"])
+def test_e5m2_payload_numerics(row, payload, dtype, shape):
+    sq, sk, hq, hk, causal = shape
+    q_dtype, do_dtype = _PAYLOADS[payload]
+    run = row._run_fp8(sq=sq, skv=sk, hq=hq, hkv=hk, causal=causal, grad_dtype=dtype, runs=2, ws_poison=255, input_dtype=q_dtype, do_dtype=do_dtype).check()
+    assert run.graph.selected_engine.name == _ENGINE
+    for name in run.outs[0]:
+        assert torch.equal(run.outs[0][name].view(torch.uint8), run.outs[1][name].view(torch.uint8)), name
+
+
+@pytest.mark.parametrize("payload", list(_PAYLOADS))
+def test_e5m2_payload_replay_batch_and_golden(row, payload):
+    d512_checks._check_replay_batch_and_golden(row, torch.bfloat16, payload_dtypes=_PAYLOADS[payload])
 
 
 def _negative_scores(randn):
