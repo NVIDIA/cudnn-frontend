@@ -5899,7 +5899,7 @@ def test_gdp_call_invariant_plans_refuse_an_output_of_another_element_type_befor
     """Every ``call_invariant`` plan holds the buffer bound to ``O`` to the type the kernels write, q's, whatever
     type the graph gives the port, under bfloat16 rows and under float16 rows.  On the untyped ``O`` that
     ``graph.gdp`` returns, a buffer of the other 16-bit float type or of int16 and a bare address, which states no
-    type, raise by name before a kernel runs, as a torch tensor, a DLPack object and an array interface object, on
+    type, raise by name before a kernel runs, as a torch tensor, a DLPack object and (float16) an array interface object, on
     a freshly built graph and on one that has run.  So does every buffer on an ``O`` declared in the other 16-bit
     type on its port (the pack reads a 16-bit buffer as the port's type), a float32 buffer on an ``O`` declared in
     q's type, and a float32 buffer or a bare address on a typed graph context, which gives the port float32.  The
@@ -5950,9 +5950,9 @@ def test_gdp_call_invariant_plans_refuse_an_output_of_another_element_type_befor
     none = " (the pack reads no element type from its producer)"
     forms = list(producers) if other is torch.float16 else ["torch", "dlpack"]  # no array interface spells bfloat16
     untyped = [(other, kind, f", not {named(other)}") for kind in forms]
-    untyped += [(torch.int16, "torch", ", not a 16-bit type"), (torch.int16, "dlpack", none), (rows, "address", none)]
+    untyped += [(torch.int16, "torch", ", not int16"), (torch.int16, "dlpack", none), (rows, "address", none)]
     as_other = [(dtype, kind, f", not {named(other)}") for dtype in (other, rows) for kind in ("torch", "dlpack")]
-    as_q = [(torch.float32, "torch", ", not float32")]
+    as_q = [(torch.float32, kind, ", not float32") for kind in ("torch", "dlpack")]
     on_context = [(torch.float32, "torch", ", not float32"), (rows, "address", ", not float32")]
     fresh = lambda **how: lambda: redeclared_gdp_graph(held, **how)[:2]  # noqa: E731
 
@@ -5962,14 +5962,15 @@ def test_gdp_call_invariant_plans_refuse_an_output_of_another_element_type_befor
             views[name].copy_(first) if first is not None else views[name].fill_(9.0)
         return {name: store.clone() for name, store in stores.items()}
 
-    def refusals(stage, target, cells):
+    def refusals(stage, target, cells, remedy=False):
         kept = reset()
         for dtype, kind, stated in cells:
             store, view = guarded(torch.ones(o_shape, dtype=dtype, device="cuda"))
             was = store.clone()
             bound = int(view.data_ptr()) if kind == "address" else producers[kind](view)
-            with pytest.raises(ValueError, match=re.escape(f"O must have q's element type, {named(rows)}{stated}")):
+            with pytest.raises(ValueError, match=re.escape(f"O must have q's element type, {named(rows)}{stated}")) as refused:
                 execute_redeclared(*target(), {**views, "O": bound})
+            assert (f"declare O as {named(rows)} on the port" in str(refused.value)) == remedy, f"{stage}: {refused.value}"
             assert not launched, f"{stage}, O as {dtype} through {kind}: a launch ran"
             assert_bitwise(f"{stage}: the buffer bound as O ({dtype}, {kind}) and the elements around it", store, was)
             for name, kept_store in kept.items():
@@ -5979,6 +5980,7 @@ def test_gdp_call_invariant_plans_refuse_an_output_of_another_element_type_befor
         kept = reset()
         execute_redeclared(*target, bound)
         assert launched, stage
+        assert o is None or bool((views["O"] == 9.0).all()), f"{stage}: the buffer that was not bound changed"
         launched.clear()
         for name in wrote:
             got = o.view(rows) if o is not None and name == "O" else views[name]
@@ -5991,9 +5993,9 @@ def test_gdp_call_invariant_plans_refuse_an_output_of_another_element_type_befor
     served("the graph as the call declares it", built, views)
     served("O as a DLPack object", built, {**views, "O": producers["dlpack"](views["O"])})
     refusals("a graph that has run", lambda: built, untyped)
-    refusals("O declared in the other 16-bit type on its port", fresh(types={"O": on_port[other]}), as_other)
+    refusals("O declared in the other 16-bit type on its port", fresh(types={"O": on_port[other]}), as_other, remedy=True)
     refusals("O declared in q's type on its port", fresh(types={"O": on_port[rows]}), as_q)
-    refusals("a typed graph context", fresh(typed=True), on_context)
+    refusals("a typed graph context", fresh(typed=True), on_context, remedy=True)
     served("a typed graph context, O in q's type", fresh(typed=True)(), views)
     as_declared = fresh(types={"O": on_port[rows]})
     cast_store, cast = guarded(torch.ones(o_shape, dtype=other, device="cuda"))

@@ -38,7 +38,10 @@ TMA_PORTS = frozenset({"q", "k", "v", "O", "dO", "dQ", "dK", "dV", "state_checkp
 
 
 def type_name(code_bits) -> str:
-    return DTYPE_NAMES.get(tuple(code_bits)) or f"a {code_bits[1]}-bit type (DLPack code {code_bits[0]})"
+    code, bits = code_bits
+    if (code, bits) in DTYPE_NAMES:
+        return DTYPE_NAMES[(code, bits)]
+    return f"{('int', 'uint')[code]}{bits}" if code in (0, 1) else f"a {bits}-bit type of DLPack code {code}"
 
 
 def dense_rows(t) -> bool:
@@ -188,8 +191,8 @@ class CompiledGdn:
     of the long size the tokens behind the open block run the carried chain instead.  A GDP plan is built only for
     operands declared as one call's (``forward_operand_refusal``); on every ``call_invariant`` plan ``run`` refuses an
     operand of another shape than the plan's (a slot or span call: ``slot_call_refusal``), and ``check_producers``
-    an ``O`` the pack reads in another element type than q's, whatever type its port carries, another element type of an operand
-    on these plans and on the anchored ones, and shape overrides that change a shape.
+    an ``O`` the pack reads in another element type than q's, whatever type its port carries, another element type
+    of an operand on these plans and on the anchored ones, and shape overrides that change a shape.
     A GDN plan that overwrites its initial state, without a context port and without ``batch_invariant``, carries the
     length-rule chain group only where ``chain_group_pays``, and keeps a chain, whole-batch or tail, only where ``chain_pays``
     against the scheme it would run instead; a whole-batch chain whose scheme below would carry the chain group stays."""
@@ -1029,7 +1032,8 @@ class CompiledGdn:
         bound = tuple(native.dtype(slots[self.index_o]))  # the launch takes the bound type as the output's
         if bound != self.o_type:
             got = f", not {type_name(bound)}" if bound[1] else NO_TYPE
-            fix = f" (O's port carries {type_name(self.o_port)}: declare O in q's type or leave it untyped)" if self.o_port not in ((0, 0), self.o_type) else ""
+            as_port = bound[1] and bound == self.o_port
+            fix = f" (the pack reads it as the type O's port carries: declare O as {type_name(self.o_type)} on the port)" if as_port else ""
             raise ValueError(f"{self.plan_name}: O must have q's element type, {type_name(self.o_type)}{got}{fix}")
         overridden = variant_pack.overridden
         if not (self.checks_shapes or overridden):
@@ -1037,7 +1041,7 @@ class CompiledGdn:
         described = variant_pack.graph_described
         for name, index, _, kind in self.typed_ports:
             slot = slots[index]
-            if kind == (0, 0) or name in ("O", "train_states") or slot in described:  # O is held above, the others by run
+            if kind == (0, 0) or name in ("O", "train_states") or slot in described:  # both held above; a described buffer has the declared type
                 continue
             bound = tuple(native.dtype(slot))
             if bound[1] != kind[1] or (kind[0] >= 0 and bound != kind):  # width alone where no type is held
