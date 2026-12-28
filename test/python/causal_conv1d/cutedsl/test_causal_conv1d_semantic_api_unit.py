@@ -757,7 +757,8 @@ def test_every_other_layout_stays_off_the_native_route(monkeypatch, case):
     if case == "pitch-not-a-multiple-of-eight":
         x, weight = _pitched_operands(batch=2, pitch=20)
     elif case == "pitch-under-the-channel-count":
-        rows = torch.randn(2, 5 * 8 + 16).to(torch.bfloat16).as_subclass(_OnDevice).as_strided((2, 5, 16), (56, 8, 1))
+        # Rows of 16 channels that stand 8 elements apart, the batch axis continuing that pitch: they overlap.
+        rows = torch.randn(9 * 8 + 16).to(torch.bfloat16).as_subclass(_OnDevice).as_strided((2, 5, 16), (40, 8, 1))
         x = rows.transpose(1, 2)
     elif case == "batch-axis-off-the-pitch":
         x = torch.randn(2, 6, 24).to(torch.bfloat16).as_subclass(_OnDevice)[:, :5, :16].transpose(1, 2)
