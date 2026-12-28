@@ -943,6 +943,10 @@ TRANSFER_RETAINED: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
         "ge", 35.357, "sm80_paged_d256_v7_pcie_20261118", "cost", ("ge", 6.5, "q")
     ),
+    # sm107_d128_q1_window_mtp_verify_20261228 (Rubin bf16 only) replaced this; f16 (DTYPE_TRANSFERS) borrowed it.
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", True): Entry(
+        "ge", 5.292, "sm107_d128_window_mtp_verify_20261118", "tiles"
+    ),
 }
 """Base-part classes whose transfer borrowers (a part transfer or a dtype transfer) keep the entry they were validated with, after a
 later study timed on the base part alone replaced it there."""
@@ -1630,12 +1634,18 @@ TABLE: Dict[Tuple, Entry] = {
     # study sm107_d128_window_mtp_verify_20261118 (Rubin, cuDNN 9.30.0.8; windowed paged d128 spec-decode verify priced at the 104th
     # commit's split; 1200 train cells at groups 2-16, windows 128-2048; 84 holdout cells at fresh head pairs and windows 256 / 1024, scored
     # once): groups the row packs whole lead from 2^10.8 query rows on the tile (holdout 0.733) and 2^5.3 parallel tiles off it (0.271).
-    # Partial packs keep the backend; the MTP twin failed its holdout (1.557), so the 91st commit's MTP entries stay
+    # Partial packs keep the backend; the MTP twin failed its holdout (1.557), so the 91st commit's MTP entries stay.
+    # study sm107_d128_q1_window_mtp_verify_20261228 (208-SM Rubin, cuDNN 9.30.0.38 fit, 9.29.0.40 scored; 9.24 builds no backend plan here; paged
+    # d128 GQA windowed verify and MTP, page 16, groups that divide the tile, windows 128-2048; 160 train cells per family, 32-cell holdouts at
+    # fresh head pairs, then 48 more at groups 3 / 5 / 6 / 7, scored once per backend): verify off the tile leads (holdout 0.82-0.87 of
+    # the old default, worst 1.31) and so does MTP off the tile (0.75-0.78, worst 1.01). Verify on the tile keeps the older entry: a
+    # group-6 cell (8 x 24/4 heads, 8 rows, 128k keys, window 512) runs FROST 1.39x the backend. The MTP on-tile side and the dense
+    # single-row decode family failed or had no changed holdout cell and get no entry.
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", False): Entry(
         "ge", 10.792, "sm107_d128_window_mtp_verify_20261118", "rows"
     ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", True): Entry(
-        "ge", 5.292, "sm107_d128_window_mtp_verify_20261118", "tiles"
+        "always", None, "sm107_d128_q1_window_mtp_verify_20261228"
     ),
     # study rubin_paged_thd_pack_v4_20261202 (208-SM Rubin, cuDNN 9.30.0.17; the inference benchmark's paged context graph (THD Q, keyed
     # `prefill_thd`; dense-Q prefill and verify keep the `prefill` entries),
@@ -1699,11 +1709,9 @@ TABLE: Dict[Tuple, Entry] = {
         "le", 5.5, "sm107_window_gaps_20261118", "q"
     ),
     # (128, 128) mtp paged window gqa on the tile: retired; the SM107 hand rule decides it (sm107_d128_window_mtp_v4_20261118).
-    # (128, 128) mtp paged window gqa off the tile: study sm107_d128_window_whole_pack_20261205 (Rubin 204 SMs, cuDNN 9.30.0.21; every
-    # GQA group packed whole; 960 train cells at groups 2-16, windows 128-2048; 100 holdout cells at fresh head pairs and windows 256 /
-    # 768 / 1536, scored once): 8 changed holdout cells at 0.397 of the default, worst 0.801. The on-tile twin had no feasible rule.
+    # (128, 128) mtp paged window gqa off the tile: study sm107_d128_q1_window_mtp_verify_20261228 (above).
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", True): Entry(
-        "ge", 9.696, "sm107_d128_window_whole_pack_20261205", "rows"
+        "always", None, "sm107_d128_q1_window_mtp_verify_20261228"
     ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "mtp", "paged", "window", False, "gqa", False): Entry("always", None, "sm107_window_gaps_20261118"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "mtp", "paged", "window", False, "gqa", True): Entry("always", None, "sm107_window_gaps_20261118"),

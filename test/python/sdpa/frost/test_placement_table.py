@@ -503,6 +503,7 @@ def test_sm107_f16_borrows_the_transferred_studies():
             continue
         twin = key[:2] + ("f16",) + key[3:]
         assert twin not in pt.TABLE, key  # f16 answers only through the transfer
+        entry = pt.TRANSFER_RETAINED.get(key, entry)  # a class refit on bf16 alone lends the entry the transfer validated
         kept = key[4].startswith("prefill") and (key[3], key[5]) in excluded
         lends = entry.study in studies and not kept and key[4] in phases.get(entry.study, {key[4]})
         assert (pt._class_entry(twin) is entry) == lends, key
