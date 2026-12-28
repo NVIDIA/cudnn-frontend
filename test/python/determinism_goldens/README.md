@@ -30,7 +30,7 @@ the host's `log` rounds differently between CPUs: a first recording of these cas
 other output bytes with it) on Intel Xeon 8570 hosts than on AMD EPYC 9124 / 9335 hosts. The runtime key holds no
 host field, so a record made from such inputs fails as a mismatch, instead of skipping, on a host with the same GPU
 and software and another CPU. Every committed linear-attention record made through `gen_gates` (`gdp`, `kda`, `gdn2`,
-`gdn`) carries this; it is left as it is here, and no default-form record (`gdp-fprop`, `gdp-bprop`) is added for the
+`gdn` and any other family it serves) carries this; it is left as it is here, and no default-form record (`gdp-fprop`, `gdp-bprop`) is added for the
 runtimes below. The new cases redraw every hashed operand from `torch.rand` and separately rounded operations
 (`golden_samples`, `block_model`: no `randn`, `log` or host-side norm), checked on the two AMD and two Intel CPU
 models of the nodes below; a host that is not x86-64 was not tried.
@@ -41,7 +41,9 @@ Records, sixteen files each: `490be6607fba271d` (B100, driver API 13.4), `c229b2
 six runtimes hold the same hashes for every input and every output of every case.
 
 Commands (from `test/python`): record `CUDNN_DETERMINISM_RECORD=<new dir> pytest -m L0 linear_attention/frost/test_gdp_determinism.py -k golden`,
-then twice in fresh processes `CUDNN_DETERMINISM_GOLDENS=<new dir>` with the same selection; strict
+then twice in fresh processes `CUDNN_DETERMINISM_GOLDENS=<new dir>` with the same selection (18 cases: the selection
+includes the default form's `test_golden[fprop]` / `[bprop]`, whose two files were recorded and not committed, see
+above; the R100 216-SM record run selected the sixteen new cases only); strict
 `CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" pytest -m L0 linear_attention/frost/test_gdp_determinism.py -k "golden and (call_invariant or block)"`,
 twice in fresh processes with an empty kernel cache; whole file `pytest -m L0 linear_attention/frost/test_gdp_determinism.py`.
 
@@ -59,7 +61,8 @@ the new cases skip at the lookup after every check in front of it passed (B100 b
 216 SMs, before its record was added: 16 failed under the strict form, 18 skipped in the whole file). The runs loaded
 this change's test files over a 1.36.0 package built from `develop` (`36ce689f7`). Not covered: 24 heads on the two
 cases past 8192 tokens (two heads keep them cheap), the block's `open_chunk` rows, its window and span calls, its
-`saved` record and its calls on rows of the long size, FP16; the window record does not compare the pool and headers
+`saved` record and its calls on rows of the long size, a write of zeros to the block's unused slot (its buffers start
+at zero), FP16; the window record does not compare the pool and headers
 with another path. Unsupported: the backward (declined), window calls on rows of the long size (declined), SM90.
 
 ### SM100 / SM103 / SM107 paged D128 FP8 64-row in-launch reduction (2026-12-26 PT)
