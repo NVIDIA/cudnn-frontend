@@ -2002,7 +2002,9 @@ def test_b200_paged_d128_long_prefix_stays_inside_its_study(over):
 
     values = dict(b=4, h_q=64, s_q=3000, s_kv=8192, max_total_seq_len_q=None)
     values.update(over)
-    assert not placement._sm100_paged_d128_prefix(_sm100_paged_prefix(128, values.pop("h_q"), 8, **values))
+    h_q = values.pop("h_q")
+    facts = _sm100_paged_prefix(128, h_q, 8, **values)
+    assert not placement._sm100_paged_d128_prefix(facts)
 
 
 @pytest.mark.host_only(100)
