@@ -503,12 +503,14 @@ def test_a_run_of_a_benchmark_card_with_draft_tokens_times_every_prompt_of_the_c
     steps it took: tokens a step AND ms a step, which the count of new tokens alone does not give.  The cell's statistic
     is formed from those spans, the rate from it.  The new tokens of a timed request are those of its own prompt: three
     prompts make three lists, and with the cell's prompts in another order every list follows its prompt.  A prompt
-    whose rounds kept other counts fails the run's second statement, and the rate with it."""
+    whose rounds made other tokens fails the run's second statement, and the rate with it; so does one whose rounds made
+    the same tokens and kept other counts, by that reason.  The observation of the GPU and the launch path are formed
+    over every timed request of the cell, not the first prompt's alone."""
     import hashlib
     import statistics
 
     import benchmark_card
-    from model_samples import perf, perf_draft, sampling
+    from model_samples import observe, perf, perf_draft, sampling
 
     first = torch.randint(0, 272, (4,), generator=torch.Generator().manual_seed(1))  # the prompt of this module's session
     others = [torch.tensor([7, 8, 9]), torch.tensor([200, 100])]
@@ -533,7 +535,17 @@ def test_a_run_of_a_benchmark_card_with_draft_tokens_times_every_prompt_of_the_c
         section = lambda rounds, missing: resolved.timed_result(rounds, (271,), missing)
         return _mode(monkeypatch, directory, reduced=False, scheduled=False, further=made[1:], card=section, **more)
 
+    observed, section_of, paths, launch_path = [], observe.Observer.section, [], perf_draft.launch_path
+    monkeypatch.setattr(observe.Observer, "section", lambda self, requests: observed.append(list(requests)) or section_of(self, requests))
+    monkeypatch.setattr(perf_draft, "launch_path", lambda session, timed, forced: paths.append(list(timed)) or launch_path(session, timed, forced))
     outcome, said, events, report = run(tmp_path / "card")
+    monkeypatch.setattr(observe.Observer, "section", section_of)
+    monkeypatch.setattr(perf_draft, "launch_path", launch_path)
+    # the observation of the GPU is cut over every request behind the sampler's start, in the order they ran, and the launch path is counted
+    # over every timed request: two rounds of three prompts, not the two requests of the first prompt
+    (bounds,), (counted,) = observed, paths
+    assert [kind for kind, _, _ in bounds] == ["warm-up", *["timed"] * 6, "traced"] and [start for _, start, _ in bounds] == sorted(s for _, s, _ in bounds)
+    assert [made.kind for made in counted] == ["timed"] * 6 and len({id(made) for made in counted}) == 6
     timed = [("reset", False, False), ("timed", 13)]
     assert events == [("reset", False, False), ("warm-up", 5)] + timed * 6 + [("reset", False, True), ("traced", 13), ("trace", 4)], "two rounds of three"
     written = report.read_text()
@@ -607,6 +619,30 @@ def test_a_run_of_a_benchmark_card_with_draft_tokens_times_every_prompt_of_the_c
     one, two, three = section["prompts"]
     assert not two["rounds_agree"] or two["steps"][0] != two["steps"][1], "other tokens, or the same tokens in other steps"
     assert one["rounds_agree"] and three["rounds_agree"] and one["steps"] == [own, own] and three["steps"] == [third, third]
+
+    # a step of the third prompt's second round keeps FEWER drafted tokens than the comparison gave: the tokens are the same, in one step
+    # more -- its rounds made one list of tokens and kept two lists of counts, and the statement fails by that reason
+    del calls[:]
+    before = warm + (own + second + third) + own + second  # the calls in front of that request: the warm-up, round one, two prompts of round two
+    lowered = []
+
+    def fewer(window, greedy):
+        calls.append(1)
+        kept = sampling.accepted(window, greedy)
+        if before < len(calls) <= before + third and kept and not lowered:
+            lowered.append(len(calls))
+            return kept - 1
+        return kept
+
+    slower, said_slower, _, slower_report = run(tmp_path / "fewer", accepted=fewer)
+    checks = json.loads(slower_report.read_text())
+    assert lowered, "a step of that request kept a drafted token"
+    assert not slower.passed and checks["checks"]["timed_requests"] == "FAIL (prompt 3 of the cell, its rounds, kept counts)"
+    reason = "not printed: the timed requests of one prompt did not keep one list of counts"
+    assert checks["statistics"]["decode_rate"]["reason"] == reason and f"decode rate           {reason}" in said_slower
+    section = checks["benchmark_card"]
+    assert [prompt["rounds_agree"] for prompt in section["prompts"]] == [True, True, True], "one list of tokens per prompt: the counts alone differ"
+    assert section["prompts"][2]["steps"] == [third, third + 1] and (section["tokens_per_second"], section["reason"]) == (None, reason)
 
 
 def _sample_script(monkeypatch):

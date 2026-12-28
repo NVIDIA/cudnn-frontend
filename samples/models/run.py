@@ -317,14 +317,20 @@ def _perf_limit(args, request, prompt_tokens: int) -> list:
     """The longest request of a run of the performance mode (``_perf_longest``) -- the prompt, the first new token and that
     request's forced steps -- held against ``--max-model-len`` in the mode's own words (``ValueError``: which request is
     the longest, and every count to take lower).  Returns the line a run prints for a request body whose own limit does
-    not apply, in a list, or no line."""
+    not apply, in a list, or no line.  Of a run of a benchmark card the steps of a timed request are the cell's count
+    less one, which ``--perf-steps`` does not name beside a card: the sentence names the cell, and offers a lower
+    ``--perf-warmup`` where that alone fits the run and the context length otherwise."""
     steps, flag, longest = _perf_longest(args)
     room = args.max_model_len - prompt_tokens - 1
     if room < steps:
         over = [name for name, count in (("--perf-steps", args.perf_steps), ("--perf-warmup", args.perf_warmup)) if count > room]
         fewer = f"take {' and '.join(over)} {room:,} or fewer, or " if room >= 2 else ""  # a timed request has at least 2 steps
+        counted = f"{flag} {steps:,}"
+        if args.benchmark is not None:  # the cell names the count: no flag lowers it
+            fewer = "" if "--perf-steps" in over else fewer
+            counted = counted if flag == "--perf-warmup" else f"the {steps:,} steps behind it of the cell's {steps + 1:,} new tokens"
         raise ValueError(
-            f"{request.shown}: {prompt_tokens:,} prompt tokens, the first new token and {flag} {steps:,} ({longest}, the longest request of "
+            f"{request.shown}: {prompt_tokens:,} prompt tokens, the first new token and {counted} ({longest}, the longest request of "
             f"this run) are {prompt_tokens + 1 + steps:,} positions and --max-model-len is {args.max_model_len:,}; {fewer}raise --max-model-len"
         )
     beside = f"does not apply beside --perf, which decodes --perf-steps {args.perf_steps:,} forced steps behind the first new token"
@@ -539,7 +545,8 @@ def _plain_run(args) -> int:
                 _say(f"{TAG} {note}")
             return model_samples.StopRule(text.eos_ids, max_new_tokens=args.force_tokens, force_tokens=args.force_tokens)
         flag = args.max_new_tokens if args.limit_given else None
-        limit, note = serving_options.new_tokens(request, prompt_tokens, args.max_model_len, flag, args.force_tokens, args.limit_flag)
+        of_cell = args.benchmark is not None  # the forced count is the cell's: an error names the cell, not a flag the card refuses
+        limit, note = serving_options.new_tokens(request, prompt_tokens, args.max_model_len, flag, args.force_tokens, args.limit_flag, of_cell=of_cell)
         if note:
             _say(f"{TAG} {note}")
         return model_samples.StopRule(text.eos_ids, max_new_tokens=limit, force_tokens=args.force_tokens)
@@ -1197,8 +1204,9 @@ def _draft_run(args) -> int:
             flag = args.max_new_tokens if args.limit_given else None
             # a verify step writes a row for every drafted token: the last step of a request writes drafted - 1 rows behind its last new
             # token, and the limit of new tokens is held against the context length together with them
+            of_cell = args.benchmark is not None  # the forced count is the cell's: an error names the cell, not a flag the card refuses
             limit, note = serving_options.new_tokens(
-                request, int(ids.numel()), args.max_model_len, flag, args.force_tokens, args.limit_flag, reserve=drafted - 1
+                request, int(ids.numel()), args.max_model_len, flag, args.force_tokens, args.limit_flag, reserve=drafted - 1, of_cell=of_cell
             )
             if note:
                 _say(f"{DRAFT_TAG} {note}")

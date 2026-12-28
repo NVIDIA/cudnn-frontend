@@ -664,7 +664,10 @@ sentence.
 
 **The file** (format `model-sample-benchmark-card/1`). Every field is required unless it says optional; a field that
 is missing and a field the format does not have are both errors that name it -- nothing in a card is ignored, because
-a field one reader skipped is a benchmark two readers do not share.
+a field one reader skipped is a benchmark two readers do not share. What two JSON readers take differently is refused
+the same way, by name: a name written twice in one object (one reader keeps the first, another the last), `NaN`,
+`Infinity` and a number beyond a 64-bit float (none is a JSON value), and text of a prompt that has no UTF-8 bytes --
+an escape of half a surrogate pair -- over which no digest can be formed.
 
 ```
 {"format": "model-sample-benchmark-card/1",
@@ -687,12 +690,19 @@ family README), so a result records the template options as run. `draft_list` na
 file beside the card under a plain file name, with the SHA-256 of that file's bytes; a file of other bytes is not the
 card's list and is refused before anything is read of the checkpoint. A cell names a prompt once.
 
+`new_tokens` is **forced**: every request makes exactly that count of new tokens, and an end token does not end it.
+What a reader does with the end tokens while it forces a count -- decodes past one it chose, or keeps them out of
+the token choice -- is not named by a cell, and it changes the tokens a request makes. So a result states it: per
+prompt, whether an end id is among the new ids and where (`stop`), read from the ids and from nothing else, and the
+reader of results says it in every row. Two results of one cell digest that differ there decoded under two rules.
+
 **The digests** are lower-case hex SHA-256.
 
 | digest | formed over |
 |---|---|
 | card | the bytes of the file |
 | cell | the canonical JSON of the cell's definition: `{"format", "prompts", "new_tokens", "sampling", "draft_tokens", "draft_list_sha256", "statistic"}`, where `prompts` is the list of the cell's prompts written out in order, each `{"id", "messages", "chat_template_kwargs", "ids_sha256"}` (`{}` and `null` where the card leaves the optional fields out) and `draft_list_sha256` is the list's digest or `null`. Canonical: keys sorted, no white space (separators `,` and `:`), text as UTF-8 and not escaped |
+| prompt (on a reader's line of it) | the canonical JSON of the prompt written out as it stands in the cell's definition: `{"id", "messages", "chat_template_kwargs", "ids_sha256"}` |
 | ids of a prompt | its token ids, four bytes each, little-endian, in order |
 
 So a change of one field of a cell, or of a prompt it names, moves that cell's digest and no other cell's; white space
@@ -741,8 +751,35 @@ the same benchmark. `benchmark_card.protocol_lines(card, cell)` is the print of 
 both digests, every prompt with its digest, its template options and its pinned ids digest, the counts, the sampling,
 the draft tokens, and the statistics by name with their definitions. A second reader prints the same lines from the
 same file, and the two prints are compared before two results are; equal digests alone would not show that both
-derived the same counts. `benchmark_card.table(files)` reads results back: a result whose `benchmark_card` is `null`
-is labelled `DIAGNOSTIC`, results of one card are rows of one table, and results of two cards in one table are refused.
+derived the same counts. The lines, word for word, with what a reader derived in the place of each `<...>`:
+
+```
+benchmark card <name> (<format>) sha256 <card digest>
+cell <cell id> sha256 <cell digest>
+prompts: <count of prompts>, in this order, one request at a time
+  <prompt id>: <count of messages> message(s), sha256 <prompt digest>, chat_template_kwargs <template options>, ids_sha256 <pinned ids digest>
+new tokens of a request: <new_tokens>, forced (<new_tokens - 1> intervals behind the first)
+sampling: <sampling>
+draft tokens: <draft_tokens> a step, proposed from the list of sha256 <draft list digest>
+draft tokens: none (plain decode)
+statistic: <statistic>: <definition>
+```
+
+The line of a prompt, with its two leading spaces, is printed once per prompt of the cell, in the cell's order:
+`<prompt digest>` is the prompt's row of the digests table, `<template options>` the canonical JSON of its
+`chat_template_kwargs` (`{}` where the card leaves them out), and `<pinned ids digest>` the `ids_sha256` the card
+pins for it or the two words `not pinned`. Of the two `draft tokens` lines a cell with draft tokens prints the first
+and a cell without prints the second. The `statistic` line is printed once per statistic of a result, the one the
+cell names first -- so twice for `median_of_medians`, with `sum_of_spans` behind it -- and `<definition>` is the
+sentence of that statistic above.
+
+`benchmark_card.table(files)` reads results back, and `benchmark_card.table_lines(rows)` prints one line per result:
+a result whose `benchmark_card` is `null` is labelled `DIAGNOSTIC`, results of one card are rows of one table, and
+results of two cards in one table are refused. A row of a timed result carries the count of `rounds` its figure is
+formed over -- the rounds are the run's (`--perf-requests`), not the cell's -- and its line says the figure with
+them. Where the run states no rate, because a check of it did not hold, the line says `no figure of` the statistic
+and the run's `reason` in the place of the figure: such a run has no figure of the cell. Every row of a card says
+whether an end id is among the new ids, and of which prompts (`end_id_among_new_ids`).
 
 **The example card**, `benchmark_card_example.json`, shows the format on two prompts the family README already
 uses -- the program's default prompt and the request of its `--messages` example, template option included -- in

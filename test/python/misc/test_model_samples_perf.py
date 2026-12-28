@@ -58,7 +58,7 @@ pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
 
 # of the module beside this one (the directory of a test module is on ``sys.path`` while it is collected): a checkpoint directory
 # generated in the test, and a benchmark card of two prompts in that checkpoint's words
-from test_model_samples_text import CARD_PROMPTS, _card_file, _checkpoint_directory, _ids_digest  # noqa: E402
+from test_model_samples_text import CARD_PROMPTS, WORDS, _card_file, _checkpoint_directory, _ids_digest, _stop_read  # noqa: E402
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 SCRIPT = MODELS / "run.py"  # the sample's program
@@ -1297,9 +1297,19 @@ def test_a_run_of_a_benchmark_card_times_every_prompt_of_the_cell_once_a_round(m
 
     from model_samples import perf
 
+    from model_samples import observe
+
+    observed, section_of = [], observe.Observer.section
+    monkeypatch.setattr(observe.Observer, "section", lambda self, requests: observed.append(list(requests)) or section_of(self, requests))
     cell = _cell_of(tmp_path / "card", ["ab0xy", "cdxyz", "bat"], steps=6, statistic="median_of_medians")
     outcome, lines, events, _ = _mode(monkeypatch, tmp_path / "card", cell=cell)
+    monkeypatch.setattr(observe.Observer, "section", section_of)
     data, text = outcome.data, (tmp_path / "card" / "report.json").read_text(encoding="utf-8")
+    # the observation of the GPU is cut over every request behind the sampler's start -- the other prompts' timed requests among them, in the
+    # order they ran: the record class's reasons ("other processes", "clocks") are formed over the requests the cell's figure is formed over
+    (bounds,) = observed
+    assert [kind for kind, _, _ in bounds] == ["warm-up", *["timed"] * 6, "traced"], "two rounds of three prompts between the warm-up and the traced request"
+    assert all(start < stop for _, start, stop in bounds) and [start for _, start, _ in bounds] == sorted(start for _, start, _ in bounds)
     block = data["benchmark_card"]
     assert outcome.passed and data["checks"]["timed_requests"] == "PASS" and json.loads(text) == json.loads(json.dumps(data, allow_nan=False))
     assert str(tmp_path) not in text, "the card is named by its file's own name"
@@ -1392,6 +1402,26 @@ def test_a_run_of_a_benchmark_card_times_every_prompt_of_the_cell_once_a_round(m
         reason,
     )
     assert failed.data["checks"]["last_line"] == "[00] FAIL" and "a check did not hold" in failed.data["record"]["reasons"]
+
+    # the second prompt makes the same tokens in its second round and leaves another state: the statement fails by that reason, and the rate with it
+    digest, taken = perf.state_digest, []
+
+    def another_state(state):
+        """The state behind the checked request, the warm-up request, the three prompts of round one and the first prompt of
+        round two as it is; behind the second prompt of round two, another digest."""
+        taken.append(digest(state))
+        return "0" * 64 if len(taken) == 7 else taken[-1]
+
+    monkeypatch.setattr(perf, "state_digest", another_state)
+    unequal = _cell_of(tmp_path / "state", ["ab0xy", "cdxyz", "bat"], steps=6, statistic="median_of_medians")
+    left, said, _, _ = _mode(monkeypatch, tmp_path / "state", cell=unequal)
+    monkeypatch.setattr(perf, "state_digest", digest)
+    assert not left.passed and left.data["checks"]["timed_requests"] == "FAIL (prompt 2 of the cell, its rounds, end state)"
+    reason = "not printed: the timed requests of one prompt did not leave one state"
+    assert left.data["statistics"]["decode_rate"]["reason"] == reason and f"decode rate           {reason}" in said
+    section = left.data["benchmark_card"]
+    assert [prompt["rounds_agree"] for prompt in section["prompts"]] == [True, True, True], "one list of tokens per prompt: the state alone differs"
+    assert (section["tokens_per_second"], section["reason"]) == (None, reason) and left.data["checks"]["last_line"] == "[00] FAIL"
 
 
 def _schema_7(data):
@@ -2896,7 +2926,7 @@ def test_perf_main_on_a_benchmark_card_on_cpu(monkeypatch, capsys, tmp_path):
     block = data["benchmark_card"]
     assert data["schema"] == "model-sample-performance/8" and data["checks"]["last_line"] == "[00] PASS" and data["checks"]["timed_requests"] == "PASS"
     protocol = data["protocol"]
-    assert (protocol["new_tokens_per_request"], protocol["timed_steps"], protocol["timed_requests"], protocol["stop_rule"]) == (7, 6, 2, "forced")
+    assert (protocol["new_tokens_per_request"], protocol["timed_steps"], protocol["timed_requests"]) == (7, 6, 2) and protocol["stop_rule"].startswith("forced")
     assert (protocol["prompt"]["tokens"], protocol["prompt"]["source"]) == (3, "--benchmark-cell c, prompt nines"), "the cell's first prompt is the mode's"
     assert (block["file"], block["cell"], block["rounds"], block["statistic"]) == ("card.json", "c", 2, "median_of_medians")
     assert block["card_sha256"] == hashlib.sha256(card.read_bytes()).hexdigest() and block["protocol"]["new_tokens"] == 7
@@ -2937,6 +2967,90 @@ def test_perf_main_on_a_benchmark_card_on_cpu(monkeypatch, capsys, tmp_path):
         "a fixed batch of 2 sequences of every prompt, started together: the cell is one request at a time, and a figure of this run is per sequence of a batch"
     )
     assert batch["lines"][-1] == label and label in batch_err and not any("fixed batch" in line for line in [*block["lines"], *section["lines"]])
+
+
+def test_perf_main_on_a_benchmark_card_reads_the_stop_with_the_end_ids_of_its_checkpoint(monkeypatch, capsys, tmp_path):
+    """``main()`` with ``--perf`` on a card, on a checkpoint whose ``generation_config.json`` names two end ids: the id
+    behind the words and an id the cell's forced tokens hold.  The section of the report reads the stop of every prompt
+    with exactly those two -- the checkpoint's -- and states what an ordinary run of the same cell states, which is the
+    read made here from the ids that run dumped: an end id among the forced tokens at the place of its first one."""
+    import benchmark_card
+
+    cell = {"prompts": ["nines", "pi"], "new_tokens": 7, "sampling": "greedy", "draft_tokens": 0, "draft_list": None, "statistic": "sum_of_spans"}
+    card = _card_file(tmp_path / "cards", CARD_PROMPTS, {"c": cell})
+    sample = _sample_on_the_cpu(monkeypatch, [])
+    monkeypatch.chdir(tmp_path)
+
+    def ordinary(checkpoint):
+        code = sample.main(["--model", str(checkpoint), "--benchmark-card", str(card), "--benchmark-cell", "c", "--dump-tokens", "ordinary.json"])
+        assert code == 0, capsys.readouterr().err[-2000:]
+        capsys.readouterr()
+        return json.loads((tmp_path / "ordinary.json").read_text())
+
+    made = ordinary(_checkpoint_directory(tmp_path / "tiny-checkpoint"))["runs"][1]["ids"][0]  # the seven forced tokens of the prompt pi
+    place = max(index for index, token in enumerate(made) if token not in made[:index])  # the last of them that is not made before
+    ends = (made[place], WORDS)
+    ending = _checkpoint_directory(tmp_path / "ending", generation={"eos_token_id": list(ends), "do_sample": True})
+    handed, read = [], benchmark_card.end_id_read
+    monkeypatch.setattr(benchmark_card, "end_id_read", lambda ids, end_ids: handed.append(tuple(end_ids)) or read(ids, end_ids))
+    plain = ordinary(ending)
+    stops = [_stop_read(run["ids"][0], ends) for run in plain["runs"]]
+    assert [prompt["stop"] for prompt in plain["benchmark_card"]["prompts"]] == stops
+    assert len(handed) == 2 and all(sorted(given) == sorted(ends) for given in handed), handed
+    del handed[:]
+    mode = ["--model", str(ending), "--benchmark-card", str(card), "--benchmark-cell", "c", "--perf", "--perf-requests", "2", "--perf-warmup", "2"]
+    code = sample.main([*mode, "--perf-report", "report.json"])
+    assert code == 0, capsys.readouterr().err[-2000:]
+    block = json.loads((tmp_path / "report.json").read_text())["benchmark_card"]
+    assert len(handed) == 2 and all(sorted(given) == sorted(ends) for given in handed), handed
+    assert [
+        prompt["stop"] for prompt in block["prompts"]
+    ] == stops, "the mode's rounds made the ordinary run's tokens, and the stop is read with the same end ids"
+    assert block["lines"][-1] == plain["benchmark_card"]["lines"][-1] and block["lines"][-1].startswith("an end id among the new ids: ")
+
+
+def test_perf_on_a_benchmark_card_holds_the_cells_count_against_the_context_in_the_cells_name(monkeypatch, capsys, tmp_path):
+    """``--perf`` on a card whose requests do not fit ``--max-model-len``: one ``ERROR`` line before the load.  The steps
+    of a timed request are the cell's count less one, which ``--perf-steps`` does not name beside a card (it is a usage
+    error there): the line names the cell's count and offers the context length; where the warm-up request alone is too
+    long it offers a lower ``--perf-warmup``, a flag the run takes."""
+    directory = _checkpoint_directory(tmp_path / "tiny-checkpoint")
+    cell = {"prompts": ["nines", "pi"], "new_tokens": 7, "sampling": "greedy", "draft_tokens": 0, "draft_list": None, "statistic": "sum_of_spans"}
+    card = _card_file(tmp_path / "cards", CARD_PROMPTS, {"c": cell})
+    sample = _sample_on_the_cpu(monkeypatch, [], loads=False)
+    of_cell = ["--model", str(directory), "--benchmark-card", str(card), "--benchmark-cell", "c", "--perf"]
+    start = "[00] ERROR --benchmark-cell c, prompt nines: 3 prompt tokens, the first new token and "
+    cases = (
+        # the cell's own request is too long: no flag lowers it
+        (
+            ["--perf-warmup", "2", "--max-model-len", "9"],
+            "the 6 steps behind it of the cell's 7 new tokens (a timed request, the longest request of this run) "
+            "are 10 positions and --max-model-len is 9; raise --max-model-len",
+        ),
+        # the warm-up request is the longest and the cell's request is too long as well: a lower warm-up alone would not fit the run
+        (
+            ["--max-model-len", "9"],
+            "--perf-warmup 32 (the warm-up request, the longest request of this run) are 36 positions and --max-model-len is 9; " "raise --max-model-len",
+        ),
+        # the warm-up request alone is too long
+        (
+            ["--perf-warmup", "40", "--max-model-len", "20"],
+            "--perf-warmup 40 (the warm-up request, the longest request of this run) are 44 positions and "
+            "--max-model-len is 20; take --perf-warmup 16 or fewer, or raise --max-model-len",
+        ),
+    )
+    for more, sentence in cases:
+        capsys.readouterr()
+        code = sample.main([*of_cell, *more])
+        last = capsys.readouterr().err.splitlines()[-1]
+        assert (code, last) == (1, start + sentence), more
+        assert "--perf-steps" not in last and "--force-tokens" not in last
+    # without a card the flag that names the steps is in the line, as before
+    capsys.readouterr()
+    code = sample.main(["--model", str(directory), "--prompt", "w7 w9 w9", "--perf", "--perf-steps", "6", "--perf-warmup", "2", "--max-model-len", "9"])
+    last = capsys.readouterr().err.splitlines()[-1]
+    sentence = "[00] ERROR --prompt 1: 3 prompt tokens, the first new token and --perf-steps 6 (a timed request, the longest request of this run) are 10 "
+    assert (code, last) == (1, sentence + "positions and --max-model-len is 9; take --perf-steps 5 or fewer, or raise --max-model-len")
 
 
 def _capacities(monkeypatch):

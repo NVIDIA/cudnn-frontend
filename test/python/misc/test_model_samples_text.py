@@ -1874,9 +1874,10 @@ def _ids_digest(ids) -> str:
     return hashlib.sha256(b"".join(int(token).to_bytes(4, "little") for token in ids)).hexdigest()
 
 
-def _stop_read(new: list) -> dict:
-    """The stop of a request as a result of a card run states it, read here from the new ids the run dumped."""
-    end = new.index(WORDS) + 1 if WORDS in new else None
+def _stop_read(new: list, ends=(WORDS,)) -> dict:
+    """The stop of a request as a result of a card run states it, read here from the new ids the run dumped and the end
+    ids of the checkpoint (``ends``; the generated checkpoint has one, the id behind its words)."""
+    end = next((place + 1 for place, token in enumerate(new) if token in ends), None)
     return {"new_ids": len(new), "new_ids_sha256": _ids_digest(new), "end_id_among_new_ids": end is not None, "first_end_id_position": end}
 
 
@@ -2063,6 +2064,84 @@ def test_a_run_of_a_benchmark_card_with_draft_tokens_takes_the_count_and_the_lis
         and ' error: --benchmark-card card.json: cell drafted: "draft_list": draft_vocab.json has sha256 ' in said
         and said.endswith(": not the list of this card")
     )
+
+
+def test_a_run_of_a_benchmark_card_reads_the_stop_with_the_end_ids_of_its_checkpoint(tmp_path, monkeypatch, capsys):
+    """The stop of a card run is read from the new ids AND the end ids of the run's checkpoint: through ``main()``, on a
+    checkpoint whose ``generation_config.json`` names two end ids -- the id behind the words and an id the cell's forced
+    tokens hold -- the read of every prompt is handed exactly those two, in the plain run and in the run with draft
+    tokens, and the ``stop`` of every prompt in the file of ``--dump-tokens`` is the read made here from the ids the
+    file holds: an end id among the forced tokens is said at the place of its first one.  (What a forced count does
+    with an end id it would choose is the loop's rule, not this read's: the test reads whatever ids the run made.)"""
+    import benchmark_card
+
+    directory = _checkpoint_directory(tmp_path / "tiny-checkpoint", drafter=True)
+    listed = json.dumps(list(range(0, WORDS + 1, 2))).encode()
+    cell = {"prompts": ["nines", "pi"], "new_tokens": 6, "sampling": "greedy", "draft_tokens": 0, "draft_list": None, "statistic": "sum_of_spans"}
+    drafted = {**cell, "new_tokens": 9, "draft_tokens": 3, "draft_list": {"file": "draft_vocab.json", "sha256": hashlib.sha256(listed).hexdigest()}}
+    card = _card_file(tmp_path / "cards", CARD_PROMPTS, {"c": cell, "d": drafted})
+    (tmp_path / "cards" / "draft_vocab.json").write_bytes(listed)
+    sample = _sample_on_the_cpu(monkeypatch)
+
+    def run(checkpoint, cell_id):
+        arguments = ["--model", str(checkpoint), "--stack", "reference", "--benchmark-card", str(card), "--dump-tokens", str(tmp_path / "ids.json")]
+        code = sample.main([*arguments, "--benchmark-cell", cell_id])
+        last = capsys.readouterr().err.splitlines()[-1]
+        assert code == 0 and last.endswith("RAN reference stack (no provider checked)"), last
+        return json.loads((tmp_path / "ids.json").read_text())
+
+    made = run(directory, "c")["runs"][1]["ids"][0]  # the six forced tokens of the prompt pi
+    place = max(index for index, token in enumerate(made) if token not in made[:index])  # the last of them that is not made before
+    ends = (made[place], WORDS)
+    ending = _checkpoint_directory(tmp_path / "ending", generation={"eos_token_id": list(ends), "do_sample": True}, drafter=True)
+    handed, read = [], benchmark_card.end_id_read
+    monkeypatch.setattr(benchmark_card, "end_id_read", lambda ids, end_ids: handed.append(tuple(end_ids)) or read(ids, end_ids))
+    for cell_id, count in (("c", 6), ("d", 9)):
+        del handed[:]
+        dumped = run(ending, cell_id)
+        assert len(handed) == 2 and all(sorted(given) == sorted(ends) for given in handed), (cell_id, handed)
+        stops = [prompt["stop"] for prompt in dumped["benchmark_card"]["prompts"]]
+        assert stops == [_stop_read(each["ids"][0], ends) for each in dumped["runs"]] and [stop["new_ids"] for stop in stops] == [count, count]
+        said = [f"{prompt['id']} at new token {prompt['stop']['first_end_id_position']}" for prompt in dumped["benchmark_card"]["prompts"]]
+        said = [line for line, stop in zip(said, stops) if stop["end_id_among_new_ids"]]
+        assert dumped["benchmark_card"]["lines"][-1] == f"an end id among the new ids: {', '.join(said) if said else 'in no prompt'}"
+
+
+def test_a_count_of_a_cell_beyond_the_context_names_the_cell_and_no_flag_the_card_refuses(tmp_path, monkeypatch, capsys):
+    """``--max-model-len`` is not the cell's, and it cannot cut a forced count: a cell whose count does not fit beside a
+    prompt is one ``ERROR`` line before the load, in both kinds of run.  The line names the cell as the source of the
+    count and offers the context length alone -- never ``--force-tokens``, which nobody typed and which is a usage
+    error beside the card, and never a lower count to ask for.  A count typed by hand keeps its flag in the line."""
+    directory = _checkpoint_directory(tmp_path / "tiny-checkpoint", drafter=True)
+    listed = json.dumps(list(range(0, WORDS + 1, 2))).encode()
+    cell = {"prompts": ["nines", "pi"], "new_tokens": 7, "sampling": "greedy", "draft_tokens": 0, "draft_list": None, "statistic": "sum_of_spans"}
+    drafted = {**cell, "prompts": ["pi"], "new_tokens": 9, "draft_tokens": 3}
+    drafted["draft_list"] = {"file": "draft_vocab.json", "sha256": hashlib.sha256(listed).hexdigest()}
+    card = _card_file(tmp_path / "cards", CARD_PROMPTS, {"c": cell, "d": drafted})
+    (tmp_path / "cards" / "draft_vocab.json").write_bytes(listed)
+    sample = _sample_on_the_cpu(monkeypatch, loads=False)
+    of_card = ["--model", str(directory), "--stack", "reference", "--benchmark-card", str(card), "--benchmark-cell"]
+
+    def last_line(arguments):
+        capsys.readouterr()
+        code = sample.main(arguments)
+        return code, capsys.readouterr().err.splitlines()[-1]
+
+    code, last = last_line([*of_card, "c", "--max-model-len", "9"])
+    sentence = "[00] ERROR --benchmark-cell c, prompt nines: 3 prompt tokens + 7 new tokens (the count of the card's cell) are 10 positions and "
+    assert (code, last) == (1, sentence + "--max-model-len is 9; raise --max-model-len")
+    code, last = last_line([*of_card, "c", "--max-model-len", "10"])  # the first prompt fits, the second does not
+    sentence = "[00] ERROR --benchmark-cell c, prompt pi: 5 prompt tokens + 7 new tokens (the count of the card's cell) are 12 positions and "
+    assert (code, last) == (1, sentence + "--max-model-len is 10; raise --max-model-len")
+    code, last = last_line([*of_card, "d", "--max-model-len", "12"])
+    sentence = "[02] ERROR --benchmark-cell d, prompt pi: 5 prompt tokens + 9 new tokens (the count of the card's cell) and the rows the last verify step "
+    assert (code, last) == (1, sentence + "writes behind the last new token (2) are 16 positions and --max-model-len is 12; raise --max-model-len")
+    with pytest.raises(AssertionError, match="reached a load"):  # the context that holds the cell: the run goes on to its load
+        sample.main([*of_card, "c", "--max-model-len", "12"])
+    # the same count typed by hand: the flag is the source, and a lower count is a remedy
+    code, last = last_line(["--model", str(directory), "--stack", "reference", "--prompt", "w7 w9 w9", "--force-tokens", "7", "--max-model-len", "9"])
+    sentence = "[00] ERROR --prompt 1: 3 prompt tokens + 7 new tokens (--force-tokens 7) are 10 positions and --max-model-len is 9; "
+    assert (code, last) == (1, sentence + "ask for at most 6 new tokens, or raise --max-model-len")
 
 
 def _sample_and_the_sessions_of_its_runs(monkeypatch):

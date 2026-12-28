@@ -966,6 +966,11 @@ def run(
     judged, unobserved)`` is the run's last line without its tag; ``source`` says where the prompt came from;
     ``observer`` is the observation of the GPU the caller began before the load (``None``: it begins here).
 
+    A run of a benchmark card: ``further`` are the text paths of the cell's prompts behind the first, each timed once a
+    round behind the first prompt's timed request, and ``card(rounds, rate_missing)`` makes the file's
+    ``benchmark_card`` section -- ``rounds[round][prompt]`` is ``{"span_ms", "steps", "new_ids"}`` of one timed request,
+    sequence 0's ids, and ``rate_missing`` why the run states no rate.  Without ``card`` the section is ``None``.
+
     A session that feeds its prompt in prompt passes (route ``prompt-pass``) runs the same requests: every request feeds
     its prompt by the route, so the time to first token is the route's.  Its record holds the steps behind the
     prompt: the judged positions are timed positions (``judged_positions(routed=True)``), and behind the checks the
@@ -974,12 +979,7 @@ def run(
     nothing is timed, no file.  The file and the screen name the route, the parts and the blocks of the passes of
     those parts by what served them (``Session.fed_blocks``: read from the plan of each part that ran, not from the
     full chunk's, whose table the run prints before the load); while one is on a fallback row -- a reference chain,
-    a library call over a copy -- the run's class is ``orientation`` (``PASS_FALLBACK_ROWS``).
-
-    A run of a benchmark card: ``further`` are the text paths of the cell's prompts behind the first, each timed once a
-    round behind the first prompt's timed request, and ``card(rounds, rate_missing)`` makes the file's
-    ``benchmark_card`` section -- ``rounds[round][prompt]`` is ``{"span_ms", "steps", "new_ids"}`` of one timed request,
-    sequence 0's ids, and ``rate_missing`` why the run states no rate.  Without ``card`` the section is ``None``."""
+    a library call over a copy -- the run's class is ``orientation`` (``PASS_FALLBACK_ROWS``)."""
     import torch
 
     routed = session.prefill_route == PROMPT_PASS
@@ -1148,8 +1148,10 @@ def run(
                 held, missing = f"FAIL ({who}, end state)", "a timed request did not leave the checked request's state"
         for index in range(len(further)):  # of a benchmark card: the rounds of a prompt behind the first made one list of ids and left one state
             rounds = [round_[index] for round_ in others]
-            if any(made.ids != rounds[0].ids or made.state != rounds[0].state for made in rounds[1:]) and held == PASS:
+            if any(made.ids != rounds[0].ids for made in rounds[1:]) and held == PASS:
                 held, missing = f"FAIL (prompt {index + 2} of the cell, its rounds)", "the timed requests of one prompt did not compute one list of tokens"
+            if any(made.state != rounds[0].state for made in rounds[1:]) and held == PASS:  # the same tokens, another state behind them
+                held, missing = f"FAIL (prompt {index + 2} of the cell, its rounds, end state)", "the timed requests of one prompt did not leave one state"
         changed = tie_out.changed_weights(session.weights)
         if changed and held == PASS:
             held, missing = f"FAIL (stored weights: {', '.join(changed)})", "a stored weight no longer holds the bytes of its load"

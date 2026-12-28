@@ -30,6 +30,15 @@ An id is 1 to 60 of the characters ``A-Z a-z 0-9 _ . -``.  ``messages`` is what 
 ``chat_template_kwargs`` its options: a reader hands both to its own stack unchanged.  ``draft_list`` names a JSON
 list of token ids in a file beside the card (a plain file name) with the SHA-256 of that file's bytes.
 
+What two JSON readers take differently is refused as well, by name: a name written twice in one object (one reader
+keeps the first, another the last), ``NaN``, ``Infinity`` and a number beyond a 64-bit float (no JSON value), and
+text of a prompt that has no UTF-8 bytes (an escape of half a surrogate pair), over which no digest can be formed.
+
+``new_tokens`` is **forced**: every request makes exactly that count of new tokens, and an end token does not end it.
+What a reader does with the end tokens while it forces a count is not named by a cell, and it changes the tokens a
+request makes: a result therefore states per prompt whether an end id is among its new ids, and where
+(``end_id_read``), and ``table`` carries that into every row.
+
 **Digests** (lower-case hex SHA-256).  The *card digest* is over the bytes of the file.  The *cell digest* is over the
 canonical JSON of the cell's definition (``Cell.definition``: the format's name, the cell's fields, every prompt
 written out in the place of its id, the draft list by its digest) -- ``canonical``: keys sorted, no white space, text
@@ -45,10 +54,13 @@ by the sum of their intervals.  ``median_of_medians``: per round the median over
 the median of those over the rounds.  Each is a time per new token; a rate is 1000 over it, never a mean of rates.
 A cell that names ``median_of_medians`` is given both.
 
-**Two readers.**  ``protocol`` is what a reader derives from a cell, and ``protocol_lines`` its print: a second
-reader of the file -- a client written for another program -- prints the same lines from the same file, and the two
-prints are compared before two results are.  ``table`` reads results back: a result whose ``benchmark_card`` is
-``null`` was made without a card and is labelled ``DIAGNOSTIC``; results of two cards in one table are refused.
+**Two readers.**  ``protocol`` is what a reader derives from a cell, and ``protocol_lines`` its print (``LINES``: the
+wording of every line, which the README of the area holds too): a second reader of the file -- a client written for
+another program -- prints the same lines from the same file, and the two prints are compared before two results are.
+``table`` reads results back: a result whose ``benchmark_card`` is ``null`` was made without a card and is labelled
+``DIAGNOSTIC``; results of two cards in one table are refused; a row says the rounds its figure is formed over,
+whether an end id is among the new ids, and -- where the run states no rate -- the run's reason in the place of a
+figure.
 
 This module imports the standard library only.
 """
@@ -96,6 +108,21 @@ OWNED = {
     "--speculative-config": "the draft tokens",
     "--draft-vocab": "the draft list",
 }
+#: the lines every reader of a card prints for a cell (``protocol_lines``), by what each says: the wording a second reader matches.
+#: One ``prompt`` line per prompt of the cell, in the cell's order; one of the two ``draft`` lines; one ``statistic`` line per
+#: statistic of a result -- the one the cell names, then ``sum_of_spans`` beside ``median_of_medians``
+LINES = {
+    "card": "benchmark card {name} ({format}) sha256 {card digest}",
+    "cell": "cell {cell id} sha256 {cell digest}",
+    "prompts": "prompts: {count of prompts}, in this order, one request at a time",
+    "prompt": "  {prompt id}: {count of messages} message(s), sha256 {prompt digest}, chat_template_kwargs {template options}, ids_sha256 {pinned ids digest}",
+    "new_tokens": "new tokens of a request: {new_tokens}, forced ({new_tokens - 1} intervals behind the first)",
+    "sampling": "sampling: {sampling}",
+    "draft": "draft tokens: {draft_tokens} a step, proposed from the list of sha256 {draft list digest}",
+    "no_draft": "draft tokens: none (plain decode)",
+    "statistic": "statistic: {statistic}: {definition}",
+}
+NOT_PINNED = "not pinned"  # in the place of a pinned ids digest, on the line of a prompt the card pins none for
 _ID = re.compile(r"[A-Za-z0-9_.-]{1,60}")
 _HEX = re.compile(r"[0-9a-f]{64}")
 
@@ -195,6 +222,8 @@ class Card:
                 found = sha256(file.read())
         except OSError as error:
             raise CardError(f"{where}: {name}: {error.strerror or type(error).__name__} (the list is a file beside the card)") from None
+        except ValueError:  # a NUL in the name, or text that has no bytes: open() refuses it before it asks the file system
+            raise CardError(f"{where}: {_shown(name)} is not a name a file can have (the list is a file beside the card)") from None
         if found != cell.draft_list["sha256"]:
             raise CardError(f'{where}: {name} has sha256 {found} and the card states {cell.draft_list["sha256"]}: not the list of this card')
         return path
@@ -250,6 +279,12 @@ def _prompt(where: str, prompt_id: str, value) -> Prompt:
     pinned = held.get("ids_sha256")
     if pinned is not None and not (isinstance(pinned, str) and _HEX.fullmatch(pinned)):
         raise CardError(f'{where}: "ids_sha256": {_shown(pinned)} is not 64 lower-case hex digits')
+    for name, value in (("messages", messages), ("chat_template_kwargs", options)):
+        try:  # the digests are formed over the UTF-8 bytes of this text: held here, where the card is read, not where a run forms them
+            canonical(value)
+        except UnicodeEncodeError as error:
+            lone = _shown(error.object[error.start : error.start + 1])
+            raise CardError(f'{where}: "{name}" holds {lone}, half of a surrogate pair: text that has no UTF-8 bytes, so no digest') from None
     return Prompt(prompt_id, tuple(messages), options, pinned)
 
 
@@ -285,11 +320,41 @@ def _cell(where: str, cell_id: str, value, prompts: dict) -> Cell:
     return Cell(cell_id, tuple(prompts[name] for name in names), new_tokens, held["sampling"], drafted, listed, held["statistic"])
 
 
+def _loaded(where: str, text: str):
+    """The JSON value of a card's text.  What two JSON readers take differently is a ``CardError`` that names it, not a
+    value: a name written twice in one object (one reader keeps the first, another the last -- two benchmarks under one
+    card digest), ``NaN`` and ``Infinity`` (no JSON value), and a number beyond a 64-bit float (read as infinity)."""
+
+    def named_once(pairs):
+        held = {}
+        for name, value in pairs:
+            if name in held:
+                raise CardError(
+                    f"{where}: the name {_shown(name)} is written twice in one JSON object: nothing in a card is ignored, and one reader keeps the "
+                    "first of the two where another keeps the last"
+                )
+            held[name] = value
+        return held
+
+    def no_constant(word):
+        raise CardError(f"{where}: {word} is not a JSON value: a number of a card is finite")
+
+    def finite(written):
+        value = float(written)
+        if value in (float("inf"), float("-inf")):
+            raise CardError(f"{where}: the number {_shown(written)} is beyond a 64-bit float: a number of a card is finite")
+        return value
+
+    return json.loads(text, object_pairs_hook=named_once, parse_constant=no_constant, parse_float=finite)
+
+
 def parse(data: bytes, file: str, folder: str = "") -> Card:
     """The card of the bytes of a file named ``file``: every field of it held against the format (``CardError``)."""
     where = f"--benchmark-card {file}"
     try:
-        body = json.loads(data.decode("utf-8"))
+        body = _loaded(where, data.decode("utf-8"))
+    except CardError:  # a name written twice, a number that is no JSON value: said by name
+        raise
     except ValueError as error:  # bytes that are not text, text that is not JSON
         raise CardError(f"{where}: the file does not hold JSON ({error})") from None
     held = _fields(where, body, CARD_FIELDS)
@@ -343,21 +408,25 @@ def protocol(card: Card, cell: Cell) -> dict:
 
 
 def protocol_lines(card: Card, cell: Cell) -> List[str]:
-    """The print of ``protocol``: the lines every reader of the file prints for a cell, to be compared before two results are."""
+    """The print of ``protocol``: the lines every reader of the file prints for a cell (``LINES``), to be compared before two
+    results are."""
     derived = protocol(card, cell)
-    lines = [f"benchmark card {derived['card']} ({FORMAT}) sha256 {derived['card_sha256']}", f"cell {derived['cell']} sha256 {derived['cell_sha256']}"]
-    lines += [f"prompts: {len(derived['prompts'])}, in this order, one request at a time"]
+
+    def line(kind: str, **values) -> str:
+        return re.sub(r"\{([^{}]+)\}", lambda field: str(values[field.group(1)]), LINES[kind])
+
+    lines = [line("card", **{"name": derived["card"], "format": FORMAT, "card digest": derived["card_sha256"]})]
+    lines += [line("cell", **{"cell id": derived["cell"], "cell digest": derived["cell_sha256"]})]
+    lines += [line("prompts", **{"count of prompts": len(derived["prompts"])})]
     for prompt in derived["prompts"]:
-        pinned = prompt["ids_sha256"] or "not pinned"
-        options = canonical(prompt["chat_template_kwargs"]).decode("utf-8")
-        lines += [f"  {prompt['id']}: {prompt['messages']} message(s), sha256 {prompt['sha256']}, chat_template_kwargs {options}, ids_sha256 {pinned}"]
-    lines += [f"new tokens of a request: {derived['new_tokens']}, forced ({derived['intervals']} intervals behind the first)"]
-    lines += [f"sampling: {derived['sampling']}"]
-    drafted = derived["draft_tokens"]
-    lines += [
-        f"draft tokens: {drafted} a step, proposed from the list of sha256 {derived['draft_list_sha256']}" if drafted else "draft tokens: none (plain decode)"
-    ]
-    lines += [f"statistic: {name}: {DEFINITIONS[name]}" for name in derived["statistics"]]
+        said = {"prompt id": prompt["id"], "count of messages": prompt["messages"], "prompt digest": prompt["sha256"]}
+        said["template options"] = canonical(prompt["chat_template_kwargs"]).decode("utf-8")
+        lines += [line("prompt", **said, **{"pinned ids digest": prompt["ids_sha256"] or NOT_PINNED})]
+    lines += [line("new_tokens", **{"new_tokens": derived["new_tokens"], "new_tokens - 1": derived["intervals"]})]
+    lines += [line("sampling", sampling=derived["sampling"])]
+    drafted = {"draft_tokens": derived["draft_tokens"], "draft list digest": derived["draft_list_sha256"]}
+    lines += [line("draft", **drafted) if derived["draft_tokens"] else line("no_draft")]
+    lines += [line("statistic", statistic=name, definition=DEFINITIONS[name]) for name in derived["statistics"]]
     return lines
 
 
@@ -554,7 +623,12 @@ def read_result(path: str) -> Tuple[str, Optional[dict]]:
 def table(paths: Sequence[str]) -> List[dict]:
     """One row per result file, for a table of results: its label -- ``BENCHMARK`` with the card, the cell and the cell's
     figure, or ``DIAGNOSTIC`` for a run made without a card -- and a ``CardError`` where the files hold results of more
-    than one card, or one cell id under two digests: such results are not one benchmark and share no table."""
+    than one card, or one cell id under two digests: such results are not one benchmark and share no table.
+
+    A row carries what a reader needs before it reads the figure as the cell's: ``rounds`` (the figure is formed over
+    them, and they are the run's, not the cell's); ``reason`` (why the run states no rate: a check of it did not hold),
+    ``rounds_agree`` and ``every_request_made_the_cells_new_tokens`` of a timed result; and the stop read from the new
+    ids -- ``end_id_among_new_ids``, the prompts whose new ids hold an end id, and ``no_new_ids``, those that made none."""
     rows = []
     for path in paths:
         file, block = read_result(path)
@@ -563,7 +637,12 @@ def table(paths: Sequence[str]) -> List[dict]:
             continue
         row = {"file": file, "label": BENCHMARK, "card_sha256": block["card_sha256"], "cell": block["cell"], "cell_sha256": block["cell_sha256"]}
         row["sequences"] = block.get("sequences") or [1]
-        rows.append({**row, **{key: block.get(key) for key in ("statistic", "time_per_output_token_ms", "tokens_per_second")}})
+        prompts = block.get("prompts") or []
+        row["end_id_among_new_ids"] = [prompt["id"] for prompt in prompts if (prompt.get("stop") or {}).get("end_id_among_new_ids")]
+        row["no_new_ids"] = [prompt["id"] for prompt in prompts if prompt.get("stop") is None]
+        row["rounds_agree"] = all(prompt.get("rounds_agree") for prompt in prompts) if "rounds" in block else None
+        carried = ("statistic", "time_per_output_token_ms", "tokens_per_second", "rounds", "reason", "every_request_made_the_cells_new_tokens")
+        rows.append({**row, **{key: block.get(key) for key in carried}})
     cards = {}
     for row in rows:
         if row["label"] == BENCHMARK:
@@ -579,7 +658,10 @@ def table(paths: Sequence[str]) -> List[dict]:
 
 
 def table_lines(rows: Sequence[dict]) -> List[str]:
-    """The print of ``table``: one line per result, a result without a card labelled ``DIAGNOSTIC`` in the place of a cell."""
+    """The print of ``table``: one line per result, a result without a card labelled ``DIAGNOSTIC`` in the place of a cell.
+    A timed result says its figure with the rounds it is formed over -- or, where the run states no rate, the run's
+    reason in the place of the figure: a run whose check did not hold has no figure of the cell -- and every result
+    of a card says whether an end id is among its new ids."""
     lines = []
     for row in rows:
         if row["label"] == DIAGNOSTIC:
@@ -587,9 +669,18 @@ def table_lines(rows: Sequence[dict]) -> List[str]:
             continue
         figure = ""
         if row.get("time_per_output_token_ms") is not None:
-            rate = "" if row.get("tokens_per_second") is None else f", {row['tokens_per_second']:.1f} tokens/s"
-            figure = f": {row['statistic']} {row['time_per_output_token_ms']:.3f} ms per token{rate}"
+            rounds = row.get("rounds")
+            over = f"{rounds} round{'s' if rounds != 1 else ''}"
+            if row.get("tokens_per_second") is None:
+                figure = f": no figure of {row['statistic']} over {over}: {row.get('reason') or 'the result states no rate and no reason'}"
+            else:
+                figure = f": {row['statistic']} {row['time_per_output_token_ms']:.3f} ms per token, {row['tokens_per_second']:.1f} tokens/s over {over}"
+                if row.get("rounds_agree") is False or row.get("every_request_made_the_cells_new_tokens") is False:
+                    figure += " (NOT one list of the cell's new tokens per prompt: rounds_agree, every_request_made_the_cells_new_tokens)"
+        ended, none = row.get("end_id_among_new_ids") or [], row.get("no_new_ids") or []
+        stop = f"an end id among the new ids of {', '.join(ended)}" if ended else "no end id among the new ids"
+        stop += f" (no new ids of {', '.join(none)})" if none else ""
         batch = batch_text(row.get("sequences"))
         named = f"card sha256 {row['card_sha256'][:12]}, cell sha256 {row['cell_sha256'][:12]}{', ' + batch if batch else ''}"
-        lines.append(f"{row['file']}: {BENCHMARK} cell {row['cell']} ({named}){figure}")
+        lines.append(f"{row['file']}: {BENCHMARK} cell {row['cell']} ({named}){figure}; {stop}")
     return lines

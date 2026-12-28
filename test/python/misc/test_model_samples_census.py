@@ -9143,10 +9143,15 @@ def test_the_performance_mode_with_draft_tokens_on_a_benchmark_card_to_its_last_
     card = _card_file(tmp_path / "cards", CARD_PROMPTS, {"drafted": cell})
     (tmp_path / "cards" / "list.json").write_bytes(listed)
     monkeypatch.chdir(tmp_path)
+    import benchmark_card
+
+    handed, read = [], benchmark_card.end_id_read  # the end ids every stop of this test is read with
+    monkeypatch.setattr(benchmark_card, "end_id_read", lambda ids, end_ids: handed.append(tuple(end_ids)) or read(ids, end_ids))
     of_cell = ["--model", str(directory), "--stack", "native", "--benchmark-card", str(card), "--benchmark-cell", "drafted"]
     mode = [*of_cell, "--perf", "--perf-requests", "2", "--perf-warmup", "4", "--perf-report", "report.json", "--dump-tokens", "timed.json"]
     code, lines, _ = _speculative_run(monkeypatch, capsys, mode)
     assert (code, lines[-1]) == (0, "[02] PASS"), lines[-6:]
+    assert handed == [(WORDS,), (WORDS,)], "the section reads the stop of both prompts with the end id of the checkpoint"
     assert str(tmp_path) not in "\n".join(lines)
     # before the load: the benchmark, with the draft tokens the cell names
     named = next(
@@ -9199,6 +9204,7 @@ def test_the_performance_mode_with_draft_tokens_on_a_benchmark_card_to_its_last_
     assert [prompt["stop"] for prompt in section["prompts"]] == [prompt["stop"] for prompt in block["prompts"]]
     assert [prompt["stop"]["new_ids_sha256"] for prompt in section["prompts"]] == [_ids_digest(run["ids"][0]) for run in ordinary["runs"]]
     assert [line[len("[02] benchmark card: ") :] for line in ordinary_lines if line.startswith("[02] benchmark card: ")] == section["lines"]
+    assert handed == [(WORDS,)] * 4, "and so does the ordinary run"
     assert "rounds" not in section and "statistics" not in section, "a run that times nothing states no figure"
 
 

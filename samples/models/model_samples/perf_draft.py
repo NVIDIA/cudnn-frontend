@@ -476,8 +476,13 @@ def run(
                 same, missing = f"FAIL ({who}, {what})", NOT_COMPUTED if made.kind == "timed" else NOT_COMPUTED.replace("timed requests", who)
         for index in range(len(further)):  # of a benchmark card: the rounds of a prompt behind the first made one list of ids and of kept counts
             rounds = [round_[index] for round_ in others]
-            if any(made.ids != rounds[0].ids or made.kept != rounds[0].kept for made in rounds[1:]) and same == perf.PASS:
+            if any(made.ids != rounds[0].ids for made in rounds[1:]) and same == perf.PASS:
                 same, missing = f"FAIL (prompt {index + 2} of the cell, its rounds)", "the timed requests of one prompt did not compute one list of tokens"
+            if any(made.kept != rounds[0].kept for made in rounds[1:]) and same == perf.PASS:  # the same tokens, kept in other steps
+                same, missing = (
+                    f"FAIL (prompt {index + 2} of the cell, its rounds, kept counts)",
+                    "the timed requests of one prompt did not keep one list of counts",
+                )
         changed = tie_out.changed_weights(session.weights)
         if changed and same == perf.PASS:
             same, missing = f"FAIL (stored weights: {', '.join(changed)})", "a stored weight no longer holds the bytes of its load"

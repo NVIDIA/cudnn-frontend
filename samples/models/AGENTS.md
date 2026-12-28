@@ -1277,16 +1277,27 @@ card") is one file that defines a benchmark for this program and for any other r
   card; the prompts come from one function (`run._requests`). Detector:
   `test_what_the_cell_names_stands_where_the_flags_that_would_name_it_stand`.
 - Nothing in a card is ignored: a missing field and a field the format does not have are both refused by name, in every
-  object of the file. A reader that skips a field it does not know runs another benchmark under the same digest.
+  object of the file. A reader that skips a field it does not know runs another benchmark under the same digest. The
+  same holds for what two JSON readers take differently: a name written twice in one object, `NaN`, `Infinity`, a
+  number beyond a 64-bit float, text without UTF-8 bytes. Refuse each where the card is read, never where a run first
+  forms a digest. Detector: `test_what_two_json_readers_take_differently_is_refused_by_name`.
 - Equal digests do not show that two readers derived one benchmark: compare what each DERIVED. The second reader of the
-  host test is written from the README's description and from no name of the module, and the comparison is shown to see
-  a reader that takes the count from elsewhere, another canonical form, another order of the prompts. Detector:
-  `test_two_readers_of_one_card_print_the_same_protocol_for_every_cell`.
+  host test is written from the README's description and from no name of the module -- the wording of its lines is
+  read from the README's "Two readers", so a line the README does not hold cannot be compared -- and the comparison is
+  shown to see a reader that takes the count from elsewhere, another canonical form, another order of the prompts.
+  Detector: `test_two_readers_of_one_card_print_the_same_protocol_for_every_cell`.
 - A result names its benchmark or says it has none: every result file carries `benchmark_card`, `null` for a run of
   what was typed, and a reader of results labels such a run and refuses results of two cards in one table. A new result
   file gets the field; a schema that gains it is a schema step, with the file of the version before refused by name.
+  A reader of results never prints a figure for a run that states no rate: it prints the run's reason in its place.
+  Detector: `test_the_reader_of_results_gives_a_run_without_a_rate_its_reason_and_every_row_the_stop`.
 - The stop of a request is read from its new ids -- is an end id among them, and where -- never from what the loop
   meant to do; the ids digest of every prompt is of the ids as run, and a digest the card pins is held before the load.
+  The end ids of that read are the checkpoint's, on every path of the program. Detector:
+  `test_model_samples_text.py::test_a_run_of_a_benchmark_card_reads_the_stop_with_the_end_ids_of_its_checkpoint`.
+- An error of a card run names the cell, never a flag the card refuses: a count beyond the context length is the
+  cell's, and the remedy the sentence offers is one the run takes (`--max-model-len`, `--perf-warmup`). Detector:
+  `test_model_samples_text.py::test_a_count_of_a_cell_beyond_the_context_names_the_cell_and_no_flag_the_card_refuses`.
 - The helper layer never imports the program's modules: the performance mode is handed the other prompts of the cell
   and a function that makes the section from the span, the steps and the new ids of every timed request, and the
   section carries its own lines, so the screen is still rendered from the file's data alone (rule 19).

@@ -5,25 +5,31 @@
 FILE --benchmark-cell ID`` of ``samples/models/run.py``).
 
 * the file: the example card of the tree is a card; a field of a card, of a prompt or of a cell that is missing, or one
-  the format does not have, is refused with the field named, and so is a cell the card does not hold;
+  the format does not have, is refused with the field named, and so is a cell the card does not hold; what two JSON
+  readers take differently -- a name written twice, a number that is no JSON value, text without UTF-8 bytes -- is
+  refused by name as well;
 * the flags: the two go together and need a checkpoint; every flag whose value the cell names is a usage error beside
   the card, in a sentence that names the card as the owner; what the cell names stands where those flags stand, for a
   plain run, a run with draft tokens and the performance mode of each;
 * one definition, two readers: a second reader of the file, written here from the format's description and from no
-  name of the module, prints for every cell the protocol the module's reader prints;
+  name of the module -- the wording of its lines is read from the README -- prints for every cell the protocol the
+  module's reader prints;
 * the digests: of the card over the file's bytes, of a cell over its canonical definition; a field of a cell moves that
   cell's digest and no other, a prompt moves the cells that name it; the ids digest of a prompt and the digest a card
   pins for it;
 * the statistics: both forms from one set of spans, on constructed spans; per prompt tokens a step and ms a step; the
   stop read from the new ids;
-* the reader of a result: a result without a card is labelled ``DIAGNOSTIC``, results of two cards share no table.
+* the reader of a result: a result without a card is labelled ``DIAGNOSTIC``, results of two cards share no table; a
+  run that states no rate gets its reason in the place of a figure, and every row says the stop read from the new ids.
 
 No GPU, no checkpoint, no PyTorch: the module and the flags import the standard library only.  The runs of a card --
 the prompts as ids, the report of the performance mode -- are tested beside the harness of each
 (``test_model_samples_text.py``, ``test_model_samples_perf.py``, ``test_model_samples_perf_draft.py``)."""
 
+import copy
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -238,6 +244,79 @@ def test_a_file_that_is_no_card_and_a_cell_the_card_does_not_hold_are_refused(tm
     assert benchmark_card.resolve(str(path), "plain").draft_list is None, "a cell without draft tokens reads no list"
 
 
+def test_what_two_json_readers_take_differently_is_refused_by_name(tmp_path, capsys):
+    """Nothing in a card is ignored, and a card means one thing to every reader.  A name written twice in one JSON object
+    -- a field of a cell, a cell id, a prompt id, a field of a prompt, a name inside a message -- is kept once by every
+    reader, the first by one and the last by another: refused with the name.  ``NaN``, ``Infinity`` and a number beyond
+    a 64-bit float are no JSON values and would be written into the canonical form: refused.  Text of a prompt that has
+    no UTF-8 bytes (an escape of half a surrogate pair) has no digest: refused where the card is read, with the prompt
+    named, not where a run forms the digest.  A draft list under a name no file can have is refused when the cell is
+    resolved.  Each is one sentence, and through the flags a usage error."""
+    import benchmark_card
+
+    whole = json.dumps(_card())
+    cell, prompt = json.dumps(_card()["cells"]["plain"]), json.dumps({"messages": [{"role": "user", "content": "another text"}]})
+    twice = "is written twice in one JSON object: nothing in a card is ignored, and one reader keeps the first of the two where another keeps the last"
+
+    def refused(text: str) -> str:
+        (tmp_path / "card.json").write_text(text, encoding="utf-8")
+        with pytest.raises(benchmark_card.CardError) as said:
+            benchmark_card.read(str(tmp_path / "card.json"))
+        assert str(tmp_path) not in str(said.value) and "\n" not in str(said.value), "one sentence, the file by its own name"
+        return str(said.value)
+
+    def changed(old: str, new: str) -> str:
+        assert whole.count(old) >= 1, old
+        return whole.replace(old, new, 1)
+
+    for name, text in (
+        ("new_tokens", changed('"new_tokens": 257', '"new_tokens": 257, "new_tokens": 5')),  # a reader of the first runs 257, one of the last 5
+        ("prompts", changed('"cells": {"plain": {"prompts": ["sky", "product"]', '"cells": {"plain": {"prompts": ["sky"], "prompts": ["sky", "product"]')),
+        ("plain", changed('"cells": {', '"cells": {"plain": ' + cell + ", ")),
+        ("sky", changed('"prompts": {', '"prompts": {"sky": ' + prompt + ", ")),
+        ("messages", changed('"sky": {"messages"', '"sky": {"messages": [{"role": "user", "content": "another text"}], "messages"')),
+        ("content", changed('"content": "Why is the sky blue?"', '"content": "Why?", "content": "Why is the sky blue?"')),
+        ("enable_thinking", changed('"enable_thinking": false', '"enable_thinking": true, "enable_thinking": false')),
+        ("format", changed('{"format"', '{"format": "model-sample-benchmark-card/0", "format"')),
+    ):
+        assert refused(text) == f'--benchmark-card card.json: the name "{name}" {twice}', name
+    for word in ("NaN", "Infinity", "-Infinity"):
+        said = refused(changed('"enable_thinking": false', f'"enable_thinking": {word}'))
+        assert said == f"--benchmark-card card.json: {word} is not a JSON value: a number of a card is finite"
+    for number in ("1e400", "-1.5E+999"):
+        said = refused(changed('"enable_thinking": false', f'"enable_thinking": {number}'))
+        assert said == f'--benchmark-card card.json: the number "{number}" is beyond a 64-bit float: a number of a card is finite'
+    half = "half of a surrogate pair: text that has no UTF-8 bytes, so no digest"
+    said = refused(changed('"content": "Why is the sky blue?"', '"content": "Why \\ud800 ?"'))
+    assert said == f'--benchmark-card card.json: prompt sky: "messages" holds "\\ud800", {half}'
+    said = refused(changed('"enable_thinking": false', '"enable_thinking": "\\udfff"'))
+    assert said == f'--benchmark-card card.json: prompt product: "chat_template_kwargs" holds "\\udfff", {half}'
+    # through the flags each is a usage error, before anything is imported
+    (tmp_path / "card.json").write_text(changed('"new_tokens": 257', '"new_tokens": 257, "new_tokens": 5'), encoding="utf-8")
+    said = _usage_error(capsys, ["--model", "checkpoint", "--benchmark-card", tmp_path / "card.json", "--benchmark-cell", "plain"])
+    assert said == f'--benchmark-card card.json: the name "new_tokens" {twice}'
+    # what IS text and what IS a number stays a card: a whole surrogate pair, a float, a whole number of any size
+    kept = changed('"content": "Why is the sky blue?"', '"content": "Why \\ud83d\\ude00 ?"').replace(
+        '"enable_thinking": false', '"budget": 0.5, "seed": 1' + "0" * 30
+    )
+    (tmp_path / "card.json").write_text(kept, encoding="utf-8")
+    card = benchmark_card.read(str(tmp_path / "card.json"))
+    assert card.cells["plain"].prompts[0].messages[0]["content"] == "Why \U0001f600 ?" and len(card.cells["plain"].digest()) == 64
+    assert card.cells["plain"].prompts[1].options == {"budget": 0.5, "seed": 10**30}
+    # a draft list under a name no file can have: refused when the cell is resolved, and a usage error through the flags
+    for name, shown in (("a\x00b", '"a\\u0000b"'), ("\ud800", '"\\ud800"')):
+        unnamed = _card()
+        unnamed["cells"]["draft"]["draft_list"]["file"] = name
+        path = tmp_path / "card.json"
+        path.write_text(json.dumps(unnamed), encoding="utf-8")  # the name as an escape of the JSON text
+        sentence = f'--benchmark-card card.json: cell draft: "draft_list": {shown} is not a name a file can have (the list is a file beside the card)'
+        with pytest.raises(benchmark_card.CardError) as said:
+            benchmark_card.resolve(str(path), "draft")
+        assert str(said.value) == sentence
+        assert _usage_error(capsys, ["--model", "checkpoint", "--benchmark-card", path, "--benchmark-cell", "draft"]) == sentence
+        assert benchmark_card.resolve(str(path), "plain").draft_list is None, "the cells that name no list are read"
+
+
 def test_the_readme_describes_the_format_the_module_reads(capsys):
     """The format is documented for a second reader, in the README of the area: the section the help text of the flag
     points at exists once; it names the format, every field of a card, of a prompt, of a cell and of a draft list, the
@@ -268,6 +347,16 @@ def test_the_readme_describes_the_format_the_module_reads(capsys):
     for field in (*block, *block["protocol"], *block["prompts"][0], *block["prompts"][0]["stop"], *block["statistics"]["sum_of_spans"]):
         assert f"`{field}`" in section or field in ("per_prompt_median_span_ms", "per_round_median_ms"), field
     assert "`benchmark_card_example.json`" in flat and "`DIAGNOSTIC`" in flat and "`null`" in flat
+    # the lines a second reader prints, word for word, and the digest of a prompt they carry: a reader written from this page prints them
+    assert _readme_lines() == [line.replace("{", "<").replace("}", ">") for line in benchmark_card.LINES.values()]
+    assert f"the two words `{benchmark_card.NOT_PINNED}`" in flat
+    prompt_row = (
+        '| prompt (on a reader\'s line of it) | the canonical JSON of the prompt written out as it stands in the cell\'s definition: `{"id", "messages", '
+    )
+    assert prompt_row + '"chat_template_kwargs", "ids_sha256"}` |' in section
+    # what forced asks of a reader, and what the reader of results says of a run
+    assert "`new_tokens` is **forced**: every request makes exactly that count of new tokens, and an end token does not end it." in flat
+    assert "`benchmark_card.table_lines(rows)`" in flat and "`no figure of`" in flat and "`rounds`" in flat and "`reason`" in flat
     family = (MODELS / "qwen_dense" / "README.md").read_text(encoding="utf-8")
     assert "\n| `--benchmark-card FILE` | -- | " in family and "\n| `--benchmark-cell ID` | -- | " in family
     assert "(../README.md#the-benchmark-card)" in family
@@ -362,9 +451,25 @@ def _digest(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def _readme_lines() -> list:
+    """The lines a reader prints for a cell, as the README's "Two readers" holds them: nine lines, each with ``<...>`` in
+    the place of what a reader derived -- the card, the cell, the count of prompts, a prompt, the new tokens, the
+    sampling, the draft tokens of a cell with them and of one without, a statistic."""
+    section = (MODELS / "README.md").read_text(encoding="utf-8").split("\n## The benchmark card\n")[1].split("\n## ")[0]
+    readers = section.split("\n**Two readers.**", 1)[1]
+    assert "\n```\n" in readers, "the README's 'Two readers' holds no lines: a reader written from it has nothing to print"
+    return readers.split("\n```\n")[1].splitlines()
+
+
+def _said(line: str, derived: dict) -> str:
+    """One line of the README with what a reader derived in the place of every ``<...>``."""
+    return re.sub(r"<([^<>]+)>", lambda field: str(derived[field.group(1)]), line)
+
+
 def _second_reader(path, cell_id: str) -> list:
     """A second reader of a card, written from the format's description and from no name of the module under test -- as a
-    client written for another program reads the same file: the lines it derives for one cell."""
+    client written for another program reads the same file: the lines it derives for one cell, in the README's words."""
+    of_card, of_cell, counted, of_prompt, of_tokens, of_sampling, with_draft, without_draft, of_statistic = _readme_lines()
     raw = Path(path).read_bytes()
     card = json.loads(raw.decode("utf-8"))
     cell = card["cells"][cell_id]
@@ -377,18 +482,19 @@ def _second_reader(path, cell_id: str) -> list:
     listed = None if cell["draft_list"] is None else cell["draft_list"]["sha256"]
     definition = {"format": card["format"], "prompts": prompts, "draft_list_sha256": listed}
     definition.update({key: cell[key] for key in ("new_tokens", "sampling", "draft_tokens", "statistic")})
-    lines = [f"benchmark card {card['name']} ({card['format']}) sha256 {hashlib.sha256(raw).hexdigest()}", f"cell {cell_id} sha256 {_digest(definition)}"]
-    lines.append(f"prompts: {len(prompts)}, in this order, one request at a time")
+    lines = [_said(of_card, {"name": card["name"], "format": card["format"], "card digest": hashlib.sha256(raw).hexdigest()})]
+    lines.append(_said(of_cell, {"cell id": cell_id, "cell digest": _digest(definition)}))
+    lines.append(_said(counted, {"count of prompts": len(prompts)}))
     for prompt in prompts:
         options = json.dumps(prompt["chat_template_kwargs"], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        pinned = prompt["ids_sha256"] or "not pinned"
-        lines.append(f"  {prompt['id']}: {len(prompt['messages'])} message(s), sha256 {_digest(prompt)}, chat_template_kwargs {options}, ids_sha256 {pinned}")
-    lines.append(f"new tokens of a request: {cell['new_tokens']}, forced ({cell['new_tokens'] - 1} intervals behind the first)")
-    lines.append(f"sampling: {cell['sampling']}")
+        derived = {"prompt id": prompt["id"], "count of messages": len(prompt["messages"]), "prompt digest": _digest(prompt), "template options": options}
+        lines.append(_said(of_prompt, {**derived, "pinned ids digest": prompt["ids_sha256"] or "not pinned"}))
+    lines.append(_said(of_tokens, {"new_tokens": cell["new_tokens"], "new_tokens - 1": cell["new_tokens"] - 1}))
+    lines.append(_said(of_sampling, {"sampling": cell["sampling"]}))
     drafted = cell["draft_tokens"]
-    lines.append(f"draft tokens: {drafted} a step, proposed from the list of sha256 {listed}" if drafted else "draft tokens: none (plain decode)")
+    lines.append(_said(with_draft, {"draft_tokens": drafted, "draft list digest": listed}) if drafted else without_draft)
     names = ["sum_of_spans"] if cell["statistic"] == "sum_of_spans" else ["median_of_medians", "sum_of_spans"]
-    return lines + [f"statistic: {name}: {STATISTICS[name]}" for name in names]
+    return lines + [_said(of_statistic, {"statistic": name, "definition": STATISTICS[name]}) for name in names]
 
 
 def test_two_readers_of_one_card_print_the_same_protocol_for_every_cell(tmp_path, monkeypatch):
@@ -407,6 +513,7 @@ def test_two_readers_of_one_card_print_the_same_protocol_for_every_cell(tmp_path
             first, second = benchmark_card.protocol_lines(card, cell), _second_reader(path, cell_id)
             assert first == second, (path.name, cell_id)
             assert first[1] == f"cell {cell_id} sha256 {cell.digest()}" and len(first) == 6 + len(cell.prompts) + len(cell.statistics())
+            assert not any("<" in line or "{name}" in line for line in first), "every place of a line is filled"
     card = benchmark_card.read(str(tmp_path / "card.json"))
     rounds, held = card.cells["rounds"], _second_reader(tmp_path / "card.json", "rounds")
     assert benchmark_card.protocol_lines(card, rounds) == held
@@ -677,8 +784,9 @@ def test_the_reader_of_results_labels_a_run_without_a_card_and_refuses_two_cards
     assert rows[0]["card_sha256"] == rows[1]["card_sha256"] == block["card_sha256"] and rows[2]["card_sha256"] is None
     assert (rows[0]["statistic"], rows[0]["time_per_output_token_ms"]) == ("median_of_medians", 10.0) and rows[1]["time_per_output_token_ms"] is None
     assert benchmark_card.table_lines(rows) == [
-        f"timed.json: BENCHMARK cell rounds (card sha256 {block['card_sha256'][:12]}, cell sha256 {block['cell_sha256'][:12]}): median_of_medians 10.000 ms per token, 100.0 tokens/s",
-        f"plain.json: BENCHMARK cell rounds (card sha256 {block['card_sha256'][:12]}, cell sha256 {block['cell_sha256'][:12]})",
+        f"timed.json: BENCHMARK cell rounds (card sha256 {block['card_sha256'][:12]}, cell sha256 {block['cell_sha256'][:12]}): "
+        "median_of_medians 10.000 ms per token, 100.0 tokens/s over 1 round; no end id among the new ids",
+        f"plain.json: BENCHMARK cell rounds (card sha256 {block['card_sha256'][:12]}, cell sha256 {block['cell_sha256'][:12]}); no end id among the new ids",
         "typed.json: DIAGNOSTIC (made without a benchmark card: a run of what was typed, no cell of a benchmark)",
     ]
     # the same cell of another card -- one more space in the file -- is another digest: not one benchmark
@@ -721,3 +829,60 @@ def test_the_reader_of_results_labels_a_run_without_a_card_and_refuses_two_cards
         assert str(said.value).startswith(sentence), name
     with pytest.raises(benchmark_card.CardError, match=r"^absent.json: No such file or directory$"):
         benchmark_card.table([str(tmp_path / "absent.json")])
+
+
+def test_the_reader_of_results_gives_a_run_without_a_rate_its_reason_and_every_row_the_stop(tmp_path):
+    """What a reader needs before it reads a figure as the cell's.  A run whose check did not hold states no rate and says
+    why: its row carries the reason, and its line says ``no figure of`` the statistic with that reason in the place of
+    the figure -- never the time per token in the form of a passing run.  A row of a timed result carries the rounds
+    its figure is formed over, and its line says them.  And every row of a card carries the stop read from the new
+    ids: two results of ONE cell digest, one with an end id among its new ids and one without, decoded under two
+    rules, and their lines say so; a prompt that made no ids is named."""
+    import benchmark_card
+
+    resolved = _resolved_small(tmp_path)
+    end = 99  # an end id of the made-up checkpoint
+    new = [[11, 12, 13, 14, 15], [21, 22, end, 24, 25], [31, 32, 33, 34, end]]
+    rounds = [
+        [{"span_ms": 40.0, "steps": 4, "new_ids": new[0]}, {"span_ms": 30.0, "steps": 2, "new_ids": new[1]}, {"span_ms": 20.0, "steps": 1, "new_ids": new[2]}],
+        [{"span_ms": 44.0, "steps": 4, "new_ids": new[0]}, {"span_ms": 26.0, "steps": 2, "new_ids": new[1]}, {"span_ms": 28.0, "steps": 1, "new_ids": new[2]}],
+    ]
+    differing = copy.deepcopy(rounds)
+    differing[1][2]["new_ids"] = [31, 32, 33, 34, 36]  # the third prompt's second round made another token
+    reason = "not printed: the timed requests of one prompt did not compute one list of tokens"
+    kept_out = [[dict(one, new_ids=[token if token != end else 7 for token in one["new_ids"]]) for one in made] for made in rounds]
+
+    def written(name, block):
+        (tmp_path / name).write_text(json.dumps({"benchmark_card": block}))
+        return str(tmp_path / name)
+
+    files = [
+        written("passed.json", resolved.timed_result(rounds, [end])),
+        written("failed.json", resolved.timed_result(differing, [end], reason)),
+        written("kept_out.json", resolved.timed_result(kept_out, [end])),
+        written("untimed.json", resolved.result([new[0], new[1]], [end])),
+    ]
+    passed, failed, other, untimed = rows = benchmark_card.table(files)
+    assert len({row["cell_sha256"] for row in rows}) == 1, "one cell by its digest"
+    carried = ("rounds", "reason", "rounds_agree", "every_request_made_the_cells_new_tokens", "end_id_among_new_ids", "no_new_ids")
+    assert [passed[key] for key in carried] == [2, None, True, True, ["accents", "sky"], []]
+    assert [failed[key] for key in carried] == [2, reason, False, True, ["accents", "sky"], []] and failed["tokens_per_second"] is None
+    assert [other[key] for key in carried] == [2, None, True, True, [], []]
+    assert [untimed[key] for key in carried] == [None, None, None, None, ["accents"], ["sky"]]
+    named = f"BENCHMARK cell rounds (card sha256 {passed['card_sha256'][:12]}, cell sha256 {passed['cell_sha256'][:12]})"
+    lines = benchmark_card.table_lines(rows)
+    assert lines == [
+        f"passed.json: {named}: median_of_medians 7.250 ms per token, 137.9 tokens/s over 2 rounds; an end id among the new ids of accents, sky",
+        f"failed.json: {named}: no figure of median_of_medians over 2 rounds: {reason}; an end id among the new ids of accents, sky",
+        f"kept_out.json: {named}: median_of_medians 7.250 ms per token, 137.9 tokens/s over 2 rounds; no end id among the new ids",
+        f"untimed.json: {named}; an end id among the new ids of accents (no new ids of sky)",
+    ]
+    assert "ms per token" not in lines[1] and "tokens/s" not in lines[1], "a run that states no rate has no figure of the cell"
+    assert failed["time_per_output_token_ms"] is not None, "the result keeps its times; the line does not print them as the cell's figure"
+    # a result that says its requests did not all make the cell's count, or that its rounds differ, beside a rate: said on the line
+    short = resolved.timed_result([[dict(one, new_ids=one["new_ids"][:4]) for one in rounds[0]]], [end])
+    said = benchmark_card.table_lines(benchmark_card.table([written("short.json", short)]))[0]
+    assert "tokens/s over 1 round (NOT one list of the cell's new tokens per prompt: rounds_agree, every_request_made_the_cells_new_tokens); " in said
+    # one round is said as one round
+    single = benchmark_card.table_lines(benchmark_card.table([written("single.json", resolved.timed_result(rounds[:1], [end]))]))[0]
+    assert " tokens/s over 1 round; an end id among the new ids of accents, sky" in single
