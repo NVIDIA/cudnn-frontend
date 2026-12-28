@@ -618,10 +618,10 @@ class _FlashAttentionDSABackwardDSinkSm90:
         warp = tidx // Int32(32)
         lane = tidx % Int32(32)
         smem = SmemAllocator()
-        partials = smem.allocate_tensor(Float32, cute.make_layout((self._NUM_WARPS,)), byte_alignment=16)
+        partials = smem.allocate_tensor(Float64, cute.make_layout((self._NUM_WARPS,)), byte_alignment=16)
         LOG2_E = math.log2(math.e)
         sink_log2 = mAttnSink[head_idx] * LOG2_E
-        acc = Float32(0.0)
+        acc = Float64(0.0)
         for q_idx in cutlass.range(tidx, mLSE.shape[1], self._NUM_THREADS):
             lse_row = mLSE[batch_idx, q_idx, head_idx]
             p_sink = Float32(0.0)
@@ -630,16 +630,25 @@ class _FlashAttentionDSABackwardDSinkSm90:
                 p_sink = Float32(1.0) / (Float32(1.0) + cute.math.exp2(lse_log2 - sink_log2))
                 if lse_log2 == sink_log2:
                     p_sink = Float32(0.5)
-            acc += -p_sink * mdPsum[batch_idx, q_idx, head_idx]
-        acc = warp_reduce(acc, operator.add)
-        if lane == Int32(0):
-            partials[warp] = acc
-        cute.arch.sync_threads()
-        if tidx == Int32(0):
-            total = Float64(0.0)
-            for w in cutlass.range_constexpr(self._NUM_WARPS):
-                total += Float64(partials[w])
-            mdSink[head_idx] = Float32(total)
+            acc += Float64(-p_sink * mdPsum[batch_idx, q_idx, head_idx])
+
+        if mLSE.shape[1] <= cute.arch.WARP_SIZE:
+            # Keep the original FP32 tree when all queries fit in a single warp.
+            result = warp_reduce(Float32(acc), operator.add)
+            if tidx == Int32(0):
+                mdSink[head_idx] = result
+        else:
+            # Opposing contributions can land in different warps. Preserve small
+            # terms in both the lane sums and the warp tree until they cancel.
+            acc = warp_reduce(acc, operator.add)
+            if lane == Int32(0):
+                partials[warp] = acc
+            cute.arch.sync_threads()
+            if tidx == Int32(0):
+                total = Float64(0.0)
+                for w in cutlass.range_constexpr(self._NUM_WARPS):
+                    total += partials[w]
+                mdSink[head_idx] = Float32(total)
 
     kernel.set_name_prefix("cudnn")
 

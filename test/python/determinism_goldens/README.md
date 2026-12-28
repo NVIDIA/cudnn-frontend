@@ -10599,10 +10599,10 @@ python -m pytest "$d/test_DSA_sparse_attention_backward.py" -m 'L0 or L1' -rs \
 #### SM90 H96 cancellation and H32 KV refill
 
 On H20-3e with PyTorch 2.9.1+cu128, driver 570.133.20 and CuTe DSL 4.8.0
-(CUDA 12.9 compiler), the following selection passed all 19 cases with the
-single-launch H96 atomic path (322 passed, 466 skipped, 0 failed across the
-`L0 or L1` DSA suite and 162 passed on `cpu_only_test`). Run from
-`test/python`:
+(CUDA 12.9 compiler), `da181b5b4` passed 322 tests with 466 skipped across
+the `L0 or L1` DSA suite and 162 passed on `cpu_only_test`. With the expanded
+sink-gradient check and FP64 accumulation below, all 19 focused cases passed
+on the same runtime. Run from `test/python`:
 
 ```bash
 python -m pytest -q -rs deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py \
@@ -10614,10 +10614,17 @@ the first four queries each contribute +65536 and -65536 on their respective
 planes. The next 252 queries each contribute 1/512, giving 0.4921875. In
 atomic mode, 8,192 queries each contribute 31.501953125 and -31.5, giving
 16. Both results matched exactly. These are accuracy checks. Atomic updates
-remain unordered. The H32 D512 BF16 `d_sink` cross-warp cancellation case
-recovers the exact `2**-9` residual across warps 0, 1 and 7 via FP64 warp
-summation, and the H32/H96 inline `mRankCodes=None` fallback matches the
+remain unordered. The H32/H96 inline `mRankCodes=None` fallback matches the
 precomputed-code path byte for byte.
+
+The expanded H32 D512 BF16 `d_sink` test uses 257 queries. One valid
+zero logit, a zero sink and a value of 2 give an output of 1. Rows 0 and 224
+contribute +65536 and -65536. A third contribution of `2**-9` shares a
+lane with row 0, shares only its warp, or lands in another warp. Combining
+only the eight warp sums in FP64 (`da181b5b4`) lost the residual in 22 of
+32 heads. Accumulating in FP64 from the first sum recovered it exactly in
+all 32 heads on the same H20-3e. The single-warp FP32 reduction for up to
+32 queries is unchanged. No golden files were modified.
 
 For H32 D576 BF16 `shards`, 128 queries each select all 256 KV rows. Each
 CTA refills both KV stages. dQ, dKV and dSink matched the independent

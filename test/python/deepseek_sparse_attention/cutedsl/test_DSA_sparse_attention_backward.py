@@ -7333,7 +7333,9 @@ def test_DSA_sparse_attention_backward_sm90_scratch_workspace_bytes_formula():
         )
         == expected_records
     )
-    slot_bytes = ws_align(s_q * 128 * 4)
+    # Each slot array rounds up independently.
+    width = 129
+    slot_bytes = ws_align(s_q * width * 4)
     assert (
         flash_attn_bwd_sm90_workspace_size(
             s_q,
@@ -7342,7 +7344,7 @@ def test_DSA_sparse_attention_backward_sm90_scratch_workspace_bytes_formula():
             num_heads,
             deterministic=True,
             deterministic_dkv_mode="records",
-            max_topk=128,
+            max_topk=width,
         )
         == expected_records + 2 * slot_bytes
     )
@@ -7354,7 +7356,7 @@ def test_DSA_sparse_attention_backward_sm90_scratch_workspace_bytes_formula():
             num_heads,
             deterministic=True,
             deterministic_dkv_mode="shards",
-            max_topk=128,
+            max_topk=width,
         )
         == expected_cluster16 + slot_bytes
     )
@@ -7760,26 +7762,27 @@ def test_DSA_sparse_attention_backward_sm90_positional_rank_buffers():
 
 @pytest.mark.L0
 def test_DSA_sparse_attention_backward_sm90_deterministic_dsink_cross_warp_cancellation():
-    """Keep the exact d_sink residual when opposite warp partials cancel across the 8-warp reduction."""
+    """Preserve small d_sink contributions before, within and after each warp reduction."""
     _require_sm90_deterministic_relay()
     from cudnn import DSA
 
-    rows, heads, dim = 256, 32, 512
+    rows, heads, dim = 257, 32, 512
     q = torch.zeros((rows, heads, dim), device="cuda", dtype=torch.bfloat16)
-    kv = torch.zeros((64, dim), device=q.device, dtype=q.dtype)
-    out = torch.zeros_like(q)
-    dout = torch.zeros_like(q)
-    # lse = sink = 0 gives p_sink = 1/2. Queries 0, 32 and 224 land in warps 0, 1 and 7,
-    # contributing +65536, +2**-9 and -65536; FP32 cross-warp summation loses the +2**-9 residual.
-    out[0, :, :256] = 16.0
-    dout[0, :, :256] = -32.0
-    out[32, :, 0] = 2**-4
-    dout[32, :, 0] = -(2**-4)
-    out[224, :, :256] = 16.0
-    dout[224, :, :256] = 32.0
+    kv = q.new_full((64, dim), 2.0)
     lse = torch.zeros((rows, heads), device=q.device, dtype=torch.float32)
-    sink = torch.zeros(heads, device=q.device, dtype=torch.float32)
+    sink = lse.new_zeros(heads)
     idx = torch.full((rows, 64), -1, device=q.device, dtype=torch.int32)
+    idx[:, 0] = 0
+    # One zero logit and a zero sink give P = p_sink = 1/2 and O = 1.
+    # Rows 0 and 224 contribute +65536 and -65536 in warps 0 and 7.
+    out = torch.ones_like(q)
+    dout = torch.zeros_like(q)
+    dout[0] = -256
+    dout[224] = 256
+    # Add 2**-9 in the same lane as row 0, a neighboring lane, or another warp.
+    dout[256, 0::3, 0] = -(2**-8)
+    dout[1, 1::3, 0] = -(2**-8)
+    dout[32, 2::3, 0] = -(2**-8)
     result = DSA.sparse_attention_backward_wrapper(
         q,
         kv,
@@ -8152,115 +8155,55 @@ def test_DSA_sparse_attention_backward_sm90_m32_and_h96_records_duplicates_and_c
     dkv = torch.empty_like(kv)
     d_sink = torch.empty_like(attn_sink)
 
-    # Eager warmup + reference check.
-    flash_attn_bwd_sm90(
-        q,
-        kv,
-        out,
-        dout,
-        lse,
-        attn_sink,
-        topk_idxs,
-        dq,
-        dkv,
-        d_sink,
-        workspace,
-        softmax_scale=softmax_scale,
-        topk_length=topk_length,
-        deterministic=True,
-        deterministic_dkv_mode="records",
-    )
-    torch.cuda.synchronize()
-    dq_eager0, dkv_eager0, ds_eager0 = dq.clone(), dkv.clone(), d_sink.clone()
-    assert torch.count_nonzero(dkv_eager0[s_kv - 32 :]) == 0
-    check_ref_dsa_sparse_attention_backward(
-        q,
-        kv,
-        attn_sink,
-        topk_idxs,
-        out,
-        dout,
-        lse,
-        dq_eager0,
-        dkv_eager0,
-        ds_eager0,
-        softmax_scale=softmax_scale,
-        topk_length=topk_length,
-    )
+    def launch(outputs):
+        flash_attn_bwd_sm90(
+            q,
+            kv,
+            out,
+            dout,
+            lse,
+            attn_sink,
+            topk_idxs,
+            *outputs,
+            workspace,
+            softmax_scale=softmax_scale,
+            topk_length=topk_length,
+            deterministic=True,
+            deterministic_dkv_mode="records",
+        )
 
-    # Capture on non-default stream.
-    dq_g, dkv_g, ds_g = torch.empty_like(q), torch.empty_like(kv), torch.empty_like(attn_sink)
+    eager = (dq, dkv, d_sink)
+    launch(eager)
+    assert torch.count_nonzero(dkv[s_kv - 32 :]) == 0
+    check_ref_dsa_sparse_attention_backward(q, kv, attn_sink, topk_idxs, out, dout, lse, *eager, softmax_scale=softmax_scale, topk_length=topk_length)
+
+    captured = tuple(torch.empty_like(tensor) for tensor in eager)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        graph = torch.cuda.CUDAGraph()
+    graph = torch.cuda.CUDAGraph()
+
+    def check_replay(fill):
+        workspace.fill_(fill)
+        for tensor in captured:
+            tensor.zero_()
+        graph.replay()
+        for actual, expected in zip(captured, eager):
+            assert torch.equal(bitwise_bits(actual), bitwise_bits(expected))
+
+    try:
         with torch.cuda.graph(graph, stream=stream):
-            flash_attn_bwd_sm90(
-                q,
-                kv,
-                out,
-                dout,
-                lse,
-                attn_sink,
-                topk_idxs,
-                dq_g,
-                dkv_g,
-                ds_g,
-                workspace,
-                softmax_scale=softmax_scale,
-                topk_length=topk_length,
-                deterministic=True,
-                deterministic_dkv_mode="records",
-            )
-    torch.cuda.current_stream().wait_stream(stream)
+            launch(captured)
+        torch.cuda.current_stream().wait_stream(stream)
+        check_replay(0x3C)
 
-    # Poisoned replay with original inputs matches eager bitwise.
-    workspace.fill_(0x3C)
-    dq_g.zero_()
-    dkv_g.zero_()
-    ds_g.zero_()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(bitwise_bits(dq_g), bitwise_bits(dq_eager0))
-    assert torch.equal(bitwise_bits(dkv_g), bitwise_bits(dkv_eager0))
-    assert torch.equal(bitwise_bits(ds_g), bitwise_bits(ds_eager0))
-
-    # Changed-input replay: mutate topk_idxs, topk_length, out, lse in place and compare to fresh eager run.
-    idx2, tlen2, out2, lse2 = _make_sparse(1)
-    topk_idxs.copy_(idx2)
-    topk_length.copy_(tlen2)
-    out.copy_(out2)
-    lse.copy_(lse2)
-    workspace.fill_(0x7E)
-    dq_g.zero_()
-    dkv_g.zero_()
-    ds_g.zero_()
-    graph.replay()
-    torch.cuda.synchronize()
-    dq_replay2, dkv_replay2, ds_replay2 = dq_g.clone(), dkv_g.clone(), ds_g.clone()
-
-    workspace.fill_(0xA5)
-    flash_attn_bwd_sm90(
-        q,
-        kv,
-        out,
-        dout,
-        lse,
-        attn_sink,
-        topk_idxs,
-        dq,
-        dkv,
-        d_sink,
-        workspace,
-        softmax_scale=softmax_scale,
-        topk_length=topk_length,
-        deterministic=True,
-        deterministic_dkv_mode="records",
-    )
-    torch.cuda.synchronize()
-    assert torch.equal(bitwise_bits(dq_replay2), bitwise_bits(dq))
-    assert torch.equal(bitwise_bits(dkv_replay2), bitwise_bits(dkv))
-    assert torch.equal(bitwise_bits(ds_replay2), bitwise_bits(d_sink))
+        # Replay must rebuild ranks when the inputs change at the captured addresses.
+        for dst, src in zip((topk_idxs, topk_length, out, lse), _make_sparse(1)):
+            dst.copy_(src)
+        workspace.fill_(0xA5)
+        launch(eager)
+        check_replay(0x7E)
+    finally:
+        graph.reset()
 
 
 @pytest.mark.L0

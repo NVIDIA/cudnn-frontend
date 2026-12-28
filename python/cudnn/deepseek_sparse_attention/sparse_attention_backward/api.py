@@ -105,9 +105,9 @@ class SparseAttentionBackward(APIBase):
           launch; the CTAs sharing a plane row add along a per-row chain in a
           fixed order) where its workspace fits, and the ``'records'`` rule
           elsewhere.
-        - ``'shards'``: the bounded-wave shard layout, or the cluster relay
-          for large contexts, chosen from the query and KV extents alone; the
-          private-plane layout for every shape on the H128 two-CTA backends.
+        - ``'shards'``: the cluster relay on SM90. Generic SM100 plans choose
+          the bounded-wave shard layout or the large-context cluster relay
+          from the query and KV extents. H128 two-CTA plans use private planes.
 
         Each mode is bitwise reproducible from run to run; the modes round
         differently from one another. Values other than the default require
@@ -577,9 +577,9 @@ class SparseAttentionBackward(APIBase):
         wave, a total count, and sixteen 32-bit tickets. An explicit logical
         cluster size 4, 8, 16, 32, or 64 instead uses 32, 16, 8, 4, or
         2 FP32 planes respectively, followed by packed relay-mask rows. Both
-        SM90 deterministic layouts add one int32 per top-k slot for each
-        query's rows in ascending order, and conflict-rank ``records`` adds a
-        second int32 per top-k slot for precomputed rank codes. Ordinary SM90
+        SM90 deterministic layouts reserve an int32 array of sorted rows.
+        Conflict-rank ``records`` reserves another for rank codes. Each array
+        has the Top-K shape and rounds up separately to 128 bytes. Ordinary SM90
         and two-CTA plans with direct FP32 deposits need only the LSE/OdO
         statistics workspace. The returned size is authoritative for this plan.
         ``execute()`` accepts a larger contiguous uint8 buffer on the plan
@@ -874,9 +874,10 @@ def sparse_attention_backward_wrapper(
     ``deterministic_relay_cluster_size`` optionally fixes a deterministic
     SM90 or SM100 generic-M64 large-context plan to a 4-, 8-, 16-, 32-, or
     64-CTA logical relay. SM90 uses the widest launchable C16/C8/C4 physical
-    cluster and ordered phases when necessary. ``None`` selects conflict-rank
-    records on SM90 and the automatic policy on SM100. These plan-time
-    choices change the required workspace or launch schedule and remain fixed
+    cluster and ordered phases when necessary. With ``None``, SM90 follows
+    ``deterministic_dkv_mode`` (default ``'records'``, or ``'shards'`` for the
+    cluster relay) and SM100 uses its automatic relay policy. These choices
+    change the required workspace or launch schedule and remain fixed
     across every execution and CUDA Graph replay of the cached plan.
     """
     if return_cli_target and cli_target_head_count is None:

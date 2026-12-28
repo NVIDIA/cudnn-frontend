@@ -203,8 +203,9 @@ def flash_attn_bwd_sm90(
         dq: preallocated (total_S_q, nheads, headdim), same dtype as q
         dkv: preallocated (total_S_kv, headdim), same dtype as kv or FP32
         d_sink: preallocated (nheads,) float32
-        workspace: uint8 CUDA scratch of at least
-            ``flash_attn_bwd_sm90_workspace_size`` bytes
+        workspace: contiguous, 16-byte-aligned CUDA uint8 scratch on q's device.
+            Size it with ``flash_attn_bwd_sm90_workspace_size`` for this launch.
+            Keep it separate from the inputs and outputs until all work completes.
         softmax_scale: float (default: 1/sqrt(headdim))
         topk_length: (total_S_q,) int32, optional per-query valid prefix
             length, clamped to `[0, topk_max]` by the kernel.
@@ -350,8 +351,8 @@ def flash_attn_bwd_sm90(
         dkv_accum = dkv.view(1, 1, -1)
     else:
         dkv_accum = carver.take(num_dkv_shards * physical_plane_elems, torch.float32).view(1, num_dkv_shards, physical_plane_elems)
-    # Deterministic dKV ranks writers by query order, so every CTA walks its rows in ascending KV order: a writer then
-    # waits only for nearby rows of lower-ranked queries. CLI targets are written per original slot and keep slot order.
+    # Sorting groups duplicate rows even when their copies span the 64-slot blocks
+    # visited from last to first. CLI targets preserve the original slot order.
     sort_rows = deterministic and cli_target is None and max_topk > 0
     sorted_topk4 = carver.take(total_S_q * max_topk, torch.int32).view(1, total_S_q, max_topk) if sort_rows else None
     rank_codes4 = carver.take(total_S_q * max_topk, torch.int32).view(1, total_S_q, max_topk) if conflict_rank else None

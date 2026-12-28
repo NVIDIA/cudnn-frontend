@@ -1238,6 +1238,10 @@ for replay, batch-invariance, and stress-test results.
   only the planes reached by each KV row, in ascending plane order. Plane
   assignment follows query order, so dKV stays batch dependent and the
   SM90 BF16 status stays **Replay only**.
+  Both deterministic SM90 modes reduce `d_sink` in a fixed order. Up to
+  32 queries use an FP32 warp reduction. Larger batches sum the FP32
+  contributions in FP64 and return FP32. Changing the query count can
+  therefore change the rounding even at a fixed query offset.
   Duplicate active indices within one query are supported except with
   `cli_target`. With the default dKV dtype, FP16 and other SM90 head-count
   and dimension combinations remain unverified for this records path.
