@@ -4407,6 +4407,7 @@ def _sm100_d256_specs():
         kv_mask=True,
         # FP8 K/V widened in the load and store warps; dense, unpacked, unsplit queries outside the batch-invariant class.
         mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
+        device_scale=True,
     )
     swap_ab = replace(
         base,
@@ -4465,6 +4466,7 @@ def _sm100_d256_specs():
         kv_mask=False,
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
         # FP8 and NVFP4 K/V widened exactly in the load and store warps, with per-tensor descales (descale_v multiplies O
         # before its rounding) or, over FP8 K/V on dense or paged K/V, per-(token, KV head) ones.
         mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
