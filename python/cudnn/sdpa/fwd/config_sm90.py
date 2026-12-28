@@ -816,7 +816,8 @@ class TemplateParams:
     # K ring to two slots. The launcher runs it only when the bound V and its page table alias K's. Appended.
     shared_kv: bool = False
     # Dense execute-time shape overrides: grid, lengths and the output bound follow the live (B, S_q, S_kv), each at most
-    # its declaration. Unsplit, unpaged, unbiased half-precision multi-Q only, one tile per CTA in NATURAL order.
+    # its declaration. Unpaged, unbiased half precision (multi-Q unpacked and unsplit, or three-warpgroup), one tile per CTA
+    # in NATURAL order.
     dense_bounded: bool = False
 
 
@@ -893,22 +894,22 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     if params.runtime_scale and not persistent_thd:
         raise ValueError("SM90 runtime attn_scale requires persistent THD")
     if params.dense_bounded and (
-        flavor not in MULTI_Q_GEOMETRY
+        (flavor not in MULTI_Q_GEOMETRY and flavor != D512_FLAVOR)
         or params.thd_varlen
         or params.persistent
         or params.causal_walk
         or params.causal_claim
         or params.sched_policy != SCHED_NATURAL
         or params.page_size
-        or params.split_kv != 1
+        or (params.split_kv != 1 and flavor != D512_FLAVOR)
         or params.has_bias
         or params.batch_invariant
-        or params.pack_gqa
+        or (params.pack_gqa and flavor != D512_FLAVOR)
         or params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16)
         or params.dtype_kv != -1
     ):
         raise ValueError(
-            "SM90 dense shape overrides run the multi-Q body unsplit, unpaged, unbiased and unpacked, FP16/BF16, one tile per CTA in NATURAL order"
+            "SM90 dense shape overrides run the multi-Q body unpacked and unsplit or the three-warpgroup body, unpaged and unbiased, FP16/BF16, one tile per CTA in NATURAL order"
         )
     if (flavor in FLAVORS and flavor != D512_FLAVOR) or flavor == D64_FP8:
         declared = declared_features(

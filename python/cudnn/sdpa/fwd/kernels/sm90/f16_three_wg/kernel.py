@@ -127,11 +127,13 @@ from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.config import TemplateParams, from
 PARAMS: TemplateParams = from_shared(globals().get("FROST_TEMPLATE_PARAMS", TemplateParams()))
 validate_params(PARAMS)
 
-# The tile specializes its scheduler and metadata offsets on the declared batch.
-PREPARED_FIXED_BATCH = True
+# The tile specializes its scheduler and metadata offsets on the declared batch, except a bounded dense plan.
+PREPARED_FIXED_BATCH = not PARAMS.dense_bounded
 PREPARED_WORKSPACE_ALIGNMENT = 128
 PREPARED_DENSE_FLEX = True
-PREPARED_FIXED_SHAPE = True
+PREPARED_FIXED_SHAPE = not PARAMS.dense_bounded
+# A bounded split writes its partials, and the combine reads them, at the live (B, S_q).
+PREPARED_SPLIT_LIVE_S_Q = PARAMS.dense_bounded and PARAMS.split_kv > 1
 PREPARED_KV_TAIL_NATIVE = True
 
 STORAGE_DTYPE = {DTYPE_FP16: cutlass.Float16, DTYPE_BF16: cutlass.BFloat16}[PARAMS.dtype_qkv]
@@ -246,6 +248,7 @@ class SM90FusedMultiHeadAttentionForward:
         v_sf_swizzled: bool = False,
         two_ctas: bool = False,
         shared_kv: bool = False,
+        dense_bounded: bool = False,
     ):
         """Initialize the SM90 D512 FMHA prefill kernel configuration.
 
@@ -358,6 +361,11 @@ class SM90FusedMultiHeadAttentionForward:
         # Dense unpaged plans read S_q and S_kv from the views at launch, so one artifact serves every length; THD and
         # paged plans keep the declared envelope.
         self.runtime_s = not thd_varlen and page_size == 0
+        # Dense shape overrides: ``shape`` is the declared envelope; the grid's batch and every length follow the live
+        # views, so no declared length fact (whole Q tiles, square, KV-tile aligned) may fold.
+        if dense_bounded and not (self.runtime_s and sched_policy == SCHED_NATURAL and not batch_invariant):
+            raise ValueError("prefill_d512_f16_sm90: dense shape overrides run the dense unpaged body in NATURAL order")
+        self.dense_bounded = dense_bounded
         self.kv_tma_rows = min(page_size, self.KV_TILE) if page_size else self.KV_TILE
         # Pages below the 8-row swizzle atom on 128-column tiles: the producer warpgroup gathers K/V rows with 16 B cp.async
         # into the TMA box layout (one granule per thread per key) instead of one box per page. The K/V full barriers then
@@ -491,15 +499,15 @@ class SM90FusedMultiHeadAttentionForward:
         # Every launched Q row is real only on a dense graph whose declared Q length is
         # whole tiles; online_softmax's row-validity test and _run_unit's partial-tile
         # guard fold away.
-        self.q_rows_full = not self.thd_varlen and not self.dense_q_lengths and self.s_q % self.tokens_per_tile == 0
-        self.square = self.s_q == self.s_kv
+        self.q_rows_full = not (self.thd_varlen or self.dense_q_lengths or self.dense_bounded) and self.s_q % self.tokens_per_tile == 0
+        self.square = self.s_q == self.s_kv and not self.dense_bounded
         # A runtime-S launch cannot fold length facts a constant S would, so state the ones the key implies:
         # - a live row r of a square causal plan (no right window) sees columns <= r < S_q == S_kv, so the KV-tail mask
         #   is implied;
         # - without causal or a left window and with whole Q tiles, only the first (KV-tail) tile is ever masked.
         causal_bounds_kv = self.square and self.mask_flags == MASK_CAUSAL and self.window_right == 0 and not (self.dense_q_lengths or self.dense_kv_lengths)
         # S_kv a whole number of KV tiles leaves no column past the tail. The key names the mask this leaves (kv_tail_mask).
-        self.kv_aligned = self.runtime_s and not self.dense_kv_lengths and self.s_kv % self.KV_TILE == 0
+        self.kv_aligned = self.runtime_s and not (self.dense_kv_lengths or self.dense_bounded) and self.s_kv % self.KV_TILE == 0
         self.kv_tail_mask = MASK_NONE if self.runtime_s and (causal_bounds_kv or self.kv_aligned) else MASK_PADDED
         self.boundary_phases = not (self.runtime_s and self.mask_flags == MASK_NONE and self.q_rows_full)
         # Q and K have equal row counts. V/O retain their own width.
@@ -1799,7 +1807,11 @@ class SM90FusedMultiHeadAttentionForward:
                 skip = cute.math.min(split * span, iterations)
                 kv_right = kv_right - skip
                 iterations = cute.math.min(span, iterations - skip)
-            output_batch = split if cutlass.const_expr(self.thd_varlen) else batch + split * self.b
+            batches = self.b
+            if cutlass.const_expr(self.dense_bounded):
+                # The live batch the flat grid launched: partial planes are split-major over it.
+                batches = cute.arch.grid_dim()[0] // (((q_extent + self.tokens_per_tile - 1) // self.tokens_per_tile) * self.heads)
+            output_batch = split if cutlass.const_expr(self.thd_varlen) else batch + split * batches
         kv_head = head * self.heads_per_tile // self.qh_per_kh
         # Paged: tokens before this request's first visible page load as TMA-OOB zeros (see swa_first_page).
         kv_first = cutlass.Int32(0)
@@ -2701,9 +2713,10 @@ class SM90FusedMultiHeadAttentionForward:
                 *extents,
                 lpt_l2_launch(cutlass.Int32(self.heads), cutlass.Int32(self.b), q_tiles, self.heads // self.h_kv, extents[1], row_bytes, SCHED_L2_BUDGET_BYTES),
             )
-        grid = (q_tiles, self.heads, self.b)
+        batches = cutlass.Int32(q.shape[0]) if cutlass.const_expr(self.dense_bounded) else self.b
+        grid = (q_tiles, self.heads, batches)
         if cutlass.const_expr(self.sched_policy != SCHED_NATURAL or self.split_kv > 1):
-            grid = (q_tiles * self.heads * self.b, 1, self.split_kv)
+            grid = (q_tiles * self.heads * batches, 1, self.split_kv)
         if cutlass.const_expr(self.thd_varlen):
             meta_words = thd_meta_words(self.b, self.thd_origins is not None)
             if cutlass.const_expr(tuple(seq_kv_lens.shape) != (meta_words,)):
@@ -2958,6 +2971,18 @@ def compile(  # noqa: A001
     if PARAMS.thd_varlen:
         # A paged plan keeps S_kv: the page-table capacity bounds the KV walk.
         s_q, s_kv = 0, s_kv if PARAMS.page_size else 0
+    elif PARAMS.dense_bounded:
+        # A bounded launch takes its batch, lengths and strides from the bound views: the declaration reaches the build only
+        # through the TMA mode order, so declarations that share that order share one compile.
+        def ranked(stride, shape):
+            out = [0, 0, 0, 1]
+            for rank, mode in enumerate(sorted(range(3), key=lambda mode: (stride[mode], shape[mode], mode))):
+                out[mode] = rank + 2
+            return tuple(out)
+
+        q_stride, o_stride = ranked(q_stride, (b, h_q, s_q)), ranked(o_stride, (b, h_q, s_q))
+        k_stride, v_stride = ranked(k_stride, (b, h_kv, s_kv)), ranked(v_stride, (b, h_kv, s_kv))
+        b, s_q, s_kv, lse_stride = 2, 0, 0, None if lse_stride is None else (1, 1, 1)
     return _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, target=target, d_qk=d_qk, d_v=d_v, two_ctas=two_ctas)
 
 
@@ -3046,6 +3071,7 @@ def _make_kernel(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride
         v_sf_swizzled=PARAMS.v_sf_swizzled,
         two_ctas=two_ctas,
         shared_kv=shared_kv,
+        dense_bounded=PARAMS.dense_bounded,
     )
     # The V width bounds the batch-invariant split's direct partial stores (the head tile is an envelope).
     kernel.d_v = d_v
