@@ -16,6 +16,7 @@ import pytest
 
 import cudnn
 from cudnn.engines.manifest import MANIFEST
+from cudnn.frost.tile_dsl.constants import DECODE_COMBINE_LEAN_GROUP
 from cudnn.sdpa.fwd import engines, heuristics as heur, placement
 from cudnn.sdpa.fwd import prepared as prep
 from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
@@ -531,10 +532,8 @@ def test_cluster_barrier_is_one_ordered_pair_behind_every_role():
 
 @pytest.mark.host_only(80)
 def test_form_holds_the_split_counts_of_the_lean_group():
-    """The contract's split range is the lean wide group of the separate pass (read from its source: the module needs the DSL)."""
-    combine = ast.parse((Path(prep.__file__).parent / "kernels/sm100/split_combine.py").read_text())
-    lean = next(n.value.value for n in combine.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "G_S")
-    assert swap_ab.CLUSTER_REDUCE_SPLITS == (2, lean)
+    """The contract's split range is the lean wide group of the separate pass (split_combine.G_S, owned DSL-free by tile_dsl.constants)."""
+    assert swap_ab.CLUSTER_REDUCE_SPLITS == (2, DECODE_COMBINE_LEAN_GROUP)
 
 
 @pytest.mark.parametrize("s_kv", [128, 2048, 16384])

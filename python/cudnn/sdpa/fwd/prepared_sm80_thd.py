@@ -151,6 +151,7 @@ def graph_launch(api, binding, facts, *, lens, origins, logical_scale):
         right_bound=int(api.right_bound_runtime),
         sink_stride=int(sink_stride),
         lse=lse,
+        workspace_bytes=int(api.scratch_workspace_bytes()),
     )
     tensors = (binding.q, binding.k, binding.v, binding.o, binding.stats if api.lse_desc is not None else None, *lens)
     tensors += (binding.sink_token if api.has_sink else None,)

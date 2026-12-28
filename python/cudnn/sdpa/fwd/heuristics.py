@@ -68,6 +68,7 @@ from cudnn.sdpa.fwd import config_sm80 as _sm80_config
 from cudnn.sdpa.fwd.config_sm90 import d128_causal_route as _sm90_d128_causal_route, pack_group as sm90_pack_group
 from cudnn.sdpa.fwd.config_swap_ab import BI_GATHER_PAGES
 from cudnn.sdpa.fwd.kernels.sm90.decode_fp8 import contract as _sm90_decode_fp8
+from cudnn.sdpa.fwd.kernels.sm107.d128_f16_multi_q import contract as _sm107_multi_q
 from cudnn.sdpa.fwd.config_sm100 import (
     d256_mxfp8_pair_leg,
     FP8_DUAL_KV_STREAM_MAX_ROWS,
@@ -3086,20 +3087,24 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
     )
 
 
+SM100_THD_SHORT_Q_CCS = ((10, 0), (10, 3))  # nonpaged THD pack-first and short-Q split; B300 unmeasured
 SM100_THD_D64_PACK_MAX_S_Q = 128  # past it packed and unpacked d64 multi-Q tie
 SM100_THD_MASK_FREE_PACK_MAX_S_Q = 128  # past it mask-free d128 FP16 unpacked multi-Q leads
 
 
 def _sm100_nonpaged_thd_pack_first(caps: Capabilities, facts) -> bool:
-    """Nonpaged causal or mask-free half THD GQA on cc 10.0 where the packed multi-Q plan leads the unpacked one beyond the groups
+    """Nonpaged causal or mask-free half THD GQA on cc 10.0 / 10.3 and the cc 10.7 half row's multi-Q body (20559) where the packed multi-Q plan leads the unpacked one beyond the groups
     _prefer_thd_pack_gqa and _sm100_mask_free_thd_pack name: every integral d128 group up to 16, and d64 up to
     SM100_THD_D64_PACK_MAX_S_Q query rows. Mask-free (no window, sink or right band) graphs pack up to
     SM100_THD_MASK_FREE_PACK_MAX_S_Q query rows."""
     group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
     mask_free = facts.window_left is None and not (facts.right_band_widening or facts.has_sink) and facts.s_q <= SM100_THD_MASK_FREE_PACK_MAX_S_Q
     return (
-        _sm100_f16(caps, facts)
-        and tuple(facts.device_cc or ()) == (10, 0)
+        (
+            (_sm100_f16(caps, facts) and tuple(facts.device_cc or ()) in SM100_THD_SHORT_Q_CCS)
+            # The unmigrated cc 10.7 half row plans this body before it picks an implementation, so it carries none.
+            or (caps.sm_lo == 107 and caps.implementation in ("", _sm107_multi_q.NAME) and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16))
+        )
         and facts.thd
         and not facts.has_paged_kv
         and (facts.causal or mask_free)
@@ -4928,7 +4933,13 @@ def nonpaged_thd_split_choice(caps: Capabilities, facts) -> Tuple[int, bool]:
     when that shortens waves x KV loop.
     """
     if _sm100_short_q_thd_split(caps, facts):
-        return _thd_split_wave_choice(facts, kv_tiles=_ceil_div(facts.s_kv, 128), counted=True, rubin=False)
+        kv_tiles = _ceil_div(facts.s_kv, 128)
+        choice = _thd_split_wave_choice(facts, kv_tiles=kv_tiles, counted=True, rubin=False)
+        overfull = choice[0] == 1 and kv_tiles // 2 >= SM100_THD_SHORT_Q_OVERFULL_MIN_TILES
+        if overfull and tuple(facts.device_cc or ()) == (10, 0):
+            # Past the wave budget a 1-7 row launch is still bound by its KV loop: halving it beats the unsplit tile (cc 10.3 unmeasured).
+            return 2, facts.h_q > facts.h_kv
+        return choice
     d128 = (facts.d_qk, facts.d_v) == (128, 128)
     if d128:
         # Reuse the MLA launch budget for native half ragged prefixes.
@@ -4987,17 +4998,18 @@ def _thd_split_wave_choice(facts, *, kv_tiles: int, counted: bool, rubin: bool) 
 
 
 SM100_THD_SHORT_Q_SPLIT_MAX_S_Q = 7  # nonpaged_thd_split_choice's prefill band starts at 8 query rows
+SM100_THD_SHORT_Q_OVERFULL_MIN_TILES = 8  # KV tiles per half when the short-Q split overfills its wave budget
 
 
 def _sm100_short_q_thd_split(caps: Capabilities, facts) -> bool:
-    """Native nonpaged half THD at 1-7 query rows on cc 10.0, d64 or d128, MHA or an integral group up to 16, any batch: the
+    """Native nonpaged half THD at 1-7 query rows on cc 10.0 / 10.3, d64 or d128, MHA or an integral group up to 16, any batch: the
     split single-Q plan leads the unsplit multi-Q tile here, and nonpaged_thd_split_choice's budget picks its split. Declared
     envelopes take the runtime split instead (device_split_domain)."""
     group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
     d64 = (facts.d_qk, facts.d_v) == (64, 64)
     return (
         _sm100_f16(caps, facts)
-        and tuple(facts.device_cc or ()) == (10, 0)
+        and tuple(facts.device_cc or ()) in SM100_THD_SHORT_Q_CCS
         and bool(facts.device_sm_count)
         and facts.thd
         and not facts.has_paged_kv
@@ -6565,6 +6577,20 @@ def _sm90_override_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
     return [PlanConfig(engine_id, knobs)] if mismatch(spec.capabilities, facts, knobs) is None else []
 
 
+def _sm80_override_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
+    """The SM80 K-prefetch body unsplit and unpacked in natural order, its tiles left to the adapter's shape rule, for a dense
+    graph with shape overrides: the SM80 policy row declines overrides, and this body is the one SM80 body with an override
+    executor."""
+    from .kernels.sm80.f16_k_prefetch.contract import NAME
+
+    engine_id = offered.get(NAME)
+    if engine_id is None or not facts.shape_overrides or facts.thd:
+        return []
+    spec = next(s for s in ENGINE_SPECS if s.name == NAME)
+    knobs = SdpaFwdKnobs(sched_policy=SCHED_NATURAL, pack_gqa=False, split_kv=1)
+    return [PlanConfig(engine_id, knobs)] if mismatch(spec.capabilities, facts, knobs) is None else []
+
+
 # The 128-wide swap-AB rendering streams half the D256 tile's bytes per KV tile: the decode-tile split model at this weight
 # (study l3 split rule, pre-registered seen / holdout fit).
 SM107_SHARED_SWAP_STREAM_BYTES = 0.5
@@ -6711,7 +6737,8 @@ def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     from .kernels.sm80 import half_flavor_contract as sm80_half
 
     if sm80_half.in_domain(facts):
-        return _recommend_sm100_implementation(kind, facts, offered, sm80_half.select_geometry, policy=sm100_legacy_policy_spec(sm80_half.LEGACY_ROW))
+        plans = _recommend_sm100_implementation(kind, facts, offered, sm80_half.select_geometry, policy=sm100_legacy_policy_spec(sm80_half.LEGACY_ROW))
+        return plans or _sm80_override_plan(facts, offered)
     from .kernels.sm120 import half_exact_contract as sm120_half
 
     if sm120_half.in_domain(facts):

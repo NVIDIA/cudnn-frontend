@@ -5354,7 +5354,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             self._not_implemented_error_if(
                 self.use_pdl, "use_pdl=True: the packed THD split host carries no programmatic-dependent-launch form; declare use_pdl=False"
             )
-            self._not_implemented_error_if(self.device_scale, "device_scale: the packed THD split host reads a host attn_scale only")
+            self._not_implemented_error_if(
+                self.device_scale and "has_device_scale" not in _parameter_names(self._k_mod.compile_thd_split),
+                "device_scale: this packed THD split host reads a host attn_scale only",
+            )
             ps = self._paged_pool_stride(self.k_desc) if self.paged else None
             return dict(
                 has_lse=self.lse_desc is not None,
@@ -5367,6 +5370,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 ),
                 **({"has_sink": True} if self.has_sink else {}),
                 **({"thd_origin_specs": self._thd_origin_specs} if getattr(self, "_thd_origin_specs", None) is not None else {}),
+                **({"has_device_scale": True} if self.device_scale else {}),
             )
         if not self.thd or self.thd_decode_leg:
             # The ragged-Q decode leg's in-kernel LSE is the dense split-major
@@ -5399,7 +5403,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         elif self.key_mask_desc is not None:
             raise NotImplementedError(f"{km.__name__}: this kernel carries no key_mask arm")
         if self.device_scale:
-            if "has_device_scale" not in accepted or not self.runtime_scale_sign:
+            # DEVICE_SCALE_SIGN: the kernel handles a device scale's sign itself, while a host scale stays positive-only.
+            if "has_device_scale" not in accepted or not (self.runtime_scale_sign or getattr(km, "DEVICE_SCALE_SIGN", False)):
                 raise NotImplementedError(f"{km.__name__}: this kernel reads no device-resident attn_scale")
             kw["has_device_scale"] = True
         if "static_lse_strides" in accepted and self.lse_desc is not None and not self.thd and self.split_kv == 1:
@@ -8937,6 +8942,10 @@ def _sm80_load_kernel_module(flavor: str, params, kernel_file: Optional[str] = N
     return load_template(path, params, tag=f"sm80_{stem}", extra_key=f"{paged_load_digest}:{ragged_origin_digest}:{gqa_digest}:{fp8_widen_digest}")
 
 
+# The flavors of the K-prefetch body (kernels/sm80/f16_k_prefetch/contract.py), the one SM80 body with a bounded dense host.
+_SM80_BOUNDED_FLAVORS = ("gptoss", "llama", "dsv3", "d192")
+
+
 def _sm80_sched_policy_int(token: str) -> int:
     return {"default": SCHED_NATURAL, "lpt": SCHED_LPT, "lpt_l2": SCHED_LPT_L2}[token]
 
@@ -9386,6 +9395,31 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         )
         self._not_implemented_error_if(reason is not None, reason)
 
+        if self.dense_bounded:
+            self._not_implemented_error_if(
+                self.thd
+                or self.paged
+                or self.split_kv > 1
+                or self._bias_present
+                or self._rope_max_s
+                or self.has_sink
+                or self.seq_q_lens_present
+                or self.seq_kv_lens_present
+                or self.cu_seq_q_lens
+                or self.cu_seq_kv_lens
+                or self._sm80_kv_fp8
+                or self.pack_gqa
+                or self.mask_token not in ("none", "causal")
+                or self.right_bound_runtime
+                or self.flavor not in _SM80_BOUNDED_FLAVORS,
+                "SM80 dense shape overrides run the K-prefetch body unsplit, unpaged, unpadded and unpacked, without bias, sink, window or FP8 K/V",
+            )
+            self._not_implemented_error_if(max(b, h_qo) > 65535, "SM80 dense shape overrides launch heads and the live batch on grid y/z, each at most 65535")
+            self._not_implemented_error_if(
+                self._scheduler_token not in (None, "natural", "default") or self.sched_policy not in (None, SCHED_NATURAL),
+                "SM80 dense shape overrides launch the live tiles in natural order",
+            )
+            self._scheduler_token = "default"
         token = self._scheduler_token
         if token is None:
             # None = no preference anywhere -> "auto" (the adapter derives, a

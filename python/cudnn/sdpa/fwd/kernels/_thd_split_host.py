@@ -118,6 +118,7 @@ def host_independent_kv(
     sf_v_ptr: Optional[cute.Pointer] = None,
     sf_k_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     sf_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    attn_scale_ptr: Optional[cute.Pointer] = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """One prepared host owns setup, split attention and final packed combine.
@@ -180,6 +181,9 @@ def host_independent_kv(
     if cutlass.const_expr(sf_k_ptr is not None):
         # K/V side scales (NVFP4 block scales, per-key FP32 scales): every split reads its keys' scales.
         scale_kw.update(sf_k_ptr=sf_k_ptr, sf_v_ptr=sf_v_ptr, sf_k_strides=sf_k_strides, sf_v_strides=sf_v_strides)
+    if cutlass.const_expr(attn_scale_ptr is not None):
+        # A device FP32 attn_scale: every split reads it; the partials and their combine are scale-free.
+        scale_kw.update(attn_scale_ptr=attn_scale_ptr)
     count = {}
     if cutlass.const_expr(runtime_splits):
         count = {"n_splits": n_splits}
@@ -335,10 +339,14 @@ def compile_host(
     runtime_split=False,
     device_split=False,
     side_scales=None,
+    device_scale=False,
 ):
     """Specialize one common pointer host; extents and strides stay dynamic. ``o_scale``: the kernel host takes FP8 K/V's
     descale_v, bound per call. ``side_scales``: ``(dtype, align)`` of the K/V side-scale pointers the kernel host takes
-    (NVFP4 block scales, per-key FP32 scales), bound per call; None: no side scales."""
+    (NVFP4 block scales, per-key FP32 scales), bound per call; None: no side scales. ``device_scale``: the kernel host takes a
+    device FP32 attn_scale (``attn_scale_ptr``), bound per call; independent-K/V hosts only."""
+    if device_scale and paged_v_hnd is None:
+        raise ValueError("device_scale: the packed split host takes attn_scale_ptr with independent K/V layouts only")
     if lse_kind not in ("head", "token"):
         raise ValueError("prepared packed split Stats must be head- or token-major")
 
@@ -395,6 +403,7 @@ def compile_host(
         sf_v_ptr=P(*side_scales) if side_scales is not None else None,
         sf_k_strides=strides if side_scales is not None else None,
         sf_v_strides=strides if side_scales is not None else None,
+        **({"attn_scale_ptr": P(cutlass.Float32, 4)} if device_scale else {}),
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=cache_key,

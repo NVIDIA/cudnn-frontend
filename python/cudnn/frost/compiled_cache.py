@@ -41,6 +41,9 @@ Layout, and the rules that keep a stale artifact from ever being reused:
 - **Lookup roots** (:func:`add_lookup_root`) are read-only directories in this
   layout, such as an ahead-of-time bundle shipped in a wheel, consulted after
   the cache misses. Nothing is copied from them or written to them.
+- The host half of an object is compiled for the CPU it was built on, so ``entry.json``
+  records that CPU's instruction-set extensions (:func:`host_cpu_features`). A host that
+  lacks one of them treats the entry as a miss and replaces it with an object both can run.
 - Missing, unreadable, mismatched: a miss, never an error. The object is
   written to a temporary name and renamed into place; ``entry.json`` is written
   after it, so a crash never leaves a loadable entry without its key.
@@ -130,6 +133,7 @@ _stats = {
     "misses": 0,
     "bypassed": 0,
     "invalid": 0,
+    "foreign_host": 0,
     "export_failed": 0,
     "pruned": 0,
     "memo_hits": 0,
@@ -237,7 +241,7 @@ def get_cache_dir() -> Path:
 
 
 def stats() -> Dict[str, int]:
-    """Counters for this process: hits, misses, bypassed (not cacheable), invalid (entry rejected), export_failed, pruned (environment
+    """Counters for this process: hits, misses, bypassed (not cacheable), invalid (entry rejected), foreign_host (entry compiled for CPU extensions this host lacks), export_failed, pruned (environment
     directories removed), memo_hits (served from the in-process memo: neither the files nor the compiler were reached), seeded /
     seed_rejected (:func:`seed_entry` installed an entry / refused one from another environment)."""
     with _LOCK:
@@ -376,6 +380,42 @@ def environment_manifest(device: Optional[int] = None, portable: bool = False) -
         manifest["tier"] = "portable"
         manifest["host_arch"] = platform.machine() or "unknown"
     return manifest
+
+
+_X86_ISA = re.compile(r"(avx|amx|sse|ssse|fma|f16c|bmi|abm|lzcnt|popcnt|movbe|movdir|adx|aes|vaes|pclmul|vpclmul|gfni|sha_ni|sha512|sm3|sm4|xop|tbm)")
+_HOST_CPU_FEATURES: Optional[Tuple[str, ...]] = None
+
+
+def _parse_cpu_features(cpuinfo: str) -> Tuple[str, ...]:
+    """The instruction-set extensions named by the first processor of a ``/proc/cpuinfo`` text, sorted."""
+    for line in cpuinfo.splitlines():
+        name, _, value = line.partition(":")
+        if name.strip() == "flags":  # x86: mixed with kernel and topology flags that no compiler targets
+            return tuple(sorted({f for f in value.split() if _X86_ISA.match(f)}))
+        if name.strip() == "Features":  # Arm
+            return tuple(sorted(set(value.split())))
+    return ()
+
+
+def host_cpu_features() -> Tuple[str, ...]:
+    """What the host half of an object compiled here may use. Without ``/proc/cpuinfo``, the processor's name."""
+    global _HOST_CPU_FEATURES
+    if _HOST_CPU_FEATURES is None:
+        try:
+            features = _parse_cpu_features(Path("/proc/cpuinfo").read_text(errors="replace"))
+        except OSError:
+            features = ()
+        if not features:
+            import platform
+
+            features = (f"processor:{platform.processor() or 'unknown'}",)
+        _HOST_CPU_FEATURES = features
+    return _HOST_CPU_FEATURES
+
+
+def _runs_on_this_host(record: Dict[str, Any]) -> bool:
+    built_for = record.get("host_cpu")
+    return isinstance(built_for, list) and set(built_for) <= set(host_cpu_features())
 
 
 def _canonical(obj: Any) -> str:
@@ -639,6 +679,9 @@ def _try_load(entry: Path, key: str, symbol: str):
         _count("invalid")
         _LOG.warning("compiled-plan cache: ignoring %s (embedded key does not match); treating as a miss", entry)
         return None
+    if not _runs_on_this_host(record):
+        _count("foreign_host")
+        return None
     obj = entry / _OBJECT
     if not obj.is_file():
         return None
@@ -723,7 +766,7 @@ def _export(entry: Path, compiled: Any, key: str, symbol: str, manifest: Dict[st
     finally:
         if tmp.exists():
             tmp.unlink()
-    record = {"schema": _SCHEMA, "key": key, "symbol": symbol, "wrapper": wrapper}
+    record = {"schema": _SCHEMA, "key": key, "symbol": symbol, "wrapper": wrapper, "host_cpu": list(host_cpu_features())}
     kernels = getattr(compiled, "kernel_info", None)
     if isinstance(kernels, Mapping) and all(isinstance(name, str) for name in kernels):
         record["kernels"] = list(kernels)  # the launch-facts symbols (cudnn.frost.launch_facts), in launch order
@@ -1089,7 +1132,7 @@ def seed_entry(description: Dict[str, Any], data: bytes, device: Optional[int] =
 
     Installed only when its environment manifest equals this process's exactly -- the same rule that
     keeps a stale artifact out of the cache, so a seeded entry is never one this process could not
-    have compiled itself. ``device`` is the one the plan will build on (default: the current device). Anything else is refused and the kernel compiles as usual. The entry is
+    have compiled itself, and only when this CPU has every extension it was compiled for. ``device`` is the one the plan will build on (default: the current device). Anything else is refused and the kernel compiles as usual. The entry is
     written like an export (object first, record last), and loading it still goes through the key
     check in ``compile_cached``.
     """
@@ -1106,6 +1149,7 @@ def seed_entry(description: Dict[str, Any], data: bytes, device: Optional[int] =
         or not _DIGEST_DIR.fullmatch(name)
         or not isinstance(record, dict)
         or record.get("schema") != _SCHEMA
+        or not _runs_on_this_host(record)
     ):
         _count("seed_rejected")
         if isinstance(environment, dict) and environment != manifest and all(environment.get(k) == manifest.get(k) for k in _IDENTITY_FIELDS):
@@ -1116,7 +1160,8 @@ def seed_entry(description: Dict[str, Any], data: bytes, device: Optional[int] =
             )
         return False
     entry = get_cache_dir() / _SCHEMA / _digest(_canonical(manifest)) / name
-    if (entry / _ENTRY).is_file() and (entry / _OBJECT).is_file():
+    installed = _read_json(entry / _ENTRY)
+    if isinstance(installed, dict) and _runs_on_this_host(installed) and (entry / _OBJECT).is_file():
         return True
     entry.mkdir(parents=True, exist_ok=True)
     manifest_path = entry.parent / _MANIFEST
