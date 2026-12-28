@@ -301,6 +301,14 @@ leads below that declared batch. H100 NVL, cuDNN 9.29.0.40 and 9.30.0.38, BF16 b
 32/32 and 64/8, graph replay, 27 cells per backend of live b 1-32 x S_q 4-2048 x S_kv 512-16384 at the power-of-two
 declared batch: owner first regret geomean 1.020 / 1.008, worst 1.17 / 1.15 (many query rows on MHA or wide heads), against
 engine 9's 1.128 / 1.221 and 1.32 / 1.68. Decode (S_q 1) declarations list no owner plan.
+At tight chunked declarations (``SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV_PER_Q``: declared S_kv at least 32x the declared S_q, up to
+``SM90_THD_OVERRIDE_CHUNK_MAX_DECL_S_Q``, the declared S_q timed) the owner leads below that declared batch too; squares stay behind
+engine 9. H100 NVL, BF16 bottom-right causal D128, H_q/H_kv
+32/8, 32/32 and 64/8, graph replay, 30 changed cells per backend of live b 1-32 x S_q 4-16 x S_kv 4096-16384, declared S_q 128 and
+S_kv the power-of-two bound, at the power-of-two declared batch and 128: owner/engine 9 geomean 0.801 (9.30.0.38) / 0.872
+(9.29.0.40), net time saved 1060 / 137 us, 4 / 9 slower cells, worst 1.10 / 1.19 (+86 / +142 us, MHA 32 x 4-token chunks on a
+4096-token cache). Tight squares (S 64-4096, live b 8-128, GQA 32/8 and MHA 32/32, 9.30.0.38, 38 cells) sat at parity, owner
+regret geomean 1.020 against engine 9's 1.026, the owner up to 1.14 slower at S 64 -> left on engine 9.
 Behind engine 8, on cuDNN 9.24 only (``SM90_THD_OVERRIDE_ENG8_BACKENDS``), the owner leads at every declared batch as an
 interim that does NOT meet the near-best bar. H200 SXM and H100 SXM, 9.24.0.43, graph replay, 3+3 ABBA, 312 / 324 of 364
 cells (the rest unrun behind an engine-8 fault on a 3.2 GB Q): D64, D128, D192/V128 and D256, MHA and GQA, unmasked and
@@ -734,6 +742,10 @@ transfer to 3.5-9.9x. 120 d128 prefix cells (S_q 1-2048, b 1-64): groups 3-7 2.1
 128, b >= 4 packed multi-Q ran 1.3-1.9x faster than the backend. Past one tile (S_q 512, 2048) packed multi-Q ran 0.97-1.29x the
 backend's time, so those trail. A 270-cell holdout at fresh head pairs (36/12, 20/4, 30/5, 28/4, 60/10, 16/4 control; S_q 1-1000,
 b 2-32), scored once: the 139 changed cells came to 0.213 of develop's time (geomean), worst 1.045.
+
+Long prefixes (``_sm100_paged_d128_long_prefix``): on cc 10.0, bf16 THD Q, GQA 4 / 8, head-major pages 16 / 64 and
+S_kv <= 32768, the prefix lead extends from S_q 2048 to S_q 4096. The range stops at the measured scope; outside it these
+graphs keep the backend.
 
 SM100 paged bf16 d128 full squares (2026-10-25, ``_sm100_paged_full_square``): Q = KV per graph (full paged prefill),
 b 1-4, page 16, head-major in-page K, causal, no window / sink: GQA 4 / 8 / 16 lead for 1024 <= S <= 8192. A
@@ -1253,6 +1265,10 @@ SM90_THD_OVERRIDE_LEAD_MIN_DECL_B = 256
 SM90_THD_OVERRIDE_DECL_B_SLOW_ENGINES = (9,)
 # ... and from this declared KV cache (FlashInfer's bound) at any declared batch: engine 9 also pays for the declared extents.
 SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV = 65536
+# ... and when the declared KV cache is at least this many times the declared S_q (a chunked declaration), at any declared batch,
+# up to this declared S_q (the one timed; the owner's slow regime is many query rows).
+SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV_PER_Q = 32
+SM90_THD_OVERRIDE_CHUNK_MAX_DECL_S_Q = 128
 # Behind engine 8 on these backend versions [lo, hi) FROST leads at every declared batch: an interim below the near-best bar.
 SM90_THD_OVERRIDE_ENG8_BACKENDS = (92400, 92500)
 # SM100 nonpaged D128 THD with shape overrides and no total-Q bound leads up to this declared S_q, on these GQA groups (module docstring).
@@ -1345,6 +1361,9 @@ SM100_PAGED_D128_PREFIX_MAX_B = 64  # SM100 paged bf16 d128 GQA prefix lead: mea
 SM100_PAGED_D128_PREFIX_Q = (1, 2048)  # declared S_q 1-15: study sm100_paged_short_declared_q_20261211, THD Q only
 SM100_PAGED_D128_PREFIX_SHORT_MIN_KV = 2048  # S_q 1-15: the paged split envelopes' S_kv floor
 SM100_PAGED_D128_PREFIX_MAX_KV = 131072
+SM100_PAGED_D128_LONG_PREFIX_Q = 4096  # measured scope of the long-prefix lead (module docstring)
+SM100_PAGED_D128_LONG_PREFIX_MAX_KV = 32768
+SM100_PAGED_D128_LONG_PREFIX_PAGES = (16, 64)
 SM100_PAGED_D128_PREFIX_PAGES = (16, 32, 64, 128)
 SM100_PAGED_D128_PREFILL_CCS = ((10, 0), (10, 3))  # the paged bf16 d128 GQA prefill / full-square leads: measured on both parts
 # Paged full squares widened by study sm100_paged_full_prefill_20261112 (module docstring): d128 GQA 4 / 8 and d256 MHA.
@@ -2575,7 +2594,11 @@ def _sm90_backend_tile_use(facts) -> float:
 
 def _sm90_thd_override_leads(facts) -> bool:
     if facts.backend_lead_engine in SM90_THD_OVERRIDE_DECL_B_SLOW_ENGINES:
-        return facts.b >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_B or facts.s_kv >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV
+        return (
+            facts.b >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_B
+            or facts.s_kv >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV
+            or (facts.s_q <= SM90_THD_OVERRIDE_CHUNK_MAX_DECL_S_Q and facts.s_kv >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV_PER_Q * facts.s_q)
+        )
     if facts.backend_lead_engine == 8:
         lo, hi = SM90_THD_OVERRIDE_ENG8_BACKENDS
         return lo <= cudnn.backend_version() < hi
@@ -2749,6 +2772,21 @@ def _sm100_paged_gqa_prefill(facts) -> bool:
     )
 
 
+def _sm100_paged_d128_long_prefix(facts, group: int) -> bool:
+    """S_q past SM100_PAGED_D128_PREFIX_Q, inside the measured scope only: cc 10.0 bf16 THD, G4 / G8, head-major pages."""
+    return (
+        facts.device_cc == (10, 0)
+        and facts.thd
+        and facts.dtype == cudnn.data_type.BFLOAT16
+        and group in (4, 8)
+        and facts.s_q <= SM100_PAGED_D128_LONG_PREFIX_Q
+        and facts.s_kv <= SM100_PAGED_D128_LONG_PREFIX_MAX_KV
+        and facts.page_size in SM100_PAGED_D128_LONG_PREFIX_PAGES
+        and facts.k_t is not None
+        and facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
+    )
+
+
 def _sm100_paged_d128_prefix(facts) -> bool:
     """cc 10.0 / 10.3 paged bf16 d128 GQA prefix, S_q < S_kv, exact declaration with or without a total-Q (module docstring).
     Groups 3-7 lead up to one 128-token tile, where single-Q (S_q = 1) and multi-Q pack them whole."""
@@ -2761,7 +2799,8 @@ def _sm100_paged_d128_prefix(facts) -> bool:
         and (facts.d_qk, facts.d_v) == (128, 128)
         and (group in (4, 8, 16) or (3 <= group <= 7 and facts.s_q <= 128))
         and 1 <= facts.b <= SM100_PAGED_D128_PREFIX_MAX_B
-        and SM100_PAGED_D128_PREFIX_Q[0] <= facts.s_q <= SM100_PAGED_D128_PREFIX_Q[1]
+        and SM100_PAGED_D128_PREFIX_Q[0] <= facts.s_q
+        and (facts.s_q <= SM100_PAGED_D128_PREFIX_Q[1] or _sm100_paged_d128_long_prefix(facts, group))
         and (facts.s_q >= 16 or (facts.thd and facts.s_kv >= SM100_PAGED_D128_PREFIX_SHORT_MIN_KV))
         and facts.s_q < facts.s_kv <= SM100_PAGED_D128_PREFIX_MAX_KV
         and facts.page_size in SM100_PAGED_D128_PREFIX_PAGES

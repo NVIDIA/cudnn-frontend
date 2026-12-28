@@ -1835,6 +1835,31 @@ def test_sm90_bounded_thd_leads_a_loose_kv_declaration_at_any_declared_batch(mon
 
 
 @pytest.mark.L0
+def test_sm90_bounded_thd_leads_a_chunked_declaration_and_leaves_squares_behind_engine_9(monkeypatch):
+    """Behind engine 9, below the declared-batch threshold, the multi-Q owner leads a tight THD override graph whose declared KV is
+    many times its declared S_q, up to the declared S_q the rule was timed at, and leaves square declarations to the backend; the
+    lead is monotone in the declared KV."""
+    owner = "sdpa_fwd_sm90_d128_multi_q"
+    offered = {owner: _OFFERED[owner]}
+    graph = dict(h_q=32, h_kv=8, thd=True, padded=True, shape_overrides=True, device_cc=(9, 0), device_sm_count=132)
+    per_q = placement.SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV_PER_Q
+    max_q = placement.SM90_THD_OVERRIDE_CHUNK_MAX_DECL_S_Q
+    monkeypatch.setattr(cudnn, "backend_version", lambda: placement.SM90_THD_OVERRIDE_ENG8_BACKENDS[1])
+
+    def leads(b, s_q, s_kv, engine=9):
+        plans = heuristics.propose("A", _facts(b=b, s_q=s_q, s_kv=s_kv, backend_lead_engine=engine, **graph), offered)
+        return bool(plans) and is_backend_block(plans[-1])
+
+    for b in (1, 32, placement.SM90_THD_OVERRIDE_LEAD_MIN_DECL_B - 1):
+        for s_q in (16, max_q):
+            order = [leads(b, s_q, s) for s in (s_q, per_q * s_q // 2, per_q * s_q - 1, per_q * s_q, 2 * per_q * s_q)]
+            assert order == sorted(order) and order[-1] and not order[0], (b, s_q, order)
+        assert not any(leads(b, s_q, 2 * per_q * s_q) for s_q in (max_q + 1, 4 * max_q))
+        assert not any(leads(b, s, s) for s in (64, 1024, 4096))
+    assert not leads(1, 128, per_q * 128, engine=8)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("h_q, h_kv", [(32, 8), (32, 32), (64, 8)])
 @pytest.mark.parametrize("s_q", [1, 128])
 def test_sm100_bounded_thd_decode_and_short_q_lead_at_any_declared_batch(h_q, h_kv, s_q):

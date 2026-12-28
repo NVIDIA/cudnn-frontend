@@ -248,21 +248,23 @@ def test_native_dense_geometry_cache_never_caches_observations(monkeypatch):
 @pytest.mark.cpu_only_test
 def test_native_dense_graph_hot_path_does_not_materialize_python_facts(monkeypatch):
     s, facts, frames = _fixture(paged=True)
-    launch = prep.PreparedDenseLaunch.__new__(prep.PreparedDenseLaunch)
-    launch.spec = s
-    launch._roles = prep._NATIVE_DENSE_ROLES
-    launch._uids = tuple(range(len(launch._roles)))
-    launch._indices = None
-    launch._native_indices = None
-    launch._runtime_scale = launch._scale_uid = launch._scale_index = None
-    launch._kv_descale = None
-    launch._kv_block_scales = None
+
+    def operand(role):  # its uid is its slot in the native pack, so the graph's index_of is the identity
+        return SimpleNamespace(get_uid=lambda: prep._NATIVE_DENSE_ROLES.index(role))
+
+    binding = SimpleNamespace(
+        **{role: operand(role) for role in ("q", "k", "v", "o")},
+        stats=operand("lse"),
+        paged_k_table=operand("block_table"),
+        paged_v_table=operand("block_table_v"),
+    )
+    launch = prep.PreparedDenseLaunch(s, binding, seq_kv_src=operand("seq_kv_lens"), seq_q_src=operand("seq_q_lens"))
     monkeypatch.setattr(prep, "facts_of_roles", lambda *args: pytest.fail("native graph path rebuilt Python facts"))
     monkeypatch.setattr(prep, "bind_dense", lambda *args: pytest.fail("native graph path used Python binder"), raising=False)
-    launch.execute(SimpleNamespace(native=_pack(facts), index_of=launch._uids.index), 0, 17, 17)
+    launch.execute(SimpleNamespace(native=_pack(facts), index_of=lambda uid: uid), 0, 17, 17)
     changed = dict(facts, q=facts["q"]._replace(span=1))
     with pytest.raises(ValueError):
-        launch.execute(SimpleNamespace(native=_pack(changed), index_of=launch._uids.index), 0, 23, 23)
+        launch.execute(SimpleNamespace(native=_pack(changed), index_of=lambda uid: uid), 0, 23, 23)
     assert len(frames) == 1
 
 

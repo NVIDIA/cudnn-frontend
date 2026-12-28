@@ -71,6 +71,7 @@ from cudnn.sdpa.fwd.kernels.thd_helpers import (
     THD_SETUP_THREADS,
 )
 from cudnn.sdpa.fwd.kernels.sm120._common import (
+    device_scale_terms,
     thd_row_origin,
     SCHED_L2_BUDGET_BYTES,
     ceil_div,
@@ -458,6 +459,18 @@ class SM120FusedMultiHeadAttentionForward:
             for i in cutlass.range_constexpr(4):
                 idx = q_smem_base + f * 32 * 4 + i
                 basic_params.sQ[idx] = basic_params.sQ[idx] ^ cutlass.Int32(-2147450880)
+
+    @cute.jit
+    def apply_q_bits(self, basic_params: SimpleNamespace, q_regs: cutlass.Array, q_bits):
+        """A device attn_scale's sign / zero (``device_scale_terms``) on the lane's Q fragments: the register part and its own
+        ``sQ`` slots."""
+        for i in cutlass.range_constexpr(self.q_reg_frags * 4):
+            q_regs[i] = (q_regs[i] ^ q_bits[0]) & q_bits[1]
+        q_smem_base = (basic_params.compute_warp_idx * self.q_smem_frags * 32 + basic_params.lane) * 4
+        for f in cutlass.range_constexpr(self.q_smem_frags):
+            for i in cutlass.range_constexpr(4):
+                idx = q_smem_base + f * 32 * 4 + i
+                basic_params.sQ[idx] = (basic_params.sQ[idx] ^ q_bits[0]) & q_bits[1]
 
     @cute.jit
     def load_q_tile(
@@ -966,6 +979,7 @@ class SM120FusedMultiHeadAttentionForward:
         thd_origin_specs: cutlass.Constexpr = None,
         block_table=None,
         block_table_v=None,
+        q_bits=None,
     ) -> cutlass.Int32:
         """One unit of work: the (Q tile, sequence, head) triple named by the
         last three arguments.
@@ -1217,6 +1231,8 @@ class SM120FusedMultiHeadAttentionForward:
 
         # Load Q into registers.
         q_regs = self.load_q_tile(basic_params)
+        if cutlass.const_expr(q_bits is not None):
+            self.apply_q_bits(basic_params, q_regs, q_bits)
         if cutlass.const_expr(PARAMS.negate_scores):  # attn_scale < 0; the host passes |attn_scale| (#1435)
             self.negate_q_frags(basic_params, q_regs)
 
@@ -1471,6 +1487,7 @@ class SM120FusedMultiHeadAttentionForward:
         thd_origin_specs: cutlass.Constexpr = None,
         block_table=None,
         block_table_v=None,
+        attn_scale=None,
     ) -> None:
         """SM120 FMHA prefill kernel.
 
@@ -1493,6 +1510,11 @@ class SM120FusedMultiHeadAttentionForward:
         tidx, _, _ = cute.arch.thread_idx()
         lane = tidx % cute.arch.WARP_SIZE
         warp = cute.arch.warp_idx()
+        q_bits = None
+        if cutlass.const_expr(attn_scale is not None):
+            # A device-resident attn_scale (the host passes log2(e)): loaded once per CTA, any sign.
+            softmax_scale_log2, q_flip, q_keep = device_scale_terms(softmax_scale_log2, attn_scale)
+            q_bits = (q_flip, q_keep)
 
         # Shared-memory layout:
         #   sK: one kv_tile x head_tile_qk K tile
@@ -1594,6 +1616,7 @@ class SM120FusedMultiHeadAttentionForward:
                     thd_origin_specs=thd_origin_specs,
                     block_table=block_table,
                     block_table_v=block_table_v,
+                    q_bits=q_bits,
                 )
                 _uid = thd_claim_next(seq_kv_lens, cutlass.Int32(4 * _nb + 3), _slot, cutlass.Int32(tidx))
         else:
@@ -1670,6 +1693,7 @@ class SM120FusedMultiHeadAttentionForward:
                 thd_origin_specs=thd_origin_specs,
                 block_table=block_table,
                 block_table_v=block_table_v,
+                q_bits=q_bits,
             )
 
     kernel.set_name_prefix("cudnn")
@@ -1699,6 +1723,7 @@ class SM120FusedMultiHeadAttentionForward:
         v_pool: Optional[cute.Tensor] = None,
         block_table: Optional[cute.Tensor] = None,
         block_table_v: Optional[cute.Tensor] = None,
+        attn_scale: Optional[cute.Tensor] = None,
     ) -> None:
         """Launch the SM120 cutlass FMHA kernel.
 
@@ -1917,6 +1942,7 @@ class SM120FusedMultiHeadAttentionForward:
             thd_origin_specs=thd_origin_specs,
             block_table=block_table,
             block_table_v=block_table_v,
+            attn_scale=attn_scale,
         ).launch(
             grid=grid,
             block=(self.threads_per_cta, 1, 1),
@@ -1951,8 +1977,10 @@ def compile(  # noqa: A001
     prepared: bool = True,
     persistent_ctas: int = 0,
     thd_origin_specs=None,
+    has_device_scale: bool = False,
 ) -> Callable:
-    """Compile the dense/packed pointer host; geometry binds at execution."""
+    """Compile the dense/packed pointer host; geometry binds at execution. ``has_device_scale`` (appended): the kernel loads
+    a device-resident FP32 attn_scale per CTA (any sign); the host's scale_softmax_log2 is then log2(e)."""
 
     # Head dims that do not tile to (256, 256) belong to sm120/f16_general/kernel.py.
     _cache_key = _template_key(globals(), locals(), "compile")
@@ -1962,6 +1990,8 @@ def compile(  # noqa: A001
         raise ValueError(f"SM120 SDPA d256 kernel: head dims ({d_qk}, {d_v}) do not tile to {D256_FLAVOR}")
     if PARAMS.dtype_kv != -1:
         raise NotImplementedError("SM120 D256 template pages FP16/BF16 K/V only; FP8 pages widen on the decode tile")
+    if has_device_scale and PARAMS.negate_scores:
+        raise ValueError("a device attn_scale carries its own sign; a compiled negative scale declines it")
     kernel = SM120FusedMultiHeadAttentionForward(
         in_dtype=STORAGE_DTYPE,
         out_dtype=STORAGE_DTYPE,
@@ -1999,4 +2029,5 @@ def compile(  # noqa: A001
         _cache_key,
         thd_max_sq=sq if PARAMS.thd_varlen else 0,
         thd_origin_specs=thd_origin_specs,
+        has_device_scale=has_device_scale,
     )
