@@ -1300,9 +1300,8 @@ def thd_split_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> 
     )
 
 
-# Under dense shape overrides these owners compile the bounded body, whose split partials bind at the live S_q
-# (PREPARED_SPLIT_LIVE_S_Q): their dense split serves a run shorter than the declaration.
-LIVE_S_Q_SPLIT_OWNERS = (_sm90_three_wg_owner.NAME,)
+# The owners whose bounded dense split (shape overrides) binds the live S_q, as their contracts declare (BOUNDED_SPLIT).
+LIVE_S_Q_SPLIT_OWNERS = tuple(c.NAME for c in (_sm90_d128_owner, _sm90_three_wg_owner) if getattr(c, "BOUNDED_SPLIT", False))
 
 
 def _sm90_three_wg_dense_bounded(facts: "ga.SdpaGraphFacts") -> bool:
