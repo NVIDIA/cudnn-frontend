@@ -18113,3 +18113,33 @@ D=sdpa/frost/test_sdpa_fwd_paged_sm120.py
 CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q $D -k device_scale     # 3 passed
 CUDNN_DETERMINISM_GOLDENS=<that directory> python -m pytest -m L0 -q $D -k device_scale   # 3 passed
 ```
+
+## SDPA backward dBias on the SM100 two-subgroup and SM120 fused rows — 2026-12-27 (PT)
+
+`sdpa/frost/test_sdpa_bwd_dbias_determinism.py` runs `pygraph.sdpa_backward` with a bias and dBias pinned to the part's
+owner: `sdpa_bwd_sm100_f16_two_subgroup` (20640) on cc 10.x and `sdpa_bwd_sm120_f16_fused` (20618) on cc 12.x. All 12
+cases are L0, FP16 and BF16, H_Q 4 over H_KV 2, S 257 (a partial tile):
+
+- `test_dbias_matches_fp64`: dQ, dK, dV and dBias against FP64 without a deterministic request, for a per-batch bias
+  (D64 causal; D128 with FP32 dBias) and a broadcast `(1, H, S, S)` bias over two batch entries (D128 causal).
+- `test_dbias_deterministic_replay_batch_and_golden`: a per-batch bias over three entries (D64 causal, D128 no mask) with
+  `use_deterministic_algorithm`: three replays under concurrent work, a sequence alone, reordered `[2, 0, 1]` and
+  duplicated `[1, 1, 0]` batches, and a changed neighbour keep the raw bytes of all four gradients; FP64 reference; golden.
+- `test_dbias_broadcast_deterministic_replay_at_one_batch`: the broadcast bias in deterministic mode at B = 1, the only
+  batch it serves: replay bytes, the FP64 reference and the golden.
+
+| GPU | Runtime | Record | Compare | Goldens |
+| --- | --- | --- | --- | --- |
+| NVIDIA DRIVE P2021 (cc 10.0, 68 SMs) | driver CUDA 13.5, PyTorch 2.14.1+cu130, CUDA 13.0, cuDNN 93000, CuTe DSL 4.8.0 | 12 passed | 12 passed | 6 new files in `7e4799ac8e754656/` |
+| RTX PRO 6000 Blackwell Server Edition (cc 12.0, 188 SMs) | driver 620.70.10, PyTorch 2.14.1+cu130, CUDA 13.0, cuDNN 9.30.0, CuTe DSL 4.8.0 | 12 passed | 12 passed | 6 new files in `3e72ab63e9e2215d/` |
+
+SM103, cc 10.7 and SM121 were not run. The existing SM120 backward bias tests (`test_sdpa_bwd_dsl_sm120.py -k bias`, L0 + L1)
+also pass on the RTX PRO 6000: 15 passed.
+
+```
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+D=sdpa/frost/test_sdpa_bwd_dbias_determinism.py
+CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q $D     # 12 passed
+CUDNN_DETERMINISM_GOLDENS=<that directory> python -m pytest -m L0 -q $D   # 12 passed
+```
