@@ -850,6 +850,12 @@ class Capabilities:
     ragged_kv_descales: frozenset = frozenset()
     # A THD specialization may support a different mask set from the dense body.
     thd_band: Optional["band.BandSupport"] = None
+    # Kernel flavors that take an FP32 bias over half Q/K/V although ``bias_io_dtype_only`` is set: the bodies that read
+    # the bias from global memory. APPENDED after thd_band (append-only contract above).
+    bias_f32_d_shapes: frozenset = frozenset()
+    # A device-resident FP32 (1, 1, 1, 1) attn_scale, loaded by the kernel at launch (any sign, no host read).
+    # APPENDED after bias_f32_d_shapes (append-only contract above).
+    device_scale: bool = False
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -1163,6 +1169,10 @@ def d256_decode_tile_selected(capabilities: Capabilities, facts: "ga.SdpaGraphFa
         return select_sm100_d256_geometry(facts, pack_g=pack_g).implementation == _D256_SWAP_AB
     if capabilities.implementation in _D512_IMPLEMENTATIONS:
         return False
+    if not capabilities.implementation and capabilities.sm_lo == 100 and facts.device_cc in ((10, 0), (10, 3)) and (facts.d_qk, facts.d_v) == (192, 128):
+        from .heuristics import sm100_d192_swap_ab_geometry
+
+        return sm100_d192_swap_ab_geometry(facts, pack_g > 1) is not None
     if not capabilities.implementation and capabilities.sm_lo == 100 and facts.device_cc in ((10, 0), (10, 3)) and (facts.d_qk, facts.d_v) == (512, 512):
         from .heuristics import sm100_d512_swap_ab_geometry
 
@@ -1290,6 +1300,26 @@ def thd_split_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> 
     )
 
 
+# The owners whose bounded dense split (shape overrides) binds the live S_q: the three-warpgroup owner, as its contract
+# declares (BOUNDED_SPLIT, which config_sm90.validate_params and the adapter also read).
+LIVE_S_Q_SPLIT_OWNERS = (_sm90_three_wg_owner.NAME,) if _sm90_three_wg_owner.BOUNDED_SPLIT else ()
+
+
+def _sm90_three_wg_dense_bounded(facts: "ga.SdpaGraphFacts") -> bool:
+    """Whether the three-warpgroup body's bounded dense plan serves this shape-override graph: half precision, unpaged, with
+    a plain causal / no mask and no sink, bias, window or score outputs. A split runs and combines at the live extents."""
+    return (
+        not facts.thd
+        and not facts.has_paged_kv
+        and not (facts.has_bias or facts.has_score_max or facts.has_score_sum_exp or facts.has_sink or facts.is_fp8 or facts.is_mxfp8)
+        and getattr(facts, "kv_dtype", None) not in (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2)
+        and facts.kv_block_descale_k_t is None
+        and facts.window_left is None
+        and not facts.right_band_widening
+        and not facts.has_dropout
+    )
+
+
 def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", split_kv: Optional[int]) -> Optional[str]:
     """Pure admission for the graph's normalized VariantPack executor.
 
@@ -1308,6 +1338,7 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
             # Dense overrides use the bounded half-precision body without additive bias or score outputs.
             and (facts.thd or not (facts.has_bias or facts.has_score_max or facts.is_fp8 or facts.is_mxfp8))
         )
+        and not (capabilities.implementation == _sm90_three_wg_owner.NAME and _sm90_three_wg_dense_bounded(facts))
     ):
         return "SM90 prepared launch retains fixed graph geometry; shape/stride overrides are unsupported"
     if capabilities.sm_lo == 90 and facts.shape_overrides and not facts.thd and max(facts.b, facts.h_q) > _GRID_YZ_MAX:
@@ -1673,7 +1704,7 @@ def effective_sched_policies(capabilities: Capabilities, facts: "ga.SdpaGraphFac
         return frozenset({SCHED_NATURAL})
     if knobs is not None and sm120_decode_tile(capabilities, knobs.tile_m):
         return frozenset({SCHED_NATURAL})
-    if capabilities.implementation == _sm90_d128_owner.NAME and facts.shape_overrides and not facts.thd:
+    if capabilities.implementation in (_sm90_d128_owner.NAME, _sm90_three_wg_owner.NAME) and facts.shape_overrides and not facts.thd:
         # The bounded dense plan sizes its grid from the live extents on every launch.
         return frozenset({SCHED_NATURAL})
     selected = _selected_d_shape(capabilities, facts, knobs)
@@ -2167,11 +2198,14 @@ def _bias_arm_decline(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kn
         return f"the {what} is wired on the {wired} kernel flavors only; head dims ({facts.d_qk}, {facts.d_v}) select {selected}"
     if facts.has_bias:
         dims, st = facts.bias_dim, facts.bias_stride
-        elem = 2
+        elem = 4 if facts.bias_t is not None and facts.bias_t.get_data_type() == cudnn.data_type.FLOAT else 2
         if len(st) == 4 and st[3] != 1:
             return f"the bias must have its key dim contiguous (stride 1); got strides {st}"
         if len(st) == 4 and any(n > 1 and (s * elem) % 16 for n, s in zip(dims[:3], st[:3])):
-            return f"every live bias stride must be a 16-byte multiple for TMA (S_kv % 8 == 0 for a compact bias); got dims {dims} strides {st}"
+            return (
+                f"every live bias stride must be a 16-byte multiple for TMA (S_kv % {16 // elem} == 0 for a compact {elem}-byte bias); "
+                f"got dims {dims} strides {st}"
+            )
     if facts.has_kv_mask:
         if facts.kv_mask_dtype not in capabilities.kv_mask_dtypes:
             return f"kv_mask dtype {facts.kv_mask_dtype} not in {sorted(str(d) for d in capabilities.kv_mask_dtypes)}"
@@ -3535,9 +3569,14 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if fact and not cap:
             return f"graph uses {label}, which this engine does not support"
     if facts.dynamic_scale:
-        reason = ga.runtime_scale_decline(facts)
+        reason = ga.runtime_scale_decline(facts, device_ok=capabilities.device_scale)
         if reason is not None:
             return reason
+        if ga.device_scale(facts) and (facts.has_bias or facts.has_kv_mask):
+            # The additive arms fold 1 / attn_scale on the host.
+            return "a device-resident attn_scale is not wired with the bias / kv_mask arms"
+        if ga.device_scale(facts) and (_low_bit_kv(capabilities, facts) or _has_kv_descale(facts)):
+            return "a device-resident attn_scale is not wired with FP8 / NVFP4 K/V or K/V descales under half Q"
 
     if facts.has_score_max or facts.has_score_sum_exp:
         if facts.thd and not capabilities.score_stats_thd:
@@ -3776,7 +3815,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         bias_dt = facts.bias_t.get_data_type()
         if bias_dt not in (cudnn.data_type.FLOAT, facts.dtype):
             return f"bias dtype {bias_dt} must be fp32 or match the Q/K/V dtype ({facts.dtype})"
-        if capabilities.bias_io_dtype_only and bias_dt != facts.dtype:
+        if capabilities.bias_io_dtype_only and bias_dt != facts.dtype and _selected_d_shape(capabilities, facts, knobs) not in capabilities.bias_f32_d_shapes:
             return f"bias dtype {bias_dt} must match the Q/K/V dtype ({facts.dtype}) on this engine (the resident block loads the io dtype; cast an fp32 bias first)"
     if (facts.has_bias and capabilities.bias and capabilities.bias_d_shapes is not None) or (facts.has_kv_mask and capabilities.kv_mask):
         reason = _bias_arm_decline(capabilities, facts, knobs)
@@ -4016,6 +4055,7 @@ def _sm100_spec() -> EngineSpec:
             bias=True,
             bias_d_shapes=SM100_MASKED_D_SHAPES,
             bias_io_dtype_only=True,
+            bias_f32_d_shapes=SM100_GMEM_BIAS_D_SHAPES,
             kv_mask=True,
             kv_mask_dtypes=frozenset({cudnn.data_type.BOOLEAN, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT}),
             # The small tiles render the 64-wide KV tile too (the TILE_N knob; config_sm100.SM100_TILE_NS_BY_D_SHAPE): the SM100 default stays
@@ -4113,6 +4153,8 @@ def _sm100_d192_half_specs():
         small_pages=frozenset({1, 2, 4}),
         # CLUSTER_K_REDUCE: the D128 flavor's in-launch split reduction (contract.cluster_reduce_decline is its domain).
         cluster_reduces=frozenset({False, True}),
+        # A device-resident FP32 attn_scale of any sign, half K/V only (the mismatch rule declines low-bit K/V and K/V descales).
+        device_scale=True,
     )
     specs = tuple(
         EngineSpec(
@@ -4141,6 +4183,7 @@ def _sm100_d192_half_specs():
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
         key_mask=True,
         key_mask_thd=True,
         # D64 / D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
@@ -4206,10 +4249,12 @@ def _sm100_small_half_specs():
         d_envelope_floors=(),
         # The converter warpgroup widens FP8 K/V at the native D64 and D128 widths.
         mixed_fp8_kv_d_shapes=frozenset({(64, 64), (128, 128)}),
+        device_scale=True,
     )
     quadrant = replace(
         multi_q,
         implementation=_half_quadrant.NAME,
+        device_scale=False,
         d_shapes=frozenset({(64, 64)}),
         dense_only_d_shapes=frozenset(),
         mixed_fp8_kv_d_shapes=frozenset(),
@@ -4231,6 +4276,7 @@ def _sm100_small_half_specs():
         d_shapes=frozenset({(128, 128), (64, 64)}),
         d_pad_multiple=0,
         zero_scale=False,
+        device_scale=False,
         split_kv_supported=False,
         split_d_shapes=frozenset(),
         dense_only_d_shapes=frozenset(),
@@ -4365,8 +4411,9 @@ def _sm100_d256_specs():
     swap_ab = replace(
         base,
         implementation=_D256_SWAP_AB,
-        d_shapes=frozenset({(128, 128), (256, 256), (512, 512)}),
-        paged_d_shapes=frozenset({(128, 128), (256, 256), (512, 512)}),
+        # D192 / V128 rides the D256 envelope at its real widths (swap_ab.d192_decline holds its domain).
+        d_shapes=frozenset({(128, 128), (192, 128), (256, 256), (512, 512)}),
+        paged_d_shapes=frozenset({(128, 128), (192, 128), (256, 256), (512, 512)}),
         thd=False,
         thd_padded_stats=False,
         cgas=frozenset({1}),
@@ -6157,16 +6204,18 @@ def _sm120_d256_all_compute_spec() -> EngineSpec:
     from .kernels.sm120.d256_f16_all_compute.contract import QUERY_TILES
     from .kernels.sm120.d256_f16_all_compute import host
 
-    return _sm120_explicit_spec(
+    spec = _sm120_explicit_spec(
         _sm120_spec(), _SM120_D256_ALL_COMPUTE, {_SM120_D256}, QUERY_TILES, host.lower, packed_hn_stats_override=host.PACKED_HN_STATS_OVERRIDE
     )
+    # The D256 body loads a device-resident attn_scale like the general body (sm120/_common.device_scale_terms).
+    return replace(spec, capabilities=replace(spec.capabilities, device_scale=True))
 
 
 def _sm120_f16_general_spec() -> EngineSpec:
     from .kernels.sm120.f16_general.contract import QUERY_TILES
     from .kernels.sm120.f16_general import host
 
-    return _sm120_explicit_spec(
+    spec = _sm120_explicit_spec(
         _sm120_spec(),
         _SM120_F16_GENERAL,
         _SM120_HALF_EXACT_SHAPES - {_SM120_D256},
@@ -6174,6 +6223,8 @@ def _sm120_f16_general_spec() -> EngineSpec:
         host.lower,
         packed_hn_stats_override=host.PACKED_HN_STATS_OVERRIDE,
     )
+    # The general body loads a device-resident attn_scale (sm120/_common.device_scale_terms), as does the D256 body.
+    return replace(spec, capabilities=replace(spec.capabilities, device_scale=True))
 
 
 def _sm120_bi_spec() -> EngineSpec:
@@ -6198,6 +6249,7 @@ def _sm120_bi_spec() -> EngineSpec:
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
     )
     return EngineSpec(
         _sm120_bi_owner.NAME,
@@ -6505,8 +6557,8 @@ def lower_dsl_prefill(
         **({"use_pdl": True} if getattr(selected_kernel, "use_pdl", False) else {}),
         # BATCH_INVARIANT: forwarded only by a batch-invariant row, so only the adapter that serves the class sees it.
         **({"batch_invariant": True} if spec.capabilities.batch_invariant else {}),
-        # Dense shape overrides: forwarded only to the SM90 multi-Q owner, the one dense SM90 body that reads live extents.
-        **({"dense_bounded": True} if facts.shape_overrides and not facts.thd and spec.name == _sm90_d128_owner.NAME else {}),
+        # Dense shape overrides: forwarded only to the SM90 multi-Q and three-warpgroup owners, the dense SM90 bodies that read live extents.
+        **({"dense_bounded": True} if facts.shape_overrides and not facts.thd and spec.name in (_sm90_d128_owner.NAME, _sm90_three_wg_owner.NAME) else {}),
         # FP8 K/V descale_v: compiled in only when the graph declares it (kv_descales admitted the row).
         **({"o_scale": True} if facts.kv_descale_v_t is not None and not facts.kv_descale_token_head else {}),
         # Per-(token, KV head) FP8 K/V descales: forwarded only when SET (kv_descales admitted "token_head" on the row).
@@ -6571,6 +6623,8 @@ def lower_dsl_prefill(
         **({"sample_bias": ga.tensor_desc_from_ir(facts.bias_t, name="bias")} if ("sample_bias" in _ctor_params and facts.has_bias) else {}),
         **({"sample_kv_mask": ga.tensor_desc_from_ir(facts.kv_mask_t, name="kv_mask")} if ("sample_kv_mask" in _ctor_params and facts.has_kv_mask) else {}),
         **({"sample_key_mask": ga.tensor_desc_from_ir(facts.key_mask_t, name="key_mask")} if facts.has_key_mask else {}),
+        # A device-resident attn_scale: the kernel loads it (mismatch admitted it for this row only).
+        **({"device_scale": True} if (facts.dynamic_scale and ga.device_scale(facts)) else {}),
     )
     # The immutable implementation selection is attached before support or
     # compilation; the shared host code consumes it without choosing again.
@@ -6827,6 +6881,7 @@ def lower_dsl_prefill(
         if need > limit:
             raise NotImplementedError(f"{spec.name} needs {need} workspace bytes, over the {limit} limit")
     api.compile()
+    device_scale = bool(getattr(api, "device_scale", False))
     if facts.dynamic_scale and not api.runtime_scale_sign:
         api.any_sign_engine = any_sign_runtime_scale_engine(spec, facts)
     # The template file that serves this plan (e.g. "prefill_d256_f16" vs the
@@ -7080,9 +7135,13 @@ def lower_dsl_prefill(
             # lse_optional (the kernel compiles the LSE store out) — no dummy.
             lse_tensor=resolved.get(id_stats) if id_stats is not None else None,
             scale_softmax=(
-                api.checked_runtime_scale(ga.read_runtime_scale_buffer(_need(resolved, facts.scale_t, "attn_scale")))
-                if facts.dynamic_scale
-                else None if facts.attn_scale_prefolded else facts.scale  # the fold: Q carries the scale
+                None
+                if device_scale
+                else (
+                    api.checked_runtime_scale(ga.read_runtime_scale_buffer(_need(resolved, facts.scale_t, "attn_scale")))
+                    if facts.dynamic_scale
+                    else None if facts.attn_scale_prefolded else facts.scale  # the fold: Q carries the scale
+                )
             ),
             sinks=_need(resolved, sink_src, "sink_token") if sink_src is not None else None,
             seq_kv_lens=seq_kv_buf,
@@ -7118,6 +7177,8 @@ def lower_dsl_prefill(
             execute_kwargs[name] = resolved.get(tid)
         if facts.o_block_scale and execute_kwargs.get("sf_o") is None:
             raise ValueError("cudnn.sdpa: the graph requests the sf_o output but no buffer was provided for it")
+        if device_scale:
+            execute_kwargs["attn_scale_tensor"] = _need(resolved, facts.scale_t, "attn_scale")
         if forward_bias:
             # The bias operand (mismatch admitted it for this row): the SM80 adapter takes the buffer as handed, the
             # DSL adapters the IR-shaped view (dims / strides declared on the graph tensor).
@@ -7160,7 +7221,7 @@ def lower_dsl_prefill(
     _execute.implementation_config = implementation_config
     _execute.execute_resolved = _execute_by_tensor
     _execute.prepared = None
-    runtime_scale = api.runtime_scale_arg if facts.dynamic_scale else None
+    runtime_scale = api.runtime_scale_arg if (facts.dynamic_scale and not device_scale) else None
     if getattr(api, "_sm80_spec", None) is not None:
         from cudnn.sdpa.fwd.prepared_sm80 import PreparedSm80Launch
 

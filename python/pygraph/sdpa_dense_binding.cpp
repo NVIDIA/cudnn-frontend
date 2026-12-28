@@ -168,7 +168,9 @@ class SdpaDenseBinder {
         // NVFP4 K/V: K / V bind as packed bytes (two values each) and the E4M3 block scales arrive per call.
         kv_pack_ = py::hasattr(spec, "nvfp4_kv") && flag("nvfp4_kv") ? 2 : 1;
         // Per-(token, KV head) FP32 K / V scales over FP8 K / V: bound per call through the same four slots.
-        side_scales_ = kv_pack_ == 2 || (py::hasattr(spec, "kv_scale_th") && flag("kv_scale_th"));
+        side_scales_  = kv_pack_ == 2 || (py::hasattr(spec, "kv_scale_th") && flag("kv_scale_th"));
+        device_scale_ = py::hasattr(spec, "has_device_scale") && flag("has_device_scale");
+        if (device_scale_ && quantized_) invalid("a device attn_scale binds a half plan");
         if (quantized_) {
             const auto sf_count = py::len(py::object(quant.attr("sf_sizes")));
             if (sf_count != 0 && sf_count != 2 && sf_count != 3)
@@ -212,8 +214,12 @@ class SdpaDenseBinder {
         ragged_q_lens_ = py::hasattr(spec, "ragged_q_lens") ? integer("ragged_q_lens") : 0;
         if (ragged_q_lens_ < 0 || ragged_q_lens_ > 2 || (ragged_q_lens_ && !ragged_))
             invalid("ragged Q lengths require a ragged decode plan");
-        split_         = integer("split");
-        fused_split_   = py::hasattr(spec, "fused_split") && flag("fused_split");
+        split_       = integer("split");
+        fused_split_ = py::hasattr(spec, "fused_split") && flag("fused_split");
+        // A split whose kernel and combine follow the live S_q: partials are bound compact at the live (B, S_q).
+        split_live_s_q_ = py::hasattr(spec, "split_live_s_q") && flag("split_live_s_q");
+        if (split_live_s_q_ && (split_ < 2 || fused_split_ || ragged_ || bi_split_ || quantized_ || stats_planes_ != 1))
+            invalid("a live-S_q split binds plain dense split partials only");
         b_             = integer("b");
         qh_            = integer("qh");
         kh_            = integer("kh");
@@ -302,7 +308,17 @@ class SdpaDenseBinder {
             auto os              = py::cast<std::array<int64_t, 4>>(partial_o.attr("strides"));
             partial_o_strides_   = py::make_tuple(os[0], os[2], os[1]);
             partial_lse_strides_ = py::cast<py::tuple>(partial_lse.attr("strides"));
-            const auto rows      = multiply(multiply(split_, b_), multiply(qh_, sq_));
+            if (split_live_s_q_) {
+                // The combine states its partial layout at a launch's S_q: base + slope * S_q per stride.
+                const auto live = combine.attr("live_s_q_strides");
+                if (live.is_none()) invalid("a live-S_q split requires the combine's live partial strides");
+                const auto parts = py::cast<py::tuple>(live);
+                live_o_base_     = py::cast<std::array<int64_t, 4>>(parts[0]);
+                live_o_slope_    = py::cast<std::array<int64_t, 4>>(parts[1]);
+                live_lse_base_   = py::cast<std::array<int64_t, 3>>(parts[2]);
+                live_lse_slope_  = py::cast<std::array<int64_t, 3>>(parts[3]);
+            }
+            const auto rows = multiply(multiply(split_, b_), multiply(qh_, sq_));
             if (lse_offset_ < multiply(multiply(rows, d_v_), partial_bytes) || lse_offset_ % 16)
                 invalid("invalid native split workspace layout");
             workspace_bytes_ = add(lse_offset_, multiply(rows, 4 * stats_planes_));
@@ -390,6 +406,11 @@ class SdpaDenseBinder {
             sf_index_[i] = found == order.end() ? SIZE_MAX : static_cast<size_t>(found - order.begin());
         }
         if (side_scales_ && (quantized_ || ragged_)) invalid("K/V side scales bind a half plan with dense Q");
+        // A device-resident attn_scale: the FP32 scalar's address, written per call into attn_scale_ptr.
+        if (auto found = std::find(order.begin(), order.end(), "attn_scale_ptr"); found != order.end())
+            attn_scale_index_ = static_cast<size_t>(found - order.begin());
+        if (device_scale_ && attn_scale_index_ == SIZE_MAX)
+            invalid("a device attn_scale plan's host has no attn_scale_ptr");
         if (combine_o_scale_ && (split_ < 2 || quantized_ || ragged_q_lens_ || fused_split_))
             invalid("a combine o_scale slot needs an unfused split half plan");
         if (quantized_) {
@@ -510,8 +531,10 @@ class SdpaDenseBinder {
             o  = geometry(facts[O], O);
             b  = q.extent0;
             sq = q.extent1;
-            if (split_ > 1 && (b > b_ || sq != sq_))
-                invalid("a split launch runs the declared query extent and at most the declared batch");
+            if (split_ > 1 && (b > b_ || (split_live_s_q_ ? sq > sq_ : sq != sq_)))
+                invalid(split_live_s_q_
+                            ? "a split launch runs at most the declared query extent and batch"
+                            : "a split launch runs the declared query extent and at most the declared batch");
             // Quantized scalars and a combine gate are bound at the declared shape.
             if (split_ > 1 && b != b_ && (quantized_ || combine_gate_))
                 invalid("a split launch of a quantized or gate-in-combine plan runs exactly the declared batch");
@@ -661,7 +684,7 @@ class SdpaDenseBinder {
             cf.append(partial_lse);
             cf.append(facts[O].pointer);
             cf.append(frame[index_[LSEPtr]]);
-            cf.append(py::make_tuple(b, qh_, sq_, d_v_));
+            cf.append(py::make_tuple(b, qh_, split_live_s_q_ ? sq : sq_, d_v_));
             cf.append(split_);
             cf.append(py::make_tuple(os[0], os[1], os[2], 1));
             cf.append(frame[index_[LSEStrides]]);
@@ -688,9 +711,24 @@ class SdpaDenseBinder {
             }
             put(frame, OPtr, py::int_(workspace));
             if (fp32_partial_) put(frame, PartialOPtr, py::int_(workspace));
-            put(frame, OStrides, partial_o_strides_);
+            if (split_live_s_q_) {
+                const auto at = [sq](int64_t base, int64_t slope) { return add(base, multiply(slope, sq)); };
+                // The frame's O strides are (batch, S_q, head), as for the declared layout.
+                put(frame,
+                    OStrides,
+                    py::make_tuple(at(live_o_base_[0], live_o_slope_[0]),
+                                   at(live_o_base_[2], live_o_slope_[2]),
+                                   at(live_o_base_[1], live_o_slope_[1])));
+                put(frame,
+                    LSEStrides,
+                    py::make_tuple(at(live_lse_base_[0], live_lse_slope_[0]),
+                                   at(live_lse_base_[1], live_lse_slope_[1]),
+                                   at(live_lse_base_[2], live_lse_slope_[2])));
+            } else {
+                put(frame, OStrides, partial_o_strides_);
+                put(frame, LSEStrides, partial_lse_strides_);
+            }
             put(frame, LSEPtr, py::int_(partial_lse));
-            put(frame, LSEStrides, partial_lse_strides_);
         }
         const auto identity = quantized_ ? bind_quantized_scalars(facts, frame, combine_frame, workspace, stream) : 0;
         return {py::tuple(frame), combine_frame, identity};
@@ -702,18 +740,23 @@ class SdpaDenseBinder {
             py::object scale           = py::none(),
             int64_t workspace          = 0,
             py::object o_scale         = py::none(),
-            py::object kv_block_scales = py::none()) {
+            py::object kv_block_scales = py::none(),
+            py::object attn_scale      = py::none()) {
         if (o_scale.is_none() != (o_scale_index_ == SIZE_MAX))
             invalid(o_scale.is_none() ? "this plan needs its o_scale (descale_v) per call"
                                       : "this plan takes no o_scale");
         if (kv_block_scales.is_none() == side_scales_)
             invalid(kv_block_scales.is_none() ? "this K/V plan needs its side scales per call"
                                               : "this plan takes no K/V side scales");
+        if (attn_scale.is_none() == device_scale_)
+            invalid(attn_scale.is_none() ? "this plan needs its device attn_scale per call"
+                                         : "this plan takes no device attn_scale");
         auto bound  = bind_launch(pack, indices, stream, workspace);
         auto &frame = bound.first;
         if (frame.size() == 0) return false;
-        if (!scale.is_none() || !o_scale.is_none() || !kv_block_scales.is_none()) {
+        if (!scale.is_none() || !o_scale.is_none() || !kv_block_scales.is_none() || !attn_scale.is_none()) {
             py::list args(frame);
+            if (!attn_scale.is_none()) args[attn_scale_index_] = attn_scale;
             if (!scale.is_none()) put(args, Scale, std::move(scale));
             if (!o_scale.is_none()) args[o_scale_index_] = o_scale;
             if (!kv_block_scales.is_none()) {
@@ -768,7 +811,7 @@ class SdpaDenseBinder {
         // Supplied workspace is observed even when this bounded plan needs no
         // scratch. Python completes unsupported producer protocols before the
         // same binder runs; malformed buffers never trigger another executor.
-        if (quantized_ || split_ > 1 || o_scale_index_ != SIZE_MAX || side_scales_ ||
+        if (quantized_ || split_ > 1 || o_scale_index_ != SIZE_MAX || side_scales_ || device_scale_ ||
             !py::cast<py::list>(read[1]).empty() || read[2].is_none())
             return read;
         int64_t claim_workspace = 0;
@@ -1148,7 +1191,12 @@ class SdpaDenseBinder {
     int64_t kv_pack_      = 1;
     bool side_scales_     = false;
     std::array<size_t, 4> sf_index_{SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
-    bool fused_split_ = false;
+    bool fused_split_        = false;
+    bool device_scale_       = false;
+    size_t attn_scale_index_ = SIZE_MAX;
+    bool split_live_s_q_     = false;
+    std::array<int64_t, 4> live_o_base_{}, live_o_slope_{};
+    std::array<int64_t, 3> live_lse_base_{}, live_lse_slope_{};
 };
 }  // namespace
 void
@@ -1179,6 +1227,8 @@ init_sdpa_dense_binding(py::module_ &m) {
         .def_prop_ro_static("supports_nvfp4_kv", [](py::object) { return true; })
         .def_prop_ro_static("supports_kv_scale_th", [](py::object) { return true; })
         .def_prop_ro_static("supports_score_max", [](py::object) { return true; })
+        // A device-resident FP32 attn_scale, bound per call (``attn_scale`` of execute) into attn_scale_ptr.
+        .def_prop_ro_static("supports_device_attn_scale", [](py::object) { return true; })
         .def_prop_ro_static("supports_fp8_s_scales", [](py::object) { return true; })
         // The SM90 D128 causal claim counter's binder role (claim_counter spec flag): the adapter keeps a causal plan
         // on its static schedules on an older extension instead of launching a counter kernel whose counter pointer is
@@ -1210,7 +1260,8 @@ init_sdpa_dense_binding(py::module_ &m) {
              py::arg("scale_softmax_log2") = py::none(),
              py::arg("workspace")          = 0,
              py::arg("o_scale")            = py::none(),
-             py::arg("kv_block_scales")    = py::none())
+             py::arg("kv_block_scales")    = py::none(),
+             py::arg("attn_scale")         = py::none())
         .def("execute_ordered",
              &SdpaDenseBinder::execute_ordered,
              py::arg("schema"),

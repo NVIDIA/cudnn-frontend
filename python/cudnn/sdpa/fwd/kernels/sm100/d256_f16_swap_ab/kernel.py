@@ -39,9 +39,11 @@ is the same at every tile width (one 4-warp group over 32 columns was
 issue-bound and lost to the prefill tile on the S_q = 2 MTP shape).  Even so
 the 32-column tile streams a KV tile 1.6x slower per CTA than the 16-column
 one (2.8 vs 1.75 us; 90 us unsplit at b=32 x 2 KV heads x 4096 keys where the
-prefill tile takes 66 us), so it compiles and is tested at the template level
-but the Blackwell adapter does not route it (config_sm100.D256_DECODE_ROUTED_MAX_Q_ROWS);
-its per-CTA issue rate is the open kernel item here.  The Rubin sibling
+prefill tile takes 66 us), so for D256 the Blackwell adapter routes it only for a
+launch big enough to be HBM-bound (config_sm100.d256_wide_decode_launch); its per-CTA
+issue rate is the open kernel item here.  D192 / V128 MTP on cc 10.0 / 10.3 rides this
+tile at its real widths and takes the 32-column tile in up to two token units
+(contract.d192_decline, d192_query_tile).  The Rubin sibling
 (sm107/d256_f16_swap_ab/kernel.py) IS routed onto it, in up to two TOKEN UNITS for a
 packed MTP step (config_sm107.decode_d256_q_tile, measured on cc 10.7 at the
 24/2 geometry; the other geometries inside that route ride the rule unmeasured).
@@ -105,9 +107,8 @@ NVFP4 K/V (NVFP4_KV) runs the same slots: each half holds the packed e2m1 bytes 
 the half's E4M3 block-scale rows, which the converters multiply in exactly.
 
 Not served here (the adapter keeps these on the prefill tile): THD queries,
-S_q * pack_g > 16 rows on the Blackwell line (N_Q = 32 compiles but is not
-routed there, see above; the body's token-unit axis is exercised by the Rubin
-route), FP8 / MXFP8 Q, and low-bit K/V outside the batch-invariant class or with a key mask.
+D256 S_q * pack_g > 16 rows on the Blackwell line outside the wide-launch route
+(see above; D192 / V128 MTP is routed up to 64 rows), FP8 / MXFP8 Q, and low-bit K/V outside the batch-invariant class or with a key mask.
 """
 
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
@@ -1124,6 +1125,11 @@ def _tmaldg_warp_group(
                         h * SLOT_K,
                     )
                 kv_state = advance(kv_state, STAGES)
+        # Exit drain: the MMA warp frees each slot with an async tcgen05.commit on kv_empty and nothing above waits for the
+        # last STAGES of them; wait here so none lands on this CTA's shared memory after it has exited.
+        for _s in cutlass.range_constexpr(STAGES):
+            bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
+            kv_state = advance(kv_state, STAGES)
 
 
 @cute.jit
@@ -1268,6 +1274,15 @@ def _bi_tma_segment(
 
 
 @cute.jit
+def _bi_drain(bars, ld):
+    """Exit drain of the BI walker's K / V ring at running load count ``ld``: wait for the MMA warp's last STAGES async
+    kv_empty commits (a position no load reached passes at once) so none lands after the CTA has exited."""
+    for s in cutlass.range_constexpr(STAGES):
+        pos = ld + cutlass.Int32(s)
+        bars.mb_kv_empty[pos % cutlass.Int32(STAGES)].wait(((pos // cutlass.Int32(STAGES)) & cutlass.Int32(1)) ^ cutlass.Int32(1))
+
+
+@cute.jit
 def _bi_tmaldg_warp_group(
     tma_q_desc,
     tma_k_desc,
@@ -1366,6 +1381,11 @@ def _bi_tmaldg_warp_group(
             )
         if cutlass.const_expr(LOW_BIT_KV):
             _bi_fp8_stop(fp8, cutlass.Int32(2) * t0)
+        else:
+            _bi_drain(bars, cutlass.Int32(2) * t0)
+            # The last segment's q_empty commit is likewise waited by nobody else.
+            if seg > cutlass.Int32(0):
+                q_empty.wait((seg - cutlass.Int32(1)) & cutlass.Int32(1))
     else:
         if cutlass.const_expr(LOW_BIT_KV):
             # A skipped unit's converters skip too: no fill, no stop.
@@ -1396,7 +1416,7 @@ def _bi_tmaldg_warp_group(
                 _bi_fp8_stop(fp8, cutlass.Int32(2) * t_all)
         else:
             if not skip:
-                _bi_tma_segment(
+                t_all = _bi_tma_segment(
                     tma_q,
                     tma_k,
                     tma_v,
@@ -1418,6 +1438,7 @@ def _bi_tmaldg_warp_group(
                     block_table_tensor,
                     block_table_v_tensor,
                 )
+                _bi_drain(bars, cutlass.Int32(2) * t_all)
 
 
 @cute.jit

@@ -174,6 +174,7 @@ def _graph_thd_binder(cu_seq=False):
         inv_scale=1.0,
         right_bound=0,
         sink_stride=1,
+        workspace_bytes=0,
         lse=None,
     )
     return cudnn._pybind_module._SdpaSm80GraphThdBinder(spec), lens_name, lens_count
