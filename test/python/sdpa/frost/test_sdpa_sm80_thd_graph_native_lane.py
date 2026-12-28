@@ -145,7 +145,9 @@ def test_graph_thd_execute_binds_natively(frost_opt_in, monkeypatch, cudnn_handl
 
     monkeypatch.setattr(SdpaFwdDslSm80, "_execute_thd", refuse)
     if ordered:
+        # Neither the Python normalizer nor the completion of a native read the binder handed back.
         monkeypatch.setattr(graph, "_normalize_ordered", refuse)
+        monkeypatch.setattr(graph, "_finish_ordered", refuse)
     for _ in range(2):  # the second call binds through the indices the first prepared
         _execute(graph, pack, workspace, ordered, handle=cudnn_handle)
     torch.cuda.synchronize()
@@ -168,7 +170,7 @@ _REFUSALS = {
 
 @pytest.mark.L0
 @pytest.mark.parametrize("ordered", [False, True], ids=["uid_map", "ordered"])
-@pytest.mark.parametrize("case", [*_REFUSALS, "workspace_misaligned", "workspace_undersized"])
+@pytest.mark.parametrize("case", [*_REFUSALS, "workspace_misaligned", "workspace_undersized", "workspace_none", "workspace_cpu"])
 def test_graph_thd_execute_keeps_refusals(frost_opt_in, cudnn_handle, case, ordered):
     """Each refusal of the adapter's binder still fires through graph.execute, in both call forms, before any launch."""
     graph, pack, buffers, workspace, t = _graph((32, 17), (1024, 300), stats=case == "stats_undersized", sink=case == "sink_float16")
@@ -176,6 +178,10 @@ def test_graph_thd_execute_keeps_refusals(frost_opt_in, cudnn_handle, case, orde
         workspace, match = torch.empty(workspace.numel() + 8, dtype=torch.uint8, device="cuda")[8:], "workspace|align"
     elif case == "workspace_undersized":
         workspace, match = workspace[:-16], "workspace"
+    elif case == "workspace_none":
+        workspace, match = None, "workspace"
+    elif case == "workspace_cpu":
+        workspace, match = torch.empty(workspace.numel(), dtype=torch.uint8), "workspace|device"
     else:
         name, replace, match = _REFUSALS[case]
         pack[t[name]] = replace(buffers)
@@ -221,16 +227,22 @@ def test_graph_thd_execute_refuses_an_undersized_page_pool(frost_opt_in, cudnn_h
 
 @pytest.mark.L0
 @pytest.mark.parametrize("ordered", [False, True], ids=["uid_map", "ordered"])
-def test_graph_thd_execute_takes_an_integer_workspace(frost_opt_in, cudnn_handle, ordered):
-    """An integer workspace address (capacity the caller's responsibility) runs the same launch as the tensor."""
+def test_graph_thd_execute_takes_an_integer_workspace(frost_opt_in, monkeypatch, cudnn_handle, ordered):
+    """An integer workspace address (capacity the caller's responsibility) runs the same launch as the tensor. It carries
+    no extent, so the ordered form completes it on the Python path."""
     graph, pack, buffers, workspace, t = _graph((32, 17), (1024, 300), stats=True)
+    finished = []
+    finish = graph._finish_ordered
+    monkeypatch.setattr(graph, "_finish_ordered", lambda *a, **k: finished.append(1) or finish(*a, **k))
     _execute(graph, pack, workspace, ordered, handle=cudnn_handle)
     torch.cuda.synchronize()
     expected = buffers["o"].clone(), buffers["stats"].clone()
     buffers["o"].fill_(7.0)
     buffers["stats"].fill_(7.0)
+    assert not finished, "a tensor workspace binds natively"
     _execute(graph, pack, workspace.data_ptr(), ordered, handle=cudnn_handle)
     torch.cuda.synchronize()
+    assert len(finished) == int(ordered)
     assert torch.equal(buffers["o"], expected[0]) and torch.equal(buffers["stats"], expected[1])
 
 
