@@ -326,10 +326,23 @@ def test_short_q_nonpaged_thd_split_obeys_launch_budget(d, h_q, h_kv, b, s_q, s_
 
 
 @requires_dsl
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF])
 @pytest.mark.parametrize("d", [64, 128])
-def test_short_q_nonpaged_thd_split_serves_underfilled_long_cache(d):
+def test_short_q_nonpaged_thd_split_serves_underfilled_long_cache(d, dtype):
     """One query row per request over a long cache on a launch far below one wave splits the cache."""
-    assert heur.nonpaged_thd_split_choice(SPEC.capabilities, _short_q_thd(d_qk=d, d_v=d))[0] > 1
+    assert heur.nonpaged_thd_split_choice(SPEC.capabilities, _short_q_thd(d_qk=d, d_v=d, dtype=dtype))[0] > 1
+
+
+@requires_dsl
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF])
+@pytest.mark.parametrize("s_q", [1, 4])
+def test_mask_free_short_q_split_keeps_the_lead_under_pack_first(dtype, s_q):
+    """A mask-free short-Q graph the native split serves still leads with its split set; pack-first orders only the unsplit sets."""
+    facts = _short_q_thd(b=4, h_q=64, h_kv=8, s_q=s_q, s_kv=8192, d_qk=64, d_v=64, dtype=dtype, causal=False, bottom_right=False)
+    splits, packed = heur.nonpaged_thd_split_choice(SPEC.capabilities, facts)
+    assert splits > 1
+    lead = heur._knob_sets(SPEC, facts)[0]
+    assert (lead.split_kv, lead.pack_gqa) == (splits, packed)
 
 
 @requires_dsl
