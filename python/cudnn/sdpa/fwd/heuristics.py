@@ -408,6 +408,9 @@ SM90_PAGED_THD_DECODE_UNSPLIT_WAVES = 2
 # cells and 1.048 -> 1.014 on 47 holdout cells; no changed cell past 1.040 / 1.037 of the previous choice.
 _SM100_DECODE_SPLIT = dict(cta_cost=12.0, combine_floor=0.2, combine_launch=3.0)
 _SM100_DECODE_SPLIT_MAX_S_Q = 8
+# cc 10.0 paged THD D64 at one query row on the unpacked set (_sm100_paged_thd_d64_decode_split): splits beyond the power-of-two
+# ladder that fill a wave the ladder leaves part-empty or spills (96 CTAs: 3 splits make two full waves where 2 and 4 leave a tail).
+_SM100_PAGED_THD_D64_DECODE_ODD_SPLITS = (3, 6, 12)
 # SM100 / SM103 paged per-tensor FP8 D64 / D128 decode on the dual-KV / multi-Q bodies (_sm100_fp8_paged_decode_split): a CTA
 # re-pays eight KV tiles, a partial costs no floor, and the second (combine) launch costs six tiles whatever the split. Under the shared
 # constants a short cache split where one kernel is faster (b 8 32/8 S_q 1 over 1024 keys on B300, dual-KV: 16.4 us at split 2, 11.7
@@ -3115,6 +3118,26 @@ def _sm100_nonpaged_thd_pack_first(caps: Capabilities, facts) -> bool:
     )
 
 
+def _sm100_paged_thd_d64_decode_split(caps: Capabilities, facts, pack_g: int, cga: Optional[int]) -> bool:
+    """Paged mask-free half THD D64 at one query row on cc 10.0, on the unpacked set (one CTA per query head and sequence) over the
+    packed THD split host: its KV walk splits on the single-Q decode model (_SM100_DECODE_SPLIT) where the launch leaves SMs idle
+    or a part-filled last wave, scoring the wave-filling odd splits too (_SM100_PAGED_THD_D64_DECODE_ODD_SPLITS)."""
+    return (
+        _sm100_f16(caps, facts)
+        and tuple(facts.device_cc or ()) == (10, 0)
+        and facts.thd
+        and facts.has_paged_kv
+        and (facts.d_qk, facts.d_v) == (64, 64)
+        and facts.s_q == 1
+        and pack_g == 1
+        and cga in (None, 1)
+        and (facts.bottom_right or not facts.causal)
+        and facts.window_left is None
+        and not (facts.right_band_widening or facts.has_sink or facts.has_epilogue_gate)
+        and paged_thd_split_domain(caps, facts)
+    )
+
+
 def _sm100_paged_thd_d64_decode_pack_first(caps: Capabilities, facts) -> bool:
     """Paged mask-free half THD D64 at one query row (a bottom-right causal row is mask-free) on cc 10.0 with an integral group
     of 4 to 32, whose unpacked launch (one CTA per query head and sequence) is deeper than one wave: there the packed multi-Q plan
@@ -3898,6 +3921,10 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
         )
     if _sm100_half_decode_split(caps, facts, cga):
         return dict(_SM100_DECODE_SPLIT)
+    if _sm100_paged_thd_d64_decode_split(caps, facts, pack_g, cga):
+        base = split_kv_candidates(sm_count=facts.device_sm_count or 0, kv_tiles=_ceil_div(facts.s_kv, tile_n or 128))
+        odd = {s for s in _SM100_PAGED_THD_D64_DECODE_ODD_SPLITS if s <= base[-1]}
+        return dict(_SM100_DECODE_SPLIT, candidates=sorted(set(base) | odd))
     if _sm100_d64_quadrant_decode_split(caps, facts, tile_m, tile_n, pack_g, cga):
         return dict(_SM100_D64_QUADRANT_DECODE_SPLIT, candidates=list(_SM100_D64_QUADRANT_DECODE_SPLIT["candidates"]))
     if _sm107_half_decode_split(caps, facts):
@@ -4172,6 +4199,7 @@ def _split_points(
             and not _sm90_paged_thd_split(caps, facts)
             and not _sm120_paged_thd_split(caps, facts, tile_m)
             and not _sm80_paged_thd_split(caps, facts)
+            and not _sm100_paged_thd_d64_decode_split(caps, facts, pack_g, cga)
         )
         or (
             facts.has_sink
