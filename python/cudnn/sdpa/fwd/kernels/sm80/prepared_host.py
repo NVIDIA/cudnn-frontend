@@ -542,6 +542,116 @@ def compile_host(module, params, geometry, swa_window, right_bound, cache_key, m
 
 
 @cute.jit
+def bounded_host(
+    q: cute.Pointer,
+    k: cute.Pointer,
+    v: cute.Pointer,
+    o: cute.Pointer,
+    stats: Optional[cute.Pointer],
+    b: cutlass.Int32,
+    sq: cutlass.Int32,
+    skv: cutlass.Int32,
+    q_b: cutlass.Int64,
+    q_s: cutlass.Int64,
+    q_h: cutlass.Int64,
+    k_b: cutlass.Int64,
+    k_s: cutlass.Int64,
+    k_h: cutlass.Int64,
+    v_b: cutlass.Int64,
+    v_s: cutlass.Int64,
+    v_h: cutlass.Int64,
+    o_b: cutlass.Int64,
+    o_s: cutlass.Int64,
+    o_h: cutlass.Int64,
+    lse_b: cutlass.Int64,
+    lse_h: cutlass.Int64,
+    lse_s: cutlass.Int64,
+    scale_log2: cutlass.Float32,
+    inv_scale: cutlass.Float32,
+    module: cutlass.Constexpr,
+    heads: cutlass.Constexpr,
+    dimensions: cutlass.Constexpr,
+    right_bound: cutlass.Constexpr[int],
+    stream: driver.CUstream,
+):
+    """Dense launch on the live (b, s_q, s_kv) and strides the binder read from the bound operands, each within the declaration."""
+    p = module.PARAMS
+    h, h_kv = heads
+    d_qk, d_v = dimensions
+    dtype = cutlass.BFloat16 if p.io_bf16 else cutlass.Float16
+    mask = MASK_CAUSAL if p.is_causal else MASK_NONE
+    module._sdpa_host(
+        cute.make_tensor(q, cute.make_layout((b, sq, h, d_qk), stride=(q_b, q_s, q_h, 1))),
+        cute.make_tensor(k, cute.make_layout((b, skv, h_kv, d_qk), stride=(k_b, k_s, k_h, 1))),
+        cute.make_tensor(v, cute.make_layout((b, skv, h_kv, d_v), stride=(v_b, v_s, v_h, 1))),
+        cute.make_tensor(o, cute.make_layout((b, sq, h, d_v), stride=(o_b, o_s, o_h, 1))),
+        cute.make_tensor(stats, cute.make_layout((b, h, sq), stride=(lse_b, lse_h, lse_s))) if cutlass.const_expr(stats is not None) else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        p.tile_m,
+        p.num_warps,
+        p.tile_n,
+        p.d_qk,
+        p.d_v,
+        dtype,
+        False,
+        d_qk == p.d_qk,
+        mask,
+        0,
+        p.causal_bottom_right,
+        False,
+        False,
+        False,
+        False,
+        False,
+        False,
+        False,
+        p.sched_policy,
+        p.sched_l2_mib * 1024 * 1024,
+        (skv + p.tile_n - 1) // p.tile_n,
+        scale_log2,
+        sq,
+        skv,
+        cutlass.Int32(d_qk),
+        cutlass.Int32(right_bound),
+        inv_scale,
+        cutlass.Int32(0),
+        cutlass.Int32(1),
+        stream,
+    )
+
+
+def compile_bounded_host(module, params, heads, dimensions, right_bound, cache_key):
+    """The bounded dense entry: pointers, then the live (b, s_q, s_kv), then (batch, row, head) strides of Q, K, V and O and
+    (batch, head, row) strides of Stats, all bound per call."""
+    dtype = cutlass.BFloat16 if params.io_bf16 else cutlass.Float16
+    pointers = [cute.runtime.make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=16) for _ in range(4)]
+    pointers.append(cute.runtime.make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4) if params.has_lse else None)
+    return compile_cached(
+        bounded_host,
+        *pointers,
+        *(cutlass.Int32(1) for _ in range(3)),
+        *(cutlass.Int64(0) for _ in range(15)),
+        cutlass.Float32(0),
+        cutlass.Float32(0),
+        module,
+        tuple(heads),
+        tuple(dimensions),
+        right_bound,
+        driver.CUstream(0),
+        options="--enable-tvm-ffi",
+        cache_key=cache_key,
+        portable=True,
+        symbol="frost_sdpa_fwd_bounded",
+    )
+
+
+@cute.jit
 def _thd_host(
     q: cute.Pointer,
     k: cute.Pointer,

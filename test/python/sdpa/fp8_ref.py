@@ -230,7 +230,7 @@ def compute_ref_backward(q, k, v, o, dO, attn_scale,
                          padding=None, bias=None,
                          left_bound=None, right_bound=None, diag_align=None, sink_token=None,
                          stats=None, return_intermediates=False, quantize_ds=True, dP_scale_dtype=None, dP_descale_dtype=None,
-                         dP_scale=None, quantize_grads=True, delta=None, quantize_p=True):
+                         dP_scale=None, quantize_grads=True, delta=None, quantize_p=True, ds_dtype=None):
     """Compute backward pass reference.
     Returns (dQ, dK, dV, dSink_token, dP_amax, dQ_amax, dK_amax, dV_amax).
 
@@ -270,6 +270,7 @@ def compute_ref_backward(q, k, v, o, dO, attn_scale,
     scalars from other dtypes names them here, so the reference rounds and descales dS exactly where its graph does (the
     cuDNN backend suite's ``fp8.py``: scale from the output dtype, descale from the input dtype -- the pair its graph is
     fed)."""
+    ds_type = torch_itype if ds_dtype is None else ds_dtype  # dS rounds to dO's dtype on a HYBRID graph
     b, s_q, h_q, d_qk = q.shape
     _, s_kv, h_k, _ = k.shape
     _, _, h_v, d_v = v.shape
@@ -322,7 +323,7 @@ def compute_ref_backward(q, k, v, o, dO, attn_scale,
         # dK inflated by exactly that factor (4x at scale_dP = 0.25) against a kernel that was right.  A caller whose graph is
         # fed another pair names the dtypes (the backend suite mirrors its own graph scalars); the default is bitwise the
         # former pair whenever torch_otype == torch_itype (every fp8-gradient config).
-        dP_scale = get_fp8_scale_factor(dP_amax, torch_itype if dP_scale_dtype is None else dP_scale_dtype)
+        dP_scale = get_fp8_scale_factor(dP_amax, ds_type if dP_scale_dtype is None else dP_scale_dtype)
         dP_descale = 1.0 / dP_scale if dP_descale_dtype is None else get_fp8_descale_factor(dP_amax, dP_descale_dtype)
     else:
         # ONE given scale for every sequence of a packed batch (the kernel's scale_dP); its descale is the exact reciprocal.
@@ -346,7 +347,7 @@ def compute_ref_backward(q, k, v, o, dO, attn_scale,
         dS = p * (dP_block(start, end) - D) * attn_scale
         # dS (FP32) -> dS (FP8)
         ds_scaled = dS * dP_scale
-        dS_quant = (ds_scaled.to(torch_itype)).float() if quantize_ds else ds_scaled
+        dS_quant = (ds_scaled.to(ds_type)).float() if quantize_ds else ds_scaled
         if collect is not None:
             collect.add("p_scaled", start, end, p_scaled)
             collect.add("ds_scaled", start, end, ds_scaled)
