@@ -22,9 +22,10 @@ and whose batch stride equals `T * stride(-2)` when `B > 1`) pass its
 native implementation reads the original strided storage without a copy.
 
 ```python
-from cudnn.ops import causal_conv1d
+from cudnn.ops import causal_conv1d, causal_conv1d_is_supported
 
-output = causal_conv1d(x, weight, bias, activation="silu")
+if causal_conv1d_is_supported(x, weight, bias, activation="silu"):
+    output = causal_conv1d(x, weight, bias, activation="silu")
 output, final_states = causal_conv1d(
     x,
     weight,
@@ -34,6 +35,11 @@ output, final_states = causal_conv1d(
     activation="silu",
 )
 ```
+
+`cudnn.ops.causal_conv1d_is_supported` mirrors the `causal_conv1d` signature and
+returns whether the native zero-copy route supports the given tensors, strides,
+options, device architecture, and runtime dependencies without triggering
+compilation or reading device memory.
 
 The returned width-four ``final_states[B, D, 3]`` can be passed directly to
 ``cudnn.ops.causal_conv1d_update`` for the next token. The update operation

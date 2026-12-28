@@ -571,6 +571,136 @@ def _can_route_causal_conv1d_bulk(
         return False
 
 
+def _can_route_causal_conv1d_cake(
+    x: Tensor,
+    weight: Tensor,
+    bias: Optional[Tensor],
+    cu_seqlens: Optional[Tensor],
+    activation: str,
+) -> bool:
+    """Whether the optional Cake backend can execute this call without copying."""
+
+    if torch.compiler.is_compiling() or activation != "silu":
+        return False
+    if not isinstance(x, torch.Tensor) or not isinstance(weight, torch.Tensor):
+        return False
+    if bias is not None and not isinstance(bias, torch.Tensor):
+        return False
+    if cu_seqlens is not None and not isinstance(cu_seqlens, torch.Tensor):
+        return False
+    if x.ndim != 3 or weight.ndim != 2:
+        return False
+
+    batch, channels, tokens = x.shape
+    total_tokens = batch * tokens
+    if total_tokens <= 0 or total_tokens >= 2**31 or channels <= 0 or channels >= 2**31 or channels % 8 != 0:
+        return False
+    if tuple(weight.shape) != (channels, 4):
+        return False
+    if bias is not None and tuple(bias.shape) != (channels,):
+        return False
+    if cu_seqlens is not None:
+        if batch != 1 or cu_seqlens.ndim != 1 or cu_seqlens.shape[0] < 2:
+            return False
+        if cu_seqlens.dtype != torch.int32 or not cu_seqlens.is_contiguous():
+            return False
+        sequences = int(cu_seqlens.shape[0] - 1)
+    else:
+        sequences = batch
+    if sequences <= 0 or sequences > total_tokens:
+        return False
+    if x.dtype != torch.bfloat16 or weight.dtype not in (torch.float32, torch.bfloat16):
+        return False
+    if bias is not None and bias.dtype not in (torch.float32, torch.bfloat16):
+        return False
+    tensors = (x, weight) if bias is None else (x, weight, bias)
+    if not x.is_cuda or any(tensor.device != x.device for tensor in tensors[1:]):
+        return False
+    if cu_seqlens is not None and cu_seqlens.device != x.device:
+        return False
+    x_btd = x.transpose(1, 2)
+    if not x_btd.is_contiguous() or x_btd.data_ptr() != x.data_ptr():
+        return False
+    if any(tensor.is_neg() for tensor in tensors):
+        return False
+    if not weight.is_contiguous() or (bias is not None and not bias.is_contiguous()):
+        return False
+    if any(tensor.data_ptr() % 16 for tensor in tensors):
+        return False
+
+    try:
+        from cudnn._cake import loader
+
+        arch = loader.device_arch(x.device)
+        loader.check_toolkit(arch, "causal convolution")
+        package = loader.load_package("cake_causal_conv1d_det_train")
+        jit = package.cake_jit
+        bf16_taps = weight.dtype == torch.bfloat16
+        has_bias = bias is not None
+        package._route(arch, jit.forward_route(bias=has_bias, bf16_taps=bf16_taps), needs="forward", C=channels, S=total_tokens)
+        package._route(
+            arch,
+            jit.backward_route(bias=has_bias, fp32_grad=True, bf16_taps_or_dweight=bf16_taps),
+            needs="backward",
+            C=channels,
+            S=total_tokens,
+        )
+        return True
+    except (AttributeError, ImportError, NotImplementedError, OSError, RuntimeError, ValueError):
+        return False
+
+
+def causal_conv1d_is_supported(
+    x: Tensor,
+    weight: Tensor,
+    bias: Optional[Tensor] = None,
+    activation: Optional[str] = None,
+    *,
+    seq_idx: Optional[Tensor] = None,
+    cu_seqlens: Optional[Tensor] = None,
+    initial_states: Optional[Tensor] = None,
+    return_final_states: bool = False,
+    final_states_out: Optional[Tensor] = None,
+    backend: str = "auto",
+) -> bool:
+    r"""Return whether ``cudnn.ops.causal_conv1d`` can serve this call natively.
+
+    Checks whether the optimized native route accepts the given tensor shapes,
+    strides (including 16-byte-aligned padded channel-last ``[B, T, D]`` views),
+    dtypes, options, device architecture, and installed runtime dependencies
+    without falling back to a layout copy or raising ``NotImplementedError``.
+    Never reads device memory or triggers kernel compilation.
+    """
+
+    if backend not in ("auto", "cake"):
+        return False
+    if seq_idx is not None:
+        return False
+    try:
+        normalized_activation = _normalize_causal_conv1d_activation(activation)
+    except NotImplementedError:
+        return False
+    if backend == "cake":
+        if initial_states is not None or return_final_states or final_states_out is not None:
+            return False
+        return _can_route_causal_conv1d_cake(x, weight, bias, cu_seqlens, normalized_activation)
+    if initial_states is not None or return_final_states or final_states_out is not None:
+        try:
+            _validate_causal_conv1d_sequence_contract(
+                x,
+                weight,
+                bias,
+                seq_idx,
+                cu_seqlens,
+                initial_states,
+                return_final_states,
+                final_states_out,
+            )
+        except (TypeError, ValueError):
+            return False
+    return _can_route_causal_conv1d_bulk(x, weight, bias, cu_seqlens, normalized_activation)
+
+
 _BACKEND_STATUS_TEXT = re.compile(r"^(cudnn\w+) failed with status (\d+)$")
 # The cuDNN backend's NOT_SUPPORTED status family: the loaded library does not serve the call on this device.
 _BACKEND_NOT_SUPPORTED_STATUS = range(3000, 4000)

@@ -96,6 +96,7 @@ def test_ops_surface_adds_only_the_semantic_causal_conv_name():
     )
 
     assert lazy_exports["causal_conv1d"] == (".causal_conv1d", "causal_conv1d")
+    assert lazy_exports["causal_conv1d_is_supported"] == (".causal_conv1d", "causal_conv1d_is_supported")
     assert "_get_causal_conv1d_last_route" not in lazy_exports
     assert not any(token in name.lower() for name in lazy_exports for token in ("bulk", "wrapper", "sm100", "prototype"))
 
@@ -852,3 +853,35 @@ def test_bulk_routing_accepts_aligned_padded_btd_slices_and_keys_on_row_stride(m
     key_contig = module._causal_conv1d_training_key(x_contig.transpose(1, 2), weight, None, None)
     assert key_padded != key_contig
 
+
+def test_causal_conv1d_is_supported_matches_signature_and_native_route_contract(monkeypatch):
+    module = _ops_module()
+    assert inspect.signature(module.causal_conv1d_is_supported).parameters == inspect.signature(module.causal_conv1d).parameters
+
+    _device_with_dsl(monkeypatch, module, (10, 3), None)
+    parent = torch.randn(1, 16, 64, dtype=torch.bfloat16).as_subclass(_OnDevice)
+    x_padded = parent[:, :, 16:48].transpose(1, 2)
+    x_contig = torch.randn(1, 16, 32, dtype=torch.bfloat16).as_subclass(_OnDevice).transpose(1, 2)
+    weight = torch.randn(32, 4, dtype=torch.bfloat16).as_subclass(_OnDevice)
+    bias = torch.randn(32, dtype=torch.bfloat16).as_subclass(_OnDevice)
+    cu_seqlens = torch.tensor([0, 8, 16], dtype=torch.int32).as_subclass(_OnDevice)
+
+    module._record_causal_conv1d_route("sentinel")
+    assert module.causal_conv1d_is_supported(x_contig, weight, bias, activation="silu")
+    assert module.causal_conv1d_is_supported(x_padded, weight, activation="swish")
+    assert module.causal_conv1d_is_supported(x_padded, weight, activation="silu", cu_seqlens=cu_seqlens)
+    assert module.causal_conv1d_is_supported(x_padded, weight, activation="silu", return_final_states=True)
+    assert module._get_causal_conv1d_last_route() == "sentinel"
+
+    # Rejects unsupported layouts, options, dtypes, and invalid states without raising.
+    x_unaligned = torch.randn(1, 16, 34, dtype=torch.bfloat16).as_subclass(_OnDevice)[:, :, :32].transpose(1, 2)
+    assert not module.causal_conv1d_is_supported(x_unaligned, weight, activation="silu")
+    assert not module.causal_conv1d_is_supported(x_contig, weight, activation="identity")
+    assert not module.causal_conv1d_is_supported(x_contig, weight, activation="relu")
+    assert not module.causal_conv1d_is_supported(x_contig, weight, activation="silu", backend="unknown")
+    seq_idx = torch.zeros(1, 16, dtype=torch.int32).as_subclass(_OnDevice)
+    assert not module.causal_conv1d_is_supported(x_contig, weight, activation="silu", seq_idx=seq_idx)
+    bad_state = torch.randn(1, 32, 4, dtype=torch.bfloat16).as_subclass(_OnDevice)
+    assert not module.causal_conv1d_is_supported(x_contig, weight, activation="silu", initial_states=bad_state)
+    assert not module.causal_conv1d_is_supported(x_contig, weight, activation="silu", return_final_states=True, final_states_out=x_contig[..., :3])
+    assert not module.causal_conv1d_is_supported(x_padded, weight, activation="silu", backend="cake")
