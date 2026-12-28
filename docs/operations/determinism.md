@@ -173,7 +173,7 @@ arbitrary user callbacks.
 | `MoeEp.training_forward`, default mode | fprop | MXFP8 compute; BF16 or MXFP8 combine; BF16 out | Unsupported | SM100: Unverified; SM103: Unsupported | Unverified |
 | `MoeEp.training_backward` | bprop | MXFP8 compute, FP32 dprob | Unsupported | Unverified (SM103 requires batch-invariant forward) | Unverified, including standalone combine with rank input deduplication |
 | `MoeEp.training_wgrad` | wgrad | MXFP8 E4M3 operands, BF16 or FP32 dW | Unsupported | Unsupported | Supported for the tested configurations. Replay, expert invariance and warm stress passed. |
-| `MoeEp.training_forward` and `MoeEp.training_backward` with FC1 recomputation, RHT and inline WGrad | fprop, bprop and wgrad | NVFP4 operands, BF16 output and dX, FP32 dprob and weight gradients | Unsupported | Fixed-input repeatability verified on SM103 at EP1 with fixed routes, seed and offset. Batch invariance and SM100 unverified. | Unverified |
+| `MoeEp.training_forward` and `MoeEp.training_backward` with FC1 recomputation, RHT and inline WGrad | fprop, bprop and wgrad | NVFP4 compute, BF16 output and dX, FP32 dprob and weight gradients | Unsupported | Fixed-input repeatability verified on SM103 at EP1 with fixed routes, seed and offset. SM100 unverified. | Unverified |
 | `MoeEp.training_wgrad` (deferred) | wgrad | NVFP4 operands, FP32 weight gradients | Unsupported | Unverified | Unverified |
 | `MoeEp.training_backward_with_wgrad` | bprop and wgrad | MXFP8 E4M3 compute, BF16 or MXFP8 combine, BF16 dW, FP32 dprob | Unsupported | Unsupported | Graph replay repeatability verified for the tested EP1/EP2/EP4 and two-node EP8 cases on DSL 4.8.0 and 4.8.1. FP32 dprob uses a numerical tolerance. Batch invariance is unverified. |
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
@@ -856,12 +856,14 @@ for replay, batch-invariance, and stress-test results.
   `MoeEpConfig(batch_invariant=True)`. Keep the GPU architecture, EP topology,
   operand format (BF16, MXFP8 E4M3 or E5M2), activation, expert weights, ordered
   expert IDs, routing scores, top-k placement and clamp fixed. Use BF16 combine, static
-  scheduling and enough receive capacity for every route. FP4 and mixed formats
-  support rollout only. For MXFP8 execution with plain BF16 and
+  scheduling and enough receive capacity for every route. In batch-invariant
+  mode, FP4 and mixed operand formats support rollout only.
+  For MXFP8 execution with plain BF16 and
   FP32 inputs, rollout and training quantize the logical activation values,
   including the sign of a PyTorch negative view. The contract
   excludes saved training tensors, which depend on the routed rows.
-  SM100 inference and all SM103 execution require this mode.
+  MXFP8 requires this mode for inference on SM100 and for both inference
+  and training on SM103.
 
   For MXFP8, default-mode forward and training backward remain unverified.
   MXFP8 training backward uses FP32 atomics to reduce per-tile dprob partials,
@@ -884,10 +886,12 @@ for replay, batch-invariance, and stress-test results.
   inputs. They do not establish batch invariance or backward determinism.
   The routing-tail replay and WGrad determinism tests passed on SM107.
   The forward goldens cover only batch-invariant mode.
-- NVFP4 MegaMoE training with fused forward and FC1 recomputation uses a
-  fixed routing order and fixed Philox seed and offset for the repeatability
-  check. CUDA Graph replay reuses the captured seed and offset. Moving tokens
-  between 16-row quantization blocks can change their scales and RHT inputs.
+- NVFP4 MegaMoE training (`compute_format=MoeFormat.NVFP4`) requires
+  `batch_invariant=False`, including on SM103. The repeatability check uses
+  fused forward, FC1 recomputation, fixed routing order and a fixed Philox
+  seed and offset. CUDA Graph replay reuses the captured seed and offset.
+  Moving tokens between 16-row quantization blocks can change their scales
+  and RHT inputs.
 - Attention gate + quantize decode step (`AttentionGateQuantDecode`): no
   determinism switch and no numerics knob. The kernel has no reduction, so a
   row's bytes are a function of its own operand values and of the scale: a
