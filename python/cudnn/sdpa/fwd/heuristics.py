@@ -4940,7 +4940,7 @@ def nonpaged_thd_split_choice(caps: Capabilities, facts) -> Tuple[int, bool]:
     if _sm100_short_q_thd_split(caps, facts):
         kv_tiles = _ceil_div(facts.s_kv, 128)
         choice = _thd_split_wave_choice(facts, kv_tiles=kv_tiles, counted=True, rubin=False)
-        overfull = choice[0] == 1 and kv_tiles // 2 >= SM100_THD_SHORT_Q_OVERFULL_MIN_TILES
+        overfull = choice[0] == 1 and (kv_tiles // 2 >= SM100_THD_SHORT_Q_OVERFULL_MIN_TILES or (facts.s_q == 1 and kv_tiles >= 2))
         if overfull and tuple(facts.device_cc or ()) == (10, 0):
             # Past the wave budget a 1-7 row launch is still bound by its KV loop: halving it beats the unsplit tile (cc 10.3 unmeasured).
             return 2, facts.h_q > facts.h_kv
