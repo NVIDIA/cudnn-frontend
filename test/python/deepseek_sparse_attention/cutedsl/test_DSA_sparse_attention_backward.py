@@ -7765,6 +7765,7 @@ def test_DSA_sparse_attention_backward_sm90_deterministic_dsink_cross_warp_cance
     """Preserve small d_sink contributions before, within and after each warp reduction."""
     _require_sm90_deterministic_relay()
     from cudnn import DSA
+    from determinism_utils import assert_replays
 
     rows, heads, dim = 257, 32, 512
     q = torch.zeros((rows, heads, dim), device="cuda", dtype=torch.bfloat16)
@@ -7783,17 +7784,11 @@ def test_DSA_sparse_attention_backward_sm90_deterministic_dsink_cross_warp_cance
     dout[256, 0::3, 0] = -(2**-8)
     dout[1, 1::3, 0] = -(2**-8)
     dout[32, 2::3, 0] = -(2**-8)
-    result = DSA.sparse_attention_backward_wrapper(
-        q,
-        kv,
-        out,
-        dout,
-        lse,
-        sink,
-        idx,
-        deterministic=True,
-        deterministic_dkv_mode="records",
-    )
+
+    def run():
+        return DSA.sparse_attention_backward_wrapper(q, kv, out, dout, lse, sink, idx, deterministic=True, deterministic_dkv_mode="records")
+
+    result = assert_replays(run)
     expected = torch.full((heads,), 2**-9, device=q.device, dtype=torch.float32)
     torch.testing.assert_close(result["d_sink"], expected, rtol=0, atol=0)
 

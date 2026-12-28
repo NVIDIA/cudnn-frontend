@@ -10599,10 +10599,10 @@ python -m pytest "$d/test_DSA_sparse_attention_backward.py" -m 'L0 or L1' -rs \
 #### SM90 H96 cancellation and H32 KV refill
 
 On H20-3e with PyTorch 2.9.1+cu128, driver 570.133.20 and CuTe DSL 4.8.0
-(CUDA 12.9 compiler), `da181b5b4` passed 322 tests with 466 skipped across
-the `L0 or L1` DSA suite and 162 passed on `cpu_only_test`. With the expanded
-sink-gradient check and FP64 accumulation below, all 19 focused cases passed
-on the same runtime. Run from `test/python`:
+(CUDA 12.9 compiler), the `L0 or L1` DSA suite passed 322 tests with 466
+skipped. All 162 CPU tests and all 19 focused cases passed, including the
+FP32 sink-gradient replay and accuracy checks. Run the focused cases from
+`test/python` with the following command.
 
 ```bash
 python -m pytest -q -rs deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py \
@@ -10620,11 +10620,13 @@ precomputed-code path byte for byte.
 The expanded H32 D512 BF16 `d_sink` test uses 257 queries. One valid
 zero logit, a zero sink and a value of 2 give an output of 1. Rows 0 and 224
 contribute +65536 and -65536. A third contribution of `2**-9` shares a
-lane with row 0, shares only its warp, or lands in another warp. Combining
-only the eight warp sums in FP64 (`da181b5b4`) lost the residual in 22 of
-32 heads. Accumulating in FP64 from the first sum recovered it exactly in
-all 32 heads on the same H20-3e. The single-warp FP32 reduction for up to
-32 queries is unchanged. No golden files were modified.
+lane with row 0, shares only its warp, or lands in another warp. With
+fixed lane pairs and ascending warp order, all three gradients matched
+byte for byte across eight replays. Without compensation the same FP32
+order also repeated, but all 32 heads returned zero for `d_sink`. Carrying
+an FP32 correction through the lane, warp and CTA sums recovered `2**-9`
+exactly for all 32 heads. The single-warp FP32 reduction for up to 32
+queries is unchanged. No golden files were modified.
 
 For H32 D576 BF16 `shards`, 128 queries each select all 256 KV rows. Each
 CTA refills both KV stages. dQ, dKV and dSink matched the independent

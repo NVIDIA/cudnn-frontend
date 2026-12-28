@@ -430,10 +430,13 @@ combines the planes each row reached in fixed order. With `cli_target`,
 rows keep slot order, every plane is zeroed, and valid indices must be
 unique per query.
 
-Both deterministic SM90 modes compute `d_sink` in a fixed order with one
-CTA per head. Up to 32 queries use an FP32 warp reduction. For longer
-inputs, eight warps accumulate the FP32 contributions in FP64 within each
-lane, across lanes and across warps, then round once to FP32.
+Both deterministic SM90 modes compute `d_sink` in FP32 with one CTA per
+head. Up to 32 queries use a single warp reduction. For longer inputs,
+each of the 256 threads visits every 256th query. Each warp combines
+fixed pairs of lanes, then thread 0 adds the eight partial sums in
+ascending warp order. This fixes the reduction order across replays.
+To preserve small contributions during cancellation, each sum carries a
+separate FP32 correction computed with TwoSum.
 
 The conflict-rank dKV allocation is
 `4 * (K64 + mask_rows) * D32 * sizeof(float)`, where
