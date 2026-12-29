@@ -4422,14 +4422,17 @@ def test_fixup_compiles_a_portable_entry(monkeypatch, tmp_path):
     a compiled-kernel bundle built on one part serves every part of the compute capability."""
     import json
 
-    from cudnn.frost import compiled_cache
+    from cudnn.frost import compiled_cache, pdl
     from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
 
     monkeypatch.setattr(compiled_cache, "_dir_override", tmp_path)
     monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "0")
+    monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", raising=False)
+    # An earlier test in this worker that read both PDL policies turns persistence off (pdl.cache_tag).
+    monkeypatch.setattr(pdl, "_SEEN", set())
     bi_fixup.compile_ptr(dtype_o="bf16", d_v=128, has_lse=True, ascending=_SM != 90)
     manifests = list(tmp_path.rglob("manifest.json"))
-    assert manifests, "the fixup wrote no compiled-cache entry"
+    assert manifests, f"the fixup wrote no compiled-cache entry: {compiled_cache.stats()}"
     assert {json.loads(m.read_text()).get("tier") for m in manifests} == {"portable"}
 
 
@@ -4480,6 +4483,10 @@ def test_swap_ab_decode_launches_with_pdl(tmp_path, monkeypatch, opt_out):
 
     entry = re.compile(r"\.entry\s+([A-Za-z_$][\w$]*)")
 
+    from cudnn.frost import pdl
+
+    # A process that read both policies marks its compiled cache "unknown" (pdl.cache_tag); keep this test's reads its own.
+    monkeypatch.setattr(pdl, "_SEEN", set())
     if opt_out:
         monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_PDL", "1")
     else:
@@ -4561,6 +4568,10 @@ def test_single_q_decode_launches_with_pdl(tmp_path, monkeypatch, engine, d, opt
     from pdl_hazards import _bodies, dump_ptx, s1_violations, s3_violations
 
     entry = re.compile(r"\.entry\s+([A-Za-z_$][\w$]*)")
+    from cudnn.frost import pdl
+
+    # A process that read both policies marks its compiled cache "unknown" (pdl.cache_tag); keep this test's reads its own.
+    monkeypatch.setattr(pdl, "_SEEN", set())
     if opt_out:
         monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_PDL", "1")
     else:

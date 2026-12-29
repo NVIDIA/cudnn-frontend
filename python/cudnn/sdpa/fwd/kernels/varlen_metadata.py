@@ -73,5 +73,6 @@ def compile_metadata(q_dtype, kv_dtype, n_q, n_kv, device_index, arch):
         driver.CUstream(0),
         options=f"--enable-tvm-ffi --gpu-arch {arch}",
         cache_key=key,
+        portable=True,
         symbol="cudnn_sdpa_varlen_metadata",
     )
