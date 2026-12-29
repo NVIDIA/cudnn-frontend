@@ -327,7 +327,7 @@ def test_the_kernel_rows_of_a_step_as_rows_of_a_pass():
     head = dict(first=1, tokens=(1, None))  # the head of a pass is called on one row per sequence
     asked = {
         "add_norm_quantize": dict(last=most),
-        "projection.fp8.in": {},
+        "projection.fp8.in": dict(keep=lambda row: row.rows[1] < configs.GRAPH_IN_FIRST),  # the step's row of 33 to 64 sequences is no row of a pass
         "projection.fp8.out": dict(keep=lambda row: row.key == "flashinfer.bmm_fp8"),
         "mlp.gate_up": {},
         "mlp.down": {},

@@ -229,9 +229,13 @@ def test_the_row_of_the_entry_in_a_pass_and_where_it_serves():
     # row more behind the rows of its step, from the row count behind the step row of its form.  One row ends below its step row's end: the
     # library's of the out-projection, in front of the first row count of the graph that serves the block from there.  The blocks of
     # the head are called with one row per sequence, never with the rows of the pass: their rows start at the step's one row and end
-    # at or below the step's end
+    # at or below the step's end.  Of two rows of the step in one form the first is the pass's: the in-projection's row of 33 to 64
+    # sequences is a decode step's alone
     for block, pass_rows in configs.PROMPT_PROVIDERS.items():
-        of_step = {(r.key, r.form): r for r in configs.PROVIDERS.get(block, []) if not r.fallback}
+        of_step = {}
+        for r in configs.PROVIDERS.get(block, []):
+            if not r.fallback:
+                of_step.setdefault((r.key, r.form), r)
         for r in pass_rows:
             if r is configs.GATE_UP_INTERIM_ROW:
                 assert block == "mlp.gate_up" and r.rows == (of_step[r.key, r.form].rows[1] + 1, configs.PASS_ROWS), (block, r.key)

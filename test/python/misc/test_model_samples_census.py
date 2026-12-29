@@ -5500,8 +5500,8 @@ def test_the_call_sites_of_a_decode_step_and_the_forms_a_row_names_for_them(monk
         "| 8-bit in-projection (linear attention QKVZ / attention QKV) | `full_attention.qkv` | 16 | [OUT_FEATURES 14336, IN_FEATURES 5120] |",
     ]
 
-    # the row of the FP8 projection entry: the whole kernel in its form, and per call site the weight's shape
-    row = configs.PROVIDERS["projection.fp8.in"][0]
+    # the rows of the FP8 projection entry: the whole kernel in their form, and per call site the weight's shape
+    row, grid, copy = configs.PROVIDERS["projection.fp8.in"][:3]
     assert (
         row.key == "fe.fp8_projection_decode"
         and row.sites == configs.PROJECTION_SITES
@@ -5520,9 +5520,12 @@ def test_the_call_sites_of_a_decode_step_and_the_forms_a_row_names_for_them(monk
     assert row.classes == ("cc10.0", "cc10.3", "cc10.7") and row.rows == (1, 32) and row.sequences == (1, 32) and row.band == "bf16_rounding"
     assert set(row.stacks) == {"native", "fe-entries"} and row.batch_invariant == ("cc10.0", "cc10.3", "cc10.7") and not row.fallback and row.ci
     assert row.site_form("full_attention.qkv") == (*row.form, ("OUT_FEATURES", 14336), ("IN_FEATURES", 5120))
-    assert (
-        configs.PROVIDERS["projection.fp8.in"][1].key == "cublas.bf16_dequantized"
-    ), "the multiply over a copy stays the row of every other class and row count"
+    second = (grid.key, grid.rows, grid.sequences, grid.tokens)
+    assert second == (row.key, (33, 64), (33, 64), (1, 1)), "a decode step of 33 to 64 sequences: the entry's second row"
+    assert all(
+        getattr(grid, name) == getattr(row, name) for name in ("form", "sites", "band", "stacks")
+    ), "in the first row's form, call sites, band and stacks"
+    assert copy.key == "cublas.bf16_dequantized", "the multiply over a copy stays the row of every other class and row count"
     out_rows = configs.PROVIDERS["projection.fp8.out"]
     at_one_token = next(r for r in out_rows if "fe-entries" in r.stacks and r.tokens[0] <= 1)
     assert (
@@ -6453,8 +6456,9 @@ def test_the_projection_entrys_adapter_over_a_stand_in_entry(monkeypatch):
             assert form["ROWS"] == rows and form["TOKEN_TILE"] == (8 if rows <= 8 else 16 if rows <= 16 else 32), "the token tile follows the rows"
         assert tuple(real.launch_facts(1, site).shape) == PROJECTION_SHAPE[dict(fields)["OUT_FEATURES"]], site
         assert real.launch_facts(1, site).symbols == (), "nothing is compiled on the host"
-        # past the row's range the entry runs its token-grid rendering (not specialised on a row count), which this row does not
-        # claim; past the entry's own ceiling it declines by name
+        # past the row's range the entry runs its token-grid rendering (not specialised on a row count): the row of a decode
+        # step of 33 to 64 sequences is that rendering, and no row claims more of it; past the entry's own ceiling it declines
+        # by name
         grid_form = entry.form_for(33)
         assert grid_form["ROWS"] == 0 and grid_form["TOKEN_TILE"] == 32 and grid_form["HOLD_TMEM"] is True
         assert entry.form_for(8192) == grid_form, "one rendering for every row count above one token tile"
@@ -7322,8 +7326,8 @@ def test_every_multiply_on_its_stored_format_through_a_session(monkeypatch):
 
 @pytest.mark.cpu_only_test
 def test_the_projection_row_on_other_classes_and_row_counts():
-    """The row of the FP8 projection entry serves the classes its form has run on -- compute capability 10.0, 10.3 and
-    10.7 -- and up to 32 rows.  On every other class, and above 32 rows, the block stays on its multiply over a copy and the plan
+    """The rows of the FP8 projection entry serve the classes its form has run on -- compute capability 10.0, 10.3 and
+    10.7 -- and a decode step of up to 64 sequences.  On every other class, and above 64 rows, the block stays on its multiply over a copy and the plan
     prints the fallback reason; the entry is not selected onto a class or a row count its row does not claim; a block
     selected back onto the copy is on its fallback row; and a row that names another form of the entry is served in that
     form."""
@@ -7345,24 +7349,26 @@ def test_the_projection_row_on_other_classes_and_row_counts():
                 NotImplementedError, match=rf"^cudnn.Fp8ProjectionDecode serves compute capability 10.0 or 10.3 or 10.7; this device is {cc[0]}.{cc[1]}$"
             ):
                 _stack_plan(2, stack, cc=cc, sms=sms, overrides={"projection.fp8.in": "fe.fp8_projection_decode"})
-    # the classes the row names -- compute capability 10.0, 10.3 and 10.7: the entry up to 32 rows and the copy from 33, which no --provider changes
+    # the classes the rows name -- compute capability 10.0, 10.3 and 10.7: the entry up to 64 rows and the copy from 65, which no --provider changes
     for cc, sms in (((10, 0), 148), ((10, 3), 152), ((10, 7), 212)):
         for stack in ("native", "fe-entries"):
-            for sequences, key in ((1, "fe.fp8_projection_decode"), (32, "fe.fp8_projection_decode"), (33, "cublas.bf16_dequantized")):
+            for sequences in (1, 32, 64, 65):
+                key = "fe.fp8_projection_decode" if sequences <= 64 else "cublas.bf16_dequantized"
                 planned, model = _stack_plan(2, stack, cc=cc, sms=sms, sequences=sequences)
                 assert planned.rows["projection.fp8.in"].key == key, (cc, stack, sequences)
-                assert bool(planned.rows["projection.fp8.in"].fallback) == (sequences == 33), (cc, stack, sequences)
+                assert bool(planned.rows["projection.fp8.in"].fallback) == (sequences == 65), (cc, stack, sequences)
             line = next(line for line in _stack_plan(2, stack, cc=cc, sms=sms)[0].table().splitlines() if line.split()[0] == "projection.fp8.in")
             assert "cudnn.Fp8ProjectionDecode" in line and "fallback" not in line, line
             with pytest.raises(
                 NotImplementedError,
-                match=r"^cudnn.Fp8ProjectionDecode serves rows 1-32, weights 16384 x 5120 and 14336 x 5120; this run has 33 sequences x 1 tokens per sequence$",
+                match=r"^cudnn.Fp8ProjectionDecode serves rows 1-32 of 1-64 \(33-64: a step of one token per sequence\), weights 16384 x 5120 and 14336 x 5120; "
+                r"this run has 65 sequences x 1 tokens per sequence$",
             ):
-                _stack_plan(2, stack, cc=cc, sms=sms, sequences=33, overrides={"projection.fp8.in": "fe.fp8_projection_decode"})
+                _stack_plan(2, stack, cc=cc, sms=sms, sequences=65, overrides={"projection.fp8.in": "fe.fp8_projection_decode"})
         # with the block on its entry no block of the stack native is on a fallback row, and the step can be recorded
         assert (
             _stack_plan(2, cc=cc, sms=sms)[0].recordable() == ""
-            and "projection.fp8.in is on a fallback row" in _stack_plan(2, cc=cc, sms=sms, sequences=33)[0].recordable()
+            and "projection.fp8.in is on a fallback row" in _stack_plan(2, cc=cc, sms=sms, sequences=65)[0].recordable()
         )
     assert (
         "projection.fp8.in is on a fallback row" in _stack_plan(2, cc=(10, 1), sms=148)[0].recordable()
@@ -7383,6 +7389,75 @@ def test_the_projection_row_on_other_classes_and_row_counts():
     planned = plan(table, model.regimes, facts, 1, 1, "fe-entries", model=model, options={"device": "cpu"})
     sites = census.expected(planned, model)
     assert census.check_forms(sites) == [] and sites[2].facts.form["STAGES"] == 7, "the row and its entry agree: the form is the row's"
+
+
+@pytest.mark.cpu_only_test
+def test_a_decode_step_of_33_to_64_sequences_keeps_the_in_projection_on_its_entry(monkeypatch):
+    """A decode step of 33 to 64 sequences is served by the FP8 projection entry on the classes the table names for those
+    rows: ONE launch over two 32-row token tiles, the entry's one rendering for every row count above a tile, in the form
+    of the row of 1 to 32 rows.  No block of the stack ``native`` is then on a fallback row and its step stays recordable;
+    from 65 sequences the block is on its multiply over a copy.  The range is a decode step's alone: a step of several
+    tokens per sequence keeps the copy from 33 rows, and a prompt pass of 33 rows or more keeps the row it had."""
+    from model_samples import blocks
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import QwenDense, configs
+
+    block, entry_key, copy_key = "projection.fp8.in", "fe.fp8_projection_decode", "cublas.bf16_dequantized"
+    for cc, sms in (((10, 0), 148), ((10, 3), 152), ((10, 7), 212)):
+        for stack in ("native", "fe-entries"):
+            for sequences in (33, 48, 64):
+                row = _stack_plan(2, stack, cc=cc, sms=sms, sequences=sequences)[0].rows[block]
+                assert (row.key, row.fallback) == (entry_key, ""), (cc, stack, sequences)
+                assert f"cc{cc[0]}.{cc[1]}" in row.batch_invariant, "a sequence alone against the sequence among the others stays a gate"
+            beyond = _stack_plan(2, stack, cc=cc, sms=sms, sequences=65)[0].rows[block]
+            assert (beyond.key, beyond.fallback) == (copy_key, "bf16 copy of 8-bit weights"), (cc, stack)
+        for sequences in (33, 64):
+            assert _stack_plan(2, cc=cc, sms=sms, sequences=sequences)[0].recordable() == "", "every block of native on a kernel: the step is recorded"
+    # a 10.x class the rows do not name keeps the copy at these counts as at every other
+    assert _stack_plan(2, cc=(10, 1), sms=148, sequences=64)[0].rows[block].key == copy_key
+
+    # the two rows of the entry: one form, one band, one set of call sites -- they differ in their ranges alone
+    first, grid = (row for row in configs.PROVIDERS[block] if row.key == entry_key)
+    assert all(getattr(grid, field) == getattr(first, field) for field in ("stack", "band", "form", "sites", "widths", "fallback", "ci"))
+    assert (first.sequences, first.tokens, first.rows) == ((1, 32), (1, None), (1, 32))
+    assert (grid.sequences, grid.tokens, grid.rows) == ((33, 64), (1, 1), (33, 64)), "one token per sequence: a decode step's rows"
+    assert set(grid.classes) <= set(first.classes) and set(grid.batch_invariant) <= set(grid.classes)
+
+    # the PUBLIC entry, built for the host: at every row count of the second row it states the row's form in its one rendering
+    # of a grid of 32-row token tiles, and one launch of two such tiles per weight tile
+    monkeypatch.setattr(fe, "_ENTRIES", {})
+    real = fe.Fp8ProjectionDecodeBlock(grid, QwenDense.reduced(2), DeviceFacts((10, 0), "stated device", 148, 0, 0), {"device": "cpu", "check_kernels": True})
+    for site, fields in grid.sites:
+        entry = real._build("cpu", site)
+        one_tile = PROJECTION_SHAPE[dict(fields)["OUT_FEATURES"]]
+        for rows in range(grid.rows[0], grid.rows[1] + 1):
+            form = real._stated(entry, rows)
+            assert all(form[name] == value for name, value in grid.site_form(site)), (site, rows)
+            assert (form["ROWS"], form["TOKEN_TILE"]) == (0, 32), "not specialised on the row count"
+            shape = real.launch_facts(rows, site).shape
+            assert (tuple(shape[0]), tuple(shape[1])) == ((one_tile[0][0], 2, 1), one_tile[1]), (site, rows)
+        assert real._stated(entry, grid.rows[0]) == real._stated(entry, grid.rows[1]), "one rendering for the whole range"
+
+    published = QwenDense()
+
+    def selected(table, model, sequences, tokens):
+        return blocks.select_row(block, table[block], DeviceFacts((10, 0)), sequences, tokens, "native", None, model).key
+
+    # a step of several tokens per sequence at 36, 48 and 64 rows: the copy, as before
+    for sequences, tokens in ((12, 3), (16, 3), (16, 4)):
+        assert selected(configs.PROVIDERS, published, sequences, tokens) == copy_key, (sequences, tokens)
+    # ... and the entry selected onto such a step declines by name: what it serves, and of which step its rows above a tile are
+    with pytest.raises(
+        NotImplementedError,
+        match=r"^cudnn.Fp8ProjectionDecode serves rows 1-32 of 1-64 \(33-64: a step of one token per sequence\), weights 16384 x 5120 and 14336 x 5120; "
+        r"this run has 16 sequences x 3 tokens per sequence$",
+    ):
+        blocks.select_row(block, configs.PROVIDERS[block], DeviceFacts((10, 0)), 16, 3, "native", entry_key, published)
+    # a prompt pass: the entry up to 32 rows and the graph's row from 33, at the rows the step's second row claims too
+    for tokens, key in ((32, entry_key), (33, "fe.batch_invariant_matmul_fp8"), (48, "fe.batch_invariant_matmul_fp8"), (64, "fe.batch_invariant_matmul_fp8")):
+        assert selected(configs.PROMPT_PROVIDERS, published.pass_model(), 1, tokens) == key, tokens
+    assert [row.rows for row in configs.PROMPT_PROVIDERS[block] if row.key == entry_key] == [(2, 32)], "one row of the entry in a pass"
 
 
 @pytest.mark.cpu_only_test

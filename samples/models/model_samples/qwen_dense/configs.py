@@ -154,6 +154,21 @@ PROJECTION_SITES = (
     ("full_attention.qkv", (("OUT_FEATURES", 14336), ("IN_FEATURES", 5120))),
 )
 
+#: the rows of the FP8 projection entry at the in-projection, by row count: (first row count, last row count, tokens per
+#: sequence, the GPU classes of the row, those of them on which a sequence alone against the sequence among the others is
+#: a gate).  A row names a class once its form has run there at both weight shapes; on a class a row leaves out, the block
+#: is on its multiply over a copy at that row's counts.  Up to 32 rows a call is one token tile of the entry, its kernel
+#: specialised on the row count, in a decode step and in a step of several tokens per sequence.  A decode step of 33 to
+#: 64 sequences is ONE launch as well: the entry's one rendering for every row count above a tile, a grid of 32-row
+#: token tiles, each the thread blocks of a call of 32 rows -- nothing is reduced across tiles, so a row's bytes are
+#: those it has in a call of one tile and the gate is the first row's.  That grid always releases the tensor memory
+#: late, which the form of both rows states.  The second row is a decode step's alone: a step of several tokens per
+#: sequence and a prompt pass keep the ranges they had
+IN_PROJECTION_ROWS = (
+    (1, 32, (1, None), ("cc10.0", "cc10.3", "cc10.7"), ("cc10.0", "cc10.3", "cc10.7")),
+    (33, 64, (1, 1), ("cc10.0", "cc10.3", "cc10.7"), ("cc10.0", "cc10.3", "cc10.7")),
+)
+
 #: the out-projection of a layer, by call site of the wiring: the layer's kind.  Both kinds multiply by a weight of one
 #: shape, 5120 x 6144.  In a step of several tokens per sequence the FP8 projection kernel serves the linear-attention
 #: layers' call and a library multiply the attention layers': a row of that kernel names the weight's
@@ -363,48 +378,50 @@ PROVIDERS = {
         ProviderRow(*ANY, "torch_ref.add_norm_quantize", EVERY, serves="any", fallback="reference chain"),
     ],
     "projection.fp8.in": [
-        ProviderRow(
-            # the classes this form has run on: the row names a class once its form has run there at both weight shapes and
-            # every row count; on a class it has not run on the block is on its multiply over a copy
-            ("cc10.0", "cc10.3", "cc10.7"),
-            (1, 32),
-            (1, None),
-            "fe.fp8_projection_decode",
-            CHECKED_STACKS,
-            serves="rows 1-32, weights 16384 x 5120 and 14336 x 5120",
-            band="bf16_rounding",
-            batch_invariant=("cc10.0", "cc10.3", "cc10.7"),
-            # the kernel, stated whole and never left to the entry's pick: one K slice per weight tile of 128 rows, a
-            # ring of 8 stages, the weight stream issued ahead of the wait; launched as a dependent of its predecessor (it
-            # waits for the norm's kernel right before it reads the 8-bit operand) and releasing its successor after its last
-            # weight issue.  The two performance fields of the entry are stated like the others: 32 tensor-memory
-            # columns, released after the values read from them are consumed.  The launch before it
-            # must not write the weight or the scale: both are constants of the layer.  The launch after it reads its rows:
-            # the fused linear-attention step of this stack carries the attribute and waits first (its row says so), and
-            # the chain behind it in an attention layer carries none
-            form=(
-                ("SPLIT_K", 1),
-                ("MMA_M", 128),
-                ("STAGES", 8),
-                ("TMEM_COLS", 32),
-                ("PREWAIT_WEIGHTS", True),
-                ("HOLD_TMEM", True),
-                ("PDL", True),
-                ("PDL_RELEASE", True),
-            ),
-            rows=(1, 32),
-            sites=PROJECTION_SITES,
-            # the layer widths the two weight shapes follow from (the published model's).  A checkpoint of the family with
-            # another width keeps the block on the multiply over a copy below
-            widths=(
-                ("hidden", 5120),
-                ("la_key_heads", 16),
-                ("la_value_heads", 48),
-                ("la_head_dim", 128),
-                ("attn_heads", 24),
-                ("attn_kv_heads", 4),
-                ("attn_head_dim", 256),
-            ),
+        *(
+            ProviderRow(
+                classes,
+                (first, last),
+                tokens,
+                "fe.fp8_projection_decode",
+                CHECKED_STACKS,
+                # every row names the range of all of them and the step its rows above a tile are for: a decline says what the entry serves
+                serves=f"rows {first}-{last} of 1-64 (33-64: a step of one token per sequence), weights 16384 x 5120 and 14336 x 5120",
+                band="bf16_rounding",
+                batch_invariant=invariant,
+                # the kernel, stated whole and never left to the entry's pick: one K slice per weight tile of 128 rows, a
+                # ring of 8 stages, the weight stream issued ahead of the wait; launched as a dependent of its predecessor (it
+                # waits for the norm's kernel right before it reads the 8-bit operand) and releasing its successor after its last
+                # weight issue.  The two performance fields of the entry are stated like the others: 32 tensor-memory
+                # columns, released after the values read from them are consumed.  The launch before it
+                # must not write the weight or the scale: both are constants of the layer.  The launch after it reads its rows:
+                # the fused linear-attention step of this stack carries the attribute and waits first (its row says so), and
+                # the chain behind it in an attention layer carries none
+                form=(
+                    ("SPLIT_K", 1),
+                    ("MMA_M", 128),
+                    ("STAGES", 8),
+                    ("TMEM_COLS", 32),
+                    ("PREWAIT_WEIGHTS", True),
+                    ("HOLD_TMEM", True),
+                    ("PDL", True),
+                    ("PDL_RELEASE", True),
+                ),
+                rows=(first, last),
+                sites=PROJECTION_SITES,
+                # the layer widths the two weight shapes follow from (the published model's).  A checkpoint of the family with
+                # another width keeps the block on the multiply over a copy below
+                widths=(
+                    ("hidden", 5120),
+                    ("la_key_heads", 16),
+                    ("la_value_heads", 48),
+                    ("la_head_dim", 128),
+                    ("attn_heads", 24),
+                    ("attn_kv_heads", 4),
+                    ("attn_head_dim", 256),
+                ),
+            )
+            for first, last, tokens, classes, invariant in IN_PROJECTION_ROWS
         ),
         ProviderRow(*ANY, "cublas.bf16_dequantized", PROVIDER_STACKS, serves="any", fallback="bf16 copy of 8-bit weights", band="bf16_rounding"),
         ProviderRow(*ANY, "torch_ref.linear", "reference", serves="any", fallback="reference"),
@@ -1043,13 +1060,15 @@ def _step_rows(
 _NORM_PASS_ROWS = _step_rows("add_norm_quantize", last=PASS_ROWS)
 #: the in-projection of a linear-attention layer in a pass of 2 to 32 rows: the decode step's row of the FP8 projection
 #: entry, at the one call site a pass has (the attention layers' in-projection is inside ``attention.prompt``).  A pass
-#: of more rows is the graph's row below: the entry's kernel of record is one token tile of 32 rows.  Launch order: the row keeps
+#: of more rows is the graph's row below: the entry's kernel of record is one token tile of 32 rows, and the step's row
+#: of 33 to 64 sequences -- the entry's grid of token tiles -- is a decode step's and no row of a pass (``keep``: the
+#: step's rows that end in front of the graph's first row count).  Launch order: the row keeps
 #: the step's form -- a dependent of the norm in front, which it waits for right before it reads the 8-bit operand, and
 #: an early release of its successor.  Behind it stands the first launch of ``linear_attention.prompt``: on every one of that
 #: block's rows a launch of PyTorch's own (the conv of the reference chain over the split rows, or the copy of those rows in
 #: front of the conv's entry), which carries no dependent-launch attribute and so starts when this kernel has ended -- the
 #: release changes nothing there
-_IN_PROJECTION_PASS_ROWS = _step_rows("projection.fp8.in")
+_IN_PROJECTION_PASS_ROWS = _step_rows("projection.fp8.in", keep=lambda row: row.rows[1] < GRAPH_IN_FIRST)
 #: the out-projection of a linear-attention layer in a pass: the library's 8-bit multiply of the decode step, at the
 #: row counts of a pass in front of the graph's first (``native``).  The step's rows of the FP8 projection entry for a
 #: verify step are not rows of a pass: no run picks them at these rows, so the other stacks keep the chain there.
