@@ -417,6 +417,18 @@ See the
 the [paged D128 record](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-swap-ab-past-sixteen-rows-2026-12-21-pt)
 and the [64-row body record](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-64-row-in-launch-reduction-2026-12-26-pt).
 
+When a plan's grid runs more than two waves of short units (at most 16 KV
+tiles) outside the in-launch reduction, the 64-row body's CTAs are persistent
+and take further units from cluster launch control. A unit's bytes do not
+depend on the CTA that runs it: in the tested configurations (one KV head
+unsplit, two KV heads at two chunks) every row of a persistent batch of
+ragged, empty and one-tile units stores the O and Stats bytes of its sequence
+in a launch of one CTA per unit, and relaunches of a fixed batch store the
+same bytes. With a negative K descale whose logits take the exact exponent
+form, only O is compared. Verified on compute capability 10.0 and 10.3 (152 SMs)
+and 10.7 (212 SMs); see the
+[persistent-CTA record](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-64-row-body-persistent-ctas-2026-12-28-pt).
+
 The paged D128 rendering of the SM100 half swap-AB decode tile has the same
 in-launch form. The default plan takes it on 148-SM parts for 2, 4, 8 and 16
 chunks up to 256, 128, 64 and 8 units (batch x KV heads), at the split it chose;
