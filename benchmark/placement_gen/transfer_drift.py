@@ -21,15 +21,24 @@ TABLE_PATH = "python/cudnn/sdpa/placement_table.py"
 
 
 def borrowed(pt):
-    """``{borrower key: Entry}`` for every class a part or dtype transfer of ``pt`` lends, resolved by ``pt``'s own lookup."""
+    """``{borrower key: Entry}`` for every class a part or dtype transfer of ``pt`` lends, resolved by ``pt``'s own lookup. A verify
+    graph whose own class has no entry falls back to its prefill class at the verify phase (``_matched_entry``); such a borrower is
+    keyed as its verify class with ``"prefill"`` appended."""
     out = {}
     for key in set(pt.TABLE) | set(getattr(pt, "TRANSFER_RETAINED", {})):
         twins = [key[:1] + (part,) + key[2:] for part, (base, _) in pt.PART_TRANSFERS.items() if base == key[1]]
         twins += [t[:2] + (dtype,) + t[3:] for t in [key] + twins for (row, dtype), (src, _) in pt.DTYPE_TRANSFERS.items() if (row, src) == (t[0], t[2])]
         for twin in twins:
-            entry = None if twin in pt.TABLE else pt._class_entry(twin)
+            if twin in pt.TABLE:
+                continue
+            entry = pt._class_entry(twin)
             if entry is not None:
                 out[twin] = entry
+            verify = twin[:4] + ("verify",) + twin[5:]
+            if twin[4] == "prefill" and pt._class_entry(verify) is None:
+                entry = pt._class_entry(twin, phase="verify")
+                if entry is not None:
+                    out[verify + ("prefill",)] = entry
     return out
 
 
@@ -38,10 +47,18 @@ def drift(old, new):
     return sorted(((k, e, new.get(k)) for k, e in old.items() if new.get(k) != e), key=str)
 
 
+def resolve(pt, key):
+    """The entry ``pt`` gives borrower ``key``. A verify-fallback borrower (``borrowed``'s key with ``"prefill"`` appended) answers
+    from its own verify class first, then from its prefill class at the verify phase, as ``_matched_entry`` does."""
+    if len(key) == 11 and key[10] == "prefill":
+        return pt._class_entry(key[:10]) or pt._class_entry(key[:4] + ("prefill",) + key[5:10], phase="verify")
+    return pt._class_entry(key)
+
+
 def lost(changed, new_pt):
     """The borrowers of ``changed`` that ``new_pt`` resolves to no entry. ``borrowed`` leaves out a class with its own ``TABLE`` key,
     so a borrower that gained a direct entry reads as changed to None in ``drift`` without being lost."""
-    return [c for c in changed if new_pt._class_entry(c[0]) is None]
+    return [c for c in changed if resolve(new_pt, c[0]) is None]
 
 
 def _load(path, name):

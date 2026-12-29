@@ -7,7 +7,9 @@ the decode rate at one count of draft tokens, a report on the screen and a repor
 A **step** of such a run is the drafter's passes, one verify step of the model and ONE host read; it keeps the drafted
 tokens the model would have chosen itself and one more, so a step yields between one new token and one more than the
 count of draft tokens.  A **timed request** is one prompt from a zero state, its first new token, then steps until the
-request holds the mode's count of new tokens (the end token is ignored).  The program makes the checked request first --
+request holds the mode's count of new tokens (the program's sessions keep the end tokens out of the model's token
+choice: none of its tokens is one; ``protocol.stop_rule``, the value of the plain mode's report.  The drafter's
+proposals are not touched: one may be an end token, and no step keeps it).  The program makes the checked request first --
 the request of an ordinary run with draft tokens, with every check of such a run but the kernel check, and no profiler
 pass -- and then hands the session to ``run``, which makes, in this order:
 
@@ -156,8 +158,9 @@ def passes_reasons(blocks, written: Sequence[str]) -> List[str]:
     """The ``passes`` condition of ``perf.record_class`` for a run with draft tokens: ``blocks`` the blocks of its passes by
     what served them (``Session.fed_blocks``; ``None`` on route ``decode-step``), ``written`` the blocks of the drafter's
     call behind them on a fallback row (``write_fallbacks``).  One reason for each of the two that has such a block, and
-    the plain mode's for a block of a pass on an interim row (``perf.interim_reason``);
-    none once a kernel row that is no interim serves every block of both, and on route ``decode-step``."""
+    the plain mode's for a block of a pass that ran on an interim row (``perf.interim_reason``: none for a prompt of one
+    token, a decode step, which ran no pass); none once a kernel row that is no interim serves every block of both, and
+    on route ``decode-step``."""
     reasons = [perf.passes_reason(blocks), perf.interim_reason(blocks), WRITE_FALLBACK_ROWS if written else ""]
     return [reason for reason in reasons if reason]
 
@@ -302,7 +305,9 @@ def statistics_of(timed: Sequence[Request], drafted: int, rate_missing: str, rou
 def screen(data: dict, unwritten: str = "") -> List[str]:
     """The screen of a run, rendered from the data the report file holds and from nothing else: at most ``perf.WIDTH``
     characters a line.  Every time of a reduced model carries ``reduced model:``, and such a run prints no rate.
-    ``unwritten``: why the run could not write that file.  ``ValueError`` for the data of a file of another schema."""
+    ``unwritten``: why the run could not write that file.  ``ValueError`` for the data of a file of another schema.  A
+    file of this schema without ``protocol.stop_rule`` was written before the field existed, by a run that ignored the
+    end token: its protocol line says so."""
     found = data.get("schema") if isinstance(data, dict) else None
     if found != SCHEMA:
         raise ValueError(f"a report file of schema {found!r} is not read by this version of the performance mode with draft tokens, which writes {SCHEMA!r}")
@@ -323,7 +328,8 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     seen = f"other compute processes: {observe.others_text(data['observation'])}"
     lines += packed("GPU", [f"{gpu['name']}, compute capability {gpu['compute_capability']}, {gpu['sm_count']} SMs", seen], 12)
     lines += packed("", [f"clocks observed: {observe.clocks_text(data['observation'])}", observe.host_text(data["observation"])], 12)
-    timed = f"timed {protocol['new_tokens']} new tokens x {protocol['timed_requests']} requests, end token ignored"
+    stop = perf.STOP_WORDS[protocol.get("stop_rule", perf.IGNORED)]  # a file from before the field: a run that ignored the end token
+    timed = f"timed {protocol['new_tokens']} new tokens x {protocol['timed_requests']} requests, {stop}"
     captured = protocol["launch_path"] == "captured"
     path = "both parts of a step replayed, no block call from Python" if captured else "launched from Python, not captured"
     lines += packed("protocol", [f"warm-up {protocol['warmup_new_tokens']} new tokens", timed, path], 12)
@@ -527,6 +533,7 @@ def run(
             "warmup_new_tokens": len(requests[0].ids),
             "new_tokens": limit,
             "timed_requests": protocol.requests,
+            "stop_rule": perf.KEPT_OUT if session.end_tokens_out else perf.IGNORED,  # of the forced count, as the plain mode's report says it
             "traced_steps": len(session.traced.steps or []) if session.traced is not None else 0,
             "launch_path": path,
             "launch_path_note": note,
@@ -542,7 +549,7 @@ def run(
                 "passes": fed_counts(parts)[0] if routed else 0,  # the prompt passes that feed the prompt of a request: none on route decode-step
                 "decode_steps": fed_counts(parts)[1] if routed else int(prompt.numel()),  # and the decode steps: every token on route decode-step
                 "parts": parts_text(parts) if routed else None,  # of a prompt fed in prompt passes: a part of two tokens or more is one pass
-                "pass_blocks": pass_blocks,  # ... the blocks of its passes by what served them (kernels, copies, chains; interim where a kernel row is one)
+                "pass_blocks": pass_blocks,  # ... the blocks of its passes by what served them (kernels, copies, chains; interim where a pass ran on one)
                 # the drafter over the prompt: its passes -- in front of every prompt token but the first, on route prompt-pass in front of
                 # every part but the first -- and, on that route, its calls behind the passes with their blocks on a fallback row
                 "drafter_passes": (len(parts) if routed else int(prompt.numel())) - 1,

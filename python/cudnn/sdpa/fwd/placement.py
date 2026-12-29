@@ -3020,8 +3020,10 @@ def _sm100_paged_d192x128_behind_fast_backend(facts) -> bool:
 def _thd_q1_behind_fast_backend(facts) -> bool:
     """A native nonpaged THD graph with one query row behind a backend engine in THD_Q1_FAST_BACKEND_ENGINES, or on cc 10.0 behind an
     eng10 the backend cannot run (before THD_Q1_ENG10_RUNS_SINCE, where it runs eng8). A launch its row splits
-    over KV (``placement_table._sm100_thd_split``) trails below THD_Q1_FAST_BACKEND_SPLIT_MIN_KV; an unsplit one trails in the classes
-    of THD_Q1_BEHIND_FAST_BACKEND_KEYS (THD_Q1_BEHIND_UNRUN_ENG10_KEYS behind the unrun eng10)."""
+    over KV (``placement_table._sm100_thd_split``) trails below THD_Q1_FAST_BACKEND_SPLIT_MIN_KV, and at any length when only the
+    short-cache halving split it (``heuristics.sm100_q1_short_kv_split``: two halves of fewer than eight KV tiles on an overfull or
+    short launch, still behind such an engine); an unsplit one trails in the classes of THD_Q1_BEHIND_FAST_BACKEND_KEYS
+    (THD_Q1_BEHIND_UNRUN_ENG10_KEYS behind the unrun eng10)."""
     cc = tuple(facts.device_cc or ())
     row = THD_Q1_FAST_BACKEND_ROWS.get(cc)
     if row is None or facts.s_q != 1 or not facts.thd or facts.has_paged_kv:
@@ -3032,6 +3034,10 @@ def _thd_q1_behind_fast_backend(facts) -> bool:
     from cudnn.sdpa import placement_table
 
     if placement_table._sm100_thd_split(row, facts):
+        from .heuristics import sm100_legacy_policy_spec, sm100_q1_short_kv_split
+
+        if sm100_q1_short_kv_split(sm100_legacy_policy_spec(row).capabilities, facts):
+            return True
         return (facts.d_qk, facts.d_v) in ((64, 64), (128, 128)) and facts.s_kv < THD_Q1_FAST_BACKEND_SPLIT_MIN_KV.get(cc, 0)
     keys = THD_Q1_BEHIND_FAST_BACKEND_KEYS if facts.backend_lead_engine in THD_Q1_FAST_BACKEND_ENGINES else THD_Q1_BEHIND_UNRUN_ENG10_KEYS
     return placement_table.class_key(row, facts) in keys
