@@ -585,6 +585,10 @@ def launch_f16(
         final_lse_ptr=None,
         final_o_strides=(0, 0, 0),
         final_lse_strides=(0, 0, 0),
+        # The batch-invariant launch counts (merged-O slots, persistent CTAs): no direct test renders a BI template, so the
+        # no-BI values; filtered out for hosts that do not carry them.
+        bi_om_slots=0,
+        bi_persist_ctas=None,
     )
     params = set(inspect.signature(host).parameters)
     fn(**{name: value for name, value in kw.items() if name in params}, stream=stream)

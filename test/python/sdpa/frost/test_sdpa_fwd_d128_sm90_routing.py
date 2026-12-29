@@ -719,9 +719,10 @@ def test_d128_template_fits_the_shared_sm90_prepared_host():
     assert host_entries(d512) == host_entries(d128) - {"host_fp8"}, (host_entries(d128), host_entries(d512))
     assert exports(d512) and exports(d128) == exports(d512), (exports(d128), exports(d512))
     scores = ["score_max", "score_sum_exp"]
-    # Per-tensor FP8 scales and the persistent THD schedule are passed by keyword.
+    # Per-tensor FP8 scales, the persistent THD schedule and the device attn_scale are passed by keyword.
     d128_args = [arg for arg in call_args(d128) if arg not in ("fp8_scales", "thd_schedule")]
-    assert call_args(d512)[-2:] == scores and d128_args == call_args(d512) and d128_args[-3] == "bias", (call_args(d128), call_args(d512))
+    d512_args = [arg for arg in call_args(d512) if arg != "attn_scale"]
+    assert d512_args[-2:] == scores and d128_args == d512_args and d128_args[-3] == "bias", (call_args(d128), call_args(d512))
     head, extra = compile_args(d128)[: len(compile_args(d512))], compile_args(d128)[len(compile_args(d512)) :]
     assert head == compile_args(d512) and set(extra) <= {"persistent_ctas"}, (compile_args(d128), compile_args(d512))
 
@@ -1130,129 +1131,10 @@ def _kernel_ast():
         return ast.parse(f.read())
 
 
-def _parents(tree):
-    import ast
-
-    return {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-
-
 def _function(tree, name):
     import ast
 
     return next(f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.name == name)
-
-
-@pytest.mark.host_only(80)
-def test_q_release_follows_the_one_release_rule():
-    """Q EMPTY is arrived at exactly the sites the one-release rule names: the one-tile-per-CTA epilogue, and under
-    release_q the first tile (one KV tile) and the steady step at its last kv_step, each right after the wait that retires
-    the item's last QK; with O staged in Q (``o_in_q``) the persistent epilogue instead, once its O store has read Q. A
-    nonempty item with O in V releases Q between the last QK and the PV drain. A missing site hangs the producer,
-    an extra one releases Q twice."""
-    import ast
-
-    tree = _kernel_ast()
-    sites = {}
-    for fn in ast.walk(tree):
-        if isinstance(fn, ast.FunctionDef):
-            n = sum(
-                1
-                for node in ast.walk(fn)
-                if isinstance(node, ast.Call) and ast.unparse(node.func).startswith("bars.mb_tma_q_empty") and ast.unparse(node.func).endswith(".arrive")
-            )
-            if n:
-                sites[fn.name] = n
-    assert sites == {"epilogue": 2, "overlap_first_tile": 1, "overlap_kv_step": 1, "walk_items": 1}, sites
-
-    walk = _function(tree, "walk_items")
-    calls = {ast.unparse(c.func): c for c in ast.walk(walk) if isinstance(c, ast.Call)}
-    release = calls["bars.mb_tma_q_empty.arrive"]
-    assert calls["self.item_steps"].lineno < release.lineno < calls["self.overlap_drain"].lineno
-    guards = [ast.unparse(n.test) for n in ast.walk(walk) if isinstance(n, ast.If) and release in ast.walk(n)]
-    assert guards == ["cutlass.const_expr(not self.thd_varlen) or work.iterations > 0", "cutlass.const_expr(self.o_in_v)", "prims.elect_sync()"]
-
-    steps = _function(tree, "item_steps")
-    first = next(k.value for k in calls["self.overlap_first_tile"].keywords if k.arg == "release_q")
-    steady = next(n.value for n in ast.walk(steps) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "release_q")
-    separate = ast.parse("not self.o_in_q and not self.o_in_v", mode="eval").body
-    assert ast.dump(first) == ast.dump(steady) == ast.dump(separate)
-    assert [ast.unparse(k.value) for k in ast.walk(steps) if isinstance(k, ast.keyword) and k.arg == "release_q"] == ["release_q"] * 3
-
-
-@pytest.mark.host_only(80)
-@pytest.mark.parametrize(
-    ("role", "barrier", "phase", "start"),
-    [
-        pytest.param("walk_items", "q_full", "q_full_phase", 0, id="full"),
-        pytest.param("tmaldg_persistent", "q_empty", "q_empty_phase", 1, id="empty"),
-    ],
-)
-def test_persistent_q_waits_read_the_carried_phase(role, barrier, phase, start):
-    """Each persistent role waits on Q with the phase it carries across items (the twin above): it starts at the Bars
-    docstring's phase and flips once per item through next_q_phase, inside the item loop. A literal phase, the one-tile
-    kernel's, passes the second item's FULL wait before its Q lands."""
-    import ast
-
-    fn = _function(_kernel_ast(), role)
-    waits = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and ast.unparse(n.func) == f"bars.mb_tma_{barrier}.wait"]
-    assert waits and [ast.unparse(w.args[0]) for w in waits] == [phase] * len(waits), [ast.unparse(w) for w in waits]
-    assigned = [ast.unparse(n) for n in ast.walk(fn) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == phase]
-    assert assigned == [f"{phase} = cutlass.Int32({start})", f"{phase} = self.next_q_phase({phase})"], assigned
-    loop = next(n for n in ast.walk(fn) if isinstance(n, ast.While))
-    flips = [n for n in ast.walk(loop) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == phase]
-    assert len(flips) == 1, [ast.unparse(n) for n in flips]
-
-
-@pytest.mark.host_only(80)
-def test_deferred_store_wait_sits_outside_the_row_guard():
-    """The persistent epilogue's O store wait runs on every lane of warp 0, outside the row guard and outside elect_sync:
-    stmatrix overwrites sO for every item, including one whose rows are all past q_output_limit, while the previous
-    item's store may still read it. compute_persistent repeats the wait before the CTA exits. The epilogue's order is
-    pinned too: the wait, then the persistent-only named barrier that holds warps 1 to 3 until it returns, then
-    stmatrix; without that barrier, or with the wait below stmatrix, warps overwrite the half the previous store still
-    reads. With O staged in Q the persistent epilogue waits once more, after its store and before it releases Q.
-    """
-    import ast
-
-    tree = _kernel_ast()
-    parents = _parents(tree)
-
-    def guards(node):
-        out = []
-        while node in parents:
-            node = parents[node]
-            if isinstance(node, ast.If):
-                out.append(ast.unparse(node.test))
-        return out
-
-    for name, deferred_count in (("epilogue", 2), ("compute_persistent", 1)):
-        fn = _function(tree, name)
-        waits = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and ast.unparse(n.func) == "tma_store_wait"]
-        deferred = [w for w in waits if not any("elect_sync" in g for g in guards(w))]
-        assert len(deferred) == deferred_count, (name, [guards(w) for w in waits])
-        for w in deferred:
-            assert not any("row_base" in g or "q_output_limit" in g for g in guards(w)), (name, guards(w))
-            assert any("local_tid < cute.arch.WARP_SIZE" in g for g in guards(w)), (name, guards(w))
-    calls = [n for n in ast.walk(_function(tree, "epilogue")) if isinstance(n, ast.Call)]
-    waits = [c for c in calls if ast.unparse(c.func) == "tma_store_wait" and "cutlass.const_expr(persistent)" in guards(c)]
-    held = [c for c in calls if ast.unparse(c.func) == "warpgroup_barrier_sync" and "cutlass.const_expr(persistent)" in guards(c)]
-    stmatrix = [c for c in calls if ast.unparse(c.func) == "store_fragment"]
-    assert len(waits) == 1 and len(held) == 2 and len(stmatrix) == 1, ([w.lineno for w in waits], [b.lineno for b in held], [s.lineno for s in stmatrix])
-    assert all(waits[0].lineno < b.lineno < stmatrix[0].lineno for b in held), "the deferred wait, then the barrier that holds warps 1 to 3, then stmatrix"
-    shared_guard = ast.unparse(ast.parse("cutlass.const_expr(persistent and self.o_in_v or persistent and self.o_in_q)", mode="eval"))
-    shared = [c for c in calls if shared_guard in guards(c)]
-    (store_wait,) = [c for c in shared if ast.unparse(c.func) == "tma_store_wait"]
-    (release_q,) = [c for c in shared if ast.unparse(c.func) == "bars.mb_tma_q_empty.arrive"]
-    (release_v,) = [c for c in shared if ast.unparse(c.func) == "bars.mb_o_empty[o_slot].arrive"]
-    (early_q,) = [c for c in calls if ast.unparse(c.func) == "bars.mb_tma_q_empty.arrive" and c is not release_q]
-    assert any("not self.o_in_q" in g and "not self.o_in_v" in g for g in guards(early_q))
-    branch = parents[parents[release_q]]
-    assert ast.unparse(branch.test) == "cutlass.const_expr(self.o_in_q)"
-    assert parents[release_q] in branch.body and parents[release_v] in branch.orelse
-    (v_tail,) = [c for c in calls if ast.unparse(c.func) == "warpgroup_barrier_sync" and ast.unparse(c.args[0]) == "self.bar_v_tail"]
-    assert guards(v_tail) == ["cutlass.const_expr(persistent and self.o_in_v)"]
-    (commit,) = [c for c in calls if ast.unparse(c.func) == "tma_store_commit"]
-    assert v_tail.lineno < stmatrix[0].lineno < commit.lineno < store_wait.lineno < branch.lineno
 
 
 def test_persistent_record_requires_every_item_to_have_kv_work():

@@ -301,6 +301,14 @@ leads below that declared batch. H100 NVL, cuDNN 9.29.0.40 and 9.30.0.38, BF16 b
 32/32 and 64/8, graph replay, 27 cells per backend of live b 1-32 x S_q 4-2048 x S_kv 512-16384 at the power-of-two
 declared batch: owner first regret geomean 1.020 / 1.008, worst 1.17 / 1.15 (many query rows on MHA or wide heads), against
 engine 9's 1.128 / 1.221 and 1.32 / 1.68. Decode (S_q 1) declarations list no owner plan.
+At tight chunked declarations (``SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV_PER_Q``: declared S_kv at least 32x the declared S_q, up to
+``SM90_THD_OVERRIDE_CHUNK_MAX_DECL_S_Q``, the declared S_q timed) the owner leads below that declared batch too; squares stay behind
+engine 9. H100 NVL, BF16 bottom-right causal D128, H_q/H_kv
+32/8, 32/32 and 64/8, graph replay, 30 changed cells per backend of live b 1-32 x S_q 4-16 x S_kv 4096-16384, declared S_q 128 and
+S_kv the power-of-two bound, at the power-of-two declared batch and 128: owner/engine 9 geomean 0.801 (9.30.0.38) / 0.872
+(9.29.0.40), net time saved 1060 / 137 us, 4 / 9 slower cells, worst 1.10 / 1.19 (+86 / +142 us, MHA 32 x 4-token chunks on a
+4096-token cache). Tight squares (S 64-4096, live b 8-128, GQA 32/8 and MHA 32/32, 9.30.0.38, 38 cells) sat at parity, owner
+regret geomean 1.020 against engine 9's 1.026, the owner up to 1.14 slower at S 64 -> left on engine 9.
 Behind engine 8, on cuDNN 9.24 only (``SM90_THD_OVERRIDE_ENG8_BACKENDS``), the owner leads at every declared batch as an
 interim that does NOT meet the near-best bar. H200 SXM and H100 SXM, 9.24.0.43, graph replay, 3+3 ABBA, 312 / 324 of 364
 cells (the rest unrun behind an engine-8 fault on a 3.2 GB Q): D64, D128, D192/V128 and D256, MHA and GQA, unmasked and
@@ -831,6 +839,11 @@ provider there and leads every graph it admits.
 Rows with no measurement rank after the backend (``TRAIL_ONLY_ROWS``): SM80, the SM100 MXFP8 explicit owners
 (offered by default since 2026-11-16) together with the opt-in MXFP8 row they split, outside the windowed squares above,
 and the SM107 D64 / D128 swap-AB decode row until a placement fit says where it leads.
+On cc 8.x the K-prefetch body's bounded dense plan leads half-precision dense graphs with shape overrides
+(``_sm80_dense_override_leads``). The backend's engine 8 is right there only when the override strides equal the declared
+ones (cuDNN 9.30.0.38), and below that build the guard leaves no backend plan. Study PREREG_SM80OVR_20261227 (A100, L40S;
+cuDNN 9.30.0.38, declared-stride buffers): BF16 train 144 cells geomean 0.861 of eng8, 5 slower, worst 1.074; FP16 holdout
+96 cells geomean 0.799, 3 slower, worst 1.044. cc 8.6 / 8.7 were not timed.
 On cc 12.0 the SM80 later-parts body leads causal bf16 D512 GQA THD prefill of at least 128 query rows over paged K/V without a window or sink
 (``_sm120_later_parts_d512_thd_lead``; study sm120_later_parts_d512_thd_20261225, RTX PRO 6000 Server, b 1 / 4, groups 8, s_q
 128-32k, KV up to 131k, eng8 leading): all 172 train cells ran 0.63 of the backend's time (worst 0.89). A 64-cell seeded holdout
@@ -1246,12 +1259,55 @@ SM90_PAGED_THD_D256_MAX_BACKEND_TILE_USE = 0.9
 SM100_PAGED_D192X128_FAST_BACKEND_ENGINES = frozenset({10})
 SM100_PAGED_D192X128_FAST_BACKEND_SINCE = 92900
 SM100_PAGED_D192X128_FAST_BACKEND_MAX_S_Q = 256
+# Backend engines that run native nonpaged THD one-row graphs on the SM100 family faster than FROST's unsplit plans. Backends before
+# cuDNN 9.30.0.39 rank eng10 (eng18 on cc 10.7) first there, which FROST beats at every length.
+THD_Q1_FAST_BACKEND_ENGINES = frozenset({8})
+THD_Q1_FAST_BACKEND_ROWS = {(10, 0): "sdpa_fwd_prefill_sm100", (10, 3): "sdpa_fwd_prefill_sm100", (10, 7): "sdpa_fwd_prefill_sm107"}
+# (cc, D, group) of the one-row THD classes whose unsplit FROST launch trails such an engine, both dtypes and both KV-tile sides. The
+# other classes keep their lead: FROST's unsplit multi-Q still beats eng8 there.
+THD_Q1_BEHIND_FAST_BACKEND = (
+    ((10, 0), 64, "gqa"),
+    ((10, 0), 64, "gqa_unpacked"),
+    ((10, 0), 64, "mha"),
+    ((10, 0), 128, "gqa"),
+    ((10, 0), 128, "mha"),
+    ((10, 3), 64, "gqa"),
+    ((10, 3), 64, "gqa_unpacked"),
+    ((10, 3), 64, "mha"),
+    ((10, 3), 128, "gqa"),
+    ((10, 7), 128, "mha"),
+)
+# Per device, the shortest cache from which a split one-row D64 / D128 launch still leads such an engine: a two-way split of an 8-tile
+# cache runs about twice eng8's time.
+THD_Q1_FAST_BACKEND_SPLIT_MIN_KV = {(10, 0): 1753}
+# The first backend whose eng10 finalizes these graphs on cc 10.0. Earlier ones rank eng10 first, then fail it and run eng8, so the
+# lead engine alone does not say which runs.
+THD_Q1_ENG10_RUNS_SINCE = 92800
+# Behind the eng8 an older backend runs in place of eng10 (THD_Q1_ENG10_RUNS_SINCE), FROST's unsplit D64 GQA / MHA launch keeps its lead.
+THD_Q1_BEHIND_UNRUN_ENG10 = (((10, 0), 64, "gqa_unpacked"), ((10, 0), 128, "gqa"), ((10, 0), 128, "mha"))
+
+
+def _thd_q1_class_keys(classes):
+    return frozenset(
+        (THD_Q1_FAST_BACKEND_ROWS[cc], cc, dtype, (d, d), "q1", "thd", "none", False, group, off_tile)
+        for cc, d, group in classes
+        for dtype in ("bf16", "f16")
+        for off_tile in (False, True)
+    )
+
+
+THD_Q1_BEHIND_FAST_BACKEND_KEYS = _thd_q1_class_keys(THD_Q1_BEHIND_FAST_BACKEND)
+THD_Q1_BEHIND_UNRUN_ENG10_KEYS = _thd_q1_class_keys(THD_Q1_BEHIND_UNRUN_ENG10)
 # Bounded THD (shape overrides) behind the backend's engine 9: that engine pays ~0.18 us per DECLARED batch entry whatever the
 # live batch (a per-CTA prologue), FROST's multi-Q owner does not. From this declared batch FROST leads.
 SM90_THD_OVERRIDE_LEAD_MIN_DECL_B = 256
 SM90_THD_OVERRIDE_DECL_B_SLOW_ENGINES = (9,)
 # ... and from this declared KV cache (FlashInfer's bound) at any declared batch: engine 9 also pays for the declared extents.
 SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV = 65536
+# ... and when the declared KV cache is at least this many times the declared S_q (a chunked declaration), at any declared batch,
+# up to this declared S_q (the one timed; the owner's slow regime is many query rows).
+SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV_PER_Q = 32
+SM90_THD_OVERRIDE_CHUNK_MAX_DECL_S_Q = 128
 # Behind engine 8 on these backend versions [lo, hi) FROST leads at every declared batch: an interim below the near-best bar.
 SM90_THD_OVERRIDE_ENG8_BACKENDS = (92400, 92500)
 # SM100 nonpaged D128 THD with shape overrides and no total-Q bound leads up to this declared S_q, on these GQA groups (module docstring).
@@ -1520,6 +1576,8 @@ def place(spec, facts, knobs=None) -> str:
 
     if _backend_misreads_dense_overrides(facts):
         return LEAD
+    if _sm80_dense_override_leads(spec, facts):
+        return LEAD
     if _runtime_scale_behind_backend(spec, facts):
         return TRAIL
     if _sm107_divisor_lead(spec, facts):
@@ -1533,7 +1591,7 @@ def place(spec, facts, knobs=None) -> str:
 
     # Studies for an explicit implementation take precedence over inherited
     # placement, including a measured TRAIL and non-default legal variants.
-    if _sm100_paged_d192x128_behind_fast_backend(facts):
+    if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts):
         return TRAIL
     if _sm120_paged_body_split_lead(spec, facts):
         return LEAD
@@ -1710,7 +1768,7 @@ def place(spec, facts, knobs=None) -> str:
             return LEAD
         if spec.name == "sdpa_fwd_prefill_sm90" and _sm90_multi_q_d256_lead(facts):
             return LEAD
-        if _sm100_paged_d192x128_behind_fast_backend(facts):
+        if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts):
             return TRAIL
         if _sm120_paged_body_split_lead(spec, facts):
             return LEAD
@@ -2575,7 +2633,11 @@ def _sm90_backend_tile_use(facts) -> float:
 
 def _sm90_thd_override_leads(facts) -> bool:
     if facts.backend_lead_engine in SM90_THD_OVERRIDE_DECL_B_SLOW_ENGINES:
-        return facts.b >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_B or facts.s_kv >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV
+        return (
+            facts.b >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_B
+            or facts.s_kv >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV
+            or (facts.s_q <= SM90_THD_OVERRIDE_CHUNK_MAX_DECL_S_Q and facts.s_kv >= SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV_PER_Q * facts.s_q)
+        )
     if facts.backend_lead_engine == 8:
         lo, hi = SM90_THD_OVERRIDE_ENG8_BACKENDS
         return lo <= cudnn.backend_version() < hi
@@ -2840,6 +2902,13 @@ def _backend_misreads_dense_overrides(facts) -> bool:
     )
 
 
+def _sm80_dense_override_leads(spec, facts) -> bool:
+    """The engine admits only dense half-precision graphs without bias, sink or window (``engines._sm80_dense_override_decline``)."""
+    from .kernels.sm80.f16_k_prefetch.contract import NAME as SM80_K_PREFETCH
+
+    return bool(facts.shape_overrides and not facts.thd and (facts.device_cc or (0,))[0] == 8 and spec.capabilities.implementation == SM80_K_PREFETCH)
+
+
 def _runtime_scale_behind_backend(spec, facts) -> bool:
     """A runtime attn_scale on the SM100 half D128 multi-Q and D256 lookahead rows: within 1.05x of the backend on
     TransformerEngine's THD graphs on cc 10.0 only, so the backend leads on cc 10.3."""
@@ -2922,6 +2991,26 @@ def _sm100_paged_d192x128_behind_fast_backend(facts) -> bool:
     if key is None or key[:2] + ("bf16",) + key[3:] not in _SM100_PAGED_D192X128_CLASSES:
         return False
     return bool(facts.device_sm_count) and -(-facts.s_q // 128) * facts.b * facts.h_q > facts.device_sm_count
+
+
+def _thd_q1_behind_fast_backend(facts) -> bool:
+    """A native nonpaged THD graph with one query row behind a backend engine in THD_Q1_FAST_BACKEND_ENGINES, or on cc 10.0 behind an
+    eng10 the backend cannot run (before THD_Q1_ENG10_RUNS_SINCE, where it runs eng8). A launch its row splits
+    over KV (``placement_table._sm100_thd_split``) trails below THD_Q1_FAST_BACKEND_SPLIT_MIN_KV; an unsplit one trails in the classes
+    of THD_Q1_BEHIND_FAST_BACKEND_KEYS (THD_Q1_BEHIND_UNRUN_ENG10_KEYS behind the unrun eng10)."""
+    cc = tuple(facts.device_cc or ())
+    row = THD_Q1_FAST_BACKEND_ROWS.get(cc)
+    if row is None or facts.s_q != 1 or not facts.thd or facts.has_paged_kv:
+        return False
+    runs_eng8 = cc == (10, 0) and facts.backend_lead_engine == 10 and cudnn.backend_version() < THD_Q1_ENG10_RUNS_SINCE
+    if facts.backend_lead_engine not in THD_Q1_FAST_BACKEND_ENGINES and not runs_eng8:
+        return False
+    from cudnn.sdpa import placement_table
+
+    if placement_table._sm100_thd_split(row, facts):
+        return (facts.d_qk, facts.d_v) in ((64, 64), (128, 128)) and facts.s_kv < THD_Q1_FAST_BACKEND_SPLIT_MIN_KV.get(cc, 0)
+    keys = THD_Q1_BEHIND_FAST_BACKEND_KEYS if facts.backend_lead_engine in THD_Q1_FAST_BACKEND_ENGINES else THD_Q1_BEHIND_UNRUN_ENG10_KEYS
+    return placement_table.class_key(row, facts) in keys
 
 
 def _place_sm100_f16(caps: Capabilities, facts, knobs=None) -> str:

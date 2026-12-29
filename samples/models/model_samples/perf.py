@@ -4,8 +4,9 @@
 """The performance mode of a model sample: timed requests of the decode loop, one definition per statistic, a report on the
 screen and a report file.
 
-A **timed request** is one prompt from a zero state, its first new token, then a fixed number of forced decode steps (the
-end token is ignored).  A run of the mode (``run``) is one process and makes, in this order:
+A **timed request** is one prompt from a zero state, its first new token, then a fixed number of forced decode steps.  The
+program's session keeps the end tokens out of the token choice, so none of those tokens is one; the report says which of
+the two a run was (``protocol.stop_rule``).  A run of the mode (``run``) is one process and makes, in this order:
 
 1. the **checked request**, with the recorder of the checks on, and the reference checks on it (``tie_out.run_checks``):
    replay over the whole request, every provider block against the reference at the **judged positions**
@@ -39,7 +40,9 @@ session holds the steps behind the prompt: the judged positions are then the fir
 and the last two, the positions of the prompt are the passes', and the run holds those against decode steps of the
 reference stack behind its checks (``tie_out.pass_checks``; a line that fails ends the run as a failed check does).
 While a block of a pass is on a fallback row -- a reference chain, a library call over a copy -- such a run is of class
-``orientation`` (``PASS_FALLBACK_ROWS``) and its time to first token says that it is no figure of record.
+``orientation`` (``PASS_FALLBACK_ROWS``) and its time to first token says that it is no figure of record.  So it is
+while a block of a pass is on an interim row -- a kernel row that stands in at rows its entry states no measurement
+for (``PASS_INTERIM_ROWS``) --, and the line names that block.
 
 **The GPU side** comes from the launch records of the traced request and never from a timed one.  GPU busy of a step is
 the union of the intervals of its kernel and copy records (``timing.step_facts``).  What a timed step leaves beside GPU
@@ -94,12 +97,17 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import census, observe, tie_out
-from .loop import PROMPT_PASS, fed_counts, fed_text, parts_text, pass_blocks_text, pass_fallbacks
+from .loop import PROMPT_PASS, fed_counts, fed_text, parts_text, pass_blocks_text, pass_fallbacks, pass_interim
 from .timing import now, step_facts
 
 SCHEMA = "model-sample-performance/7"
 REPLAYED_TRACED = 16  # the steps of the second traced request of a run whose steps are replays
 WIDTH = 110  # of the screen: no line is wider
+#: ``protocol.stop_rule`` of a report, and the words of its screen line.  The count of new tokens of a timed request is forced;
+#: what that did with the end tokens is the session's: one that keeps them out of the token choice (``Session(end_tokens_out=True)``,
+#: what the program builds for a forced count) made no end token, and any other ignored the end token and decoded past it
+KEPT_OUT, IGNORED = "forced, end tokens kept out of the token choice", "forced"
+STOP_WORDS = {KEPT_OUT: "end tokens kept out", IGNORED: "end token ignored"}
 ORIENTATION, CONTROLLED = "orientation", "controlled"
 PASS, FAIL, NOT_OBSERVED = census.PASS, census.FAIL, census.NOT_OBSERVED
 GIB = 2.0**30
@@ -541,7 +549,7 @@ def record_class(
     all hold; ``others`` -- why the run cannot say it had the GPU alone; ``clocks`` -- every reason for which its clocks
     are not a controlled run's (one reason, or several); ``passes`` -- of a run whose prompt is fed in prompt passes,
     why its time to first token is no figure of record (``PASS_FALLBACK_ROWS``: a block of a pass is on a fallback
-    row; one reason, or several)."""
+    row; ``PASS_INTERIM_ROWS``: one is on an interim row; one reason, or several)."""
     reasons = [
         "reduced model" if reduced else "",
         "fallback rows present" if fallback_rows else "",
@@ -558,13 +566,22 @@ def record_class(
 #: the reason of class ``orientation`` of a run on route ``prompt-pass`` while a block of a pass is on a fallback row of the plan of
 #: the pass -- a reference chain, a library call over a copy of the weights (``loop.pass_fallbacks``): every block, until the first kernel row
 PASS_FALLBACK_ROWS = "blocks of a prompt pass on fallback rows"
+#: the reason of class ``orientation`` of a run on route ``prompt-pass`` while a block of a pass is on an interim row of the plan of
+#: the pass -- a kernel row that stands in until the block has a kernel written for the rows of a pass (``loop.pass_interim``)
+PASS_INTERIM_ROWS = "blocks of a prompt pass on interim rows"
 
 
 def passes_reason(blocks) -> str:
     """The ``passes`` condition of ``record_class`` for a run whose passes have ``blocks`` (``Session.fed_blocks`` of the parts
     of its prompt; ``None`` on route ``decode-step``): ``PASS_FALLBACK_ROWS`` while one of them is on a fallback row, ``""``
-    once a kernel row serves every block."""
+    once a kernel row serves every block.  A kernel row that is an interim row has a reason of its own (``interim_reason``)."""
     return PASS_FALLBACK_ROWS if pass_fallbacks(blocks) else ""
+
+
+def interim_reason(blocks) -> str:
+    """The second reason of the ``passes`` condition of ``record_class``, beside ``passes_reason``: ``PASS_INTERIM_ROWS`` while
+    a block of the run's passes is on an interim row (``loop.pass_interim``), ``""`` once none is and on route ``decode-step``."""
+    return PASS_INTERIM_ROWS if pass_interim(blocks) else ""
 
 
 #: the verdict of the pass check of a run whose prompt has no pass: the check judged nothing, and says so in place of a PASS
@@ -691,7 +708,7 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     lines += _wrapped("kernels", f"{exact:,} launch{'es' if exact != 1 else ''} per step on exact rows: {providers}", 12)
     lines += _packed("", [calls, beside], 12, "; ")
     path = "launch sequence captured" if protocol["launch_path"] == "captured" else "launched from Python, not captured"
-    timed = f"timed {protocol['timed_steps']} steps x {protocol['timed_requests']}, end token ignored"
+    timed = f"timed {protocol['timed_steps']} steps x {protocol['timed_requests']}, {STOP_WORDS[protocol['stop_rule']]}"
     lines += _packed("protocol", [f"warm-up {protocol['warmup_steps']} steps", timed, path], 12)
     lines += _checks_lines(data["checks"]) + [""]
     rate, tpot = stats["decode_rate"], stats["time_per_output_token"]
@@ -711,7 +728,8 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
         blocks, parts = protocol["prompt"]["pass_blocks"], protocol["prompt"]["parts"]
         fed = fed_text(protocol["prompt"]["passes"], protocol["prompt"]["decode_steps"])
         route = f"(route {PROMPT_PASS}: {fed if fed == parts else f'{fed}, {parts}'}; {pass_blocks_text(blocks)}"
-        route += "; not a time to first token of record)" if pass_fallbacks(blocks) else ")"  # while a block of a pass is on a fallback row
+        # while a block of a pass is on a fallback row or on an interim row
+        route += "; not a time to first token of record)" if pass_fallbacks(blocks) or pass_interim(blocks) else ")"
     lines += _wrapped("time to first token", f"{prefix}{stats['time_to_first_token']['value']:.1f}  ms for a {prompt}-token prompt {route}")
     lines += _step_lines(stats, traced, prefix)
     lines += ["with draft tokens     not timed by a plain run: --perf with --draft-tokens N times it, in a run of its own"]
@@ -955,7 +973,8 @@ def run(
     nothing is timed, no file.  The file and the screen name the route, the parts and the blocks of the passes of
     those parts by what served them (``Session.fed_blocks``: read from the plan of each part that ran, not from the
     full chunk's, whose table the run prints before the load); while one is on a fallback row -- a reference chain,
-    a library call over a copy -- the run's class is ``orientation`` (``PASS_FALLBACK_ROWS``)."""
+    a library call over a copy -- the run's class is ``orientation`` (``PASS_FALLBACK_ROWS``), and so it is while one
+    is on an interim row (``PASS_INTERIM_ROWS``)."""
     import torch
 
     routed = session.prefill_route == PROMPT_PASS
@@ -1134,7 +1153,8 @@ def run(
     rate_missing = f"not printed: {missing}" if held != PASS else (f"not printed: {NOT_THE_PLAN}" if status == FAIL else "")
     rate_missing = rate_missing or ("not printed for a reduced model" if reduced else "")
     alone, steady = observe.others_reason(watched), observe.clock_reasons(watched)
-    kind, reasons = record_class(reduced, kernels["fallback_rows"], replayed, failed, alone, steady, passes_reason(pass_blocks))
+    of_passes = (passes_reason(pass_blocks), interim_reason(pass_blocks))
+    kind, reasons = record_class(reduced, kernels["fallback_rows"], replayed, failed, alone, steady, of_passes)
     weights = model.copy_bytes(session.uncopied_weights()) + model.stored_bytes(session.stored_weights())
     raw = []
     for made in requests:
@@ -1217,7 +1237,7 @@ def run(
             "new_tokens_per_request": protocol.steps + 1,
             "intervals_per_request": protocol.steps,
             "profiler_first_started": "behind the last timed request, in the traced request" if covered else None,  # None: no traced step was observed
-            "stop_rule": "forced",
+            "stop_rule": KEPT_OUT if session.end_tokens_out else IGNORED,
             "in_a_timed_request": {
                 "recorder": "off (a record of 0 steps)",
                 "call_log": "off",
@@ -1234,7 +1254,8 @@ def run(
                 "passes": fed_counts(parts)[0] if routed else 0,  # the prompt passes that feed the prompt of a request: none on route decode-step
                 "decode_steps": fed_counts(parts)[1] if routed else prompt_tokens,  # and the decode steps: every token on route decode-step
                 "parts": parts_text(parts) if routed else None,  # of a prompt fed in prompt passes: a part of two tokens or more is one pass
-                "pass_blocks": pass_blocks,  # of a prompt fed in prompt passes: the blocks of its passes by what served them (kernels, copies, chains)
+                # of a prompt fed in prompt passes: the blocks of its passes by what served them (kernels, copies, chains; interim where a kernel row is one)
+                "pass_blocks": pass_blocks,
             },
             "first_timed_position": prompt_tokens,
             "last_timed_position": prompt_tokens + protocol.steps - 1,

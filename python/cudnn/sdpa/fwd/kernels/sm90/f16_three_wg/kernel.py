@@ -249,8 +249,14 @@ class SM90FusedMultiHeadAttentionForward:
         two_ctas: bool = False,
         shared_kv: bool = False,
         dense_bounded: bool = False,
+        device_scale: bool = False,
     ):
         """Initialize the SM90 D512 FMHA prefill kernel configuration.
+
+        :param device_scale: (appended) The launch reads ``attn_scale``, a device-resident FP32 one-element scale, and
+            multiplies the host ``scale`` (1) by it: the positive path runs at its magnitude, a negative value negates
+            every raw score and a zero one zeroes them at scale 1. Positive ``scale_mode``, half K/V, no bias, no
+            batch-invariant class.
 
         :param page_size: Dense-Q paged KV specialization; zero means ordinary
             dense or THD KV. Page sizes divide 64 or are multiples of 64, with
@@ -447,6 +453,9 @@ class SM90FusedMultiHeadAttentionForward:
         # scores reach the softmax as natural-unit logits, so the row runs the positive path at
         # unit scale (scale_mode then only says how a logit is formed).
         self.softmax_mode = SCALE_POSITIVE if has_bias else scale_mode
+        if device_scale and (scale_mode != SCALE_POSITIVE or has_bias or batch_invariant or self.low_bit_kv or o_scale):
+            raise ValueError("prefill_d512_f16_sm90: a device attn_scale runs the positive half-precision path without bias")
+        self.device_scale = device_scale
         # The anchor is the raw-score extremum that maximizes the scaled score: the
         # maximum for a non-negative scale, the minimum for a negative one, with the
         # sentinel as its identity.
@@ -1025,6 +1034,9 @@ class SM90FusedMultiHeadAttentionForward:
                 # immediate, which ICEs libNVVM (pointwise.opaque_f32_zero).
                 s0 = zero if cutlass.const_expr(self.softmax_mode == SCALE_ZERO) else s_regs[s_off + s_reg_idx_lo]
                 s1 = zero if cutlass.const_expr(self.softmax_mode == SCALE_ZERO) else s_regs[s_off + s_reg_idx_hi]
+                if cutlass.const_expr(softmax_params.score_sign is not None):
+                    # A device scale's sign, exact on finite scores; before the mask, so masked keys keep the sentinel.
+                    s0, s1 = s0 * softmax_params.score_sign, s1 * softmax_params.score_sign
                 if cutlass.const_expr(self.has_bias):
                     # The natural-unit logit (SDPA Rule S17): the bias joins the scaled score
                     # before masking and the extremum. A zero scale keeps the bias alone, so a
@@ -1683,6 +1695,7 @@ class SM90FusedMultiHeadAttentionForward:
         side=None,
         q_extent=None,
         kv_extent=None,
+        score_sign=None,
     ):
         """Resolve one (Q tile, head, batch) work tile and run this thread's role on it.
 
@@ -1912,6 +1925,7 @@ class SM90FusedMultiHeadAttentionForward:
                     bias=sBias_raw,
                     qk_scale=scale,
                     neg_scale_log2=-scale_log2 if cutlass.const_expr(self.bi) else None,
+                    score_sign=score_sign,
                 )
                 # Batch-invariant merged row state (M, L), its O half and the last merge's factors.
                 bi_state = None
@@ -2271,6 +2285,7 @@ class SM90FusedMultiHeadAttentionForward:
         q_extent=None,
         kv_extent=None,
         lpt_l2=None,
+        attn_scale=None,
     ):
         """Run one work tile per CTA: allocate, decode, then run the three roles.
 
@@ -2547,6 +2562,19 @@ class SM90FusedMultiHeadAttentionForward:
             batch = tile // (q_tiles * self.heads)
             head = tile // q_tiles % self.heads
             tile = tile % q_tiles
+        # A device-resident attn_scale: the positive path runs at its magnitude over raw scores times its sign (a zero
+        # scale zeroes every score and runs at scale 1, so S = 0 exactly).
+        score_sign = None
+        if cutlass.const_expr(attn_scale is not None):
+            loaded = scale * cutlass.Float32(attn_scale[0])
+            score_sign = cutlass.Float32(1.0)
+            scale = loaded
+            if loaded < cutlass.Float32(0.0):
+                score_sign = cutlass.Float32(-1.0)
+                scale = -loaded
+            if loaded == cutlass.Float32(0.0):
+                score_sign = cutlass.Float32(0.0)
+                scale = cutlass.Float32(1.0)
         wg = cute.arch.make_warp_uniform(cute.arch.warp_idx()) // cute.arch.WARPS_PER_WARPGROUP
         self._run_unit(
             tma_q_desc,
@@ -2589,6 +2617,7 @@ class SM90FusedMultiHeadAttentionForward:
             ),
             q_extent=q_extent,
             kv_extent=kv_extent,
+            score_sign=score_sign,
         )
 
     kernel.set_name_prefix("cudnn")
@@ -2623,8 +2652,11 @@ class SM90FusedMultiHeadAttentionForward:
         bias: Optional[cute.Tensor] = None,
         score_max: Optional[cute.Tensor] = None,
         score_sum_exp: Optional[cute.Tensor] = None,
+        attn_scale: Optional[cute.Tensor] = None,
     ) -> None:
         """Build the port maps, run the THD setup when packed, and launch the kernel.
+
+        ``attn_scale`` (appended): a ``device_scale`` tile's FP32 one-element scale, which ``scale`` (1) multiplies.
 
         Only the compiled pointer host calls this internal view-building entry.
         The shared prepared binder validates runtime buffers before launch.
@@ -2891,6 +2923,7 @@ class SM90FusedMultiHeadAttentionForward:
                 block_table_v,
                 *((None, o_partial) if cutlass.const_expr(self.bi_split or self.page_gather) else ()),
                 *((None, None, gather_pool(k), gather_pool(v)) if cutlass.const_expr(self.page_gather) else ()),
+                **({"attn_scale": attn_scale} if cutlass.const_expr(attn_scale is not None) else {}),
             ).launch(grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream)
         else:
             self.kernel(
@@ -2910,7 +2943,8 @@ class SM90FusedMultiHeadAttentionForward:
                     o_partial,
                     score_max,
                     score_sum_exp,
-                )
+                ),
+                **({"attn_scale": attn_scale} if cutlass.const_expr(attn_scale is not None) else {}),
             ).launch(grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream, min_blocks_per_mp=self.min_blocks_per_mp)
 
 
@@ -3032,6 +3066,7 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         scores=scores,
         kv_dtype=KV_DTYPE,
         kernel_shared=kernel_shared,
+        device_scale=PARAMS.device_scale,
     )
 
 
@@ -3072,6 +3107,7 @@ def _make_kernel(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride
         two_ctas=two_ctas,
         shared_kv=shared_kv,
         dense_bounded=PARAMS.dense_bounded,
+        device_scale=PARAMS.device_scale,
     )
     # The V width bounds the batch-invariant split's direct partial stores (the head tile is an envelope).
     kernel.d_v = d_v

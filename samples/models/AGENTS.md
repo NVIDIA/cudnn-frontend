@@ -25,6 +25,14 @@ processors, tool-call parsing of the output, automatic choice of a stack or a ro
 for one of them is a row of the table of rule 18 and is refused there by name, never served in part. A field that table
 does not hold is printed as not known and ignored, so a new name for one of them goes into the table.
 
+A forced count is a stop rule, not a filter on the output. While a count of new tokens is forced (`--force-tokens N`, the
+seeded run, the performance mode) the end tokens are kept out of the token choice -- the model's choice, and the same
+way in the reference stack of the checks -- so the forced tokens hold no end token and nothing is decoded past one. It
+has no flag and no field of a request body, it keeps no other id out, and where no count is forced the choice is among
+every id. A drafter's proposals are not touched: one may be an end token, which the model never chooses, so no step
+keeps it. Host tests: `test/python/misc/test_model_samples_stop.py`, and in `test_model_samples_text.py` the program on
+a checkpoint, open-ended to its end token and forced past none.
+
 ## Rules
 
 1. **Run or skip cleanly.** Before any load, check the GPU, the library versions and the free memory for every sequence
@@ -436,6 +444,9 @@ does not hold is printed as not known and ignored, so a new name for one of them
       of one prompt differ, with the passes it is said of. While a block of a pass is on a fallback row -- a
       reference chain, a library call over a copy -- a time on the route is no figure of record, and the run says
       so (`perf.PASS_FALLBACK_ROWS`): the first kernel row of a pass does not end that, the last fallback row does.
+      Nor is such a time a figure of record while a kernel row of a pass is an interim row: the row says so by its
+      attribute (`ProviderRow.interim`), never by its words, and the run by a reason of its own
+      (`perf.PASS_INTERIM_ROWS`).
     - A session with a drafter feeds its prompt on the route part by part: in front of every part the drafter's
       pass over the position in front of it (`Session._fill`) -- in front of the prompt pass, which writes its own
       last row into the buffer that row stands in --, behind a pass ONE call of the drafter over the positions of
@@ -967,6 +978,16 @@ Three blocks of `native` are library multiplies; the stack calls FlashInfer for 
   its text. Catch around the library call alone.
 - A mangled library kernel name: the family pattern names what the declared call launches (mainloop, operand type); a
   printed name comes with its length and a digest.
+- A library can name a kernel module by a GPU class and launch, on a newer class, the first class's module at some row
+  counts and its own at others (the 4-bit multiply on compute capability 10.7: its own module from 33 rows). The
+  pattern names the first module; the id says where the class stands in a name (`census.CLASS_MODULES`), the sites
+  carry the plan's class, and a record is read on it -- the class's module by its derived name, never a list of
+  classes; another class's module fails by name. Run a library row at the row counts on both sides of the library's
+  own thresholds on every class the row claims.
+- A library's kernel build can print to standard output. A first use routes what Python writes there to standard
+  error (`_first_use_reports`); the tests keep holding standard output empty, so a line from anywhere else still fails
+  them. A cell that passes on a warm cache says nothing of the first run of a machine: run it on an empty cache of
+  the library too.
 - A layout a provider builds at load is held to the bytes it was made from, at load (its reference copy goes back through
   the same layout).
 - A library tuner's worker processes re-import the main module: a script calling a sample in a tuning context needs its
@@ -1018,7 +1039,11 @@ rule (`fe.SOURCE_FILES`); an override by key takes the row of the run's stack wh
   the reason.
 - A hash names what ran only if an edit of what ran moves it: the list is closed to its fixed point, the `__init__.py`
   of every package on the way included, and a host test forms the fixed point again from the files. A module imported
-  inside a function is outside the rule.
+  inside a function is outside the rule. The module a hashed file launches its kernel through is inside it by name
+  (`cpp_launcher.py`), as the stream's is, and so are the module it imports (`_tupledict.py`) and the one beside an
+  entry that makes an operand of its launch (`gdn_tickets.py`): a launch that moves out of a hashed file leaves the
+  hash until the rule follows it. A rule by names is closed over those names alone: when a file joins the list, walk
+  its module-level imports without the names, and say of the hash which modules it covers.
 - "Dropped when the checks return" is a sentence about references: hold it with weak references while Python's
   collection of reference cycles is off, break a cycle where it is made (the stage clock is handed the device, not the
   session), and never hide one behind a collection. A census of live objects must not keep them alive: a list of the
@@ -1110,8 +1135,11 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
   the family README, with the kernel that replaces it -- which takes its one place in the table. It is checked as
   every kernel row of a pass, at its first and its last row count, with a fault planted in rows the decode step
   never reaches, and the launch behind it is held where the kernel signals early. A run counts it as the kernel row
-  it is. No text states a time of it. Detector, in `test/python/misc/test_model_samples_prompt_mlp_head.py`:
-  `test_every_row_count_of_a_pass_is_on_exactly_one_row_of_the_gate_up`.
+  it is, and the row carries the attribute `interim`: whether a time of a pass on it is a figure of record is read
+  from that attribute (`loop.pass_interim`), never from the tail of what the row says it serves. No text states a
+  time of it. Detector, in `test/python/misc/test_model_samples_prompt_mlp_head.py`:
+  `test_every_row_count_of_a_pass_is_on_exactly_one_row_of_the_gate_up` and
+  `test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in`.
 - A kernel under one block of a pass turned every byte line to `REPORTED`, and with them the hand-over of the layers
   no kernel had reached: a pass that handed over no state passed. Keep the byte gate on what stands in front of the
   first kernel of a pass, and say what stays printed behind it.

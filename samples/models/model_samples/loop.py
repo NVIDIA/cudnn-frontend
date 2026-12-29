@@ -118,7 +118,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import torch
 
 from . import blocks, census
-from .sampling import GREEDY, accepted, kept_on_device
+from .sampling import GREEDY, accepted, kept_on_device, kept_out, without
 from .state import Cursor, DecodeState
 from .timing import Report, Stages, now, trace_steps
 
@@ -163,6 +163,10 @@ CHECK_POOL = 0.4
 
 #: the steps of a traced pass that a session which replays its step runs once more as replays, behind those launched from Python
 REPLAYED_TRACED = 2
+#: the block that chooses a token of every row of the model from its logits, its first operand.  A session that keeps the end
+#: tokens out of the token choice (``Session(end_tokens_out=True)``) hands it the logits without those ids; the token choice
+#: of a drafter is another block and reads its head's logits as they are
+TOKEN_CHOICE = "token_choice"
 #: why a session's steps are launched from Python where recording was not asked for
 NOT_ASKED = "recording the step was not asked for (Session(capture=True))"
 #: the draft tokens of a step up to which the verify step of a session with a drafter is recorded: the recorded verify
@@ -281,14 +285,19 @@ def served_by(plan) -> Dict[str, List[str]]:
     chain and with no ``fallback`` reason.  ``copies``: a fallback row off the reference chain, a library call over a
     copy of the weights.  ``chains``: a fallback row that is the reference chain itself.  A part in none of the three
     is a plain PyTorch call for which no kernel is planned (the lookup, the token choice).  A sentence about what
-    serves a block, and whether a time is a figure of record, read this off the plan that ran."""
+    serves a block, and whether a time is a figure of record, read this off the plan that ran.
+
+    ``interim``: the parts among ``kernels`` whose row is an interim row (``ProviderRow.interim``), a fourth list that is
+    there only where the plan has such a part -- the lists of every other plan are the three."""
     found: Dict[str, List[str]] = {"kernels": [], "copies": [], "chains": []}
+    interim = []
     for label, _, _, row, _ in plan.parts():
         if row.band != "same":
             found["copies" if row.fallback else "kernels"].append(label)
+            interim += [label] if row.interim and not row.fallback else []
         elif row.fallback:
             found["chains"].append(label)
-    return found
+    return {**found, "interim": interim} if interim else found
 
 
 def served_by_passes(plans: Dict[int, "blocks.Plan"]) -> Dict[str, List[str]]:
@@ -296,15 +305,16 @@ def served_by_passes(plans: Dict[int, "blocks.Plan"]) -> Dict[str, List[str]]:
     ran on.  A part every pass serves alike stands in its list as it is, in table order.  A block with a row for a
     range of row counts can be on a kernel row in a short pass and on its chain in a full chunk: a part the passes do
     not serve alike stands in each of its lists with the passes it is said of behind it (``projection.fp8.in (passes
-    of 26 tokens)``), so no list says of one pass what only another ran."""
+    of 26 tokens)``), so no list says of one pass what only another ran.  The list of the interim rows is formed the
+    same way and is there where a pass has a part on one."""
     served = {tokens: served_by(plan) for tokens, plan in plans.items()}
-    found: Dict[str, List[str]] = {"kernels": [], "copies": [], "chains": []}
+    found: Dict[str, List[str]] = {"kernels": [], "copies": [], "chains": [], "interim": []}
     for label in dict.fromkeys(label for plan in plans.values() for label, _, _, _, _ in plan.parts()):
         for kind, labels in found.items():
-            sizes = [f"{tokens:,}" for tokens in plans if label in served[tokens][kind]]
+            sizes = [f"{tokens:,}" for tokens in plans if label in served[tokens].get(kind, ())]
             if sizes:
                 labels.append(label if len(sizes) == len(plans) else f"{label} (passes of {' and '.join(sizes)} tokens)")
-    return found
+    return {kind: labels for kind, labels in found.items() if labels or kind != "interim"}
 
 
 def pass_blocks_text(blocks: Dict[str, List[str]]) -> str:
@@ -313,11 +323,12 @@ def pass_blocks_text(blocks: Dict[str, List[str]]) -> str:
     prompt behind them (``Session.fed_blocks``).  The sentence follows the plan of the pass and is no
     constant: while every block is a reference chain it says so, and that the route has no prefill kernel; from the
     first row that is not, it names block by block what a kernel serves, what a library call over a copy and what
-    a reference chain."""
+    a reference chain -- and, behind the kernels, which of them are on an interim row."""
     kernels, copies, chains = blocks["kernels"], blocks["copies"], blocks["chains"]
     if not kernels and not copies:
         return "every block of a pass is a reference chain: no prefill kernel"
     said = [f"a kernel serves {', '.join(kernels)}" if kernels else "no kernel serves a block"]
+    said += [f"of them on an interim row: {', '.join(pass_interim(blocks))}"] if pass_interim(blocks) else []
     said += [f"a library call over a copy of the weights serves {', '.join(copies)}"] if copies else []
     said += [f"a reference chain serves {', '.join(chains)}"] if chains else []
     return "of a pass " + "; ".join(said)
@@ -328,6 +339,14 @@ def pass_fallbacks(blocks: Optional[Dict[str, List[str]]]) -> List[str]:
     (``Session.pass_blocks``; ``None``: no pass).  While there is one, a time on route ``prompt-pass`` is no figure
     of record."""
     return [] if not blocks else [*blocks["copies"], *blocks["chains"]]
+
+
+def pass_interim(blocks: Optional[Dict[str, List[str]]]) -> List[str]:
+    """The blocks of a prompt pass on an interim row -- a kernel row that stands in until the block has a kernel written
+    for the rows of a pass (``ProviderRow.interim``) -- among ``blocks`` (``None``: no pass).  They are kernel rows and
+    stand in ``blocks["kernels"]`` too; while there is one, a time on route ``prompt-pass`` is no figure of record,
+    as while a block is on a fallback row (``pass_fallbacks``)."""
+    return [] if not blocks else list(blocks.get("interim", ()))
 
 
 class LaunchGraph:
@@ -612,8 +631,11 @@ class RecordedDraft:
 
 
 class StopRule:
-    """When a sequence ends: at one of the end tokens or after ``max_new_tokens``; ``force_tokens`` ignores the end token and
-    runs exactly that many steps (the protocol of a timed run)."""
+    """When a sequence ends: at one of the end tokens or after ``max_new_tokens``.  ``force_tokens`` makes exactly that many
+    new tokens (the protocol of a timed run), and no end token is among them: while a count is forced the end tokens are
+    kept out of the token choice (``end_tokens_out``, which the program hands the sessions of such a run:
+    ``Session(end_tokens_out=)``), so a forced token is the largest logit of the other ids and nothing is decoded past an
+    end token.  Where no count is forced the choice is among every id and an end token ends the sequence."""
 
     def __init__(self, eos_ids: Sequence[int], max_new_tokens: int = 256, force_tokens: Optional[int] = None):
         if max_new_tokens < 1 or (force_tokens is not None and force_tokens < 1):
@@ -624,6 +646,12 @@ class StopRule:
     @property
     def limit(self) -> int:
         return self.force_tokens if self.force_tokens is not None else self.max_new_tokens
+
+    @property
+    def end_tokens_out(self) -> bool:
+        """Whether a run under this rule keeps the end tokens out of its token choice: while a count is forced, and never
+        else."""
+        return self.force_tokens is not None
 
     def ends(self, token: int) -> bool:
         return self.force_tokens is None and int(token) in self.eos_ids
@@ -692,6 +720,7 @@ class Session:
         max_model_len: Optional[int] = None,
         capture: bool = False,
         pass_rows: Optional[int] = None,
+        end_tokens_out: Optional[bool] = None,
     ):
         """``capacity`` is the number of positions (prompt + new tokens) a sequence may reach.  ``checkpoint`` defaults to the
         model's seeded weights.  ``share`` reuses another session's loaded weights (the reference session of the tie-out).
@@ -728,6 +757,15 @@ class Session:
         page of the attention cache to the family's (which it is where the word is left out).  A smaller number feeds
         the prompt in smaller passes by the same rule -- for a GPU that does not hold the working memory of a full
         pass, and for a check that holds a pass of one size against passes of another (``tie_out.pass_size_checks``).
+        ``end_tokens_out``: the model's token choice of this session takes no end token of ``text``, in every step and
+        pass.  The logits that choice reads hold ``-inf`` in the columns of the end tokens (``sampling.without``: one
+        launch of PyTorch's own in front of the choice, the session's and no block's); the logits a step returns and
+        records are the head's, untouched.  A drafter's proposals are not touched: its token choice reads its head's
+        logits as they are, so a proposal may be an end token, which the model's choice never equals and no step keeps.
+        It is what a run that forces its count of new tokens asks for (``StopRule.end_tokens_out``): its tokens then
+        hold no end token.  Left out, a session on shared weights (``share=``) takes it from the session it shares
+        with -- the reference session of a run's checks chooses as that run does -- and any other session chooses
+        among every id, with no launch more.
 
         On a session with a drafter ``capture`` records two launch sequences: the verify step, replayed once per step of
         ``speculate`` behind the drafter's passes -- which are launched from Python, block call by block call --, and the
@@ -840,6 +878,11 @@ class Session:
         self.overrides, self.reference_precision, self.capacity = dict(overrides or {}), reference_precision, int(capacity)
         self.max_model_len = self.capacity if max_model_len is None else max_model_len  # of the run: what a kernel that is told a maximum length is told
         self.checkpoint, self.seed, self.merge_rule, self._share = checkpoint, seed, merge_rule, share
+        #: whether the model's token choice of this session takes no end token: told, or as the session whose weights it runs on
+        self.end_tokens_out = bool(share.end_tokens_out if end_tokens_out is None and share is not None else end_tokens_out)
+        #: of such a session, made by its load: what ``sampling.without`` reads beside the logits of the model's token choice;
+        #: None: that choice reads its logits as they are
+        self.kept_out: Optional[tuple] = None
         self.record_steps = self.capacity if record_steps is None else max(1, min(int(record_steps), self.capacity))
         self.check_kernels = bool(check_kernels) or stack in getattr(model, "checked_stacks", ())
         self.on_demand = on_demand  # the maker of the bf16 copies this session's blocks read and its weights do not hold
@@ -1193,8 +1236,9 @@ class Session:
     def pass_blocks(self) -> Optional[Dict[str, List[str]]]:
         """The blocks of this session's prompt pass by what serves them, as the table of the pass labels them (``served_by`` on
         the full chunk's plan): ``kernels``, ``copies`` -- a library call over a copy of the weights -- and ``chains``,
-        the reference chains.  ``None`` on route ``decode-step``, which has no pass.  What a run says of a prefill
-        kernel before the load is read here, from the plan (``pass_blocks_text``, ``pass_fallbacks``).  It is the full
+        the reference chains -- and ``interim``, the kernels among them on an interim row, where the pass has one.
+        ``None`` on route ``decode-step``, which has no pass.  What a run says of a prefill
+        kernel before the load is read here, from the plan (``pass_blocks_text``, ``pass_fallbacks``, ``pass_interim``).  It is the full
         chunk's list, as the printed table of a pass is the full chunk's: a part of fewer rows can run another row of
         a block, and what served the passes of a prompt is ``fed_blocks``."""
         if self.pass_model is None:
@@ -1812,6 +1856,8 @@ class Session:
             layouts = self._draft_layouts()  # the head's, where a provider multiplies on the listed rows in a layout of its own
             more = {"layouts": layouts} if layouts else {}
             self.draft_weights = self.drafter.load(checkpoint, self.device, self.stages, embedding=self.weights.embedding, **more)
+        if self.end_tokens_out:  # the columns of the end tokens: made here, in front of the warm-up and of every recording
+            self.kept_out = kept_out(self.text.eos_ids, self.model.geometry.vocab, self.device)
         # every kind of step this session runs, then its drafter's passes at their row counts and its drafter's call behind a prompt
         # pass at the rows of a full chunk but the last: each block's compile is a stage named with its rows
         for each, tokens in (*self._kinds(), *reversed(self._draft_kinds()), *self._write_kinds()):
@@ -2564,6 +2610,8 @@ class Session:
         block = (self.plan if self._running is None else self._running)[name]  # of the plan of the step that is running
         if self.on_demand is not None:  # a weight the load kept without a bf16 copy: this session's blocks get one for this call
             operands = self.on_demand.operands(operands)
+        if self.kept_out is not None and name == TOKEN_CHOICE:  # a forced count: the choice reads the logits without the end tokens
+            operands = (without(operands[0], self.kept_out), *operands[1:])
         out = self.tap(name, layer, block, operands) if self.tap is not None else block(*operands)
         if self._call_log is not None:  # a traced step: the call site, and what the adapter says served the call it has just made
             self._call_log.append(census.Call(name, layer, self._rows, *block.serving()))
@@ -2616,6 +2664,8 @@ class Session:
         block = self._running[name]
         if self.on_demand is not None:  # the reference of a run's checks: a bf16 copy for this call where the load kept none
             operands = self.on_demand.operands(operands)
+        if self.kept_out is not None and name == TOKEN_CHOICE:  # a forced count: the first new token is no end token either
+            operands = (without(operands[0], self.kept_out), *operands[1:])
         if self.pass_tap is not None:
             return self.pass_tap(name, layer, block, operands)
         return block(*operands)

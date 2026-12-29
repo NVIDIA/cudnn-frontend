@@ -483,18 +483,25 @@ def _stand_ins(monkeypatch, events, profiler="records", defect=None):
     return dict(factories(), **stand_ins)
 
 
-def _session(monkeypatch, events, sequences=1, capacity=40, watch=False, record_steps=None, **stand_in):
+def _session(monkeypatch, events, sequences=1, capacity=40, watch=False, record_steps=None, ends=None, **stand_in):
     """A loaded session of the tiny geometry on the CPU through the rows of ``fe-cublas``, on the stand-ins of
     :func:`_stand_ins`: ``(session, text)``.  Every decode step of it writes what it ran with into ``events``:
     ``("step", rows of the record, whether a tap is set, whether a call log is open)``.  With ``watch`` the events also
     hold every host read (``"read"``), every reset (``("reset", fresh, recorded)``), every call of the tokenizer
-    (``"encode"``) and every device synchronisation of a stage (``"sync"``)."""
+    (``"encode"``) and every device synchronisation of a stage (``"sync"``).  ``ends``: the end tokens of the text side, and
+    the session keeps them out of its token choice -- the session the program builds for a forced count; left out, the
+    session of the other tests, whose choice is among every id."""
     from model_samples import Session, TextIO, blocks
 
     build = _stand_ins(monkeypatch, events, **stand_in)
     model = _tiny_model()
     text = TextIO.synthetic(model.geometry.vocab)
-    session = Session(model, text, sequences=sequences, stack="fe-cublas", device="cpu", capacity=capacity, check_kernels=True, record_steps=record_steps)
+    kept_out = {}
+    if ends is not None:
+        text.eos_ids, kept_out = tuple(ends), {"end_tokens_out": True}
+    session = Session(
+        model, text, sequences=sequences, stack="fe-cublas", device="cpu", capacity=capacity, check_kernels=True, record_steps=record_steps, **kept_out
+    )
     facts = blocks.DeviceFacts((10, 0), "stated device", 148, 0, 0)
     options = {"reference_precision": "fp64", "device": "cpu", "check_kernels": True}
     session.plan = blocks.plan(model.provider_table, model.regimes, facts, sequences, 1, "fe-cublas", model=model, options=options, factories=build)
@@ -699,6 +706,27 @@ def test_the_mode_on_route_prompt_pass_times_the_route_and_holds_its_passes(monk
     mixed["protocol"]["prompt"]["pass_blocks"] = {"kernels": chains, "copies": [], "chains": []}
     assert first_token(perf.screen(mixed)).endswith(f"(route prompt-pass: 1 pass, 26 tokens; of a pass a kernel serves {', '.join(chains)})")
     assert perf.passes_reason(mixed["protocol"]["prompt"]["pass_blocks"]) == "" and perf.passes_reason(one) == perf.PASS_FALLBACK_ROWS
+    assert perf.interim_reason(mixed["protocol"]["prompt"]["pass_blocks"]) == perf.interim_reason(one) == perf.interim_reason(None) == ""
+    # ... and with a kernel row for every block of which one is an interim row: the line names that block and keeps its last words
+    stood_in = {"kernels": chains, "copies": [], "chains": [], "interim": chains[1:2]}
+    mixed["protocol"]["prompt"]["pass_blocks"] = stood_in
+    named = f"of a pass a kernel serves {', '.join(chains)}; of them on an interim row: {chains[1]}"
+    assert first_token(perf.screen(mixed)).endswith(f"(route prompt-pass: 1 pass, 26 tokens; {named}{caveat}")
+    assert perf.passes_reason(stood_in) == "" and perf.interim_reason(stood_in) == perf.PASS_INTERIM_ROWS == "blocks of a prompt pass on interim rows"
+    # a run whose pass has such a row: no block of the pass on a fallback row, and the run says of itself that its time is no figure of record
+    # -- on its screen, in its file and in the reasons of its class
+    with monkeypatch.context() as patched:
+        patched.setattr(loop, "served_by", lambda plan: stood_in if plan is planned.get(26) else served_by(plan))
+        patched.setattr(loop.Session, "pass_plan", pass_plan)
+        code = sample.main([*arguments, "--perf-report", "interim.json"])
+    shown = capsys.readouterr().err.splitlines()
+    assert code == 0 and shown[-1] == "[00] PASS", "\n".join(shown[-12:])
+    interim = json.loads((tmp_path / "interim.json").read_text())
+    assert interim["protocol"]["prompt"]["pass_blocks"] == stood_in and interim["record"]["class"] == "orientation", interim["record"]
+    assert interim["record"]["reasons"][-1] == perf.PASS_INTERIM_ROWS and perf.PASS_FALLBACK_ROWS not in interim["record"]["reasons"], interim["record"]
+    assert first_token(shown[shown.index("cuDNN Frontend model sample: decode performance report") :]).endswith(
+        f" ms for a 26-token prompt (route prompt-pass: 1 pass, 26 tokens; {named}{caveat}"
+    )
 
     # a prompt of one token: a decode step, no pass -- the pass check judged nothing, and neither the screen nor the file calls that a PASS
     model_samples = importlib.import_module("model_samples")
@@ -901,6 +929,35 @@ def test_the_text_of_a_checkpoint_is_written_once_behind_the_report(monkeypatch,
     assert 271 not in produced
     assert _line(lines, "text out ") == "text out              sequence 0, all 7 new tokens (no end token): goes to stdout after this report"
     assert len(whole.written) == 1 and len(whole.written[0]) >= len(sink.written[0]) and outcome.data["text_path"]["tokens_written"] == 7
+
+
+def test_a_session_that_keeps_the_end_tokens_out_makes_none_and_the_report_says_which_rule_the_run_decoded_under(monkeypatch, tmp_path):
+    """The session the program builds for the mode keeps the end tokens out of its token choice.  Its forced tokens then
+    hold no end token: they are those of a session that ignores the end token up to the first position where that one
+    chose it, and another id there.  The report names the rule the run decoded under -- ``protocol.stop_rule`` and the
+    protocol line of the screen, both read from the session -- and its text path, read from the ids, says that nothing
+    was cut: the whole text is written.  A session that was not told reports the end token as ignored, as before."""
+    from model_samples import perf
+
+    for name in ("ignored", "kept_out"):
+        (tmp_path / name).mkdir()
+    ignored, lines, _, _ = _mode(monkeypatch, tmp_path / "ignored")
+    produced = ignored.produced[0]
+    end = produced[2]
+    at = produced.index(end)
+    assert ignored.data["protocol"]["stop_rule"] == perf.IGNORED == "forced"
+    assert "protocol    warm-up 2 steps | timed 6 steps x 2, end token ignored | launched from Python, not captured" in lines
+
+    outcome, lines, _, sink = _mode(monkeypatch, tmp_path / "kept_out", real=True, eos=[end], ends=[end])
+    made = outcome.produced[0]
+    assert outcome.passed and len(made) == 7, "the forced count is made, and the checks against the reference hold: it chooses the same way"
+    assert end not in made and made[:at] == produced[:at] and made[at] != end, "no end token among the forced tokens"
+    assert outcome.data["protocol"]["stop_rule"] == perf.KEPT_OUT == "forced, end tokens kept out of the token choice"
+    assert "protocol    warm-up 2 steps | timed 6 steps x 2, end tokens kept out | launched from Python, not captured" in lines
+    assert outcome.data["text_path"]["tokens_written"] == 7 and outcome.data["text_path"]["cut_at_an_end_token"] is False
+    assert _line(lines, "text out ") == "text out              sequence 0, all 7 new tokens (no end token): goes to stdout after this report"
+    # the two values of the field, of the plain mode and of the mode with draft tokens alike
+    assert len(sink.written) == 1 and perf.STOP_WORDS == {perf.KEPT_OUT: "end tokens kept out", perf.IGNORED: "end token ignored"}
 
 
 def test_checks_lines_say_what_was_judged(monkeypatch, tmp_path):
@@ -2574,7 +2631,7 @@ def test_perf_flags_refused_before_load(monkeypatch, capsys, tmp_path):
         usage(["--perf", "--stack", "reference"])
         == "--perf times a provider stack and holds it against the reference; --stack reference has no provider to time"
     )
-    fixed = "--perf decodes a fixed count: the first new token and --perf-steps forced steps behind it, the end token ignored; "
+    fixed = "--perf decodes a fixed count: the first new token and --perf-steps forced steps behind it, none of them an end token; "
     assert usage(["--perf", "--force-tokens", "8"]) == fixed + "--force-tokens does not apply beside it"
     assert usage(["--perf", "--model", "x", "--max-tokens", "8"]) == fixed + "--max-tokens does not apply beside it"
     assert usage(["--perf", "--model", "x", "--max-new-tokens", "8"]) == fixed + "--max-new-tokens does not apply beside it"
@@ -2653,7 +2710,7 @@ def test_perf_main_on_cpu(monkeypatch, capsys, tmp_path):
     assert lines[gpu + 1] == "            other compute processes: not observed (nvidia-smi not found)"
     load = r"host load \d+\.\d on \d+ cores?" if hasattr(os, "getloadavg") else "host load not observed"  # read also where the driver cannot be asked
     assert re.fullmatch(r" {12}clocks observed: no \(nvidia-smi not found\) \| " + load, lines[gpu + 2]), lines[gpu + 2]
-    assert "protocol    warm-up 2 steps | timed 6 steps x 2, end token ignored | launched from Python, not captured" in lines[report:]
+    assert "protocol    warm-up 2 steps | timed 6 steps x 2, end tokens kept out | launched from Python, not captured" in lines[report:]
     assert any(line.startswith("text out              sequence 0, 7 tokens (seeded weights: not language): ") for line in lines[report:])
     assert not any(
         line.startswith(("text path ", "first token ", "steps (", "traced pass ", "rate ")) for line in lines
@@ -2744,7 +2801,7 @@ def test_the_session_is_built_for_the_longest_request(monkeypatch, capsys, tmp_p
             protocol = data["protocol"]
             counts = (protocol["warmup_steps"], protocol["timed_steps"], protocol["timed_requests"], protocol["new_tokens_per_request"])
             assert counts == (32, steps, 1, steps + 1), "the counts as they were given: the default warm-up, the timed steps, one new token more"
-            assert f"protocol    warm-up 32 steps | timed {steps} steps x 1, end token ignored | launched from Python, not captured" in lines
+            assert f"protocol    warm-up 32 steps | timed {steps} steps x 1, end tokens kept out | launched from Python, not captured" in lines
             before = next(line for line in lines if line.startswith("[00] performance mode: at most "))
             assert f"one warm-up request of 32 decode steps behind its first new token, 1 timed request of {steps} decode steps each" in before
             requests = data["raw"]["requests"]
@@ -2756,7 +2813,7 @@ def test_the_session_is_built_for_the_longest_request(monkeypatch, capsys, tmp_p
         assert {warmup: capacity for warmup, (_, _, capacity) in runs.items()} == {2: 33, 6: 33, 7: 34, 300: 327}
         small, far = runs[2][0], runs[300][0]
         assert [len(made["t_token_s"]) for made in far["raw"]["requests"]] == [6, 300, 6, 6] and far["protocol"]["warmup_steps"] == 300
-        assert "protocol    warm-up 300 steps | timed 6 steps x 1, end token ignored | launched from Python, not captured" in runs[300][1]
+        assert "protocol    warm-up 300 steps | timed 6 steps x 1, end tokens kept out | launched from Python, not captured" in runs[300][1]
         # ... and nothing a request computes or launches moves with it: the ids of the checked, the timed and the traced request, the
         # kernels of a step, the traced steps and the checks are those of the small session, whatever the warm-up made of the session
         # (of the traced section every entry but tracing's stretch, which stays in the section: a ratio of two host times of the run)
