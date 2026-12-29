@@ -561,8 +561,22 @@ def _can_route_causal_conv1d_bulk(
         return False
 
     try:
-        from cudnn._causal_conv1d_arch import cutedsl_target_requirement_error, is_functional_arch, uses_vec8_schedule
+        from cudnn._causal_conv1d_arch import (
+            INT32_MAX,
+            MAX_BULK_PACKED_SEQUENCES,
+            MAX_BULK_SCALAR_GRID_CHANNELS,
+            MAX_BULK_TOTAL_TOKENS,
+            cutedsl_target_requirement_error,
+            is_functional_arch,
+            uses_vec8_schedule,
+        )
         from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
+
+        total_tokens = batch * tokens
+        if total_tokens > MAX_BULK_TOTAL_TOKENS or channels > MAX_BULK_SCALAR_GRID_CHANNELS:
+            return False
+        if cu_seqlens is not None and (int(cu_seqlens.shape[0]) - 1) > MAX_BULK_PACKED_SEQUENCES:
+            return False
 
         installed, version = cutedsl_state()
         capability = torch.cuda.get_device_capability(x.device)
@@ -572,7 +586,7 @@ def _can_route_causal_conv1d_bulk(
         if cutedsl_target_requirement_error(capability) is not None:
             return False
         needs_backward = torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors)
-        if (needs_backward or not uses_vec8_schedule(capability, channels)) and batch * tokens * row_stride > (1 << 31) - 1:
+        if (needs_backward or not uses_vec8_schedule(capability, channels)) and total_tokens * row_stride > INT32_MAX:
             return False
         return True
     except (AttributeError, ImportError, OSError, RuntimeError):
@@ -669,9 +683,10 @@ def _causal_conv1d_bulk_state_span_supported(
     row_stride = _btd_row_stride_if_supported(x.transpose(1, 2))
     if row_stride is None:
         return False
-    span_limit = (1 << 31) - 1
+    from cudnn._causal_conv1d_arch import INT32_MAX
+
     num_sequences = batch if cu_seqlens is None else int(cu_seqlens.shape[0]) - 1
-    if batch * tokens * row_stride <= span_limit and num_sequences * channels * 4 <= span_limit:
+    if batch * tokens * row_stride <= INT32_MAX and num_sequences * channels * 4 <= INT32_MAX:
         return True
     tensors = (x, weight) + (() if bias is None else (bias,)) + (() if initial_states is None else (initial_states,))
     if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors):

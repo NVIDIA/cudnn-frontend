@@ -904,3 +904,18 @@ def test_causal_conv1d_is_supported_matches_signature_and_native_route_contract(
     assert module.causal_conv1d_is_supported(x_huge_vec8, w_128, activation="silu")
     w_128_grad = w_128.clone().requires_grad_()
     assert not module.causal_conv1d_is_supported(x_huge_vec8, w_128_grad, activation="silu")
+
+    # Independent forward plan limits (total tokens, channels, packed sequences) are also enforced.
+    from cudnn._causal_conv1d_arch import MAX_BULK_PACKED_SEQUENCES, MAX_BULK_SCALAR_GRID_CHANNELS, MAX_BULK_TOTAL_TOKENS
+
+    x_over_tokens = torch.empty((1, MAX_BULK_TOTAL_TOKENS + 1, 8), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice).transpose(1, 2)
+    w_8 = torch.empty((8, 4), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice)
+    assert not module.causal_conv1d_is_supported(x_over_tokens, w_8, activation="silu")
+
+    x_over_channels = torch.empty((1, 1, MAX_BULK_SCALAR_GRID_CHANNELS + 8), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice).transpose(1, 2)
+    w_over_channels = torch.empty((MAX_BULK_SCALAR_GRID_CHANNELS + 8, 4), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice)
+    assert not module.causal_conv1d_is_supported(x_over_channels, w_over_channels, activation="silu")
+
+    cu_over_seqs = torch.empty((MAX_BULK_PACKED_SEQUENCES + 2,), dtype=torch.int32, device="meta").as_subclass(_OnDevice)
+    x_over_seqs = torch.empty((1, 8, 8), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice).transpose(1, 2)
+    assert not module.causal_conv1d_is_supported(x_over_seqs, w_8, activation="silu", cu_seqlens=cu_over_seqs)

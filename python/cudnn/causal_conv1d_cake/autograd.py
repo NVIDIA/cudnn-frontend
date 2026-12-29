@@ -59,7 +59,8 @@ def _get_dense_cu_seqlens(batch: int, tokens: int, device: torch.device) -> torc
         if cached is not None:
             _DENSE_CU_SEQLENS_CACHE.move_to_end(key)
             return cached
-    cu_seqlens = torch.arange(0, (batch + 1) * tokens, tokens, dtype=torch.int32, device=device)
+    with torch.inference_mode(False):
+        cu_seqlens = torch.arange(0, (batch + 1) * tokens, tokens, dtype=torch.int32, device=device)
     with _CACHE_LOCK:
         cached = _DENSE_CU_SEQLENS_CACHE.get(key)
         if cached is not None:

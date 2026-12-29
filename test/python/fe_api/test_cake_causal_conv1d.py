@@ -247,3 +247,19 @@ def test_cake_autograd_caches_plan_and_captures_cuda_graph(torch_cuda):
         torch.testing.assert_close(dw_cap, dw_ref, atol=0, rtol=0)
     finally:
         graph.reset()
+
+    # Dense call under torch.inference_mode() must not poison cached cu_seqlens for later training on the same stream.
+    inf_stream = torch.cuda.Stream()
+    with torch.cuda.stream(inf_stream):
+        x_inf = torch.randn(2, 48, 256, device="cuda", dtype=torch.bfloat16) * 0.25
+        w_inf = torch.randn(256, 4, device="cuda", dtype=torch.bfloat16) * 0.25
+        with torch.inference_mode():
+            y_inf = causal_conv1d(x_inf.transpose(1, 2), w_inf, None, "silu", backend="cake")
+        x_train = x_inf.detach().clone().requires_grad_()
+        w_train = w_inf.detach().clone().requires_grad_()
+        dy_train = torch.randn_like(x_train) * 0.25
+        y_train = causal_conv1d(x_train.transpose(1, 2), w_train, None, "silu", backend="cake")
+        dx_train, dw_train = torch.autograd.grad(y_train, (x_train, w_train), dy_train.transpose(1, 2))
+    inf_stream.synchronize()
+    torch.testing.assert_close(y_train.detach(), y_inf, atol=0, rtol=0)
+    assert dx_train.shape == x_train.shape and dw_train.shape == w_train.shape

@@ -26,6 +26,10 @@ from cudnn._torch_stream import as_torch_stream
 from cudnn.api_base import APIBase, TensorDesc, TupleDict
 from cudnn._causal_conv1d_arch import (
     FUNCTIONAL_COMPUTE_CAPABILITIES,
+    INT32_MAX as _INT32_MAX,
+    MAX_BULK_PACKED_SEQUENCES as _MAX_PACKED_SEQUENCES,
+    MAX_BULK_SCALAR_GRID_CHANNELS as _MAX_SCALAR_GRID_CHANNELS,
+    MAX_BULK_TOTAL_TOKENS as _MAX_TOTAL_TOKENS,
     cutedsl_target_requirement_error,
     is_functional_arch,
     uses_vec8_schedule,
@@ -36,13 +40,6 @@ from cudnn.frost.compiled_cache import compile_cached
 _API_CACHE = OrderedDict()
 _API_CACHE_LOCK = threading.Lock()
 _API_CACHE_CAPACITY = 128
-_INT32_MAX = 2**31 - 1
-# Kernels form ``tile_end = first_token + 16`` in Int32.  Reserve the
-# largest possible tile overrun so that every accepted launch stays defined.
-_MAX_TOTAL_TOKENS = _INT32_MAX - 15
-# Packed kernels use ``(lower + upper) // 2`` during their device-side search.
-_MAX_PACKED_SEQUENCES = _INT32_MAX // 2
-_MAX_SCALAR_GRID_CHANNELS = 256 * 65535
 
 
 @contextmanager
