@@ -414,7 +414,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
     choice, named as one on its row, and it is the block's last row; the two provider keys a pass added to the closed
     list; 421 block calls at the published 64 layers, where a decode step has 485; the rows of every call; and the
     table rendered from the data.  The rows above a chain are kernel rows, on compute capability 10.0 alone, and which
-    of them serves follows the stack, the sequence count and the rows of the pass: the two of the linear-attention
+    of them serves follows the stack, the sequence count and the rows of the pass: the three of the linear-attention
     block in the provider stacks (``test_model_samples_prompt_op.py``); those of the two projections of a
     linear-attention layer -- the decode step's row in front of the graph's first row count (the out-projection's in
     the stack ``native`` alone), the graph from there on in ``native`` and ``fe-entries``

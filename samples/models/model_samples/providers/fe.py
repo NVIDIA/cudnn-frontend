@@ -216,8 +216,9 @@ token pitch and column offset are multiples of 16 bytes (``docs/operations/Linea
 strided views"), and the head counts the row names give that.  Nothing writes the conv's rows behind the conv entry:
 they are a buffer of the call's own, and between that entry and the recurrence stand launches of PyTorch's (the copies
 of the beta and alpha logits, ``cu_seqlens``), which start once every kernel in front of them has ended.  The copy of
-the rows of the pass in front of the conv stays: the conv entry reads contiguous channel-last storage and declines a
-slice of the in-projection's rows.
+the rows of the pass in front of the conv stays: this block calls the conv as the block above does, on channel-last
+storage of the call's own.  The operation also reads token rows that stand at a pitch in a wider buffer, for inference
+(``docs/operations/causal_conv1d/causal_conv1d.md``); neither block hands it such rows.
 
 A provider row says in which form its entry is called (``row.form``: fields of the entry's own form, under the entry's names).
 An adapter passes exactly those to the entry and nothing else that fixes the kernel, so the row is the whole statement;

@@ -600,7 +600,7 @@ def _made_up_run_of_the_row_above(sequences, calls, other):
         (f"the row of {BLOCK}: {KEY},", f"the row of {BLOCK}: {GATES},"),
         (GATE_LINE.format(calls=RECURRENT * len(calls), values=values), _printed_gate_line(RECURRENT * len(calls), values)),
         (": its 2 operations with an engine of their own launched 2 kernels", ": its 3 operations with an engine of their own launched 3 kernels"),
-        ("      1 x 'a_made_up_causal_conv1d_bulk_kernel'", "      1 x 'a_made_up_causal_conv1d_bulk_kernel'\n" + MULTIPLY_KERNEL),
+        ("      1 x 'a_made_up_causal_conv1d_bulk_fwd_kernel'", "      1 x 'a_made_up_causal_conv1d_bulk_fwd_kernel'\n" + MULTIPLY_KERNEL),
     ):
         assert out.count(old) == 1, old
         out = out.replace(old, new)

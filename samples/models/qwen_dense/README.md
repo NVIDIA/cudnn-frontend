@@ -242,7 +242,7 @@ serves ...`):
 [00] first token: a prompt goes through prompt passes (--prompt-route prompt-pass), a part of two tokens or more as one pass: 58 tokens of the default prompt as 58 tokens; every block of a pass is a reference chain: no prefill kernel. No text is written until then; the first token line of the report has the time
 ```
 
-Where a kernel row serves a block of a pass -- the recurrence of a linear-attention layer in the stack `fe-cublas` on
+Where a kernel row serves a block of a pass -- a linear-attention layer in the stack `fe-cublas` on
 compute capability 10.0, at one and at four sequences -- the same words name it instead: `of a pass a kernel serves
 linear_attention.prompt; a reference chain serves add_norm_quantize, projection.fp8.in, ...`.
 
@@ -2713,8 +2713,10 @@ row above with two changes; every other call of it is that row's:
   the keys at byte 4,096 and the values at byte 8,192. The conv's rows are a buffer of the call's own, written by
   the conv's launches alone and read by the recurrence behind launches of PyTorch's own (the copies of the beta and
   alpha logits, `cu_seqlens`), which start when every launch in front of them has ended. The copy of the pass's rows
-  in front of the conv stays: the conv's operation reads contiguous channel-last rows, and the rows of a pass are a
-  column range of the in-projection's.
+  in front of the conv stays: the row calls the conv as the row above does, on contiguous channel-last rows of the
+  call's own, and the rows of a pass are a column range of the in-projection's. The conv's operation also reads token
+  rows that stand at a pitch in a wider buffer, for inference (`docs/operations/causal_conv1d/causal_conv1d.md`);
+  neither row hands it such rows.
 
 The band of the row is the row above's (`gdn_prompt_entries`), part by part. The line `gate values` holds the
 kernel's values to the chain's -- the twin's own function token by token at the decode step's shapes, in the run's
