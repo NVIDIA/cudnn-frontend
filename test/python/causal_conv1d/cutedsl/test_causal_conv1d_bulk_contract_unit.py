@@ -459,7 +459,9 @@ def _pitched_rows(batch, tokens, channels, pitch, column=0):
 def _supported_entry(monkeypatch, x, capability=(10, 0), **samples):
     """The entry for ``x`` and matching operands on a device of ``capability``, with only the device queries scripted."""
 
-    _, api_class, _ = _load_private_backend()
+    # One assignment a name: the helper returns (package, entry class, wrapper) or raises.
+    backend = _load_private_backend()
+    api_class = backend[1]
     import cudnn.causal_conv1d_bulk_sm100.api as api_module
 
     batch, tokens, channels = x.shape
@@ -655,7 +657,10 @@ class _OnDevice(torch.Tensor):
 def _scripted_wrapper(monkeypatch):
     """The wrapper on a host with an empty object cache: the compilations it asks for and the launches it makes are recorded."""
 
-    _, api_class, wrapper = _load_private_backend()
+    # One assignment a name: the helper returns (package, entry class, wrapper) or raises.
+    backend = _load_private_backend()
+    api_class = backend[1]
+    wrapper = backend[2]
     import cudnn.causal_conv1d_bulk_sm100.api as api_module
 
     compiled, launches = [], []
