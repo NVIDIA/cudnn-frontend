@@ -853,6 +853,7 @@ WARM_KINDS = ("stateless", "slots", "decode", "window", "span")
 WARM_LENS = {"decode": [1, 1], "window": [3, 2]}
 WARM_CLASSES = {kind: (kind, None, False) for kind in WARM_KINDS}  # name -> kind, lens, slot rows of the long size
 WARM_CLASSES.update({"slots-long": ("slots", None, True), "stateless-past-8192": ("stateless", [8300], False)})
+WARM_CLASSES["window-long"] = ("window", None, True)
 
 
 def call_operands(model, kind, lens=None, seed=41):
@@ -1026,9 +1027,6 @@ def test_compile_declines_on_the_device_what_the_call_declines():
     short = torch.zeros(3, model.open_chunk.shape[1] - 16, dtype=torch.uint8, device=device)
     cases.append(("slots: open_chunk rows of another size", positional, {**keyword, "open_chunk": short}))
     cases.append(("slots: x is no tensor", [[[0.0]], *positional[1:]], keyword))
-    long = Model(6, 3, device, spec=3, long=True)
-    positional, keyword = call_operands(long, "window")
-    cases.append(("window: slot rows of the long size", positional, keyword))
     positional, keyword = call_operands(model, "stateless")
     cases.append(("stateless: a saved record of another length", positional, {**keyword, "saved": saved_record(6, 78, device)}))
     cases.append(("stateless: saved is no record", positional, {**keyword, "saved": (1, 2)}))
