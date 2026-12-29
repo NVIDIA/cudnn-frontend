@@ -1018,7 +1018,12 @@ def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
     for key in placement.THD_Q1_BEHIND_FAST_BACKEND_KEYS:
         assert key[0] == placement.THD_Q1_FAST_BACKEND_ROWS[key[1]] and key[4:7] == ("q1", "thd", "none"), key
 
-    unsplit = [dict(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=1536) for d in (64, 128) for h_q, h_kv, b in ((32, 8, 64), (32, 32, 32))]
+    # A one-tile cache: a longer one-row D128 GQA cache is halved (test_thd_one_row_short_cache_split_trails_a_fast_backend).
+    unsplit = [
+        dict(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=128 if d == 128 and h_q > h_kv else 1536)
+        for d in (64, 128)
+        for h_q, h_kv, b in ((32, 8, 64), (32, 32, 32))
+    ]
     for cell in unsplit:
         f = _facts(**thd, **cell, backend_lead_engine=fast)
         assert not placement_table._sm100_thd_split(_SM100, f), cell
@@ -1071,6 +1076,31 @@ def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
     assert unsplit_behind_unrun((10, 0), unsplit[0]) and unsplit_behind_unrun((10, 3), cc103[2])
     assert not unsplit_behind_unrun((10, 3), cc103[0]) and not unsplit_behind_unrun((10, 3), cc103[1])
     assert behind(_facts(**thd, **cc103[0], backend_lead_engine=fast, device_cc=(10, 3))), "cc 10.3 D64 GQA trails 9.30.0.39's eng8"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d,h_q,h_kv", [(64, 48, 8), (128, 32, 8)])
+def test_thd_one_row_short_cache_split_trails_a_fast_backend(d, h_q, h_kv):
+    """A one-row launch the row splits only through its short-cache halving trails a fast backend engine past
+    THD_Q1_FAST_BACKEND_SPLIT_MIN_KV too; a launch the wave budget splits at the same cache length keeps the floor's lead."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM100)
+    fast = next(iter(placement.THD_Q1_FAST_BACKEND_ENGINES))
+    floor = placement.THD_Q1_FAST_BACKEND_SPLIT_MIN_KV[(10, 0)]
+    s_kv = 1800  # past the floor, under the overfull halving's 16 KV tiles
+    assert floor <= s_kv < 128 * 2 * heuristics.SM100_THD_SHORT_Q_OVERFULL_MIN_TILES
+    cell = dict(thd=True, padded=True, has_cu_seq_len=True, d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, s_kv=s_kv, backend_lead_engine=fast)
+    short = _facts(**cell, b=48)
+    wave = _facts(**cell, b=2)
+    for f in (short, wave):
+        assert placement_table._sm100_thd_split(_SM100, f)
+    assert placement._thd_q1_behind_fast_backend(short) and placement.place(spec, short) == placement.TRAIL
+    assert not placement._thd_q1_behind_fast_backend(wave)
+    assert heuristics.sm100_q1_short_kv_split(heuristics.sm100_legacy_policy_spec().capabilities, short)
+    assert not heuristics.sm100_q1_short_kv_split(heuristics.sm100_legacy_policy_spec().capabilities, wave)
+    assert not placement._thd_q1_behind_fast_backend(_facts(**{**cell, "backend_lead_engine": fast + 2}, b=48)), "trails a slow engine"
 
 
 @pytest.mark.L0

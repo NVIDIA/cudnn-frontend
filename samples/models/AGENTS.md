@@ -25,6 +25,14 @@ processors, tool-call parsing of the output, automatic choice of a stack or a ro
 for one of them is a row of the table of rule 18 and is refused there by name, never served in part. A field that table
 does not hold is printed as not known and ignored, so a new name for one of them goes into the table.
 
+A forced count is a stop rule, not a filter on the output. While a count of new tokens is forced (`--force-tokens N`, the
+seeded run, the performance mode) the end tokens are kept out of the token choice -- the model's choice, and the same
+way in the reference stack of the checks -- so the forced tokens hold no end token and nothing is decoded past one. It
+has no flag and no field of a request body, it keeps no other id out, and where no count is forced the choice is among
+every id. A drafter's proposals are not touched: one may be an end token, which the model never chooses, so no step
+keeps it. Host tests: `test/python/misc/test_model_samples_stop.py`, and in `test_model_samples_text.py` the program on
+a checkpoint, open-ended to its end token and forced past none.
+
 ## Rules
 
 1. **Run or skip cleanly.** Before any load, check the GPU, the library versions and the free memory for every sequence
@@ -438,7 +446,10 @@ does not hold is printed as not known and ignored, so a new name for one of them
       so (`perf.PASS_FALLBACK_ROWS`): the first kernel row of a pass does not end that, the last fallback row does.
       Nor is such a time a figure of record while a kernel row of a pass is an interim row: the row says so by its
       attribute (`ProviderRow.interim`), never by its words, and the run by a reason of its own
-      (`perf.PASS_INTERIM_ROWS`).
+      (`perf.PASS_INTERIM_ROWS`). That reason is of a pass that ran on the row: a prompt of one token is a decode
+      step, and the lists of a request that ran no pass name no interim row (`Session.fed_blocks`). The rule is the
+      interim row's alone: the three other lists of such a request are the full chunk's, kept for display, so the
+      reason of the fallback rows still follows the full chunk's plan there.
     - A session with a drafter feeds its prompt on the route part by part: in front of every part the drafter's
       pass over the position in front of it (`Session._fill`) -- in front of the prompt pass, which writes its own
       last row into the buffer that row stands in --, behind a pass ONE call of the drafter over the positions of
@@ -548,6 +559,11 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
 - A kernel breaks exact rounding ties its own way (its reciprocal); the twin of such a kernel keeps a bracket. An fp32 sum
   over thousands of products has no bracket: its contract is an interval (fp64 chain with a propagated error bound, terms
   taken from the entry's own suite and held to it by a host test).
+- A twin that returns ONE code of a bracket fails a correct kernel on its ties: a cosine of dequantised rows against
+  that code falls with every tie the kernel rounded the other way, and a row with enough of them is under the bar. Read
+  the bar through the twin's own bracket -- the second code under the twin's block scale, formed without the kernel's
+  output -- and print how many codes were read so; never lower the bar. Detector:
+  `test_the_cosine_of_the_gate_up_reads_the_twins_bracket_at_a_tie` (`test_model_samples_prompt_mlp_head.py`).
 - Fix a rule for codes down to its operation (divide by a scale vs multiply by its reciprocal), name it in the docstring,
   and test it with an element that tells the two apart.
 
@@ -1035,7 +1051,12 @@ rule (`fe.SOURCE_FILES`); an override by key takes the row of the run's stack wh
   (`cpp_launcher.py`), as the stream's is, and so are the module it imports (`_tupledict.py`) and the one beside an
   entry that makes an operand of its launch (`gdn_tickets.py`): a launch that moves out of a hashed file leaves the
   hash until the rule follows it. A rule by names is closed over those names alone: when a file joins the list, walk
-  its module-level imports without the names, and say of the hash which modules it covers.
+  its module-level imports without the names, and say of the hash which modules it covers. A module on that walk
+  joins the list when an edit of it changes what a run launches, and is named beside the rule when it does not: the
+  one kernel module a listed file imports at module level from outside the list hands it the layout of an epilogue
+  that no block of the sample compiles (`quantize_mxfp8.py`). Say of such a module, too, which other listed files
+  import it inside a function and what calls those functions: here two files, for the block-scaled forms of the
+  attention block alone, which the sample does not declare.
 - "Dropped when the checks return" is a sentence about references: hold it with weak references while Python's
   collection of reference cycles is off, break a cycle where it is made (the stage clock is handed the device, not the
   session), and never hide one behind a collection. A census of live objects must not keep them alive: a list of the
@@ -1046,7 +1067,11 @@ rule (`fe.SOURCE_FILES`); an override by key takes the row of the run's stack wh
   step or of its pass size: the hook that judged the call drops it (`release` of the twin, `tie_out._release`), or
   it stays allocated once for every pass size a prompt was fed in. Detector:
   `test_a_judged_call_leaves_no_bracket_of_the_norm_allocated` (`test_model_samples_prompt_norm.py`), on weak
-  references to the tensors the twin formed.
+  references to the tensors the twin formed. What a twin keeps for a bar of a pass is no other case: the second
+  codes of the gate / up's bracket, a byte an element, stayed with the twin behind the comparison, and the cells of
+  the bracket read them there, so none could fail on it. Read such a tensor where the comparison is handed it.
+  Detector: `test_a_judged_call_leaves_no_second_code_of_the_gate_up_allocated`
+  (`test_model_samples_prompt_mlp_head.py`).
 - When a figure moves, read every passage that states it, in every text, and reword the dated ones as sentences of
   their day.
 
