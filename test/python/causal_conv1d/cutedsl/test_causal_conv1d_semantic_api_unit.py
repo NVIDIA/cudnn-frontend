@@ -872,6 +872,39 @@ def test_dense_se_leaves_rows_at_a_pitch_to_the_native_route_that_reads_them_in_
     assert len(ran) == (case != "pitched")
 
 
+@pytest.mark.parametrize("operand", ["x-negative", "x-zero", "weight-negative", "bias-zero", "initial-states-negative"])
+def test_lazy_operands_stay_off_se(monkeypatch, operand):
+    """SE hands its kernels storage, which holds neither a lazy negative view's values nor a zero tensor's."""
+
+    module = _ops_module()
+    x, weight = _native_layout_operands()
+    bias = torch.randn(8, dtype=torch.bfloat16).as_subclass(_OnDevice)
+    initial_states = torch.randn(1, 8, 3, dtype=torch.bfloat16)
+    if operand == "x-negative":
+        x = torch._neg_view(x)
+    elif operand == "x-zero":
+        x = torch._efficientzerotensor((1, 5, 8), dtype=torch.bfloat16).as_subclass(_OnDevice).transpose(1, 2)
+    elif operand == "weight-negative":
+        weight = torch._neg_view(weight)
+    elif operand == "bias-zero":
+        bias = torch._efficientzerotensor((8,), dtype=torch.bfloat16).as_subclass(_OnDevice)
+    else:
+        initial_states = torch._neg_view(initial_states)
+    assert any(t.is_neg() or t._is_zerotensor() for t in (x, weight, bias, initial_states))
+    _device_with_dsl(monkeypatch, module, (10, 0), None)
+    from cudnn.causal_conv1d_se import dense
+
+    ran = []
+    monkeypatch.setattr(dense, "_tuned", lambda *args: True)
+    monkeypatch.setattr(dense, "dense_causal_conv1d", lambda *args: ran.append(args) or torch.empty_like(x))
+    monkeypatch.setattr(module, "_se_packed_operands", lambda *args: ran.append(args))
+
+    if operand != "initial-states-negative":
+        assert module._try_causal_conv1d_se_dense(x, weight, bias, "silu") is None
+    assert module._try_causal_conv1d_se(x, weight, bias, "silu", None, initial_states, True, None) is None
+    assert ran == []
+
+
 def _zero_tensors_like(tensor):
     """Zero tensors (``Tensor._is_zerotensor()``) with the shape, the strides, the dtype and the placement ``tensor`` reports.
     Neither has storage: the data pointer of the first is null, that of the second 16 bytes from null, an aligned address."""

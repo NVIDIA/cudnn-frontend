@@ -313,6 +313,21 @@ def _causal_conv1d_row_pitch(x_btd: Tensor) -> Optional[int]:
     return pitch
 
 
+def _has_lazy_operand(*tensors: Optional[Tensor]) -> bool:
+    """Whether an operand is one PyTorch keeps lazy, which a route that hands a kernel storage must turn away.
+
+    Such a route runs past the dispatcher that resolves these operands. A lazy negative view (Tensor.is_neg()) stores the
+    negation of its values behind the layout, the pitch and the alignment of the tensor it views. A zero tensor
+    (Tensor._is_zerotensor()) has a layout and no storage: its data pointer is an offset from null, which an alignment check
+    passes. No layout check stops either, so both stay off the native and SE routes at every layout, and the library
+    primitive is given their resolved values.
+    """
+
+    if torch.compiler.is_compiling():
+        return False  # Dynamo cannot trace these predicates, so a compiled call is not checked.
+    return any(tensor is not None and (tensor.is_neg() or tensor._is_zerotensor()) for tensor in tensors)
+
+
 def _tensor_plan_signature(tensor: Optional[Tensor]):
     if tensor is None:
         return None
@@ -575,13 +590,7 @@ def _can_route_causal_conv1d_bulk(
         return False
     if cu_seqlens is not None and cu_seqlens.device != x.device:
         return False
-    # The route hands the kernel storage, past the dispatcher that resolves an operand PyTorch keeps lazy. A lazy negative view
-    # (Tensor.is_neg()) stores the negation of its values behind the layout, the pitch and the alignment of the tensor it
-    # views. A zero tensor (Tensor._is_zerotensor()) has a layout and no storage: its data pointer is an offset from null,
-    # which the alignment check passes. No check below would stop either, so both stay off the route at every layout, and the
-    # library primitive is given their resolved values.
-    storage_operands = tensors if cu_seqlens is None else (*tensors, cu_seqlens)
-    if any(tensor.is_neg() or tensor._is_zerotensor() for tensor in storage_operands):
+    if _has_lazy_operand(*tensors, cu_seqlens):
         return False
 
     x_btd = x.transpose(1, 2)
@@ -898,7 +907,7 @@ def _native_declines_training(
 def _try_causal_conv1d_se_dense(x: Tensor, weight: Tensor, bias: Optional[Tensor], activation: str):
     """Run a stateless dense ``auto`` call on dense SE when SE admits it; return None to keep it on another route."""
 
-    if not x.is_cuda or x.ndim != 3 or weight.ndim != 2 or x.shape[1] != weight.shape[0]:
+    if not x.is_cuda or x.ndim != 3 or weight.ndim != 2 or x.shape[1] != weight.shape[0] or _has_lazy_operand(x, weight, bias):
         return None
     # Native reads token rows at a pitch where they stand; dense SE would copy them first.
     x_btd = x.transpose(1, 2)
@@ -941,6 +950,8 @@ def _try_causal_conv1d_se(
     """Run an ``auto`` call on SE when SE admits it; return None to keep it on native."""
 
     if x.ndim != 3 or weight.ndim != 2 or (cu_seqlens is not None and x.shape[0] != 1):
+        return None
+    if _has_lazy_operand(x, weight, bias, cu_seqlens, initial_states, final_states_out):
         return None
     packed = _se_packed_operands(x, cu_seqlens)
     if packed is None:
