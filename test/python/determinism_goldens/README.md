@@ -4,6 +4,56 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 / SM103 / SM107 paged D128 FP8 64-row body: persistent CTAs (2026-12-28 PT)
+
+When a plan's grid runs more than two waves of units of at most 16 KV tiles (`contract.persist_fields`), the paged D128
+per-tensor FP8 swap-AB tile's 64-row body (33-64 packed rows) is persistent: each CTA runs its launch unit, then the units
+cluster launch control hands it, each requested one unit ahead, with its barrier phases, K/V ring and tensor memory running on
+across units. A unit's arithmetic does not depend on the CTA that runs it or on the order. Every other plan, including every
+in-launch reduction, builds the single-unit body; the plan's `implementation_config["persistent"]` names the build.
+
+- `test_body64_persistent_batch_invariance` (`TestFp8ClusterReduce` on cc 10.0 / 10.3, `TestFp8ClusterReduceSm107` on
+  cc 10.7) launches a batch of two and a half waves of CTAs (sequences of 0, 1, 64, 129, 1000, 1536, 2047 and 2048 keys:
+  units of 0 to 16 tiles) and compares every row, byte for byte, with its sequence in a launch of one CTA per unit at the
+  same split; both are checked against the FP64 reference. It relaunches the batch twice while side-stream kernels queued
+  ahead of it hold the SMs. It runs one KV head unsplit, two KV heads at two chunks over two launches (short sequences
+  leave the second chunk empty), and one KV head with a K descale of -2^34 (the exact exponent form and negated scores; O
+  only, compared between launches). It asserts that each batch's plan persists and the one-CTA-per-unit plan does not.
+- `test_body64_persistent_split_index` (L1) runs a persistent plan at 40000 chunks: cluster launch control's chunk index
+  past 32767 must decode to its own, empty KV range.
+- `test_body64_persistent_warm_stress` launches four waves of short units 256 times back to back and 256 times behind a
+  shared-memory overwrite (`warm_stress.py`), against the bytes a launch of one CTA per sequence stores and behind the
+  positive control.
+- With the softmax groups' tile count dropped across units (a scratch control), the batch launch does not pass: the persistent
+  CTAs wait on the wrong barrier phase until the timeout.
+
+| GPU | Runtime | Result |
+|---|---|---|
+| GB200 (cc 10.0, 152 SMs, 1200 W) | cuDNN 9.30.0, Torch 2.13.0+cu130, CUDA 13.0 (cu13 DSL libraries), CuTeDSL 4.9.0 and 4.8.1 | the three persistent tests pass on 4.9.0 and 4.8.1; warm stress 0 of 256 warm and 0 of 256 poisoned launches wrong, control 200 of 200; suite on 4.9.0, two shards: 513 passed, 25 skipped, 1 failed each (`test_native_and_python_frames_agree_over_pages_and_lengths[True / False]`, which fail on develop too: the D256 half tile's host arguments gained a slot the test's expected order lacks) |
+| GB300 (cc 10.3, 152 SMs, 1400 W) | cuDNN 9.30.0, Torch 2.13.0+cu130, CUDA 13.0 (cu13 DSL libraries), CuTeDSL 4.9.0 and 4.8.1 | as GB200: the three tests pass on both versions; warm stress 0 + 0 of 512, control 200 of 200; suite 513 passed, 25 skipped, 1 failed per shard (the same develop failures) |
+| VR200 (cc 10.7, 212 SMs, 2300 W) | cuDNN 9.30.0, Torch 2.13.0+cu130, CUDA 13.0 (cu13 DSL libraries), CuTeDSL 4.9.0 and 4.8.1 | the three tests pass on both versions; warm stress 0 + 0 of 512, control 200 of 200; SM107 subset on 4.9.0, two shards: 54 passed, 10 skipped each |
+
+- **Checked:** every row of a persistent batch against a launch of one CTA per sequence; fixed-batch relaunches with
+  concurrent work; ragged, empty and one-tile units; both exponent forms and both score signs; warm stress; the plan rule
+  on 152 and 212 SMs; the stored bytes of eight one-wave, persistent, split and in-launch cells against develop on each
+  part (identical). The release order of the row exchange and the scheduler responses in the sm_100a and sm_103a SASS
+  (row-exchange loads ahead of the O stores that use them; every response load closed by `MEMBAR.ALL.CTA` and
+  `FENCE.VIEW.ASYNC.S`).
+- **Not run:** compute-sanitizer (racecheck, synccheck, memcheck), for want of an aarch64 build on these parts; the sm_107a
+  SASS (no disassembler at hand decodes it); no golden is recorded for this runtime; the CuTeDSL 4.8.0 floor and the cu12
+  libraries.
+
+```bash
+cd test/python
+# the persistent tests, CuTeDSL 4.9.0 and 4.8.1 (cc 10.0 / 10.3, then cc 10.7)
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k persistent
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fp8_sm107.py -k persistent
+# the suites, CuTeDSL 4.9.0, two shards each
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_fp8_sm100.py sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fp8_sm107.py sdpa/frost/test_flashinfer_shaped_decode_sm107.py \
+  -k "ClusterReduce or wide_d128 or swap_ab or SwapAb or Swap or flashinfer or FlashInfer"
+```
+
 ### GDP `call_invariant` goldens (2026-12-28 PT)
 
 `linear_attention/frost/test_gdp_determinism.py` gains sixteen golden cases for `gated_delta_product(..., call_invariant=True)`
