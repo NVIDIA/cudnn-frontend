@@ -499,6 +499,8 @@ def test_device_resident_scale_rows():
         assert not rows[name].capabilities.device_scale, name
     assert not rows["sdpa_fwd_sm100_bi_multi_q"].capabilities.device_scale
     assert rows["sdpa_fwd_sm100_d256_lookahead"].capabilities.device_scale
+    assert rows["sdpa_fwd_sm107_shared_d256_lookahead"].capabilities.device_scale
+    assert not rows["sdpa_fwd_sm107_bi_lookahead"].capabilities.device_scale
     # The batch-invariant placement derived from the lookahead row keeps a build-time scale.
     bi_lookahead = rows["sdpa_fwd_sm100_bi_lookahead"].capabilities
     assert not bi_lookahead.device_scale
@@ -524,6 +526,8 @@ PAGED_ROWS = {
     "sdpa_fwd_sm90_f16_three_wg": ((90,), 128, "sdpa-fwd-sm90-three-wg", ("decode", "mtp", "prefill"), False),
     # Exact D64 reaches the three-warpgroup body over paged K/V (FlashInfer's D64 batch prefill).
     "sdpa_fwd_sm90_f16_three_wg@d64": ((90,), 64, "sdpa-fwd-sm90-three-wg-d64", ("decode", "prefill"), False),
+    # The SM100 D256 lookahead body as Rubin loads it for paged THD prefill.
+    "sdpa_fwd_sm107_shared_d256_lookahead": ((107,), 256, "sdpa-fwd-sm107-shared-d256-lookahead", ("prefill", "mtp"), False),
 }
 
 
@@ -690,6 +694,8 @@ def test_paged_thd_device_scale(row, case_id):
         ("sdpa_fwd_sm100_d256_lookahead", "prefill", -0.0625),
         ("sdpa_fwd_sm90_f16_three_wg", "decode", -(128**-0.5)),
         ("sdpa_fwd_sm90_f16_three_wg@d64", "prefill", 0.0),
+        ("sdpa_fwd_sm107_shared_d256_lookahead", "mtp", -0.0625),
+        ("sdpa_fwd_sm107_shared_d256_lookahead", "prefill", 0.0),
     ],
     ids=[
         "single_q-decode-negative",
@@ -700,6 +706,8 @@ def test_paged_thd_device_scale(row, case_id):
         "lookahead-prefill-negative",
         "three_wg-decode-negative",
         "three_wg-d64-prefill-zero",
+        "sm107-shared-lookahead-mtp-negative",
+        "sm107-shared-lookahead-prefill-zero",
     ],
 )
 def test_paged_thd_device_scale_determinism(row, case_id, scale):
