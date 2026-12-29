@@ -52,6 +52,7 @@ import cuda.bindings.driver as cuda_driver
 import cutlass
 import cutlass.experimental.cuda as cuda
 import cutlass.cute as cute
+from cutlass.cute.arch.nvvm_wrappers import inline_ptx
 from cudnn.sdpa.fwd.kernels._quantized import _initialize_split_amax
 
 from cutlass.experimental import primitives as prims
@@ -726,6 +727,36 @@ class SM120FusedMultiHeadAttentionForward:
         return q_regs
 
     @cute.jit
+    def store_consumed_result(
+        self,
+        values,
+        count: cutlass.Constexpr[int],
+        scratch,
+        lane,
+        step: cutlass.Constexpr[int] = 1,
+    ):
+        """Consume register-resident fragments before releasing their shared-memory stage (Rule 11).
+
+        Each lane folds its words, reduces across the warp via butterfly shuffles, and lane 0
+        writes one word to this warp's disjoint slot in ``sConsumed`` (keeping ``sX`` exclusively
+        owned by the partial-S exchange and O epilogue). The volatile store prevents the compiler
+        from hoisting the release barrier above the shared-memory loads feeding ``values``.
+        """
+        word = cutlass.Int32(0)
+        for i in cutlass.range_constexpr(0, count, step):
+            word = word + values[i].bitcast(cutlass.Int32)
+        for i in cutlass.range_constexpr(5):
+            word = word + prims.shfl_sync(
+                thread_mask=0xFFFFFFFF,
+                val=word,
+                offset=16 >> i,
+                mask_and_clamp=0x1F,
+                kind=prims.Shfl.BFLY,
+            )
+        if lane == 0:
+            inline_ptx("st.volatile.shared.b32 [{$r0}], {$r1};", read_only_args=[scratch, word])
+
+    @cute.jit
     def load_q_tile(
         self,
         basic_params: SimpleNamespace,
@@ -1191,27 +1222,19 @@ class SM120FusedMultiHeadAttentionForward:
                 )
 
     @cute.jit
-    def exchange_partial_s(
+    def publish_partial_s(
         self,
         basic_params: SimpleNamespace,
         s_regs: cutlass.Array,
     ) -> None:
-        """Sum the two head-dim halves of ``S`` across the warps of a Q slab.
+        """Write this warp's partial ``S`` scores to its own ``sX`` slots.
 
-        Each warp publishes its partial scores in its own ``sX`` slots
-        (``[warp][k_frag][lane][4]``, one 16-byte store per fragment), meets its
-        partner on the slab's named barrier, and adds the partner's slots in
-        place. A second pair barrier completes both partners' reads before
-        either warp reuses the single buffer. The K/V asynchronous-copy
-        handoff does not release generic reads of these score slots.
-
-        :param basic_params: Lane mapping, warp-pair indices, and ``sX``.
-        :param s_regs: This warp's partial QK scores; the full scores on return.
+        Publishing before ``bar_k_consumed`` ensures every ``mma_qk`` K and scale
+        load completes before warp 0 refills ``sK`` and ``sKSF``.
         """
         # sX is Int32 storage; the fp32 partials travel as bit patterns
         # (16-byte stores / loads with a vector bitcast).
         own_base = basic_params.sX.data_ptr() + (basic_params.compute_warp_idx * self.qk_k_frags * 32 + basic_params.lane) * 4
-        partner_base = basic_params.sX.data_ptr() + (basic_params.partner_warp_idx * self.qk_k_frags * 32 + basic_params.lane) * 4
         for k_frag in cutlass.range_constexpr(self.qk_k_frags):
             s_off = k_frag * 4
             (own_base + k_frag * 32 * 4).store(
@@ -1220,12 +1243,33 @@ class SM120FusedMultiHeadAttentionForward:
                 ),
                 alignment=16,
             )
+
+    @cute.jit
+    def combine_partial_s(
+        self,
+        basic_params: SimpleNamespace,
+        s_regs: cutlass.Array,
+    ) -> None:
+        """Meet the slab partner and add its published partial ``S`` scores in place.
+
+        A second pair barrier completes both partners' reads before either warp
+        reuses the single buffer. The K/V asynchronous-copy handoff does not
+        release generic reads of these score slots.
+        """
+        partner_base = basic_params.sX.data_ptr() + (basic_params.partner_warp_idx * self.qk_k_frags * 32 + basic_params.lane) * 4
         prims.barrier_cta_sync(self.bar_pair_base + basic_params.slab, thread_count=self.HEAD_SPLIT * cute.arch.WARP_SIZE)
         for k_frag in cutlass.range_constexpr(self.qk_k_frags):
             s_off = k_frag * 4
             partner = (partner_base + k_frag * 32 * 4).load(count=4, alignment=16).bitcast(cutlass.Float32)
             for i in cutlass.range_constexpr(4):
                 s_regs[s_off + i] = s_regs[s_off + i] + partner[i]
+        # Consume every partner LDS.128 before releasing sX at the second pair barrier.
+        self.store_consumed_result(
+            s_regs,
+            self.qk_k_frags * 4,
+            basic_params.sConsumed.data_ptr() + basic_params.compute_warp_idx,
+            basic_params.lane,
+        )
         # Keep score ownership separate from the K/V copy completion protocol.
         prims.barrier_cta_sync(self.bar_pair_base + basic_params.slab, thread_count=self.HEAD_SPLIT * cute.arch.WARP_SIZE)
 
@@ -1284,6 +1328,9 @@ class SM120FusedMultiHeadAttentionForward:
 
         self.load_k_sf_staged(basic_params, mma_params.k_sf_stage, k_sf)
         s_regs = self.mma_qk(basic_params, mma_params, q_regs, q_sf, k_sf)
+        # Publish before releasing sK so every warp's K and scale loads complete before warp 0 refills sK/sKSF.
+        self.publish_partial_s(basic_params, s_regs)
+        cute.arch.fence_proxy("async.shared", space="cta")
         # Warp 0 waits until every warp has read sK, then issues the next K tile's
         # TMA load while the other warps run softmax.
         if basic_params.compute_warp_idx == 0:
@@ -1308,7 +1355,7 @@ class SM120FusedMultiHeadAttentionForward:
 
         # Full scores combine both head-dim halves. The pair barriers own
         # the shared score slots independently of the V-copy wait above.
-        self.exchange_partial_s(basic_params, s_regs)
+        self.combine_partial_s(basic_params, s_regs)
 
         p_regs = self.online_softmax(
             basic_params,
@@ -1336,6 +1383,14 @@ class SM120FusedMultiHeadAttentionForward:
                 )
             prims.barrier_cta_sync(self.bar_compute_sync, thread_count=self.threads_compute)
         self.mma_pv(basic_params, mma_params, p_regs, kv_sf_row0, v_sf_valid_blocks)
+        self.store_consumed_result(
+            mma_params.o_regs,
+            self.pv_d_frags * 4,
+            basic_params.sConsumed.data_ptr() + basic_params.compute_warp_idx,
+            basic_params.lane,
+            step=4,
+        )
+        cute.arch.fence_proxy("async.shared", space="cta")
         if basic_params.compute_warp_idx == 0:
             prims.barrier_cta_sync(self.bar_v_consumed, thread_count=self.threads_kv_pipeline)
             if kv_tile_idx - 1 >= basic_params.min_kv_tile:
@@ -1456,6 +1511,7 @@ class SM120FusedMultiHeadAttentionForward:
         sK,
         sV,
         sX,
+        sConsumed,
         sVSF,
         sKSF,
         k_tma_mbar,
@@ -1697,6 +1753,7 @@ class SM120FusedMultiHeadAttentionForward:
             k_tma_mbar=k_tma_mbar,
             v_tma_mbar=v_tma_mbar,
             sX=sX,
+            sConsumed=sConsumed,
             compute_warp_idx=compute_warp_idx,
             slab=slab,
             half=half,
@@ -1748,6 +1805,13 @@ class SM120FusedMultiHeadAttentionForward:
             while not prims.mbarrier_try_wait_parity(q_tma_mbar, q_parity):
                 pass
             q_regs = self.load_q_frags_from_smem(basic_params, sKV)
+            self.store_consumed_result(
+                q_regs,
+                self.qk_d_frags * 4,
+                basic_params.sConsumed.data_ptr() + basic_params.compute_warp_idx,
+                basic_params.lane,
+            )
+            cute.arch.fence_proxy("async.shared", space="cta")
             prims.barrier_cta_sync(self.bar_compute_sync, thread_count=self.threads_compute)
 
         # Warp 0 issues the first K/V tile's TMA loads; compute_one_kv_tile
@@ -2163,6 +2227,12 @@ class SM120FusedMultiHeadAttentionForward:
             space=cutlass.AddressSpace.smem,
             alignment=16,
         )
+        sConsumed = cutlass.Array(
+            cutlass.Int32,
+            self.num_compute_warps,
+            space=cutlass.AddressSpace.smem,
+            alignment=16,
+        )
         sVSF = cutlass.Array(
             cutlass.Uint8,
             self.v_sf_smem_bytes,
@@ -2240,6 +2310,7 @@ class SM120FusedMultiHeadAttentionForward:
                     sK,
                     sV,
                     sX,
+                    sConsumed,
                     sVSF,
                     sKSF,
                     k_tma_mbar,
@@ -2302,6 +2373,7 @@ class SM120FusedMultiHeadAttentionForward:
                     sK,
                     sV,
                     sX,
+                    sConsumed,
                     sVSF,
                     sKSF,
                     k_tma_mbar,
