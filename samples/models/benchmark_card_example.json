@@ -1,0 +1,32 @@
+{
+ "format": "model-sample-benchmark-card/1",
+ "name": "example",
+ "prompts": {
+  "sky": {
+   "messages": [{"role": "user", "content": "Why is the sky blue?"}]
+  },
+  "product": {
+   "messages": [{"role": "system", "content": "Answer in one short sentence."},
+                {"role": "user", "content": "What is 17 times 23?"}],
+   "chat_template_kwargs": {"enable_thinking": false}
+  }
+ },
+ "cells": {
+  "plain": {
+   "prompts": ["sky", "product"],
+   "new_tokens": 257,
+   "sampling": "greedy",
+   "draft_tokens": 0,
+   "draft_list": null,
+   "statistic": "sum_of_spans"
+  },
+  "plain-rounds": {
+   "prompts": ["sky", "product"],
+   "new_tokens": 256,
+   "sampling": "greedy",
+   "draft_tokens": 0,
+   "draft_list": null,
+   "statistic": "median_of_medians"
+  }
+ }
+}

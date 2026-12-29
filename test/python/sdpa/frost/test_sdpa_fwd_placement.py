@@ -1003,7 +1003,7 @@ def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
     """Native nonpaged THD with one query row behind a backend engine in THD_Q1_FAST_BACKEND_ENGINES: an unsplit launch in a listed class
     trails, a split one trails only below its device's cache floor and a longer cache never turns its trail back into a lead. Behind
     any other engine, paged, with more query rows, or on another device, the predicate stays out of the way, except behind an eng10 a
-    cc 10.0 backend cannot run, where it trails split launches as behind eng8 and unsplit ones in their own listed classes."""
+    cc 10.0 / 10.3 backend cannot run, where it trails split launches as behind eng8 and unsplit ones in their own listed classes."""
     from cudnn.sdpa import placement_table
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -1018,7 +1018,12 @@ def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
     for key in placement.THD_Q1_BEHIND_FAST_BACKEND_KEYS:
         assert key[0] == placement.THD_Q1_FAST_BACKEND_ROWS[key[1]] and key[4:7] == ("q1", "thd", "none"), key
 
-    unsplit = [dict(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=1536) for d in (64, 128) for h_q, h_kv, b in ((32, 8, 64), (32, 32, 32))]
+    # A one-tile cache: a longer one-row D128 GQA cache is halved (test_thd_one_row_short_cache_split_trails_a_fast_backend).
+    unsplit = [
+        dict(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=128 if d == 128 and h_q > h_kv else 1536)
+        for d in (64, 128)
+        for h_q, h_kv, b in ((32, 8, 64), (32, 32, 32))
+    ]
     for cell in unsplit:
         f = _facts(**thd, **cell, backend_lead_engine=fast)
         assert not placement_table._sm100_thd_split(_SM100, f), cell
@@ -1042,23 +1047,63 @@ def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
     assert row[kvs.index(floor - 1)] and not row[kvs.index(floor)]
     assert not behind(_facts(**thd, **split, s_kv=1024, device_cc=(10, 3))), "a device without a measured floor trails a split launch"
 
-    # A backend before THD_Q1_ENG10_RUNS_SINCE ranks eng10 first but runs eng8: on cc 10.0 a split launch places as behind eng8 and an
-    # unsplit one trails only in its own listed classes; from that backend on (and on other devices) an eng10 lead places as before.
+    # A backend before THD_Q1_ENG10_RUNS_SINCE ranks eng10 first on cc 10.0 and cc 10.3 but runs eng8: there a split launch places as
+    # behind eng8 and an unsplit one trails in its own listed classes; from that backend on, and on cc 10.7, an eng10 lead places as before.
     for key in placement.THD_Q1_BEHIND_UNRUN_ENG10_KEYS:
-        assert key[1] == (10, 0) and key[0] == placement.THD_Q1_FAST_BACKEND_ROWS[key[1]] and key[4:7] == ("q1", "thd", "none"), key
+        assert key[0] == placement.THD_Q1_FAST_BACKEND_ROWS[key[1]] and key[4:7] == ("q1", "thd", "none"), key
+    cc103 = [dict(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv) for d in (64, 128) for h_q, h_kv, b, s_kv in ((64, 4, 48, 6144), (64, 64, 24, 1536))]
+    cells = [(cc, c) for cc in ((10, 0), (10, 3)) for c in unsplit + cc103 + [dict(split, s_kv=s) for s in kvs]]
     version[0] = since - 1
-    for cell in unsplit + [dict(split, s_kv=s) for s in kvs]:
+    for cc, cell in cells:
         cell = {k: v for k, v in cell.items() if k != "backend_lead_engine"}
-        f = _facts(**thd, **cell, backend_lead_engine=10)
+        f = _facts(**thd, **cell, backend_lead_engine=10, device_cc=cc)
         if placement_table._sm100_thd_split(_SM100, f):
-            expected = behind(_facts(**thd, **cell, backend_lead_engine=fast))
+            expected = behind(_facts(**thd, **cell, backend_lead_engine=fast, device_cc=cc))
         else:
             expected = placement_table.class_key(_SM100, f) in placement.THD_Q1_BEHIND_UNRUN_ENG10_KEYS
-        assert behind(f) == expected, cell
-        assert not behind(_facts(**thd, **cell, backend_lead_engine=10, device_cc=(10, 3))), f"{cell}: cc 10.3 reads the version"
+        assert behind(f) == expected, f"{cell} on {cc}"
+        assert not behind(_facts(**thd, **cell, backend_lead_engine=10, device_cc=(10, 7))), f"{cell}: cc 10.7 reads the version"
         version[0] = since
-        assert not behind(_facts(**thd, **cell, backend_lead_engine=10)), f"{cell}: trails an eng10 the backend runs"
+        assert not behind(f), f"{cell} on {cc}: trails an eng10 the backend runs"
         version[0] = since - 1
+
+    # The measured verdicts behind the older eng8: cc 10.0 D64 GQA and cc 10.3 D128 GQA unsplit trail it, cc 10.3 D64 GQA / MHA keep FROST.
+    def unsplit_behind_unrun(cc, cell):
+        f = _facts(**thd, **cell, backend_lead_engine=10, device_cc=cc)
+        assert not placement_table._sm100_thd_split(_SM100, f), (cc, cell)
+        return behind(f)
+
+    assert unsplit_behind_unrun((10, 0), unsplit[0]) and unsplit_behind_unrun((10, 3), cc103[2])
+    assert not unsplit_behind_unrun((10, 3), cc103[0]) and not unsplit_behind_unrun((10, 3), cc103[1])
+    assert behind(_facts(**thd, **cc103[0], backend_lead_engine=fast, device_cc=(10, 3))), "cc 10.3 D64 GQA trails 9.30.0.39's eng8"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d,h_q,h_kv", [(64, 48, 8), (128, 32, 8)])
+def test_thd_one_row_short_cache_split_trails_a_fast_backend(d, h_q, h_kv, monkeypatch):
+    """A one-row launch the row splits only through its short-cache halving trails a fast backend engine past
+    THD_Q1_FAST_BACKEND_SPLIT_MIN_KV too; a launch the wave budget splits at the same cache length keeps the floor's lead."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    # A backend that runs the eng10 it ranks, so eng10 below stands for a slow engine whatever backend the suite loads.
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: placement.THD_Q1_ENG10_RUNS_SINCE)
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM100)
+    fast = next(iter(placement.THD_Q1_FAST_BACKEND_ENGINES))
+    floor = placement.THD_Q1_FAST_BACKEND_SPLIT_MIN_KV[(10, 0)]
+    s_kv = 1800  # past the floor, under the overfull halving's 16 KV tiles
+    assert floor <= s_kv < 128 * 2 * heuristics.SM100_THD_SHORT_Q_OVERFULL_MIN_TILES
+    cell = dict(thd=True, padded=True, has_cu_seq_len=True, d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, s_kv=s_kv, backend_lead_engine=fast)
+    short = _facts(**cell, b=48)
+    wave = _facts(**cell, b=2)
+    for f in (short, wave):
+        assert placement_table._sm100_thd_split(_SM100, f)
+    assert placement._thd_q1_behind_fast_backend(short) and placement.place(spec, short) == placement.TRAIL
+    assert not placement._thd_q1_behind_fast_backend(wave)
+    assert heuristics.sm100_q1_short_kv_split(heuristics.sm100_legacy_policy_spec().capabilities, short)
+    assert not heuristics.sm100_q1_short_kv_split(heuristics.sm100_legacy_policy_spec().capabilities, wave)
+    assert not placement._thd_q1_behind_fast_backend(_facts(**{**cell, "backend_lead_engine": fast + 2}, b=48)), "trails a slow engine"
 
 
 @pytest.mark.L0
