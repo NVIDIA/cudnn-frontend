@@ -573,11 +573,12 @@ def test_public_causal_conv1d_deterministic_with_bias_dense_and_packed(packed):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_public_causal_conv1d_training_cache_reuses_padded_b1_with_different_batch_strides():
+def test_public_causal_conv1d_training_cache_reuses_padded_b1_with_different_batch_strides(monkeypatch):
     capability = torch.cuda.get_device_capability()
     if not is_functional_arch(capability):
         pytest.skip(f"unsupported compute capability {capability}")
 
+    from cudnn.causal_conv1d_bulk_sm100.autograd import CausalConv1dBulkAutogradPrototype
     from cudnn.ops.causal_conv1d import causal_conv1d
 
     generator = torch.Generator(device="cuda").manual_seed(20260915)
@@ -592,12 +593,26 @@ def test_public_causal_conv1d_training_cache_reuses_padded_b1_with_different_bat
     x_b = parent_b[:, :128, 64:576].transpose(1, 2)
     assert x_a.stride(0) != x_b.stride(0)
 
+    seen_inputs = []
+    orig_call = CausalConv1dBulkAutogradPrototype.__call__
+
+    def record_call(self, x, *args, **kwargs):
+        seen_inputs.append((tuple(x.stride()), x.storage_offset(), x.data_ptr()))
+        return orig_call(self, x, *args, **kwargs)
+
+    monkeypatch.setattr(CausalConv1dBulkAutogradPrototype, "__call__", record_call)
+
     y_a = causal_conv1d(x_a, weight, activation="silu")
     y_a.backward(dy_bdt)
     weight.grad = None
 
     y_b = causal_conv1d(x_b, weight, activation="silu")
     y_b.backward(dy_bdt)
+
+    assert seen_inputs == [
+        (tuple(x_a.transpose(1, 2).stride()), x_a.storage_offset(), x_a.data_ptr()),
+        (tuple(x_b.transpose(1, 2).stride()), x_b.storage_offset(), x_b.data_ptr()),
+    ]
 
     ref_x = parent_b.detach()[:, :128, 64:576].contiguous().float().requires_grad_()
     ref_w = weight.detach().float().requires_grad_()

@@ -463,19 +463,12 @@ def _run_causal_conv1d_bulk_backend(
 
     from cudnn.causal_conv1d_bulk_sm100.autograd import row_major_view
 
-    # The route admits any contiguous [B, T, D] view; the backend checks exact row-major strides (T == 1 or D == 1 leaves one free).
-    # It also admits rows that stand at a pitch. Flattening those would copy them, so they keep their storage and get the exact
-    # strides (T * P, P, 1) the backend compares (B == 1 leaves the batch stride free).
-    row_pitch = None if x_btd.is_contiguous() else _btd_row_stride_if_supported(x_btd)
-    if row_pitch is None:
-        x_btd = row_major_view(x_btd)
-    else:
-        pitched_stride = (x_btd.shape[1] * row_pitch, row_pitch, 1)
-        if tuple(x_btd.stride()) != pitched_stride:
-            x_btd = x_btd.as_strided(x_btd.shape, pitched_stride)
     if initial_state is not None:
         initial_state = row_major_view(initial_state)
     if _causal_conv1d_native_route(x_btd, weight, bias, initial_state) == "native-autograd":
+        # Keep validated pitched views untouched on the autograd path so PyTorch does
+        # not attach an AsStridedBackward node that allocates a temporary padded buffer.
+        x_btd = row_major_view(x_btd)
         backend = _get_causal_conv1d_training_backend(
             x_btd,
             weight,
@@ -496,6 +489,17 @@ def _run_causal_conv1d_bulk_backend(
         if output_final_state:
             return result["output_tensor"], result["final_state_tensor"]
         return result
+
+    # The route admits any contiguous [B, T, D] view; the inference backend checks exact row-major strides (T == 1 or D == 1 leaves one free).
+    # It also admits rows that stand at a pitch. Flattening those would copy them, so they keep their storage and get the exact
+    # strides (T * P, P, 1) on the inference route (B == 1 leaves the batch stride free).
+    row_pitch = None if x_btd.is_contiguous() else _btd_row_stride_if_supported(x_btd)
+    if row_pitch is None:
+        x_btd = row_major_view(x_btd)
+    else:
+        pitched_stride = (x_btd.shape[1] * row_pitch, row_pitch, 1)
+        if tuple(x_btd.stride()) != pitched_stride:
+            x_btd = x_btd.as_strided(x_btd.shape, pitched_stride)
 
     from cudnn.causal_conv1d_bulk_sm100.api import (
         causal_conv1d_bulk_fwd_wrapper_sm100 as _forward_backend,

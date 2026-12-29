@@ -1213,6 +1213,36 @@ def test_bulk_routing_accepts_aligned_padded_btd_slices_and_keys_on_row_stride(m
     assert key_padded != key_contig
 
 
+def test_pitched_b1_training_view_preserves_original_stride_without_as_strided_grad_node(monkeypatch):
+    module = _ops_module()
+    _device_with_dsl(monkeypatch, module, (10, 3), None)
+
+    parent = torch.randn(1, 32, 64, dtype=torch.bfloat16).requires_grad_()
+    x_bdt = parent[:, :16, 16:48].as_subclass(_OnDevice).transpose(1, 2)
+    weight = torch.randn(32, 4, dtype=torch.bfloat16).as_subclass(_OnDevice).requires_grad_()
+    expected_stride = tuple(x_bdt.transpose(1, 2).stride())
+    assert expected_stride == (32 * 64, 64, 1)
+
+    seen = []
+
+    def fake_training_backend(*args, **kwargs):
+        def run(x_in, w_in, cu_in, *, bias=None, initial_state=None, output_final_state=False):
+            seen.append(x_in)
+            return torch.empty(x_in.shape, dtype=x_in.dtype)
+
+        return run
+
+    monkeypatch.setattr(module, "_get_causal_conv1d_training_backend", fake_training_backend)
+
+    output = module.causal_conv1d(x_bdt, weight, activation="silu")
+    assert tuple(output.shape) == tuple(x_bdt.shape)
+    assert len(seen) == 1
+    assert tuple(seen[0].stride()) == expected_stride
+    assert seen[0].storage_offset() == x_bdt.storage_offset()
+    assert seen[0].data_ptr() == x_bdt.data_ptr()
+    assert seen[0].grad_fn is not None and "AsStrided" not in type(seen[0].grad_fn).__name__
+
+
 def test_causal_conv1d_is_supported_matches_signature_and_native_route_contract(monkeypatch):
     module = _ops_module()
     assert inspect.signature(module.causal_conv1d_is_supported).parameters == inspect.signature(module.causal_conv1d).parameters
