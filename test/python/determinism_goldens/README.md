@@ -3121,6 +3121,23 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/moe/cutedsl/goldens" CUBLAS_WORKSPACE_CONFIG=:40
     python -m pytest -n0 -q -rs -m 'L0 or L1' moe/cutedsl/ -k 'mxfp4_bf16 and not flashinfer'
 ```
 
+### Recurrent KDA host offsets and slots (2026-12-28)
+
+The [forward suite](../linear_attention/batch_invariant/test_batch_invariant_recurrent_kda.py) compares BF16 prefill rows, FP32 boundary states, the next decode row and the updated pool byte for byte against device-only calls. It covers host-only inputs, conflicting device values, default and reordered slots, and packed lengths (16, 32), (15, 17), (33, 7) and (401, 409). The captured decode replays changed tokens with a stale host offset hint. Stateless forward and speculative verification also ignore a paired hint. Invalid host metadata is rejected before updating the pool.
+
+Tested on one SM100 with the host metadata change based on `8996dfb6d`, cuDNN 9.26.0, PyTorch 2.15.0+cu132, CuTe DSL 4.8.1 and CUDA 13.4 compilation. No goldens changed. SM103 and SM107 remain unverified for this change. This class has no backward API.
+
+```bash
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+export CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+suite=linear_attention/batch_invariant/test_batch_invariant_recurrent_kda.py
+python -m pytest "$suite" -m L0 -q -rs
+# 25 passed in 23.09s
+python -m pytest "$suite" -m 'L0 or L1' -q -rs --tb=short
+# 29 passed in 48.51s, including the 25 L0 cases
+```
+
 ### Batch-invariant recurrent KDA forward (`kda.bf16.c16`, 2026-12-13)
 
 The [recurrent KDA batch-invariant suite](../linear_attention/batch_invariant/test_batch_invariant_recurrent_kda.py) and [Lean 4 conformance model](../linear_attention/batch_invariant/test_recurrent_kda_lean.py) exercise `cudnn.ops.kimi_delta_attention_forward`, `kimi_delta_attention_extend_forward` and `kimi_delta_attention_verify_forward` with `batch_invariant=True`, `kimi_delta_attention_accept_tokens`, and `kimi_delta_attention_reset_state` across full-sequence prefill, chunked prefill (cut at multiples of 16 tokens), single-token decode, multi-token open-chunk extend (`T < 32` single launch and `T >= 32`), speculative multi-token verify/accept (`1 <= T <= 16` with zero, partial, and full token acceptance across chunk boundaries), and stateless training-forward execution (`initial_state=None`, `checkpoint_every_n_tokens=16` in BF16 and FP32). Class `kda.bf16.c16` is forward-only by contract; backward gradients are not exposed.

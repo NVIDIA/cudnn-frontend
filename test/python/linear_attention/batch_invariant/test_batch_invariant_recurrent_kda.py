@@ -622,6 +622,109 @@ def test_stateless_forward_and_checkpoints_match_pool(ckpt_dtype: torch.dtype):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("lens", [(16, 32), (15, 17), (33, 7), (401, 409)])
+def test_host_metadata_prefill_and_decode(lens):
+    """Host-only and conflicting device metadata agree with the device-only reference, including the next step."""
+    _skip_if_unsupported_device()
+    h = 16
+    p = make_params(h)
+    slots = [3, 1]
+    seqs = [make_seq(n + 1, h, 901 + i) for i, n in enumerate(lens)]
+    pieces = [slice_seq(s, 0, n) for s, n in zip(seqs, lens, strict=True)]
+    args = [torch.cat([s[key] for s in pieces])[None] for key in KEYS]
+    tokens = gather_tokens(seqs, lens)
+    decode = [tokens[key][None] for key in KEYS]
+    ref_pool = new_pool(seqs, slots)
+    ref = bi_prefill(pieces, ref_pool, slots, p)
+    boundary = ref_pool.clone()
+    step = bi_decode(tokens, ref_pool, slots, p)
+    stale = dict(cu_seqlens=torch.tensor([0, 1, 2], device="cuda"), ssm_state_indices=torch.tensor([0, 0], dtype=torch.int32, device="cuda"))
+    offsets = (0, lens[0], sum(lens))
+    op = cudnn.ops.kimi_delta_attention_forward
+    for extra in ({}, stale):
+        pool = new_pool(seqs, slots)
+        kw = dict(
+            batch_invariant=True, initial_state=pool, output_final_state=True, ssm_state_indices_host=torch.tensor(slots, dtype=torch.int32), **p, **extra
+        )
+        # Warm the entry and its kernels before checking for any device-to-host wait.
+        op(*args, cu_seqlens_host=offsets, **kw)
+        pool.copy_(new_pool(seqs, slots))
+        prev = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            got = op(*args, cu_seqlens_host=torch.tensor(offsets, dtype=torch.int64, device="cpu"), **kw)
+            after_prefill = pool.clone()
+            row = op(*decode, cu_seqlens_host=[0, 1, 2], **kw)
+        finally:
+            torch.cuda.set_sync_debug_mode(prev)
+        assert got["final_state"] is pool and row["final_state"] is pool
+        assert_bitwise(
+            {"rows": got["output"][0], "boundary": after_prefill, "step": row["output"][0], "pool": pool},
+            {"rows": ref, "boundary": boundary, "step": step, "pool": ref_pool},
+        )
+
+
+@pytest.mark.L0
+def test_host_metadata_default_slots_and_batched_inputs():
+    _skip_if_unsupported_device()
+    p = make_params(16)
+    seqs = [make_seq(16, 16, 912 + i) for i in range(2)]
+    op = cudnn.ops.kimi_delta_attention_forward
+    for slots in ([0, 1], [2, 0]):
+        ref_pool = new_pool(seqs, slots)
+        ref = bi_prefill(seqs, ref_pool, slots, p)
+        pool = new_pool(seqs, slots)
+        if slots == [0, 1]:
+            args = [torch.cat([s[k] for s in seqs])[None] for k in KEYS]
+            kw = dict(cu_seqlens_host=[0, 16, 32])
+        else:
+            args = [torch.stack([s[k] for s in seqs]) for k in KEYS]
+            kw = dict(ssm_state_indices_host=slots)
+        prev = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            out = op(*args, initial_state=pool, batch_invariant=True, **kw, **p)
+        finally:
+            torch.cuda.set_sync_debug_mode(prev)
+        assert_bitwise({"rows": out["output"].reshape_as(ref), "pool": pool}, {"rows": ref, "pool": ref_pool})
+
+
+@pytest.mark.L0
+def test_host_metadata_validation_before_pool_update():
+    _skip_if_unsupported_device()
+    p = make_params(16)
+    seq = make_seq(4, 16, 925)
+    pool = new_pool([seq], [0])
+    before = pool.clone()
+    args = [seq[key][None] for key in KEYS]
+    op = cudnn.ops.kimi_delta_attention_forward
+    cu = torch.tensor([0, 2, 4], dtype=torch.int64, device="cuda")
+    kw = dict(batch_invariant=True, cu_seqlens=cu, **p)
+    for bad in ([0, 4], [0, 2, 3], [0, 4, 4], [False, 2, 4], [0, 2.0, 4], cu, torch.tensor([[0, 2, 4]]), torch.tensor([0, 2, 4], dtype=torch.int16)):
+        with pytest.raises(ValueError, match="cu_seqlens"):
+            op(*args, initial_state=pool, cu_seqlens_host=bad, **kw)
+    for bad in ([0], [1, 1], [-1, 0], [0, len(pool)], [0, True], cu[:2]):
+        with pytest.raises(ValueError, match="ssm_state_indices"):
+            op(*args, initial_state=pool, ssm_state_indices_host=bad, **kw)
+    with pytest.raises(ValueError, match="ssm_state_indices"):
+        op(*args, initial_state=pool, ssm_state_indices=cu[:1], ssm_state_indices_host=[0, 1], **kw)
+    for state in (dict(initial_state=None), dict(initial_state=pool, num_spec_tokens=1)):
+        with pytest.raises(ValueError, match="ssm_state_indices_host"):
+            op(*args, ssm_state_indices_host=[0, 1], **state, **kw)
+        with pytest.raises(ValueError, match="cu_seqlens_host"):
+            op(*args, cu_seqlens_host=[0, 2, 4], batch_invariant=True, **state, **p)
+    assert_bitwise({"pool": pool}, {"pool": before})
+
+    # A paired offset hint is never inspected by stateless or speculative calls.
+    def run(spec, **extra):
+        state = dict(initial_state=before.clone(), num_spec_tokens=1) if spec else {}
+        return op(*args, **state, **kw, **extra)["output"]
+
+    for spec in (False, True):
+        assert_bitwise({"rows": run(spec, cu_seqlens_host=[-1])}, {"rows": run(spec)})
+
+
+@pytest.mark.L0
 def test_cuda_graph_capture_no_sync_no_alloc_and_side_stream_ordering():
     """Decode, extend (T < 32), and verify capture without host sync or allocations, and reset graph cleanly."""
     _skip_if_unsupported_device()
@@ -651,7 +754,7 @@ def test_cuda_graph_capture_no_sync_no_alloc_and_side_stream_ordering():
     static = {key: t[None].clone() for key, t in gather_tokens(seqs, [1, 1, 1]).items()}
     out_buf = torch.empty_like(static["v"])
 
-    def step():
+    def step(offsets=cu, **metadata):
         return cudnn.ops.kimi_delta_attention_forward(
             static["q"],
             static["k"],
@@ -661,8 +764,9 @@ def test_cuda_graph_capture_no_sync_no_alloc_and_side_stream_ordering():
             batch_invariant=True,
             initial_state=pool,
             ssm_state_indices=ids,
-            cu_seqlens=cu,
+            cu_seqlens=offsets,
             output=out_buf,
+            **metadata,
             **p,
         )["output"]
 
@@ -691,7 +795,11 @@ def test_cuda_graph_capture_no_sync_no_alloc_and_side_stream_ordering():
             prev_mode = torch.cuda.get_sync_debug_mode()
             torch.cuda.set_sync_debug_mode("error")
             try:
-                step()
+                with pytest.raises(ValueError, match="ssm_state_indices_host"):
+                    step(ssm_state_indices_host=[2, 1, 0])
+                with pytest.raises(ValueError, match="cu_seqlens_host"):
+                    step(offsets=None, cu_seqlens_host=[0, 1, 2, 3])
+                step(cu_seqlens_host=[-1])
             finally:
                 torch.cuda.set_sync_debug_mode(prev_mode)
             assert torch.cuda.memory_stats()["allocation.all.allocated"] == alloc_cap_before
