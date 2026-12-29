@@ -368,6 +368,12 @@ class MoEWeightsFp4:
             return MXFP4_GEMM2_CHAIN
         return GEMM2_STATIC_CHAIN if self.static else GEMM2_CHAIN
 
+    def restore_weights(self, *, gate_first=False, inplace=False):
+        """Return linear fc1, fc2 and block_scales. FC2 is shared. In-place restoration consumes the packed FC1."""
+        from ._checkpoint import restore
+
+        return restore(self.w1, self.w2, self.gated, gate_first, inplace, self.pair, (self.w1_sf, self.w2_sf))
+
     def view(self) -> Dict[str, object]:
         """The weight view a :class:`flashinfer.fused_moe.MoEWeightPack` stores for the backend (``quant`` names the pair:
         the pairs share the view key; ``intermediate`` names the intermediate's class for every pair, the MX pairs' being

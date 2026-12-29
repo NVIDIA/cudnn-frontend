@@ -180,6 +180,12 @@ class MoEWeightsE4M3:
         """GEMM1's chain: the gated or the ungated activation's fused e4m3 quantization, with the parameters."""
         return Fp8Chain("glu" if self.gated else "act", self.act, "e4m3", self.params, True)
 
+    def restore_weights(self, *, gate_first=False, inplace=False):
+        """Return linear fc1 and fc2. FC2 is shared. In-place restoration consumes the packed FC1."""
+        from ._checkpoint import restore
+
+        return restore(self.w1q, self.w2q, self.gated, gate_first, inplace)
+
     def view(self) -> Dict[str, Any]:
         """The weight view a :class:`flashinfer.fused_moe.MoEWeightPack` stores for this backend."""
         return {

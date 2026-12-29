@@ -4,6 +4,25 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### Prequantized batch-invariant routed MoE weights on SM100 (2026-12-28 PT)
+
+`ops.moe_prepare_weights` loads linear or already prepared weights for the existing forward-only
+per-tensor FP8, NVFP4 (per-token and static intermediate), MXFP4 and MXFP4 with MXFP8 activation recipes.
+No kernel arithmetic or golden record changes. Backward remains unsupported. SM103 and SM107 are unverified.
+
+On SM100 (148 SMs), torch 2.15.0+cu132, CUDA driver 13030, cuDNN 9.26 and CuTe DSL 4.8.1,
+`test_checkpoint_reload` compared the original pack and the restored and reloaded tensors byte for byte.
+For each recipe it compared four forward executions with concurrent stream work and a reordered subset with a duplicate token
+against the floating-weight preparation path (137 tokens, four experts, top two, H=I=128).
+`test_current_stream_and_cuda_graph` also verified that graph replay uses a second set of experts loaded into the original buffers.
+All five `test_checkpoint_flashinfer_parity` cases matched the FlashInfer `b2d7494ee` weight and scale bytes.
+
+From `test/python`, run `python -m pytest moe/cutedsl/test_batch_invariant_moe.py -m L0 -k 'checkpoint_reload or checkpoint_flashinfer_parity or current_stream_and_cuda_graph'`
+and `python -m pytest moe/cutedsl/test_moe_checkpoint.py -m cpu_only_test`.
+The 19 CPU cases cover both gate orders and ungated experts, the inverse permutation, padding and invalid reloads.
+The existing W4A16 identity case has no committed record for runtime `7a2f74b324cc8da1`.
+It matched a separate recording made on the unmodified `ffa0c0279` base and the input and output hashes in `aa6120c0182e69f6`.
+
 ### GDP `call_invariant` goldens (2026-12-28 PT)
 
 `linear_attention/frost/test_gdp_determinism.py` gains sixteen golden cases for `gated_delta_product(..., call_invariant=True)`
