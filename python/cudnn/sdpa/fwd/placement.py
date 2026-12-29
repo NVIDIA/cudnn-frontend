@@ -1578,6 +1578,8 @@ def place(spec, facts, knobs=None) -> str:
         return LEAD
     if _sm80_dense_override_leads(spec, facts):
         return LEAD
+    if _device_scale_leads(spec, facts):
+        return LEAD
     if _runtime_scale_behind_backend(spec, facts):
         return TRAIL
     if _sm107_divisor_lead(spec, facts):
@@ -2907,6 +2909,28 @@ def _sm80_dense_override_leads(spec, facts) -> bool:
     from .kernels.sm80.f16_k_prefetch.contract import NAME as SM80_K_PREFETCH
 
     return bool(facts.shape_overrides and not facts.thd and (facts.device_cc or (0,))[0] == 8 and spec.capabilities.implementation == SM80_K_PREFETCH)
+
+
+DEVICE_SCALE_LEAD_CCS = frozenset({(10, 3)})
+
+
+def _device_scale_leads(spec, facts) -> bool:
+    """A correctness verdict, not a timing one: a device-resident attn_scale's sign is unknown while planning, and on these
+    parts the backend's ragged prefill engine returns a non-finite O (causal) or a wrong finite O (mask-free) for a value of
+    zero or below. The SM100 half D128 multi-Q, D128 single-Q and D256 lookahead rows read the value on the device and
+    serve any sign, so they lead. A host runtime scale keeps its timed order."""
+    from ..graph_analyzer import device_scale
+    from .kernels.sm100.d128_f16_multi_q.contract import NAME as SMALL_HALF_MULTI_Q
+    from .kernels.sm100.d128_f16_single_q.contract import NAME as HALF_SINGLE_Q
+    from .kernels.sm100.d256_f16_contract import LOOKAHEAD
+
+    return bool(
+        facts.dynamic_scale
+        and tuple(facts.device_cc or ()) in DEVICE_SCALE_LEAD_CCS
+        and device_scale(facts)
+        and spec.capabilities.device_scale
+        and spec.capabilities.implementation in (SMALL_HALF_MULTI_Q, HALF_SINGLE_Q, LOOKAHEAD)
+    )
 
 
 def _runtime_scale_behind_backend(spec, facts) -> bool:
