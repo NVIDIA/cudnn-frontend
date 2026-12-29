@@ -226,6 +226,9 @@ navigation:
               - page: GEMM + SwiGLU (SM100)
                 path: ../../operations/gemm_fusions/gemm_swiglu.md
                 slug: gemm_swiglu
+              - page: Shared Expert GEMM (SM100 / SM107)
+                path: ../../operations/gemm_fusions/shared_expert_gemm.md
+                slug: shared_expert_gemm
               - page: Grouped GEMM (SM100 BF16)
                 path: ../../operations/gemm_fusions/grouped_gemm.md
                 slug: grouped_gemm

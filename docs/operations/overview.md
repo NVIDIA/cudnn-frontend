@@ -55,6 +55,7 @@ The experimental API catalog includes:
 - [Tail RoPE + Microscaled QDQ](/operations/RoPE/rope-qdq)
 - [Prepared BF16 Tail RoPE](/operations/RoPE/rope-tail)
 - [GEMM + SwiGLU](/operations/Matmul/gemm_fusions/gemm_swiglu)
+- [Shared Expert GEMM](/operations/Matmul/gemm_fusions/shared_expert_gemm)
 - [GEMM + sReLU](/operations/Matmul/gemm_fusions/gemm_srelu)
 - [GEMM + dsReLU](/operations/Matmul/gemm_fusions/gemm_dsrelu)
 - [Grouped GEMM (BF16)](/operations/Matmul/gemm_fusions/grouped_gemm)
