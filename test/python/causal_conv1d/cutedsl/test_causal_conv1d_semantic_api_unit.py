@@ -1271,3 +1271,61 @@ def test_training_dispatch_keys_and_forwards_torch_deterministic_mode(monkeypatc
     finally:
         torch.use_deterministic_algorithms(previous, warn_only=previous_warn_only)
     assert observed == [False, True]
+
+
+@pytest.mark.parametrize("dsl", ["absent", "below-floor"])
+def test_dense_se_needs_the_dsl_before_it_is_chosen(monkeypatch, dsl):
+    """Under torch.compile the dense forward traces before its own DSL check runs, so the route must check first."""
+
+    module = _ops_module()
+    x, weight = _native_layout_operands()
+    _device_with_dsl(monkeypatch, module, (10, 0), None)
+    import cudnn.frost.buffers as buffers
+    from cudnn.causal_conv1d_se import dense
+
+    state = (False, None) if dsl == "absent" else (True, ("nvidia-cutlass-dsl", "4.0.0"))
+    assert dsl == "absent" or buffers.cutedsl_too_old(state[1])
+    monkeypatch.setattr(buffers, "cutedsl_state", lambda: state)
+    ran = []
+    monkeypatch.setattr(dense, "_tuned", lambda *args: True)
+    monkeypatch.setattr(dense, "dense_causal_conv1d", lambda *args: ran.append(args) or torch.empty_like(x))
+
+    assert module._try_causal_conv1d_se_dense(x, weight, None, "silu") is None
+    assert ran == []
+
+
+@pytest.mark.parametrize("operand", ["x-negative", "weight-zero", "bias-negative"])
+def test_explicit_se_refuses_lazy_operands(monkeypatch, operand):
+    """An explicit SE call has no other route to fall back to, so it refuses what its kernels would misread."""
+
+    module = _ops_module()
+    x, weight = _native_layout_operands()
+    bias = torch.randn(8, dtype=torch.bfloat16).as_subclass(_OnDevice)
+    if operand == "x-negative":
+        x = torch._neg_view(x)
+    elif operand == "weight-zero":
+        weight = torch._efficientzerotensor((8, 4), dtype=torch.bfloat16).as_subclass(_OnDevice)
+    else:
+        bias = torch._neg_view(bias)
+    import cudnn.causal_conv1d_se.api as api
+
+    ran = []
+    monkeypatch.setattr(api, "causal_conv1d", lambda *args: ran.append(args) or torch.empty_like(x))
+    with pytest.raises(NotImplementedError, match=f"^SE causal_conv1d: {operand.split('-')[0]} is a"):
+        module.causal_conv1d(x, weight, bias, "silu", backend="se")
+    assert ran == []
+
+
+def test_explicit_b2b_se_refuses_lazy_operands(monkeypatch):
+    module = _ops_module()
+    import cudnn.causal_conv1d_se.b2b as b2b
+
+    ran = []
+    monkeypatch.setattr(b2b, "b2b_causal_conv1d", lambda *args: ran.append(args))
+    x = torch._neg_view(torch.randn(1, 24, 16, dtype=torch.bfloat16))
+    weights_proj = torch.randn(24, 3, dtype=torch.bfloat16)
+    weights_mixer = torch.randn(8, 7, dtype=torch.bfloat16)
+    skip_bias = torch.randn(8, dtype=torch.bfloat16)
+    with pytest.raises(NotImplementedError, match="x is a lazily negated view"):
+        module.b2b_causal_conv1d(x, weights_proj, weights_mixer, skip_bias, backend="se")
+    assert ran == []

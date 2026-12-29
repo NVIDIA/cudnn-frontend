@@ -93,18 +93,19 @@ def block_reference(model, rows, out):
         assert error.max().item() < 0.1 and (error.mean() / want.abs().mean()).item() < 0.01, f"sequence {index} vs the torch model"
 
 
-def window_calls(samples):
-    """Three sequences prefilled to tokens 21, 43 and 63 on ``open_chunk`` slots and decoded in windows of five drafts,
-    of which the next call keeps one, three or all tokens: the kept rows, the pool and the slots' headers."""
+def window_calls(samples, starts=(21, 43, 63), long_sequences=False):
+    """Three sequences prefilled to ``starts`` on ``open_chunk`` slots and decoded in windows of five drafts, of which
+    the next call keeps one, three or all tokens: the kept rows, the pool and the slots' headers; ``long_sequences``:
+    rows of the long size, and the heads' long regions too."""
     lengths = [sample["q"].shape[0] for sample in samples]
     n = samples[0]["k"].shape[0] // lengths[0]
-    size = gated_delta_product_open_chunk_size(samples[0]["q"].shape[1])
+    size = gated_delta_product_open_chunk_size(samples[0]["q"].shape[1], long_sequences=long_sequences)
     indices = torch.tensor([2, 0, 3], dtype=torch.int32, device="cuda")
     names = (("q", 1), ("k", n), ("v", n), ("g", 1), ("beta", n))
     pool = torch.zeros(4, *samples[0]["initial_state"].shape[1:], device="cuda")
     pool[indices.long()] = torch.cat([sample["initial_state"] for sample in samples])
     chunk = torch.zeros(4, size, dtype=torch.uint8, device="cuda")
-    at, kept, outs, first = [21, 43, 63], None, [[] for _ in samples], True
+    at, kept, outs, first = list(starts), None, [[] for _ in samples], True
     while first or any(a < length for a, length in zip(at, lengths)):
         if first:
             tokens = [list(range(a)) for a in at]
@@ -136,7 +137,10 @@ def window_calls(samples):
         at = list(at) if first else [a + k for a, k in zip(at, keep)]
         # a sequence that is done stays in the call without tokens, with the count it passed last
         kept, first = ([1, 1, 1] if first else [k if t else old for k, t, old in zip(keep, tokens, kept)]), False
-    return {"out": torch.cat([part for parts in outs for part in parts]), "pool": pool, "open_chunk": chunk[:, :16]}
+    fed = {"out": torch.cat([part for parts in outs for part in parts]), "pool": pool, "open_chunk": chunk[:, :16]}
+    if long_sequences:  # the heads' long regions lie behind the rows of the default size
+        fed["long"] = chunk[indices.long(), gated_delta_product_open_chunk_size(samples[0]["q"].shape[1]) :]
+    return fed
 
 
 class TestGDP(LinearAttentionDeterminism):
@@ -248,6 +252,16 @@ class TestGDP(LinearAttentionDeterminism):
         slots, the bytes of the one ``call_invariant`` call over the batch."""
         samples = sequences(self.variant, (90, 110, 130), key_dim=128)
         actual = assert_replays(lambda: window_calls(samples), repeats=4)
+        expected = run(self.variant, pack(samples), False, **STEP)
+        assert_bitwise({"out": actual["out"]}, {"out": expected["out"]}, "kept window rows vs one call")
+
+    @pytest.mark.L0
+    def test_call_invariant_window_calls_past_token_8192(self):
+        """The same window calls on ``open_chunk`` rows of the long size, across token 8192 and the block close behind
+        it: three sequences prefilled to tokens 8170, 8191 and 8255 return for the kept tokens, in four executions
+        from fresh slots, the bytes of the one ``call_invariant`` call over the batch."""
+        samples = sequences(self.variant, (8260, 8300, 8330), key_dim=128)
+        actual = assert_replays(lambda: window_calls(samples, (8170, 8191, 8255), True), repeats=4)
         expected = run(self.variant, pack(samples), False, **STEP)
         assert_bitwise({"out": actual["out"]}, {"out": expected["out"]}, "kept window rows vs one call")
 

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Fused pull-dispatch BF16 MegaMoE kernel for Blackwell and Rubin."""
 
+import math
+import struct
 from typing import ClassVar, Optional, Tuple
 
 import cuda.bindings.driver as cuda
@@ -14,11 +16,12 @@ from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cutlass_dsl import Boolean, CuTeDSL, Int32
 
 from ......api import ImplDesc, KernelClass, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
-from ......communication.nvlink_domain.token_comm import TokenCommArgs, TokenCommNonDeterministic
+from ......communication.nvlink_domain.token_comm import TokenCommArgs, TokenCommNonDeterministic, check_bi_token_rows
 from ......communication.nvlink_domain.token_comm_deterministic import TokenCommDeterministic
 from ......communication.nvlink_domain.token_comm_deterministic_dedup import TokenCommDeterministicDedup
 from ......communication.token_protocol import TokenSrcMetadata
-from ......helpers.cute_py_helpers import Tcgen05MmaInstruction, make_tcgen05_tmem_plan
+from ......helpers.bf16_pointwise import PTW_IMPL_REQUIREMENTS, validate_pointwise
+from ......helpers.cute_py_helpers import Tcgen05MmaInstruction, check_tensor_shape, make_tcgen05_tmem_plan
 from ......helpers.device_workspace import DeviceWorkspace
 from ......helpers.iket_compat import iket
 from ......helpers.route_reset import ClearInvalidRoutes
@@ -72,6 +75,7 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
     epilogue_register_count: ClassVar[int] = 256
     scheduler_register_count: ClassVar[int] = 72
     GateUpInterleave: ClassVar[int] = 16
+    fc1_projections: ClassVar[int] = 2
 
     @classmethod
     def problem_desc_require(cls) -> dict[str, object]:
@@ -82,8 +86,9 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
             "a_major_mode": OperandMajorMode,
             "b_major_mode": OperandMajorMode,
             "combine_format": CombineFormat,
-            "gate_up_clamp": Optional[float],
+            "gate_up_clamp": Optional[float] if cls.fc1_projections == 2 else OptionalRequirement(Optional[float]),
             "gate_up_interleave": OptionalRequirement(int),
+            "output_dtype": OptionalRequirement(type),
             "swiglu_alpha": OptionalRequirement(Optional[float]),
             "swiglu_beta": OptionalRequirement(Optional[float]),
             "situ_beta": OptionalRequirement(Optional[float]),
@@ -100,6 +105,7 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
     @classmethod
     def impl_desc_require(cls) -> dict[str, type]:
         return {
+            **(PTW_IMPL_REQUIREMENTS if cls.fc1_projections == 1 else {}),
             "mma_tiler_mnk": tuple,
             "cluster_shape_mn": tuple,
             "use_2cta_instrs": bool,
@@ -133,9 +139,16 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc, *, is_inference: bool = False) -> None:
-        """`is_inference=True` disables the saved gate/up and routed activation outputs."""
+        """`is_inference=True` disables the saved FC1 preactivation and routed input."""
         self._validate_desc_inputs(problem_desc, impl_desc)
         self.batch_invariant = problem_desc.get("batch_invariant", False)
+        self.act_func = impl_desc.get("act_func")
+        self.intermediate_gateup_size = problem_desc["intermediate_gateup_size"]
+        self.output_dtype = problem_desc.get("output_dtype", cutlass.BFloat16)
+        self.check_output_dtype = self.batch_invariant or self.fc1_projections == 1 or "output_dtype" in problem_desc
+        self.tanh_clamp_scale = validate_pointwise(problem_desc, impl_desc, gated=self.fc1_projections == 2)
+        if self.output_dtype not in (cutlass.BFloat16, cutlass.Float32):
+            raise ValueError("BF16 MegaMoE requires BFloat16 or Float32 output_dtype.")
         if self.batch_invariant:
             self._validate_batch_invariant(problem_desc, impl_desc)
             impl_desc = ImplDesc({**impl_desc, "deterministic_comm": True})
@@ -143,7 +156,6 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
             impl_desc = ImplDesc({**impl_desc, "generate_c": False, "external_dispatch_pool": False})
 
         self.expert_count = problem_desc["expert_count"]
-        self.intermediate_gateup_size = problem_desc["intermediate_gateup_size"]
         self.hidden_size = problem_desc["hidden_size"]
         self.a_dtype = cutlass.BFloat16
         self.b_dtype = cutlass.BFloat16
@@ -151,7 +163,7 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
         self.a_major_mode = problem_desc["a_major_mode"]
         self.b_major_mode = problem_desc["b_major_mode"]
         self.combine_format = problem_desc["combine_format"]
-        self.gate_up_clamp = problem_desc["gate_up_clamp"]
+        self.gate_up_clamp = problem_desc.get("gate_up_clamp")
         self.gate_up_interleave = problem_desc.get("gate_up_interleave", self.GateUpInterleave)
         self.situ_beta = problem_desc.get("situ_beta")
         self.situ_linear_beta = problem_desc.get("situ_linear_beta")
@@ -200,11 +212,11 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
 
         self.occupancy = 1
         self.architecture = "sm_100"
-        if self.batch_invariant:
+        if self.batch_invariant or self.fc1_projections == 1:
             target = CuTeDSL._get_dsl().get_arch_enum()
             self.architecture = f"sm_{target.major}{target.minor}"
             if self.architecture not in ("sm_100", "sm_103", "sm_107"):
-                raise ValueError("BF16 batch_invariant requires SM100, SM103 or SM107.")
+                raise ValueError("BF16 pointwise and batch_invariant kernels require SM100, SM103 or SM107.")
         self.local_expert_count = self.expert_count // self.world_size
         self.threads_per_cta = 16 * 32 if self.token_back_mode == "standalone_warps" else 12 * 32
         self.other_warp_register_count = 64 if self.token_back_mode == "standalone_warps" else 72
@@ -240,7 +252,7 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
             self.hidden_size * (2 if self.gate_up_interleave == 0 else 1),
         )
         self.fc2_raster_group_n = self._resolve_raster_group_n(
-            self.fc2_raster_order, self.hidden_size, self.intermediate_gateup_size // 2
+            self.fc2_raster_order, self.hidden_size, self.fc2_k
         )
         mma_instruction = Tcgen05MmaInstruction(
             a_type=self.a_dtype,
@@ -294,6 +306,7 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
         resolved_impl_desc = ImplDesc(
             {
                 **impl_desc,
+                "tanh_clamp_scale": self.tanh_clamp_scale,
                 "fallback_cluster_shape_mn": self.fallback_cluster_shape_mn,
                 "preferred_cluster_count": self.preferred_cluster_count,
                 "fallback_cluster_count": self.fallback_cluster_count,
@@ -329,7 +342,9 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
         self.scheduler = scheduler_type(scheduler_problem_desc, resolved_impl_desc)
         if self.schedule_mode == "grouped":
             self.scheduler.raster_group_n = (self.fc1_raster_group_n, self.fc2_raster_group_n)
-        self.epilogue = SwapABGatedActBF16Epilogue(fc12_problem_desc, resolved_impl_desc)
+        self.epilogue = SwapABGatedActBF16Epilogue(
+            fc12_problem_desc, resolved_impl_desc, fc1_projections=self.fc1_projections
+        )
         if self.epilogue.fc1_output_dtype is not self.b_dtype:
             raise ValueError("Epilogue FC1 output dtype must match the Mainloop B dtype.")
         self._make_shared_epilogue(fc12_problem_desc, resolved_impl_desc)
@@ -354,36 +369,39 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
                 self.hidden_size, self.topk, self.combine_format, shared_term=self.reduce_shared_output
             )
 
-    @classmethod
-    def _validate_batch_invariant(cls, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
+    def _validate_batch_invariant(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
         # Nested components also consume the descriptors. Admit only the audited
         # options so an extra router or scheduler knob cannot change the contract.
-        extra = (problem_desc.keys() - cls.problem_desc_require().keys() - {"quant_kind"}) | (
-            impl_desc.keys() - cls.impl_desc_require().keys() - {"fc2_tma_stages"}
+        extra = (problem_desc.keys() - self.problem_desc_require().keys() - {"quant_kind"}) | (
+            impl_desc.keys() - self.impl_desc_require().keys() - {"fc2_tma_stages"}
         )
         if extra:
             raise ValueError(f"Unsupported batch_invariant descriptor fields: {sorted(extra)}.")
+        if self.fc1_projections == 1 and not problem_desc["apply_topk_at_fc1"]:
+            raise ValueError("Pointwise BF16 batch_invariant requires apply_topk_at_fc1=True.")
+        if self.fc1_projections == 2 and self.output_dtype is not cutlass.BFloat16:
+            raise ValueError("Gated BF16 batch_invariant requires BF16 output_dtype.")
         if problem_desc.get("quant_kind", "bf16") != "bf16" or problem_desc["combine_format"].name != "bf16":
             raise ValueError("batch_invariant requires BF16 operands and BF16 combine.")
         if problem_desc["a_major_mode"] != OperandMajorMode.K or problem_desc["b_major_mode"] != OperandMajorMode.K:
             raise ValueError("batch_invariant requires K-major operands.")
-        if problem_desc.get("gate_up_interleave", cls.GateUpInterleave) != cls.GateUpInterleave:
-            raise ValueError(f"batch_invariant requires gate_up_interleave={cls.GateUpInterleave}.")
+        if problem_desc.get("gate_up_interleave", self.GateUpInterleave) != self.GateUpInterleave:
+            raise ValueError(f"batch_invariant requires gate_up_interleave={self.GateUpInterleave}.")
         if any(problem_desc.get(key) for key in shared_kernel_problem_requirements()):
             raise ValueError("batch_invariant does not support shared_expert fusion.")
         if any(impl_desc.get(key) is not None for key in shared_kernel_impl_requirements()):
             raise ValueError("batch_invariant does not support shared_expert impl options.")
         if not 1 <= problem_desc["world_size"] <= TokenSrcMetadata.MAX_RANKS or not 1 <= problem_desc["topk"] <= 32:
             raise ValueError(f"batch_invariant requires world_size in [1, {TokenSrcMetadata.MAX_RANKS}] and topk in [1, 32].")
-        hidden, gateup = problem_desc["hidden_size"], problem_desc["intermediate_gateup_size"]
-        if hidden % 32 or gateup % 128:
+        hidden = problem_desc["hidden_size"]
+        if hidden % 32 or self.intermediate_gateup_size % (64 * self.fc1_projections):
             raise ValueError("batch_invariant requires hidden and intermediate sizes divisible by 32 and 64 respectively.")
         tile = impl_desc["mma_tiler_mnk"]
         if len(tile) != 3 or tile[0] not in (128, 256) or tile[1] not in (128, 256) or tile[2] not in (64, 128, 256):
             raise ValueError("batch_invariant requires M and N in (128, 256) and K in (64, 128, 256).")
         # Each layer folds K16 instructions through the final K64 padding block.
         # A larger stage may regroup those instructions but must not add another block.
-        if any(round_up(extent, 64) % tile[2] for extent in (hidden, gateup // 2)):
+        if any(round_up(extent, 64) % tile[2] for extent in (hidden, self.fc2_k)):
             raise ValueError("batch_invariant requires tile K to divide the K64-padded hidden and intermediate sizes.")
         if impl_desc["token_back_mode"] not in ("epi_warps", "standalone_warps", "reuse_dispatch_warps"):
             raise ValueError("Unsupported batch_invariant token_back_mode.")
@@ -436,7 +454,11 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
             raise ValueError(f"topk_index_dtype must be Int32 or Int64, got {self.topk_index_dtype}.")
         if self.reduce_topk_in_kernel and not self.apply_topk_at_fc1:
             raise ValueError("In-kernel top-k reduction requires apply_topk_at_fc1=True.")
-        if self.intermediate_gateup_size % (2 * self.GateUpInterleave) != 0:
+        if self.output_dtype is cutlass.Float32 and (self.reduce_topk_in_kernel or self.combine_dedup):
+            raise ValueError("Float32 output_dtype requires separate top-k reduction without combine_dedup.")
+        if self.fc1_projections == 1 and self.shared_expert:
+            raise ValueError("Pointwise BF16 activation does not support shared_expert fusion.")
+        if self.fc1_projections == 2 and self.intermediate_gateup_size % (2 * self.GateUpInterleave) != 0:
             raise ValueError(
                 f"The SwiGLU intermediate dimension must cover whole gate/up interleave pairs "
                 f"(intermediate_gateup % {2 * self.GateUpInterleave} == 0), got {self.intermediate_gateup_size}."
@@ -515,15 +537,20 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
                 raise ValueError("Two-CTA MMA requires an even fallback cluster M.")
 
     @property
+    def fc2_k(self) -> int:
+        """Width of the BF16 handoff and reduction dimension of W2."""
+        return self.intermediate_gateup_size // self.fc1_projections
+
+    @property
     def fc1_feature_extent(self) -> int:
         """FC1 rows (M axis) that the work tiles of one token block cover.
 
-        The gateup rows; the down-projection rows when gate and up are stored apart, where one work tile runs
-        the gate GEMM and the up GEMM of its rows.
+        Use all physical W1 rows for pointwise and interleaved activations.
+        Separate gate/up processes both projections in one work tile.
         """
         if self.gate_up_interleave != 0:
             return self.intermediate_gateup_size
-        return self.intermediate_gateup_size // 2
+        return self.fc2_k
 
     def _forward_shared_l2_position(self):
         """``auto``: shared FC2 early on epi_warps launches of 8192+ tokens per rank, else the scheduler decides."""
@@ -588,7 +615,7 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
         return 0 if band >= output_blocks else band
 
     def _build_device_workspace(self) -> DeviceWorkspace:
-        intermediate_downproj = self.intermediate_gateup_size // 2
+        intermediate_downproj = self.fc2_k
         counter_slot_count = self.token_comm.max_fc1_ready_slot_count
 
         device_workspace = DeviceWorkspace()
@@ -617,7 +644,7 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
     def get_aux_output_shapes(self) -> dict:
         """Caller-allocated pool-domain tensors, row-major.
 
-        ``fc1_c`` is the 16-byte-aligned receiver-domain raw gate+up pool used under ``generate_c``.
+        ``fc1_c`` is the 16-byte-aligned raw FC1 pool, width I for pointwise or 2I for gated.
         ``fc1_activation`` is the routed-activation dispatch pool the caller owns under
         ``external_dispatch_pool``; its base must be 128-byte aligned like the workspace region it
         replaces, and it outlives the workspace so a later WGrad can read it in place.
@@ -675,6 +702,11 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
             else "x".join(str(dimension) for dimension in self.fallback_cluster_shape_mn)
         )
         epi_flags = "x".join(str(batch) for batch in self.epi_flag_batches)
+        output_suffix = "_outf32" if self.output_dtype is cutlass.Float32 else ""
+        if self.fc1_projections == 1:
+            output_suffix = f"_{self.act_func}_out{dtype_name(self.output_dtype)}"
+            if self.tanh_clamp_scale is not None:
+                output_suffix += "_" + struct.pack(">f", self.tanh_clamp_scale).hex()
         return (
             f"{'sm107' if self.architecture == 'sm_107' else 'sm100'}_swap_ab_mega_moe_bf16_"
             f"{dtype_name(self.a_dtype)}_{dtype_name(self.b_dtype)}_{dtype_name(self.acc_dtype)}_"
@@ -704,6 +736,7 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
             # Suffixes only when enabled, so default kernels keep their name.
             f"{'_bi_v1' if self.batch_invariant else ''}"
             f"{self.epilogue.activation_suffix}"
+            f"{output_suffix}"
             f"{'_skiptopk' if self.skip_topk_reduce else ''}"
             f"{'_inputdedup_rank' if self.input_dedup_mode != 'off' else ''}"
             f"{f'_combinededup_cpf{self.token_comm.token_back_copies_per_fill}' if self.combine_dedup else ''}"
@@ -718,14 +751,11 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
     def aot_compile(self, out_path: Optional[str] = None, **_compile_kwargs):
         """Compile against fake (metadata-only) inputs; ``out_path=None`` returns the in-memory callable.
 
-        The fake tensors define the runtime ABI, so each mirrors what the caller stages: the per-rank expert slice
-        and ``to_cute``'s ``mark_layout_dynamic`` (the stride-1 axis stays static, every other axis becomes a
-        runtime SymInt). ``stride_order`` follows the input generator's ``memory_order``, where 0 is the innermost
+        Ordinary launches take the full token capacity. BI launches share one live row count across all
+        token operands. ``stride_order`` follows the input generator's ``memory_order``, where 0 is the innermost
         axis. Occupancy is a construction-time knob (``launch_cluster_count``), so this entry accepts no occupancy
         argument and tolerates leftover caller kwargs.
         """
-        import math
-
         from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_ptr
         from cutlass.cute.typing import AddressSpace, sym_int64
         from cutlass.cutlass_dsl import Int64
@@ -734,32 +764,37 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
 
         def fake_tensor(dtype, shape, stride_order, dynamic_axes, alignment):
             extents = tuple(
-                sym_int64(divisibility=math.gcd(int(extent), 128)) if axis in dynamic_axes else int(extent)
+                sym_int64(divisibility=math.gcd(int(extent), 128)) if axis in dynamic_axes else extent
                 for axis, extent in enumerate(shape)
             )
             return make_fake_compact_tensor(dtype, extents, stride_order=stride_order, assumed_align=alignment)
 
-        # A BI caller may pass any live prefix, including one token. Give the
-        # symbolic row count divisibility 1 even when capacity is tile-aligned.
-        tokens = 1 if self.batch_invariant else self.max_tokens_per_rank
+        tokens = sym_int64() if self.batch_invariant else self.max_tokens_per_rank
         hidden = self.hidden_size
         intermediate_gateup = self.intermediate_gateup_size
-        intermediate_downproj = intermediate_gateup // 2
+        intermediate_downproj = self.fc2_k
         experts = self.local_expert_count
+        # A single-projection expert has a fixed weight ABI. Keep the extents
+        # static so TVM FFI rejects a packed gate/up bank on this path.
+        weight_dynamic_axes = set() if self.fc1_projections == 1 else {0, 2}
 
         fake_arguments = dict(
             # Swap-AB puts the weights on the MMA A operand, so the token wire dtype is TokenComm's.
-            activation=fake_tensor(self.token_comm.activation_dtype, (tokens, hidden), (1, 0), {0}, 16),
-            topk_indices=fake_tensor(self.topk_index_dtype, (tokens, self.topk), (1, 0), {0}, 16),
-            topk_scores=fake_tensor(cutlass.Float32, (tokens, self.topk), (1, 0), {0}, 4),
-            fc1_weight=fake_tensor(self.a_dtype, (experts, hidden, intermediate_gateup), (2, 0, 1), {0, 2}, 16),
-            fc2_weight=fake_tensor(self.a_dtype, (experts, intermediate_downproj, hidden), (2, 0, 1), {0, 2}, 16),
+            activation=fake_tensor(self.token_comm.activation_dtype, (tokens, hidden), (1, 0), set(), 16),
+            topk_indices=fake_tensor(self.topk_index_dtype, (tokens, self.topk), (1, 0), set(), 16),
+            topk_scores=fake_tensor(cutlass.Float32, (tokens, self.topk), (1, 0), set(), 4),
+            fc1_weight=fake_tensor(
+                self.a_dtype, (experts, hidden, intermediate_gateup), (2, 0, 1), weight_dynamic_axes, 16
+            ),
+            fc2_weight=fake_tensor(
+                self.a_dtype, (experts, intermediate_downproj, hidden), (2, 0, 1), weight_dynamic_axes, 16
+            ),
             # TopkReduce and the in-kernel REDG both take their output dtype from this tensor.
             output_activation=fake_tensor(
-                cutlass.BFloat16,
+                self.output_dtype,
                 (tokens, hidden),
                 (1, 0),
-                {0},
+                set(),
                 REDUCE_OPERAND_ALIGN_BYTES if self.combine_dedup else 16,
             ),
             # Opaque byte workspaces: a bare base pointer, like to_cute_ptr. The 128-byte promise matches the
@@ -814,28 +849,19 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
             raise ValueError("Fixed kernel components leave no SMEM budget for the Mainloop.")
 
         mainloop_impl_desc = ImplDesc({**resolved_impl_desc, "mainloop_smem_budget_bytes": mainloop_smem_budget_bytes})
-        mainloop = SwapAbFc12Bf16Mainloop(problem_desc, mainloop_impl_desc)
+        mainloop = SwapAbFc12Bf16Mainloop(
+            problem_desc, mainloop_impl_desc, fc1_projections=self.fc1_projections
+        )
 
         mainloop.register_smem_regions(smem_workspace)
         smem_workspace.finalize(max_bytes=smem_limit)
         return mainloop, smem_workspace
 
     def _validate_fixed_pool_tensor(self, tensor: cute.Tensor, dtype, expected_shape) -> None:
-        """Check a caller pool tensor against its constexpr capacity.
-
-        The pool capacity is a construction-time constant, so the kernel views these tensors at
-        ``expected_shape`` regardless of the extents the caller marked; only static extents and
-        strides can be cross-checked here, dynamic ones are the caller's promise.
-        """
+        """Pool tensors must cover the configured capacity even for a short live prefix."""
         if cutlass.const_expr(tensor.element_type is not dtype):
             raise TypeError("pool-domain tensor has an unexpected element type.")
-        if cutlass.const_expr(cute.rank(tensor.layout) != 2):
-            raise ValueError("pool-domain tensor must be rank 2.")
-        rows, cols = tensor.shape
-        if cutlass.const_expr(isinstance(rows, int) and rows != expected_shape[0]):
-            raise ValueError(f"pool-domain tensor must have {expected_shape[0]} rows, got {rows}.")
-        if cutlass.const_expr(isinstance(cols, int) and cols != expected_shape[1]):
-            raise ValueError(f"pool-domain tensor must have {expected_shape[1]} columns, got {cols}.")
+        check_tensor_shape("pool-domain tensor", tensor, expected_shape)
         if cutlass.const_expr(isinstance(tensor.stride[1], int) and tensor.stride[1] != 1):
             raise ValueError("pool-domain tensor must be row-major (unit stride on the feature axis).")
         if cutlass.const_expr(isinstance(tensor.stride[0], int) and tensor.stride[0] != expected_shape[1]):
@@ -855,7 +881,7 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
         peer_rank_ptr_mapper_host,
         stream: cuda.CUstream,
         overflow_flag: Optional[cute.Tensor] = None,  # (1,) Int32; deterministic router output
-        fc1_c: Optional[cute.Tensor] = None,  # (pool_token_capacity, intermediate_gateup) raw gate+up
+        fc1_c: Optional[cute.Tensor] = None,  # (pool_token_capacity, physical W1 width) raw FC1
         fc1_activation: Optional[cute.Tensor] = None,  # (pool_token_capacity, hidden) caller-owned dispatch pool
         shared_activation: Optional[cute.Tensor] = None,  # (max_tokens_per_rank, hidden) the shared expert's input
         shared_fc1_weight: Optional[cute.Tensor] = None,  # (1, hidden, intermediate_gateup)
@@ -884,13 +910,17 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
 
         if cutlass.const_expr(topk_indices.element_type is not self.topk_index_dtype):
             raise TypeError(f"topk_indices must be the declared {self.topk_index_dtype}, got {topk_indices.dtype}.")
+        if cutlass.const_expr(self.check_output_dtype and output_activation.element_type is not self.output_dtype):
+            raise TypeError(f"Expected {self.output_dtype} output_activation.")
+        if cutlass.const_expr(self.batch_invariant and topk_scores.element_type is not cutlass.Float32):
+            raise TypeError("batch_invariant requires Float32 topk_scores.")
+        rows = None if cutlass.const_expr(self.batch_invariant) else self.max_tokens_per_rank
+        check_tensor_shape("activation", activation, (rows, self.hidden_size))
+        check_tensor_shape("topk_indices", topk_indices, (rows, self.topk))
+        check_tensor_shape("topk_scores", topk_scores, (rows, self.topk))
+        check_tensor_shape("output_activation", output_activation, (rows, self.hidden_size))
         if cutlass.const_expr(self.batch_invariant):
-            if cutlass.const_expr(topk_scores.element_type is not cutlass.Float32):
-                raise TypeError("batch_invariant requires Float32 topk_scores.")
-            if cutlass.const_expr(output_activation.element_type is not cutlass.BFloat16):
-                raise TypeError("batch_invariant requires BFloat16 output_activation.")
-            if cutlass.const_expr(fc1_c is not None):
-                self._validate_fixed_pool_tensor(fc1_c, cutlass.BFloat16, self.get_aux_output_shapes()["fc1_c"])
+            check_bi_token_rows(self.max_tokens_per_rank, activation, topk_indices, topk_scores, output_activation)
         for operand_name, operand in (
             ("activation", activation),
             ("fc1_weight", fc1_weight),
@@ -913,10 +943,19 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
             )
         if cutlass.const_expr(not self.external_dispatch_pool and fc1_activation is not None):
             raise ValueError("fc1_activation is only consumed under external_dispatch_pool; pass None otherwise.")
+        if cutlass.const_expr(fc1_c is not None):
+            self._validate_fixed_pool_tensor(fc1_c, cutlass.BFloat16, self.get_aux_output_shapes()["fc1_c"])
         if cutlass.const_expr(fc1_activation is not None):
             self._validate_fixed_pool_tensor(
                 fc1_activation, self.token_comm.activation_dtype, self.get_aux_output_shapes()["fc1_activation"]
             )
+
+        experts = self.local_expert_count
+        hidden = self.hidden_size
+        intermediate_gateup = self.intermediate_gateup_size
+        intermediate_downproj = self.fc2_k
+        check_tensor_shape("fc1_weight", fc1_weight, (experts, hidden, intermediate_gateup))
+        check_tensor_shape("fc2_weight", fc2_weight, (experts, intermediate_downproj, hidden))
 
         router_topk_scores = topk_scores if cutlass.const_expr(self.apply_topk_at_fc1) else None
         local_rank = peer_rank_ptr_mapper_host.rank
@@ -952,10 +991,6 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
             activation_pool = self.token_comm.fc1_activation_tensor(self._device_workspace)
         fc1_output = self._device_workspace.tensor(self.fc1_output_region)
 
-        experts = self.local_expert_count
-        hidden = self.hidden_size
-        intermediate_gateup = self.intermediate_gateup_size
-        intermediate_downproj = intermediate_gateup // 2
         fc1_weight = rewrite_tensor_shape(fc1_weight, (experts, hidden, intermediate_gateup))
         fc2_weight = rewrite_tensor_shape(fc2_weight, (experts, intermediate_downproj, hidden))
 
@@ -1426,4 +1461,57 @@ class SwapAbMegaMoeBf16Kernel(SharedExpertKernelMixin, KernelClass):
         self._device_workspace.remove_device_members()
 
 
-__all__ = ["SwapAbMegaMoeBf16Kernel"]
+class SwapAbMegaMoeBf16PtwKernel(SwapAbMegaMoeBf16Kernel):
+    """BF16 single-projection forward with the MXFP8 PTW activation descriptor."""
+
+    fc1_projections = 1
+
+    @classmethod
+    def from_kwargs(
+        cls, *, static_expert_shape: Tuple[int, int, int], world_size: int, local_rank: int,
+        num_topk: int, max_tokens_per_rank: int, max_recv_size_per_rank: int, hidden: int,
+        launch_cluster_count: int, act_func: str = "srelu", tanh_clamp_scale: Optional[float] = None,
+        mma_tiler_mnk: tuple = (256, 128, 64), cluster_shape_mnk: tuple = (2, 1, 1),
+        use_2cta_instrs: bool = True, group_hint: Optional[int] = None, schedule_policy: str = "grouped",
+        load_balance_mode: str = "static", token_padding_block: int = 128, sf_padding_block: int = 128,
+        token_back_mode: str = "epi_warps", epi_flag_batches: tuple = (1, 1), token_in_flag_batch: int = 1,
+        generate_c: bool = True, use_stg_fc1: bool = False, fc2_use_bulk: bool = False,
+        combine_format: Optional[CombineFormat] = None, topk_index_dtype: type = cutlass.Int32,
+        apply_topk_at_fc1: bool = True, output_dtype: type = cutlass.BFloat16,
+        batch_invariant: bool = False, is_inference: bool = False,
+    ) -> "SwapAbMegaMoeBf16PtwKernel":
+        """Use the PTW shape (local experts, I, H) and BF16 scheduling defaults."""
+        local_experts, intermediate, width = static_expert_shape
+        if hidden != width:
+            raise ValueError("hidden must equal static_expert_shape[2].")
+        # The BF16 launcher gets its rank from the peer mapper and reserves every route.
+        if not 0 <= local_rank < world_size:
+            raise ValueError("local_rank must be in [0, world_size).")
+        if max_recv_size_per_rank != world_size * max_tokens_per_rank * num_topk:
+            raise ValueError("BF16 max_recv_size_per_rank must cover every route without truncation.")
+        if len(cluster_shape_mnk) != 3 or cluster_shape_mnk[2] != 1:
+            raise ValueError("cluster_shape_mnk must have K=1.")
+        if load_balance_mode not in ("static", "atomic_counter"):
+            raise ValueError("load_balance_mode must be 'static' or 'atomic_counter'.")
+        problem = ProblemDesc(dict(
+            expert_count=world_size * local_experts, intermediate_gateup_size=intermediate, hidden_size=hidden,
+            a_major_mode=OperandMajorMode.K, b_major_mode=OperandMajorMode.K,
+            combine_format=CombineFormat.parse("bf16") if combine_format is None else combine_format,
+            world_size=world_size, topk=num_topk, topk_index_dtype=topk_index_dtype,
+            max_tokens_per_rank=max_tokens_per_rank, apply_topk_at_fc1=apply_topk_at_fc1,
+            output_dtype=output_dtype, batch_invariant=batch_invariant,
+        ))
+        impl = ImplDesc(dict(
+            act_func=act_func, tanh_clamp_scale=tanh_clamp_scale, mma_tiler_mnk=mma_tiler_mnk,
+            cluster_shape_mn=cluster_shape_mnk[:2], use_2cta_instrs=use_2cta_instrs,
+            schedule_policy=(schedule_policy, group_hint), launch_cluster_count=launch_cluster_count,
+            work_id_mode="grid_stride" if load_balance_mode == "static" else "atomic_counter",
+            token_padding_block=token_padding_block, sf_padding_block=sf_padding_block,
+            token_back_mode=token_back_mode, epi_flag_batches=epi_flag_batches, token_in_flag_batch=token_in_flag_batch,
+            generate_c=generate_c, external_dispatch_pool=batch_invariant,
+            use_stg_fc1=use_stg_fc1, fc2_use_bulk=fc2_use_bulk, reduce_topk_in_kernel=False,
+        ))
+        return cls(problem, impl, is_inference=is_inference)
+
+
+__all__ = ["SwapAbMegaMoeBf16Kernel", "SwapAbMegaMoeBf16PtwKernel"]
