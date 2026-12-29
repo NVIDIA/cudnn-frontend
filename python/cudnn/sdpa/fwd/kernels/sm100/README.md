@@ -44,7 +44,7 @@ sm100/
     kernel.py
     host.py
     __init__.py
-  d128_fp8_swap_ab/     # D64/D128 per-tensor FP8, 16 physical / 8 live columns
+  d128_fp8_swap_ab/     # D64/D128/D256 per-tensor FP8 decode, 16-/32-column units and the 64-row body
     contract.py
     config.py
     kernel.py

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from ...sm100.d128_fp8_swap_ab.contract import Geometry as SharedGeometry, geometry as shared_geometry, unit_mismatch
 from ..small_fp8_contract import in_domain
 from ..fp8_flavor_contract import padded_shape
+from ..d256_fp8_single_q.contract import in_domain as in_d256_domain
 
 NAME = "sdpa_fwd_sm107_d128_fp8_swap_ab"
 LEGACY_ROW = "sdpa_fwd_prefill_sm107_fp8"
@@ -24,8 +25,8 @@ def geometry(facts, knobs) -> Geometry:
 
 
 def mismatch(facts, knobs):
-    if not in_domain(facts) or padded_shape(facts) not in ((64, 64), (128, 128)):
-        return "swap-AB requires a D64 or D128 per-tensor FP8 envelope on SM107"
+    if not (in_domain(facts) or in_d256_domain(facts)) or padded_shape(facts) not in ((64, 64), (128, 128), (256, 256)):
+        return "swap-AB requires a D64, D128 or D256 per-tensor FP8 envelope on SM107"
     if facts.has_paged_kv and knobs is not None and not knobs.pack_gqa and facts.h_kv > 0 and facts.h_q != facts.h_kv:
         return "paged swap-AB requires a packed GQA group: an unpacked unit re-reads its KV head's pages once per query head"
     return unit_mismatch(facts, knobs)

@@ -5446,9 +5446,15 @@ def _sm100_small_fp8_specs():
         cgas=frozenset({1}),
         cgas_by_d_shape=(),
     )
+    # The swap-AB body also serves the paged D256 flavor (contract.d256_tile).
+    swap_shapes = shapes | {(256, 256)}
     swap_ab = replace(
         base,
         implementation=_small_fp8_swap_ab.NAME,
+        d_shapes=swap_shapes,
+        paged_d_shapes=swap_shapes,
+        split_d_shapes=swap_shapes,
+        pack_gqa_d_shapes=swap_shapes,
         thd=False,
         thd_padded_stats=False,
         thd_d_shapes=frozenset(),
@@ -5648,12 +5654,16 @@ def _sm107_small_fp8_specs():
         epilogue_gate_dtypes=None,
         pack_gqa_requires_divisible=False,
     )
+    # The swap-AB body also serves the paged D256 flavor (sm100 contract.d256_tile).
+    swap_shapes = shapes | {(256, 256)}
     swap = replace(
         base,
         implementation=_sm107_swap_fp8_owner.NAME,
-        d_shapes=shapes,
+        d_shapes=swap_shapes,
         paged_kv=True,
-        paged_d_shapes=shapes,
+        paged_d_shapes=swap_shapes,
+        split_d_shapes=swap_shapes,
+        pack_gqa_d_shapes=swap_shapes,
         thd=False,
         thd_padded_stats=False,
         thd_d_shapes=frozenset(),

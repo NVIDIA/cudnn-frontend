@@ -4,6 +4,79 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 / SM103 / SM107 paged D256 FP8 swap-AB decode (2026-12-29 PT)
+
+Paged per-tensor FP8 decode at D256 whose units hold at most 32 packed rows runs the D256 flavor of the swap-AB tile
+(`contract.d256_tile`): eight or sixteen live columns of the 16-column unit, or the 32-column unit, with two 128-column O^T
+blocks. A unit is built for one CTA per SM with six K/V stages or, for a 16-column launch past one wave of SMs, for two CTAs
+per SM with three stages (`contract.d256_resident_ctas`); the residency changes no byte.
+
+- `test_replay_batch` (`TestNativeFp8DecodeDeterminism` on cc 10.0 / 10.3, `TestNativeFp8PagedSwapAB` on cc 10.7) gains
+  three cases: E4M3 to BF16 at one query of G = 8 over four chunks; E5M2 to E4M3 at four queries of G = 8 on the 32-column
+  unit with Amax and base-2 Stats; E4M3 to FP16 at widths 192 / 224, two queries of G = 4, two chunks, no Amax or Stats.
+  Each replays four times and compares a sequence alone with batches of 3 to 513 sequences. In the two 16-column cases the
+  513-sequence plan is built for two CTAs per SM and the single-sequence plan for one, so the comparison covers both builds;
+  the 32-column case is built for one CTA per SM at every batch. The bytes are checked against the FP64 reference (window,
+  bottom-right diagonal, ragged lengths of 0 to 513 keys).
+- `test_warm_refill[d256-q1-e4m3]` / `[d256-q1-e5m2]` (`TestNativeFp8DecodeDeterminism` on cc 10.0 / 10.3,
+  `TestNativeFp8PagedSwapAB` on cc 10.7): 256 warm and 256 poisoned launches of four waves that refill the K/V ring.
+- `test_batch_invariance_and_replay[d256-q2-s8]` (`TestFp8ClusterReduce` on cc 10.0 / 10.3, `TestFp8ClusterReduceSm107` on
+  cc 10.7): the in-launch reduction at eight chunks, sixteen live columns of a G = 8 unit at two queries; a sequence alone,
+  among 8 and among 64 (two CTAs per SM), relaunched with side-stream work, and the two-launch form.
+- `test_reduction_matches_reference_and_two_launch_bytes` (`TestFp8ClusterReduceSweep`, L1) gains four D256 cells (G = 16 at
+  four chunks; the 32-column unit at sixteen chunks, its slab on the K/V ring; a 224-wide V; E5M2 with FP16 O over pages of
+  64) and an MHA cell (32 queries on the 32-column unit, bottom-right causal over a longer cache, a square sequence, a shorter
+  query and an empty one): the FP64 reference and the two forms' bytes. Cells are seeded by their sorted names, so the new
+  cells give every existing FP8 sweep cell and the L0 smoke cell new inputs.
+- `test_paged_graph_fp8_swap_ab_right_band_near_int32_keys` (L1; `test_sdpa_fwd_paged_sm100.py` on cc 10.0 / 10.3,
+  `TestFp8SwapAbRightBandSm107` in `test_sdpa_fwd_fp8_sm100.py` on cc 10.7): a bottom-right right band over a cache of
+  2^31 - 128 keys (every logical page aliases four physical ones) at D128 and D256, one and four queries, against an FP64
+  reference of the window. The band's last key saturates at INT32_MAX instead of wrapping and masking the row.
+- Outside the suites, a FlashInfer-shaped run of nine shapes (G 1 to 16, one to four queries, lengths 4 to 2048) at 1 to 16
+  chunks in both forms on each part: the two forms store identical bytes. Against an FP64 reference the default plan's
+  largest error equals develop's single-Q body's on every shape (0.031 to 0.066, BF16 O).
+- The PTX of 17 D64 / D128 plans (every tile; splits 1, 2, 4, 8 and 16; both forms at D128) is identical to develop's on
+  sm_100a, sm_103a and sm_107a.
+
+Suites on this change over develop 0023fb394:
+
+| GPU | Runtime | Result |
+|---|---|---|
+| GB200 (cc 10.0, 152 SMs, 1200 W, driver 580.173.02) | cuDNN 9.30.0, Torch 2.13.0+cu130, CuTeDSL 4.9.0 (CUDA 13.4 compiler) | `test_sdpa_fwd_fp8_sm100.py` and `test_sdpa_fwd_decode_cluster_reduce.py` in two shards: 1040 passed, 53 skipped; the heuristic, placement and D256 contract suites 2199 passed, 3 skipped; `test_sdpa_fwd_paged_sm100.py -k fp8` 145 passed |
+| GB300 (cc 10.3, 152 SMs, 1400 W, driver 620.70.02) | as GB200 | as GB200 |
+| VR200 (cc 10.7, 212 SMs, 2300 W, driver 620.43) | cuDNN 9.30.0, Torch 2.13.0+cu130, CuTeDSL 4.9.0 (CUDA 13.4 compiler) | `test_sdpa_fp8_sm107.py` and `test_flashinfer_shaped_decode_sm107.py` in two shards: 2590 passed, 157 skipped, 36 failed, all at NVRTC rejecting the cc 10.7 architecture in the Torch reference (the D256 / D512 half-softmax and half-adapter bodies, ragged backward metadata; a Torch build limit, independent of this change); `test_sdpa_fwd_fp8_sm100.py -k "ClusterReduceSweep or RightBandSm107"` 31 passed; the heuristic, placement and reduction-contract suites 1191 passed, 3 skipped |
+
+Compiler lanes, each with the lane's own Torch and cuDNN 9.20 wheel and empty caches, `-m "L0 or L1"`:
+`test_sdpa_fwd_fp8_sm100.py` and `test_sdpa_fwd_paged_sm100.py` with `-k "d256 or d192 or whole_group_pack or right_band"` on
+cc 10.0 / 10.3, and `test_sdpa_fp8_sm107.py` and `test_sdpa_fwd_fp8_sm100.py` with `-k "d256 or d192 or RightBandSm107"` on
+cc 10.7.
+
+| CuTeDSL | Compiler | Torch | GB200, GB300 | VR200 |
+|---|---|---|---|---|
+| 4.8.0 | CUDA 12.9 (cu12) | 2.13.0+cu129 | 447 passed, 19 skipped | the CUDA 12.9 compiler lacks `sm_107a`: graph plans decline before compilation, naming the CUDA 13.4 compiler they need, and tests that drive the kernel adapter directly reach the DSL, which refuses the target; 811 selected tests fail this way (797 on develop, the 14 more being the new tests) |
+| 4.8.0 | CUDA 13.4 (cu13) | 2.13.0+cu130 | 447 passed, 19 skipped | 784 passed, 303 skipped, 22 failed (the NVRTC cases above) |
+| 4.9.0 | CUDA 13.4 (cu13) | 2.13.0+cu130 | 447 passed, 19 skipped | as 4.8.0 cu13 |
+
+- **Checked:** replay and batch invariance across both residencies; both reduction forms; FP8 and half outputs, Amax and
+  base-2 Stats; a padded width; MHA on the 32-column unit; a bottom-right right band near 2^31 keys; warm stress; D64 / D128
+  PTX against develop; CUDA 12.9 and 13.4 compilers at the CuTeDSL 4.8.0 floor.
+- **Diagnostics:** on one GB200 run, four `test_native_artifact_reloads_without_jit` cases timed out at 300 s compiling in a
+  subprocess while the node was loaded; they pass on rerun, on develop too. One run of `test_sdpa_fwd_paged_sm100.py` on
+  GB300 lost a worker to a misaligned address in `test_paged_adapter_fp8_cuda_graph_replay_no_host_sync_and_plan_time_key[256]`
+  (the D256 single-Q body, which this change does not alter); it did not recur in eight reruns on develop and on this change.
+- **Not run:** compute-sanitizer (no aarch64 build on these parts); no golden is recorded for this runtime; CuTeDSL 4.9.0
+  with a CUDA 12 compiler (no such build for these parts); x86 parts.
+
+```bash
+cd test/python
+# cc 10.0 / 10.3
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_fp8_sm100.py sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm100.py -k "fp8 or FP8 or Fp8"
+# cc 10.7
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fp8_sm107.py sdpa/frost/test_flashinfer_shaped_decode_sm107.py
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k "ClusterReduceSweep or RightBandSm107"
+```
+
 ### GDP window calls on rows of the long size (2026-12-28 PT)
 
 A window call (`num_accepted_tokens`) of `gated_delta_product(..., call_invariant=True, open_chunk=...)` and of
