@@ -42,7 +42,8 @@ reference stack behind its checks (``tie_out.pass_checks``; a line that fails en
 While a block of a pass is on a fallback row -- a reference chain, a library call over a copy -- such a run is of class
 ``orientation`` (``PASS_FALLBACK_ROWS``) and its time to first token says that it is no figure of record.  So it is
 while a block of a pass is on an interim row -- a kernel row that stands in at rows its entry states no measurement
-for (``PASS_INTERIM_ROWS``) --, and the line names that block.
+for (``PASS_INTERIM_ROWS``) --, and the line names that block.  The interim row counts for the passes that ran on it:
+a prompt of one token is a decode step and ran none, so its run has neither that reason nor those words for it.
 
 **The GPU side** comes from the launch records of the traced request and never from a timed one.  GPU busy of a step is
 the union of the intervals of its kernel and copy records (``timing.step_facts``).  What a timed step leaves beside GPU
@@ -580,7 +581,9 @@ def passes_reason(blocks) -> str:
 
 def interim_reason(blocks) -> str:
     """The second reason of the ``passes`` condition of ``record_class``, beside ``passes_reason``: ``PASS_INTERIM_ROWS`` while
-    a block of the run's passes is on an interim row (``loop.pass_interim``), ``""`` once none is and on route ``decode-step``."""
+    a block of a pass the run's requests ran is on an interim row (``loop.pass_interim``), ``""`` once none is and on route
+    ``decode-step``.  It is a reason of a pass that ran: a prompt of one token is a decode step, the lists of such a run name no
+    interim row (``Session.fed_blocks``) though the full chunk's plan has one, and the reason is not there."""
     return PASS_INTERIM_ROWS if pass_interim(blocks) else ""
 
 
@@ -1254,7 +1257,7 @@ def run(
                 "passes": fed_counts(parts)[0] if routed else 0,  # the prompt passes that feed the prompt of a request: none on route decode-step
                 "decode_steps": fed_counts(parts)[1] if routed else prompt_tokens,  # and the decode steps: every token on route decode-step
                 "parts": parts_text(parts) if routed else None,  # of a prompt fed in prompt passes: a part of two tokens or more is one pass
-                # of a prompt fed in prompt passes: the blocks of its passes by what served them (kernels, copies, chains; interim where a kernel row is one)
+                # of a prompt fed in prompt passes: the blocks of its passes by what served them (kernels, copies, chains; interim where a pass ran on one)
                 "pass_blocks": pass_blocks,
             },
             "first_timed_position": prompt_tokens,
