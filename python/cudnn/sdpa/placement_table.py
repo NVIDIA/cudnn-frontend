@@ -608,7 +608,7 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         # SM80 / SM90 GQA spec-decode verify rows run the packed split-KV decode tile, a different regime from the prefill bodies the
         # older prefill studies of these rows measured (sm80_dense_prefill_*: s_q 8-16 GQA there predates SM80 split-KV, #2399).
         # Rubin's padded-Q verify likewise; its THD-Q verify rides the THD leg and keeps the prefill classes.
-        phase = "verify"
+        phase = "verify"  # verify_fallback_classes restates how these graphs key at verify=False: change both
     else:
         phase = "prefill"
     bounded = bool(getattr(facts, "shape_overrides", False))
@@ -1024,6 +1024,7 @@ def verify_fallback_classes(key: Optional[Tuple]) -> Tuple[Tuple, ...]:
     (``prefill_short_q`` under shape overrides); Rubin's partially packed verify group keys ``gqa`` there; an A100 dense d128 causal
     group keys ``gqa`` or ``gqa_split`` by the planner's split, which the verify class does not carry. SM90 dense d192 x 128 has no
     prefill class below the D192/V128 template's lead S_q, so its verify graphs have no fallback."""
+    # Restates class_key's phase and group rules for verify graphs; test_verify_fallback_classes_follow_class_key ties the two.
     if key is None or key[4] != "verify":
         return ()
     row, _, _, dims, _, layout, mask, _, group, _ = key
