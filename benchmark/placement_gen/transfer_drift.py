@@ -22,8 +22,8 @@ TABLE_PATH = "python/cudnn/sdpa/placement_table.py"
 
 def borrowed(pt):
     """``{borrower key: Entry}`` for every class a part or dtype transfer of ``pt`` lends, resolved by ``pt``'s own lookup. A verify
-    graph whose own class has no entry falls back to its prefill class at the verify phase (``_matched_entry``); such a borrower is
-    keyed as its verify class with ``"prefill"`` appended."""
+    graph whose own class has no entry falls back to a prefill class at the verify phase (``_matched_entry``); such a borrower is
+    keyed as its verify class with that prefill class appended, for each verify class ``pt.verify_fallback_classes`` maps to it."""
     out = {}
     for key in set(pt.TABLE) | set(getattr(pt, "TRANSFER_RETAINED", {})):
         twins = [key[:1] + (part,) + key[2:] for part, (base, _) in pt.PART_TRANSFERS.items() if base == key[1]]
@@ -34,12 +34,22 @@ def borrowed(pt):
             entry = pt._class_entry(twin)
             if entry is not None:
                 out[twin] = entry
-            verify = twin[:4] + ("verify",) + twin[5:]
-            if twin[4] == "prefill" and pt._class_entry(verify) is None:
-                entry = pt._class_entry(twin, phase="verify")
-                if entry is not None:
-                    out[verify + ("prefill",)] = entry
+            for verify in _verify_classes_falling_back_to(pt, twin):
+                if pt._class_entry(verify) is None:
+                    entry = pt._class_entry(twin, phase="verify")
+                    if entry is not None:
+                        out[verify + (twin,)] = entry
     return out
+
+
+def _verify_classes_falling_back_to(pt, prefill):
+    """The verify classes whose graphs ``pt.verify_fallback_classes`` maps to the prefill class ``prefill``."""
+    fallback = getattr(pt, "verify_fallback_classes", None)  # a base table older than the mapping lends no tracked verify borrowers
+    if fallback is None or not prefill[4].startswith("prefill"):
+        return []
+    groups = {prefill[8], "gqa_partial", "gqa"}
+    candidates = {prefill[:4] + ("verify",) + prefill[5:8] + (g,) + prefill[9:] for g in groups}
+    return sorted((v for v in candidates if prefill in fallback(v)), key=str)
 
 
 def drift(old, new):
@@ -48,10 +58,10 @@ def drift(old, new):
 
 
 def resolve(pt, key):
-    """The entry ``pt`` gives borrower ``key``. A verify-fallback borrower (``borrowed``'s key with ``"prefill"`` appended) answers
-    from its own verify class first, then from its prefill class at the verify phase, as ``_matched_entry`` does."""
-    if len(key) == 11 and key[10] == "prefill":
-        return pt._class_entry(key[:10]) or pt._class_entry(key[:4] + ("prefill",) + key[5:10], phase="verify")
+    """The entry ``pt`` gives borrower ``key``. A verify-fallback borrower (``borrowed``'s verify class with its prefill class appended)
+    answers from its own verify class first, then from that prefill class at the verify phase, as ``_matched_entry`` does."""
+    if len(key) == 11:
+        return pt._class_entry(key[:10]) or pt._class_entry(key[10], phase="verify")
     return pt._class_entry(key)
 
 
