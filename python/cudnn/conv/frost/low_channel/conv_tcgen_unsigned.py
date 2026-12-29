@@ -70,7 +70,6 @@ def conv_kernel(
     instr = p.Tcgen05InstrDesc.build(a_dtype=X.element_type, b_dtype=W.element_type, c_dtype=cutlass.Float32, m_dim=128, n_dim=NT)
     ar = cutlass.Array(cutlass.Int32, 16 * MT * (BK // 32))
     br = cutlass.Array(cutlass.Int32, (NT // 8) * (BK // 32))
-    lane_k = (tid % 16) * 2
     for ks in cutlass.range_constexpr(BK // 32):
         kk = (0) * BK + ks * 32 + (tid % 8) * 4
         for j in cutlass.range_constexpr(8 * MT):
