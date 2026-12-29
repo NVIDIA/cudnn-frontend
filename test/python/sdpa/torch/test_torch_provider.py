@@ -718,25 +718,34 @@ def test_dense_provider_cuda_graph_replay_and_no_sync():
 @pytest.mark.L0
 def test_handle_restreams_on_stream_switch():
     """Switching torch's current stream across public SDPA calls re-binds the cached handle cleanly."""
+    from cudnn.sdpa.fwd import torch_op
+
     torch.manual_seed(0)
     side = torch.cuda.Stream()
+    default_stream = torch.cuda.current_stream().cuda_stream
     q0 = torch.randn(1, 8, 64, 64, device="cuda", dtype=torch.bfloat16)
     k0 = torch.randn(1, 8, 64, 64, device="cuda", dtype=torch.bfloat16)
     v0 = torch.randn(1, 8, 64, 64, device="cuda", dtype=torch.bfloat16)
     with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]), torch.no_grad():
         o_def = F.scaled_dot_product_attention(q0, k0, v0)
+    handle = torch_op._tls.handles[q0.device]
+    assert handle.stream == default_stream
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side), sdpa_kernel([SDPBackend.CUDNN_ATTENTION]), torch.no_grad():
         q1 = torch.randn_like(q0)
         k1 = torch.randn_like(k0)
         v1 = torch.randn_like(v0)
         o_side = F.scaled_dot_product_attention(q1, k1, v1)
+        assert torch_op._tls.handles[q0.device] is handle
+        assert handle.stream == side.cuda_stream != default_stream
     side.synchronize()
     q2 = torch.randn_like(q0)
     k2 = torch.randn_like(k0)
     v2 = torch.randn_like(v0)
     with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]), torch.no_grad():
         o_back = F.scaled_dot_product_attention(q2, k2, v2)
+    assert torch_op._tls.handles[q0.device] is handle
+    assert handle.stream == default_stream
     for (q, k, v), got in (((q0, k0, v0), o_def), ((q1, k1, v1), o_side), ((q2, k2, v2), o_back)):
         o_ref, _, _, _ = math_ref(q, k, v, False, None)
         assert (got.float() - o_ref).abs().max().item() < 2.5e-2
