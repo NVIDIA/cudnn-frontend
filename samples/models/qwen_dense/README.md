@@ -541,8 +541,14 @@ kernel check reads the launch shape of the grid from the entry as it reads that 
 second row is the entry's side: the entry's own suites run that grid at both weight shapes, 33 and 64 rows among
 their counts -- every row against a call of one token tile and replayed, the largest grid against the fp64 bound --
 on compute capability 10.0, 10.3 and 10.7 (`docs/operations/gemm_fusions/fp8_projection_decode.md`,
-`docs/operations/determinism.md`). The runs of this sample recorded on this page are older than the row: none of them
-had the entry above 32 sequences. Nothing above 32 rows is a measured form of the entry, and this page states no time
+`docs/operations/determinism.md`). This sample ran the second row on compute capability 10.0 and 10.7 (2026-12-29; a
+GB200 with 152 SMs and a VR200-class part with 212 SMs; the 27B checkpoint on the default stack, plain decode, at 33,
+48 and 64 sequences; one functional run a count, nothing timed): `[00] PASS` in each, the in-projection on its entry
+inside its band and equal between one sequence alone and the sequence among the others, the step recorded and replayed
+with the launches of a step of 32 sequences, and the kernel check on the grid's kernel and launch shape. On compute
+capability 10.3 this sample has not run above 32 sequences: the class is in the second row on the entry's suites. The
+other runs of this sample recorded on this page are older than the row: none of them had the entry above 32 sequences.
+Nothing above 32 rows is a measured form of the entry, and this page states no time
 of such a step. The second row is a decode step's alone: a step of several tokens per sequence keeps the copy from 33
 rows ("The verify step"), and a prompt pass of 33 rows or more keeps the row it has ("The prompt pass").
 On every other class, from 65 sequences of a decode step and from 33 rows of a step of several tokens per sequence

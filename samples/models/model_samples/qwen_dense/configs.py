@@ -156,7 +156,10 @@ PROJECTION_SITES = (
 
 #: the rows of the FP8 projection entry at the in-projection, by row count: (first row count, last row count, tokens per
 #: sequence, the GPU classes of the row, those of them on which a sequence alone against the sequence among the others is
-#: a gate).  A row names a class once its form has run there at both weight shapes; on a class a row leaves out, the block
+#: a gate).  A row names a class once its form has run there at both weight shapes: the first row at every row count,
+#: each a kernel of its own; the second in its one rendering, which is the kernel of all its row counts.  The entry's
+#: own cells run that rendering at 33 and 64 rows, and in the row's form at 33, on each class the second row names; this
+#: sample ran it at 33, 48 and 64 sequences on compute capability 10.0 and 10.7.  On a class a row leaves out, the block
 #: is on its multiply over a copy at that row's counts.  Up to 32 rows a call is one token tile of the entry, its kernel
 #: specialised on the row count, in a decode step and in a step of several tokens per sequence.  A decode step of 33 to
 #: 64 sequences is ONE launch as well: the entry's one rendering for every row count above a tile, a grid of 32-row
