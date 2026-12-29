@@ -638,6 +638,161 @@ def test_fp8_single_query_guard_is_current(monkeypatch):
         assert not wrong, f"cuDNN {cudnn.backend_version()} at or above the recorded fix {recorded}: {errors}"
 
 
+# ------------------------------------------------------------------------- FP8 THD one-token decode guard at d <= 64
+# On cc 10.0 / 10.7 the backend ignores the even-numbered keys among the first 128 of every sequence for a per-tensor FP8
+# forward graph with THD queries of one token, d_qk <= 64 and no GQA (9.29, 9.30.0.38; fixed in 9.30.0.39, which reports the
+# same 93000). sdpa/fwd/backend_guard.py declines those graphs below FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN.
+
+_FP8_THD_SQ1 = dict(_FP8, device_cc=(10, 0), s_q=1, s_kv=256, d_qk=64, d_v=64, h_q=8, h_kv=8, thd=True, padded=True)
+_FP8_THD_SQ1_GUARD = "backend ignores keys for per-tensor FP8 SDPA forward with THD queries of one token per sequence"
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 7)])
+@pytest.mark.parametrize("d", [32, 64])
+@pytest.mark.parametrize("over", [{}, dict(has_paged_kv=True), dict(h_q=1, h_kv=1)], ids=["nonpaged", "paged", "one_head"])
+def test_fp8_thd_one_token_small_d_guard_arms(monkeypatch, cc, d, over):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.30.0")
+    reason = backend_guard(None, _facts(**{**_FP8_THD_SQ1, "device_cc": cc, "d_qk": d, "d_v": d, **over}))
+    assert reason is not None and _FP8_THD_SQ1_GUARD in reason and reason.endswith(_TAIL), reason
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize(
+    "over",
+    [
+        dict(h_kv=2),
+        dict(s_q=2),
+        dict(thd=False, padded=False),
+        dict(d_qk=96, d_v=96),
+        dict(device_cc=(9, 0)),
+        dict(device_cc=(12, 0)),
+        dict(is_fp8=False, dtype=cudnn.data_type.BFLOAT16),
+        dict(is_backward=True),
+    ],
+)
+def test_fp8_thd_one_token_small_d_guard_leaves_other_graphs_alone(monkeypatch, over):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    assert backend_guard(None, _facts(**{**_FP8_THD_SQ1, **over})) is None
+
+
+@pytest.mark.cpu_only_test
+def test_fp8_thd_one_token_small_d_guard_version_bound(monkeypatch):
+    facts = _facts(**_FP8_THD_SQ1)
+    for version, armed in ((92400, True), (92900, True), (93000, True), (93001, False), (93100, False)):
+        monkeypatch.setattr(cudnn, "backend_version", lambda version=version: version)
+        monkeypatch.setattr(cudnn, "backend_version_string", lambda version=version: str(version))
+        assert (backend_guard(None, facts) is not None) == armed, version
+
+
+def _requires_fp8_thd_sq1_device():
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in _bg.FP8_THD_SQ1_SMALL_D_WRONG_O_DEVICES:
+        pytest.skip("the FP8 THD one-token guard covers cc 10.0 / 10.3 / 10.7 devices")
+
+
+def _fp8_thd_sq1_graph(d, page, pos, b=4, h=8, s_kv=256):
+    """THD E4M3 graph, one query token per sequence, one dominant key at ``pos`` of every sequence (K = 8, V = 1 there, 0
+    elsewhere, Q = 1): O must be 1. ``page`` > 0 pages K/V into pools of that many rows."""
+    import torch
+    from sdpa.fp8 import GraphFwdUid as U, generate_graph_fwd
+
+    g = generate_graph_fwd(cudnn.data_type.FP8_E4M3, cudnn.data_type.BFLOAT16, b, h, h, h, 1, s_kv, d, d, d**-0.5, page, is_ragged=True)
+    g.validate()
+    g.build_operation_graph()
+    q = torch.ones(b, 1, h, d, device="cuda")
+    k = torch.zeros(b, s_kv, h, d, device="cuda")
+    v = torch.zeros(b, s_kv, h, d, device="cuda")
+    k[:, pos], v[:, pos] = 8.0, 1.0
+    if page:  # pools (blocks, H, page, D); sequence i owns blocks [i * n, (i + 1) * n)
+        n = s_kv // page
+        k, v = (x.reshape(b, n, page, h, d).permute(0, 1, 3, 2, 4).reshape(b * n, h, page, d).contiguous().transpose(1, 2) for x in (k, v))
+    o = torch.full((b, 1, h, d), float("nan"), device="cuda", dtype=torch.bfloat16)
+    rows = torch.arange(b + 1, device="cuda", dtype=torch.int64)
+    pack = {
+        int(U.q): q.to(torch.float8_e4m3fn).transpose(1, 2),
+        int(U.k): k.to(torch.float8_e4m3fn).transpose(1, 2),
+        int(U.v): v.to(torch.float8_e4m3fn).transpose(1, 2),
+        int(U.o): o.transpose(1, 2),
+        int(U.stats): torch.empty(b, 1, h, 1, device="cuda").transpose(1, 2),
+        int(U.o_amax): torch.empty(1, device="cuda"),
+        int(U.q_seq_len): torch.ones(b, dtype=torch.int32, device="cuda"),
+        int(U.kv_seq_len): torch.full((b,), s_kv, dtype=torch.int32, device="cuda"),
+        int(U.q_ragged_offset): rows * h * d,
+        int(U.o_ragged_offset): rows * h * d,
+        int(U.stats_ragged_offset): rows * h,
+    }
+    if page:
+        table = torch.arange(b * (s_kv // page), dtype=torch.int32, device="cuda").reshape(b, 1, -1, 1)
+        pack[int(U.k_block_table)] = pack[int(U.v_block_table)] = table
+    else:
+        pack[int(U.k_ragged_offset)] = pack[int(U.v_ragged_offset)] = rows * s_kv * h * d
+    for uid in (U.q_descale, U.k_descale, U.v_descale, U.s_scale, U.s_descale, U.o_scale):
+        pack[int(uid)] = torch.ones(1, device="cuda")
+    return g, pack, lambda: (o.float() - 1).abs().max().item()
+
+
+_FP8_THD_SQ1_CONTRACTS = [(64, 0, 2), (32, 0, 64), (64, 32, 2)]
+
+
+@pytest.mark.parametrize("d,page,pos", _FP8_THD_SQ1_CONTRACTS)
+def test_fp8_thd_one_token_small_d_default_never_runs_a_wrong_backend_plan(monkeypatch, d, page, pos):
+    """Below the bound the guarded graph declines with the guard's reason (no FROST row serves it); at or above it, the
+    default walk returns the right O."""
+    import torch
+
+    _requires_fp8_thd_sq1_device()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    g, pack, error = _fp8_thd_sq1_graph(d, page, pos)
+    if cudnn.backend_version() < _bg.FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN:
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=_FP8_THD_SQ1_GUARD):
+            g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+            g.check_support()
+            g.build_plans()
+        return
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    g.check_support()
+    g.build_plans()
+    g.execute(pack, torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8))
+    torch.cuda.synchronize()
+    assert error() < 0.05, error()
+
+
+def test_fp8_thd_one_token_small_d_guard_is_current(monkeypatch):
+    """Detector for FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN: with the guard lifted, the installed backend's first buildable plan
+    runs the trigger contracts. Below 9.30.0 at least one must be wrong; at or above the recorded bound every one must be
+    right. A 9.30.0 build is either (.38 wrong, .39 right, both report 93000), so it is reported, not asserted."""
+    import torch
+
+    _requires_fp8_thd_sq1_device()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    recorded = _bg.FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN
+    monkeypatch.setattr(_bg, "FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN", 0)  # lift the guard
+    errors = {}
+    for d, page, pos in _FP8_THD_SQ1_CONTRACTS:
+        g, pack, error = _fp8_thd_sq1_graph(d, page, pos)
+        g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        for index in (i for i, p in enumerate(g.plans) if not is_python_engine(p.engine_id)):
+            try:
+                g.build_plan_at_index(index)
+            except cudnn.cudnnGraphNotSupportedError:
+                continue
+            g.execute_plan_at_index(pack, torch.empty(max(g.get_workspace_size_plan_at_index(index), 1), device="cuda", dtype=torch.uint8), index=index)
+            torch.cuda.synchronize()
+            errors[(d, page, pos, g.get_plan_name_at_index(index))] = error()
+            break
+    if not errors:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} builds no backend plan for the trigger contracts")
+    wrong = any(err > 0.05 for err in errors.values())
+    print(f"cuDNN {cudnn.backend_version()}: {'wrong' if wrong else 'right'} {errors}")
+    if cudnn.backend_version() < 93000:
+        assert wrong, f"cuDNN {cudnn.backend_version()} returns the right O on {errors}: the guard's domain or bound is stale"
+    elif cudnn.backend_version() >= recorded:
+        assert not wrong, f"cuDNN {cudnn.backend_version()} at or above the recorded bound {recorded}: {errors}"
+
+
 # ------------------------------------------------------------------------------------ paged THD decode engine-10 guard
 # The native SM100 / SM107 forward engines (10, and 18 on cc 10.7) return a wrong O for a paged d128 forward with THD
 # queries of one token per sequence (declared S_q = 1); sdpa/fwd/backend_guard.py keeps them off those graphs until a
@@ -1567,6 +1722,162 @@ def test_fp8_paged_bf16_o_offers_no_wrong_backend_plan(monkeypatch, b, hq, hkv, 
     assert all(err < 0.05 for err in errors.values()), f"cuDNN {cudnn.backend_version()}: rel_rms per plan {errors}"
 
 
+# ------------------------------------------------------------------------- FP8 THD d192 x 128 hang engine guard
+# The backend's per-tensor FP8 forward hangs the GPU for packed (THD) d_qk 192 / d_v 128 graphs on cc 10.0 / 10.7 (every
+# build up to 9.30.0.38; fixed in 9.30.0.39, which reports the same 93000). sdpa/fwd/backend_guard.py keeps the unified
+# engines and their composite counterparts off those graphs below FP8_THD_D192_HANG_FIXED_IN; FROST serves them. The GPU
+# tests below only list plans, or execute the default walk the guard has already cleared: nothing here launches a guarded plan.
+
+_FP8_THD_D192 = dict(
+    b=2, h_q=16, h_kv=16, s_q=512, s_kv=512, d_qk=192, d_v=128, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.BFLOAT16,
+    is_fp8=True, is_mxfp8=False, thd=True, padded=True, device_cc=(10, 0), device_sm_count=148,
+)  # fmt: skip
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("cc, engines", [((10, 0), {10, 3}), ((10, 3), {10, 3}), ((10, 7), {18, 10, 16, 3})])
+@pytest.mark.parametrize(
+    "over",
+    [{}, dict(s_q=4, s_kv=4096), dict(h_q=32, h_kv=4, s_q=256, s_kv=2048), dict(s_q=1), dict(dtype_o=cudnn.data_type.FP8_E4M3)],
+    ids=["prefill", "mtp", "gqa", "one_token", "e4m3_o"],
+)
+def test_fp8_thd_d192_hang_engine_guard_arms(monkeypatch, cc, engines, over):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.30.0")
+    excluded = _bg.backend_engine_guard(None, _facts(**{**_FP8_THD_D192, **over, "device_cc": cc}))
+    assert set(excluded) == engines and all("hangs the GPU" in excluded[e] and "otherwise the graph is declined" in excluded[e] for e in engines)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize(
+    "over",
+    [
+        dict(d_qk=128, d_v=128),
+        dict(d_qk=192, d_v=192),
+        dict(thd=False, padded=False),
+        dict(has_paged_kv=True, page_size=64),
+        dict(thd=False, mixed_qkv_ragged=True),
+        dict(mixed_qkv_ragged=True),  # ragged Q, dense K / V: not packed
+        dict(is_fp8=False, dtype=cudnn.data_type.BFLOAT16),
+        dict(is_fp8=False, is_mxfp8=True),
+        dict(is_backward=True),
+        dict(device_cc=(9, 0), device_sm_count=132),
+        dict(device_cc=(12, 0), device_sm_count=188),
+    ],
+)
+def test_fp8_thd_d192_hang_engine_guard_leaves_other_graphs_alone(monkeypatch, over):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.30.0")
+    assert _bg.backend_engine_guard(None, _facts(**{**_FP8_THD_D192, **over})) == {}
+
+
+@pytest.mark.cpu_only_test
+def test_fp8_thd_d192_hang_engine_guard_version_bound(monkeypatch):
+    facts = _facts(**_FP8_THD_D192)
+    for version, armed in ((92400, True), (92900, True), (93000, True), (93001, False), (93100, False)):
+        monkeypatch.setattr(cudnn, "backend_version", lambda version=version: version)
+        monkeypatch.setattr(cudnn, "backend_version_string", lambda version=version: str(version))
+        assert bool(_bg.backend_engine_guard(None, facts)) == armed, version
+
+
+def _requires_fp8_thd_d192_device():
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in _bg.FP8_THD_D192_HANG_DEVICES:
+        pytest.skip("the FP8 THD d192 hang guard covers cc 10.0 / 10.3 / 10.7 devices")
+
+
+def _fp8_thd_d192_graph(b, hq, hkv, sq, skv, implementation=None, cu_seq_len=True):
+    """Packed per-tensor E4M3 forward, d_qk 192 / d_v 128, every request ``sq`` queries over ``skv`` keys, bottom-right
+    causal, BF16 O + Amax_O, and the fp32 reference of O. Lengths come as cu_seq_len tensors, or as per-request seq_len
+    tensors (``cu_seq_len=False``; the form COMPOSITE plans)."""
+    import torch
+
+    d, dv, f8 = 192, 128, torch.float8_e4m3fn
+    gen = torch.Generator(device="cuda").manual_seed(192)
+    q = (torch.randn(b * sq, hq, d, device="cuda", generator=gen) * 0.5).to(f8)
+    k = (torch.randn(b * skv, hkv, d, device="cuda", generator=gen) * 0.5).to(f8)
+    v = (torch.randn(b * skv, hkv, dv, device="cuda", generator=gen) * 0.5).to(f8)
+    o = torch.empty(b * sq, hq, dv, device="cuda", dtype=torch.bfloat16)
+    cq = torch.arange(0, b * sq + 1, sq, device="cuda", dtype=torch.int32).view(-1, 1, 1, 1)
+    ckv = torch.arange(0, b * skv + 1, skv, device="cuda", dtype=torch.int32).view(-1, 1, 1, 1)
+    scales = [torch.full((1, 1, 1, 1), x, device="cuda") for x in (1.0, 1.0, 1.0, 448.0, 1.0 / 448.0, 1.0)]
+    g = pygraph(io_data_type=cudnn.data_type.FP8_E4M3, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+
+    ragged = {}
+
+    def packed(h, s, width, offsets):
+        t = g.tensor(dim=[b, h, s, width], stride=[h * width * s, width, h * width, 1], data_type=cudnn.data_type.FP8_E4M3)
+        r = g.tensor_like(offsets)
+        ragged[r] = offsets
+        return t.set_ragged_offset(r).set_ragged_offset_multiplier(h * width)
+
+    Q, K, V = packed(hq, sq, d, cq), packed(hkv, skv, d, ckv), packed(hkv, skv, dv, ckv)
+    if cu_seq_len:
+        lengths = {"cu_seq_len_q": cq, "cu_seq_len_kv": ckv}
+    else:
+        lengths = {
+            "seq_len_q": torch.full((b, 1, 1, 1), sq, device="cuda", dtype=torch.int32),
+            "seq_len_kv": torch.full((b, 1, 1, 1), skv, device="cuda", dtype=torch.int32),
+        }
+    L = {name: g.tensor_like(t) for name, t in lengths.items()}
+    S = [g.tensor_like(t) for t in scales]
+    O, _, _, AMAX = g.sdpa_fp8(
+        q=Q, k=K, v=V, descale_q=S[0], descale_k=S[1], descale_v=S[2], scale_s=S[3], descale_s=S[4], scale_o=S[5],
+        generate_stats=False, attn_scale=d**-0.5, use_padding_mask=True, **L,
+        use_causal_mask_bottom_right=True, **({"implementation": getattr(cudnn.attention_implementation, implementation)} if implementation else {}),
+    )  # fmt: skip
+    O.set_output(True).set_dim([b, hq, sq, dv]).set_stride([hq * dv * sq, dv, hq * dv, 1]).set_data_type(cudnn.data_type.BFLOAT16)
+    RO = g.tensor_like(cq)
+    ragged[RO] = cq
+    O.set_ragged_offset(RO).set_ragged_offset_multiplier(hq * dv)
+    AMAX.set_output(True).set_dim([1, 1, 1, 1]).set_stride([1, 1, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    g.validate()
+    g.build_operation_graph()
+    qf = q.float().view(b, sq, hq, d).transpose(1, 2)
+    kf = k.float().view(b, skv, hkv, d).transpose(1, 2).repeat_interleave(hq // hkv, 1)
+    vf = v.float().view(b, skv, hkv, dv).transpose(1, 2).repeat_interleave(hq // hkv, 1)
+    keep = torch.ones(sq, skv, device="cuda", dtype=torch.bool).tril(skv - sq)
+    ref = torch.softmax((qf @ kf.transpose(-1, -2) * d**-0.5).masked_fill(~keep, float("-inf")), -1) @ vf
+    pack = {Q: q, K: k, V: v, O: o, AMAX: torch.zeros(1, 1, 1, 1, device="cuda")}
+    pack.update({L[name]: t for name, t in lengths.items()})
+    pack.update(ragged)
+    pack.update(dict(zip(S, scales)))
+    return g, pack, o, ref.transpose(1, 2).reshape(b * sq, hq, dv)
+
+
+_FP8_THD_D192_CONTRACTS = [(2, 8, 8, 256, 256), (4, 16, 16, 4, 1024), (2, 16, 4, 64, 512)]
+
+
+@pytest.mark.parametrize("implementation, cu_seq_len", [(None, True), (None, False), ("UNIFIED", True), ("COMPOSITE", False)])
+@pytest.mark.parametrize("b, hq, hkv, sq, skv", _FP8_THD_D192_CONTRACTS)
+def test_fp8_thd_d192_never_offers_the_hanging_engines(monkeypatch, implementation, cu_seq_len, b, hq, hkv, sq, skv):
+    """Plans only (nothing is built or executed): below the bound no guarded engine is listed."""
+    _requires_fp8_thd_d192_device()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    g, *_ = _fp8_thd_d192_graph(b, hq, hkv, sq, skv, implementation, cu_seq_len)
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    excluded = _bg.backend_engine_guard(g, g._facts_for(graph_analyzer.analyze))
+    fixed_in = _bg.FP8_THD_D192_HANG_FIXED_IN
+    assert bool(excluded) == (fixed_in is None or cudnn.backend_version() < fixed_in)
+    listed = {int(p.engine_id) for p in g.plans}
+    assert not set(excluded) & listed, sorted(listed)
+    assert listed, "no plan listed"
+
+
+@pytest.mark.parametrize("b, hq, hkv, sq, skv", _FP8_THD_D192_CONTRACTS)
+def test_fp8_thd_d192_default_is_right(monkeypatch, b, hq, hkv, sq, skv):
+    """The default plan (FROST below the bound) returns O within FP8 rounding of an fp32 reference."""
+    _requires_fp8_thd_d192_device()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    g, pack, o, ref = _fp8_thd_d192_graph(b, hq, hkv, sq, skv)
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    if cudnn.backend_version() < _bg.FP8_THD_D192_HANG_FIXED_IN:
+        assert is_python_engine(int(g.plans[0].engine_id)), g.get_plan_name_at_index(0)
+    _run_plan(g, pack, 0)
+    assert _rel_rms(o, ref) < 0.05, (g.get_plan_name_at_index(0), _rel_rms(o, ref))
+
+
 # ------------------------------------------------------------------------------- non-positive attn_scale engine guard
 # The native forward engines of cc 9.0 and cc 10.x return a non-finite O for a half graph with attn_scale <= 0 wherever a
 # score is masked. sdpa/fwd/backend_guard.py keeps them off such graphs; the backend's engine 8 and FROST serve them.
@@ -1704,9 +2015,10 @@ def test_nonpositive_scale_engine_guard_is_current(monkeypatch):
 
 
 # ------------------------------------------------------------------------------------------ cc 8.x dense override guard
-# On cc 8.x a dense half-precision graph with execute-time shape overrides runs on the backend only, and below the
-# 9.30.0.38 release its engine 8 reads the unused Q/K/V rows and writes O past the live extent. sdpa/fwd/backend_guard.py
-# keeps the backend off those graphs below DENSE_OVERRIDE_WRONG_O_FIXED_IN, so the graph is refused instead of answered wrongly.
+# On cc 8.x a dense half-precision graph with execute-time shape overrides runs on the backend or the K-prefetch body, and
+# below the 9.30.0.38 release the backend's engine 8 reads the unused Q/K/V rows and writes O past the live extent.
+# sdpa/fwd/backend_guard.py keeps the backend off those graphs below DENSE_OVERRIDE_WRONG_O_FIXED_IN, so the graph runs on the
+# K-prefetch body, or is refused where that body does not serve it, instead of being answered wrongly.
 
 _OVERRIDE = dict(
     is_mxfp8=False, dtype=cudnn.data_type.BFLOAT16, dtype_o=cudnn.data_type.BFLOAT16, s_q=512, s_kv=512, device_cc=(8, 0),
@@ -1814,19 +2126,17 @@ def _run_dense_override(g, declared, d, mask, b, s_q, s_kv, index=None):
 
 
 @pytest.mark.parametrize("d,mask,b,s_q,s_kv", _OVERRIDE_RUNS)
-def test_dense_override_default_is_right_or_refused(monkeypatch, d, mask, b, s_q, s_kv):
-    """Whatever the installed backend, the default walk either refuses the graph naming the defect (guard armed) or returns
-    the right live O over NaN tails."""
+def test_dense_override_default_is_right(monkeypatch, d, mask, b, s_q, s_kv):
+    """Whatever the installed backend, the default walk leads with the K-prefetch body and returns the right live O over NaN
+    tails; with the guard armed no backend plan is offered at all."""
     _requires_dense_override_device()
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     g, declared = _dense_override_graph(d, mask)
-    if cudnn.backend_version() < _bg.DENSE_OVERRIDE_WRONG_O_FIXED_IN:
-        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="execute-time shape overrides"):
-            g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-            g.check_support()
-            g.build_plans()
-        return
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+    assert is_python_engine(g.plans[0].engine_id), names
+    if cudnn.backend_version() < _bg.DENSE_OVERRIDE_WRONG_O_FIXED_IN:
+        assert all(is_python_engine(p.engine_id) for p in g.plans), names
     g.check_support()
     g.build_plans()
     assert _run_dense_override(g, declared, d, mask, b, s_q, s_kv) < 0.05

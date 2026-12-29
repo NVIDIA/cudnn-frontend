@@ -22,6 +22,7 @@ per sequence.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import sys
 from types import SimpleNamespace
@@ -30,7 +31,7 @@ import pytest
 import torch
 from cudnn.frost.tile_dsl.thd import THD_BWD_META_WORDS
 
-from frost_test_utils import _SM, requires_bwd_engine_row, requires_dsl, requires_pre_rubin_blackwell
+from frost_test_utils import _SM, requires_bwd_engine_row, requires_dsl, requires_pre_rubin_blackwell, tensor_ending_at_unmapped_page
 
 import cudnn
 
@@ -109,7 +110,7 @@ def _cos(a, b):
     return float((a @ b) / (a.norm() * b.norm() + 1e-30))
 
 
-def _run(lens_q, lens_kv, h=2, d=_D, dtype=torch.bfloat16, token_major_stats=False, adapter=None):
+def _run(lens_q, lens_kv, h=2, d=_D, dtype=torch.bfloat16, token_major_stats=False, adapter=None, stats_at_page_end=False):
     from cudnn.sdpa.bwd.api_dsl import SdpaBwdDslSm100
 
     dev, b = "cuda", len(lens_q)
@@ -171,21 +172,23 @@ def _run(lens_q, lens_kv, h=2, d=_D, dtype=torch.bfloat16, token_major_stats=Fal
     )
     assert api.check_support()
     ws = torch.empty(api.scratch_workspace_bytes(), dtype=torch.uint8, device=dev)
-    api.execute(
-        view(q_p),
-        view(k_p),
-        view(v_p),
-        view(o_p),
-        view(do_p),
-        stats,
-        view(dq),
-        view(dk),
-        view(dv),
-        workspace=ws,
-        seq_q_lens=torch.tensor(lens_q, dtype=torch.int32, device=dev),
-        seq_kv_lens=torch.tensor(lens_kv, dtype=torch.int32, device=dev),
-    )
-    torch.cuda.synchronize()
+    # stats_at_page_end: the caller's Stats ends at the last mapped byte, so a read past its last row faults.
+    with tensor_ending_at_unmapped_page(stats) if stats_at_page_end else contextlib.nullcontext(stats) as stats:
+        api.execute(
+            view(q_p),
+            view(k_p),
+            view(v_p),
+            view(o_p),
+            view(do_p),
+            stats,
+            view(dq),
+            view(dk),
+            view(dv),
+            workspace=ws,
+            seq_q_lens=torch.tensor(lens_q, dtype=torch.int32, device=dev),
+            seq_kv_lens=torch.tensor(lens_kv, dtype=torch.int32, device=dev),
+        )
+        torch.cuda.synchronize()
 
     bad = []
     for i in range(b):
@@ -233,6 +236,19 @@ def test_fixed_d512_thd_envelope(twin, dtype, token_major_stats, monkeypatch):
     monkeypatch.setattr(api_dsl, "load_template", spy)
     _run([128, 64], [96, 192], d=384, dtype=dtype, token_major_stats=token_major_stats, adapter=Adapter)
     assert served == ["sm100/d512_f16_2x2/kernel.py" if twin else "sm100/d512_f16_role_split/kernel.py"]
+
+
+@pytest.mark.parametrize("twin", [False, True], ids=["role_split", "2x2"])
+@pytest.mark.parametrize("token_major_stats", [False, True], ids=["head_major", "token_major"])
+def test_thd_dead_units_read_stats_in_bounds(twin, token_major_stats):
+    """The occupancy-sized THD grid hands out dead initial units (batch == B, so the packed row is T_q). Without bound
+    ragged offsets they must not load the LSE at row T_q: Stats ends at an unmapped page, so that read faults. One head,
+    so the row past the last token is past the buffer in both packings (head-major, it is the next head's first row)."""
+    from cudnn.sdpa.bwd.kernels.sm100.d512_f16_2x2.host import SdpaBwdDslSm100D512TwoByTwo
+    from cudnn.sdpa.bwd.kernels.sm100.d512_f16_role_split.host import SdpaBwdDslSm100D512RoleSplit
+
+    adapter = SdpaBwdDslSm100D512TwoByTwo if twin else SdpaBwdDslSm100D512RoleSplit
+    _run((100, 77, 5), (100, 77, 5), h=1, token_major_stats=token_major_stats, adapter=adapter, stats_at_page_end=True)
 
 
 @pytest.mark.parametrize("dt", (torch.bfloat16, torch.float16), ids=("bf16", "fp16"))

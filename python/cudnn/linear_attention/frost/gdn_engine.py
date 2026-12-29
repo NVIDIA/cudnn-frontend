@@ -14,7 +14,7 @@ import cudnn
 from cudnn import cpp_launcher
 from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 
-from cudnn.frost.buffers import data_ptr, dense_span, dtype_name, is_contiguous
+from cudnn.frost.buffers import current_sm, data_ptr, dense_span, dtype_name, is_contiguous
 from cudnn.frost.device import compute_capability, current_device, multiprocessor_count
 from cudnn.frost.workspace import WorkspaceLayout, carve_plan
 from ..graph_analyzer import BUFFER_NAME_FROM_CUDNN, analyze, qk_l2norm_eps
@@ -33,6 +33,7 @@ from .engine import (
 )
 
 TMA_PORTS = frozenset({"q", "k", "v", "O", "dO", "dQ", "dK", "dV", "state_checkpoints", "initial_state", "final_state"})
+SM90 = 90  # Hopper: GDN forward runs the sm90 kernel (frost/hopper/gdn_plan.py)
 
 
 def dense_rows(t) -> bool:
@@ -81,6 +82,11 @@ def build_gdn(graph):
             from .kernel import gdn_bprop_f16 as bwd_module
 
         return CompiledGdnBwd(node, bwd_module, recompute_module)
+    if node.node_type.name == "GDN" and current_sm() == SM90:
+        # Hopper: the sm90 kernel (frost/hopper), the same plan and workspace contract as the Blackwell one
+        from .hopper.gdn_plan import build_gdn_sm90
+
+        return build_gdn_sm90(graph)
     from .kernel import gdn_prefill_f16 as kernel_module
 
     return CompiledGdn(node, kernel_module)
@@ -145,14 +151,20 @@ def gdn_support_gates(engine: str, facts) -> None:
 
 
 class GdnFrostEngine(BaseEngine):
-    """FROST chunked-kernel backend for single-node GDN graphs (THD layout); the default GDN engine on SM100 / SM103 / SM107,
-    declining elsewhere so ranking falls back to ``GdnCuTileEngine``."""
+    """FROST chunked-kernel backend for single-node GDN graphs (THD layout); the default GDN engine on SM100 / SM103 / SM107.
+    On SM90 it runs the sm90 kernel (``frost/hopper``: forward, bf16, head dim 128) under the same plan; it declines
+    elsewhere so ranking falls back to ``GdnCuTileEngine``."""
 
     name = "gdn_frost"
     behavior_notes = (cudnn.behavior_note.RUNTIME_COMPILATION,)
 
     def check_support(self, graph) -> None:
         facts = graph._facts_for(analyze)
+        if current_sm() == SM90:
+            from .hopper.gdn_plan import check_support_sm90
+
+            check_support_sm90("GdnFrostEngine", graph, facts)
+            return
         frost_la_gate("GdnFrostEngine", facts, "GDN")
         if facts.d_qk not in (64, 128):
             raise NotImplementedError(f"GdnFrostEngine: q/k head dim must be 64 or 128, got {facts.d_qk}")

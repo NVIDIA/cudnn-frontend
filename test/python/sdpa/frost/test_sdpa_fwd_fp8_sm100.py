@@ -2696,13 +2696,16 @@ class TestDenseFp8SwapAB:
 @requires_pre_rubin_blackwell
 class TestFp8ClusterReduce:
     """The FP8 swap-AB split tile's in-launch reduction (CLUSTER_K_REDUCE) on the SM100 engine: one cell of each form, batch
-    invariance and replay. test_sdpa_fp8_sm107.py runs the same checks on the SM107 engine."""
+    invariance and replay, and the 64-row body's persistent CTAs. test_sdpa_fp8_sm107.py runs the same checks on the SM107
+    engine."""
 
     from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
 
     test_reduction_smoke = staticmethod(_checks.test_fp8_reduction_smoke)
     test_batch_invariance_and_replay = staticmethod(_checks.test_fp8_batch_invariance_and_replay)
     test_body64_cluster_bound_fits_the_device = staticmethod(_checks.test_fp8_body64_cluster_bound_fits_the_device)
+    test_body64_persistent_batch_invariance = staticmethod(_checks.test_fp8_body64_persistent_batch_invariance_and_replay)
+    test_body64_persistent_warm_stress = staticmethod(_checks.test_fp8_body64_persistent_warm_stress)
 
 
 @pytest.mark.L1
@@ -2712,6 +2715,7 @@ class TestFp8ClusterReduceSweep:
 
     test_reduction_matches_reference_and_two_launch_bytes = staticmethod(_checks.test_fp8_reduction_matches_reference_and_two_launch_bytes)
     test_byte_identity_element_budget = staticmethod(_checks.test_fp8_byte_identity_element_budget)
+    test_body64_persistent_split_index = staticmethod(_checks.test_fp8_body64_persistent_split_index_past_int16)
 
 
 @pytest.mark.L0

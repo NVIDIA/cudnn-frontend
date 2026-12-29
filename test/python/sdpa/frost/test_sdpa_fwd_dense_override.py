@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Hopper dense graphs with execute-time shape overrides, live extents below the declaration: the multi-Q owner (D128, D192,
-D256) and the three-warpgroup owner (D128, D256, D512; PackGQA on and off; split-KV)."""
+"""Dense graphs with execute-time shape overrides, live extents below the declaration, on each arch's bounded owners: the
+Hopper multi-Q owner (D128, D192, D256) and three-warpgroup owner (D128, D256, D512; PackGQA on and off; split-KV), and the
+Ampere / Ada K-prefetch body (D64, D128)."""
 
 import itertools
 
@@ -13,24 +14,44 @@ from frost_test_utils import _SM, requires_dsl
 from test_sdpa_fwd_d128_sm90_lengths import _reference
 from test_utils import torch_fork_set_rng
 
-pytestmark = [requires_dsl, pytest.mark.skipif(_SM != 90, reason="requires Hopper")]
+_ARCH = 80 if _SM in (80, 86, 87, 89) else _SM
+_MULTI_Q, _THREE_WG, _K_PREFETCH = "sdpa_fwd_sm90_d128_multi_q", "sdpa_fwd_sm90_f16_three_wg", "sdpa_fwd_sm80_f16_k_prefetch"
+# Per arch: each bounded owner pinned as (engine name, (PackGQA, split-KV) knobs or None for its defaults, head dims); the
+# storages and length modes; one L0 case per dtype x (engine, flavor, mask, storage, lengths) path. The full product is L1.
+_OWNERS = {
+    90: (
+        {
+            "multi_q": (_MULTI_Q, None, (128, 192, 256)),
+            "three_wg": (_THREE_WG, (0, 1), (128, 256, 512)),
+            "three_wg_pack": (_THREE_WG, (1, 1), (128, 256, 512)),
+            "three_wg_split": (_THREE_WG, (1, 4), (128, 256, 512)),
+        },
+        ("declared", "run_sized"),
+        (False, True),
+        {
+            ("multi_q", 128, "tl", "run_sized", False),
+            ("multi_q", 128, "br", "declared", False),
+            ("multi_q", 192, "none", "declared", False),
+            ("multi_q", 256, "tl", "run_sized", True),
+            ("three_wg_pack", 128, "br", "run_sized", False),
+            ("three_wg", 256, "tl", "declared", True),
+            ("three_wg_split", 128, "br", "run_sized", True),
+        },
+    ),
+    80: (
+        {"k_prefetch": (_K_PREFETCH, None, (64, 128))},
+        ("declared", "run_sized", "head_major"),
+        (False,),
+        {("k_prefetch", 64, "tl", "run_sized", False), ("k_prefetch", 128, "br", "declared", False), ("k_prefetch", 128, "none", "head_major", False)},
+    ),
+}
+pytestmark = [requires_dsl, pytest.mark.skipif(_ARCH not in _OWNERS, reason="requires Hopper, Ampere or Ada")]
+_ENGINES, _STORAGES, _LENGTHS, _L0 = _OWNERS.get(_ARCH, _OWNERS[90])
+_ENGINE = next(iter(_ENGINES))
+_OWNER = _ENGINES[_ENGINE][0]
 
 _SENTINEL = -7.0
 _GUARD = 1 << 16
-_MULTI_Q, _THREE_WG = "sdpa_fwd_sm90_d128_multi_q", "sdpa_fwd_sm90_f16_three_wg"
-# Owner engines, each pinned: the multi-Q owner on its default knobs, the three-warpgroup owner with these (PackGQA,
-# split-KV) knobs. A split writes and combines its partials at the live extents.
-_ENGINES = {"multi_q": None, "three_wg": (0, 1), "three_wg_pack": (1, 1), "three_wg_split": (1, 4)}
-# One L0 case per dtype x (engine, flavor, mask, storage, lengths) path; the full product is L1.
-_L0 = {
-    ("multi_q", 128, "tl", "run_sized", False),
-    ("multi_q", 128, "br", "declared", False),
-    ("multi_q", 192, "none", "declared", False),
-    ("multi_q", 256, "tl", "run_sized", True),
-    ("three_wg_pack", 128, "br", "run_sized", False),
-    ("three_wg", 256, "tl", "declared", True),
-    ("three_wg_split", 128, "br", "run_sized", True),
-}
 _CASES = [
     pytest.param(
         engine,
@@ -41,10 +62,8 @@ _CASES = [
         id=f"{engine}-d{d}-{mask}-{storage}-{'lengths' if padded else 'dense'}",
         marks=pytest.mark.L0 if (engine, d, mask, storage, padded) in _L0 else pytest.mark.L1,
     )
-    for engine in _ENGINES
-    for d, mask, storage, padded in itertools.product(
-        (128, 192, 256) if engine == "multi_q" else (128, 256, 512), ("none", "tl", "br"), ("declared", "run_sized"), (False, True)
-    )
+    for engine, (_, _, dims) in _ENGINES.items()
+    for d, mask, storage, padded in itertools.product(dims, ("none", "tl", "br"), _STORAGES, _LENGTHS)
 ]
 
 
@@ -75,16 +94,16 @@ def _declare(B, hq, hk, S, d, io, mask, padded):
     return g
 
 
-def _graph(B, hq, hk, S, d, io, mask, padded, engine="multi_q"):
+def _graph(B, hq, hk, S, d, io, mask, padded, engine=_ENGINE):
     import cudnn
     from cudnn.engines.manifest import family_for
 
     g = _declare(B, hq, hk, S, d, io, mask, padded)
-    knobs = _ENGINES[engine]
-    owner = family_for(g).offered_ids()[_MULTI_Q if knobs is None else _THREE_WG]
+    name, knobs, _ = _ENGINES[engine]
+    owner = family_for(g).offered_ids()[name]
     g.create_execution_plan(owner, {} if knobs is None else {cudnn.knob_type.PACK_GQA: knobs[0], cudnn.knob_type.SPLIT_KV: knobs[1]})
     g.check_support()
-    assert (_MULTI_Q if knobs is None else _THREE_WG) in g.get_plan_name_at_index(0), g.get_plan_name_at_index(0)
+    assert name in g.get_plan_name_at_index(0), g.get_plan_name_at_index(0)
     g.build_plan_at_index(0)
     if knobs is not None and knobs[1] > 1:
         from cudnn.sdpa.fwd.engines import LIVE_S_Q_SPLIT_OWNERS
@@ -101,6 +120,8 @@ def _storage(storage, B, b, S, s_live, h, w, fill, dtype):
         return full, full[:b, :s_live], _bshd(B, h, S, w), lambda: torch.cat([full[:b, s_live:].flatten(), full[b:].flatten()])
     n = b * s_live * h * w
     full = torch.full((n + _GUARD,), fill, device="cuda", dtype=dtype)
+    if storage == "head_major":
+        return full, full[:n].view(b, h, s_live, w).transpose(1, 2), [h * s_live * w, s_live * w, w, 1], lambda: full[n:]
     return full, full[:n].view(b, s_live, h, w), _bshd(b, h, s_live, w), lambda: full[n:]
 
 
@@ -174,7 +195,7 @@ def test_dense_override_declared_batch_fits_the_grid_with_default_knobs(B):
     from cudnn.engines.manifest import family_for
 
     g = _declare(B, 1, 1, 2, 128, cudnn.data_type.BFLOAT16, "none", False)
-    owner = family_for(g).offered_ids()["sdpa_fwd_sm90_d128_multi_q"]
+    owner = family_for(g).offered_ids()[_OWNER]
     if B > 65535:
         with pytest.raises(Exception, match="65535"):
             g.create_execution_plan(owner, {})
@@ -193,10 +214,11 @@ def test_dense_override_declared_batch_fits_the_grid_with_default_knobs(B):
 @pytest.mark.parametrize("B", [65535, 65536])
 def test_bounded_adapter_declared_batch_fits_the_grid(B):
     """The adapter's bounded option applies the same grid limit when constructed directly."""
-    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm80, SdpaFwdDslSm90
 
     q, k, v, o = (torch.empty(B, 1, 2, 128, device="cuda", dtype=torch.bfloat16) for _ in range(4))
-    api = SdpaFwdDslSm90(q, k, v, o, scale_softmax=128**-0.5, pack_gqa=False, tile_m=128, tile_n=128, dense_bounded=True)
+    tiles = dict(tile_m=128, tile_n=128) if _ARCH == 90 else {}
+    api = (SdpaFwdDslSm90 if _ARCH == 90 else SdpaFwdDslSm80)(q, k, v, o, scale_softmax=128**-0.5, pack_gqa=False, dense_bounded=True, **tiles)
     if B <= 65535:
         api.check_support()
     else:
@@ -205,6 +227,7 @@ def test_bounded_adapter_declared_batch_fits_the_grid(B):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(_ARCH != 90, reason="the Hopper owner's compile key leaves out the declared extents")
 @pytest.mark.parametrize("engine", ["multi_q", "three_wg_pack", "three_wg_split"])
 @pytest.mark.parametrize("padded", [False, True], ids=["dense", "lengths"])
 @torch_fork_set_rng(seed=2311)
@@ -264,3 +287,35 @@ def test_dense_override_declarations_share_one_compile(monkeypatch, tmp_path, pa
     assert entries[0] and entries[1] == entries[0]
     one = _graph(1, hq, hk, 320, d, io, "br", padded)
     assert one._plan_kernel_entries[0] and one._plan_kernel_entries[0] != entries[0]
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_ARCH != 80, reason="the K-prefetch body's bounded binder")
+def test_dense_override_binder_refuses_operands_outside_the_contract():
+    """The bounded binder reads every operand's live extent and strides; it refuses a live batch past the declaration, a
+    row stride the 16-byte loads cannot step, and an O whose live length differs from Q's, before any launch."""
+    import cudnn
+
+    B, hq, hk, S, d = 2, 4, 2, 256, 64
+    g = _graph(B, hq, hk, S, d, cudnn.data_type.BFLOAT16, "tl", False)
+    ws = torch.empty(max(g.get_workspace_size_plan_at_index(0), 1), device="cuda", dtype=torch.uint8)
+
+    def run(b, sq, skv, o_sq=None, pad=0):
+        o_sq = sq if o_sq is None else o_sq
+        q = torch.zeros(b, sq, hq * d + pad, device="cuda", dtype=torch.bfloat16)[..., : hq * d].view(b, sq, hq, d)
+        k, v = (torch.zeros(b, skv, hk, d, device="cuda", dtype=torch.bfloat16) for _ in range(2))
+        o = torch.zeros(b, o_sq, hq, d, device="cuda", dtype=torch.bfloat16)
+        stats = torch.zeros(b, hq, sq, 1, device="cuda", dtype=torch.float32)
+        pack = {1: q.permute(0, 2, 1, 3), 2: k.permute(0, 2, 1, 3), 3: v.permute(0, 2, 1, 3), 4: o.permute(0, 2, 1, 3), 5: stats}
+        shapes = [[b, hq, sq, d], [b, hk, skv, d], [b, hk, skv, d], [b, hq, o_sq, d], [b, hq, sq, 1]]
+        strides = [[sq * (hq * d + pad), d, hq * d + pad, 1], _bshd(b, hk, skv, d), _bshd(b, hk, skv, d), _bshd(b, hq, o_sq, d), [hq * sq, sq, 1, 1]]
+        g.execute_plan_at_index(pack, ws, 0, override_uids=[1, 2, 3, 4, 5], override_shapes=shapes, override_strides=strides)
+
+    run(2, 100, 120)
+    torch.cuda.synchronize()
+    with pytest.raises(Exception, match="declaration"):
+        run(3, 100, 120)
+    with pytest.raises(Exception, match="multiples"):
+        run(2, 100, 120, pad=4)
+    with pytest.raises(Exception, match="live query length"):
+        run(2, 100, 120, o_sq=99)

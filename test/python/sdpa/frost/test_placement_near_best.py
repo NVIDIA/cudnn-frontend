@@ -16,7 +16,8 @@ frontend commit whose default FROST plan ``fr`` prices. ``fe_timed`` says whethe
 or, where the timed revision is not a recorded commit, only the tree that replayed dispatch and confirmed the plan. A
 cell without them is refused: a timing is only evidence for the backend it was taken on (a newer backend can make a
 FROST lead stale). Facts carry ``backend_lead_engine``, the engine
-of the backend leg's plan, where the source record kept it, so rules that read it are scored on the engine that was timed.
+of the backend leg's plan, where the source record kept it, and dispatch reads ``backend`` as the installed backend version,
+so rules that read either are scored on the engine and build that were timed.
 
 For each cell the test asks the family's ``propose`` which leg runs first and prices it: regret = t(leg) / min(be, fr).
 
@@ -27,7 +28,9 @@ measured leg, or for a study cell the fixture head's verdict). The second term a
 them; any choice at least that good passes, including fixing the gap.
 
 A FROST verdict is priced only while the default's first FROST plan is still ``plan``. A cell whose plan changed (an
-engine, split or tile refit) is stale: it is not priced, and more than ``STALE_BOUND`` of them fails the test. Regenerate
+engine, split or tile refit) is stale: it is not priced, and more than ``STALE_BOUND`` of them fails the test. A backend
+verdict stays priced (its leg's timing still holds), but when the first FROST plan moved, ``fr`` no longer says whether FROST
+now wins: the cell is due a re-price, and more than ``REPRICE_BOUND`` of them fails the test. Regenerate
 the fixture with ``benchmark/placement_gen/near_best_cells.py`` (extract -> verdicts at each nightly's commit -> study ->
 freeze -> publish). The checked-in cells cover released parts only, with no model names; ``CUDNN_FE_PLACEMENT_CELLS`` (paths
 joined by ``os.pathsep``, shard directories or ``.json.gz`` files) adds the private cells of the other parts.
@@ -64,6 +67,7 @@ CLASS_GEOMEAN_BOUND = 1.05
 STUDY_CLASS_GEOMEAN_BOUND = 1.10  # study cells cluster at their entry's threshold, where the two legs are close calls
 CELL_BOUND = 1.25
 STALE_BOUND = 0.02  # fraction of cells whose FROST plan may have moved before the fixture must be regenerated
+REPRICE_BOUND = 0.02  # fraction of cells whose backend verdict was decided against a FROST plan the default no longer runs
 L0_STRIDE = 20  # L0 runs every 20th cell of each class (at least one per class); L1 runs them all
 OLDEST_BACKEND = (9, 24)  # the oldest cuDNN placement serves (the vLLM / SGLang default); its cells form their own tier
 _BACKEND_RE = re.compile(r"^9\.\d+(\.\d+){0,2}(\.dev\d+)?$")
@@ -189,6 +193,23 @@ def backend_tier(cell):
     return f"be<={oldest}" if tuple(int(x) for x in cell["backend"].split(".")[:2]) <= OLDEST_BACKEND else f"be>{oldest}"
 
 
+def backend_version(cell):
+    """``cudnn.backend_version()`` of the build the cell's backend leg was timed on (``9.30.0.39`` -> 93000)."""
+    major, minor, patch = (re.findall(r"\d+", cell["backend"]) + ["0", "0"])[:3]
+    return int(major) * 10000 + int(minor) * 100 + int(patch)
+
+
+def _at_backend(cell, leg):
+    """``leg`` of the cell's facts with dispatch reading the backend the cell was timed on, not the installed one: a rule
+    gated on a backend version is scored on the timing it was priced against."""
+    installed = cudnn.backend_version
+    cudnn.backend_version = lambda: backend_version(cell)
+    try:
+        return leg(_facts(cell["facts"]), cell["dir"])
+    finally:
+        cudnn.backend_version = installed
+
+
 def _geomean(xs):
     return math.exp(sum(map(math.log, xs)) / len(xs))
 
@@ -213,7 +234,7 @@ def score(by_class, leg=first_leg):
     for key, cells in sorted(by_class.items()):
         regrets, over, stale = [], [], []
         for cell in cells:
-            verdict, plan = leg(_facts(cell["facts"]), cell["dir"])
+            verdict, plan = _at_backend(cell, leg)
             if verdict == "frost" and plan != cell["plan"]:
                 stale.append((plan, cell["plan"], _shape(cell)))
                 continue
@@ -225,6 +246,17 @@ def score(by_class, leg=first_leg):
                 over.append((round(regret, 3), round(recorded, 3), _shape(cell)))
         out[key] = (_geomean(regrets) if regrets else 1.0, max(regrets, default=1.0), over, stale)
     return out
+
+
+def reprice_due(by_class, leg=first_leg):
+    """Backend verdicts whose first FROST plan is not the one ``fr`` timed: a new body or plan may now beat the backend."""
+    due = []
+    for cells in by_class.values():
+        for cell in cells:
+            verdict, plan = _at_backend(cell, leg)
+            if verdict == "backend" and plan != cell["plan"]:
+                due.append((plan, cell["plan"], _shape(cell)))
+    return due
 
 
 @pytest.fixture(autouse=True)
@@ -260,6 +292,12 @@ def _check(level):
     assert len(stale) <= STALE_BOUND * n_cells, (
         f"{len(stale)} of {n_cells} cells run a FROST plan other than the one their timing is for; regenerate the fixture "
         f"(benchmark/placement_gen/near_best_cells.py): {stale[:20]}"
+    )
+    due = reprice_due(selected)
+    print(f"backend verdicts due a re-price (first FROST plan moved): {len(due)} of {n_cells}")
+    assert len(due) <= REPRICE_BOUND * n_cells, (
+        f"{len(due)} of {n_cells} backend verdicts were timed against a FROST plan the default no longer runs; re-price them "
+        f"(benchmark/placement_gen/near_best_cells.py): {due[:20]}"
     )
     bad_cells = {k: over for k, (_, _, over, _) in report.items() if over}
     assert not bad_cells, f"cells above max({CELL_BOUND}, recorded default regret): {bad_cells}"
@@ -309,6 +347,7 @@ def test_backend_tier_splits_at_the_oldest_supported_backend():
     assert tier("9.24.0.43") == tier("9.24") == tier("9.23.1") != tier("9.25.1.1") == tier("9.30.0.21")
     assert tier("9.9.0") == tier("9.24.1.1")  # numeric, not lexical
     assert cell_class(dict(_fixture()["cells"][0], backend="9.24.0.43")) != cell_class(dict(_fixture()["cells"][0], backend="9.29.0.40"))
+    assert [backend_version({"backend": v}) for v in ("9.24.0.43", "9.29", "9.30.0.39", "9.30.0.dev1")] == [92400, 92900, 93000, 93000]
 
 
 def _builder():
@@ -569,6 +608,15 @@ def test_a_frost_plan_that_moves_only_its_scheduler_is_stale():
     moved = ";".join(f"SCHED_POLICY={int(v) + 1}" if k == "SCHED_POLICY" else f"{k}={v}" for k, v in (x.split("=") for x in knobs.rstrip("]").split(";")))
     _, _, over, stale = score({"c": [cell]}, leg=lambda facts, direction: ("frost", f"{name}[{moved}]"))["c"]
     assert len(stale) == 1 and not over
+
+
+@pytest.mark.L0
+def test_a_backend_verdict_with_a_moved_frost_plan_is_due_a_reprice():
+    by_class = {k: v[:1] for k, v in list(_selected("L0").items())[:4]}
+    assert len(reprice_due(by_class, leg=lambda facts, direction: ("backend", "another_engine[SPLIT_KV=3]"))) == len(by_class)
+    kept = {k: [dict(c, plan="another_engine[SPLIT_KV=3]") for c in v] for k, v in by_class.items()}
+    assert not reprice_due(kept, leg=lambda facts, direction: ("backend", "another_engine[SPLIT_KV=3]"))
+    assert not reprice_due(by_class, leg=lambda facts, direction: ("frost", "another_engine[SPLIT_KV=3]"))
 
 
 @pytest.mark.L0
