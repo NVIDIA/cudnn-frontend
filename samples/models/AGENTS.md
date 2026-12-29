@@ -970,6 +970,16 @@ Three blocks of `native` are library multiplies; the stack calls FlashInfer for 
   its text. Catch around the library call alone.
 - A mangled library kernel name: the family pattern names what the declared call launches (mainloop, operand type); a
   printed name comes with its length and a digest.
+- A library can name a kernel module by a GPU class and launch, on a newer class, the first class's module at some row
+  counts and its own at others (the 4-bit multiply on compute capability 10.7: its own module from 33 rows). The
+  pattern names the first module; the id says where the class stands in a name (`census.CLASS_MODULES`), the sites
+  carry the plan's class, and a record is read on it -- the class's module by its derived name, never a list of
+  classes; another class's module fails by name. Run a library row at the row counts on both sides of the library's
+  own thresholds on every class the row claims.
+- A library's kernel build can print to standard output. A first use routes what Python writes there to standard
+  error (`_first_use_reports`); the tests keep holding standard output empty, so a line from anywhere else still fails
+  them. A cell that passes on a warm cache says nothing of the first run of a machine: run it on an empty cache of
+  the library too.
 - A layout a provider builds at load is held to the bytes it was made from, at load (its reference copy goes back through
   the same layout).
 - A library tuner's worker processes re-import the main module: a script calling a sample in a tuning context needs its

@@ -113,6 +113,8 @@ FI_SPLIT_K = (
     "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm100_splitkSm100BlockScaledSplitKGemmKernel_object_at__TiledMMA_ThrLayoutVMNK11110000_0"
 )
 FI_PERSISTENT = "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm100Sm100BlockScaledPersistentDenseGemmKernel_object_at__TiledMMA_ThrLayoutVMNK11110000_0"
+# what a kernel build of the stand-in library prints to standard output (``library_defect="prints"``): a made-up line
+FI_BUILD_LINE = "[a stand-in library] a line a kernel class prints while it is built"
 FI_CUTLASS_FP8 = (
     "_ZN7cutlass13device_kernelINS_4gemm6kernel13GemmUniversalIN4cute5tupleIJiiiiEEENS1_10collective13CollectiveMmaINS1_35MainloopSm100TmaUmmaWarpSpecial"
     "izedILi13ELi2ELi4ENS5_IJNS4_1CILi1EEESB_SB_EEENS_4arch5Sm100EEENS5_IJNSA_ILi64EEESG_NSA_ILi128EEEEEENS_12float_e4m3_tENS5_IJlSB_lEEESJ_SK_NS4_8Tiled"
@@ -1541,6 +1543,13 @@ def _kernel_binaries(directory, kernels=ATTENTION_SET, without=(), changed=(), u
     return Path(directory)
 
 
+def _fi_module(module):
+    """The persistent kernel class of the library's 4-bit multiply in the module the library names by another GPU class
+    (``"sm107"``): the name of :data:`FI_PERSISTENT` with that module and its kernel class in the place of the first
+    class's.  Formed from the library's naming, not a record of a run."""
+    return FI_PERSISTENT.replace("gemm_sm100Sm100", f"gemm_{module}{module.capitalize()}")
+
+
 def _stand_ins(
     monkeypatch,
     step_launches=None,
@@ -1638,7 +1647,10 @@ def _stand_ins(
     every other step), ``"other"`` (the 8-bit call launches a kernel of neither family), ``"twin"`` (the 8-bit call
     launches the same CUTLASS multiply on 4-bit operands: another kernel, whose name differs from the library's own far
     from its start), ``"refuses"`` (the library refuses the operands of its first use), ``"mistyped"`` (the same, as a
-    ``TypeError``), ``"build"`` (it cannot build its kernel at its first use), ``"import"`` (the package is installed
+    ``TypeError``), ``"build"`` (it cannot build its kernel at its first use), ``"module <name>"`` (both 4-bit calls launch
+    the persistent kernel class of the module the library names ``<name>``, as on a GPU class with a module of its own:
+    :func:`_fi_module`), ``"prints"`` (every 4-bit call prints :data:`FI_BUILD_LINE` to standard output, as a kernel class
+    that prints while the library builds it), ``"import"`` (the package is installed
     and cannot be imported) or ``"paths"`` (its artifact paths name no folder of the attention kernel set) or ``"checksums"`` (its checksums name no manifest of that set).  Every call of the stand-in is written to ``LIBRARY_CALLS`` with the backend it was handed
     -- its defaults are the library's own, which are not the rows' --, its row count and the shape of its weight.
 
@@ -2229,11 +2241,15 @@ def _stand_ins(
                     raise (ValueError if library_defect == "refuses" else TypeError)("mm_fp4 accepts 2d tensors\n(the library's own check of its operands)")
                 if library_defect == "build":
                     raise RuntimeError("ninja exited with status 1 in /a/local/path")
+                if library_defect == "prints":
+                    print(FI_BUILD_LINE)
                 rows, n, blocks = a.shape[0], b.shape[1], a.shape[1] * 2 // BLOCK
                 down = n <= 128  # the down multiply of the tiny geometry; the output head has more weight rows
                 if library_defect == "chain":
                     for name in (ELEMENTWISE, NVJET, ELEMENTWISE):
                         launch(name)
+                elif library_defect.startswith("module "):
+                    launch(_fi_module(library_defect.split()[1]), DOWN_SHAPE if down else HEAD_SHAPE)
                 else:
                     if library_defect == "extra" and down:
                         launch(ELEMENTWISE)
@@ -2359,9 +2375,10 @@ def _stand_ins(
     return dict(factories(), **stand_ins)
 
 
-def _recorded_run(monkeypatch, sequences=2, stack="fe-cublas", check_kernels=True, max_model_len=DEFAULT_LENGTH, **stand_in):
+def _recorded_run(monkeypatch, sequences=2, stack="fe-cublas", check_kernels=True, max_model_len=DEFAULT_LENGTH, cc=(10, 0), **stand_in):
     """A decode of the tiny geometry on the CPU through the rows of ``stack``, on the stand-in providers and the stand-in
-    profiler of :func:`_stand_ins` (``stand_in``: its options), at the maximum length ``max_model_len``.  Returns
+    profiler of :func:`_stand_ins` (``stand_in``: its options), at the maximum length ``max_model_len``, planned for a
+    stated device of compute capability ``cc``.  Returns
     ``(session, text, prompts)`` with the run recorded and the traced pass not yet made."""
     from model_samples import Session, TextIO, blocks
 
@@ -2369,7 +2386,7 @@ def _recorded_run(monkeypatch, sequences=2, stack="fe-cublas", check_kernels=Tru
     model = _tiny_model()
     text = TextIO.synthetic(model.geometry.vocab)
     session = Session(model, text, sequences=sequences, stack=stack, device="cpu", capacity=16, check_kernels=check_kernels, max_model_len=max_model_len)
-    facts = blocks.DeviceFacts((10, 0), "stated device", 148, 0, 0)
+    facts = blocks.DeviceFacts(cc, "stated device", 148, 0, 0)
     options = {"reference_precision": "fp64", "device": "cpu", "check_kernels": session.check_kernels, "max_model_len": session.max_model_len}
     session.plan = blocks.plan(model.provider_table, model.regimes, facts, sequences, 1, stack, model=model, options=options, factories=build)
     session.load()
@@ -8835,7 +8852,7 @@ def test_the_loader_keeps_the_out_projection_weights_by_call_site(monkeypatch):
     ), "a step reads these weights at one byte per element, not two"
 
 
-def _draft_run(monkeypatch, drafted=5, steps=3, stack="fe-entries", verify=True, drafter=False, total=0, max_model_len=DEFAULT_LENGTH, **stand_in):
+def _draft_run(monkeypatch, drafted=5, steps=3, stack="fe-entries", verify=True, drafter=False, total=0, max_model_len=DEFAULT_LENGTH, cc=(10, 0), **stand_in):
     """A session built with ``draft_tokens=`` on the stand-in providers and the stand-in profiler of :func:`_stand_ins`,
     behind a plain session on the same load: a prompt through ``prefill``, then ``steps`` verify steps of seeded ids, each
     keeping another count (``verify=False``: the prompt alone).  Returns the session, its run recorded and no traced pass
@@ -8846,7 +8863,7 @@ def _draft_run(monkeypatch, drafted=5, steps=3, stack="fe-entries", verify=True,
     ``speculate`` runs, on seeded drafted tokens (``force=``; the ids of seed 0, for the reason above: a window of such a
     session starts with the session's own greedy token, and behind the ids of seed 1 the stand-ins leave the band in
     every stack).  ``total``: the memory of the device the plans are resolved for; 0 is a plan on stated device facts,
-    which asks nothing of an installation."""
+    which asks nothing of an installation.  ``cc``: the compute capability of that stated device."""
     from model_samples import Session, TextIO, blocks
 
     from model_samples.qwen_dense import QwenDenseDrafter
@@ -8855,7 +8872,7 @@ def _draft_run(monkeypatch, drafted=5, steps=3, stack="fe-entries", verify=True,
     build = _stand_ins(monkeypatch, **stand_in)
     model = _tiny_model()
     text = TextIO.synthetic(model.geometry.vocab)
-    facts = blocks.DeviceFacts((10, 0), "stated device", 148, total, 80 * GIB if total else 0)
+    facts = blocks.DeviceFacts(cc, "stated device", 148, total, 80 * GIB if total else 0)
     tokens = drafted + 1
 
     def plan(per_sequence, **more):
@@ -9443,6 +9460,271 @@ def test_the_library_rows_under_the_passes_of_a_speculative_step(monkeypatch):
     # the 8-bit multiply stays the library's choice: a cuBLASLt kernel passes, and the line names it
     _, checks = run(library_defect="pick")
     assert checks.ok and launched(checks, "projection.fp8.out at full_attention.out") == [f"{NVJET_FP8} x 3 over the traced steps"], checks.text()
+
+
+LIBRARY_CLASSES = pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 7)], ids=["cc10.0", "cc10.3", "cc10.7"])  # those the library's rows claim
+
+
+@pytest.mark.cpu_only_test
+@LIBRARY_CLASSES
+def test_the_4_bit_multiply_passes_its_kernel_check_from_the_module_of_the_plans_gpu_class_and_from_no_other_classes(monkeypatch, cc):
+    """The library names the kernel modules of its 4-bit multiply by GPU class.  Every 10.x class launches from the
+    module of compute capability 10.0; on another class a call can launch a kernel of that class's own module instead
+    (on 10.7 the library does from 33 rows), and the kernel check had no name for it there.  One cell per class the
+    library's rows claim, through a real session of the stack ``native`` on a stated device of that class, over the
+    stand-in library: a run whose library launches from the first module passes its kernel check, as it did; a run
+    whose library launches from the class's own module passes it, the row's line names that kernel and the census the
+    run dumps has it under the multiply's id; a run whose library launches from the module of another class fails by
+    that kernel's name -- no block of the plan launches it."""
+    from model_samples import census, tie_out
+
+    own = f"sm{cc[0]}{cc[1]}"  # the module the library names by this class
+    others = [module for module in ("sm103", "sm107", "sm120") if module != own]
+
+    def run(**stand_in):
+        session = _recorded_run(monkeypatch, sequences=1, stack="native", cc=cc, **stand_in)[0]
+        session.trace(4)
+        return session, tie_out.run_checks(session, prompt_tokens=3)
+
+    def sentences(checks):
+        return [line.strip() for line in checks.lines if line.strip().startswith("kernels: ")]
+
+    def launched(checks, block):
+        return [line.split("; the library launched ", 1)[1] for line in checks.lines if line.strip().startswith(block) and "; the library launched " in line]
+
+    session, checks = run()
+    assert session.plan.facts.cc == cc and checks.kernels == census.PASS and sentences(checks) == [], checks.text()
+    assert launched(checks, "mlp.down") == [f"{FI_SPLIT_K} x 8 over the traced steps"] and launched(checks, "output_head") == [
+        f"{FI_PERSISTENT} x 4 over the traced steps"
+    ]
+    # the class's own module, at both multiplies: the check holds, and each row's line names the kernel
+    session, checks = run(library_defect=f"module {own}")
+    assert sentences(checks) == [] and checks.kernels == census.PASS, checks.text()
+    assert launched(checks, "mlp.down") == [f"{_fi_module(own)} x 8 over the traced steps"]
+    assert launched(checks, "output_head") == [f"{_fi_module(own)} x 4 over the traced steps"]
+    dumped = session.traced.dump()
+    ids = {dumped["names"][record[0]]: record[1] for step in dumped["steps"] for record in step}
+    assert ids[_fi_module(own)] == "fi_mm_fp4", "the census a run dumps reads the kernel on the class as the check does"
+    # the module of another class: no block of the plan launches that kernel, and the run fails by its name
+    every = "kernels: step 0 (and 3 more of the 4 traced steps): "
+    missing = "did not launch fi_mm_fp4: the step has 0 launch(es) of fi_mm_fp4, the plan 3 = 3 call(s) x 1 per call"
+    for module in others:
+        _, checks = run(library_defect=f"module {module}")
+        assert not checks.ok and checks.kernels == census.FAIL, module
+        assert sentences(checks) == [
+            f"{every}mlp.down (layer 0) {missing}",
+            f"{every}mlp.down (layer 1) {missing}",
+            f"{every}output_head {missing}",
+        ], checks.text()
+
+
+@pytest.mark.cpu_only_test
+@LIBRARY_CLASSES
+def test_the_4_bit_multiply_of_a_step_with_draft_tokens_is_read_on_the_plans_gpu_class(monkeypatch, cc):
+    """The same in a step of speculative decoding, one cell per class the library's rows claim: a session with a
+    drafter on the stack ``native``, planned for a stated device of that class, over the stand-in library.  The sites
+    of such a step are the passes' and then the model's, each made from its own plan, and the 4-bit multiplies of the
+    verify step are held as those of a plain step are: launched from the module the library names by the plan's
+    class the check passes and the row's line names that kernel; launched from the module of another class the run
+    fails by name."""
+    from model_samples import census, tie_out
+
+    own = f"sm{cc[0]}{cc[1]}"  # the module the library names by this class
+    other = "sm107" if own != "sm107" else "sm103"
+
+    def run(module):
+        session = _draft_run(monkeypatch, stack="native", drafter=True, cc=cc, library_defect=f"module {module}")
+        session.trace(8)
+        return session, tie_out.run_checks(session, prompt_tokens=3)
+
+    session, checks = run(own)
+    assert session.plan.facts.cc == cc and session.draft_plan.facts.cc == cc
+    assert checks.ok and checks.kernels == census.PASS, checks.text()
+    assert _line(checks, "mlp.down: ").strip().endswith(f"fi_mm_fp4 by name; the library launched {_fi_module(own)} x 6 over the traced steps")
+    assert session.traced.sites[0].block.startswith("draft.") and not session.traced.sites[-1].block.startswith("draft."), "the passes' sites, then the model's"
+    _, checks = run(other)
+    every = "kernels: step 0 (and 2 more of the 3 traced steps): "
+    missing = "did not launch fi_mm_fp4: the step has 0 launch(es) of fi_mm_fp4, the plan 3 = 3 call(s) x 1 per call"
+    assert not checks.ok and checks.kernels == census.FAIL, other
+    assert [line.strip() for line in checks.lines if line.strip().startswith("kernels: ")] == [
+        f"{every}mlp.down (layer 0) {missing}",
+        f"{every}mlp.down (layer 1) {missing}",
+        f"{every}output_head {missing}",
+    ], checks.text()
+
+
+@pytest.mark.cpu_only_test
+@LIBRARY_CLASSES
+def test_a_kernel_name_is_read_on_the_gpu_class_the_plan_states(monkeypatch, cc):
+    """How the census reads a kernel's name on a GPU class (``census.canonical``), one cell per class the library's rows
+    claim.  The pattern of the 4-bit multiply is the module of the first class, formed from the head of such a name
+    (``census.CLASS_MODULES``) and the module's name, and the name of a class's module is formed from its compute
+    capability (``census.class_module``): no list of classes.  Read on a class, both kernel classes of the first module
+    and the class's own module are the multiply's; the module of any other class is not, nor is a name that only
+    resembles one; read without a class, the first module alone is.  The class moves the id of no other kernel, and a
+    copy stays a copy.  The sites of a plan carry the class the plan states (``Site.cc``, ``census.plan_class``), and
+    every reader of records takes it from them: the count of a recorded launch sequence
+    (``census.recorded_launches``) and the call-by-call check of a prompt pass (``census.TracedPass``) hold the class's
+    own module and fail on another's."""
+    from model_samples import census
+    from model_samples.census import Launch, canonical
+
+    own, head = census.class_module(cc), census.CLASS_MODULES["fi_mm_fp4"]
+    assert own == f"sm{cc[0]}{cc[1]}" and census.class_module((12, 0)) == "sm120", "the module's name is formed from the compute capability"
+    assert dict(census.FAMILIES)["fi_mm_fp4"].pattern == "^" + head + census.class_module((10, 0)), "the pattern is the first class's module"
+    assert (
+        FI_PERSISTENT.startswith(head + "sm100Sm100") and FI_SPLIT_K.startswith(head + "sm100_splitk") and _fi_module("sm107").startswith(head + "sm107Sm107")
+    )
+    others = [module for module in ("sm103", "sm107", "sm120") if module != own]
+
+    def kernel(name, on=cc):
+        return canonical(Launch(name, "kernel", 0.0, 1.0), on)
+
+    assert kernel(FI_SPLIT_K) == kernel(FI_PERSISTENT) == kernel(_fi_module(own)) == "fi_mm_fp4", "the first module and the class's own"
+    assert kernel(_fi_module(own), ()) == ("fi_mm_fp4" if cc == (10, 0) else ""), "read without a class: the first module alone"
+    assert kernel(_fi_module(own), list(cc)) == "fi_mm_fp4", "the class as a list, as a caller may hand it"
+    for module in others:
+        assert kernel(_fi_module(module)) == kernel(_fi_module(module), ()) == "", f"the module of another class is not this class's: {module}"
+    for name in (_fi_module(own).replace("blockscaled_gemm_", "bf16_gemm_"), f" {_fi_module(own)}", _fi_module(own)[len("kernel_") :]):
+        assert kernel(name) == "", "a name that only resembles a kernel of the module"
+    for name, kernel_id in (
+        (NVJET, "cublas"),
+        (NVJET_FP8, "cublaslt_fp8_gemm"),
+        (FI_CUTLASS_FP8, "cublaslt_fp8_gemm"),
+        (ELEMENTWISE, "pytorch"),
+        (SYMBOL, "gdn_decode_fused"),
+    ):
+        assert kernel(name) == kernel(name, ()) == kernel_id, "the class moves no other id"
+    assert kernel("some_other_library_kernel<float>") == "" and canonical(Launch(_fi_module(own), "copy", 0.0, 1.0), cc) == "copy"
+
+    # the sites of a plan carry its class
+    session = _recorded_run(monkeypatch, sequences=1, stack="native", cc=cc)[0]
+    sites = census.expected(session.plan, session.model)
+    assert {site.cc for site in sites} == {cc} and census.plan_class(sites) == cc, "every site of the plan carries the class the plan states"
+    assert census.plan_class([dataclasses.replace(site, cc=()) for site in sites]) == () and census.plan_class([]) == ()
+    assert census.Site("a block", 0, ()).cc == (), "a site made without a plan states no class"
+
+    # a recorded launch sequence is counted on the class: three launches of the multiply in a step of this plan
+    def counted(module):
+        nodes = [("kernel", _fi_module(module))] * 3
+        return [sentence for sentence in census.recorded_launches(nodes, sites)[1] if " of fi_mm_fp4, " in sentence]
+
+    assert counted(own) == [] and counted("sm100") == [], "the sequence holds the plan's three launches of the multiply"
+    for module in others:
+        assert counted(module) == ["the recorded sequence holds 0 launches of fi_mm_fp4, the plan 3"], module
+    # a prompt pass is held call by call, on the class: the call of the down multiply alone
+    down = next(site for site in sites if site.block == "mlp.down")
+    assert [(kernel.id, kernel.relation, kernel.launches) for kernel in down.kernels] == [("fi_mm_fp4", "exact", 1)]
+
+    def held(module):
+        return census.TracedPass([down], [[Launch(_fi_module(module), "kernel", 0.0, 1.0)]]).judge()
+
+    assert held(own) == held("sm100") == (census.PASS, [])
+    for module in others:
+        status, wrong = held(module)
+        assert status == census.FAIL and wrong[0].startswith("mlp.down (layer 0): launched a kernel that no pattern names: "), wrong
+
+
+@pytest.mark.cpu_only_test
+def test_a_replayed_step_is_placed_on_the_plans_gpu_class_where_the_library_launches_from_that_classes_module():
+    """``census.recorded_step`` on a GPU class that has a kernel module of its own.  The stack ``native`` replays its step,
+    and a launch that a row states only a recording holds -- the fill of the fused step's reader tickets -- is placed
+    by the exact launches of the step launched from Python, found by their ids (``census._places``).  Those ids are
+    read on the class the plan states: on compute capability 10.7 the library launches its 4-bit multiply from the
+    module it names by that class, and read without the class such a launch is no exact launch of the plan, so
+    nothing could be placed and the line would fail.  On the step of the default plan for a stated device of 10.7
+    (``_both_forms``), its three multiplies launched from the class's own module: the replay passes with the fill at
+    its place, alone and through a traced pass, and still fails where the replay holds no fill.  The same step
+    launched from the module of another class is not the plan's and cannot be placed; nor can this one on sites that
+    state no class."""
+    from model_samples import census
+
+    cc = (10, 7)
+    plan, model = _stack_plan(2, cc=cc)
+    sites = census.expected(plan, model)
+    step, replayed, place = _both_forms(sites)
+    assert census.plan_class(sites) == cc and [sites[index].name for index, _ in census.recording_only(sites)] == ["linear_attention.step (layer 0)"]
+
+    def from_module(module, records):  # the same records, the library's multiplies launched from the module of this name
+        return [record._replace(name=_fi_module(module)) if record.name == FI_SPLIT_K else record for record in records]
+
+    own = census.class_module(cc)
+    python, replay = from_module(own, step), from_module(own, replayed())
+    assert sum(record.name == _fi_module(own) for record in python) == 3 and FI_SPLIT_K not in {record.name for record in (*python, *replay)}
+    count = len(step) - 1  # the kernels and copies of the step launched from Python, in front of its host read
+    held = "the fill of the reader tickets of cudnn.GdnDecodeFused, in front of linear_attention.step (layer 0)"
+    passes = (
+        "PASS",
+        f"the recorded step: 2 replayed steps launch the {count} kernels and copies of the same steps launched from Python, in their order and launch shapes, "
+        f"with 1 launch that only a recording holds -- {held} --, and behind them 1 copy of the chosen ids and 3 position updates",
+    )
+    assert census.recorded_step([python, python], [replay, replay], 1, 3, sites=sites) == passes
+    assert (
+        census.recorded_step([step, step], [replayed(), replayed()], 1, 3, sites=sites) == passes
+    ), "from the first module, as the class launches at other row counts"
+    assert census.Traced.of(sites, [[], []], [*python, *python, *replay, *replay], 2, "", 1, tail=2).recorded_step() == passes, "through a traced pass"
+    without = [*replay[: place + 1], *replay[place + 2 :]]  # the replay without its fill (it stands behind the copy of the ids the replay is fed)
+    status, line = census.recorded_step([python], [without], 1, 3, sites=sites)
+    assert status == "FAIL" and line.endswith(f"at launch {place}, where a recording holds {held}"), line
+    # a step that is not the plan's on this class: the fill has no place
+    unplaced = (
+        "FAIL",
+        "the recorded step: 1 replayed step: step 0 launched from Python does not launch the plan's exact kernels in the wiring order: "
+        "the fill of the reader tickets of cudnn.GdnDecodeFused cannot be placed",
+    )
+    for module in ("sm103", "sm120"):
+        assert census.recorded_step([from_module(module, step)], [from_module(module, replayed())], 1, 3, sites=sites) == unplaced, module
+    stated_no_class = [dataclasses.replace(site, cc=()) for site in sites]
+    assert census.recorded_step([python], [replay], 1, 3, sites=stated_no_class) == unplaced, "the class's module is the multiply's on that class alone"
+
+
+@pytest.mark.cpu_only_test
+def test_what_the_library_prints_to_standard_output_at_its_first_use_goes_to_standard_error(monkeypatch, capsys):
+    """Standard output is the generated text of a run and nothing else, and a kernel class of the library can print a line
+    while the library builds it: at the first use on a machine whose cache of the library does not hold the kernel yet.
+    The stand-in library prints such a line at every 4-bit call.  During a first use (``first_use``: where the library
+    builds) the line arrives on standard error, with the run's own lines, and standard output stays empty -- for the
+    down multiply, at both row counts of a run of several sequences, and for the output head.  A clean first use
+    writes to neither stream.  Nothing is rerouted in a step: a line a later call prints is on standard output, where
+    the cells that hold standard output empty name it.  Behind a first use standard output is the stream it was, also
+    behind one that raised, and so is the hook of the interpreter's reports."""
+    from model_samples import blocks
+    from model_samples.providers import flashinfer_calls
+
+    model = _tiny_model()
+
+    def planned(**stand_in):
+        build = _stand_ins(monkeypatch, **stand_in)
+        facts = blocks.DeviceFacts((10, 0), "stated device", 148, 180 * GIB, 80 * GIB)
+        return blocks.plan(
+            model.provider_table, model.regimes, facts, 1, 1, "native", model=model, options={"reference_precision": "fp64", "device": "cpu"}, factories=build
+        )
+
+    line = FI_BUILD_LINE + "\n"
+    plan = planned(library_defect="prints")
+    down, head = plan["mlp.down"], plan["output_head"]
+    out, hook = sys.stdout, sys.unraisablehook
+    capsys.readouterr()
+    down.first_use(1, 1)
+    assert capsys.readouterr() == ("", line), "the build's line is on standard error; standard output holds nothing"
+    down.first_use(16, 1)
+    assert capsys.readouterr() == ("", line * 2) and [call[2] for call in LIBRARY_CALLS[-2:]] == [16, 1], "at the run's rows and at the rows of one sequence"
+    head.first_use(1, 1)
+    assert capsys.readouterr() == ("", line) and sys.stdout is out and sys.unraisablehook is hook, "the output head's; and the streams are back"
+    # in a step nothing is rerouted: the line of a call behind the first use is on standard output
+    down(*down._scratch(torch.device("cpu"), 1))
+    assert capsys.readouterr() == (line, ""), "a step's call writes where the library writes: the cells that hold standard output empty see it"
+    # a library that prints nothing: a first use writes to neither stream
+    planned()["mlp.down"].first_use(1, 1)
+    assert capsys.readouterr() == ("", "")
+    # behind a first use that raised, standard output and the hook are the ones that were there; what was printed is kept
+    with pytest.raises(RuntimeError, match="a failure of this test"):
+        with flashinfer_calls._first_use_reports():
+            print("a line in front of a failure")
+            raise RuntimeError("a failure of this test")
+    assert capsys.readouterr() == ("", "a line in front of a failure\n") and sys.stdout is out and sys.unraisablehook is hook
+    print("a line of the test itself")
+    assert capsys.readouterr() == ("a line of the test itself\n", "")
 
 
 @pytest.mark.cpu_only_test
