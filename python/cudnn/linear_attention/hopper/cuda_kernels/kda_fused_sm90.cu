@@ -9,7 +9,7 @@
 // kda_r4_v9 (kernel de6c22b8). Machine-generated; included because it is
 // measurably correct and fast, not because it was reviewed line by line.
 //
-// Verified on H100 80GB HBM3 at the production gate (gate_lower_bound = -5)
+// The original campaign kernel was verified on H100 80GB HBM3 at the production gate (gate_lower_bound = -5)
 // with a non-zero initial_state, geomean over ten shapes: 53.9 us against
 // FlashKDA's 438.3 us (8.12x), winning all ten. GPU time is 21.6 us of 23.0 us
 // wall at 2048/12/1 under CUPTI -- 1.6-1.8x of the minimum-memory-traffic
@@ -21,9 +21,8 @@
 //     compiles device code only, and the launch is reproduced in cuda_host.py;
 //   * kda_fused is given C linkage so it can be looked up by plain name;
 //   * the two host-only includes are replaced (see below).
-// With KDA_FUSED_SCALAR_GATE unset (the default) the device code is equivalent
-// to the campaign's but not textually identical: shared lines read the gate
-// through an identity wrapper and aliases.
+// The KDA history probe now reduces channels before accumulating tokens so
+// its bound accounts for cross-channel state mixing.
 //
 // Added since, outside the campaign and written with an AI coding assistant,
 // all under #if KDA_FUSED_SCALAR_GATE: the scalar-gate
@@ -40,6 +39,7 @@ typedef unsigned long long uint64_t;
 
 #include <cuda_bf16.h>
 #include <mma.h>
+#include <math_constants.h>
 
 namespace {
 
@@ -53,25 +53,12 @@ constexpr float kLog2E = 1.4426950408889634f;
 // with its own scale (FlashInfer forwards one) does not have to be declined;
 // kept as the documented default and as the value the launcher falls back to.
 constexpr float kQScale = 0.08838834764831845f;
-// Seed-truncation budget.  Per chunk the incoming state is attenuated by at
-// least max_d exp(sum_t g[t][d]) on every key channel, and the delta-rule
-// factors (I - beta_t k_t k_t^T) are non-expansive for the L2-normalised keys
-// this op contracts for (eigenvalues 1 and 1-beta with beta in (0,1)), so they
-// can only shrink it further -- the bound needs neither the key norms nor beta.
-//
-// kMixLog2 is how much the dropped state can be amplified on its way to an
-// output.  For o it is exactly 1: |sum_k q'[t,k] S[k,v]| <= max_k A_k max|S|
-// sum_k |q'[t,k]|, and q is L2-normalised and pre-scaled by 1/sqrt(D), so that
-// last sum is at most 1.  sqrt(D) = 2^3.5 covers the state path as well.  The
-// old pair (kLogEps -24, kMixLog2 7) demanded 2^-31.5 of attenuation, which the
-// steepest heads (exp(A_log) ~ 1.5, where max_d sum_t g only reaches ~ -22)
-// miss by a hair -- and one marginal CTA out of 264 costs every other CTA a
-// whole extra chunk step, because they all run in the same wave.  Requiring
-// 2^-23.5 instead still bounds the discarded output term by 2^-20 * max|S|
-// ~ 1e-6, three orders of magnitude under the 2e-3 tolerance, and makes a
-// single warm-up chunk sufficient for every head in the shipped gate range.
-constexpr float kLogEps  = -20.0f;
-constexpr float kMixLog2 = 3.5f;  // sqrt(kDim) entry-mixing allowance
+// For normalized keys and beta in (0,1), (I - beta*k*k^T) does not increase
+// the state 2-norm, but it can move history between channels. Each token's
+// diagonal gate has norm exp(max_d g[t,d]); multiply those per-token bounds.
+// At -300 in log2 space even sqrt(128) * max_finite_fp32 is attenuated
+// below the FP32 subnormal floor in the ideal recurrence.
+constexpr float kHistoryLog2Bound = -300.0f;
 // Padded leading dimensions.  A bf16 tile with ld=128 puts every ldmatrix row
 // 256 B apart, i.e. all eight rows of a fragment in the same bank group; NCU
 // charged 63% of PREP's shared wavefronts to exactly that.  272 B (ld=136)
@@ -555,72 +542,59 @@ __launch_bounds__(128, 2) void kda_fused(const bf16* __restrict__ gq,
         cp_commit();
     };
 
-    // Warm-up length: walk back over whole chunks until the product of the
-    // per-chunk state-attenuation bounds is under 2^kLogEps.  c0 <= chunks-1 here
-    // so every probed chunk is full, and with L2-normalised keys and beta in
-    // (0,1) every delta-rule factor (I - beta k k^T) is non-expansive, so the
-    // bound is just max_d exp(sum_t g) times the entry-mixing allowance -- the
-    // key norms and beta drop out, taking 16 shuffle reductions, 16 log2 and a
-    // barrier per probe with them.
-    //
-    // The first candidate is ALWAYS the chunk the segment will replay, so it is
-    // staged first and probed out of that tile: one cold fetch of g covers both
-    // the probe and the gate scan, and the staging latency that the prologue used
-    // to pay separately is now the probe's.  sm.red is double-buffered on the
-    // parity of w so the fallback loop carries one barrier per probe.
-    int w = 0;
-    {
-        float acc = 0.0f;
-        if (c0 > 0) {
-            load_raw(c0 - 1, (c0 - 1) % kNR);
-            cp_wait<0>();
-            __syncthreads();
+    // Stage the first probe because prep() will reuse it. Later probes read
+    // only the gates. Every probed chunk precedes c0 and is full.
+    auto chunk_log_bound = [&](const float* gate, long row_stride, int probe) {
 #if KDA_FUSED_SCALAR_GATE
-            // Every channel decays alike, so the max over channels is the value itself.
-            const float* gp     = sm.raw[(c0 - 1) % kNR].g;
-            constexpr int gstep = 1;
-#else
-            const float* gp     = sm.raw[(c0 - 1) % kNR].g + tid;
-            constexpr int gstep = kDim;
-#endif
-            float su = 0.0f;
-            // Read-only, so the transform is applied here rather than in place:
-            // prep() transforms this same tile later, and doing it twice would
-            // gate an already-gated value.
-            const float db_t = f_gate ? g_db[tid] : 0.0f;
+        float sum = 0.0f;
 #pragma unroll
-            for (int i = 0; i < kChunk; ++i) {
-                const float gv = gate_in(gp[i * gstep]);
-                su += f_gate ? kda_safe_gate(gv, g_ea, db_t, gate_lb) : gv;
+        for (int t = 0; t < kChunk; ++t) sum += gate_in(gate[t * row_stride]);
+        __syncthreads();
+        return sum * kLog2E + 3.5f;  // scalar GDN mixing allowance
+#else
+        float sum = 0.0f;
+        // One warp owns a token row. Reduce its channels before accumulating
+        // time: the slowest-decaying channel may change at every token.
+#pragma unroll
+        for (int t = warp; t < kChunk; t += 4) {
+            float maximum = -CUDART_INF_F;
+#pragma unroll
+            for (int d = lane; d < kDim; d += 32) {
+                const float raw = gate[t * row_stride + d];
+                maximum         = fmaxf(maximum, f_gate ? kda_safe_gate(raw, g_ea, g_db[d], gate_lb) : raw);
             }
 #pragma unroll
-            for (int o = 16; o; o >>= 1) su = fmaxf(su, __shfl_xor_sync(0xffffffffu, su, o));
-            if (lane == 0) sm.red[warp] = su;
-            __syncthreads();
-            acc = fmaxf(fmaxf(sm.red[0], sm.red[1]), fmaxf(sm.red[2], sm.red[3])) * kLog2E + kMixLog2;
-            w   = 1;
+            for (int offset = 16; offset; offset >>= 1)
+                maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset));
+            sum += maximum;
         }
-        while (c0 - w > 0 && acc > kLogEps) {
-#if KDA_FUSED_SCALAR_GATE
-            const long gb = static_cast<long>(s0 + (c0 - w - 1) * kChunk) * H + head;
-            const long gh = H;
-#else
-            const long gb = static_cast<long>(s0 + (c0 - w - 1) * kChunk) * HD + head * kDim + tid;
-            const long gh = HD;
+        // Alternate slots so a new probe cannot overwrite a pending read.
+        float* partial = sm.red + 4 * (probe & 1);
+        if (lane == 0) partial[warp] = sum;
+        __syncthreads();
+        return ((partial[0] + partial[1]) + (partial[2] + partial[3])) * kLog2E;
 #endif
-            float su         = 0.0f;
-            const float db_t = f_gate ? g_db[tid] : 0.0f;
-#pragma unroll
-            for (int i = 0; i < kChunk; ++i) {
-                const float gv = gate_in(gg[gb + static_cast<long>(i) * gh]);
-                su += f_gate ? kda_safe_gate(gv, g_ea, db_t, gate_lb) : gv;
-            }
-#pragma unroll
-            for (int o = 16; o; o >>= 1) su = fmaxf(su, __shfl_xor_sync(0xffffffffu, su, o));
-            float* rd = sm.red + 4 * (w & 1);
-            if (lane == 0) rd[warp] = su;
-            __syncthreads();
-            acc += fmaxf(fmaxf(rd[0], rd[1]), fmaxf(rd[2], rd[3])) * kLog2E + kMixLog2;
+    };
+
+    int w = 0;
+    if (c0 > 0) {
+        w = 1;
+        load_raw(c0 - 1, (c0 - 1) % kNR);
+        cp_wait<0>();
+        __syncthreads();
+#if KDA_FUSED_SCALAR_GATE
+        constexpr int staged_stride = 1;
+        const long global_stride    = H;
+        const long gate_head        = head;
+#else
+        constexpr int staged_stride = kDim;
+        const long global_stride    = HD;
+        const long gate_head        = head * kDim;
+#endif
+        float acc = chunk_log_bound(sm.raw[(c0 - 1) % kNR].g, staged_stride, 0);
+        while (c0 - w > 0 && !(acc <= (KDA_FUSED_SCALAR_GATE ? -20.0f : kHistoryLog2Bound))) {
+            const long token = static_cast<long>(s0) + (c0 - w - 1) * kChunk;
+            acc += chunk_log_bound(gg + token * global_stride + gate_head, global_stride, w);
             ++w;
         }
     }
@@ -1049,9 +1023,8 @@ __launch_bounds__(128, 2) void kda_fused(const bf16* __restrict__ gq,
     };
 
     // ---- prologue ----------------------------------------------------------
-    // w == 1 is the only outcome the shipped gate range produces, and in that
-    // case the probe already staged and published raw[cs]; only the rare deeper
-    // walk-back has to fetch it.
+    // With one warm-up chunk the probe already staged raw[cs]. Longer
+    // histories and the sequence origin stage their own prologue.
     if (w != 1) {
         load_raw(cs, cs % kNR);
         if (cs + 1 < c1) {

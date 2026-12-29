@@ -336,7 +336,6 @@ def _compile_args(dtype, hkv: int, gq: int, arch: int, rubin: bool, det: int) ->
     sym_t, sym_k = cute.sym_int64(), cute.sym_int64()
     f_q = _fake(dtype, (None, HQ, D), sym_t)
     f_kv = _fake(dtype, (None, hkv, D), sym_k)
-    f_out = _fake(F32, (None, HQ, D), sym_t)
     f_lse = _fake(F32, (HQ, None), sym_t, align=4)
     f_delta = _fake(F32, (None, HQ), sym_t)
     f_h = _fake(F32, (None,), cute.sym_int64(divisibility=8))
@@ -389,7 +388,7 @@ def _compile_args(dtype, hkv: int, gq: int, arch: int, rubin: bool, det: int) ->
         "seq_fill": lambda: (_seq_fill_host, f_c(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(0), stream),
         "prep": lambda: (
             _prep_host,
-            f_out,
+            f_q,
             f_q,
             f_delta,
             f_h,
@@ -724,7 +723,7 @@ def dsl_cuda_major():
     return CUDA_VERSION.major
 
 
-def backward(grad_out, q, k, v, out_fp32, lse, sel_blocks, lo, hi, tok_base, block_first, block_last, scale, arch, deterministic=False):
+def backward(grad_out, q, k, v, out, lse, sel_blocks, lo, hi, tok_base, block_first, block_last, scale, arch, deterministic=False):
     """``cudnn.ops.qsa_backward`` on SM90 / SM100 / SM103 / SM107: the compacted selection through the launch sequence above."""
     from cudnn.api_base import TupleDict, WorkspaceCarver
     from . import _metadata
@@ -743,5 +742,5 @@ def backward(grad_out, q, k, v, out_fp32, lse, sel_blocks, lo, hi, tok_base, blo
     workspace = torch.empty(plan.workspace_bytes(), dtype=torch.uint8, device=q.device)
     scratch = plan.carve(WorkspaceCarver(workspace, plan.workspace_bytes(), "qsa_backward"))
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-    launch(plan, fns, q, k, v, out_fp32, grad_out, lse, ids, counts, block_first, lo, hi, dq, dk, dv, scratch, float(scale), stream, tok_base=tok_base)
+    launch(plan, fns, q, k, v, out, grad_out, lse, ids, counts, block_first, lo, hi, dq, dk, dv, scratch, float(scale), stream, tok_base=tok_base)
     return TupleDict(dq=dq, dk=dk, dv=dv)

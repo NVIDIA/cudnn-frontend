@@ -1,0 +1,65 @@
+{
+  "inputs": {
+    "k": {
+      "dtype": "torch.float16",
+      "sha256": "b5ba61973b969fa03b4e0a8686efda5ab8d08286aa6d4f07abc34288fa521173",
+      "shape": [
+        147,
+        2,
+        128
+      ]
+    },
+    "q": {
+      "dtype": "torch.float16",
+      "sha256": "f30f23b4b9735d61ff69c647b752d7d1244483849c7507f28ebac71c8f4d5717",
+      "shape": [
+        129,
+        8,
+        128
+      ]
+    },
+    "v": {
+      "dtype": "torch.float16",
+      "sha256": "b9b4bf90811750ad531918394f5ea18498d5beab3fbb58600b6a06906e82606b",
+      "shape": [
+        147,
+        2,
+        128
+      ]
+    }
+  },
+  "outputs": {
+    "o": {
+      "dtype": "torch.float16",
+      "sha256": "746266474c19218492aa99fce2c467ad9933beed8a4c733997eee188d37823c6",
+      "shape": [
+        129,
+        8,
+        128
+      ]
+    },
+    "stats": {
+      "dtype": "torch.float32",
+      "sha256": "87ef486d5813e6be7eeec1ac38073291741c922884d7b79b70aa5cc26c977eae",
+      "shape": [
+        129,
+        8
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.2",
+    "cuda_driver": 13050,
+    "cudnn": 92600,
+    "cutlass": "4.8.1",
+    "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "sm": [
+      12,
+      0
+    ],
+    "sm_count": 36,
+    "torch": "2.15.0+cu132",
+    "tvm_ffi": "0.1.16"
+  },
+  "schema": 1
+}

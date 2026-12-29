@@ -288,6 +288,31 @@ def test_a_strided_view_of_the_declared_elements_in_another_axis_order_is_re_des
 
 
 @pytest.mark.L0
+def test_a_compact_transposed_buffer_is_re_described_by_capacity():
+    """Capacity accepts compact storage with non-permutable extents, but not a gapped view."""
+    from cudnn import _pybind_module as native_mod
+    from cudnn.datatypes import _dlpack_code_bits, _dlpack_lanes
+
+    shape, strides = [1, 24, 64], [24 * 64, 64, 1]
+    dtype = cudnn.data_type.BFLOAT16
+    code, bits = _dlpack_code_bits(dtype)
+    layout = native_mod.DeclaredLayout(1)
+    layout.set(0, shape, strides, 2, code, bits, _dlpack_lanes(dtype))
+
+    transposed = torch.empty(32, 48, dtype=torch.bfloat16, device="cuda").transpose(0, 1)
+    pack = native_mod.VariantPackNative(1)
+    assert pack.read_from({1: transposed}, [1]) == []
+    assert pack.describe_from(layout, []) == [0]
+    assert list(pack.shape(0)) == shape and list(pack.stride(0)) == strides
+
+    gapped = torch.empty(48, 64, dtype=torch.bfloat16, device="cuda")[:, ::2]
+    pack = native_mod.VariantPackNative(1)
+    assert pack.read_from({1: gapped}, [1]) == []
+    assert pack.describe_from(layout, []) == []
+    assert list(pack.shape(0)) == list(gapped.shape) and list(pack.stride(0)) == list(gapped.stride())
+
+
+@pytest.mark.L0
 def test_an_equal_shaped_storage_view_of_a_non_dense_declaration_is_read_as_declared():
     """With S == H, TransformerEngine's (B, S, H, D) storage slice has the shape of its (B, H, S, D) declaration. When the
     declaration spells non-dense strides and the buffer addresses exactly its elements, the declaration names the axes
@@ -391,6 +416,81 @@ def test_a_buffer_of_the_declared_width_is_read_as_the_declared_dtype():
     assert list(pack.shape(0)) == [1, M // 2, K // 2] and pack.dtype(0) == (17, 4)
     pack.override_operand(0, [1, M // 2, K // 2], [M * K // 4, K // 2, 1], *bf16_dl)  # a wider dtype: the buffer's stands
     assert pack.dtype(0) == (17, 4)
+
+
+@pytest.mark.L0
+def test_a_producer_whose_elements_are_not_whole_bytes_is_counted_packed_and_never_re_described():
+    """The native reader counts the whole bytes a producer's packed bits fill, and a producer whose element is not a
+    whole number of bytes is never read as the declaration, however many elements it has; a count that does not fit
+    holds nothing.  Metadata only: nothing is launched."""
+    from cudnn import _pybind_module as native_mod
+
+    shape, strides = [2, 2, 64, 128], [16384, 8192, 128, 1]
+    need = 4 * 2 * 2 * 64 * 128
+    layout = native_mod.DeclaredLayout(1)
+    layout.set(0, shape, strides, 4, 2, 32, 1)  # float32
+    ptr = torch.zeros(shape, device="cuda").data_ptr()
+
+    def read(count, code, bits, steps=()):
+        pack = native_mod.VariantPackNative(1)
+        assert pack.read_from({1: native_mod.make_operand_buffer(ptr, [count], code, bits, 0, list(steps))}, [1]) == []
+        return pack
+
+    for code, bits, count, held in (
+        (17, 4, need, need // 2),  # the declaration's bytes as elements: half the bytes
+        (17, 4, 2 * need, need),
+        (17, 4, need + 1, need // 2),
+        (2, 12, need // 2, 3 * need // 4),
+        (2, 12, need, 3 * need // 2),
+        (6, 1, need, need // 8),
+        (2, 6, need, 3 * need // 4),
+        (2, 0, need, 0),
+        (0, 31, need // 4, 31 * need // 32),  # as many elements as the declaration, a bit short each
+        (0, 25, need // 4, 25 * need // 32),
+    ):
+        for steps in ((), (1,)):
+            pack = read(count, code, bits, steps)
+            assert pack.observed_bytes(0) == held, (code, bits, count)
+            assert pack.describe_from(layout, []) == [] and list(pack.shape(0)) == [count] and pack.dtype(0) == (code, bits)
+            pack.override_operand(0, shape, strides, 2, 32, 1)
+            assert pack.dtype(0) == (code, bits)  # the override's extents, never its dtype
+    for code, bits, count in ((1, 8, need), (2, 32, need // 4), (1, 16, need // 2)):  # whole bytes, enough of them
+        pack = read(count, code, bits)
+        assert pack.observed_bytes(0) == need and pack.describe_from(layout, []) == [0]
+        assert list(pack.shape(0)) == shape and pack.dtype(0) == (2, 32)
+    for code, bits, count in ((1, 8, need - 1), (2, 32, need // 4 - 1)):
+        pack = read(count, code, bits)
+        assert pack.observed_bytes(0) < need and pack.describe_from(layout, []) == []
+    for bits in (25, 31):  # the declared extents at almost the declared width: never the declared dtype
+        pack = native_mod.VariantPackNative(1)
+        pack.read_from({1: native_mod.make_operand_buffer(ptr, shape, 0, bits, 0)}, [1])
+        assert pack.observed_bytes(0) == bits * need // 32 and pack.describe_from(layout, []) == [] and pack.dtype(0) == (0, bits)
+        pack.override_operand(0, shape, strides, 2, 32, 1)
+        assert pack.dtype(0) == (0, bits)
+    for extents, steps, held in (
+        ([2, need], [2 * need - 1, 0], 8 * need),  # two elements a long way apart, each expanded: not the bytes between
+        ([2, 2], [-1, 3], 16),
+        ([-1, need // 4], [need // 4, 1], 0),  # a negative extent holds nothing
+    ):
+        pack = native_mod.VariantPackNative(1)
+        pack.read_from({1: native_mod.make_operand_buffer(ptr, extents, 2, 32, 0, steps)}, [1])
+        assert pack.observed_bytes(0) == held and pack.describe_from(layout, []) == [] and list(pack.shape(0)) == extents
+    short = torch.zeros(need // 8, device="cuda")  # half the bytes
+    pack = native_mod.VariantPackNative(1)
+    pack.read_from({1: short}, [1])
+    pack.override_operand(0, shape, strides, 2, 32, 1)  # described as the declaration by an override
+    again = native_mod.VariantPackNative(1)
+    again.read_from({1: pack.operand(0, 0)}, [1])  # the pack's own view of it, bound again
+    assert list(again.shape(0)) == shape and again.observed_bytes(0) == need // 2
+    empty = native_mod.DeclaredLayout(1)
+    empty.set(0, [0, 64], [64, 1], 4, 2, 32, 1)
+    pack = native_mod.VariantPackNative(1)
+    pack.read_from({1: torch.zeros(0, device="cuda")}, [1])
+    assert pack.describe_from(empty, []) == [0] and list(pack.shape(0)) == [0, 64]  # an empty buffer for an empty declaration
+    pack = read(2**62, 2, 32)  # 2**64 bytes
+    assert pack.observed_bytes(0) == 0 and pack.describe_from(layout, []) == [] and pack.dtype(0) == (2, 32)
+    assert native_mod.read_buffer_extent(native_mod.make_operand_buffer(ptr, [need], 17, 4, 0)) == (ptr, need // 2)
+    assert native_mod.read_buffer_extent(native_mod.make_operand_buffer(ptr, [2**62], 2, 32, 0)) == (ptr, 0)
 
 
 @pytest.mark.L0
@@ -568,7 +668,7 @@ def test_negative_view_is_rejected_at_the_common_binding_boundary(form):
     bad = dict(vp)
     bad[B] = torch._neg_view(b)
     c.fill_(float("nan"))
-    with pytest.raises(ValueError, match="negative view"):
+    with pytest.raises(ValueError, match=f"uid {B.get_uid()}.*negative bit"):
         if form == "mapping":
             g.execute(bad, ws, handle=handle)
         else:
@@ -589,12 +689,180 @@ def test_negative_view_rejected_by_raw_pointer_and_normalize_boundaries():
     A, B, C = vp.keys()
     bad = dict(vp)
     bad[B] = torch._neg_view(b)
-    with pytest.raises(ValueError, match="negative view"):
+    with pytest.raises(ValueError, match=f"uid {B.get_uid()}.*negative bit"):
         g._normalize(g._uid_to_data(bad), None)
-    with pytest.raises(ValueError, match="negative view"):
+    with pytest.raises(ValueError, match=f"uid {B.get_uid()}.*negative bit"):
         g._native_var_pack(g._uid_to_data(bad), None)
     # Unused bindings stay ignored, as for every other caller-contract rule.
     unused = dict(vp)
     unused[987654321] = torch._neg_view(b)
     pack = g._normalize(g._uid_to_data(unused), None)
     assert pack.index_of(B) is not None
+
+
+def _sdpa_device_scale_graph(b=1, h=2, s=128, d=64):
+    """A causal SDPA forward graph with a device-resident attn_scale, and its buffers."""
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(b, h, s, d, dtype=torch.bfloat16, device="cuda") for _ in range(3))
+    scale = torch.full((1, 1, 1, 1), d**-0.5, dtype=torch.float32, device="cuda")
+    o = torch.empty_like(q)
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    Q, K, V = g.tensor_like(q), g.tensor_like(k), g.tensor_like(v)
+    S = g.tensor(dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=False)
+    O, _ = g.sdpa(Q, K, V, attn_scale=S, generate_stats=False, diagonal_band_right_bound=0)
+    O.set_output(True).set_dim(tuple(o.shape)).set_stride(tuple(o.stride())).set_data_type(cudnn.data_type.BFLOAT16)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    g.check_support()
+    g.build_plans()
+    ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    return g, (Q, K, V, S, O), (q, k, v, scale, o), ws
+
+
+def _sdpa_reference(q, k, v, scale):
+    s = (q.float() @ k.float().transpose(-1, -2)) * scale
+    s = s.masked_fill(torch.ones(s.shape[-2:], dtype=torch.bool, device="cuda").triu(1), float("-inf"))
+    return torch.softmax(s, -1) @ v.float()
+
+
+class _ArrayInterfaceView:
+    """A producer read by the python fallback (no DLPack exchange vtable) that reports torch's lazy negative bit."""
+
+    def __init__(self, t):
+        self._t = t
+        self.__cuda_array_interface__ = t.__cuda_array_interface__
+
+    def is_neg(self):
+        return True
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("operand", ["q", "scale", "scale_fallback"])
+def test_a_lazy_negative_view_is_refused_and_its_resolved_copy_runs(operand):
+    """A torch view with the lazy negative bit shares memory with the un-negated values; DLPack exports that memory
+    without the bit, so execute would read the opposite sign. It is refused before any launch, naming the tensor's uid,
+    and its ``resolve_neg()`` copy runs at the negated value."""
+    g, (Q, K, V, S, O), (q, k, v, scale, o), ws = _sdpa_device_scale_graph()
+    pack = {Q: q, K: k, V: v, S: scale, O: o}
+    node, base = (Q, q) if operand == "q" else (S, scale)
+    if operand != "q":
+        # The stored scale is negative, so the negated view (and its resolved copy) is the positive scale: the backend
+        # gives NaN for a device-resident attn_scale <= 0 (a documented limitation), and on some parts it serves this graph.
+        scale.neg_()
+    view = base._neg_view()
+    assert view.is_neg() and view.data_ptr() == base.data_ptr()
+    pack[node] = _ArrayInterfaceView(base) if operand == "scale_fallback" else view
+    o.fill_(float("nan"))
+    with pytest.raises(ValueError, match=f"uid {node.get_uid()}.*negative bit"):
+        g.execute(pack, ws)
+    torch.cuda.synchronize()
+    assert o.isnan().all(), "a refused execute launched"
+    pack[node] = view.resolve_neg()
+    g.execute(pack, ws)
+    torch.cuda.synchronize()
+    want = _sdpa_reference(-q if operand == "q" else q, k, v, -scale if operand != "q" else scale)
+    assert (operand == "q") or (-scale).item() > 0
+    torch.testing.assert_close(o.float(), want, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.L0
+def test_a_lazy_conjugate_view_is_refused_by_the_native_reader():
+    """The conjugate bit of a complex view is the same trap for the imaginary part; a plain complex tensor reads."""
+    from cudnn import _pybind_module as native_mod
+
+    z = torch.ones(2, dtype=torch.complex64, device="cuda")
+    pack = native_mod.VariantPackNative(1)
+    with pytest.raises(ValueError, match="uid 7.*conjugate bit"):
+        pack.read_from({7: z.conj()}, [7])
+    pack = native_mod.VariantPackNative(1)
+    assert pack.read_from({7: z.conj().resolve_conj()}, [7]) == []
+
+
+_PAST_THE_TYPE_CACHE = """
+import torch
+from cudnn import _pybind_module as native_mod
+
+# More producer types than the reader's per-type cache holds: the last ones are read without a cache slot.
+kinds = [type(f"Throwaway{i}", (torch.Tensor,), {}) for i in range(12)]
+for kind in kinds:
+    base = torch.ones(2).as_subclass(kind)
+    view = base._neg_view()
+    assert type(view) is kind and view.is_neg(), (type(view), view.is_neg())
+    try:
+        native_mod.VariantPackNative(1).read_from({3: view}, [3])
+    except ValueError as e:
+        assert "uid 3" in str(e) and "negative bit" in str(e), e
+    else:
+        raise AssertionError(f"{kind.__name__}: a negated view was read")
+    assert native_mod.VariantPackNative(1).read_from({3: view.resolve_neg()}, [3]) == []
+print("ok")
+"""
+
+
+@pytest.mark.L0
+def test_a_lazy_negative_view_is_refused_past_the_type_cache():
+    """The refusal holds for a producer type the reader's per-type cache has no slot for. Run in a fresh interpreter:
+    the throwaway types would otherwise occupy this process's cache slots for every later test."""
+    import subprocess
+    import sys
+
+    run = subprocess.run([sys.executable, "-c", _PAST_THE_TYPE_CACHE], capture_output=True, text=True, timeout=300)
+    assert run.returncode == 0 and run.stdout.strip().endswith("ok"), run.stdout + run.stderr
+
+
+@pytest.mark.L0
+def test_every_python_plan_refuses_a_lazy_negative_operand_in_both_pack_forms():
+    """A python plan that is handed the caller's uid map unread refuses a lazy negative view as the plans that read a
+    normalized pack do, in the map form and the ordered form alike, and runs the resolved copy as it runs the explicitly
+    negated tensor. Swept over every python plan this device builds for an RMSNorm forward graph."""
+    from cudnn.engines import manifest
+    from cudnn.engines.engine_ids import is_backend_engine
+
+    torch.manual_seed(0)
+    rows, hidden = 64, 1024
+    x = torch.randn(rows, hidden, 1, 1, dtype=torch.bfloat16, device="cuda")
+    w = torch.randn(1, hidden, 1, 1, dtype=torch.bfloat16, device="cuda")
+    eps = torch.full((1, 1, 1, 1), 1e-5, dtype=torch.float32)
+    y = torch.empty_like(x)
+    g = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    X, W, E = g.tensor_like(x), g.tensor_like(w), g.tensor_like(eps)
+    Y, _ = g.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=X, scale=W, bias=None, epsilon=E)
+    Y.set_output(True).set_dim(tuple(y.shape)).set_stride(tuple(y.stride())).set_data_type(cudnn.data_type.BFLOAT16)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    nodes = (X, W, E, Y)
+    uids = [t.get_uid() for t in nodes]
+    served = []
+    for engine in manifest.engines_for(g):
+        if is_backend_engine(engine.engine_id):
+            continue
+        try:
+            g.create_execution_plan(engine.engine_id, {})
+            index = g.get_execution_plan_count() - 1
+            g.build_plan_at_index(index)
+        except (cudnn.cudnnGraphNotSupportedError, NotImplementedError, ValueError):
+            continue
+        ws = torch.empty(max(g.get_workspace_size_plan_at_index(index), 1), dtype=torch.uint8, device="cuda")
+
+        def run(inp, form):
+            bound = [inp, w, eps, y]
+            if form == "map":
+                g.execute_plan_at_index(dict(zip(uids, bound)), ws, index=index)
+            else:
+                g.execute_plan_at_index(bound, ws, index=index, tensor_uids=uids)
+            torch.cuda.synchronize()
+
+        run(torch.neg(x), "map")
+        want = y.clone()
+        for form in ("map", "ordered"):
+            y.fill_(123)
+            with pytest.raises(ValueError, match=f"uid {X.get_uid()}.*negative bit"):
+                run(x._neg_view(), form)
+            assert torch.all(y == 123).item(), f"{engine.name} ({form}): a refused execute launched"
+        run(x._neg_view().resolve_neg(), "map")
+        torch.testing.assert_close(y, want, atol=0, rtol=0)
+        served.append(engine.name)
+    if not served:
+        pytest.skip("this device builds no python plan for the RMSNorm graph")

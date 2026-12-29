@@ -277,13 +277,16 @@ class SdpaBwdKnobs:
     domain it honors, and the probe rejects the engine for any request outside
     that domain (a knob is honored or the engine is ineligible — never silently
     degraded). Publicly each field is one ``cudnn.knob_type`` of the shared
-    vocabulary (``to_public`` / ``from_public``): ``TILE_M`` / ``TILE_N``.
+    vocabulary (``to_public`` / ``from_public``): ``TILE_M`` / ``TILE_N`` / ``SPLIT_K_SLC``.
     """
 
     tile_m: Optional[int] = None  # Q sequence tile width (q_tile)
     tile_n: Optional[int] = None  # KV sequence tile width (kv_tile)
+    # CTAs sharing one (key tile, KV head) of the dK / dV reduction, each over ratio / split_k of the group's query heads;
+    # their fp32 partials are folded in a fixed order, so every value gives repeatable bytes.
+    split_k: Optional[int] = None
 
-    _PUBLIC_KNOBS = (("tile_m", "TILE_M"), ("tile_n", "TILE_N"))
+    _PUBLIC_KNOBS = (("tile_m", "TILE_M"), ("tile_n", "TILE_N"), ("split_k", "SPLIT_K_SLC"))
 
     def to_public(self) -> dict:
         """``{cudnn.knob_type: int}`` for every field that is set."""
@@ -427,6 +430,7 @@ class Capabilities:
     # Tuning-knob domains this engine's lowering honors (see SdpaBwdKnobs).
     tile_ms: frozenset[int] = frozenset()
     tile_ns: frozenset[int] = frozenset()
+    split_ks: frozenset[int] = frozenset()
     # Bottom-right causal is served only when S_q is a multiple of this (1 = any
     # S_q, the default).  A body that derives the bottom-right diagonal S_kv - S_q
     # (and the q-tile trim behind it) from its PADDED q extent is wrong by
@@ -484,7 +488,7 @@ class Capabilities:
     delegated: frozenset[str] = frozenset()
     # cc codes outside [sm_lo, sm_hi] the row also serves (Thor on the SM100-line rows, cc 8.6 on the SM89 rows).
     sm_extra: frozenset[int] = frozenset()
-    # A ``bias`` row that reads the bias through its declared strides: ``(1|B, 1|H_q, S_q, S_kv)``, a stride-0 batch /
+    # A ``bias`` row that reads the bias through its declared strides: ``(1|B, 1|H_q, 1|S_q, S_kv)``, a stride-0 batch /
     # head / query axis broadcasting.  False = the compact ``(1|B, H_q, S_q, S_kv)`` bias.
     bias_strided: bool = False
     # dSink from the shared fixed-order pass after the row's launch (``bwd/dsink_pass.py``); the row's adapter is then built
@@ -492,6 +496,8 @@ class Capabilities:
     # "always": the row's kernels take no sink. "deterministic": the row's own dSink is not fixed-order, so the pass
     # replaces it only under ``use_deterministic_algorithm``.
     dsink_pass: str = ""
+    # Per-tensor FP8: also serve the HYBRID mix (``facts.fp8_hybrid``: E4M3 Q/K/V/O, E5M2 dO).
+    fp8_hybrid: bool = False
 
     def __post_init__(self) -> None:
         """Single normalization layer: legacy mask flags -> canonical band set."""
@@ -572,6 +578,7 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         for value, domain, label in (
             (requested.tile_m, (capabilities.thd_tile_ms or capabilities.tile_ms) if facts.thd else capabilities.tile_ms, "tile_m"),
             (requested.tile_n, (capabilities.thd_tile_ns or capabilities.tile_ns) if facts.thd else capabilities.tile_ns, "tile_n"),
+            (requested.split_k, capabilities.split_ks, "split_k"),
         ):
             if value is not None and value not in domain:
                 return f"requested {label}={value} is outside this engine's domain {sorted(domain)}"
@@ -628,7 +635,7 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
     if facts.dtype not in capabilities.dtypes:
         return f"dtype {facts.dtype} not in {sorted(str(d) for d in capabilities.dtypes)}"
     if capabilities.is_mxfp8 or capabilities.is_fp8:
-        if not facts.uniform_dtype:
+        if not facts.uniform_dtype and not (capabilities.fp8_hybrid and facts.fp8_hybrid):
             return "the FP8 payloads (K/V/dO and the transposed copies) must share Q's dtype"
         if facts.dtype_o not in capabilities.out_dtypes:
             return f"half-precision O/dO_f16/dQ/dK/dV dtype {facts.dtype_o} not in {sorted(str(d) for d in capabilities.out_dtypes)}"
@@ -845,8 +852,8 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         dim = tuple(bias_like_t.get_dim())
         if capabilities.bias_strided and label == "bias":
             stride = tuple(bias_like_t.get_stride())
-            if len(dim) != 4 or dim[0] not in (1, facts.b) or dim[1] not in (1, facts.h_q) or dim[2:] != (facts.s_q, facts.s_kv):
-                return f"bias must be (1|B, 1|H_q, S_q, S_kv) = (1|{facts.b}, 1|{facts.h_q}, {facts.s_q}, {facts.s_kv}); got {dim}"
+            if len(dim) != 4 or dim[0] not in (1, facts.b) or dim[1] not in (1, facts.h_q) or dim[2] not in (1, facts.s_q) or dim[3] != facts.s_kv:
+                return f"bias must be (1|B, 1|H_q, 1|S_q, S_kv) = (1|{facts.b}, 1|{facts.h_q}, 1|{facts.s_q}, {facts.s_kv}); got {dim}"
             if any(st < 0 for st in stride) or (facts.s_kv > 1 and stride[3] == 0):
                 return f"bias strides must be non-negative with a stepping key axis; got {stride}"
             if bias_like_t.get_data_type() not in (facts.dtype, cudnn.data_type.FLOAT):
@@ -1068,6 +1075,23 @@ def runtime_scale_refusal(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requeste
     return mismatch(spec.capabilities, replace(facts, dynamic_scale=False, scale=-1.0), requested)
 
 
+def runtime_scale_refusal_args(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any = None) -> dict:
+    """PreparedBwdLaunch's refusal arguments: the reason, and the first other offered row that admits the graph and
+    serves any sign ("<id> (<name>)")."""
+    from cudnn.engines.manifest import offered_engine_id
+
+    refusal = runtime_scale_refusal(spec, facts, requested)
+    if refusal is None:
+        return {"scale_refusal": None}
+    for other in ENGINE_SPECS:
+        if other.name == spec.name or mismatch(other.capabilities, facts) is not None or runtime_scale_refusal(other, facts) is not None:
+            continue
+        engine_id = offered_engine_id(other.name)
+        if engine_id is not None:
+            return {"scale_refusal": refusal, "any_sign_engine": f"{engine_id} ({other.name})"}
+    return {"scale_refusal": refusal}
+
+
 def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any = None, api_type: str = _SM120):
     """Lower the selected SDPA backward engine through its DSL adapter.
 
@@ -1238,7 +1262,7 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         from types import SimpleNamespace
         from .prepared import PreparedBwdLaunch
 
-        prepared = PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusal=runtime_scale_refusal(spec, facts, requested))
+        prepared = PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, **runtime_scale_refusal_args(spec, facts, requested))
         if sink_pass:
             from .dsink_pass import build_launch
 
@@ -1743,7 +1767,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
     return SimpleNamespace(
         binding=binding,
         workspace_bytes=total_workspace_bytes,
-        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusal=runtime_scale_refusal(spec, facts, requested)),
+        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, **runtime_scale_refusal_args(spec, facts, requested)),
         default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
     )
 
@@ -2051,7 +2075,7 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
         sample_k=_desc(ports["k"], fp8, "k"),
         sample_v=_desc(ports["v"], fp8, "v"),
         sample_o=_desc(ports["o"], fp8, "o"),
-        sample_do=_desc(ports["dO"], fp8, "dO"),
+        sample_do=_desc(ports["dO"], cudnn.data_type.FP8_E5M2 if facts.fp8_hybrid else fp8, "dO"),
         sample_stats=_desc(stats_geom, torch.float32, "stats"),
         sample_dq=_desc(ports["dQ"], grad, "dQ"),
         sample_dk=_desc(ports["dK"], grad, "dK"),
@@ -2078,6 +2102,8 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
         # check_support as a THD plan and lowers onto the packed fp8 chain (`prepared_sm107.compile_plan_fp8_thd`).
         **_thd_ctor_facts(facts, stats_geom),
         **({"thd_ragged_offsets": {port: (dtype, mult) for port, (_, dtype, mult) in ragged.items()}} if ragged else {}),
+        **({"pair_split": requested.split_k} if requested is not None and requested.split_k is not None else {}),
+        **({"batch_invariant": True} if api_type in (_SM100_D128, _SM100_D128_FP8) and facts.batch_invariant else {}),
     )
     api.check_support()  # raises ValueError / NotImplementedError if unsupported
     api.compile()
@@ -2128,7 +2154,7 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
     return SimpleNamespace(
         binding=binding,
         workspace_bytes=total_workspace_bytes,
-        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusal=runtime_scale_refusal(spec, facts, requested)),
+        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, **runtime_scale_refusal_args(spec, facts, requested)),
         default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
     )
 
@@ -2336,8 +2362,24 @@ def _d192_accumulation_serves(facts: "ga.SdpaGraphFacts", ccs=None, deterministi
     )
 
 
+def _dense_bshd_physical_mismatch(facts: "ga.SdpaGraphFacts", *, allow_batch_padding: bool = False) -> Optional[str]:
+    """Match ``api_dsl_sm107._bshd_physical_ok`` for dense ports without importing torch or cutlass."""
+    if facts.thd:
+        return None
+    from cudnn.sdpa.fwd.config_sm100 import canonical_bhsd_strides
+
+    for name, dim, stride in facts.port_layouts:
+        b, h, s, d = (int(x) for x in dim)
+        bs, hs, ss, ds = canonical_bhsd_strides((b, h, s, d), tuple(int(x) for x in stride))
+        batch_ok = (bs >= s * h * d and bs % 8 == 0) if allow_batch_padding else bs == s * h * d
+        if (hs, ss, ds) != (d, h * d, 1) or not batch_ok:
+            expect = "compact BSHD rows with 16-byte aligned batch pitch" if allow_batch_padding else "compact BSHD storage"
+            return f"{name} must use {expect}; got stride {tuple(stride)}"
+    return None
+
+
 def _sm107_mxfp8_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
-    return _sm107_chunk_launch_mismatch(facts, version) or _d256_mxfp8_scale_mismatch(facts)
+    return _sm107_chunk_launch_mismatch(facts, version) or _d256_mxfp8_scale_mismatch(facts) or _dense_bshd_physical_mismatch(facts)
 
 
 def _sm107_chunk_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
@@ -2360,7 +2402,11 @@ def _sm107_chunk_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optiona
 def _sm107_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     if facts.deterministic and facts.thd:
         return "the Rubin D256 half bodies serve use_deterministic_algorithm on dense graphs only"
-    return _sm107_chunk_launch_mismatch(facts, version)
+    return _sm107_chunk_launch_mismatch(facts, version) or _dense_bshd_physical_mismatch(facts)
+
+
+def _sm107_d192_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    return _native_d256_launch_mismatch(facts, version) or _dense_bshd_physical_mismatch(facts, allow_batch_padding=True)
 
 
 def _native_d256_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
@@ -2372,7 +2418,7 @@ def _sm107_fp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Opti
     # so a scale <= 0 is declined here (and a runtime one refused before launch) rather than failing at execute.
     if facts.thd and facts.scale is not None and not facts.scale > 0:
         return "the sm107 FP8 THD backward needs a positive attn_scale"
-    return _native_d256_launch_mismatch(facts, version)
+    return _native_d256_launch_mismatch(facts, version) or _dense_bshd_physical_mismatch(facts)
 
 
 def _native_d256_head_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
@@ -2470,7 +2516,7 @@ def _sm100_d256_spec() -> EngineSpec:
     Tensor maps retain each operand's actual width; delta and GQA fold use the value width. Any S_q / S_kv (padded to 128 / 256 and masked), dense, top-left and bottom-right causal,
     sliding window (left), MHA / GQA / MQA, contiguous fp32 Stats, bf16 / fp16.  Dense io takes any nonoverlapping B/H/S
     stride order with 16-byte pitches (``dense_flex``), port by port; packed THD io stays BSHD rows.  A dense additive
-    bias ``(1|B, 1|H_q, S_q, S_kv)`` in the io dtype or fp32 is read through its declared strides (``bias_strided``): one
+    bias ``(1|B, 1|H_q, 1|S_q, S_kv)`` in the io dtype or fp32 is read through its declared strides (``bias_strided``): one
     value per key row when the query axis broadcasts, one per cell otherwise.  Declined, each
     asserted by a test (``test_sdpa_bwd_d256_sm100.py``): dense padding masks, dBias, right-band
     widening and decode shapes. Dense and THD deterministic requests use the same fixed-order chain.  Sink / dSink: the
@@ -2526,7 +2572,7 @@ def _sm107_d192_spec() -> EngineSpec:
             sm_hi=_RUBIN[1],
             d=frozenset({128, 192}),
             dqk_ge_dv=True,
-            declaration_check=_native_d256_launch_mismatch,
+            declaration_check=_sm107_d192_mismatch,
             d_envelope=False,
             dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
             gqa=True,
@@ -2623,7 +2669,7 @@ def _sm107_d512_spec() -> EngineSpec:
         name="sdpa_bwd_sm107_d512",
         capabilities=Capabilities(
             implementation="sdpa_bwd_sm107_d512",
-            declaration_check=_d512_half_launch_mismatch,
+            declaration_check=_sm100_dense_layout_mismatch,
             zero_scale=True,
             sm_lo=_RUBIN[0],
             sm_hi=_RUBIN[1],
@@ -3051,7 +3097,14 @@ def _sm100_d128_fp8_pair_spec() -> EngineSpec:
     from .kernels.sm100.fp8_pair.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
-    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_PAIR, partial(lower, lower_impl=lower_impl), sm_hi=_RUBIN[1])
+    return explicit_engine(
+        _sm100_d128_fp8_spec(),
+        _sm100_q.D128_FP8_PAIR,
+        partial(lower, lower_impl=lower_impl),
+        sm_hi=_RUBIN[1],
+        split_ks=frozenset(_sm100_q.FP8_PAIR_SPLITS),
+        knob_check=_sm100_q.fp8_pair_split_mismatch,
+    )
 
 
 def _sm100_d128_fp8_accumulation_spec() -> EngineSpec:
@@ -3177,9 +3230,10 @@ def _sm100_d256_fp8_mismatch(facts, version):
 def _sm100_d256_fp8_spec() -> EngineSpec:
     """D256 per-tensor FP8 on the warp-specialized D256 MXFP8 chain (dQ; fused dK/dV) in per-tensor mode.
 
-    Served: E4M3 payloads, E4M3 / FP16 / BF16 gradients, optional amax outputs, MHA / GQA / MQA, any S_q / S_kv, dense and
-    top-left causal, compact BSHD, deterministic (each kernel owns its output tiles). Declined: E5M2, windows, bottom-right /
-    band-widened masks, padding, THD, bias, sink; ``sdpa_bwd_d512_fp8`` serves those D256 graphs.
+    Served: uniform E4M3 or E5M2 payloads, or E4M3 payloads with an E5M2 dO (HYBRID: P rounds to E4M3, dS to E5M2);
+    E4M3 / E5M2 / FP16 / BF16 gradients, optional amax outputs, MHA / GQA / MQA, any S_q / S_kv, dense and top-left causal,
+    compact BSHD, deterministic (each kernel owns its output tiles). Declined: windows, bottom-right / band-widened masks,
+    padding, THD, bias, sink; ``sdpa_bwd_d512_fp8`` serves those D256 graphs with uniform payloads.
     """
     from .kernels.sm100.d256_mxfp8.host import lower
 
@@ -3191,10 +3245,11 @@ def _sm100_d256_fp8_spec() -> EngineSpec:
             sm_hi=103,
             d=frozenset({256}),
             declaration_check=_sm100_d256_fp8_mismatch,
-            dtypes=frozenset({cudnn.data_type.FP8_E4M3}),
+            dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
             is_fp8=True,
-            out_dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
+            out_dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
             amax_dgrad=True,
+            fp8_hybrid=True,
             causal=True,
             gqa=True,
             deterministic=True,

@@ -122,17 +122,16 @@ def _blackwell_dgrad_selector_kwargs(
     }
 
 
-# Upstream fields each public profile must resolve to. The phase-interleaved
-# profiles carry upstream's tuned schedule bundle (dfc1_m_group, use_scaled_cvt).
+# FP8 conversion is selected by architecture and scale dtype, independently
+# of the schedule. Only the fields below are profile-dependent.
 _RESOLVED_DGRAD_PROFILES = {
-    "baseline": {"schedule_mode": "grouped", "input_dedup_mode": "off", "token_in_async_flags": False, "dfc1_m_group": 1, "use_scaled_cvt": False},
-    "rolling": {"schedule_mode": "phase_interleave", "input_dedup_mode": "off", "token_in_async_flags": False, "dfc1_m_group": 16, "use_scaled_cvt": True},
+    "baseline": {"schedule_mode": "grouped", "input_dedup_mode": "off", "token_in_async_flags": False, "dfc1_m_group": 1},
+    "rolling": {"schedule_mode": "phase_interleave", "input_dedup_mode": "off", "token_in_async_flags": False, "dfc1_m_group": 16},
     "ds3_ep4_pattern": {
         "schedule_mode": "phase_interleave",
         "input_dedup_mode": "rank",
         "token_in_async_flags": True,
         "dfc1_m_group": 16,
-        "use_scaled_cvt": True,
     },
 }
 # On Blackwell, ``optimized`` keeps M1 traversal and every profile keeps the
@@ -144,12 +143,10 @@ _BLACKWELL_RESOLVED_DGRAD_PROFILES = {
         "dgrad_optimization_profile": "optimized",
         **_RESOLVED_DGRAD_PROFILES["rolling"],
         "dfc1_m_group": 1,
-        "use_scaled_cvt": False,
     },
     "ds3_ep4_pattern": {
         "dgrad_optimization_profile": "ds3_ep4_v1",
         **_RESOLVED_DGRAD_PROFILES["ds3_ep4_pattern"],
-        "use_scaled_cvt": False,
     },
 }
 
@@ -213,8 +210,7 @@ def prepare_backward_kernel(
             local_rank=0,
             num_topk=config.top_k,
             max_tokens_per_rank=config.max_tokens_per_rank,
-            max_recv_size_per_rank=config.max_recv_size_per_rank,
-            data_token_capacity=config.physical_recv_pool_size,
+            **config.receive_limits(),
             hidden=config.hidden,
             launch_cluster_count=config.launch_cluster_count,
             drop_on_overflow=config.kernel_drop_on_overflow,

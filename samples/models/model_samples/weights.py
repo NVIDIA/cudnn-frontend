@@ -38,6 +38,10 @@ provider that multiplies on it.  A load then holds that ONE tensor, never the ch
 A library multiply on the stored 4-bit format reads the rows in the checkpoint's order and the block scales in the
 128 x 4 layout (:class:`TiledBlockScaledWeight`): built at load in the same way, and kept as that weight's one stored form.
 
+A static scale is a Python number.  An entry that binds one as a tensor reads it from one fp32 element on the device,
+made before the first call of the block that reads it (:class:`ScaleElements`): a call of a block neither copies a
+scale over from the host nor fills one on the device.
+
 The quantisers follow the public arithmetic of the two formats (round to nearest even, saturating); they are not promised to
 make the midpoint choices of another quantiser.
 
@@ -426,6 +430,51 @@ class OnDemand:
         size = copy.numel() * copy.element_size()
         self.copies, self.bytes, self.largest = self.copies + 1, self.bytes + size, max(self.largest, size)
         return Dequantized(copy, weight.scale, weight.stored)
+
+
+class ScaleElements:
+    """The static scales of a block's calls as the tensors an entry binds: one fp32 element per scale on the block's
+    device, made BEFORE the block's first call.
+
+    A static scale is a Python number the load fixed: of a quantised operand (``providers.Quant.scale``,
+    ``providers.GdnParams.out_scale_value``) or of a stored weight (``ScaledTensor.scale``).  An entry that reads one
+    as a tensor operand needs it on the device, and a call of a block cannot put it there.  Built from the Python
+    value it is filled on the host and copied over, and that copy waits for the stream; filled on the device it is a
+    launch of PyTorch's inside the call, which the row of the block does not declare.  So the elements are made where
+    the plan and the weights are both held and no block is being called (``blocks.Plan.make_scale_elements``), and a
+    call looks its own up (``of``).
+
+    ``make`` copies each scale from the host and returns when the device holds it.  The element is then complete for
+    every later reader, on whatever stream that reader launches -- a fill is ordered on the stream it was issued on
+    alone, and one issued while a launch sequence is recorded does not run until a replay.  The copy waits for the
+    device: that is why it stands where a session loads or resolves a plan, and never in a call.
+
+    ``of`` makes nothing.  A scale it has no element for was stated by nobody before the call: an error of the
+    hand-over, a ``ValueError`` that names the block and the call site."""
+
+    def __init__(self, device, block: str = ""):
+        self.device, self.block = torch.device(device), block
+        self._made: Dict[float, torch.Tensor] = {}
+
+    def make(self, scales: Iterable[float]) -> None:
+        """One element per scale of ``scales`` this object does not hold yet; a scale it holds is left as it is."""
+        for scale in scales:
+            if float(scale) not in self._made:
+                self._made[float(scale)] = torch.tensor([float(scale)], dtype=torch.float32, device=self.device)
+
+    def of(self, scale: float, device, site: str = "", entry: str = "") -> torch.Tensor:
+        """The element of ``scale`` on ``device`` -- the device of the call's operands, by the name a tensor there states
+        -- for a call at ``site`` of the block's ``entry``."""
+        element = self._made.get(float(scale))
+        if element is None or element.device != torch.device(device):
+            block = self.block or "a block no plan handed its scales"
+            raise ValueError(
+                f"{entry + ', ' if entry else ''}{block}{' at ' + site if site else ''}: no element on {device} for the static scale {float(scale)!r}. "
+                f"The elements of a block's static scales are made before its first call, from the scales of its call sites, where the session "
+                f"loads or resolves the plan (Plan.make_scale_elements); this block holds {len(self._made)} on {self.device}. A call makes none: "
+                f"it neither copies a scale from the host nor fills one on the device"
+            )
+        return element
 
 
 def _e4m3(x: torch.Tensor) -> torch.Tensor:

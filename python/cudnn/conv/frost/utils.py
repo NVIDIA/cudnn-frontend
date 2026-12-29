@@ -21,7 +21,6 @@ __all__ = [
     "_channels_last_3d_stride",
     "_cutlass_block_scale_output_dtype",
     "_expected_output_shape",
-    "_input_channel_tile",
     "_physical_channel_shape",
     "_register_engines",
     "_storage_dtype_name",
@@ -51,11 +50,6 @@ _BLOCK_SCALE_OUTPUT_SPECS = {
 def _storage_dtype_name(data_type) -> Optional[str]:
     name = _cudnn_to_frost_dtype_name(data_type)
     return name if name in _CUTLASS_STORAGE_DTYPES else None
-
-
-def _input_channel_tile(dtype_name: str) -> int:
-    """Channel elements covered by the narrowest supported mainloop K tile."""
-    return 128 // buffers.DTYPE_ITEMSIZE[dtype_name]
 
 
 def _tuple_param(node, name: str, default: Sequence[int]) -> tuple[int, ...]:

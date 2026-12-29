@@ -441,7 +441,11 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         self.num_sf_tmem_cols = self.num_sfa_tmem_cols + self.num_sfb_tmem_cols
         self.num_rht_tmem_cols = HADAMARD_SIZE if self.use_tmem_post_rht_amax else 0
         self.num_reserved_tmem_cols = self.num_sf_tmem_cols + self.num_rht_tmem_cols
-        if self.glu_layout == "gate_then_up" and 2 * self.cta_tile_shape_mnk[1] + self.num_reserved_tmem_cols <= self.num_tmem_alloc_cols:
+        # Use two disjoint accumulator stages for every GLU layout when both stages and the reserved columns fit in
+        # the TMEM allocation. For a 256-column tile on SM107: 2 * 256 + 48 SF (+ 16 TMEM RHT) columns <= 576.
+        # The MMA of the next tile then does not wait for the epilogue to release overlapping columns.
+        # On SM100/SM103 (512 columns) this does not fit, and the overlapping accumulator stays.
+        if 2 * self.cta_tile_shape_mnk[1] + self.num_reserved_tmem_cols <= self.num_tmem_alloc_cols:
             self.num_acc_stage = 2
             self.overlapping_accum = False
         self.num_accumulator_tmem_cols = (
@@ -1963,14 +1967,30 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                     expert_idx = tile_info[0]
                     gBias_tile = gBias_nl[(None, mma_n_coord, expert_idx)]
                     tBs_gBias = thr_bias_g2s.partition_S(gBias_tile)
-                    tBpBias[0] = mma_n_coord * self.mma_tiler[1] + cute.arch.lane_idx() * bias_elems_per_thread < bias_n_total
                     bias_pipeline.producer_acquire(bias_producer_state)
-                    cute.copy(
-                        bias_g2s_tiled,
-                        tBs_gBias[(None, 0)],
-                        tBs_sBias[(None, 0, bias_producer_state.index)],
-                        pred=tBpBias,
-                    )
+                    # One warp-wide copy moves 32 * bias_elems_per_thread columns (256 for 16-bit
+                    # bias, 128 for fp32); repeat it until the tile's N extent is covered.
+                    for rep in cutlass.range_constexpr(cute.size(tBs_gBias, mode=[1])):
+                        bias_col = (rep * self.threads_per_warp + cute.arch.lane_idx()) * bias_elems_per_thread
+                        tBpBias[0] = mma_n_coord * self.mma_tiler[1] + bias_col < bias_n_total
+                        if cutlass.const_expr((rep + 1) * self.threads_per_warp * bias_elems_per_thread <= self.mma_tiler[1]):
+                            cute.copy(
+                                bias_g2s_tiled,
+                                tBs_gBias[(None, rep)],
+                                tBs_sBias[(None, rep, bias_producer_state.index)],
+                                pred=tBpBias,
+                            )
+                        else:
+                            # The last copy overhangs a narrow tile. Lanes past the tile must not copy at all:
+                            # with a false predicate cp.async still writes zeros, which would land in the
+                            # other stage or past the bias buffer.
+                            if bias_col < self.mma_tiler[1]:
+                                cute.copy(
+                                    bias_g2s_tiled,
+                                    tBs_gBias[(None, rep)],
+                                    tBs_sBias[(None, rep, bias_producer_state.index)],
+                                    pred=tBpBias,
+                                )
                     bias_pipeline.producer_commit(bias_producer_state)
                     bias_producer_state.advance()
 

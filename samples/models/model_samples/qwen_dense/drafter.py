@@ -30,8 +30,9 @@ draft vocabulary drawn from that seed instead of a file.
 15 calls that end in the final norm (``body``), and the head, 3 calls (``propose``).  The calls themselves, in order, are
 ``wiring.py`` beside this file; the methods here refuse what a pass cannot take and call them.  The first six calls of
 the body, to the one that writes the cache, are all a prompt position needs of a pass -- it has no proposal --, and
-``write`` makes them over the rows of a part of a prompt that was fed in one prompt pass.  ``rows`` rows of a step,
-sequence by sequence:
+``write`` makes them over the rows of a part of a prompt that was fed in one prompt pass; that call has a provider
+table of its own (``configs.DRAFT_WRITE_PROVIDERS``) and is a model of a plan by a view of the drafter
+(:class:`DraftWrite`, ``write_model()``).  ``rows`` rows of a step, sequence by sequence:
 
 ========================= ================================================== ===========================================
 block (call site)         operands                                           result
@@ -228,6 +229,50 @@ class DrafterWeights:
     copies: Optional[Dict[str, Dequantized]] = None  # fc, qkv, o, gate_up, down, head: what a reference block multiplies on
 
 
+class DraftWrite:
+    """The drafter's call behind a prompt pass as a plan sees it (``blocks.plan(call.provider_table, call.regimes, ..,
+    model=call)``): its own provider table, its block calls in order and their call sites -- the calls of a draft pass
+    up to its cache write (``wiring.draft_write``).  A view of the drafter: the geometry and the norm epsilon are the
+    drafter's, and nothing is loaded for the call -- it runs on the drafter's weights and writes the drafter's cache.
+
+    A plan of the call is resolved for ``(sequences, R)``, ``R`` the rows per sequence of the call: the tokens of a
+    part of a prompt but the last.  Its rows do not tell the call from a pass: behind a part of two tokens it has one
+    row per sequence, behind a part of the tokens of a verify step and one the rows of that step -- the two row
+    counts the passes of a step run at, on the rows of the drafter's own table.  Whoever makes the call says so.
+    The rows of a call at most are those of the table's rows (``configs.DRAFT_WRITE_ROWS``): a call of more is declined
+    where its plan is resolved, and the view holds no bound beside them."""
+
+    provider_table = configs.DRAFT_WRITE_PROVIDERS
+    regimes = configs.REGIMES
+    table_source = "model_samples/qwen_dense/configs.py"
+
+    def __init__(self, drafter: "QwenDenseDrafter"):
+        self.drafter, self.geometry, self.name = drafter, drafter.geometry, drafter.name
+
+    @property
+    def norm_eps(self) -> float:
+        return self.geometry.norm_eps
+
+    def calls(self) -> Dict[str, int]:
+        """Block calls of one call of the drafter: two for the multiply, one for every other block."""
+        counts: Dict[str, int] = {}
+        for block, _ in wiring.DRAFT_WRITE:
+            counts[block] = counts.get(block, 0) + 1
+        return counts
+
+    def calls_text(self) -> Dict[str, str]:
+        return {block: str(count) for block, count in self.calls().items()}
+
+    def wiring(self) -> Tuple[Tuple[str, int], ...]:
+        """The block calls of one call in the order ``wiring.draft_write`` makes them, as ``(block, pass)``: all under pass 0."""
+        return tuple((block, 0) for block, _ in wiring.DRAFT_WRITE)
+
+    def sites(self) -> Tuple[str, ...]:
+        """The call site of every call of ``wiring()``, in its order, by the names the calls of a pass have
+        (``QwenDenseDrafter.sites``): ``fc`` and ``qkv`` for the multiply, ``input`` for the norm + quantise."""
+        return tuple(site for _, site in wiring.DRAFT_WRITE)
+
+
 @dataclass
 class QwenDenseDrafter:
     """The drafter of one model: its tensor list, its draft vocabulary and its load; its draft pass, on the blocks a plan
@@ -329,6 +374,11 @@ class QwenDenseDrafter:
         """How many calls of a pass, from its first, write the drafter's cache: the calls of ``write``, which run at the rows
         of a prompt part but the last of every sequence."""
         return len(wiring.DRAFT_WRITE)
+
+    def write_model(self) -> DraftWrite:
+        """The call behind a prompt pass (``write``) as a plan resolves it: its table, its calls and their call sites
+        (:class:`DraftWrite`)."""
+        return DraftWrite(self)
 
     def body_calls(self) -> int:
         """How many calls of a pass, from its first, are its body: they run at the rows the pass is handed -- every row of a
@@ -435,7 +485,8 @@ class QwenDenseDrafter:
         cache; a pool of pages has the tables of the two row counts it was built for.  ``ValueError`` for rows that are not a
         whole number per sequence, for ids that are not one per row, and for a pass that would write past the cache;
         and, raised by the cache in front of the first call (``PagedKvCache.for_pass``), for a pool of pages that is
-        handed a pass of a row count it has no tables for.  The block calls themselves are ``wiring.draft_pass``."""
+        handed a pass of a row count it has no tables for (the call behind a prompt pass, ``write``, takes a pool at
+        any).  The block calls themselves are ``wiring.draft_pass``."""
         self._check_pass(cache, hidden, ids, position)
         self._copies(weights)  # behind the two sentences of the pass: rows that do not fit are named first
         return wiring.draft_pass(call, weights, cache, self._attention(weights), hidden, ids, position, index)
@@ -451,10 +502,14 @@ class QwenDenseDrafter:
         session that feeds its prompt in passes makes this call once behind every pass, over the positions of the
         part but the last of every sequence: the pass over that one needs the token that follows it.
 
+        The cache is taken as a call takes it that writes through its accessors (``cache.for_write(rows / sequences)``):
+        a plain cache at any row count, and a pool of pages too -- at the two counts its tables have rows for as a
+        pass takes it, at any other without rows of its tables, where a block that would read one is refused by
+        name.  Both layouts hold the same bytes behind the call, read through their accessors.
+
         Refused in front of the first call, as ``body`` refuses them: rows that are not a whole number per sequence,
-        ids that are not one per row, a call that would write past the cache, a pool of pages handed a row count it
-        has no tables for (``PagedKvCache.for_pass``), a load without its copies.  The block calls themselves are
-        ``wiring.draft_write``."""
+        ids that are not one per row, a call that would write past the cache, a load without its copies.  The block
+        calls themselves are ``wiring.draft_write``."""
         self._check_pass(cache, hidden, ids, position)
         self._copies(weights)
         wiring.draft_write(call, weights, cache, self._attention(weights), hidden, ids, position)

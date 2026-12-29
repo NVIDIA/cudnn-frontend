@@ -1079,7 +1079,7 @@ def test_flashinfer_recurrent_kda_parity():
 
 
 @pytest.mark.L0
-@pytest.mark.gpu_exclusive
+@pytest.mark.gpu_exclusive(own_device=True)
 def test_prefill_and_span_warm_stress_stage_refill():
     """Warm stress (3,000 + 3,000 launches) on refilled SMEM stages of prefill (8-stage raw, 2-stage decay/pairwise) and span."""
     _skip_if_unsupported_device()

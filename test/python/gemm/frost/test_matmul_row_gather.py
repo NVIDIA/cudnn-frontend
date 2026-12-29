@@ -1506,7 +1506,8 @@ def test_frost_gather_public_execute_rejects_negative_view(view):
         pack[source] = torch._neg_view(src)
     handle = cudnn.create_handle()
     try:
-        with pytest.raises(ValueError, match="negative view"):
+        target = indices if view == "indices" else source
+        with pytest.raises(ValueError, match=f"uid {target.get_uid()}.*negative bit"):
             graph.execute(pack, None, handle=handle)
         # Rejected during binding: nothing was enqueued and no output was written.
         assert torch.isnan(out).all()

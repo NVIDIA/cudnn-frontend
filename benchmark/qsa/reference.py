@@ -88,7 +88,7 @@ def _gather(q, k, v, sel, lo, hi, first, last, begin, end, block_size, selection
 @torch.no_grad()
 def forward_reference(q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size, selection_indices=None):
     total, hq, dim = q.shape
-    out = torch.empty_like(q, dtype=torch.float32)
+    out = torch.empty_like(q)
     lse = torch.empty(hq, total, device=q.device, dtype=torch.float32)
     for begin in range(0, total, 128):
         end = min(begin + 128, total)
@@ -101,13 +101,11 @@ def forward_reference(q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_fir
         p = torch.where(valid[:, None, None, :], p, 0)
         out[begin:end] = (p @ vv).reshape(end - begin, hq, dim)
         lse[:, begin:end] = normalizer.reshape(end - begin, hq).T
-    return out.to(q.dtype), out, lse
+    return out, lse
 
 
 @torch.no_grad()
-def backward_reference(
-    grad_out, q, k, v, out_fp32, lse, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size, selection_indices=None
-):
+def backward_reference(grad_out, q, k, v, out, lse, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size, selection_indices=None):
     total, hq, dim = q.shape
     hkv = k.shape[1]
     dq = torch.empty_like(q, dtype=torch.float32)
@@ -120,7 +118,7 @@ def backward_reference(
         scores = (qq @ kk.transpose(-1, -2)) * scale
         p = torch.exp(scores - torch.where(saved_lse.isfinite(), saved_lse, 0)[..., None])
         p = torch.where(valid[:, None, None, :] & saved_lse.isfinite()[..., None], p, 0)
-        delta = (grad_out[begin:end].float() * out_fp32[begin:end]).sum(-1)
+        delta = (grad_out[begin:end].float() * out[begin:end].float()).sum(-1)
         ds = p * ((do @ vv.transpose(-1, -2)) - delta.reshape(end - begin, hkv, -1, 1))
         dq[begin:end] = ((ds @ kk) * scale).reshape(end - begin, hq, dim)
         dki = ((ds.transpose(-1, -2) @ qq) * scale).permute(0, 2, 1, 3)

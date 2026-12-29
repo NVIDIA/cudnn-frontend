@@ -72,6 +72,23 @@ def nvvm_threadquad_reduction_sum(val: cutlass.Float32) -> cutlass.Float32:
 
 
 @cute.jit
+def device_scale_terms(scale_log2, attn_scale):
+    """``(|scale_log2| at the loaded attn_scale, Q xor bits, Q and bits)`` for a device-resident FP32 attn_scale: the host
+    passes log2(e). A negative scale flips every Q element's sign bit and runs at |scale|; a zero scale zeroes Q and runs
+    at scale 1, so S = 0 exactly (the any-sign contract of the SM100 runtime-scale bodies)."""
+    s = scale_log2 * cutlass.Float32(cutlass.make_array_view(attn_scale)[0])
+    flip = cutlass.Int32(0)
+    keep = cutlass.Int32(-1)
+    if s < cutlass.Float32(0.0):
+        flip = cutlass.Int32(-2147450880)  # 0x80008000: both packed half elements' sign bits
+        s = -s
+    if s == cutlass.Float32(0.0):
+        keep = cutlass.Int32(0)
+        s = scale_log2
+    return s, flip, keep
+
+
+@cute.jit
 def pack_to_i32(
     src: tuple,
     dtype: cutlass.Constexpr[Type[cutlass.Numeric]],

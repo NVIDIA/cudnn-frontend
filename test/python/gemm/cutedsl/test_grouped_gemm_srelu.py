@@ -282,7 +282,8 @@ def test_grouped_gemm_srelu_wrapper_uint8_raw_fp4_smoke(request):
 @pytest.mark.L0
 @torch_fork_set_rng(seed=19)
 @pytest.mark.parametrize("vector_f32", [False, True], ids=["scalar_f32", "vector_f32"])
-def test_grouped_gemm_srelu_wrapper_uint8_raw_fp4_bias_ref(request, vector_f32):
+@pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float32], ids=["bias_bf16", "bias_fp32"])
+def test_grouped_gemm_srelu_wrapper_uint8_raw_fp4_bias_ref(request, vector_f32, bias_dtype):
     try:
         from cudnn import grouped_gemm_srelu_wrapper_sm100
         from cuda.bindings import driver as cuda
@@ -323,6 +324,7 @@ def test_grouped_gemm_srelu_wrapper_uint8_raw_fp4_bias_ref(request, vector_f32):
         sf_vec_size=cfg["sf_vec_size"],
         m_aligned=cfg["m_aligned"],
         enable_bias=cfg["enable_bias"],
+        bias_dtype=bias_dtype,
     )
     inputs["alpha_tensor"].copy_(torch.tensor([1.0, -1.25], dtype=torch.float32, device=inputs["alpha_tensor"].device))
     inputs["prob_tensor"].uniform_(0.5, 1.5)

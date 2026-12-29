@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Legacy SM90 ragged-backward exclusion, replay protection, and version detector."""
 
+import sys
 from dataclasses import replace
 
 import cudnn
@@ -379,9 +380,19 @@ def test_nonpositive_scale_backend_plans_are_right_or_withheld(monkeypatch, scal
     excluded = guard.backend_engine_guard(graph, graph._facts_for(graph_analyzer.analyze))
     backend = [i for i, plan in enumerate(graph.plans) if not is_python_engine(plan.engine_id)]
     assert not {int(graph.plans[i].engine_id) for i in backend} & set(excluded)
+    executed = False
     for index in backend:
-        _run_backend_plan(graph, pack, tensors, index)
+        try:
+            _run_backend_plan(graph, pack, tensors, index)
+        except RuntimeError as error:
+            message = str(error)
+            if "SDPA requires a finite, positive attention scale" in message and "CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND" in message:
+                continue
+            raise
+        executed = True
         assert not _gradients_wrong(tensors, want), graph.get_plan_name_at_index(index)
+    if not executed:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} offers no executable backend plans for this graph")
 
 
 def test_nonpositive_scale_guard_is_current(monkeypatch):
@@ -401,11 +412,17 @@ def test_nonpositive_scale_guard_is_current(monkeypatch):
         for index, plan in enumerate(graph.plans):
             engine = int(plan.engine_id)
             if engine in engines and engine not in seen:
+                try:
+                    _run_backend_plan(graph, pack, tensors, index)
+                except RuntimeError as error:
+                    message = str(error)
+                    if "SDPA requires a finite, positive attention scale" in message and "CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND" in message:
+                        continue
+                    raise
                 seen.add(engine)
-                _run_backend_plan(graph, pack, tensors, index)
                 outcomes.append((scale, engine, _gradients_wrong(tensors, want)))
     if not outcomes:
-        pytest.skip(f"cuDNN {cudnn.backend_version()} offers none of engines {sorted(engines)} for this graph")
+        pytest.skip(f"cuDNN {cudnn.backend_version()} offers no executable guarded plans from engines {sorted(engines)} for this graph")
     wrong = [outcome for outcome in outcomes if outcome[2]]
     if recorded is None:
         assert len(wrong) == len(outcomes), (
@@ -414,6 +431,81 @@ def test_nonpositive_scale_guard_is_current(monkeypatch):
         )
     elif cudnn.backend_version() >= recorded:
         assert not wrong, f"cuDNN {cudnn.backend_version()} (scale, engine, wrong) {outcomes} at or above the recorded fix {recorded}"
+
+
+@pytest.fixture
+def nonpositive_scale_plan_samples(monkeypatch):
+    from types import SimpleNamespace
+
+    cc = (10, 7)
+    monkeypatch.setattr(sys.modules[__name__], "_guarded_part", lambda: cc)
+    monkeypatch.setattr(guard, "NONPOSITIVE_SCALE_NAN_FIXED_IN", None)
+    monkeypatch.setattr(guard, "NONPOSITIVE_SCALE_NAN_NATIVE_ENGINES", {cc: (1,)})
+    monkeypatch.setattr(guard, "NONPOSITIVE_SCALE_NAN_TAIL_ENGINES", {cc: (1,)})
+    monkeypatch.setattr(guard, "backend_engine_guard", lambda *args: {})
+    graph = SimpleNamespace(
+        plans=[SimpleNamespace(engine_id=1) for _ in range(3)],
+        create_execution_plans=lambda *args: None,
+        _facts_for=lambda *args: None,
+        get_plan_name_at_index=lambda index: f"engine-1-config-{index}",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_nonpositive_scale_case", lambda *args: (graph, {}, {}, (), None))
+    return graph
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("numerically_wrong", [True, False], ids=["still-wrong", "numerically-fixed"])
+def test_nonpositive_scale_detector_samples_after_refused_config(monkeypatch, nonpositive_scale_plan_samples, numerically_wrong):
+    calls, checked = [], []
+
+    def execute(*args):
+        index = args[-1]
+        calls.append(index)
+        if index == 0:
+            raise RuntimeError("SDPA requires a finite, positive attention scale; CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND")
+
+    def wrong(*args):
+        checked.append(True)
+        return numerically_wrong
+
+    monkeypatch.setattr(sys.modules[__name__], "_run_backend_plan", execute)
+    monkeypatch.setattr(sys.modules[__name__], "_gradients_wrong", wrong)
+    try:
+        if numerically_wrong:
+            test_nonpositive_scale_guard_is_current(monkeypatch)
+        else:
+            with pytest.raises(AssertionError, match="some guarded plans return the right gradients"):
+                test_nonpositive_scale_guard_is_current(monkeypatch)
+    except pytest.skip.Exception as error:
+        pytest.fail(f"the second configuration must run: {error}")
+    assert calls == [0, 1, 0, 1]
+    assert len(checked) == 2
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("executable", [False, True], ids=["all-refused", "refused-and-executable"])
+def test_nonpositive_scale_ranked_plans_require_executable_comparison(monkeypatch, nonpositive_scale_plan_samples, executable):
+    calls, checked = [], []
+
+    def execute(*args):
+        index = args[-1]
+        calls.append(index)
+        if index == 0 or not executable:
+            raise RuntimeError("SDPA requires a finite, positive attention scale; CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND")
+
+    def wrong(*args):
+        checked.append(True)
+        return False
+
+    monkeypatch.setattr(sys.modules[__name__], "_run_backend_plan", execute)
+    monkeypatch.setattr(sys.modules[__name__], "_gradients_wrong", wrong)
+    if executable:
+        test_nonpositive_scale_backend_plans_are_right_or_withheld(monkeypatch, 0.0, False)
+    else:
+        with pytest.raises(pytest.skip.Exception, match="no executable backend plans"):
+            test_nonpositive_scale_backend_plans_are_right_or_withheld(monkeypatch, 0.0, False)
+    assert calls == [0, 1, 2]
+    assert len(checked) == (2 if executable else 0)
 
 
 # Backend engine 6 on cc 9.0 returns a wrong dQ for a deterministic dense backward at head pairs inside
@@ -569,3 +661,183 @@ def test_deterministic_dense_dq_guard_is_current(monkeypatch):
         )
     elif cudnn.backend_version() >= recorded:
         assert not wrong, f"cuDNN {cudnn.backend_version()} (head pair, engine, wrong) {outcomes} at or above the recorded fix {recorded}"
+
+
+# ------------------------------------------------------------------------------- SM120 MXFP8 backward NVRTC guard
+# Backend engine 7 on cc 12.0 is proposed for MXFP8 backward with d_qk <= 128 and d_v <= 128, then fails NVRTC
+# compilation during cudnnFinalize (CUDNN_STATUS_INTERNAL_ERROR_COMPILATION_FAILED).
+
+_SM120_MXFP8 = dict(thd=False, is_mxfp8=True, is_fp8=False, d_qk=128, d_v=128, device_cc=(12, 0), dtype=cudnn.data_type.FP8_E4M3)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize(
+    "over",
+    [
+        dict(),
+        dict(d_qk=32, d_v=32),
+        dict(d_qk=64, d_v=64),
+        dict(d_qk=80, d_v=80),
+        dict(d_qk=128, d_v=64),
+        dict(d_qk=64, d_v=128),
+        dict(causal=True),
+        dict(causal=True, bottom_right=True),
+        dict(thd=True),
+        dict(dtype=cudnn.data_type.FP8_E5M2),
+        dict(deterministic=True),
+    ],
+)
+def test_sm120_mxfp8_nvrtc_guard_arms(monkeypatch, over):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92600)
+    result = guard.backend_engine_guard(None, _facts(**{**_SM120_MXFP8, **over}))
+    assert set(result) == {7} and "fails NVRTC compilation" in result[7]
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize(
+    "over",
+    [
+        dict(is_mxfp8=False),
+        dict(is_mxfp8=False, is_fp8=True),
+        dict(d_qk=136),
+        dict(d_v=136),
+        dict(d_qk=192, d_v=128),
+        dict(d_qk=192, d_v=192),
+        dict(d_qk=256, d_v=256),
+        dict(device_cc=(8, 0)),
+        dict(device_cc=(9, 0)),
+        dict(device_cc=(10, 0)),
+        dict(device_cc=(10, 7)),
+        dict(device_cc=(12, 1)),
+        dict(is_backward=False),
+        dict(invalid="bad graph"),
+    ],
+)
+def test_sm120_mxfp8_nvrtc_guard_preserves_other_domains(monkeypatch, over):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92600)
+    assert guard.backend_engine_guard(None, _facts(**{**_SM120_MXFP8, **over})) == {}
+
+
+@pytest.mark.cpu_only_test
+def test_sm120_mxfp8_nvrtc_guard_version_bound(monkeypatch):
+    facts = _facts(**_SM120_MXFP8)
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
+    monkeypatch.setattr(guard, "SM120_MXFP8_BWD_NVRTC_FIXED_IN", 93100)
+    assert guard.backend_engine_guard(None, facts) == {}
+    monkeypatch.setattr(guard, "SM120_MXFP8_BWD_NVRTC_FIXED_IN", 93101)
+    assert set(guard.backend_engine_guard(None, facts)) == {7}
+
+
+def _sm120_mxfp8_part():
+    import torch
+
+    cc = tuple(torch.cuda.get_device_capability()) if torch.cuda.is_available() else None
+    if cc not in guard.SM120_MXFP8_BWD_NVRTC_ENGINES:
+        pytest.skip("the SM120 MXFP8 backward NVRTC guard covers cc 12.0 devices")
+    return cc
+
+
+def _sm120_mxfp8_graph(d, *, stride_fn=None):
+    import torch
+    import test_sdpa_bwd_mxfp8_sm100 as mx
+
+    kwargs = dict(d=d, dv=d, out_dt=torch.bfloat16, fp8=cudnn.data_type.FP8_E4M3, scale=d**-0.5)
+    if stride_fn is not None:
+        kwargs["stride_fn"] = stride_fn
+    graph, _, _ = mx._build_graph(2, 4, 2, 256, 256, **kwargs)
+    return graph
+
+
+@pytest.mark.parametrize("d", [64, 128])
+def test_sm120_mxfp8_default_has_no_eng7_and_builds_frost(monkeypatch, d):
+    _sm120_mxfp8_part()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    graph = _sm120_mxfp8_graph(d)
+    graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    assert all(plan.engine_id != 7 for plan in graph.plans)
+    assert graph.backend_plan_entries() == []
+    graph.check_support()
+    graph.build_plans()
+    assert graph.selected_engine is not None and graph.selected_engine.name == "sdpa_bwd_sm120_mxfp8"
+
+
+@pytest.mark.parametrize("d", [64, 128])
+def test_sm120_mxfp8_without_frost_declines_cleanly(monkeypatch, d):
+    _sm120_mxfp8_part()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    # Deselect FROST on a BSHD graph: engine 7 must be withheld and build_plans must decline without NVRTC failure.
+    graph = _sm120_mxfp8_graph(d)
+    graph.deselect_engines(["sdpa_bwd_sm120_mxfp8"])
+    graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    assert all(plan.engine_id != 7 for plan in graph.plans)
+    assert graph.backend_plan_entries() == []
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError) as exc_info:
+        graph.build_plans()
+    assert "COMPILATION_FAILED" not in str(exc_info.value)
+
+    # On a BHSD graph that FROST declines, planning itself declines. The guard's message appears only where the backend
+    # proposes engine 7; later backends decline MXFP8 backward on cc 12.0 themselves.
+    bhsd_strides = lambda sh: [sh[1] * sh[2] * sh[3], sh[2] * sh[3], sh[3], 1]
+    with monkeypatch.context() as lifted:
+        lifted.setattr(guard, "SM120_MXFP8_BWD_NVRTC_FIXED_IN", 0)
+        probe = _sm120_mxfp8_graph(d, stride_fn=bhsd_strides)
+        try:
+            probe.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+            backend_offers_eng7 = any(int(plan.engine_id) == 7 for plan in probe.plans)
+        except cudnn.cudnnGraphNotSupportedError:
+            backend_offers_eng7 = False
+    bhsd_graph = _sm120_mxfp8_graph(d, stride_fn=bhsd_strides)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="fails NVRTC compilation" if backend_offers_eng7 else None) as bhsd_exc:
+        bhsd_graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    assert "COMPILATION_FAILED" not in str(bhsd_exc.value)
+
+
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("knobs", [{}, {cudnn.knob_type.STREAM_K: 1}])
+def test_sm120_mxfp8_explicit_eng7_declines_before_lowering(monkeypatch, d, knobs):
+    _sm120_mxfp8_part()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    graph = _sm120_mxfp8_graph(d)
+    monkeypatch.setattr(graph, "_lower_backend_graph", lambda: pytest.fail("an excluded engine must not be lowered"))
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="fails NVRTC compilation"):
+        graph.create_execution_plan(7, knobs)
+
+
+def test_sm120_mxfp8_nvrtc_guard_is_current(monkeypatch):
+    """Detector for SM120_MXFP8_BWD_NVRTC_FIXED_IN: with the guard lifted, build engine 7 on D64 and D128. While no fix
+    version is recorded it must still fail NVRTC compilation (a clean build fails with the version to record); at or
+    above a recorded version it must build cleanly."""
+    cc = _sm120_mxfp8_part()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    recorded = guard.SM120_MXFP8_BWD_NVRTC_FIXED_IN
+    monkeypatch.setattr(guard, "SM120_MXFP8_BWD_NVRTC_FIXED_IN", 0)  # lift the guard
+    engines = set(guard.SM120_MXFP8_BWD_NVRTC_ENGINES[cc])
+    outcomes = []
+    for d in (64, 128):
+        graph = _sm120_mxfp8_graph(d)
+        graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        seen = set()
+        for index, plan in enumerate(graph.plans):
+            engine = int(plan.engine_id)
+            if engine in engines and engine not in seen:
+                seen.add(engine)
+                graph.select_plan(index)
+                graph.check_support()
+                try:
+                    graph.build_plans()
+                except cudnn.cudnnGraphNotSupportedError as error:
+                    if "CUDNN_STATUS_INTERNAL_ERROR_COMPILATION_FAILED" not in str(error):
+                        raise
+                    outcomes.append((d, engine, True))
+                else:
+                    outcomes.append((d, engine, False))
+    if not outcomes:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} offers none of engines {sorted(engines)} for this graph")
+    failed = [outcome for outcome in outcomes if outcome[2]]
+    if recorded is None:
+        assert len(failed) == len(outcomes), (
+            f"cuDNN {cudnn.backend_version()} (d, engine, nvrtc_failed) {outcomes}: some guarded plans build cleanly; narrow "
+            f"the guard or record SM120_MXFP8_BWD_NVRTC_FIXED_IN = {cudnn.backend_version()} in sdpa/bwd/backend_guard.py"
+        )
+    elif cudnn.backend_version() >= recorded:
+        assert not failed, f"cuDNN {cudnn.backend_version()} (d, engine, nvrtc_failed) {outcomes} at or above the recorded fix {recorded}"

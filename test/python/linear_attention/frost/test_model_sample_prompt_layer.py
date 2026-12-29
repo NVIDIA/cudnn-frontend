@@ -6,21 +6,26 @@ linear-attention layer on entries of cuDNN Frontend, ONE call each a layer for t
 (``cudnn.ops.causal_conv1d``), the recurrence (``cudnn.linear_attention.gated_delta_net``) and the gated RMSNorm with
 the static 8-bit quantisation (``cudnn.GatedNormQuantPrefill``), at the published head pair of the family (16 key
 heads, 48 value heads of 128), on the stack of cuDNN Frontend's entries (``fe-entries``).  The beta / alpha projection
-has no entry and stays the reference chain's.  The row is reached by an override of the block; the host tests of the
-row are ``test/python/misc/test_model_samples_prompt_layer.py``; here the entries themselves run.
+has no entry and stays the reference chain's function, called once a layer for the rows of the pass.  The row is
+the first of its block, the default of a pass where it serves; the cells name it by an override of the block all
+the same, so they hold this row wherever it stands in the table.  The host tests of the row are
+``test/python/misc/test_model_samples_prompt_layer.py``; here the entries themselves run.
 
 Every cell is a small program in a fresh interpreter (the helper of ``test_model_sample_qwen_dense``), on seeded
 weights:
 
 * **accept** -- prompts through passes on the row against decode steps of the reference stack on the same load
   (``tie_out.prompt_checks``): the seven lines of the held pass byte for byte, every part of the block inside its own
-  entry's band (``blocks of a pass``, band ``gdn_prompt_entries``), the pass as the run makes it (``hand-over``) and
-  one traced pass (``kernels, a pass``).  At one sequence: two tokens, the smallest pass -- fewer tokens than the
+  entry's band (``blocks of a pass``, band ``gdn_prompt_entries``), the gate values of the one call a layer byte for
+  byte the chain's token by token (``gate values``), the pass as the run makes it (``hand-over``) and one traced pass
+  (``kernels, a pass``).  At one sequence: two tokens, the smallest pass -- fewer tokens than the
   conv has taps --, and 65 tokens.  At four sequences: a prompt in two calls of 64 tokens, the second pass from the
   state and the conv history the first left in the slots.
 * **reject** -- the same checks with ONE defect planted in what the adapter hands an entry or takes from it: the conv's
   taps in reverse order, the norm weight doubled, one code changed.  Each must fail the block's line by what it did
-  while the seven lines of the held pass still hold; the same prompt without a defect passes.
+  while the seven lines of the held pass still hold.  And one planted in the gate values: one value of a call moved
+  to the bf16 value next to it must fail the line ``gate values`` by its count.  The same prompt without a defect
+  passes.
 
 The attention layer of these passes is on a kernel row too where a row of the gated attention block serves it -- the
 same GPU class, this stack, one sequence and four: both accept cells there, not the reject cell of two sequences.  The
@@ -50,6 +55,7 @@ RECURRENT = 3  # ... the linear-attention layers among them: the calls of each e
 ATTENTION = 1  # ... and the attention layers: the calls of the gated attention block in a pass, where a row of it serves the layer
 OTHER = "attention.prompt"  # the block of that layer
 OTHER_BAND = "attention_block_extend"  # ... and the band of its kernel row
+GATE_VALUES = 2 * 48  # a row of a call: the beta and the alpha logit of each of the 48 value heads
 
 HEAD = """
 import faulthandler, sys, time
@@ -60,7 +66,7 @@ assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{c
 import torch
 sys.path.insert(0, {models!r})
 import model_samples
-from model_samples import census, tie_out
+from model_samples import census, loop, tie_out
 from model_samples.providers import fe
 from model_samples.qwen_dense import QwenDense
 
@@ -110,6 +116,10 @@ for calls in CASES:
     against = tie_out.prompt_checks(session, plain, prompts_of(calls), kernels=True)
     say(f"[layer] case {{SEQUENCES}} x {{' + '.join(str(tokens) for tokens in calls)}} tokens: {{against.judged}} lines gated by their bytes or integers")
     say(against.text())
+    # the blocks of the case's first pass -- the one the case traces -- that are operations with an engine of their own: what its kernel line counts
+    first = next(iter(loop.prompt_chunks(0, calls[0], session.pass_chunk, session.pass_model.page)))[1]
+    engines = sorted(name for name, block in session.pass_plan(first).items() if any(kernel.relation == "engine" for kernel in block.kernels)) if first > 1 else []
+    say(f"[layer] case engines: the plan of its first pass has {{len(engines)}} blocks with an engine of their own ({{', '.join(engines)}})")
     say(f"[layer] case end ({{time.perf_counter() - began:.0f}} s, not a time of the pass)")
     passed = passed and against.ok
     unobserved = unobserved or against.unobserved
@@ -124,7 +134,7 @@ REJECT_PROGRAM = HEAD + """
 import dataclasses
 
 CLS = fe.GdnPromptEntriesBlock
-REAL = dict(_conv_rows=CLS._conv_rows, _gated_norm=CLS._gated_norm)
+REAL = dict(_conv_rows=CLS._conv_rows, _gated_norm=CLS._gated_norm, _gate_values=CLS._gate_values)
 
 
 def reversed_taps(self, x, slot_ids, p, slots, sequences, tokens):
@@ -141,14 +151,23 @@ def other_code(self, o, z, p):
     return normed, codes
 
 
+def next_gate_value(self, hidden, p):
+    values = REAL["_gate_values"](self, hidden, p)
+    values.view(torch.int16)[0, 0] += 1  # one unit of its last bit: the bf16 value next to it
+    return values
+
+
+# a defect -> (the adapter's method it is planted in, the method with the defect, the line that must fail, what that line must say)
+OF_BLOCK, OF_GATES = "the block", "the gate values"
 DEFECTS = {{
-    "the conv's taps in reverse order": ("_conv_rows", reversed_taps, r"conv: [1-9][0-9,]* of [0-9,]+ elements outside the conv's band"),
-    "the norm weight doubled": ("_gated_norm", doubled_weight, r"gated norm: [1-9][0-9,]* of [0-9,]+ elements beyond one bf16 unit"),
-    "one code changed": ("_gated_norm", other_code, r"the codes NOT THE STATIC RULE'S OF THE ENTRY'S OWN ROWS in [0-9]+ bytes"),
+    "the conv's taps in reverse order": ("_conv_rows", reversed_taps, OF_BLOCK, r"conv: [1-9][0-9,]* of [0-9,]+ elements outside the conv's band"),
+    "the norm weight doubled": ("_gated_norm", doubled_weight, OF_BLOCK, r"gated norm: [1-9][0-9,]* of [0-9,]+ elements beyond one bf16 unit"),
+    "one code changed": ("_gated_norm", other_code, OF_BLOCK, r"the codes NOT THE STATIC RULE'S OF THE ENTRY'S OWN ROWS in [0-9]+ bytes"),
+    "one gate value of a call the bf16 value next to it": ("_gate_values", next_gate_value, OF_GATES, r"[0-9,]+ values compared byte for byte, [1-9][0-9,]* differ"),
 }}
 prompts = prompts_of(CASES[0])
 missed = []
-for name, (method, planted, said) in DEFECTS.items():
+for name, (method, planted, which, said) in DEFECTS.items():
     setattr(CLS, method, planted)
     try:
         against = tie_out.prompt_checks(session, plain, prompts, kernels=False)
@@ -157,10 +176,14 @@ for name, (method, planted, said) in DEFECTS.items():
     lines = against.lines
     named = {{line[2:20].strip(): line.rsplit("    ", 1)[-1] for line in lines[1:] if line.startswith("  ") and not line.startswith("    ")}}
     judged = next((line for line in lines if line.startswith(f"    {{BLOCK}} ")), "")
+    gates = next((line for line in lines if line.startswith("  gate values  ")), "")
     held = all(named.get(each) == "PASS" for each in ("parts", "position", *BYTE_LINES))
-    found = __import__("re").search(said, judged)
-    caught = (not against.ok) and named.get("blocks of a pass") == "FAIL" and judged.endswith("[band: gdn_prompt_entries]  FAIL") and bool(found)
-    say(f"[layer] defect '{{name}}': {{'caught by the line of the block' if caught else 'MISSED'}} ({{found.group(0) if found else 'not said'}}); the seven "
+    found = __import__("re").search(said, judged if which == OF_BLOCK else gates)
+    if which == OF_BLOCK:
+        caught = (not against.ok) and named.get("blocks of a pass") == "FAIL" and judged.endswith("[band: gdn_prompt_entries]  FAIL") and bool(found)
+    else:  # the line of the gate values fails by its count, whatever the band of the block says of the recurrence those values fed
+        caught = (not against.ok) and named.get("gate values") == "FAIL" and bool(found)
+    say(f"[layer] defect '{{name}}': {{f'caught by the line of {{which}}' if caught else 'MISSED'}} ({{found.group(0) if found else 'not said'}}); the seven "
         f"lines of the held pass {{'hold' if held else 'DO NOT HOLD'}}")
     if not (caught and held):
         missed.append(name)
@@ -188,6 +211,21 @@ def _case(out, sequences, calls):
     return lines[start], body, named
 
 
+def _kernel_line_counts_the_plan(body, line):
+    """The kernel line of a case counts every call the plan of its traced pass names, and no other count holds: one call
+    a linear-attention layer for each block of that plan that is an operation with an engine of its own -- the block
+    of this row, and a projection on the graph the sample builds where a pass of that many rows has one --, as the run
+    read them from the plan of that pass."""
+    engines = re.search(
+        r"^\[layer\] case engines: the plan of its first pass has (\d+) blocks with an engine of their own \((.*)\)$", "\n".join(body), re.MULTILINE
+    )
+    assert engines and BLOCK in engines.group(2).split(
+        ", "
+    ), "the run prints the blocks of the traced pass with an engine of their own, the block of this row among them"
+    counted = RECURRENT * int(engines.group(1))
+    assert f"; {counted} of {counted} calls of an operation with an engine of its own launched its kernels" in line, line
+
+
 def _a_pass_holds(out, sequences, calls):
     """What a case whose every part is a pass shows; -> what the record keeps of it."""
     header, body, named = _case(out, sequences, calls)
@@ -212,6 +250,11 @@ def _a_pass_holds(out, sequences, calls):
     normed = re.search(r"gated norm: (\d[\d,]*) of (\d[\d,]*) elements beyond one bf16 unit", line)
     assert normed and normed.group(1) == "0", line
     assert "; the codes the static rule's of the entry's own rows, byte for byte; " in line, line
+    # the gate values: one call of the chain's function a layer and part, every value the chain's token by token
+    gates = re.search(r": ([\d,]+) values compared byte for byte, ([\d,]+) differ    PASS$", named["gate values"])
+    assert gates and gates.group(2) == "0", named["gate values"]
+    assert int(gates.group(1).replace(",", "")) == sequences * sum(calls) * RECURRENT * GATE_VALUES, f"every row of every judged call: {named['gate values']}"
+    assert f"the beta / alpha logits of {RECURRENT * len(calls)} calls, each call's from ONE call of the chain's function" in named["gate values"]
     assert named["hand-over"].endswith("    PASS"), named["hand-over"]
     of_other = [line for line in body if line.split()[:1] == [OTHER] and "[band: " in line]
     if other:  # the gated attention block in the pass: its line beside the row's, and the ids of that feed a gate of their own
@@ -226,7 +269,7 @@ def _a_pass_holds(out, sequences, calls):
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
-        assert f"; {RECURRENT} of {RECURRENT} calls of an operation with an engine of its own launched its kernels" in kernels[0], kernels[0]
+        _kernel_line_counts_the_plan(body, kernels[0])
         several = f"; the exact kernels of {ATTENTION} call of several held in the order of their row, with nothing between them"
         assert (several in kernels[0]) == other, f"the block's kernels of a call in the order of its row, where it serves: {kernels[0]}"
         launched = [each for each in body if each.startswith(f"    {BLOCK} (layer") and ": its 2 operations with an engine of their own launched " in each]
@@ -235,7 +278,7 @@ def _a_pass_holds(out, sequences, calls):
     return (
         f"{' + '.join(str(tokens) for tokens in calls)} tokens: conv 0 of {conv.group(2)} outside its band ({conv.group(3)} % the bytes of the conv with one "
         f"rounding); rms ratios {ratios[0]:.2e} (rows), {ratios[1]:.2e} (state); gated norm 0 of {normed.group(2)} beyond one unit; codes the static rule's; "
-        f"kernels of a pass {kernels[0].rsplit('    ', 1)[-1]}"
+        f"gate values 0 of {gates.group(1)} differ; kernels of a pass {kernels[0].rsplit('    ', 1)[-1]}"
     )
 
 
@@ -258,12 +301,14 @@ def test_a_defect_in_what_an_entry_is_handed_or_returns_fails_the_line_of_the_bl
     themselves: the conv handed its taps in reverse order, the norm handed twice its weight, one returned code
     changed.  Each fails ``blocks of a pass`` by what it did -- conv elements outside the conv's band, normed
     elements beyond one unit, a code that is not the static rule's -- while the seven byte and integer lines of the
-    held pass still hold; the same prompt without a defect passes."""
+    held pass still hold.  A fourth is planted in the gate values the adapter makes in one call a layer: one value
+    of a call moved to the bf16 value next to it fails the line ``gate values`` by its count.  The same prompt
+    without a defect passes."""
     out = _run(REJECT_PROGRAM, 2, [[33]], "reject")
     said = [line for line in out.splitlines() if line.startswith("[layer] defect '")]
-    assert len(said) == 3 and all(
-        ": caught by the line of the block (" in line and line.endswith("the seven lines of the held pass hold") for line in said
-    ), said
+    assert len(said) == 4 and all(line.endswith("the seven lines of the held pass hold") for line in said), said
+    assert [": caught by the line of the block (" in line for line in said] == [True, True, True, False], said
+    assert ": caught by the line of the gate values (" in said[3] and said[3].startswith("[layer] defect 'one gate value of a call"), said[3]
     assert "[layer] the same prompt without a defect: held" in out
     frost_routing.measured(
         "model sample qwen_dense prompt pass with the conv and the gated norm on entries: defects", "; ".join(line[len("[layer] ") :] for line in said)
@@ -278,6 +323,11 @@ ON_ITS_CHAIN = f"  {OTHER}         1      PyTorch             torch_ref.attentio
 OF_OTHER = f"    {OTHER:<22} {{calls:>4}} calls  a made-up line of the block  [band: {OTHER_BAND}]  PASS"
 NEXT_TOKEN = "  next token        a made-up line of the ids of the pass as the run makes it    PASS"
 SEVERAL = f"; the exact kernels of {ATTENTION} call of several held in the order of their row, with nothing between them"
+#: ... and the line of the gate values of the row, in the words a case is held to: the calls it counts and the values it compared, none differing
+GATE_LINE = (
+    f"  gate values       {BLOCK}: the beta / alpha logits of {{calls}} calls, each call's from ONE call of the chain's function, a made-up tail: "
+    "{values:,} values compared byte for byte, 0 differ    PASS"
+)
 
 
 def _made_up_run(sequences, calls, other):
@@ -301,12 +351,14 @@ def _made_up_run(sequences, calls, other):
         "  blocks of a pass  a made-up line    PASS",
         f"    {BLOCK:<22} {RECURRENT * len(calls):>4} calls  {said}  [band: gdn_prompt_entries]  PASS",
         *([OF_OTHER.format(calls=ATTENTION * len(calls))] if other else []),
+        GATE_LINE.format(calls=RECURRENT * len(calls), values=sequences * sum(calls) * RECURRENT * GATE_VALUES),  # every row of every judged call
         "  hand-over         a made-up line    PASS",
         *([NEXT_TOKEN] if other else []),
         f"  kernels, a pass   of a prompt pass: a made-up count{SEVERAL if other else ''}; {RECURRENT} of {RECURRENT} calls of an operation with an engine "
         "of its own launched its kernels    PASS",
         f"    {BLOCK} (layer 0): its 2 operations with an engine of their own launched 2 kernels of cuDNN Frontend a call (printed, not gated)",
         "      1 x 'a_made_up_causal_conv1d_bulk_kernel'",
+        f"[layer] case engines: the plan of its first pass has 1 blocks with an engine of their own ({BLOCK})",
         "[layer] case end (0 s, not a time of the pass)",
     ]
     return "\n".join(lines)
@@ -322,12 +374,15 @@ def test_the_gated_lines_of_an_accept_cell_follow_the_runs_own_table_of_a_pass()
     per attention layer and part, ``next token``, and the block's kernels of a call in the traced pass.  A run whose
     lines are of the one while its table says the other fails, in either direction; and so does each of those lines
     alone that is absent, failed, doubled or of another count where the table names the block, or there where it
-    does not -- a line that is absent fails by its name."""
+    does not -- a line that is absent fails by its name.  The line ``gate values`` of the row stands in every such
+    run: one without it, with a value that differs or with another count of values fails the same way."""
     for sequences, calls in ((1, [2]), (4, [64, 64])):
         chain, block = (_made_up_run(sequences, calls, other) for other in (False, True))
         assert area._pass_has_the_block(block.splitlines()) and not area._pass_has_the_block(chain.splitlines())
         assert _a_pass_holds(chain, sequences, calls) and _a_pass_holds(block, sequences, calls)
         of_other = OF_OTHER.format(calls=ATTENTION * len(calls))
+        values = sequences * sum(calls) * RECURRENT * GATE_VALUES
+        gates = GATE_LINE.format(calls=RECURRENT * len(calls), values=values)
         wrong = {
             "the table names the block, the lines are of a pass on chains": chain.replace(ON_ITS_CHAIN, ON_THE_BLOCK),
             "the table names the chain, the lines are of a pass on the block": block.replace(ON_THE_BLOCK, ON_ITS_CHAIN),
@@ -344,6 +399,9 @@ def test_the_gated_lines_of_an_accept_cell_follow_the_runs_own_table_of_a_pass()
             "a line of the block beside the chain": chain.replace("  hand-over  ", of_other + "\n  hand-over  "),
             "a line next token beside the chain": chain.replace("  kernels, a pass   ", NEXT_TOKEN + "\n  kernels, a pass   "),
             "a call of several kernels beside the chain": chain.replace("a made-up count", "a made-up count" + SEVERAL),
+            "no line gate values": block.replace(gates + "\n", ""),
+            "a gate value differs": block.replace(", 0 differ    PASS", ", 1 differ    PASS"),
+            "another count of gate values": block.replace(gates, GATE_LINE.format(calls=RECURRENT * len(calls), values=values + 1)),
         }
         held = []
         for what, out in wrong.items():

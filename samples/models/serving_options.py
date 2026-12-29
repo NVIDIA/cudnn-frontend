@@ -99,8 +99,8 @@ NEUTRAL = {
     "stop": (([],), _STOP),
     "include_stop_str_in_output": ((False,), _STOP),
     "stop_token_ids": (([],), "a sequence ends at the end tokens of the checkpoint and at no other"),
-    "ignore_eos": ((False,), "an end token ends a sequence; --force-tokens N decodes exactly N tokens instead"),
-    "min_tokens": ((0,), "an end token ends a sequence whenever it comes"),
+    "ignore_eos": ((False,), "an end token ends a sequence, and nothing is decoded past one"),
+    "min_tokens": ((0,), "an end token ends a sequence whenever it comes; --force-tokens N decodes exactly N tokens, none of them an end token, instead"),
     "repetition_detection": ((), "a sequence ends at an end token of the checkpoint or at its limit of new tokens, whatever it repeats"),
     "thinking_token_budget": ((), f"{_REASONING}, and no budget is put on it"),
     "include_reasoning": ((True,), f"{_REASONING}: the output is not parsed"),
@@ -351,6 +351,7 @@ def new_tokens(
     forced: Optional[int] = None,
     flag_name: str = "--max-tokens",
     reserve: int = 0,
+    of_cell: bool = False,
 ):
     """The limit of new tokens of one request, held against the context length: ``(limit, note)``.
 
@@ -363,10 +364,13 @@ def new_tokens(
     ``reserve`` is the positions a run writes behind its last new token, which share the context too: the last verify
     step of a speculative run writes a row for every token it drafted, and all but one of those rows lie behind the
     last new token.  A run that writes none leaves it at 0.  The room is what the prompt and the reserve leave: the
-    limit that is returned, the count an error names and the default's cut all fit the context together with those rows."""
+    limit that is returned, the count an error names and the default's cut all fit the context together with those rows.
+
+    ``of_cell``: the forced count is that of a benchmark card's cell (``run.py --benchmark-card``), which no flag names
+    and no flag lowers: an error names the cell as its source and offers the context length alone."""
     note = ""
     if forced is not None:
-        limit, source = forced, f"--force-tokens {forced}"
+        limit, source = forced, "the count of the card's cell" if of_cell else f"--force-tokens {forced}"
         if request.max_tokens is not None:
             note = (
                 f'{request.shown}: its "{request.limit_field}": {request.max_tokens} does not apply beside --force-tokens {forced}, '
@@ -390,9 +394,10 @@ def new_tokens(
             "the context, and no position is left for a new token; raise --max-model-len"
         )
     if limit > room and source:
+        fewer = "" if of_cell and forced is not None else f"ask for at most {room:,} new tokens, or "
         raise ValueError(
             f"{request.shown}: {prompt_tokens:,} prompt tokens + {limit:,} new tokens ({source}){held} are {prompt_tokens + limit + reserve:,} positions and "
-            f"--max-model-len is {max_model_len:,}; ask for at most {room:,} new tokens, or raise --max-model-len"
+            f"--max-model-len is {max_model_len:,}; {fewer}raise --max-model-len"
         )
     if limit > room:
         note = (
@@ -485,15 +490,26 @@ def parse_speculative_config(text: str, shown: str) -> tuple:
     return config["num_speculative_tokens"], line
 
 
-def speculative_line(prompts: Sequence[tuple], draft_tokens: int) -> str:
+def speculative_line(prompts: Sequence[tuple], draft_tokens: int, passes: str = "") -> str:
     """What a speculative run does before its first new token and in every step behind it, said before anything is loaded: a
-    rule and counts, never a time.  ``prompts``: ``(shown, prompt tokens)`` per request; a run of several names each."""
+    rule and counts, never a time.  ``prompts``: ``(shown, prompt tokens)`` per request; a run of several names each.
+    On route ``prompt-pass`` (``passes`` given, as for ``first_token_line``: what serves the blocks of a pass, read from
+    its plan): ``(shown, prompt tokens, parts)`` -- the parts the prompt is fed in, as a run prints them -- and the
+    line says what the drafter does with them: one call behind every pass, one pass in front of every part but the first."""
     named = len(prompts) > 1
-    each = "; ".join(
-        f"prompt of {tokens:,} tokens{f' ({shown})' if named else ''} = {tokens:,} decode steps and {tokens - 1:,} passes of the drafter "
-        "before the first token"
-        for shown, tokens in prompts
-    )
+    if passes:
+        each = "; ".join(
+            f"prompt of {tokens:,} tokens{f' ({shown})' if named else ''} in prompt passes (--prompt-route prompt-pass) as {parts}, the drafter called "
+            "once behind every pass and for one pass in front of every part but the first, before the first token"
+            for shown, tokens, parts in prompts
+        )
+        each += f"; {passes}"
+    else:
+        each = "; ".join(
+            f"prompt of {tokens:,} tokens{f' ({shown})' if named else ''} = {tokens:,} decode steps and {tokens - 1:,} passes of the drafter "
+            "before the first token"
+            for shown, tokens in prompts
+        )
     passes = f"{draft_tokens} draft pass{'es' if draft_tokens > 1 else ''}"
     return f"{each}; then every step is {passes} and one verify step of {draft_tokens + 1} tokens, and keeps 1 to {draft_tokens + 1} of them"
 

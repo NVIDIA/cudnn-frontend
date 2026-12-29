@@ -26,7 +26,7 @@ from ......helpers.ptx_helpers import (
     stg_e8m0_from_f32,
     stg_e8m0x8_from_f32,
 )
-from ..helpers.utils import swiglu_act, dswiglu_act, quant_sfd_row, quant_sfd_col
+from ......helpers.act_quant import swiglu_act, dswiglu_act, quant_sfd_row, quant_sfd_col
 from ......quant_def import CombineFormat
 from .....schedulers.fc12_mapping import BlockPhase
 from ..fwd_glu.glu_mxfp8_fc12_epilogue import Fc2OutputDest
@@ -85,11 +85,11 @@ class DgluMxfp8Epilogue:
         epilogue_warp_ids: Tuple[int, ...] = (0, 1, 2, 3),
         static_expert_shape: Optional[Tuple[int, int, int]] = None,
         token_back_by_dispatch: bool = False,
+        rows_to_pool: bool = False,
         epi_flag_batch: Optional[Tuple[int, int]] = (1, 1),
         dfc2_recompute: bool = False,
         dfc2_col_output: bool = False,
         dfc2_subtile_publish: bool = False,
-        use_scaled_cvt: bool = False,
         fc2_in_kernel_topk_reduce: bool = False,
         combine_format: Optional[CombineFormat] = None,
         combine_hidden: Optional[int] = None,
@@ -158,6 +158,7 @@ class DgluMxfp8Epilogue:
         self._num_accumulator_tmem_cols = self._cta_tile_n * self._num_acc_stage - self._num_sf_tmem_cols
 
         self._token_back_by_dispatch = token_back_by_dispatch
+        self._rows_to_pool = rows_to_pool
         # In-kernel top-k reduce
         self._reduce_topk_in_epilogue = (
             fc2_in_kernel_topk_reduce and not token_back_by_dispatch
@@ -175,22 +176,6 @@ class DgluMxfp8Epilogue:
             + (1 if dfc2_recompute else 0)
         )
         self._dfc2_subtile_publish = dfc2_subtile_publish
-        if not isinstance(use_scaled_cvt, bool):
-            raise TypeError("use_scaled_cvt must be a bool")
-        if use_scaled_cvt:
-            raise NotImplementedError(
-                "Blackwell dGLU does not support use_scaled_cvt=True: "
-                "cvt.scaled::n1::ue8m0 requires a Rubin-family target. "
-                "Select use_scaled_cvt=False for the portable conversion path."
-            )
-        if use_scaled_cvt and self.sf_dtype is not cutlass.Float8E8M0FNU:
-            raise ValueError("use_scaled_cvt requires UE8M0 scale factors")
-        if use_scaled_cvt and self.fc1_output_dtype not in (
-            cutlass.Float8E4M3FN,
-            cutlass.Float8E5M2,
-        ):
-            raise ValueError("use_scaled_cvt requires an FP8 output type")
-        self._use_scaled_cvt = use_scaled_cvt
 
         # combine_format determines the dfc1 (final grad_x) combine encoding.
         if combine_format is None:
@@ -773,7 +758,6 @@ class DgluMxfp8Epilogue:
             qc = quant_sfd_col(
                 r_acc, c_recompute, norm_const,
                 self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype,
-                use_scaled_cvt=self._use_scaled_cvt,
             )
             self._stg_sf_recompute_subtile(
                 qc,
@@ -797,12 +781,10 @@ class DgluMxfp8Epilogue:
             qg_col = quant_sfd_col(
                 d_gate_col, c_gate_col, norm_const,
                 self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype,
-                use_scaled_cvt=self._use_scaled_cvt,
             )
             qu_col = quant_sfd_col(
                 d_up_col, c_up_col, norm_const,
                 self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype,
-                use_scaled_cvt=self._use_scaled_cvt,
             )
             self._stg_sf_col_output_subtile(
                 qg_col,
@@ -819,11 +801,9 @@ class DgluMxfp8Epilogue:
         # quantize each half to MXFP8 + E8M0 row SF (per-thread, no warp reduction) ----
         qg = quant_sfd_row(
             d_gate, c_gate, norm_const, self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype,
-            use_scaled_cvt=self._use_scaled_cvt,
         )
         qu = quant_sfd_row(
             d_up, c_up, norm_const, self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype,
-            use_scaled_cvt=self._use_scaled_cvt,
         )
 
         # accumulate the 2 E8M0 row SFs into rmem
@@ -1216,7 +1196,6 @@ class DgluMxfp8Epilogue:
             qpvscale = quant_sfd_row(
                 r_acc, r_fp8, 1.0, EpilogueTileN,
                 cutlass.Float8E8M0FNU, fp8_dtype,
-                use_scaled_cvt=self._use_scaled_cvt,
             )
             r_fp8_flat = cute.make_tensor(r_fp8.iterator, cute.make_layout(32))
             stg_fp8_atom = cute.make_copy_atom(
@@ -1247,7 +1226,6 @@ class DgluMxfp8Epilogue:
             qpvscale = quant_sfd_row(
                 r_acc, r_fp8, 1.0, EpilogueTileN,
                 cutlass.Float8E8M0FNU, fp8_dtype,
-                use_scaled_cvt=self._use_scaled_cvt,
             )
             fp8_byte_addr = (
                 token_comm_args.fc2_output_workspace.iterator.toint()
@@ -1278,6 +1256,7 @@ class DgluMxfp8Epilogue:
             if cutlass.const_expr(
                 token_comm_args is not None
                 and not self._token_back_by_dispatch
+                and not self._rows_to_pool
             ):
                 pool_token_global = (
                     work_tile_info.cumulative_data_physical_row
@@ -1305,6 +1284,7 @@ class DgluMxfp8Epilogue:
                 if cutlass.const_expr(
                     token_comm_args is not None
                     and not self._token_back_by_dispatch
+                    and not self._rows_to_pool
                 ):
                     # epi_warps: peer-write grad_x directly to combine_output
                     hidden_off = hidden_col_start + cutlass.Int32(stg_half * 16)
@@ -1338,8 +1318,7 @@ class DgluMxfp8Epilogue:
                                 cute.make_tensor(dest_ptr, cute.make_layout(16)),
                             )
                 else:
-                    # Lean path (token_comm_args is None) OR dispatch-push
-                    # (token_back_by_dispatch)
+                    # Lean, dispatch-push, and WGrad-combine paths store to the local pool.
                     g_fc2_output_tile = cute.local_tile(
                         real_fc2_output,
                         (self._cta_tile_m, EpilogueTileN, 1),

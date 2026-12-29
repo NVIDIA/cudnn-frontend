@@ -118,17 +118,14 @@ def _as_bytes(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.view(torch.uint8)
 
 
-def _validate_int32_downcast(tensor: torch.Tensor) -> None:
-    """Validate the only lossy public-to-kernel dtype conversion."""
+def _validate_int32_downcast(tensor: torch.Tensor, *, check_values: bool) -> None:
+    """Read values only when the public validator checks this route in strict eager mode."""
 
     if tensor.dtype is torch.int32:
         return
     if tensor.dtype is not torch.int64:
         raise TypeError("topk_idx staging requires torch.int32 or torch.int64, " f"got {tensor.dtype}")
-    capturing = tensor.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
-    if capturing or tensor.numel() == 0:
-        # The public validator checked the same tensor before capture. During
-        # replay callers must preserve its documented expert-id invariant.
+    if not check_values or tensor.numel() == 0:
         return
     limits = torch.iinfo(torch.int32)
     outside_int32 = (tensor < limits.min) | (tensor > limits.max)
@@ -476,7 +473,7 @@ class Mxfp8InputAdapter:
         local_workspace = local["kernel_local_workspace"]
         shared_workspace = symmetric["kernel_shared_workspace"]
 
-        _validate_int32_downcast(request.topk_idx)
+        _validate_int32_downcast(request.topk_idx, check_values=request.expert_ids_checked)
         topk_indices[:token_count].copy_(request.topk_idx)
         topk_weights[:token_count].copy_(request.topk_weights)
         if config.batch_invariant and isinstance(request.activation, torch.Tensor):
@@ -497,6 +494,7 @@ class Mxfp8InputAdapter:
                 padded_activation_sf,
                 topk_indices,
                 topk_weights,
+                batch_invariant=True,
             )
         else:
             topk_indices[token_count:].fill_(-1)

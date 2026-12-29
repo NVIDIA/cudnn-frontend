@@ -163,8 +163,33 @@ class TestNativeFp8WholeGroupPack:
 
 
 @requires_rubin
+@pytest.mark.L0
+class TestFp8ClusterReduceSm107:
+    """The FP8 swap-AB split tile's in-launch reduction (CLUSTER_K_REDUCE) on the SM107 engine: one cell of each form, batch
+    invariance and replay, the 64-row body's cluster bound against the device, and its persistent CTAs."""
+
+    from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
+
+    test_reduction_smoke = staticmethod(_checks.test_fp8_reduction_smoke)
+    test_batch_invariance_and_replay = staticmethod(_checks.test_fp8_batch_invariance_and_replay)
+    test_body64_cluster_bound_fits_the_device = staticmethod(_checks.test_fp8_body64_cluster_bound_fits_the_device)
+    test_body64_persistent_batch_invariance = staticmethod(_checks.test_fp8_body64_persistent_batch_invariance_and_replay)
+    test_body64_persistent_warm_stress = staticmethod(_checks.test_fp8_body64_persistent_warm_stress)
+
+
+@requires_rubin
+@pytest.mark.L1
+class TestFp8PersistentSm107:
+    """The 64-row body's persistent CTAs at a chunk index past 32767 on the SM107 engine."""
+
+    from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
+
+    test_body64_persistent_split_index = staticmethod(_checks.test_fp8_body64_persistent_split_index_past_int16)
+
+
+@requires_rubin
 class TestNativeFp8PagedSwapAB:
-    """Paged D128 per-tensor FP8 decode on the swap-AB body: replay, batch-order and warm-refill bytes."""
+    """Paged D128 per-tensor FP8 decode on the swap-AB body: replay, batch-order and warm-refill bytes; the graph routes (D128 past eight rows, D64 in one unit)."""
 
     from sdpa.frost import native_fp8_decode_determinism as _determinism
 
@@ -172,6 +197,16 @@ class TestNativeFp8PagedSwapAB:
     test_golden = staticmethod(_determinism.test_golden)
     test_warm_refill = staticmethod(_determinism.test_warm_refill)
     test_whole_group_swap_ab_replay_batch = staticmethod(_determinism.test_whole_group_swap_ab_replay_batch)
+    test_sixteen_live_swap_ab_replay_batch = staticmethod(_determinism.test_sixteen_live_swap_ab_replay_batch)
+    test_wide_d128_swap_ab_replay_batch = staticmethod(_determinism.test_wide_d128_swap_ab_replay_batch)
+    test_nonpositive_descale_swap_ab = staticmethod(_determinism.test_nonpositive_descale_swap_ab)
+    test_large_logits_swap_ab = staticmethod(_determinism.test_large_logits_swap_ab)
+    test_explicit_swap_ab_request_past_sixteen_rows = staticmethod(_determinism.test_explicit_swap_ab_request_past_sixteen_rows)
+
+    from sdpa.frost import native_fp8_decode_sm100 as _decode
+
+    test_wide_rows_route = staticmethod(_decode.test_d128_wide_rows_take_swap_ab_cc107)
+    test_d64_sink_window_route = staticmethod(_decode.test_d64_paged_decode_takes_swap_ab_with_sink_and_window)
 
 
 @requires_rubin
@@ -2411,12 +2446,14 @@ class TestNativeD256Fp8Pack:
         test_native_d256_pack_half_softmax as _half,
         test_native_d256_pack_large_group_adapter as _adapter,
         test_native_d256_pack_declines as _declines,
+        test_native_d256_whole_group_pack as _whole,
     )
 
     test_rebind_and_replay = staticmethod(_dense)
     test_half_softmax = staticmethod(_half)
     test_large_group_adapter = staticmethod(_adapter)
     test_declines = staticmethod(_declines)
+    test_whole_group_pack = staticmethod(_whole)
 
 
 @requires_rubin
@@ -2930,6 +2967,7 @@ class TestD512Fp8Backward:
     test_unsupported_graphs_decline = staticmethod(d512_checks.test_unsupported_graphs_decline)
     test_graph_numerics = staticmethod(d512_checks.test_graph_numerics)
     test_replay_batch_and_golden = staticmethod(d512_checks.test_replay_batch_and_golden)
+    test_non_reciprocal_s_scales = staticmethod(d512_checks.test_non_reciprocal_s_scales)
 
 
 # Architecture CI entry for the shared exact-D512 block-scale contract.

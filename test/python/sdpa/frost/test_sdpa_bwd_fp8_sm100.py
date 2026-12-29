@@ -389,6 +389,117 @@ def test_unspecified_pair_replays_the_deterministic_bytes(monkeypatch, hkv, left
         assert torch.equal(runs[False].outs[0][name].view(torch.uint8), runs[True].outs[0][name].view(torch.uint8)), name
 
 
+def _pair_facts(monkeypatch, sms=148, **kw):
+    """The engines module and the graph's facts as an SM100 part with ``sms`` SMs sees them."""
+    from cudnn.sdpa.bwd import engines
+
+    monkeypatch.setattr(engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.1")))
+    monkeypatch.setattr(engines, "cutedsl_too_old", lambda v: False)
+    monkeypatch.setattr(engines, "cutedsl_arch_requirement_error", lambda cc: None)
+    facts = _rubin._build_graph(**{"d": 64, **kw})._facts_for(engines.ga.analyze)
+    return engines, facts.__class__(**{**facts.__dict__, "device_cc": _SM100_CC, "device_sm_count": sms})
+
+
+@pytest.mark.cpu_only_test
+def test_pair_split_knob_domain(monkeypatch):
+    """``SPLIT_K_SLC`` on the pair: a member of the domain dividing H_q / H_kv, and above 1 only on dense unwindowed D64."""
+    engines, facts = _pair_facts(monkeypatch, h=8, hkv=1)
+    caps = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_bwd_sm100_d128_fp8_pair").capabilities
+    knobs = engines.SdpaBwdKnobs.from_public({cudnn.knob_type.SPLIT_K_SLC: 8})
+    assert knobs.split_k == 8 and knobs.to_public() == {cudnn.knob_type.SPLIT_K_SLC: 8}
+    for split in (1, 2, 4, 8):
+        assert engines.mismatch(caps, facts, engines.SdpaBwdKnobs(split_k=split)) is None, split
+    assert "split_k" in engines.mismatch(caps, facts, engines.SdpaBwdKnobs(split_k=3))
+    assert "divide" in engines.mismatch(caps, facts, engines.SdpaBwdKnobs(split_k=16))
+    for kw in (dict(d=_D, h=8, hkv=1), dict(h=8, hkv=1, left_bound=127)):
+        engines, facts = _pair_facts(monkeypatch, **kw)
+        assert engines.mismatch(caps, facts, engines.SdpaBwdKnobs(split_k=1)) is None, kw
+        assert "D64" in engines.mismatch(caps, facts, engines.SdpaBwdKnobs(split_k=2)), kw
+
+
+@pytest.mark.cpu_only_test
+def test_pair_lists_its_default_split(monkeypatch):
+    """The pair's plan entry spells the split its lowering would pick: a divisor of H_q / H_kv that does not grow with the
+    batch or the key length, 1 without an SM count; no knob where the graph has no split axis."""
+    from cudnn.sdpa.bwd import heuristics
+    from cudnn.sdpa.bwd.kernels.sm100.quantized_contract import FP8_PAIR_SPLITS, fp8_pair_split
+
+    spec = next(s for s in _pair_facts(monkeypatch)[0].ENGINE_SPECS if s.name == "sdpa_bwd_sm100_d128_fp8_pair")
+    _, facts = _pair_facts(monkeypatch, b=1, h=32, hkv=1, s=1024)
+    split = heuristics.default_knobs(spec, facts).split_k
+    assert split > 1 and split in FP8_PAIR_SPLITS and 32 % split == 0
+    assert split == fp8_pair_split(1, 1, 32, 1024, facts.causal, 148)
+    for ratio in (1, 2, 4, 8, 16, 32):
+        for causal in (False, True):
+            last = None
+            for b, skv in ((1, 128), (1, 1024), (4, 1024), (16, 4096), (64, 16384)):
+                split = fp8_pair_split(b, 1, ratio, skv, causal, 148)
+                assert split in FP8_PAIR_SPLITS and ratio % split == 0
+                assert last is None or split <= last
+                last = split
+            assert fp8_pair_split(1, 1, ratio, 1024, causal, None) == 1
+    for kw in (dict(d=_D, h=32, hkv=1), dict(h=32, hkv=1, left_bound=127)):
+        _, facts = _pair_facts(monkeypatch, **kw)
+        assert heuristics.default_knobs(spec, facts) is None, kw
+
+
+@pytest.mark.cpu_only_test
+def test_pair_default_split_is_batch_free_under_batch_invariance(monkeypatch):
+    """A graph that requests batch invariance gets one default split for every batch size (the batch-1 split), so its bytes
+    never rest on two splits happening to agree; without the request the default follows the batch."""
+    import dataclasses
+
+    from cudnn.sdpa.bwd import heuristics
+    from cudnn.sdpa.bwd.kernels.sm100.quantized_contract import fp8_pair_split
+
+    engines, facts = _pair_facts(monkeypatch, b=1, h=32, hkv=1, s=1024)
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_bwd_sm100_d128_fp8_pair")
+    for causal in (False, True):
+        listed = {}
+        for b in (1, 4, 16, 64):
+            bi = dataclasses.replace(facts, b=b, causal=causal, batch_invariant=True)
+            listed[b] = heuristics.default_knobs(spec, bi).split_k
+            assert fp8_pair_split(b, 1, 32, 1024, causal, 148, batch_invariant=True) == listed[b]
+        assert set(listed.values()) == {fp8_pair_split(1, 1, 32, 1024, causal, 148)}, listed
+        following = {b: heuristics.default_knobs(spec, dataclasses.replace(facts, b=b, causal=causal)).split_k for b in (1, 64)}
+        assert following[64] < following[1], following
+
+
+@requires_pair
+@pytest.mark.parametrize(
+    "hkv,causal,split,grad_dtype",
+    [(1, True, 8, torch.float8_e4m3fn), (2, False, 2, torch.float16), (1, False, 4, torch.bfloat16)],
+    ids=["mqa-causal-s8-e4m3", "gqa-s2-fp16", "mqa-s4-bf16"],
+)
+def test_pair_head_split(monkeypatch, hkv, causal, split, grad_dtype):
+    """A pinned head split: the oracle, repeat launches with identical bytes, and dQ / amax_dQ bytes equal to split 1 (dQ does
+    not split)."""
+    monkeypatch.setattr(_rubin, "_ENGINE", "sdpa_bwd_sm100_d128_fp8_pair")
+    monkeypatch.setattr(_rubin, "_D", 64)
+    runs = {k: _rubin._run_fp8(b=2, hq=8, hkv=hkv, sq=300, skv=300, causal=causal, grad_dtype=grad_dtype, runs=2, split_k=k).check() for k in (1, split)}
+    run = runs[split]
+    for name, value in run.outs[0].items():
+        assert torch.equal(value.view(torch.uint8), run.outs[1][name].view(torch.uint8)), name
+    for name, value in run.amax[0].items():
+        assert torch.equal(value.view(torch.uint8), run.amax[1][name].view(torch.uint8)), name
+    assert torch.equal(runs[1].outs[0]["dQ"].view(torch.uint8), run.outs[0]["dQ"].view(torch.uint8))
+    if "dQ" in run.amax[0]:
+        assert torch.equal(runs[1].amax[0]["dQ"], run.amax[0]["dQ"])
+
+
+@requires_pair
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float16, torch.bfloat16], ids=["e4m3", "fp16", "bf16"])
+def test_deterministic_pair_split_replay_and_batch(sm100_row, monkeypatch, dtype):
+    """The shared replay / batch-isolation check on an unwindowed D64 graph with ``SPLIT_K_SLC`` = 2 pinned on every batch
+    size: its bytes do not depend on the batch at a pinned split. No golden is recorded for this configuration."""
+    monkeypatch.setattr(sm100_row, "_D", 64)
+    monkeypatch.setattr(sm100_row, "_REPLAY_LEFT", None, raising=False)
+    monkeypatch.setattr(sm100_row, "_SPLIT_K", 2, raising=False)
+    monkeypatch.setattr(sm100_row, "_GOLDEN", False, raising=False)
+    monkeypatch.setattr(sm100_row, "_run_fp8", functools.partial(sm100_row._run_fp8, deterministic=True))
+    d512_fp8_bwd_checks.test_replay_batch_and_golden(sm100_row, dtype)
+
+
 @requires_pair
 @requires_accumulation
 @pytest.mark.parametrize(

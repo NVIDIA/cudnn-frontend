@@ -478,11 +478,13 @@ def _on_chains(model):
     return {block: [replace(next(row for row in rows if "reference" in row.stacks), stack=configs.EVERY)] for block, rows in model.provider_table.items()}
 
 
-def _session(monkeypatch, calls, drafted=3, new=12, prompt=4, defect="", entries=("draft.activation_quantize",), page=None):
+def _session(monkeypatch, calls, drafted=3, new=12, prompt=4, defect="", entries=("draft.activation_quantize",), page=None, ends=None):
     """A plain session and a session with a drafter on its weights -- the stack ``native`` on the CPU, the tiny geometry,
     the model's blocks on their chains and the blocks ``entries`` of the drafter on the stand-in entry -- both loaded;
     the prompt; the plain run's new tokens.  ``page``: the attention preparation of the drafter's plans asks for a cache
-    in pages of that many positions, as the adapter of a kernel that writes a pool does."""
+    in pages of that many positions, as the adapter of a kernel that writes a pool does.  ``ends``: the end tokens of
+    the text side, and both sessions are told to keep them out of the token choice, as the program tells the sessions
+    of a run that forces its count of new tokens."""
     import cudnn
 
     from model_samples import Session, TextIO
@@ -498,6 +500,9 @@ def _session(monkeypatch, calls, drafted=3, new=12, prompt=4, defect="", entries
     drafter.provider_table = _served_table(drafter, entries)
     text = TextIO.synthetic(model.geometry.vocab)
     common = dict(sequences=1, stack="native", device="cpu", capacity=prompt + new + drafted)
+    if ends is not None:
+        text.eos_ids = tuple(int(i) for i in ends)
+        common["end_tokens_out"] = True
     plain = Session(model, text, **common)
     session = Session(model, text, share=plain, draft_tokens=drafted, drafter=drafter, **common)
     if page is not None:
@@ -947,6 +952,54 @@ def test_the_kernel_check_lists_the_window_behind_a_token_choice_on_an_entry(mon
     assert [kernel.relation for kernel in on_chain[53].kernels] == ["fallback"] and on_chain[53].kernels == on_chain[17].kernels
 
 
+def test_a_session_that_keeps_the_end_tokens_out_states_no_launch_in_front_of_its_drafters_token_choice(monkeypatch):
+    """A run that forces its count of new tokens keeps the end tokens out of the model's token choice and leaves its
+    drafter's proposals alone: nothing is launched between the drafter's head and its token choice.  So the sites a
+    session's traced pass is held against are the same for a session that was not told, for one that was told and whose
+    drafter's list holds an end token, and for one whose list holds none -- a token choice on an entry declares its
+    exact kernel alone, and in the last pass the window behind it -- and the drafter's token choice of every one of
+    them is handed the very tensor its head returned."""
+    from model_samples import census
+
+    entries = ("draft.activation_quantize", "draft.token_choice")
+
+    def traced_passes(ends):
+        _, session, prompts, stream = _session(monkeypatch, [], entries=entries, ends=ends)
+        head, choice = [], []
+
+        def tap(name, index, block, operands):
+            out = block(*operands)
+            if name == "draft.head":
+                head.append(out)
+            elif name == "draft.token_choice":
+                choice.append(operands[0])
+            return out
+
+        session.draft_tap = tap
+        _loop(session, prompts, stream)
+        session.draft_tap = None
+        assert len(head) == len(choice) > 0 and all(a is b for a, b in zip(head, choice)), "the token choice reads the head's own logits"
+        session.trace(2, records=True)  # on the CPU nothing is observed: what the pass would be held against is kept
+        assert session.traced is not None and session.traced.missing
+        count = session.draft_tokens * session.drafter.calls_per_pass()
+        assert session.traced.sites[count:] == census.expected(session.plan, session.model)
+        return session, session.traced.sites[:count]
+
+    untold, bare = traced_passes(None)
+    assert untold.end_tokens_out is False and untold.kept_out is None
+    listed = untold.draft_weights.head_ids.tolist()
+    inside, outside = listed[0], next(index for index in range(untold.model.geometry.vocab) if index not in set(listed))
+    assert bare == census.passes(untold.draft_plan, untold.drafter, 3, first=untold.draft_first_plan)
+    choice = [index for index, site in enumerate(bare) if site.block == "draft.token_choice"]
+    assert choice == [17, 35, 53]
+    assert [[kernel.relation for kernel in bare[index].kernels] for index in choice] == [["exact"], ["exact"], ["exact", "host"]], "the window alone"
+
+    for end in (inside, outside):
+        told, sites = traced_passes((end,))
+        assert told.end_tokens_out is True and told.kept_out is not None, "the model's token choice keeps the end token out"
+        assert sites == bare, "and the drafter's sites are those of a session that keeps nothing out"
+
+
 def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):
     """The two sentences of ``run.py --draft-tokens N`` about its drafter.  The first line of a run on a checked stack says
     that the drafter runs on the rows of its own table -- the plan, printed below it, decides them -- and the last line of
@@ -1372,6 +1425,40 @@ def test_the_judge_of_a_row_scaled_entry_and_every_way_a_call_fails_it():
     assert not short.ok and short.outside == 1
     with pytest.raises(ValueError, match="the band gate_row_fp8 is judged against the block at the kernel's rounding points"):
         tie_out.BlockTap._judge(tie_out.BlockStats("gate_row_fp8"), (of_nearest, one), (of_nearest, one), [], [], 0, SimpleNamespace())
+
+
+@pytest.mark.parametrize("band", ["norm_row_fp8", "gate_row_fp8"])
+def test_row_scales_of_other_rows_than_the_twins_fail_their_block(band):
+    """The judge of a row-scaled entry holds a call to one scale per row of its twin.  A call of ONE row that hands scales of
+    no row is compared with nothing -- no scale, and under no scale no code --, and one that hands the scales of two
+    rows is held to codes its twin never made: each fails its block, read from the block line of a run.  The same
+    call with its one scale holds, whichever shape the scale has."""
+    from model_samples import tie_out
+    from model_samples.providers import torch_ref
+
+    nearest = torch.tensor([[448.0, 1.0546875, 0.5]], dtype=BF16)  # ONE row, at scale 1
+    other = torch.tensor([[448.0, 1.0703125, 0.5]], dtype=BF16)
+    margin = torch.tensor([[float("inf"), 50.0, float("inf")]], dtype=torch.float64)
+    limit = {"limit": torch.tensor([[0.0, 60.0, 0.0]], dtype=torch.float64)} if band == "gate_row_fp8" else {}
+    twin = SimpleNamespace(bracket=(nearest, other, margin), outputs=("codes", "scales"), **limit)
+    one = torch.ones(1, dtype=torch.float32)
+    codes = torch_ref.fp8_row_codes(nearest, one)
+
+    def judged(scales):
+        stats = tie_out.BlockStats(band)
+        stats.calls = 1
+        tie_out.BlockTap._judge(stats, (codes, scales), (codes, one), [], [], 0, twin)
+        held, _, lines = tie_out._block_lines(SimpleNamespace(calls=1, stats={"a block": stats}), "fp64")
+        return stats, held, lines[1]
+
+    for what, scales in (("of no row", one[:0]), ("of two rows", torch.ones(2))):
+        stats, held, line = judged(scales)
+        assert not stats.ok and not held and line.endswith(f"[band: {band}]  FAIL"), (what, line)
+        assert (stats.outside, stats.blocks, stats.total_bytes) == (1, 0, 0), (what, line)
+    for what, scales in (("the twin's", one), ("the twin's, as a column", one.reshape(1, 1))):
+        stats, held, line = judged(scales)
+        assert stats.ok and held and line.endswith(f"[band: {band}]  PASS"), (what, line)
+        assert (stats.outside, stats.blocks, stats.blocks_equal, stats.total_bytes, stats.equal_bytes) == (0, 1, 1, 3, 3), (what, line)
 
 
 # ------------------------------------------------------------------------------------------------- the adapters

@@ -156,7 +156,7 @@ from cudnn.frost.tile_dsl.pointwise import (
     pack_u16x2,
 )
 
-from ..common.residual import residual_operand, residual_pair
+from ..common.residual import residual_from_fp32_and_operand, residual_operand, residual_pair
 from cudnn.frost.pdl import graph_pdl_default
 
 USE_PDL = graph_pdl_default()
@@ -2160,10 +2160,10 @@ def compute1_warp_group(
 ) -> None:
     """Stage value-side TMEM operands in WG1 (warps 4-7).
 
-    Regenerate Y using forward's FP32 residual/beta rule for BF16, retaining
-    the unrounded residual for dBeta. FP16 keeps its legacy rounded residual
-    and packed Y arithmetic. Projection waits, store completion and cross-warp
-    publication remain here, outside the register-only residual helpers.
+    Regenerate Y using forward's FP32 residual/beta rule (both BF16 and FP16),
+    retaining the unrounded residual for dBeta. Projection waits, store
+    completion and cross-warp publication remain here, outside the
+    register-only residual helpers.
     """
     nvvm.setmaxregister(
         cfg.num_regs_compute_group_1,
@@ -2344,50 +2344,106 @@ def compute1_warp_group(
             diff_w_hi = cutlass.Array(cutlass.Float32, 8, space=cutlass.AddressSpace.rmem)
             y_input_pack_lo = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.rmem)
             y_input_pack_hi = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.rmem)
+            if cutlass.const_expr(cfg.io_dtype == cutlass.Float16):
+                # Hide FP16 cvt.f32.f16 latency behind the k_state MMA wait; BF16 unpack is a cheap bit-move.
+                for reg_idx in cutlass.range_constexpr(4):
+                    v0, v1 = f16x2_to_f32(raw_v_frag_lo[reg_idx], dtype=cfg.io_dtype)
+                    diff_w_lo[2 * reg_idx], diff_w_lo[2 * reg_idx + 1] = v0, v1
+                    if cutlass.const_expr(cfg.d_v == 128):
+                        v0_hi, v1_hi = f16x2_to_f32(raw_v_frag_hi[reg_idx], dtype=cfg.io_dtype)
+                        diff_w_hi[2 * reg_idx], diff_w_hi[2 * reg_idx + 1] = v0_hi, v1_hi
             if chunk_idx >= FIRST_STATE_CHUNK:
                 bars.mb_state_k_acc_ready.wait(state_k_index.phase)
                 state_k_index = advance(state_k_index, 1)
                 state_k_vec_lo = nvvm.tcgen05_ld("16x256b", nvvm.make_tmem_ptr(row_lo_addr + projection_col_id, cutlass.Float32), num=2)
                 for reg_idx in cutlass.range_constexpr(4):
                     frag_pair = reg_idx * 2
-                    diff0, diff1 = residual_pair(raw_v_frag_lo[reg_idx], state_k_vec_lo[frag_pair], state_k_vec_lo[frag_pair + 1], dtype=cfg.io_dtype)
-                    diff_w_lo[frag_pair], diff_w_lo[frag_pair + 1] = diff0, diff1
-                    y_input_pack_lo[reg_idx] = residual_operand(
-                        raw_v_frag_lo[reg_idx],
-                        state_k_vec_lo[frag_pair],
-                        state_k_vec_lo[frag_pair + 1],
-                        beta_fp32[2 * (reg_idx // 2)],
-                        beta_fp32[2 * (reg_idx // 2) + 1],
-                        dtype=cfg.io_dtype,
-                    )
-                if cutlass.const_expr(cfg.d_v == 128):
-                    state_k_vec_hi = nvvm.tcgen05_ld("16x256b", nvvm.make_tmem_ptr(row_hi_addr + projection_col_id, cutlass.Float32), num=2)
-                    for reg_idx in cutlass.range_constexpr(4):
-                        frag_pair = reg_idx * 2
-                        diff0, diff1 = residual_pair(raw_v_frag_hi[reg_idx], state_k_vec_hi[frag_pair], state_k_vec_hi[frag_pair + 1], dtype=cfg.io_dtype)
-                        diff_w_hi[frag_pair], diff_w_hi[frag_pair + 1] = diff0, diff1
-                        y_input_pack_hi[reg_idx] = residual_operand(
-                            raw_v_frag_hi[reg_idx],
-                            state_k_vec_hi[frag_pair],
-                            state_k_vec_hi[frag_pair + 1],
+                    if cutlass.const_expr(cfg.io_dtype == cutlass.Float16):
+                        diff0, diff1, y_input_pack_lo[reg_idx] = residual_from_fp32_and_operand(
+                            diff_w_lo[frag_pair],
+                            diff_w_lo[frag_pair + 1],
+                            state_k_vec_lo[frag_pair],
+                            state_k_vec_lo[frag_pair + 1],
                             beta_fp32[2 * (reg_idx // 2)],
                             beta_fp32[2 * (reg_idx // 2) + 1],
                             dtype=cfg.io_dtype,
                         )
+                        diff_w_lo[frag_pair], diff_w_lo[frag_pair + 1] = diff0, diff1
+                    else:
+                        diff0, diff1 = residual_pair(raw_v_frag_lo[reg_idx], state_k_vec_lo[frag_pair], state_k_vec_lo[frag_pair + 1], dtype=cfg.io_dtype)
+                        diff_w_lo[frag_pair], diff_w_lo[frag_pair + 1] = diff0, diff1
+                        y_input_pack_lo[reg_idx] = residual_operand(
+                            raw_v_frag_lo[reg_idx],
+                            state_k_vec_lo[frag_pair],
+                            state_k_vec_lo[frag_pair + 1],
+                            beta_fp32[2 * (reg_idx // 2)],
+                            beta_fp32[2 * (reg_idx // 2) + 1],
+                            dtype=cfg.io_dtype,
+                        )
+                if cutlass.const_expr(cfg.d_v == 128):
+                    state_k_vec_hi = nvvm.tcgen05_ld("16x256b", nvvm.make_tmem_ptr(row_hi_addr + projection_col_id, cutlass.Float32), num=2)
+                    for reg_idx in cutlass.range_constexpr(4):
+                        frag_pair = reg_idx * 2
+                        if cutlass.const_expr(cfg.io_dtype == cutlass.Float16):
+                            diff0, diff1, y_input_pack_hi[reg_idx] = residual_from_fp32_and_operand(
+                                diff_w_hi[frag_pair],
+                                diff_w_hi[frag_pair + 1],
+                                state_k_vec_hi[frag_pair],
+                                state_k_vec_hi[frag_pair + 1],
+                                beta_fp32[2 * (reg_idx // 2)],
+                                beta_fp32[2 * (reg_idx // 2) + 1],
+                                dtype=cfg.io_dtype,
+                            )
+                            diff_w_hi[frag_pair], diff_w_hi[frag_pair + 1] = diff0, diff1
+                        else:
+                            diff0, diff1 = residual_pair(raw_v_frag_hi[reg_idx], state_k_vec_hi[frag_pair], state_k_vec_hi[frag_pair + 1], dtype=cfg.io_dtype)
+                            diff_w_hi[frag_pair], diff_w_hi[frag_pair + 1] = diff0, diff1
+                            y_input_pack_hi[reg_idx] = residual_operand(
+                                raw_v_frag_hi[reg_idx],
+                                state_k_vec_hi[frag_pair],
+                                state_k_vec_hi[frag_pair + 1],
+                                beta_fp32[2 * (reg_idx // 2)],
+                                beta_fp32[2 * (reg_idx // 2) + 1],
+                                dtype=cfg.io_dtype,
+                            )
             if chunk_idx < FIRST_STATE_CHUNK:
                 for reg_idx in cutlass.range_constexpr(4):
-                    diff0, diff1 = residual_pair(raw_v_frag_lo[reg_idx], None, None, dtype=cfg.io_dtype)
-                    diff_w_lo[2 * reg_idx], diff_w_lo[2 * reg_idx + 1] = diff0, diff1
-                    y_input_pack_lo[reg_idx] = residual_operand(
-                        raw_v_frag_lo[reg_idx], None, None, beta_fp32[2 * (reg_idx // 2)], beta_fp32[2 * (reg_idx // 2) + 1], dtype=cfg.io_dtype
-                    )
+                    if cutlass.const_expr(cfg.io_dtype == cutlass.Float16):
+                        diff0, diff1, y_input_pack_lo[reg_idx] = residual_from_fp32_and_operand(
+                            diff_w_lo[2 * reg_idx],
+                            diff_w_lo[2 * reg_idx + 1],
+                            None,
+                            None,
+                            beta_fp32[2 * (reg_idx // 2)],
+                            beta_fp32[2 * (reg_idx // 2) + 1],
+                            dtype=cfg.io_dtype,
+                        )
+                        diff_w_lo[2 * reg_idx], diff_w_lo[2 * reg_idx + 1] = diff0, diff1
+                    else:
+                        diff0, diff1 = residual_pair(raw_v_frag_lo[reg_idx], None, None, dtype=cfg.io_dtype)
+                        diff_w_lo[2 * reg_idx], diff_w_lo[2 * reg_idx + 1] = diff0, diff1
+                        y_input_pack_lo[reg_idx] = residual_operand(
+                            raw_v_frag_lo[reg_idx], None, None, beta_fp32[2 * (reg_idx // 2)], beta_fp32[2 * (reg_idx // 2) + 1], dtype=cfg.io_dtype
+                        )
                 if cutlass.const_expr(cfg.d_v == 128):
                     for reg_idx in cutlass.range_constexpr(4):
-                        diff0, diff1 = residual_pair(raw_v_frag_hi[reg_idx], None, None, dtype=cfg.io_dtype)
-                        diff_w_hi[2 * reg_idx], diff_w_hi[2 * reg_idx + 1] = diff0, diff1
-                        y_input_pack_hi[reg_idx] = residual_operand(
-                            raw_v_frag_hi[reg_idx], None, None, beta_fp32[2 * (reg_idx // 2)], beta_fp32[2 * (reg_idx // 2) + 1], dtype=cfg.io_dtype
-                        )
+                        if cutlass.const_expr(cfg.io_dtype == cutlass.Float16):
+                            diff0, diff1, y_input_pack_hi[reg_idx] = residual_from_fp32_and_operand(
+                                diff_w_hi[2 * reg_idx],
+                                diff_w_hi[2 * reg_idx + 1],
+                                None,
+                                None,
+                                beta_fp32[2 * (reg_idx // 2)],
+                                beta_fp32[2 * (reg_idx // 2) + 1],
+                                dtype=cfg.io_dtype,
+                            )
+                            diff_w_hi[2 * reg_idx], diff_w_hi[2 * reg_idx + 1] = diff0, diff1
+                        else:
+                            diff0, diff1 = residual_pair(raw_v_frag_hi[reg_idx], None, None, dtype=cfg.io_dtype)
+                            diff_w_hi[2 * reg_idx], diff_w_hi[2 * reg_idx + 1] = diff0, diff1
+                            y_input_pack_hi[reg_idx] = residual_operand(
+                                raw_v_frag_hi[reg_idx], None, None, beta_fp32[2 * (reg_idx // 2)], beta_fp32[2 * (reg_idx // 2) + 1], dtype=cfg.io_dtype
+                            )
             nvvm.tcgen05_st("16x128b", nvvm.make_tmem_ptr(row_lo_addr + input_col_id, cutlass.Int8), y_input_pack_lo[0:4])
             if cutlass.const_expr(cfg.d_v == 128):
                 nvvm.tcgen05_st("16x128b", nvvm.make_tmem_ptr(row_hi_addr + input_col_id, cutlass.Int8), y_input_pack_hi[0:4])

@@ -672,7 +672,11 @@ class _Capture:
             if not isinstance(obj, tvm_ffi.Tensor):
                 raise _Decline(f"a kernel argument {cls.__name__}")
             return self.tensor(obj, place)
-        if isinstance(v, torch.Tensor) or hasattr(cls, "__dlpack_c_exchange_api__"):
+        if isinstance(v, torch.Tensor):
+            # Python TVM-FFI gets both the address and the current stream from
+            # the producer. Replaying a bare DLTensor skips that exchange.
+            return self.tensor(tvm_ffi.from_dlpack(v), place, producer=v)
+        if hasattr(cls, "__dlpack_c_exchange_api__"):
             return self.tensor(tvm_ffi.from_dlpack(v), place)
         if hasattr(cls, "__tvm_ffi_opaque_ptr__"):
             address = int(v.__tvm_ffi_opaque_ptr__())
@@ -686,15 +690,19 @@ class _Capture:
             return {"float_bits": float_bits(v.__tvm_ffi_float__())}
         raise _Decline(f"a kernel argument {cls.__name__}")
 
-    def tensor(self, t, place):
+    def tensor(self, t, place, producer=None):
         if t.device.dlpack_device_type() != 2:
             raise _Decline("a kernel argument on the host")
         d = t.dtype
         layout = {"as": "tensor", "dim": list(t.shape), "stride": list(t.strides), "dtype": [int(d.type_code), int(d.bits), int(d.lanes)]}
-        if 0 in tuple(t.shape) or t.data_ptr() == 0:
+        if producer is not None:
+            layout["env_stream"] = True
+        source = producer if producer is not None else t
+        address = 0 if 0 in tuple(t.shape) else source.data_ptr()
+        if address == 0:
             return {"where": -1, "offset": 0, **layout}
         size = (1 + sum((n - 1) * s for n, s in zip(t.shape, t.strides))) * ((d.bits * d.lanes + 7) // 8)
-        where, offset = place(t.data_ptr(), size)
+        where, offset = place(address, size)
         if where is None:
             raise _Decline("a kernel argument tensor the call was neither passed nor allocated")
         return {"where": where, "offset": offset, **layout}

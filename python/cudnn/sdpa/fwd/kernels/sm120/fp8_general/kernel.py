@@ -946,6 +946,8 @@ class SM120FusedMultiHeadAttentionForward:
             pass
 
         s_regs = self.mma_qk(basic_params, mma_params, q_regs)
+        # Order generic-proxy sK reads before bar_k_consumed releases the stage to TMA refill (Rule 11).
+        cute.arch.fence_proxy("async.shared", space="cta")
         prims.barrier_cta_arrive(self.bar_k_consumed, self.threads_kv_pipeline)
 
         while not prims.mbarrier_try_wait_parity(basic_params.v_tma_mbar, tma_phase):
@@ -977,6 +979,8 @@ class SM120FusedMultiHeadAttentionForward:
                 )
             prims.barrier_cta_sync(self.bar_compute_sync, thread_count=self.threads_compute)
         self.mma_pv(basic_params, mma_params, p_regs)
+        # Order generic-proxy sV reads before bar_v_consumed releases the stage to TMA refill (Rule 11).
+        cute.arch.fence_proxy("async.shared", space="cta")
         prims.barrier_cta_arrive(self.bar_v_consumed, self.threads_kv_pipeline)
 
     @cute.jit
@@ -1162,8 +1166,6 @@ class SM120FusedMultiHeadAttentionForward:
         #  LOAD K/V
         # /////////////////////////////////////////////////////////////////////////////
         if warp == self.load_warp_id:
-            prims.setmaxregister(self.load_regs, prims.SetMaxRegisterAction.DECREASE)
-
             # THD collapses the packed view's batch coordinate to 0; the
             # per-sequence token base rides the seq coordinate instead. Every
             # K/V load (including the first) must apply both, or batch >= 1
@@ -1261,7 +1263,6 @@ class SM120FusedMultiHeadAttentionForward:
         # /////////////////////////////////////////////////////////////////////////////
         elif warp < self.load_warp_id:
             prims.setmaxregister(self.compute_regs, prims.SetMaxRegisterAction.INCREASE)
-
             compute_warp_idx = warp
             q_warp_row0 = compute_warp_idx * self.MMA_TILER[0]
 
@@ -1732,12 +1733,6 @@ class SM120FusedMultiHeadAttentionForward:
                                 )
                                 gO_ptr.store(zero_vec, alignment=16)
 
-        # /////////////////////////////////////////////////////////////////////////////
-        #  EMPTY
-        # /////////////////////////////////////////////////////////////////////////////
-        else:
-            prims.setmaxregister(self.load_regs, prims.SetMaxRegisterAction.DECREASE)
-
         return tiles_loaded
 
     @cute.kernel
@@ -1825,6 +1820,8 @@ class SM120FusedMultiHeadAttentionForward:
         # sO alias):
         #   sK: one kv_tile x head_tile_qk K tile (e4m3 bytes)
         #   sV: one kv_tile x head_tile_v V tile (e4m3 bytes)
+        # TMA refills sK/sV after bar_k/v_consumed. A proxy fence orders
+        # the compute warps' shared reads before each credit (Rule 11).
         # The epilogue later aliases sKV as the q_tile x head_tile_v sO
         # staging tile after compute warps finish consuming the final K/V tile.
         k_tile_bytes = self.k_tile_elems * self.in_dtype.bytes
@@ -1853,6 +1850,10 @@ class SM120FusedMultiHeadAttentionForward:
         prims.fence_mbarrier_init()
         prims.barrier_cta_sync(0)
 
+        # Redistribute registers once at warpgroup scope before any persistent
+        # THD loop so all four service warps execute one release (Rule S13).
+        if warp >= self.load_warp_id:
+            prims.setmaxregister(self.load_regs, prims.SetMaxRegisterAction.DECREASE)
         if cutlass.const_expr(self.thd_varlen and THD_PERSISTENT):
             # Persistent grid: the launch is sized to the MACHINE, not to the
             # plan-time envelope, and each CTA pulls units from a device-side

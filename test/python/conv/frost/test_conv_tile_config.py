@@ -91,10 +91,13 @@ def test_dense_predicate_selects_cta_group_from_implicit_m() -> None:
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 @requires_dense_cutedsl
-def test_dense_predicate_scores_n_and_rejects_narrow_channel_rows() -> None:
+def test_dense_predicate_scores_n_and_accepts_channel_tails() -> None:
     full_k = _get_dense_config(4096, 512, 4096, channel_bytes=128)
+    # TMA zero-fills a partial final channel tile, so a narrower row keeps the
+    # 128-byte CTA K tile; can_implement still requires 16-byte rows.
+    assert _get_dense_config(4096, 512, 4096, channel_bytes=64) == full_k
     with pytest.raises(ValueError, match="no compatible convolution tile configurations"):
-        _get_dense_config(4096, 512, 4096, channel_bytes=64)
+        _get_dense_config(4096, 512, 4096, channel_bytes=0)
 
     assert full_k.cta_tile_n == 128
     assert full_k.cta_tile_k_bytes == 128
@@ -392,7 +395,7 @@ def test_block_scale_compiler_cache_keys_on_epilogue_attributes(monkeypatch) -> 
     from cudnn.conv.frost.templates import sm100_block_scale_conv_fprop
 
     sm100_block_scale_conv_fprop._compile_cached.cache_clear()
-    monkeypatch.setattr(sm100_block_scale_conv_fprop, "get_epilogue_op", lambda epilogue, attrs: attrs)
+    monkeypatch.setattr(sm100_block_scale_conv_fprop, "get_unary_epilogue_op", lambda epilogue, attrs: attrs)
     monkeypatch.setattr(sm100_block_scale_conv_fprop.cute, "compile", lambda kernel, *args, **kwargs: args[6])
     config = ConvTileConfig(128, 64, 32, 1)
     compile_kwargs = {

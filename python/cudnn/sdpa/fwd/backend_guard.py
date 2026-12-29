@@ -5,8 +5,10 @@
 (``cudnn.engines.manifest.EngineFamily.backend_guard``), and backend engines it keeps off a graph
 (``EngineFamily.backend_engine_guard``).
 
-Two documented defects.  The second (wrong single-query per-tensor FP8 output on cc 10.0 / 10.3) is described at
-``FP8_SQ1_WRONG_O_FIXED_IN`` below.  The first: on cc 10.7 the backend kills the process while planning or building a block-scale MXFP8
+Four documented defects.  The second (wrong single-query per-tensor FP8 output on cc 10.0 / 10.3) is described at
+``FP8_SQ1_WRONG_O_FIXED_IN`` below, the third (wrong dense shape-override output on cc 8.x) at
+``DENSE_OVERRIDE_WRONG_O_FIXED_IN``, the fourth (keys dropped by per-tensor FP8 THD one-token decode at d <= 64 on cc 10.x) at
+``FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN``.  The first: on cc 10.7 the backend kills the process while planning or building a block-scale MXFP8
 (``sdpa_mxfp8``) forward graph with a single query row and no sink token.  Measured on cuDNN 9.26.0.51 and 9.27.0.28
 over the 21-contract trigger matrix of the detector named below: the heuristics SIGSEGV on every d128 contract (dense
 BSHD and BHSD, THD (ragged) queries, Stats on or off, batch 1 / 2 / 4 and one head, KV length 128 / 2048 / 4096, no
@@ -100,16 +102,80 @@ def _fp8_sq1_wrong_o(facts) -> Optional[str]:
     )
 
 
+# On cc 10.0 / 10.7 the backend drops keys for a per-tensor FP8 (``sdpa_fp8``) forward graph with THD queries of one token per
+# sequence, d_qk <= 64 and no GQA: the decode kernel writes the Q rows of its 128-row tile 128 bytes apart, a 64-byte FP8 row
+# overflows the Q buffer into the first K tile, and the even-numbered keys among the first 128 of every sequence are ignored in
+# O and Stats. GQA graphs already run the prefill kernel. Measured with one key planted per sequence (O must be 1), E4M3,
+# bf16 O, b 4, s_kv 256, Stats on, on B200 (cc 10.0; 9.29.0.40, 9.30.0.38, 9.30.0.39) and cc 10.7 (9.30.0.38, 9.30.0.39):
+# before 9.30.0.39 every backend plan (engine 10; engines 10 and 18 on cc 10.7) loses the key at positions 2 and 64 (odd
+# position 3 and position 130 are right) for d 32 / 48 / 64, heads 8/8 and 1/1, nonpaged and paged K/V (pages of 32 / 64);
+# 9.30.0.39 is right on all of them. GQA 8/2, dense queries and d 96 / 128 are right on every version. No FROST row serves
+# these graphs, so the guard declines them. cc 10.3 is guarded on the ground that it runs the same decode kernel (not
+# measured). Every 9.30.0 build reports 93000, so the bound is the next version: 9.30.0.39 carries the fix but cannot be told
+# from 9.30.0.38 and stays guarded.
+FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN: Optional[int] = 93001
+FP8_THD_SQ1_SMALL_D_WRONG_O_DEVICES = frozenset({(10, 0), (10, 3), (10, 7)})
+FP8_THD_SQ1_SMALL_D_WRONG_O_MAX_D = 64
+
+
+def _fp8_thd_sq1_small_d_wrong_o(facts) -> Optional[str]:
+    import cudnn
+
+    if facts.device_cc not in FP8_THD_SQ1_SMALL_D_WRONG_O_DEVICES or facts.s_q != 1 or not facts.thd:
+        return None
+    if facts.d_qk > FP8_THD_SQ1_SMALL_D_WRONG_O_MAX_D or facts.h_q != facts.h_kv:
+        return None
+    if FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN is not None and cudnn.backend_version() >= FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN:
+        return None
+    return (
+        f"cuDNN {cudnn.backend_version_string()} backend ignores keys for per-tensor FP8 SDPA forward with THD queries of one token "
+        f"per sequence, d_qk <= 64 and no GQA on cc 10.0 / 10.3 / 10.7 (wrong O and Stats on 9.29 and 9.30.0.38, fixed in 9.30.0.39, "
+        f"which reports the same version 9.30.0 and so stays guarded), and no frontend engine serves this graph: use a cuDNN newer "
+        f"than 9.30.0, d_qk >= 96, or grouped KV heads; the backend is not consulted for this graph"
+    )
+
+
+# On cc 8.x a dense half-precision forward graph with execute-time shape overrides has a FROST plan only on the
+# K-prefetch body's head dims (engines._sm80_dense_override_decline), and the backend's engine 8 serves a run shorter
+# than the declaration wrongly: it reads the unused Q/K/V rows past the live extent and writes O over the whole
+# declaration, so a non-finite tail (a fresh torch.empty) turns live O rows into NaN. Measured on A100 and L40S with
+# declaration-sized buffers, BF16 GQA 8/2, D64 / D128, no mask and causal top-left / bottom-right, NaN tails: 9.30.0.32
+# is wrong on 48 of 60 runs below the declaration, the 9.30.0.38 release right on all 60. 9.24.0.43 and 9.29.0.40 are
+# wrong the same way on A100. cc 8.6 / 8.7 run the same engine 8 and are guarded on that ground, not measured. Every
+# 9.30.0 build reports 93000, so 9.30.0 development builds before .38 (.32 among them, still wrong) pass this bound too.
+DENSE_OVERRIDE_WRONG_O_FIXED_IN: Optional[int] = 93000
+DENSE_OVERRIDE_WRONG_O_DEVICES = frozenset({(8, 0), (8, 6), (8, 7), (8, 9)})
+
+
+def _dense_override_wrong_o(facts) -> Optional[str]:
+    import cudnn
+
+    if not facts.shape_overrides or facts.device_cc not in DENSE_OVERRIDE_WRONG_O_DEVICES:
+        return None
+    if facts.thd or facts.padded or facts.has_paged_kv or facts.window_left is not None or facts.right_bound not in (None, 0):
+        return None
+    if facts.has_bias or facts.has_dropout or facts.has_alibi or facts.has_score_mod or facts.has_sink:
+        return None
+    if DENSE_OVERRIDE_WRONG_O_FIXED_IN is not None and cudnn.backend_version() >= DENSE_OVERRIDE_WRONG_O_FIXED_IN:
+        return None
+    return (
+        f"cuDNN {cudnn.backend_version_string()} backend returns a wrong O for dense SDPA forward graphs with execute-time shape "
+        f"overrides on cc 8.x when a run is shorter than the declaration (engine 8 reads Q/K/V rows and writes O past the live "
+        f"extent; fixed in the 9.30.0.38 release): use cuDNN 9.30.0.38 or later, or build the graph at the run's shape without "
+        f"overrides; the backend is not consulted for this graph"
+    )
+
+
 def backend_guard(graph, facts) -> Optional[str]:
     """The reason the backend must not be consulted for ``graph`` (its SDPA facts), or None."""
     import cudnn
 
     if facts is None or facts.invalid is not None or facts.is_backward:
         return None
+    if not (facts.is_fp8 or facts.is_mxfp8):
+        return _dense_override_wrong_o(facts)
     if facts.is_fp8:
-        return _fp8_sq1_wrong_o(facts)
-    if not facts.is_mxfp8:
-        return None
+        return _fp8_sq1_wrong_o(facts) or _fp8_thd_sq1_small_d_wrong_o(facts)
     if facts.device_cc not in SQ1_MXFP8_CRASH_DEVICES or facts.s_q != 1 or facts.has_sink or facts.has_paged_kv:
         return None
     if SQ1_MXFP8_PLANNING_CRASH_FIXED_IN is not None and cudnn.backend_version() >= SQ1_MXFP8_PLANNING_CRASH_FIXED_IN:
@@ -183,8 +249,9 @@ PAGED_DENSE_DECODE_WRONG_O_MIN_KV = 256  # more than two 128-row KV tiles
 # every GQA ratio measured (4, 16). Max |O - ref| / rms(ref) 2.8-6.9 on cc 10.7 (engines 10 and 18; cuDNN 9.26.0.51,
 # 9.28.1.4, 9.30.0.26) and 4.1-5.4 on cc 10.0 (engine 10; 9.26.0.51, 9.30.0.26 and a 9.31 development build), d64 and d128,
 # KV 1024-4096; page size 2 / 4 / 16 and engine 8 are right on the same tensors. cc 10.3 was not run. It has its own
-# cutoff: the THD / GQA >= 17 fix above does not cover it.
-PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN: Optional[int] = None
+# cutoff: the THD / GQA >= 17 fix above does not cover it. Fixed in the 9.30.0.38 release. Every 9.30.0 build reports
+# 93000, so 9.30.0 development builds, earlier or later (still wrong), pass this bound too.
+PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN: Optional[int] = 93000
 
 
 def _paged_thd_sq1_fixed_in(device_cc: Tuple[int, int]) -> Optional[int]:
@@ -240,8 +307,9 @@ def _paged_thd_sq1_engine_guard(graph, facts) -> Dict[int, str]:
 # right. Engine 8 (composite: engine 1) serves this graph. int64 offsets are declined by the backend for this graph.
 MIXED_RAGGED_DECODE_WRONG_O_ENGINES = {(10, 0): (10, 3), (10, 3): (10, 3), (10, 7): (18, 10, 16, 3)}
 # First backend version shown to return the right O, or None while every measured build is wrong. A measurement, re-taken
-# by test_sdpa_backend_guard.py::test_mixed_ragged_decode_engine_guard_is_current on a cc 10.x device.
-MIXED_RAGGED_DECODE_FIXED_IN: Optional[int] = None
+# by test_sdpa_backend_guard.py::test_mixed_ragged_decode_engine_guard_is_current on a cc 10.x device. Fixed in the 9.30.0.38
+# release. Every 9.30.0 build reports 93000, so 9.30.0 development builds, earlier or later (still wrong), pass this bound too.
+MIXED_RAGGED_DECODE_FIXED_IN: Optional[int] = 93000
 MIXED_RAGGED_DECODE_WRONG_O_DEVICES = frozenset(MIXED_RAGGED_DECODE_WRONG_O_ENGINES)
 
 
@@ -323,6 +391,38 @@ def _nonpositive_scale_engine_guard(graph, facts) -> Dict[int, str]:
     }
 
 
+# The backend's per-tensor FP8 (``sdpa_fp8``) forward hangs the GPU on cc 10.0 / 10.7 for packed graphs (THD: ragged Q, K
+# and V, no page table) at d_qk 192 / d_v 128, in the unified engines and their composite counterparts (reported by the
+# backend team for every build up to 9.30.0.38, fixed in 9.30.0.39). The planner lists these engines first for such graphs
+# (prefill, MTP and GQA alike); it lists none at one query token per sequence. FROST serves the graph where it accepts it; a
+# graph it declines (one that requests Amax_S, for example) has no plan left and raises a typed decline instead. cc 10.3 is guarded
+# with the same engines as cc 10.0 on the ground that it runs the same kernels. Every 9.30.0 build reports 93000, so the
+# bound is the next version: 9.30.0.39 carries the fix but cannot be told from 9.30.0.38 and stays guarded.
+FP8_THD_D192_HANG_ENGINES = {(10, 0): (10, 3), (10, 3): (10, 3), (10, 7): (18, 10, 16, 3)}
+FP8_THD_D192_HANG_FIXED_IN: Optional[int] = 93001
+FP8_THD_D192_HANG_DEVICES = frozenset(FP8_THD_D192_HANG_ENGINES)
+
+
+def _fp8_thd_d192_hang_engine_guard(graph, facts) -> Dict[int, str]:
+    import cudnn
+
+    if facts is None or facts.invalid is not None or facts.is_backward or not facts.is_fp8 or facts.is_mxfp8:
+        return {}
+    if facts.device_cc not in FP8_THD_D192_HANG_DEVICES or not facts.thd or facts.has_paged_kv or facts.mixed_qkv_ragged:
+        return {}
+    if (facts.d_qk, facts.d_v) != (192, 128):
+        return {}
+    if FP8_THD_D192_HANG_FIXED_IN is not None and cudnn.backend_version() >= FP8_THD_D192_HANG_FIXED_IN:
+        return {}
+    cc = "{}.{}".format(*facts.device_cc)
+    return {
+        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} hangs the GPU on per-tensor FP8 SDPA forward with packed (THD) "
+        f"Q / K / V at d_qk 192 / d_v 128 on cc {cc} (every build up to 9.30.0.38; fixed in 9.30.0.39, which reports the same version 9.30.0 "
+        f"and so stays guarded); FROST serves this graph where it accepts it, otherwise the graph is declined"
+        for engine in FP8_THD_D192_HANG_ENGINES[facts.device_cc]
+    }
+
+
 def backend_engine_guard(graph, facts) -> Dict[int, str]:
     """Backend engines (global ids) that must not run ``graph`` (its SDPA facts), each with the reason."""
     excluded = _wide_v_engine_guard(graph, facts)
@@ -340,21 +440,24 @@ def backend_engine_guard(graph, facts) -> Dict[int, str]:
         excluded.setdefault(engine, reason)
     for engine, reason in _fp8_paged_sq1_bf16_o_engine_guard(graph, facts).items():
         excluded.setdefault(engine, reason)
+    for engine, reason in _fp8_thd_d192_hang_engine_guard(graph, facts).items():
+        excluded.setdefault(engine, reason)
     return excluded
 
 
 # The native SM90 forward engine (global id 9, the backend's engine 2) generates a kernel that fails NVRTC at plan finalize for f16 / bf16 SDPA with ragged (THD)
 # Q/K/V/O and a score_max and / or score_sum_exp output (undefined registers at the output stores), so auto-build falls
 # back to the SM80 engine (global 8, backend 1); every plan of that engine is affected (NVIDIA/cudnn-frontend#3085). Dense graphs and ragged
-# graphs without those outputs build. Measured on an H100: 9.19.0.56 builds and runs it, 9.20.0.48, 9.21.1.3, 9.28.1.4 and the
-# current development build fail at d64, d128 and d192 x 128.
+# graphs without those outputs build. Measured on an H100 at d64, d128 and d192 x 128: 9.19.0.56 builds and runs it, 9.20.0.48
+# through 9.29.0.40 fail, 9.30.0 builds every plan (the 9.30.0.38 release; also .22, .26 and .32). Every 9.30.0 build reports
+# 93000, so earlier 9.30.0 development builds (9.30.0.17, still failing) pass this bound too.
 SM90_RAGGED_SCORE_NVRTC_ENGINE = 9
 # A graph lowered as COMPOSITE lists the backend's own engine ids, where the same engine is 2.
 SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE = 2
 SM90_RAGGED_SCORE_NVRTC_SINCE = 92000
-# First backend version whose engine-9 plans build this graph, or None while every build since 9.20.0 fails. Re-taken by
+# First backend version whose engine-9 plans build this graph. Re-taken by
 # test_sdpa_backend_guard.py::test_sm90_ragged_score_engine_guard_is_current on a cc 9.0 device.
-SM90_RAGGED_SCORE_NVRTC_FIXED_IN: Optional[int] = None
+SM90_RAGGED_SCORE_NVRTC_FIXED_IN: Optional[int] = 93000
 
 
 # The unified SDPA node takes score_max / score_sum_exp outputs only from this effective version (the lower of the

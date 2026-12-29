@@ -19,7 +19,7 @@ produced token, inside the loop, so with whatever the step left in the processor
 tokenizer the first call of a process pays for caches the library builds; the same call repeated is printed beside it.
 The **first token** line states the prefill route: while the prompt goes through the decode step, one step per token, its
 time is not a time to first token of record.  Of a prompt that was fed in prompt passes the line names the route and the
-parts; while every block of a pass is a reference chain that time is no time to first token of record either.
+parts and says ``not a time to first token of record``, whatever serves the blocks of a pass: the line reads no plan.
 
 The GPU side comes from one **traced pass**: the first steps of the run are replayed from a zero state under the PyTorch
 profiler with kernel activity records only (no CPU-side records, so the pass adds little to a step).  A step of this loop
@@ -344,6 +344,7 @@ class Report:
         elif self.prefill_parts:  # a prompt fed in prompt passes: the route and the parts, each of two tokens or more one pass
             lines.append(
                 f"first token           {prefix}prefill route: {self.prefill_route}, {self.prompt_tokens} tokens as {self.prefill_parts}"
+                + (", the drafter called once behind every pass and for one pass in front of every part but the first" if self.drafter else "")
                 + f"; not a time to first token of record ({self.prefill_seconds * 1e3:.1f} ms)"
             )
         else:

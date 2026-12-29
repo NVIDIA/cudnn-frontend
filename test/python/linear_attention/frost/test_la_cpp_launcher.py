@@ -36,7 +36,7 @@ if requirement_error:
 if not cpp_launcher.ENABLED or cpp_launcher.VERIFY:
     pytest.skip("these tests count recordings: CUDNN_FRONTEND_CPP_LAUNCHER is 0 or verify", allow_module_level=True)
 
-pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
+pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive(own_device=True), pytest.mark.xdist_group(name="gpu_exclusive")]
 
 D = 128
 FAST = dict(use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True, safe_gate=True)

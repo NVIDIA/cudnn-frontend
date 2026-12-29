@@ -33,7 +33,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 import cudnn
 from cudnn import _pybind_module
 
-from ._buffer_utils import reject_negative_view
 from ._device import device_info, ensure_current_context, execution_context, execution_context_matches, pointer_device
 from ._handle import Handle, ThreadHandlePool, to_backend_handle
 from ._torch_stream import caller_stream as _current_stream
@@ -74,6 +73,15 @@ def _default_backend_handle() -> int:
 
 # Set inside _device_scope, so a nested planning step (each facts lookup) reuses the scope instead of re-querying the driver.
 _IN_DEVICE_SCOPE: contextvars.ContextVar = contextvars.ContextVar("cudnn_pygraph_in_device_scope", default=False)
+
+
+def _refuse_lazy_bits(data: Any, uid: int) -> None:
+    """Refuse a torch view with the lazy negative / conjugate bit: its memory holds the opposite values. The native
+    reader applies the same rule to the buffers it reads."""
+    for bit, remedy in (("is_neg", "negative bit set (resolve it with .resolve_neg())"), ("is_conj", "conjugate bit set (resolve it with .resolve_conj())")):
+        probe = getattr(data, bit, None)
+        if probe is not None and probe():
+            raise ValueError(f"the buffer for tensor uid {uid} is a lazy view whose memory holds the opposite values: it has the {remedy}")
 
 
 def _device_scope(handle: Any, stream: Any = None):
@@ -154,24 +162,11 @@ def _is_dense(dim, stride) -> bool:
     return True
 
 
-def _observed_span(data) -> Optional[int]:
-    """Element span of a caller's buffer as the CALLER describes it (``1 + sum((size-1)*stride)``,
-    numel when compact); None for a bare address or a producer without shape/stride."""
-    if data is None or type(data) is int:
-        return None
-    try:
-        shape, strides = tuple(data.shape), tuple(data.stride())
-    except (AttributeError, TypeError):
-        try:
-            return int(data.numel())
-        except (AttributeError, TypeError):
-            return None
-    n = 1
-    for extent in shape:
-        n *= int(extent)
-    if n == 0:
+def _forward_span(shape, strides) -> int:
+    """Elements from a buffer's pointer to one past the highest one it addresses: a zero or negative stride adds none."""
+    if 0 in shape:
         return 0
-    return 1 + sum((int(size) - 1) * int(stride) for size, stride in zip(shape, strides))
+    return 1 + sum((int(size) - 1) * int(step) for size, step in zip(shape, strides) if step > 0)
 
 
 _UNKNOWN_DEVICE = (-1, -1)
@@ -219,16 +214,32 @@ def _shortcut_device(data, ptr: int) -> Tuple[int, int]:
     return device
 
 
-def _producer_itemsize(data, declared_data_type) -> int:
-    """Bytes per element of the caller's buffer as the caller types it; the declaration's slot width when the producer does not say."""
+def _producer_itemsize(data, described_data_type) -> int:
+    """Bytes per element of a tensor-like buffer: the described dtype's slot width and its ``element_size()``, the smaller
+    when both are stated, else one."""
+    slot = int(storage_slot_bytes(described_data_type) or 0)
     es = getattr(data, "element_size", None)
     if callable(es):
         try:
-            return int(es())
+            width = int(es())
         except TypeError:
-            pass
-    slot = storage_slot_bytes(declared_data_type)
-    return int(slot) if slot else 1
+            width = 0
+        if width > 0:
+            return min(width, slot) if slot else width
+    return slot or 1
+
+
+def _has(data, name) -> bool:
+    """``hasattr`` for attributes whose getter may raise (torch's array interface on bfloat16)."""
+    try:
+        return getattr(data, name, None) is not None
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _check_stride_rank(uid, dim, strides) -> None:
+    if strides is not None and len(strides) != len(dim):
+        raise ValueError(f"the buffer for tensor uid {uid} reports {len(strides)} strides for {len(dim)} dimensions")
 
 
 def _in_axis_order_of(shape, stride, reference_stride):
@@ -1365,7 +1376,7 @@ class pygraph:
             # Say WHY, both sides, or the user is left guessing which side had nothing: the backend's own
             # rejection and every python engine's reason (a failure-path re-run of check_support; the
             # engines that accepted the graph but whose family proposed nothing are named too).
-            from .engines.heuristics import decline_reasons
+            from .engines.heuristics import decline_reasons, decline_summary
 
             why = []
             if self._backend_declined is not None:
@@ -1373,7 +1384,7 @@ class pygraph:
             with self._planning_scope():  # the device the ranking judged, not the ambient one
                 declined, accepted = decline_reasons(self._candidate_engines(), self)
             if declined:
-                why.append("python engines declined: " + "; ".join(msg if msg.startswith(name) else f"{name}: {msg}" for name, msg in declined.items()))
+                why.append("python engines declined: " + decline_summary(declined))
             if accepted:
                 why.append("python engines that accepted the graph but proposed no plan: " + ", ".join(accepted))
             raise cudnn_graph_not_supported("no engine — python or backend — proposed a plan for this graph" + (f" ({'; '.join(why)})" if why else ""))
@@ -2061,7 +2072,7 @@ class pygraph:
             try:
                 self._lowered_graph.create_execution_plans([mode])
             except cudnn.cudnnGraphNotSupportedError as exc:
-                failure = exc
+                failure = _detached_exception(exc)
                 continue
             any_ok = True
             now = self._lowered_graph.get_execution_plan_count()
@@ -2069,7 +2080,7 @@ class pygraph:
                 self._backend_mode_spans.append((mode, at, now))
                 at = now
         if not any_ok and failure is not None:
-            raise failure
+            raise _detached_exception(failure)
         self._cpp_plans_created = True
         self._forward_note_filters()  # deferred from _filter_notes(): the plans exist now
 
@@ -2735,7 +2746,6 @@ class pygraph:
                 raise ValueError(f"{eng.name}: this plan takes no context (get_context_size() is 0); pass context= only to a plan that reports one")
             native_ordered = getattr(plan, "_ordered_native", None) if ordered else None
             if native_ordered is not None:
-                self._reject_ordered_negative_views(tensor_uids, tensor_dict)
                 schema = self._prepare_ordered_binding_schema()
                 if schema is None:
                     raise ValueError("The graph has no operand layout for ordered execution")
@@ -2768,7 +2778,10 @@ class pygraph:
                     uid_to_data = dict(self._data_bindings)
                     uid_to_data.update(zip(tensor_uids, tensor_dict))
                 else:
-                    self._reject_negative_views(uid_to_data)
+                    # The map reaches this plan unread: apply the readers' lazy-bit refusal here.
+                    for uid, data in uid_to_data.items():
+                        if type(data) is not int:
+                            _refuse_lazy_bits(data, uid)
                 plan.execute(self, uid_to_data, ctx)
             return
 
@@ -2786,7 +2799,6 @@ class pygraph:
             schema = self._prepare_ordered_binding_schema()
             if schema is None:
                 raise ValueError("The graph has no operand layout for ordered execution")
-            self._reject_ordered_negative_views(tensor_uids, tensor_dict)
             if self._unrecorded_scalar_uids:
                 self._reject_unrecorded_scalar_keys(tensor_uids)
             try:
@@ -2931,12 +2943,13 @@ class pygraph:
                 continue
             if type(data) is int:
                 from_graph.append(i)
-            ptr, tensor, (dev_type, dev_id) = self._describe(data, order[i])
-            span = _observed_span(data)
-            if span is None and type(data) is not int and 0 in tuple(tensor.dim):
-                span = 0  # the producer's own geometry (its DLPack capsule) holds no element
-            if span is not None:
-                span *= _producer_itemsize(data, tensor.data_type)
+            else:
+                _refuse_lazy_bits(data, order[i])
+            ptr, tensor, (dev_type, dev_id), observed = self._describe_observed(data, order[i])
+            if (observed is not None and observed < 0) or any(extent < 0 for extent in tensor.dim):
+                raise ValueError(f"the buffer for tensor uid {order[i]} reports a negative size")
+            if observed is not None and observed >= 2**63:
+                raise ValueError(f"the buffer for tensor uid {order[i]} reports a size too large to count")
             native.set_operand(
                 i,
                 ptr,
@@ -2944,7 +2957,7 @@ class pygraph:
                 tuple(tensor.stride),
                 *_dlpack_code_bits(tensor.data_type),
                 _dlpack_lanes(tensor.data_type),
-                -1 if span is None else span,
+                -1 if observed is None else observed,
                 dev_type,
                 dev_id,
             )
@@ -2958,38 +2971,6 @@ class pygraph:
             raise ValueError(f"the workspace buffer must be contiguous; got dim {tuple(workspace_tensor.dim)} stride {tuple(workspace_tensor.stride)}")
         return workspace_ptr, _byte_size(workspace_tensor)
 
-    def _reject_ordered_negative_views(self, tensor_uids, buffers) -> None:
-        """Reject lazy negative views on ordered paths that bypass normalization.
-
-        _normalize_ordered owns this check for the Python-normalized paths; the
-        native ordered bypass and the C++ backend read the buffers directly, so
-        they still reject before raw pointer conversion. Explicit buffers
-        override auto-bound inputs exactly as in the mapping form.
-        """
-        effective = dict(self._data_bindings)
-        effective.update(zip(tensor_uids, buffers))
-        self._reject_negative_views(effective)
-
-    def _reject_negative_views(self, uid_to_data: Dict[int, Any], order: Optional[List[int]] = None) -> None:
-        """Reject lazy negative views before any pointer is read.
-
-        ``torch._neg_view`` leaves data_ptr, shape, strides, dtype and the
-        producer exchange interface unchanged; the sign exists only in the
-        producer's ``is_neg()`` metadata. Converting to raw pointers drops it,
-        so the backend and every engine would compute on the un-negated bytes
-        without any way to notice. Unused bindings are ignored, as everywhere
-        else: only the graph's operand slots are inspected.
-        """
-        if order is None:
-            order = self._variant_pack_uids()
-        uids = order if order is not None else list(uid_to_data)
-        for uid in uids:
-            if uid not in uid_to_data:
-                continue
-            declared = self._tensor_by_uid.get(uid)
-            name = getattr(declared, "name", None) or f"tensor uid {uid}"
-            reject_negative_view(uid_to_data[uid], name=repr(name))
-
     def _workspace_extent(self, workspace):
         if workspace is None:
             return 0, 0
@@ -2999,9 +2980,6 @@ class pygraph:
         return self._workspace_extent_fallback(workspace) if extent is None else extent
 
     def _normalize_ordered(self, buffers, tensor_uids, workspace, override_uids=None, override_shapes=None, override_strides=None):
-        effective = dict(self._data_bindings)
-        effective.update(zip(tensor_uids, buffers))
-        self._reject_negative_views(effective)
         schema = self._prepare_ordered_binding_schema()
         if schema is None:
             raise ValueError("The graph has no operand layout for ordered execution")
@@ -3048,10 +3026,6 @@ class pygraph:
         order = self._variant_pack_uids()
         if order is None:
             return None
-        # The message names the tensor, so a caller with several bindings knows
-        # which one to resolve; the check itself happens before any pointer or
-        # description is read (and before any backend launch).
-        self._reject_negative_views(uid_to_data, order)
         native = _pybind_module.VariantPackNative(len(order))
         # One crossing for the whole pack, uid lookups included. What comes back
         # is the slots whose producer publishes no exchange vtable; those are
@@ -3139,9 +3113,13 @@ class pygraph:
         return layout
 
     def _describe(self, data: Any, uid: int):
-        """``(pointer, Tensor, device)`` for one caller buffer. ``device`` is the DLPack ``(device_type, device_id)``
+        return self._describe_observed(data, uid)[:3]
+
+    def _describe_observed(self, data: Any, uid: int):
+        """``(pointer, Tensor, device, bytes)`` for one caller buffer. ``device`` is the DLPack ``(device_type, device_id)``
         the buffer reports (:func:`_producer_device`), else the one its DLPack capsule records; ``(-1, -1)`` for a bare
-        address or a buffer that says nothing.
+        address or a buffer that says nothing. ``bytes`` runs from the pointer to one past the highest element the buffer
+        addresses, in the element width of the branch that read its geometry; None when unknown.
 
         The Tensor carries the buffer's OWN dim/stride/data_type, which need
         not match what the graph declared. ``_normalize`` then re-describes a
@@ -3168,26 +3146,32 @@ class pygraph:
         if type(data) is int:  # bare device address
             declared = self._tensor_by_uid.get(uid)
             if declared is None or not declared.dim:
-                return data, Tensor(uid=uid), _UNKNOWN_DEVICE
+                return data, Tensor(uid=uid), _UNKNOWN_DEVICE, None
             # The slot speaks storage slots (fp4: two elements per slot), like
             # every other description in the pack.
             storage = storage_geometry(declared.dim, declared.stride, declared.data_type)
             dim, stride = storage if storage is not None else (tuple(declared.dim), tuple(declared.stride))
-            return data, describing_tensor(uid, tuple(dim), tuple(stride), declared.data_type), _UNKNOWN_DEVICE
+            return data, describing_tensor(uid, tuple(dim), tuple(stride), declared.data_type), _UNKNOWN_DEVICE, None
         dim = getattr(data, "shape", None)
 
         # torch: pointer from data_ptr(), strides from stride() in ELEMENTS
         if dim is not None and hasattr(data, "data_ptr") and callable(getattr(data, "stride", None)):
-            ptr = data.data_ptr()
-            return ptr, describing_tensor(uid, tuple(dim), tuple(data.stride()), _buffer_dtype_to_cudnn(data.dtype)), _shortcut_device(data, ptr)
+            ptr, stride, data_type = data.data_ptr(), tuple(data.stride()), _buffer_dtype_to_cudnn(data.dtype)
+            _check_stride_rank(uid, dim, stride)
+            observed = _forward_span(dim, stride) * _producer_itemsize(data, data_type)
+            return ptr, describing_tensor(uid, tuple(dim), stride, data_type), _shortcut_device(data, ptr), observed
 
         # cupy / numba: pointer from .data.ptr, strides from .strides in BYTES
         ptr = getattr(getattr(data, "data", None), "ptr", None)
         if dim is not None and ptr is not None:
             itemsize = data.dtype.itemsize
+            if not isinstance(itemsize, numbers.Integral) or itemsize <= 0:
+                raise ValueError(f"the buffer for tensor uid {uid} reports an element width of {itemsize!r} bytes")
             strides = getattr(data, "strides", None)
+            _check_stride_rank(uid, dim, strides)
             stride = tuple(s // itemsize for s in strides) if strides else _row_major_stride(dim)
-            return int(ptr), describing_tensor(uid, tuple(dim), stride, _buffer_dtype_to_cudnn(data.dtype)), _shortcut_device(data, int(ptr))
+            observed = _forward_span(dim, stride) * itemsize
+            return int(ptr), describing_tensor(uid, tuple(dim), stride, _buffer_dtype_to_cudnn(data.dtype)), _shortcut_device(data, int(ptr)), observed
 
         # jax and bare DLPack producers: one capsule read, which is also the
         # only reader that gets cupy's byte strides right without knowing it is
@@ -3202,15 +3186,26 @@ class pygraph:
         geometry = _dlpack_geometry(data)
         if geometry is None:  # neither __dlpack__ nor __cuda_array_interface__
             ptr = self._device_pointer(data)
-            return ptr, Tensor(uid=uid, dim=tuple(dim) if dim is not None else []), _producer_device(data, ptr)
+            if _has(data, "stride") or _has(data, "strides"):
+                raise ValueError(f"the buffer for tensor uid {uid} carries strides but offers no array protocol to read them through")
+            if _has(data, "__cuda_array_interface__"):
+                raise ValueError(f"the buffer for tensor uid {uid} offers only an array interface of a dtype the graph cannot name")
+            count = getattr(data, "numel", None)  # logical elements: a measure only for an object without strides
+            observed = int(count()) * _producer_itemsize(data, None) if callable(count) else None
+            if dim is not None and 0 in tuple(dim):
+                observed = 0
+            return ptr, Tensor(uid=uid, dim=tuple(dim) if dim is not None else []), _producer_device(data, ptr), observed
         ptr, dims, strides = geometry.ptr, geometry.shape, geometry.strides
+        _check_stride_rank(uid, dims, strides)
         # A producer with only __dlpack__ says where it lives in the capsule this read consumed.
         device = _producer_device(data, ptr)
         if device == _UNKNOWN_DEVICE:
             device = (geometry.device_type, geometry.device_id)
         # data_type is None for a dtype with no cuDNN enum (fp4 and friends)
         tensor = describing_tensor(uid, tuple(dims), tuple(strides) if strides else _row_major_stride(dims), _buffer_dtype_to_cudnn(geometry.dtype))
-        return ptr, tensor, device
+        # whole bytes of the span's bits: packed sub-byte elements share a byte, and no stated width holds nothing
+        observed = _forward_span(tensor.dim, tensor.stride) * geometry.itembits // 8
+        return ptr, tensor, device, observed
 
     @staticmethod
     def _device_pointer(data: Any) -> int:
@@ -3246,11 +3241,6 @@ class pygraph:
         """uid -> device pointer, plus the workspace pointer, for the backend."""
         from .datatypes import _is_torch_tensor
 
-        # This is the raw-pointer conversion: a lazy negative view is only
-        # observable on the producer object, so reject it before the address
-        # is all that is left.
-        self._reject_negative_views(uid_to_data)
-
         def _ptr(d):
             if type(d) is int:
                 return d
@@ -3260,7 +3250,12 @@ class pygraph:
 
             return cudnn._pybind_module._get_data_ptr(d)  # dlpack fallback
 
-        return {uid: _ptr(d) for uid, d in uid_to_data.items()}, (_ptr(workspace) if workspace is not None else 0)
+        def _operand_ptr(uid, d):
+            if type(d) is not int:
+                _refuse_lazy_bits(d, uid)
+            return _ptr(d)
+
+        return {uid: _operand_ptr(uid, d) for uid, d in uid_to_data.items()}, (_ptr(workspace) if workspace is not None else 0)
 
     def get_cuda_graph_retention(self):
         """The CUDA graph retention mode in effect for this graph: the one passed as
@@ -4430,6 +4425,7 @@ _STRUCTURED_OPS = {
             "open_chunk",
             "positions",
         ),
+        keyword_inputs=("num_accepted_tokens", "open_piece", "train_states"),
         attrs=(
             "num_householder",
             "scale",
@@ -4589,6 +4585,7 @@ _STRUCTURED_OPS = {
             "batch_invariant",
             "overwrite_initial_state",
             "output_context",
+            "enable_gate_decay_split",
         ),
         outputs=("O", "final_state", "state_checkpoints", "composed_initial_state"),
         maybe={

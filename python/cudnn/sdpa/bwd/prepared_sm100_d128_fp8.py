@@ -80,7 +80,8 @@ def compile_plan(api):
     if api._on_pair(api.head_dim_qk):
         from .kernels.sm100.prepared_d192_fp8_host import compile_host as compile_pair_host, workspace_layout as pair_workspace_layout
 
-        regions, required = pair_workspace_layout(api.batch_size, api.h_q, api.s_q_max)
+        split = api._pair_split
+        regions, required = pair_workspace_layout(api.batch_size, api.h_q, api.s_q_max, split, api.h_kv, api.s_k_max, api.head_dim_qk, api.head_dim_v)
         compile = partial(
             compile_pair_host,
             tuple(geometry),
@@ -93,6 +94,7 @@ def compile_plan(api):
             api.head_dim_qk,
             ratio,
             window,
+            split=split,
         )
     elif ratio > 1:
         from .kernels.sm100.prepared_d128_accum_fp8_grouped_host import compile_host as compile_grouped_host

@@ -153,6 +153,8 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         streaming_output_notify: Optional[StreamingOutputNotifyConfig] = None,
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
+        descriptors_only: bool = False,
+        descriptors_prebuilt: bool = False,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if self.FIX_PAD_SIZE % mma_tile_m != 0:
@@ -228,6 +230,14 @@ class BlockScaledMoEGroupedGemmQuantKernel:
 
         self.num_epilog_warps = len(self.epilog_warp_id)
 
+        if descriptors_only and descriptors_prebuilt:
+            raise ValueError("descriptors_only and descriptors_prebuilt are mutually exclusive")
+        if descriptors_only and use_pdl:
+            raise ValueError("descriptors_only runs without PDL")
+        if (descriptors_only or descriptors_prebuilt) and weight_mode != MoEWeightMode.DISCRETE:
+            raise ValueError("descriptors_only and descriptors_prebuilt require weight_mode=MoEWeightMode.DISCRETE")
+        self.descriptors_only = descriptors_only
+        self.descriptors_prebuilt = descriptors_prebuilt
         self.use_pdl = use_pdl
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
         self.streaming_output_notify = (streaming_output_notify or StreamingOutputNotifyConfig()).bind(
@@ -237,14 +247,17 @@ class BlockScaledMoEGroupedGemmQuantKernel:
             if not use_dynamic_sched:
                 raise ValueError("streaming_output_notify requires use_dynamic_sched=True")
             # signal[] counts D's bulk stores only: SFD and amax are not published per chunk.
-            if generate_sfd or weight_mode != MoEWeightMode.DENSE or use_single_group_runtime_offsets:
-                raise ValueError("streaming_output_notify requires BF16 D without SFD, dense weights and padded_offsets in global memory")
+            if generate_sfd or (weight_mode != MoEWeightMode.DENSE and not (descriptors_prebuilt or descriptors_only)) or use_single_group_runtime_offsets:
+                raise ValueError(
+                    "streaming_output_notify requires BF16 D without SFD, dense weights (or prebuilt discrete descriptors) and padded_offsets in global memory"
+                )
             check_dynamic_sched_cluster_shape(use_2cta_instrs, cluster_shape_mn)
-        # Discrete weights and N_CHUNK with caller_reset always launch the helper; the dynamic counter reset otherwise also
-        # needs no scheduler_counter (__call__).  With its own N_CHUNK reset, the reset is the primary, waited for at entry.
+        # Discrete weights (unless prebuilt) and N_CHUNK with caller_reset (unless descriptors_prebuilt, where
+        # the caller resets the workspace counter ahead of the GEMM) launch the helper.
         reject_pdl_behind_helper(
             use_pdl,
-            weight_mode == MoEWeightMode.DISCRETE or (self.streaming_output_notify.enabled and self.streaming_output_notify.caller_reset),
+            (weight_mode == MoEWeightMode.DISCRETE and not descriptors_prebuilt)
+            or (self.streaming_output_notify.enabled and self.streaming_output_notify.caller_reset and not descriptors_prebuilt),
             QUANT_PDL_USE_INSTEAD,
         )
 
@@ -542,7 +555,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         """
         expert_idx = cute.arch.block_idx()[0]
 
-        if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE):
+        if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt):
             b_tma_op_arg = sm100_utils.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, tiled_mma_arg.thr_id)
             sfb_tma_op_arg = sm100_utils.cluster_shape_to_tma_atom_SFB(self.cluster_shape_mn, tiled_mma_arg.thr_id)
 
@@ -595,7 +608,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
             )
             store_tma_desc(tma_atom_sfb, workspace.get_ptr("sfb", expert_idx))
 
-        if cutlass.const_expr(self.use_dynamic_sched):
+        if cutlass.const_expr(self.use_dynamic_sched and not self.descriptors_only):
             if expert_idx == cutlass.Int32(0):
                 sched_counter = cute.make_tensor(
                     self._get_sched_counter_ptr(workspace_ptr),
@@ -830,18 +843,21 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         )
 
         # ---- Helper kernel: TMA desc init (discrete) + sched counter reset (dynamic) ----
-        _need_helper = cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE or (self.use_dynamic_sched and scheduler_counter is None))
+        _need_desc_helper = self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt
+        _caller_resets_counter = self.streaming_output_notify.enabled and self.streaming_output_notify.caller_reset and self.descriptors_prebuilt
+        _need_counter_helper = self.use_dynamic_sched and scheduler_counter is None and not _caller_resets_counter and not self.descriptors_only
+        _need_helper = cutlass.const_expr(_need_desc_helper or _need_counter_helper)
         _own_n_chunk_reset = self.streaming_output_notify.enabled and not self.streaming_output_notify.caller_reset
         reject_pdl_behind_helper(self.use_pdl, _need_helper and not _own_n_chunk_reset, QUANT_PDL_USE_INSTEAD)
         if cutlass.const_expr(_need_helper):
-            _helper_grid_x = self.expert_cnt if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else 1
+            _helper_grid_x = self.expert_cnt if cutlass.const_expr(_need_desc_helper) else 1
             _helper_args = (
-                b_from_call_arg if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
-                sfb_from_call_arg if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
-                n if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int32(0),
-                k if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int32(0),
-                b_stride_size if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cutlass.Int64(0),
-                b_major_mode if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else self.b_major_mode,
+                b_from_call_arg if cutlass.const_expr(_need_desc_helper) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
+                sfb_from_call_arg if cutlass.const_expr(_need_desc_helper) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
+                n if cutlass.const_expr(_need_desc_helper) else cutlass.Int32(0),
+                k if cutlass.const_expr(_need_desc_helper) else cutlass.Int32(0),
+                b_stride_size if cutlass.const_expr(_need_desc_helper) else cutlass.Int64(0),
+                b_major_mode if cutlass.const_expr(_need_desc_helper) else self.b_major_mode,
                 workspace_ptr,
                 tiled_mma,
                 tiled_mma_sfb,
@@ -856,6 +872,8 @@ class BlockScaledMoEGroupedGemmQuantKernel:
                 stream=stream,
                 min_blocks_per_mp=1,
             )
+        if cutlass.const_expr(self.descriptors_only):
+            return
         self.streaming_output_notify.launch_reset(workspace_ptr, self.get_workspace_bytes(), stream)
 
         # ---- Grid computation via MoE scheduler ----
@@ -863,7 +881,13 @@ class BlockScaledMoEGroupedGemmQuantKernel:
             b_n, b_k, b_l = cute.shape(b)  # B is (N, K, L)
             sched_expert_shape = (self.expert_cnt, b_n, b_k)
         else:
-            sched_expert_shape = (self.expert_cnt, n, k)
+            sched_n = cute.size(d.shape, mode=[1])
+            sched_k = cute.size(a.shape, mode=[1])
+            sched_expert_shape = (
+                self.expert_cnt,
+                sched_n if isinstance(sched_n, int) else n,
+                sched_k if isinstance(sched_k, int) else k,
+            )
         self.streaming_output_notify.check_output_cols(sched_expert_shape[1])
 
         sched_params = MoESchedulerParams(

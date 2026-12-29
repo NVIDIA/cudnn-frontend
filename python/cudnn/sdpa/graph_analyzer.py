@@ -352,7 +352,7 @@ class SdpaGraphFacts:
     score_max_t: Any = None
     score_sum_exp_t: Any = None
     # The additive bias's geometry, DESCRIBED for the rows that TMA-load it (the Rubin resident row-block): its rank-4
-    # dims (every legal bias is ``[1|B, 1|H_q, S_q, S_kv]`` -- anything else is ``invalid``), its element strides and
+    # dims (every legal bias is ``[1|B, 1|H_q, 1|S_q, S_kv]`` -- anything else is ``invalid``), its element strides and
     # its cudnn.data_type.  () / None without a bias.
     bias_dim: tuple = ()
     bias_stride: tuple = ()
@@ -501,6 +501,13 @@ class SdpaGraphFacts:
     key_mask_t: Any = None
     key_mask_dim: tuple = ()
     key_mask_stride: tuple = ()
+    # Build-local copy only. The caller may change the hard limit after ranking.
+    build_workspace_limit: Optional[int] = None
+    # Name of the device the facts describe (cudnn._device.device_info, cuDeviceGetName); keys the per-part split models.
+    device_name: Optional[str] = None
+    # Per-tensor FP8 backward only: E4M3 Q/K/V/O with an E5M2 dO, the node rounding dS to dO's dtype. ``uniform_dtype``
+    # is False for it, so a row serves this mix only by reading this fact.
+    fp8_hybrid: bool = False
 
     def __post_init__(self):
         # Facts built directly with batch_invariant=True (not by the analyzer) name the default class.
@@ -749,18 +756,18 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     if h_q % h_kv != 0:
         return _invalid("H_q must be divisible by H_kv (GQA / MQA)")
 
-    # Additive bias: the forward's shape contract is ``[1|B, 1|H_q, S_q, S_kv]`` (the four broadcast forms the operation
-    # documents) -- a bias of another rank or with a score extent that is not (S_q, S_kv) is malformed for EVERY engine,
-    # so it is ``invalid`` here (not a per-row decline); the broadcast dims, strides and dtype are facts the rows judge.
+    # Additive bias: the forward's shape contract is ``[1|B, 1|H_q, 1|S_q, S_kv]`` -- a bias of another rank or with a key
+    # extent that is not S_kv is malformed for EVERY engine, so it is ``invalid`` here (not a per-row decline); the broadcast
+    # dims, strides and dtype are facts the rows judge.  A query extent of 1 is one row shared by every query.
     bias = rec.get("bias")
     bias_dim = tuple(int(x) for x in bias.get_dim()) if bias is not None else ()
     bias_stride = tuple(int(x) for x in bias.get_stride()) if bias is not None else ()
     bias_dtype = bias.get_data_type() if bias is not None else None
     if bias is not None and not is_backward:
         if len(bias_dim) != 4 or len(bias_stride) != 4:
-            return _invalid(f"bias must be rank-4 (1|B, 1|H_q, S_q, S_kv); got dims {bias_dim}")
-        if bias_dim[2:] != (s_q, s_kv) or bias_dim[0] not in (1, b) or bias_dim[1] not in (1, h_q):
-            return _invalid(f"bias dims {bias_dim} must be (1|B, 1|H_q, S_q, S_kv) = (1|{b}, 1|{h_q}, {s_q}, {s_kv})")
+            return _invalid(f"bias must be rank-4 (1|B, 1|H_q, 1|S_q, S_kv); got dims {bias_dim}")
+        if bias_dim[3] != s_kv or bias_dim[0] not in (1, b) or bias_dim[1] not in (1, h_q) or bias_dim[2] not in (1, s_q):
+            return _invalid(f"bias dims {bias_dim} must be (1|B, 1|H_q, 1|S_q, S_kv) = (1|{b}, 1|{h_q}, 1|{s_q}, {s_kv})")
     # Per-key boolean mask (python-only input): rank-4 like every graph tensor, (1|B, 1, 1, S_kv); malformed for everyone
     # otherwise (no engine can read a mask whose key extent is not S_kv).
     kv_mask = rec.get("kv_mask")
@@ -812,6 +819,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     # fold this into ``uniform_dtype`` (everything equals Q there).
     uniform_out = True
     grad_dtype = None
+    fp8_hybrid = False
     if _fp8_family:
         # FP8 in: O dtype is independent of the input; only K/V must match Q.
         # The per-tensor FP8 BACKWARD consumes O as an FP8 payload too (it
@@ -827,6 +835,11 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
             uniform_out = all(t.get_data_type() == o_dtype for t in (rec["dO_f16"], rec["dQ"], rec["dK"], rec["dV"]))
         elif is_fp8_bwd:
             grad_dtype = rec["dQ"].get_data_type() if rec["dQ"].get_data_type() in _KNOWN_DTYPES else None
+            fp8_hybrid = (
+                q_dtype == cudnn.data_type.FP8_E4M3
+                and all(t.get_data_type() == q_dtype for t in (k, v, o))
+                and rec["dO"].get_data_type() == cudnn.data_type.FP8_E5M2
+            )
             uniform_out = all(t.get_data_type() == grad_dtype for t in (rec["dK"], rec["dV"]))
     else:
         _uniform_ports = [k, v, o] + ([rec["dO"], rec["dQ"], rec["dK"], rec["dV"]] if is_backward else [])
@@ -1043,6 +1056,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         d_v=d_v,
         dtype=q_dtype,
         uniform_dtype=uniform,
+        fp8_hybrid=fp8_hybrid,
         kv_dtype=k.get_data_type() if k.get_data_type() == v.get_data_type() else None,
         uniform_qo_dtype=q_dtype == o_dtype,
         uniform_out_dtype=uniform_out,
@@ -1097,6 +1111,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         device_cc=_device_cc(),
         device_sm_count=_device_sm_count(),
         device_l2_bytes=_device_l2_bytes(),
+        device_name=_device_fact("device_name"),
         q_t=q,
         k_t=k,
         v_t=v,
@@ -1429,15 +1444,23 @@ def _host_fp32_scalar(t) -> bool:
     return bool(by_value) and t.get_data_type() == cudnn.data_type.FLOAT and all(int(d) == 1 for d in t.get_dim())
 
 
-def runtime_scale_decline(facts: SdpaGraphFacts) -> Optional[str]:
-    """Why a runtime attn_scale cannot be served by an engine that reads it on the host at execute, or None.
+def device_scale(facts: SdpaGraphFacts) -> bool:
+    """Whether the graph's attn_scale is a device-resident tensor (not a pass-by-value host scalar)."""
+    return facts.scale_t is not None and not _host_fp32_scalar(facts.scale_t)
 
-    Only a pass-by-value FP32 (1, 1, 1, 1) scalar is read: its value is in host memory at execute, so no device sync."""
+
+def runtime_scale_decline(facts: SdpaGraphFacts, device_ok: bool = False) -> Optional[str]:
+    """Why a runtime attn_scale cannot be served, or None.
+
+    A pass-by-value FP32 (1, 1, 1, 1) scalar is read on the host at execute, with no device sync. A device-resident FP32
+    (1, 1, 1, 1) tensor is served only by an engine whose kernel loads it (``device_ok``)."""
     t = facts.scale_t
-    if t is None:
+    if t is None or _host_fp32_scalar(t):
         return None
-    if not _host_fp32_scalar(t):
-        return "a tensor attn_scale is served only as a pass-by-value FP32 (1, 1, 1, 1) scalar (a device-resident scale would need a host sync)"
+    if not device_ok:
+        return "a device-resident tensor attn_scale is not read by this engine (it serves a pass-by-value FP32 (1, 1, 1, 1) scalar)"
+    if t.get_data_type() != cudnn.data_type.FLOAT or any(int(d) != 1 for d in t.get_dim()):
+        return f"a device-resident attn_scale must be FP32 (1, 1, 1, 1); got {t.get_data_type()} {tuple(t.get_dim())}"
     return None
 
 
@@ -1713,9 +1736,11 @@ def _safe_uid(t: Any) -> Optional[int]:
     return uid if isinstance(uid, int) and uid >= 0 else None
 
 
-def positive_scale_refusal(scale: float, why: str) -> ValueError:
-    """The error every plan, FROST or backend, raises at execute for a runtime attn_scale it needs to be positive."""
-    return ValueError(f"runtime attn_scale = {scale}: this plan needs a positive attn_scale ({why}); bind attn_scale as a constant or choose another plan")
+def positive_scale_refusal(scale: float, why: str, any_sign_engine: Optional[str] = None) -> ValueError:
+    """The error every plan, FROST or backend, raises at execute for a runtime attn_scale it needs to be positive.
+    ``any_sign_engine`` names a row that admits the same graph and serves a runtime scale of any sign."""
+    other = "another plan" if any_sign_engine is None else f"another plan, such as engine {any_sign_engine}, which serves any sign"
+    return ValueError(f"runtime attn_scale = {scale}: this plan needs a positive attn_scale ({why}); bind attn_scale as a constant or choose {other}")
 
 
 # The first backend version whose scale-folding engines reject attn_scale <= 0 or non-finite: NOT_SUPPORTED at build for

@@ -15,7 +15,9 @@ import cudnn
 from cudnn.sdpa import placement_table as pt
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-pytestmark = pytest.mark.cpu_only_test
+# Host-side and arch-independent. The owner lane is the sm100 GPU lane, which every placement change runs;
+# GPU lanes deselect cpu_only_test, so that marker would leave this to the separately gated CPU lane.
+pytestmark = pytest.mark.host_only(100)
 
 ROW = "sdpa_fwd_prefill_sm100"
 
@@ -51,7 +53,7 @@ def _install(monkeypatch, entries):
     monkeypatch.setattr(pt, "TABLE", dict(entries))
 
 
-_SM120_PLAN_GROUP = re.compile(r"(gqa|mha)_m(64|128)p?")
+_SM120_PLAN_GROUP = re.compile(r"(gqa|mha)_m(64|128)p?s?")
 
 
 @pytest.mark.L0
@@ -87,11 +89,28 @@ def test_entries_are_well_formed_and_name_known_rows():
         assert (
             mask in ("none", "window", "window_narrow", "causal_br", "causal_tl")
             and isinstance(sink, bool)
-            and (group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache") or _SM120_PLAN_GROUP.fullmatch(group))
+            and (
+                group
+                in (
+                    "mha",
+                    "gqa",
+                    "gqa_unpacked",
+                    "gqa_split",
+                    "gqa_body",
+                    "gqa_partial",
+                    "gqa_long_cache",
+                    "gqa_fill",
+                    "gqa_wide",
+                    "gqa_untimed",
+                    "gqa_xwide",
+                    "gqa_thd",
+                )
+                or _SM120_PLAN_GROUP.fullmatch(group)
+            )
         )
         # A planned-launch group (`_sm120_dense_q_plan`) keys SM120 padded-Q paged prefill only.
         assert not _SM120_PLAN_GROUP.fullmatch(group) or (row, phase, layout) == ("sdpa_fwd_prefill_sm120", "prefill", "paged"), key
-        assert mask != "window_narrow" or (row, phase) == ("sdpa_bwd_sm80", "prefill_det"), key  # a row-local key
+        assert mask != "window_narrow" or (row in pt.SM80_DET_NARROW_WINDOW_ROWS and phase == "prefill_det"), key  # a row-local key
         assert group != "gqa_body" or (row, layout, phase in ("mtp", "prefill")) == ("sdpa_fwd_prefill_sm120", "paged", True), key
         sm100_window_q1 = (row, phase, layout, mask) == ("sdpa_fwd_prefill_sm100", "q1", "paged", "window")
         sm107_paged_thd = (row, phase, layout) == ("sdpa_fwd_prefill_sm107", "prefill_thd", "paged") and heads in ((512, 512), (192, 192))
@@ -102,6 +121,10 @@ def test_entries_are_well_formed_and_name_known_rows():
             or sm100_window_q1
             or sm107_paged_thd
         ), key
+        assert group != "gqa_wide" or (row, heads, phase, layout) == ("sdpa_fwd_prefill_sm100", (64, 64), "q1", "paged"), key
+        assert group != "gqa_untimed" or (row, heads, phase, layout) == ("sdpa_fwd_prefill_sm100", (128, 128), "q1", "paged"), key
+        assert group != "gqa_xwide" or (row, heads, phase, layout) == ("sdpa_fwd_prefill_sm100", (64, 64), "q1", "paged"), key
+        assert group != "gqa_thd" or (row, phase, layout) == ("sdpa_fwd_prefill_sm100", "q1", "paged"), key
         assert group != "gqa_long_cache" or (row, heads, layout, mask, kv_off_tile) == ("sdpa_fwd_prefill_sm100", (192, 128), "dense", "window", False), key
         assert isinstance(kv_off_tile, bool)
         assert entry.direction in ("always", "never", "ge", "le") and entry.study
@@ -126,6 +149,31 @@ def test_unmeasured_features_never_reach_the_table(monkeypatch, feature):
     _install(monkeypatch, {pt.class_key(ROW, _facts()): pt.Entry("always", None, "synthetic")})
     assert pt.lookup(ROW, _facts()) is True
     assert pt.lookup(ROW, _facts(**feature)) is None
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("tail", [0, 1], ids=["aligned", "off-tile"])
+def test_sm103_underfilled_thd_gqa_does_not_borrow_the_prefill_entry(monkeypatch, tail):
+    """Changing just the cache can leave query tiles unchanged while taking a graph outside the transfer."""
+
+    def graph(q, kv, **over):
+        cfg = dict(b=1, h_q=12, h_kv=4, d_qk=128, d_v=128, thd=True, has_paged_kv=False, s_q=q, s_kv=kv - tail, device_cc=(10, 3), device_sm_count=148)
+        return _facts(**dict(cfg, **over))
+
+    source = graph(512, 1024, device_cc=(10, 0))
+    monkeypatch.setattr(pt, "PART_TRANSFERS", {(10, 3): ((10, 0), frozenset({"synthetic"}))})
+    _install(monkeypatch, {pt.class_key(ROW, source): pt.Entry("always", None, "synthetic")})
+    short, long = graph(512, 1024), graph(512, 32768)
+    assert pt.log2_tiles(short) == pt.log2_tiles(long)
+    assert pt.lookup(ROW, short) is True
+    assert pt.lookup(ROW, long) is None
+    assert pt.lookup(ROW, graph(5, 32768)) is None
+    assert pt.lookup(ROW, graph(512, 32768, device_cc=(10, 0))) is True
+    assert pt.lookup(ROW, graph(512, 32768, device_sm_count=152)) is True
+    # At the same query size the longer cache can justify the backend at a higher launch count.
+    assert pt.lookup(ROW, graph(768, 4608, h_q=20)) is True
+    assert pt.lookup(ROW, graph(768, 12288, h_q=20)) is None
+    assert pt.lookup(ROW, graph(824, 12288, h_q=20)) is True
 
 
 @pytest.mark.L0
@@ -166,6 +214,20 @@ def test_two_condition_entry_leads_only_where_both_hold(monkeypatch):
     assert set(holds.values()) == {(False, False), (False, True), (True, False), (True, True)}
     for k, f in grid.items():
         assert pt.lookup(ROW, f) is all(holds[k]), k
+
+
+@pytest.mark.L0
+def test_window_share_feature_splits_one_class_by_window(monkeypatch):
+    """``kvw``: 0 without a window or when it spans every key, one more per halving of the window at one S_kv; a ``ge`` entry on it
+    leads under a class's narrow window and not under its wide one."""
+    dense = dict(s_q=4096, s_kv=4096, d_qk=128, d_v=128, h_kv=64, has_paged_kv=False, causal=True)
+    wide, narrow = _facts(window_left=2047, **dense), _facts(window_left=511, **dense)
+    assert pt.log2_kv_over_window(_facts(**dense)) == 0 == pt.log2_kv_over_window(_facts(window_left=8191, **dense))
+    assert pt.log2_kv_over_window(wide) == 1 and pt.log2_kv_over_window(narrow) == 3
+    key = pt.class_key(ROW, wide)
+    assert pt.class_key(ROW, narrow) == key
+    _install(monkeypatch, {key: pt.Entry("ge", 2.0, "synthetic", "kvw")})
+    assert pt.lookup(ROW, narrow) is True and pt.lookup(ROW, wide) is False
 
 
 @pytest.mark.L0
@@ -210,6 +272,57 @@ def test_kv_off_the_tile_is_its_own_class_with_its_own_entry():
             continue
         twin = key[:-1] + (not key[-1],)
         assert twin in pt.TABLE or twin in pt.HAND_RULE_SIDES, key
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("h_q, h_kv, wide", [(32, 4, False), (64, 8, False), (64, 4, True), (128, 4, True), (64, 1, False), (128, 1, False)])
+def test_sm100_q1_paged_d64_wide_groups_key_apart(h_q, h_kv, wide):
+    """cc 10.0 paged single-row D64 decode keys the measured groups 16 and 32 apart of the rest; wider groups were not timed."""
+    key = pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=64, d_v=64))
+    assert (key[8] == "gqa_wide") == wide, key
+    assert pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=128, d_v=128))[8] != "gqa_wide"  # D128 timed groups 2-32 as one class
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "h_q, h_kv, timed", [(16, 8, True), (32, 4, True), (64, 2, True), (40, 8, False), (80, 8, False), (6, 1, False), (64, 1, False), (128, 1, False)]
+)
+def test_sm100_q1_paged_d128_entry_covers_timed_groups_only(h_q, h_kv, timed):
+    """The cc 10.0 paged single-row D128 GQA entries were timed at power-of-two groups 2-32; other groups key apart of them."""
+    key = pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=128, d_v=128))
+    assert (key[8] == "gqa" and key in pt.TABLE) == timed and (key[8] == "gqa_untimed") != timed, key
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("h_q, h_kv, xwide", [(64, 1, True), (256, 2, True), (192, 3, True), (128, 4, False), (96, 1, False), (256, 1, False)])
+def test_sm100_q1_paged_d64_xwide_groups_key_apart(h_q, h_kv, xwide):
+    """cc 10.0 paged single-row padded-Q D64 decode keys the timed groups 64 and 128 apart; D128 and THD Q never take that key."""
+    key = pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=64, d_v=64))
+    assert (key[8] == "gqa_xwide") == xwide, key
+    assert pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=128, d_v=128))[8] != "gqa_xwide"
+    assert pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=64, d_v=64, thd=True, max_total_seq_len_q=8))[8] != "gqa_xwide"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("h_q, h_kv, timed", [(16, 8, True), (32, 1, True), (64, 1, False), (128, 2, False)])
+def test_sm100_q1_paged_thd_keys_timed_groups_apart(d, h_q, h_kv, timed):
+    """THD Q over a paged cache keys groups 2-32 as gqa_thd and wider groups as gqa_untimed (D128 groups 3 / 6 / 12 were timed too)."""
+    key = pt.class_key(ROW, _facts(h_q=h_q, h_kv=h_kv, d_qk=d, d_v=d, thd=True, max_total_seq_len_q=8))
+    assert key[8] == ("gqa_thd" if timed else "gqa_untimed"), key
+    assert pt.class_key(ROW, _facts(h_q=24, h_kv=8, d_qk=128, d_v=128, thd=True, max_total_seq_len_q=8))[8] == "gqa_thd"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("thd", [False, True])
+def test_sm100_q1_paged_entry_covers_padded_q_only(d, thd):
+    """The cc 10.0 paged single-row D64 / D128 GQA entries were timed on padded Q; a THD Q over the same page pool keys apart of them
+    and takes the entries its own study timed."""
+    f = _facts(h_q=32, h_kv=4, d_qk=d, d_v=d, thd=thd, max_total_seq_len_q=8 if thd else None)
+    key = pt.class_key(ROW, f)
+    assert key[8] == ("gqa_thd" if thd else "gqa") and key in pt.TABLE, key
+    assert (pt.TABLE[key].study == "sm100_q1_paged_untimed_v5_20261228") == thd, key
 
 
 @pytest.mark.L0
@@ -310,6 +423,73 @@ def test_sm80_dense_split_class_reads_the_planner():
 
 
 @pytest.mark.L0
+def test_sm80_small_grid_decode_class_reads_the_planner():
+    """A100 paged single-row bf16 GQA decode whose launch has at most eight units (B x H_kv Q tiles) keys `gqa_fill`, and the SM80
+    planner leads it with two CTAs per SM over those units; larger launches, other parts, f16 and multi-row graphs keep their classes."""
+    from cudnn.sdpa.fwd import heuristics
+
+    row = "sdpa_fwd_prefill_sm80"
+
+    def f(**over):
+        base = dict(b=1, h_q=16, h_kv=2, s_q=1, s_kv=8192, d_qk=128, d_v=128, causal=True, bottom_right=True, page_size=16, padded=True)
+        base.update(device_cc=(8, 0), has_paged_kv=True, device_sm_count=108)
+        base.update(over)
+        return _facts(**base)
+
+    # (overrides, launch units at one Q tile per (batch, KV head))
+    shapes = [(dict(), 2), (dict(b=4, h_kv=2), 8), (dict(b=8, h_kv=1, d_qk=256, d_v=256), 8), (dict(h_q=32, h_kv=8, d_qk=64, d_v=64), 8)]
+    shapes += [(dict(b=16), 32), (dict(b=4, h_q=32, h_kv=4), 16)]
+    for over, units in shapes:
+        x = f(**over)
+        assert pt.class_key(row, x)[8] == ("gqa_fill" if units <= 8 else "gqa"), over
+        if units <= 8:
+            # a batch may be ragged, so B > 1 never splits shallower than the planner's length model
+            split, fill = heuristics.sm80_dense_split_choice(x), min(2 * 108 // units, 108)
+            assert split == fill if x.b == 1 else split >= fill, over
+
+    assert pt.class_key(row, f(device_sm_count=84, device_cc=(8, 6)))[8] == "gqa"
+    assert pt.class_key(row, f(dtype=cudnn.data_type.HALF))[8] == "gqa"
+    assert pt.class_key(row, f(s_q=2))[8] != "gqa_fill"  # multi-token decode keeps its own classes
+    assert pt.class_key(row, f(has_paged_kv=False))[8] != "gqa_fill"
+    # caches outside the range the study measured keep `gqa`, including one 32-key tile the planner leaves unsplit
+    short = dict(h_q=16, h_kv=2, d_qk=256, d_v=256)
+    for s_kv in (pt.SM80_SMALL_GRID_MIN_S_KV, pt.SM80_SMALL_GRID_MAX_S_KV):
+        assert pt.class_key(row, f(s_kv=s_kv, **short))[8] == "gqa_fill", s_kv
+    for s_kv in (32, pt.SM80_SMALL_GRID_MIN_S_KV - 1, pt.SM80_SMALL_GRID_MAX_S_KV + 1):
+        assert pt.class_key(row, f(s_kv=s_kv, **short))[8] == "gqa", s_kv
+
+
+@pytest.mark.L0
+def test_sm120_dense_q_part_keys_only_the_classes_its_transfer_check_passed(monkeypatch):
+    """On a part listed in SM120_DENSE_Q_PLAN_PART_CLASSES a dense-query plan class keys only when its (dtype, head dim, group) is
+    listed; the rest keep the class the part had before (no plan suffix). Parts not listed key every plan class."""
+    from types import SimpleNamespace
+
+    from cudnn.sdpa.fwd import heuristics
+
+    row = "sdpa_fwd_prefill_sm120"
+    for sm, classes in pt.SM120_DENSE_Q_PLAN_PART_CLASSES.items():
+        assert sm in pt.SM120_DENSE_Q_PLAN_SMS and classes
+        for dtype, d, group in classes:
+            assert dtype in ("bf16", "f16") and (d, d) in pt.SM120_DENSE_Q_PLAN_HEADS and _SM120_PLAN_GROUP.fullmatch(group), (sm, dtype, d, group)
+
+    monkeypatch.setattr(heuristics, "planned_launch", lambda facts: SimpleNamespace(tile_m=64, pack_g=1, split_kv=1))
+    monkeypatch.setattr(pt, "SM120_DENSE_Q_PLAN_PART_CLASSES", {170: frozenset({("bf16", 64, "gqa_m64")})})
+
+    def f(**over):
+        base = dict(b=1, h_q=32, h_kv=8, s_q=1024, s_kv=4096, d_qk=64, d_v=64, causal=True, bottom_right=True, page_size=64)
+        base.update(device_cc=(12, 0), device_sm_count=170)
+        base.update(over)
+        return _facts(**base, kv_dtype=base.get("dtype", cudnn.data_type.BFLOAT16))
+
+    assert pt._sm120_dense_q_plan(row, f()) == "m64"
+    assert pt._sm120_dense_q_plan(row, f(h_kv=32)) is None  # mha_m64 is not listed
+    assert pt._sm120_dense_q_plan(row, f(dtype=cudnn.data_type.HALF)) is None
+    assert pt._sm120_dense_q_plan(row, f(h_kv=32, device_sm_count=188)) == "m64"
+    assert pt._sm120_dense_q_plan(row, f(device_sm_count=150)) is None  # a part the studies never reached
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("cc, sm", [((10, 0), 152), ((10, 7), 224)], ids=["b200", "rubin"])
 def test_sm100_dense_split_class_reads_the_planner(cc, sm):
     """B200 and Rubin dense d128 GQA causal prefill that the row's planner splits over KV keys `gqa_split`, read from the planner
@@ -361,6 +541,7 @@ def test_sm107_f16_borrows_the_transferred_studies():
             continue
         twin = key[:2] + ("f16",) + key[3:]
         assert twin not in pt.TABLE, key  # f16 answers only through the transfer
+        entry = pt.TRANSFER_RETAINED.get(key, entry)  # a class refit on bf16 alone lends the entry the transfer validated
         kept = key[4].startswith("prefill") and (key[3], key[5]) in excluded
         lends = entry.study in studies and not kept and key[4] in phases.get(entry.study, {key[4]})
         assert (pt._class_entry(twin) is entry) == lends, key
@@ -390,17 +571,18 @@ def test_small_part_trails_only_below_its_sm_bound(dtype):
 
 @pytest.mark.L0
 def test_non_bshd_trails_only_off_the_bshd_layout():
-    """Study sm90_bwd_xfer_20261212: a class in NON_BSHD_TRAILS trails on a graph whose tensors are not all BSHD-physical, and answers from
-    its entry as before on a BSHD graph."""
+    """Studies sm90_bwd_xfer_20261212 and sm8x_bwd_bhsd_xfer_20261226: a class in NON_BSHD_TRAILS trails on a graph whose tensors are not
+    all BSHD-physical, and answers from its entry as before on a BSHD graph."""
     for (row, cc), classes in pt.NON_BSHD_TRAILS.items():
         seen, led = set(), False
         for key, entry in pt.TABLE.items():
             if key[0] != row or key[1] != cc or key[2] != "bf16" or key[3:9] not in classes:
                 continue
             (dims, phase, layout, mask, sink, group), s = key[3:9], 2048 + (1 if key[9] else 0)
-            assert phase.startswith("prefill") and layout == "dense" and mask in ("none", "causal_br") and not sink, key  # built below
+            assert phase.startswith("prefill") and layout == "dense" and mask in ("none", "causal_br", "window") and not sink, key  # built below
             f = dict(b=2, h_q=16, h_kv=16 if group == "mha" else 4, s_q=s, s_kv=s, d_qk=dims[0], d_v=dims[1], has_paged_kv=False)
-            f.update(causal=mask == "causal_br", deterministic=phase.endswith("_det"), device_cc=cc, device_sm_count=132)
+            f.update(causal=mask != "none", window_left=1023 if mask == "window" else None)  # 1023: wider than any narrow-window key
+            f.update(deterministic=phase.endswith("_det"), device_cc=cc, device_sm_count=132)
             assert pt.class_key(row, _facts(**f))[3:10] == key[3:10], key
             assert pt.lookup(row, _facts(**f, bshd_layout=False)) is False, key
             assert pt.lookup(row, _facts(**f)) == pt._answer(entry, _facts(**f)), key
@@ -434,12 +616,29 @@ def test_ampere_parts_borrow_the_transferred_studies(part):
             continue
         twin = key[:1] + (part,) + key[2:]
         assert twin not in pt.TABLE, key  # the part answers only through the transfer
+        entry = pt.TRANSFER_RETAINED.get(key, entry)  # a class refit on the base part alone lends the entry the transfer validated
         kept = key[:1] + key[3:9] in held
         held_seen |= {key[:1] + key[3:9]} if kept else set()
         assert (pt._class_entry(twin) is entry) == (entry.study in studies and not kept), key
         assert not kept or pt._class_entry(twin[:2] + ("f16",) + twin[3:]) is None, key  # f16 borrows through the bf16 class
         borrowed |= {entry.study} & studies
     assert borrowed == set(studies) and held_seen == set(held)
+
+
+@pytest.mark.L0
+def test_transfer_retained_entries_answer_the_borrowers_not_the_base_part():
+    """A retained class answers its base part from the table, and its part / dtype borrowers from the entry their transfer study
+    validated (a study in their transfer), never from the base part's newer entry."""
+    assert pt.TRANSFER_RETAINED
+    for key, kept in pt.TRANSFER_RETAINED.items():
+        assert pt._class_entry(key) is pt.TABLE[key] and pt.TABLE[key] != kept, key
+        for part, (base, studies) in pt.PART_TRANSFERS.items():
+            if base == key[1] and kept.study in studies:
+                assert pt._class_entry(key[:1] + (part,) + key[2:]) is kept, (part, key)
+        for (row, dtype), (base, studies) in pt.DTYPE_TRANSFERS.items():
+            twin = key[:2] + (dtype,) + key[3:]
+            if row == key[0] and base == key[2] and kept.study in studies and twin not in pt.TABLE and not pt._timed_in_own_dtype(twin):
+                assert pt._class_entry(twin) is kept, (dtype, key)
 
 
 @pytest.mark.L0
@@ -463,6 +662,7 @@ def test_f16_borrows_the_transferred_studies(row):
         if twin in pt.TABLE:
             assert pt._class_entry(twin) is pt.TABLE[twin], key
             continue
+        entry = pt.TRANSFER_RETAINED.get(key, entry)
         lends = entry.study in studies and not pt._timed_in_own_dtype(twin)
         assert (pt._class_entry(twin) is entry) == lends, key
         borrowed |= {entry.study} if lends else set()
@@ -480,3 +680,234 @@ def test_sm90_d192x128_prefill_is_keyed_only_where_its_template_leads():
     served = _facts(**dense, s_q=D128_LEAD_MIN_SQ)
     assert d192_128_graph_decline(served) is None and pt.class_key(row, served) is not None
     assert pt.class_key(row, _facts(**dense, s_q=D128_LEAD_MIN_SQ - 1)) is None
+
+
+@pytest.mark.L0
+def test_square_only_backward_entry_answers_only_full_length_squares(monkeypatch):
+    """A backward entry whose study timed full-length squares only does not answer a non-square or padded graph of its class:
+    the row's hand rule decides those (dense D128 trails the backend)."""
+    import dataclasses
+
+    from cudnn.sdpa.bwd import heuristics as H
+
+    spec = next(s for s in H.ENGINE_SPECS if H.policy_name(s) == "sdpa_bwd_sm100_d128")
+    square = _facts(b=2, h_q=32, h_kv=8, s_q=16384, s_kv=16384, d_qk=128, d_v=128, has_paged_kv=False, is_backward=True)
+    key = pt.class_key(H._placement_row(spec), square)
+    _install(monkeypatch, {key: pt.Entry("always", None, H.SQUARE_ONLY_STUDIES[-1] + "synthetic")})
+    short_q = dataclasses.replace(square, s_q=4096)
+    assert pt.class_key(H._placement_row(spec), short_q) == key
+    assert H._leads(spec, square) is True
+    assert H._leads(spec, short_q) is False
+    assert H._leads(spec, dataclasses.replace(square, padded=True)) is False
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "row, cc, window_left, study",
+    [
+        ("sdpa_bwd_sm80", (8, 0), 1023, "sm80_det_bwd_"),
+        ("sdpa_bwd_sm80", (8, 0), 255, "sm80_det_bwd_"),
+        ("sdpa_bwd_sm89", (8, 9), 1023, "sm89_bwd_grad_"),
+        ("sdpa_bwd_sm100_d128", (10, 0), 1023, "sm100_det_bwd_"),
+        ("sdpa_bwd_sm120", (12, 0), 1023, "sm120_det_bwd_"),
+        ("sdpa_bwd_sm120", (12, 1), 1023, "sm121_bwd_"),
+    ],
+)
+def test_causal_window_only_backward_entry_answers_only_causal_windows(monkeypatch, row, cc, window_left, study):
+    """A backward entry whose study timed causal windows only does not answer a left-only window of its class: the row trails the
+    backend there."""
+    import dataclasses
+
+    from cudnn.sdpa.bwd import heuristics as H
+
+    spec = next(s for s in H.ENGINE_SPECS if H._placement_row(s) == row)
+    causal = _facts(b=1, h_q=32, h_kv=8, s_q=4096, s_kv=4096, d_qk=128, d_v=128, has_paged_kv=False, is_backward=True, device_cc=cc)
+    causal = dataclasses.replace(causal, causal=True, window_left=window_left, deterministic=True)
+    key = pt.class_key(H._placement_row(spec), causal)
+    assert study in H.CAUSAL_WINDOW_ONLY_STUDIES
+    _install(monkeypatch, {key: pt.Entry("always", None, study + "synthetic")})
+    left_only = dataclasses.replace(causal, causal=False)
+    assert key is not None and pt.class_key(H._placement_row(spec), left_only) == key
+    assert H._leads(spec, causal) is True
+    assert H._leads(spec, left_only) is False
+
+
+@pytest.mark.L0
+def test_sm120_dense_q_long_cache_keys_only_the_classes_its_study_passed(monkeypatch):
+    """Past SM120_DENSE_Q_PLAN_LONG_KV a dense-query plan class keys only on a part listed in SM120_DENSE_Q_PLAN_LONG_KV_CLASSES and
+    when its (dtype, head dim, group) is listed for that part; the rest keep the shape's class. Up to it every plan class keys."""
+    from types import SimpleNamespace
+
+    from cudnn.sdpa.fwd import heuristics
+
+    row = "sdpa_fwd_prefill_sm120"
+    assert pt.SM120_DENSE_Q_PLAN_KV[0] < pt.SM120_DENSE_Q_PLAN_LONG_KV < pt.SM120_DENSE_Q_PLAN_KV[1]
+    for sm, classes in pt.SM120_DENSE_Q_PLAN_LONG_KV_CLASSES.items():
+        assert sm in pt.SM120_DENSE_Q_PLAN_SMS and classes
+        for dtype, d, group in classes:
+            assert dtype in ("bf16", "f16") and (d, d) in pt.SM120_DENSE_Q_PLAN_HEADS and _SM120_PLAN_GROUP.fullmatch(group), (sm, dtype, d, group)
+
+    monkeypatch.setattr(heuristics, "planned_launch", lambda facts: SimpleNamespace(tile_m=128, pack_g=8, split_kv=4))
+    monkeypatch.setattr(pt, "SM120_DENSE_Q_PLAN_SMS", (188, 170))
+    monkeypatch.setattr(pt, "SM120_DENSE_Q_PLAN_LONG_KV_CLASSES", {188: frozenset({("bf16", 64, "gqa_m128ps")})})
+    long_kv = pt.SM120_DENSE_Q_PLAN_LONG_KV * 2
+
+    def f(**over):
+        base = dict(b=2, h_q=8, h_kv=1, s_q=64, s_kv=long_kv, d_qk=64, d_v=64, causal=True, bottom_right=True, page_size=64)
+        base.update(device_cc=(12, 0), device_sm_count=188)
+        base.update(over)
+        return _facts(**base, kv_dtype=base.get("dtype", cudnn.data_type.BFLOAT16))
+
+    assert pt._sm120_dense_q_plan(row, f()) == "m128ps"
+    assert pt._sm120_dense_q_plan(row, f(h_q=8, h_kv=8)) is None  # mha_m128ps is not listed
+    assert pt._sm120_dense_q_plan(row, f(dtype=cudnn.data_type.HALF)) is None
+    assert pt._sm120_dense_q_plan(row, f(d_qk=128, d_v=128)) is None
+    assert pt._sm120_dense_q_plan(row, f(h_q=8, h_kv=8, s_kv=pt.SM120_DENSE_Q_PLAN_LONG_KV)) == "m128ps"
+    assert pt._sm120_dense_q_plan(row, f(s_kv=pt.SM120_DENSE_Q_PLAN_KV[1] + 64)) is None  # past the timed range
+    assert pt._sm120_dense_q_plan(row, f(device_sm_count=170)) is None  # a part whose long caches no study timed
+    assert pt._sm120_dense_q_plan(row, f(device_sm_count=170, s_kv=pt.SM120_DENSE_Q_PLAN_LONG_KV)) == "m128ps"
+
+
+def _transfer_drift():
+    from pathlib import Path
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[4] / "benchmark" / "placement_gen" / "transfer_drift.py"
+    spec = importlib.util.spec_from_file_location("placement_gen_transfer_drift", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.L0
+def test_every_lent_study_still_lends_a_class_to_its_borrower():
+    """A study a part or dtype transfer lists answers at least one borrower class: a listed study whose entries were all replaced is a
+    transfer that silently lends nothing."""
+    borrowed = _transfer_drift().borrowed(pt)
+    for part, (_, studies) in pt.PART_TRANSFERS.items():
+        assert set(studies) <= {e.study for k, e in borrowed.items() if k[1] == part}, part
+    for (row, dtype), (_, studies) in pt.DTYPE_TRANSFERS.items():
+        assert set(studies) <= {e.study for k, e in borrowed.items() if (k[0], k[2]) == (row, dtype)}, (row, dtype)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("retain", [False, True], ids=["replaced", "retained"])
+def test_replacing_a_lent_entry_drops_its_borrowers_unless_retained(monkeypatch, retain):
+    """Transfers lend by study id: a base-part refit under a new study drops every borrower of the replaced entry to the default unless
+    the replaced entry moves to TRANSFER_RETAINED. ``transfer_drift.py <base-ref>`` reports such drops between two tables. Every lent
+    base entry is replaced at once, so the check does not depend on which borrower comes first."""
+    td = _transfer_drift()
+    before = td.borrowed(pt)
+    kept = set(pt.TRANSFER_RETAINED.values())
+    lent = {k: e for k, e in pt.TABLE.items() if k not in pt.TRANSFER_RETAINED}
+    monkeypatch.setattr(pt, "TABLE", {k: pt.Entry("always", None, "synthetic_refit") for k in pt.TABLE})
+    if retain:
+        monkeypatch.setattr(pt, "TRANSFER_RETAINED", {**lent, **pt.TRANSFER_RETAINED})
+    after = td.borrowed(pt)
+    changed = {k for k, _, _ in td.drift(before, after)}
+    if retain:
+        assert before and not changed
+    else:  # only retained entries still lend, and drift names every borrower that lost its entry
+        assert set(after.values()) <= kept and changed == set(before) - set(after) and changed
+
+
+@pytest.mark.L0
+def test_verify_fallback_classes_follow_class_key():
+    """``verify_fallback_classes`` names the prefill class ``class_key(verify=False)`` gives every spec-decode verify graph, and a graph
+    that never keys ``verify`` (MHA, Rubin THD Q, MTP depth) has no verify class to map."""
+    rows = {
+        "sdpa_fwd_prefill_sm80": dict(device_cc=(8, 0), device_sm_count=108),
+        "sdpa_fwd_prefill_sm90": dict(device_cc=(9, 0), device_sm_count=132),
+        "sdpa_fwd_prefill_sm107": dict(device_cc=(10, 7), device_sm_count=160),
+    }
+    shapes = [
+        dict(d_qk=128, d_v=128, has_paged_kv=False, causal=True, bottom_right=True, s_kv=131072, b=1, h_q=32, h_kv=4),
+        dict(d_qk=128, d_v=128, has_paged_kv=False, causal=True, bottom_right=True, s_kv=2048, b=16, h_q=32, h_kv=8),
+        dict(d_qk=64, d_v=64, has_paged_kv=False, causal=True, bottom_right=True, s_kv=8193, b=64, h_q=32, h_kv=4),
+        dict(d_qk=128, d_v=128, has_paged_kv=True, page_size=64, causal=True, bottom_right=True, s_kv=8192, b=8, h_q=48, h_kv=8),
+        dict(d_qk=192, d_v=128, has_paged_kv=False, s_kv=8192, b=8, h_q=32, h_kv=4),
+        dict(d_qk=256, d_v=256, has_paged_kv=True, page_size=64, s_kv=4096, b=4, h_q=24, h_kv=4),
+        dict(d_qk=128, d_v=128, has_paged_kv=False, s_kv=4096, b=4, h_q=32, h_kv=4, shape_overrides=True),
+        dict(d_qk=128, d_v=128, has_paged_kv=False, thd=True, s_kv=4096, b=4, h_q=32, h_kv=4),
+        dict(d_qk=128, d_v=128, has_paged_kv=False, s_kv=4096, b=4, h_q=8, h_kv=8),
+    ]
+    seen = set()
+    for row, part in rows.items():
+        for shape in shapes:
+            for s_q in (3, 8, 16):
+                facts = _facts(**{**shape, **part, "s_q": s_q})
+                verify = pt.class_key(row, facts)
+                if verify is None or verify[4] != "verify":
+                    continue
+                assert not verify[8].startswith("mha"), (row, shape, s_q)
+                prefill = pt.class_key(row, facts, verify=False)
+                assert (prefill in pt.verify_fallback_classes(verify)) if prefill is not None else not pt.verify_fallback_classes(verify), (row, shape, s_q)
+                seen.add((row, verify[8], None if prefill is None else prefill[8], None if prefill is None else prefill[4]))
+    assert ("sdpa_fwd_prefill_sm107", "gqa_partial", "gqa", "prefill") in seen
+    assert ("sdpa_fwd_prefill_sm80", "gqa", "gqa_split", "prefill") in seen
+    assert any(phase == "prefill_short_q" for *_, phase in seen)
+    assert ("sdpa_fwd_prefill_sm90", "gqa", None, None) in seen  # dense d192 x 128: no prefill class at the verify depth
+
+
+@pytest.mark.L0
+def test_verify_fallback_classes_of_keys_no_graph_has():
+    """Verify classes no graph keys map to no prefill class, so the transfer tooling tracks no phantom borrower for them."""
+    base = ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "verify", "dense", "causal_br", False, "gqa", False)
+    assert {k[8] for k in pt.verify_fallback_classes(base)} == {"gqa", "gqa_split"}
+    for over in ({8: "mha"}, {8: "gqa_split"}, {8: "gqa_partial"}, {0: "sdpa_fwd_prefill_sm100", 1: (10, 0)}, {0: "sdpa_bwd_sm80"}, {4: "prefill"}):
+        assert pt.verify_fallback_classes(tuple(over.get(i, v) for i, v in enumerate(base))) == (), over
+    rubin_thd = ("sdpa_fwd_prefill_sm107", (10, 7), "f16", (128, 128), "verify", "thd", "causal_br", False, "gqa", False)
+    assert pt.verify_fallback_classes(rubin_thd) == ()
+    hopper_d192 = ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "verify", "dense", "none", False, "gqa", False)
+    assert pt.verify_fallback_classes(hopper_d192) == ()
+
+
+@pytest.mark.L0
+def test_transfer_drift_tracks_verify_borrowers_that_fall_back_to_prefill(monkeypatch):
+    """A verify graph with no entry of its own answers from its prefill class at the verify phase, so a transfer lends to it through
+    that class: replacing every lent entry must drop those borrowers too. The borrower is keyed by the prefill class
+    ``verify_fallback_classes`` maps it to, which can differ from its verify class in more than the phase (Rubin's partial pack)."""
+    td = _transfer_drift()
+    fallback = {k for k in td.borrowed(pt) if len(k) == 11}
+    assert all(k[4] == "verify" and k[10] in pt.verify_fallback_classes(k[:10]) for k in fallback)
+    assert any(k[0] == "sdpa_fwd_prefill_sm107" and k[8] == "gqa_partial" and k[10][4:9:4] == ("prefill", "gqa") for k in fallback)
+    monkeypatch.setattr(pt, "TABLE", {k: pt.Entry("always", None, "synthetic_refit") for k in pt.TABLE})
+    monkeypatch.setattr(pt, "TRANSFER_RETAINED", {})
+    assert not fallback & set(td.borrowed(pt))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "key", sorted(pt.TRANSFER_RETAINED, key=str), ids=lambda k: f"{k[0].rsplit('_', 1)[1]}-{k[3][0]}-{k[4]}-{k[5]}-{k[8]}-{'off' if k[9] else 'on'}"
+)
+def test_each_retained_entry_answers_its_borrowers(monkeypatch, key):
+    """A TRANSFER_RETAINED entry is the one its part / dtype borrowers resolve to, and dropping it takes their answer away."""
+    td = _transfer_drift()
+    entry = pt.TRANSFER_RETAINED[key]
+    served = {k for k, e in td.borrowed(pt).items() if e is entry}
+    assert served, key
+    monkeypatch.setattr(pt, "TRANSFER_RETAINED", {k: e for k, e in pt.TRANSFER_RETAINED.items() if k != key})
+    after = td.borrowed(pt)
+    assert all(after.get(k) is not entry for k in served), key
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("refit", ["graduated", "replaced"])
+def test_transfer_drift_counts_a_borrower_lost_only_when_it_resolves_to_no_entry(monkeypatch, refit):
+    """``transfer_drift.py --lost-only`` (the ``placement-transfer-drift`` pre-commit hook) fails on lost borrowers only. A borrower
+    that gains its own TABLE entry leaves ``borrowed`` and so reads as changed, but it still resolves and is not lost; a borrower
+    whose lent entry is replaced under a study its transfer never timed is lost."""
+    td = _transfer_drift()
+    before = td.borrowed(pt)
+    if refit == "graduated":  # a verify-fallback borrower graduates through its own verify class
+        monkeypatch.setattr(pt, "TABLE", {**pt.TABLE, **{k[:10]: e for k, e in before.items()}})
+    else:
+        monkeypatch.setattr(pt, "TABLE", {k: pt.Entry("always", None, "synthetic_refit") for k in pt.TABLE})
+        monkeypatch.setattr(pt, "TRANSFER_RETAINED", {})
+    changed = td.drift(before, td.borrowed(pt))
+    assert changed
+    if refit == "graduated":
+        assert any(len(k) == 11 for k in before)  # the verify-fallback form is exercised
+        assert {k for k, _, _ in changed} == set(before) and not td.lost(changed, pt)
+    else:
+        assert td.lost(changed, pt) == changed

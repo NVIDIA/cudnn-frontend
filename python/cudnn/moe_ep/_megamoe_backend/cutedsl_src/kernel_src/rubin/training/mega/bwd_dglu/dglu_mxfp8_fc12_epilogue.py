@@ -25,7 +25,14 @@ from ......helpers.ptx_helpers import (
     stg_e8m0_from_f32,
     stg_e8m0x8_from_f32,
 )
-from ..helpers.utils import swiglu_act, dswiglu_act, quant_sfd_row, quant_sfd_col
+from ......helpers.act_quant import (
+    _scaled_cvt,
+    dswiglu_act,
+    dswiglu_act_with_recompute,
+    quant_sfd_col,
+    quant_sfd_row,
+    swiglu_act,
+)
 from ......quant_def import CombineFormat
 from .....schedulers.fc12_mapping import BlockPhase
 from ..fwd_glu.glu_mxfp8_fc12_epilogue import Fc2OutputDest
@@ -68,6 +75,8 @@ def dprob_reduce_gmem(
 class DgluMxfp8Epilogue:
 
     _SubtileBarIdBase = 4
+    # L2 cache policy of the kernel's dFC2 preact (C) TMA loads (c_load warp); None keeps the default.
+    preact_load_cache_policy = None
 
     def __init__(
         self,
@@ -89,7 +98,6 @@ class DgluMxfp8Epilogue:
         dfc2_col_output: bool = False,
         dfc2_subtile_publish: bool = False,
         dfc2_acc_early_release: bool = False,
-        use_scaled_cvt: bool = False,
         combine_format: Optional[CombineFormat] = None,
         combine_hidden: Optional[int] = None,
         act_func: str = "swiglu",
@@ -128,6 +136,17 @@ class DgluMxfp8Epilogue:
         self._epi_tile = (EpilogueTileN, Fc1EpilogueOutputTileM)
         self._subtile_cnt = self._cta_tile_n // 2 // EpilogueTileN
 
+        # Partial last dFC2 N tile: with a static dFC2 N extent that is not a
+        # multiple of the tile N, the last N tile only runs its valid N32
+        # subtiles (dGLU, SFs, stores).  Zero keeps full-tile shapes unchanged.
+        self._dfc2_partial_subtile_cnt = 0
+        self._dfc2_last_n_tile_idx = 0
+        if static_expert_shape is not None:
+            dfc2_partial_n = static_expert_shape[1] % self._cta_tile_n
+            if dfc2_partial_n % EpilogueTileN == 0:
+                self._dfc2_partial_subtile_cnt = dfc2_partial_n // EpilogueTileN
+                self._dfc2_last_n_tile_idx = static_expert_shape[1] // self._cta_tile_n
+
         self._num_acc_stage = 2
         self._num_acc_pipeline_stages = self._num_acc_stage
 
@@ -160,16 +179,6 @@ class DgluMxfp8Epilogue:
         )
         self._dfc2_subtile_publish = dfc2_subtile_publish
         self._dfc2_acc_early_release = dfc2_acc_early_release
-        if not isinstance(use_scaled_cvt, bool):
-            raise TypeError("use_scaled_cvt must be a bool")
-        if use_scaled_cvt and self.sf_dtype is not cutlass.Float8E8M0FNU:
-            raise ValueError("use_scaled_cvt requires UE8M0 scale factors")
-        if use_scaled_cvt and self.fc1_output_dtype not in (
-            cutlass.Float8E4M3FN,
-            cutlass.Float8E5M2,
-        ):
-            raise ValueError("use_scaled_cvt requires an FP8 output type")
-        self._use_scaled_cvt = use_scaled_cvt
 
         # combine_format determines the dfc1 (final grad_x) combine encoding.
         if combine_format is None:
@@ -201,7 +210,7 @@ class DgluMxfp8Epilogue:
         )
 
         pass
-        
+
     # -- Codegen-time queries  --
 
     @property
@@ -223,6 +232,19 @@ class DgluMxfp8Epilogue:
     @property
     def subtile_cnt(self) -> int:
         return self._subtile_cnt
+
+    @property
+    def dfc2_partial_subtile_cnt(self) -> int:
+        """Valid N32 subtiles of a partial last dFC2 N tile (0: every tile is full)."""
+        return self._dfc2_partial_subtile_cnt
+
+    @cute.jit
+    def dfc2_valid_subtile_cnt(self, tile_n_idx):
+        """N32 subtiles a dFC2 task runs; only call with a partial last tile."""
+        valid_subtiles = cutlass.Int32(self._cta_tile_n // EpilogueTileN)
+        if tile_n_idx == cutlass.Int32(self._dfc2_last_n_tile_idx):
+            valid_subtiles = cutlass.Int32(self._dfc2_partial_subtile_cnt)
+        return valid_subtiles
 
     @property
     def cta_tile_n(self) -> int:
@@ -452,11 +474,157 @@ class DgluMxfp8Epilogue:
         )
         tiled_copy_r2s = cute.make_tiled_copy_D(copy_atom_r2s, tiled_copy_t2r)
 
+        # A partial last N tile skips its out-of-range subtiles entirely; the
+        # preact loader issues the same count and the accumulator stage is
+        # released after the last valid subtile.
+        last_subtile_idx = None
+        if cutlass.const_expr(self._dfc2_partial_subtile_cnt != 0):
+            subtile_cnt = self.dfc2_valid_subtile_cnt(work_tile_info.tile_n_idx)
+            last_subtile_idx = subtile_cnt - cutlass.Int32(1)
+
+        loop_kwargs = dict(
+            subtile_cnt=subtile_cnt,
+            last_subtile_idx=last_subtile_idx,
+            tmem_t=tmem_t,
+            tmem_forward_cols=tmem_forward_cols,
+            smem_d_buffer=smem_d_buffer,
+            tiled_copy_r2s=tiled_copy_r2s,
+            tiled_copy_s2r=tiled_copy_s2r,
+            tRS_sPre=tRS_sPre,
+            c_pipeline=c_pipeline,
+            c_consumer_state=c_consumer_state,
+            acc_pipeline=acc_pipeline,
+            acc_consumer_state=acc_consumer_state,
+            r_gate_bf=r_gate_bf,
+            r_up_bf=r_up_bf,
+            work_tile_info=work_tile_info,
+            warp_idx=warp_idx,
+            tidx=tidx,
+            norm_const=norm_const,
+            rmem_sf=rmem_sf,
+            real_fc1_output=real_fc1_output,
+            real_fc1_recompute_sf=real_fc1_recompute_sf,
+            real_fc1_recompute=real_fc1_recompute,
+            real_fc1_col_output_sf=real_fc1_col_output_sf,
+            real_fc1_col_output=real_fc1_col_output,
+            beta_val=beta_val,
+            prob=rmem_prob[0],
+            epilog_sync=_epilog_sync,
+            d_pipeline=d_pipeline,
+            d_num_stage=d_num_stage,
+            valid_tokens=valid_tokens,
+            n_col_strips_per_tile=n_col_strips_per_tile,
+            base_token_tile=base_token_tile,
+            tma_atom_grad_y1=tma_atom_grad_y1,
+            tma_atom_fc1_col_output=tma_atom_fc1_col_output,
+            tma_atom_fc1_recompute=tma_atom_fc1_recompute,
+        )
+        if cutlass.const_expr(self._dfc2_recompute and self._act_func == "swiglu"):
+            if beta_val == cutlass.Float32(1.0):
+                c_consumer_state, dprob = self._run_dfc2_subtile_loop(
+                    fused_recompute=True, **loop_kwargs
+                )
+            else:
+                c_consumer_state, dprob = self._run_dfc2_subtile_loop(
+                    fused_recompute=False, **loop_kwargs
+                )
+        else:
+            c_consumer_state, dprob = self._run_dfc2_subtile_loop(
+                fused_recompute=False, **loop_kwargs
+            )
+
+        if cutlass.const_expr(not self._dfc2_acc_early_release):
+            self._acc_pipeline_consumer_release(
+                acc_pipeline, acc_consumer_state, True
+            )
+
+        valid_inter = real_fc1_output.shape[1]
+        self._stg_sf_dfc2(
+            rmem_sf, real_fc1_output_sf, work_tile_info, tidx, valid_inter
+        )
+
+        # MegaMoE maps the receiver-pool row back to the source rank's combine slot.
+        if cutlass.const_expr(token_comm_args is not None):
+            if token_row_in_cta < valid_tokens:
+                pool_token_global = (
+                    work_tile_info.cumulative_data_physical_row
+                    + work_tile_info.tile_m_idx * cutlass.Int32(self._cta_tile_m)
+                    + token_row_in_cta
+                )
+                metadata_u32 = cute.recast_tensor(
+                    token_comm_args.token_src_metadata, cutlass.Uint32,
+                )
+                dprob_output_dest = Fc2OutputDest(
+                    tensor=token_comm_args.dprob_output,
+                    metadata=metadata_u32,
+                    peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
+                )
+                dest_row = dprob_output_dest.resolve_token_row(pool_token_global)
+                dprob_reduce_gmem(
+                    dest_row,
+                    dprob,
+                    True,
+                    cutlass.Int32(0),
+                    system_scope=True,
+                )
+        else:
+            dprob_reduce_gmem(
+                real_dprob,
+                dprob,
+                token_row_in_cta < valid_tokens,
+                expert_local_token_idx,
+            )
+        iket.range_pop()
+        return c_consumer_state
+
+    @cute.jit
+    def _run_dfc2_subtile_loop(
+        self,
+        *,
+        fused_recompute: bool,
+        subtile_cnt,
+        last_subtile_idx,
+        tmem_t,
+        tmem_forward_cols,
+        smem_d_buffer,
+        tiled_copy_r2s,
+        tiled_copy_s2r,
+        tRS_sPre,
+        c_pipeline,
+        c_consumer_state,
+        acc_pipeline,
+        acc_consumer_state,
+        r_gate_bf,
+        r_up_bf,
+        work_tile_info,
+        warp_idx,
+        tidx,
+        norm_const,
+        rmem_sf,
+        real_fc1_output,
+        real_fc1_recompute_sf,
+        real_fc1_recompute,
+        real_fc1_col_output_sf,
+        real_fc1_col_output,
+        beta_val,
+        prob,
+        epilog_sync,
+        d_pipeline,
+        d_num_stage,
+        valid_tokens,
+        n_col_strips_per_tile,
+        base_token_tile,
+        tma_atom_grad_y1,
+        tma_atom_fc1_col_output,
+        tma_atom_fc1_recompute,
+    ):
+        dprob = cutlass.Float32(0.0)
         for i in cutlass.range(0, subtile_cnt, 1):
             subtile_idx = cutlass.Int32(i)
             c_consumer_state, subtile_dprob = self._run_dfc2_subtile(
                 subtile_idx=subtile_idx,
                 subtile_i=i,
+                last_subtile_idx=last_subtile_idx,
                 t_subtile=tmem_t,
                 smem_d=smem_d_buffer,
                 tiled_copy_r2s=tiled_copy_r2s,
@@ -478,20 +646,19 @@ class DgluMxfp8Epilogue:
                 real_fc1_col_output_sf=real_fc1_col_output_sf,
                 real_fc1_col_output=real_fc1_col_output,
                 beta=beta_val,
-                prob=rmem_prob[0],
-                epilog_sync=_epilog_sync,
+                prob=prob,
+                epilog_sync=epilog_sync,
                 d_pipeline=d_pipeline,
                 d_num_stage=d_num_stage,
+                fused_recompute=fused_recompute,
             )
             dprob = dprob + subtile_dprob
 
             tmem_t = self._advance_fc2_tmem_tensor(tmem_t, tmem_forward_cols)
 
-            # BARRIER: fence_proxy makes R2S (stmatrix) writes visible to TMA
             cute.arch.fence_proxy("async.shared", space="cta")
-            _epilog_sync.arrive_and_wait()
+            epilog_sync.arrive_and_wait()
 
-            # Compute GMEM tile pointers for this subtile.
             store_valid_tokens = valid_tokens
             if cutlass.const_expr(self._gate_up_interleaved):
                 gate_col_idx = (
@@ -500,14 +667,12 @@ class DgluMxfp8Epilogue:
                 )
                 up_col_idx = gate_col_idx + cutlass.Int32(1)
             else:
-                # Strip s of tile t is gate strip t*8+s and the up strip half the width later.
                 half_col_strips = real_fc1_output.shape[1] // cutlass.Int32(2 * EpilogueTileN)
                 gate_col_idx = (
                     work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n // EpilogueTileN)
                     + subtile_idx
                 )
                 up_col_idx = gate_col_idx + half_col_strips
-                # A strip past the gate half belongs to no column: it must not land in the up half.
                 if gate_col_idx >= half_col_strips:
                     store_valid_tokens = cutlass.Int32(0)
             g_gate = cute.local_tile(
@@ -545,7 +710,6 @@ class DgluMxfp8Epilogue:
                     (self._cta_tile_m, EpilogueTileN, 1),
                     (base_token_tile, recompute_col_idx, cutlass.Int32(0)),
                 )[(None, None, 0)]
-            # TMA issue (warp 0 only).
             d_outputs_per_stage = cutlass.const_expr(self._d_output_slots)
             d_n_stages = cutlass.const_expr(d_num_stage // d_outputs_per_stage)
             d_slot = cutlass.Int32(d_outputs_per_stage) * (
@@ -566,50 +730,7 @@ class DgluMxfp8Epilogue:
                     d_pipeline,
                     d_slot,
                 )
-
-        if cutlass.const_expr(not self._dfc2_acc_early_release):
-            self._acc_pipeline_consumer_release(
-                acc_pipeline, acc_consumer_state, True
-            )
-
-        valid_inter = real_fc1_output.shape[1]
-        self._stg_sf_dfc2(
-            rmem_sf, real_fc1_output_sf, work_tile_info, tidx, valid_inter
-        )
-    
-        # MegaMoE maps the receiver-pool row back to the source rank's combine slot.
-        if cutlass.const_expr(token_comm_args is not None):
-            if token_row_in_cta < valid_tokens:
-                pool_token_global = (
-                    work_tile_info.cumulative_data_physical_row
-                    + work_tile_info.tile_m_idx * cutlass.Int32(self._cta_tile_m)
-                    + token_row_in_cta
-                )
-                metadata_u32 = cute.recast_tensor(
-                    token_comm_args.token_src_metadata, cutlass.Uint32,
-                )
-                dprob_output_dest = Fc2OutputDest(
-                    tensor=token_comm_args.dprob_output,
-                    metadata=metadata_u32,
-                    peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
-                )
-                dest_row = dprob_output_dest.resolve_token_row(pool_token_global)
-                dprob_reduce_gmem(
-                    dest_row,
-                    dprob,
-                    True,
-                    cutlass.Int32(0),
-                    system_scope=True,
-                )
-        else:
-            dprob_reduce_gmem(
-                real_dprob,
-                dprob,
-                token_row_in_cta < valid_tokens,
-                expert_local_token_idx,
-            )
-        iket.range_pop()
-        return c_consumer_state
+        return c_consumer_state, dprob
 
     @cute.jit
     def _dfc2_load_c(
@@ -670,6 +791,8 @@ class DgluMxfp8Epilogue:
         epilog_sync,
         d_pipeline,
         d_num_stage,
+        last_subtile_idx=None,
+        fused_recompute: bool = False,
     ):
         iket.range_push("mxfp8_dfc2_epilogue_subtile")
         EN = EpilogueTileN
@@ -680,7 +803,15 @@ class DgluMxfp8Epilogue:
         )
         r_acc = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
         cute.copy(atom_t2r, t_subtile, r_acc)
-        if cutlass.const_expr(self._dfc2_acc_early_release):
+        if cutlass.const_expr(
+            self._dfc2_acc_early_release and last_subtile_idx is not None
+        ):
+            # Partial last N tile: its final valid subtile ends the stage.
+            if subtile_idx == last_subtile_idx:
+                self._acc_pipeline_consumer_release(
+                    acc_pipeline, acc_consumer_state, True
+                )
+        elif cutlass.const_expr(self._dfc2_acc_early_release):
             if subtile_idx == cutlass.Int32(self._cta_tile_n // EpilogueTileN - 1):
                 # This is the final N32 TMEM read for the stage.  The view
                 # fence keeps the loaded register fragment valid before the
@@ -725,7 +856,11 @@ class DgluMxfp8Epilogue:
         # dswiglu backward: acc(grad_h) x (gate, up) -> (d_gate, d_up) ----
         d_gate = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
         d_up = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
-        if cutlass.const_expr(self._act_func == "swiglu"):
+        if cutlass.const_expr(self._act_func == "swiglu" and fused_recompute):
+            subtile_dprob = dswiglu_act_with_recompute(
+                d_gate, d_up, r_acc, r_gate_bf, r_up_bf, beta, prob, self._gate_up_clamp
+            )
+        elif cutlass.const_expr(self._act_func == "swiglu"):
             subtile_dprob = dswiglu_act(
                 d_gate, d_up, r_acc, r_gate_bf, r_up_bf, beta, prob, self._gate_up_clamp
             )
@@ -735,7 +870,7 @@ class DgluMxfp8Epilogue:
         # dgrad quantization paths instead of remaining live across them. The recompute
         # needs the unscaled f32 values, so widen here (only in this configuration).
         if cutlass.const_expr(self._dfc2_recompute):
-            if cutlass.const_expr(self._act_func == "swiglu"):
+            if cutlass.const_expr(self._act_func == "swiglu" and not fused_recompute):
                 r_gate = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
                 r_up = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
                 for j in cutlass.range_constexpr(EN):
@@ -751,7 +886,6 @@ class DgluMxfp8Epilogue:
             qc = quant_sfd_col(
                 r_acc, c_recompute, norm_const,
                 self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype,
-                use_scaled_cvt=self._use_scaled_cvt,
             )
             self._stg_sf_recompute_subtile(
                 qc,
@@ -763,24 +897,26 @@ class DgluMxfp8Epilogue:
             )
 
         if cutlass.const_expr(self._dfc2_col_output):
-            # Snapshot d_gate / d_up BEFORE quant_sfd_row mutates them in place; the col
-            # path col-quants these copies (quant_sfd_col mutates its input).
-            d_gate_col = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
-            d_up_col   = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
-            for j in cutlass.range_constexpr(EN):
-                d_gate_col[j] = d_gate[j]
-                d_up_col[j]   = d_up[j]
+            # When _scaled_cvt(self.sf_dtype) is True, quant_sfd_col does not mutate its input, so skip
+            # the 64-register FP32 snapshot copy (quant_sfd_row runs after col-quant).
+            if cutlass.const_expr(_scaled_cvt(self.sf_dtype)):
+                d_gate_col = d_gate
+                d_up_col = d_up
+            else:
+                d_gate_col = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
+                d_up_col   = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
+                for j in cutlass.range_constexpr(EN):
+                    d_gate_col[j] = d_gate[j]
+                    d_up_col[j]   = d_up[j]
             c_gate_col = cute.make_rmem_tensor(cute.make_layout(EN).shape, self.fc1_output_dtype)
             c_up_col   = cute.make_rmem_tensor(cute.make_layout(EN).shape, self.fc1_output_dtype)
             qg_col = quant_sfd_col(
                 d_gate_col, c_gate_col, norm_const,
                 self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype,
-                use_scaled_cvt=self._use_scaled_cvt,
             )
             qu_col = quant_sfd_col(
                 d_up_col, c_up_col, norm_const,
                 self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype,
-                use_scaled_cvt=self._use_scaled_cvt,
             )
             self._stg_sf_col_output_subtile(
                 qg_col,
@@ -795,11 +931,9 @@ class DgluMxfp8Epilogue:
         # quantize each half to MXFP8 + E8M0 row SF (per-thread, no warp reduction) ----
         qg = quant_sfd_row(
             d_gate, c_gate, norm_const, self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype,
-            use_scaled_cvt=self._use_scaled_cvt,
         )
         qu = quant_sfd_row(
             d_up, c_up, norm_const, self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype,
-            use_scaled_cvt=self._use_scaled_cvt,
         )
 
         # accumulate the 2 E8M0 row SFs into rmem
@@ -1050,7 +1184,7 @@ class DgluMxfp8Epilogue:
         d_pipeline,
         d_slot,
     ) -> None:
-        """Issue one TMA store group for every dFC2 data plane."""
+        """Commit grad_y1 in its own bulk group so task-end publish waits only for grad_y1."""
         tile_is_valid = valid_tokens > cutlass.Int32(0)
         if tile_is_valid:
             self._tma_store_tile(
@@ -1065,6 +1199,8 @@ class DgluMxfp8Epilogue:
                 tma_atom_grad_y1,
                 g_up_2d,
             )
+        cute.arch.cp_async_bulk_commit_group()
+        if tile_is_valid:
             next_slot = d_slot + cutlass.Int32(2)
             if cutlass.const_expr(self._dfc2_col_output):
                 self._tma_store_tile(
@@ -1160,8 +1296,11 @@ class DgluMxfp8Epilogue:
         atom_t2r = cute.make_copy_atom(
             tcgen05.Ld32x32bOp(tcgen05.Repetition.x32), self.acc_dtype,
         )
-        r_acc = cute.make_rmem_tensor(r_acc_layout.shape, self.acc_dtype)
-        cute.copy(atom_t2r, t_subtile, r_acc)
+        if cutlass.const_expr(preload_acc is None):
+            r_acc = cute.make_rmem_tensor(r_acc_layout.shape, self.acc_dtype)
+            cute.copy(atom_t2r, t_subtile, r_acc)
+        else:
+            r_acc = preload_acc
 
         hidden_group = (
             work_tile_info.tile_n_idx * cutlass.Int32(dfc1_subtile_cnt) + subtile_idx
@@ -1187,7 +1326,6 @@ class DgluMxfp8Epilogue:
             qpvscale = quant_sfd_row(
                 r_acc, r_fp8, 1.0, EpilogueTileN,
                 cutlass.Float8E8M0FNU, fp8_dtype,
-                use_scaled_cvt=self._use_scaled_cvt,
             )
             r_fp8_flat = cute.make_tensor(r_fp8.iterator, cute.make_layout(32))
             stg_bits: cutlass.Constexpr[int] = self._pool_stg_bits if self._token_back_mode is None else 256
@@ -1222,7 +1360,6 @@ class DgluMxfp8Epilogue:
             qpvscale = quant_sfd_row(
                 r_acc, r_fp8, 1.0, EpilogueTileN,
                 cutlass.Float8E8M0FNU, fp8_dtype,
-                use_scaled_cvt=self._use_scaled_cvt,
             )
             fp8_byte_addr = (
                 token_comm_args.fc2_output_workspace.iterator.toint()
@@ -1397,8 +1534,14 @@ class DgluMxfp8Epilogue:
         warp_idx: int,
         tidx,
         token_comm_args=None,
+        prefetch: cutlass.Constexpr[int] = 0,
     ) -> None:
-        """fc2 (Linear2) task-tile body following fc1 pattern exactly."""
+        """fc2 (Linear2) task-tile body following fc1 pattern exactly.
+
+        ``prefetch`` > 0: read the subtiles out of TMEM ``prefetch`` subtiles ahead of their quantize + store and
+        release the stage after its last read (not after its last store), so the MMA refills it while the last
+        ``2 * prefetch`` subtiles are written from registers.
+        """
         real_fc2_output, _ = sched_ext.get_gmem_tensor(
             "d", gmem_fc2_output, work_tile_info,
         )
@@ -1456,27 +1599,94 @@ class DgluMxfp8Epilogue:
         else:
             rmem_sf_dfc1 = None
 
-        for i in cutlass.range(0, dfc1_subtile_cnt, 1, unroll=1):
-            self._run_dfc1_subtile(
-                subtile_idx=cutlass.Int32(i),
-                subtile_i=i,
-                t_subtile=tmem_t,
-                real_fc2_output=real_fc2_output,
-                work_tile_info=work_tile_info,
-                valid_hidden=valid_hidden,
-                warp_idx=warp_idx,
-                tidx=tidx,
-                acc_pipeline=acc_pipeline,
-                acc_consumer_state=acc_consumer_state,
-                dest_row_addr=dest_row_addr,
-                token_comm_args=token_comm_args,
-                rmem_sf_dfc1=rmem_sf_dfc1,
-            )
+        if cutlass.const_expr(prefetch > 0):
+            # Two register groups of ``prefetch`` subtiles, rolled over the tile: the TMEM reads of the next group are
+            # in flight while the current group is quantized and stored. The loop stays rolled so ptxas cannot hoist
+            # every read of the stage (the 200-register epilogue would spill); the stage is released once the reads
+            # of the last group have landed, before the last two groups are processed.
+            group: cutlass.Constexpr[int] = prefetch
+            n_iter: cutlass.Constexpr[int] = dfc1_subtile_cnt // (2 * group)
+            atom_t2r = cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x32), self.acc_dtype)
+            r_acc_shape = cute.make_layout((((EpilogueTileN,), 1),), stride=(((1,), 0),)).shape
+            r_lo = [cute.make_rmem_tensor(r_acc_shape, self.acc_dtype) for _ in range(group)]
+            r_hi = [cute.make_rmem_tensor(r_acc_shape, self.acc_dtype) for _ in range(group)]
+            for k in cutlass.range_constexpr(group):
+                cute.copy(
+                    atom_t2r, self._subtile_dfc12_tmem_tensor(tmem_acc_tensor, cutlass.Int32(k), warp_idx), r_lo[k],
+                )
+            for j in cutlass.range(0, n_iter, 1, unroll=1):
+                lo_idx = j * cutlass.Int32(2 * group)
+                for k in cutlass.range_constexpr(group):
+                    cute.copy(
+                        atom_t2r, self._subtile_dfc12_tmem_tensor(tmem_acc_tensor, lo_idx + (group + k), warp_idx),
+                        r_hi[k],
+                    )
+                if j == cutlass.Int32(n_iter - 1):
+                    # tcgen05.wait::ld covers the last reads: free the stage for the next MMA
+                    self._acc_pipeline_consumer_release(acc_pipeline, acc_consumer_state, True)
+                for k in cutlass.range_constexpr(group):
+                    self._run_dfc1_subtile(
+                        subtile_idx=lo_idx + k,
+                        subtile_i=lo_idx + k,
+                        t_subtile=tmem_t,
+                        real_fc2_output=real_fc2_output,
+                        work_tile_info=work_tile_info,
+                        valid_hidden=valid_hidden,
+                        warp_idx=warp_idx,
+                        tidx=tidx,
+                        acc_pipeline=acc_pipeline,
+                        acc_consumer_state=acc_consumer_state,
+                        dest_row_addr=dest_row_addr,
+                        token_comm_args=token_comm_args,
+                        rmem_sf_dfc1=rmem_sf_dfc1,
+                        preload_acc=r_lo[k],
+                    )
+                if j < cutlass.Int32(n_iter - 1):
+                    for k in cutlass.range_constexpr(group):
+                        cute.copy(
+                            atom_t2r,
+                            self._subtile_dfc12_tmem_tensor(tmem_acc_tensor, lo_idx + (2 * group + k), warp_idx),
+                            r_lo[k],
+                        )
+                for k in cutlass.range_constexpr(group):
+                    self._run_dfc1_subtile(
+                        subtile_idx=lo_idx + (group + k),
+                        subtile_i=lo_idx + (group + k),
+                        t_subtile=tmem_t,
+                        real_fc2_output=real_fc2_output,
+                        work_tile_info=work_tile_info,
+                        valid_hidden=valid_hidden,
+                        warp_idx=warp_idx,
+                        tidx=tidx,
+                        acc_pipeline=acc_pipeline,
+                        acc_consumer_state=acc_consumer_state,
+                        dest_row_addr=dest_row_addr,
+                        token_comm_args=token_comm_args,
+                        rmem_sf_dfc1=rmem_sf_dfc1,
+                        preload_acc=r_hi[k],
+                    )
+        else:
+            for i in cutlass.range(0, dfc1_subtile_cnt, 1, unroll=1):
+                self._run_dfc1_subtile(
+                    subtile_idx=cutlass.Int32(i),
+                    subtile_i=i,
+                    t_subtile=tmem_t,
+                    real_fc2_output=real_fc2_output,
+                    work_tile_info=work_tile_info,
+                    valid_hidden=valid_hidden,
+                    warp_idx=warp_idx,
+                    tidx=tidx,
+                    acc_pipeline=acc_pipeline,
+                    acc_consumer_state=acc_consumer_state,
+                    dest_row_addr=dest_row_addr,
+                    token_comm_args=token_comm_args,
+                    rmem_sf_dfc1=rmem_sf_dfc1,
+                )
 
-            tmem_t = self._advance_fc2_tmem_tensor(tmem_t, tmem_forward_cols)
+                tmem_t = self._advance_fc2_tmem_tensor(tmem_t, tmem_forward_cols)
 
-        # Release AFTER all subtile reads (never early-release for FC2).
-        self._acc_pipeline_consumer_release(acc_pipeline, acc_consumer_state, True)
+            # Release AFTER all subtile reads (never early-release for FC2).
+            self._acc_pipeline_consumer_release(acc_pipeline, acc_consumer_state, True)
 
         # Flush the buffered E8M0 scales (one stg.64 per thread when aligned).
         if cutlass.const_expr(self._combine_mxfp8 and token_comm_args is not None):
@@ -1614,10 +1824,12 @@ class DgluMxfp8Epilogue:
                 work_tile_info = sched_consumer.consume_work()
 
             if cur_was_linear1:
-                cute.arch.cp_async_bulk_commit_group()
-                cute.arch.cp_async_bulk_wait_group(0)
-                cute.arch.fence_proxy("async")
-                cute.arch.fence_acq_rel_gpu()
+                if warp_idx == self._epilogue_warp_ids[0]:
+                    cute.arch.cp_async_bulk_commit_group()
+                    cute.arch.cp_async_bulk_wait_group(2)
+                    cute.arch.fence_proxy("async.global")
+                if cutlass.const_expr(not self._dfc2_subtile_publish):
+                    cute.arch.fence_acq_rel_gpu()
 
             task_tile_boundary_bar.arrive_and_wait()
 

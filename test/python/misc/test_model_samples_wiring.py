@@ -867,8 +867,9 @@ def test_the_drafters_write_refuses_in_front_of_the_first_call_and_calls_the_wir
     """``QwenDenseDrafter.write`` on stand-in blocks: its calls are the six of ``wiring.draft_write``, with the same flow and
     the attention operands of the drafter's widths and the load's two norm weights; it hands nothing back.  What it
     cannot take is refused in front of the first call, in the sentences of ``body``: rows that are not a whole number
-    per sequence, ids that are not one per row, a call that would write past the cache, a load without its copies --
-    and, by the cache, a pool of pages that is handed a row count it has no tables for."""
+    per sequence, ids that are not one per row, a call that would write past the cache, a load without its copies.
+    A pool of pages is taken at the rows of a part, which its tables hold no rows for: the call hands its last block
+    the pool at that count (``for_write``), where a pass at the same rows is refused by the cache."""
     from model_samples.qwen_dense import QwenDenseDrafter
     from model_samples.state import PagedKvCache
 
@@ -907,11 +908,19 @@ def test_the_drafters_write_refuses_in_front_of_the_first_call_and_calls_the_wir
     with pytest.raises(ValueError, match="copies=True") as of_body:
         drafter.body(refused, without, cache, hidden, ids, 4)
     assert str(error.value) == str(of_body.value) and refused.calls == [], "a load without its copies: the body's sentence, and no block ran"
-    # a pool of pages has the tables of a step's two row counts: the rows of a part are refused by the cache, in front of the first call
+    # a pool of pages has the tables of a step's two row counts.  The call writes through the accessors of the cache and takes
+    # the pool at the rows of a part without them: the same six calls, the last handed that pool at 3 positions per
+    # sequence.  A pass, whose blocks may read the tables, is refused at those rows by the cache, in front of its first call
     pool = drafter.state(2, 16, "cpu", tokens=4, page=8)
     assert isinstance(pool, PagedKvCache)
+    paged = Blocks()
+    returned, _ = _run(drafter.write, paged, weights, pool, hidden, ids, 4)
+    assert returned is None and [call.block for call in paged.calls] == [call.block for call in blocks.calls]
+    view = paged.calls[-1].operands[1]
+    assert isinstance(view, PagedKvCache) and view is not pool and (view.pool is pool.pool, view.table is pool.table) == (True, True)
+    assert (view.tokens, view.tabled, pool.tokens, pool.tabled) == (3, False, 4, True)
     with pytest.raises(ValueError, match="of passes of 4 tokens per sequence and of 1; a pass of 3 was handed it"):
-        drafter.write(refused, weights, pool, hidden, ids, 4)
+        drafter.body(refused, weights, pool, hidden, ids, 4)
     assert refused.calls == []
 
 

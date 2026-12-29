@@ -284,42 +284,46 @@ def test_probe_accepts_dsv4_causal():
 
 
 @pytest.mark.cpu_only_test
-@pytest.mark.parametrize("unsupported", ["sm80"])
 @pytest.mark.parametrize("opt_in", [False, True])
-def test_fwd_override_legacy_graph_declines_before_lowering(monkeypatch, unsupported, opt_in):
-    """Graph admission declines legacy executors before loading a DSL adapter."""
+def test_sm80_override_admits_the_bounded_dense_plan_and_declines_the_rest(monkeypatch, opt_in):
+    """The K-prefetch engine admits a dense half-precision override graph without compiling, declines every feature its
+    bounded plan does not bind, and the default ranking puts it ahead of the backend."""
     from dataclasses import replace
     from unittest.mock import Mock
 
     from cudnn.engines.base import PlanConfig
+    from cudnn.engines.heuristics import rank
     from cudnn.sdpa.fwd.engine import FrostSdpaFwdEngine
 
-    arch = "sm80" if unsupported == "sm80" else "sm100"
-    monkeypatch.setattr(ga, "_device_cc", lambda: (8, 0) if arch == "sm80" else (10, 0))
+    monkeypatch.setattr(ga, "_device_cc", lambda: (8, 0))
     if opt_in:
         monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     else:
         monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
-    name = "sdpa_fwd_sm80_f16_k_prefetch" if arch == "sm80" else engines.engine_name(arch=arch)  # the D128 owner
-    spec = next(s for s in engines.ENGINE_SPECS if s.name == name)
-    lower = Mock(side_effect=AssertionError("legacy override graph must decline before compilation"))
-    engine = FrostSdpaFwdEngine(replace(spec, lower=lower), 20511)
-    for enabled in (False, True):
-        graph = _mk_graph(is_override_shape_enabled=enabled)
-        q, k, v, dims, strides = _mk_qkv(graph, d=128)
-        o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
-        _finish_output(o, dims, strides)
-        if not enabled:
-            engine.check_support(graph)
-            continue
-        with pytest.raises(NotImplementedError, match="prepared"):
-            engine.check_support(graph)
-        with pytest.raises(NotImplementedError, match="prepared"):
-            engine.build_plan(graph, PlanConfig(engine.engine_id))
-        from cudnn.engines.heuristics import rank
-
-        backend = [PlanConfig(7, {}, mode=cudnn.heur_mode.A)]
-        assert rank(graph, [engine], backend, [cudnn.heur_mode.A]) == [PlanConfig(7, {})]
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm80_f16_k_prefetch")
+    lower = Mock(side_effect=AssertionError("capability checking must not compile"))
+    engine = FrostSdpaFwdEngine(replace(spec, lower=lower), 20546)
+    graph = _mk_graph(is_override_shape_enabled=True)
+    q, k, v, dims, strides = _mk_qkv(graph, d=128)
+    o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
+    _finish_output(o, dims, strides)
+    engine.check_support(graph)
+    facts = _facts(graph)
+    assert engines._prepared_decline_reason(spec.capabilities, facts, 1) is None
+    assert engines._prepared_decline_reason(spec.capabilities, facts, 2) is not None
+    for change in (
+        dict(thd=True),
+        dict(has_paged_kv=True, padded=True, page_size=16),
+        dict(padded=True),
+        dict(has_bias=True),
+        dict(has_sink=True),
+        dict(window_left=64),
+        dict(is_fp8=True),
+    ):
+        assert engines._prepared_decline_reason(spec.capabilities, replace(facts, **change), 1) is not None, change
+    backend = [PlanConfig(7, {}, mode=cudnn.heur_mode.A)]
+    ranked = rank(graph, [engine], backend, [cudnn.heur_mode.A])
+    assert [p.engine_id for p in ranked][-1] == 7 and ranked[0].engine_id == 20546, ranked
     lower.assert_not_called()
 
 
@@ -366,8 +370,7 @@ def test_sm120_override_admits_prepared_and_declines_legacy_routes(monkeypatch, 
     if d <= 128:
         # Tile-only knobs keep the default unsplit value (None) legal.
         assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64)) is None
-        reason = engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, split_kv=2))
-        assert reason is not None and "decode tile" in reason
+        assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, split_kv=2)) is None
     if d <= 256:
         assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=16, split_kv=2)) is None
     if d == 256:
@@ -1594,6 +1597,10 @@ _BIAS_ACCEPT = {
     "per_batch_head [B, H, S, S]": ((B, H, S, S), _compact((B, H, S, S))),
     "head_broadcast [1, 1, S, S]": ((1, 1, S, S), _compact((1, 1, S, S))),
     "batch_head_broadcast [B, 1, S, S]": ((B, 1, S, S), _compact((B, 1, S, S))),
+    # one row shared by every query: TransformerEngine's 111s post-scale bias and a per-batch key padding bias
+    "key_row [1, 1, 1, S]": ((1, 1, 1, S), _compact((1, 1, 1, S))),
+    "per_batch_key_row [B, 1, 1, S]": ((B, 1, 1, S), _compact((B, 1, 1, S))),
+    "per_batch_head_key_row [B, H, 1, S]": ((B, H, 1, S), _compact((B, H, 1, S))),
     # the strided OUTER axes: a [B, S_q, H, S_kv]-physical bias (the head stride below the row stride) and a padded row stride
     "outer_permuted [B, S_q, H, S_kv]-physical": ((B, H, S, S), (S * H * S, S, H * S, 1)),
     "padded_row_stride": ((1, H, S, S), (H * S * (S + 64), S * (S + 64), S + 64, 1)),
@@ -1603,7 +1610,7 @@ _BIAS_ACCEPT = {
 @pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", list(_BIAS_ACCEPT))
 def test_fwd_bias_is_described_as_facts_in_every_broadcast_form_and_outer_layout(name):
-    """The analyzer DESCRIBES a well-formed forward bias (the four broadcast forms, any outer stride order, a padded row
+    """The analyzer DESCRIBES a well-formed forward bias (every broadcast form, any outer stride order, a padded row
     stride) -- dims, strides and dtype as facts, never a judgment; a permuted outer layout is a fact the rows judge, not a
     reshape the analyzer performs."""
     dims, strides = _BIAS_ACCEPT[name]
@@ -1625,7 +1632,7 @@ _BIAS_REJECT = {
 @pytest.mark.cpu_only_test
 @pytest.mark.parametrize("name", list(_BIAS_REJECT))
 def test_fwd_bias_of_another_rank_or_score_extent_is_invalid_for_every_engine(name):
-    """A forward bias that is not ``[1|B, 1|H_q, S_q, S_kv]`` is malformed for EVERY engine (plan risk 9: the validation the graph
+    """A forward bias that is not ``[1|B, 1|H_q, 1|S_q, S_kv]`` is malformed for EVERY engine (plan risk 9: the validation the graph
     layer lacked): ``invalid`` names the bias, and no FROST row is eligible."""
     dims, strides = _BIAS_REJECT[name]
     g = _mk_small_d_graph(bias=(dims, strides, cudnn.data_type.BFLOAT16))

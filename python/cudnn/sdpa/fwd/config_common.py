@@ -281,7 +281,7 @@ class TemplateParams:
     # column group over the 16 columns (16 warps, the pre-split body).  A template-cache axis like mma_2x2 (two coexisting renderings of one file);
     # APPEND-ONLY, default inert; every dense template declines a non-zero value together with the other qsa_* fields.
     qsa_softmax_groups: int = 0
-    # Additive attention bias (the graph's ``bias`` operand, ``[1|B, 1|H_q, S_q, S_kv]`` in the io dtype) on the Rubin
+    # Additive attention bias (the graph's ``bias`` operand, ``[1|B, 1|H_q, 1|S_q, S_kv]`` in the io dtype) on the Rubin
     # f16/bf16 d128-file tiles: 0 = none (every existing record renders byte-identically), 2 = the STREAMED ring (one bias
     # tile per kv tile through a ``bias_stages``-deep SMEM ring, any S_kv -- the fallback above the resident budget), 1 = the RESIDENT row-block --
     # the TMA-LDG warp loads the CTA's ``TILES_Q * TILE_M`` bias rows for its whole KV range into SMEM once per work
@@ -391,15 +391,15 @@ class TemplateParams:
     # single-Q (D64 / D128) and D256 lookahead bodies; _validate_params refuses it elsewhere. 0 renders every record
     # byte-identically.
     batch_invariant: int = 0
-    # The batch-invariant D256 prefill's merged-O scratch: one slot per SM (the device's SM count); 0 elsewhere.
+    # 1 = a batch-invariant slotted merged-O placement (D128 2-Q, D256 lookahead); 0 elsewhere. The slot count is a launch
+    # argument, so the record stays the same across SM counts.
     bi_om_slots: int = 0
     # FP8 K/V's per-tensor V descale (APPENDED; the graph's descale_v): 1 = the host takes an FP32 ``o_scale`` that multiplies
     # O before its one rounding. Read by the SM100 half single-Q body over mixed FP8 K/V only; 0 renders every record
     # byte-identically.
     o_scale: int = 0
     # The batch-invariant class's per-row key mask (APPENDED; the graph input ``key_mask``): 1 = every walked tile ANDs the
-    # row's keep words into its mask. Served by the SM100 half single-Q (D64 / D128) and swap-AB bodies over dense or padded
-    # queries.
+    # row's keep words into its mask. Served by the SM100 half single-Q (D64 / D128), swap-AB and D256 lookahead bodies.
     key_mask: int = 0
     # NVFP4 K/V's V block scales in the 4-token in-page swizzle (APPENDED; the graph's block_descale_v_layout=
     # "token_swizzle_4"): 1 = the load warp undoes the swizzle while staging the scales. Paged NVFP4 only; 0 renders every
@@ -418,6 +418,9 @@ class TemplateParams:
     # (APPENDED) The batch-invariant D256 split's chunks per CTA pair: > 1 walks that many consecutive absolute chunks, each
     # stored raw at its own partial. 1 renders every record byte-identically.
     bi_walk_chunks: int = 1
+    # (APPENDED) An FP32 additive bias over half Q/K/V: 1 = the bias read from global memory (``bias_mode = 4``) loads FP32
+    # granules instead of the io dtype. 0 renders every record byte-identically.
+    bias_f32: int = 0
 
 
 _PAGED_KV_FLAVORS = frozenset({"d64", "d128", "d192", "d256", "d512", "d576"})
@@ -456,13 +459,15 @@ def _validate_params(
     if k.dtype_qkv not in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_BF16, DTYPE_FP16):
         raise ValueError(f"{flavor}: DTYPE_QKV must be E4M3/E5M2/BF16/FP16 (0..3); got {k.dtype_qkv}")
     fp8 = k.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2)
-    # The batch-invariant D256 lookahead pair widens FP8 and NVFP4 K/V in its load and store warps.
-    lookahead_fp8_kv = flavor == "d256" and k.batch_invariant and k.cta_mma == 2 and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4)
-    mixed_kv_flavor = flavor == "d128" or (flavor == "d64" and k.batch_invariant and k.cta_mma == 1) or lookahead_fp8_kv
+    # The D256 lookahead pair widens FP8 K/V (and, in the batch-invariant class, NVFP4 K/V) in its load and store warps.
+    lookahead_fp8_kv = (
+        flavor == "d256" and k.cta_mma == 2 and k.dtype_kv in ((DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4) if k.batch_invariant else (DTYPE_E4M3, DTYPE_E5M2))
+    )
+    # D64 also widens FP8 K/V in the multi-Q body's converter warpgroup (NVFP4 K/V stays with the batch-invariant single-Q body).
+    d64_fp8_kv = flavor == "d64" and (k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2) or (k.batch_invariant and k.cta_mma == 1))
+    mixed_kv_flavor = flavor == "d128" or d64_fp8_kv or lookahead_fp8_kv
     if k.dtype_kv != -1 and not (mixed_kv_flavor and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4)):
-        raise ValueError(
-            f"{flavor}: independent FP8 KV storage is wired only on the half-input d128 pipeline (and the batch-invariant d64 single-Q and d256 lookahead bodies)"
-        )
+        raise ValueError(f"{flavor}: independent FP8 KV storage is wired only on the half-input d128, d64 and d256 lookahead pipelines")
     if fp8 and flavor not in ("d64", "d128", "d192", "d256", "d512"):
         raise ValueError(f"{flavor}: FP8/MXFP8 inputs (DTYPE_QKV 0/1) are only supported on d64, d128, d192, d256, and d512")
     if k.softmax_f16 and not fp8:
@@ -485,6 +490,11 @@ def _validate_params(
         raise ValueError(f"{flavor}: runtime_split requires the THD split path (thd_varlen, split_kv > 1, not batch-invariant)")
     if k.runtime_split and (k.key_mask or k.kv_scale_th or k.dtype_kv == DTYPE_KV_NVFP4):
         raise ValueError(f"{flavor}: runtime_split binds no key mask or K/V side-scale pointers (NVFP4, kv_scale_th)")
+    if k.bias_f32:
+        from cudnn.sdpa.fwd.config_d128_family import BIAS_MODE_GMEM
+
+        if k.bias_mode != BIAS_MODE_GMEM:
+            raise ValueError(f"{flavor}: bias_f32 is the form of the bias read from global memory (bias_mode {BIAS_MODE_GMEM}); got bias_mode {k.bias_mode}")
     if k.device_split and not k.runtime_split:
         raise ValueError(f"{flavor}: device_split requires runtime_split")
     # Low-bit K/V is widened exactly into the half KV ring: FP8 or NVFP4 on the single-Q body, FP8 on the lookahead pair; the
@@ -495,8 +505,9 @@ def _validate_params(
             f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128, half or FP8 K/V), 2-Q (D128; D64 in the prefill-optimized class; half K/V) and "
             "lookahead (D256, half, FP8 or NVFP4 K/V) bodies"
         )
-    if k.key_mask and not (k.batch_invariant and k.cta_mma == 1 and flavor in ("d64", "d128") and k.dtype_kv == -1):
-        raise ValueError(f"{flavor}: key_mask is served by the batch-invariant single-Q and swap-AB bodies over half K/V")
+    key_mask_body = (k.cta_mma == 1 and flavor in ("d64", "d128")) or (k.cta_mma == 2 and flavor == "d256" and k.bi_om_slots > 0)
+    if k.key_mask and not (k.batch_invariant and key_mask_body and k.dtype_kv == -1):
+        raise ValueError(f"{flavor}: key_mask is served by the batch-invariant single-Q, swap-AB and D256 lookahead bodies over half K/V")
     if k.causal_exclude_own_block:
         # The one body that reads the field is the MXFP8 d128 prefill (dense, unpadded, unpaged).
         if k.causal_exclude_own_block != 32:
@@ -650,7 +661,10 @@ def _validate_params(
         # box must never straddle a page, and the 128 B swizzle atom is 8 rows.
         p = k.page_size
         # Pages of 1 / 2 / 4 keys: the half D128 single-Q body (and the batch-invariant D64 one) gathers K / V with cp.async (TMA_GATHER).
-        small_page = p in (1, 2, 4) and k.cta_mma == 1 and ((flavor == "d128" and k.d_flavor == 128) or (flavor == "d64" and k.batch_invariant))
+        small_page = p in (1, 2, 4) and (
+            (k.cta_mma == 1 and ((flavor == "d128" and k.d_flavor == 128) or (flavor == "d64" and k.batch_invariant)))
+            or (flavor == "d256" and k.cta_mma == 2 and k.batch_invariant)
+        )
         if not small_page and (p < 8 or p % 8 != 0):
             raise ValueError(f"{flavor}: page_size must be a positive multiple of 8; got {p}")
         if (p < 128 and 128 % p != 0) or (p > 128 and p % 128 != 0):

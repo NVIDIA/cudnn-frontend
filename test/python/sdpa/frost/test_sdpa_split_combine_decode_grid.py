@@ -33,7 +33,7 @@ import torch
 
 from cudnn.frost.compiled_cache import positional_entry
 
-from frost_test_utils import requires_blackwell, requires_dsl, requires_rubin
+from frost_test_utils import requires_blackwell, requires_dsl, requires_rubin, requires_sm80
 from test_sdpa_fwd_decode_d256_sm107 import _run_graph, requires_sm107_dsl
 
 # No module-level level mark: the direct cells are L0, the full graph-level split ladder below is L1 (its core is L0).
@@ -103,8 +103,16 @@ def _check_reference(o, lse, ref_o, ref_lse, sq, *, stats_log2=False):
         assert torch.all(torch.isneginf(lse.cpu()[~live])), "a dead row's LSE is -inf"
 
 
+def _bytes(x):
+    return x.detach().contiguous().view(torch.uint8)
+
+
 def _same(a, b):
-    return all((x is None and y is None) or (x is not None and y is not None and torch.equal(x, y)) for x, y in zip(a, b))
+    """Raw-byte equality (torch.equal treats -0 == +0 and NaN != NaN)."""
+    return all(
+        (x is None and y is None) or (x is not None and y is not None and x.dtype == y.dtype and x.shape == y.shape and torch.equal(_bytes(x), _bytes(y)))
+        for x, y in zip(a, b)
+    )
 
 
 # The kernel names the profiler reports: the decode-grid kernel, and the module's own forms (``_combine_kernel`` -- the lean
@@ -277,6 +285,144 @@ def test_decode_grid_stats_bases_and_output_dtypes(dtype, stats):
             assert _same(outs["on"], outs["off"])
 
 
+_HALF_SHAPES = [(1, 6, 4, 128), (1, 16, 4, 64), (1, 24, 1, 256), (2, 3, 5, 160)]
+# One L0 case per dtype: past 16 splits (three chains, a clamped tail) for bf16, the bitwise window's edge for f16.
+_HALF_L0 = {("bf16", (1, 16, 4, 64), 33), ("f16", (2, 3, 5, 160), 16)}
+
+
+def _half_id(tag, shape, splits):
+    return "{}-b{}_h{}_sq{}_d{}-s{}".format(tag, *shape, splits)
+
+
+@L0
+@pytest.mark.parametrize("tag,shape,splits", [pytest.param(*c, id=_half_id(*c)) for c in sorted(_HALF_L0)])
+@pytest.mark.parametrize("_m", [pytest.param(None, marks=[requires_dsl, requires_sm80])])
+def test_decode_grid_reads_half_partials(_m, tag, shape, splits):
+    _check_half_partials(tag, shape, splits)
+
+
+@L1
+@pytest.mark.parametrize(
+    "tag,shape,splits",
+    [pytest.param(t, s, n, id=_half_id(t, s, n)) for t in ("bf16", "f16") for s in _HALF_SHAPES for n in (2, 8, 16, 33) if (t, s, n) not in _HALF_L0],
+)
+@pytest.mark.parametrize("_m", [pytest.param(None, marks=[requires_dsl, requires_sm80])])
+def test_decode_grid_reads_half_partials_sweep(_m, tag, shape, splits):
+    _check_half_partials(tag, shape, splits)
+
+
+def _check_half_partials(tag, shape, splits):
+    """Half partials (the SM80 split kernels' workspace) under ``DECODE_GRID_ON``: each element is widened exactly, so the
+    output matches the float64 reference of the rounded partials and, at <= 16 splits, is bitwise the OFF form's on the same
+    partials.  AUTO keeps half partials on the module's own forms (its bound was measured on fp32 partials)."""
+    from torch.profiler import ProfilerActivity, profile
+
+    from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
+
+    b, h, sq, d = shape
+    dtype = torch.float16 if tag == "f16" else torch.bfloat16
+    fns = _entries(comb, dtype_o=tag, has_lse=True, dtype_partial=tag)
+    op32, lp, _, _ = _partials(b, h, sq, d, splits)
+    op = op32.to(dtype)
+    o = op.double().cpu().reshape(splits, b, sq, h, d)
+    scores = lp.double().cpu().reshape(splits, b, h, sq)
+    dead = torch.isneginf(scores).permute(0, 1, 3, 2).unsqueeze(-1)
+    maximum = scores.amax(0)
+    safe_maximum = torch.where(torch.isfinite(maximum), maximum, 0)
+    weights = (scores - safe_maximum).exp()
+    denominator = weights.sum(0)
+    ref_o = (weights.permute(0, 1, 3, 2).unsqueeze(-1) * o.masked_fill(dead, 0)).sum(0) / denominator.clamp_min(1).permute(0, 2, 1).unsqueeze(-1)
+    ref_lse = safe_maximum + denominator.log()
+    outs = {}
+    for name, fn in fns.items():
+        first = _launch(fn, op, lp, b, h, sq, d, splits, dtype=dtype)
+        assert _same(first, _launch(fn, op, lp, b, h, sq, d, splits, dtype=dtype)), f"{name}: two launches differ"
+        _check_reference(*first, ref_o, ref_lse, sq)
+        outs[name] = first
+    assert _same(outs["auto"], outs["off"]), "AUTO keeps half partials on the module's own forms"
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        _launch(fns["on"], op, lp, b, h, sq, d, splits, dtype=dtype)
+    assert any(e.name.startswith(_DECODE_GRID_KERNEL) for e in prof.events() if e.device_type.name == "CUDA"), "ON runs the decode-grid kernel"
+    if splits <= 16:
+        assert _same(outs["on"], outs["off"]), f"splits {splits} <= 16: the decode-grid output must be bitwise the OFF form's"
+
+
+_CHAIN_WALK_KERNEL = "cudnn_kernel_cutlass__combine_chain_walk_kernel"
+_WALK_SHAPES = [(1, 8, 1, 64), (3, 6, 4, 128), (2, 5, 2, 256), (1, 3, 5, 160)]
+# One L0 case per partial dtype: three chains and a clamped tail (33), and two rounds (129).
+_WALK_L0 = {("bf16", (3, 6, 4, 128), 33), ("f16", (2, 5, 2, 256), 129), ("f32", (1, 3, 5, 160), 33)}
+
+
+def _walk_id(tag, shape, splits):
+    return "{}-b{}_h{}_sq{}_d{}-s{}".format(tag, *shape, splits)
+
+
+def _check_chain_walk(tag, shape, splits):
+    """The chain walk stores the decode-grid kernel's bytes: the same partials (dead splits, a dead chain, NaN dead
+    payloads) through ``DECODE_GRID_ON`` and ``DECODE_GRID_CHAIN_WALK``, O and LSE compared bitwise, plus the float64
+    reference of the rounded partials."""
+    from torch.profiler import ProfilerActivity, profile
+
+    from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
+
+    b, h, sq, d = shape
+    out = torch.bfloat16 if tag != "f16" else torch.float16
+    otag = "f16" if tag == "f16" else "bf16"
+    op32, lp, _, _ = _partials(b, h, sq, d, splits)
+    if splits > 32:
+        # a whole chain dead on the last head
+        lp.view(splits, b, h, sq)[16:32, :, h - 1, :] = -torch.inf
+        op32.view(splits, b, sq, h, d)[16:32, :, :, h - 1, :] = torch.nan
+    op = op32 if tag == "f32" else op32.to(out)
+    ref_o, ref_lse = _reference_of(op.cpu().reshape(splits, b, sq, h, d), lp.cpu().reshape(splits, b, h, sq))
+    on = positional_entry(comb.compile_ptr(dtype_o=otag, has_lse=True, dtype_partial=tag, decode_grid=comb.DECODE_GRID_ON))
+    walk = positional_entry(comb.compile_ptr(dtype_o=otag, has_lse=True, dtype_partial=tag, decode_grid=comb.DECODE_GRID_CHAIN_WALK))
+    expect = _launch(on, op, lp, b, h, sq, d, splits, dtype=out)
+    got = _launch(walk, op, lp, b, h, sq, d, splits, dtype=out)
+    _check_reference(*got, ref_o, ref_lse, sq)
+    assert _same(got, expect), f"{tag} splits {splits}: the chain walk must store the decode-grid kernel's bytes"
+    assert _same(got, _launch(walk, op, lp, b, h, sq, d, splits, dtype=out)), "two launches differ"
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        _launch(walk, op, lp, b, h, sq, d, splits, dtype=out)
+    assert any(e.name.startswith(_CHAIN_WALK_KERNEL) for e in prof.events() if e.device_type.name == "CUDA"), "CHAIN_WALK runs the chain walk"
+
+
+def _reference_of(o, lse):
+    """float64 reference of split-major partials ``o`` [S, B, S_q, H, D] and ``lse`` [S, B, H, S_q] (dead splits: -inf)."""
+    scores = lse.double()
+    dead = torch.isneginf(scores).permute(0, 1, 3, 2).unsqueeze(-1)
+    maximum = scores.amax(0)
+    safe_maximum = torch.where(torch.isfinite(maximum), maximum, 0)
+    weights = (scores - safe_maximum).exp()
+    denominator = weights.sum(0)
+    safe_o = o.double().masked_fill(dead, 0)
+    ref_o = (weights.permute(0, 1, 3, 2).unsqueeze(-1) * safe_o).sum(0) / denominator.clamp_min(1).permute(0, 2, 1).unsqueeze(-1)
+    return ref_o, safe_maximum + denominator.log()
+
+
+@L0
+@pytest.mark.parametrize("tag,shape,splits", [pytest.param(*c, id=_walk_id(*c)) for c in sorted(_WALK_L0)])
+@pytest.mark.parametrize("_m", [pytest.param(None, marks=[requires_dsl, requires_sm80])])
+def test_chain_walk_is_bitwise_the_decode_grid(_m, tag, shape, splits):
+    _check_chain_walk(tag, shape, splits)
+
+
+@L1
+@pytest.mark.parametrize(
+    "tag,shape,splits",
+    [
+        pytest.param(t, s, n, id=_walk_id(t, s, n))
+        for t in ("bf16", "f16", "f32")
+        for s in _WALK_SHAPES
+        for n in (2, 16, 17, 33, 128, 129, 300)
+        if (t, s, n) not in _WALK_L0
+    ],
+)
+@pytest.mark.parametrize("_m", [pytest.param(None, marks=[requires_dsl, requires_sm80])])
+def test_chain_walk_is_bitwise_the_decode_grid_sweep(_m, tag, shape, splits):
+    _check_chain_walk(tag, shape, splits)
+
+
 @L0
 @pytest.mark.parametrize("_m", [pytest.param(None, marks=_gpu)])
 def test_decode_grid_strided_outputs_touch_only_their_elements(_m):
@@ -345,6 +491,39 @@ def test_gate_in_combine_on_the_decode_grid(dtype, splits):
     assert _same(outs["auto"], outs["on"])
     if splits <= 16:
         assert _same(outs["on"], outs["off"])
+
+
+@L0
+@pytest.mark.parametrize(
+    "arm",
+    [
+        pytest.param("sink", marks=[requires_dsl, requires_sm80]),
+        pytest.param("gate", marks=_gpu),  # the gated own forms build for SM100+ only
+    ],
+)
+def test_chain_walk_sends_other_entries_to_the_own_forms(arm):
+    """The chain walk serves the plain dense half entry only: a sink or gated launch under ``DECODE_GRID_CHAIN_WALK``
+    runs the module's own forms and stores the OFF entry's bytes."""
+    from torch.profiler import ProfilerActivity, profile
+
+    from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
+
+    b, h, sq, d, splits = 1, 8, 4, 128, 33
+    op, lp, _, _ = _partials(b, h, sq, d, splits)
+    if arm == "sink":
+        sinks = torch.linspace(-0.5, 0.5, h, dtype=torch.float32, device="cuda")
+        kw, extra = dict(has_sink=True), (sinks.data_ptr(),)
+    else:
+        gate = (torch.randn(b, sq, h, d, generator=torch.Generator().manual_seed(5)) * 3.0).to(torch.bfloat16).cuda()
+        kw, extra = dict(gate=True, dtype_gate="bf16"), (gate.data_ptr(), gate.stride())
+    walk, off = (
+        positional_entry(comb.compile_ptr(dtype_o="bf16", has_lse=True, decode_grid=g, **kw)) for g in (comb.DECODE_GRID_CHAIN_WALK, comb.DECODE_GRID_OFF)
+    )
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        got = _launch(walk, op, lp, b, h, sq, d, splits, extra=extra)
+    names = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+    assert any(_own_form(n) for n in names) and not any(n.startswith(_CHAIN_WALK_KERNEL) for n in names), names
+    assert _same(got, _launch(off, op, lp, b, h, sq, d, splits, extra=extra))
 
 
 # --- (4) the ragged-Q placement ------------------------------------------------------------------------------------

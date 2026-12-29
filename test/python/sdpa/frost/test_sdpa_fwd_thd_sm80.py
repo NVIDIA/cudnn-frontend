@@ -34,8 +34,8 @@ def _engines():
     return (_LATER_PARTS_ROW,) if _LATER_PART else half_engine_names("sm80")
 
 
-def _owner(d_qk, d_v):
-    return _LATER_PARTS_ROW if _LATER_PART else sm80_owner(d_qk, d_v)
+def _owner(d_qk, d_v, facts=None):
+    return _LATER_PARTS_ROW if _LATER_PART else sm80_owner(d_qk, d_v, facts)
 
 
 def _make_graph(
@@ -209,7 +209,7 @@ def test_graph_thd_forward_unequal_lengths(dtype, hkv, d, dv, causal, bottom_rig
         torch.testing.assert_close(offset_buffers[f"{name}_ro"], expected)
     facts = ga.analyze(graph)
     assert facts is not None and facts.thd and facts.packed_layout
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v))
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v, facts))
     assert fwd_engines.mismatch(caps, facts) is None
 
     workspace = _plan(graph)
@@ -309,7 +309,7 @@ def test_graph_thd_zero_kv_and_poisoned_tail():
 def test_graph_thd_all_kv_empty():
     graph, vp, nodes, _ = _make_graph((96, 144), (0, 0), skv_max=128)
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v))
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v, facts))
     assert fwd_engines.mismatch(caps, facts) is None
     graph.execute(vp, _plan(graph))
     torch.cuda.synchronize()
@@ -320,7 +320,7 @@ def test_graph_thd_all_kv_empty():
 def test_graph_thd_all_q_empty():
     graph, vp, nodes, _ = _make_graph((0, 0), (96, 144), sq_max=128)
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v))
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v, facts))
     assert fwd_engines.mismatch(caps, facts) is None
     graph.execute(vp, _plan(graph))
     torch.cuda.synchronize()
@@ -650,7 +650,7 @@ def test_graph_thd_respects_handle_stream_and_captures():
 def test_graph_thd_head_dim_envelope(d, accepted):
     graph, _, _, _ = _make_graph((144, 96), (160, 128), d=d)
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v))
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v, facts))
     reason = fwd_engines.mismatch(caps, facts)
     if accepted:
         assert reason is None
@@ -662,7 +662,7 @@ def test_graph_thd_head_dim_envelope(d, accepted):
 def test_graph_thd_declines_linear_grid_schedulers(sched_policy):
     graph, _, _, _ = _make_graph((144, 96), (160, 128), causal=True)
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v))
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v, facts))
     reason = fwd_engines.mismatch(caps, facts, fwd_engines.SdpaFwdKnobs(sched_policy=sched_policy))
     assert reason is not None and "natural scheduler" in reason
 
@@ -687,7 +687,7 @@ def test_graph_thd_declines_dense_padded_stats():
     graph, _, nodes, _ = _make_graph((144, 96), (160, 128))
     nodes[4].set_ragged_offset(None)
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v))
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v, facts))
     reason = fwd_engines.mismatch(caps, facts)
     assert reason is not None and "ragged stats offsets" in reason
 
@@ -697,7 +697,7 @@ def test_graph_thd_declines_overlapping_token_stride():
     q = nodes[0]
     q.set_stride((7, 128, 248, 1))
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v))
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v, facts))
     reason = fwd_engines.mismatch(caps, facts)
     assert reason is not None and "Q" in reason and "non-overlapping" in reason
 
