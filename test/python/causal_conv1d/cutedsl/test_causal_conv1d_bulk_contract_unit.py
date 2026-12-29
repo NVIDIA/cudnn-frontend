@@ -481,7 +481,7 @@ def _supported_entry(monkeypatch, x, capability=(10, 0), **samples):
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
-@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 7)])
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 7), (11, 0), (12, 0), (12, 1)])
 @pytest.mark.parametrize(
     "shape,pitch",
     [
@@ -562,32 +562,42 @@ def test_row_pitch_is_a_compile_fact_of_the_entry(monkeypatch):
     import cudnn.causal_conv1d_bulk_sm100.api as api_module
 
     batch, tokens, channels = 2, 24, 64
-    requests = {}
+    requests = []
 
     def record(kernel, fake_x, *operands, cache_key, **kwargs):
         fake_output = operands[4]
-        requests[cache_key] = (tuple(fake_x.stride), tuple(fake_output.stride))
+        requests.append((cache_key, tuple(fake_x.stride), tuple(fake_output.stride)))
         return object()
 
     monkeypatch.setattr(api_module, "compile_cached", record)
     monkeypatch.setattr(torch.cuda, "device", _NoDeviceScope)
-    keys = {}
-    for pitch in (channels, 72, 16384):
+
+    def compile_key(batch, tokens, pitch):
         x = _device_desc((batch, tokens, channels), (tokens * pitch, pitch, 1))
         api, _, _ = _supported_entry(monkeypatch, x)
         assert api.check_support()
-        before = set(requests)
         api.compile()
-        (keys[pitch],) = set(requests) - before
-        assert requests[keys[pitch]] == ((pitch, 1), (channels, 1))
+        key, x_stride, output_stride = requests[-1]
+        assert (x_stride, output_stride) == ((pitch, 1), (channels, 1))
+        return key
 
-    assert len(set(keys.values())) == 3
+    keys = {pitch: compile_key(batch, tokens, pitch) for pitch in (channels, 72, 16384)}
+    assert len(requests) == 3 and len(set(keys.values())) == 3
+    # The token count and the batch are extents of a call, not of the compilation: one pitch asks for one key, whatever they are.
+    assert compile_key(batch, tokens - 15, 72) == keys[72]
+    assert compile_key(batch + 1, tokens, 72) == keys[72]
+    assert len(requests) == 5
 
-    # The object cache of the entry separates the same pitches.
+    # The object cache of the entry separates the same pitches, and one pitch is one object at every token count.
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
     weight = torch.zeros(channels, 4, dtype=torch.bfloat16)
-    object_keys = {pitch: api_module._cache_key(_pitched_rows(batch, tokens, channels, pitch), weight, None, None, None, False) for pitch in (channels, 72, 80)}
+
+    def object_key(tokens, pitch):
+        return api_module._cache_key(_pitched_rows(batch, tokens, channels, pitch), weight, None, None, None, False)
+
+    object_keys = {pitch: object_key(tokens, pitch) for pitch in (channels, 72, 80)}
     assert len(set(object_keys.values())) == 3
+    assert object_key(tokens - 15, 72) == object_keys[72]
 
 
 def _launch_recorder(monkeypatch, api):
@@ -634,6 +644,61 @@ def test_execute_hands_the_kernel_the_rows_where_they_stand(monkeypatch):
     with pytest.raises(ValueError, match=r"X must be \[B, T, D\] contiguous"):
         contiguous_api.execute(x, weight, output, current_stream=object())
     assert contiguous_launches == []
+
+
+class _OnDevice(torch.Tensor):
+    """A host tensor that reports a device placement, so the wrapper reaches its launch without a GPU."""
+
+    is_cuda = True
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_wrapper_launches_on_pitched_rows_where_they_stand(monkeypatch):
+    """The wrapper hands pitched rows on as they are: their object carries the pitch and the kernel is given their storage."""
+
+    _, api_class, wrapper = _load_private_backend()
+    import cudnn.causal_conv1d_bulk_sm100.api as api_module
+
+    batch, tokens, channels, pitch = 2, 24, 64, 72
+    x = _pitched_rows(batch, tokens, channels, pitch).as_subclass(_OnDevice)
+    weight = torch.zeros(channels, 4, dtype=torch.bfloat16)
+    compiled, launches = [], []
+
+    def compile_recorder(kernel, fake_x, *operands, **kwargs):
+        compiled.append(tuple(fake_x.stride))
+        return lambda *launched: launches.append(launched)
+
+    monkeypatch.setattr(api_module, "compile_cached", compile_recorder)
+    monkeypatch.setattr(api_module, "_API_CACHE", type(api_module._API_CACHE)())
+    monkeypatch.setattr(api_module, "cutedsl_state", lambda: (True, None))
+    monkeypatch.setattr(api_module, "cutedsl_target_requirement_error", lambda compute_capability: None)
+    monkeypatch.setattr(api_module, "_torch_stream_context", _NoDeviceScope)
+    monkeypatch.setattr(api_module, "_as_torch_stream", lambda stream, device: None)
+    monkeypatch.setattr(api_class, "_require_cuda", lambda self, desc, name: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    monkeypatch.setattr(torch.cuda, "device", _NoDeviceScope)
+
+    result = wrapper(x, weight, current_stream=object())
+
+    assert compiled == [(pitch, 1)]
+    ((flat_x, _, _, _, _, flat_output, *_),) = launches
+    assert flat_x.data_ptr() == x.data_ptr()
+    assert tuple(flat_x.shape) == (batch * tokens, channels) and tuple(flat_x.stride()) == (pitch, 1)
+    assert flat_output.data_ptr() == result["output_tensor"].data_ptr()
+    assert tuple(result["output_tensor"].stride()) == (tokens * channels, channels, 1)
+    (pitched_api,) = api_module._API_CACHE.values()
+    assert pitched_api.x_row_pitch == pitch
+
+    # A contiguous copy of the rows is another object; the pitched rows come back to theirs with no further compilation.
+    contiguous = x.contiguous()
+    wrapper(contiguous, weight, current_stream=object())
+    wrapper(x, weight, current_stream=object())
+    assert compiled == [(pitch, 1), (channels, 1)]
+    assert [launched[0].data_ptr() for launched in launches] == [x.data_ptr(), contiguous.data_ptr(), x.data_ptr()]
+    assert [api.x_row_pitch for api in api_module._API_CACHE.values()] == [channels, pitch]
 
 
 @pytest.mark.cpu_only_test
