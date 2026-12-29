@@ -5905,7 +5905,9 @@ def test_gdp_direct_graph_refuses_output_declarations_that_are_not_the_calls(bac
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
-@pytest.mark.parametrize("call", ["slot", "window", "one token", "span", "past 8192", "stateless", "pool", "train_states", "stateless, float16 rows"])
+@pytest.mark.parametrize(
+    "call", ["slot", "window", "window, long rows", "one token", "span", "past 8192", "stateless", "pool", "train_states", "stateless, float16 rows"]
+)
 def test_gdp_call_invariant_plans_refuse_an_output_of_another_element_type_before_a_launch(backend, monkeypatch, call):
     """Every ``call_invariant`` plan holds the buffer bound to ``O`` to the type the kernels write, q's,
     whatever type the graph gives the port, under bfloat16 rows and under float16 rows.  On the untyped ``O``
@@ -5921,7 +5923,8 @@ def test_gdp_call_invariant_plans_refuse_an_output_of_another_element_type_befor
     from cudnn.linear_attention.frost import gdn_engine
 
     held = recorded_graph(monkeypatch)
-    lens = {"slot": [5, 9, 4], "window": [4, 6, 3], "one token": [1, 1, 1], "past 8192": [4200, 4100]}.get(call, [64, 64, 70])
+    window = call.startswith("window")
+    lens = {"slot": [5, 9, 4], "one token": [1, 1, 1], "past 8192": [4200, 4100]}.get(call, [4, 6, 3] if window else [64, 64, 70])
     rows, other = (torch.float16, torch.bfloat16) if call.endswith("float16 rows") else (torch.bfloat16, torch.float16)
     on_port = {torch.bfloat16: cudnn.data_type.BFLOAT16, torch.float16: cudnn.data_type.HALF}
     named = lambda dtype: str(dtype).split(".")[1]  # noqa: E731
@@ -5939,9 +5942,9 @@ def test_gdp_call_invariant_plans_refuse_an_output_of_another_element_type_befor
     elif call == "train_states":
         kw.update(output_final_state=True, train_states=train_buffer(case))
     else:
-        pool, chunk = new_slots(case, 5)
+        pool, chunk = new_slots(case, 5, long=call.endswith("long rows"))
         kw.update(initial_state=pool, open_chunk=chunk, state_indices=torch.tensor([3, 0, 1], dtype=torch.int32, device="cuda"), positions=at)
-        if call == "window":
+        if window:
             kw["num_accepted_tokens"] = torch.ones(case.N, dtype=torch.int32, device="cuda")
     before = {id(t): t.clone() for t in kw.values() if isinstance(t, torch.Tensor)}
     op("gdp")(*op_args(case), **kw)
@@ -5951,7 +5954,7 @@ def test_gdp_call_invariant_plans_refuse_an_output_of_another_element_type_befor
         shared = next((first for first in views if operands[first] is t), None)  # the state written in place
         stores[name], views[name] = (stores[shared], views[shared]) if shared else guarded(before.get(id(t), t))
     wrote = [name for name in ("O", "initial_state", "final_state", "train_states", "open_chunk", "open_piece") if name in views]
-    slots = call in ("slot", "window", "one token", "span")
+    slots = window or call in ("slot", "one token", "span")
     assert not slots or operands["final_state"] is operands["initial_state"], "a slot or span call binds its pool again as final_state"
     launched = []
     inner = gdn_engine.CompiledGdn.run
