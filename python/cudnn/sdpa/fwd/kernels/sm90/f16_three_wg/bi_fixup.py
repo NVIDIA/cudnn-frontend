@@ -660,5 +660,7 @@ def compile_ptr(
         one_segment=bool(one_segment),
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
+        # The grid and every extent are launch arguments; no device fact is baked.
+        portable=True,
         symbol="frost_sdpa_fwd_bi_fixup_ptr",
     )
