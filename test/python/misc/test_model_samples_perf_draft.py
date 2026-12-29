@@ -306,7 +306,7 @@ def test_no_profiler_before_the_last_timed_request_and_the_run_says_its_steps_ar
     assert (protocol["draft_tokens"], protocol["new_tokens"], protocol["timed_requests"], protocol["warmup_new_tokens"]) == (3, 13, 2, 5)
     assert (protocol["launch_path"], protocol["launch_path_note"], protocol["acceptance"]) == ("python", perf_draft.FROM_PYTHON, "scheduled")
     assert protocol["stop_rule"] == "forced", "sessions that were not told to keep the end tokens out: the end token ignored, as the screen line says"
-    # a file of this schema from before that field existed is of a run that ignored the end token: the same screen
+    # a file of this schema that holds no such field is rendered as a run that ignored the end token: the same screen
     before = json.loads(written)
     del before["protocol"]["stop_rule"]
     assert perf_draft.screen(before) == screen, "a file without protocol.stop_rule is rendered, with the words of a run that ignored the end token"
@@ -336,6 +336,40 @@ def test_no_profiler_before_the_last_timed_request_and_the_run_says_its_steps_ar
         ValueError, match=r"^a report file of schema 'model-sample-performance-draft/1' is not read by this version .* 'model-sample-performance-draft/2'$"
     ):
         perf_draft.screen({**before, "schema": "model-sample-performance-draft/1"})
+
+
+def test_a_report_with_draft_tokens_of_the_schema_before_is_refused_whichever_rule_of_a_forced_count_it_names(monkeypatch, tmp_path):
+    """The schema before this one, ``model-sample-performance-draft/1``, was written by runs that ignored the end token
+    -- without ``protocol.stop_rule``, then with the value ``forced`` -- and by runs that kept the end tokens out of the
+    model's token choice.  This version reads none of the three: the name decides, and ``perf_draft.screen`` says so in
+    one sentence on one line that names both schemas, whatever the file says of the rule.  This version's own file is
+    rendered with the words of the rule it names, and one that holds no such field as a run that ignored the end
+    token."""
+    from model_samples import perf, perf_draft
+
+    outcome, _, _, report = _mode(monkeypatch, tmp_path)
+    data = json.loads(report.read_text())
+    assert outcome.passed and data["schema"] == perf_draft.SCHEMA == "model-sample-performance-draft/2" and data["protocol"]["stop_rule"] == "forced"
+    refusal = "a report file of schema 'model-sample-performance-draft/1' is not read by this version of the performance mode with draft tokens, "
+    refusal += "which writes 'model-sample-performance-draft/2'"
+    line = "protocol    warm-up 5 new tokens | timed 13 new tokens x 2 requests, {}"
+    for rule, words in (
+        (None, "end token ignored"),
+        ("forced", "end token ignored"),
+        ("forced, end tokens kept out of the token choice", "end tokens kept out"),
+    ):
+        file = json.loads(json.dumps(data))
+        if rule is None:
+            del file["protocol"]["stop_rule"]
+        else:
+            file["protocol"]["stop_rule"] = rule
+        assert line.format(words) in perf_draft.screen(file), rule
+        assert rule is None or perf.STOP_WORDS[rule] == words
+        before = {key: value for key, value in file.items() if key != "benchmark_card"}  # the same run as the schema before wrote it
+        before["schema"] = "model-sample-performance-draft/1"
+        with pytest.raises(ValueError) as said:  # a KeyError is not one: it would pass through and fail the test
+            perf_draft.screen(before)
+        assert str(said.value) == refusal and "\n" not in str(said.value), rule
 
 
 def test_a_model_that_is_not_reduced_prints_its_rate_and_still_calls_itself_orientation(monkeypatch, tmp_path):

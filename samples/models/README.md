@@ -560,8 +560,10 @@ and are usage errors by their own sentences; a flag of the mode without `--perf`
 The drafter's proposals are not touched: its token choice reads its head's logits as they are. A proposal may be an
 end token; the model never chooses one, so the step that verifies it keeps nothing from that proposal on. The report
 says which rule the run decoded under in `protocol.stop_rule`, with the value of the plain mode's report: `forced, end
-tokens kept out of the token choice`. A file of this mode from before that field existed holds none: it is of a run
-that ignored the end token, and the protocol line of its screen says so.
+tokens kept out of the token choice`. A file of this mode from before that field existed is of the schema before,
+`model-sample-performance-draft/1`, and is refused in one sentence like any file of another schema, whatever it says
+of the rule. A file of this schema that holds no such field is rendered as a run that ignored the end token, and the
+protocol line of its screen says so.
 
 **The rate.** The decode rate of a request is its new tokens behind the first divided by the time from the host
 read of the first new token to the host read of its last step; the run's rate is formed from the median of that time
@@ -710,7 +712,9 @@ What a reader does with the end tokens while it forces a count -- decodes past o
 the token choice -- is not named by a cell, and it changes the tokens a request makes. So a result states it: per
 prompt, whether an end id is among the new ids and where (`stop`), read from the ids and from nothing else, and the
 reader of results says it in every row. Two results of one cell digest that differ there may have decoded under
-two rules: hold the stop before the figures.
+two rules: hold the stop before the figures. This program keeps the end tokens out of the token choice of the model
+while a count is forced, so a result of it holds no end id among the new ids of any prompt, and its performance
+reports name that rule in `protocol.stop_rule`.
 
 **The digests** are lower-case hex SHA-256.
 

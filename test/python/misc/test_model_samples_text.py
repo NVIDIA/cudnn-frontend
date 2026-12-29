@@ -2105,10 +2105,11 @@ def test_a_run_of_a_benchmark_card_with_draft_tokens_takes_the_count_and_the_lis
 def test_a_run_of_a_benchmark_card_reads_the_stop_with_the_end_ids_of_its_checkpoint(tmp_path, monkeypatch, capsys):
     """The stop of a card run is read from the new ids AND the end ids of the run's checkpoint: through ``main()``, on a
     checkpoint whose ``generation_config.json`` names two end ids -- the id behind the words and an id the cell's forced
-    tokens hold -- the read of every prompt is handed exactly those two, in the plain run and in the run with draft
-    tokens, and the ``stop`` of every prompt in the file of ``--dump-tokens`` is the read made here from the ids the
-    file holds: an end id among the forced tokens is said at the place of its first one.  (What a forced count does
-    with an end id it would choose is the loop's rule, not this read's: the test reads whatever ids the run made.)"""
+    tokens hold on a checkpoint that does not name it -- the read of every prompt is handed exactly those two, in the
+    plain run and in the run with draft tokens, and the ``stop`` of every prompt in the file of ``--dump-tokens`` is
+    the read made here from the ids the file holds.  The count of a cell is a forced count, so the loop keeps both ids
+    out of the model's token choice: the run's tokens are the other checkpoint's up to the place of that id and
+    another id there, and the stop of every prompt says that no end id is among its new ids."""
     import benchmark_card
 
     directory = _checkpoint_directory(tmp_path / "tiny-checkpoint", drafter=True)
@@ -2141,6 +2142,10 @@ def test_a_run_of_a_benchmark_card_reads_the_stop_with_the_end_ids_of_its_checkp
         said = [f"{prompt['id']} at new token {prompt['stop']['first_end_id_position']}" for prompt in dumped["benchmark_card"]["prompts"]]
         said = [line for line, stop in zip(said, stops) if stop["end_id_among_new_ids"]]
         assert dumped["benchmark_card"]["lines"][-1] == f"an end id among the new ids: {', '.join(said) if said else 'in no prompt'}"
+        # the forced count of the cell: neither end id is chosen -- the id of the other checkpoint's run is replaced where it stood
+        ids = dumped["runs"][1]["ids"][0]
+        assert ids[:place] == made[:place] and ids[place] != made[place], (cell_id, ids, made)
+        assert not set(ends) & {token for each in dumped["runs"] for token in each["ids"][0]} and not said, (cell_id, said)
 
 
 def test_a_count_of_a_cell_beyond_the_context_names_the_cell_and_no_flag_the_card_refuses(tmp_path, monkeypatch, capsys):

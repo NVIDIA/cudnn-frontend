@@ -1739,6 +1739,37 @@ def test_a_file_of_another_schema_is_refused_in_one_sentence(monkeypatch, tmp_pa
     assert refused([]) == refused({}) == refusal.format("None"), "and what is no report file at all"
 
 
+def test_a_report_of_the_schema_before_is_refused_whichever_rule_of_a_forced_count_it_names(monkeypatch, tmp_path):
+    """The schema before this one, ``model-sample-performance/7``, was written under both rules of a forced count: by a
+    run that ignored the end token (``protocol.stop_rule`` ``forced``) and by a run that kept the end tokens out of the
+    token choice.  This version reads neither file: the name decides, and ``perf.screen`` says so in one sentence on
+    one line that names both schemas, whatever the file says of the rule -- so a reader of one schema never prints the
+    protocol line of a file of the other.  This version's own file is rendered under either rule, with the words of
+    the rule the file names."""
+    from model_samples import perf
+
+    for name in ("ignored", "kept_out"):
+        (tmp_path / name).mkdir()
+    ignored, _, _, _ = _mode(monkeypatch, tmp_path / "ignored")
+    end = ignored.produced[0][2]
+    kept_out, _, _, _ = _mode(monkeypatch, tmp_path / "kept_out", real=True, eos=[end], ends=[end])
+    assert ignored.passed and kept_out.passed
+    refusal = "a report file of schema 'model-sample-performance/7' is not read by this version of the performance mode, "
+    refusal += "which reads and writes 'model-sample-performance/8'"
+    for name, rule, words in (
+        ("ignored", "forced", "end token ignored"),
+        ("kept_out", "forced, end tokens kept out of the token choice", "end tokens kept out"),
+    ):
+        data = json.loads((tmp_path / name / "report.json").read_text(encoding="utf-8"))
+        assert data["schema"] == perf.SCHEMA == "model-sample-performance/8" and data["protocol"]["stop_rule"] == rule
+        assert f"protocol    warm-up 2 steps | timed 6 steps x 2, {words} | launched from Python, not captured" in perf.screen(data), rule
+        before = _schema_7(data)  # the same run as the schema before wrote it: the rule's field as it is, no section of a benchmark card
+        assert (before["schema"], before["protocol"]["stop_rule"]) == ("model-sample-performance/7", rule) and "benchmark_card" not in before
+        with pytest.raises(ValueError) as said:  # a KeyError is not one: it would pass through and fail the test
+            perf.screen(before)
+        assert str(said.value) == refusal and "\n" not in str(said.value), rule
+
+
 def test_a_failed_check_prints_no_rate(monkeypatch, tmp_path):
     """A statement of the checks that does not hold: its FAIL on the line, the rate line says why no rate is printed, the
     reason stands in the record class, the file is written with the stamps, and the run does not pass.  A timed request
@@ -3069,7 +3100,10 @@ def test_perf_main_on_a_benchmark_card_on_cpu(monkeypatch, capsys, tmp_path):
     block = data["benchmark_card"]
     assert data["schema"] == "model-sample-performance/8" and data["checks"]["last_line"] == "[00] PASS" and data["checks"]["timed_requests"] == "PASS"
     protocol = data["protocol"]
-    assert (protocol["new_tokens_per_request"], protocol["timed_steps"], protocol["timed_requests"]) == (7, 6, 2) and protocol["stop_rule"].startswith("forced")
+    assert (protocol["new_tokens_per_request"], protocol["timed_steps"], protocol["timed_requests"]) == (7, 6, 2)
+    # the count of a cell is a forced count: the run says the one rule of such a run, in the file and on the protocol line of the screen
+    assert protocol["stop_rule"] == "forced, end tokens kept out of the token choice"
+    assert "protocol    warm-up 2 steps | timed 6 steps x 2, end tokens kept out | launched from Python, not captured" in lines
     assert (protocol["prompt"]["tokens"], protocol["prompt"]["source"]) == (3, "--benchmark-cell c, prompt nines"), "the cell's first prompt is the mode's"
     assert (block["file"], block["cell"], block["rounds"], block["statistic"]) == ("card.json", "c", 2, "median_of_medians")
     assert block["card_sha256"] == hashlib.sha256(card.read_bytes()).hexdigest() and block["protocol"]["new_tokens"] == 7
@@ -3114,9 +3148,11 @@ def test_perf_main_on_a_benchmark_card_on_cpu(monkeypatch, capsys, tmp_path):
 
 def test_perf_main_on_a_benchmark_card_reads_the_stop_with_the_end_ids_of_its_checkpoint(monkeypatch, capsys, tmp_path):
     """``main()`` with ``--perf`` on a card, on a checkpoint whose ``generation_config.json`` names two end ids: the id
-    behind the words and an id the cell's forced tokens hold.  The section of the report reads the stop of every prompt
-    with exactly those two -- the checkpoint's -- and states what an ordinary run of the same cell states, which is the
-    read made here from the ids that run dumped: an end id among the forced tokens at the place of its first one."""
+    behind the words and an id the cell's forced tokens hold on a checkpoint that does not name it.  The section of the
+    report reads the stop of every prompt with exactly those two -- the checkpoint's -- and states what an ordinary run
+    of the same cell states, which is the read made here from the ids that run dumped.  The count of a cell is a forced
+    count, so the run keeps both ids out of the token choice: its tokens are the other checkpoint's up to the place of
+    that id and another id there, and the stop of every prompt says that no end id is among its new ids."""
     import benchmark_card
 
     cell = {"prompts": ["nines", "pi"], "new_tokens": 7, "sampling": "greedy", "draft_tokens": 0, "draft_list": None, "statistic": "sum_of_spans"}
@@ -3140,6 +3176,10 @@ def test_perf_main_on_a_benchmark_card_reads_the_stop_with_the_end_ids_of_its_ch
     stops = [_stop_read(run["ids"][0], ends) for run in plain["runs"]]
     assert [prompt["stop"] for prompt in plain["benchmark_card"]["prompts"]] == stops
     assert len(handed) == 2 and all(sorted(given) == sorted(ends) for given in handed), handed
+    # the forced count of the cell: neither end id is chosen -- the id of the other checkpoint's run is replaced where it stood
+    kept_out = plain["runs"][1]["ids"][0]
+    assert kept_out[:place] == made[:place] and kept_out[place] != made[place] and not set(ends) & {token for run in plain["runs"] for token in run["ids"][0]}
+    assert not any(stop["end_id_among_new_ids"] for stop in stops) and plain["benchmark_card"]["lines"][-1] == "an end id among the new ids: in no prompt"
     del handed[:]
     mode = ["--model", str(ending), "--benchmark-card", str(card), "--benchmark-cell", "c", "--perf", "--perf-requests", "2", "--perf-warmup", "2"]
     code = sample.main([*mode, "--perf-report", "report.json"])
@@ -3149,7 +3189,7 @@ def test_perf_main_on_a_benchmark_card_reads_the_stop_with_the_end_ids_of_its_ch
     assert [
         prompt["stop"] for prompt in block["prompts"]
     ] == stops, "the mode's rounds made the ordinary run's tokens, and the stop is read with the same end ids"
-    assert block["lines"][-1] == plain["benchmark_card"]["lines"][-1] and block["lines"][-1].startswith("an end id among the new ids: ")
+    assert block["lines"][-1] == plain["benchmark_card"]["lines"][-1] == "an end id among the new ids: in no prompt"
 
 
 def test_perf_main_on_a_benchmark_card_holds_the_ids_every_request_ran_against_the_ids_it_recorded(monkeypatch, capsys, tmp_path):

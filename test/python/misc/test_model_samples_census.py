@@ -9194,6 +9194,11 @@ def test_the_performance_mode_with_draft_tokens_on_a_benchmark_card_to_its_last_
         "concurrency": 1,
     }
     assert (data["protocol"]["draft_tokens"], data["protocol"]["new_tokens"]) == (3, 11), "the mode's request is the cell's"
+    # the count of a cell is a forced count: the run says the one rule of such a run, in the file and on the protocol line of the screen,
+    # and the stop of every prompt, read from its new ids, holds no end id
+    assert data["protocol"]["stop_rule"] == "forced, end tokens kept out of the token choice"
+    assert "protocol    warm-up 5 new tokens | timed 11 new tokens x 2 requests, end tokens kept out" in lines
+    assert not any(prompt["stop"]["end_id_among_new_ids"] for prompt in block["prompts"]) and block["lines"][-1] == "an end id among the new ids: in no prompt"
     shown = [(prompt["id"], prompt["tokens"], prompt["ids_sha256"], prompt["chat_template_kwargs"]) for prompt in block["prompts"]]
     assert shown == [("nines", 3, _ids_digest([7, 9, 9]), {"enable_thinking": False}), ("pi", 5, _ids_digest([3, 1, 4, 1, 5]), {})]
     for prompt in block["prompts"]:
