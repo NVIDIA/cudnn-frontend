@@ -1300,10 +1300,12 @@ BF16_ENTRY = "cudnn.pygraph matmul of bf16 operands, numerical note BATCH_INVARI
 
 def _bf16_multiply(package, rows=None):
     """``fe_graph.MatmulBf16Graph`` on ``package``, on the CPU, where no device is made the current one.  The adapter that
-    owns it is a stand-in: the key of its row, and what it says of the installation's toolchain.  ``rows``: the rows of
-    the pass that adapter's plan was checked for, as its ``check_support`` states them; without them it is the
-    multiply of no plan."""
+    owns it is a stand-in, which a first use here hands to planning as the adapter does: the key of its row, and what
+    it says of the installation's toolchain.  ``rows``: the rows of the pass that adapter's plan was checked for, as
+    its ``check_support`` states them; without them it is the multiply of no plan."""
     from model_samples.providers import fe_graph
+
+    owner = types.SimpleNamespace(row=types.SimpleNamespace(key=BF16_KEY), _unmet=lambda: package.unmet)
 
     class OnAStandIn(fe_graph.MatmulBf16Graph):
         def _cudnn(self):
@@ -1312,7 +1314,10 @@ def _bf16_multiply(package, rows=None):
         def _on(self, device):
             return contextlib.nullcontext()
 
-    made = OnAStandIn(types.SimpleNamespace(row=types.SimpleNamespace(key=BF16_KEY), _unmet=lambda: package.unmet))
+        def first_use(self, device, rows, n, k):
+            return super().first_use(device, rows, n, k, owner)
+
+    made = OnAStandIn()
     if rows is not None:
         made.rows = rows
     return made

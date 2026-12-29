@@ -1229,6 +1229,11 @@ The two projections of a linear-attention layer of a pass run on a graph the sam
 - A cache of built graphs outlives the block that built them. A block that no plan had checked found a graph of its
   call's shape in the process and was served by it. A call is held to the rows of ITS plan, and a host test calls a
   block of another plan, and one of no plan, where the graph exists.
+- A part a block owns holds no reference back to the block. The bf16 multiply kept its adapter and the adapter kept
+  the multiply: a plan that was dropped left the block, and the rows its recurrence last returned, alive until a
+  cyclic collection ran. Hand the owner to the part's planning calls (`MatmulBf16Graph.first_use`); a call needs
+  nothing of it. Detector: a host test drops the plan with the cyclic collector off and reads weak references to
+  the block, its multiply and the rows it keeps.
 - An allowance of the kernel check that names every engine's family lets one engine's kernel pass in another
   engine's call. A call is held to the `engine` ids of its own row; what any engine may launch around its own is
   one id, and a test plants each engine's kernel in the other's call.

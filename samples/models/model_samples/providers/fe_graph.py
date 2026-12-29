@@ -347,16 +347,16 @@ class BuiltBf16(NamedTuple):
 
 class MatmulBf16Graph:
     """``y = matmul(activation, weight)`` on bf16 operands under the numerical note ``BATCH_INVARIANT``, built with
-    ``cudnn.pygraph`` for one row count and one weight shape; one ``execute`` per call.  ``block`` is the adapter this
-    multiply serves a part of: its row, its device facts and its options are what a sentence here names."""
+    ``cudnn.pygraph`` for one row count and one weight shape; one ``execute`` per call.  The adapter this multiply
+    serves a part of owns it, and the multiply holds no reference back to that adapter: planning (``build``,
+    ``first_use``) is handed it as ``owner``, for the row and the installation a sentence there names, and a call
+    needs nothing of it.  So an adapter and what it keeps -- the rows its recurrence last returned -- are freed
+    with the plan that held them, by reference count."""
 
     entry = "cudnn.pygraph matmul of bf16 operands, numerical note BATCH_INVARIANT"
     #: the rows of the pass the owning adapter's plan was checked for, as that adapter states them (its ``check_support``): a
     #: call is held to them, whatever graphs the process keeps.  None, and this is the multiply of no plan: it serves no call
     rows = None
-
-    def __init__(self, block):
-        self.block = block
 
     def _cudnn(self):
         import cudnn  # before torch in a sample's own imports; here torch is already loaded by the sample
@@ -383,9 +383,9 @@ class MatmulBf16Graph:
                 "install from the checkout (see README)"
             )
 
-    def build(self, device, rows: int, n: int, k: int) -> BuiltBf16:
+    def build(self, device, rows: int, n: int, k: int, owner) -> BuiltBf16:
         """The graph of ``rows`` rows by a weight ``n`` x ``k`` on ``device``: declared, planned under the note and held
-        to the engine's name -- once per process."""
+        to the engine's name -- once per process.  ``owner`` is the adapter whose row a plan on another engine names."""
         import torch
 
         device = torch.device(device)
@@ -405,26 +405,26 @@ class MatmulBf16Graph:
                 if engine != ENGINE:
                     raise OtherEngine(
                         f"the bf16 graph of {rows} rows x weight {n} x {k} is planned on {engine or 'a plan that states no engine of the package'} "
-                        f"under the note BATCH_INVARIANT; the row of {self.block.row.key} is held to {ENGINE}"
+                        f"under the note BATCH_INVARIANT; the row of {owner.row.key} is held to {ENGINE}"
                     )
                 workspace = torch.empty(int(graph.get_workspace_size()), dtype=torch.uint8, device=device)
             _BF16_GRAPHS[key] = BuiltBf16(graph, activation, weight, out, workspace, engine)
         return _BF16_GRAPHS[key]
 
-    def first_use(self, device, rows: int, n: int, k: int) -> None:
+    def first_use(self, device, rows: int, n: int, k: int, owner) -> None:
         """While the plan is resolved: build the graph (a build takes no operand).  The engine builds its kernel there
         and gates the installed toolchain: a ``NotImplementedError`` (a SKIP) where the installation does not meet a
-        requirement the owning adapter can name (``_unmet``) or plans the graph on another engine; a ``ValueError``
-        (an ERROR) for any other decline -- the row then names rows or widths the engine does not serve."""
+        requirement the owning adapter ``owner`` can name (``_unmet``) or plans the graph on another engine; a
+        ``ValueError`` (an ERROR) for any other decline -- the row then names rows or widths the engine does not serve."""
         try:
-            self.build(device, rows, n, k)
+            self.build(device, rows, n, k, owner)
         except OtherEngine:
             raise
         except self.declines() as error:
-            if self.block._unmet():
+            if owner._unmet():
                 raise NotImplementedError(f"{self.entry} declines this installation at its first use: {error}") from None
             raise ValueError(
-                f"the provider table is wrong: the row of {self.block.row.key} names {rows} rows x weight {n} x {k} for its bf16 multiply, and no "
+                f"the provider table is wrong: the row of {owner.row.key} names {rows} rows x weight {n} x {k} for its bf16 multiply, and no "
                 f"plan under the note BATCH_INVARIANT serves that graph: {error}"
             ) from None
 
@@ -482,7 +482,7 @@ class GdnPromptGraphGatesBlock(GdnPromptEntriesBlock):
 
     def _gates(self) -> MatmulBf16Graph:
         if self._multiply is None:
-            self._multiply = MatmulBf16Graph(self)
+            self._multiply = MatmulBf16Graph()
         return self._multiply
 
     def _installed(self) -> None:
@@ -500,7 +500,7 @@ class GdnPromptGraphGatesBlock(GdnPromptEntriesBlock):
 
         if self.facts.total_bytes and "device" in self.options and torch.device(self.options["device"]).type in self.first_use_devices:
             g = self.model.geometry
-            self._gates().first_use(self.options["device"], sequences * tokens, 2 * g.la_value_heads, g.hidden)
+            self._gates().first_use(self.options["device"], sequences * tokens, 2 * g.la_value_heads, g.hidden, self)
         super().first_use(sequences, tokens)
 
     def _logits(self, hidden, p, sequences: int, tokens: int):

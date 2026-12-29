@@ -25,7 +25,8 @@ arithmetic -- which the GPU cells of ``test/python/linear_attention/frost`` judg
 * the row above it (``...+fe.batch_invariant_matmul_bf16``), the default of a pass where it serves: the same three
   entries with the gate values from ONE call of the bf16 multiply of a graph the sample builds, and the queries, keys
   and values handed to the recurrence as columns of the conv's rows where they stand; its line ``gate values`` in the
-  band of that multiply, seen passing one bf16 unit off and failing two units off, on a NaN and on an inf.
+  band of that multiply, seen passing one bf16 unit off and failing two units off, on a NaN and on an inf;
+* a plan that is dropped: the block of that row, its multiply and the rows it keeps are freed by reference count.
 
 No GPU, no weights on disk, no profiler."""
 
@@ -162,7 +163,7 @@ class _Multiply:
     def __init__(self, calls=None, spoil=None, acc=torch.float64):
         self.calls, self.spoil, self.acc, self.built = calls, spoil, acc, []
 
-    def first_use(self, device, rows, n, k):
+    def first_use(self, device, rows, n, k, owner):
         self.built.append((rows, n, k))
 
     def __call__(self, activation, weight):
@@ -1251,7 +1252,7 @@ def test_a_plan_on_a_device_has_the_multiply_build_its_graph_before_the_blocks_f
     order = []
 
     class Ordered(_Multiply):
-        def first_use(self, device, rows, n, k):
+        def first_use(self, device, rows, n, k, owner):
             order.append(("build", str(device), rows, n, k))
 
         def __call__(self, activation, weight):
@@ -1450,7 +1451,7 @@ def test_a_block_of_the_row_is_held_to_the_rows_of_its_plan_where_the_graph_of_a
         class WithItsMultiply(cls):  # the stand-ins of the three entries; the multiply is the adapter's own, on the stand-in package
             def _gates(self):
                 if self._multiply is None:
-                    self._multiply = OnAStandIn(self)
+                    self._multiply = OnAStandIn()
                 return self._multiply
 
         def block(facts, plan=None):
@@ -1474,6 +1475,55 @@ def test_a_block_of_the_row_is_held_to_the_rows_of_its_plan_where_the_graph_of_a
         with pytest.raises(ValueError, match=said.format("a pass of 8 rows", 8)):
             other(*other._scratch(2, 4))  # its own rows: no first use built that graph, and a call builds none
         assert package.handed == [(140, shape[1])] * 2 and list(fe_graph._BF16_GRAPHS) == [("cpu", 140, *shape)], "no refused call launched or built a graph"
+
+
+def test_a_dropped_plan_frees_the_block_of_the_row_and_the_rows_it_keeps_without_a_cyclic_collection(monkeypatch):
+    """A plan owns its blocks; the block of this row owns its bf16 multiply and keeps the rows its recurrence last
+    returned until a later call replaces them (``release`` leaves them) -- ``[rows, V, D]`` bf16 on the device of the
+    pass.  Nothing the block owns refers back to it, so a plan that is dropped frees the block, its multiply and
+    those rows by reference count: with the interpreter's cyclic collector off, a weak reference to each is dead as
+    soon as the plan is gone.  The block here makes its multiply itself, as it does in a run, on a stand-in package."""
+    import gc
+    import weakref
+
+    from model_samples import blocks
+    from model_samples.providers import fe_graph
+    from model_samples.qwen_dense import configs
+
+    package = _graph_package()
+
+    class OnAStandIn(fe_graph.MatmulBf16Graph):
+        def _cudnn(self):
+            return package
+
+        def _on(self, device):
+            return contextlib.nullcontext()
+
+    monkeypatch.setattr(fe_graph, "_BF16_GRAPHS", {})  # the cache of the process: this cell starts with none and leaves none
+    monkeypatch.setattr(fe_graph, "MatmulBf16Graph", OnAStandIn)  # what the adapter's own ``_gates`` makes
+    row = next(row for row in configs.PROMPT_PROVIDERS[BLOCK] if row.key == GATES)
+    facts = dataclasses.replace(blocks.DeviceFacts((10, 0)), total_bytes=1 << 30)
+    with _the_entries_are(key=GATES) as cls:
+
+        class WithItsMultiply(cls):  # the stand-ins of the three entries; the multiply is made and kept by the adapter's own statement
+            _gates = fe_graph.GdnPromptGraphGatesBlock._gates
+
+        made = WithItsMultiply(row, _tiny_model(), facts, {"device": "cpu"})
+        made.check_support(2, 70)
+        plan = blocks.Plan({BLOCK: made}, {BLOCK: row}, {}, facts, 2, 70, "reference", None, "this cell")
+        plan.first_use()  # the graph of the plan's rows, then the block's call on scratch operands: it keeps what the recurrence returned
+        assert type(made._multiply) is OnAStandIn and package.handed == [(140, made.model.geometry.hidden)] and made.rows is not None
+        held = {"the block": weakref.ref(made), "its multiply": weakref.ref(made._multiply), "the rows it keeps": weakref.ref(made.rows)}
+        del made
+        collecting = gc.isenabled()
+        gc.disable()  # held until the references are read: no collection of the interpreter can free a cycle in between
+        try:
+            del plan
+            alive = [name for name, reference in held.items() if reference() is not None]
+        finally:
+            if collecting:
+                gc.enable()
+    assert not alive, f"alive behind the plan with no cyclic collection made: {alive}"
 
 
 def _every_value_one_step(values):
