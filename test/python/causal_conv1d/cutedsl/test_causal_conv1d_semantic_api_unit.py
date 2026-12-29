@@ -828,7 +828,21 @@ def _zero_tensors_like(tensor):
     return zeros
 
 
-@pytest.mark.parametrize("operand", ["x-pitched", "x-contiguous", "weight", "bias", "cu_seqlens", "x-pitched-zero-tensor"])
+@pytest.mark.parametrize(
+    "operand",
+    [
+        "x-pitched",
+        "x-contiguous",
+        "weight",
+        "bias",
+        "cu_seqlens",
+        "x-pitched-zero-tensor",
+        "x-contiguous-zero-tensor",
+        "weight-zero-tensor",
+        "bias-zero-tensor",
+        "cu_seqlens-zero-tensor",
+    ],
+)
 def test_a_lazy_negative_view_stays_off_the_native_route(monkeypatch, operand):
     """The native route hands the kernel storage, and a lazy negative view (``Tensor.is_neg()``) stores the negation of its
     values while it keeps the layout, the pitch and the alignment of the tensor it views. A zero tensor
