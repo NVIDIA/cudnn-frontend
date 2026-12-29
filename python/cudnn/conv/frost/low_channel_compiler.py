@@ -8,7 +8,7 @@ import importlib
 from math import prod
 from pathlib import Path
 
-from .low_channel_configs import MODULES, SELECTOR, native_settings
+from .low_channel_configs import SELECTOR, kernel_spec
 
 
 def compile_low_channel(facts, config):
@@ -19,7 +19,8 @@ def compile_low_channel(facts, config):
     from cudnn.frost.compiled_cache import compile_cached
 
     SELECTOR.validate(facts, config)
-    module = importlib.import_module("cudnn.conv.frost.low_channel." + MODULES[config.variant])
+    name, settings = kernel_spec(config)
+    module = importlib.import_module("cudnn.conv.frost.low_channel." + name)
     n, ci, hi, wi = facts.image.dim
     _, co, ho, wo = facts.output.dim
     shape = (n, hi, wi, ci, co, ho, wo, *facts.weight.dim[2:], *facts.stride, *facts.pre_padding, 1, facts.bias is not None, 0, facts.relu)
@@ -33,7 +34,6 @@ def compile_low_channel(facts, config):
         helper = importlib.import_module("cudnn.frost.tile_dsl.mma")
         sources += Path(helper.__file__).read_bytes()
     source = hashlib.sha256(sources).hexdigest()
-    settings = native_settings(config)
     key = repr(("conv_low_channel", source, facts.device_cc, shape, config, settings, tuple((t.dim, t.stride, t.data_type.name) for t in facts.bindings)))
     compiled = compile_cached(module.Conv(shape, *settings), x, w, bias, None, y, driver.CUstream(0), cache_key=key, options="--enable-tvm-ffi")
 

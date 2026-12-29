@@ -70,14 +70,17 @@ def _variant(number):
 SCHEMA = ConfigSchema(tuple(_variant(number) for number in MODULES))
 
 
-def native_settings(config):
+def kernel_spec(config):
     """Translate public tile extents to the selected kernel's constructor ABI."""
     if config.variant < 5:
         wm, wn = config.get("warps_m"), config.get("warps_n")
         settings = (wm, wn, config.get("tile_n") // (8 * wn), config.get("tile_m") // (16 * wm))
-        return settings + (config.get("stages"),) if config.variant == 4 else settings
-    bk, mt = config.get("tile_k") // 2, config.get("tile_m") // 128
-    return bk, mt, config.get("tile_n"), bool(config.get("row")), 0
+        if config.variant == 4:
+            settings += (config.get("stages"),)
+    else:
+        bk, mt = config.get("tile_k") // 2, config.get("tile_m") // 128
+        settings = (bk, mt, config.get("tile_n"), bool(config.get("row")), 0)
+    return MODULES[config.variant], settings
 
 
 def require_supported(facts):
