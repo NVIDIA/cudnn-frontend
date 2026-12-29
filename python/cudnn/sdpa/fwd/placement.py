@@ -1286,11 +1286,19 @@ THD_Q1_BEHIND_FAST_BACKEND = (
 # Per device, the shortest cache from which a split one-row D64 / D128 launch still leads such an engine: a two-way split of an 8-tile
 # cache runs about twice eng8's time.
 THD_Q1_FAST_BACKEND_SPLIT_MIN_KV = {(10, 0): 1753}
-# The first backend whose eng10 finalizes these graphs on cc 10.0. Earlier ones rank eng10 first, then fail it and run eng8, so the
-# lead engine alone does not say which runs.
+# The first backend whose eng10 finalizes these graphs on cc 10.0 / 10.3. Earlier ones rank eng10 first, then fail it and run eng8,
+# so the lead engine alone does not say which runs.
 THD_Q1_ENG10_RUNS_SINCE = 92800
-# Behind the eng8 an older backend runs in place of eng10 (THD_Q1_ENG10_RUNS_SINCE), FROST's unsplit D64 GQA / MHA launch keeps its lead.
-THD_Q1_BEHIND_UNRUN_ENG10 = (((10, 0), 64, "gqa_unpacked"), ((10, 0), 128, "gqa"), ((10, 0), 128, "mha"))
+# The classes whose unsplit launch trails that older eng8. On cc 10.3 it is slower than 9.30.0.39's for D64 GQA / MHA, which keep FROST.
+THD_Q1_BEHIND_UNRUN_ENG10 = (
+    ((10, 0), 64, "gqa"),
+    ((10, 0), 64, "gqa_unpacked"),
+    ((10, 0), 64, "mha"),
+    ((10, 0), 128, "gqa"),
+    ((10, 0), 128, "mha"),
+    ((10, 3), 64, "gqa_unpacked"),
+    ((10, 3), 128, "gqa"),
+)
 
 
 def _thd_q1_class_keys(classes):
@@ -1304,6 +1312,7 @@ def _thd_q1_class_keys(classes):
 
 THD_Q1_BEHIND_FAST_BACKEND_KEYS = _thd_q1_class_keys(THD_Q1_BEHIND_FAST_BACKEND)
 THD_Q1_BEHIND_UNRUN_ENG10_KEYS = _thd_q1_class_keys(THD_Q1_BEHIND_UNRUN_ENG10)
+THD_Q1_ENG10_UNRUN_CCS = frozenset(cc for cc, _, _ in THD_Q1_BEHIND_UNRUN_ENG10)
 # Bounded THD (shape overrides) behind the backend's engine 9: that engine pays ~0.18 us per DECLARED batch entry whatever the
 # live batch (a per-CTA prologue), FROST's multi-Q owner does not. From this declared batch FROST leads.
 SM90_THD_OVERRIDE_LEAD_MIN_DECL_B = 256
@@ -3021,9 +3030,9 @@ def _sm100_paged_unpacked_behind_fast_backend(facts) -> bool:
 
 
 def _thd_q1_behind_fast_backend(facts) -> bool:
-    """A native nonpaged THD graph with one query row behind a backend engine in THD_Q1_FAST_BACKEND_ENGINES, or on cc 10.0 behind an
-    eng10 the backend cannot run (before THD_Q1_ENG10_RUNS_SINCE, where it runs eng8). A launch its row splits
-    over KV (``placement_table._sm100_thd_split``) trails below THD_Q1_FAST_BACKEND_SPLIT_MIN_KV, and at any length when only the
+    """A native nonpaged THD graph with one query row behind a backend engine in THD_Q1_FAST_BACKEND_ENGINES, or behind an eng10 the
+    backend cannot run (THD_Q1_ENG10_UNRUN_CCS before THD_Q1_ENG10_RUNS_SINCE, where it runs eng8). A launch its row splits over KV
+    (``placement_table._sm100_thd_split``) trails below THD_Q1_FAST_BACKEND_SPLIT_MIN_KV, and at any length when only the
     short-cache halving split it (``heuristics.sm100_q1_short_kv_split``: two halves of fewer than eight KV tiles on an overfull or
     short launch, still behind such an engine); an unsplit one trails in the classes of THD_Q1_BEHIND_FAST_BACKEND_KEYS
     (THD_Q1_BEHIND_UNRUN_ENG10_KEYS behind the unrun eng10)."""
@@ -3031,7 +3040,7 @@ def _thd_q1_behind_fast_backend(facts) -> bool:
     row = THD_Q1_FAST_BACKEND_ROWS.get(cc)
     if row is None or facts.s_q != 1 or not facts.thd or facts.has_paged_kv:
         return False
-    runs_eng8 = cc == (10, 0) and facts.backend_lead_engine == 10 and cudnn.backend_version() < THD_Q1_ENG10_RUNS_SINCE
+    runs_eng8 = cc in THD_Q1_ENG10_UNRUN_CCS and facts.backend_lead_engine == 10 and cudnn.backend_version() < THD_Q1_ENG10_RUNS_SINCE
     if facts.backend_lead_engine not in THD_Q1_FAST_BACKEND_ENGINES and not runs_eng8:
         return False
     from cudnn.sdpa import placement_table

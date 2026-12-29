@@ -71,6 +71,8 @@ class Geometry:
     pdl_release_ctas: int = 0
     # CTAs per SM the 32-column unit is built for (d128_wide_resident_ctas; 0 = the tile's default).
     resident_ctas: int = 0
+    # The 64-row body's CTAs are persistent (persist_fields).
+    persist: bool = False
 
     def canonical_knobs(self, knobs):
         return replace(
@@ -94,6 +96,7 @@ class Geometry:
             decode_live_columns=self.live_columns,
             decode_pdl_release_ctas=self.pdl_release_ctas,
             decode_resident_ctas=self.resident_ctas,
+            decode_persist=int(self.persist),
         )
         return TemplateParamsDecode(**values)
 
@@ -288,3 +291,25 @@ def pdl_fields(facts, knobs, live_columns: int) -> dict:
 
 
 PDL_WIDE_KEYS = 2048
+
+
+# The 64-row body persists when its grid runs more than PERSIST_WAVES waves of one-CTA-per-SM units, each of at most
+# PERSIST_MAX_TILES KV tiles.
+PERSIST_WAVES = 2
+PERSIST_MAX_TILES = 16
+
+
+def persist_fields(facts, knobs, geometry) -> dict:
+    """Whether the 64-row body's CTAs are persistent: each runs its launch unit, then the units cluster launch control hands it,
+    so the next unit's loads overlap the current unit's epilogue and no CTA is relaunched. The body holds one CTA per SM, so
+    this pays when the grid runs more than PERSIST_WAVES waves of the device's SMs and each unit is short (at most
+    PERSIST_MAX_TILES KV tiles of the declared length). The cluster-launch-control path costs every launch, whether or not it
+    requests a unit, so other grids, the in-launch reduction (whose cluster runs its launch unit only) and the 16- and 32-column
+    tiles build without it."""
+    if geometry.decode_q_tile != 64 or knobs.cluster_reduce or not facts.device_sm_count:
+        return dict(persist=False)
+    split = knobs.split_kv or 1
+    group = facts.h_q // facts.h_kv if knobs.pack_gqa else 1
+    ctas = d128_launch_units(facts.b, facts.h_q, group, facts.s_q, geometry.decode_q_tile) * split
+    unit_tiles = -(-facts.s_kv // (split * 128))
+    return dict(persist=ctas > PERSIST_WAVES * facts.device_sm_count and unit_tiles <= PERSIST_MAX_TILES)

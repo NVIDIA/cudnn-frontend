@@ -6945,6 +6945,9 @@ def lower_dsl_prefill(
             # whether the split's partials are reduced inside the launch (one launch) or by the separate pass
             cluster_reduce=bool(getattr(api, "_cluster_combine", False)),
         )
+        if hasattr(selected_kernel, "persist"):
+            # a selection that chooses persistent CTAs (the FP8 swap-AB 64-row body): whether the compiled kernel has them
+            implementation_config["persistent"] = bool(getattr(params, "decode_persist", 0))
         # A kernel whose in-launch reduction is the plan's CLUSTER_K_REDUCE knob must have compiled the selected form.
         reduce_by_knob = bool(getattr(kernel_module, "CLUSTER_COMBINE_BY_KNOB", False))
         if (
@@ -6958,6 +6961,7 @@ def lower_dsl_prefill(
             or (not getattr(params, "runtime_split", False) and params.split_kv != knobs.split_kv)
             or bool(params.pack_gqa) != bool(knobs.pack_gqa)
             or (reduce_by_knob and implementation_config["cluster_reduce"] != bool(knobs.cluster_reduce))
+            or implementation_config.get("persistent", False) != bool(getattr(selected_kernel, "persist", False))
         ):
             raise RuntimeError(f"{spec.name}: compiled implementation disagrees with the selected configuration: {implementation_config}")
 
