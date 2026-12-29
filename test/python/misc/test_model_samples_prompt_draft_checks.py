@@ -1161,6 +1161,19 @@ def test_the_performance_mode_with_draft_tokens_names_the_route_and_what_fed_the
     chains = {"kernels": [], "copies": [], "chains": ["attention.prompt"]}
     assert perf_draft.passes_reasons(chains, ["draft.projection"]) == [perf.PASS_FALLBACK_ROWS, perf_draft.WRITE_FALLBACK_ROWS]
     assert perf_draft.passes_reasons({"kernels": ["attention.prompt"], "copies": [], "chains": []}, []) == [] == perf_draft.passes_reasons(None, [])
+    # ... and one for a block of a pass on an interim row: a kernel row, so the reason of the fallback rows is not its reason
+    stood_in = {"kernels": ["attention.prompt", "mlp.gate_up"], "copies": [], "chains": [], "interim": ["mlp.gate_up"]}
+    assert perf_draft.passes_reasons(stood_in, []) == [perf.PASS_INTERIM_ROWS]
+    every = [perf.PASS_FALLBACK_ROWS, perf.PASS_INTERIM_ROWS, perf_draft.WRITE_FALLBACK_ROWS]
+    assert perf_draft.passes_reasons({**stood_in, "chains": ["mlp.down"]}, ["draft.projection"]) == every
+    # the screen is the file's: with a kernel under every block of the pass and of the call, the line keeps its last words while a row is an interim row
+    on_kernels = json.loads(report.read_text())
+    on_kernels["protocol"]["prompt"].update(pass_blocks=stood_in, drafter_call_fallbacks=[])
+    as_interim = " ".join(" ".join(perf_draft.screen(on_kernels)).split())
+    served = "of a pass a kernel serves attention.prompt, mlp.gate_up"
+    assert f"the drafter called once behind every pass; {served}; of them on an interim row: mlp.gate_up; not a time to first token of record)" in as_interim
+    on_kernels["protocol"]["prompt"]["pass_blocks"] = {kind: labels for kind, labels in stood_in.items() if kind != "interim"}
+    assert f"the drafter called once behind every pass; {served})" in " ".join(" ".join(perf_draft.screen(on_kernels)).split())
     assert perf_draft.write_fallbacks(session, [(0, 1)]) == [] and perf_draft.write_fallbacks(session, [(0, 64), (64, 64)]) == prompt["drafter_call_fallbacks"]
 
 

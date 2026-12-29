@@ -386,6 +386,9 @@ Tuple unpacking order is: `(c_tensor, d_tensor, amax_tensor, post_rht_amax_tenso
 - `m_aligned` must be `256`.
 - `expert_cnt` must be `<= 1024`.
 - The kernel requires SM100+.
+- On SM107 the kernel uses two disjoint accumulator stages for every `glu_layout` when they fit in the
+  576-column TMEM allocation. A 256-column tile uses 512 accumulator columns and 48 scale columns
+  (64 with `use_tmem_post_rht_amax=True`). SM100/SM103 keep the overlapping accumulator in 512 columns.
 - `tanh_clamp_scale` requires `act_func="srelu"`.
 - `tanh_clamp_scale`, `rht_sign_mask` and `use_tmem_post_rht_amax` are not supported on the JAX block-scaled path.
 

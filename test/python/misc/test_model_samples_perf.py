@@ -699,6 +699,27 @@ def test_the_mode_on_route_prompt_pass_times_the_route_and_holds_its_passes(monk
     mixed["protocol"]["prompt"]["pass_blocks"] = {"kernels": chains, "copies": [], "chains": []}
     assert first_token(perf.screen(mixed)).endswith(f"(route prompt-pass: 1 pass, 26 tokens; of a pass a kernel serves {', '.join(chains)})")
     assert perf.passes_reason(mixed["protocol"]["prompt"]["pass_blocks"]) == "" and perf.passes_reason(one) == perf.PASS_FALLBACK_ROWS
+    assert perf.interim_reason(mixed["protocol"]["prompt"]["pass_blocks"]) == perf.interim_reason(one) == perf.interim_reason(None) == ""
+    # ... and with a kernel row for every block of which one is an interim row: the line names that block and keeps its last words
+    stood_in = {"kernels": chains, "copies": [], "chains": [], "interim": chains[1:2]}
+    mixed["protocol"]["prompt"]["pass_blocks"] = stood_in
+    named = f"of a pass a kernel serves {', '.join(chains)}; of them on an interim row: {chains[1]}"
+    assert first_token(perf.screen(mixed)).endswith(f"(route prompt-pass: 1 pass, 26 tokens; {named}{caveat}")
+    assert perf.passes_reason(stood_in) == "" and perf.interim_reason(stood_in) == perf.PASS_INTERIM_ROWS == "blocks of a prompt pass on interim rows"
+    # a run whose pass has such a row: no block of the pass on a fallback row, and the run says of itself that its time is no figure of record
+    # -- on its screen, in its file and in the reasons of its class
+    with monkeypatch.context() as patched:
+        patched.setattr(loop, "served_by", lambda plan: stood_in if plan is planned.get(26) else served_by(plan))
+        patched.setattr(loop.Session, "pass_plan", pass_plan)
+        code = sample.main([*arguments, "--perf-report", "interim.json"])
+    shown = capsys.readouterr().err.splitlines()
+    assert code == 0 and shown[-1] == "[00] PASS", "\n".join(shown[-12:])
+    interim = json.loads((tmp_path / "interim.json").read_text())
+    assert interim["protocol"]["prompt"]["pass_blocks"] == stood_in and interim["record"]["class"] == "orientation", interim["record"]
+    assert interim["record"]["reasons"][-1] == perf.PASS_INTERIM_ROWS and perf.PASS_FALLBACK_ROWS not in interim["record"]["reasons"], interim["record"]
+    assert first_token(shown[shown.index("cuDNN Frontend model sample: decode performance report") :]).endswith(
+        f" ms for a 26-token prompt (route prompt-pass: 1 pass, 26 tokens; {named}{caveat}"
+    )
 
     # a prompt of one token: a decode step, no pass -- the pass check judged nothing, and neither the screen nor the file calls that a PASS
     model_samples = importlib.import_module("model_samples")

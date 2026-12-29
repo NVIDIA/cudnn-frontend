@@ -53,7 +53,8 @@ is the rate of this run's tokens.
 behind every pass and for one pass in front of every part but the first.  The line before the load, the screen
 and the file name the route, the parts and what served the blocks of the passes (``protocol.prompt``), and the
 definition of the time to first token is the route's.  While a block of a pass or of the drafter's call behind
-it is on a fallback row -- the call runs on reference chains alone -- that time is no figure of record: the
+it is on a fallback row -- the call runs on reference chains alone -- or a block of a pass is on an interim row,
+that time is no figure of record: the
 record class is ``orientation`` with the reasons (``passes_reasons``), and the screen says so beside the time.
 """
 
@@ -69,7 +70,7 @@ from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from . import observe, perf, tie_out
-from .loop import PROMPT_PASS, fed_counts, fed_text, parts_text, pass_blocks_text, pass_fallbacks
+from .loop import PROMPT_PASS, fed_counts, fed_text, parts_text, pass_blocks_text, pass_fallbacks, pass_interim
 from .timing import now
 
 SCHEMA = "model-sample-performance-draft/1"
@@ -154,9 +155,10 @@ def write_fallbacks(session, parts: Sequence[tuple]) -> List[str]:
 def passes_reasons(blocks, written: Sequence[str]) -> List[str]:
     """The ``passes`` condition of ``perf.record_class`` for a run with draft tokens: ``blocks`` the blocks of its passes by
     what served them (``Session.fed_blocks``; ``None`` on route ``decode-step``), ``written`` the blocks of the drafter's
-    call behind them on a fallback row (``write_fallbacks``).  One reason for each of the two that has such a block;
-    none once a kernel row serves every block of both, and on route ``decode-step``."""
-    reasons = [perf.passes_reason(blocks), WRITE_FALLBACK_ROWS if written else ""]
+    call behind them on a fallback row (``write_fallbacks``).  One reason for each of the two that has such a block, and
+    the plain mode's for a block of a pass on an interim row (``perf.interim_reason``);
+    none once a kernel row that is no interim serves every block of both, and on route ``decode-step``."""
+    reasons = [perf.passes_reason(blocks), perf.interim_reason(blocks), WRITE_FALLBACK_ROWS if written else ""]
     return [reason for reason in reasons if reason]
 
 
@@ -353,7 +355,7 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
         route = f"(route {PROMPT_PASS}: {fed if fed == fed_as else f'{fed}, {fed_as}'}, the drafter called once behind every pass; {pass_blocks_text(blocks)}"
         if written:  # while the call runs on reference chains
             route += f"; a reference chain serves {len(written)} block{'s' if len(written) != 1 else ''} of the drafter's call"
-        route += "; not a time to first token of record)" if pass_fallbacks(blocks) or written else ")"
+        route += "; not a time to first token of record)" if pass_fallbacks(blocks) or pass_interim(blocks) or written else ")"
     lines += wrapped("time to first token", f"{prefix}{stats['time_to_first_token']['value']:.1f}  ms for a {prompt}-token prompt {route}")
     lines += wrapped("plain decode", data["plain_decode"])
     if unwritten:
@@ -540,7 +542,7 @@ def run(
                 "passes": fed_counts(parts)[0] if routed else 0,  # the prompt passes that feed the prompt of a request: none on route decode-step
                 "decode_steps": fed_counts(parts)[1] if routed else int(prompt.numel()),  # and the decode steps: every token on route decode-step
                 "parts": parts_text(parts) if routed else None,  # of a prompt fed in prompt passes: a part of two tokens or more is one pass
-                "pass_blocks": pass_blocks,  # ... the blocks of its passes by what served them (kernels, copies, chains)
+                "pass_blocks": pass_blocks,  # ... the blocks of its passes by what served them (kernels, copies, chains; interim where a kernel row is one)
                 # the drafter over the prompt: its passes -- in front of every prompt token but the first, on route prompt-pass in front of
                 # every part but the first -- and, on that route, its calls behind the passes with their blocks on a fallback row
                 "drafter_passes": (len(parts) if routed else int(prompt.numel())) - 1,

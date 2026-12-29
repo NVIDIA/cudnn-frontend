@@ -1394,6 +1394,16 @@ def frost_gdn_verify_fused(
 frost_gdn_verify_fused.set_name_prefix("cudnn")
 
 
+# A flat operand's extent as the kernel sees it. The kernel addresses by element and never reads a length, so a static extent keeps
+# the length out of the kernel's parameters: a dynamic one costs ~1% of kernel time (#4039).
+FLAT_EXTENT = (1 << 31) - 1
+
+
+def _pointer_only(t):
+    """``t``'s pointer behind the static :data:`FLAT_EXTENT`, so one kernel serves every pool size."""
+    return None if t is None else cute.make_tensor(t.iterator, cute.make_layout(FLAT_EXTENT))
+
+
 @cute.jit
 def launch(
     cfg: cutlass.Constexpr,
@@ -1432,6 +1442,9 @@ def launch(
     threads; ``MIN_CTAS_PER_SM`` sets ptxas's register cap (1 -> 255, 2 -> 128) and ``CTAS_PER_SM`` the shared-memory cap.  ``raw`` / ``convout`` / ``baout`` are the DEBUG
     dumps: ``None`` unless ``cfg.DEBUG`` -- the DSL specializes on ``None`` and the slots are compiled out (every use sits under the
     DEBUG constexpr), never bound to an allocation."""
+    qkv, z, hidden, baweight, al, dt, state, indices, cu, accepted, w, scale, counts, out, qout, cs, cw, raw, convout, baout = (
+        _pointer_only(t) for t in (qkv, z, hidden, baweight, al, dt, state, indices, cu, accepted, w, scale, counts, out, qout, cs, cw, raw, convout, baout)
+    )
     kernel = frost_gdn_verify_fused(
         cfg, qkv, z, hidden, baweight, al, dt, state, indices, cu, accepted, w, scale, counts, out, qout, cs, cw, raw, convout, baout,
         XS, ZS, SS, IS, CSS, CST, EPS, T,

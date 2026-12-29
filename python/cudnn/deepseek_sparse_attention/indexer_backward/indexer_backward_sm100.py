@@ -119,7 +119,7 @@ from cutlass.utils.blackwell_helpers import (
 import cutlass.utils.blackwell_helpers as sm100_utils_basic
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator
 
-from cudnn.deepseek_sparse_attention.utils.compiler import compile_options
+from cudnn.deepseek_sparse_attention.utils.compiler import compile_options, gpu_arch_flag
 from cudnn.deepseek_sparse_attention.utils.copy import cpasync_reduce_bulk_add_f32, red_global_add_f32x4
 
 mul_packed_f32x2 = partial(cute.arch.mul_packed_f32x2, rnd="rn")
@@ -3655,7 +3655,9 @@ class ScoreGradSm100:
 
 def _compile_score_grad(topk: int, zero_dk_f32: bool):
     """Compile (or reuse) kernel 1 for one top-k width, from fake operands only (R11)."""
-    compile_key = (topk, zero_dk_f32)
+    gpu_arch = gpu_arch_flag()
+    # The compiled object targets this arch (--gpu-arch); a process driving two parts must not share it.
+    compile_key = (gpu_arch, topk, zero_dk_f32)
     if compile_key not in _score_grad_cute_cache:
         from cudnn.deepseek_sparse_attention.utils.tensor_conversion import fake_cute_tensor
 
@@ -3675,7 +3677,7 @@ def _compile_score_grad(topk: int, zero_dk_f32: bool):
             dk_arg,
             cutlass.Float32(1.0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
-            options=compile_options("--opt-level 2"),
+            options=compile_options("--opt-level 2", gpu_arch=gpu_arch),
         )
     return _score_grad_cute_cache[compile_key]
 
@@ -3846,7 +3848,10 @@ def _build_cute_dsl_kernel(
         for enable_score_pdl in (False, True)
         for dk_column_permuted in ((False, True) if use_permuted_scratch else (False,))
     }
+    gpu_arch = gpu_arch_flag()
+    # The compiled object targets this arch (--gpu-arch); a process driving two parts must not share it.
     compile_key_base = (
+        gpu_arch,
         heads,
         dim,
         topk,
@@ -3880,7 +3885,7 @@ def _build_cute_dsl_kernel(
                 fake_cute_tensor(cutlass.Int32, 3),
                 cutlass.Float32(sm_scale),
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
-                options=compile_options("--opt-level 2"),
+                options=compile_options("--opt-level 2", gpu_arch=gpu_arch),
             )
 
     def _run_gemm(

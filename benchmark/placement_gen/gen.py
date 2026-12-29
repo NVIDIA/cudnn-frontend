@@ -4,8 +4,8 @@
 """Fit placement-table entries from a frozen study and score them on its holdout.
 
     python benchmark/placement_gen/gen.py <study.json> [--emit]
-    python benchmark/placement_gen/gen.py <study.json> --constrained [--two-feature] [--rules-out RULES.json] [--emit]
-    python benchmark/placement_gen/gen.py <study.json> --score RULES.json <holdout.jsonl ...>
+    python benchmark/placement_gen/gen.py <study.json> --constrained [--net] [--two-feature] [--rules-out RULES.json] [--emit]
+    python benchmark/placement_gen/gen.py <study.json> --score RULES.json [--net] <holdout.jsonl ...>
 
 A study JSON names the row, device, dtype, harness adapter, head pair and the train / holdout JSONL files written by the
 study drivers (one record per (case, leg) with ``ms``, ``plan``, ``case``). Each case is turned into graph facts and
@@ -29,7 +29,16 @@ worst <= 1.05 against that leg. The feasible rule with the lowest training regre
 (``Entry.also``); a single-feature rule wins a tie. No feasible rule means no entry. ``--score`` scores frozen rules on a
 holdout once: per class, changed cells at geomean <= 1.0 and worst <= 1.10; a twin (on / off the KV tile) passes when both
 sides pass with at least one changed cell, and is printed with a second verdict that tolerates a vacuous side (no changed cell:
-the side keeps its existing entry) as long as no side fails (AGENTS.md S12).
+the side keeps its existing entry) as long as no side fails.
+
+``--net`` replaces that bar with the net-value bar of AGENTS.md S12, for both the fit and the score. Over a rule's changed cells
+(new = the engine the rule picks, old = the default leg) it passes when the geomean new / old is <= 0.97, the time saved exceeds
+the time lost, and no cell is above 1.5x. The fit keeps the feasible rule that saves the most time (ties: lower training regret,
+single-feature first, fewer changed cells). Both print saved, lost and net us, the worst ratio, the losing-cell count and the worst
+absolute loss. Without ``--net`` the earlier bar stays, so the studies fit under it reproduce.
+
+``--cell-bound B`` adds the near-best test's cell bound to the fit and the score: a rule is feasible (a side passes) only when every
+cell's regret under it, the picked leg over the faster leg, stays within max(B, the default's regret on that cell).
 """
 
 from __future__ import annotations
@@ -49,11 +58,29 @@ from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 _DTYPES = {"bf16": cudnn.data_type.BFLOAT16, "f16": cudnn.data_type.HALF}
 
 
+def _bottom_right(c, causal):
+    """The harness's diagonal alignment of a causal case: ``mask`` "top_left" / "bottom_right" when the row records it, else the
+    harness's own rule (``attn_mask``): a context square is top-left, a chunk or a decode row bottom-right. THD split admission
+    reads the alignment, so a square recorded bottom-right plans unlike the graph the harness timed."""
+    if not causal:
+        return False
+    if c.get("mask") in ("top_left", "bottom_right"):
+        return c["mask"] == "bottom_right"
+    from pathlib import Path
+
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from benchmark.attention_inference.config_types import attn_mask
+
+    return attn_mask(c.get("phase", "context"), True, c["q"], c["kv"], c.get("window")) == "bottom_right"
+
+
 def _facts_inference(c, s):
     """Inference harness: q tokens per request, dense or paged KV, head pair and mask (case fields, else the study default).
-    ``mask`` "none" is a non-causal context; any other value is the harness's causal band, bottom-right (a square reads the
-    same from either corner). A single-row decode carries no band unless windowed, as the harness builds it: its bottom-right
-    band would cover the KV tail and admit a split the executed graph cannot take off the tile."""
+    ``mask`` "none" is a non-causal context; any other value is the harness's causal band, aligned as :func:`_bottom_right`
+    says. A single-row decode carries no band unless windowed, as the harness builds it: its bottom-right band would cover the
+    KV tail and admit a split the executed graph cannot take off the tile."""
     paged = c.get("layout", s.get("layout", "dense")) == "paged"
     causal = c.get("mask", "causal") != "none" and (c["q"] > 1 or c.get("window") is not None)
     return SdpaGraphFacts(
@@ -66,7 +93,7 @@ def _facts_inference(c, s):
         d_v=c.get("d_v", s.get("d_v")),
         dtype=_DTYPES[s["dtype"]],
         causal=causal,
-        bottom_right=causal,
+        bottom_right=_bottom_right(c, causal),
         window_left=c.get("window"),
         has_sink=bool(c.get("sink")),
         has_paged_kv=paged,
@@ -97,7 +124,7 @@ def _facts_inference_context(c, s):
     d_qk, d_v, page = c.get("d_qk", c.get("dqk", s.get("d_qk"))), c.get("d_v", c.get("dv", s.get("d_v"))), c.get("page", 64)
     args = Namespace(batch_size=c["b"], q_tokens=c["q"], kv_len=c["kv"], phase="context", kv_min_fill=c.get("fill", 1.0), q_min_fill=c.get("qfill", 1.0))
     q_lens, _ = request_lens(args)
-    causal = c.get("causal", True)
+    causal = c.get("causal", c.get("mask", "causal") != "none")
     return SdpaGraphFacts(
         b=c["b"],
         h_q=c["hq"],
@@ -108,7 +135,7 @@ def _facts_inference_context(c, s):
         d_v=d_v,
         dtype=_DTYPES[s["dtype"]],
         causal=causal,
-        bottom_right=causal,
+        bottom_right=_bottom_right(c, causal),
         window_left=c.get("window"),
         has_sink=bool(c.get("sink")),
         has_paged_kv=True,
@@ -195,19 +222,24 @@ def harness_operands(f):
     K / V likewise or, paged, the head-major page pool of ``paged_pool_counts`` pages (1 where no count was recorded). K / V
     carry ``kv_dtype`` when it is set (FP8-KV); O carries ``dtype_o`` except on the per-tensor FP8 backward, where O is a
     payload in Q's dtype and ``dtype_o`` names the gradients. Placement and admissibility read their geometry and dtype.
-    Captured FP8 graphs record no operands, so they get these too."""
+    THD Q / O carry the harnesses' ragged offsets, which the THD split plans' admission reads. Captured FP8 graphs record no
+    operands, so they get these too."""
     from types import SimpleNamespace
 
-    def tensor(dims, strides, dtype=f.dtype):
-        return SimpleNamespace(get_dim=lambda: dims, get_stride=lambda: strides, get_data_type=lambda: dtype)
+    def tensor(dims, strides, dtype=f.dtype, ragged=False):
+        t = SimpleNamespace(get_dim=lambda: dims, get_stride=lambda: strides, get_data_type=lambda: dtype)
+        if ragged:  # the harnesses bind int64 offsets in elements (multiplier 1) to THD Q / O
+            t.ragged_offset = SimpleNamespace(get_data_type=lambda: cudnn.data_type.INT64)
+            t.get_ragged_offset_multiplier = lambda: 1
+        return t
 
     kv_dtype = f.kv_dtype or f.dtype
 
-    def bshd(h, s, d, dtype=f.dtype):
-        return tensor((f.b, h, s, d), (s * h * d, d, h * d, 1), dtype)
+    def bshd(h, s, d, dtype=f.dtype, ragged=False):
+        return tensor((f.b, h, s, d), (s * h * d, d, h * d, 1), dtype, ragged)
 
     o_dtype = f.dtype if f.is_fp8 and f.is_backward else (f.dtype_o or f.dtype)
-    kw = dict(q_t=bshd(f.h_q, f.s_q, f.d_qk), o_t=bshd(f.h_q, f.s_q, f.d_v, o_dtype))
+    kw = dict(q_t=bshd(f.h_q, f.s_q, f.d_qk, ragged=f.thd), o_t=bshd(f.h_q, f.s_q, f.d_v, o_dtype, ragged=f.thd))
     if f.has_paged_kv:
         page = f.page_size
         for name, d, pages in (("k_t", f.d_qk, f.paged_pool_counts[0]), ("v_t", f.d_v, f.paged_pool_counts[1])):
@@ -320,8 +352,46 @@ def _changed(xs, rule):
     return regret, [(x["fr"] if _leads(x, rule) else x["be"]) / x["au"] for x in xs if _leads(x, rule) != x["dflt"]]
 
 
-def constrained_fit(xs, two_feature=False):
-    """The lowest-train-regret feasible rule of one class (module docstring), or None."""
+def _net(xs, rule):
+    """The net-value report of a rule's changed cells (module docstring, ``--net``); times in us."""
+    ch = [x for x in xs if _leads(x, rule) != x["dflt"]]
+    delta = [((x["fr"] if _leads(x, rule) else x["be"]) - x["au"]) * 1000 for x in ch]
+    ratios = [(x["fr"] if _leads(x, rule) else x["be"]) / x["au"] for x in ch]
+    losses = [d for d in delta if d > 0]
+    return dict(
+        changed=len(ch),
+        geo=_geo(ratios),
+        saved=-sum(d for d in delta if d < 0),
+        lost=sum(losses),
+        worst=max(ratios, default=1.0),
+        losing=len(losses),
+        worst_abs=max(losses, default=0.0),
+    )
+
+
+def _net_passes(n):
+    return n["changed"] > 0 and n["geo"] <= 0.97 and n["saved"] > n["lost"] and n["worst"] <= 1.5
+
+
+def _net_line(n):
+    return (
+        f"changed {n['changed']}  geo {n['geo']:.3f}  saved {n['saved']:.1f} us  lost {n['lost']:.1f} us  net {n['saved'] - n['lost']:+.1f} us  "
+        f"worst {n['worst']:.3f}  losing {n['losing']}/{n['changed']}  worst abs loss {n['worst_abs']:.1f} us"
+    )
+
+
+def _within_cell_bound(xs, rule, bound):
+    """Every cell's regret under ``rule`` is at most max(``bound``, the default's regret): the near-best test's cell bound."""
+    for x in xs:
+        best = min(x["be"], x["fr"])
+        regret = (x["fr"] if _leads(x, rule) else x["be"]) / best
+        if regret > max(bound, (x["fr"] if x["dflt"] else x["be"]) / best) * (1 + 1e-9):
+            return False
+    return True
+
+
+def constrained_fit(xs, two_feature=False, net=False, cell_bound=None):
+    """The best feasible rule of one class under the bar ``net`` selects (module docstring), or None."""
 
     def cuts(feat):
         v = sorted({x[feat] for x in xs})
@@ -334,10 +404,18 @@ def constrained_fit(xs, two_feature=False):
         pairs = [r + ("ge", t2, f2) for r in singles[2:] for f2 in ("kv", "q") if f2 != r[2] for t2 in cuts(f2)]
     best = None
     for i, rule in enumerate(singles + pairs):
-        regret, ch = _changed(xs, rule)
-        if ch and (_geo(ch) > 1.0 or max(ch) > 1.05):
+        if cell_bound is not None and not _within_cell_bound(xs, rule, cell_bound):
             continue
-        rank = (round(regret, 6), i >= len(singles), len(ch), rule[2] != "cost")
+        regret, ch = _changed(xs, rule)
+        if net:
+            n = _net(xs, rule)
+            if not _net_passes(n):
+                continue
+            rank = (-round(n["saved"] - n["lost"], 3), round(regret, 6), i >= len(singles), len(ch))
+        elif ch and (_geo(ch) > 1.0 or max(ch) > 1.05):
+            continue
+        else:
+            rank = (round(regret, 6), i >= len(singles), len(ch), rule[2] != "cost")
         if best is None or rank < best[0]:
             best = (rank, rule)
     return None if best is None else best[1]
@@ -393,6 +471,17 @@ def _entry(key, rule, study):
     return f"    {key!r}: Entry({', '.join(args)}),"
 
 
+def _side_verdict(xs, rule, net=False, cell_bound=None):
+    """One holdout side under a frozen rule: VACUOUS if it changes no cell, else PASS when the bar ``net`` selects holds and, with
+    ``cell_bound``, every cell is within it (the same bound the fit applies)."""
+    _, ch = _changed(xs, rule)
+    if not ch:
+        return "VACUOUS"
+    passed = _net_passes(_net(xs, rule)) if net else _geo(ch) <= 1.0 and max(ch) <= 1.10
+    bounded = cell_bound is None or _within_cell_bound(xs, rule, cell_bound)
+    return "PASS" if passed and bounded else "FAIL"
+
+
 def constrained_main(args, s):
     if args.score:
         rules = {tuple(tuple(v) if isinstance(v, list) else v for v in json.loads(k)): tuple(r) for k, r in json.load(open(args.score)).items()}
@@ -402,9 +491,11 @@ def constrained_main(args, s):
             if rule is None:
                 continue
             _, ch = _changed(xs, rule)
-            passed = bool(ch) and _geo(ch) <= 1.0 and max(ch) <= 1.10
-            verdicts[key[3:]] = "PASS" if passed else ("VACUOUS" if not ch else "FAIL")
-            print(f"  {key[3:]}  n={len(xs)}  {rule}  changed {len(ch)} geo {_geo(ch):.3f} worst {max(ch, default=1.0):.3f}  {verdicts[key[3:]]}")
+            verdicts[key[3:]] = _side_verdict(xs, rule, args.net, args.cell_bound)
+            if args.net:
+                print(f"  {key[3:]}  n={len(xs)}  {rule}  {_net_line(_net(xs, rule))}  {verdicts[key[3:]]}")
+            else:
+                print(f"  {key[3:]}  n={len(xs)}  {rule}  changed {len(ch)} geo {_geo(ch):.3f} worst {max(ch, default=1.0):.3f}  {verdicts[key[3:]]}")
         twins = collections.defaultdict(list)
         for tail, v in verdicts.items():
             twins[tail[:-1]].append(v)
@@ -416,15 +507,18 @@ def constrained_main(args, s):
         return 0
     rules = {}
     for key, xs in sorted(_cells(s["train"], s).items(), key=lambda kv: str(kv[0])):
-        rule = constrained_fit(xs, args.two_feature)
+        rule = constrained_fit(xs, args.two_feature, args.net, args.cell_bound)
         default = _geo([x["au"] / min(x["be"], x["fr"]) for x in xs])
         if rule is None:
             print(f"  {key[3:]}  n={len(xs)}  NO FEASIBLE RULE (default regret {default:.3f}): no entry")
             continue
         regret, ch = _changed(xs, rule)
-        print(
-            f"  {key[3:]}  n={len(xs)}  {rule}  regret {regret:.3f} (default {default:.3f})  changed {len(ch)} geo {_geo(ch):.3f} worst {max(ch, default=1.0):.3f}"
-        )
+        if args.net:
+            print(f"  {key[3:]}  n={len(xs)}  {rule}  regret {regret:.3f} (default {default:.3f})  {_net_line(_net(xs, rule))}")
+        else:
+            print(
+                f"  {key[3:]}  n={len(xs)}  {rule}  regret {regret:.3f} (default {default:.3f})  changed {len(ch)} geo {_geo(ch):.3f} worst {max(ch, default=1.0):.3f}"
+            )
         rules[key] = rule
     if args.rules_out:
         json.dump({json.dumps(list(k[3:])): list(r) for k, r in rules.items()}, open(args.rules_out, "w"), indent=1)
@@ -447,9 +541,11 @@ def main():
     ap.add_argument("--emit", action="store_true", help="print the TABLE block for cudnn/sdpa/placement_table.py")
     ap.add_argument("--constrained", action="store_true", help="fit under the holdout criterion against the measured default leg")
     ap.add_argument("--two-feature", action="store_true", help="--constrained: also try a second condition on KV or query tokens")
+    ap.add_argument("--net", action="store_true", help="--constrained / --score: the net-value bar (AGENTS.md S12)")
+    ap.add_argument("--cell-bound", type=float, help="--constrained / --score: every cell's regret <= max(this, the default's regret)")
     ap.add_argument("--rules-out", help="--constrained: write the fitted rules (JSON) for --score")
     ap.add_argument("--score", help="score these frozen rules (JSON) on the holdout files given as paths")
-    args = ap.parse_args()
+    args = ap.parse_intermixed_args()  # holdout paths may follow the options
     s = json.load(open(args.study))
     if args.constrained or args.score:
         return constrained_main(args, s)
