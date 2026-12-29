@@ -631,6 +631,8 @@ def test_width_17408_is_served_by_class_and_declined_elsewhere_by_name(monkeypat
             k(wide["x"], wide["scale"])
     assert not k.compiled and not k.buffers and not k._buffer_views, "a declined compile builds and allocates nothing"
     monkeypatch.setattr(buffers, "_DSL_STATE", (False, None))  # a served (width, part) pair passes the gate and reaches the next one
+    with pytest.raises(NotImplementedError, match=text):  # ... and the width's decline is the one a 10.3 part without a DSL reads
+        k.compile()
     for width, ccs in ((WIDTH, ((10, 3),)), (WIDE_WIDTH, ((10, 0), (10, 7)))):
         for cc in ccs:
             monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None, cc=cc: cc)
