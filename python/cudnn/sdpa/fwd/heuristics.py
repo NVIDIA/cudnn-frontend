@@ -5037,6 +5037,10 @@ def _sm100_short_q_split(facts) -> Tuple[Tuple[int, bool], str]:
     choice = _thd_split_wave_choice(facts, kv_tiles=kv_tiles, counted=True, rubin=False)
     if choice[0] > 1:
         return choice, "wave"
+    if tuple(facts.device_cc or ()) == (10, 3) and facts.dynamic_scale:
+        # A runtime attn_scale keeps the unsplit tile there: it trails the backend (placement._runtime_scale_behind_backend), and
+        # the split was never timed against it.
+        return choice, "wave"
     # Past the wave budget a 1-7 row launch is still bound by its KV loop: halving it beats the unsplit tile.
     if kv_tiles // 2 >= SM100_THD_SHORT_Q_OVERFULL_MIN_TILES:
         return (2, facts.h_q > facts.h_kv), "overfull"
@@ -6512,10 +6516,10 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
         policy_facts = replace(policy_facts, page_size=8)
     if mismatch(policy.capabilities, policy_facts) is not None:
         return []
+    # Knob generation still sees a runtime attn_scale (_sm100_short_q_split reads it); only the policy's admission drops it.
+    knob_facts = replace(policy_facts, dynamic_scale=True, scale_t=facts.scale_t) if facts.dynamic_scale else policy_facts
     sets = (
-        _knob_sets(policy, policy_facts, device_split=device_split_domain(policy.capabilities, facts))
-        if kind == "A"
-        else [_fallback_knobs(policy, policy_facts)]
+        _knob_sets(policy, knob_facts, device_split=device_split_domain(policy.capabilities, facts)) if kind == "A" else [_fallback_knobs(policy, policy_facts)]
     )
     by_name = {s.name: s for s in ENGINE_SPECS}
 

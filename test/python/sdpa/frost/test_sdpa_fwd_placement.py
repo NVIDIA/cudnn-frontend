@@ -1185,6 +1185,29 @@ def test_thd_one_row_cc103_halving_keeps_the_unsplit_verdict(d, h_q, h_kv, b, s_
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("scale", ["float", "host", "device"])
+def test_cc103_short_q_halving_stays_off_a_runtime_scale(scale):
+    """The cc 10.3 short-Q halving leaves a runtime attn_scale graph on the unsplit multi-Q tile, which trails the backend for a
+    host scale and leads it for a device-resident one (placement._runtime_scale_behind_backend, _device_scale_leads); a float
+    scale halves the same launch."""
+    runtime = {}
+    if scale != "float":
+        scale_t = Mock(**{"get_data_type.return_value": cudnn.data_type.FLOAT, "get_dim.return_value": [1, 1, 1, 1]})
+        scale_t.get_is_pass_by_value.return_value = scale == "host"
+        runtime = dict(dynamic_scale=True, scale_t=scale_t)
+    f = _facts(thd=True, padded=True, has_cu_seq_len=True, d_qk=64, d_v=64, h_q=8, h_kv=8, b=48, s_q=4, s_kv=4096, device_cc=(10, 3), **runtime)
+    offered = _FAMILY.offered_ids()
+    plan = heuristics.recommend("A", f, offered)[0]
+    spec = next(s for s in heuristics.ENGINE_SPECS if offered.get(s.name) == plan.engine_id)
+    caps = heuristics.sm100_legacy_policy_spec().capabilities
+    if scale == "float":
+        assert heuristics.sm100_short_q_split_reason(caps, f) == "overfull" and plan.knobs.split_kv == 2
+        return
+    assert heuristics.sm100_short_q_split_reason(caps, f) == "wave" and (plan.knobs.split_kv or 1) == 1
+    assert placement.place(spec, f, plan.knobs) == (placement.TRAIL if scale == "host" else placement.LEAD)
+
+
+@pytest.mark.L0
 def test_sm120_paged_dense_q_placement_properties():
     """SM120 dense (padded, non-THD) queries over paged half K/V past the decode tile. Every measured head dim leads somewhere, D128
     short queries never lead, inputs, masks, pages, caches and widths outside the measured domain trail, more batch or a smaller GPU
