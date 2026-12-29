@@ -596,7 +596,7 @@ def launch_thd(
     ).launch(grid=((T + 3) // 4, H, 1), block=[128, 1, 1], stream=stream)
 
 
-# No argument-only cache in front: compile_cached keys the artifact by device and context.
+# No argument-only cache in front: compile_cached keys the artifact by compute capability and context.
 def compile_ptr(
     dtype_o: str,
     d_v: int,
