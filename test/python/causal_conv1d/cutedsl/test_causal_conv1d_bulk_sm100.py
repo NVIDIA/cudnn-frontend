@@ -631,13 +631,14 @@ def test_lazy_negative_view_of_rows_at_a_pitch_is_turned_away_before_launch():
 
 
 @torch.no_grad()
-def test_zero_tensor_with_the_layout_of_rows_at_a_pitch_is_turned_away_before_launch():
+def test_zero_tensor_with_the_layout_of_rows_at_a_pitch_is_turned_away_before_launch(monkeypatch):
     """The kernel reads storage, and a zero tensor (``Tensor._is_zerotensor()``) has the layout of rows at a pitch and no
     storage: the cached plan of such rows declines it, the operation keeps it off the route, and a plain call computes on
     the zeros PyTorch hands the library primitive."""
 
     wrapper = _load_wrapper()
     import cudnn
+    import cudnn.causal_conv1d_bulk_sm100.api as api_module
     from cudnn._causal_conv1d_arch import uses_vec8_schedule
     from cudnn.ops.causal_conv1d import _can_route_causal_conv1d_bulk, _get_causal_conv1d_last_route, causal_conv1d
 
@@ -653,10 +654,19 @@ def test_zero_tensor_with_the_layout_of_rows_at_a_pitch_is_turned_away_before_la
     zero_weight = torch._efficientzerotensor((channels, 4), dtype=torch.bfloat16, device="cuda")
 
     before = wrapper(rows, weight)["output_tensor"]
-    with pytest.raises(ValueError, match="X is a zero tensor"):
-        wrapper(zero, weight)
-    with pytest.raises(ValueError, match="Weight is a zero tensor"):
-        wrapper(rows, zero_weight)
+    # A zero tensor has no storage to launch on. For the two calls that hand one to the cached plan, the plan's kernel is
+    # a recorder: a check that is missing then shows as a recorded launch, not as a read of that address on the device.
+    plan_key = api_module._cache_key(rows, weight, None, None, None, False)
+    assert api_module._cache_key(zero, weight, None, None, None, False) == plan_key
+    assert api_module._cache_key(rows, zero_weight, None, None, None, False) == plan_key
+    launches = []
+    with monkeypatch.context() as recording:
+        recording.setattr(api_module._API_CACHE[plan_key], "_compiled_kernel", lambda *operands: launches.append(operands))
+        with pytest.raises(ValueError, match="X is a zero tensor"):
+            wrapper(zero, weight)
+        with pytest.raises(ValueError, match="Weight is a zero tensor"):
+            wrapper(rows, zero_weight)
+    assert launches == []
     _assert_state_bits_equal(wrapper(rows, weight)["output_tensor"], before)
 
     assert _can_route_causal_conv1d_bulk(rows.transpose(1, 2), weight, None, None, "silu")
