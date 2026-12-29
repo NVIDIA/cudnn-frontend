@@ -3598,6 +3598,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             return "a device-resident attn_scale is not wired with the bias / kv_mask arms"
         if ga.device_scale(facts) and (_low_bit_kv(capabilities, facts) or _has_kv_descale(facts)):
             return "a device-resident attn_scale is not wired with FP8 / NVFP4 K/V or K/V descales under half Q"
+        if ga.device_scale(facts) and (facts.has_score_max or facts.has_score_sum_exp) and capabilities.sm_lo == 90:
+            return "a device-resident attn_scale is not wired with the SM90 score_max / score_sum_exp outputs"
 
     if facts.has_score_max or facts.has_score_sum_exp:
         if facts.thd and not capabilities.score_stats_thd:
@@ -6943,6 +6945,9 @@ def lower_dsl_prefill(
             # whether the split's partials are reduced inside the launch (one launch) or by the separate pass
             cluster_reduce=bool(getattr(api, "_cluster_combine", False)),
         )
+        if hasattr(selected_kernel, "persist"):
+            # a selection that chooses persistent CTAs (the FP8 swap-AB 64-row body): whether the compiled kernel has them
+            implementation_config["persistent"] = bool(getattr(params, "decode_persist", 0))
         # A kernel whose in-launch reduction is the plan's CLUSTER_K_REDUCE knob must have compiled the selected form.
         reduce_by_knob = bool(getattr(kernel_module, "CLUSTER_COMBINE_BY_KNOB", False))
         if (
@@ -6956,6 +6961,7 @@ def lower_dsl_prefill(
             or (not getattr(params, "runtime_split", False) and params.split_kv != knobs.split_kv)
             or bool(params.pack_gqa) != bool(knobs.pack_gqa)
             or (reduce_by_knob and implementation_config["cluster_reduce"] != bool(knobs.cluster_reduce))
+            or implementation_config.get("persistent", False) != bool(getattr(selected_kernel, "persist", False))
         ):
             raise RuntimeError(f"{spec.name}: compiled implementation disagrees with the selected configuration: {implementation_config}")
 
@@ -7615,6 +7621,8 @@ def _sm90_specs():
                 # FP8 K/V widened by the producer warpgroup, per-tensor descales (the owner's mismatch keeps pages of at
                 # least 8 tokens and no bias).
                 kv_descales=frozenset({"tensor"}),
+                # A device-resident attn_scale over half K/V without bias or score outputs (any sign).
+                device_scale=True,
             )
         else:
             dim = 64 if owner is _sm90_d64_owner else 128
@@ -7680,6 +7688,7 @@ def _sm90_specs():
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
         score_max=False,
         score_sum_exp=False,
         score_stats_thd=False,

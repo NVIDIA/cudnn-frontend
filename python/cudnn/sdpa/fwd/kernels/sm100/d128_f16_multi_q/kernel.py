@@ -192,7 +192,6 @@ from cudnn.frost.tile_dsl import fp_rn
 from cudnn.frost.tile_dsl.barrier import wait_cluster_acquire
 from cudnn.frost.tile_dsl.tma import st_global_v4, st_shared_v4
 from cudnn.sdpa.fwd.kernels.sm100 import bi_arith
-from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.config import bi_lock_words
 from cudnn.frost.tile_dsl.regtile import RegTile
 from cudnn.frost.tile_dsl.mma import mma_ss, mma_ts_step
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_tile, tma_store_commit, tma_store_wait, tma_tensormap_acquire
@@ -318,7 +317,8 @@ BI = bool(getattr(CFG, "BI", 0))
 BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))
 # BI_CT == 0 is the prefill-optimized class: one fold over every key tile, O stays in TMEM, no merged-O slot.
 BI_OM = BI and BI_CT > 0
-BI_LOCK_WORDS = bi_lock_words(CFG.BI_OM_SLOTS) if BI_OM else 0
+# The merged-O scratch is addressed through a pointer only: its slot count arrives at launch (bi_om_slots).
+BI_OM_EXTENT = (1 << 31) - 1
 # A slot holds TILES_Q regions of TILE_M rows x TILE_O fp32, each [d // 4][row][d % 4]: a warp's rows read 512 contiguous
 # bytes per float4.
 BI_OM_TILE_FLOATS = CFG.TILE_M * CFG.TILE_O
@@ -815,6 +815,7 @@ def _kernel(
     # ABI is unchanged.
     seq_q_lens_addr: cutlass.Int64 = 0,
     o_partial_f32: Optional[cute.Tensor] = None,
+    bi_om_slots: cutlass.Int32 = 0,
     # Paged KV: [B, max_pages] int32 page ids per batch, one table for K and
     # one for V (the graph contract declares them separately; callers with a
     # shared table bind the same buffer twice). None (folded out of the ABI)
@@ -1190,6 +1191,7 @@ def _kernel(
             score_max_tensor=score_max_tensor,
             score_sum_exp_tensor=score_sum_exp_tensor,
             bi_slot_smem=bi_slot_smem,
+            bi_om_slots=bi_om_slots,
         )
 
     elif warp_idx == CFG.MMA_WARP_ID:
@@ -3742,7 +3744,7 @@ def _softmax_warp_group(
 
 
 @cute.jit
-def _bi_claim_slot(locks):
+def _bi_claim_slot(locks, slots):
     """A free merged-O slot, claimed for this CTA (lock 0 -> 1), trying from %smid mod the slot count. Every holder is a
     running CTA that frees its slot at exit, so a full pass only waits; acquire-ordered before the slot's first use."""
     return nvvm.inline_ptx(
@@ -3754,7 +3756,7 @@ def _bi_claim_slot(locks):
         "nanosleep.u32 1000;\n\tmov.u32 tries, 0;\n\tbra LAB_BI_CLAIM;\n\t"
         "LAB_BI_CLAIMED:\n\tfence.acq_rel.gpu;\n\tmov.u32 $0, idx;\n\t}",
         write_only_types=[cutlass.Int32],
-        read_only_args=[cutlass.Int64(locks), cutlass.Int32(CFG.BI_OM_SLOTS), cute.arch.smid()],
+        read_only_args=[cutlass.Int64(locks), cutlass.Int32(slots), cute.arch.smid()],
     )
 
 
@@ -3847,6 +3849,7 @@ def _correction_warp_group(
     score_sum_exp_tensor: Optional[cute.Tensor] = None,
     thd_origins=None,
     bi_slot_smem=None,
+    bi_om_slots=None,
 ):
     """Correction warp group: 4 warps x 32 lanes = 128 lanes, 1 lane per O row.
 
@@ -3857,7 +3860,7 @@ def _correction_warp_group(
     """
     if cutlass.const_expr(BI_OM):
         if cute.arch.thread_idx()[0] == cutlass.Int32(CFG.CORR_WARP_BASE * 32):
-            bi_slot_smem[0] = _bi_claim_slot(o_partial_f32.iterator.toint())
+            bi_slot_smem[0] = _bi_claim_slot(o_partial_f32.iterator.toint(), bi_om_slots)
     # Wait on MMA's TMEM-publish named barrier BEFORE any tmem_ptr_i32.load() —
     # without it correction can race MMA's tcgen05_alloc and read a stale base.
     nvvm.barrier_cta_sync(barrier_id=2, thread_count=32 * (CFG.CORRECTION_WARPS + 1))
@@ -3866,7 +3869,8 @@ def _correction_warp_group(
     tid_in_wg = tid_raw - cutlass.Int32(CFG.CORR_WARP_BASE * 32)
     if cutlass.const_expr(BI_OM):
         bi_slot = bi_slot_smem[0]
-        bi_om0 = (o_partial_f32.iterator + (cutlass.Int32(BI_LOCK_WORDS) + bi_slot * cutlass.Int32(BI_OM_SLOT_FLOATS) + tid_in_wg * cutlass.Int32(4))).toint()
+        lock_words = (bi_om_slots + cutlass.Int32(31)) // cutlass.Int32(32) * cutlass.Int32(32)
+        bi_om0 = (o_partial_f32.iterator + (lock_words + bi_slot * cutlass.Int32(BI_OM_SLOT_FLOATS) + tid_in_wg * cutlass.Int32(4))).toint()
         bi_om1 = bi_om0 + cutlass.Int64(4 * BI_OM_TILE_FLOATS)
 
     # O_CHUNK=16 (halved from 32) shortens the alpha-rescale live range —
@@ -4362,6 +4366,7 @@ def _host(
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     attn_scale_ptr: Optional[cute.Pointer] = None,
+    bi_om_slots: cutlass.Int32 = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """Host entry: device pointers, runtime extents and strides in, TMA encodes and launches out.
@@ -4429,7 +4434,7 @@ def _host(
     )
     if cutlass.const_expr(BI_OM):
         # The merged-O scratch (slot locks, then the slots; caller workspace) rides the split's partial slot.
-        o_partial_f32 = cute.make_tensor(o_partial_ptr, cute.make_layout(BI_LOCK_WORDS + CFG.BI_OM_SLOTS * BI_OM_SLOT_FLOATS))
+        o_partial_f32 = cute.make_tensor(o_partial_ptr, cute.make_layout(BI_OM_EXTENT))
 
     # Tensors are [B, S, H, D] with stride_order=(3, 2, 1, 0); D is fastest.
     # K is split along seq under cga2 — box rows are per-CTA.  V is split along d_v
@@ -4594,6 +4599,7 @@ def _host(
         scale_softmax_log2,
         seq_q_lens_addr,
         o_partial_f32,
+        bi_om_slots if cutlass.const_expr(BI_OM) else cutlass.Int32(0),
         block_table_tensor,
         block_table_v_tensor,
         paged_hnd,
@@ -4745,6 +4751,7 @@ def compile(  # noqa: A001
         ),
         thd_origin_specs=thd_origin_specs,
         attn_scale_ptr=P(cutlass.Float32, 4) if has_device_scale else None,
+        bi_om_slots=cutlass.Int32(0),
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=_cache_key,

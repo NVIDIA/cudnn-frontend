@@ -1127,6 +1127,122 @@ def test_fp8_batch_invariance_and_replay(split, s_q, tile_m, d_v):
     assert_bitwise(_fp8_run(runner, order, split, None, tile_m), first, "the two-launch form of a fixed batch")
 
 
+def test_fp8_body64_persistent_batch_invariance_and_replay():
+    """The 64-row body's persistent CTAs (a grid past two waves of short units, contract.persist_fields): every row of a ragged
+    batch of empty, one-tile and full units, in which CTAs run several units back to back, stores the bytes its sequence
+    stores in a launch of one CTA per unit at the same split, and relaunches of that batch store the same bytes while
+    side-stream kernels share the SMs. Cluster launch control hands out every grid coordinate: one KV head and one chunk; two
+    KV heads at two chunks over two launches, where short sequences leave the second chunk empty; and, at one chunk, a
+    negative K descale far past the exact-exponent bound (the other exponent form and score sign), whose O is compared only
+    between launches (an FP32 LSE of that size has no resolution, and the reference's one-hot rows flip on rounding ties)."""
+    import types
+
+    from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab import contract
+
+    _device(FP8_CCS)
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    declared = 2048
+    lens = [2048, 1000, 0, 129, 1536, 64, 2047, 1]
+    concurrent = torch.cuda.Stream()
+    noise = torch.zeros(1 << 24, device="cuda")
+    cases = (
+        ((8, 1), 1, (1.0, 1.0, 1.0, 1.0), True),
+        ((8, 1), 1, (1.0, -(2.0**34), 1.0, 1.0), False),
+        ((16, 2), 2, (1.0, 1.0, 1.0, 1.0), True),
+    )
+    for heads, split, scales, checked in cases:
+        # One 64-row unit (40 packed rows) per sequence and KV head, so a batch of b launches b x KV heads x split CTAs.
+        n = -(-(contract.PERSIST_WAVES * sms + sms // 2 + 7) // (heads[1] * split))
+        knobs = types.SimpleNamespace(pack_gqa=True, split_kv=split, cluster_reduce=None)
+        geometry = types.SimpleNamespace(decode_q_tile=64)
+        facts = lambda b: types.SimpleNamespace(b=b, h_q=heads[0], h_kv=heads[1], s_q=5, s_kv=declared, device_sm_count=sms)  # noqa: E731
+        assert contract.persist_fields(facts(n), knobs, geometry) == dict(persist=True)
+        assert contract.persist_fields(facts(len(lens)), knobs, geometry) == dict(persist=False)
+        rest = [1 + i % (len(lens) - 1) for i in range(n - 3)]
+        order = [0] + rest[: n // 2] + [0] + rest[n // 2 :] + [0]
+        runner = Fp8Runner(d=128, s_q=5, heads=heads, page=16, declared=declared, lens=lens, seed=467, scales=scales, stats=checked)
+        record = _record(split, runner.pack, False if split > 1 else None, 64)
+        where = f"heads {heads}, split {split}, scales {scales}"
+
+        def outputs(t, label):
+            return snapshot(runner.check(t, label) if checked else dict(o=t["o_store"][:, : runner.s_q]))
+
+        alone, pack, t = _fp8_graph(runner, list(range(len(lens))), record)
+        _execute_graph(alone, pack, t, 0)
+        assert not alone._compiled_plans[0]._compiled.implementation_config["persistent"]
+        target = outputs(t, f"one CTA per unit, {where}")
+        g, pack, t = _fp8_graph(runner, order, record)
+        _execute_graph(g, pack, t, 0)
+        assert g._compiled_plans[0]._compiled.implementation_config["persistent"], f"{n} sequences on {sms} SMs, {where}"
+        first = outputs(t, f"persistent batch, {where}")
+        for row, sequence in enumerate(order):
+            assert_bitwise(
+                {k: v[row : row + 1] for k, v in first.items()},
+                {k: v[sequence : sequence + 1] for k, v in target.items()},
+                f"sequence {sequence} at row {row} of {n}, {where}",
+            )
+        for i in range(2):
+            # The side stream's kernels are queued ahead of the relaunch, so its CTAs land on SMs the noise still holds.
+            concurrent.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(concurrent):
+                for _ in range(256):
+                    noise.add_(1)
+            _execute_graph(g, pack, t, 0)
+            assert_bitwise(outputs(t, f"relaunch {i + 1}"), first, f"relaunch {i + 1} of a fixed persistent batch, {where}")
+
+
+def test_fp8_body64_persistent_split_index_past_int16():
+    """A persistent 64-row plan at 40000 chunks: cluster launch control packs the chunk index into the upper 16 bits of a
+    signed word, so a chunk past 32767 must decode to its own (empty) KV range, not a negative one."""
+    _device(FP8_CCS)
+    runner = Fp8Runner(d=128, s_q=5, heads=(8, 1), page=16, declared=2048, lens=[2048], seed=3)
+    g, pack, t = _fp8_graph(runner, [0], _record(40000, runner.pack, False, 64))
+    _execute_graph(g, pack, t, 0)
+    assert g._compiled_plans[0]._compiled.implementation_config["persistent"]
+    runner.check(t, "40000 chunks")
+
+
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group("gpu_exclusive")
+def test_fp8_body64_persistent_warm_stress():
+    """A persistent 64-row CTA rewrites its row exchange and its scheduler response slots every unit after its first two
+    (the release sites of the kernel's shared-memory table), so a grid of four waves of short units is stressed warm against
+    the bytes a launch of one CTA per sequence stores."""
+    from warm_stress import StressCase, assert_warm_stress
+
+    _device(FP8_CCS)
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    lens = [513, 129, 1, 257, 0, 384]
+    runner = Fp8Runner(d=128, s_q=5, heads=(8, 1), page=16, declared=1024, lens=lens, seed=89, margin=0)
+    alone, pack, t = _fp8_graph(runner, list(range(len(lens))), _record(1, runner.pack, None, 64))
+    _execute_graph(alone, pack, t, 0)
+    assert not alone._compiled_plans[0]._compiled.implementation_config["persistent"]
+    single = snapshot({"o": t["o_store"], "lse": t["lse_store"]})
+    order = [i % len(lens) for i in range(4 * sms)]
+    reference = {k: v.index_select(0, torch.tensor(order, device=v.device)) for k, v in single.items()}
+    g, pack, t = _fp8_graph(runner, order, _record(1, runner.pack, None, 64))
+    _execute_graph(g, pack, t, 0)
+    assert g._compiled_plans[0]._compiled.implementation_config["persistent"], f"{len(order)} short units on {sms} SMs"
+    runner.check(t, "stress batch")
+    ws = torch.full((-(-max(g.get_workspace_size(), 16) // 4),), WS_POISON, device="cuda")
+
+    def launch():
+        g.execute(pack, ws.view(torch.uint8))
+
+    assert_warm_stress(
+        StressCase(
+            "FP8 D128 64-row decode, persistent CTAs",
+            launch,
+            {"o": t["o_store"], "lse": t["lse_store"]},
+            thread_blocks=len(order),
+            refills_per_launch=2,
+            reference=reference,
+        ),
+        warm=256,
+        poisoned=256,
+    )
+
+
 def test_fp8_body64_cluster_bound_fits_the_device():
     """The 64-row body's in-launch bound (one wave of one-SM clusters, scaled from the capability's measured parts) never
     exceeds the clusters the device runs at once."""

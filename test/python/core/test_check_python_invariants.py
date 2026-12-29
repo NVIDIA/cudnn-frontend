@@ -297,3 +297,16 @@ def test_cutlass_symbol_choice_is_per_kernel():
 )
 def test_sdpa_fwd_lru_cache_rule(rel, src, errors):
     assert len(lint.check_file(rel, src)) == errors
+
+
+def test_sm90_d128_multi_q_source_invariants():
+    path = Path(__file__).resolve().parents[3] / lint.SM90_D128_MULTI_Q
+    src = path.read_text(encoding="utf-8")
+    assert lint.check_file(lint.SM90_D128_MULTI_Q, src) == []
+    for old, new in (
+        ("bars.mb_tma_q_empty.arrive()", "pass"),
+        ("bars.mb_o_empty[o_slot].arrive()", "pass"),
+        ("bars.mb_tma_q_full.wait(q_full_phase)", "bars.mb_tma_q_full.wait(0)"),
+        ("tma_store_wait(0)", "tma_store_wait(1)"),
+    ):
+        assert lint.check_file(lint.SM90_D128_MULTI_Q, src.replace(old, new, 1)), old

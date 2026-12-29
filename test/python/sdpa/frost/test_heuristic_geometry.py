@@ -311,19 +311,18 @@ def _short_q_thd(**kw):
 @pytest.mark.parametrize("b,s_q,s_kv", [(1, 1, 8192), (2, 4, 4096), (64, 7, 32768), (8, 2, 1024), (2, 1, 300)])
 def test_short_q_nonpaged_thd_split_obeys_launch_budget(d, h_q, h_kv, b, s_q, s_kv):
     """Native nonpaged THD at 1-7 query rows splits within the shared budget (two waves of CTAs, four KV tiles per split), or,
-    on a launch the budget cannot hold, in two halves of at least the overfull minimum of KV tiles; the split set leads the
-    row's sets on a plan the single-Q engine admits."""
+    on a launch the budget cannot hold, in two halves: of at least the overfull minimum of KV tiles, or of a shorter cache for one
+    GQA row; the split set leads the row's sets on a plan the single-Q engine admits."""
     facts = _short_q_thd(b=b, h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=s_kv, d_qk=d, d_v=d)
     splits, packed = heur.nonpaged_thd_split_choice(SPEC.capabilities, facts)
     if splits == 1:
         return
     g = h_q // h_kv if packed else 1
     units = facts.b * -(-s_q // (128 // g)) * (h_q // g)
-    if units * splits > 2 * facts.device_sm_count:
+    tiles = -(-s_kv // 128)
+    if units * splits > 2 * facts.device_sm_count or tiles // splits < 4:
         assert splits == 2 and packed == (h_q > h_kv)
-        assert -(-s_kv // 128) // 2 >= heur.SM100_THD_SHORT_Q_OVERFULL_MIN_TILES
-    else:
-        assert -(-s_kv // 128) // splits >= 4
+        assert tiles // 2 >= heur.SM100_THD_SHORT_Q_OVERFULL_MIN_TILES or (s_q == 1 and h_q > h_kv and tiles >= 2)
     lead = heur._knob_sets(SPEC, facts)[0]
     assert (lead.cga, lead.split_kv, lead.pack_gqa) == (1, splits, packed)
     single_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
@@ -342,6 +341,26 @@ def test_short_q_nonpaged_thd_overfull_launch_halves_a_long_cache_only(d, h_q, h
     assert heur.nonpaged_thd_split_choice(SPEC.capabilities, long_kv) == (2, h_q > h_kv)
     assert heur.nonpaged_thd_split_choice(SPEC.capabilities, short_kv) == (1, False)
     assert heur.nonpaged_thd_split_choice(SPEC.capabilities, replace(long_kv, device_cc=(10, 3))) == (1, False)
+
+
+@requires_dsl
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("h_q,h_kv", [(48, 8), (56, 8), (64, 8), (32, 32)])
+@pytest.mark.parametrize("b,s_kv", [(64, 1536), (2, 300)])
+def test_short_q_nonpaged_thd_one_row_gqa_halves_a_short_cache(d, h_q, h_kv, b, s_kv):
+    """A cc 10.0 one-row launch the budget leaves unsplit over a short cache halves it on the packed single-Q split for GQA, except a
+    D64 power-of-two group, which the unsplit tile packs; MHA, two query rows and cc 10.3 keep the budget's choice."""
+    facts = _short_q_thd(b=b, h_q=h_q, h_kv=h_kv, s_q=1, s_kv=s_kv, d_qk=d, d_v=d)
+    group = h_q // h_kv
+    halves = group > 1 and (d == 128 or 128 % group != 0)
+    assert heur.nonpaged_thd_split_choice(SPEC.capabilities, facts) == ((2, True) if halves else (1, False))
+    assert heur.nonpaged_thd_split_choice(SPEC.capabilities, replace(facts, s_q=2)) == (1, False)
+    assert heur.nonpaged_thd_split_choice(SPEC.capabilities, replace(facts, device_cc=(10, 3))) == (1, False)
+    if halves:
+        lead = heur._knob_sets(SPEC, facts)[0]
+        assert (lead.cga, lead.split_kv, lead.pack_gqa) == (1, 2, True)
+        single_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
+        assert mismatch(single_q.capabilities, facts, lead) is None
 
 
 @requires_dsl
@@ -450,6 +469,43 @@ def test_paged_thd_d64_decode_pack_first_scope(change):
     facts = _short_q_thd(b=110, h_q=32, h_kv=4, s_kv=4096, d_qk=64, d_v=64, has_paged_kv=True, page_size=32)
     assert heur._sm100_paged_thd_d64_decode_pack_first(multi_q.capabilities, facts)
     assert not heur._sm100_paged_thd_d64_decode_pack_first(multi_q.capabilities, replace(facts, **change))
+
+
+@pytest.mark.parametrize("b,h_q,h_kv,s_kv", [(2, 32, 8, 6528), (2, 16, 8, 24960), (3, 32, 4, 18315), (11, 16, 8, 31020)])
+def test_paged_thd_d64_decode_splits_its_unpacked_launch(b, h_q, h_kv, s_kv):
+    """Paged THD D64 at one query row splits the unpacked launch (b x h_q CTAs) that leaves SMs idle or a part-filled last wave,
+    keeps the unsplit plan as runner-up, and takes fewer waves per KV tile than the unsplit launch; 96 CTAs take a wave-filling
+    odd split."""
+    single_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
+    facts = _short_q_thd(b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, d_qk=64, d_v=64, has_paged_kv=True, page_size=32)
+    points = heur._split_points(single_q.capabilities, facts, 128, 128, 1, 1)
+    assert points[0] > 1 and points[-1] == 1
+    sms, split = facts.device_sm_count, points[0]
+    assert -(-b * h_q * split // sms) / split < -(-b * h_q // sms)
+    if b * h_q == 96:
+        assert points[0] in heur._SM100_PAGED_THD_D64_DECODE_ODD_SPLITS
+
+
+@pytest.mark.parametrize(
+    "change,pack_g,cga",
+    [
+        (dict(device_cc=(10, 3)), 1, 1),
+        (dict(s_q=2), 1, 1),
+        (dict(d_qk=128, d_v=128), 1, 1),
+        (dict(has_sink=True), 1, 1),
+        (dict(window_left=256), 1, 1),
+        (dict(bottom_right=False), 1, 1),
+        (dict(has_paged_kv=False, page_size=0), 1, 1),
+        ({}, 4, 1),
+        ({}, 1, 2),
+    ],
+)
+def test_paged_thd_d64_decode_split_scope(change, pack_g, cga):
+    """The split covers the measured domain only: cc 10.0, one bottom-right or mask-free row, D64, paged KV, the unpacked cga-1 set."""
+    single_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
+    facts = _short_q_thd(b=2, h_q=32, h_kv=8, s_kv=6528, d_qk=64, d_v=64, has_paged_kv=True, page_size=32)
+    assert heur._sm100_paged_thd_d64_decode_split(single_q.capabilities, facts, 1, 1)
+    assert not heur._sm100_paged_thd_d64_decode_split(single_q.capabilities, replace(facts, **change), pack_g, cga)
 
 
 def test_nonpaged_thd_pack_first_follows_the_measured_parts():

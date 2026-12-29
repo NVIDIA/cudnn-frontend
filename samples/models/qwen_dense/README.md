@@ -45,10 +45,12 @@ under a heading of their own, and the memory a checkpoint run asks for per stack
 | `--model DIR` | -- | a checkpoint directory on local disk; never a hub name; nothing is downloaded |
 | `--prompt TEXT` | `Why is the sky blue?` with `--model` | one user message, rendered by the checkpoint's chat template; repeat the flag for several prompts, run one after the other in one process |
 | `--messages FILE` | -- | a chat request as JSON, from a file or, with `-`, from standard input (once per run): a list of messages; an object with `messages` and optionally `tools` (JSON tool schemas) and `chat_template_kwargs` (options the checkpoint's template understands); or the whole request body a chat client sends, every field of which is answered ("A request body and its options" below). Repeatable |
+| `--benchmark-card FILE` | -- | with `--model` and `--benchmark-cell`: a benchmark card, a JSON file of prompts and cells. The run is the cell's benchmark: its prompts, its count of new tokens, greedy sampling, its draft tokens and their list are read from the card and from nowhere else; `--prompt`, `--messages`, `--max-tokens`, `--force-tokens`, `--perf-steps`, `--temperature`, `--draft-tokens`, `--speculative-config` and `--draft-vocab` beside it are usage errors that name the flag; every result of the run names the card and the cell by a digest ([../README.md](../README.md#the-benchmark-card) has the format, the digests and the statistics) |
+| `--benchmark-cell ID` | -- | with `--benchmark-card`: the cell of the card that this run is |
 | `--max-tokens N` | `256` | with `--model`: the limit of new tokens of a request that names none of its own: stop after N new tokens unless an end token comes first. `--max-new-tokens N` is the same flag. The limit a request body names rules over it, and a run says so. Without `--model` the flag is an error: the seeded run decodes `--force-tokens` |
 | `--max-model-len N` | `2051` | the positions a prompt and its new tokens share. A limit of new tokens somebody asked for that does not fit beside the prompt, or a prompt that leaves no room, is an `ERROR` before anything is planned or loaded; the default limit of 256 is cut to the room that is left, and the run says so. The default is the context length the runs of this area were made at. A prompt of 8,192 tokens -- as many as one prompt pass has rows ("The parts of a prompt"; the program feeds them through decode steps by default and in prompt passes with `--prompt-route prompt-pass`) -- runs from `--max-model-len 8193` on, one position for every new token behind the prompt: `8195` (8,192 + 3) leaves three, so the default limit is cut to 3 and `--perf` fits with `--perf-steps 2` and a warm-up no longer; `8449` holds the 256 timed steps `--perf` decodes by default behind the first new token. The flag bounds a request; the state of a run is sized for the run itself |
 | `--temperature 0` | -- | accepted at 0 and nothing else: token choice is greedy |
-| `--force-tokens N` | `32` without `--model`, off with it | decode exactly N tokens per sequence, ignoring the end token; not together with `--max-tokens`; it rules over the limit a request body names, and a run says so |
+| `--force-tokens N` | `32` without `--model`, off with it | decode exactly N tokens per sequence, none of them an end token: the end tokens are kept out of the token choice while a count is forced -- the model's choice, and the reference stack of the checks chooses the same way; a drafter's proposals are not touched --; not together with `--max-tokens`; it rules over the limit a request body names, and a run says so |
 | `--text-out FILE` | -- | with `--model`: the generated text of sequence 0 goes to FILE instead of standard output; the file then holds what standard output would have held: one text per prompt, in order, each ending in a line break. An empty name (`--text-out "$OUT"` with the variable unset) is an `ERROR` before anything is planned, as it is for `--dump-tokens` and `--dump-census` |
 | `--no-stream` | off | with `--model`: the text is written once, after the report of its prompt, instead of piece by piece as it is generated |
 | `--sequences N[,N...]` | `1,4` without `--model`, `1` with it | sequences per run, fixed before the first step; a list repeats the run per count; with `--model` every sequence of a run gets the same prompt, and the text of a prompt is written once, with the first count of the list (a later count reports whether its sequence 0 produced the same text; `--dump-tokens` has the ids of every count) |
@@ -56,7 +58,7 @@ under a heading of their own, and the memory a checkpoint run asks for per stack
 | `--stack native\|fe-entries\|fe-cublas\|reference` | `native` | `fe-cublas`: cuDNN Frontend + cuBLAS + PyTorch, checked against the reference. `native`: every block on a kernel that works on the stored weights ("The stack `native`" below); the kernel check is always on. `fe-entries`: the cuDNN Frontend rows of `native`, everything else on fallback rows. `reference`: every block in PyTorch, nothing checked. Explicit, never chosen by what is installed |
 | `--provider BLOCK=KEY` | -- | selects one declared provider row of a block; the key list is closed. Block names are in the table a run prints, keys in the table below; an unknown block or key is an `ERROR` that lists the declared ones |
 | `--reference-precision fp64\|ieee-fp32` | `fp64` | accumulation of the reference blocks; printed in the header. `ieee-fp32` sets `torch.backends.cuda.matmul.fp32_precision` for the rest of the process, which ends with the run |
-| `--dump-tokens FILE` | -- | per prompt, the prompt ids and the produced ids of every sequence as JSON, for use outside the run |
+| `--dump-tokens FILE` | -- | per prompt, the prompt ids and the produced ids of every sequence as JSON, for use outside the run; and `benchmark_card`: `null` for a run of what was typed, the card and the cell by their digests with every prompt as run where the run is the cell of a benchmark card |
 | `--check-kernels` | off; always on with `--stack native` and `--stack fe-entries` | adds the kernel check: prints the kernel table, keeps the profiler's record of every launch of the traced steps and holds them against the plan ("The kernel check" below). Not with `--stack reference`, which checks nothing |
 | `--dump-census FILE` | -- | the launch records of the traced steps as JSON (per launch its kernel id, name, grid, block, shared memory, registers per thread, and its start and end in milliseconds on the profiler's clock), with the block calls of a step, what the entries state, and per call site the entry instance that served it and the form that instance states (`served`, beside the row's `form`), for use outside the run; implies `--check-kernels` |
 
@@ -80,7 +82,7 @@ protocol, every statistic with its definition, the labels and the report file ar
 
 | flag | default | meaning |
 |---|---|---|
-| `--perf` | off | run the protocol and print the report: one checked request with the reference checks on it (also at four positions of the timed steps), a warm-up request, the timed requests with nothing but the step inside, then one traced request and the kernel check on it. Implies one sequence count and one prompt, the kernel check (as `--check-kernels`), forced steps with the end token ignored, and the text written once, after the report (as `--no-stream`). Not with `--stack reference`, `--max-tokens`, `--force-tokens`, a list of sequence counts or several prompts: each is refused before the load |
+| `--perf` | off | run the protocol and print the report: one checked request with the reference checks on it (also at four positions of the timed steps), a warm-up request, the timed requests with nothing but the step inside, then one traced request and the kernel check on it. Implies one sequence count and one prompt, the kernel check (as `--check-kernels`), forced steps (the end tokens are kept out of the token choice: none of the tokens is one), and the text written once, after the report (as `--no-stream`). Not with `--stack reference`, `--max-tokens`, `--force-tokens`, a list of sequence counts or several prompts: each is refused before the load |
 | `--perf-warmup N` | `32` | forced decode steps of the warm-up request |
 | `--perf-steps N` | `256` | timed decode steps of a request, behind its first new token: 257 new tokens and 256 intervals at the default. At least 2 |
 | `--perf-requests N` | `3` | timed requests; the time per output token and the time to first token of a run are the median over them, the token-to-token intervals are pooled |
@@ -173,8 +175,8 @@ The fields that would change the output, and the values they are accepted at:
 | `stop` | `[]`, `null` | stop strings are not served: a sequence ends at an end token of the checkpoint or at its limit of new tokens |
 | `include_stop_str_in_output` | `false`, `null` | stop strings are not served: a sequence ends at an end token of the checkpoint or at its limit of new tokens |
 | `stop_token_ids` | `[]`, `null` | a sequence ends at the end tokens of the checkpoint and at no other |
-| `ignore_eos` | `false`, `null` | an end token ends a sequence; --force-tokens N decodes exactly N tokens instead |
-| `min_tokens` | `0`, `null` | an end token ends a sequence whenever it comes |
+| `ignore_eos` | `false`, `null` | an end token ends a sequence, and nothing is decoded past one |
+| `min_tokens` | `0`, `null` | an end token ends a sequence whenever it comes; --force-tokens N decodes exactly N tokens, none of them an end token, instead |
 | `repetition_detection` | `null` | a sequence ends at an end token of the checkpoint or at its limit of new tokens, whatever it repeats |
 | `thinking_token_budget` | `null` | reasoning a model writes before its answer is part of the text, and no budget is put on it |
 | `include_reasoning` | `true`, `null` | reasoning a model writes before its answer is part of the text: the output is not parsed |
@@ -240,9 +242,9 @@ serves ...`):
 [00] first token: a prompt goes through prompt passes (--prompt-route prompt-pass), a part of two tokens or more as one pass: 58 tokens of the default prompt as 58 tokens; every block of a pass is a reference chain: no prefill kernel. No text is written until then; the first token line of the report has the time
 ```
 
-Where a kernel row serves a block of a pass -- the attention layer on compute capability 10.0, at one and at four
-sequences -- the same words name it instead: `of a pass a kernel serves attention.prompt; a reference chain serves
-add_norm_quantize, projection.fp8.in, linear_attention.prompt, ...`.
+Where a kernel row serves a block of a pass -- the recurrence of a linear-attention layer in the stack `fe-cublas` on
+compute capability 10.0, at one and at four sequences -- the same words name it instead: `of a pass a kernel serves
+linear_attention.prompt; a reference chain serves add_norm_quantize, projection.fp8.in, ...`.
 
 The first states the decoding rule beside what the checkpoint's `generation_config.json` names, so a run
 never differs from those settings silently. The second states what a prompt costs here: no stack of
@@ -790,7 +792,11 @@ version. On compute capability 12.x no row of the library serves, and the stack 
 
 The 4-bit multiply is held exactly. The library picks the kernel of a call itself, by the shape and the GPU -- one of
 two kernel classes, in a grid of its own choice -- and that pick is a function of the call as long as nothing has
-tuned the operation in the process. So the row says `TUNED False`, the kernel check holds that form on every call, and the line of the row names the
+tuned the operation in the process. The library names a kernel module by a GPU class: those two classes are of the
+module of compute capability 10.0, which every 10.x class launches from, and on another class a call can launch a
+kernel of that class's own module instead (on 10.7 from 33 rows). The kernel check reads a kernel's name on the class
+the plan states: the module of that class is the multiply's beside the first one's, the module of any other class is a
+kernel no block launches, and the run fails by its name. So the row says `TUNED False`, the kernel check holds that form on every call, and the line of the row names the
 kernel the library launched -- its class and with it the shape the library picked: printed, never gated. The same call inside a
 tuning context of the library (`flashinfer.autotune`), or after one has tuned the operation in the process, is not the
 row's form: the call log reads `TUNED True`, and the kernel check fails with the form it found beside the form the row
@@ -940,6 +946,12 @@ in one line, `[00] planning: first use of FlashInfer <version>: ...`, and the `p
 that cost. A call the library refuses for the operands the adapter built ends the run in `[00] ERROR`; whatever else
 keeps the library itself from importing, building or launching there ends it in `[00] SKIP`, with the type of the
 exception and nothing loaded. A fault of the adapter's own code is neither: it is raised as it is.
+
+A kernel the library builds can print a line of its own to standard output: the kernel class of the 4-bit multiply
+for compute capability 10.7 prints one for every kernel it builds, on a machine whose cache of the library does not
+hold it yet. Standard output is the generated text and nothing else, so during a first use what Python writes there
+goes to standard error with the run's own lines; `> answer.txt` holds the text alone on a first run as on a later
+one. What native code or a child process of the library writes to the descriptor itself is not rerouted.
 
 Of that first use a run prints its own lines and none of the library's informational ones. FlashInfer logs through
 loggers of its own, at the level the variable `FLASHINFER_LOGGING_LEVEL` names when the library is imported, and at
@@ -2195,10 +2207,10 @@ is an `ERROR` before the plan; left to its default, the count follows the schedu
 | `--speculative-config JSON` | -- | the speculative configuration of a client, as the text of a JSON object; it makes the run one with draft tokens as well. Every key is answered (the table below), and a run prints one line for it. Beside `--draft-tokens N` the object is the one that is read, and the two must name one count: two counts are one `ERROR` line of the run, before the plan |
 | `--draft-vocab FILE` | -- | read only beside one of the two flags above. With `--model`, required: the JSON list of token ids the drafter proposes from. Without `--model` the flag is an error: the seeded run draws its list from the seed |
 | `--sequences N` | `1` | accepted at 1 only: a run with draft tokens serves one request. Another count, the list a plain run takes, or a word is one `ERROR` line of the run, before the plan: "a session with a drafter serves one sequence: one request, as the drafter rows are for" |
-| `--force-tokens N` | `32` without `--model`, or what the schedule needs if that is more; off with it | produce exactly N new tokens, ignoring the end token |
+| `--force-tokens N` | `32` without `--model`, or what the schedule needs if that is more; off with it | produce exactly N new tokens, none of them an end token: the end tokens are kept out of the token choice of the model. The drafter's proposals are not touched: one may be an end token, which the model never chooses, so the step that verifies it keeps nothing from that proposal on |
 | `--stack`, `--provider BLOCK=KEY`, `--check-kernels` | as in a plain run | the stack of the model's blocks and of the drafter's (the row of a block of the drafter follows the stack, the GPU and, for its token choice, the size of the draft vocabulary, as its own table has them: a pass has kernel rows of cuDNN Frontend in `native` and `fe-entries` alone, and the two library rows in `native` alone), and the rows of the MODEL's blocks in both kinds of its steps: a row selected with `--provider` must serve the verify step and the decode step, or the plan declines by that row's sentence. A block of the drafter (`draft.<block>`) is selected in the drafter's plan: `--provider draft.projection=torch_ref.linear` puts the five multiplies of a pass on their reference chain where a kernel row would serve them; the reference of the checks is not changed by it |
 | `--dump-tokens FILE` | -- | the file of a plain run with `"sample": "qwen_dense/02_speculative_decode"`, the drafted tokens of a step (`draft_tokens`) and, per prompt, `kept`: the drafted tokens every step kept |
-| `--model`, `--prompt`, `--messages`, `--max-tokens`, `--max-model-len`, `--temperature`, `--text-out`, `--no-stream`, `--layers`, `--reference-precision` | as in a plain run | the flag table at the top of this page; a request body is answered field by field ("A request body and its options"); under `--max-model-len` the limit of new tokens is held together with the rows the last verify step writes behind the last new token (one fewer than the drafted tokens), so the limit that fits is that many smaller than in a plain run |
+| `--model`, `--prompt`, `--messages`, `--benchmark-card`, `--benchmark-cell`, `--max-tokens`, `--max-model-len`, `--temperature`, `--text-out`, `--no-stream`, `--layers`, `--reference-precision` | as in a plain run | the flag table at the top of this page; a request body is answered field by field ("A request body and its options"); under `--max-model-len` the limit of new tokens is held together with the rows the last verify step writes behind the last new token (one fewer than the drafted tokens), so the limit that fits is that many smaller than in a plain run |
 | `--no-capture` | recorded on `native` | launch every block of every step from Python: the verify step and the prompt's decode step too. The same kernels and the same tokens |
 | `--dump-census FILE` | -- | not with draft tokens: a usage error. A plain run writes the launch records of a decode step |
 | `--perf`, `--perf-warmup N`, `--perf-steps N`, `--perf-requests N`, `--perf-report FILE`, `--perf-clock-lock MHZ` | -- | the performance mode at this count of draft tokens (the sample README, "The performance mode": "With draft tokens"): the decode rate of the loop, in a report that states what the steps of its timed requests launched from Python, by a count. `--perf-steps` counts the new tokens of a request behind its first. Not with `--stack reference`, `--force-tokens`, a limit flag, several prompts or `--perf-trace-records`; a flag of the mode without `--perf` is a usage error |
@@ -2971,9 +2983,10 @@ it has the two lines of cuDNN Frontend's entries, and the two multiplies stay on
   the first call from the static scales of the load, never in a call. Launch order at these rows: as at 64 -- the
   kernel signals the launch after it before its last output tiles are written; in `native` that launch is the
   library's down multiply, which waits in front of its first load, in `fe-entries` the chain's, which starts when
-  the kernel has ended. A run counts the row as the kernel row it is: with it a pass of one sequence in `native` has
-  no block on a fallback row at any row count, and the first-token line of the performance mode says so ("What is
-  not here" below).
+  the kernel has ended. A run counts the row as the kernel row it is -- with it a pass of one sequence in `native` has
+  no block on a fallback row at any row count -- and the row says of itself that it is an interim
+  (`ProviderRow.interim`): the first-token line of the performance mode names the block once more, `of them on an
+  interim row: mlp.gate_up`, and keeps `not a time to first token of record` ("What is not here" below).
 * **MLP down.** The library's 4-bit multiply at every row count of a pass, 2 to 8,192. Behind the entry it reads the
   entry's operand as it is, the decode step's pair. Behind the chain -- a gate / up that a selection puts on it --
   the block scales come row by row, and the block
@@ -2989,7 +3002,19 @@ it has the two lines of cuDNN Frontend's entries, and the two multiplies stay on
   output of a call of such a row is held, row by row, to its twin's at a cosine above 0.999; the largest distance of
   an element is printed against 0.02 and gates nothing. A call that writes 4-bit codes with their block scales -- the
   gate / up entry, the head's quantise entry -- has no bf16 output: it is held at the same cosine on the rows its
-  codes stand for, every code times the scale of its block, against the same rows of its twin's. A held pass goes on
+  codes stand for, every code times the scale of its block, against the same rows of its twin's. The gate / up's
+  twin returns one code per element, and where its own scaled value is within the bound of the encode scale of the
+  midpoint of two codes -- `torch_ref.NVFP4_ENCODE_BOUND`, 5 x 2**-23 of the value; the midpoint itself included --
+  it lists both (`torch_ref.nvfp4_code_bracket`): the kernel's encode goes through two approximate reciprocals and
+  may write either. There the cosine reads the twin's row at the kernel's code where that code is the twin's second
+  one and the block has the twin's scale byte; a code off the bracket, and every code of a block with another scale
+  byte, is compared with the code the twin returned. One thing this reading cannot see: at an exact tie under a
+  static scale and a block scale that are powers of two the entry's page states one code (round to nearest even);
+  there the cosine takes either as well, and the tie rule is the entry's own suite's to hold. The bracket is formed
+  from the twin's values alone, the bar stays 0.999 and the band `swiglu_fp4` is judged as it is; the block's line
+  says behind the bar how many codes were read so
+  (`with <n> codes at a rounding tie of the fp64 chain read as the chain's`). The line of the head's quantise has
+  no such clause: its rows are held to the bytes its twin returned. A held pass goes on
   with the chain's own result behind such a call, so its byte lines stay gated. The `blocks of a pass` line of a run counts these rows beside the norm's, the recurrence's,
   the projections' and the gated attention block's -- `9 of 9 kernel rows` for one sequence in `native`, at 1,024
   tokens as at 64 --, with a line
@@ -3476,11 +3501,17 @@ what served those passes (`route prompt-pass: 1 pass, 26 tokens; ...`; the file:
 by block, what a kernel serves, what a library call over a copy of the weights and what a reference chain. While a
 block of a pass is on a fallback row -- a reference chain, a library call over a copy -- the run is of class
 `orientation` (`blocks of a prompt pass on fallback rows`) and its line ends in `not a time to first token of
-record`: kernel rows beside chains do not make that time a figure of record.
+record`: kernel rows beside chains do not make that time a figure of record. Nor does a kernel row that is an
+interim row: while a block of a pass is on one, the line names it behind the kernels (`of them on an interim row:
+...`) and ends in the same words, the file lists it (`pass_blocks.interim`), and the class has the reason `blocks of
+a prompt pass on interim rows`. What marks such a row is an attribute of the row, not what the row says it serves,
+and the row counts for the passes that ran on it: a prompt of one token is a decode step and runs no pass, so its
+run names no interim row and has no such reason.
 
 **What is not here.** A kernel under every block of a pass beyond one shape -- on compute capability 10.0 the stack
-`native` at one sequence, at every row count of a pass, where the line of a run no longer ends in `not a time to first
-token of record` --, and a time to first token of record: no time of the route has been measured, and this file
+`native` at one sequence, at every row count of a pass; up to 64 rows the line of a run there no longer ends in `not
+a time to first token of record`, above them it still does, for the interim row --, and a time to first token of
+record: no time of the route has been measured, and this file
 states no speed and no time of it. A prefill kernel of the MLP's gate / up: above 64 rows a pass runs the decode
 step's entry in one launch, an interim row, until that kernel takes its place. The kernel rows
 of a pass are those of a linear-attention layer -- its conv, its recurrence and its gated norm on their entries, the

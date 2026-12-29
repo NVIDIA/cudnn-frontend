@@ -242,7 +242,7 @@ _FILLED_AT_BUILD = frozenset(
     "final_o_ptr final_lse_ptr final_o_strides final_lse_strides "
     # The bias / kv_mask slots of the sm107 f16 d128-file host (dense-only arms; a THD plan never requests them).
     "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax o_scale "
-    "sf_k_ptr sf_v_ptr sf_k_strides sf_v_strides attn_scale_ptr".split()
+    "sf_k_ptr sf_v_ptr sf_k_strides sf_v_strides attn_scale_ptr bi_om_slots bi_persist_ctas".split()
 )
 _FILLED_PER_CALL = frozenset(
     "q_ptr k_ptr v_ptr o_ptr lse_ptr sinks_ptr meta_ptr o_desc_ptr problem_size k_strides v_strides lse_ext n_pages thd_q_lens_ptr thd_kv_lens_ptr "
@@ -311,6 +311,20 @@ def _positional_order(api) -> Tuple[Any, Any, List[str]]:
     if seen is not None and seen != order:
         raise NotImplementedError(f"{km.__name__}: positional ABI {order} disagrees with the compiled wrapper {seen}")
     return raw, compiled, order
+
+
+def _bi_launch_counts(api):
+    """The batch-invariant merged-O slot count and persistent CTA count, launch arguments of a template rendered for them
+    (its ``bi_om_slots`` / ``decode_bi_persist_ctas`` marker). Such a template refuses a zero count: it would reach the
+    slot claim's modulus or launch an empty grid."""
+    params = getattr(getattr(api, "_k_mod", None), "FROST_TEMPLATE_PARAMS", None)
+    slots = int(api._bi_om_slots()) if hasattr(api, "_bi_om_slots") else 0
+    persist = int(getattr(getattr(api, "_selected_kernel", None), "persist_ctas", 0) or 0)
+    if getattr(params, "bi_om_slots", 0) and slots <= 0:
+        raise ValueError("cudnn.sdpa: the batch-invariant merged-O placement needs bi_om_slots > 0")
+    if getattr(params, "decode_bi_persist_ctas", 0) and persist <= 0:
+        raise ValueError("cudnn.sdpa: the batch-invariant persistent split needs bi_persist_ctas > 0")
+    return slots, persist or None
 
 
 def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
@@ -414,6 +428,9 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     put("n_splits", 0 if device_split else int(api.split_kv))
     put("split_rows", int(s.split_workspace.rows) if device_split else 0)
     put("split_sm_count", int(api._device_sm_count_for_split()) if device_split else 0)
+    slots, persist = _bi_launch_counts(api)
+    put("bi_om_slots", slots)
+    put("bi_persist_ctas", persist)
     put("ragged_q_addr", 0)
     put("ragged_q_div", 1)
     put("seq_q_lens_addr", 0)
@@ -1024,7 +1041,7 @@ _FILLED_AT_BUILD_DENSE = frozenset(
     "block_table_ptr block_table_v_ptr table_strides table_v_strides n_pages gate_ptr gate_strides ragged_q_addr ragged_q_div "
     "score_max_ptr score_sum_exp_ptr score_max_strides score_sum_exp_strides "
     "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax o_scale key_mask_ptr key_mask_strides "
-    "sf_k_ptr sf_v_ptr sf_k_strides sf_v_strides attn_scale_ptr".split()
+    "sf_k_ptr sf_v_ptr sf_k_strides sf_v_strides attn_scale_ptr bi_om_slots bi_persist_ctas".split()
 )
 _FILLED_PER_CALL_DENSE = frozenset(
     "q_ptr k_ptr v_ptr o_ptr q_strides k_strides v_strides o_strides lse_ptr lse_strides sinks_ptr meta_ptr o_desc_ptr problem_size seq_q_lens_addr "
@@ -1496,6 +1513,9 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     put("key_mask_ptr", None)
     put("key_mask_strides", (0, 0))
     put("attn_scale_ptr", None)  # a device-scale plan binds it per call (s.has_device_scale)
+    slots, persist = _bi_launch_counts(api)
+    put("bi_om_slots", slots)
+    put("bi_persist_ctas", persist)
     # Plans with negate_scores (SM100/SM107/SM120) run at |scale| (#1435): BMM1 negates S, and EVERY per-score constant of the kernel is
     # bound at that one effective positive magnitude -- the exp2 scale and the additive arms' 1 / scale alike.  The bias / additive kv_mask
     # arms fold their operand pre-scale as ``S_raw + bias * inv_scale``; with S_raw = -(Q.K) and inv_scale = 1 / |scale| that is

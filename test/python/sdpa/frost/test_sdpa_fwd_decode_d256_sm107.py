@@ -358,7 +358,6 @@ def test_sm107_decode_body_matches_the_sm100_body():
                 'BI_CPC = int(getattr(CFG, "BI_CPC", 1))',
                 'BI_PERSIST = bool(getattr(CFG, "BI_PERSIST", 0))',
                 "BI_MULTI = BI and SPLIT_KV > 1 and (BI_CPC > 1 or BI_PERSIST)",
-                'BI_PERSIST_CTAS = int(getattr(CFG, "BI_PERSIST_CTAS", 0))',
             )
         ): "",
         # The class's in-launch fold bound, read only by cluster_combine_supported.

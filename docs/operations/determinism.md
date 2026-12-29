@@ -185,7 +185,7 @@ arbitrary user callbacks.
 | `GatedNormQuantPrefill` (gated RMSNorm per head of 128 + static FP8 quantization for prompt rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes under one static FP32 scale, optionally the BF16 output; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `SwigluFp4Decode` (block-scaled FP4 gate / up product with SwiGLU for decode rows) | fprop (inference step) | FP4 E2M1 in / out with E4M3 block scales; FP32 accumulate; BF16 intermediate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `AttentionPrepareDecode` (attention preparation decode step) | fprop (inference step) | BF16 in and out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
-| `RowQuantizeFp4Decode` (4-bit block-scaled quantization of decode rows) | fprop (inference step) | BF16 in; FP4 E2M1 codes with E4M3 block scales out | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
+| `RowQuantizeFp4Decode` (4-bit block-scaled quantization of decode rows; width 5120 or 17408) | fprop (inference step) | BF16 in; FP4 E2M1 codes with E4M3 block scales out | Unsupported | SM100: Supported at width 5120; Unverified at width 17408 (no golden at that width; its replay, batch invariance and locality cases passed on an aarch64 host with the CUDA 13.4 compiler, and the CUDA 12.9 compiler and an x86 host have not run that width, see the [report](../../test/python/determinism_goldens/README.md#fp4-row-quantization-decode-step-replay-batch-invariance-locality-and-goldens)); SM103: Unverified (width 17408 is declined there; the decline has not run on a device) | Unverified (no golden; at width 17408 the replay, batch invariance and locality cases passed on an aarch64 host with the CUDA 13.4 compiler, and an x86 host has not run that width) |
 | `RowQuantizeFp8Decode` (per-row FP8 quantization of decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `RowArgmaxDecode` (row argmax with an id-table lookup for decode rows) | fprop (inference step) | BF16 in; INT32 or INT64 out (the column, or the id table's element) | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `simplified_sparse_attention_forward` | fprop | BF16 output; FP32 indexer loss | Unsupported | SM100: Replay only; SM103: Replay only | Replay only |
@@ -253,6 +253,7 @@ arbitrary user callbacks.
 | FROST SM100/SM103 D128 multi-Q with a device-resident FP32 `attn_scale` (engine 20535; nonpaged THD, `PACK_GQA=1`) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this owner | SM100: Supported (tested a negative and a zero scale, ragged THD with empty and one-token sequences); SM103 unverified | Unsupported for this owner |
 | FROST SM100/SM103 D128 single-Q with a device-resident FP32 `attn_scale` (engine 20532 at D128; paged THD, `PACK_GQA=1`, the first ranked `SPLIT_KV` > 1 plan) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this owner | SM100: Supported (tested a negative scale at decode and a zero scale at four-token MTP, pages of 16 and 64); SM103 unverified | Unsupported for this owner |
 | FROST SM100/SM103 D256 lookahead with a device-resident FP32 `attn_scale` (engine 20519 at D256; paged THD, the first ranked `SPLIT_KV` > 1 plan, else the first plan) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this owner | SM100: Supported (tested a zero scale at four-token MTP and a negative scale at ragged prefill, pages of 16 and 64); SM103 unverified | Unsupported for this owner |
+| FROST SM90 three-warpgroup with a device-resident FP32 `attn_scale` (engine 20540 at D64 and D128; paged THD, the first ranked `SPLIT_KV` > 1 plan, else the first plan) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | H100: Supported (tested a negative scale at D128 decode and a zero scale at D64 prefill, pages of 16); other Hopper parts unverified | Unsupported for this owner | Unsupported for this owner |
 | FROST SM100/SM103 paged THD packing a GQA group the 128-row tile does not divide whole (engine 20532 at D64 / D128 with `SPLIT_KV` > 1, engine 20535 at D128 unsplit, engine 20519 at D256; `PACK_GQA=1`, G 3, 5, 6, 7 tested) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for these owners | SM100: Supported (tested ragged paged THD with empty and one-token sequences, a window, fixed split counts 1-9); SM103 unverified | Unsupported for these owners |
 | FROST grid / lean-walk split-combine component (fixed reducer form and split count) | fprop combine only | FP32 partial O/LSE, FP16/BF16 O | Unverified | Supported (tested configurations) | Supported (tested configurations) |
 | FROST dedicated D192/V128 two-CTA packed, dense-Q paged forward (fixed split, standalone) | fprop | matching FP16/BF16 Q/K/V/O, FP32 Stats | Unverified | Unverified | Supported (tested configurations) |
@@ -415,6 +416,18 @@ See the
 [coverage record](../../test/python/determinism_goldens/README.md#sm100-d128-fp8-swap-ab-in-launch-reduction-2026-12-11-pt),
 the [paged D128 record](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-swap-ab-past-sixteen-rows-2026-12-21-pt)
 and the [64-row body record](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-64-row-in-launch-reduction-2026-12-26-pt).
+
+When a plan's grid runs more than two waves of short units (at most 16 KV
+tiles) outside the in-launch reduction, the 64-row body's CTAs are persistent
+and take further units from cluster launch control. A unit's bytes do not
+depend on the CTA that runs it: in the tested configurations (one KV head
+unsplit, two KV heads at two chunks) every row of a persistent batch of
+ragged, empty and one-tile units stores the O and Stats bytes of its sequence
+in a launch of one CTA per unit, and relaunches of a fixed batch store the
+same bytes. With a negative K descale whose logits take the exact exponent
+form, only O is compared. Verified on compute capability 10.0 and 10.3 (152 SMs)
+and 10.7 (212 SMs); see the
+[persistent-CTA record](../../test/python/determinism_goldens/README.md#sm100--sm103--sm107-paged-d128-fp8-64-row-body-persistent-ctas-2026-12-28-pt).
 
 The paged D128 rendering of the SM100 half swap-AB decode tile has the same
 in-launch form. The default plan takes it on 148-SM parts for 2, 4, 8 and 16

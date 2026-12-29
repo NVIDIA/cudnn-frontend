@@ -279,7 +279,8 @@ from whatever GPU you have.**
   prints each changed cell beside its twin's regret.
 - Transfers (`PART_TRANSFERS`, `DTYPE_TRANSFERS`) lend by study id. A refit that replaces a lent entry moves the replaced
   entry to `TRANSFER_RETAINED`, unless the borrower is timed and the new study is added to the transfer. Detector:
-  `benchmark/placement_gen/transfer_drift.py origin/develop` reports 0 changed borrowers;
+  `benchmark/placement_gen/transfer_drift.py origin/develop` reports 0 changed borrowers (the `placement-transfer-drift`
+  pre-commit hook fails a commit that leaves one with no entry);
   `test_replacing_a_lent_entry_drops_its_borrowers_unless_retained`.
 - A split-chooser fit times every split `split_kv_candidates` can return, then runs the real-path check (new vs
   committed chooser on fresh cases) before commit.
