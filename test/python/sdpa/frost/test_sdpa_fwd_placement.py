@@ -1036,6 +1036,26 @@ def test_sm100_paged_unpacked_short_q_trails_only_a_fast_backend_engine(monkeypa
 
 
 @pytest.mark.L0
+def test_sm100_paged_unpacked_short_q_keeps_frost_past_group_two(monkeypatch):
+    """Groups past SM100_PAGED_UNPACKED_FAST_BACKEND_MAX_GROUP stay on FROST behind eng10. The row packs them (another class); run
+    unpacked they would key `prefill_short_q`, where no timing backs a trail."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd import heuristics
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: placement.SM100_PAGED_UNPACKED_FAST_BACKEND_SINCE)
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM100)
+    fast = next(iter(placement.SM100_PAGED_UNPACKED_FAST_BACKEND_ENGINES))
+    cells = [dict(b=32, h_q=g * 8, h_kv=8, s_q=96, s_kv=4096, page_size=64) for g in (3, 4, 5, 6, 7, 8)]
+    f = lambda cell: _facts(has_paged_kv=True, thd=True, padded=True, d_qk=128, d_v=128, backend_lead_engine=fast, **cell)  # noqa: E731
+    assert all(placement_table.class_key(_SM100, f(c))[4] != "prefill_short_q" for c in cells)
+    monkeypatch.setattr(heuristics, "_prefer_thd_pack_gqa", lambda caps, facts: False)
+    for c in cells:
+        assert placement_table.class_key(_SM100, f(c))[4] == "prefill_short_q", c
+        assert not placement._sm100_paged_unpacked_behind_fast_backend(f(c)) and placement.place(spec, f(c)) != placement.TRAIL, c
+
+
+@pytest.mark.L0
 def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
     """Native nonpaged THD with one query row behind a backend engine in THD_Q1_FAST_BACKEND_ENGINES: an unsplit launch in a listed class
     trails, a split one trails only below its device's cache floor and a longer cache never turns its trail back into a lead. Behind
