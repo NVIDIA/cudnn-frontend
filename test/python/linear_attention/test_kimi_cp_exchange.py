@@ -625,7 +625,7 @@ def test_auto_distributed_replay(monkeypatch):
                 dist.all_reduce(passed, op=dist.ReduceOp.MIN)
                 assert passed.item(), "target document changed across packing, replay or upstream gradient strides"
         # Exercise CrossingPieceExchange (slab >= 4096 with mixed local + multi-rank crossing docs,
-        # multi-piece local reduction/expansion at H=32, zero-row and two-row wire contributors, and
+        # multi-piece local reduction/expansion at H=32, ranks with zero and two crossing fragments, and
         # transition release on non-crossing ranks): verify accuracy against baseline and
         # reverse-order backward on a separate stream.
         from cudnn.linear_attention._kimi_cp_pieces import CrossingPieceExchange
@@ -633,10 +633,10 @@ def test_auto_distributed_replay(monkeypatch):
         c_slab, c_heads = 4096, 32
         if size == 8:
             c_bounds = torch.tensor([0, 4096, 8192, 15360, 20480, 30720, 31744, 32768], dtype=torch.int64)
-            c_expected_counts = [0, 0, 1, 2, 1, 1, 1, 1]
+            c_expected_fragments = [0, 0, 1, 2, 1, 1, 1, 1]
         else:
             c_bounds = torch.tensor([0, 4096, 11264, 16384], dtype=torch.int64)
-            c_expected_counts = [0, 1, 2, 1]
+            c_expected_fragments = [0, 1, 2, 1]
         torch.manual_seed(1811 + dist.get_rank())
         c_q, c_k = (torch.nn.functional.normalize(torch.randn(c_slab, c_heads, 128, device=device), dim=-1).bfloat16() for _ in range(2))
         c_v, c_dy = torch.randn_like(c_q), torch.randn_like(c_q)
@@ -648,8 +648,8 @@ def test_auto_distributed_replay(monkeypatch):
             with _collective_checks(group):
                 assert c_plan.strategy == "pieces" and isinstance(c_plan.compact_pieces, CrossingPieceExchange)
                 c_scan, c_crossing_runs, c_frag_pieces = c_plan.compact_pieces._schedule_for_heads(c_heads)
-                assert list(c_scan.counts) == c_expected_counts
-                assert 0 in c_scan.counts and 2 in c_scan.counts
+                assert len(c_frag_pieces) == c_expected_fragments[dist.get_rank()]
+                assert c_scan.capacity == 1
             c_max_pieces = torch.tensor(max(c_frag_pieces, default=0), dtype=torch.int32, device=device)
             dist.all_reduce(c_max_pieces, op=dist.ReduceOp.MAX)
             assert c_max_pieces.item() > 1, "CrossingPieceExchange test did not enter multi-piece fold/expansion"
@@ -662,6 +662,10 @@ def test_auto_distributed_replay(monkeypatch):
                     assert (c_saved.piece_transitions is None) == (not c_crossing_runs)
                 c_isolated.append(c_out.clone())
                 c_isolated.extend(grad.clone() for grad in kda_cp_backward(c_dy_in, c_saved))
+            # Two forward matrices and one backward matrix per peer, even at a document junction.
+            expected_bytes = 2 * 3 * (size - 1) * c_heads * 128 * 128 * 4
+            with _collective_checks(group):
+                assert c_plan.sent_bytes == c_plan.received_bytes == expected_bytes
             c_first, c_saved_first = kda_cp_forward(*c_xs[:5], safe_gate=False, plan=c_plan)
             c_second, c_saved_second = kda_cp_forward(c_xs[0], c_xs[1], -c_xs[2], c_xs[3], c_xs[4], safe_gate=False, plan=c_plan)
             with _collective_checks(group):
@@ -1120,24 +1124,25 @@ def test_crossing_piece_exchange_schedule():
             assert len(ex.local_blocks) == 0
             assert frag_piece_counts == (3,)
 
-    # Two contiguous crossing fragments on one rank merge into a single crossing run while keeping 2 wire rows.
+    # Both documents include rank 1 in their scans, but each direction only sends one row.
     bounds_two = [0, slab + 16384, 3 * slab + 16384, size * slab]
     ex_r1 = CrossingPieceExchange(bounds_two, size, 1, torch.device("cpu"))
     scan, crossing_runs, frag_piece_counts = ex_r1._schedule_for_heads(96)
-    assert list(scan.counts) == [1, 2, 1, 1]
+    assert scan.capacity == 1
+    assert scan.spans == [(0, 2, 1, 2), (1, 4, 0, 1)]
     assert len(crossing_runs) == 1
     assert crossing_runs[0][0] == slice(0, slab)
     assert len(frag_piece_counts) == 2
     assert crossing_runs[0][2] == sum(frag_piece_counts)
 
-    # CP8 mixed layout at H=32 (148 SMs on CPU): zero-row ranks, two-row rank, and 4-piece local splits.
+    # CP8 mixed layout at H=32 (148 SMs on CPU): local-only ranks, two crossing fragments, and 4-piece local splits.
     bounds_cp8 = [0, 4096, 8192, 15360, 20480, 30720, 31744, 32768]
     for rank in range(8):
         ex = CrossingPieceExchange(bounds_cp8, 8, rank, torch.device("cpu"))
         scan, crossing_runs, frag_piece_counts = ex._schedule_for_heads(32)
-        assert list(scan.counts) == [0, 0, 1, 2, 1, 1, 1, 1]
+        assert scan.capacity == 1
         if rank in (0, 1):
-            assert crossing_runs == [] and frag_piece_counts == ()
+            assert crossing_runs == [] and frag_piece_counts == () and scan.spans == []
         elif rank == 3:
             assert len(crossing_runs) == 1 and frag_piece_counts == (1, 1)
         elif rank in (2, 4, 5, 6):

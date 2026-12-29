@@ -405,9 +405,8 @@ class CrossingPieceExchange:
     """Crossing-only compact piece exchange with wave-optimal cuts and saved gathered M.
 
     Wholly-local documents on every rank never run summary kernels and never enter
-    collectives. Crossing fragments across all ranks are exchanged in ONE compact
-    packed [H, M] all_gather in forward (saved for backward) and ONE G-only
-    all_gather in backward.
+    collectives. Each rank contributes one outgoing row per direction:
+    [H, M] in forward (M is saved for backward) and G in backward.
     """
 
     def __init__(self, bounds, size, rank, device):
@@ -494,44 +493,30 @@ class CrossingPieceExchange:
         from ._kimi_cp_boundary import _middle_piece_count
 
         slab, size, rank = self.slab, self.size, self.rank
-        # For every rank r, list its crossing fragments: (doc_idx, local_lo, local_hi, piece_cuts)
-        per_rank_frags = [[] for _ in range(size)]
-        for doc_idx, (a, b) in enumerate(self.crossing_docs):
-            r0, r1 = a // slab, (b - 1) // slab
-            for r in range(r0, r1 + 1):
-                r_lo, r_hi = r * slab, (r + 1) * slab
-                f_lo = max(a, r_lo) - r_lo
-                f_hi = min(b, r_hi) - r_lo
-                length = f_hi - f_lo
-                p = _middle_piece_count(length, heads, self.sms) if length >= 4096 else 1
-                cuts = _fragment_cuts(length, p)
-                per_rank_frags[r].append((doc_idx, f_lo, f_hi, cuts))
-
-        # 2-level hierarchical scan: 1 wire row per crossing fragment per rank (<= 2 rows/rank!).
-        frag_counts = [len(frags) for frags in per_rank_frags]
-        doc_lo = {}
-        doc_hi = {}
-        rank_frags = []
-        row_cursor = 0
-        for r, frags in enumerate(per_rank_frags):
-            for doc_idx, f_lo, f_hi, cuts in frags:
-                if doc_idx not in doc_lo:
-                    doc_lo[doc_idx] = row_cursor
-                doc_hi[doc_idx] = row_cursor + 1
-                if r == rank:
-                    rank_frags.append((doc_idx, f_lo, f_hi, cuts, row_cursor))
-                row_cursor += 1
-
+        # The exclusive scan needs only the fragment continuing to the next
+        # rank in its direction. Two documents meeting on one rank can share
+        # that wire slot: neither scan consumes its last update, and the first
+        # transition acts on a zero seed. Only interior ranks need the saved M.
+        frag_counts = [int(bool(self.crossing_docs))] * size
         frag_spans = []
         frag_piece_counts = []
-        for doc_idx, _, _, cuts, r_pos in rank_frags:
-            lo_g, hi_g = doc_lo[doc_idx], doc_hi[doc_idx]
-            frag_spans.append((lo_g, hi_g, r_pos - lo_g, r_pos - lo_g + 1))
+        rank_frags = []
+        for a, b in self.crossing_docs:
+            first, last = a // slab, (b - 1) // slab
+            if not first <= rank <= last:
+                continue
+            lo = max(a - rank * slab, 0)
+            hi = min(b - rank * slab, slab)
+            length = hi - lo
+            pieces = _middle_piece_count(length, heads, self.sms) if length >= 4096 else 1
+            cuts = _fragment_cuts(length, pieces)
+            rank_frags.append((lo, hi, cuts))
+            frag_spans.append((first, last + 1, rank - first, rank - first + 1))
             frag_piece_counts.append(len(cuts) - 1)
 
         # Merge contiguous crossing fragments on this rank (no local docs in between) into ONE KDA/summary call!
         crossing_runs = []
-        for _, f_lo, f_hi, cuts, _ in rank_frags:
+        for f_lo, f_hi, cuts in rank_frags:
             np = len(cuts) - 1
             if crossing_runs and crossing_runs[-1][1] == f_lo:
                 prev_lo, prev_hi, prev_cuts, prev_np = crossing_runs[-1]
@@ -618,7 +603,7 @@ class CrossingPieceExchange:
         output = q.new_empty((len(q), heads, v.shape[2]))
         frames = {}
 
-        # ---- 1. Hierarchical crossing exchange: 1 row per crossing fragment on wire --
+        # ---- 1. Hierarchical crossing exchange: one row per rank and direction --
         crossing_boundary = None
         m_frag_all = None
         h_loc = m_loc = None
@@ -637,7 +622,7 @@ class CrossingPieceExchange:
             else:
                 h_frag = g.new_empty((0, heads, v.shape[2], k.shape[2]), dtype=torch.float32)
                 m_frag = g.new_empty((0, heads, k.shape[2], k.shape[2]), dtype=torch.float32)
-            h_frag_all, m_frag_all = scan.gather_pair(h_frag, m_frag, plan)
+            h_frag_all, m_frag_all = scan.gather_pair(h_frag[-1:], m_frag[-1:], plan)
             if crossing_runs:
                 frag_seeds = scan.fold(h_frag_all, m_frag_all, False)
                 crossing_boundary = self._expand_local_frags(h_loc, m_loc, frag_seeds, frag_piece_counts, False, stream_id)
@@ -707,7 +692,7 @@ class CrossingPieceExchange:
 
         outputs = tuple(x.new_empty(x.shape) for x in inputs)
 
-        # ---- 1. Hierarchical crossing exchange: 1 row per crossing fragment on wire --
+        # ---- 1. Hierarchical crossing exchange: one row per rank and direction --
         crossing_boundary = None
         m_frag_all = saved.piece_transitions
         m_loc = saved.frames["m_loc"][0] if "m_loc" in saved.frames else None
@@ -727,7 +712,7 @@ class CrossingPieceExchange:
                 g_frag, _ = self._reduce_local_frags(g_loc, m_loc, frag_piece_counts, True, stream_id)
             else:
                 g_frag = g.new_empty((0, heads, v.shape[2], k.shape[2]), dtype=torch.float32)
-            g_frag_all = scan.gather(g_frag, plan)
+            g_frag_all = scan.gather(g_frag[:1], plan)
             if crossing_runs:
                 frag_ends = scan.fold(g_frag_all, m_frag_all, True)
                 crossing_boundary = self._expand_local_frags(g_loc, m_loc, frag_ends, frag_piece_counts, True, stream_id)
