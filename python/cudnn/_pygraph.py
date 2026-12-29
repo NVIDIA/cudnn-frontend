@@ -455,6 +455,7 @@ class pygraph:
         self._reserved_uids: set = set()  # user-specified uids _alloc_uid must skip
         self._ambiguous_names: set = set()  # duplicate labels: excluded from the name index
         self._candidates: Optional[List["BaseEngine"]] = None  # manifest matches + registered
+        self._pinned_engines: List["BaseEngine"] = []  # engines an explicit plan of this graph named by a slot's declared pin
         self._facts: Dict[Any, Any] = {}  # analyzer (and SM partition) -> its record; see _facts_for()
         self._backend_declined: Optional[Exception] = None  # why the backend has no entries
         self._backend_entries: Optional[List[Any]] = None  # backend_plan_entries(), once
@@ -504,9 +505,10 @@ class pygraph:
         """The candidate engine answering for ``engine_id``, if any.
 
         The single owner lookup: dispatch, the ranking's output validation and
-        replay all go through it. An id names exactly one engine (the manifest
-        hands each slot one), so this is an equality test — and it must stay the
-        same test the manifest fallback below makes."""
+        replay all go through it (replay asks ``manifest.declared_pin_engine``
+        first, for an id whose gated slot declares the pin). An id names exactly
+        one engine (the manifest hands each slot one), so this is an equality
+        test — and it must stay the same test the manifest fallback below makes."""
         out = [engine for engine in self._candidate_engines() if engine.engine_id == engine_id]
         if not out:
             # Not a candidate for THIS graph, but the id may still name an
@@ -1406,11 +1408,18 @@ class pygraph:
         family whose coarse key matches, and nothing else — an engine is known
         because the library ships it, not because someone handed it over.
         (Candidate ORDER is not rank — ``heuristics.rank`` ranks.) Cached: the
-        graph is frozen at planning time anyway."""
+        graph is frozen at planning time anyway. An engine that an explicit plan
+        of this graph named through its slot's declared pin follows the manifest's
+        (``_create_declared_pin``), so that plan dispatches like any other; the
+        graph holds a plan by then and is not ranked again."""
         if self._candidates is None:
             from .engines import manifest
 
-            self._candidates = list(manifest.engines_for(self))
+            engines = list(manifest.engines_for(self))
+            if self._pinned_engines:
+                offered = {engine.engine_id for engine in engines}
+                engines += [engine for engine in self._pinned_engines if engine.engine_id not in offered]
+            self._candidates = engines
         return self._candidates
 
     def _finalize_backend_layout(self) -> None:
@@ -2556,10 +2565,24 @@ class pygraph:
         ``get_engine_and_knobs_at_index`` reported (``None`` / ``{}`` for a plan
         without tuning axes). A python engine's native knob object is accepted
         too, for callers that already hold one.
+
+        With the opt-in flag unset, the id of a slot that declares
+        ``pin_without_opt_in`` resolves for a graph of the slot's family that
+        selects no numerical note and is not lowered for the backend when the
+        id is asked for. ``validate()`` and ``build_operation_graph()`` lower a
+        graph the backend has a lowering for, so ask for the plan before them.
         """
         from .engines.base import PlanConfig
         from .engines.engine_ids import is_python_engine
 
+        if is_python_engine(engine_id) and all(engine.engine_id != engine_id for engine in self._pinned_engines):
+            from .engines import manifest
+
+            # Asked BEFORE validation and from the manifest table alone: only an id whose slot declares the pin for
+            # this graph leaves the ordinary path below, which every other request takes unchanged.
+            owner = manifest.declared_pin_engine(engine_id, self)
+            if owner is not None:
+                return self._create_declared_pin(owner, knobs)
         if not self._is_validated:
             self.validate()
         if is_python_engine(engine_id):
@@ -2579,6 +2602,57 @@ class pygraph:
         # as it is now, so the graph stops accepting nodes. Without this a
         # replay on a fresh graph left it mutable while _is_built said the plan
         # was ready, and a node added afterwards silently diverged from it.
+        self._freeze()
+        return self
+
+    def _create_declared_pin(self, owner: "BaseEngine", knobs: Any) -> "pygraph":
+        """Append the plan of an engine named through its slot's declared pin (``manifest.declared_pin_engine``).
+
+        The engine is not on offer for this graph, so it joins the graph's candidates for this call and
+        stays only if the call appends a plan. A graph that is not validated yet is then validated by the
+        family's python rules, as it is when the engine is on offer, and is not lowered for a backend that
+        will not run it. A call that appends no plan takes the engine out again: the graph plans afterwards
+        as if the id had never been asked for.
+
+        A graph that is lowered for the backend when the id is asked for is declined and left as it is: its
+        layout is the backend's by then. The test is the lowering, not the calls made before: a graph the
+        backend has no lowering for, and one whose lowering ``create_execution_plans()`` dropped because the
+        backend could not build it, are not lowered and keep the validation they have. A graph the backend
+        built and has no engine for stays lowered when ``create_execution_plans()`` refuses it, and is declined.
+        """
+        from .engines.base import PlanConfig
+
+        def lowered() -> Exception:
+            return cudnn_graph_not_supported(
+                f"engine_id {owner.engine_id} ({owner.name}) can be named with the opt-in flag unset only on a graph that is not lowered "
+                "for the backend: call create_execution_plan(engine_id, knobs) before validate() and build_operation_graph(). "
+                "A graph with a node the engine family's python validation does not cover is always lowered, and deserialize() "
+                "validates before it replays a plan: restore such a plan with the flag set"
+            )
+
+        if self._lowered_graph is not None:
+            # Declined before anything is touched: a lowered graph keeps its candidates cache.
+            raise lowered()
+        validated = self._is_validated
+        self._pinned_engines = self._pinned_engines + [owner]
+        self._candidates = None
+        try:
+            if not self._is_validated:
+                self.validate()
+            if self._lowered_graph is not None:
+                raise lowered()
+            if knobs is None or isinstance(knobs, dict):
+                knobs = owner.knobs_from_public(knobs or {})
+        except BaseException:
+            self._pinned_engines = [engine for engine in self._pinned_engines if engine is not owner]
+            self._candidates = None
+            if self._lowered_graph is None:
+                # Not lowered: what this call validated ran under the family's python rules only, so the graph
+                # goes back to the validation it came with and, if it had none, validates again on its own.
+                self._is_validated = validated
+            raise
+        self._plans = list(self._plans) + [PlanConfig(owner.engine_id, knobs)]
+        self._planning_done = True
         self._freeze()
         return self
 

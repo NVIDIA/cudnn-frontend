@@ -331,6 +331,10 @@ Follow the `cutedsl-kernel-integration` skill (`skills/cutedsl-kernel-integratio
 
 ## Other notes
 
+### Declaring an engine id pinnable with the opt-in flag unset
+
+`EngineSlot.pin_without_opt_in` is a product contract. Only `manifest.declared_pin_engine` reads it, and only `create_execution_plan` calls that: the id resolves for a graph of the slot's family that selects no numerical note and is not lowered for the backend when the id is asked for. Never read the field in `offered_ids()`, `engine_for_id()`, a heuristic or a ranking; a pin that appends no plan must leave the graph's candidates and validation as they were. A family that sets `skip_hooks_when_disabled` hands its engines no facts while no slot is on offer, so none of its slots may declare the pin. A slot that declares it joins `core/test_dispatch.py::test_exactly_one_slot_declares_the_pin` and brings, for its own family, the accept, reject, refused-pin and lowered-graph cells plus a GPU cell that compares the pinned output with the same pin under the flag (`gemm/frost/test_declared_pin.py`).
+
 ### Adding a convolution graph engine family
 
 Use `conv/frost/fprop_heuristics.py` entry points and upstream dense analysis; keep

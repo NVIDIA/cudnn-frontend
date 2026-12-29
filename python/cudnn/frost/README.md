@@ -20,6 +20,24 @@ ranks FROST first everywhere. Engines that are the only implementation of their
 operation (GDN/KDA/GDN2 -- the backend has no lowering for those nodes at all)
 are never gated.
 
+An opt-in slot may declare `pin_without_opt_in=True`. `create_execution_plan(engine_id, knobs)`
+then resolves that id for a graph of the slot's family with the flag unset. Naming an engine id
+is asking for the engine, so nothing is served unasked: the slot stays out of `offered_ids()`,
+out of the ranked list and out of every heuristic's proposals, and a graph that names no engine
+plans exactly as before. With the flag unset the pin resolves only on a graph that is not
+lowered for the backend when it is asked for. `validate()` and `build_operation_graph()` lower
+a graph the backend has a lowering for, and the pin's own validation lowers a graph with a node
+the family's python validation does not cover: on such a graph the pin declines with
+`cudnnGraphNotSupportedError`, and so does `deserialize()` of such a plan, which validates
+first. A graph the backend has no lowering for is never lowered, and `create_execution_plans()`
+drops the lowering of a graph the backend could not build: the pin resolves on both. A graph
+the backend built and has no engine for stays lowered after `create_execution_plans()` refuses
+it, so the pin declines there too. A graph that selects a numerical note, an id whose slot does
+not declare the pin and a graph of another family are declined as before with
+`no python engine on this graph owns engine_id N`; a note selected after a pin bars that
+graph's plans of the engine, as it does with the flag set. What the engine accepts stays its
+own `check_support()`. The FROST GEMM slot declares it.
+
 This document is the contract for the FROST side of that mechanism. If you are
 an agent or a human adding an engine, a kernel, a knob, or an op: read "The
 rules" at the bottom first, then the section for the layer you are touching.
@@ -1321,7 +1339,9 @@ block scale in the 128 x 4 layout of a padded `rows x columns` scale matrix is
    MATURITY (`opt_in=True` rows), and it is read in exactly one place
    (`engines/manifest.py`). It never tunes behaviour, selects a kernel, or
    changes a contract; parameters travel as typed dataclasses through the
-   loader.
+   loader. What a graph may reach with the flag unset is declared per slot in
+   that same table (`unlocked_by`, `required_numeric_note`,
+   `pin_without_opt_in`), never by another variable.
 8. **No monkey-patching and no import side effects.** The graph API is native
    Python (`graph.nodes` already records everything); engines are found by
    data, not by an import that mutates `cudnn.pygraph`. An engine module must
