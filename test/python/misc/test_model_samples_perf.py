@@ -754,22 +754,23 @@ def test_the_mode_on_route_prompt_pass_times_the_route_and_holds_its_passes(monk
 
 def test_the_interim_reason_of_a_run_on_route_prompt_pass_needs_a_pass_that_ran(monkeypatch, capsys, tmp_path):
     """``main()`` with ``--perf --prompt-route prompt-pass`` on the CPU, the seeded tiny model on the stand-ins, on a table
-    whose passes have a kernel row under every block and an interim row under one of them at every row count -- planted
-    here: ``loop.served_by`` reads every plan of a pass so.  A prompt of one token is a decode step and runs no pass:
-    the file's ``pass_blocks`` are the three lists of the full chunk -- what a pass would run on -- without
-    ``interim``, the class has no reason of an interim row, and the first-token line names the kernels of a pass and
-    ends there.  A prompt of 65 tokens is one pass, on that row: the file lists the block (``pass_blocks.interim``),
-    the class has the reason, and the line names the block once more and ends in ``not a time to first token of
-    record``."""
+    whose passes have a kernel row under every block and, above 64 tokens, an interim row under one of them -- planted
+    here: ``loop.served_by`` reads every plan of a pass so, the full chunk's with the row.  A prompt of one token is a
+    decode step and runs no pass: the file's ``pass_blocks`` are the three lists of the full chunk -- what a pass
+    would run on -- without ``interim``, the class has no reason of an interim row, and the first-token line names
+    the kernels of a pass and ends there.  So it is for a prompt of 64 tokens, one pass that ran and not on that row:
+    the reason is of the pass that ran, never of the full chunk's plan.  A prompt of 65 tokens is one pass on that
+    row: the file lists the block (``pass_blocks.interim``), the class has the reason, and the line names the block
+    once more and ends in ``not a time to first token of record``."""
     from model_samples import loop, perf
 
-    served_by, lists = loop.served_by, []
+    served_by, planted = loop.served_by, {}
 
     def stood_in(plan):
-        """The lists of ``plan`` read as a kernel row under every block of it, the second of them an interim row."""
+        """The lists of ``plan`` read as a kernel row under every block of it; above 64 tokens the second of them an interim row."""
         labels = [label for kind in ("kernels", "copies", "chains") for label in served_by(plan)[kind]]
-        lists.append({"kernels": labels, "copies": [], "chains": [], "interim": labels[1:2]})
-        return lists[-1]
+        planted[plan.tokens] = {"kernels": labels, "copies": [], "chains": [], **({"interim": labels[1:2]} if plan.tokens > 64 else {})}
+        return planted[plan.tokens]
 
     def first_token(screen):
         """The line of the time to first token of a screen with what is wrapped under it, as one line."""
@@ -784,7 +785,7 @@ def test_the_interim_reason_of_a_run_on_route_prompt_pass_needs_a_pass_that_ran(
     arguments = ["--perf", "--prompt-route", "prompt-pass", "--perf-steps", "6", "--perf-requests", "2", "--perf-warmup", "2"]
     interim, fallback, caveat = perf.PASS_INTERIM_ROWS, perf.PASS_FALLBACK_ROWS, "; not a time to first token of record)"
     ran = {}
-    for name, tokens in (("one_token", 1), ("one_pass", 65)):
+    for name, tokens in (("one_token", 1), ("short_pass", 64), ("one_pass", 65)):
         capsys.readouterr()
         with monkeypatch.context() as patched:
             patched.setattr(model_samples.TextIO, "render_chat", lambda self, *arguments, tokens=tokens, **options: "7" * tokens)
@@ -793,8 +794,10 @@ def test_the_interim_reason_of_a_run_on_route_prompt_pass_needs_a_pass_that_ran(
         assert code == 0 and shown[-1] == "[00] PASS", "\n".join(shown[-12:])
         data = json.loads((tmp_path / f"{name}.json").read_text())
         ran[name] = (data["protocol"]["prompt"], data["record"], first_token(shown[shown.index("cuDNN Frontend model sample: decode performance report") :]))
-    kernels = lists[0]["kernels"]
-    assert len(kernels) >= 3 and all(found == lists[0] for found in lists), "every plan of a pass of this run is read alike: an interim row at every row count"
+    chunk = max(planted)  # the tokens of a full chunk: the plan a prompt without a pass has its three lists from
+    kernels = planted[chunk]["kernels"]
+    assert len(kernels) >= 3 and all(found["kernels"] == kernels for found in planted.values()), "every plan of a pass names the same blocks"
+    assert 64 in planted and [tokens for tokens in sorted(planted) if "interim" in planted[tokens]] == [65, chunk], "the row: above 64 tokens alone"
     named = f"of a pass a kernel serves {', '.join(kernels)}"
 
     # one token: a decode step, no pass -- the three lists of the full chunk, no interim row, no reason of one, and the line ends behind the kernels
@@ -804,6 +807,13 @@ def test_the_interim_reason_of_a_run_on_route_prompt_pass_needs_a_pass_that_ran(
     assert interim not in record["reasons"] and fallback not in record["reasons"], record
     assert line.endswith(f" ms for a 1-token prompt (route prompt-pass: 1 decode step; {named})") and "interim" not in line, line
     assert perf.interim_reason(prompt["pass_blocks"]) == "" and loop.pass_interim(prompt["pass_blocks"]) == []
+
+    # 64 tokens: one pass, which ran, and not on the interim row the full chunk's plan has -- the lists of that pass: no interim row, no reason, no last words
+    prompt, record, line = ran["short_pass"]
+    assert (prompt["tokens"], prompt["passes"], prompt["decode_steps"], prompt["parts"]) == (64, 1, 0, "64 tokens")
+    assert prompt["pass_blocks"] == {"kernels": kernels, "copies": [], "chains": []}, "the lists of the pass that ran, not the full chunk's"
+    assert interim not in record["reasons"] and fallback not in record["reasons"], record
+    assert line.endswith(f" ms for a 64-token prompt (route prompt-pass: 1 pass, 64 tokens; {named})") and "interim" not in line, line
 
     # 65 tokens: one pass, on the interim row -- the file lists the block, the class has the reason, the line names the block and keeps its last words
     prompt, record, line = ran["one_pass"]
