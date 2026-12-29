@@ -1011,6 +1011,33 @@ def _matched_entry(row: str, facts, key: Optional[Tuple]) -> Optional[Entry]:
     return entry
 
 
+_VERIFY_GROUPS = {
+    "sdpa_fwd_prefill_sm80": frozenset({"gqa", "gqa_unpacked"}),  # its k_prefetch / d256 engines run decode-shaped up to the verify depth
+    "sdpa_fwd_prefill_sm90": frozenset({"gqa"}),
+    "sdpa_fwd_prefill_sm107": frozenset({"gqa", "gqa_partial"}),
+}
+
+
+def verify_fallback_classes(key: Optional[Tuple]) -> Tuple[Tuple, ...]:
+    """The prefill classes ``class_key(row, facts, verify=False)`` can give a graph whose verify class is ``key``: the classes
+    ``_matched_entry`` falls back to while ``key`` has no entry. Empty when no graph keys ``key``. The fallback runs the prefill phase
+    (``prefill_short_q`` under shape overrides); Rubin's partially packed verify group keys ``gqa`` there; an A100 dense d128 causal
+    group keys ``gqa`` or ``gqa_split`` by the planner's split, which the verify class does not carry. SM90 dense d192 x 128 has no
+    prefill class below the D192/V128 template's lead S_q, so its verify graphs have no fallback."""
+    if key is None or key[4] != "verify":
+        return ()
+    row, _, _, dims, _, layout, mask, _, group, _ = key
+    if group not in _VERIFY_GROUPS.get(row, ()) or (row == "sdpa_fwd_prefill_sm107" and layout.startswith("thd")):
+        return ()
+    if row == "sdpa_fwd_prefill_sm90" and dims == (192, 128) and layout == "dense":
+        return ()
+    phase = "prefill_short_q" if layout.endswith("_bounded") else "prefill"
+    groups = ["gqa" if group == "gqa_partial" else group]
+    if row == "sdpa_fwd_prefill_sm80" and (phase, layout, dims, mask, group) == ("prefill", "dense", (128, 128), "causal_br", "gqa"):
+        groups.append("gqa_split")
+    return tuple(key[:4] + (phase,) + key[5:8] + (g,) + key[9:] for g in groups)
+
+
 DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # study f16_transfer_ampere_hopper_20261129 (A100 80GB PCIe 300 W, cuDNN 9.24.0.43): f16 twins of the A100 nightly's rows whose
     # verdict the transfer changes, up to three per class, timed against these studies' bf16 verdicts (pre-registered holdout, scored
