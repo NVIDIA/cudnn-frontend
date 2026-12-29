@@ -1259,6 +1259,45 @@ SM90_PAGED_THD_D256_MAX_BACKEND_TILE_USE = 0.9
 SM100_PAGED_D192X128_FAST_BACKEND_ENGINES = frozenset({10})
 SM100_PAGED_D192X128_FAST_BACKEND_SINCE = 92900
 SM100_PAGED_D192X128_FAST_BACKEND_MAX_S_Q = 256
+# Backend engines that run native nonpaged THD one-row graphs on the SM100 family faster than FROST's unsplit plans. Backends before
+# cuDNN 9.30.0.39 rank eng10 (eng18 on cc 10.7) first there, which FROST beats at every length.
+THD_Q1_FAST_BACKEND_ENGINES = frozenset({8})
+THD_Q1_FAST_BACKEND_ROWS = {(10, 0): "sdpa_fwd_prefill_sm100", (10, 3): "sdpa_fwd_prefill_sm100", (10, 7): "sdpa_fwd_prefill_sm107"}
+# (cc, D, group) of the one-row THD classes whose unsplit FROST launch trails such an engine, both dtypes and both KV-tile sides. The
+# other classes keep their lead: FROST's unsplit multi-Q still beats eng8 there.
+THD_Q1_BEHIND_FAST_BACKEND = (
+    ((10, 0), 64, "gqa"),
+    ((10, 0), 64, "gqa_unpacked"),
+    ((10, 0), 64, "mha"),
+    ((10, 0), 128, "gqa"),
+    ((10, 0), 128, "mha"),
+    ((10, 3), 64, "gqa"),
+    ((10, 3), 64, "gqa_unpacked"),
+    ((10, 3), 64, "mha"),
+    ((10, 3), 128, "gqa"),
+    ((10, 7), 128, "mha"),
+)
+# Per device, the shortest cache from which a split one-row D64 / D128 launch still leads such an engine: a two-way split of an 8-tile
+# cache runs about twice eng8's time.
+THD_Q1_FAST_BACKEND_SPLIT_MIN_KV = {(10, 0): 1753}
+# The first backend whose eng10 finalizes these graphs on cc 10.0. Earlier ones rank eng10 first, then fail it and run eng8, so the
+# lead engine alone does not say which runs.
+THD_Q1_ENG10_RUNS_SINCE = 92800
+# Behind the eng8 an older backend runs in place of eng10 (THD_Q1_ENG10_RUNS_SINCE), FROST's unsplit D64 GQA / MHA launch keeps its lead.
+THD_Q1_BEHIND_UNRUN_ENG10 = (((10, 0), 64, "gqa_unpacked"), ((10, 0), 128, "gqa"), ((10, 0), 128, "mha"))
+
+
+def _thd_q1_class_keys(classes):
+    return frozenset(
+        (THD_Q1_FAST_BACKEND_ROWS[cc], cc, dtype, (d, d), "q1", "thd", "none", False, group, off_tile)
+        for cc, d, group in classes
+        for dtype in ("bf16", "f16")
+        for off_tile in (False, True)
+    )
+
+
+THD_Q1_BEHIND_FAST_BACKEND_KEYS = _thd_q1_class_keys(THD_Q1_BEHIND_FAST_BACKEND)
+THD_Q1_BEHIND_UNRUN_ENG10_KEYS = _thd_q1_class_keys(THD_Q1_BEHIND_UNRUN_ENG10)
 # Bounded THD (shape overrides) behind the backend's engine 9: that engine pays ~0.18 us per DECLARED batch entry whatever the
 # live batch (a per-CTA prologue), FROST's multi-Q owner does not. From this declared batch FROST leads.
 SM90_THD_OVERRIDE_LEAD_MIN_DECL_B = 256
@@ -1552,7 +1591,7 @@ def place(spec, facts, knobs=None) -> str:
 
     # Studies for an explicit implementation take precedence over inherited
     # placement, including a measured TRAIL and non-default legal variants.
-    if _sm100_paged_d192x128_behind_fast_backend(facts):
+    if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts):
         return TRAIL
     if _sm120_paged_body_split_lead(spec, facts):
         return LEAD
@@ -1729,7 +1768,7 @@ def place(spec, facts, knobs=None) -> str:
             return LEAD
         if spec.name == "sdpa_fwd_prefill_sm90" and _sm90_multi_q_d256_lead(facts):
             return LEAD
-        if _sm100_paged_d192x128_behind_fast_backend(facts):
+        if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts):
             return TRAIL
         if _sm120_paged_body_split_lead(spec, facts):
             return LEAD
@@ -2952,6 +2991,26 @@ def _sm100_paged_d192x128_behind_fast_backend(facts) -> bool:
     if key is None or key[:2] + ("bf16",) + key[3:] not in _SM100_PAGED_D192X128_CLASSES:
         return False
     return bool(facts.device_sm_count) and -(-facts.s_q // 128) * facts.b * facts.h_q > facts.device_sm_count
+
+
+def _thd_q1_behind_fast_backend(facts) -> bool:
+    """A native nonpaged THD graph with one query row behind a backend engine in THD_Q1_FAST_BACKEND_ENGINES, or on cc 10.0 behind an
+    eng10 the backend cannot run (before THD_Q1_ENG10_RUNS_SINCE, where it runs eng8). A launch its row splits
+    over KV (``placement_table._sm100_thd_split``) trails below THD_Q1_FAST_BACKEND_SPLIT_MIN_KV; an unsplit one trails in the classes
+    of THD_Q1_BEHIND_FAST_BACKEND_KEYS (THD_Q1_BEHIND_UNRUN_ENG10_KEYS behind the unrun eng10)."""
+    cc = tuple(facts.device_cc or ())
+    row = THD_Q1_FAST_BACKEND_ROWS.get(cc)
+    if row is None or facts.s_q != 1 or not facts.thd or facts.has_paged_kv:
+        return False
+    runs_eng8 = cc == (10, 0) and facts.backend_lead_engine == 10 and cudnn.backend_version() < THD_Q1_ENG10_RUNS_SINCE
+    if facts.backend_lead_engine not in THD_Q1_FAST_BACKEND_ENGINES and not runs_eng8:
+        return False
+    from cudnn.sdpa import placement_table
+
+    if placement_table._sm100_thd_split(row, facts):
+        return (facts.d_qk, facts.d_v) in ((64, 64), (128, 128)) and facts.s_kv < THD_Q1_FAST_BACKEND_SPLIT_MIN_KV.get(cc, 0)
+    keys = THD_Q1_BEHIND_FAST_BACKEND_KEYS if facts.backend_lead_engine in THD_Q1_FAST_BACKEND_ENGINES else THD_Q1_BEHIND_UNRUN_ENG10_KEYS
+    return placement_table.class_key(row, facts) in keys
 
 
 def _place_sm100_f16(caps: Capabilities, facts, knobs=None) -> str:

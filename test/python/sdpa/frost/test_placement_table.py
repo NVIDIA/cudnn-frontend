@@ -808,3 +808,24 @@ def test_replacing_a_lent_entry_drops_its_borrowers_unless_retained(monkeypatch,
         assert before and not changed
     else:  # only retained entries still lend, and drift names every borrower that lost its entry
         assert set(after.values()) <= kept and changed == set(before) - set(after) and changed
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("refit", ["graduated", "replaced"])
+def test_transfer_drift_counts_a_borrower_lost_only_when_it_resolves_to_no_entry(monkeypatch, refit):
+    """``transfer_drift.py --lost-only`` (the ``placement-transfer-drift`` pre-commit hook) fails on lost borrowers only. A borrower
+    that gains its own TABLE entry leaves ``borrowed`` and so reads as changed, but it still resolves and is not lost; a borrower
+    whose lent entry is replaced under a study its transfer never timed is lost."""
+    td = _transfer_drift()
+    before = td.borrowed(pt)
+    if refit == "graduated":
+        monkeypatch.setattr(pt, "TABLE", {**pt.TABLE, **before})
+    else:
+        monkeypatch.setattr(pt, "TABLE", {k: pt.Entry("always", None, "synthetic_refit") for k in pt.TABLE})
+        monkeypatch.setattr(pt, "TRANSFER_RETAINED", {})
+    changed = td.drift(before, td.borrowed(pt))
+    assert changed
+    if refit == "graduated":
+        assert {k for k, _, _ in changed} == set(before) and not td.lost(changed, pt)
+    else:
+        assert td.lost(changed, pt) == changed

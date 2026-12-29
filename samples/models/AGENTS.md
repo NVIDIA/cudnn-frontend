@@ -436,6 +436,9 @@ does not hold is printed as not known and ignored, so a new name for one of them
       of one prompt differ, with the passes it is said of. While a block of a pass is on a fallback row -- a
       reference chain, a library call over a copy -- a time on the route is no figure of record, and the run says
       so (`perf.PASS_FALLBACK_ROWS`): the first kernel row of a pass does not end that, the last fallback row does.
+      Nor is such a time a figure of record while a kernel row of a pass is an interim row: the row says so by its
+      attribute (`ProviderRow.interim`), never by its words, and the run by a reason of its own
+      (`perf.PASS_INTERIM_ROWS`).
     - A session with a drafter feeds its prompt on the route part by part: in front of every part the drafter's
       pass over the position in front of it (`Session._fill`) -- in front of the prompt pass, which writes its own
       last row into the buffer that row stands in --, behind a pass ONE call of the drafter over the positions of
@@ -1018,7 +1021,11 @@ rule (`fe.SOURCE_FILES`); an override by key takes the row of the run's stack wh
   the reason.
 - A hash names what ran only if an edit of what ran moves it: the list is closed to its fixed point, the `__init__.py`
   of every package on the way included, and a host test forms the fixed point again from the files. A module imported
-  inside a function is outside the rule.
+  inside a function is outside the rule. The module a hashed file launches its kernel through is inside it by name
+  (`cpp_launcher.py`), as the stream's is, and so are the module it imports (`_tupledict.py`) and the one beside an
+  entry that makes an operand of its launch (`gdn_tickets.py`): a launch that moves out of a hashed file leaves the
+  hash until the rule follows it. A rule by names is closed over those names alone: when a file joins the list, walk
+  its module-level imports without the names, and say of the hash which modules it covers.
 - "Dropped when the checks return" is a sentence about references: hold it with weak references while Python's
   collection of reference cycles is off, break a cycle where it is made (the stage clock is handed the device, not the
   session), and never hide one behind a collection. A census of live objects must not keep them alive: a list of the
@@ -1110,8 +1117,11 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
   the family README, with the kernel that replaces it -- which takes its one place in the table. It is checked as
   every kernel row of a pass, at its first and its last row count, with a fault planted in rows the decode step
   never reaches, and the launch behind it is held where the kernel signals early. A run counts it as the kernel row
-  it is. No text states a time of it. Detector, in `test/python/misc/test_model_samples_prompt_mlp_head.py`:
-  `test_every_row_count_of_a_pass_is_on_exactly_one_row_of_the_gate_up`.
+  it is, and the row carries the attribute `interim`: whether a time of a pass on it is a figure of record is read
+  from that attribute (`loop.pass_interim`), never from the tail of what the row says it serves. No text states a
+  time of it. Detector, in `test/python/misc/test_model_samples_prompt_mlp_head.py`:
+  `test_every_row_count_of_a_pass_is_on_exactly_one_row_of_the_gate_up` and
+  `test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in`.
 - A kernel under one block of a pass turned every byte line to `REPORTED`, and with them the hand-over of the layers
   no kernel had reached: a pass that handed over no state passed. Keep the byte gate on what stands in front of the
   first kernel of a pass, and say what stays printed behind it.
