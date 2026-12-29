@@ -162,6 +162,13 @@ arbitrary user callbacks.
 | `<op>_summary_forward_jax`, `<op>_summary_backward_jax` of KDA, GDN, GDN-2, GDP and Mamba-2 | fprop (state and state-gradient summaries) | BF16; FP32 states and transitions | Unsupported | SM100: Supported with `batch_invariant=True`; SM103: Unverified | Unverified |
 | `GdnDecodeFused` (fused GDN decode step) | fprop (inference step) | BF16 in; FP8 E4M3 and BF16 out; FP32 state | Unsupported | Supported | Supported |
 | `GdnVerifyFused` (fused GDN MTP-verify step) | fprop (inference step) | BF16 in; FP8 E4M3 and BF16 out; FP32 state | Unsupported | Replay only | Replay only |
+| `cudnn.ops.causal_conv1d(..., backend="se")`, packed | fprop, dgrad, history gradients | matching FP16/BF16/FP32 | Unverified | SM100/SM103: Supported (tested configurations) | Unsupported |
+| `cudnn.ops.causal_conv1d(..., backend="se")`, packed | wgrad, bgrad | matching FP16/BF16/FP32 parameters | Unverified | SM100/SM103: Replay only | Unsupported |
+| `cudnn.ops.causal_conv1d(..., backend="se")`, dense persistent SM103 route | fprop, dgrad, wgrad, bgrad | BF16 | Unsupported for this route | SM100: Unsupported for this route; SM103: Replay only | Unsupported for this route |
+| `cudnn.ops.causal_conv1d(..., backend="se")`, dense tiled route | fprop, dgrad | matching FP16/BF16/FP32/FP64 | Unverified | SM100: Supported (tested configurations); SM103: Unverified | Unverified (BF16 width-four SiLU only) |
+| `cudnn.ops.causal_conv1d(..., backend="se")`, dense tiled route | wgrad, bgrad | matching FP16/BF16/FP32/FP64 parameters | Not guaranteed (atomic parameter reduction) | Not guaranteed (atomic parameter reduction) | Not guaranteed (atomic parameter reduction) |
+| `cudnn.ops.b2b_causal_conv1d(..., backend="se")` | fprop, dgrad | matching FP16/BF16/FP32/FP64 | Unverified | SM100: Supported (tested configurations); SM103: Unverified | Unsupported |
+| `cudnn.ops.b2b_causal_conv1d(..., backend="se")` | projection, mixer and skip gradients | matching FP16/BF16/FP32/FP64 parameters | Not guaranteed (atomic parameter reduction) | Not guaranteed (atomic parameter reduction) | Unsupported |
 | `GdpBlockFused` (fused GDP block: convolution, gates, the `call_invariant` recurrence on `open_chunk` slots, output norm) | fprop (inference: prefill and decode on slots; the stateless call of whole sequences returns the same bytes, and writes a sequence's `saved` rows the same for any packing) | BF16 in / out; FP32 gate parameters and state | Unsupported | Supported; a sequence cut into calls at any tokens, one token per call included, also returns the one call's bytes, and so do the kept tokens of window calls (`num_accepted_tokens`), whatever drafts were dropped | Supported; same statement |
 | `cudnn.ops.causal_conv1d_update`, width four | fprop (inference step) | FP16 inputs, output, and state with FP32 accumulation | Supported (GH200, tested configurations; H100 NVL including `null_slot_index` rows and paged slot strides) | SM100: Supported (B200, `null_slot_index` rows and paged slot strides); SM103: Unverified | Unverified |
 | `cudnn.ops.causal_conv1d`, `cu_seqlens`-packed width-four SiLU on the native route, including zero-length sequences | fprop (output, `W - 1` final state); bprop under `torch.use_deterministic_algorithms(True)`, bias-free (dX, dInitialState; dWeight reduces over all sequences: replay only) | BF16 with FP32 accumulation | Supported (H100 NVL, tested configurations) | SM100: Supported (B200, tested configurations); SM103: Unverified | Unverified |
@@ -254,6 +261,8 @@ arbitrary user callbacks.
 | FROST SM100/SM103 D128 single-Q with a device-resident FP32 `attn_scale` (engine 20532 at D128; paged THD, `PACK_GQA=1`, the first ranked `SPLIT_KV` > 1 plan) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this owner | SM100: Supported (tested a negative scale at decode and a zero scale at four-token MTP, pages of 16 and 64); SM103 unverified | Unsupported for this owner |
 | FROST SM100/SM103 D256 lookahead with a device-resident FP32 `attn_scale` (engine 20519 at D256; paged THD, the first ranked `SPLIT_KV` > 1 plan, else the first plan) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this owner | SM100: Supported (tested a zero scale at four-token MTP and a negative scale at ragged prefill, pages of 16 and 64); SM103 unverified | Unsupported for this owner |
 | FROST SM90 three-warpgroup with a device-resident FP32 `attn_scale` (engine 20540 at D64 and D128; paged THD, the first ranked `SPLIT_KV` > 1 plan, else the first plan) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | H100: Supported (tested a negative scale at D128 decode and a zero scale at D64 prefill, pages of 16); other Hopper parts unverified | Unsupported for this owner | Unsupported for this owner |
+| FROST SM107 D128 multi-Q and shared single-Q with a device-resident FP32 `attn_scale` (engines 20559 and 20569 at D128; paged THD, the first ranked `SPLIT_KV` > 1 plan, else the first plan) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this owner | Unsupported for this owner | Supported (tested a negative scale at four-token MTP on both rows and a zero scale at multi-Q ragged prefill) |
+| FROST SM107 D256 lookahead with a device-resident FP32 `attn_scale` (engine 20557 at D256; nonpaged ragged THD causal prefill, the row's ranked plan) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this owner | Unsupported for this owner | Supported (tested a negative and a zero scale) |
 | FROST SM107 shared D256 lookahead with a device-resident FP32 `attn_scale` (engine 20570 at D256; paged THD, the first ranked `SPLIT_KV` > 1 plan, else the first plan) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this owner | Unsupported for this owner | Supported (tested a negative scale at four-token MTP and a zero scale at ragged prefill, pages of 64 and 16) |
 | FROST SM100/SM103 paged THD packing a GQA group the 128-row tile does not divide whole (engine 20532 at D64 / D128 with `SPLIT_KV` > 1, engine 20535 at D128 unsplit, engine 20519 at D256; `PACK_GQA=1`, G 3, 5, 6, 7 tested) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for these owners | SM100: Supported (tested ragged paged THD with empty and one-token sequences, a window, fixed split counts 1-9); SM103 unverified | Unsupported for these owners |
 | FROST grid / lean-walk split-combine component (fixed reducer form and split count) | fprop combine only | FP32 partial O/LSE, FP16/BF16 O | Unverified | Supported (tested configurations) | Supported (tested configurations) |
@@ -2388,3 +2397,30 @@ CUDA stream reproduced the corresponding output and five gradients byte-for-byte
 The split and uncut routes were also compared with an independent FP64 recurrence.
 For fixed-layout replay, use the same global offsets, CP group size, head geometry,
 device configuration and software version. These determine the automatic schedule and local cuts. The [distributed replay report](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/determinism_goldens/README.md#packed-kda-context-parallelism-on-b200) records the layouts, runtime and commands.
+
+## SE causal convolution
+
+The explicit `cudnn.ops.causal_conv1d(..., backend="se")` route has SM100/SM103/SM107
+repeatability coverage for packed FP16/BF16/FP32 forward, final history, and
+all gradients. Sequence batch-invariance checks cover width-eight SiLU with
+history in all three dtypes, plus the width-four BF16 persistent route's
+forward and dX. Repacking uses fixed inputs and upstream gradients, including
+empty and repeated sequences. Parameter gradients have a fixed reduction
+order for a fixed pack, but their bytes can change when packing or split
+count changes. They are replay-only.
+
+Dense SM103/SM107 BF16 K4 SiLU persistent calls have forward/backward replay
+coverage under strict deterministic mode. Dense tiled parameter reductions
+use atomics and reject strict mode (or warn under `warn_only=True`). Dense
+initial/final history is unsupported by this route. Packed SM80/86/89/90/120
+execution remains unverified for this integration. SM107 requires the DSL
+CUDA compiler version 13.4 or newer.
+See the operation guide for dispatch restrictions and the golden coverage
+report for commands, runtime versions, and measured stress coverage.
+
+On SM107, two green-context locality partitions retain packed output, dX,
+and history bytes against ordinary execution in the covered cases. The
+partition-specific split count can change parameter-gradient reduction
+grouping; those gradients are checked against independent numerical references.
+Their bytes can differ across partitions. Fixed-partition graph replay with
+changed offsets retains output and all gradient bytes against a direct call.
