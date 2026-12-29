@@ -1180,8 +1180,37 @@ requirements apply.
   plus positive FP32 scalar or 1-element CUDA tensor norms `w1_norm` / `w2_norm`
   (disjoint from writable outputs). Each transpose carries its scale layout.
   `BlockScaledTensor.dequantize()` restores F8_128x4 scales to logical order
-  when the fused factory produces a swizzled pack. Global backward quantization scales are
-  configured via `dy_norm`, `dgu_norm`, `x_wgrad_norm`, and `a_wgrad_norm`;
+  when the fused factory produces a swizzled pack. Each backward quantization
+  scale defaults to a fixed `1.0`. Set a field to `None` to compute that scale on
+  the GPU at each backward call. For example, to adapt only the output gradient
+  scale and leave the other three fixed, use
+
+  ```python
+  from cudnn.moe_ep import MoeEpDataPathConfig, MoeFormat
+
+  data_path = MoeEpDataPathConfig(
+      compute_format=MoeFormat.NVFP4,
+      dy_norm=None,
+      dgu_norm=1.0,
+      x_wgrad_norm=1.0,
+      a_wgrad_norm=1.0,
+  )
+  ```
+
+  Automatic `dy_norm` targets `672 / max(abs(dY))` and uses `1.0` for a zero
+  maximum. On EP8 each rank publishes one FP32 maximum alongside its
+  gradients using the existing input barrier. Ranks with no tokens publish
+  zero. Each expert rank reads all eight values from symmetric memory, so
+  automatic scaling needs no additional barrier or NCCL collective.
+
+  With a Python `float` for `w2_norm`, automatic `dgu_norm` is the effective
+  `dy_norm` clamped to `[2**-30, 2**30]`. With a tensor for `w2_norm`, it
+  uses `dy_norm * w2_norm / (672 * sqrt(H))` before clamping.
+  Automatic `x_wgrad_norm` and `a_wgrad_norm` use the
+  recorded input norm and minimum FC1 norm respectively, each divided by
+  four when `rht_wgrad=True`. Automatic scales are clamped to
+  `[2**-30, 2**30]`. A fixed scale can still underflow on small gradients.
+
   `stochastic_rounding=True` accepts integer `rng_seed` and `rng_offset` in
   `[0, 2**31 - 1]`, and `rht_wgrad=True` applies the 16-point Random Hadamard
   Transform (`rht_sign_mask`, default `0xB4D2`) on WGrad operands. When WGrad runs
@@ -1200,7 +1229,7 @@ requirements apply.
   `forward_record` storage is lease-checked against overlapping unfinished
   microbatches (including shallow dataclass copies) and post-overwrite
   retained-graph replay. NVFP4 `training_backward()` validates arguments and
-  buffers rank-locally before EP8 peer barriers and provides no coordinated
+  buffers rank-locally before EP8 communication and provides no coordinated
   cross-rank retry guarantee; callers must ensure every rank passes valid
   matching buffers before entry.
 - **Deferred / scheduled WGrad (`training_wgrad`)**: accepts either
@@ -1213,6 +1242,9 @@ requirements apply.
   `accumulate=True` with `accumulate_wgrad=False` raises `ValueError`, and
   accumulation must be warmed up once before CUDA Graph capture). NVFP4-only
   arguments (`dw1`, `dw2`, `accumulate_wgrad`) are rejected on MXFP8 instances.
+  Keep the returned NVFP4 operands and their `encoding_norms` together until
+  WGrad completes. Each automatic scale is a snapshot from that backward
+  call, so a later backward with separate output buffers can use different scales.
   Windowed deferred and inline WGrad use the same FP32 accumulation boundaries,
   including partial groups at the end of a skewed routing window.
 - **EP1 / EP8 collectives**: EP1 or a single EP8 NVLink domain is supported;
