@@ -1151,6 +1151,8 @@ class QwenDense:
         if position + tokens > state.capacity:
             raise ValueError(f"a prompt pass of {tokens} tokens from position {position} ends past the {state.capacity} positions of this state")
         layers = state.layers if state.tokens == 1 else state.prompt_layers()  # token 0 of a state of several: in front of its first verify step
+        # the slots of the sequences go down twice: the tensor, and -- with the pool of every linear-attention layer -- the same
+        # slots as host integers the state made beside it (``state.SequenceSlots``), so that no block reads the tensor to slice a pool
         next_ids, logits, normed = wiring.prompt_pass(call, weights, layers, state.slot_ids, position, ids, tokens)
         # what the next step and a drafter read of this pass: the last row of every sequence, in the state's own buffer
         if state.pass_hidden is None:

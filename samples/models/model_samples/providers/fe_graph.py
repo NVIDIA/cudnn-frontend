@@ -50,6 +50,7 @@ entries (``fe.GdnPromptEntriesBlock``) with the beta / alpha projection on this 
 
 from __future__ import annotations
 
+import inspect
 from typing import NamedTuple
 
 from ..census import Kernel
@@ -65,6 +66,23 @@ SHAPE_FIELDS = ("OUT_FEATURES", "IN_FEATURES")
 _GRAPHS: dict = {}
 #: the bf16 graphs of the process (:class:`MatmulBf16Graph`), by the same four: built once, shared by every session
 _BF16_GRAPHS: dict = {}
+#: what was read of the installed package, once a process: an entry found by its signature, a keyword an entry takes
+_READ_ONCE: dict = {}
+
+
+def _read_once(what, read):
+    """``read()`` at the first question for ``what`` in this process, and that answer at every later one: the installed
+    package does not change under a run, and reading a signature costs a call of a block more than it launches."""
+    if what not in _READ_ONCE:
+        _READ_ONCE[what] = read()
+    return _READ_ONCE[what]
+
+
+def _takes(operation, keyword: str) -> bool:
+    """Whether ``operation`` takes ``keyword``: read from its signature once a process."""
+    return _read_once((operation, keyword), lambda: keyword in inspect.signature(operation).parameters)
+
+
 #: the band the values of the bf16 multiply are held in against a reference multiply that rounds once (``tie_out.BANDS``):
 #: the band of the 8-bit graph's rows (``configs._graph_row``), by its name
 BF16_BAND = "bf16_rounding"
@@ -463,12 +481,18 @@ class GdnPromptGraphGatesBlock(GdnPromptEntriesBlock):
     """The linear-attention layer of a prompt pass with all four of its parts on cuDNN Frontend, each ONE call a layer for
     every row of the pass: the conv, the recurrence and the gated norm + quantise on their entries, as the block this
     one extends calls them, and the beta / alpha projection on the bf16 multiply of a graph this sample builds
-    (:class:`MatmulBf16Graph`).  The queries, keys and values go to the recurrence as columns of the conv's rows where
-    they stand."""
+    (:class:`MatmulBf16Graph`).  The recurrence reads its operands where they stand: the queries, keys and values as
+    columns of the conv's rows, the alpha and beta logits as columns of the multiply's rows, ``cu_seqlens`` as a tensor
+    of the plan.  The history is read and written where the session keeps it, as one slice of the pool.  What orders
+    the launches of a call is in ``providers.fe``, "Launch order of a call of that row"."""
 
     #: the three entries, the engine of the bf16 multiply -- which of its kernels a call launches is its plan for the
-    #: shape -- and around them PyTorch's own launches: the copy of the rows in front of the conv, the history read and
-    #: written, the copies of the beta and alpha logits, ``cu_seqlens``.  No multiply of a library is left in a call
+    #: shape -- and around them PyTorch's own launches: the copy of the rows in front of the conv, the copy of the
+    #: history that is the conv's initial state, and those the conv operation makes itself around its kernels, which
+    #: are its own choice for the call (the copy of the history it leaves into the pool among them).  A call
+    #: makes no cast of the slot ids, no gather and no scatter of the history, no copy of a logit and no
+    #: ``cu_seqlens``; with other slot ids than the session's own, or a conv without ``final_states_out``, the cast, the
+    #: gather and the scatter are back (``_conv_rows``).  No multiply of a library is left in a call
     kernels = (
         Kernel("causal_conv1d", "cuDNN FE", "engine"),
         Kernel("gdn_forward", "cuDNN FE", "engine"),
@@ -479,6 +503,7 @@ class GdnPromptGraphGatesBlock(GdnPromptEntriesBlock):
     #: a kernel makes the gate values: a checked pass holds them to the chain's in that kernel's band, by its name
     gate_values_band = BF16_BAND
     _multiply = None  # the bf16 multiply of this block, from its first use on
+    _starts = None  # ``cu_seqlens`` of the passes this block has been called for, from its first call on
 
     def _gates(self) -> MatmulBf16Graph:
         if self._multiply is None:
@@ -515,3 +540,57 @@ class GdnPromptGraphGatesBlock(GdnPromptEntriesBlock):
         """Columns of the conv's rows as an operand of the recurrence -> ``[rows, heads, dim]``, a view: the operation
         reads a column slice of a wider per-token buffer where it stands."""
         return columns.unflatten(1, (heads, dim))
+
+    def _gate_operands(self, ba, heads: int):
+        """The logits as the two operands of the recurrence where the multiply wrote them -> ``(g, beta)``, views of
+        ``[rows, V]``: the alpha logits are the second half of a row of ``2 V`` bf16 values and the beta logits the
+        first, so the token pitch is ``4 V`` bytes and the column offsets ``2 V`` bytes and 0 -- multiples of 16 bytes
+        at the value heads the row names (48: 192, 96 and 0).  Nothing writes the multiply's rows behind the multiply:
+        they are a buffer of the call's own."""
+        return ba[:, heads:], ba[:, :heads]
+
+    def _cu_seqlens(self, sequences: int, tokens: int, device):
+        """``cu_seqlens`` as a tensor of the plan: made at the first call for a pass of ``sequences`` x ``tokens`` on
+        ``device`` -- the block's first use, while the run is planned -- and handed to every later one, which launches
+        nothing for it.  The operation reads it and writes nothing into it."""
+        if self._starts is None:
+            self._starts = {}
+        key = (str(device), sequences, tokens)
+        if key not in self._starts:
+            self._starts[key] = super()._cu_seqlens(sequences, tokens, device)
+        return self._starts[key]
+
+    def _operation(self):
+        """The public operation as the block this one extends finds it, found once a process: finding it reads its
+        signature."""
+        return _read_once("cudnn.linear_attention.gated_delta_net", super()._operation)
+
+    def _causal_conv(self):
+        """The public conv as the block this one extends finds it, found once a process: finding it reads its signature."""
+        return _read_once("cudnn.ops.causal_conv1d", super()._causal_conv)
+
+    def _conv_rows(self, x, slot_ids, p, slots, sequences: int, tokens: int):
+        """The conv of every token of the pass in one call, as the block this one extends makes it, with the history
+        read and written where the session keeps it.  The slots of the pass are the range the state made them
+        (``slots.slot_range``: host integers, found by the identity of ``slot_ids`` -- no value of it is read), so the
+        histories of the pass are ONE slice of the pool, ``[sequences, channels, taps]`` as the conv reads a history
+        once its last two axes are exchanged.  The initial state is a contiguous copy of that slice -- the conv
+        declines an initial state that shares memory with where it writes the history it leaves -- and the slice
+        itself is ``final_states_out``: the conv writes the history behind the pass into the pool.  In a state of
+        several tokens per sequence the slice keeps the pool's own slot pitch, a view the conv's copy writes through.
+        The same bytes as the gather and the scatter of the block above leave, in every slot and column, without the
+        cast of the slot ids, the gather and the scatter.
+
+        With slot ids other than the tensor the state made, on a pool no state made, with a range of another count
+        than the sequences of the pass, or with an installed conv that has no ``final_states_out``: the statements of
+        the block above."""
+        conv = self._causal_conv()
+        span = slots.slot_range(slot_ids)
+        if span is None or span[1] - span[0] != sequences or not _takes(conv, "final_states_out"):
+            return super()._conv_rows(x, slot_ids, p, slots, sequences, tokens)
+        first, stop = span
+        rows = x.unflatten(0, (sequences, tokens)).contiguous()
+        weight = p.conv_weight if p.conv_weight.is_contiguous() else p.conv_weight.contiguous()
+        pool = slots.conv_storage[first:stop].transpose(1, 2)  # [sequences, channels, taps]: the session's own history, where it stands
+        out, _ = conv(rows.transpose(1, 2), weight, None, "silu", initial_states=pool.contiguous(), return_final_states=True, final_states_out=pool)
+        return out.transpose(1, 2).flatten(0, 1)

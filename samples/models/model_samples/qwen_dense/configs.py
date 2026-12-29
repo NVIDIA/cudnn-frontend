@@ -1153,7 +1153,8 @@ PROMPT_PROVIDERS = {
     "linear_attention.prompt": [
         # the row below with its fourth part on cuDNN Frontend as well: the beta / alpha projection is one call of a bf16 multiply this
         # sample builds with the public graph API under the numerical note ``BATCH_INVARIANT`` (``fe_graph.MatmulBf16Graph``), and the
-        # recurrence reads the queries, keys and values as columns of the conv's rows where they stand.  The class is the one that
+        # recurrence reads its operands where they stand: the queries, keys and values as columns of the conv's rows, the logits as
+        # columns of the multiply's rows.  The history is read and written as one slice of the session's pool.  The class is the one that
         # multiply has run on in a pass; the widths are the row's below and the hidden width, which with the value heads is the shape
         # of the multiply's weight (96 x 5,120).  The first row: the default of a pass where it serves.  Where it does not -- another
         # class, another width -- the row below serves the pass with the chain's function, and the table a run prints names that row

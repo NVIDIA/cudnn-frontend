@@ -518,8 +518,10 @@ a checkpoint, open-ended to its end token and forced past none.
       kernel check; `test/python/linear_attention/frost/test_model_sample_prompt_op.py` runs the operation itself.
       The rows that also run the conv and the gated norm on their entries (the first of them, with the gate values
       on the bf16 multiply of a graph, is the default of a pass where it serves): `test_model_samples_prompt_layer.py`
-      (stand-ins at each entry's rounding points; every part judged on the operands its entry was handed) and its
-      GPU cells `test_model_sample_prompt_layer.py` (accept, and one planted defect per entry).
+      (stand-ins at each entry's rounding points; every part judged on the operands its entry was handed; on the
+      first row every operand where it stands and the history as one slice of the session's pool, held to the bytes
+      of the call that gathers and scatters) and its GPU cells `test_model_sample_prompt_layer.py` (accept, and one
+      planted defect per entry).
       A reference function that such a row calls at another row count than the chain does is held to the chain's
       values byte for byte in every checked pass, on a line of its own that one planted value fails (`gate values`).
       Where a KERNEL makes those values the same line holds them in that kernel's band, named by the row's adapter
@@ -1221,6 +1223,21 @@ The recurrence of a linear-attention layer of a pass runs on cuDNN Frontend's pu
   that serves two tokens or more.
 - What a passing GPU cell must show in a job log goes to the routing record (`frost_routing.measured`), not to its
   captured output.
+- A fact the host made goes down beside the tensor that holds it. The slots of a state's sequences are a range, and
+  the state says so where it makes the slot ids (`state.SequenceSlots`); a block that takes them as one slice of a
+  pool finds the range by the identity of the tensor it is handed. A read of a value of that tensor is a read of the
+  device in every call. Detector: `test_a_call_of_the_row_of_the_multiply_reads_nothing_of_the_slot_ids`, on a
+  tensor that keeps the name of every function it is handed to.
+- A slice that replaces a gather and a scatter is held to their bytes in every slot and column, the null slot
+  included, on a state of one token per sequence AND on one of several, whose pool has more columns a slot than a
+  pass moves on. Keep the indexed statements for what the slice cannot serve (other slot ids, a package without the
+  keyword) and test each of those ways in.
+- Where a launch of PyTorch's between two kernels goes, the order it gave is the kernels' own waits from then on:
+  write down, launch by launch, what each waits for and when each releases its dependents (`providers/fe.py`,
+  "Launch order of a call of that row") before the statement is taken out.
+- A probe that builds a second block of a row checks it for the plan's pass as the plan checked the first
+  (`check_support`): what a block of no plan refuses is otherwise read as the probe's answer. Detector:
+  `test_a_row_of_the_multiply_whose_form_the_operation_declines_is_a_skip_at_its_first_use`.
 
 ## What the graph of a prompt pass taught
 

@@ -2698,7 +2698,7 @@ compute capability 10.0; 10.3 and 10.7 are in the entries' own ranges and the ro
 **The gate values on the bf16 multiply.** The first kernel row of the block
 (`fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+fe.batch_invariant_matmul_bf16`), the row a pass
 takes with no override on compute capability 10.0, in the three provider stacks, at the published widths. It is the
-row above with two changes; every other call of it is that row's:
+row above with these changes; every other call of it is that row's:
 
 * **the gate values** are ONE call of a graph the sample builds with `cudnn.pygraph`, `y = matmul(activation,
   weight)` on bf16 operands under the numerical note `BATCH_INVARIANT` (`providers/fe_graph.py`: `MatmulBf16Graph`):
@@ -2711,12 +2711,44 @@ row above with two changes; every other call of it is that row's:
   not as three copies: the operation reads a column slice of a wider per-token buffer whose token pitch and column
   offset are multiples of 16 bytes (`docs/operations/LinearAttention.md`), and a row of the conv is 20,480 bytes with
   the keys at byte 4,096 and the values at byte 8,192. The conv's rows are a buffer of the call's own, written by
-  the conv's launches alone and read by the recurrence behind launches of PyTorch's own (the copies of the beta and
-  alpha logits, `cu_seqlens`), which start when every launch in front of them has ended. The copy of the pass's rows
-  in front of the conv stays: the row calls the conv as the row above does, on contiguous channel-last rows of the
-  call's own, and the rows of a pass are a column range of the in-projection's. The conv's operation also reads token
-  rows that stand at a pitch in a wider buffer, for inference (`docs/operations/causal_conv1d/causal_conv1d.md`);
-  neither row hands it such rows.
+  the conv's launches alone. The copy of the pass's rows in front of the conv stays: the row hands the conv its rows
+  as the row above does, contiguous channel-last rows of the call's own, and the rows of a pass are a column range of
+  the in-projection's. The conv's operation also reads token rows that stand at a pitch in a wider buffer, for
+  inference (`docs/operations/causal_conv1d/causal_conv1d.md`); neither row hands it such rows.
+* **the alpha and beta logits** go to the recurrence the same way, as the two column ranges of the multiply's rows
+  where the multiply wrote them, not as two copies: a row of the logits is 192 bytes, the beta logits at byte 0 and
+  the alpha logits at byte 96. And **`cu_seqlens`** is a tensor of the plan: made at the block's first call for a
+  pass size -- its first use, while the run is planned -- and handed to every later call, which launches nothing
+  for it.
+* **the history** is read and written where the session keeps it. The slots of the sequences are a range, and the
+  state says so where it makes the slot ids: the tensor, and the same slots as host integers (`state.SequenceSlots`),
+  which the pool of every linear-attention layer carries to the block. The block is handed the session's tensor,
+  finds the range by the identity of that tensor -- it reads no value of it, on the host or on the device -- and
+  takes the histories of the pass as ONE slice of the pool. A contiguous copy of the slice is the conv's initial
+  state, and the slice itself is where the conv writes the history behind the pass (its keyword
+  `final_states_out`; the two may not share memory, which is why the copy stays). In a run with draft tokens the
+  pool holds more columns a slot than a pass moves on; the slice keeps the pool's slot pitch and the other columns
+  are not written. The bytes are those of the row above's gather and scatter in every slot and column
+  (`test_a_call_of_the_row_of_the_multiply_leaves_the_bytes_of_the_call_that_gathers_and_scatters`). With slot ids
+  that are not the session's own tensor, and on an installed package whose conv has no `final_states_out`, the
+  block makes the row above's statements: the cast, the gather and the scatter.
+
+A call of the row so does without six launches of the row above: the cast of the slot ids, the gather and the
+scatter of the history, the two copies of the logits and `cu_seqlens`. Launches of PyTorch's are left only in front
+of the multiply: the copy of the pass's rows, the copy of the history that is the conv's initial state, and those
+the conv's operation makes itself around its kernels, the copy of the history it leaves into the pool among them.
+Which launches the conv makes is its own choice for the call, so the count of a call is a traced call's.
+
+**What orders the launches of a call.** Each launch's own wait; no launch of PyTorch's stands between the multiply
+and the recurrence, so nothing but those waits orders them:
+
+| launch | starts | reads what an earlier launch wrote |
+|---|---|---|
+| the launches of PyTorch's and the conv's kernels, in call order | each when the launch in front of it has ended: none carries the dependent-launch attribute, none releases its dependents | each the result of the one in front |
+| the bf16 multiply | where the package launches it as a dependent, when the launch in front releases it or ends -- the conv's copy of the history, which releases nothing: when it has ended. It waits in front of its first read | the normed rows of the pass, written in front of the block |
+| the recurrence's first launch (the L2 norm of the queries and keys) | when the multiply releases its dependents: at the multiply's entry in a pass of few rows (its engine's choice; 64 rows at most on some GPU classes), at its end otherwise. Its first statement is its wait, which returns when the multiply has ended | the conv's rows -- not what the multiply writes |
+| the recurrence's set-up launch, then its kernel | each waits, in front of its first read of memory, for the launch directly in front of it; none releases its dependents | the kernel reads the logits behind its wait: the set-up launch has ended, so the first launch has, so the multiply has -- its rows are complete |
+| the gated norm + quantise | when the recurrence has ended: it carries no attribute | the rows the recurrence returned |
 
 The band of the row is the row above's (`gdn_prompt_entries`), part by part. The line `gate values` holds the
 kernel's values to the chain's -- the twin's own function token by token at the decode step's shapes, in the run's
