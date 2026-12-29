@@ -10253,7 +10253,8 @@ gate the goldens.
 
 Collected: 39 cases, all on a device (22 at width 5120, 17 at width 17408).  Replay executions: `test_replay` 8 x 8 = 64;
 `test_batch_invariance` 4 x 3 of the 1024-row call and 4 x 1,024 of a row alone; `test_the_row_ceiling_call` 6 x 8; `test_golden` 4 x 3.
-The records below were taken before the width-17408 cases existed: their counts are those of the width-5120 cases.
+Every record below but the last was taken before the width-17408 cases existed: its counts are those of the width-5120 cases.  The
+last record is the one of width 17408.
 
 Golden sets: `row-quantize-fp4-decode-w5120-<case>`, four files in `c84dd9abaee769b4/`, the first goldens of this API -- `random-rows1`
 (one row under a non-power-of-two global scale), `random-rows8` (eight rows under 0.25), `structured-rows130` (two scale bands, under a
@@ -10270,12 +10271,16 @@ golden case and no set -- a coverage gap, not a pass: the bytes of rows that two
 and launch-arm cases of that width and by no saved hash.  Its cases join `test_golden` together with their recorded set (recorded
 on a device after the replay and reference cases of that width pass there), never ahead of it.
 
-GPU coverage: cc 10.0 (replay, batch invariance and goldens) at width 5120.  Width 17408 has no device record in this file: its 17
-cases are unverified on every part (the entry serves that width on cc 10.0 and cc 10.7 and declines it by name on cc 10.3, where
-its cases skip with the entry's decline).  cc 10.3 and cc 10.7 have no golden set
+GPU coverage: cc 10.0 (replay, batch invariance and goldens) at width 5120.  Width 17408: cc 10.0 and cc 10.7 (replay, batch
+invariance and locality; no goldens, the width has no golden case), each on an aarch64 host with the CUDA 13.4 compiler -- the
+width-17408 record at the end of this section.  Not covered at width 17408: the CUDA 12.9 compiler flavour on cc 10.0, an x86 host,
+a golden set, and the entry's decline on a cc 10.3 device (the entry serves that width on cc 10.0 and cc 10.7 and declines it by
+name on cc 10.3, where its cases skip with the entry's decline; the decline has run on a host against modelled part facts only).
+cc 10.3 and cc 10.7 have no golden set
 (their first device runs are in the row-ceiling record at the end of this section): the entry admits
 compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run there skips the four golden
-cases (no set for its runtime) -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.  Every run below is one
+cases (no set for its runtime) -- a coverage gap, not a pass.  Width 17408 has no golden set on any part, so the status page reads
+"Unverified at width 17408" for SM100 as well, and says what ran there.  cc 9.0 and cc 12.x are declined by type.  Every run below is one
 pytest run per command on one visible device, from `test/python`; `<suite>` = `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py`,
 `<module>` = `row_quantize/frost/test_row_quantize_fp4_decode.py`.  The device is a shared development part: these are correctness runs,
 and no timing was taken.
@@ -10399,6 +10404,40 @@ are correctness runs, and no timing was taken.
   compared; `<module>` 145 passed, 1 skipped (the two-device case).
 A golden case "not compared" is a failed case under the strict variable ("no golden for ..."): no set of this suite is committed for the runtime
 key of that part -- a coverage gap, not a pass and not a byte difference.  cc 10.3 and cc 10.7 stay unverified on the status page.
+
+Width-17408 record (2026-12-29 UTC).  A later change serves width 17408 with two thread blocks a row.  `<suite>` holds 17 cases at
+that width (39 in all; none of the 17 is a golden case) and `<module>` 24 device cases at that width (99 device cases in all).  Every
+run below is one in-process pytest session from `test/python` of a clean tree with the files of that change as they stand before this
+text, on one visible device, with the test memory gate armed (`CUDNN_TEST_SHARED_GPU=1`) and no golden directory set (a golden case
+with no set for its runtime skips), with cuDNN 92700, nvidia-cutlass-dsl 4.8.0 (compiling with CUDA 13.4) and tvm-ffi 0.1.14.post0;
+these are correctness runs on shared development parts, and no timing was taken.  The parts: cc 10.0 (a GB200, 152 SMs; aarch64
+host, Python 3.12, torch 2.14.0+cu130, CUDA 13.0, driver API 13020) and cc 10.7 (a VR200-class part, 212 SMs; the same software,
+driver API 13050).  Both parts ran the same cases with the same outcomes:
+- `pytest <suite> -m L0 -q -ra -k w17408` -> 17 passed, 0 skipped: `test_replay` 4, `test_replay_on_a_fresh_entry_and_fresh_operands`
+  1, `test_launch_on_a_side_stream_writes_the_same_bytes` 3, `test_batch_invariance` 2, `test_insertion_removal_and_reordering` 1,
+  `test_duplicated_row_and_neighbour_isolation` 1, `test_inputs_are_unmodified` 1, `test_one_element_moves_one_block` 1,
+  `test_the_row_ceiling_call` 3 (measured: the calls of 1024, 8191 and 8192 rows each crossed a scheduling wave; one wave holds 456
+  thread blocks on 152 SMs and 636 on 212 SMs; rows compared alone: 22 / 163 / 163 on cc 10.0 and 19 / 118 / 118 on cc 10.7).
+- `pytest <module> -m "L0 and not cpu_only_test" -q -ra -k "w17408 or wide or gate_up or width_17408"` -> 23 passed, 1 skipped: the
+  reference at 1 / 64 / 65 / 128 / 8192 rows 5, the exact cells 6, the seam between a row's two thread blocks 1, the codes against
+  the bytes of `cudnn.SwigluFp4Decode` on exact ties 1, the entry's binding against the pinned rendering 1, the launch facts 9 (the
+  profiler's record of a launch equals the entry's facts in 9 of 9 cells: one kernel per call; grid `(rows, 2, 1)`, block
+  `(544, 1, 1)`, 0 B of shared memory).  The skipped case is `test_width_17408_declines_by_name_on_a_part_it_is_not_listed_for`: it
+  needs a cc 10.x part the width is not listed for (cc 10.3), so the decline is not covered on a device.
+- `pytest row_quantize -m "L0 and not cpu_only_test" -q -ra` (both row quantization steps, whole modules, one process) -> 234
+  passed, 13 skipped: `<suite>` 35 passed, 4 skipped (the four golden cases of width 5120: no set for these runtimes); `<module>` 97
+  passed, 2 skipped (the decline case above; the two-device case); the FP8 step's suite 27 passed, 6 skipped (its six golden cases:
+  no set for these runtimes) and its functional module 75 passed, 1 skipped (its two-device case).  Inside that session the
+  width-5120 cases of `<suite>` and `<module>` run on the changed kernel source: 92 passed, 5 skipped (the four golden cases and
+  the two-device case).
+- `pytest <module> -m L0 -q -ra -k "w17408 or wide"` in a process of its own -> 31 passed, 0 skipped; the three renderings of
+  width 17408 that session compiled (plain, wait, wait + release) are the host's renderings for the part's target (`sm_100a` on
+  cc 10.0, `sm_107a` on cc 10.7; 3 of 3 by hash on each).
+A skipped case is a coverage gap, not a pass.  Not run at width 17408, and unverified there: the CUDA 12.9 compiler flavour on
+cc 10.0 (both parts compile with CUDA 13.4), an x86 host (both hosts are aarch64; the committed set of width 5120 is of an x86
+cc 10.0 runtime), the decline on a cc 10.3 device, and a golden set (the width has no golden case).  With no golden set at that
+width the status page keeps "Unverified at width 17408" for SM100 and "Unverified" for SM107, and says what ran; SM103 stays
+unverified.
 
 ### FP8 row quantization decode step: replay, batch invariance, locality and goldens
 
