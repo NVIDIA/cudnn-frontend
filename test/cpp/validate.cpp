@@ -531,13 +531,19 @@ TEST_CASE("SDPA backward names an O, dO or Stats whose dims do not follow Q and 
         CHECK(status.get_message().find(id) != std::string::npos);
     };
 
+    auto const version = fe::detail::get_backend_version();
     for (bool const ragged : {false, true}) {
         // THD (ragged offset) needs cuDNN 9.18.1 on SM80.
-        if (ragged && fe::detail::get_backend_version() < 91801) continue;
-        CAPTURE(ragged);
+        if (ragged && version < 91801) continue;
+        CAPTURE(ragged, version);
         auto status = validate(o_dim, o_dim, stats_dim, ragged);
-        INFO(status.get_message());
-        REQUIRE(status.is_good());
+        if (version == 91000 || version == 91001) {
+            // The FP16 backward is refused on these two versions, after the shapes are checked.
+            check_named(status, "not supported on cuDNN 9.10.0/9.10.1");
+        } else {
+            INFO(status.get_message());
+            REQUIRE(status.is_good());
+        }
 
         // O left in {b, s, h, d} while Q, K, V and dO are {b, h, s, d}.
         check_named(validate({b, s_q, h_q, d_v}, o_dim, stats_dim, ragged),
