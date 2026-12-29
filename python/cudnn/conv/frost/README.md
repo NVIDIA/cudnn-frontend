@@ -209,6 +209,12 @@ tcgen05 unsigned-address modules lead measured regions; the scalar and
 row-padded register modules serve even output-channel tails not divisible by
 eight. Retired variant IDs are refused during explicit replay.
 
+For register MMA, `WARPS_M` and `WARPS_N` give the warp grid along the
+output-position and output-channel axes of the block tile. In the window
+kernel, `STAGES` counts the 16-term reduction steps prefetched into registers
+per window (three). For tcgen05, `IDX_MODE` flattens output positions (0)
+or tiles each output row separately (1).
+
 The first fitted legal candidate can lead cuDNN only within the per-sample
 training envelope: H/W=48..288, Ci=4..16 divisible by four and Co=16..64
 divisible by sixteen. Ranking and promotion are independent of batch size;
