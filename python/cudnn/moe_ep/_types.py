@@ -381,6 +381,203 @@ class MoeEpBackwardWeightStaging:
     w1_transpose_scale: torch.Tensor
 
 
+def _master_norm(value: torch.Tensor | None, count: int, device: torch.device, *, fresh: bool) -> torch.Tensor:
+    """Fresh packs own writable norms. Repacking can read the destination slot directly."""
+    if value is None:
+        return torch.ones(count, dtype=torch.float32, device=device)
+    return value.to(device=device, dtype=torch.float32, copy=fresh, memory_format=torch.contiguous_format).reshape(count)
+
+
+def _check_out_tensor(
+    t: torch.Tensor,
+    *,
+    name: str,
+    shape: tuple[int, ...],
+    dtypes: tuple[torch.dtype, ...],
+    device: torch.device,
+    align: int = 0,
+) -> None:
+    if not isinstance(t, torch.Tensor):
+        raise TypeError(f"out.{name} must be a torch.Tensor")
+    if t.shape != shape or t.dtype not in dtypes or t.device != device or not t.is_contiguous():
+        raise ValueError(f"out.{name} must be contiguous with shape {shape}, dtype in {dtypes}, on {device}")
+    if t.is_neg():
+        raise ValueError(f"out.{name} must not be a lazy-negative view")
+    if align and t.data_ptr() % align != 0:
+        raise ValueError(f"out.{name} must be {align}-byte aligned")
+
+
+def _collect_fw_out_tensors(
+    out_fw,
+    *,
+    e: int,
+    h: int,
+    i: int,
+    device: torch.device,
+    fused_forward: bool,
+) -> dict[str, torch.Tensor]:
+    expected_cls = MoeEpNvfp4FusedForwardWeights if fused_forward else MoeEpNvfp4ForwardWeights
+    if not isinstance(out_fw, expected_cls):
+        raise TypeError(f"out forward weights must be {expected_cls.__name__}, got {type(out_fw).__name__}")
+    fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+    valid_payload = (torch.uint8, fp4_dtype) if fp4_dtype is not None else (torch.uint8,)
+    writable: dict[str, torch.Tensor] = {}
+    if fused_forward:
+        _check_out_tensor(out_fw.fc1_weight, name="fw.fc1_weight", shape=(e, 2 * i, h // 2), dtypes=valid_payload, device=device, align=16)
+        _check_out_tensor(
+            out_fw.fc1_weight_sf,
+            name="fw.fc1_weight_sf",
+            shape=(e, 2 * i * h // 16),
+            dtypes=(torch.uint8, torch.float8_e4m3fn),
+            device=device,
+            align=16,
+        )
+        _check_out_tensor(out_fw.fc2_weight, name="fw.fc2_weight", shape=(e, h, i // 2), dtypes=valid_payload, device=device, align=16)
+        _check_out_tensor(
+            out_fw.fc2_weight_sf,
+            name="fw.fc2_weight_sf",
+            shape=(e, h * i // 16),
+            dtypes=(torch.uint8, torch.float8_e4m3fn),
+            device=device,
+            align=16,
+        )
+        writable["fw.fc1_weight"] = out_fw.fc1_weight
+        writable["fw.fc1_weight_sf"] = out_fw.fc1_weight_sf
+        writable["fw.fc2_weight"] = out_fw.fc2_weight
+        writable["fw.fc2_weight_sf"] = out_fw.fc2_weight_sf
+    else:
+        if out_fw.fc1.scales_swizzled or out_fw.fc2.scales_swizzled:
+            raise ValueError("out logical forward weights must have logical (unswizzled) scales")
+        if out_fw.fc1.logical_shape != (e, 2 * i, h) or out_fw.fc2.logical_shape != (e, h, i):
+            raise ValueError("out forward weight logical shapes do not match master weights")
+        _check_out_tensor(out_fw.fc1.data, name="fw.fc1.data", shape=(e, 2 * i, h // 2), dtypes=valid_payload, device=device)
+        _check_out_tensor(out_fw.fc1.scale, name="fw.fc1.scale", shape=(e, 2 * i, h // 16), dtypes=(torch.float8_e4m3fn,), device=device)
+        _check_out_tensor(out_fw.fc2.data, name="fw.fc2.data", shape=(e, h, i // 2), dtypes=valid_payload, device=device)
+        _check_out_tensor(out_fw.fc2.scale, name="fw.fc2.scale", shape=(e, h, i // 16), dtypes=(torch.float8_e4m3fn,), device=device)
+        writable["fw.fc1.data"] = out_fw.fc1.data
+        writable["fw.fc1.scale"] = out_fw.fc1.scale
+        writable["fw.fc2.data"] = out_fw.fc2.data
+        writable["fw.fc2.scale"] = out_fw.fc2.scale
+    for name, expected_numel in (("input_norm", 1), ("fc1_norm_const", e), ("fc31_alpha", e), ("fc2_alpha", e)):
+        t = getattr(out_fw, name)
+        if not isinstance(t, torch.Tensor) or t.dtype != torch.float32 or t.device != device or not t.is_contiguous():
+            raise ValueError(f"out.fw.{name} must be a contiguous float32 tensor on {device}")
+        if (t.numel() != 1) if name == "input_norm" else (t.shape != (expected_numel,)):
+            raise ValueError(f"out.fw.{name} shape does not match master weights")
+        if t.is_neg():
+            raise ValueError(f"out.fw.{name} must not be a lazy-negative view")
+        writable[f"fw.{name}"] = t
+    return writable
+
+
+def _validate_out_aliasing(
+    writable: dict[str, torch.Tensor],
+    *,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    input_norm: torch.Tensor | None,
+    fc1_norm_const: torch.Tensor | None,
+    out_fw,
+) -> None:
+    from ._validation import validate_readonly_against_outputs, validate_training_non_aliasing
+
+    if not torch.is_inference_mode_enabled():
+        for name, tensor in writable.items():
+            if tensor.is_inference():
+                raise RuntimeError(f"out.{name} is an inference tensor and can only be updated in inference mode")
+    validate_training_non_aliasing(writable)
+    validate_readonly_against_outputs({"w1": w1, "w2": w2}, writable)
+    if input_norm is not None:
+        same_slot = (
+            input_norm.device == out_fw.input_norm.device
+            and input_norm.dtype == torch.float32
+            and input_norm.is_contiguous()
+            and input_norm.numel() == out_fw.input_norm.numel()
+            and input_norm.data_ptr() == out_fw.input_norm.data_ptr()
+        )
+        targets = {k: v for k, v in writable.items() if not (same_slot and k == "fw.input_norm")}
+        validate_readonly_against_outputs({"input_norm": input_norm}, targets)
+    if fc1_norm_const is not None:
+        same_slot = (
+            fc1_norm_const.device == out_fw.fc1_norm_const.device
+            and fc1_norm_const.dtype == torch.float32
+            and fc1_norm_const.is_contiguous()
+            and fc1_norm_const.shape == out_fw.fc1_norm_const.shape
+            and fc1_norm_const.data_ptr() == out_fw.fc1_norm_const.data_ptr()
+        )
+        targets = {k: v for k, v in writable.items() if not (same_slot and k == "fw.fc1_norm_const")}
+        validate_readonly_against_outputs({"fc1_norm_const": fc1_norm_const}, targets)
+
+
+def _validate_fused_forward_out(
+    out_fw,
+    *,
+    e: int,
+    h: int,
+    i: int,
+    device: torch.device,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    input_norm: torch.Tensor | None,
+    fc1_norm_const: torch.Tensor | None,
+) -> None:
+    writable = _collect_fw_out_tensors(out_fw, e=e, h=h, i=i, device=device, fused_forward=True)
+    _validate_out_aliasing(writable, w1=w1, w2=w2, input_norm=input_norm, fc1_norm_const=fc1_norm_const, out_fw=out_fw)
+
+
+def _validate_master_2d_out_pair(
+    out,
+    *,
+    e: int,
+    h: int,
+    i: int,
+    device: torch.device,
+    fused_forward: bool,
+    swz_t: bool,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    input_norm: torch.Tensor | None,
+    fc1_norm_const: torch.Tensor | None,
+    w1_n_arg: float | None,
+    w2_n_arg: float | None,
+) -> None:
+    if not isinstance(out, tuple) or len(out) != 2:
+        raise TypeError("out must be a (forward_weights, backward_weights) 2-tuple")
+    out_fw, out_bw = out
+    writable = _collect_fw_out_tensors(out_fw, e=e, h=h, i=i, device=device, fused_forward=fused_forward)
+    if not isinstance(out_bw, MoeEpNvfp4BackwardWeights):
+        raise TypeError(f"out[1] must be MoeEpNvfp4BackwardWeights, got {type(out_bw).__name__}")
+    if out_bw.scales_swizzled != swz_t:
+        raise ValueError(f"out[1].scales_swizzled ({out_bw.scales_swizzled}) must match fused_forward layout ({swz_t})")
+    if out_bw.w1_transpose.logical_shape != (e, h, 2 * i) or out_bw.w2_transpose.logical_shape != (e, i, h):
+        raise ValueError("out[1] backward weight logical shapes do not match master weights")
+    fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+    valid_payload = (torch.uint8, fp4_dtype) if fp4_dtype is not None else (torch.uint8,)
+    align = 16 if swz_t else 0
+    _check_out_tensor(out_bw.w1_transpose.data, name="bw.w1_transpose.data", shape=(e, h, i), dtypes=valid_payload, device=device, align=align)
+    _check_out_tensor(
+        out_bw.w1_transpose.scale, name="bw.w1_transpose.scale", shape=(e, h, 2 * i // 16), dtypes=(torch.float8_e4m3fn,), device=device, align=align
+    )
+    _check_out_tensor(out_bw.w2_transpose.data, name="bw.w2_transpose.data", shape=(e, i, h // 2), dtypes=valid_payload, device=device, align=align)
+    _check_out_tensor(out_bw.w2_transpose.scale, name="bw.w2_transpose.scale", shape=(e, i, h // 16), dtypes=(torch.float8_e4m3fn,), device=device, align=align)
+    writable["bw.w1_transpose.data"] = out_bw.w1_transpose.data
+    writable["bw.w1_transpose.scale"] = out_bw.w1_transpose.scale
+    writable["bw.w2_transpose.data"] = out_bw.w2_transpose.data
+    writable["bw.w2_transpose.scale"] = out_bw.w2_transpose.scale
+    for name, arg in (("w1_norm", w1_n_arg), ("w2_norm", w2_n_arg)):
+        val = getattr(out_bw, name)
+        if isinstance(val, torch.Tensor):
+            if val.dtype != torch.float32 or val.device != device or val.numel() != 1 or not val.is_contiguous() or val.is_neg():
+                raise ValueError(f"out[1].{name} must be a contiguous 1-element float32 tensor on {device}")
+            writable[f"bw.{name}"] = val
+        else:
+            if arg is None:
+                raise ValueError(f"in-place auto-amax from_master_2d requires a Tensor out[1].{name}")
+            if float(val) != float(arg):
+                raise ValueError(f"out[1].{name} ({val}) is a frozen float and must match explicit {name} ({arg})")
+    _validate_out_aliasing(writable, w1=w1, w2=w2, input_norm=input_norm, fc1_norm_const=fc1_norm_const, out_fw=out_fw)
+
+
 @dataclass(frozen=True)
 class MoeEpNvfp4ForwardWeights:
     """Logical NVFP4 forward weights ``[E, 2I, H]`` and ``[E, H, I]`` with per-expert scales."""
@@ -467,6 +664,7 @@ class MoeEpNvfp4ForwardWeights:
         w1_norm: float | None = None,
         w2_norm: float | None = None,
         fused_forward: bool = False,
+        out: tuple["MoeEpNvfp4ForwardWeights | MoeEpNvfp4FusedForwardWeights", "MoeEpNvfp4BackwardWeights"] | None = None,
     ):
         """Quantize BF16/FP16/FP32 CUDA master weights ``[E, 2I, H]`` and ``[E, H, I]`` with 2D 16x16 block scaling.
 
@@ -480,6 +678,21 @@ class MoeEpNvfp4ForwardWeights:
         ``True`` and ``bw.w1_transpose.scale`` / ``bw.w2_transpose.scale`` are stored
         directly in Blackwell F8_128x4 layout. Each transpose records the layout
         so its ``dequantize()`` can restore logical scale order.
+
+        Fresh packs own contiguous FP32 copies of ``input_norm`` (one element) and
+        ``fc1_norm_const`` (E elements) on the weights' device. Both default to ones
+        on every call and must be finite and positive (checked asynchronously).
+        Pass the corresponding output fields to reuse their values when repacking.
+
+        When ``out=(fw, bw)`` is supplied, validates that ``fw`` and ``bw`` match the
+        requested geometry, device, layout, contiguity, alignment, and non-aliasing
+        contracts, updates their tensors in place (preserving device addresses so
+        direct-weight CUDA graphs stay cached across optimizer steps), and returns
+        ``out``. Auto-amax quantization (``w1_norm=None`` / ``w2_norm=None``) requires
+        tensor ``bw.w1_norm`` / ``bw.w2_norm`` fields; explicit float norms must match
+        any frozen float norm fields on ``bw``. Finish using the old weights before
+        repacking. Writes run on the current stream and affect all views of ``out``.
+        Outputs containing inference tensors require ``torch.inference_mode()``.
         """
         if (
             not isinstance(w1, torch.Tensor)
@@ -509,31 +722,86 @@ class MoeEpNvfp4ForwardWeights:
         w1_n_arg = None if w1_norm is None else positive_fp32(w1_norm, "w1_norm")
         w2_n_arg = None if w2_norm is None else positive_fp32(w2_norm, "w2_norm")
         dev = w1.device
+        swz_t = bool(fused_forward and h % 128 == 0 and i % 128 == 0)
+        if out is not None:
+            _validate_master_2d_out_pair(
+                out,
+                e=e,
+                h=h,
+                i=i,
+                device=dev,
+                fused_forward=fused_forward,
+                swz_t=swz_t,
+                w1=w1,
+                w2=w2,
+                input_norm=input_norm,
+                fc1_norm_const=fc1_norm_const,
+                w1_n_arg=w1_n_arg,
+                w2_n_arg=w2_n_arg,
+            )
         from ._nvfp4_compat import require_nvfp4_cutedsl
 
         require_nvfp4_cutedsl("NVFP4 master weight quantization", dev)
         from cudnn.ops import nvfp4_weight_2d_quantize_forward
 
-        in_norm = torch.ones((1,), dtype=torch.float32, device=dev) if input_norm is None else input_norm.to(device=dev, dtype=torch.float32).reshape(1)
-        a1_norm = torch.ones((e,), dtype=torch.float32, device=dev) if fc1_norm_const is None else fc1_norm_const.to(device=dev, dtype=torch.float32).reshape(e)
+        in_norm = _master_norm(input_norm, 1, dev, fresh=out is None)
+        a1_norm = _master_norm(fc1_norm_const, e, dev, fresh=out is None)
         enc1 = None if w1_n_arg is None else torch.tensor([w1_n_arg], dtype=torch.float32, device=dev)
         enc2 = None if w2_n_arg is None else torch.tensor([w2_n_arg], dtype=torch.float32, device=dev)
         w1 = w1.resolve_neg()
         w2 = w2.resolve_neg()
         if fused_forward:
-            swz_t = h % 128 == 0 and i % 128 == 0
             q1 = nvfp4_weight_2d_quantize_forward(w1, enc1, return_transpose=True, swizzle_scales=True, swizzle_transpose_scales=swz_t, gate_up_interleave=True)
             q2 = nvfp4_weight_2d_quantize_forward(
                 w2, enc2, return_transpose=True, swizzle_scales=True, swizzle_transpose_scales=swz_t, gate_up_interleave=False
             )
         else:
-            swz_t = False
             q1 = nvfp4_weight_2d_quantize_forward(w1, enc1, return_transpose=True, swizzle_scales=False)
             q2 = nvfp4_weight_2d_quantize_forward(w2, enc2, return_transpose=True, swizzle_scales=False)
         w1_n = w1_n_arg if w1_n_arg is not None else q1["encode_scale"]
         w2_n = w2_n_arg if w2_n_arg is not None else q2["encode_scale"]
         fc31_alpha = (q1["decode_scale"] / in_norm).expand(e).contiguous().to(torch.float32)
         fc2_alpha = (q2["decode_scale"] / a1_norm).to(torch.float32)
+
+        if out is not None:
+            out_fw, out_bw = out
+            combined = torch.cat((in_norm.reshape(1), a1_norm, fc31_alpha, fc2_alpha))
+            torch._assert_async((torch.isfinite(combined) & (combined > 0)).all(), "NVFP4 checkpoint scales must contain finite positive values")
+            if isinstance(w1_n, torch.Tensor):
+                torch._assert_async((torch.isfinite(w1_n) & (w1_n > 0)).all(), "w1_norm must contain a finite positive FP32 scale")
+            if isinstance(w2_n, torch.Tensor):
+                torch._assert_async((torch.isfinite(w2_n) & (w2_n > 0)).all(), "w2_norm must contain a finite positive FP32 scale")
+            if fused_forward:
+                out_fw.fc1_weight.view(torch.uint8).copy_(q1["packed_tensor"].view(torch.uint8))
+                out_fw.fc1_weight_sf.view(torch.uint8).copy_(q1["scale_tensor"].view(torch.uint8).reshape(out_fw.fc1_weight_sf.shape))
+                out_fw.fc2_weight.view(torch.uint8).copy_(q2["packed_tensor"].view(torch.uint8))
+                out_fw.fc2_weight_sf.view(torch.uint8).copy_(q2["scale_tensor"].view(torch.uint8).reshape(out_fw.fc2_weight_sf.shape))
+            else:
+                out_fw.fc1.data.view(torch.uint8).copy_(q1["packed_tensor"].view(torch.uint8))
+                out_fw.fc1.scale.view(torch.uint8).copy_(q1["scale_tensor"].view(torch.uint8))
+                out_fw.fc2.data.view(torch.uint8).copy_(q2["packed_tensor"].view(torch.uint8))
+                out_fw.fc2.scale.view(torch.uint8).copy_(q2["scale_tensor"].view(torch.uint8))
+            if not (out_fw.input_norm.data_ptr() == in_norm.data_ptr() and in_norm.is_contiguous()):
+                out_fw.input_norm.reshape(1).copy_(in_norm)
+            if not (out_fw.fc1_norm_const.data_ptr() == a1_norm.data_ptr() and a1_norm.is_contiguous()):
+                out_fw.fc1_norm_const.copy_(a1_norm)
+            out_fw.fc31_alpha.copy_(fc31_alpha)
+            out_fw.fc2_alpha.copy_(fc2_alpha)
+            out_bw.w1_transpose.data.view(torch.uint8).copy_(q1["transposed_packed_tensor"].view(torch.uint8))
+            out_bw.w1_transpose.scale.view(torch.uint8).copy_(q1["transposed_scale_tensor"].view(torch.uint8))
+            out_bw.w2_transpose.data.view(torch.uint8).copy_(q2["transposed_packed_tensor"].view(torch.uint8))
+            out_bw.w2_transpose.scale.view(torch.uint8).copy_(q2["transposed_scale_tensor"].view(torch.uint8))
+            if isinstance(out_bw.w1_norm, torch.Tensor):
+                if isinstance(w1_n, torch.Tensor):
+                    out_bw.w1_norm.reshape(1).copy_(w1_n.reshape(1))
+                else:
+                    out_bw.w1_norm.fill_(w1_n)
+            if isinstance(out_bw.w2_norm, torch.Tensor):
+                if isinstance(w2_n, torch.Tensor):
+                    out_bw.w2_norm.reshape(1).copy_(w2_n.reshape(1))
+                else:
+                    out_bw.w2_norm.fill_(w2_n)
+            return out_fw, out_bw
 
         w1t_t = BlockScaledTensor(q1["transposed_packed_tensor"].view(torch.uint8), q1["transposed_scale_tensor"], MoeFormat.NVFP4, (e, h, 2 * i))
         w2t_t = BlockScaledTensor(q2["transposed_packed_tensor"].view(torch.uint8), q2["transposed_scale_tensor"], MoeFormat.NVFP4, (e, i, h))
@@ -617,7 +885,8 @@ class MoeEpNvfp4FusedForwardWeights:
         """Pack logical K-axis ``MoeEpNvfp4ForwardWeights`` into TRT-native fused layout.
 
         Requires ``H`` and ``I`` divisible by 128 on an SM100-family GPU with CuTeDSL
-        support. Materialize once per weight version before CUDA Graph capture.
+        support. The fused pack owns its norm and alpha buffers so either pack can
+        be refreshed independently. Materialize once per weight version before CUDA Graph capture.
         """
         if not isinstance(weights, MoeEpNvfp4ForwardWeights):
             raise TypeError(f"expected MoeEpNvfp4ForwardWeights, got {type(weights).__name__}")
@@ -630,7 +899,16 @@ class MoeEpNvfp4FusedForwardWeights:
         banks = make_native_banks(e, 2 * b, n // 2, weights.fc1.device)
         pack_weights(weights, banks)
         (w1, s1), (w2, s2) = banks
-        return cls(w1, s1.view(e, -1), w2, s2.view(e, -1), weights.input_norm, weights.fc1_norm_const, weights.fc31_alpha, weights.fc2_alpha)
+        return cls(
+            w1,
+            s1.view(e, -1),
+            w2,
+            s2.view(e, -1),
+            weights.input_norm.clone(),
+            weights.fc1_norm_const.clone(memory_format=torch.contiguous_format),
+            weights.fc31_alpha.clone(memory_format=torch.contiguous_format),
+            weights.fc2_alpha.clone(memory_format=torch.contiguous_format),
+        )
 
     @classmethod
     @torch.no_grad()
@@ -643,6 +921,7 @@ class MoeEpNvfp4FusedForwardWeights:
         fc1_norm_const: torch.Tensor | None = None,
         w1_norm: float | None = None,
         w2_norm: float | None = None,
+        out: "MoeEpNvfp4FusedForwardWeights | None" = None,
     ):
         """Quantize BF16/FP16/FP32 CUDA master weights ``[E, 2I, H]`` and ``[E, H, I]`` into native fused layout.
 
@@ -651,7 +930,15 @@ class MoeEpNvfp4FusedForwardWeights:
         ``fc1_norm_const`` (``E``-element) tensors are converted to ``float32`` on ``w1.device``
         and must contain finite positive values (validated asynchronously on CUDA). Optional
         ``w1_norm`` / ``w2_norm`` supply explicit positive FP32 global scales; when omitted,
-        auto-amax 2D block scaling is computed on device.
+        auto-amax 2D block scaling is computed on device. When ``out`` is supplied, validates
+        its geometry, device, contiguity, alignment, and non-aliasing contracts, updates its
+        tensors in place while preserving device addresses, and returns ``out``.
+
+        Fresh packs own contiguous copies of both activation norms. Omitted norms
+        default to ones even when repacking. Pass the corresponding output fields to
+        reuse their values. Finish using the old weights before repacking. Writes
+        run on the current stream and affect all views of ``out``. Outputs containing
+        inference tensors require ``torch.inference_mode()``.
         """
         if (
             not isinstance(w1, torch.Tensor)
@@ -681,13 +968,25 @@ class MoeEpNvfp4FusedForwardWeights:
         w1_norm_f = None if w1_norm is None else positive_fp32(w1_norm, "w1_norm")
         w2_norm_f = None if w2_norm is None else positive_fp32(w2_norm, "w2_norm")
         dev = w1.device
+        if out is not None:
+            _validate_fused_forward_out(
+                out,
+                e=e,
+                h=h,
+                i=i,
+                device=dev,
+                w1=w1,
+                w2=w2,
+                input_norm=input_norm,
+                fc1_norm_const=fc1_norm_const,
+            )
         from ._nvfp4_compat import require_nvfp4_cutedsl
 
         require_nvfp4_cutedsl("NVFP4 master weight quantization", dev)
         from cudnn.ops import nvfp4_weight_2d_quantize_forward
 
-        in_norm = torch.ones((1,), dtype=torch.float32, device=dev) if input_norm is None else input_norm.to(device=dev, dtype=torch.float32).reshape(1)
-        a1_norm = torch.ones((e,), dtype=torch.float32, device=dev) if fc1_norm_const is None else fc1_norm_const.to(device=dev, dtype=torch.float32).reshape(e)
+        in_norm = _master_norm(input_norm, 1, dev, fresh=out is None)
+        a1_norm = _master_norm(fc1_norm_const, e, dev, fresh=out is None)
         enc1 = None if w1_norm_f is None else torch.tensor([w1_norm_f], dtype=torch.float32, device=dev)
         enc2 = None if w2_norm_f is None else torch.tensor([w2_norm_f], dtype=torch.float32, device=dev)
         w1 = w1.resolve_neg()
@@ -696,6 +995,20 @@ class MoeEpNvfp4FusedForwardWeights:
         q2 = nvfp4_weight_2d_quantize_forward(w2, enc2, return_transpose=False, swizzle_scales=True, gate_up_interleave=False)
         fc31_alpha = (q1["decode_scale"] / in_norm).expand(e).contiguous().to(torch.float32)
         fc2_alpha = (q2["decode_scale"] / a1_norm).to(torch.float32)
+        if out is not None:
+            combined = torch.cat((in_norm.reshape(1), a1_norm, fc31_alpha, fc2_alpha))
+            torch._assert_async((torch.isfinite(combined) & (combined > 0)).all(), "NVFP4 checkpoint scales must contain finite positive values")
+            out.fc1_weight.view(torch.uint8).copy_(q1["packed_tensor"].view(torch.uint8))
+            out.fc1_weight_sf.view(torch.uint8).copy_(q1["scale_tensor"].view(torch.uint8).reshape(out.fc1_weight_sf.shape))
+            out.fc2_weight.view(torch.uint8).copy_(q2["packed_tensor"].view(torch.uint8))
+            out.fc2_weight_sf.view(torch.uint8).copy_(q2["scale_tensor"].view(torch.uint8).reshape(out.fc2_weight_sf.shape))
+            if not (out.input_norm.data_ptr() == in_norm.data_ptr() and in_norm.is_contiguous()):
+                out.input_norm.reshape(1).copy_(in_norm)
+            if not (out.fc1_norm_const.data_ptr() == a1_norm.data_ptr() and a1_norm.is_contiguous()):
+                out.fc1_norm_const.copy_(a1_norm)
+            out.fc31_alpha.copy_(fc31_alpha)
+            out.fc2_alpha.copy_(fc2_alpha)
+            return out
         return cls(
             q1["packed_tensor"].view(torch.uint8),
             q1["scale_tensor"].view(e, -1),

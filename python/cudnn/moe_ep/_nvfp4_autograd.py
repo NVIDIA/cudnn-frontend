@@ -415,7 +415,8 @@ def nvfp4_moe_ep_apply(
           pack's payloads, scales, or tensor norms.
         - **Gradient targets**: When ``w1_main_grad`` and ``w2_main_grad`` are supplied
           (contiguous, 16-byte-aligned non-negative-view FP32 buffers), WGrad writes/accumulates
-          directly into them and autograd returns ``None`` for ``grad_w1`` / ``grad_w2``.
+          into them and autograd returns ``None`` for ``grad_w1`` / ``grad_w2``.
+          Eager windowed WGrad may stage gradients as described in :meth:`MoeEp.training_backward`.
           ``accumulate_wgrad=True`` requires both ``w1_main_grad`` and ``w2_main_grad``.
         - **Dtype conversion**: ``grad_output`` is converted to contiguous BF16 before
           backward, and returned ``dx`` / ``dp`` / ``grad_w1`` / ``grad_w2`` are cast back to
