@@ -24,9 +24,36 @@ repository implements as ``cudnn.frost.tile_dsl.pointwise.nvfp4_block_scale_glob
 writes the same codes and the same block scales for the same bf16 values.  For the conversion of whole 128-row bands with a caller
 workspace and another rounding rule use ``cudnn.ops.nvfp4_block_scale_quantize_forward``.
 
+THE GATE / UP SOURCE (``source="swiglu"``; ``None``, the default, is the op above).  ``x`` then holds the two halves of a gate / up
+product, bf16 ``[rows, 2 x width]``: per row, tiles of 128 columns -- columns ``128 j .. 128 j + 63`` are gate channels
+``64 j .. 64 j + 63``, columns ``128 j + 64 .. 128 j + 127`` the up channels of the same 64 (the column order of a product on a
+weight whose rows are interleaved the way ``cudnn.SwigluFp4Decode`` takes them).  The kernel forms the values it quantizes in
+registers, in front of the chain above, and stores nothing of them::
+
+    x_j         = bf16( silu(gate_j) * up_j )               silu(g) = g / (1 + 2^(g * fp32(-log2 e))); ONE rounding to bf16
+
+``width`` is the width of the QUANTIZED row under both sources, so ``codes``, ``scales``, the launch shape and every text below
+that names ``width`` read the same; only ``x`` is twice as wide.  The rounding points, in order: the SiLU of the decode
+convention (``cudnn.frost.tile_dsl.pointwise.silu_ex2_div_approx``: an fp32 multiply by ``fp32(-log2 e)``, an approximate
+exponential, an fp32 add of 1, an approximate division), one fp32 multiply by the up value, ONE nearest-even rounding of that
+product to bf16, then the chain above on the sixteen rounded values.  From a gate of 16.75 up the fp32 sum ``1 + 2^(...)`` is
+exactly 1, the SiLU is the gate itself and ``x_j`` is the exact product ``gate_j * up_j`` rounded once (a tie to the even
+neighbour).  Below 16.75 the fp32 product is within a relative ``(6 + |gate|) * 2**-23`` of the exact ``silu(gate) * up`` (the
+documented bounds of the two approximate instructions and the fp32 roundings), so ``x_j`` is the bf16 value nearest the exact
+product, or either neighbour where the exact product sits within that bound of a rounding midpoint.  That bound holds down to a
+gate of about -87.3; from there to about -88.7 the division's operand is outside its accuracy range and the SiLU is a zero or
+a value of magnitude below ``2**-119``, and from there down it is a negative zero.  A block is unspecified when one of its
+sixteen ``x_j`` is not finite: a NaN or an infinity among its gate or up values, or FINITE values whose product leaves the bf16
+range (``|silu(gate) * up|`` from ``(2 - 2**-8) * 2**127`` up rounds to an infinity: ``gate = up = 2**64``).  The block
+maximum is the kernel's own (``max.f32``), so on such a block the bytes may differ from another kernel of the same convention;
+every other block of the row and every other row is unaffected.
+
 Served (declined otherwise, by name): ``width`` 5120 (one thread block a row) on every compute capability 10.x part, and 17408
 (two thread blocks a row) on the parts of ``WIDTH_CC`` -- compute capability 10.0 and 10.7; a 10.3 part declines that width by
-name; ``rows`` 1 .. 8192 (a RUNTIME kernel argument); ``x`` bf16 ``[rows, width]``;
+name; ``source`` ``None`` at both widths and ``"swiglu"`` at width 17408 on the parts of ``SOURCE_CC`` -- compute capability
+10.0; every other part declines that source by name (the source has its own list: the width's list records device tests of the
+default source); ``rows`` 1 .. 8192 (a RUNTIME kernel argument); ``x`` bf16 ``[rows, width]`` (``[rows, 2 x width]`` under the
+gate / up source);
 ``scale`` one fp32 element (0-d or ``[1]``; by contract a finite positive value in ``2**-100 .. 2**100`` -- its value is never read
 on the host, and outside that range the reciprocal chain overflows or flushes); ``codes`` uint8 ``[>= rows, width / 2]`` (two codes
 per byte, the even element in the low nibble); ``scales`` E4M3 ``[>= scale_rows(rows), width / 16]`` in the 128 x 4 scale layout
@@ -35,7 +62,8 @@ overlapping another operand; a compute capability 10.x part; a CuTe DSL >= 4.8.0
 (cc 10.7: the CUDA 13 toolchain flavour).  A block that holds a NaN or an infinity leaves THAT BLOCK's codes and scale unspecified;
 every other block of the row and every other row is unaffected.  A zero block has scale byte 0 and the codes of its signed zeros; a
 block whose scale rounds to the zero code encodes as signed zeros; a block whose scale saturates encodes its largest elements at
-+-6.  Nothing is checked on the host (Rule 3).
++-6.  Nothing is checked on the host (Rule 3).  The overlap rule reads the bytes a launch touches: of ``x`` that is its whole
+``rows`` rows, ``2 x width`` columns each under the gate / up source.
 
 Launch knobs, default off, neither changes a byte.  ``pdl=True``: the launch carries the programmatic-stream-serialization attribute
 and the kernel waits for its stream predecessor AFTER it has loaded ``scale`` and BEFORE it reads ``x`` or writes anything.  CALLER
@@ -87,7 +115,20 @@ from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirem
 from cudnn.frost.pdl import cleared
 from cudnn.frost.launch_facts import LaunchShape, kernel_symbols, plain_form
 
-from .kernel.row_quantize_fp4_decode_config import BLOCK, MAX_ROWS, NAME, SERVED_WIDTH, Cfg, scale_rows, validate_cfg, validate_rows, validate_width
+from .kernel.row_quantize_fp4_decode_config import (
+    BLOCK,
+    MAX_ROWS,
+    NAME,
+    SERVED_WIDTH,
+    SOURCE_SWIGLU,
+    SWIGLU_SERVED_WIDTH,
+    Cfg,
+    scale_rows,
+    validate_cfg,
+    validate_rows,
+    validate_source,
+    validate_width,
+)
 
 #: the served compute capabilities as closed ranges of ``10 * major + minor``: SM100-class parts only.
 SUPPORTED_CC_RANGES = ((100, 109),)
@@ -105,6 +146,11 @@ OUTPUT_SLOTS = ("codes", "scales")
 #: it; a part outside the list declines that width by name; a width without an entry is served on every part of
 #: ``SUPPORTED_CC_RANGES``.
 WIDTH_CC: Dict[int, Tuple[Tuple[int, int], ...]] = {17408: ((10, 0), (10, 7))}
+#: a source other than the default: source -> the compute capabilities it is served on, as ``(major, minor)``.  A source has
+#: its OWN list -- ``WIDTH_CC`` records device tests of the default source and is not read for another one: a compute
+#: capability is listed for a source once the entry's device tests of that source have passed on it, and a part outside the
+#: list declines the source by name.
+SOURCE_CC: Dict[str, Tuple[Tuple[int, int], ...]] = {SOURCE_SWIGLU: ((10, 0),)}
 
 
 def cc_supported(cc) -> bool:
@@ -128,6 +174,29 @@ def width_cc_error(width: int, cc) -> Optional[str]:
         f"{NAME} serves width {width} on compute capability {where}; this device is {here}. A compute capability is listed for a "
         f"width once the entry's device tests at that width have passed on it, and they have not on {here}"
     )
+
+
+def source_cc_error(source, cc) -> Optional[str]:
+    """The decline text of a source on a served part that is not in the source's list (``SOURCE_CC``); None when the part serves
+    the source, and for the default source (``None``: its parts are :func:`width_cc_error`'s).  The text names the source, the
+    listed compute capabilities, the part, and what lists a compute capability for a source.  Call it behind
+    :func:`cc_supported`."""
+    listed = SOURCE_CC.get(source)
+    if listed is None or tuple(cc) in listed:
+        return None
+    where = ", ".join(f"{major}.{minor}" for major, minor in listed)
+    here = f"{cc[0]}.{cc[1]}"
+    return (
+        f"{NAME} serves the {source} source on compute capability {where}; this device is {here}. A compute capability is listed "
+        f"for a source once the entry's device tests of that source have passed on it, and they have not on {here}"
+    )
+
+
+def form_cc_error(cfg: Cfg, cc) -> Optional[str]:
+    """The decline text of a form on a served part that does not serve it; None when it does.  ONE list is read per form: the
+    source's (:func:`source_cc_error`) for a source other than the default, the width's (:func:`width_cc_error`) for the
+    default source.  Call it behind :func:`cc_supported`."""
+    return width_cc_error(cfg.WIDTH, cc) if cfg.SOURCE is None else source_cc_error(cfg.SOURCE, cc)
 
 
 def _dsl_version_error() -> Optional[str]:
@@ -201,17 +270,22 @@ def _knob(name: str, value):
     raise TypeError(f"{NAME}: {name} must be a bool or None, got {type(value).__name__}")
 
 
-def make_cfg(width, *, pdl=None, pdl_release=None) -> Cfg:
+def make_cfg(width, *, pdl=None, pdl_release=None, source=None) -> Cfg:
     """The validated config of the entry's constructor arguments (the construction declines, without torch): ``TypeError`` for a
-    ``width`` that is not an ``int`` or a launch knob that is not a ``bool`` / ``None``; ``ValueError`` for a width outside the
-    kernel's structure or ``pdl_release=True`` without ``pdl=True``; ``NotImplementedError`` for a structurally valid width the entry
-    does not serve.  ``pdl`` ``None`` is off; ``pdl_release`` ``None`` follows ``pdl``."""
+    ``width`` that is not an ``int``, a launch knob that is not a ``bool`` / ``None`` or a ``source`` that is not a ``str`` /
+    ``None``; ``ValueError`` for a width outside the kernel's structure, a source the kernel does not have or
+    ``pdl_release=True`` without ``pdl=True``; ``NotImplementedError`` for a structurally valid width the entry does not serve,
+    under the default source or under the given one.  ``pdl`` ``None`` is off; ``pdl_release`` ``None`` follows ``pdl``;
+    ``source`` ``None`` is the default source (``x`` holds the values to quantize)."""
     width = validate_width(width)
     if width not in SERVED_WIDTH:
         raise NotImplementedError(f"{NAME} serves width {', '.join(str(w) for w in SERVED_WIDTH)} (validated); got width {width}")
+    source = validate_source(source)
+    if source is not None and width not in SWIGLU_SERVED_WIDTH:
+        raise NotImplementedError(f"{NAME} serves the {source} source at width {', '.join(str(w) for w in SWIGLU_SERVED_WIDTH)} (validated); got width {width}")
     pdl, pdl_release = _knob("pdl", pdl), _knob("pdl_release", pdl_release)
     wait = bool(pdl)
-    return cleared(validate_cfg(Cfg(WIDTH=width, PDL=wait, PDL_RELEASE=wait if pdl_release is None else pdl_release)))
+    return cleared(validate_cfg(Cfg(WIDTH=width, PDL=wait, PDL_RELEASE=wait if pdl_release is None else pdl_release, SOURCE=source)))
 
 
 def _byte_range(t, elements: int) -> Tuple[int, int]:
@@ -221,9 +295,10 @@ def _byte_range(t, elements: int) -> Tuple[int, int]:
 
 def _touched_ranges(cfg: Cfg, rows: int, tensors: Dict[str, Any]) -> Dict[str, Tuple[int, int]]:
     """The byte range a launch of ``rows`` rows touches of each operand in ``tensors`` (by operand name): the live rows of a slab
-    (the whole padded scale bands), the one scale."""
+    (the whole padded scale bands), the one scale.  Of ``x`` that is every column of the form's row: ``2 x width`` under the
+    gate / up source, whose up values sit in the upper half of every tile."""
     width = cfg.WIDTH
-    touched = dict(x=rows * width, scale=1, codes=rows * (width // 2), scales=scale_rows(rows) * (width // BLOCK))
+    touched = dict(x=rows * cfg.X_COLUMNS, scale=1, codes=rows * (width // 2), scales=scale_rows(rows) * (width // BLOCK))
     return {name: _byte_range(t, touched[name]) for name, t in tensors.items()}
 
 
@@ -254,7 +329,12 @@ def check_binding(cfg: Cfg, x, scale, codes=None, scales=None, device=None) -> i
     for name, t in tensors.items():
         if t.dtype != dtypes[name]:
             raise TypeError(f"{NAME}: {name} must be {dtypes[name]} (kernel-native; callers convert), got {t.dtype}")
-    if x.dim() != 2 or x.shape[1] != width or x.shape[0] < 1:
+    if x.dim() != 2 or x.shape[1] != cfg.X_COLUMNS or x.shape[0] < 1:
+        if cfg.SOURCE is not None:
+            raise ValueError(
+                f"{NAME}: x must be [rows, {cfg.X_COLUMNS}] with at least one row under the {cfg.SOURCE} source (the gate and up halves of a "
+                f"row of width {width}); got {tuple(x.shape)}"
+            )
         raise ValueError(f"{NAME}: x must be [rows, {width}] with at least one row; got {tuple(x.shape)}")
     rows = int(x.shape[0])
     if rows > MAX_ROWS:
@@ -296,8 +376,8 @@ def check_binding(cfg: Cfg, x, scale, codes=None, scales=None, device=None) -> i
 
 def check_support(cfg: Cfg, x, scale, codes=None, scales=None, device_cc=None, device=None) -> int:
     """Typed declines without a DSL import: the binding checks of :func:`check_binding` plus the architecture gate
-    (``NotImplementedError`` for operands off a CUDA device, a part this kernel does not serve, or a width the part's compute
-    capability is not listed for).  ``device_cc`` overrides the compute-capability probe (tests).  The DSL gates (installed,
+    (``NotImplementedError`` for operands off a CUDA device, a part this kernel does not serve, or a width or a source the part's
+    compute capability is not listed for).  ``device_cc`` overrides the compute-capability probe (tests).  The DSL gates (installed,
     version floor, the part's target, its compiler) run in :meth:`RowQuantizeFp4Decode.compile`."""
     import torch
 
@@ -308,7 +388,7 @@ def check_support(cfg: Cfg, x, scale, codes=None, scales=None, device_cc=None, d
     cc = tuple(torch.cuda.get_device_capability(dev)) if device_cc is None else tuple(device_cc)
     if not cc_supported(cc):
         raise NotImplementedError(f"{NAME} serves compute capability {SUPPORTED_CC_TEXT}; this device is {cc[0]}.{cc[1]}")
-    msg = width_cc_error(cfg.WIDTH, cc)
+    msg = form_cc_error(cfg, cc)
     if msg is not None:
         raise NotImplementedError(msg)
     return rows
@@ -328,16 +408,18 @@ def _flat(t):
 
 class RowQuantizeFp4Decode:
     """The step in ONE form, compiled once and shared by every row count: all tensors are launch arguments, the row count is a
-    runtime argument.  ``width`` is the row width; ``pdl`` / ``pdl_release`` the launch knobs (the module docstring).  The device is
+    runtime argument.  ``width`` is the width of the quantized row; ``pdl`` / ``pdl_release`` the launch knobs; ``source`` the
+    source of the values (``None``: ``x`` holds them; ``"swiglu"``: ``x`` holds the gate and up halves, twice as wide) -- the module
+    docstring.  The device is
     resolved to a concrete CUDA ordinal at construction, and every operand of every launch must live on exactly it.  An entry built
-    for a non-CUDA device (host tests) runs every decline; its compile raises the typed decline of the device.  A width that is
-    served on some compute capabilities only (``WIDTH_CC``) constructs everywhere and is declined by name in ``compile()`` on a
-    part outside its list.  What a row count
+    for a non-CUDA device (host tests) runs every decline; its compile raises the typed decline of the device.  A width or a
+    source that is served on some compute capabilities only (``WIDTH_CC``, ``SOURCE_CC``) constructs everywhere and is declined
+    by name in ``compile()`` on a part outside its list.  What a row count
     launches is readable without a launch: :meth:`kernel_symbols_for`, :meth:`form_for` and :meth:`launch_shape_for` (the launch
     facts of :mod:`cudnn.frost.launch_facts`)."""
 
-    def __init__(self, device, width: int, *, pdl: Optional[bool] = None, pdl_release: Optional[bool] = None):
-        self.cfg: Cfg = make_cfg(width, pdl=pdl, pdl_release=pdl_release)
+    def __init__(self, device, width: int, *, pdl: Optional[bool] = None, pdl_release: Optional[bool] = None, source: Optional[str] = None):
+        self.cfg: Cfg = make_cfg(width, pdl=pdl, pdl_release=pdl_release, source=source)
         self.device = resolve_device(device)
         self.compiled: Dict[tuple, Any] = {}
         self.buffers: Dict[int, Dict[str, Any]] = {}
@@ -367,8 +449,8 @@ class RowQuantizeFp4Decode:
 
     def kernel_symbols_for(self, rows: int) -> Tuple[str, ...]:
         """The symbol of the kernel this entry has compiled: a one-element tuple, empty until the entry is compiled.  One compiled
-        kernel serves every row count.  The symbol carries the form (``str`` of the config: the width and the launch arm) directly
-        behind the kernel's name, so two forms never share a symbol."""
+        kernel serves every row count.  The symbol carries the form (``str`` of the config: the width, the source when it is not
+        the default, and the launch arm) directly behind the kernel's name, so two forms never share a symbol."""
         self._fact_cfg(rows)
         fn = self.compiled.get(self.key())
         return kernel_symbols(() if fn is None else (fn,), NAME)
@@ -469,7 +551,7 @@ class RowQuantizeFp4Decode:
             cc = tuple(torch.cuda.get_device_capability(self.device))
             if not cc_supported(cc):
                 raise NotImplementedError(f"{NAME} serves compute capability {SUPPORTED_CC_TEXT}; this device is {cc[0]}.{cc[1]}")
-            msg = width_cc_error(self.cfg.WIDTH, cc)
+            msg = form_cc_error(self.cfg, cc)
             if msg is None:
                 msg = _dsl_error(cc)
             if msg is not None:
@@ -483,7 +565,7 @@ class RowQuantizeFp4Decode:
             cfg = self.cfg
             with device_context(self.device):  # a compiled launchable belongs to its device's context
                 # plan-time operands of one row: the views are layout-dynamic, so no extent of them enters the kernel
-                x = torch.zeros(1, cfg.WIDTH, dtype=torch.bfloat16, device=self.device)
+                x = torch.zeros(1, cfg.X_COLUMNS, dtype=torch.bfloat16, device=self.device)
                 scale = torch.ones(1, dtype=torch.float32, device=self.device)
                 views = self._owned_views(1 if rows is None else rows)
                 args = [_flat(x), _flat(scale), views["codes"], views["scales"]]
@@ -531,4 +613,14 @@ class RowQuantizeFp4Decode:
         return results["codes"], results["scales"]
 
 
-__all__ = ["RowQuantizeFp4Decode", "check_binding", "check_support", "cc_supported", "width_cc_error", "scale_rows", "make_cfg"]
+__all__ = [
+    "RowQuantizeFp4Decode",
+    "check_binding",
+    "check_support",
+    "cc_supported",
+    "width_cc_error",
+    "source_cc_error",
+    "form_cc_error",
+    "scale_rows",
+    "make_cfg",
+]

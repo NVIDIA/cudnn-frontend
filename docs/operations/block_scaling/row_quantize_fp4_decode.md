@@ -20,6 +20,10 @@ low nibble; `scales` `float8_e4m3fn` `[ceil(rows / 128) * 128, width / 16]`, one
 128 x 4 scale layout over (rows, blocks). A consumer reads `code * block_scale / scale`. Compute capability 10.x -- width
 17408 on compute capability 10.0 and 10.7 only (the support matrix below); a CuTe DSL >= 4.8.0.
 
+With `source="swiglu"` the entry forms the values it quantizes from the two halves of a gate / up product in the same
+launch: `x` is then `[rows, 2 x width]` and the quantized row is `bf16(silu(gate) * up)`
+([the gate / up source](#the-gate--up-source)).
+
 It is a decode-step entry. Two neighbours of this library do related work and are not the same operation:
 
 - [`cudnn.ops.nvfp4_block_scale_quantize_forward`](/operations/BlockScaling/nvfp4_block_scale_conversion) converts whole 128-row bands
@@ -32,7 +36,8 @@ It is a decode-step entry. Two neighbours of this library do related work and ar
 - [`cudnn.SwigluFp4Decode`](/operations/Matmul/gemm_fusions/swiglu_fp4_decode) quantizes its gate / up product in the launch that forms it,
   17408 values a row at its default geometry. This entry at width 17408 follows the same convention on bf16 rows a caller
   already holds: the suite compares the two kernels' codes and block scales by raw bytes on rows whose scaled values sit
-  exactly on the rounding midpoints.
+  exactly on the rounding midpoints. The gate / up source of this entry is for a caller that holds the gate and up values
+  as bf16, the output of another multiply: its values start from those bf16 operands, so its bytes are this page's contract.
 
 ## Numerics contract
 
@@ -75,6 +80,61 @@ The codes follow the part's `rcp.approx.ftz` unit. Equal bytes across GPU archit
 at an exact rounding tie under a block scale that is not a power of two follows the approximate reciprocal (see
 [determinism](/operations/determinism)).
 
+## The gate / up source
+
+`source="swiglu"` (keyword-only; `None`, the default, is everything above) makes the entry form the values it quantizes
+from the two halves of a gate / up product, in the same launch and in registers. Nothing of the product is stored.
+
+```text
+x_j = bf16( silu(gate_j) * up_j )        silu(g) = g / (1 + 2^(g * fp32(-log2 e)));  ONE rounding to bf16
+```
+
+`x` is then `[rows, 2 x width]` bf16: `[rows, 34816]` at width 17408, the one width the source is served at. A row of `x`
+is tiles of 128 columns: columns `128 t .. 128 t + 63` hold the gate values of channels `64 t .. 64 t + 63`, columns
+`128 t + 64 .. 128 t + 127` the up values of the same 64 channels -- the column order of a product on a weight whose rows
+are interleaved the way [`cudnn.SwigluFp4Decode`](/operations/Matmul/gemm_fusions/swiglu_fp4_decode) takes them. `width`
+stays the width of the QUANTIZED row: `codes`, `scales`, the scale layout, the launch shape and the row ceiling read as
+above, and only `x` is twice as wide.
+
+The rounding points, in order:
+
+1. The SiLU of the decode convention (`cudnn.frost.tile_dsl.pointwise.silu_ex2_div_approx`): an fp32 multiply of the gate
+   by `fp32(-log2 e)` (the bit pattern `0xBFB8AA3B`), the part's approximate exponential (`ex2.approx.ftz.f32`), an fp32
+   add of 1, and the part's approximate division of the gate by that sum (`div.approx.f32`).
+2. ONE fp32 multiply by the up value.
+3. ONE nearest-even rounding of that product to bf16. These sixteen bf16 values are the block.
+4. The chain of the [numerics contract](#numerics-contract) on them, unchanged.
+
+What that pins:
+
+- From a gate of 16.75 up, the fp32 sum of step 1 is exactly 1, the SiLU is the gate itself and the value is the exact
+  product `gate * up` rounded ONCE to bf16, a tie to the even neighbour. There the source writes the bytes the default
+  source writes on those rounded products (the suite compares the two by raw bytes, ties of the rounding included).
+- Below 16.75 the fp32 product is within a relative `(6 + |gate|) x 2^-23` of the exact `silu(gate) * up` -- the documented
+  bounds of the two approximate instructions and the fp32 roundings. The value is the bf16 value nearest the exact product,
+  or either neighbour where the exact product sits within that bound of a rounding midpoint.
+- That bound holds down to a gate of about -87.3. From there to about -88.7 the division's operand is outside its accuracy
+  range and the SiLU is a zero or a value of magnitude below `2^-119`; below about -88.7 it is a negative zero.
+- A zero gate gives a zero of the up value's sign (of the opposite sign under a negative zero gate), and a zero block has
+  scale byte 0 as above.
+
+A block is unspecified when one of its sixteen values is not finite: a NaN or an infinity among its gate or up values, or
+FINITE operands whose product leaves the bf16 range (`|silu(gate) * up|` from `(2 - 2^-8) x 2^127` up rounds to an
+infinity: `gate = up = 2^64`). Every other block of the row and every other row is unaffected. The largest finite results
+are served: `2^127` and the largest finite bf16 value as products of `2^64`-sized factors encode like the same values under
+the default source.
+
+What changes a block's bytes under this source: its sixteen gate values, its sixteen up values and the value of `scale`.
+The row count, the row's position and neighbours, the launch knobs and the owner of an output change nothing, as above.
+
+The overlap rule reads the bytes a launch touches, which of `x` are all `rows x 2 x width` elements here: an output that
+lies over the second half of `x` is declined like one over the first.
+
+The source has its own list of compute capabilities (`SOURCE_CC` of the entry): compute capability 10.0. The width's list
+records device tests of the default source and does not stand in for it: on a part outside the source's list the entry
+constructs, `compile()` or the first call declines by name (the text names the listed compute capabilities, the part, and
+what lists a compute capability for a source), and the part keeps serving the default source.
+
 ## Usage
 
 ```python
@@ -89,9 +149,12 @@ codes, scales = quantize(x, scale, codes=my_codes, scales=my_scales)   # or into
 
 chained = cudnn.RowQuantizeFp4Decode(dev, 5120, pdl=True)    # inside a chain of dependent launches: wait + release
 wide = cudnn.RowQuantizeFp4Decode(dev, 17408)                # codes uint8 [rows, 8704]; two thread blocks a row
+
+gate_up = cudnn.RowQuantizeFp4Decode(dev, 17408, pdl=True, source="swiglu")
+codes, scales = gate_up(gate_and_up, scale)                  # gate_and_up bf16 [rows, 34816]; the codes of bf16(silu(gate) * up)
 ```
 
-`pdl` and `pdl_release` are keyword-only. One compiled kernel serves every row count: all tensors are launch arguments, the
+`pdl`, `pdl_release` and `source` are keyword-only. One compiled kernel serves every row count: all tensors are launch arguments, the
 slabs are bound with a runtime extent and `rows` is a runtime argument, so no shape enters the compiled kernel, the compile
 key is the config alone, and a captured CUDA graph holds pointers, never values. `compile()` needs no operand. The launch
 goes to torch's current stream of the entry's device. That device need not be the caller's current one: the compile and the
@@ -100,7 +163,7 @@ call allocates nothing and reads no device memory to the host.
 
 | operand | dtype | shape | notes |
 | --- | --- | --- | --- |
-| `x` | bf16 | `[rows, width]`, rows 1 .. 8192 | read only |
+| `x` | bf16 | `[rows, width]`, rows 1 .. 8192; `[rows, 2 x width]` under the gate / up source | read only |
 | `scale` | fp32 | one element (0-d or `[1]`) | the global scale; read before the wait under `pdl` |
 | `codes` (optional) | uint8 | `[>= rows, width / 2]` | two codes per byte, the even element in the low nibble |
 | `scales` (optional) | `float8_e4m3fn` | `[>= ceil(rows / 128) * 128, width / 16]` | the 128 x 4 scale layout over (rows, blocks) |
@@ -154,17 +217,21 @@ passed output overlaps an entry-owned output that the call does not pass is decl
 with fewer leaves the earlier call's bytes in the rows between the new `rows` and `ceil(rows / 128) * 128`.
 
 Everything the entry does not serve is declined by name: `TypeError` for a non-tensor, a dtype (`x` bf16, `scale` fp32,
-`codes` uint8, `scales` `float8_e4m3fn`), a `width` that is not an `int`, a launch knob that is not a `bool` or `None`, or a
+`codes` uint8, `scales` `float8_e4m3fn`), a `width` that is not an `int`, a launch knob that is not a `bool` or `None`, a
+`source` that is not a `str` or `None`, or a
 `rows` of `compile` / `outputs` that is not an `int`; `ValueError` for a width outside the kernel's structure (a multiple of
-512 in 512 .. 16384, or a multiple of 1024 above 16384 up to 32768), `pdl_release=True` without `pdl=True`, a shape, an
+512 in 512 .. 16384, or a multiple of 1024 above 16384 up to 32768), `pdl_release=True` without `pdl=True`, a `source` other
+than `None` and `"swiglu"`, a shape, an
 alignment, a device mismatch, an overlap, or an empty call; `NotImplementedError` for a structurally valid width other than
-5120 and 17408, width 17408 on a compute capability it is not listed for (the entry constructs there and `compile()` or the
+5120 and 17408, the gate / up source at a width other than 17408, width 17408 on a compute capability it is not listed for
+(the entry constructs there and `compile()` or the
 first call declines; the text names the listed compute capabilities, the part, and what lists a compute capability for a
-width), a row count above 8192, a non-contiguous operand, a
+width), the gate / up source on a compute capability it is not listed for (the same way, by the source's own list), a row
+count above 8192, a non-contiguous operand, a
 compute capability outside 10.x, and the CuTe DSL gates (not installed, below 4.8.0, without the part's target, or with a
 compiler that cannot assemble it). The operand checks import no DSL module and run before every compile and every launch; the
-architecture gate, the width's capability list and the DSL gates run in `compile()`, in that order, before the kernel module
-is imported.
+architecture gate, the capability list of the width or of the source and the DSL gates run in `compile()`, in that order,
+before the kernel module is imported.
 
 ## Launch knobs and the caller's obligations
 
@@ -189,9 +256,9 @@ The entry states what a row count launches without launching it: three read-only
 
 | fact | answer |
 | --- | --- |
-| `kernel_symbols_for(rows)` | the symbol of the entry's compiled kernel as a one-element tuple; empty until the entry is compiled. One compiled kernel serves every row count. The symbol carries the form directly behind the kernel's name -- `cudnn_kernel_cutlass_frost_row_quantize_fp4_w5120_wait_release_...`: the width and the launch arm -- so two forms never share a symbol |
-| `form_for(rows)` | the form as plain data: the three fields of the entry's config (`WIDTH`, `PDL`, `PDL_RELEASE`). The compile key is the config alone, so nothing else is part of it. A fresh `dict` on every call |
-| `launch_shape_for(rows)` | `(grid, block, shared_memory)`: `rows` x the thread blocks of a row, `width / 16` threads per row, no shared memory -- `((3, 1, 1), (320, 1, 1), 0)` for three rows at width 5120, `((3, 2, 1), (544, 1, 1), 0)` at width 17408. A profiler's kernel record of the launch reads the same three values |
+| `kernel_symbols_for(rows)` | the symbol of the entry's compiled kernel as a one-element tuple; empty until the entry is compiled. One compiled kernel serves every row count. The symbol carries the form directly behind the kernel's name -- `cudnn_kernel_cutlass_frost_row_quantize_fp4_w5120_wait_release_...`: the width and the launch arm, with the source between them under the gate / up source (`..._fp4_w17408_swiglu_wait_release_...`) -- so two forms never share a symbol |
+| `form_for(rows)` | the form as plain data: the four fields of the entry's config (`WIDTH`, `PDL`, `PDL_RELEASE`, `SOURCE`; `SOURCE` is `None` for the default source and `"swiglu"` for the gate / up source). The compile key is the config alone, so nothing else is part of it. A fresh `dict` on every call |
+| `launch_shape_for(rows)` | `(grid, block, shared_memory)`: `rows` x the thread blocks of a row, `width / 16` threads per row, no shared memory -- `((3, 1, 1), (320, 1, 1), 0)` for three rows at width 5120, `((3, 2, 1), (544, 1, 1), 0)` at width 17408, under either source. A profiler's kernel record of the launch reads the same three values |
 
 A row count outside 1 .. 8192 is a typed decline (`ValueError` for one that is not a positive `int`, `NotImplementedError`
 past 8192), and none of the three compiles, launches or touches device memory.
@@ -208,15 +275,22 @@ store. No value crosses a thread, and so none crosses a thread block: the kernel
 memory, and the two thread blocks of a row write disjoint bytes. The global scale is read in front of the dependent-launch
 wait.
 
+Under the gate / up source a thread loads its sixteen gate values and its sixteen up values with four 128-bit loads: the
+gate values of block `b` of a row start at element `16 b + 64 (b // 4)` of that row of `x`, its up values 64 elements
+behind them, so the four loads of a row's threads read every element of the row of `x` once. The SiLU, the multiply and the
+one rounding per element run in registers, and the kernel continues as above: the same two stores, no barrier, no warp
+shuffle, no shared memory. The source is a compile-time choice of the config: the compiled kernels of the default source
+are byte for byte the kernels without it.
+
 ## Support matrix
 
 | question | answer |
 | --- | --- |
-| device | compute capability 10.x; validated on cc 10.0. The kernel's rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets at both widths, and from the kernel's entry on the `sm_103a` and `sm_107a` renderings are the `sm_100a` text: at width 5120 cc 10.3 and cc 10.7 are admitted on that basis and have not run on a device, and any other 10.x minor is admitted by the range alone. Width 17408 is served on the compute capabilities of the entry's `WIDTH_CC` (10.0 and 10.7); a compute capability is listed for a width once the entry's device tests at that width have passed on it (what has run on a device is in the [status page](/operations/determinism) and its test report). Every other 10.x part, cc 10.3 among them, declines that width by name, the decline says what would list the part, and the part keeps serving width 5120. 9.0 and 12.x are declined by type |
+| device | compute capability 10.x; validated on cc 10.0. The kernel's rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets at both widths, and from the kernel's entry on the `sm_103a` and `sm_107a` renderings are the `sm_100a` text: at width 5120 cc 10.3 and cc 10.7 are admitted on that basis and have not run on a device, and any other 10.x minor is admitted by the range alone. Width 17408 is served on the compute capabilities of the entry's `WIDTH_CC` (10.0 and 10.7); a compute capability is listed for a width once the entry's device tests at that width have passed on it (what has run on a device is in the [status page](/operations/determinism) and its test report). Every other 10.x part, cc 10.3 among them, declines that width by name, the decline says what would list the part, and the part keeps serving width 5120. The gate / up source is served on the compute capabilities of the entry's `SOURCE_CC` (10.0), listed the same way by the device tests of that source; every other 10.x part declines the source by name and keeps serving the default source. 9.0 and 12.x are declined by type |
 | rows | 1 .. 8192 per call (runtime argument); 8193 and up declined by name. The ceiling is one prompt of 8192 tokens, a row per token: the one compiled kernel serves a decode step's row counts and a prompt's. Six thread blocks of 320 threads share an SM, so one scheduling wave holds 888 rows on a 148-SM part and 1,272 on a 212-SM part: the 1024-row call crosses a wave on a part of at most 170 SMs, the 8192-row call crosses six to nine on every part. At width 17408 three thread blocks of 544 threads share an SM and a row is two of them: one wave holds 222 rows on a 148-SM part and 318 on a 212-SM part. The kernel holds no state between thread blocks. The suite runs 8192 and 8191 rows in one call at width 5120 and 8192 rows in one call at width 17408 |
 | width | 5120 or 17408, fixed at construction. The kernel's structure holds a multiple of 512 up to 16384 (one thread block a row) and a multiple of 1024 above that up to 32768 (two); a structurally valid width that is not served is declined by name |
-| forms | one kernel body; three launch arms (plain, wait, wait + release) |
-| dtypes | bf16 `x`; one fp32 `scale`; packed E2M1 `codes` (uint8); E4M3 `scales`; fp32 arithmetic |
+| forms | one kernel body; two sources (`None`: `x` holds the values; `"swiglu"`: `x` holds the gate and up halves, width 17408 only); three launch arms (plain, wait, wait + release) |
+| dtypes | bf16 `x` (bf16 gate and up values under the gate / up source); one fp32 `scale`; packed E2M1 `codes` (uint8); E4M3 `scales`; fp32 arithmetic |
 | layouts | contiguous slabs; 16-byte aligned operands (`scale`: 4-byte); no written operand overlapping another |
 | determinism | bitwise replay and batch invariance (the [status page](/operations/determinism)) |
 | DSL | nvidia-cutlass-dsl >= 4.8.0. On cc 10.0 / 10.3 both compiler flavours of the DSL (CUDA 12.9 and CUDA 13.4) assemble the kernel and are served; on cc 10.0 both ran under CuTe DSL 4.8.0 and 4.8.1 and wrote the same bytes at width 5120. On cc 10.7 the compiler must be CUDA 13.4 or later (the CUDA 12.9 flavour rejects the `sm_107a` target and is declined by name before JIT). Other DSL versions are served unverified |
@@ -232,6 +306,11 @@ entry on exact rounding ties, blocks with a NaN or an infinity, output ownership
 bit-neutral arms, the wait behind a predecessor that released early, the release beside a dependent launch, CUDA-graph
 replay, a launch behind the pending initialization of every entry-owned pair it writes -- the pair by default and passed
 back whole, as one of the two or as a view, slices of another row count's pair; eager in both directions, from two streams, in
-a raw capture and in the `torch.cuda.graph` flow, for two row counts and on a recycled block) and
-`test_row_quantize_fp4_decode_determinism.py` (replay, batch invariance and locality at both widths; goldens at width 5120). Source:
+a raw capture and in the `torch.cuda.graph` flow, for two row counts and on a recycled block; for the gate / up source its
+typed declines, the shape of `x`, the overlap rule over both halves of `x`, the accept / reject pair of its capability list,
+the rendering -- four loads and the byte each addresses, the SiLU and the one rounding per element, which load reaches which
+operand -- the reference of the values at 1 .. 8192 rows, the exact rows against the default source by raw bytes, blocks
+with a value that is not finite, the bit-neutral arms and the profiler's record) and
+`test_row_quantize_fp4_decode_determinism.py` (replay, batch invariance and locality at both widths and under the gate / up
+source; goldens at width 5120). Source:
 `python/cudnn/row_quantize/frost/`.

@@ -5888,7 +5888,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `norm/frost/test_norm_pair_quant_decode_determinism.py` | `NormPairQuantDecode` (the norm pair + quantize decode step, hidden 5120 per half, rows 1 .. 1024) | E4M3 `codes` of both halves, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
 | `norm/frost/test_gated_norm_quant_prefill_determinism.py` | `GatedNormQuantPrefill` (the gated RMSNorm + quantize prefill step, 48 heads of 128, rows 1 .. 16384) | E4M3 `codes` and, in the form that writes it, the BF16 output `out` | — (inference-only step kernel; no backward) |
 | `attention_prepare/frost/test_attention_prepare_decode_determinism.py` | `AttentionPrepareDecode` (the attention preparation decode step, 24 query and 4 key/value heads of width 256, tokens 1 .. 1024) | BF16 `q_out` and `gate_out`, the K and V rows of the paged cache | — (inference-only step kernel; no backward) |
-| `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py` | `RowQuantizeFp4Decode` (the FP4 row quantization decode step, widths 5120 and 17408, rows 1 .. 8192) | packed E2M1 `codes`, the E4M3 block `scales` in the 128 x 4 layout | — (inference-only step kernel; no backward) |
+| `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py` | `RowQuantizeFp4Decode` (the FP4 row quantization decode step, widths 5120 and 17408, rows 1 .. 8192; at width 17408 also its gate / up source) | packed E2M1 `codes`, the E4M3 block `scales` in the 128 x 4 layout | — (inference-only step kernel; no backward) |
 | `row_quantize/frost/test_row_quantize_fp8_decode_determinism.py` | `RowQuantizeFp8Decode` (the FP8 row quantization decode step, width 5120, 10240 or 17408, rows 1 .. 1024) | E4M3 `codes`, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
 | `row_argmax/frost/test_row_argmax_decode_determinism.py` | `RowArgmaxDecode` (the row argmax decode step, width 65536, rows 1 .. 1024, without a table or through an int32 / int64 id table) | the INT32 or INT64 result vector `out` (the entry's only result) | — (inference-only step kernel; no backward) |
 | `test_gdn_decode_fused.py` / `test_gdn_verify_fused.py` (the `rank_geometry` cells) | `GdnDecodeFused`, `GdnVerifyFused` (the fused GDN decode / MTP-verify step kernels, per-rank `Geometry`) | FP8 output, BF16 output, SSM state slots, conv-state pool, reader tickets | — (inference-only step kernels; no backward) |
@@ -10489,7 +10489,9 @@ directory the 5 golden cases skip under 4.8.1 -- a coverage gap there, not a pas
 bf16 rows under a global scale in one launch: bf16 `x` `[rows, width]` at width 5120 (one thread block a row) or 17408 (two), one
 fp32 scale; packed E2M1 `codes`, E4M3 block `scales` in the 128 x 4 layout; rows 1 .. 8192).  Forward only: the entry is an inference step with no backward entry point, no gradient and no state,
 so there is no backward case.  Every comparison is raw bytes over both buffers a launch writes.  The entry has ONE kernel body; its
-three launch arms write the same bytes and are compared where a case says so.
+three launch arms write the same bytes and are compared where a case says so.  The gate / up source of the entry (`source="swiglu"`,
+width 17408: bf16 `x` `[rows, 34816]` holds a row's gate and up halves and the kernel quantizes `bf16(silu(gate) x up)`) is a second
+numerical path with cases of its own, the `test_swiglu_source_*` rows of the table.
 
 What is held fixed: a block's bytes are a function of its sixteen values and of the global scale -- one thread owns the whole block,
 and the kernel has no reduction across threads, no barrier and no shared memory -- so no split, pick or knob selects another
@@ -10500,7 +10502,10 @@ bytes only).  A block scale's position in the 128 x 4 layout follows its row ind
 compared on the scale bytes per row, read through the layout written out in the test helpers; the replay and golden cases compare the
 whole scale buffer.  The independent references are a separate check (`row_quantize_fp4_decode_utils.assert_reference`: every block
 scale bitwise the definition's `e4m3(gs x (amax x fp32(1/6)))`, every code inside the bracket of the two approximate reciprocals) and
-gate the goldens.
+gate the goldens.  Under the gate / up source a block's bytes are a function of its sixteen gate values, its sixteen up values and
+the global scale; its reference (`assert_swiglu_reference`) evaluates `silu(gate) x up` in fp64 and rounds it ONCE to bf16, admits
+either bf16 neighbour only where that product sits within the stated bound of a rounding midpoint, and then holds the block scale
+and the codes of every admitted value to the definition above.
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
@@ -10515,11 +10520,19 @@ gate the goldens.
 | `test_the_row_ceiling_call` | L0 | rows 1024 / 8191 / 8192 (8192 = the row ceiling, the rows of one prompt of 8192 tokens); eight executions of the ONE call; rows 0 / 511 / 512, the last row and the rows on both sides of every scheduling-wave edge inside the call (where the part has one) alone vs inside; above 1024 rows each run of 1024 rows as a call of its own vs the same rows of the one call; whether the call crossed a wave is reported in the run's `measured` section, not asserted; both widths (at width 17408 a row is two thread blocks, and the rows around a wave edge are taken under both orders the grid can be issued in) | 6 |
 | `test_row_ceiling_is_the_typed_decline` | L0 | 8193 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (sentinel-filled outputs keep their bytes), never another provider | 1 |
 | `test_golden` | L0 | four cases at width 5120: three executions, the references, the wait and the wait + release arms on the same operands, the saved hashes of the codes and of the whole scale buffer | 4 |
+| `test_swiglu_source_replay` | L0 | the gate / up source; rows 1 / 17 / 160 / 1024; eight executions into fresh buffers under side-stream contention; then the reference of the values | 4 |
+| `test_swiglu_source_replay_on_a_fresh_entry_and_fresh_operands` | L0 | the gate / up source; two entries, two identical 24-row operand sets built afresh | 1 |
+| `test_swiglu_source_batch_invariance` | L0 | the gate / up source; two global scales; one 1024-row operand set: the 1024-row call replayed three times and checked against the reference; every row alone vs inside that call, vs the first 2 / 3 / 8 / 16 / 17 / 31 / 32 / 33 / 63 / 64 / 65 / 95 / 96 / 97 / 127 / 128 / 129 / 160 rows as one call, vs the reversed batch | 2 |
+| `test_swiglu_source_insertion_removal_reordering_duplicates_and_neighbours` | L0 | the gate / up source; a 130-row call, then a row inserted at position 5, rows 3 / 11 / 129 removed, a permutation, a row twice in one call; the row at position 5 among 63 and at position 128 among 159 redrawn neighbours | 1 |
+| `test_swiglu_source_inputs_are_unmodified` | L0 | the gate / up source; launch arm x rows 1 / 17 / 1024, caller-owned and entry-owned outputs (18 launches): `x` and `scale` hold their bytes | 1 |
+| `test_swiglu_source_one_gate_or_up_value_moves_one_block` | L0 | the gate / up source; ONE gate value or ONE up value changed (the first and the last channel of blocks 0, 543, 544 and 1087; the first, a middle and the last row: 48 changes): the eight code bytes and the one scale byte of the block of its channel move, and no other byte of the call -- a gate paired with the up value of another channel moves another block | 1 |
 
-Collected: 39 cases, all on a device (22 at width 5120, 17 at width 17408).  Replay executions: `test_replay` 8 x 8 = 64;
-`test_batch_invariance` 4 x 3 of the 1024-row call and 4 x 1,024 of a row alone; `test_the_row_ceiling_call` 6 x 8; `test_golden` 4 x 3.
+Collected: 49 cases, all on a device (22 at width 5120, 17 at width 17408, 10 under the gate / up source at width 17408).  Replay
+executions: `test_replay` 8 x 8 = 64; `test_batch_invariance` 4 x 3 of the 1024-row call and 4 x 1,024 of a row alone;
+`test_the_row_ceiling_call` 6 x 8; `test_golden` 4 x 3; `test_swiglu_source_replay` 4 x 8 = 32; `test_swiglu_source_batch_invariance`
+2 x 3 of the 1024-row call and 2 x 1,024 of a row alone.
 Every record below but the last was taken before the width-17408 cases existed: its counts are those of the width-5120 cases.  The
-last record is the one of width 17408.
+last record is the one of width 17408; it was taken before the cases of the gate / up source existed (39 cases in all then).
 
 Golden sets: `row-quantize-fp4-decode-w5120-<case>`, four files in `c84dd9abaee769b4/`, the first goldens of this API -- `random-rows1`
 (one row under a non-power-of-two global scale), `random-rows8` (eight rows under 0.25), `structured-rows130` (two scale bands, under a
@@ -10534,7 +10547,9 @@ arm.  The codes follow the part's approximate reciprocal: the hashes are a recor
 architectures.  A new set is owed with a stated reason when the rounding chain or the scale layout changes.  Width 17408 has NO
 golden case and no set -- a coverage gap, not a pass: the bytes of rows that two thread blocks write are held by the replay, reference
 and launch-arm cases of that width and by no saved hash.  Its cases join `test_golden` together with their recorded set (recorded
-on a device after the replay and reference cases of that width pass there), never ahead of it.
+on a device after the replay and reference cases of that width pass there), never ahead of it.  The gate / up source has NO golden
+case and no set either -- the same gap: its bytes are held by its replay, batch-invariance, locality and reference cases and by no
+saved hash.
 
 GPU coverage: cc 10.0 (replay, batch invariance and goldens) at width 5120.  Width 17408: cc 10.0 and cc 10.7 (replay, batch
 invariance and locality; no goldens, the width has no golden case), each on an aarch64 host with the CUDA 13.4 compiler -- the

@@ -10,6 +10,14 @@ inputs unmodified by a launch; a change of ONE element moving the bytes of its b
 row ceiling and the empty call as typed declines; and the goldens (four small cases at width 5120, recorded with
 ``CUDNN_DETERMINISM_RECORD=<new dir>`` only after the replay and the reference pass; width 17408 has no golden case).
 
+THE GATE / UP SOURCE (``source="swiglu"``, width 17408: ``x`` holds a row's gate and up halves, ``[rows, 34816]``, and the kernel
+quantizes ``bf16(silu(gate) x up)``) is a second numerical path of the entry and has the last cells of this module: the replay
+at 1, 17, 160 and 1024 rows; every row alone against the row inside 1024 rows, inside the shorter calls and inside the reversed
+batch; insertion, removal, a permutation, a duplicated row and redrawn neighbours; the inputs unmodified; and locality -- a
+change of ONE gate value or of ONE up value moves the bytes of the block of its channel and nothing else, which is also where a
+gate / up pair that read the wrong column would show.  A block's bytes are a function of its sixteen gate values, its sixteen
+up values and the global scale.  The source has no golden case, as its width has none.
+
 WIDTHS.  The replay, batch-invariance, locality and ceiling cells run at both served widths.  At width 5120 a row is one thread
 block; at width 17408 it is two, so "alone" against "inside" also moves a row's SECOND thread block across the grid, and the
 locality cell changes an element on each side of the seam between a row's two thread blocks (blocks 543 and 544).
@@ -53,6 +61,12 @@ from row_quantize_fp4_decode_utils import (  # noqa: E402
     code_domain_operand,
     make_entry,
     make_operands,
+    SWIGLU,
+    SWIGLU_HALF,
+    SWIGLU_WIDTH,
+    assert_swiglu_reference,
+    interleave_gate_up,
+    make_swiglu_x,
     scale_byte_index,
     scale_id,
     scale_rows,
@@ -79,7 +93,7 @@ _INDEX = {}
 def run(k, x, scale):
     """One launch into FRESH caller-owned buffers: the codes filled with the sentinel ``0xA5``, the scale buffer zero-filled (its
     owner's contract: the kernel writes the live rows' bytes only).  Returns ``{"codes", "scales"}``."""
-    (rows, width), dev = x.shape, x.device
+    rows, width, dev = x.shape[0], k.cfg.WIDTH, x.device  # the width of the quantized row: the entry's, whatever the columns of x
     outs = dict(
         codes=torch.full((rows, width // 2), 0xA5, dtype=U8, device=dev),
         scales=torch.zeros(scale_rows(rows), width // BLOCK, dtype=E4M3, device=dev),
@@ -392,3 +406,151 @@ def test_golden(case, rows, bits, width):
         other = snapshot(run(make_entry(dev, arm, width), x, scale))
         assert_bitwise(other, actual, f"{label}: the {arm_id} arm")
     assert_golden(f"row-quantize-fp4-decode-w{width}-{case}-rows{rows}", dict(x=x, scale=scale), actual)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# the gate / up source (the module docstring)
+# ---------------------------------------------------------------------------------------------------------------------------
+def swiglu_entry(dev, arm=(None, None)):
+    return make_entry(dev, arm, SWIGLU_WIDTH, SWIGLU)
+
+
+def swiglu_reference(got, gate, up, scale, label):
+    """The independent reference of the gate / up source on one launch's bytes."""
+    assert_swiglu_reference(got["codes"], got["scales"], gate, up, scale, label=label)
+
+
+@pytest.mark.parametrize("rows", (1, 17, 160, WAVE_ROWS), ids=lambda rows: f"rows{rows}")
+def test_swiglu_source_replay(rows):
+    """Eight executions of the gate / up source into fresh buffers under side-stream contention: every byte of the codes and of
+    the WHOLE scale buffer matches the first execution; then the independent reference of the values."""
+    dev = _device_or_skip(SWIGLU_WIDTH, SWIGLU)
+    k = swiglu_entry(dev)
+    x, gate, up = make_swiglu_x(rows, dev, seed=210 + rows)
+    scale = scale_tensor(ODD_SCALE_BITS, dev)
+    expected = assert_replays(lambda: run(k, x, scale), repeats=8)
+    swiglu_reference(expected, gate, up, scale, f"the gate / up source, replay rows {rows}")
+
+
+def test_swiglu_source_replay_on_a_fresh_entry_and_fresh_operands():
+    """Two entries of the gate / up source, two identical operand sets drawn afresh: byte-identical."""
+    dev = _device_or_skip(SWIGLU_WIDTH, SWIGLU)
+
+    def once():
+        x = make_swiglu_x(24, dev, seed=19)[0]
+        return snapshot(run(swiglu_entry(dev), x, scale_tensor(CONSTRUCTED_SCALE_BITS[0], dev)))
+
+    assert_bitwise(once(), once(), "the gate / up source, fresh entry")
+
+
+@pytest.mark.parametrize("bits", (ODD_SCALE_BITS, CONSTRUCTED_SCALE_BITS[1]), ids=scale_id)
+def test_swiglu_source_batch_invariance(bits):
+    """ONE operand set of 1024 rows of the gate / up source.  Every row alone (a one-row call) writes the bytes it writes inside
+    the 1024-row call, inside every shorter call that holds it (the first 2 .. 160 rows) and inside the reversed batch: its
+    codes and its 1088 block scales.  A scheduling wave holds three thread blocks per SM and a row is two of them, so the
+    1024-row call crosses several waves on every served part."""
+    dev = _device_or_skip(SWIGLU_WIDTH, SWIGLU)
+    k = swiglu_entry(dev)
+    x, gate, up = make_swiglu_x(WAVE_ROWS, dev, seed=310)
+    scale = scale_tensor(bits, dev)
+    replayed = assert_replays(lambda: run(k, x, scale), repeats=3)
+    swiglu_reference(replayed, gate, up, scale, f"the gate / up source, batch invariance: the {WAVE_ROWS}-row call")
+    full = logical(replayed)
+    singles = [rows_of(k, x[r : r + 1], scale) for r in range(WAVE_ROWS)]
+    alone = {name: torch.cat([one[name] for one in singles]) for name in full}
+    assert_bitwise(alone, full, f"the gate / up source: every row alone vs inside {WAVE_ROWS} rows")
+    for inside in INSIDE:
+        batch = rows_of(k, x[:inside], scale)
+        assert_bitwise(batch, {name: t[:inside] for name, t in alone.items()}, f"the gate / up source: the first {inside} rows as one call vs each row alone")
+    reverse = list(range(WAVE_ROWS - 1, -1, -1))
+    flipped = rows_of(k, take(x, reverse), scale)
+    assert_bitwise({name: t.flip(0) for name, t in flipped.items()}, alone, "the gate / up source: the reversed batch")
+
+
+def test_swiglu_source_insertion_removal_reordering_duplicates_and_neighbours():
+    """A 130-row call of ONE operand set of the gate / up source (two scale bands), then the same rows with a row inserted near
+    the head, with three rows removed, permuted, and with one row twice in the call: every row keeps the bytes it has in the
+    first call and the inserted row writes the bytes it writes alone.  The same row among REDRAWN neighbours -- at position 5
+    of 64 rows and at position 128 of 160 rows -- keeps its bytes."""
+    dev = _device_or_skip(SWIGLU_WIDTH, SWIGLU)
+    n = 130
+    k = swiglu_entry(dev)
+    x = make_swiglu_x(n + 1, dev, seed=710)[0]  # row n is the row to insert
+    scale = scale_tensor(ODD_SCALE_BITS, dev)
+    base = rows_of(k, x[:n], scale)
+    new_row = rows_of(k, x[n:], scale)
+    every = {name: torch.cat([base[name], new_row[name]]) for name in base}  # the bytes of operand row r at index r
+    orders = {
+        "a row inserted at position 5": list(range(5)) + [n] + list(range(5, n)),
+        "rows 3, 11 and the last removed": [r for r in range(n) if r not in (3, 11, n - 1)],
+        "a permutation": torch.randperm(n, generator=torch.Generator(device="cpu").manual_seed(8)).tolist(),
+        "row 2 twice": [0, 1, 2, 2, 3, 4, 5, 6, 7],
+    }
+    for what, order in orders.items():
+        got = rows_of(k, take(x, order), scale)
+        assert_bitwise(got, pick(every, order), f"the gate / up source: {what}")
+    alone = rows_of(k, x[2:3], scale)
+    for position, others in ((5, 63), (128, 159)):
+        other = make_swiglu_x(others, dev, seed=411 + others)[0]
+        mixed = torch.cat([other[:position], x[2:3], other[position:]]).contiguous()
+        got = rows_of(k, mixed, scale)
+        assert_bitwise(pick(got, [position]), alone, f"the gate / up source: the row at position {position} among {others} redrawn neighbours")
+
+
+def test_swiglu_source_inputs_are_unmodified():
+    """``x`` and ``scale`` hold the bytes they held before the launches of the gate / up source -- every launch arm, caller-owned
+    and entry-owned outputs, at 1, 17 and 1024 rows."""
+    dev = _device_or_skip(SWIGLU_WIDTH, SWIGLU)
+    x = make_swiglu_x(WAVE_ROWS, dev, seed=89)[0]
+    scale = scale_tensor(ODD_SCALE_BITS, dev)
+    before = snapshot(dict(x=x, scale=scale))
+    launches = 0
+    for arm in LAUNCH_ARMS:
+        k = swiglu_entry(dev, arm)
+        for rows in (1, 17, WAVE_ROWS):
+            run(k, x[:rows], scale)
+            k(x[:rows], scale)
+            launches += 2
+    torch.cuda.synchronize()
+    assert_bitwise(snapshot(dict(x=x, scale=scale)), before, f"the inputs after {launches} launches of the gate / up source")
+
+
+def test_swiglu_source_one_gate_or_up_value_moves_one_block():
+    """Locality of the gate / up source: a change of ONE gate value or of ONE up value moves the eight code bytes and the one
+    scale byte of the block of ITS CHANNEL and no other byte of the call -- for the first and the last channel of a block, in
+    the first and the last block of a row and on both sides of the seam between a row's two thread blocks (blocks 543 and
+    544), in the first row, a row in the middle and the last row.  The gate value of channel ``c`` is column
+    ``128 (c // 64) + c % 64`` of ``x`` and its up value sits 64 columns behind it, so a kernel that paired a gate with the
+    up value of another channel moves another block here.  The operand's values are small (no block scale saturates; every
+    gate is at least 0.5 in magnitude and every up value at least 0.02) and the changed value makes its channel the block's
+    new maximum, so the block's scale byte and its codes do move."""
+    dev = _device_or_skip(SWIGLU_WIDTH, SWIGLU)
+    rows, blocks, half = 5, SWIGLU_WIDTH // BLOCK, SWIGLU_WIDTH // BLOCK // 2
+    k = swiglu_entry(dev)
+    gen = torch.Generator(device="cpu").manual_seed(556)
+    sign = lambda: torch.where(torch.rand(rows, SWIGLU_WIDTH, generator=gen) < 0.5, -1.0, 1.0)  # noqa: E731
+    gate = (sign() * (0.5 + torch.rand(rows, SWIGLU_WIDTH, generator=gen) * 2.5)).to(BF16)
+    up = (sign() * (0.02 + torch.rand(rows, SWIGLU_WIDTH, generator=gen) * 0.1)).to(BF16)
+    x = interleave_gate_up(gate, up).to(dev)
+    scale = scale_tensor(ODD_SCALE_BITS, dev)
+    base = rows_of(k, x, scale)
+    assert int(base["scales"].max()) < 0x7E
+    for row in (0, 2, rows - 1):
+        for block in (0, half - 1, half, blocks - 1):
+            for element in (0, BLOCK - 1):
+                channel = block * BLOCK + element
+                column = 2 * SWIGLU_HALF * (channel // SWIGLU_HALF) + channel % SWIGLU_HALF
+                for what, at, value in (("gate", column, 100.0), ("up", column + SWIGLU_HALF, 50.0)):
+                    changed = x.clone()
+                    changed[row, at] = value  # the channel's value becomes the block's new maximum: its scale and its codes move
+                    got = rows_of(k, changed, scale)
+                    codes_differ = (got["codes"] != base["codes"]).cpu()
+                    scales_differ = (got["scales"] != base["scales"]).cpu()
+                    outside_codes = codes_differ.clone()
+                    outside_codes[row, block * (BLOCK // 2) : (block + 1) * (BLOCK // 2)] = False
+                    outside_scales = scales_differ.clone()
+                    outside_scales[row, block] = False
+                    where = f"the {what} value of channel ({row}, {channel}), column {at} of x"
+                    assert not bool(outside_codes.any()) and not bool(outside_scales.any()), f"{where}: a byte outside the channel's block moved"
+                    own_codes = codes_differ[row, block * (BLOCK // 2) : (block + 1) * (BLOCK // 2)]
+                    assert bool(scales_differ[row, block]) and bool(own_codes.any()), f"{where}: the block's own bytes did not move"
