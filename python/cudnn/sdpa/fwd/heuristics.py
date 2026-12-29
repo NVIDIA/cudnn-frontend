@@ -4360,7 +4360,7 @@ def _split_points(
         # reduce rows; every unit
         # owning its KV head's stream (packed, or MHA): an unpacked GQA unit shares the stream with its group's other heads, and
         # that sharing is not modeled
-        and _d128_full_cache_decode(facts)
+        and (_d128_full_cache_decode(facts) or _d128_swap_ab_mtp_window(facts, sm_count))
         and swap_pack_g * facts.h_kv == facts.h_q
     ):
         # The D128 swap-AB decode tile is the d256 decode tile's machine at half the bytes per KV tile: one CTA per
@@ -4368,7 +4368,7 @@ def _split_points(
         # tile) under-splits it; its own model does not.
         geometry = dict(
             units=facts.b * (facts.h_q // swap_pack_g),
-            kv_tiles=_ceil_div(facts.s_kv, 128),
+            kv_tiles=_swa_kv_tiles(facts, token_span=facts.s_q, tile_n=128),
             sm_count=sm_count,
             q_tile=16,
             device_cc=decode_tile_line_cc(caps),
@@ -5697,6 +5697,38 @@ def _d128_full_cache_decode(facts) -> bool:
     )
 
 
+# SM counts on which a bottom-right MTP or windowed single-token D128 decode (:func:`_d128_swap_ab_mtp_window`) takes the D128
+# swap-AB split rule and its reduce rows; elsewhere such a set keeps the shared split model and the unmeasured bound.
+_D128_SWAP_AB_MTP_WINDOW_SMS = (152,)
+# The measured domain there: S_q 2 / 4 whose packed rows fill the 16-column tile; a single token under a window of at least
+# _D128_SWAP_AB_MIN_WINDOW keys at a group of at least _D128_SWAP_AB_WINDOW_MIN_GROUP.
+_D128_SWAP_AB_MTP_S_Q = (2, 4)
+_D128_SWAP_AB_MTP_ROWS = 16
+_D128_SWAP_AB_MIN_WINDOW = 4096
+_D128_SWAP_AB_WINDOW_MIN_GROUP = 4
+
+
+def _d128_swap_ab_mtp_window(facts, sm_count: int) -> bool:
+    """A bottom-right causal D128 / D128 decode outside :func:`_d128_full_cache_decode` that the swap-AB split rule prices on
+    ``sm_count``: S_q 2 or 4 filling the 16-column tile, or a single token under a long left window; no sink, not THD, on a part
+    whose swap-AB rows hold (:func:`_d128_swap_ab_fitted`)."""
+    if not (
+        sm_count in _D128_SWAP_AB_MTP_WINDOW_SMS
+        and _d128_swap_ab_fitted(sm_count, facts.device_cc)
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and facts.causal
+        and facts.bottom_right
+        and not facts.has_sink
+        and not facts.thd
+        and facts.h_kv
+    ):
+        return False
+    group = facts.h_q // facts.h_kv
+    if facts.s_q == 1:
+        return facts.window_left is not None and facts.window_left + 1 >= _D128_SWAP_AB_MIN_WINDOW and group >= _D128_SWAP_AB_WINDOW_MIN_GROUP
+    return facts.window_left is None and facts.s_q in _D128_SWAP_AB_MTP_S_Q and facts.s_q * group == _D128_SWAP_AB_MTP_ROWS
+
+
 def sm100_d128_paged_swap_ab(facts, s_q: int, group: int, cga: Optional[int]) -> int:
     """The live Q columns of the swap-AB decode tile (sm100/d256_f16_swap_ab at head_dim 128) a D128 half set of ``s_q``
     rows x the packed ``group`` at ``cga`` runs on, 0 when it does not: the body :func:`select_sm100_small_half_geometry`
@@ -6117,7 +6149,7 @@ def _swap_ab_fused_admitted(facts, tile_m: int, split: int) -> bool:
     units = int(facts.b) * (int(facts.h_q) // pack_g) * decode_d256_q_units(facts.s_q, pack_g, tile_m)
     if tuple(padded_shape(facts)) == (128, 128):
         bound = FUSED_D128_SWAP_AB_UNIT_BOUND.get((sm_count, split), 0) if _d128_swap_ab_fitted(sm_count, facts.device_cc) else 0
-        if not _d128_full_cache_decode(facts):
+        if not (_d128_full_cache_decode(facts) or _d128_swap_ab_mtp_window(facts, sm_count)):
             bound = FUSED_D128_SWAP_AB_UNMEASURED_UNIT_BOUND.get((sm_count, split), bound)
         resident = FUSED_D128_SWAP_AB_RESIDENT_CLUSTERS.get((sm_count, split))
         if resident and _ceil_div(units, resident) > _ceil_div(units * split, _D128_SWAP_AB_CTAS_PER_SM * sm_count):
