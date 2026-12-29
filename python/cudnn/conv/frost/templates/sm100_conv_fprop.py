@@ -1363,8 +1363,7 @@ class _PersistentConvSetup:
             # Validate fallback cluster shape (base stores it as cluster_shape_mn)
             self.check_mma_tiler_and_cluster_shape()
             self._check_epilogue_tile(c_dtype)
-            channel_tile = self.tile_config.cta_tile_k(ab_dtype.width)
-            _check_tensor_alignment(ncdhw[1], k, ab_dtype, c_dtype, channel_tile)
+            _check_tensor_alignment(ncdhw[1], k, ab_dtype, c_dtype)
             _num_acc_stage, num_ab_stage, num_c_stage, _num_input_c_stage = self._stage_counts(
                 ab_dtype,
                 c_dtype,
