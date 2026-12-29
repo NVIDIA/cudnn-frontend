@@ -978,8 +978,7 @@ def _kernel(
                     cur_tile_coord[2],
                 )
                 m_off_cta_base = (
-                    mma_tile_coord_mnl[0] * mma_tiler[0] * m_tiles_per_work
-                    + (cta_rank_in_cluster % _atom_thr if use_2cta_instrs else 0) * mma_tiler_per_cta_m
+                    mma_tile_coord_mnl[0] * mma_tiler[0] * m_tiles_per_work + (cta_rank_in_cluster % _atom_thr if use_2cta_instrs else 0) * mma_tiler_per_cta_m
                 )
                 k_off_base = mma_tile_coord_mnl[1] * mma_tiler[1]
                 for output_tile in cutlass.range_constexpr(m_tiles_per_work):

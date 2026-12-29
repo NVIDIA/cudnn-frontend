@@ -60,6 +60,12 @@ from .utils import (
 _MISSING_DEVICE = object()
 
 
+def _check_dense_support(analysis: FpropGraph) -> None:
+    _check_cutedsl("frost_conv dense convolution", DENSE_CUTEDSL_MIN_VERSION)
+    if analysis.scale_residual is not None:
+        raise NotImplementedError("frost_conv: the dense plan cannot bind scaling or residual operands")
+
+
 class _Sm100FrostConvFpropPlan(CompiledPlan):
     """A convolution artifact and fixed graph bindings, with runtime geometry."""
 
@@ -68,7 +74,7 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
     @staticmethod
     def check_support(analysis: FpropGraph) -> None:
         """Decline unsupported dense graphs before compilation, including unqualified C96 architectures."""
-        _check_cutedsl("frost_conv dense convolution", DENSE_CUTEDSL_MIN_VERSION)
+        _check_dense_support(analysis)
         _check_sm100()
 
         # The dense template writes its epilogue result straight to Y; it has no
@@ -533,7 +539,7 @@ class FrostConvFpropEngine(BaseEngine):
                 current_device(),
             )
         else:
-            _check_cutedsl("frost_conv dense convolution", DENSE_CUTEDSL_MIN_VERSION)
+            _check_dense_support(analysis)
             # Keep compiler-template imports lazy so engine discovery does not load them.
             from .templates.sm100_conv_fprop import compile
 

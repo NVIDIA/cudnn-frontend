@@ -45,6 +45,16 @@ class OutputQuantizeData:
 
 
 @dataclass(frozen=True)
+class ScaleResidualData:
+    """External operands and binary nodes for optional scaling and residual addition."""
+
+    alpha: Tensor | None = None
+    residual: Tensor | None = None  # AKA C/C_input. Typically the input of a few convolution layers before, added to the output to form a residual connection.
+    beta: Tensor | None = None
+    pointwise_nodes: tuple[Node, ...] = ()
+
+
+@dataclass(frozen=True)
 class FpropGraph:
     """The kernel-relevant tensors and specialization selected from a graph."""
 
@@ -58,6 +68,7 @@ class FpropGraph:
     epilogue_node: Optional[Node] = None
     block_scale_data: BlockScaleData | None = None
     output_quantize_data: OutputQuantizeData | None = None
+    scale_residual: ScaleResidualData | None = None
 
 
 @dataclass(frozen=True)
@@ -198,14 +209,85 @@ def _dequant_operands(node: Node) -> tuple[Any, Any, Any]:
         raise NotImplementedError(f"frost_conv: missing block-scale dequantize port {exc}") from exc
 
 
-def _match_conv_node(graph: pygraph) -> tuple[Node, Tensor, Tensor, Tensor]:
-    """Match the sinlge convolution node in the graph. Throws if not found or more than 1 are found."""
+def _match_conv_node(graph: pygraph) -> tuple[Tensor, Tensor, Tensor, Node]:
+    """Match the sole forward convolution."""
     conv_nodes = [n for n in graph.nodes if n.node_type == NodeType.CONV_FPROP]
     if len(conv_nodes) != 1:
         raise NotImplementedError(f"frost_conv: expects exactly one convolution node, but got {len(conv_nodes)}")
     conv_node = conv_nodes[0]
     image, weight, output = _conv_operands(conv_node)
+    if conv_node.outputs.keys() != {"Y"}:
+        raise NotImplementedError("frost_conv: convolution requires a single Y output")
     return image, weight, output, conv_node
+
+
+def _fprop_edges(graph: pygraph) -> tuple[dict[int, Node], dict[int, Node]]:
+    """Index produced tensors by UID. External inputs may feed multiple ports."""
+    producers, consumers = {}, {}
+    for node in graph.nodes:
+        for tensor in node.outputs.values():
+            if tensor.uid in producers:
+                raise NotImplementedError("frost_conv: multiple producers for one tensor")
+            producers[tensor.uid] = node
+    for node in graph.nodes:
+        for tensor in node.inputs.values():
+            if tensor.uid not in producers:
+                if tensor.is_virtual:
+                    raise NotImplementedError(f"Initial input tensor {tensor.name} must not be virtual")
+                continue
+            if tensor.uid in consumers:
+                raise NotImplementedError(f"frost_conv: intermediate {tensor.name} requires exactly one consuming port")
+            consumers[tensor.uid] = node
+    return producers, consumers
+
+
+def _pointwise_mode(node: Node | None) -> str | None:
+    return node.params.get("mode") if node is not None and node.node_type == NodeType.POINTWISE else None
+
+
+def _binary_inputs(node: Node) -> tuple[Tensor, Tensor]:
+    if node.inputs.keys() != {"IN_0", "IN_1"} or node.outputs.keys() != {"OUT_0"}:
+        raise NotImplementedError("frost_conv: binary pointwise requires IN_0, IN_1 and OUT_0")
+    if node.params.keys() != {"mode"}:
+        raise NotImplementedError("frost_conv: binary pointwise only supports the mode attribute")
+    return node.inputs["IN_0"], node.inputs["IN_1"]
+
+
+def _match_scale_residual(current: Tensor, producers: dict[int, Node], consumers: dict[int, Node]) -> tuple[Tensor, ScaleResidualData | None]:
+    """Follow the accumulator branch, then trace the other addend back to its source."""
+
+    def require_scalar(tensor: Tensor, role: str) -> None:
+        if tensor.uid in producers or not tensor.is_pass_by_value or not tensor.dim or any(d != 1 for d in tensor.dim):
+            raise NotImplementedError(f"frost_conv: {role} requires an external pass-by-value scalar")
+
+    alpha = residual = beta = None
+    nodes = []
+    scale = consumers.get(current.uid)
+    if _pointwise_mode(scale) in ("mul", "scale"):
+        left, right = _binary_inputs(scale)
+        alpha = right if left.uid == current.uid else left
+        require_scalar(alpha, "alpha")
+        nodes.append(scale)
+        current = scale.outputs["OUT_0"]
+
+    add = consumers.get(current.uid)
+    if _pointwise_mode(add) == "add":
+        left, right = _binary_inputs(add)
+        residual = right if left.uid == current.uid else left
+        source_scale = producers.get(residual.uid)
+        if source_scale is not None:
+            if _pointwise_mode(source_scale) not in ("mul", "scale"):
+                raise NotImplementedError("frost_conv: only scaling may precede the residual addition")
+            left, right = _binary_inputs(source_scale)
+            beta, residual = (left, right) if left.is_pass_by_value else (right, left)
+            require_scalar(beta, "beta")
+            nodes.append(source_scale)
+        if residual.uid in producers or residual.is_pass_by_value:
+            raise NotImplementedError("frost_conv: residual requires an external device tensor")
+        nodes.append(add)
+        current = add.outputs["OUT_0"]
+
+    return current, ScaleResidualData(alpha, residual, beta, tuple(nodes)) if nodes else None
 
 
 def _match_block_scale_dequantize(graph: pygraph, output_tensor: Tensor) -> Optional[tuple]:
@@ -281,33 +363,21 @@ def _match_block_scale_quantize(graph: pygraph, tensor: Tensor) -> Optional[tupl
 def analyze_fprop(graph: pygraph) -> FpropGraph:
     """Describe a structurally supported Frost convolution graph.
 
-    The accepted graph grammar is one convolution, optionally followed by one
-    supported unary pointwise epilogue::
+    Dense rank-5 convolutions accept optional pointwise scaling and residual
+    addition before a supported unary epilogue::
 
-        CONV_FPROP(image, weight) [-> POINTWISE] [-> BLOCK_SCALE_QUANTIZE] -> output
+        CONV_FPROP(image, weight) [* alpha] [+ (residual [* beta])] [-> UNARY] -> output
 
-    Each convolution input may instead be supplied by one direct block-scale
-    dequantization, but both inputs must use it together::
+    Both multiplication spellings (mul and scale) and either binary operand
+    order are accepted. Only the block-scaled plan can emit quantized output.
+    Block-scaled inputs must use direct dequantization together::
 
         BLOCK_SCALE_DEQUANTIZE(A, SFA) --+
                                           +-> CONV_FPROP [-> POINTWISE] [-> BLOCK_SCALE_QUANTIZE] -> output
         BLOCK_SCALE_DEQUANTIZE(B, SFB) --+
 
-    No other nodes are accepted. Dequantized tensors must remain virtual and
-    feed the convolution directly. When a pointwise node is present, the
-    convolution result must remain virtual, the pointwise node must consume it
-    directly. A terminal block-scale quantizer consumes that result and
-    materializes both its data and scale outputs. No other operation results may
-    be materialized in a block-scaled graph.
-
-    The returned :class:`FpropGraph` always exposes the buffers a plan binds as
-    ``image``, ``weight``, and ``output``. Dense graphs have
-    ``block_scale_data=None``. Block-scaled graphs attach SFA/SFB and their
-    dequantization nodes/tensors in :class:`BlockScaleData`. ``intermediate``
-    identifies the virtual convolution result when a fused suffix is present,
-    while ``epilogue_node`` is populated only for a pointwise epilogue. An
-    optional terminal block-scale quantizer is exposed as
-    ``output_quantize_data``.
+    Each intermediate must be virtual with a single consuming port. External
+    inputs and final outputs (including a quantizer's scale) must be materialized.
 
     This function checks topology and fusion structure only. Device, dtype,
     shape, stride, scale layout, block size, and the narrower executable
@@ -317,6 +387,7 @@ def analyze_fprop(graph: pygraph) -> FpropGraph:
         NotImplementedError: If the graph does not match one of these forms.
     """
     image, weight, conv_output, conv_node = _match_conv_node(graph)
+    producers, consumers = _fprop_edges(graph)
     matched_nodes: set[Node] = {conv_node}
     graph_output: Tensor = conv_output
 
@@ -342,13 +413,23 @@ def analyze_fprop(graph: pygraph) -> FpropGraph:
         matched_nodes.add(weight_dequant_node)
         image, weight = quantized_image, quantized_weight
 
+    scale_residual = None
+    if block_scale_data is None and len(image.dim) == 5:
+        graph_output, scale_residual = _match_scale_residual(graph_output, producers, consumers)
+        if scale_residual is not None:
+            matched_nodes.update(scale_residual.pointwise_nodes)
+
     epilogue, epilogue_attrs, epilogue_node = "identity", tuple(), None
     if match := _match_pointwise_epilogue_node(graph, graph_output):
         epilogue, epilogue_attrs, epilogue_node, graph_output = match
+        if epilogue_node.inputs.keys() != {"IN_0"} or epilogue_node.outputs.keys() != {"OUT_0"}:
+            raise NotImplementedError("frost_conv: unary epilogue requires IN_0 and OUT_0")
         matched_nodes.add(epilogue_node)
 
     output_quantize_data: Optional[OutputQuantizeData] = None
     if match := _match_block_scale_quantize(graph, graph_output):
+        if scale_residual is not None:
+            raise NotImplementedError("frost_conv: scaling and residual addition do not support block-scale quantization")
         output_quantize_data, graph_output = match
         matched_nodes.add(output_quantize_data.quantize_node)
 
@@ -357,16 +438,17 @@ def analyze_fprop(graph: pygraph) -> FpropGraph:
     if extra_nodes:
         raise NotImplementedError(f"Unrecognized node {extra_nodes}")
 
-    # Only the initial input and final ouptut are materialized. All intermediate tensors must be virtual.
-    for tensor in graph.tensors.values():
-        is_initial_input = any(tensor in n.inputs.values() for n in graph.nodes) and all(tensor not in n.outputs.values() for n in graph.nodes)
-        is_final_output = any(tensor in n.outputs.values() for n in graph.nodes) and all(tensor not in n.inputs.values() for n in graph.nodes)
-        if is_initial_input and tensor.is_virtual:
-            raise NotImplementedError(f"Initial input tensor {tensor.name} must not be virtual")
-        if is_final_output and tensor.is_virtual:
-            raise NotImplementedError(f"Final output tensor {tensor.name} must not be virtual")
-        if (not is_initial_input and not is_final_output) and not tensor.is_virtual:
-            raise NotImplementedError(f"Intermediate tensor {tensor.name} must be virtual")
+    # Duplicate names are legal and disappear from the graph's name index.
+    final_uids = {graph_output.uid}
+    if output_quantize_data is not None:
+        final_uids.add(output_quantize_data.scale.uid)
+    for node in matched_nodes:
+        for tensor in node.outputs.values():
+            if tensor.uid in final_uids:
+                if tensor.is_virtual or tensor.uid in consumers:
+                    raise NotImplementedError(f"Final output tensor {tensor.name} must be materialized and unconsumed")
+            elif not tensor.is_virtual or tensor.uid not in consumers:
+                raise NotImplementedError(f"Intermediate tensor {tensor.name} must be virtual and consumed exactly once")
 
     return FpropGraph(
         context=graph.context,
@@ -379,6 +461,7 @@ def analyze_fprop(graph: pygraph) -> FpropGraph:
         epilogue_node=epilogue_node,
         block_scale_data=block_scale_data,
         output_quantize_data=output_quantize_data,
+        scale_residual=scale_residual,
     )
 
 
@@ -387,6 +470,7 @@ __all__ = [
     "DgradGraph",
     "FpropGraph",
     "OutputQuantizeData",
+    "ScaleResidualData",
     "SUPPORTED_BACKWARD_EPILOGUES",
     "SUPPORTED_UNARY_EPILOGUES",
     "WgradGraph",
