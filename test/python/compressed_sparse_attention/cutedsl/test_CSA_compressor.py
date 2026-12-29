@@ -2287,6 +2287,7 @@ def test_check_support_rejects_ratio128_on_sm90(monkeypatch, cls_name):
         (dict(total=4, d=8388482, total_comp=1), dict(), "head_dim"),
         (dict(kv_stride=(512, 2)), dict(), "contiguous"),
         (dict(total=1024, d=96, ratio=128, coff=1), dict(ratio=128, coff=1), "ratio=128 is validated for head_dim"),
+        (dict(n_seg=2**30), dict(), "segment count"),
     ],
 )
 def test_check_support_rejects(kwargs, ctor, match):
@@ -2525,3 +2526,160 @@ def test_multi_device_launch():
     assert torch.equal(out_foreign, out_native)
     assert torch.equal(grads_foreign["grad_kv"], grads_native["grad_kv"])
     assert torch.equal(grads_foreign["grad_score"], grads_native["grad_score"])
+
+
+# ---------------------------------------------------------------------------
+# Dynamic packed segment counts
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("ratio,coff", [(2, 2), (4, 2), (128, 1)])
+@pytest.mark.parametrize("deterministic", [False, True], ids=["atomic", "deterministic"])
+def test_packed_segment_count_reuses_one_plan(ratio, coff, deterministic):
+    """One compiled plan and one wrapper cache entry pair serve every packed segment count."""
+    _require_csa_device(ratio)
+    total, d = 1024, 128
+    capacity = total // ratio
+    _skip_if_bwd_smem_exceeds(ratio, d, coff, capacity)
+    compressor = _import_compressor()
+    from cudnn.csa.compressor import api as csa_api
+
+    samples = _meta_samples(total=total, d=d, ratio=ratio, coff=coff, n_seg=2, total_comp=capacity)
+    fwd = compressor.CSACompressorForward(**samples, ratio=ratio, coff=coff)
+    bwd = compressor.CSACompressorBackward(**samples, ratio=ratio, coff=coff, deterministic=deterministic)
+    assert fwd.check_support()
+    assert bwd.check_support()
+    fwd.compile()
+    bwd.compile()
+    workspace = torch.empty(bwd.scratch_workspace_bytes(), dtype=torch.uint8, device="cuda") if deterministic else None
+
+    tail_seg = total - (6 * ratio + ratio // 2 + 1)
+    layouts = [
+        [total],
+        [513, 257, 254],
+        [ratio - 1, 2 * ratio + 1, 1, 3 * ratio, ratio // 2, tail_seg],
+        [512, 512, 0, 0, 0, 0, 0, 0],
+    ]
+    csa_api._api_cache._data.clear()
+
+    for lens in layouts:
+        assert sum(lens) == total
+        kv, score, ape, cu, cuc, total_true, _ = _make_inputs(lens, d, ratio, coff, seed=100 + len(lens))
+        kv2, score2 = kv.view(total, -1), score.view(total, -1)
+        gen = torch.Generator(device="cpu").manual_seed(200 + len(lens))
+        go = torch.randn(capacity, d, generator=gen, dtype=torch.float32).to(torch.bfloat16).cuda()
+        go_zero_pad = go.clone()
+        go_zero_pad[total_true:] = 0
+
+        out_shared = torch.full((capacity, d), float("nan"), dtype=torch.bfloat16, device="cuda")
+        gkv_shared = torch.full_like(kv2, float("nan"))
+        gs_shared = torch.full_like(score2, float("nan"))
+        gape_shared = torch.full_like(ape, float("nan")) if deterministic else torch.zeros_like(ape)
+
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            fwd.execute(kv2, score2, ape, cu, cuc, out_shared)
+            bwd.execute(kv2, score2, ape, cu, cuc, go, gkv_shared, gs_shared, gape_shared, workspace=workspace)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+
+        exact_samples = _meta_samples(total=total, d=d, ratio=ratio, coff=coff, n_seg=len(lens), total_comp=capacity)
+        fwd_exact = compressor.CSACompressorForward(**exact_samples, ratio=ratio, coff=coff)
+        bwd_exact = compressor.CSACompressorBackward(**exact_samples, ratio=ratio, coff=coff, deterministic=deterministic)
+        assert fwd_exact.check_support()
+        assert bwd_exact.check_support()
+        fwd_exact.compile()
+        bwd_exact.compile()
+        out_exact = torch.full((capacity, d), float("nan"), dtype=torch.bfloat16, device="cuda")
+        gkv_exact = torch.full_like(kv2, float("nan"))
+        gs_exact = torch.full_like(score2, float("nan"))
+        gape_exact = torch.full_like(ape, float("nan")) if deterministic else torch.zeros_like(ape)
+        workspace_exact = torch.empty(bwd_exact.scratch_workspace_bytes(), dtype=torch.uint8, device="cuda") if deterministic else None
+        fwd_exact.execute(kv2, score2, ape, cu, cuc, out_exact)
+        bwd_exact.execute(kv2, score2, ape, cu, cuc, go, gkv_exact, gs_exact, gape_exact, workspace=workspace_exact)
+        torch.cuda.synchronize()
+
+        assert torch.equal(out_shared, out_exact)
+        assert torch.equal(gkv_shared, gkv_exact)
+        assert torch.equal(gs_shared, gs_exact)
+        if deterministic:
+            assert torch.equal(gape_shared, gape_exact)
+        else:
+            assert torch.allclose(gape_shared, gape_exact, rtol=0, atol=1e-3)
+
+        r_fp32 = _run_eager(kv, score, ape, cu, cuc, capacity, ratio, d, coff, go_zero_pad.view(capacity, 1, d), mode="fp32")
+        out_ref, gkv_ref, gs_ref = r_fp32[0].view(capacity, d), r_fp32[1].view_as(kv2), r_fp32[2].view_as(score2)
+        assert torch.count_nonzero(out_shared[total_true:]).item() == 0
+        if total_true:
+            out_diff = (out_shared[:total_true] != out_ref[:total_true]).sum().item()
+            assert out_diff <= max(1, int(0.001 * out_shared[:total_true].numel()))
+            assert (out_shared[:total_true].float() - out_ref[:total_true].float()).abs().max().item() <= 1.6e-2
+        if ratio == 128:
+            gkv_diff = (gkv_shared != gkv_ref).sum().item()
+            gs_diff = (gs_shared != gs_ref).sum().item()
+            assert gkv_diff <= max(1, int(0.001 * gkv_shared.numel()))
+            assert gs_diff <= max(1, int(0.001 * gs_shared.numel()))
+            assert (gkv_shared.float() - gkv_ref.float()).abs().max().item() <= 1.6e-2
+            assert (gs_shared.float() - gs_ref.float()).abs().max().item() <= 1.6e-2
+        else:
+            assert torch.equal(gkv_shared, gkv_ref)
+            assert torch.equal(gs_shared, gs_ref)
+
+        w_out = compressor.csa_compressor_forward_wrapper(kv2, score2, ape, cu, cuc, ratio=ratio, head_dim=d, coff=coff, total_comp=capacity)["out"]
+        w_grads = compressor.csa_compressor_backward_wrapper(kv2, score2, ape, cu, cuc, go, ratio=ratio, head_dim=d, coff=coff, deterministic=deterministic)
+        torch.cuda.synchronize()
+        assert torch.equal(w_out, out_shared)
+        if deterministic:
+            assert torch.equal(w_grads["grad_ape"], gape_shared)
+
+    assert len(csa_api._api_cache._data) == 2
+
+
+@pytest.mark.L0
+def test_execute_rejects_malformed_runtime_cu_seqlens():
+    """Dynamic segment counts still reject malformed, unpaired, mistyped, non-contiguous, or non-CUDA offset tables."""
+    _require_csa_device()
+    compressor = _import_compressor()
+    total, d, ratio, coff = 64, 128, 4, 2
+    capacity = total // ratio
+    kv, score, ape, cu, cuc, _, go = _make_inputs([32, 32], d, ratio, coff, seed=7)
+    kv2, score2, go2 = kv.view(total, -1), score.view(total, -1), go.view(capacity, d)
+
+    samples = _meta_samples(total=total, d=d, ratio=ratio, coff=coff, n_seg=2, total_comp=capacity)
+    fwd = compressor.CSACompressorForward(**samples, ratio=ratio, coff=coff)
+    bwd = compressor.CSACompressorBackward(**samples, ratio=ratio, coff=coff)
+    assert fwd.check_support()
+    assert bwd.check_support()
+    fwd.compile()
+    bwd.compile()
+
+    out = torch.empty((capacity, d), dtype=torch.bfloat16, device="cuda")
+    gkv = torch.empty_like(kv2)
+    gs = torch.empty_like(score2)
+    gape = torch.zeros_like(ape)
+
+    compressor.csa_compressor_forward_wrapper(kv2, score2, ape, cu, cuc, ratio=ratio, head_dim=d, coff=coff, total_comp=capacity)
+    compressor.csa_compressor_backward_wrapper(kv2, score2, ape, cu, cuc, go2, ratio=ratio, head_dim=d, coff=coff)
+
+    noncontig_cu = torch.tensor([0, 0, 16, 0, 32, 0, 64, 0], dtype=torch.int32, device="cuda")[::2]
+    noncontig_cuc = torch.tensor([0, 0, 4, 0, 8, 0, 16, 0], dtype=torch.int32, device="cuda")[::2]
+    assert not noncontig_cu.is_contiguous()
+
+    bad_cases = [
+        (torch.tensor([0, 32, 64], dtype=torch.int32, device="cuda"), torch.tensor([0, 4, 8, 16], dtype=torch.int32, device="cuda"), "B \\+ 1 >= 2"),
+        (torch.tensor([0], dtype=torch.int32, device="cuda"), torch.tensor([0], dtype=torch.int32, device="cuda"), "B \\+ 1 >= 2"),
+        (torch.zeros((2, 2), dtype=torch.int32, device="cuda"), torch.zeros((2, 2), dtype=torch.int32, device="cuda"), "1-D"),
+        (torch.tensor([0, 16, 32, 64], dtype=torch.int64, device="cuda"), torch.tensor([0, 4, 8, 16], dtype=torch.int64, device="cuda"), "dtype"),
+        (noncontig_cu, noncontig_cuc, "contiguous"),
+        (torch.tensor([0, 16, 32, 64], dtype=torch.int32, device="cpu"), torch.tensor([0, 4, 8, 16], dtype=torch.int32, device="cpu"), "CUDA"),
+    ]
+    for bad_cu, bad_cuc, match in bad_cases:
+        with pytest.raises(ValueError, match=match):
+            fwd.execute(kv2, score2, ape, bad_cu, bad_cuc, out)
+        with pytest.raises(ValueError, match=match):
+            bwd.execute(kv2, score2, ape, bad_cu, bad_cuc, go2, gkv, gs, gape)
+        with pytest.raises(ValueError, match=match):
+            compressor.csa_compressor_forward_wrapper(kv2, score2, ape, bad_cu, bad_cuc, ratio=ratio, head_dim=d, coff=coff, total_comp=capacity)
+        with pytest.raises(ValueError, match=match):
+            compressor.csa_compressor_backward_wrapper(kv2, score2, ape, bad_cu, bad_cuc, go2, ratio=ratio, head_dim=d, coff=coff)
