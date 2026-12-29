@@ -9,7 +9,9 @@ verbatim: run them after editing it.
 The program is three files by role -- `run.py`, the entry point and the phases of a run; `run_options.py`, its flags, help
 text and refusals between flags; `run_report.py`, what a run prints and writes beside its phases -- and at module level each
 imports the standard library and the modules beside it, never `cudnn`, PyTorch or the helper layer (a host test loads the
-program in a fresh interpreter and holds it).
+program in a fresh interpreter and holds it). Two modules beside it read what a user hands a run as data, each with the
+standard library alone: `serving_options.py`, a request body and its options (rule 18), and `benchmark_card.py`, a
+benchmark card ("What the benchmark card taught").
 
 ## The tripwire
 
@@ -24,6 +26,14 @@ Also out: a `generate()` method on the helper layer (the loop is in the program)
 processors, tool-call parsing of the output, automatic choice of a stack or a route. A field of a request body that asks
 for one of them is a row of the table of rule 18 and is refused there by name, never served in part. A field that table
 does not hold is printed as not known and ignored, so a new name for one of them goes into the table.
+
+A forced count is a stop rule, not a filter on the output. While a count of new tokens is forced (`--force-tokens N`, the
+seeded run, the performance mode) the end tokens are kept out of the token choice -- the model's choice, and the same
+way in the reference stack of the checks -- so the forced tokens hold no end token and nothing is decoded past one. It
+has no flag and no field of a request body, it keeps no other id out, and where no count is forced the choice is among
+every id. A drafter's proposals are not touched: one may be an end token, which the model never chooses, so no step
+keeps it. Host tests: `test/python/misc/test_model_samples_stop.py`, and in `test_model_samples_text.py` the program on
+a checkpoint, open-ended to its end token and forced past none.
 
 ## Rules
 
@@ -438,7 +448,10 @@ does not hold is printed as not known and ignored, so a new name for one of them
       so (`perf.PASS_FALLBACK_ROWS`): the first kernel row of a pass does not end that, the last fallback row does.
       Nor is such a time a figure of record while a kernel row of a pass is an interim row: the row says so by its
       attribute (`ProviderRow.interim`), never by its words, and the run by a reason of its own
-      (`perf.PASS_INTERIM_ROWS`).
+      (`perf.PASS_INTERIM_ROWS`). That reason is of a pass that ran on the row: a prompt of one token is a decode
+      step, and the lists of a request that ran no pass name no interim row (`Session.fed_blocks`). The rule is the
+      interim row's alone: the three other lists of such a request are the full chunk's, kept for display, so the
+      reason of the fallback rows still follows the full chunk's plan there.
     - A session with a drafter feeds its prompt on the route part by part: in front of every part the drafter's
       pass over the position in front of it (`Session._fill`) -- in front of the prompt pass, which writes its own
       last row into the buffer that row stands in --, behind a pass ONE call of the drafter over the positions of
@@ -548,6 +561,11 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
 - A kernel breaks exact rounding ties its own way (its reciprocal); the twin of such a kernel keeps a bracket. An fp32 sum
   over thousands of products has no bracket: its contract is an interval (fp64 chain with a propagated error bound, terms
   taken from the entry's own suite and held to it by a host test).
+- A twin that returns ONE code of a bracket fails a correct kernel on its ties: a cosine of dequantised rows against
+  that code falls with every tie the kernel rounded the other way, and a row with enough of them is under the bar. Read
+  the bar through the twin's own bracket -- the second code under the twin's block scale, formed without the kernel's
+  output -- and print how many codes were read so; never lower the bar. Detector:
+  `test_the_cosine_of_the_gate_up_reads_the_twins_bracket_at_a_tie` (`test_model_samples_prompt_mlp_head.py`).
 - Fix a rule for codes down to its operation (divide by a scale vs multiply by its reciprocal), name it in the docstring,
   and test it with an element that tells the two apart.
 
@@ -923,7 +941,7 @@ configuration key by key, the comparison with decode steps and the checks of eve
 ## What the performance mode with draft tokens taught
 
 `run.py --perf --draft-tokens N` reports the decode rate of the loop of speculative decoding at one count of draft
-tokens (`model_samples/perf_draft.py`; schema `model-sample-performance-draft/1`). The detectors are host tests of
+tokens (`model_samples/perf_draft.py`; schema `model-sample-performance-draft/2`). The detectors are host tests of
 `test/python/misc/test_model_samples_perf_draft.py` unless another file is named.
 
 - A second mode is a second module with a schema of its own. It reads the plain mode's public helpers
@@ -1035,7 +1053,12 @@ rule (`fe.SOURCE_FILES`); an override by key takes the row of the run's stack wh
   (`cpp_launcher.py`), as the stream's is, and so are the module it imports (`_tupledict.py`) and the one beside an
   entry that makes an operand of its launch (`gdn_tickets.py`): a launch that moves out of a hashed file leaves the
   hash until the rule follows it. A rule by names is closed over those names alone: when a file joins the list, walk
-  its module-level imports without the names, and say of the hash which modules it covers.
+  its module-level imports without the names, and say of the hash which modules it covers. A module on that walk
+  joins the list when an edit of it changes what a run launches, and is named beside the rule when it does not: the
+  one kernel module a listed file imports at module level from outside the list hands it the layout of an epilogue
+  that no block of the sample compiles (`quantize_mxfp8.py`). Say of such a module, too, which other listed files
+  import it inside a function and what calls those functions: here two files, for the block-scaled forms of the
+  attention block alone, which the sample does not declare.
 - "Dropped when the checks return" is a sentence about references: hold it with weak references while Python's
   collection of reference cycles is off, break a cycle where it is made (the stage clock is handed the device, not the
   session), and never hide one behind a collection. A census of live objects must not keep them alive: a list of the
@@ -1046,7 +1069,11 @@ rule (`fe.SOURCE_FILES`); an override by key takes the row of the run's stack wh
   step or of its pass size: the hook that judged the call drops it (`release` of the twin, `tie_out._release`), or
   it stays allocated once for every pass size a prompt was fed in. Detector:
   `test_a_judged_call_leaves_no_bracket_of_the_norm_allocated` (`test_model_samples_prompt_norm.py`), on weak
-  references to the tensors the twin formed.
+  references to the tensors the twin formed. What a twin keeps for a bar of a pass is no other case: the second
+  codes of the gate / up's bracket, a byte an element, stayed with the twin behind the comparison, and the cells of
+  the bracket read them there, so none could fail on it. Read such a tensor where the comparison is handed it.
+  Detector: `test_a_judged_call_leaves_no_second_code_of_the_gate_up_allocated`
+  (`test_model_samples_prompt_mlp_head.py`).
 - When a figure moves, read every passage that states it, in every text, and reword the dated ones as sentences of
   their day.
 
@@ -1279,3 +1306,75 @@ test, by its line).
   with the greedy id of the row the step in front kept. Detector:
   `test_a_run_whose_verify_steps_were_replays_says_what_it_recorded_and_what_it_did_not` (the fourth `recorded step`
   line fails at the step whose window was changed).
+
+## What the benchmark card taught
+
+A benchmark card (`benchmark_card.py`; `--benchmark-card FILE --benchmark-cell ID`; the README's section "The benchmark
+card") is one file that defines a benchmark for this program and for any other reader. Host tests:
+`test/python/misc/test_model_samples_benchmark_card.py` unless another file is named.
+
+- What a cell names has ONE source. The prompts, the count of new tokens, the sampling, the draft tokens and their list
+  are the cell's, and a flag that would name one of them beside the card is a usage error by name, never an override and
+  never a silent tie. A new flag that changes what a request is joins `benchmark_card.OWNED` with its case. Detector:
+  `test_a_flag_whose_value_the_cell_names_is_a_usage_error_beside_the_card`.
+- One resolver for both kinds of run and the performance mode of each: the cell is read where the flags are
+  (`run_options._card_arguments`) and what it names stands where those flags stand, so no run has a second path for a
+  card; the prompts come from one function (`run._requests`). Detector:
+  `test_what_the_cell_names_stands_where_the_flags_that_would_name_it_stand`.
+- Nothing in a card is ignored: a missing field and a field the format does not have are both refused by name, in every
+  object of the file. A reader that skips a field it does not know runs another benchmark under the same digest. The
+  same holds for what two JSON readers take differently: a name written twice in one object, `NaN`, `Infinity`, a
+  number written with a fraction or an exponent that is beyond a 64-bit float, text without UTF-8 bytes. Refuse each
+  where the card is read, never where a run first forms a digest. Detector:
+  `test_what_two_json_readers_take_differently_is_refused_by_name`.
+- Equal digests do not show that two readers derived one benchmark: compare what each DERIVED. The second reader of the
+  host test is written from the README's description and from no name of the module -- the wording of its lines is
+  read from the README's "Two readers", so a line the README does not hold cannot be compared -- and the comparison is
+  shown to see a reader that takes the count from elsewhere, another canonical form, another order of the prompts.
+  Detector: `test_two_readers_of_one_card_print_the_same_protocol_for_every_cell`.
+- A result names its benchmark or says it has none: every result file carries `benchmark_card`, `null` for a run of
+  what was typed, and a reader of results labels such a run and refuses results of two cards in one table. A new result
+  file gets the field; a schema that gains it is a schema step, with the file of the version before refused by name.
+  A reader of results never prints a figure for a run that states no rate: it prints the run's reason in its place.
+  Detector: `test_the_reader_of_results_gives_a_run_without_a_rate_its_reason_and_every_row_the_stop`. It holds what it
+  computes with before it computes with it -- the prompts and their stop, the rounds, the two figures, the sequences:
+  a file in which one of these is not what a run writes ends in a sentence, never in a traceback (the statistic and
+  the reason are only printed, as the file has them), and a result that carries no stop is not said to hold no end
+  id. Detector: `test_the_reader_of_results_refuses_what_no_run_writes_and_says_where_the_stop_is_not_stated`.
+- The stop of a request is read from its new ids -- is an end id among them, and where -- never from what the loop
+  meant to do; the ids digest of every prompt is of the ids as run, and a digest the card pins is held before the load.
+  The end ids of that read are the checkpoint's, on every path of the program. Detector:
+  `test_model_samples_text.py::test_a_run_of_a_benchmark_card_reads_the_stop_with_the_end_ids_of_its_checkpoint`.
+- An error of a card run names the cell, never a flag the card refuses: a count beyond the context length is the
+  cell's, and the remedy the sentence offers is one the run takes (`--max-model-len`, `--perf-warmup`). Detector:
+  `test_model_samples_text.py::test_a_count_of_a_cell_beyond_the_context_names_the_cell_and_no_flag_the_card_refuses`.
+  The same holds for a sentence that lists a family of flags: beside a card it lists the ones the run takes. Detector:
+  `test_a_count_of_the_mode_that_is_refused_beside_a_card_names_no_flag_the_card_refuses`.
+- The helper layer never imports the program's modules: the performance mode is handed the other prompts of the cell
+  and a function that makes the section from the span, the steps and the new ids of every timed request, and the
+  section carries its own lines, so the screen is still rendered from the file's data alone (rule 19).
+- Both statistics of a cell are formed from the same spans, each with its definition in the result; a rate is 1000 over
+  a time per token, never a mean of rates. The definitions are text of the format: the README holds them word for word.
+- A keyword of a mode's `run` that carries the name of something the function already holds is that thing from then
+  on: a loop variable named like the dictionary of the text path's seconds replaced it, and the report failed where
+  it was read, behind every timed request. A host run of the mode on a cell of several prompts found it; one prompt
+  never enters the loop. Detector: `test_model_samples_perf.py::test_a_run_of_a_benchmark_card_times_every_prompt_of_the_cell_once_a_round`.
+- What the host cannot show of a card run of the performance mode is on a stack that replays a recorded step: prompts
+  behind the first, and the replayed traced request -- no host run makes one, so no host test fails where its prompt
+  ids are no longer held. Read both in a device run of a card with `--perf` on that stack: the second statement
+  holds, and the file's `raw.requests` end in a request of kind `traced replay`. The mode's own functions are held on
+  the host for it; the program's path with draft tokens is held on the host, on stand-ins, to its last line:
+  `test_model_samples_census.py::test_the_performance_mode_with_draft_tokens_on_a_benchmark_card_to_its_last_line`.
+- A digest that was held before the load says nothing of a request that renders behind it. The plain performance mode
+  renders and tokenizes in every request (the text path is inside its time to first token), and a chat template may
+  print the time: the ids a request ran are held against the ids the run recorded for its prompt, request by request,
+  and a run in which one differs states no rate. The rate is withheld and nothing is corrected: a result that moved
+  its digest to what ran would name another prompt under the card's pin. Rounds that agree with each other show
+  nothing here -- a template that moves once during the load makes every round the same other prompt. The mode with
+  draft tokens is handed the recorded ids and renders nothing. Detectors:
+  `test_model_samples_perf.py::test_perf_main_on_a_benchmark_card_holds_the_ids_every_request_ran_against_the_ids_it_recorded`,
+  `test_model_samples_census.py::test_the_performance_mode_with_draft_tokens_on_a_benchmark_card_renders_no_prompt_behind_the_load`.
+- A statement about every request is formed over every request. `every_request_made_the_cells_new_tokens` was read
+  from the stop of each prompt, which is the first round's: a later round of another count left it true. A test of
+  such a flag changes a round behind the first, and holds both sides -- false for another count, true for other ids
+  of the same count. Detector: `test_the_count_of_new_tokens_is_held_on_every_request_of_every_round`.

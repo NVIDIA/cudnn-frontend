@@ -37,8 +37,6 @@ def _gap(kind, d):
         return "packed THD on SM90: sdpa_bwd_sm90 serves dense graphs only"
     if kind == "thd" and _SM == 107:
         return "packed THD on SM107: the deterministic FROST rows at D128 / D256 serve dense graphs only"
-    if kind == "thd" and _SM // 10 == 12:
-        return "packed THD on SM12x: no deterministic backward plan from the backend or the SM120 rows (GitHub #3659)"
     return None
 
 

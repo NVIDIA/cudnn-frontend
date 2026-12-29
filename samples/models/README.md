@@ -195,7 +195,10 @@ stack and no plan on stated device facts imports it.
 
 The request body of a chat client, and the option names the program takes for one, are not read in the helper layer.
 They are parsed beside the program (`serving_options.py`), which hands
-the helper layer messages, tool schemas and template options.
+the helper layer messages, tool schemas and template options. A benchmark card is read beside the program as well
+(`benchmark_card.py`, the standard library alone; "The benchmark card" below): the helper layer is handed prompts
+and, in the performance mode, a function that makes the `benchmark_card` section of the report file from the spans
+of the timed requests, and imports nothing of it.
 
 A session can feed its prompt in prompt passes instead of one decode step per token (`Session(prefill="prompt-pass")`,
 where the family has a prompt pass): a chunk of every sequence at once, with a plan and a printed table of its own, held
@@ -260,7 +263,8 @@ is, one reason no timing here is a measurement of record. *Teacher-forced*: a pr
 run on the same operands and the same state, call by call, so that an error cannot accumulate from block to block.
 
 Words of the performance mode (`--perf`; "The performance mode" below). *Timed request*: one prompt from a zero state,
-its first new token, then a fixed number of forced decode steps. *Judged
+its first new token, then a fixed number of forced decode steps; while a count is forced the end tokens are kept out of the token choice, so none of
+those tokens is one. *Judged
 position*: a position of a request at which every provider block is held against its reference block. *Token-to-token
 interval*: the time between the host reads of two consecutive tokens of a timed request. *Launch overhead*: the part
 of a step in which the GPU waited for the next launch, or the host for the read. It is an estimate: a timed step
@@ -413,8 +417,9 @@ positions; GPU busy, idle time, kernels and copies of every traced step; the res
 stamps as found), `per_kernel` (every row of the table: its blocks, its launches against the planned ones, the added
 and the recorded time of a launch, its time per step as median and as mean, its share, the launch shapes of an exact
 row and of a library's row, there with the name of the kernel the library launched), `memory`, `startup` (the seconds
-of every stage) and `text_path`. The file's first field names its schema,
-`model-sample-performance/7`. The screen is rendered from the data of a file of this schema (`screen` in
+of every stage) and `text_path`; and `benchmark_card`, behind `protocol`: `null` for a run of what was typed, the
+cell of a benchmark card where the run is one ("The benchmark card" below). The file's first field names its schema,
+`model-sample-performance/8`. The screen is rendered from the data of a file of this schema (`screen` in
 `model_samples/perf.py`); handed a file of another schema, written by another version of the mode, it renders nothing
 and says so in one sentence that names both schemas.
 
@@ -433,7 +438,7 @@ GPU         <name>, compute capability ..., ... SMs | other compute processes: n
             clocks observed: yes (SM ... MHz median, ... min; no limit reported) | host load ... on ... cores
 kernels     ... launches per step on exact rows: cuDNN Frontend ..., FlashInfer ..., PyTorch ...
             no block calls on fallback rows; a step also launches ... kernels and ... copies
-protocol    warm-up ... steps | timed ... steps x ..., end token ignored | launched from Python, not captured
+protocol    warm-up ... steps | timed ... steps x ..., end tokens kept out | launched from Python, not captured
 checks      blocks against the reference at positions ...: PASS
             timed requests give the checked request's tokens and state: PASS | kernels, traced steps: PASS
 
@@ -519,8 +524,10 @@ prefill kernel of its own for that block. The entry states no measurement of tha
 row does not make the time a figure of record either: the row carries an attribute that says what it is, the line
 names the block once more (`of them on an interim row: mlp.gate_up`) and keeps `not a time to first token of
 record`, the file lists it (`pass_blocks.interim`), and the run's class is `orientation` with a reason of its own,
-`blocks of a prompt pass on interim rows`. No time of the route has been measured, and this file states no speed and
-no time of it.
+`blocks of a prompt pass on interim rows`. All three are of a pass that ran on that row: a prompt of one token is a
+decode step and runs no pass, so its line and its file name no interim row and its class has no such reason, while
+the file's three lists still say what a pass would run on. No time of the route has been measured, and this file
+states no speed and no time of it.
 
 ### With draft tokens
 
@@ -545,11 +552,18 @@ request and the traced request produced the checked request's token ids and kept
 the stored weights still hold the bytes of their load. Then the report, and behind it the text of the checked
 request.
 
-**The protocol.** A request is the prompt, its first new token and `--perf-steps` new tokens behind it, the end
-token ignored (default 256: 257 new tokens); `--perf-warmup` bounds the warm-up request the same way,
+**The protocol.** A request is the prompt, its first new token and `--perf-steps` new tokens behind it, none of them
+an end token -- the end tokens are kept out of the token choice of the model -- (default 256: 257 new
+tokens); `--perf-warmup` bounds the warm-up request the same way,
 `--perf-requests` is the number of timed requests, `--perf-report` and `--perf-clock-lock` are those of the plain
 mode. `--perf-trace-records`, `--stack reference`, `--force-tokens`, a limit flag and a second prompt do not apply
 and are usage errors by their own sentences; a flag of the mode without `--perf` is one too.
+
+The drafter's proposals are not touched: its token choice reads its head's logits as they are. A proposal may be an
+end token; the model never chooses one, so the step that verifies it keeps nothing from that proposal on. The report
+says which rule the run decoded under in `protocol.stop_rule`, with the value of the plain mode's report: `forced, end
+tokens kept out of the token choice`. A file of this mode from before that field existed holds none: it is of a run
+that ignored the end token, and the protocol line of its screen says so.
 
 **The rate.** The decode rate of a request is its new tokens behind the first divided by the time from the host
 read of the first new token to the host read of its last step; the run's rate is formed from the median of that time
@@ -591,7 +605,7 @@ model       ..., 64 layers | 1 sequence | greedy verification of the drafted tok
 drafter     qwen_dense drafter, 18 block calls a pass; draft vocabulary ...
 GPU         ..., compute capability ..., ... SMs | other compute processes: ...
             clocks observed: ... | host load ... on ... cores
-protocol    warm-up ... new tokens | timed 257 new tokens x 3 requests, end token ignored
+protocol    warm-up ... new tokens | timed 257 new tokens x 3 requests, end tokens kept out
             both parts of a step replayed, no block call from Python
 checks      the checked request, against decode steps of the same tokens and against the reference: PASS
             timed requests give the checked request's tokens and kept counts: PASS
@@ -622,14 +636,190 @@ verify step and the decode step may launch other kernels for a block, so on a ch
 and a plain run can choose another token at a near tie and part from there; the rate is the rate of this run's
 tokens. On the seeded model the ids of a run with draft tokens are held to the plain run's of the same process.
 
-The file has a schema of its own, `model-sample-performance-draft/1`: the record class and its reasons, the model
+The file has a schema of its own, `model-sample-performance-draft/2`: the record class and its reasons, the model
 and which row served each block of the drafter, the environment, the protocol, the three statements of the checks,
 every statistic with its definition and unit, the observation of the GPU, and per request its stamps relative to its
-start, the count every step kept and a hash of its ids. Without `--model` the run is the seeded one: its acceptance
+start, the count every step kept and a hash of its ids; and `benchmark_card`, `null` for a run of what was typed and
+the cell of a benchmark card where the run is one ("The benchmark card" below). A file of the schema before,
+`model-sample-performance-draft/1`, is refused in one sentence that names both schemas, whatever it says of the rule
+of its forced count; a file of this schema that names no rule is rendered as a run that ignored the end token.
+Without `--model` the run is the seeded one: its acceptance
 is scheduled, not measured, so it prints no rate, and every time carries `reduced model:`. Every step of it copies
 the scheduled tokens into the window, a launch from Python between the two replays that no recorded sequence holds:
 its `launch path` line ends `..., and the copy of the scheduled tokens into the window, launched from Python between
 the two replays`.
+
+## The benchmark card
+
+A run that is typed by hand is a benchmark of whatever was typed, and nothing in its result says what that was. A
+**benchmark card** states a benchmark once: one JSON file of named prompts and named **cells**, read by the program
+(`--benchmark-card FILE --benchmark-cell ID`) and readable by any other program. A cell is one benchmark -- its prompts
+in order, the count of new tokens of a request, the sampling, the draft tokens of a step with the list they are
+proposed from, and the statistic its figure is formed by -- and every result a run of it writes names the card and
+the cell by a digest, so two results can be shown to be one benchmark before their figures are read.
+
+```bash
+# a cell as an ordinary run: every prompt of the cell, each to the cell's count of new tokens
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --dump-tokens ids.json \
+    --benchmark-card samples/models/benchmark_card_example.json --benchmark-cell plain
+# the same cell in the performance mode: every prompt is a timed request once a round, --perf-requests rounds
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --perf \
+    --benchmark-card samples/models/benchmark_card_example.json --benchmark-cell plain
+```
+
+With the two flags the prompts, the count of new tokens, the sampling, the draft tokens and their list are read from
+the cell and from nowhere else. A flag that would name one of them -- `--prompt`, `--messages`, `--max-tokens`
+(`--max-new-tokens`), `--force-tokens`, `--perf-steps`, `--temperature`, `--draft-tokens`, `--speculative-config`,
+`--draft-vocab` -- is a usage error beside `--benchmark-card`, in a sentence that names the flag and says that the
+card's cell names the value. The two flags go together and need `--model`: the prompts of a card are language. One
+resolver serves both kinds of run and the performance mode of each: the cell is read while the flags are, and what it
+names stands where those flags stand, so a run of a cell is the run of the flags the cell stands for. What a cell
+does not name stays a flag of the run and is in the run's own lines and files: the stack, the context length
+(`--max-model-len`), the prompt route, the sequences of a plain run, and in the performance mode the warm-up and the
+count of rounds (`--perf-warmup`, `--perf-requests`). A cell's requests are one at a time. A plain run of more
+sequences is a fixed batch of every prompt, not a request more, and its result says so (`sequences`); a cell with
+draft tokens runs one sequence, as every run with draft tokens does: more than one is refused in that run's own
+sentence.
+
+**The file** (format `model-sample-benchmark-card/1`). Every field is required unless it says optional; a field that
+is missing and a field the format does not have are both errors that name it -- nothing in a card is ignored, because
+a field one reader skipped is a benchmark two readers do not share. What two JSON readers take differently is refused
+the same way, by name: a name written twice in one object (one reader keeps the first, another the last), `NaN`,
+`Infinity` and a number written with a fraction or an exponent that is beyond a 64-bit float (none is a JSON value),
+and text of a prompt that has no UTF-8 bytes -- an escape of half a surrogate pair -- over which no digest can be
+formed. A whole number is read at any size. A file nested deeper than the reader follows is refused in a sentence.
+
+```
+{"format": "model-sample-benchmark-card/1",
+ "name": "<a word for the card>",
+ "prompts": {"<prompt id>": {"messages": [{"role": "user", "content": "..."}],
+                             "chat_template_kwargs": {},        optional: the options of the chat template
+                             "ids_sha256": "<64 hex digits>"}}, optional: the digest of the prompt's token ids
+ "cells": {"<cell id>": {"prompts": ["<prompt id>", ...],       in the order they run
+                         "new_tokens": 257,                     new tokens of every request, forced; at least 2
+                         "sampling": "greedy",                  the one value of this format
+                         "draft_tokens": 0,                     0: plain decode; N: N draft tokens a step
+                         "draft_list": null,                    with draft tokens: {"file": "...", "sha256": "..."}
+                         "statistic": "sum_of_spans"}}}         or "median_of_medians"
+```
+
+An id is 1 to 60 of the characters `A-Z a-z 0-9 _ . -`. `messages` is what a chat template is given and
+`chat_template_kwargs` its options: a reader hands both to its own chat template unchanged, with the generation
+prompt added, and the program reads them as the request body they are ("A request body and its options" in the
+family README), so a result records the template options as run. `draft_list` names a JSON list of token ids, in a
+file beside the card under a plain file name, with the SHA-256 of that file's bytes; a file of other bytes is not the
+card's list and is refused before anything is read of the checkpoint. A cell names a prompt once.
+
+`new_tokens` is **forced**: every request makes exactly that count of new tokens, and an end token does not end it.
+What a reader does with the end tokens while it forces a count -- decodes past one it chose, or keeps them out of
+the token choice -- is not named by a cell, and it changes the tokens a request makes. So a result states it: per
+prompt, whether an end id is among the new ids and where (`stop`), read from the ids and from nothing else, and the
+reader of results says it in every row. Two results of one cell digest that differ there may have decoded under
+two rules: hold the stop before the figures. This program keeps the end tokens out of the token choice of the model
+while a count is forced, so a result of it holds no end id among the new ids of any prompt, and its performance
+reports name that rule in `protocol.stop_rule`.
+
+**The digests** are lower-case hex SHA-256.
+
+| digest | formed over |
+|---|---|
+| card | the bytes of the file |
+| cell | the canonical JSON of the cell's definition: `{"format", "prompts", "new_tokens", "sampling", "draft_tokens", "draft_list_sha256", "statistic"}`, where `prompts` is the list of the cell's prompts written out in order, each `{"id", "messages", "chat_template_kwargs", "ids_sha256"}` (`{}` and `null` where the card leaves the optional fields out) and `draft_list_sha256` is the list's digest or `null`. Canonical: keys sorted, no white space (separators `,` and `:`), text as UTF-8 and not escaped |
+| prompt (on a reader's line of it) | the canonical JSON of the prompt written out as it stands in the cell's definition: `{"id", "messages", "chat_template_kwargs", "ids_sha256"}` |
+| ids of a prompt | its token ids, four bytes each, little-endian, in order |
+
+So a change of one field of a cell, or of a prompt it names, moves that cell's digest and no other cell's; white space
+and the order of keys in the file move the card digest and no cell digest. The ids digest belongs to the tokenizer and
+the chat template of one checkpoint: a card pins it (`ids_sha256`) only for the checkpoint it was written for, and a
+run whose prompt becomes other ids is then one `ERROR` line before the load -- the run's prompt is not the card's.
+Every result states the ids digest of every prompt as run, pinned or not.
+
+**The statistics.** The *span* of a request is the time from its first new token to its last; it has one interval
+fewer than new tokens. A *round* is every prompt of the cell once. Both statistics are formed from the same spans,
+each is a time per new token, and a rate is 1000 over it -- never a mean of rates:
+
+- `sum_of_spans`: The span of a request is the time from the ids of its first new token on the host to the ids of
+  its last. Per prompt: the median of its span over the rounds. Of the cell: the sum of those over the prompts / the
+  sum of the prompts' intervals (new tokens - 1 each). Never a mean of rates.
+- `median_of_medians`: Per request: its span / (new tokens - 1). Per round (every prompt of the cell once): the
+  median over its requests. Of the cell: the median over the rounds.
+
+A cell names one of them, and its result states the figure under that name. A result of a cell that names
+`median_of_medians` holds `sum_of_spans` as well, from the same spans; the two are other numbers of one run.
+
+**What a run writes.** Every result file of a run has a `benchmark_card` field: the file of `--dump-tokens` and the
+report file of the performance mode, in both of its schemas. A run without the two flags writes `null` there: a run
+of what was typed. Otherwise the field holds
+
+| field | what |
+|---|---|
+| `format`, `file`, `card`, `card_sha256`, `cell`, `cell_sha256` | the card by its file's own name, its name and its digest; the cell by its id and its digest |
+| `protocol` | what the reader derived from the cell: `new_tokens`, `intervals`, `sampling`, `draft_tokens`, `draft_list_sha256`, `statistic`, `concurrency` (1) |
+| `sequences` | the sequence counts of the run, as run. A cell is one request at a time, `[1]`; a plain run of more sequences (`--sequences N`) is a fixed batch of every prompt, started together, and its lines say so: the same cell by its digest, another run |
+| `prompts` | per prompt of the cell, in order: `id`, `tokens` and `ids_sha256` of the ids it became, `chat_template_kwargs` as run, and `stop` -- the stop read from its new ids and from nothing else: `new_ids`, `new_ids_sha256`, `end_id_among_new_ids`, and `first_end_id_position` counted from 1 (`null` where no end id is among them) |
+| in the performance mode, per prompt | `span_ms` and `steps` of every round, `intervals`, `rounds_agree` (its rounds made one list of ids), and the medians over its rounds of `tokens_per_step`, `ms_per_step` and `ms_per_token` -- with draft tokens a step yields several tokens, so the last two differ |
+| in the performance mode, of the cell | `rounds`; `statistics`: per statistic its `definition`, `unit`, `time_per_output_token_ms` and the per-prompt medians or per-round medians it was formed from; `statistic`, `time_per_output_token_ms` and `tokens_per_second` of the one the cell names (`null` with a `reason` where the run states no rate); `every_request_made_the_cells_new_tokens`, held on every request of every round |
+| `lines` | what the run printed of its benchmark |
+
+**In the performance mode** a cell of several prompts is timed in rounds: every prompt of the cell is one timed
+request a round, in the cell's order, each from the state zeroed in place, and `--perf-requests` is the count of
+rounds. The checked request, the warm-up request and the traced request are the cell's first prompt, and so is every
+line and every section a run without a card has -- the reference checks, the kernel check, the time to first token,
+the per-kernel table; the checks also hold that the rounds of every other prompt made one list of tokens, and a run
+in which they did not prints no rate. Every request of the mode renders and tokenizes its prompt for itself, behind
+the read that recorded the prompt's ids and held a pinned digest, and a chat template may print the time: the checks
+hold what every request made against the ids recorded for its prompt, and a run in which one made other ids fails
+that statement and prints no rate -- `not printed: a request did not run the ids its prompt became before the load`.
+The result keeps the digest that was recorded; nothing is corrected. (With draft tokens the mode is handed those
+ids and renders nothing.) The report says the cell's figure under `benchmark card`, the statistic the cell names
+first. A run says before the load which benchmark it is, in one line with both digests.
+
+**Two readers.** A second reader of a card -- a client written for another program -- derives from the same file
+the same benchmark. `benchmark_card.protocol_lines(card, cell)` is the print of what the program's reader derived:
+both digests, every prompt with its digest, its template options and its pinned ids digest, the counts, the sampling,
+the draft tokens, and the statistics by name with their definitions. A second reader prints the same lines from the
+same file, and the two prints are compared before two results are; equal digests alone would not show that both
+derived the same counts. The lines, word for word, with what a reader derived in the place of each `<...>`:
+
+```
+benchmark card <name> (<format>) sha256 <card digest>
+cell <cell id> sha256 <cell digest>
+prompts: <count of prompts>, in this order, one request at a time
+  <prompt id>: <count of messages> message(s), sha256 <prompt digest>, chat_template_kwargs <template options>, ids_sha256 <pinned ids digest>
+new tokens of a request: <new_tokens>, forced (<new_tokens - 1> intervals behind the first)
+sampling: <sampling>
+draft tokens: <draft_tokens> a step, proposed from the list of sha256 <draft list digest>
+draft tokens: none (plain decode)
+statistic: <statistic>: <definition>
+```
+
+The line of a prompt, with its two leading spaces, is printed once per prompt of the cell, in the cell's order:
+`<prompt digest>` is the prompt's row of the digests table, `<template options>` the canonical JSON of its
+`chat_template_kwargs` (`{}` where the card leaves them out), and `<pinned ids digest>` the `ids_sha256` the card
+pins for it or the two words `not pinned`. Of the two `draft tokens` lines a cell with draft tokens prints the first
+and a cell without prints the second. The `statistic` line is printed once per statistic of a result, the one the
+cell names first -- so twice for `median_of_medians`, with `sum_of_spans` behind it -- and `<definition>` is the
+sentence of that statistic above.
+
+`benchmark_card.table(files)` reads results back, and `benchmark_card.table_lines(rows)` prints one line per result:
+a result whose `benchmark_card` is `null` is labelled `DIAGNOSTIC`, results of one card are rows of one table, and
+results of two cards in one table are refused. A row of a timed result carries the count of `rounds` its figure is
+formed over -- the rounds are the run's (`--perf-requests`), not the cell's -- and its line says the figure with
+them. Where the run states no rate, because a check of it did not hold, the line says `no figure of` the statistic
+and the run's `reason` in the place of the figure: such a run has no figure of the cell. Every row of a card says
+whether an end id is among the new ids, and of which prompts (`end_id_among_new_ids`); a result none of whose
+prompts carries a stop says `the stop is not stated`, never that it holds no end id. A file that a run of this
+program did not write is refused in a sentence where what the reader computes with is not what a result holds: its
+`prompts` and the `stop` of each, its `rounds`, its `time_per_output_token_ms` and `tokens_per_second` (each `null`
+or a number a 64-bit float holds) and, where it has them, its `sequences` (a list of whole numbers from 1). The
+`statistic` and the `reason` are printed as the file has them.
+
+**The example card**, `benchmark_card_example.json`, shows the format on two prompts the family README already
+uses -- the program's default prompt and the request of its `--messages` example, template option included -- in
+two cells: `plain` (257 new tokens, `sum_of_spans`) and `plain-rounds` (256 new tokens, `median_of_medians`, which a
+result states with `sum_of_spans` beside it). It pins no ids digest and names no draft
+tokens: a draft list belongs to one checkpoint ("The checkpoint's drafter" in the family README has the recipe), and
+a card for one is written beside that list.
 
 ## What is verified where
 
@@ -680,6 +870,7 @@ the two replays`.
 | the norm row of a prompt pass, without a GPU: the add + RMSNorm + quantise of a pass on the decode step's entry, with a stand-in for the entry that runs the kernel's own chain in fp32 -- the row against the step's row and where the chain below it serves, at 2 to 8,192 rows by stack and class; an installation without the entry; one call a norm, at its call site, with every row of the pass; the expected kernels of a pass; a held pass that goes on with the chain's result where the twin returns other bytes; the two bars of a row-wise block of a pass -- the cosine of a row, gated, and the distance of an element, printed --; one defect per thing the band gates; no bracket of the twin left allocated behind a judged call, at two pass sizes; two pass sizes, both held | `test/python/misc/test_model_samples_prompt_norm.py` | any host, level L0 |
 | the norm row of a prompt pass on a GPU, in a fresh interpreter, at the published width, on the stack `fe-entries`: the six site forms of the entry at 2, 1,024 and 8,192 rows against the twin of the row, with what must not pass -- one row more than the longest pass, a call judged against the bracket of another site --; a pass of one sequence at 2 and at 1,024 tokens through the checks of a pass: the seven lines byte for byte, the entry inside its band and above the cosine bar at every norm, the hand-over, one traced pass | `test/python/linear_attention/frost/test_model_sample_prompt_norm.py` | a GPU class the row names (compute capability 10.0; elsewhere the cells skip by the run's own line: uncovered there); level L0; four sequences, a model that starts with an attention layer and the longest pass against passes of 1,024 rows: L1 |
 | the wiring file of a family, without a GPU: its functions on recording stand-ins for the blocks -- the calls of a step and of the drafter's passes (block, layer or pass, call site, order) against the file's lists and against what the model and the drafter hand a plan and the kernel check, for layer orders from one layer to the published 64; what every call is handed, by identity, and a view held to stand in the memory of the tensor it is taken from; tensors that raise for anything but a row count, a view and the one stack of a step's proposals; and what stays in the classes: the views of the state a step is handed, the refusals in front of the first call, the state's books; the drafter's call behind a prompt pass -- the calls of a draft pass up to its cache write -- and the final-norm rows of every row a prompt pass hands back where asked | `test/python/misc/test_model_samples_wiring.py` | any host, level L0 |
+| what a forced count of new tokens does, without a GPU: the rule and the columns of the end tokens, and the logits a choice reads against the head's own; a plain run of a tiny geometry on the CPU through the sample's own loop function, on a schedule whose answer holds the end token -- the forced count made, no end token in it, equal to the answer of a choice among every id up to its first end token, and every token equal to the reference stack's in the run's checks --; the same request on route `prompt-pass`, whose first new token is a prompt pass's choice; a reference session that takes the run's word and one that does not; the token check's margin among the ids a token was chosen from; a run with draft tokens on the drafter's own proposals, which are not touched (its token choice reads its head's own logits; an end token proposed and not kept; every kept count the greedy rule's on the record); an open-ended rule, under which nothing is kept out and the token choice reads the head's own tensor; that the program has no flag for it, the two fields of a request body that are refused by name, and the sentences of the documents. Beside it: that a session which keeps the end tokens out states no launch in front of its drafter's token choice to the kernel check; the report's field in both performance modes, one value; the program on a generated checkpoint, open-ended to its end token on both routes of the prompt and forced past none | `test/python/misc/test_model_samples_stop.py`; `test_model_samples_drafter_kernels.py`; `test_model_samples_perf.py`, `test_model_samples_census.py`; `test_model_samples_text.py`, all under `test/python/misc/` | any host, level L0; the checkpoint test skips visibly without `jinja2`, `tokenizers` or `safetensors` |
 | the seeded run of each kind on the functional-validation stack `fe-cublas`, by its name: `[NN] PASS` with its own checks, both streams held, and the one line that says the stack is launched from Python -- and, without a GPU, that a run in the test's process leaves nothing of itself behind, whether it returns or raises, and that a program of the helper layer that wrote a line to standard output fails its cell whatever it says; what a default run does where a package of its stack is not installed, on every GPU of compute capability 10.x and without uninstalling anything: one `[NN] ERROR` line that names the package, exit code 1, nothing loaded; the same run on the stack `fe-entries`, in a fresh interpreter: the cuDNN Frontend rows of `native` with their tie-out and the kernel check on real launches -- for a run with draft tokens whole steps: the drafter's passes, the verify step, the one host read, and the blocks of a pass that are on kernels judged against their reference chains in a line of their own; one draft pass on drawn operands through the drafter's plans of `fe-entries` on a GPU class the drafter's four row-scaled kernel rows name (the cell skips elsewhere: uncovered there), at 1 row and at 6, 32, 160 and 1,024 rows (at 160 rows the multiplies on their chain, at 1,024 the gate too), each of the four row-scaled kernel blocks inside the band of its row; the performance mode of the seeded model (`--perf`) on both stacks, in a fresh interpreter: `[NN] PASS`, the report in its reduced-model form, the report file (and on the sample's own stack, where its library is installed: the requests replayed, `launch sequence captured`), and in it the per-kernel table of real launches -- the rows hold every record of a step, an exact row its planned launches, and the rows' mean time per step sums to the mean GPU busy; the performance mode with draft tokens (`--draft-tokens 5 --perf`) on the sample's stack, in a fresh interpreter, at level L1 (uncovered at L0: it has run on compute capability 10.0, 10.3 and 10.7 alone): `[02] PASS`, the mode's report in its reduced-model form with its three checks, and the file of its own schema, whose timed and traced requests gave the checked request's ids; the two reference chains of an attention layer on a paged cache against the plain one at the published widths, with the kernels they launch on the pool held to their families (none with the id of a step's embedding lookup); the attention preparation's entry over 80 plain steps across the first page boundary of the cache: the pool it wrote against a plain cache its twin fills from the same rows, by index arithmetic written in the test -- value rows bitwise, key rows inside the entry's band, every other row still zero -- and the accessors against that arithmetic; verify steps of several tokens on the pool, one of them across that boundary with rejected rows on either side, and 80 rows of a step in one launch; on compute capability 10.x the output head's quantise on its entry, called on drawn operands under two scales: every block scale the byte of the kernel's rule and every code inside its bracket, and the launch in the shape and under the symbol the entry states, at 1 row (L0) and at 6 and 1,024 rows (L1), and in the cell of 1 row the exact cells -- four rows that hold every rounding tie of the code grid at both signs under power-of-two scales, whose codes are those of the exact quotient with ties to the even code; a run of 85 sequences on `fe-entries`, which takes about 8 GiB of device memory and is level L1 (uncovered at L0): PyTorch's peak of allocated memory below the memory sentence and within 5 % of the weights held, the state and what the sentence counts for the checks; and on compute capability 10.x a run with draft tokens of 80 new tokens on `fe-entries`, level L1 (uncovered at L0): the drafter's cache past its first page of 64 positions under the attention preparation's kernel, with the drafter's cache and its proposals judged at every step | `test/python/linear_attention/frost/test_model_sample_qwen_dense.py` | one GPU the family serves; L0 runs two layers, L1 four; the cell of the paged cache runs there and on compute capability 8.0, and is skipped by name on any other class |
 | the kernel check on the stack `fe-cublas` (`--check-kernels`), and the stack `native` itself | by hand; the family README states the GPU class of the last run | no requirement file of this repository's tests names the package `native` needs (FlashInfer), which is why `fe-entries` exists. The GPU test has an L0 cell for `native` that runs where the package is installed at a validated version and is skipped elsewhere: skipped is uncovered, not passing. That cell is the default run of the sample: the step recorded and replayed, the replayed steps launched again from Python, the tail, the replayed steps of the traced pass against the traced steps. Its other cells of `native`: a recorded request against the same request launched from Python at 1 and at 4 sequences -- ids, logits byte for byte, the end-state digest, a planted difference at its step, a replay past the capacity, the stream behind a declined recording --; the seeded run with draft tokens that names no stack: its verify step and its prompt's decode step recorded, the drafter's passes launched from Python, and the lines `recorded step`; a session with a drafter that records against the same session launched from Python on one load, at 5 draft tokens (L0) and at 1 to 4 (L1): the pairs, the kept counts, the logits, the proposals and the drafter's cache over 64 scheduled steps across the first page boundary, the hand-over behind a reset, behind steps launched from Python and behind a restored snapshot, and planted faults of the step's own last launches, each failing its own line; the performance mode on the recorded step; a run with an empty kernel-binary directory, which ends in the sample's own `SKIP` wherever the library is installed; and the attention core on drawn operands -- five cases inside the band and the control arms at L0, a step shape for each kernel form of the library at L1 --, which needs the library's kernel binaries as well; and the hand-over behind the output head's quantise, block by block at 1 row and at 129 rows: the head's logits are the same bytes with the padded rows of the scale buffer as the quantise returned them, set to zero, and set to a pattern that is no finite value. Where the kernel binaries are not installed, the cell of the attention core, the cell of the hand-over -- it plans a session of `native` -- and the cell of the default run are skipped by the sample's own line |
 | a real checkpoint: text out, and the sample's checks on the first 16 steps of every prompt | by hand, with a run record; the family README states the checkpoint, the versions and the GPU class of the last run | a GPU with room for the stack; never in CI |

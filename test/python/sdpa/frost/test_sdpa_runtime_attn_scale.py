@@ -891,3 +891,38 @@ def test_cc103_runtime_scale_is_admitted_and_placed(engine, d, behind_backend):
     assert mismatch(spec.capabilities, facts) is None, f"{engine} on cc 10.3"
     if behind_backend:
         assert place(spec, facts) == TRAIL, f"{engine} on cc 10.3"
+
+
+@requires_dsl
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "engine, d, paged",
+    [
+        ("sdpa_fwd_sm100_d128_multi_q", 128, False),
+        ("sdpa_fwd_sm100_d256_lookahead", 256, False),
+        ("sdpa_fwd_sm100_d128_single_q", 128, True),
+        ("sdpa_fwd_sm100_d128_single_q", 64, True),
+    ],
+)
+def test_cc103_device_scale_leads_the_backend(engine, d, paged):
+    """On cc 10.3 a device-resident attn_scale (sign unknown while planning) puts the rows that read it ahead of the backend,
+    whose ragged prefill engine is wrong for a value of zero or below; the same rows keep trailing a host runtime scale."""
+    import copy
+
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch
+    from cudnn.sdpa.fwd.placement import LEAD, place
+
+    if _SM not in (100, 103, 107):
+        pytest.skip("the device-scale rows are SM100 / SM103")
+    if paged:
+        g = _PagedThd(*PAGED_CASES["decode"], d=d).graph()[0]
+    else:
+        g = _Thd(d, False).graph(None, None, device=True)[0]
+    g.validate()
+    g.build_operation_graph()
+    facts = copy.copy(ga.analyze(g))
+    object.__setattr__(facts, "device_cc", (10, 3))
+    spec = next(s for s in ENGINE_SPECS if s.name == engine)
+    assert ga.device_scale(facts) and mismatch(spec.capabilities, facts) is None, f"{engine} d{d} on cc 10.3"
+    assert place(spec, facts) == LEAD, f"{engine} d{d} on cc 10.3"

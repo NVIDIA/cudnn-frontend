@@ -146,6 +146,18 @@ def test_non_reciprocal_s_scales(row, s_descale_mul):
     row._run_fp8(sq=256, skv=200, hq=4, hkv=2, causal=True, grad_dtype=torch.bfloat16, s_descale_mul=s_descale_mul).check()
 
 
+@pytest.mark.parametrize("scale_dp", [0.0, 3.0], ids=["zero", "non-po2"])
+def test_amax_dp_does_not_read_scale_dp(row, scale_dp):
+    """amax_dP is max|dS| before the scale_dP cast: defined at scale_dP = 0 and the same bytes at any scale."""
+    run = row._run_fp8(sq=256, skv=200, hq=4, hkv=2, causal=True, grad_dtype=torch.bfloat16).check()
+    want = run.amax[0]["dP"].clone()
+    run.pack[run.ts["scale_dP"]].fill_(scale_dp)
+    run.amax_t["dP"].fill_(float("nan"))
+    run.graph.execute(run.pack, run.workspace)
+    torch.cuda.synchronize()
+    assert torch.equal(run.amax_t["dP"].view(torch.int32), want.view(torch.int32)), (run.amax_t["dP"].item(), want.item())
+
+
 def test_kv_tail_golden(row):
     """Golden bytes for an unmasked graph whose S_kv and S_q end inside a tile."""
     from determinism_utils import assert_golden
