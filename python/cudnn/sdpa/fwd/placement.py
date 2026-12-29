@@ -1313,6 +1313,14 @@ def _thd_q1_class_keys(classes):
 THD_Q1_BEHIND_FAST_BACKEND_KEYS = _thd_q1_class_keys(THD_Q1_BEHIND_FAST_BACKEND)
 THD_Q1_BEHIND_UNRUN_ENG10_KEYS = _thd_q1_class_keys(THD_Q1_BEHIND_UNRUN_ENG10)
 THD_Q1_ENG10_UNRUN_CCS = frozenset(cc for cc, _, _ in THD_Q1_BEHIND_UNRUN_ENG10)
+# Paged THD one-row D64 classes FROST leads once the backend runs their lead eng10 (from PAGED_THD_Q1_ENG10_RUNS_SINCE): that eng10 is
+# the paged regression of NVBug 7356621; drop these leads when it is fixed. Earlier backends rank eng10 but run eng8, and the classes
+# keep their develop placement there.
+PAGED_THD_Q1_ENG10_RUNS_SINCE = 92800
+PAGED_THD_Q1_AHEAD_OF_ENG10 = frozenset(
+    ("sdpa_fwd_prefill_sm100", cc, "bf16", (64, 64), "q1", "paged", "none", False, group, True)
+    for cc, group in (((10, 0), "gqa_unpacked"), ((10, 3), "gqa"), ((10, 3), "gqa_unpacked"))
+)
 # Bounded THD (shape overrides) behind the backend's engine 9: that engine pays ~0.18 us per DECLARED batch entry whatever the
 # live batch (a per-CTA prologue), FROST's multi-Q owner does not. From this declared batch FROST leads.
 SM90_THD_OVERRIDE_LEAD_MIN_DECL_B = 256
@@ -1610,6 +1618,8 @@ def place(spec, facts, knobs=None) -> str:
     # placement, including a measured TRAIL and non-default legal variants.
     if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts) or _sm100_paged_unpacked_behind_fast_backend(facts):
         return TRAIL
+    if _paged_thd_q1_ahead_of_eng10(spec, facts):
+        return LEAD
     if _sm120_paged_body_split_lead(spec, facts):
         return LEAD
     if _sm100_d512_swap_ab_decode_lead(spec, facts):
@@ -1787,6 +1797,8 @@ def place(spec, facts, knobs=None) -> str:
             return LEAD
         if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts) or _sm100_paged_unpacked_behind_fast_backend(facts):
             return TRAIL
+        if _paged_thd_q1_ahead_of_eng10(spec, facts):
+            return LEAD
         if _sm120_paged_body_split_lead(spec, facts):
             return LEAD
         measured = placement_table.lookup(spec.name, facts)
@@ -3051,6 +3063,17 @@ def _sm100_paged_unpacked_behind_fast_backend(facts) -> bool:
     if key is None or key[4:6] != ("prefill_short_q", "paged"):  # exact paged only: a bounded declaration keys its own class
         return False
     return bool(facts.device_sm_count) and placement_table.PAGED_UNPACKED_CLUSTER_CTAS * facts.b * facts.h_q > facts.device_sm_count
+
+
+def _paged_thd_q1_ahead_of_eng10(spec, facts) -> bool:
+    """A graph of a PAGED_THD_Q1_AHEAD_OF_ENG10 class on a backend that runs its lead eng10 (from PAGED_THD_Q1_ENG10_RUNS_SINCE)."""
+    if facts.backend_lead_engine != 10 or not facts.has_paged_kv or facts.s_q != 1:
+        return False
+    if cudnn.backend_version() < PAGED_THD_Q1_ENG10_RUNS_SINCE:
+        return False
+    from cudnn.sdpa import placement_table
+
+    return placement_table.class_key(spec.name, facts) in PAGED_THD_Q1_AHEAD_OF_ENG10
 
 
 def _thd_q1_behind_fast_backend(facts) -> bool:
