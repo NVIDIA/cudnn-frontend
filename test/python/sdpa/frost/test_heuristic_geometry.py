@@ -478,13 +478,14 @@ def test_paged_thd_d64_decode_pack_first_scope(change):
     assert not heur._sm100_paged_thd_d64_decode_pack_first(multi_q.capabilities, replace(facts, **change))
 
 
+@pytest.mark.parametrize("cc,sms", [((10, 0), 148), ((10, 3), 152)])
 @pytest.mark.parametrize("b,h_q,h_kv,s_kv", [(2, 32, 8, 6528), (2, 16, 8, 24960), (3, 32, 4, 18315), (11, 16, 8, 31020)])
-def test_paged_thd_d64_decode_splits_its_unpacked_launch(b, h_q, h_kv, s_kv):
+def test_paged_thd_d64_decode_splits_its_unpacked_launch(b, h_q, h_kv, s_kv, cc, sms):
     """Paged THD D64 at one query row splits the unpacked launch (b x h_q CTAs) that leaves SMs idle or a part-filled last wave,
     keeps the unsplit plan as runner-up, and takes fewer waves per KV tile than the unsplit launch; 96 CTAs take a wave-filling
     odd split."""
     single_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
-    facts = _short_q_thd(b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, d_qk=64, d_v=64, has_paged_kv=True, page_size=32)
+    facts = _short_q_thd(b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, d_qk=64, d_v=64, has_paged_kv=True, page_size=32, device_cc=cc, device_sm_count=sms)
     points = heur._split_points(single_q.capabilities, facts, 128, 128, 1, 1)
     assert points[0] > 1 and points[-1] == 1
     sms, split = facts.device_sm_count, points[0]
@@ -496,7 +497,8 @@ def test_paged_thd_d64_decode_splits_its_unpacked_launch(b, h_q, h_kv, s_kv):
 @pytest.mark.parametrize(
     "change,pack_g,cga",
     [
-        (dict(device_cc=(10, 3)), 1, 1),
+        (dict(device_cc=(10, 7)), 1, 1),
+        (dict(device_cc=(11, 0)), 1, 1),
         (dict(s_q=2), 1, 1),
         (dict(d_qk=128, d_v=128), 1, 1),
         (dict(has_sink=True), 1, 1),
@@ -508,10 +510,12 @@ def test_paged_thd_d64_decode_splits_its_unpacked_launch(b, h_q, h_kv, s_kv):
     ],
 )
 def test_paged_thd_d64_decode_split_scope(change, pack_g, cga):
-    """The split covers the measured domain only: cc 10.0, one bottom-right or mask-free row, D64, paged KV, the unpacked cga-1 set."""
+    """The split covers the measured domain only: cc 10.0 / 10.3, one bottom-right or mask-free row, D64, paged KV, the unpacked
+    cga-1 set."""
     single_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
     facts = _short_q_thd(b=2, h_q=32, h_kv=8, s_kv=6528, d_qk=64, d_v=64, has_paged_kv=True, page_size=32)
     assert heur._sm100_paged_thd_d64_decode_split(single_q.capabilities, facts, 1, 1)
+    assert heur._sm100_paged_thd_d64_decode_split(single_q.capabilities, replace(facts, device_cc=(10, 3), device_sm_count=152), 1, 1)
     assert not heur._sm100_paged_thd_d64_decode_split(single_q.capabilities, replace(facts, **change), pack_g, cga)
 
 
