@@ -540,11 +540,13 @@ def run_grouped_gemm_dswiglu_ref(
     # Step 7: Generate SFD for FP8 output
     if generate_sfd:
         norm_const = norm_const_tensor[0].item()
+        ref_tensors["d_near_boundary"] = near_e8m0_boundary(ref_d, d_dtype, sf_vec_size, norm_const)
         sfd_row_ref_f32, d_ref_f32 = compute_reference_row_quant(ref_d, d_dtype, sf_dtype, sf_vec_size, norm_const)
         ref_tensors["sfd_row_ref"] = sfd_row_ref_f32.clone()
         ref_tensors["d_ref"] = d_ref_f32.clone()
 
         ref_d_col = ref_d.permute(2, 1, 0).contiguous().permute(1, 2, 0)
+        ref_tensors["d_col_near_boundary"] = near_e8m0_boundary(ref_d_col, d_dtype, sf_vec_size, norm_const)
         sfd_col_ref_f32, d_col_ref_f32 = compute_reference_row_quant(ref_d_col, d_dtype, sf_dtype, sf_vec_size, norm_const)
         ref_tensors["sfd_col_ref"] = sfd_col_ref_f32.clone()
         ref_tensors["d_col_ref"] = d_col_ref_f32.clone()
@@ -555,6 +557,41 @@ def run_grouped_gemm_dswiglu_ref(
 # =============================================================================
 # Reference Checking
 # =============================================================================
+
+
+def near_e8m0_boundary(src: torch.Tensor, d_dtype: torch.dtype, vec_size: int, norm_const: float) -> torch.Tensor:
+    """Mark the ``vec_size`` blocks along dim 1 whose scale, before E8M0 rounding, is within 2**-16 (log2) of a power of two.
+
+    E8M0 rounds up, so there the kernel's approximate math and the fp32 reference may land on adjacent exponents.
+    """
+    amax = src.abs().unflatten(1, (-1, vec_size)).amax(dim=2).double()
+    log_scale = torch.log2(amax * norm_const * get_dtype_rcp_limits(d_dtype))
+    return (log_scale - log_scale.round()).abs() <= 2.0**-16
+
+
+def scales_by_block(sf: torch.Tensor) -> torch.Tensor:
+    """Undo the (32, 4, m / 128, 4, n / 128, l) scale factor layout: one scale per block, (m, n / 32, l)."""
+    return sf.permute(2, 1, 0, 4, 3, 5).flatten(3, 4).flatten(0, 2).float().cpu()
+
+
+def assert_mxfp8_close(codes, codes_ref, scales, scales_ref, near_boundary, atol, rtol, code_atol, code_rtol) -> None:
+    """Compare FP8 codes (m, n, l) and their E8M0 scales (m, n / vec_size, l), blocked along dim 1.
+
+    Only a ``near_boundary`` block may sit one exponent away from the reference, and then as a whole: all its codes
+    move one way and its own scale moves the other way.
+    """
+    near_boundary = near_boundary.cpu()
+    blocks, blocks_ref = (t.cpu().float().unflatten(1, (near_boundary.shape[1], -1)) for t in (codes, codes_ref))
+    scale_shift = torch.ones(near_boundary.shape)
+    for shift in (0.5, 2.0):
+        flipped = near_boundary & torch.isclose(blocks * shift, blocks_ref, atol=code_atol, rtol=code_rtol).all(dim=2)
+        scale_shift[flipped] = shift
+    torch.testing.assert_close(blocks * scale_shift.unsqueeze(2), blocks_ref, atol=code_atol, rtol=code_rtol)
+
+    # An all-zero block has the smallest scale, whose exact value does not matter.
+    zero = scales_ref <= 2.0**-126
+    torch.testing.assert_close(scales[zero], scales_ref[zero], atol=atol, rtol=rtol)
+    torch.testing.assert_close(scales[~zero], (scales_ref * scale_shift)[~zero], atol=0, rtol=0)
 
 
 def check_ref_grouped_gemm_dswiglu(
@@ -671,27 +708,18 @@ def check_ref_grouped_gemm_dswiglu(
             fp8_d_rtol = max(rtol, 0.25)
 
         if ref_tensors.get("sfd_row_ref") is not None:  # generate_sfd
-            # Check sfd_row
-            sfd_row_gpu = outputs["sfd_row_tensor"]
-            sfd_row_ref = ref_tensors["sfd_row_ref"]
-            torch.testing.assert_close(
-                sfd_row_gpu.cpu().float(),
-                sfd_row_ref.cpu().to(torch.float32),
-                atol=atol,
-                rtol=rtol,
+            tolerances = dict(atol=atol, rtol=rtol, code_atol=fp8_d_atol, code_rtol=fp8_d_rtol)
+            # Check D (row) and sfd_row
+            assert_mxfp8_close(
+                outputs["d_row_tensor"],
+                ref_tensors["d_ref"].to(cfg["d_dtype"]),
+                scales_by_block(outputs["sfd_row_tensor"]),
+                scales_by_block(ref_tensors["sfd_row_ref"]),
+                ref_tensors["d_near_boundary"],
+                **tolerances,
             )
 
-            # Check D (row)
-            d_gpu = outputs["d_row_tensor"]
-            d_ref = ref_tensors["d_ref"]
-            torch.testing.assert_close(
-                d_gpu.cpu().float(),
-                d_ref.cpu().to(cfg["d_dtype"]).to(torch.float32),
-                atol=fp8_d_atol,
-                rtol=fp8_d_rtol,
-            )
-
-            # Check sfd_col
+            # Check d_col and sfd_col
             if cfg["discrete_col_sfd"]:
                 group_n_tile_list = [group // 128 for group in inputs["aligned_group_m_list"]]
                 m_tile = ref_tensors["sfd_col_ref"].shape[2]
@@ -699,6 +727,7 @@ def check_ref_grouped_gemm_dswiglu(
                 sfd_col_torch_gpu_f8 = outputs["sfd_col_tensor"].cpu().to(torch.float32)
                 sfd_col_ref_f32 = ref_tensors["sfd_col_ref"].cpu().to(torch.float32)
 
+                sfd_col_gpu = torch.empty_like(sfd_col_ref_f32)  # in the layout of the reference
                 res_real_idx = 0
                 cumsum_n = 0
                 total_n = sum(group_n_tile_list)
@@ -709,36 +738,19 @@ def check_ref_grouped_gemm_dswiglu(
                             res_real_n_idx = res_real_idx % total_n
 
                             ref_real_n_idx = n_idx + cumsum_n
-                            ref_slice = sfd_col_ref_f32[:, :, m_idx, :, ref_real_n_idx, :]
-                            res_slice = sfd_col_torch_gpu_f8[:, :, res_real_m_idx, :, res_real_n_idx, :]
-                            torch.testing.assert_close(
-                                ref_slice,
-                                res_slice,
-                                atol=atol,
-                                rtol=rtol,
-                            )
+                            sfd_col_gpu[:, :, m_idx, :, ref_real_n_idx, :] = sfd_col_torch_gpu_f8[:, :, res_real_m_idx, :, res_real_n_idx, :]
                             res_real_idx += 1
                     cumsum_n += n_tile
             else:
                 sfd_col_gpu = outputs["sfd_col_tensor"]
-                sfd_col_ref = ref_tensors["sfd_col_ref"]
-                torch.testing.assert_close(
-                    sfd_col_gpu.cpu().to(torch.float32),
-                    sfd_col_ref.cpu().to(torch.float32),
-                    atol=atol,
-                    rtol=rtol,
-                )
-
-            # Check d_col
-            if ref_tensors.get("d_col_ref") is not None:
-                d_col_gpu = outputs["d_col_tensor"]
-                d_col_ref = ref_tensors["d_col_ref"]
-                torch.testing.assert_close(
-                    d_col_gpu.permute(1, 0, 2).cpu().float(),
-                    d_col_ref.to(cfg["d_dtype"]).to(torch.float32).cpu(),
-                    atol=fp8_d_atol,
-                    rtol=fp8_d_rtol,
-                )
+            assert_mxfp8_close(
+                outputs["d_col_tensor"].permute(1, 0, 2),
+                ref_tensors["d_col_ref"].to(cfg["d_dtype"]),
+                scales_by_block(sfd_col_gpu),
+                scales_by_block(ref_tensors["sfd_col_ref"]),
+                ref_tensors["d_col_near_boundary"],
+                **tolerances,
+            )
         else:
             # Non-generate_sfd path
             if ref_tensors.get("d_ref") is not None:
