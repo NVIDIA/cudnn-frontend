@@ -86,6 +86,25 @@ def _require_storage_alignment(tensor: torch.Tensor, alignment: int, name: str) 
         raise ValueError(f"{name} data pointer must be {alignment}-byte aligned, " f"got address modulo {alignment} = {remainder}")
 
 
+def _lazy_negative_view_error(name: str) -> str:
+    return (
+        f"{name} is a lazy negative view (Tensor.is_neg()): its storage holds the negation of its values, and the kernel "
+        "reads and writes storage. Pass a tensor without the bit; resolve_neg() resolves an input"
+    )
+
+
+def _require_stored_values(tensor: torch.Tensor, name: str) -> None:
+    """Turn a lazy negative view away.
+
+    Such a view has the shape, the strides and the address of the tensor it
+    views, so every layout check passes it, and no operand of the kernel
+    carries its sign.
+    """
+
+    if tensor.is_neg():
+        raise ValueError(_lazy_negative_view_error(name))
+
+
 def _packed_num_sequences(cu_seqlens: torch.Tensor, total_tokens: int) -> int:
     """Return the runtime packed N; compiled plans do not specialize on it."""
 
@@ -178,6 +197,11 @@ class CausalConv1dBulkFwdSm100(APIBase):
 
     An optional contiguous BF16 ``bias[D]`` is added before SiLU.  The operation
     remains inference-only until the matching backward primitive exists.
+
+    The kernel reads and writes storage.  A lazy negative view
+    (``Tensor.is_neg()``) of any operand stores the negation of its values, so
+    it is rejected with ``ValueError``: a sample by ``check_support()``, a
+    tensor of a call by every ``execute()``.
     """
 
     def __init__(
@@ -223,7 +247,10 @@ class CausalConv1dBulkFwdSm100(APIBase):
         # CuTe during compilation.
         # Metadata-only samples have no pointer to validate. Defer their
         # alignment check to the live tensors passed to execute().
+        # The lazy negative bit is not layout either: note a sample that
+        # carries it for check_support(); execute() asks the live tensors.
         self._sample_alignment_remainders = {}
+        self._sample_negative_views = []
         for name, sample, alignment in (
             ("X", sample_x, 16),
             ("Weight", sample_weight, 16),
@@ -236,6 +263,8 @@ class CausalConv1dBulkFwdSm100(APIBase):
             data_ptr = getattr(sample, "data_ptr", None)
             if callable(data_ptr):
                 self._sample_alignment_remainders[name] = data_ptr() % alignment
+            if isinstance(sample, torch.Tensor) and sample.is_neg():
+                self._sample_negative_views.append(name)
 
         self.batch_size = None
         self.sample_sequence_length = None
@@ -387,6 +416,8 @@ class CausalConv1dBulkFwdSm100(APIBase):
                 remainder != 0,
                 f"{name} data pointer must be {alignment}-byte aligned, " f"got address modulo {alignment} = {remainder}",
             )
+        for name in self._sample_negative_views:
+            self._value_error_if(True, _lazy_negative_view_error(name))
 
         descs = [
             ("X", self.x_desc),
@@ -615,6 +646,8 @@ class CausalConv1dBulkFwdSm100(APIBase):
         ):
             if tensor is not None:
                 _require_storage_alignment(tensor, alignment, name)
+                # Asked on every call, a reused object included: the bit belongs to the tensor of the call, not to the plan.
+                _require_stored_values(tensor, name)
 
         grad_inputs = [x_tensor, weight_tensor]
         if bias_tensor is not None:

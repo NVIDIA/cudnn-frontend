@@ -596,6 +596,40 @@ def test_class_compiled_for_a_row_pitch_serves_that_pitch_only():
         api.execute(x_tensor=pitched, weight_tensor=weight, output_tensor=pitched_output)
 
 
+@torch.no_grad()
+def test_lazy_negative_view_of_rows_at_a_pitch_is_turned_away_before_launch():
+    """The kernel reads storage, and a lazy negative view (``Tensor.is_neg()``) stores the negation of its values behind the
+    layout, the pitch and the alignment of the rows it views: the cached plan of those rows declines it, and the operation
+    keeps it off the route."""
+
+    wrapper = _load_wrapper()
+    from cudnn._causal_conv1d_arch import uses_vec8_schedule
+    from cudnn.ops.causal_conv1d import _can_route_causal_conv1d_bulk, causal_conv1d
+
+    torch.manual_seed(20261230)
+    batch, tokens, channels, pitch = 2, 9, 264, 272
+    values = torch.randn(batch, tokens, channels, device="cuda", dtype=torch.bfloat16)
+    pitched, _ = _rows_at_a_pitch(values, pitch)
+    weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
+    # The scalar schedule declines the pitched layout itself; contiguous rows hold the rule there.
+    rows = pitched if uses_vec8_schedule(torch.cuda.get_device_capability(), channels) else values
+    negative = torch._neg_view(rows)
+    assert negative.is_neg() and negative.data_ptr() == rows.data_ptr() and negative.stride() == rows.stride()
+
+    before = wrapper(rows, weight)["output_tensor"]
+    with pytest.raises(ValueError, match="X is a lazy negative view"):
+        wrapper(negative, weight)
+    with pytest.raises(ValueError, match="Weight is a lazy negative view"):
+        wrapper(rows, torch._neg_view(weight))
+    _assert_state_bits_equal(wrapper(rows, weight)["output_tensor"], before)
+
+    assert _can_route_causal_conv1d_bulk(rows.transpose(1, 2), weight, None, None, "silu")
+    assert not _can_route_causal_conv1d_bulk(negative.transpose(1, 2), weight, None, None, "silu")
+    assert not _can_route_causal_conv1d_bulk(rows.transpose(1, 2), torch._neg_view(weight), None, None, "silu")
+    with pytest.raises(NotImplementedError, match="cannot execute this stateful causal_conv1d call"):
+        causal_conv1d(negative.transpose(1, 2), weight, None, "silu", return_final_states=True)
+
+
 def _tensor_work_of(call):
     """Names of the tensor operations ``call`` runs that are not views: each allocates, or writes and so launches on the device."""
 

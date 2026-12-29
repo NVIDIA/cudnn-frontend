@@ -39,6 +39,12 @@ only. A call that needs gradients, and every other non-contiguous layout, is
 not taken by the optimized route: a stateful or packed call then declines with
 `NotImplementedError`, and a plain call uses the cuDNN library's primitive.
 
+The optimized route reads and writes storage. A lazy negative view
+(`Tensor.is_neg()`) stores the negation of its values behind the layout of the
+tensor it views, so a call whose `x`, `weight`, `bias` or `cu_seqlens` is such
+a view is not taken by the optimized route either, contiguous or at a pitch:
+it is served or declined as described above.
+
 ```python
 from cudnn.ops import causal_conv1d
 

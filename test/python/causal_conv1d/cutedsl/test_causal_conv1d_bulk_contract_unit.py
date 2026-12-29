@@ -652,17 +652,12 @@ class _OnDevice(torch.Tensor):
     is_cuda = True
 
 
-@pytest.mark.cpu_only_test
-@pytest.mark.L0
-def test_wrapper_launches_on_pitched_rows_where_they_stand(monkeypatch):
-    """The wrapper hands pitched rows on as they are: their object carries the pitch and the kernel is given their storage."""
+def _scripted_wrapper(monkeypatch):
+    """The wrapper on a host with an empty object cache: the compilations it asks for and the launches it makes are recorded."""
 
     _, api_class, wrapper = _load_private_backend()
     import cudnn.causal_conv1d_bulk_sm100.api as api_module
 
-    batch, tokens, channels, pitch = 2, 24, 64, 72
-    x = _pitched_rows(batch, tokens, channels, pitch).as_subclass(_OnDevice)
-    weight = torch.zeros(channels, 4, dtype=torch.bfloat16)
     compiled, launches = [], []
 
     def compile_recorder(kernel, fake_x, *operands, **kwargs):
@@ -680,6 +675,18 @@ def test_wrapper_launches_on_pitched_rows_where_they_stand(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
     monkeypatch.setattr(torch.cuda, "device", _NoDeviceScope)
+    return wrapper, api_module, compiled, launches
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_wrapper_launches_on_pitched_rows_where_they_stand(monkeypatch):
+    """The wrapper hands pitched rows on as they are: their object carries the pitch and the kernel is given their storage."""
+
+    wrapper, api_module, compiled, launches = _scripted_wrapper(monkeypatch)
+    batch, tokens, channels, pitch = 2, 24, 64, 72
+    x = _pitched_rows(batch, tokens, channels, pitch).as_subclass(_OnDevice)
+    weight = torch.zeros(channels, 4, dtype=torch.bfloat16)
 
     result = wrapper(x, weight, current_stream=object())
 
@@ -699,6 +706,115 @@ def test_wrapper_launches_on_pitched_rows_where_they_stand(monkeypatch):
     assert compiled == [(pitch, 1), (channels, 1)]
     assert [launched[0].data_ptr() for launched in launches] == [x.data_ptr(), contiguous.data_ptr(), x.data_ptr()]
     assert [api.x_row_pitch for api in api_module._API_CACHE.values()] == [channels, pitch]
+
+
+def _negative_view(tensor):
+    """The lazy negative view of ``tensor`` (``Tensor.is_neg()``): its storage, layout and address; its values are their negation."""
+
+    view = torch._neg_view(tensor)
+    assert view.is_neg() and view.data_ptr() == tensor.data_ptr() and view.stride() == tensor.stride()
+    return view
+
+
+_EXECUTE_KEYWORD = {
+    "x-pitched": "x_tensor",
+    "x-contiguous": "x_tensor",
+    "weight": "weight_tensor",
+    "bias": "bias_tensor",
+    "cu_seqlens": "cu_seqlens_tensor",
+    "initial-state": "initial_state_tensor",
+    "output": "output_tensor",
+    "final-state": "final_state_tensor",
+}
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("operand", sorted(_EXECUTE_KEYWORD))
+def test_one_plan_serves_stored_operands_and_turns_their_lazy_negative_views_away(monkeypatch, operand):
+    """The kernel reads and writes storage, and a lazy negative view stores the negation of its values. Such a view has the
+    layout, the pitch and the alignment of the tensor it views, so the plan's layout checks pass it: ``execute`` asks each call."""
+
+    batch, tokens, channels = 1, 24, 64
+    x = _pitched_rows(batch, tokens, channels, channels if operand == "x-contiguous" else 72)
+    sequences = 2 if operand == "cu_seqlens" else batch
+    optional = {
+        "bias_tensor": torch.zeros(channels, dtype=torch.bfloat16),
+        "initial_state_tensor": torch.zeros(sequences, channels, 4, dtype=torch.bfloat16),
+        "final_state_tensor": torch.zeros(sequences, channels, 4, dtype=torch.bfloat16),
+    }
+    if operand == "cu_seqlens":
+        optional["cu_seqlens_tensor"] = torch.tensor([0, 10, tokens], dtype=torch.int32)
+    samples = {"sample_" + keyword[: -len("_tensor")]: tensor for keyword, tensor in optional.items()}
+    api, weight, output = _supported_entry(monkeypatch, x, **samples)
+    assert api.check_support()
+    launches = _launch_recorder(monkeypatch, api)
+    stored = {"x_tensor": x, "weight_tensor": weight, "output_tensor": output, **optional}
+
+    api.execute(current_stream=object(), **stored)
+    assert len(launches) == 1
+
+    keyword = _EXECUTE_KEYWORD[operand]
+    with pytest.raises(ValueError, match="is a lazy negative view"):
+        api.execute(current_stream=object(), **{**stored, keyword: _negative_view(stored[keyword])})
+    assert len(launches) == 1
+
+    # The same plan goes on serving the stored operands.
+    api.execute(current_stream=object(), **stored)
+    assert len(launches) == 2
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("sample", ["sample_x", "sample_bias", "sample_initial_state"])
+def test_support_declines_a_sample_that_is_a_lazy_negative_view(monkeypatch, sample):
+    """A sample is described by its layout alone, which a lazy negative view shares with its storage: the bit is asked before compilation."""
+
+    batch, tokens, channels = 1, 24, 64
+    x = _pitched_rows(batch, tokens, channels, 72)
+    samples = {
+        "sample_bias": torch.zeros(channels, dtype=torch.bfloat16),
+        "sample_initial_state": torch.zeros(batch, channels, 4, dtype=torch.bfloat16),
+    }
+    if sample == "sample_x":
+        x = _negative_view(x)
+    else:
+        samples[sample] = _negative_view(samples[sample])
+    api, _, _ = _supported_entry(monkeypatch, x, **samples)
+
+    with pytest.raises(ValueError, match="is a lazy negative view"):
+        api.check_support()
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_wrapper_turns_a_lazy_negative_view_away_on_a_cached_plan_and_before_a_compilation(monkeypatch):
+    """A lazy negative view of pitched rows asks for the cached object of the rows it views: that object declines it, with no
+    launch. Where no object exists yet, the view is declined before one is compiled, and none is kept."""
+
+    wrapper, api_module, compiled, launches = _scripted_wrapper(monkeypatch)
+    batch, tokens, channels, pitch = 2, 24, 64, 72
+    x = _pitched_rows(batch, tokens, channels, pitch).as_subclass(_OnDevice)
+    negative = _negative_view(x)
+    weight = torch.zeros(channels, 4, dtype=torch.bfloat16)
+    assert api_module._cache_key(negative, weight, None, None, None, False) == api_module._cache_key(x, weight, None, None, None, False)
+
+    with pytest.raises(ValueError, match="X is a lazy negative view"):
+        wrapper(negative, weight, current_stream=object())
+    assert compiled == [] and launches == [] and len(api_module._API_CACHE) == 0
+
+    wrapper(x, weight, current_stream=object())
+    assert compiled == [(pitch, 1)] and len(launches) == 1
+
+    with pytest.raises(ValueError, match="X is a lazy negative view"):
+        wrapper(negative, weight, current_stream=object())
+    with pytest.raises(ValueError, match="Weight is a lazy negative view"):
+        wrapper(x, _negative_view(weight), current_stream=object())
+    assert compiled == [(pitch, 1)] and len(launches) == 1 and len(api_module._API_CACHE) == 1
+
+    wrapper(x, weight, current_stream=object())
+    assert compiled == [(pitch, 1)]
+    assert [launched[0].data_ptr() for launched in launches] == [x.data_ptr(), x.data_ptr()]
 
 
 @pytest.mark.cpu_only_test
