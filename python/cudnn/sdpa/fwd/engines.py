@@ -4813,6 +4813,9 @@ def _sm107_half_specs():
                 score_sum_exp=name == _sm107_small_half.MULTI_Q,
                 score_stats_d_shapes=base.score_stats_d_shapes if name == _sm107_small_half.MULTI_Q else None,
                 split_kv_supported=name != _sm107_small_half.BATCH_PAIR,
+                # The native multi-Q body derives a device-resident attn_scale's sign per role; the shared SM100 single-Q
+                # body reads one at any sign too.
+                device_scale=name in (_sm107_small_half.MULTI_Q, _sm107_shared_half.SINGLE_Q),
                 **({"d_pad_multiple": 8, "d_envelope_floors": ()} if name in body_shapes else {}),
             ),
             partial(
@@ -4857,6 +4860,7 @@ def _sm107_bi_spec():
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
         key_mask=True,
         key_mask_thd=True,
         # The TMA-LDG warp gathers pages below one TMA box with cp.async (D64 / D128, FP16 / BF16 K/V).

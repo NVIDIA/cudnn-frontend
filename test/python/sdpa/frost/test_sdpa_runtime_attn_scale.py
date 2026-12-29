@@ -303,6 +303,7 @@ DEVICE_SCALE_ROWS = (
     ("sdpa_fwd_sm100_d256_lookahead", (100, 103), 256),
     ("sdpa_fwd_sm90_f16_three_wg", (90,), 128),
     ("sdpa_fwd_sm90_f16_three_wg", (90,), 256),
+    ("sdpa_fwd_sm107_d128_multi_q", (107,), 128),
 )
 
 
@@ -353,6 +354,7 @@ DENSE_ROWS = (
     + tuple(("sdpa_fwd_sm120_f16_general", (120, 121), f, 128) for f in ("padded", "sink", "stats_log2"))
     + tuple(("sdpa_fwd_sm90_f16_three_wg", (90,), f, 128) for f in ("padded", "sink", "stats_log2"))
     + (("sdpa_fwd_sm90_f16_three_wg", (90,), "padded", 256),)
+    + tuple(("sdpa_fwd_sm107_d128_multi_q", (107,), f, 128) for f in ("padded", "sink", "score_outputs", "stats_log2"))
 )
 
 
@@ -499,6 +501,9 @@ def test_device_resident_scale_rows():
         assert not rows[name].capabilities.device_scale, name
     assert not rows["sdpa_fwd_sm100_bi_multi_q"].capabilities.device_scale
     assert rows["sdpa_fwd_sm100_d256_lookahead"].capabilities.device_scale
+    assert rows["sdpa_fwd_sm107_d128_multi_q"].capabilities.device_scale
+    assert rows["sdpa_fwd_sm107_shared_single_q"].capabilities.device_scale
+    assert not rows["sdpa_fwd_sm107_bi"].capabilities.device_scale
     # The batch-invariant placement derived from the lookahead row keeps a build-time scale.
     bi_lookahead = rows["sdpa_fwd_sm100_bi_lookahead"].capabilities
     assert not bi_lookahead.device_scale
@@ -524,6 +529,9 @@ PAGED_ROWS = {
     "sdpa_fwd_sm90_f16_three_wg": ((90,), 128, "sdpa-fwd-sm90-three-wg", ("decode", "mtp", "prefill"), False),
     # Exact D64 reaches the three-warpgroup body over paged K/V (FlashInfer's D64 batch prefill).
     "sdpa_fwd_sm90_f16_three_wg@d64": ((90,), 64, "sdpa-fwd-sm90-three-wg-d64", ("decode", "prefill"), False),
+    "sdpa_fwd_sm107_d128_multi_q": ((107,), 128, "sdpa-fwd-sm107-multi-q", ("decode", "mtp", "prefill"), False),
+    # The SM100 D128 single-Q body as Rubin loads it for paged MTP.
+    "sdpa_fwd_sm107_shared_single_q": ((107,), 128, "sdpa-fwd-sm107-shared-single-q", ("mtp",), False),
 }
 
 
@@ -690,6 +698,9 @@ def test_paged_thd_device_scale(row, case_id):
         ("sdpa_fwd_sm100_d256_lookahead", "prefill", -0.0625),
         ("sdpa_fwd_sm90_f16_three_wg", "decode", -(128**-0.5)),
         ("sdpa_fwd_sm90_f16_three_wg@d64", "prefill", 0.0),
+        ("sdpa_fwd_sm107_d128_multi_q", "mtp", -(128**-0.5)),
+        ("sdpa_fwd_sm107_d128_multi_q", "prefill", 0.0),
+        ("sdpa_fwd_sm107_shared_single_q", "mtp", -(128**-0.5)),
     ],
     ids=[
         "single_q-decode-negative",
@@ -700,6 +711,9 @@ def test_paged_thd_device_scale(row, case_id):
         "lookahead-prefill-negative",
         "three_wg-decode-negative",
         "three_wg-d64-prefill-zero",
+        "sm107-multi_q-mtp-negative",
+        "sm107-multi_q-prefill-zero",
+        "sm107-shared-single_q-mtp-negative",
     ],
 )
 def test_paged_thd_device_scale_determinism(row, case_id, scale):
