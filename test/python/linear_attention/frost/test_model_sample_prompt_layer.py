@@ -37,7 +37,9 @@ between them.  The cells of that block are in ``test_model_sample_qwen_dense``.
 The cells run where the row serves: the run reads that from the sample's own table.  Elsewhere they skip by the run's
 own line -- uncovered there, not passing."""
 
+import importlib.util
 import re
+import sys
 
 import pytest
 
@@ -211,6 +213,19 @@ def _case(out, sequences, calls):
     return lines[start], body, named
 
 
+def _conv_kernels():
+    """The census's pattern for the conv's kernels, which names whichever kernels the operation's route launches."""
+
+    spec = importlib.util.spec_from_file_location("_model_samples_census", area.MODELS / "model_samples" / "census.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # a dataclass resolves its module while the file runs
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[spec.name]
+    return dict(module.FAMILIES)["causal_conv1d"]
+
+
 def _kernel_line_counts_the_plan(body, line):
     """The kernel line of a case counts every call the plan of its traced pass names, and no other count holds: one call
     a linear-attention layer for each block of that plan that is an operation with an engine of its own -- the block
@@ -274,7 +289,9 @@ def _a_pass_holds(out, sequences, calls):
         assert (several in kernels[0]) == other, f"the block's kernels of a call in the order of its row, where it serves: {kernels[0]}"
         launched = [each for each in body if each.startswith(f"    {BLOCK} (layer") and ": its 2 operations with an engine of their own launched " in each]
         assert launched, "the kernels of the conv and of the recurrence are named and counted"
-        assert any("causal_conv1d_bulk" in each for each in body if each.startswith("      ")), "a kernel of the conv, by its name"
+        conv_kernels = _conv_kernels()
+        named_kernels = [each.split("'")[1] for each in body if each.startswith("      ") and each.count("'") >= 2]
+        assert any(conv_kernels.search(name) for name in named_kernels), "a kernel of the conv, by its name"
     return (
         f"{' + '.join(str(tokens) for tokens in calls)} tokens: conv 0 of {conv.group(2)} outside its band ({conv.group(3)} % the bytes of the conv with one "
         f"rounding); rms ratios {ratios[0]:.2e} (rows), {ratios[1]:.2e} (state); gated norm 0 of {normed.group(2)} beyond one unit; codes the static rule's; "
@@ -357,7 +374,7 @@ def _made_up_run(sequences, calls, other):
         f"  kernels, a pass   of a prompt pass: a made-up count{SEVERAL if other else ''}; {RECURRENT} of {RECURRENT} calls of an operation with an engine "
         "of its own launched its kernels    PASS",
         f"    {BLOCK} (layer 0): its 2 operations with an engine of their own launched 2 kernels of cuDNN Frontend a call (printed, not gated)",
-        "      1 x 'a_made_up_causal_conv1d_bulk_kernel'",
+        "      1 x 'a_made_up_causal_conv1d_bulk_fwd_kernel'",
         f"[layer] case engines: the plan of its first pass has 1 blocks with an engine of their own ({BLOCK})",
         "[layer] case end (0 s, not a time of the pass)",
     ]

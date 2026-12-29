@@ -3122,12 +3122,12 @@ def _sm100_nonpaged_thd_pack_first(caps: Capabilities, facts) -> bool:
 
 
 def _sm100_paged_thd_d64_decode_split(caps: Capabilities, facts, pack_g: int, cga: Optional[int]) -> bool:
-    """Paged mask-free half THD D64 at one query row on cc 10.0, on the unpacked set (one CTA per query head and sequence) over the
-    packed THD split host: its KV walk splits on the single-Q decode model (_SM100_DECODE_SPLIT) where the launch leaves SMs idle
+    """Paged mask-free half THD D64 at one query row on cc 10.0 / 10.3, on the unpacked set (one CTA per query head and sequence) over
+    the packed THD split host: its KV walk splits on the single-Q decode model (_SM100_DECODE_SPLIT) where the launch leaves SMs idle
     or a part-filled last wave, scoring the wave-filling odd splits too (_SM100_PAGED_THD_D64_DECODE_ODD_SPLITS)."""
     return (
         _sm100_f16(caps, facts)
-        and tuple(facts.device_cc or ()) == (10, 0)
+        and tuple(facts.device_cc or ()) in ((10, 0), (10, 3))
         and facts.thd
         and facts.has_paged_kv
         and (facts.d_qk, facts.d_v) == (64, 64)

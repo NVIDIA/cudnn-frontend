@@ -682,8 +682,12 @@ def test_zero_tensor_with_the_layout_of_rows_at_a_pitch_is_turned_away_before_la
     assert not _can_route_causal_conv1d_bulk(stored_zeros, weight, bias, None, "silu")
     if getattr(cudnn, "causal_conv1d_forward", None) is None:
         pytest.skip("the entry and the route turned the zero tensor away; the plain call needs the library primitive's binding")
+    semantic = sys.modules["cudnn.ops.causal_conv1d"]
     try:
-        expected = causal_conv1d(stored_zeros, weight, bias, "silu")
+        with monkeypatch.context() as without_se:
+            # ``auto`` would send stored NCW zeros to SE; the reference is the library primitive's result.
+            without_se.setattr(semantic, "_try_causal_conv1d_se_dense", lambda *args, **kwargs: None)
+            expected = causal_conv1d(stored_zeros, weight, bias, "silu")
     except NotImplementedError as declined:
         pytest.skip(f"the entry and the route turned the zero tensor away; the plain call's library primitive is not served here: {declined}")
     assert _get_causal_conv1d_last_route() == "generic-cudnn"
@@ -720,17 +724,24 @@ def _tensor_work_of(call):
     ],
 )
 @torch.no_grad()
-def test_token_rows_at_a_pitch_run_where_they_stand(mode, batch, tokens, channels, pitch) -> None:
+def test_token_rows_at_a_pitch_run_where_they_stand(monkeypatch, mode, batch, tokens, channels, pitch) -> None:
     """Token rows that stand in a wider buffer take the inference route with no copy before or behind the convolution: every
     byte of the result equals the call on a contiguous copy of the rows, and both calls run the same tensor operations."""
 
     _load_wrapper()
+    import importlib
+
     from cudnn._causal_conv1d_arch import uses_vec8_schedule
     from cudnn.ops.causal_conv1d import (
         _can_route_causal_conv1d_bulk,
         _get_causal_conv1d_last_route,
         causal_conv1d,
     )
+
+    # The contiguous call checks the native route; ``auto`` would send it to SE.
+    semantic = importlib.import_module("cudnn.ops.causal_conv1d")
+    monkeypatch.setattr(semantic, "_try_causal_conv1d_se", lambda *args, **kwargs: None)
+    monkeypatch.setattr(semantic, "_try_causal_conv1d_se_dense", lambda *args, **kwargs: None)
 
     generator = torch.Generator(device="cuda").manual_seed(20261228 + pitch + tokens)
     slab = torch.randn((batch, tokens, pitch), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25

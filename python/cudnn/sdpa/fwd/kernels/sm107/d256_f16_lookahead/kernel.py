@@ -206,6 +206,8 @@ if CFG.DTYPE_O != CFG.DTYPE_QKV:
     raise NotImplementedError(f"prefill_sdpa_d256_f16: DTYPE_O={CFG.DTYPE_O} != DTYPE_QKV=" f"{CFG.DTYPE_QKV} not yet supported.")
 OUT_STORAGE_DTYPE = STORAGE_DTYPE
 MIXED_FP8_KV = PARAMS.dtype_kv in (0, 1)
+# compile(has_device_scale=True) takes a device attn_scale of any sign (the adapter reads this flag).
+DEVICE_SCALE_SIGN = True
 KV_STORAGE_DTYPE = (cutlass.Float8E4M3FN if PARAMS.dtype_kv == 0 else cutlass.Float8E5M2) if MIXED_FP8_KV else STORAGE_DTYPE
 from cudnn.sdpa.fwd.kernels._mixed_kv import convert_fp8_smem_tile
 
@@ -237,6 +239,9 @@ _FUSED_SHIFT_CVT = False
 
 
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
+    runtime_scale_log2_magnitude,
+    runtime_scale_negate_bit,
+    runtime_scale_q_col,
     sdpa_gate_tensor,
     sdpa_operand_tensors,
     make_split_helpers,
@@ -446,7 +451,13 @@ def _kernel(
     block_table_v_tensor: Optional[cute.Tensor] = None,
     paged_hnd: cutlass.Constexpr[bool] = False,
     paged_v_hnd: cutlass.Constexpr[bool] = False,
+    # A device-resident FP32 attn_scale (APPENDED; None folds the load and the sign derivation out): the host passes log2(e)
+    # as scale_softmax_log2. Each role derives its part of the loaded value's sign after its register reallocation: BMM1
+    # negates S for a negative value, the softmax runs at |scale|, and a zero value loads a zero Q tile at scale 1.
+    attn_scale_tensor: Optional[cute.Tensor] = None,
 ) -> None:
+    if cutlass.const_expr(attn_scale_tensor is not None):
+        scale_softmax_log2 = scale_softmax_log2 * cutlass.Float32(cutlass.make_array_view(attn_scale_tensor)[0])
 
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     tidx, _, _ = cute.arch.thread_idx()
@@ -702,7 +713,7 @@ def _kernel(
         _softmax_warp_group(
             seqlen_q=seqlen_q,
             seqlen_kv=seqlen_kv,
-            scale_log2=scale_softmax_log2,
+            scale_log2=(runtime_scale_log2_magnitude(scale_softmax_log2) if cutlass.const_expr(attn_scale_tensor is not None) else scale_softmax_log2),
             tmem_ptr_i32=tmem_ptr_i32,
             bars=bars,
             sched=sched,
@@ -761,6 +772,7 @@ def _kernel(
                     n_batch=n_batch,
                     mcast_mask=mcast_mask,
                     cta_in_pair=cta_in_pair,
+                    qk_negate_bit=(runtime_scale_negate_bit(scale_softmax_log2) if cutlass.const_expr(attn_scale_tensor is not None) else None),
                 )
             else:
                 _mma_warp_quiet(tmem_ptr_i32, bars)
@@ -781,6 +793,7 @@ def _kernel(
                 n_batch=n_batch,
                 mcast_mask=mcast_mask,
                 cta_in_pair=cta_in_pair,
+                qk_negate_bit=(runtime_scale_negate_bit(scale_softmax_log2) if cutlass.const_expr(attn_scale_tensor is not None) else None),
             )
 
     elif warp_idx == CFG.TMALDG_WARP_ID:
@@ -820,6 +833,7 @@ def _kernel(
             paged_v_hnd=paged_v_hnd,
             sKV_copy=sKV_copy,
             mb_kv_copy=mb_kv_copy,
+            q_col=(runtime_scale_q_col(scale_softmax_log2) if cutlass.const_expr(attn_scale_tensor is not None) else cutlass.Int32(0)),
         )
 
     elif warp_idx == CFG.TMASTG_WARP_ID:
@@ -1027,6 +1041,7 @@ def _tmaldg_warp_group(
     paged_v_hnd: cutlass.Constexpr[bool] = False,
     sKV_copy=None,
     mb_kv_copy=None,
+    q_col=0,
 ):
     """Qwen TMA-LDG warp — single Q load gated on mb_q_o_alias; fires
     mb_tmastg_go each tile (covers empty-mainloop branch)."""
@@ -1155,7 +1170,7 @@ def _tmaldg_warp_group(
                 bars.mb_q_full.arrive(n_bytes=qTmaTransactionBytes, pred=nvvm.elect_sync())
             tma_load_tile(
                 sQ[0],
-                tma_q(cutlass.Int32(0), head_idx, q_row_base + q_seq_off, tma_batch),
+                tma_q(q_col, head_idx, q_row_base + q_seq_off, tma_batch),
                 bars.mb_q_full.smem_ptr,
                 cta_group=CFG.CTA_MMA,
                 mcast_mask=tma_mcast_mask,
@@ -1451,6 +1466,7 @@ def _mma_warp_group(
     n_batch,
     mcast_mask,
     cta_in_pair,
+    qk_negate_bit=None,
 ):
     """Qwen MMA warp — Q*K(i+1) → S*V(i) lookahead stream order with
     prologue / mainloop (kv = lo..hi-2) / epilogue split."""
@@ -1469,6 +1485,8 @@ def _mma_warp_group(
         k_dim=1,
         a_negate=int(PARAMS.negate_scores),
     )
+    if cutlass.const_expr(qk_negate_bit is not None):
+        idesc_qk = idesc_qk ^ qk_negate_bit
     idesc_pv = prims.Tcgen05InstrDesc.build(
         c_dtype=cutlass.Float32,
         a_dtype=STORAGE_DTYPE,
@@ -2531,6 +2549,7 @@ def _host(
     paged_hnd: cutlass.Constexpr[bool] = False,
     paged_v_hnd: cutlass.Constexpr[bool] = False,
     table_v_strides=None,
+    attn_scale_ptr: Optional[cute.Pointer] = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """Host entry: device pointers, runtime extents and strides in, TMA encodes and launches out.
@@ -2736,6 +2755,7 @@ def _host(
         block_table_v_tensor=block_table_v_tensor,
         paged_hnd=paged_hnd,
         paged_v_hnd=paged_v_hnd,
+        attn_scale_tensor=(cute.make_tensor(attn_scale_ptr, cute.make_layout((1,), stride=(1,))) if cutlass.const_expr(attn_scale_ptr is not None) else None),
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
@@ -2760,6 +2780,7 @@ def compile(  # noqa: A001
     # == EPILOGUE_FUSION_SEAM(compile) ==
     # The gate is a MODULE specialization (TemplateParams.epilogue_gate -> CFG.EPILOGUE_GATE);
     # its strides are runtime host arguments, so nothing of it is in the compile key.
+    has_device_scale: bool = False,
 ) -> Callable:
     """Compile the host entry for one layout kind: every extent and stride is a runtime
     argument of the artifact (see ``_host``), so the key is only what specializes the
@@ -2775,6 +2796,9 @@ def compile(  # noqa: A001
             raise ValueError("physical origins require five Q/K/V/O/Stats specifications")
     if MIXED_FP8_KV and (d_qk, d_v) != (256, 256):
         raise ValueError("native mixed D256 requires exact D256/V256")
+    if has_device_scale and (MIXED_FP8_KV or IS_TF32 or PARAMS.negate_scores):
+        # The kernel derives a device scale's sign over a positive half-K/V template.
+        raise ValueError("a device attn_scale is wired on the positive FP16 / BF16 body")
     _cache_key = _template_key(globals(), locals(), "compile")
     if not (0 < d_qk <= CFG.TILE_K and 0 < d_v <= CFG.TILE_O):
         raise ValueError(f"envelope: need 0 < d_qk <= {CFG.TILE_K} and 0 < d_v <= {CFG.TILE_O}; got ({d_qk}, {d_v})")
@@ -2837,6 +2861,7 @@ def compile(  # noqa: A001
         n_pages=i32,
         paged_hnd=paged_hnd,
         paged_v_hnd=paged_v_hnd,
+        attn_scale_ptr=P(cutlass.Float32, 4) if has_device_scale else None,
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
         portable=True,

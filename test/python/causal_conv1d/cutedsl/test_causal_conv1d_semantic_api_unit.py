@@ -123,9 +123,10 @@ def test_dense_native_route_is_bdt_public_and_btd_zero_copy(monkeypatch):
 
     monkeypatch.setattr(module, "_can_route_causal_conv1d_bulk", lambda *args: True)
 
-    def run(x_btd, native_weight, bias, cu_seqlens):
+    def run(x_btd, native_weight, bias, cu_seqlens, forward_output=None):
         observed.update(x_btd=x_btd, weight=native_weight, bias=bias)
         assert cu_seqlens is None
+        assert forward_output is None  # inference runs native's own forward
         return torch.empty_like(x_btd)
 
     monkeypatch.setattr(module, "_run_causal_conv1d_bulk_backend", run)
@@ -336,6 +337,8 @@ def test_bulk_backend_inference_dispatch_includes_internal_state(monkeypatch):
             "final_state_tensor": kwargs["initial_state_tensor"].clone(),
         }
 
+    # The route imports ``autograd``, whose ``backward`` takes more from ``api`` than this stand-in has: load it first.
+    importlib.import_module("cudnn.causal_conv1d_bulk_sm100.autograd")
     fake_api = SimpleNamespace(causal_conv1d_bulk_fwd_wrapper_sm100=forward)
     monkeypatch.setitem(sys.modules, "cudnn.causal_conv1d_bulk_sm100.api", fake_api)
     with torch.no_grad():
@@ -513,8 +516,9 @@ def test_cu_seqlens_packed_route_returns_a_tensor_and_is_mutually_exclusive(
 
     monkeypatch.setattr(module, "_can_route_causal_conv1d_bulk", lambda *args: True)
 
-    def run(x_btd, native_weight, bias, native_cu_seqlens):
+    def run(x_btd, native_weight, bias, native_cu_seqlens, forward_output=None):
         observed.update(x_btd=x_btd, weight=native_weight, cu_seqlens=native_cu_seqlens)
+        assert forward_output is None  # inference runs native's own forward
         return output_btd
 
     monkeypatch.setattr(module, "_run_causal_conv1d_bulk_backend", run)
@@ -658,15 +662,24 @@ def test_route_check_takes_sm107_only_with_a_dsl_for_its_target(monkeypatch):
     assert asked == []
 
 
+def _without_se(monkeypatch, module):
+    """``auto`` asks SE first; these cases check the native and library routes behind it."""
+
+    monkeypatch.setattr(module, "_se_admits", lambda *args, **kwargs: False)
+    monkeypatch.setattr(module, "_try_causal_conv1d_se", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "_try_causal_conv1d_se_dense", lambda *args, **kwargs: None)
+
+
 def test_sm107_with_a_dsl_for_its_target_takes_the_native_route(monkeypatch):
     module = _ops_module()
     x, weight = _native_layout_operands()
     _device_with_dsl(monkeypatch, module, (10, 7), None)
+    _without_se(monkeypatch, module)
 
     def generic(*args):
         raise AssertionError("the generic route must not run")
 
-    monkeypatch.setattr(module, "_run_causal_conv1d_bulk_backend", lambda x_btd, native_weight, bias, cu_seqlens: torch.empty_like(x_btd))
+    monkeypatch.setattr(module, "_run_causal_conv1d_bulk_backend", lambda x_btd, native_weight, bias, cu_seqlens, forward_output=None: torch.empty_like(x_btd))
     monkeypatch.setattr(module.torch.ops.cudnn, "causal_conv1d_fwd_primitive", generic)
 
     output = module.causal_conv1d(x, weight, activation="silu")
@@ -679,6 +692,7 @@ def test_sm107_without_a_dsl_for_its_target_leaves_the_native_route(monkeypatch)
     x, weight = _native_layout_operands()
     expected = torch.empty_like(x)
     _device_with_dsl(monkeypatch, module, (10, 7), "an older compiler")
+    _without_se(monkeypatch, module)
 
     def native(*args, **kwargs):
         raise AssertionError("the native route must not run")
@@ -697,6 +711,24 @@ def test_sm107_without_a_dsl_for_its_target_leaves_the_native_route(monkeypatch)
     with pytest.raises(NotImplementedError, match="cannot execute this cu_seqlens-packed causal_conv1d call"):
         module.causal_conv1d(x, weight, activation="silu", cu_seqlens=torch.tensor([0, 2, 5], dtype=torch.int32))
     assert module._get_causal_conv1d_last_route() is None
+
+
+@pytest.mark.parametrize("target_error", [None, "an older compiler"])
+def test_dense_se_on_sm107_asks_the_dsl_target_before_it_runs(monkeypatch, target_error):
+    """Under torch.compile the kernel's own target check runs only at execution, so the route asks first."""
+
+    module = _ops_module()
+    x, weight = _native_layout_operands()
+    _device_with_dsl(monkeypatch, module, (10, 7), target_error)
+    from cudnn.causal_conv1d_se import dense
+
+    ran = []
+    monkeypatch.setattr(dense, "_tuned", lambda *args: True)
+    monkeypatch.setattr(dense, "dense_causal_conv1d", lambda *args: ran.append(args) or torch.empty_like(x))
+
+    result = module._try_causal_conv1d_se_dense(x, weight, None, "silu")
+    assert (result is None) == (target_error is not None)
+    assert len(ran) == (target_error is None)
 
 
 def _pitched_operands(batch=1, tokens=5, channels=16, pitch=24, column=0):
@@ -720,6 +752,8 @@ def _recording_backend(monkeypatch, seen):
         seen.append(result["output_tensor"])
         return result
 
+    # The route imports ``autograd``, whose ``backward`` takes more from ``api`` than this stand-in has: load it first.
+    importlib.import_module("cudnn.causal_conv1d_bulk_sm100.autograd")
     fake_api = SimpleNamespace(causal_conv1d_bulk_fwd_wrapper_sm100=forward)
     monkeypatch.setitem(sys.modules, "cudnn.causal_conv1d_bulk_sm100.api", fake_api)
 
@@ -782,6 +816,7 @@ def test_every_other_layout_stays_off_the_native_route(monkeypatch, case, batch)
         raise AssertionError(f"unhandled case {case}")
     expected = torch.empty_like(x)
     _device_with_dsl(monkeypatch, module, capability, None)
+    _without_se(monkeypatch, module)
 
     def native(*args, **kwargs):
         raise AssertionError("the native route must not run")
@@ -813,6 +848,61 @@ def test_pitched_rows_with_a_differentiable_initial_state_decline(monkeypatch):
         module.causal_conv1d(x, weight, activation="silu", initial_states=initial_states, return_final_states=True)
     assert seen == []
     assert module._get_causal_conv1d_last_route() is None
+
+
+@pytest.mark.parametrize("case", ["pitched", "pitched-training", "pitched-unaligned", "channel-last"])
+def test_dense_se_leaves_rows_at_a_pitch_to_the_native_route_that_reads_them_in_place(monkeypatch, case):
+    module = _ops_module()
+    if case == "channel-last":
+        x, weight = _native_layout_operands()
+    else:
+        x, weight = _pitched_operands(column=1 if case == "pitched-unaligned" else 0)
+    if case == "pitched-training":
+        weight.requires_grad_()
+    _device_with_dsl(monkeypatch, module, (10, 0), None)
+    from cudnn.causal_conv1d_se import dense
+
+    ran = []
+    monkeypatch.setattr(dense, "_tuned", lambda *args: True)
+    monkeypatch.setattr(dense, "dense_causal_conv1d", lambda *args: ran.append(args) or torch.empty_like(x))
+
+    result = module._try_causal_conv1d_se_dense(x, weight, None, "silu")
+    # Native takes pitched rows for inference only, from an aligned base; dense SE keeps every call native declines.
+    assert (result is None) == (case == "pitched")
+    assert len(ran) == (case != "pitched")
+
+
+@pytest.mark.parametrize("operand", ["x-negative", "x-zero", "weight-negative", "bias-zero", "initial-states-negative"])
+def test_lazy_operands_stay_off_se(monkeypatch, operand):
+    """SE hands its kernels storage, which holds neither a lazy negative view's values nor a zero tensor's."""
+
+    module = _ops_module()
+    x, weight = _native_layout_operands()
+    bias = torch.randn(8, dtype=torch.bfloat16).as_subclass(_OnDevice)
+    initial_states = torch.randn(1, 8, 3, dtype=torch.bfloat16)
+    if operand == "x-negative":
+        x = torch._neg_view(x)
+    elif operand == "x-zero":
+        x = torch._efficientzerotensor((1, 5, 8), dtype=torch.bfloat16).as_subclass(_OnDevice).transpose(1, 2)
+    elif operand == "weight-negative":
+        weight = torch._neg_view(weight)
+    elif operand == "bias-zero":
+        bias = torch._efficientzerotensor((8,), dtype=torch.bfloat16).as_subclass(_OnDevice)
+    else:
+        initial_states = torch._neg_view(initial_states)
+    assert any(t.is_neg() or t._is_zerotensor() for t in (x, weight, bias, initial_states))
+    _device_with_dsl(monkeypatch, module, (10, 0), None)
+    from cudnn.causal_conv1d_se import dense
+
+    ran = []
+    monkeypatch.setattr(dense, "_tuned", lambda *args: True)
+    monkeypatch.setattr(dense, "dense_causal_conv1d", lambda *args: ran.append(args) or torch.empty_like(x))
+    monkeypatch.setattr(module, "_se_packed_operands", lambda *args: ran.append(args))
+
+    if operand != "initial-states-negative":
+        assert module._try_causal_conv1d_se_dense(x, weight, bias, "silu") is None
+    assert module._try_causal_conv1d_se(x, weight, bias, "silu", None, initial_states, True, None) is None
+    assert ran == []
 
 
 def _zero_tensors_like(tensor):
@@ -858,6 +948,7 @@ def test_a_lazy_negative_view_stays_off_the_native_route(monkeypatch, operand):
         "cu_seqlens": torch.tensor([0, 2, 5], dtype=torch.int32).as_subclass(_OnDevice),
     }
     _device_with_dsl(monkeypatch, module, (10, 0), None)
+    _without_se(monkeypatch, module)
 
     def native(*args, **kwargs):
         raise AssertionError("the native route must not run")
@@ -916,6 +1007,7 @@ def test_pitched_rows_reach_the_backend_and_its_buffer_comes_back_without_a_copy
         x = torch.randn(2, tokens + 1, pitch).to(torch.bfloat16).as_subclass(_OnDevice)[:1, :tokens, :channels].transpose(1, 2)
         assert tuple(x.transpose(1, 2).stride()) == ((tokens + 1) * pitch, pitch, 1)
     _device_with_dsl(monkeypatch, module, (10, 0), None)
+    _without_se(monkeypatch, module)
     seen = []
     _recording_backend(monkeypatch, seen)
     keywords = {}
@@ -969,6 +1061,7 @@ def test_a_call_on_pitched_rows_does_the_tensor_work_of_the_contiguous_call(monk
     contiguous = pitched.transpose(1, 2).contiguous().as_subclass(_OnDevice).transpose(1, 2)
     assert contiguous.transpose(1, 2).is_contiguous() and not pitched.transpose(1, 2).is_contiguous()
     _device_with_dsl(monkeypatch, module, (10, 0), None)
+    _without_se(monkeypatch, module)
     _recording_backend(monkeypatch, [])
 
     def call(x):
