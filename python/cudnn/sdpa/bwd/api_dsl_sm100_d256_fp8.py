@@ -20,8 +20,17 @@ D256_FP8_CCS = ((10, 0), (10, 3))
 _D = 256
 
 
+# (Q/K/V/O, dO) payload dtypes: uniform E4M3, uniform E5M2, or HYBRID (E4M3 with an E5M2 dO).
+_PAYLOAD_DTYPES = (
+    (torch.float8_e4m3fn, torch.float8_e4m3fn),
+    (torch.float8_e5m2, torch.float8_e5m2),
+    (torch.float8_e4m3fn, torch.float8_e5m2),
+)
+_GRAD_DTYPES_D256 = _GRAD_DTYPES + (torch.float8_e5m2,)
+
+
 class SdpaBwdDslSm100D256Fp8(SdpaBwdDslSm100D192Fp8):
-    """D256 MHA/GQA with E4M3 inputs, unmasked or top-left causal."""
+    """D256 MHA/GQA with E4M3, E5M2 or HYBRID payloads, unmasked or top-left causal."""
 
     _NAME = "sdpa_bwd_sm100_d256_fp8"
 
@@ -61,10 +70,10 @@ class SdpaBwdDslSm100D256Fp8(SdpaBwdDslSm100D192Fp8):
             validate_accumulation_scale(d**-0.5 if self.scale_softmax is None else self.scale_softmax)
         except ValueError as error:
             require(False, str(error))
-        self.dtype = self.q_desc.dtype
-        require(self.dtype == torch.float8_e4m3fn, "Q/K/V/O/dO must be E4M3 payloads")
+        self.dtype, self.do_dtype = self.q_desc.dtype, self.do_desc.dtype
+        require((self.dtype, self.do_dtype) in _PAYLOAD_DTYPES, "Q/K/V/O/dO must be uniform E4M3 or E5M2, or E4M3 with an E5M2 dO")
         self.grad_dtype = self.dq_desc.dtype
-        require(self.grad_dtype in _GRAD_DTYPES, f"dQ/dK/dV dtype {self.grad_dtype} not in {_GRAD_DTYPES}")
+        require(self.grad_dtype in _GRAD_DTYPES_D256, f"dQ/dK/dV dtype {self.grad_dtype} not in {_GRAD_DTYPES_D256}")
         require(self.dk_desc.dtype == self.grad_dtype and self.dv_desc.dtype == self.grad_dtype, "dQ/dK/dV must share one dtype")
         for role in ROLES[:9]:
             desc = getattr(self, role + "_desc")
@@ -75,7 +84,7 @@ class SdpaBwdDslSm100D256Fp8(SdpaBwdDslSm100D192Fp8):
             kv_side = role in ("k", "v", "dk", "dv")
             s, heads = (sk, hk) if kv_side else (sq, h)
             expected = (b, heads, s, d)
-            want = self.grad_dtype if role in ("dq", "dk", "dv") else self.dtype
+            want = self.grad_dtype if role in ("dq", "dk", "dv") else self.do_dtype if role == "do" else self.dtype
             require(tuple(desc.shape) == expected and desc.dtype == want, f"{role} must have shape {expected} and dtype {want}")
             require(_same_geometry((desc.shape, desc.stride), (expected, (s * heads * d, d, heads * d, 1))), f"{role} must use compact BSHD storage")
         self.batch_size, self.h_q, self.h_kv = b, h, hk
@@ -129,6 +138,7 @@ class SdpaBwdDslSm100D256Fp8(SdpaBwdDslSm100D192Fp8):
         if self._prepared is not None:
             return
         grad = _convert_to_cutlass_data_type(self.grad_dtype)
+        fp8_dtypes = (_convert_to_cutlass_data_type(self.dtype), _convert_to_cutlass_data_type(self.do_dtype))
         b, hq, hk, sq, sk, d = self.batch_size, self.h_q, self.h_kv, self.s_q_max, self.s_k_max, self.head_dim_qk
         # A KV-side tail stays on the window mask (its trip count covers the partial tile); only a Q-side tail needs the residual mask.
         if self.is_causal or sq % 128 == 0:
@@ -137,10 +147,19 @@ class SdpaBwdDslSm100D256Fp8(SdpaBwdDslSm100D192Fp8):
             mt_dq, mt_dkdv = masks.MaskEnum.RESIDUAL_MASK, masks.MaskEnum.RESIDUAL_MASK_BWD
         store_bits = grad.width if sq == 1 else None
         dq_kernel = BlackwellFmhaBackwardDQ256(
-            grad, cutlass.Float32, (128, 128, d), False, mt_dq, is_persistent=False, online_ds_scale=False, store_num_bits_per_copy=store_bits, pertensor=True
+            grad,
+            cutlass.Float32,
+            (128, 128, d),
+            False,
+            mt_dq,
+            is_persistent=False,
+            online_ds_scale=False,
+            store_num_bits_per_copy=store_bits,
+            pertensor=True,
+            fp8_dtypes=fp8_dtypes,
         )
         dkdv_kernel = BlackwellFmhaBackwardDKDV256(
-            grad, cutlass.Float32, (128, 128, d), False, mt_dkdv, is_persistent=False, online_ds_scale=False, pertensor=True
+            grad, cutlass.Float32, (128, 128, d), False, mt_dkdv, is_persistent=False, online_ds_scale=False, pertensor=True, fp8_dtypes=fp8_dtypes
         )
         problem = (sq, sk, d, ((hq // hk, hk), b))
         geometry = self._view_geoms()
@@ -150,9 +169,9 @@ class SdpaBwdDslSm100D256Fp8(SdpaBwdDslSm100D192Fp8):
         major, minor = compute_capability(device)
         sm = major * 10 + minor
         requested = tuple(name in self.amax_requested for name in FP8_AMAX)
-        key = repr((self._NAME, problem, geometry, regions, self.is_causal, str(self.grad_dtype), sm, requested))
+        key = repr((self._NAME, problem, geometry, regions, self.is_causal, str(self.grad_dtype), sm, requested, str(self.dtype), str(self.do_dtype)))
         with torch.cuda.device(device):
-            entry = compile_host_pertensor(dq_kernel, dkdv_kernel, problem, geometry, regions, self.is_causal, grad, sm, requested, key)
+            entry = compile_host_pertensor(dq_kernel, dkdv_kernel, problem, geometry, regions, self.is_causal, grad, sm, requested, key, fp8_dtypes)
         fn = positional_entry(entry)
         if fn is None:
             raise NotImplementedError(f"{self._NAME} requires a positional tvm-ffi entry")

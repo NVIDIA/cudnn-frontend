@@ -89,8 +89,9 @@ decline a constant scale <= 0 at build, and FROST serves it; they reject a runti
 positive attention scale"), and the frontend raises the same `ValueError` from exactly that rejection. Earlier backends
 compute NaN or wrong values. The SM80 forward backend engines 1 and 8 serve any sign. Detector:
 `test_sdpa_backend_runtime_scale.py`. A device-resident `attn_scale` has no host value to check: on the forward
-backend engine 10 (cuDNN 9.30.0, SM100) a device value of zero or below gives NaN in O and Stats. FROST **20535**, **20532**
-([SM100](sm100.md#runtime-attn_scale)) and **20544**, **20537** ([SM120](sm120.md#runtime-attn_scale)) serve it at any sign.
+backend engine 10 (cuDNN 9.30.0, SM100) a device value of zero or below gives NaN in O and Stats. FROST **20535**, **20532**, **20519**
+([SM100](sm100.md#runtime-attn_scale)), **20544**, **20537** ([SM120](sm120.md#runtime-attn_scale)) and **20540**
+([SM90](sm90.md#runtime-attn_scale)) serve it at any sign.
 
 ## Compile target on a host with different GPUs
 

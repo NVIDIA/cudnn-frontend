@@ -386,7 +386,10 @@ def test_the_kernel_rows_of_a_step_as_rows_of_a_pass():
     # one row more behind the step's, asked for by name: the last kernel row once more, for the row counts above its own
     *as_they_were, more = configs._step_rows("mlp.gate_up", beyond=most)
     assert [row.rows for row in as_they_were] == [row.rows for row in tiles] and more.rows == (widest + 1, most)
-    assert dataclasses.replace(more, rows=tiles[-1].rows, serves=tiles[-1].serves) == tiles[-1], "the step's last row in every other field: its form, its band"
+    assert more.interim and not any(row.interim for row in as_they_were), "the one row more says of itself that it stands in"
+    assert (
+        dataclasses.replace(more, rows=tiles[-1].rows, serves=tiles[-1].serves, interim=False) == tiles[-1]
+    ), "the step's last row in every other field: its form, its band"
     assert more.serves == f"rows {widest + 1}-{most:,} of 2-{most:,}, one launch" and all(row.serves.endswith(f" of 2-{most:,}") for row in as_they_were)
     assert [
         dataclasses.replace(row, serves=of_step.serves) for row, of_step in zip(as_they_were, tiles)
@@ -407,18 +410,22 @@ def test_the_kernel_rows_of_a_step_as_rows_of_a_pass():
 @pytest.mark.L0
 def test_the_prompt_plan_its_table_and_its_keys():
     """The prompt pass of a model as a plan sees it (``QwenDense.pass_model()``): a provider table of its own, resolved on stated
-    facts in every stack and for every GPU class to the same rows but two; every block has a reference chain but the
-    lookup and the token choice, named as one on its row, and it is the block's last row; the two provider keys a
-    pass added to the closed list; 421 block calls at the published 64 layers, where a decode step has 485; the rows
-    of every call; and the table rendered from the data.  The rows above a chain are kernel rows, on compute
-    capability 10.0 alone: that of the linear-attention block in the provider stacks (its own tests are
-    ``test_model_samples_prompt_op.py``), those of the two projections of a linear-attention layer -- the
-    out-projection in the stack ``native``, the in-projection in ``native`` and ``fe-entries`` up to 32 rows (their own
-    tests are ``test_model_samples_prompt_projections.py``) -- and the two of the block that serves the attention
-    layer, one sequence and four in the two checked stacks (``test_model_samples_prompt_block.py``) -- and the decode
-    step's row of the add + RMSNorm + quantise entry, which serves the stacks of that row there
-    (``test_model_samples_prompt_norm.py``); everywhere else the plan is the chains' alone.  The model's own table and
-    its calls are as they were."""
+    facts in every stack and for every GPU class; every block has a reference chain but the lookup and the token
+    choice, named as one on its row, and it is the block's last row; the two provider keys a pass added to the closed
+    list; 421 block calls at the published 64 layers, where a decode step has 485; the rows of every call; and the
+    table rendered from the data.  The rows above a chain are kernel rows, on compute capability 10.0 alone, and which
+    of them serves follows the stack, the sequence count and the rows of the pass: the two of the linear-attention
+    block in the provider stacks (``test_model_samples_prompt_op.py``); those of the two projections of a
+    linear-attention layer -- the decode step's row in front of the graph's first row count (the out-projection's in
+    the stack ``native`` alone), the graph from there on in ``native`` and ``fe-entries``
+    (``test_model_samples_prompt_projections.py``, ``test_model_samples_prompt_graph_block.py``); the two of
+    the block that serves the attention layer, one sequence and four in the two checked stacks
+    (``test_model_samples_prompt_block.py``); the decode step's row of the add + RMSNorm + quantise entry, which
+    serves the stacks of that row there (``test_model_samples_prompt_norm.py``); and the decode step's rows of the MLP
+    and of the head -- the gate / up entry on the row of its token tile and on its interim row above them, the down
+    multiply, the quantise of the head's operand at one sequence, the head's multiply
+    (``test_model_samples_prompt_mlp_head.py``).  With those blocks overridden to their chains, and everywhere else,
+    the plan is the chains' alone.  The model's own table and its calls are as they were."""
     from model_samples import providers
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.providers import torch_ref

@@ -505,6 +505,9 @@ class SdpaGraphFacts:
     build_workspace_limit: Optional[int] = None
     # Name of the device the facts describe (cudnn._device.device_info, cuDeviceGetName); keys the per-part split models.
     device_name: Optional[str] = None
+    # Per-tensor FP8 backward only: E4M3 Q/K/V/O with an E5M2 dO, the node rounding dS to dO's dtype. ``uniform_dtype``
+    # is False for it, so a row serves this mix only by reading this fact.
+    fp8_hybrid: bool = False
 
     def __post_init__(self):
         # Facts built directly with batch_invariant=True (not by the analyzer) name the default class.
@@ -816,6 +819,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     # fold this into ``uniform_dtype`` (everything equals Q there).
     uniform_out = True
     grad_dtype = None
+    fp8_hybrid = False
     if _fp8_family:
         # FP8 in: O dtype is independent of the input; only K/V must match Q.
         # The per-tensor FP8 BACKWARD consumes O as an FP8 payload too (it
@@ -831,6 +835,11 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
             uniform_out = all(t.get_data_type() == o_dtype for t in (rec["dO_f16"], rec["dQ"], rec["dK"], rec["dV"]))
         elif is_fp8_bwd:
             grad_dtype = rec["dQ"].get_data_type() if rec["dQ"].get_data_type() in _KNOWN_DTYPES else None
+            fp8_hybrid = (
+                q_dtype == cudnn.data_type.FP8_E4M3
+                and all(t.get_data_type() == q_dtype for t in (k, v, o))
+                and rec["dO"].get_data_type() == cudnn.data_type.FP8_E5M2
+            )
             uniform_out = all(t.get_data_type() == grad_dtype for t in (rec["dK"], rec["dV"]))
     else:
         _uniform_ports = [k, v, o] + ([rec["dO"], rec["dQ"], rec["dK"], rec["dV"]] if is_backward else [])
@@ -1047,6 +1056,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         d_v=d_v,
         dtype=q_dtype,
         uniform_dtype=uniform,
+        fp8_hybrid=fp8_hybrid,
         kv_dtype=k.get_data_type() if k.get_data_type() == v.get_data_type() else None,
         uniform_qo_dtype=q_dtype == o_dtype,
         uniform_out_dtype=uniform_out,

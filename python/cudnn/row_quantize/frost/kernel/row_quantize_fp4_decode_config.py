@@ -17,11 +17,14 @@ The op, per block of sixteen consecutive elements of a row of a bf16 ``[rows, wi
 
 ``scale`` is the GLOBAL scale of the operand: one fp32 value, the reciprocal of the consuming multiply's static input scale.
 
-One thread block per row, ONE THREAD PER BLOCK of sixteen elements, so ``THREADS = width / 16`` threads in ``WARPS`` full warps.  A
-thread reads its own sixteen values and the shared ``scale``; nothing is reduced across threads.
+ONE THREAD PER BLOCK of sixteen elements.  Up to a width of 16384 a row is ONE thread block of ``width / 16`` threads; above it a
+row is TWO thread blocks of ``width / 32`` threads each (``ROW_CTAS``, derived from the width), the second one owning the blocks
+behind the first one's.  Either way ``THREADS`` threads in ``WARPS`` full warps, and each thread block owns whole scale atoms.  A
+thread reads its own sixteen values and the shared ``scale``; nothing is reduced across threads or thread blocks.
 
 WHAT CHANGES BYTES: the sixteen values of a block and the value of ``scale``.  ``WIDTH`` moves addresses only.  WHAT NEVER DOES: the
-row count, a row's position, the other rows, the other blocks of the row, ``PDL`` and ``PDL_RELEASE`` (control instructions).
+row count, a row's position, the other rows, the other blocks of the row, which thread block of its row a block belongs to, ``PDL``
+and ``PDL_RELEASE`` (control instructions).
 
 THE FORM IS IN THE KERNEL SYMBOL.  ``str(cfg)`` is a compact text (``w5120_wait_release``: the width and the launch arm); the DSL
 appends it to the kernel's name, so two forms never share a symbol and the form is readable inside the first 100 characters.
@@ -35,18 +38,25 @@ NAME = "the FP4 row quantization decode step"
 
 BLOCK = 16  # elements per block scale = elements per thread: two 128-bit loads of the bf16 row, one 64-bit store of its codes
 WARP = 32
-#: the structural limits of ``width``: full warps of one-block threads (a multiple of ``BLOCK x WARP``), at most 1024 threads.  Every
-#: such width is also whole scale atoms (four scale columns each): the scale buffer has no padded column.
+#: the structural limits of ``width``: full warps of one-block threads (a multiple of ``BLOCK x WARP``), at most ``MAX_THREADS``
+#: threads in a thread block and at most ``MAX_ROW_CTAS`` thread blocks a row.  A row wider than one thread block holds is split
+#: into two of equal size, so its width is a multiple of ``2 x WIDTH_STEP``: each thread block is full warps.  Every such width
+#: is also whole scale atoms (four scale columns each) per thread block: the scale buffer has no padded column, and the seam
+#: between the two thread blocks of a row sits on an atom boundary.
 WIDTH_STEP = BLOCK * WARP
-MAX_WIDTH = BLOCK * 1024
-#: the widths the entry serves.
-SERVED_WIDTH: Tuple[int, ...] = (5120,)
+MAX_THREADS = 1024
+MAX_ROW_CTAS = 2
+ONE_CTA_MAX_WIDTH = BLOCK * MAX_THREADS
+MAX_WIDTH = MAX_ROW_CTAS * ONE_CTA_MAX_WIDTH
+#: the widths the entry serves (per compute capability: the entry's ``WIDTH_CC``).
+SERVED_WIDTH: Tuple[int, ...] = (5120, 17408)
 #: the served row ceiling per call: the rows of one prompt of 8192 tokens (a row per token; the ceiling of the add + RMSNorm +
 #: quantize decode step), so a decode step's row counts and a prompt's are served by the one compiled kernel.  More rows than one
-#: scheduling wave holds on every served part: one wave holds ``CTAS_PER_SM`` x the SM count rows.
+#: scheduling wave holds on every served part: one wave holds ``CTAS_PER_SM`` x the SM count thread blocks, ``ROW_CTAS`` of them
+#: a row.
 MAX_ROWS = 8192
-#: the element index ``row x width + column`` is a signed 32-bit value: ``MAX_ROWS x MAX_WIDTH`` stays below it (an invariant of these
-#: constants, never a decline of a call).
+#: the element index ``row x width + column`` is a signed 32-bit value: ``MAX_ROWS x MAX_WIDTH`` (8192 x 32768 = 268435456) stays
+#: below it (an invariant of these constants, never a decline of a call).
 ROW_ADDRESS_LIMIT = 2**31 - 1
 #: threads one SM holds: ``SM_THREADS // THREADS`` thread blocks co-reside (the kernel has no shared memory, and threads bind before
 #: registers here).
@@ -68,8 +78,15 @@ class Cfg:
 
     # --- derived (read-only) ---
     @property
+    def ROW_CTAS(self) -> int:
+        """Thread blocks a row: one up to ``ONE_CTA_MAX_WIDTH``, two above.  Derived from the width, so it is no field of the
+        form: the compile key, the form text and the kernel symbol of a one-thread-block width do not know it."""
+        return 1 if self.WIDTH <= ONE_CTA_MAX_WIDTH else MAX_ROW_CTAS
+
+    @property
     def THREADS(self) -> int:
-        return self.WIDTH // BLOCK
+        """Threads of one thread block: one per block of sixteen elements the thread block owns."""
+        return self.WIDTH // BLOCK // self.ROW_CTAS
 
     @property
     def WARPS(self) -> int:
@@ -107,13 +124,16 @@ class Cfg:
 
 def validate_width(width) -> int:
     """``width`` when it is structurally a row width of this kernel: an ``int`` (``TypeError`` otherwise) that is a multiple of 512 in
-    512 .. 16384 (``ValueError`` otherwise).  Whether the entry SERVES a structurally valid width is ``SERVED_WIDTH``."""
+    512 .. 16384 (one thread block a row) or a multiple of 1024 above 16384 up to 32768 (two thread blocks a row); ``ValueError``
+    otherwise.  Whether the entry SERVES a structurally valid width is ``SERVED_WIDTH``."""
     if isinstance(width, bool) or not isinstance(width, int):
         raise TypeError(f"{NAME}: width must be an int, got {type(width).__name__}")
-    if width < WIDTH_STEP or width > MAX_WIDTH or width % WIDTH_STEP:
+    step = WIDTH_STEP if width <= ONE_CTA_MAX_WIDTH else MAX_ROW_CTAS * WIDTH_STEP
+    if width < WIDTH_STEP or width > MAX_WIDTH or width % step:
         raise ValueError(
-            f"{NAME}: width must be a multiple of {WIDTH_STEP} in {WIDTH_STEP} .. {MAX_WIDTH} (full warps of one-block threads, {BLOCK} elements "
-            f"per block scale, at most {MAX_WIDTH // BLOCK} threads); got {width}"
+            f"{NAME}: width must be a multiple of {WIDTH_STEP} in {WIDTH_STEP} .. {ONE_CTA_MAX_WIDTH} (one thread block a row) or a multiple of "
+            f"{MAX_ROW_CTAS * WIDTH_STEP} above {ONE_CTA_MAX_WIDTH} up to {MAX_WIDTH} (two thread blocks a row); full warps of one-block threads, "
+            f"{BLOCK} elements per block scale, at most {MAX_THREADS} threads in a thread block; got {width}"
         )
     return width
 
@@ -166,5 +186,6 @@ def smem_table(cfg: Cfg) -> Tuple[Dict[str, Any], ...]:
 
 def barrier_ledger(cfg: Cfg) -> Dict[str, int]:
     """The kernel's synchronization objects: NONE.  No barrier, no warp shuffle: a thread owns its whole block, so no value
-    crosses a thread.  The only ordering between launches is the dependent-launch pair of the launch arm."""
+    crosses a thread, and none crosses the two thread blocks of a wide row.  The only ordering between launches is the
+    dependent-launch pair of the launch arm."""
     return {}

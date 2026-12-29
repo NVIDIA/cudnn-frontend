@@ -999,6 +999,69 @@ def test_sm100_paged_d192x128_short_prefill_trails_only_a_fast_backend_engine(mo
 
 
 @pytest.mark.L0
+def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
+    """Native nonpaged THD with one query row behind a backend engine in THD_Q1_FAST_BACKEND_ENGINES: an unsplit launch in a listed class
+    trails, a split one trails only below its device's cache floor and a longer cache never turns its trail back into a lead. Behind
+    any other engine, paged, with more query rows, or on another device, the predicate stays out of the way, except behind an eng10 a
+    cc 10.0 backend cannot run, where it trails split launches as behind eng8 and unsplit ones in their own listed classes."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM100)
+    fast = next(iter(placement.THD_Q1_FAST_BACKEND_ENGINES))
+    thd = dict(thd=True, padded=True, has_cu_seq_len=True)
+    behind = placement._thd_q1_behind_fast_backend
+    since = placement.THD_Q1_ENG10_RUNS_SINCE
+    version = [since]
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: version[0])
+
+    for key in placement.THD_Q1_BEHIND_FAST_BACKEND_KEYS:
+        assert key[0] == placement.THD_Q1_FAST_BACKEND_ROWS[key[1]] and key[4:7] == ("q1", "thd", "none"), key
+
+    unsplit = [dict(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=1536) for d in (64, 128) for h_q, h_kv, b in ((32, 8, 64), (32, 32, 32))]
+    for cell in unsplit:
+        f = _facts(**thd, **cell, backend_lead_engine=fast)
+        assert not placement_table._sm100_thd_split(_SM100, f), cell
+        assert (placement_table.class_key(_SM100, f) in placement.THD_Q1_BEHIND_FAST_BACKEND_KEYS) == behind(f), cell
+        if behind(f):
+            assert placement.place(spec, f) == placement.TRAIL, cell
+            for engine in (fast + 2, None):
+                assert not behind(_facts(**thd, **cell, backend_lead_engine=engine)), f"{cell}: trails behind engine {engine}"
+            for outside in (dict(has_paged_kv=True, page_size=16), dict(s_q=2), dict(device_cc=(9, 0)), dict(device_cc=(11, 0))):
+                assert not behind(_facts(**{**thd, **cell, "backend_lead_engine": fast, **outside})), f"{cell}: trails at {outside}"
+
+    floor = placement.THD_Q1_FAST_BACKEND_SPLIT_MIN_KV[(10, 0)]
+    split = dict(h_q=32, h_kv=8, b=2, backend_lead_engine=fast)
+    kvs = (1024, floor - 1, floor, 8192, 32768)
+    row = []
+    for s_kv in kvs:
+        f = _facts(**thd, **split, s_kv=s_kv)
+        assert placement_table._sm100_thd_split(_SM100, f), s_kv
+        row.append(behind(f))
+    assert row == sorted(row, reverse=True), "a longer cache turns a split trail back into a lead"
+    assert row[kvs.index(floor - 1)] and not row[kvs.index(floor)]
+    assert not behind(_facts(**thd, **split, s_kv=1024, device_cc=(10, 3))), "a device without a measured floor trails a split launch"
+
+    # A backend before THD_Q1_ENG10_RUNS_SINCE ranks eng10 first but runs eng8: on cc 10.0 a split launch places as behind eng8 and an
+    # unsplit one trails only in its own listed classes; from that backend on (and on other devices) an eng10 lead places as before.
+    for key in placement.THD_Q1_BEHIND_UNRUN_ENG10_KEYS:
+        assert key[1] == (10, 0) and key[0] == placement.THD_Q1_FAST_BACKEND_ROWS[key[1]] and key[4:7] == ("q1", "thd", "none"), key
+    version[0] = since - 1
+    for cell in unsplit + [dict(split, s_kv=s) for s in kvs]:
+        cell = {k: v for k, v in cell.items() if k != "backend_lead_engine"}
+        f = _facts(**thd, **cell, backend_lead_engine=10)
+        if placement_table._sm100_thd_split(_SM100, f):
+            expected = behind(_facts(**thd, **cell, backend_lead_engine=fast))
+        else:
+            expected = placement_table.class_key(_SM100, f) in placement.THD_Q1_BEHIND_UNRUN_ENG10_KEYS
+        assert behind(f) == expected, cell
+        assert not behind(_facts(**thd, **cell, backend_lead_engine=10, device_cc=(10, 3))), f"{cell}: cc 10.3 reads the version"
+        version[0] = since
+        assert not behind(_facts(**thd, **cell, backend_lead_engine=10)), f"{cell}: trails an eng10 the backend runs"
+        version[0] = since - 1
+
+
+@pytest.mark.L0
 def test_sm120_paged_dense_q_placement_properties():
     """SM120 dense (padded, non-THD) queries over paged half K/V past the decode tile. Every measured head dim leads somewhere, D128
     short queries never lead, inputs, masks, pages, caches and widths outside the measured domain trail, more batch or a smaller GPU
@@ -1832,6 +1895,31 @@ def test_sm90_bounded_thd_leads_a_loose_kv_declaration_at_any_declared_batch(mon
     for b in (1, 8, placement.SM90_THD_OVERRIDE_LEAD_MIN_DECL_B - 1):
         order = [leads(b, s) for s in (1024, kv // 2, kv - 1, kv, 2 * kv)]
         assert order == sorted(order) and order[-1] and not order[0], (b, order)
+
+
+@pytest.mark.L0
+def test_sm90_bounded_thd_leads_a_chunked_declaration_and_leaves_squares_behind_engine_9(monkeypatch):
+    """Behind engine 9, below the declared-batch threshold, the multi-Q owner leads a tight THD override graph whose declared KV is
+    many times its declared S_q, up to the declared S_q the rule was timed at, and leaves square declarations to the backend; the
+    lead is monotone in the declared KV."""
+    owner = "sdpa_fwd_sm90_d128_multi_q"
+    offered = {owner: _OFFERED[owner]}
+    graph = dict(h_q=32, h_kv=8, thd=True, padded=True, shape_overrides=True, device_cc=(9, 0), device_sm_count=132)
+    per_q = placement.SM90_THD_OVERRIDE_LEAD_MIN_DECL_KV_PER_Q
+    max_q = placement.SM90_THD_OVERRIDE_CHUNK_MAX_DECL_S_Q
+    monkeypatch.setattr(cudnn, "backend_version", lambda: placement.SM90_THD_OVERRIDE_ENG8_BACKENDS[1])
+
+    def leads(b, s_q, s_kv, engine=9):
+        plans = heuristics.propose("A", _facts(b=b, s_q=s_q, s_kv=s_kv, backend_lead_engine=engine, **graph), offered)
+        return bool(plans) and is_backend_block(plans[-1])
+
+    for b in (1, 32, placement.SM90_THD_OVERRIDE_LEAD_MIN_DECL_B - 1):
+        for s_q in (16, max_q):
+            order = [leads(b, s_q, s) for s in (s_q, per_q * s_q // 2, per_q * s_q - 1, per_q * s_q, 2 * per_q * s_q)]
+            assert order == sorted(order) and order[-1] and not order[0], (b, s_q, order)
+        assert not any(leads(b, s_q, 2 * per_q * s_q) for s_q in (max_q + 1, 4 * max_q))
+        assert not any(leads(b, s, s) for s in (64, 1024, 4096))
+    assert not leads(1, 128, per_q * 128, engine=8)
 
 
 @pytest.mark.L0
