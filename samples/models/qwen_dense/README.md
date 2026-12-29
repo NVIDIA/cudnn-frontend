@@ -242,9 +242,9 @@ serves ...`):
 [00] first token: a prompt goes through prompt passes (--prompt-route prompt-pass), a part of two tokens or more as one pass: 58 tokens of the default prompt as 58 tokens; every block of a pass is a reference chain: no prefill kernel. No text is written until then; the first token line of the report has the time
 ```
 
-Where a kernel row serves a block of a pass -- the attention layer on compute capability 10.0, at one and at four
-sequences -- the same words name it instead: `of a pass a kernel serves attention.prompt; a reference chain serves
-add_norm_quantize, projection.fp8.in, linear_attention.prompt, ...`.
+Where a kernel row serves a block of a pass -- the recurrence of a linear-attention layer in the stack `fe-cublas` on
+compute capability 10.0, at one and at four sequences -- the same words name it instead: `of a pass a kernel serves
+linear_attention.prompt; a reference chain serves add_norm_quantize, projection.fp8.in, ...`.
 
 The first states the decoding rule beside what the checkpoint's `generation_config.json` names, so a run
 never differs from those settings silently. The second states what a prompt costs here: no stack of
@@ -3492,7 +3492,9 @@ block of a pass is on a fallback row -- a reference chain, a library call over a
 record`: kernel rows beside chains do not make that time a figure of record. Nor does a kernel row that is an
 interim row: while a block of a pass is on one, the line names it behind the kernels (`of them on an interim row:
 ...`) and ends in the same words, the file lists it (`pass_blocks.interim`), and the class has the reason `blocks of
-a prompt pass on interim rows`. What marks such a row is an attribute of the row, not what the row says it serves.
+a prompt pass on interim rows`. What marks such a row is an attribute of the row, not what the row says it serves,
+and the row counts for the passes that ran on it: a prompt of one token is a decode step and runs no pass, so its
+run names no interim row and has no such reason.
 
 **What is not here.** A kernel under every block of a pass beyond one shape -- on compute capability 10.0 the stack
 `native` at one sequence, at every row count of a pass; up to 64 rows the line of a run there no longer ends in `not

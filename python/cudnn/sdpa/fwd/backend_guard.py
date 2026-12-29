@@ -5,9 +5,10 @@
 (``cudnn.engines.manifest.EngineFamily.backend_guard``), and backend engines it keeps off a graph
 (``EngineFamily.backend_engine_guard``).
 
-Three documented defects.  The second (wrong single-query per-tensor FP8 output on cc 10.0 / 10.3) is described at
+Four documented defects.  The second (wrong single-query per-tensor FP8 output on cc 10.0 / 10.3) is described at
 ``FP8_SQ1_WRONG_O_FIXED_IN`` below, the third (wrong dense shape-override output on cc 8.x) at
-``DENSE_OVERRIDE_WRONG_O_FIXED_IN``.  The first: on cc 10.7 the backend kills the process while planning or building a block-scale MXFP8
+``DENSE_OVERRIDE_WRONG_O_FIXED_IN``, the fourth (keys dropped by per-tensor FP8 THD one-token decode at d <= 64 on cc 10.x) at
+``FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN``.  The first: on cc 10.7 the backend kills the process while planning or building a block-scale MXFP8
 (``sdpa_mxfp8``) forward graph with a single query row and no sink token.  Measured on cuDNN 9.26.0.51 and 9.27.0.28
 over the 21-contract trigger matrix of the detector named below: the heuristics SIGSEGV on every d128 contract (dense
 BSHD and BHSD, THD (ragged) queries, Stats on or off, batch 1 / 2 / 4 and one head, KV length 128 / 2048 / 4096, no
@@ -101,6 +102,39 @@ def _fp8_sq1_wrong_o(facts) -> Optional[str]:
     )
 
 
+# On cc 10.0 / 10.7 the backend drops keys for a per-tensor FP8 (``sdpa_fp8``) forward graph with THD queries of one token per
+# sequence, d_qk <= 64 and no GQA: the decode kernel writes the Q rows of its 128-row tile 128 bytes apart, a 64-byte FP8 row
+# overflows the Q buffer into the first K tile, and the even-numbered keys among the first 128 of every sequence are ignored in
+# O and Stats. GQA graphs already run the prefill kernel. Measured with one key planted per sequence (O must be 1), E4M3,
+# bf16 O, b 4, s_kv 256, Stats on, on B200 (cc 10.0; 9.29.0.40, 9.30.0.38, 9.30.0.39) and cc 10.7 (9.30.0.38, 9.30.0.39):
+# before 9.30.0.39 every backend plan (engine 10; engines 10 and 18 on cc 10.7) loses the key at positions 2 and 64 (odd
+# position 3 and position 130 are right) for d 32 / 48 / 64, heads 8/8 and 1/1, nonpaged and paged K/V (pages of 32 / 64);
+# 9.30.0.39 is right on all of them. GQA 8/2, dense queries and d 96 / 128 are right on every version. No FROST row serves
+# these graphs, so the guard declines them. cc 10.3 is guarded on the ground that it runs the same decode kernel (not
+# measured). Every 9.30.0 build reports 93000, so the bound is the next version: 9.30.0.39 carries the fix but cannot be told
+# from 9.30.0.38 and stays guarded.
+FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN: Optional[int] = 93001
+FP8_THD_SQ1_SMALL_D_WRONG_O_DEVICES = frozenset({(10, 0), (10, 3), (10, 7)})
+FP8_THD_SQ1_SMALL_D_WRONG_O_MAX_D = 64
+
+
+def _fp8_thd_sq1_small_d_wrong_o(facts) -> Optional[str]:
+    import cudnn
+
+    if facts.device_cc not in FP8_THD_SQ1_SMALL_D_WRONG_O_DEVICES or facts.s_q != 1 or not facts.thd:
+        return None
+    if facts.d_qk > FP8_THD_SQ1_SMALL_D_WRONG_O_MAX_D or facts.h_q != facts.h_kv:
+        return None
+    if FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN is not None and cudnn.backend_version() >= FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN:
+        return None
+    return (
+        f"cuDNN {cudnn.backend_version_string()} backend ignores keys for per-tensor FP8 SDPA forward with THD queries of one token "
+        f"per sequence, d_qk <= 64 and no GQA on cc 10.0 / 10.3 / 10.7 (wrong O and Stats on 9.29 and 9.30.0.38, fixed in 9.30.0.39, "
+        f"which reports the same version 9.30.0 and so stays guarded), and no frontend engine serves this graph: use a cuDNN newer "
+        f"than 9.30.0, d_qk >= 96, or grouped KV heads; the backend is not consulted for this graph"
+    )
+
+
 # On cc 8.x a dense half-precision forward graph with execute-time shape overrides has a FROST plan only on the
 # K-prefetch body's head dims (engines._sm80_dense_override_decline), and the backend's engine 8 serves a run shorter
 # than the declaration wrongly: it reads the unused Q/K/V rows past the live extent and writes O over the whole
@@ -141,7 +175,7 @@ def backend_guard(graph, facts) -> Optional[str]:
     if not (facts.is_fp8 or facts.is_mxfp8):
         return _dense_override_wrong_o(facts)
     if facts.is_fp8:
-        return _fp8_sq1_wrong_o(facts)
+        return _fp8_sq1_wrong_o(facts) or _fp8_thd_sq1_small_d_wrong_o(facts)
     if facts.device_cc not in SQ1_MXFP8_CRASH_DEVICES or facts.s_q != 1 or facts.has_sink or facts.has_paged_kv:
         return None
     if SQ1_MXFP8_PLANNING_CRASH_FIXED_IN is not None and cudnn.backend_version() >= SQ1_MXFP8_PLANNING_CRASH_FIXED_IN:

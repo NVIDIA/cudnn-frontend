@@ -638,6 +638,161 @@ def test_fp8_single_query_guard_is_current(monkeypatch):
         assert not wrong, f"cuDNN {cudnn.backend_version()} at or above the recorded fix {recorded}: {errors}"
 
 
+# ------------------------------------------------------------------------- FP8 THD one-token decode guard at d <= 64
+# On cc 10.0 / 10.7 the backend ignores the even-numbered keys among the first 128 of every sequence for a per-tensor FP8
+# forward graph with THD queries of one token, d_qk <= 64 and no GQA (9.29, 9.30.0.38; fixed in 9.30.0.39, which reports the
+# same 93000). sdpa/fwd/backend_guard.py declines those graphs below FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN.
+
+_FP8_THD_SQ1 = dict(_FP8, device_cc=(10, 0), s_q=1, s_kv=256, d_qk=64, d_v=64, h_q=8, h_kv=8, thd=True, padded=True)
+_FP8_THD_SQ1_GUARD = "backend ignores keys for per-tensor FP8 SDPA forward with THD queries of one token per sequence"
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 7)])
+@pytest.mark.parametrize("d", [32, 64])
+@pytest.mark.parametrize("over", [{}, dict(has_paged_kv=True), dict(h_q=1, h_kv=1)], ids=["nonpaged", "paged", "one_head"])
+def test_fp8_thd_one_token_small_d_guard_arms(monkeypatch, cc, d, over):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.30.0")
+    reason = backend_guard(None, _facts(**{**_FP8_THD_SQ1, "device_cc": cc, "d_qk": d, "d_v": d, **over}))
+    assert reason is not None and _FP8_THD_SQ1_GUARD in reason and reason.endswith(_TAIL), reason
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize(
+    "over",
+    [
+        dict(h_kv=2),
+        dict(s_q=2),
+        dict(thd=False, padded=False),
+        dict(d_qk=96, d_v=96),
+        dict(device_cc=(9, 0)),
+        dict(device_cc=(12, 0)),
+        dict(is_fp8=False, dtype=cudnn.data_type.BFLOAT16),
+        dict(is_backward=True),
+    ],
+)
+def test_fp8_thd_one_token_small_d_guard_leaves_other_graphs_alone(monkeypatch, over):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    assert backend_guard(None, _facts(**{**_FP8_THD_SQ1, **over})) is None
+
+
+@pytest.mark.cpu_only_test
+def test_fp8_thd_one_token_small_d_guard_version_bound(monkeypatch):
+    facts = _facts(**_FP8_THD_SQ1)
+    for version, armed in ((92400, True), (92900, True), (93000, True), (93001, False), (93100, False)):
+        monkeypatch.setattr(cudnn, "backend_version", lambda version=version: version)
+        monkeypatch.setattr(cudnn, "backend_version_string", lambda version=version: str(version))
+        assert (backend_guard(None, facts) is not None) == armed, version
+
+
+def _requires_fp8_thd_sq1_device():
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in _bg.FP8_THD_SQ1_SMALL_D_WRONG_O_DEVICES:
+        pytest.skip("the FP8 THD one-token guard covers cc 10.0 / 10.3 / 10.7 devices")
+
+
+def _fp8_thd_sq1_graph(d, page, pos, b=4, h=8, s_kv=256):
+    """THD E4M3 graph, one query token per sequence, one dominant key at ``pos`` of every sequence (K = 8, V = 1 there, 0
+    elsewhere, Q = 1): O must be 1. ``page`` > 0 pages K/V into pools of that many rows."""
+    import torch
+    from sdpa.fp8 import GraphFwdUid as U, generate_graph_fwd
+
+    g = generate_graph_fwd(cudnn.data_type.FP8_E4M3, cudnn.data_type.BFLOAT16, b, h, h, h, 1, s_kv, d, d, d**-0.5, page, is_ragged=True)
+    g.validate()
+    g.build_operation_graph()
+    q = torch.ones(b, 1, h, d, device="cuda")
+    k = torch.zeros(b, s_kv, h, d, device="cuda")
+    v = torch.zeros(b, s_kv, h, d, device="cuda")
+    k[:, pos], v[:, pos] = 8.0, 1.0
+    if page:  # pools (blocks, H, page, D); sequence i owns blocks [i * n, (i + 1) * n)
+        n = s_kv // page
+        k, v = (x.reshape(b, n, page, h, d).permute(0, 1, 3, 2, 4).reshape(b * n, h, page, d).contiguous().transpose(1, 2) for x in (k, v))
+    o = torch.full((b, 1, h, d), float("nan"), device="cuda", dtype=torch.bfloat16)
+    rows = torch.arange(b + 1, device="cuda", dtype=torch.int64)
+    pack = {
+        int(U.q): q.to(torch.float8_e4m3fn).transpose(1, 2),
+        int(U.k): k.to(torch.float8_e4m3fn).transpose(1, 2),
+        int(U.v): v.to(torch.float8_e4m3fn).transpose(1, 2),
+        int(U.o): o.transpose(1, 2),
+        int(U.stats): torch.empty(b, 1, h, 1, device="cuda").transpose(1, 2),
+        int(U.o_amax): torch.empty(1, device="cuda"),
+        int(U.q_seq_len): torch.ones(b, dtype=torch.int32, device="cuda"),
+        int(U.kv_seq_len): torch.full((b,), s_kv, dtype=torch.int32, device="cuda"),
+        int(U.q_ragged_offset): rows * h * d,
+        int(U.o_ragged_offset): rows * h * d,
+        int(U.stats_ragged_offset): rows * h,
+    }
+    if page:
+        table = torch.arange(b * (s_kv // page), dtype=torch.int32, device="cuda").reshape(b, 1, -1, 1)
+        pack[int(U.k_block_table)] = pack[int(U.v_block_table)] = table
+    else:
+        pack[int(U.k_ragged_offset)] = pack[int(U.v_ragged_offset)] = rows * s_kv * h * d
+    for uid in (U.q_descale, U.k_descale, U.v_descale, U.s_scale, U.s_descale, U.o_scale):
+        pack[int(uid)] = torch.ones(1, device="cuda")
+    return g, pack, lambda: (o.float() - 1).abs().max().item()
+
+
+_FP8_THD_SQ1_CONTRACTS = [(64, 0, 2), (32, 0, 64), (64, 32, 2)]
+
+
+@pytest.mark.parametrize("d,page,pos", _FP8_THD_SQ1_CONTRACTS)
+def test_fp8_thd_one_token_small_d_default_never_runs_a_wrong_backend_plan(monkeypatch, d, page, pos):
+    """Below the bound the guarded graph declines with the guard's reason (no FROST row serves it); at or above it, the
+    default walk returns the right O."""
+    import torch
+
+    _requires_fp8_thd_sq1_device()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    g, pack, error = _fp8_thd_sq1_graph(d, page, pos)
+    if cudnn.backend_version() < _bg.FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN:
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=_FP8_THD_SQ1_GUARD):
+            g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+            g.check_support()
+            g.build_plans()
+        return
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    g.check_support()
+    g.build_plans()
+    g.execute(pack, torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8))
+    torch.cuda.synchronize()
+    assert error() < 0.05, error()
+
+
+def test_fp8_thd_one_token_small_d_guard_is_current(monkeypatch):
+    """Detector for FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN: with the guard lifted, the installed backend's first buildable plan
+    runs the trigger contracts. Below 9.30.0 at least one must be wrong; at or above the recorded bound every one must be
+    right. A 9.30.0 build is either (.38 wrong, .39 right, both report 93000), so it is reported, not asserted."""
+    import torch
+
+    _requires_fp8_thd_sq1_device()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    recorded = _bg.FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN
+    monkeypatch.setattr(_bg, "FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN", 0)  # lift the guard
+    errors = {}
+    for d, page, pos in _FP8_THD_SQ1_CONTRACTS:
+        g, pack, error = _fp8_thd_sq1_graph(d, page, pos)
+        g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        for index in (i for i, p in enumerate(g.plans) if not is_python_engine(p.engine_id)):
+            try:
+                g.build_plan_at_index(index)
+            except cudnn.cudnnGraphNotSupportedError:
+                continue
+            g.execute_plan_at_index(pack, torch.empty(max(g.get_workspace_size_plan_at_index(index), 1), device="cuda", dtype=torch.uint8), index=index)
+            torch.cuda.synchronize()
+            errors[(d, page, pos, g.get_plan_name_at_index(index))] = error()
+            break
+    if not errors:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} builds no backend plan for the trigger contracts")
+    wrong = any(err > 0.05 for err in errors.values())
+    print(f"cuDNN {cudnn.backend_version()}: {'wrong' if wrong else 'right'} {errors}")
+    if cudnn.backend_version() < 93000:
+        assert wrong, f"cuDNN {cudnn.backend_version()} returns the right O on {errors}: the guard's domain or bound is stale"
+    elif cudnn.backend_version() >= recorded:
+        assert not wrong, f"cuDNN {cudnn.backend_version()} at or above the recorded bound {recorded}: {errors}"
+
+
 # ------------------------------------------------------------------------------------ paged THD decode engine-10 guard
 # The native SM100 / SM107 forward engines (10, and 18 on cc 10.7) return a wrong O for a paged d128 forward with THD
 # queries of one token per sequence (declared S_q = 1); sdpa/fwd/backend_guard.py keeps them off those graphs until a
