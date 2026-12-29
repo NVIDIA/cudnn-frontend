@@ -1032,8 +1032,10 @@ class CompiledGdn:
         bound = tuple(native.dtype(slots[self.index_o]))  # the launch takes the bound type as the output's
         if bound != self.o_type:
             got = f", not {type_name(bound)}" if bound[1] else NO_TYPE
-            as_port = bound[1] and bound == self.o_port
-            fix = f" (the pack reads it as the type O's port carries: declare O as {type_name(self.o_type)} on the port)" if as_port else ""
+            fix = ""
+            if bound[1] and bound == self.o_port:  # a port of q's width takes q's type by declaration, a wider one q's buffer
+                cure = f"declare O as {type_name(self.o_type)} on the port" if bound[1] == self.o_type[1] else f"bind a {type_name(self.o_type)} buffer"
+                fix = f" (the pack reads it as the type O's port carries: {cure})"
             raise ValueError(f"{self.plan_name}: O must have q's element type, {type_name(self.o_type)}{got}{fix}")
         overridden = variant_pack.overridden
         if not (self.checks_shapes or overridden):
