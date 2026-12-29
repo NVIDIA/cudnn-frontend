@@ -41,7 +41,7 @@ from gemm.cutedsl.test_grouped_gemm_dswiglu_utils import (
     assert_mxfp8_close,
     check_ref_dglu_h,
     check_ref_grouped_gemm_dswiglu,
-    near_e8m0_boundary,
+    e8m0_boundary,
 )
 from gemm.cutedsl.test_discrete_grouped_gemm_dswiglu_utils import (
     discrete_dswiglu_init,
@@ -1002,7 +1002,7 @@ def test_mxfp8_check_accepts_only_boundary_scale_flips(kernel_error):
         return (src / scales.repeat_interleave(32, dim=1)).to(torch.float8_e4m3fn).float(), scales
 
     def check(codes, scales):
-        assert_mxfp8_close(codes, codes_ref, scales, scales_ref, near, atol=1e-1, rtol=1e-2, code_atol=0.125, code_rtol=0.125)
+        assert_mxfp8_close(codes, codes_ref, scales, scales_ref, boundary, atol=1e-1, rtol=1e-2, code_atol=0.125, code_rtol=0.125)
 
     def shift(block, exponents):
         codes, scales = codes_ref.clone(), scales_ref.clone()
@@ -1014,8 +1014,8 @@ def test_mxfp8_check_accepts_only_boundary_scale_flips(kernel_error):
     # Block (0, 0) sits just across the boundary from the kernel's value.
     src[0, :32] *= 448.0 * 2.0**-9 * (1.0 - kernel_error / 2) / src[0, :32].abs().max()
     codes_ref, scales_ref = quantize(src)
-    near = near_e8m0_boundary(src, torch.float8_e4m3fn, 32, 1.0)
-    assert near.nonzero().tolist() == [[0, 0, 0]]
+    boundary = e8m0_boundary(src, torch.float8_e4m3fn, 32, 1.0)
+    assert boundary.nonzero().tolist() == [[0, 0, 0]] and boundary[0, 0] == 2.0**-9
 
     codes, scales = quantize(src * (1.0 + kernel_error))
     assert scales[0, 0] / scales_ref[0, 0] == (2.0 if kernel_error > 0 else 0.5)
@@ -1026,6 +1026,7 @@ def test_mxfp8_check_accepts_only_boundary_scale_flips(kernel_error):
     for bad_codes, bad_scales in [
         shift(1, toward),
         shift(0, 2 * toward),
+        shift(0, -toward),
         (codes, scales_ref),
         (codes_ref, scales),
         (codes, wrong_way),

@@ -16,7 +16,7 @@ from core.cutedsl.test_fe_api_utils import (
 from gemm.cutedsl.test_grouped_gemm_dswiglu_utils import (
     assert_mxfp8_close,
     compute_reference_row_quant,
-    near_e8m0_boundary,
+    e8m0_boundary,
     scales_by_block,
 )
 
@@ -394,7 +394,7 @@ def run_discrete_dswiglu_ref(
 
     if generate_sfd:
         norm_const = norm_const_tensor[0].item()
-        ref_tensors["d_near_boundary"] = near_e8m0_boundary(ref_d, d_dtype, sf_vec_size, norm_const)
+        ref_tensors["d_boundary"] = e8m0_boundary(ref_d, d_dtype, sf_vec_size, norm_const)
         sfd_row_ref_f32, d_ref_f32 = compute_reference_row_quant(ref_d, d_dtype, sf_dtype, sf_vec_size, norm_const)
         ref_tensors["sfd_row_ref"] = sfd_row_ref_f32.clone()
         ref_tensors["d_ref"] = d_ref_f32.clone()
@@ -503,7 +503,7 @@ def check_ref_discrete_dswiglu(
                 ref_tensors["d_ref"].to(cfg["d_dtype"]),
                 scales_by_block(outputs["sfd_row_tensor"]),
                 scales_by_block(ref_tensors["sfd_row_ref"]),
-                ref_tensors["d_near_boundary"],
+                ref_tensors["d_boundary"],
                 atol=atol,
                 rtol=rtol,
                 code_atol=fp8_d_atol,

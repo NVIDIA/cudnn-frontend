@@ -540,13 +540,13 @@ def run_grouped_gemm_dswiglu_ref(
     # Step 7: Generate SFD for FP8 output
     if generate_sfd:
         norm_const = norm_const_tensor[0].item()
-        ref_tensors["d_near_boundary"] = near_e8m0_boundary(ref_d, d_dtype, sf_vec_size, norm_const)
+        ref_tensors["d_boundary"] = e8m0_boundary(ref_d, d_dtype, sf_vec_size, norm_const)
         sfd_row_ref_f32, d_ref_f32 = compute_reference_row_quant(ref_d, d_dtype, sf_dtype, sf_vec_size, norm_const)
         ref_tensors["sfd_row_ref"] = sfd_row_ref_f32.clone()
         ref_tensors["d_ref"] = d_ref_f32.clone()
 
         ref_d_col = ref_d.permute(2, 1, 0).contiguous().permute(1, 2, 0)
-        ref_tensors["d_col_near_boundary"] = near_e8m0_boundary(ref_d_col, d_dtype, sf_vec_size, norm_const)
+        ref_tensors["d_col_boundary"] = e8m0_boundary(ref_d_col, d_dtype, sf_vec_size, norm_const)
         sfd_col_ref_f32, d_col_ref_f32 = compute_reference_row_quant(ref_d_col, d_dtype, sf_dtype, sf_vec_size, norm_const)
         ref_tensors["sfd_col_ref"] = sfd_col_ref_f32.clone()
         ref_tensors["d_col_ref"] = d_col_ref_f32.clone()
@@ -559,14 +559,16 @@ def run_grouped_gemm_dswiglu_ref(
 # =============================================================================
 
 
-def near_e8m0_boundary(src: torch.Tensor, d_dtype: torch.dtype, vec_size: int, norm_const: float) -> torch.Tensor:
-    """Mark the ``vec_size`` blocks along dim 1 whose scale, before E8M0 rounding, is within 2**-16 (log2) of a power of two.
+def e8m0_boundary(src: torch.Tensor, d_dtype: torch.dtype, vec_size: int, norm_const: float) -> torch.Tensor:
+    """The power of two that the scale of each ``vec_size`` block along dim 1 sits on before E8M0 rounding, else 0.
 
-    E8M0 rounds up, so there the kernel's approximate math and the fp32 reference may land on adjacent exponents.
+    "On" is within 2**-16 (log2). E8M0 rounds up, so there the kernel's approximate math and the fp32 reference may land
+    on either side: one gets this power of two, the other the next one.
     """
     amax = src.abs().unflatten(1, (-1, vec_size)).amax(dim=2).double()
     log_scale = torch.log2(amax * norm_const * get_dtype_rcp_limits(d_dtype))
-    return (log_scale - log_scale.round()).abs() <= 2.0**-16
+    power = log_scale.round()
+    return torch.where((log_scale - power).abs() <= 2.0**-16, torch.exp2(power), 0.0).float()
 
 
 def scales_by_block(sf: torch.Tensor) -> torch.Tensor:
@@ -574,17 +576,18 @@ def scales_by_block(sf: torch.Tensor) -> torch.Tensor:
     return sf.permute(2, 1, 0, 4, 3, 5).flatten(3, 4).flatten(0, 2).float().cpu()
 
 
-def assert_mxfp8_close(codes, codes_ref, scales, scales_ref, near_boundary, atol, rtol, code_atol, code_rtol) -> None:
+def assert_mxfp8_close(codes, codes_ref, scales, scales_ref, boundary, atol, rtol, code_atol, code_rtol) -> None:
     """Compare FP8 codes (m, n, l) and their E8M0 scales (m, n / vec_size, l), blocked along dim 1.
 
-    Only a ``near_boundary`` block may sit one exponent away from the reference, and then as a whole: all its codes
-    move one way and its own scale moves the other way.
+    Only a block on a power of two (``boundary``, see ``e8m0_boundary``) may sit one exponent away from the
+    reference, and only by crossing it: its scale is the other one of ``boundary`` and ``2 * boundary``, and all its
+    codes move the other way.
     """
-    near_boundary = near_boundary.cpu()
-    blocks, blocks_ref = (t.cpu().float().unflatten(1, (near_boundary.shape[1], -1)) for t in (codes, codes_ref))
-    scale_shift = torch.ones(near_boundary.shape)
-    for shift in (0.5, 2.0):
-        flipped = near_boundary & torch.isclose(blocks * shift, blocks_ref, atol=code_atol, rtol=code_rtol).all(dim=2)
+    boundary = boundary.cpu()
+    blocks, blocks_ref = (t.cpu().float().unflatten(1, (boundary.shape[1], -1)) for t in (codes, codes_ref))
+    scale_shift = torch.ones(boundary.shape)
+    for shift, crossed in ((0.5, boundary), (2.0, 2 * boundary)):
+        flipped = (scales_ref * shift == crossed) & torch.isclose(blocks * shift, blocks_ref, atol=code_atol, rtol=code_rtol).all(dim=2)
         scale_shift[flipped] = shift
     torch.testing.assert_close(blocks * scale_shift.unsqueeze(2), blocks_ref, atol=code_atol, rtol=code_rtol)
 
@@ -715,7 +718,7 @@ def check_ref_grouped_gemm_dswiglu(
                 ref_tensors["d_ref"].to(cfg["d_dtype"]),
                 scales_by_block(outputs["sfd_row_tensor"]),
                 scales_by_block(ref_tensors["sfd_row_ref"]),
-                ref_tensors["d_near_boundary"],
+                ref_tensors["d_boundary"],
                 **tolerances,
             )
 
@@ -748,7 +751,7 @@ def check_ref_grouped_gemm_dswiglu(
                 ref_tensors["d_col_ref"].to(cfg["d_dtype"]),
                 scales_by_block(sfd_col_gpu),
                 scales_by_block(ref_tensors["sfd_col_ref"]),
-                ref_tensors["d_col_near_boundary"],
+                ref_tensors["d_col_boundary"],
                 **tolerances,
             )
         else:
