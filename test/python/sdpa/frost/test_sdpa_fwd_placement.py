@@ -1168,11 +1168,13 @@ def test_thd_one_row_short_cache_split_trails_a_fast_backend(d, h_q, h_kv, monke
     "d,h_q,h_kv,b,s_kv,trails",
     [(128, 24, 8, 24, 1024, True), (64, 8, 8, 24, 2048, True), (64, 48, 8, 48, 6144, True), (128, 32, 32, 64, 4096, False)],
 )
-def test_thd_one_row_cc103_halving_keeps_the_unsplit_verdict(d, h_q, h_kv, b, s_kv, trails):
+def test_thd_one_row_cc103_halving_keeps_the_unsplit_verdict(d, h_q, h_kv, b, s_kv, trails, monkeypatch):
     """A cc 10.3 one-row launch the short-Q overfull or short_q halving splits places behind a fast backend engine as the unsplit
     tile it replaces: it trails in a listed class (D64, D128 GQA) and keeps the lead in an unlisted one (D128 MHA)."""
     from cudnn.sdpa import placement_table
 
+    # A backend that runs the eng10 it ranks, so eng10 below stands for a slow engine whatever backend the suite loads.
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: placement.THD_Q1_ENG10_RUNS_SINCE)
     fast = next(iter(placement.THD_Q1_FAST_BACKEND_ENGINES))
     f = _facts(thd=True, padded=True, has_cu_seq_len=True, d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, device_cc=(10, 3), backend_lead_engine=fast)
     caps = heuristics.sm100_legacy_policy_spec().capabilities
