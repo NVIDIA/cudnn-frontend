@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Literal, Mapping, Sequence
 import torch
 import torch.distributed as dist
 
+from cudnn._api import cudnn_api
+
 from ._config import (
     MoeEpConfig,
     MoeEpFc1WeightLayout,
@@ -1689,6 +1691,7 @@ class MoeEp:
                 out=out,
             )
 
+    @cudnn_api(stability="experimental", name="cudnn.moe_ep.MoeEp.compact_training_record")
     def compact_training_record(self, record: MoeEpTrainingForwardOutputs) -> MoeEpTrainingForwardOutputs:
         """Compact a live NVFP4 forward record to only its active routed rows.
 

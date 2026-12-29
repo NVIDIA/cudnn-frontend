@@ -787,3 +787,124 @@ def test_nvfp4_inference_refusal_participates_in_ep_preflight(monkeypatch, metho
         else:
             with pytest.raises(RuntimeError, match="inference entry failed.*NotImplementedError"):
                 mxfp8_op.autotune_inference(x, w1, w2, topk_idx, topk_weights, candidates=[MoeEpTuningConfig()])
+
+
+_NVFP4_EXPERIMENTAL_APIS = (
+    ("nvfp4_moe_ep_apply", "cudnn.moe_ep.nvfp4_moe_ep_apply"),
+    ("MoeEpNvfp4ForwardWeights.from_trtllm", "cudnn.moe_ep.MoeEpNvfp4ForwardWeights.from_trtllm"),
+    ("MoeEpNvfp4ForwardWeights.from_master_2d", "cudnn.moe_ep.MoeEpNvfp4ForwardWeights.from_master_2d"),
+    ("MoeEpNvfp4FusedForwardWeights.from_trtllm", "cudnn.moe_ep.MoeEpNvfp4FusedForwardWeights.from_trtllm"),
+    ("MoeEpNvfp4FusedForwardWeights.from_logical", "cudnn.moe_ep.MoeEpNvfp4FusedForwardWeights.from_logical"),
+    ("MoeEpNvfp4FusedForwardWeights.from_master_2d", "cudnn.moe_ep.MoeEpNvfp4FusedForwardWeights.from_master_2d"),
+    ("MoeEpNvfp4BackwardWeights.from_master", "cudnn.moe_ep.MoeEpNvfp4BackwardWeights.from_master"),
+    ("MoeEp.compact_training_record", "cudnn.moe_ep.MoeEp.compact_training_record"),
+)
+
+
+@pytest.mark.cpu_only_test
+def test_nvfp4_moe_ep_apis_marked_experimental():
+    """Every W4A4 NVFP4 MoeEp public callable carries the experimental cudnn_api marker."""
+    import inspect
+
+    from cudnn import moe_ep
+    from cudnn._api import ApiInfo, api_info
+
+    for attr_path, expected_name in _NVFP4_EXPERIMENTAL_APIS:
+        obj = moe_ep
+        for part in attr_path.split("."):
+            obj = getattr(obj, part)
+        assert api_info(obj) == ApiInfo(expected_name, "experimental")
+        assert inspect.signature(obj).parameters
+
+    cfg = MoeEpConfig(
+        model=MoeEpModelConfig(num_experts=4, hidden_size=256, intermediate_size=256, top_k=2),
+        parallel=MoeEpParallelConfig(max_tokens_per_rank=8, physical_recv_pool_rows=512),
+        data_path=MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, nvfp4_fused_forward=True),
+    )
+    with MoeEp(cfg) as op:
+        assert api_info(op.compact_training_record) == ApiInfo("cudnn.moe_ep.MoeEp.compact_training_record", "experimental")
+
+
+@pytest.mark.cpu_only_test
+def test_nvfp4_moe_ep_experimental_markers_emit_nvtx_ranges():
+    """With CUDNN_FRONTEND_NVTX=1 at import time, every marked callable wraps calls in balanced NVTX ranges."""
+    import os
+    import subprocess
+    import sys
+
+    import cudnn
+
+    env = dict(os.environ)
+    env["CUDNN_FRONTEND_NVTX"] = "1"
+    pkg_parent = os.path.dirname(os.path.dirname(cudnn.__file__))
+    env["PYTHONPATH"] = pkg_parent + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    code = f"""
+import inspect
+import torch
+from cudnn import _api, moe_ep
+from cudnn._api import ApiInfo, api_info
+
+events = []
+_api.push = lambda name: events.append(("push", name))
+_api.pop = lambda: events.append(("pop",))
+
+def resolve(attr_path):
+    obj = moe_ep
+    for part in attr_path.split("."):
+        obj = getattr(obj, part)
+    return obj
+
+def expect_error(exc_type, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except exc_type:
+        return
+    raise AssertionError(f"expected {{exc_type}} from {{fn}}")
+
+apis = {_NVFP4_EXPERIMENTAL_APIS!r}
+for attr_path, name in apis:
+    fn = resolve(attr_path)
+    assert api_info(fn) == ApiInfo(name, "experimental"), (attr_path, api_info(fn))
+    assert inspect.signature(fn).parameters
+
+bad_w1, bad_w2 = torch.empty((1, 2, 2)), torch.empty((1, 2, 1))
+expect_error(ValueError, moe_ep.MoeEpNvfp4ForwardWeights.from_trtllm, object(), None, input_channel_scale=object())
+expect_error(ValueError, moe_ep.MoeEpNvfp4ForwardWeights.from_master_2d, bad_w1, bad_w2)
+expect_error(ValueError, moe_ep.MoeEpNvfp4FusedForwardWeights.from_trtllm, object(), None, input_channel_scale=object())
+expect_error(TypeError, moe_ep.MoeEpNvfp4FusedForwardWeights.from_logical, object())
+expect_error(ValueError, moe_ep.MoeEpNvfp4FusedForwardWeights.from_master_2d, bad_w1, bad_w2)
+expect_error(ValueError, moe_ep.MoeEpNvfp4BackwardWeights.from_master, bad_w1, bad_w2)
+
+cfg = moe_ep.MoeEpConfig(
+    model=moe_ep.MoeEpModelConfig(num_experts=4, hidden_size=256, intermediate_size=256, top_k=2),
+    parallel=moe_ep.MoeEpParallelConfig(max_tokens_per_rank=8, physical_recv_pool_rows=512),
+    data_path=moe_ep.MoeEpDataPathConfig(compute_format=moe_ep.MoeFormat.NVFP4, nvfp4_fused_forward=True),
+)
+with moe_ep.MoeEp(cfg) as op:
+    expect_error(RuntimeError, op.compact_training_record, None)
+    expect_error(
+        (RuntimeError, ValueError),
+        moe_ep.nvfp4_moe_ep_apply,
+        torch.empty((1, 256)),
+        torch.ones((1, 2)),
+        torch.empty((4, 512, 256)),
+        torch.empty((4, 256, 256)),
+        torch.zeros((1, 2), dtype=torch.int32),
+        op,
+    )
+
+expected_order = (
+    "cudnn.moe_ep.MoeEpNvfp4ForwardWeights.from_trtllm",
+    "cudnn.moe_ep.MoeEpNvfp4ForwardWeights.from_master_2d",
+    "cudnn.moe_ep.MoeEpNvfp4FusedForwardWeights.from_trtllm",
+    "cudnn.moe_ep.MoeEpNvfp4FusedForwardWeights.from_logical",
+    "cudnn.moe_ep.MoeEpNvfp4FusedForwardWeights.from_master_2d",
+    "cudnn.moe_ep.MoeEpNvfp4BackwardWeights.from_master",
+    "cudnn.moe_ep.MoeEp.compact_training_record",
+    "cudnn.moe_ep.nvfp4_moe_ep_apply",
+)
+expected = [event for name in expected_order for event in (("push", name), ("pop",))]
+assert events == expected, f"unexpected NVTX events: {{events}}"
+"""
+    result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, f"subprocess failed (rc={result.returncode}):\\n{result.stderr}"

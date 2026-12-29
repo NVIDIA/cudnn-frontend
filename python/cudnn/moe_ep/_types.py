@@ -12,6 +12,8 @@ from typing import Tuple, Union
 
 import torch
 
+from cudnn._api import cudnn_api
+
 from ._math import ceil_div, positive_fp32
 
 
@@ -419,6 +421,7 @@ class MoeEpNvfp4ForwardWeights:
             torch._assert_async((torch.isfinite(combined) & (combined > 0)).all(), "NVFP4 checkpoint scales must contain finite positive values")
 
     @classmethod
+    @cudnn_api(stability="experimental", name="cudnn.moe_ep.MoeEpNvfp4ForwardWeights.from_trtllm")
     def from_trtllm(cls, view, input_norm, *, input_channel_scale):
         """Import a checkpoint view and the owning module's optional fc31_act_scale."""
         if input_channel_scale is not None or getattr(view, "fc31_act_scale", None) is not None:
@@ -456,6 +459,7 @@ class MoeEpNvfp4ForwardWeights:
         )
 
     @classmethod
+    @cudnn_api(stability="experimental", name="cudnn.moe_ep.MoeEpNvfp4ForwardWeights.from_master_2d")
     @torch.no_grad()
     def from_master_2d(
         cls,
@@ -602,6 +606,7 @@ class MoeEpNvfp4FusedForwardWeights:
             torch._assert_async((torch.isfinite(combined) & (combined > 0)).all(), "NVFP4 checkpoint scales must contain finite positive values")
 
     @classmethod
+    @cudnn_api(stability="experimental", name="cudnn.moe_ep.MoeEpNvfp4FusedForwardWeights.from_trtllm")
     def from_trtllm(cls, view, input_norm, *, input_channel_scale):
         """Wrap an existing TRT-LLM Blackwell MoE weight view with an input global scale.
 
@@ -613,6 +618,7 @@ class MoeEpNvfp4FusedForwardWeights:
         return cls(view.fc1_weight, view.fc1_weight_sf, view.fc2_weight, view.fc2_weight_sf, input_norm, view.fc1_norm_const, view.fc31_alpha, view.fc2_alpha)
 
     @classmethod
+    @cudnn_api(stability="experimental", name="cudnn.moe_ep.MoeEpNvfp4FusedForwardWeights.from_logical")
     def from_logical(cls, weights: MoeEpNvfp4ForwardWeights):
         """Pack logical K-axis ``MoeEpNvfp4ForwardWeights`` into TRT-native fused layout.
 
@@ -633,6 +639,7 @@ class MoeEpNvfp4FusedForwardWeights:
         return cls(w1, s1.view(e, -1), w2, s2.view(e, -1), weights.input_norm, weights.fc1_norm_const, weights.fc31_alpha, weights.fc2_alpha)
 
     @classmethod
+    @cudnn_api(stability="experimental", name="cudnn.moe_ep.MoeEpNvfp4FusedForwardWeights.from_master_2d")
     @torch.no_grad()
     def from_master_2d(
         cls,
@@ -763,6 +770,7 @@ class MoeEpNvfp4BackwardWeights:
                 object.__setattr__(self, name, positive_fp32(val, name))
 
     @classmethod
+    @cudnn_api(stability="experimental", name="cudnn.moe_ep.MoeEpNvfp4BackwardWeights.from_master")
     @torch.no_grad()
     def from_master(cls, w1, w2, *, w1_norm=1.0, w2_norm=1.0):
         """Pack floating CUDA master weights ``[E, 2I, H]`` and ``[E, H, I]`` into transposed NVFP4 backward weights.

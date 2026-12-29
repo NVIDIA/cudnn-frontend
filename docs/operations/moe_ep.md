@@ -1131,6 +1131,14 @@ payload and blocked E8M0 scale layouts. The Rubin `training_wgrad` and
 
 ### NVFP4 MegaMoE training contract (SM100 family)
 
+The NVFP4 MegaMoE public entry points (`nvfp4_moe_ep_apply`, the
+`MoeEpNvfp4ForwardWeights`, `MoeEpNvfp4FusedForwardWeights`, and
+`MoeEpNvfp4BackwardWeights` factory methods, and
+`MoeEp.compact_training_record`) are experimental APIs marked with
+`@cudnn_api(stability="experimental")` (inspectable via
+`cudnn._api.api_info(...)` and emitting NVTX ranges when NVTX tracing is
+active).
+
 When `MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, fc1_weight_layout=MoeEpFc1WeightLayout.GATE_THEN_UP, ...)`
 is prepared via `prepare_training(device=...)` on an SM100-family GPU (compute
 capability `10.x`, with CuTe DSL compiler ≥ CUDA 13.4 on SM107), the following

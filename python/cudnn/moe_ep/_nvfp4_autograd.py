@@ -10,6 +10,8 @@ import threading
 import weakref
 import torch
 
+from cudnn._api import cudnn_api
+
 from ._types import (
     BlockScaledTensor,
     MoeEpNvfp4BackwardWeights,
@@ -382,6 +384,7 @@ class MoeEpNvfp4Function(torch.autograd.Function):
         )
 
 
+@cudnn_api(stability="experimental", name="cudnn.moe_ep.nvfp4_moe_ep_apply")
 def nvfp4_moe_ep_apply(
     x: torch.Tensor,
     topk_weights: torch.Tensor,
