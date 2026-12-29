@@ -3066,8 +3066,9 @@ def _sm100_paged_unpacked_behind_fast_backend(facts) -> bool:
 
 
 def _paged_thd_q1_ahead_of_eng10(spec, facts) -> bool:
-    """A graph of a PAGED_THD_Q1_AHEAD_OF_ENG10 class on a backend that runs its lead eng10 (from PAGED_THD_Q1_ENG10_RUNS_SINCE)."""
-    if facts.backend_lead_engine != 10 or not facts.has_paged_kv or facts.s_q != 1:
+    """A THD graph of a PAGED_THD_Q1_AHEAD_OF_ENG10 class on a backend that runs its lead eng10 (from PAGED_THD_Q1_ENG10_RUNS_SINCE).
+    Padded-Q paged decode keys into the same classes but was not timed."""
+    if facts.backend_lead_engine != 10 or not (facts.thd and facts.has_paged_kv) or facts.s_q != 1:
         return False
     if cudnn.backend_version() < PAGED_THD_Q1_ENG10_RUNS_SINCE:
         return False

@@ -1175,6 +1175,16 @@ def test_paged_thd_one_row_leads_an_eng10_the_backend_runs(monkeypatch):
             assert place(f) == place(f, rule=False), (cell, older)
     assert listed == placement.PAGED_THD_Q1_AHEAD_OF_ENG10
 
+    # Padded-Q paged decode keys into the same classes (the class key reads the KV layout only); the study timed THD graphs only.
+    version[0] = since
+    padded = dict(paged, thd=False, has_cu_seq_len=False)
+    keyed = 0
+    for (cc, sms), (h_q, h_kv, b, s_kv) in itertools.product((((10, 0), 148), ((10, 3), 152)), cells):
+        f = _facts(**padded, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, device_cc=cc, device_sm_count=sms, backend_lead_engine=10)
+        keyed += placement_table.class_key(_SM100, f) in placement.PAGED_THD_Q1_AHEAD_OF_ENG10
+        assert place(f) == place(f, rule=False), ("padded Q", cc, h_q, h_kv, b, s_kv)
+    assert keyed, "no padded-Q graph keys into a listed class: the case above no longer guards the THD check"
+
 
 @pytest.mark.L0
 @pytest.mark.parametrize("d,h_q,h_kv", [(64, 48, 8), (128, 32, 8)])
