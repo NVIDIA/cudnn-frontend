@@ -70,6 +70,7 @@ def _support_checked_api(
     monkeypatch.setattr(backward, "cutedsl_state", lambda: (True, None))
     monkeypatch.setattr(api, "_require_cuda", lambda desc, name: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device=None: SimpleNamespace(multi_processor_count=sm_count))
     api.check_support()
@@ -688,6 +689,7 @@ def test_deterministic_warn_only_mode_warns_on_explicit_atomic_schedule(monkeypa
 @pytest.mark.cpu_only_test
 def test_auto_schedule_selects_v2_nc_on_sm107_and_v2_cpasync_on_sm103(monkeypatch):
     backward = _load_backward()[0]
+    monkeypatch.setattr(backward, "cutedsl_target_requirement_error", lambda compute_capability: None)
 
     sm107_api, *_ = _support_checked_api(
         monkeypatch,
@@ -746,6 +748,7 @@ def test_backward_support_accepts_padded_channel_last_row_strides(monkeypatch, s
     monkeypatch.setattr(backward, "cutedsl_target_requirement_error", lambda capability: None)
     monkeypatch.setattr(api, "_require_cuda", lambda desc, name: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 7))
     monkeypatch.setattr(
         torch.cuda,

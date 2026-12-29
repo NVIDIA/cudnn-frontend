@@ -115,6 +115,7 @@ class BlackwellFmhaBackwardDKDV256:
         online_ds_scale: bool = True,
         p_scale_log2: int = 8,
         pertensor: bool = False,
+        fp8_dtypes: Tuple = (LOW_PRECISION_TYPE, LOW_PRECISION_TYPE),
     ):
         # Per-tensor FP8: kind::f8f6f4 MMAs, no scale-factor tiles, P and dS
         # quantized with the graph's scalar scales (see compute / epilogue).
@@ -122,6 +123,10 @@ class BlackwellFmhaBackwardDKDV256:
             raise ValueError("per-tensor FP8 quantizes dS with scale_dP, not an online block scale")
         self.pertensor = bool(pertensor)
         self.block_scaled = not self.pertensor
+        # Q/K/V/O and P use qk_dtype; dO and dS use do_dtype (the node rounds dS to dO's dtype).
+        self.qk_dtype, self.do_dtype = fp8_dtypes
+        if self.block_scaled and tuple(fp8_dtypes) != (LOW_PRECISION_TYPE, LOW_PRECISION_TYPE):
+            raise ValueError("the block-scaled mode is E4M3 only")
         mma_tiler = self._setup_specialization(element_dtype, acc_dtype, mma_tiler)
         self._setup_mma_tilers(mma_tiler)
         self._setup_warp_topology_and_barriers(varlen, mask_type, is_persistent, online_ds_scale)
@@ -135,12 +140,14 @@ class BlackwellFmhaBackwardDKDV256:
             raise ValueError(f"p_scale_log2 must be in [0, 126]; got {p_scale_log2}")
         self.p_scale_log2 = int(p_scale_log2)
 
-    def _tiled_mma(self, a_major, b_major, tiler_mn, a_source):
+    def _tiled_mma(self, a_major, b_major, tiler_mn, a_source, a_dtype=None, b_dtype=None):
         if self.block_scaled:
             return sm100_utils.make_blockscaled_trivial_tiled_mma(
                 LOW_PRECISION_TYPE, LOW_PRECISION_TYPE, a_major, b_major, self.sf_dtype, self.sf_vec_size, self.cta_group, tiler_mn, a_source
             )
-        return sm100_utils.make_trivial_tiled_mma(LOW_PRECISION_TYPE, LOW_PRECISION_TYPE, a_major, b_major, self.acc_dtype, self.cta_group, tiler_mn, a_source)
+        a_dtype = self.qk_dtype if a_dtype is None else a_dtype
+        b_dtype = self.qk_dtype if b_dtype is None else b_dtype
+        return sm100_utils.make_trivial_tiled_mma(a_dtype, b_dtype, a_major, b_major, self.acc_dtype, self.cta_group, tiler_mn, a_source)
 
     def _setup_specialization(self, element_dtype, acc_dtype, mma_tiler):
         """Normalize tile orientation and set fixed instruction/type policy."""
@@ -462,8 +469,12 @@ class BlackwellFmhaBackwardDKDV256:
         )
 
         # compute dP - using self.cta_group for 2-CTA support
-        VDO_tiled_mma = self._tiled_mma(OperandMajorMode.K, OperandMajorMode.K, self.VDO_mma_tiler[:2], tcgen05.OperandSource.TMEM)
-        VDO_tiled_mma_smem = self._tiled_mma(OperandMajorMode.K, OperandMajorMode.K, self.VDO_mma_tiler[:2], tcgen05.OperandSource.SMEM)
+        VDO_tiled_mma = self._tiled_mma(
+            OperandMajorMode.K, OperandMajorMode.K, self.VDO_mma_tiler[:2], tcgen05.OperandSource.TMEM, self.qk_dtype, self.do_dtype
+        )
+        VDO_tiled_mma_smem = self._tiled_mma(
+            OperandMajorMode.K, OperandMajorMode.K, self.VDO_mma_tiler[:2], tcgen05.OperandSource.SMEM, self.qk_dtype, self.do_dtype
+        )
 
         VDO_tiled_mma_sfb = sm100_utils.make_blockscaled_trivial_tiled_mma(
             LOW_PRECISION_TYPE,
@@ -489,7 +500,9 @@ class BlackwellFmhaBackwardDKDV256:
         )
 
         # dK
-        dSQ_tiled_mma = self._tiled_mma(OperandMajorMode.K, OperandMajorMode.MN, self.dSQ_mma_tiler[:2], tcgen05.OperandSource.SMEM)
+        dSQ_tiled_mma = self._tiled_mma(
+            OperandMajorMode.K, OperandMajorMode.MN, self.dSQ_mma_tiler[:2], tcgen05.OperandSource.SMEM, self.do_dtype, self.qk_dtype
+        )
         dSQ_tiled_mma_sfb = sm100_utils.make_blockscaled_trivial_tiled_mma(
             LOW_PRECISION_TYPE,
             LOW_PRECISION_TYPE,
@@ -502,7 +515,9 @@ class BlackwellFmhaBackwardDKDV256:
         )
 
         # dV
-        PdO_tiled_mma = self._tiled_mma(OperandMajorMode.K, OperandMajorMode.MN, self.PdO_mma_tiler[:2], tcgen05.OperandSource.SMEM)
+        PdO_tiled_mma = self._tiled_mma(
+            OperandMajorMode.K, OperandMajorMode.MN, self.PdO_mma_tiler[:2], tcgen05.OperandSource.SMEM, self.qk_dtype, self.do_dtype
+        )
         PdO_tiled_mma_sfb = sm100_utils.make_blockscaled_trivial_tiled_mma(
             LOW_PRECISION_TYPE,
             LOW_PRECISION_TYPE,
@@ -526,19 +541,19 @@ class BlackwellFmhaBackwardDKDV256:
         Q_smem_layout_staged = sm100_utils.make_smem_layout_b(
             KQ_tiled_mma,
             self.KQ_mma_tiler,
-            LOW_PRECISION_TYPE,
+            self.qk_dtype,
             self.load_mma_all_stage,
         )
         QT_smem_layout_staged = sm100_utils.make_smem_layout_b(
             dSQ_tiled_mma,
             self.dSQ_mma_tiler,
-            LOW_PRECISION_TYPE,
+            self.qk_dtype,
             self.load_mma_all_stage,
         )
         K_smem_layout_staged = sm100_utils.make_smem_layout_a(
             KQ_tiled_mma,
             self.KQ_mma_tiler,
-            LOW_PRECISION_TYPE,
+            self.qk_dtype,
             1,
         )
         sfQ_smem_layout_staged = blockscaled_utils.make_smem_layout_sfb(
@@ -569,19 +584,19 @@ class BlackwellFmhaBackwardDKDV256:
         dO_smem_layout_staged = sm100_utils.make_smem_layout_b(
             VDO_tiled_mma,
             self.VDO_mma_tiler,
-            LOW_PRECISION_TYPE,
+            self.do_dtype,
             self.load_mma_all_stage,
         )
         dOT_smem_layout_staged = sm100_utils.make_smem_layout_b(
             PdO_tiled_mma,
             self.PdO_mma_tiler,
-            LOW_PRECISION_TYPE,
+            self.do_dtype,
             self.load_mma_all_stage,
         )
         V_smem_layout_staged = sm100_utils.make_smem_layout_a(
             VDO_tiled_mma,
             self.VDO_mma_tiler,
-            LOW_PRECISION_TYPE,
+            self.qk_dtype,
             1,
         )
         SFDO_smem_layout_staged = blockscaled_utils.make_smem_layout_sfb(
@@ -611,13 +626,13 @@ class BlackwellFmhaBackwardDKDV256:
         dS_smem_layout_staged = sm100_utils.make_smem_layout_a(
             dSQ_tiled_mma,
             self.dSQ_mma_tiler,
-            LOW_PRECISION_TYPE,
+            self.do_dtype,
             self.compute_mma_dS_stage,
         )
         P_smem_layout_staged = sm100_utils.make_smem_layout_a(
             PdO_tiled_mma,
             self.PdO_mma_tiler,
-            LOW_PRECISION_TYPE,
+            self.qk_dtype,
             self.compute_mma_P_stage,
         )
 
@@ -678,12 +693,12 @@ class BlackwellFmhaBackwardDKDV256:
             cluster_layout_vmnk.shape,
         )
 
-        self.tma_copy_Q_bytes = cute.size_in_bytes(LOW_PRECISION_TYPE, Q_smem_layout)
-        self.tma_copy_K_bytes = cute.size_in_bytes(LOW_PRECISION_TYPE, K_smem_layout)
-        self.tma_copy_QT_bytes = cute.size_in_bytes(LOW_PRECISION_TYPE, QT_smem_layout)
-        self.tma_copy_V_bytes = cute.size_in_bytes(LOW_PRECISION_TYPE, V_smem_layout)
-        self.tma_copy_dO_bytes = cute.size_in_bytes(LOW_PRECISION_TYPE, dO_smem_layout)
-        self.tma_copy_dOT_bytes = cute.size_in_bytes(LOW_PRECISION_TYPE, dOT_smem_layout)
+        self.tma_copy_Q_bytes = cute.size_in_bytes(self.qk_dtype, Q_smem_layout)
+        self.tma_copy_K_bytes = cute.size_in_bytes(self.qk_dtype, K_smem_layout)
+        self.tma_copy_QT_bytes = cute.size_in_bytes(self.qk_dtype, QT_smem_layout)
+        self.tma_copy_V_bytes = cute.size_in_bytes(self.qk_dtype, V_smem_layout)
+        self.tma_copy_dO_bytes = cute.size_in_bytes(self.do_dtype, dO_smem_layout)
+        self.tma_copy_dOT_bytes = cute.size_in_bytes(self.do_dtype, dOT_smem_layout)
 
         if cutlass.const_expr(self.block_scaled):
             # Q shape for SFB: use Q.shape with doubled L for merged s0/s1
@@ -841,33 +856,33 @@ class BlackwellFmhaBackwardDKDV256:
             clc_response_ptr: cute.struct.MemRange[cutlass.Int32, 4]
             # Smem tensors
             sK: cute.struct.Align[
-                cute.struct.MemRange[LOW_PRECISION_TYPE, cute.cosize(K_smem_layout_staged)],
+                cute.struct.MemRange[self.qk_dtype, cute.cosize(K_smem_layout_staged)],
                 self.buffer_align_bytes,
             ]
             # NOTE: Need to load the transposed data in 2-cta mode
             # as the partitioning will be different
             sQT: cute.struct.Align[
-                cute.struct.MemRange[LOW_PRECISION_TYPE, cute.cosize(QT_smem_layout_staged)],
+                cute.struct.MemRange[self.qk_dtype, cute.cosize(QT_smem_layout_staged)],
                 self.buffer_align_bytes,
             ]
             sV: cute.struct.Align[
-                cute.struct.MemRange[LOW_PRECISION_TYPE, cute.cosize(V_smem_layout_staged)],
+                cute.struct.MemRange[self.qk_dtype, cute.cosize(V_smem_layout_staged)],
                 self.buffer_align_bytes,
             ]
             sQ: cute.struct.Align[
-                cute.struct.MemRange[LOW_PRECISION_TYPE, cute.cosize(Q_smem_layout_staged)],
+                cute.struct.MemRange[self.qk_dtype, cute.cosize(Q_smem_layout_staged)],
                 self.buffer_align_bytes,
             ]
             sdO: cute.struct.Align[
-                cute.struct.MemRange[LOW_PRECISION_TYPE, cute.cosize(dO_smem_layout_staged)],
+                cute.struct.MemRange[self.do_dtype, cute.cosize(dO_smem_layout_staged)],
                 self.buffer_align_bytes,
             ]
             sdOT: cute.struct.Align[
-                cute.struct.MemRange[LOW_PRECISION_TYPE, cute.cosize(dOT_smem_layout_staged)],
+                cute.struct.MemRange[self.do_dtype, cute.cosize(dOT_smem_layout_staged)],
                 self.buffer_align_bytes,
             ]
             sDS: cute.struct.Align[
-                cute.struct.MemRange[LOW_PRECISION_TYPE, cute.cosize(dS_smem_layout_staged)],
+                cute.struct.MemRange[self.do_dtype, cute.cosize(dS_smem_layout_staged)],
                 self.buffer_align_bytes,
             ]
             # Dedicated exchange storage: dKdV keeps four dS pipeline stages,
@@ -877,7 +892,7 @@ class BlackwellFmhaBackwardDKDV256:
                 128,
             ]
             sP: cute.struct.Align[
-                cute.struct.MemRange[LOW_PRECISION_TYPE, cute.cosize(P_smem_layout_staged)],
+                cute.struct.MemRange[self.qk_dtype, cute.cosize(P_smem_layout_staged)],
                 self.buffer_align_bytes,
             ]
 
@@ -3791,7 +3806,7 @@ class BlackwellFmhaBackwardDKDV256:
             # quantize P
             tTR_rP_scaled = cute.make_rmem_tensor_like(tTR_rKQ)
             tTR_rP_scaled.store(tTR_rKQ.load() * P_scale)
-            tTR_rP = cute_common.quantize(tTR_rP_scaled, 4, LOW_PRECISION_TYPE)
+            tTR_rP = cute_common.quantize(tTR_rP_scaled, 4, self.qk_dtype)
 
             # copy P to SMEM. Start from the proven single-WG per-thread SMEM
             # view, reshape it to the same fragment layout as partition_D, then
@@ -3855,14 +3870,15 @@ class BlackwellFmhaBackwardDKDV256:
                     (tTR_rVDO[i], tTR_rVDO[i + 1]),
                     (tTR_rKQ[i], tTR_rKQ[i + 1]),
                 )
-                tTR_rVDO[i], tTR_rVDO[i + 1] = cute.arch.mul_packed_f32x2(
-                    (tTR_rVDO[i], tTR_rVDO[i + 1]),
-                    (dS_mul, dS_mul),
-                )
+                # amax_dP (per-tensor only) is max|dS| before scale_dP: taken ahead of dS_mul, so scale_dP = 0 stays defined.
                 if cutlass.const_expr(amax_dP is not None):
                     dS_amax = cute.arch.fmax(
                         dS_amax, cute.arch.fmax(cute.arch.fmax(tTR_rVDO[i], -tTR_rVDO[i]), cute.arch.fmax(tTR_rVDO[i + 1], -tTR_rVDO[i + 1]))
                     )
+                tTR_rVDO[i], tTR_rVDO[i + 1] = cute.arch.mul_packed_f32x2(
+                    (tTR_rVDO[i], tTR_rVDO[i + 1]),
+                    (dS_mul, dS_mul),
+                )
 
             tTR_rdPT_scaled = cute.make_rmem_tensor_like(tTR_rVDO)
             tTR_rdPT_scaled.store(tTR_rVDO.load())
@@ -3902,10 +3918,10 @@ class BlackwellFmhaBackwardDKDV256:
                             (tTR_rdPT_scaled[i + 32], tTR_rdPT_scaled[i + 33]),
                             (inv_scale_1, inv_scale_1),
                         )
-                tTR_rdST = cute_common.quantize(tTR_rdPT_normalized, 4, LOW_PRECISION_TYPE)
+                tTR_rdST = cute_common.quantize(tTR_rdPT_normalized, 4, self.do_dtype)
                 cute.arch.fence_proxy("async.shared", space="cta")
             else:
-                tTR_rdST = cute_common.quantize(tTR_rdPT_scaled, 4, LOW_PRECISION_TYPE)
+                tTR_rdST = cute_common.quantize(tTR_rdPT_scaled, 4, self.do_dtype)
 
             # Release dP
             cute.arch.fence_view_async_tmem_load()
@@ -3939,7 +3955,7 @@ class BlackwellFmhaBackwardDKDV256:
             if iter_index == iter_end:
                 iter_index = iter_start
         if cutlass.const_expr(amax_dP is not None):
-            _fold_amax(dS_amax / pt[8], amax_dP)
+            _fold_amax(dS_amax * cute.arch.fmax(scale_softmax, -scale_softmax), amax_dP)
 
     @cute.jit
     def zero_epilogue(self, blk_coord, blk_offset, problem_shape, dK: cute.Tensor, dV: cute.Tensor):

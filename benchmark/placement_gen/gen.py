@@ -36,6 +36,9 @@ the side keeps its existing entry) as long as no side fails.
 the time lost, and no cell is above 1.5x. The fit keeps the feasible rule that saves the most time (ties: lower training regret,
 single-feature first, fewer changed cells). Both print saved, lost and net us, the worst ratio, the losing-cell count and the worst
 absolute loss. Without ``--net`` the earlier bar stays, so the studies fit under it reproduce.
+
+``--cell-bound B`` adds the near-best test's cell bound to the fit and the score: a rule is feasible (a side passes) only when every
+cell's regret under it, the picked leg over the faster leg, stays within max(B, the default's regret on that cell).
 """
 
 from __future__ import annotations
@@ -377,7 +380,17 @@ def _net_line(n):
     )
 
 
-def constrained_fit(xs, two_feature=False, net=False):
+def _within_cell_bound(xs, rule, bound):
+    """Every cell's regret under ``rule`` is at most max(``bound``, the default's regret): the near-best test's cell bound."""
+    for x in xs:
+        best = min(x["be"], x["fr"])
+        regret = (x["fr"] if _leads(x, rule) else x["be"]) / best
+        if regret > max(bound, (x["fr"] if x["dflt"] else x["be"]) / best) * (1 + 1e-9):
+            return False
+    return True
+
+
+def constrained_fit(xs, two_feature=False, net=False, cell_bound=None):
     """The best feasible rule of one class under the bar ``net`` selects (module docstring), or None."""
 
     def cuts(feat):
@@ -391,6 +404,8 @@ def constrained_fit(xs, two_feature=False, net=False):
         pairs = [r + ("ge", t2, f2) for r in singles[2:] for f2 in ("kv", "q") if f2 != r[2] for t2 in cuts(f2)]
     best = None
     for i, rule in enumerate(singles + pairs):
+        if cell_bound is not None and not _within_cell_bound(xs, rule, cell_bound):
+            continue
         regret, ch = _changed(xs, rule)
         if net:
             n = _net(xs, rule)
@@ -456,6 +471,17 @@ def _entry(key, rule, study):
     return f"    {key!r}: Entry({', '.join(args)}),"
 
 
+def _side_verdict(xs, rule, net=False, cell_bound=None):
+    """One holdout side under a frozen rule: VACUOUS if it changes no cell, else PASS when the bar ``net`` selects holds and, with
+    ``cell_bound``, every cell is within it (the same bound the fit applies)."""
+    _, ch = _changed(xs, rule)
+    if not ch:
+        return "VACUOUS"
+    passed = _net_passes(_net(xs, rule)) if net else _geo(ch) <= 1.0 and max(ch) <= 1.10
+    bounded = cell_bound is None or _within_cell_bound(xs, rule, cell_bound)
+    return "PASS" if passed and bounded else "FAIL"
+
+
 def constrained_main(args, s):
     if args.score:
         rules = {tuple(tuple(v) if isinstance(v, list) else v for v in json.loads(k)): tuple(r) for k, r in json.load(open(args.score)).items()}
@@ -465,14 +491,11 @@ def constrained_main(args, s):
             if rule is None:
                 continue
             _, ch = _changed(xs, rule)
+            verdicts[key[3:]] = _side_verdict(xs, rule, args.net, args.cell_bound)
             if args.net:
-                n = _net(xs, rule)
-                verdicts[key[3:]] = "VACUOUS" if not ch else ("PASS" if _net_passes(n) else "FAIL")
-                print(f"  {key[3:]}  n={len(xs)}  {rule}  {_net_line(n)}  {verdicts[key[3:]]}")
-                continue
-            passed = bool(ch) and _geo(ch) <= 1.0 and max(ch) <= 1.10
-            verdicts[key[3:]] = "PASS" if passed else ("VACUOUS" if not ch else "FAIL")
-            print(f"  {key[3:]}  n={len(xs)}  {rule}  changed {len(ch)} geo {_geo(ch):.3f} worst {max(ch, default=1.0):.3f}  {verdicts[key[3:]]}")
+                print(f"  {key[3:]}  n={len(xs)}  {rule}  {_net_line(_net(xs, rule))}  {verdicts[key[3:]]}")
+            else:
+                print(f"  {key[3:]}  n={len(xs)}  {rule}  changed {len(ch)} geo {_geo(ch):.3f} worst {max(ch, default=1.0):.3f}  {verdicts[key[3:]]}")
         twins = collections.defaultdict(list)
         for tail, v in verdicts.items():
             twins[tail[:-1]].append(v)
@@ -484,7 +507,7 @@ def constrained_main(args, s):
         return 0
     rules = {}
     for key, xs in sorted(_cells(s["train"], s).items(), key=lambda kv: str(kv[0])):
-        rule = constrained_fit(xs, args.two_feature, args.net)
+        rule = constrained_fit(xs, args.two_feature, args.net, args.cell_bound)
         default = _geo([x["au"] / min(x["be"], x["fr"]) for x in xs])
         if rule is None:
             print(f"  {key[3:]}  n={len(xs)}  NO FEASIBLE RULE (default regret {default:.3f}): no entry")
@@ -519,6 +542,7 @@ def main():
     ap.add_argument("--constrained", action="store_true", help="fit under the holdout criterion against the measured default leg")
     ap.add_argument("--two-feature", action="store_true", help="--constrained: also try a second condition on KV or query tokens")
     ap.add_argument("--net", action="store_true", help="--constrained / --score: the net-value bar (AGENTS.md S12)")
+    ap.add_argument("--cell-bound", type=float, help="--constrained / --score: every cell's regret <= max(this, the default's regret)")
     ap.add_argument("--rules-out", help="--constrained: write the fitted rules (JSON) for --score")
     ap.add_argument("--score", help="score these frozen rules (JSON) on the holdout files given as paths")
     args = ap.parse_intermixed_args()  # holdout paths may follow the options

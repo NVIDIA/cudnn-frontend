@@ -45,9 +45,17 @@ def _activation_to_int(activation: str) -> int:
 
 
 def _match_causal_conv1d_output_layout(output: Tensor, public_x: Tensor) -> Tensor:
-    """Preserve the input's dense memory format across backend selection."""
+    """Preserve the input's dense memory format across backend selection.
+
+    An input that is not dense, such as rows that stand at a pitch, has no
+    format to preserve: the result is a dense buffer in the input's dimension
+    order, and an output that already is one is returned without a copy.
+    """
 
     if output.stride() == public_x.stride():
+        return output
+    outer_to_inner = sorted(range(public_x.ndim), key=lambda axis: -public_x.stride(axis))
+    if not public_x.permute(outer_to_inner).is_contiguous() and output.permute(outer_to_inner).is_contiguous():
         return output
     result = torch.empty_like(public_x)
     result.copy_(output)
@@ -305,29 +313,27 @@ def _per_sequence_plan_signature(tensor: Optional[Tensor]):
 
 
 def _btd_row_stride_if_supported(x_btd: Tensor) -> Optional[int]:
-    """Return the validated channel-last row stride of ``x_btd``, or ``None``.
+    """Return the validated channel-last row pitch of ``x_btd``, or ``None``.
 
-    Admits contiguous ``[B, T, D]`` views and 16-byte-aligned row-padded slices
-    whose channel stride is unit and whose batch stride folds into ``[B * T, D]``.
+    Admits contiguous ``[B, T, D]`` views (returning ``D``) and 16-byte-aligned
+    pitched slices ``P > D`` (``P % 8 == 0``) whose channel stride is unit,
+    whose token extent is ``T > 1``, and whose batch stride equals ``T * P``
+    when ``B > 1``. A view of one token row per sequence (``T == 1``) is only
+    admitted when contiguous: its batch stride would reflect a growing buffer
+    extent rather than a stable row pitch.
     """
 
     batch, tokens, channels = x_btd.shape
+    if x_btd.is_contiguous():
+        return channels
     batch_stride, row_stride, channel_stride = x_btd.stride()
-    if channels > 1 and channel_stride != 1:
+    if channel_stride != 1 or tokens == 1:
         return None
-    if tokens > 1:
-        effective_row_stride = row_stride
-    elif batch > 1:
-        effective_row_stride = batch_stride
-    else:
-        effective_row_stride = channels
-    if effective_row_stride < channels:
+    if batch > 1 and batch_stride != tokens * row_stride:
         return None
-    if batch > 1 and batch_stride != tokens * effective_row_stride:
+    if row_stride <= channels or row_stride % 8 != 0:
         return None
-    if effective_row_stride > channels and effective_row_stride % 8 != 0:
-        return None
-    return effective_row_stride
+    return row_stride
 
 
 def _btd_plan_signature(x_btd: Tensor):
@@ -458,7 +464,15 @@ def _run_causal_conv1d_bulk_backend(
     from cudnn.causal_conv1d_bulk_sm100.autograd import row_major_view
 
     # The route admits any contiguous [B, T, D] view; the backend checks exact row-major strides (T == 1 or D == 1 leaves one free).
-    x_btd = row_major_view(x_btd)
+    # It also admits rows that stand at a pitch. Flattening those would copy them, so they keep their storage and get the exact
+    # strides (T * P, P, 1) the backend compares (B == 1 leaves the batch stride free).
+    row_pitch = None if x_btd.is_contiguous() else _btd_row_stride_if_supported(x_btd)
+    if row_pitch is None:
+        x_btd = row_major_view(x_btd)
+    else:
+        pitched_stride = (x_btd.shape[1] * row_pitch, row_pitch, 1)
+        if tuple(x_btd.stride()) != pitched_stride:
+            x_btd = x_btd.as_strided(x_btd.shape, pitched_stride)
     if initial_state is not None:
         initial_state = row_major_view(initial_state)
     if _causal_conv1d_native_route(x_btd, weight, bias, initial_state) == "native-autograd":
@@ -546,12 +560,18 @@ def _can_route_causal_conv1d_bulk(
         return False
     if cu_seqlens is not None and cu_seqlens.device != x.device:
         return False
+    # The route hands the kernel storage, past the dispatcher that resolves an operand PyTorch keeps lazy. A lazy negative view
+    # (Tensor.is_neg()) stores the negation of its values behind the layout, the pitch and the alignment of the tensor it
+    # views. A zero tensor (Tensor._is_zerotensor()) has a layout and no storage: its data pointer is an offset from null,
+    # which the alignment check passes. No check below would stop either, so both stay off the route at every layout, and the
+    # library primitive is given their resolved values.
+    storage_operands = tensors if cu_seqlens is None else (*tensors, cu_seqlens)
+    if any(tensor.is_neg() or tensor._is_zerotensor() for tensor in storage_operands):
+        return False
 
     x_btd = x.transpose(1, 2)
     row_stride = _btd_row_stride_if_supported(x_btd)
     if row_stride is None or x_btd.data_ptr() != x.data_ptr():
-        return False
-    if any(tensor.is_neg() for tensor in tensors):
         return False
     if tuple(weight.stride()) != (4, 1) or (bias is not None and tuple(bias.stride()) != (1,)):
         return False
@@ -640,10 +660,11 @@ def _can_route_causal_conv1d_cake(
         return False
     if cu_seqlens is not None and cu_seqlens.device != x.device:
         return False
+    storage_operands = tensors if cu_seqlens is None else (*tensors, cu_seqlens)
+    if any(tensor.is_neg() or tensor._is_zerotensor() for tensor in storage_operands):
+        return False
     x_btd = x.transpose(1, 2)
     if not x_btd.is_contiguous() or x_btd.data_ptr() != x.data_ptr():
-        return False
-    if any(tensor.is_neg() for tensor in tensors):
         return False
     if not weight.is_contiguous() or (bias is not None and not bias.is_contiguous()):
         return False
@@ -960,9 +981,7 @@ def _run_causal_conv1d_sequence_backend(
     else:
         output_btd = result
         public_final_state = None
-    output = output_btd.transpose(1, 2)
-    if x.transpose(1, 2).is_contiguous():
-        output = _match_causal_conv1d_output_layout(output, x)
+    output = _match_causal_conv1d_output_layout(output_btd.transpose(1, 2), x)
     return output, public_final_state
 
 
@@ -985,7 +1004,11 @@ def causal_conv1d(
     interface: packed offsets prevent cross-sequence filtering, and optional
     initial/final histories contain exactly ``W - 1`` samples. A channel-last
     physical allocation can be passed as its zero-copy ``[B, D, T]`` transpose
-    view. ``seq_idx`` is a reserved compatibility keyword and currently must be
+    view. The token rows of that allocation may also stand at a pitch larger
+    than ``D`` (a 16-byte-aligned slice of a wider buffer): the optimized
+    route reads them where they are in both inference and training and returns
+    a dense output.
+    ``seq_idx`` is a reserved compatibility keyword and currently must be
     ``None``; it and ``cu_seqlens`` are mutually exclusive.
 
     Kernel compilation, schedule selection, workspace allocation, result

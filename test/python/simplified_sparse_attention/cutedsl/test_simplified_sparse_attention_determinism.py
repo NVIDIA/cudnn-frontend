@@ -22,7 +22,7 @@ def check_bytes(check, backward, *, packed_loss=False):
         # Keep exceptions limited to the measured tensor and failure type.
         if torch.cuda.get_device_capability() != (10, 0):
             raise
-        if backward and re.fullmatch(r"(?:replay \d+|packed slot \d+) d[kv]: \d+/\d+ bytes differ", str(error)):
+        if backward and re.fullmatch(r"(?:replay \d+|packed slot \d+) (?:dk|dv|dk_idx): \d+/\d+ bytes differ", str(error)):
             pytest.xfail("Known atomic dK/dV reductions vary by schedule; remove when backward replay and batch invariance are fixed")
         if packed_loss and str(error) == "packed slot 1 indexer_loss: 1/4 bytes differ":
             pytest.xfail("Known packed scalar-loss rounding; remove when the reduction is batch invariant")

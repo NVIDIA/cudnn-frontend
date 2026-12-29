@@ -244,6 +244,9 @@ from cudnn.sdpa.fwd.kernels._common_blackwell import (
     row_max_for_exp2,
     make_sdpa_helpers,
     _bshd as _bshd_view,
+    runtime_scale_log2_magnitude,
+    runtime_scale_negate_bit,
+    runtime_scale_q_col,
 )
 
 if CFG.CTA_MMA != 1 or CFG.TILES_Q != 1:
@@ -412,6 +415,8 @@ BI_M_COL = 2
 # The class's per-row key mask (graph input ``key_mask``): every walked tile takes the masked body and ANDs the row's
 # keep words into the band; the walk itself stays the causal / padding bound, so a row's tile set never depends on mask data.
 KEY_MASK = bool(getattr(CFG, "KEY_MASK", 0))
+# compile(has_device_scale=True) takes a device attn_scale of any sign (the adapter reads this flag).
+DEVICE_SCALE_SIGN = True
 if KEY_MASK and not BI:
     raise ValueError("key_mask is served by the batch-invariant class only")
 
@@ -629,6 +634,8 @@ def _kernel(
     final_o_tensor: Optional[cute.Tensor] = None,
     final_lse_tensor: Optional[cute.Tensor] = None,
     v_paged_hnd: cutlass.Constexpr[bool] = False,
+    # compile(has_device_scale=True): the graph's FP32 attn_scale, multiplied into scale_softmax_log2 (log2(e) from the host).
+    attn_scale_tensor: Optional[cute.Tensor] = None,
 ) -> None:
     rt_splits = n_splits if RUNTIME_SPLIT else None
     if cutlass.const_expr(use_pdl):
@@ -640,6 +647,14 @@ def _kernel(
         # Fold the generic batch scan and split-index quotient/remainder.
         # Only the declared batch capacity is fixed; Q/KV lengths stay live.
         n_batch = cutlass.Int32(1)
+    qk_negate_bit = None
+    q_col = None
+    if cutlass.const_expr(attn_scale_tensor is not None):
+        # Any sign: a negative scale negates BMM1 and runs at |scale|; zero loads a zero Q tile and runs at log2(e).
+        signed_scale_log2 = scale_softmax_log2 * cutlass.Float32(cutlass.make_array_view(attn_scale_tensor)[0])
+        qk_negate_bit = runtime_scale_negate_bit(signed_scale_log2)
+        q_col = runtime_scale_q_col(signed_scale_log2)
+        scale_softmax_log2 = runtime_scale_log2_magnitude(signed_scale_log2)
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     tidx, _, _ = cute.arch.thread_idx()
 
@@ -959,6 +974,7 @@ def _kernel(
             cta_in_pair=cta_in_pair,
             qh_per_kh=qh_per_kh,
             n_splits=rt_splits,
+            qk_negate_bit=qk_negate_bit,
         )
 
     elif warp_idx == CFG.TMALDG_WARP_ID:
@@ -1004,6 +1020,7 @@ def _kernel(
             sf_v_tensor=sf_v_tensor,
             th=th,
             n_splits=rt_splits,
+            q_col=q_col,
         )
 
     elif warp_idx == CFG.TMASTG_WARP_ID:
@@ -1611,6 +1628,7 @@ def _tmaldg_warp_group(
     sf_v_tensor=None,
     th=None,
     n_splits=None,
+    q_col=None,
 ):
     """TMA-LDG warp: one Q slab per tile, then K/V through the STAGES_KV ring (mixed FP8 K/V: through the raw slots)."""
     q_empty_phase = cutlass.Int32(1)
@@ -1758,7 +1776,7 @@ def _tmaldg_warp_group(
             for quad in cutlass.range_constexpr(4 if QUAD else 1):
                 tma_load_tile(
                     sQ[0].shifted(quad * QUAD_ROWS * TMA_QK_GRANU_ELEMS) if QUAD else sQ[0],
-                    tma_q(cutlass.Int32(0), q_head_idx, q_row_base + q_seq_off, q_tma_batch),
+                    tma_q(q_col if cutlass.const_expr(q_col is not None) else cutlass.Int32(0), q_head_idx, q_row_base + q_seq_off, q_tma_batch),
                     bars.mb_q_full[0].smem_ptr,
                     cta_group=1,
                     mcast_mask=tma_mcast_mask,
@@ -2162,6 +2180,7 @@ def _mma_warp_group(
     cta_in_pair,
     qh_per_kh,
     n_splits=None,
+    qk_negate_bit=None,
 ):
     """MMA warp (cga1, one Q sub-tile, two S slots): per KV tile i >= 1 issue
     BMM1(i) into slot i % 2 as soon as K(i) has landed, THEN BMM2(i-1) from the
@@ -2186,6 +2205,8 @@ def _mma_warp_group(
         m_dim=CFG.TILE_M,
         a_negate=int(PARAMS.negate_scores),
     )
+    if cutlass.const_expr(qk_negate_bit is not None):
+        idesc_qk = idesc_qk ^ qk_negate_bit
     idesc_pv = prims.Tcgen05InstrDesc.build(
         c_dtype=cutlass.Float32,
         a_dtype=STORAGE_DTYPE,
@@ -4092,6 +4113,7 @@ def _launch(
     split_count=None,
     use_pdl: cutlass.Constexpr[bool] = False,
     v_paged_hnd: cutlass.Constexpr[bool] = False,
+    attn_scale_ptr: Optional[cute.Pointer] = None,
 ) -> None:
     """TMA construction and launch for the explicit pointer host entry."""
     B, QH, KH, SQ, SKV, _ = problem_size
@@ -4262,6 +4284,7 @@ def _launch(
         final_o_tensor=final_o_tensor,
         final_lse_tensor=final_lse_tensor,
         v_paged_hnd=v_paged_hnd,
+        attn_scale_tensor=(cute.make_tensor(attn_scale_ptr, cute.make_layout((1,), stride=(1,))) if cutlass.const_expr(attn_scale_ptr is not None) else None),
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
@@ -4329,6 +4352,7 @@ def _host_chain(
     split_pitch=None,
     split_count_ptr=None,
     use_pdl: cutlass.Constexpr[bool] = False,
+    attn_scale_ptr: Optional[cute.Pointer] = None,
 ) -> None:
     """Bind the shared explicit SDPA ABI and launch the existing decode kernel.
 
@@ -4459,6 +4483,7 @@ def _host_chain(
         ),
         use_pdl=use_pdl,
         v_paged_hnd=paged_hnd if cutlass.const_expr(paged_v_hnd is None) else paged_v_hnd,
+        attn_scale_ptr=attn_scale_ptr,
     )
 
 
@@ -4510,6 +4535,7 @@ def _host(
     final_lse_ptr: Optional[cute.Pointer] = None,
     final_o_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     final_lse_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    attn_scale_ptr: Optional[cute.Pointer] = None,
     stream: _cuda_driver.CUstream = None,
     use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
@@ -4563,6 +4589,7 @@ def _host(
         use_pdl=use_pdl,
         paged_v_hnd=paged_v_hnd,
         table_v_strides=table_v_strides,
+        attn_scale_ptr=attn_scale_ptr,
     )
 
 
@@ -4705,6 +4732,7 @@ def _host_split(
     split_sm_count: cutlass.Int32 = None,
     split_pitch: cutlass.Int32 = None,
     split_count_ptr: Optional[cute.Pointer] = None,
+    attn_scale_ptr: Optional[cute.Pointer] = None,
 ) -> None:
     """The packed-split host entry with the runtime KV split count (``PARAMS.runtime_split``); no key mask or K/V scale
     pointers (``_validate_params`` refuses those with ``runtime_split``)."""
@@ -4753,6 +4781,7 @@ def _host_split(
         split_count_ptr=split_count_ptr,
         paged_v_hnd=paged_v_hnd,
         table_v_strides=table_v_strides,
+        attn_scale_ptr=attn_scale_ptr,
     )
 
 
@@ -4772,9 +4801,13 @@ def compile_thd_split(
     has_sink: bool = False,
     thd_origin_specs=None,
     use_pdl: bool = False,
+    has_device_scale: bool = False,
 ) -> Callable:
     """Compile only from plan facts; every token capacity and stride is dynamic. ``use_pdl`` is declined: the shared
-    packed split host traces its combine without the programmatic-dependent-launch form."""
+    packed split host traces its combine without the programmatic-dependent-launch form. ``has_device_scale`` (APPENDED): as
+    :func:`compile`'s."""
+    if has_device_scale and (BI or LOW_BIT_KV or O_SCALE or PARAMS.negate_scores):
+        raise ValueError("has_device_scale: half Q/K/V without the batch-invariant class, O scaling or a negated-score plan")
     if use_pdl:
         raise NotImplementedError("use_pdl=True: the packed THD split host carries no programmatic-dependent-launch form; declare use_pdl=False")
     supported_shape = (CFG.TILE_K == CFG.TILE_O == 64) or (
@@ -4806,6 +4839,7 @@ def compile_thd_split(
         runtime_split=RUNTIME_SPLIT,
         device_split=DEVICE_SPLIT,
         side_scales=(cutlass.Uint8, 1) if NVFP4_KV else (cutlass.Float32, 4) if TH_KV else None,
+        device_scale=has_device_scale,
     )
 
 
@@ -4857,6 +4891,7 @@ def compile(  # noqa: A001
     cluster_combine: bool = False,
     has_final_lse: bool = True,
     paged_v_hnd: Optional[bool] = None,
+    has_device_scale: bool = False,
 ) -> Callable:
     """Compile the shared pointer ABI for dense/paged decode. Shapes and strides
     are runtime arguments; head-dim envelopes, Stats presence, pool layout and the
@@ -4865,7 +4900,8 @@ def compile(  # noqa: A001
     key_mask slots through :func:`_host_key_mask` and must agree with the module's KEY_MASK. ``use_pdl`` (APPENDED) launches
     the kernel as a programmatic dependent of the grid in front of it on the stream. ``cluster_combine`` (APPENDED) traces the
     in-launch reduction of the split partials: the host entry then takes the final O / Stats pointers and strides.
-    ``has_final_lse`` is read with it only: False compiles the final Stats store out."""
+    ``has_final_lse`` is read with it only: False compiles the final Stats store out. ``has_device_scale`` (APPENDED) binds a
+    device FP32 attn_scale through ``attn_scale_ptr``, of any sign; ``scale_softmax_log2`` then carries log2(e)."""
     if paged_v_hnd is not None and bool(paged_v_hnd) == bool(paged_hnd):
         paged_v_hnd = None
     _cache_key = _template_key(globals(), locals(), "compile")
@@ -4873,6 +4909,8 @@ def compile(  # noqa: A001
         raise ValueError(f"compile(has_key_mask={has_key_mask}) disagrees with the module's KEY_MASK={KEY_MASK}")
     if ragged_i64 and not RAGGED_Q:
         raise ValueError("ragged_i64 is a RAGGED_Q specialization")
+    if has_device_scale and (has_key_mask or BI or LOW_BIT_KV or O_SCALE or PARAMS.negate_scores):
+        raise ValueError("has_device_scale: half Q/K/V without key_mask, the batch-invariant class, O scaling or a negated-score plan")
     if LOW_BIT_KV and (d_qk, d_v) not in (((128, 128), (64, 64)) if BI else ((128, 128),)):
         raise ValueError("independent FP8 KV storage requires exact D128 head dimensions (D64 or D128 in the batch-invariant class)")
     # Ragged K/V: the block-scale staging follows K's and V's token origins, so ragged Q over dense K/V has no scale addressing.
@@ -4977,6 +5015,7 @@ def compile(  # noqa: A001
                 # The stride slots stay typed whatever the form: the binders fill them on every frame.
                 final_o_strides=i64_3,
                 final_lse_strides=i64_3,
+                attn_scale_ptr=P(cutlass.Float32, 4) if has_device_scale else None,
             )
         ),
     )
