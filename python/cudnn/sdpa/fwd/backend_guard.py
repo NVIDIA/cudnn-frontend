@@ -442,7 +442,40 @@ def backend_engine_guard(graph, facts) -> Dict[int, str]:
         excluded.setdefault(engine, reason)
     for engine, reason in _fp8_thd_d192_hang_engine_guard(graph, facts).items():
         excluded.setdefault(engine, reason)
+    for engine, reason in _thd_remap_batch_engine_guard(graph, facts).items():
+        excluded.setdefault(engine, reason)
     return excluded
+
+
+# The native SM100 forward engine (global id 10, and 3 for implementation=COMPOSITE) refuses a ragged graph with more sequences
+# than its batch remap step holds. The plan builds; only execute fails ("b > REMAP_MAX_BATCH"), so the engine has to be kept off
+# the graph at planning.
+THD_REMAP_MAX_BATCH = 4096
+THD_REMAP_BATCH_ENGINES = {(10, 0): (10, 3), (10, 3): (10, 3)}
+THD_REMAP_BATCH_SINCE = 92500
+# First backend version without the limit, or None. test_sdpa_thd_batch_guard.py::test_limit_is_current reports it.
+THD_REMAP_BATCH_FIXED_IN: Optional[int] = None
+
+
+def _thd_remap_batch_engine_guard(graph, facts) -> Dict[int, str]:
+    import cudnn
+
+    if facts is None or facts.invalid is not None or facts.is_backward or not facts.thd or facts.is_fp8 or facts.is_mxfp8:
+        return {}
+    if facts.shape_overrides or facts.has_paged_kv:  # the declared batch does not say how many sequences a call runs; paged K/V is not known to be limited
+        return {}
+    if facts.s_q == 1 and facts.h_q == facts.h_kv:  # runs past the limit; grouped heads are not known to
+        return {}
+    if facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16) or facts.b <= THD_REMAP_MAX_BATCH:
+        return {}
+    version = cudnn.backend_version()
+    if version < THD_REMAP_BATCH_SINCE or (THD_REMAP_BATCH_FIXED_IN is not None and version >= THD_REMAP_BATCH_FIXED_IN):
+        return {}
+    return {
+        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} runs at most {THD_REMAP_MAX_BATCH} sequences of a ragged SDPA forward graph, "
+        f"this one has {facts.b} (NVIDIA/cudnn-frontend#4147); another engine has to serve it"
+        for engine in THD_REMAP_BATCH_ENGINES.get(facts.device_cc, ())
+    }
 
 
 # The native SM90 forward engine (global id 9, the backend's engine 2) generates a kernel that fails NVRTC at plan finalize for f16 / bf16 SDPA with ragged (THD)
