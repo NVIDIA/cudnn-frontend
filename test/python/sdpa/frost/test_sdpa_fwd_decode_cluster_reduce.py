@@ -893,13 +893,31 @@ def test_d128_swap_ab_reduce_takes_no_more_cluster_waves_than_the_two_launches()
 
 
 def test_d128_swap_ab_sets_outside_the_full_cache_decode_keep_two_launches_on_152_sms():
-    """An MTP or windowed D128 swap-AB set on 152 SMs keeps the two launches at every split; on 148 SMs it reduces."""
+    """On 152 SMs a D128 swap-AB set outside the full-cache decode and outside the measured MTP / long-window domain keeps the
+    two launches at every split; on 148 SMs it reduces."""
+    br = dict(causal=True, bottom_right=True)
     for split in (2, 4, 8, 16):
         k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=split)
         assert not heur.fused_selected(d128_swap_facts(1, sm=152, heads=(8, 1), s_q=2), k)
-        assert not heur.fused_selected(d128_swap_facts(1, s_kv=65536, sm=152, heads=(8, 1), causal=True, bottom_right=True, window_left=4095), k)
+        assert not heur.fused_selected(d128_swap_facts(1, s_kv=65536, sm=152, heads=(8, 1), window_left=127, **br), k)
+        assert not heur.fused_selected(d128_swap_facts(1, s_kv=65536, sm=152, heads=(8, 1), window_left=4095, has_sink=True, **br), k)
+        assert not heur.fused_selected(d128_swap_facts(1, sm=152, cc=(10, 3), heads=(8, 1), s_q=2, **br), k)
     k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=4)
     assert heur.fused_selected(d128_swap_facts(1, heads=(8, 1), s_q=2), k)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [dict(heads=(8, 1), s_q=2), dict(heads=(4, 1), s_q=4), dict(heads=(8, 1), s_q=1, s_kv=65536, window_left=4095)],
+    ids=["q2-g8", "q4-g4", "q1-window"],
+)
+def test_d128_swap_ab_mtp_and_long_window_decode_reduce_on_152_sms(shape):
+    """A bottom-right MTP set filling the 16-column tile, or a single token under a long window, takes the D128 swap-AB split
+    rule on 152 cc 10.0 SMs: two dozen units over a long cache lead with a reduced split, as the full-cache decode does."""
+    f = d128_swap_facts(24, sm=152, causal=True, bottom_right=True, **dict(dict(s_kv=32768), **shape))
+    lead = [k for name, k in _plans(f) if name == SWAP_AB][0]
+    assert lead.split_kv and lead.split_kv > 1 and lead.cluster_reduce, lead
+    assert engines.mismatch(SPECS[SWAP_AB].capabilities, f, lead) is None
 
 
 def test_d128_swap_ab_default_plan_marks_inside_the_rows_only():
