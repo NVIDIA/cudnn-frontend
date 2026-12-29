@@ -51,8 +51,8 @@ every other block of the row and every other row is unaffected.
 Served (declined otherwise, by name): ``width`` 5120 (one thread block a row) on every compute capability 10.x part, and 17408
 (two thread blocks a row) on the parts of ``WIDTH_CC`` -- compute capability 10.0 and 10.7; a 10.3 part declines that width by
 name; ``source`` ``None`` at both widths and ``"swiglu"`` at width 17408 on the parts of ``SOURCE_CC`` -- compute capability
-10.0; every other part declines that source by name (the source has its own list: the width's list records device tests of the
-default source); ``rows`` 1 .. 8192 (a RUNTIME kernel argument); ``x`` bf16 ``[rows, width]`` (``[rows, 2 x width]`` under the
+10.0 and 10.7; every other part declines that source by name (the source has its own list: the width's list records device tests
+of the default source, and the two lists hold the same parts only because both sets of tests have run on them); ``rows`` 1 .. 8192 (a RUNTIME kernel argument); ``x`` bf16 ``[rows, width]`` (``[rows, 2 x width]`` under the
 gate / up source);
 ``scale`` one fp32 element (0-d or ``[1]``; by contract a finite positive value in ``2**-100 .. 2**100`` -- its value is never read
 on the host, and outside that range the reciprocal chain overflows or flushes); ``codes`` uint8 ``[>= rows, width / 2]`` (two codes
@@ -150,7 +150,7 @@ WIDTH_CC: Dict[int, Tuple[Tuple[int, int], ...]] = {17408: ((10, 0), (10, 7))}
 #: its OWN list -- ``WIDTH_CC`` records device tests of the default source and is not read for another one: a compute
 #: capability is listed for a source once the entry's device tests of that source have passed on it, and a part outside the
 #: list declines the source by name.
-SOURCE_CC: Dict[str, Tuple[Tuple[int, int], ...]] = {SOURCE_SWIGLU: ((10, 0),)}
+SOURCE_CC: Dict[str, Tuple[Tuple[int, int], ...]] = {SOURCE_SWIGLU: ((10, 0), (10, 7))}
 
 
 def cc_supported(cc) -> bool:

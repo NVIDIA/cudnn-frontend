@@ -2844,22 +2844,22 @@ def test_swiglu_source_overlap_rule_covers_both_halves_of_x():
 
 @pytest.mark.cpu_only_test
 def test_swiglu_source_is_served_by_its_own_list_of_compute_capabilities(monkeypatch):
-    """The gate / up source has its OWN list (``SOURCE_CC``): compute capability 10.0.  Every other 10.x part declines it BY NAME
-    -- 10.7 too, which the WIDTH's list names for the default source: that list records device tests of the default source and
-    is not read for another one -- with a text that names the source, its listed capabilities, the part and what lists a
-    capability.  The accept / reject pair of each class, in ``check_support`` and on the path a caller reaches (``compile()``,
-    ``compile(rows)`` and the first call, on modelled part facts: no device is touched); the decline sits behind the class gate
-    and in front of the DSL gates, and a declined compile builds and allocates nothing.  The default source's answers at the
-    width are those of the width's list alone."""
+    """The gate / up source has its OWN list (``SOURCE_CC``): compute capability 10.0 and 10.7.  Every other 10.x part declines
+    it BY NAME with a text that names the source, its listed capabilities, the part and what lists a capability.  The accept /
+    reject pair of each class, in ``check_support`` and on the path a caller reaches (``compile()``, ``compile(rows)`` and the
+    first call, on modelled part facts: no device is touched); the decline sits behind the class gate and in front of the DSL
+    gates, and a declined compile builds and allocates nothing.  ONE list is read per form: the default source's answers at the
+    width are those of the width's list alone, and -- the two lists name the same parts today -- with either list shortened to
+    10.0 in the model, 10.7 declines the form of THAT list by name and keeps serving the other."""
     from cudnn.frost import buffers
 
-    assert entry.SOURCE_CC == {SWIGLU: ((10, 0),)} and entry.WIDTH_CC == {WIDE_WIDTH: ((10, 0), (10, 7))}
+    assert entry.SOURCE_CC == {SWIGLU: ((10, 0), (10, 7))} and entry.WIDTH_CC == {WIDE_WIDTH: ((10, 0), (10, 7))}
     ops, default_ops = _swiglu_host_operands(), _host_operands(width=SWIGLU_WIDTH)
-    listed, unlisted = ((10, 0),), ((10, 7), (10, 3), (10, 1), (10, 9))
+    listed, unlisted = ((10, 0), (10, 7)), ((10, 3), (10, 1), (10, 9))
 
     def text(cc):
         here = rf"{cc[0]}\.{cc[1]}"
-        served = rf"serves the swiglu source on compute capability 10\.0; this device is {here}\. "
+        served = rf"serves the swiglu source on compute capability 10\.0, 10\.7; this device is {here}\. "
         return served + rf".* device tests of that source have passed on it, and they have not on {here}$"
 
     form, default = _swiglu_cfg(), _cfg(width=SWIGLU_WIDTH)
@@ -2870,7 +2870,16 @@ def test_swiglu_source_is_served_by_its_own_list_of_compute_capabilities(monkeyp
             _swiglu_check(ops, device_cc=cc)
         message = entry.source_cc_error(SWIGLU, cc)
         assert entry.form_cc_error(form, cc) == message and "width" not in message, "the source's decline names the source's list, not the width's"
-    assert _check(default_ops, SWIGLU_WIDTH, device_cc=(10, 7)) == 3, "cc 10.7 serves the default source at the width"
+    with monkeypatch.context() as model:  # the source's list alone shortened: 10.7 declines the source and serves the default source
+        model.setattr(entry, "SOURCE_CC", {SWIGLU: ((10, 0),)})
+        with pytest.raises(NotImplementedError, match=r"serves the swiglu source on compute capability 10\.0; this device is 10\.7\. "):
+            _swiglu_check(ops, device_cc=(10, 7))
+        assert _check(default_ops, SWIGLU_WIDTH, device_cc=(10, 7)) == 3 and entry.form_cc_error(default, (10, 7)) is None
+    with monkeypatch.context() as model:  # the width's list alone shortened: 10.7 declines the default source and serves the source
+        model.setattr(entry, "WIDTH_CC", {WIDE_WIDTH: ((10, 0),)})
+        with pytest.raises(NotImplementedError, match=r"serves width 17408 on compute capability 10\.0; this device is 10\.7\. "):
+            _check(default_ops, SWIGLU_WIDTH, device_cc=(10, 7))
+        assert _swiglu_check(ops, device_cc=(10, 7)) == 3 and entry.form_cc_error(form, (10, 7)) is None
     assert all(entry.source_cc_error(None, cc) is None for cc in listed + unlisted)
     assert all(entry.form_cc_error(default, cc) == entry.width_cc_error(SWIGLU_WIDTH, cc) for cc in listed + unlisted)
     with pytest.raises(NotImplementedError, match=r"serves compute capability 10\.x \(SM100-class\); this device is 9\.0"):
