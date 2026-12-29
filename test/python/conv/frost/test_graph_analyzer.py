@@ -56,12 +56,25 @@ def test_dense_scale_residual(alpha_op, residual_op, reverse, unary):
     assert analysis.output is result
     assert analysis.epilogue == ("relu" if unary else "identity")
     assert analysis.epilogue_attrs == ((("negative_slope", 0.25),) if unary else ())
-    scaling = analysis.scale_residual
-    if not binary_nodes:
-        assert scaling is None
+    matched_binary = []
+    if alpha_op:
+        assert analysis.alpha_scale is not None
+        assert analysis.alpha_scale.alpha is alpha
+        matched_binary.append(analysis.alpha_scale.scale_node)
     else:
-        assert scaling.alpha is alpha and scaling.beta is beta and scaling.residual is residual
-        assert set(scaling.pointwise_nodes) == set(binary_nodes)
+        assert analysis.alpha_scale is None
+    if residual_op:
+        assert analysis.beta_residual is not None
+        assert analysis.beta_residual.residual is residual and analysis.beta_residual.beta is beta
+        matched_binary.append(analysis.beta_residual.add_node)
+        if beta is not None:
+            assert analysis.beta_residual.scale_node is not None
+            matched_binary.append(analysis.beta_residual.scale_node)
+        else:
+            assert analysis.beta_residual.scale_node is None
+    else:
+        assert analysis.beta_residual is None
+    assert set(matched_binary) == set(binary_nodes)
 
 
 def test_dense_duplicate_names_cannot_hide_materialized_intermediate():

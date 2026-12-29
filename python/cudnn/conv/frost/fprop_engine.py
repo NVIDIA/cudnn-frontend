@@ -16,11 +16,12 @@ import cudnn
 import cutlass
 from cuda.bindings import driver as _cuda
 from cudnn import behavior_note
+from cudnn._device import pointer_device
 from cudnn.engines.base import BaseEngine, CompiledPlan, ExecutionContext, PlanConfig, require_stream
 from cudnn.frost import buffers
-from cudnn.frost.workspace import Workspace
+from cudnn.frost.workspace import Workspace, check_workspace_device
 from cudnn.frost.device import current_device
-from cudnn.conv.frost.graph_analyzer import analyze_fprop, FpropGraph
+from cudnn.conv.frost.graph_analyzer import AlphaScaleData, BetaResidualData, FpropGraph, analyze_fprop
 
 from .checks import (
     BLOCK_SCALE_CUTEDSL_MIN_VERSION,
@@ -31,10 +32,15 @@ from .checks import (
     _check_matching_channels,
     _check_conv_mode,
     _check_3d_conv_geometry,
+    _check_dense_device_tensor,
+    _check_dense_scalar,
+    _check_dense_virtual_intermediates,
+    _check_epilogue_op,
     _check_output_shapes,
     _check_alignment,
     _check_channels_last_3d_layout,
     _check_fp32_compute_type,
+    _effective_dtype,
 )
 from cudnn.frost.buffers import (
     FP4_RUNTIME_DTYPES as _FP4_RUNTIME_DTYPES,
@@ -48,22 +54,49 @@ from cudnn.frost.buffers import (
 from .utils import (
     _BLOCK_SCALE_OUTPUT_SPECS,
     _CUTLASS_STORAGE_DTYPES,
+    _HostScalarDescriptor,
     _ONE,
     _ZERO,
     _storage_dtype_name,
     _tuple_param,
     _channels_last_3d_stride,
+    _host_scalar_descriptor,
     _physical_channel_shape,
+    _read_host_fp32_scalar,
     _cutlass_block_scale_output_dtype,
 )
 
 _MISSING_DEVICE = object()
 
 
-def _check_dense_support(analysis: FpropGraph) -> None:
-    _check_cutedsl("frost_conv dense convolution", DENSE_CUTEDSL_MIN_VERSION)
-    if analysis.scale_residual is not None:
-        raise NotImplementedError("frost_conv: the dense plan cannot bind scaling or residual operands")
+def _check_dense_workspace_device(buffer, ptr: int, expected_device: int) -> None:
+    """Validate workspace CUDA residency and ordinal across DLPack, Python, and raw-pointer producers."""
+    dl_device = getattr(buffer, "__dlpack_device__", None)
+    if dl_device is not None:
+        if tuple(dl_device()) != (2, expected_device):
+            raise ValueError(f"frost_conv: workspace must be on CUDA device {expected_device}")
+        return
+    observed = getattr(buffer, "device", _MISSING_DEVICE)
+    if observed is not _MISSING_DEVICE:
+        if getattr(observed, "type", None) != "cuda" or getattr(observed, "index", None) != expected_device:
+            raise ValueError(f"frost_conv: workspace must be on CUDA device {expected_device}")
+        return
+    check_workspace_device(buffer, ptr, expected_device, "frost_conv")
+
+
+def _ranges_overlap(start_a: int, nbytes_a: int, start_b: int, nbytes_b: int) -> bool:
+    return start_a < start_b + nbytes_b and start_b < start_a + nbytes_a
+
+
+def _trailing_launch_args(*, has_alpha: bool, has_beta: bool, flags, alpha, beta, c_input) -> tuple:
+    """Build trailing launch arguments matching templates.sm100_conv_fprop.compile()."""
+    if has_beta:
+        return (flags, alpha if has_alpha else None, beta, c_input)
+    if has_alpha:
+        return (flags, alpha)
+    if flags is not None:
+        return (flags,)
+    return ()
 
 
 class _Sm100FrostConvFpropPlan(CompiledPlan):
@@ -74,7 +107,7 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
     @staticmethod
     def check_support(analysis: FpropGraph) -> None:
         """Decline unsupported dense graphs before compilation, including unqualified C96 architectures."""
-        _check_dense_support(analysis)
+        _check_cutedsl("frost_conv dense convolution", DENSE_CUTEDSL_MIN_VERSION)
         _check_sm100()
 
         # The dense template writes its epilogue result straight to Y; it has no
@@ -90,24 +123,40 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
 
         node = analysis.conv_node
         image, weight, output = analysis.image, analysis.weight, analysis.output
-        tensors = (image, weight, output)
-        _check_5d_inputs(tuple(zip(("image", "weight", "Y"), tensors)))
+        alpha_scale = analysis.alpha_scale
+        beta_residual = analysis.beta_residual
+        residual = beta_residual.residual if beta_residual is not None else None
+
+        device_tensors = (("image", image), ("weight", weight), ("Y", output))
+        if residual is not None:
+            device_tensors += (("C", residual),)
+        for role, tensor in device_tensors:
+            _check_dense_device_tensor(role, tensor)
+
+        _check_5d_inputs(device_tensors)
         _check_matching_channels(image, weight)
         _check_conv_mode(node)
         expected_output = _check_3d_conv_geometry(node, image, weight)
 
-        image_dtype = _storage_dtype_name(image.data_type)
-        weight_dtype = _storage_dtype_name(weight.data_type)
-        output_dtype = _storage_dtype_name(output.data_type)
+        image_dt = _effective_dtype(image, analysis.context)
+        weight_dt = _effective_dtype(weight, analysis.context)
+        output_dt = _effective_dtype(output, analysis.context)
+        image_dtype = _storage_dtype_name(image_dt)
+        weight_dtype = _storage_dtype_name(weight_dt)
+        output_dtype = _storage_dtype_name(output_dt)
         supported = ", ".join(sorted(_CUTLASS_STORAGE_DTYPES.keys()))
         if image_dtype is None:
-            raise NotImplementedError(f"frost_conv: unsupported image dtype {image.data_type}; supported dtypes: {supported}")
+            raise NotImplementedError(f"frost_conv: unsupported image dtype {image_dt}; supported dtypes: {supported}")
         if weight_dtype is None:
-            raise NotImplementedError(f"frost_conv: unsupported weight dtype {weight.data_type}; supported dtypes: {supported}")
-        if image.data_type != weight.data_type:
-            raise NotImplementedError(f"frost_conv requires image and weight to have the same dtype; got {image.data_type} and {weight.data_type}")
+            raise NotImplementedError(f"frost_conv: unsupported weight dtype {weight_dt}; supported dtypes: {supported}")
+        if image_dt != weight_dt:
+            raise NotImplementedError(f"frost_conv requires image and weight to have the same dtype; got {image_dt} and {weight_dt}")
         if output_dtype is None:
-            raise NotImplementedError(f"frost_conv: unsupported output dtype {output.data_type}; supported dtypes: {supported}")
+            raise NotImplementedError(f"frost_conv: unsupported output dtype {output_dt}; supported dtypes: {supported}")
+        if residual is not None:
+            residual_dt = _effective_dtype(residual, analysis.context)
+            if residual_dt != output_dt:
+                raise NotImplementedError(f"frost_conv requires residual C to match output Y dtype; got {residual_dt} and {output_dt}")
 
         _check_alignment(
             image,
@@ -120,11 +169,12 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
         # C need not fill the mainloop channel tile: TMA zero-fills a partial
         # final tile. The exception is BF16 C96 with K96 or K192, which the
         # template always schedules with its C96 variant; that variant is
-        # qualified only for causal geometry without an epilogue.
+        # qualified only for causal geometry without a unary epilogue.
         c96_family = image_dtype == output_dtype == "bfloat16" and image.dim[1] == 96 and weight.dim[0] in (96, 192)
         c96_causal = (
             c96_family
             and analysis.epilogue_node is None
+            and analysis.epilogue == "identity"
             and tuple(weight.dim[2:]) == (3, 3, 3)
             and _tuple_param(node, "stride", _ONE) == _ONE
             and _tuple_param(node, "dilation", _ONE) == _ONE
@@ -139,54 +189,130 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
                 "post-padding (0, 1, 1), unit stride and dilation, and no epilogue"
             )
 
-        _check_output_shapes(expected_output, (("output", output),))
+        output_shape_checks = (("output", output),)
+        if residual is not None:
+            output_shape_checks += (("C", residual),)
+        _check_output_shapes(expected_output, output_shape_checks)
+
+        if alpha_scale is not None:
+            _check_dense_scalar("alpha", alpha_scale.alpha, analysis.context)
+        if beta_residual is not None and beta_residual.beta is not None:
+            _check_dense_scalar("beta", beta_residual.beta, analysis.context)
+
+        binary_nodes = ()
+        if alpha_scale is not None:
+            binary_nodes += (alpha_scale.scale_node,)
+        if beta_residual is not None:
+            if beta_residual.scale_node is not None:
+                binary_nodes += (beta_residual.scale_node,)
+            binary_nodes += (beta_residual.add_node,)
 
         if node.compute_data_type not in (None, cudnn.data_type.FLOAT):
             raise NotImplementedError("frost_conv requires FP32 compute")
+        for pw_node in binary_nodes:
+            if pw_node.compute_data_type not in (None, cudnn.data_type.FLOAT):
+                raise NotImplementedError("frost_conv requires FP32 pointwise compute")
+            if pw_node.params.keys() != {"mode"} or pw_node.params.get("mode") not in ("mul", "scale", "add"):
+                raise NotImplementedError(f"frost_conv: unsupported binary pointwise parameters {pw_node.params}")
         if analysis.epilogue_node is not None and analysis.epilogue_node.compute_data_type not in (None, cudnn.data_type.FLOAT):
             raise NotImplementedError("frost_conv requires FP32 unary epilogue compute")
         _check_fp32_compute_type(analysis.context)
-        if analysis.epilogue_node is not None and analysis.context.intermediate_data_type != cudnn.data_type.FLOAT:
-            raise NotImplementedError(
-                "frost_conv requires a FLOAT convolution intermediate for unary fusion because the backend applies the epilogue "
-                f"directly to its FP32 accumulator; got {analysis.context.intermediate_data_type}"
-            )
+        _check_epilogue_op("frost_conv", analysis.epilogue, analysis.epilogue_attrs)
 
-        _check_channels_last_3d_layout(tuple(zip(("image", "weight", "Y"), tensors)))
+        fused_nodes = (node,) + binary_nodes + ((analysis.epilogue_node,) if analysis.epilogue_node is not None else ())
+        _check_dense_virtual_intermediates(fused_nodes, output, expected_output, analysis.context)
 
-    def __init__(self, compiled, tensors, device: int, conv_params):
-        """Retain graph bindings, runtime convolution geometry, and workspace requirements."""
+        _check_channels_last_3d_layout(device_tensors)
+
+    def __init__(
+        self,
+        compiled,
+        tensors,
+        device: int,
+        conv_params,
+        *,
+        alpha_scale: AlphaScaleData | None = None,
+        beta_residual: BetaResidualData | None = None,
+        context=None,
+    ):
+        """Retain immutable graph bindings, scalar descriptors, runtime convolution geometry, and workspace requirements."""
         self._conv_params = tuple(tuple(cutlass.Int32(v) for v in values) for values in conv_params)
         self._compiled = compiled
-        self._tensors = tuple(tensors)
-        self._shapes = tuple(tuple(t.dim) for t in tensors)
-        self._dtypes = tuple(_storage_dtype_name(t.data_type) for t in tensors)
-        self._indices = None
+        self._has_alpha = alpha_scale is not None
+        self._has_beta = beta_residual is not None
+        self._alpha_spec = _host_scalar_descriptor("alpha", alpha_scale.alpha) if alpha_scale is not None else None
+        if beta_residual is None:
+            self._beta_spec = None
+        elif beta_residual.beta is not None:
+            self._beta_spec = _host_scalar_descriptor("beta", beta_residual.beta)
+        else:
+            # Implicit beta = 1.0 (conv + C) shares the explicit-beta compiled artifact.
+            self._beta_spec = _HostScalarDescriptor("beta", uid=None, scalar_type=None, default_value=1.0)
+
+        device_tensors = (*tensors, beta_residual.residual) if beta_residual is not None else tuple(tensors)
+        self._roles = ("image", "weight", "Y", "C") if beta_residual is not None else ("image", "weight", "Y")
+        self._tensors = device_tensors
+        self._shapes = tuple(tuple(int(v) for v in t.dim) for t in device_tensors)
+        self._strides = tuple(_channels_last_3d_stride(s) for s in self._shapes)
+        self._dtypes = tuple(_storage_dtype_name(t.data_type if context is None else _effective_dtype(t, context)) for t in device_tensors)
+        self._nbytes = tuple(prod(s) * buffers.DTYPE_ITEMSIZE[dt] for s, dt in zip(self._shapes, self._dtypes))
         self._device = int(device)
         self._workspace_bytes = int(getattr(compiled, "workspace_bytes", 0))
 
     def get_workspace_size(self) -> int:
         return self._workspace_bytes
 
-    def execute(self, graph, variant_pack, ctx: ExecutionContext) -> None:
+    def _resolve_scalars(self, variant_pack) -> tuple[cutlass.Float32 | None, cutlass.Float32 | None]:
+        alpha = _read_host_fp32_scalar(variant_pack, self._alpha_spec, "frost_conv") if self._alpha_spec is not None else None
+        beta = _read_host_fp32_scalar(variant_pack, self._beta_spec, "frost_conv") if self._beta_spec is not None else None
+        return alpha, beta
+
+    def _validate_execution(self, variant_pack, ctx: ExecutionContext):
+        """Validate device, overrides, operands, aliases, workspace, and host scalars before any launch."""
+        if ctx.context is not None:
+            raise ValueError("frost_conv takes no execution context")
         # The compiled artifact bakes in device properties (max active clusters), so it
         # cannot be launched on a device other than the one it was built for.
-        """Validate current storage and launch with zero-copy views and caller-owned scratch."""
         launch_device = current_device()
         if launch_device != self._device:
             raise ValueError(f"frost_conv: plan was built for cuda:{self._device}, but execute would launch on cuda:{launch_device}")
+        if getattr(variant_pack, "overridden", ()):
+            raise ValueError("frost_conv: execute-time shape and stride overrides are not supported")
 
-        if self._indices is None:
-            try:
-                self._indices = [variant_pack.index_of(tensor.uid) for tensor in self._tensors]
-            except KeyError as exc:
-                raise ValueError(f"frost_conv: tensor uid {exc} is bound by the kernel but is not an operand of this graph") from exc
+        try:
+            indices = [variant_pack.index_of(tensor.uid) for tensor in self._tensors]
+        except KeyError as exc:
+            raise ValueError(f"frost_conv: tensor uid {exc} is bound by the kernel but is not an operand of this graph") from exc
 
-        operands = variant_pack.operands(self._indices)
-        for role, operand, shape, dtype in zip(("image", "weight", "Y"), operands, self._shapes, self._dtypes):
+        native = getattr(variant_pack, "native", None)
+        if native is not None:
+            for role, index, required_bytes in zip(self._roles, indices, self._nbytes):
+                if not native.is_filled(index):
+                    raise ValueError(f"frost_conv: missing device buffer for {role}")
+                ptr = int(native.pointer(index))
+                if not ptr:
+                    raise ValueError(f"frost_conv: {role} must have a non-null device pointer")
+                if ptr % 16:
+                    raise ValueError(f"frost_conv: {role} must be 16-byte aligned")
+                observed = variant_pack.observed_bytes(index)
+                if 0 <= observed < required_bytes:
+                    raise ValueError(f"frost_conv: {role} requires {required_bytes} bytes of device storage; got {observed}")
+                kind, ordinal = variant_pack.observed_device(index)
+                if kind == -1:
+                    try:
+                        resolved_dev = pointer_device(ptr)
+                    except RuntimeError as exc:
+                        raise ValueError(f"frost_conv: {role} device residency could not be verified") from exc
+                    if resolved_dev != self._device:
+                        raise ValueError(f"frost_conv: {role} must reside on cuda:{self._device}")
+                elif kind != 2 or ordinal != self._device:  # kDLCUDA == 2
+                    raise ValueError(f"frost_conv: {role} must reside on cuda:{self._device}")
+
+        operands = variant_pack.operands(indices)
+        ptrs = []
+        for role, operand, shape, expected_stride, dtype in zip(self._roles, operands, self._shapes, self._strides, self._dtypes):
             actual_shape = tuple(operand.shape)
             actual_stride = tuple(operand.stride())
-            expected_stride = _channels_last_3d_stride(shape)
             if actual_shape != shape or actual_stride != expected_stride:
                 raise ValueError(
                     f"frost_conv: {role} must have shape {shape} and compact channels-last stride {expected_stride}; "
@@ -194,39 +320,61 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
                 )
             if operand.dtype != dtype:
                 raise ValueError(f"frost_conv: {role} must have dtype {dtype}; got {operand.dtype}")
-            if operand.data_ptr() % 16:
+            ptr = int(operand.data_ptr())
+            if not ptr:
+                raise ValueError(f"frost_conv: {role} must have a non-null device pointer")
+            if ptr % 16:
                 raise ValueError(f"frost_conv: {role} must be 16-byte aligned")
+            ptrs.append(ptr)
 
-        image, weight, output = operands
+        # Output Y must be disjoint from X and W; with a residual C, Y may be
+        # completely disjoint or alias C identically, never partially overlap.
+        y_ptr, y_bytes = ptrs[2], self._nbytes[2]
+        for idx in (0, 1):
+            if _ranges_overlap(y_ptr, y_bytes, ptrs[idx], self._nbytes[idx]):
+                raise ValueError(f"frost_conv: output Y must not overlap {self._roles[idx]}")
+        if self._has_beta:
+            c_ptr, c_bytes = ptrs[3], self._nbytes[3]
+            if _ranges_overlap(y_ptr, y_bytes, c_ptr, c_bytes) and c_ptr != y_ptr:
+                raise ValueError("frost_conv: output Y must not partially overlap residual C")
+
+        flags = None
+        if self._workspace_bytes:
+            workspace = Workspace.over(variant_pack, self._workspace_bytes, "frost_conv")
+            _check_dense_workspace_device(ctx.workspace, variant_pack.workspace, self._device)
+            ws_start = variant_pack.workspace
+            for role, op_ptr, op_bytes in zip(self._roles, ptrs, self._nbytes):
+                if _ranges_overlap(ws_start, self._workspace_bytes, op_ptr, op_bytes):
+                    raise ValueError(f"frost_conv: workspace must not overlap {role}")
+            flags = workspace.view(0, "int32", (96,))
+
+        alpha, beta = self._resolve_scalars(variant_pack)
+        stream = _cuda.CUstream(require_stream(ctx.stream, "frost_conv"))
+        return operands, flags, alpha, beta, stream
+
+    def execute(self, graph, variant_pack, ctx: ExecutionContext) -> None:
+        """Validate current storage and launch with zero-copy views and caller-owned scratch."""
+        operands, flags, alpha, beta, stream = self._validate_execution(variant_pack, ctx)
+        image, weight, output = operands[:3]
+        c_input = operands[3].permute(0, 2, 3, 4, 1) if self._has_beta else None
+        trailing = _trailing_launch_args(
+            has_alpha=self._has_alpha,
+            has_beta=self._has_beta,
+            flags=flags,
+            alpha=alpha,
+            beta=beta,
+            c_input=c_input,
+        )
         # The graph follows PyTorch/cuDNN's NCDHW/KCTRS convention, while the
         # im2col template consumes zero-copy NDHWC/KTRSC/NZPQK views.
-        args = (
+        self._compiled(
             image.permute(0, 2, 3, 4, 1),
             weight.permute(0, 2, 3, 4, 1),
             output.permute(0, 2, 3, 4, 1),
-            _cuda.CUstream(require_stream(ctx.stream, "frost_conv")),
+            stream,
             *self._conv_params,
+            *trailing,
         )
-        if self._workspace_bytes:
-            device = getattr(ctx.workspace, "__dlpack_device__", None)
-            if device is None:
-                # Raw addresses have no observable placement; Python producers may.
-                observed = getattr(ctx.workspace, "device", _MISSING_DEVICE)
-                if observed is not _MISSING_DEVICE and (getattr(observed, "type", None) != "cuda" or getattr(observed, "index", None) != self._device):
-                    raise ValueError(f"frost_conv: workspace must be on CUDA device {self._device}")
-            elif tuple(device()) != (2, self._device):
-                raise ValueError(f"frost_conv: workspace must be on CUDA device {self._device}")
-            workspace = Workspace.over(variant_pack, self._workspace_bytes, "frost_conv")
-            start = variant_pack.workspace
-            end = start + self._workspace_bytes
-            for role, operand, shape, dtype in zip(("image", "weight", "Y"), operands, self._shapes, self._dtypes):
-                operand_start = operand.data_ptr()
-                operand_end = operand_start + prod(shape) * buffers.DTYPE_ITEMSIZE[dtype]
-                if start < operand_end and operand_start < end:
-                    raise ValueError(f"frost_conv: workspace must not overlap {role}")
-            self._compiled(*args, workspace.view(0, "int32", (96,)))
-        else:
-            self._compiled(*args)
 
 
 class _Sm100FrostBlockScaleConvFpropPlan(CompiledPlan):
@@ -367,6 +515,8 @@ class _Sm100FrostBlockScaleConvFpropPlan(CompiledPlan):
         block_scale = analysis.block_scale_data
         if block_scale is None:
             raise NotImplementedError("frost_conv: missing block-scale graph metadata")
+        if analysis.alpha_scale is not None or analysis.beta_residual is not None:
+            raise NotImplementedError("frost_conv: block-scale convolution does not support scaling or residual addition")
         image, weight, sfa, sfb, output = analysis.image, analysis.weight, block_scale.sfa, block_scale.sfb, analysis.output
         output_quantize = analysis.output_quantize_data
         output_scale = output_quantize.scale if output_quantize is not None else None
@@ -508,16 +658,16 @@ class FrostConvFpropEngine(BaseEngine):
 
     def build_plan(self, graph: "pygraph", plan: PlanConfig, ctx: ExecutionContext = None) -> CompiledPlan:
         analysis = analyze_fprop(graph)
-        node = analysis.conv_node
-        image, weight, output = analysis.image, analysis.weight, analysis.output
-        ncdhw = tuple(image.dim)
-        ktrs = (weight.dim[0], weight.dim[2], weight.dim[3], weight.dim[4])
-        pre_padding = _tuple_param(node, "pre_padding", _ZERO)
-        post_padding = _tuple_param(node, "post_padding", _ZERO)
-        stride = _tuple_param(node, "stride", _ONE)
-        dilation = _tuple_param(node, "dilation", _ONE)
         if analysis.block_scale_data is not None:
-            _check_cutedsl("frost_conv block-scale convolution", BLOCK_SCALE_CUTEDSL_MIN_VERSION)
+            _Sm100FrostBlockScaleConvFpropPlan.check_support(analysis)
+            node = analysis.conv_node
+            image, weight, output = analysis.image, analysis.weight, analysis.output
+            ncdhw = tuple(image.dim)
+            ktrs = (weight.dim[0], weight.dim[2], weight.dim[3], weight.dim[4])
+            pre_padding = _tuple_param(node, "pre_padding", _ZERO)
+            post_padding = _tuple_param(node, "post_padding", _ZERO)
+            stride = _tuple_param(node, "stride", _ONE)
+            dilation = _tuple_param(node, "dilation", _ONE)
             # Keep compiler-template imports lazy so engine discovery does not load them.
             from .templates.sm100_block_scale_conv_fprop import compile
 
@@ -539,12 +689,24 @@ class FrostConvFpropEngine(BaseEngine):
                 current_device(),
             )
         else:
-            _check_dense_support(analysis)
+            _Sm100FrostConvFpropPlan.check_support(analysis)
+            node = analysis.conv_node
+            image, weight, output = analysis.image, analysis.weight, analysis.output
+            alpha_scale = analysis.alpha_scale
+            beta_residual = analysis.beta_residual
+            has_alpha = alpha_scale is not None
+            has_beta = beta_residual is not None
+            ncdhw = tuple(image.dim)
+            ktrs = (weight.dim[0], weight.dim[2], weight.dim[3], weight.dim[4])
+            pre_padding = _tuple_param(node, "pre_padding", _ZERO)
+            post_padding = _tuple_param(node, "post_padding", _ZERO)
+            stride = _tuple_param(node, "stride", _ONE)
+            dilation = _tuple_param(node, "dilation", _ONE)
             # Keep compiler-template imports lazy so engine discovery does not load them.
             from .templates.sm100_conv_fprop import compile
 
-            ab_dtype = _CUTLASS_STORAGE_DTYPES[_storage_dtype_name(image.data_type)]
-            c_dtype = _CUTLASS_STORAGE_DTYPES[_storage_dtype_name(output.data_type)]
+            ab_dtype = _CUTLASS_STORAGE_DTYPES[_storage_dtype_name(_effective_dtype(image, analysis.context))]
+            c_dtype = _CUTLASS_STORAGE_DTYPES[_storage_dtype_name(_effective_dtype(output, analysis.context))]
             compiled = compile(
                 ncdhw=ncdhw,
                 ktrs=ktrs,
@@ -556,8 +718,18 @@ class FrostConvFpropEngine(BaseEngine):
                 epilogue_attrs=analysis.epilogue_attrs,
                 ab_dtype=ab_dtype,
                 c_dtype=c_dtype,
+                has_alpha=has_alpha,
+                has_beta=has_beta,
             )
-            return _Sm100FrostConvFpropPlan(compiled, (image, weight, output), current_device(), (post_padding, pre_padding, stride, dilation))
+            return _Sm100FrostConvFpropPlan(
+                compiled,
+                (image, weight, output),
+                current_device(),
+                (post_padding, pre_padding, stride, dilation),
+                alpha_scale=alpha_scale,
+                beta_residual=beta_residual,
+                context=analysis.context,
+            )
 
 
 def FrostConvFpropEngines(ids: dict[str, int]) -> list[BaseEngine]:

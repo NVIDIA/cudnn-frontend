@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Dense FROST convolution forward with a runtime FP32 accumulator scale (alpha).
+"""Direct-template coverage for dense FROST convolution forward with runtime FP32 alpha.
 
-The graph engine does not pass alpha yet, so these tests compile the template
-directly, the way an ahead-of-time build does.
+These tests compile the template directly to isolate the kernel's optional
+alpha path independently of graph planning and variant-pack binding.
 """
 
 from __future__ import annotations

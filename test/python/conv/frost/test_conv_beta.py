@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Dense FROST convolution forward that adds an optional scaled source tensor (beta).
+"""Direct-template coverage for dense FROST convolution forward with runtime beta.
 
 The kernel writes epilogue(alpha * acc + beta * source), where a dedicated
 epilogue-load warp streams the source into shared memory through TMA. Leaving
-beta None compiles out the epilogue-load warp and source SMEM stages. The graph
-engine does not pass beta yet, so these tests compile the template directly,
-the way an ahead-of-time build does.
+beta None compiles out the epilogue-load warp and source SMEM stages. These
+tests compile the template directly to cover explicit tile configurations and
+compile-factory contracts independently of graph planning.
 """
 
 from __future__ import annotations

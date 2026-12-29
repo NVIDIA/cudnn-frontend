@@ -176,3 +176,64 @@ def _check_channels_last_3d_layout(tensors, *, logical: bool = False) -> None:
 def _check_fp32_compute_type(context: GraphContext):
     if context.compute_data_type != cudnn.data_type.FLOAT:
         raise NotImplementedError("frost conv: compute type must be FP32")
+
+
+def _effective_dtype(tensor, context: GraphContext):
+    return tensor.get_data_type() or (context.intermediate_data_type if tensor.is_virtual else context.io_data_type)
+
+
+def _check_no_ragged_or_reordering(role: str, tensor) -> None:
+    if getattr(tensor, "ragged_offset", None) is not None:
+        raise NotImplementedError(f"frost_conv: {role} does not support ragged offsets")
+    if getattr(tensor, "reordering_type", None) not in (None, cudnn.tensor_reordering.NONE):
+        raise NotImplementedError(f"frost_conv: {role} does not support reordered storage")
+
+
+def _check_dense_device_tensor(role: str, tensor) -> None:
+    if tensor.is_virtual:
+        raise NotImplementedError(f"frost_conv: {role} must be a materialized device tensor")
+    if tensor.is_pass_by_value or getattr(tensor, "pass_by_value", None) is not None or getattr(tensor, "scalar_type", None) is not None:
+        raise NotImplementedError(f"frost_conv: {role} must be a device tensor, not pass-by-value")
+    _check_no_ragged_or_reordering(role, tensor)
+
+
+def _check_dense_scalar(role: str, tensor, context: GraphContext) -> None:
+    if tensor.is_virtual:
+        raise NotImplementedError(f"frost_conv: {role} must be a materialized pass-by-value scalar")
+    if not tensor.is_pass_by_value:
+        raise NotImplementedError(f"frost_conv: {role} must be declared pass-by-value")
+    _check_no_ragged_or_reordering(role, tensor)
+    dim = tuple(int(d) for d in tensor.dim)
+    if not (1 <= len(dim) <= 5) or any(d != 1 for d in dim):
+        raise NotImplementedError(f"frost_conv: {role} must be a singleton scalar of rank 1..5; got dim {dim}")
+    dtype = _effective_dtype(tensor, context)
+    if dtype != cudnn.data_type.FLOAT:
+        raise NotImplementedError(f"frost_conv: {role} must have FP32 (FLOAT) descriptor dtype; got {dtype}")
+    scalar_kind = getattr(tensor, "scalar_type", None)
+    embedded = getattr(tensor, "pass_by_value", None)
+    if scalar_kind is None:
+        if embedded is not None:
+            raise NotImplementedError(f"frost_conv: {role} embedded pass-by-value requires an explicit scalar_type")
+    elif scalar_kind in (cudnn.scalar_type.RUNTIME_PARAM, cudnn.scalar_type.COMPILE_TIME_CONST):
+        if not isinstance(embedded, float):
+            raise NotImplementedError(f"frost_conv: {role} requires a float embedded scalar value; got {type(embedded).__name__}")
+    else:
+        raise NotImplementedError(f"frost_conv: {role} has unsupported scalar_type {scalar_kind}")
+
+
+def _check_dense_virtual_intermediates(nodes, output, expected_output, context: GraphContext) -> None:
+    for fused_node in nodes:
+        for tensor in fused_node.outputs.values():
+            if tensor.uid == output.uid:
+                continue
+            if not tensor.is_virtual:
+                raise NotImplementedError(f"frost_conv: intermediate tensor {tensor.name or tensor.uid} must be virtual")
+            _check_no_ragged_or_reordering(f"intermediate {tensor.name or tensor.uid}", tensor)
+            inter_dt = _effective_dtype(tensor, context)
+            if inter_dt != cudnn.data_type.FLOAT:
+                raise NotImplementedError(
+                    "frost_conv requires a FLOAT convolution intermediate for fused pointwise ops because the kernel applies them "
+                    f"directly to its FP32 accumulator; got {inter_dt}"
+                )
+            if tuple(tensor.dim) != expected_output:
+                raise NotImplementedError(f"frost_conv: intermediate {tensor.name or tensor.uid} shape must be {expected_output}; got {tuple(tensor.dim)}")

@@ -45,13 +45,21 @@ class OutputQuantizeData:
 
 
 @dataclass(frozen=True)
-class ScaleResidualData:
-    """External operands and binary nodes for optional scaling and residual addition."""
+class AlphaScaleData:
+    """Operand and pointwise node for optional accumulator scaling (alpha * conv)."""
 
-    alpha: Tensor | None = None
-    residual: Tensor | None = None  # AKA C/C_input. Typically the input of a few convolution layers before, added to the output to form a residual connection.
+    alpha: Tensor
+    scale_node: Node
+
+
+@dataclass(frozen=True)
+class BetaResidualData:
+    """Operands and pointwise nodes for optional residual addition (+ [beta *] C)."""
+
+    residual: Tensor  # AKA C/C_input. Typically the input of a few convolution layers before, added to the output to form a residual connection.
+    add_node: Node
     beta: Tensor | None = None
-    pointwise_nodes: tuple[Node, ...] = ()
+    scale_node: Node | None = None
 
 
 @dataclass(frozen=True)
@@ -68,7 +76,8 @@ class FpropGraph:
     epilogue_node: Optional[Node] = None
     block_scale_data: BlockScaleData | None = None
     output_quantize_data: OutputQuantizeData | None = None
-    scale_residual: ScaleResidualData | None = None
+    alpha_scale: AlphaScaleData | None = None
+    beta_residual: BetaResidualData | None = None
 
 
 @dataclass(frozen=True)
@@ -253,41 +262,40 @@ def _binary_inputs(node: Node) -> tuple[Tensor, Tensor]:
     return node.inputs["IN_0"], node.inputs["IN_1"]
 
 
-def _match_scale_residual(current: Tensor, producers: dict[int, Node], consumers: dict[int, Node]) -> tuple[Tensor, ScaleResidualData | None]:
-    """Follow the accumulator branch, then trace the other addend back to its source."""
+def _require_external_scalar(tensor: Tensor, producers: dict[int, Node], role: str) -> None:
+    if tensor.uid in producers or not tensor.is_pass_by_value or not tensor.dim or any(d != 1 for d in tensor.dim):
+        raise NotImplementedError(f"frost_conv: {role} requires an external pass-by-value scalar")
 
-    def require_scalar(tensor: Tensor, role: str) -> None:
-        if tensor.uid in producers or not tensor.is_pass_by_value or not tensor.dim or any(d != 1 for d in tensor.dim):
-            raise NotImplementedError(f"frost_conv: {role} requires an external pass-by-value scalar")
 
-    alpha = residual = beta = None
-    nodes = []
+def _match_alpha_scale(current: Tensor, producers: dict[int, Node], consumers: dict[int, Node]) -> tuple[Tensor, AlphaScaleData | None]:
+    """Match an optional accumulator multiplier (alpha * conv)."""
     scale = consumers.get(current.uid)
-    if _pointwise_mode(scale) in ("mul", "scale"):
-        left, right = _binary_inputs(scale)
-        alpha = right if left.uid == current.uid else left
-        require_scalar(alpha, "alpha")
-        nodes.append(scale)
-        current = scale.outputs["OUT_0"]
+    if _pointwise_mode(scale) not in ("mul", "scale"):
+        return current, None
+    left, right = _binary_inputs(scale)
+    alpha = right if left.uid == current.uid else left
+    _require_external_scalar(alpha, producers, "alpha")
+    return scale.outputs["OUT_0"], AlphaScaleData(alpha=alpha, scale_node=scale)
 
+
+def _match_beta_residual(current: Tensor, producers: dict[int, Node], consumers: dict[int, Node]) -> tuple[Tensor, BetaResidualData | None]:
+    """Match an optional residual addition (+ [beta *] C)."""
     add = consumers.get(current.uid)
-    if _pointwise_mode(add) == "add":
-        left, right = _binary_inputs(add)
-        residual = right if left.uid == current.uid else left
-        source_scale = producers.get(residual.uid)
-        if source_scale is not None:
-            if _pointwise_mode(source_scale) not in ("mul", "scale"):
-                raise NotImplementedError("frost_conv: only scaling may precede the residual addition")
-            left, right = _binary_inputs(source_scale)
-            beta, residual = (left, right) if left.is_pass_by_value else (right, left)
-            require_scalar(beta, "beta")
-            nodes.append(source_scale)
-        if residual.uid in producers or residual.is_pass_by_value:
-            raise NotImplementedError("frost_conv: residual requires an external device tensor")
-        nodes.append(add)
-        current = add.outputs["OUT_0"]
-
-    return current, ScaleResidualData(alpha, residual, beta, tuple(nodes)) if nodes else None
+    if _pointwise_mode(add) != "add":
+        return current, None
+    left, right = _binary_inputs(add)
+    residual = right if left.uid == current.uid else left
+    beta = None
+    source_scale = producers.get(residual.uid)
+    if source_scale is not None:
+        if _pointwise_mode(source_scale) not in ("mul", "scale"):
+            raise NotImplementedError("frost_conv: only scaling may precede the residual addition")
+        left, right = _binary_inputs(source_scale)
+        beta, residual = (left, right) if left.is_pass_by_value else (right, left)
+        _require_external_scalar(beta, producers, "beta")
+    if residual.uid in producers or residual.is_pass_by_value:
+        raise NotImplementedError("frost_conv: residual requires an external device tensor")
+    return add.outputs["OUT_0"], BetaResidualData(residual=residual, add_node=add, beta=beta, scale_node=source_scale)
 
 
 def _match_block_scale_dequantize(graph: pygraph, output_tensor: Tensor) -> Optional[tuple]:
@@ -413,11 +421,17 @@ def analyze_fprop(graph: pygraph) -> FpropGraph:
         matched_nodes.add(weight_dequant_node)
         image, weight = quantized_image, quantized_weight
 
-    scale_residual = None
+    alpha_scale: Optional[AlphaScaleData] = None
+    beta_residual: Optional[BetaResidualData] = None
     if block_scale_data is None and len(image.dim) == 5:
-        graph_output, scale_residual = _match_scale_residual(graph_output, producers, consumers)
-        if scale_residual is not None:
-            matched_nodes.update(scale_residual.pointwise_nodes)
+        graph_output, alpha_scale = _match_alpha_scale(graph_output, producers, consumers)
+        if alpha_scale is not None:
+            matched_nodes.add(alpha_scale.scale_node)
+        graph_output, beta_residual = _match_beta_residual(graph_output, producers, consumers)
+        if beta_residual is not None:
+            matched_nodes.add(beta_residual.add_node)
+            if beta_residual.scale_node is not None:
+                matched_nodes.add(beta_residual.scale_node)
 
     epilogue, epilogue_attrs, epilogue_node = "identity", tuple(), None
     if match := _match_pointwise_epilogue_node(graph, graph_output):
@@ -428,7 +442,7 @@ def analyze_fprop(graph: pygraph) -> FpropGraph:
 
     output_quantize_data: Optional[OutputQuantizeData] = None
     if match := _match_block_scale_quantize(graph, graph_output):
-        if scale_residual is not None:
+        if alpha_scale is not None or beta_residual is not None:
             raise NotImplementedError("frost_conv: scaling and residual addition do not support block-scale quantization")
         output_quantize_data, graph_output = match
         matched_nodes.add(output_quantize_data.quantize_node)
@@ -461,16 +475,18 @@ def analyze_fprop(graph: pygraph) -> FpropGraph:
         epilogue_node=epilogue_node,
         block_scale_data=block_scale_data,
         output_quantize_data=output_quantize_data,
-        scale_residual=scale_residual,
+        alpha_scale=alpha_scale,
+        beta_residual=beta_residual,
     )
 
 
 __all__ = [
+    "AlphaScaleData",
+    "BetaResidualData",
     "BlockScaleData",
     "DgradGraph",
     "FpropGraph",
     "OutputQuantizeData",
-    "ScaleResidualData",
     "SUPPORTED_BACKWARD_EPILOGUES",
     "SUPPORTED_UNARY_EPILOGUES",
     "WgradGraph",
