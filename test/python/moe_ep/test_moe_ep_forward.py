@@ -2412,6 +2412,34 @@ def test_nvshmem_uid_broadcast_uses_subgroup_root_global_rank(
 
 @pytest.mark.L0
 @pytest.mark.cpu_only_test
+@pytest.mark.parametrize(
+    "version, cuda_major, expected_error",
+    [
+        ("4.8.1", 13, None),
+        ("4.9.0", 13, None),
+        ("4.9.0+cu13", 13, None),
+        ("4.8.0", 13, "CuTe DSL"),
+        ("4.9.0rc1", 13, "CuTe DSL"),
+        ("4.9.1", 13, "CuTe DSL"),
+        ("4.8.1", 12, "CUDA 13"),
+        ("4.9.0", 12, "CUDA 13"),
+    ],
+)
+def test_shared_forward_toolchain(monkeypatch, version, cuda_major, expected_error):
+    from cutlass.base_dsl import version_info
+    from cudnn.moe_ep._megamoe_backend.mxfp8 import _shared_forward
+
+    monkeypatch.setattr(_shared_forward, "_public_cutedsl_version", lambda: version)
+    monkeypatch.setattr(version_info, "CUDA_VERSION", SimpleNamespace(major=cuda_major))
+    error = _shared_forward._shared_forward_toolchain_error()
+    if expected_error is None:
+        assert error is None
+    else:
+        assert expected_error in error
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
 def test_shared_forward_contract(monkeypatch):
     from cudnn import MoeEp, MoeEpTrainingForwardOutputs, MoeEpTuningConfig
     from cudnn.moe_ep._megamoe_backend.mxfp8 import _shared_forward

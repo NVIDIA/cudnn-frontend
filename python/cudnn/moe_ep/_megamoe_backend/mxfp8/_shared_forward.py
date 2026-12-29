@@ -26,6 +26,17 @@ if TYPE_CHECKING:
     from ._training_resources import Mxfp8TrainingExecutionViews, _Mxfp8TrainingState
 
 
+def _shared_forward_toolchain_error() -> str | None:
+    version = _public_cutedsl_version()
+    if version is None or version.split("+", 1)[0] not in ("4.8.1", "4.9.0"):
+        return f"enable_shared_expert requires CuTe DSL 4.8.1 or 4.9.0, found {version or 'no public DSL'}"
+    from cutlass.base_dsl.version_info import CUDA_VERSION
+
+    if CUDA_VERSION.major != 13:
+        return f"enable_shared_expert requires the CuTe DSL CUDA 13 compiler, found {CUDA_VERSION}"
+    return None
+
+
 def prepare_shared_forward(resolved: ResolvedMoeEpConfig, device: torch.device) -> PreparedMxfp8Kernel:
     public = resolved.public_config
     if torch.cuda.get_device_capability(device) != (10, 7) or resolved.topology.ep_size not in (4, 32):
@@ -43,13 +54,8 @@ def prepare_shared_forward(resolved: ResolvedMoeEpConfig, device: torch.device) 
         raise ValueError("enable_shared_expert accepts only shared_expert_token_back_warps in training_forward_tuning")
     if public.model.hidden_size % 256:
         raise NotImplementedError("enable_shared_expert requires hidden_size divisible by 256")
-    version = _public_cutedsl_version()
-    if version is None or version.split("+", 1)[0] != "4.8.1":
-        raise NotImplementedError(f"enable_shared_expert requires CuTe DSL 4.8.1, found {version or 'no public DSL'}")
-    from cutlass.base_dsl.version_info import CUDA_VERSION
-
-    if CUDA_VERSION.major != 13:
-        raise NotImplementedError(f"enable_shared_expert requires the CuTe DSL CUDA 13 compiler, found {CUDA_VERSION}")
+    if error := _shared_forward_toolchain_error():
+        raise NotImplementedError(error)
 
     architecture, fallback_clusters = prepare_environment(device)
     mixed = prepare_mixed_cga_launch(device, fallback_max_active_clusters=fallback_clusters)

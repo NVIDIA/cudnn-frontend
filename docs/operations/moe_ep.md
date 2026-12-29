@@ -1105,11 +1105,14 @@ consumed.
 All ranks in a Rubin SM107 group call `prepare_training(enable_shared_expert=True)`
 with the same configuration. EP4 and EP32 require direct NVLink peer
 access across the entire group. EP4 ranks may span hosts. The default
-token-back configuration passed dual-output tests on one host with four
-GPUs and two hosts with two workers each for EP4, and eight hosts with
-four GPUs each for EP32. These are tested placements.
-Use public CuTe DSL 4.8.1 with the CUDA 13 compiler and a mixed-CGA launch
-with fallback clusters. Give the persistent launch exclusive GPU access.
+token-back configuration passed dual-output tests at EP4 on one host
+with four GPUs and on two hosts with two workers each, using both public
+CuTe DSL 4.8.1 and 4.9.0. EP32 was tested on eight hosts with four GPUs
+each using 4.8.1 only. These are tested placements.
+
+Use public CuTe DSL 4.8.1 or 4.9.0 with the CUDA 13 compiler and a
+mixed-CGA launch with fallback clusters. Give the persistent launch
+exclusive GPU access.
 Run one eager forward on every rank before CUDA Graph capture. This
 path requires MXFP8 E4M3 operands, BF16
 combine, contiguous native weights, `batch_invariant=False` and a hidden

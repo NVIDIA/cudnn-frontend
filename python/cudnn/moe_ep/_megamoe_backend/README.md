@@ -73,12 +73,14 @@ backend even when its weights are MXFP8.
   Other matching MXFP8 configurations can use the operands produced by
   training forward and backward with a separate grouped WGrad.
 - Rubin Shared Expert training forward accepts EP4 or EP32
-  in a direct NVLink domain, including EP4 across hosts. It requires CuTe DSL 4.8.1, CUDA 13, mixed CGA
-  with fallback clusters, contiguous E4M3 weights, BF16 combine,
+  in a direct NVLink domain, including EP4 across hosts. It requires public
+  CuTe DSL 4.8.1 or 4.9.0 with the CUDA 13 compiler, mixed CGA with
+  fallback clusters, contiguous E4M3 weights, BF16 combine,
   `hidden_size % 256 == 0` and `batch_invariant=False`. No backward,
   WGrad or Combine consumer is prepared. Dual-output tests with default
   token-back tuning passed on EP4 (one host with four workers or two
-  hosts with two workers each) and EP32 (eight hosts with four workers each).
+  hosts with two workers each) with both versions. EP32 (eight hosts
+  with four workers each) was tested with 4.8.1 only.
 - Rubin SM107 training backward supports epilogue and standalone combine and
   independent rank input deduplication with the baseline and rolling profiles.
   The DS3 preset requires epilogue combine and rank deduplication.

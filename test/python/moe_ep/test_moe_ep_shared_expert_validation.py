@@ -262,11 +262,14 @@ def test_shared_landing_clear_large_capacity(hidden):
     if torch.cuda.get_device_capability(device) != (10, 7):
         pytest.skip("Shared Expert forward requires Rubin SM107")
 
+    from cudnn.moe_ep._megamoe_backend.mxfp8._shared_forward import _shared_forward_toolchain_error, prepare_shared_forward
+
+    if error := _shared_forward_toolchain_error():
+        pytest.skip(error)
+
     import cuda.bindings.driver as cuda
     import cutlass
     import cutlass.cute as cute
-
-    from cudnn.moe_ep._megamoe_backend.mxfp8._shared_forward import prepare_shared_forward
 
     capacity, top_k = 65536, 8
     config = _training_config(

@@ -3394,6 +3394,25 @@ torchrun --standalone --nproc-per-node=4 -m pytest moe_ep/test_moe_ep_shared_exp
 torchrun --nnodes=2 --nproc-per-node=2 --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" -m pytest 'moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_public_forward[cross]'
 ```
 
+On 2026-12-29 UTC we repeated the initializer and EP4 checks above on
+SM107 with public CuTe DSL 4.8.1 and 4.9.0 (CUDA 13.4 compiler, PyTorch
+built with CUDA 13.2). Each version passed the same 15 cases with no
+skips. The two initializer cases ran on one GPU. Twelve single-host EP4
+cases and one two-host EP4 case ran on four ranks each. That gives 54
+rank-level results per version. The public forward cases checked replay
+against eager execution within each environment. We did not compare
+bytes across DSL versions or repeat EP32.
+
+For the remaining single-host EP4 checks, run from `test/python` with
+each version. The two initialization tests inject failures or delay a rank.
+
+```bash
+torchrun --standalone --nproc-per-node=4 -m pytest moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_product_abi
+torchrun --standalone --nproc-per-node=4 -m pytest moe_ep/test_moe_ep_shared_expert_validation.py::test_shared_expert_dense
+torchrun --standalone --nproc-per-node=4 -m pytest moe_ep/test_moe_ep_shared_expert_validation.py::test_shared_expert_overflow_error
+torchrun --standalone --nproc-per-node=4 -m pytest -m L1 'moe_ep/test_moe_ep_combine_wgrad.py::test_training_initialization_recovery[shared]' 'moe_ep/test_moe_ep_combine_wgrad.py::test_training_initialization_late_rank[shared]'
+```
+
 ### MoeEp staging and Blackwell EP1 backward (2026-12-16 UTC)
 
 The staging fixes on top of `093679382` were tested with cuDNN 9.29.0,
