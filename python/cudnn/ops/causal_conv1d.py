@@ -900,6 +900,10 @@ def _try_causal_conv1d_se_dense(x: Tensor, weight: Tensor, bias: Optional[Tensor
 
     if not x.is_cuda or x.ndim != 3 or weight.ndim != 2 or x.shape[1] != weight.shape[0]:
         return None
+    # Native reads token rows at a pitch where they stand; dense SE would copy them first.
+    x_btd = x.transpose(1, 2)
+    if not x_btd.is_contiguous() and _causal_conv1d_row_pitch(x_btd) is not None and _can_route_causal_conv1d_bulk(x, weight, bias, None, activation):
+        return None
     try:
         from cudnn.causal_conv1d_se import dense
         from cudnn.causal_conv1d_se.runtime import QUALIFIED_CAPABILITIES

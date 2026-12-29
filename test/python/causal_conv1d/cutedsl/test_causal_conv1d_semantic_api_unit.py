@@ -337,6 +337,8 @@ def test_bulk_backend_inference_dispatch_includes_internal_state(monkeypatch):
             "final_state_tensor": kwargs["initial_state_tensor"].clone(),
         }
 
+    # The route imports ``autograd``, whose ``backward`` takes more from ``api`` than this stand-in has: load it first.
+    importlib.import_module("cudnn.causal_conv1d_bulk_sm100.autograd")
     fake_api = SimpleNamespace(causal_conv1d_bulk_fwd_wrapper_sm100=forward)
     monkeypatch.setitem(sys.modules, "cudnn.causal_conv1d_bulk_sm100.api", fake_api)
     with torch.no_grad():
@@ -750,6 +752,8 @@ def _recording_backend(monkeypatch, seen):
         seen.append(result["output_tensor"])
         return result
 
+    # The route imports ``autograd``, whose ``backward`` takes more from ``api`` than this stand-in has: load it first.
+    importlib.import_module("cudnn.causal_conv1d_bulk_sm100.autograd")
     fake_api = SimpleNamespace(causal_conv1d_bulk_fwd_wrapper_sm100=forward)
     monkeypatch.setitem(sys.modules, "cudnn.causal_conv1d_bulk_sm100.api", fake_api)
 
@@ -844,6 +848,28 @@ def test_pitched_rows_with_a_differentiable_initial_state_decline(monkeypatch):
         module.causal_conv1d(x, weight, activation="silu", initial_states=initial_states, return_final_states=True)
     assert seen == []
     assert module._get_causal_conv1d_last_route() is None
+
+
+@pytest.mark.parametrize("case", ["pitched", "pitched-training", "pitched-unaligned", "channel-last"])
+def test_dense_se_leaves_rows_at_a_pitch_to_the_native_route_that_reads_them_in_place(monkeypatch, case):
+    module = _ops_module()
+    if case == "channel-last":
+        x, weight = _native_layout_operands()
+    else:
+        x, weight = _pitched_operands(column=1 if case == "pitched-unaligned" else 0)
+    if case == "pitched-training":
+        weight.requires_grad_()
+    _device_with_dsl(monkeypatch, module, (10, 0), None)
+    from cudnn.causal_conv1d_se import dense
+
+    ran = []
+    monkeypatch.setattr(dense, "_tuned", lambda *args: True)
+    monkeypatch.setattr(dense, "dense_causal_conv1d", lambda *args: ran.append(args) or torch.empty_like(x))
+
+    result = module._try_causal_conv1d_se_dense(x, weight, None, "silu")
+    # Native takes pitched rows for inference only, from an aligned base; dense SE keeps every call native declines.
+    assert (result is None) == (case == "pitched")
+    assert len(ran) == (case != "pitched")
 
 
 def _zero_tensors_like(tensor):
