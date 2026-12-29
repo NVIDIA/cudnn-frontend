@@ -10249,10 +10249,10 @@ gate the goldens.
 | `test_one_element_moves_one_block` | L0 | one element changed (the first and the last element of the first, a middle and the last block; the first, a middle and the last row: 18 changes at width 5120; at width 17408 the middle blocks are 543 and 544, the two sides of the seam between a row's thread blocks: 24 changes): the eight code bytes and the one scale byte of its block move, and no other byte of the call | 2 |
 | `test_the_row_ceiling_call` | L0 | rows 1024 / 8191 / 8192 (8192 = the row ceiling, the rows of one prompt of 8192 tokens); eight executions of the ONE call; rows 0 / 511 / 512, the last row and the rows on both sides of every scheduling-wave edge inside the call (where the part has one) alone vs inside; above 1024 rows each run of 1024 rows as a call of its own vs the same rows of the one call; whether the call crossed a wave is reported in the run's `measured` section, not asserted; both widths (at width 17408 a row is two thread blocks, and the rows around a wave edge are taken under both orders the grid can be issued in) | 6 |
 | `test_row_ceiling_is_the_typed_decline` | L0 | 8193 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (sentinel-filled outputs keep their bytes), never another provider | 1 |
-| `test_golden` | L0 | four cases: three executions, the references, the wait and the wait + release arms on the same operands, the saved hashes of the codes and of the whole scale buffer; and two cases at width 17408 (eight random rows, 130 structured rows) | 6 |
+| `test_golden` | L0 | four cases at width 5120: three executions, the references, the wait and the wait + release arms on the same operands, the saved hashes of the codes and of the whole scale buffer | 4 |
 
-Collected: 41 cases, all on a device (22 at width 5120, 19 at width 17408).  Replay executions: `test_replay` 8 x 8 = 64;
-`test_batch_invariance` 4 x 3 of the 1024-row call and 4 x 1,024 of a row alone; `test_the_row_ceiling_call` 6 x 8; `test_golden` 6 x 3.
+Collected: 39 cases, all on a device (22 at width 5120, 17 at width 17408).  Replay executions: `test_replay` 8 x 8 = 64;
+`test_batch_invariance` 4 x 3 of the 1024-row call and 4 x 1,024 of a row alone; `test_the_row_ceiling_call` 6 x 8; `test_golden` 4 x 3.
 The records below were taken before the width-17408 cases existed: their counts are those of the width-5120 cases.
 
 Golden sets: `row-quantize-fp4-decode-w5120-<case>`, four files in `c84dd9abaee769b4/`, the first goldens of this API -- `random-rows1`
@@ -10265,12 +10265,12 @@ those only by chance.  The launch arms write the default's bytes inside `test_go
 `test_row_quantize_fp4_decode.py` (`test_bit_neutral_arms_write_the_default_bytes`; behind a predecessor that released its dependents
 before it wrote the operand, `test_wait_holds_every_read_behind_a_predecessor_that_released_early`), so the one set holds for every
 arm.  The codes follow the part's approximate reciprocal: the hashes are a record of this runtime, not a claim across GPU
-architectures.  A new set is owed with a stated reason when the rounding chain or the scale layout changes.  The two cases at width
-17408 (`row-quantize-fp4-decode-w17408-random-rows8`, `-structured-rows130`: the bytes of rows that two thread blocks write) have NO
-committed set: a run skips them ("no golden for ...") -- a coverage gap, not a pass -- until a set is recorded on a device after the
-replay and reference cases of that width pass there.
+architectures.  A new set is owed with a stated reason when the rounding chain or the scale layout changes.  Width 17408 has NO
+golden case and no set -- a coverage gap, not a pass: the bytes of rows that two thread blocks write are held by the replay, reference
+and launch-arm cases of that width and by no saved hash.  Its cases join `test_golden` together with their recorded set (recorded
+on a device after the replay and reference cases of that width pass there), never ahead of it.
 
-GPU coverage: cc 10.0 (replay, batch invariance and goldens) at width 5120.  Width 17408 has no device record in this file: its 19
+GPU coverage: cc 10.0 (replay, batch invariance and goldens) at width 5120.  Width 17408 has no device record in this file: its 17
 cases are unverified on every part (the entry serves that width on cc 10.0 and cc 10.7 and declines it by name on cc 10.3, where
 its cases skip with the entry's decline).  cc 10.3 and cc 10.7 have no golden set
 (their first device runs are in the row-ceiling record at the end of this section): the entry admits

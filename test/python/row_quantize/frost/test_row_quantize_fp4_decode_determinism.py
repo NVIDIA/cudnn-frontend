@@ -7,8 +7,8 @@ stream; batch invariance of every row -- alone (a one-row call) against the same
 set, inside the reversed batch, after an insertion, a removal and a permutation of its neighbours (each moves rows across the
 32-row lines and the 128-row band edge of the scale layout), duplicated inside one call, and with every other row redrawn; the
 inputs unmodified by a launch; a change of ONE element moving the bytes of its block and nothing else; the row ceiling call; the
-row ceiling and the empty call as typed declines; and the goldens (four small cases at width 5120 and two at width 17408,
-recorded with ``CUDNN_DETERMINISM_RECORD=<new dir>`` only after the replay and the reference pass).
+row ceiling and the empty call as typed declines; and the goldens (four small cases at width 5120, recorded with
+``CUDNN_DETERMINISM_RECORD=<new dir>`` only after the replay and the reference pass; width 17408 has no golden case).
 
 WIDTHS.  The replay, batch-invariance, locality and ceiling cells run at both served widths.  At width 5120 a row is one thread
 block; at width 17408 it is two, so "alone" against "inside" also moves a row's SECOND thread block across the grid, and the
@@ -369,8 +369,6 @@ def _golden_operands(case, rows, dev, width):
         pytest.param("random", 8, QUARTER_SCALE_BITS, WIDTH, id="random-rows8"),
         pytest.param("structured", 130, CONSTRUCTED_SCALE_BITS[0], WIDTH, id="structured-rows130"),
         pytest.param("code-domain", 854, ODD_SCALE_BITS, WIDTH, id="code-domain-rows854"),
-        pytest.param("random", 8, QUARTER_SCALE_BITS, WIDE_WIDTH, id="w17408-random-rows8"),
-        pytest.param("structured", 130, CONSTRUCTED_SCALE_BITS[0], WIDE_WIDTH, id="w17408-structured-rows130"),
     ],
 )
 def test_golden(case, rows, bits, width):
@@ -382,8 +380,8 @@ def test_golden(case, rows, bits, width):
     hashes of the codes and of the whole scale buffer.  Recorded into a NEW directory with ``CUDNN_DETERMINISM_RECORD`` only after
     the replay and reference cells pass; a change of these hashes on one runtime is a change of the rounding chain and needs a
     stated numerical reason.  The codes follow the part's approximate reciprocal: a golden holds on its own runtime and is not a
-    claim across GPU architectures.  The two cases at width 17408 (eight random rows, 130 structured rows) hold the bytes of
-    rows that two thread blocks write."""
+    claim across GPU architectures.  Every case is at width 5120: a case of another width joins this list together with its
+    recorded set, never ahead of it (a case without a set skips on every runtime and fails the strict check)."""
     dev = _device_or_skip(width)
     k = make_entry(dev, width=width)
     x = _golden_operands(case, rows, dev, width)

@@ -233,5 +233,5 @@ bit-neutral arms, the wait behind a predecessor that released early, the release
 replay, a launch behind the pending initialization of every entry-owned pair it writes -- the pair by default and passed
 back whole, as one of the two or as a view, slices of another row count's pair; eager in both directions, from two streams, in
 a raw capture and in the `torch.cuda.graph` flow, for two row counts and on a recycled block) and
-`test_row_quantize_fp4_decode_determinism.py` (replay, batch invariance, locality, goldens; both widths). Source:
+`test_row_quantize_fp4_decode_determinism.py` (replay, batch invariance and locality at both widths; goldens at width 5120). Source:
 `python/cudnn/row_quantize/frost/`.
