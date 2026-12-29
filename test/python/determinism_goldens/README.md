@@ -3696,6 +3696,53 @@ python -m pytest -n0 -m L1 -q -rs --tb=short moe_ep/test_moe_ep_determinism.py \
   'moe_ep/test_moe_ep_backward.py::test_discrete_training_forward_backward_and_graph_match_reference[forward-default-baseline]'
 ```
 
+### MoeEp single-projection BF16 forward (2026-12-29 UTC)
+
+[BF16 forward](../moe_ep/test_megamoe_bf16_bi.py) checks identity and squared
+ReLU with BF16 output and tanh-clamped squared ReLU (scale 16) with FP32
+output. Both roles use BF16 FC2 contributions and accumulate in slot order
+in FP32. Training uses 257 tokens, H=256, I=320, four experts and top-k 3.
+Rollout changes capacity and selects, reorders and repeats rows, including
+masked slots. Eight runs use fresh outputs, with concurrent work after the first.
+The Torch reference checks the main output numerically and the saved FC1
+inputs and preactivations exactly. Replay and cross-role checks compare bytes.
+
+The [SM100](./230d54c985db5154/) and [SM107](./3429d4edc2f899ac/)
+baselines each add three activation records. The existing SwiGLU records
+are unchanged. Both runs used the patch based on `68213f4f9`, cuDNN 9.26.0,
+Torch 2.15.0+cu132, CuTe DSL 4.8.1 and TVM FFI 0.1.15.post2.
+
+On each GPU the clamped rollout (H=1024, I=256, 129 tokens) matched for
+3,000 warm and 3,000 poisoned launches. The unsafe control failed 200/200.
+The kernel ran one block per SM and the control ran three. The BF16 path
+has no backward entry.
+
+The [public format tests](../moe_ep/test_moe_ep_bi_formats.py) exercise each
+activation with both BF16 and FP32 output at EP1. The reference rounds the
+ordered sum according to the requested output format. Rollout and training
+forward must return that dtype and match byte for byte. SM103 is unverified.
+
+| GPU | EP1 kernel tests (L0) | Public API at `747193645` |
+| --- | --- | --- |
+| SM100 | 6 collected, 6 passed recording and 6 passed in strict comparison | 11 passed at EP1, 1 unsupported MXFP4 case skipped |
+| SM107 | 6 passed recording and 6 passed in strict comparison | 6 passed, 14 deselected. EP1 covers all three pairs and SwiGLU. EP2 covers the clamped FP32 case and SwiGLU. |
+
+With the expanded EP1 matrix, all six pointwise combinations passed on
+SM100 and SM107. The SM100 public suite passed 14 cases and skipped the
+SM107-only MXFP4 case. The SM107 BF16 selection passed all nine cases,
+including SwiGLU at EP1 and both EP2 cases.
+
+From `test/python`:
+
+```bash
+suite=moe_ep/test_megamoe_bf16_bi.py
+python -m pytest -n0 -m L0 --collect-only -q "$suite"
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest -n0 -m L0 -q -rs "$suite"
+python -m pytest -n0 -m L0 -q -rs moe_ep/test_moe_ep_bi_formats.py
+python -m pytest -n0 -m 'L0 or L1' -q -rs moe_ep/test_moe_ep_bi_formats.py -k 'bf16 and not nvfp4 and not mxfp8'
+```
+
 ### MoeEp batch-invariant public entry points (2026-12-19 UTC)
 
 [Public format tests](../moe_ep/test_moe_ep_bi_formats.py) use
