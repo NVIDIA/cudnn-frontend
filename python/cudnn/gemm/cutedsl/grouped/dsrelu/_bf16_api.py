@@ -15,6 +15,7 @@ from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cute.runtime import make_fake_stream, make_ptr
 
 from cudnn.api_base import APIBase
+from cudnn._buffer_utils import check_buffers_disjoint
 from cudnn._torch_stream import device_context
 from cudnn.datatypes import _convert_to_cutlass_data_type
 from cudnn.frost.compiled_cache import dsl_compile_lock
@@ -523,24 +524,27 @@ class GroupedGemmDsreluBf16API(Bf16SreluLaunchMixin, APIBase):
         # empty-input return.
         nbytes = self.scratch_workspace_bytes()
         ws_view = Workspace(workspace, nbytes, type(self).__name__, device=self.a_desc.device.index).take(nbytes, "uint8")
-        validate_workspace_aliases(
-            ws_view.data_ptr(),
-            nbytes,
+        readers = dict(
             a_tensor=a_tensor,
             c_tensor=c_tensor,
-            d_row_tensor=d_row_tensor,
-            d_srelu_tensor=d_srelu_tensor,
             padded_offsets=padded_offsets,
             prob_tensor=prob_tensor,
-            dprob_tensor=dprob_tensor,
-            dprob_workspace_tensor=dprob_workspace_tensor,
             b_tensor=b_tensor,
             b_ptrs=b_ptrs,
         )
+        writers = dict(
+            d_row_tensor=d_row_tensor,
+            d_srelu_tensor=d_srelu_tensor,
+            dprob_tensor=dprob_tensor,
+            dprob_workspace_tensor=dprob_workspace_tensor,
+        )
+        validate_workspace_aliases(ws_view.data_ptr(), nbytes, **readers, **writers)
 
         tensor_m, k, _ = get_shape(a_tensor)
         if tensor_m == 0:
             return
+        # Cached signatures omit addresses. The fold also writes the slots when it clears them.
+        check_buffers_disjoint(writers.items(), readers.items())
         n = get_shape(c_tensor)[1]
         slots = self._dprob_slots()
         # After the empty-input return: the padded-offsets check rejects a last offset of 0, which

@@ -537,6 +537,11 @@ with `D` as the reduction dimension:
   `L * N * D` stay below $2^{31}$, where `slots` is the deterministic slot count.
 - `padded_offsets` and `b_ptrs` values are read only on device; set
   `CUDNN_FE_GROUPED_GEMM_VALIDATE_DEVICE_VALUES=1` before importing cudnn to check them.
+- For the class API, `d_row_tensor`, `dprob_tensor`, optional `d_srelu_tensor`, deterministic
+  `dprob_workspace_tensor` and the used bytes of `workspace` must be disjoint from each other
+  and all inputs. Each `execute()` checks the current byte ranges before launch. Disjoint slices
+  of one allocation are valid. The check covers the `b_ptrs` table itself. The caller must keep
+  the weights it points to disjoint from all writable buffers.
 - Rows at or past `padded_offsets[-1]` of `D_row` and `d_srelu` are not written, and their
   `dprob` keeps its value.
 - `execute()` makes no host reads; in deterministic mode a captured graph holds the fold kernel

@@ -885,6 +885,37 @@ def _dsrelu_operands(rows, n):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("deterministic", [False, True], ids=["atomic", "deterministic"])
+def test_dsrelu_bf16_rechecks_overlap_on_rebind(deterministic, monkeypatch):
+    """Warm the plan with adjacent views, then change only the addresses of the bindings."""
+    rows = 256
+    problem = make_problem([rows], 256, 256, seed=235)
+    z_save, prob, d_row, d_srelu, dprob, slots = _dsrelu_operands(rows, 256)
+    slots = slots if deterministic else None
+    api, launches = intercepted_dsrelu_api(
+        problem, z_save, prob, d_row, dprob, monkeypatch, d_srelu=d_srelu, dprob_workspace=slots, deterministic=deterministic
+    )
+    workspace = ws(api)
+    storage = torch.zeros((2 * rows, 1, 1), device="cuda", dtype=torch.float32)
+    other = "dprob_workspace_tensor" if deterministic else "prob_tensor"
+
+    def execute(**overrides):
+        dsrelu_execute(api, problem, z_save, prob, d_row, storage[:rows], d_srelu=d_srelu, dprob_workspace=slots, workspace=workspace, **overrides)
+
+    execute(a_tensor=z_save, **{other: storage[rows:]})  # Read-only inputs may alias.
+    expected = ["kernel", "fold"] if deterministic else ["kernel"]
+    assert [kind for kind, _ in launches] == expected
+    for offset in (rows // 2, 0):
+        with pytest.raises(ValueError, match=f"dprob_tensor.*{other}"):
+            execute(**{other: storage[offset : offset + rows]})
+    with pytest.raises(ValueError, match="d_row_tensor.*c_tensor"):
+        execute(d_row_tensor=z_save)
+    with pytest.raises(ValueError, match="d_row_tensor.*d_srelu_tensor"):
+        execute(d_srelu_tensor=d_row)
+    assert [kind for kind, _ in launches] == expected
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("discrete", [False, True], ids=["dense", "discrete"])
 def test_dsrelu_bf16_workspace_rejected_before_launch(discrete, monkeypatch):
     """Recipe R2: execute() requires the caller's workspace and checks it before any launch, also for

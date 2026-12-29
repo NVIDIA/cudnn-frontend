@@ -379,6 +379,10 @@ class GroupedGemmDsreluSm100(APIBase):
         ``alpha_tensor=None``, and requires ``workspace``: a caller-owned, 128-byte-aligned device
         buffer of at least ``scratch_workspace_bytes()`` bytes, never allocated here; launches that
         can overlap need distinct workspaces. The block-scaled backend takes no ``workspace``.
+
+        For BF16, ``d_row_tensor``, ``dprob_tensor``, optional ``d_srelu_tensor``, deterministic
+        ``dprob_workspace_tensor`` and the used bytes of ``workspace`` must be disjoint from each other
+        and all inputs. The caller must ensure this for the weights referenced by ``b_ptrs``.
         """
         if self._implementation is None:
             raise RuntimeError("Kernel not compiled; call compile() first")
