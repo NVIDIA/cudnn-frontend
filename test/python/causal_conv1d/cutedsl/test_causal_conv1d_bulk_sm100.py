@@ -466,7 +466,6 @@ def test_vec8_packed_short_sequences_match_reference_and_final_state_bits():
     _assert_state_bits_equal(short_result["final_state_tensor"], short_expected_final)
 
 
-@torch.no_grad()
 def _rows_at_a_pitch(values: torch.Tensor, pitch: int):
     """``values[B, T, D]`` as a view of rows that stand ``pitch`` elements apart inside a wider buffer, and that buffer."""
 
@@ -488,12 +487,22 @@ def _rows_at_a_pitch(values: torch.Tensor, pitch: int):
         pytest.param(1, 15, 264, 4096, (0, 7, 0, 8), torch.float32, False, id="packed-fp32-weight-pitch4096"),
     ],
 )
-def test_rows_at_a_pitch_match_their_contiguous_copy_bitwise(batch, tokens, channels, pitch, lengths, weight_dtype, with_bias, with_state):
+def test_rows_at_a_pitch_match_their_contiguous_copy_bitwise(monkeypatch, batch, tokens, channels, pitch, lengths, weight_dtype, with_bias, with_state):
     """The vector schedule reads token rows where they stand in a wider buffer: every byte of the output and of the final state
     equals the call on a contiguous copy of the same rows, and the wider buffer is left as it was."""
 
     wrapper = _load_wrapper()
+    api_class = _load_class()
     from cudnn._causal_conv1d_arch import uses_vec8_schedule
+
+    ran = []
+    execute = api_class.execute
+
+    def recording_execute(self, x_tensor, *args, **kwargs):
+        ran.append((self.x_row_pitch, x_tensor.data_ptr(), tuple(x_tensor.stride())))
+        return execute(self, x_tensor, *args, **kwargs)
+
+    monkeypatch.setattr(api_class, "execute", recording_execute)
 
     torch.manual_seed(20261228 + pitch + tokens)
     values = torch.randn(batch, tokens, channels, device="cuda", dtype=torch.bfloat16)
@@ -522,6 +531,11 @@ def test_rows_at_a_pitch_match_their_contiguous_copy_bitwise(batch, tokens, chan
     expected = wrapper(values, weight, **operands)
     result = wrapper(pitched, weight, **operands)
 
+    # Each call ran the object compiled for its own pitch, on the caller's rows: nothing copied the pitched rows on the way in.
+    assert ran == [
+        (channels, values.data_ptr(), (tokens * channels, channels, 1)),
+        (pitch, pitched.data_ptr(), (tokens * pitch, pitch, 1)),
+    ]
     assert result["output_tensor"].is_contiguous()
     assert result["output_tensor"].shape == values.shape
     _assert_state_bits_equal(result["output_tensor"], expected["output_tensor"])
@@ -577,10 +591,91 @@ def test_class_compiled_for_a_row_pitch_serves_that_pitch_only():
             api.execute(x_tensor=rejected, weight_tensor=weight, output_tensor=output)
     with pytest.raises(ValueError, match=r"X must be.*contiguous"):
         contiguous_api.execute(x_tensor=pitched, weight_tensor=weight, output_tensor=expected)
+    pitched_output, _ = _rows_at_a_pitch(values, pitch)
     with pytest.raises(ValueError, match=r"Output must be.*contiguous"):
-        api.execute(x_tensor=pitched, weight_tensor=weight, output_tensor=torch.empty_like(pitched))
+        api.execute(x_tensor=pitched, weight_tensor=weight, output_tensor=pitched_output)
 
 
+def _tensor_work_of(call):
+    """Names of the tensor operations ``call`` runs that are not views: each allocates, or writes and so launches on the device."""
+
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    names = []
+
+    class Work(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if not func.is_view:
+                names.append(func.name())
+            return func(*args, **(kwargs or {}))
+
+    with Work():
+        call()
+    return names
+
+
+@pytest.mark.parametrize(
+    "mode,batch,tokens,channels,pitch",
+    [
+        pytest.param("stateful", 1, 8192, 10240, 16384, id="stateful-8192x10240-pitch16384"),
+        pytest.param("plain", 2, 9, 264, 272, id="plain-two-sequences-pitch272"),
+        pytest.param("stateful", 2, 9, 264, 272, id="stateful-two-sequences-pitch272"),
+        pytest.param("packed-stateful", 1, 15, 264, 4096, id="packed-stateful-pitch4096"),
+    ],
+)
+@torch.no_grad()
+def test_token_rows_at_a_pitch_run_where_they_stand(mode, batch, tokens, channels, pitch) -> None:
+    """Token rows that stand in a wider buffer take the inference route with no copy before or behind the convolution: every
+    byte of the result equals the call on a contiguous copy of the rows, and both calls run the same tensor operations."""
+
+    _load_wrapper()
+    from cudnn._causal_conv1d_arch import uses_vec8_schedule
+    from cudnn.ops.causal_conv1d import (
+        _can_route_causal_conv1d_bulk,
+        _get_causal_conv1d_last_route,
+        causal_conv1d,
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(20261228 + pitch + tokens)
+    slab = torch.randn((batch, tokens, pitch), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+    pitched = slab[:, :, :channels].transpose(1, 2)
+    contiguous = slab[:, :, :channels].contiguous().transpose(1, 2)
+    assert contiguous.transpose(1, 2).is_contiguous() and not pitched.transpose(1, 2).is_contiguous()
+    weight = torch.randn((channels, 4), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+    keywords = {}
+    sequences = batch
+    if "packed" in mode:
+        keywords["cu_seqlens"] = torch.tensor((0, 4, 4, tokens), device="cuda", dtype=torch.int32)
+        sequences = 3
+    if "stateful" in mode:
+        keywords["initial_states"] = torch.randn((sequences, channels, 3), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+        keywords["return_final_states"] = True
+
+    if not uses_vec8_schedule(torch.cuda.get_device_capability(), channels):
+        assert not _can_route_causal_conv1d_bulk(pitched, weight, None, keywords.get("cu_seqlens"), "silu")
+        return
+
+    def run(x):
+        result = causal_conv1d(x, weight, None, "silu", **keywords)
+        assert _get_causal_conv1d_last_route() == "native-inference"
+        return result if isinstance(result, tuple) else (result,)
+
+    slab_before = slab.clone()
+    expected = run(contiguous)
+    actual = run(pitched)
+
+    assert len(actual) == len(expected)
+    for name, a, b in zip(("y", "final"), actual, expected):
+        assert a.shape == b.shape, name
+        assert torch.equal(a.contiguous().view(torch.int16), b.contiguous().view(torch.int16)), name
+    assert torch.equal(slab.view(torch.int16), slab_before.view(torch.int16))
+    # The backend's own buffer comes back: dense token rows, in the caller's dimension order.
+    assert actual[0].transpose(1, 2).is_contiguous()
+    # Both plans exist by now, so the two calls differ in nothing but the rows they read.
+    assert _tensor_work_of(lambda: run(pitched)) == _tensor_work_of(lambda: run(contiguous))
+
+
+@torch.no_grad()
 @pytest.mark.parametrize("channels", [264, 257], ids=["vec8-or-scalar", "scalar-tail"])
 @pytest.mark.parametrize("with_initial_state", [True, False], ids=["initial", "zero-initial"])
 @pytest.mark.parametrize(
