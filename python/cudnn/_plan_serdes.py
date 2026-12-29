@@ -247,6 +247,7 @@ def serialize(graph: "pygraph", include_kernels: bool) -> bytes:
 def deserialize(graph: "pygraph", data: Any, handle: Any = None, enforce_precompiled: bool = False) -> None:
     """Rebuild a blob from :func:`serialize` into the empty ``graph`` and build its plan."""
     from .frost import compiled_cache
+    from .frost.device import build_sm_budget
 
     blob = bytes(data)
     if graph._nodes or graph._planning_done:
@@ -263,13 +264,15 @@ def deserialize(graph: "pygraph", data: Any, handle: Any = None, enforce_precomp
         raise ValueError(f"serialized python-engine plan has format {header.get('format')!r}; this frontend reads format {FORMAT}")
 
     device = getattr(getattr(handle if handle is not None else graph._handle, "device", None), "ordinal", None)
+    sm_count = _decode(header["graph"].get("graph_kwargs", {}).get("sm_count"), {})
     seeded = 0
-    for description in header["kernels"]:
-        offset, size = int(description.pop("offset")), int(description.pop("size"))
-        if offset < 0 or offset + size > len(payload):
-            raise ValueError("serialized python-engine plan is truncated")
-        if compiled_cache.seed_entry(description, bytes(payload[offset : offset + size]), device=device):
-            seeded += 1
+    with build_sm_budget(sm_count):
+        for description in header["kernels"]:
+            offset, size = int(description.pop("offset")), int(description.pop("size"))
+            if offset < 0 or offset + size > len(payload):
+                raise ValueError("serialized python-engine plan is truncated")
+            if compiled_cache.seed_entry(description, bytes(payload[offset : offset + size]), device=device):
+                seeded += 1
     seeded_note = f"{seeded} of the blob's {len(header['kernels'])} kernels match this environment (frontend, CuTe DSL, tvm-ffi, driver, device)"
 
     # Any later failure restores the empty graph, so the caller can retry on it.

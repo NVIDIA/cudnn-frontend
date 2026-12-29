@@ -63,6 +63,7 @@ class FrostSdpaFwdEngine(BaseEngine):
         self._spec = spec
         self.name = spec.name
         self.engine_id = engine_id
+        self.honors_sm_count = bool(spec.capabilities.sm_carveout_mode)
         if spec.capabilities.batch_invariant:
             self.numerical_notes = (numerical_note.BATCH_INVARIANT,)
 
