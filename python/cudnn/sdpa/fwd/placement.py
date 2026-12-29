@@ -1593,6 +1593,8 @@ def place(spec, facts, knobs=None) -> str:
         return LEAD
     if _sm80_dense_override_leads(spec, facts):
         return LEAD
+    if _device_scale_leads(spec, facts):
+        return LEAD
     if _runtime_scale_behind_backend(spec, facts):
         return TRAIL
     if _sm107_divisor_lead(spec, facts):
@@ -2924,6 +2926,28 @@ def _sm80_dense_override_leads(spec, facts) -> bool:
     return bool(facts.shape_overrides and not facts.thd and (facts.device_cc or (0,))[0] == 8 and spec.capabilities.implementation == SM80_K_PREFETCH)
 
 
+DEVICE_SCALE_LEAD_CCS = frozenset({(10, 3)})
+
+
+def _device_scale_leads(spec, facts) -> bool:
+    """A correctness verdict, not a timing one: a device-resident attn_scale's sign is unknown while planning, and on these
+    parts the backend's ragged prefill engine returns a non-finite O (causal) or a wrong finite O (mask-free) for a value of
+    zero or below. The SM100 half D128 multi-Q, D128 single-Q and D256 lookahead rows read the value on the device and
+    serve any sign, so they lead. A host runtime scale keeps its timed order."""
+    from ..graph_analyzer import device_scale
+    from .kernels.sm100.d128_f16_multi_q.contract import NAME as SMALL_HALF_MULTI_Q
+    from .kernels.sm100.d128_f16_single_q.contract import NAME as HALF_SINGLE_Q
+    from .kernels.sm100.d256_f16_contract import LOOKAHEAD
+
+    return bool(
+        facts.dynamic_scale
+        and tuple(facts.device_cc or ()) in DEVICE_SCALE_LEAD_CCS
+        and device_scale(facts)
+        and spec.capabilities.device_scale
+        and spec.capabilities.implementation in (SMALL_HALF_MULTI_Q, HALF_SINGLE_Q, LOOKAHEAD)
+    )
+
+
 def _runtime_scale_behind_backend(spec, facts) -> bool:
     """A runtime attn_scale on the SM100 half D128 multi-Q and D256 lookahead rows: within 1.05x of the backend on
     TransformerEngine's THD graphs on cc 10.0 only, so the backend leads on cc 10.3."""
@@ -3035,7 +3059,8 @@ def _thd_q1_behind_fast_backend(facts) -> bool:
     (``placement_table._sm100_thd_split``) trails below THD_Q1_FAST_BACKEND_SPLIT_MIN_KV, and at any length when only the
     short-cache halving split it (``heuristics.sm100_q1_short_kv_split``: two halves of fewer than eight KV tiles on an overfull or
     short launch, still behind such an engine); an unsplit one trails in the classes of THD_Q1_BEHIND_FAST_BACKEND_KEYS
-    (THD_Q1_BEHIND_UNRUN_ENG10_KEYS behind the unrun eng10)."""
+    (THD_Q1_BEHIND_UNRUN_ENG10_KEYS behind the unrun eng10), and so does a cc 10.3 one the short-Q overfull or short_q halving split,
+    keyed as the unsplit tile it replaces."""
     cc = tuple(facts.device_cc or ())
     row = THD_Q1_FAST_BACKEND_ROWS.get(cc)
     if row is None or facts.s_q != 1 or not facts.thd or facts.has_paged_kv:
@@ -3045,14 +3070,19 @@ def _thd_q1_behind_fast_backend(facts) -> bool:
         return False
     from cudnn.sdpa import placement_table
 
+    key = placement_table.class_key(row, facts)
     if placement_table._sm100_thd_split(row, facts):
-        from .heuristics import sm100_legacy_policy_spec, sm100_q1_short_kv_split
+        from .heuristics import sm100_legacy_policy_spec, sm100_short_q_split_reason
 
-        if sm100_q1_short_kv_split(sm100_legacy_policy_spec(row).capabilities, facts):
+        reason = sm100_short_q_split_reason(sm100_legacy_policy_spec(row).capabilities, facts)
+        if reason == "short_kv":
             return True
-        return (facts.d_qk, facts.d_v) in ((64, 64), (128, 128)) and facts.s_kv < THD_Q1_FAST_BACKEND_SPLIT_MIN_KV.get(cc, 0)
+        if not (cc == (10, 3) and reason in ("overfull", "short_q")):
+            return (facts.d_qk, facts.d_v) in ((64, 64), (128, 128)) and facts.s_kv < THD_Q1_FAST_BACKEND_SPLIT_MIN_KV.get(cc, 0)
+        # This halving was never timed against such an engine: the launch keeps the verdict of the unsplit tile it replaces.
+        key = key[:8] + ("gqa" if key[8] == "gqa_split" else key[8],) + key[9:]
     keys = THD_Q1_BEHIND_FAST_BACKEND_KEYS if facts.backend_lead_engine in THD_Q1_FAST_BACKEND_ENGINES else THD_Q1_BEHIND_UNRUN_ENG10_KEYS
-    return placement_table.class_key(row, facts) in keys
+    return key in keys
 
 
 def _place_sm100_f16(caps: Capabilities, facts, knobs=None) -> str:

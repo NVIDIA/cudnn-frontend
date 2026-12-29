@@ -2839,6 +2839,7 @@ def compile(  # noqa: A001
         paged_v_hnd=paged_v_hnd,
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
+        portable=True,
         symbol="frost_sdpa_fwd",
     )
 

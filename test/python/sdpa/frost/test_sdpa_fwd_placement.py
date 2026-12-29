@@ -1108,7 +1108,7 @@ def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
     # behind eng8 and an unsplit one trails in its own listed classes; from that backend on, and on cc 10.7, an eng10 lead places as before.
     for key in placement.THD_Q1_BEHIND_UNRUN_ENG10_KEYS:
         assert key[0] == placement.THD_Q1_FAST_BACKEND_ROWS[key[1]] and key[4:7] == ("q1", "thd", "none"), key
-    cc103 = [dict(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv) for d in (64, 128) for h_q, h_kv, b, s_kv in ((64, 4, 48, 6144), (64, 64, 24, 1536))]
+    cc103 = [dict(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv) for d in (64, 128) for h_q, h_kv, b, s_kv in ((64, 4, 48, 896), (64, 64, 24, 1536))]
     cells = [(cc, c) for cc in ((10, 0), (10, 3)) for c in unsplit + cc103 + [dict(split, s_kv=s) for s in kvs]]
     version[0] = since - 1
     for cc, cell in cells:
@@ -1161,6 +1161,50 @@ def test_thd_one_row_short_cache_split_trails_a_fast_backend(d, h_q, h_kv, monke
     assert heuristics.sm100_q1_short_kv_split(heuristics.sm100_legacy_policy_spec().capabilities, short)
     assert not heuristics.sm100_q1_short_kv_split(heuristics.sm100_legacy_policy_spec().capabilities, wave)
     assert not placement._thd_q1_behind_fast_backend(_facts(**{**cell, "backend_lead_engine": fast + 2}, b=48)), "trails a slow engine"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "d,h_q,h_kv,b,s_kv,trails",
+    [(128, 24, 8, 24, 1024, True), (64, 8, 8, 24, 2048, True), (64, 48, 8, 48, 6144, True), (128, 32, 32, 64, 4096, False)],
+)
+def test_thd_one_row_cc103_halving_keeps_the_unsplit_verdict(d, h_q, h_kv, b, s_kv, trails, monkeypatch):
+    """A cc 10.3 one-row launch the short-Q overfull or short_q halving splits places behind a fast backend engine as the unsplit
+    tile it replaces: it trails in a listed class (D64, D128 GQA) and keeps the lead in an unlisted one (D128 MHA)."""
+    from cudnn.sdpa import placement_table
+
+    # A backend that runs the eng10 it ranks, so eng10 below stands for a slow engine whatever backend the suite loads.
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: placement.THD_Q1_ENG10_RUNS_SINCE)
+    fast = next(iter(placement.THD_Q1_FAST_BACKEND_ENGINES))
+    f = _facts(thd=True, padded=True, has_cu_seq_len=True, d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, device_cc=(10, 3), backend_lead_engine=fast)
+    caps = heuristics.sm100_legacy_policy_spec().capabilities
+    assert placement_table._sm100_thd_split(_SM100, f)
+    assert heuristics.sm100_short_q_split_reason(caps, f) in ("overfull", "short_q")
+    assert placement._thd_q1_behind_fast_backend(f) == trails
+    assert not placement._thd_q1_behind_fast_backend(replace(f, backend_lead_engine=fast + 2)), "trails a slow engine"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("scale", ["float", "host", "device"])
+def test_cc103_short_q_halving_stays_off_a_runtime_scale(scale):
+    """The cc 10.3 short-Q halving leaves a runtime attn_scale graph on the unsplit multi-Q tile, which trails the backend for a
+    host scale and leads it for a device-resident one (placement._runtime_scale_behind_backend, _device_scale_leads); a float
+    scale halves the same launch."""
+    runtime = {}
+    if scale != "float":
+        scale_t = Mock(**{"get_data_type.return_value": cudnn.data_type.FLOAT, "get_dim.return_value": [1, 1, 1, 1]})
+        scale_t.get_is_pass_by_value.return_value = scale == "host"
+        runtime = dict(dynamic_scale=True, scale_t=scale_t)
+    f = _facts(thd=True, padded=True, has_cu_seq_len=True, d_qk=64, d_v=64, h_q=8, h_kv=8, b=48, s_q=4, s_kv=4096, device_cc=(10, 3), **runtime)
+    offered = _FAMILY.offered_ids()
+    plan = heuristics.recommend("A", f, offered)[0]
+    spec = next(s for s in heuristics.ENGINE_SPECS if offered.get(s.name) == plan.engine_id)
+    caps = heuristics.sm100_legacy_policy_spec().capabilities
+    if scale == "float":
+        assert heuristics.sm100_short_q_split_reason(caps, f) == "overfull" and plan.knobs.split_kv == 2
+        return
+    assert heuristics.sm100_short_q_split_reason(caps, f) == "wave" and (plan.knobs.split_kv or 1) == 1
+    assert placement.place(spec, f, plan.knobs) == (placement.TRAIL if scale == "host" else placement.LEAD)
 
 
 @pytest.mark.L0
