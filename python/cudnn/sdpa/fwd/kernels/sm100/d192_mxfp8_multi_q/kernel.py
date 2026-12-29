@@ -328,6 +328,7 @@ P_STORAGE_DTYPE = cutlass.BFloat16 if CFG.PV_BF16 else STORAGE_DTYPE
 # carries the same factor, so O_acc / total_sum cancels it; the published max is lowered to match,
 # which keeps the LSE and the sink fold unchanged. A BF16 P is unbiased.
 P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 and not CFG.PV_BF16 else 0.0
+DYNAMIC_SF_P: bool = CFG.DTYPE_QKV == 0 and not CFG.PV_BF16
 
 
 def _p_cast_offset(row_max):
@@ -407,6 +408,11 @@ from cudnn.sdpa.fwd.kernels._common_blackwell import (
     assert_tile_n_supported,
     sanitize_mxfp8_thd_v_sf_padding,
     sanitize_mxfp8_v_sf_padding_pair,
+    mxfp8_p_dynamic_shift,
+    mxfp8_store_tmem_sf_p,
+    mxfp8_scale_from_e8m0,
+    mxfp8_unpack_alpha_pscale,
+    mxfp8_e8m0_from_packed_alpha,
 )
 
 assert_tile_n_supported(CFG)
@@ -1072,7 +1078,7 @@ def _kernel(
                     sched.initial_decoded_smem.subview(3).store(initial_split)
 
     # P_SF SMEM fill 0x7F (constant 1.0); MUST happen BEFORE cga_arrive so both peers see filled SMEM.
-    if cutlass.const_expr(not CFG.PV_BF16):
+    if cutlass.const_expr(not CFG.PV_BF16 and not DYNAMIC_SF_P):
         SF_TOTAL_BYTES_P = SF_SMEM_SIZE_P * CFG.STAGES_KV
         _SF_P_ITERS = (SF_TOTAL_BYTES_P + CFG.THREADS_PER_CTA - 1) // CFG.THREADS_PER_CTA
         for _i in cutlass.range_constexpr(_SF_P_ITERS):
@@ -2127,14 +2133,15 @@ def _mma_warp_group(
             )
 
     def _utccp_bmm2_sf(tmem_sf_p, tmem_sf_v, smem_desc_p, smem_desc_v):
-        # SF_P is the constant P_SF; SF_V is per-kv-tile.  Both single-block (llama).
+        # SF_P is written directly by softmax when DYNAMIC_SF_P; SF_V is per-kv-tile.
         # desc_P_SF_0 passed explicitly (DSL-value closure capture is unstaged).
         if cutlass.const_expr(not CFG.PV_BF16):
-            nvvm.tcgen05_cp(nvvm.Tcgen05CpShape.SHAPE_32X128B, tmem_sf_p, smem_desc_p, group=CTA_GROUP_KIND, multicast=nvvm.Tcgen05CpMulticast.WARPX4)
+            if cutlass.const_expr(not DYNAMIC_SF_P):
+                nvvm.tcgen05_cp(nvvm.Tcgen05CpShape.SHAPE_32X128B, tmem_sf_p, smem_desc_p, group=CTA_GROUP_KIND, multicast=nvvm.Tcgen05CpMulticast.WARPX4)
             nvvm.tcgen05_cp(nvvm.Tcgen05CpShape.SHAPE_32X128B, tmem_sf_v, smem_desc_v, group=CTA_GROUP_KIND, multicast=nvvm.Tcgen05CpMulticast.WARPX4)
 
     def _utccp_bmm2_p_sf(tmem_sf_p, smem_desc_p):
-        if cutlass.const_expr(not CFG.PV_BF16):
+        if cutlass.const_expr(not CFG.PV_BF16 and not DYNAMIC_SF_P):
             nvvm.tcgen05_cp(nvvm.Tcgen05CpShape.SHAPE_32X128B, tmem_sf_p, smem_desc_p, group=CTA_GROUP_KIND, multicast=nvvm.Tcgen05CpMulticast.WARPX4)
 
     def _utccp_bmm2_v_sf(tmem_sf_v, smem_desc_v):
@@ -2279,7 +2286,7 @@ def _mma_warp_group(
                     tmem_SF_K0,
                     desc_Q_SF_0,
                     desc_K_SF,
-                    interleave_bmm2_p_sf=(CFG.MASK_FLAGS == 0),
+                    interleave_bmm2_p_sf=(CFG.MASK_FLAGS == 0 and not DYNAMIC_SF_P),
                     tmem_sf_p=tmem_SF_P0,
                     smem_desc_p_sf=desc_P_SF_0,
                 )
@@ -2771,7 +2778,12 @@ def _softmax_kv_body(
     sStats_raw.subview(stats_base + tid_in_wg).store(alpha)
     bars.mb_stat_full[sub_tile_id].arrive()
 
-    p_offset = _p_cast_offset(new_total_max)
+    base_p_offset = _p_cast_offset(new_total_max)
+    if cutlass.const_expr(DYNAMIC_SF_P):
+        p_offset, sf_p_exp_byte = mxfp8_p_dynamic_shift(current_max, new_total_max, base_p_offset)
+        alpha = alpha * mxfp8_scale_from_e8m0(sf_p_exp_byte)
+    else:
+        p_offset = base_p_offset
     reg_S_a = reg_S_a * scale_log2 - p_offset
     reg_S_b = reg_S_b * scale_log2 - p_offset
     if cutlass.const_expr(CFG.DTYPE_QKV == 0 and CFG.MASK_FLAGS == MASK_NONE and sub_tile_id == 1):
@@ -2794,6 +2806,8 @@ def _softmax_kv_body(
     wait(mb_p_inplace.subview(p_inplace_slot), p_inplace_phase)
     p_inplace_phase = p_inplace_phase ^ 1
     nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(p_addr_a, cutlass.Float32), p_a_fp16)
+    if cutlass.const_expr(DYNAMIC_SF_P):
+        mxfp8_store_tmem_sf_p(p_addr_a + cutlass.Int32(LAYOUT.SF_P1_OFF - LAYOUT.P1_OFF), mxfp8_e8m0_from_packed_alpha(alpha))
     nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.STORE)
     bars.mb_bmm2_ready[sub_tile_id * CFG.N_BMM2_CHUNKS + 0].arrive(leader_cta_id=leader_cta_id, cta_group=CFG.CTA_MMA)
     if cutlass.const_expr(_THD_SWA_STORE_P_BEFORE_REDUCE):
@@ -2826,6 +2840,9 @@ def _softmax_kv_body(
     else:
         sum_b_pair = row_reduction_pair_64(reg_P_b)
     new_p_sum_pair = sum_a_pair + sum_b_pair
+    if cutlass.const_expr(DYNAMIC_SF_P):
+        alpha, p_scale = mxfp8_unpack_alpha_pscale(alpha)
+        new_p_sum_pair = new_p_sum_pair * cutlass.Vector.from_elements((p_scale, p_scale), cutlass.Float32)
     alpha_pair = cutlass.Vector.from_elements((alpha, alpha), cutlass.Float32)
     total_sum = total_sum * alpha_pair + new_p_sum_pair
 

@@ -756,13 +756,16 @@ def o_swz_bytes(tile_o: int, bpe_o: int, pack_div: int = 1) -> int:
 E4M3_P_CAST_LOG2_SCALE = 8.0
 
 
-def rescale_threshold(dtype_qkv: int, *, fp8_p: bool = True) -> float:
+def rescale_threshold(dtype_qkv: int, *, fp8_p: bool = True, dynamic_sf_p: bool = False) -> float:
     """Lazy-rescale allowance in log2 units: P may reach 2**threshold before the running max moves.
 
-    With the E4M3 P-cast bias the allowance is 0.75 bit, so 2**(8 + 0.75) < 448 (e4m3 max).
+    With a static E4M3 P-cast bias the allowance is 0.75 bit, so 2**(8 + 0.75) < 448 (e4m3 max).
     ``fp8_p=False`` is an E4M3 Q/K kernel whose P@V runs in bf16 (no P cast).
+    ``dynamic_sf_p=True`` is a block-scaled MXFP8 kernel that shifts any per-tile excess above
+    the running max into P's per-row UE8M0 block scale factor (tmem_SF_P), retaining the 4.0-bit
+    lazy-rescale allowance without saturating E4M3.
     """
-    if dtype_qkv == 0 and fp8_p:
+    if dtype_qkv == 0 and fp8_p and not dynamic_sf_p:
         return 0.75
     return 4.0 if dtype_qkv <= 1 else 8.0
 

@@ -231,6 +231,7 @@ P_STORAGE_DTYPE = cutlass.BFloat16 if CFG.PV_BF16 else STORAGE_DTYPE
 # and O_acc / total_sum cancels it; only the LSE subtracts it and the sink term is scaled to
 # match. Invariant: RESCALE_THRESHOLD + P_CAST_LOG2_SCALE <= log2(448). A BF16 P is unbiased.
 P_CAST_LOG2_SCALE = 0.0 if CFG.PV_BF16 else (E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 4.0)
+DYNAMIC_SF_P: bool = CFG.DTYPE_QKV == 0 and not CFG.PV_BF16
 
 MMA_KIND = nvvm.MMABlockScaleKind.MXF8F6F4
 SCALE_VEC_SIZE = nvvm.Tcgen05MMAScaleVecSize.BLOCK32
@@ -394,6 +395,11 @@ from cudnn.sdpa.fwd.kernels._common_blackwell import (
     assert_tile_n_supported,
     sanitize_mxfp8_thd_v_sf_padding,
     sanitize_mxfp8_v_sf_padding_pair,
+    mxfp8_p_dynamic_shift,
+    mxfp8_store_tmem_sf_p,
+    mxfp8_scale_from_e8m0,
+    mxfp8_unpack_alpha_pscale,
+    mxfp8_e8m0_from_packed_alpha,
 )
 
 assert_tile_n_supported(CFG)
@@ -850,7 +856,7 @@ def _kernel(
             bars.mb_empty_mainloop.init()
 
     # P_SF SMEM fill 0x7F (constant 1.0); MUST happen BEFORE cga_arrive so both peers see filled SMEM.
-    if cutlass.const_expr(not CFG.PV_BF16):
+    if cutlass.const_expr(not CFG.PV_BF16 and not DYNAMIC_SF_P):
         SF_TOTAL_BYTES_P = SF_SMEM_SIZE_P * CFG.STAGES_KV
         _SF_P_ITERS = (SF_TOTAL_BYTES_P + CFG.THREADS_PER_CTA - 1) // CFG.THREADS_PER_CTA
         for _i in cutlass.range_constexpr(_SF_P_ITERS):
@@ -1916,9 +1922,10 @@ def _mma_warp_group(
             )
 
     def _utccp_bmm2_sf(tmem_sf_p, tmem_sf_v, smem_desc_p, smem_desc_v):
-        # SF_P is the constant P_SF; SF_V is per-kv-tile.  Both single-block (llama).
+        # SF_P is written directly by softmax when DYNAMIC_SF_P; SF_V is per-kv-tile.
         # desc_P_SF_0 passed explicitly (DSL-value closure capture is unstaged).
-        nvvm.tcgen05_cp(nvvm.Tcgen05CpShape.SHAPE_32X128B, tmem_sf_p, smem_desc_p, group=CTA_GROUP_KIND, multicast=nvvm.Tcgen05CpMulticast.WARPX4)
+        if cutlass.const_expr(not DYNAMIC_SF_P):
+            nvvm.tcgen05_cp(nvvm.Tcgen05CpShape.SHAPE_32X128B, tmem_sf_p, smem_desc_p, group=CTA_GROUP_KIND, multicast=nvvm.Tcgen05CpMulticast.WARPX4)
         nvvm.tcgen05_cp(nvvm.Tcgen05CpShape.SHAPE_32X128B, tmem_sf_v, smem_desc_v, group=CTA_GROUP_KIND, multicast=nvvm.Tcgen05CpMulticast.WARPX4)
 
     if cutlass.const_expr(CFG.MASK_FLAGS == 0 and SPLIT_KV == 1):
@@ -2600,7 +2607,12 @@ def _softmax_kv_body(
 
     # P-cast bias: exp2(x + P_CAST_LOG2_SCALE) = 2^4 * P — the sum picks up
     # the same factor, so normalization cancels it (see P_CAST_LOG2_SCALE).
-    exp_bias = new_total_max - cutlass.Float32(P_CAST_LOG2_SCALE)
+    base_exp_bias = new_total_max - cutlass.Float32(P_CAST_LOG2_SCALE)
+    if cutlass.const_expr(DYNAMIC_SF_P):
+        exp_bias, sf_p_exp_byte = mxfp8_p_dynamic_shift(current_max, new_total_max, base_exp_bias)
+        alpha = alpha * mxfp8_scale_from_e8m0(sf_p_exp_byte)
+    else:
+        exp_bias = base_exp_bias
     reg_S_a = reg_S_a * scale_log2 - exp_bias
     reg_S_b = reg_S_b * scale_log2 - exp_bias
     # exp2 split: the _E2E_PAIRS[chunk] columns on the FMA pipe, the rest on MUFU (see _E2E_FREQ).  Gated per arch
@@ -2616,6 +2628,8 @@ def _softmax_kv_body(
     wait(mb_p_inplace.subview(1 - sub_tile_id), p_inplace_phase)
     p_inplace_phase = p_inplace_phase ^ 1
     nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(p_addr_a, cutlass.Float32), p_a_fp16)
+    if cutlass.const_expr(DYNAMIC_SF_P):
+        mxfp8_store_tmem_sf_p(p_addr_a + cutlass.Int32(LAYOUT.SF_P1_OFF - LAYOUT.P1_OFF), mxfp8_e8m0_from_packed_alpha(alpha))
     nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.STORE)
     bars.mb_bmm2_ready[sub_tile_id * CFG.N_BMM2_CHUNKS + 0].arrive(leader_cta_id=leader_cta_id, cta_group=CFG.CTA_MMA)
 
@@ -2633,6 +2647,9 @@ def _softmax_kv_body(
 
     sum_b_pair = row_reduction_pair_64(reg_P_b)
     new_p_sum_pair = sum_a_pair + sum_b_pair
+    if cutlass.const_expr(DYNAMIC_SF_P):
+        alpha, p_scale = mxfp8_unpack_alpha_pscale(alpha)
+        new_p_sum_pair = new_p_sum_pair * cutlass.Vector.from_elements((p_scale, p_scale), cutlass.Float32)
     alpha_pair = cutlass.Vector.from_elements((alpha, alpha), cutlass.Float32)
     total_sum = total_sum * alpha_pair + new_p_sum_pair
 

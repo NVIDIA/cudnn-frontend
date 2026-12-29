@@ -227,7 +227,7 @@ def make_cfg_d256_mxfp8(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:
         K_SWZ_BYTES=q_swz_bytes(256, b),
         V_SWZ_BYTES=v_swz_bytes(256, 1, b),
         O_SWZ_BYTES=o_swz_bytes(256, b_o),
-        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv),
+        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv, dynamic_sf_p=True),
         TILE_K_HW_BMM1=32,
         TILE_K_HW_BMM2=32,
         STAGES_KV=2,
