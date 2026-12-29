@@ -7,7 +7,6 @@ serialization, and hardware co-residency tests (issue #3322)."""
 from __future__ import annotations
 
 from dataclasses import replace
-import json
 import math
 import os
 import subprocess
@@ -154,6 +153,76 @@ def test_compiled_cache_memo_key_separates_sm_budget(monkeypatch):
     with frost_device.build_sm_budget(74):
         pb = compiled_cache.compile_cached(lambda: None, cache_key="kp", options="--enable-tvm-ffi", portable=True)
     assert pa is pb and len(calls) == 3
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_deserialize_seeds_nonportable_kernel_under_green_stream_partition_and_budget(tmp_path, monkeypatch):
+    """Restoring a non-portable kernel (e.g. D192 half THD) built with ``sm_count=96`` on a 64-SM
+    green stream scopes both the handle's stream partition and ``sm_count`` so ``seed_entry``
+    matches ``min(64, 96) == 64`` instead of comparing against ``96``."""
+    import json as _json
+    import cudnn._device as dev_mod
+    import cudnn._plan_serdes as ps
+
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv(compiled_cache._ENV_DISABLE, "0")
+    monkeypatch.setattr(dev_mod, "device_info", lambda ordinal: SimpleNamespace(sm_count=148))
+    monkeypatch.setattr(frost_device, "device_info", lambda ordinal: SimpleNamespace(sm_count=148))
+    monkeypatch.setattr(frost_device, "resolve_device", lambda device=None: 0 if device is None else int(device))
+
+    part_64 = SimpleNamespace(device=0, context=777, sm_count=64, is_whole_device=False)
+    part_148 = SimpleNamespace(device=0, context=None, sm_count=148, is_whole_device=True)
+    monkeypatch.setattr(dev_mod, "execution_partition", lambda stream, ordinal: part_64 if stream == 4242 else part_148)
+
+    def _fake_manifest(device=None, portable=False):
+        d = frost_device.resolve_device(device)
+        m = {"schema": compiled_cache._SCHEMA, "cudnn_frontend": "test"}
+        if portable:
+            m["tier"] = "portable"
+        else:
+            m["sm_count"] = str(frost_device.multiprocessor_count(d))
+        return m
+
+    monkeypatch.setattr(compiled_cache, "environment_manifest", _fake_manifest)
+    notes = []
+    monkeypatch.setattr(ps, "_rebuild", lambda graph, header, handle, enforce_precompiled, seeded_note: notes.append(seeded_note))
+
+    def _make_blob():
+        payload = b"nonportable_cubin_bytes"
+        header = {
+            "format": ps.FORMAT,
+            "graph": {"graph_kwargs": {"sm_count": 96}},
+            "kernels": [
+                {
+                    "environment": {"schema": compiled_cache._SCHEMA, "cudnn_frontend": "test", "sm_count": "64"},
+                    "entry": "a" * 24,
+                    "record": {"schema": compiled_cache._SCHEMA},
+                    "offset": 0,
+                    "size": len(payload),
+                }
+            ],
+        }
+        h_bytes = _json.dumps(header).encode("utf-8")
+        return ps.MAGIC + ps._LEN.pack(len(h_bytes)) + h_bytes + payload
+
+    green_handle = SimpleNamespace(device=SimpleNamespace(ordinal=0), stream=4242)
+    whole_handle = SimpleNamespace(device=SimpleNamespace(ordinal=0), stream=0)
+
+    # Whole-device stream sees min(148, 96) == 96 != 64, rejecting the 64-SM non-portable artifact.
+    ps.deserialize(cudnn.pygraph(), _make_blob(), handle=whole_handle, enforce_precompiled=True)
+    assert notes[-1].startswith("0 of the blob's 1 kernels match"), notes[-1]
+
+    # Same handle on the 64-SM green stream sees min(64, 96) == 64 == 64 and seeds the kernel.
+    ps.deserialize(cudnn.pygraph(), _make_blob(), handle=green_handle, enforce_precompiled=True)
+    assert notes[-1].startswith("1 of the blob's 1 kernels match"), notes[-1]
+
+    # Handle-less restore while the caller's current stream is the 64-SM green stream also seeds it.
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE", str(tmp_path / "cache_ambient"))
+    monkeypatch.setattr(frost_device, "current_device", lambda: 0)
+    monkeypatch.setattr("cudnn._pygraph._current_stream", lambda ordinal: 4242)
+    ps.deserialize(cudnn.pygraph(), _make_blob(), handle=None, enforce_precompiled=True)
+    assert notes[-1].startswith("1 of the blob's 1 kernels match"), notes[-1]
 
 
 @pytest.mark.L0
@@ -794,21 +863,48 @@ else:
     vp = {1: q_buf, 2: k_buf, 3: v_buf, 4: cu, 5: cu, 6: qo_off, 7: kv_off, 8: st_off, 9: o_buf, 10: st_buf}
     g.execute(vp, ws)
     torch.cuda.synchronize()
+    launch_err = None
+
+    def _run_checked():
+        nonlocal launch_err
+        try:
+            g.execute(vp, ws)
+            torch.cuda.synchronize()
+        except BaseException as exc:
+            launch_err = exc
+            raise
+
     try:
-        recs = kernel_records(lambda: (g.execute(vp, ws), torch.cuda.synchronize()))
-        grids = [math.prod(r.grid) for r in recs if r.grid is not None and "memset" not in r.name.lower()]
+        recs = kernel_records(_run_checked)
+    except Exception:
+        if launch_err is not None:
+            raise launch_err
+        recs = None
+    if recs is None:
+        grids = []
+        grid_status = "GRID_CHECK_SKIPPED"
+    else:
+        grids = [math.prod(r.grid) for r in recs if r.grid is not None and all(tok not in r.name.lower() for tok in ("memset", "memcpy"))]
         if grids:
             assert max(grids) <= budget, f"Deserialized plan exceeded budget {budget}: {grids}"
-    except Exception:
-        grids = []
+            grid_status = "GRID_CHECK_OK"
+        else:
+            grid_status = "GRID_CHECK_SKIPPED"
     ref = torch.load(blob_path + ".pt")
     assert torch.equal(o_buf[:total].cpu(), ref["o"])
     assert torch.equal(st_buf[:total].cpu(), ref["st"])
-    print("DESERIALIZED_OK", json.dumps(grids))
+    print("DESERIALIZED_OK", grid_status, json.dumps(grids))
 """
     script_file = tmp_path / "serdes_child.py"
     script_file.write_text(script)
-    base_env = dict(os.environ, CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="0")
+    py_paths = [p for p in sys.path if p]
+    if os.environ.get("PYTHONPATH"):
+        py_paths.append(os.environ["PYTHONPATH"])
+    base_env = dict(
+        os.environ,
+        CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="0",
+        PYTHONPATH=os.pathsep.join(py_paths),
+    )
 
     p1 = subprocess.run(
         [sys.executable, str(script_file), "serialize", str(blob_path), str(budget)],

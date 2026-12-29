@@ -246,8 +246,8 @@ def serialize(graph: "pygraph", include_kernels: bool) -> bytes:
 
 def deserialize(graph: "pygraph", data: Any, handle: Any = None, enforce_precompiled: bool = False) -> None:
     """Rebuild a blob from :func:`serialize` into the empty ``graph`` and build its plan."""
+    from ._pygraph import _device_scope
     from .frost import compiled_cache
-    from .frost.device import build_sm_budget
 
     blob = bytes(data)
     if graph._nodes or graph._planning_done:
@@ -263,10 +263,11 @@ def deserialize(graph: "pygraph", data: Any, handle: Any = None, enforce_precomp
     if header.get("format") != FORMAT:
         raise ValueError(f"serialized python-engine plan has format {header.get('format')!r}; this frontend reads format {FORMAT}")
 
-    device = getattr(getattr(handle if handle is not None else graph._handle, "device", None), "ordinal", None)
+    eff_handle = handle if handle is not None else graph._handle
+    device = getattr(getattr(eff_handle, "device", None), "ordinal", None)
     sm_count = _decode(header["graph"].get("graph_kwargs", {}).get("sm_count"), {})
     seeded = 0
-    with build_sm_budget(sm_count):
+    with _device_scope(eff_handle, sm_count=sm_count):
         for description in header["kernels"]:
             offset, size = int(description.pop("offset")), int(description.pop("size"))
             if offset < 0 or offset + size > len(payload):
