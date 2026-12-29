@@ -1758,6 +1758,10 @@ def test_nvfp4_auto_backward_norms_precision_and_zero_sync():
         assert _cos(dw1, dw1_ref) > 0.94
         assert _cos(dw2, dw2_ref) > 0.94
 
+        allocated = torch.cuda.memory_stats(dev)["allocation.all.allocated"]
+        op._training_state._update_auto_backward_norms(rec, bw)
+        assert torch.cuda.memory_stats(dev)["allocation.all.allocated"] == allocated
+
         # Varying dy across 4 orders of magnitude must trigger 0 graph captures and 0 host syncs.
         captures = 0
         orig_cb = torch.cuda.CUDAGraph.capture_begin
@@ -1964,7 +1968,8 @@ def _auto_dy_ep8_worker(rank, init_file, fused_fwd):
         fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=fused_fwd)
         ids = torch.arange(n * k, dtype=torch.int32, device=dev).reshape(n, k) % e + ((rank - 1) % 8) * e
         prob = torch.full((n, k), 0.5, device=dev)
-        dy = torch.full_like(x, 2**-14 if rank == 1 else 0.0)
+        # The larger negative peer distinguishes max(abs(dy)) from a sum or a signed maximum.
+        dy = torch.full_like(x, {1: 2**-14, 7: -(2**-13)}.get(rank, 0.0))
         with MoeEp(cfg) as op:
             reqs = op.prepare_training(device=dev)
             rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, dev)
@@ -2002,8 +2007,8 @@ def _auto_dy_ep8_worker(rank, init_file, fused_fwd):
                     torch.cuda.synchronize()
                     reduce.assert_not_called()
                     compile_kernel.assert_not_called()
-                assert operands.encoding_norms[3].item() == 672.0 * 2**14
-                assert doubled["dy_norm"].item() == 672.0 * 2**13
+                assert operands.encoding_norms[3].item() == 672.0 * 2**13
+                assert doubled["dy_norm"].item() == 672.0 * 2**12
                 assert replay.encoding_norms[3].item() == 1.0
                 assert torch.count_nonzero(dw2).item() == 0
                 if rank == 0:

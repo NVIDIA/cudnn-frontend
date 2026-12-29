@@ -1391,17 +1391,17 @@ class Nvfp4Training:
         rht_factor = 0.25 if self.path.rht_wgrad else 1.0
         if self.path.dy_norm is None:
             amax = self.exchange.dy_amax
-            positive = amax > 0.0
-            safe_amax = torch.where(positive, amax, self._auto_one)
-            torch.reciprocal(safe_amax, out=self._auto_tmp)
-            self._auto_tmp.mul_(_AUTO_NORM_TARGET).clamp_(_AUTO_NORM_MIN, _AUTO_NORM_MAX)
+            positive = self._div_ok.view(1)
+            torch.gt(amax, 0.0, out=positive)
+            torch.where(positive, amax, self._auto_one, out=self._auto_tmp)
+            self._auto_tmp.reciprocal_().mul_(_AUTO_NORM_TARGET).clamp_(_AUTO_NORM_MIN, _AUTO_NORM_MAX)
             torch.where(positive, self._auto_tmp, self._auto_one, out=self.norm_slots["dy"])
         if self.path.x_wgrad_norm is None:
             torch.mul(record.activation_norms[0:1, 0], rht_factor, out=self.norm_slots["x_wgrad"])
             self.norm_slots["x_wgrad"].clamp_(_AUTO_NORM_MIN, _AUTO_NORM_MAX)
         if self.path.a_wgrad_norm is None:
-            amin_fc1 = record.activation_norms[:, 1].amin().reshape(1)
-            torch.mul(amin_fc1, rht_factor, out=self.norm_slots["a_wgrad"])
+            torch.amin(record.activation_norms[:, 1], dim=0, keepdim=True, out=self._auto_tmp)
+            torch.mul(self._auto_tmp, rht_factor, out=self.norm_slots["a_wgrad"])
             self.norm_slots["a_wgrad"].clamp_(_AUTO_NORM_MIN, _AUTO_NORM_MAX)
         if self.path.dgu_norm is None:
             if isinstance(weights.w2_norm, torch.Tensor):
