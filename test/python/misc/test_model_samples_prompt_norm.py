@@ -287,7 +287,8 @@ def test_a_pass_has_a_kernel_row_under_every_block_on_the_samples_stack_at_one_s
     a fallback row (``loop.pass_fallbacks``).  On a stated device of compute capability 10.0, at the published widths,
     the plan of a pass has a kernel row under every block on the stack ``native`` at one sequence, at every row count
     of a pass -- above 64 rows the MLP's gate / up is on its interim row --, and the line then names every block
-    behind ``a kernel serves`` and no chain.  It has one nowhere else: at two sequences or more the quantise of the
+    behind ``a kernel serves`` and no chain; above 64 rows the plan lists that block once more as on an interim row
+    (``loop.pass_interim``) and the line says so.  It has one nowhere else: at two sequences or more the quantise of the
     head's operand is on its chain; on ``fe-entries`` the library's multiplies are; the other two stacks have this
     block on its chain.  The rule holds a pass by its last fallback row: on the table without the interim row a pass
     of 65 rows or more keeps the gate / up on its chain alone, and the line names that chain."""
@@ -303,10 +304,14 @@ def test_a_pass_has_a_kernel_row_under_every_block_on_the_samples_stack_at_one_s
     every = [block for block in configs.PROMPT_PROVIDERS if block not in ("embedding", "token_choice")]  # the blocks of a pass with a chain, in its order
     assert every[0] == BLOCK and len(every) == 9
     full = view.chunk(1)
+    gate_up = "mlp.gate_up"
     for tokens in (*range(2, 67), 128, 1024, full):
         by = served("native", 1, tokens)
-        assert by == {"kernels": every, "copies": [], "chains": []} and loop.pass_fallbacks(by) == [], f"a pass of {tokens} rows"
-        assert loop.pass_blocks_text(by) == f"of a pass a kernel serves {', '.join(every)}", "every block behind the kernels, and no chain named"
+        stood_in = [gate_up] if tokens > 64 else []  # the rows of the step end at 64: above them the interim row
+        assert by == {"kernels": every, "copies": [], "chains": [], **({"interim": stood_in} if stood_in else {})}, f"a pass of {tokens} rows"
+        assert loop.pass_fallbacks(by) == [] and loop.pass_interim(by) == stood_in, f"a pass of {tokens} rows"
+        said = f"of a pass a kernel serves {', '.join(every)}" + (f"; of them on an interim row: {gate_up}" if stood_in else "")
+        assert loop.pass_blocks_text(by) == said, "every block behind the kernels, the interim row behind them, and no chain named"
     for sequences in (2, 3, 4, 16):  # rows on either side of every row's limit, and the full chunk
         for tokens in (*range(2, 64 // sequences + 3), view.chunk(sequences)):
             assert "output_head.quantize" in loop.pass_fallbacks(served("native", sequences, tokens)), (sequences, tokens)
@@ -318,12 +323,11 @@ def test_a_pass_has_a_kernel_row_under_every_block_on_the_samples_stack_at_one_s
         for tokens in (2, 26, 64, 65, full):
             assert BLOCK in loop.pass_fallbacks(served(stack, 1, tokens)), (stack, tokens)
     # the last fallback row of a pass decides: without the interim row the gate / up's rows end at 64, and one chain is enough
-    gate_up = "mlp.gate_up"
     monkeypatch.setitem(configs.PROMPT_PROVIDERS, gate_up, [*configs._step_rows(gate_up), configs.PROMPT_PROVIDERS[gate_up][-1]])
     assert loop.pass_fallbacks(served("native", 1, 64)) == []
     for tokens in (65, 66, 128, 1024, full):
         by = served("native", 1, tokens)
-        assert loop.pass_fallbacks(by) == [gate_up], f"a pass of {tokens} rows: the rows of the step end at 64"
+        assert loop.pass_fallbacks(by) == [gate_up] and loop.pass_interim(by) == [], f"a pass of {tokens} rows: the rows of the step end at 64"
         assert loop.pass_blocks_text(by).endswith(f"; a reference chain serves {gate_up}"), "the chain is named"
 
 

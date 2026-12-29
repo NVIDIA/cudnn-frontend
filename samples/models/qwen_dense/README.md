@@ -2971,9 +2971,10 @@ it has the two lines of cuDNN Frontend's entries, and the two multiplies stay on
   the first call from the static scales of the load, never in a call. Launch order at these rows: as at 64 -- the
   kernel signals the launch after it before its last output tiles are written; in `native` that launch is the
   library's down multiply, which waits in front of its first load, in `fe-entries` the chain's, which starts when
-  the kernel has ended. A run counts the row as the kernel row it is: with it a pass of one sequence in `native` has
-  no block on a fallback row at any row count, and the first-token line of the performance mode says so ("What is
-  not here" below).
+  the kernel has ended. A run counts the row as the kernel row it is -- with it a pass of one sequence in `native` has
+  no block on a fallback row at any row count -- and the row says of itself that it is an interim
+  (`ProviderRow.interim`): the first-token line of the performance mode names the block once more, `of them on an
+  interim row: mlp.gate_up`, and keeps `not a time to first token of record` ("What is not here" below).
 * **MLP down.** The library's 4-bit multiply at every row count of a pass, 2 to 8,192. Behind the entry it reads the
   entry's operand as it is, the decode step's pair. Behind the chain -- a gate / up that a selection puts on it --
   the block scales come row by row, and the block
@@ -3476,11 +3477,15 @@ what served those passes (`route prompt-pass: 1 pass, 26 tokens; ...`; the file:
 by block, what a kernel serves, what a library call over a copy of the weights and what a reference chain. While a
 block of a pass is on a fallback row -- a reference chain, a library call over a copy -- the run is of class
 `orientation` (`blocks of a prompt pass on fallback rows`) and its line ends in `not a time to first token of
-record`: kernel rows beside chains do not make that time a figure of record.
+record`: kernel rows beside chains do not make that time a figure of record. Nor does a kernel row that is an
+interim row: while a block of a pass is on one, the line names it behind the kernels (`of them on an interim row:
+...`) and ends in the same words, the file lists it (`pass_blocks.interim`), and the class has the reason `blocks of
+a prompt pass on interim rows`. What marks such a row is an attribute of the row, not what the row says it serves.
 
 **What is not here.** A kernel under every block of a pass beyond one shape -- on compute capability 10.0 the stack
-`native` at one sequence, at every row count of a pass, where the line of a run no longer ends in `not a time to first
-token of record` --, and a time to first token of record: no time of the route has been measured, and this file
+`native` at one sequence, at every row count of a pass; up to 64 rows the line of a run there no longer ends in `not
+a time to first token of record`, above them it still does, for the interim row --, and a time to first token of
+record: no time of the route has been measured, and this file
 states no speed and no time of it. A prefill kernel of the MLP's gate / up: above 64 rows a pass runs the decode
 step's entry in one launch, an interim row, until that kernel takes its place. The kernel rows
 of a pass are those of a linear-attention layer -- its conv, its recurrence and its gated norm on their entries, the
