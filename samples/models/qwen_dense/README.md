@@ -792,7 +792,11 @@ version. On compute capability 12.x no row of the library serves, and the stack 
 
 The 4-bit multiply is held exactly. The library picks the kernel of a call itself, by the shape and the GPU -- one of
 two kernel classes, in a grid of its own choice -- and that pick is a function of the call as long as nothing has
-tuned the operation in the process. So the row says `TUNED False`, the kernel check holds that form on every call, and the line of the row names the
+tuned the operation in the process. The library names a kernel module by a GPU class: those two classes are of the
+module of compute capability 10.0, which every 10.x class launches from, and on another class a call can launch a
+kernel of that class's own module instead (on 10.7 from 33 rows). The kernel check reads a kernel's name on the class
+the plan states: the module of that class is the multiply's beside the first one's, the module of any other class is a
+kernel no block launches, and the run fails by its name. So the row says `TUNED False`, the kernel check holds that form on every call, and the line of the row names the
 kernel the library launched -- its class and with it the shape the library picked: printed, never gated. The same call inside a
 tuning context of the library (`flashinfer.autotune`), or after one has tuned the operation in the process, is not the
 row's form: the call log reads `TUNED True`, and the kernel check fails with the form it found beside the form the row
@@ -942,6 +946,12 @@ in one line, `[00] planning: first use of FlashInfer <version>: ...`, and the `p
 that cost. A call the library refuses for the operands the adapter built ends the run in `[00] ERROR`; whatever else
 keeps the library itself from importing, building or launching there ends it in `[00] SKIP`, with the type of the
 exception and nothing loaded. A fault of the adapter's own code is neither: it is raised as it is.
+
+A kernel the library builds can print a line of its own to standard output: the kernel class of the 4-bit multiply
+for compute capability 10.7 prints one for every kernel it builds, on a machine whose cache of the library does not
+hold it yet. Standard output is the generated text and nothing else, so during a first use what Python writes there
+goes to standard error with the run's own lines; `> answer.txt` holds the text alone on a first run as on a later
+one. What native code or a child process of the library writes to the descriptor itself is not rerouted.
 
 Of that first use a run prints its own lines and none of the library's informational ones. FlashInfer logs through
 loggers of its own, at the level the variable `FLASHINFER_LOGGING_LEVEL` names when the library is imported, and at
@@ -2973,9 +2983,10 @@ it has the two lines of cuDNN Frontend's entries, and the two multiplies stay on
   the first call from the static scales of the load, never in a call. Launch order at these rows: as at 64 -- the
   kernel signals the launch after it before its last output tiles are written; in `native` that launch is the
   library's down multiply, which waits in front of its first load, in `fe-entries` the chain's, which starts when
-  the kernel has ended. A run counts the row as the kernel row it is: with it a pass of one sequence in `native` has
-  no block on a fallback row at any row count, and the first-token line of the performance mode says so ("What is
-  not here" below).
+  the kernel has ended. A run counts the row as the kernel row it is -- with it a pass of one sequence in `native` has
+  no block on a fallback row at any row count -- and the row says of itself that it is an interim
+  (`ProviderRow.interim`): the first-token line of the performance mode names the block once more, `of them on an
+  interim row: mlp.gate_up`, and keeps `not a time to first token of record` ("What is not here" below).
 * **MLP down.** The library's 4-bit multiply at every row count of a pass, 2 to 8,192. Behind the entry it reads the
   entry's operand as it is, the decode step's pair. Behind the chain -- a gate / up that a selection puts on it --
   the block scales come row by row, and the block
@@ -3478,11 +3489,15 @@ what served those passes (`route prompt-pass: 1 pass, 26 tokens; ...`; the file:
 by block, what a kernel serves, what a library call over a copy of the weights and what a reference chain. While a
 block of a pass is on a fallback row -- a reference chain, a library call over a copy -- the run is of class
 `orientation` (`blocks of a prompt pass on fallback rows`) and its line ends in `not a time to first token of
-record`: kernel rows beside chains do not make that time a figure of record.
+record`: kernel rows beside chains do not make that time a figure of record. Nor does a kernel row that is an
+interim row: while a block of a pass is on one, the line names it behind the kernels (`of them on an interim row:
+...`) and ends in the same words, the file lists it (`pass_blocks.interim`), and the class has the reason `blocks of
+a prompt pass on interim rows`. What marks such a row is an attribute of the row, not what the row says it serves.
 
 **What is not here.** A kernel under every block of a pass beyond one shape -- on compute capability 10.0 the stack
-`native` at one sequence, at every row count of a pass, where the line of a run no longer ends in `not a time to first
-token of record` --, and a time to first token of record: no time of the route has been measured, and this file
+`native` at one sequence, at every row count of a pass; up to 64 rows the line of a run there no longer ends in `not
+a time to first token of record`, above them it still does, for the interim row --, and a time to first token of
+record: no time of the route has been measured, and this file
 states no speed and no time of it. A prefill kernel of the MLP's gate / up: above 64 rows a pass runs the decode
 step's entry in one launch, an interim row, until that kernel takes its place. The kernel rows
 of a pass are those of a linear-attention layer -- its conv, its recurrence and its gated norm on their entries, the

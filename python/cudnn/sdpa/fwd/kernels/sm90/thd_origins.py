@@ -114,8 +114,6 @@ def emit_origin_maps_smem(
     max_origin = cute.math.max(cap - cutlass.Int64(1), cutlass.Int64(0))
     elem_bytes = cutlass.Int64(base_tensor.element_type.width // 8)
     for b in cutlass.range(first_batch, n_batch, batch_step, unroll=1):
-        cu_b = cutlass.Int32(0)
-        s_b = cutlass.Int64(1)
         origin = cutlass.Int64(0)
         extent = cutlass.Int32(1)
         if lane == cutlass.Int32(0):
@@ -125,6 +123,41 @@ def emit_origin_maps_smem(
             extent = cutlass.Int32(cute.math.max(cute.math.min(s_b, cap - origin), cutlass.Int64(1)))
         dst_ptr = desc_base + (b + slot_base) * cutlass.Int32(TENSOR_MAP_QWORDS)
         patch_and_store_map_smem(tmpl_word, dst_ptr, slot_smem, lane, base, origin, extent, row_stride, elem_bytes)
+
+
+@cute.jit
+def emit_origin_maps(
+    base_desc,
+    maps,
+    meta,
+    cu0: cutlass.Int32,
+    base_tensor,
+    n_batch: cutlass.Int32,
+    row_stride: cutlass.Int64,
+    cap: cutlass.Int64,
+    slot_base: cutlass.Int32,
+    first_batch,
+    batch_step,
+    origins,
+    row: cutlass.Constexpr[int],
+) -> None:
+    """One map per sequence over a ``(H, T, D)`` port, written in parallel across all setup threads."""
+    desc_base = maps.iterator.raw_ptr()
+    src_words = Pointer(base_desc.get_ptr(), dtype=cutlass.Int64)
+    base = base_tensor.iterator.raw_ptr()
+    max_origin = cute.math.max(cap - cutlass.Int64(1), cutlass.Int64(0))
+    elem_bytes = cutlass.Int64(base_tensor.element_type.width // 8)
+    for b in cutlass.range(first_batch, n_batch, batch_step, unroll=1):
+        cu_b = cutlass.Int32(meta[cu0 + b])
+        s_b = cutlass.Int64(cutlass.Int32(meta[cu0 + b + cutlass.Int32(1)]) - cu_b)
+        dst_ptr = desc_base + (b + slot_base) * cutlass.Int32(TENSOR_MAP_QWORDS)
+        for i in cutlass.range_constexpr(TENSOR_MAP_QWORDS):
+            (dst_ptr + i).store((src_words + i).load())
+        origin = cute.math.min(thd_port_origin(origins, row, b, cu_b), max_origin)
+        extent = cutlass.Int32(cute.math.max(cute.math.min(s_b, cap - origin), cutlass.Int64(1)))
+        nvvm.tensormap_replace(nvvm.TensormapField.GLOBAL_ADDRESS, dst_ptr, new_value=(base + origin * row_stride).toint(cutlass.Int64))
+        nvvm.tensormap_replace(nvvm.TensormapField.GLOBAL_DIM, dst_ptr, new_value=extent, ord=2)
+        set_tensor_map_bit21(dst_ptr, cutlass.Int64(extent) * row_stride * elem_bytes)
 
 
 @cute.kernel
@@ -219,35 +252,11 @@ def build_thd_origin_setup_kernel(
             cute.arch.barrier()
 
     step = cutlass.Int32(THD_SETUP_THREADS // 32)
+    nthr = cutlass.Int32(THD_SETUP_THREADS)
     desc_base = maps.iterator.raw_ptr()
+    o_row = -1 if o_compact else origin_row(specs, ROW_O)
     if cutlass.const_expr(paged_kv):
-        emit_origin_maps_smem(
-            base_o_desc,
-            maps,
-            meta,
-            n_batch,
-            o,
-            n_batch,
-            token_strides[ROW_O],
-            cutlass.Int64(caps[ROW_O]),
-            cutlass.Int32(0),
-            warp,
-            step,
-            lane,
-            origins,
-            -1 if o_compact else origin_row(specs, ROW_O),
-            slot_smem,
-        )
-    else:
-        compact_kv = cutlass.Boolean(False)
-        if cutlass.const_expr(single_kv_tile > 0):
-            if n_batch > cutlass.Int32(8):
-                nwarps = cutlass.Int32(THD_SETUP_THREADS // 32)
-                slot_ok = (cutlass.Int32(kv_compact_smem[lane]) != cutlass.Int32(0)) if lane < nwarps else cutlass.Boolean(True)
-                compact_kv = cute.arch.vote_ballot_sync(~slot_ok) == 0
-            if tid == cutlass.Int32(0):
-                (desc_base + n_batch * cutlass.Int32(TENSOR_MAP_QWORDS)).store(cutlass.Int64(1) if compact_kv else cutlass.Int64(0))
-        if cutlass.const_expr(single_kv_tile > 0) and compact_kv:
+        if n_batch <= cutlass.Int32(8):
             emit_origin_maps_smem(
                 base_o_desc,
                 maps,
@@ -262,8 +271,25 @@ def build_thd_origin_setup_kernel(
                 step,
                 lane,
                 origins,
-                -1 if o_compact else origin_row(specs, ROW_O),
+                o_row,
                 slot_smem,
+            )
+        else:
+            emit_origin_maps(
+                base_o_desc, maps, meta, n_batch, o, n_batch, token_strides[ROW_O], cutlass.Int64(caps[ROW_O]), cutlass.Int32(0), tid, nthr, origins, o_row
+            )
+    else:
+        compact_kv = cutlass.Boolean(False)
+        if cutlass.const_expr(single_kv_tile > 0):
+            if n_batch > cutlass.Int32(8):
+                nwarps = cutlass.Int32(THD_SETUP_THREADS // 32)
+                slot_ok = (cutlass.Int32(kv_compact_smem[lane]) != cutlass.Int32(0)) if lane < nwarps else cutlass.Boolean(True)
+                compact_kv = cute.arch.vote_ballot_sync(~slot_ok) == 0
+            if tid == cutlass.Int32(0):
+                (desc_base + n_batch * cutlass.Int32(TENSOR_MAP_QWORDS)).store(cutlass.Int64(1) if compact_kv else cutlass.Int64(0))
+        if cutlass.const_expr(single_kv_tile > 0) and compact_kv:
+            emit_origin_maps(
+                base_o_desc, maps, meta, n_batch, o, n_batch, token_strides[ROW_O], cutlass.Int64(caps[ROW_O]), cutlass.Int32(0), tid, nthr, origins, o_row
             )
             total_kv = cute.math.max(cutlass.Int32(meta[cu_k + n_batch]), cutlass.Int32(1))
             if warp == cutlass.Int32(6):
@@ -296,7 +322,7 @@ def build_thd_origin_setup_kernel(
                     token_strides[ROW_V],
                     cutlass.Int64(v.element_type.width // 8),
                 )
-        else:
+        elif n_batch <= cutlass.Int32(8):
             if warp < cutlass.Int32(3):
                 emit_origin_maps_smem(
                     base_o_desc,
@@ -312,7 +338,7 @@ def build_thd_origin_setup_kernel(
                     cutlass.Int32(3),
                     lane,
                     origins,
-                    -1 if o_compact else origin_row(specs, ROW_O),
+                    o_row,
                     slot_smem,
                 )
             elif warp < cutlass.Int32(6):
@@ -351,6 +377,40 @@ def build_thd_origin_setup_kernel(
                     origin_row(specs, ROW_V),
                     slot_smem,
                 )
+        else:
+            emit_origin_maps(
+                base_o_desc, maps, meta, n_batch, o, n_batch, token_strides[ROW_O], cutlass.Int64(caps[ROW_O]), cutlass.Int32(0), tid, nthr, origins, o_row
+            )
+            emit_origin_maps(
+                base_k_desc,
+                maps,
+                meta,
+                cu_k,
+                k,
+                n_batch,
+                token_strides[ROW_K],
+                cutlass.Int64(caps[ROW_K]),
+                n_batch + 1,
+                tid,
+                nthr,
+                origins,
+                origin_row(specs, ROW_K),
+            )
+            emit_origin_maps(
+                base_v_desc,
+                maps,
+                meta,
+                cu_k,
+                v,
+                n_batch,
+                token_strides[ROW_V],
+                cutlass.Int64(caps[ROW_V]),
+                2 * n_batch + 1,
+                tid,
+                nthr,
+                origins,
+                origin_row(specs, ROW_V),
+            )
     nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
 
 

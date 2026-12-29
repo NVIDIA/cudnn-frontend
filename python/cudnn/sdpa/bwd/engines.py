@@ -496,6 +496,8 @@ class Capabilities:
     # "always": the row's kernels take no sink. "deterministic": the row's own dSink is not fixed-order, so the pass
     # replaces it only under ``use_deterministic_algorithm``.
     dsink_pass: str = ""
+    # Per-tensor FP8: also serve the HYBRID mix (``facts.fp8_hybrid``: E4M3 Q/K/V/O, E5M2 dO).
+    fp8_hybrid: bool = False
 
     def __post_init__(self) -> None:
         """Single normalization layer: legacy mask flags -> canonical band set."""
@@ -633,7 +635,7 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
     if facts.dtype not in capabilities.dtypes:
         return f"dtype {facts.dtype} not in {sorted(str(d) for d in capabilities.dtypes)}"
     if capabilities.is_mxfp8 or capabilities.is_fp8:
-        if not facts.uniform_dtype:
+        if not facts.uniform_dtype and not (capabilities.fp8_hybrid and facts.fp8_hybrid):
             return "the FP8 payloads (K/V/dO and the transposed copies) must share Q's dtype"
         if facts.dtype_o not in capabilities.out_dtypes:
             return f"half-precision O/dO_f16/dQ/dK/dV dtype {facts.dtype_o} not in {sorted(str(d) for d in capabilities.out_dtypes)}"
@@ -2073,7 +2075,7 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
         sample_k=_desc(ports["k"], fp8, "k"),
         sample_v=_desc(ports["v"], fp8, "v"),
         sample_o=_desc(ports["o"], fp8, "o"),
-        sample_do=_desc(ports["dO"], fp8, "dO"),
+        sample_do=_desc(ports["dO"], cudnn.data_type.FP8_E5M2 if facts.fp8_hybrid else fp8, "dO"),
         sample_stats=_desc(stats_geom, torch.float32, "stats"),
         sample_dq=_desc(ports["dQ"], grad, "dQ"),
         sample_dk=_desc(ports["dK"], grad, "dK"),
@@ -3228,9 +3230,10 @@ def _sm100_d256_fp8_mismatch(facts, version):
 def _sm100_d256_fp8_spec() -> EngineSpec:
     """D256 per-tensor FP8 on the warp-specialized D256 MXFP8 chain (dQ; fused dK/dV) in per-tensor mode.
 
-    Served: E4M3 payloads, E4M3 / FP16 / BF16 gradients, optional amax outputs, MHA / GQA / MQA, any S_q / S_kv, dense and
-    top-left causal, compact BSHD, deterministic (each kernel owns its output tiles). Declined: E5M2, windows, bottom-right /
-    band-widened masks, padding, THD, bias, sink; ``sdpa_bwd_d512_fp8`` serves those D256 graphs.
+    Served: uniform E4M3 or E5M2 payloads, or E4M3 payloads with an E5M2 dO (HYBRID: P rounds to E4M3, dS to E5M2);
+    E4M3 / E5M2 / FP16 / BF16 gradients, optional amax outputs, MHA / GQA / MQA, any S_q / S_kv, dense and top-left causal,
+    compact BSHD, deterministic (each kernel owns its output tiles). Declined: windows, bottom-right / band-widened masks,
+    padding, THD, bias, sink; ``sdpa_bwd_d512_fp8`` serves those D256 graphs with uniform payloads.
     """
     from .kernels.sm100.d256_mxfp8.host import lower
 
@@ -3242,10 +3245,11 @@ def _sm100_d256_fp8_spec() -> EngineSpec:
             sm_hi=103,
             d=frozenset({256}),
             declaration_check=_sm100_d256_fp8_mismatch,
-            dtypes=frozenset({cudnn.data_type.FP8_E4M3}),
+            dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
             is_fp8=True,
-            out_dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
+            out_dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
             amax_dgrad=True,
+            fp8_hybrid=True,
             causal=True,
             gqa=True,
             deterministic=True,

@@ -270,6 +270,7 @@ def host(
     sf_v_ptr: Optional[cute.Pointer] = None,
     sf_k_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     sf_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    attn_scale_ptr: Optional[cute.Pointer] = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """Retain the existing packed-split host ABI for shared-table kernels."""
@@ -316,6 +317,7 @@ def host(
         sf_v_ptr=sf_v_ptr,
         sf_k_strides=sf_k_strides,
         sf_v_strides=sf_v_strides,
+        attn_scale_ptr=attn_scale_ptr,
         stream=stream,
     )
 
@@ -344,9 +346,7 @@ def compile_host(
     """Specialize one common pointer host; extents and strides stay dynamic. ``o_scale``: the kernel host takes FP8 K/V's
     descale_v, bound per call. ``side_scales``: ``(dtype, align)`` of the K/V side-scale pointers the kernel host takes
     (NVFP4 block scales, per-key FP32 scales), bound per call; None: no side scales. ``device_scale``: the kernel host takes a
-    device FP32 attn_scale (``attn_scale_ptr``), bound per call; independent-K/V hosts only."""
-    if device_scale and paged_v_hnd is None:
-        raise ValueError("device_scale: the packed split host takes attn_scale_ptr with independent K/V layouts only")
+    device FP32 attn_scale (``attn_scale_ptr``), bound per call."""
     if lse_kind not in ("head", "token"):
         raise ValueError("prepared packed split Stats must be head- or token-major")
 
