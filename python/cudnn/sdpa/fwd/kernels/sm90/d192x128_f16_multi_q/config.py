@@ -17,6 +17,8 @@ class TemplateParams(SharedTemplateParams):
 def validate_params(params, flavor=D192_128_FLAVOR):
     if flavor != D192_128_FLAVOR:
         raise ValueError("the dedicated D192/V128 implementation requires its D192/V128 flavor")
+    if params.has_score_max or params.has_score_sum_exp:
+        raise ValueError("the dedicated D192/V128 implementation does not support score_max or score_sum_exp")
     validate_shared_params(params, flavor=D192_128_FLAVOR)
 
 

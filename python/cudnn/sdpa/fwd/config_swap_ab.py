@@ -11,7 +11,7 @@ does not decide which implementation or query tile a graph should use.
 from dataclasses import dataclass
 from typing import Tuple
 
-from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_FP16, DTYPE_E4M3, DTYPE_E5M2, MASK_NONE
+from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_FP16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4, MASK_NONE
 from cudnn.sdpa.fwd.config_common import TemplateParams, TmaIters, bpe, _mask_flags_from, _tma_iters
 
 _D256_DECODE_Q_TILES = (16, 32)
@@ -80,15 +80,18 @@ class CfgD256DecodeBI(CfgD256Decode):
     GATHER_WARPS: int = 0
     # Absolute chunks per split CTA of the direct grid.
     BI_CPC: int = 1
-    # The persistent split (KV_CHUNK_SPLIT=2) and its fixed CTA count; 0 = the direct grid.
+    # The persistent split (KV_CHUNK_SPLIT=2); its fixed CTA count is a launch argument. 0 = the direct grid.
     BI_PERSIST: int = 0
-    BI_PERSIST_CTAS: int = 0
     # Under PDL, release the dependent fixup after the prologue (1) or at grid exit (0).
     PDL_EARLY_RELEASE: int = 0
     # Per-tensor FP8 K/V (E4M3 = 0 / E5M2 = 1; -1 = half): CONVERT_WARPS warps behind the TMA warp widen the RAW_STAGES raw
     # slots of half a tile each, K into TMEM and V into the ring; O_SCALE: the host takes the graph's descale_v.
     DTYPE_KV: int = -1
     O_SCALE: int = 0
+    # FP8 K/V with FP32 per-(token, KV head) K / V scales (graph descale_k / descale_v), no per-tensor descale_v.
+    KV_SCALE_TH: int = 0
+    # NVFP4 K/V (DTYPE_KV = DTYPE_KV_NVFP4): V's block scales in the 4-token in-page swizzle (paged pages a multiple of 4).
+    V_SF_SWIZZLED: int = 0
     CONVERT_WARPS: int = 0
     RAW_STAGES: int = 0
     # FP8 K/V over pages of 1 / 2 / 4 keys: warps after the converters that share the TMA warp's raw-slot copies.
@@ -145,9 +148,9 @@ def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D2
         (
             not cfg.PAGED_KV
             or (cfg.PAGE_SIZE >= 8 and cfg.PAGE_SIZE % 8 == 0 and (128 % cfg.PAGE_SIZE == 0 or cfg.PAGE_SIZE % 128 == 0))
-            or (cfg.PAGE_SIZE in BI_GATHER_PAGES and (getattr(cfg, "GATHER_WARPS", 0) > 0 or getattr(cfg, "DTYPE_KV", -1) in (DTYPE_E4M3, DTYPE_E5M2))),
+            or (cfg.PAGE_SIZE in BI_GATHER_PAGES and (getattr(cfg, "GATHER_WARPS", 0) > 0 or getattr(cfg, "DTYPE_KV", -1) in _LOW_BIT_KV)),
             "d256 decode: page_size must be a positive multiple of 8 that divides the 128-row tile or is a multiple of it "
-            "(pages of 1 / 2 / 4 keys: the gather body, or FP8 K/V copied by the TMA warp)",
+            "(pages of 1 / 2 / 4 keys: the gather body, or low-bit K/V copied by the TMA warp)",
         ),
         (
             getattr(cfg, "GATHER_WARPS", 0) == 0 or (cfg.PAGED_KV and cfg.PAGE_SIZE in BI_GATHER_PAGES),
@@ -162,7 +165,7 @@ def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D2
             )
             or (
                 getattr(cfg, "BI", 0)
-                and getattr(cfg, "DTYPE_KV", -1) in (DTYPE_E4M3, DTYPE_E5M2)
+                and getattr(cfg, "DTYPE_KV", -1) in _LOW_BIT_KV
                 and cfg.CONVERT_WARPS == _BI_FP8_CONVERT_WARPS
                 and cfg.RAW_STAGES == (_BI_FP8_RAW_STAGES if cfg.N_Q == 16 else _BI_FP8_RAW_STAGES_N32)
                 and cfg.STAGES_KV == _BI_FP8_STAGES
@@ -170,7 +173,7 @@ def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D2
                 and getattr(cfg, "GATHER_WARPS", 0) == 0
                 and not getattr(cfg, "KEY_MASK", 0)
             ),
-            "d256 decode: FP8 K/V is the batch-invariant D256 tile with its converter warps and half-tile raw slots, no gather warps or key mask",
+            "d256 decode: low-bit K/V is the batch-invariant D256 tile with its converter warps and half-tile raw slots, no gather warps or key mask",
         ),
     )
     for ok, msg in checks:
@@ -178,15 +181,25 @@ def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D2
             raise ValueError(msg)
 
 
+# The K/V storage codes the D256 tile's converter warps widen (TemplateParams.dtype_kv).
+_LOW_BIT_KV = (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4)
+
+
 def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
-    fp8 = params.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2)
-    if params.dtype_kv not in (-1, DTYPE_E4M3, DTYPE_E5M2) or (params.o_scale and not fp8) or getattr(params, "kv_scale_th", 0):
-        raise ValueError("swap-AB decode: K/V are half or per-tensor FP8 (E4M3 / E5M2); o_scale is FP8 K/V's descale_v")
+    fp8 = params.dtype_kv in _LOW_BIT_KV
+    th = bool(getattr(params, "kv_scale_th", 0))
+    nvfp4 = params.dtype_kv == DTYPE_KV_NVFP4
+    v_swz = bool(getattr(params, "v_sf_swizzle", 0))
+    if params.dtype_kv not in (-1, *_LOW_BIT_KV) or (params.o_scale and not fp8) or (th and (nvfp4 or not fp8 or params.o_scale)) or (v_swz and not nvfp4):
+        raise ValueError(
+            "swap-AB decode: K/V are half, FP8 (E4M3 / E5M2) or NVFP4; o_scale is low-bit K/V's per-tensor descale_v, kv_scale_th per-key "
+            "FP8 scales, v_sf_swizzle NVFP4's V scale layout"
+        )
     if not params.batch_invariant:
         if params.key_mask:
             raise ValueError("swap-AB decode: key_mask is served by the batch-invariant class only")
         if fp8:
-            raise ValueError("swap-AB decode: FP8 K/V is served by the batch-invariant class only")
+            raise ValueError("swap-AB decode: low-bit K/V is served by the batch-invariant class only")
         return {}
     from cudnn.sdpa.fwd.config_common import rescale_threshold
     from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import chunk_tiles
@@ -194,8 +207,8 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
     if head_dim not in (128, 256) or not params.paged_kv or getattr(params, "decode_live_columns", 0) not in (8, 16):
         raise ValueError("swap-AB batch-invariant: the D128 envelope or D256, 8 or 16 live columns per column group over paged K/V")
     if params.decode_q_tile != 16 and not (params.decode_q_tile == 32 and head_dim == 256 and fp8 and getattr(params, "decode_live_columns", 0) == 16):
-        raise ValueError("swap-AB batch-invariant: the 16-row tile, or the 32-row tile for FP8 K/V at D256")
-    # FP8 K/V's small pages are copied by the TMA warp into the raw slots (kernel RAW_GATHER), not by gather warps.
+        raise ValueError("swap-AB batch-invariant: the 16-row tile, or the 32-row tile for low-bit K/V at D256")
+    # Low-bit K/V's small pages are copied by the TMA warp into the raw slots (kernel RAW_GATHER), not by gather warps.
     gather = _BI_GATHER_WARPS if int(params.page_size) in BI_GATHER_PAGES and not fp8 else 0
     # The persistent walk (KV_CHUNK_SPLIT=2): a split launch, one token unit (decode / MTP), no window, no gather body, no
     # key mask; batch_invariant.mismatch admits only that.
@@ -206,10 +219,12 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
     fp8_fields = {}
     if fp8:
         if head_dim != 256 or params.key_mask:
-            raise ValueError("swap-AB batch-invariant: FP8 K/V at D256, without key mask")
+            raise ValueError("swap-AB batch-invariant: low-bit K/V at D256, without key mask")
         fp8_fields = dict(
             DTYPE_KV=int(params.dtype_kv),
             O_SCALE=int(params.o_scale),
+            KV_SCALE_TH=int(th),
+            V_SF_SWIZZLED=int(v_swz),
             CONVERT_WARPS=_BI_FP8_CONVERT_WARPS,
             RAW_STAGES=_BI_FP8_RAW_STAGES if params.decode_q_tile == 16 else _BI_FP8_RAW_STAGES_N32,
             STAGES_KV=_BI_FP8_STAGES,
@@ -222,7 +237,6 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
         GATHER_WARPS=gather,
         BI_CPC=1,
         BI_PERSIST=int(persist),
-        BI_PERSIST_CTAS=ctas if persist else 0,
         PDL_EARLY_RELEASE=int(getattr(params, "decode_pdl_early_release", 0)),
         **fp8_fields,
     )
@@ -270,8 +284,11 @@ def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D25
     b = bpe(params.dtype_qkv)
     softmax_warps = 4 * (int(params.decode_q_tile) // 16)
     decode_head_dim = getattr(params, "decode_head_dim", 256)
-    if decode_head_dim not in (128, 256):
-        raise ValueError("swap-AB decode: head-dimension envelope must be 128 or 256")
+    if decode_head_dim not in (128, 256, 512):
+        raise ValueError("swap-AB decode: head-dimension envelope must be 128, 256 or 512")
+    if decode_head_dim == 512 and (params.batch_invariant or int(params.decode_q_tile) != 16 or (params.paged_kv and int(params.page_size) in BI_GATHER_PAGES)):
+        # Q (16 KiB), the three 64 KiB half-tile slots and P fill the shared memory at the 16-row tile.
+        raise ValueError("swap-AB decode: the D512 envelope serves the 16-row tile outside the batch-invariant class, pages of 8+ keys")
     bi = _bi_fields(params, decode_head_dim)
     if not bi and params.paged_kv and int(params.page_size) in BI_GATHER_PAGES:
         bi = dict(GATHER_WARPS=_BI_GATHER_WARPS)

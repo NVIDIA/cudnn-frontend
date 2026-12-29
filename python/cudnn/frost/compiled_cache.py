@@ -38,6 +38,12 @@ Layout, and the rules that keep a stale artifact from ever being reused:
   config, dtypes, fusion chain and ``--gpu-arch`` -- plus the exported symbol
   and the compile options. ``entry.json`` embeds the full key and is compared
   on load, so a hash collision or a foreign file is a miss.
+- **Lookup roots** (:func:`add_lookup_root`) are read-only directories in this
+  layout, such as an ahead-of-time bundle shipped in a wheel, consulted after
+  the cache misses. Nothing is copied from them or written to them.
+- The host half of an object is compiled for the CPU it was built on, so ``entry.json``
+  records that CPU's instruction-set extensions (:func:`host_cpu_features`). A host that
+  lacks one of them treats the entry as a miss and replaces it with an object both can run.
 - Missing, unreadable, mismatched: a miss, never an error. The object is
   written to a temporary name and renamed into place; ``entry.json`` is written
   after it, so a crash never leaves a loadable entry without its key.
@@ -85,6 +91,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import inspect
 import json
@@ -99,7 +106,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 _SCHEMA = "v2"  # v2: the record carries the runtime wrapper spec, not a Python signature
 _ENV_DIR = "CUDNN_FRONTEND_COMPILED_CACHE"
@@ -121,8 +128,22 @@ _LOCK = threading.Lock()
 # session before accessing session data" on 4.8.0). Reentrant: a build may compile a nested kernel.
 _DSL_COMPILE_LOCK = threading.RLock()
 _dir_override: Optional[Path] = None
-_stats = {"hits": 0, "misses": 0, "bypassed": 0, "invalid": 0, "export_failed": 0, "pruned": 0, "memo_hits": 0, "seeded": 0, "seed_rejected": 0}
+_stats = {
+    "hits": 0,
+    "misses": 0,
+    "bypassed": 0,
+    "invalid": 0,
+    "foreign_host": 0,
+    "export_failed": 0,
+    "pruned": 0,
+    "memo_hits": 0,
+    "seeded": 0,
+    "seed_rejected": 0,
+    "lookup_hits": 0,
+}
 _pruned_this_process = False
+_warned_foreign_environment = False
+_unusable_roots_reported: set = set()  # every lookup re-resolves the root; say each unusable one once
 # The in-process memo: (target device, live device, cache_key, symbol, options) -> the object compile_cached handed out
 # for it in THIS process, whatever the files did (a reloaded artifact or the in-process object); the two devices are
 # _memo_device()'s. Guarded by _LOCK like the counters.
@@ -133,6 +154,7 @@ _pruned_this_process = False
 # would need a reuse pattern to evict by and would reintroduce the full recompile the memo exists to avoid; a caller
 # that mints ever-new keys (a sweep over shapes) pays a compile per key anyway and has clear_memo() as the release valve.
 _MEMO: Dict[tuple, Any] = {}
+_LOOKUP_ROOTS: Tuple[Path, ...] = ()
 # Per-thread stack of lists that record_entries() hands out; compile_cached appends to the innermost.
 _RECORDING = threading.local()
 # Per-thread depth of refuse_compiles() scopes; nonzero makes a cache miss raise instead of compiling.
@@ -176,6 +198,19 @@ def set_cache_dir(path) -> None:
         _dir_override = None if path is None else Path(path)
 
 
+def add_lookup_root(path) -> None:
+    """Also look up entries under ``path``, a read-only directory in this module's layout (an ahead-of-time bundle).
+
+    Consulted after the cache misses and before compiling; never written, pruned or copied from. An entry there
+    loads only under the same environment and key rules as one in the cache.
+    """
+    global _LOOKUP_ROOTS
+    root = Path(path)
+    with _LOCK:
+        if root not in _LOOKUP_ROOTS:
+            _LOOKUP_ROOTS = (*_LOOKUP_ROOTS, root)
+
+
 def get_cache_dir() -> Path:
     """The cache root: :func:`set_cache_dir`, else ``$CUDNN_FRONTEND_COMPILED_CACHE``,
     else ``$XDG_CACHE_HOME/cudnn_frontend/compiled_plans``. Falls back to a
@@ -197,12 +232,16 @@ def get_cache_dir() -> Path:
         suffix = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
         fallback = Path(tempfile.gettempdir()) / f"cudnn_frontend_compiled_plans{suffix}"
         fallback.mkdir(parents=True, exist_ok=True)
-        _LOG.warning("compiled-plan cache %s is unusable (%s); using %s. Set %s to choose another location.", root, exc, fallback, _ENV_DIR)
+        with _LOCK:
+            first = root not in _unusable_roots_reported
+            _unusable_roots_reported.add(root)
+        if first:
+            _LOG.warning("compiled-plan cache %s is unusable (%s); using %s. Set %s to choose another location.", root, exc, fallback, _ENV_DIR)
         return fallback
 
 
 def stats() -> Dict[str, int]:
-    """Counters for this process: hits, misses, bypassed (not cacheable), invalid (entry rejected), export_failed, pruned (environment
+    """Counters for this process: hits, misses, bypassed (not cacheable), invalid (entry rejected), foreign_host (entry compiled for CPU extensions this host lacks), export_failed, pruned (environment
     directories removed), memo_hits (served from the in-process memo: neither the files nor the compiler were reached), seeded /
     seed_rejected (:func:`seed_entry` installed an entry / refused one from another environment)."""
     with _LOCK:
@@ -246,11 +285,26 @@ def source_tree_digest(root: Path) -> str:
     wheel; it does not cover a checkout someone is editing, and a stale hit
     there is a wrong kernel with no error. So the manifest carries the digest
     of the whole package instead of a commit hash: an uncommitted edit counts
-    too, and an installed wheel hashes the same every time. Computed once per
-    process (a few tens of milliseconds for the tree).
+    too, and an installed wheel hashes the same every time. A subpackage linked
+    in from a checkout is source like any other and hashes the same as a real
+    copy. Computed once per process (a few tens of milliseconds for the tree).
     """
+    ancestors = {os.fspath(root): frozenset({os.path.realpath(root)})}  # paths from root down to each directory
+    paths = []
+    for dirpath, dirs, files in os.walk(root, followlinks=True):  # Path.rglob does not descend into a linked directory
+        chain = ancestors.pop(dirpath)
+        kept = []
+        for name in dirs:
+            child = os.path.join(dirpath, name)
+            real = os.path.realpath(child)
+            if name == "__pycache__" or real in chain:
+                continue  # a link back to an ancestor would be walked forever
+            ancestors[child] = chain | {real}
+            kept.append(name)
+        dirs[:] = kept
+        paths.extend(Path(dirpath, name) for name in files if Path(name).match("*.py"))  # case-insensitive on Windows, as rglob was
     h = hashlib.sha256()
-    for path in sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts):
+    for path in sorted(paths):
         h.update(str(path.relative_to(root)).encode("utf-8"))
         h.update(b"\0")
         h.update(path.read_bytes())
@@ -326,6 +380,42 @@ def environment_manifest(device: Optional[int] = None, portable: bool = False) -
         manifest["tier"] = "portable"
         manifest["host_arch"] = platform.machine() or "unknown"
     return manifest
+
+
+_X86_ISA = re.compile(r"(avx|amx|sse|ssse|fma|f16c|bmi|abm|lzcnt|popcnt|movbe|movdir|adx|aes|vaes|pclmul|vpclmul|gfni|sha_ni|sha512|sm3|sm4|xop|tbm)")
+_HOST_CPU_FEATURES: Optional[Tuple[str, ...]] = None
+
+
+def _parse_cpu_features(cpuinfo: str) -> Tuple[str, ...]:
+    """The instruction-set extensions named by the first processor of a ``/proc/cpuinfo`` text, sorted."""
+    for line in cpuinfo.splitlines():
+        name, _, value = line.partition(":")
+        if name.strip() == "flags":  # x86: mixed with kernel and topology flags that no compiler targets
+            return tuple(sorted({f for f in value.split() if _X86_ISA.match(f)}))
+        if name.strip() == "Features":  # Arm
+            return tuple(sorted(set(value.split())))
+    return ()
+
+
+def host_cpu_features() -> Tuple[str, ...]:
+    """What the host half of an object compiled here may use. Without ``/proc/cpuinfo``, the processor's name."""
+    global _HOST_CPU_FEATURES
+    if _HOST_CPU_FEATURES is None:
+        try:
+            features = _parse_cpu_features(Path("/proc/cpuinfo").read_text(errors="replace"))
+        except OSError:
+            features = ()
+        if not features:
+            import platform
+
+            features = (f"processor:{platform.processor() or 'unknown'}",)
+        _HOST_CPU_FEATURES = features
+    return _HOST_CPU_FEATURES
+
+
+def _runs_on_this_host(record: Dict[str, Any]) -> bool:
+    built_for = record.get("host_cpu")
+    return isinstance(built_for, list) and set(built_for) <= set(host_cpu_features())
 
 
 def _canonical(obj: Any) -> str:
@@ -589,6 +679,9 @@ def _try_load(entry: Path, key: str, symbol: str):
         _count("invalid")
         _LOG.warning("compiled-plan cache: ignoring %s (embedded key does not match); treating as a miss", entry)
         return None
+    if not _runs_on_this_host(record):
+        _count("foreign_host")
+        return None
     obj = entry / _OBJECT
     if not obj.is_file():
         return None
@@ -603,6 +696,8 @@ def _try_load(entry: Path, key: str, symbol: str):
         wrapper._compiled_cache_module = module  # keep the engine alive as long as the callable
         wrapper._compiled_cache_entry = str(entry)
         wrapper._compiled_cache_raw = raw  # positional-only tvm_ffi.Function, for a prepared lane
+        if isinstance(record.get("kernels"), list):
+            wrapper.kernel_info = dict.fromkeys(record["kernels"])
         from cudnn.cpp_launcher import watch
 
         return watch(wrapper)
@@ -671,7 +766,10 @@ def _export(entry: Path, compiled: Any, key: str, symbol: str, manifest: Dict[st
     finally:
         if tmp.exists():
             tmp.unlink()
-    record = {"schema": _SCHEMA, "key": key, "symbol": symbol, "wrapper": wrapper}
+    record = {"schema": _SCHEMA, "key": key, "symbol": symbol, "wrapper": wrapper, "host_cpu": list(host_cpu_features())}
+    kernels = getattr(compiled, "kernel_info", None)
+    if isinstance(kernels, Mapping) and all(isinstance(name, str) for name in kernels):
+        record["kernels"] = list(kernels)  # the launch-facts symbols (cudnn.frost.launch_facts), in launch order
     _write_atomic(entry / _ENTRY, json.dumps(record, indent=1, sort_keys=True).encode("utf-8"))
 
 
@@ -726,9 +824,37 @@ def memo_device() -> Tuple[Optional[int], Optional[int]]:
     return _memo_device()
 
 
+_DIVMOD_FLAG = "--divmod-semantics"
+
+
+_DIVMOD_DSL = (4, 9, 0)  # the first public CuTe DSL with the option
+
+
+@functools.lru_cache(maxsize=None)
+def _dsl_has_divmod_semantics() -> bool:
+    try:
+        from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
+    except ImportError:  # this module loaded on its own: compile as the DSL defaults
+        return False
+    # Internal builds number their own releases, so only a public wheel is known to take the option.
+    version = cutedsl_state()[1]
+    return bool(version) and version[0] == "nvidia-cutlass-dsl" and not cutedsl_too_old(version, _DIVMOD_DSL)
+
+
+def _with_declared_divmod(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """FROST kernels are written for C-truncating ``%`` / ``//`` on signed integers, the DSL's ``legacy`` semantics. A DSL
+    that offers the choice warns on every unspecified compile and will change the default; declaring it keeps the traced
+    code identical, so it is not part of any cache key."""
+    options = str(kwargs.get("options") or "")
+    if _DIVMOD_FLAG in options or not _dsl_has_divmod_semantics():
+        return kwargs
+    return {**kwargs, "options": f"{options} {_DIVMOD_FLAG}=legacy".strip()}
+
+
 def _locked_compile(cute, fn, args, kwargs):
     """``cute.compile`` under :func:`dsl_compile_lock`. Two keys may miss at once, but their traces must not overlap in
     one process (see ``_DSL_COMPILE_LOCK``); other processes are unaffected."""
+    kwargs = _with_declared_divmod(kwargs)
     with _DSL_COMPILE_LOCK:
         return cute.compile(fn, *args, **kwargs)
 
@@ -767,7 +893,7 @@ def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: s
             memo = _MEMO.get(memo_key)
         if memo is not None:
             _count("memo_hits")
-            _record(cache_key, symbol, options, portable)
+            _record(memo)
             return memo
     compiled = _compile_persistent(fn, args, kwargs, cache_key=cache_key, symbol=symbol, options=options, portable=portable)
     if memo_key is not None:
@@ -775,7 +901,7 @@ def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: s
             # Threads that raced on an empty slot each compiled once (one after another); every one of them leaves with the
             # FIRST object stored, so one key means one object for the rest of the process.
             compiled = _MEMO.setdefault(memo_key, compiled)
-    _record(cache_key, symbol, options, portable)
+    _record(compiled)
     return compiled
 
 
@@ -800,6 +926,11 @@ def _compile_persistent(fn: Callable, args: tuple, kwargs: Dict[str, Any], *, ca
     if loaded is not None:
         _count("hits")
         return loaded
+    for lookup in _LOOKUP_ROOTS:
+        loaded = _try_load(_entry_dir(lookup, manifest, f"{cache_key}|{symbol}|{options}"), cache_key, symbol)
+        if loaded is not None:
+            _count("lookup_hits")
+            return loaded
     with _entry_lock(root, entry):
         # Another process may have published this exact artifact while we
         # waited. Warm loads above need no lock, and different keys can compile
@@ -810,7 +941,55 @@ def _compile_persistent(fn: Callable, args: tuple, kwargs: Dict[str, Any], *, ca
             _count("hits")
             return loaded
         _refuse_compile(symbol)
+        for scanned in (root, *_LOOKUP_ROOTS):
+            _warn_foreign_environment_once(scanned, manifest)
         return _compile_and_export(fn, args, kwargs, root, entry, cache_key, symbol, manifest)
+
+
+_IDENTITY_FIELDS = ("tier", "compute_capability", "device_name", "sm_count", "l2_bytes", "host_arch")
+
+
+def _mismatch(theirs: Dict[str, Any], ours: Dict[str, str]) -> str:
+    return ", ".join(f"{k} {theirs.get(k)!r} here {ours.get(k)!r}" for k in sorted(set(theirs) | set(ours)) if theirs.get(k) != ours.get(k))
+
+
+def _warn_once(text: str, *args: Any) -> None:
+    """One warning per process: a cold start that misses everything otherwise misses silently, kernel after kernel."""
+    global _warned_foreign_environment
+    with _LOCK:
+        if _warned_foreign_environment:
+            return
+        _warned_foreign_environment = True
+    _LOG.warning(text, *args)
+
+
+def _warn_foreign_environment_once(root: Path, manifest: Dict[str, str]) -> None:
+    """Name the reason when entries for this very part exist under another software environment (an upgraded frontend,
+    CuTe DSL, tvm-ffi or driver): they can never load here, and every kernel compiles again."""
+    if _warned_foreign_environment:
+        return
+    try:
+        envs = [p for p in (root / _SCHEMA).iterdir() if _DIGEST_DIR.fullmatch(p.name)]
+    except OSError:
+        return
+    ours = _digest(_canonical(manifest))
+    foreign = []
+    for env in envs:
+        theirs = _read_json(env / _MANIFEST)
+        if env.name == ours or not isinstance(theirs, dict):
+            continue
+        if all(theirs.get(k) == manifest.get(k) for k in _IDENTITY_FIELDS):
+            try:
+                foreign.append((env.stat().st_mtime, theirs))
+            except OSError:  # pruned by another process since the listing
+                continue
+    if foreign:
+        _warn_once(
+            "compiled-plan cache %s holds kernels for this GPU built under another environment (%s); they cannot be reused, "
+            "so kernels compile on first use. Rebuild ahead-of-time bundles with the installed versions.",
+            root,
+            _mismatch(max(foreign, key=lambda f: f[0])[1], manifest),
+        )
 
 
 @contextmanager
@@ -914,14 +1093,13 @@ def record_entries():
         stack.pop()
 
 
-def _record(cache_key: str, symbol: str, options: str, portable: bool = False) -> None:
+def _record(compiled: Any) -> None:
+    """Record the entry ``compiled`` was loaded from: only that one is known to pass the key check."""
     stack = getattr(_RECORDING, "stack", None)
-    if not stack or not enabled() or "--enable-tvm-ffi" not in options:
+    entry = getattr(compiled, "_compiled_cache_entry", None)
+    if not stack or entry is None:
         return
-    manifest = environment_manifest(portable=True) if portable else environment_manifest()
-    if any(v == "unknown" for v in manifest.values()):
-        return
-    entry = _entry_dir(get_cache_dir(), manifest, f"{cache_key}|{symbol}|{options}")
+    entry = Path(entry)
     if (entry / _ENTRY).is_file() and (entry / _OBJECT).is_file() and entry not in stack[-1]:
         stack[-1].append(entry)
 
@@ -947,7 +1125,7 @@ def seed_entry(description: Dict[str, Any], data: bytes, device: Optional[int] =
 
     Installed only when its environment manifest equals this process's exactly -- the same rule that
     keeps a stale artifact out of the cache, so a seeded entry is never one this process could not
-    have compiled itself. ``device`` is the one the plan will build on (default: the current device). Anything else is refused and the kernel compiles as usual. The entry is
+    have compiled itself, and only when this CPU has every extension it was compiled for. ``device`` is the one the plan will build on (default: the current device). Anything else is refused and the kernel compiles as usual. The entry is
     written like an export (object first, record last), and loading it still goes through the key
     check in ``compile_cached``.
     """
@@ -964,11 +1142,19 @@ def seed_entry(description: Dict[str, Any], data: bytes, device: Optional[int] =
         or not _DIGEST_DIR.fullmatch(name)
         or not isinstance(record, dict)
         or record.get("schema") != _SCHEMA
+        or not _runs_on_this_host(record)
     ):
         _count("seed_rejected")
+        if isinstance(environment, dict) and environment != manifest and all(environment.get(k) == manifest.get(k) for k in _IDENTITY_FIELDS):
+            _warn_once(
+                "a compiled-kernel bundle entry was built under another environment (%s) and is ignored, so its kernels compile "
+                "on first use. Rebuild the bundle with the installed versions.",
+                _mismatch(environment, manifest),
+            )
         return False
     entry = get_cache_dir() / _SCHEMA / _digest(_canonical(manifest)) / name
-    if (entry / _ENTRY).is_file() and (entry / _OBJECT).is_file():
+    installed = _read_json(entry / _ENTRY)
+    if isinstance(installed, dict) and _runs_on_this_host(installed) and (entry / _OBJECT).is_file():
         return True
     entry.mkdir(parents=True, exist_ok=True)
     manifest_path = entry.parent / _MANIFEST

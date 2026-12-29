@@ -50,6 +50,9 @@ struct TypeCache {
     py::ft_mutex mutex;
     PyTypeObject *types[kTypeCacheSlots]     = {};
     DLPackExchangeAPI *apis[kTypeCacheSlots] = {};
+    // The type's is_neg / is_conj methods (torch's lazy sign and conjugate bits, which DLPack cannot carry), or null.
+    PyObject *is_neg[kTypeCacheSlots]  = {};
+    PyObject *is_conj[kTypeCacheSlots] = {};
     // Entries are append-only and never modified or reclaimed after publication.
     // A release store publishes both arrays; readers acquire the prefix length
     // once and never inspect slots beyond that immutable prefix.
@@ -83,13 +86,56 @@ compatible_api(DLPackExchangeAPI *api) {
 // protocol at a version we speak. A missing attribute is the common case for
 // older frameworks, not an error, so the python exception it raises is
 // swallowed and the caller falls back to reading the buffer from python.
-DLPackExchangeAPI *
-exchange_api_for(PyObject *obj) {
+// The probes are borrowed from the cache, which never evicts, or owned by the entry for a type the full cache
+// could not take.
+struct ExchangeEntry {
+    DLPackExchangeAPI *api = nullptr;
+    PyObject *is_neg       = nullptr;
+    PyObject *is_conj      = nullptr;
+    bool owned             = false;
+
+    ExchangeEntry() = default;
+    ExchangeEntry(DLPackExchangeAPI *a, PyObject *neg, PyObject *conj, bool own = false)
+        : api(a), is_neg(neg), is_conj(conj), owned(own) {}
+    ExchangeEntry(const ExchangeEntry &) = delete;
+    ExchangeEntry &
+    operator=(const ExchangeEntry &) = delete;
+    ExchangeEntry(ExchangeEntry &&other) noexcept
+        : api(other.api), is_neg(other.is_neg), is_conj(other.is_conj), owned(other.owned) {
+        other.owned = false;
+    }
+    ExchangeEntry &
+    operator=(ExchangeEntry &&) = delete;
+    ~ExchangeEntry() {
+        if (owned) {
+            Py_XDECREF(is_neg);
+            Py_XDECREF(is_conj);
+        }
+    }
+};
+
+// A callable attribute of the type, as a new reference, or null.
+PyObject *
+type_method(PyTypeObject *type, const char *name) {
+    PyObject *method = PyObject_GetAttrString(reinterpret_cast<PyObject *>(type), name);
+    if (method == nullptr) {
+        PyErr_Clear();
+        return nullptr;
+    }
+    if (!PyCallable_Check(method)) {
+        Py_DECREF(method);
+        return nullptr;
+    }
+    return method;
+}
+
+ExchangeEntry
+exchange_entry_for(PyObject *obj) {
     PyTypeObject *type  = Py_TYPE(obj);
     TypeCache &cache    = type_cache();
     const int published = cache.count.load(std::memory_order_acquire);
     for (int i = 0; i < published; i++) {
-        if (cache.types[i] == type) return cache.apis[i];
+        if (cache.types[i] == type) return ExchangeEntry(cache.apis[i], cache.is_neg[i], cache.is_conj[i]);
     }
     // Attribute lookup and capsule destruction can run Python and re-enter
     // this function. Never hold the cache mutex across either operation.
@@ -111,21 +157,65 @@ exchange_api_for(PyObject *obj) {
     // type that got collected could be replaced by a different type allocated
     // at the same address, and this would hand out its vtable. The cache never
     // evicts, so this pins at most kTypeCacheSlots types.
-    if (api != nullptr) {
+    if (api == nullptr) return ExchangeEntry{};
+    // Looked up outside the mutex (attribute lookup can run Python); the cache takes ownership when it publishes.
+    PyObject *is_neg  = type_method(type, "is_neg");
+    PyObject *is_conj = type_method(type, "is_conj");
+    {
         py::ft_lock_guard lock(cache.mutex);
         const int count = cache.count.load(std::memory_order_relaxed);
         // Another thread (or a reentrant lookup) may have published it first.
         for (int i = 0; i < count; i++) {
-            if (cache.types[i] == type) return cache.apis[i];
+            if (cache.types[i] == type) {
+                Py_XDECREF(is_neg);
+                Py_XDECREF(is_conj);
+                return ExchangeEntry(cache.apis[i], cache.is_neg[i], cache.is_conj[i]);
+            }
         }
         if (count < kTypeCacheSlots) {
             Py_INCREF(reinterpret_cast<PyObject *>(type));
-            cache.types[count] = type;
-            cache.apis[count]  = api;
+            cache.types[count]   = type;
+            cache.apis[count]    = api;
+            cache.is_neg[count]  = is_neg;
+            cache.is_conj[count] = is_conj;
             cache.count.store(count + 1, std::memory_order_release);
+            return ExchangeEntry(api, is_neg, is_conj);
         }
     }
-    return api;
+    // The cache is full: this read owns the probes.
+    return ExchangeEntry{api, is_neg, is_conj, true};
+}
+
+DLPackExchangeAPI *
+exchange_api_for(PyObject *obj) {
+    return exchange_entry_for(obj).api;
+}
+
+// True when ``method(buffer)`` returns True.
+bool
+lazy_bit_set(PyObject *method, PyObject *buffer) {
+    if (method == nullptr) return false;
+    PyObject *result = PyObject_CallOneArg(method, buffer);
+    if (result == nullptr) throw py::python_error();
+    const bool set = result == Py_True;
+    Py_DECREF(result);
+    return set;
+}
+
+// A torch view with the lazy negative or conjugate bit exports its storage, which holds the un-negated /
+// un-conjugated values: refuse it rather than read the opposite sign.
+void
+refuse_lazy_bits(const ExchangeEntry &entry, PyObject *buffer, DLDataType dtype, int64_t uid, size_t index) {
+    const char *bit = nullptr;
+    if (lazy_bit_set(entry.is_neg, buffer)) {
+        bit = "negative bit set (resolve it with .resolve_neg())";
+    } else if (dtype.code == kDLComplex && lazy_bit_set(entry.is_conj, buffer)) {
+        bit = "conjugate bit set (resolve it with .resolve_conj())";
+    }
+    if (bit == nullptr) return;
+    const std::string what =
+        uid >= 0 ? "the buffer for tensor uid " + std::to_string(uid) : "buffer " + std::to_string(index);
+    throw py::value_error((what + " is a lazy view whose memory holds the opposite values: it has the " + bit).c_str());
 }
 
 // The name each DLPack (code, bits) travels under in the kernels' vocabulary,
@@ -596,6 +686,15 @@ class OperandBuffer {
         return make_metadata_view(shape, strides, source_geometry());
     }
 
+    // The same slots read as another type of the same width: an fp4 output is written through an int8 carrier.
+    OperandBuffer *
+    storage_view(int dtype_code, int dtype_bits) const {
+        if (dtype_bits != 8 * element_size()) throw py::value_error("storage view must keep the slot width");
+        Operand out = operand_;
+        out.dtype   = DLDataType{static_cast<uint8_t>(dtype_code), static_cast<uint8_t>(dtype_bits), 1};
+        return new OperandBuffer(std::move(out), tensor_.device.device_id);
+    }
+
     // Fold only affine leading batch axes. Unlike reshape, this preserves the
     // matrix strides and gaps between matrices; it never copies or owns storage.
     OperandBuffer *
@@ -872,11 +971,19 @@ class VariantPackNative {
     // implement the exchange protocol and python must describe it instead.
     bool
     read_operand(size_t index, py::handle buffer) {
-        Operand &operand       = operands_.at(index);
-        DLPackExchangeAPI *api = exchange_api_for(buffer.ptr());
+        return read_operand_of(index, buffer, -1);
+    }
+
+    // ``uid`` (or -1) names the operand in a refusal.
+    bool
+    read_operand_of(size_t index, py::handle buffer, int64_t uid) {
+        Operand &operand          = operands_.at(index);
+        const ExchangeEntry entry = exchange_entry_for(buffer.ptr());
+        DLPackExchangeAPI *api    = entry.api;
         if (api == nullptr || api->dltensor_from_py_object_no_sync == nullptr) return false;
         DLTensor t{};
         if (api->dltensor_from_py_object_no_sync(buffer.ptr(), &t) != 0) throw py::python_error();
+        refuse_lazy_bits(entry, buffer.ptr(), t.dtype, uid, index);
         operand.data  = static_cast<char *>(t.data) + t.byte_offset;
         operand.ndim  = t.ndim;
         operand.dtype = t.dtype;
@@ -920,7 +1027,7 @@ class VariantPackNative {
             PyObject *buffer = PyDict_GetItem(uid_to_data.ptr(), py::int_(uids[i]).ptr());
             if (buffer == nullptr || buffer == Py_None) {
                 skip_operand(i);
-            } else if (!read_operand(i, py::handle(buffer))) {
+            } else if (!read_operand_of(i, py::handle(buffer), uids[i])) {
                 unread.push_back(i);
             }
         }
@@ -1707,7 +1814,8 @@ class OrderedBindingSchema {
                 auto value = PyDict_GetItem(auto_bindings.ptr(), py::int_(uids_[i]).ptr());
                 if (value) buffer = py::borrow<py::object>(value);
             }
-            if (buffer && !buffer.is_none() && !pack->read_operand(i, buffer)) unread.append(py::make_tuple(i, buffer));
+            if (buffer && !buffer.is_none() && !pack->read_operand_of(i, buffer, uids_[i]))
+                unread.append(py::make_tuple(i, buffer));
         }
         std::vector<size_t> described;
         if (unread.empty()) described = finish(*pack, {});
@@ -1838,6 +1946,7 @@ capsule built in python.
                                       return self.reshape(std::move(shape));
                                   })
                              .def("flatten_batch", &OperandBuffer::flatten_batch)
+                             .def("storage_view", &OperandBuffer::storage_view)
                              .def("metadata_view", &OperandBuffer::metadata_view)
                              .def("permute",
                                   [](const OperandBuffer &self, py::args axes) {

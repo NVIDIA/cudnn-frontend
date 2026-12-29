@@ -53,6 +53,7 @@ def _case(
     output_batch_stride=0,
     page_size=0,
     runtime_scale=False,
+    attn_scale=None,
 ):
     dv = d if dv is None else dv
     torch.manual_seed(827)
@@ -122,7 +123,7 @@ def _case(
         t = g.tensor_like(sink)
         buffers["sinks"], tensors["sinks"], vp[t] = sink, t, sink
         kwargs["sink_token"] = t
-    attn_scale = 1 / math.sqrt(d)
+    attn_scale = 1 / math.sqrt(d) if attn_scale is None else attn_scale
     if runtime_scale:
         # TransformerEngine's form: a pass-by-value FP32 scalar, read on the host at execute.
         value = torch.full((1, 1, 1, 1), attn_scale, dtype=torch.float32)
@@ -188,12 +189,23 @@ def _case(
         g.create_execution_plans([cudnn.heur_mode.A])
     else:
         g.create_execution_plan(*record)
-    chosen = select_engine(g, fp8_engine_names(arch), **({"pack_gqa": False} if arch == "sm120" else {}))
-    if (chosen.knobs.split_kv or 1) != split_kv:
+    unpacked = {"pack_gqa": False} if arch == "sm120" else {}
+    unpack = False
+    try:
+        chosen = select_engine(g, fp8_engine_names(arch), **unpacked)
+    except AssertionError:
+        if not (unpacked and override and split_kv > 1):
+            raise
+        # A dense override graph declared at S_q > 1 proposes no split plan, so a flavor whose ranked unpacked plans all
+        # split proposes only packed ones; the explicit split built below unpacks the ranked plan.
+        chosen, unpack = select_engine(g, fp8_engine_names(arch)), True
+    if unpack or (chosen.knobs.split_kv or 1) != split_kv:
         from dataclasses import replace
 
         # The auto plan's in-launch reduction (CLUSTER_K_REDUCE) needs at least two KV chunks.
         knobs = replace(chosen.knobs, split_kv=split_kv, sched_policy=0, cluster_reduce=chosen.knobs.cluster_reduce if split_kv > 1 else None)
+        if unpack:
+            knobs = replace(knobs, pack_gqa=False)
         if split_kv > 1:
             # The auto plan copied above may run its dense unsplit leg at a CGA
             # width the split leg does not build at (the SM100 d128 and d192x128

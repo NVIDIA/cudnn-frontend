@@ -3,7 +3,10 @@
 """The deterministic pair's dK/dV owner; dQ is produced by kernel_dq.py.
 
 The worker roles are fixed to the dK/dV pipeline. The width, grouped-head
-ratio and q-range split are internal variants of this same implementation.
+ratio and split are internal variants of this same implementation. A split
+divides each key tile's work over SPLIT CTAs that write fp32 dK / dV partial
+planes: by query tiles when the graph is unmasked, by consecutive query heads of
+the group when it is causal or windowed (SPLIT then divides RATIO).
 Configuration-bound device helpers remain local to the rendered module.
 """
 
@@ -38,8 +41,8 @@ HEAD_DIM = int(_PARAMS) if isinstance(_PARAMS, int) else int(_PARAMS[0])
 DQ_OUT = False
 RATIO = 1 if isinstance(_PARAMS, int) or len(_PARAMS) < 2 else int(_PARAMS[1])
 SPLIT = 1 if isinstance(_PARAMS, int) or len(_PARAMS) < 3 else int(_PARAMS[2])
-if SPLIT not in (1, 2, 4):
-    raise ValueError("the q-range split must be 1, 2 or 4")
+if SPLIT < 1 or SPLIT > 16:
+    raise ValueError("the dK / dV split must be between 1 and 16")
 CFG_ACCUM = make_config(HEAD_DIM)
 BAR_LAYOUT_ACCUM = make_bar_layout(CFG_ACCUM)
 LOG2E = 1.4426950408889634
@@ -309,12 +312,21 @@ def _pair_p_values(
 
 @cute.jit
 def _pair_bounds(block, sq, causal: cutlass.Constexpr[bool], window: cutlass.Constexpr[int] = 0):
-    """The KV tile and this split's q-tile range: tile ``block`` = KV tile * SPLIT + split index."""
+    """The KV tile, this split's q-tile range and its group-head range: tile ``block`` = KV tile * SPLIT + split index.
+
+    A masked graph splits the group's heads, so the causal / window bounds and the diagonal tile stay those of the KV tile."""
     kv = block // SPLIT
     part = block % SPLIT
     lo, hi = _bounds_accum(kv, sq, causal, window)
-    n = hi - lo
-    return kv, lo + (part * n) // SPLIT, lo + ((part + 1) * n) // SPLIT
+    g_lo = cutlass.Int32(0)
+    g_hi = cutlass.Int32(RATIO)
+    if cutlass.const_expr(SPLIT > 1 and (causal or window > 0)):
+        g_lo = part * (RATIO // SPLIT)
+        g_hi = g_lo + RATIO // SPLIT
+    elif cutlass.const_expr(SPLIT > 1):
+        n = hi - lo
+        lo, hi = lo + (part * n) // SPLIT, lo + ((part + 1) * n) // SPLIT
+    return kv, lo, hi, g_lo, g_hi
 
 
 @cute.jit
@@ -373,10 +385,10 @@ def _pair_softmax_loop(
     while valid != 0:
         if cutlass.const_expr(not causal):
             _credit_accum(bars.sched_empty[sched_state.idx])
-        kv, lo, hi = _pair_bounds(block, sq, causal, window)
+        kv, lo, hi, g_lo, g_hi = _pair_bounds(block, sq, causal, window)
         if lo < hi:
-            _stats_accum(slab, lse, delta, row, group, lo * CFG_ACCUM.N, sq, batch, head * RATIO, scale)
-        for g in cutlass.range(0, RATIO, 1, unroll=1):
+            _stats_accum(slab, lse, delta, row, group, lo * CFG_ACCUM.N, sq, batch, head * RATIO + g_lo, scale)
+        for g in cutlass.range(g_lo, g_hi, 1, unroll=1):
             qh = head * RATIO + g
             for qtile in cutlass.range(lo, hi, 1, unroll=1):
                 _wait_tcgen_accum(bars.s_done, state.phase)
@@ -391,7 +403,7 @@ def _pair_softmax_loop(
                 bars.ds_ready.arrive()
                 if qtile + 1 < hi:
                     _stats_accum(slab, lse, delta, row, group, (qtile + 1) * CFG_ACCUM.N, sq, batch, qh, scale)
-                elif g + 1 < RATIO:
+                elif g + 1 < g_hi:
                     _stats_accum(slab, lse, delta, row, group, lo * CFG_ACCUM.N, sq, batch, qh + 1, scale)
                 state = advance(state, 1)
         if cutlass.const_expr(causal):
@@ -425,7 +437,7 @@ def _pair_epilogue_loop(
     valid = cutlass.Int32(1)
     while valid != 0:
         _credit_accum(bars.sched_empty[sched_state.idx])
-        kv, lo, hi = _pair_bounds(block, sq, causal, window)
+        kv, lo, hi, g_lo, g_hi = _pair_bounds(block, sq, causal, window)
         # dq_done is committed once per KV tile after its last dK MMA: it orders the readout below after the MMAs.
         _wait_tcgen_accum(bars.dq_done, dq_state.phase)
         dq_state = advance(dq_state, 1)
@@ -478,7 +490,7 @@ def _pair_mma_loop(
     valid = cutlass.Int32(1)
     while valid != 0:
         _credit_accum(bars.sched_empty[sched_state.idx])
-        kv, lo, hi = _pair_bounds(block, sq, causal, window)
+        kv, lo, hi, g_lo, g_hi = _pair_bounds(block, sq, causal, window)
         if lo < hi:
             _wait_tcgen_accum(bars.k_full, kv_state.phase)
             _wait_tcgen_accum(bars.q_full[q_state.idx], q_state.phase)
@@ -489,7 +501,7 @@ def _pair_mma_loop(
         _wait_tcgen_accum(bars.dvk_empty, out_empty.phase)
         out_empty = advance(out_empty, 1)
         first = cutlass.Int32(1)
-        for g in cutlass.range(0, RATIO, 1, unroll=1):
+        for g in cutlass.range(g_lo, g_hi, 1, unroll=1):
             for qtile in cutlass.range(lo, hi, 1, unroll=1):
                 for half in cutlass.range_constexpr(CFG_ACCUM.DO_SUBTILES):
                     _wait_tcgen_accum(bars.do_full[half], do_state.phase)
@@ -499,7 +511,7 @@ def _pair_mma_loop(
                 _ts_accum(grad, tmem_base, dot, dv, first == 0)
                 _commit(bars.do_empty)
                 q_next = advance(q_state, CFG_ACCUM.Q_STAGES)
-                if (qtile + 1 < hi) | (g + 1 < RATIO):
+                if (qtile + 1 < hi) | (g + 1 < g_hi):
                     _wait_tcgen_accum(bars.q_full[q_next.idx], q_next.phase)
                     qd_next = _operand_accum(slab, CFG_ACCUM.Q + q_next.idx * CFG_ACCUM.OPERAND_BYTES, dtype).desc()
                     mma_ss(score, kd, qd_next, s)
@@ -549,7 +561,7 @@ def _pair_load_loop(
     valid = cutlass.Int32(1)
     while valid != 0:
         _credit_accum(bars.sched_empty[sched_state.idx])
-        kv, lo, hi = _pair_bounds(block, sq, causal, window)
+        kv, lo, hi, g_lo, g_hi = _pair_bounds(block, sq, causal, window)
         if lo < hi:
             _wait_accum(bars.k_empty, kv_state.phase)
             bars.k_full.arrive(n_bytes=CFG_ACCUM.OPERAND_BYTES, pred=nvvm.elect_sync())
@@ -558,7 +570,7 @@ def _pair_load_loop(
             bars.v_full.arrive(n_bytes=CFG_ACCUM.OPERAND_BYTES, pred=nvvm.elect_sync())
             tma_load_tile(_operand_accum(slab, CFG_ACCUM.V, dtype), GmemTileTma(v_desc)(0, kv * CFG_ACCUM.M, head, batch), bars.v_full.smem_ptr)
             kv_state = advance(kv_state, 1)
-        for g in cutlass.range(0, RATIO, 1, unroll=1):
+        for g in cutlass.range(g_lo, g_hi, 1, unroll=1):
             qh = head * RATIO + g
             for qtile in cutlass.range(lo, hi, 1, unroll=1):
                 _wait_accum(bars.q_empty[q_state.idx], q_state.phase)
@@ -659,7 +671,8 @@ def bprop_d128_accum_kernel(
 ):
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     x, y, z = cute.arch.block_idx()
-    nk = (skv + CFG_ACCUM.M - 1) // CFG_ACCUM.M
+    # under causal, the flat grid's key-tile index counts SPLIT blocks per KV tile
+    nk = (skv + CFG_ACCUM.M - 1) // CFG_ACCUM.M * (SPLIT if causal else 1)
     if cutlass.const_expr(causal):
         block, head, batch = _decode_flat(x, nheads, nk, swizzle, batch_heads)
     else:
@@ -726,14 +739,14 @@ def host_accum(
         raise ValueError("dense d128 accumulation requires dense MHA d128")
     if cutlass.const_expr(q.shape[1] <= 0 or k.shape[1] <= 0):
         raise ValueError("dense d128 accumulation requires positive Sq/Skv")
-    if cutlass.const_expr(SPLIT > 1 and (causal or window > 0)):
-        raise ValueError("the q-range split serves unmasked tiles only")
+    if cutlass.const_expr(SPLIT > 1 and (causal or window > 0) and RATIO % SPLIT != 0):
+        raise ValueError("a masked graph splits the query-head group, so the split must divide the group ratio")
     if cutlass.const_expr(SPLIT > 1 and (dk.element_type != cutlass.Float32 or dv.element_type != cutlass.Float32)):
-        raise ValueError("the q-range split writes fp32 dK / dV partials")
+        raise ValueError("the split writes fp32 dK / dV partials")
     nk = (k.shape[1] + CFG_ACCUM.M - 1) // CFG_ACCUM.M
     heads_per_l2 = (50 * 1024 * 1024) // (q.shape[1] * (CFG_ACCUM.D + CFG_ACCUM.D) * CFG_ACCUM.BPE * RATIO)
     swizzle = 1 << (heads_per_l2.bit_length() - 1) if heads_per_l2 > 0 else 1
-    grid = (nk * k.shape[2] * q.shape[0], 1, 1) if causal else (nk * SPLIT, k.shape[2], q.shape[0])
+    grid = (nk * SPLIT * k.shape[2] * q.shape[0], 1, 1) if causal else (nk * SPLIT, k.shape[2], q.shape[0])
     out_box = CFG_ACCUM.DQ_BOX if SPLIT > 1 else CFG_ACCUM.HEAD_BOX
     bprop_d128_accum_kernel(
         _tensor_map_accum(q, CFG_ACCUM.HEAD_BOX),

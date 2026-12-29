@@ -620,6 +620,34 @@ def test_concurrent_load_and_fresh_allocations():
             assert torch.equal(got.view(torch.int16), exp.view(torch.int16)), f"round {i}"
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize("s,causal", [(1024, True), (1000, True), (1024, False)], ids=["causal-s1024", "causal-s1000-tail", "dense-s1024"])
+def test_outputs_in_host_memory_match_device_memory(s, causal):
+    """dQ, dK and dV written into pinned host memory (bound by pointer) are raw-byte equal to the same plan's outputs in
+    device memory, on every launch. A slow destination keeps each TMA store reading its shared-memory staging long
+    after it is issued, so a write into that staging before the store has read it corrupts the output here every time,
+    where in device memory it needs rare timing (the persistent dQ kernel's last unit of a cluster, causal)."""
+    b, hq, hkv = 1, 8, 2
+    inp = _bulk_inputs(b, hq, hkv, s, seed=5)
+    g, t, outs = _build_graph(b, hq, hkv, s, scale=inp["scale"], **({"use_causal_mask": True} if causal else {}))
+    g.create_execution_plans([cudnn.heur_mode.A])
+    g.select_plan(_plan_index(g))
+    g.check_support()
+    g.build_plans()
+    got, _amaxes, pack, ws = _execute(g, t, outs, inp, b, hq, hkv, s)
+    expected = tuple(x.cpu().view(torch.int16) for x in got)
+    host = tuple(torch.empty(x.shape, dtype=x.dtype, pin_memory=True) for x in got)
+    for t_out, h in zip(outs[:3], host):
+        pack[t_out] = h.data_ptr()
+    for i in range(3):
+        for h in host:
+            h.fill_(float("nan"))
+        g.execute(pack, ws)
+        torch.cuda.synchronize()
+        for name, h, e in zip(("dQ", "dK", "dV"), host, expected):
+            assert torch.equal(h.view(torch.int16), e), f"{name}, launch {i}"
+
+
 def _sf_slice(sf, i, b=2):
     """Batch element i of a B-element F8_128x4 scale tensor: (B, H) planes are contiguous, so a batch slice is a byte slice."""
     flat = sf.reshape(-1)

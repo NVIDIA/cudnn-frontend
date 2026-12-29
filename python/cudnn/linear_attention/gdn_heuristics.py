@@ -24,8 +24,8 @@ from cudnn.engines.base import PlanConfig
 
 from .kda_heuristics import HOPPER_SM, _current_sm
 
-# Hopper preference, fastest first. gdn_frost never accepts an sm90 graph, so the
-# only real choice here is between the dedicated engine and gdn_cutile.
+# Hopper preference, fastest first: the dedicated engine, then the offered engines in slot
+# order (gdn_frost's sm90 path, then gdn_cutile).
 _HOPPER_FIRST = ("gdn_hopper_cuda",)
 
 

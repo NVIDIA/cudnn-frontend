@@ -656,15 +656,26 @@ class AttentionPrepareDecode:
             if msg is not None:
                 raise NotImplementedError(msg)
             import cutlass
-            import cutlass.cute as cute
             from cutlass.cute.runtime import make_fake_stream
+
+            from cudnn.frost.compiled_cache import compile_cached
 
             from .kernel import prepare_decode_f16 as mod
 
             with device_context(self.device):  # a compiled launchable belongs to its device's context
                 # plan-time arguments: addresses and strides are runtime values, the zeros pin their TYPES only
                 args = [cutlass.Int64(0)] * (len(mod.OPERANDS) + len(mod.STRIDES)) + [cutlass.Int32(0), cutlass.Int64(0), cutlass.Int32(1)]
-                self.compiled[self.key()] = cute.compile(mod.launch, self.cfg, *args, make_fake_stream())
+                # The config is the whole compile key and names no device fact: one entry serves every part of the arch.
+                self.compiled[self.key()] = compile_cached(
+                    mod.launch,
+                    self.cfg,
+                    *args,
+                    make_fake_stream(use_tvm_ffi_env_stream=False),
+                    cache_key=repr((__name__, self.cfg)),
+                    symbol="frost_attention_prepare_decode",
+                    options="--enable-tvm-ffi",
+                    portable=True,
+                )
         if rows is not None:
             self._owned(rows)
 
@@ -700,7 +711,8 @@ class AttentionPrepareDecode:
         if key not in self.compiled:
             self.compile()
         import cuda.bindings.driver as cuda  # behind compile(): its gates decline a host without the DSL by type first
-        import cutlass
+
+        from cudnn import cpp_launcher
 
         with device_context(self.device):
             if q_out is None or gate_out is None:
@@ -708,18 +720,11 @@ class AttentionPrepareDecode:
                 q_out = owned["q_out"] if q_out is None else q_out
                 gate_out = owned["gate_out"] if gate_out is None else gate_out
             values = launch_arguments(cfg, rows, q, gate, k, v, q_weight, k_weight, cos_sin, positions, k_pool, v_pool, slot_mapping, q_out, gate_out)
-            wide = [cutlass.Int64(value) for value in values[:-3]]
             stream = torch.cuda.current_stream(self.device)
             if self._pending:  # empty in the steady state: a warm call does nothing here
                 written = dict(q_out=q_out, gate_out=gate_out, k_pool=k_pool, v_pool=v_pool)
                 init_order.order_behind(self._pending, stream, self._launch_writes(rows, written))
-            self.compiled[key](
-                *wide,
-                cutlass.Int32(values[-3]),
-                cutlass.Int64(values[-2]),
-                cutlass.Int32(values[-1]),
-                cuda.CUstream(stream.cuda_stream),
-            )
+            cpp_launcher.launch(self.compiled[key], *(int(value) for value in values), cuda.CUstream(stream.cuda_stream))
         return q_out, gate_out
 
 

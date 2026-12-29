@@ -7,8 +7,12 @@ stream; batch invariance of every row -- alone (a one-row call) against the same
 set, inside the reversed batch, after an insertion, a removal and a permutation of its neighbours (each moves rows across the
 32-row lines and the 128-row band edge of the scale layout), duplicated inside one call, and with every other row redrawn; the
 inputs unmodified by a launch; a change of ONE element moving the bytes of its block and nothing else; the row ceiling call; the
-row ceiling and the empty call as typed declines; and the goldens (four small cases, recorded with
-``CUDNN_DETERMINISM_RECORD=<new dir>`` only after the replay and the reference pass).
+row ceiling and the empty call as typed declines; and the goldens (four small cases at width 5120, recorded with
+``CUDNN_DETERMINISM_RECORD=<new dir>`` only after the replay and the reference pass; width 17408 has no golden case).
+
+WIDTHS.  The replay, batch-invariance, locality and ceiling cells run at both served widths.  At width 5120 a row is one thread
+block; at width 17408 it is two, so "alone" against "inside" also moves a row's SECOND thread block across the grid, and the
+locality cell changes an element on each side of the seam between a row's two thread blocks (blocks 543 and 544).
 
 DIRECTIONS.  The step is an INFERENCE step: forward only.  It has no backward entry, no gradient and no state, so this module has no
 backward cell -- that direction does not exist by contract; it is not a coverage gap of an existing path.  The results are the two
@@ -39,9 +43,11 @@ from row_quantize_fp4_decode_utils import (  # noqa: E402
     E4M3,
     LAUNCH_ARM_IDS,
     LAUNCH_ARMS,
+    LAUNCH_OF_WIDTH,
     ODD_SCALE_BITS,
     U8,
     WIDTH,
+    WIDTHS,
     _device_or_skip,
     assert_reference,
     code_domain_operand,
@@ -73,10 +79,10 @@ _INDEX = {}
 def run(k, x, scale):
     """One launch into FRESH caller-owned buffers: the codes filled with the sentinel ``0xA5``, the scale buffer zero-filled (its
     owner's contract: the kernel writes the live rows' bytes only).  Returns ``{"codes", "scales"}``."""
-    rows, dev = x.shape[0], x.device
+    (rows, width), dev = x.shape, x.device
     outs = dict(
-        codes=torch.full((rows, WIDTH // 2), 0xA5, dtype=U8, device=dev),
-        scales=torch.zeros(scale_rows(rows), BLOCKS, dtype=E4M3, device=dev),
+        codes=torch.full((rows, width // 2), 0xA5, dtype=U8, device=dev),
+        scales=torch.zeros(scale_rows(rows), width // BLOCK, dtype=E4M3, device=dev),
     )
     k(x, scale, **outs)
     return outs
@@ -85,10 +91,10 @@ def run(k, x, scale):
 def logical(got):
     """A launch's results with the scale buffer replaced by the live rows' bytes in LOGICAL (row, block) order (device uint8
     ``[rows, width / 16]``): two batch layouts are compared on the bytes a row owns, wherever the layout puts them."""
-    rows, dev = got["codes"].shape[0], got["codes"].device
-    if dev not in _INDEX:
-        _INDEX[dev] = scale_byte_index(MAX_ROWS).to(dev)
-    return dict(got, scales=got["scales"].view(U8).reshape(-1)[_INDEX[dev][:rows]])
+    rows, dev, blocks = got["codes"].shape[0], got["codes"].device, got["scales"].shape[1]
+    if (dev, blocks) not in _INDEX:
+        _INDEX[dev, blocks] = scale_byte_index(MAX_ROWS, blocks * BLOCK).to(dev)
+    return dict(got, scales=got["scales"].view(U8).reshape(-1)[_INDEX[dev, blocks][:rows]])
 
 
 def rows_of(k, x, scale):
@@ -107,42 +113,49 @@ def pick(results, order):
     return {name: t[index] for name, t in results.items()}
 
 
+def wid(width):
+    return f"w{width}"
+
+
 def check_reference(got, x, scale, label):
     """The independent references on one launch's bytes."""
     assert_reference(got["codes"], got["scales"], x, scale, label=label)
 
 
+@pytest.mark.parametrize("width", WIDTHS, ids=wid)
 @pytest.mark.parametrize("rows", (1, 17, 160, WAVE_ROWS), ids=lambda rows: f"rows{rows}")
-def test_replay(rows):
+def test_replay(rows, width):
     """Eight executions into fresh buffers under side-stream contention: every byte of the codes and of the WHOLE scale buffer
     matches the first execution; then the independent references."""
-    dev = _device_or_skip()
-    k = make_entry(dev)
-    x = make_operands(rows, dev, seed=200 + rows)
+    dev = _device_or_skip(width)
+    k = make_entry(dev, width=width)
+    x = make_operands(rows, dev, seed=200 + rows, width=width)
     scale = scale_tensor(ODD_SCALE_BITS, dev)
     expected = assert_replays(lambda: run(k, x, scale), repeats=8)
-    check_reference(expected, x, scale, f"replay rows {rows}")
+    check_reference(expected, x, scale, f"replay rows {rows} width {width}")
 
 
-def test_replay_on_a_fresh_entry_and_fresh_operands():
+@pytest.mark.parametrize("width", WIDTHS, ids=wid)
+def test_replay_on_a_fresh_entry_and_fresh_operands(width):
     """Two entries, two identical operand sets drawn afresh: byte-identical (the entry, the operand storage and every output all
     fresh)."""
-    dev = _device_or_skip()
+    dev = _device_or_skip(width)
 
     def once():
-        x = make_operands(24, dev, seed=9, kind="structured")
-        return snapshot(run(make_entry(dev), x, scale_tensor(CONSTRUCTED_SCALE_BITS[0], dev)))
+        x = make_operands(24, dev, seed=9, kind="structured", width=width)
+        return snapshot(run(make_entry(dev, width=width), x, scale_tensor(CONSTRUCTED_SCALE_BITS[0], dev)))
 
     assert_bitwise(once(), once(), "fresh entry")
 
 
+@pytest.mark.parametrize("width", WIDTHS, ids=wid)
 @pytest.mark.parametrize("arm, arm_id", list(zip(LAUNCH_ARMS, LAUNCH_ARM_IDS)), ids=LAUNCH_ARM_IDS)
-def test_launch_on_a_side_stream_writes_the_same_bytes(arm, arm_id):
+def test_launch_on_a_side_stream_writes_the_same_bytes(arm, arm_id, width):
     """The entry launches on torch's CURRENT stream of its device: the same call under a side stream (ordered after the operands'
     producer stream) writes the bytes of the default-stream call, under every launch arm."""
-    dev = _device_or_skip()
-    k = make_entry(dev, arm)
-    x = make_operands(17, dev, seed=61, kind="structured")
+    dev = _device_or_skip(width)
+    k = make_entry(dev, arm, width)
+    x = make_operands(17, dev, seed=61, kind="structured", width=width)
     scale = scale_tensor(ODD_SCALE_BITS, dev)
     want = snapshot(run(k, x, scale))
     side = torch.cuda.Stream(dev)
@@ -153,15 +166,17 @@ def test_launch_on_a_side_stream_writes_the_same_bytes(arm, arm_id):
     assert_bitwise(got, want, f"side stream vs the current stream, {arm_id}")
 
 
+@pytest.mark.parametrize("width", WIDTHS, ids=wid)
 @pytest.mark.parametrize("bits", (ODD_SCALE_BITS, CONSTRUCTED_SCALE_BITS[1]), ids=scale_id)
-def test_batch_invariance(bits):
+def test_batch_invariance(bits, width):
     """ONE operand set of 1024 rows.  Every row alone (a one-row call) writes the bytes it writes inside the 1024-row call, inside
     every shorter call that holds it (the first 2 .. 160 rows, on both sides of the 32-row lines of a scale atom and of the 128-row
-    band edge) and inside the reversed batch: its codes and its 320 block scales.  What changes between "alone" and "inside" is the
-    grid, the row's thread block, the scheduling wave it runs in and the position of its scale bytes."""
-    dev = _device_or_skip()
-    k = make_entry(dev)
-    x = make_operands(WAVE_ROWS, dev, seed=300, kind="structured")
+    band edge) and inside the reversed batch: its codes and its block scales (320 at width 5120, 1088 at width 17408).  What
+    changes between "alone" and "inside" is the grid, the row's thread blocks, the scheduling wave they run in and the position
+    of its scale bytes."""
+    dev = _device_or_skip(width)
+    k = make_entry(dev, width=width)
+    x = make_operands(WAVE_ROWS, dev, seed=300, kind="structured", width=width)
     scale = scale_tensor(bits, dev)
     replayed = assert_replays(lambda: run(k, x, scale), repeats=3)
     check_reference(replayed, x, scale, f"batch invariance: the {WAVE_ROWS}-row call")
@@ -177,15 +192,16 @@ def test_batch_invariance(bits):
     assert_bitwise({name: t.flip(0) for name, t in flipped.items()}, alone, "the reversed batch")
 
 
-def test_insertion_removal_and_reordering():
+@pytest.mark.parametrize("width", WIDTHS, ids=wid)
+def test_insertion_removal_and_reordering(width):
     """A 130-row call of ONE operand set (two scale bands), then the same rows with a row inserted near the head (rows 5 .. 129 move
     down by one: row 127 enters the second band; rows 31, 63 and 95 each move to the next quarter of their atoms), with three rows
     removed (rows 128 and 129 move up into the first band) and permuted: every row keeps the bytes it has in the first call, and the
     inserted row writes the bytes it writes alone."""
-    dev = _device_or_skip()
+    dev = _device_or_skip(width)
     n = 130
-    k = make_entry(dev)
-    x = make_operands(n + 1, dev, seed=700, kind="structured")  # row n is the row to insert
+    k = make_entry(dev, width=width)
+    x = make_operands(n + 1, dev, seed=700, kind="structured", width=width)  # row n is the row to insert
     scale = scale_tensor(ODD_SCALE_BITS, dev)
     base = rows_of(k, x[:n], scale)
     new_row = rows_of(k, x[n:], scale)
@@ -200,35 +216,37 @@ def test_insertion_removal_and_reordering():
         assert_bitwise(got, pick(every, order), what)
 
 
-def test_duplicated_row_and_neighbour_isolation():
+@pytest.mark.parametrize("width", WIDTHS, ids=wid)
+def test_duplicated_row_and_neighbour_isolation(width):
     """A row twice in one call: both copies equal its alone bytes.  The same row among REDRAWN neighbours -- other values around it,
     another position, a taller call: at position 5 of 64 rows and at position 128 of 160 rows (the first row of the second scale
     band) -- keeps its bytes."""
-    dev = _device_or_skip()
-    k = make_entry(dev)
-    x = make_operands(8, dev, seed=400, kind="structured")
+    dev = _device_or_skip(width)
+    k = make_entry(dev, width=width)
+    x = make_operands(8, dev, seed=400, kind="structured", width=width)
     scale = scale_tensor(ODD_SCALE_BITS, dev)
     alone = rows_of(k, x[2:3], scale)
     got = rows_of(k, take(x, [0, 1, 2, 2, 3, 4, 5, 6, 7]), scale)
     assert_bitwise(pick(got, [2]), alone, "a duplicated row, first copy")
     assert_bitwise(pick(got, [3]), alone, "a duplicated row, second copy")
     for position, others in ((5, 63), (128, 159)):
-        other = make_operands(others, dev, seed=401 + others)
+        other = make_operands(others, dev, seed=401 + others, width=width)
         mixed = torch.cat([other[:position], x[2:3], other[position:]]).contiguous()
         got = rows_of(k, mixed, scale)
         assert_bitwise(pick(got, [position]), alone, f"the row at position {position} among {others} redrawn neighbours")
 
 
-def test_inputs_are_unmodified():
+@pytest.mark.parametrize("width", WIDTHS, ids=wid)
+def test_inputs_are_unmodified(width):
     """``x`` and ``scale`` hold the bytes they held before the launches -- every launch arm, caller-owned and entry-owned outputs,
     at 1, 17 and 1024 rows.  ``scale`` is read in front of the dependent-launch wait and ``x`` behind it: both are inputs only."""
-    dev = _device_or_skip()
-    x = make_operands(WAVE_ROWS, dev, seed=88, kind="structured")
+    dev = _device_or_skip(width)
+    x = make_operands(WAVE_ROWS, dev, seed=88, kind="structured", width=width)
     scale = scale_tensor(ODD_SCALE_BITS, dev)
     before = snapshot(dict(x=x, scale=scale))
     launches = 0
     for arm in LAUNCH_ARMS:
-        k = make_entry(dev, arm)
+        k = make_entry(dev, arm, width)
         for rows in (1, 17, WAVE_ROWS):
             run(k, x[:rows], scale)
             k(x[:rows], scale)
@@ -237,21 +255,27 @@ def test_inputs_are_unmodified():
     assert_bitwise(snapshot(dict(x=x, scale=scale)), before, f"the inputs after {launches} launches")
 
 
-def test_one_element_moves_one_block():
+@pytest.mark.parametrize("width", WIDTHS, ids=wid)
+def test_one_element_moves_one_block(width):
     """Locality: a change of ONE element moves the eight code bytes and the one scale byte of ITS block and no other byte of the
-    call -- for the first and the last element of a block, in the first and the last block of a row, in the first row, a row in the
-    middle and the last row.  A code is a function of its block alone.  The operand's values are small (no block scale
-    saturates) and the changed element becomes its block's new maximum, so the block's scale byte and its codes do move."""
-    dev = _device_or_skip()
+    call -- for the first and the last element of a block, in the first and the last block of a row and a block between them (at
+    width 17408: the last block of the row's first thread block and the first block of its second, 543 and 544), in the first
+    row, a row in the middle and the last row.  A code is a function of its block alone.  The operand's values are small (no
+    block scale saturates) and the changed element becomes its block's new maximum, so the block's scale byte and its codes do
+    move."""
+    dev = _device_or_skip(width)
     rows = 9
-    k = make_entry(dev)
+    blocks = width // BLOCK
+    row_ctas, threads = LAUNCH_OF_WIDTH[width]
+    inner = (137,) if row_ctas == 1 else (threads - 1, threads)
+    k = make_entry(dev, width=width)
     gen = torch.Generator(device="cpu").manual_seed(555)
-    x = (torch.randn(rows, WIDTH, generator=gen) * 0.05).to(BF16).to(dev)
+    x = (torch.randn(rows, width, generator=gen) * 0.05).to(BF16).to(dev)
     scale = scale_tensor(ODD_SCALE_BITS, dev)
     base = rows_of(k, x, scale)
     assert int(base["scales"].max()) < 0x7E
     for row in (0, 4, rows - 1):
-        for block in (0, 137, BLOCKS - 1):
+        for block in (0, *inner, blocks - 1):
             for element in (0, BLOCK - 1):
                 changed = x.clone()
                 column = block * BLOCK + element
@@ -269,26 +293,32 @@ def test_one_element_moves_one_block():
                 assert bool(scales_differ[row, block]) and bool(own_codes.any()), f"{where}: the block's own bytes did not move"
 
 
+@pytest.mark.parametrize("width", WIDTHS, ids=wid)
 @pytest.mark.parametrize("ceiling", (WAVE_ROWS, MAX_ROWS - 1, MAX_ROWS), ids=lambda rows: f"rows{rows}")
-def test_the_row_ceiling_call(ceiling):
+def test_the_row_ceiling_call(ceiling, width):
     """The 1024-row call, the call at the row ceiling (8192 rows) and the call one row below it, eight executions each under
     side-stream contention, and rows alone against the same rows inside the call: the rows on both sides of every scheduling-wave
-    edge inside the call (one wave holds ``CTAS_PER_SM`` thread blocks per SM: 888 rows on a 148-SM part, 912 on 152 SMs, 1,272 on
-    212 SMs -- there the 1024-row call crosses none, the ceiling crosses six), and rows 0, 511, 512 and the last row on every part.
+    edge inside the call (one wave holds ``CTAS_PER_SM`` thread blocks per SM: at width 5120 that is 888 rows on a 148-SM part,
+    912 on 152 SMs, 1,272 on 212 SMs -- there the 1024-row call crosses none, the ceiling crosses six; at width 17408 a wave holds
+    three thread blocks per SM and a row is two of them, so the cell takes the rows around every wave edge under BOTH orders a
+    grid of two thread blocks a row can be issued in), and rows 0, 511, 512 and the last row on every part.
     At the ceiling and below it each run of 1024 rows as a call of its own writes the bytes of the same rows inside the one call
     too: with the batch-invariance cell (every row alone against every row inside 1024 rows) that is every row of the one call
     against the row alone.  Whether the call crossed a wave on this part is one line of the run's "measured" section, never an
     assertion: the kernel holds no state between thread blocks, so nothing depends on it."""
-    dev = _device_or_skip()
+    dev = _device_or_skip(width)
     import frost_routing
 
-    k = make_entry(dev)
+    k = make_entry(dev, width=width)
     sms = torch.cuda.get_device_properties(dev).multi_processor_count
     wave = k.cfg.CTAS_PER_SM * sms
-    x = make_operands(ceiling, dev, seed=900 + ceiling - WAVE_ROWS)
+    row_ctas = k.cfg.ROW_CTAS
+    x = make_operands(ceiling, dev, seed=900 + ceiling - WAVE_ROWS, width=width)
     scale = scale_tensor(ODD_SCALE_BITS, dev)
     full = logical(assert_replays(lambda: run(k, x, scale), repeats=8))
-    edges = {r for edge in range(wave, ceiling, wave) for r in (edge - 1, edge, edge + 1) if 0 <= r < ceiling}
+    # the row of the thread block at a wave edge: the row index runs fastest (edge % ceiling) or the thread block of a row does
+    at_edge = {row for edge in range(wave, ceiling * row_ctas, wave) for row in (edge % ceiling, edge // row_ctas)}
+    edges = {r for row in at_edge for r in (row - 1, row, row + 1) if 0 <= r < ceiling}
     rows = sorted(edges | {0, 511, 512, ceiling - 1})
     singles = [rows_of(k, x[r : r + 1], scale) for r in rows]
     alone = {name: torch.cat([one[name] for one in singles]) for name in full}
@@ -297,9 +327,9 @@ def test_the_row_ceiling_call(ceiling):
         runs = [rows_of(k, x[b : b + WAVE_ROWS], scale) for b in range(0, ceiling, WAVE_ROWS)]
         chunked = {name: torch.cat([one[name] for one in runs]) for name in full}
         assert_bitwise(chunked, full, f"calls of at most {WAVE_ROWS} rows vs ONE call of {ceiling} rows")
-    crossed = "yes" if ceiling > wave else "no"
+    crossed = "yes" if ceiling * row_ctas > wave else "no"
     frost_routing.measured(
-        f"FP4 row quantization, the call of {ceiling} rows",
+        f"FP4 row quantization, the call of {ceiling} rows at width {width}",
         f"crossed a scheduling wave: {crossed} (wave = {wave} thread blocks on {sms} SMs; rows compared alone: {len(rows)})",
     )
 
@@ -323,24 +353,24 @@ def test_row_ceiling_is_the_typed_decline():
     assert bool((sentinel["codes"] == 0x77).all()) and bool((sentinel["scales"].view(U8) == 0x77).all()), "a declined call launches nothing"
 
 
-def _golden_operands(case, rows, dev):
+def _golden_operands(case, rows, dev, width):
     if case == "code-domain":
-        x = code_domain_operand(ODD_SCALE_BITS).to(dev)
+        x = code_domain_operand(ODD_SCALE_BITS, width).to(dev)
         assert x.shape[0] == rows
         return x
-    return make_operands(rows, dev, seed=500 + rows, kind=case)
+    return make_operands(rows, dev, seed=500 + rows, kind=case, width=width)
 
 
 @pytest.mark.parametrize(
-    "case, rows, bits",
+    "case, rows, bits, width",
     [
-        pytest.param("random", 1, ODD_SCALE_BITS, id="random-rows1"),
-        pytest.param("random", 8, QUARTER_SCALE_BITS, id="random-rows8"),
-        pytest.param("structured", 130, CONSTRUCTED_SCALE_BITS[0], id="structured-rows130"),
-        pytest.param("code-domain", 854, ODD_SCALE_BITS, id="code-domain-rows854"),
+        pytest.param("random", 1, ODD_SCALE_BITS, WIDTH, id="random-rows1"),
+        pytest.param("random", 8, QUARTER_SCALE_BITS, WIDTH, id="random-rows8"),
+        pytest.param("structured", 130, CONSTRUCTED_SCALE_BITS[0], WIDTH, id="structured-rows130"),
+        pytest.param("code-domain", 854, ODD_SCALE_BITS, WIDTH, id="code-domain-rows854"),
     ],
 )
-def test_golden(case, rows, bits):
+def test_golden(case, rows, bits, width):
     """Four small cases -- one row and eight rows of random operands under a non-power-of-two and a power-of-two global scale, 130
     structured rows (two scale bands) under a scale that separates the associations of the block scale, and the ENUMERATED code
     domain of the non-power-of-two scale (every bf16 element under every scale byte, both signs: the inputs that see the last bit
@@ -349,15 +379,16 @@ def test_golden(case, rows, bits):
     hashes of the codes and of the whole scale buffer.  Recorded into a NEW directory with ``CUDNN_DETERMINISM_RECORD`` only after
     the replay and reference cells pass; a change of these hashes on one runtime is a change of the rounding chain and needs a
     stated numerical reason.  The codes follow the part's approximate reciprocal: a golden holds on its own runtime and is not a
-    claim across GPU architectures."""
-    dev = _device_or_skip()
-    k = make_entry(dev)
-    x = _golden_operands(case, rows, dev)
+    claim across GPU architectures.  Every case is at width 5120: a case of another width joins this list together with its
+    recorded set, never ahead of it (a case without a set skips on every runtime and fails the strict check)."""
+    dev = _device_or_skip(width)
+    k = make_entry(dev, width=width)
+    x = _golden_operands(case, rows, dev, width)
     scale = scale_tensor(bits, dev)
-    label = f"golden {case} rows {rows}"
+    label = f"golden {case} rows {rows} width {width}"
     actual = assert_replays(lambda: run(k, x, scale), repeats=3)
     check_reference(actual, x, scale, label)
     for arm, arm_id in zip(LAUNCH_ARMS[1:], LAUNCH_ARM_IDS[1:]):
-        other = snapshot(run(make_entry(dev, arm), x, scale))
+        other = snapshot(run(make_entry(dev, arm, width), x, scale))
         assert_bitwise(other, actual, f"{label}: the {arm_id} arm")
-    assert_golden(f"row-quantize-fp4-decode-w{WIDTH}-{case}-rows{rows}", dict(x=x, scale=scale), actual)
+    assert_golden(f"row-quantize-fp4-decode-w{width}-{case}-rows{rows}", dict(x=x, scale=scale), actual)

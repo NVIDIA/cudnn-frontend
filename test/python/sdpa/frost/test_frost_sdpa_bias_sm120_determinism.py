@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""D128 bias forward O/Stats repeatability and batch isolation; backward is unsupported.
+"""D64/D80/D128 bias forward O/Stats repeatability and batch isolation; backward is unsupported.
 
 Fixed plans are compared within one GPU/compiler/runtime. No cross-tile or
 cross-runtime byte identity is claimed. The key tail refills the K/V pipeline.
@@ -17,17 +17,21 @@ pytestmark = [pytest.mark.L0, requires_dsl, requires_blackwell_geforce]
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize("bias_fp32", [False, True], ids=["io-bias", "fp32-bias"])
-@pytest.mark.parametrize("tile_m,causal", [(64, False), (128, True)], ids=["m64-dense", "m128-causal"])
-def test_sm120_bias_forward_determinism(dtype, bias_fp32, tile_m, causal):
+@pytest.mark.parametrize(
+    "d,tile_m,causal",
+    [(128, 64, False), (128, 128, True), (64, 128, True), (80, 64, False)],
+    ids=["m64-dense", "m128-causal", "d64-m128-causal", "d80-m64-dense"],
+)
+def test_sm120_bias_forward_determinism(dtype, bias_fp32, d, tile_m, causal):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm120
     from cutlass.base_dsl.version_info import CUDA_VERSION
 
     # CPU seeding preserves inputs independently of the GPU's SM count.
     gen = torch.Generator().manual_seed(2193)
     base = {
-        "q": (torch.randn(3, 64, 129, 128, generator=gen) * 0.2).to(dtype).cuda(),
-        "k": (torch.randn(3, 16, 257, 128, generator=gen) * 0.2).to(dtype).cuda(),
-        "v": (torch.randn(3, 16, 257, 128, generator=gen) * 0.2).to(dtype).cuda(),
+        "q": (torch.randn(3, 64, 129, d, generator=gen) * 0.2).to(dtype).cuda(),
+        "k": (torch.randn(3, 16, 257, d, generator=gen) * 0.2).to(dtype).cuda(),
+        "v": (torch.randn(3, 16, 257, d, generator=gen) * 0.2).to(dtype).cuda(),
         "bias": (torch.randn(3, 64, 129, 272, generator=gen) * 0.7).to(torch.float32 if bias_fp32 else dtype).cuda(),
     }
     # Include an empty logical row and a non-tile-aligned key tail.
@@ -52,7 +56,7 @@ def test_sm120_bias_forward_determinism(dtype, bias_fp32, tile_m, causal):
             tensors["o"],
             sample_lse=tensors["lse"],
             sample_bias=tensors["bias"],
-            scale_softmax=128**-0.5,
+            scale_softmax=d**-0.5,
             tile_m=tile_m,
             pack_gqa=False,
             is_causal=causal,
@@ -74,7 +78,7 @@ def test_sm120_bias_forward_determinism(dtype, bias_fp32, tile_m, causal):
     original = assert_replays(run, repeats=4)
     # Independent FP64 reference is distinct from the bytewise comparisons.
     q, k, v = (tensors[name].double() for name in ("q", "k", "v"))
-    scores = (q @ k.repeat_interleave(4, 1).transpose(-1, -2)) * 128**-0.5 + tensors["bias"].double()
+    scores = (q @ k.repeat_interleave(4, 1).transpose(-1, -2)) * d**-0.5 + tensors["bias"].double()
     if causal:
         scores.masked_fill_(torch.arange(257, device="cuda")[None, :] > torch.arange(129, device="cuda")[:, None], -torch.inf)
     reference = scores.softmax(-1).nan_to_num() @ v.repeat_interleave(4, 1)
@@ -98,7 +102,7 @@ def test_sm120_bias_forward_determinism(dtype, bias_fp32, tile_m, causal):
         captured.reset()
 
     assert_golden(
-        f"sdpa_sm120_bias_fwd_{str(dtype).split('.')[-1]}_{'fp32' if bias_fp32 else 'io'}_m{tile_m}_causal{int(causal)}_cuda{CUDA_VERSION.major}{CUDA_VERSION.minor}",
+        f"sdpa_sm120_bias_fwd{'' if d == 128 else f'_d{d}'}_{str(dtype).split('.')[-1]}_{'fp32' if bias_fp32 else 'io'}_m{tile_m}_causal{int(causal)}_cuda{CUDA_VERSION.major}{CUDA_VERSION.minor}",
         {name: tensors[name] for name in ("q", "k", "v", "bias")},
         original,
     )

@@ -258,13 +258,16 @@ class SM120DetDqGemmKernel:
                 sDS_stage = sDS.subview(stage * self.ds_tile_elems)
                 named_barrier_sync_unaligned(2, self.threads_pipeline)
                 if kv_block < num_kv_blocks_warp:
-                    for k_chunk in cutlass.range_constexpr(KV_CHUNKS):
+                    for k_chunk in cutlass.range(KV_CHUNKS, unroll=1):
                         a_frag = load_a_frag(sDS_stage, k_chunk, row0, lane, rows=Q_TILE, chunk_elems=DS_CHUNK_ELEMS)
+                        # 16 rows is a multiple of the 8-row swizzle period, so advancing
+                        # k_chunk translates sK by a constant offset with identical swizzle.
+                        sK_chunk = sK_stage.subview(k_chunk * (16 * CHUNK_ELEMS))
                         mma_bstream(
                             acc_dq,
                             [a_frag[0], a_frag[1], a_frag[2], a_frag[3]],
-                            sK_stage,
-                            b_k_step=k_chunk,
+                            sK_chunk,
+                            b_k_step=0,
                             M=16,
                             N=D,
                             b_trans=True,

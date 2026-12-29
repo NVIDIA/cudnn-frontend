@@ -39,6 +39,32 @@ DETERMINISTIC_DENSE_DQ_ENGINES = {(9, 0): (6,)}
 # test_sdpa_bwd_backend_guard.py::test_deterministic_dense_dq_guard_is_current.
 DETERMINISTIC_DENSE_DQ_FIXED_IN: Optional[int] = None
 
+# Backend engine 7 on cc 12.0 is proposed for MXFP8 backward with d_qk <= 128 and d_v <= 128, then fails NVRTC
+# compilation during cudnnFinalize (CUDNN_STATUS_INTERNAL_ERROR_COMPILATION_FAILED). cc 12.1 is unmeasured and is not
+# listed here.
+SM120_MXFP8_BWD_NVRTC_ENGINES = {(12, 0): (7,)}
+SM120_MXFP8_BWD_NVRTC_MAX_D = 128
+# First backend version that builds engine 7 for MXFP8 backward on cc 12.0; None while no such version is known. The
+# detector is test_sdpa_bwd_backend_guard.py::test_sm120_mxfp8_nvrtc_guard_is_current.
+SM120_MXFP8_BWD_NVRTC_FIXED_IN: Optional[int] = None
+
+
+def _sm120_mxfp8_nvrtc_engine_guard(facts):
+    import cudnn
+
+    engines = SM120_MXFP8_BWD_NVRTC_ENGINES.get(facts.device_cc, ())
+    if not engines or not facts.is_mxfp8:
+        return {}
+    if facts.d_qk > SM120_MXFP8_BWD_NVRTC_MAX_D or facts.d_v > SM120_MXFP8_BWD_NVRTC_MAX_D:
+        return {}
+    if SM120_MXFP8_BWD_NVRTC_FIXED_IN is not None and cudnn.backend_version() >= SM120_MXFP8_BWD_NVRTC_FIXED_IN:
+        return {}
+    return {
+        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} fails NVRTC compilation for MXFP8 SDPA backward "
+        f"with d_qk <= {SM120_MXFP8_BWD_NVRTC_MAX_D} and d_v <= {SM120_MXFP8_BWD_NVRTC_MAX_D} on cc {facts.device_cc[0]}.{facts.device_cc[1]}"
+        for engine in engines
+    }
+
 
 def _deterministic_dense_dq_engine_guard(facts):
     import cudnn
@@ -87,7 +113,7 @@ def backend_engine_guard(graph, facts):
     if facts is None or facts.invalid is not None or not facts.is_backward:
         return {}
     excluded = _ragged_tile_mapping_engine_guard(facts)
-    for guard in (_nonpositive_scale_engine_guard, _deterministic_dense_dq_engine_guard):
+    for guard in (_nonpositive_scale_engine_guard, _deterministic_dense_dq_engine_guard, _sm120_mxfp8_nvrtc_engine_guard):
         for engine, reason in guard(facts).items():
             excluded.setdefault(engine, reason)
     return excluded

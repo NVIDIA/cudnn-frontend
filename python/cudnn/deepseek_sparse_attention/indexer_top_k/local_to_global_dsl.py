@@ -19,7 +19,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64, const_expr
 
-from cudnn.deepseek_sparse_attention.utils.compiler import compile_options
+from cudnn.deepseek_sparse_attention.utils.compiler import compile_options, gpu_arch_flag
 from cudnn.deepseek_sparse_attention.utils.runtime import (
     device_major as _get_device_capability,
     resolve_stream,
@@ -188,7 +188,10 @@ def _local_to_global_inplace(
 
 def _launch_local_to_global(local_indices, global_indices, seqlen_k, cu_seqlens_q, cu_seqlens_k, stream, preserve_negative=False):
     is_varlen = cu_seqlens_q is not None
+    gpu_arch = gpu_arch_flag(local_indices.device)
+    # The compiled object targets this arch (--gpu-arch); a process driving two parts must not share it.
     compile_key = (
+        gpu_arch,
         local_indices.dtype,
         is_varlen,
         preserve_negative,
@@ -203,7 +206,7 @@ def _launch_local_to_global(local_indices, global_indices, seqlen_k, cu_seqlens_
             _to_cute_tensor(cu_seqlens_q, leading_dim=0) if is_varlen else None,
             _to_cute_tensor(cu_seqlens_k, leading_dim=0) if is_varlen else None,
             stream,
-            options=compile_options("--opt-level 3"),
+            options=compile_options("--opt-level 3", gpu_arch=gpu_arch),
         )
 
     _compile_cache[compile_key](

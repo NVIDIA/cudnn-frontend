@@ -45,9 +45,17 @@ def _activation_to_int(activation: str) -> int:
 
 
 def _match_causal_conv1d_output_layout(output: Tensor, public_x: Tensor) -> Tensor:
-    """Preserve the input's dense memory format across backend selection."""
+    """Preserve the input's dense memory format across backend selection.
+
+    An input that is not dense, such as rows that stand at a pitch, has no
+    format to preserve: the result is a dense buffer in the input's dimension
+    order, and an output that already is one is returned without a copy.
+    """
 
     if output.stride() == public_x.stride():
+        return output
+    outer_to_inner = sorted(range(public_x.ndim), key=lambda axis: -public_x.stride(axis))
+    if not public_x.permute(outer_to_inner).is_contiguous() and output.permute(outer_to_inner).is_contiguous():
         return output
     result = torch.empty_like(public_x)
     result.copy_(output)
@@ -280,6 +288,31 @@ def _causal_conv1d_native_route(
     return "native-inference"
 
 
+def _causal_conv1d_row_pitch(x_btd: Tensor) -> Optional[int]:
+    """Row pitch ``P > D``, in elements, of a ``[B, T, D]`` view whose rows the native route reads where they stand, else None.
+
+    Such a view keeps a unit channel stride and steps ``P`` elements from each
+    token row to the next, across batch rows as well. ``P`` is a multiple of
+    eight elements, so every row starts on the 16-byte boundary of the vector
+    loads. The stride of a size-1 batch dimension is free and is not compared.
+
+    The pitch is the step of the token axis, so a view of one token row per
+    sequence is not such a view. Its batch stride would have to stand in, and
+    that is an extent of the caller's buffer (the newest token of a history
+    that grows): a compilation for every length.
+    """
+
+    batch, tokens, channels = x_btd.shape
+    batch_stride, pitch, channel_stride = x_btd.stride()
+    if channel_stride != 1 or tokens == 1:
+        return None
+    if batch > 1 and batch_stride != tokens * pitch:
+        return None
+    if pitch <= channels or pitch % 8:
+        return None
+    return pitch
+
+
 def _tensor_plan_signature(tensor: Optional[Tensor]):
     if tensor is None:
         return None
@@ -423,10 +456,21 @@ def _run_causal_conv1d_bulk_backend(
     from cudnn.causal_conv1d_bulk_sm100.autograd import row_major_view
 
     # The route admits any contiguous [B, T, D] view; the backend checks exact row-major strides (T == 1 or D == 1 leaves one free).
-    x_btd = row_major_view(x_btd)
+    # It also admits rows that stand at a pitch. Flattening those would copy them, so they keep their storage and get the exact
+    # strides (T * P, P, 1) the backend compares (B == 1 leaves the batch stride free).
+    row_pitch = None if x_btd.is_contiguous() else _causal_conv1d_row_pitch(x_btd)
+    training = _causal_conv1d_native_route(x_btd, weight, bias, initial_state) == "native-autograd"
+    if row_pitch is None:
+        x_btd = row_major_view(x_btd)
+    elif training:
+        raise NotImplementedError("x rows at a pitch are served for inference only; the training route needs contiguous [B, T, D] rows")
+    else:
+        pitched_stride = (x_btd.shape[1] * row_pitch, row_pitch, 1)
+        if tuple(x_btd.stride()) != pitched_stride:
+            x_btd = x_btd.as_strided(x_btd.shape, pitched_stride)
     if initial_state is not None:
         initial_state = row_major_view(initial_state)
-    if _causal_conv1d_native_route(x_btd, weight, bias, initial_state) == "native-autograd":
+    if training:
         backend = _get_causal_conv1d_training_backend(
             x_btd,
             weight,
@@ -531,9 +575,22 @@ def _can_route_causal_conv1d_bulk(
         return False
     if cu_seqlens is not None and cu_seqlens.device != x.device:
         return False
+    # The route hands the kernel storage, past the dispatcher that resolves an operand PyTorch keeps lazy. A lazy negative view
+    # (Tensor.is_neg()) stores the negation of its values behind the layout, the pitch and the alignment of the tensor it
+    # views. A zero tensor (Tensor._is_zerotensor()) has a layout and no storage: its data pointer is an offset from null,
+    # which the alignment check passes. No check below would stop either, so both stay off the route at every layout, and the
+    # library primitive is given their resolved values.
+    storage_operands = tensors if cu_seqlens is None else (*tensors, cu_seqlens)
+    if any(tensor.is_neg() or tensor._is_zerotensor() for tensor in storage_operands):
+        return False
 
     x_btd = x.transpose(1, 2)
-    if not x_btd.is_contiguous() or x_btd.data_ptr() != x.data_ptr():
+    if x_btd.data_ptr() != x.data_ptr():
+        return False
+    # Rows that stand at a pitch are read where they are, by the vector schedule and for inference only. Every other layout
+    # that is not contiguous [B, T, D] stays off the route.
+    pitched = not x_btd.is_contiguous()
+    if pitched and (_causal_conv1d_row_pitch(x_btd) is None or _causal_conv1d_native_route(x, weight, bias) == "native-autograd"):
         return False
     if not weight.is_contiguous() or (bias is not None and not bias.is_contiguous()):
         return False
@@ -541,12 +598,14 @@ def _can_route_causal_conv1d_bulk(
         return False
 
     try:
-        from cudnn._causal_conv1d_arch import cutedsl_target_requirement_error, is_functional_arch
+        from cudnn._causal_conv1d_arch import cutedsl_target_requirement_error, is_functional_arch, uses_vec8_schedule
         from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
 
         installed, version = cutedsl_state()
         capability = torch.cuda.get_device_capability(x.device)
         if not (installed and not cutedsl_too_old(version) and is_functional_arch(capability)):
+            return False
+        if pitched and not uses_vec8_schedule(capability, channels):
             return False
         # A target the installed DSL cannot compile for stays off the route instead of failing inside kernel compilation.
         return cutedsl_target_requirement_error(capability) is None
@@ -957,7 +1016,10 @@ def causal_conv1d(
     interface: packed offsets prevent cross-sequence filtering, and optional
     initial/final histories contain exactly ``W - 1`` samples. A channel-last
     physical allocation can be passed as its zero-copy ``[B, D, T]`` transpose
-    view. ``seq_idx`` is a reserved compatibility keyword and currently must be
+    view. The token rows of that allocation may also stand at a pitch larger
+    than ``D`` (the leading ``D`` columns of a wider buffer): the optimized
+    inference route reads them where they are and returns a dense output.
+    ``seq_idx`` is a reserved compatibility keyword and currently must be
     ``None``; it and ``cu_seqlens`` are mutually exclusive.
 
     Kernel compilation, schedule selection, workspace allocation, result

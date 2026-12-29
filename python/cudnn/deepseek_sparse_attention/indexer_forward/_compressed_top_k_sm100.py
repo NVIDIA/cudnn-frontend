@@ -647,7 +647,10 @@ def indexer_fwd_compress_topk(
         if tuple(k_scale.shape) != k_shape:
             raise ValueError(f"k_scale packed shape must be {k_shape}, got {tuple(k_scale.shape)}")
 
+    gpu_arch = gpu_arch_flag(q.device)
+    # The compiled object targets this arch (--gpu-arch); a process driving two parts must not share it.
     compile_key = (
+        gpu_arch,
         precision,
         "is_compressed_logits",
         bool(want_lse),
@@ -725,7 +728,7 @@ def indexer_fwd_compress_topk(
                 qco_cute,  # mQCausalOffsets (None ⇒ offset 0; per-batch tensor otherwise)
                 current_stream,
                 cbo_cute,  # mCandBatchOffsets (per-batch tight slab base; None ⇒ uniform)
-                options=compile_options(),
+                options=compile_options(gpu_arch=gpu_arch),
             )
         else:
             kernel_obj = IndexerScoreUnifiedSm100(
@@ -758,7 +761,7 @@ def indexer_fwd_compress_topk(
                 cbo_cute,
                 bt_cute,
                 kvl_cute,
-                options=compile_options(),
+                options=compile_options(gpu_arch=gpu_arch),
             )
 
     current_stream = resolve_stream(None)
