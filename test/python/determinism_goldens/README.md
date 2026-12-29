@@ -5623,7 +5623,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `norm/frost/test_norm_pair_quant_decode_determinism.py` | `NormPairQuantDecode` (the norm pair + quantize decode step, hidden 5120 per half, rows 1 .. 1024) | E4M3 `codes` of both halves, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
 | `norm/frost/test_gated_norm_quant_prefill_determinism.py` | `GatedNormQuantPrefill` (the gated RMSNorm + quantize prefill step, 48 heads of 128, rows 1 .. 16384) | E4M3 `codes` and, in the form that writes it, the BF16 output `out` | — (inference-only step kernel; no backward) |
 | `attention_prepare/frost/test_attention_prepare_decode_determinism.py` | `AttentionPrepareDecode` (the attention preparation decode step, 24 query and 4 key/value heads of width 256, tokens 1 .. 1024) | BF16 `q_out` and `gate_out`, the K and V rows of the paged cache | — (inference-only step kernel; no backward) |
-| `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py` | `RowQuantizeFp4Decode` (the FP4 row quantization decode step, width 5120, rows 1 .. 8192) | packed E2M1 `codes`, the E4M3 block `scales` in the 128 x 4 layout | — (inference-only step kernel; no backward) |
+| `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py` | `RowQuantizeFp4Decode` (the FP4 row quantization decode step, widths 5120 and 17408, rows 1 .. 8192) | packed E2M1 `codes`, the E4M3 block `scales` in the 128 x 4 layout | — (inference-only step kernel; no backward) |
 | `row_quantize/frost/test_row_quantize_fp8_decode_determinism.py` | `RowQuantizeFp8Decode` (the FP8 row quantization decode step, width 5120, 10240 or 17408, rows 1 .. 1024) | E4M3 `codes`, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
 | `row_argmax/frost/test_row_argmax_decode_determinism.py` | `RowArgmaxDecode` (the row argmax decode step, width 65536, rows 1 .. 1024, without a table or through an int32 / int64 id table) | the INT32 or INT64 result vector `out` (the entry's only result) | — (inference-only step kernel; no backward) |
 | `test_gdn_decode_fused.py` / `test_gdn_verify_fused.py` (the `rank_geometry` cells) | `GdnDecodeFused`, `GdnVerifyFused` (the fused GDN decode / MTP-verify step kernels, per-rank `Geometry`) | FP8 output, BF16 output, SSM state slots, conv-state pool, reader tickets | — (inference-only step kernels; no backward) |
@@ -10221,8 +10221,8 @@ directory the 5 golden cases skip under 4.8.1 -- a coverage gap there, not a pas
 ### FP4 row quantization decode step: replay, batch invariance, locality and goldens
 
 `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py` pins `cudnn.RowQuantizeFp4Decode` (the block-scaled FP4 quantization of
-bf16 rows under a global scale in one launch: bf16 `x` `[rows, 5120]`, one fp32 scale; packed E2M1 `codes`, E4M3 block `scales` in the
-128 x 4 layout; rows 1 .. 8192).  Forward only: the entry is an inference step with no backward entry point, no gradient and no state,
+bf16 rows under a global scale in one launch: bf16 `x` `[rows, width]` at width 5120 (one thread block a row) or 17408 (two), one
+fp32 scale; packed E2M1 `codes`, E4M3 block `scales` in the 128 x 4 layout; rows 1 .. 8192).  Forward only: the entry is an inference step with no backward entry point, no gradient and no state,
 so there is no backward case.  Every comparison is raw bytes over both buffers a launch writes.  The entry has ONE kernel body; its
 three launch arms write the same bytes and are compared where a case says so.
 
@@ -10239,20 +10239,21 @@ gate the goldens.
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
-| `test_replay` | L0 | rows 1 / 17 / 160 / 1024; eight executions into fresh buffers under side-stream contention; then the references | 4 |
-| `test_replay_on_a_fresh_entry_and_fresh_operands` | L0 | two entries, two identical 24-row operand sets built afresh | 1 |
-| `test_launch_on_a_side_stream_writes_the_same_bytes` | L0 | launch arm (plain, wait, wait + release); 17 rows under a side stream (ordered after the operands' producer stream) vs the current stream | 3 |
-| `test_batch_invariance` | L0 | two global scales; one 1024-row operand set: the 1024-row call replayed three times and checked against the references; every row alone (a one-row call) vs inside that call, vs the first 2 / 3 / 8 / 16 / 17 / 31 / 32 / 33 / 63 / 64 / 65 / 95 / 96 / 97 / 127 / 128 / 129 / 160 rows as one call (both sides of the 32-row lines of a scale atom and of the 128-row band edge), vs the reversed batch | 2 |
-| `test_insertion_removal_and_reordering` | L0 | a 130-row call (two scale bands), then a row inserted at position 5 (row 127 moves into the second band; rows 31, 63 and 95 move to the next quarter of their atoms), rows 3 / 11 / 129 removed (rows 128 / 129 move into the first band), a permutation: every row keeps its bytes, the inserted row writes its alone bytes | 1 |
-| `test_duplicated_row_and_neighbour_isolation` | L0 | a row twice in one call (both copies = alone); the row at position 5 among 63 and at position 128 among 159 redrawn neighbours | 1 |
-| `test_inputs_are_unmodified` | L0 | launch arm x rows 1 / 17 / 1024, caller-owned and entry-owned outputs (18 launches): `x` and `scale` hold their bytes | 1 |
-| `test_one_element_moves_one_block` | L0 | one element changed (the first and the last element of the first, a middle and the last block; the first, a middle and the last row: 18 changes): the eight code bytes and the one scale byte of its block move, and no other byte of the call | 1 |
-| `test_the_row_ceiling_call` | L0 | rows 1024 / 8191 / 8192 (8192 = the row ceiling, the rows of one prompt of 8192 tokens); eight executions of the ONE call; rows 0 / 511 / 512, the last row and the rows on both sides of every scheduling-wave edge inside the call (where the part has one) alone vs inside; above 1024 rows each run of 1024 rows as a call of its own vs the same rows of the one call; whether the call crossed a wave is reported in the run's `measured` section, not asserted | 3 |
+| `test_replay` | L0 | rows 1 / 17 / 160 / 1024; eight executions into fresh buffers under side-stream contention; then the references; both widths | 8 |
+| `test_replay_on_a_fresh_entry_and_fresh_operands` | L0 | two entries, two identical 24-row operand sets built afresh; both widths | 2 |
+| `test_launch_on_a_side_stream_writes_the_same_bytes` | L0 | launch arm (plain, wait, wait + release); 17 rows under a side stream (ordered after the operands' producer stream) vs the current stream; both widths | 6 |
+| `test_batch_invariance` | L0 | two global scales; one 1024-row operand set: the 1024-row call replayed three times and checked against the references; every row alone (a one-row call) vs inside that call, vs the first 2 / 3 / 8 / 16 / 17 / 31 / 32 / 33 / 63 / 64 / 65 / 95 / 96 / 97 / 127 / 128 / 129 / 160 rows as one call (both sides of the 32-row lines of a scale atom and of the 128-row band edge), vs the reversed batch; both widths (at width 17408 "alone" vs "inside" also moves a row's second thread block across the grid) | 4 |
+| `test_insertion_removal_and_reordering` | L0 | a 130-row call (two scale bands), then a row inserted at position 5 (row 127 moves into the second band; rows 31, 63 and 95 move to the next quarter of their atoms), rows 3 / 11 / 129 removed (rows 128 / 129 move into the first band), a permutation: every row keeps its bytes, the inserted row writes its alone bytes; both widths | 2 |
+| `test_duplicated_row_and_neighbour_isolation` | L0 | a row twice in one call (both copies = alone); the row at position 5 among 63 and at position 128 among 159 redrawn neighbours; both widths | 2 |
+| `test_inputs_are_unmodified` | L0 | launch arm x rows 1 / 17 / 1024, caller-owned and entry-owned outputs (18 launches): `x` and `scale` hold their bytes; both widths | 2 |
+| `test_one_element_moves_one_block` | L0 | one element changed (the first and the last element of the first, a middle and the last block; the first, a middle and the last row: 18 changes at width 5120; at width 17408 the middle blocks are 543 and 544, the two sides of the seam between a row's thread blocks: 24 changes): the eight code bytes and the one scale byte of its block move, and no other byte of the call | 2 |
+| `test_the_row_ceiling_call` | L0 | rows 1024 / 8191 / 8192 (8192 = the row ceiling, the rows of one prompt of 8192 tokens); eight executions of the ONE call; rows 0 / 511 / 512, the last row and the rows on both sides of every scheduling-wave edge inside the call (where the part has one) alone vs inside; above 1024 rows each run of 1024 rows as a call of its own vs the same rows of the one call; whether the call crossed a wave is reported in the run's `measured` section, not asserted; both widths (at width 17408 a row is two thread blocks, and the rows around a wave edge are taken under both orders the grid can be issued in) | 6 |
 | `test_row_ceiling_is_the_typed_decline` | L0 | 8193 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (sentinel-filled outputs keep their bytes), never another provider | 1 |
-| `test_golden` | L0 | four cases: three executions, the references, the wait and the wait + release arms on the same operands, the saved hashes of the codes and of the whole scale buffer | 4 |
+| `test_golden` | L0 | four cases: three executions, the references, the wait and the wait + release arms on the same operands, the saved hashes of the codes and of the whole scale buffer; and two cases at width 17408 (eight random rows, 130 structured rows) | 6 |
 
-Collected: 22 cases, all on a device.  Replay executions: `test_replay` 4 x 8 = 32; `test_batch_invariance` 2 x 3 of the 1024-row call
-and 2 x 1,024 of a row alone; `test_the_row_ceiling_call` 3 x 8; `test_golden` 4 x 3.
+Collected: 41 cases, all on a device (22 at width 5120, 19 at width 17408).  Replay executions: `test_replay` 8 x 8 = 64;
+`test_batch_invariance` 4 x 3 of the 1024-row call and 4 x 1,024 of a row alone; `test_the_row_ceiling_call` 6 x 8; `test_golden` 6 x 3.
+The records below were taken before the width-17408 cases existed: their counts are those of the width-5120 cases.
 
 Golden sets: `row-quantize-fp4-decode-w5120-<case>`, four files in `c84dd9abaee769b4/`, the first goldens of this API -- `random-rows1`
 (one row under a non-power-of-two global scale), `random-rows8` (eight rows under 0.25), `structured-rows130` (two scale bands, under a
@@ -10264,9 +10265,14 @@ those only by chance.  The launch arms write the default's bytes inside `test_go
 `test_row_quantize_fp4_decode.py` (`test_bit_neutral_arms_write_the_default_bytes`; behind a predecessor that released its dependents
 before it wrote the operand, `test_wait_holds_every_read_behind_a_predecessor_that_released_early`), so the one set holds for every
 arm.  The codes follow the part's approximate reciprocal: the hashes are a record of this runtime, not a claim across GPU
-architectures.  A new set is owed with a stated reason when the rounding chain or the scale layout changes.
+architectures.  A new set is owed with a stated reason when the rounding chain or the scale layout changes.  The two cases at width
+17408 (`row-quantize-fp4-decode-w17408-random-rows8`, `-structured-rows130`: the bytes of rows that two thread blocks write) have NO
+committed set: a run skips them ("no golden for ...") -- a coverage gap, not a pass -- until a set is recorded on a device after the
+replay and reference cases of that width pass there.
 
-GPU coverage: cc 10.0 (replay, batch invariance and goldens).  cc 10.3 and cc 10.7 have no golden set
+GPU coverage: cc 10.0 (replay, batch invariance and goldens) at width 5120.  Width 17408 has no device record in this file: its 19
+cases are unverified on every part (the entry serves that width on cc 10.0 and cc 10.7 and declines it by name on cc 10.3, where
+its cases skip with the entry's decline).  cc 10.3 and cc 10.7 have no golden set
 (their first device runs are in the row-ceiling record at the end of this section): the entry admits
 compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run there skips the four golden
 cases (no set for its runtime) -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.  Every run below is one

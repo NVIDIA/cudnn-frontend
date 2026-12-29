@@ -12,12 +12,13 @@ encode      = 0  when value == 0,  else  rcp( value * rcp(scale) )
 code_j      = e2m1( x_j * encode )                    nearest-even on {0, 0.5, 1, 1.5, 2, 3, 4, 6}, saturating at +-6, sign kept
 ```
 
-`x` is `[rows, width]` bf16 with `rows` in 1 .. 8192 (a runtime argument) and `width` 5120 (fixed at construction). `scale` is
+`x` is `[rows, width]` bf16 with `rows` in 1 .. 8192 (a runtime argument) and `width` 5120 or 17408 (fixed at construction).
+`scale` is
 the GLOBAL scale of the operand: one fp32 element (0-d or `[1]`), the reciprocal of the consuming multiply's static input
 scale. The call returns `(codes, scales)`: `codes` uint8 `[rows, width / 2]`, two codes per byte with the even element in the
 low nibble; `scales` `float8_e4m3fn` `[ceil(rows / 128) * 128, width / 16]`, one block scale per sixteen elements in the
-128 x 4 scale layout over (rows, blocks). A consumer reads `code * block_scale / scale`. Compute capability 10.x; a CuTe
-DSL >= 4.8.0.
+128 x 4 scale layout over (rows, blocks). A consumer reads `code * block_scale / scale`. Compute capability 10.x -- width
+17408 on compute capability 10.0 and 10.7 only (the support matrix below); a CuTe DSL >= 4.8.0.
 
 It is a decode-step entry. Two neighbours of this library do related work and are not the same operation:
 
@@ -28,6 +29,10 @@ It is a decode-step entry. Two neighbours of this library do related work and ar
 - The NVFP4 form of [`cudnn.AddNormQuantDecode`](/operations/Normalizations/add_norm_quant_decode) writes the SAME codes and
   the same block scales for the bf16 rows it normalizes (the suite holds that equality by raw bytes): a caller whose rows come
   out of that step can take its codes directly; a caller whose rows come from elsewhere uses this entry.
+- [`cudnn.SwigluFp4Decode`](/operations/Matmul/gemm_fusions/swiglu_fp4_decode) quantizes its gate / up product in the launch that forms it,
+  17408 values a row at its default geometry. This entry at width 17408 follows the same convention on bf16 rows a caller
+  already holds: the suite compares the two kernels' codes and block scales by raw bytes on rows whose scaled values sit
+  exactly on the rounding midpoints.
 
 ## Numerics contract
 
@@ -45,7 +50,8 @@ implements as `cudnn.frost.tile_dsl.pointwise.nvfp4_block_scale_global`. Per blo
    even code, saturation at +-6 and the sign kept (a negative value that rounds to zero is the code 8).
 
 What changes bytes: the sixteen values of a block and the value of `scale`. What never changes a byte: the row count, a row's
-position, the other rows, the other blocks of the row, `pdl`, `pdl_release`, and who owns an output. A row alone writes the
+position, the other rows, the other blocks of the row, which of a row's thread blocks a block belongs to, `pdl`,
+`pdl_release`, and who owns an output. A row alone writes the
 bytes it writes inside a call of up to 8192 rows. A block scale's POSITION in the scale buffer follows the row index (the
 layout); its value does not.
 
@@ -82,6 +88,7 @@ codes, scales = quantize(x, scale)                           # codes uint8 [rows
 codes, scales = quantize(x, scale, codes=my_codes, scales=my_scales)   # or into caller-owned buffers
 
 chained = cudnn.RowQuantizeFp4Decode(dev, 5120, pdl=True)    # inside a chain of dependent launches: wait + release
+wide = cudnn.RowQuantizeFp4Decode(dev, 17408)                # codes uint8 [rows, 8704]; two thread blocks a row
 ```
 
 `pdl` and `pdl_release` are keyword-only. One compiled kernel serves every row count: all tensors are launch arguments, the
@@ -103,13 +110,13 @@ written operand may overlap another operand.
 
 **The scale layout.** Bands of 128 rows follow one another; a band is one 512-byte atom per four scale columns; inside an
 atom the byte of scale `(row, column)` is `(row % 32) * 16 + ((row // 32) % 4) * 4 + column % 4`. At `width` 5120 a row has
-320 block scales, 80 whole atoms per band: the buffer has no padded column, and its rows past the call's row count up to the
-next multiple of 128 are padding.
+320 block scales, 80 whole atoms per band; at `width` 17408, 1088 block scales, 272 whole atoms per band: the buffer has no
+padded column, and its rows past the call's row count up to the next multiple of 128 are padding.
 
 **Output ownership is per output.** An output the caller passes is the caller's and is returned as given; rows past the
 call's are never written. An output the caller does not pass is the entry's: one pair per row count, `scales` zero-filled,
 allocated by `compile(rows)` / `outputs(rows)` or at the first call of that row count. `compile()` without a row count
-allocates the pair of ONE row (2,560 code bytes and one 128-row scale band): the compile binds it, also for a caller that
+allocates the pair of ONE row (`width / 2` code bytes and one 128-row scale band): the compile binds it, also for a caller that
 passes its own outputs on every call. Call `compile(rows)` for every row
 count before a CUDA-graph capture; it may run on any stream. The initialization of a pair is stream work of torch's current
 stream of the entry's device at that moment -- the allocation, the zero-fill of `scales`, a fill torch adds to `codes` under
@@ -149,11 +156,14 @@ with fewer leaves the earlier call's bytes in the rows between the new `rows` an
 Everything the entry does not serve is declined by name: `TypeError` for a non-tensor, a dtype (`x` bf16, `scale` fp32,
 `codes` uint8, `scales` `float8_e4m3fn`), a `width` that is not an `int`, a launch knob that is not a `bool` or `None`, or a
 `rows` of `compile` / `outputs` that is not an `int`; `ValueError` for a width outside the kernel's structure (a multiple of
-512 in 512 .. 16384), `pdl_release=True` without `pdl=True`, a shape, an alignment, a device mismatch, an overlap, or an
-empty call; `NotImplementedError` for a structurally valid width other than 5120, a row count above 8192, a non-contiguous
-operand, a compute capability outside 10.x, and the CuTe DSL gates (not installed, below 4.8.0, without the part's target, or
-with a compiler that cannot assemble it). The operand checks import no DSL module and run before every compile and every
-launch; the architecture gate and the DSL gates run in `compile()`, before the kernel module is imported.
+512 in 512 .. 16384, or a multiple of 1024 above 16384 up to 32768), `pdl_release=True` without `pdl=True`, a shape, an
+alignment, a device mismatch, an overlap, or an empty call; `NotImplementedError` for a structurally valid width other than
+5120 and 17408, width 17408 on a compute capability it is not listed for (the entry constructs there and `compile()` or the
+first call declines; `width_cc_error(width, cc)` returns the text), a row count above 8192, a non-contiguous operand, a
+compute capability outside 10.x, and the CuTe DSL gates (not installed, below 4.8.0, without the part's target, or with a
+compiler that cannot assemble it). The operand checks import no DSL module and run before every compile and every launch; the
+architecture gate, the width's capability list and the DSL gates run in `compile()`, in that order, before the kernel module
+is imported.
 
 ## Launch knobs and the caller's obligations
 
@@ -180,25 +190,30 @@ The entry states what a row count launches without launching it: three read-only
 | --- | --- |
 | `kernel_symbols_for(rows)` | the symbol of the entry's compiled kernel as a one-element tuple; empty until the entry is compiled. One compiled kernel serves every row count. The symbol carries the form directly behind the kernel's name -- `cudnn_kernel_cutlass_frost_row_quantize_fp4_w5120_wait_release_...`: the width and the launch arm -- so two forms never share a symbol |
 | `form_for(rows)` | the form as plain data: the three fields of the entry's config (`WIDTH`, `PDL`, `PDL_RELEASE`). The compile key is the config alone, so nothing else is part of it. A fresh `dict` on every call |
-| `launch_shape_for(rows)` | `(grid, block, shared_memory)`: one thread block per row, `width / 16` threads, no shared memory -- `((3, 1, 1), (320, 1, 1), 0)` for three rows. A profiler's kernel record of the launch reads the same three values |
+| `launch_shape_for(rows)` | `(grid, block, shared_memory)`: `rows` x the thread blocks of a row, `width / 16` threads per row, no shared memory -- `((3, 1, 1), (320, 1, 1), 0)` for three rows at width 5120, `((3, 2, 1), (544, 1, 1), 0)` at width 17408. A profiler's kernel record of the launch reads the same three values |
 
 A row count outside 1 .. 8192 is a typed decline (`ValueError` for one that is not a positive `int`, `NotImplementedError`
 past 8192), and none of the three compiles, launches or touches device memory.
 
 ## The kernel
 
-One thread block per row; one thread per block of sixteen elements (320 threads at `width` 5120). A thread loads its sixteen
-values with two 128-bit loads, forms the block maximum in registers, the block scale and the encode scale, stores the block's
-eight code bytes with one 64-bit store and its scale byte with one byte store. No value crosses a thread: the kernel has no
-barrier, no warp shuffle and no shared memory. The global scale is read in front of the dependent-launch wait.
+One thread per block of sixteen elements. A thread block holds at most 1024 threads, so a row up to 16384 wide is one thread
+block (320 threads at `width` 5120) and a wider row is two thread blocks of half its blocks each (2 x 544 threads at `width`
+17408): the grid is `(rows, thread blocks of a row)`, and a thread's block of the row is `block_idx.y * threads +
+thread_idx`. The compiled kernel of a one-thread-block width does not read `block_idx.y`: its text is the same with and
+without the wider form. A thread loads its sixteen values with two 128-bit loads, forms the block maximum in registers, the
+block scale and the encode scale, stores the block's eight code bytes with one 64-bit store and its scale byte with one byte
+store. No value crosses a thread, and so none crosses a thread block: the kernel has no barrier, no warp shuffle and no shared
+memory, and the two thread blocks of a row write disjoint bytes. The global scale is read in front of the dependent-launch
+wait.
 
 ## Support matrix
 
 | question | answer |
 | --- | --- |
-| device | compute capability 10.x; validated on cc 10.0. The kernel's rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets, and from the kernel's entry on the `sm_103a` and `sm_107a` renderings are the `sm_100a` text: cc 10.3 and cc 10.7 are admitted on that basis and have not run on a device, and any other 10.x minor is admitted by the range alone. 9.0 and 12.x are declined by type |
-| rows | 1 .. 8192 per call (runtime argument); 8193 and up declined by name. The ceiling is one prompt of 8192 tokens, a row per token: the one compiled kernel serves a decode step's row counts and a prompt's. Six thread blocks of 320 threads share an SM, so one scheduling wave holds 888 rows on a 148-SM part and 1,272 on a 212-SM part: the 1024-row call crosses a wave on a part of at most 170 SMs, the 8192-row call crosses six to nine on every part. The kernel holds no state between thread blocks. The suite runs 8192 and 8191 rows in one call |
-| width | 5120, fixed at construction; another multiple of 512 up to 16384 is declined by name |
+| device | compute capability 10.x; validated on cc 10.0. The kernel's rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets at both widths, and from the kernel's entry on the `sm_103a` and `sm_107a` renderings are the `sm_100a` text: at width 5120 cc 10.3 and cc 10.7 are admitted on that basis and have not run on a device, and any other 10.x minor is admitted by the range alone. Width 17408 is served only where its device cells ran: the compute capabilities of the entry's `WIDTH_CC` (10.0 and 10.7); every other 10.x part, cc 10.3 among them, declines that width by name and keeps serving width 5120. 9.0 and 12.x are declined by type |
+| rows | 1 .. 8192 per call (runtime argument); 8193 and up declined by name. The ceiling is one prompt of 8192 tokens, a row per token: the one compiled kernel serves a decode step's row counts and a prompt's. Six thread blocks of 320 threads share an SM, so one scheduling wave holds 888 rows on a 148-SM part and 1,272 on a 212-SM part: the 1024-row call crosses a wave on a part of at most 170 SMs, the 8192-row call crosses six to nine on every part. At width 17408 three thread blocks of 544 threads share an SM and a row is two of them: one wave holds 222 rows on a 148-SM part and 318 on a 212-SM part. The kernel holds no state between thread blocks. The suite runs 8192 and 8191 rows in one call at width 5120 and 8192 rows in one call at width 17408 |
+| width | 5120 or 17408, fixed at construction. The kernel's structure holds a multiple of 512 up to 16384 (one thread block a row) and a multiple of 1024 above that up to 32768 (two); a structurally valid width that is not served is declined by name |
 | forms | one kernel body; three launch arms (plain, wait, wait + release) |
 | dtypes | bf16 `x`; one fp32 `scale`; packed E2M1 `codes` (uint8); E4M3 `scales`; fp32 arithmetic |
 | layouts | contiguous slabs; 16-byte aligned operands (`scale`: 4-byte); no written operand overlapping another |
@@ -210,10 +225,12 @@ rendering pinned per target with the byte every global load and store addresses 
 tied to the entry's own launch arguments, the scale positions against the layout a block-scaled FP4 multiply reads, the
 launch facts against the configuration arithmetic and against the profiler's record of a launch, the device cells against
 the references above under eleven global scales, the scale byte of every finite bf16 block maximum, the exact cells, the
-equality with the NVFP4 form of the add + RMSNorm + quantize step, blocks with a NaN or an infinity, output ownership, the
+equality with the NVFP4 form of the add + RMSNorm + quantize step, at width 17408 the accept / reject pair of each compute
+capability, the reference at 1 .. 8192 rows, the seam between a row's two thread blocks and the equality with the gate / up
+entry on exact rounding ties, blocks with a NaN or an infinity, output ownership, the
 bit-neutral arms, the wait behind a predecessor that released early, the release beside a dependent launch, CUDA-graph
 replay, a launch behind the pending initialization of every entry-owned pair it writes -- the pair by default and passed
 back whole, as one of the two or as a view, slices of another row count's pair; eager in both directions, from two streams, in
 a raw capture and in the `torch.cuda.graph` flow, for two row counts and on a recycled block) and
-`test_row_quantize_fp4_decode_determinism.py` (replay, batch invariance, locality, goldens). Source:
+`test_row_quantize_fp4_decode_determinism.py` (replay, batch invariance, locality, goldens; both widths). Source:
 `python/cudnn/row_quantize/frost/`.

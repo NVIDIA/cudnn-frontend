@@ -24,7 +24,9 @@ repository implements as ``cudnn.frost.tile_dsl.pointwise.nvfp4_block_scale_glob
 writes the same codes and the same block scales for the same bf16 values.  For the conversion of whole 128-row bands with a caller
 workspace and another rounding rule use ``cudnn.ops.nvfp4_block_scale_quantize_forward``.
 
-Served (declined otherwise, by name): ``width`` 5120; ``rows`` 1 .. 8192 (a RUNTIME kernel argument); ``x`` bf16 ``[rows, width]``;
+Served (declined otherwise, by name): ``width`` 5120 (one thread block a row) on every compute capability 10.x part, and 17408
+(two thread blocks a row) on the parts of ``WIDTH_CC`` -- compute capability 10.0 and 10.7; a 10.3 part declines that width by
+name; ``rows`` 1 .. 8192 (a RUNTIME kernel argument); ``x`` bf16 ``[rows, width]``;
 ``scale`` one fp32 element (0-d or ``[1]``; by contract a finite positive value in ``2**-100 .. 2**100`` -- its value is never read
 on the host, and outside that range the reciprocal chain overflows or flushes); ``codes`` uint8 ``[>= rows, width / 2]`` (two codes
 per byte, the even element in the low nibble); ``scales`` E4M3 ``[>= scale_rows(rows), width / 16]`` in the 128 x 4 scale layout
@@ -98,6 +100,10 @@ ALIGN_BYTES = 16  # the 128-bit loads of the bf16 row; every multi-element view 
 SCALE_ALIGN_BYTES = 4
 #: the two output slots of a call, in the order of the returned tuple
 OUTPUT_SLOTS = ("codes", "scales")
+#: a served width that is NOT served on every served part: width -> the compute capabilities it is validated on, as
+#: ``(major, minor)``.  A part outside the list declines that width by name; a width without an entry is served on every part of
+#: ``SUPPORTED_CC_RANGES``.
+WIDTH_CC: Dict[int, Tuple[Tuple[int, int], ...]] = {17408: ((10, 0), (10, 7))}
 
 
 def cc_supported(cc) -> bool:
@@ -106,6 +112,16 @@ def cc_supported(cc) -> bool:
         return False
     code = 10 * int(cc[0]) + int(cc[1])
     return any(lo <= code <= hi for lo, hi in SUPPORTED_CC_RANGES)
+
+
+def width_cc_error(width: int, cc) -> Optional[str]:
+    """The decline text of a served width on a served part that is not in the width's list (``WIDTH_CC``); None when the part
+    serves the width.  Call it behind :func:`cc_supported`."""
+    listed = WIDTH_CC.get(width)
+    if listed is None or tuple(cc) in listed:
+        return None
+    where = ", ".join(f"{major}.{minor}" for major, minor in listed)
+    return f"{NAME} serves width {width} on compute capability {where} (validated there); this device is {cc[0]}.{cc[1]}"
 
 
 def _dsl_version_error() -> Optional[str]:
@@ -274,9 +290,9 @@ def check_binding(cfg: Cfg, x, scale, codes=None, scales=None, device=None) -> i
 
 def check_support(cfg: Cfg, x, scale, codes=None, scales=None, device_cc=None, device=None) -> int:
     """Typed declines without a DSL import: the binding checks of :func:`check_binding` plus the architecture gate
-    (``NotImplementedError`` for operands off a CUDA device or a part this kernel does not serve).  ``device_cc`` overrides the
-    compute-capability probe (tests).  The DSL gates (installed, version floor, the part's target, its compiler) run in
-    :meth:`RowQuantizeFp4Decode.compile`."""
+    (``NotImplementedError`` for operands off a CUDA device, a part this kernel does not serve, or a width the part's compute
+    capability is not listed for).  ``device_cc`` overrides the compute-capability probe (tests).  The DSL gates (installed,
+    version floor, the part's target, its compiler) run in :meth:`RowQuantizeFp4Decode.compile`."""
     import torch
 
     rows = check_binding(validate_cfg(cfg), x, scale, codes, scales, device=device)
@@ -286,6 +302,9 @@ def check_support(cfg: Cfg, x, scale, codes=None, scales=None, device_cc=None, d
     cc = tuple(torch.cuda.get_device_capability(dev)) if device_cc is None else tuple(device_cc)
     if not cc_supported(cc):
         raise NotImplementedError(f"{NAME} serves compute capability {SUPPORTED_CC_TEXT}; this device is {cc[0]}.{cc[1]}")
+    msg = width_cc_error(cfg.WIDTH, cc)
+    if msg is not None:
+        raise NotImplementedError(msg)
     return rows
 
 
@@ -305,7 +324,9 @@ class RowQuantizeFp4Decode:
     """The step in ONE form, compiled once and shared by every row count: all tensors are launch arguments, the row count is a
     runtime argument.  ``width`` is the row width; ``pdl`` / ``pdl_release`` the launch knobs (the module docstring).  The device is
     resolved to a concrete CUDA ordinal at construction, and every operand of every launch must live on exactly it.  An entry built
-    for a non-CUDA device (host tests) runs every decline; its compile raises the typed decline of the device.  What a row count
+    for a non-CUDA device (host tests) runs every decline; its compile raises the typed decline of the device.  A width that is
+    served on some compute capabilities only (``WIDTH_CC``) constructs everywhere and is declined by name in ``compile()`` on a
+    part outside its list.  What a row count
     launches is readable without a launch: :meth:`kernel_symbols_for`, :meth:`form_for` and :meth:`launch_shape_for` (the launch
     facts of :mod:`cudnn.frost.launch_facts`)."""
 
@@ -352,10 +373,10 @@ class RowQuantizeFp4Decode:
         return plain_form(self._fact_cfg(rows))
 
     def launch_shape_for(self, rows: int) -> LaunchShape:
-        """``(grid, block, shared memory)`` of the launch of ``rows``: one thread block per row, ``width / 16`` threads, no shared
-        memory."""
+        """``(grid, block, shared memory)`` of the launch of ``rows``: one thread block per row up to a width of 16384 and two
+        above (the grid's second extent), one thread per block of sixteen elements a thread block owns, no shared memory."""
         cfg = self._fact_cfg(rows)
-        return LaunchShape((int(rows), 1, 1), (cfg.THREADS, 1, 1), cfg.SMEM_BYTES)
+        return LaunchShape((int(rows), cfg.ROW_CTAS, 1), (cfg.THREADS, 1, 1), cfg.SMEM_BYTES)
 
     # ---- entry-owned outputs ----
     def outputs(self, rows: int) -> Dict[str, Any]:
@@ -430,8 +451,8 @@ class RowQuantizeFp4Decode:
         before a stream capture, on any stream: a later launch that writes them is ordered behind the allocation's stream work
         (the module docstring).  The compile's own operands are temporaries nothing launches on; their blocks return to
         the allocator of the stream that filled them.  Needs no operand: the compile binds the entry-owned outputs of
-        ``rows``, and of ONE row when no row count is given -- so the first ``compile()`` allocates that one-row pair (2,560
-        code bytes and one 128-row scale band) even for a caller that passes its own outputs on every call."""
+        ``rows``, and of ONE row when no row count is given -- so the first ``compile()`` allocates that one-row pair
+        (``width / 2`` code bytes and one 128-row scale band) even for a caller that passes its own outputs on every call."""
         if rows is not None:
             validate_rows(rows)
         if self.key() not in self.compiled:
@@ -442,7 +463,9 @@ class RowQuantizeFp4Decode:
             cc = tuple(torch.cuda.get_device_capability(self.device))
             if not cc_supported(cc):
                 raise NotImplementedError(f"{NAME} serves compute capability {SUPPORTED_CC_TEXT}; this device is {cc[0]}.{cc[1]}")
-            msg = _dsl_error(cc)
+            msg = width_cc_error(self.cfg.WIDTH, cc)
+            if msg is None:
+                msg = _dsl_error(cc)
             if msg is not None:
                 raise NotImplementedError(msg)
             import cutlass
@@ -502,4 +525,4 @@ class RowQuantizeFp4Decode:
         return results["codes"], results["scales"]
 
 
-__all__ = ["RowQuantizeFp4Decode", "check_binding", "check_support", "cc_supported", "scale_rows", "make_cfg"]
+__all__ = ["RowQuantizeFp4Decode", "check_binding", "check_support", "cc_supported", "width_cc_error", "scale_rows", "make_cfg"]
