@@ -176,7 +176,11 @@ derives).  Per call:
 Every value finite.  The line prints how many block scales and codes are not those of the fp64 chain rounded at the
 kernel's points, and the largest share of its bound a code used; anything outside is a failure, never a share.  What
 this band cannot see is the entry's to hold: one bf16 unit of the product hides behind half a 4-bit code step, which
-the exact cells of the entry's own suite cover.
+the exact cells of the entry's own suite cover.  The codes and block scales those two counts are taken against -- and
+the rows the cosine bar of a pass reads -- are the twin's bytes, and at one place they are not the fp64 value's: where
+the kernel's fp32 sum ``1 + exp(-gate)`` is 1, its SiLU is the gate itself, and the twin rounds the exact product
+``gate * up`` as the kernel does (``torch_ref.silu_up_bf16``).  The band is judged against the fp64 value there as
+everywhere, so nothing of it moves with that rounding.
 
 ``attention_prepare``, the band of the attention preparation entry, is that entry's documented numerics contract
 (``docs/operations/attention/attention_prepare_decode.md``).  Its kernel normalises a head row in fp32 with an approximate

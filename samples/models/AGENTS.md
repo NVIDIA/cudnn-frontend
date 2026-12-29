@@ -566,6 +566,14 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
   the bar through the twin's own bracket -- the second code under the twin's block scale, formed without the kernel's
   output -- and print how many codes were read so; never lower the bar. Detector:
   `test_the_cosine_of_the_gate_up_reads_the_twins_bracket_at_a_tie` (`test_model_samples_prompt_mlp_head.py`).
+- An fp64 SiLU lies under a kernel's fp32 one at a large gate: where the fp32 sum `1 + exp(-gate)` is 1 the kernel's
+  SiLU is the gate itself and its product with a bf16 value is exact, so at a product on a bf16 midpoint the kernel
+  takes the even neighbour and a rounding of the fp64 value the one toward zero. One such element that is its block's
+  largest can move the block scale by a byte, and a row with enough of them is under the bar with every byte inside
+  the band. Round the exact product at those gates and the fp64 value at every other one; model no kernel's exponential
+  or division, and never lower the bar. Detector:
+  `test_the_gate_up_twin_takes_the_even_neighbour_of_a_tied_product_at_a_large_gate`
+  (`test_model_samples_prompt_mlp_head.py`).
 - Fix a rule for codes down to its operation (divide by a scale vs multiply by its reciprocal), name it in the docstring,
   and test it with an element that tells the two apart.
 
