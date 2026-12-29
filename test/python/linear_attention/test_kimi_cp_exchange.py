@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from itertools import accumulate
 
 import pytest
@@ -53,19 +53,62 @@ def test_short_chain_limit(size, slab):
 
 @pytest.mark.L0
 @pytest.mark.cpu_only_test
-def test_short_chain_dispatch():
-    from types import SimpleNamespace
+def test_short_chain_dispatch(monkeypatch):
+    import sys
+    from unittest.mock import Mock
 
-    from cudnn.linear_attention.kimi_cp import Plan
+    import torch.distributed as dist
+    from cudnn.ops import prepare_kda_cp
 
-    plan = Plan(Layout.from_bounds([0, 4, 8], 2, 0), None, (0, 1), torch.tensor([0, 4]), "pieces")
-    boundary = SimpleNamespace(links={1: object()})
-    plan.boundaries_by_heads[64] = boundary
+    # Prepare rank zero of a CP32 pack on the host. The first document spans two slabs.
+    size, slab = 32, 8192
+    bounds = torch.tensor([0, *range(2 * slab, size * slab + 1, slab)], device="cpu")
+    monkeypatch.setitem(sys.modules, "cudnn.linear_attention.frost.engine", Mock())
+    monkeypatch.setattr(dist, "get_world_size", lambda group: size)
+    monkeypatch.setattr(dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(dist, "get_global_rank", lambda group, rank: rank)
+    monkeypatch.setattr(dist, "all_gather_into_tensor", lambda out, local, group: out.copy_(local))
+    zeros, tensor = torch.zeros, torch.tensor
+    monkeypatch.setattr(torch, "zeros", lambda shape, *, device, dtype: zeros(shape, dtype=dtype, device="cpu"))
+    monkeypatch.setattr(torch, "tensor", lambda data, *, device, dtype: tensor(data, dtype=dtype, device="cpu"))
+    monkeypatch.setattr(torch.cuda, "Stream", Mock())
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+
+    plan = prepare_kda_cp(bounds, None)
+    assert plan.compact_pieces is not None
     assert plan.strategy_for_heads(64) == "doc_boundary"
     assert plan.strategy_for_heads(32) == "pieces"
     assert plan.boundary_for_heads(32) is None
+    boundary = plan.boundary_for_heads(64)
+    assert set(boundary.links) == {1}
     plan.close()
     assert not boundary.links
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_crossing_scan_discards_padding(monkeypatch):
+    from types import SimpleNamespace
+
+    from cudnn.linear_attention._kimi_cp_pieces import CrossingPieceExchange
+
+    # Ranks 0, 3 and 7 are local-only. Two crossing documents meet on rank 5.
+    exchange = CrossingPieceExchange([0, 8, 24, 32, 44, 56, 64], 8, 5, torch.device("cpu"))
+    scan, _, _ = exchange._schedule_for_heads(32)
+
+    def gather(out, local, group):
+        assert out.shape[0] == 8 * len(local)
+        out.view(8, -1).copy_(torch.arange(8)[:, None])
+
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
+    plan = SimpleNamespace(group=None, sent_bytes=0, received_bytes=0)
+    row = torch.zeros(1, 1, 1, 1)
+    h, m = scan.gather_pair(row, row, plan)
+    g = scan.gather(row, plan)
+    assert m.untyped_storage().nbytes() == 5 * row.nbytes
+    for rows in (h, m, g):
+        assert rows.flatten().tolist() == [1, 2, 4, 5, 6]
+    assert scan.spans == [(2, 4, 1, 2), (3, 5, 0, 1)]
 
 
 @pytest.mark.L0
@@ -447,7 +490,7 @@ def test_grouped_kv_cp_backward_summary_frost(mode):
 
 def _check_packed_head_dispatch(group, device, choose, route):
     import torch.distributed as dist
-    from cudnn.ops import prepare_kda_cp, kda_cp_forward, kda_cp_backward
+    from cudnn.ops import prepare_kda_cp
 
     size = dist.get_world_size(group)
     slab = 1024 * size  # Four padded piece rows per rank fit the wire budget.
@@ -455,19 +498,25 @@ def _check_packed_head_dispatch(group, device, choose, route):
     cuts = tuple(r * slab + slab // 2 for r in range(size))
     # Exercise each prepared alternative independently of tuning.
     choose.setattr("cudnn.linear_attention._kimi_cp_schedule.packed_schedule", lambda *_: (route, cuts if route == "pieces" else ()))
-    plan = prepare_kda_cp(torch.tensor(bounds), group)
-    with _collective_checks(group):
-        assert plan.compact_pieces is None
-        assert plan.boundary_for_heads(32) is plan.doc_boundary
-        assert plan.boundary_for_heads(64) is not plan.doc_boundary
-        assert plan.strategy_for_heads(64) == ("pieces" if route == "pieces" else "doc_boundary")
+    with closing(prepare_kda_cp(torch.tensor(bounds), group)) as plan:
+        with _collective_checks(group):
+            assert plan.compact_pieces is None
+            assert plan.boundary_for_heads(32) is plan.doc_boundary
+            assert plan.boundary_for_heads(64) is not plan.doc_boundary
+            assert plan.strategy_for_heads(64) == ("pieces" if route == "pieces" else "doc_boundary")
+        _check_head_replay(group, device, slab, plan, {32: plan, 64: plan})
+
+
+def _check_head_replay(group, device, slab, plan, references):
+    from cudnn.ops import kda_cp_forward, kda_cp_backward
+
     frames = []
-    for heads in (32, 64):
+    for heads, reference in references.items():
         q, k = (torch.nn.functional.normalize(torch.randn(slab, heads, 128, device=device), dim=-1).bfloat16() for _ in range(2))
         v, dy = torch.randn_like(q), torch.randn_like(q)
         g, beta = -torch.rand_like(q, dtype=torch.float32), torch.rand(slab, heads, device=device)
         args = (q, k, v, g, beta)
-        ref, first = kda_cp_forward(*args, safe_gate=False, plan=plan)
+        ref, first = kda_cp_forward(*args, safe_gate=False, plan=reference)
         ref = ref.clone()
         grads = tuple(x.clone() for x in kda_cp_backward(dy, first))
         out, second = kda_cp_forward(*args, safe_gate=False, plan=plan)
@@ -483,7 +532,6 @@ def _check_packed_head_dispatch(group, device, choose, route):
             with _collective_checks(group):
                 assert all(torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)) for a, b in zip(got, expected, strict=True))
     consumer.synchronize()
-    plan.close()
 
 
 @pytest.mark.L0
@@ -688,22 +736,35 @@ def test_auto_distributed_replay(monkeypatch):
                 c_scan, c_crossing_runs, c_frag_pieces = c_plan.compact_pieces._schedule_for_heads(c_heads)
                 assert len(c_frag_pieces) == c_expected_fragments[dist.get_rank()]
                 assert c_scan.capacity == 1
+            # Exercise both routes on one plan even on the smaller CP4/CP8 test groups.
+            with monkeypatch.context() as choose:
+                choose.setattr("cudnn.linear_attention.kimi_cp._prefer_short_chain", lambda *_: True)
+                mixed = prepare_kda_cp(c_bounds, group)
+            with closing(mixed), closing(_prepare_kda_cp(c_bounds, group, strategy="doc_boundary")) as neighbor:
+                with _collective_checks(group):
+                    assert mixed.strategy_for_heads(32) == "pieces"
+                    assert mixed.strategy_for_heads(64) == "doc_boundary"
+                _check_head_replay(group, device, c_slab, mixed, {32: c_plan, 64: neighbor})
             c_max_pieces = torch.tensor(max(c_frag_pieces, default=0), dtype=torch.int32, device=device)
             dist.all_reduce(c_max_pieces, op=dist.ReduceOp.MAX)
             assert c_max_pieces.item() > 1, "CrossingPieceExchange test did not enter multi-piece fold/expansion"
             c_ref_out, c_ref_saved = kda_cp_forward(*c_xs[:5], safe_gate=False, plan=c_ref_plan)
             c_ref = (c_ref_out, *kda_cp_backward(c_xs[5], c_ref_saved))
             c_isolated = []
+            sent, received = c_plan.sent_bytes, c_plan.received_bytes
             for c_v_in, c_dy_in in ((c_xs[2], c_xs[5]), (-c_xs[2], -c_xs[5])):
                 c_out, c_saved = kda_cp_forward(c_xs[0], c_xs[1], c_v_in, c_xs[3], c_xs[4], safe_gate=False, plan=c_plan)
                 with _collective_checks(group):
                     assert (c_saved.piece_transitions is None) == (not c_crossing_runs)
+                    if c_crossing_runs:
+                        active = sum(count > 0 for count in c_expected_fragments)
+                        assert c_saved.piece_transitions.untyped_storage().nbytes() == active * c_heads * 128 * 128 * 4
                 c_isolated.append(c_out.clone())
                 c_isolated.extend(grad.clone() for grad in kda_cp_backward(c_dy_in, c_saved))
             # Two forward matrices and one backward matrix per peer, even at a document junction.
             expected_bytes = 2 * 3 * (size - 1) * c_heads * 128 * 128 * 4
             with _collective_checks(group):
-                assert c_plan.sent_bytes == c_plan.received_bytes == expected_bytes
+                assert c_plan.sent_bytes - sent == c_plan.received_bytes - received == expected_bytes
             c_first, c_saved_first = kda_cp_forward(*c_xs[:5], safe_gate=False, plan=c_plan)
             c_second, c_saved_second = kda_cp_forward(c_xs[0], c_xs[1], -c_xs[2], c_xs[3], c_xs[4], safe_gate=False, plan=c_plan)
             with _collective_checks(group):

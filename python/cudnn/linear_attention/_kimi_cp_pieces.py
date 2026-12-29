@@ -406,7 +406,8 @@ class CrossingPieceExchange:
 
     Wholly-local documents on every rank never run summary kernels and never enter
     collectives. Each rank contributes one outgoing row per direction:
-    [H, M] in forward (M is saved for backward) and G in backward.
+    [H, M] in forward (M is saved for backward) and G in backward. The
+    scan discards padding from ranks without crossing fragments.
     """
 
     def __init__(self, bounds, size, rank, device):
@@ -419,11 +420,15 @@ class CrossingPieceExchange:
         self.forward_summary_tokens = 0
         self.backward_summary_tokens = 0
 
-        # Identify crossing documents globally (same order on every rank).
+        # Each active rank has one row after PieceScan removes collective padding.
         self.crossing_docs = []
+        self.frag_counts = [0] * size
         for a, b in zip(bounds, bounds[1:]):
-            if a // self.slab != (b - 1) // self.slab:
+            first, last = a // self.slab, (b - 1) // self.slab
+            if first != last:
                 self.crossing_docs.append((a, b))
+                for r in range(first, last + 1):
+                    self.frag_counts[r] = 1
 
         # Partition this rank's slab into wholly-local batches and crossing fragments.
         lo = rank * self.slab
@@ -492,12 +497,11 @@ class CrossingPieceExchange:
             return sched
         from ._kimi_cp_boundary import _middle_piece_count
 
-        slab, size, rank = self.slab, self.size, self.rank
+        slab, rank = self.slab, self.rank
         # The exclusive scan needs only the fragment continuing to the next
         # rank in its direction. Two documents meeting on one rank can share
         # that wire slot: neither scan consumes its last update, and the first
         # transition acts on a zero seed. Only interior ranks need the saved M.
-        frag_counts = [int(bool(self.crossing_docs))] * size
         frag_spans = []
         frag_piece_counts = []
         rank_frags = []
@@ -511,7 +515,9 @@ class CrossingPieceExchange:
             pieces = _middle_piece_count(length, heads, self.sms) if length >= 4096 else 1
             cuts = _fragment_cuts(length, pieces)
             rank_frags.append((lo, hi, cuts))
-            frag_spans.append((first, last + 1, rank - first, rank - first + 1))
+            # All ranks in this document are active, so only its global row base shifts.
+            padding = self.frag_counts[:first].count(0)
+            frag_spans.append((first - padding, last + 1 - padding, rank - first, rank - first + 1))
             frag_piece_counts.append(len(cuts) - 1)
 
         # Merge contiguous crossing fragments on this rank (no local docs in between) into ONE KDA/summary call!
@@ -531,7 +537,7 @@ class CrossingPieceExchange:
             cu = torch.tensor(merged_cuts, dtype=torch.int32, device=self.device)
             run_objs.append((slice(f_lo, f_hi), cu, np))
 
-        scan = PieceScan(frag_counts, frag_spans, self.device)
+        scan = PieceScan(self.frag_counts, frag_spans, self.device)
         sched = (scan, run_objs, tuple(frag_piece_counts))
         self._by_heads[heads] = sched
         if self.device.type == "cuda" and run_objs:
