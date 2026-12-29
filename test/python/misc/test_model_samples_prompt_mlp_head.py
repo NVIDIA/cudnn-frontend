@@ -29,8 +29,9 @@ Nothing of a kernel runs here -- the GPU cells of ``test/python/linear_attention
   the second code under the twin's block scale is read as the twin's and counted on the line; a code off the bracket,
   a code under another block scale, a block scale that is no finite value and a row written one row late read as
   they did, and a call without such an element gives the figure of the bytes alone; the rows the bar reads keep the
-  twin's block scales, the count of a pass is the sum of its calls, and what the twin lists two codes for is a value
-  within the bound of the encode scale of a midpoint, at which the bar takes either code;
+  twin's block scales and, in a block of another scale byte, the twin's codes; the count of a pass is the sum of its
+  calls, and what the twin lists two codes for is a value within the bound of the encode scale of a midpoint, at
+  which the bar takes either code;
 * the lines the table renders of these rows for a README (``configs.readme_table``): the row of that pass, and at any
   length of a pass the row the plan of that pass selects.
 
@@ -1106,6 +1107,7 @@ LOST = "the second code at every tie beside a block scale that is no finite valu
 LATE = "a row written one row late"
 MIXED = "the second code at every tie beside codes one step off the bracket"
 APART = "the second code at every tie beside another block scale in a block without a tie"
+AMONG = "the second code at every tie beside other codes in a block of two ties under another block scale"
 EVEN = "the code round to nearest even names at every tie"
 UNEVEN = "the code round to nearest even does not name at every tie"
 
@@ -1165,7 +1167,7 @@ def _the_gate_up_call_is_checked(call, fault, calls=1):
     from model_samples.weights import BLOCK, BlockScaledTensor
 
     codes, scales, tied = call.first.clone(), call.scales.clone(), call.tied
-    if fault in (SECOND, SCALED, LOST, MIXED, APART):
+    if fault in (SECOND, SCALED, LOST, MIXED, APART, AMONG):
         codes[tied, call.at] += 1
     if fault in (EVEN, UNEVEN):  # the low bit of a code is its mantissa bit: of the two codes of a tie, the even one has none
         codes[tied, call.at] += ((call.first[tied, call.at] & 1) == (fault == EVEN)).to(codes.dtype)
@@ -1179,6 +1181,10 @@ def _the_gate_up_call_is_checked(call, fault, calls=1):
         scales[tied, call.at // BLOCK] += 8  # the next power of two, in every block that holds a tie
     if fault == APART:
         scales[tied, -1] += 8  # the next power of two, in the last block of the row: it holds no tie
+    if fault == AMONG:
+        last = int(call.at[-1]) // BLOCK  # the block of the last tie of the row: it holds two, behind its largest element
+        scales[tied, last] += 8  # the next power of two there ...
+        codes[tied, last * BLOCK + 3 : (last + 1) * BLOCK] ^= 1  # ... and the mantissa bit of the thirteen codes behind its ties
     if fault == LOST:
         scales[tied, 0] = 0x7F
     if fault == LATE:
@@ -1238,7 +1244,7 @@ def test_the_cosine_of_the_gate_up_reads_the_twins_bracket_at_a_tie(monkeypatch)
 
 
 @pytest.mark.cpu_only_test
-@pytest.mark.parametrize("fault", [OFF, BEYOND, SCALED, LOST, LATE, MIXED, APART])
+@pytest.mark.parametrize("fault", [OFF, BEYOND, SCALED, LOST, LATE, MIXED, APART, AMONG])
 def test_the_bracket_of_the_gate_up_takes_nothing_but_its_second_code_under_its_block_scale(monkeypatch, fault):
     """What the bracket does not take, in the row of the 82 ties.  As many codes one step off where the twin lists one
     code; the code beyond the second at every tie; the second code in blocks whose scale byte is not the twin's --
@@ -1250,7 +1256,10 @@ def test_the_bracket_of_the_gate_up_takes_nothing_but_its_second_code_under_its_
     row off 1, and the band of the row fails them.  So it is with the second code at every tie beside another finite
     block scale in a block of the row that holds no tie: the 82 are read, and the rows the bar reads keep the twin's
     block scales -- the figure is that of the twin's codes with the 82 at the kernel's code under the TWIN's scales,
-    under the bar, not the 1 it would be under the kernel's."""
+    under the bar, not the 1 it would be under the kernel's.  Those rows keep the twin's codes in a block of another
+    scale byte as well: where such a block holds two of the ties and thirteen other codes than the twin's, the 80 ties
+    of the other blocks are read and every element of that block stands at the code the twin returned -- its two
+    second codes and its thirteen other codes alike."""
     from model_samples import tie_out
     from model_samples.weights import BLOCK
 
@@ -1269,6 +1278,14 @@ def test_the_bracket_of_the_gate_up_takes_nothing_but_its_second_code_under_its_
         assert math.isnan(stats.row_cosine) and math.isnan(of_bytes) and figure.group(1) == "nan" and read == TIES - in_lost > 0, stats.line()
     elif fault == LATE:
         assert abs(stats.row_cosine) < 0.5 and read <= TIES, stats.line()
+    elif fault == AMONG:
+        apart = call.at // BLOCK == call.at[-1] // BLOCK  # the ties of the block of the other scale byte
+        taken = call.first.clone()
+        taken[call.tied, call.at[~apart]] += 1  # the twin's codes with the ties of every other block at the kernel's code
+        as_read = tie_out.BlockStats("swiglu_fp4")
+        tie_out._judge_rows(as_read, tie_out._code_rows(wrote), tie_out._code_rows((taken[..., 0::2] | (taken[..., 1::2] << 4), call.scales)))
+        assert int(apart.sum()) == 2 and (stats.row_cosine, read) == (as_read.row_cosine, TIES - 2), (as_read.row_cosine, stats.line())
+        assert of_bytes < stats.row_cosine < tie_out.BLOCK_COSINE and stats.outside > 0, (of_bytes, stats.line())
     else:
         mixed = call.first.clone()
         mixed[call.tied, call.at] += 1  # the twin's codes with the 82 elements at the kernel's code
