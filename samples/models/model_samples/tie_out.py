@@ -408,6 +408,18 @@ BLOCK_ACROSS = 2.0**-7 + 2.0**-6
 #: these rows at the rows of a pass, and one bf16 step of a value from 4 on is wider than it
 #: (``BLOCK_COSINE`` and ``BLOCK_ABSOLUTE`` are the two names above: one value each, for every kernel row of a pass they hold)
 ROW_WISE_BANDS = ("bf16_rounding", "row_quantize_fp4", "swiglu_fp4", "add_norm_quant")
+#: the bands of ``CODE_ROW_BANDS`` (below) whose twin returns ONE code of a bracket of two and keeps the other one per element
+#: (``second_code``: ``torch_ref.GateUpFp4Bound``).  Where the twin's own scaled value is within the bound of the encode
+#: scale of a rounding midpoint (``torch_ref.NVFP4_ENCODE_BOUND``, relative; the midpoint itself included) a kernel's
+#: encode may write either code, and the twin's rows hold the first.  The bar of a pass reads the twin's rows through that
+#: bracket (``_at_ties``): an element stands at the kernel's code where that code is the second code of the twin's
+#: bracket and its block has the twin's scale byte -- a code is comparable only under its scale --, and at the code the
+#: twin returned everywhere else.  The bracket is formed from the twin's values alone, with nothing of the kernel's output
+#: in it.  The bar is ``BLOCK_COSINE`` as for every other row, the band of the row is judged as it is, and the block's line
+#: prints how many codes the bar read so.  One thing this reading cannot see: at an exact rounding tie the bracket holds
+#: the two codes around the midpoint, also where the scale and the block scale are powers of two and the entry's page
+#: states the even code: there the bar takes either, and the tie rule is the entry's own suite's to hold
+TIE_BRACKET_BANDS = ("swiglu_fp4",)
 #: the bands of ``ROW_WISE_BANDS`` whose calls write 4-bit codes with their block scales and no bf16 output.  The bar of a
 #: pass is the same one, ``BLOCK_COSINE``, held on the rows the codes stand for (``_code_rows``): the cosine of every
 #: dequantised row against the same row of the twin's.  The distance of an element is the band's own statement there,
@@ -680,6 +692,9 @@ class BlockStats:
     row_cosine: float = 1.0
     row_distance: float = 0.0
     row_beyond: int = 0
+    #: ... of a band of ``TIE_BRACKET_BANDS``: the codes of its calls that are the second code of the twin's bracket, under the
+    #: twin's block scale, where the twin returned the first -- the cosine was formed with the twin's row at that code
+    row_ties: int = 0
     #: ... and the bf16 outputs of the twin that no row of the block was held to: the call handed none in their place, or a tensor of
     #: another shape or dtype.  They fail the bar
     row_unheld: int = 0
@@ -704,7 +719,13 @@ class BlockStats:
         if not self.row_outputs:
             return self._band_line() + unheld
         if self.band in CODE_ROW_BANDS:  # 4-bit codes with their block scales: the bar is held on the rows they stand for
-            return f"{self._band_line()}; of a pass: the cosine of a dequantised row >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g}){unheld}"
+            ties = ""
+            if self.band in TIE_BRACKET_BANDS:  # how much of the pass the bar read through the twin's bracket
+                ties = (
+                    f", with {self.row_ties:,} code{'s' if self.row_ties != 1 else ''} at a rounding tie of the fp64 chain read as the chain's: "
+                    f"the second code of its own bracket, under its block scale"
+                )
+            return f"{self._band_line()}; of a pass: the cosine of a dequantised row >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g}){ties}{unheld}"
         return (
             f"{self._band_line()}; of a pass: the cosine of a row of a bf16 output >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g}), the largest "
             f"distance of an element {self.row_distance:.4g}, {self.row_beyond:,} beyond {BLOCK_ABSOLUTE:g} (printed, not gated){unheld}"
@@ -1345,7 +1366,9 @@ class PassTap:
 
     A row-wise block of a pass (``ROW_WISE_BANDS``) is held in two bars beside its band: every row of every bf16 output
     of a call at a cosine above ``BLOCK_COSINE`` against the twin's row (gated), and the largest distance of an
-    element against ``BLOCK_ABSOLUTE`` (printed).
+    element against ``BLOCK_ABSOLUTE`` (printed).  A call that writes 4-bit codes is held at that cosine on the rows
+    its codes stand for (``CODE_ROW_BANDS``), the twin's read through the twin's own bracket where the band's twin
+    keeps one (``TIE_BRACKET_BANDS``).
 
     ``wrote`` keeps, per judged call that writes a pool of pages -- an attention layer in one call, whose twin keeps
     the position, the tokens per sequence and the sequences of the call (``terms``) --, the layer, the cache, and
@@ -1399,7 +1422,7 @@ class PassTap:
             if row.band in ROW_WISE_BANDS:
                 _judge_rows(stats, compared, ref_compared)
             if row.band in CODE_ROW_BANDS:  # no bf16 output: the same bar on the rows the codes of the two stand for
-                _judge_rows(stats, _code_rows(compared), _code_rows(ref_compared))
+                _judge_code_rows(stats, compared, ref_compared, ref)
         finally:  # every bar of the call is judged, or the comparison raised: what the twin kept for it has the rows of the pass
             _release(ref)
         if self.forced != "reference":  # the pass goes on from what the block left; with the reference's, from what the chain left
@@ -1474,6 +1497,47 @@ def _judge_rows(stats: BlockStats, out, ref) -> None:
         stats.row_distance = _largest(stats.row_distance, float(distance.amax()))
         stats.row_beyond += int((distance > BLOCK_ABSOLUTE).sum())
     stats.ok = stats.ok and stats.row_cosine > BLOCK_COSINE and not stats.row_unheld  # False for a NaN
+
+
+def _judge_code_rows(stats: BlockStats, out, ref, twin) -> None:
+    """The cosine bar of a pass on a call that writes 4-bit codes with their block scales and no bf16 output
+    (``CODE_ROW_BANDS``): the rows the codes of ``out`` stand for against the rows the twin's stand for (``_code_rows``,
+    ``_judge_rows``).  In a band of ``TIE_BRACKET_BANDS`` the twin's codes are read through the twin's own bracket first
+    (``_at_ties``); in every other band they are the bytes the twin returned."""
+    if stats.band in TIE_BRACKET_BANDS:
+        ref = _at_ties(stats, out, ref, twin)
+    _judge_rows(stats, _code_rows(out), _code_rows(ref))
+
+
+def _at_ties(stats: BlockStats, out, ref, twin) -> tuple:
+    """The twin's packed codes and block scales of a call as the cosine bar of a pass reads them where the twin lists two
+    codes for an element (``TIE_BRACKET_BANDS``).  ``twin.second_code`` is, per element, the second code of the twin's
+    bracket under the block scales the twin returned; the twin returned the first, and where its scaled value is not
+    within the encode scale's bound of a rounding midpoint the two are one code.  An element stands at the code of
+    ``out`` where all three hold: that code is the twin's second code, the twin returned another one, and the
+    element's block has the twin's scale byte in ``out``.  Such codes are counted (``row_ties``), call by call of a
+    pass.  Every other element stands at the code the twin returned -- under the twin's block scales, whatever
+    ``out`` holds in their place: a code
+    outside the bracket is held to that code, and so is every code of a block whose scale byte is not the twin's --
+    under another scale the same nibble is another value.  A call without such an element is handed the twin's bytes
+    themselves, so its figure is the one of the bytes alone.  So are a twin that keeps no second code and outputs
+    that are not two pairs of one shape: the band has failed such a call."""
+    from .weights import BLOCK
+
+    second = getattr(twin, "second_code", None)
+    if second is None or len(out) != 2 or len(ref) != 2 or any(o.shape != r.shape or o.dtype != r.dtype for o, r in zip(out, ref)):
+        return ref
+    (packed, scales), (ref_packed, ref_scales) = out, ref
+    if packed.dim() != 2 or scales.dim() != 2 or tuple(second.shape) != (packed.shape[0], 2 * packed.shape[1]) or second.shape[1] != BLOCK * scales.shape[1]:
+        return ref
+    codes, first = (torch.stack((p & 0xF, p >> 4), dim=-1).flatten(-2) for p in (packed, ref_packed))  # one code per element, the even element first
+    taken = (codes == second) & (codes != first) & (scales == ref_scales).repeat_interleave(BLOCK, dim=-1)
+    count = int(taken.sum())
+    if not count:
+        return ref
+    stats.row_ties += count
+    read = torch.where(taken, codes, first)
+    return (read[..., 0::2] | (read[..., 1::2] << 4), ref_scales)
 
 
 def _code_rows(out) -> tuple:

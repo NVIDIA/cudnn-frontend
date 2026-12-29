@@ -41,6 +41,11 @@ is the text of the first count, and the report of a later count says whether its
 Token choice is always greedy, and a run says so beside the checkpoint's own generation settings.  There is no socket
 and no queue: one process, one fixed set of sequences.
 
+``--benchmark-card FILE --benchmark-cell ID`` makes the run the cell of a benchmark card (``benchmark_card.py``, beside
+this program): the prompts, the count of new tokens, the sampling, the draft tokens and their list are read from the
+card's cell and from nowhere else, a flag that would name one of them is a usage error, and every result file of the
+run names the card and the cell by a digest -- a run without the two flags writes ``"benchmark_card": null``.
+
     python samples/models/run.py
     python samples/models/run.py --sequences 4 --layers 4
     python samples/models/run.py --no-capture             # the same stack, every block launched from Python
@@ -52,6 +57,8 @@ and no queue: one process, one fixed set of sequences.
     python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --prompt "Why is the sky blue?" --max-tokens 256
     python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --messages request.json > answer.txt
     python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --messages - < request.json 2> report.txt
+    python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --benchmark-card samples/models/benchmark_card_example.json \
+        --benchmark-cell plain --dump-tokens ids.json
 
 The stack is never chosen by what is installed.  ``native`` runs every block on a kernel that works on the stored
 weights: seven entries of cuDNN Frontend and four calls of FlashInfer, each in the form its row of the provider table
@@ -266,6 +273,30 @@ def _seeded_messages(sequence: int) -> list:
     return [{"role": "user", "content": "count"}, {"role": "assistant", "content": str(sequence % 10)}]
 
 
+def _requests(args, name: str) -> list:
+    """The requests of a run with a checkpoint, in the order they run: the one place both kinds of run, and the
+    performance mode of each, take their prompts from.  With ``--benchmark-card`` they are the prompts of the card's
+    cell and nothing else (``run_options._card_arguments`` refused ``--prompt`` and ``--messages`` beside it); else every
+    ``--prompt``, then every ``--messages`` file, or the default prompt.  ``name`` is the checkpoint directory's own
+    name, which a request body's ``model`` is compared with."""
+    if args.benchmark is not None:
+        return args.benchmark.requests(serving_options.parse_request, name)
+    requests = [serving_options.prompt_request(prompt, f"--prompt {n + 1}") for n, prompt in enumerate(args.prompt)]
+    requests += [serving_options.read_request(path, name) for path in args.messages]
+    return requests or [serving_options.prompt_request(DEFAULT_PROMPT, "the default prompt")]
+
+
+def _card_result(args, outcome, new_ids, end_ids, sequences):
+    """The ``benchmark_card`` field of what a run writes: ``None`` for a run without a card; the field of the report of
+    the performance mode where the mode made one; else the identity, the prompts as run and the stop read from the new
+    ids of every prompt (``new_ids``, in the cell's order), with the sequence counts of the run as run (``sequences``)."""
+    if args.benchmark is None:
+        return None
+    if outcome is not None and outcome.data is not None:
+        return outcome.data["benchmark_card"]
+    return args.benchmark.result(new_ids, end_ids, sequences)
+
+
 def _perf_longest(args) -> tuple:
     """``(forced steps, flag, name)`` of the longest request of a run of the performance mode.  The checked request and
     every timed request run ``--perf-steps`` forced steps behind the first new token and the traced request at most as
@@ -287,14 +318,20 @@ def _perf_limit(args, request, prompt_tokens: int) -> list:
     """The longest request of a run of the performance mode (``_perf_longest``) -- the prompt, the first new token and that
     request's forced steps -- held against ``--max-model-len`` in the mode's own words (``ValueError``: which request is
     the longest, and every count to take lower).  Returns the line a run prints for a request body whose own limit does
-    not apply, in a list, or no line."""
+    not apply, in a list, or no line.  Of a run of a benchmark card the steps of a timed request are the cell's count
+    less one, which ``--perf-steps`` does not name beside a card: the sentence names the cell, and offers a lower
+    ``--perf-warmup`` where that alone fits the run and the context length otherwise."""
     steps, flag, longest = _perf_longest(args)
     room = args.max_model_len - prompt_tokens - 1
     if room < steps:
         over = [name for name, count in (("--perf-steps", args.perf_steps), ("--perf-warmup", args.perf_warmup)) if count > room]
         fewer = f"take {' and '.join(over)} {room:,} or fewer, or " if room >= 2 else ""  # a timed request has at least 2 steps
+        counted = f"{flag} {steps:,}"
+        if args.benchmark is not None:  # the cell names the count: no flag lowers it
+            fewer = "" if "--perf-steps" in over else fewer
+            counted = counted if flag == "--perf-warmup" else f"the {steps:,} steps behind it of the cell's {steps + 1:,} new tokens"
         raise ValueError(
-            f"{request.shown}: {prompt_tokens:,} prompt tokens, the first new token and {flag} {steps:,} ({longest}, the longest request of "
+            f"{request.shown}: {prompt_tokens:,} prompt tokens, the first new token and {counted} ({longest}, the longest request of "
             f"this run) are {prompt_tokens + 1 + steps:,} positions and --max-model-len is {args.max_model_len:,}; {fewer}raise --max-model-len"
         )
     beside = f"does not apply beside --perf, which decodes --perf-steps {args.perf_steps:,} forced steps behind the first new token"
@@ -476,9 +513,7 @@ def _plain_run(args) -> int:
             name = os.path.basename(os.path.normpath(args.model)) or "."
             if "-" in args.messages:  # said before a read that waits for whoever writes to standard input
                 _say(f"{TAG} --messages -: reading the request from standard input", flush=True)
-            requests = [serving_options.prompt_request(prompt, f"--prompt {n + 1}") for n, prompt in enumerate(args.prompt)]
-            requests += [serving_options.read_request(path, name) for path in args.messages]
-            requests = requests or [serving_options.prompt_request(DEFAULT_PROMPT, "the default prompt")]
+            requests = _requests(args, name)
             described = time.perf_counter() - describing
         else:
             model = QwenDense.reduced(layers=args.layers)
@@ -497,6 +532,8 @@ def _plain_run(args) -> int:
     if real:
         _say(f"{TAG} {text.name}")
         _say(f"{TAG} {serving_options.greedy_line(text.generation_defaults)}")
+        if args.benchmark is not None:  # the benchmark this run is: the card and the cell by their digests
+            _say(f"{TAG} {args.benchmark.line()}")
         for request in requests:  # a request body: every field of it, answered
             if request.line():
                 _say(f"{TAG} {request.line()}")
@@ -509,7 +546,8 @@ def _plain_run(args) -> int:
                 _say(f"{TAG} {note}")
             return model_samples.StopRule(text.eos_ids, max_new_tokens=args.force_tokens, force_tokens=args.force_tokens)
         flag = args.max_new_tokens if args.limit_given else None
-        limit, note = serving_options.new_tokens(request, prompt_tokens, args.max_model_len, flag, args.force_tokens, args.limit_flag)
+        of_cell = args.benchmark is not None  # the forced count is the cell's: an error names the cell, not a flag the card refuses
+        limit, note = serving_options.new_tokens(request, prompt_tokens, args.max_model_len, flag, args.force_tokens, args.limit_flag, of_cell=of_cell)
         if note:
             _say(f"{TAG} {note}")
         return model_samples.StopRule(text.eos_ids, max_new_tokens=limit, force_tokens=args.force_tokens)
@@ -525,6 +563,8 @@ def _plain_run(args) -> int:
             seconds = {"render": tokenize - render, "tokenize": time.perf_counter() - tokenize}
             if not int(ids.numel()):  # before the plan and the load, not as an exception of the loop after both
                 raise ValueError(f"{request.shown}: the checkpoint's chat template and tokenizer turn it into no token; there is nothing to decode from")
+            if args.benchmark is not None:  # the ids the cell's prompt became: kept for the results, held against a digest the card pins
+                args.benchmark.ran(len(sets), ids.tolist(), request.options)
             again = []  # the same two calls repeated: the first call of a process pays for caches the libraries build
             for _ in range(3):
                 render = time.perf_counter()
@@ -648,6 +688,12 @@ def _plain_run(args) -> int:
         tokens = int(runs[0][1][0][0][0].numel())
         # on route prompt-pass: the parts the prompt of every request is fed in
         _say(f"{TAG} {protocol.line(tokens, replayed and not first.recordable(), first.prompt_parts(tokens))}")
+        if args.benchmark is not None and len(requests) > 1:  # a cell of several prompts: what the mode times beside the first one
+            _say(
+                f"{TAG} performance mode on a benchmark card: every prompt of the cell is a timed request once a round, {len(requests)} prompts x "
+                f"{protocol.requests} round{'s' if protocol.requests != 1 else ''} (--perf-requests); the checked request, the warm-up request "
+                "and the traced request are the first prompt's, and the counts of the line above are that prompt's"
+            )
         observer = perf.observe.Observer(device, args.perf_clock_lock)  # the GPU and the host before the load: the driver is asked, nothing is set
         observer.read("before the load")
 
@@ -666,7 +712,8 @@ def _plain_run(args) -> int:
         _say(f"{TAG} {_launch_line(session, args)}")
         if session.check_kernels:  # second part: what the entries, now built, state about their launches
             _say(census.stated(session.plan))
-        for index, (prompts, seconds, rule) in enumerate(prompt_sets):
+        # the performance mode makes its requests itself: it is handed the first prompt, and of a benchmark card the others to time
+        for index, (prompts, seconds, rule) in enumerate(prompt_sets[:1] if args.perf else prompt_sets):
             if index:  # a session keeps nothing between two prompt sets
                 _say()
                 session.reset(fresh=True)
@@ -678,16 +725,21 @@ def _plain_run(args) -> int:
             session.report().text_path.update(seconds)
             if args.perf:  # the performance mode: its requests, its checks and its report in the place of the plain loop
 
-                def tokenize(sequences=session.sequences):
+                def text_path(request, sequences=session.sequences):
                     """The text path of a request: render and tokenize, one prompt per sequence."""
-                    if not real:
-                        return [text.encode(text.render_chat(_seeded_messages(s), add_generation_prompt=False)) for s in range(sequences)]
-                    return [text.encode(text.render_chat(requests[0].messages, requests[0].tools, **requests[0].options))] * sequences
 
+                    def tokenize():
+                        if not real:
+                            return [text.encode(text.render_chat(_seeded_messages(s), add_generation_prompt=False)) for s in range(sequences)]
+                        return [text.encode(text.render_chat(request.messages, request.tools, **request.options))] * sequences
+
+                    return tokenize
+
+                card = args.benchmark  # of a run of a benchmark card: the cell's other prompts are timed too, and the report names the cell
                 outcome = perf.run(
                     session,
                     text,
-                    tokenize,
+                    text_path(requests[0] if real else None),
                     protocol,
                     _say,
                     name=name if real else f"{model.name}, reduced model",
@@ -702,6 +754,10 @@ def _plain_run(args) -> int:
                     text_path=seconds,
                     observer=observer,
                     pass_tokens=pass_tokens,
+                    further=[text_path(request) for request in requests[1:]] if card is not None else (),
+                    # every request renders and tokenizes for itself: the mode holds what each made against the ids the card recorded above
+                    prompt_ids=None if card is None else [ids.tolist() for ids, _, _ in sets],
+                    card=None if card is None else (lambda rounds, missing: card.timed_result(rounds, text.eos_ids, missing, [session.sequences])),
                 )
                 ok, blocks_judged, produced = outcome.passed, outcome.judged, outcome.produced
             else:
@@ -762,8 +818,12 @@ def _plain_run(args) -> int:
         unwritten.append(f"the generated text could not be written to {sink.name}: {sink.error}")
     if outcome is not None and outcome.unwritten:  # the report file of the performance mode
         unwritten.append(outcome.unwritten)
+    # of a run of a benchmark card: what names the benchmark in a result, the prompts as run and the stop read from their new ids
+    block = _card_result(args, outcome, [run["ids"][0] for run in dumped[: len(sets)]], getattr(text, "eos_ids", ()), args.sequences)
+    if block is not None and (outcome is None or outcome.data is None):  # the report of the performance mode has said it
+        _say("\n".join(f"{TAG} benchmark card: {line}" for line in block["lines"]))
     if args.dump_tokens is not None:
-        error = _dump(args.dump_tokens, args.stack, dumped)
+        error = _dump(args.dump_tokens, args.stack, dumped, benchmark_card=block)
         if error:
             unwritten.append(error)
         else:
@@ -1096,9 +1156,7 @@ def _draft_run(args) -> int:
             drafter = QwenDenseDrafter.describe(checkpoint, model, draft_vocab=args.draft_vocab)
             if "-" in args.messages:  # said before a read that waits for whoever writes to standard input
                 _say(f"{DRAFT_TAG} --messages -: reading the request from standard input", flush=True)
-            requests = [serving_options.prompt_request(prompt, f"--prompt {n + 1}") for n, prompt in enumerate(args.prompt)]
-            requests += [serving_options.read_request(path, name) for path in args.messages]
-            requests = requests or [serving_options.prompt_request(DEFAULT_PROMPT, "the default prompt")]
+            requests = _requests(args, name)
             described = time.perf_counter() - describing
         else:
             model = QwenDense.reduced(layers=args.layers)
@@ -1124,6 +1182,8 @@ def _draft_run(args) -> int:
     if real:
         _say(f"{DRAFT_TAG} {text.name}")
         _say(f"{DRAFT_TAG} {serving_options.greedy_line(text.generation_defaults)}")
+        if args.benchmark is not None:  # the benchmark this run is: the card and the cell by their digests
+            _say(f"{DRAFT_TAG} {args.benchmark.line()}")
         for request in requests:  # a request body: every field of it, answered
             if request.line():
                 _say(f"{DRAFT_TAG} {request.line()}")
@@ -1144,11 +1204,14 @@ def _draft_run(args) -> int:
             seconds = {"render": tokenize - render, "tokenize": time.perf_counter() - tokenize}
             if not int(ids.numel()):
                 raise ValueError(f"{request.shown}: the checkpoint's chat template and tokenizer turn it into no token; there is nothing to decode from")
+            if args.benchmark is not None:  # the ids the cell's prompt became: kept for the results, held against a digest the card pins
+                args.benchmark.ran(len(sets), ids.tolist(), request.options)
             flag = args.max_new_tokens if args.limit_given else None
             # a verify step writes a row for every drafted token: the last step of a request writes drafted - 1 rows behind its last new
             # token, and the limit of new tokens is held against the context length together with them
+            of_cell = args.benchmark is not None  # the forced count is the cell's: an error names the cell, not a flag the card refuses
             limit, note = serving_options.new_tokens(
-                request, int(ids.numel()), args.max_model_len, flag, args.force_tokens, args.limit_flag, reserve=drafted - 1
+                request, int(ids.numel()), args.max_model_len, flag, args.force_tokens, args.limit_flag, reserve=drafted - 1, of_cell=of_cell
             )
             if note:
                 _say(f"{DRAFT_TAG} {note}")
@@ -1271,7 +1334,9 @@ def _draft_run(args) -> int:
     sink = serving_options.TextSink(args.text_out, streamed=not args.no_stream and not args.perf)  # the mode writes the text once, behind its report
     vocab = model.geometry.vocab
     outcome = None  # of the performance mode
-    for index, (prompt, seconds, rule) in enumerate(sets):
+    card = args.benchmark  # of a run of a benchmark card: the mode times the cell's other prompts too, and every result names the cell
+    # the performance mode makes its requests itself: it is handed the first prompt, and of a benchmark card the others to time
+    for index, (prompt, seconds, rule) in enumerate(sets[:1] if args.perf else sets):
         if index:  # a session keeps nothing between two prompts
             _say()
             session.reset(fresh=True)
@@ -1316,6 +1381,8 @@ def _draft_run(args) -> int:
                 observer=observer,
                 sink=sink,
                 text=owed[0] if owed else None,
+                further=[ids for ids, _, _ in sets[1:]] if card is not None else (),
+                card=None if card is None else (lambda rounds, missing: card.timed_result(rounds, text.eos_ids, missing)),
             )
             ok = outcome.passed
         passed, judged = passed and ok, judged + blocks_judged
@@ -1361,8 +1428,12 @@ def _draft_run(args) -> int:
         unwritten.append(outcome.unwritten)
     if sink.error:  # the reader of standard output went away, or the file of --text-out stopped taking text
         unwritten.append(f"the generated text could not be written to {sink.name}: {sink.error}")
+    # of a run of a benchmark card: what names the benchmark in a result, the prompts as run and the stop read from their new ids
+    block = _card_result(args, outcome, [run["ids"][0] for run in dumped], getattr(text, "eos_ids", ()), [1])  # such a run is one sequence
+    if block is not None and (outcome is None or outcome.data is None):  # the report of the performance mode has said it
+        _say("\n".join(f"{DRAFT_TAG} benchmark card: {line}" for line in block["lines"]))
     if args.dump_tokens is not None:
-        error = _dump(args.dump_tokens, args.stack, dumped, sample=DRAFT_SAMPLE, draft_tokens=drafted)
+        error = _dump(args.dump_tokens, args.stack, dumped, sample=DRAFT_SAMPLE, draft_tokens=drafted, benchmark_card=block)
         if error:
             unwritten.append(error)
         else:

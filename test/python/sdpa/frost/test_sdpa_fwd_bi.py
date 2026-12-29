@@ -4416,6 +4416,23 @@ def test_fixup_never_reads_a_dead_slot_after_the_last_live_one(d, n, hinted):
     assert torch.equal(outs[0][1], outs[1][1]), "Stats bytes depend on a dead slot after the last live one"
 
 
+@pytest.mark.L0
+def test_fixup_compiles_a_portable_entry(monkeypatch, tmp_path):
+    """The ordered fixup's cached object depends on no SM count, L2 or part name: it lands under a portable environment, so
+    a compiled-kernel bundle built on one part serves every part of the compute capability."""
+    import json
+
+    from cudnn.frost import compiled_cache
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
+
+    monkeypatch.setattr(compiled_cache, "_dir_override", tmp_path)
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "0")
+    bi_fixup.compile_ptr(dtype_o="bf16", d_v=128, has_lse=True, ascending=_SM != 90)
+    manifests = list(tmp_path.rglob("manifest.json"))
+    assert manifests, "the fixup wrote no compiled-cache entry"
+    assert {json.loads(m.read_text()).get("tier") for m in manifests} == {"portable"}
+
+
 _SWAP_PDL_PROBE = """
 import os
 os.environ["CUDNN_FRONTEND_ENABLE_FROST_ENGINES"] = "1"

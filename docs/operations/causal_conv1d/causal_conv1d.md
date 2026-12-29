@@ -19,6 +19,36 @@ its `transpose(1, 2)` view. The public shape stays `[B, D, T]`, while the
 current native implementation receives the original contiguous storage
 without a copy.
 
+The token rows may also stand at a pitch inside a wider buffer: `x` is then the
+`transpose(1, 2)` view of `buffer[B, T, P][:, :, :D]`, where `P > D` is the
+number of elements from one token row to the next. The optimized inference
+route reads such rows where they are when
+
+- the channel stride is one, `T > 1`, and every token row, across batch rows as
+  well, starts `P` elements after the row before it (the batch axis steps
+  `T * P`);
+- `P` is a multiple of eight elements and the first row is 16-byte aligned; and
+- the device runs the vector schedule: compute capability 10.0, 10.3, 10.7,
+  11.0, 12.0, or 12.1 with `D` divisible by eight.
+
+The result is a dense tensor of the call (`[B, D, T]` over contiguous
+`[B, T, D]` storage), produced without a copy before or after the convolution;
+the wider buffer is left as it is. The pitch is part of the compiled plan, so
+each distinct pitch compiles once. Rows at a pitch are served for inference
+only. A call that needs gradients, and every other non-contiguous layout, is
+not taken by the optimized route: a stateful or packed call then declines with
+`NotImplementedError`, and a plain call uses the cuDNN library's primitive.
+That primitive takes activations, filter and bias of one dtype, so a plain call
+with BF16 activations and an FP32 filter has no route left and declines with
+`NotImplementedError` as well.
+
+The optimized route reads and writes storage. A lazy negative view
+(`Tensor.is_neg()`) stores the negation of its values behind the layout of the
+tensor it views, and a zero tensor (`Tensor._is_zerotensor()`) has a layout and
+no storage. A call whose `x`, `weight`, `bias` or `cu_seqlens` is one of the
+two is not taken by the optimized route either, contiguous or at a pitch: it is
+served or declined as described above.
+
 ```python
 from cudnn.ops import causal_conv1d
 
@@ -45,7 +75,11 @@ The current optimized route covers dense and `cu_seqlens`-packed BF16-activation
 width-four SiLU forward and backward, including mathematical `W - 1` initial
 and final state. Weights may be BF16, or FP32 without bias (BF16 activations
 with an FP32 depthwise filter); the FP32-weight epilogue is only tested without
-bias, so an FP32 weight with bias declines explicitly. The implementation adapts
+bias, so an FP32 weight with bias declines explicitly. BF16 activations with an
+FP32 filter are served by the optimized route only: the cuDNN library's
+primitive takes one dtype for activations, filter and bias. Wherever the
+optimized route is not taken, such a call declines with `NotImplementedError`,
+plain, stateful or packed. The implementation adapts
 state to a private full-width buffer without exposing its storage or layout.
 `seq_idx` remains reserved and declines explicitly until a matching backend
 exists.
@@ -55,7 +89,8 @@ The optimized route runs on compute capabilities 8.0, 8.6, 8.7, 8.9, 9.0,
 its own target, so there the route additionally needs a CuTe DSL build that
 names that target and binds a CUDA 13.4 or newer compiler; without one the
 route is not taken (a stateful or packed call then declines with
-`NotImplementedError`, and a plain call uses the cuDNN library's primitive).
+`NotImplementedError`, and a plain call uses the cuDNN library's primitive, or
+declines likewise when its filter is FP32 with BF16 activations).
 When the loaded cuDNN library reports that it does not support a call on the
 device (a status of its `NOT_SUPPORTED` family), `cudnn.ops.causal_conv1d`
 raises `NotImplementedError` naming the compute capability and the status;
