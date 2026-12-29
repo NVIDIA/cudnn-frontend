@@ -52,6 +52,8 @@ set_convolution_mode(ConvolutionMode_t mode_)
 
 The symmetric-padding overload accepts `padding` in place of `pre_padding` and `post_padding`.
 
+**Known issue (forward, int8 and FP8):** `KERNEL_CFG` 26 to 31 of the cuDNN engines 71 (int8) and 7 (FP8) return a wrong `Y`, without an error, when the channel axis of the image or the filter is not the innermost one ([#3001](https://github.com/NVIDIA/cudnn-frontend/issues/3001)). All six were seen in cuDNN 9.29, 26 also in 9.21 to 9.28; FP8 E5M2 was not measured. The heuristics can list one of them first, in 2D and 3D. The Python graph does not offer them for such operands, unless it also holds an operation of another engine family such as a matmul. It takes another plan of the heuristics, until `CHANNELS_LAST_ONLY_FIXED_IN` in `cudnn/conv/frost/backend_guard.py` names a cuDNN with the fix. Stride overrides at execute are not checked. A backend plan serialized by an older frontend is not checked: discard it and build it again. The C++ API is not covered: pass channels-last operands there.
+
 ## CuTe DSL Fused Conv3D + Post-Operations
 
 The experimental direct Python APIs `Conv3dRmsNormSiluSm100` and
