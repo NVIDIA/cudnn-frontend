@@ -313,6 +313,15 @@ def _causal_conv1d_row_pitch(x_btd: Tensor) -> Optional[int]:
     return pitch
 
 
+def _refuse_lazy_se_operands(**operands: Optional[Tensor]) -> None:
+    """SE kernels read raw storage, so a lazily negated view or a zero tensor would be misread; name the first one."""
+
+    for name, tensor in operands.items():
+        if _has_lazy_operand(tensor):
+            kind = "a lazily negated view" if tensor.is_neg() else "a zero tensor"
+            raise NotImplementedError(f"SE causal_conv1d: {name} is {kind}; call resolve_neg() or pass a materialized tensor")
+
+
 def _has_lazy_operand(*tensors: Optional[Tensor]) -> bool:
     """Whether an operand is one PyTorch keeps lazy, which a route that hands a kernel storage must turn away.
 
@@ -918,7 +927,12 @@ def _try_causal_conv1d_se_dense(x: Tensor, weight: Tensor, bias: Optional[Tensor
         from cudnn.causal_conv1d_se.runtime import QUALIFIED_CAPABILITIES
     except ImportError:
         return None
-    # Checked here because under torch.compile the kernel's own device check runs only at execution.
+    # Checked here because under torch.compile the kernel's own DSL and device checks run only at execution.
+    from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
+
+    installed, version = cutedsl_state()
+    if not installed or cutedsl_too_old(version):
+        return None
     qualified = dense.DENSE_CAPABILITIES if dense._tuned(x, weight, bias, activation) else QUALIFIED_CAPABILITIES
     capability = torch.cuda.get_device_capability(x.device)
     if capability not in qualified:
@@ -1097,6 +1111,7 @@ def causal_conv1d(
         )
         if seq_idx is not None:
             raise NotImplementedError("SE causal_conv1d does not implement seq_idx")
+        _refuse_lazy_se_operands(x=x, weight=weight, bias=bias, cu_seqlens=cu_seqlens, initial_states=initial_states, final_states_out=final_states_out)
         from cudnn.causal_conv1d_se.api import causal_conv1d as se_causal_conv1d
 
         result = se_causal_conv1d(x, weight, bias, normalized_activation, cu_seqlens, initial_states, return_final_states, final_states_out)
@@ -1692,6 +1707,7 @@ def b2b_causal_conv1d(
     if backend not in ("auto", "se"):
         raise ValueError("backend must be 'auto' or 'se'")
     if backend == "se":
+        _refuse_lazy_se_operands(x=x, weights_proj=weights_proj, weights_mixer=weights_mixer, skip_bias=skip_bias)
         from cudnn.causal_conv1d_se.b2b import b2b_causal_conv1d as se_b2b_causal_conv1d
 
         return se_b2b_causal_conv1d(x, weights_proj, weights_mixer, skip_bias)
