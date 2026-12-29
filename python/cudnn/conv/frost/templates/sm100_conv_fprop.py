@@ -5,9 +5,10 @@
 #
 # Maps a 3D convolution onto an implicit GEMM: M_gemm = N*Z*P*Q, N_gemm = K,
 # K_gemm = T*R*S*C. Warp-specialized with explicit roles (1 TMA producer warp,
-# 1 MMA consumer warp, 4 epilogue warps), mbarrier-based producer/consumer
-# synchronization, and a tcgen05.mma + tcgen05.commit handshake for the TMEM
-# accumulator.
+# 1 MMA consumer warp, 4 epilogue warps, plus an optional epilogue C-source
+# TMA load warp when runtime beta is compiled in), mbarrier-based
+# producer/consumer synchronization, and a tcgen05.mma + tcgen05.commit
+# handshake for the TMEM accumulator.
 #
 # The producer uses C -> S -> R -> T for all shapes solely to avoid a separate
 # traversal ordering branch for C=96, K=96. No speedup is observed over
@@ -30,7 +31,7 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Literal, Tuple, Type
+from typing import Literal, Optional, Tuple, Type
 
 import cutlass
 from cutlass.experimental import primitives as prims
@@ -83,6 +84,7 @@ def _kernel(
     num_ab_stage: cutlass.Constexpr[int],
     num_acc_stage: cutlass.Constexpr[int],
     num_c_stage: cutlass.Constexpr[int],
+    num_input_c_stage: cutlass.Constexpr[int],
     use_2cta_instrs: cutlass.Constexpr[bool],
     ab_dtype: cutlass.Constexpr[Type[Numeric]],
     c_dtype: cutlass.Constexpr[Type[Numeric]],
@@ -101,11 +103,16 @@ def _kernel(
     tma_a_desc: cutlass.GridConstant[cuda.TensorMap],
     tma_b_desc: cutlass.GridConstant[cuda.TensorMap],
     tma_c_desc: cutlass.GridConstant[cuda.TensorMap],
+    tma_c_src_desc: Optional[cutlass.GridConstant[cuda.TensorMap]],
     epilogue_op: cutlass.Constexpr,
     padded_plane_flags,
     release_arg: cutlass.Int32,
     # Optional FP32 scale on the accumulator (cuDNN's alpha); None compiles no scaling.
     alpha,
+    # Optional FP32 scale on the source tensor added before the activation
+    # (cuDNN's beta); None compiles no source load/blend and omits warp 6.
+    # Runtime beta == 0 skips loading and blending the source.
+    beta,
 ) -> None:
     """Implicit-GEMM fprop kernel: TMA load + tcgen05 MMA + TMA store."""
 
@@ -120,6 +127,9 @@ def _kernel(
     cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
     is_elected = prims.elect_sync()
 
+    flag_word0 = None
+    flag_word1 = None
+    flag_word2 = None
     if cutlass.const_expr(first_filter_t == 2):
         # Cache all 96 exception bits once per warp, before the persistent loop.
         flag_word0 = cute.arch.vote_ballot_sync(padded_plane_flags[tidx % 32] != 0)
@@ -149,17 +159,29 @@ def _kernel(
         # None selects the CTA_1 no-multicast commit path (arrive on own mbar).
         _commit_mask = None
 
-    # Warp role assignment: epilogue 0-3, MMA 4, TMA producer 5.
+    # Warp role assignment: epilogue 0-3, MMA 4, TMA producer 5,
+    # optional epilogue C-load 6 (launched only when beta is compiled in).
     epilogue_warp_ids = (0, 1, 2, 3)
     mma_warp_id = 4
     tma_warp_id = 5
+    epi_load_warp_id = 6
 
-    # Prefetch the three TMA descriptors from the MMA warp; the descriptor cache
-    # is shared across the cluster.
+    # beta == 0 must not read the source: cuDNN allows it to hold anything.
+    use_beta = beta is not None
+    c_src_active = False
+    if cutlass.const_expr(use_beta):
+        c_src_active = beta != cutlass.Float32(0.0)
+
+    # Prefetch the TMA descriptors; the descriptor cache is shared across the
+    # cluster. The epilogue C-source descriptor is prefetched only when beta != 0.
     if warp_idx == mma_warp_id:
         prims.prefetch_tensormap(tma_a_desc.get_ptr())
         prims.prefetch_tensormap(tma_b_desc.get_ptr())
         prims.prefetch_tensormap(tma_c_desc.get_ptr())
+    if cutlass.const_expr(use_beta):
+        if warp_idx == epi_load_warp_id:
+            if c_src_active:
+                prims.prefetch_tensormap(tma_c_src_desc.get_ptr())
 
     # ===== Shared memory: data tiles + mbarriers + cluster init =====
     #
@@ -171,16 +193,28 @@ def _kernel(
     # Layout: mbarriers first (Int64 each):
     #   - ab_full / ab_empty (one per AB pipeline stage)
     #   - acc_full / acc_empty (one per accumulator stage)
+    #   - c_in_full / c_in_empty (one per epilogue input-C stage, when beta is used)
     #   - tmem_dealloc_mbar (single, for the tcgen05 dealloc handshake)
     # then the TMEM holding slot (Int32, where tcgen05_alloc writes the TMEM
-    # ptr), then the A/B/C data tiles as Int8 byte arrays sized
+    # ptr), then the A/B/C/C_in data tiles as Int8/c_dtype arrays sized
     # num_bytes * num_stage. cutlass.Array offsets an element/byte view with
     # ``.subview(n)`` and hands out a raw Pointer with ``.data_ptr(n)`` (the
     # latter is masked for bit-24 CTA_2 routing).
+    #
+    # Rule 11 release ordering for sC_in (refilled by async-proxy TMA loads):
+    # every epilogue warp blends sC_in into t2r_rmem, stores the blended result
+    # to sC (store_swizzled), issues fence.proxy.async.shared::cta, and
+    # synchronizes at epilog_sync_bar_id before warp 0's elected lane arrives on
+    # c_in_empty_mbar_ptr.
     ab_full_mbar_ptr = cutlass.Array(cutlass.Int64, num_ab_stage, space=cutlass.AddressSpace.smem)
     ab_empty_mbar_ptr = cutlass.Array(cutlass.Int64, num_ab_stage, space=cutlass.AddressSpace.smem)
     acc_full_mbar_ptr = cutlass.Array(cutlass.Int64, num_acc_stage, space=cutlass.AddressSpace.smem)
     acc_empty_mbar_ptr = cutlass.Array(cutlass.Int64, num_acc_stage, space=cutlass.AddressSpace.smem)
+    c_in_full_mbar_ptr = None
+    c_in_empty_mbar_ptr = None
+    if cutlass.const_expr(num_input_c_stage > 0):
+        c_in_full_mbar_ptr = cutlass.Array(cutlass.Int64, num_input_c_stage, space=cutlass.AddressSpace.smem)
+        c_in_empty_mbar_ptr = cutlass.Array(cutlass.Int64, num_input_c_stage, space=cutlass.AddressSpace.smem)
     tmem_dealloc_mbar_ptr = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem)
     tmem_ptr_i32 = cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem)
 
@@ -223,6 +257,15 @@ def _kernel(
             space=cutlass.AddressSpace.smem,
             alignment=1024,
         )
+    # Epilogue source-C SMEM (filled by epi_load_warp via TMA when beta != 0).
+    sC_in = None
+    if cutlass.const_expr(num_input_c_stage > 0):
+        sC_in = cutlass.Array(
+            c_dtype,
+            (_c_stage_bytes // (c_dtype.width // 8)) * num_input_c_stage,
+            space=cutlass.AddressSpace.smem,
+            alignment=1024,
+        )
 
     # mbarrier_init: one warp / one lane initializes every barrier.
     # arrive_count for acc_empty: every epilogue lane arrives once per subtile
@@ -238,6 +281,10 @@ def _kernel(
             for i in cutlass.range_constexpr(num_ab_stage):
                 prims.mbarrier_init(ab_full_mbar_ptr.subview(i), 1)
                 prims.mbarrier_init(ab_empty_mbar_ptr.subview(i), 1)
+            if cutlass.const_expr(num_input_c_stage > 0):
+                for i in cutlass.range_constexpr(num_input_c_stage):
+                    prims.mbarrier_init(c_in_full_mbar_ptr.subview(i), 1)
+                    prims.mbarrier_init(c_in_empty_mbar_ptr.subview(i), 1)
 
     # Cluster sync sandwich: fence_mbarrier_init publishes the mbarrier_init
     # writes to the cluster; barrier_cluster_arrive_relaxed signals this CTA is
@@ -251,6 +298,8 @@ def _kernel(
     ab_full_phase_bit = 0
     acc_empty_phase_bit = 1
     acc_full_phase_bit = 0
+    c_in_empty_phase_bit = 1
+    c_in_full_phase_bit = 0
 
     # Pre-build the tcgen05 instruction descriptor (constexpr) so MMA / epilogue
     # warps can reference it without recomputing. mma_inst_shape_mnk encodes the
@@ -667,6 +716,7 @@ def _kernel(
         # epilogue subtiles within each tile.
         acc_stage_idx = 0
         epi_stage_idx = 0
+        c_in_stage_idx = 0
         while work_tile.is_valid_tile:
             for output_tile in cutlass.range_constexpr(m_tiles_per_work):
                 current_acc_stage = acc_stage_idx
@@ -796,8 +846,34 @@ def _kernel(
                                 corrected[element] = cutlass.Float32(float("nan"))
                         t2r_rmem = corrected[0:32]
                     if cutlass.const_expr(alpha is not None):
-                        # epilogue_op(alpha * acc): the scale comes before the activation.
+                        # epilogue_op(alpha * acc + beta * source): scaling comes before the activation.
                         t2r_rmem = t2r_rmem * _full_like(t2r_rmem, alpha)
+                    if cutlass.const_expr(use_beta and num_input_c_stage > 0):
+                        if c_src_active:
+                            while not prims.mbarrier_try_wait_parity(
+                                c_in_full_mbar_ptr.subview(c_in_stage_idx),
+                                c_in_full_phase_bit,
+                                time_limit=10000000,
+                            ):
+                                pass
+                            c_in_tile_base = sC_in.subview(c_in_stage_idx * (_c_tile_rows * _epi_subtile_n))
+                            c_sw = _c_smem_swizzle(c_dtype, subtile_n)
+                            vsize = 128 // c_dtype.width
+                            blended = cutlass.Array(cutlass.Float32, t2r_inst_repx)
+                            blended[0:t2r_inst_repx] = t2r_rmem
+                            for j in cutlass.range_constexpr(t2r_inst_repx // vsize):
+                                c_chunk = (
+                                    c_in_tile_base.subview(cutlass.Int32(smem_thread_offset + j * vsize))
+                                    .data_ptr()
+                                    .load_swizzled(
+                                        swizzle=c_sw,
+                                        alignment=16,
+                                        count=vsize,
+                                    )
+                                )
+                                for e in cutlass.range_constexpr(vsize):
+                                    blended[j * vsize + e] = blended[j * vsize + e] + beta * c_chunk[e].to(cutlass.Float32)
+                            t2r_rmem = blended[0:t2r_inst_repx]
                     t2r_rmem = epilogue_op(t2r_rmem)
 
                     # RMEM -> SMEM. Every datapath writes its contiguous per-lane
@@ -810,7 +886,8 @@ def _kernel(
                         swizzle=_c_smem_swizzle(c_dtype, subtile_n),
                     )
 
-                    # Make swizzled SMEM stores visible to the TMA proxy.
+                    # Make swizzled SMEM stores (and any sC_in loads) visible to
+                    # the TMA async proxy before the TMA store and sC_in release.
                     cute.arch.fence_view_async_shared()
                     prims.barrier_cta_sync(epilog_sync_bar_id, thread_count=threads_in_epilogue)
 
@@ -839,10 +916,21 @@ def _kernel(
                                 (k_off, q_out, p_out, z_out, n_out),
                                 mode=prims.TMAStoreMode.IM2COL,
                             )
+                            if cutlass.const_expr(use_beta and num_input_c_stage > 0):
+                                if c_src_active:
+                                    if warp_idx == epilogue_warp_ids[0]:
+                                        prims.mbarrier_arrive(c_in_empty_mbar_ptr.subview(c_in_stage_idx))
                         prims.cp_async_bulk_commit_group()
                         # Keep at most num_c_stage-1 inflight so the next iteration
                         # can reuse a drained SMEM stage.
                         prims.cp_async_bulk_wait_group(num_c_stage - 1, read=True)
+
+                    if cutlass.const_expr(use_beta and num_input_c_stage > 0):
+                        if c_src_active:
+                            c_in_stage_idx += 1
+                            if c_in_stage_idx == num_input_c_stage:
+                                c_in_stage_idx = 0
+                                c_in_full_phase_bit = c_in_full_phase_bit ^ 1
 
                     prims.barrier_cta_sync(epilog_sync_bar_id, thread_count=threads_in_epilogue)
 
@@ -879,6 +967,58 @@ def _kernel(
                     pass
 
             prims.tcgen05_dealloc(tmem_ptr, num_tmem_cols, group=_cta_group)
+
+    # ---- Epilogue C-source TMA load warp (warp 6) ----
+    elif warp_idx == epi_load_warp_id:
+        if cutlass.const_expr(use_beta and num_input_c_stage > 0):
+            if c_src_active:
+                c_in_stage_idx = 0
+                z_divisor, p_divisor, q_divisor = zpq_divisors
+                subtile_n = _epi.subtile_n
+                warp_n_count = _epi.warp_n_count
+                subtile_cnt = (mma_tiler[1] // warp_n_count) // subtile_n
+                while work_tile.is_valid_tile:
+                    cur_tile_coord = work_tile.tile_idx
+                    mma_tile_coord_mnl = (
+                        cur_tile_coord[0] // (2 if use_2cta_instrs else 1),
+                        cur_tile_coord[1],
+                        cur_tile_coord[2],
+                    )
+                    m_off_cta_base = (
+                        mma_tile_coord_mnl[0] * mma_tiler[0] * m_tiles_per_work
+                        + (cta_rank_in_cluster % _atom_thr if use_2cta_instrs else 0) * mma_tiler_per_cta_m
+                    )
+                    k_off_base = mma_tile_coord_mnl[1] * mma_tiler[1]
+                    for output_tile in cutlass.range_constexpr(m_tiles_per_work):
+                        m_off_cta = m_off_cta_base + output_tile * mma_tiler[0]
+                        div, q_out = divmod(m_off_cta, q_divisor)
+                        div, p_out = divmod(div, p_divisor)
+                        n_out, z_out = divmod(div, z_divisor)
+                        for subtile_idx in cutlass.range(subtile_cnt):
+                            mbar_full = c_in_full_mbar_ptr.subview(c_in_stage_idx)
+                            mbar_empty = c_in_empty_mbar_ptr.subview(c_in_stage_idx)
+                            while not prims.mbarrier_try_wait_parity(mbar_empty, c_in_empty_phase_bit, time_limit=10000000):
+                                pass
+                            sC_in_stage = sC_in.subview(c_in_stage_idx * (_c_tile_rows * _epi_subtile_n))
+                            if is_elected:
+                                prims.mbarrier_arrive_expect_tx(mbar_full, _c_stage_bytes)
+                                for band_idx in cutlass.range_constexpr(warp_n_count):
+                                    k_off = k_off_base + band_idx * (mma_tiler[1] // warp_n_count) + subtile_idx * subtile_n
+                                    band_smem_base = sC_in_stage.subview(band_idx * mma_tiler_per_cta_m * subtile_n)
+                                    prims.cp_async_bulk_tensor_shared_cta_global(
+                                        band_smem_base,
+                                        tma_c_src_desc.get_ptr(),
+                                        (k_off, q_out, p_out, z_out, n_out),
+                                        mbar_full,
+                                        [0, 0, 0],
+                                        mode=prims.TMALoadMode.IM2COL,
+                                    )
+                            c_in_stage_idx += 1
+                            if c_in_stage_idx == num_input_c_stage:
+                                c_in_stage_idx = 0
+                                c_in_empty_phase_bit = c_in_empty_phase_bit ^ 1
+                    tile_sched.advance_to_next_work()
+                    work_tile = tile_sched.get_current_work()
 
 
 _kernel.set_name_prefix("cudnn")
@@ -990,13 +1130,14 @@ def _compute_stages(
     c_bytes_per_stage: int,
     smem_capacity: int,
     occupancy: int,
-) -> Tuple[int, int, int]:
-    """Compute the number of (ACC, A/B, C) stages from SMEM-capacity heuristics.
+    num_input_c_stage: int = 0,
+) -> Tuple[int, int, int, int]:
+    """Compute the number of (ACC, A/B, C, input-C) stages from SMEM-capacity heuristics.
 
     Byte sizes per stage are passed in (computed by the caller as
     ``per_cta_M * k_tile * dtype.width // 8``); the remaining SMEM after the
-    mbarrier reserve and the initial C budget is split into A/B stages, then
-    leftover SMEM is folded back into extra C stages.
+    mbarrier reserve and the initial output/input C budgets is split into A/B
+    stages, then leftover SMEM is folded back into extra output C stages.
     """
     # Default ACC stages
     num_acc_stage = 2
@@ -1007,16 +1148,16 @@ def _compute_stages(
     ab_bytes_per_stage = a_bytes_per_stage + b_bytes_per_stage
     mbar_helpers_bytes = 1024
 
-    c_bytes = c_bytes_per_stage * num_c_stage
+    c_bytes = c_bytes_per_stage * (num_c_stage + num_input_c_stage)
 
     # Calculate A/B stages from remaining smem after reserved + initial C bytes.
     num_ab_stage = (smem_capacity // occupancy - (mbar_helpers_bytes + c_bytes)) // ab_bytes_per_stage
 
-    # Refine epilogue stages: add leftover smem to C.
+    # Refine epilogue stages: add leftover smem to output C.
     num_c_stage += (smem_capacity - occupancy * ab_bytes_per_stage * num_ab_stage - occupancy * (mbar_helpers_bytes + c_bytes)) // (
         occupancy * c_bytes_per_stage
     )
-    return num_acc_stage, num_ab_stage, num_c_stage
+    return num_acc_stage, num_ab_stage, num_c_stage, num_input_c_stage
 
 
 class _PersistentConvSetup:
@@ -1066,6 +1207,7 @@ class _PersistentConvSetup:
         self.epilogue_warp_id = (0, 1, 2, 3)
         self.mma_warp_id = 4
         self.tma_warp_id = 5
+        self.epi_load_warp_id = 6
         self.threads_per_cta = 32 * len(
             (
                 self.mma_warp_id,
@@ -1186,7 +1328,13 @@ class _PersistentConvSetup:
                 f"epilogue band(s) of {epi.subtile_n}-column subtiles for {c_dtype}"
             )
 
-    def _stage_counts(self, ab_dtype: Type[Numeric], c_dtype: Type[Numeric], smem_capacity: int) -> Tuple[int, int, int]:
+    def _stage_counts(
+        self,
+        ab_dtype: Type[Numeric],
+        c_dtype: Type[Numeric],
+        smem_capacity: int,
+        num_input_c_stage: int = 0,
+    ) -> Tuple[int, int, int, int]:
         """Derive pipeline stages for this tile and dtype combination."""
         k_tile = self.tile_config.cta_tile_k(ab_dtype.width)
         m_per_cta = self.tile_config.cta_tile_m
@@ -1201,6 +1349,7 @@ class _PersistentConvSetup:
             c_bytes_per_stage,
             smem_capacity,
             self.occupancy,
+            num_input_c_stage=num_input_c_stage,
         )
 
     def can_implement(
@@ -1214,6 +1363,7 @@ class _PersistentConvSetup:
         stride_dhw,
         dilation_dhw,
         filter_trs,
+        has_beta: bool = False,
     ) -> bool:
         """Determine if the given tensor configuration can be implemented."""
         try:
@@ -1221,11 +1371,13 @@ class _PersistentConvSetup:
             # Validate fallback cluster shape (base stores it as cluster_shape_mn)
             self.check_mma_tiler_and_cluster_shape()
             self._check_epilogue_tile(c_dtype)
-            _check_tensor_alignment(ncdhw[1], k, ab_dtype, c_dtype)
-            _num_acc_stage, num_ab_stage, num_c_stage = self._stage_counts(
+            channel_tile = self.tile_config.cta_tile_k(ab_dtype.width)
+            _check_tensor_alignment(ncdhw[1], k, ab_dtype, c_dtype, channel_tile)
+            _num_acc_stage, num_ab_stage, num_c_stage, _num_input_c_stage = self._stage_counts(
                 ab_dtype,
                 c_dtype,
                 cutlass.memory.get_smem_capacity_in_bytes(),
+                num_input_c_stage=2 if has_beta else 0,
             )
             if num_ab_stage < 1 or num_c_stage < 1:
                 raise testing.CantImplementError(
@@ -1281,7 +1433,7 @@ class _PersistentConvSetup:
         if cutlass.const_expr(self.a_dtype != self.b_dtype):
             raise TypeError(f"Type must match: {self.a_dtype} != {self.b_dtype}")
 
-    def _setup_attributes(self):
+    def _setup_attributes(self, num_input_c_stage: int = 0):
         """Set up convolution-input-dependent configuration as plain integers
         (mma shapes, SMEM byte sizes, stage counts, multicast counts). The
         device kernel consumes only these scalars plus the TMA descriptors.
@@ -1308,7 +1460,12 @@ class _PersistentConvSetup:
         self.smem_capacity = cutlass.memory.get_smem_capacity_in_bytes()
 
         # Setup A/B/C stage count in shared memory and ACC stage count in tensor memory
-        self.num_acc_stage, self.num_ab_stage, self.num_c_stage = self._stage_counts(self.a_dtype, self.c_dtype, self.smem_capacity)
+        self.num_acc_stage, self.num_ab_stage, self.num_c_stage, self.num_input_c_stage = self._stage_counts(
+            self.a_dtype,
+            self.c_dtype,
+            self.smem_capacity,
+            num_input_c_stage=num_input_c_stage,
+        )
 
         # SMEM A/B/C layouts are not materialized on the host: the device
         # kernel allocates flat cutlass.Array byte buffers sized from
@@ -1357,25 +1514,51 @@ class _FpropKernel:
         epilogue_op: cutlass.Constexpr = lambda x: x,
         padded_plane_flags=None,
         alpha=None,
+        beta=None,
+        c_input: Optional[cute.Tensor] = None,
     ):
         """Materialise kernel arguments from setup attrs and launch the device kernel.
 
         ``alpha`` is an optional runtime FP32 scale on the accumulator, applied
         before ``epilogue_op``. Leaving it ``None`` compiles the unscaled kernel.
+
+        ``beta`` is an optional runtime FP32 scale on a source tensor added to
+        the scaled accumulator before ``epilogue_op``:
+        ``c = epilogue_op(alpha * acc + beta * source)``. The source is
+        ``c_input`` (same shape, dtype and layout as ``c``) or, when that is
+        ``None``, the previous contents of ``c``. Leaving ``beta`` ``None``
+        compiles out the epilogue-load warp and source SMEM stages; runtime
+        ``beta == 0`` skips reading the source.
         """
         p = self._setup
         # Derive the integer mma/stage/byte config.
         p._setup_conv_input_attrs(a, b, c)
-        p._setup_attributes()
+        has_beta = beta is not None
+        if cutlass.const_expr(not has_beta and c_input is not None):
+            raise ValueError("c_input requires a runtime beta")
+        if cutlass.const_expr(has_beta):
+            c_src = c if cutlass.const_expr(c_input is None) else c_input
+            if cutlass.const_expr(c_src.element_type is not p.c_dtype):
+                raise ValueError(f"beta source dtype {c_src.element_type} must match the output dtype {p.c_dtype}")
+            if cutlass.const_expr(c_src.leading_dim != 4):
+                raise RuntimeError("The layout of c_input is not supported")
+        num_input_c_stage = 2 if cutlass.const_expr(has_beta) else 0
+        p._setup_attributes(num_input_c_stage=num_input_c_stage)
         # Reuse each B tile across four adjacent output-M tiles. Keep four
         # independent accumulators, so every output retains the original C32
         # reduction order. Five AB stages leave room for all four A tiles.
         # This schedule is qualified for the two-CTA C96/K96 BF16 geometry;
         # single-frame outputs and other geometries retain one tile per work.
         m_tiles_per_work = self._m_tiles_per_work
+        num_ab_stage = p.num_ab_stage
+        num_acc_stage = p.num_acc_stage
+        num_c_stage = p.num_c_stage
         if cutlass.const_expr(m_tiles_per_work == 4):
-            p.num_ab_stage = 5
-            p.num_acc_stage = 4
+            num_ab_stage = 5
+            num_acc_stage = 4
+            if cutlass.const_expr(num_input_c_stage > 0):
+                num_c_stage = 2
+        threads_per_cta = p.threads_per_cta + (32 if cutlass.const_expr(has_beta) else 0)
 
         # Host TMA descriptors, built directly from the raw input tensors via
         # cuda.create_tensor_map_*.
@@ -1452,6 +1635,20 @@ class _FpropKernel:
             stride_order=(4, 3, 2, 1, 0),
             swizzle=c_swizzle,
         )
+        if cutlass.const_expr(not has_beta):
+            tma_c_src_desc = None
+        elif cutlass.const_expr(c_input is None):
+            tma_c_src_desc = tma_c_desc
+        else:
+            tma_c_src_desc = cuda.create_tensor_map_im2col_from_view(
+                c_input,
+                lower_corner=[0, 0, 0],
+                upper_corner=[0, 0, 0],
+                channels_per_pixel=subtile_n,
+                pixels_per_column=mma_tiler_per_cta_m,
+                stride_order=(4, 3, 2, 1, 0),
+                swizzle=c_swizzle,
+            )
 
         # Persistent tile scheduler params — integer tile counts. Implicit-GEMM
         # mapping: M = N*Z*P*Q (rows of C), N(gemm) = K (channels of C).
@@ -1512,9 +1709,10 @@ class _FpropKernel:
             channel_tiles,
             m_tiles_per_work,
             first_filter_t,
-            p.num_ab_stage,
-            p.num_acc_stage,
-            p.num_c_stage,
+            num_ab_stage,
+            num_acc_stage,
+            num_c_stage,
+            num_input_c_stage,
             p.use_2cta_instrs,
             p.a_dtype,
             p.c_dtype,
@@ -1527,13 +1725,15 @@ class _FpropKernel:
             tma_a_desc,
             tma_b_desc,
             tma_c_desc,
+            tma_c_src_desc,
             epilogue_op,
             padded_plane_flags,
             cutlass.Int32(0),
             alpha,
+            beta,
         ).launch(
             grid=grid,
-            block=[p.threads_per_cta, 1, 1],
+            block=[threads_per_cta, 1, 1],
             cluster=(*p.preferred_cluster_shape_mn, 1),
             stream=stream,
             smem_merge_branch_allocs=True,

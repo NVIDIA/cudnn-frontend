@@ -254,3 +254,92 @@ def test_frost_fprop_c96_four_output_warm_refill(monkeypatch) -> None:
         ),
         validation=stress_validation(cluster=2),
     )
+
+
+@pytest.mark.gpu_exclusive
+def test_frost_fprop_beta_source_warm_refill() -> None:
+    """Exercise persistent sC_in 2-stage TMA load/release hand-back under warm refill (Rule 11)."""
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
+    from cudnn.conv.frost.templates.epilogue import get_unary_epilogue_op
+    from cudnn.frost.device import build_target, device_context
+
+    ncdhw = (4, 64, 24, 32, 32)
+    ktrs = (128, 1, 3, 3)
+    pad = (0, 1, 1)
+    stride = (1, 1, 1)
+    dilation = (1, 1, 1)
+    tile = by_name("CONFIG_sm100_128x128x128_128x128x32_cluster2x1_2ctamma")
+
+    image = make_input(ncdhw, torch.bfloat16, seed=505)
+    weight = make_input((ktrs[0], ncdhw[1], *ktrs[1:]), torch.bfloat16, seed=606)
+    source = make_input((ncdhw[0], ktrs[0], *ncdhw[2:]), torch.bfloat16, seed=707)
+    output = torch.empty((ncdhw[0], ktrs[0], *ncdhw[2:]), dtype=torch.bfloat16, device="cuda", memory_format=torch.channels_last_3d)
+
+    with torch.backends.cudnn.flags(allow_tf32=False):
+        pad_3d = (pad[2], pad[2], pad[1], pad[1], pad[0], pad[0])
+        padded = torch.nn.functional.pad(image.float(), pad_3d)
+        acc = torch.nn.functional.conv3d(padded, weight.float())
+        want = (2.0 * acc - 0.5 * source.float()).to(torch.bfloat16).permute(0, 2, 3, 4, 1).contiguous()
+
+    device, gpu_arch = build_target()
+    with device_context(device):
+        kernel = sm100_conv_fprop._FpropKernel(cutlass.Float32, tile)
+        fake_n = cute.sym_int()
+        fake_c = cute.sym_int(divisibility=tile.cta_tile_k(cutlass.BFloat16.width))
+        fake_k = cute.sym_int(divisibility=128 // cutlass.BFloat16.width)
+        fake_a = make_fake_compact_tensor(
+            cutlass.BFloat16, (fake_n, cute.sym_int(), cute.sym_int(), cute.sym_int(), fake_c), stride_order=(4, 3, 2, 1, 0), assumed_align=16
+        )
+        fake_b = make_fake_compact_tensor(
+            cutlass.BFloat16, (fake_k, cute.sym_int(), cute.sym_int(), cute.sym_int(), fake_c), stride_order=(4, 3, 2, 1, 0), assumed_align=16
+        )
+        fake_c_out = make_fake_compact_tensor(
+            cutlass.BFloat16, (fake_n, cute.sym_int(), cute.sym_int(), cute.sym_int(), fake_k), stride_order=(4, 3, 2, 1, 0), assumed_align=16
+        )
+        fake_c_in = make_fake_compact_tensor(
+            cutlass.BFloat16, (fake_n, cute.sym_int(), cute.sym_int(), cute.sym_int(), fake_k), stride_order=(4, 3, 2, 1, 0), assumed_align=16
+        )
+        geom = (cutlass.Int32(0),) * 3
+        max_clusters = cutlass_utils.HardwareInfo().get_max_active_clusters(2)
+        compiled = cute.compile(
+            kernel,
+            fake_a,
+            fake_b,
+            fake_c_out,
+            max_clusters,
+            make_fake_stream(),
+            geom,
+            geom,
+            geom,
+            geom,
+            get_unary_epilogue_op("identity", ()),
+            None,
+            cutlass.Float32(1.0),
+            cutlass.Float32(0.0),
+            fake_c_in,
+            options=f"--enable-tvm-ffi --gpu-arch {gpu_arch}",
+        )
+
+    a_view = image.permute(0, 2, 3, 4, 1)
+    b_view = weight.permute(0, 2, 3, 4, 1)
+    c_view = output.permute(0, 2, 3, 4, 1)
+    src_view = source.permute(0, 2, 3, 4, 1)
+    conv_params = tuple(tuple(cutlass.Int32(v) for v in vals) for vals in (pad, pad, stride, dilation))
+    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
+
+    work_items = (ncdhw[0] * ncdhw[2] * ncdhw[3] * ncdhw[4]) // (tile.cta_tile_m * 2)
+    subtiles_per_item = tile.cta_tile_n // 32
+    refills = max(1, (work_items // max_clusters) * subtiles_per_item - 2)
+
+    assert_warm_stress(
+        StressCase(
+            "frost_conv_fprop_bf16_beta_source_group2",
+            lambda: compiled(a_view, b_view, c_view, stream, *conv_params, None, cutlass.Float32(2.0), cutlass.Float32(-0.5), src_view),
+            {"y": c_view},
+            min(work_items, max_clusters) * 2,
+            refills,
+            {"y": want},
+        ),
+        validation=stress_validation(cluster=2),
+    )
