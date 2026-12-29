@@ -1449,6 +1449,7 @@ class Graph : public ICudnn, public INode {
         // Also, as uid in a variant pack have to be unique, keep a set of them.
         CHECK_CUDNN_FRONTEND_ERROR(
             create_cudnn_operations(variant_pack_uids, operations, raw_operations, uid_to_tensors));
+        CHECK_CUDNN_FRONTEND_ERROR(lower_lone_int32_convolution_(handle));
 
         // Collect variant pack modifiers when lowering to backend.
         // The collected map is used everytime when execute is called.
@@ -1932,6 +1933,38 @@ class Graph : public ICudnn, public INode {
     }
 
    private:
+    // The operation graph with float alpha and beta, see lower_lone_int32_convolution_(). Null for every other graph.
+    std::shared_ptr<OperationGraph_v8> float_scalar_operation_graph;
+
+    // Engines 0 and 28 read the bits of alpha and beta as integers when a convolution with an INT32 result is all that
+    // reaches cuDNN, so a float alpha scales the result by 0x3f800000. Fused with another operation, or with another
+    // output type, the convolution needs the floats. Engine 71 needs them always: it keeps an operation graph with
+    // floats for operation_graph_for_engine_().
+    error_t
+    lower_lone_int32_convolution_(cudnnHandle_t handle) {
+        float_scalar_operation_graph = nullptr;
+        if (operations.size() != 1 || !raw_operations.empty()) return {error_code_t::OK, ""};
+        auto const node = std::find_if(sub_nodes.begin(), sub_nodes.end(), [](auto const &sub_node) {
+            return sub_node->getType() == Type::CONVOLUTION;
+        });
+        if (node == sub_nodes.end()) return {error_code_t::OK, ""};
+        auto const &convolution = static_cast<ConvolutionNode const &>(**node);
+        // With dynamic shapes the floats stay: engine 71 needs them, and it can be the only engine that accepts the
+        // graph. The member is the setting that cuDNN gets: after deserialize() the one in context can differ.
+        if (!convolution.writes_int32() || is_dynamic_shape_enabled) return {error_code_t::OK, ""};
+
+        CHECK_CUDNN_FRONTEND_ERROR(create_cudnn_operation_graph(handle));
+        float_scalar_operation_graph = operation_graph;
+        operations.clear();
+        return convolution.create_operation(variant_pack_uids, operations, uid_to_tensors, true);
+    }
+
+    cudnnBackendDescriptor_t
+    operation_graph_for_engine_(int64_t const engine_id) const {
+        return (engine_id == 71 && float_scalar_operation_graph ? float_scalar_operation_graph : operation_graph)
+            ->get_raw_desc();
+    }
+
     error_t
     execute_ordered_impl(cudnnHandle_t handle,
                          void **sorted_user_ptrs,
@@ -4384,7 +4417,7 @@ Graph::get_engine_count(int64_t &count) {
 inline error_t
 Graph::get_knobs_for_engine(int64_t const engine, std::vector<Knob> &knobs) {
     CHECK_CUDNN_FRONTEND_ERROR(
-        detail::query_knobs(engine, operation_graph->get_raw_desc(), knobs, plans.get_max_shared_mem_allowed()));
+        detail::query_knobs(engine, operation_graph_for_engine_(engine), knobs, plans.get_max_shared_mem_allowed()));
 
     return {error_code_t::OK, ""};
 }
@@ -4550,7 +4583,7 @@ Graph::create_execution_plan(int64_t const engine_id, std::unordered_map<KnobTyp
                                    "Failed to create engine's backend descriptor.");
     CHECK_CUDNN_FRONTEND_ERROR(detail::create_engine(engine,
                                                      engine_id,
-                                                     operation_graph->get_raw_desc(),
+                                                     operation_graph_for_engine_(engine_id),
                                                      device_properties,
                                                      plans.get_max_shared_mem_allowed(),
                                                      context.get_disable_cooperative()));
