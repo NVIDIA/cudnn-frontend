@@ -31,8 +31,9 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Literal, Optional, Tuple, Type
+from typing import Any, Callable, Literal, Optional, Tuple, Type
 
+from cuda.bindings import driver as cuda_driver
 import cutlass
 from cutlass.experimental import primitives as prims
 from cutlass import Numeric, testing
@@ -104,15 +105,15 @@ def _kernel(
     tma_b_desc: cutlass.GridConstant[cuda.TensorMap],
     tma_c_desc: cutlass.GridConstant[cuda.TensorMap],
     tma_c_src_desc: Optional[cutlass.GridConstant[cuda.TensorMap]],
-    epilogue_op: cutlass.Constexpr,
-    padded_plane_flags,
+    epilogue_op: cutlass.Constexpr[Callable[[Any], Any]],
+    padded_plane_flags: Optional[cute.Tensor],
     release_arg: cutlass.Int32,
     # Optional FP32 scale on the accumulator (cuDNN's alpha); None compiles no scaling.
-    alpha,
+    alpha: Optional[cutlass.Float32],
     # Optional FP32 scale on the source tensor added before the activation
     # (cuDNN's beta); None compiles no source load/blend and omits warp 6.
     # Runtime beta == 0 skips loading and blending the source.
-    beta,
+    beta: Optional[cutlass.Float32],
 ) -> None:
     """Implicit-GEMM fprop kernel: TMA load + tcgen05 MMA + TMA store."""
 
@@ -845,8 +846,8 @@ def _kernel(
                             if (flag_word & cutlass.Uint32(1 << element)) != 0:
                                 corrected[element] = cutlass.Float32(float("nan"))
                         t2r_rmem = corrected[0:32]
+                    # epilogue_op(alpha * acc + beta * source): scaling comes before the activation.
                     if cutlass.const_expr(alpha is not None):
-                        # epilogue_op(alpha * acc + beta * source): scaling comes before the activation.
                         t2r_rmem = t2r_rmem * _full_like(t2r_rmem, alpha)
                     if cutlass.const_expr(use_beta and num_input_c_stage > 0):
                         if c_src_active:
@@ -1505,18 +1506,18 @@ class _FpropKernel:
         a: cute.Tensor,
         b: cute.Tensor,
         c: cute.Tensor,
-        max_active_clusters: cutlass.Constexpr,
-        stream,
+        max_active_clusters: cutlass.Constexpr[int],
+        stream: cuda_driver.CUstream,
         upper_padding_dhw: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
         lower_padding_dhw: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
         stride_dhw: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
         dilation_dhw: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
-        epilogue_op: cutlass.Constexpr = lambda x: x,
-        padded_plane_flags=None,
-        alpha=None,
-        beta=None,
+        epilogue_op: cutlass.Constexpr[Callable[[Any], Any]] = lambda x: x,
+        padded_plane_flags: Optional[cute.Tensor] = None,
+        alpha: Optional[cutlass.Float32] = None,
+        beta: Optional[cutlass.Float32] = None,
         c_input: Optional[cute.Tensor] = None,
-    ):
+    ) -> None:
         """Materialise kernel arguments from setup attrs and launch the device kernel.
 
         ``alpha`` is an optional runtime FP32 scale on the accumulator, applied
