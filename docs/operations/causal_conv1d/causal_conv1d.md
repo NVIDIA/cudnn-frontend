@@ -204,8 +204,9 @@ No Miles or FlashInfer installation is required.
 It supports autograd and `torch.compile`. CuTe DSL 4.8.0 or newer is required. SM107 additionally requires
 the DSL CUDA compiler version 13.4 or newer; the CUDA 12 compiler flavor
 declines before JIT compilation, regardless of the Torch runtime version.
-A lazy negative view or a zero tensor among the operands raises
-`NotImplementedError`; pass `t.resolve_neg()` or a materialized tensor instead.
+In eager calls, a lazy negative view or a zero tensor among the operands raises
+`NotImplementedError` naming the operand; pass `t.resolve_neg()` or a materialized
+tensor instead. Under `torch.compile` these operands are not checked.
 `b2b_causal_conv1d(..., backend="se")` does the same.
 
 ```python

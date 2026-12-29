@@ -1311,7 +1311,7 @@ def test_explicit_se_refuses_lazy_operands(monkeypatch, operand):
 
     ran = []
     monkeypatch.setattr(api, "causal_conv1d", lambda *args: ran.append(args) or torch.empty_like(x))
-    with pytest.raises(NotImplementedError, match="resolve_neg"):
+    with pytest.raises(NotImplementedError, match=f"^SE causal_conv1d: {operand.split('-')[0]} is a"):
         module.causal_conv1d(x, weight, bias, "silu", backend="se")
     assert ran == []
 
@@ -1326,6 +1326,6 @@ def test_explicit_b2b_se_refuses_lazy_operands(monkeypatch):
     weights_proj = torch.randn(24, 3, dtype=torch.bfloat16)
     weights_mixer = torch.randn(8, 7, dtype=torch.bfloat16)
     skip_bias = torch.randn(8, dtype=torch.bfloat16)
-    with pytest.raises(NotImplementedError, match="resolve_neg"):
+    with pytest.raises(NotImplementedError, match="x is a lazily negated view"):
         module.b2b_causal_conv1d(x, weights_proj, weights_mixer, skip_bias, backend="se")
     assert ran == []
