@@ -294,20 +294,19 @@ def _causal_conv1d_row_pitch(x_btd: Tensor) -> Optional[int]:
     Such a view keeps a unit channel stride and steps ``P`` elements from each
     token row to the next, across batch rows as well. ``P`` is a multiple of
     eight elements, so every row starts on the 16-byte boundary of the vector
-    loads. The stride of a size-1 dimension is free and is not compared.
+    loads. The stride of a size-1 batch dimension is free and is not compared.
+
+    The pitch is the step of the token axis, so a view of one token row per
+    sequence is not such a view. Its batch stride would have to stand in, and
+    that is an extent of the caller's buffer (the newest token of a history
+    that grows): a compilation for every length.
     """
 
     batch, tokens, channels = x_btd.shape
-    batch_stride, token_stride, channel_stride = x_btd.stride()
-    if channel_stride != 1:
+    batch_stride, pitch, channel_stride = x_btd.stride()
+    if channel_stride != 1 or tokens == 1:
         return None
-    if tokens > 1:
-        pitch = token_stride
-        if batch > 1 and batch_stride != tokens * pitch:
-            return None
-    elif batch > 1:
-        pitch = batch_stride
-    else:
+    if batch > 1 and batch_stride != tokens * pitch:
         return None
     if pitch <= channels or pitch % 8:
         return None
@@ -454,7 +453,7 @@ def _run_causal_conv1d_bulk_backend(
 
     # The route admits any contiguous [B, T, D] view; the backend checks exact row-major strides (T == 1 or D == 1 leaves one free).
     # It also admits rows that stand at a pitch. Flattening those would copy them, so they keep their storage and get the exact
-    # strides (T * P, P, 1) the backend compares.
+    # strides (T * P, P, 1) the backend compares (B == 1 leaves the batch stride free).
     row_pitch = None if x_btd.is_contiguous() else _causal_conv1d_row_pitch(x_btd)
     training = _causal_conv1d_native_route(x_btd, weight, bias, initial_state) == "native-autograd"
     if row_pitch is None:

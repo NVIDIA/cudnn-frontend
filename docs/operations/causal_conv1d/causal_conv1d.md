@@ -24,8 +24,9 @@ The token rows may also stand at a pitch inside a wider buffer: `x` is then the
 number of elements from one token row to the next. The optimized inference
 route reads such rows where they are when
 
-- the channel stride is one and every token row, across batch rows as well,
-  starts `P` elements after the row before it (the batch axis steps `T * P`);
+- the channel stride is one, `T > 1`, and every token row, across batch rows as
+  well, starts `P` elements after the row before it (the batch axis steps
+  `T * P`);
 - `P` is a multiple of eight elements and the first row is 16-byte aligned; and
 - the device runs the vector schedule: compute capability 10.0, 10.3, 10.7,
   11.0, 12.0, or 12.1 with `D` divisible by eight.

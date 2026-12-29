@@ -724,7 +724,7 @@ def _recording_backend(monkeypatch, seen):
     monkeypatch.setitem(sys.modules, "cudnn.causal_conv1d_bulk_sm100.api", fake_api)
 
 
-@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 7)])
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 7), (11, 0), (12, 0), (12, 1)])
 @pytest.mark.parametrize("tokens,channels,pitch", [(2, 10240, 16384), (5, 16, 24)])
 def test_route_check_takes_rows_at_a_pitch_on_the_vector_schedule(monkeypatch, capability, tokens, channels, pitch):
     module = _ops_module()
@@ -738,40 +738,46 @@ def test_route_check_takes_rows_at_a_pitch_on_the_vector_schedule(monkeypatch, c
 
 
 @pytest.mark.parametrize(
-    "case",
+    "case,batch",
     [
-        "pitch-not-a-multiple-of-eight",
-        "pitch-under-the-channel-count",
-        "batch-axis-off-the-pitch",
-        "channel-stride",
-        "unaligned-base",
-        "scalar-schedule-target",
-        "scalar-schedule-channels",
-        "training",
+        # One sequence wherever the layout allows it, so that the packed call (B == 1) is held as well.
+        ("pitch-not-a-multiple-of-eight", 1),
+        ("pitch-under-the-channel-count", 1),
+        ("batch-axis-off-the-pitch", 2),
+        ("channel-stride", 1),
+        ("unaligned-base", 1),
+        ("scalar-schedule-target", 1),
+        ("scalar-schedule-channels", 1),
+        ("training", 1),
+        ("one-token-rows", 2),
     ],
 )
-def test_every_other_layout_stays_off_the_native_route(monkeypatch, case):
+def test_every_other_layout_stays_off_the_native_route(monkeypatch, case, batch):
     module = _ops_module()
     capability = (10, 0)
-    x, weight = _pitched_operands(batch=2)
+    x, weight = _pitched_operands(batch=batch)
     if case == "pitch-not-a-multiple-of-eight":
-        x, weight = _pitched_operands(batch=2, pitch=20)
+        x, weight = _pitched_operands(batch=batch, pitch=20)
     elif case == "pitch-under-the-channel-count":
-        # Rows of 16 channels that stand 8 elements apart, the batch axis continuing that pitch: they overlap.
-        rows = torch.randn(9 * 8 + 16).to(torch.bfloat16).as_subclass(_OnDevice).as_strided((2, 5, 16), (40, 8, 1))
+        # Rows of 16 channels that stand 8 elements apart: they overlap.
+        rows = torch.randn(4 * 8 + 16).to(torch.bfloat16).as_subclass(_OnDevice).as_strided((batch, 5, 16), (40, 8, 1))
         x = rows.transpose(1, 2)
     elif case == "batch-axis-off-the-pitch":
-        x = torch.randn(2, 6, 24).to(torch.bfloat16).as_subclass(_OnDevice)[:, :5, :16].transpose(1, 2)
+        x = torch.randn(batch, 6, 24).to(torch.bfloat16).as_subclass(_OnDevice)[:, :5, :16].transpose(1, 2)
     elif case == "channel-stride":
-        x = torch.randn(2, 5, 32).to(torch.bfloat16).as_subclass(_OnDevice)[:, :, ::2].transpose(1, 2)
+        x = torch.randn(batch, 5, 32).to(torch.bfloat16).as_subclass(_OnDevice)[:, :, ::2].transpose(1, 2)
     elif case == "unaligned-base":
-        x, weight = _pitched_operands(batch=2, column=1)
+        x, weight = _pitched_operands(batch=batch, column=1)
     elif case == "scalar-schedule-target":
         capability = (9, 0)
     elif case == "scalar-schedule-channels":
-        x, weight = _pitched_operands(batch=2, channels=12)
+        x, weight = _pitched_operands(batch=batch, channels=12)
     elif case == "training":
         weight.requires_grad_()
+    elif case == "one-token-rows":
+        # One token row per sequence: only the batch axis steps, by an extent of the caller's buffer, never a pitch to compile for.
+        x, weight = _pitched_operands(batch=batch, tokens=1)
+        assert tuple(x.transpose(1, 2).stride()) == (24, 24, 1)
     else:
         raise AssertionError(f"unhandled case {case}")
     expected = torch.empty_like(x)
@@ -790,7 +796,7 @@ def test_every_other_layout_stays_off_the_native_route(monkeypatch, case):
     # A stateful or packed call has no other route: it declines.
     with pytest.raises(NotImplementedError, match="cannot execute this stateful causal_conv1d call"):
         module.causal_conv1d(x, weight, activation="silu", return_final_states=True)
-    if x.shape[0] == 1:
+    if batch == 1:
         with pytest.raises(NotImplementedError, match="cannot execute this cu_seqlens-packed causal_conv1d call"):
             module.causal_conv1d(x, weight, activation="silu", cu_seqlens=torch.tensor([0, 2, 5], dtype=torch.int32))
 
@@ -820,17 +826,17 @@ def test_pitched_rows_with_a_differentiable_initial_state_decline(monkeypatch):
         ("stateful", 2, 5, 16, 24),
         ("stateful", 1, 2, 10240, 16384),
         ("packed-stateful", 1, 2, 10240, 16384),
-        ("plain", 3, 1, 16, 24),
-        ("stateful", 3, 1, 16, 24),
+        ("plain-free-batch-stride", 1, 5, 16, 24),
+        ("stateful-free-batch-stride", 1, 5, 16, 24),
     ],
 )
 def test_pitched_rows_reach_the_backend_and_its_buffer_comes_back_without_a_copy(monkeypatch, mode, batch, tokens, channels, pitch):
     module = _ops_module()
     x, weight = _pitched_operands(batch=batch, tokens=tokens, channels=channels, pitch=pitch)
-    if tokens == 1:
-        # One token a sequence: the token axis is a size-1 dimension whose stride the caller's view leaves free.
-        x = x.transpose(1, 2)[:, 0, :].unsqueeze(1).transpose(1, 2)
-        assert tuple(x.transpose(1, 2).stride()) == (pitch, channels, 1)
+    if "free-batch-stride" in mode:
+        # One sequence: the batch axis is a size-1 dimension whose stride the caller's view leaves free.
+        x = torch.randn(2, tokens + 1, pitch).to(torch.bfloat16).as_subclass(_OnDevice)[:1, :tokens, :channels].transpose(1, 2)
+        assert tuple(x.transpose(1, 2).stride()) == ((tokens + 1) * pitch, pitch, 1)
     _device_with_dsl(monkeypatch, module, (10, 0), None)
     seen = []
     _recording_backend(monkeypatch, seen)
