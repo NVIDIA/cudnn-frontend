@@ -404,10 +404,9 @@ def _fragment_cuts(length, pieces):
 class CrossingPieceExchange:
     """Crossing-only compact piece exchange with wave-optimal cuts and saved gathered M.
 
-    Wholly-local documents on every rank never run summary kernels and never enter
-    collectives. Each rank contributes one outgoing row per direction:
-    [H, M] in forward (M is saved for backward) and G in backward. The
-    scan discards padding from ranks without crossing fragments.
+    Only crossing fragments run summary kernels. Each rank contributes one
+    row per direction, [H, M] in forward and G in backward. The scan discards
+    padding from ranks without crossing fragments before saving M for backward.
     """
 
     def __init__(self, bounds, size, rank, device):
@@ -546,32 +545,20 @@ class CrossingPieceExchange:
         return sched
 
     def _reduce_local_frags(self, vals, trans, frag_piece_counts, reverse, stream_id):
+        """Reduce only the outgoing fragment. Local expansion still uses both fragments."""
+        pieces = frag_piece_counts[0] if reverse else frag_piece_counts[-1]
+        rows = slice(None, pieces) if reverse else slice(-pieces, None)
+        if pieces == 1:
+            return vals[rows], None if reverse else trans[rows]
+
         from .frost.common.piece_chain import run_state_chain
 
-        heads, v, k = vals.shape[1], vals.shape[2], vals.shape[3]
-        h_frags, m_frags = [], []
-        off = 0
-        for np in frag_piece_counts:
-            vh = vals[off : off + np]
-            vm = trans[off : off + np]
-            off += np
-            if np == 1:
-                h_frags.append(vh)
-                if not reverse:
-                    m_frags.append(vm)
-            else:
-                chain = self._get_local_chain(heads, v, k, np, reverse, False, True, not reverse, False)
-                tail = vh.new_empty((1, heads, v, k))
-                summ = vm.new_empty((1, heads, k, k)) if not reverse else None
-                run_state_chain(chain, 1, vh, vm, None, None, tail, summ, stream_id)
-                h_frags.append(tail)
-                if not reverse:
-                    m_frags.append(summ)
-        h_out = h_frags[0] if len(h_frags) == 1 else torch.cat(h_frags, dim=0)
-        if reverse:
-            return h_out, None
-        m_out = m_frags[0] if len(m_frags) == 1 else torch.cat(m_frags, dim=0)
-        return h_out, m_out
+        heads, v, k = vals.shape[1:]
+        chain = self._get_local_chain(heads, v, k, pieces, reverse, False, True, not reverse, False)
+        tail = vals.new_empty((1, heads, v, k))
+        summary = None if reverse else trans.new_empty((1, heads, k, k))
+        run_state_chain(chain, 1, vals[rows], trans[rows], None, None, tail, summary, stream_id)
+        return tail, summary
 
     def _expand_local_frags(self, vals, trans, frag_seeds, frag_piece_counts, reverse, stream_id):
         from .frost.common.piece_chain import run_state_chain
@@ -628,7 +615,7 @@ class CrossingPieceExchange:
             else:
                 h_frag = g.new_empty((0, heads, v.shape[2], k.shape[2]), dtype=torch.float32)
                 m_frag = g.new_empty((0, heads, k.shape[2], k.shape[2]), dtype=torch.float32)
-            h_frag_all, m_frag_all = scan.gather_pair(h_frag[-1:], m_frag[-1:], plan)
+            h_frag_all, m_frag_all = scan.gather_pair(h_frag, m_frag, plan)
             if crossing_runs:
                 frag_seeds = scan.fold(h_frag_all, m_frag_all, False)
                 crossing_boundary = self._expand_local_frags(h_loc, m_loc, frag_seeds, frag_piece_counts, False, stream_id)
@@ -718,7 +705,7 @@ class CrossingPieceExchange:
                 g_frag, _ = self._reduce_local_frags(g_loc, m_loc, frag_piece_counts, True, stream_id)
             else:
                 g_frag = g.new_empty((0, heads, v.shape[2], k.shape[2]), dtype=torch.float32)
-            g_frag_all = scan.gather(g_frag[:1], plan)
+            g_frag_all = scan.gather(g_frag, plan)
             if crossing_runs:
                 frag_ends = scan.fold(g_frag_all, m_frag_all, True)
                 crossing_boundary = self._expand_local_frags(g_loc, m_loc, frag_ends, frag_piece_counts, True, stream_id)

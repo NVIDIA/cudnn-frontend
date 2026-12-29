@@ -87,6 +87,21 @@ def test_short_chain_dispatch(monkeypatch):
 
 @pytest.mark.L0
 @pytest.mark.cpu_only_test
+def test_junction_reduces_only_the_outgoing_fragment(monkeypatch):
+    from cudnn.linear_attention._kimi_cp_pieces import CrossingPieceExchange
+
+    exchange = CrossingPieceExchange([0, 12, 24], 3, 1, torch.device("cpu"))
+    updates = torch.arange(1, 4, dtype=torch.float32).view(3, 1, 1, 1)
+    transitions = updates + 10
+    # The opposite fragment has two pieces. Its chain must never launch.
+    monkeypatch.setattr(exchange, "_get_local_chain", lambda *_: pytest.fail("unexpected chain for the opposite fragment"))
+    h, m = exchange._reduce_local_frags(updates, transitions, (2, 1), False, 0)
+    g, _ = exchange._reduce_local_frags(updates, transitions, (1, 2), True, 0)
+    assert (h.item(), m.item(), g.item()) == (3, 13, 1)
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
 def test_crossing_scan_discards_padding(monkeypatch):
     from types import SimpleNamespace
 
@@ -936,6 +951,7 @@ def test_cp_exact_impulse_golden(dtype):
     from contextlib import nullcontext
 
     import torch.distributed as dist
+    from cudnn.linear_attention._kimi_cp_pieces import CrossingPieceExchange
     from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
     from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
 
@@ -951,9 +967,14 @@ def test_cp_exact_impulse_golden(dtype):
     try:
         n, rank = 64, dist.get_rank()
         full, pair = [0, n * size], [0, n - 16, n + 16, *range(2 * n, size * n + 1, n)]
+        # Rank 2 sends the left document's gradient and the right document's state.
+        # A local document separates its two crossing runs. Rank 0 only sends padding.
+        junction = [0, n, 2 * n + 16, 3 * n - 16, n * size]
         fragmented = [*range(n), *range(n + 1, size * n + 1)]
         for bounds, doc, options in (
             (pair, 1, {}),
+            (junction, 1, {}),
+            (junction, 3, {}),
             (full, 0, {"strategy": "baseline"}),
             (full, 0, {"pieces_per_rank": 2}),
             (pair, 1, {"pieces_per_rank": 2}),
@@ -985,6 +1006,8 @@ def test_cp_exact_impulse_golden(dtype):
             previous_keys = tuple(set(cache) for cache in caches)
             replay = None
             ok = torch.ones((), device=device, dtype=torch.int32)
+            if bounds is junction:
+                ok &= isinstance(plan.compact_pieces, CrossingPieceExchange)
             for repeat in range(2):
                 upstream = dy
                 if repeat and rank == 0:
@@ -1039,7 +1062,7 @@ def test_cp_exact_impulse_golden(dtype):
             plan.close()
             ok &= not plan.graphs and all(set(cache) == keys for cache, keys in zip(caches, previous_keys, strict=True))
             dist.all_reduce(ok, op=dist.ReduceOp.MIN)
-            assert ok.item(), (bounds, options)
+            assert ok.item(), (bounds, doc, options)
     finally:
         if own_group:
             dist.destroy_process_group()
