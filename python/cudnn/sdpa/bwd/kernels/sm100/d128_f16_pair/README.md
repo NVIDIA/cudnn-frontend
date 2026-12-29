@@ -16,7 +16,10 @@ accumulation or recompute.
   `_prepared_d128_common.py` in the parent directory contain shared helpers.
   Configuration-bound helpers stay local to each rendered body.
 
-Width, head ratio and the existing q-range split are internal variants.
+Width, head ratio and the dK / dV split are internal variants. The split
+writes fp32 partial planes that one fixed-order fold sums: unmasked graphs
+split each key tile's query range, causal and windowed graphs split the
+query-head group (the split divides the ratio, at most 16).
 Dense MHA supports either deterministic setting; grouped heads retain the
 existing deterministic-request admission. THD and declarations outside the
 pair's architecture, compiler, scale or index envelope decline.

@@ -166,13 +166,25 @@ class TestNativeFp8WholeGroupPack:
 @pytest.mark.L0
 class TestFp8ClusterReduceSm107:
     """The FP8 swap-AB split tile's in-launch reduction (CLUSTER_K_REDUCE) on the SM107 engine: one cell of each form, batch
-    invariance and replay, and the 64-row body's cluster bound against the device."""
+    invariance and replay, the 64-row body's cluster bound against the device, and its persistent CTAs."""
 
     from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
 
     test_reduction_smoke = staticmethod(_checks.test_fp8_reduction_smoke)
     test_batch_invariance_and_replay = staticmethod(_checks.test_fp8_batch_invariance_and_replay)
     test_body64_cluster_bound_fits_the_device = staticmethod(_checks.test_fp8_body64_cluster_bound_fits_the_device)
+    test_body64_persistent_batch_invariance = staticmethod(_checks.test_fp8_body64_persistent_batch_invariance_and_replay)
+    test_body64_persistent_warm_stress = staticmethod(_checks.test_fp8_body64_persistent_warm_stress)
+
+
+@requires_rubin
+@pytest.mark.L1
+class TestFp8PersistentSm107:
+    """The 64-row body's persistent CTAs at a chunk index past 32767 on the SM107 engine."""
+
+    from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
+
+    test_body64_persistent_split_index = staticmethod(_checks.test_fp8_body64_persistent_split_index_past_int16)
 
 
 @requires_rubin

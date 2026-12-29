@@ -312,7 +312,6 @@ BI_CPC = int(getattr(CFG, "BI_CPC", 1))
 BI_PERSIST = bool(getattr(CFG, "BI_PERSIST", 0))
 # A walk that stores several chunks' partials (a multi-chunk or persistent split CTA).
 BI_MULTI = BI and SPLIT_KV > 1 and (BI_CPC > 1 or BI_PERSIST)
-BI_PERSIST_CTAS = int(getattr(CFG, "BI_PERSIST_CTAS", 0))
 # The batch-invariant in-launch fold's largest split: one portable thread-block cluster of one-chunk CTAs.
 BI_FOLD_MAX_SPLITS = 8
 # The class's per-row key mask (graph input ``key_mask``): each column's word for the tile's 32-key group, bit = the lane's key.
@@ -3755,6 +3754,7 @@ def _host_chain(
     final_o_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     final_lse_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     stream: _cuda_driver.CUstream = None,
+    bi_persist_ctas: Optional[cutlass.Int32] = None,
     key_mask_ptr: Optional[cute.Pointer] = None,
     key_mask_strides=None,
     o_scale: Optional[cutlass.Float32] = None,
@@ -3859,7 +3859,7 @@ def _host_chain(
     grid_shape = ((QH // HEADS_PER_TILE) * n_tok_units, B, (SPLIT_KV + BI_CPC - 1) // BI_CPC, QH // HEADS_PER_TILE)
     if cutlass.const_expr(BI_PERSIST):
         # A fixed grid (graph-capturable): the CTAs share the live items whatever the lengths.
-        grid_shape = (BI_PERSIST_CTAS, 1, 1, QH // HEADS_PER_TILE)
+        grid_shape = (bi_persist_ctas, 1, 1, QH // HEADS_PER_TILE)
 
     # In-launch reduction: the caller's final O / Stats in their own strides (the partial slabs stay on o_ptr / lse_ptr).
     final_o_tensor = None
@@ -4030,6 +4030,7 @@ def _host(
     sf_v_ptr: Optional[cute.Pointer] = None,
     sf_k_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     sf_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    bi_persist_ctas: Optional[cutlass.Int32] = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """The plain host entry: :func:`_host_chain` without a key mask. ``o_scale``: FP8 K/V's descale_v (None otherwise);
@@ -4071,6 +4072,7 @@ def _host(
         final_o_strides=final_o_strides,
         final_lse_strides=final_lse_strides,
         stream=stream,
+        bi_persist_ctas=bi_persist_ctas,
         o_scale=o_scale,
         sf_k_ptr=sf_k_ptr,
         sf_v_ptr=sf_v_ptr,
@@ -4118,6 +4120,7 @@ def _host_key_mask(
     final_lse_ptr: Optional[cute.Pointer] = None,
     final_o_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     final_lse_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    bi_persist_ctas: Optional[cutlass.Int32] = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """The KEY_MASK host entry: the key_mask pointer (int32 words) and its (batch, row) element strides follow the page
@@ -4159,6 +4162,7 @@ def _host_key_mask(
         final_o_strides=final_o_strides,
         final_lse_strides=final_lse_strides,
         stream=stream,
+        bi_persist_ctas=bi_persist_ctas,
         key_mask_ptr=key_mask_ptr,
         key_mask_strides=key_mask_strides,
     )
@@ -4299,9 +4303,12 @@ def compile(  # noqa: A001
         P(cutlass.Float32, 4) if cluster_combine and has_final_lse else None,
         i64_3,
         i64_3,
+        bi_persist_ctas=cutlass.Int32(0) if BI_PERSIST else None,
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
+        # Template params in the key carry every device fact this kernel uses; SM count and L2 are not baked.
+        portable=True,
         symbol="frost_sdpa_fwd_decode",
         **({"sf_k_ptr": P(cutlass.Float32, 4), "sf_v_ptr": P(cutlass.Float32, 4), "sf_k_strides": i64_3, "sf_v_strides": i64_3} if TH_KV else {}),
         **({"sf_k_ptr": P(cutlass.Uint8, 1), "sf_v_ptr": P(cutlass.Uint8, 1), "sf_k_strides": i64_3, "sf_v_strides": i64_3} if NVFP4_KV else {}),

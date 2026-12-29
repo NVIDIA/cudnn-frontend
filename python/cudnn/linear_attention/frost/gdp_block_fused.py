@@ -34,9 +34,9 @@ there, so the kept tokens' bytes are those of any other cut of the sequence.  Dr
 64-token block is open (:func:`cudnn.linear_attention.gated_delta_product_window_limit`) and while ``conv_state``
 holds their inputs (``num_spec_tokens`` of them); a call that starts further back, or whose count does not lead to
 its position, is refused like a position that does not match.  A window call of few tokens steps them one by one from its
-position; a longer one replays the open block (same bytes).  A window call runs inside a sequence's first 8192 tokens,
-on ``open_chunk`` rows of the default size: rows of the ``long_sequences`` size are refused by name (``ValueError``),
-and a window that would pass token 8192 is refused like a position that does not match.
+position; a longer one replays the open block (same bytes).  A window call runs on ``open_chunk`` rows of either size:
+on rows of the default size a window that would pass token 8192 is refused like a position that does not match, and
+on rows of the ``long_sequences`` size a window runs at any position, before and past token 8192.
 
 A call on slots launches ``pre`` (the prep and restart thread blocks), the recurrence (the op's slot forward, which allocates
 its output and workspace through torch as it always does) and ``post`` (the norm and convolution-state thread blocks),
@@ -253,11 +253,6 @@ def check_binding(
             )
         if open_chunk.dim() != 2 or open_chunk.shape[0] != slots:
             raise ValueError(f"{NAME}: open_chunk must be [n_slots, open_chunk_size] with n_slots = {slots}; got {tuple(open_chunk.shape)}")
-        if num_accepted_tokens is not None:
-            from .common.gdp_slot import WINDOW_LONG_ROWS, slot_tables
-
-            if open_chunk.shape[1] == slot_tables(heads, heads, heads, True).size:
-                raise ValueError(f"{NAME}: {WINDOW_LONG_ROWS}")
     if tuple(out.shape) != (tokens, width):
         raise ValueError(f"{NAME}: out must be [tokens, {width}] = [{tokens}, {width}]; got {tuple(out.shape)}")
     for name in ("conv_weight", "A_log", "dt_bias", "norm_weight", "out", "cu_seqlens", "state_indices", "positions", "num_accepted_tokens"):
