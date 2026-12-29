@@ -978,13 +978,20 @@ class GateUpFp4Bound(_Reference):
     for the cosine bar of a pass (``tie_out.TIE_BRACKET_BANDS``): ``second_code`` = per element, the second code of the
     bracket of this twin's own value under the block scales it returns (:func:`nvfp4_code_bracket`).  The code it
     returns is the first; the two are one code wherever the scaled value is not within :data:`NVFP4_ENCODE_BOUND` of a
-    rounding midpoint, and within it a kernel's encode may write either.  Nothing of a kernel's output is in it."""
+    rounding midpoint, and within it a kernel's encode may write either.  Nothing of a kernel's output is in it.  It is a
+    byte an element of the call, and this twin lives as long as the adapter that made it: the hook of a check drops it
+    once it has judged the call (``release``), so no checked step or pass leaves one allocated."""
 
     entry = "torch_ref.linear + torch_ref.silu_mul_quantize at the kernel's rounding points"
     kernels = PYTORCH_CHAIN_WITH_MULTIPLY
     bound = None
     quant = None
     second_code = None
+
+    def release(self) -> None:
+        """Drop the second codes of the last call: a reader of the bracket without a call in front of it then finds none.
+        What the band is judged with (``bound``, ``quant``) stays as the call left it."""
+        self.second_code = None
 
     def __call__(self, qx, weight, quant):
         if quant is None or quant.fmt != "nvfp4":

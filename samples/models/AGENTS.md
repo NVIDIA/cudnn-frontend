@@ -1051,7 +1051,11 @@ rule (`fe.SOURCE_FILES`); an override by key takes the row of the run's stack wh
   step or of its pass size: the hook that judged the call drops it (`release` of the twin, `tie_out._release`), or
   it stays allocated once for every pass size a prompt was fed in. Detector:
   `test_a_judged_call_leaves_no_bracket_of_the_norm_allocated` (`test_model_samples_prompt_norm.py`), on weak
-  references to the tensors the twin formed.
+  references to the tensors the twin formed. What a twin keeps for a bar of a pass is no other case: the second
+  codes of the gate / up's bracket, a byte an element, stayed with the twin behind the comparison, and the cells of
+  the bracket read them there, so none could fail on it. Read such a tensor where the comparison is handed it.
+  Detector: `test_a_judged_call_leaves_no_second_code_of_the_gate_up_allocated`
+  (`test_model_samples_prompt_mlp_head.py`).
 - When a figure moves, read every passage that states it, in every text, and reword the dated ones as sentences of
   their day.
 

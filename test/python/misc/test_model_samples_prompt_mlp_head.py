@@ -31,16 +31,20 @@ Nothing of a kernel runs here -- the GPU cells of ``test/python/linear_attention
   they did, and a call without such an element gives the figure of the bytes alone; the rows the bar reads keep the
   twin's block scales and, in a block of another scale byte, the twin's codes; the count of a pass is the sum of its
   calls, and what the twin lists two codes for is a value within the bound of the encode scale of a midpoint, at
-  which the bar takes either code;
+  which the bar takes either code; the second codes are the twin's for the comparison of a call alone: behind a
+  judged call of a pass or of a step the twin holds none and none it formed is allocated;
 * the lines the table renders of these rows for a README (``configs.readme_table``): the row of that pass, and at any
   length of a pass the row the plan of that pass selects.
 
 No GPU, no weights on disk, no profiler."""
 
+import contextlib
 import dataclasses
+import gc
 import math
 import re
 import sys
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1082,8 +1086,8 @@ def _the_code_rows_of_a_block_are_held(block, rows):
         stats = checked(fault)
         assert not stats.ok and stats.row_outputs == 1 and not stats.row_cosine > tie_out.BLOCK_COSINE, (fault, stats.line())
         alone = tie_out.BlockStats(band)  # the rows alone, without the band: the bar itself fails them
-        if block == "mlp.gate_up":  # ... the twin's read through its bracket, as the hook reads them
-            tie_out._judge_code_rows(alone, Entry(fault)(*operands).tensors(), written(*operands).tensors(), twin)
+        if block == "mlp.gate_up":  # ... the twin's read through its bracket, as the hook reads them: the bracket of a twin called in front of the reading
+            tie_out._judge_code_rows(alone, Entry(fault)(*operands).tensors(), written(*operands).tensors(), written)
         else:
             tie_out._judge_rows(alone, tie_out._code_rows(Entry(fault)(*operands).tensors()), dequantised)
         assert alone.row_outputs == 1 and not alone.ok, fault
@@ -1128,7 +1132,11 @@ def _a_gate_up_call(monkeypatch, ties, static=1.0):
     midpoint of two code values, where it holds two.  Under a ``static`` scale of 3 every value is three times that:
     the block scales are the same, and a scaled value is its code value or midpoint times ``3 x fp32(1 / 3)`` -- a
     few 1e-8 off it.  -> the twin, the operands of the call, the chosen values, the nibbles and the block scales the
-    twin returns, the columns of the ties and as many columns of row 3 without one."""
+    twin returns, the columns of the ties and as many columns of row 3 without one, and ``read``: per call of the
+    reader of the bracket (``tie_out._at_ties``, which the hook of a pass reaches in its comparison), a copy of the
+    second codes the twin held there.  The twin holds them for that comparison alone: a cell that judges what the
+    bracket is reads ``read``, not the twin behind the hook."""
+    from model_samples import tie_out
     from model_samples.providers import Quant, torch_ref
     from model_samples.weights import BLOCK, E2M1_VALUES
 
@@ -1150,19 +1158,28 @@ def _a_gate_up_call(monkeypatch, ties, static=1.0):
     up = values / 32.0
     chain = gate * torch.sigmoid(gate) * up
     monkeypatch.setattr(torch_ref, "gate_up_bound", lambda qx, weight: (chain, chain.abs() * 2.0**-8 + 2.0**-20, gate, up))
+    read, at_ties = [], tie_out._at_ties
+
+    def reader(stats, out, ref, twin):
+        second = getattr(twin, "second_code", None)
+        read.append(None if second is None else second.clone())
+        return at_ties(stats, out, ref, twin)
+
+    monkeypatch.setattr(tie_out, "_at_ties", reader)
     twin = torch_ref.GateUpFp4Bound(None, None, None, {})
     operands = (None, None, Quant("nvfp4", static))
     codes, scales = twin(*operands).tensors()
     first = torch.stack((codes & 0xF, codes >> 4), dim=-1).flatten(-2)
     at, plain = block * BLOCK + slot, block * BLOCK + slot + 2
-    return SimpleNamespace(twin=twin, operands=operands, values=values, first=first, scales=scales, tied=tied, at=at, plain=plain)
+    return SimpleNamespace(twin=twin, operands=operands, values=values, first=first, scales=scales, tied=tied, at=at, plain=plain, read=read)
 
 
-def _the_gate_up_call_is_checked(call, fault, calls=1):
+def _the_gate_up_call_is_checked(call, fault, calls=1, step=False):
     """The hook of a checked pass on the made-up call, ``calls`` times as the layers of one pass, the block a stand-in
     that writes the twin's bytes with ``fault`` planted in row 3 -> ``(the block's figures, the figure of the bytes
     alone, the bytes the stand-in wrote)``.  The figure of the bytes alone is the cosine of the rows the stand-in's
-    codes stand for against the rows the codes the twin returned stand for, with no bracket read."""
+    codes stand for against the rows the codes the twin returned stand for, with no bracket read.  With ``step`` the
+    hook is the one of a checked step of one sequence: it judges the band of the row and forms no cosine."""
     from model_samples import tie_out
     from model_samples.weights import BLOCK, BlockScaledTensor
 
@@ -1203,8 +1220,8 @@ def _the_gate_up_call_is_checked(call, fault, calls=1):
         def twin(self, reference):
             return call.twin
 
-    session = SimpleNamespace(_running=SimpleNamespace(rows={"mlp.gate_up": SimpleNamespace(band="swiglu_fp4")}, tokens=int(codes.shape[0])))
-    held = tie_out.PassTap(session, lambda tokens: {"mlp.gate_up": None})
+    plan = SimpleNamespace(rows={"mlp.gate_up": SimpleNamespace(band="swiglu_fp4")}, tokens=int(codes.shape[0]), sequences=1)
+    held = tie_out.BlockTap(plan, {"mlp.gate_up": None}) if step else tie_out.PassTap(SimpleNamespace(_running=plan), lambda tokens: {"mlp.gate_up": None})
     for layer in range(calls):
         held("mlp.gate_up", layer, Entry(), call.operands)
     alone = tie_out.BlockStats("swiglu_fp4")
@@ -1219,9 +1236,10 @@ def test_the_cosine_of_the_gate_up_reads_the_twins_bracket_at_a_tie(monkeypatch)
     elements is under the bar against the bytes the twin returned, and above it as the bar of a pass reads it: those
     elements stand at the kernel's code, the row is the twin's, and the line says that 82 codes were read so.  The band
     of the row holds beside it: at a midpoint both codes are half a step from the value.  The count of the line is of
-    the pass: two calls on one hook with 82 such codes each read 164.  The second code the twin keeps is formed from
-    its own values: it is the code above the first at the 82 elements and the first at every other one, whatever the
-    block wrote."""
+    the pass: two calls on one hook with 82 such codes each read 164.  The second code the twin hands the comparison
+    of a call is formed from its own values: it is the code above the first at the 82 elements and the first at every
+    other one, whatever the block wrote -- read where the reader of the bracket is handed it, in each of the four
+    calls of this cell."""
     from model_samples import tie_out
 
     call = _a_gate_up_call(monkeypatch, TIES)
@@ -1233,14 +1251,15 @@ def test_the_cosine_of_the_gate_up_reads_the_twins_bracket_at_a_tie(monkeypatch)
     twice, _, _ = _the_gate_up_call_is_checked(call, SECOND, calls=2)
     assert (twice.calls, twice.row_ties, twice.ok) == (2, 2 * TIES, True), f"the count of a pass is the sum of its calls: {twice.line()}"
     assert twice.line().endswith(f" (gated above 0.999){_read_at_ties(2 * TIES)}"), twice.line()
-    behind_the_ties = getattr(call.twin, "second_code", None)
     control, of_bytes, _ = _the_gate_up_call_is_checked(call, "")
     assert (control.ok, control.row_cosine, of_bytes) == (True, 1.0, 1.0) and control.line().endswith(_read_at_ties(0)), control.line()
-    second = getattr(call.twin, "second_code", None)
-    assert second is not None and behind_the_ties is not None, "the twin of the gate / up keeps the second code of its bracket"
+    assert len(call.read) == 4 and all(second is not None for second in call.read), "every comparison was handed the twin's second code"
+    second = call.read[-1]
     two = second != call.first
     assert int(two.sum()) == TIES and bool(two[call.tied, call.at].all()) and bool((second[two] == call.first[two] + 1).all())
-    assert bool((behind_the_ties == second).all()), "the bracket is the twin's: it is the same behind a block that wrote the second codes"
+    assert all(
+        bool((beside == second).all()) for beside in call.read[:3]
+    ), "the bracket is the twin's: it is the same beside a block that wrote the second codes"
 
 
 @pytest.mark.cpu_only_test
@@ -1321,7 +1340,8 @@ def test_a_tie_of_the_gate_up_is_a_value_within_the_encode_bound_of_a_midpoint(m
     tie = torch.zeros_like(scaled, dtype=torch.bool)
     tie[call.tied, call.at] = True
     stats, _, _ = _the_gate_up_call_is_checked(call, SECOND)
-    two = call.twin.second_code != call.first
+    assert len(call.read) == 1 and call.read[0] is not None, "the reader of the call was handed the twin's second code"
+    two = call.read[0] != call.first
     assert bool((two == tie).all()) and int(two.sum()) == TIES, "the twin lists two codes at the 82 elements and one at every other"
     assert bool((off[tie] <= torch_ref.NVFP4_ENCODE_BOUND).all()) and bool((off[~tie] > 0.1).all()), "two codes within the bound of a midpoint, one far from it"
     assert bool((off[tie] == 0).all() if static == 1.0 else (off[tie] > 0).all()), "exact ties under power-of-two scales; under a static scale of 3 none"
@@ -1347,8 +1367,59 @@ def test_a_gate_up_call_without_a_tie_reads_the_figure_of_its_bytes(monkeypatch,
     assert stats.row_cosine == of_bytes and (of_bytes == 1.0 if not fault else of_bytes < tie_out.BLOCK_COSINE), (of_bytes, stats.line())
     assert stats.ok == (not fault)
     assert stats.line().endswith(f"; of a pass: the cosine of a dequantised row >= {of_bytes:.9f} (gated above 0.999){_read_at_ties(0)}"), stats.line()
-    second = getattr(call.twin, "second_code", None)
+    assert len(call.read) == 1, "the reader of the call was handed the bracket once"
+    second = call.read[0]
     assert second is not None and bool((second == call.first).all()), "no element of this call has two codes"
+
+
+@contextlib.contextmanager
+def _second_codes_watched(monkeypatch):
+    """Inside: Python's collection of reference cycles is off, so a tensor that a cycle keeps stays alive and is counted.
+    -> ``(made, alive)``: ``made`` gets, per bracket of codes a twin forms, a weak reference to its second codes;
+    ``alive()`` is how many of them still exist."""
+    from model_samples.providers import torch_ref
+
+    formed, made = torch_ref.nvfp4_code_bracket, []
+
+    def watched(*operands):
+        result = formed(*operands)
+        made.append(weakref.ref(result[1]))
+        return result
+
+    monkeypatch.setattr(torch_ref, "nvfp4_code_bracket", watched)
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        yield made, lambda: sum(second() is not None for second in made)
+    finally:
+        if collecting:
+            gc.enable()
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("step", [False, True], ids=["the hook of a checked pass", "the hook of a checked step"])
+def test_a_judged_call_leaves_no_second_code_of_the_gate_up_allocated(monkeypatch, step):
+    """The twin of the gate / up keeps, of a call, the second code of its bracket for the cosine of that call: one byte
+    an element.  The twin is kept by the adapter, the adapter by the plan of its step or of its pass size and the plan
+    by the session, so second codes that outlived their comparison would stay allocated for the session's life, once
+    for every pass size a prompt was fed in.  A call of the twin alone leaves them with the twin.  Behind a call under
+    the hook of a check the twin holds none and none it formed is alive, call after call -- and in the comparison of
+    a pass the reader of the bracket was handed them, with the 82 ties, which the line counts.  The hook of a step
+    forms no cosine and reads no bracket; it drops the second codes of its call the same way.  Held by weak
+    references to the tensors the twin formed."""
+    with _second_codes_watched(monkeypatch) as (made, alive):
+        call = _a_gate_up_call(monkeypatch, TIES)
+        assert len(made) == 1 and alive() == 1 and call.twin.second_code is made[0](), "the twin's own call: it holds the second codes it formed"
+        for calls in (1, 2):
+            stats, _, _ = _the_gate_up_call_is_checked(call, SECOND, step=step)
+            assert stats.calls == 1 and stats.ok and len(made) == 1 + calls, f"the hook called the twin once: {stats.line()}"
+            kept = call.twin.second_code is not None
+            assert not kept and not alive(), f"behind judged call {calls}: second codes held by the twin {kept}, alive {alive()} of the {len(made)} it formed"
+            if step:
+                assert not call.read and (stats.row_outputs, stats.row_ties) == (0, 0), "a step forms no cosine: nothing reads the bracket"
+            else:
+                assert len(call.read) == calls and int((call.read[-1] != call.first).sum()) == TIES, "the comparison was handed the 82 ties"
+                assert (stats.row_cosine, stats.row_ties) == (1.0, TIES), stats.line()
 
 
 @pytest.mark.cpu_only_test
