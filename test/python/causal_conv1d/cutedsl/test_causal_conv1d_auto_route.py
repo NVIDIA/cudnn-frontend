@@ -36,11 +36,21 @@ def _se_admits(x, weight, bias=None, cu_seqlens=None, initial_states=None, activ
     return packed is not None and semantic._se_admits(packed[0], weight, bias, packed[1], initial_states, activation, return_final_states)
 
 
+def _dsl_compiles_for(capability):
+    """Whether the installed DSL meets the floor and compiles for this target, as both SE and native require."""
+
+    buffers = importlib.import_module("cudnn.frost.buffers")
+    arch = importlib.import_module("cudnn._causal_conv1d_arch")
+    installed, version = buffers.cutedsl_state()
+    return installed and not buffers.cutedsl_too_old(version) and arch.cutedsl_target_requirement_error(capability) is None
+
+
 def _se_dense_qualified(x, weight, bias=None, activation="silu"):
     dense = importlib.import_module("cudnn.causal_conv1d_se.dense")
     runtime = importlib.import_module("cudnn.causal_conv1d_se.runtime")
     qualified = dense.DENSE_CAPABILITIES if dense._tuned(x, weight, bias, activation) else runtime.QUALIFIED_CAPABILITIES
-    return torch.cuda.get_device_capability(x.device) in qualified
+    capability = torch.cuda.get_device_capability(x.device)
+    return capability in qualified and _dsl_compiles_for(capability)
 
 
 def _route():
@@ -114,7 +124,8 @@ def test_inference_stays_native_when_se_declines(case):
     assert not _se_admits(x, weight, cu_seqlens=cu_seqlens)
 
     arch = importlib.import_module("cudnn._causal_conv1d_arch")
-    if not arch.is_functional_arch(torch.cuda.get_device_capability()):
+    capability = torch.cuda.get_device_capability()
+    if not (arch.is_functional_arch(capability) and _dsl_compiles_for(capability)):
         # Without a native kernel these calls have no route at all.
         with pytest.raises(NotImplementedError), torch.no_grad():
             causal_conv1d(x, weight, None, "silu", cu_seqlens=cu_seqlens)
