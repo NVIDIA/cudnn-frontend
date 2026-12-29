@@ -269,6 +269,20 @@ def _sm100_window_decode_partial_pack(row: str, facts) -> bool:
     return pack is not None and 1 < pack < facts.h_q // facts.h_kv
 
 
+def _sm100_window_decode_swap_ab(row: str, facts) -> bool:
+    """cc 10.0 windowed single-row paged D128 decode with at most eight live rows (G <= 8): the swap-AB tile runs it, a different
+    plan family from the single-Q tile's larger groups, so it keys apart."""
+    return (
+        row == "sdpa_fwd_prefill_sm100"
+        and tuple(facts.device_cc or ()) == (10, 0)
+        and facts.s_q == 1
+        and facts.window_left is not None
+        and bool(facts.has_paged_kv)
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and facts.h_q // max(1, facts.h_kv) <= 8
+    )
+
+
 def _sm100_q1_paged_decode(row: str, facts, thd: bool = False) -> bool:
     """cc 10.0 unwindowed paged single-row GQA decode at D64 or D128 (the domain of sm100_q1_paged_d64_d128_v2_20261227 and its D128
     re-score sm100_q1_paged_d128_v4_20261227), with a padded Q, or with a THD Q when ``thd``."""
@@ -664,6 +678,8 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         group = "gqa_xwide"
     if group == "gqa" and _sm100_q1_paged_d128_untimed_group(row, facts):
         group = "gqa_untimed"
+    if group == "gqa" and _sm100_window_decode_swap_ab(row, facts):
+        group = "gqa_swap_ab"
     if group == "gqa" and _sm100_q1_paged_decode(row, facts, thd=True):
         # THD Q keys apart of the padded-Q entries; sm100_q1_paged_untimed_v5 timed THD groups 2-32 only.
         group = "gqa_untimed" if facts.h_q // max(1, facts.h_kv) > 32 else "gqa_thd"
@@ -1429,6 +1445,12 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", True): Entry(
         "le", 11.246, "sm100_window_decode_v2_20261121", "rows", ("ge", 6.904, "tiles")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa_swap_ab", False): Entry(
+        "le", 9.624, "sm100_window_decode_famkey_20261229", "kvw", ("ge", 11.357, "kv")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa_swap_ab", True): Entry(
+        "le", 12.085, "sm100_window_decode_famkey_20261229", "rows", ("ge", 6.696, "tiles")
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa_partial", False): Entry(
         "le", 11.246, "sm100_window_decode_v2_20261121", "rows", ("ge", 7.292, "tiles")

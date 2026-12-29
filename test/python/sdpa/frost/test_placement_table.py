@@ -104,6 +104,7 @@ def test_entries_are_well_formed_and_name_known_rows():
                     "gqa_untimed",
                     "gqa_xwide",
                     "gqa_thd",
+                    "gqa_swap_ab",
                 )
                 or _SM120_PLAN_GROUP.fullmatch(group)
             )
