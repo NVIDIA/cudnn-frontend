@@ -40,6 +40,7 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
+from cudnn.frost import occupancy
 from cudnn.frost.device import build_target, device_context
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, consume_then_arrive_on_peer, release_zero
 
@@ -1703,7 +1704,7 @@ def _compile_cached(
         fake_c = make_fake_compact_tensor(c_dtype, fake_nzpqk, stride_order=(4, 3, 2, 1, 0), assumed_align=16)
         runtime_tuple = (cutlass.Int32(0),) * 3
 
-        max_active_clusters = utils.HardwareInfo().get_max_active_clusters(cluster_size)
+        max_active_clusters = occupancy.max_active_clusters(cluster_size, device=device)
         if use_padded_plane_scan:
             flags = make_fake_compact_tensor(cutlass.Int32, (96,), assumed_align=16)
             return _PaddedFrameConv(

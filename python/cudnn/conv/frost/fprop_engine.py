@@ -502,6 +502,9 @@ class FrostConvFpropEngine(BaseEngine):
 
     def build_plan(self, graph: "pygraph", plan: PlanConfig, ctx: ExecutionContext = None) -> CompiledPlan:
         analysis = analyze_fprop(graph)
+        # Explicitly selected plans can reach build without a prior support check.
+        if analysis.block_scale_data is None:
+            _Sm100FrostConvFpropPlan.check_support(analysis)
         node = analysis.conv_node
         image, weight, output = analysis.image, analysis.weight, analysis.output
         ncdhw = tuple(image.dim)
@@ -533,7 +536,6 @@ class FrostConvFpropEngine(BaseEngine):
                 current_device(),
             )
         else:
-            _check_cutedsl("frost_conv dense convolution", DENSE_CUTEDSL_MIN_VERSION)
             # Keep compiler-template imports lazy so engine discovery does not load them.
             from .templates.sm100_conv_fprop import compile
 

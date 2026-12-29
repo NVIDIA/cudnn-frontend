@@ -34,8 +34,7 @@ def test_geometry_cache_boundaries(monkeypatch, dynamic):
     calls = []
     monkeypatch.setattr(dynamic, "build_target", lambda: (0, "sm_100a"))
     monkeypatch.setattr(dynamic, "device_context", lambda device: nullcontext())
-    monkeypatch.setattr(dynamic.utils.HardwareInfo, "__init__", lambda self, device_id=0: None)
-    monkeypatch.setattr(dynamic.utils.HardwareInfo, "get_max_active_clusters", lambda self, size: 64)
+    monkeypatch.setattr(dynamic.occupancy, "max_active_clusters", lambda size, device: 64)
     monkeypatch.setattr(cutlass.memory, "get_smem_capacity_in_bytes", lambda: 232448)
 
     def compile_spy(*args, **kwargs):

@@ -9,10 +9,52 @@ import cudnn
 import pytest
 
 from cudnn.conv.frost.fprop_engine import FrostConvFpropEngine
-from cudnn.frost import buffers
+from cudnn.frost import buffers, device
 from utils import requires_dense_cutedsl
 
 pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
+
+
+def _causal_graph(channels, k, dtype, mode="CROSS_CORRELATION"):
+    graph = cudnn.pygraph(io_data_type=dtype, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    x = graph.tensor(dim=(1, channels, 1, 7, 9), stride=(channels * 63, 1, channels * 63, channels * 9, channels), data_type=dtype)
+    w = graph.tensor(dim=(k, channels, 3, 3, 3), stride=(channels * 27, 1, channels * 9, channels * 3, channels), data_type=dtype)
+    y = graph.conv_fprop(
+        x,
+        w,
+        convolution_mode=getattr(cudnn._pybind_module.convolution_mode, mode),
+        pre_padding=(2, 1, 1),
+        post_padding=(0, 1, 1),
+        stride=(1, 1, 1),
+        dilation=(1, 1, 1),
+    )
+    y.set_output(True).set_data_type(dtype).set_dim((1, k, 1, 7, 9)).set_stride((k * 63, 1, k * 63, k * 9, k))
+    return graph
+
+
+@pytest.mark.parametrize(
+    "channels,mode,error",
+    [
+        (96, "CROSS_CORRELATION", "qualified only on SM100"),
+        (128, "CONVOLUTION", "expect convolution mode"),
+    ],
+)
+def test_dense_explicit_plan_checks_support(monkeypatch, channels, mode, error):
+    """An explicit plan can be built without a separate graph.check_support()."""
+    from cudnn.engines.engine_ids import FROST_CONV_FPROP_ID_BASE
+
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    monkeypatch.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.9.0")))
+    monkeypatch.setattr(buffers, "current_sm", lambda: 103)
+    monkeypatch.setattr(device, "ambient_device", lambda: 0)
+    monkeypatch.setattr("cudnn._pygraph._current_stream", lambda ordinal: 0)
+    monkeypatch.setattr("cudnn._device.execution_partition", lambda stream, ordinal: None)
+    graph = _causal_graph(channels, channels, cudnn.data_type.BFLOAT16, mode)
+    monkeypatch.setattr(graph, "_ensure_lowered", lambda: None)
+    graph.create_execution_plan(FROST_CONV_FPROP_ID_BASE, {})
+    graph.select_plan(0)
+    with pytest.raises(NotImplementedError, match=error):
+        graph.build_plans()
 
 
 @pytest.mark.parametrize("sm", (100, 103))
@@ -21,15 +63,11 @@ pytestmark = [pytest.mark.L0, pytest.mark.cpu_only_test]
     [(96, 96, cudnn.data_type.BFLOAT16), (96, 192, cudnn.data_type.BFLOAT16), (128, 96, cudnn.data_type.BFLOAT16), (96, 96, cudnn.data_type.FLOAT)],
 )
 def test_frost_c96_architecture_admission(monkeypatch, sm, channels, k, dtype):
+    """Restrict BF16 C96 to SM100 while preserving other dense shapes on SM103."""
     # Pin the version so the architecture contract is tested with older wheels too.
-    """Restrict BF16 C96 to SM100 without removing existing SM103 channel and dtype support."""
     monkeypatch.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.9.0")))
     monkeypatch.setattr(buffers, "current_sm", lambda: sm)
-    graph = cudnn.pygraph(io_data_type=dtype, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
-    x = graph.tensor(dim=(1, channels, 1, 7, 9), stride=(channels * 63, 1, channels * 63, channels * 9, channels), data_type=dtype)
-    w = graph.tensor(dim=(k, channels, 3, 3, 3), stride=(channels * 27, 1, channels * 9, channels * 3, channels), data_type=dtype)
-    y = graph.conv_fprop(x, w, pre_padding=(2, 1, 1), post_padding=(0, 1, 1), stride=(1, 1, 1), dilation=(1, 1, 1))
-    y.set_output(True).set_data_type(dtype).set_dim((1, k, 1, 7, 9)).set_stride((k * 63, 1, k * 63, k * 9, k))
+    graph = _causal_graph(channels, k, dtype)
     if sm == 103 and channels == 96 and dtype == cudnn.data_type.BFLOAT16:
         with pytest.raises(NotImplementedError, match="BF16 C96 causal convolution is qualified only on SM100"):
             FrostConvFpropEngine().check_support(graph)
@@ -56,13 +94,10 @@ def test_frost_c96_compiler_uses_build_device_and_target(monkeypatch, depth, k):
         finally:
             active[0] = previous
 
-    class HardwareInfo:
-        def __init__(self):
-            assert active[0] == target[0]
-
-        def get_max_active_clusters(self, cluster_size):
-            queried.append(active[0])
-            return 10 + active[0]
+    def max_active_clusters(cluster_size, device):
+        assert device == active[0] == target[0]
+        queried.append(device)
+        return 10 + device
 
     def compile_kernel(*args, options):
         """Record compilation while checking the active device, target, occupancy, and scan argument."""
@@ -76,7 +111,7 @@ def test_frost_c96_compiler_uses_build_device_and_target(monkeypatch, depth, k):
         return result
 
     monkeypatch.setattr(sm100_conv_fprop, "device_context", device_context)
-    monkeypatch.setattr(sm100_conv_fprop.utils, "HardwareInfo", HardwareInfo)
+    monkeypatch.setattr(sm100_conv_fprop.occupancy, "max_active_clusters", max_active_clusters)
     monkeypatch.setattr(sm100_conv_fprop.cute, "compile", compile_kernel)
     sm100_conv_fprop._compile_cached.cache_clear()
     try:

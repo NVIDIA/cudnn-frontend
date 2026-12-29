@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import cudnn
 import cutlass
-import cutlass.utils as cutlass_utils
 import pytest
 import torch
 from cuda.bindings import driver as cuda_drv
 
 from cudnn.conv.frost.templates import sm100_conv_fprop
 from cudnn.conv.frost.tile_config import by_name
+from cudnn.frost.occupancy import max_active_clusters
 
 from utils import (
     _active_sm,
@@ -192,7 +192,7 @@ def test_frost_fprop_warm_refill(group: int) -> None:
     conv_params = tuple(tuple(cutlass.Int32(v) for v in vals) for vals in (pad, pad, stride, dilation))
     stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
 
-    max_clusters = cutlass_utils.HardwareInfo().get_max_active_clusters(group)
+    max_clusters = max_active_clusters(group)
     work_items = (ncdhw[0] * ncdhw[2] * ncdhw[3] * ncdhw[4]) // (tile.cta_tile_m * group)
     refills = max(1, work_items // max_clusters - 2)
 
@@ -239,7 +239,7 @@ def test_frost_fprop_c96_four_output_warm_refill(monkeypatch) -> None:
     workspace = torch.empty(max(graph.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
     pack = {x: image, w: weight, y: output}
 
-    max_clusters = cutlass_utils.HardwareInfo().get_max_active_clusters(2)
+    max_clusters = max_active_clusters(2)
     work_items = (ncdhw[0] * ncdhw[2] * ncdhw[3] * ncdhw[4]) // (128 * 2 * 4)
     refills = max(1, (work_items // max_clusters - 1) * 4)
 

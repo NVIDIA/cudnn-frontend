@@ -651,11 +651,11 @@ def _model_two_parts(monkeypatch, template, order):
     from cudnn.frost import device as frost_device
 
     current, compiled = [0], []
-    monkeypatch.setattr(frost_device, "current_device", lambda: current[0])
+    monkeypatch.setattr(frost_device, "ambient_device", lambda: current[0])
     monkeypatch.setattr(frost_device, "compute_capability", lambda device: order[device])
 
     def record(*args, options, **kwargs):
-        compiled.append((current[0], options))
+        compiled.append((frost_device.current_device(), options))
         return compiled[-1]
 
     monkeypatch.setattr(template, "device_context", lambda device: contextlib.nullcontext())
@@ -663,13 +663,13 @@ def _model_two_parts(monkeypatch, template, order):
     return current, compiled
 
 
-_PART_ORDERS = pytest.mark.parametrize("order", [((10, 0), (10, 3)), ((10, 3), (10, 0))], ids=["sm100_then_sm103", "sm103_then_sm100"])
+_PART_ORDERS = [pytest.param(((10, 0), (10, 3)), id="sm100_then_sm103"), pytest.param(((10, 3), (10, 0)), id="sm103_then_sm100")]
 _TARGETS = {(10, 0): "sm_100a", (10, 3): "sm_103a"}
 
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
-@_PART_ORDERS
+@pytest.mark.parametrize("order", _PART_ORDERS)
 @requires_block_scale_cutedsl
 def test_block_scale_compiler_cache_keys_on_the_build_device(monkeypatch, order) -> None:
     """An SM100 and an SM103 GPU in one process each compile their own artifact for their own target, in either order, and a
@@ -690,19 +690,28 @@ def test_block_scale_compiler_cache_keys_on_the_build_device(monkeypatch, order)
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
-@_PART_ORDERS
+@pytest.mark.parametrize("order", _PART_ORDERS)
 @requires_dense_cutedsl
 def test_dense_compiler_cache_keys_on_the_build_device(monkeypatch, order) -> None:
-    """The dense template's cache follows the build device and its target the same way."""
+    """The dense cache follows the graph handle even when the other GPU is current."""
+    from cudnn.frost.device import build_device
     from cudnn.conv.frost.templates import sm100_conv_fprop
 
     current, compiled = _model_two_parts(monkeypatch, sm100_conv_fprop, order)
-    monkeypatch.setattr(sm100_conv_fprop.utils, "HardwareInfo", lambda: type("HardwareInfo", (), {"get_max_active_clusters": lambda self, size: 1})())
+    queried = []
+
+    def max_active_clusters(size, device):
+        queried.append((size, device))
+        return 1
+
+    monkeypatch.setattr(sm100_conv_fprop.occupancy, "max_active_clusters", max_active_clusters)
     sm100_conv_fprop._compile_cached.cache_clear()
     try:
         for device in (0, 1, 0, 1):
-            current[0] = device
-            assert sm100_conv_fprop.compile(ncdhw=(1, 128, 1, 1, 1), ktrs=(128, 1, 1, 1), tile_config=ConvTileConfig(128, 128, 128, 1))[0] == device
+            current[0] = 1 - device
+            with build_device(device):
+                assert sm100_conv_fprop.compile(ncdhw=(1, 128, 1, 1, 1), ktrs=(128, 1, 1, 1), tile_config=ConvTileConfig(128, 128, 128, 1))[0] == device
     finally:
         sm100_conv_fprop._compile_cached.cache_clear()
+    assert queried == [(1, 0), (1, 1)]
     assert compiled == [(device, f"--enable-tvm-ffi --gpu-arch {_TARGETS[order[device]]}") for device in (0, 1)]
