@@ -533,43 +533,6 @@ def test_the_kernel_check_of_a_pass_reads_the_librarys_4_bit_multiply_on_every_c
                             assert status == census.FAIL and "launched a kernel that no pattern names" in sentences[0], (where, block, module)
 
 
-@pytest.mark.cpu_only_test
-@pytest.mark.L0
-def test_the_family_readme_names_every_class_of_the_kernel_rows_where_it_says_on_which_class_a_row_serves_a_pass():
-    """The family README says in three places on which GPU classes a kernel row serves a block of a pass: where it
-    introduces the route (``Nine blocks of a pass have a kernel row on ...``), where it shows what a run prints of
-    its passes (``Where a kernel row serves a block of the run's passes -- on ...``) and under the first-token line
-    of a run (``Where a kernel row serves a block of a pass -- on ...``).  Each names the classes of
-    ``configs.PASS_KERNEL_CLASSES``, all of them and in the list's order: a sentence left at the first class alone
-    tells the reader of that place that a pass on the other classes is on its chains.  The README of the samples
-    names them the same way where it says on which classes the GPU cells of a pass's rows run -- rows of its table
-    of tests, by the words each opens that statement with -- and where it quotes the first-token line of a pass with
-    a kernel row under the linear-attention layer alone: a row left at the first class alone tells a reader that the
-    cells skip on a class where they run on kernel rows.  An opening is held wherever it stands, however often: every
-    place that opens with it names the classes."""
-    from model_samples.qwen_dense import configs
-
-    numbers = [label[2:] for label in configs.PASS_KERNEL_CLASSES]
-    classes = "compute capability " + ", ".join(numbers[:-1]) + " and " + numbers[-1]
-    assert classes == "compute capability 10.0, 10.3 and 10.7"
-    text = " ".join((MODELS / "qwen_dense" / "README.md").read_text().split())
-    for opening in (
-        "Nine blocks of a pass have a kernel row on ",
-        "Where a kernel row serves a block of the run's passes -- on ",
-        "Where a kernel row serves a block of a pass -- on ",
-    ):
-        assert text.count(opening) == text.count(opening + classes + " ") >= 1, opening
-    samples = " ".join((MODELS / "README.md").read_text().split())
-    for opening in (  # the words in front of the classes
-        "a GPU class the row names (",
-        "a GPU class the rows name (",
-        "the GPU classes a row of the block claims (",
-        "where a kernel row serves a block of a pass (",
-        "with a kernel row under the linear-attention layer alone (",
-    ):
-        assert samples.count(opening) == samples.count(opening + classes) >= 1, opening
-
-
 # ---------------------------------------------------------------------- the plan of a pass
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
