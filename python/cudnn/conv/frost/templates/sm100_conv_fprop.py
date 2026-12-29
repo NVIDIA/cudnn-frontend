@@ -112,7 +112,8 @@ def _kernel(
     alpha: Optional[cutlass.Float32],
     # Optional FP32 scale on the source tensor added before the activation
     # (cuDNN's beta); None compiles no source load/blend and omits warp 6.
-    # Runtime beta == 0 skips loading and blending the source.
+    # Passing a runtime beta (including 0.0) always reads and blends the source
+    # with IEEE-754 pointwise semantics.
     beta: Optional[cutlass.Float32],
 ) -> None:
     """Implicit-GEMM fprop kernel: TMA load + tcgen05 MMA + TMA store."""
@@ -167,22 +168,17 @@ def _kernel(
     tma_warp_id = 5
     epi_load_warp_id = 6
 
-    # beta == 0 must not read the source: cuDNN allows it to hold anything.
     use_beta = beta is not None
-    c_src_active = False
-    if cutlass.const_expr(use_beta):
-        c_src_active = beta != cutlass.Float32(0.0)
 
     # Prefetch the TMA descriptors; the descriptor cache is shared across the
-    # cluster. The epilogue C-source descriptor is prefetched only when beta != 0.
+    # cluster. The epilogue C-source descriptor is prefetched when beta is compiled in.
     if warp_idx == mma_warp_id:
         prims.prefetch_tensormap(tma_a_desc.get_ptr())
         prims.prefetch_tensormap(tma_b_desc.get_ptr())
         prims.prefetch_tensormap(tma_c_desc.get_ptr())
     if cutlass.const_expr(use_beta):
         if warp_idx == epi_load_warp_id:
-            if c_src_active:
-                prims.prefetch_tensormap(tma_c_src_desc.get_ptr())
+            prims.prefetch_tensormap(tma_c_src_desc.get_ptr())
 
     # ===== Shared memory: data tiles + mbarriers + cluster init =====
     #
@@ -850,31 +846,30 @@ def _kernel(
                     if cutlass.const_expr(alpha is not None):
                         t2r_rmem = t2r_rmem * _full_like(t2r_rmem, alpha)
                     if cutlass.const_expr(use_beta and num_input_c_stage > 0):
-                        if c_src_active:
-                            while not prims.mbarrier_try_wait_parity(
-                                c_in_full_mbar_ptr.subview(c_in_stage_idx),
-                                c_in_full_phase_bit,
-                                time_limit=10000000,
-                            ):
-                                pass
-                            c_in_tile_base = sC_in.subview(c_in_stage_idx * (_c_tile_rows * _epi_subtile_n))
-                            c_sw = _c_smem_swizzle(c_dtype, subtile_n)
-                            vsize = 128 // c_dtype.width
-                            blended = cutlass.Array(cutlass.Float32, t2r_inst_repx)
-                            blended[0:t2r_inst_repx] = t2r_rmem
-                            for j in cutlass.range_constexpr(t2r_inst_repx // vsize):
-                                c_chunk = (
-                                    c_in_tile_base.subview(cutlass.Int32(smem_thread_offset + j * vsize))
-                                    .data_ptr()
-                                    .load_swizzled(
-                                        swizzle=c_sw,
-                                        alignment=16,
-                                        count=vsize,
-                                    )
+                        while not prims.mbarrier_try_wait_parity(
+                            c_in_full_mbar_ptr.subview(c_in_stage_idx),
+                            c_in_full_phase_bit,
+                            time_limit=10000000,
+                        ):
+                            pass
+                        c_in_tile_base = sC_in.subview(c_in_stage_idx * (_c_tile_rows * _epi_subtile_n))
+                        c_sw = _c_smem_swizzle(c_dtype, subtile_n)
+                        vsize = 128 // c_dtype.width
+                        blended = cutlass.Array(cutlass.Float32, t2r_inst_repx)
+                        blended[0:t2r_inst_repx] = t2r_rmem
+                        for j in cutlass.range_constexpr(t2r_inst_repx // vsize):
+                            c_chunk = (
+                                c_in_tile_base.subview(cutlass.Int32(smem_thread_offset + j * vsize))
+                                .data_ptr()
+                                .load_swizzled(
+                                    swizzle=c_sw,
+                                    alignment=16,
+                                    count=vsize,
                                 )
-                                for e in cutlass.range_constexpr(vsize):
-                                    blended[j * vsize + e] = blended[j * vsize + e] + beta * c_chunk[e].to(cutlass.Float32)
-                            t2r_rmem = blended[0:t2r_inst_repx]
+                            )
+                            for e in cutlass.range_constexpr(vsize):
+                                blended[j * vsize + e] = blended[j * vsize + e] + beta * c_chunk[e].to(cutlass.Float32)
+                        t2r_rmem = blended[0:t2r_inst_repx]
                     t2r_rmem = epilogue_op(t2r_rmem)
 
                     # RMEM -> SMEM. Every datapath writes its contiguous per-lane
@@ -918,20 +913,18 @@ def _kernel(
                                 mode=prims.TMAStoreMode.IM2COL,
                             )
                             if cutlass.const_expr(use_beta and num_input_c_stage > 0):
-                                if c_src_active:
-                                    if warp_idx == epilogue_warp_ids[0]:
-                                        prims.mbarrier_arrive(c_in_empty_mbar_ptr.subview(c_in_stage_idx))
+                                if warp_idx == epilogue_warp_ids[0]:
+                                    prims.mbarrier_arrive(c_in_empty_mbar_ptr.subview(c_in_stage_idx))
                         prims.cp_async_bulk_commit_group()
                         # Keep at most num_c_stage-1 inflight so the next iteration
                         # can reuse a drained SMEM stage.
                         prims.cp_async_bulk_wait_group(num_c_stage - 1, read=True)
 
                     if cutlass.const_expr(use_beta and num_input_c_stage > 0):
-                        if c_src_active:
-                            c_in_stage_idx += 1
-                            if c_in_stage_idx == num_input_c_stage:
-                                c_in_stage_idx = 0
-                                c_in_full_phase_bit = c_in_full_phase_bit ^ 1
+                        c_in_stage_idx += 1
+                        if c_in_stage_idx == num_input_c_stage:
+                            c_in_stage_idx = 0
+                            c_in_full_phase_bit = c_in_full_phase_bit ^ 1
 
                     prims.barrier_cta_sync(epilog_sync_bar_id, thread_count=threads_in_epilogue)
 
@@ -972,54 +965,53 @@ def _kernel(
     # ---- Epilogue C-source TMA load warp (warp 6) ----
     elif warp_idx == epi_load_warp_id:
         if cutlass.const_expr(use_beta and num_input_c_stage > 0):
-            if c_src_active:
-                c_in_stage_idx = 0
-                z_divisor, p_divisor, q_divisor = zpq_divisors
-                subtile_n = _epi.subtile_n
-                warp_n_count = _epi.warp_n_count
-                subtile_cnt = (mma_tiler[1] // warp_n_count) // subtile_n
-                while work_tile.is_valid_tile:
-                    cur_tile_coord = work_tile.tile_idx
-                    mma_tile_coord_mnl = (
-                        cur_tile_coord[0] // (2 if use_2cta_instrs else 1),
-                        cur_tile_coord[1],
-                        cur_tile_coord[2],
-                    )
-                    m_off_cta_base = (
-                        mma_tile_coord_mnl[0] * mma_tiler[0] * m_tiles_per_work
-                        + (cta_rank_in_cluster % _atom_thr if use_2cta_instrs else 0) * mma_tiler_per_cta_m
-                    )
-                    k_off_base = mma_tile_coord_mnl[1] * mma_tiler[1]
-                    for output_tile in cutlass.range_constexpr(m_tiles_per_work):
-                        m_off_cta = m_off_cta_base + output_tile * mma_tiler[0]
-                        div, q_out = divmod(m_off_cta, q_divisor)
-                        div, p_out = divmod(div, p_divisor)
-                        n_out, z_out = divmod(div, z_divisor)
-                        for subtile_idx in cutlass.range(subtile_cnt):
-                            mbar_full = c_in_full_mbar_ptr.subview(c_in_stage_idx)
-                            mbar_empty = c_in_empty_mbar_ptr.subview(c_in_stage_idx)
-                            while not prims.mbarrier_try_wait_parity(mbar_empty, c_in_empty_phase_bit, time_limit=10000000):
-                                pass
-                            sC_in_stage = sC_in.subview(c_in_stage_idx * (_c_tile_rows * _epi_subtile_n))
-                            if is_elected:
-                                prims.mbarrier_arrive_expect_tx(mbar_full, _c_stage_bytes)
-                                for band_idx in cutlass.range_constexpr(warp_n_count):
-                                    k_off = k_off_base + band_idx * (mma_tiler[1] // warp_n_count) + subtile_idx * subtile_n
-                                    band_smem_base = sC_in_stage.subview(band_idx * mma_tiler_per_cta_m * subtile_n)
-                                    prims.cp_async_bulk_tensor_shared_cta_global(
-                                        band_smem_base,
-                                        tma_c_src_desc.get_ptr(),
-                                        (k_off, q_out, p_out, z_out, n_out),
-                                        mbar_full,
-                                        [0, 0, 0],
-                                        mode=prims.TMALoadMode.IM2COL,
-                                    )
-                            c_in_stage_idx += 1
-                            if c_in_stage_idx == num_input_c_stage:
-                                c_in_stage_idx = 0
-                                c_in_empty_phase_bit = c_in_empty_phase_bit ^ 1
-                    tile_sched.advance_to_next_work()
-                    work_tile = tile_sched.get_current_work()
+            c_in_stage_idx = 0
+            z_divisor, p_divisor, q_divisor = zpq_divisors
+            subtile_n = _epi.subtile_n
+            warp_n_count = _epi.warp_n_count
+            subtile_cnt = (mma_tiler[1] // warp_n_count) // subtile_n
+            while work_tile.is_valid_tile:
+                cur_tile_coord = work_tile.tile_idx
+                mma_tile_coord_mnl = (
+                    cur_tile_coord[0] // (2 if use_2cta_instrs else 1),
+                    cur_tile_coord[1],
+                    cur_tile_coord[2],
+                )
+                m_off_cta_base = (
+                    mma_tile_coord_mnl[0] * mma_tiler[0] * m_tiles_per_work
+                    + (cta_rank_in_cluster % _atom_thr if use_2cta_instrs else 0) * mma_tiler_per_cta_m
+                )
+                k_off_base = mma_tile_coord_mnl[1] * mma_tiler[1]
+                for output_tile in cutlass.range_constexpr(m_tiles_per_work):
+                    m_off_cta = m_off_cta_base + output_tile * mma_tiler[0]
+                    div, q_out = divmod(m_off_cta, q_divisor)
+                    div, p_out = divmod(div, p_divisor)
+                    n_out, z_out = divmod(div, z_divisor)
+                    for subtile_idx in cutlass.range(subtile_cnt):
+                        mbar_full = c_in_full_mbar_ptr.subview(c_in_stage_idx)
+                        mbar_empty = c_in_empty_mbar_ptr.subview(c_in_stage_idx)
+                        while not prims.mbarrier_try_wait_parity(mbar_empty, c_in_empty_phase_bit, time_limit=10000000):
+                            pass
+                        sC_in_stage = sC_in.subview(c_in_stage_idx * (_c_tile_rows * _epi_subtile_n))
+                        if is_elected:
+                            prims.mbarrier_arrive_expect_tx(mbar_full, _c_stage_bytes)
+                            for band_idx in cutlass.range_constexpr(warp_n_count):
+                                k_off = k_off_base + band_idx * (mma_tiler[1] // warp_n_count) + subtile_idx * subtile_n
+                                band_smem_base = sC_in_stage.subview(band_idx * mma_tiler_per_cta_m * subtile_n)
+                                prims.cp_async_bulk_tensor_shared_cta_global(
+                                    band_smem_base,
+                                    tma_c_src_desc.get_ptr(),
+                                    (k_off, q_out, p_out, z_out, n_out),
+                                    mbar_full,
+                                    [0, 0, 0],
+                                    mode=prims.TMALoadMode.IM2COL,
+                                )
+                        c_in_stage_idx += 1
+                        if c_in_stage_idx == num_input_c_stage:
+                            c_in_stage_idx = 0
+                            c_in_empty_phase_bit = c_in_empty_phase_bit ^ 1
+                tile_sched.advance_to_next_work()
+                work_tile = tile_sched.get_current_work()
 
 
 _kernel.set_name_prefix("cudnn")
@@ -1497,8 +1489,8 @@ class _FpropKernel:
             raster_along=raster_along,
         )
 
-    def can_implement(self, ncdhw, k, ab_dtype, c_dtype, *geometry) -> bool:
-        return self._setup.can_implement(ncdhw, k, ab_dtype, c_dtype, *geometry)
+    def can_implement(self, ncdhw, k, ab_dtype, c_dtype, *geometry, has_beta: bool = False) -> bool:
+        return self._setup.can_implement(ncdhw, k, ab_dtype, c_dtype, *geometry, has_beta=has_beta)
 
     @cute.jit
     def __call__(
@@ -1528,8 +1520,9 @@ class _FpropKernel:
         ``c = epilogue_op(alpha * acc + beta * source)``. The source is
         ``c_input`` (same shape, dtype and layout as ``c``) or, when that is
         ``None``, the previous contents of ``c``. Leaving ``beta`` ``None``
-        compiles out the epilogue-load warp and source SMEM stages; runtime
-        ``beta == 0`` skips reading the source.
+        compiles out the epilogue-load warp and source SMEM stages and never
+        reads the source; passing a runtime ``beta`` (including ``0.0``) always
+        reads and blends the source.
         """
         p = self._setup
         # Derive the integer mma/stage/byte config.
@@ -1788,8 +1781,8 @@ class _PaddedFrameConv:
     launch: object
     workspace_bytes: int = 96 * 4
 
-    def __call__(self, image, weight, output, stream, upper_padding_dhw, lower_padding_dhw, stride_dhw, dilation_dhw, flags):
-        self.launch(image, weight, output, stream, upper_padding_dhw, lower_padding_dhw, stride_dhw, dilation_dhw, flags)
+    def __call__(self, image, weight, output, stream, upper_padding_dhw, lower_padding_dhw, stride_dhw, dilation_dhw, flags, *extra):
+        self.launch(image, weight, output, stream, upper_padding_dhw, lower_padding_dhw, stride_dhw, dilation_dhw, flags, *extra)
 
 
 def compile(
@@ -1804,14 +1797,17 @@ def compile(
     ab_dtype: Type[Numeric] = _DEFAULT_DTYPE,
     c_dtype: Type[Numeric] = _DEFAULT_DTYPE,
     tile_config: ConvTileConfig | None = None,
+    *,
+    has_alpha: bool = False,
+    has_beta: bool = False,
 ):  # noqa: A001
     """Select a tile and compile a convolution artifact with runtime geometry.
 
     Shapes, padding, stride, and dilation select the tile but do not specialize
-    the artifact. Dtypes, epilogue, resolved tile, build device, and GPU target
-    define the compile-cache key. C96 additionally specializes its channel sizes,
-    grouped-output schedule, and padded-plane scan. Graph geometry is validated
-    by the engine.
+    the artifact. Dtypes, epilogue, alpha/beta presence flags, resolved tile,
+    build device, and GPU target define the compile-cache key. C96 additionally
+    specializes its channel sizes, grouped-output schedule, and padded-plane
+    scan. Graph geometry is validated by the engine.
     """
     N, C, D, H, W = ncdhw
     K, T, R, S = ktrs
@@ -1825,7 +1821,13 @@ def compile(
             implicit_m,
             K,
             implicit_k,
-            predicate=lambda config: _is_dense_selection_candidate(config, implicit_m, K, channel_bytes, allow_c96=allow_c96),
+            predicate=lambda config: _is_dense_selection_candidate(config, implicit_m, K, channel_bytes, allow_c96=allow_c96)
+            and (
+                not has_beta
+                or _FpropKernel(cutlass.Float32, config).can_implement(
+                    ncdhw, K, ab_dtype, c_dtype, upper_padding_dhw, lower_padding_dhw, stride_dhw, dilation_dhw, ktrs[1:], has_beta=True
+                )
+            ),
         )
     else:
         violation = _dense_config_violation(tile_config, channel_bytes, allow_c96=allow_c96)
@@ -1833,7 +1835,7 @@ def compile(
             raise ValueError(f"dense convolution config {tile_config.name} is incompatible: {violation}")
 
     fprop_op = _FpropKernel(cutlass.Float32, tile_config)
-    if not fprop_op.can_implement(ncdhw, K, ab_dtype, c_dtype, upper_padding_dhw, lower_padding_dhw, stride_dhw, dilation_dhw, ktrs[1:]):
+    if not fprop_op.can_implement(ncdhw, K, ab_dtype, c_dtype, upper_padding_dhw, lower_padding_dhw, stride_dhw, dilation_dhw, ktrs[1:], has_beta=has_beta):
         raise testing.CantImplementError(
             f"Config {tile_config.name} not implementable: ncdhw={ncdhw}, ktrs={ktrs}, upper_padding_dhw={upper_padding_dhw}, "
             f"lower_padding_dhw={lower_padding_dhw}, stride_dhw={stride_dhw}, dilation_dhw={dilation_dhw}"
@@ -1874,6 +1876,8 @@ def compile(
         c96_output_channels=K if allow_c96 else 0,
         m_tiles_per_work=m_tiles_per_work,
         use_padded_plane_scan=use_padded_plane_scan,
+        has_alpha=has_alpha,
+        has_beta=has_beta,
     )
 
 
@@ -1890,6 +1894,8 @@ def _compile_cached(
     c96_output_channels: int = 0,
     m_tiles_per_work: int = 1,
     use_padded_plane_scan: bool = False,
+    has_alpha: bool = False,
+    has_beta: bool = False,
 ):
     """Reuse runtime geometry within each device, target, and C96 schedule variant."""
     with device_context(device):
@@ -1916,26 +1922,17 @@ def _compile_cached(
         runtime_tuple = (cutlass.Int32(0),) * 3
 
         max_active_clusters = utils.HardwareInfo().get_max_active_clusters(cluster_size)
-        if use_padded_plane_scan:
-            flags = make_fake_compact_tensor(cutlass.Int32, (96,), assumed_align=16)
-            return _PaddedFrameConv(
-                cute.compile(
-                    fprop_op,
-                    fake_a,
-                    fake_b,
-                    fake_c,
-                    max_active_clusters,
-                    make_fake_stream(),
-                    runtime_tuple,
-                    runtime_tuple,
-                    runtime_tuple,
-                    runtime_tuple,
-                    epilogue_op,
-                    flags,
-                    options=f"--enable-tvm-ffi --gpu-arch {gpu_arch}",
-                )
-            )
-        return cute.compile(
+        flags = make_fake_compact_tensor(cutlass.Int32, (96,), assumed_align=16) if use_padded_plane_scan else None
+        extra_args: tuple[Any, ...] = ()
+        if has_beta:
+            fake_c_input = make_fake_compact_tensor(c_dtype, fake_nzpqk, stride_order=(4, 3, 2, 1, 0), assumed_align=16)
+            extra_args = (flags, cutlass.Float32(1.0) if has_alpha else None, cutlass.Float32(0.0), fake_c_input)
+        elif has_alpha:
+            extra_args = (flags, cutlass.Float32(1.0))
+        elif use_padded_plane_scan:
+            extra_args = (flags,)
+
+        launch = cute.compile(
             fprop_op,
             fake_a,
             fake_b,
@@ -1947,5 +1944,7 @@ def _compile_cached(
             runtime_tuple,
             runtime_tuple,
             epilogue_op,
+            *extra_args,
             options=f"--enable-tvm-ffi --gpu-arch {gpu_arch}",
         )
+        return _PaddedFrameConv(launch) if use_padded_plane_scan else launch

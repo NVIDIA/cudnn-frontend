@@ -191,27 +191,32 @@ def test_frost_conv_beta_without_alpha() -> None:
 
 
 @pytest.mark.parametrize("tile_name", ["m128-1cta", "m64-2cta-banded", "m64-1cta-half-row"])
-def test_frost_conv_beta_zero_skips_source_and_matches_no_beta_kernel(tile_name: str) -> None:
-    """beta = 0 never reads the source and is bit-identical to the artifact compiled without beta."""
+def test_frost_conv_beta_zero_follows_ieee_pointwise_semantics(tile_name: str) -> None:
+    """beta = 0 multiplies the source (0 * NaN = NaN), while beta = None never reads it."""
     torch_dtype, dtype = _DTYPES["bf16"]
     channels, k = _channels_for("bf16")
     tile = _TILES[tile_name]
     generator = torch.Generator(device="cuda").manual_seed(97)
     image = torch.randn((_BATCH, channels, *_SPATIAL), generator=generator, device="cuda").to(torch_dtype)
     weight = torch.randn((k, channels, *_FILTER), generator=generator, device="cuda").to(torch_dtype)
+    source = torch.randn((_BATCH, k, *_OUTPUT_SPATIAL), generator=generator, device="cuda").to(torch_dtype)
     image = image.contiguous(memory_format=torch.channels_last_3d)
     weight = weight.contiguous(memory_format=torch.channels_last_3d)
+    source = source.contiguous(memory_format=torch.channels_last_3d)
     alpha = cutlass.Float32(_ALPHA)
 
     compiled_with_beta = _compile(dtype, tile, "identity", alpha=cutlass.Float32(1.0), beta=cutlass.Float32(0.0))
     compiled_no_beta = _compile(dtype, tile, "identity", alpha=cutlass.Float32(1.0), beta=None)
 
-    # The in-place source is all NaN, so any read would show up in the output.
-    with_beta = _run(compiled_with_beta, image, weight, _nan_output(torch_dtype, k), alpha, cutlass.Float32(0.0))
+    # On finite source, beta = 0 matches the beta = None kernel bit-for-bit.
+    with_beta_finite = _run(compiled_with_beta, image, weight, source.clone(), alpha, cutlass.Float32(0.0))
     without_beta = _run(compiled_no_beta, image, weight, _nan_output(torch_dtype, k), alpha, None)
+    assert torch.isfinite(without_beta.float()).all()
+    assert torch.equal(with_beta_finite, without_beta)
 
-    assert torch.isfinite(with_beta.float()).all()
-    assert torch.equal(with_beta, without_beta)
+    # On NaN source, beta = 0 still reads and multiplies (0.0 * NaN = NaN).
+    with_beta_nan = _run(compiled_with_beta, image, weight, _nan_output(torch_dtype, k), alpha, cutlass.Float32(0.0))
+    assert torch.isnan(with_beta_nan.float()).all()
 
 
 @pytest.mark.skipif(_active_sm() != 100, reason="BF16 C96 causal convolution is qualified only on SM100")
@@ -283,3 +288,70 @@ def test_frost_conv_c_input_requires_beta() -> None:
     """Supplying c_input when beta is None is rejected at compile time."""
     with pytest.raises(ValueError, match="beta"):
         _compile(cutlass.BFloat16, _TILES["m128-1cta"], "identity", beta=None, separate_source=True)
+
+
+def test_frost_conv_compile_factory_alpha_beta() -> None:
+    """compile() exposes has_alpha/has_beta for both in-place and separate c_input."""
+    torch_dtype, dtype = _DTYPES["bf16"]
+    channels, k = _channels_for("bf16")
+    image, weight, source = _inputs(torch_dtype, channels, k)
+    compiled = conv.compile(
+        ncdhw=(_BATCH, channels, *_SPATIAL),
+        ktrs=(k, *_FILTER),
+        upper_padding_dhw=_PAD,
+        lower_padding_dhw=_PAD,
+        epilogue="relu",
+        ab_dtype=dtype,
+        c_dtype=dtype,
+        tile_config=_TILES["m128-1cta"],
+        has_alpha=True,
+        has_beta=True,
+    )
+    # Out-of-place: explicit separate c_input.
+    output_oop = _run((compiled, 0), image, weight, _nan_output(torch_dtype, k), cutlass.Float32(_ALPHA), cutlass.Float32(-0.5), source)
+    _assert_matches(output_oop, _reference(image, weight, source, -0.5, "relu"))
+    # In-place: bind output as c_input using the same compiled artifact.
+    in_place = source.clone()
+    output_ip = _run((compiled, 0), image, weight, in_place, cutlass.Float32(_ALPHA), cutlass.Float32(-0.5), in_place)
+    _assert_matches(output_ip, _reference(image, weight, source, -0.5, "relu"))
+
+    if _active_sm() == 100:
+        ncdhw = (2, 96, 1, 16, 16)
+        lower_pad = (2, 1, 1)
+        upper_pad = (0, 1, 1)
+        compiled_c96 = conv.compile(
+            ncdhw=ncdhw,
+            ktrs=(96, 3, 3, 3),
+            upper_padding_dhw=upper_pad,
+            lower_padding_dhw=lower_pad,
+            ab_dtype=cutlass.BFloat16,
+            c_dtype=cutlass.BFloat16,
+            has_alpha=True,
+            has_beta=True,
+        )
+        assert isinstance(compiled_c96, conv._PaddedFrameConv)
+        img_c96 = make_input(ncdhw, torch.bfloat16, seed=701)
+        w_c96 = make_input((96, 96, 3, 3, 3), torch.bfloat16, seed=702)
+        src_c96 = make_input(ncdhw, torch.bfloat16, seed=703)
+        out_c96 = torch.full(ncdhw, float("nan"), dtype=torch.bfloat16, device="cuda").contiguous(memory_format=torch.channels_last_3d)
+        flags = torch.zeros((96,), dtype=torch.int32, device="cuda")
+        stream = cuda_driver.CUstream(torch.cuda.current_stream().cuda_stream)
+        to_ndhwc = lambda t: t.permute(0, 2, 3, 4, 1)  # noqa: E731
+        compiled_c96(
+            to_ndhwc(img_c96),
+            to_ndhwc(w_c96),
+            to_ndhwc(out_c96),
+            stream,
+            tuple(cutlass.Int32(v) for v in upper_pad),
+            tuple(cutlass.Int32(v) for v in lower_pad),
+            (cutlass.Int32(1),) * 3,
+            (cutlass.Int32(1),) * 3,
+            flags,
+            cutlass.Float32(_ALPHA),
+            cutlass.Float32(-0.5),
+            to_ndhwc(src_c96),
+        )
+        torch.cuda.synchronize()
+        padded = torch.nn.functional.pad(img_c96.double(), (1, 1, 1, 1, 2, 0))
+        expected = _ALPHA * torch.nn.functional.conv3d(padded, w_c96.double()) - 0.5 * src_c96.double()
+        _assert_matches(out_c96, expected)
