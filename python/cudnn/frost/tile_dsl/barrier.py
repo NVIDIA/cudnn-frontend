@@ -42,14 +42,14 @@ def wait_try(mb, phase):
 
 
 @cute.jit
-def wait(mb, phase, spin: cutlass.Constexpr[bool] = False):
+def wait(mb, phase, spin: cutlass.Constexpr[bool] = False, inline_asm: cutlass.Constexpr[bool] = False):
     """Spin on ``mb`` until its phase parity differs from ``phase``.
 
     ``spin=False`` (the default; an untouched call site compiles to the same cubin as before this kwarg existed) is the DSL
     wrapper's ``mbarrier.try_wait.parity`` with the ``time_limit`` suspend hint.  ``spin=True`` is the C++ reference's
     hint-less ``MBarrier::wait`` as inline PTX (the public wrapper always emits the 4-operand ``.timelimit`` form, so the
-    hint-less one has to be spelled by hand).  Both arms keep ``.acquire.cta`` ordering, the same parity test and the same
-    termination condition (spin until the phase flips; neither form has a real time limit, so ``timeout`` stays the hang
+    hint-less one has to be spelled by hand).  All arms keep ``.acquire.cta`` ordering, the same parity test and the same
+    termination condition (spin until the phase flips; no form has a real time limit, so ``timeout`` stays the hang
     detector).  Only the retry mechanics differ, and the difference is a PER-CALL-SITE choice, not a library default.
 
     MEASURED (host sm_107a trace-compiles at S=8K dense; perf on the Rubin node locked at 2376 MHz, A/B/A x3 with a control
@@ -72,6 +72,12 @@ def wait(mb, phase, spin: cutlass.Constexpr[bool] = False):
     the waits a warp parks in for a whole tile (scheduler credits and CLC responses, the TMA-STG's O-ready wait,
     ``tmem_dealloc``, the end-of-kernel drains) and every other consumer keep the default.
 
+    ``inline_asm=True`` writes the default arm as an inline-PTX loop: the same ``try_wait``, suspend hint and ordering.  It
+    is a CTK 13.5 workaround: that NVVM can move a barrier address computation into the wrapper's wait loop, and ptxas may
+    then spill registers.  The compiler cannot move code into inline asm.  Remove it once the supported toolchains no
+    longer need it.  The loop branches back with a plain ``bra``: a timed ``try_wait`` reports completion per thread, so
+    ``bra.uni``'s warp-uniform predicate is not guaranteed.  ``spin=True`` wins when both are set.
+
     The inline-PTX labels are scoped to the ``{ }`` block, so the fixed names are legal at every instantiation.  No
     ``predicate=`` is passed (the DSL can lower one onto the last operand's VALUE, see ``arrive_expect_tx``); if this loop
     is ever predicated, branch around it instead.
@@ -81,6 +87,13 @@ def wait(mb, phase, spin: cutlass.Constexpr[bool] = False):
             "{\n\t.reg .pred P1;\n\tLAB_WAIT:\n\t"
             "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 P1, [{$r0}], {$r1};\n\t"
             "@P1 bra.uni DONE;\n\tbra.uni LAB_WAIT;\n\tDONE:\n\t}",
+            read_only_args=[mb, cutlass.Int32(phase)],
+        )
+    elif cutlass.const_expr(inline_asm):
+        nvvm.inline_ptx(
+            "{\n\t.reg .pred P1;\n\tLAB_WAIT:\n\t"
+            f"mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 P1, [{{$r0}}], {{$r1}}, {WAIT_TIMEOUT};\n\t"
+            "@!P1 bra LAB_WAIT;\n\t}",
             read_only_args=[mb, cutlass.Int32(phase)],
         )
     else:
@@ -438,17 +451,18 @@ class MBarrier:
             count = int(self.init_count)
         nvvm.mbarrier_init(self.smem_ptr, count)
 
-    def wait(self, phase, spin: bool = False):
+    def wait(self, phase, spin: bool = False, inline_asm: bool = False):
         # spin=True opts THIS call site into the hint-less uniform spin (see wait()); a barrier declared with spin=True opts
-        # every wait on it in; the default is the sleeping form.  A barrier declared with try_wait=True waits through the
-        # DSL wrapper's untimed try_wait loop instead (the linear attention kernels: one SYNCS.PHASECHK + branch on sm100,
-        # no inline PTX, so their cubins are unchanged).
+        # every wait on it in; the default is the sleeping form, and inline_asm=True writes it as inline PTX (see wait()).
+        # A barrier declared with try_wait=True waits through the DSL wrapper's untimed try_wait loop instead (the linear
+        # attention kernels: one SYNCS.PHASECHK + branch on sm100, no inline PTX, so their cubins are unchanged).  A poll or
+        # try_wait declaration overrides both per-call kwargs.
         if cutlass.const_expr(self.poll):
             wait_poll(self.smem_ptr, phase, tight_iters=self.poll_tight, sleep_ns=self.poll_sleep_ns)
         elif cutlass.const_expr(self.try_wait):
             wait_try(self.smem_ptr, phase)
         else:
-            wait(self.smem_ptr, phase, spin=spin or self.spin)
+            wait(self.smem_ptr, phase, spin=spin or self.spin, inline_asm=inline_asm)
 
     def arrive(
         self,

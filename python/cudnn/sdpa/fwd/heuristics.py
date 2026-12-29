@@ -4967,13 +4967,7 @@ def nonpaged_thd_split_choice(caps: Capabilities, facts) -> Tuple[int, bool]:
     when that shortens waves x KV loop.
     """
     if _sm100_short_q_thd_split(caps, facts):
-        kv_tiles = _ceil_div(facts.s_kv, 128)
-        choice = _thd_split_wave_choice(facts, kv_tiles=kv_tiles, counted=True, rubin=False)
-        overfull = choice[0] == 1 and kv_tiles // 2 >= SM100_THD_SHORT_Q_OVERFULL_MIN_TILES
-        if overfull and tuple(facts.device_cc or ()) == (10, 0):
-            # Past the wave budget a 1-7 row launch is still bound by its KV loop: halving it beats the unsplit tile (cc 10.3 unmeasured).
-            return 2, facts.h_q > facts.h_kv
-        return choice
+        return _sm100_short_q_split(facts)[0]
     d128 = (facts.d_qk, facts.d_v) == (128, 128)
     if d128:
         # Reuse the MLA launch budget for native half ragged prefixes.
@@ -5033,6 +5027,56 @@ def _thd_split_wave_choice(facts, *, kv_tiles: int, counted: bool, rubin: bool) 
 
 SM100_THD_SHORT_Q_SPLIT_MAX_S_Q = 7  # nonpaged_thd_split_choice's prefill band starts at 8 query rows
 SM100_THD_SHORT_Q_OVERFULL_MIN_TILES = 8  # KV tiles per half when the short-Q split overfills its wave budget
+
+
+def _sm100_short_q_split(facts) -> Tuple[Tuple[int, bool], str]:
+    """nonpaged_thd_split_choice's (split count, packing) inside _sm100_short_q_thd_split, and what set it: "wave" (the budget's
+    choice, split or not), "overfull" (halving a long cache past the budget), "short_kv" (_sm100_q1_short_kv_split) or "short_q"
+    (_sm100_short_q_gqa_split)."""
+    kv_tiles = _ceil_div(facts.s_kv, 128)
+    choice = _thd_split_wave_choice(facts, kv_tiles=kv_tiles, counted=True, rubin=False)
+    if choice[0] > 1:
+        return choice, "wave"
+    if tuple(facts.device_cc or ()) == (10, 3) and facts.dynamic_scale:
+        # A runtime attn_scale keeps the unsplit tile there: it trails the backend (placement._runtime_scale_behind_backend), and
+        # the split was never timed against it.
+        return choice, "wave"
+    # Past the wave budget a 1-7 row launch is still bound by its KV loop: halving it beats the unsplit tile.
+    if kv_tiles // 2 >= SM100_THD_SHORT_Q_OVERFULL_MIN_TILES:
+        return (2, facts.h_q > facts.h_kv), "overfull"
+    if _sm100_q1_short_kv_split(facts, kv_tiles):
+        return (2, True), "short_kv"
+    if _sm100_short_q_gqa_split(facts, kv_tiles):
+        return (2, True), "short_q"
+    return choice, "wave"
+
+
+def sm100_short_q_split_reason(caps: Capabilities, facts) -> Optional[str]:
+    """What sets nonpaged_thd_split_choice inside _sm100_short_q_thd_split (_sm100_short_q_split's reason); None outside it."""
+    return _sm100_short_q_split(facts)[1] if _sm100_short_q_thd_split(caps, facts) else None
+
+
+def sm100_q1_short_kv_split(caps: Capabilities, facts) -> bool:
+    """Whether nonpaged_thd_split_choice splits this launch through the one-row short-cache halving (_sm100_q1_short_kv_split)."""
+    return sm100_short_q_split_reason(caps, facts) == "short_kv"
+
+
+def _sm100_q1_short_kv_split(facts, kv_tiles: int) -> bool:
+    """A one-row GQA launch whose cache is too short for the overfull halving still halves it on the packed single-Q split: the unsplit
+    multi-Q tile fills a few of its 128 rows per KV head, and at D64 reads K / V once per query head when the group does not divide
+    128. D64 power-of-two groups and MHA keep the unsplit tile, which keeps up with the split on caches under eight KV tiles."""
+    group = facts.h_q // facts.h_kv
+    return tuple(facts.device_cc or ()) == (10, 0) and facts.s_q == 1 and kv_tiles >= 2 and group > 1 and (facts.d_qk == 128 or 128 % group != 0)
+
+
+def _sm100_short_q_gqa_split(facts, kv_tiles: int) -> bool:
+    """The same GQA families at any 1-7 row count halve a cache of eight to fifteen KV tiles on the packed single-Q split; on cc 10.0
+    a D64 group that does not divide 128 halves any cache of two or more tiles. D64 power-of-two groups and MHA keep the unsplit tile
+    there, and so do shorter D128 caches, where the split's partials and combine cost about what the shorter loop saves."""
+    group = facts.h_q // facts.h_kv
+    if group <= 1 or not (facts.d_qk == 128 or 128 % group != 0):
+        return False
+    return kv_tiles >= 8 or (tuple(facts.device_cc or ()) == (10, 0) and facts.d_qk == 64 and kv_tiles >= 2)
 
 
 def _sm100_short_q_thd_split(caps: Capabilities, facts) -> bool:
@@ -6472,10 +6516,10 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
         policy_facts = replace(policy_facts, page_size=8)
     if mismatch(policy.capabilities, policy_facts) is not None:
         return []
+    # Knob generation still sees a runtime attn_scale (_sm100_short_q_split reads it); only the policy's admission drops it.
+    knob_facts = replace(policy_facts, dynamic_scale=True, scale_t=facts.scale_t) if facts.dynamic_scale else policy_facts
     sets = (
-        _knob_sets(policy, policy_facts, device_split=device_split_domain(policy.capabilities, facts))
-        if kind == "A"
-        else [_fallback_knobs(policy, policy_facts)]
+        _knob_sets(policy, knob_facts, device_split=device_split_domain(policy.capabilities, facts)) if kind == "A" else [_fallback_knobs(policy, policy_facts)]
     )
     by_name = {s.name: s for s in ENGINE_SPECS}
 
