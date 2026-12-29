@@ -93,5 +93,5 @@ def test_metadata_helpers_compile_portable_entries(monkeypatch, tmp_path):
     forward_metadata.compile_metadata.__wrapped__(("torch.int32", "torch.int32", None), device, arch)
     varlen_metadata.compile_metadata.__wrapped__("torch.int32", "torch.int32", 1, 1, device, arch)
     packed_lse.compile_packed_lse.__wrapped__("torch.int32", device, arch)
-    assert len(list(tmp_path.rglob("manifest.json"))) == 3
+    assert len(list(tmp_path.rglob("entry.json"))) == 3
     assert _tiers(tmp_path) == {"portable"}
