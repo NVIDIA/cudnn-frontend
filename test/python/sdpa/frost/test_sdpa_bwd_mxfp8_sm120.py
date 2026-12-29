@@ -255,12 +255,41 @@ def test_nonaligned_multi_tile_sequences(monkeypatch, width, shape):
     _independent_run(mx, monkeypatch, width, b=2, hq=4, hkv=2, sq=sq, skv=skv, out_dt=torch.bfloat16, causal=causal, repeat_outputs=2, **kw)
 
 
+def _run_child(code, env, cwd, timeout=180):
+    from pathlib import Path
+    import subprocess
+    import sys
+    import cudnn
+
+    preamble = (
+        "import faulthandler, sys\n"
+        "from pathlib import Path\n"
+        f"faulthandler.dump_traceback_later({max(timeout - 15, 1)}, exit=True)\n"
+        'sys.meta_path[:] = [f for f in sys.meta_path if "editable" not in str(f).lower()]\n'
+        "sys.path[:0] = sys.argv[1:4]\n"
+        "import cudnn\n"
+        "assert Path(cudnn.__file__).resolve().parent.parent == Path(sys.argv[1]).resolve(), cudnn.__file__\n"
+    )
+    argv = [
+        sys.executable,
+        "-c",
+        preamble + code,
+        str(Path(cudnn.__file__).resolve().parent.parent),
+        str(Path(__file__).resolve().parents[2]),
+        str(Path(__file__).resolve().parent),
+    ]
+    try:
+        proc = subprocess.run(argv, env=env, cwd=str(cwd), text=True, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        pytest.fail(f"subprocess timed out after {timeout}s:\n{exc.stdout}\n{exc.stderr}")
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+@pytest.mark.host_only(120)
 def test_ptx_pins_release_zero_mask(tmp_path):
     """Rule 11: both dQ and dK/dV mb_empty[0]/mb_empty[1] mbarrier.arrive sites depend on release_zero and stage loads."""
     import os
     import re
-    import subprocess
-    import sys
 
     code = (
         "import torch, cudnn, test_sdpa_bwd_mxfp8_sm100 as mx\n"
@@ -272,9 +301,9 @@ def test_ptx_pins_release_zero_mask(tmp_path):
         CUTE_DSL_KEEP="ptx",
         CUTE_DSL_DUMP_DIR=str(tmp_path),
         CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="1",
+        CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO="0",
     )
-    proc = subprocess.run([sys.executable, "-c", code], env=env, text=True, capture_output=True)
-    assert proc.returncode == 0, proc.stderr or proc.stdout
+    _run_child(code, env, tmp_path)
     ptx_files = list(tmp_path.rglob("*.ptx"))
     assert ptx_files, "expected dumped PTX"
     checked = 0
@@ -288,6 +317,8 @@ def test_ptx_pins_release_zero_mask(tmp_path):
     assert checked == 2, f"expected dQ and dK/dV kernel entries with 2 masked mbarrier.arrive sites each, got {checked}"
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group("gpu_exclusive")
 @pytest.mark.parametrize("width", [128, 512])
 def test_warm_stress_multi_refill(monkeypatch, width):
     """Rule 11 runtime check: warm and SMEM-poisoned back-to-back launches stay bit-exact against cold launches."""
@@ -319,8 +350,6 @@ def test_warm_stress_multi_refill(monkeypatch, width):
 def test_compiled_cache_reload_roundtrip(tmp_path):
     """Verify compiled-cache save and fresh-process disk reload with cute.compile forbidden."""
     import os
-    import subprocess
-    import sys
 
     cache_dir = str(tmp_path / "cache")
     common = (
@@ -354,7 +383,5 @@ def test_compiled_cache_reload_roundtrip(tmp_path):
         CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO="0",
     )
     env.pop("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", None)
-    p1 = subprocess.run([sys.executable, "-c", writer], env=env, text=True, capture_output=True)
-    assert p1.returncode == 0, p1.stderr or p1.stdout
-    p2 = subprocess.run([sys.executable, "-c", reader], env=env, text=True, capture_output=True)
-    assert p2.returncode == 0, p2.stderr or p2.stdout
+    _run_child(writer, env, tmp_path)
+    _run_child(reader, env, tmp_path)
