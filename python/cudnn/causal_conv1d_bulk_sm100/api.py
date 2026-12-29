@@ -93,16 +93,36 @@ def _lazy_negative_view_error(name: str) -> str:
     )
 
 
-def _require_stored_values(tensor: torch.Tensor, name: str) -> None:
-    """Turn a lazy negative view away.
+def _zero_tensor_error(name: str) -> str:
+    return (
+        f"{name} is a zero tensor (Tensor._is_zerotensor()): it has no storage, and the kernel reads and writes storage. "
+        "Pass a tensor with storage; clone() gives a zero tensor one"
+    )
 
-    Such a view has the shape, the strides and the address of the tensor it
-    views, so every layout check passes it, and no operand of the kernel
-    carries its sign.
+
+def _stored_values_error(tensor: torch.Tensor, name: str) -> Optional[str]:
+    """Say why the storage of ``tensor`` does not hold its values, or None.
+
+    A lazy negative view has the shape, the strides and the address of the
+    tensor it views, and no operand of the kernel carries its sign.  A zero
+    tensor has a layout and no storage: its data pointer is an offset from
+    null, aligned wherever that offset is.  Every layout check passes both.
+    The answer reads two flags of the tensor.
     """
 
     if tensor.is_neg():
-        raise ValueError(_lazy_negative_view_error(name))
+        return _lazy_negative_view_error(name)
+    if tensor._is_zerotensor():
+        return _zero_tensor_error(name)
+    return None
+
+
+def _require_stored_values(tensor: torch.Tensor, name: str) -> None:
+    """Turn away a lazy negative view and a zero tensor."""
+
+    error = _stored_values_error(tensor, name)
+    if error is not None:
+        raise ValueError(error)
 
 
 def _packed_num_sequences(cu_seqlens: torch.Tensor, total_tokens: int) -> int:
@@ -199,8 +219,9 @@ class CausalConv1dBulkFwdSm100(APIBase):
     remains inference-only until the matching backward primitive exists.
 
     The kernel reads and writes storage.  A lazy negative view
-    (``Tensor.is_neg()``) of any operand stores the negation of its values, so
-    it is rejected with ``ValueError``: a sample by ``check_support()``, a
+    (``Tensor.is_neg()``) of any operand stores the negation of its values,
+    and a zero tensor (``Tensor._is_zerotensor()``) has no storage, so both
+    are rejected with ``ValueError``: a sample by ``check_support()``, a
     tensor of a call by every ``execute()``.
     """
 
@@ -247,10 +268,11 @@ class CausalConv1dBulkFwdSm100(APIBase):
         # CuTe during compilation.
         # Metadata-only samples have no pointer to validate. Defer their
         # alignment check to the live tensors passed to execute().
-        # The lazy negative bit is not layout either: note a sample that
-        # carries it for check_support(); execute() asks the live tensors.
+        # The lazy negative bit and the zero-tensor flag are not layout
+        # either: note what a sample that carries one is declined with by
+        # check_support(); execute() asks the live tensors.
         self._sample_alignment_remainders = {}
-        self._sample_negative_views = []
+        self._sample_storage_errors = []
         for name, sample, alignment in (
             ("X", sample_x, 16),
             ("Weight", sample_weight, 16),
@@ -263,8 +285,9 @@ class CausalConv1dBulkFwdSm100(APIBase):
             data_ptr = getattr(sample, "data_ptr", None)
             if callable(data_ptr):
                 self._sample_alignment_remainders[name] = data_ptr() % alignment
-            if isinstance(sample, torch.Tensor) and sample.is_neg():
-                self._sample_negative_views.append(name)
+            storage_error = _stored_values_error(sample, name) if isinstance(sample, torch.Tensor) else None
+            if storage_error is not None:
+                self._sample_storage_errors.append(storage_error)
 
         self.batch_size = None
         self.sample_sequence_length = None
@@ -416,8 +439,8 @@ class CausalConv1dBulkFwdSm100(APIBase):
                 remainder != 0,
                 f"{name} data pointer must be {alignment}-byte aligned, " f"got address modulo {alignment} = {remainder}",
             )
-        for name in self._sample_negative_views:
-            self._value_error_if(True, _lazy_negative_view_error(name))
+        for storage_error in self._sample_storage_errors:
+            self._value_error_if(True, storage_error)
 
         descs = [
             ("X", self.x_desc),

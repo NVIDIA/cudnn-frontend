@@ -551,10 +551,13 @@ def _can_route_causal_conv1d_bulk(
         return False
     if cu_seqlens is not None and cu_seqlens.device != x.device:
         return False
-    # The route hands the kernel storage, past the dispatcher that resolves a lazy negative view (Tensor.is_neg()). Such a view
-    # stores the negation of its values behind the layout, the pitch and the alignment of the tensor it views, so no check
-    # below would stop it: it stays off the route at every layout, and the library primitive is given its resolved values.
-    if any(tensor.is_neg() for tensor in tensors) or (cu_seqlens is not None and cu_seqlens.is_neg()):
+    # The route hands the kernel storage, past the dispatcher that resolves an operand PyTorch keeps lazy. A lazy negative view
+    # (Tensor.is_neg()) stores the negation of its values behind the layout, the pitch and the alignment of the tensor it
+    # views. A zero tensor (Tensor._is_zerotensor()) has a layout and no storage: its data pointer is an offset from null,
+    # which the alignment check passes. No check below would stop either, so both stay off the route at every layout, and the
+    # library primitive is given their resolved values.
+    storage_operands = tensors if cu_seqlens is None else (*tensors, cu_seqlens)
+    if any(tensor.is_neg() or tensor._is_zerotensor() for tensor in storage_operands):
         return False
 
     x_btd = x.transpose(1, 2)

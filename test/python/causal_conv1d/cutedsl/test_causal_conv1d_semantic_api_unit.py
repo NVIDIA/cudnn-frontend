@@ -815,12 +815,27 @@ def test_pitched_rows_with_a_differentiable_initial_state_decline(monkeypatch):
     assert module._get_causal_conv1d_last_route() is None
 
 
-@pytest.mark.parametrize("operand", ["x-pitched", "x-contiguous", "weight", "bias", "cu_seqlens"])
+def _zero_tensors_like(tensor):
+    """Zero tensors (``Tensor._is_zerotensor()``) with the shape, the strides, the dtype and the placement ``tensor`` reports.
+    Neither has storage: the data pointer of the first is null, that of the second 16 bytes from null, an aligned address."""
+
+    span = 1 + sum((extent - 1) * stride for extent, stride in zip(tensor.shape, tensor.stride()))
+    zeros = []
+    for elements_in in (0, 16 // tensor.element_size()):
+        zero = torch._efficientzerotensor((elements_in + span,), dtype=tensor.dtype).as_strided(tuple(tensor.shape), tensor.stride(), elements_in)
+        assert zero._is_zerotensor() and zero.stride() == tensor.stride() and zero.data_ptr() == elements_in * tensor.element_size()
+        zeros.append(zero.as_subclass(type(tensor)))
+    return zeros
+
+
+@pytest.mark.parametrize("operand", ["x-pitched", "x-contiguous", "weight", "bias", "cu_seqlens", "x-pitched-zero-tensor"])
 def test_a_lazy_negative_view_stays_off_the_native_route(monkeypatch, operand):
     """The native route hands the kernel storage, and a lazy negative view (``Tensor.is_neg()``) stores the negation of its
-    values while it keeps the layout, the pitch and the alignment of the tensor it views."""
+    values while it keeps the layout, the pitch and the alignment of the tensor it views. A zero tensor
+    (``Tensor._is_zerotensor()``) has such a layout and no storage at all."""
 
     module = _ops_module()
+    cell, operand = operand, operand.removesuffix("-zero-tensor")
     x, weight = _native_layout_operands() if operand == "x-contiguous" else _pitched_operands()
     operands = {
         "x": x,
@@ -838,24 +853,30 @@ def test_a_lazy_negative_view_stays_off_the_native_route(monkeypatch, operand):
     monkeypatch.setattr(module.torch.ops.cudnn, "causal_conv1d_fwd_primitive", lambda *args: expected)
 
     with torch.no_grad():
-        # The stored operands take the route; the lazy negative view of one of them, same address and strides, does not.
+        # The stored operands take the route; the lazy negative view of one of them, same address and strides, does not, and
+        # neither does a zero tensor with those strides.
         assert module._can_route_causal_conv1d_bulk(*operands.values(), "silu") is True
         name = "x" if operand.startswith("x-") else operand
         stored = operands[name]
-        operands[name] = torch._neg_view(stored)
-        assert operands[name].is_neg() and operands[name].data_ptr() == stored.data_ptr() and operands[name].stride() == stored.stride()
-        assert module._can_route_causal_conv1d_bulk(*operands.values(), "silu") is False
+        if cell.endswith("-zero-tensor"):
+            lazy_forms = _zero_tensors_like(stored)
+        else:
+            lazy_forms = [torch._neg_view(stored)]
+            assert lazy_forms[0].is_neg() and lazy_forms[0].data_ptr() == stored.data_ptr() and lazy_forms[0].stride() == stored.stride()
+        for lazy in lazy_forms:
+            operands[name] = lazy
+            assert module._can_route_causal_conv1d_bulk(*operands.values(), "silu") is False
 
-        x, weight, bias, cu_seqlens = operands.values()
-        # A stateful or packed call has no other route: it declines.
-        with pytest.raises(NotImplementedError, match="cannot execute this stateful causal_conv1d call"):
-            module.causal_conv1d(x, weight, bias, activation="silu", cu_seqlens=cu_seqlens, return_final_states=True)
-        with pytest.raises(NotImplementedError, match="cannot execute this cu_seqlens-packed causal_conv1d call"):
-            module.causal_conv1d(x, weight, bias, activation="silu", cu_seqlens=cu_seqlens)
-        if name != "cu_seqlens":
-            # A plain call goes to the library primitive as it was given: a registered operator, which PyTorch hands resolved values.
-            assert module.causal_conv1d(x, weight, bias, activation="silu") is expected
-            assert module._get_causal_conv1d_last_route() == "generic-cudnn"
+            x, weight, bias, cu_seqlens = operands.values()
+            # A stateful or packed call has no other route: it declines.
+            with pytest.raises(NotImplementedError, match="cannot execute this stateful causal_conv1d call"):
+                module.causal_conv1d(x, weight, bias, activation="silu", cu_seqlens=cu_seqlens, return_final_states=True)
+            with pytest.raises(NotImplementedError, match="cannot execute this cu_seqlens-packed causal_conv1d call"):
+                module.causal_conv1d(x, weight, bias, activation="silu", cu_seqlens=cu_seqlens)
+            if name != "cu_seqlens":
+                # A plain call goes to the library primitive as it was given: a registered operator, which PyTorch hands resolved values.
+                assert module.causal_conv1d(x, weight, bias, activation="silu") is expected
+                assert module._get_causal_conv1d_last_route() == "generic-cudnn"
 
 
 @pytest.mark.parametrize(

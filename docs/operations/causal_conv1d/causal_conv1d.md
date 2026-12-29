@@ -44,9 +44,10 @@ with BF16 activations and an FP32 filter has no route left and declines with
 
 The optimized route reads and writes storage. A lazy negative view
 (`Tensor.is_neg()`) stores the negation of its values behind the layout of the
-tensor it views, so a call whose `x`, `weight`, `bias` or `cu_seqlens` is such
-a view is not taken by the optimized route either, contiguous or at a pitch:
-it is served or declined as described above.
+tensor it views, and a zero tensor (`Tensor._is_zerotensor()`) has a layout and
+no storage. A call whose `x`, `weight`, `bias` or `cu_seqlens` is one of the
+two is not taken by the optimized route either, contiguous or at a pitch: it is
+served or declined as described above.
 
 ```python
 from cudnn.ops import causal_conv1d

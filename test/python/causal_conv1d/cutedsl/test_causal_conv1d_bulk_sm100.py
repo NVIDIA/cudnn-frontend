@@ -630,6 +630,58 @@ def test_lazy_negative_view_of_rows_at_a_pitch_is_turned_away_before_launch():
         causal_conv1d(negative.transpose(1, 2), weight, None, "silu", return_final_states=True)
 
 
+@torch.no_grad()
+def test_zero_tensor_with_the_layout_of_rows_at_a_pitch_is_turned_away_before_launch():
+    """The kernel reads storage, and a zero tensor (``Tensor._is_zerotensor()``) has the layout of rows at a pitch and no
+    storage: the cached plan of such rows declines it, the operation keeps it off the route, and a plain call computes on
+    the zeros PyTorch hands the library primitive."""
+
+    wrapper = _load_wrapper()
+    import cudnn
+    from cudnn._causal_conv1d_arch import uses_vec8_schedule
+    from cudnn.ops.causal_conv1d import _can_route_causal_conv1d_bulk, _get_causal_conv1d_last_route, causal_conv1d
+
+    torch.manual_seed(20261231)
+    batch, tokens, channels, pitch = 2, 9, 264, 272
+    values = torch.randn(batch, tokens, channels, device="cuda", dtype=torch.bfloat16)
+    pitched, _ = _rows_at_a_pitch(values, pitch)
+    weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
+    # The scalar schedule declines the pitched layout itself; contiguous rows hold the rule there.
+    rows = pitched if uses_vec8_schedule(torch.cuda.get_device_capability(), channels) else values
+    zero = torch._efficientzerotensor((batch, tokens, rows.stride(1)), dtype=torch.bfloat16, device="cuda")[:, :, :channels]
+    assert zero._is_zerotensor() and zero.shape == rows.shape and zero.stride() == rows.stride()
+    zero_weight = torch._efficientzerotensor((channels, 4), dtype=torch.bfloat16, device="cuda")
+
+    before = wrapper(rows, weight)["output_tensor"]
+    with pytest.raises(ValueError, match="X is a zero tensor"):
+        wrapper(zero, weight)
+    with pytest.raises(ValueError, match="Weight is a zero tensor"):
+        wrapper(rows, zero_weight)
+    _assert_state_bits_equal(wrapper(rows, weight)["output_tensor"], before)
+
+    assert _can_route_causal_conv1d_bulk(rows.transpose(1, 2), weight, None, None, "silu")
+    assert not _can_route_causal_conv1d_bulk(zero.transpose(1, 2), weight, None, None, "silu")
+    assert not _can_route_causal_conv1d_bulk(rows.transpose(1, 2), zero_weight, None, None, "silu")
+    with pytest.raises(NotImplementedError, match="cannot execute this stateful causal_conv1d call"):
+        causal_conv1d(zero.transpose(1, 2), weight, None, "silu", return_final_states=True)
+
+    # A plain call goes to the library primitive, a registered operator, which PyTorch hands materialized zeros: it gives
+    # what the same call gives for stored zeros in a layout the route does not take.
+    bias = torch.randn(channels, device="cuda", dtype=torch.bfloat16)
+    stored_zeros = torch.zeros(batch, channels, tokens, device="cuda", dtype=torch.bfloat16)
+    assert not _can_route_causal_conv1d_bulk(stored_zeros, weight, bias, None, "silu")
+    if getattr(cudnn, "causal_conv1d_forward", None) is None:
+        pytest.skip("the entry and the route turned the zero tensor away; the plain call needs the library primitive's binding")
+    try:
+        expected = causal_conv1d(stored_zeros, weight, bias, "silu")
+    except NotImplementedError as declined:
+        pytest.skip(f"the entry and the route turned the zero tensor away; the plain call's library primitive is not served here: {declined}")
+    assert _get_causal_conv1d_last_route() == "generic-cudnn"
+    actual = causal_conv1d(zero.transpose(1, 2), weight, bias, "silu")
+    assert _get_causal_conv1d_last_route() == "generic-cudnn"
+    _assert_state_bits_equal(actual, expected)
+
+
 def _tensor_work_of(call):
     """Names of the tensor operations ``call`` runs that are not views: each allocates, or writes and so launches on the device."""
 

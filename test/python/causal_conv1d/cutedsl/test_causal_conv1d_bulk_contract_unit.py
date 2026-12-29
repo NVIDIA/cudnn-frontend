@@ -721,6 +721,27 @@ def _negative_view(tensor):
     return view
 
 
+def _zero_tensors_like(tensor):
+    """Zero tensors (``Tensor._is_zerotensor()``) with the shape, the strides and the dtype of ``tensor``. Neither has storage:
+    the data pointer of the first is null, that of the second 16 bytes from null, an address every alignment check passes."""
+
+    span = 1 + sum((extent - 1) * stride for extent, stride in zip(tensor.shape, tensor.stride()))
+    zeros = []
+    for elements_in in (0, 16 // tensor.element_size()):
+        zero = torch._efficientzerotensor((elements_in + span,), dtype=tensor.dtype).as_strided(tuple(tensor.shape), tensor.stride(), elements_in)
+        assert zero._is_zerotensor() and zero.stride() == tensor.stride() and zero.data_ptr() == elements_in * tensor.element_size()
+        zeros.append(zero)
+    return zeros
+
+
+def _lazy_forms(cell, tensor):
+    """The lazily flagged forms of ``tensor`` that ``cell`` names, and the words the entry turns them away with."""
+
+    if cell.endswith("-zero-tensor"):
+        return _zero_tensors_like(tensor), "is a zero tensor"
+    return [_negative_view(tensor)], "is a lazy negative view"
+
+
 _EXECUTE_KEYWORD = {
     "x-pitched": "x_tensor",
     "x-contiguous": "x_tensor",
@@ -735,11 +756,13 @@ _EXECUTE_KEYWORD = {
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
-@pytest.mark.parametrize("operand", sorted(_EXECUTE_KEYWORD))
+@pytest.mark.parametrize("operand", [*sorted(_EXECUTE_KEYWORD), "x-pitched-zero-tensor"])
 def test_one_plan_serves_stored_operands_and_turns_their_lazy_negative_views_away(monkeypatch, operand):
     """The kernel reads and writes storage, and a lazy negative view stores the negation of its values. Such a view has the
-    layout, the pitch and the alignment of the tensor it views, so the plan's layout checks pass it: ``execute`` asks each call."""
+    layout, the pitch and the alignment of the tensor it views, so the plan's layout checks pass it: ``execute`` asks each call.
+    A zero tensor has such a layout and no storage at all: the same question turns it away."""
 
+    cell, operand = operand, operand.removesuffix("-zero-tensor")
     batch, tokens, channels = 1, 24, 64
     x = _pitched_rows(batch, tokens, channels, channels if operand == "x-contiguous" else 72)
     sequences = 2 if operand == "cu_seqlens" else batch
@@ -760,9 +783,11 @@ def test_one_plan_serves_stored_operands_and_turns_their_lazy_negative_views_awa
     assert len(launches) == 1
 
     keyword = _EXECUTE_KEYWORD[operand]
-    with pytest.raises(ValueError, match="is a lazy negative view"):
-        api.execute(current_stream=object(), **{**stored, keyword: _negative_view(stored[keyword])})
-    assert len(launches) == 1
+    lazy_forms, turned_away = _lazy_forms(cell, stored[keyword])
+    for lazy in lazy_forms:
+        with pytest.raises(ValueError, match=turned_away):
+            api.execute(current_stream=object(), **{**stored, keyword: lazy})
+        assert len(launches) == 1
 
     # The same plan goes on serving the stored operands.
     api.execute(current_stream=object(), **stored)
@@ -771,24 +796,25 @@ def test_one_plan_serves_stored_operands_and_turns_their_lazy_negative_views_awa
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
-@pytest.mark.parametrize("sample", ["sample_x", "sample_bias", "sample_initial_state"])
+@pytest.mark.parametrize("sample", ["sample_x", "sample_bias", "sample_initial_state", "sample_x-zero-tensor"])
 def test_support_declines_a_sample_that_is_a_lazy_negative_view(monkeypatch, sample):
-    """A sample is described by its layout alone, which a lazy negative view shares with its storage: the bit is asked before compilation."""
+    """A sample is described by its layout alone, which a lazy negative view shares with its storage and a zero tensor has
+    with no storage: the bit and the flag are asked before compilation."""
 
+    cell, sample = sample, sample.removesuffix("-zero-tensor")
     batch, tokens, channels = 1, 24, 64
-    x = _pitched_rows(batch, tokens, channels, 72)
-    samples = {
+    stored = {
+        "sample_x": _pitched_rows(batch, tokens, channels, 72),
         "sample_bias": torch.zeros(channels, dtype=torch.bfloat16),
         "sample_initial_state": torch.zeros(batch, channels, 4, dtype=torch.bfloat16),
     }
-    if sample == "sample_x":
-        x = _negative_view(x)
-    else:
-        samples[sample] = _negative_view(samples[sample])
-    api, _, _ = _supported_entry(monkeypatch, x, **samples)
+    lazy_forms, turned_away = _lazy_forms(cell, stored[sample])
+    for lazy in lazy_forms:
+        samples = {**stored, sample: lazy}
+        api, _, _ = _supported_entry(monkeypatch, samples.pop("sample_x"), **samples)
 
-    with pytest.raises(ValueError, match="is a lazy negative view"):
-        api.check_support()
+        with pytest.raises(ValueError, match=turned_away):
+            api.check_support()
 
 
 @pytest.mark.cpu_only_test
