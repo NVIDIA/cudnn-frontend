@@ -1138,8 +1138,8 @@ def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
 @pytest.mark.L0
 def test_paged_thd_one_row_leads_an_eng10_the_backend_runs(monkeypatch):
     """Paged THD D64 one-row graphs of the PAGED_THD_Q1_AHEAD_OF_ENG10 classes lead behind an eng10 the backend runs. Before
-    PAGED_THD_Q1_ENG10_RUNS_SINCE (eng10 ranked, eng8 run), behind another engine, in f16 or in another class, every graph places
-    as without the rule."""
+    PAGED_THD_Q1_ENG10_RUNS_SINCE (eng10 ranked, eng8 run), behind another engine, with padded Q or in another class, every graph
+    places as without the rule."""
     from cudnn.sdpa import placement_table
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -1156,7 +1156,7 @@ def test_paged_thd_one_row_leads_an_eng10_the_backend_runs(monkeypatch):
             return placement.place(spec, f)
 
     paged = dict(thd=True, padded=True, has_cu_seq_len=True, has_paged_kv=True, page_size=32, d_qk=64, d_v=64, causal=False, bottom_right=False)
-    cells = [(6, 1, 1, 2599), (32, 2, 3, 721), (12, 2, 46, 260), (40, 8, 10, 284), (32, 8, 2, 6528), (16, 8, 64, 4096)]
+    cells = [(6, 1, 1, 2599), (32, 2, 3, 721), (12, 2, 46, 260), (40, 8, 10, 284), (32, 8, 2, 6528), (16, 8, 64, 4096), (6, 1, 1, 2560), (40, 8, 10, 2048)]
     listed = set()
     for (cc, sms), (h_q, h_kv, b, s_kv), dtype in itertools.product((((10, 0), 148), ((10, 3), 152)), cells, (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)):
         f = _facts(**paged, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, device_cc=cc, device_sm_count=sms, dtype=dtype, backend_lead_engine=10)
@@ -1174,6 +1174,12 @@ def test_paged_thd_one_row_leads_an_eng10_the_backend_runs(monkeypatch):
             version[0] = older
             assert place(f) == place(f, rule=False), (cell, older)
     assert listed == placement.PAGED_THD_Q1_AHEAD_OF_ENG10
+    # Both dtypes lead, on and off the 128-key decode tile.
+    version[0] = since
+    for dtype, (h_q, h_kv, b, s_kv) in ((cudnn.data_type.HALF, (6, 1, 1, 2599)), (cudnn.data_type.BFLOAT16, (32, 8, 2, 6528))):
+        for cc, sms in (((10, 0), 148), ((10, 3), 152)):
+            f = _facts(**paged, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, device_cc=cc, device_sm_count=sms, dtype=dtype, backend_lead_engine=10)
+            assert place(f) == placement.LEAD, (cc, dtype, h_q, h_kv, b, s_kv)
 
     # Padded-Q paged decode keys into the same classes (the class key reads the KV layout only); the study timed THD graphs only.
     version[0] = since
