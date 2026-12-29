@@ -1080,11 +1080,14 @@ def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("d,h_q,h_kv", [(64, 48, 8), (128, 32, 8)])
-def test_thd_one_row_short_cache_split_trails_a_fast_backend(d, h_q, h_kv):
+def test_thd_one_row_short_cache_split_trails_a_fast_backend(d, h_q, h_kv, monkeypatch):
     """A one-row launch the row splits only through its short-cache halving trails a fast backend engine past
     THD_Q1_FAST_BACKEND_SPLIT_MIN_KV too; a launch the wave budget splits at the same cache length keeps the floor's lead."""
     from cudnn.sdpa import placement_table
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    # A backend that runs the eng10 it ranks, so eng10 below stands for a slow engine whatever backend the suite loads.
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: placement.THD_Q1_ENG10_RUNS_SINCE)
 
     spec = next(s for s in ENGINE_SPECS if s.name == _SM100)
     fast = next(iter(placement.THD_Q1_FAST_BACKEND_ENGINES))
