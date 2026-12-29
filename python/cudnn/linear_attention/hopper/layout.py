@@ -70,7 +70,7 @@ def _packed(dim, stride) -> bool:
     return buffers.is_contiguous(list(dim), list(stride))
 
 
-def declared_layout_reason(node, engine: str, inputs_too: bool = True) -> Optional[str]:
+def declared_layout_reason(node, engine: str, inputs_too: bool = True, skip: Sequence[str] = ()) -> Optional[str]:
     """Why ``engine`` cannot serve ``node``'s declared layouts, or ``None``.
 
     ``inputs_too=False`` checks only the outputs, for an engine that repacks a
@@ -78,13 +78,13 @@ def declared_layout_reason(node, engine: str, inputs_too: bool = True) -> Option
     capability loss rather than a safety gate -- FlashInfer declares real strides
     and passes fused-projection slices, and on sm90 there may be no other engine
     left to fall through to. A padded OUTPUT is always declined: it is written in
-    place and cannot be repacked.
+    place and cannot be repacked.  ``skip`` names ports the engine checks itself (strided q / k / v).
     """
     ports = list(node.outputs.items())
     if inputs_too:
         ports = list(node.inputs.items()) + ports
     for label, tensor in ports:
-        if tensor is None:
+        if tensor is None or label in skip:
             continue
         dim = list(getattr(tensor, "dim", None) or [])
         stride = list(getattr(tensor, "stride", None) or [])

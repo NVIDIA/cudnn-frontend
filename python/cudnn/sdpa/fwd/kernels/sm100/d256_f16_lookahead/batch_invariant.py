@@ -128,7 +128,7 @@ class Geometry(D256Geometry):
     walk_chunks: int = 1
 
     def configure_params(self, params):
-        return replace(super().configure_params(params), batch_invariant=1, bi_om_slots=self.om_slots, bi_walk_chunks=self.walk_chunks)
+        return replace(super().configure_params(params), batch_invariant=1, bi_om_slots=int(self.om_slots > 0), bi_walk_chunks=self.walk_chunks)
 
 
 def lower(spec, facts, knobs, *, lower_impl, knob_type):

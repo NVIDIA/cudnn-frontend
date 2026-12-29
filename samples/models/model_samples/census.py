@@ -69,6 +69,13 @@ run prints the kernel the library launched on the block's own line of the check 
 such a row beyond that is the sample's own: the form it passes (item 0), the library's version (the adapter's), and the
 block's output inside its band.
 
+**A kernel module that a library names by a GPU class.**  A library can keep the kernels of one call in a module per GPU
+class and launch, on a newer class, a kernel of the first class's module at some row counts and one of the newer class's
+own at others.  The pattern of such an id names the module every class launches from, and the id says where the class
+stands in a name (:data:`CLASS_MODULES`); the sites of a plan carry the class the plan states (``Site.cc``), and a
+record is read on it (:func:`canonical`): the module of the plan's own class is that id's too, by the class's name
+(:func:`class_module`), and the module of any other class is not.  No list of classes is kept.
+
 **A recorded step.**  A session that records its decode step once and replays it traces a few steps a second time, as
 replays, behind the steps launched from Python (``Traced.replayed``).  A replay runs no Python, so it has no call log and
 is held to nothing a row states; it is held to the traced step launched from Python at the same place of the run
@@ -203,6 +210,9 @@ class Site:
     recording: Tuple[RecordingOnly, ...] = ()  # what a recording of the step holds for this call beside its kernels
     # for a call that some steps make at another row count than ``facts`` is stated for: (rows, the entry's facts at them)
     at_rows: Tuple[Tuple[int, Facts], ...] = ()
+    #: the compute capability of the GPU the site's plan states (``plan.facts.cc``), ``()`` for a site made without a plan:
+    #: the class a record of the site's step is read on (:func:`canonical`)
+    cc: Tuple[int, ...] = ()
 
     def facts_at(self, rows: Optional[int]) -> Optional[Facts]:
         """The entry's facts for a call of this site at ``rows`` rows: those stated for that row count where the site names
@@ -220,6 +230,18 @@ class Site:
 
 
 # ---------------------------------------------------------------------------------------------------------- canonical ids
+#: the ids whose kernels a library keeps in one module per GPU class, each with the head of such a kernel's name up to the
+#: class its module is named by.  The id's pattern in :data:`FAMILIES` names the module that every class launches from; on
+#: a GPU of another class a call can also launch a kernel of that class's own module, which :func:`class_module` names
+#: from the compute capability a plan states
+CLASS_MODULES = {"fi_mm_fp4": "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_"}
+
+
+def class_module(cc: Sequence[int]) -> str:
+    """How a library names the kernel module of a GPU class: ``sm107`` for compute capability 10.7."""
+    return f"sm{cc[0]}{cc[1]}"
+
+
 #: kernel name -> canonical id, first match.  Symbols of cuDNN Frontend entries come first; then the kernels of other libraries
 #: and of PyTorch that the blocks of this area launch.  A chain that gains an operator whose kernel no pattern names adds its
 #: pattern in the same change: an unnamed kernel fails the kernel check by name.
@@ -231,9 +253,17 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
     ("gdn_forward", re.compile(r"^cudnn_kernel_cutlass_frost_gdn_")),
     # the gated RMSNorm + static 8-bit quantise of the rows of a prompt pass: one launch a call
     ("gated_norm_quant_prefill", re.compile(r"^cudnn_kernel_cutlass_frost_gated_norm_quant_prefill_")),
-    # the forward kernels of cuDNN Frontend's causal conv over the tokens of a call (the public operation's route): which of
-    # the two a call launches is the operation's choice for the GPU class and the channel count
-    ("causal_conv1d", re.compile(r"causal_conv1d_bulk_(?:vec8_)?fwd_kernel")),
+    # the forward kernels of cuDNN Frontend's causal conv over the tokens of a call (the public operation's route): the native
+    # bulk kernels or SE's packed and dense forward kernels, whichever the operation chooses for the call, the GPU class and
+    # the channel count
+    (
+        "causal_conv1d",
+        re.compile(
+            r"causal_conv1d_bulk_(?:vec8_)?fwd_kernel"
+            r"|^cudnn_kernel_cutlass_(?:packed_(?:validate_empty|final_state|forward(?:_tma|_tiled|_register|_short(?:_prefetch)?)?)"
+            r"|causal_conv1d_fwd_n(?:cw|wc)|nwh_fwd_pipeline3?|nwh_wide_shared)_"
+        ),
+    ),
     # the kernels of cuDNN Frontend's batch-invariant multiply on quantised operands with scalar or block scales (the engine
     # that serves a matmul graph under the numerical note BATCH_INVARIANT).  A name carries the tile of its multiply, never
     # the rows or the weight of a call: which of them a call launches is the engine's plan for the call's shape
@@ -261,13 +291,16 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
     ("attention_block_gate", re.compile(r"^cudnn_kernel_cutlass_frost_elementwise_gate_")),
     ("attention_block_quantize_fp8", re.compile(r"^cudnn_kernel_cutlass_frost_quantize_fp8_")),
     ("cudnn_fe", re.compile(r"^cudnn_kernel_cutlass_frost_")),  # a kernel of cuDNN Frontend that no entry above names: never a family member
-    # FlashInfer's multiplies on the stored formats.  The 4-bit multiply launches one of two kernel classes of one module, and
-    # the class is in the name, behind what the pattern holds.  The 8-bit multiply is served by the kernel the library
+    # FlashInfer's multiplies on the stored formats.  The 4-bit multiply launches one of the kernel classes of a module the
+    # library names by a GPU class, and the kernel class is in the name, behind what the pattern holds: the module of
+    # compute capability 10.0, of which every 10.x class launches a kernel (its two kernel classes).  On another class a
+    # call can launch a kernel of that class's own module instead -- on 10.7 from 33 rows -- and that module is the id's
+    # where a record is read on the class (``CLASS_MODULES``, ``canonical``).  The 8-bit multiply is served by the kernel the library
     # chooses among its own: a cuBLASLt kernel of 8-bit operands, or the library's own CUTLASS multiply, whose name the
     # profiler leaves mangled -- of that one the name must carry what the call launches: the SM100 mainloop on tensor-core
     # multiplies and E4M3 operands (another CUTLASS multiply is no member).  Both stand in front of the family they would
     # otherwise fall to
-    ("fi_mm_fp4", re.compile(r"^kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm100")),
+    ("fi_mm_fp4", re.compile("^" + CLASS_MODULES["fi_mm_fp4"] + class_module((10, 0)))),
     (
         "cublaslt_fp8_gemm",
         re.compile(r"^nvjet_sm\d+_qq|^_ZN7cutlass13device_kernelINS_4gemm6kernel13GemmUniversalI\w*MainloopSm100TmaUmmaWarpSpecializedI\w*NS_12float_e4m3_tE"),
@@ -314,8 +347,9 @@ def copy_name(name: str) -> bool:
 
 
 @functools.lru_cache(maxsize=None)
-def _kernel_id(name: str) -> str:
-    """:func:`canonical` of a kernel record of this name.  The id is a function of the name alone, so the patterns are
+def _kernel_id(name: str, cc: tuple = ()) -> str:
+    """:func:`canonical` of a kernel record of this name on a GPU of compute capability ``cc``.  The id is a function of the
+    name and the class alone, so the patterns are
     searched once per distinct name of the process and the answer is kept -- of a kernel's name, nothing of a prompt: a
     traced prompt pass repeats a few dozen names over hundreds of thousands of records, and its check asks the id of each
     record up to four times.  The kept answers outlive a replacement of :data:`FAMILIES` or :data:`COPY_NODE`: code that
@@ -326,13 +360,23 @@ def _kernel_id(name: str) -> str:
     for kernel_id, pattern in FAMILIES:
         if pattern.search(name):
             return kernel_id
+        if cc and kernel_id in CLASS_MODULES and name.startswith(CLASS_MODULES[kernel_id] + class_module(cc)):
+            return kernel_id  # a kernel of the module the library names by this class
     return ""
 
 
-def canonical(record: Launch) -> str:
+def canonical(record: Launch, cc: Sequence[int] = ()) -> str:
     """The canonical id of a record: ``"copy"`` for a copy, the id of the first pattern of :data:`FAMILIES` that names the
-    kernel, ``""`` for a kernel no pattern names."""
-    return COPY if record.kind == COPY else _kernel_id(record.name)
+    kernel, ``""`` for a kernel no pattern names.  ``cc``: the compute capability of the GPU the record is of (``Site.cc``
+    of the step's sites: :func:`plan_class`).  On it an id of :data:`CLASS_MODULES` also names the kernels of the module
+    the library names by that class, at the id's own place in the order; without it the patterns alone are read."""
+    return COPY if record.kind == COPY else _kernel_id(record.name, tuple(cc))
+
+
+def plan_class(sites: Sequence[Site]) -> Tuple[int, ...]:
+    """The compute capability the plan of ``sites`` states (``Site.cc``: :func:`expected` puts it on every site), ``()`` for
+    sites made without a plan: what the records of a step of these sites are read on (:func:`canonical`)."""
+    return next((site.cc for site in sites if site.cc), ())
 
 
 # ---------------------------------------------------------------------------------------------------------- the trace
@@ -491,33 +535,37 @@ class TracedPass:
         """Of call ``index``: the names of the cuDNN Frontend kernels it launched, with their counts -- the engine's own and
         what the engine launches around them: what the lines of :meth:`details` print."""
         engine = {kernel.id for kernel in self.sites[index].kernels if kernel.relation == "engine"}
-        return Counter(record.name for record in self.calls[index] if record.kind != COPY and engine and canonical(record) in (*engine, ENGINE_AROUND))
+        cc = plan_class(self.sites)
+        return Counter(record.name for record in self.calls[index] if record.kind != COPY and engine and canonical(record, cc) in (*engine, ENGINE_AROUND))
 
     def engine_launches(self, index: int) -> int:
         """Of call ``index``: its launches of the kernels of its block's ``engine`` entries, all of them together -- not
         of any other kernel of cuDNN Frontend.  A count: a block with two such entries can reach it with the kernels
         of one alone, so it does not say that the call holds (:meth:`engines_launched`)."""
         engine = {kernel.id for kernel in self.sites[index].kernels if kernel.relation == "engine"}
-        return sum(record.kind != COPY and canonical(record) in engine for record in self.calls[index])
+        cc = plan_class(self.sites)
+        return sum(record.kind != COPY and canonical(record, cc) in engine for record in self.calls[index])
 
     def engines_launched(self, index: int) -> bool:
         """Whether call ``index`` launched a kernel of EVERY ``engine`` entry of its block: what the verdict asks of the
         call (:meth:`judge`), and what the first line counts a call by."""
         engine = {kernel.id for kernel in self.sites[index].kernels if kernel.relation == "engine"}
-        return engine <= {canonical(record) for record in self.calls[index]}
+        cc = plan_class(self.sites)
+        return engine <= {canonical(record, cc) for record in self.calls[index]}
 
     def judge(self) -> Tuple[str, List[str]]:
         """``(PASS | FAIL | NOT OBSERVED, sentences)``: one sentence per call that does not hold, by its name."""
         wrong = [f"{site.name}: {site.wrong}" for site in self.sites if site.wrong]
         if not self.calls:
             return (FAIL if wrong else NOT_OBSERVED), wrong
+        cc = plan_class(self.sites)  # the GPU class the pass's plan states: what a kernel's name is read on
         for index, site in enumerate(self.sites):
             planned = [kernel.id for kernel in site.kernels if kernel.relation == "exact" for _ in range(kernel.launches)]  # in the row's order
             exact = Counter(planned)  # a kernel the row names twice: its launches over both
             engine = {kernel.id for kernel in site.kernels if kernel.relation == "engine"}
             families = {kernel.id for kernel in site.kernels if kernel.relation in ("fallback", "host")}
             found: Counter = Counter()
-            ids = [canonical(record) for record in self.calls[index]]
+            ids = [canonical(record, cc) for record in self.calls[index]]
             for record, kernel_id in zip(self.calls[index], ids):
                 if kernel_id == COPY:
                     continue
@@ -552,7 +600,7 @@ class TracedPass:
         for record in self.tail:  # behind the last block call the pass writes its last rows into the state: PyTorch's own, by name
             if record.kind == COPY or COPY_NODE.match(record.name):
                 continue
-            kernel_id = canonical(record)
+            kernel_id = canonical(record, cc)
             if not kernel_id:
                 wrong.append(f"behind the last block call: launched a kernel that no pattern names: {_short(record.name)}")
             elif kernel_id != "pytorch" and FAMILY_OF.get(kernel_id) != "pytorch":
@@ -634,9 +682,11 @@ def expected(plan, model, rows: Optional[int] = None) -> List[Site]:
     holds a block that is called with another count of tokens per sequence than its own (``Plan.tokens_of``: the head of
     a prompt pass), that block's entry is asked at the rows of its own calls.  A block whose launches follow what the plan
     puts in front of it states its census entries for the plan (``kernels_in(plan)``: the library's 4-bit multiply behind
-    a reference chain brings the chain's block scales into its layout by a launch of PyTorch's)."""
+    a reference chain brings the chain's block scales into its layout by a launch of PyTorch's).  Every site carries the
+    compute capability the plan states (``Site.cc``): the class the records of its step are read on."""
     asked, called_with = rows, getattr(plan, "tokens_of", None)
     stated: Dict[Tuple[str, str], Tuple[tuple, Optional[Facts], str, tuple]] = {}
+    cc = tuple(getattr(getattr(plan, "facts", None), "cc", ()))  # the GPU class the plan states: every site carries it
     sites = []
     for (name, layer), at in zip(model.wiring(), call_sites(model)):
         rows = plan.sequences * (called_with(name) if callable(called_with) else plan.tokens) if asked is None else asked
@@ -668,7 +718,7 @@ def expected(plan, model, rows: Optional[int] = None) -> List[Site]:
         form, facts, wrong, only = stated[(name, at)]
         in_plan = getattr(block, "kernels_in", None)  # a block whose launches follow the block that hands it its operand
         kernels = tuple(in_plan(plan)) if callable(in_plan) else tuple(block.kernels)
-        sites.append(Site(name, layer, kernels, block.entry, form, facts, wrong, at, only))
+        sites.append(Site(name, layer, kernels, block.entry, form, facts, wrong, at, only, cc=cc))
     return sites
 
 
@@ -692,7 +742,7 @@ def recorded_launches(nodes: Sequence[Tuple[str, str]], sites: Sequence[Site], c
     the copy of the chosen ids and the adds that move the position on.
 
     Held, kernel by kernel: every exact kernel of the plan that is not PyTorch's own -- the entries' and a library's,
-    whose names a node carries as the patterns of :data:`FAMILIES` read them -- is in the sequence as often as the
+    whose names a node carries as the patterns of :data:`FAMILIES` read them on the GPU class of the plan -- is in the sequence as often as the
     plan launches it in a step.  A block that left the sequence, or is in it twice, fails by its kernel's id.  PyTorch's
     own kernels are stated by a node under names these patterns do not read, so they are counted together: the plan's
     exact ones (the lookup), the token choice -- whose launches no row states --, and the copies and updates; what is
@@ -714,7 +764,8 @@ def recorded_launches(nodes: Sequence[Tuple[str, str]], sites: Sequence[Site], c
                 own += kernel.launches
             else:
                 planned[kernel.id] = planned.get(kernel.id, 0) + kernel.launches
-    found = Counter(canonical(Launch(name, "kernel", 0.0, 0.0)) for kind, name in nodes if kind == "kernel")
+    cc = plan_class(sites)
+    found = Counter(canonical(Launch(name, "kernel", 0.0, 0.0), cc) for kind, name in nodes if kind == "kernel")
     sentences = [
         f"the recorded sequence holds {found.get(kernel_id, 0)} launch{'es' if found.get(kernel_id, 0) != 1 else ''} of {kernel_id}, the plan {count}"
         for kernel_id, count in planned.items()
@@ -973,6 +1024,7 @@ def compare(steps: Sequence[Sequence[Launch]], sites: Sequence[Site], call_log: 
         gaps.append((declared, where))
     wiring = [(site.block, site.layer) for site in sites]
     table, of_anchor, of_gap = _table(sites, anchors)
+    cc = plan_class(sites)  # the GPU class the plan states: what a kernel's name is read on
     result = Comparison(steps=len(steps), exact=len(anchors), table=table)
     fail = result.failures.append
     for index, step in enumerate(steps):
@@ -985,7 +1037,7 @@ def compare(steps: Sequence[Sequence[Launch]], sites: Sequence[Site], call_log: 
         body = step[:-1] if step and step[-1].name.startswith(HOST_READ) else list(step)
         rows = [-1] * len(body) + [len(table) - 1] * (len(step) - len(body))  # the row of every record; the host read's is the last
         result.attributed.append(rows)
-        ids = [canonical(record) for record in body]
+        ids = [canonical(record, cc) for record in body]
         result.launches.append(sum(kernel_id != COPY for kernel_id in ids))
         result.copies.append(len(step) - result.launches[-1])
         at = [position for position, kernel_id in enumerate(ids) if kernel_id in anchor_ids]
@@ -1108,7 +1160,8 @@ def _places(body: Sequence[Launch], sites: Sequence[Site], only: Sequence[Tuple[
     (:func:`compare`: by their ids, in the wiring order).  ``None`` where the step's exact launches are not the plan's,
     or the site of a statement has none: nothing can then be placed."""
     anchors = [(index, kernel.id) for index, site in enumerate(sites) for kernel in site.kernels if kernel.relation == "exact" for _ in range(kernel.launches)]
-    ids = [canonical(record) for record in body]
+    cc = plan_class(sites)
+    ids = [canonical(record, cc) for record in body]
     exact = {kernel_id for _, kernel_id in anchors}
     at = [position for position, kernel_id in enumerate(ids) if kernel_id in exact]
     if [ids[position] for position in at] != [kernel_id for _, kernel_id in anchors]:
@@ -1177,7 +1230,7 @@ def recorded_step(
             if stated:  # the name at a width that shows what is filled: a fill of another type is another kernel
                 return FAIL, f"{head}: {where} launches {_worded(blocks[at], 120)} at launch {at}, where a recording holds {wanted}"
             return FAIL, f"{head}: {where} launches {_worded(blocks[at])} at launch {at}, where the step launched from Python launches {wanted}"
-        tail = [canonical(record) for record in own]
+        tail = [canonical(record, plan_class(sites)) for record in own]
         if tail != [COPY] * copies + ["pytorch"] * updates:
             found = ", ".join(_worded(_launched(record)) for record in own) or "nothing"
             behind = f"behind the {planned} launches of the step launched from Python{alone + ',' if alone else ''} {where} holds {found}"
@@ -1362,9 +1415,10 @@ class Traced:
         profiler's clock."""
         names: Dict[str, int] = {}
         steps = []
+        cc = plan_class(self.sites)
         for step in self.steps or []:
             facts = [[r.kind, r.grid, r.block, r.shared_memory, r.registers, *r.graph, r.bytes, r.start, r.end] for r in step]
-            steps.append([[names.setdefault(r.name, len(names)), canonical(r), *rest] for r, rest in zip(step, facts)])
+            steps.append([[names.setdefault(r.name, len(names)), canonical(r, cc), *rest] for r, rest in zip(step, facts)])
         logged = {(call.block, call.layer): call for calls in self.call_log for call in calls}
         unlogged = Call("", -1, self.rows, "", ())  # of a pass that made no traced step
         first = self.call_log[0] if self.call_log else []

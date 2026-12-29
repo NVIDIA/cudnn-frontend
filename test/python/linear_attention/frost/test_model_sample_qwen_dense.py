@@ -744,7 +744,7 @@ def test_the_performance_mode_of_the_seeded_run_reports_and_writes_its_file(stac
     assert ("kernels, traced steps: NOT OBSERVED (" if unobserved else "kernels, traced steps: PASS") in said
     replayed = stack == "native" and _in_projection_class()  # every row a kernel: the step is recorded and replayed
     path = "launch sequence captured" if replayed else "launched from Python, not captured"
-    assert f"protocol    warm-up 4 steps | timed 16 steps x 2, end token ignored | {path}" in screen
+    assert f"protocol    warm-up 4 steps | timed 16 steps x 2, end tokens kept out | {path}" in screen
     if replayed:
         assert "the replayed steps are the same steps launched from Python, ids and logits, all " in said and "and leave the same state: PASS" in said
         assert any(line.startswith("[00] step recorded: ") for line in tagged) and not any("launch overhead" in line for line in screen)
@@ -755,7 +755,7 @@ def test_the_performance_mode_of_the_seeded_run_reports_and_writes_its_file(stac
         raise AssertionError(f"the report file holds {constant}")
 
     data = json.loads(report.read_text(encoding="utf-8"), parse_constant=refuse)
-    assert data["schema"] == "model-sample-performance/7" and data["record"]["class"] == "orientation" and data["checks"]["last_line"] == verdict
+    assert data["schema"] == "model-sample-performance/8" and data["record"]["class"] == "orientation" and data["checks"]["last_line"] == verdict
     assert data["protocol"]["stack"] == stack and str(tmp_path) not in report.read_text(encoding="utf-8"), "no path in the file"
     requests = data["raw"]["requests"]
     assert [request["kind"] for request in requests] == ["checked", "warm-up", "timed", "timed", "traced", *(["traced replay"] if replayed else [])]
@@ -4460,7 +4460,7 @@ def _draft_mode_asserts(out, data, drafted=5):
     assert ("kernels, traced steps: NOT OBSERVED (" if unobserved else "kernels, traced steps: PASS") in said
     assert "plain decode          not run by this mode: --perf without draft tokens reports it, in a run of its own" in screen
     assert any(line.startswith("report file           report.json ") for line in screen) and not any(line.startswith("text out  ") for line in screen)
-    assert data["schema"] == "model-sample-performance-draft/1" and data["record"]["class"] == "orientation"
+    assert data["schema"] == "model-sample-performance-draft/2" and data["record"]["class"] == "orientation"
     assert data["record"]["reasons"][0] == "reduced model"
     assert data["record"]["performance_claim_eligible"] is False and data["statistics"]["decode_rate"]["value"] is None
     protocol = data["protocol"]
@@ -5500,6 +5500,40 @@ def test_a_cell_that_does_not_count_the_whole_of_a_run_still_holds_the_line_cach
     for text, code in ((lines(first, step, rows, behind=second.replace("PASS", "FAIL")), 0), (lines(first, step, rows, verdict="[block] FAIL"), 1)):
         with pytest.raises(AssertionError):  # a line of the program's own that fails; a program that says FAIL
             runs(text, code, whole_run=False)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_a_program_that_writes_to_standard_output_fails_its_cell_whatever_it_says(monkeypatch):
+    """What the runner of a program holds of standard output (``_program``), without a GPU, on a stand-in for the fresh
+    interpreter whose lines are made up.  A program of the helper layer writes every line to standard error.  One that
+    wrote a line to standard output -- its own, or one a library printed in a step -- fails its cell by that line,
+    whatever it says: ``PASS``, kernels not observed, or ``SKIP``.  With an empty standard output the same programs
+    pass, or skip.  The one line a library is known to print there, while it builds a kernel at a first use, does not
+    arrive: the adapter routes it to standard error (held without a GPU in ``misc/test_model_samples_census.py``), so
+    this assert needs no exception for it and has none."""
+    nothing = "a run of the helper layer writes nothing to standard output; it holds"
+
+    def runs(text, written="", code=0):
+        """The runner on a child that wrote ``text`` to standard error and ``written`` to standard output."""
+        monkeypatch.setattr(subprocess, "run", lambda *_, **__: subprocess.CompletedProcess([], code, stdout=written, stderr="\n".join(text)))
+        return _program("", "[quantise]", "a stand-in", "stand-in of a program")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(frost_routing, "measured", lambda *_: None)  # the made-up runs stay out of the routing record
+    held = ["[quantise] cuDNN Frontend 0.0.0, a made-up environment line", "  1 rows: the head behind the quantise  a made-up line    PASS"]
+    passed = [*held, "[quantise] PASS"]
+    unobserved = [*held, "[quantise] RAN fe-entries stack (kernels not observed: a made-up reason)"]
+    skipped = ["[quantise] SKIP a made-up requirement"]
+    assert runs(passed) == "\n".join(passed) and runs(unobserved) == "\n".join(unobserved)
+    with pytest.raises(pytest.skip.Exception, match="a made-up requirement"):
+        runs(skipped)
+    for written in ("a made-up line of a kernel build\n", "\n", " "):
+        for text in (passed, unobserved, skipped):
+            with pytest.raises(AssertionError, match=nothing):
+                runs(text, written)
+    with pytest.raises(AssertionError, match="a made-up line of a kernel build"):  # the failure shows what was written
+        runs(passed, "a made-up line of a kernel build\n")
 
 
 def _made_up_block_run(sequences, prompts, parts, checks=lambda index, run: run):
@@ -7352,7 +7386,7 @@ def test_the_performance_mode_with_draft_tokens_on_route_prompt_pass_names_the_r
     assert (prompt["drafter_passes"], prompt["drafter_calls"]) == (0, 1), "one part: no pass of the drafter in front of it, one call behind its pass"
     assert prompt["drafter_call_fallbacks"] == ["draft.pre_fc_norm", "draft.projection", "draft.norm_quantize", "draft.attention.prepare"]
     assert not set(prompt["pass_blocks"]["kernels"]) & set(prompt["pass_blocks"]["chains"]), prompt["pass_blocks"]
-    assert data["schema"] == "model-sample-performance-draft/1" and data["record"]["class"] == "orientation"
+    assert data["schema"] == "model-sample-performance-draft/2" and data["record"]["class"] == "orientation"
     assert data["record"]["performance_claim_eligible"] is False
     assert "blocks of the drafter's call behind a prompt pass on fallback rows" in data["record"]["reasons"], data["record"]["reasons"]
     first = data["statistics"]["time_to_first_token"]

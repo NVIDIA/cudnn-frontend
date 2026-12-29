@@ -1072,10 +1072,10 @@ def test_the_traced_pass_of_a_session_with_a_drafter_feeds_its_prompt_by_the_rou
 def _performance_mode(monkeypatch, tmp_path, name, drafted=3, steps=12, requests=2, warmup=4):
     """One run of the performance mode with draft tokens behind a checked request on a session on route ``prompt-pass``, on the
     CPU: ``(outcome, the lines it said, the session, the report file's path)``.  The checked request is made here as
-    the program makes it, with the loop of the mode."""
+    the program makes it, with the loop of the mode.  ``name``: a case of ``CASES``, or such a case written out."""
     from model_samples import Environment, blocks, perf, perf_draft, sampling, tie_out
 
-    kinds, pieces, _, pass_rows, _ = CASES[name]
+    kinds, pieces, _, pass_rows, _ = CASES[name] if isinstance(name, str) else name
     built = _sessions(kinds, pieces, drafted, pass_rows, new=steps + 1, plain_route=ROUTE)
     session, vocab = built.routed, built.routed.model.geometry.vocab
     table = [[tie_out.forced_drafts(built.stream[done:], count, drafted, vocab) for count in range(drafted + 1)] for done in range(1, steps + 1)]
@@ -1161,7 +1161,94 @@ def test_the_performance_mode_with_draft_tokens_names_the_route_and_what_fed_the
     chains = {"kernels": [], "copies": [], "chains": ["attention.prompt"]}
     assert perf_draft.passes_reasons(chains, ["draft.projection"]) == [perf.PASS_FALLBACK_ROWS, perf_draft.WRITE_FALLBACK_ROWS]
     assert perf_draft.passes_reasons({"kernels": ["attention.prompt"], "copies": [], "chains": []}, []) == [] == perf_draft.passes_reasons(None, [])
+    # ... and one for a block of a pass on an interim row: a kernel row, so the reason of the fallback rows is not its reason
+    stood_in = {"kernels": ["attention.prompt", "mlp.gate_up"], "copies": [], "chains": [], "interim": ["mlp.gate_up"]}
+    assert perf_draft.passes_reasons(stood_in, []) == [perf.PASS_INTERIM_ROWS]
+    every = [perf.PASS_FALLBACK_ROWS, perf.PASS_INTERIM_ROWS, perf_draft.WRITE_FALLBACK_ROWS]
+    assert perf_draft.passes_reasons({**stood_in, "chains": ["mlp.down"]}, ["draft.projection"]) == every
+    # the screen is the file's: with a kernel under every block of the pass and of the call, the line keeps its last words while a row is an interim row
+    on_kernels = json.loads(report.read_text())
+    on_kernels["protocol"]["prompt"].update(pass_blocks=stood_in, drafter_call_fallbacks=[])
+    as_interim = " ".join(" ".join(perf_draft.screen(on_kernels)).split())
+    served = "of a pass a kernel serves attention.prompt, mlp.gate_up"
+    assert f"the drafter called once behind every pass; {served}; of them on an interim row: mlp.gate_up; not a time to first token of record)" in as_interim
+    on_kernels["protocol"]["prompt"]["pass_blocks"] = {kind: labels for kind, labels in stood_in.items() if kind != "interim"}
+    assert f"the drafter called once behind every pass; {served})" in " ".join(" ".join(perf_draft.screen(on_kernels)).split())
     assert perf_draft.write_fallbacks(session, [(0, 1)]) == [] and perf_draft.write_fallbacks(session, [(0, 64), (64, 64)]) == prompt["drafter_call_fallbacks"]
+
+
+def test_the_interim_reason_of_the_mode_with_draft_tokens_needs_a_pass_that_ran(monkeypatch, tmp_path):
+    """The performance mode with draft tokens on a session on route ``prompt-pass`` whose passes have a kernel row under every
+    block and, above 64 tokens, an interim row under one of them -- planted here: ``loop.served_by`` reads every plan
+    of a pass so, the full chunk's with the row.  A prompt of one token is a decode step: no pass, and no call of the
+    drafter behind one.  The file's ``pass_blocks`` are the three lists of the full chunk -- what a pass would run on
+    -- without ``interim``, the class has no reason of the route, and the line of the time to first token ends behind
+    the kernels.  A prompt of 64 tokens is one pass that ran, and not on that row: no list and no reason of an interim
+    row either -- the reason is of the pass that ran, never of the full chunk's plan --, and the line has its last
+    words for the drafter's call alone.  A prompt of 65 tokens is one pass on that row: the file lists the block
+    (``pass_blocks.interim``), the class has the reason of the interim row in front of the one of the drafter's call,
+    and the line names the block and ends in ``not a time to first token of record`` -- for the interim row alone
+    too, with a kernel under every block of the call."""
+    from model_samples import loop, perf, perf_draft
+
+    served_by, planted = loop.served_by, {}
+
+    def stood_in(plan):
+        """The lists of ``plan`` read as a kernel row under every block of it; above 64 tokens the second of them an interim row."""
+        labels = [label for kind in ("kernels", "copies", "chains") for label in served_by(plan)[kind]]
+        planted[plan.tokens] = {"kernels": labels, "copies": [], "chains": [], **({"interim": labels[1:2]} if plan.tokens > 64 else {})}
+        return planted[plan.tokens]
+
+    def told(data):
+        """The screen of a file as one line: the line of the time to first token stands in it whole, the next line's label behind it."""
+        return " ".join(" ".join(perf_draft.screen(data)).split())
+
+    monkeypatch.setattr(loop, "served_by", stood_in)
+    short_pass, one_pass = "64 tokens: a drafter call of 63 rows", "65 tokens: a drafter call of 64 rows"
+    one_token = (CASES[one_pass][0], (1,), CASES[one_pass][2], None, [(0, 1)])  # the same layers and draft tokens behind a prompt of one token
+    ran, every = {}, [perf.PASS_FALLBACK_ROWS, perf.PASS_INTERIM_ROWS, perf_draft.WRITE_FALLBACK_ROWS]
+    for name, case in (("one_token", one_token), ("short_pass", short_pass), ("one_pass", one_pass)):
+        (tmp_path / name).mkdir()
+        outcome, lines, _, report = _performance_mode(monkeypatch, tmp_path / name, case)
+        assert outcome.passed and outcome.unwritten == "", lines[-30:]
+        ran[name] = json.loads(report.read_text())
+        assert perf_draft.screen(ran[name]) == lines[lines.index("cuDNN Frontend model sample: decode performance report with 3 draft tokens") :]
+    chunk = max(planted)  # the tokens of a full chunk: the plan a prompt without a pass has its three lists from
+    kernels = planted[chunk]["kernels"]
+    assert len(kernels) >= 3 and all(found["kernels"] == kernels for found in planted.values()), "every plan of a pass names the same blocks"
+    assert 64 in planted and [tokens for tokens in sorted(planted) if "interim" in planted[tokens]] == [65, chunk], "the row: above 64 tokens alone"
+    served, caveat = f"the drafter called once behind every pass; of a pass a kernel serves {', '.join(kernels)}", "; not a time to first token of record)"
+    of_the_call = "; a reference chain serves 4 blocks of the drafter's call"
+
+    # one token: a decode step, no pass, no call of the drafter -- the three lists of the full chunk, no interim row, none of the route's reasons
+    prompt, reasons = ran["one_token"]["protocol"]["prompt"], ran["one_token"]["record"]["reasons"]
+    assert (prompt["tokens"], prompt["passes"], prompt["decode_steps"], prompt["parts"]) == (1, 0, 1, "1 decode step")
+    assert (prompt["drafter_calls"], prompt["drafter_call_fallbacks"]) == (0, [])
+    assert prompt["pass_blocks"] == {"kernels": kernels, "copies": [], "chains": []}, "what a pass would run on, without the interim row no request ran on"
+    assert not set(every) & set(reasons) and perf_draft.passes_reasons(prompt["pass_blocks"], []) == [], reasons
+    assert f" ms for a 1-token prompt (route prompt-pass: 1 decode step, {served}) plain decode " in told(ran["one_token"]), told(ran["one_token"])
+    assert "interim" not in told(ran["one_token"]) and caveat not in told(ran["one_token"])
+
+    # 64 tokens: one pass, which ran, and not on the interim row the full chunk's plan has -- the lists of that pass: no interim row, no reason of one,
+    # and the last words are there for the drafter's call alone
+    prompt, reasons = ran["short_pass"]["protocol"]["prompt"], ran["short_pass"]["record"]["reasons"]
+    assert (prompt["tokens"], prompt["passes"], prompt["decode_steps"], prompt["parts"]) == (64, 1, 0, "64 tokens")
+    assert prompt["pass_blocks"] == {"kernels": kernels, "copies": [], "chains": []}, "the lists of the pass that ran, not the full chunk's"
+    assert reasons[-1] == every[2] and not set(every[:2]) & set(reasons) and len(prompt["drafter_call_fallbacks"]) == 4, reasons
+    named = f" ms for a 64-token prompt (route prompt-pass: 1 pass, 64 tokens, {served}"
+    assert f"{named}{of_the_call}{caveat} plain decode " in told(ran["short_pass"]) and "interim" not in told(ran["short_pass"]), told(ran["short_pass"])
+    ran["short_pass"]["protocol"]["prompt"]["drafter_call_fallbacks"] = []  # the screen is the file's: a kernel under every block of the call
+    assert f"{named}) plain decode " in told(ran["short_pass"]), "no interim row in the pass that ran: no last words"
+
+    # 65 tokens: one pass, on the interim row -- the file lists the block, the class has the reason, the line names the block and keeps its last words
+    prompt, reasons = ran["one_pass"]["protocol"]["prompt"], ran["one_pass"]["record"]["reasons"]
+    assert (prompt["tokens"], prompt["passes"], prompt["decode_steps"], prompt["parts"]) == (65, 1, 0, "65 tokens")
+    assert prompt["pass_blocks"] == {"kernels": kernels, "copies": [], "chains": [], "interim": kernels[1:2]}
+    assert reasons[-2:] == every[1:] and every[0] not in reasons and len(prompt["drafter_call_fallbacks"]) == 4, reasons
+    named = f" ms for a 65-token prompt (route prompt-pass: 1 pass, 65 tokens, {served}; of them on an interim row: {kernels[1]}"
+    assert f"{named}{of_the_call}{caveat} plain decode " in told(ran["one_pass"]), told(ran["one_pass"])
+    ran["one_pass"]["protocol"]["prompt"]["drafter_call_fallbacks"] = []  # the screen is the file's: a kernel under every block of the call
+    assert f"{named}{caveat} plain decode " in told(ran["one_pass"]), "the interim row alone keeps the last words"
 
 
 def test_the_line_behind_the_load_says_what_the_route_launches_from_python():
