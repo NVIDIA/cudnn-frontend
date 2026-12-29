@@ -656,6 +656,9 @@ def test_dense_no_lse_returns_none_stats_and_zero_philox():
     for idx in (6, 7):
         assert out[idx].shape == () and out[idx].dtype == torch.int64 and out[idx].device == q.device
         assert out[idx].item() == 0
+    assert out[6] is not out[7]
+    out[6].add_(1)
+    assert out[7].item() == 0
     out_lse = torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, None, True, 0.0, False, False)
     assert (out_lse[0].float() - o_ref).abs().max().item() < 2.5e-2
     assert out_lse[1].shape == (1, 14, 1, 1) and out_lse[1].dtype == torch.float32 and torch.isfinite(out_lse[1]).all()
@@ -755,22 +758,28 @@ def test_handle_restreams_on_stream_switch():
 @pytest.mark.parametrize(
     "shape,enable_gqa",
     [
-        pytest.param((1, 14, 2, 1, 512, 64), True, id="decode-backend"),
-        pytest.param((1, 8, 8, 256, 256, 128), False, id="prefill-frost"),
+        pytest.param((1, 14, 2, 1, 512, 64), True, id="decode-gqa"),
+        pytest.param((1, 8, 8, 256, 256, 128), False, id="prefill-mha"),
     ],
 )
-def test_zero_workspace_executes_without_allocation(shape, enable_gqa):
-    """Both backend and FROST routes execute with workspace=None when the graph needs 0 scratch bytes."""
-    from cudnn.sdpa.fwd import torch_op
-
+def test_zero_workspace_executes_without_allocation(monkeypatch, shape, enable_gqa):
+    """Zero-workspace graphs pass workspace=None to pygraph.execute without allocating a 1-byte placeholder."""
     B, Hq, Hkv, Sq, Skv, D = shape
     torch.manual_seed(0)
     q = torch.randn(B, Hq, Sq, D, device="cuda", dtype=torch.bfloat16)
     k = torch.randn(B, Hkv, Skv, D, device="cuda", dtype=torch.bfloat16)
     v = torch.randn(B, Hkv, Skv, D, device="cuda", dtype=torch.bfloat16)
+    orig_execute = cudnn.pygraph.execute
+    recorded = []
+
+    def spy_execute(self, *args, **kwargs):
+        ws_arg = args[1] if len(args) > 1 else kwargs.get("workspace")
+        recorded.append((self.get_workspace_size(), ws_arg))
+        return orig_execute(self, *args, **kwargs)
+
+    monkeypatch.setattr(cudnn.pygraph, "execute", spy_execute)
     with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]), torch.no_grad():
         o = F.scaled_dot_product_attention(q, k, v, enable_gqa=enable_gqa)
-    ws_sizes = [ws for key, (_g, ws, _u) in torch_op._graph_cache.items() if key[0] == "sdpa_fwd" and key[2:10] == (B, Hq, Hkv, Hkv, Sq, Skv, D, D)]
-    assert ws_sizes and 0 in ws_sizes, f"expected a 0-workspace graph for {shape}, got {ws_sizes}"
+    assert recorded == [(0, None)], f"expected single 0-byte execute with workspace=None, got {recorded}"
     o_ref, _, _, _ = math_ref(q, k, v, False, None, enable_gqa=enable_gqa)
     assert (o.float() - o_ref).abs().max().item() < 2.5e-2

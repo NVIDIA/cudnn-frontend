@@ -10,8 +10,8 @@ of
     aten::_scaled_dot_product_cudnn_attention
     aten::_scaled_dot_product_cudnn_attention_backward
 
-with Python implementations that call the cudnn-frontend Python API custom ops
-(``torch.ops.cudnn.sdpa_fwd`` / ``sdpa_bwd`` from ``cudnn.sdpa.fwd.torch_op``).
+with Python implementations that call the cudnn-frontend Python API kernels
+directly (``_sdpa_fwd_impl`` / ``_sdpa_bwd_impl`` in ``cudnn.sdpa.fwd.torch_op``).
 The native Autograd wrapper of the aten op is untouched: it saves our forward's
 outputs and routes grad through the (also overridden) aten backward, so vanilla
 
@@ -145,8 +145,9 @@ def _fwd(
 
     # aten contract: (output, logsumexp(B,H,S,1) f32, cum_seq_q, cum_seq_k,
     #                 max_q, max_k, philox_seed, philox_offset, debug_attn_mask)
-    philox = torch.zeros((), dtype=torch.long, device=query.device)
-    return (o, stats, None, None, query.size(-2), key.size(-2), philox, philox, None)
+    philox_seed = torch.zeros((), dtype=torch.long, device=query.device)
+    philox_offset = torch.zeros((), dtype=torch.long, device=query.device)
+    return (o, stats, None, None, query.size(-2), key.size(-2), philox_seed, philox_offset, None)
 
 
 def _dense_mask(attn_bias: torch.Tensor, query: torch.Tensor, key: torch.Tensor) -> Optional[torch.Tensor]:
