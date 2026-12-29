@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The SM100 split decode tiles (D256 swap-AB; D128 single-Q, D128 half swap-AB and D128 FP8 swap-AB through the graph API) reducing their partials
-inside the launch (``CLUSTER_K_REDUCE``).
+"""The SM100 split decode tiles (D256 swap-AB; D128 single-Q, D128 half swap-AB and the FP8 swap-AB tile at D128 and D256 through the
+graph API) reducing their partials inside the launch (``CLUSTER_K_REDUCE``).
 
 Forward only; a paged cache with per-batch lengths unless a cell says otherwise. Every cell runs the two-launch form and the
 in-launch form of the same split on the same inputs and compares raw bytes, beside an independent float64 reference. The
@@ -1049,6 +1049,18 @@ FP8_CELLS = {
         declared=8192,
         lens=(8192, 2047, 1, 0),
     ),
+    # The D256 flavor (contract.d256_tile): two 128-column O^T blocks sent per thread. Sixteen live columns of a G = 16 group;
+    # 32 rows on the 32-column unit over sixteen chunks (the shared-memory edge, its slab on the K/V ring); a 224-wide V; E5M2
+    # with an FP16 O over pages of 64.
+    "d256-q1-h16x1-s4-page16": dict(d=256, heads=(16, 1), split=4, page=16, lens=(2048, 1010, 1, 0)),
+    "d256-q4-h8x1-s16-page16-tile32": dict(d=256, s_q=4, heads=(8, 1), split=16, page=16, tile_m=32, declared=4096, lens=(4096, 2048, 1, 0)),
+    "d256-dv224-q2-h8x1-s8-page16": dict(d=256, d_v=224, s_q=2, heads=(8, 1), split=8, page=16, lens=(2048, 777, 1, 0)),
+    "d256-e5m2-f16-q1-h8x1-s2-page64": dict(d=256, fp8=torch.float8_e5m2, dtype=torch.float16, heads=(8, 1), split=2, page=64, lens=(2048, 129)),
+    # MHA with up to 32 query tokens (a short prefill chunk) runs one 32-token unit per head: bottom-right causal over a longer
+    # cache, a square sequence, a shorter Q length and an empty sequence.
+    "d256-mha-q32-h4x4-s2-page16-tile32-causal": dict(
+        d=256, s_q=32, heads=(4, 4), pack=False, causal=True, split=2, page=16, tile_m=32, lens=(2048, 32, 40, 0), q_lens=(32, 32, 17, 0)
+    ),
 }
 # The parts the FP8 swap-AB tile's in-launch reduction is verified on.
 FP8_CCS = ((10, 0), (10, 3), (10, 7))
@@ -1061,7 +1073,7 @@ def test_fp8_reduction_matches_reference_and_two_launch_bytes(name):
     _device(FP8_CCS)
     kw = dict(FP8_CELLS[name])
     split, tile_m = kw.pop("split"), kw.pop("tile_m", 16)
-    runner = Fp8Runner(d=128, seed=sorted(FP8_CELLS).index(name) + 401, **kw)
+    runner = Fp8Runner(d=kw.pop("d", 128), seed=sorted(FP8_CELLS).index(name) + 401, **kw)
     order = list(range(len(runner.lens)))
     two = _fp8_run(runner, order, split, None, tile_m)
     one = _fp8_run(runner, order, split, True, tile_m)
@@ -1089,21 +1101,23 @@ def test_fp8_byte_identity_element_budget():
 
 
 @pytest.mark.parametrize(
-    "split,s_q,tile_m,d_v", [(2, 1, 16, None), (8, 1, 16, None), (4, 5, 64, 96), (16, 8, 64, None)], ids=["s2", "s8", "body64-dv96-s4", "body64-s16"]
+    "split,s_q,tile_m,d_v,d",
+    [(2, 1, 16, None, 128), (8, 1, 16, None, 128), (4, 5, 64, 96, 128), (16, 8, 64, None, 128), (8, 2, 16, None, 256)],
+    ids=["s2", "s8", "body64-dv96-s4", "body64-s16", "d256-q2-s8"],
 )
-def test_fp8_batch_invariance_and_replay(split, s_q, tile_m, d_v):
+def test_fp8_batch_invariance_and_replay(split, s_q, tile_m, d_v, d):
     """In the in-launch form, a sequence alone, among 8 and among 64, reordered and duplicated keeps its O and Stats bytes,
     eight fresh-workspace launches of one batch store the same bytes while side-stream kernels share the SMs, and the two-launch
     form stores them too: the default plan changes form at a fixed split once a batch passes one wave of clusters. The
     sixteen-column tile and the 64-row body: its 96-wide V at four chunks sends whole blocks from one thread, at sixteen chunks a
     batch of 64 needs more clusters than one wave holds, and its first sequence's chunks wrap the K/V ring the partials are
-    staged in."""
+    staged in. The D256 flavor sends two O^T blocks per thread."""
     _device(FP8_CCS)
     lens = [2048, 1000, 0, 129, 1536, 64, 2047, 1]
     declared = 2048
     if tile_m == 64:
         lens[0], declared = 12000, 16384
-    runner = Fp8Runner(d=128, d_v=d_v, s_q=s_q, heads=(8, 1), page=16, declared=declared, lens=lens, seed=453)
+    runner = Fp8Runner(d=d, d_v=d_v, s_q=s_q, heads=(8, 1), page=16, declared=declared, lens=lens, seed=453)
     target = _fp8_run(runner, [0], split, True, tile_m)
     orders = ([0, 1, 2, 3, 4, 5, 6, 7], [7, 6, 5, 4, 3, 2, 1, 0], [3, 0, 0, 5], [1, 4] * 16 + [0] + [6, 2] * 15 + [0])
     for order in orders:

@@ -469,6 +469,7 @@ def test_d64_swap_ab_declines_unsupported(sq, group, d):
 
 def test_native_fp8_decode_config():
     from cudnn.sdpa.fwd.config_sm100 import TemplateParamsDecode, make_cfg_d128_fp8_decode
+    from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.config import make_cfg_d128_fp8_decode as make_swap_ab_cfg
 
     params = TemplateParamsDecode(
         dtype_qkv=0, dtype_o=2, cta_mma=1, paged_kv=True, page_size=16, seq_kv_lens_present=True, decode_q_tile=16, decode_live_columns=8
@@ -479,6 +480,18 @@ def test_native_fp8_decode_config():
     dense, dense_tma = make_cfg_d128_fp8_decode(replace(params, paged_kv=False, page_size=0))
     assert (dense.BPE, dense.BPE_O, dense.TILE_K_HW, dense.STAGES_KV, dense.THD_VARLEN) == (1, 2, 32, 5, 0)
     assert dense_tma.QK_GRANU_ELEMS == dense_tma.VO_GRANU_ELEMS == 128
+    # The swap-AB package's own factory takes the D256 envelope: two 128-element granules per head row, six 32 KiB K / V stages
+    # at one CTA per SM, three at two; not the 64-column tile, two 32-column CTAs per SM or another envelope.
+    d256, d256_tma = make_swap_ab_cfg(replace(params, decode_head_dim=256))
+    assert (d256.TILE_K, d256.TILE_O, d256.STAGES_KV, d256_tma.QK_ITERS, d256_tma.VO_ITERS) == (256, 256, 6, 2, 2)
+    assert make_swap_ab_cfg(replace(params, decode_head_dim=256, decode_resident_ctas=2))[0].STAGES_KV == 3
+    for change in [
+        dict(decode_head_dim=192),
+        dict(decode_head_dim=256, decode_q_tile=64, decode_live_columns=16),
+        dict(decode_head_dim=256, decode_q_tile=32, decode_live_columns=16, decode_resident_ctas=2),
+    ]:
+        with pytest.raises(ValueError):
+            make_swap_ab_cfg(replace(params, **change))
     for change in [
         dict(dtype_qkv=3),
         dict(dtype_o=5),
@@ -515,13 +528,34 @@ def test_native_fp8_decode_config():
     ],
 )
 def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, monkeypatch):
-    """A group that does not divide the 128-row tile packs whole: dead tail rows write no output, Stats or amax."""
+    """A group that does not divide its tile packs whole: dead tail rows write no output, Stats or amax."""
     if swap and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("paged small-head swap-AB serves cc 10.0 and 10.3")
     rubin = torch.cuda.get_device_capability() == (10, 7)
     if rubin and d == 128 and cga != 2:
         pytest.skip("the cc 10.7 D128 multi-Q body runs two-CTA clusters")
     loaded = _observe_loader(monkeypatch)
+    # D256 names its body by an explicit record, so the case does not follow the plan ranking: the swap-AB tile's 32-column unit
+    # at 24 packed rows and its sixteen-column unit at 6, the single-Q body past 32 rows.
+    d256_tile_m = {(6, 4): 32, (6, 1): 16}.get((group, sq)) if d == 256 else None
+    record = None
+    if d == 256:
+        from cudnn.engines.manifest import MANIFEST
+        from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+
+        ids = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+        knobs = SdpaFwdKnobs(pack_gqa=True, cga=1, split_kv=split, sched_policy=0)
+        if d256_tile_m:
+            from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.contract import NAME as SWAP_AB
+            from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_swap_ab.contract import NAME as RUBIN_SWAP_AB
+
+            record = (ids[RUBIN_SWAP_AB if rubin else SWAP_AB], replace(knobs, tile_m=d256_tile_m).to_public())
+        else:
+            from cudnn.sdpa.fwd.kernels.sm100.d256_fp8_single_q import contract as single_q
+            from cudnn.sdpa.fwd.kernels.sm107.d256_fp8_single_q import contract as rubin_single_q
+
+            owner = rubin_single_q if rubin else single_q
+            record = (ids[owner.NAME], owner.Geometry().canonical_knobs(knobs).to_public())
     b, kh, page, pages = 3, 2, 16, 33
     torch.manual_seed(918)
     graph, vp, ws, buf, _ = paged._run_graph_fp8(
@@ -545,6 +579,7 @@ def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, 
         q_lens=[sq, max(0, sq - 1), sq],
         return_case=True,
         override=True,
+        record=record,
     )
     mod = loaded[-1]
     from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.contract import d128_tile
@@ -553,9 +588,9 @@ def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, 
     rubin_unit = d128_tile(sq * group, group, (10, 7)) if rubin and d == 128 else None
     if swap:
         _assert_decode(mod)
-    elif rubin_unit is not None:
+    elif rubin_unit is not None or d256_tile_m is not None:
         assert mod.__file__.endswith("sm100/d128_fp8_swap_ab/kernel.py"), mod.__file__
-        assert mod.N_Q == rubin_unit[0]
+        assert mod.N_Q == (rubin_unit[0] if rubin_unit else d256_tile_m)
     else:
         body = f"sm100/d128_fp8_{'multi_q' if cga == 2 or d == 64 else 'dual_kv'}"
         if d == 256:

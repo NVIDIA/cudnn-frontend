@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT
 
-"""Identity of the small-head FP8 swap_ab implementation."""
+"""Identity of the per-tensor FP8 swap_ab implementation (D64, D128 and paged D256)."""
 
 from dataclasses import dataclass, replace
 from typing import Optional, Tuple
@@ -10,6 +10,7 @@ from cudnn import data_type
 from cudnn.sdpa.fwd.config_fp8_decode_common import TemplateParamsDecode
 from ..small_fp8_contract import in_domain
 from ..fp8_flavor_contract import padded_shape
+from ..d256_fp8_single_q.contract import in_domain as in_d256_domain
 
 NAME = "sdpa_fwd_sm100_d128_fp8_swap_ab"
 TEMPLATE_NAME = "decode_d128_fp8"
@@ -26,6 +27,10 @@ CLUSTER_REDUCE_SPLITS = (2, 16)
 CLUSTER_REDUCE_VERIFIED_CCS = ((10, 0), (10, 3), (10, 7))
 # The parts whose paged D128 decode takes this tile past eight rows (d128_live_columns, d128_wide).
 PAGED_D128_CCS = ((10, 0), (10, 3), (10, 7))
+# The parts whose paged D256 decode runs on this tile's D256 flavor (d256_tile).
+PAGED_D256_CCS = ((10, 0), (10, 3), (10, 7))
+# Packed rows the D256 flavor's widest unit holds: the 64-row body's S, O and P would need 576 tensor-memory columns at D256.
+D256_MAX_ROWS = 32
 # The form's head widths: whole warps of the epilogue (its range guard sits in front of a warp-collective load).
 CLUSTER_REDUCE_WIDTH_STEP = 32
 
@@ -34,14 +39,14 @@ def cluster_reduce_decline(*, device_cc, d_shape, split_kv, d_v=None, thd=False,
     """Why ``CLUSTER_K_REDUCE=1`` is not served for this FP8 swap-AB plan, or None.
 
     The one statement of the form's domain, read by the engine row (:func:`mismatch`) and the standalone adapter's support
-    check. ``half_o`` says whether O is stored in a half type. Every tile (:func:`d128_tile`) serves the form; every
-    token unit of a head group folds its own cluster, and the form keeps the plan's programmatic-dependent launch. A graph
-    outside it keeps its two-launch and unsplit plans."""
+    check. ``half_o`` says whether O is stored in a half type. Every tile of the D128 and D256 flavors (:func:`d128_tile`,
+    :func:`d256_tile`) serves the form; every token unit of a head group folds its own cluster, and the form keeps the plan's
+    programmatic-dependent launch. A graph outside it keeps its two-launch and unsplit plans."""
     lo, hi = CLUSTER_REDUCE_SPLITS
     if tuple(device_cc) not in CLUSTER_REDUCE_VERIFIED_CCS:
         return "CLUSTER_K_REDUCE=1 on the FP8 swap-AB tile is verified on compute capability 10.0, 10.3 and 10.7 only; it is unverified on this device"
-    if tuple(d_shape) != (128, 128):
-        return "CLUSTER_K_REDUCE=1 is implemented on the D128 FP8 swap-AB rendering"
+    if tuple(d_shape) not in ((128, 128), (256, 256)):
+        return "CLUSTER_K_REDUCE=1 is implemented on the D128 and D256 FP8 swap-AB flavors"
     if not lo <= split_kv <= hi:
         return f"CLUSTER_K_REDUCE=1 needs {lo} to {hi} KV chunks (SPLIT_KV) in one thread-block cluster"
     if d_v is not None and d_v % CLUSTER_REDUCE_WIDTH_STEP:
@@ -69,7 +74,7 @@ class Geometry:
     use_pdl: bool = False
     # Release the dependent grid after the prologue when the launched grid fits this many CTAs (0: at grid exit).
     pdl_release_ctas: int = 0
-    # CTAs per SM the 32-column unit is built for (d128_wide_resident_ctas; 0 = the tile's default).
+    # CTAs per SM the unit is built for (d128_wide_resident_ctas, d256_resident_ctas; 0 = the tile's default).
     resident_ctas: int = 0
     # The 64-row body's CTAs are persistent (persist_fields).
     persist: bool = False
@@ -92,7 +97,7 @@ class Geometry:
             cta_mma=1,
             dual_kv_stream=False,
             decode_q_tile=self.decode_q_tile,
-            decode_head_dim=128,
+            decode_head_dim=256 if self.d_flavor == 256 else 128,
             decode_live_columns=self.live_columns,
             decode_pdl_release_ctas=self.pdl_release_ctas,
             decode_resident_ctas=self.resident_ctas,
@@ -157,6 +162,15 @@ def d128_wide_resident_ctas(q_tile: int, units: Optional[int], split: int, sm_co
     return 1 if bool(units and sm_count) and units * split <= sm_count else 2
 
 
+def d256_resident_ctas(q_tile: int, units: Optional[int], split: int, sm_count: Optional[int]) -> int:
+    """CTAs per SM a unit of the D256 flavor is built for: one, with six K / V stages, while the launch's ``units`` CTAs per
+    chunk (:func:`d128_launch_units`) times ``split`` fit one per SM; past that a 16-column unit is built for two, with three
+    stages each, which overlaps one CTA's prologue and epilogue with the other's stream. Two 32-column units do not fit an SM's
+    shared memory. The residency changes neither the arithmetic nor the stored bytes."""
+    split = max(int(split), 1)
+    return 2 if q_tile == 16 and bool(units and sm_count) and units * split > sm_count else 1
+
+
 def d128_tile(rows: int, group: int, device_cc, tile_m: Optional[int] = None) -> Optional[Tuple[int, int]]:
     """(MMA columns, live columns per sixteen-column group) of the paged D128 unit for ``rows`` packed rows of ``group`` heads, or
     None where this tile does not serve them. The tile follows the rows alone, never the batch, so a sequence's bytes do not
@@ -176,17 +190,35 @@ def d128_tile(rows: int, group: int, device_cc, tile_m: Optional[int] = None) ->
     return (64, 16) if 32 < rows <= 64 else (32, 16)
 
 
+def d256_tile(rows: int, group: int, device_cc, tile_m: Optional[int] = None) -> Optional[Tuple[int, int]]:
+    """(MMA columns, live columns per sixteen-column group) of the paged D256 unit for ``rows`` packed rows of ``group`` heads, or
+    None where this tile does not serve them: eight live columns up to eight rows, sixteen for nine to sixteen rows, and the
+    32-column unit for 17 to ``D256_MAX_ROWS`` rows. As with :func:`d128_tile`, the tile follows the rows alone. An explicit
+    ``tile_m`` (TILE_M) picks among the tiles that serve the rows instead: 16 at any row count (token units of the sixteen-column
+    tile past sixteen rows) and 32 past sixteen rows; None for any other."""
+    if tuple(device_cc) not in PAGED_D256_CCS or not (0 < group <= 16 and 0 < rows <= D256_MAX_ROWS):
+        return None
+    if rows <= 16:
+        return (16, 8 if rows <= 8 else 16) if tile_m in (None, 16) else None
+    if tile_m is not None:
+        return (tile_m, 16) if tile_m in (16, 32) else None
+    return (32, 16)
+
+
 def _unit_columns(facts, knobs) -> Optional[Tuple[int, int]]:
-    """(MMA columns, live columns per group) of a paged D64 unit, or of a paged D128 unit past sixteen rows; None otherwise."""
+    """(MMA columns, live columns per group) of a paged D64 unit, of a paged D128 unit past sixteen rows, or of a paged D256
+    unit; None otherwise."""
     if not facts.has_paged_kv:
         return None
     group = _group(facts, knobs)
+    # A candidate of the 128-row family carries its own TILE_M: only a swap-AB width is a tile request.
+    tile_m = knobs.tile_m if knobs is not None and knobs.tile_m in (16, 32, 64) else None
+    if padded_shape(facts) == (256, 256):
+        return d256_tile(facts.s_q * group, group, facts.device_cc, tile_m)
     if padded_shape(facts) == (128, 128):
         rows = facts.s_q * group
         if rows <= 16:
             return None
-        # A candidate of the 128-row family carries its own TILE_M: only a swap-AB width is a tile request.
-        tile_m = knobs.tile_m if knobs is not None and knobs.tile_m in (16, 32, 64) else None
         return d128_tile(rows, group, facts.device_cc, tile_m)
     if padded_shape(facts) != (64, 64):
         return None
@@ -195,12 +227,12 @@ def _unit_columns(facts, knobs) -> Optional[Tuple[int, int]]:
 
 def live_columns(facts, knobs) -> int:
     """Live softmax columns per sixteen-column group: eight, or sixteen for a paged D128 unit of nine to sixteen packed rows
-    (d128_live_columns) and a paged D64 unit past eight rows (d64_columns)."""
+    (d128_live_columns), a paged D64 unit past eight rows (d64_columns) and a paged D256 unit past eight rows (d256_tile)."""
     if not facts.has_paged_kv:
         return 8
-    d64 = _unit_columns(facts, knobs)
-    if d64 is not None:
-        return d64[1]
+    columns = _unit_columns(facts, knobs)
+    if columns is not None:
+        return columns[1]
     return d128_live_columns(facts.s_q, _group(facts, knobs), facts.device_cc) or 8
 
 
@@ -209,18 +241,19 @@ def geometry(facts, knobs, kind=None) -> "Geometry":
     Geometry; this contract's by default)."""
     tile = (_unit_columns(facts, knobs) or (16,))[0]
     resident = 0
-    if padded_shape(facts) == (128, 128):
+    if padded_shape(facts) in ((128, 128), (256, 256)):
         split = (knobs.split_kv if knobs is not None else None) or 1
         units = d128_launch_units(facts.b, facts.h_q, _group(facts, knobs), facts.s_q, tile)
-        resident = d128_wide_resident_ctas(tile, units, split, facts.device_sm_count)
+        rule = d256_resident_ctas if padded_shape(facts) == (256, 256) else d128_wide_resident_ctas
+        resident = rule(tile, units, split, facts.device_sm_count)
     return (kind or Geometry)(
         d_flavor=padded_shape(facts)[0], live_columns=live_columns(facts, knobs), query_tile=tile, decode_q_tile=tile, resident_ctas=resident
     )
 
 
 def mismatch(facts, knobs):
-    if not in_domain(facts):
-        return "swap-AB requires per-tensor FP8 covered by D64/D128 on SM100/SM103"
+    if not (in_domain(facts) or in_d256_domain(facts)):
+        return "swap-AB requires per-tensor FP8 covered by D64/D128/D256 on SM100/SM103"
     return unit_mismatch(facts, knobs)
 
 
@@ -242,13 +275,18 @@ def unit_mismatch(facts, knobs):
         if knobs.cga not in (None, 1) or knobs.tile_n not in (None, 128):
             return "swap-AB requires TILE_N=128 and TILE_CGA_M=1"
         if knobs.tile_m is not None and (_unit_columns(facts, knobs) or (16,))[0] != knobs.tile_m:
-            return "swap-AB takes TILE_M=16 up to sixteen packed rows; past them on paged D128 16 or 32, or 64 for 33-64 rows (D64: d64_columns)"
+            return "swap-AB takes TILE_M=16 up to sixteen packed rows; past them on paged D128 16 or 32, or 64 for 33-64 rows, and on paged D256 16 or 32 (D64: d64_columns)"
     group = facts.h_q // facts.h_kv if knobs is not None and knobs.pack_gqa else 1
     if group > 16:
         return "swap-AB packs a whole group into sixteen live softmax columns"
     if facts.has_paged_kv and facts.device_cc not in PAGED_D128_CCS:
         return "paged swap-AB requires SM100, SM103 or SM107"
-    if padded_shape(facts) == (64, 64) and facts.has_paged_kv:
+    if padded_shape(facts) == (256, 256):
+        if not facts.has_paged_kv:
+            return "D256 FP8 swap-AB serves paged K/V"
+        if d256_tile(facts.s_q * group, group, facts.device_cc) is None:
+            return f"D256 FP8 swap-AB holds at most {D256_MAX_ROWS} packed query rows in a unit"
+    elif padded_shape(facts) == (64, 64) and facts.has_paged_kv:
         if not (0 < facts.s_q <= 4 * (8 // group)):
             return "D64 swap-AB supports at most four eight-column token units"
     elif not (
@@ -277,7 +315,10 @@ def pdl_fields(facts, knobs, live_columns: int) -> dict:
     or a split sink folds in combine entries without a PDL form. The tile releases its dependent after the prologue only when
     the grid it is LAUNCHED with fits one wave
     of SMs (checked in the kernel: a plan's batch can exceed the graph's), else at exit. A graph whose grid is wider than one wave
-    takes PDL only where that is faster: SM100, and SM107 when each CTA streams at most PDL_WIDE_KEYS keys."""
+    takes PDL only where that is faster: SM100, and SM107 when each CTA streams at most PDL_WIDE_KEYS keys. A one-wave D256
+    launch runs one CTA per SM, so a dependent grid released after the prologue runs on the SMs the launch leaves idle. That
+    pays while each CTA streams at most PDL_WIDE_KEYS keys and slows a longer stream, so a D256 plan whose CTAs stream more
+    releases at grid exit."""
     from cudnn.frost.pdl import graph_pdl_default
 
     heads_per_tile = facts.h_q // facts.h_kv if knobs.pack_gqa else 1
@@ -287,9 +328,12 @@ def pdl_fields(facts, knobs, live_columns: int) -> dict:
     one_wave = ctas <= (facts.device_sm_count or 0)
     wide_ok = facts.device_cc == (10, 0) or (facts.device_cc == (10, 7) and -(-facts.s_kv // split) <= PDL_WIDE_KEYS)
     use_pdl = graph_pdl_default() and not facts.has_sink and (one_wave or wide_ok)
-    return dict(use_pdl=use_pdl, pdl_release_ctas=(facts.device_sm_count or 0) if use_pdl else 0)
+    early = use_pdl and (padded_shape(facts) != (256, 256) or -(-facts.s_kv // split) <= PDL_WIDE_KEYS)
+    return dict(use_pdl=use_pdl, pdl_release_ctas=(facts.device_sm_count or 0) if early else 0)
 
 
+# The most keys each CTA streams (the declared s_kv over the split) at which PDL still pays where it is conditional: an SM107
+# grid wider than one wave takes PDL, and a one-wave D256 launch releases its dependent grid after the prologue (pdl_fields).
 PDL_WIDE_KEYS = 2048
 
 

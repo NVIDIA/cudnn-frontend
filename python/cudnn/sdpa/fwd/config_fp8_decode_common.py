@@ -22,8 +22,8 @@ class TemplateParamsDecode(TemplateParams):
     # 1 = the batch-invariant split's persistent walk (KV_CHUNK_SPLIT=2), 0 = one CTA per absolute chunk. The CTA count is a
     # launch argument, so the record stays the same across SM counts.
     decode_bi_persist_ctas: int = 0
-    # CTAs per SM the 32-column swap-AB unit is built for (d128_wide_resident_ctas): 1 = the whole SM and a deeper K / V ring;
-    # 0 = the tile's default.
+    # CTAs per SM the swap-AB unit is built for (d128_wide_resident_ctas, d256_resident_ctas): 1 = the whole SM and a deeper K / V ring,
+    # 2 = two CTAs share the SM; 0 = the tile's default.
     decode_resident_ctas: int = 0
     # 1 = the 64-row swap-AB body's CTAs are persistent and take further units from cluster launch control; 0 = one CTA per unit.
     decode_persist: int = 0

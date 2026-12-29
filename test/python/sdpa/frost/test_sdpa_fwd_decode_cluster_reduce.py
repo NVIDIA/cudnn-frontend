@@ -109,8 +109,8 @@ def test_knob_is_a_public_zero_one_knob_that_an_unset_record_does_not_carry():
 
 
 def test_only_the_split_decode_rows_carry_the_form():
-    """The capability domain: the D256 swap-AB, D128 single-Q, D128 FP8 swap-AB (SM100 and SM107) and batch-invariant swap-AB
-    rows have True, and every other row declines a request with the same reason."""
+    """The capability domain: the D256 swap-AB, D128 single-Q, FP8 swap-AB (SM100 and SM107, D128 and D256) and batch-invariant
+    swap-AB rows have True, and every other row declines a request with the same reason."""
     from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_swap_ab.contract import NAME as RUBIN_FP8_SWAP_AB
 
     with_form = {s.name for s in engines.ENGINE_SPECS if True in s.capabilities.cluster_reduces}
@@ -941,7 +941,7 @@ def test_d128_swap_ab_default_plan_marks_inside_the_rows_only():
     assert all(marked.values()), marked
 
 
-# --- the D128 FP8 swap-AB tile ----------------------------------------------------------------------------------------
+# --- the FP8 swap-AB tile (D128 and D256 flavors) ---------------------------------------------------------------------
 
 
 def fp8_facts(b=4, s_kv=4096, cc=(10, 0), heads=(8, 1), **overrides):
@@ -974,7 +974,8 @@ def _fp8_request(**knobs):
     "kwargs,reason",
     [
         (dict(device_cc=(10, 9)), "verified on compute capability 10.0, 10.3 and 10.7 only"),
-        (dict(d_shape=(64, 64)), "D128 FP8 swap-AB rendering"),
+        (dict(d_shape=(64, 64)), "D128 and D256"),
+        (dict(d_shape=(192, 128)), "D128 and D256"),
         (dict(split_kv=1), "2 to 16"),
         (dict(split_kv=17), "2 to 16"),
         (dict(d_v=80), "multiples of 32"),
@@ -989,6 +990,7 @@ def test_fp8_contract_predicate_rows(kwargs, reason):
     base = dict(device_cc=(10, 0), d_shape=(128, 128), split_kv=2, d_v=128)
     assert all(fp8_swap_ab.cluster_reduce_decline(**{**base, "split_kv": s}) is None for s in range(2, 17))
     assert all(fp8_swap_ab.cluster_reduce_decline(**{**base, "d_v": d}) is None for d in (32, 64, 96, 128))
+    assert all(fp8_swap_ab.cluster_reduce_decline(**{**base, "d_shape": (256, 256), "d_v": d}) is None for d in (160, 224, 256))
     assert reason in fp8_swap_ab.cluster_reduce_decline(**{**base, **kwargs})
 
 
