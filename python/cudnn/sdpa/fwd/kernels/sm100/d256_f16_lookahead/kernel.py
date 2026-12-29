@@ -2244,7 +2244,9 @@ def _mma_warp_group(
                 )
                 bmm2_ready_phase_cur = (bmm2_ready_phase_pair >> parity_cur_rt) & cutlass.Int32(1)
 
-                bars.mb_k_full[kv_state_K.idx].wait(kv_state_K.phase)
+                # Keep the timed try_wait loop opaque to some compiler analysis under
+                # HALF_FUSED_CORR_SPLIT_P to avoid register spills in this role split.
+                bars.mb_k_full[kv_state_K.idx].wait(kv_state_K.phase, inline_timelimit=bool(CFG.HALF_FUSED_CORR_SPLIT_P))
                 desc_K = sK[kv_state_K.idx].desc()
                 mma_ss(bmm1_desc, desc_Q, desc_K, (tmem_raw.subview(tmem_S_acc_next_addr)), elect_once=True)
                 elect_p = nvvm.elect_sync()
@@ -2252,7 +2254,7 @@ def _mma_warp_group(
                 bars.mb_k_empty[kv_state_K.idx].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
                 kv_state_K = advance(kv_state_K, CFG.STAGES_KV)
 
-                bars.mb_v_full[kv_state_V.idx].wait(kv_state_V.phase)
+                bars.mb_v_full[kv_state_V.idx].wait(kv_state_V.phase, inline_timelimit=bool(CFG.HALF_FUSED_CORR_SPLIT_P))
                 desc_V = sV[kv_state_V.idx].desc()
 
                 scaleC = cutlass.Boolean(kv_loop != kv_left)
@@ -2263,7 +2265,9 @@ def _mma_warp_group(
                 for k in cutlass.range_constexpr(NUM_KPHASES_PV):
                     if k % k_per_chunk == 0:
                         chunk_id = k // k_per_chunk
-                        bars.mb_bmm2_ready[parity_cur_rt * cutlass.Int32(CFG.N_BMM2_CHUNKS) + cutlass.Int32(chunk_id)].wait(bmm2_ready_phase_cur)
+                        bars.mb_bmm2_ready[parity_cur_rt * cutlass.Int32(CFG.N_BMM2_CHUNKS) + cutlass.Int32(chunk_id)].wait(
+                            bmm2_ready_phase_cur, inline_timelimit=bool(CFG.HALF_FUSED_CORR_SPLIT_P)
+                        )
                         if cutlass.const_expr(CFG.HALF_FUSED_CORR_SPLIT_P):
                             _fused_after_sync()
                     mma_ts_step(bmm2_desc, (tmem_raw.subview(tmem_P_cur_addr)), desc_V, (tmem_raw.subview(cutlass.Int32(LAYOUT.O_OFF))), k, accum_b2)
