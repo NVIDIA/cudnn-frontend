@@ -35,7 +35,6 @@ def test_packed_prefetch_excludes_zero_weight_partials(monkeypatch, group, split
         return original_compile(fn, *args, cache_key=None, prefetch_group=group, **kwargs)
 
     monkeypatch.setattr(comb, "_compile_cached", specialized)
-    comb.compile_ptr.cache_clear()
     h, rows = 2, 3
     op = torch.arange(splits * rows * h * d, device="cuda", dtype=torch.float32).reshape(splits, rows, h, d) / 1024
     lp = torch.zeros(splits, h, rows, device="cuda")
@@ -101,7 +100,6 @@ def test_packed_prefetch_excludes_zero_weight_partials(monkeypatch, group, split
             assert torch.all(o[0, live:] == -31) and torch.all(lse[0, :, live:] == -31)
     finally:
         graph.reset()
-        comb.compile_ptr.cache_clear()
 
 
 def _partials(b, h, sq, d, splits):

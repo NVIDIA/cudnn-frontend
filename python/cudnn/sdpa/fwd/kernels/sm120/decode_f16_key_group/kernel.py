@@ -48,7 +48,7 @@ Constraints:
 """
 
 from cudnn.frost.compiled_cache import template_key as _template_key
-from functools import lru_cache, partial
+from functools import partial
 from types import SimpleNamespace
 from typing import Callable, Optional, Type
 
@@ -1051,7 +1051,7 @@ class SM120DecodeForward:
 SM120DecodeForward.kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}")
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 def compile(  # noqa: A001
     compute_capability: tuple[int, int],
     b: int = 1,

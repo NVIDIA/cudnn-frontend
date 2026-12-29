@@ -400,11 +400,11 @@ def test_block_output_compiler_rejects_narrow_v(arch, block, d_v, monkeypatch):
     geometry = (128 * (128 // block), 0, 0, 128 // block)
     # Spy only at the code-generation boundary: execute real compiler admission.
     # A full tile remains admitted; the invalid case must never reach codegen.
-    assert mod.compile_prepared.__wrapped__(d_v=128, sfo_geometry=geometry) is marker
+    assert mod.compile_prepared(d_v=128, sfo_geometry=geometry) is marker
     with pytest.raises(ValueError, match="block outputs require"):
-        mod.compile_prepared.__wrapped__(d_v=d_v, sfo_geometry=geometry)
+        mod.compile_prepared(d_v=d_v, sfo_geometry=geometry)
     ordinary = load_template(str(path), params_type(dtype_qkv=DTYPE_E4M3, dtype_o=DTYPE_E4M3), tag=f"ordinary_width_{arch}")
-    assert ordinary.compile_prepared.__wrapped__(d_v=d_v) is marker
+    assert ordinary.compile_prepared(d_v=d_v) is marker
 
 
 @pytest.mark.cpu_only_test

@@ -858,8 +858,8 @@ def test_sm107_quantized_strided_stats_is_ported_for_all_flavors(family, monkeyp
         assert not hasattr(mod, "compile"), "quantized attention must use the pointer compiler"
         with open(mod.__file__, encoding="utf-8") as fh:
             assert "strided Stats not ported" not in _code_lines(fh.read())
-        # Bypass the memoized result so the real entry forwards its metadata.
-        assert mod.compile_prepared.__wrapped__(d_qk=flavor[0], d_v=flavor[1], has_lse=True) is sentinel
+        # The real entry forwards its metadata straight to compile_host.
+        assert mod.compile_prepared(d_qk=flavor[0], d_v=flavor[1], has_lse=True) is sentinel
     assert len(captured) == len(flavors)
 
 

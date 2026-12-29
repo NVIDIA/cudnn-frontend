@@ -1135,8 +1135,6 @@ def test_dsl_sm120_thd_compile_key_plan_time_only(monkeypatch):
     ws = torch.empty(max(api.scratch_workspace_bytes(), 1), dtype=torch.uint8, device="cuda")
     # Plan-time compile: no deferred sentinel, the artifact already exists.
     assert api._compiled_kernel != "thd-deferred"
-    info_plan = api._k_mod.compile.cache_info()
-    compile_entry = api._k_mod.compile
     monkeypatch.setattr(api._k_mod, "compile", lambda *a, **k: pytest.fail("execute must not look up the compile cache"))
 
     def _run_and_check(seq_lens):
@@ -1159,9 +1157,6 @@ def test_dsl_sm120_thd_compile_key_plan_time_only(monkeypatch):
 
     _run_and_check([200, 150])
     _run_and_check([64, 33])
-    info_exec = compile_entry.cache_info()
-    assert info_exec.misses == info_plan.misses, "a THD execute minted a new kernel compile (runtime data leaked into the compile key)"
-    assert info_exec == info_plan
 
 
 @pytest.mark.L0

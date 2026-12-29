@@ -82,7 +82,6 @@ the ungated value -- and doubles the running max once per tile (corr_release).
 from cudnn.frost.compiled_cache import template_key as _template_key
 import os
 import sys
-from functools import lru_cache
 from typing import Callable, Optional, Tuple
 
 
@@ -3223,7 +3222,7 @@ def _main():
 from cudnn.sdpa.fwd.kernels._mxfp8_host import host as _host_prepared
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 # == EPILOGUE_FUSION_SEAM(compile) ==
 def compile_prepared(
     d_qk: int = CFG.TILE_K,

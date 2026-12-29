@@ -2498,7 +2498,7 @@ def test_paged_adapter_sm107_device_contract(monkeypatch, fp8):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("d", [128, 256])
-def test_paged_adapter_fp8_cuda_graph_replay_no_host_sync_and_plan_time_key(d):
+def test_paged_adapter_fp8_cuda_graph_replay_no_host_sync_and_plan_time_key(d, monkeypatch):
     """FP8 twin of test_paged_adapter_cuda_graph_replay_no_host_sync (Rule 3), plus
     Rule 4: one compiled artifact serves a bigger pool and a wider block table
     (num_pages / max_pages are dynamic extents), so the SECOND execute takes no
@@ -2574,9 +2574,11 @@ def test_paged_adapter_fp8_cuda_graph_replay_no_host_sync_and_plan_time_key(d):
             torch.testing.assert_close(lse.view(B, H)[live], ref_lse.view(B, H)[live], atol=_fp8_lse_atol(d), rtol=0)
         # Rule 4: a WIDER block table (more max_pages than the plan saw -- the static KV
         # maximum the kernel derives grows with it) over the same declared pool binds
-        # the same artifact: no new compile() miss.  The extra slots are dead (never
+        # the same artifact: no new compile_prepared() call.  The extra slots are dead (never
         # dereferenced: every length stays within the first max_pages pages).
-        info_before = api._k_mod.compile_prepared.cache_info()
+        compile_calls = []
+        orig_compile_prepared = api._k_mod.compile_prepared
+        monkeypatch.setattr(api._k_mod, "compile_prepared", lambda *a, **k: (compile_calls.append((a, k)), orig_compile_prepared(*a, **k))[1])
         wide_pages = max_pages + 24
         bt2 = torch.zeros(B, wide_pages, dtype=torch.int32, device=dev)
         bt2[:, :max_pages] = bt
@@ -2598,7 +2600,7 @@ def test_paged_adapter_fp8_cuda_graph_replay_no_host_sync_and_plan_time_key(d):
             amax_o=amax,
         )
         torch.cuda.synchronize()
-        assert api._k_mod.compile_prepared.cache_info().misses == info_before.misses, "max_pages leaked into the compile key"
+        assert not compile_calls, "max_pages leaked into the compile key"
         ref_o, ref_lse = _ref_fp8(q8, k_pool, v_pool, bt2, lens2, False, scale, dq, dk, dv, in_key, 1, wide_pages * P)
         live = lens2 > 0
         _check_fp8_o(o_gpu.float(), ref_o, torch.float16, in_key)
@@ -2669,17 +2671,20 @@ def test_paged_adapter_fp8_rejects_unequal_table_extents(d):
 
 
 @pytest.mark.L0
-def test_paged_adapter_fp8_compile_key_canonicalizes_the_logical_kv_maximum():
+def test_paged_adapter_fp8_compile_key_canonicalizes_the_logical_kv_maximum(monkeypatch):
     """Rule 4 across PLANS: the paged kernel ignores compile-time skv (its KV maximum is
     the block table's dynamic page axis), so separately constructed paged fp8 plans that
     differ only in paged_attention_max_seq_len_kv -- 96, then 128, then 96 again (page 32:
     3 / 4 / 3 pages) -- share ONE compiled artifact: the second and third compile() add no
-    miss to the template's compile cache and return the same callable. Eligible dense D128
-    fp8-to-half plans use the prepared pointer entry: 96 / 128 / 96 share its artifact and
-    expose no legacy tensor compiler. Each dense plan executes and
-    checks O/LSE against its own extent, including the extra KV tail at 128."""
+    miss to compiled_cache, hit its device-keyed memo, and return the same callable. Eligible
+    dense D128 fp8-to-half plans use the prepared pointer entry: 96 / 128 / 96 share its
+    artifact and expose no legacy tensor compiler. Each dense plan executes and checks O/LSE
+    against its own extent, including the extra KV tail at 128."""
+    from cudnn.frost import compiled_cache
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
     from sdpa.fp8_ref import compute_ref
+
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
 
     B, H, KH, P = 3, 8, 2, 32
     dev, in_key = "cuda", "e4m3"
@@ -2708,12 +2713,14 @@ def test_paged_adapter_fp8_compile_key_canonicalizes_the_logical_kv_maximum():
         return api
 
     first = paged_plan(96)
-    misses = first._k_mod.compile_prepared.cache_info().misses
+    misses = compiled_cache.stats()["misses"]
     for max_kv in (128, 96):
-        api = paged_plan(max_kv)
+        hits = compiled_cache.stats()["memo_hits"]
+        with compiled_cache.refuse_compiles():
+            api = paged_plan(max_kv)
         assert api._k_mod is first._k_mod, "the same template module serves every paged fp8 d128 plan of this shape"
         assert (
-            api._k_mod.compile_prepared.cache_info().misses == misses
+            compiled_cache.stats()["misses"] == misses and compiled_cache.stats()["memo_hits"] > hits
         ), f"paged_attention_max_seq_len_kv={max_kv} minted a new compile: the logical KV maximum leaked into the paged compile key"
         assert api._compiled_kernel is first._compiled_kernel, max_kv
 
@@ -2763,12 +2770,16 @@ def test_paged_adapter_fp8_compile_key_canonicalizes_the_logical_kv_maximum():
     dense_96 = dense_plan(96)
     assert dense_96._prepared_fp8 and dense_96._dense_spec is not None
     assert not hasattr(dense_96._k_mod, "compile"), "the retired tensor compiler must remain absent"
-    prepared_misses = dense_96._k_mod.compile_prepared.cache_info().misses
+    prepared_misses = compiled_cache.stats()["misses"]
     for max_kv in (128, 96):
-        api = dense_plan(max_kv)
+        hits = compiled_cache.stats()["memo_hits"]
+        with compiled_cache.refuse_compiles():
+            api = dense_plan(max_kv)
         assert api._prepared_fp8 and api._dense_spec is not None
         assert api._k_mod is dense_96._k_mod
-        assert api._k_mod.compile_prepared.cache_info().misses == prepared_misses, "runtime KV extents must not specialize the prepared artifact"
+        assert (
+            compiled_cache.stats()["misses"] == prepared_misses and compiled_cache.stats()["memo_hits"] > hits
+        ), "runtime KV extents must not specialize the prepared artifact"
         assert api._compiled_kernel is dense_96._compiled_kernel, max_kv
 
 

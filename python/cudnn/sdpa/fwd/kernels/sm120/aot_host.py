@@ -105,7 +105,7 @@ def build_prefill_kernel(params, d: int, gqa: int, tag: str):
     real = mod._compile_prepared_host
     mod._compile_prepared_host = capture
     try:
-        mod.compile.__wrapped__((12, 0), b=1, qh=gqa, kh=1, sq=1, skv=1, d_qk=d, d_v=d, has_lse=params.split_kv > 1, prepared=True)
+        mod.compile((12, 0), b=1, qh=gqa, kh=1, sq=1, skv=1, d_qk=d, d_v=d, has_lse=params.split_kv > 1, prepared=True)
     finally:
         mod._compile_prepared_host = real
     return mod, captured["kernel"]

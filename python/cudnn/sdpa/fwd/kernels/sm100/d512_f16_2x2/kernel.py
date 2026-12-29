@@ -65,7 +65,6 @@ S_kv 512 / 1024 / 2048 / 8192: 1935 -> 1275, 2951 -> 2141, 5011 -> 3855, 17367 -
 """
 
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
-from functools import lru_cache
 from typing import Callable, Optional, Tuple
 from dataclasses import dataclass
 
@@ -2309,7 +2308,7 @@ EXPLICIT_ABI = True  # pointer/int host entry; the adapter builds the argument l
 LSE_KINDS = ("dense", "token", "head", "padded")
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 def compile_thd_split(*, has_lse=True, lse_kind="head", paged_hnd=False, paged_v_hnd=None, has_sink=False, thd_origin_specs=None) -> Callable:
     """Native D576 packed partials and final physical-output combine."""
     if not (CFG.THD_VARLEN and SPLIT_KV > 1 and CFG.TILE_K == 576 and CFG.TILE_O == 512):
@@ -2338,7 +2337,7 @@ def compile_thd_split(*, has_lse=True, lse_kind="head", paged_hnd=False, paged_v
     )
 
 
-@lru_cache(maxsize=None)
+# No argument-only lru_cache here: compiled_cache keys reuse by device and records the entry each graph build serializes.
 def compile(  # noqa: A001
     d_qk: int = CFG.TILE_K,
     d_v: int = CFG.TILE_O,
