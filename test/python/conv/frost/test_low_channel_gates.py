@@ -36,11 +36,9 @@ def test_low_channel_is_explicit_opt_in(monkeypatch):
 def test_live_cu12_declines_before_import_or_jit(monkeypatch, entry):
     import json
     from importlib import metadata
-    from pathlib import Path
 
     import cutlass.cute as cute
     from cutlass.base_dsl.version_info import CUDA_VERSION
-    from cutlass._mlir._mlir_libs import _cutlass_ir
     from cudnn.conv.frost.low_channel_engine import ConvLowChannelEngine
     from cudnn.engines.base import PlanConfig
     from cudnn.engines.engine_ids import FROST_CONV_FPROP_ID_BASE
@@ -55,7 +53,6 @@ def test_live_cu12_declines_before_import_or_jit(monkeypatch, entry):
         pytest.skip(f"requires supported low-channel hardware; got {cc}")
     fingerprint = {
         "compiler": compiler,
-        "compiler_path": str(Path(_cutlass_ir.__file__).resolve()),
         "device_cc": cc,
         "distributions": {d.metadata["Name"]: d.version for d in metadata.distributions() if "cutlass" in d.metadata.get("Name", "").lower()},
     }
