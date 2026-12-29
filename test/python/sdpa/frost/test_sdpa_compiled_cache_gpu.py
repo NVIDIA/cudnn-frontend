@@ -86,8 +86,13 @@ def test_metadata_helpers_compile_portable_entries(monkeypatch, tmp_path):
     import torch
     from cudnn.sdpa.fwd.kernels import forward_metadata, packed_lse, varlen_metadata
 
+    from cudnn.frost import pdl
+
     monkeypatch.setattr(cc, "_dir_override", tmp_path)
     monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "0")
+    monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", raising=False)
+    # An earlier test in this worker that read both PDL policies turns persistence off (pdl.cache_tag).
+    monkeypatch.setattr(pdl, "_SEEN", set())
     device = torch.cuda.current_device()
     arch = "sm_%d%d" % torch.cuda.get_device_capability(device)
     forward_metadata.compile_metadata.__wrapped__(("torch.int32", "torch.int32", None), device, arch)
