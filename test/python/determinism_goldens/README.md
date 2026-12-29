@@ -10531,8 +10531,9 @@ Collected: 49 cases, all on a device (22 at width 5120, 17 at width 17408, 10 un
 executions: `test_replay` 8 x 8 = 64; `test_batch_invariance` 4 x 3 of the 1024-row call and 4 x 1,024 of a row alone;
 `test_the_row_ceiling_call` 6 x 8; `test_golden` 4 x 3; `test_swiglu_source_replay` 4 x 8 = 32; `test_swiglu_source_batch_invariance`
 2 x 3 of the 1024-row call and 2 x 1,024 of a row alone.
-Every record below but the last was taken before the width-17408 cases existed: its counts are those of the width-5120 cases.  The
-last record is the one of width 17408; it was taken before the cases of the gate / up source existed (39 cases in all then).
+Every record below but the last two was taken before the width-17408 cases existed: its counts are those of the width-5120 cases.
+The record of width 17408 was taken before the cases of the gate / up source existed (39 cases in all then); the last record is
+the one of the gate / up source.
 
 Golden sets: `row-quantize-fp4-decode-w5120-<case>`, four files in `c84dd9abaee769b4/`, the first goldens of this API -- `random-rows1`
 (one row under a non-power-of-two global scale), `random-rows8` (eight rows under 0.25), `structured-rows130` (two scale bands, under a
@@ -10556,6 +10557,8 @@ invariance and locality; no goldens, the width has no golden case), each on an a
 width-17408 record at the end of this section.  Not covered at width 17408: the CUDA 12.9 compiler flavour on cc 10.0, an x86 host,
 a golden set, and the entry's decline on a cc 10.3 device (the entry serves that width on cc 10.0 and cc 10.7 and declines it by
 name on cc 10.3, where its cases skip with the entry's decline; the decline has run on a host against modelled part facts only).
+The gate / up source: cc 10.0 and cc 10.7 (replay, batch invariance and locality; no goldens, the source has no golden case), on
+the same two parts -- the gate / up source record at the end of this section.
 cc 10.3 and cc 10.7 have no golden set
 (their first device runs are in the row-ceiling record at the end of this section): the entry admits
 compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run there skips the four golden
@@ -10718,6 +10721,42 @@ cc 10.0 (both parts compile with CUDA 13.4), an x86 host (both hosts are aarch64
 cc 10.0 runtime), the decline on a cc 10.3 device, and a golden set (the width has no golden case).  With no golden set at that
 width the status page keeps "Unverified at width 17408" for SM100 and "Unverified" for SM107, and says what ran; SM103 stays
 unverified.
+
+Gate / up source record (2026-12-29 UTC).  A later change adds the gate / up source (`source="swiglu"`, width 17408).  `<suite>`
+holds 10 cases of the source (49 in all; none of the 10 is a golden case) and `<module>` 15 device cases of it (114 device cases in
+all).  Every run below is one in-process pytest session from `test/python` of a clean tree with the files of that change as they
+stand before this text, on one visible device, with the test memory gate armed (`CUDNN_TEST_SHARED_GPU=1`) and no golden directory
+set, on the two parts and with the software of the width-17408 record above (cc 10.0: a GB200, 152 SMs, driver API 13020;
+cc 10.7: a VR200-class part, 212 SMs, driver API 13050; aarch64 hosts, Python 3.12, torch 2.14.0+cu130, CUDA 13.0, cuDNN 92700,
+nvidia-cutlass-dsl 4.8.0 compiling with CUDA 13.4, tvm-ffi 0.1.14.post0); these are correctness runs on shared development
+parts, and no timing was taken.  Both parts ran the same cases with the same outcomes:
+- `pytest row_quantize -m "L0 and not cpu_only_test" -q -ra` (both row quantization steps, whole modules, one process) -> 258
+  passed, 14 skipped: `<suite>` 45 passed, 4 skipped (the four golden cases of width 5120: no set for these runtimes); `<module>`
+  111 passed, 3 skipped (the two decline cases, each of which needs a cc 10.x part outside its list, and the two-device case);
+  the FP8 step's suite 27 passed, 6 skipped (its six golden cases: no set for these runtimes) and its functional module 75
+  passed, 1 skipped (its two-device case).
+- Inside that session, the cases of the gate / up source: `<suite>` 10 passed -- `test_swiglu_source_replay` 4,
+  `test_swiglu_source_replay_on_a_fresh_entry_and_fresh_operands` 1, `test_swiglu_source_batch_invariance` 2,
+  `test_swiglu_source_insertion_removal_reordering_duplicates_and_neighbours` 1, `test_swiglu_source_inputs_are_unmodified` 1,
+  `test_swiglu_source_one_gate_or_up_value_moves_one_block` 1 -- and `<module>` 14 passed, 1 skipped: the reference of the values
+  at 1 / 65 / 128 / 8192 rows 4 (measured at 8192 rows, the same counts on both parts: 86,073 of 142,606,336 values sit within
+  the stated bound of a bf16 rounding midpoint, where either neighbour is admitted; 38,227 elements have a two-code bracket;
+  0 values or codes outside), the exact rows against the default source by raw bytes 1, blocks with a value that is not finite
+  1, the launch arms 3, the entry's binding against the pinned rendering 2, the launch facts 3 (the profiler's record of a
+  launch equals the entry's facts in 3 of 3 cells: one kernel per call; grid `(rows, 2, 1)`, block `(544, 1, 1)`, 0 B of shared
+  memory).  The skipped case is `test_swiglu_source_declines_by_name_on_a_part_it_is_not_listed_for`: both parts are listed.
+- Inside that session, the cases of the default source run on the changed kernel source: `<suite>` 35 passed, 4 skipped and
+  `<module>` 97 passed, 2 skipped -- the counts of the width-17408 record.
+- The source's decline on a device: at the commit that adds the source, where its list held cc 10.0 alone, the cc 10.7 part ran
+  the same session -> 237 passed, 35 skipped.  `test_swiglu_source_declines_by_name_on_a_part_it_is_not_listed_for` passed there
+  (the entry declined the source by name in `compile()`, `compile(rows)` and the first call, launched and built nothing, and the
+  default source launched at the width and met its reference), and the 22 cases of the source that launch skipped with the
+  entry's decline text.  cc 10.7 was listed after its 24 cases passed.
+A skipped case is a coverage gap, not a pass.  Not run under the gate / up source, and unverified there: the CUDA 12.9 compiler
+flavour on cc 10.0 (both parts compile with CUDA 13.4), an x86 host with a device (both hosts are aarch64; the source's host
+cases ran on x86 without a device), the decline on a cc 10.3 device, and a golden set (the source has no golden case).  With no
+golden set the status page reads "Unverified under the gate / up source" for SM100 and keeps "Unverified" for SM107, and says
+what ran.
 
 ### FP8 row quantization decode step: replay, batch invariance, locality and goldens
 
