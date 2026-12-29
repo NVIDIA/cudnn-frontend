@@ -51,7 +51,7 @@ four mbarriers. A bias record adds one 64 x 128 tile per compute warpgroup (two 
 each, 32,768 B) and its four mbarriers; an FP32 tile would not fit, so the bias is in the
 Q/K/V dtype. When separate O does not fit, persistent half-precision THD stages O in V
 so the next Q can load before the O store completes. Other capacity-limited paths and
-single-wave D128 THD can reuse Q.
+D128 THD with at most ``persistent_ctas`` declared ``(batch, head)`` pairs can reuse Q.
 Each compute warpgroup then stages its O half in its own 64 rows of the Q slabs (``o_in_q``), and
 a persistent record releases Q after the O store has read it instead of in the walk.
 
@@ -608,7 +608,7 @@ class SM90FusedMultiHeadAttentionForward:
         thd64 = thd and self.HEAD_QK == 64
         thd128 = thd and head_dims == D128_FLAVOR
         thd192 = thd and head_dims == D192_128_FLAVOR
-        # With multiple waves, keep the next D128 Q load independent of the O store.
+        # Keep the next D128 Q load independent of the O store when declared (batch, head) pairs exceed persistent_ctas.
         self.reuse_q = thd128 and self.b * self.h_q <= persistent_ctas
         self.alternate_mma = thd128 or thd192
         self.thd_setup_pdl = THD_SETUP_PDL and self.HEAD_V <= 128
@@ -1826,7 +1826,7 @@ class SM90FusedMultiHeadAttentionForward:
         dedup_o = self.thd_origins is not None and persistent and self.HEAD_V <= 128
         if local_tid < cute.arch.WARP_SIZE:
             if row_base < work.q_output_limit:
-                if prims.elect_sync():
+                if local_tid == 0 if cutlass.const_expr(dedup_o) else prims.elect_sync():
                     if cutlass.const_expr(dedup_o):
                         if cutlass.Int32(o_batch_smem[w]) != work.batch:
                             prims.fence_proxy_acquire(prims.MemScope.GPU, work.o_desc_ptr, 128, from_proxy=prims.Proxy.GENERIC, to_proxy=prims.Proxy.TENSORMAP)

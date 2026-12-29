@@ -790,7 +790,11 @@ version. On compute capability 12.x no row of the library serves, and the stack 
 
 The 4-bit multiply is held exactly. The library picks the kernel of a call itself, by the shape and the GPU -- one of
 two kernel classes, in a grid of its own choice -- and that pick is a function of the call as long as nothing has
-tuned the operation in the process. So the row says `TUNED False`, the kernel check holds that form on every call, and the line of the row names the
+tuned the operation in the process. The library names a kernel module by a GPU class: those two classes are of the
+module of compute capability 10.0, which every 10.x class launches from, and on another class a call can launch a
+kernel of that class's own module instead (on 10.7 from 33 rows). The kernel check reads a kernel's name on the class
+the plan states: the module of that class is the multiply's beside the first one's, the module of any other class is a
+kernel no block launches, and the run fails by its name. So the row says `TUNED False`, the kernel check holds that form on every call, and the line of the row names the
 kernel the library launched -- its class and with it the shape the library picked: printed, never gated. The same call inside a
 tuning context of the library (`flashinfer.autotune`), or after one has tuned the operation in the process, is not the
 row's form: the call log reads `TUNED True`, and the kernel check fails with the form it found beside the form the row
@@ -940,6 +944,12 @@ in one line, `[00] planning: first use of FlashInfer <version>: ...`, and the `p
 that cost. A call the library refuses for the operands the adapter built ends the run in `[00] ERROR`; whatever else
 keeps the library itself from importing, building or launching there ends it in `[00] SKIP`, with the type of the
 exception and nothing loaded. A fault of the adapter's own code is neither: it is raised as it is.
+
+A kernel the library builds can print a line of its own to standard output: the kernel class of the 4-bit multiply
+for compute capability 10.7 prints one for every kernel it builds, on a machine whose cache of the library does not
+hold it yet. Standard output is the generated text and nothing else, so during a first use what Python writes there
+goes to standard error with the run's own lines; `> answer.txt` holds the text alone on a first run as on a later
+one. What native code or a child process of the library writes to the descriptor itself is not rerouted.
 
 Of that first use a run prints its own lines and none of the library's informational ones. FlashInfer logs through
 loggers of its own, at the level the variable `FLASHINFER_LOGGING_LEVEL` names when the library is imported, and at
