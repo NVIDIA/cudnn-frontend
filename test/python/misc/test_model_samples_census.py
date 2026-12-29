@@ -9089,7 +9089,7 @@ def test_the_performance_mode_with_draft_tokens_to_its_last_line(monkeypatch, ca
     for line in (
         "GPU         stated device, compute capability 10.0, 148 SMs",
         "            other compute processes: not observed (nvidia-smi not found)",
-        "protocol    warm-up 5 new tokens | timed 11 new tokens x 2 requests, end token ignored",
+        "protocol    warm-up 5 new tokens | timed 11 new tokens x 2 requests, end tokens kept out",
         "            launched from Python, not captured",
         "checks      the checked request, against decode steps of the same tokens and against the reference: PASS",
         "            timed requests give the checked request's tokens and kept counts: PASS",
@@ -9108,6 +9108,9 @@ def test_the_performance_mode_with_draft_tokens_to_its_last_line(monkeypatch, ca
     assert data["schema"] == "model-sample-performance-draft/2" and data["environment"]["stack"] == "native" and data["checks"]["kernels"] == "PASS"
     assert data["record"]["class"] == "orientation" and "launched from Python" in data["record"]["reasons"] and not data["record"]["performance_claim_eligible"]
     assert (data["protocol"]["draft_tokens"], data["protocol"]["acceptance"], data["protocol"]["traced_steps"]) == (3, "scheduled", 4)
+    # the program built both sessions of the run for its forced count: the report says so, as its screen line above does,
+    # with the value of the plain mode's report -- the rule is the model's token choice, with draft tokens and without
+    assert data["protocol"]["stop_rule"] == "forced, end tokens kept out of the token choice"
     assert len(data["model"]["drafter_served_by"]) == 13 and data["model"]["drafter_served_by"]["draft.silu_mul"] == "torch_ref.silu_mul"
     assert data["statistics"]["decode_rate"]["value"] is None and str(tmp_path) not in written.read_text()
 

@@ -118,7 +118,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import torch
 
 from . import blocks, census
-from .sampling import GREEDY, accepted, kept_on_device
+from .sampling import GREEDY, accepted, kept_on_device, kept_out, without
 from .state import Cursor, DecodeState
 from .timing import Report, Stages, now, trace_steps
 
@@ -163,6 +163,10 @@ CHECK_POOL = 0.4
 
 #: the steps of a traced pass that a session which replays its step runs once more as replays, behind those launched from Python
 REPLAYED_TRACED = 2
+#: the block that chooses a token of every row of the model from its logits, its first operand.  A session that keeps the end
+#: tokens out of the token choice (``Session(end_tokens_out=True)``) hands it the logits without those ids; the token choice
+#: of a drafter is another block and reads its head's logits as they are
+TOKEN_CHOICE = "token_choice"
 #: why a session's steps are launched from Python where recording was not asked for
 NOT_ASKED = "recording the step was not asked for (Session(capture=True))"
 #: the draft tokens of a step up to which the verify step of a session with a drafter is recorded: the recorded verify
@@ -627,8 +631,11 @@ class RecordedDraft:
 
 
 class StopRule:
-    """When a sequence ends: at one of the end tokens or after ``max_new_tokens``; ``force_tokens`` ignores the end token and
-    runs exactly that many steps (the protocol of a timed run)."""
+    """When a sequence ends: at one of the end tokens or after ``max_new_tokens``.  ``force_tokens`` makes exactly that many
+    new tokens (the protocol of a timed run), and no end token is among them: while a count is forced the end tokens are
+    kept out of the token choice (``end_tokens_out``, which the program hands the sessions of such a run:
+    ``Session(end_tokens_out=)``), so a forced token is the largest logit of the other ids and nothing is decoded past an
+    end token.  Where no count is forced the choice is among every id and an end token ends the sequence."""
 
     def __init__(self, eos_ids: Sequence[int], max_new_tokens: int = 256, force_tokens: Optional[int] = None):
         if max_new_tokens < 1 or (force_tokens is not None and force_tokens < 1):
@@ -639,6 +646,12 @@ class StopRule:
     @property
     def limit(self) -> int:
         return self.force_tokens if self.force_tokens is not None else self.max_new_tokens
+
+    @property
+    def end_tokens_out(self) -> bool:
+        """Whether a run under this rule keeps the end tokens out of its token choice: while a count is forced, and never
+        else."""
+        return self.force_tokens is not None
 
     def ends(self, token: int) -> bool:
         return self.force_tokens is None and int(token) in self.eos_ids
@@ -707,6 +720,7 @@ class Session:
         max_model_len: Optional[int] = None,
         capture: bool = False,
         pass_rows: Optional[int] = None,
+        end_tokens_out: Optional[bool] = None,
     ):
         """``capacity`` is the number of positions (prompt + new tokens) a sequence may reach.  ``checkpoint`` defaults to the
         model's seeded weights.  ``share`` reuses another session's loaded weights (the reference session of the tie-out).
@@ -743,6 +757,15 @@ class Session:
         page of the attention cache to the family's (which it is where the word is left out).  A smaller number feeds
         the prompt in smaller passes by the same rule -- for a GPU that does not hold the working memory of a full
         pass, and for a check that holds a pass of one size against passes of another (``tie_out.pass_size_checks``).
+        ``end_tokens_out``: the model's token choice of this session takes no end token of ``text``, in every step and
+        pass.  The logits that choice reads hold ``-inf`` in the columns of the end tokens (``sampling.without``: one
+        launch of PyTorch's own in front of the choice, the session's and no block's); the logits a step returns and
+        records are the head's, untouched.  A drafter's proposals are not touched: its token choice reads its head's
+        logits as they are, so a proposal may be an end token, which the model's choice never equals and no step keeps.
+        It is what a run that forces its count of new tokens asks for (``StopRule.end_tokens_out``): its tokens then
+        hold no end token.  Left out, a session on shared weights (``share=``) takes it from the session it shares
+        with -- the reference session of a run's checks chooses as that run does -- and any other session chooses
+        among every id, with no launch more.
 
         On a session with a drafter ``capture`` records two launch sequences: the verify step, replayed once per step of
         ``speculate`` behind the drafter's passes -- which are launched from Python, block call by block call --, and the
@@ -855,6 +878,11 @@ class Session:
         self.overrides, self.reference_precision, self.capacity = dict(overrides or {}), reference_precision, int(capacity)
         self.max_model_len = self.capacity if max_model_len is None else max_model_len  # of the run: what a kernel that is told a maximum length is told
         self.checkpoint, self.seed, self.merge_rule, self._share = checkpoint, seed, merge_rule, share
+        #: whether the model's token choice of this session takes no end token: told, or as the session whose weights it runs on
+        self.end_tokens_out = bool(share.end_tokens_out if end_tokens_out is None and share is not None else end_tokens_out)
+        #: of such a session, made by its load: what ``sampling.without`` reads beside the logits of the model's token choice;
+        #: None: that choice reads its logits as they are
+        self.kept_out: Optional[tuple] = None
         self.record_steps = self.capacity if record_steps is None else max(1, min(int(record_steps), self.capacity))
         self.check_kernels = bool(check_kernels) or stack in getattr(model, "checked_stacks", ())
         self.on_demand = on_demand  # the maker of the bf16 copies this session's blocks read and its weights do not hold
@@ -1828,6 +1856,8 @@ class Session:
             layouts = self._draft_layouts()  # the head's, where a provider multiplies on the listed rows in a layout of its own
             more = {"layouts": layouts} if layouts else {}
             self.draft_weights = self.drafter.load(checkpoint, self.device, self.stages, embedding=self.weights.embedding, **more)
+        if self.end_tokens_out:  # the columns of the end tokens: made here, in front of the warm-up and of every recording
+            self.kept_out = kept_out(self.text.eos_ids, self.model.geometry.vocab, self.device)
         # every kind of step this session runs, then its drafter's passes at their row counts and its drafter's call behind a prompt
         # pass at the rows of a full chunk but the last: each block's compile is a stage named with its rows
         for each, tokens in (*self._kinds(), *reversed(self._draft_kinds()), *self._write_kinds()):
@@ -2580,6 +2610,8 @@ class Session:
         block = (self.plan if self._running is None else self._running)[name]  # of the plan of the step that is running
         if self.on_demand is not None:  # a weight the load kept without a bf16 copy: this session's blocks get one for this call
             operands = self.on_demand.operands(operands)
+        if self.kept_out is not None and name == TOKEN_CHOICE:  # a forced count: the choice reads the logits without the end tokens
+            operands = (without(operands[0], self.kept_out), *operands[1:])
         out = self.tap(name, layer, block, operands) if self.tap is not None else block(*operands)
         if self._call_log is not None:  # a traced step: the call site, and what the adapter says served the call it has just made
             self._call_log.append(census.Call(name, layer, self._rows, *block.serving()))
@@ -2632,6 +2664,8 @@ class Session:
         block = self._running[name]
         if self.on_demand is not None:  # the reference of a run's checks: a bf16 copy for this call where the load kept none
             operands = self.on_demand.operands(operands)
+        if self.kept_out is not None and name == TOKEN_CHOICE:  # a forced count: the first new token is no end token either
+            operands = (without(operands[0], self.kept_out), *operands[1:])
         if self.pass_tap is not None:
             return self.pass_tap(name, layer, block, operands)
         return block(*operands)

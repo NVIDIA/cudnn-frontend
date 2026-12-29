@@ -27,6 +27,14 @@ processors, tool-call parsing of the output, automatic choice of a stack or a ro
 for one of them is a row of the table of rule 18 and is refused there by name, never served in part. A field that table
 does not hold is printed as not known and ignored, so a new name for one of them goes into the table.
 
+A forced count is a stop rule, not a filter on the output. While a count of new tokens is forced (`--force-tokens N`, the
+seeded run, the performance mode) the end tokens are kept out of the token choice -- the model's choice, and the same
+way in the reference stack of the checks -- so the forced tokens hold no end token and nothing is decoded past one. It
+has no flag and no field of a request body, it keeps no other id out, and where no count is forced the choice is among
+every id. A drafter's proposals are not touched: one may be an end token, which the model never chooses, so no step
+keeps it. Host tests: `test/python/misc/test_model_samples_stop.py`, and in `test_model_samples_text.py` the program on
+a checkpoint, open-ended to its end token and forced past none.
+
 ## Rules
 
 1. **Run or skip cleanly.** Before any load, check the GPU, the library versions and the free memory for every sequence
