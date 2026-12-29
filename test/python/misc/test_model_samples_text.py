@@ -380,6 +380,68 @@ def test_a_checkpoints_tokenizer_encodes_decodes_and_streams(tmp_path):
     assert str(tmp_path) not in str(refusal.value)
 
 
+def test_a_checkpoints_text_is_encoded_for_its_ids_alone_and_anew_at_every_call(tmp_path):
+    """``TextIO.encode`` asks the library for the ids of a text and for nothing else: no offsets come back with them.  The ids
+    are those of the library's entry that keeps offsets, on every kind of text a prompt holds, also with a normalizer and a
+    splitting pattern in front of the model.  A text is encoded at every call: the second request for a text reaches the
+    library as the first did."""
+    pytest.importorskip("jinja2")
+    tokenizers = pytest.importorskip("tokenizers")
+    from tokenizers import normalizers, pre_tokenizers
+
+    from model_samples import TextIO
+
+    plain = _text_directory(tmp_path / "plain")
+    split = _text_directory(tmp_path / "split")  # the same files, with a normalizer and a pattern that isolates digits and blanks
+    tokenizer = tokenizers.Tokenizer.from_file(str(split / "tokenizer.json"))
+    tokenizer.normalizer = normalizers.NFC()
+    pattern = pre_tokenizers.Split(tokenizers.Regex(r"\p{N}|\s+|[^\s\p{N}]+"), behavior="isolated")
+    tokenizer.pre_tokenizer = pre_tokenizers.Sequence([pattern, pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)])
+    tokenizer.save(str(split / "tokenizer.json"))
+    chat = [{"role": "system", "content": "the sky"}, {"role": "user", "content": "why is the sky blue"}]
+    samples = (
+        "",
+        "why is the sky blue",
+        "the sky is blue because air scatters blue light\n\n" * 300,  # a long prompt: thousands of ids
+        "12 skies, 3.5 blue; 1999-12-31\t\n  \r\n",
+        "naïve café 日本 🙂 – ‘sky’",
+        "cafe\u0301 nai\u0308ve",  # letters followed by combining marks: a normalizer composes them
+        "<think>\nscatter\n</think>\n\nblue<|im_end|>\n<|im_start|>user\n",
+    )
+    for directory in (plain, split):
+        text = TextIO.from_checkpoint(str(directory))
+        library = text._tokenizer
+        prompt = text.render_chat(chat)
+        for sample in (*samples, prompt):
+            ids = text.encode(sample)
+            assert ids.dtype == torch.int32 and ids.dim() == 1
+            assert ids.tolist() == library.encode(sample, add_special_tokens=False).ids, "the ids of the entry that keeps offsets"
+        assert text.encode(samples[2]).numel() > 2000
+        asked = []  # per call of an encoding entry of the library: what it was handed, and the encodings it handed back
+
+        class Watched:
+            def __getattr__(self, name):
+                entry = getattr(library, name)
+                if not name.startswith("encode"):
+                    return entry
+
+                def watched(texts, *args, **kwargs):
+                    result = entry(texts, *args, **kwargs)
+                    asked.append((texts, result if isinstance(result, list) else [result]))
+                    return result
+
+                return watched
+
+        text._tokenizer = Watched()
+        first, second = text.encode(prompt), text.encode(prompt)
+        text._tokenizer = library
+        assert first.tolist() == second.tolist() and first.numel() > 8
+        assert len(asked) == 2, "one call of the library per call: the second request for a text is encoded as the first was, nothing of it is kept"
+        for texts, encodings in asked:
+            assert texts in (prompt, [prompt]) and len(encodings) == 1 and encodings[0].ids == first.tolist(), "the whole text, once"
+            assert set(encodings[0].offsets) == {(0, 0)}, "the library is asked for the ids alone: no offsets come back with them"
+
+
 def test_a_directory_without_its_text_files_and_a_missing_package_are_told_apart(tmp_path, monkeypatch):
     pytest.importorskip("jinja2")
     from model_samples import TextIO
