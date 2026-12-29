@@ -49,9 +49,9 @@ block of its own session's plans reads it: on this stack no block of a session o
 layer of that pass runs on its reference chain.  The cells of the block itself are in ``test_model_sample_qwen_dense``;
 on the sample's stack, where such a state has the table, they hold a step of several tokens behind a pass on the block.
 
-The row is the second of its block: the first also runs the conv and the gated norm on their entries
-(``test_model_sample_prompt_layer.py``) and is the default of a pass where both serve, so every session of the route
-here selects this row by an override of the block.  The cells run where the row serves: the run reads that from the
+The row is the third of its block: the two above it also run the conv and the gated norm on their entries
+(``test_model_sample_prompt_layer.py``) and the first of them that serves is the default of a pass, so every session
+of the route here selects this row by an override of the block.  The cells run where the row serves: the run reads that from the
 sample's own table -- the GPU class, the stack and the head counts the row claims -- and with the CuTe DSL the
 operation's engine needs.  Elsewhere they skip by the run's own
 line -- uncovered there, not passing.  What a passing cell shows goes to the routing record (``frost_routing.measured``):

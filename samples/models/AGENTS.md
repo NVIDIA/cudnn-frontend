@@ -511,7 +511,7 @@ a checkpoint, open-ended to its end token and forced past none.
       route. `test/python/misc/test_model_samples_prompt_rows.py` holds the largest pass -- against its decode
       steps, against eight passes of 1,024 rows, a defect above a size per line, and every refusal beyond 8,192
       rows --, and its GPU test (`test_model_sample_qwen_dense_prompt_rows.py`) the same pass on the device.
-      The kernel rows. That of the recurrence alone (the second row of its block; its cells select it by an
+      The kernel rows. That of the recurrence alone (the third row of its block; its cells select it by an
       override of the block): `test/python/misc/test_model_samples_prompt_op.py` runs
       the adapter over a stand-in for the operation -- the reference recurrence on the operands it is handed, so the
       pass must leave the chain's bytes -- with one defect per gated thing of the band and per sentence of the

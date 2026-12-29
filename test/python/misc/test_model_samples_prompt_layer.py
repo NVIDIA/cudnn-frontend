@@ -13,7 +13,7 @@ the adapter hands it: the conv with one rounding, the recurrence token by token,
 precision with the codes of the static rule.  So these tests hold everything of the row but the entries' own
 arithmetic -- which the GPU cells of ``test/python/linear_attention/frost`` judge in the band of the row:
 
-* the row: the first row of its block, above the row of the recurrence alone: the default of a pass where it serves; its band, key, factory, kernels;
+* the row: the second row of its block, above the row of the recurrence alone, taken where the row above it does not serve; its band, key, factory, kernels;
 * the calls: one call of each entry a layer and pass, the operands in each entry's layout, the history written back;
 * the gate values: one call of the chain's function a layer and pass, counted; in the checks of a pass a line of
   bytes of its own against the chain's calls token by token, seen failing on planted differences;
