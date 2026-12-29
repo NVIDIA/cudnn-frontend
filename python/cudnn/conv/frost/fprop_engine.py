@@ -26,6 +26,7 @@ from .checks import (
     BLOCK_SCALE_CUTEDSL_MIN_VERSION,
     DENSE_CUTEDSL_MIN_VERSION,
     _check_sm100,
+    _check_dense_fprop_sm,
     _check_cutedsl,
     _check_5d_inputs,
     _check_matching_channels,
@@ -69,7 +70,7 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
     def check_support(analysis: FpropGraph) -> None:
         """Decline unsupported dense graphs before compilation, including unqualified C96 architectures."""
         _check_cutedsl("frost_conv dense convolution", DENSE_CUTEDSL_MIN_VERSION)
-        _check_sm100()
+        cc = _check_dense_fprop_sm()
 
         # The dense template writes its epilogue result straight to Y; it has no
         # path that emits a block-scale factor. Only the block-scale plan can fuse
@@ -125,7 +126,7 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
             and _tuple_param(node, "pre_padding", _ZERO) in ((0, 1, 1), (1, 1, 1), (2, 1, 1))
             and _tuple_param(node, "post_padding", _ZERO) == (0, 1, 1)
         )
-        if c96_causal and buffers.current_sm() != 100:
+        if c96_causal and cc != (10, 0):
             raise NotImplementedError("frost_conv: BF16 C96 causal convolution is qualified only on SM100")
         if c96_family and not c96_causal:
             raise NotImplementedError(

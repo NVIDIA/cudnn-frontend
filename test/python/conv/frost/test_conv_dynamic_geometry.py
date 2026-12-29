@@ -10,7 +10,7 @@ import pytest
 
 from cudnn.conv.frost.utils import _channels_last_3d_stride
 
-from utils import make_input, requires_dense_cutedsl, requires_sm100, select_and_build_frost_plan
+from utils import make_input, requires_dense_cutedsl, requires_dense_frost_conv_sm, select_and_build_frost_plan
 from test_conv_shapes import ConvCase, _SHAPE_CASES, test_frost_conv_supported_shapes_and_geometry as run_shape
 
 pytestmark = [requires_dense_cutedsl]
@@ -27,12 +27,29 @@ def dynamic():
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
+def test_dense_rejects_unsupported_build_device(monkeypatch):
+    from cudnn.conv.frost.checks import _check_dense_fprop_sm
+    from cudnn.frost import buffers, device
+
+    monkeypatch.setattr(buffers, "current_sm", lambda: 107)
+    monkeypatch.setattr(device, "ambient_device", lambda: 0)
+    monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 7) if ordinal == 0 else (9, 0))
+    with device.build_device(1), pytest.raises(NotImplementedError, match="found SM90"):
+        _check_dense_fprop_sm()
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: (13, 4))
+    monkeypatch.setattr(buffers, "_cutedsl_has_target", lambda target: False)
+    with pytest.raises(NotImplementedError, match="sm_100f"):
+        _check_dense_fprop_sm()
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
 def test_geometry_cache_boundaries(monkeypatch, dynamic):
     import cutlass
     from cudnn.conv.frost.tile_config import ConvTileConfig
 
     calls = []
-    monkeypatch.setattr(dynamic, "build_target", lambda: (0, "sm_100a"))
+    monkeypatch.setattr(dynamic, "build_target", lambda targets: (0, "sm_100a"))
     monkeypatch.setattr(dynamic, "device_context", lambda device: nullcontext())
     monkeypatch.setattr(dynamic.occupancy, "max_active_clusters", lambda size, device: 64)
     monkeypatch.setattr(cutlass.memory, "get_smem_capacity_in_bytes", lambda: 232448)
@@ -85,23 +102,23 @@ def test_geometry_cache_boundaries(monkeypatch, dynamic):
     assert calls[-1][1].shape[4].divisibility == 4
     assert dynamic.compile(**(a | dict(ncdhw=(1, 32, 3, 5, 7), ab_dtype=cutlass.Float32))) is fp32
     assert len(calls) == 6
-    monkeypatch.setattr(dynamic, "build_target", lambda: (1, "sm_100a"))
+    monkeypatch.setattr(dynamic, "build_target", lambda targets: (1, "sm_100a"))
     assert dynamic.compile(**a) is not first
-    monkeypatch.setattr(dynamic, "build_target", lambda: (0, "sm_103a"))
+    monkeypatch.setattr(dynamic, "build_target", lambda targets: (0, "sm_103a"))
     assert dynamic.compile(**a) is not first
-    monkeypatch.setattr(dynamic, "build_target", lambda: (0, "sm_100a"))
+    monkeypatch.setattr(dynamic, "build_target", lambda targets: (0, "sm_100a"))
     assert dynamic.compile(**a) is first
 
 
 @pytest.mark.L1
-@requires_sm100
+@requires_dense_frost_conv_sm
 @pytest.mark.parametrize("case", _SHAPE_CASES, ids=lambda case: case.name)
 def test_dynamic_shapes(monkeypatch, case):
     run_shape(monkeypatch, case)
 
 
 @pytest.mark.L1
-@requires_sm100
+@requires_dense_frost_conv_sm
 @pytest.mark.parametrize("cta_group", [1, 2])
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
 def test_separate_graphs_reuse_and_replay(monkeypatch, dynamic, cta_group, dtype_name):

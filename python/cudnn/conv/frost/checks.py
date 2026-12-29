@@ -5,7 +5,7 @@
 
 import cudnn
 from cudnn import GraphContext
-from cudnn.frost import buffers
+from cudnn.frost import buffers, device
 
 from .utils import _ONE, _ZERO, _channels_last_3d_stride, _expected_output_shape, _storage_dtype_name, _tuple_param
 
@@ -17,6 +17,22 @@ def _check_sm100():
     sm = buffers.current_sm()
     if sm not in (100, 103):  # the SM100-family kernels compile for the device's own target
         raise NotImplementedError(f"frost_conv requires SM100 or SM103, but found {sm}")
+
+
+def _check_dense_fprop_sm() -> tuple[int, int]:
+    cc = device.compute_capability(device.current_device())
+    if cc not in device.DENSE_FPROP_TARGETS:
+        supported = ", ".join(f"SM{major}{minor}" for major, minor in device.DENSE_FPROP_TARGETS)
+        raise NotImplementedError(f"frost_conv dense convolution supports {supported}, but found SM{cc[0]}{cc[1]}")
+    if cc == (10, 7):
+        # The family target works with the CUDA 12.9 compiler, before native SM107 support.
+        target = device.DENSE_FPROP_TARGETS[cc]
+        if not buffers._cutedsl_has_target(target):
+            raise NotImplementedError(f"frost_conv dense convolution on SM107 requires CuTe DSL support for {target}")
+        compiler = buffers.cutedsl_compiler_version()
+        if compiler is None or compiler < (12, 9):
+            raise NotImplementedError("frost_conv dense convolution on SM107 requires a CuTe DSL compiler with CUDA 12.9 or newer")
+    return cc
 
 
 def _check_cutedsl(what: str, minimum_version: tuple[int, int]) -> None:

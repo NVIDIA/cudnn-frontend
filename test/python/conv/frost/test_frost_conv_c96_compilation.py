@@ -33,20 +33,23 @@ def _causal_graph(channels, k, dtype, mode="CROSS_CORRELATION"):
 
 
 @pytest.mark.parametrize(
-    "channels,mode,error",
+    "channels,mode,compiler,error",
     [
-        (96, "CROSS_CORRELATION", "qualified only on SM100"),
-        (128, "CONVOLUTION", "expect convolution mode"),
+        (96, "CROSS_CORRELATION", (13, 4), "qualified only on SM100"),
+        (128, "CONVOLUTION", (13, 4), "expect convolution mode"),
+        (128, "CROSS_CORRELATION", (12, 8), "CUDA 12.9"),
     ],
 )
-def test_dense_explicit_plan_checks_support(monkeypatch, channels, mode, error):
+def test_dense_explicit_plan_checks_support(monkeypatch, channels, mode, compiler, error):
     """An explicit plan can be built without a separate graph.check_support()."""
     from cudnn.engines.engine_ids import FROST_CONV_FPROP_ID_BASE
 
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     monkeypatch.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.9.0")))
-    monkeypatch.setattr(buffers, "current_sm", lambda: 103)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: compiler)
+    monkeypatch.setattr(buffers, "_cutedsl_has_target", lambda target: target == "sm_100f")
     monkeypatch.setattr(device, "ambient_device", lambda: 0)
+    monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 7))
     monkeypatch.setattr("cudnn._pygraph._current_stream", lambda ordinal: 0)
     monkeypatch.setattr("cudnn._device.execution_partition", lambda stream, ordinal: None)
     graph = _causal_graph(channels, channels, cudnn.data_type.BFLOAT16, mode)
@@ -57,22 +60,29 @@ def test_dense_explicit_plan_checks_support(monkeypatch, channels, mode, error):
         graph.build_plans()
 
 
-@pytest.mark.parametrize("sm", (100, 103))
+@pytest.mark.parametrize("sm", (100, 103, 107))
 @pytest.mark.parametrize(
     "channels,k,dtype",
     [(96, 96, cudnn.data_type.BFLOAT16), (96, 192, cudnn.data_type.BFLOAT16), (128, 96, cudnn.data_type.BFLOAT16), (96, 96, cudnn.data_type.FLOAT)],
 )
 def test_frost_c96_architecture_admission(monkeypatch, sm, channels, k, dtype):
-    """Restrict BF16 C96 to SM100 while preserving other dense shapes on SM103."""
+    """Restrict BF16 C96 to SM100 while preserving other dense shapes on SM103 and SM107."""
     # Pin the version so the architecture contract is tested with older wheels too.
     monkeypatch.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.9.0")))
-    monkeypatch.setattr(buffers, "current_sm", lambda: sm)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: (12, 9))
+    monkeypatch.setattr(buffers, "_cutedsl_has_target", lambda target: target == "sm_100f")
+    # Simulate a different active GPU while the graph is scoped to its handle.
+    ambient = 107 if sm == 100 else 100
+    monkeypatch.setattr(buffers, "current_sm", lambda: ambient)
+    monkeypatch.setattr(device, "ambient_device", lambda: 0)
+    monkeypatch.setattr(device, "compute_capability", lambda ordinal: divmod(sm if ordinal == 1 else ambient, 10))
     graph = _causal_graph(channels, k, dtype)
-    if sm == 103 and channels == 96 and dtype == cudnn.data_type.BFLOAT16:
-        with pytest.raises(NotImplementedError, match="BF16 C96 causal convolution is qualified only on SM100"):
+    with device.build_device(1):
+        if sm != 100 and channels == 96 and dtype == cudnn.data_type.BFLOAT16:
+            with pytest.raises(NotImplementedError, match="BF16 C96 causal convolution is qualified only on SM100"):
+                FrostConvFpropEngine().check_support(graph)
+        else:
             FrostConvFpropEngine().check_support(graph)
-    else:
-        FrostConvFpropEngine().check_support(graph)
 
 
 @requires_dense_cutedsl
@@ -83,7 +93,7 @@ def test_frost_c96_compiler_uses_build_device_and_target(monkeypatch, depth, k):
 
     target, active = [0, "sm_100a"], [99]
     compiled, queried = [], []
-    monkeypatch.setattr(sm100_conv_fprop, "build_target", lambda: tuple(target))
+    monkeypatch.setattr(sm100_conv_fprop, "build_target", lambda targets: tuple(target))
 
     @contextmanager
     def device_context(device):

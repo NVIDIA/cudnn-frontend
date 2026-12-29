@@ -41,7 +41,7 @@ import cutlass.utils as utils
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
 from cudnn.frost import occupancy
-from cudnn.frost.device import build_target, device_context
+from cudnn.frost.device import DENSE_FPROP_TARGETS, build_target, device_context
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, consume_then_arrive_on_peer, release_zero
 
 from .epilogue import get_unary_epilogue_op
@@ -1651,7 +1651,7 @@ def compile(
         and tile_config.cluster_shape_mn == (2, 1)
     ):
         m_tiles_per_work = 4
-    device, gpu_arch = build_target()
+    device, gpu_arch = build_target(DENSE_FPROP_TARGETS)
     return _compile_cached(
         epilogue,
         epilogue_attrs,

@@ -72,3 +72,16 @@ def test_missing_cutedsl_declines_both_variants(dsl_state) -> None:
 
     for minimum_version in (checks.BLOCK_SCALE_CUTEDSL_MIN_VERSION, checks.DENSE_CUTEDSL_MIN_VERSION):
         assert "not installed" in buffers.cutedsl_requirement_error("frost_conv", minimum_version, require_installed=True)
+
+
+@pytest.mark.parametrize("compiler", [None, (12, 8)])
+def test_sm107_dense_declines_unqualified_compiler(monkeypatch, dsl_state, compiler):
+    from cudnn.conv.frost.fprop_engine import _Sm100FrostConvFpropPlan
+
+    dsl_state(True, ("nvidia-cutlass-dsl", "4.9.0"))
+    monkeypatch.setattr(checks.device, "current_device", lambda: 0)
+    monkeypatch.setattr(checks.device, "compute_capability", lambda ordinal: (10, 7))
+    monkeypatch.setattr(buffers, "_cutedsl_has_target", lambda target: True)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: compiler)
+    with pytest.raises(NotImplementedError, match="CUDA 12.9"):
+        _Sm100FrostConvFpropPlan.check_support(None)

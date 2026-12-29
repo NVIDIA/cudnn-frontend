@@ -664,7 +664,7 @@ def _model_two_parts(monkeypatch, template, order):
 
 
 _PART_ORDERS = [pytest.param(((10, 0), (10, 3)), id="sm100_then_sm103"), pytest.param(((10, 3), (10, 0)), id="sm103_then_sm100")]
-_TARGETS = {(10, 0): "sm_100a", (10, 3): "sm_103a"}
+_TARGETS = {(10, 0): "sm_100a", (10, 3): "sm_103a", (10, 7): "sm_100f"}
 
 
 @pytest.mark.cpu_only_test
@@ -690,7 +690,10 @@ def test_block_scale_compiler_cache_keys_on_the_build_device(monkeypatch, order)
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
-@pytest.mark.parametrize("order", _PART_ORDERS)
+@pytest.mark.parametrize(
+    "order",
+    _PART_ORDERS + [pytest.param(((10, 0), (10, 7)), id="sm100_then_sm107"), pytest.param(((10, 7), (10, 0)), id="sm107_then_sm100")],
+)
 @requires_dense_cutedsl
 def test_dense_compiler_cache_keys_on_the_build_device(monkeypatch, order) -> None:
     """The dense cache follows the graph handle even when the other GPU is current."""

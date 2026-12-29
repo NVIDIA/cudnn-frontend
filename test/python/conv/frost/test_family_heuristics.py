@@ -17,9 +17,13 @@ pytestmark = pytest.mark.L0
 
 
 @pytest.mark.cpu_only_test
-def test_legacy_default_stays_ahead_of_cudnn_even_when_2d_declines():
+@pytest.mark.parametrize("sm", [100, 103])
+def test_legacy_default_stays_ahead_of_cudnn_even_when_2d_declines(monkeypatch, sm):
     from cudnn.conv.frost.fprop_heuristics import propose
+    from cudnn.frost import device
 
+    monkeypatch.setattr(device, "ambient_device", lambda: 0)
+    monkeypatch.setattr(device, "compute_capability", lambda ordinal: divmod(sm, 10))
     # Dense placement depends on whether C fills whole mainloop tiles, which
     # depends on the input dtype; BF16 C64 is one whole tile.
     facts = SimpleNamespace(image=SimpleNamespace(dim=(1, 64, 2, 7, 9), data_type=cudnn.data_type.BFLOAT16), output=None)
@@ -170,11 +174,21 @@ def test_depthwise_offered_configs_are_transported_without_a_winner_pin(monkeypa
     assert heuristics.propose("A", facts, {engine.name: engine.engine_id}) == [BACKEND, *(PlanConfig(engine.engine_id, c) for c in candidates)]
 
 
+@pytest.fixture
+def mock_planning_device(monkeypatch):
+    # The simulated GPUs have no CUDA stream or execution partition.
+    monkeypatch.setattr("cudnn.frost.device.ambient_device", lambda: 0)
+    monkeypatch.setattr("cudnn._pygraph._current_stream", lambda ordinal: 0)
+    monkeypatch.setattr("cudnn._device.execution_partition", lambda stream, ordinal: None)
+
+
 @pytest.mark.cpu_only_test
-def test_mode_assembly_and_dedup_remain_with_fe(monkeypatch):
+def test_mode_assembly_and_dedup_remain_with_fe(monkeypatch, mock_planning_device):
     from cudnn.engines.heuristics import rank
+    from cudnn.frost import device
 
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 0))
 
     # A supported legacy engine default is historically before every native
     # mode. Pin that compatibility contract, without asserting a tuned winner.
@@ -185,18 +199,22 @@ def test_mode_assembly_and_dedup_remain_with_fe(monkeypatch):
     assert result == [PlanConfig(engine.engine_id), PlanConfig(0, {})]
 
 
-@pytest.mark.parametrize("case", ["c96", "dense", "depthwise"])
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("case", ["c96", "dense", "dense_sm107", "depthwise"])
 @pytest.mark.parametrize("kind", ["A", "FALLBACK", "OPENSOURCE"])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_upstream_and_depthwise_ordering(monkeypatch, case, kind, enabled):
+def test_upstream_and_depthwise_ordering(monkeypatch, mock_planning_device, case, kind, enabled):
     from cudnn.conv.frost import placement
     from cudnn.conv.frost.configs import Config
     from cudnn.engines import manifest
     from cudnn.engines.heuristics import rank
-    from cudnn.frost import device
+    from cudnn.frost import buffers, device
 
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", str(int(enabled)))
-    monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 0))
+    sm = 107 if case == "dense_sm107" else 100
+    ambient = 100 if sm == 107 else 107
+    monkeypatch.setattr(buffers, "current_sm", lambda: ambient)
+    monkeypatch.setattr(device, "compute_capability", lambda ordinal: divmod(sm if ordinal == 1 else ambient, 10))
     if case == "depthwise":
         graph = make_graph(image=(1, 32, 7, 9), weight=(32, 1, 3, 3))
         name, engine_id = "conv_depthwise", FROST_CONV_FPROP_ID_BASE + 1
@@ -220,8 +238,9 @@ def test_upstream_and_depthwise_ordering(monkeypatch, case, kind, enabled):
     backend = [] if kind == "OPENSOURCE" else [PlanConfig(0, {}, mode=mode)]
     native = [] if kind == "OPENSOURCE" else [PlanConfig(0, {})]
     ours = [PlanConfig(engine_id, knobs)] if enabled else []
-    expected = native + ours if case == "c96" else ours + native
-    assert rank(graph, [engine] if enabled else [], backend, [mode]) == expected
+    expected = native + ours if case in ("c96", "dense_sm107") else ours + native
+    with device.build_device(1):
+        assert rank(graph, [engine] if enabled else [], backend, [mode]) == expected
 
 
 @pytest.mark.parametrize("case", ["c96", "dense", "depthwise"])
