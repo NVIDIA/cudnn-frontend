@@ -15,12 +15,12 @@ import torch
 
 from cudnn.conv.frost.low_channel_configs import CATALOG, PREFETCH, WINDOW, TCGEN_FLAT, TCGEN_ROW, SCHEMA
 from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
-from low_channel_test_utils import bindings, build_low_channel, check, config_id, reference, require_lane
+from low_channel_test_utils import ROWPAD, bindings, build_low_channel, check, config_id, reference, require_lane
 from warm_stress import StressCase, assert_warm_stress
 
 DTYPES = [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16]
 LEADING_CONFIGS = [PREFETCH, WINDOW, TCGEN_FLAT, TCGEN_ROW]
-GOLDEN_CONFIGS = [PREFETCH, WINDOW, TCGEN_FLAT]
+GOLDEN_CONFIGS = [PREFETCH, WINDOW, TCGEN_FLAT, ROWPAD]
 
 
 @pytest.fixture(autouse=True)
