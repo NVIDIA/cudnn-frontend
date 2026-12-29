@@ -3125,6 +3125,37 @@ def test_a_verify_step_and_a_decode_step_are_served_by_other_rows_for_two_blocks
     }, "16 rows, 18 rows"
 
 
+def test_an_open_ended_plain_run_of_the_program_ends_at_its_end_token_and_a_forced_one_holds_none(tmp_path, monkeypatch, capsys):
+    """The program on a generated checkpoint, plain runs on the CPU.  The schedule: of an open-ended answer of 12 tokens
+    the sixth is declared the checkpoint's end token.  An open-ended run (``--max-tokens 20``) then chooses among every
+    id and ends at that token, on both routes of the prompt: six tokens, the last of them the end token.  A forced
+    count on the same checkpoint (``--force-tokens 12``) makes its twelve tokens with no end token among them, equal to
+    the open answer in front of the end token.  The program tells its session to keep the end tokens out for a forced
+    count and for nothing else."""
+    sample = _sample_on_the_cpu(monkeypatch)
+    dumped = tmp_path / "ids.json"
+    common = ["--stack", "reference", "--prompt", "w3 w1 w4 w1 w5", "--dump-tokens", str(dumped)]
+
+    def run(directory, *more):
+        capsys.readouterr()
+        code = sample.main(["--model", str(directory), *common, *more])
+        lines = capsys.readouterr().err.splitlines()
+        assert code == 0, lines[-3:]
+        return json.loads(dumped.read_text())["runs"][0]["ids"][0], next(line for line in lines if line.startswith("text out  "))
+
+    answer, _ = run(_checkpoint_directory(tmp_path / "tiny-checkpoint"), "--max-tokens", "12")
+    end = answer[5]
+    assert len(answer) == 12 and end not in answer[:5], "the token that is to end the text is not produced before"
+    ending = _checkpoint_directory(tmp_path / "ending", generation={"eos_token_id": end, "do_sample": True})
+    for route in ("decode-step", "prompt-pass"):
+        ids, line = run(ending, "--max-tokens", "20", "--prompt-route", route)
+        assert ids == answer[:6] and ids[-1] == end, f"{route}: the tokens of a choice among every id, ended at the end token"
+        assert line == "text out              sequence 0, 6 tokens, ended at the end token: written to stdout as it was generated", route
+    ids, line = run(ending, "--force-tokens", "12")
+    assert len(ids) == 12 and end not in ids and ids[:5] == answer[:5] and ids[5] != end, "the forced count, with no end token"
+    assert line == "text out              sequence 0, 12 tokens, stopped after 12 tokens: written to stdout as it was generated"
+
+
 def test_the_speculative_loop_writes_the_tokens_a_step_kept_and_ends_inside_a_step_at_an_end_token(tmp_path, monkeypatch, capsys):
     """The loop function of a run with draft tokens on a CPU session with a checkpoint's text side and scheduled
     drafts (its steps keep 0, 1, 2 drafted tokens): the tokens a step kept reach the sink between that step's host read
