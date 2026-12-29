@@ -719,9 +719,10 @@ def test_d128_template_fits_the_shared_sm90_prepared_host():
     assert host_entries(d512) == host_entries(d128) - {"host_fp8"}, (host_entries(d128), host_entries(d512))
     assert exports(d512) and exports(d128) == exports(d512), (exports(d128), exports(d512))
     scores = ["score_max", "score_sum_exp"]
-    # Per-tensor FP8 scales and the persistent THD schedule are passed by keyword.
+    # Per-tensor FP8 scales, the persistent THD schedule and the device attn_scale are passed by keyword.
     d128_args = [arg for arg in call_args(d128) if arg not in ("fp8_scales", "thd_schedule")]
-    assert call_args(d512)[-2:] == scores and d128_args == call_args(d512) and d128_args[-3] == "bias", (call_args(d128), call_args(d512))
+    d512_args = [arg for arg in call_args(d512) if arg != "attn_scale"]
+    assert d512_args[-2:] == scores and d128_args == d512_args and d128_args[-3] == "bias", (call_args(d128), call_args(d512))
     head, extra = compile_args(d128)[: len(compile_args(d512))], compile_args(d128)[len(compile_args(d512)) :]
     assert head == compile_args(d512) and set(extra) <= {"persistent_ctas"}, (compile_args(d128), compile_args(d512))
 

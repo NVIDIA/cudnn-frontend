@@ -18317,6 +18317,32 @@ CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q $D -k "paged_
 CUDNN_DETERMINISM_GOLDENS=<that directory> python -m pytest -m L0 -q $D -k "paged_thd_device_scale_determinism and d256"   # 2 passed
 ```
 
+## SM90 three-warpgroup forward with a device-resident attn_scale — 2026-12-28 (PT)
+
+`test_paged_thd_device_scale_determinism` in `sdpa/frost/test_sdpa_runtime_attn_scale.py` adds two L0 cases on engine 20540
+over FlashInfer's batch-prefill graph (ragged THD Q / O / Stats, paged K/V, bottom-right causal, BF16) with `attn_scale`
+bound as a device-resident FP32 `(1, 1, 1, 1)` tensor, each on the first ranked split plan (the first plan where none
+splits): `three_wg-decode-negative` (D128, one-token queries, pages of 16, scale -1/sqrt(128), split 8) and
+`three_wg-d64-prefill-zero` (D64, ragged prefill, pages of 16, scale 0, unsplit). The checks are raw-byte replays under
+concurrent work into fresh outputs, the FP64 reference at the bound scale and the golden; the scale tensor is part of the
+golden's inputs. The row's split count follows the batch, so batch invariance is outside its contract.
+
+Runtime: NVIDIA H100 NVL (cc 9.0, 132 SMs), driver 620.85.02, PyTorch 2.14.1+cu130, CUDA 13.0, cuDNN 9.30.0, CuTe DSL
+4.8.0. The goldens are 2 new files in `6757e2321d6755d6/`.
+
+Re-recorded after #4130, which prices one resident CTA per SM for SM90 paged THD decode on 132-SM parts: the decode case
+now ranks split 8 (was 16), so its golden is renamed `...-decode-split8-...` and its O and Stats hashes change with the
+split-KV reduction order. Its inputs and the D64 prefill golden are byte-identical; the FP64 reference check passes, and
+the new file passes under `CUDNN_DETERMINISM_GOLDENS`.
+
+```
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+D=sdpa/frost/test_sdpa_runtime_attn_scale.py
+CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q $D -k "paged_thd_device_scale_determinism and three_wg"     # 2 passed
+CUDNN_DETERMINISM_GOLDENS=<that directory> python -m pytest -m L0 -q $D -k "paged_thd_device_scale_determinism and three_wg"   # 2 passed
+```
+
 ## SM100/SM103 per-tensor FP8 D256 chain backward with E5M2 and HYBRID payloads — 2026-12-28 (PT)
 
 `sdpa_bwd_sm100_d256_fp8` (20641) now serves uniform E5M2 payloads and the HYBRID mix (E4M3 Q/K/V/O, E5M2 dO; P rounds to
