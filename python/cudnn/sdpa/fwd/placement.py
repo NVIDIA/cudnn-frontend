@@ -1259,6 +1259,12 @@ SM90_PAGED_THD_D256_MAX_BACKEND_TILE_USE = 0.9
 SM100_PAGED_D192X128_FAST_BACKEND_ENGINES = frozenset({10})
 SM100_PAGED_D192X128_FAST_BACKEND_SINCE = 92900
 SM100_PAGED_D192X128_FAST_BACKEND_MAX_S_Q = 256
+# Backend engines that run B200 paged THD d128 prefill in the `prefill_short_q` class (unpacked, unsplit) faster than FROST's unpacked
+# multi-Q plan once its 2-CTA clusters overflow one wave, for MHA and groups up to SM100_PAGED_UNPACKED_FAST_BACKEND_MAX_GROUP, and the
+# first backend that runs one there. The class's entries were priced against the eng8 cuDNN 9.24 runs, which FROST beats.
+SM100_PAGED_UNPACKED_FAST_BACKEND_ENGINES = frozenset({10})
+SM100_PAGED_UNPACKED_FAST_BACKEND_SINCE = 92900
+SM100_PAGED_UNPACKED_FAST_BACKEND_MAX_GROUP = 2
 # Backend engines that run native nonpaged THD one-row graphs on the SM100 family faster than FROST's unsplit plans. Backends before
 # cuDNN 9.30.0.39 rank eng10 (eng18 on cc 10.7) first there, which FROST beats at every length.
 THD_Q1_FAST_BACKEND_ENGINES = frozenset({8})
@@ -1602,7 +1608,7 @@ def place(spec, facts, knobs=None) -> str:
 
     # Studies for an explicit implementation take precedence over inherited
     # placement, including a measured TRAIL and non-default legal variants.
-    if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts):
+    if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts) or _sm100_paged_unpacked_behind_fast_backend(facts):
         return TRAIL
     if _sm120_paged_body_split_lead(spec, facts):
         return LEAD
@@ -1779,7 +1785,7 @@ def place(spec, facts, knobs=None) -> str:
             return LEAD
         if spec.name == "sdpa_fwd_prefill_sm90" and _sm90_multi_q_d256_lead(facts):
             return LEAD
-        if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts):
+        if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts) or _sm100_paged_unpacked_behind_fast_backend(facts):
             return TRAIL
         if _sm120_paged_body_split_lead(spec, facts):
             return LEAD
@@ -3024,6 +3030,27 @@ def _sm100_paged_d192x128_behind_fast_backend(facts) -> bool:
     if key is None or key[:2] + ("bf16",) + key[3:] not in _SM100_PAGED_D192X128_CLASSES:
         return False
     return bool(facts.device_sm_count) and -(-facts.s_q // 128) * facts.b * facts.h_q > facts.device_sm_count
+
+
+def _sm100_paged_unpacked_behind_fast_backend(facts) -> bool:
+    """B200 exact paged THD d128 prefill in the `prefill_short_q` class (``placement_table._paged_unpacked_band``), MHA or a group up to
+    SM100_PAGED_UNPACKED_FAST_BACKEND_MAX_GROUP, trails a backend engine in SM100_PAGED_UNPACKED_FAST_BACKEND_ENGINES on a backend
+    that runs it here (from SM100_PAGED_UNPACKED_FAST_BACKEND_SINCE) once FROST's 2-CTA clusters overflow one wave; within one wave
+    FROST keeps its lead."""
+    if tuple(facts.device_cc or ()) != (10, 0) or facts.backend_lead_engine not in SM100_PAGED_UNPACKED_FAST_BACKEND_ENGINES:
+        return False
+    if (facts.d_qk, facts.d_v) != (128, 128):  # d64 keys its own `prefill_short_q` class
+        return False
+    if not facts.h_kv or facts.h_q % facts.h_kv or facts.h_q // facts.h_kv > SM100_PAGED_UNPACKED_FAST_BACKEND_MAX_GROUP:
+        return False
+    if cudnn.backend_version() < SM100_PAGED_UNPACKED_FAST_BACKEND_SINCE:
+        return False
+    from cudnn.sdpa import placement_table
+
+    key = placement_table.class_key("sdpa_fwd_prefill_sm100", facts)
+    if key is None or key[4:6] != ("prefill_short_q", "paged"):  # exact paged only: a bounded declaration keys its own class
+        return False
+    return bool(facts.device_sm_count) and placement_table.PAGED_UNPACKED_CLUSTER_CTAS * facts.b * facts.h_q > facts.device_sm_count
 
 
 def _thd_q1_behind_fast_backend(facts) -> bool:

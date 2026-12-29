@@ -317,6 +317,12 @@ STRIDE_BYTE_OFFSET_PV = 8 * CFG.V_SWZ_BYTES
 NUM_KPHASES_PV = CFG.TILE_N // CFG.TILE_K_HW_BMM2
 NUM_KPHASES_PV_PER_CHUNK = NUM_KPHASES_PV // CFG.N_BMM2_CHUNKS
 
+# CTK 13.5 workaround: with CTK 13.5 the half fused-correction rendering can spill registers, because NVVM moves barrier
+# address adds into the MMA warp's wait loops.  This rendering's MMA-warp waits (mb_k_full, mb_v_full, mb_bmm2_ready) use
+# the inline-PTX loop (tile_dsl.barrier.wait(inline_asm=True)); the other renderings keep the wrapper loop, where the
+# inline form costs stack.  Remove once the supported toolchains no longer need it.
+MMA_WAIT_INLINE_ASM: bool = bool(CFG.HALF_FUSED_CORR_SPLIT_P)
+
 # === Fused epilogue gate (O := O * sigmoid(G)), CFG.EPILOGUE_GATE <- TemplateParams.epilogue_gate ===
 #
 # The sm107 d256 body's gate, on THIS body's paged / THD / PackGQA arms (the serving EXTEND form's SDPA is this body
@@ -2212,7 +2218,7 @@ def _mma_warp_group(
                 )
             )
 
-            bars.mb_k_full[kv_state_K.idx].wait(kv_state_K.phase)
+            bars.mb_k_full[kv_state_K.idx].wait(kv_state_K.phase, inline_asm=MMA_WAIT_INLINE_ASM)
             desc_K = sK[kv_state_K.idx].desc()
             mma_ss(bmm1_desc, desc_Q, desc_K, (tmem_raw.subview(tmem_S_acc_lo_addr)), elect_once=True)
             elect_p = nvvm.elect_sync()
@@ -2244,7 +2250,7 @@ def _mma_warp_group(
                 )
                 bmm2_ready_phase_cur = (bmm2_ready_phase_pair >> parity_cur_rt) & cutlass.Int32(1)
 
-                bars.mb_k_full[kv_state_K.idx].wait(kv_state_K.phase)
+                bars.mb_k_full[kv_state_K.idx].wait(kv_state_K.phase, inline_asm=MMA_WAIT_INLINE_ASM)
                 desc_K = sK[kv_state_K.idx].desc()
                 mma_ss(bmm1_desc, desc_Q, desc_K, (tmem_raw.subview(tmem_S_acc_next_addr)), elect_once=True)
                 elect_p = nvvm.elect_sync()
@@ -2252,7 +2258,7 @@ def _mma_warp_group(
                 bars.mb_k_empty[kv_state_K.idx].arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
                 kv_state_K = advance(kv_state_K, CFG.STAGES_KV)
 
-                bars.mb_v_full[kv_state_V.idx].wait(kv_state_V.phase)
+                bars.mb_v_full[kv_state_V.idx].wait(kv_state_V.phase, inline_asm=MMA_WAIT_INLINE_ASM)
                 desc_V = sV[kv_state_V.idx].desc()
 
                 scaleC = cutlass.Boolean(kv_loop != kv_left)
@@ -2263,7 +2269,9 @@ def _mma_warp_group(
                 for k in cutlass.range_constexpr(NUM_KPHASES_PV):
                     if k % k_per_chunk == 0:
                         chunk_id = k // k_per_chunk
-                        bars.mb_bmm2_ready[parity_cur_rt * cutlass.Int32(CFG.N_BMM2_CHUNKS) + cutlass.Int32(chunk_id)].wait(bmm2_ready_phase_cur)
+                        bars.mb_bmm2_ready[parity_cur_rt * cutlass.Int32(CFG.N_BMM2_CHUNKS) + cutlass.Int32(chunk_id)].wait(
+                            bmm2_ready_phase_cur, inline_asm=MMA_WAIT_INLINE_ASM
+                        )
                         if cutlass.const_expr(CFG.HALF_FUSED_CORR_SPLIT_P):
                             _fused_after_sync()
                     mma_ts_step(bmm2_desc, (tmem_raw.subview(tmem_P_cur_addr)), desc_V, (tmem_raw.subview(cutlass.Int32(LAYOUT.O_OFF))), k, accum_b2)
@@ -2286,7 +2294,7 @@ def _mma_warp_group(
             )
             bmm2_ready_phase_last = (bmm2_ready_phase_pair >> parity_last_rt) & cutlass.Int32(1)
 
-            bars.mb_v_full[kv_state_V.idx].wait(kv_state_V.phase)
+            bars.mb_v_full[kv_state_V.idx].wait(kv_state_V.phase, inline_asm=MMA_WAIT_INLINE_ASM)
             desc_V = sV[kv_state_V.idx].desc()
             n_kv_eff = kv_right - kv_left
             scaleC_epi = cutlass.Boolean(n_kv_eff != cutlass.Int32(1))
@@ -2296,7 +2304,9 @@ def _mma_warp_group(
             for k in cutlass.range_constexpr(NUM_KPHASES_PV):
                 if k % k_per_chunk == 0:
                     chunk_id = k // k_per_chunk
-                    bars.mb_bmm2_ready[parity_last_rt * cutlass.Int32(CFG.N_BMM2_CHUNKS) + cutlass.Int32(chunk_id)].wait(bmm2_ready_phase_last)
+                    bars.mb_bmm2_ready[parity_last_rt * cutlass.Int32(CFG.N_BMM2_CHUNKS) + cutlass.Int32(chunk_id)].wait(
+                        bmm2_ready_phase_last, inline_asm=MMA_WAIT_INLINE_ASM
+                    )
                     if cutlass.const_expr(CFG.HALF_FUSED_CORR_SPLIT_P):
                         _fused_after_sync()
                 mma_ts_step(bmm2_desc, (tmem_raw.subview(tmem_P_last_addr)), desc_V, (tmem_raw.subview(cutlass.Int32(LAYOUT.O_OFF))), k, accum_b2)

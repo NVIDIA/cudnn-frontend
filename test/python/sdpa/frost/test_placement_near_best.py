@@ -16,7 +16,8 @@ frontend commit whose default FROST plan ``fr`` prices. ``fe_timed`` says whethe
 or, where the timed revision is not a recorded commit, only the tree that replayed dispatch and confirmed the plan. A
 cell without them is refused: a timing is only evidence for the backend it was taken on (a newer backend can make a
 FROST lead stale). Facts carry ``backend_lead_engine``, the engine
-of the backend leg's plan, where the source record kept it, so rules that read it are scored on the engine that was timed.
+of the backend leg's plan, where the source record kept it, and dispatch reads ``backend`` as the installed backend version,
+so rules that read either are scored on the engine and build that were timed.
 
 For each cell the test asks the family's ``propose`` which leg runs first and prices it: regret = t(leg) / min(be, fr).
 
@@ -192,6 +193,23 @@ def backend_tier(cell):
     return f"be<={oldest}" if tuple(int(x) for x in cell["backend"].split(".")[:2]) <= OLDEST_BACKEND else f"be>{oldest}"
 
 
+def backend_version(cell):
+    """``cudnn.backend_version()`` of the build the cell's backend leg was timed on (``9.30.0.39`` -> 93000)."""
+    major, minor, patch = (re.findall(r"\d+", cell["backend"]) + ["0", "0"])[:3]
+    return int(major) * 10000 + int(minor) * 100 + int(patch)
+
+
+def _at_backend(cell, leg):
+    """``leg`` of the cell's facts with dispatch reading the backend the cell was timed on, not the installed one: a rule
+    gated on a backend version is scored on the timing it was priced against."""
+    installed = cudnn.backend_version
+    cudnn.backend_version = lambda: backend_version(cell)
+    try:
+        return leg(_facts(cell["facts"]), cell["dir"])
+    finally:
+        cudnn.backend_version = installed
+
+
 def _geomean(xs):
     return math.exp(sum(map(math.log, xs)) / len(xs))
 
@@ -216,7 +234,7 @@ def score(by_class, leg=first_leg):
     for key, cells in sorted(by_class.items()):
         regrets, over, stale = [], [], []
         for cell in cells:
-            verdict, plan = leg(_facts(cell["facts"]), cell["dir"])
+            verdict, plan = _at_backend(cell, leg)
             if verdict == "frost" and plan != cell["plan"]:
                 stale.append((plan, cell["plan"], _shape(cell)))
                 continue
@@ -235,7 +253,7 @@ def reprice_due(by_class, leg=first_leg):
     due = []
     for cells in by_class.values():
         for cell in cells:
-            verdict, plan = leg(_facts(cell["facts"]), cell["dir"])
+            verdict, plan = _at_backend(cell, leg)
             if verdict == "backend" and plan != cell["plan"]:
                 due.append((plan, cell["plan"], _shape(cell)))
     return due
@@ -329,6 +347,7 @@ def test_backend_tier_splits_at_the_oldest_supported_backend():
     assert tier("9.24.0.43") == tier("9.24") == tier("9.23.1") != tier("9.25.1.1") == tier("9.30.0.21")
     assert tier("9.9.0") == tier("9.24.1.1")  # numeric, not lexical
     assert cell_class(dict(_fixture()["cells"][0], backend="9.24.0.43")) != cell_class(dict(_fixture()["cells"][0], backend="9.29.0.40"))
+    assert [backend_version({"backend": v}) for v in ("9.24.0.43", "9.29", "9.30.0.39", "9.30.0.dev1")] == [92400, 92900, 93000, 93000]
 
 
 def _builder():

@@ -999,6 +999,63 @@ def test_sm100_paged_d192x128_short_prefill_trails_only_a_fast_backend_engine(mo
 
 
 @pytest.mark.L0
+def test_sm100_paged_unpacked_short_q_trails_only_a_fast_backend_engine(monkeypatch):
+    """B200 paged THD d128 prefill in the `prefill_short_q` class, MHA or group 2: behind a backend engine in
+    SM100_PAGED_UNPACKED_FAST_BACKEND_ENGINES on a backend that runs it, FROST trails once its 2-CTA clusters overflow one wave. Within
+    one wave, behind any other engine, on an older backend, at a wider group, on B300, or outside the class, the table decides as before."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    since = placement.SM100_PAGED_UNPACKED_FAST_BACKEND_SINCE
+    version = [since]
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: version[0])
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM100)
+    fast = next(iter(placement.SM100_PAGED_UNPACKED_FAST_BACKEND_ENGINES))
+    behind = placement._sm100_paged_unpacked_behind_fast_backend
+    paged = dict(has_paged_kv=True, thd=True, padded=True, d_qk=128, d_v=128)
+    cells = (dict(b=32, h_q=32, h_kv=32, s_q=128, s_kv=8320, page_size=64), dict(b=32, h_q=48, h_kv=24, s_q=72, s_kv=18983, page_size=16))
+
+    for cell in cells:
+        f = lambda **over: _facts(**{**paged, **cell, "backend_lead_engine": fast, **over})  # noqa: E731
+        assert placement_table.class_key(_SM100, f())[4] == "prefill_short_q", cell
+        assert behind(f()) and placement.place(spec, f()) == placement.TRAIL, cell
+        for engine in (8, None):
+            assert not behind(f(backend_lead_engine=engine)), f"{cell}: trails behind engine {engine}"
+        bounded = (dict(shape_overrides=True), dict(has_paged_kv=False, page_size=0, s_kv=65536, shape_overrides=True))
+        for outside in (dict(device_cc=(10, 3)), dict(s_q=192), dict(h_q=3 * cell["h_kv"]), dict(d_qk=64, d_v=64), *bounded):
+            assert not behind(f(**outside)), f"{cell}: trails at {outside}"
+        version[0] = since - 1
+        assert not behind(f()), f"{cell}: trails on a backend that does not run the engine here"
+        version[0] = since
+
+    one_wave = dict(b=3, h_q=14, h_kv=14, s_q=111, s_kv=28288, page_size=64)
+    f = _facts(**paged, **one_wave, backend_lead_engine=fast)
+    assert placement_table.class_key(_SM100, f)[4] == "prefill_short_q" and not behind(f), "a launch within one wave trails"
+    row = [behind(_facts(**paged, **{**one_wave, "b": b}, backend_lead_engine=fast)) for b in (1, 2, 3, 4, 6, 8, 16, 64)]
+    assert row == sorted(row) and row[-1], "a bigger launch turns a trail back into a lead"
+
+
+@pytest.mark.L0
+def test_sm100_paged_unpacked_short_q_keeps_frost_past_group_two(monkeypatch):
+    """Groups past SM100_PAGED_UNPACKED_FAST_BACKEND_MAX_GROUP stay on FROST behind eng10. The row packs them (another class); run
+    unpacked they would key `prefill_short_q`, where no timing backs a trail."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd import heuristics
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: placement.SM100_PAGED_UNPACKED_FAST_BACKEND_SINCE)
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM100)
+    fast = next(iter(placement.SM100_PAGED_UNPACKED_FAST_BACKEND_ENGINES))
+    cells = [dict(b=32, h_q=g * 8, h_kv=8, s_q=96, s_kv=4096, page_size=64) for g in (3, 4, 5, 6, 7, 8)]
+    f = lambda cell: _facts(has_paged_kv=True, thd=True, padded=True, d_qk=128, d_v=128, backend_lead_engine=fast, **cell)  # noqa: E731
+    assert all(placement_table.class_key(_SM100, f(c))[4] != "prefill_short_q" for c in cells)
+    monkeypatch.setattr(heuristics, "_prefer_thd_pack_gqa", lambda caps, facts: False)
+    for c in cells:
+        assert placement_table.class_key(_SM100, f(c))[4] == "prefill_short_q", c
+        assert not placement._sm100_paged_unpacked_behind_fast_backend(f(c)) and placement.place(spec, f(c)) != placement.TRAIL, c
+
+
+@pytest.mark.L0
 def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
     """Native nonpaged THD with one query row behind a backend engine in THD_Q1_FAST_BACKEND_ENGINES: an unsplit launch in a listed class
     trails, a split one trails only below its device's cache floor and a longer cache never turns its trail back into a lead. Behind
