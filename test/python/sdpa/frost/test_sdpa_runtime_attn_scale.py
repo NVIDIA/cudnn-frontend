@@ -11,7 +11,8 @@ The dense forward rows TransformerEngine reaches also run over its packed QKV la
 strided slices of one buffer, under a static and a runtime scale.
 
 A device-resident FP32 (1, 1, 1, 1) attn_scale (the form FlashInfer binds when its Q / K calibration scales are tensors)
-is read by the SM100 D128 multi-Q and single-Q and SM120 general and D256 half kernels at launch: values written to the same device buffer between executes and between
+is read by the SM100 D128 multi-Q and single-Q, SM107 D128 multi-Q and D256 lookahead, and SM120 general and D256 half kernels
+at launch: values written to the same device buffer between executes and between
 CUDA Graph replays, negative and zero included, are each checked against the reference. Zero is attention with equal weight
 on the live keys.
 """
@@ -303,6 +304,8 @@ DEVICE_SCALE_ROWS = (
     ("sdpa_fwd_sm100_d256_lookahead", (100, 103), 256),
     ("sdpa_fwd_sm90_f16_three_wg", (90,), 128),
     ("sdpa_fwd_sm90_f16_three_wg", (90,), 256),
+    ("sdpa_fwd_sm107_d128_multi_q", (107,), 128),
+    ("sdpa_fwd_sm107_d256_lookahead", (107,), 256),
 )
 
 
@@ -353,6 +356,7 @@ DENSE_ROWS = (
     + tuple(("sdpa_fwd_sm120_f16_general", (120, 121), f, 128) for f in ("padded", "sink", "stats_log2"))
     + tuple(("sdpa_fwd_sm90_f16_three_wg", (90,), f, 128) for f in ("padded", "sink", "stats_log2"))
     + (("sdpa_fwd_sm90_f16_three_wg", (90,), "padded", 256),)
+    + tuple(("sdpa_fwd_sm107_d128_multi_q", (107,), f, 128) for f in ("padded", "sink", "score_outputs", "stats_log2"))
 )
 
 
@@ -499,6 +503,10 @@ def test_device_resident_scale_rows():
         assert not rows[name].capabilities.device_scale, name
     assert not rows["sdpa_fwd_sm100_bi_multi_q"].capabilities.device_scale
     assert rows["sdpa_fwd_sm100_d256_lookahead"].capabilities.device_scale
+    assert rows["sdpa_fwd_sm107_d128_multi_q"].capabilities.device_scale
+    assert rows["sdpa_fwd_sm107_d256_lookahead"].capabilities.device_scale
+    assert rows["sdpa_fwd_sm107_shared_single_q"].capabilities.device_scale
+    assert not rows["sdpa_fwd_sm107_bi"].capabilities.device_scale
     assert rows["sdpa_fwd_sm107_shared_d256_lookahead"].capabilities.device_scale
     assert not rows["sdpa_fwd_sm107_bi_lookahead"].capabilities.device_scale
     # The batch-invariant placement derived from the lookahead row keeps a build-time scale.
@@ -526,6 +534,9 @@ PAGED_ROWS = {
     "sdpa_fwd_sm90_f16_three_wg": ((90,), 128, "sdpa-fwd-sm90-three-wg", ("decode", "mtp", "prefill"), False),
     # Exact D64 reaches the three-warpgroup body over paged K/V (FlashInfer's D64 batch prefill).
     "sdpa_fwd_sm90_f16_three_wg@d64": ((90,), 64, "sdpa-fwd-sm90-three-wg-d64", ("decode", "prefill"), False),
+    "sdpa_fwd_sm107_d128_multi_q": ((107,), 128, "sdpa-fwd-sm107-multi-q", ("decode", "mtp", "prefill"), False),
+    # The SM100 D128 single-Q body as Rubin loads it for paged MTP.
+    "sdpa_fwd_sm107_shared_single_q": ((107,), 128, "sdpa-fwd-sm107-shared-single-q", ("mtp",), False),
     # The SM100 D256 lookahead body as Rubin loads it for paged THD prefill.
     "sdpa_fwd_sm107_shared_d256_lookahead": ((107,), 256, "sdpa-fwd-sm107-shared-d256-lookahead", ("prefill", "mtp"), False),
 }
@@ -694,6 +705,9 @@ def test_paged_thd_device_scale(row, case_id):
         ("sdpa_fwd_sm100_d256_lookahead", "prefill", -0.0625),
         ("sdpa_fwd_sm90_f16_three_wg", "decode", -(128**-0.5)),
         ("sdpa_fwd_sm90_f16_three_wg@d64", "prefill", 0.0),
+        ("sdpa_fwd_sm107_d128_multi_q", "mtp", -(128**-0.5)),
+        ("sdpa_fwd_sm107_d128_multi_q", "prefill", 0.0),
+        ("sdpa_fwd_sm107_shared_single_q", "mtp", -(128**-0.5)),
         ("sdpa_fwd_sm107_shared_d256_lookahead", "mtp", -0.0625),
         ("sdpa_fwd_sm107_shared_d256_lookahead", "prefill", 0.0),
     ],
@@ -706,6 +720,9 @@ def test_paged_thd_device_scale(row, case_id):
         "lookahead-prefill-negative",
         "three_wg-decode-negative",
         "three_wg-d64-prefill-zero",
+        "sm107-multi_q-mtp-negative",
+        "sm107-multi_q-prefill-zero",
+        "sm107-shared-single_q-mtp-negative",
         "sm107-shared-lookahead-mtp-negative",
         "sm107-shared-lookahead-prefill-zero",
     ],
@@ -742,6 +759,41 @@ def test_paged_thd_device_scale_determinism(row, case_id, scale):
     _check(got, case.reference(scale), f"{engine} split {split} device scale {scale:+.4f}")
     inputs = {"q": case.q, "k": case.k_pool, "v": case.v_pool, "block_table": case.table, "attn_scale": value}
     det.assert_golden(f"{prefix}-paged-thd-{case_id}-split{split}-device-scale{scale:+.4f}", inputs, got)
+
+
+THD_DETERMINISM = (
+    # (engine, device ccs, head dim, scale, golden prefix)
+    ("sdpa_fwd_sm107_d256_lookahead", (107,), 256, -(256**-0.5), "sdpa-fwd-sm107-d256-lookahead"),
+    ("sdpa_fwd_sm107_d256_lookahead", (107,), 256, 0.0, "sdpa-fwd-sm107-d256-lookahead"),
+)
+
+
+@requires_dsl
+@pytest.mark.L0
+@pytest.mark.parametrize("engine, sms, d, scale, prefix", THD_DETERMINISM, ids=["sm107-lookahead-negative", "sm107-lookahead-zero"])
+def test_thd_device_scale_determinism(engine, sms, d, scale, prefix):
+    """Repeatability of a device-scale row's plan over nonpaged ragged THD Q/K/V (causal prefill) with a device-resident
+    attn_scale: raw-byte replays under concurrent work into fresh outputs, the FP32 reference and the golden."""
+    import determinism_utils as det
+
+    if _SM not in sms:
+        pytest.skip(f"{engine}: a device attn_scale is read on sm_{sms}; have sm_{_SM}")
+    case = _Thd(d, False)
+    g, pack, out, scale_t = case.graph(None, None, device=True)
+    ws = _build(g, engine)
+    pack[scale_t].fill_(scale)
+    o_node, lse_node = (node for node, buf in pack.items() if buf is out["o"] or buf is out["lse"])
+
+    def run():
+        fresh = {"o": torch.full_like(out["o"], float("nan")), "lse": torch.full_like(out["lse"], float("nan"))}
+        g.execute({**pack, o_node: fresh["o"], lse_node: fresh["lse"]}, ws)
+        torch.cuda.synchronize()
+        return fresh
+
+    got = det.assert_replays(run)
+    _check(got, case.reference(scale), f"{engine} device scale {scale:+.4f}")
+    inputs = {"q": case.q, "k": case.k, "v": case.v, "attn_scale": pack[scale_t]}
+    det.assert_golden(f"{prefix}-thd-device-scale{scale:+.4f}", inputs, got)
 
 
 # TransformerEngine's packed QKV layouts: the slices of one buffer it binds AS THEY ARE, (B, S, H, D) or (S, B, H, D)
