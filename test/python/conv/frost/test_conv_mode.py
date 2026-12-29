@@ -9,16 +9,16 @@ import cudnn
 import pytest
 
 from cudnn.conv.frost.fprop_engine import FrostConvFpropEngine
-from utils import requires_block_scale_cutedsl, requires_dense_cutedsl, requires_frost_conv_sm
+from utils import requires_block_scale_cutedsl, requires_dense_cutedsl, requires_dense_frost_conv_sm, requires_frost_conv_sm
 
-pytestmark = [pytest.mark.L0, requires_frost_conv_sm]
+pytestmark = pytest.mark.L0
 
 
 @pytest.mark.parametrize(
     "block_scaled",
     (
-        pytest.param(False, marks=requires_dense_cutedsl, id="dense"),
-        pytest.param(True, marks=requires_block_scale_cutedsl, id="block-scaled"),
+        pytest.param(False, marks=(requires_dense_cutedsl, requires_dense_frost_conv_sm), id="dense"),
+        pytest.param(True, marks=(requires_block_scale_cutedsl, requires_frost_conv_sm), id="block-scaled"),
     ),
 )
 @pytest.mark.parametrize("mode", (None, "CROSS_CORRELATION", "CONVOLUTION"), ids=("default", "cross-correlation", "convolution"))

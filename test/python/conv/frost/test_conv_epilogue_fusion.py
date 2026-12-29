@@ -12,7 +12,7 @@ import torch
 from cudnn.conv.frost.epilogue_contract import SUPPORTED_UNARY_EPILOGUES
 from cudnn.conv.frost.fprop_engine import FrostConvFpropEngine
 from epilogue_cases import EPILOGUE_CASES, EpilogueCase
-from utils import make_input, requires_dense_cutedsl, requires_sm100, select_and_build_frost_plan
+from utils import make_input, requires_dense_cutedsl, requires_dense_frost_conv_sm, select_and_build_frost_plan
 
 _INPUT_SHAPE = (1, 64, 4, 8, 8)
 _WEIGHT_SHAPE = (256, 64, 1, 1, 1)
@@ -20,7 +20,7 @@ _ATOL = 2.0e-2
 _RTOL = 2.0e-2
 
 
-pytestmark = [pytest.mark.L1, requires_sm100, requires_dense_cutedsl]
+pytestmark = [pytest.mark.L1, requires_dense_frost_conv_sm, requires_dense_cutedsl]
 
 
 def _canonical_channels_last(tensor: torch.Tensor) -> torch.Tensor:

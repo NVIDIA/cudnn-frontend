@@ -1,0 +1,54 @@
+{
+  "inputs": {
+    "image": {
+      "dtype": "torch.float16",
+      "sha256": "0510c3b3d40759cbb66efd31cd22bf0c73cd1a1ea519beac38aa9193451b8107",
+      "shape": [
+        2,
+        256,
+        4,
+        10,
+        10
+      ]
+    },
+    "weight": {
+      "dtype": "torch.float16",
+      "sha256": "f8f3325b06187e50484b83c34aa36aa04dbb1b40d87bb6d18cd6c801c87f8e7f",
+      "shape": [
+        128,
+        256,
+        3,
+        3,
+        3
+      ]
+    }
+  },
+  "outputs": {
+    "y": {
+      "dtype": "torch.float16",
+      "sha256": "8c3143b142dedba5c45c7328d52cf4d504b736ec0ccbdc7e0a6cafa385f8492b",
+      "shape": [
+        2,
+        128,
+        2,
+        8,
+        8
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.4",
+    "cuda_driver": 13050,
+    "cudnn": 93000,
+    "cutlass": "4.9.0a0+20261124230000.6ae2042",
+    "gpu": "NVIDIA Graphics Device",
+    "sm": [
+      10,
+      7
+    ],
+    "sm_count": 216,
+    "torch": "2.15.0+cu134",
+    "tvm_ffi": "0.1.16"
+  },
+  "schema": 1
+}

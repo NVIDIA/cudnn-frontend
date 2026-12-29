@@ -19292,3 +19292,49 @@ With CuTeDSL 4.8.0 on the same GPU types and software stack, the final source
 also passed all six adjacent cases, eight delay cases and 64 determinism
 cases per device. All six adjacent cases failed on `0023fb394f`. Each run
 compared against 60 fresh references recorded with the same DSL version.
+
+## Dense Frost Conv forward on SM107
+
+The tests select `frost_conv_fprop` explicitly and compile for `sm_100f`.
+They compare FP16 and BF16 outputs with an independent PyTorch reference,
+check bytewise replay with fresh buffers, and run each sample alone and
+with reordered, duplicated, and changed neighbors.
+
+The golden cases use a (128, 256, 3, 3, 3) filter and inputs of shape
+(2, 256, 4, 5, 7) for one CTA and (2, 256, 4, 10, 10) for two CTAs.
+An additional batch check leaves tile selection automatic. The larger
+case uses two CTAs at M=256 and one CTA for the isolated sample at M=128.
+
+On 2026-12-22, all four cases passed on both x86_64 SM107 (216 SMs) and
+aarch64 SM107 (212 SMs) with cuDNN 9.30.0.9, PyTorch 2.15.0+cu134 and
+CuTe DSL 4.9.0a0. The original x86_64 single-CTA goldens were unchanged.
+Each runtime has its own input and output hashes. These small, low-occupancy
+cases cover only the listed forward configurations.
+
+On 2026-12-28, after rebasing on `32a6839d0`, all four cases again passed
+on each system with the same runtime versions. All eight recorded hashes
+for the outputs matched. The wheels used cuDNN 9.26 headers.
+
+On 2026-12-29, each host passed six replay and batch checks, four golden
+comparisons and four stage-reuse tests with the CUDA 13.4 DSL compiler.
+All four goldens per host also matched in a separate run with no golden
+environment variables set.
+
+The stress cases use (2, 128, 4, 146, 146) inputs and a (128, 128, 3, 3, 3)
+filter. Each ran 3,000 warm and 3,000 poisoned launches without a mismatch.
+The persistent scheduler distributes 648 output tiles across one resident
+CTA per SM on these GPUs. This limits the stress result to that occupancy.
+With the 227 KiB shared-memory budget, the one- and two-CTA tiles use
+six and eight A/B stages and refill them 48 and 46 times per output tile.
+
+Run from `test/python`. The shared comparator checks matching baselines by
+default. Set `CUDNN_DETERMINISM_GOLDENS` to require a recorded runtime.
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest -m L0 -q -rs conv/frost/test_conv_dynamic_geometry.py -k sm107_dense_fprop
+```
+
+The CUDA 12.9 DSL compiler also passed the replay and golden checks.
+For the stress tests with this compiler, set `CUTE_DSL_ARCH=sm_100f` so
+the independent control and poison kernels can compile on SM107.

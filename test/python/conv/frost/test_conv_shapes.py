@@ -11,7 +11,7 @@ import cudnn
 import pytest
 import torch
 
-from utils import make_input, requires_dense_cutedsl, requires_sm100, select_and_build_frost_plan
+from utils import make_input, requires_dense_cutedsl, requires_dense_frost_conv_sm, select_and_build_frost_plan
 
 
 @dataclass(frozen=True)
@@ -113,7 +113,7 @@ _SHAPE_CASES = (
 ) + _geometry_cases()
 
 
-pytestmark = [pytest.mark.L1, requires_sm100, requires_dense_cutedsl]
+pytestmark = [pytest.mark.L1, requires_dense_frost_conv_sm, requires_dense_cutedsl]
 
 
 def _output_spatial(case: ConvCase) -> tuple[int, int, int]:

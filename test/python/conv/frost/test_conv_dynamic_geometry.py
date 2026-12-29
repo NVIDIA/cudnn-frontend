@@ -10,7 +10,7 @@ import pytest
 
 from cudnn.conv.frost.utils import _channels_last_3d_stride
 
-from utils import make_input, requires_dense_cutedsl, requires_dense_frost_conv_sm, select_and_build_frost_plan
+from utils import make_input, requires_dense_cutedsl, requires_dense_frost_conv_sm, requires_sm107, select_and_build_frost_plan
 from test_conv_shapes import ConvCase, _SHAPE_CASES, test_frost_conv_supported_shapes_and_geometry as run_shape
 
 pytestmark = [requires_dense_cutedsl]
@@ -108,6 +108,147 @@ def test_geometry_cache_boundaries(monkeypatch, dynamic):
     assert dynamic.compile(**a) is not first
     monkeypatch.setattr(dynamic, "build_target", lambda targets: (0, "sm_100a"))
     assert dynamic.compile(**a) is first
+
+
+@pytest.fixture
+def torch_on_fprop_stream(cudnn_handle):
+    # Order input writes and output checks with the session handle's nonblocking stream.
+    import cudnn
+    import torch
+
+    from cudnn._torch_stream import stream_context
+
+    with stream_context(cudnn.get_stream(cudnn_handle), torch.cuda.current_device()):
+        yield
+
+
+@pytest.fixture(params=["float16", "bfloat16"])
+def sm107_dense(request, monkeypatch, cudnn_handle, torch_on_fprop_stream):
+    """Build the selected dense plan on the same stream as the reference."""
+    import cudnn
+    import torch
+
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    dtype = getattr(torch, request.param)
+    fe_dtype = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
+
+    def make_plan(x, weight, expected):
+        graph = cudnn.pygraph(handle=cudnn_handle, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+        gx, gw = graph.tensor_like(x), graph.tensor_like(weight)
+        gy = graph.conv_fprop(gx, gw, pre_padding=(0, 0, 0), post_padding=(0, 0, 0), stride=(1, 1, 1), dilation=(1, 1, 1))
+        y = torch.empty_like(expected, memory_format=torch.channels_last_3d)
+        gy.set_output(True).set_data_type(fe_dtype).set_dim(y.shape).set_stride(y.stride())
+        select_and_build_frost_plan(graph, "frost_conv_fprop")
+        workspace = torch.empty(max(graph.get_workspace_size(), 1), dtype=torch.uint8, device=x.device)
+
+        def execute(inputs, output):
+            graph.execute({gx: inputs, gw: weight, gy: output}, workspace)
+            return {"y": output}
+
+        return execute, y
+
+    return request.param, dtype, make_plan
+
+
+def _dense_inputs(dtype, cta_group, *, stress=False):
+    import torch
+
+    spatial = (146, 146) if stress else (5, 7) if cta_group == 1 else (10, 10)
+    channels = 128 if stress else 256
+    image = make_input((2, channels, 4, *spatial), dtype, 11)
+    weight = make_input((128, channels, 3, 3, 3), dtype, 31)
+    return image, weight, torch.nn.functional.conv3d(image.float(), weight.float()).to(dtype)
+
+
+def _pin_tile(monkeypatch, cta_group):
+    from cudnn.conv.frost.templates import sm100_conv_fprop as fprop
+    from cudnn.conv.frost.tile_config import ConvTileConfig
+
+    tile = ConvTileConfig(128, 128, 128, cta_group)
+    monkeypatch.setattr(fprop, "_get_config", lambda *args, **kwargs: tile)
+    return tile
+
+
+@pytest.mark.L0
+@requires_sm107
+@pytest.mark.parametrize("cta_group", [1, 2, None], ids=["1cta", "2cta", "auto-2cta-to-1cta"])
+def test_sm107_dense_fprop_determinism(monkeypatch, sm107_dense, cta_group):
+    import torch
+    from determinism_utils import assert_bitwise, assert_replays, snapshot
+
+    _, dtype, make_plan = sm107_dense
+    # Automatic selection crosses the paired-CTA boundary at M=256 (batch) vs M=128 (alone).
+    if cta_group is not None:
+        _pin_tile(monkeypatch, cta_group)
+    image, weight, want = _dense_inputs(dtype, cta_group)
+    original = snapshot({"image": image, "weight": weight})
+    execute, y = make_plan(image, weight, want)
+
+    def run():
+        current = torch.empty_like(y)
+        outputs = execute(image, current)
+        torch.testing.assert_close(current, want, atol=0, rtol=0)
+        return outputs
+
+    baseline = assert_replays(run)
+    single, y_single = make_plan(image[:1], weight, want[:1])
+    assert_bitwise(snapshot(single(image[:1], y_single)), {"y": baseline["y"][:1]}, "alone")
+    assert_bitwise(snapshot(execute(image.flip(0), y)), {"y": baseline["y"].flip(0)}, "reordered")
+    duplicate = image[:1].expand_as(image).contiguous(memory_format=torch.channels_last_3d)
+    assert_bitwise(snapshot(execute(duplicate, y)), {"y": baseline["y"][:1].expand_as(y)}, "duplicated")
+    changed = make_input(image.shape, dtype, 53)
+    changed[0].copy_(image[0])
+    assert_bitwise({"y": snapshot(execute(changed, y))["y"][:1]}, {"y": baseline["y"][:1]}, "changed neighbors")
+    assert_bitwise(snapshot({"image": image, "weight": weight}), original)
+
+
+@pytest.mark.L0
+@requires_sm107
+@pytest.mark.parametrize("cta_group", [1, 2], ids=["1cta", "2cta"])
+def test_sm107_dense_fprop_golden(monkeypatch, sm107_dense, cta_group):
+    from determinism_utils import assert_golden, snapshot
+
+    dtype_name, dtype, make_plan = sm107_dense
+    _pin_tile(monkeypatch, cta_group)
+    image, weight, want = _dense_inputs(dtype, cta_group)
+    execute, y = make_plan(image, weight, want)
+    prefix = "frost_conv_fprop_sm107" if cta_group == 1 else "frost_conv_fprop_sm107_2cta"
+    assert_golden(f"{prefix}_{dtype_name}", snapshot({"image": image, "weight": weight}), execute(image, y))
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@requires_sm107
+@pytest.mark.parametrize("cta_group", [1, 2], ids=["1cta", "2cta"])
+def test_sm107_dense_fprop_refill(monkeypatch, sm107_dense, cta_group):
+    import cutlass
+    import torch
+    from cudnn.conv.frost.templates import sm100_conv_fprop as fprop
+    from cudnn.frost.occupancy import max_active_clusters
+    from warm_stress import StressCase, assert_warm_stress, stress_validation
+
+    _, dtype, make_plan = sm107_dense
+    tile = _pin_tile(monkeypatch, cta_group)
+    image, weight, want = _dense_inputs(dtype, cta_group, stress=True)
+    execute, y = make_plan(image, weight, want)
+    dsl_dtype = cutlass.Float16 if dtype == torch.float16 else cutlass.BFloat16
+    # The sm_100f JIT uses the SM100 shared-memory budget on SM107.
+    _, stages, _ = fprop._PersistentConvSetup(cutlass.Float32, tile)._stage_counts(dsl_dtype, dsl_dtype, cutlass.memory.get_smem_capacity_in_bytes("sm_100"))
+    # The persistent grid is capped at resident clusters even with 648 output tiles.
+    blocks = min(648, cta_group * max_active_clusters(cta_group))
+    k_tiles = 27 * image.shape[1] // tile.cta_tile_k(dtype.itemsize * 8)
+    assert_warm_stress(
+        StressCase(
+            f"frost_conv_fprop_sm107_{cta_group}cta_{dtype}",
+            lambda: execute(image, y),
+            {"y": y.permute(0, 2, 3, 4, 1)},
+            blocks,
+            k_tiles - stages,
+            {"y": want.permute(0, 2, 3, 4, 1).contiguous()},
+        ),
+        validation=stress_validation(cluster=cta_group),
+    )
 
 
 @pytest.mark.L1

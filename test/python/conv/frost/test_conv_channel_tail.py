@@ -11,9 +11,9 @@ import cudnn
 import pytest
 import torch
 
-from utils import make_input, requires_dense_cutedsl, requires_frost_conv_sm, select_and_build_frost_plan
+from utils import make_input, requires_dense_cutedsl, requires_dense_frost_conv_sm, select_and_build_frost_plan
 
-pytestmark = [requires_frost_conv_sm, requires_dense_cutedsl]
+pytestmark = [requires_dense_frost_conv_sm, requires_dense_cutedsl]
 
 
 @dataclass(frozen=True)
@@ -175,7 +175,7 @@ def test_frost_conv_channel_tail_matches_explicit_zero_padding(monkeypatch, dtyp
 @pytest.mark.parametrize("channels", [40, 64])
 @pytest.mark.parametrize("mode", [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK, cudnn.heur_mode.OPENSOURCE])
 def test_frost_conv_channel_tail_stays_behind_cudnn_by_default(monkeypatch, channels: int, mode) -> None:
-    """A newly supported channel tail ranks after cuDNN; whole tiles keep their previous lead."""
+    """Prefer cuDNN for partial channel tiles and all dense SM107 shapes."""
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     geometry = _GEOMETRIES[0]
     image = make_input((geometry.batch, channels, *geometry.spatial), torch.bfloat16, seed=610)
@@ -187,7 +187,7 @@ def test_frost_conv_channel_tail_stays_behind_cudnn_by_default(monkeypatch, chan
     graph.create_execution_plans([mode])
     names = [graph.get_plan_name_at_index(i) for i in range(len(graph.plans))]
     index = names.index("frost_conv_fprop")
-    if channels == 64 or mode == cudnn.heur_mode.OPENSOURCE:
+    if mode == cudnn.heur_mode.OPENSOURCE or (channels == 64 and torch.cuda.get_device_capability() != (10, 7)):
         assert index == 0, names
     else:
         assert index > 0, names
