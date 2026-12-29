@@ -361,6 +361,9 @@ def rht16_inplace(values, sign_mask: cutlass.Constexpr):
     Since Q = (1/4) * H_16 * diag(s) is orthogonal (Q^T Q = Q Q^T = I_16),
     applying this identically to both GEMM reduction operands preserves inner products:
     (A Q^T)(B Q^T)^T = A B^T.
+
+    Stages 2–4 pair independent FP32 butterflies on SM100+ while preserving
+    the scalar operation order and round-to-nearest mode in each lane.
     """
     for i in cutlass.range_constexpr(16):
         if cutlass.const_expr((sign_mask >> i) & 1):
@@ -370,20 +373,24 @@ def rht16_inplace(values, sign_mask: cutlass.Constexpr):
         values[base] = a + b
         values[base + 1] = a - b
     for base in cutlass.range_constexpr(0, 16, 4):
-        for j in cutlass.range_constexpr(2):
-            a, b = values[base + j], values[base + j + 2]
-            values[base + j] = a + b
-            values[base + j + 2] = a - b
+        p0 = (values[base], values[base + 1])
+        p1 = (values[base + 2], values[base + 3])
+        values[base], values[base + 1] = cute.arch.add_packed_f32x2(p0, p1, rnd="rn", ftz=False)
+        values[base + 2], values[base + 3] = cute.arch.sub_packed_f32x2(p0, p1, rnd="rn", ftz=False)
     for base in cutlass.range_constexpr(0, 16, 8):
-        for j in cutlass.range_constexpr(4):
-            a, b = values[base + j], values[base + j + 4]
-            values[base + j] = a + b
-            values[base + j + 4] = a - b
-    quarter = Float32(0.25)
-    for j in cutlass.range_constexpr(8):
-        a, b = values[j], values[j + 8]
-        values[j] = (a + b) * quarter
-        values[j + 8] = (a - b) * quarter
+        for j in cutlass.range_constexpr(0, 4, 2):
+            p0 = (values[base + j], values[base + j + 1])
+            p1 = (values[base + j + 4], values[base + j + 5])
+            values[base + j], values[base + j + 1] = cute.arch.add_packed_f32x2(p0, p1, rnd="rn", ftz=False)
+            values[base + j + 4], values[base + j + 5] = cute.arch.sub_packed_f32x2(p0, p1, rnd="rn", ftz=False)
+    quarter2 = (Float32(0.25), Float32(0.25))
+    for j in cutlass.range_constexpr(0, 8, 2):
+        p0 = (values[j], values[j + 1])
+        p1 = (values[j + 8], values[j + 9])
+        s = cute.arch.add_packed_f32x2(p0, p1, rnd="rn", ftz=False)
+        d = cute.arch.sub_packed_f32x2(p0, p1, rnd="rn", ftz=False)
+        values[j], values[j + 1] = cute.arch.mul_packed_f32x2(s, quarter2, rnd="rn", ftz=False)
+        values[j + 8], values[j + 9] = cute.arch.mul_packed_f32x2(d, quarter2, rnd="rn", ftz=False)
 
 
 @cute.jit
