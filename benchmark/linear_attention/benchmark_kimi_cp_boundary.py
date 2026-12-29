@@ -96,6 +96,12 @@ def make_plan(bounds, mode, heads=64):
         plan.rank_blocks = None
         plan.offset_tensors = (plan.cu,)
         return plan
+    if mode == "head_exchange":
+        plan = prepare_kda_cp(cu, dist.group.WORLD, head_exchange=True)
+        if plan.strategy_for_heads(heads) != mode:
+            plan.close()
+            raise ValueError("--compare-head-exchange requires a compact crossing plan and evenly divisible output heads")
+        return plan
     if mode == "auto":
         return prepare_kda_cp(cu, dist.group.WORLD)
     options = {"baseline": {"strategy": "baseline"}, "pieces": {"pieces_per_rank": 2}, "boundary": {"strategy": "doc_boundary", "pieces_per_rank": 1}}[mode]
@@ -238,6 +244,7 @@ def main():
         help="Historical log decay, preactivated matching logits, native safe gate, or native safe gate with replicated FP32 parameters",
     )
     comparison = p.add_mutually_exclusive_group()
+    comparison.add_argument("--compare-head-exchange", action="store_true", help="Compare compact AllGather with head-sharded state exchange")
     comparison.add_argument("--compare-p2p", action="store_true", help="Compare separate and batched sends and receives with identical automatic routing")
     comparison.add_argument("--compare-middle", action="store_true", help="Compare head-aware auto and interior splitting with the original CP routes")
     comparison.add_argument("--reference", action="store_true", help="Time the develop rank-summary reference and the public automatic plan independently")
@@ -248,7 +255,10 @@ def main():
     p.add_argument("--output", type=Path, required=True)
     a = p.parse_args()
     size = int(os.environ.get("WORLD_SIZE", "0"))
-    if size not in (4, 8):
+    if a.compare_head_exchange:
+        if size not in (4, 8, 32, 64):
+            p.error("launch head exchange with 4, 8, 32 or 64 ranks using torchrun")
+    elif size not in (4, 8):
         p.error("launch with four or eight ranks using torchrun")
     if min(a.steps, a.repeats, a.heads, a.tokens) < 1 or a.tokens % size:
         p.error("dimensions and repeat counts must be positive with global tokens divisible by the CP size")
@@ -279,6 +289,8 @@ def benchmark(a, bounds, xs, dy):
     n = a.tokens // size
     baseline = "develop" if a.reference else ("separate" if a.compare_p2p else "pieces")
     candidate = "auto" if a.reference or a.auto or a.compare_p2p else "boundary"
+    if a.compare_head_exchange:
+        baseline, candidate = "auto", "head_exchange"
     options = {}
     if a.compare_middle or a.tune:
         slab = bounds[-1] // size

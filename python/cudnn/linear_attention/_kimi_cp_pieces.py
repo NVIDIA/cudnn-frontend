@@ -63,32 +63,89 @@ class PieceScan:
             m_all = torch.cat([out[r, 1, :c] for r, c in enumerate(self.counts)])
         return h_all, m_all
 
-    def fold(self, updates, transitions, reverse):
+    def _scan_into(self, h, transitions, states, reverse):
         from .frost.common.piece_chain import build_state_chain, run_state_chain
 
+        count, heads, v, k = h.shape
+        key = (heads, v, k, count, reverse)
+        if key not in self.chains:
+            self.chains[key] = build_state_chain(
+                heads_out=heads,
+                dim_v=v,
+                dim_k=k,
+                pieces=count,
+                reverse=reverse,
+                transpose=reverse,
+                has_seed=False,
+                has_tail=False,
+                emit_summary=False,
+                device=self.device.index,
+                opt_level=2,
+            )
+        run_state_chain(self.chains[key], 1, h, transitions, states, None, None, None, torch.cuda.current_stream(self.device).cuda_stream)
+
+    def fold(self, updates, transitions, reverse):
         local = []
         for lo, hi, first, stop in self.spans:
-            h = updates[lo:hi]
-            count, heads, v, k = h.shape
-            key = (heads, v, k, count, reverse)
-            if key not in self.chains:
-                self.chains[key] = build_state_chain(
-                    heads_out=heads,
-                    dim_v=v,
-                    dim_k=k,
-                    pieces=count,
-                    reverse=reverse,
-                    transpose=reverse,
-                    has_seed=False,
-                    has_tail=False,
-                    emit_summary=False,
-                    device=self.device.index,
-                    opt_level=2,
-                )
-            states = torch.empty_like(h)
-            run_state_chain(self.chains[key], 1, h, transitions[lo:hi], states, None, None, None, torch.cuda.current_stream(self.device).cuda_stream)
+            states = torch.empty_like(updates[lo:hi])
+            self._scan_into(updates[lo:hi], transitions[lo:hi], states, reverse)
             local.append(states[first:stop])
         return local[0] if len(local) == 1 else torch.cat(local)
+
+    def forward_seeds(self, h, m, plan):
+        updates, transitions = self.gather_pair(h, m, plan)
+        if not self.spans:
+            return None, None
+        return self.fold(updates, transitions, False), transitions
+
+    def backward_seeds(self, g, transitions, plan):
+        updates = self.gather(g, plan)
+        return self.fold(updates, transitions, True) if self.spans else None
+
+
+class HeadExchange(PieceScan):
+    """Transpose summary rows from [local rank, all heads] to [all ranks, owned heads]."""
+
+    def __init__(self, counts, spans, device, documents):
+        super().__init__(counts, spans, device)
+        self.documents = documents
+
+    def _exchange(self, x, plan):
+        size = len(self.counts)
+        out = torch.empty_like(x)
+        dist.all_to_all_single(out, x, group=plan.group)
+        remote_bytes = x.nbytes // size * (size - 1)
+        plan.sent_bytes += remote_bytes
+        plan.received_bytes += remote_bytes
+        return out
+
+    def _return_seeds(self, updates, transitions, plan, reverse):
+        # A junction shares one wire row. Visit documents so the nonzero
+        # incoming state overwrites the adjacent document's zero initial state.
+        states = torch.zeros_like(updates)
+        for lo, hi in self.documents if reverse else reversed(self.documents):
+            self._scan_into(updates[lo:hi], transitions[lo:hi], states[lo:hi], reverse)
+        incoming = self._exchange(states, plan).flatten(0, 1).unsqueeze(0)
+        if not self.spans:
+            return None
+        if len(self.spans) == 1:
+            return incoming
+        zero = torch.zeros_like(incoming)
+        return torch.cat((zero, incoming) if reverse else (incoming, zero))
+
+    def forward_seeds(self, h, m, plan):
+        # Even a rank with no crossing fragment owns heads for every document.
+        # Keep its shard of M for backward and send only G on the reverse pass.
+        _, heads, v, k = h.shape
+        packed = torch.cat((h[0], m[0]), dim=1) if len(h) else h.new_zeros((heads, v + k, k))
+        rows = self._exchange(packed, plan).view(len(self.counts), -1, v + k, k)
+        updates, transitions = (x.contiguous() for x in rows.split((v, k), dim=2))
+        return self._return_seeds(updates, transitions, plan, False), transitions
+
+    def backward_seeds(self, g, transitions, plan):
+        row = g[0].contiguous() if len(g) else g.new_zeros(g.shape[1:])
+        updates = self._exchange(row, plan).view(len(self.counts), -1, *row.shape[1:])
+        return self._return_seeds(updates, transitions, plan, True)
 
 
 class PiecePartition:
@@ -402,14 +459,15 @@ def _fragment_cuts(length, pieces):
 
 
 class CrossingPieceExchange:
-    """Crossing-only compact piece exchange with wave-optimal cuts and saved gathered M.
+    """Crossing-only compact piece exchange with wave-optimal cuts and saved transitions.
 
     Only crossing fragments run summary kernels. Each rank contributes one
     row per direction, [H, M] in forward and G in backward. The scan discards
-    padding from ranks without crossing fragments before saving M for backward.
+    padding before saving M with AllGather. Head exchange keeps a shard of M.
     """
 
-    def __init__(self, bounds, size, rank, device):
+    def __init__(self, bounds, size, rank, device, *, head_exchange=False):
+        self.head_exchange = head_exchange
         self.bounds = tuple(bounds)
         self.size = size
         self.rank = rank
@@ -484,6 +542,9 @@ class CrossingPieceExchange:
             self._local_chains[key] = chain
         return chain
 
+    def uses_head_exchange(self, heads):
+        return self.head_exchange and self.size > 1 and heads % self.size == 0 and bool(self.crossing_docs)
+
     def _schedule_for_heads(self, heads):
         sched = self._by_heads.get(heads)
         if sched is not None:
@@ -536,7 +597,11 @@ class CrossingPieceExchange:
             cu = torch.tensor(merged_cuts, dtype=torch.int32, device=self.device)
             run_objs.append((slice(f_lo, f_hi), cu, np))
 
-        scan = PieceScan(self.frag_counts, frag_spans, self.device)
+        if self.uses_head_exchange(heads):
+            documents = [(a // slab, (b - 1) // slab + 1) for a, b in self.crossing_docs]
+            scan = HeadExchange(self.frag_counts, frag_spans, self.device, documents)
+        else:
+            scan = PieceScan(self.frag_counts, frag_spans, self.device)
         sched = (scan, run_objs, tuple(frag_piece_counts))
         self._by_heads[heads] = sched
         if self.device.type == "cuda" and run_objs:
@@ -615,9 +680,8 @@ class CrossingPieceExchange:
             else:
                 h_frag = g.new_empty((0, heads, v.shape[2], k.shape[2]), dtype=torch.float32)
                 m_frag = g.new_empty((0, heads, k.shape[2], k.shape[2]), dtype=torch.float32)
-            h_frag_all, m_frag_all = scan.gather_pair(h_frag, m_frag, plan)
+            frag_seeds, m_frag_all = scan.forward_seeds(h_frag, m_frag, plan)
             if crossing_runs:
-                frag_seeds = scan.fold(h_frag_all, m_frag_all, False)
                 crossing_boundary = self._expand_local_frags(h_loc, m_loc, frag_seeds, frag_piece_counts, False, stream_id)
                 if crossing_boundary.untyped_storage().nbytes() > crossing_boundary.nbytes:
                     crossing_boundary = crossing_boundary.clone()
@@ -668,8 +732,7 @@ class CrossingPieceExchange:
             )
             frames[base_idx + j] = (bnd, out[2] if cadence else None)
 
-        retained_transitions = m_frag_all if crossing_runs else None
-        return output, Saved(inputs, plan, None, None, scale, cadence, current, piece_transitions=retained_transitions, frames=frames)
+        return output, Saved(inputs, plan, None, None, scale, cadence, current, piece_transitions=m_frag_all, frames=frames)
 
     def backward(self, inputs, plan, scale, cadence, dout, saved, *, gate, parameter_grads=None):
         from . import ops
@@ -705,9 +768,8 @@ class CrossingPieceExchange:
                 g_frag, _ = self._reduce_local_frags(g_loc, m_loc, frag_piece_counts, True, stream_id)
             else:
                 g_frag = g.new_empty((0, heads, v.shape[2], k.shape[2]), dtype=torch.float32)
-            g_frag_all = scan.gather(g_frag, plan)
+            frag_ends = scan.backward_seeds(g_frag, m_frag_all, plan)
             if crossing_runs:
-                frag_ends = scan.fold(g_frag_all, m_frag_all, True)
                 crossing_boundary = self._expand_local_frags(g_loc, m_loc, frag_ends, frag_piece_counts, True, stream_id)
 
         # ---- 2. Run local batches (zero summaries, zero communication) ---------------
