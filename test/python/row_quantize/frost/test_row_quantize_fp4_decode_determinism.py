@@ -46,7 +46,6 @@ from row_quantize_fp4_decode_utils import (  # noqa: E402
     LAUNCH_OF_WIDTH,
     ODD_SCALE_BITS,
     U8,
-    WIDE_WIDTH,
     WIDTH,
     WIDTHS,
     _device_or_skip,
