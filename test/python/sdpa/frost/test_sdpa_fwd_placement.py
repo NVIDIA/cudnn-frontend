@@ -1092,6 +1092,25 @@ def test_thd_one_row_short_cache_split_trails_a_fast_backend(d, h_q, h_kv):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize(
+    "d,h_q,h_kv,b,s_kv,trails",
+    [(128, 24, 8, 24, 1024, True), (64, 8, 8, 24, 2048, True), (64, 48, 8, 48, 6144, True), (128, 32, 32, 64, 4096, False)],
+)
+def test_thd_one_row_cc103_halving_keeps_the_unsplit_verdict(d, h_q, h_kv, b, s_kv, trails):
+    """A cc 10.3 one-row launch the short-Q overfull or short_q halving splits places behind a fast backend engine as the unsplit
+    tile it replaces: it trails in a listed class (D64, D128 GQA) and keeps the lead in an unlisted one (D128 MHA)."""
+    from cudnn.sdpa import placement_table
+
+    fast = next(iter(placement.THD_Q1_FAST_BACKEND_ENGINES))
+    f = _facts(thd=True, padded=True, has_cu_seq_len=True, d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, device_cc=(10, 3), backend_lead_engine=fast)
+    caps = heuristics.sm100_legacy_policy_spec().capabilities
+    assert placement_table._sm100_thd_split(_SM100, f)
+    assert heuristics.sm100_short_q_split_reason(caps, f) in ("overfull", "short_q")
+    assert placement._thd_q1_behind_fast_backend(f) == trails
+    assert not placement._thd_q1_behind_fast_backend(replace(f, backend_lead_engine=fast + 2)), "trails a slow engine"
+
+
+@pytest.mark.L0
 def test_sm120_paged_dense_q_placement_properties():
     """SM120 dense (padded, non-THD) queries over paged half K/V past the decode tile. Every measured head dim leads somewhere, D128
     short queries never lead, inputs, masks, pages, caches and widths outside the measured domain trail, more batch or a smaller GPU

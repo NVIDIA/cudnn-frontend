@@ -5047,9 +5047,14 @@ def _sm100_short_q_split(facts) -> Tuple[Tuple[int, bool], str]:
     return choice, "wave"
 
 
+def sm100_short_q_split_reason(caps: Capabilities, facts) -> Optional[str]:
+    """What sets nonpaged_thd_split_choice inside _sm100_short_q_thd_split (_sm100_short_q_split's reason); None outside it."""
+    return _sm100_short_q_split(facts)[1] if _sm100_short_q_thd_split(caps, facts) else None
+
+
 def sm100_q1_short_kv_split(caps: Capabilities, facts) -> bool:
     """Whether nonpaged_thd_split_choice splits this launch through the one-row short-cache halving (_sm100_q1_short_kv_split)."""
-    return _sm100_short_q_thd_split(caps, facts) and _sm100_short_q_split(facts)[1] == "short_kv"
+    return sm100_short_q_split_reason(caps, facts) == "short_kv"
 
 
 def _sm100_q1_short_kv_split(facts, kv_tiles: int) -> bool:

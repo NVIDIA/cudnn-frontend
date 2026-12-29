@@ -2999,7 +2999,8 @@ def _thd_q1_behind_fast_backend(facts) -> bool:
     over KV (``placement_table._sm100_thd_split``) trails below THD_Q1_FAST_BACKEND_SPLIT_MIN_KV, and at any length when only the
     short-cache halving split it (``heuristics.sm100_q1_short_kv_split``: two halves of fewer than eight KV tiles on an overfull or
     short launch, still behind such an engine); an unsplit one trails in the classes of THD_Q1_BEHIND_FAST_BACKEND_KEYS
-    (THD_Q1_BEHIND_UNRUN_ENG10_KEYS behind the unrun eng10)."""
+    (THD_Q1_BEHIND_UNRUN_ENG10_KEYS behind the unrun eng10), and so does a cc 10.3 one the short-Q overfull or short_q halving split,
+    keyed as the unsplit tile it replaces."""
     cc = tuple(facts.device_cc or ())
     row = THD_Q1_FAST_BACKEND_ROWS.get(cc)
     if row is None or facts.s_q != 1 or not facts.thd or facts.has_paged_kv:
@@ -3009,14 +3010,19 @@ def _thd_q1_behind_fast_backend(facts) -> bool:
         return False
     from cudnn.sdpa import placement_table
 
+    key = placement_table.class_key(row, facts)
     if placement_table._sm100_thd_split(row, facts):
-        from .heuristics import sm100_legacy_policy_spec, sm100_q1_short_kv_split
+        from .heuristics import sm100_legacy_policy_spec, sm100_short_q_split_reason
 
-        if sm100_q1_short_kv_split(sm100_legacy_policy_spec(row).capabilities, facts):
+        reason = sm100_short_q_split_reason(sm100_legacy_policy_spec(row).capabilities, facts)
+        if reason == "short_kv":
             return True
-        return (facts.d_qk, facts.d_v) in ((64, 64), (128, 128)) and facts.s_kv < THD_Q1_FAST_BACKEND_SPLIT_MIN_KV.get(cc, 0)
+        if not (cc == (10, 3) and reason in ("overfull", "short_q")):
+            return (facts.d_qk, facts.d_v) in ((64, 64), (128, 128)) and facts.s_kv < THD_Q1_FAST_BACKEND_SPLIT_MIN_KV.get(cc, 0)
+        # This halving was never timed against such an engine: the launch keeps the verdict of the unsplit tile it replaces.
+        key = key[:8] + ("gqa" if key[8] == "gqa_split" else key[8],) + key[9:]
     keys = THD_Q1_BEHIND_FAST_BACKEND_KEYS if facts.backend_lead_engine in THD_Q1_FAST_BACKEND_ENGINES else THD_Q1_BEHIND_UNRUN_ENG10_KEYS
-    return placement_table.class_key(row, facts) in keys
+    return key in keys
 
 
 def _place_sm100_f16(caps: Capabilities, facts, knobs=None) -> str:
