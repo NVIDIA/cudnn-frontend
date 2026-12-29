@@ -281,6 +281,29 @@ def test_bwd_sq1_skv1_rejected(frost_candidate):
     assert g._lowered_graph is None
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("name,wrong", [(None, None), ("O", [2, 256, 4, 32]), ("dO", [2, 4, 256, 64]), ("Stats", [2, 2, 256, 1])])
+def test_bwd_operand_dims_follow_q_and_v(frost_candidate, name, wrong):
+    """O and dO are (B, H_q, S_q, D_v), Stats is (B, H_q, S_q, 1). The error names the tensor, as in the C++ validator."""
+    b, h_q, h_kv, s_q, s_kv, d_qk, d_v = 2, 4, 2, 256, 128, 64, 32
+    dims = dict(Q=[b, h_q, s_q, d_qk], K=[b, h_kv, s_kv, d_qk], V=[b, h_kv, s_kv, d_v], O=[b, h_q, s_q, d_v], dO=[b, h_q, s_q, d_v], Stats=[b, h_q, s_q, 1])
+    if name is not None:
+        dims[name] = wrong
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.HALF, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    operands = [
+        g.tensor(name=n, dim=d, stride=[d[1] * d[2] * d[3], d[2] * d[3], d[3], 1], data_type=cudnn.data_type.FLOAT if n == "Stats" else cudnn.data_type.HALF)
+        for n, d in dims.items()
+    ]
+    for t in g.sdpa_backward(*operands):
+        t.set_output(True)
+    if name is None:
+        g.validate()
+    else:
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=f"^.*{name} of sdpa_backward has dim"):
+            g.validate()
+    assert g._lowered_graph is None
+
+
 # ---------------------------------------------------------------------------
 # Epilogue-gate tail (PR-A): sdpa(virtual O_v) -> sigmoid(G) -> mul(O_v, s)
 #
