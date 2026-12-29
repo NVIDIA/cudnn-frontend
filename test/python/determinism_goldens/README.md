@@ -4,6 +4,38 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 / SM103 MXFP8 forward dynamic UE8M0 P scale shift (2026-12-29)
+
+The SM100 / SM103 block-scaled MXFP8 SDPA forward bodies (`sdpa_fwd_sm100_d128_mxfp8_multi_q` / 20550 at D64 and D128,
+`sdpa_fwd_sm100_d192_mxfp8_multi_q` / 20551 at D192/V128, `sdpa_fwd_sm100_d256_mxfp8_single_q` / 20545 at D256,
+`sdpa_fwd_sm100_d512_mxfp8_slice_recompute` / 20552 and `sdpa_fwd_sm100_d512_mxfp8_retained_p` / 20553 at D512) restore
+`RESCALE_THRESHOLD = 4.0` and shift any unrescaled per-tile row-max excess `delta in (0, 4]` into an integer power-of-two
+exponent `127 + ceil(delta)` written per row to `tmem_SF_P`, scaling the tile's `new_p_sum` by `2**ceil(delta)` to match.
+Forward only; MXFP8 backward kernels are unchanged, and `pygraph.sdpa_mxfp8` declares no `BATCH_INVARIANT` mode.
+
+- `sdpa/frost/test_sdpa_fwd_fp8_peaked_row.py::test_mxfp8_peaked_row_stepped_max_does_not_saturate` (L0) pins each
+  multi-tile SM100/SM103 MXFP8 body at D64, D128, D192/V128, D256, and D512 across all four shift buckets `k in {1, 2, 3, 4}`
+  (dense and top-left causal) with independent nonzero V signals in both V/O halves (columns `0..2` and `d_v // 2 .. d_v // 2 + 2`,
+  covering columns `256..511` of D512's second recomputed slice) and compares `O` and `Stats` (LSE) against closed-form FP64 references.
+- `sdpa/frost/test_sdpa_fwd_fp8_peaked_row.py::test_mxfp8_peaked_row_stepped_max_repeatability` (L0) pins each multi-tile
+  SM100/SM103 MXFP8 body (D64, D128, D192/V128, D256, D512; dense and top-left causal; `B=2, H_q=2, H_kv=1, S=1024`) on a
+  5-tile stepped-max ladder exercising `k = 0, 1, 2, 3, 4` across both V halves, checking raw-byte replay repeatability of
+  `O`, `Stats`, and `Amax_O` over four launches with fresh sentinel-initialized buffers and concurrent side-stream GPU load
+  (`determinism_utils.assert_replays`) alongside the closed-form numerical reference.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| NVIDIA H20G / B300 (cc 10.3, 148 SMs) | cuDNN 9.30.0, Torch 2.12.1+cu130, CUDA 13.0, CuTe DSL 4.9.0 | `pytest -m L0 -n 8 sdpa/frost/test_sdpa_fwd_mxfp8_sm100.py` | 352 passed, 25 skipped (goldens without a record for this runtime and SM107-only cases) |
+| same | same | `pytest -m L0 sdpa/frost/test_frost_no_spill_host_only.py -k "sm100 or sm103"` | 22 passed (`sm_100a` and `sm_103a` zero-spill cubin audit) |
+| same | same | `pytest -m L0 sdpa/frost/test_sdpa_fwd_fp8_peaked_row.py` (initial shift-4 D128..D512 run) | 18 passed |
+
+- **Unverified / not run locally:** runtime execution of the expanded `D64` + intermediate shifts `k in {1, 2, 3}` + `D512`
+  second-slice + `test_mxfp8_peaked_row_stepped_max_repeatability` raw-byte replay cases (added after the SM103 session;
+  pending GPU CI on SM100 and SM103); SM100 (cc 10.0) runtime execution on the updated rounding path; general batch invariance
+  (unsupported by contract on `sdpa_mxfp8`); `d512_mxfp8_retained_p` multi-tile shifts (unreachable by contract: single 128-key
+  window `window_left=128` only); block-scaled `O` (`sf_o` E2M1/E4M3) stepped-row replay; SM107 MXFP8 (unchanged, retains static
+  `0.75`-bit threshold); no golden hashes changed or recorded.
+
 ### GDP `call_invariant` goldens (2026-12-28 PT)
 
 `linear_attention/frost/test_gdp_determinism.py` gains sixteen golden cases for `gated_delta_product(..., call_invariant=True)`

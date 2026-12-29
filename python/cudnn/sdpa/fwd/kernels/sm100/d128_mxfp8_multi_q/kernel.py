@@ -223,13 +223,16 @@ else:
 V_STORAGE_DTYPE = cutlass.BFloat16 if CFG.PV_BF16 else STORAGE_DTYPE
 
 P_STORAGE_DTYPE = cutlass.BFloat16 if CFG.PV_BF16 else STORAGE_DTYPE
-# P -> fp8 cast bias (internal; MXFP8's block SFs cover Q/K/V, not P). P is quantized as
-# P * 2**P_CAST_LOG2_SCALE. The lazy-rescale skip bounds P by 2**RESCALE_THRESHOLD
-# (config_common.rescale_threshold), so the cast peaks at 2^(8 + 0.75) < 448 for E4M3 and
-# 2^(4 + 4) for E5M2, while P down to 2^-17 (E4M3) of the row max stays above the subnormal
-# floor. The bias rides the exp2 argument, so total_sum accumulates in the same scaled units
-# and O_acc / total_sum cancels it; only the LSE subtracts it and the sink term is scaled to
-# match. Invariant: RESCALE_THRESHOLD + P_CAST_LOG2_SCALE <= log2(448). A BF16 P is unbiased.
+# P -> fp8 cast bias (internal; MXFP8's input block SFs cover Q/K/V, while P uses its own
+# internal TMEM block SF when DYNAMIC_SF_P is enabled). Base P is quantized as
+# P * 2**P_CAST_LOG2_SCALE so P down to 2^-17 (E4M3) of the row max stays above the subnormal
+# floor. For E5M2 (P_CAST_LOG2_SCALE = 4, RESCALE_THRESHOLD = 4), the unshifted cast peaks at
+# 2^(4 + 4) = 256. For E4M3 under DYNAMIC_SF_P (P_CAST_LOG2_SCALE = 8, RESCALE_THRESHOLD = 4),
+# any unrescaled per-tile excess delta = max(current_max - new_total_max, 0) in (0, 4] is rounded
+# up to an integer shift k = ceil(delta) in {1, 2, 3, 4} (mxfp8_p_dynamic_shift): exp_bias increases
+# by k so the pre-cast E4M3 value peaks at 2^(8 + delta - k) <= 2^8 = 256 < 448, while UE8M0
+# exponent 127 + k is written to tmem_SF_P (restoring 2^k in tcgen05.mma) and new_p_sum is
+# multiplied by 2^k so O_acc / total_sum, LSE, and the sink term remain invariant. A BF16 P is unbiased.
 P_CAST_LOG2_SCALE = 0.0 if CFG.PV_BF16 else (E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 4.0)
 DYNAMIC_SF_P: bool = CFG.DTYPE_QKV == 0 and not CFG.PV_BF16
 
