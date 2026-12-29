@@ -185,10 +185,6 @@ def _unpack_forward_weights(meta, saved_tensors):
     return _construct_validated(MoeEpNvfp4ForwardWeights, values)
 
 
-def _alloc_bundle(reqs, cls, device):
-    return cls(**{f.name: torch.empty(reqs[f.name][0], dtype=reqs[f.name][2], device=device) for f in fields(cls) if f.name in reqs})
-
-
 class MoeEpNvfp4Function(torch.autograd.Function):
     """Autograd bridge over a prepared ``MoeEp`` NVFP4 training instance.
 
@@ -269,7 +265,7 @@ class MoeEpNvfp4Function(torch.autograd.Function):
 
         caller_record = forward_record is not None
         lease_token = _acquire_record_lease(forward_record) if caller_record else None
-        rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, device) if not caller_record else forward_record
+        rec = op.alloc_training_forward_outputs() if not caller_record else forward_record
         try:
             y = op.training_forward(x.detach(), topk_idx, topk_weights.detach(), weights=forward_weights, out=rec)
         except Exception:
@@ -321,15 +317,6 @@ class MoeEpNvfp4Function(torch.autograd.Function):
         device = st.device
         if grad_output.device != device:
             raise ValueError(f"grad_output resides on {grad_output.device}, expected prepared device {device}")
-        reqs = op._training_requirements
-        if ctx.backward_out is None:
-            # Inline WGrad runs directly into the plan's grouped operands; omit the 8 public WGrad buffers.
-            out = MoeEpTrainingBackwardOutputs(
-                grad_activation=torch.empty(reqs["grad_activation"][0], dtype=reqs["grad_activation"][2], device=device),
-                dprob=torch.empty(reqs["dprob"][0], dtype=reqs["dprob"][2], device=device),
-            )
-        else:
-            out = ctx.backward_out
 
         dy = grad_output.to(dtype=torch.bfloat16).contiguous()
         use_main_grad = ctx.w1_main_grad is not None and ctx.w2_main_grad is not None
@@ -346,7 +333,7 @@ class MoeEpNvfp4Function(torch.autograd.Function):
                 topk_weights.detach(),
                 weights=backward_weights,
                 forward_record=rec,
-                out=out,
+                out=ctx.backward_out,
                 overlap=ctx.overlap,
                 dw1=dw1,
                 dw2=dw2,

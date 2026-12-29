@@ -553,6 +553,125 @@ def test_training_bundle_fields_match_public_contracts():
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
+def test_alloc_training_outputs_mxfp8_and_bf16_contracts(monkeypatch):
+    """Verify alloc_training_forward_outputs / alloc_training_backward_outputs for MXFP8 and BF16."""
+    from cudnn.moe_ep import _types
+
+    seen_devices = []
+
+    def fake_alloc(name, spec, device):
+        seen_devices.append((name, device))
+        shape, stride, dtype, _ = spec
+        return torch.empty_strided(shape, stride, dtype=dtype, device="cpu")
+
+    monkeypatch.setattr(_types, "_alloc_training_tensor", fake_alloc)
+    fake_cuda = torch.device("cuda", 0)
+
+    op_mxfp8 = MoeEp(_training_public_config())
+    with pytest.raises(RuntimeError, match="prepare_training"):
+        op_mxfp8.alloc_training_forward_outputs()
+    with pytest.raises(RuntimeError, match="prepare_training"):
+        op_mxfp8.alloc_training_backward_outputs()
+
+    pool_rows = 256
+    sym_out = torch.empty((4, 128), dtype=torch.bfloat16)
+    sym_dx = torch.empty((4, 128), dtype=torch.bfloat16)
+    sym_dp = torch.empty((4, 2), dtype=torch.float32)
+    mxfp8_reqs = {
+        "output": ((4, 128), (128, 1), torch.bfloat16, 16),
+        "fc1_preact": ((pool_rows, 512), (512, 1), torch.bfloat16, 128),
+        "fc1_a": ((pool_rows, 128), (128, 1), torch.float8_e4m3fn, 128),
+        "fc1_sfa": ((128, 8), (8, 1), torch.float8_e8m0fnu, 128),
+        "valid_route_counts": ((2,), (1,), torch.int32, 16),
+        "expert_offsets": ((2,), (1,), torch.int32, 16),
+        "grad_activation": ((4, 128), (128, 1), torch.bfloat16, 16),
+        "dprob": ((4, 2), (2, 1), torch.float32, 16),
+        "fc1_b": ((pool_rows, 512), (512, 1), torch.float8_e4m3fn, 128),
+        "fc1_sfb": ((512, 8), (8, 1), torch.float8_e8m0fnu, 128),
+        "fc2_a": ((pool_rows, 256), (256, 1), torch.float8_e4m3fn, 128),
+        "fc2_sfa": ((256, 8), (8, 1), torch.float8_e8m0fnu, 128),
+        "fc2_b": ((pool_rows, 128), (1, pool_rows), torch.float8_e4m3fn, 128),
+        "fc2_sfb": ((128, 8), (8, 1), torch.float8_e8m0fnu, 128),
+    }
+    op_mxfp8._training_state = SimpleNamespace(
+        public_symmetric_buffers=lambda: {
+            "output": sym_out,
+            "grad_activation": sym_dx,
+            "dprob": sym_dp,
+        }
+    )
+    op_mxfp8._training_requirements = mxfp8_reqs
+    op_mxfp8._execution_state = replace(
+        op_mxfp8._execution_state,
+        backend=SimpleNamespace(
+            resolved_config=op_mxfp8._execution_state.resolved_config,
+            device=fake_cuda,
+        ),
+    )
+
+    fwd = op_mxfp8.alloc_training_forward_outputs()
+    assert fwd.output is sym_out
+    for name in ("fc1_preact", "fc1_a", "fc1_sfa", "valid_route_counts", "expert_offsets"):
+        t = getattr(fwd, name)
+        shape, stride, dtype, _ = mxfp8_reqs[name]
+        assert tuple(t.shape) == shape and tuple(t.stride()) == stride and t.dtype is dtype
+    for name in ("saved_a", "saved_sfa", "route_slots", "activation_norms"):
+        assert getattr(fwd, name) is None
+
+    bwd = op_mxfp8.alloc_training_backward_outputs()
+    assert bwd.grad_activation is sym_dx
+    assert bwd.dprob is sym_dp
+    for name in ("fc1_b", "fc1_sfb", "fc2_a", "fc2_sfa", "fc2_b", "fc2_sfb"):
+        t = getattr(bwd, name)
+        shape, stride, dtype, _ = mxfp8_reqs[name]
+        assert tuple(t.shape) == shape and tuple(t.stride()) == stride and t.dtype is dtype
+    assert bwd.fc2_b.stride() == (1, pool_rows)
+    for name in ("fc1_wgrad_a", "fc1_wgrad_sfa", "wgrad_expert_offsets", "wgrad_valid_route_counts"):
+        assert getattr(bwd, name) is None
+
+    with pytest.raises(ValueError, match="inline_wgrad=True"):
+        op_mxfp8.alloc_training_backward_outputs(inline_wgrad=True)
+    with pytest.raises(TypeError, match="inline_wgrad must be a bool"):
+        op_mxfp8.alloc_training_backward_outputs(inline_wgrad=1)
+
+    bf16_cfg = _moe_ep_config(
+        num_experts=2,
+        hidden_size=128,
+        intermediate_size=256,
+        top_k=2,
+        max_tokens_per_rank=4,
+        batch_invariant=True,
+        operand_format="bf16",
+    )
+    op_bf16 = MoeEp(bf16_cfg)
+    bf16_reqs = {
+        "output": ((4, 128), (128, 1), torch.bfloat16, 16),
+        "fc1_preact": ((pool_rows, 512), (512, 1), torch.bfloat16, 128),
+        "fc1_a": ((pool_rows, 128), (128, 1), torch.bfloat16, 128),
+    }
+    op_bf16._training_state = SimpleNamespace(public_symmetric_buffers=lambda: {"output": sym_out})
+    op_bf16._training_requirements = bf16_reqs
+    op_bf16._execution_state = replace(
+        op_bf16._execution_state,
+        backend=SimpleNamespace(
+            resolved_config=op_bf16._execution_state.resolved_config,
+            device=fake_cuda,
+        ),
+    )
+
+    bf16_fwd = op_bf16.alloc_training_forward_outputs()
+    assert bf16_fwd.output is sym_out
+    assert bf16_fwd.fc1_preact.shape == (pool_rows, 512) and bf16_fwd.fc1_preact.dtype is torch.bfloat16
+    assert bf16_fwd.fc1_a.shape == (pool_rows, 128) and bf16_fwd.fc1_a.dtype is torch.bfloat16
+    for name in ("fc1_sfa", "valid_route_counts", "expert_offsets", "saved_a", "saved_sfa", "route_slots", "activation_norms"):
+        assert getattr(bf16_fwd, name) is None
+    with pytest.raises(NotImplementedError, match="BF16"):
+        op_bf16.alloc_training_backward_outputs()
+    assert seen_devices and all(dev == fake_cuda for _, dev in seen_devices)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
 def test_native_weight_validation_and_kernel_views_are_zero_copy():
     config = _training_config()
     forward = _native_forward(config)
@@ -2890,13 +3009,13 @@ def test_blackwell_ep1_backward_after_batch_invariant_forward_matches_reference(
 
     config = _training_public_config(batch_invariant=True, operand_format=operand_format, max_tokens_per_rank=tokens, physical_recv_pool_rows=None)
     with MoeEp(config) as op:
-        requirements = op.prepare_training(device=device)
+        op.prepare_training(device=device)
         source = _fixed_training_weights(args)
         forward, backward = _allocate_training_weight_staging(source)
         weights = op.pack_forward_weights(source[0], out=forward), op.pack_backward_weights(source[1], out=backward)
 
         def run(dy):
-            outputs = _allocate_stateless_training_outputs(requirements, device, op.training_symmetric_buffers())
+            outputs = op.alloc_training_forward_outputs(), op.alloc_training_backward_outputs()
             y, dx, dprob, operands = _run_stateless_training_step(op, args, dy, weights, outputs)
             _assert_matches_reference(y, expected_y)
             # FP32 dprob uses atomic reductions and is checked numerically on each launch.
