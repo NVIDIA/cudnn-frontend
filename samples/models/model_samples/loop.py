@@ -285,14 +285,19 @@ def served_by(plan) -> Dict[str, List[str]]:
     chain and with no ``fallback`` reason.  ``copies``: a fallback row off the reference chain, a library call over a
     copy of the weights.  ``chains``: a fallback row that is the reference chain itself.  A part in none of the three
     is a plain PyTorch call for which no kernel is planned (the lookup, the token choice).  A sentence about what
-    serves a block, and whether a time is a figure of record, read this off the plan that ran."""
+    serves a block, and whether a time is a figure of record, read this off the plan that ran.
+
+    ``interim``: the parts among ``kernels`` whose row is an interim row (``ProviderRow.interim``), a fourth list that is
+    there only where the plan has such a part -- the lists of every other plan are the three."""
     found: Dict[str, List[str]] = {"kernels": [], "copies": [], "chains": []}
+    interim = []
     for label, _, _, row, _ in plan.parts():
         if row.band != "same":
             found["copies" if row.fallback else "kernels"].append(label)
+            interim += [label] if row.interim and not row.fallback else []
         elif row.fallback:
             found["chains"].append(label)
-    return found
+    return {**found, "interim": interim} if interim else found
 
 
 def served_by_passes(plans: Dict[int, "blocks.Plan"]) -> Dict[str, List[str]]:
@@ -300,15 +305,16 @@ def served_by_passes(plans: Dict[int, "blocks.Plan"]) -> Dict[str, List[str]]:
     ran on.  A part every pass serves alike stands in its list as it is, in table order.  A block with a row for a
     range of row counts can be on a kernel row in a short pass and on its chain in a full chunk: a part the passes do
     not serve alike stands in each of its lists with the passes it is said of behind it (``projection.fp8.in (passes
-    of 26 tokens)``), so no list says of one pass what only another ran."""
+    of 26 tokens)``), so no list says of one pass what only another ran.  The list of the interim rows is formed the
+    same way and is there where a pass has a part on one."""
     served = {tokens: served_by(plan) for tokens, plan in plans.items()}
-    found: Dict[str, List[str]] = {"kernels": [], "copies": [], "chains": []}
+    found: Dict[str, List[str]] = {"kernels": [], "copies": [], "chains": [], "interim": []}
     for label in dict.fromkeys(label for plan in plans.values() for label, _, _, _, _ in plan.parts()):
         for kind, labels in found.items():
-            sizes = [f"{tokens:,}" for tokens in plans if label in served[tokens][kind]]
+            sizes = [f"{tokens:,}" for tokens in plans if label in served[tokens].get(kind, ())]
             if sizes:
                 labels.append(label if len(sizes) == len(plans) else f"{label} (passes of {' and '.join(sizes)} tokens)")
-    return found
+    return {kind: labels for kind, labels in found.items() if labels or kind != "interim"}
 
 
 def pass_blocks_text(blocks: Dict[str, List[str]]) -> str:
@@ -317,11 +323,12 @@ def pass_blocks_text(blocks: Dict[str, List[str]]) -> str:
     prompt behind them (``Session.fed_blocks``).  The sentence follows the plan of the pass and is no
     constant: while every block is a reference chain it says so, and that the route has no prefill kernel; from the
     first row that is not, it names block by block what a kernel serves, what a library call over a copy and what
-    a reference chain."""
+    a reference chain -- and, behind the kernels, which of them are on an interim row."""
     kernels, copies, chains = blocks["kernels"], blocks["copies"], blocks["chains"]
     if not kernels and not copies:
         return "every block of a pass is a reference chain: no prefill kernel"
     said = [f"a kernel serves {', '.join(kernels)}" if kernels else "no kernel serves a block"]
+    said += [f"of them on an interim row: {', '.join(pass_interim(blocks))}"] if pass_interim(blocks) else []
     said += [f"a library call over a copy of the weights serves {', '.join(copies)}"] if copies else []
     said += [f"a reference chain serves {', '.join(chains)}"] if chains else []
     return "of a pass " + "; ".join(said)
@@ -332,6 +339,14 @@ def pass_fallbacks(blocks: Optional[Dict[str, List[str]]]) -> List[str]:
     (``Session.pass_blocks``; ``None``: no pass).  While there is one, a time on route ``prompt-pass`` is no figure
     of record."""
     return [] if not blocks else [*blocks["copies"], *blocks["chains"]]
+
+
+def pass_interim(blocks: Optional[Dict[str, List[str]]]) -> List[str]:
+    """The blocks of a prompt pass on an interim row -- a kernel row that stands in until the block has a kernel written
+    for the rows of a pass (``ProviderRow.interim``) -- among ``blocks`` (``None``: no pass).  They are kernel rows and
+    stand in ``blocks["kernels"]`` too; while there is one, a time on route ``prompt-pass`` is no figure of record,
+    as while a block is on a fallback row (``pass_fallbacks``)."""
+    return [] if not blocks else list(blocks.get("interim", ()))
 
 
 class LaunchGraph:
@@ -1221,8 +1236,9 @@ class Session:
     def pass_blocks(self) -> Optional[Dict[str, List[str]]]:
         """The blocks of this session's prompt pass by what serves them, as the table of the pass labels them (``served_by`` on
         the full chunk's plan): ``kernels``, ``copies`` -- a library call over a copy of the weights -- and ``chains``,
-        the reference chains.  ``None`` on route ``decode-step``, which has no pass.  What a run says of a prefill
-        kernel before the load is read here, from the plan (``pass_blocks_text``, ``pass_fallbacks``).  It is the full
+        the reference chains -- and ``interim``, the kernels among them on an interim row, where the pass has one.
+        ``None`` on route ``decode-step``, which has no pass.  What a run says of a prefill
+        kernel before the load is read here, from the plan (``pass_blocks_text``, ``pass_fallbacks``, ``pass_interim``).  It is the full
         chunk's list, as the printed table of a pass is the full chunk's: a part of fewer rows can run another row of
         a block, and what served the passes of a prompt is ``fed_blocks``."""
         if self.pass_model is None:

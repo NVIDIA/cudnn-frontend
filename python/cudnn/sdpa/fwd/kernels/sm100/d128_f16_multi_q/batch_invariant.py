@@ -86,7 +86,7 @@ class Geometry(_MultiQGeometry):
     bi_class: int = _class.BI_DECODE_OPTIMIZED
 
     def configure_params(self, params):
-        return replace(super().configure_params(params), batch_invariant=self.bi_class, bi_om_slots=self.om_slots)
+        return replace(super().configure_params(params), batch_invariant=self.bi_class, bi_om_slots=int(self.om_slots > 0))
 
 
 def lower(spec, facts, knobs, *, lower_impl, knob_type):

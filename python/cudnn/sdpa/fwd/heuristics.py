@@ -397,8 +397,11 @@ _SM90_FP8_DECODE_SPLIT_MIN_TILES = 2
 # its split below that until the kernel fix lands.
 _SM90_SPLIT_PARTIAL_ELEMENTS_LIMIT = 2**32
 # SM90 paged THD prefill on the three-WG body (sm90_paged_thd_split_20261130) takes the same constants with this many CTAs resident per
-# SM: the body is latency-bound (one K/V stage), so its best splits measured past one wave of single CTAs.
+# SM: the body is latency-bound (one K/V stage), so its best splits measured past one wave of single CTAs. Decode (S_q <= 16) prices
+# one CTA per SM on the SM count its study timed (sm90_paged_thd_decode_waves_20261228, 132-SM H100 / H200): at three it over-splits,
+# typically by 2x. Other SM90 parts (H100 PCIe 114, H20 78) keep three until timed.
 _SM90_PAGED_THD_CTAS_PER_SM = 3
+_SM90_PAGED_THD_DECODE_SMS = 132
 SM90_PAGED_THD_DECODE_MAX_S_Q = 16
 SM90_PAGED_THD_DECODE_UNSPLIT_WAVES = 2
 # cc 10.0 half d128 decode on the single-Q tile, S_q <= 8, causal, no window or sink (_sm100_half_decode_split): the shared model
@@ -3894,7 +3897,11 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
             cta_cost=_SM90_SPLIT_KV_CTA_COST,
             combine_cost=_SM90_SPLIT_KV_COMBINE_COST,
             combine_floor=_SM90_SPLIT_KV_COMBINE_FLOOR,
-            ctas_per_sm=_SM90_PAGED_THD_CTAS_PER_SM if facts.thd else 1,
+            ctas_per_sm=(
+                1
+                if not facts.thd or (facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q and facts.device_sm_count == _SM90_PAGED_THD_DECODE_SMS)
+                else _SM90_PAGED_THD_CTAS_PER_SM
+            ),
         )
     if _sm100_half_decode_split(caps, facts, cga):
         return dict(_SM100_DECODE_SPLIT)
@@ -4931,7 +4938,13 @@ def nonpaged_thd_split_choice(caps: Capabilities, facts) -> Tuple[int, bool]:
     when that shortens waves x KV loop.
     """
     if _sm100_short_q_thd_split(caps, facts):
-        return _thd_split_wave_choice(facts, kv_tiles=_ceil_div(facts.s_kv, 128), counted=True, rubin=False)
+        kv_tiles = _ceil_div(facts.s_kv, 128)
+        choice = _thd_split_wave_choice(facts, kv_tiles=kv_tiles, counted=True, rubin=False)
+        overfull = choice[0] == 1 and kv_tiles // 2 >= SM100_THD_SHORT_Q_OVERFULL_MIN_TILES
+        if overfull and tuple(facts.device_cc or ()) == (10, 0):
+            # Past the wave budget a 1-7 row launch is still bound by its KV loop: halving it beats the unsplit tile (cc 10.3 unmeasured).
+            return 2, facts.h_q > facts.h_kv
+        return choice
     d128 = (facts.d_qk, facts.d_v) == (128, 128)
     if d128:
         # Reuse the MLA launch budget for native half ragged prefixes.
@@ -4990,6 +5003,7 @@ def _thd_split_wave_choice(facts, *, kv_tiles: int, counted: bool, rubin: bool) 
 
 
 SM100_THD_SHORT_Q_SPLIT_MAX_S_Q = 7  # nonpaged_thd_split_choice's prefill band starts at 8 query rows
+SM100_THD_SHORT_Q_OVERFULL_MIN_TILES = 8  # KV tiles per half when the short-Q split overfills its wave budget
 
 
 def _sm100_short_q_thd_split(caps: Capabilities, facts) -> bool:
@@ -6568,6 +6582,20 @@ def _sm90_override_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
     return [PlanConfig(engine_id, knobs)] if mismatch(spec.capabilities, facts, knobs) is None else []
 
 
+def _sm80_override_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
+    """The SM80 K-prefetch body unsplit and unpacked in natural order, its tiles left to the adapter's shape rule, for a dense
+    graph with shape overrides: the SM80 policy row declines overrides, and this body is the one SM80 body with an override
+    executor."""
+    from .kernels.sm80.f16_k_prefetch.contract import NAME
+
+    engine_id = offered.get(NAME)
+    if engine_id is None or not facts.shape_overrides or facts.thd:
+        return []
+    spec = next(s for s in ENGINE_SPECS if s.name == NAME)
+    knobs = SdpaFwdKnobs(sched_policy=SCHED_NATURAL, pack_gqa=False, split_kv=1)
+    return [PlanConfig(engine_id, knobs)] if mismatch(spec.capabilities, facts, knobs) is None else []
+
+
 # The 128-wide swap-AB rendering streams half the D256 tile's bytes per KV tile: the decode-tile split model at this weight
 # (study l3 split rule, pre-registered seen / holdout fit).
 SM107_SHARED_SWAP_STREAM_BYTES = 0.5
@@ -6714,7 +6742,8 @@ def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     from .kernels.sm80 import half_flavor_contract as sm80_half
 
     if sm80_half.in_domain(facts):
-        return _recommend_sm100_implementation(kind, facts, offered, sm80_half.select_geometry, policy=sm100_legacy_policy_spec(sm80_half.LEGACY_ROW))
+        plans = _recommend_sm100_implementation(kind, facts, offered, sm80_half.select_geometry, policy=sm100_legacy_policy_spec(sm80_half.LEGACY_ROW))
+        return plans or _sm80_override_plan(facts, offered)
     from .kernels.sm120 import half_exact_contract as sm120_half
 
     if sm120_half.in_domain(facts):

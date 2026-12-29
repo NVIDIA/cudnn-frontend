@@ -5502,6 +5502,40 @@ def test_a_cell_that_does_not_count_the_whole_of_a_run_still_holds_the_line_cach
             runs(text, code, whole_run=False)
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_a_program_that_writes_to_standard_output_fails_its_cell_whatever_it_says(monkeypatch):
+    """What the runner of a program holds of standard output (``_program``), without a GPU, on a stand-in for the fresh
+    interpreter whose lines are made up.  A program of the helper layer writes every line to standard error.  One that
+    wrote a line to standard output -- its own, or one a library printed in a step -- fails its cell by that line,
+    whatever it says: ``PASS``, kernels not observed, or ``SKIP``.  With an empty standard output the same programs
+    pass, or skip.  The one line a library is known to print there, while it builds a kernel at a first use, does not
+    arrive: the adapter routes it to standard error (held without a GPU in ``misc/test_model_samples_census.py``), so
+    this assert needs no exception for it and has none."""
+    nothing = "a run of the helper layer writes nothing to standard output; it holds"
+
+    def runs(text, written="", code=0):
+        """The runner on a child that wrote ``text`` to standard error and ``written`` to standard output."""
+        monkeypatch.setattr(subprocess, "run", lambda *_, **__: subprocess.CompletedProcess([], code, stdout=written, stderr="\n".join(text)))
+        return _program("", "[quantise]", "a stand-in", "stand-in of a program")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(frost_routing, "measured", lambda *_: None)  # the made-up runs stay out of the routing record
+    held = ["[quantise] cuDNN Frontend 0.0.0, a made-up environment line", "  1 rows: the head behind the quantise  a made-up line    PASS"]
+    passed = [*held, "[quantise] PASS"]
+    unobserved = [*held, "[quantise] RAN fe-entries stack (kernels not observed: a made-up reason)"]
+    skipped = ["[quantise] SKIP a made-up requirement"]
+    assert runs(passed) == "\n".join(passed) and runs(unobserved) == "\n".join(unobserved)
+    with pytest.raises(pytest.skip.Exception, match="a made-up requirement"):
+        runs(skipped)
+    for written in ("a made-up line of a kernel build\n", "\n", " "):
+        for text in (passed, unobserved, skipped):
+            with pytest.raises(AssertionError, match=nothing):
+                runs(text, written)
+    with pytest.raises(AssertionError, match="a made-up line of a kernel build"):  # the failure shows what was written
+        runs(passed, "a made-up line of a kernel build\n")
+
+
 def _made_up_block_run(sequences, prompts, parts, checks=lambda index, run: run):
     """Made-up lines of a run of ``BLOCK_PROGRAM`` that hold in a cell of the block (``_block_lines``), every figure made up: the
     two kernel rows in the table of a pass and the row of the block; per prompt the two comparisons, the checks of a

@@ -6,7 +6,10 @@ and the attention core over the paged attention cache.
 
 ``flashinfer.mm_fp4`` calls ``flashinfer.gemm.mm_fp4(backend="cute-dsl")``, the multiply of a 4-bit activation by a 4-bit
 weight on the packed codes of both: one launch per call.  The library picks the kernel of a call itself, by the shape and
-the GPU: one of two kernel classes of one module, in a grid of its own choice.  That pick is a function of the call as long
+the GPU: one of two kernel classes of the module it names by compute capability 10.0 -- or, on another GPU class and at
+the row counts the library chooses (on 10.7 from 33 rows), a kernel of the module it names by that class -- in a grid of
+its own choice.  The kernel check reads a kernel's name on the class the plan states and holds the module of that class
+beside the first one's, and no other class's (``census.CLASS_MODULES``).  That pick is a function of the call as long
 as nothing has tuned the operation, so the row says ``TUNED False`` and the adapter calls the library outside any tuning
 context; which class and which launch shape the call then gets is the library's own, and a run prints the
 kernel that was launched on the row's line.  ``TUNED`` is a statement about this process: the library's tuner is tuning, or has tuned the operation
@@ -65,7 +68,15 @@ print a local path at its import -- the package at another version than the libr
 the package -- and one more is undecidable from the metadata: each is a ``SKIP`` at plan time, before the library is
 imported (``check_binaries``).
 
-**The library's own lines.**  The library logs through loggers of its own, at the level its variable
+**The library's own lines.**  A kernel the library builds can also print: the kernel class of its 4-bit multiply for
+compute capability 10.7 writes a line to standard output (``print``) for every kernel it builds -- on a machine whose
+cache of the library does not hold that kernel yet, and never again.  Standard output is the generated text of a run
+and nothing else, so during a first use, which is where the library builds, what Python writes to standard output goes
+to standard error with the run's own lines (``_first_use_reports``); a line a later call wrote there would stay, and
+the tests that hold standard output empty would name it.  What native code or a child process of the library writes to
+the descriptor itself is not rerouted.
+
+The library logs through loggers of its own, at the level its variable
 ``FLASHINFER_LOGGING_LEVEL`` names when it is imported and at ``info`` where the variable names none: a first build then
 prints lines of the library on standard error, some of them with a path of its cache directory.  These adapters set the
 variable to ``warning`` for the process before they import the library, in the same method as the refusal of a download
@@ -397,7 +408,11 @@ def _first_use_reports():
     """While a first use reaches the library: the interpreter's report of ONE error is kept off the streams -- the library's
     ``RuntimeError`` of a file that is not on the machine, raised inside its loader's callback, where the interpreter can
     only report it as an exception it ignored (the call then raises an error of its own, which the first use turns into
-    the SKIP).  That report holds a local path.  Every other report is handed on to the hook that was there."""
+    the SKIP).  That report holds a local path.  Every other report is handed on to the hook that was there.
+
+    And what Python writes to standard output meanwhile goes to standard error, where every line of a run goes: a
+    first use is where the library builds its kernels, and a kernel class of the library can print a line for each
+    kernel it builds.  Standard output is the generated text of a run alone, and a first use writes none."""
     previous = sys.unraisablehook
 
     def hook(unraisable):
@@ -408,7 +423,8 @@ def _first_use_reports():
 
     sys.unraisablehook = hook
     try:
-        yield
+        with contextlib.redirect_stdout(sys.stderr):
+            yield
     finally:
         sys.unraisablehook = previous
 
@@ -523,7 +539,8 @@ class LibraryBlock(BlockBase):
         """``use()``, one use of the library.  During the plan's first use the import, the build and the launch are the
         library's first on this installation: whatever keeps it from them, but its own check of the operands, is a
         ``NotImplementedError`` (``_unavailable``), and the interpreter's report of a file the library's loader did not
-        find stays off the streams (``_first_use_reports``).  In a step nothing is renamed."""
+        find stays off the streams, and a line the library's build prints to standard output goes to standard error
+        (``_first_use_reports``).  In a step nothing is renamed and nothing rerouted."""
         if not self._first:
             return use()
         try:
@@ -570,8 +587,9 @@ class MmFp4Block(LibraryBlock):
     the packed 4-bit codes of both operands with their block scales in the 128 x 4 layout; one launch per call, outside
     any tuning context.  This is the row of the MLP's down multiply."""
 
-    # one launch per call; the id stands for the two kernel classes of the library's multiply, and which one a call launches is
-    # the library's function of the operands' shape: printed with the kernel check, never derived
+    # one launch per call; the id stands for the kernel classes of the library's multiply -- the two of the module every class
+    # launches from and, on another GPU class, those of that class's own module (``census.CLASS_MODULES``) -- and which
+    # one a call launches is the library's function of the operands' shape and the GPU: printed with the kernel check, never derived
     kernels = (Kernel("fi_mm_fp4", "FlashInfer", "exact", launches=1, variants=True),)
     fields = MM_FP4_FORM
     #: the block whose 4-bit output this multiply is handed, by its name in a plan; and what a call launches beside the

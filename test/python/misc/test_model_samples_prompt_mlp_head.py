@@ -157,6 +157,7 @@ def test_the_rows_above_the_chains_are_the_decode_steps():
             assert all(getattr(row, name) == getattr(served, name) for name in same), (block, row)
             assert (row.classes, row.band, row.stacks) == (("cc10.0",), BAND[block], STACKS[block]), block
             assert (row.measured, row.batch_invariant, row.fallback, row.passed) == ((), (), "", ()), block
+            assert row.interim == (row is configs.GATE_UP_INTERIM_ROW) and not served.interim and not chain.interim, (block, row)
             assert row.band in tie_out.BANDS and row.band in tie_out.ROW_WISE_BANDS, "a row-wise block: the cosine beside its band"
             assert row.key in providers.KEYS and row.serves_class((10, 0)) and not any(row.serves_class(cc) for cc in OTHER_CLASSES), block
     gate_up = table["mlp.gate_up"][:-1]
@@ -166,7 +167,10 @@ def test_the_rows_above_the_chains_are_the_decode_steps():
     assert [row.serves for row in gate_up[:-1]] == [f"rows {low}-{high} of 2-8,192" for low, high in ranges[:-1]]
     interim, last = gate_up[-1], gate_up[-2]
     assert interim.serves == "rows 65-8,192 of 2-8,192, one launch" and interim.form == last.form, "the form of the step's last row: nothing of it is another"
-    assert dataclasses.replace(interim, rows=last.rows, serves=last.serves) == last, "... and no other field: the band, the stacks, the class, the widths"
+    assert interim.interim and not last.interim, "the row says of itself that it is an interim row"
+    assert (
+        dataclasses.replace(interim, rows=last.rows, serves=last.serves, interim=False) == last
+    ), "... and no other field differs: the band, the stacks, the class, the widths"
     assert (interim.sequences, interim.classes, interim.stacks, interim.band, interim.widths) == (
         (1, None),
         ("cc10.0",),
@@ -566,7 +570,10 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     therefore names the entry for the block, as the plan of a prompt of 26 tokens of one sequence does.  What a run
     says served the passes of a prompt it fed (``Session.fed_blocks``, the list of a performance report and of its
     first-token line) is read from the plan of every part: a short prompt, a prompt of a full chunk and a short
-    remainder and a prompt whose passes are all above 64 rows name the block once, among the kernels.  The down
+    remainder and a prompt whose passes are all above 64 rows name the block once, among the kernels.  A pass above 64
+    rows names it once more, in the list of the interim rows -- with the passes that ran it there where a shorter part
+    did not --, by the attribute of its row and not by what the row says it serves: a time of such a prompt is no
+    figure of record, though none of its blocks is on a fallback row.  The down
     multiply and the head, whose rows serve every pass, are named alike for every part, and so is the
     in-projection: its entry serves up to 32 rows and the graph's row behind it every pass above them, a kernel either
     way.  On the stack of the entries the out-projection is on its chain below the graph's first row count and is
@@ -579,6 +586,7 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     A block that is served two ways among the passes of a prompt is named in both lists, each time with the passes it
     is said of: the out-projection on the stack of the entries and, on the table without the interim row, the gate /
     up -- there a full chunk keeps the block on its chain and a part behind a step's override runs on that row.
+    The two sentences of a pass above 64 rows that the sample's README shows are the printed ones.
     Stated device facts, no load."""
     from model_samples import Session, TextIO, blocks, loop
     from model_samples.qwen_dense import QwenDense, configs
@@ -610,34 +618,62 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     native = loaded("native")
     nominal = native.pass_blocks()  # of the full chunk: what the table of a pass and the line before the load say
     on_kernels = [norm, in_projection, recurrence, out_projection, gate_up, down, attention, quantise, head]
-    assert native.pass_chunk == 8192 and nominal == {"kernels": on_kernels, "copies": [], "chains": []}, "the gate / up of a full chunk is on the interim row"
+    on_the_steps_rows = {"kernels": on_kernels, "copies": [], "chains": []}  # a kernel row under every block, none of them an interim row
+    assert native.pass_chunk == 8192 and nominal == {**on_the_steps_rows, "interim": [gate_up]}, "the gate / up of a full chunk is on the interim row"
     assert native.pass_plans[8192].rows[gate_up] is configs.GATE_UP_INTERIM_ROW
-    # a short prompt: its one pass ran the entry on the row of its token tile, and the list names the block as the full chunk's does
+    assert loop.pass_fallbacks(nominal) == [] and loop.pass_interim(nominal) == [gate_up], "no block on a fallback row, one on an interim row"
+    # a short prompt: its one pass ran the entry on the row of its token tile -- the kernels the full chunk's list names, and no interim row
     parts, short = fed(native, 26)
-    assert parts == "26 tokens" and short == nominal
+    assert parts == "26 tokens" and short == on_the_steps_rows
     assert native.pass_plans[26].rows[gate_up].key == KERNEL[gate_up] and native.pass_plans[26].rows[gate_up] is not configs.GATE_UP_INTERIM_ROW
     assert short == loop.served_by(native.pass_plans[26]), "read from the plan the pass runs on"
     said = loop.pass_blocks_text(short)
     assert said == f"of a pass a kernel serves {', '.join(short['kernels'])}", "with the norm's row no block of this pass is left on a chain"
     assert gate_up not in loop.pass_fallbacks(short) and loop.pass_fallbacks(short) == short["chains"], "a block on a fallback row is named; this pass has none"
+    assert loop.pass_interim(short) == [], "... and none on an interim row: the one shape of a pass whose time no row keeps from being a figure of record"
     # 2 to 8,192 rows: the graph's row serves the in-projection behind its entry's last row count, the library's the out-projection in
     # front of the graph's first, the interim row the gate / up above its last token tile -- a kernel row under every block of the pass,
-    # at either end and on either side of each row's limit
+    # at either end and on either side of each row's limit; and above the last token tile one of them is the interim row
     for tokens in (2, 32, 33, 40, 63, ONE_TILE, ONE_TILE + 1, 130, 1024, 8192):
         wider = fed(native, tokens)[1]
-        assert wider == short and loop.pass_fallbacks(wider) == [], f"a pass of {tokens} rows has no block on a fallback row"
-    assert loop.pass_blocks_text(fed(native, ONE_TILE + 1)[1]) == said, "one row above a token tile: the line of a pass names no chain"
+        assert (
+            wider == (short if tokens <= ONE_TILE else nominal) and loop.pass_fallbacks(wider) == []
+        ), f"a pass of {tokens} rows has no block on a fallback row"
+        assert loop.pass_interim(wider) == (
+            [gate_up] if tokens > ONE_TILE else []
+        ), f"a pass of {tokens} rows: the gate / up on the interim row above {ONE_TILE}"
+    above = f"{said}; of them on an interim row: {gate_up}"
+    assert loop.pass_blocks_text(fed(native, ONE_TILE + 1)[1]) == above, "one row above a token tile: the line of a pass names no chain, and the interim row"
     for tokens, parts in ((65, "65 tokens"), (8192, "8,192 tokens"), (8192 + 65, "8,192 + 65 tokens"), (2 * 8192 + 1, "2 x 8,192 tokens + 1 decode step")):
         assert fed(native, tokens) == (parts, nominal), tokens
     # a full chunk and a short remainder: the block is on the interim row in one pass and on a row of the step in the other -- the entry in
-    # both, named once; so is the in-projection, on its entry in the remainder and on the graph in the full chunk
+    # both, named once among the kernels, and on the interim row with the pass that ran it there; so is the in-projection named once, on its
+    # entry in the remainder and on the graph in the full chunk
     for tokens, parts in ((8192 + 26, "8,192 + 26 tokens"), (8192 + 40, "8,192 + 40 tokens"), (3 * 8192 + 2, "3 x 8,192 + 2 tokens")):
-        assert fed(native, tokens) == (parts, nominal), tokens
+        assert fed(native, tokens) == (parts, {**on_the_steps_rows, "interim": [of_passes(gate_up, "8,192")]}), tokens
+    assert loop.pass_blocks_text(fed(native, 8192 + 26)[1]) == f"{said}; of them on an interim row: {of_passes(gate_up, '8,192')}"
+    # the mark is the row's attribute, not what the row says it serves: the same row without it -- its range, its form and its words kept --
+    # is a kernel row like the others, and the list of a full chunk names no interim row
+    unmarked = dataclasses.replace(configs.GATE_UP_INTERIM_ROW, interim=False)
+    assert unmarked.serves == configs.GATE_UP_INTERIM_ROW.serves and unmarked.serves.endswith(", one launch")
+    with monkeypatch.context() as patched:
+        patched.setitem(
+            configs.PROMPT_PROVIDERS, gate_up, [unmarked if row is configs.GATE_UP_INTERIM_ROW else row for row in configs.PROMPT_PROVIDERS[gate_up]]
+        )
+        dropped = loaded("native")
+        assert dropped.pass_plans[8192].rows[gate_up] is unmarked and dropped.pass_blocks() == on_the_steps_rows == fed(dropped, 8192)[1]
+        assert loop.pass_interim(dropped.pass_blocks()) == [] and loop.pass_blocks_text(dropped.pass_blocks()) == said
+    # ... and it is the one row of the tables that carries it
+    tables = (configs.PROVIDERS, configs.PROMPT_PROVIDERS, configs.DRAFTER_PROVIDERS, configs.DRAFT_WRITE_PROVIDERS)
+    assert [row for table in tables for rows in table.values() for row in rows if row.interim] == [configs.GATE_UP_INTERIM_ROW]
     # rows, not tokens: at four sequences a pass of 16 tokens is 64 rows and one of 17 tokens 68; the quantise entry of the head serves one sequence
     four = loaded("native", sequences=4)
     assert four.pass_chunk == 2048 and four.pass_blocks()["kernels"] == [norm, in_projection, recurrence, out_projection, gate_up, down, attention, head]
-    assert four.pass_blocks()["chains"] == [quantise]
-    assert fed(four, 16)[1] == fed(four, 17)[1] == fed(four, 8)[1] == four.pass_blocks(), "64 rows, 68 rows, 32 rows: the entry"
+    assert four.pass_blocks()["chains"] == [quantise] and four.pass_blocks()["interim"] == [gate_up]
+    assert fed(four, 17)[1] == four.pass_blocks(), "68 rows: the entry, on the interim row as in the full chunk"
+    assert (
+        fed(four, 16)[1] == fed(four, 8)[1] == {kind: labels for kind, labels in four.pass_blocks().items() if kind != "interim"}
+    ), "64 rows, 32 rows: the entry"
     assert four.pass_plans[16].rows[gate_up].rows == (33, ONE_TILE) and four.pass_plans[17].rows[gate_up] is configs.GATE_UP_INTERIM_ROW
     # the stack of the entries alone: the two entries of the MLP and of the head beside the in-projection's, the recurrence and the attention
     # block; the down multiply and the head on their chains, at every row count: the blocks a pass of this stack keeps on a fallback row;
@@ -647,15 +683,26 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
         "kernels": [norm, in_projection, recurrence, out_projection, gate_up, attention, quantise],
         "copies": [],
         "chains": [down, head],
+        "interim": [gate_up],
     }
     assert fed(entries, 26)[1]["kernels"] == [norm, in_projection, recurrence, gate_up, attention, quantise]
     assert fed(entries, 26)[1]["chains"] == [out_projection, down, head] == loop.pass_fallbacks(fed(entries, 26)[1])
     assert fed(entries, 65)[1] == fed(entries, 8192)[1] == entries.pass_blocks() and loop.pass_fallbacks(entries.pass_blocks()) == [down, head]
     said = loop.pass_blocks_text(entries.pass_blocks())
-    assert said == f"of a pass a kernel serves {', '.join(entries.pass_blocks()['kernels'])}; a reference chain serves {down}, {head}"
+    assert said == (
+        f"of a pass a kernel serves {', '.join(entries.pass_blocks()['kernels'])}; of them on an interim row: {gate_up}; a reference chain serves {down}, {head}"
+    )
+    # the sample's README shows the words of a run for a pass above 64 rows: this stack's sentence whole, and that of the stack
+    # ``native`` at four sequences with the kernels between the first and the last left out -- both as they are printed here
+    page = " ".join((MODELS / "README.md").read_text(encoding="utf-8").split())
+    shortened = loop.pass_blocks_text(four.pass_blocks()).replace(", ".join(four.pass_blocks()["kernels"][1:-1]), "...")
+    assert said in page, "the README's sentence of this stack is the printed one"
+    assert shortened.startswith(f"of a pass a kernel serves {norm}, ..., {head}; ") and shortened in page, "... and so is the one of four sequences"
+    assert "interim" not in fed(entries, 26)[1], "a pass of 26 rows: the entry on the row of its token tile"
     both = fed(entries, 8192 + 26)[1]
     assert both["kernels"] == [norm, in_projection, recurrence, of_passes(out_projection, "8,192"), gate_up, attention, quantise]
     assert both["chains"] == [of_passes(out_projection, 26), down, head], "the remainder ran the out-projection on its chain"
+    assert both["interim"] == [of_passes(gate_up, "8,192")] == loop.pass_interim(both), "the full chunk ran the gate / up on the interim row"
     assert of_passes(out_projection, 26) in loop.pass_fallbacks(both), "a block of one pass on a fallback row: the time of that prompt is no figure of record"
     for stack in ("fe-cublas", "reference"):  # a stack without the rows: no change
         other = loaded(stack)
@@ -663,7 +710,7 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     # a step's override selects no row of a pass: the part behind it runs the entry, and is named as it ran
     moved = loaded("native", overrides={gate_up: CHAIN[gate_up]})
     assert moved.plan.rows[gate_up].key == CHAIN[gate_up] and moved.pass_blocks() == nominal and moved.pass_plan(26).rows[gate_up].key == KERNEL[gate_up]
-    assert fed(moved, 26)[1] == fed(moved, 8192 + 26)[1] == nominal
+    assert fed(moved, 26)[1] == short and fed(moved, 8192 + 26)[1] == fed(native, 8192 + 26)[1]
     # route decode-step has no pass: no parts, no list
     steps = loaded("native", prefill="decode-step")
     assert steps.prompt_parts(26) == [] and steps.fed_blocks([]) is None and steps.pass_blocks() is None
@@ -674,7 +721,7 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     without = loaded("native")
     lists = without.pass_blocks()
     assert lists == {"kernels": [label for label in on_kernels if label != gate_up], "copies": [], "chains": [gate_up]}
-    assert fed(without, 26)[1] == nominal and fed(without, ONE_TILE)[1] == nominal, "up to 64 rows: the entry, a kernel row under every block"
+    assert fed(without, 26)[1] == short and fed(without, ONE_TILE)[1] == short, "up to 64 rows: the entry, a kernel row under every block"
     # one row more: the entry's rows of the step end at 64 rows, the line names the chain and the pass keeps a block on a fallback row
     beyond = fed(without, ONE_TILE + 1)[1]
     said = loop.pass_blocks_text(beyond)

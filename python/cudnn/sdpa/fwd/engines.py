@@ -42,6 +42,7 @@ from .kernels.sm90.d64_f16_one_wg import contract as _sm90_d64_owner
 from .kernels.sm90.f16_three_wg import contract as _sm90_three_wg_owner
 from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi_owner
 from .kernels.sm90.d128_f16_multi_q import contract as _sm90_d128_owner
+from .kernels.sm80.f16_k_prefetch import contract as _sm80_k_prefetch
 from .kernels.sm90.d128_f16_multi_q import contract_fp8 as _sm90_d128_fp8_owner
 from .kernels.sm90.decode_fp8 import contract as _sm90_decode_fp8_owner
 from .kernels.sm90.d192x128_f16_multi_q import contract as _sm90_d192_128_owner
@@ -1300,6 +1301,24 @@ def thd_split_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> 
     )
 
 
+def _sm80_dense_override_decline(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", split_kv: Optional[int]) -> Optional[str]:
+    """The K-prefetch body's bounded dense plan, the one SM80 executor for shape overrides: it binds the live batch, lengths and
+    strides of Q / K / V / O / Stats on every launch."""
+    if not (
+        capabilities.implementation == _sm80_k_prefetch.NAME
+        and not (facts.thd or facts.has_paged_kv or facts.padded or (split_kv or 1) > 1)
+        and not (facts.has_bias or facts.has_dropout or facts.has_alibi or facts.has_score_mod or facts.has_sink or facts.has_epilogue_gate)
+        and not (facts.is_fp8 or facts.is_mxfp8 or _has_kv_descale(facts) or not facts.uniform_dtype)
+        and facts.window_left is None
+        and facts.right_bound in (None, 0)
+        and getattr(cudnn._pybind_module._SdpaSm80FwdBinder, "supports_dense_bounded", False)
+    ):
+        return "SM80 shape/stride overrides run the K-prefetch body's bounded dense plan: half precision, unsplit, unpaged and unpadded, without bias, sink or window"
+    if max(facts.b, facts.h_q) > _GRID_YZ_MAX:
+        return f"SM80 dense shape overrides launch heads={facts.h_q} and batch={facts.b} on gridDim.y/z, past the CUDA limit of {_GRID_YZ_MAX}"
+    return None
+
+
 # The owners whose bounded dense split (shape overrides) binds the live S_q: the three-warpgroup owner, as its contract
 # declares (BOUNDED_SPLIT, which config_sm90.validate_params and the adapter also read).
 LIVE_S_Q_SPLIT_OWNERS = (_sm90_three_wg_owner.NAME,) if _sm90_three_wg_owner.BOUNDED_SPLIT else ()
@@ -1344,6 +1363,8 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
     if capabilities.sm_lo == 90 and facts.shape_overrides and not facts.thd and max(facts.b, facts.h_q) > _GRID_YZ_MAX:
         # The bounded dense plan launches in NATURAL order whatever the knobs, the live batch up to the declared one on gridDim.z.
         return f"SM90 dense shape overrides launch heads={facts.h_q} and batch={facts.b} on gridDim.y/z, past the CUDA limit of {_GRID_YZ_MAX}"
+    if capabilities.sm_lo == 80 and facts.shape_overrides:
+        return _sm80_dense_override_decline(capabilities, facts, split_kv)
     if capabilities.sm_lo not in (90, 100, 107, 120):
         return "this engine has no prepared shape/stride override executor"
     if (facts.is_fp8 or facts.is_mxfp8) and capabilities.sm_lo == 107 and facts.device_cc != (10, 7):
@@ -1704,7 +1725,7 @@ def effective_sched_policies(capabilities: Capabilities, facts: "ga.SdpaGraphFac
         return frozenset({SCHED_NATURAL})
     if knobs is not None and sm120_decode_tile(capabilities, knobs.tile_m):
         return frozenset({SCHED_NATURAL})
-    if capabilities.implementation in (_sm90_d128_owner.NAME, _sm90_three_wg_owner.NAME) and facts.shape_overrides and not facts.thd:
+    if capabilities.implementation in (_sm90_d128_owner.NAME, _sm90_three_wg_owner.NAME, _sm80_k_prefetch.NAME) and facts.shape_overrides and not facts.thd:
         # The bounded dense plan sizes its grid from the live extents on every launch.
         return frozenset({SCHED_NATURAL})
     selected = _selected_d_shape(capabilities, facts, knobs)
@@ -3899,6 +3920,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         reason = capabilities.declaration_check(facts)
         if reason is not None:
             return reason
+    if facts.shape_overrides and capabilities.sm_lo == 80 and knobs is not None and knobs.pack_gqa:
+        return "SM80 dense shape overrides launch one query head per grid row (no PackGQA)"
     if facts.shape_overrides or (capabilities.sm_lo in (100, 107) and _selected_d_shape(capabilities, facts, knobs) == SM100_NATIVE_D576_SHAPE):
         return _prepared_decline_reason(capabilities, facts, knobs.split_kv if knobs is not None else None)
     return None
@@ -4407,6 +4430,7 @@ def _sm100_d256_specs():
         kv_mask=True,
         # FP8 K/V widened in the load and store warps; dense, unpacked, unsplit queries outside the batch-invariant class.
         mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
+        device_scale=True,
     )
     swap_ab = replace(
         base,
@@ -4465,6 +4489,7 @@ def _sm100_d256_specs():
         kv_mask=False,
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
         # FP8 and NVFP4 K/V widened exactly in the load and store warps, with per-tensor descales (descale_v multiplies O
         # before its rounding) or, over FP8 K/V on dense or paged K/V, per-(token, KV head) ones.
         mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
@@ -6557,8 +6582,12 @@ def lower_dsl_prefill(
         **({"use_pdl": True} if getattr(selected_kernel, "use_pdl", False) else {}),
         # BATCH_INVARIANT: forwarded only by a batch-invariant row, so only the adapter that serves the class sees it.
         **({"batch_invariant": True} if spec.capabilities.batch_invariant else {}),
-        # Dense shape overrides: forwarded only to the SM90 multi-Q and three-warpgroup owners, the dense SM90 bodies that read live extents.
-        **({"dense_bounded": True} if facts.shape_overrides and not facts.thd and spec.name in (_sm90_d128_owner.NAME, _sm90_three_wg_owner.NAME) else {}),
+        # Dense shape overrides: forwarded only to the SM90 multi-Q and three-warpgroup owners and the SM80 K-prefetch body, the dense bodies that read live extents.
+        **(
+            {"dense_bounded": True}
+            if facts.shape_overrides and not facts.thd and spec.name in (_sm90_d128_owner.NAME, _sm90_three_wg_owner.NAME, _sm80_k_prefetch.NAME)
+            else {}
+        ),
         # FP8 K/V descale_v: compiled in only when the graph declares it (kv_descales admitted the row).
         **({"o_scale": True} if facts.kv_descale_v_t is not None and not facts.kv_descale_token_head else {}),
         # Per-(token, KV head) FP8 K/V descales: forwarded only when SET (kv_descales admitted "token_head" on the row).
