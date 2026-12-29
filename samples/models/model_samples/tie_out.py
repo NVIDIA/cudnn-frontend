@@ -345,7 +345,7 @@ import torch
 from . import census
 from .blocks import GIB, call_site, scoped
 from .loop import DRAFT_ROW, DRAFT_ROWS, PROMPT_PASS, REFERENCE, Session, off_reference, parts_text
-from .sampling import accepted, margin
+from .sampling import accepted, margin, without
 from .timing import trace_steps
 from .weights import OnDemand
 
@@ -1843,7 +1843,13 @@ def logits_band(model) -> Tuple[Optional[float], str]:
 
 
 def token_check(
-    logits: torch.Tensor, ref_logits: torch.Tensor, ids: torch.Tensor, ref_ids: torch.Tensor, band_units: Optional[float], reported: str = ""
+    logits: torch.Tensor,
+    ref_logits: torch.Tensor,
+    ids: torch.Tensor,
+    ref_ids: torch.Tensor,
+    band_units: Optional[float],
+    reported: str = "",
+    kept_out: Optional[tuple] = None,
 ) -> Tuple[bool, str]:
     """The end-to-end check of a run's greedy tokens against the reference stack's: ``(held, the text of its line)``.
 
@@ -1856,7 +1862,11 @@ def token_check(
 
     ``reported`` (``logits_band``) is a model deeper than its family validated the band at: the distance is printed beside
     the band and judged against nothing, with ``reported`` as the reason.  Every logit must still be finite and the token
-    must still equal the reference's at every step the band's margin decides: a wrong token fails the line at any depth."""
+    must still equal the reference's at every step the band's margin decides: a wrong token fails the line at any depth.
+
+    ``kept_out`` (``Session.kept_out``) is a run that keeps the end tokens out of its token choice, on both stacks: the
+    margin that decides a step is then the reference's among the ids a token was chosen from (``sampling.without``),
+    not between an end token and the token behind it.  The logits themselves are held as the heads wrote them."""
     a, r = logits.float(), ref_logits.float()
     finite = bool(torch.isfinite(a).all()) and bool(torch.isfinite(r).all())
     top = float(r.abs().amax()) if finite else float("nan")
@@ -1866,7 +1876,7 @@ def token_check(
     if band_units is None:
         return finite, measured + "  [no band is declared for this model: reported, gated on finite logits]" + ("" if finite else "; NON-FINITE LOGITS")
     band = band_units * unit
-    decidable = margin(ref_logits) > LOGITS_FACTOR * band  # nowhere when the band is not a number
+    decidable = margin(without(ref_logits, kept_out)) > LOGITS_FACTOR * band  # nowhere when the band is not a number
     wrong = int((decidable & ~(ids == ref_ids)).sum())
     count, near = int(decidable.sum()), int((~decidable).sum())
     held = finite and (bool(reported) or distance <= band) and wrong == 0
@@ -2317,7 +2327,7 @@ def run_checks(
     # declared by the family, in its configs.py; None: the token line is reported.  ``reported``: the model is deeper than the band is validated at
     band_units, reported = logits_band(session.model)
     ref_logits, ref_ids = replayed(reference)
-    tokens_ok, tokens_text = token_check(logits, ref_logits, ids, ref_ids, band_units, reported)
+    tokens_ok, tokens_text = token_check(logits, ref_logits, ids, ref_ids, band_units, reported, session.kept_out)
     tokens_text = f"{int((ids == ref_ids).sum())} of {ids.numel()} greedy tokens equal to the reference stack's; " + tokens_text
     if second_reference:
         other = "ieee-fp32" if session.reference_precision == "fp64" else "fp64"
@@ -2342,7 +2352,7 @@ def run_checks(
         finally:
             if kept is not None:
                 matmul.fp32_precision = kept
-        _, scale_text = token_check(second_logits, ref_logits, second_ids, ref_ids, band_units, reported)
+        _, scale_text = token_check(second_logits, ref_logits, second_ids, ref_ids, band_units, reported, session.kept_out)
         distance = scale_text.split("largest logit distance ", 1)[1].split("  [", 1)[0]
         tokens_text += (
             f"; for scale, the reference stack with {other} accumulation is {distance} from the one with {session.reference_precision} "
@@ -2740,7 +2750,7 @@ def _handed_line(
         return False, f"  hand-over         {text}    FAIL"
     logits, ids = record.logits[list(rows)], record.outputs[list(rows)]
     band_units, reported = logits_band(session.model)
-    tokens_ok, tokens_text = token_check(logits, ref_logits, ids, ref_ids, band_units, reported)
+    tokens_ok, tokens_text = token_check(logits, ref_logits, ids, ref_ids, band_units, reported, session.kept_out)
     far = max((rms_ratio(state.layers[i].state[slots], other.layers[i].state[slots]), i) for i in recurrent) if recurrent else (0.0, -1)
     finite = all(bool(torch.isfinite(state.layers[i].state).all()) for i in recurrent)
     # the rows behind the prompt of every attention cache: this feed leaves them untouched too, so they are the other side's bytes
@@ -3334,7 +3344,7 @@ def verify_checks(session: Session, decode: Session, stream: Optional[Stream] = 
     a, r = torch.cat(verify_logits), torch.cat(decode_logits)
     ids_a, ids_r = torch.cat([ids.reshape(-1) for ids in verify_ids]), torch.cat([ids.reshape(-1) for ids in decode_ids])
     band_units, reported = logits_band(session.model)
-    tokens_ok, tokens_text = token_check(a, r, ids_a, ids_r, band_units, reported)
+    tokens_ok, tokens_text = token_check(a, r, ids_a, ids_r, band_units, reported, session.kept_out)
     tokens_text = tokens_text.replace("equal to the reference;", "equal;")  # of this comparison: the decode steps, named in front
     tokens_text = f"{int((ids_a == ids_r).sum())} of {ids_a.numel()} greedy tokens equal to those of the decode steps of the same tokens; " + tokens_text
 
@@ -3743,7 +3753,7 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
         kept_ids.append(chosen)
         ref_logits.append(ref_rows)
         ref_ids.append(ref_chosen)
-        margins.append(margin(ref_rows))
+        margins.append(margin(without(ref_rows, session.kept_out)))
 
     # ---- the second replay: other tokens behind the kept ones
     other = windows.clone()
@@ -3773,7 +3783,7 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
     ]
     near = [False] * steps
     a, r, ids_a, ids_r = torch.cat(kept_logits), torch.cat(ref_logits), torch.cat(kept_ids), torch.cat(ref_ids)
-    tokens_ok, tokens_text = token_check(a, r, ids_a, ids_r, band_units, reported)
+    tokens_ok, tokens_text = token_check(a, r, ids_a, ids_r, band_units, reported, session.kept_out)
     tokens_text = tokens_text.replace("equal to the reference;", "equal;")  # of this comparison: the decode steps, named in front
     # the kept rows of a step stand sequence by sequence: the first that differs is the one with the smallest number behind the prompt
     differs = [ordinals[index] for index in (ids_a != ids_r).nonzero().flatten().tolist()]
