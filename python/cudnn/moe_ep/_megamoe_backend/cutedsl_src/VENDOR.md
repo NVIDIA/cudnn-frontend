@@ -3,15 +3,20 @@
 The synchronization baseline is `f2403f61ed2ebaa7edb154408f4298d7a2ccb6e7`
 on the first-parent history of upstream `main` (2026-12-18). The previous
 FE snapshot tracked `08f5a3f52d3b0ef4fc67ba769748e3869ba8a804`.
-The exporter, entry points and source tree at the new baseline were used
-unchanged. All FE edits follow export. The first-parent check was repeated
-on 2026-12-21.
+The BF16 pointwise update applies the six-entry export diff from
+`909792797c82f8c09e0990253bf1db358ccd7f51` to its direct child
+`f77324213cccb2c69697743e4ae3e860d1638075` on upstream `main`.
+This keeps the existing FE adaptations and excludes unrelated changes
+between the baseline and the pointwise update.
 
 | Python tree | Files | `source_tree_sha256` |
 | --- | ---: | --- |
 | Previous FE snapshot | 93 | `b20973bb47cfcfccf302f6cd61edf862e628f69a5764641ba4201e4389f07f27` |
-| Raw export | 219 | `7d13fdfd867927827d73d0f2b764453b378c10c846c5ff366b455e61b23653ed` |
-| Final FE snapshot | 225 | `a4c1becffe4faedd0ce55114eb395f666b661600398cfafd292be22b20e4115f` |
+| Baseline export | 219 | `7d13fdfd867927827d73d0f2b764453b378c10c846c5ff366b455e61b23653ed` |
+| FE baseline | 225 | `a4c1becffe4faedd0ce55114eb395f666b661600398cfafd292be22b20e4115f` |
+| Parent export | 226 | `b0fff0318b27b00ef82a0b49a1242f186cabebf6c43b8c8e0e8065ea3c843ef2` |
+| Pointwise export | 228 | `0e4414341fb63d25829c193885e9d428f17a9c3d7d88a2a2ea469f1e904887b8` |
+| Final FE snapshot | 227 | `c277b5f5fa34db505b5ad559c980cf17b00ff92c652124717172461cc0c93b94` |
 
 ## Reproduce the snapshot
 
@@ -24,32 +29,34 @@ Keep the raw export and its diffs out of the public tree.
 ```bash
 set -euo pipefail
 baseline=f2403f61ed2ebaa7edb154408f4298d7a2ccb6e7
+pointwise=f77324213cccb2c69697743e4ae3e860d1638075
 previous=ea730fe0b7c73f430f39b09bf3a5622120021374
-published=6a9752f73aa5d6c2f1c8c2d15d682890371ff4ac
+published=09db02b585076783b339d5eb70eeb41688c498e5
 vendor=python/cudnn/moe_ep/_megamoe_backend/cutedsl_src
-if ! git cat-file -e "$published^{commit}"; then
-  git fetch --no-tags https://github.com/NVIDIA/cudnn-frontend.git refs/pull/3804/head
-  git cat-file -e "$published^{commit}"
-fi
 work=$(mktemp -d)
-mkdir "$work"/{upstream,prior,raw,published,rebuilt}
+mkdir "$work"/{prior,published,rebuilt}
 (
   cd "$UPSTREAM"
   test "$(git rev-parse --is-shallow-repository)" = false
   git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
   git rev-list --first-parent refs/remotes/origin/main | grep -Fx -- "$baseline"
-  git archive "$baseline" | tar -xf - -C "$work/upstream"
+  git rev-list --first-parent refs/remotes/origin/main | grep -Fx -- "$pointwise"
 )
-(
-  cd "$work/upstream"
+export_tree() (
+  mkdir "$work/$2-src"
+  git -C "$UPSTREAM" archive "$1" | tar -xf - -C "$work/$2-src"
+  cd "$work/$2-src"
   python export_src.py --kernels BatchInvariantMegaMoE \
     RubinTrainingFwdGluMegaMoE RubinTrainingBwdDgluMegaMoE RubinTrainingWgrad \
     BlackwellTrainingFwdGluMegaMoE BlackwellTrainingBwdDgluMegaMoE \
-    --dst_dir "$work/raw"
+    --dst_dir "$work/$2"
 )
+export_tree "$baseline" raw
+export_tree "$pointwise^1" parent
+export_tree "$pointwise" pointwise
 ```
 
-The six entries produce 180 source files and 39 generated `__init__.py`
+At the baseline the six entries produce 180 source files and 39 generated `__init__.py`
 files. The closure includes input quantization, shared arithmetic, BF16 and
 MXFP8 forward, block-scaled standard and GenPhase inference, and W4A16 and
 W8A16 dependencies under `_deps/pre_unification`. The exporter resolves the
@@ -77,14 +84,18 @@ The export adds 135 paths and leaves out nine. In addition to the six
 restored files, the old Rubin mixed-cluster path and both architectures'
 `training/mega/helpers/utils.py` drop out of the closure.
 
-Of the 219 raw files, 96 match FE byte for byte. For the other 123, use
+Of the 219 raw files, 96 match the FE baseline byte for byte. For the other 123, use
 the published copies as the exact overlay, including license headers and
-wording. This comparison rebuilds the Python sources only and checks the
-working tree separately. `VENDOR.md` is maintained alongside the sources.
+wording. Apply the pointwise diff to this tree. It changes nine files and
+adds `helpers/bf16_pointwise.py` and `helpers/bi_arithmetic/bf16_pointwise.py`,
+both under BSD-3-Clause. Only the alignment changes are taken from
+`communication/nvlink_domain/token_comm.py` and `helpers/topk_reduce.py`.
+The other nine files match the pointwise export byte for byte.
 
 ```bash
 python - "$work" "$vendor" <<'PY'
 import runpy
+import subprocess
 import sys
 from pathlib import Path
 
@@ -105,9 +116,15 @@ for path, payload in export.items():
     target = rebuilt / path
     target.parent.mkdir(exist_ok=True, parents=True)
     target.write_bytes(payload if payload == edits[path] else edits[path])
-assert sources(rebuilt) == edits == sources(vendor)
+assert sources(rebuilt) == edits
+delta = subprocess.run(
+    ["git", "diff", "--no-index", "--binary", "parent", "pointwise"], cwd=work, stdout=subprocess.PIPE
+)
+assert delta.returncode == 1
+subprocess.run(["git", "apply", "-p2"], cwd=rebuilt, input=delta.stdout, check=True)
+assert sources(rebuilt) == sources(vendor)
 record = (vendor / "VENDOR.md").read_text()
-for directory in (prior, raw, rebuilt, vendor):
+for directory in (prior, raw, published, work / "parent", work / "pointwise", rebuilt):
     count, checksum = len(sources(directory)), digest(directory)
     print(directory, count, checksum)
     assert f"| {count} | `{checksum}` |" in record

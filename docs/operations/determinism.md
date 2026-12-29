@@ -151,7 +151,7 @@ arbitrary user callbacks.
 | `gated_delta_product` (GDP) | fprop, bprop | FP16, BF16 | Unverified | Supported | Supported |
 | `gated_delta_product` (GDP) with `use_qk_l2norm_in_kernel`, at the default `qk_l2norm_eps` and at a custom one | fprop, bprop | BF16 | Unverified | Supported | Supported |
 | `gated_delta_product` (GDP) with `call_invariant=True` (`gdp_step_frost`: `batch_invariant=True`, three Householder steps, K=128, V=64) | fprop; bprop is declined | BF16 | Unsupported | Supported; a prefix of a sequence also returns the whole sequence's bytes for its tokens. A sequence past 8192 tokens is cut at fixed positions of its own (8192, then every 2048 tokens up to 32768, then every 8192), with the same statement | Unverified |
-| `gated_delta_product` (GDP) with `call_invariant=True` and `open_chunk` slots (`gdp_step_frost`, fp32 state pool) | fprop; bprop is declined | BF16 | Unsupported | Supported; a sequence cut into calls at any tokens, one token per call included, also returns the one call's bytes, and so do the kept tokens of window calls (`num_accepted_tokens`, on rows of the default size), whatever drafts were dropped. Past 8192 tokens (rows of the long size) the same holds across the schedule's boundaries | Unverified |
+| `gated_delta_product` (GDP) with `call_invariant=True` and `open_chunk` slots (`gdp_step_frost`, fp32 state pool) | fprop; bprop is declined | BF16 | Unsupported | Supported; a sequence cut into calls at any tokens, one token per call included, also returns the one call's bytes, and so do the kept tokens of window calls (`num_accepted_tokens`), whatever drafts were dropped. Past 8192 tokens (rows of the long size) the same holds across the schedule's boundaries, window calls included | Unverified |
 | `gated_delta_product` (GDP) with `call_invariant=True` and `train_states` (`gdp_step_frost`, stateless call from the zero state) | fprop; bprop is declined | BF16; FP32 state rows | Unsupported | Supported for sequences of at most 10239 tokens (a longer one is refused on the device: NaN in its `O`, final state and rows); `O` keeps the bytes of the call without the buffer, a sequence's stored rows are the same for any packing and are the state-pool rows of the `open_chunk` form at the same positions | Unverified |
 | `gated_delta_net` (GDN) | fprop, bprop | FP16, BF16 | BF16 (`gdn_hopper_cuda`): Supported; FP16: Unverified | Supported | Supported |
 | `gated_delta_net_v2` (GDN-2) | fprop, bprop | FP16, BF16 | Unverified | Supported for BF16; FP16 re-verified on SM103, SM100 unverified on updated FP16 residual path (retained from earlier run) | Supported for BF16; FP16 unverified on updated FP16 residual path (retained from earlier run) |
@@ -174,7 +174,8 @@ arbitrary user callbacks.
 | `cudnn.ops.causal_conv1d`, `cu_seqlens`-packed width-four SiLU on the native route, including zero-length sequences | fprop (output, `W - 1` final state); bprop under `torch.use_deterministic_algorithms(True)`, bias-free (dX, dInitialState; dWeight reduces over all sequences: replay only) | BF16 with FP32 accumulation | Supported (H100 NVL, tested configurations) | SM100: Supported (B200, tested configurations); SM103: Unverified | Unverified |
 | `SharedExpertDecode` (shared-expert decode pair) | fprop (inference step) | BF16 in / out; FP32 accumulate | Unsupported | Supported | Supported |
 | `MoeEp.__call__` and `MoeEp.training_forward`, `batch_invariant=True` | fprop | MXFP8 E4M3 or E5M2 operands, BF16 combine and main output | Unsupported | SM100 supported at EP1, SM103 unverified on the current snapshot | Supported at EP1, EP2 and EP4 for the tested configurations |
-| `MoeEp.__call__` and `MoeEp.training_forward`, `batch_invariant=True` | fprop | BF16 operands, combine and main output | Unsupported | SM100 supported at EP1, SM103 unverified | Supported at EP1 and EP2 |
+| `MoeEp.__call__` and `MoeEp.training_forward`, `batch_invariant=True` | fprop | SwiGLU with BF16 operands, combine and main output | Unsupported | SM100 supported at EP1, SM103 unverified | Supported at EP1 and EP2 |
+| `MoeEp.__call__` and `MoeEp.training_forward`, `batch_invariant=True` | fprop | Single projection with BF16 operands and combine. BF16 or FP32 output for identity, squared ReLU and tanh-clamped squared ReLU | Unsupported | SM100 supported at EP1, SM103 unverified | Supported at EP1 and, for tanh-clamped squared ReLU with FP32 output, EP2 |
 | `MoeEp.__call__`, `batch_invariant=True` | fprop | NVFP4, MXFP4 weights with MXFP8 E4M3 activations, NVFP4 or MXFP8 E4M3/E5M2 weights with BF16 activations | Unsupported | SM100 supported at EP1, SM103 unverified | Supported at EP1 and EP2 |
 | `MoeEp.__call__`, `batch_invariant=True` | fprop | MXFP4 weights and activations | Unsupported | Unsupported | Supported at EP1 and EP2 |
 | `MoeEp.__call__` (expert-parallel MoE inference), default mode | fprop | MXFP8 activation and weights; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
@@ -884,12 +885,15 @@ for replay, batch-invariance, and stress-test results.
   belong to one cc 10.3 runtime and one cc 10.7 runtime: on cc 10.0 the
   status rests on the replay and batch-invariance cells, and the golden
   comparison is not covered there. SM90 and SM120 are declined by type.
-- [Expert-parallel MoE](/operations/MoeGroupedMatmul/moe_ep) matches each token's BF16 main output
+- [Expert-parallel MoE](/operations/MoeGroupedMatmul/moe_ep) matches each token's main output
   across rollout and training forward when both instances set
   `MoeEpConfig(batch_invariant=True)`. Keep the GPU architecture, EP topology,
   operand format (BF16, MXFP8 E4M3 or E5M2), activation, expert weights, ordered
-  expert IDs, routing scores, top-k placement and clamp fixed. Use BF16 combine, static
-  scheduling and enough receive capacity for every route. FP4 and mixed formats
+  expert IDs, routing scores, top-k placement, clamp and output format fixed. Use BF16 combine, static
+  scheduling and enough receive capacity for every route. Single-projection BF16
+  experts require `apply_topk_in_fc1=True`. Each FC2 result is rounded to BF16
+  before the ordered FP32 sum. Set `output_format=MoeFormat.FP32` to keep that
+  sum in FP32. These experts support forward only. FP4 and mixed formats
   support rollout only. For MXFP8 execution with plain BF16 and
   FP32 inputs, rollout and training quantize the logical activation values,
   including the sign of a PyTorch negative view. The contract

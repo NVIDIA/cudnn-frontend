@@ -1318,8 +1318,17 @@ THD_Q1_ENG10_UNRUN_CCS = frozenset(cc for cc, _, _ in THD_Q1_BEHIND_UNRUN_ENG10)
 # keep their develop placement there.
 PAGED_THD_Q1_ENG10_RUNS_SINCE = 92800
 PAGED_THD_Q1_AHEAD_OF_ENG10 = frozenset(
-    ("sdpa_fwd_prefill_sm100", cc, "bf16", (64, 64), "q1", "paged", "none", False, group, True)
-    for cc, group in (((10, 0), "gqa_unpacked"), ((10, 3), "gqa"), ((10, 3), "gqa_unpacked"))
+    ("sdpa_fwd_prefill_sm100", cc, dtype, (64, 64), "q1", "paged", "none", False, group, off_tile)
+    for cc, group, off_tile in (
+        ((10, 0), "gqa_unpacked", True),
+        ((10, 0), "gqa_unpacked", False),
+        ((10, 0), "gqa_thd", False),
+        ((10, 3), "gqa", True),
+        ((10, 3), "gqa", False),
+        ((10, 3), "gqa_unpacked", True),
+        ((10, 3), "gqa_unpacked", False),
+    )
+    for dtype in ("bf16", "f16")
 )
 # Bounded THD (shape overrides) behind the backend's engine 9: that engine pays ~0.18 us per DECLARED batch entry whatever the
 # live batch (a per-CTA prologue), FROST's multi-Q owner does not. From this declared batch FROST leads.

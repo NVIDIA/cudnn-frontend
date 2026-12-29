@@ -1138,8 +1138,8 @@ def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
 @pytest.mark.L0
 def test_paged_thd_one_row_leads_an_eng10_the_backend_runs(monkeypatch):
     """Paged THD D64 one-row graphs of the PAGED_THD_Q1_AHEAD_OF_ENG10 classes lead behind an eng10 the backend runs. Before
-    PAGED_THD_Q1_ENG10_RUNS_SINCE (eng10 ranked, eng8 run), behind another engine, in f16 or in another class, every graph places
-    as without the rule."""
+    PAGED_THD_Q1_ENG10_RUNS_SINCE (eng10 ranked, eng8 run), behind another engine, with padded Q or in another class, every graph
+    places as without the rule."""
     from cudnn.sdpa import placement_table
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -1156,7 +1156,7 @@ def test_paged_thd_one_row_leads_an_eng10_the_backend_runs(monkeypatch):
             return placement.place(spec, f)
 
     paged = dict(thd=True, padded=True, has_cu_seq_len=True, has_paged_kv=True, page_size=32, d_qk=64, d_v=64, causal=False, bottom_right=False)
-    cells = [(6, 1, 1, 2599), (32, 2, 3, 721), (12, 2, 46, 260), (40, 8, 10, 284), (32, 8, 2, 6528), (16, 8, 64, 4096)]
+    cells = [(6, 1, 1, 2599), (32, 2, 3, 721), (12, 2, 46, 260), (40, 8, 10, 284), (32, 8, 2, 6528), (16, 8, 64, 4096), (6, 1, 1, 2560), (40, 8, 10, 2048)]
     listed = set()
     for (cc, sms), (h_q, h_kv, b, s_kv), dtype in itertools.product((((10, 0), 148), ((10, 3), 152)), cells, (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)):
         f = _facts(**paged, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, device_cc=cc, device_sm_count=sms, dtype=dtype, backend_lead_engine=10)
@@ -1174,6 +1174,12 @@ def test_paged_thd_one_row_leads_an_eng10_the_backend_runs(monkeypatch):
             version[0] = older
             assert place(f) == place(f, rule=False), (cell, older)
     assert listed == placement.PAGED_THD_Q1_AHEAD_OF_ENG10
+    # Both dtypes lead, on and off the 128-key decode tile.
+    version[0] = since
+    for dtype, (h_q, h_kv, b, s_kv) in ((cudnn.data_type.HALF, (6, 1, 1, 2599)), (cudnn.data_type.BFLOAT16, (32, 8, 2, 6528))):
+        for cc, sms in (((10, 0), 148), ((10, 3), 152)):
+            f = _facts(**paged, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, device_cc=cc, device_sm_count=sms, dtype=dtype, backend_lead_engine=10)
+            assert place(f) == placement.LEAD, (cc, dtype, h_q, h_kv, b, s_kv)
 
     # Padded-Q paged decode keys into the same classes (the class key reads the KV layout only); the study timed THD graphs only.
     version[0] = since
@@ -1238,9 +1244,9 @@ def test_thd_one_row_cc103_halving_keeps_the_unsplit_verdict(d, h_q, h_kv, b, s_
 @pytest.mark.L0
 @pytest.mark.parametrize("scale", ["float", "host", "device"])
 def test_cc103_short_q_halving_stays_off_a_runtime_scale(scale):
-    """The cc 10.3 short-Q halving leaves a runtime attn_scale graph on the unsplit multi-Q tile, which trails the backend for a
-    host scale and leads it for a device-resident one (placement._runtime_scale_behind_backend, _device_scale_leads); a float
-    scale halves the same launch."""
+    """The cc 10.3 short-Q halving leaves a host runtime attn_scale graph on the unsplit multi-Q tile, which trails the backend
+    (placement._runtime_scale_behind_backend); a float scale and a device-resident one, which leads the backend
+    (placement._device_scale_leads), halve the same launch."""
     runtime = {}
     if scale != "float":
         scale_t = Mock(**{"get_data_type.return_value": cudnn.data_type.FLOAT, "get_dim.return_value": [1, 1, 1, 1]})
@@ -1251,11 +1257,28 @@ def test_cc103_short_q_halving_stays_off_a_runtime_scale(scale):
     plan = heuristics.recommend("A", f, offered)[0]
     spec = next(s for s in heuristics.ENGINE_SPECS if offered.get(s.name) == plan.engine_id)
     caps = heuristics.sm100_legacy_policy_spec().capabilities
-    if scale == "float":
-        assert heuristics.sm100_short_q_split_reason(caps, f) == "overfull" and plan.knobs.split_kv == 2
+    if scale == "host":
+        assert heuristics.sm100_short_q_split_reason(caps, f) == "wave" and (plan.knobs.split_kv or 1) == 1
+        assert placement.place(spec, f, plan.knobs) == placement.TRAIL
         return
-    assert heuristics.sm100_short_q_split_reason(caps, f) == "wave" and (plan.knobs.split_kv or 1) == 1
-    assert placement.place(spec, f, plan.knobs) == (placement.TRAIL if scale == "host" else placement.LEAD)
+    assert heuristics.sm100_short_q_split_reason(caps, f) == "overfull" and plan.knobs.split_kv == 2
+    if scale == "device":
+        assert placement.place(spec, f, plan.knobs) == placement.LEAD
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d,h_q,h_kv", [(64, 8, 1), (256, 16, 4)])
+def test_device_scale_generates_the_float_scale_split(d, h_q, h_kv):
+    """A device-resident attn_scale leaves knob generation as for a float scale: a paged GQA decode keeps its split and packing."""
+    scale_t = Mock(**{"get_data_type.return_value": cudnn.data_type.FLOAT, "get_dim.return_value": [1, 1, 1, 1]})
+    scale_t.get_is_pass_by_value.return_value = False
+    shape = dict(thd=True, padded=True, has_cu_seq_len=True, has_paged_kv=True, page_size=64, d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=8, s_q=1, s_kv=4096)
+    offered = _FAMILY.offered_ids()
+    for cc in ((10, 0), (10, 3)):
+        float_plan = heuristics.recommend("A", _facts(device_cc=cc, **shape), offered)[0]
+        device_plan = heuristics.recommend("A", _facts(device_cc=cc, scale=None, dynamic_scale=True, scale_t=scale_t, **shape), offered)[0]
+        assert float_plan.knobs.split_kv > 1 and float_plan.knobs.pack_gqa
+        assert device_plan == float_plan, cc
 
 
 @pytest.mark.L0

@@ -187,7 +187,8 @@ def validate_forward(
 
     activation_shape = _logical_shape(activation)
     model = config.public_config.model
-    layout = config.public_config.data_path.fc1_weight_layout
+    data_path = config.public_config.data_path
+    layout = data_path.fc1_weight_layout
     if len(activation_shape) != 2 or activation_shape[1] != model.hidden_size:
         raise ValueError(f"activation logical shape must be (T, {model.hidden_size}), " f"got {activation_shape}")
     token_count = activation_shape[0]
@@ -198,7 +199,7 @@ def validate_forward(
         (
             config.topology.experts_per_rank,
             model.hidden_size,
-            2 * model.intermediate_size,
+            data_path._fc1_projections * model.intermediate_size,
         ),
     )
     _validate_tensor_representation(
@@ -210,7 +211,6 @@ def validate_forward(
             model.hidden_size,
         ),
     )
-    data_path = config.public_config.data_path
     for name, tensor, expected in (
         ("activation", activation, data_path._activation_format),
         ("fc1_weight", fc1_weight, data_path.operand_format),
