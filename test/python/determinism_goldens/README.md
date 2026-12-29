@@ -3636,14 +3636,20 @@ On each GPU the clamped rollout (H=1024, I=256, 129 tokens) matched for
 The kernel ran one block per SM and the control ran three. The BF16 path
 has no backward entry.
 
-The [public format tests](../moe_ep/test_moe_ep_bi_formats.py) exercise the same
-three activation and output pairs through `MoeEp.__call__` and
-`training_forward`. SM103 is unverified.
+The [public format tests](../moe_ep/test_moe_ep_bi_formats.py) exercise each
+activation with both BF16 and FP32 output at EP1. The reference rounds the
+ordered sum according to the requested output format. Rollout and training
+forward must return that dtype and match byte for byte. SM103 is unverified.
 
-| GPU | EP1 kernel tests (L0) | Public API |
+| GPU | EP1 kernel tests (L0) | Public API at `747193645` |
 | --- | --- | --- |
 | SM100 | 6 collected, 6 passed recording and 6 passed in strict comparison | 11 passed at EP1, 1 unsupported MXFP4 case skipped |
 | SM107 | 6 passed recording and 6 passed in strict comparison | 6 passed, 14 deselected. EP1 covers all three pairs and SwiGLU. EP2 covers the clamped FP32 case and SwiGLU. |
+
+With the expanded EP1 matrix, all six pointwise combinations passed on
+SM100 and SM107. The SM100 public suite passed 14 cases and skipped the
+SM107-only MXFP4 case. The SM107 BF16 selection passed all nine cases,
+including SwiGLU at EP1 and both EP2 cases.
 
 From `test/python`:
 

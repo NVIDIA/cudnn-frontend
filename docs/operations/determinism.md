@@ -175,7 +175,7 @@ arbitrary user callbacks.
 | `SharedExpertDecode` (shared-expert decode pair) | fprop (inference step) | BF16 in / out; FP32 accumulate | Unsupported | Supported | Supported |
 | `MoeEp.__call__` and `MoeEp.training_forward`, `batch_invariant=True` | fprop | MXFP8 E4M3 or E5M2 operands, BF16 combine and main output | Unsupported | SM100 supported at EP1, SM103 unverified on the current snapshot | Supported at EP1, EP2 and EP4 for the tested configurations |
 | `MoeEp.__call__` and `MoeEp.training_forward`, `batch_invariant=True` | fprop | SwiGLU with BF16 operands, combine and main output | Unsupported | SM100 supported at EP1, SM103 unverified | Supported at EP1 and EP2 |
-| `MoeEp.__call__` and `MoeEp.training_forward`, `batch_invariant=True` | fprop | Single projection with BF16 operands and combine. BF16 output for identity and squared ReLU, FP32 output for tanh-clamped squared ReLU | Unsupported | SM100 supported at EP1, SM103 unverified | Supported at EP1 and, for tanh-clamped squared ReLU with FP32 output, EP2 |
+| `MoeEp.__call__` and `MoeEp.training_forward`, `batch_invariant=True` | fprop | Single projection with BF16 operands and combine. BF16 or FP32 output for identity, squared ReLU and tanh-clamped squared ReLU | Unsupported | SM100 supported at EP1, SM103 unverified | Supported at EP1 and, for tanh-clamped squared ReLU with FP32 output, EP2 |
 | `MoeEp.__call__`, `batch_invariant=True` | fprop | NVFP4, MXFP4 weights with MXFP8 E4M3 activations, NVFP4 or MXFP8 E4M3/E5M2 weights with BF16 activations | Unsupported | SM100 supported at EP1, SM103 unverified | Supported at EP1 and EP2 |
 | `MoeEp.__call__`, `batch_invariant=True` | fprop | MXFP4 weights and activations | Unsupported | Unsupported | Supported at EP1 and EP2 |
 | `MoeEp.__call__` (expert-parallel MoE inference), default mode | fprop | MXFP8 activation and weights; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
@@ -893,8 +893,7 @@ for replay, batch-invariance, and stress-test results.
   scheduling and enough receive capacity for every route. Single-projection BF16
   experts require `apply_topk_in_fc1=True`. Each FC2 result is rounded to BF16
   before the ordered FP32 sum. Set `output_format=MoeFormat.FP32` to keep that
-  sum in FP32. Other activation and output pairs are unverified. These
-  experts support forward only. FP4 and mixed formats
+  sum in FP32. These experts support forward only. FP4 and mixed formats
   support rollout only. For MXFP8 execution with plain BF16 and
   FP32 inputs, rollout and training quantize the logical activation values,
   including the sign of a PyTorch negative view. The contract

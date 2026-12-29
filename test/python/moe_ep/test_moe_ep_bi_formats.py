@@ -74,6 +74,7 @@ def _check_bf16_training(train, x, ids, scores, fc1, fc2, expected):
         return torch.empty_strided(shape, stride, device=x.device, dtype=dtype)
 
     out = MoeEpTrainingForwardOutputs(output=train.training_symmetric_buffers()["output"], fc1_preact=allocate("fc1_preact"), fc1_a=allocate("fc1_a"))
+    assert out.output.dtype == expected.dtype
     weights = MoeEpForwardWeights(fc1, fc2)
     if train.ep_size == 2:
         # Inference has warmed up, but this training plan still needs all ranks.
@@ -141,7 +142,7 @@ _FORMATS = {
     "bf16_mxfp8_e4m3": ("mxfp8", "bf16"),
     "bf16_mxfp8_e5m2": ("mxfp8_e5m2", "bf16"),
 }
-_POINTWISE = {f"bf16_{act}": act for act in ("identity", "srelu", "tanh_clamp_srelu_act")}
+_POINTWISE = {f"bf16_{act}_{fmt}": (act, fmt) for act in ("identity", "srelu", "tanh_clamp_srelu_act") for fmt in ("bf16", "fp32")}
 
 
 def _pointwise_weights_and_reference(x, ids, scores, down, shard, intermediate, act_func, clamp):
@@ -171,7 +172,8 @@ def _check_bi_format(kind, group=None):
     import cudnn
     from cudnn import MoeEpConfig, MoeEpDataPathConfig, MoeEpModelConfig, MoeEpParallelConfig, MoeFormat
 
-    act_func = _POINTWISE.get(kind)
+    act_func, output_format = _POINTWISE.get(kind, (None, "bf16"))
+    output_dtype = torch.float32 if output_format == "fp32" else torch.bfloat16
     clamp = 16.0 if act_func == "tanh_clamp_srelu_act" else None
     capacity, experts, hidden, topk = 257, 4, 512, 2
     intermediate = 320 if act_func else 512
@@ -191,7 +193,7 @@ def _check_bi_format(kind, group=None):
             activation_format=activation_format,
             act_func=act_func,
             tanh_clamp_scale=clamp,
-            output_format=MoeFormat.FP32 if clamp else MoeFormat.BF16,
+            output_format=MoeFormat(output_format),
             apply_topk_in_fc1=kind not in ("bf16_nvfp4", "mxfp4_mxfp8"),
         ),
     )
@@ -216,8 +218,7 @@ def _check_bi_format(kind, group=None):
     if act_func:
         x[:, 0].add_(3 / 32)  # Make the preactivation sensitive to rounding before the clamp.
         fc1, fc2, reference = _pointwise_weights_and_reference(x, ids, scores, down * factors, shard, intermediate, act_func, clamp)
-        if clamp is None:
-            reference = reference.bfloat16()
+        reference = reference.to(output_dtype)
     else:
         # Gate and up differ in both payload and scale, so incorrect interleaving
         # of either plane changes the first intermediate channel fed to FC2.
@@ -235,6 +236,7 @@ def _check_bi_format(kind, group=None):
         if group is not None and kind == "bf16":
             _check_bf16_retries(op, x, fc1, fc2, ids, scores, rank)
         full = assert_replays(lambda: {"output": op(x, fc1, fc2, ids, scores)})
+        assert full["output"].dtype == output_dtype
         torch.testing.assert_close(full["output"], reference, rtol=0, atol=0)
         for activation in activations:
             for indices in ([4], [4, 2, tokens - 1, 0, 4][: 5 - rank]):
@@ -292,7 +294,7 @@ def _ep2_worker(rank, init_file, kind):
 
 @pytest.mark.L1
 @pytest.mark.gpu_exclusive
-@pytest.mark.parametrize("kind", [kind for kind in _FORMATS if not kind.startswith("mxfp8_")] + ["bf16_tanh_clamp_srelu_act"])
+@pytest.mark.parametrize("kind", [kind for kind in _FORMATS if not kind.startswith("mxfp8_")] + ["bf16_tanh_clamp_srelu_act_fp32"])
 def test_moe_ep_bi_formats_ep2(kind, tmp_path, monkeypatch):
     _mxfp8_test_device(2, architectures=_SUPPORTED_ARCHITECTURES)
     _require_support(kind)
