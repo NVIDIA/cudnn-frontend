@@ -36,6 +36,7 @@ arithmetic -- which the GPU cells of ``test/python/linear_attention/frost`` judg
 
 No GPU, no weights on disk, no profiler."""
 
+import collections
 import contextlib
 import dataclasses
 import sys
@@ -1720,14 +1721,17 @@ def test_a_state_says_the_slots_of_its_sequences_twice():
     (``state.SequenceSlots``): the tensor, the first slot and the count.  The pool of every linear-attention layer
     carries that pair, and so does the view of token 0 a prompt pass is handed on a state of several tokens per
     sequence.  A pool answers for the tensor the state made -- by its identity, with the range of its slots -- and
-    for no other tensor, an equal one included: nothing reads a value to find out."""
-    from model_samples.state import RecurrentSlots
+    for no other tensor, an equal one included: nothing reads a value to find out.  The pair also keeps how often
+    the tensor had been written in place where it was made, a count the host holds: the tensor and the integers
+    are made from the same two numbers (``SequenceSlots.made``), and a pool answers only while that count stands."""
+    from model_samples.state import RecurrentSlots, SequenceSlots, writes_of
 
     for tokens in sorted(STATES.values()):
         model, state, _ = _seeded_state(tokens)
         said = state.sequence_slots
         assert said.ids is state.slot_ids and (said.first, said.count) == (1, 3)
         assert state.slot_ids.tolist() == list(range(said.first, said.first + said.count)), "the integers are the tensor's values"
+        assert said.written is not None and said.written == writes_of(state.slot_ids) == state.slot_ids._version, "as the state made it"
         handed = state.layers if tokens == 1 else state.prompt_layers()
         pools = [layer for layer, kind in zip(handed, model.geometry.layer_kinds) if kind == LA]
         assert len(pools) == 2
@@ -1735,6 +1739,27 @@ def test_a_state_says_the_slots_of_its_sequences_twice():
             assert pool.sequence_slots is said and pool.slot_range(state.slot_ids) == (1, 4)
             assert pool.slot_range(state.slot_ids.clone()) is None, "an equal tensor is another tensor: its slots are known by its values alone"
     assert RecurrentSlots(torch.zeros(1), torch.zeros(1)).slot_range(state.slot_ids) is None, "a pool no state made carries no range"
+    made = SequenceSlots.made(3, 4, "cpu")
+    assert made.ids.tolist() == [3, 4, 5, 6] and made.ids.dtype == torch.int32 and (made.first, made.count, made.written) == (3, 4, made.ids._version)
+    pool = RecurrentSlots(torch.zeros(1), torch.zeros(1), sequence_slots=made)
+    assert pool.slot_range(made.ids) == (3, 7)
+    by_hand = RecurrentSlots(torch.zeros(1), torch.zeros(1), sequence_slots=SequenceSlots(made.ids, 3, 4))
+    assert by_hand.slot_range(made.ids) is None, "a pair without the count of writes is never taken as a range"
+    for name, write in {
+        "a write of the tensor": lambda ids: ids.add_(0),
+        "a write through a view of it": lambda ids: ids[:1].fill_(3),
+    }.items():
+        fresh = SequenceSlots.made(3, 4, "cpu")
+        carried = RecurrentSlots(torch.zeros(1), torch.zeros(1), sequence_slots=fresh)
+        assert carried.slot_range(fresh.ids) == (3, 7)
+        write(fresh.ids)  # the values are as they were: what the pool sees is the count
+        assert fresh.ids.tolist() == [3, 4, 5, 6] and writes_of(fresh.ids) == fresh.written + 1, name
+        assert carried.slot_range(fresh.ids) is None, f"{name}: the tensor is no longer as the pair was made"
+    assert pool.slot_range(made.ids) == (3, 7), "a read moves no count"
+    with torch.inference_mode():
+        uncounted = SequenceSlots.made(1, 2, "cpu")  # PyTorch keeps no count for a tensor made in inference mode
+    assert uncounted.written is None and writes_of(uncounted.ids) is None
+    assert RecurrentSlots(torch.zeros(1), torch.zeros(1), sequence_slots=uncounted).slot_range(uncounted.ids) is None
 
 
 def test_a_pass_on_the_row_of_the_multiply_reads_and_writes_the_history_in_the_sessions_pool():
@@ -1752,6 +1777,7 @@ def test_a_pass_on_the_row_of_the_multiply_reads_and_writes_the_history_in_the_s
             convs.clear()  # the plan's first use is a call of the block on scratch operands: not of the pass
             passes.prefill(_prompts(2, 70))
         handed[key], sessions[key] = convs, passes
+    assert sessions[GATES].pass_plan(70)[BLOCK].history_by == "pool" and sessions[KEY].pass_plan(70)[BLOCK].history_by == "index", "each block says its way"
     g = sessions[GATES].model.geometry
     taps, channels = g.la_conv_width - 1, (2 * g.la_key_heads + g.la_value_heads) * g.la_head_dim
     layers = [i for i, kind in enumerate(g.layer_kinds) if kind == LA]
@@ -1823,13 +1849,15 @@ def test_a_call_of_the_row_of_the_multiply_leaves_the_bytes_of_the_call_that_gat
 
 def test_a_call_of_the_row_of_the_multiply_reads_nothing_of_the_slot_ids():
     """The slot ids of a call are a tensor on the device.  A call of the row hands them to the recurrence, which reads
-    them in its kernel, and reads how many there are -- the tensor's shape, which the host holds.  It does nothing
-    else with them: no cast, no use as an index, no comparison, no read of a value on the host -- seen on a tensor
-    that keeps the name of every function it is handed to, which the row below fills with its cast, its gather and
-    its scatter.  Where the row cannot take the slots as a slice -- a pool that
-    carries no range, a range of another count than the sequences of the pass, an equal tensor that is not the
-    state's own, a conv without ``final_states_out`` -- it makes the call of the row below, and leaves the same
-    history and the same codes."""
+    them in its kernel, and reads three facts the host holds: how many there are (the tensor's shape), whether
+    PyTorch counts its in-place writes, and that count.  It does nothing else with them: no cast, no use as an
+    index, no comparison, no read of a value on the host -- seen on a tensor that keeps the name of every function
+    it is handed to, which the row below fills with its cast, its gather and its scatter.  Where the row cannot take
+    the slots as a slice -- a pool that carries no range, a range of another count than the sequences of the pass,
+    an equal tensor that is not the state's own, a pair without a count of writes, the state's tensor written in
+    place behind the pair, a conv without ``final_states_out`` -- it makes the call of the row below, and leaves the
+    same history and the same codes.  The bytes do not say which way a call took, so the block does
+    (``history_by``): ``"pool"`` behind the slice, ``"index"`` behind every other way and on the row below."""
     from model_samples.blocks import DeviceFacts
     from model_samples.state import SequenceSlots
 
@@ -1838,29 +1866,40 @@ def test_a_call_of_the_row_of_the_multiply_reads_nothing_of_the_slot_ids():
     def untouched(q, k, v, g, beta, cu_seqlens, **named):  # an operation that reads none of its operands: what is seen of the slot ids is the adapter's
         return torch.zeros((q.shape[0], v.shape[1], v.shape[2]), dtype=torch.bfloat16), named["initial_state"]
 
-    def call(key, said=lambda ids: SequenceSlots(ids, 1, sequences), in_place=True):
+    def written_behind_the_pair(ids):
+        said = SequenceSlots(ids, 1, sequences, ids._version)
+        ids.add_(0)  # an in-place write that leaves the values: all the pool can see of it is the count
+        return said
+
+    def call(key, said=lambda ids: SequenceSlots(ids, 1, sequences, ids._version), in_place=True):
         model, state, first = _seeded_state(1, sequences)
         ids, seen = _watched(state.slot_ids)
         slots = dataclasses.replace(state.layers[first], sequence_slots=said(ids))
         with _the_entries_are(conv=_conv(in_place=in_place), operation=untouched, key=key, multiply=_Multiply()) as cls:
             block = cls(_row(key), model, DeviceFacts((10, 0)), {"device": "cpu"})
+            assert block.history_by is None, "no call yet"
             x, z, hidden, params = _seeded_call(block, sequences, tokens, seed=5)
             seen.clear()  # what this cell did to build the operands is not the call's
             out = block(x, z, hidden, ids, params, slots, tokens)
-        return SimpleNamespace(seen=list(seen), history=slots.conv_storage.clone(), codes=out.codes.clone())
+        return SimpleNamespace(seen=list(seen), history=slots.conv_storage.clone(), codes=out.codes.clone(), by=block.history_by)
 
     wired = call(GATES)
-    assert wired.seen == [".shape"], f"the row read, cast or indexed with the slot ids: {wired.seen}"
+    assert wired.seen == [".shape", "is_inference", "._version"], f"the row read, cast or indexed with the slot ids: {wired.seen}"
+    assert wired.by == "pool"
     below = call(KEY)
     assert below.seen[:2] == [".shape", "long"] and "__getitem__" in below.seen and "__setitem__" in below.seen, below.seen
+    assert below.by == "index"
     others = {
         "a pool that carries no range": call(GATES, said=lambda ids: None),
-        "a range of another count than the sequences of the pass": call(GATES, said=lambda ids: SequenceSlots(ids, 1, sequences - 1)),
-        "an equal tensor that is not the state's own": call(GATES, said=lambda ids: SequenceSlots(ids.clone(), 1, sequences)),
+        "a range of another count than the sequences of the pass": call(GATES, said=lambda ids: SequenceSlots(ids, 1, sequences - 1, ids._version)),
+        "an equal tensor that is not the state's own": call(GATES, said=lambda ids: SequenceSlots(ids.clone(), 1, sequences, ids._version)),
+        "a pair without a count of writes": call(GATES, said=lambda ids: SequenceSlots(ids, 1, sequences)),
+        "the state's tensor written in place behind the pair": call(GATES, said=written_behind_the_pair),
         "a conv without final_states_out": call(GATES, in_place=False),
     }
     for name, other in others.items():
-        assert other.seen[:2] == [".shape", "long"] and "__getitem__" in other.seen and "__setitem__" in other.seen, f"{name}: {other.seen}"
+        assert "long" in other.seen and "__getitem__" in other.seen and "__setitem__" in other.seen, f"{name}: {other.seen}"
+        assert other.by == "index", f"{name}: the block says its call took the history by {other.by!r}"
         assert _same(other.history, wired.history) and _same(other.codes, wired.codes), name
     assert _same(below.history, wired.history), "the history is the conv's alone: the same on the row below"
     # the watch itself: every read of a value on the host, a cast and a comparison leave a name
@@ -1880,6 +1919,124 @@ def test_a_call_of_the_row_of_the_multiply_reads_nothing_of_the_slot_ids():
         assert names and ".shape" not in names, f"{name} of a watched tensor left no name of its own: {names}"
     names.clear()
     assert probe.shape == (3,) and names == [".shape"]
+
+
+def test_slot_ids_written_in_place_are_read_by_their_values_again():
+    """The range a pool carries is true of the state's tensor as the state made it.  A tensor written in place behind
+    that -- here the slots of three sequences in the reverse order -- names its slots by its values alone: the block
+    of the row then indexes with it, as on a conv without ``final_states_out``, and leaves that call's bytes -- the
+    codes, the rows of the recurrence, the state pool and the history pool, in every slot.  Taken as the slice the
+    state made, the history of a sequence would be read from and written to another sequence's slot than the one
+    its state lives in: other bytes, and no error."""
+    from model_samples.blocks import DeviceFacts
+
+    sequences, tokens = 3, 5
+
+    def arm(in_place, reverse):
+        convs = []
+        model, state, first = _seeded_state(1, sequences)
+        if reverse:
+            state.slot_ids.copy_(torch.arange(sequences, 0, -1, dtype=torch.int32))  # the same object, other values
+        with _the_entries_are(conv=_conv(convs, in_place=in_place), operation=_recurrence(), key=GATES, multiply=_Multiply()) as cls:
+            block, outs = cls(_row(GATES), model, DeviceFacts((10, 0)), {"device": "cpu"}), []
+            for call in range(2):
+                x, z, hidden, params = _seeded_call(block, sequences, tokens, seed=11 + call)
+                out = block(x, z, hidden, state.slot_ids, params, state.layers[first], tokens)
+                outs.append((out.codes.clone(), block.rows.clone()))
+        return SimpleNamespace(convs=convs, outs=outs, pools=state.layers[first], range=state.layers[first].slot_range(state.slot_ids), by=block.history_by)
+
+    written, indexed, as_made = arm(True, True), arm(False, True), arm(True, False)
+    for mine, theirs in zip(written.outs, indexed.outs):
+        assert _same(mine[0], theirs[0]) and _same(mine[1], theirs[1]), "the codes and the rows of the recurrence of the call that indexes"
+    assert _same(written.pools.state, indexed.pools.state), "the state pool, every slot"
+    assert _same(written.pools.conv_storage, indexed.pools.conv_storage), "the history pool, every slot and column"
+    assert written.range is None and all(call["final_states_out"] is None for call in written.convs), "no slice of the pool for a tensor that was written"
+    assert written.by == "index" and as_made.by == "pool" and as_made.range == (1, sequences + 1)
+    assert all(call["final_states_out"] is not None for call in as_made.convs)
+    # the values matter: the same rows on the slots in the state's own order leave another history pool
+    assert not _same(written.pools.conv_storage, as_made.pools.conv_storage) and not _same(written.pools.state, as_made.pools.state)
+
+
+def _writes_of_the_adapter(call):
+    """``call()`` under a mode of PyTorch that sees every operation it dispatches.  Kept are the operations that WRITE
+    values -- one that returns a tensor on memory none of its operands has (a copy, a cast, a gather, a fill, an
+    ``arange``), other than an allocation left unwritten, or one that writes into an operand -- and that a statement of
+    the adapter issued (``providers/fe.py``, ``providers/fe_graph.py``): on a device each is a launch of PyTorch's.
+    What a stand-in of an entry does inside itself is the entry's, not the adapter's.  -> ``[(operation, the adapter's
+    function)]`` in call order."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    seen, library = [], str(Path(torch.__file__).resolve().parent)
+
+    def blocks(values):
+        found = set()
+        for value in values:
+            if isinstance(value, torch.Tensor):
+                found.add(value.untyped_storage()._cdata)
+            elif isinstance(value, (list, tuple)):
+                found |= blocks(value)
+        return found
+
+    class Writes(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            name = func._schema.name.split("::")[-1]
+            fresh = blocks((out,)) - blocks((*args, *(kwargs or {}).values()))
+            if func._schema.is_mutable or (fresh and not name.startswith(("empty", "new_empty"))):
+                frame = sys._getframe(1)
+                while frame is not None and str(Path(frame.f_code.co_filename).resolve()).startswith(library):
+                    frame = frame.f_back  # PyTorch's own Python in front of the statement that asked
+                file = Path(frame.f_code.co_filename)
+                if file.parent.name == "providers" and file.name in ("fe.py", "fe_graph.py"):
+                    seen.append((name, frame.f_code.co_name))
+            return out
+
+    with Writes():
+        call()
+    return seen
+
+
+@pytest.mark.parametrize("kind", sorted(STATES))
+def test_a_call_of_the_row_of_the_multiply_writes_values_in_two_statements_of_its_own(kind):
+    """The launches of PyTorch's a call of the row makes with its OWN statements, counted on the host as the operations
+    that write values: two -- the copy of the rows of the pass and the copy of the history that is the conv's initial
+    state, both in front of the conv --, and one more at a block's first call for a pass size, which makes
+    ``cu_seqlens``.  The same call with the three statements of the block it extends makes eight: the cast of the
+    slot ids, the copy of the rows, the gather, the copy of the gathered history, the scatter, the two copies of the
+    logits and ``cu_seqlens``.  Six fewer.  Where the row cannot take the history as a slice it makes five in its conv
+    statement, the three of the cast, the gather and the scatter back.  The conv stand-in returns its rows in
+    channel-last storage here, as the installed conv does, so the block's view of them is no copy; what the conv
+    operation launches inside itself is not counted here."""
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import fe
+
+    tokens_a_sequence, sequences, tokens = STATES[kind], 3, 5
+
+    def channel_last(out, history):  # [sequences, channels, tokens] over rows stored token by token, as the installed conv returns them
+        return out.transpose(1, 2).contiguous().transpose(1, 2), history
+
+    def counts(statements_of=None, in_place=True):
+        model, state, first = _seeded_state(tokens_a_sequence, sequences)
+        handed = (state.layers if tokens_a_sequence == 1 else state.prompt_layers())[first]
+        with _the_entries_are(conv=_conv(spoil=channel_last, in_place=in_place), operation=_recurrence(), key=GATES, multiply=_Multiply()) as cls:
+            if statements_of is not None:
+                cls = type("WithTheStatementsBelow", (cls,), {name: getattr(statements_of, name) for name in ("_conv_rows", "_gate_operands", "_cu_seqlens")})
+            block, made = cls(_row(GATES), model, DeviceFacts((10, 0)), {"device": "cpu"}), []
+            for call in range(2):  # the first call of a block for a pass size, then a later one
+                x, z, hidden, params = _seeded_call(block, sequences, tokens, seed=11 + call)
+                made.append(_writes_of_the_adapter(lambda: block(x, z, hidden, state.slot_ids, params, handed, tokens)))
+        return [collections.Counter(function for _, function in writes) for writes in made], made, block.history_by
+
+    (first, later), made, by = counts()
+    assert by == "pool"
+    assert later == {"_conv_rows": 2}, f"a call of the row writes values in two statements of its own: {made[1]}"
+    assert first == {"_conv_rows": 2, "_cu_seqlens": 1}, f"and makes cu_seqlens at its first call for a pass size: {made[0]}"
+    (first, later), made, by = counts(statements_of=fe.GdnPromptEntriesBlock)
+    assert by == "index"
+    assert first == later == {"_conv_rows": 5, "_gate_operands": 2, "_cu_seqlens": 1}, f"the statements of the block it extends: {made[1]}"
+    (first, later), made, by = counts(in_place=False)
+    assert by == "index"
+    assert later == {"_conv_rows": 5}, f"a conv without final_states_out: the cast, the gather and the scatter are back: {made[1]}"
 
 
 def test_the_row_of_the_multiply_makes_cu_seqlens_once_and_hands_the_logits_where_the_multiply_wrote_them(monkeypatch):

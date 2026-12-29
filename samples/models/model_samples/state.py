@@ -638,17 +638,38 @@ class TokenSlots:
         return ()  # a table: no call writes it
 
 
+def writes_of(tensor) -> Optional[int]:
+    """How often ``tensor`` has been written in place, as PyTorch counts it for every tensor (its version counter): an
+    integer the host holds, so asking reads no value and nothing of the device.  A write through a view of the
+    tensor counts as well.  ``None`` for a tensor PyTorch keeps no count for, one made in inference mode."""
+    return None if tensor.is_inference() else tensor._version
+
+
 class SequenceSlots(NamedTuple):
     """The plain slots of a state's sequences, said twice: ``ids``, the device tensor a decode step and a prompt pass are
     handed (``DecodeState.slot_ids``), and the same slots as HOST integers -- sequence ``i`` owns slot ``first + i``,
     ``count`` sequences, so the slots are the range ``first`` to ``first + count - 1`` of a pool.  Both are made in one
-    place, where the state makes the tensor, and the pools of the state carry the pair to the blocks
-    (``RecurrentSlots.sequence_slots``): a block that takes the slots of a pass as ONE slice of a pool reads these
-    integers and never a value of the tensor, which would be a read of the device in every call."""
+    place (``made``: the tensor and the integers from the same two numbers), and the pools of the state carry the pair
+    to the blocks (``RecurrentSlots.sequence_slots``): a block that takes the slots of a pass as ONE slice of a pool
+    reads these integers and never a value of the tensor, which would be a read of the device in every call.
+
+    What ties the integers to the tensor's VALUES from then on is ``written``: the count of in-place writes of ``ids``
+    (``writes_of``) as it stood where the pair was made.  Nothing in this package writes the tensor; a pool answers
+    with the range only while that count has not moved (``RecurrentSlots.slot_range``), so a tensor that was written
+    behind the pair is one whose slots are known by its values alone.  A pair put together by hand states its own
+    ``written`` and, with it, that its tensor holds the range in order; one without (``None``, also what a tensor
+    made in inference mode gives) is never taken as a range."""
 
     ids: torch.Tensor
     first: int
     count: int
+    written: Optional[int] = None
+
+    @classmethod
+    def made(cls, first: int, count: int, device) -> "SequenceSlots":
+        """The slots ``first`` to ``first + count - 1`` on ``device``: the int32 tensor and the same two integers."""
+        ids = torch.arange(first, first + count, dtype=torch.int32, device=device)
+        return cls(ids, first, count, writes_of(ids))
 
 
 @dataclass
@@ -675,11 +696,13 @@ class RecurrentSlots:
     def slot_range(self, slot_ids) -> Optional[tuple]:
         """``(first, stop)``, host integers, where ``slot_ids`` is the tensor the state made for the sequences of these
         pools: the slots it names are then ``first`` to ``stop - 1``, one a sequence in sequence order, and a block may
-        take them as the slice ``first : stop`` of a pool.  ``None`` for any other tensor, and on a pool that carries no
-        range: its slots are then known by its values alone, and a block indexes with it.  Decided by the identity
-        of the tensor object: no value of ``slot_ids`` is read, on the host or on the device."""
+        take them as the slice ``first : stop`` of a pool.  ``None`` for any other tensor, on a pool that carries no
+        range, and for the state's tensor once it has been written in place (or where nothing counts its writes): its
+        slots are then known by its values alone, and a block indexes with it.  Decided by the identity of the
+        tensor object and its count of in-place writes (``writes_of``), two facts the host holds: no value of
+        ``slot_ids`` is read, on the host or on the device."""
         known = self.sequence_slots
-        if known is None or slot_ids is not known.ids:
+        if known is None or slot_ids is not known.ids or known.written is None or writes_of(slot_ids) != known.written:
             return None
         return known.first, known.first + known.count
 
@@ -752,10 +775,11 @@ class DecodeState:
             width, theta = shapes["rotary"]
             cos_sin = PageTable.rotary(self.capacity, width, theta, self.device)
             self.table = PageTable.build(self.sequences, self.tokens, self.capacity, page, pages, cos_sin, self.device, max_model_len)
-        self.slot_ids = torch.arange(1, sequences + 1, dtype=torch.int32, device=self.device)
-        #: the same slots as host integers, made beside the tensor: what the pools of the linear-attention layers carry to a
-        #: block of a prompt pass, which then takes the slots of the pass as one slice and reads nothing of the tensor
-        self.sequence_slots = SequenceSlots(self.slot_ids, 1, self.sequences)
+        #: the slots of the sequences, said twice in one place: the tensor and the same slots as host integers -- what the pools
+        #: of the linear-attention layers carry to a block of a prompt pass, which then takes the slots of the pass as one
+        #: slice and reads nothing of the tensor.  The tensor is never written: a pool answers for it only as it was made
+        self.sequence_slots = SequenceSlots.made(1, self.sequences, self.device)
+        self.slot_ids = self.sequence_slots.ids
         #: the slot table of a step of several tokens per sequence; a decode step takes ``slot_ids``
         self.slots: Optional[TokenSlots] = TokenSlots.build(self.sequences, self.tokens, self.device) if self.tokens > 1 else None
         taps, channels = shapes["conv"]

@@ -650,7 +650,7 @@ def test_the_gated_lines_of_an_accept_cell_of_the_row_above():
     fields = dict(
         deadline=1, package_root="", cudnn_file="", models="", whole_run=True, sequences=2, cases=[[33]], layers=LAYERS, block=BLOCK, byte_lines=BYTE_LINES
     )
-    for program in (ACCEPT_PROGRAM, REJECT_PROGRAM, BAND_PROGRAM):
+    for program in (ACCEPT_PROGRAM, REJECT_PROGRAM, BAND_PROGRAM, STATEMENTS_PROGRAM):
         for row in (KEY, GATES):
             compile(program.format(row=row, **fields), "<the program of a cell>", "exec")
 
@@ -668,7 +668,7 @@ REAL, INDEXED, kept, indexed = CLS.__call__, BELOW._conv_rows, [], []
 
 def keeping(self, *operands):
     out = REAL(self, *operands)
-    kept.append((out.codes.clone(), self.rows.clone()))
+    kept.append((out.codes.clone(), self.rows.clone(), self.history_by))  # and how the block says this call took the history
     return out
 
 
@@ -711,7 +711,10 @@ for calls in CASES:
     finally:
         for name in STATEMENTS:
             setattr(CLS, name, OWN[name])
-    routes = by_index == 0 and by_index_below == len(returned_below) == len(returned) > 0
+    said, said_below = sorted({{str(mine[2]) for mine in returned}}), sorted({{str(theirs[2]) for theirs in returned_below}})
+    if (said, said_below) != (["pool"], ["index"]):  # the bytes are the same either way: the block's own word is what a timed run reads
+        say(f"[layer] the block says its calls took the history by {{said}} and, with the statements below, by {{said_below}}: expected pool and index")
+    routes = (said, said_below) == (["pool"], ["index"]) and by_index == 0 and by_index_below == len(returned_below) == len(returned) > 0
     codes = routes and all(same(mine[0], theirs[0]) for mine, theirs in zip(returned, returned_below))
     rows = routes and all(same(mine[1], theirs[1]) for mine, theirs in zip(returned, returned_below))
     left = len(pools) == len(pools_below) > 0 and all(same(mine, theirs) for mine, theirs in zip(pools, pools_below))
@@ -734,7 +737,8 @@ def test_the_statements_of_the_row_above_leave_the_bytes_of_the_blocks_below(seq
     replaced by the ones of the block it extends -- two copies of the logits, a ``cu_seqlens`` a call, the cast of the
     slot ids, the gather and the scatter of the history -- leave the same bytes: the codes and the recurrence's rows
     of every call of the block, the state pool and the history pool of every linear-attention layer in every slot, and
-    the first new ids.  Every call of the row took the slice; every call of the replaced statements indexed.  At one
+    the first new ids.  Every call of the row took the slice; every call of the replaced statements indexed -- counted,
+    and as the block itself says of each call (``history_by``).  At one
     sequence: a pass of two rows, where the multiply releases its dependents at its entry, and one of 65.  At four
     sequences: a prompt in two calls, the second pass on the history the first left in the pool."""
     out = _run(STATEMENTS_PROGRAM, sequences, cases, "its statements against the block's below", GATES)

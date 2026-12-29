@@ -2723,21 +2723,28 @@ row above with these changes; every other call of it is that row's:
 * **the history** is read and written where the session keeps it. The slots of the sequences are a range, and the
   state says so where it makes the slot ids: the tensor, and the same slots as host integers (`state.SequenceSlots`),
   which the pool of every linear-attention layer carries to the block. The block is handed the session's tensor,
-  finds the range by the identity of that tensor -- it reads no value of it, on the host or on the device -- and
-  takes the histories of the pass as ONE slice of the pool. A contiguous copy of the slice is the conv's initial
-  state, and the slice itself is where the conv writes the history behind the pass (its keyword
+  finds the range by the identity of that tensor and by its count of in-place writes, which must stand as it stood
+  where the state made the pair -- two facts the host holds: it reads no value of the tensor, on the host or on
+  the device -- and takes the histories of the pass as ONE slice of the pool. A contiguous copy of the slice is the
+  conv's initial state, and the slice itself is where the conv writes the history behind the pass (its keyword
   `final_states_out`; the two may not share memory, which is why the copy stays). In a run with draft tokens the
   pool holds more columns a slot than a pass moves on; the slice keeps the pool's slot pitch and the other columns
   are not written. The bytes are those of the row above's gather and scatter in every slot and column
   (`test_a_call_of_the_row_of_the_multiply_leaves_the_bytes_of_the_call_that_gathers_and_scatters`). With slot ids
-  that are not the session's own tensor, and on an installed package whose conv has no `final_states_out`, the
-  block makes the row above's statements: the cast, the gather and the scatter.
+  that are not the session's own tensor, with that tensor once it has been written in place (its slots are then
+  known by its values alone), and on an installed package whose conv has no `final_states_out`, the block makes
+  the row above's statements: the cast, the gather and the scatter. The bytes are the same either way, so the
+  block says which way its last call took the history (`history_by`: `"pool"` or `"index"`): a run that times or
+  counts a call of this row reads it first.
 
 A call of the row so does without six launches of the row above: the cast of the slot ids, the gather and the
 scatter of the history, the two copies of the logits and `cu_seqlens`. Launches of PyTorch's are left only in front
-of the multiply: the copy of the pass's rows, the copy of the history that is the conv's initial state, and those
-the conv's operation makes itself around its kernels, the copy of the history it leaves into the pool among them.
-Which launches the conv makes is its own choice for the call, so the count of a call is a traced call's.
+of the multiply: two statements of the block -- the copy of the pass's rows and the copy of the history that is the
+conv's initial state -- and those the conv's operation makes itself around its kernels, the copy of the history it
+leaves into the pool among them. The block's two, against eight with the row above's statements, are counted on the
+host as the operations of a call that write values
+(`test_a_call_of_the_row_of_the_multiply_writes_values_in_two_statements_of_its_own`); which launches the conv makes
+is its own choice for the call. The count of record is the launches of a traced call on a GPU.
 
 **What orders the launches of a call.** Each launch's own wait; no launch of PyTorch's stands between the multiply
 and the recurrence, so nothing but those waits orders them:
@@ -2746,8 +2753,8 @@ and the recurrence, so nothing but those waits orders them:
 |---|---|---|
 | the launches of PyTorch's and the conv's kernels, in call order | each when the launch in front of it has ended: none carries the dependent-launch attribute, none releases its dependents | each the result of the one in front |
 | the bf16 multiply | where the package launches it as a dependent, when the launch in front releases it or ends -- the conv's copy of the history, which releases nothing: when it has ended. It waits in front of its first read | the normed rows of the pass, written in front of the block |
-| the recurrence's first launch (the L2 norm of the queries and keys) | when the multiply releases its dependents: at the multiply's entry in a pass of few rows (its engine's choice; 64 rows at most on some GPU classes), at its end otherwise. Its first statement is its wait, which returns when the multiply has ended | the conv's rows -- not what the multiply writes |
-| the recurrence's set-up launch, then its kernel | each waits, in front of its first read of memory, for the launch directly in front of it; none releases its dependents | the kernel reads the logits behind its wait: the set-up launch has ended, so the first launch has, so the multiply has -- its rows are complete |
+| the recurrence's first launch (the L2 norm of the queries and keys) | when the multiply releases its dependents: at the multiply's entry in a pass of few rows (its engine's choice; 64 rows at most on some GPU classes), at its end otherwise. Its first statement is its wait, which returns when the multiply has ended. The multiply allocates its tensor memory behind that release; this launch allocates no tensor memory, no shared memory and no barrier, so while it waits it holds nothing the multiply still needs | the conv's rows -- not what the multiply writes |
+| the recurrence's set-up launch, then its kernel | each waits, in front of its first read of memory, for the launch directly in front of it; none releases its dependents, and neither does the first launch, so none starts before the multiply has ended | the kernel reads the logits behind its wait: the set-up launch has ended, so the first launch has, so the multiply has -- its rows are complete |
 | the gated norm + quantise | when the recurrence has ended: it carries no attribute | the rows the recurrence returned |
 
 The band of the row is the row above's (`gdn_prompt_entries`), part by part. The line `gate values` holds the

@@ -72,7 +72,7 @@ _READ_ONCE: dict = {}
 
 def _read_once(what, read):
     """``read()`` at the first question for ``what`` in this process, and that answer at every later one: the installed
-    package does not change under a run, and reading a signature costs a call of a block more than it launches."""
+    package does not change under a run."""
     if what not in _READ_ONCE:
         _READ_ONCE[what] = read()
     return _READ_ONCE[what]
@@ -492,7 +492,9 @@ class GdnPromptGraphGatesBlock(GdnPromptEntriesBlock):
     #: are its own choice for the call (the copy of the history it leaves into the pool among them).  A call
     #: makes no cast of the slot ids, no gather and no scatter of the history, no copy of a logit and no
     #: ``cu_seqlens``; with other slot ids than the session's own, or a conv without ``final_states_out``, the cast, the
-    #: gather and the scatter are back (``_conv_rows``).  No multiply of a library is left in a call
+    #: gather and the scatter are back (``_conv_rows``), and ``history_by`` of the block reads ``"index"`` where it reads
+    #: ``"pool"`` otherwise.  Two of those launches are statements of this block, the others the conv operation's;
+    #: the count of record is a traced call's.  No multiply of a library is left in a call
     kernels = (
         Kernel("causal_conv1d", "cuDNN FE", "engine"),
         Kernel("gdn_forward", "cuDNN FE", "engine"),
@@ -572,7 +574,8 @@ class GdnPromptGraphGatesBlock(GdnPromptEntriesBlock):
     def _conv_rows(self, x, slot_ids, p, slots, sequences: int, tokens: int):
         """The conv of every token of the pass in one call, as the block this one extends makes it, with the history
         read and written where the session keeps it.  The slots of the pass are the range the state made them
-        (``slots.slot_range``: host integers, found by the identity of ``slot_ids`` -- no value of it is read), so the
+        (``slots.slot_range``: host integers, found by the identity of ``slot_ids`` and its count of in-place writes --
+        no value of it is read), so the
         histories of the pass are ONE slice of the pool, ``[sequences, channels, taps]`` as the conv reads a history
         once its last two axes are exchanged.  The initial state is a contiguous copy of that slice -- the conv
         declines an initial state that shares memory with where it writes the history it leaves -- and the slice
@@ -581,13 +584,15 @@ class GdnPromptGraphGatesBlock(GdnPromptEntriesBlock):
         The same bytes as the gather and the scatter of the block above leave, in every slot and column, without the
         cast of the slot ids, the gather and the scatter.
 
-        With slot ids other than the tensor the state made, on a pool no state made, with a range of another count
-        than the sequences of the pass, or with an installed conv that has no ``final_states_out``: the statements of
-        the block above."""
+        With slot ids other than the tensor the state made, with that tensor once it has been written in place, on a
+        pool no state made, with a range of another count than the sequences of the pass, or with an installed conv
+        that has no ``final_states_out``: the statements of the block above.  The bytes are the same either way, so
+        the call says which it took: ``history_by`` is ``"pool"`` behind this form and ``"index"`` behind those."""
         conv = self._causal_conv()
         span = slots.slot_range(slot_ids)
         if span is None or span[1] - span[0] != sequences or not _takes(conv, "final_states_out"):
             return super()._conv_rows(x, slot_ids, p, slots, sequences, tokens)
+        self.history_by = "pool"
         first, stop = span
         rows = x.unflatten(0, (sequences, tokens)).contiguous()
         weight = p.conv_weight if p.conv_weight.is_contiguous() else p.conv_weight.contiguous()

@@ -1228,13 +1228,26 @@ The recurrence of a linear-attention layer of a pass runs on cuDNN Frontend's pu
   pool finds the range by the identity of the tensor it is handed. A read of a value of that tensor is a read of the
   device in every call. Detector: `test_a_call_of_the_row_of_the_multiply_reads_nothing_of_the_slot_ids`, on a
   tensor that keeps the name of every function it is handed to.
+- The identity of a tensor says nothing of its values. A host fact that stands for them is made WITH the tensor,
+  from the same numbers (`SequenceSlots.made`), and carries the tensor's count of in-place writes; it holds only
+  while that count stands (`RecurrentSlots.slot_range`), and a pair without one is never taken. Detector:
+  `test_slot_ids_written_in_place_are_read_by_their_values_again`.
+- Two ways through a block that leave the same bytes are told apart by the block's own word, never by its results:
+  `history_by` says how the last call took the history. A run that times or counts a call of such a row asserts
+  that word before it reads a figure; a silent way back otherwise reads as "no gain".
+- A count of launches in a text is held by a cell, or the text says whose count it is. The row's own statements are
+  counted on the host as the operations that write values
+  (`test_a_call_of_the_row_of_the_multiply_writes_values_in_two_statements_of_its_own`); what an operation
+  launches inside itself is its source's, and a traced call's on a GPU.
 - A slice that replaces a gather and a scatter is held to their bytes in every slot and column, the null slot
   included, on a state of one token per sequence AND on one of several, whose pool has more columns a slot than a
   pass moves on. Keep the indexed statements for what the slice cannot serve (other slot ids, a package without the
   keyword) and test each of those ways in.
 - Where a launch of PyTorch's between two kernels goes, the order it gave is the kernels' own waits from then on:
   write down, launch by launch, what each waits for and when each releases its dependents (`providers/fe.py`,
-  "Launch order of a call of that row") before the statement is taken out.
+  "Launch order of a call of that row") before the statement is taken out. For a launch that becomes the direct
+  dependent of a kernel that releases at its entry, also write down what it holds while it waits: tensor memory
+  taken in front of its wait can keep the kernel in front, which allocates behind its release, from ever ending.
 - A probe that builds a second block of a row checks it for the plan's pass as the plan checked the first
   (`check_support`): what a block of no plan refuses is otherwise read as the probe's answer. Detector:
   `test_a_row_of_the_multiply_whose_form_the_operation_declines_is_a_skip_at_its_first_use`.
