@@ -84,6 +84,15 @@ compute_capability_8() {
     return major == 8;
 }
 
+void
+skip_without_kernel_cache() {
+#if (CUDNN_VERSION < 90500)
+    SKIP("a kernel cache for an operation graph requires cuDNN >= 9.5 headers");
+#else
+    if (fe::detail::get_backend_version() < 90500) SKIP("a kernel cache for an operation graph requires cuDNN >= 9.5");
+#endif
+}
+
 bool
 native_slice() {
     return fe::detail::get_backend_version() >= 92200 && fe::detail::get_compiled_version() >= 92200;
@@ -218,7 +227,9 @@ TEST_CASE("Graph copies that share an INT32 convolution lower independently", "[
     lower(lone_first ? fused : lone, data.handle);
     std::unordered_map<int64_t, void *> const inputs{{X->get_uid(), data.dx.ptr}, {W->get_uid(), data.dw.ptr}};
     CHECK(check_heuristics(lone, data.handle, inputs, {{Y, data.reference(0)}}) > 0);
-    CHECK(check_heuristics(fused, data.handle, inputs, {{Y, data.reference(0)}, {Z, data.reference(0, 2)}}) > 0);
+    int const ran = check_heuristics(fused, data.handle, inputs, {{Y, data.reference(0)}, {Z, data.reference(0, 2)}});
+    if (ran == 0 && fe::detail::get_backend_version() < 90100) SKIP("cuDNN 9.0 has no plan for the second graph");
+    CHECK(ran > 0);
 }
 
 // Engine 71 refuses integer scalars, engines 0 and 28 misread float ones.
@@ -241,12 +252,14 @@ TEST_CASE("An INT32 convolution is exact on every engine created by id", "[conv]
     }
     std::unordered_map<int64_t, void *> const inputs{{X->get_uid(), data.dx.ptr}, {W->get_uid(), data.dw.ptr}};
     CHECK(check_plans(graph, data.handle, inputs, {{Y, data.reference(0)}}) > 0);
-    if (compute_capability_8()) CHECK(engine_71);
+    if (compute_capability_8() && fe::detail::get_backend_version() >= 90300) CHECK(engine_71);
 }
 
 // Engine 71 can be the only one that accepts this graph, and it needs float scalars.
 TEST_CASE("INT32 convolution with dynamic shapes is exact on every plan", "[conv][int32]") {
     skip_without_gpu();
+    skip_without_kernel_cache();
+    if (fe::detail::get_backend_version() < 91000) SKIP("cuDNN before 9.10 has no correct plan for this graph");
     if (!compute_capability_8()) SKIP("dynamic shapes were tried on compute capability 8.x only");
     Data data;
     fe::graph::Graph graph;
@@ -262,6 +275,7 @@ TEST_CASE("INT32 convolution with dynamic shapes is exact on every plan", "[conv
 // deserialize() restores the setting for dynamic shapes in the context only, so cuDNN gets a graph with fixed shapes.
 TEST_CASE("INT32 convolution reloaded from a graph with dynamic shapes is exact on every plan", "[conv][int32]") {
     skip_without_gpu();
+    skip_without_kernel_cache();
     Data data;
     fe::graph::Graph graph;
     set_types(graph);
