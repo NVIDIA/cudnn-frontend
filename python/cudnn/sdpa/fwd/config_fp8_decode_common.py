@@ -25,3 +25,5 @@ class TemplateParamsDecode(TemplateParams):
     # CTAs per SM the 32-column swap-AB unit is built for (d128_wide_resident_ctas): 1 = the whole SM and a deeper K / V ring;
     # 0 = the tile's default.
     decode_resident_ctas: int = 0
+    # 1 = the 64-row swap-AB body's CTAs are persistent and take further units from cluster launch control; 0 = one CTA per unit.
+    decode_persist: int = 0

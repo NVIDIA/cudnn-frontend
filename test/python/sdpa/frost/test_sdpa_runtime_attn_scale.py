@@ -507,6 +507,8 @@ def test_device_resident_scale_rows():
     assert rows["sdpa_fwd_sm107_d256_lookahead"].capabilities.device_scale
     assert rows["sdpa_fwd_sm107_shared_single_q"].capabilities.device_scale
     assert not rows["sdpa_fwd_sm107_bi"].capabilities.device_scale
+    assert rows["sdpa_fwd_sm107_shared_d256_lookahead"].capabilities.device_scale
+    assert not rows["sdpa_fwd_sm107_bi_lookahead"].capabilities.device_scale
     # The batch-invariant placement derived from the lookahead row keeps a build-time scale.
     bi_lookahead = rows["sdpa_fwd_sm100_bi_lookahead"].capabilities
     assert not bi_lookahead.device_scale
@@ -535,6 +537,8 @@ PAGED_ROWS = {
     "sdpa_fwd_sm107_d128_multi_q": ((107,), 128, "sdpa-fwd-sm107-multi-q", ("decode", "mtp", "prefill"), False),
     # The SM100 D128 single-Q body as Rubin loads it for paged MTP.
     "sdpa_fwd_sm107_shared_single_q": ((107,), 128, "sdpa-fwd-sm107-shared-single-q", ("mtp",), False),
+    # The SM100 D256 lookahead body as Rubin loads it for paged THD prefill.
+    "sdpa_fwd_sm107_shared_d256_lookahead": ((107,), 256, "sdpa-fwd-sm107-shared-d256-lookahead", ("prefill", "mtp"), False),
 }
 
 
@@ -704,6 +708,8 @@ def test_paged_thd_device_scale(row, case_id):
         ("sdpa_fwd_sm107_d128_multi_q", "mtp", -(128**-0.5)),
         ("sdpa_fwd_sm107_d128_multi_q", "prefill", 0.0),
         ("sdpa_fwd_sm107_shared_single_q", "mtp", -(128**-0.5)),
+        ("sdpa_fwd_sm107_shared_d256_lookahead", "mtp", -0.0625),
+        ("sdpa_fwd_sm107_shared_d256_lookahead", "prefill", 0.0),
     ],
     ids=[
         "single_q-decode-negative",
@@ -717,6 +723,8 @@ def test_paged_thd_device_scale(row, case_id):
         "sm107-multi_q-mtp-negative",
         "sm107-multi_q-prefill-zero",
         "sm107-shared-single_q-mtp-negative",
+        "sm107-shared-lookahead-mtp-negative",
+        "sm107-shared-lookahead-prefill-zero",
     ],
 )
 def test_paged_thd_device_scale_determinism(row, case_id, scale):
@@ -935,3 +943,38 @@ def test_cc103_runtime_scale_is_admitted_and_placed(engine, d, behind_backend):
     assert mismatch(spec.capabilities, facts) is None, f"{engine} on cc 10.3"
     if behind_backend:
         assert place(spec, facts) == TRAIL, f"{engine} on cc 10.3"
+
+
+@requires_dsl
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "engine, d, paged",
+    [
+        ("sdpa_fwd_sm100_d128_multi_q", 128, False),
+        ("sdpa_fwd_sm100_d256_lookahead", 256, False),
+        ("sdpa_fwd_sm100_d128_single_q", 128, True),
+        ("sdpa_fwd_sm100_d128_single_q", 64, True),
+    ],
+)
+def test_cc103_device_scale_leads_the_backend(engine, d, paged):
+    """On cc 10.3 a device-resident attn_scale (sign unknown while planning) puts the rows that read it ahead of the backend,
+    whose ragged prefill engine is wrong for a value of zero or below; the same rows keep trailing a host runtime scale."""
+    import copy
+
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch
+    from cudnn.sdpa.fwd.placement import LEAD, place
+
+    if _SM not in (100, 103, 107):
+        pytest.skip("the device-scale rows are SM100 / SM103")
+    if paged:
+        g = _PagedThd(*PAGED_CASES["decode"], d=d).graph()[0]
+    else:
+        g = _Thd(d, False).graph(None, None, device=True)[0]
+    g.validate()
+    g.build_operation_graph()
+    facts = copy.copy(ga.analyze(g))
+    object.__setattr__(facts, "device_cc", (10, 3))
+    spec = next(s for s in ENGINE_SPECS if s.name == engine)
+    assert ga.device_scale(facts) and mismatch(spec.capabilities, facts) is None, f"{engine} d{d} on cc 10.3"
+    assert place(spec, facts) == LEAD, f"{engine} d{d} on cc 10.3"
