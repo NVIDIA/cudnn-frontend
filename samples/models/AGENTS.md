@@ -559,6 +559,11 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
 - A kernel breaks exact rounding ties its own way (its reciprocal); the twin of such a kernel keeps a bracket. An fp32 sum
   over thousands of products has no bracket: its contract is an interval (fp64 chain with a propagated error bound, terms
   taken from the entry's own suite and held to it by a host test).
+- A twin that returns ONE code of a bracket fails a correct kernel on its ties: a cosine of dequantised rows against
+  that code falls with every tie the kernel rounded the other way, and a row with enough of them is under the bar. Read
+  the bar through the twin's own bracket -- the second code under the twin's block scale, formed without the kernel's
+  output -- and print how many codes were read so; never lower the bar. Detector:
+  `test_the_cosine_of_the_gate_up_reads_the_twins_bracket_at_a_tie` (`test_model_samples_prompt_mlp_head.py`).
 - Fix a rule for codes down to its operation (divide by a scale vs multiply by its reciprocal), name it in the docstring,
   and test it with an element that tells the two apart.
 
@@ -1062,7 +1067,11 @@ rule (`fe.SOURCE_FILES`); an override by key takes the row of the run's stack wh
   step or of its pass size: the hook that judged the call drops it (`release` of the twin, `tie_out._release`), or
   it stays allocated once for every pass size a prompt was fed in. Detector:
   `test_a_judged_call_leaves_no_bracket_of_the_norm_allocated` (`test_model_samples_prompt_norm.py`), on weak
-  references to the tensors the twin formed.
+  references to the tensors the twin formed. What a twin keeps for a bar of a pass is no other case: the second
+  codes of the gate / up's bracket, a byte an element, stayed with the twin behind the comparison, and the cells of
+  the bracket read them there, so none could fail on it. Read such a tensor where the comparison is handed it.
+  Detector: `test_a_judged_call_leaves_no_second_code_of_the_gate_up_allocated`
+  (`test_model_samples_prompt_mlp_head.py`).
 - When a figure moves, read every passage that states it, in every text, and reword the dated ones as sentences of
   their day.
 
