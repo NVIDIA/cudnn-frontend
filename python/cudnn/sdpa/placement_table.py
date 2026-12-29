@@ -952,6 +952,14 @@ TRANSFER_RETAINED: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
         "ge", 35.357, "sm80_paged_d256_v7_pcie_20261118", "cost", ("ge", 6.5, "q")
     ),
+    # sm90_d128_window_q1_20261228 (H200 bf16 only) replaced this; f16 (DTYPE_TRANSFERS) borrowed it.
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", False): Entry(
+        "le", 6.161, "sm90_paged_window_mtp_gaps_20261121", "rows"
+    ),
+    # sm107_d128_q1_window_mtp_verify_20261228 (Rubin bf16 only) replaced this; f16 (DTYPE_TRANSFERS) borrowed it.
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", True): Entry(
+        "ge", 5.292, "sm107_d128_window_mtp_verify_20261118", "tiles"
+    ),
 }
 """Base-part classes whose transfer borrowers (a part transfer or a dtype transfer) keep the entry they were validated with, after a
 later study timed on the base part alone replaced it there."""
@@ -1672,12 +1680,18 @@ TABLE: Dict[Tuple, Entry] = {
     # study sm107_d128_window_mtp_verify_20261118 (Rubin, cuDNN 9.30.0.8; windowed paged d128 spec-decode verify priced at the 104th
     # commit's split; 1200 train cells at groups 2-16, windows 128-2048; 84 holdout cells at fresh head pairs and windows 256 / 1024, scored
     # once): groups the row packs whole lead from 2^10.8 query rows on the tile (holdout 0.733) and 2^5.3 parallel tiles off it (0.271).
-    # Partial packs keep the backend; the MTP twin failed its holdout (1.557), so the 91st commit's MTP entries stay
+    # Partial packs keep the backend; the MTP twin failed its holdout (1.557), so the 91st commit's MTP entries stay.
+    # study sm107_d128_q1_window_mtp_verify_20261228 (208-SM Rubin, cuDNN 9.30.0.38 fit, 9.29.0.40 scored; 9.24 builds no backend plan here; paged
+    # d128 GQA windowed verify and MTP, page 16, groups that divide the tile, windows 128-2048; 160 train cells per family, 32-cell holdouts at
+    # fresh head pairs, then 48 more at groups 3 / 5 / 6 / 7, scored once per backend): verify off the tile leads (holdout 0.82-0.87 of
+    # the old default, worst 1.31) and so does MTP off the tile (0.75-0.78, worst 1.01). Verify on the tile keeps the older entry: a
+    # group-6 cell (8 x 24/4 heads, 8 rows, 128k keys, window 512) runs FROST 1.39x the backend. The MTP on-tile side and the dense
+    # single-row decode family failed or had no changed holdout cell and get no entry.
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", False): Entry(
         "ge", 10.792, "sm107_d128_window_mtp_verify_20261118", "rows"
     ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", True): Entry(
-        "ge", 5.292, "sm107_d128_window_mtp_verify_20261118", "tiles"
+        "always", None, "sm107_d128_q1_window_mtp_verify_20261228"
     ),
     # study rubin_paged_thd_pack_v4_20261202 (208-SM Rubin, cuDNN 9.30.0.17; the inference benchmark's paged context graph (THD Q, keyed
     # `prefill_thd`; dense-Q prefill and verify keep the `prefill` entries),
@@ -1741,11 +1755,9 @@ TABLE: Dict[Tuple, Entry] = {
         "le", 5.5, "sm107_window_gaps_20261118", "q"
     ),
     # (128, 128) mtp paged window gqa on the tile: retired; the SM107 hand rule decides it (sm107_d128_window_mtp_v4_20261118).
-    # (128, 128) mtp paged window gqa off the tile: study sm107_d128_window_whole_pack_20261205 (Rubin 204 SMs, cuDNN 9.30.0.21; every
-    # GQA group packed whole; 960 train cells at groups 2-16, windows 128-2048; 100 holdout cells at fresh head pairs and windows 256 /
-    # 768 / 1536, scored once): 8 changed holdout cells at 0.397 of the default, worst 0.801. The on-tile twin had no feasible rule.
+    # (128, 128) mtp paged window gqa off the tile: study sm107_d128_q1_window_mtp_verify_20261228 (above).
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", True): Entry(
-        "ge", 9.696, "sm107_d128_window_whole_pack_20261205", "rows"
+        "always", None, "sm107_d128_q1_window_mtp_verify_20261228"
     ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "mtp", "paged", "window", False, "gqa", False): Entry("always", None, "sm107_window_gaps_20261118"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "mtp", "paged", "window", False, "gqa", True): Entry("always", None, "sm107_window_gaps_20261118"),
@@ -3457,17 +3469,14 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "q1", "paged", "none", False, "gqa_partial", True): Entry(
         "never", None, "sm90_paged_decode_gaps_20261118"
     ),
-    # study sm90_paged_window_mtp_gaps_20261121: paged d128 MTP whose group the decode tile does not divide (gqa_unpacked), windowed d128
-    # single-row decode on the KV tile (off it: sm90_q1_whole_pack_refit_20261211), windowed d128 verify off the KV tile (its on-tile
-    # twin keeps the entry above). Its windowed d64 MTP and verify entries moved to sm90_d64_decode_pack_split_20261201.
+    # study sm90_paged_window_mtp_gaps_20261121: paged d128 MTP whose group the decode tile does not divide (gqa_unpacked). Its windowed
+    # d128 single-row decode on the KV tile moved to sm90_d128_window_q1_20261228, its windowed d128 verify off the tile to
+    # sm90_paged_verify_window_sink_20261228, and its windowed d64 MTP and verify entries to sm90_d64_decode_pack_split_20261201.
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "gqa_unpacked", False): Entry(
         "le", 4.0, "sm90_paged_window_mtp_gaps_20261121", "tiles", ("ge", 9.0, "kv")
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "gqa_unpacked", True): Entry(
         "le", 4.0, "sm90_paged_window_mtp_gaps_20261121", "tiles"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", False): Entry(
-        "le", 6.161, "sm90_paged_window_mtp_gaps_20261121", "rows"
     ),
     # study sm90_paged_window_q1_v2_20261121: windowed paged d192 x 192 single-row decode, keyed by the row's pack group
     # (`_sm90_partial_pack`): a power-of-two group keys gqa; its gqa_partial entries moved to sm90_q1_whole_pack_refit_20261211.
@@ -3589,9 +3598,9 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "causal_br", True, "gqa", True): Entry("always", None, "sm90_d64_sink_mtp_20261228"),
     # study sm90_paged_verify_window_sink_20261228 (H200, cuDNN 9.24.0.43 + 9.30.0.32 pooled fit, 9.29.0.40 scored; paged padded-Q
     # spec-decode verify, page 16: d128 windowed and d64 windowed with a sink, 240 / 160 train cells, 32-cell holdouts at fresh head
-    # pairs scored once per backend). FROST's split verify plans lead: holdout changed cells at 0.20-0.34 of the default. The d128
-    # on-tile twin keeps its rows entry (9.24 leads few-row window-128 cells by up to 1.38x); the d64 causal sink twin had no
-    # feasible rule and keeps its entries.
+    # pairs scored once per backend). FROST's split verify plans lead: holdout changed cells at 0.20-0.34 of the default. The d64 causal
+    # sink twin had no feasible rule and keeps its entries. The d128 on-tile twin keeps its rows entry: on 9.24 a recorded b 1, 16/2,
+    # 8-row, window-128 cell runs FROST 1.24x the backend (ABBA re-time), within noise of the 1.25 cell bound.
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "window", True, "gqa", False): Entry(
         "always", None, "sm90_paged_verify_window_sink_20261228"
     ),
@@ -3600,6 +3609,13 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", True): Entry(
         "always", None, "sm90_paged_verify_window_sink_20261228"
+    ),
+    # study sm90_d128_window_q1_20261228 (H200, cuDNN 9.24.0.43 + 9.30.0.32 pooled fit, 9.29.0.40 scored; paged windowed d128 single-row
+    # decode, page 16, windows 128-4096; 240 train cells, a 48-cell holdout at fresh head pairs including groups 3 / 5 / 6 / 7, scored
+    # once per backend): on the KV tile FROST leads up to 2^9 keys per window (holdout 0.79-0.81 of the default, worst 1.31). Off the
+    # tile had no feasible rule; sm90_q1_whole_pack_refit_20261211 keeps it.
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", False): Entry(
+        "le", 8.993, "sm90_d128_window_q1_20261228", "kvw"
     ),
     # study sm90_d64_window_decode_20261201 (H200 700 W, cuDNN 9.24.0.43; 224 train cells stratified over the launch, holdout at a fresh
     # seed scored once): windowed paged d64 single-row decode without a sink, whole GQA packs. On the KV tile FROST leads past a 2^14
