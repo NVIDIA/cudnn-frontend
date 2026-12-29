@@ -24,7 +24,7 @@ from typing import NamedTuple
 from cudnn.sdpa.fwd.config_common import TemplateParams
 from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead import contract as _sign_contract
 from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.contract import TEMPLATE_NAME as TEMPLATE_NAME
-from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.config import bi_lock_words, make_cfg_d256
+from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.config import make_cfg_d256
 
 # The adapter reads RUNTIME_SCALE_SIGN from the loaded module.
 RUNTIME_SCALE_SIGN = _sign_contract.RUNTIME_SCALE_SIGN
@@ -358,7 +358,8 @@ SMEM_LAYOUT_GATE = _GG.layout_enum
 # preemption. One CTA per SM is resident (TMEM is full), so one slot per SM always leaves a free one.
 BI = bool(CFG.BI)
 BI_CT = int(CFG.BI_CHUNK_TILES)
-BI_LOCK_WORDS = bi_lock_words(CFG.BI_OM_SLOTS) if BI else 0
+# The merged-O scratch is addressed through a pointer only: its slot count arrives at launch (bi_om_slots).
+BI_OM_EXTENT = (1 << 31) - 1
 # The split placement (SPLIT_KV > 1, dense Q): one absolute chunk per CTA pair, stored raw for the ordered fixup
 # (sm90/f16_three_wg/bi_fixup.py) -- O unnormalized, M * c and L in the two Stats planes -- with no merged-O slot.
 BI_SPLIT = BI and SPLIT_KV > 1
@@ -435,6 +436,7 @@ def _kernel(
     # ABI is unchanged.
     seq_q_lens_addr: cutlass.Int64 = 0,
     o_partial_f32: Optional[cute.Tensor] = None,
+    bi_om_slots: cutlass.Int32 = 0,
     # Paged KV: [B, max_pages] int32 page ids per batch for K and for V; None
     # (folded out of the ABI) unless CFG.PAGED_KV. paged_hnd: HND pool (row
     # stride below head stride) -> descriptor dims (D, row, H_kv, page).
@@ -761,6 +763,7 @@ def _kernel(
             sGate=sGate,
             bi_slot_smem=bi_slot_smem,
             o_scale=o_scale,
+            bi_om_slots=bi_om_slots,
         )
 
     elif warp_idx == CFG.MMA_WARP_ID:
@@ -3092,7 +3095,7 @@ def _softmax_warp_group(
 
 
 @cute.jit
-def _bi_claim_slot(locks):
+def _bi_claim_slot(locks, slots):
     """A free merged-O slot, claimed for this CTA (lock 0 -> 1), trying from %smid mod the slot count. Every holder is a
     running CTA that frees its slot at exit, so a full pass only waits; acquire-ordered before the slot's first use."""
     return nvvm.inline_ptx(
@@ -3104,7 +3107,7 @@ def _bi_claim_slot(locks):
         "nanosleep.u32 1000;\n\tmov.u32 tries, 0;\n\tbra LAB_BI_CLAIM;\n\t"
         "LAB_BI_CLAIMED:\n\tfence.acq_rel.gpu;\n\tmov.u32 $0, idx;\n\t}",
         write_only_types=[cutlass.Int32],
-        read_only_args=[cutlass.Int64(locks), cutlass.Int32(CFG.BI_OM_SLOTS), cute.arch.smid()],
+        read_only_args=[cutlass.Int64(locks), cutlass.Int32(slots), cute.arch.smid()],
     )
 
 
@@ -3225,10 +3228,11 @@ def _correction_warp_group(
     scale_log2=None,
     bi_slot_smem=None,
     o_scale=None,
+    bi_om_slots=None,
 ):
     if cutlass.const_expr(BI_FOLD):
         if cute.arch.thread_idx()[0] == cutlass.Int32(CFG.CORR_WARP_BASE * 32):
-            bi_slot_smem[0] = _bi_claim_slot(o_partial_f32.iterator.toint())
+            bi_slot_smem[0] = _bi_claim_slot(o_partial_f32.iterator.toint(), bi_om_slots)
     nvvm.barrier_cta_sync(barrier_id=2, thread_count=32 * (CFG.CORRECTION_WARPS + 1))
 
     tid_raw = cute.arch.thread_idx()[0]
@@ -3264,7 +3268,8 @@ def _correction_warp_group(
     N_CHUNKS_O = CFG.TILE_O // O_CHUNK
     if cutlass.const_expr(BI_FOLD):
         bi_slot = bi_slot_smem[0]
-        bi_om = (o_partial_f32.iterator + (cutlass.Int32(BI_LOCK_WORDS) + bi_slot * cutlass.Int32(BI_OM_SLOT_FLOATS) + tid_in_wg * cutlass.Int32(4))).toint()
+        lock_words = (bi_om_slots + cutlass.Int32(31)) // cutlass.Int32(32) * cutlass.Int32(32)
+        bi_om = (o_partial_f32.iterator + (lock_words + bi_slot * cutlass.Int32(BI_OM_SLOT_FLOATS) + tid_in_wg * cutlass.Int32(4))).toint()
     TMA_O_ITERS_LOCAL = (CFG.TILE_O * CFG.BPE_O) // CFG.O_SWZ_BYTES
     D_BLOCK_SIZE = CFG.TILE_O // TMA_O_ITERS_LOCAL
     TMA_O_GRANU_ELEMS_LOCAL = CFG.TILE_M * D_BLOCK_SIZE
@@ -3829,6 +3834,7 @@ def _host_chain(
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     stream: _cuda_driver.CUstream = None,
+    bi_om_slots: Optional[cutlass.Int32] = None,
     kv_mask_ptr: Optional[cute.Pointer] = None,
     kv_mask_batch_stride=None,
     inv_scale_softmax=None,
@@ -3926,7 +3932,7 @@ def _host_chain(
         sf_v_tensor = _bshd_view(sf_v_ptr, *rows, problem_size[2], 1, sf_v_strides, False)
     if cutlass.const_expr(BI_FOLD):
         # The batch-invariant plan binds its merged-O scratch (slot locks, then the slots; caller workspace) in the split's partial slot.
-        o_partial_f32 = cute.make_tensor(o_partial_ptr, cute.make_layout(BI_LOCK_WORDS + CFG.BI_OM_SLOTS * BI_OM_SLOT_FLOATS))
+        o_partial_f32 = cute.make_tensor(o_partial_ptr, cute.make_layout(BI_OM_EXTENT))
     # The fused epilogue gate G over the caller's (batch, seq, head) strides -- the packed [1, T, H_q, D_v] map under THD, like
     # Q / O -- or None (the ungated rendering: nothing of it is traced).
     gate_tensor = sdpa_gate_tensor(gate_ptr, problem_size, d_v, gate_strides, thd=bool(CFG.THD_VARLEN)) if cutlass.const_expr(gate_ptr is not None) else None
@@ -4074,6 +4080,7 @@ def _host_chain(
         scale_softmax_log2,
         seq_q_lens_addr,
         o_partial_f32,
+        bi_om_slots if cutlass.const_expr(BI_FOLD) else cutlass.Int32(0),
         block_table_tensor,
         block_table_v_tensor,
         paged_hnd,
@@ -4141,6 +4148,7 @@ def _host(
     sf_k_strides=None,
     sf_v_strides=None,
     attn_scale_ptr: Optional[cute.Pointer] = None,
+    bi_om_slots: Optional[cutlass.Int32] = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """The plain host entry: :func:`_host_chain` without a kv_mask. ``sf_*`` (NVFP4 K/V's block scales, TH_KV's per-key
@@ -4181,6 +4189,7 @@ def _host(
         thd_origin_ptrs=thd_origin_ptrs,
         thd_origin_specs=thd_origin_specs,
         stream=stream,
+        bi_om_slots=bi_om_slots,
         o_scale=o_scale,
         sf_k_ptr=sf_k_ptr,
         sf_v_ptr=sf_v_ptr,
@@ -4232,6 +4241,7 @@ def _host_masked(
     inv_scale_softmax: cutlass.Float32,
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
+    bi_om_slots: Optional[cutlass.Int32] = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """The host entry of a plan with a bias and / or a per-key kv_mask: the bias pointer, its (batch, head, row) element strides and
@@ -4272,6 +4282,7 @@ def _host_masked(
         thd_origin_ptrs=thd_origin_ptrs,
         thd_origin_specs=thd_origin_specs,
         stream=stream,
+        bi_om_slots=bi_om_slots,
         kv_mask_ptr=kv_mask_ptr,
         kv_mask_batch_stride=kv_mask_batch_stride,
         inv_scale_softmax=inv_scale_softmax,
@@ -4323,6 +4334,7 @@ def _host_key_mask(
     key_mask_strides: Tuple[cutlass.Int64, cutlass.Int64],
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
+    bi_om_slots: Optional[cutlass.Int32] = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """The KEY_MASK host entry: the key_mask pointer (int32 words) and its (batch, row) element strides follow the gate
@@ -4363,6 +4375,7 @@ def _host_key_mask(
         thd_origin_ptrs=thd_origin_ptrs,
         thd_origin_specs=thd_origin_specs,
         stream=stream,
+        bi_om_slots=bi_om_slots,
         key_mask_ptr=key_mask_ptr,
         key_mask_strides=key_mask_strides,
     )
@@ -4537,9 +4550,12 @@ def compile(  # noqa: A001
             else None
         ),
         thd_origin_specs=thd_origin_specs,
+        bi_om_slots=cutlass.Int32(0),
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
+        # Template params in the key carry every device fact this kernel uses; SM count and L2 are not baked.
+        portable=True,
         symbol="frost_sdpa_fwd",
         **({"o_scale": cutlass.Float32(1.0)} if O_SCALE else {}),
         **({"sf_k_ptr": P(cutlass.Uint8, 1), "sf_v_ptr": P(cutlass.Uint8, 1), "sf_k_strides": i64_3, "sf_v_strides": i64_3} if NVFP4_KV else {}),

@@ -167,7 +167,9 @@ class Geometry(D256Geometry):
     def configure_params(self, params):
         params = replace(params, batch_invariant=1)
         if self.head_dim != 256:
-            return replace(super().configure_params(params), decode_pdl_early_release=int(self.pdl_early_release), decode_bi_persist_ctas=self.persist_ctas)
+            return replace(
+                super().configure_params(params), decode_pdl_early_release=int(self.pdl_early_release), decode_bi_persist_ctas=int(self.persist_ctas > 0)
+            )
         from cudnn.sdpa.fwd.config_fp8_decode_common import TemplateParamsDecode
 
         # The native D256 width keeps the body's own Q and K/V streams; only the live-column softmax is the class's.
@@ -176,7 +178,7 @@ class Geometry(D256Geometry):
             decode_head_dim=256,
             decode_live_columns=self.live_columns,
             decode_pdl_early_release=int(self.pdl_early_release),
-            decode_bi_persist_ctas=self.persist_ctas,
+            decode_bi_persist_ctas=int(self.persist_ctas > 0),
         )
         return TemplateParamsDecode(**values)
 
