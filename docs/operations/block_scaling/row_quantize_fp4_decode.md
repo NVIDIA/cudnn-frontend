@@ -159,7 +159,8 @@ Everything the entry does not serve is declined by name: `TypeError` for a non-t
 512 in 512 .. 16384, or a multiple of 1024 above 16384 up to 32768), `pdl_release=True` without `pdl=True`, a shape, an
 alignment, a device mismatch, an overlap, or an empty call; `NotImplementedError` for a structurally valid width other than
 5120 and 17408, width 17408 on a compute capability it is not listed for (the entry constructs there and `compile()` or the
-first call declines; `width_cc_error(width, cc)` returns the text), a row count above 8192, a non-contiguous operand, a
+first call declines; the text names the listed compute capabilities, the part, and what lists a compute capability for a
+width), a row count above 8192, a non-contiguous operand, a
 compute capability outside 10.x, and the CuTe DSL gates (not installed, below 4.8.0, without the part's target, or with a
 compiler that cannot assemble it). The operand checks import no DSL module and run before every compile and every launch; the
 architecture gate, the width's capability list and the DSL gates run in `compile()`, in that order, before the kernel module
@@ -211,14 +212,14 @@ wait.
 
 | question | answer |
 | --- | --- |
-| device | compute capability 10.x; validated on cc 10.0. The kernel's rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets at both widths, and from the kernel's entry on the `sm_103a` and `sm_107a` renderings are the `sm_100a` text: at width 5120 cc 10.3 and cc 10.7 are admitted on that basis and have not run on a device, and any other 10.x minor is admitted by the range alone. Width 17408 is served only where its device cells ran: the compute capabilities of the entry's `WIDTH_CC` (10.0 and 10.7); every other 10.x part, cc 10.3 among them, declines that width by name and keeps serving width 5120. 9.0 and 12.x are declined by type |
+| device | compute capability 10.x; validated on cc 10.0. The kernel's rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets at both widths, and from the kernel's entry on the `sm_103a` and `sm_107a` renderings are the `sm_100a` text: at width 5120 cc 10.3 and cc 10.7 are admitted on that basis and have not run on a device, and any other 10.x minor is admitted by the range alone. Width 17408 is served on the compute capabilities of the entry's `WIDTH_CC` (10.0 and 10.7); a compute capability is listed for a width once the entry's device tests at that width have passed on it (what has run on a device is in the [status page](/operations/determinism) and its test report). Every other 10.x part, cc 10.3 among them, declines that width by name, the decline says what would list the part, and the part keeps serving width 5120. 9.0 and 12.x are declined by type |
 | rows | 1 .. 8192 per call (runtime argument); 8193 and up declined by name. The ceiling is one prompt of 8192 tokens, a row per token: the one compiled kernel serves a decode step's row counts and a prompt's. Six thread blocks of 320 threads share an SM, so one scheduling wave holds 888 rows on a 148-SM part and 1,272 on a 212-SM part: the 1024-row call crosses a wave on a part of at most 170 SMs, the 8192-row call crosses six to nine on every part. At width 17408 three thread blocks of 544 threads share an SM and a row is two of them: one wave holds 222 rows on a 148-SM part and 318 on a 212-SM part. The kernel holds no state between thread blocks. The suite runs 8192 and 8191 rows in one call at width 5120 and 8192 rows in one call at width 17408 |
 | width | 5120 or 17408, fixed at construction. The kernel's structure holds a multiple of 512 up to 16384 (one thread block a row) and a multiple of 1024 above that up to 32768 (two); a structurally valid width that is not served is declined by name |
 | forms | one kernel body; three launch arms (plain, wait, wait + release) |
 | dtypes | bf16 `x`; one fp32 `scale`; packed E2M1 `codes` (uint8); E4M3 `scales`; fp32 arithmetic |
 | layouts | contiguous slabs; 16-byte aligned operands (`scale`: 4-byte); no written operand overlapping another |
 | determinism | bitwise replay and batch invariance (the [status page](/operations/determinism)) |
-| DSL | nvidia-cutlass-dsl >= 4.8.0. On cc 10.0 / 10.3 both compiler flavours of the DSL (CUDA 12.9 and CUDA 13.4) assemble the kernel and are served; on cc 10.0 both ran under CuTe DSL 4.8.0 and 4.8.1 and wrote the same bytes. On cc 10.7 the compiler must be CUDA 13.4 or later (the CUDA 12.9 flavour rejects the `sm_107a` target and is declined by name before JIT). Other DSL versions are served unverified |
+| DSL | nvidia-cutlass-dsl >= 4.8.0. On cc 10.0 / 10.3 both compiler flavours of the DSL (CUDA 12.9 and CUDA 13.4) assemble the kernel and are served; on cc 10.0 both ran under CuTe DSL 4.8.0 and 4.8.1 and wrote the same bytes at width 5120. On cc 10.7 the compiler must be CUDA 13.4 or later (the CUDA 12.9 flavour rejects the `sm_107a` target and is declined by name before JIT). Other DSL versions are served unverified |
 
 Tests: `test/python/row_quantize/frost/test_row_quantize_fp4_decode.py` (host declines, the config's limits and tables, the
 rendering pinned per target with the byte every global load and store addresses and the compiled kernel's operand wiring, and

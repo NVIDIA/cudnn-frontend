@@ -603,37 +603,48 @@ def test_compile_declines_an_unserved_part_on_the_entrys_own_path(monkeypatch):
 
 @pytest.mark.cpu_only_test
 def test_width_17408_is_served_by_class_and_declined_elsewhere_by_name(monkeypatch):
-    """Width 17408 is served on the compute capabilities of the entry's ``WIDTH_CC`` -- 10.0 and 10.7 -- and declined BY NAME on a
-    10.3 part, which keeps serving width 5120: the accept / reject pair of each class, in ``check_support`` and on the path a
-    caller reaches (``compile()``, ``compile(rows)`` and the first call, on modelled part facts: no device is touched).  The
-    width's decline sits behind the class gate and in front of the DSL gates, and a declined compile builds and allocates
-    nothing."""
+    """Width 17408 is served on the compute capabilities of the entry's ``WIDTH_CC`` -- 10.0 and 10.7 -- and declined BY NAME on
+    every other 10.x part, which keeps serving width 5120: the accept / reject pair of each class, in ``check_support`` and on the
+    path a caller reaches (``compile()``, ``compile(rows)`` and the first call, on modelled part facts: no device is touched).
+    The reject half holds 10.3 and two minors no list names (10.1, 10.9): the list ADMITS, so a part it does not name is declined
+    whatever its minor.  The decline names the listed capabilities, the part, and what lists a capability for the width; it sits
+    behind the class gate and in front of the DSL gates, and a declined compile builds and allocates nothing."""
     from cudnn.frost import buffers
 
     assert entry.WIDTH_CC == {WIDE_WIDTH: ((10, 0), (10, 7))}
     narrow, wide = _host_operands(), _host_operands(width=WIDE_WIDTH)
-    text = r"serves width 17408 on compute capability 10\.0, 10\.7 \(validated there\); this device is 10\.3$"
-    for cc in ((10, 0), (10, 7)):
+    listed, unlisted = ((10, 0), (10, 7)), ((10, 3), (10, 1), (10, 9))
+
+    def text(cc):
+        here = rf"{cc[0]}\.{cc[1]}"
+        served = rf"serves width 17408 on compute capability 10\.0, 10\.7; this device is {here}\. "
+        return served + rf".* device tests at that width have passed on it, and they have not on {here}$"
+
+    for cc in listed:
         assert _check(wide, WIDE_WIDTH, device_cc=cc) == 3 and entry.width_cc_error(WIDE_WIDTH, cc) is None
-    with pytest.raises(NotImplementedError, match=text):
-        _check(wide, WIDE_WIDTH, device_cc=(10, 3))
-    assert _check(narrow, device_cc=(10, 3)) == 3 and all(entry.width_cc_error(WIDTH, cc) is None for cc in ((10, 0), (10, 3), (10, 7)))
+    for cc in unlisted:
+        with pytest.raises(NotImplementedError, match=text(cc)):
+            _check(wide, WIDE_WIDTH, device_cc=cc)
+    assert all(_check(narrow, device_cc=cc) == 3 and entry.width_cc_error(WIDTH, cc) is None for cc in listed + unlisted)
     with pytest.raises(NotImplementedError, match=r"serves compute capability 10\.x \(SM100-class\); this device is 9\.0"):
         _check(wide, WIDE_WIDTH, device_cc=(9, 0))  # another class is declined as a class
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 3))
-    k = make_entry("cuda:0", width=WIDE_WIDTH)  # the entry constructs: the part is known at compile()
-    for rows in (None, 3):
-        with pytest.raises(NotImplementedError, match=text):
-            k.compile(rows)
-    with monkeypatch.context() as bound:  # the first call compiles: with the binding checks stood in for, it reaches the same gate
-        bound.setattr(entry, "check_binding", lambda *args, **kwargs: 3)
-        with pytest.raises(NotImplementedError, match=text):
-            k(wide["x"], wide["scale"])
-    assert not k.compiled and not k.buffers and not k._buffer_views, "a declined compile builds and allocates nothing"
+    for cc in unlisted:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None, cc=cc: cc)
+        k = make_entry("cuda:0", width=WIDE_WIDTH)  # the entry constructs: the part is known at compile()
+        for rows in (None, 3):
+            with pytest.raises(NotImplementedError, match=text(cc)):
+                k.compile(rows)
+        with monkeypatch.context() as bound:  # the first call compiles: with the binding checks stood in for, it reaches the same gate
+            bound.setattr(entry, "check_binding", lambda *args, **kwargs: 3)
+            with pytest.raises(NotImplementedError, match=text(cc)):
+                k(wide["x"], wide["scale"])
+        with monkeypatch.context() as bound:  # in front of the DSL gates: the width's decline is the one a part without a DSL reads
+            bound.setattr(buffers, "_DSL_STATE", (False, None))
+            with pytest.raises(NotImplementedError, match=text(cc)):
+                k.compile()
+        assert not k.compiled and not k.buffers and not k._buffer_views, "a declined compile builds and allocates nothing"
     monkeypatch.setattr(buffers, "_DSL_STATE", (False, None))  # a served (width, part) pair passes the gate and reaches the next one
-    with pytest.raises(NotImplementedError, match=text):  # ... and the width's decline is the one a 10.3 part without a DSL reads
-        k.compile()
-    for width, ccs in ((WIDTH, ((10, 3),)), (WIDE_WIDTH, ((10, 0), (10, 7)))):
+    for width, ccs in ((WIDTH, unlisted), (WIDE_WIDTH, listed)):
         for cc in ccs:
             monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None, cc=cc: cc)
             k = make_entry("cuda:0", width=width)

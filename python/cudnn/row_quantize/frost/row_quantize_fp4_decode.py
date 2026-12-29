@@ -100,8 +100,9 @@ ALIGN_BYTES = 16  # the 128-bit loads of the bf16 row; every multi-element view 
 SCALE_ALIGN_BYTES = 4
 #: the two output slots of a call, in the order of the returned tuple
 OUTPUT_SLOTS = ("codes", "scales")
-#: a served width that is NOT served on every served part: width -> the compute capabilities it is validated on, as
-#: ``(major, minor)``.  A part outside the list declines that width by name; a width without an entry is served on every part of
+#: a served width that is NOT served on every served part: width -> the compute capabilities it is served on, as
+#: ``(major, minor)``.  A compute capability is listed for a width once the entry's device tests at that width have passed on
+#: it; a part outside the list declines that width by name; a width without an entry is served on every part of
 #: ``SUPPORTED_CC_RANGES``.
 WIDTH_CC: Dict[int, Tuple[Tuple[int, int], ...]] = {17408: ((10, 0), (10, 7))}
 
@@ -116,12 +117,17 @@ def cc_supported(cc) -> bool:
 
 def width_cc_error(width: int, cc) -> Optional[str]:
     """The decline text of a served width on a served part that is not in the width's list (``WIDTH_CC``); None when the part
-    serves the width.  Call it behind :func:`cc_supported`."""
+    serves the width.  The text names the listed compute capabilities, the part, and what lists a compute capability for a
+    width.  Call it behind :func:`cc_supported`."""
     listed = WIDTH_CC.get(width)
     if listed is None or tuple(cc) in listed:
         return None
     where = ", ".join(f"{major}.{minor}" for major, minor in listed)
-    return f"{NAME} serves width {width} on compute capability {where} (validated there); this device is {cc[0]}.{cc[1]}"
+    here = f"{cc[0]}.{cc[1]}"
+    return (
+        f"{NAME} serves width {width} on compute capability {where}; this device is {here}. A compute capability is listed for a "
+        f"width once the entry's device tests at that width have passed on it, and they have not on {here}"
+    )
 
 
 def _dsl_version_error() -> Optional[str]:
