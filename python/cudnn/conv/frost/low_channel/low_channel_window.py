@@ -50,8 +50,6 @@ def lowc_conv(
     xp, wp, yp = X.iterator.raw_ptr(), W.iterator.raw_ptr(), Y.iterator.raw_ptr()
     if cutlass.const_expr(BIAS):
         bp = B.iterator.raw_ptr()
-    if cutlass.const_expr(SIDE_SCALE != 0):
-        sp = SIDE.iterator.raw_ptr()
     BM: cutlass.Constexpr = 16 * WM * TM
     BN: cutlass.Constexpr = 8 * WN * TN
     THREADS: cutlass.Constexpr = WM * WN * 32
@@ -138,7 +136,7 @@ def lowc_conv(
                     idx: cutlass.Constexpr = (mi * TN + ni) * 4 + rr * 2
                     v0, v1 = acc[idx], acc[idx + 1]
                     if cutlass.const_expr(SIDE_SCALE != 0):
-                        sbits = prims.load_ext(sp + m * CO + oc, dtype=cutlass.Int32)
+                        sbits = prims.load_ext(SIDE.iterator.raw_ptr() + m * CO + oc, dtype=cutlass.Int32)
                         ss = cutlass.Vector.from_elements((sbits,), cutlass.Int32).bitcast(X.element_type)
                         v0, v1 = prims.fma_packed_f32x2(
                             (ss[0].to(cutlass.Float32), ss[1].to(cutlass.Float32)),
