@@ -4813,6 +4813,8 @@ def _sm107_half_specs():
                 score_sum_exp=name == _sm107_small_half.MULTI_Q,
                 score_stats_d_shapes=base.score_stats_d_shapes if name == _sm107_small_half.MULTI_Q else None,
                 split_kv_supported=name != _sm107_small_half.BATCH_PAIR,
+                # The shared SM100 D256 lookahead body reads a device-resident attn_scale at any sign.
+                device_scale=name == _sm107_shared_half.LOOKAHEAD,
                 **({"d_pad_multiple": 8, "d_envelope_floors": ()} if name in body_shapes else {}),
             ),
             partial(
@@ -4900,6 +4902,7 @@ def _sm107_bi_lookahead_spec():
         score_sum_exp=False,
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
         mixed_fp8_kv_d_shapes=sm100.mixed_fp8_kv_d_shapes,
         kv_descales=frozenset({"tensor"}),  # per-(token, KV head) scales at D256 stay SM100 / SM103
         # The SM107 row serves D256 key_mask on its swap-AB decode placement only.
