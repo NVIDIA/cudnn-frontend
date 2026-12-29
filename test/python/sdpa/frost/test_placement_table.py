@@ -836,3 +836,25 @@ def test_each_retained_entry_answers_its_borrowers(monkeypatch, key):
     monkeypatch.setattr(pt, "TRANSFER_RETAINED", {k: e for k, e in pt.TRANSFER_RETAINED.items() if k != key})
     after = td.borrowed(pt)
     assert all(after.get(k) is not entry for k in served), key
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("refit", ["graduated", "replaced"])
+def test_transfer_drift_counts_a_borrower_lost_only_when_it_resolves_to_no_entry(monkeypatch, refit):
+    """``transfer_drift.py --lost-only`` (the ``placement-transfer-drift`` pre-commit hook) fails on lost borrowers only. A borrower
+    that gains its own TABLE entry leaves ``borrowed`` and so reads as changed, but it still resolves and is not lost; a borrower
+    whose lent entry is replaced under a study its transfer never timed is lost."""
+    td = _transfer_drift()
+    before = td.borrowed(pt)
+    if refit == "graduated":  # a verify-fallback borrower graduates through its own verify class
+        monkeypatch.setattr(pt, "TABLE", {**pt.TABLE, **{k[:10]: e for k, e in before.items()}})
+    else:
+        monkeypatch.setattr(pt, "TABLE", {k: pt.Entry("always", None, "synthetic_refit") for k in pt.TABLE})
+        monkeypatch.setattr(pt, "TRANSFER_RETAINED", {})
+    changed = td.drift(before, td.borrowed(pt))
+    assert changed
+    if refit == "graduated":
+        assert any(len(k) == 11 for k in before)  # the verify-fallback form is exercised
+        assert {k for k, _, _ in changed} == set(before) and not td.lost(changed, pt)
+    else:
+        assert td.lost(changed, pt) == changed
