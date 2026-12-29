@@ -306,7 +306,7 @@ def test_no_profiler_before_the_last_timed_request_and_the_run_says_its_steps_ar
     assert (protocol["draft_tokens"], protocol["new_tokens"], protocol["timed_requests"], protocol["warmup_new_tokens"]) == (3, 13, 2, 5)
     assert (protocol["launch_path"], protocol["launch_path_note"], protocol["acceptance"]) == ("python", perf_draft.FROM_PYTHON, "scheduled")
     assert protocol["stop_rule"] == "forced", "sessions that were not told to keep the end tokens out: the end token ignored, as the screen line says"
-    # a file of this schema that holds no such field is rendered as a run that ignored the end token: the same screen
+    # a file of this schema from before that field existed is of a run that ignored the end token: the same screen
     before = json.loads(written)
     del before["protocol"]["stop_rule"]
     assert perf_draft.screen(before) == screen, "a file without protocol.stop_rule is rendered, with the words of a run that ignored the end token"

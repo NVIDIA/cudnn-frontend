@@ -560,10 +560,8 @@ and are usage errors by their own sentences; a flag of the mode without `--perf`
 The drafter's proposals are not touched: its token choice reads its head's logits as they are. A proposal may be an
 end token; the model never chooses one, so the step that verifies it keeps nothing from that proposal on. The report
 says which rule the run decoded under in `protocol.stop_rule`, with the value of the plain mode's report: `forced, end
-tokens kept out of the token choice`. A file of this mode from before that field existed is of the schema before,
-`model-sample-performance-draft/1`, and is refused in one sentence like any file of another schema, whatever it says
-of the rule. A file of this schema that holds no such field is rendered as a run that ignored the end token, and the
-protocol line of its screen says so.
+tokens kept out of the token choice`. A file of this mode from before that field existed holds none: it is of a run
+that ignored the end token, and the protocol line of its screen says so.
 
 **The rate.** The decode rate of a request is its new tokens behind the first divided by the time from the host
 read of the first new token to the host read of its last step; the run's rate is formed from the median of that time
@@ -640,7 +638,10 @@ The file has a schema of its own, `model-sample-performance-draft/2`: the record
 and which row served each block of the drafter, the environment, the protocol, the three statements of the checks,
 every statistic with its definition and unit, the observation of the GPU, and per request its stamps relative to its
 start, the count every step kept and a hash of its ids; and `benchmark_card`, `null` for a run of what was typed and
-the cell of a benchmark card where the run is one ("The benchmark card" below). Without `--model` the run is the seeded one: its acceptance
+the cell of a benchmark card where the run is one ("The benchmark card" below). A file of the schema before,
+`model-sample-performance-draft/1`, is refused in one sentence that names both schemas, whatever it says of the rule
+of its forced count; a file of this schema that names no rule is rendered as a run that ignored the end token.
+Without `--model` the run is the seeded one: its acceptance
 is scheduled, not measured, so it prints no rate, and every time carries `reduced model:`. Every step of it copies
 the scheduled tokens into the window, a launch from Python between the two replays that no recorded sequence holds:
 its `launch path` line ends `..., and the copy of the scheduled tokens into the window, launched from Python between
