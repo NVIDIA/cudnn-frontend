@@ -787,3 +787,93 @@ def test_nvfp4_inference_refusal_participates_in_ep_preflight(monkeypatch, metho
         else:
             with pytest.raises(RuntimeError, match="inference entry failed.*NotImplementedError"):
                 mxfp8_op.autotune_inference(x, w1, w2, topk_idx, topk_weights, candidates=[MoeEpTuningConfig()])
+
+
+def test_software_grid_sync_no_int32_overflow_warning():
+    """Compile all four grid barrier helpers without Int32 overflow warnings."""
+    _require_sm100()
+    import warnings
+
+    import cutlass.cute as cute
+    from cutlass.cutlass_dsl import Int32
+
+    from cudnn.moe_ep._megamoe_backend.cutedsl_src._deps.pre_unification.comm.grid_sync import software_grid_sync
+    from cudnn.moe_ep._megamoe_backend.cutedsl_src.communication.nvlink_domain.sm_dispatch.sync import EarlyTail
+    from cudnn.moe_ep._megamoe_backend.cutedsl_src.helpers.software_sync import SoftwareGridSync as MegaSync
+    from cudnn.moe_ep._trt_blackwell.helpers.software_sync import SoftwareGridSync as TrtSync
+
+    for sync_cls in (TrtSync, MegaSync):
+        sync = sync_cls(barrier_id=1)
+
+        @cute.kernel
+        def _compile_const_cta_counts(counter, n_dyn):
+            sync._grid_counter = counter.iterator
+            cta = cute.arch.block_idx()[0]
+            tid = cute.arch.thread_idx()[0]
+            sync.sync(32, Int32(1), cta, tid)
+            sync.sync(32, Int32(148), cta, tid)
+            sync.sync(32, n_dyn, cta, tid)
+
+        @cute.jit
+        def _launch_compile_check(counter, n_dyn):
+            _compile_const_cta_counts(counter, n_dyn).launch(grid=[1, 1, 1], block=[32, 1, 1])
+
+        @cute.kernel
+        def _two_round_barrier(counter, scratch, observed):
+            sync._grid_counter = counter.iterator
+            cta = cute.arch.block_idx()[0]
+            tid = cute.arch.thread_idx()[0]
+            if tid == Int32(0):
+                scratch[cta] = cta + Int32(1)
+            sync.sync(32, Int32(4), cta, tid)
+            if tid == Int32(0):
+                observed[cta] = scratch[0] + scratch[1] + scratch[2] + scratch[3]
+            sync.sync(32, Int32(4), cta, tid)
+
+        @cute.jit
+        def _launch_two_round(counter, scratch, observed):
+            _two_round_barrier(counter, scratch, observed).launch(grid=[4, 1, 1], block=[32, 1, 1])
+
+        counter = torch.zeros(1, dtype=torch.int32, device="cuda")
+        scratch = torch.zeros(4, dtype=torch.int32, device="cuda")
+        observed = torch.zeros(4, dtype=torch.int32, device="cuda")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cute.compile(_launch_compile_check, cute.runtime.from_dlpack(counter), Int32(4))
+            _launch_two_round(
+                cute.runtime.from_dlpack(counter),
+                cute.runtime.from_dlpack(scratch),
+                cute.runtime.from_dlpack(observed),
+            )
+            torch.cuda.synchronize()
+        overflow_warnings = [str(w.message) for w in caught if "TYPE_INT_LITERAL_OUT_OF_RANGE" in str(w.message)]
+        assert not overflow_warnings, f"{sync_cls.__module__} emitted Int32 overflow warnings: {overflow_warnings}"
+        assert observed.tolist() == [10, 10, 10, 10]
+        assert counter.item() == 0
+
+    tail = EarlyTail()
+    tail.promised_launchable_sm_count = 148
+    tail.grid_sync_barrier_id = 1
+    tail.transfer_thread_count = 32
+
+    @cute.kernel
+    def _legacy_and_tail_check(counter, n_dyn):
+        cta = cute.arch.block_idx()[0]
+        tid = cute.arch.thread_idx()[0]
+        software_grid_sync(counter, cta, 148, tid, num_threads=32, barrier_id=1)
+        software_grid_sync(counter, cta, n_dyn, tid, num_threads=32, barrier_id=1)
+        tail._linear_cta_idx = cta
+        tail._transfer_warp_idx = cute.arch.warp_idx()
+        tail._tail_grid(counter.iterator, tid, all_wait=False)
+        tail._tail_grid(counter.iterator, tid, all_wait=True)
+
+    @cute.jit
+    def _launch_legacy_and_tail_check(counter, n_dyn):
+        _legacy_and_tail_check(counter, n_dyn).launch(grid=[148, 1, 1], block=[32, 1, 1])
+
+    counter = torch.zeros(1, dtype=torch.int32, device="cuda")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cute.compile(_launch_legacy_and_tail_check, cute.runtime.from_dlpack(counter), Int32(148))
+    overflow_warnings = [str(w.message) for w in caught if "TYPE_INT_LITERAL_OUT_OF_RANGE" in str(w.message)]
+    assert not overflow_warnings, f"software_grid_sync or EarlyTail emitted Int32 overflow warnings: {overflow_warnings}"

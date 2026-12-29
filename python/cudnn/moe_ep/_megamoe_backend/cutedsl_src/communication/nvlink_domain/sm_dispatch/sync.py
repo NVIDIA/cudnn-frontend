@@ -18,7 +18,7 @@ Kernel tail ("early"; the mode requires a kernel without a combine, launched wit
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.cutlass_dsl import Int32, Int64
+from cutlass.cutlass_dsl import Int32, Int64, Uint32
 
 from ....helpers.device_workspace import DeviceWorkspace
 from ....helpers.iket_compat import iket
@@ -156,7 +156,7 @@ class EarlyTail:
         is_leader = self._linear_cta_idx == Int32(0)
         delta = Int32(1)
         if is_leader:
-            delta = Int32(self._SIGN_BIT) - (Int32(self.promised_launchable_sm_count) - Int32(1))
+            delta = Int32(Uint32(0x80000000) - (Uint32(self.promised_launchable_sm_count) - Uint32(1)))
         if cutlass.const_expr(all_wait):
             if self._transfer_warp_idx == Int32(0):
                 old = Int32(0)

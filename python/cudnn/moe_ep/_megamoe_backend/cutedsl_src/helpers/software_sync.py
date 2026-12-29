@@ -3,7 +3,7 @@
 import cutlass
 import cutlass.cute as cute
 from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import Int32, Int64
+from cutlass.cutlass_dsl import Int32, Int64, Uint32
 
 from .device_workspace import DeviceWorkspace
 from .ptx_helpers import red_add_relaxed_sys_s32
@@ -57,7 +57,7 @@ class SoftwareGridSync:
         thread_idx_in_group: Int32,
     ) -> None:
         self._cta_rendezvous(participating_threads)
-        leader_delta = Int32(-self.finish_sum_tag) - (actual_cta_count - Int32(1))
+        leader_delta = Uint32(self.finish_sum_tag) - (Uint32(actual_cta_count) - Uint32(1))
         _inline_grid_sync(
             self._grid_counter,
             linear_cta_idx,
