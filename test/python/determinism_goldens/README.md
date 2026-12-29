@@ -18317,7 +18317,7 @@ CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q $D -k "paged_
 CUDNN_DETERMINISM_GOLDENS=<that directory> python -m pytest -m L0 -q $D -k "paged_thd_device_scale_determinism and d256"   # 2 passed
 ```
 
-## SM107 D128 multi-Q and shared single-Q forward with a device-resident attn_scale — 2026-12-28 (PT)
+## SM107 D128 multi-Q, shared single-Q and D256 lookahead forward with a device-resident attn_scale — 2026-12-28 (PT)
 
 `test_paged_thd_device_scale_determinism` in `sdpa/frost/test_sdpa_runtime_attn_scale.py` adds three L0 cases over
 FlashInfer's batch-prefill graph (ragged THD Q / O / Stats, paged K/V, bottom-right causal, BF16, D128) with `attn_scale`
@@ -18328,15 +18328,20 @@ splits): on engine 20559, `sm107-multi_q-mtp-negative` (four-token queries, page
 replays under concurrent work into fresh outputs, the FP64 reference at the bound scale and the golden; the scale tensor is
 part of the golden's inputs. Batch invariance is outside these rows' contract.
 
+`test_thd_device_scale_determinism` adds two L0 cases on engine 20557 (`sdpa_fwd_sm107_d256_lookahead`) over nonpaged
+ragged THD Q/K/V (lengths 130 and 67, causal, BF16, D256, HQ 4 / HKV 2) with the same device-resident scale:
+`sm107-lookahead-negative` (scale -1/16) and `sm107-lookahead-zero` (scale 0), with the same checks against an FP32
+reference.
+
 Runtime: Rubin (cc 10.7, 208 SMs), driver 620.05, PyTorch 2.14.1+cu130, CUDA 13.0, cuDNN 9.30.0, CuTe DSL 4.8.0. The
-goldens are 3 new files in `aa97de087283f297/`.
+goldens are 5 new files in `aa97de087283f297/`.
 
 ```
 cd test/python
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
 D=sdpa/frost/test_sdpa_runtime_attn_scale.py
-CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q $D -k "paged_thd_device_scale_determinism and sm107"     # 3 passed
-CUDNN_DETERMINISM_GOLDENS=<that directory> python -m pytest -m L0 -q $D -k "paged_thd_device_scale_determinism and sm107"   # 3 passed
+CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q $D -k "device_scale_determinism and sm107"     # 5 passed
+CUDNN_DETERMINISM_GOLDENS=<that directory> python -m pytest -m L0 -q $D -k "device_scale_determinism and sm107"   # 5 passed
 ```
 
 ## SM90 three-warpgroup forward with a device-resident attn_scale — 2026-12-28 (PT)

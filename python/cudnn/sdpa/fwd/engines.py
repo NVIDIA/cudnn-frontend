@@ -4813,9 +4813,9 @@ def _sm107_half_specs():
                 score_sum_exp=name == _sm107_small_half.MULTI_Q,
                 score_stats_d_shapes=base.score_stats_d_shapes if name == _sm107_small_half.MULTI_Q else None,
                 split_kv_supported=name != _sm107_small_half.BATCH_PAIR,
-                # The native multi-Q body derives a device-resident attn_scale's sign per role; the shared SM100 single-Q
+                # The native multi-Q and D256 lookahead bodies derive a device-resident attn_scale's sign per role; the shared SM100 single-Q
                 # body reads one at any sign too.
-                device_scale=name in (_sm107_small_half.MULTI_Q, _sm107_shared_half.SINGLE_Q),
+                device_scale=name in (_sm107_small_half.MULTI_Q, _sm107_mid_half.LOOKAHEAD, _sm107_shared_half.SINGLE_Q),
                 **({"d_pad_multiple": 8, "d_envelope_floors": ()} if name in body_shapes else {}),
             ),
             partial(
