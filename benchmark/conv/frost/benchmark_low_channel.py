@@ -81,6 +81,32 @@ def reference_convolution(x, weight, shape, pad, stride, torch):
     return expected
 
 
+def summarize_samples(samples):
+    measured = {label: dict(samples_us=values, us=summary(values)) for label, values in samples.items()}
+    medians = {label: arm["us"]["median"] for label, arm in measured.items()}
+    # Only pinned search arms passed the workspace and candidate limits.
+    eligible = [label for label in medians if label.startswith("backend_")]
+    best = min(eligible, key=medians.get, default=None)
+    return dict(
+        arms=measured,
+        on_speedup=medians["off"] / medians["on"],
+        low_channel_speedup=medians["off"] / medians["low_channel"],
+        best_backend=best,
+        eligible_backends=len(eligible),
+        on_vs_best_backend=medians[best] / medians["on"] if best is not None else None,
+        low_channel_vs_best_backend=medians[best] / medians["low_channel"] if best is not None else None,
+    )
+
+
+def summarize_cases(cases, cache):
+    timings = [case["captured"][cache] for case in cases]
+    result = dict(cases=len(timings), cases_with_backend=sum(t["best_backend"] is not None for t in timings))
+    for metric in ("on_speedup", "low_channel_speedup", "on_vs_best_backend", "low_channel_vs_best_backend"):
+        values = [t[metric] for t in timings if t[metric] is not None]
+        result[metric] = summary(values) if values else None
+    return result
+
+
 def measure_case(case, args, cudnn, torch):
     from cudnn.conv.frost.fprop_heuristics import analyze_facts
     from cudnn.conv.frost.low_channel_configs import CATALOG, SCHEMA, legal
@@ -254,18 +280,7 @@ def measure_case(case, args, cudnn, torch):
                             end.synchronize()
                             values.append(begin.elapsed_time(end) * 1000)
                         samples[label].append(statistics.median(values))
-                measured = {label: dict(samples_us=values, us=summary(values)) for label, values in samples.items()}
-                baseline = measured["off"]["us"]["median"]
-                backend_labels = [label for label in arms if label == "off" or label.startswith("backend_")]
-                best = min(backend_labels, key=lambda label: measured[label]["us"]["median"])
-                timings[cache] = dict(
-                    arms=measured,
-                    on_speedup=baseline / measured["on"]["us"]["median"],
-                    low_channel_speedup=baseline / measured["low_channel"]["us"]["median"],
-                    best_backend=best,
-                    on_vs_best_backend=measured[best]["us"]["median"] / measured["on"]["us"]["median"],
-                    low_channel_vs_best_backend=measured[best]["us"]["median"] / measured["low_channel"]["us"]["median"],
-                )
+                timings[cache] = summarize_samples(samples)
             for label, (capture, _, _) in captures.items():
                 arms[label]["output"].fill_(float("nan"))
                 capture.replay()
@@ -347,13 +362,7 @@ def main():
             raise RuntimeError(f"provenance changed during measurement: {key}")
     if sources != source_identity():
         raise RuntimeError("source contents changed during measurement")
-    result["summary"] = {
-        cache: {
-            metric: summary([case["captured"][cache][metric] for case in result["cases"]])
-            for metric in ("on_speedup", "low_channel_speedup", "on_vs_best_backend", "low_channel_vs_best_backend")
-        }
-        for cache in ("warm", "flushed")
-    }
+    result["summary"] = {cache: summarize_cases(result["cases"], cache) for cache in ("warm", "flushed")}
     result["complete"] = True
     write_json(args.output, result)
     print(json.dumps(result["summary"], indent=2, allow_nan=False))

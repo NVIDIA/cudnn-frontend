@@ -232,9 +232,12 @@ python benchmark/conv/frost/benchmark_low_channel.py \
 Each grid has 32 cells. The benchmark measures actual automatic opt-in off/on,
 an explicitly pinned low-channel plan, and the best numerically valid backend
 plan from a bounded search: up to 32 distinct configurations from modes
-A/B/FALLBACK with a 1 GiB workspace cap. This is not an exhaustive backend
-oracle. Optional search candidates failing the numerical reference are
-recorded and excluded; every automatic and low-channel arm must pass.
+A/B/FALLBACK with a 1 GiB workspace cap. Only eligible `backend_*` arms
+compete, even when one matches the automatic baseline. If none survive,
+the winner and both ratios against it are null. Summaries count cases with
+a winner and omit missing ratios. A metric with no observations is null.
+Optional candidates failing the numerical reference are recorded and
+excluded. Every automatic and low-channel arm must pass.
 Results retain selected identities, losses, all timing samples and exclusions.
 Timing uses 11 samples of 50 captured GPU replays, 10 warmups, and warm or
 512 MiB-flushed caches. Independent FP64 numerics, poisoned outputs and
