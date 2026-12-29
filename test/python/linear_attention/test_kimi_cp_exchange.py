@@ -31,6 +31,37 @@ def test_boundary_at_slab_and_invalid_layout():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("size,slab,limit", [(32, 8192, 4), (32, 16384, 2), (64, 4096, 10), (64, 8192, 10)])
+def test_short_chain_limit(size, slab, limit):
+    from cudnn.linear_attention.kimi_cp import _prefer_short_chain
+
+    # The last token of a document ending on a rank boundary is on the previous rank.
+    end = (limit + 1) * slab
+    rest = list(range(end + slab, size * slab + 1, slab))
+    assert _prefer_short_chain([0, 1, end, *rest], size)
+    assert not _prefer_short_chain([0, 1, end + 1, *rest], size)
+    assert not _prefer_short_chain([0, end, size * slab], size)
+    assert not _prefer_short_chain(list(range(0, size * slab + 1, slab)), size)
+    assert not _prefer_short_chain([0, 2 * slab, 4 * slab], 4)
+
+
+@pytest.mark.L0
+def test_short_chain_dispatch():
+    from types import SimpleNamespace
+
+    from cudnn.linear_attention.kimi_cp import Plan
+
+    plan = Plan(Layout.from_bounds([0, 4, 8], 2, 0), None, (0, 1), torch.tensor([0, 4]), "pieces")
+    boundary = SimpleNamespace(links={1: object()})
+    plan.boundaries_by_heads[64] = boundary
+    assert plan.strategy_for_heads(64) == "doc_boundary"
+    assert plan.strategy_for_heads(32) == "pieces"
+    assert plan.boundary_for_heads(32) is None
+    plan.close()
+    assert not boundary.links
+
+
+@pytest.mark.L0
 def test_piece_offsets_and_document_scans():
     from cudnn.linear_attention._kimi_cp_pieces import PieceExchange
 
