@@ -4689,6 +4689,8 @@ def test_sm107_head_subgroups_match_full_group_gradients(monkeypatch, group, chu
     monkeypatch.setattr(sm107, "_SM107_WS_BUDGET_BYTES", chunk * sq * skv * 2)
     candidate = _run(**kwargs).check()
     assert seen and set(seen) == {(1, chunk, group)}, seen
+    for a, b in zip(candidate.outs[0], candidate.outs[1]):
+        assert torch.equal(a.view(torch.int16), b.view(torch.int16))
     for reference, actual in zip(original.outs, candidate.outs):
         for a, b in zip(reference, actual):
             assert torch.equal(a.view(torch.int16), b.view(torch.int16))
