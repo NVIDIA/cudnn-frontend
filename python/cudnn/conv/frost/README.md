@@ -196,8 +196,10 @@ Plain convolution, optional same-dtype channel bias, and optional ReLU are
 supported in that order. ReLU propagates NaNs. Padded input taps still multiply
 their weights, so a NaN or Inf weight produces NaN at those taps as in the
 reference convolution. Fused intermediates must be FP32. Residual addition,
-other activations, mixed storage dtypes, grouped convolution, dynamic shapes
-and runtime shape overrides decline. The family uses zero workspace and
+other activations, mixed storage dtypes and grouped convolution decline.
+The dynamic shape flag alone permits a plan specialized to the declared
+dimensions and strides. Graphs that enable shape overrides decline, and
+execution rejects shape or stride overrides. The family uses zero workspace and
 the common current-buffer and caller-stream execution contract above.
 
 Nine finite configurations across five kernel variants reuse public knob
