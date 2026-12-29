@@ -1051,7 +1051,7 @@ def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
     # behind eng8 and an unsplit one trails in its own listed classes; from that backend on, and on cc 10.7, an eng10 lead places as before.
     for key in placement.THD_Q1_BEHIND_UNRUN_ENG10_KEYS:
         assert key[0] == placement.THD_Q1_FAST_BACKEND_ROWS[key[1]] and key[4:7] == ("q1", "thd", "none"), key
-    cc103 = [dict(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv) for d in (64, 128) for h_q, h_kv, b, s_kv in ((64, 4, 48, 6144), (64, 64, 24, 1536))]
+    cc103 = [dict(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv) for d in (64, 128) for h_q, h_kv, b, s_kv in ((64, 4, 48, 896), (64, 64, 24, 1536))]
     cells = [(cc, c) for cc in ((10, 0), (10, 3)) for c in unsplit + cc103 + [dict(split, s_kv=s) for s in kvs]]
     version[0] = since - 1
     for cc, cell in cells:
