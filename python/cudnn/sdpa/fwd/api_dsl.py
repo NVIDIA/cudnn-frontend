@@ -1462,8 +1462,8 @@ class SdpaFwdDsl(APIBase):
         self.kv_scale_th = bool(kv_scale_th)
         self.split_kv_runtime = bool(split_kv_runtime)
         self.dense_bounded = bool(dense_bounded)
-        if device_scale and not isinstance(self, (SdpaFwdDslSm100, SdpaFwdDslSm120)):
-            raise NotImplementedError("a device-resident attn_scale (device_scale) is served by SM100 and SM120 bodies only")
+        if device_scale and not isinstance(self, (SdpaFwdDslSm100, SdpaFwdDslSm120, SdpaFwdDslSm90)):
+            raise NotImplementedError("a device-resident attn_scale (device_scale) is served by SM90, SM100 and SM120 bodies only")
         self.device_scale = bool(device_scale)
         # THD Stats declared WITHOUT ragged offsets: per-batch padded (b, s_max, h)
         # rows (FlashInfer's form). The kernel stores per batch; the adapter fills
@@ -7050,7 +7050,23 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         for refused, feature in pending:
             self._not_implemented_error_if(refused, f"{feature} is not yet supported on SM90")
 
-        if self.scale_softmax is None:
+        if self.device_scale:
+            # The three-warpgroup kernel multiplies the template's scale by the loaded one and handles its sign and zero,
+            # so the template carries scale 1 (the positive mode).
+            self._not_implemented_error_if(self._scale_softmax_requested, "a device_scale specialization takes no constructor scale_softmax")
+            self._not_implemented_error_if(
+                self.flavor != _SM90_D512_FLAVOR
+                or self._fp8
+                or self._mixed_fp8_kv
+                or self._nvfp4_kv
+                or self.bias_desc is not None
+                or self.batch_invariant
+                or self.score_max_desc is not None
+                or self.score_sum_exp_desc is not None,
+                "device_scale: the SM90 three-warpgroup body over half Q/K/V without bias or score outputs reads a device attn_scale",
+            )
+            self.scale_softmax = 1.0
+        elif self.scale_softmax is None:
             self.scale_softmax = 1.0 / math.sqrt(d_qk)
         # The kernel specializes on the scale's sign; a literal zero stays zero.
         scale = self.scale_softmax
@@ -7194,6 +7210,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             and self.k_desc.dtype == self.v_desc.dtype
             and tuple(self.k_desc.stride) == tuple(self.v_desc.stride),
             dense_bounded=self.dense_bounded,
+            device_scale=self.device_scale,
         )
         if self._fp8:
             # D128: contract_fp8.d128_kv_tile (128-key overlapped tiles for a causal band short of a long walk, 256-key
@@ -7410,8 +7427,12 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         amax_o: Optional[torch.Tensor] = None,
         descale_s: Optional[torch.Tensor] = None,
         scale_s: Optional[torch.Tensor] = None,
+        attn_scale_tensor: Optional[torch.Tensor] = None,
     ) -> None:
         """Execute tensors matching the compiled specialization, on the plan's device: the launcher only checks that operands agree.
+
+        ``attn_scale_tensor`` (APPENDED): the FP32 one-element device scalar of a ``device_scale`` specialization, read by the
+        kernel at launch (so it may change between CUDA Graph replays; any sign); required iff ``device_scale``.
 
         ``bias_tensor`` (appended) is the ``sample_bias`` plan's additive bias; the prepared binder checks its
         dtype, shape, strides, alignment and device against the declaration. ``score_max_tensor`` / ``score_sum_exp_tensor``
@@ -7453,6 +7474,15 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             )
         self._value_error_if(
             self.lse_desc is None and lse_tensor is not None, "this specialization was compiled without an LSE output; construct the API with sample_lse"
+        )
+        self._value_error_if(
+            (attn_scale_tensor is None) == self.device_scale,
+            "attn_scale_tensor is required by a device_scale specialization and taken by no other",
+        )
+        self._value_error_if(self.device_scale and scale_softmax is not None, "a device_scale specialization takes no host scale_softmax")
+        self._value_error_if(
+            attn_scale_tensor is not None and attn_scale_tensor.is_neg(),
+            "attn_scale_tensor has torch's lazy negative bit set (its storage holds the opposite sign); pass attn_scale_tensor.resolve_neg()",
         )
         scale = self.scale_softmax if scale_softmax is None else float(scale_softmax)
         self._value_error_if(
@@ -7514,7 +7544,16 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             stats_desc = next((d for d in (self.lse_desc, self.score_max_desc, self.score_sum_exp_desc) if d is not None), None)
             lse_geometry = None if stats_desc is None else (tuple(stats_desc.shape), tuple(stats_desc.stride))
             # SM90's host consumes natural scale units, including literal zero.
-            execute_native_thd_tensors(spec, buffers, ws_ptr, stream, scale, lse_bhs_geometry=lse_geometry, scores=(score_max_tensor, score_sum_exp_tensor))
+            execute_native_thd_tensors(
+                spec,
+                buffers,
+                ws_ptr,
+                stream,
+                scale,
+                lse_bhs_geometry=lse_geometry,
+                scores=(score_max_tensor, score_sum_exp_tensor),
+                attn_scale=attn_scale_tensor,
+            )
         elif self.bias_desc is not None or score_max_tensor is not None:
             # Standalone bias and maximum plans use the Python frame. Both are unsplit and unpaged.
             from cudnn._torch_stream import device_context
@@ -7549,7 +7588,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 if workspace.device != q_tensor.device or not workspace.is_contiguous():
                     raise ValueError("cudnn.sdpa: the claim counter's workspace must be contiguous and on the Q tensor's CUDA device")
                 ws_ptr = self._scratch_base(workspace, "SdpaFwdDslSm90", _SM90_D128_CLAIM_WORKSPACE_BYTES)
-            execute_native_dense_tensors(spec, buffers, stream, scale, ws_ptr)
+            execute_native_dense_tensors(spec, buffers, stream, scale, ws_ptr, attn_scale=attn_scale_tensor)
         self._logger.debug("execute completed")
 
     def _thd_plan(self):
