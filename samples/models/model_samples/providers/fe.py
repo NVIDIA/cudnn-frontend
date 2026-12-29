@@ -1255,8 +1255,6 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
         return GdnPromptEntries(reference.row, reference.model, reference.facts, reference.options, block=self)
 
     def __call__(self, x, z, hidden, slot_ids, params, slots, tokens):
-        import torch
-
         p, sequences = params, int(slot_ids.shape[0])
         K0, V0 = p.key_heads * p.head_dim, 2 * p.key_heads * p.head_dim
         declines = self._declines()
