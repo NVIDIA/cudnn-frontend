@@ -38,6 +38,9 @@ each distinct pitch compiles once. Rows at a pitch are served for inference
 only. A call that needs gradients, and every other non-contiguous layout, is
 not taken by the optimized route: a stateful or packed call then declines with
 `NotImplementedError`, and a plain call uses the cuDNN library's primitive.
+That primitive takes activations, filter and bias of one dtype, so a plain call
+with BF16 activations and an FP32 filter has no route left and declines with
+`NotImplementedError` as well.
 
 The optimized route reads and writes storage. A lazy negative view
 (`Tensor.is_neg()`) stores the negation of its values behind the layout of the
@@ -71,7 +74,11 @@ The current optimized route covers dense and `cu_seqlens`-packed BF16-activation
 width-four SiLU forward and backward, including mathematical `W - 1` initial
 and final state. Weights may be BF16, or FP32 without bias (BF16 activations
 with an FP32 depthwise filter); the FP32-weight epilogue is only tested without
-bias, so an FP32 weight with bias declines explicitly. The implementation adapts
+bias, so an FP32 weight with bias declines explicitly. BF16 activations with an
+FP32 filter are served by the optimized route only: the cuDNN library's
+primitive takes one dtype for activations, filter and bias. Wherever the
+optimized route is not taken, such a call declines with `NotImplementedError`,
+plain, stateful or packed. The implementation adapts
 state to a private full-width buffer without exposing its storage or layout.
 `seq_idx` remains reserved and declines explicitly until a matching backend
 exists.
@@ -81,7 +88,8 @@ The optimized route runs on compute capabilities 8.0, 8.6, 8.7, 8.9, 9.0,
 its own target, so there the route additionally needs a CuTe DSL build that
 names that target and binds a CUDA 13.4 or newer compiler; without one the
 route is not taken (a stateful or packed call then declines with
-`NotImplementedError`, and a plain call uses the cuDNN library's primitive).
+`NotImplementedError`, and a plain call uses the cuDNN library's primitive, or
+declines likewise when its filter is FP32 with BF16 activations).
 When the loaded cuDNN library reports that it does not support a call on the
 device (a status of its `NOT_SUPPORTED` family), `cudnn.ops.causal_conv1d`
 raises `NotImplementedError` naming the compute capability and the status;

@@ -1005,6 +1005,30 @@ def test_mixed_fp32_weight_declines_explicitly_when_native_layout_is_unavailable
     assert module._get_causal_conv1d_last_route() is None
 
 
+def test_plain_call_on_pitched_rows_with_an_fp32_filter_that_needs_gradients_declines(monkeypatch):
+    """BF16 activations with an FP32 filter have the native route only. Pitched rows leave it when gradients are needed, and
+    the plain call then declines in front of the library primitive, which takes one dtype."""
+
+    module = _ops_module()
+    x, _ = _pitched_operands()
+    weight = torch.randn(x.shape[1], 4, dtype=torch.float32).as_subclass(_OnDevice)
+    _device_with_dsl(monkeypatch, module, (10, 0), None)
+
+    def unreachable(*args, **kwargs):
+        raise AssertionError("neither route may run")
+
+    monkeypatch.setattr(module, "_run_causal_conv1d_bulk_backend", unreachable)
+    monkeypatch.setattr(module.torch.ops.cudnn, "causal_conv1d_fwd_primitive", unreachable)
+
+    with torch.no_grad():
+        assert module._can_route_causal_conv1d_bulk(x, weight, None, None, "silu") is True
+    weight.requires_grad_()
+    assert module._can_route_causal_conv1d_bulk(x, weight, None, None, "silu") is False
+    with pytest.raises(NotImplementedError, match="BF16 activation with FP32 weight requires the native"):
+        module.causal_conv1d(x, weight, activation="silu")
+    assert module._get_causal_conv1d_last_route() is None
+
+
 def test_last_route_diagnostic_stays_out_of_torch_compile_graph(monkeypatch):
     module = _ops_module()
     x = torch.randn(2, 8, 5)
