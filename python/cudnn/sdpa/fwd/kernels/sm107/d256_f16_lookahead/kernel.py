@@ -2864,6 +2864,7 @@ def compile(  # noqa: A001
         attn_scale_ptr=P(cutlass.Float32, 4) if has_device_scale else None,
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
+        portable=True,
         symbol="frost_sdpa_fwd",
     )
 
