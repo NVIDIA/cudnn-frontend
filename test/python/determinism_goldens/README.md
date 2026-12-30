@@ -84,6 +84,25 @@ Not covered: GB200 / GB300 / VR200; the disassembly is of the kept PTX assembled
 the launch loaded; the warm stress restores the slots inside its launch, so two copies and the call's verdict launch run
 between the helper's poison launch and the loop; on R100 its 576 thread blocks are 2.67 per SM, below the control's 3.
 
+### Prequantized batch-invariant routed MoE weights on SM100 (2026-12-28 PT)
+
+`ops.moe_prepare_weights` loads linear or already prepared weights for the existing forward-only
+per-tensor FP8, NVFP4 (per-token and static intermediate), MXFP4 and MXFP4 with MXFP8 activation recipes.
+No kernel arithmetic or golden record changes. Backward remains unsupported. SM103 and SM107 are unverified.
+
+On SM100 (148 SMs), torch 2.15.0+cu132, CUDA driver 13030, cuDNN 9.26 and CuTe DSL 4.8.1,
+`test_checkpoint_reload` compared the original pack and the restored and reloaded tensors byte for byte.
+For each recipe it compared four forward executions with concurrent stream work and a reordered subset with a duplicate token
+against the floating-weight preparation path (137 tokens, four experts, top two, H=I=128).
+`test_current_stream_and_cuda_graph` also verified that graph replay uses a second set of experts loaded into the original buffers.
+All five `test_checkpoint_flashinfer_parity` cases matched the FlashInfer `b2d7494ee` weight and scale bytes.
+
+From `test/python`, run `python -m pytest moe/cutedsl/test_batch_invariant_moe.py -m L0 -k 'checkpoint_reload or checkpoint_flashinfer_parity or current_stream_and_cuda_graph'`
+and `python -m pytest moe/cutedsl/test_moe_checkpoint.py -m cpu_only_test`.
+The 19 CPU cases cover both gate orders and ungated experts, the inverse permutation, padding and invalid reloads.
+The existing W4A16 identity case has no committed record for runtime `7a2f74b324cc8da1`.
+It matched a separate recording made on the unmodified `ffa0c0279` base and the input and output hashes in `aa6120c0182e69f6`.
+
 ### SM100 / SM103 / SM107 paged D128 FP8 64-row body: persistent CTAs (2026-12-28 PT)
 
 When a plan's grid runs more than two waves of units of at most 16 KV tiles (`contract.persist_fields`), the paged D128
@@ -1124,6 +1143,18 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/linear_attention/batch_invariant/gdn/goldens" \
 
 - **Rule 11 PTX pin, shared-memory stage warm stress, contract checks, and sanitizers**: `test_no_deprecation_warnings_and_ptx_pins` compiles `prefill_bt64`, `step`, and `span` to PTX and verifies `warm_stress.release_dependence` across all 15 SMEM/TMEM consumer stage-release arrives (`consume_then_arrive`), register-dependent `barrier.sync.aligned`, and unaligned `barrier.sync` on the subset barrier. `test_warm_stress_stage_handback` ran 3,000 warm + 3,000 SMEM-poisoned launches on `gdn_bi_decode_step` (320 thread blocks = 2.16/SM, 4 stage refills/launch), `gdn_bi_span_commit` (320 thread blocks = 2.16/SM, 6 stage refills/launch), and `gdn_bi_prefill_bt64` with **0 failures** (95% upper rate bound `< 0.0998%`, positive control ring 200/200 failures on SM100). Contract tests cover pre-import DSL/compiler/target declines, disjoint arena views, host-read-free short-span mirror dispatch and captured offset lifetime, PyTorch autograd version tracking (`initial_state`, `output`, `train_states`) and inference-mode transitions, CUDA Graph capture/replay under `torch.cuda.set_sync_debug_mode("error")` with zero allocations, side-stream pool initialization ordered via `cudnn.frost.init_order`, fresh-process `compiled_cache` reload, L1 1,023-step decode sweeps, Lean 4 proofs, and `compute-sanitizer` (`memcheck`, `synccheck`, `racecheck`: `0 errors`, `0 warnings`).
 - **Unverified lanes**: Physical SM103 and SM107 GPU execution were unavailable on this host and remain unverified.
+
+#### GDN warm calls and checkpoint reuse (2026-12-29)
+
+Rechecked the forward-only `gdn.bf16.c64` path on SM100 with the host-side changes based on `0023fb394`, cuDNN 9.26.0, PyTorch 2.15.0+cu132, and CuTe DSL 4.8.1 (CUDA 13.4 compiler). The packed case keeps 130 tokens while alternating the split between 65 and 63 and swapping slot order. It compares the output rows, next decode row and FP32 state byte for byte with independent one-sequence calls. The cache test checks warm prefill and decode with fresh pools, entry recording, and disabled and cleared memoization.
+
+From `test/python`, the following run passed all 86 cases, including both existing goldens, graph replay, cross-stream ordering, warm stress and Lean conformance. No failures or skips. SM103 and SM107 remain unverified for this change. This entry has no backward operation.
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/linear_attention/batch_invariant/gdn/goldens" \
+  python -m pytest -q -rs --tb=short -n 1 -m 'L0 or L1' linear_attention/batch_invariant/gdn
+```
 
 ### Windowed NVFP4 MegaMoE weight gradients
 
@@ -3266,6 +3297,23 @@ To reproduce the strict check with CuTe DSL 4.8.1 and CUDA 13.4, run from `test/
 ```bash
 CUDNN_DETERMINISM_GOLDENS="$PWD/moe/cutedsl/goldens" CUBLAS_WORKSPACE_CONFIG=:4096:8 \
     python -m pytest -n0 -q -rs -m 'L0 or L1' moe/cutedsl/ -k 'mxfp4_bf16 and not flashinfer'
+```
+
+### Recurrent KDA host offsets and slots (2026-12-28)
+
+The [forward suite](../linear_attention/batch_invariant/test_batch_invariant_recurrent_kda.py) compares BF16 prefill rows, FP32 boundary states, the next decode row and the updated pool byte for byte against device-only calls. It covers host-only inputs, conflicting device values, default and reordered slots, and packed lengths (16, 32), (15, 17), (33, 7) and (401, 409). The captured decode replays changed tokens with a stale host offset hint. Stateless forward and speculative verification also ignore a paired hint. Invalid host metadata is rejected before updating the pool.
+
+Tested on one SM100 with the host metadata change based on `8996dfb6d`, cuDNN 9.26.0, PyTorch 2.15.0+cu132, CuTe DSL 4.8.1 and CUDA 13.4 compilation. No goldens changed. SM103 and SM107 remain unverified for this change. This class has no backward API.
+
+```bash
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+export CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+suite=linear_attention/batch_invariant/test_batch_invariant_recurrent_kda.py
+python -m pytest "$suite" -m L0 -q -rs
+# 25 passed in 23.09s
+python -m pytest "$suite" -m 'L0 or L1' -q -rs --tb=short
+# 29 passed in 48.51s, including the 25 L0 cases
 ```
 
 ### Batch-invariant recurrent KDA forward (`kda.bf16.c16`, 2026-12-13)

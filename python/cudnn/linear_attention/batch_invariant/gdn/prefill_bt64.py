@@ -115,7 +115,7 @@ from cudnn._cutlass_compat import (
     setmaxregister_decrease,
     setmaxregister_increase,
 )
-from cudnn.frost.compiled_cache import compile_cached
+from cudnn.frost.compiled_cache import _lookup_memo, compile_cached
 from cudnn.frost.device import compute_capability, device_context, multiprocessor_count, resolve_device
 from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, consumed_zero, release_zero
@@ -4543,6 +4543,34 @@ def _compile_prefill(
     store_align: int,
     load_align: int,
 ):
+    key_parts = (
+        kernel_variant,
+        num_sm,
+        HQ,
+        HV,
+        DK,
+        int(is_GQA),
+        int(use_initial_state),
+        int(store_final_state),
+        int(enable_checkpoints),
+        int(use_state_indices),
+        cu_seqlens_dtype_str,
+        state_indices_dtype_str,
+        cu_checkpoints_dtype_str,
+        output_state_indices_dtype_str,
+        checkpoint_state_indices_dtype_str,
+        prefix_lens_dtype_str,
+        state_stride_divisibility,
+        store_align,
+        load_align,
+    )
+    cache_key = f"{PREFILL_MODULE}_v5_" + "_".join(str(p).replace(".", "_") for p in key_parts)
+    options = f"{compile_options(device_index)} --opt-level 3"
+
+    _, cached = _lookup_memo(cache_key, PREFILL_MODULE, options, device_index=device_index)
+    if cached is not None:
+        return cached
+
     use_output_state_indices = output_state_indices_dtype_str != "none"
     use_checkpoint_state_indices = checkpoint_state_indices_dtype_str != "none"
     use_prefix_lens = prefix_lens_dtype_str != "none"
@@ -4597,30 +4625,6 @@ def _compile_prefill(
     ws_size = GatedDeltaNetChunkedKernel.get_workspace_size(num_sm, 1, HQ, HV, True)
     ws_fk = make_fake_compact_tensor(cutlass.Int8, (ws_size,), assumed_align=16)
     stream_fk = make_fake_stream(use_tvm_ffi_env_stream=True)
-
-    key_parts = (
-        kernel_variant,
-        num_sm,
-        HQ,
-        HV,
-        DK,
-        int(is_GQA),
-        int(use_initial_state),
-        int(store_final_state),
-        int(enable_checkpoints),
-        int(use_state_indices),
-        cu_seqlens_dtype_str,
-        state_indices_dtype_str,
-        cu_checkpoints_dtype_str,
-        output_state_indices_dtype_str,
-        checkpoint_state_indices_dtype_str,
-        prefix_lens_dtype_str,
-        state_stride_divisibility,
-        store_align,
-        load_align,
-    )
-    cache_key = f"{PREFILL_MODULE}_v5_" + "_".join(str(p).replace(".", "_") for p in key_parts)
-    options = f"{compile_options(device_index)} --opt-level 3"
 
     with device_context(device_index):
         return compile_cached(
