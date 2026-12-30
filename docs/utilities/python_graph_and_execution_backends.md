@@ -701,7 +701,9 @@ artifact can never be reused by accident:
   carries the full key, symbol and signature and is compared on load; the
   object is written first and the record after it (the commit marker), both
   via temp file + `os.replace`, so a crash or a concurrent writer never
-  yields a loadable entry without its key.
+  yields a loadable entry without its key. The object sits in a subdirectory
+  named after the CPU features it was compiled for, which the record lists, so
+  hosts with different CPUs can replace an entry while others read it.
 - **Anything doubtful is a miss**: missing, malformed, mismatched, or an
   object `load_module` refuses (an arch the device cannot run). Never an error.
 - **Concurrent cold callers share a compilation on POSIX.** A cache miss takes

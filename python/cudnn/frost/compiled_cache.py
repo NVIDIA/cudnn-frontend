@@ -14,8 +14,8 @@ instead.
 Layout, and the rules that keep a stale artifact from ever being reused:
 
     <root>/v2/<env_hash>/manifest.json           the environment identity, human-readable
-    <root>/v2/<env_hash>/<entry_hash>/kernel.o   the exported tvm-ffi object
-    <root>/v2/<env_hash>/<entry_hash>/entry.json the key and calling convention it was stored under (commit marker)
+    <root>/v2/<env_hash>/<entry_hash>/<cpu_hash>/kernel.o   the exported tvm-ffi object
+    <root>/v2/<env_hash>/<entry_hash>/entry.json            the key and calling convention it was stored under (commit marker)
 
 - ``env_hash`` is the content hash of :func:`environment_manifest`: frontend
   version and a digest of the whole ``cudnn`` package's source (the shared
@@ -44,6 +44,8 @@ Layout, and the rules that keep a stale artifact from ever being reused:
 - The host half of an object is compiled for the CPU it was built on, so ``entry.json``
   records that CPU's instruction-set extensions (:func:`host_cpu_features`). A host that
   lacks one of them treats the entry as a miss and replaces it with an object both can run.
+  ``cpu_hash`` is the hash of those extensions, so a reader holding a record never opens an object
+  built for another CPU while a different host replaces the entry.
 - Missing, unreadable, mismatched: a miss, never an error. The object is
   written to a temporary name and renamed into place; ``entry.json`` is written
   after it, so a crash never leaves a loadable entry without its key.
@@ -106,7 +108,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 _SCHEMA = "v2"  # v2: the record carries the runtime wrapper spec, not a Python signature
 _ENV_DIR = "CUDNN_FRONTEND_COMPILED_CACHE"
@@ -413,9 +415,21 @@ def host_cpu_features() -> Tuple[str, ...]:
     return _HOST_CPU_FEATURES
 
 
+def _built_for(record: Dict[str, Any]) -> Optional[List[str]]:
+    """The CPU features ``record`` says its object may use, or None if the field is missing or malformed."""
+    features = record.get("host_cpu")
+    return features if isinstance(features, list) and all(isinstance(f, str) for f in features) else None
+
+
 def _runs_on_this_host(record: Dict[str, Any]) -> bool:
-    built_for = record.get("host_cpu")
-    return isinstance(built_for, list) and set(built_for) <= set(host_cpu_features())
+    built_for = _built_for(record)
+    return built_for is not None and set(built_for) <= set(host_cpu_features())
+
+
+def _object_path(entry: Path, host_cpu: Iterable[str]) -> Path:
+    """Where ``entry`` keeps its object built for ``host_cpu``. Objects for different CPUs never share a path, so
+    the features in a record always describe the object it leads to."""
+    return entry / _digest(_canonical(sorted(host_cpu))) / _OBJECT
 
 
 def _canonical(obj: Any) -> str:
@@ -682,7 +696,7 @@ def _try_load(entry: Path, key: str, symbol: str):
     if not _runs_on_this_host(record):
         _count("foreign_host")
         return None
-    obj = entry / _OBJECT
+    obj = _object_path(entry, _built_for(record))
     if not obj.is_file():
         return None
     try:
@@ -695,6 +709,7 @@ def _try_load(entry: Path, key: str, symbol: str):
             return None
         wrapper._compiled_cache_module = module  # keep the engine alive as long as the callable
         wrapper._compiled_cache_entry = str(entry)
+        wrapper._compiled_cache_object = str(obj)
         wrapper._compiled_cache_raw = raw  # positional-only tvm_ffi.Function, for a prepared lane
         if isinstance(record.get("kernels"), list):
             wrapper.kernel_info = dict.fromkeys(record["kernels"])
@@ -718,12 +733,12 @@ def device_binary(compiled: Any) -> Optional[bytes]:
     A reloaded entry's host object embeds the device image of its kernels, whose first CUDA ELF this returns. An
     in-process object (the cache disabled, or a kernel it does not persist) returns its ``CUBIN`` artifact, which the DSL
     keeps only when compiled with ``--keep-cubin``."""
-    entry = getattr(compiled, "_compiled_cache_entry", None)
-    if entry is None:
+    obj = getattr(compiled, "_compiled_cache_object", None)
+    if obj is None:
         artifacts = getattr(compiled, "artifacts", None)
         return getattr(artifacts, "CUBIN", None)
     try:
-        data = (Path(entry) / _OBJECT).read_bytes()
+        data = Path(obj).read_bytes()
     except OSError:
         return None
     at = 0
@@ -759,14 +774,17 @@ def _export(entry: Path, compiled: Any, key: str, symbol: str, manifest: Dict[st
         _write_atomic(manifest_path, json.dumps(manifest, indent=1, sort_keys=True).encode("utf-8"))
     # export_to_c writes the file itself, so it gets a unique temp name and is
     # renamed into place; a reader sees the whole object or nothing.
-    tmp = entry / f"{_OBJECT}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
+    host_cpu = list(host_cpu_features())
+    obj = _object_path(entry, host_cpu)
+    obj.parent.mkdir(exist_ok=True)
+    tmp = obj.parent / f"{_OBJECT}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
     try:
         compiled.export_to_c(str(tmp), function_name=symbol)
-        os.replace(tmp, entry / _OBJECT)
+        os.replace(tmp, obj)
     finally:
         if tmp.exists():
             tmp.unlink()
-    record = {"schema": _SCHEMA, "key": key, "symbol": symbol, "wrapper": wrapper, "host_cpu": list(host_cpu_features())}
+    record = {"schema": _SCHEMA, "key": key, "symbol": symbol, "wrapper": wrapper, "host_cpu": host_cpu}
     kernels = getattr(compiled, "kernel_info", None)
     if isinstance(kernels, Mapping) and all(isinstance(name, str) for name in kernels):
         record["kernels"] = list(kernels)  # the launch-facts symbols (cudnn.frost.launch_facts), in launch order
@@ -1119,7 +1137,7 @@ def _record(compiled: Any) -> None:
     if not stack or entry is None:
         return
     entry = Path(entry)
-    if (entry / _ENTRY).is_file() and (entry / _OBJECT).is_file() and entry not in stack[-1]:
+    if (entry / _ENTRY).is_file() and entry not in stack[-1]:  # the record is the commit marker
         stack[-1].append(entry)
 
 
@@ -1130,11 +1148,11 @@ def read_entry(entry: Path) -> Optional[Tuple[Dict[str, Any], bytes]]:
     :func:`seed_entry` compares against its own before installing anything."""
     manifest = _read_json(entry.parent / _MANIFEST)
     record = _read_json(entry / _ENTRY)
-    try:
-        data = (entry / _OBJECT).read_bytes()
-    except OSError:
+    if not isinstance(manifest, dict) or not isinstance(record, dict) or _built_for(record) is None:
         return None
-    if not isinstance(manifest, dict) or not isinstance(record, dict):
+    try:
+        data = _object_path(entry, _built_for(record)).read_bytes()
+    except OSError:
         return None
     return {"environment": manifest, "entry": entry.name, "record": record}, data
 
@@ -1173,13 +1191,13 @@ def seed_entry(description: Dict[str, Any], data: bytes, device: Optional[int] =
         return False
     entry = get_cache_dir() / _SCHEMA / _digest(_canonical(manifest)) / name
     installed = _read_json(entry / _ENTRY)
-    if isinstance(installed, dict) and _runs_on_this_host(installed) and (entry / _OBJECT).is_file():
+    if isinstance(installed, dict) and _runs_on_this_host(installed) and _object_path(entry, _built_for(installed)).is_file():
         return True
     entry.mkdir(parents=True, exist_ok=True)
     manifest_path = entry.parent / _MANIFEST
     if not manifest_path.exists():
         _write_atomic(manifest_path, json.dumps(manifest, indent=1, sort_keys=True).encode("utf-8"))
-    _write_atomic(entry / _OBJECT, data)
+    _write_atomic(_object_path(entry, _built_for(record)), data)
     _write_atomic(entry / _ENTRY, json.dumps(record, indent=1, sort_keys=True).encode("utf-8"))
     _count("seeded")
     return True

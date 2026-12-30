@@ -670,7 +670,7 @@ def _fake_entry(root, manifest, key="k|kernel|--enable-tvm-ffi"):
     entry = cc._entry_dir(root, manifest, key)
     entry.mkdir(parents=True)
     (entry.parent / cc._MANIFEST).write_text(json.dumps(manifest))
-    (entry / cc._OBJECT).write_bytes(b"\x7fELF object")
+    cc._write_atomic(cc._object_path(entry, []), b"\x7fELF object")
     (entry / cc._ENTRY).write_text(json.dumps({"schema": cc._SCHEMA, "key": "k", "symbol": "kernel", "wrapper": {}, "host_cpu": []}))
     return entry
 
@@ -746,7 +746,71 @@ def test_an_entry_built_for_a_newer_cpu_is_a_miss_and_is_replaced(tmp_path, monk
     assert cc._try_load(entry, "k", "kernel") is not None
 
     on_host("avx2", "avx512f")
-    assert cc._try_load(entry, "k", "kernel") is not None and (entry / cc._OBJECT).read_bytes() == b"avx2"
+    loaded = cc._try_load(entry, "k", "kernel")
+    assert pathlib.Path(loaded._compiled_cache_object).read_bytes() == b"avx2"
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("reader", ["load", "read_entry"])
+def test_an_entry_replaced_after_its_record_was_read_still_pairs_the_object(tmp_path, monkeypatch, reader):
+    """Another host replaces the entry between the reader's two file reads: the reader must get the object its record describes."""
+    import cutlass
+
+    class Compiled:
+        def __init__(self, code):
+            self.code = code
+
+        def export_to_c(self, path, function_name):
+            pathlib.Path(path).write_bytes(self.code)
+
+    def export(code, *features):
+        with monkeypatch.context() as other_host:
+            other_host.setattr(cc, "_HOST_CPU_FEATURES", features)
+            cc._export(entry, Compiled(code), "k", "kernel", manifest, spec)
+
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "tier": "portable"}
+    entry = cc._entry_dir(tmp_path, manifest, "k|kernel|--enable-tvm-ffi")
+    spec = {"arg_names": ["a"], "arg_defaults": [], "kwonly_names": [], "kwonly_defaults": {}}
+    opened = []
+
+    def load_module(path, enable_tvm_ffi):
+        opened.append(pathlib.Path(path).read_bytes())
+        return type("Module", (), {"kernel": staticmethod(lambda a: a)})
+
+    monkeypatch.setattr(cutlass.runtime, "load_module", load_module)
+    monkeypatch.setattr(cc, "_HOST_CPU_FEATURES", ("avx2",))
+    export(b"avx2", "avx2")
+    read_json = cc._read_json
+
+    def read_then_replace(path):
+        record = read_json(path)
+        if path.name == cc._ENTRY:
+            export(b"sve", "sve")
+        return record
+
+    monkeypatch.setattr(cc, "_read_json", read_then_replace)
+    if reader == "load":
+        assert cc._try_load(entry, "k", "kernel") is not None and opened == [b"avx2"]
+    else:
+        description, data = cc.read_entry(entry)
+        assert description["record"]["host_cpu"] == ["avx2"] and data == b"avx2"
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("host_cpu", [None, "avx2", [["avx2"]], [{}], [1]], ids=["missing", "string", "nested", "dict", "number"])
+def test_a_malformed_cpu_record_is_a_miss(tmp_path, monkeypatch, host_cpu):
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"}
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None: dict(manifest))
+    entry = _fake_entry(tmp_path / "producer", manifest)
+    description, data = cc.read_entry(entry)
+    record = dict(description["record"], host_cpu=host_cpu)
+    (entry / cc._ENTRY).write_text(json.dumps(record))
+    assert cc._try_load(entry, "k", "kernel") is None and cc.read_entry(entry) is None
+    cc.set_cache_dir(tmp_path / "consumer")
+    try:
+        assert not cc.seed_entry(dict(description, record=record), data)
+    finally:
+        cc.set_cache_dir(None)
 
 
 @pytest.mark.cpu_only_test
@@ -796,7 +860,7 @@ def test_seed_installs_an_entry_only_under_an_identical_environment(tmp_path, mo
         cc.set_cache_dir(tmp_path / "consumer")
         assert cc.seed_entry(description, data) and cc.stats()["seeded"] == 1
         seeded = cc._entry_dir(tmp_path / "consumer", manifest, "k|kernel|--enable-tvm-ffi")
-        assert (seeded / cc._OBJECT).read_bytes() == data
+        assert cc._object_path(seeded, []).read_bytes() == data
         assert json.loads((seeded / cc._ENTRY).read_text()) == description["record"]
         assert cc.seed_entry(description, data) and cc.stats()["seeded"] == 1  # already present: not rewritten
     finally:
