@@ -41,6 +41,14 @@ class MoeEpBackend(Protocol):
         """Release backend-owned resources."""
 
 
+def _note_cleanup_error(primary: BaseException, secondary: BaseException) -> None:
+    """Preserve the original exception and diagnostics from a failed rollback."""
+    if hasattr(primary, "add_note"):
+        primary.add_note(f"MoeEp cleanup failed: {type(secondary).__name__}: {secondary}")
+    else:  # Python 3.10
+        primary.__cause__ = secondary
+
+
 def validate_config(config: ResolvedMoeEpConfig) -> None:
     """Run the selected backend's static capability gate lazily."""
 

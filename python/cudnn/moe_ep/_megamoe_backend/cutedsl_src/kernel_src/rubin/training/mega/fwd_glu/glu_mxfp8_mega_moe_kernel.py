@@ -27,7 +27,9 @@ from ......helpers.training_fwd_batch_invariant import (
     training_fwd_activation,
     validate_training_fwd_batch_invariant,
 )
-from .....schedulers.fc12_scheduler import minimum_phase_interleave_ring_token_blocks
+from .....schedulers.fc12_scheduler import minimum_phase_interleave_hint, minimum_phase_interleave_ring_token_blocks
+
+_UNSPECIFIED = object()
 from .....schedulers.non_clc_mixed_cga import NonClcMixedCgaConfig
 from ......helpers.discrete_weight import (
     WeightStorageMode,
@@ -138,6 +140,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             "dispatch_prologue_experts": OptionalRequirement(int),
             "dispatch_streaming_clusters": OptionalRequirement(int),
             "epi_async_flags": OptionalRequirement(bool),
+            "interleave_source_ranks": OptionalRequirement(bool),
             # Ring workspace: token blocks requested for the dispatch pool and FC1 output (None or 0: off).
             "ring_token_blocks": OptionalRequirement(Optional[int]),
         }
@@ -179,6 +182,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             + (f"_bi_v1_mxq2_colq{int(self.enable_col_quant)}" if self.batch_invariant else "")
             + (f"_pool{self.pool_token_capacity}" if self.token_comm.physical_capacity_mode else "")
             + ("_fusercq" if self.fuse_routed_col_quant else "")
+            + ("_ilv1" if self.token_comm.interleave_source_ranks else "")
             + (f"_rtb{self.ring_token_blocks}" if self.ring_token_blocks else "")
         )
 
@@ -289,10 +293,10 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             fake_arguments["fc1_c"] = None
 
         if self.enable_col_quant:
-            # MoeEP consumes row-major data. The optional fused store requires K-major;
+            # Local integration ABI: col_quant_data is contiguous (token, hidden);
             # col_quant_sf is flat concat_e [hidden_atom][token_atom] E8M0 bytes.
             fake_arguments["col_quant_data"] = fake_tensor(
-                self.ab_dtype, aux_shapes["col_quant_data"], (0, 1) if self.fuse_routed_col_quant else (1, 0), set(), 16
+                self.ab_dtype, aux_shapes["col_quant_data"], (1, 0), set(), 16
             )
             fake_arguments["col_quant_sf"] = fake_tensor(
                 cutlass.Uint8, aux_shapes["col_quant_sf"], (0,), set(), 16
@@ -316,6 +320,152 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
 
         return load_module(path, enable_tvm_ffi=True)[_aot_symbol_prefix]
 
+    @staticmethod
+    def resolve_routed_defaults(
+        *,
+        mma_tiler_mnk: Tuple[int, int, int],
+        cluster_shape_mnk: Tuple[int, int, int],
+        use_2cta_instrs: bool,
+        intermediate_gateup: int,
+        hidden: int,
+        launch_cluster_count: int,
+        max_tokens_per_rank: int,
+        num_topk: int,
+        token_padding_block: int,
+        sf_padding_block: int,
+        token_back_mode: str,
+        enable_col_quant: bool,
+        fc2_in_kernel_topk_reduce: bool = False,
+        dispatch_prologue_experts: Optional[int] = None,
+        dispatch_streaming_clusters: Optional[int] = None,
+        schedule_mode=_UNSPECIFIED,
+        load_balance_mode=_UNSPECIFIED,
+        group_hint=_UNSPECIFIED,
+        epi_flag_batch=_UNSPECIFIED,
+        flag_batch: int = 1,
+        use_stg_fc1=_UNSPECIFIED,
+        fc2_use_bulk=_UNSPECIFIED,
+        fc2_tma_stages: Optional[int] = None,
+        fc2_ublk_bytes=_UNSPECIFIED,
+        epi_defer_bulk_drain=_UNSPECIFIED,
+        epi_async_flags=_UNSPECIFIED,
+        fc2_done_per_token_tile=_UNSPECIFIED,
+        token_in_prefetch_metadata=_UNSPECIFIED,
+        token_in_async_flags=_UNSPECIFIED,
+        router_max_cta_capacity=_UNSPECIFIED,
+        tail_pdl=_UNSPECIFIED,
+        fuse_routed_col_quant=_UNSPECIFIED,
+        promised_sm_override: Optional[int] = None,
+    ) -> dict:
+        """Single source of truth for routed-only Pure Mega fast defaults while honoring explicit overrides."""
+        def _unset(val):
+            return val is _UNSPECIFIED or val is None
+
+        cluster_m, cluster_n = tuple(cluster_shape_mnk)[:2]
+        per_cta_m = mma_tiler_mnk[0] // (2 if use_2cta_instrs else 1)
+        eff_epi_batch = (1, 1) if _unset(epi_flag_batch) else tuple(epi_flag_batch)
+        blocks_fc1 = ceil_div(intermediate_gateup, mma_tiler_mnk[1] * cluster_n)
+        blocks_fc2 = ceil_div(hidden, mma_tiler_mnk[1] * cluster_n)
+        safe_pi_hint = ceil_div(
+            minimum_phase_interleave_hint(
+                blocks_fc1=blocks_fc1,
+                blocks_fc2=blocks_fc2,
+                launch_cluster_cnt_merge_as_preferred=launch_cluster_count,
+            ),
+            eff_epi_batch[0],
+        ) * eff_epi_batch[0]
+        pi_fits = (
+            tuple(mma_tiler_mnk) == (256, 256, 128)
+            and cluster_n == 1
+            and intermediate_gateup % 256 == 0
+            and hidden % 256 == 0
+            and dispatch_prologue_experts is None
+            and dispatch_streaming_clusters is None
+            and load_balance_mode != "static"
+            and (_unset(group_hint) or group_hint >= safe_pi_hint)
+        )
+        if _unset(schedule_mode):
+            schedule_mode = "phase_interleave" if pi_fits else "grouped"
+        if _unset(load_balance_mode):
+            load_balance_mode = "atomic_counter" if schedule_mode == "phase_interleave" else "static"
+        epi_flag_batch = eff_epi_batch
+        if _unset(group_hint):
+            group_hint = max(2, safe_pi_hint) if schedule_mode == "phase_interleave" else launch_cluster_count
+        if _unset(use_stg_fc1):
+            use_stg_fc1 = True
+        if _unset(fc2_use_bulk):
+            fc2_use_bulk = bool(
+                token_back_mode == "epi_warps"
+                and hidden % mma_tiler_mnk[1] == 0
+                and fc2_tma_stages is None
+            )
+        if _unset(fc2_ublk_bytes):
+            fc2_ublk_bytes = (
+                256
+                if (fc2_use_bulk and token_back_mode == "epi_warps" and fc2_tma_stages in (None, 1))
+                else 128
+            )
+        if _unset(epi_defer_bulk_drain):
+            epi_defer_bulk_drain = True
+        if _unset(epi_async_flags):
+            epi_async_flags = bool(max(epi_flag_batch) <= 4)
+        if _unset(fc2_done_per_token_tile):
+            fc2_done_per_token_tile = bool(
+                load_balance_mode == "atomic_counter" or token_back_mode == "epi_warps"
+            )
+        if _unset(token_in_prefetch_metadata):
+            token_in_prefetch_metadata = True
+        if _unset(token_in_async_flags):
+            token_in_async_flags = bool(flag_batch == 1)
+        if router_max_cta_capacity is _UNSPECIFIED:
+            routed_tokens = max_tokens_per_rank * num_topk
+            promised_sms = (
+                promised_sm_override
+                if promised_sm_override is not None
+                else launch_cluster_count * cluster_m * cluster_n
+            )
+            if (
+                4096 <= routed_tokens <= 4096 * 128
+                and ceil_div(routed_tokens, 4096) + 1 <= promised_sms
+            ):
+                router_max_cta_capacity = 4096
+            else:
+                router_max_cta_capacity = None
+        if _unset(tail_pdl):
+            tail_pdl = True
+        if _unset(fuse_routed_col_quant):
+            is_breuse = per_cta_m == 256
+            fc2_is_tma = fc2_use_bulk and token_back_mode != "epi_warps"
+            fuse_routed_col_quant = bool(
+                enable_col_quant
+                and not is_breuse
+                and use_stg_fc1
+                and not fc2_is_tma
+                and not fc2_in_kernel_topk_reduce
+                and (not fc2_use_bulk or fc2_tma_stages in (None, 1))
+                and token_padding_block == 128
+                and sf_padding_block == 128
+                and mma_tiler_mnk[1] == 256
+                and hidden % 256 == 0
+            )
+        return dict(
+            schedule_mode=schedule_mode,
+            load_balance_mode=load_balance_mode,
+            group_hint=group_hint,
+            epi_flag_batch=epi_flag_batch,
+            use_stg_fc1=use_stg_fc1,
+            fc2_use_bulk=fc2_use_bulk,
+            fc2_ublk_bytes=fc2_ublk_bytes,
+            epi_defer_bulk_drain=epi_defer_bulk_drain,
+            epi_async_flags=epi_async_flags,
+            fc2_done_per_token_tile=fc2_done_per_token_tile,
+            token_in_prefetch_metadata=token_in_prefetch_metadata,
+            token_in_async_flags=token_in_async_flags,
+            router_max_cta_capacity=router_max_cta_capacity,
+            tail_pdl=tail_pdl,
+            fuse_routed_col_quant=fuse_routed_col_quant,
+        )
+
     @classmethod
     def from_kwargs(
         cls,
@@ -323,11 +473,11 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         mma_tiler_mnk: Tuple[int, int, int],
         cluster_shape_mnk: Tuple[int, int, int],
         use_2cta_instrs: bool,
-        group_hint: int,
-        token_padding_block: int,
-        sf_padding_block: int,
-        schedule_mode: str = "grouped",
-        load_balance_mode: str = "static",
+        group_hint: Any = _UNSPECIFIED,
+        token_padding_block: int = 128,
+        sf_padding_block: int = 128,
+        schedule_mode: Any = _UNSPECIFIED,
+        load_balance_mode: Any = _UNSPECIFIED,
         static_expert_shape: Optional[Tuple[int, int, int]] = None,
         force_static_sched: bool = True,
         clc_bundle_size: Optional[int] = None,
@@ -351,14 +501,14 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         fc2_in_kernel_topk_reduce: bool = False,
         topk_reduce_persistent: bool = False,
         token_back_mode: Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps"] = "epi_warps",
-        epi_flag_batch: Optional[Tuple[int, int]] = (4, 2),
+        epi_flag_batch: Any = _UNSPECIFIED,
         flag_batch: int = 1,
         gate_up_clamp: Optional[float] = None,
         generate_c: bool = False,
-        use_stg_fc1: bool = False,
+        use_stg_fc1: Any = _UNSPECIFIED,
         combine_format: Optional[CombineFormat] = None,
         act_func: str = "swiglu",
-        fc2_use_bulk: bool = False,
+        fc2_use_bulk: Any = _UNSPECIFIED,
         fc2_tma_stages: Optional[int] = None,
         enable_col_quant: bool = False,
         weight_storage_mode: WeightStorageMode = "contiguous",
@@ -367,17 +517,18 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         # ``dispatch_streaming_clusters`` clusters pull the rest (CTA-Sp stage-1 split).
         dispatch_prologue_experts: Optional[int] = None,
         dispatch_streaming_clusters: Optional[int] = None,
-        fc2_done_per_token_tile: bool = False,
-        token_in_prefetch_metadata: bool = False,
-        token_in_async_flags: bool = False,
-        router_max_cta_capacity: Optional[int] = None,
-        tail_pdl: bool = False,
-        epi_async_flags: bool = False,
-        fc2_ublk_bytes: int = 128,
-        epi_defer_bulk_drain: bool = False,
+        fc2_done_per_token_tile: Any = _UNSPECIFIED,
+        token_in_prefetch_metadata: Any = _UNSPECIFIED,
+        token_in_async_flags: Any = _UNSPECIFIED,
+        router_max_cta_capacity: Any = _UNSPECIFIED,
+        tail_pdl: Any = _UNSPECIFIED,
+        epi_async_flags: Any = _UNSPECIFIED,
+        fc2_ublk_bytes: Any = _UNSPECIFIED,
+        epi_defer_bulk_drain: Any = _UNSPECIFIED,
         batch_invariant: bool = False,
         is_inference: bool = False,
-        fuse_routed_col_quant: bool = False,
+        fuse_routed_col_quant: Any = _UNSPECIFIED,
+        interleave_source_ranks: Optional[bool] = None,
         ring_token_blocks: Optional[int] = None,
         apply_topk_at_fc1: bool = True,
         swiglu_alpha: Optional[float] = None,
@@ -388,6 +539,8 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         """Build the ``(ProblemDesc, ImplDesc)`` pair from the legacy flat signature.
 
         ``is_inference=True`` disables ``generate_c`` and ``enable_col_quant``.
+        On the routed-only Pure Mega kernel (``batch_invariant=False``), omitted tuning
+        parameters resolve to the tuned fast-path configuration by default.
         """
         if is_inference:
             generate_c = False
@@ -400,6 +553,92 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             raise ValueError(f"ab_dtype {ab_dtype} has no mxfp8 QuantKind.")
         num_experts_per_rank, intermediate_gateup, _hidden = static_expert_shape
         combine_format = CombineFormat.parse("bf16" if combine_format is None else str(combine_format))
+
+        use_fast_defaults = bool(
+            getattr(cls, "_enable_pure_mega_fast_path", False)
+            and (not batch_invariant)
+        )
+        if not use_fast_defaults:
+            if schedule_mode is _UNSPECIFIED:
+                schedule_mode = "grouped"
+            if load_balance_mode is _UNSPECIFIED:
+                load_balance_mode = "static"
+            if group_hint in (_UNSPECIFIED, None):
+                group_hint = launch_cluster_count
+            if epi_flag_batch in (_UNSPECIFIED, None):
+                epi_flag_batch = (4, 2)
+            if use_stg_fc1 is _UNSPECIFIED:
+                use_stg_fc1 = False
+            if fc2_use_bulk is _UNSPECIFIED:
+                fc2_use_bulk = False
+            if fc2_ublk_bytes is _UNSPECIFIED:
+                fc2_ublk_bytes = 128
+            if epi_defer_bulk_drain is _UNSPECIFIED:
+                epi_defer_bulk_drain = False
+            if epi_async_flags is _UNSPECIFIED:
+                epi_async_flags = False
+            if fc2_done_per_token_tile is _UNSPECIFIED:
+                fc2_done_per_token_tile = False
+            if token_in_prefetch_metadata is _UNSPECIFIED:
+                token_in_prefetch_metadata = False
+            if token_in_async_flags is _UNSPECIFIED:
+                token_in_async_flags = False
+            if router_max_cta_capacity is _UNSPECIFIED:
+                router_max_cta_capacity = None
+            if tail_pdl is _UNSPECIFIED:
+                tail_pdl = False
+            if fuse_routed_col_quant is _UNSPECIFIED:
+                fuse_routed_col_quant = False
+        else:
+            resolved = Sm107MegaMoEMxfp8GluKernel.resolve_routed_defaults(
+                mma_tiler_mnk=mma_tiler_mnk,
+                cluster_shape_mnk=cluster_shape_mnk,
+                use_2cta_instrs=use_2cta_instrs,
+                intermediate_gateup=intermediate_gateup,
+                hidden=hidden,
+                launch_cluster_count=launch_cluster_count,
+                max_tokens_per_rank=max_tokens_per_rank,
+                num_topk=num_topk,
+                token_padding_block=token_padding_block,
+                sf_padding_block=sf_padding_block,
+                token_back_mode=token_back_mode,
+                enable_col_quant=enable_col_quant,
+                fc2_in_kernel_topk_reduce=fc2_in_kernel_topk_reduce,
+                dispatch_prologue_experts=dispatch_prologue_experts,
+                dispatch_streaming_clusters=dispatch_streaming_clusters,
+                schedule_mode=schedule_mode,
+                load_balance_mode=load_balance_mode,
+                group_hint=group_hint,
+                epi_flag_batch=epi_flag_batch,
+                flag_batch=flag_batch,
+                use_stg_fc1=use_stg_fc1,
+                fc2_use_bulk=fc2_use_bulk,
+                fc2_tma_stages=fc2_tma_stages,
+                fc2_ublk_bytes=fc2_ublk_bytes,
+                epi_defer_bulk_drain=epi_defer_bulk_drain,
+                epi_async_flags=epi_async_flags,
+                fc2_done_per_token_tile=fc2_done_per_token_tile,
+                token_in_prefetch_metadata=token_in_prefetch_metadata,
+                token_in_async_flags=token_in_async_flags,
+                router_max_cta_capacity=router_max_cta_capacity,
+                tail_pdl=tail_pdl,
+                fuse_routed_col_quant=fuse_routed_col_quant,
+            )
+            schedule_mode = resolved["schedule_mode"]
+            load_balance_mode = resolved["load_balance_mode"]
+            group_hint = resolved["group_hint"]
+            epi_flag_batch = resolved["epi_flag_batch"]
+            use_stg_fc1 = resolved["use_stg_fc1"]
+            fc2_use_bulk = resolved["fc2_use_bulk"]
+            fc2_ublk_bytes = resolved["fc2_ublk_bytes"]
+            epi_defer_bulk_drain = resolved["epi_defer_bulk_drain"]
+            epi_async_flags = resolved["epi_async_flags"]
+            fc2_done_per_token_tile = resolved["fc2_done_per_token_tile"]
+            token_in_prefetch_metadata = resolved["token_in_prefetch_metadata"]
+            token_in_async_flags = resolved["token_in_async_flags"]
+            router_max_cta_capacity = resolved["router_max_cta_capacity"]
+            tail_pdl = resolved["tail_pdl"]
+            fuse_routed_col_quant = resolved["fuse_routed_col_quant"]
         problem_desc = ProblemDesc(
             {
                 "expert_count": world_size * num_experts_per_rank,
@@ -487,6 +726,11 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 **({"epi_async_flags": True} if epi_async_flags else {}),
                 **({"fc2_ublk_bytes": int(fc2_ublk_bytes)} if fc2_ublk_bytes != 128 else {}),
                 **({"epi_defer_bulk_drain": True} if epi_defer_bulk_drain else {}),
+                **(
+                    {"interleave_source_ranks": bool(interleave_source_ranks)}
+                    if interleave_source_ranks is not None
+                    else {}
+                ),
                 # Col-quant keys present only when enabled
                 **({"enable_col_quant": True} if enable_col_quant else {}),
                 **({"fuse_routed_col_quant": True} if fuse_routed_col_quant else {}),
@@ -637,8 +881,21 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         self.fallback_cluster_shape_mn = self.mixed_cga_config.fallback_cluster_shape
         self.preferred_cluster_count = self.mixed_cga_config.preferred_cluster_count
         self.fallback_cluster_count = self.mixed_cga_config.fallback_cluster_count
+        self.pure_mega_fast = bool(
+            self._enable_pure_mega_fast_path
+            and (not self.batch_invariant)
+        )
+        self.fc1_weight_prewarm_experts = 2 if self.pure_mega_fast else 0
+        self.hoist_fc2_router = self.pure_mega_fast
+        self.early_fc2_acc_release = self.pure_mega_fast
+        self.defer_fc2_ublk_read_wait = self.pure_mega_fast
+        self.elide_unit_norm_mul = self.pure_mega_fast
+        self.fc1_overlapped_col_quant = self.pure_mega_fast
+        self.single_thread_epi_sys_fence = self.pure_mega_fast
+        self._explicit_interleave_source_ranks = impl_desc.get("interleave_source_ranks")
 
         super().__init__(
+            use_pdl=self.pure_mega_fast,
             mma_tiler_mnk=mma_tiler_mnk,
             cluster_shape_mnk=cluster_shape_mnk,
             fallback_cluster_shape_mn=self.fallback_cluster_shape_mn,
@@ -750,7 +1007,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 "fc2_done_per_token_tile": self.fc2_done_per_token_tile,
                 "token_in_prefetch_metadata": self._token_in_prefetch_metadata,
                 "token_in_async_flags": self._token_in_async_flags,
-                # Several warps push one expert's metadata (router 69.6 -> 43.9 us at DS3).
+                # Several warps push one expert's metadata in parallel.
                 "push_split_router": True,
                 **(
                     {"router_max_cta_capacity": int(self._router_max_cta_capacity)}
@@ -774,12 +1031,21 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         self._sched_smem_bytes = self.sched_smem_ws.total_bytes
 
         # --- Post-kernel top-k reduction (skipped under in-kernel REDG reduce). ---
+        _pdl_next_router = bool(
+            self.pure_mega_fast
+            and self._tail_pdl
+            and not (self.enable_col_quant and not self.fuse_routed_col_quant)
+        )
         self._topk_reduce = TopkReduce(
-            hidden, num_topk, combine_format,
+            hidden,
+            num_topk,
+            combine_format,
             num_experts=self.num_total_experts if self.batch_invariant else None,
             batch_invariant=self.batch_invariant,
             persistent=self.topk_reduce_persistent,
             num_sms=promised_launchable_sm_count,
+            use_scaled_mxfp8_cvt=self.pure_mega_fast,
+            pdl_trigger_after_wait=_pdl_next_router,
         )
         if self._topk_reduce is not None and self._tail_pdl:
             self._topk_reduce.pdl = True
@@ -828,7 +1094,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 token_padding_block=self.token_padding_block,
                 sf_padding_block=self.sf_padding_block,
                 # Local integration ABI consumed by MoeEP WGrad operands.
-                dst_k_major=self.fuse_routed_col_quant,
+                dst_k_major=False,
             )
             self.col_quant.pdl = self._tail_pdl
         self._check_fused_col_quant()
@@ -872,9 +1138,11 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 "The ring workspace cannot run with the post-kernel col-quant launch: "
                 "pass --fuse_routed_col_quant or disable enable_col_quant."
             )
-        if self.is_mixed_cga:
+        if self.is_mixed_cga and not (
+            tuple(self.cluster_shape_mn) == (4, 1) and tuple(self.resolved_fallback_cluster_shape_mn) == (2, 1)
+        ):
             raise NotImplementedError(
-                "The ring workspace on the routed-only kernel does not support mixed-CGA fallback clusters."
+                "The ring workspace with mixed-CGA supports only (4, 1) preferred with (2, 1) fallback clusters."
             )
         mma_cta_count = 2 if self.use_2cta_instrs else 1
         if self.cluster_shape_mn[1] != 1 or self.cluster_shape_mn[0] % mma_cta_count != 0:
@@ -992,9 +1260,20 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
 
     def _token_comm_impl_extra(self) -> dict:
         """Extra TokenComm ``ImplDesc`` fields."""
+        extra = {}
         if self.requested_ring_token_blocks is not None:
-            return {"ring_token_blocks": self.requested_ring_token_blocks}
-        return {}
+            extra["ring_token_blocks"] = self.requested_ring_token_blocks
+        if self._explicit_interleave_source_ranks is not None:
+            extra["interleave_source_ranks"] = bool(self._explicit_interleave_source_ranks)
+        if self.pure_mega_fast:
+            extra["router_spin_cycles"] = 32
+            extra["router_wait_spin_cycles"] = 64
+            extra["tail_async"] = True
+            if self._tail_pdl and not (self.enable_col_quant and not self.fuse_routed_col_quant):
+                extra["router_use_pdl"] = True
+            if self._dispatch_prologue_experts is None and self.token_back_mode != "reuse_dispatch_warps":
+                extra["token_in_active_warps"] = 3
+        return extra
 
     def _build_token_comm_smem(self) -> None:
         """The token_comm transport SMEM sub-buffer of every CTA (allocated in the device kernel)."""
@@ -1101,6 +1380,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
 
     # False when a subclass registers the scheduler region(s) itself (_register_extra_device_regions).
     _embeds_sched_region = True
+    _enable_pure_mega_fast_path = True
 
     def _sched_region_bytes(self) -> int:
         """Bytes of the embedded scheduler device workspace region."""
@@ -1236,8 +1516,14 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         # standalone_warps (16 warps) the token_back warps (12-15) must be EXCLUDED: their
         # thread_idx aliases (thread_idx % transfer_thread_count) back onto transfer warps 0-3,
         # so including them double-counts the reset_tail NVLink grid barrier -> deadlock.
-        if (warp_idx >= self.dispatch_warp_id[0]) & (warp_idx <= self.dispatch_warp_id[-1]):
-            self.token_comm.reset_tail()
+        if cutlass.const_expr(self.token_comm.tail_async):
+            if warp_idx == cutlass.Int32(0):
+                self.token_comm.async_tail(
+                    lane_idx, cutlass.Int32(self.token_comm.promised_launchable_sm_count)
+                )
+        else:
+            if (warp_idx >= self.dispatch_warp_id[0]) & (warp_idx <= self.dispatch_warp_id[-1]):
+                self.token_comm.reset_tail()
         self.token_comm.remove_device_members()
 
     @cute.jit
@@ -1300,7 +1586,6 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 col_quant_data,
                 self.ab_dtype,
                 aux_shapes["col_quant_data"],
-                (1, self.pool_token_capacity) if self.fuse_routed_col_quant else (self.hidden, 1),
             )
             self._validate_fixed_vector(
                 col_quant_sf, cutlass.Uint8, aux_shapes["col_quant_sf"][0]
@@ -1367,6 +1652,14 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         if cutlass.const_expr(self.weight_storage_mode == "discrete"):
             weight_descriptor_workspace = dw.ptr(self.weight_descriptor_region)
 
+        ready_flags = None
+        own_steps = None
+        if cutlass.const_expr(not self.reduce_topk_in_kernel and self.token_comm.tail_async):
+            ready_flags = self.token_comm.tail_ready_flags_tensor(dw)
+            own_steps = cute.make_tensor(
+                ready_flags.iterator + local_rank, cute.make_layout((1,))
+            )
+
         # The fused routed col-quant stores the two col-quant outputs from the main kernel's FC2 epilogue.
         fused_col_quant_outputs = {}
         if cutlass.const_expr(self.fuse_routed_col_quant):
@@ -1408,10 +1701,28 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             scores = None if cutlass.const_expr(self.apply_topk_at_fc1) else topk_scores
             if cutlass.const_expr(self.topk_reduce_persistent != (num_valid_tokens is not None)):
                 raise ValueError("num_valid_tokens is required exactly when topk_reduce_persistent=True.")
-            self._topk_reduce(
-                pre_reduced, pre_reduced_sf, output_activation, scores, stream,
-                counters=counters, num_tokens_dev=num_valid_tokens, topk_indices=indices,
-            )
+            if cutlass.const_expr(self.token_comm.tail_async):
+                self._topk_reduce(
+                    pre_reduced,
+                    pre_reduced_sf,
+                    output_activation,
+                    scores,
+                    stream,
+                    topk_indices=indices,
+                    ready_flags=ready_flags,
+                    ready_target=own_steps,
+                )
+            else:
+                self._topk_reduce(
+                    pre_reduced,
+                    pre_reduced_sf,
+                    output_activation,
+                    scores,
+                    stream,
+                    counters=counters,
+                    num_tokens_dev=num_valid_tokens,
+                    topk_indices=indices,
+                )
 
         # Post-kernel token-axis MXFP8 requantization of the preserved dispatch-local
         # FC1 activation pool, stored by the tail snapshot of per-expert token counts.

@@ -3703,6 +3703,109 @@ shared-memory-poisoned launches matched the independent reference bitwise.
 The unsafe control produced a mismatch in all 200 launches. SM103 and SM107
 remain unverified.
 
+### MoeEP batch-invariant forward on GB200 and Rubin (2026-12-23 PT)
+
+Two initial EP1 rollout checks per GPU skipped because the exact runtime
+had no golden. Separate recording runs passed all selected replay and
+reference checks. The new files preserve the actual runtime of each run.
+All input and output tensor names, shapes, dtypes and hashes matched the
+existing files for the same architecture listed below.
+
+| GPU | Driver API | Recorded key | Cases passed / failed / skipped | Compared with |
+|---|---:|---|---:|---|
+| GB200, SM100, 152 SMs | 13020 | `b57269458cfe13ee` | 8 / 0 / 0 | `230d54c985db5154` |
+| Rubin, SM107, 212 SMs | 13050 | `03a2f87f98852976` | 9 / 0 / 0 | `3429d4edc2f899ac` |
+
+Both used CUDA 13.2, cuDNN 9.22, CuTe DSL 4.8.1 and TVM FFI 0.1.16.
+Separate strict runs using the committed files passed all 8 GB200 and
+9 Rubin golden checks with no failures or skips. These checks cover
+forward outputs only.
+
+From `test/python`, run the following with `CUDNN_DETERMINISM_RECORD`
+unset. The BF16 rollout check selects only the SwiGLU case recorded here.
+On SM107, remove `and not [mxfp4]` to include the MXFP4 case.
+
+```sh
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -m "" \
+    moe_ep/test_moe_ep_batch_invariance.py moe_ep/test_megamoe_bf16_bi.py \
+    moe_ep/test_megamoe_inference_bi.py \
+    -k '(batch_invariant_rollout_matches_training and ep1 or (bf16_rollout_matches_training and swiglu-bf16-i256) or megamoe_inference_batch_invariance) and not [mxfp4]'
+```
+
+### Rubin Shared Expert forward
+
+`moe_ep/test_moe_ep_shared_expert_abi.py` checks the opt-in CTA-Sp E4M3
+forward with BF16 combine, caller-provided blocked scales and separate
+routed and shared destinations. The L0 test compares twenty fixed-input
+CUDA Graph replays to eager bytes, then changes operands in place.
+On 2026-12-21 the single-host Rubin EP4 run (SM107, CUDA 13.2,
+public CuTe DSL 4.8.1) passed the private ABI test and all five public
+cases on each rank. H=1024 used default, 2, 4 and 8 token-back warps.
+H=1280 used 8 and 40 compact scale columns. Both used I=512 and T=129.
+Reproduce on four GPUs from `test/python` with
+`torchrun --standalone --nproc-per-node=4 -m pytest moe_ep/test_moe_ep_shared_expert_abi.py -k 'not ep32 and not cross'`.
+On 2026-12-22, the same single-host cases and a two-host EP4 run passed
+on SM107 with CUDA 13.2 and public CuTe DSL 4.8.1. For the two-host case,
+run `test_shared_expert_bf16_public_forward[cross]` with two workers per
+host in a single direct NVLink domain. Each rank targets both remote
+ranks across two route patterns with H=1024, I=512, capacity 129 and the
+default token-back setting.
+On eight Rubin nodes with four GPUs each, all 32 ranks passed the public
+`test_shared_expert_bf16_public_forward[ep32]` case with default token-back
+tuning, H=1024, I=512 and a capacity of 129 tokens per rank. This includes
+20 fixed-input byte replays and cross-host routing. This test establishes
+neither a cross-version golden nor batch invariance. Shared backward and
+WGrad are unavailable.
+
+The landing-clear regression reuses a populated buffer in the same graph.
+It changes the routes to force a drop, checks the overflow flag, counts
+and both outputs against independent references, then restores the routes
+and compares live outputs, operands and metadata to eager bytes. An
+initial EP4 compact-scale run found 17 differing bytes in the full scale
+buffer after restoring routes. The overflow step can populate scale
+groups that the restored routes leave unused. Recovery checks each
+expert's valid rows and scale groups. The fixed-input checks still
+compare the entire scale buffer.
+
+The large-capacity tests run the initializer alone on one GPU at and
+above 2³¹ 32-bit words. They check every cleared word, both guards and
+the active token count. The distributed tests use the smaller shapes above.
+
+On SM107 with CUDA 13.2 and public CuTe DSL 4.8.1, both initializer
+cases passed (H=8192 and 9216, capacity 65536, top-k 8). Run from
+`test/python` with
+`python -m pytest moe_ep/test_moe_ep_shared_expert_validation.py::test_shared_landing_clear_large_capacity`.
+
+The corrected drop and recovery test passed all five single-host EP4
+cases above and the two-host EP4 `cross` case (24 rank-level calls,
+no failures or skips). The EP32 result above predates the landing-clear
+change. EP32 was not repeated for this check. From `test/python`,
+run the single-host command once and the two-host command on each host.
+
+```bash
+torchrun --standalone --nproc-per-node=4 -m pytest moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_public_forward -k 'not ep32 and not cross'
+torchrun --nnodes=2 --nproc-per-node=2 --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" -m pytest 'moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_public_forward[cross]'
+```
+
+On 2026-12-29 UTC we repeated the initializer and EP4 checks above on
+SM107 with public CuTe DSL 4.8.1 and 4.9.0 (CUDA 13.4 compiler, PyTorch
+built with CUDA 13.2). Each version passed the same 15 cases with no
+skips. The two initializer cases ran on one GPU. Twelve single-host EP4
+cases and one two-host EP4 case ran on four ranks each. That gives 54
+rank-level results per version. The public forward cases checked replay
+against eager execution within each environment. We did not compare
+bytes across DSL versions or repeat EP32.
+
+For the remaining single-host EP4 checks, run from `test/python` with
+each version. The two initialization tests inject failures or delay a rank.
+
+```bash
+torchrun --standalone --nproc-per-node=4 -m pytest moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_product_abi
+torchrun --standalone --nproc-per-node=4 -m pytest moe_ep/test_moe_ep_shared_expert_validation.py::test_shared_expert_dense
+torchrun --standalone --nproc-per-node=4 -m pytest moe_ep/test_moe_ep_shared_expert_validation.py::test_shared_expert_overflow_error
+torchrun --standalone --nproc-per-node=4 -m pytest -m L1 'moe_ep/test_moe_ep_combine_wgrad.py::test_training_initialization_recovery[shared]' 'moe_ep/test_moe_ep_combine_wgrad.py::test_training_initialization_late_rank[shared]'
+```
+
 ### MoeEp staging and Blackwell EP1 backward (2026-12-16 UTC)
 
 The staging fixes on top of `093679382` were tested with cuDNN 9.29.0,
@@ -3986,6 +4089,32 @@ offsets, valid WGrad payloads and scales, and dense weight gradients as bytes.
 The FP32 `dprob` comparison uses a numerical tolerance for reduction-order
 variation. GPU results and goldens for these configurations are unverified.
 
+### MoeEp SM-specialized backward with standalone combine
+
+The SM cases in the Combine–WGrad suite also run a separate
+`enable_combine_wgrad=False` step. Each replay alternates between two
+routing and gate inputs. It compares BF16 `dx` byte for byte with the
+matching eager snapshot. Both gradients must also match an independent
+numerical reference. FP32 `dprob` uses atomic accumulation and is checked
+with a tolerance. Batch invariance and cross-version goldens are unverified.
+
+On SM107 with CUDA 13.2 and public CuTe DSL 4.8.1, six cases passed
+(26 rank-level calls, no failures or skips). Both BF16 and MXFP8 combine
+ran four alternating replays per configuration at EP1 and single-host EP4,
+and twenty at two-host EP8 with rank deduplication. EP4 includes an empty
+source rank. The EP1 cases exercise deduplication both off and by rank.
+These focused checks used the landing-clear and replay changes on top of
+`e3db9f03b`. They do not cover EP32 or other GPU architectures.
+
+Run from `test/python` on SM107. For EP8, set the rendezvous address,
+port and node rank on both hosts.
+
+```bash
+python -m pytest moe_ep/test_moe_ep_combine_wgrad.py::test_combine_wgrad_sm_ep1
+torchrun --standalone --nproc-per-node=4 -m pytest -m L1 moe_ep/test_moe_ep_combine_wgrad.py::test_combine_wgrad_sm_single_node
+torchrun --nnodes=2 --nproc-per-node=4 --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" -m pytest -m L1 'moe_ep/test_moe_ep_multinode.py::test_combine_wgrad_multinode[combine-wgrad-ep8-world8-sm-rank-bf16]' 'moe_ep/test_moe_ep_multinode.py::test_combine_wgrad_multinode[combine-wgrad-ep8-world8-sm-rank-mxfp8]'
+```
+
 ### MoeEp fused backward and WGrad
 
 On Rubin with CuTe DSL 4.8.0 and 4.8.1, the EP1, EP2 and EP4 full-step Graph
@@ -3995,6 +4124,14 @@ intermediate size 512. EP1 covered `baseline + off` and `rolling + rank` with
 Two-node EP8 also passed on both DSL versions with 20 alternating full-step
 replays per format. The EP8 test fixes the shapes and storage addresses
 while changing cross-node routes and expert boundaries.
+
+On Rubin with CuTe DSL 4.8.1, four-node EP16 (four ranks per host)
+passed the same replay checks with both combine formats for
+`baseline + off`, `rolling + rank` and `sm_specialized` with deduplication
+off and by rank. Each rank routed to the peer eight ranks away. The
+test verified source rank, token and top-k slot for every active row
+across 20 alternating graph replays per configuration.
+
 The checks compare output, activation gradient and both dense weight
 gradients by raw bytes, and FP32 dprob by numerical tolerance. Independent
 reference checks run separately. Batch invariance and golden recording are

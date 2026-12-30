@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -49,6 +49,7 @@ class PreparedMxfp8Kernel:
     pre_reduced_activation_sf_bytes_per_token: int
     local_workspace_zero_bytes: int
     shared_workspace_zero_bytes: int
+    shared_expert: Any = None
 
 
 @dataclass(frozen=True)
@@ -159,33 +160,16 @@ def prepare_kernel(
     device: torch.device,
     *,
     architecture: tuple[int, int],
+    shared_expert_token_back_warps: int | None = None,
 ) -> PreparedMxfp8Kernel:
     """Instantiate the kernel and derive exact allocation requirements."""
 
-    import cutlass
-
-    from ..cutedsl_src.api import ImplDesc, ProblemDesc
     from ..cutedsl_src.quant_def import CombineFormat
-    from ._formats import operand_quant_kind
+    from ._formats import operand_dtype, operand_quant_kind
 
     kernel_architecture = architecture_for(architecture, batch_invariant=config.batch_invariant)
-    problem = ProblemDesc(
-        dict(
-            expert_count=config.world_size * config.num_experts,
-            intermediate_gateup_size=config.fc1_out,
-            hidden_size=config.hidden,
-            quant_kind=operand_quant_kind(config.operand_format),
-            combine_format=CombineFormat.parse(config.combine_format),
-            world_size=config.world_size,
-            # The peer mapping supplies the runtime rank, so all ranks can compile the same kernel.
-            local_rank=0,
-            topk=config.top_k,
-            max_tokens_per_rank=config.max_tokens_per_rank,
-            **config.receive_limits(),
-            gate_up_clamp=config.gate_up_clamp,
-            batch_invariant=config.batch_invariant,
-        )
-    )
+    kernel_class = kernel_architecture.forward_kernel_class()
+
     options = dict(
         mma_tiler_mnk=config.mma_tiler_mnk,
         cluster_shape_mnk=config.cluster_shape_mnk,
@@ -197,16 +181,13 @@ def prepare_kernel(
         force_static_sched=config.force_static_sched,
         clc_bundle_size=config.clc_bundle_size,
         num_sched_stages=config.num_sched_stages,
-        acc_dtype=cutlass.Float32,
         sf_vec_size=config.sf_vec_size,
         launch_cluster_count=config.launch_cluster_count,
         drop_on_overflow=config.kernel_drop_on_overflow,
-        fc2_in_kernel_topk_reduce=False,
         token_back_mode=config.token_back_mode,
         epi_flag_batch=config.epi_flag_batch,
         flag_batch=config.flag_batch,
         generate_c=config.generate_c,
-        use_stg_fc1=False,
         act_func=config.act_func,
         fc2_use_bulk=config.fc2_use_bulk,
         enable_col_quant=config.enable_col_quant,
@@ -222,6 +203,12 @@ def prepare_kernel(
     )
     if kernel_architecture.supports_forward_schedule_options:
         options.update({name: value for name, value in schedule_kwargs.items() if value is not None})
+        # The fused requantizer writes K-major columns. FE WGrad needs token-major rows.
+        options["fuse_routed_col_quant"] = False
+        if config.generate_c and not config.batch_invariant and shared_expert_token_back_warps is None:
+            # Backward reconstructs the route order to read saved FC1 rows. Match its
+            # router geometry even when forward would automatically use smaller CTAs.
+            options["router_max_cta_capacity"] = None
     elif schedule_kwargs != dict(
         schedule_mode="grouped",
         fallback_cluster_shape_mn=None,
@@ -231,18 +218,61 @@ def prepare_kernel(
         # The tuning check declines these before preparation; keep the kernel from silently dropping them.
         raise NotImplementedError(f"MoeEp MegaMoE forward schedule options {schedule_kwargs} are not supported on " f"{kernel_architecture.name}")
 
-    impl = ImplDesc(options)
-    kernel_class = kernel_architecture.forward_kernel_class()
+    shared_expert = None
     if config.batch_invariant:
+        import cutlass
+
+        from ..cutedsl_src.api import ImplDesc, ProblemDesc
         from ..cutedsl_src.batch_invariant import BatchInvariantMegaMoE
 
-        kernel = BatchInvariantMegaMoE(problem, impl, is_inference=not config.generate_c)
+        problem = ProblemDesc(
+            dict(
+                expert_count=config.world_size * config.num_experts,
+                intermediate_gateup_size=config.fc1_out,
+                hidden_size=config.hidden,
+                quant_kind=operand_quant_kind(config.operand_format),
+                combine_format=CombineFormat.parse(config.combine_format),
+                world_size=config.world_size,
+                # The peer mapping supplies the runtime rank, so all ranks can compile the same kernel.
+                local_rank=0,
+                topk=config.top_k,
+                max_tokens_per_rank=config.max_tokens_per_rank,
+                data_token_capacity=config.physical_recv_pool_size,
+                gate_up_clamp=config.gate_up_clamp,
+                batch_invariant=config.batch_invariant,
+            )
+        )
+        options.update(acc_dtype=cutlass.Float32, use_stg_fc1=False, fc2_in_kernel_topk_reduce=False)
+        kernel = BatchInvariantMegaMoE(problem, ImplDesc(options), is_inference=not config.generate_c)
         if not isinstance(kernel, kernel_class):
             raise RuntimeError(f"MegaMoE DSL target selected {type(kernel).__name__} for {kernel_architecture.name}")
     else:
-        kernel = kernel_class(problem, impl)
-    local_bytes, shared_bytes = kernel.get_workspace_sizes()
-    local_zero_bytes, shared_zero_bytes = kernel.require_zero_workspace_leading_bytes
+        options.update(
+            static_expert_shape=(config.num_experts, config.fc1_out, config.hidden),
+            ab_dtype=operand_dtype(config.operand_format),
+            batch_invariant=False,
+            world_size=config.world_size,
+            local_rank=0,
+            num_topk=config.top_k,
+            max_tokens_per_rank=config.max_tokens_per_rank,
+            data_token_capacity=config.physical_recv_pool_size,
+            hidden=config.hidden,
+            gate_up_clamp=config.gate_up_clamp,
+            combine_format=CombineFormat.parse(config.combine_format),
+        )
+        if shared_expert_token_back_warps is None:
+            kernel = kernel_class.from_kwargs(**options)
+        else:
+            from ..cutedsl_src.kernel_src.rubin.training.mega.fwd_glu.shared_expert_entry import RubinTrainingSharedExpertFwd
+
+            options.pop("drop_on_overflow")  # CTA-Sp always completes the transport protocol.
+            shared_expert = RubinTrainingSharedExpertFwd(**options, comm_clusters=9, comm_warps=(4, shared_expert_token_back_warps), use_stg_fc1=True)
+            kernel = shared_expert.routed
+    if shared_expert is not None:
+        (local_bytes, local_alignment, local_zero_bytes, *_), (shared_bytes, shared_alignment, shared_zero_bytes, *_) = shared_expert.workspace_layout
+    else:
+        local_bytes, shared_bytes = kernel.get_workspace_sizes()
+        local_zero_bytes, shared_zero_bytes = kernel.require_zero_workspace_leading_bytes
     for name, zero_bytes, total_bytes in (
         ("local", local_zero_bytes, local_bytes),
         ("shared", shared_zero_bytes, shared_bytes),
@@ -287,6 +317,18 @@ def prepare_kernel(
         col_quant_data_bytes=col_quant_data_rows * config.hidden,
         col_quant_sf_bytes=col_quant_sf_elements,
     )
+    if shared_expert is not None:
+        requirements = replace(
+            requirements,
+            local_regions=tuple(
+                replace(region, alignment=max(region.alignment, local_alignment)) if region.name == "kernel_local_workspace" else region
+                for region in requirements.local_regions
+            ),
+            symmetric_regions=tuple(
+                replace(region, alignment=max(region.alignment, shared_alignment)) if region.name == "kernel_shared_workspace" else region
+                for region in requirements.symmetric_regions
+            ),
+        )
     (
         pre_reduced_activation_offset,
         pre_reduced_activation_bytes_per_token,
@@ -323,6 +365,7 @@ def prepare_kernel(
         pre_reduced_activation_sf_bytes_per_token=(pre_reduced_activation_sf_bytes_per_token),
         local_workspace_zero_bytes=int(local_zero_bytes),
         shared_workspace_zero_bytes=int(shared_zero_bytes),
+        shared_expert=shared_expert,
     )
 
 

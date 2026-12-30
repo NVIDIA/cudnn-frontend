@@ -8,6 +8,11 @@ forward arithmetic and saves auxiliary tensors for training.
 
 ## Capability
 
+This matrix describes the vendored backend. Training with
+`compute_format=MoeFormat.NVFP4` uses a separate implementation in
+`_nvfp4_training.py`, including the optional TRT-derived fused forward.
+Its EP1/EP8 contract is independent of the Rubin MXFP8 dispatch limits.
+
 ### Batch-invariant execution
 
 The [public format table](../../../../docs/operations/moe_ep.md#batch-invariant-formats)
@@ -66,13 +71,25 @@ backend even when its weights are MXFP8.
   requires batch invariance. The same H, I, EP and top-k placement limits
   apply. Combine may use BF16 or MXFP8 with BF16 output.
 - Only SM107 with E4M3 supports `training_wgrad` and
-  [fused Combine–WGrad](#fused-backward-and-wgrad). The fused path supports
-  up to eight ranks.
+  [fused Combine–WGrad](#fused-backward-and-wgrad).
   Other matching MXFP8 configurations can use the operands produced by
   training forward and backward with a separate grouped WGrad.
+- Rubin Shared Expert training forward accepts EP4 or EP32
+  in a direct NVLink domain, including EP4 across hosts. It requires public
+  CuTe DSL 4.8.1 or 4.9.0 with the CUDA 13 compiler, mixed CGA with
+  fallback clusters, contiguous E4M3 weights, BF16 combine,
+  `hidden_size % 256 == 0` and `batch_invariant=False`. No backward,
+  WGrad or Combine consumer is prepared. Dual-output tests with default
+  token-back tuning passed on EP4 (one host with four workers or two
+  hosts with two workers each) with both versions. EP32 (eight hosts
+  with four workers each) was tested with 4.8.1 only.
 - Rubin SM107 training backward supports epilogue and standalone combine and
   independent rank input deduplication with the baseline and rolling profiles.
   The DS3 preset requires epilogue combine and rank deduplication.
+- Experimental Rubin SM dispatch requires a full training receive pool
+  for both off and rank. Ordinary backward uses external push and reduction
+  with a symmetric landing buffer. Fused backward uses the existing WGrad
+  consumer. Both paths passed tests at EP1, EP2, EP4, EP8 and EP16.
 - Blackwell backward uses epilogue combine. Rank deduplication requires
   the DS3 preset on SM100 with the qualified EP4 workload, MXFP8 combine
   and `batch_invariant=False`. SM103 requires BF16 combine and cannot use DS3.
@@ -88,13 +105,28 @@ when syncing the vendor sources. These include `load_balance_mode`,
 `schedule_mode`, `fc2_use_bulk`, `fc2_tma_stages`, `fallback_cluster_shape_mn`,
 `preferred_cluster_count` and `fallback_cluster_count`.
 
+## Receive capacity
+
+All four MegaMoE kernels receive the exact physical row count as
+`data_token_capacity`. The raw route count in the plan identifies the
+topology. The deterministic router checks the sum of actual padded expert
+sizes against the complete token blocks in the pool. Batch invariance and
+rank input deduplication still require a full pool. Scale-factor and ready
+storage follow the kernel's physical bounds.
+
+Routed Rubin training keeps the same router CTA geometry in forward and
+backward. The backward router reuses saved FC1 rows by position within an
+expert. A different CTA split can permute those rows even when forward
+output is unchanged. Ordinary rollout retains automatic router tuning.
+
 ## Execution state
 
 Rollout prepares its resources lazily. Training requires a collective
 `MoeEp.prepare_training()` before the first `training_forward()`. One
-instance can run both roles sequentially. Rollout returns a fresh BF16
-tensor. Training returns the active rows of the instance's symmetric
-output, which a later training call can overwrite.
+instance can run both roles sequentially. Rollout returns a fresh tensor,
+BF16 by default. BF16 pointwise experts can request FP32 output.
+Training returns the active rows of the instance's symmetric output,
+which a later training call can overwrite.
 
 ### BF16, FP4 and mixed formats
 
@@ -104,6 +136,35 @@ owns a compiled kernel, a runtime handle, local and symmetric workspace,
 peer mappings and a `BiWeights` cache. The EP ranks agree on the kernel
 configuration and workspace requirements before allocating symmetric
 storage. Preparing one role leaves the other role's storage intact.
+
+Multi-rank training uses a fresh namespace in the EP process group's
+host store for each preparation. The final rendezvous follows local
+stream synchronization so that every peer has finished zeroing its
+symmetric root before the first launch. It can report a local stream
+error without issuing another CUDA collective. The same rendezvous
+reports rollback status if preparation fails earlier. Each rank records
+its local result, then uses the store's atomic compare_set to settle the
+attempt. Only matching successful results from all ranks permit a commit.
+A timeout proposes an abort. The first decision is final, even if the last
+arrival races the timeout. The last reader can remove the decision and
+votes. Missing readers may leave keys under an unused prefix. A failed state
+can be retained for teardown only. Close releases the workspace before
+the runtime lease and keeps the owner of an incomplete cleanup.
+
+Opt-in shared forward prepares the Rubin CTA-Sp entry with forward resources
+only. The shared GEMM reuses the local activation payload and binds the
+caller's blocked E8M0 scale tensor directly. The shared column quantizer
+reads compact tiles with H/32 columns. The transport may pad its row
+stride to 16 scale bytes. Never pass the transport scale buffer as blocked
+storage. The caller must keep both encodings consistent across replays.
+
+Bind the local BF16 FC2 destination directly to `out.shared_output`.
+Its 256-bit stores require a 32-byte aligned destination. The routed
+output retains its separate 16-byte alignment requirement.
+The routed Top-K tail writes only `out.output`. The caller controls any
+addition or gating. Avoid inserting a scale conversion or output add in
+the frontend. Profile caller-side packing and combination separately. Keep the two destinations and all saved tensors
+disjoint. Verify each branch separately, including overflow and empty ranks.
 
 For EP2+, rollout and BF16 training forward have independent first-launch
 preflights. The API coordinates request validation across ranks. The plan
@@ -243,9 +304,10 @@ extent), and a first compile during capture raises.
 
 `training_backward_with_wgrad` requires CuTe DSL Rubin TMA overrides, a
 CUDA 13.4 or newer compiler, contiguous native E4M3 weights,
-`drop_on_overflow=False`, H and I divisible by 512, and up to eight EP
-ranks in one NVLink domain. It accepts `baseline + off` or
-`rolling + rank` backward tuning with the default `token_back_mode`.
+`drop_on_overflow=False`, H and I divisible by 512, and direct peer access across
+the EP group in one NVLink domain. Use the default `token_back_mode` with
+`baseline + off`, `rolling + rank` or `sm_specialized` with off or rank
+deduplication. The SM and rank-deduplicated modes require a full pool.
 
 `prepare_training(enable_combine_wgrad=True)` checks mode agreement across
 the EP group and compiles the fused consumer. The workspace keeps stable
@@ -254,6 +316,15 @@ and dW2 boundaries in the local slab. After the group allocates the symmetric
 root, ranks coordinate peer mapping and bindings before publishing the
 prepared state. A recoverable rank-local mapping failure releases the root
 in the same order across the group and permits the same instance to retry.
+
+Standalone and fused WGrad both read MN-major dW1 A. Standalone dW1 uses
+`tensor_ragged`. The upstream `CombineWgradKernel` builds both `tensor2d`
+GEMMs from one problem with a global expert count and explicit MN layout.
+FE checks the producer regions, pool padding and device counter bounds
+before ranks compare their training ABI. Dynamic AOT binds the EP-sized
+mapper as one tuple. Only the dX view is sliced to the local token count.
+The peer-visible landing buffer retains the maximum per-rank capacity,
+including when the local rank has no tokens.
 
 `training_backward_with_wgrad()` launches producer-only dGLU on the caller's
 stream. The fused kernel reads its local row pool, shared route metadata,
@@ -283,7 +354,12 @@ rank. Matching host submission order alone cannot enforce that order.
 Close instances explicitly outside capture after the last GPU use. Release
 workspace and peer mappings before their runtime handles. The default
 runtime manager retains the idle process binding. Keep the EP group alive
-until coordinated runtime shutdown.
+until coordinated runtime shutdown. If owned runtime finalization fails
+during explicit shutdown, the failing process blocks reuse and repeated
+shutdown. The guard is process-local. The caller must stop the affected
+group and restart its workers before reuse, even on ranks that returned
+successfully. Do not retry finalization or start a new collective to
+diagnose a failed shutdown.
 
 ## CUDA Graph
 

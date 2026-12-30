@@ -234,7 +234,7 @@ class PeerKernels:
 
 
 class TileExchange:
-    def __init__(self, state):
+    def __init__(self, state, *, connect):
         t, h, k = state.max_tokens, state.h, state.k
         kernel = PeerKernels(t, h, k)
         self.handle = None
@@ -245,7 +245,7 @@ class TileExchange:
             from torch.distributed import _symmetric_memory as symm
 
             self.heap = symm.empty(kernel.nbytes, dtype=torch.uint8, device=state.device)
-            self.handle = symm.rendezvous(self.heap, state.group)
+            self.handle = connect(symm.rendezvous, self.heap, state.group)
             peers = [self.handle.get_buffer(r, (kernel.nbytes,), torch.uint8).data_ptr() for r in range(state.topology.ep_size)]
         self.heap.zero_()
 
