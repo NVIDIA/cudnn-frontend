@@ -692,7 +692,6 @@ def test_host_scalar_binding_through_pygraph_mapping_and_ordered_normalization()
 
 
 def _make_dense_validation_plan(monkeypatch, *, workspace_bytes: int = 0):
-    from types import SimpleNamespace
     from cudnn.frost import device as frost_device
 
     monkeypatch.setattr(fprop_engine, "current_device", lambda: 0)
@@ -701,9 +700,17 @@ def _make_dense_validation_plan(monkeypatch, *, workspace_bytes: int = 0):
     graph, refs = _build_scale_residual_graph(alpha_form="explicit", beta_form="explicit")
     _infer(graph)
     analysis = fprop_engine.analyze_fprop(graph)
-    compiled = SimpleNamespace(workspace_bytes=workspace_bytes)
+    launches = []
+
+    class _Recorder:
+        def __init__(self, ws_bytes: int):
+            self.workspace_bytes = ws_bytes
+
+        def __call__(self, *args):
+            launches.append(args)
+
     plan = fprop_engine._Sm100FrostConvFpropPlan(
-        compiled,
+        _Recorder(workspace_bytes),
         (refs["x"], refs["w"], refs["y"]),
         0,
         ((0, 1, 1), (0, 1, 1), (1, 1, 1), (1, 1, 1)),
@@ -711,7 +718,7 @@ def _make_dense_validation_plan(monkeypatch, *, workspace_bytes: int = 0):
         beta_residual=analysis.beta_residual,
         context=graph.context,
     )
-    return plan, refs
+    return plan, refs, launches
 
 
 def _make_dense_validation_pack(
@@ -756,28 +763,33 @@ def test_dense_plan_validates_device_overrides_and_operands_before_view_construc
     import ctypes
     from cudnn.engines.base import ExecutionContext
 
-    plan, refs = _make_dense_validation_plan(monkeypatch)
+    plan, refs, launches = _make_dense_validation_plan(monkeypatch)
     alpha_buf, beta_buf = ctypes.c_float(1.5), ctypes.c_float(-0.5)
     ws_obj = type("Ws", (), {"__dlpack_device__": lambda self: (2, 0)})()
     ctx = ExecutionContext(stream=0, workspace=ws_obj)
 
-    # Valid baseline succeeds through _validate_execution.
+    # Valid baseline succeeds through execute().
     valid_pack = _make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf)
-    operands, flags, alpha, beta, _stream = plan._validate_execution(valid_pack, ctx)
-    assert len(operands) == 4 and flags is None and float(alpha) == 1.5 and float(beta) == -0.5
+    plan.execute(None, valid_pack, ctx)
+    assert len(launches) == 1
+    flags_arg, alpha_arg, beta_arg, c_in_arg = launches.pop()[8:]
+    assert flags_arg is None and float(alpha_arg) == 1.5 and float(beta_arg) == -0.5 and c_in_arg is not None
 
     # Launch device mismatch, execution context, and explicit shape/stride overrides reject first.
     monkeypatch.setattr(fprop_engine, "current_device", lambda: 1)
     with pytest.raises(ValueError, match="built for cuda:0"):
-        plan._validate_execution(valid_pack, ctx)
+        plan.execute(None, valid_pack, ctx)
+    assert not launches
     monkeypatch.setattr(fprop_engine, "current_device", lambda: 0)
 
     with pytest.raises(ValueError, match="takes no execution context"):
-        plan._validate_execution(valid_pack, ExecutionContext(stream=0, context=object()))
+        plan.execute(None, valid_pack, ExecutionContext(stream=0, context=object()))
+    assert not launches
 
     override_pack = _make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, overridden=(0,))
     with pytest.raises(ValueError, match="overrides are not supported"):
-        plan._validate_execution(override_pack, ctx)
+        plan.execute(None, override_pack, ctx)
+    assert not launches
 
     # Pre-view operand checks (missing, null, alignment, capacity, device) fire before pack.operands().
     from cudnn.engines.base import VariantPack
@@ -796,33 +808,38 @@ def test_dense_plan_validates_device_overrides_and_operands_before_view_construc
             for kwargs, match in pre_view_cases:
                 bad_pack = _make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, **kwargs)
                 with pytest.raises(ValueError, match=match):
-                    plan._validate_execution(bad_pack, ctx)
+                    plan.execute(None, bad_pack, ctx)
+                assert not launches
 
     # Unknown device (-1) classifies raw device pointer via pointer_device.
     raw_pack = _make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, devices=((-1, -1), (2, 0), (2, 0), (2, 0)))
     monkeypatch.setattr(fprop_engine, "pointer_device", lambda ptr: -1)
     with pytest.raises(ValueError, match="must reside on cuda:0"):
-        plan._validate_execution(raw_pack, ctx)
+        plan.execute(None, raw_pack, ctx)
+    assert not launches
     monkeypatch.setattr(fprop_engine, "pointer_device", lambda ptr: 0)
-    plan._validate_execution(raw_pack, ctx)
+    plan.execute(None, raw_pack, ctx)
+    assert len(launches) == 1
+    launches.clear()
 
     # Normalized shape, stride, and dtype mismatches on residual C are rejected.
     bad_shape = (*plan._shapes[:3], (1, 64, 1, 7, 9))
     with pytest.raises(ValueError, match="C must have shape"):
-        plan._validate_execution(_make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, shapes=bad_shape), ctx)
+        plan.execute(None, _make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, shapes=bad_shape), ctx)
     bad_stride = (*plan._strides[:3], (1, 1, 1, 1, 1))
     with pytest.raises(ValueError, match="compact channels-last stride"):
-        plan._validate_execution(_make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, strides=bad_stride), ctx)
+        plan.execute(None, _make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, strides=bad_stride), ctx)
     bad_dtype = ((4, 16), (4, 16), (4, 16), (2, 16))  # FP16 instead of BF16 for C
     with pytest.raises(ValueError, match="C must have dtype bfloat16"):
-        plan._validate_execution(_make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, dtypes=bad_dtype), ctx)
+        plan.execute(None, _make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, dtypes=bad_dtype), ctx)
+    assert not launches
 
 
 def test_dense_plan_overlap_workspace_and_scalar_validation(monkeypatch):
     import ctypes
     from cudnn.engines.base import ExecutionContext
 
-    plan, refs = _make_dense_validation_plan(monkeypatch, workspace_bytes=384)
+    plan, refs, launches = _make_dense_validation_plan(monkeypatch, workspace_bytes=384)
     alpha_buf, beta_buf = ctypes.c_float(1.0), ctypes.c_float(2.0)
     ws_obj = type("Ws", (), {"__dlpack_device__": lambda self: (2, 0)})()
     ctx = ExecutionContext(stream=0, workspace=ws_obj)
@@ -836,41 +853,51 @@ def test_dense_plan_overlap_workspace_and_scalar_validation(monkeypatch):
     c_ptr = y_ptr + y_bytes
     ws_ptr = ((c_ptr + c_bytes + 127) // 128) * 128
     pack = _make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, ptrs=(x_ptr, w_ptr, y_ptr, c_ptr), workspace_ptr=ws_ptr)
-    _, flags, _, _, _ = plan._validate_execution(pack, ctx)
-    assert flags is not None
+    plan.execute(None, pack, ctx)
+    assert len(launches) == 1 and launches.pop()[8] is not None
 
     # 2) Exact C == Y aliasing is allowed.
-    plan._validate_execution(
+    plan.execute(
+        None,
         _make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, ptrs=(x_ptr, w_ptr, y_ptr, y_ptr), workspace_ptr=ws_ptr),
         ctx,
     )
+    assert len(launches) == 1
+    launches.clear()
 
     # 3) Read-only operands sharing storage (X == C, X == W) are allowed.
-    plan._validate_execution(
+    plan.execute(
+        None,
         _make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, ptrs=(x_ptr, w_ptr, y_ptr, x_ptr), workspace_ptr=ws_ptr),
         ctx,
     )
-    plan._validate_execution(
+    plan.execute(
+        None,
         _make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, ptrs=(x_ptr, x_ptr, y_ptr, c_ptr), workspace_ptr=ws_ptr),
         ctx,
     )
+    assert len(launches) == 2
+    launches.clear()
 
     # 4) C and Y partially overlapping is rejected in both directions.
     for bad_c in (y_ptr + 16, y_ptr - 16):
         with pytest.raises(ValueError, match="partially overlap residual C"):
-            plan._validate_execution(
+            plan.execute(
+                None,
                 _make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, ptrs=(x_ptr, w_ptr, y_ptr, bad_c), workspace_ptr=ws_ptr),
                 ctx,
             )
 
     # 5) Y overlapping X or W (exact or partial) is rejected.
     with pytest.raises(ValueError, match="output Y must not overlap image"):
-        plan._validate_execution(
+        plan.execute(
+            None,
             _make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, ptrs=(x_ptr, w_ptr, x_ptr, c_ptr), workspace_ptr=ws_ptr),
             ctx,
         )
     with pytest.raises(ValueError, match="output Y must not overlap weight"):
-        plan._validate_execution(
+        plan.execute(
+            None,
             _make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, ptrs=(x_ptr, w_ptr, w_ptr + 16, c_ptr), workspace_ptr=ws_ptr),
             ctx,
         )
@@ -879,7 +906,8 @@ def test_dense_plan_overlap_workspace_and_scalar_validation(monkeypatch):
     for role, op_ptr in zip(plan._roles, (x_ptr, w_ptr, y_ptr, c_ptr)):
         aligned_overlap = ((op_ptr + 127) // 128) * 128
         with pytest.raises(ValueError, match=f"workspace must not overlap {role}"):
-            plan._validate_execution(
+            plan.execute(
+                None,
                 _make_dense_validation_pack(
                     plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, ptrs=(x_ptr, w_ptr, y_ptr, c_ptr), workspace_ptr=aligned_overlap
                 ),
@@ -889,16 +917,18 @@ def test_dense_plan_overlap_workspace_and_scalar_validation(monkeypatch):
     # 7) Workspace placement, capacity, and alignment checks.
     cpu_ws = type("Ws", (), {"__dlpack_device__": lambda self: (1, 0)})()
     with pytest.raises(ValueError, match="workspace must be on CUDA device"):
-        plan._validate_execution(pack, ExecutionContext(stream=0, workspace=cpu_ws))
+        plan.execute(None, pack, ExecutionContext(stream=0, workspace=cpu_ws))
     with pytest.raises(ValueError, match="384-byte workspace"):
-        plan._validate_execution(
+        plan.execute(
+            None,
             _make_dense_validation_pack(
                 plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, ptrs=(x_ptr, w_ptr, y_ptr, c_ptr), workspace_ptr=ws_ptr, workspace_bytes=128
             ),
             ctx,
         )
     with pytest.raises(ValueError, match="128-byte aligned"):
-        plan._validate_execution(
+        plan.execute(
+            None,
             _make_dense_validation_pack(plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, ptrs=(x_ptr, w_ptr, y_ptr, c_ptr), workspace_ptr=ws_ptr + 16),
             ctx,
         )
@@ -914,7 +944,8 @@ def test_dense_plan_overlap_workspace_and_scalar_validation(monkeypatch):
         alpha_entry=(ctypes.addressof(alpha_buf), 2, 32, 4, 2, 0),  # CUDA device scalar
     )
     with pytest.raises(ValueError, match="host memory"):
-        plan._validate_execution(bad_scalar_pack, ctx)
+        plan.execute(None, bad_scalar_pack, ctx)
+    assert not launches
 
 
 @requires_dense_cutedsl
@@ -1115,8 +1146,9 @@ def test_torch_dtype_declaration_matches_raw_pointer_bindings(monkeypatch):
     FrostConvFpropEngine().check_support(graph)
 
     analysis = analyze_fprop(graph)
+    launches = []
     plan = _Sm100FrostConvFpropPlan(
-        compiled=object(),
+        compiled=lambda *args: launches.append(args),
         tensors=(analysis.image, analysis.weight, analysis.output),
         device=0,
         conv_params=((0, 1, 1), (0, 1, 1), (1, 1, 1), (1, 1, 1)),
@@ -1146,15 +1178,17 @@ def test_torch_dtype_declaration_matches_raw_pointer_bindings(monkeypatch):
     assert pack_map is not None
     c_op = pack_map.operand(pack_map.index_of(refs["residual"].uid))
     assert c_op.dtype == "bfloat16"
-    operands, _, alpha_v, beta_v, _ = plan._validate_execution(pack_map, ctx)
-    assert operands[3].dtype == "bfloat16" and float(alpha_v) == 1.25 and float(beta_v) == -0.5
+    plan.execute(None, pack_map, ctx)
+    _, alpha_v, beta_v, c_view = launches.pop()[8:]
+    assert c_view.dtype == "bfloat16" and float(alpha_v) == 1.25 and float(beta_v) == -0.5
 
     # Ordered normalization with raw integer device address for torch-dtype-declared residual C.
     uids = [refs["x"].uid, refs["w"].uid, refs["y"].uid, refs["residual"].uid, refs["alpha"].uid, refs["beta"].uid]
     bufs = [x_ptr, w_ptr, y_ptr, c_ptr, alpha_cpu, beta_cpu]
     pack_ord = graph._normalize_ordered(bufs, uids, None)
-    operands_ord, _, alpha_ord, beta_ord, _ = plan._validate_execution(pack_ord, ctx)
-    assert operands_ord[3].dtype == "bfloat16" and float(alpha_ord) == 1.25 and float(beta_ord) == -0.5
+    plan.execute(None, pack_ord, ctx)
+    _, alpha_ord, beta_ord, c_view_ord = launches.pop()[8:]
+    assert c_view_ord.dtype == "bfloat16" and float(alpha_ord) == 1.25 and float(beta_ord) == -0.5
     assert ctypes.c_float(float(beta_ord)).value == -0.5
 
 
@@ -1162,7 +1196,7 @@ def test_dense_plan_prepares_slot_indices_per_uid_order_and_reuses_checked_point
     import ctypes
     from cudnn.engines.base import ExecutionContext, VariantPack
 
-    plan, refs = _make_dense_validation_plan(monkeypatch, workspace_bytes=384)
+    plan, refs, launches = _make_dense_validation_plan(monkeypatch, workspace_bytes=384)
     alpha_buf, beta_buf = ctypes.c_float(1.5), ctypes.c_float(-0.25)
     ws_obj = type("Ws", (), {"__dlpack_device__": lambda self: (2, 0)})()
     ctx = ExecutionContext(stream=0, workspace=ws_obj)
@@ -1174,12 +1208,12 @@ def test_dense_plan_prepares_slot_indices_per_uid_order_and_reuses_checked_point
     pack2 = _make_dense_validation_pack(
         plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, ptrs=(0x1100000, 0x2100000, 0x3100000, 0x4100000), workspace_ptr=0x5100000
     )
-    plan._validate_execution(pack1, ctx)
+    plan.execute(None, pack1, ctx)
     first_prepared = plan._prepared_slots
     assert pack1._index_of is None
     assert first_prepared is not None
 
-    plan._validate_execution(pack2, ctx)
+    plan.execute(None, pack2, ctx)
     assert pack2._index_of is None
     assert plan._prepared_slots is first_prepared
 
@@ -1193,7 +1227,8 @@ def test_dense_plan_prepares_slot_indices_per_uid_order_and_reuses_checked_point
     for rev_i, orig_i in enumerate((3, 2, 1, 0)):
         rev_native.set_operand(2 + rev_i, rev_ptrs[rev_i], plan._shapes[orig_i], plan._strides[orig_i], 4, 16, 1, plan._nbytes[orig_i], 2, 0)
     rev_pack = VariantPack(rev_uids, rev_native, workspace_ptr=0x5200000, workspace_bytes=384)
-    _, _, alpha_v, beta_v, _ = plan._validate_execution(rev_pack, ctx)
+    plan.execute(None, rev_pack, ctx)
+    _, alpha_v, beta_v, _ = launches.pop()[8:]
     assert rev_pack._index_of is None
     assert plan._prepared_slots is not first_prepared
     assert float(alpha_v) == 3.25 and float(beta_v) == 0.75
@@ -1210,6 +1245,9 @@ def test_dense_plan_prepares_slot_indices_per_uid_order_and_reuses_checked_point
         def stride(self):
             return self._inner.stride()
 
+        def permute(self, *axes):
+            return self._inner.permute(*axes)
+
         def data_ptr(self):
             raise AssertionError("operand.data_ptr() must not be re-fetched when native is present")
 
@@ -1217,4 +1255,4 @@ def test_dense_plan_prepares_slot_indices_per_uid_order_and_reuses_checked_point
     pack3 = _make_dense_validation_pack(
         plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, ptrs=(0x1000000, 0x2000000, 0x3000000, 0x4000000), workspace_ptr=0x5000000
     )
-    plan._validate_execution(pack3, ctx)
+    plan.execute(None, pack3, ctx)

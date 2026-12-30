@@ -303,20 +303,8 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
         beta = _read_host_fp32_scalar(variant_pack, self._beta_spec, "frost_conv", index=beta_index) if self._beta_spec is not None else None
         return alpha, beta
 
-    def _validate_execution(self, variant_pack, ctx: ExecutionContext):
-        """Validate device, overrides, operands, aliases, workspace, and host scalars before any launch."""
-        if ctx.context is not None:
-            raise ValueError("frost_conv takes no execution context")
-        # The compiled artifact bakes in device properties (max active clusters), so it
-        # cannot be launched on a device other than the one it was built for.
-        launch_device = current_device()
-        if launch_device != self._device:
-            raise ValueError(f"frost_conv: plan was built for cuda:{self._device}, but execute would launch on cuda:{launch_device}")
-        if getattr(variant_pack, "overridden", ()):
-            raise ValueError("frost_conv: execute-time shape and stride overrides are not supported")
-
-        indices, alpha_index, beta_index = self._resolve_slots(variant_pack)
-
+    def _bind_device_operands(self, variant_pack, indices):
+        """Validate current device storage and return normalized operand views with their checked pointers."""
         native = getattr(variant_pack, "native", None)
         ptrs = []
         if native is not None:
@@ -361,9 +349,10 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
                 if ptr % 16:
                     raise ValueError(f"frost_conv: {role} must be 16-byte aligned")
                 ptrs.append(ptr)
+        return operands, ptrs
 
-        # Output Y must be disjoint from X and W; with a residual C, Y may be
-        # completely disjoint or alias C identically, never partially overlap.
+    def _check_operand_overlaps(self, ptrs) -> None:
+        """Enforce output disjointness against X/W and exact-only aliasing against residual C."""
         y_ptr, y_bytes = ptrs[2], self._nbytes[2]
         for idx in (0, 1):
             if _ranges_overlap(y_ptr, y_bytes, ptrs[idx], self._nbytes[idx]):
@@ -373,23 +362,37 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
             if _ranges_overlap(y_ptr, y_bytes, c_ptr, c_bytes) and c_ptr != y_ptr:
                 raise ValueError("frost_conv: output Y must not partially overlap residual C")
 
-        flags = None
-        if self._workspace_bytes:
-            workspace = Workspace.over(variant_pack, self._workspace_bytes, "frost_conv")
-            _check_dense_workspace_device(ctx.workspace, variant_pack.workspace, self._device)
-            ws_start = variant_pack.workspace
-            for role, op_ptr, op_bytes in zip(self._roles, ptrs, self._nbytes):
-                if _ranges_overlap(ws_start, self._workspace_bytes, op_ptr, op_bytes):
-                    raise ValueError(f"frost_conv: workspace must not overlap {role}")
-            flags = workspace.view(0, "int32", (96,))
-
-        alpha, beta = self._resolve_scalars(variant_pack, alpha_index=alpha_index, beta_index=beta_index)
-        stream = _cuda.CUstream(require_stream(ctx.stream, "frost_conv"))
-        return operands, flags, alpha, beta, stream
+    def _bind_workspace(self, variant_pack, ctx: ExecutionContext, ptrs):
+        """Validate caller scratch and return the padded-plane flags view when required."""
+        if not self._workspace_bytes:
+            return None
+        workspace = Workspace.over(variant_pack, self._workspace_bytes, "frost_conv")
+        _check_dense_workspace_device(ctx.workspace, variant_pack.workspace, self._device)
+        ws_start = variant_pack.workspace
+        for role, op_ptr, op_bytes in zip(self._roles, ptrs, self._nbytes):
+            if _ranges_overlap(ws_start, self._workspace_bytes, op_ptr, op_bytes):
+                raise ValueError(f"frost_conv: workspace must not overlap {role}")
+        return workspace.view(0, "int32", (96,))
 
     def execute(self, graph, variant_pack, ctx: ExecutionContext) -> None:
         """Validate current storage and launch with zero-copy views and caller-owned scratch."""
-        operands, flags, alpha, beta, stream = self._validate_execution(variant_pack, ctx)
+        if ctx.context is not None:
+            raise ValueError("frost_conv takes no execution context")
+        # The compiled artifact bakes in device properties (max active clusters), so it
+        # cannot be launched on a device other than the one it was built for.
+        launch_device = current_device()
+        if launch_device != self._device:
+            raise ValueError(f"frost_conv: plan was built for cuda:{self._device}, but execute would launch on cuda:{launch_device}")
+        if getattr(variant_pack, "overridden", ()):
+            raise ValueError("frost_conv: execute-time shape and stride overrides are not supported")
+
+        indices, alpha_index, beta_index = self._resolve_slots(variant_pack)
+        operands, ptrs = self._bind_device_operands(variant_pack, indices)
+        self._check_operand_overlaps(ptrs)
+        flags = self._bind_workspace(variant_pack, ctx, ptrs)
+        alpha, beta = self._resolve_scalars(variant_pack, alpha_index=alpha_index, beta_index=beta_index)
+        stream = _cuda.CUstream(require_stream(ctx.stream, "frost_conv"))
+
         image, weight, output = operands[:3]
         c_input = operands[3].permute(0, 2, 3, 4, 1) if self._has_beta else None
         trailing = _trailing_launch_args(
@@ -696,16 +699,18 @@ class FrostConvFpropEngine(BaseEngine):
     def build_plan(self, graph: "pygraph", plan: PlanConfig, ctx: ExecutionContext = None) -> CompiledPlan:
         _check_no_shape_overrides(graph)
         analysis = analyze_fprop(graph)
+        plan_type = _Sm100FrostBlockScaleConvFpropPlan if analysis.block_scale_data is not None else _Sm100FrostConvFpropPlan
+        plan_type.check_support(analysis)
+
+        node = analysis.conv_node
+        image, weight, output = analysis.image, analysis.weight, analysis.output
+        ncdhw = tuple(image.dim)
+        ktrs = (weight.dim[0], weight.dim[2], weight.dim[3], weight.dim[4])
+        pre_padding = _tuple_param(node, "pre_padding", _ZERO)
+        post_padding = _tuple_param(node, "post_padding", _ZERO)
+        stride = _tuple_param(node, "stride", _ONE)
+        dilation = _tuple_param(node, "dilation", _ONE)
         if analysis.block_scale_data is not None:
-            _Sm100FrostBlockScaleConvFpropPlan.check_support(analysis)
-            node = analysis.conv_node
-            image, weight, output = analysis.image, analysis.weight, analysis.output
-            ncdhw = tuple(image.dim)
-            ktrs = (weight.dim[0], weight.dim[2], weight.dim[3], weight.dim[4])
-            pre_padding = _tuple_param(node, "pre_padding", _ZERO)
-            post_padding = _tuple_param(node, "post_padding", _ZERO)
-            stride = _tuple_param(node, "stride", _ONE)
-            dilation = _tuple_param(node, "dilation", _ONE)
             # Keep compiler-template imports lazy so engine discovery does not load them.
             from .templates.sm100_block_scale_conv_fprop import compile
 
@@ -727,19 +732,8 @@ class FrostConvFpropEngine(BaseEngine):
                 current_device(),
             )
         else:
-            _Sm100FrostConvFpropPlan.check_support(analysis)
-            node = analysis.conv_node
-            image, weight, output = analysis.image, analysis.weight, analysis.output
             alpha_scale = analysis.alpha_scale
             beta_residual = analysis.beta_residual
-            has_alpha = alpha_scale is not None
-            has_beta = beta_residual is not None
-            ncdhw = tuple(image.dim)
-            ktrs = (weight.dim[0], weight.dim[2], weight.dim[3], weight.dim[4])
-            pre_padding = _tuple_param(node, "pre_padding", _ZERO)
-            post_padding = _tuple_param(node, "post_padding", _ZERO)
-            stride = _tuple_param(node, "stride", _ONE)
-            dilation = _tuple_param(node, "dilation", _ONE)
             # Keep compiler-template imports lazy so engine discovery does not load them.
             from .templates.sm100_conv_fprop import compile
 
@@ -756,8 +750,8 @@ class FrostConvFpropEngine(BaseEngine):
                 epilogue_attrs=analysis.epilogue_attrs,
                 ab_dtype=ab_dtype,
                 c_dtype=c_dtype,
-                has_alpha=has_alpha,
-                has_beta=has_beta,
+                has_alpha=alpha_scale is not None,
+                has_beta=beta_residual is not None,
             )
             return _Sm100FrostConvFpropPlan(
                 compiled,
