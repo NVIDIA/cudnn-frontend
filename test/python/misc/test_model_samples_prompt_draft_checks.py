@@ -63,6 +63,7 @@ from test_model_samples_prompt_drafts import (  # noqa: E402
     _sessions,
     _verdicts,
 )
+from test_model_samples_prompt_layer import GATES  # noqa: E402
 from test_model_samples_prompt_layer import KEY as ENTRIES  # noqa: E402
 from test_model_samples_prompt_layer import _conv, _gate_line, _kept, _next_value, _norm, _the_entries_are  # noqa: E402
 from test_model_samples_prompt_op import BLOCK, KEY, _recurrence, _the_operation_is  # noqa: E402
@@ -519,11 +520,11 @@ def test_a_run_with_a_drafter_takes_the_row_a_pass_takes_by_default_and_is_held_
     """Draft tokens take no part in the choice of a row of a prompt pass.  At the published widths, on the stated facts of a
     device of compute capability 10.0, 10.3 or 10.7 and in every provider stack, the plan of the full pass of a session with a
     drafter on the route is, row for row, that of a session without draft tokens: a linear-attention layer on the
-    first row of its block -- the conv, the recurrence and the gated norm on their entries, band
-    ``gdn_prompt_entries`` --; the drafter's call behind that pass keeps its chains, and nothing is refused.  On a
-    class that row does not name, both sessions are on the chain.
+    first row of its block -- the conv, the recurrence and the gated norm on their entries and the gate values on
+    the bf16 multiply of a graph, band ``gdn_prompt_entries`` --; the drafter's call behind that pass keeps its
+    chains, and nothing is refused.  On a class that row does not name, both sessions are on the chain.
 
-    Then a run on that row: the tiny model, a stand-in for each of the three entries, the passes planned as a provider
+    Then a run on the row below it, of the same three entries: the tiny model, a stand-in for each of them, the passes planned as a provider
     stack plans them, no override.  On token 0 of a state of four tokens per sequence every entry is handed operands
     of the shapes, strides and dtypes it is handed on a state of one -- the conv its history as a block of the call's
     own, value for value, the operation a pool of the shape of a pool of one token.  The run is held as a run without
@@ -538,8 +539,8 @@ def test_a_run_with_a_drafter_takes_the_row_a_pass_takes_by_default_and_is_held_
     # the plans, at the published widths: the rows of the family's table as they are
     full = QwenDense()
     text = TextIO.synthetic(full.geometry.vocab)
-    on_entries = (ENTRIES, "gdn_prompt_entries")
-    for cc, served in (((10, 0), on_entries), ((10, 3), on_entries), ((10, 7), on_entries), ((10, 1), None)):
+    on_gates, on_entries = (GATES, "gdn_prompt_entries"), (ENTRIES, "gdn_prompt_entries")  # the first row of the block names 10.0 alone
+    for cc, served in (((10, 0), on_gates), ((10, 3), on_entries), ((10, 7), on_entries), ((10, 1), None)):
         with monkeypatch.context() as stated:
             stated.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device, cc=cc: cls(cc, "stated device", 148, 0, 200 << 30)))
             for stack in configs.PROVIDER_STACKS:

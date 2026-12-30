@@ -104,6 +104,8 @@ def test_entries_are_well_formed_and_name_known_rows():
                     "gqa_untimed",
                     "gqa_xwide",
                     "gqa_thd",
+                    "gqa_swap_ab",
+                    "gqa_swap_ab16",
                 )
                 or _SM120_PLAN_GROUP.fullmatch(group)
             )
@@ -127,12 +129,30 @@ def test_entries_are_well_formed_and_name_known_rows():
         assert group != "gqa_thd" or (row, phase, layout) == ("sdpa_fwd_prefill_sm100", "q1", "paged"), key
         assert group != "gqa_long_cache" or (row, heads, layout, mask, kv_off_tile) == ("sdpa_fwd_prefill_sm100", (192, 128), "dense", "window", False), key
         assert isinstance(kv_off_tile, bool)
-        assert entry.direction in ("always", "never", "ge", "le") and entry.study
-        assert (entry.log2_work is None) == (entry.direction in ("always", "never"))
+        assert entry.direction in ("always", "never", "ge", "le", "tree") and entry.study
+        assert (entry.log2_work is None) == (entry.direction in ("always", "never", "tree"))
+        assert (entry.tree is not None) == (entry.direction == "tree") and _tree_leaves(entry.tree) <= 16, key
         assert entry.feature in pt.FEATURES
         assert entry.also is None or (
             entry.direction in ("ge", "le") and entry.also[0] in ("ge", "le") and isinstance(entry.also[1], float) and entry.also[2] in pt.FEATURES
         ), key
+
+
+def _tree_leaves(node) -> int:
+    """Verdict leaves; a None leaf (no verdict) does not count."""
+    if node is None or isinstance(node, bool):
+        return int(node is not None)
+    feature, threshold, low, high = node
+    assert feature in pt.FEATURES and isinstance(threshold, float), node
+    return _tree_leaves(low) + _tree_leaves(high)
+
+
+@pytest.mark.L0
+def test_tree_entry_takes_the_low_branch_at_its_threshold():
+    facts = _facts()
+    kv, q = pt.FEATURES["kv"](facts), pt.FEATURES["q"](facts)
+    assert pt._answer(pt.Entry("tree", None, "synthetic", tree=("kv", float(kv), ("q", float(q), True, False), False)), facts) is True
+    assert pt._answer(pt.Entry("tree", None, "synthetic", tree=("kv", float(kv) - 1.0, True, False)), facts) is False
 
 
 @pytest.mark.L0
@@ -269,6 +289,10 @@ def test_kv_off_the_tile_is_its_own_class_with_its_own_entry():
         if key[8] == "gqa_long_cache":
             # Keyed on the tile only: off it the graph keeps `gqa`, whose off-tile entry answers every cache length.
             assert key[-1] is False and key[:8] + ("gqa", True) in pt.TABLE, key
+            continue
+        if key[8] == "gqa_swap_ab16":
+            # Keyed off the tile only: on it the graph keeps `gqa`, whose on-tile entry answers it.
+            assert key[-1] is True and key[:8] + ("gqa", False) in pt.TABLE, key
             continue
         twin = key[:-1] + (not key[-1],)
         assert twin in pt.TABLE or twin in pt.HAND_RULE_SIDES, key
@@ -812,12 +836,65 @@ def test_replacing_a_lent_entry_drops_its_borrowers_unless_retained(monkeypatch,
 
 
 @pytest.mark.L0
+def test_verify_fallback_classes_follow_class_key():
+    """``verify_fallback_classes`` names the prefill class ``class_key(verify=False)`` gives every spec-decode verify graph, and a graph
+    that never keys ``verify`` (MHA, Rubin THD Q, MTP depth) has no verify class to map."""
+    rows = {
+        "sdpa_fwd_prefill_sm80": dict(device_cc=(8, 0), device_sm_count=108),
+        "sdpa_fwd_prefill_sm90": dict(device_cc=(9, 0), device_sm_count=132),
+        "sdpa_fwd_prefill_sm107": dict(device_cc=(10, 7), device_sm_count=160),
+    }
+    shapes = [
+        dict(d_qk=128, d_v=128, has_paged_kv=False, causal=True, bottom_right=True, s_kv=131072, b=1, h_q=32, h_kv=4),
+        dict(d_qk=128, d_v=128, has_paged_kv=False, causal=True, bottom_right=True, s_kv=2048, b=16, h_q=32, h_kv=8),
+        dict(d_qk=64, d_v=64, has_paged_kv=False, causal=True, bottom_right=True, s_kv=8193, b=64, h_q=32, h_kv=4),
+        dict(d_qk=128, d_v=128, has_paged_kv=True, page_size=64, causal=True, bottom_right=True, s_kv=8192, b=8, h_q=48, h_kv=8),
+        dict(d_qk=192, d_v=128, has_paged_kv=False, s_kv=8192, b=8, h_q=32, h_kv=4),
+        dict(d_qk=256, d_v=256, has_paged_kv=True, page_size=64, s_kv=4096, b=4, h_q=24, h_kv=4),
+        dict(d_qk=128, d_v=128, has_paged_kv=False, s_kv=4096, b=4, h_q=32, h_kv=4, shape_overrides=True),
+        dict(d_qk=128, d_v=128, has_paged_kv=False, thd=True, s_kv=4096, b=4, h_q=32, h_kv=4),
+        dict(d_qk=128, d_v=128, has_paged_kv=False, s_kv=4096, b=4, h_q=8, h_kv=8),
+    ]
+    seen = set()
+    for row, part in rows.items():
+        for shape in shapes:
+            for s_q in (3, 8, 16):
+                facts = _facts(**{**shape, **part, "s_q": s_q})
+                verify = pt.class_key(row, facts)
+                if verify is None or verify[4] != "verify":
+                    continue
+                assert not verify[8].startswith("mha"), (row, shape, s_q)
+                prefill = pt.class_key(row, facts, verify=False)
+                assert (prefill in pt.verify_fallback_classes(verify)) if prefill is not None else not pt.verify_fallback_classes(verify), (row, shape, s_q)
+                seen.add((row, verify[8], None if prefill is None else prefill[8], None if prefill is None else prefill[4]))
+    assert ("sdpa_fwd_prefill_sm107", "gqa_partial", "gqa", "prefill") in seen
+    assert ("sdpa_fwd_prefill_sm80", "gqa", "gqa_split", "prefill") in seen
+    assert any(phase == "prefill_short_q" for *_, phase in seen)
+    assert ("sdpa_fwd_prefill_sm90", "gqa", None, None) in seen  # dense d192 x 128: no prefill class at the verify depth
+
+
+@pytest.mark.L0
+def test_verify_fallback_classes_of_keys_no_graph_has():
+    """Verify classes no graph keys map to no prefill class, so the transfer tooling tracks no phantom borrower for them."""
+    base = ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "verify", "dense", "causal_br", False, "gqa", False)
+    assert {k[8] for k in pt.verify_fallback_classes(base)} == {"gqa", "gqa_split"}
+    for over in ({8: "mha"}, {8: "gqa_split"}, {8: "gqa_partial"}, {0: "sdpa_fwd_prefill_sm100", 1: (10, 0)}, {0: "sdpa_bwd_sm80"}, {4: "prefill"}):
+        assert pt.verify_fallback_classes(tuple(over.get(i, v) for i, v in enumerate(base))) == (), over
+    rubin_thd = ("sdpa_fwd_prefill_sm107", (10, 7), "f16", (128, 128), "verify", "thd", "causal_br", False, "gqa", False)
+    assert pt.verify_fallback_classes(rubin_thd) == ()
+    hopper_d192 = ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "verify", "dense", "none", False, "gqa", False)
+    assert pt.verify_fallback_classes(hopper_d192) == ()
+
+
+@pytest.mark.L0
 def test_transfer_drift_tracks_verify_borrowers_that_fall_back_to_prefill(monkeypatch):
     """A verify graph with no entry of its own answers from its prefill class at the verify phase, so a transfer lends to it through
-    that class: replacing every lent entry must drop those borrowers too."""
+    that class: replacing every lent entry must drop those borrowers too. The borrower is keyed by the prefill class
+    ``verify_fallback_classes`` maps it to, which can differ from its verify class in more than the phase (Rubin's partial pack)."""
     td = _transfer_drift()
-    fallback = {k for k in td.borrowed(pt) if len(k) == 11 and k[4] == "verify" and k[10] == "prefill"}
-    assert fallback
+    fallback = {k for k in td.borrowed(pt) if len(k) == 11}
+    assert all(k[4] == "verify" and k[10] in pt.verify_fallback_classes(k[:10]) for k in fallback)
+    assert any(k[0] == "sdpa_fwd_prefill_sm107" and k[8] == "gqa_partial" and k[10][4:9:4] == ("prefill", "gqa") for k in fallback)
     monkeypatch.setattr(pt, "TABLE", {k: pt.Entry("always", None, "synthetic_refit") for k in pt.TABLE})
     monkeypatch.setattr(pt, "TRANSFER_RETAINED", {})
     assert not fallback & set(td.borrowed(pt))
@@ -858,3 +935,29 @@ def test_transfer_drift_counts_a_borrower_lost_only_when_it_resolves_to_no_entry
         assert {k for k, _, _ in changed} == set(before) and not td.lost(changed, pt)
     else:
         assert td.lost(changed, pt) == changed
+
+
+@pytest.mark.L0
+def test_window_decode_swap_ab_class_answers_both_dtypes_and_only_swap_ab_graphs():
+    decode = dict(b=16, h_q=32, h_kv=8, d_qk=128, d_v=128, s_kv=4096, window_left=511, causal=True, bottom_right=True, page_size=16)
+    bf16, f16 = _facts(**decode), _facts(dtype=cudnn.data_type.HALF, **decode)
+    key = pt.class_key(ROW, bf16)
+    assert key[8] == "gqa_swap_ab" and pt.class_key(ROW, f16)[8] == "gqa_swap_ab"
+    assert pt.matched_entry(ROW, bf16) is pt.TABLE[key] and pt.matched_entry(ROW, f16) is pt.TABLE[key]
+    # A THD Q never runs the swap-AB tile, so it keeps the single-Q family's key.
+    thd = _facts(**{**decode, "b": 4, "thd": True, "max_total_seq_len_q": 4})
+    assert pt.class_key(ROW, thd)[8] != "gqa_swap_ab"
+
+
+@pytest.mark.L0
+def test_window_decode_g16_keys_its_sixteen_row_swap_ab_body_off_the_kv_tile_only():
+    """G = 16 runs the swap-AB tile's sixteen-row body: off the 128-key tile it keys its own class (both dtypes); on the tile, and at
+    the neighbouring groups, the single-Q class keeps it."""
+    decode = dict(b=96, h_q=176, h_kv=11, d_qk=128, d_v=128, s_kv=32832, window_left=199, causal=True, bottom_right=True, page_size=16)
+    bf16, f16 = _facts(**decode), _facts(dtype=cudnn.data_type.HALF, **decode)
+    key = pt.class_key(ROW, bf16)
+    assert key[8:] == ("gqa_swap_ab16", True) and pt.class_key(ROW, f16)[8:] == ("gqa_swap_ab16", True)
+    assert pt.matched_entry(ROW, bf16) is pt.TABLE[key] and pt.matched_entry(ROW, f16) is pt.TABLE[key]
+    assert pt.class_key(ROW, _facts(**{**decode, "s_kv": 32768}))[8:] == ("gqa", False)
+    for h_q in (165, 187):  # G = 15 and 17 run the single-Q tile
+        assert pt.class_key(ROW, _facts(**{**decode, "h_q": h_q}))[8] == "gqa"

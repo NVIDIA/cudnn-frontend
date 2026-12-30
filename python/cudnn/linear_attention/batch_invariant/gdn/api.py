@@ -28,6 +28,7 @@ Returns a :class:`cudnn._tupledict.TupleDict` with key ``"output"``, plus ``"fin
 
 from __future__ import annotations
 
+import functools
 import math
 import operator
 from typing import List, Optional, Sequence, Tuple, Union
@@ -43,7 +44,6 @@ from .pool import (
     capturing,
     get_pool,
     index_tensors,
-    overlaps_a_pool,
     refuse_shared,
     unsupported,
     zero_state_prefill,
@@ -51,6 +51,15 @@ from .pool import (
 from .spec import CHUNK, CLASS, GDN_ARCHS, HEAD_DIM, uses_step_kernel
 
 _IO = torch.bfloat16
+
+
+@functools.cache
+def _check_runtime(device: torch.device) -> None:
+    """A resolved ordinal and the installed DSL are stable for this process.
+    Only successes are cached. Shapes and buffer checks remain per call.
+    """
+    _check_device(device, CLASS, GDN_ARCHS)
+    _require_cutedsl("batch-invariant GDN", device)
 
 
 def _check_inputs(q, k, v, g, beta) -> Tuple[int, int, int]:
@@ -113,8 +122,9 @@ def _check_pool(pool: torch.Tensor, HV: int, device: torch.device) -> None:
 
 def _check_pool_no_overlap(pool: torch.Tensor, others: Sequence[Tuple[str, Optional[torch.Tensor]]]) -> None:
     lo, hi = byte_range(pool)
+    # All device tensors have already passed the device check.
     for other_name, other in others:
-        if isinstance(other, torch.Tensor) and _resolved_device(other.device) == _resolved_device(pool.device):
+        if other is not None:
             a, b = byte_range(other)
             if lo < b and a < hi:
                 raise unsupported(
@@ -122,12 +132,6 @@ def _check_pool_no_overlap(pool: torch.Tensor, others: Sequence[Tuple[str, Optio
                     f"initial_state that shares memory with {other_name}",
                     "a state pool in a buffer of its own",
                 )
-    if overlaps_a_pool(pool, exclude=pool):
-        raise unsupported(
-            CLASS,
-            "initial_state that overlaps another state pool of the class",
-            "disjoint state pools",
-        )
 
 
 def _check_slot_ids(
@@ -268,8 +272,11 @@ def _stateless(rows, scale_f, output, cu_seqlens, cu_seqlens_cpu, pool_args, tra
     named += zip(("q", "k", "v", "g", "beta"), rows, strict=True)
     if output is not None:
         refuse_shared("an output", output, named)
-    with torch.cuda.device(dev):
-        out = output if output is not None else torch.empty_like(v)
+    if output is not None:
+        out = output
+    else:
+        with torch.cuda.device(dev.index):
+            out = torch.empty_like(v)
     plain = tuple(x.detach() for x in rows)
     if train_states is None:
         zero_state_prefill(plain, cu, offs, scale_f, out)
@@ -337,8 +344,7 @@ def gated_delta_net_forward(
     if q.device.type != "cuda":
         raise unsupported(CLASS, f"device {q.device}", "a CUDA device of architecture SM100 / SM103 / SM107")
     dev = _resolved_device(q.device)
-    _check_device(dev, CLASS, GDN_ARCHS)
-    _require_cutedsl("batch-invariant GDN", dev)
+    _check_runtime(dev)
 
     for t in (k, v, g, beta):
         if _resolved_device(t.device) != dev:
@@ -431,16 +437,22 @@ def gated_delta_net_forward(
         raise unsupported(CLASS, "a malformed prefix_lens", f"a contiguous int32 or int64 [{N}] tensor on the inputs' device")
 
     rows = (q, k, v, g, beta)
-    pool_others = [
-        *zip(("q", "k", "v", "g", "beta"), rows, strict=True),
+    pool_others = (
+        ("q", q),
+        ("k", k),
+        ("v", v),
+        ("g", g),
+        ("beta", beta),
         ("cu_seqlens", cu_seqlens),
-        ("cu_seqlens_cpu", cu_seqlens_cpu if isinstance(cu_seqlens_cpu, torch.Tensor) else None),
         ("state_indices", checked_slots),
         ("prefix_lens", prefix_lens),
-    ]
+    )
+    if isinstance(cu_seqlens_cpu, torch.Tensor) and cu_seqlens_cpu.device == dev:
+        pool_others += (("cu_seqlens_cpu", cu_seqlens_cpu),)
     if output is not None:
-        refuse_shared("an output", output, [*pool_others, ("initial_state", pool)])
-    _check_pool_no_overlap(pool, [*pool_others, ("output", output)])
+        refuse_shared("an output", output, (*pool_others, ("initial_state", pool)))
+        pool_others += (("output", output),)
+    _check_pool_no_overlap(pool, pool_others)
 
     gp = get_pool(pool, HQ)
     if gp.HQ != HQ:
@@ -457,8 +469,11 @@ def gated_delta_net_forward(
         )
 
     slots = gp.default_slots_slice(N) if checked_slots is None else checked_slots
-    with torch.cuda.device(dev):
-        out = output if output is not None else torch.empty_like(v)
+    if output is not None:
+        out = output
+    else:
+        with torch.cuda.device(dev.index):
+            out = torch.empty_like(v)
 
     def _finish() -> TupleDict:
         if output is not None and not output.is_inference():
@@ -517,9 +532,8 @@ def gated_delta_net_forward(
                 "matching sequence offsets on the device and on the host",
             )
 
-    cu = None
-    if cu_seqlens_cpu is None and cu_seqlens is not None and cu_seqlens.dtype == torch.int32:
-        cu = cu_seqlens
+    # Eager prefill has already verified the host mirror. Keep matching device offsets.
+    cu = cu_seqlens if cu_seqlens is not None and cu_seqlens.dtype == torch.int32 else None
 
     whole = prefix_lens is None and not any((b - a) % CHUNK for a, b in zip(offs, offs[1:], strict=False))
     slot_list = None

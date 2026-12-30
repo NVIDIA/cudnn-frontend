@@ -1528,7 +1528,7 @@ class TokenCommDedup(TokenCommNonDeterministic):
     epilogue_tail_copies_per_fill: ClassVar[int] = 1
     # Combine-warp fc2_done prefix-wait spin cadence (ns). Diagnostic override: MEGA_DEDUP_WAIT_SLEEP_NS.
     fc2_done_wait_sleep_ns: ClassVar[int] = int(os.environ.get("MEGA_DEDUP_WAIT_SLEEP_NS", "500"))
-    # Backoff cap (ns) of that spin; polling every 0.5 us slows the MMA/epilogue warps (DSV4 T8192: -12 us).
+    # Cap the polling backoff to limit contention with MMA and epilogue warps.
     fc2_done_wait_sleep_max_ns: ClassVar[int] = int(os.environ.get("MEGA_DEDUP_WAIT_SLEEP_MAX_NS", "8000"))
     # SMEM cap per combine warp for the fill buffers (reuse mode shares the token_in overlay).
     stage_ring_budget_bytes: ClassVar[int] = 12288

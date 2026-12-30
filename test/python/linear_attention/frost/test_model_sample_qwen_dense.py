@@ -762,7 +762,7 @@ def test_the_performance_mode_of_the_seeded_run_reports_and_writes_its_file(stac
         raise AssertionError(f"the report file holds {constant}")
 
     data = json.loads(report.read_text(encoding="utf-8"), parse_constant=refuse)
-    assert data["schema"] == "model-sample-performance/7" and data["record"]["class"] == "orientation" and data["checks"]["last_line"] == verdict
+    assert data["schema"] == "model-sample-performance/8" and data["record"]["class"] == "orientation" and data["checks"]["last_line"] == verdict
     assert data["protocol"]["stack"] == stack and str(tmp_path) not in report.read_text(encoding="utf-8"), "no path in the file"
     requests = data["raw"]["requests"]
     assert [request["kind"] for request in requests] == ["checked", "warm-up", "timed", "timed", "traced", *(["traced replay"] if replayed else [])]
@@ -4467,7 +4467,7 @@ def _draft_mode_asserts(out, data, drafted=5):
     assert ("kernels, traced steps: NOT OBSERVED (" if unobserved else "kernels, traced steps: PASS") in said
     assert "plain decode          not run by this mode: --perf without draft tokens reports it, in a run of its own" in screen
     assert any(line.startswith("report file           report.json ") for line in screen) and not any(line.startswith("text out  ") for line in screen)
-    assert data["schema"] == "model-sample-performance-draft/1" and data["record"]["class"] == "orientation"
+    assert data["schema"] == "model-sample-performance-draft/2" and data["record"]["class"] == "orientation"
     assert data["record"]["reasons"][0] == "reduced model"
     assert data["record"]["performance_claim_eligible"] is False and data["statistics"]["decode_rate"]["value"] is None
     protocol = data["protocol"]
@@ -6286,14 +6286,25 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
         # the table of a full pass a run of each of those stacks and counts prints: what the cells read the kernel rows from
         printed = {(stack, sequences): table((10, 0), stack, sequences, view.chunk(sequences)) for stack, sequences in plans}
         chains = [table((10, 1), "native"), table((12, 0), "native"), table((10, 0), "reference")]
-        # the other two classes the kernel rows name: the lines of compute capability 10.0 under the table's own first line, which names the class
-        on_class = {cc: [table(cc, stack, sequences, view.chunk(sequences))[1:] for stack, sequences in plans] for cc in ((10, 0), (10, 3), (10, 7))}
+
+        def under(cc, stack, sequences, of_the_layer):
+            """The words of the lines under the table's first, which names the class: the columns follow the longest entry."""
+            lines = [line.split() for line in table(cc, stack, sequences, view.chunk(sequences))[1:]]
+            return [line for line in lines if (line[:1] == [PASS_KERNEL_BLOCK]) == of_the_layer]
+
+        # the other two classes the kernel rows name: the lines of compute capability 10.0, but for the linear-attention layer's -- its first row names 10.0 alone
+        on_class = {cc: [under(cc, stack, sequences, False) for stack, sequences in plans] for cc in ((10, 0), (10, 3), (10, 7))}
+        layer_on = {cc: [under(cc, stack, sequences, True) for stack, sequences in plans] for cc in ((10, 0), (10, 3), (10, 7))}
     finally:
         sys.path[:] = paths
         for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
             del sys.modules[name]
     assert _pass_has_the_kernel_row(seeded), seeded
     assert on_class[10, 3] == on_class[10, 7] == on_class[10, 0], "a class the kernel rows name has the lines of compute capability 10.0"
+    assert layer_on[10, 3] == layer_on[10, 7], "the linear-attention layer: one line on the two classes its first row does not name"
+    for (stack, _), ((on_10_0,), (below,)) in zip(plans, zip(layer_on[10, 0], layer_on[10, 3])):
+        assert (on_10_0 == below) == (stack == "reference"), "a kernel row of the layer on each: the first on 10.0, the row below it elsewhere"
+        assert all((PASS_KERNEL_ENTRY in line) == (stack != "reference") for line in (on_10_0, below)), stack
     # a stack of the norm's row names it beside the recurrence's (the two rows ``_pass_kernel_rows`` reads); a provider stack without it the recurrence's alone
     for lines, rows in ((seeded, (PASS_NORM_BLOCK, PASS_KERNEL_BLOCK)), (one_row, (PASS_KERNEL_BLOCK,))):
         assert _pass_has_the_kernel_row(lines) and _pass_kernel_rows(lines) == rows, lines
@@ -7133,7 +7144,8 @@ def test_the_class_lists_of_the_pass_cells_are_the_classes_the_kernel_rows_of_a_
     several tokens per sequence reads ``PASS_ROW_CLASSES`` of this module, the cell of a pass against smaller passes
     reads ``BLOCK_CLASSES`` of its own.  Neither list is read from a row, and no cell on a GPU can tell that one is
     short: on a class a list leaves out, its cell passes without asking one kernel row of the plans it prints.  Held
-    here: every kernel row of a pass names the same classes, the family's ``PASS_KERNEL_CLASSES``; both lists are
+    here: every kernel row of a pass names the same classes, the family's ``PASS_KERNEL_CLASSES`` -- but the first row
+    of the linear-attention layer, which names one of them and has the row below it on the others; both lists are
     those classes and no other; and by the plan of a pass of the sample's stack those are the classes -- of 10.x and
     of 12.x -- on which the recurrence and the gated attention block, the two blocks the cells ask by name, are on a
     kernel row."""
@@ -7144,9 +7156,11 @@ def test_the_class_lists_of_the_pass_cells_are_the_classes_the_kernel_rows_of_a_
 
     table, passes = configs.PROMPT_PROVIDERS, QwenDense().pass_model()
     classes = [(major, minor) for major in (8, 9, 10, 12) for minor in range(10)]
-    kernel_rows = [row for rows in table.values() for row in rows if row.band != "same"]
+    on_one_class = table[PASS_KERNEL_BLOCK][0]  # the first row of the linear-attention layer: the row below it serves the layer on the other classes
+    kernel_rows = [row for rows in table.values() for row in rows if row.band != "same" and row is not on_one_class]
     named = tuple(cc for cc in classes if all(row.serves_class(cc) for row in kernel_rows))
     assert named == tuple(cc for cc in classes if any(row.serves_class(cc) for row in kernel_rows)), "every kernel row of a pass names the same classes"
+    assert [cc for cc in classes if on_one_class.serves_class(cc)] == [(10, 0)] and (10, 0) in named, "but that one, which names one of them"
     assert [f"cc{major}.{minor}" for major, minor in named] == list(configs.PASS_KERNEL_CLASSES)
     assert PASS_ROW_CLASSES == named, "the list of the cell of the passes on a state of several tokens: the classes the rows name"
     assert against_smaller_passes.BLOCK_CLASSES == named, "the list of the cell of a pass against smaller passes: the classes the rows name"
@@ -7433,7 +7447,7 @@ def test_the_performance_mode_with_draft_tokens_on_route_prompt_pass_names_the_r
     assert (prompt["drafter_passes"], prompt["drafter_calls"]) == (0, 1), "one part: no pass of the drafter in front of it, one call behind its pass"
     assert prompt["drafter_call_fallbacks"] == ["draft.pre_fc_norm", "draft.projection", "draft.norm_quantize", "draft.attention.prepare"]
     assert not set(prompt["pass_blocks"]["kernels"]) & set(prompt["pass_blocks"]["chains"]), prompt["pass_blocks"]
-    assert data["schema"] == "model-sample-performance-draft/1" and data["record"]["class"] == "orientation"
+    assert data["schema"] == "model-sample-performance-draft/2" and data["record"]["class"] == "orientation"
     assert data["record"]["performance_claim_eligible"] is False
     assert "blocks of the drafter's call behind a prompt pass on fallback rows" in data["record"]["reasons"], data["record"]["reasons"]
     first = data["statistics"]["time_to_first_token"]

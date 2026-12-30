@@ -329,9 +329,10 @@ only the unused relay operand remains in the kernel ABI.
   that accumulator itself (no extra workspace, no convert kernel); an
   io-dtype output adds the `dbias_cvt` cast.
 - THD (packed / ragged), on SM120 and SM121: eight-aligned `d_qk` and `d_v`
-  up to 256 in either order, GQA/MQA, causal in either alignment, and sliding
-  windows, with or without deterministic mode; not with an attention sink / dSink or a bias.
-  Above `d_qk` 256 a THD graph also runs with or without deterministic mode.
+  up to 256 in either order, GQA/MQA, causal in either alignment, sliding
+  windows, and `sink_token` / `dSink_token` (computed by the shared fixed-order
+  `dsink_pass` on the graph path), with or without deterministic mode; not with a bias.
+  Above `d_qk` 256 a THD graph also runs with or without deterministic mode, without bias or sinks.
 - No dropout / ALiBi / softcap
 - Workspace (carved from the caller's buffer): fp32 `delta` scratch, plus
   fp32 `dq_accum` and int32 relay-counter storage (non-deterministic and

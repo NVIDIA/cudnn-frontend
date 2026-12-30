@@ -732,8 +732,10 @@ def test_the_table_renders_the_row_of_that_pass_for_each_projection():
     assert longer[OUT] == f"| {titles[OUT]} | 48 | {graph} [OUT_FEATURES 5120, IN_FEATURES 6144] |"
     on_chain = f"| {titles[OUT]} | 48 | `{CHAIN_KEY}` | torch_ref.linear, fallback: reference chain |"
     assert lines("fe-entries", (10, 0), LAST_ROWS)[IN] == short[IN] and lines("fe-entries", (10, 0), LAST_ROWS)[OUT] == on_chain
-    for cc in ((10, 3), (10, 7)):  # the other two classes the rows name: the lines of compute capability 10.0
-        assert lines("native", cc, LAST_ROWS) == short and lines("native", cc, 64) == longer, cc
+    layer = "linear_attention.prompt"  # its first row names compute capability 10.0 alone (``test_model_samples_prompt_op.py``)
+    for cc in ((10, 3), (10, 7)):  # the other two classes the rows name: the lines of compute capability 10.0, but for that block's
+        for tokens, on_10_0 in ((LAST_ROWS, short), (64, longer)):
+            assert {**lines("native", cc, tokens), layer: on_10_0[layer]} == on_10_0 and lines("native", cc, tokens)[layer] != on_10_0[layer], (cc, tokens)
         assert lines("fe-entries", cc, LAST_ROWS)[IN] == short[IN] and lines("fe-entries", cc, LAST_ROWS)[OUT] == on_chain, cc
     for stack, cc in (("reference", (10, 0)), ("native", (10, 1)), ("native", (12, 0)), ("fe-cublas", (10, 0))):
         assert f"`{CHAIN_KEY}`" in lines(stack, cc, LAST_ROWS)[IN] and f"`{CHAIN_KEY}`" in lines(stack, cc, LAST_ROWS)[OUT], (stack, cc)

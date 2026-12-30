@@ -46,7 +46,9 @@ LA, FA = "linear_attention", "full_attention"
 ROUTE = "prompt-pass"
 BLOCK = "linear_attention.prompt"
 KEY = "fe.gated_delta_net+torch_ref.gdn_chains"
-ENTRIES = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # the row above it: the default of a pass
+ENTRIES = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # the row above it
+# ... and the first row of the block, with the gate values on a multiply of cuDNN Frontend as well: the default of a pass where it serves
+GATES = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+fe.batch_invariant_matmul_bf16"
 CHAIN = "torch_ref.gdn_prompt"
 BYTE_LINES = ["recurrent state", "history", "attention cache", "last rows", "first new token"]
 
@@ -242,10 +244,10 @@ def _verdicts(checks):
 
 # ---------------------------------------------------------------------- the row
 def test_the_row_of_the_operation_and_where_it_serves():
-    """The second row of a pass's linear-attention block is the operation's between the chain's functions: compute
+    """The third row of a pass's linear-attention block is the operation's between the chain's functions: compute
     capability 10.0, 10.3 and 10.7 -- the classes the row names --, the three provider stacks, a pass of two tokens per sequence or
     more at up to ``PASS_ROWS`` rows, the published head counts, the default form -- no field -- and the band
-    ``gdn_prompt_op``.  A plan takes the first row that serves: where the row above serves -- the one that also runs
+    ``gdn_prompt_op``.  A plan takes the first row that serves: where a row above serves -- the two that also run
     the conv and the gated norm on entries -- a pass is on that row, and on this one by an override of the block.
     Everywhere else the chain below it serves: another GPU class, a 10.x class the row does not name included, the reference
     stack, another head count; and an override of the block puts a pass back on the chain where the row would serve.
@@ -256,14 +258,16 @@ def test_the_row_of_the_operation_and_where_it_serves():
     from model_samples.qwen_dense import QwenDense, configs
 
     rows = configs.PROMPT_PROVIDERS[BLOCK]
-    above, row, chain = (
+    first, above, row, chain = (
         rows[0],
         rows[1],
+        rows[2],
         rows[-1],
-    )  # above it: the row that also runs the conv and the gated norm on entries, the default of a pass where it serves
-    assert above.key == ENTRIES
-    assert (row.key, chain.key) == (KEY, CHAIN) and chain.band == "same" and chain.stacks == configs.EVERY and len(rows) == 3
+    )  # above it: the rows that also run the conv and the gated norm on entries, the first of them the default of a pass where it serves
+    assert (first.key, above.key) == (GATES, ENTRIES)
+    assert (row.key, chain.key) == (KEY, CHAIN) and chain.band == "same" and chain.stacks == configs.EVERY and len(rows) == 4
     assert row.classes == above.classes == ("cc10.0", "cc10.3", "cc10.7") and row.stacks == configs.PROVIDER_STACKS and "reference" not in row.stacks
+    assert first.classes == ("cc10.0",), "the first row names the one class its bf16 multiply of the gate values has run on in a pass"
     # the row's ceiling is the configuration's, never a number of the row
     assert (row.sequences, row.tokens, row.rows) == ((1, None), (2, None), (2, configs.PASS_ROWS))
     assert row.serves == f"2 to {configs.PASS_ROWS:,} rows, two tokens per sequence or more, where the row above does not serve"
@@ -291,7 +295,9 @@ def test_the_row_of_the_operation_and_where_it_serves():
         for sequences, tokens in ((1, full(1)), (16, full(16)), (4, full(4)), (1, 2), (3, 7)):
             for cc in ((10, 0), (10, 3), (10, 7)):
                 assert selected(cc, sequences, tokens, stack, key=KEY) == KEY, (stack, cc, sequences, tokens)
-                assert selected(cc, sequences, tokens, stack) == ENTRIES, "the default of a pass is the row above, where that row serves"
+            assert selected((10, 0), sequences, tokens, stack) == GATES, "the default of a pass is the first row of the block, where that row serves"
+            for cc in ((10, 3), (10, 7)):
+                assert selected(cc, sequences, tokens, stack) == ENTRIES, "on a class the first row does not name: the row below it"
         for cc in ((8, 0), (9, 0), (10, 1), (10, 2), (12, 0), (12, 1)):
             assert selected(cc, 4, 256, stack) == CHAIN, "another GPU class, one the row does not name: the chain"
         assert selected((10, 0), 4, 256, stack, model=tiny) == CHAIN, "another head count: the chain"
@@ -305,9 +311,11 @@ def test_the_row_of_the_operation_and_where_it_serves():
     # the README's table of a pass names the row where it serves a full pass, and the chain where it does not
     calls = published.calls_text()
     of_pass = dict(table=configs.PROMPT_PROVIDERS, titles=configs.PROMPT_BLOCK_TITLES, per="pass (64 layers)", tokens=64, tokens_of=published.tokens_of)
-    served = configs.readme_table(calls, "native", (10, 0), **of_pass)  # ... which is the row above this one: the table is the default's
-    assert f"| linear-attention layer over the tokens of a pass | 48 | `{ENTRIES}` | {providers.ENTRY_NAMES[ENTRIES]} |" in served
-    assert all(configs.readme_table(calls, "native", cc, **of_pass) == served for cc in ((10, 3), (10, 7))), "the other two classes the rows name"
+    served = configs.readme_table(calls, "native", (10, 0), **of_pass)  # ... which is the first row of the block: the table is the default's
+    lines = {key: f"| linear-attention layer over the tokens of a pass | 48 | `{key}` | {providers.ENTRY_NAMES[key]} |" for key in (GATES, ENTRIES)}
+    assert lines[GATES] in served
+    below = served.replace(lines[GATES], lines[ENTRIES])  # the other two classes the rows name: that table with the block on its second row
+    assert all(configs.readme_table(calls, "native", cc, **of_pass) == below for cc in ((10, 3), (10, 7))), "the first row names compute capability 10.0 alone"
     for stack, cc in (("native", (12, 0)), ("native", (10, 1)), ("reference", (10, 7))):
         assert f"| linear-attention layer over the tokens of a pass | 48 | `{CHAIN}` | " in configs.readme_table(calls, stack, cc, **of_pass)
 

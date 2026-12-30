@@ -35,7 +35,7 @@ credit (sum of the row's expert counts), which is the receiver's completion targ
 the legacy coalesced ``internode_push``; "legacy" here and below means the standalone MegaMoE
 implementation outside ``next/``, the non-next/ code path). The puts are issued by warp 0 of the
 last pack CTA once its own share is packed (the HELPER's push duties wait for every node peer's
-size broadcast first). The single-DATA-CTA pack this replaces cost about 200 us at N2R4 T=256.
+size broadcast first).
 """
 
 from __future__ import annotations
@@ -54,6 +54,7 @@ from ...helpers.device_workspace import DeviceWorkspace
 from ...helpers.iket_compat import iket
 from ...helpers.ptx_helpers import ldg_v4_b32, nanosleep, read_globaltimer_ns, stg_b64, stg_f32, stg_v4_b32
 from ...helpers.utils import ceil_div
+from ...helpers.macro_batch import macro_batch_geometry
 from ...quant_def import QuantKind
 from ..nvlink_domain.token_comm import _MetadataPushRouter
 from ..token_protocol import RELAY_RECORD_SLOT_SHIFT, RELAY_RECORD_TOPK_MARKER, RELAY_RECORD_TOPK_MASK, TokenSrcMetadata
@@ -125,8 +126,7 @@ class InternodeMetadataRouter(_MetadataPushRouter):
     rail_barrier_counter_region: ClassVar[str] = "internode.rail_barrier_counter"
     # Combine: the rail peer's landing region (source slot, message, top-k slot, hidden) BF16; the
     # owners' FC2 epilogues push relay rows into it over the LSA mapping during FC2, so the rail
-    # peer's reduce reads local memory (the pull-style gather over NVLink after the last FC2 tile
-    # cost 35 us at N2R4 and 64 us at N4R8).
+    # peer's reduce can read local memory without pulling rows over NVLink after FC2.
     combine_landing_rows_region: ClassVar[str] = "internode.combine.landing_rows"
     # Combine: local mirror of every node peer's per-expert fc2_done counters, indexed by node expert
     # (owner in node x experts + local expert). The owners' FC2 epilogues fan their per-tile
@@ -171,6 +171,18 @@ class InternodeMetadataRouter(_MetadataPushRouter):
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
+        self.macro_batch_mode = impl_desc.get("macro_batch_mode", "off")
+        self.macro_batch_size = impl_desc.get("macro_batch_size", 8192)
+        self.macro_count, self.macro_chunks = macro_batch_geometry(
+            problem_desc["max_tokens_per_rank"], self.macro_batch_mode, self.macro_batch_size)
+        # A macro-expanded world-by-expert matrix need not fit in one CTA's
+        # shared memory. Only published node-local rows are read by the helper.
+        self.router_size_matrix_in_gmem = self.macro_batch_mode != "off"
+        self.router_maximum_cta_capacity = (
+            8192 if self.router_size_matrix_in_gmem and problem_desc["expert_count"] > 4096 else 16384
+        )
+        requested_pack = impl_desc.get("router_pack_cta_count")
+        self.router_reserved_cta_count = self.default_router_pack_cta_count if requested_pack is None else requested_pack
         super().__init__(problem_desc, impl_desc)
         self.enable_nccl_gin = bool(impl_desc.get("enable_nccl_gin", False))
         self.phase_stamps = bool(impl_desc.get("phase_stamps", False))
@@ -198,7 +210,7 @@ class InternodeMetadataRouter(_MetadataPushRouter):
         if self.router_pack_cta_count > 0:
             # The last pack CTA issues the Step 3 row and Stage 1 range puts right after the pack
             # instead of the HELPER, whose push duties first wait for every node peer's size
-            # broadcast (13 to 32 us of skew under IKET; remote landing at 55 us at N4R8).
+            # broadcast.
             self.router_exchange_cta_index = self.router_grid_cta_count - 1
 
     def _resolve_pack_cta_count(self, impl_desc: ImplDesc) -> int:
@@ -268,7 +280,7 @@ class InternodeMetadataRouter(_MetadataPushRouter):
     @property
     def send_count_stride(self) -> int:
         """Node-local experts plus the trailing relay-message count (the legacy GIN stride)."""
-        return self.node_experts + 1
+        return self.node_experts + 1 + (self.macro_count if self.macro_batch_mode != "off" else 0)
 
     # ------------------------------------------------------------------ early header plane
     # Every slot of send_count / recv_splits is one contiguous block: the Step 3 row (padded to 16 B),
@@ -362,6 +374,15 @@ class InternodeMetadataRouter(_MetadataPushRouter):
                     stride=(self.relay_range_bytes, self.relay_message.message_bytes, 1),
                     byte_alignment=128,
                 )
+            if self.macro_batch_mode != "off":
+                workspace.register("macro.message_groups", cutlass.Int32,
+                    (self.remote_node_slots, self.max_relay_tokens_per_node),
+                    buffer_space="local", stride=(self.max_relay_tokens_per_node, 1), reset="tail_reset")
+                workspace.register("macro.ready", cutlass.Int32, (self.remote_node_slots, self.macro_count),
+                    buffer_space="local", stride=(self.macro_count, 1), reset="tail_reset")
+                workspace.register("macro.chunk_ready", cutlass.Int32,
+                    (self.remote_node_slots, self.macro_count, self.macro_chunks), buffer_space="local",
+                    stride=(self.macro_count * self.macro_chunks, self.macro_chunks, 1), reset="tail_reset")
             workspace.register(self.pack_done_region, cutlass.Int32, (1,), buffer_space="local", reset="tail_reset")
             workspace.register(self.list_done_region, cutlass.Int32, (1,), buffer_space="local", reset="tail_reset")
             if self.phase_stamps:
@@ -499,6 +520,39 @@ class InternodeMetadataRouter(_MetadataPushRouter):
     def tokens_to_node_tensor(self, device_workspace: DeviceWorkspace) -> cute.Tensor:
         return device_workspace.tensor(self.tokens_to_node_region)
 
+    @property
+    def logical_expert_count(self) -> int:
+        return self.expert_count // (self.macro_count + 1) if self.macro_batch_mode != "off" else self.expert_count
+
+    @cute.jit
+    def relay_expert_credit(self, counts: cute.Tensor, slot: Int32) -> Int32:
+        credit = Int32(0)
+        if cutlass.const_expr(self.macro_batch_mode != "off"):
+            for expert in cutlass.range(self.node_experts, unroll=1):
+                credit = credit + counts[slot, expert]
+        else:
+            for expert in cutlass.range_constexpr(self.node_experts):
+                credit = credit + counts[slot, Int32(expert)]
+        return credit
+
+    @cute.jit
+    def _map_route_expert(self, expert: Int32, token: Int32) -> Int32:
+        if cutlass.const_expr(self.macro_batch_mode != "off"):
+            return self._macro_expert(expert, token)
+        return expert
+
+    @cute.jit
+    def _macro_expert(self, expert: Int32, token: Int32) -> Int32:
+        # Group zero holds every intra-node route, independently of token ID.
+        # Groups 1..M hold only inter-node routes from source-token intervals.
+        original_local = self.experts_per_rank // (self.macro_count + 1)
+        destination_rank = expert // Int32(original_local)
+        group = Int32(0)
+        if destination_rank // Int32(self.ranks_per_node) != self._router_local_rank // Int32(self.ranks_per_node):
+            group = Int32(1) + token // Int32(self.macro_batch_size)
+        return (destination_rank * Int32(self.experts_per_rank)
+                + group * Int32(original_local) + expert % Int32(original_local))
+
     @cute.jit
     def _remote_route(self, expert: Int32):
         """Destination node, remote-node slot and node-local expert index of a valid route."""
@@ -520,6 +574,11 @@ class InternodeMetadataRouter(_MetadataPushRouter):
         for previous_slot in cutlass.range_constexpr(self.topk):
             if Int32(previous_slot) < topk_slot:
                 previous_expert = Int32(topk_indices[token_idx, previous_slot])
+                if cutlass.const_expr(self.macro_batch_mode != "off"):
+                    if previous_expert >= Int32(0) and previous_expert < Int32(self.expert_count // (self.macro_count + 1)):
+                        previous_expert = self._macro_expert(previous_expert, token_idx)
+                    else:
+                        previous_expert = Int32(-1)
                 if previous_expert >= Int32(0) and previous_expert < Int32(self.expert_count):
                     previous_node = (previous_expert // Int32(self.experts_per_rank)) // Int32(self.ranks_per_node)
                     if previous_node == node:
@@ -632,9 +691,15 @@ class InternodeMetadataRouter(_MetadataPushRouter):
                                     smem_token_count.iterator + remote_slot, Int32(1), sem="relaxed", scope="cta"
                                 )
                             )
+                            if cutlass.const_expr(self.macro_batch_mode != "off"):
+                                macro = token_idx // Int32(self.macro_batch_size)
+                                list_slot = macro * Int32(self.macro_batch_size) + cute.arch.atomic_add(
+                                    send_count.iterator + remote_slot * Int32(self.splits_row_pitch_int32)
+                                    + Int32(self.node_experts + 1) + macro,
+                                    Int32(1), sem="relaxed", scope="gpu")
                             tokens_to_node[remote_slot, list_slot] = token_idx
                             message_index[remote_slot, token_idx] = list_slot
-                            if cutlass.const_expr(self.exchanges_remote_splits):
+                            if cutlass.const_expr(self.exchanges_remote_splits and self.macro_batch_mode == "off"):
                                 header_address = (
                                     send_count_base
                                     + Int64(remote_slot) * Int64(self.splits_row_pitch_bytes)
@@ -649,7 +714,7 @@ class InternodeMetadataRouter(_MetadataPushRouter):
                                     stg_f32(
                                         header_address + Int64(self.relay_header_weights_offset + header_slot * 4), weight
                                     )
-            if cutlass.const_expr(self.exchanges_remote_splits):
+            if cutlass.const_expr(self.exchanges_remote_splits and self.macro_batch_mode == "off"):
                 # bar.warp.sync orders every lane's header stores before lane 0's cumulative system
                 # fence (the NIC reads the plane); the CTA barrier plus the release on list_done carry
                 # them to the issuing lane and the pack CTAs (I4), exactly like the pack publish.
@@ -682,6 +747,11 @@ class InternodeMetadataRouter(_MetadataPushRouter):
         planes are both built here, so they agree by construction.
         """
         expert = Int32(topk_indices[token_idx, topk_slot])
+        if cutlass.const_expr(self.macro_batch_mode != "off"):
+            if expert >= Int32(0) and expert < Int32(self.expert_count // (self.macro_count + 1)):
+                expert = self._macro_expert(expert, token_idx)
+            else:
+                expert = Int32(-1)
         route_word = Int32(self.unrouted_route_word)
         weight = cutlass.Float32(0.0)
         if expert >= Int32(0):
@@ -746,9 +816,7 @@ class InternodeMetadataRouter(_MetadataPushRouter):
         layout); the node peer that received a message pushes the record into this rank's final
         layout and releases one increment per record after its system fence, so an expert's relay
         tokens start as soon as its own records are complete instead of after the slowest relay
-        warp of the grid (2026-09-28 IKET: the grid-wide count arrived 65 us after layout_ready at
-        N2R4 T=256 while the mean scan warp took 8 us; at N4R8 the pull-style scan of every node
-        message by every rank took up to 340 us).
+        warp of the grid.
         """
         thread_idx, _, _ = cute.arch.thread_idx()
         if thread_idx % Int32(32) == Int32(0):
@@ -835,6 +903,7 @@ class InternodeMetadataRouter(_MetadataPushRouter):
         tokens_to_node = self._device_workspace.tensor(self.tokens_to_node_region)
         send_base = self._device_workspace.ptr(self.relay_send_buffer_region).toint()
         message_bytes = self.relay_message.message_bytes
+        lane = self._router_lane_idx
         pack_warp_total = self.router_pack_cta_count * self.router_warps_per_cta
         pack_warp = (self._router_linear_cta_idx - Int32(self.router_base_grid_cta_count)) * Int32(
             self.router_warps_per_cta
@@ -844,7 +913,26 @@ class InternodeMetadataRouter(_MetadataPushRouter):
             message_count = send_count[Int32(slot), Int32(self.node_experts)]
             message_index = pack_warp
             while message_index < message_count:
-                token_idx = tokens_to_node[Int32(slot), message_index]
+                list_index = message_index
+                if cutlass.const_expr(self.macro_batch_mode != "off"):
+                    prefix = Int32(0)
+                    for macro in cutlass.range_constexpr(self.macro_count):
+                        count = send_count[Int32(slot), Int32(self.node_experts + 1 + macro)]
+                        if message_index >= prefix and message_index < prefix + count:
+                            list_index = Int32(macro * self.macro_batch_size) + message_index - prefix
+                        prefix = prefix + count
+                token_idx = tokens_to_node[Int32(slot), list_index]
+                if cutlass.const_expr(self.macro_batch_mode != "off"):
+                    if lane == Int32(0):
+                        self._device_workspace.tensor(self.message_index_region)[Int32(slot), token_idx] = message_index
+                    header_address = (self._device_workspace.ptr(self.send_count_region).toint()
+                        + Int64(slot * self.splits_row_pitch_bytes + self.splits_row_bytes)
+                        + Int64(message_index) * Int64(self.relay_header_bytes))
+                    if lane < Int32(self.topk):
+                        route_word, weight = self._route_word_and_weight(
+                            token_idx, lane, dst_node, topk_indices, topk_scores)
+                        self._store_route_word(header_address + Int64(lane * 4), route_word)
+                        stg_f32(header_address + Int64(self.relay_header_weights_offset + lane * 4), weight)
                 message_address = send_base + (
                     Int64(slot * self.max_relay_tokens_per_node) + Int64(message_index)
                 ) * Int64(message_bytes)
@@ -972,8 +1060,8 @@ class InternodeMetadataRouter(_MetadataPushRouter):
                 coop = nccl_cute.thread()
                 # Step 3 row plus header plane: both are final once every DATA CTA published
                 # list_done (its histogram fold precedes its list and header stores in program order,
-                # so list_done covers histogram_done). Same lane and queue pair as the payload put,
-                # so the block is transmitted first; a put issue costs about 10 us (doorbell path).
+                # so list_done covers histogram_done). The payload put uses the same lane and queue pair,
+                # preserving transmission order.
                 iket.range_push("router.wait_lists_done")
                 if self._router_lane_idx == Int32(0):
                     list_done = self._device_workspace.ptr(self.list_done_region)
@@ -983,6 +1071,13 @@ class InternodeMetadataRouter(_MetadataPushRouter):
                         nanosleep(100)
                 cute.arch.sync_warp()
                 iket.range_pop()
+                if cutlass.const_expr(self.macro_batch_mode != "off"):
+                    # The compact header plane is produced by the pack CTAs.
+                    if self._router_lane_idx == Int32(0):
+                        while cute.arch.load(self._device_workspace.ptr(self.pack_done_region), Int32,
+                                             sem="acquire", scope="gpu") != Int32(self.router_pack_cta_count):
+                            nanosleep(100)
+                    cute.arch.sync_warp()
                 iket.range_push("router.put_row")
                 if self._router_lane_idx < Int32(self.remote_node_count):
                     cute.arch.fence_acq_rel_sys()
@@ -1048,9 +1143,7 @@ class InternodeMetadataRouter(_MetadataPushRouter):
                     if message_count > Int32(0):
                         # Stage 1: the dense [0, message_count) range of this destination as one put; the
                         # bundled ADD carries the expert-hit credit the receiver waits for (I5, whole range).
-                        credit = Int32(0)
-                        for node_expert in cutlass.range_constexpr(self.node_experts):
-                            credit = credit + send_count[dst_slot, Int32(node_expert)]
+                        credit = self.relay_expert_credit(send_count, dst_slot)
                         range_layout = cute.make_layout(
                             (message_count * Int32(self.relay_message.message_bytes),), stride=(1,)
                         )
@@ -1143,9 +1236,7 @@ class InternodeMetadataRouter(_MetadataPushRouter):
                         ord=nccl_cute.MemoryOrder.ACQUIRE,
                     )
                     # The row is visible after the acquire: its expert-hit total is the payload credit.
-                    credit = Int32(0)
-                    for node_expert in cutlass.range_constexpr(self.node_experts):
-                        credit = credit + recv_splits[Int32(src_slot), Int32(node_expert)]
+                    credit = self.relay_expert_credit(recv_splits, Int32(src_slot))
                     credit_signal = Int32(self.relay_node_signal_base + src_slot)
                     credit_shadow = gin.signal_shadow_pointer(signal=credit_signal)
                     old_credit = cute.arch.atomic_add(credit_shadow, Uint64(credit), sem="relaxed", scope="gpu")

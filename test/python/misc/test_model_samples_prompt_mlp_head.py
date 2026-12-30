@@ -1520,7 +1520,9 @@ def test_the_readme_lines_of_the_rows_are_the_rendered_table():
         assert all(
             rendered(stack, tokens=tokens)["mlp.gate_up"] == lines["mlp.gate_up"] for tokens in (65, 1024, 8192)
         ), "the interim row: the line of 64 tokens"
-        assert all(rendered(stack, cc) == lines for cc in PASS_CLASSES[1:]), "the other two classes the rows name: the lines of compute capability 10.0"
+        layer = "linear_attention.prompt"  # its first row names compute capability 10.0 alone (``test_model_samples_prompt_op.py``)
+        for cc in PASS_CLASSES[1:]:  # the other two classes the rows name: the lines of compute capability 10.0, but for that block's
+            assert {**rendered(stack, cc), layer: lines[layer]} == lines and rendered(stack, cc)[layer] != lines[layer], (stack, cc)
         assert all(rendered(stack, cc)[block] == chains[block] for cc in OTHER_CLASSES[:2] for block in BLOCKS), stack
     assert all(rendered("fe-cublas")[block] == chains[block] for block in BLOCKS)
     # the table of a pass is the plan of that pass: at every length, the row of each block -- the head's at one row per sequence

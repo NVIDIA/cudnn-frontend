@@ -16,7 +16,7 @@ Launch N on every rank:
   5. ``end_launch``: the last CTA resets the per-launch words and bumps the epoch.
 Each rank releases before it waits, and a launch N+1 release needs this rank's landing-free release, sent only after
 step 4, so nothing is counted early and nothing cycles. A release is one ``fence.acq_rel.sys`` then a relaxed red per
-rank (pipelined; EP32 -12..-17 us vs ``red.release.sys`` per rank).
+rank, allowing the reductions to overlap.
 """
 from __future__ import annotations
 
