@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bitwise replay and batch invariance of the blk64 block-sparse attention API (``sparse_block_size=64``).
+"""Bitwise replay and batch invariance of blk64 block-sparse attention and the blk128 KPage tail on SM100/SM103.
 
 The suite drives the public ``block_sparse_attention_forward`` / ``block_sparse_attention_backward`` /
 ``block_sparse_attention_backward_metadata`` entry points on SM90 (the blk64 kernels this PR changes) and, through the
@@ -51,7 +51,7 @@ import torch
 
 import frost_routing
 from block_sparse_attention.cutedsl.bsa_reference import attention_reference, block_sparse_mask
-from block_sparse_attention.cutedsl.bsa_utils import cuda_graph, import_bsa
+from block_sparse_attention.cutedsl.bsa_utils import blk128_case, cuda_graph, import_bsa
 from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
 from test_utils import bitwise_bits
 
@@ -634,3 +634,62 @@ class TestBlk64Backward:
             probe.expect(paired=flags["paired"], direct=flags["direct"], prepared=metadata)
         recorded = {**tensors_of(inputs), "width": torch.tensor([inputs["width"]], dtype=torch.int32)}
         assert_golden(f"bsa-blk64-bprop-{route}", recorded, {**forward, **actual}, allowed_inf=ALLOWED_INF)
+
+
+def prepare_kpage(ops, q, k, v, do, idx, sizes):
+    layout = ops.kpage_prepare_layout(idx, 2, sizes, seqlen_k=k.shape[2], with_backward=True)
+
+    def run():
+        o, lse = ops.block_sparse_attention_forward(q, k, v, idx, 2, sizes, sparse_block_size=128, kpage=layout)
+        dq, dk, dv = ops.block_sparse_attention_backward(do, q, k, v, o, lse, idx, 2, sizes, sparse_block_size=128, kpage=layout)
+        return dict(o=o, lse=lse, dq=dq, dk=dk, dv=dv)
+
+    return run
+
+
+def kpage_replays(ops, sizes, heads, nq):
+    """The short tail packs first. All rows of the longer block must survive in the second tile."""
+    rng = torch.Generator().manual_seed(1924)
+    sq, sk = 128 * nq, 128 + sizes[1]
+    q, k, v, do = (torch.randn(3, heads, length, DIM, generator=rng).bfloat16().cuda() for length in (sq, sk, sk, sq))
+    idx = torch.arange(2, device="cuda", dtype=torch.int32).expand(3, heads, nq, 2).contiguous()
+    bs = torch.tensor(sizes, device="cuda", dtype=torch.int32)
+    inputs = dict(q=q, k=k, v=v, do=do, idx=idx, sizes=bs)
+    before = snapshot(inputs)
+    actual = assert_replays(prepare_kpage(ops, **inputs), allowed_inf={})
+    assert_bitwise(inputs, before, "inputs changed")
+    refs = attention_reference(q, k, v, block_sparse_mask(idx, 2, bs, sq, sk, 128), do=do)
+    for name, ref in zip(("o", "lse", *GRADIENTS), refs):
+        tol = 1e-3 if name == "lse" else 3e-2
+        torch.testing.assert_close(actual[name].float(), ref, atol=tol, rtol=tol)
+    return inputs, actual
+
+
+class TestKPageReorderedTail:
+    @pytest.fixture
+    def ops(self):
+        return import_bsa(archs=(100, 103), min_cutedsl=(4, 8, 0))
+
+    @pytest.mark.parametrize("sizes, heads, nq", [((95, 33), 1, 1), ((112, 32), 32, 4)], ids=["q128-k161", "q512-k160"])
+    def test_forward_backward_bf16_replay_and_batch(self, ops, sizes, heads, nq):
+        inputs, actual = kpage_replays(ops, sizes, heads, nq)
+        for order in ([0], [1, 0], [2, 0], [0, 2, 0]):
+            batch = {name: value if name == "sizes" else value[order] for name, value in inputs.items()}
+            run = prepare_kpage(ops, **batch)
+            assert_bitwise(run(), {name: value[order] for name, value in actual.items()}, f"batch {order}")
+
+    def test_forward_backward_bf16_q128_k161_golden(self, ops):
+        inputs, actual = kpage_replays(ops, (95, 33), heads=1, nq=1)
+        assert_golden("bsa-kpage-blk128-bf16-q128-k161", inputs, actual, allowed_inf={})
+
+    def test_forward_backward_bf16_q512_k161_warm_stress(self, ops):
+        from warm_stress import StressCase, assert_warm_stress
+
+        heads = 80
+        q, k, v, idx, _, _, _ = blk128_case(sq=512, sk=161, b=3, h=heads)
+        run = prepare_kpage(ops, q, k, v, torch.randn_like(q), idx, torch.tensor([95, 33], device="cuda", dtype=torch.int32))
+        run()
+        with cuda_graph() as graph:
+            with torch.cuda.graph(graph):
+                outputs = run()
+            assert_warm_stress(StressCase("kpage-blk128-bf16", graph.replay, outputs, thread_blocks=3 * heads * 2, refills_per_launch=2))
