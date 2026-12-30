@@ -832,11 +832,11 @@ def test_nvfp4_moe_ep_experimental_markers_emit_nvtx_ranges():
     import subprocess
     import sys
 
-    import cudnn
+    from cudnn import __file__ as cudnn_file
 
     env = dict(os.environ)
     env["CUDNN_FRONTEND_NVTX"] = "1"
-    pkg_parent = os.path.dirname(os.path.dirname(cudnn.__file__))
+    pkg_parent = os.path.dirname(os.path.dirname(cudnn_file))
     env["PYTHONPATH"] = pkg_parent + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     code = f"""
 import inspect

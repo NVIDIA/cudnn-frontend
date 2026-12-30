@@ -423,7 +423,10 @@ class MoeEpNvfp4ForwardWeights:
     @classmethod
     @cudnn_api(stability="experimental", name="cudnn.moe_ep.MoeEpNvfp4ForwardWeights.from_trtllm")
     def from_trtllm(cls, view, input_norm, *, input_channel_scale):
-        """Import a checkpoint view and the owning module's optional fc31_act_scale."""
+        """Import a checkpoint view without input channel scaling.
+
+        ``input_channel_scale`` must be ``None`` and ``view.fc31_act_scale`` must be absent or ``None``.
+        """
         if input_channel_scale is not None or getattr(view, "fc31_act_scale", None) is not None:
             raise ValueError("NVFP4 training does not implement the input channel scale gradient")
 
