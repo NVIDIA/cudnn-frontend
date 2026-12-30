@@ -127,11 +127,13 @@ from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.config import TemplateParams, from
 PARAMS: TemplateParams = from_shared(globals().get("FROST_TEMPLATE_PARAMS", TemplateParams()))
 validate_params(PARAMS)
 
-# The tile specializes its scheduler and metadata offsets on the declared batch.
-PREPARED_FIXED_BATCH = True
+# The tile specializes its scheduler and metadata offsets on the declared batch, except a bounded dense plan.
+PREPARED_FIXED_BATCH = not PARAMS.dense_bounded
 PREPARED_WORKSPACE_ALIGNMENT = 128
 PREPARED_DENSE_FLEX = True
-PREPARED_FIXED_SHAPE = True
+PREPARED_FIXED_SHAPE = not PARAMS.dense_bounded
+# A bounded split writes its partials, and the combine reads them, at the live (B, S_q).
+PREPARED_SPLIT_LIVE_S_Q = PARAMS.dense_bounded and PARAMS.split_kv > 1
 PREPARED_KV_TAIL_NATIVE = True
 
 STORAGE_DTYPE = {DTYPE_FP16: cutlass.Float16, DTYPE_BF16: cutlass.BFloat16}[PARAMS.dtype_qkv]
@@ -246,8 +248,15 @@ class SM90FusedMultiHeadAttentionForward:
         v_sf_swizzled: bool = False,
         two_ctas: bool = False,
         shared_kv: bool = False,
+        dense_bounded: bool = False,
+        device_scale: bool = False,
     ):
         """Initialize the SM90 D512 FMHA prefill kernel configuration.
+
+        :param device_scale: (appended) The launch reads ``attn_scale``, a device-resident FP32 one-element scale, and
+            multiplies the host ``scale`` (1) by it: the positive path runs at its magnitude, a negative value negates
+            every raw score and a zero one zeroes them at scale 1. Positive ``scale_mode``, half K/V, no bias, no
+            batch-invariant class.
 
         :param page_size: Dense-Q paged KV specialization; zero means ordinary
             dense or THD KV. Page sizes divide 64 or are multiples of 64, with
@@ -358,6 +367,11 @@ class SM90FusedMultiHeadAttentionForward:
         # Dense unpaged plans read S_q and S_kv from the views at launch, so one artifact serves every length; THD and
         # paged plans keep the declared envelope.
         self.runtime_s = not thd_varlen and page_size == 0
+        # Dense shape overrides: ``shape`` is the declared envelope; the grid's batch and every length follow the live
+        # views, so no declared length fact (whole Q tiles, square, KV-tile aligned) may fold.
+        if dense_bounded and not (self.runtime_s and sched_policy == SCHED_NATURAL and not batch_invariant):
+            raise ValueError("prefill_d512_f16_sm90: dense shape overrides run the dense unpaged body in NATURAL order")
+        self.dense_bounded = dense_bounded
         self.kv_tma_rows = min(page_size, self.KV_TILE) if page_size else self.KV_TILE
         # Pages below the 8-row swizzle atom on 128-column tiles: the producer warpgroup gathers K/V rows with 16 B cp.async
         # into the TMA box layout (one granule per thread per key) instead of one box per page. The K/V full barriers then
@@ -439,6 +453,9 @@ class SM90FusedMultiHeadAttentionForward:
         # scores reach the softmax as natural-unit logits, so the row runs the positive path at
         # unit scale (scale_mode then only says how a logit is formed).
         self.softmax_mode = SCALE_POSITIVE if has_bias else scale_mode
+        if device_scale and (scale_mode != SCALE_POSITIVE or has_bias or batch_invariant or self.low_bit_kv or o_scale):
+            raise ValueError("prefill_d512_f16_sm90: a device attn_scale runs the positive half-precision path without bias")
+        self.device_scale = device_scale
         # The anchor is the raw-score extremum that maximizes the scaled score: the
         # maximum for a non-negative scale, the minimum for a negative one, with the
         # sentinel as its identity.
@@ -491,15 +508,15 @@ class SM90FusedMultiHeadAttentionForward:
         # Every launched Q row is real only on a dense graph whose declared Q length is
         # whole tiles; online_softmax's row-validity test and _run_unit's partial-tile
         # guard fold away.
-        self.q_rows_full = not self.thd_varlen and not self.dense_q_lengths and self.s_q % self.tokens_per_tile == 0
-        self.square = self.s_q == self.s_kv
+        self.q_rows_full = not (self.thd_varlen or self.dense_q_lengths or self.dense_bounded) and self.s_q % self.tokens_per_tile == 0
+        self.square = self.s_q == self.s_kv and not self.dense_bounded
         # A runtime-S launch cannot fold length facts a constant S would, so state the ones the key implies:
         # - a live row r of a square causal plan (no right window) sees columns <= r < S_q == S_kv, so the KV-tail mask
         #   is implied;
         # - without causal or a left window and with whole Q tiles, only the first (KV-tail) tile is ever masked.
         causal_bounds_kv = self.square and self.mask_flags == MASK_CAUSAL and self.window_right == 0 and not (self.dense_q_lengths or self.dense_kv_lengths)
         # S_kv a whole number of KV tiles leaves no column past the tail. The key names the mask this leaves (kv_tail_mask).
-        self.kv_aligned = self.runtime_s and not self.dense_kv_lengths and self.s_kv % self.KV_TILE == 0
+        self.kv_aligned = self.runtime_s and not (self.dense_kv_lengths or self.dense_bounded) and self.s_kv % self.KV_TILE == 0
         self.kv_tail_mask = MASK_NONE if self.runtime_s and (causal_bounds_kv or self.kv_aligned) else MASK_PADDED
         self.boundary_phases = not (self.runtime_s and self.mask_flags == MASK_NONE and self.q_rows_full)
         # Q and K have equal row counts. V/O retain their own width.
@@ -1017,6 +1034,9 @@ class SM90FusedMultiHeadAttentionForward:
                 # immediate, which ICEs libNVVM (pointwise.opaque_f32_zero).
                 s0 = zero if cutlass.const_expr(self.softmax_mode == SCALE_ZERO) else s_regs[s_off + s_reg_idx_lo]
                 s1 = zero if cutlass.const_expr(self.softmax_mode == SCALE_ZERO) else s_regs[s_off + s_reg_idx_hi]
+                if cutlass.const_expr(softmax_params.score_sign is not None):
+                    # A device scale's sign, exact on finite scores; before the mask, so masked keys keep the sentinel.
+                    s0, s1 = s0 * softmax_params.score_sign, s1 * softmax_params.score_sign
                 if cutlass.const_expr(self.has_bias):
                     # The natural-unit logit (SDPA Rule S17): the bias joins the scaled score
                     # before masking and the extremum. A zero scale keeps the bias alone, so a
@@ -1675,6 +1695,7 @@ class SM90FusedMultiHeadAttentionForward:
         side=None,
         q_extent=None,
         kv_extent=None,
+        score_sign=None,
     ):
         """Resolve one (Q tile, head, batch) work tile and run this thread's role on it.
 
@@ -1799,7 +1820,11 @@ class SM90FusedMultiHeadAttentionForward:
                 skip = cute.math.min(split * span, iterations)
                 kv_right = kv_right - skip
                 iterations = cute.math.min(span, iterations - skip)
-            output_batch = split if cutlass.const_expr(self.thd_varlen) else batch + split * self.b
+            batches = self.b
+            if cutlass.const_expr(self.dense_bounded):
+                # The live batch the flat grid launched: partial planes are split-major over it.
+                batches = cute.arch.grid_dim()[0] // (((q_extent + self.tokens_per_tile - 1) // self.tokens_per_tile) * self.heads)
+            output_batch = split if cutlass.const_expr(self.thd_varlen) else batch + split * batches
         kv_head = head * self.heads_per_tile // self.qh_per_kh
         # Paged: tokens before this request's first visible page load as TMA-OOB zeros (see swa_first_page).
         kv_first = cutlass.Int32(0)
@@ -1900,6 +1925,7 @@ class SM90FusedMultiHeadAttentionForward:
                     bias=sBias_raw,
                     qk_scale=scale,
                     neg_scale_log2=-scale_log2 if cutlass.const_expr(self.bi) else None,
+                    score_sign=score_sign,
                 )
                 # Batch-invariant merged row state (M, L), its O half and the last merge's factors.
                 bi_state = None
@@ -2259,6 +2285,7 @@ class SM90FusedMultiHeadAttentionForward:
         q_extent=None,
         kv_extent=None,
         lpt_l2=None,
+        attn_scale=None,
     ):
         """Run one work tile per CTA: allocate, decode, then run the three roles.
 
@@ -2535,6 +2562,19 @@ class SM90FusedMultiHeadAttentionForward:
             batch = tile // (q_tiles * self.heads)
             head = tile // q_tiles % self.heads
             tile = tile % q_tiles
+        # A device-resident attn_scale: the positive path runs at its magnitude over raw scores times its sign (a zero
+        # scale zeroes every score and runs at scale 1, so S = 0 exactly).
+        score_sign = None
+        if cutlass.const_expr(attn_scale is not None):
+            loaded = scale * cutlass.Float32(attn_scale[0])
+            score_sign = cutlass.Float32(1.0)
+            scale = loaded
+            if loaded < cutlass.Float32(0.0):
+                score_sign = cutlass.Float32(-1.0)
+                scale = -loaded
+            if loaded == cutlass.Float32(0.0):
+                score_sign = cutlass.Float32(0.0)
+                scale = cutlass.Float32(1.0)
         wg = cute.arch.make_warp_uniform(cute.arch.warp_idx()) // cute.arch.WARPS_PER_WARPGROUP
         self._run_unit(
             tma_q_desc,
@@ -2577,6 +2617,7 @@ class SM90FusedMultiHeadAttentionForward:
             ),
             q_extent=q_extent,
             kv_extent=kv_extent,
+            score_sign=score_sign,
         )
 
     kernel.set_name_prefix("cudnn")
@@ -2611,8 +2652,11 @@ class SM90FusedMultiHeadAttentionForward:
         bias: Optional[cute.Tensor] = None,
         score_max: Optional[cute.Tensor] = None,
         score_sum_exp: Optional[cute.Tensor] = None,
+        attn_scale: Optional[cute.Tensor] = None,
     ) -> None:
         """Build the port maps, run the THD setup when packed, and launch the kernel.
+
+        ``attn_scale`` (appended): a ``device_scale`` tile's FP32 one-element scale, which ``scale`` (1) multiplies.
 
         Only the compiled pointer host calls this internal view-building entry.
         The shared prepared binder validates runtime buffers before launch.
@@ -2701,9 +2745,10 @@ class SM90FusedMultiHeadAttentionForward:
                 *extents,
                 lpt_l2_launch(cutlass.Int32(self.heads), cutlass.Int32(self.b), q_tiles, self.heads // self.h_kv, extents[1], row_bytes, SCHED_L2_BUDGET_BYTES),
             )
-        grid = (q_tiles, self.heads, self.b)
+        batches = cutlass.Int32(q.shape[0]) if cutlass.const_expr(self.dense_bounded) else self.b
+        grid = (q_tiles, self.heads, batches)
         if cutlass.const_expr(self.sched_policy != SCHED_NATURAL or self.split_kv > 1):
-            grid = (q_tiles * self.heads * self.b, 1, self.split_kv)
+            grid = (q_tiles * self.heads * batches, 1, self.split_kv)
         if cutlass.const_expr(self.thd_varlen):
             meta_words = thd_meta_words(self.b, self.thd_origins is not None)
             if cutlass.const_expr(tuple(seq_kv_lens.shape) != (meta_words,)):
@@ -2878,6 +2923,7 @@ class SM90FusedMultiHeadAttentionForward:
                 block_table_v,
                 *((None, o_partial) if cutlass.const_expr(self.bi_split or self.page_gather) else ()),
                 *((None, None, gather_pool(k), gather_pool(v)) if cutlass.const_expr(self.page_gather) else ()),
+                **({"attn_scale": attn_scale} if cutlass.const_expr(attn_scale is not None) else {}),
             ).launch(grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream)
         else:
             self.kernel(
@@ -2897,7 +2943,8 @@ class SM90FusedMultiHeadAttentionForward:
                     o_partial,
                     score_max,
                     score_sum_exp,
-                )
+                ),
+                **({"attn_scale": attn_scale} if cutlass.const_expr(attn_scale is not None) else {}),
             ).launch(grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream, min_blocks_per_mp=self.min_blocks_per_mp)
 
 
@@ -2958,6 +3005,18 @@ def compile(  # noqa: A001
     if PARAMS.thd_varlen:
         # A paged plan keeps S_kv: the page-table capacity bounds the KV walk.
         s_q, s_kv = 0, s_kv if PARAMS.page_size else 0
+    elif PARAMS.dense_bounded:
+        # A bounded launch takes its batch, lengths and strides from the bound views: the declaration reaches the build only
+        # through the TMA mode order, so declarations that share that order share one compile.
+        def ranked(stride, shape):
+            out = [0, 0, 0, 1]
+            for rank, mode in enumerate(sorted(range(3), key=lambda mode: (stride[mode], shape[mode], mode))):
+                out[mode] = rank + 2
+            return tuple(out)
+
+        q_stride, o_stride = ranked(q_stride, (b, h_q, s_q)), ranked(o_stride, (b, h_q, s_q))
+        k_stride, v_stride = ranked(k_stride, (b, h_kv, s_kv)), ranked(v_stride, (b, h_kv, s_kv))
+        b, s_q, s_kv, lse_stride = 2, 0, 0, None if lse_stride is None else (1, 1, 1)
     return _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, target=target, d_qk=d_qk, d_v=d_v, two_ctas=two_ctas)
 
 
@@ -3007,6 +3066,7 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         scores=scores,
         kv_dtype=KV_DTYPE,
         kernel_shared=kernel_shared,
+        device_scale=PARAMS.device_scale,
     )
 
 
@@ -3046,6 +3106,8 @@ def _make_kernel(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride
         v_sf_swizzled=PARAMS.v_sf_swizzled,
         two_ctas=two_ctas,
         shared_kv=shared_kv,
+        dense_bounded=PARAMS.dense_bounded,
+        device_scale=PARAMS.device_scale,
     )
     # The V width bounds the batch-invariant split's direct partial stores (the head tile is an envelope).
     kernel.d_v = d_v

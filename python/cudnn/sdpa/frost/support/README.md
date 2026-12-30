@@ -65,11 +65,11 @@ sequence, so it is not batch-isolated. The pass reads O and dO once more and add
 use their declared strides; THD ports are addressed at their bound ragged offsets, so gaps between sequences are not
 read.
 
-Rows: SM90 **20634**, SM100/SM103 **20607** and **20629**, SM107 **20629**, **20632**, **20633**, **20610** and **20638** on every
-sink graph (`dsink_pass="always"`); SM80 and SM89 (all bodies), and the SM80 two-subgroup body on SM90 (**20639**) and
-SM100 / SM103 / SM107 (**20640**), under `use_deterministic_algorithm` only (`"deterministic"`): without it their chain
-keeps its own dSink, one atomic per batch and head. The SM120 rows compute
-dSink in their own fixed-order chain. Detectors:
+Rows: SM90 **20634**, SM100/SM103 **20607** and **20629**, SM107 **20629**, **20632**, **20633**, **20610** and **20638**,
+and SM120 **20621** (packed THD `D <= 256`) on every sink graph (`dsink_pass="always"`); SM80 and SM89 (all bodies), and
+the SM80 two-subgroup body on SM90 (**20639**) and SM100 / SM103 / SM107 (**20640**), under `use_deterministic_algorithm`
+only (`"deterministic"`): without it their chain keeps its own dSink, one atomic per batch and head. The dense SM120
+`f16_fused` row (**20618**) computes dSink in its own fixed-order chain. Detectors:
 [test_sdpa_bwd_dsink_repeat.py](../../../../../test/python/sdpa/frost/test_sdpa_bwd_dsink_repeat.py) (every FROST
 deterministic sink plan: FP64 dSink and bitwise replay, THD with gaps) and the sink cells of
 [test_sdpa_bi_fwd_det_bwd.py](../../../../../test/python/sdpa/frost/test_sdpa_bi_fwd_det_bwd.py) (a sink graph keeps
@@ -88,7 +88,10 @@ follow the same contract. From cuDNN 9.30.0, the engines that fold the scale int
 decline a constant scale <= 0 at build, and FROST serves it; they reject a runtime one at execute ("SDPA requires a finite,
 positive attention scale"), and the frontend raises the same `ValueError` from exactly that rejection. Earlier backends
 compute NaN or wrong values. The SM80 forward backend engines 1 and 8 serve any sign. Detector:
-`test_sdpa_backend_runtime_scale.py`.
+`test_sdpa_backend_runtime_scale.py`. A device-resident `attn_scale` has no host value to check: on the forward
+backend engine 10 (cuDNN 9.30.0, SM100) a device value of zero or below gives NaN in O and Stats. FROST **20535**, **20532**, **20519**
+([SM100](sm100.md#runtime-attn_scale)), **20544**, **20537** ([SM120](sm120.md#runtime-attn_scale)), **20540**
+([SM90](sm90.md#runtime-attn_scale)) and **20559**, **20557**, **20569**, **20570** ([SM107](sm107.md#runtime-attn_scale)) serve it at any sign.
 
 ## Compile target on a host with different GPUs
 

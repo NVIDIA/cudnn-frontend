@@ -284,42 +284,46 @@ def test_probe_accepts_dsv4_causal():
 
 
 @pytest.mark.cpu_only_test
-@pytest.mark.parametrize("unsupported", ["sm80"])
 @pytest.mark.parametrize("opt_in", [False, True])
-def test_fwd_override_legacy_graph_declines_before_lowering(monkeypatch, unsupported, opt_in):
-    """Graph admission declines legacy executors before loading a DSL adapter."""
+def test_sm80_override_admits_the_bounded_dense_plan_and_declines_the_rest(monkeypatch, opt_in):
+    """The K-prefetch engine admits a dense half-precision override graph without compiling, declines every feature its
+    bounded plan does not bind, and the default ranking puts it ahead of the backend."""
     from dataclasses import replace
     from unittest.mock import Mock
 
     from cudnn.engines.base import PlanConfig
+    from cudnn.engines.heuristics import rank
     from cudnn.sdpa.fwd.engine import FrostSdpaFwdEngine
 
-    arch = "sm80" if unsupported == "sm80" else "sm100"
-    monkeypatch.setattr(ga, "_device_cc", lambda: (8, 0) if arch == "sm80" else (10, 0))
+    monkeypatch.setattr(ga, "_device_cc", lambda: (8, 0))
     if opt_in:
         monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     else:
         monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
-    name = "sdpa_fwd_sm80_f16_k_prefetch" if arch == "sm80" else engines.engine_name(arch=arch)  # the D128 owner
-    spec = next(s for s in engines.ENGINE_SPECS if s.name == name)
-    lower = Mock(side_effect=AssertionError("legacy override graph must decline before compilation"))
-    engine = FrostSdpaFwdEngine(replace(spec, lower=lower), 20511)
-    for enabled in (False, True):
-        graph = _mk_graph(is_override_shape_enabled=enabled)
-        q, k, v, dims, strides = _mk_qkv(graph, d=128)
-        o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
-        _finish_output(o, dims, strides)
-        if not enabled:
-            engine.check_support(graph)
-            continue
-        with pytest.raises(NotImplementedError, match="prepared"):
-            engine.check_support(graph)
-        with pytest.raises(NotImplementedError, match="prepared"):
-            engine.build_plan(graph, PlanConfig(engine.engine_id))
-        from cudnn.engines.heuristics import rank
-
-        backend = [PlanConfig(7, {}, mode=cudnn.heur_mode.A)]
-        assert rank(graph, [engine], backend, [cudnn.heur_mode.A]) == [PlanConfig(7, {})]
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm80_f16_k_prefetch")
+    lower = Mock(side_effect=AssertionError("capability checking must not compile"))
+    engine = FrostSdpaFwdEngine(replace(spec, lower=lower), 20546)
+    graph = _mk_graph(is_override_shape_enabled=True)
+    q, k, v, dims, strides = _mk_qkv(graph, d=128)
+    o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
+    _finish_output(o, dims, strides)
+    engine.check_support(graph)
+    facts = _facts(graph)
+    assert engines._prepared_decline_reason(spec.capabilities, facts, 1) is None
+    assert engines._prepared_decline_reason(spec.capabilities, facts, 2) is not None
+    for change in (
+        dict(thd=True),
+        dict(has_paged_kv=True, padded=True, page_size=16),
+        dict(padded=True),
+        dict(has_bias=True),
+        dict(has_sink=True),
+        dict(window_left=64),
+        dict(is_fp8=True),
+    ):
+        assert engines._prepared_decline_reason(spec.capabilities, replace(facts, **change), 1) is not None, change
+    backend = [PlanConfig(7, {}, mode=cudnn.heur_mode.A)]
+    ranked = rank(graph, [engine], backend, [cudnn.heur_mode.A])
+    assert [p.engine_id for p in ranked][-1] == 7 and ranked[0].engine_id == 20546, ranked
     lower.assert_not_called()
 
 

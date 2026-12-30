@@ -391,7 +391,8 @@ class TemplateParams:
     # single-Q (D64 / D128) and D256 lookahead bodies; _validate_params refuses it elsewhere. 0 renders every record
     # byte-identically.
     batch_invariant: int = 0
-    # The batch-invariant D256 prefill's merged-O scratch: one slot per SM (the device's SM count); 0 elsewhere.
+    # 1 = a batch-invariant slotted merged-O placement (D128 2-Q, D256 lookahead); 0 elsewhere. The slot count is a launch
+    # argument, so the record stays the same across SM counts.
     bi_om_slots: int = 0
     # FP8 K/V's per-tensor V descale (APPENDED; the graph's descale_v): 1 = the host takes an FP32 ``o_scale`` that multiplies
     # O before its one rounding. Read by the SM100 half single-Q body over mixed FP8 K/V only; 0 renders every record
@@ -417,6 +418,9 @@ class TemplateParams:
     # (APPENDED) The batch-invariant D256 split's chunks per CTA pair: > 1 walks that many consecutive absolute chunks, each
     # stored raw at its own partial. 1 renders every record byte-identically.
     bi_walk_chunks: int = 1
+    # (APPENDED) An FP32 additive bias over half Q/K/V: 1 = the bias read from global memory (``bias_mode = 4``) loads FP32
+    # granules instead of the io dtype. 0 renders every record byte-identically.
+    bias_f32: int = 0
 
 
 _PAGED_KV_FLAVORS = frozenset({"d64", "d128", "d192", "d256", "d512", "d576"})
@@ -486,6 +490,11 @@ def _validate_params(
         raise ValueError(f"{flavor}: runtime_split requires the THD split path (thd_varlen, split_kv > 1, not batch-invariant)")
     if k.runtime_split and (k.key_mask or k.kv_scale_th or k.dtype_kv == DTYPE_KV_NVFP4):
         raise ValueError(f"{flavor}: runtime_split binds no key mask or K/V side-scale pointers (NVFP4, kv_scale_th)")
+    if k.bias_f32:
+        from cudnn.sdpa.fwd.config_d128_family import BIAS_MODE_GMEM
+
+        if k.bias_mode != BIAS_MODE_GMEM:
+            raise ValueError(f"{flavor}: bias_f32 is the form of the bias read from global memory (bias_mode {BIAS_MODE_GMEM}); got bias_mode {k.bias_mode}")
     if k.device_split and not k.runtime_split:
         raise ValueError(f"{flavor}: device_split requires runtime_split")
     # Low-bit K/V is widened exactly into the half KV ring: FP8 or NVFP4 on the single-Q body, FP8 on the lookahead pair; the

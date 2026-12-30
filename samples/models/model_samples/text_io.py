@@ -15,7 +15,8 @@ library of these checkpoints sets up its own: an immutable sandbox with ``trim_b
 loop-controls extension, a ``tojson`` filter that does not escape HTML, ``raise_exception`` and ``strftime_now``.  Chat
 messages, tool schemas and tool results are all text by the time they are encoded: the template renders them, the
 tokenizer encodes the rendered prompt as it is (the template writes the special tokens itself), whole and unpadded
-whatever truncation or padding the ``tokenizer.json`` was saved with.  Text comes back through
+whatever truncation or padding the ``tokenizer.json`` was saved with, and for its ids alone: through the library's entry
+that keeps no offsets (``TextIO.encode``).  Text comes back through
 the library's incremental decoder, one per sequence, with special tokens left out.
 
 A chat request is read here for what a chat template is given -- messages, tool schemas, template options
@@ -289,9 +290,16 @@ class TextIO:
 
     def encode(self, text: str) -> torch.Tensor:
         """Token ids of text: int32 on the CPU (ids go to the GPU as 32-bit integers).  A checkpoint's tokenizer encodes the
-        text as it is: a rendered prompt already carries its special tokens."""
+        text as it is: a rendered prompt already carries its special tokens.
+
+        The library is asked for the ids alone: its batch entry that keeps no offsets, on a batch of this one text.  Its
+        single-text entry also works out, on every call, the span of every token in the text and the token's string, and
+        nothing here reads them; the ids of the two entries are the same.  The library runs a batch on its own thread
+        pool, which it starts at the first batch of a process unless its parallelism is switched off in the environment.
+        Every call encodes its text anew: no ids of a text are kept from one call to the next."""
         if self._tokenizer is not None:
-            return torch.tensor(self._tokenizer.encode(text, add_special_tokens=False).ids, dtype=torch.int32)
+            encoding = self._tokenizer.encode_batch_fast([text], add_special_tokens=False)[0]
+            return torch.tensor(encoding.ids, dtype=torch.int32)
         return torch.tensor(list(text.encode("utf-8")), dtype=torch.int32)
 
     def encode_chat(self, messages: Sequence[dict], tools: Optional[Sequence[dict]] = None, add_generation_prompt: bool = True, **options) -> torch.Tensor:

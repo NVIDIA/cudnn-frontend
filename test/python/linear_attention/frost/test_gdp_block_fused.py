@@ -94,16 +94,14 @@ def test_a_call_past_the_k_row_range_is_declined_by_name():
 
 
 @pytest.mark.cpu_only_test
-def test_a_window_call_on_rows_of_the_long_size_is_declined_by_name():
+def test_a_window_call_takes_rows_of_either_size_on_the_host():
     from cudnn.linear_attention.frost.common.gdp_slot import slot_tables
 
     counts = torch.ones(1, dtype=torch.int32)
-    positional, keyword = operands(lens=(5,), open_chunk_size=slot_tables(6, 6, 6, True).size)
-    assert host_check(positional, keyword, device="cpu") == (5, 1)
-    with pytest.raises(ValueError, match="num_accepted_tokens .a window call. is served on open_chunk rows without the long region"):
-        host_check(positional, keyword, device="cpu", num_accepted_tokens=counts)
-    positional, keyword = operands(lens=(5,), open_chunk_size=slot_tables(6, 6, 6).size)
-    assert host_check(positional, keyword, device="cpu", num_accepted_tokens=counts) == (5, 1)
+    for size in (slot_tables(6, 6, 6).size, slot_tables(6, 6, 6, True).size):
+        positional, keyword = operands(lens=(5,), open_chunk_size=size)
+        assert host_check(positional, keyword, device="cpu") == (5, 1)
+        assert host_check(positional, keyword, device="cpu", num_accepted_tokens=counts) == (5, 1)
 
 
 @pytest.mark.cpu_only_test
@@ -1879,22 +1877,19 @@ def test_compile_takes_the_counts_of_a_window_call():
         assert bits_equal(t, was)
 
 
-def test_a_window_call_takes_rows_of_the_default_size_and_stops_at_token_8192():
-    """A window call runs inside a sequence's first 8192 tokens.  On ``open_chunk`` rows of the long size it is
-    declined by name and no slot buffer is written (such rows serve calls without counts on).  On rows of the default
-    size a window that would pass token 8192 gives NaN rows for its sequence and leaves the slot refused, while the
-    sequence beside it keeps its bytes and nothing around ``out`` or beside the two slots is written."""
+def test_a_window_call_on_rows_of_the_default_size_stops_at_token_8192():
+    """On ``open_chunk`` rows of the default size a window call runs inside a sequence's first 8192 tokens: one that
+    would pass token 8192 gives NaN rows for its sequence and leaves the slot refused, while the sequence beside it
+    keeps its bytes and nothing around ``out`` or beside the two slots is written.  Rows of the long size take the
+    same calls (and windows past token 8192: the tests of windows on rows of the long size)."""
     device = served_device()
     wide = Model(6, 2, device, spec=5, long=True)
     x = wide.rows(8192, 79)
     one = Model(6, 1, device).cuts(x, [(0, 8192)], 0)
-    kept = [t.clone() for t in (wide.state, wide.open_chunk, wide.conv_state)]
-    for position in (0, 8):
-        with pytest.raises(ValueError, match="num_accepted_tokens .a window call. is served on open_chunk rows without the long region"):
-            wide.call(x[:4], [4], [1], [position], accepted=[1])
-    for t, was in zip((wide.state, wide.open_chunk, wide.conv_state), kept):
-        assert bits_equal(t, was), "a declined call writes no slot buffer"
-    assert bits_equal(wide.cuts(x[:150], [(0, 100), (100, 150)], 1), one[:150]), "rows of the long size without counts"
+    got = [wide.call(x[:100], [100], [1], [0], accepted=[1])]
+    got.append(wide.call(torch.cat([x[100:103], x[:3]]), [6], [1], [100], accepted=[100])[:3])
+    got.append(wide.call(x[103:150], [47], [1], [103], accepted=[3]))
+    assert bits_equal(torch.cat(got), one[:150]), "window calls on rows of the long size"
 
     model = Model(6, 4, device, spec=5)  # slots 0 and 3 stand guard
     model.call(torch.cat([x[:8188], x[:40]]), [8188, 40], [1, 2], [0, 0])
@@ -1921,6 +1916,115 @@ def test_a_window_call_takes_rows_of_the_default_size_and_stops_at_token_8192():
     assert int(model.open_chunk[1, :8].view(torch.int64)[0]) == -1, "the refused sequence's slot"
     for t, was in zip((model.state, model.open_chunk, model.conv_state), guard):
         assert bits_equal(t[[0, 3]], was), "the slots beside the call's"
+
+
+LONG_WINDOWS = [
+    (100, 5, "random"),
+    (8150, 5, "random"),
+    (8180, 20, "random"),
+    (8191, 20, "first"),
+    (10200, 20, "all"),
+    (10230, 1, "random"),
+    (32700, 20, "random"),
+]
+
+
+@pytest.mark.parametrize("start, drafts, accept", LONG_WINDOWS)
+def test_window_calls_on_rows_of_the_long_size_return_the_bytes_of_a_prefill(start, drafts, accept):
+    """A sequence on ``open_chunk`` rows of the long size decoded in window calls inside the first 8192 tokens, across
+    token 8192 and across later boundaries of the recurrence's schedule: the kept rows are the one prefill's, the slot
+    then serves one-token calls, and its state row and long region are the prefill's."""
+    device = served_device()
+    model = Model(6, 2, device, spec=drafts, long=True)
+    tokens = start + 150
+    x = model.rows(tokens + 5, 23)
+    one = model.cuts(x, [(0, tokens + 5)], 0)
+    got = model.windows([x[:tokens]], [start], [1], [drafts], [accept])[0]
+    assert bits_equal(got, one[:tokens])
+    steps = torch.cat([model.call(x[t : t + 1], [1], [1], [t]) for t in range(tokens, tokens + 5)])
+    assert bits_equal(steps, one[tokens:])
+    assert bits_equal(model.state[1], model.state[0]), "the state row"
+    if tokens + 5 >= 8192 + 64:  # the long region is live from the first boundary on
+        assert bits_equal(slot_long_region(model, 1), slot_long_region(model, 0)), "the long region"
+
+
+@pytest.mark.parametrize("start", [100, 8191, 8255, 10239])
+def test_a_window_on_rows_of_the_long_size_serves_every_accepted_count(start):
+    """A window of 1, 5 and 20 drafts at ``start`` (inside a block; on the token that closes the block in front of
+    token 8192, a later block and a later boundary of the schedule), then every count of kept tokens, a second window
+    and a call of many tokens: the kept rows are the one prefill's, and the slot's state row and long region are those
+    the same rows leave fed one per call."""
+    device = served_device()
+    model = Model(6, 3, device, spec=20, long=True)
+    x = model.rows(start + 40, 51)
+    noise = model.rows(24, 52)
+    one = model.cuts(x, [(0, start + 40)], 0)
+    model.call(x[:start], [start], [2], [0])
+    after = {}
+    for t in range(start, start + 36):  # one row per call: the slot behind each
+        assert bits_equal(model.call(x[t : t + 1], [1], [2], [t]), one[t : t + 1]), t
+        after[t + 1] = model.state[2].clone(), slot_long_region(model, 2).clone()
+    model.call(x[:start], [start], [1], [0])
+    base = [t.clone() for t in (model.state, model.open_chunk, model.conv_state)]
+    for drafts in (1, 5, 20):
+        for kept in range(1, drafts + 2):
+            for t, was in zip((model.state, model.open_chunk, model.conv_state), base):
+                t.copy_(was)
+            name = f"{drafts} drafts, {kept} kept"
+            rows = torch.cat([x[start : start + kept], noise[: drafts + 1 - kept]])
+            got = [model.call(rows, [drafts + 1], [1], [start], accepted=[1])[:kept]]
+            at = start + kept
+            got.append(model.call(torch.cat([x[at : at + 2], noise[5:6]]), [3], [1], [at], accepted=[kept])[:2])
+            got.append(model.call(x[at + 2 : at + 14], [12], [1], [at + 2], accepted=[2]))
+            assert bits_equal(torch.cat(got), one[start : at + 14]), name
+            assert bits_equal(model.state[1], after[at + 14][0]), f"{name}: the state row"
+            if at + 14 >= 8192:  # the long region is live from the first boundary on
+                assert bits_equal(slot_long_region(model, 1), after[at + 14][1]), f"{name}: the long region"
+
+
+def test_packed_window_calls_on_rows_of_the_long_size_return_each_sequence_solo_bytes():
+    """A batch on rows of the long size whose sequences stand inside the first 8192 tokens, in front of token 8192 and
+    behind later boundaries, hold different numbers of drafts and keep different numbers of them, on permuted slots:
+    each sequence's kept rows are those of its prefill."""
+    device = served_device()
+    model = Model(6, 6, device, spec=20, long=True)
+    lens, starts = [8300, 200, 10300, 8260], [8170, 40, 10230, 8191]
+    xs = [model.rows(n, 31 + i) for i, n in enumerate(lens)]
+    want = [model.cuts(x, [(0, x.shape[0])], 0) for x in xs]
+    got = model.windows(xs, starts, [3, 1, 5, 2], [20, 5, 1, 3], ["random", "first", "all", "random"])
+    for i in range(len(lens)):
+        assert bits_equal(got[i], want[i]), i
+
+
+@pytest.mark.parametrize("boundary", [8192, 8256, 10240])
+def test_window_calls_on_rows_of_the_long_size_mix_with_decode_calls_across_a_boundary(boundary):
+    """Around token 8192, a block close behind it and a later boundary of the schedule, on rows of the long size:
+    windows in front, one-token calls across, windows behind a one-token call, a window that drops drafts, a long one
+    cut back, one whose kept rows pass the next block close, and a prefill from the kept position."""
+    device = served_device()
+    model = Model(6, 2, device, spec=20, long=True)
+    b = boundary
+    x = model.rows(b + 130, 41)
+    noise = model.rows(8, 42)
+    one = model.cuts(x, [(0, b + 130)], 0)
+    got = [model.call(x[: b - 7], [b - 7], [1], [0])]
+    got.append(model.call(x[b - 7 : b - 1], [6], [1], [b - 7], accepted=[1])[:3])  # five drafts, two of them kept
+    got.append(model.call(x[b - 4 : b - 1], [3], [1], [b - 4], accepted=[3]))
+    got.append(model.call(x[b - 1 : b], [1], [1], [b - 1]))  # the one-token call that closes the block
+    got.append(model.call(x[b : b + 1], [1], [1], [b]))
+    got.append(model.call(x[b + 1 : b + 6], [5], [1], [b + 1], accepted=[1]))
+    got.append(model.call(x[b + 6 : b + 7], [1], [1], [b + 6]))
+    got.append(model.call(torch.cat([x[b + 7 : b + 9], noise[:2]]), [4], [1], [b + 7], accepted=[1])[:2])
+    got.append(model.call(x[b + 9 : b + 30], [21], [1], [b + 9], accepted=[2])[:10])
+    got.append(model.call(x[b + 19 : b + 20], [1], [1], [b + 19], accepted=[10]))  # one row: drops the rest
+    got.append(model.call(x[b + 20 : b + 21], [1], [1], [b + 20]))
+    got.append(model.call(x[b + 21 : b + 27], [6], [1], [b + 21], accepted=[1])[:4])
+    got.append(model.call(x[b + 25 : b + 70], [45], [1], [b + 25], accepted=[4]))  # past the next block close
+    got.append(model.call(x[b + 70 : b + 76], [6], [1], [b + 70], accepted=[45]))
+    got.append(model.call(x[b + 76 :], [54], [1], [b + 76], accepted=[6]))
+    assert bits_equal(torch.cat(got), one)
+    assert bits_equal(model.state[1], model.state[0]), "the state row"
+    assert bits_equal(slot_long_region(model, 1), slot_long_region(model, 0)), "the long region"
 
 
 def test_slot_buffers_of_another_size_are_declined_by_shape():

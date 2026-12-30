@@ -23,6 +23,7 @@ class MoeFormat(str, Enum):
     MXFP8_E5M2 = "mxfp8_e5m2"
     NVFP4 = "nvfp4"
     MXFP4 = "mxfp4"
+    FP32 = "fp32"
 
     @property
     def _is_mxfp8(self) -> bool:
@@ -67,7 +68,7 @@ def _block_scaled_representation(
     logical_shape: Tuple[int, ...],
     axis: int,
 ) -> tuple[Tuple[int, ...], Tuple[int, ...], torch.dtype, torch.dtype]:
-    if fmt is MoeFormat.BF16:
+    if fmt in (MoeFormat.BF16, MoeFormat.FP32):
         raise ValueError("BlockScaledTensor only represents mxfp8, nvfp4 or mxfp4")
     logical_extent = logical_shape[axis]
     block_size = 16 if fmt is MoeFormat.NVFP4 else 32
@@ -289,7 +290,7 @@ class BlockScaledTensor:
         if not isinstance(self.scale, torch.Tensor):
             raise ValueError(f"scale must be a torch.Tensor, got {type(self.scale).__name__}")
         fmt = parse_format(self.format)
-        if fmt is MoeFormat.BF16:
+        if fmt in (MoeFormat.BF16, MoeFormat.FP32):
             raise ValueError("BlockScaledTensor only represents mxfp8, nvfp4 or mxfp4")
         if self.data.device != self.scale.device:
             raise ValueError(f"data device {self.data.device} does not match " f"scale device {self.scale.device}")
@@ -425,7 +426,10 @@ def parse_native_weight_storage_mode(
 
 @dataclass(frozen=True)
 class MoeEpForwardWeights:
-    """Logical gate-then-up weights for MXFP8 packing or direct BF16 forward."""
+    """Logical weights for MXFP8 packing or direct BF16 forward.
+
+    FC1 contains gate then up, or a single projection for BF16 pointwise experts.
+    """
 
     fc1: MoeTensor
     fc2: MoeTensor
@@ -902,6 +906,7 @@ class MoeEpTrainingForwardOutputs:
     BF16 and MXFP8 reuse the instance's symmetric output. NVFP4 allocates
     caller-owned storage for every field in the prepared forward contract.
 
+    BF16 training forward populates ``fc1_preact``, ``output`` and ``fc1_a``.
     MXFP8 training populates ``fc1_preact``, ``output``, ``fc1_a``, ``fc1_sfa``,
     ``valid_route_counts``, and ``expert_offsets``. NVFP4 MegaMoE training also populates
     ``saved_a``, ``saved_sfa``, ``route_slots``, and ``activation_norms`` (and omits

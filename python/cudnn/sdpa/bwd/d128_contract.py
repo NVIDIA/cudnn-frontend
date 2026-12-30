@@ -164,11 +164,18 @@ PAIR_SPLITS = (1, 2, 4)
 _PAIR_SPLIT_STEP_COST = 4.3
 
 
-def pair_split(batch, heads_kv, skv, sq, ratio, sms, masked=False):
-    """The q-range split of the pair's dK / dV kernel: the member of PAIR_SPLITS whose wave-quantization tail plus
-    partial traffic is lowest; 1 under a mask (its tiles are not uniform) or without a device SM count."""
-    if masked or not sms or sms <= 0:
+def pair_split(batch, heads_kv, skv, sq, ratio, sms, masked=False, causal=False, batch_invariant=False):
+    """The split of the pair's dK / dV kernel; 1 without a device SM count.
+
+    Unmasked, the q-range split: the member of PAIR_SPLITS whose wave-quantization tail plus partial traffic is lowest.
+    Masked (causal or a left window), a split of the query-head group (:func:`pair_head_split`). Either follows the batch,
+    so its bytes may change with the batch; a graph that requests batch invariance gets the batch-1 split for every batch."""
+    if not sms or sms <= 0:
         return 1
+    if batch_invariant:
+        batch = 1
+    if masked:
+        return pair_head_split(batch, heads_kv, skv, sq, ratio, sms, causal)
     ctas = batch * heads_kv * ((skv + 127) // 128)
     steps = max(1, ratio * ((sq + 127) // 128))
 
@@ -180,13 +187,38 @@ def pair_split(batch, heads_kv, skv, sq, ratio, sms, masked=False):
     return min(PAIR_SPLITS, key=lambda split: (cost(split), split))
 
 
+PAIR_MAX_HEAD_SPLIT = 16
+# The makespan model prices no partial plane or fold, so past a few waves it still splits into CTAs that walk one or two
+# heads each and lose to split 1. Measured caps (B200 / B300): no split once the unsplit grid fills this many waves ...
+_PAIR_HEAD_SPLIT_MAX_WAVES = 2.25
+# ... and, from one unsplit wave on, past this many waves of the split grid each CTA keeps at least
+# _PAIR_HEAD_SPLIT_MIN_HEADS query heads. Below one wave the model's split stands.
+_PAIR_HEAD_SPLIT_DENSE_WAVES = 2
+_PAIR_HEAD_SPLIT_MIN_HEADS = 4
+
+
+def pair_head_split(batch, heads_kv, skv, sq, ratio, sms, causal):
+    """How many CTAs share each key tile of a masked graph, each walking ``ratio / split`` consecutive query heads: the
+    relay chain's makespan model over the pair's grid (top-left diagonal when causal), capped where the split's partial
+    planes cost more than it balances. The split depends on the batch count and sets the dK / dV summation order."""
+    grid = batch * heads_kv * ((skv + 127) // 128)
+    if ratio <= 1 or grid >= _PAIR_HEAD_SPLIT_MAX_WAVES * sms:
+        return 1
+    model = relay_group_splits(batch, heads_kv, sq, skv, 128, ratio, sms, 0 if causal else None, PAIR_MAX_HEAD_SPLIT)
+    return max(
+        s
+        for s in range(1, model + 1)
+        if ratio % s == 0 and (s == 1 or grid < sms or grid * s <= _PAIR_HEAD_SPLIT_DENSE_WAVES * sms or ratio // s >= _PAIR_HEAD_SPLIT_MIN_HEADS)
+    )
+
+
 def pair_workspace_layout(batch, heads, sq, split=1, heads_kv=0, skv=0, d=0):
-    """The deterministic pair's scratch: the fp32 delta rows over the 128-row-rounded S_q and, under a q-range split, one
-    fp32 dV and one fp32 dK partial plane per (batch, split) over the 128-row-rounded S_kv."""
+    """The deterministic pair's scratch: the fp32 delta rows over the 128-row-rounded S_q and, under a split, one fp32 dV
+    and one fp32 dK partial plane per (batch, split) over the 128-row-rounded S_kv."""
     if any(type(n) is not int or n <= 0 for n in (batch, heads, sq)):
         raise ValueError("dense d128 workspace dimensions must be positive integers")
-    if split not in PAIR_SPLITS or (split > 1 and any(type(n) is not int or n <= 0 for n in (heads_kv, skv, d))):
-        raise ValueError("dense d128 q-range split requires positive KV dimensions")
+    if type(split) is not int or not 1 <= split <= PAIR_MAX_HEAD_SPLIT or (split > 1 and any(type(n) is not int or n <= 0 for n in (heads_kv, skv, d))):
+        raise ValueError("dense d128 split must be 1-16 with positive KV dimensions")
     rounded = (sq + 127) // 128 * 128
     regions = [(0, (batch, heads, rounded), (heads * rounded, rounded, 1))]
     total = 4 * batch * heads * rounded
@@ -248,7 +280,7 @@ def _split_makespan(batch, kv_heads, sq, skv, d, ratio, splits, sms, diagonal_of
 
 
 @functools.lru_cache(maxsize=1024)
-def relay_group_splits(batch, kv_heads, sq, skv, d, ratio, sms, diagonal_offset=None):
+def relay_group_splits(batch, kv_heads, sq, skv, d, ratio, sms, diagonal_offset=None, max_split=None):
     """How many CTAs share each key tile, each walking ``ratio / splits`` of its query heads (a divisor of the ratio).
 
     Splitting fills a grid of ``batch * kv_heads * ceil(S_kv / 128)`` CTAs (twice that at D 256) that leaves SMs idle, and
@@ -259,7 +291,7 @@ def relay_group_splits(batch, kv_heads, sq, skv, d, ratio, sms, diagonal_offset=
         return 1
     if batch * kv_heads * relay_halves(d) * ((skv + 127) // 128) * ratio > _SPLIT_MAX_ITEMS:
         return 1
-    candidates = [s for s in range(1, ratio + 1) if ratio % s == 0]
+    candidates = [s for s in range(1, min(ratio, max_split or ratio) + 1) if ratio % s == 0]
     cost = {s: _split_makespan(batch, kv_heads, sq, skv, d, ratio, s, sms, diagonal_offset) for s in candidates}
     pick = min(candidates, key=lambda s: (cost[s], s))
     return pick if cost[pick] < _SPLIT_MIN_GAIN * cost[1] else 1

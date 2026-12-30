@@ -30,8 +30,9 @@ dense declarations it serves (``config_sm90.pick_flavor``).
 A ``decode_`` phase is a second template for the SAME flavor and contract,
 selected by the adapter when the graph is decode-shaped:
 ``sm100/d256_f16_swap_ab/kernel.py`` takes the f16/bf16 d256 graphs whose S_q x packed
-heads fit 16 rows (``TemplateParams.decode_q_tile``; its 32-row tile compiles but
-is not routed on the Blackwell line, ``config_sm100.D256_DECODE_ROUTED_MAX_Q_ROWS``),
+heads fit 16 rows (``TemplateParams.decode_q_tile``; on the Blackwell line its 32-row
+tile is routed for D256 only at an HBM-bound launch, ``config_sm100.d256_wide_decode_launch``,
+and for D192 / V128 MTP up to 64 rows, ``contract.d192_decline``),
 the prefill template the rest.  ``sm107/d256_f16_swap_ab/kernel.py`` is that tile's Rubin
 sibling -- the same body under ``config_sm107.make_cfg_d256_decode`` (the Rubin SMEM
 and descriptor-window validators, the module's ``DESC_VERSION`` / ``SPIN_RING_WAITS``

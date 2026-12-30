@@ -224,11 +224,14 @@ class MoeEp:
     training is enabled via ``compute_format=MoeFormat.NVFP4``.
 
     Set ``MoeEpConfig.batch_invariant=True`` on both rollout and training
-    instances to obtain bitwise-identical BF16 output for the same token,
+    instances to obtain bitwise-identical output for the same token,
     ordered routes, routing weights and expert weights across batch sizes.
     SM100, SM103 and SM107 support matching MXFP8 or BF16 forward calls
     with BF16 combine and a full receive pool. Select
     ``operand_format=MoeFormat.BF16`` for plain BF16 activations and weights.
+    For a single BF16 FC1 projection, select a pointwise ``act_func`` in
+    ``MoeEpDataPathConfig``. Set ``output_format=MoeFormat.FP32`` to keep
+    the final sum in FP32. Both instances must use the same data path.
 
     ``__call__`` is the inference-only forward surface. Training uses
     :meth:`prepare_training` and :meth:`training_forward`. Matching MXFP8
@@ -542,7 +545,8 @@ class MoeEp:
 
         Expected logical shapes are ``activation=(T,H)``,
         ``fc1_weight=(E_local,H,2I)``, ``fc2_weight=(E_local,I,H)``, and
-        ``topk_idx=topk_weights=(T,K)``.
+        ``topk_idx=topk_weights=(T,K)``. A BF16 pointwise ``act_func`` uses
+        ``fc1_weight=(E_local,H,I)`` with no gate projection.
 
         For training outputs, use :meth:`prepare_training` followed by
         :meth:`training_forward`.
@@ -1506,10 +1510,10 @@ class MoeEp:
         """Run forward sequentially on this instance's training CUDA stream.
 
         For BF16, pass the same plain tensors as in :meth:`__call__`, wrapping
-        the gate-then-up FC1 and FC2 weights in ``MoeEpForwardWeights``.
+        the FC1 and FC2 weights in ``MoeEpForwardWeights``.
         Use ``training_symmetric_buffers()["output"]`` as ``out.output``.
-        Supply ``out.fc1_preact`` for raw gate/up values and ``out.fc1_a``
-        for routed activations. Leave the remaining fields unset. Run once
+        Supply ``out.fc1_preact`` for raw FC1 values before any clamp and
+        ``out.fc1_a`` for routed activations. Leave the remaining fields unset. Run once
         eagerly with the same versioned weights before CUDA Graph capture.
         Keep those weights unchanged for replay.
 

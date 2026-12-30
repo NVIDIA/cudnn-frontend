@@ -1,0 +1,131 @@
+{
+  "inputs": {
+    "bias": {
+      "dtype": "torch.float16",
+      "sha256": "50c67904b367c28868544a6995f6549ea2757ca9636bb5a08971e77a99474567",
+      "shape": [
+        3,
+        4,
+        257,
+        257
+      ]
+    },
+    "do": {
+      "dtype": "torch.float16",
+      "sha256": "add24f9fbda123c183e4a40bd11ff8e9599026eda0158445b8dd9c9e160fd396",
+      "shape": [
+        3,
+        4,
+        257,
+        64
+      ]
+    },
+    "k": {
+      "dtype": "torch.float16",
+      "sha256": "e67cfa7bd8350313b7817b120883377ab5db5dd93c6b9afb9da00276ec5fe807",
+      "shape": [
+        3,
+        2,
+        257,
+        64
+      ]
+    },
+    "o": {
+      "dtype": "torch.float16",
+      "sha256": "b85fb3d642495280102aade641941752d8ef69c831c5ad08449ddefe7e47c79f",
+      "shape": [
+        3,
+        4,
+        257,
+        64
+      ]
+    },
+    "q": {
+      "dtype": "torch.float16",
+      "sha256": "c440e58813aba260efdeeff1264d4d78da0c313f6ac463903fbbe4da77769aca",
+      "shape": [
+        3,
+        4,
+        257,
+        64
+      ]
+    },
+    "stats": {
+      "dtype": "torch.float32",
+      "sha256": "78f9ffa9e290f24cf198a0c9140cfa0eccf973f1c0fb53dc5e4dd0475dad807b",
+      "shape": [
+        3,
+        4,
+        257,
+        1
+      ]
+    },
+    "v": {
+      "dtype": "torch.float16",
+      "sha256": "d5ffadc26d864a8374acab46ed8eecbdedebf1b7aa7dfc2eec3796c1d17de157",
+      "shape": [
+        3,
+        2,
+        257,
+        64
+      ]
+    }
+  },
+  "outputs": {
+    "dbias": {
+      "dtype": "torch.float16",
+      "sha256": "a1b682b2b77de3a46c9171353e4ccd5d5d558fe57aaa9d107d90f85abe986741",
+      "shape": [
+        3,
+        4,
+        257,
+        257
+      ]
+    },
+    "dk": {
+      "dtype": "torch.float16",
+      "sha256": "b81b2976faba3c19c08711118bc24b88e7ddb6492d582afd6086a5375324098d",
+      "shape": [
+        3,
+        2,
+        257,
+        64
+      ]
+    },
+    "dq": {
+      "dtype": "torch.float16",
+      "sha256": "9a0ecd7f2d9b0659c3684cc27158ad4a6a8b4893bb90710ca6b490b2ae9c1a55",
+      "shape": [
+        3,
+        4,
+        257,
+        64
+      ]
+    },
+    "dv": {
+      "dtype": "torch.float16",
+      "sha256": "debe9358bfe17425acdc760bfd263788cffd1f1e0606b06a5ac669996fc664ff",
+      "shape": [
+        3,
+        2,
+        257,
+        64
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13050,
+    "cudnn": 93000,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "sm": [
+      12,
+      0
+    ],
+    "sm_count": 188,
+    "torch": "2.14.1+cu130",
+    "tvm_ffi": "0.1.14.post1"
+  },
+  "schema": 1
+}

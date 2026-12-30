@@ -1116,6 +1116,61 @@ def test_decode_pack_form_follows_sm_count_not_bits(monkeypatch):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("d", [128, 256])
+def test_sm_count_launch_arguments_keep_the_kernel_and_the_bits(d, monkeypatch):
+    """The merged-O slot count (D128 2-Q, D256 lookahead) and the persistent CTA count (swap-AB split) follow the SM count
+    as launch arguments: another count loads no new template and every plan stores the same rows."""
+    if _SM not in (100, 103):
+        pytest.skip("the SM100 / SM103 slotted and persistent placements")
+    from cudnn.frost import template_loader
+    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_multi_q import batch_invariant as multi_q
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead import batch_invariant as lookahead
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab import batch_invariant as swap_ab
+
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, lengths=_lengths_for(d))
+    mtp = [(0, 1020, 1025), (1, 513, 517), (2, 60, 64)]
+
+    def runs():
+        return {
+            "decode over paged K/V": _dense(reqs, _paged_decode(reqs), d, dtype, page=64),
+            "multi-token decode over paged K/V": _dense(reqs, mtp, d, dtype, page=8),
+            "dense prefill over paged K/V": _dense(reqs, _full(reqs), d, dtype, page=16),
+        }
+
+    persistent = set()
+
+    def launch_all():
+        rows = {}
+        for label, run in runs().items():
+            for p in run.plans:
+                name = run.g.get_plan_name_at_index(p)
+                if name.startswith(SWAP) and run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 2:
+                    persistent.add(label)
+                rows[label, name] = run.launch(p)
+        return rows
+
+    reference = launch_all()
+    loaded = len(template_loader._MODULES)
+    slots = []
+    for module in (multi_q, lookahead):
+
+        def wider(*args, om_slots=0, _geometry=module.Geometry, **kw):
+            slots.append(om_slots)
+            return _geometry(*args, om_slots=2 * om_slots, **kw)
+
+        monkeypatch.setattr(module, "Geometry", wider)
+    monkeypatch.setattr(swap_ab, "PERSIST_CTAS_PER_SM", swap_ab.PERSIST_CTAS_PER_SM + 1)
+    rerun = launch_all()
+    assert any(slots), "no slotted placement was lowered"
+    assert d != 256 or persistent, "no persistent swap-AB plan was lowered"
+    assert rerun.keys() == reference.keys()
+    for key, rows in rerun.items():
+        _assert_rows_equal(reference[key], rows, f"{key[0]}, plan {key[1]}")
+    assert len(template_loader._MODULES) == loaded
+
+
+@pytest.mark.L0
 @pytest.mark.skipif(_SM != 90, reason="the SM90 three-WG producer's cp.async page gather")
 @pytest.mark.parametrize("d", [128, 256])
 def test_sm90_page_gather_under_warm_stress(d):
@@ -4361,6 +4416,26 @@ def test_fixup_never_reads_a_dead_slot_after_the_last_live_one(d, n, hinted):
     assert torch.equal(outs[0][1], outs[1][1]), "Stats bytes depend on a dead slot after the last live one"
 
 
+@pytest.mark.L0
+def test_fixup_compiles_a_portable_entry(monkeypatch, tmp_path):
+    """The ordered fixup's cached object depends on no SM count, L2 or part name: it lands under a portable environment, so
+    a compiled-kernel bundle built on one part serves every part of the compute capability."""
+    import json
+
+    from cudnn.frost import compiled_cache, pdl
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
+
+    monkeypatch.setattr(compiled_cache, "_dir_override", tmp_path)
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "0")
+    monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", raising=False)
+    # An earlier test in this worker that read both PDL policies turns persistence off (pdl.cache_tag).
+    monkeypatch.setattr(pdl, "_SEEN", set())
+    bi_fixup.compile_ptr(dtype_o="bf16", d_v=128, has_lse=True, ascending=_SM != 90)
+    manifests = list(tmp_path.rglob("manifest.json"))
+    assert manifests, f"the fixup wrote no compiled-cache entry: {compiled_cache.stats()}"
+    assert {json.loads(m.read_text()).get("tier") for m in manifests} == {"portable"}
+
+
 _SWAP_PDL_PROBE = """
 import os
 os.environ["CUDNN_FRONTEND_ENABLE_FROST_ENGINES"] = "1"
@@ -4408,6 +4483,10 @@ def test_swap_ab_decode_launches_with_pdl(tmp_path, monkeypatch, opt_out):
 
     entry = re.compile(r"\.entry\s+([A-Za-z_$][\w$]*)")
 
+    from cudnn.frost import pdl
+
+    # A process that read both policies marks its compiled cache "unknown" (pdl.cache_tag); keep this test's reads its own.
+    monkeypatch.setattr(pdl, "_SEEN", set())
     if opt_out:
         monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_PDL", "1")
     else:
@@ -4489,6 +4568,10 @@ def test_single_q_decode_launches_with_pdl(tmp_path, monkeypatch, engine, d, opt
     from pdl_hazards import _bodies, dump_ptx, s1_violations, s3_violations
 
     entry = re.compile(r"\.entry\s+([A-Za-z_$][\w$]*)")
+    from cudnn.frost import pdl
+
+    # A process that read both policies marks its compiled cache "unknown" (pdl.cache_tag); keep this test's reads its own.
+    monkeypatch.setattr(pdl, "_SEEN", set())
     if opt_out:
         monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_PDL", "1")
     else:

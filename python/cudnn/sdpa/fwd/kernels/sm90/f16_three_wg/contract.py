@@ -10,6 +10,9 @@ NAME = "sdpa_fwd_sm90_f16_three_wg"
 TEMPLATE_NAME = "prefill_d512_f16"
 KERNEL_FILE = "sm90/f16_three_wg/kernel.py"
 LEGACY_ROW = "sdpa_fwd_prefill_sm90"
+# A bounded dense plan (shape overrides) may split KV; its partials and combine follow the live (B, S_q)
+# (the kernel's PREPARED_SPLIT_LIVE_S_Q), so its split serves a run shorter than the declaration.
+BOUNDED_SPLIT = True
 
 
 def in_domain(facts):

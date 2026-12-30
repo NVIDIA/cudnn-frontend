@@ -30,11 +30,11 @@ PAGED_D128_CCS = ((10, 0), (10, 3), (10, 7))
 CLUSTER_REDUCE_WIDTH_STEP = 32
 
 
-def cluster_reduce_decline(*, device_cc, d_shape, split_kv, d_v=None, thd=False, has_sink=False, stats_log2=False, half_o=True, has_amax=False, q_tile=16):
+def cluster_reduce_decline(*, device_cc, d_shape, split_kv, d_v=None, thd=False, has_sink=False, stats_log2=False, half_o=True, has_amax=False):
     """Why ``CLUSTER_K_REDUCE=1`` is not served for this FP8 swap-AB plan, or None.
 
     The one statement of the form's domain, read by the engine row (:func:`mismatch`) and the standalone adapter's support
-    check. ``half_o`` says whether O is stored in a half type; ``q_tile`` is the plan's MMA columns (:func:`d128_tile`). Every
+    check. ``half_o`` says whether O is stored in a half type. Every tile (:func:`d128_tile`) serves the form; every
     token unit of a head group folds its own cluster, and the form keeps the plan's programmatic-dependent launch. A graph
     outside it keeps its two-launch and unsplit plans."""
     lo, hi = CLUSTER_REDUCE_SPLITS
@@ -46,8 +46,6 @@ def cluster_reduce_decline(*, device_cc, d_shape, split_kv, d_v=None, thd=False,
         return f"CLUSTER_K_REDUCE=1 needs {lo} to {hi} KV chunks (SPLIT_KV) in one thread-block cluster"
     if d_v is not None and d_v % CLUSTER_REDUCE_WIDTH_STEP:
         return f"CLUSTER_K_REDUCE=1 is implemented for head widths that are multiples of {CLUSTER_REDUCE_WIDTH_STEP}"
-    if q_tile == 64:
-        return "CLUSTER_K_REDUCE=1 is not served by the 64-row decode body; the separate reduction pass folds its splits"
     if thd or has_sink or stats_log2 or not half_o or has_amax:
         return "CLUSTER_K_REDUCE=1 does not carry a sink, base-2 Stats, ragged queries, an FP8 output or Amax; " "the separate reduction pass folds those"
     return None
@@ -73,6 +71,8 @@ class Geometry:
     pdl_release_ctas: int = 0
     # CTAs per SM the 32-column unit is built for (d128_wide_resident_ctas; 0 = the tile's default).
     resident_ctas: int = 0
+    # The 64-row body's CTAs are persistent (persist_fields).
+    persist: bool = False
 
     def canonical_knobs(self, knobs):
         return replace(
@@ -96,6 +96,7 @@ class Geometry:
             decode_live_columns=self.live_columns,
             decode_pdl_release_ctas=self.pdl_release_ctas,
             decode_resident_ctas=self.resident_ctas,
+            decode_persist=int(self.persist),
         )
         return TemplateParamsDecode(**values)
 
@@ -267,7 +268,6 @@ def unit_mismatch(facts, knobs):
             stats_log2=facts.has_stats_log2,
             half_o=facts.dtype_o in (data_type.HALF, data_type.BFLOAT16),
             has_amax=facts.amax_o_t is not None,
-            q_tile=(_unit_columns(facts, knobs) or (16,))[0],
         )
     return None
 
@@ -291,3 +291,25 @@ def pdl_fields(facts, knobs, live_columns: int) -> dict:
 
 
 PDL_WIDE_KEYS = 2048
+
+
+# The 64-row body persists when its grid runs more than PERSIST_WAVES waves of one-CTA-per-SM units, each of at most
+# PERSIST_MAX_TILES KV tiles.
+PERSIST_WAVES = 2
+PERSIST_MAX_TILES = 16
+
+
+def persist_fields(facts, knobs, geometry) -> dict:
+    """Whether the 64-row body's CTAs are persistent: each runs its launch unit, then the units cluster launch control hands it,
+    so the next unit's loads overlap the current unit's epilogue and no CTA is relaunched. The body holds one CTA per SM, so
+    this pays when the grid runs more than PERSIST_WAVES waves of the device's SMs and each unit is short (at most
+    PERSIST_MAX_TILES KV tiles of the declared length). The cluster-launch-control path costs every launch, whether or not it
+    requests a unit, so other grids, the in-launch reduction (whose cluster runs its launch unit only) and the 16- and 32-column
+    tiles build without it."""
+    if geometry.decode_q_tile != 64 or knobs.cluster_reduce or not facts.device_sm_count:
+        return dict(persist=False)
+    split = knobs.split_kv or 1
+    group = facts.h_q // facts.h_kv if knobs.pack_gqa else 1
+    ctas = d128_launch_units(facts.b, facts.h_q, group, facts.s_q, geometry.decode_q_tile) * split
+    unit_tiles = -(-facts.s_kv // (split * 128))
+    return dict(persist=ctas > PERSIST_WAVES * facts.device_sm_count and unit_tiles <= PERSIST_MAX_TILES)
