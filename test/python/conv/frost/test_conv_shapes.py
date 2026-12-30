@@ -110,6 +110,14 @@ _SHAPE_CASES = (
         (32, 64, 3, 1, 1),
         dilation=(8, 1, 1),
     ),
+    ConvCase(
+        "im2col-max-filter-offset",
+        (1, 64, 40, 2, 2),
+        (64, 64, 2, 1, 1),
+        pre_padding=(15, 0, 0),
+        post_padding=(15, 0, 0),
+        dilation=(31, 1, 1),
+    ),
 ) + _geometry_cases()
 
 
@@ -142,6 +150,7 @@ def test_shape_cases_obey_frost_alignment_and_geometry_contract() -> None:
         assert all(value > 0 for value in case.dilation)
         assert all(value > 0 for value in _output_spatial(case))
         for filter_extent, lower_pad, upper_pad, dilation in zip(case.weight_shape[2:], case.pre_padding, case.post_padding, case.dilation):
+            assert (filter_extent - 1) * dilation <= 31
             assert -16 <= -lower_pad <= 15
             assert -16 <= upper_pad - (filter_extent - 1) * dilation <= 15
 
@@ -227,3 +236,26 @@ def test_frost_conv_rejects_narrow_channel_rows(dtype, channels: int, multiple: 
     graph.validate()
     with pytest.raises(NotImplementedError, match=f"input channels to be a multiple of {multiple} .*got {c}"):
         FrostConvFpropEngine().check_support(graph)
+
+
+@requires_dense_frost_conv_sm
+@pytest.mark.parametrize("axis", range(3), ids=["depth", "height", "width"])
+def test_frost_conv_rejects_filter_offset_32(monkeypatch, axis):
+    """Both window corners fit at -16, but the tap offset needs six bits."""
+    from cudnn.conv.frost.fprop_engine import FrostConvFpropEngine
+    from cudnn.engines.engine_ids import FROST_CONV_FPROP_ID_BASE
+
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    image = graph.tensor_like(make_input((1, 64, 4, 4, 4), torch.bfloat16, 11))
+    weight = graph.tensor_like(make_input((64, 64, 3, 3, 3), torch.bfloat16, 31))
+    padding = tuple(16 if i == axis else 1 for i in range(3))
+    output = graph.conv_fprop(image, weight, pre_padding=padding, post_padding=padding, stride=(1, 1, 1), dilation=padding)
+    output.set_output(True).set_data_type(cudnn.data_type.BFLOAT16).set_dim(image.dim).set_stride(image.stride)
+    graph.validate()
+    graph.build_operation_graph()
+    with pytest.raises(NotImplementedError, match="dilated filter offsets"):
+        FrostConvFpropEngine().check_support(graph)
+    graph.create_execution_plan(FROST_CONV_FPROP_ID_BASE, None)
+    with pytest.raises(NotImplementedError, match="dilated filter offsets"):
+        graph.build_plan_at_index(0)

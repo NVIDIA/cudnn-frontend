@@ -102,6 +102,7 @@ def _check_3d_conv_geometry(
     output_shape = _expected_output_shape(image.dim, weight.dim, pre_padding, post_padding, stride, dilation)
     if any(extent <= 0 for extent in output_shape):
         raise NotImplementedError(f"{owner}: convolution parameters produce invalid output shape {output_shape}")
+    _check_filter_offset_limit(owner, weight, dilation)
     return output_shape
 
 
