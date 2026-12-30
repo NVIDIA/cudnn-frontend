@@ -270,16 +270,20 @@ def _sm100_window_decode_partial_pack(row: str, facts) -> bool:
 
 
 def _sm100_window_decode_swap_ab(row: str, facts) -> bool:
-    """cc 10.0 windowed single-row paged D128 decode with at most eight live rows (G <= 8): the swap-AB tile runs it, a different
-    plan family from the single-Q tile's larger groups, so it keys apart."""
+    """cc 10.0 windowed single-row D128 decode on the swap-AB tile's eight-row body (the heuristics' own eligibility: paged, padded
+    Q, G <= 8), the family sm100_window_decode_famkey_20261229 timed apart from the single-Q tile. G = 16 rides the 16-row swap-AB
+    body but was timed in the single-Q class and stays there."""
+    from cudnn.sdpa.fwd import heuristics
+
+    group = facts.h_q // max(1, facts.h_kv)
     return (
         row == "sdpa_fwd_prefill_sm100"
         and tuple(facts.device_cc or ()) == (10, 0)
         and facts.s_q == 1
         and facts.window_left is not None
-        and bool(facts.has_paged_kv)
         and (facts.d_qk, facts.d_v) == (128, 128)
-        and facts.h_q // max(1, facts.h_kv) <= 8
+        and group <= 8
+        and heuristics.sm100_d128_paged_swap_ab(facts, 1, group, 1) > 0
     )
 
 
@@ -1141,6 +1145,8 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # sides (changed-cell geomean 0.886 / 0.928).
     # sm100_q1_paged_untimed_v5_20261228: its 172 holdout cells timed in f16 (same board and backend) passed the same bar on all six class sides
     # (changed-cell geomean 0.163-0.586, net time saved > 0).
+    # sm100_window_decode_famkey_20261229: its 144 holdout cells timed in f16 (B200, cuDNN 9.24.0.43 and 9.30.0.39) passed the bf16 rules'
+    # bar on both swap-AB class sides (changed-cell geomean 0.843-0.874 / 0.796-0.801, worst 1.083).
     ("sdpa_fwd_prefill_sm100", "f16"): (
         "bf16",
         frozenset(
@@ -1162,6 +1168,7 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm100_q1_paged_d64_wide_group_v3_20261227",
                 "sm100_q1_paged_untimed_v5_20261228",
                 "sm100_swa_prefill_20261031",
+                "sm100_window_decode_famkey_20261229",
                 "sm100_window_decode_v2_20261121",
                 "sm103_swa_prefill_20261031",
             }
