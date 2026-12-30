@@ -1143,9 +1143,10 @@ SDPA_backward_attributes::verify_sdpa_backward_support_surface_for_implementatio
                 "the requested I/O data type is not supported by the unified implementation.");
 
             // Padded (per-batch sequence lengths, cu_seqlens) and ragged (THD) layouts reach the unified engine on
-            // SM80, SM90, SM100 and SM107.
+            // SM8x, SM9x, SM10x and SM12x.
             int32_t const unified_sm_major = context.get_sm_version() / 10;
-            bool const unified_layouts_ok  = unified_sm_major == 10 || unified_sm_major == 9 || unified_sm_major == 8;
+            bool const unified_layouts_ok =
+                unified_sm_major == 12 || unified_sm_major == 10 || unified_sm_major == 9 || unified_sm_major == 8;
             std::unordered_set<SDPA_backward_attributes::input_names> allowed_input_names{input_names::Q,
                                                                                           input_names::K,
                                                                                           input_names::V,
