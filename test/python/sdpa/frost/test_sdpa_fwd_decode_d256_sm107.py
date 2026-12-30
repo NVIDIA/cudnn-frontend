@@ -358,7 +358,6 @@ def test_sm107_decode_body_matches_the_sm100_body():
                 'BI_CPC = int(getattr(CFG, "BI_CPC", 1))',
                 'BI_PERSIST = bool(getattr(CFG, "BI_PERSIST", 0))',
                 "BI_MULTI = BI and SPLIT_KV > 1 and (BI_CPC > 1 or BI_PERSIST)",
-                'BI_PERSIST_CTAS = int(getattr(CFG, "BI_PERSIST_CTAS", 0))',
             )
         ): "",
         # The class's in-launch fold bound, read only by cluster_combine_supported.
@@ -850,7 +849,7 @@ def test_sm107_decode_ring_waits_take_the_module_spin_constant():
     body runs, until this tile's own A/B), is defined exactly once, and every per-KV-iteration
     RING wait -- the TMA warp's three kv_empty waits, the MMA warp's kv_full x3 / s_empty x2 /
     p_full, the softmax warps' s_full and in-loop bmm2_done: 11 sites -- passes it, while the
-    three one-shot waits (q_full, the epilogue's last bmm2_done, tmem_dealloc) keep the default."""
+    one-shot waits (q_full, the epilogue's last bmm2_done, tmem_dealloc, the TMA warp's exit drain of kv_empty) keep the default."""
     mod = _load(decode_q_tile=16, seq_kv_lens_present=True)
     assert mod.SPIN_RING_WAITS is False
     code = _code_lines(Path(mod.__file__).read_text(encoding="utf-8"))
@@ -860,7 +859,7 @@ def test_sm107_decode_ring_waits_take_the_module_spin_constant():
     spun = sorted(t for t, args in sites if "spin=SPIN_RING_WAITS" in args)
     idle = sorted(t for t, args in sites if "spin=SPIN_RING_WAITS" not in args)
     assert spun == sorted(["mb_kv_empty"] * 3 + ["mb_kv_full"] * 3 + ["mb_s_empty"] * 2 + ["mb_p_full", "mb_s_full", "mb_bmm2_done"]), spun
-    assert idle == ["mb_bmm2_done", "mb_q_full", "mb_tmem_dealloc"], idle
+    assert idle == ["mb_bmm2_done", "mb_kv_empty", "mb_q_full", "mb_tmem_dealloc"], idle
     assert code.count("spin=") == 11, "a spin= outside a .wait( call"
 
 

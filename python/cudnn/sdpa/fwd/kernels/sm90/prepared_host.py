@@ -49,6 +49,7 @@ def host(
     sf_v_ptr: Optional[cute.Pointer],
     sf_k_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]],
     sf_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]],
+    attn_scale_ptr: Optional[cute.Pointer],
     kernel: cutlass.Constexpr,
     d_qk: cutlass.Constexpr[int],
     d_v: cutlass.Constexpr[int],
@@ -64,7 +65,9 @@ def host(
 
     ``o_scale`` is the V descale of a three-warpgroup FP8 K/V plan compiled with it (the binders find it by name), None
     in every other plan. ``sf_k_ptr`` .. ``sf_v_strides`` are a ``kv_scale_th`` plan's FP32 per-key K / V scales (K / V's
-    dims with D -> 1, strides in (batch-or-page, row, head) order), None in every other plan.
+    dims with D -> 1, strides in (batch-or-page, row, head) order), None in every other plan. ``attn_scale_ptr`` is a
+    device-scale plan's FP32 one-element attn_scale, read by the kernel at launch (``scale_softmax`` is then 1); None in
+    every other plan.
 
     ``split_partials`` (THD split only): O/Stats are the compact partial slabs, Stats at the
     given ``lse_strides``, both ``problem_size``'s packed capacity long.
@@ -107,13 +110,14 @@ def host(
         n_pages,
     )
     tail = (d_qk, d_v, lse_head_major, stream, None, split_partials)
+    sf = (sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides)
     if cutlass.const_expr(kernel_shared is None):
-        _launch(*args, kernel, *tail, o_scale=o_scale, sf=(sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides))
+        _launch(*args, kernel, *tail, o_scale=o_scale, sf=sf, attn_scale_ptr=attn_scale_ptr)
     else:
         if _v_aliases_k(k_ptr, v_ptr, k_strides, v_strides, block_table_ptr, block_table_v_ptr, table_strides, table_v_strides):
-            _launch(*args, kernel_shared, *tail, o_scale=o_scale, sf=(sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides))
+            _launch(*args, kernel_shared, *tail, o_scale=o_scale, sf=sf, attn_scale_ptr=attn_scale_ptr)
         else:
-            _launch(*args, kernel, *tail, o_scale=o_scale, sf=(sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides))
+            _launch(*args, kernel, *tail, o_scale=o_scale, sf=sf, attn_scale_ptr=attn_scale_ptr)
 
 
 def _v_aliases_k(k_ptr, v_ptr, k_strides, v_strides, block_table_ptr, block_table_v_ptr, table_strides, table_v_strides):
@@ -453,6 +457,7 @@ def _launch(
     sf=None,
     fp8=None,
     dense_max=None,
+    attn_scale_ptr=None,
 ):
     """Build the kernel's views and launch it; traced inside :func:`host`, :func:`host_bias`, :func:`host_scores` or
     :func:`host_fp8` (``fp8``: the kernel's per-tensor scale tensors)."""
@@ -535,6 +540,8 @@ def _launch(
                 offsets[port] = cute.make_tensor(thd_origin_ptrs[port], cute.make_layout((n_batch + 1,), stride=(1,)))
     if dynamic_thd:
         th["thd_schedule"] = (live_b, n_thd_units)
+    if cutlass.const_expr(attn_scale_ptr is not None):
+        th["attn_scale"] = cute.make_tensor(attn_scale_ptr, cute.make_layout((1,), stride=(1,)))
     if cutlass.const_expr(kernel.page_size > 0):
         table_shape = (kernel.b, (kernel.s_kv + kernel.page_size - 1) // kernel.page_size)
         table = cute.make_tensor(block_table_ptr, cute.make_layout(table_shape, stride=table_strides))
@@ -642,6 +649,7 @@ def compile_host(
     fp8_out=None,
     has_amax=False,
     kernel_shared=None,
+    device_scale=False,
 ):
     """Compile/cache the pointer ABI with Int64 strides and an explicit CUDA stream.
 
@@ -652,7 +660,8 @@ def compile_host(
     then names the Stats-layout reference slot. ``kv_dtype`` (appended) types the K/V pointers of an FP8 K/V tile, whose
     :func:`host` slot ``o_scale`` is live exactly when the kernel applies it. ``fp8_out`` (appended) is O's element type
     on a per-tensor FP8 tile (``dtype`` then types Q / K / V), which compiles :func:`host_fp8` with ``has_amax``.
-    ``kernel_shared`` (appended) is :func:`host`'s shared-K/V tile, dispatched per call."""
+    ``kernel_shared`` (appended) is :func:`host`'s shared-K/V tile, dispatched per call. ``device_scale`` (appended) types
+    the ``attn_scale_ptr`` slot of :func:`host` and the THD split host as an FP32 pointer (else None)."""
 
     def ptr(dtype, align=16):
         """Describe a pointer argument for tracing; no device allocation is made."""
@@ -682,6 +691,8 @@ def compile_host(
         raise ValueError("SM90 per-tensor FP8: a dense tile without bias, split or score outputs")
     if kernel_shared is not None and (fp8 or thd_split or bias_dtype is not None or scores is not None):
         raise ValueError("SM90 shared K/V: the plain pointer host only")
+    if device_scale and (fp8 or bias_dtype is not None or scores is not None):
+        raise ValueError("SM90 device attn_scale: the plain pointer host or the THD split host only")
     if fp8:
         entry = host_fp8
     else:
@@ -740,6 +751,7 @@ def compile_host(
             if bias_dtype is None and scores is None and not fp8
             else ()
         ),
+        *((ptr(cutlass.Float32, 4) if device_scale else None,) if bias_dtype is None and scores is None and not fp8 else ()),
         kernel,
         d_qk,
         d_v,

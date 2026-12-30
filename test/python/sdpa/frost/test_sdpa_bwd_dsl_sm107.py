@@ -4370,3 +4370,362 @@ def test_runtime_attn_scale_on_the_sm107_lane(case):
     import test_sdpa_runtime_attn_scale as runtime_scale
 
     runtime_scale.test_runtime_scale_changes_between_executes(*case)
+
+
+def _sm107_layout_fixture(
+    *,
+    b=3,
+    hq=8,
+    hkv=2,
+    s=320,
+    dqk=256,
+    dv=256,
+    dtype=cudnn.data_type.BFLOAT16,
+    out_dtype=None,
+    is_fp8=False,
+    is_mxfp8=False,
+    thd=False,
+    padded_port=None,
+    row_pad=0,
+    head_pad=0,
+    batch_pad=0,
+    token_pad=0,
+    wildcard_axis=None,
+):
+    """Build matched ``(SdpaGraphFacts, adapter_kwargs)`` for SM107 dense/THD layout admission parity checks."""
+    from cudnn.api_base import TensorDesc
+    from cudnn.sdpa import graph_analyzer as ga
+
+    out_dtype = dtype if out_dtype is None else out_dtype
+    dt_map = {cudnn.data_type.BFLOAT16: torch.bfloat16, cudnn.data_type.HALF: torch.float16, cudnn.data_type.FP8_E4M3: torch.float8_e4m3fn}
+    torch_dt, torch_out = dt_map[dtype], dt_map[out_dtype]
+
+    def _stub(dim, stride, dt, ro=None):
+        return types.SimpleNamespace(get_dim=lambda: dim, get_stride=lambda: stride, get_data_type=lambda: dt, ragged_offset=ro)
+
+    def _desc(name, dim, stride, dt):
+        return TensorDesc(dtype=dt, shape=dim, stride=stride, stride_order=(3, 1, 2, 0), device=torch.device("cpu"), name=name)
+
+    def _stride(dim, name):
+        _, hh, ss, dd = dim
+        hs = dd + (row_pad if name == padded_port else 0)
+        ts = hh * hs + (head_pad + token_pad if name == padded_port else 0)
+        bs = ss * ts + (batch_pad if name == padded_port else 0)
+        st = [bs, hs, ts, 1]
+        if wildcard_axis is not None:
+            idx = {"b": 0, "h": 1}[wildcard_axis]
+            if dim[idx] == 1:
+                st[idx] = 0 if idx != 0 else 17
+        return tuple(st)
+
+    port_defs = [
+        ("q", (b, hq, s, dqk), dtype, torch_dt),
+        ("k", (b, hkv, s, dqk), dtype, torch_dt),
+        ("v", (b, hkv, s, dv), dtype, torch_dt),
+        ("o", (b, hq, s, dv), out_dtype if is_mxfp8 else dtype, torch_out if is_mxfp8 else torch_dt),
+        ("dO", (b, hq, s, dv), dtype, torch_dt),
+        ("dQ", (b, hq, s, dqk), out_dtype, torch_out),
+        ("dK", (b, hkv, s, dqk), out_dtype, torch_out),
+        ("dV", (b, hkv, s, dv), out_dtype, torch_out),
+    ]
+    if is_mxfp8:
+        port_defs += [
+            ("q_T", (b, hq, s, dqk), dtype, torch_dt),
+            ("k_T", (b, hkv, s, dqk), dtype, torch_dt),
+            ("dO_T", (b, hq, s, dv), dtype, torch_dt),
+            ("dO_f16", (b, hq, s, dv), out_dtype, torch_out),
+        ]
+    ports = tuple((name, dim, _stride(dim, name)) for name, dim, _, _ in port_defs)
+    ro_stub = _stub((b + 1, 1, 1, 1), (1, 1, 1, 1), cudnn.data_type.INT64) if thd else None
+    stats_stride = (s * hq, 1, hq, 1) if thd else (hq * s, s, 1, 1)
+    facts = ga.SdpaGraphFacts(
+        is_backward=True,
+        device_cc=_RUBIN_CC,
+        b=b,
+        h_q=hq,
+        h_kv=hkv,
+        s_q=s,
+        s_kv=s,
+        d_qk=dqk,
+        d_v=dv,
+        dtype=dtype,
+        dtype_o=out_dtype,
+        is_fp8=is_fp8,
+        is_mxfp8=is_mxfp8,
+        uniform_dtype=True,
+        uniform_out_dtype=True,
+        bshd_layout=all(ga.bshd_layout_ok(dim, st) for _, dim, st in ports),
+        dense_layout=all(ga.dense_layout_ok(dim, st) for _, dim, st in ports),
+        port_layouts=ports,
+        stats_t=_stub((b, hq, s, 1), stats_stride, cudnn.data_type.FLOAT, ro=ro_stub),
+        thd=thd,
+        padded=thd,
+        max_total_seq_len_q=(b * s if thd else None),
+        max_total_seq_len_kv=(b * s if thd else None),
+        scale=dqk**-0.5,
+    )
+
+    by_name = {name: _desc(name, dim, st, torch_t) for (name, dim, _, torch_t), (_, _, st) in zip(port_defs, ports)}
+    kwargs = {f"sample_{name.lower()}": by_name[name] for name in ("q", "k", "v", "o", "dO", "dQ", "dK", "dV")}
+    kwargs.update(
+        sample_stats=_desc("stats", (b, hq, s, 1), stats_stride, torch.float32),
+        scale_softmax=dqk**-0.5,
+        thd=thd,
+        max_total_seq_len_q=(b * s if thd else None),
+        max_total_seq_len_kv=(b * s if thd else None),
+        thd_stats_token_major=thd,
+    )
+    if is_mxfp8:
+        ceil_s, groups = -(-s // 128) * 128, -(-(-(-dqk // 32)) // 4) * 4
+        kwargs.update(sample_q_T=by_name["q_T"], sample_k_T=by_name["k_T"], sample_do_T=by_name["dO_T"], sample_do_f16=by_name["dO_f16"])
+        kwargs.update(
+            {
+                f"sample_{sf_name}": TensorDesc(
+                    dtype=torch.uint8, shape=sf_dim, stride=(1, 1, 1, 1), stride_order=(0, 1, 2, 3), device=torch.device("cpu"), name=sf_name
+                )
+                for sf_name, sf_dim in (
+                    ("sf_q", (b, hq, ceil_s, groups)),
+                    ("sf_do", (b, hq, ceil_s, groups)),
+                    ("sf_k", (b, hkv, ceil_s, groups)),
+                    ("sf_v", (b, hkv, ceil_s, groups)),
+                    ("sf_q_T", (b, hq, groups, ceil_s)),
+                    ("sf_do_T", (b, hq, groups, ceil_s)),
+                    ("sf_k_T", (b, hkv, groups, ceil_s)),
+                )
+            }
+        )
+    return facts, kwargs
+
+
+def _sm107_layout_adapter(engine_name):
+    from cudnn.sdpa.bwd.kernels.sm100.d256_f16_2x2.host import SdpaBwdDslSm107D192TwoByTwo, SdpaBwdDslSm107D256TwoByTwo
+    from cudnn.sdpa.bwd.kernels.sm107.d256_f16_4x1.host import SdpaBwdDslSm107D256FourByOne
+    from cudnn.sdpa.bwd.kernels.sm107.d256_fp8.host import SdpaBwdDslSm107Fp8
+    from cudnn.sdpa.bwd.kernels.sm107.d256_mxfp8.host import SdpaBwdDslSm107Mxfp8
+    from cudnn.sdpa.bwd.kernels.sm107.d512_f16_2x2.host import SdpaBwdDslSm107D512
+
+    return {
+        "sdpa_bwd_sm107_d256_f16_4x1": SdpaBwdDslSm107D256FourByOne,
+        "sdpa_bwd_sm107_d256_f16_2x2": SdpaBwdDslSm107D256TwoByTwo,
+        "sdpa_bwd_sm107_d192": SdpaBwdDslSm107D192TwoByTwo,
+        "sdpa_bwd_sm107_fp8": SdpaBwdDslSm107Fp8,
+        "sdpa_bwd_sm107_mxfp8": SdpaBwdDslSm107Mxfp8,
+        "sdpa_bwd_sm107_d512": SdpaBwdDslSm107D512,
+    }[engine_name]
+
+
+def _patch_rubin_device(monkeypatch):
+    from cudnn.frost import device as fdev
+    from cudnn.sdpa.bwd import prepared_sm107
+
+    monkeypatch.setattr(prepared_sm107, "_sm", lambda api: 107)
+    monkeypatch.setattr(fdev, "resolve_device", lambda dev: 0)
+    monkeypatch.setattr(fdev, "compute_capability", lambda dev: _RUBIN_CC)
+
+
+_FP8 = dict(dtype=cudnn.data_type.FP8_E4M3, out_dtype=cudnn.data_type.BFLOAT16)
+_D192 = dict(dqk=192, dv=128)
+_D512 = dict(b=2, hq=4, hkv=4, s=256, dqk=512, dv=512)
+_SM107_LAYOUT_ROWS = [
+    ("sdpa_bwd_sm107_d256_f16_4x1", {}),
+    ("sdpa_bwd_sm107_d256_f16_2x2", {}),
+    ("sdpa_bwd_sm107_d192", _D192),
+    ("sdpa_bwd_sm107_fp8", dict(_FP8, is_fp8=True)),
+    ("sdpa_bwd_sm107_mxfp8", dict(_FP8, is_mxfp8=True)),
+]
+
+
+def _check_sm107_layout(engine_name, extra, reason_match):
+    """Assert mismatch() and check_support() agree on one fixture; reason_match is None when accepted."""
+    from cudnn.sdpa.bwd import engines
+
+    facts, kwargs = _sm107_layout_fixture(**extra)
+    reason = engines.mismatch(_spec(engine_name).capabilities, facts)
+    api = _sm107_layout_adapter(engine_name)(**kwargs)
+    if reason_match is None:
+        assert reason is None, reason
+        assert api.check_support()
+        return
+    assert reason is not None and re.search(reason_match, reason), reason
+    with pytest.raises(ValueError, match=reason_match):
+        api.check_support()
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("pad", [dict(row_pad=8), dict(batch_pad=8)], ids=["row_pad", "batch_pad"])
+@pytest.mark.parametrize(
+    "engine_name,extra,port",
+    [(e, x, p) for e, x in _SM107_LAYOUT_ROWS if e != "sdpa_bwd_sm107_d192" for p in ("q", "dQ", "dK", "dV")]
+    + [("sdpa_bwd_sm107_mxfp8", dict(_FP8, is_mxfp8=True), p) for p in ("q_T", "k_T", "dO_T", "dO_f16")],
+)
+def test_sm107_dense_padded_port_declined_at_admission(engine_name, extra, port, pad, monkeypatch):
+    _patch_rubin_device(monkeypatch)
+    _check_sm107_layout(engine_name, dict(extra, padded_port=port, **pad), f"{port}.*(compact )?BSHD")
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize(
+    "extra,reason_match",
+    [
+        (dict(_D192), None),
+        (dict(_D192, padded_port="dQ", batch_pad=8), None),
+        (dict(_D192, padded_port="dQ", batch_pad=4), "dQ.*BSHD"),
+        (dict(_D192, padded_port="dQ", row_pad=8), "dQ.*BSHD"),
+        (dict(_D192, padded_port="dQ", head_pad=192), "dQ.*BSHD"),
+    ],
+    ids=["compact", "batch-pad-aligned", "batch-pad-misaligned", "row-pad", "head-pad"],
+)
+def test_sm107_d192_batch_padding_admission(extra, reason_match, monkeypatch):
+    _patch_rubin_device(monkeypatch)
+    _check_sm107_layout("sdpa_bwd_sm107_d192", extra, reason_match)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("row_pad,reason_match", [(0, None), (8, None), (1, "dq.*16-byte")], ids=["compact", "aligned-pad", "unaligned-pad"])
+def test_sm107_d512_pitch_admission(row_pad, reason_match, monkeypatch):
+    _patch_rubin_device(monkeypatch)
+    _check_sm107_layout("sdpa_bwd_sm107_d512", dict(_D512, padded_port="dQ", row_pad=row_pad), reason_match)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("wildcard_axis,shape", [("b", dict(b=1)), ("h", dict(hq=1, hkv=1))])
+@pytest.mark.parametrize("engine_name,extra", _SM107_LAYOUT_ROWS)
+def test_sm107_dense_singleton_wildcard_strides_accepted(engine_name, extra, wildcard_axis, shape, monkeypatch):
+    _patch_rubin_device(monkeypatch)
+    _check_sm107_layout(engine_name, dict(extra, wildcard_axis=wildcard_axis, **shape), None)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("engine_name,extra", [(e, x) for e, x in _SM107_LAYOUT_ROWS if e != "sdpa_bwd_sm107_d256_f16_2x2"] + [("sdpa_bwd_sm107_d512", _D512)])
+def test_sm107_thd_padded_token_stride_still_accepted(engine_name, extra, monkeypatch):
+    _patch_rubin_device(monkeypatch)
+    _check_sm107_layout(engine_name, dict(extra, thd=True, padded_port="dQ", token_pad=8), None)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("pad", [dict(row_pad=8), dict(batch_pad=8)], ids=["row_pad", "batch_pad"])
+def test_sm107_generic_row_declines_padded_dense_q(pad, monkeypatch):
+    from cudnn.sdpa.bwd import engines
+
+    _patch_rubin_device(monkeypatch)
+    facts, _ = _sm107_layout_fixture(padded_port="q", **pad)
+    reason = engines.mismatch(_spec("sdpa_bwd_sm107").capabilities, facts)
+    assert reason is not None and "q" in reason and "compact BSHD" in reason, reason
+
+
+# --------------------------------------------------------------------------- head-subgroup chunking (native 4x1 BF16 dense)
+
+
+@pytest.mark.cpu_only_test
+def test_sm107_head_subgroup_rule_is_scoped_and_workspace_is_honest(monkeypatch):
+    from cudnn.sdpa.bwd import api_dsl_sm107 as sm107, prepared_sm107 as prepared
+    from cudnn.sdpa.bwd.kernels.sm100.d256_f16_2x2.host import SdpaBwdDslSm107D256TwoByTwo
+    from cudnn.sdpa.bwd.kernels.sm107.d256_f16_4x1.host import SdpaBwdDslSm107D256FourByOne
+
+    def plan(sequence=131072, **kwargs):
+        return _adapter(SdpaBwdDslSm107D256FourByOne, b=4, hq=8, hkv=2, sq=sequence, skv=sequence, **kwargs)
+
+    for cc in (107, 108, 109):
+        monkeypatch.setattr(prepared, "_sm", lambda _api, value=cc: value)
+        candidate = plan()
+        assert (candidate._b_chunk, candidate._qh_chunk) == (1, 1)
+        with monkeypatch.context() as old:
+            old.setattr(SdpaBwdDslSm107D256FourByOne, "_allow_head_subgroups", lambda _api: False)
+            baseline = plan()
+            baseline_workspace = baseline.scratch_workspace_bytes()
+        assert (baseline._b_chunk, baseline._qh_chunk) == (1, 4)
+        assert baseline_workspace - candidate.scratch_workspace_bytes() == 96 * 2**30
+
+        # 96:1 MQA at S=8192 splits to 48-head chunks under the 8 GiB budget (-6 GiB dS workspace).
+        mqa = _adapter(SdpaBwdDslSm107D256FourByOne, b=1, hq=96, hkv=1, sq=8192, skv=8192)
+        with monkeypatch.context() as old:
+            old.setattr(SdpaBwdDslSm107D256FourByOne, "_allow_head_subgroups", lambda _api: False)
+            mqa_base = _adapter(SdpaBwdDslSm107D256FourByOne, b=1, hq=96, hkv=1, sq=8192, skv=8192)
+            mqa_base_ws = mqa_base.scratch_workspace_bytes()
+        assert (mqa._b_chunk, mqa._qh_chunk) == (1, 48)
+        assert (mqa_base._b_chunk, mqa_base._qh_chunk) == (1, 96)
+        assert mqa_base_ws - mqa.scratch_workspace_bytes() == 6 * 2**30
+
+        for sequence in (2048, 4096, 8192, 16384, 32768):
+            api = plan(sequence)
+            with monkeypatch.context() as old:
+                old.setattr(SdpaBwdDslSm107D256FourByOne, "_allow_head_subgroups", lambda _api: False)
+                original = plan(sequence)
+            assert (api._b_chunk, api._qh_chunk, api.scratch_workspace_bytes()) == (original._b_chunk, original._qh_chunk, original.scratch_workspace_bytes())
+        assert plan(dt=torch.float16)._qh_chunk == 4
+        with monkeypatch.context() as per_member:
+            per_member.setattr(sm107, "DQ_SINGLE_LAUNCH", False)
+            assert plan()._qh_chunk == 4
+        assert not plan(thd=True)._allow_head_subgroups()
+        assert not _adapter(sm107.SdpaBwdDslSm107, hq=8, hkv=2)._allow_head_subgroups()
+        assert not _adapter(SdpaBwdDslSm107D256TwoByTwo, hq=8, hkv=2)._allow_head_subgroups()
+    for cc in (90, 100, 103, 106, 110, 120):
+        monkeypatch.setattr(prepared, "_sm", lambda _api, value=cc: value)
+        assert plan()._qh_chunk == 4
+
+
+@requires_rubin
+@pytest.mark.parametrize("group,chunk", [(2, 1), (3, 1), (4, 1), (4, 2), (8, 1), (8, 2), (8, 4)], ids=["g2c1", "g3c1", "g4c1", "g4c2", "g8c1", "g8c2", "g8c4"])
+@pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
+def test_sm107_head_subgroups_match_full_group_gradients(monkeypatch, group, chunk, causal):
+    """Subgroup chunks match whole-group gradients bitwise under poisoned workspaces and repeated deterministic launches."""
+    from cudnn.sdpa.bwd import api_dsl_sm107 as sm107
+    from cudnn.sdpa.bwd.kernels.sm107.d256_f16_4x1.host import SdpaBwdDslSm107D256FourByOne
+
+    sq, skv = 256, 512
+    kwargs = dict(b=2, hq=2 * group, hkv=2, sq=sq, skv=skv, poison=float("nan"), ws_poison=0xBD, runs=2, use_deterministic_algorithm=True)
+    if causal:
+        kwargs.update(keep=_causal_keep(sq, skv), use_causal_mask=True)
+    original = _run(**kwargs).check()
+    seen = []
+    compile_plan = SdpaBwdDslSm107D256FourByOne.compile
+
+    def compile_and_record(api):
+        result = compile_plan(api)
+        seen.append((api._b_chunk, api._qh_chunk, api._dq_b_head_group))
+        return result
+
+    monkeypatch.setattr(SdpaBwdDslSm107D256FourByOne, "compile", compile_and_record)
+    monkeypatch.setattr(sm107, "_SM107_WS_BUDGET_BYTES", chunk * sq * skv * 2)
+    candidate = _run(**kwargs).check()
+    assert seen and set(seen) == {(1, chunk, group)}, seen
+    for a, b in zip(candidate.outs[0], candidate.outs[1]):
+        assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+    for reference, actual in zip(original.outs, candidate.outs):
+        for a, b in zip(reference, actual):
+            assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+
+
+@requires_rubin
+@pytest.mark.parametrize("case", list(_MASK_POISON_CASES), ids=list(_MASK_POISON_CASES))
+def test_sm107_head_subgroups_preserve_mask_and_tail_gradients(monkeypatch, case):
+    from cudnn.sdpa.bwd import api_dsl_sm107 as sm107
+
+    shape, kwargs, keep = _mask_case_kw(_MASK_POISON_CASES[case])
+    shape.update(hq=8, hkv=2)
+    original = _run(**shape, **kwargs, keep=keep, poison=float("nan"), ws_poison=0xBD).check()
+    sq_pad = (shape["sq"] + 127) // 128 * 128
+    skv_pad = (shape["skv"] + 255) // 256 * 256
+    monkeypatch.setattr(sm107, "_SM107_WS_BUDGET_BYTES", sq_pad * skv_pad * 2)
+    candidate = _run(**shape, **kwargs, keep=keep, poison=float("nan"), ws_poison=0xBD).check()
+    for reference, actual in zip(original.outs[0], candidate.outs[0]):
+        assert torch.equal(reference.view(torch.int16), actual.view(torch.int16))
+
+
+@requires_rubin
+def test_sm107_head_subgroups_rebind_stream_replay_and_launch_count(monkeypatch):
+    from collections import Counter
+    from cudnn.sdpa.bwd import api_dsl_sm107 as sm107
+
+    # Force one Q head per chunk at small storage sizes through the real chooser.
+    monkeypatch.setattr(sm107, "_SM107_WS_BUDGET_BYTES", 512 * 512 * 2)
+    test_prepared_sm107_rebind_stream_and_replay(torch.bfloat16, True)
+    case = _prepared_case(b=2, hq=8, hkv=2, sq=512, skv=512)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profile:
+        case.graph.execute(case.pack, case.workspace)
+        torch.cuda.synchronize()
+    kernels = Counter(e.name for e in profile.events() if e.device_type == torch.autograd.DeviceType.CUDA)
+    for pattern, expected in (("cudnn_kernel_cutlass__kernel", 16), ("bprop_matmul_bh_sm100_kernel", 32), ("dkv_reduce_kernel", 1)):
+        count = sum(n for name, n in kernels.items() if pattern in name)
+        assert count == expected, f"{pattern}: expected {expected}, observed {count}; {kernels}"
+    _check_prepared(case)

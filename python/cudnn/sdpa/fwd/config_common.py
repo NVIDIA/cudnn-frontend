@@ -391,7 +391,8 @@ class TemplateParams:
     # single-Q (D64 / D128) and D256 lookahead bodies; _validate_params refuses it elsewhere. 0 renders every record
     # byte-identically.
     batch_invariant: int = 0
-    # The batch-invariant D256 prefill's merged-O scratch: one slot per SM (the device's SM count); 0 elsewhere.
+    # 1 = a batch-invariant slotted merged-O placement (D128 2-Q, D256 lookahead); 0 elsewhere. The slot count is a launch
+    # argument, so the record stays the same across SM counts.
     bi_om_slots: int = 0
     # FP8 K/V's per-tensor V descale (APPENDED; the graph's descale_v): 1 = the host takes an FP32 ``o_scale`` that multiplies
     # O before its one rounding. Read by the SM100 half single-Q body over mixed FP8 K/V only; 0 renders every record
@@ -773,10 +774,13 @@ def rescale_threshold(dtype_qkv: int, *, fp8_p: bool = True) -> float:
     return 4.0 if dtype_qkv <= 1 else 8.0
 
 
-def decode_tile_packs_whole(b: int, h_kv: int, windowed: bool, sm_count: int) -> bool:
+def decode_tile_packs_whole(b: int, h_kv: int, windowed: bool, sm_count: int, s_q: int, d_qk: int, h_q: int) -> bool:
     """Whether the SM100 / SM103 half D128 decode tile packs a whole GQA group (else the divisor form, ``pack_g_divisor``).
     Every graph but a windowed launch below one wave (``b x h_kv < SM count``): there the window bounds a short walk and
-    the divisor form's more, narrower CTAs (their dead softmax warps skipped) lead."""
+    the divisor form's more, narrower CTAs lead. Exception: a D128 single-row launch with an even group packs whole, since
+    its divisor form streams each KV tile once per packed slice. An odd group's divisor form is unpacked and keeps it."""
+    if d_qk == 128 and s_q == 1 and (h_q // max(h_kv, 1)) % 2 == 0:
+        return True
     return not (windowed and b * h_kv < sm_count)
 
 

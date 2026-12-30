@@ -82,9 +82,11 @@ def query_tile(facts, knobs) -> int:
 
 def _packs(facts) -> bool:
     """The adapter's PackGQA rule for this placement (``api_dsl`` check_support, 128-row ``tile_m``): the D128 envelope
-    packs the whole group, except on a windowed launch below one wave, where it compiles the divisor form
+    packs the whole group, except on a windowed launch below one wave (single-row even groups excepted), where it compiles the divisor form
     (``decode_tile_packs_whole``); that form and D256 need a group sharing a factor with the tile, D64 one dividing it."""
-    if facts.d_qk == 128 and decode_tile_packs_whole(facts.b, facts.h_kv, facts.window_left is not None, facts.device_sm_count or 0):
+    if facts.d_qk == 128 and decode_tile_packs_whole(
+        facts.b, facts.h_kv, facts.window_left is not None, facts.device_sm_count or 0, facts.s_q, facts.d_qk, facts.h_q
+    ):
         return True
     return pack_gqa_supported(facts.h_q, facts.h_kv, 128, partial=facts.d_qk != 64)
 
@@ -167,7 +169,9 @@ class Geometry(D256Geometry):
     def configure_params(self, params):
         params = replace(params, batch_invariant=1)
         if self.head_dim != 256:
-            return replace(super().configure_params(params), decode_pdl_early_release=int(self.pdl_early_release), decode_bi_persist_ctas=self.persist_ctas)
+            return replace(
+                super().configure_params(params), decode_pdl_early_release=int(self.pdl_early_release), decode_bi_persist_ctas=int(self.persist_ctas > 0)
+            )
         from cudnn.sdpa.fwd.config_fp8_decode_common import TemplateParamsDecode
 
         # The native D256 width keeps the body's own Q and K/V streams; only the live-column softmax is the class's.
@@ -176,7 +180,7 @@ class Geometry(D256Geometry):
             decode_head_dim=256,
             decode_live_columns=self.live_columns,
             decode_pdl_early_release=int(self.pdl_early_release),
-            decode_bi_persist_ctas=self.persist_ctas,
+            decode_bi_persist_ctas=int(self.persist_ctas > 0),
         )
         return TemplateParamsDecode(**values)
 

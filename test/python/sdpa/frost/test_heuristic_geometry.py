@@ -310,15 +310,19 @@ def _short_q_thd(**kw):
 @pytest.mark.parametrize("d,h_q,h_kv", [(128, 32, 8), (128, 56, 8), (128, 32, 32), (64, 64, 8), (64, 16, 2)])
 @pytest.mark.parametrize("b,s_q,s_kv", [(1, 1, 8192), (2, 4, 4096), (64, 7, 32768), (8, 2, 1024), (2, 1, 300)])
 def test_short_q_nonpaged_thd_split_obeys_launch_budget(d, h_q, h_kv, b, s_q, s_kv):
-    """Native nonpaged THD at 1-7 query rows splits within the shared budget (two waves of CTAs, four KV tiles per split), and
+    """Native nonpaged THD at 1-7 query rows splits within the shared budget (two waves of CTAs, four KV tiles per split), or,
+    on a launch the budget cannot hold, in two halves: of at least the overfull minimum of KV tiles, or of a shorter GQA cache;
     the split set leads the row's sets on a plan the single-Q engine admits."""
     facts = _short_q_thd(b=b, h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=s_kv, d_qk=d, d_v=d)
     splits, packed = heur.nonpaged_thd_split_choice(SPEC.capabilities, facts)
     if splits == 1:
         return
     g = h_q // h_kv if packed else 1
-    assert facts.b * -(-s_q // (128 // g)) * (h_q // g) * splits <= 2 * facts.device_sm_count
-    assert -(-s_kv // 128) // splits >= 4
+    units = facts.b * -(-s_q // (128 // g)) * (h_q // g)
+    tiles = -(-s_kv // 128)
+    if units * splits > 2 * facts.device_sm_count or tiles // splits < 4:
+        assert splits == 2 and packed == (h_q > h_kv)
+        assert tiles // 2 >= heur.SM100_THD_SHORT_Q_OVERFULL_MIN_TILES or (h_q > h_kv and tiles >= 2)
     lead = heur._knob_sets(SPEC, facts)[0]
     assert (lead.cga, lead.split_kv, lead.pack_gqa) == (1, splits, packed)
     single_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
@@ -326,30 +330,83 @@ def test_short_q_nonpaged_thd_split_obeys_launch_budget(d, h_q, h_kv, b, s_q, s_
 
 
 @requires_dsl
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("d", [64, 128])
-def test_short_q_nonpaged_thd_split_serves_underfilled_long_cache(d):
+@pytest.mark.parametrize("h_q,h_kv", [(64, 8), (32, 32)])
+def test_short_q_nonpaged_thd_overfull_launch_halves_a_long_cache(d, h_q, h_kv, device_cc):
+    """A short-Q launch past the wave budget still halves a long cache (packed for GQA); a shorter cache stays unsplit for MHA
+    and D64 power-of-two groups."""
+    tiles = 2 * heur.SM100_THD_SHORT_Q_OVERFULL_MIN_TILES
+    long_kv = _short_q_thd(b=64, h_q=h_q, h_kv=h_kv, s_q=7, s_kv=128 * tiles, d_qk=d, d_v=d, device_cc=device_cc)
+    assert heur.nonpaged_thd_split_choice(SPEC.capabilities, long_kv) == (2, h_q > h_kv)
+    if h_q == h_kv or d == 64:
+        assert heur.nonpaged_thd_split_choice(SPEC.capabilities, replace(long_kv, s_kv=128 * (tiles - 1))) == (1, False)
+
+
+@requires_dsl
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("h_q,h_kv", [(48, 8), (56, 8), (64, 8), (32, 32)])
+@pytest.mark.parametrize("b,s_kv", [(64, 1536), (2, 300)])
+def test_short_q_nonpaged_thd_gqa_halves_a_short_cache(d, h_q, h_kv, b, s_kv):
+    """A short-Q launch the budget leaves unsplit halves a GQA cache on the packed single-Q split, except a D64 power-of-two group,
+    which the unsplit tile packs: at any cache on cc 10.0 for one row and for D64, otherwise from eight KV tiles. MHA keeps the
+    budget's choice. Only the cc 10.0 one-row halving is the q=1 short-cache split the placement trails."""
+    facts = _short_q_thd(b=b, h_q=h_q, h_kv=h_kv, s_q=1, s_kv=s_kv, d_qk=d, d_v=d)
+    group = h_q // h_kv
+    gqa = group > 1 and (d == 128 or 128 % group != 0)
+    long = -(-s_kv // 128) >= 8
+    for f, halves in (
+        (facts, gqa),
+        (replace(facts, s_q=2), gqa and (long or d == 64)),
+        (replace(facts, device_cc=(10, 3)), gqa and long),
+        (replace(facts, s_q=2, device_cc=(10, 3)), gqa and long),
+    ):
+        assert heur.nonpaged_thd_split_choice(SPEC.capabilities, f) == ((2, True) if halves else (1, False))
+        assert heur.sm100_q1_short_kv_split(SPEC.capabilities, f) == (halves and f is facts)
+        if halves:
+            lead = heur._knob_sets(SPEC, f)[0]
+            assert (lead.cga, lead.split_kv, lead.pack_gqa) == (1, 2, True)
+            single_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
+            assert mismatch(single_q.capabilities, f, lead) is None
+
+
+@requires_dsl
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF])
+@pytest.mark.parametrize("d", [64, 128])
+def test_short_q_nonpaged_thd_split_serves_underfilled_long_cache(d, dtype):
     """One query row per request over a long cache on a launch far below one wave splits the cache."""
-    assert heur.nonpaged_thd_split_choice(SPEC.capabilities, _short_q_thd(d_qk=d, d_v=d))[0] > 1
+    assert heur.nonpaged_thd_split_choice(SPEC.capabilities, _short_q_thd(d_qk=d, d_v=d, dtype=dtype))[0] > 1
+
+
+@requires_dsl
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF])
+@pytest.mark.parametrize("s_q", [1, 4])
+def test_mask_free_short_q_split_keeps_the_lead_under_pack_first(dtype, s_q):
+    """A mask-free short-Q graph the native split serves still leads with its split set; pack-first orders only the unsplit sets."""
+    facts = _short_q_thd(b=4, h_q=64, h_kv=8, s_q=s_q, s_kv=8192, d_qk=64, d_v=64, dtype=dtype, causal=False, bottom_right=False)
+    splits, packed = heur.nonpaged_thd_split_choice(SPEC.capabilities, facts)
+    assert splits > 1
+    lead = heur._knob_sets(SPEC, facts)[0]
+    assert (lead.split_kv, lead.pack_gqa) == (splits, packed)
 
 
 @requires_dsl
 @pytest.mark.parametrize(
     "other",
     [
-        dict(device_cc=(10, 3)),
         dict(shape_overrides=True),
         dict(s_q=8),
         dict(h_q=34, h_kv=2),
         dict(window_left=127),
         dict(has_sink=True),
         dict(bottom_right=False),
-        dict(d_qk=64, d_v=64, dtype=cudnn.data_type.HALF),
         dict(d_qk=192, d_v=128),
     ],
 )
 def test_short_q_nonpaged_thd_split_stays_in_measured_domain(other):
     """Outside the measured short-Q domain the row keeps its previous split policy."""
-    assert heur._sm100_short_q_thd_split(SPEC.capabilities, _short_q_thd())
+    for cc in heur.SM100_THD_SHORT_Q_CCS:
+        assert heur._sm100_short_q_thd_split(SPEC.capabilities, _short_q_thd(device_cc=cc))
     assert not heur._sm100_short_q_thd_split(SPEC.capabilities, _short_q_thd(**other))
 
 
@@ -372,11 +429,112 @@ def test_nonpaged_thd_pack_first_follows_group_and_length(d, h_q, h_kv, s_q, pac
     assert heur._pack_gqa_points(multi_q.capabilities, facts, 128)[0] is packed_first
 
 
-def test_nonpaged_thd_pack_first_is_cc100_only():
-    """cc 10.3 keeps the previous pack order (unmeasured there)."""
+@requires_dsl
+@pytest.mark.parametrize(
+    "d,dtype,s_q",
+    [(64, cudnn.data_type.BFLOAT16, 1), (64, cudnn.data_type.HALF, 1), (64, cudnn.data_type.HALF, 4), (128, cudnn.data_type.HALF, 2)],
+)
+def test_nonpaged_mask_free_thd_pack_first(d, dtype, s_q):
+    """Mask-free nonpaged THD (a single-row causal graph reads as mask-free) lists packing first up to its query-length bound; a sink
+    or a longer query keeps the previous order."""
     multi_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_multi_q")
-    assert heur._sm100_nonpaged_thd_pack_first(multi_q.capabilities, _short_q_thd(b=4, h_q=64, h_kv=8, s_q=32, d_qk=64, d_v=64))
-    assert not heur._sm100_nonpaged_thd_pack_first(multi_q.capabilities, _short_q_thd(b=4, h_q=64, h_kv=8, s_q=32, d_qk=64, d_v=64, device_cc=(10, 3)))
+    facts = _short_q_thd(b=4, h_q=64, h_kv=8, s_q=s_q, s_kv=4096, d_qk=d, d_v=d, dtype=dtype, causal=False, bottom_right=False)
+    assert heur._pack_gqa_points(multi_q.capabilities, facts, 128)[0] is True
+    assert not heur._sm100_nonpaged_thd_pack_first(multi_q.capabilities, replace(facts, has_sink=True))
+    assert not heur._sm100_nonpaged_thd_pack_first(multi_q.capabilities, replace(facts, s_q=2 * heur.SM100_THD_MASK_FREE_PACK_MAX_S_Q))
+
+
+@requires_dsl
+@pytest.mark.parametrize(
+    "b,h_q,h_kv,packed_first",
+    [(110, 32, 4, True), (5, 32, 4, True), (4, 32, 4, False), (5, 32, 8, True), (4, 32, 8, False), (7, 64, 2, True), (1, 32, 8, False)],
+)
+def test_paged_thd_d64_decode_packs_first_past_one_wave(b, h_q, h_kv, packed_first):
+    """Paged THD D64 at one query row lists packing first once the unpacked launch (b x h_q CTAs) is deeper than one wave."""
+    multi_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_multi_q")
+    facts = _short_q_thd(b=b, h_q=h_q, h_kv=h_kv, s_kv=4096, d_qk=64, d_v=64, has_paged_kv=True, page_size=32)
+    assert heur._pack_gqa_points(multi_q.capabilities, facts, 128)[0] is packed_first
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(device_cc=(10, 3)),
+        dict(s_q=2),
+        dict(d_qk=128, d_v=128),
+        dict(has_sink=True),
+        dict(window_left=256),
+        dict(bottom_right=False),
+        dict(h_q=128, h_kv=2),
+        dict(h_q=16, h_kv=8),
+        dict(has_paged_kv=False, page_size=0),
+    ],
+)
+def test_paged_thd_d64_decode_pack_first_scope(change):
+    """The rule covers the measured domain only: cc 10.0, one bottom-right or mask-free row, D64, groups 4 to 32, paged KV."""
+    multi_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_multi_q")
+    facts = _short_q_thd(b=110, h_q=32, h_kv=4, s_kv=4096, d_qk=64, d_v=64, has_paged_kv=True, page_size=32)
+    assert heur._sm100_paged_thd_d64_decode_pack_first(multi_q.capabilities, facts)
+    assert not heur._sm100_paged_thd_d64_decode_pack_first(multi_q.capabilities, replace(facts, **change))
+
+
+@pytest.mark.parametrize("cc,sms", [((10, 0), 148), ((10, 3), 152)])
+@pytest.mark.parametrize("b,h_q,h_kv,s_kv", [(2, 32, 8, 6528), (2, 16, 8, 24960), (3, 32, 4, 18315), (11, 16, 8, 31020)])
+def test_paged_thd_d64_decode_splits_its_unpacked_launch(b, h_q, h_kv, s_kv, cc, sms):
+    """Paged THD D64 at one query row splits the unpacked launch (b x h_q CTAs) that leaves SMs idle or a part-filled last wave,
+    keeps the unsplit plan as runner-up, and takes fewer waves per KV tile than the unsplit launch; 96 CTAs take a wave-filling
+    odd split."""
+    single_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
+    facts = _short_q_thd(b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, d_qk=64, d_v=64, has_paged_kv=True, page_size=32, device_cc=cc, device_sm_count=sms)
+    points = heur._split_points(single_q.capabilities, facts, 128, 128, 1, 1)
+    assert points[0] > 1 and points[-1] == 1
+    sms, split = facts.device_sm_count, points[0]
+    assert -(-b * h_q * split // sms) / split < -(-b * h_q // sms)
+    if b * h_q == 96:
+        assert points[0] in heur._SM100_PAGED_THD_D64_DECODE_ODD_SPLITS
+
+
+@pytest.mark.parametrize(
+    "change,pack_g,cga",
+    [
+        (dict(device_cc=(10, 7)), 1, 1),
+        (dict(device_cc=(11, 0)), 1, 1),
+        (dict(s_q=2), 1, 1),
+        (dict(d_qk=128, d_v=128), 1, 1),
+        (dict(has_sink=True), 1, 1),
+        (dict(window_left=256), 1, 1),
+        (dict(bottom_right=False), 1, 1),
+        (dict(has_paged_kv=False, page_size=0), 1, 1),
+        ({}, 4, 1),
+        ({}, 1, 2),
+    ],
+)
+def test_paged_thd_d64_decode_split_scope(change, pack_g, cga):
+    """The split covers the measured domain only: cc 10.0 / 10.3, one bottom-right or mask-free row, D64, paged KV, the unpacked
+    cga-1 set."""
+    single_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
+    facts = _short_q_thd(b=2, h_q=32, h_kv=8, s_kv=6528, d_qk=64, d_v=64, has_paged_kv=True, page_size=32)
+    assert heur._sm100_paged_thd_d64_decode_split(single_q.capabilities, facts, 1, 1)
+    assert heur._sm100_paged_thd_d64_decode_split(single_q.capabilities, replace(facts, device_cc=(10, 3), device_sm_count=152), 1, 1)
+    assert not heur._sm100_paged_thd_d64_decode_split(single_q.capabilities, replace(facts, **change), pack_g, cga)
+
+
+def test_nonpaged_thd_pack_first_follows_the_measured_parts():
+    """cc 10.0, 10.3 and the cc 10.7 multi-Q body (and the half row that plans it) pack first; another SM100-row cc and the other
+    cc 10.7 bodies keep the previous pack order."""
+    multi_q = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_multi_q")
+    assert (10, 3) in heur.SM100_THD_SHORT_Q_CCS
+    for cc in heur.SM100_THD_SHORT_Q_CCS:
+        assert heur._sm100_nonpaged_thd_pack_first(multi_q.capabilities, _short_q_thd(b=4, h_q=64, h_kv=8, s_q=32, d_qk=64, d_v=64, device_cc=cc))
+    assert not heur._sm100_nonpaged_thd_pack_first(multi_q.capabilities, _short_q_thd(b=4, h_q=64, h_kv=8, s_q=32, d_qk=64, d_v=64, device_cc=(10, 1)))
+    rubin = _short_q_thd(b=4, h_q=64, h_kv=8, s_q=4, device_cc=(10, 7))
+    for name in ("sdpa_fwd_prefill_sm107", "sdpa_fwd_sm107_d128_multi_q"):
+        caps = next(s for s in ENGINE_SPECS if s.name == name).capabilities
+        assert heur._sm100_nonpaged_thd_pack_first(caps, rubin)
+        assert heur._pack_gqa_points(caps, rubin, 128)[0] is True
+    for name in ("sdpa_fwd_sm107_shared_single_q", "sdpa_fwd_sm107_d256_lookahead"):
+        other = next(s for s in ENGINE_SPECS if s.name == name)
+        assert not heur._sm100_nonpaged_thd_pack_first(other.capabilities, rubin)
 
 
 @requires_dsl
