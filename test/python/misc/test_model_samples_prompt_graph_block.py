@@ -1314,7 +1314,7 @@ def _bf16_multiply(package, rows=None):
         def _on(self, device):
             return contextlib.nullcontext()
 
-        def first_use(self, device, rows, n, k):
+        def first_use(self, device, rows, n, k, owner=owner):  # the parent's parameters; a call that names no owner hands the stand-in
             return super().first_use(device, rows, n, k, owner)
 
     made = OnAStandIn()
