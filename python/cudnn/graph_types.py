@@ -352,7 +352,7 @@ def byte_size(tensor: Tensor) -> int:
     from .datatypes import _CUDNN_TO_FROST_DTYPE_NAME
     from .frost.buffers import DTYPE_ITEMSIZE
 
-    name = _CUDNN_TO_FROST_DTYPE_NAME.get(tensor.get_data_type() if hasattr(tensor, "get_data_type") else tensor.data_type)
+    name = _CUDNN_TO_FROST_DTYPE_NAME.get(tensor.data_type)
     if name is None or not tensor.dim:
         return 0
     total = DTYPE_ITEMSIZE[name]

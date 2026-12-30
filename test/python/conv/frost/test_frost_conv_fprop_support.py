@@ -1126,15 +1126,13 @@ def test_dense_enforces_im2col_filter_offset_limit(with_scale_residual):
     FrostConvFpropEngine().check_support(ok_graph)
 
 
-def test_torch_dtype_declaration_matches_raw_pointer_bindings(monkeypatch):
-    import ctypes
+def test_scale_residual_raw_pointer_bindings(monkeypatch):
     import torch
     from cudnn.conv.frost.fprop_engine import _Sm100FrostConvFpropPlan
     from cudnn.conv.frost.graph_analyzer import analyze_fprop
     from cudnn.engines.base import ExecutionContext
 
     graph, refs = _build_scale_residual_graph(alpha_form="explicit", beta_form="explicit")
-    refs["residual"].set_data_type(torch.bfloat16)
     _infer(graph)
     FrostConvFpropEngine().check_support(graph)
 
@@ -1166,23 +1164,13 @@ def test_torch_dtype_declaration_matches_raw_pointer_bindings(monkeypatch):
     }
     ctx = ExecutionContext(stream=0)
 
-    # Mapping normalization with raw integer device address for torch-dtype-declared residual C.
-    pack_map = graph._normalize(uid_map, None)
-    assert pack_map is not None
-    c_op = pack_map.operand(pack_map.index_of(refs["residual"].uid))
-    assert c_op.dtype == "bfloat16"
-    plan.execute(None, pack_map, ctx)
-    _, alpha_v, beta_v, c_view = launches.pop()[8:]
-    assert c_view.dtype == "bfloat16" and float(alpha_v) == 1.25 and float(beta_v) == -0.5
-
-    # Ordered normalization with raw integer device address for torch-dtype-declared residual C.
-    uids = [refs["x"].uid, refs["w"].uid, refs["y"].uid, refs["residual"].uid, refs["alpha"].uid, refs["beta"].uid]
-    bufs = [x_ptr, w_ptr, y_ptr, c_ptr, alpha_cpu, beta_cpu]
-    pack_ord = graph._normalize_ordered(bufs, uids, None)
-    plan.execute(None, pack_ord, ctx)
-    _, alpha_ord, beta_ord, c_view_ord = launches.pop()[8:]
-    assert c_view_ord.dtype == "bfloat16" and float(alpha_ord) == 1.25 and float(beta_ord) == -0.5
-    assert ctypes.c_float(float(beta_ord)).value == -0.5
+    for pack in (graph._normalize(uid_map, None), graph._normalize_ordered(list(uid_map.values()), list(uid_map), None)):
+        assert pack is not None
+        assert pack.operand(pack.index_of(refs["residual"].uid)).dtype == "bfloat16"
+        plan.execute(None, pack, ctx)
+        _, alpha, beta, c_view = launches.pop()[8:]
+        assert c_view.data_ptr() == c_ptr and c_view.dtype == "bfloat16"
+        assert float(alpha) == 1.25 and float(beta) == -0.5
 
 
 def test_dense_plan_prepares_slot_indices_per_uid_order_and_reuses_checked_pointers(monkeypatch):

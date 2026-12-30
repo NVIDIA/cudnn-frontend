@@ -345,7 +345,7 @@ def _view_over_address(address: int, tensor, node, port: str):
     from ..datatypes import _cudnn_to_frost_dtype_name
     from ..frost import buffers
 
-    dtype = _cudnn_to_frost_dtype_name(tensor.get_data_type() if hasattr(tensor, "get_data_type") else tensor.data_type)
+    dtype = _cudnn_to_frost_dtype_name(tensor.data_type)
     if not tensor.dim or dtype is None:
         raise ValueError(
             f"node {node.name!r}: port {port!r} was given a bare device address, "
