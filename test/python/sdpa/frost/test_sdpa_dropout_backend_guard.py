@@ -288,13 +288,16 @@ def test_dropout_bias_guard_is_current(monkeypatch, bias, alibi):
             for i, grad in enumerate(grads):
                 grad.fill_(2.0 ** (8 + i))
             _run(torch, g, pack, index)
+            assert _rel(grads[2], ref[2]) < 0.05, ("dV", _rel(grads[2], ref[2]))
             return [not torch.isfinite(got).all() for got in grads[:2]]
 
-        nonfinite = all(run()) and all(run())
+        first = run()
+        if not recorded:
+            assert not any(first), f"cuDNN {cudnn.backend_version()} at or above the recorded fix: dQ / dK non-finite {first}"
+        nonfinite = all(first) and all(run())
         err = [_rel(got, want) for got, want in zip(grads, ref)]
-        assert err[2] < 0.05, ("dV", err)
         scaled = [_rel(got, (1 - _P) * want) for got, want in zip(grads[:2], ref[:2])]
-        # Only the reported signals count as the defect: dQ and dK both scaled by (1 - p), or both non-finite on two runs.
+        # Only the reported signals count as the defect: dQ and dK both scaled by (1 - p), or both non-finite on two runs (below the bound only).
         wrong = max(scaled) < 0.05 or nonfinite
         assert wrong or max(err[:2]) < 0.05, f"dQ / dK match neither the reference nor the recorded defect: {err[:2]}, scaled {scaled}"
         assert straddles or wrong == recorded, (
