@@ -2028,8 +2028,10 @@ def test_sm100_paged_d128_wide_batch_split_needs_one_packed_tile(h_kv, s_q, b, s
         (32, 8, 8, 2048, False),  # past one wave on a shorter cache
         (1, 64, 129, 8192, False),  # past one Q tile
         (1, 513, 2, 8192, False),
+        (64, 16, 128, 4096, False),  # 129 MiB of partials, past a 128 MiB caller workspace
+        (64, 16, 112, 4096, True),
     ],
-    ids=["one_wave_b64", "b512", "past_wave_4k", "past_wave_2k", "two_tiles", "b513"],
+    ids=["one_wave_b64", "b512", "past_wave_4k", "past_wave_2k", "two_tiles", "b513", "b16_over_budget", "b16_within_budget"],
 )
 def test_sm100_paged_d128_one_tile_mha_splits(h, b, s_q, s_kv, split):
     from cudnn.sdpa.fwd.heuristics import paged_thd_split_choice
