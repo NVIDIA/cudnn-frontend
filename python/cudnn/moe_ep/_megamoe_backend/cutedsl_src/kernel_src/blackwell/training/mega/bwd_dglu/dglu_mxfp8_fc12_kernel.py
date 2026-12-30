@@ -1650,6 +1650,7 @@ class Sm100Mxfp8DgluDfc21Kernel:
             cluster=(*self.cluster_shape_mn, 1),
             stream=stream,
             min_blocks_per_mp=self.occupancy,
+            use_pdl=getattr(getattr(self, "token_comm", None), "dispatch_overlap", False),
         )
 
 

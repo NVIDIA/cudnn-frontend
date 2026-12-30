@@ -12,10 +12,10 @@ from typing import Any
 import torch
 
 from ..._config import ResolvedMoeEpConfig
-from ..._math import round_up
 from ..._types import MoeFormat
 from .._workspace import WorkspaceViews
 from ._adapter import _typed_view
+from ._combine_common import bind_combine_views, producer_offsets
 from ._backward_compile import PreparedMxfp8BackwardKernel
 from ._compile_common import _prepare_environment
 from ._cutedsl import require_rubin_wgrad_cutedsl
@@ -32,16 +32,19 @@ def validate_combine_wgrad(config: ResolvedMoeEpConfig, architecture: tuple[int,
         raise NotImplementedError("Combine–WGrad requires a Rubin SM107 device")
     if public.data_path.operand_format is not MoeFormat.MXFP8:
         raise NotImplementedError("Combine–WGrad requires MXFP8 E4M3 operands")
-    if (tuning.dgrad_optimization, tuning._effective_input_dedup_mode) not in {("baseline", "off"), ("rolling", "rank")}:
-        raise NotImplementedError("Combine–WGrad requires baseline + off or rolling + rank backward tuning")
+    if (tuning.dgrad_optimization, tuning._effective_input_dedup_mode) not in {
+        ("baseline", "off"),
+        ("rolling", "rank"),
+        ("sm_specialized", "off"),
+        ("sm_specialized", "rank"),
+    }:
+        raise NotImplementedError("Combine–WGrad requires baseline + off or rolling + rank backward tuning, or sm_specialized")
     if tuning.token_back_mode != "epi_warps":
         raise ValueError("enable_combine_wgrad conflicts with an explicit token_back_mode override")
     if public.training_weight_storage_mode.value != "contiguous":
         raise NotImplementedError("Combine–WGrad requires contiguous native training weights")
     if public.parallel.drop_on_overflow:
         raise ValueError("enable_combine_wgrad requires drop_on_overflow=False")
-    if not 1 <= config.topology.ep_size <= 8:
-        raise NotImplementedError("Combine–WGrad supports up to eight EP ranks in one NVLink domain")
     if public.model.hidden_size % 512 or public.model.intermediate_size % 512:
         raise NotImplementedError("Combine–WGrad requires hidden_size and intermediate_size to be multiples of 512")
     require_rubin_wgrad_cutedsl()
@@ -53,9 +56,18 @@ def validate_combine_wgrad(config: ResolvedMoeEpConfig, architecture: tuple[int,
 
 
 @dataclass(frozen=True)
+class CombineWgradResources:
+    row_bytes: int
+    counter_words: int
+    aux_words: int
+    workspace_bytes: int
+
+
+@dataclass(frozen=True)
 class PreparedCombineWgrad:
     producer: PreparedMxfp8BackwardKernel
     entry: Any
+    resources: CombineWgradResources
     rows_offset: int
     metadata_offset: int
     counts_offset: int
@@ -63,15 +75,20 @@ class PreparedCombineWgrad:
     @property
     def landing_bytes(self) -> int:
         config = self.producer.config
-        return config.max_tokens_per_rank * config.top_k * self.entry.fused.push.row_bytes
+        return config.max_tokens_per_rank * config.top_k * self.resources.row_bytes
 
     def abi(self) -> dict:
-        fused = self.entry.fused
         return {
             "name": self.entry.name(),
-            "mapper_offset_count": self.entry.mapper_offset_count,
-            "dw1_a_major": "MN",
-            "slots": fused.slots,
+            "binding": "dynamic_dx_nested_mapper_v1",
+            "mapper_offset_count": self.entry.world_size,
+            "resources": vars(self.resources),
+            "zero_prefix": self.entry.require_zero_workspace_leading_bytes,
+            "dw1_a_major": self.entry.dw1_a_major_mode.name,
+            "pool_padding": self.entry.token_padding_block,
+            "pool_capacity": self.producer.pool_token_capacity,
+            "max_tokens_per_rank": self.producer.config.max_tokens_per_rank,
+            "slots": self.entry.slots,
             "producer_offsets": [self.rows_offset, self.metadata_offset, self.counts_offset],
         }
 
@@ -86,52 +103,66 @@ class CombineWgradBuffers:
     aux: torch.Tensor
     workspace: torch.Tensor
     ends2: torch.Tensor
-    mapper_args: tuple[int, ...]
+    mapper_args: tuple[int, tuple[int, ...], int]
+
+
+def _validate_launch_geometry(entry, pool: int, max_tokens: int) -> None:
+    from ..cutedsl_src.kernel_src.schedulers.work_id_claim import WorkIdExhaustedSentinel
+
+    if type(pool) is not int or pool <= 0 or pool % entry.token_padding_block:
+        raise ValueError("Combine–WGrad pool must be a positive multiple of token_padding_block")
+    if type(max_tokens) is not int or max_tokens <= 0:
+        raise ValueError("Combine–WGrad requires positive max_tokens_per_rank")
+    # Dynamic AOT has no capacity arguments. Reserve terminal work claims by all CTAs.
+    push = entry.push
+    ctas = 4 * entry.slots
+    terminal = ctas * push.warps * push.plan.chains_per_warp * push.plan.CHUNK_ROWS
+    if max_tokens * entry.hidden_size >= 1 << 31 or pool + terminal >= 1 << 31 or entry.wgrad.scheduler.ticket_count + ctas >= WorkIdExhaustedSentinel:
+        raise ValueError("Combine–WGrad geometry exceeds the device work counter range")
 
 
 def prepare_combine_wgrad(producer: PreparedMxfp8BackwardKernel) -> PreparedCombineWgrad:
     from cutlass.cute.nvgpu import OperandMajorMode
 
-    from ..cutedsl_src.kernel_src.rubin.training.mega.combine_wgrad.entry import RubinTrainingCombineWgrad
-    from ..cutedsl_src.kernel_src.schedulers.work_id_claim import WorkIdExhaustedSentinel
+    from ..cutedsl_src.api import ImplDesc, ProblemDesc
+    from ..cutedsl_src.kernel_src.rubin.training.mega.combine_wgrad.kernel import CombineWgradKernel
+    from ..cutedsl_src.quant_def import CombineFormat
 
     config = producer.config
     _, preferred = _prepare_environment(producer.device, cluster_size=4, context="Combine–WGrad")
     slots = max(preferred, producer.launch_cluster_count // 2)
-    entry = RubinTrainingCombineWgrad(
-        experts=config.num_experts,
-        hidden=config.hidden,
-        intermediate=config.intermediate,
-        num_topk=config.top_k,
-        world=config.world_size,
-        quant_kind="mxfp8_e4m3",
-        combine_format=config.combine_format,
-        pool_padding=config.token_padding_block,
-        slots=slots,
-        dw1_a_major_mode=OperandMajorMode.MN,
+    entry = CombineWgradKernel(
+        ProblemDesc(
+            dict(
+                expert_count=config.num_experts * config.world_size,
+                world_size=config.world_size,
+                hidden_size=config.hidden,
+                intermediate_gateup_size=2 * config.intermediate,
+                topk=config.top_k,
+                quant_kind="mxfp8_e4m3",
+                combine_format=CombineFormat.parse(config.combine_format),
+                # FE stores FC1 A as contiguous token rows, then binds its transpose.
+                dw1_a_major_mode=OperandMajorMode.MN,
+            )
+        ),
+        ImplDesc(dict(token_padding_block=config.token_padding_block, launch_cluster_count=slots)),
     )
-    fused = entry.fused
-    kernel = producer.kernel
-    if fused.push.row_bytes != kernel.combine_row_bytes:
-        raise RuntimeError("Combine–WGrad producer and consumer row formats differ")
-    # Include room for terminal claims by all CTAs and all Push chains.
     if (
-        max(
-            config.max_tokens_per_rank * config.hidden,
-            producer.pool_token_capacity + 4 * slots * fused.push.warps * fused.push.plan.chains_per_warp * fused.push.plan.CHUNK_ROWS,
-        )
-        >= 1 << 31
-        or fused.wgrad.scheduler.ticket_count + 4 * slots >= WorkIdExhaustedSentinel
+        (entry.num_experts_per_rank, entry.hidden_size, entry.intermediate_downproj_size) != (config.num_experts, config.hidden, config.intermediate)
+        or entry.token_padding_block != config.token_padding_block
+        or entry.token_padding_block != config.sf_padding_block
+        or entry.dw1_a_major_mode != OperandMajorMode.MN
+        or entry.quant_kind != "mxfp8_e4m3"
+        or producer.pool_token_capacity != config.physical_recv_pool_size
     ):
-        raise ValueError("Combine–WGrad geometry exceeds the device work counter range")
-    workspace = kernel._mega_device_workspace
-    return PreparedCombineWgrad(
-        producer,
-        entry,
-        workspace.offset(kernel.combine_row_pool_region),
-        kernel._shared_metadata_offset,
-        workspace.offset(kernel.grad_y2_sizes_region),
-    )
+        raise ValueError("Combine–WGrad descriptors do not match the backward producer")
+    _validate_launch_geometry(entry, producer.pool_token_capacity, config.max_tokens_per_rank)
+    resources = CombineWgradResources(entry.push.row_bytes, entry.counter_words, entry.aux_words, entry.get_workspace_size())
+    # The local slab is zeroed once on allocation. Later launches reuse live sync state.
+    if not 0 <= entry.require_zero_workspace_leading_bytes <= resources.workspace_bytes:
+        raise ValueError("Invalid Combine–WGrad workspace zero prefix")
+    rows, metadata, counts = producer_offsets(producer, resources.row_bytes)
+    return PreparedCombineWgrad(producer, entry, resources, rows, metadata, counts)
 
 
 def bind_combine_wgrad(
@@ -139,82 +170,33 @@ def bind_combine_wgrad(
     flat: WorkspaceViews,
     backward: WorkspaceViews,
 ) -> CombineWgradBuffers:
-    config = prepared.producer.config
-    fused = prepared.entry.fused
-    pool = prepared.producer.pool_token_capacity
-    experts = config.num_experts
-    rows = backward.local["kernel_local_workspace"].narrow(0, prepared.rows_offset, pool * fused.push.row_bytes)
-    metadata = backward.symmetric["kernel_shared_workspace"].narrow(0, prepared.metadata_offset, pool * torch.int64.itemsize)
-    counts = backward.local["kernel_local_workspace"].narrow(0, prepared.counts_offset, experts * torch.int32.itemsize)
+    resources = prepared.resources
+    experts = prepared.producer.config.num_experts
     mapper = flat.peer_mapping
-    offsets = mapper.offsets + (0,) * (prepared.entry.mapper_offset_count - mapper.world_size)
+    if mapper.world_size != prepared.entry.world_size or len(mapper.offsets) != mapper.world_size:
+        raise ValueError("Combine–WGrad peer mapping does not match EP group")
+    workspace = flat.local["combine.workspace"]
+    if workspace.data_ptr() % 128 or workspace.nbytes < resources.workspace_bytes:
+        raise ValueError("Invalid Combine–WGrad workspace size or alignment")
     return CombineWgradBuffers(
-        rows=_typed_view(rows, torch.uint8, (pool, fused.push.row_bytes)),
-        metadata=_typed_view(metadata, torch.int64, (pool,)),
-        counts=_typed_view(counts, torch.int32, (experts,)),
-        landing=_typed_view(flat.symmetric["combine.landing"], torch.uint8, (config.max_tokens_per_rank, config.top_k, fused.push.row_bytes)),
-        counter=_typed_view(flat.symmetric["combine.counter"], torch.int64, (fused.counter_words,)),
-        aux=_typed_view(flat.local["combine.aux"], torch.int32, (fused.aux_words,)),
-        workspace=flat.local["combine.workspace"],
+        **bind_combine_views(prepared, flat, backward),
+        workspace=workspace,
         ends2=_typed_view(flat.local["combine.ends2"], torch.int32, (experts,)),
-        mapper_args=(mapper.base_address, *offsets, mapper.rank),
+        mapper_args=mapper.to_sym_buffer_host(),
     )
 
 
 def compile_combine_wgrad_or_get(prepared: PreparedCombineWgrad):
-    import cutlass
-    from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_ptr
-    from cutlass.cute.typing import AddressSpace
-
     producer, entry = prepared.producer, prepared.entry
-    config, fused = producer.config, entry.fused
-    key = (producer.device, config, producer.pool_token_capacity, fused.slots)
+    config = producer.config
+    key = (producer.device, config, producer.pool_token_capacity, entry.slots, entry.name(), entry.world_size)
     with _COMPILE_LOCK:
-        if key in _COMPILE_CACHE:
-            return _COMPILE_CACHE[key]
-
-        def tensor(dtype, shape, order=None, alignment=16):
-            return make_fake_compact_tensor(dtype, shape, stride_order=order, assumed_align=alignment)
-
-        experts = config.num_experts
-        hidden, intermediate = config.hidden, config.intermediate
-        pool = producer.pool_token_capacity
-        data, scale = cutlass.Float8E4M3FN, cutlass.Float8E8M0FNU
-        i32, i64 = cutlass.Int32, cutlass.Int64
-
-        def operands(m, n, b_order):
-            return (
-                tensor(data, (m, pool), (0, 1)),
-                tensor(data, (pool, n), b_order),
-                tensor(scale, (round_up(m, 128), pool // 32), (1, 0)),
-                tensor(scale, (round_up(n, 128), pool // 32), (1, 0)),
-                tensor(cutlass.BFloat16, (experts, m, n), (2, 1, 0)),
-                tensor(i32, (experts,), alignment=4),
-            )
-
-        u8 = cutlass.Uint8
-        tmax, row_bytes = config.max_tokens_per_rank, fused.push.row_bytes
-        compiled = entry.aot_compile(
-            *operands(hidden, 2 * intermediate, (1, 0)),
-            *operands(intermediate, hidden, (0, 1)),
-            tensor(u8, (pool, row_bytes), (1, 0)),
-            tensor(i64, (pool,), alignment=8),
-            tensor(i32, (experts,), alignment=4),
-            tensor(u8, (tmax, config.top_k, row_bytes), (2, 1, 0)),
-            tensor(i64, (fused.counter_words,), alignment=8),
-            tensor(i32, (fused.aux_words,), alignment=4),
-            tensor(cutlass.BFloat16, (tmax, hidden), (1, 0)),
-            make_ptr(u8, 128, AddressSpace.gmem, assumed_align=128),
-            i32(0),
-            *(i64(0) for _ in range(1 + entry.mapper_offset_count)),
-            i32(0),
-            make_fake_stream(use_tvm_ffi_env_stream=False),
-        )
-        _COMPILE_CACHE[key] = compiled
-        return compiled
+        if key not in _COMPILE_CACHE:
+            _COMPILE_CACHE[key] = entry.aot_compile()
+        return _COMPILE_CACHE[key]
 
 
-def build_combine_wgrad_args(prepared, buffers, fc1_a, fc1_sfa, ends1, out, gradients, tokens, stream):
+def build_combine_wgrad_args(prepared, buffers, fc1_a, fc1_sfa, ends1, out, gradients, grad_activation, stream):
     import cuda.bindings.driver as cuda
 
     config = prepared.producer.config
@@ -238,10 +220,10 @@ def build_combine_wgrad_args(prepared, buffers, fc1_a, fc1_sfa, ends1, out, grad
         buffers.landing,
         buffers.counter,
         buffers.aux,
-        out.grad_activation,
+        # Only dX carries local T. Peers can write the entire Tmax landing region.
+        grad_activation,
         buffers.workspace.data_ptr(),
-        tokens,
-        *buffers.mapper_args,
+        buffers.mapper_args,
         cuda.CUstream(stream.cuda_stream),
     )
 

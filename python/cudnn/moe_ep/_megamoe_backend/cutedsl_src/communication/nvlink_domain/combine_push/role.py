@@ -5,7 +5,7 @@
 Each valid pool row (data + scale block, ``plan.row_layout``) goes by one TMA bulk copy to row ``(src_token,
 src_topk)`` of ``pre_reduced`` on the owner rank; local rows too, so the producer writes only its pool. Warp 0 turns
 ``counts`` into a route table in SMEM; row i is valid row ``i * stride % num_valid`` (stride coprime to the count) so
-chains spread over destinations instead of following the pool's per-rank runs (V3 power-law T=8192 bf16 953 -> 837 us).
+chains spread over destinations instead of following the pool's per-rank runs.
 Each chain (one thread) claims ``CHUNK_ROWS`` rows per atomic and keeps a ``stages``-slot ring: g2s -> s2g ->
 ``wait_group.read 0`` -> refill.
 
