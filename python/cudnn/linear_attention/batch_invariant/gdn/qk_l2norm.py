@@ -8,15 +8,13 @@
 
 from __future__ import annotations
 
-import functools
-
 import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int64
 
 from cudnn._cutlass_compat import SmemAllocator
-from cudnn.frost.compiled_cache import compile_cached
+from cudnn.frost.compiled_cache import _lookup_memo, compile_cached
 from cudnn.frost.device import device_context, resolve_device
 from cudnn.quantize.batch_invariant.blocks import compile_options
 
@@ -176,14 +174,19 @@ def _compiled(dtype: torch.dtype, d: int, device_index: int):
     values = ((d + lanes * vector_elems - 1) // (lanes * vector_elems)) * vector_elems
     # Keep several short rows in flight without multiplying large-row storage.
     rows_per_group = 4 if values <= 8 else 2 if values <= 16 else 1
-    qm, km = cute.sym_int(64), cute.sym_int(64)
-
-    def fake(m):
-        return cute.runtime.make_fake_compact_tensor(dt, (m, d), stride_order=(1, 0), assumed_align=16)
-
-    q, k, oq, ok = fake(qm), fake(km), fake(qm), fake(km)
-    stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    options = compile_options(device_index)
+    cache_key = f"{MODULE}_v1_{dtype_tag}_d{d}_l{lanes}_v{vector_elems}_r{rows_per_group}"
+    _, cached = _lookup_memo(cache_key, MODULE, options, device_index=device_index)
+    if cached is not None:
+        return cached
     with device_context(device_index):
+        qm, km = cute.sym_int(64), cute.sym_int(64)
+
+        def fake(m):
+            return cute.runtime.make_fake_compact_tensor(dt, (m, d), stride_order=(1, 0), assumed_align=16)
+
+        q, k, oq, ok = fake(qm), fake(km), fake(qm), fake(km)
+        stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         return compile_cached(
             _launch,
             q,
@@ -195,19 +198,10 @@ def _compiled(dtype: torch.dtype, d: int, device_index: int):
             vector_elems,
             rows_per_group,
             stream,
-            cache_key=f"{MODULE}_v1_{dtype_tag}_d{d}_l{lanes}_v{vector_elems}_r{rows_per_group}",
+            cache_key=cache_key,
             symbol=MODULE,
-            options=compile_options(device_index),
+            options=options,
         )
-
-
-@functools.cache
-def _cached_compiled(dtype: torch.dtype, d: int, device_index: int):
-    from cudnn.frost import compiled_cache
-
-    if not compiled_cache.memo_enabled():
-        return _compiled(dtype, d, device_index)
-    return _compiled(dtype, d, device_index)
 
 
 def normalize_qk(q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
