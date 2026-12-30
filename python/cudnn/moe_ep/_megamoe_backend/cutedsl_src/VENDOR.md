@@ -12,7 +12,8 @@ documented in the parent backend `README.md`.
 - **Current synchronized commit**:
   `f77324213cccb2c69697743e4ae3e860d1638075`.
   This commit on the first-parent history of upstream `main` supplies
-  all eight entries and their dependencies after the pre-export patch.
+  seven of the eight entries directly. The Shared Expert entry uses
+  the FE adapter described below.
   It includes BF16 pointwise experts and the vector load and store
   alignment fixes. No additional upstream revision is needed.
 - **Discrete-weight implementation ancestor**:
@@ -39,11 +40,9 @@ documented in the parent backend `README.md`.
 
 The unmodified baseline exports six of the seven required training kernels.
 Only the named Shared Expert entry is missing.
-The [pre-export patch](../../../../../scripts/moe_ep/pre_export.patch)
-contains the following changes relative to the baseline. It includes
-`tests/test_training_export.py` for the host checks. These changes are
-applied in the upstream source tree before computing the export closure.
-Post-export differences are listed separately below.
+The following changes let the upstream exporter discover the Shared Expert
+entry and its dependencies. Post-export differences are listed separately
+below.
 
 - **Rubin Shared Expert forward.** Register `RubinTrainingSharedExpertFwd`
   in `export_src.py`. In `sources/kernel_src/rubin/training/mega/fwd_glu/`,
@@ -84,29 +83,54 @@ locality domain during preparation on the selected device.
 
 ### Reproduce the raw export
 
-From the FE repository root, use a complete local upstream clone with
-`origin/main` refreshed from the upstream repository. Choose a new or
-empty destination outside the vendored tree. With the CuTeDSL test
-dependencies installed, run:
+Run both examples from the FE repository root in the same Bash session.
+Use a complete local upstream clone with a refreshed `origin/main` and
+the CuTeDSL dependencies installed. Work on a temporary copy of the
+pinned commit. Copy the FE entry and only the two token-count edits from
+the three-stage kernel so the raw export retains upstream comments.
 
 ```bash
+set -eo pipefail
 UPSTREAM=/path/to/cutedsl_megamoe
+BASELINE=f77324213cccb2c69697743e4ae3e860d1638075
+test "$(git -C "$UPSTREAM" rev-parse --is-shallow-repository)" = false
+git -C "$UPSTREAM" rev-list --first-parent origin/main | grep -Fx "$BASELINE"
+WORK=$(mktemp -d)
 RAW=$(mktemp -d)
-python scripts/moe_ep/export_kernels.py "$UPSTREAM" "$RAW" --test
-```
+git -C "$UPSTREAM" archive "$BASELINE" | tar -x -C "$WORK"
 
-The [helper](../../../../../scripts/moe_ep/export_kernels.py) verifies
-first-parent membership, applies the patch in a temporary clone and
-checks the resulting Git tree
-`6bdbdb4bc4c3eced22b77d82226b9e73095d191c`. This tree ID is a check
-on the patched files. The raw export requires only the main baseline.
-The optional `--test` runs the host regression for the seven training names,
-K and MN layouts, and device queries with a current context, a visible
-device only, or no device. The helper performs the following export internally in the patched checkout.
-This command is shown for reference only.
+python - "$WORK" <<'PYTHON'
+from pathlib import Path
+import shutil
+import sys
 
-```bash
-python export_src.py \
+root = Path(sys.argv[1])
+module = Path("kernel_src/rubin/training/mega/fwd_glu")
+vendor = Path("python/cudnn/moe_ep/_megamoe_backend/cutedsl_src") / module
+target = root / "sources" / module
+shutil.copyfile(vendor / "shared_expert_entry.py", target / "shared_expert_entry.py")
+
+stage = target / "glu_mxfp8_three_stage_kernel.py"
+src = stage.read_text()
+fe = (vendor / stage.name).read_text()
+flag = "    _enable_pure_mega_fast_path = False\n"
+start = src.index("            # Publish the shared expert's token count")
+replacement = fe.index("            # Fixed-capacity entries publish")
+end = "            scheduler.assign_device_members("
+src = src[:start] + fe[replacement:fe.index(end, replacement)] + src[src.index(end, start):]
+assert src.count(flag) == 1
+stage.write_text(src.replace(flag, flag + "    runtime_shared_tokens = False\n"))
+
+exporter = root / "export_src.py"
+registry = "kernel_name_map = {\n"
+entry = "RubinTrainingSharedExpertFwd"
+line = f'    "{entry}": "sources.{module.as_posix().replace("/", ".")}.shared_expert_entry.{entry}",\n'
+text = exporter.read_text()
+assert text.count(registry) == 1
+exporter.write_text(text.replace(registry, registry + line))
+PYTHON
+
+python "$WORK/export_src.py" \
   --kernels BatchInvariantMegaMoE RubinTrainingFwdGluMegaMoE RubinTrainingBwdDgluMegaMoE \
     RubinTrainingWgrad RubinTrainingCombineWgrad RubinTrainingSharedExpertFwd \
     BlackwellTrainingFwdGluMegaMoE BlackwellTrainingBwdDgluMegaMoE \
@@ -116,7 +140,7 @@ python export_src.py \
 ### Verify the export and reproduce the FE overlay
 
 Use the same shell and FE checkout. The raw export includes the Shared
-Expert patch above. The checked-in Python files supply the exact FE edits
+Expert adapter above. The checked-in Python files supply the exact FE edits
 described below. This check validates both digests, lists every differing
 path (including notices and wording), and reconstructs the final Python
 tree in a separate temporary directory. Keep the raw export private.
@@ -355,8 +379,8 @@ overflowing destination truncates its local expert sizes.
 ## Synchronization procedure
 
 1. Choose one commit on the first-parent history of upstream `main` for
-   every required entry. Review the pre-export patch for upstream equivalents.
-   Update `BASELINE` and `PATCHED_TREE`, then export the entire closure into
+   every required entry. Check whether upstream now provides an equivalent
+   Shared Expert entry. Update the reproduction steps and export all entries into
    an empty directory. Compare paths and contents with the previous export.
 2. Check BF16 pointwise behavior and alignment with `test_megamoe_bf16_bi.py`
    and `test_moe_ep_bi_formats.py`. Check the shared reducer and scheduler
@@ -374,8 +398,8 @@ overflowing destination truncates its local expert sizes.
    and pool capacity checks in
    `test/python/moe_ep/test_megamoe_vendor_contracts.py`. Update those checks
    if an upstream fix changes the supported contract.
-5. Update the main SHA, patch description, patched tree ID, synchronization
-   date, consumers, file counts and final Python tree SHA256 in this file.
+5. Update the main SHA, pre-export changes, synchronization date, consumers,
+   file counts and both Python tree digests in this file.
    Record any upstream verification that remains outstanding.
 
 Public `nvidia-cutlass-dsl` 4.8.0 and 4.8.1 do not provide
