@@ -82,18 +82,18 @@ class SparseKVIndices:
         pools. Padding is logical: caller index arrays and cache rows are not copied."""
         if cutlass.const_expr(self.is_bound):
             return self
-        row = query_row.to(Int64)
         # Once bound, carry scalar lengths instead of the two length tensors.
+        # Keep the cast inline: a local assignment is rejected inside the dynamic task loop.
         return SparseKVIndices(
             (
                 self.primary_indices,
                 self.extra_indices,
                 None,
                 None,
-                row,
-                Int32(self.primary_lengths[row]) if cutlass.const_expr(primary_length is None) else primary_length,
+                query_row.to(Int64),
+                Int32(self.primary_lengths[query_row]) if cutlass.const_expr(primary_length is None) else primary_length,
                 (
-                    (Int32(self.extra_lengths[row]) if cutlass.const_expr(extra_length is None) else extra_length)
+                    (Int32(self.extra_lengths[query_row]) if cutlass.const_expr(extra_length is None) else extra_length)
                     if cutlass.const_expr(self.has_extra)
                     else Int32(0)
                 ),
