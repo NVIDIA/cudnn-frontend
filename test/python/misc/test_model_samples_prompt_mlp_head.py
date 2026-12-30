@@ -77,8 +77,8 @@ IN_AT_ATTENTION = "projection.fp8.in at full_attention.qkv"  # the weight the at
 STACKS = {block: ("native", "fe-entries") if key.startswith("fe.") else ("native",) for block, key in KERNEL.items()}
 SIZES = (2, 32, 33, 64, 65, 1024, 8192)  # tokens of a pass of one sequence: around the last row of the gate / up entry's token tiles, and two long passes
 ONE_TILE = 64  # the rows one token tile of the gate / up entry holds: the last row of its rows of the step
-PASS_CLASSES = ((10, 0), (10, 3), (10, 7))  # the GPU classes the kernel rows of a pass name, each by its name
-OTHER_CLASSES = ((10, 1), (12, 0), (8, 0))  # classes they do not name: a 10.x class in between, and two other families
+PASS_CLASSES = ((10, 0), (10, 7))  # the GPU classes the kernel rows of a pass name, each by its name
+OTHER_CLASSES = ((10, 1), (12, 0), (8, 0), (10, 3))  # classes they do not name: two 10.x classes in between, and two other families
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -146,7 +146,7 @@ def _counts(asked, what, plan):
 @pytest.mark.cpu_only_test
 def test_the_rows_above_the_chains_are_the_decode_steps():
     """Each of the four blocks has the decode step's kernel row above its chain: the row of the step in key, stack, band, form,
-    call sites and widths, on compute capability 10.0, 10.3 and 10.7 and on no other class, with no record and no
+    call sites and widths, on compute capability 10.0 and 10.7 and on no other class, with no record and no
     fallback.  The gate / up entry
     keeps its four rows, one per token tile, in the step's own ranges from two rows, and has one row more behind them,
     the interim row: the step's last row once more -- the same form, the 64-token tile -- for every row count of a pass
@@ -169,7 +169,7 @@ def test_the_rows_above_the_chains_are_the_decode_steps():
         for row, served in zip(rows, of_step):
             same = ("key", "stacks", "band", "form", "sites", "widths", "ci")
             assert all(getattr(row, name) == getattr(served, name) for name in same), (block, row)
-            assert (row.classes, row.band, row.stacks) == (("cc10.0", "cc10.3", "cc10.7"), BAND[block], STACKS[block]), block
+            assert (row.classes, row.band, row.stacks) == (("cc10.0", "cc10.7"), BAND[block], STACKS[block]), block
             assert (row.measured, row.batch_invariant, row.fallback, row.passed) == ((), (), "", ()), block
             assert row.interim == (row is configs.GATE_UP_INTERIM_ROW) and not served.interim and not chain.interim, (block, row)
             assert row.band in tie_out.BANDS and row.band in tie_out.ROW_WISE_BANDS, "a row-wise block: the cosine beside its band"
@@ -190,7 +190,7 @@ def test_the_rows_above_the_chains_are_the_decode_steps():
     ), "... and no other field differs: the band, the stacks, the class, the widths"
     assert (interim.sequences, interim.classes, interim.stacks, interim.band, interim.widths) == (
         (1, None),
-        ("cc10.0", "cc10.3", "cc10.7"),
+        ("cc10.0", "cc10.7"),
         STACKS["mlp.gate_up"],
         "swiglu_fp4",
         last.widths,
@@ -215,7 +215,7 @@ def test_the_rows_above_the_chains_are_the_decode_steps():
 
 @pytest.mark.cpu_only_test
 def test_where_each_row_serves():
-    """On compute capability 10.0, 10.3 and 10.7 the gate / up entry serves a pass of 2 to 8,192 rows in the stacks ``native`` and
+    """On compute capability 10.0 and 10.7 the gate / up entry serves a pass of 2 to 8,192 rows in the stacks ``native`` and
     ``fe-entries``: up to 64 rows each row count on the row of its token tile, above them on the interim row; the library's
     multiply serves the down projection at every row count of a pass and the head at every sequence count, in the
     stack ``native``; the quantise entry serves the head of one sequence in ``native`` and ``fe-entries``, and the
@@ -232,7 +232,7 @@ def test_where_each_row_serves():
         return select_row(block, table[block], DeviceFacts(cc), sequences, passes.tokens_of(block, tokens), stack, key, passes)
 
     for tokens in SIZES:
-        for cc in PASS_CLASSES:  # the three classes the rows name: the same row on each
+        for cc in PASS_CLASSES:  # the two classes the rows name: the same row on each
             for stack in configs.EVERY:
                 gate_up = selected("mlp.gate_up", tokens, stack=stack, cc=cc)
                 on_entry = stack in STACKS["mlp.gate_up"]
@@ -265,14 +265,14 @@ def test_where_each_row_serves():
         selected("mlp.gate_up", configs.PASS_ROWS + 1, key=KERNEL["mlp.gate_up"])
     with pytest.raises(NotImplementedError, match=r"cudnn\.RowQuantizeFp4Decode serves rows 1-1,024, sequences 1; this run has 2 sequences x 1 tokens"):
         selected("output_head.quantize", 64, sequences=2, key=KERNEL["output_head.quantize"])
-    with pytest.raises(NotImplementedError, match=r"serves compute capability 10\.0 or 10\.3 or 10\.7; this device is 10\.1"):
+    with pytest.raises(NotImplementedError, match=r"serves compute capability 10\.0 or 10\.7; this device is 10\.1"):
         selected("mlp.down", 64, cc=(10, 1), key=KERNEL["mlp.down"])
 
 
 @pytest.mark.cpu_only_test
 def test_every_row_count_of_a_pass_is_on_exactly_one_row_of_the_gate_up():
     """Every row count a pass can have, 2 to 8,192, is served by exactly one row of the gate / up: in the stacks ``native``
-    and ``fe-entries`` on compute capability 10.0, 10.3 and 10.7 by one of the entry's five rows -- no row count is two rows', none is
+    and ``fe-entries`` on compute capability 10.0 and 10.7 by one of the entry's five rows -- no row count is two rows', none is
     left out, and the chain below them is never reached --, in the stacks ``reference`` and ``fe-cublas`` and on every
     other GPU class by the chain.  A row count holds as one sequence and as several: what decides is sequences x tokens
     per sequence.  One row more than a pass, 8,193, is no row's: the stack declines it, and so does the entry asked for
@@ -317,7 +317,7 @@ def test_every_row_count_of_a_pass_is_on_exactly_one_row_of_the_gate_up():
                 assert (row is configs.GATE_UP_INTERIM_ROW) == (sequences * tokens > ONE_TILE), (stack, sequences, tokens)
             else:
                 assert row is chain, (stack, sequences, tokens)
-        for cc in PASS_CLASSES[1:]:  # the other two classes the rows name: the row of compute capability 10.0, at the edges of every row
+        for cc in PASS_CLASSES[1:]:  # the other class the rows name: the row of compute capability 10.0, at the edges of every row
             for count in (2, 8, 9, 16, 17, 32, 33, ONE_TILE, ONE_TILE + 1, 1024, configs.PASS_ROWS):
                 assert selected(stack, cc, 1, count) is selected(stack, (10, 0), 1, count), (stack, cc, count)
         for cc in OTHER_CLASSES:
@@ -329,7 +329,7 @@ def test_every_row_count_of_a_pass_is_on_exactly_one_row_of_the_gate_up():
             with pytest.raises(NotImplementedError, match=r"cudnn\.SwigluFp4Decode serves rows 2-8 of 2-8,192; this run has"):
                 selected(stack, (10, 0), sequences, tokens, key=KERNEL["mlp.gate_up"])
     for cc in OTHER_CLASSES:  # the entry asked for by its key on a class its rows of a pass do not name: declined by the class
-        with pytest.raises(NotImplementedError, match=r"cudnn\.SwigluFp4Decode serves compute capability 10\.0 or 10\.3 or 10\.7; this device is"):
+        with pytest.raises(NotImplementedError, match=r"cudnn\.SwigluFp4Decode serves compute capability 10\.0 or 10\.7; this device is"):
             selected("native", cc, 1, 1024, key=KERNEL["mlp.gate_up"])
 
 
@@ -1493,7 +1493,7 @@ def test_a_held_pass_goes_on_with_the_bytes_of_the_chain(twin):
 @pytest.mark.cpu_only_test
 def test_the_readme_lines_of_the_rows_are_the_rendered_table():
     """The lines the table of a pass renders for a README (``configs.readme_table``): the kernel rows of the MLP and the head
-    stand in the place of the chains' lines on compute capability 10.0, 10.3 and 10.7, in a pass of one sequence of 64 tokens, in the
+    stand in the place of the chains' lines on compute capability 10.0 and 10.7, in a pass of one sequence of 64 tokens, in the
     stacks ``native`` and ``fe-entries`` -- for the gate / up entry the row of that pass's token tile, and above 64
     tokens the same line, the interim row's: the entry in the form of its widest tile.  On another
     class, and in the other two stacks, the table of a pass holds the chains' lines.  The table of a pass of any length
@@ -1521,7 +1521,7 @@ def test_the_readme_lines_of_the_rows_are_the_rendered_table():
             rendered(stack, tokens=tokens)["mlp.gate_up"] == lines["mlp.gate_up"] for tokens in (65, 1024, 8192)
         ), "the interim row: the line of 64 tokens"
         layer = "linear_attention.prompt"  # its first row names compute capability 10.0 alone (``test_model_samples_prompt_op.py``)
-        for cc in PASS_CLASSES[1:]:  # the other two classes the rows name: the lines of compute capability 10.0, but for that block's
+        for cc in PASS_CLASSES[1:]:  # the other class the rows name: the lines of compute capability 10.0, but for that block's
             assert {**rendered(stack, cc), layer: lines[layer]} == lines and rendered(stack, cc)[layer] != lines[layer], (stack, cc)
         assert all(rendered(stack, cc)[block] == chains[block] for cc in OTHER_CLASSES[:2] for block in BLOCKS), stack
     assert all(rendered("fe-cublas")[block] == chains[block] for block in BLOCKS)

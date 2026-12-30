@@ -200,7 +200,7 @@ def _judged(checks):
 def test_the_row_of_the_entry_in_a_pass_and_where_it_serves():
     """The first row of a pass's norm block is the decode step's kernel row: the same key, stacks, band, form, call sites
     and widths, so a pass calls the entry as the step does and is held to the step's band.  What it states for itself:
-    compute capability 10.0, 10.3 and 10.7 -- the classes the kernel rows of a pass name --, every pass (two tokens per sequence
+    compute capability 10.0 and 10.7 -- the classes the kernel rows of a pass name --, every pass (two tokens per sequence
     or more), 2 to ``PASS_ROWS`` rows: the one block of a pass whose ceiling is above its step row's.  It serves the
     stacks of the step's row at every row count of a pass; the chain below it serves the other stacks, every other
     GPU class -- a 10.x class the row does not name included --, another width, and an override of the block.  A step of one
@@ -220,7 +220,7 @@ def test_the_row_of_the_entry_in_a_pass_and_where_it_serves():
     assert (row.key, row.stacks, row.band, row.form, row.sites, row.widths) == (step.key, step.stacks, step.band, step.form, step.sites, step.widths)
     assert row.band == BAND and row.band in tie_out.BANDS and row.sites == configs.NORM_FORMS and row.form == (("PDL", True), ("PDL_RELEASE", True))
     assert row.stacks == ("native", "fe-entries") and row.widths == (("hidden", 5120),)
-    assert (row.classes, row.sequences, row.tokens, row.rows) == (("cc10.0", "cc10.3", "cc10.7"), (1, None), (2, None), (2, configs.PASS_ROWS))
+    assert (row.classes, row.sequences, row.tokens, row.rows) == (("cc10.0", "cc10.7"), (1, None), (2, None), (2, configs.PASS_ROWS))
     assert row.serves == f"rows 2-{configs.PASS_ROWS:,}" and row.fallback == "" and row.measured == () and row.batch_invariant == ()
     assert step.rows[1] < configs.PASS_ROWS, "the step's row ends below a full pass: the ceiling of the pass row is its own"
     assert providers.factories()[KEY] is fe.AddNormQuantDecodeBlock
@@ -252,7 +252,7 @@ def test_the_row_of_the_entry_in_a_pass_and_where_it_serves():
 
     for stack in configs.EVERY:
         mine = stack in row.stacks
-        for cc in ((10, 0), (10, 3), (10, 7)):
+        for cc in ((10, 0), (10, 7)):
             for count in (2, 32, 33, 64, 65, 1024, configs.PASS_ROWS):
                 assert selected(cc, 1, count, stack) == (KEY if mine else CHAIN), (stack, cc, count)
             for sequences, tokens in ((4, 256), (16, 512), (3, 7), (128, 64)):
@@ -265,7 +265,7 @@ def test_the_row_of_the_entry_in_a_pass_and_where_it_serves():
     for sequences, tokens in ((1, 1), (2, 1), (1, configs.PASS_ROWS + 1), (2, configs.PASS_ROWS // 2 + 1)):
         assert not row.serves_run(sequences, tokens), "a decode step, and a pass of more rows than the configuration's: not a run of this row"
     for cc in ((10, 1), (10, 2), (12, 0)):
-        with pytest.raises(NotImplementedError, match=rf"serves compute capability 10\.0 or 10\.3 or 10\.7; this device is {cc[0]}\.{cc[1]}"):
+        with pytest.raises(NotImplementedError, match=rf"serves compute capability 10\.0 or 10\.7; this device is {cc[0]}\.{cc[1]}"):
             selected(cc, 1, 1024, "native", key=KEY)
     with pytest.raises(NotImplementedError, match="serves hidden 5120; this model has"):
         selected((10, 0), 1, 1024, "native", key=KEY, model=tiny)
@@ -276,9 +276,9 @@ def test_the_row_of_the_entry_in_a_pass_and_where_it_serves():
     title = configs.PROMPT_BLOCK_TITLES[BLOCK]
     served = f"| {title} | 129 | `{KEY}` | cudnn.AddNormQuantDecode [PDL True, PDL_RELEASE True] + one of 6 forms, by call site |"
     for stack in row.stacks:
-        assert all(served in configs.readme_table(calls, stack, cc, **of_pass) for cc in ((10, 0), (10, 3), (10, 7))), stack
+        assert all(served in configs.readme_table(calls, stack, cc, **of_pass) for cc in ((10, 0), (10, 7))), stack
     assert served in (MODELS / "qwen_dense" / "README.md").read_text().splitlines(), "the line of the row in the family's README is the rendered one"
-    for stack, cc in (("native", (10, 1)), ("native", (10, 2)), ("fe-entries", (12, 0)), ("fe-cublas", (10, 7)), ("reference", (10, 3))):
+    for stack, cc in (("native", (10, 1)), ("native", (10, 3)), ("fe-entries", (12, 0)), ("fe-cublas", (10, 7)), ("reference", (10, 0))):
         assert f"| {title} | 129 | `{CHAIN}` | " in configs.readme_table(calls, stack, cc, **of_pass), (stack, cc)
 
 
@@ -335,7 +335,7 @@ def test_a_pass_has_a_kernel_row_under_every_block_on_the_samples_stack_at_one_s
 def test_a_plan_of_a_pass_declines_an_installation_without_the_entry_and_does_not_fall_to_the_chain(monkeypatch):
     """Where the row serves, the plan of a pass asks the installation for the entry: a cuDNN Frontend without it is a
     ``NotImplementedError`` that names the fix -- a SKIP of the cell, never a pass on the chain below the row -- on each
-    of the three GPU classes the row names.  The same plan on a stack or a class whose row is the chain asks nothing of it."""
+    of the two GPU classes the row names.  The same plan on a stack or a class whose row is the chain asks nothing of it."""
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.providers import fe
     from model_samples.qwen_dense import QwenDense, configs
@@ -348,7 +348,7 @@ def test_a_plan_of_a_pass_declines_an_installation_without_the_entry_and_does_no
 
     passes = QwenDense().pass_model()
     monkeypatch.setattr(fe.AddNormQuantDecodeBlock, "_cudnn", lambda self: Older())
-    for stack, cc in ((stack, cc) for stack in ("native", "fe-entries") for cc in ((10, 0), (10, 3), (10, 7))):
+    for stack, cc in ((stack, cc) for stack in ("native", "fe-entries") for cc in ((10, 0), (10, 7))):
         with pytest.raises(
             NotImplementedError, match=r"needs nvidia-cudnn-frontend with the add \+ RMSNorm \+ quantise decode step \(>= 1.33.0\); this is 1.32.3"
         ):

@@ -395,8 +395,8 @@ def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRE
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "every other call of the pass computes what a pass of reference chains computes"
     # the operation at every layer and part, against the chain from the chain's own state -- and beside its row whatever other kernel rows a
-    # pass of this stack has at these rows (that of the in-projection, where a part is a pass of at most 32 rows on compute capability 10.0,
-    # 10.3 and 10.7, the MLP's and the head's entries, and that of the gated attention block, where it serves the attention layer): every
+    # pass of this stack has at these rows (that of the in-projection, where a part is a pass of at most 32 rows on compute capability 10.0
+    # and 10.7, the MLP's and the head's entries, and that of the gated attention block, where it serves the attention layer): every
     # kernel row of the plans of the case's passes, as the run counted them from those plans, inside its band -- and no other count
     planned = re.search(r"^\[op\] case rows: the plans of its passes have (\d+) kernel rows \((.*)\)$", "\n".join(body), re.MULTILINE)
     assert planned and BLOCK in planned.group(2).split(", "), "the run prints the kernel rows of the plans of the case's passes, the operation's among them"

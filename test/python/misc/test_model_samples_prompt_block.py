@@ -467,7 +467,7 @@ HELD, OUTSIDE = f"  [band: {BAND}]  PASS", f"  [band: {BAND}]  FAIL"
 def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_run():
     """The attention layer of a prompt pass has two rows of ``cudnn.GatedAttentionBlockFwd`` in front of its reference chain:
     one sequence at 2 tokens to the rows of a pass and four sequences at 2 to a quarter of them each (``PASS_ROWS`` of
-    the family's configuration; no length is written here), on compute capability 10.0, 10.3 and 10.7 -- each class by
+    the family's configuration; no length is written here), on compute capability 10.0 and 10.7 -- each class by
     its name, never as ``cc10.x`` --, in the two stacks whose rows are kernels on the stored formats, at the published
     widths.  Every other shape, class, stack and width resolves to the chain.  The adapter says on stated facts what a plan and a load read from it: the entry, its
     kernels as census entries (eight launches a call, each held by the head of its name, in front of the pattern
@@ -487,7 +487,7 @@ def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_r
     longest = {1: configs.PASS_ROWS, 4: configs.PASS_ROWS // 4}  # a full pass at either sequence count
     for row, sequences, tokens in ((one, 1, longest[1]), (four, 4, longest[4])):
         assert (row.classes, row.stacks, row.band, row.fallback, row.widths) == (
-            ("cc10.0", "cc10.3", "cc10.7"),
+            ("cc10.0", "cc10.7"),
             ("native", "fe-entries"),
             BAND,
             "",
@@ -501,8 +501,8 @@ def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_r
         )
         assert (
             not row.serves_run(sequences + 1, 2)
-            and all(row.serves_class(cc) for cc in ((10, 0), (10, 3), (10, 7)))
-            and not any(row.serves_class(cc) for cc in ((10, 1), (12, 0), (8, 0)))
+            and all(row.serves_class(cc) for cc in ((10, 0), (10, 7)))
+            and not any(row.serves_class(cc) for cc in ((10, 1), (10, 3), (12, 0), (8, 0)))
         )
         assert row.serves.startswith(f"{sequences} sequence{'s' if sequences > 1 else ''} x 2-{tokens:,} tokens, ")
 
@@ -512,7 +512,7 @@ def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_r
         return resolved.rows["attention.prompt"].key, resolved["attention.prompt"]
 
     for stack in ("native", "fe-entries"):
-        for cc in ((10, 0), (10, 3), (10, 7)):  # the three classes the rows name: the block on each, at the same shapes
+        for cc in ((10, 0), (10, 7)):  # the two classes the rows name: the block on each, at the same shapes
             for sequences, tokens in ((1, 2), (1, 64), (1, 65), (1, longest[1]), (4, 2), (4, 65), (4, longest[4])):
                 key, block = served(cc, sequences, tokens, stack)
                 assert key == BLOCK_KEY and type(block) is fe.GatedAttentionExtendBlock, (stack, cc, sequences, tokens)
@@ -520,9 +520,9 @@ def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_r
             ((10, 0), 2, 64),
             ((10, 0), 8, 128),
             ((10, 0), 16, 64),
-            ((10, 3), 2, 64),
             ((10, 7), 16, 64),
             ((10, 1), 1, 65),
+            ((10, 3), 1, 65),
             ((12, 0), 4, 64),
             ((8, 0), 1, 65),
         ):

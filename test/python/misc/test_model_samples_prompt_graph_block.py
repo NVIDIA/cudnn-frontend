@@ -349,7 +349,7 @@ def _operands(rows, shape, seed=2, scales=(0.03125, 0.0078125)):
 @pytest.mark.cpu_only_test
 def test_every_row_count_of_a_pass_is_served_by_exactly_one_row_or_by_the_chain():
     """The table of a pass has, for each projection, the decode step's row, the graph's row behind it and the chain.
-    On compute capability 10.0, 10.3 and 10.7, in each of the two stacks that have the rows, every row count from 2 to 8,192 is
+    On compute capability 10.0 and 10.7, in each of the two stacks that have the rows, every row count from 2 to 8,192 is
     held by exactly one row above the chain or by none -- then the chain serves: the ranges do not overlap and leave
     no row count out.  The graph's row is where the table says: from ``GRAPH_IN_FIRST`` rows for the in-projection,
     right behind the entry's last, and from ``GRAPH_OUT_FIRST`` rows of the stack for the out-projection, to the rows
@@ -362,7 +362,7 @@ def test_every_row_count_of_a_pass_is_served_by_exactly_one_row_or_by_the_chain(
     from model_samples.qwen_dense import QwenDense, configs
 
     table, last = configs.PROMPT_PROVIDERS, configs.PASS_ROWS
-    named, others = ((10, 0), (10, 3), (10, 7)), ((9, 0), (10, 1), (10, 2), (8, 0), (12, 0))
+    named, others = ((10, 0), (10, 7)), ((9, 0), (10, 1), (10, 3), (8, 0), (12, 0))
     assert providers.factories()[KEY] is fe_graph.MatmulFp8GraphBlock and providers.ENTRY_NAMES[KEY] == ENTRY and KEY in providers.KEYS
     assert configs.GRAPH_IN_FIRST == 33 and set(configs.GRAPH_OUT_FIRST) == {"native", "fe-entries"} == set(configs.CHECKED_STACKS)
     assert all(2 <= first <= last for first in configs.GRAPH_OUT_FIRST.values())
@@ -374,7 +374,7 @@ def test_every_row_count_of_a_pass_is_served_by_exactly_one_row_or_by_the_chain(
         for row in rows:
             first = row.rows[0]
             assert all(firsts[block][stack] == first for stack in row.stacks), "the stacks of a row start at its first row count"
-            assert (row.classes, row.sequences, row.tokens, row.rows) == (("cc10.0", "cc10.3", "cc10.7"), (1, None), (2, None), (first, last))
+            assert (row.classes, row.sequences, row.tokens, row.rows) == (("cc10.0", "cc10.7"), (1, None), (2, None), (first, last))
             assert (row.band, row.fallback, row.form, row.measured, row.batch_invariant) == (BAND, "", (), (), ()) and row.band in tie_out.BANDS
             assert row.serves == f"rows {first:,}-{last:,}" and row.sites == ((site, tuple(zip(fe_graph.SHAPE_FIELDS, PUBLISHED[block]))),)
             assert row.one_scale == (site,) and row.serves_merge(None) and row.serves_merge(None, "largest_scale") and not row.serves_merge(None, "own_scale")
@@ -397,7 +397,7 @@ def test_every_row_count_of_a_pass_is_served_by_exactly_one_row_or_by_the_chain(
             holding = [row.key for row in above if row.serves_run(1, count)]
             assert len(holding) == (0 if below == CHAIN_KEY and count < first else 1), (block, stack, count, holding)
             assert selected(block, (10, 0), 1, count, stack) == (below if count < first else KEY), (block, stack, count)
-        # the other two classes the rows name: the same row at the row counts on either side of each row's first and last
+        # the other class the rows name: the same row at the row counts on either side of each row's first and last
         for cc in named[1:]:
             for count in (2, first - 1, first, first + 1, 1024, last):
                 assert selected(block, cc, 1, count, stack) == selected(block, (10, 0), 1, count, stack), (block, stack, cc, count)
@@ -1274,7 +1274,7 @@ def test_the_readme_names_the_rows_of_the_graph_as_the_table_renders_them():
     rows: at the rows of the longest pass both projections are the graph's line, with the weight shape of its one call
     site; each row's line starts at its first row count as the table has it, and one row below it the line is the one
     of the row in front -- the decode entry, the library's multiply, or the chain.  The lines are the same on the
-    three GPU classes the rows name, but for the linear-attention layer's, whose first row names one class
+    two GPU classes the rows name, but for the linear-attention layer's, whose first row names one class
     (``test_model_samples_prompt_op.py``).  On the other two stacks and on another GPU class the table renders the
     chain's line."""
     from model_samples.qwen_dense import QwenDense, configs
@@ -1299,7 +1299,7 @@ def test_the_readme_names_the_rows_of_the_graph_as_the_table_renders_them():
         assert rendered(stack, first_in)[IN] == graph[IN] and f"| `{ENTRY_KEY}` | " in rendered(stack, first_in - 1)[IN], stack
         below = LIBRARY_KEY if stack == "native" else CHAIN_KEY
         assert rendered(stack, first_out)[OUT] == graph[OUT] and f"| `{below}` | " in rendered(stack, first_out - 1)[OUT], stack
-        for cc in ((10, 3), (10, 7)):  # the other two classes the rows name: the lines of compute capability 10.0
+        for cc in ((10, 7),):  # the other class the rows name: the lines of compute capability 10.0
             assert all(
                 but_the_layer(rendered(stack, tokens, cc)) == but_the_layer(rendered(stack, tokens))
                 for tokens in (first_in - 1, first_in, first_out - 1, first_out, configs.PASS_ROWS)

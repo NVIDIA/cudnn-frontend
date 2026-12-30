@@ -17,8 +17,8 @@ Stand-ins for the two adapters run here: the reference multiply under the row's 
 With them a pass leaves the bytes of the reference chain, so these tests hold everything of the rows but the kernels'
 own arithmetic -- which the GPU cells of ``test/python/linear_attention/frost`` judge in the band of the rows:
 
-* the rows: each is the step's row in key, band, form, call sites, widths and stacks, on compute capability 10.0,
-  10.3 and 10.7, from two rows of a pass up to the step's own ceiling; where each is selected and where the chain
+* the rows: each is the step's row in key, band, form, call sites, widths and stacks, on compute capability 10.0
+  and 10.7, from two rows of a pass up to the step's own ceiling; where each is selected and where the chain
   below it serves -- by rows, not by tokens --, in every stack and on the GPU classes the rows do not name;
 * the plan of a pass on stated device facts: the adapters, what the run says of its prefill kernels, the kernels the
   kernel check expects at every call, and the library that is not installed -- a decline by name, never the chain;
@@ -177,7 +177,7 @@ def _judged(checks, block):
 @pytest.mark.cpu_only_test
 def test_the_rows_of_the_projections_and_where_they_serve():
     """The first row of each projection of a pass is the decode step's own row -- key, band, form, call sites, widths,
-    stacks -- on compute capability 10.0, 10.3 and 10.7, each class by its name, from two rows: to the
+    stacks -- on compute capability 10.0 and 10.7, each class by its name, from two rows: to the
     step's own ceiling of 32 rows for the entry of the in-projection, and to the row in front of the graph's first for
     the library's multiply, whose step row names no ceiling.  No ceiling is lifted and no row of a verify step is a row
     of a pass.  Behind it stands the row of the graph, and the chain below serves everywhere else: the other stacks,
@@ -201,8 +201,8 @@ def test_the_rows_of_the_projections_and_where_they_serve():
         assert all(getattr(row, field) == getattr(of_step, field) for field in same), "the step's row, field by field"
         assert row.band == BAND and row.band in tie_out.BANDS and row.fallback == ""
         assert row.batch_invariant == (), "no class on which the row of a pass is stated batch-invariant"
-        assert row.classes == ("cc10.0", "cc10.3", "cc10.7"), "each class by its name: none the step's row does not serve"
-        assert all(row.serves_class(cc) and of_step.serves_class(cc) for cc in ((10, 0), (10, 3), (10, 7)))
+        assert row.classes == ("cc10.0", "cc10.7"), "each class by its name: none the step's row does not serve"
+        assert all(row.serves_class(cc) and of_step.serves_class(cc) for cc in ((10, 0), (10, 7)))
         assert not any(row.serves_class(cc) for cc in ((10, 1), (8, 0), (12, 0)))
         # the range: two tokens per sequence or more, from two rows; never past the step's own ceiling -- the rows of a pass where the step names none
         ceiling = configs.PASS_ROWS if of_step.rows[1] is None else of_step.rows[1]
@@ -221,7 +221,7 @@ def test_the_rows_of_the_projections_and_where_they_serve():
     for stack in configs.EVERY:
         for cc in ((10, 0), (10, 3), (10, 7), (10, 1), (8, 0), (12, 0)):
             for tokens in (2, 32, 33, first_out - 1, first_out, 65, 1024, 8192):
-                run = cc in ((10, 0), (10, 3), (10, 7)) and stack in ("native", "fe-entries")  # where a row above the chain serves
+                run = cc in ((10, 0), (10, 7)) and stack in ("native", "fe-entries")  # where a row above the chain serves
                 of_in = CHAIN_KEY if not run else ENTRY_KEY if tokens <= LAST_ROWS else GRAPH_KEY
                 assert selected(IN, cc, 1, tokens, stack) == of_in, (stack, cc, tokens)
                 below = LIBRARY_KEY if stack == "native" else CHAIN_KEY  # in front of the graph's first row count: the library where it is a row
@@ -733,7 +733,7 @@ def test_the_table_renders_the_row_of_that_pass_for_each_projection():
     on_chain = f"| {titles[OUT]} | 48 | `{CHAIN_KEY}` | torch_ref.linear, fallback: reference chain |"
     assert lines("fe-entries", (10, 0), LAST_ROWS)[IN] == short[IN] and lines("fe-entries", (10, 0), LAST_ROWS)[OUT] == on_chain
     layer = "linear_attention.prompt"  # its first row names compute capability 10.0 alone (``test_model_samples_prompt_op.py``)
-    for cc in ((10, 3), (10, 7)):  # the other two classes the rows name: the lines of compute capability 10.0, but for that block's
+    for cc in ((10, 7),):  # the other class the rows name: the lines of compute capability 10.0, but for that block's
         for tokens, on_10_0 in ((LAST_ROWS, short), (64, longer)):
             assert {**lines("native", cc, tokens), layer: on_10_0[layer]} == on_10_0 and lines("native", cc, tokens)[layer] != on_10_0[layer], (cc, tokens)
         assert lines("fe-entries", cc, LAST_ROWS)[IN] == short[IN] and lines("fe-entries", cc, LAST_ROWS)[OUT] == on_chain, cc

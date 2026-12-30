@@ -84,7 +84,7 @@ are: the same kernels, the same tokens, a host round trip per block.
 ``decode-step``, is the run as it always was.  The parts, the limits and the memory of the route are the family's
 (``qwen_dense/README.md``, "The prompt pass").  Every block of a pass is a reference chain but where a row of the
 family's table serves it: the recurrence of a linear-attention layer, which cuDNN Frontend's operation serves on
-compute capability 10.0, 10.3 and 10.7 in the provider stacks, the attention layer, which is one call of
+compute capability 10.0 and 10.7 in the provider stacks, the attention layer, which is one call of
 ``cudnn.GatedAttentionBlockFwd`` on those classes in the stacks ``native`` and ``fe-entries``, the two
 projections of a linear-attention layer and the add + RMSNorm + quantise, which have kernel rows on those
 classes in those two stacks, and blocks of the MLP and of the head, which run on the decode step's kernel

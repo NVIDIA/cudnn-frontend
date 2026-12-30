@@ -269,7 +269,7 @@ def test_the_row_of_the_entries_and_where_it_serves():
     row of the recurrence alone and the chain: a plan takes the first row that serves, so a pass is on it where the
     row above does not serve and it does -- a GPU class or a hidden width that row does not name --, and elsewhere by an override
     of the block alone.  It claims what the row below it claims -- compute capability
-    10.0, 10.3 and 10.7, each by its name, the three provider stacks, two tokens per sequence or more at up to ``PASS_ROWS`` rows, the published head
+    10.0 and 10.7, each by its name, the three provider stacks, two tokens per sequence or more at up to ``PASS_ROWS`` rows, the published head
     counts -- and the conv's four taps; its band is ``gdn_prompt_entries``.  Its key is in the closed list with its
     factory and its entry text, which names the part that has no entry; it is no row of a step."""
     from model_samples import blocks, providers, tie_out
@@ -281,7 +281,7 @@ def test_the_row_of_the_entries_and_where_it_serves():
     assert [row.key for row in rows] == [GATES, KEY, RECURRENCE, CHAIN], "below the row of the kernel's gate values, above the recurrence alone and the chain"
     _, row, below, _ = rows
     assert (row.classes, row.stacks, row.sequences, row.tokens, row.rows) == (below.classes, below.stacks, below.sequences, below.tokens, below.rows)
-    assert row.classes == ("cc10.0", "cc10.3", "cc10.7"), "each class by its name, never cc10.x for the classes in between"
+    assert row.classes == ("cc10.0", "cc10.7"), "each class by its name, never cc10.x for the classes in between"
     assert row.rows == (2, configs.PASS_ROWS), "the row's ceiling is the configuration's, never a number of the row"
     assert row.serves == f"2 to {configs.PASS_ROWS:,} rows, two tokens per sequence or more, where the row above does not serve"
     assert below.serves == row.serves
@@ -319,12 +319,12 @@ def test_the_row_of_the_entries_and_where_it_serves():
         assert selected((10, 0), 1, published.chunk(1), stack, key=KEY) == KEY and selected((10, 0), 4, 2, stack, key=KEY) == KEY
         assert selected((10, 0), 1, published.chunk(1), stack, key=RECURRENCE) == RECURRENCE, "an override of the block: the row below"
         assert selected((10, 0), 1, published.chunk(1), stack, key=CHAIN) == CHAIN, "an override of the block: the chain"
-        for cc in ((10, 3), (10, 7)):  # the other two classes the row names: the row, as on 10.0
+        for cc in ((10, 7),):  # the other class the row names: the row, the default of a pass where the row above names no such class
             assert selected(cc, 1, published.chunk(1), stack) == KEY and selected(cc, 4, 256, stack) == KEY, (stack, cc)
             assert selected(cc, 4, 256, stack, key=RECURRENCE) == RECURRENCE and selected(cc, 4, 256, stack, key=CHAIN) == CHAIN, (stack, cc)
-        for cc in ((10, 1), (12, 0)):  # a class the row does not name, a 10.x class in between included: the chain
+        for cc in ((10, 1), (10, 3), (12, 0)):  # a class the row does not name, a 10.x class in between included: the chain
             assert selected(cc, 4, 256, stack) == CHAIN, (stack, cc)
-            with pytest.raises(NotImplementedError, match=rf"serves compute capability 10\.0 or 10\.3 or 10\.7; this device is {cc[0]}\.{cc[1]}"):
+            with pytest.raises(NotImplementedError, match=rf"serves compute capability 10\.0 or 10\.7; this device is {cc[0]}\.{cc[1]}"):
                 selected(cc, 4, 256, stack, key=KEY)
     with pytest.raises(NotImplementedError, match="serves la_key_heads 16, la_value_heads 48, la_head_dim 128, la_conv_width 4; this model has"):
         selected((10, 0), 4, 256, "native", key=KEY, model=tiny)
