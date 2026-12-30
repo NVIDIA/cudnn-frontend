@@ -19232,9 +19232,10 @@ The tests pin two CTAs and LPT scheduling. The graph check uses an independent
 reference. The standalone check also compares the byte view of the live output.
 These tests cover the forward V load only. Backward uses separate kernels.
 
-From `test/python` on each device, run the same selection against the parent
-and the change. The parent failed all four cases with NaNs in the first
-sequence. All four passed with isolated V loads.
+From `test/python` on each device, run the selection below with the same
+test file on both builds. The original four cases produced NaNs in the first
+sequence on develop at `0023fb394f` and passed with isolated V loads.
+The later causal parametrization brings the selection to six cases.
 
 ```bash
 T=sdpa/frost/test_sdpa_fwd_dsl_sm100.py
@@ -19242,7 +19243,7 @@ python -m pytest -vv -rs -m L0 "$T::test_dsl_sm100_thd_adjacent_v_tail" "$T::tes
 ```
 
 Each GPU also passed the forward determinism selection below twice, with 64
-tests per run and 60 fresh parent references. The second run used the
+tests per run and 60 fresh baseline references. The second run used the
 same GPU and runtime. No committed reference changed.
 
 ```bash
@@ -19254,22 +19255,24 @@ tests=(sdpa/frost/test_sdpa_fwd_thd_whole_pack_sm100_determinism.py
        "$T::TestSplitCombineZeroWeight::test_replay_and_batch_invariance"
        "$T::TestSingleSequenceSetup::test_batch_bytes"
        "$T::TestUnifiedSplitSetup::test_batch_bytes")
-CUDNN_DETERMINISM_RECORD="$new_dir" python -m pytest -vv -rs -m L0 "${tests[@]}"   # parent
+CUDNN_DETERMINISM_RECORD="$new_dir" python -m pytest -vv -rs -m L0 "${tests[@]}"   # 0023fb394f
 CUDNN_DETERMINISM_GOLDENS="$new_dir" python -m pytest -vv -rs -m L0 "${tests[@]}"  # change
 ```
 
 ### Two-CTA overlap and causal value tails
 
-The graph selection above also covers top-left causal masking. On GB200 and
-GB300 with CuTeDSL 4.9.0, the six adjacent-sequence cases failed on the
-parent and passed after isolation. The four graph cases exercise packed
-and unpacked queries with and without the causal mask. A separate delay
-test exercises the lifetime of the final probability fragment and the
-output tile, including a second group with only one live row.
+The expanded selection adds top-left causal masking to the packed and
+unpacked graph cases. On GB200 and GB300 with CuTeDSL 4.9.0, all six
+adjacent-sequence cases failed on `0023fb394f` and passed after isolation.
+To reproduce the failures, use the expanded test file with the kernel from
+`0023fb394f`. The overlap change's parent (`9758f5ca9d`) already isolates V.
+
+A separate delay test exercises the lifetime of the final probability
+fragment and the output tile, including a second group with only one live row.
 
 Both GPUs used CUDA 13.5, cuDNN 9.30 and PyTorch 2.15.0a0+fd23299d96.nv26.11.
 Each passed the 64-case forward determinism selection above against 60
-fresh parent references from the same GPU and runtime.
+fresh references from the same baseline, GPU and runtime.
 
 | Additional forward L0 selection | GB200 | GB300 |
 |---|---|---|
@@ -19287,5 +19290,5 @@ CUDNN_DETERMINISM_GOLDENS="$new_dir" python -m pytest -vv -rs -m L0 "$T" -k "(th
 
 With CuTeDSL 4.8.0 on the same GPU types and software stack, the final source
 also passed all six adjacent cases, eight delay cases and 64 determinism
-cases per device. The six adjacent cases failed on the parent. Each run
+cases per device. All six adjacent cases failed on `0023fb394f`. Each run
 compared against 60 fresh references recorded with the same DSL version.
