@@ -1231,7 +1231,9 @@ The recurrence of a linear-attention layer of a pass runs on cuDNN Frontend's pu
 - The identity of a tensor says nothing of its values. A host fact that stands for them is made WITH the tensor,
   from the same numbers (`SequenceSlots.made`), and carries the tensor's count of in-place writes; it holds only
   while that count stands (`RecurrentSlots.slot_range`), and a pair without one is never taken. Detector:
-  `test_slot_ids_written_in_place_are_read_by_their_values_again`.
+  `test_slot_ids_written_in_place_are_read_by_their_values_again`. The count is PyTorch's: a write through
+  `.data`, through a NumPy or DLPack alias, or by a kernel handed the tensor as an output moves no count, so
+  nothing writes that tensor at all -- other slot ids are a new pair or a tensor of the caller's own.
 - Two ways through a block that leave the same bytes are told apart by the block's own word, never by its results:
   `history_by` says how the last call took the history. A run that times or counts a call of such a row asserts
   that word before it reads a figure; a silent way back otherwise reads as "no gain".

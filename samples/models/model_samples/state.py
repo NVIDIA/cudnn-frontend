@@ -658,7 +658,12 @@ class SequenceSlots(NamedTuple):
     with the range only while that count has not moved (``RecurrentSlots.slot_range``), so a tensor that was written
     behind the pair is one whose slots are known by its values alone.  A pair put together by hand states its own
     ``written`` and, with it, that its tensor holds the range in order; one without (``None``, also what a tensor
-    made in inference mode gives) is never taken as a range."""
+    made in inference mode gives) is never taken as a range.
+
+    The count is PyTorch's and sees the writes PyTorch counts, no others: a write through ``ids.data``, through a
+    NumPy or DLPack alias of the tensor, or by a kernel handed it as an output moves no count, and a pool would go
+    on answering with the range for other values.  So the tensor is written by nothing: code that needs other slot
+    ids makes a new pair, or a tensor of its own, which a pool reads by its values."""
 
     ids: torch.Tensor
     first: int
