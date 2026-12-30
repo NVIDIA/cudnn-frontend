@@ -2693,3 +2693,37 @@ def test_propose_places_sm107_trailing_unsplit_runner_ups_behind_backend():
         max_total_seq_len_q=64,
     )
     _assert_split_before_backend_unsplit_after(facts)
+
+
+@pytest.mark.L0
+def test_sm100_window_decode_single_q_trails_split_launches_and_a_fast_backend(monkeypatch):
+    """cc 10.0 windowed paged single-row D128 decode in the single-Q class: FROST trails a plan that reduces its KV split in a second
+    launch or folds too few visible KV tiles, and, behind eng10 on a backend from SM100_WINDOW_DECODE_FAST_BACKEND_SINCE, a launch of
+    SM100_WINDOW_DECODE_FAST_BACKEND_WAVES or more waves. An older backend, another lead engine or a smaller launch keeps the table's lead."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    since = placement.SM100_WINDOW_DECODE_FAST_BACKEND_SINCE
+    version = [since]
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: version[0])
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM100)
+    fast = next(iter(placement.SM100_WINDOW_DECODE_FAST_BACKEND_ENGINES))
+    trails = placement._sm100_window_decode_single_q_trails
+    decode = dict(has_paged_kv=True, padded=True, page_size=16, h_q=156, h_kv=13, s_kv=33408, window_left=135, backend_lead_engine=fast)
+    f = lambda **over: _facts(**{**decode, **over})  # noqa: E731
+    big = f(b=64)
+    assert placement_table.class_key(_SM100, big)[3:] == ((128, 128), "q1", "paged", "window", False, "gqa", False)
+    assert big.b * big.h_kv >= placement.SM100_WINDOW_DECODE_FAST_BACKEND_WAVES * big.device_sm_count
+    assert placement_table.lookup(_SM100, big) and trails(big) and placement.place(spec, big) == placement.TRAIL
+    assert not trails(f(b=64, backend_lead_engine=8)), "trails behind an engine the gate does not name"
+    version[0] = since - 1
+    assert not trails(big) and placement.place(spec, big) == placement.LEAD, "trails on a backend before the fast one"
+    version[0] = since
+    row = [trails(f(b=b)) for b in (16, 24, 32, 40, 48, 64, 96, 128)]
+    assert row == sorted(row) and not row[0] and row[-1], "a smaller launch trails where a bigger one leads"
+
+    for split, cluster_reduce, window, want in ((2, False, 1023, True), (2, True, 255, True), (2, True, 1023, False), (1, None, 255, False)):
+        knobs = replace(heuristics.SdpaFwdKnobs(), split_kv=split, cluster_reduce=cluster_reduce)
+        small = f(b=1, window_left=window)
+        monkeypatch.setattr(heuristics, "planned_plan", lambda facts, k=knobs: (spec, k))
+        assert trails(small) == want, (split, cluster_reduce, window)
