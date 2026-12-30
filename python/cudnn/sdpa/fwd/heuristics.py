@@ -3122,12 +3122,12 @@ def _sm100_nonpaged_thd_pack_first(caps: Capabilities, facts) -> bool:
 
 
 def _sm100_paged_thd_d64_decode_split(caps: Capabilities, facts, pack_g: int, cga: Optional[int]) -> bool:
-    """Paged mask-free half THD D64 at one query row on cc 10.0, on the unpacked set (one CTA per query head and sequence) over the
-    packed THD split host: its KV walk splits on the single-Q decode model (_SM100_DECODE_SPLIT) where the launch leaves SMs idle
+    """Paged mask-free half THD D64 at one query row on cc 10.0 / 10.3, on the unpacked set (one CTA per query head and sequence) over
+    the packed THD split host: its KV walk splits on the single-Q decode model (_SM100_DECODE_SPLIT) where the launch leaves SMs idle
     or a part-filled last wave, scoring the wave-filling odd splits too (_SM100_PAGED_THD_D64_DECODE_ODD_SPLITS)."""
     return (
         _sm100_f16(caps, facts)
-        and tuple(facts.device_cc or ()) == (10, 0)
+        and tuple(facts.device_cc or ()) in ((10, 0), (10, 3))
         and facts.thd
         and facts.has_paged_kv
         and (facts.d_qk, facts.d_v) == (64, 64)
@@ -5029,6 +5029,12 @@ SM100_THD_SHORT_Q_SPLIT_MAX_S_Q = 7  # nonpaged_thd_split_choice's prefill band 
 SM100_THD_SHORT_Q_OVERFULL_MIN_TILES = 8  # KV tiles per half when the short-Q split overfills its wave budget
 
 
+def _device_scale(facts) -> bool:
+    from ..graph_analyzer import device_scale
+
+    return device_scale(facts)
+
+
 def _sm100_short_q_split(facts) -> Tuple[Tuple[int, bool], str]:
     """nonpaged_thd_split_choice's (split count, packing) inside _sm100_short_q_thd_split, and what set it: "wave" (the budget's
     choice, split or not), "overfull" (halving a long cache past the budget), "short_kv" (_sm100_q1_short_kv_split) or "short_q"
@@ -5037,9 +5043,9 @@ def _sm100_short_q_split(facts) -> Tuple[Tuple[int, bool], str]:
     choice = _thd_split_wave_choice(facts, kv_tiles=kv_tiles, counted=True, rubin=False)
     if choice[0] > 1:
         return choice, "wave"
-    if tuple(facts.device_cc or ()) == (10, 3) and facts.dynamic_scale:
-        # A runtime attn_scale keeps the unsplit tile there: it trails the backend (placement._runtime_scale_behind_backend), and
-        # the split was never timed against it.
+    if tuple(facts.device_cc or ()) == (10, 3) and facts.dynamic_scale and not _device_scale(facts):
+        # A host runtime attn_scale keeps the unsplit tile there: it trails the backend (placement._runtime_scale_behind_backend).
+        # A device-resident one leads it (placement._device_scale_guarded_lead) and halves like a float scale.
         return choice, "wave"
     # Past the wave budget a 1-7 row launch is still bound by its KV loop: halving it beats the unsplit tile.
     if kv_tiles // 2 >= SM100_THD_SHORT_Q_OVERFULL_MIN_TILES:
@@ -6518,8 +6524,10 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
         policy_facts = replace(policy_facts, page_size=8)
     if mismatch(policy.capabilities, policy_facts) is not None:
         return []
-    # Knob generation still sees a runtime attn_scale (_sm100_short_q_split reads it); only the policy's admission drops it.
-    knob_facts = replace(policy_facts, dynamic_scale=True, scale_t=facts.scale_t) if facts.dynamic_scale else policy_facts
+    # Knob generation still sees a host runtime attn_scale (_sm100_short_q_split reads it); only the policy's admission drops it.
+    # A device-resident one generates float-scale knobs: the policy row does not admit it, so carrying it would drop every split.
+    host_scale = facts.dynamic_scale and not _device_scale(facts)
+    knob_facts = replace(policy_facts, dynamic_scale=True, scale_t=facts.scale_t) if host_scale else policy_facts
     sets = (
         _knob_sets(policy, knob_facts, device_split=device_split_domain(policy.capabilities, facts)) if kind == "A" else [_fallback_knobs(policy, policy_facts)]
     )

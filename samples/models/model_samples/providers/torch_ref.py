@@ -1218,9 +1218,13 @@ class GdnPromptEntries(GdnPromptRecurrence):
     * ``forced_rows`` / ``forced_state`` -- the chain's recurrence, token by token from the state the call started
       from, on the conv rows the BLOCK made in the same call (``block.conv``): the rows in front of the gated norm and
       the state of the call's sequences.  The band of the recurrence is that operation's own, on its own operands;
-    * ``gate_values`` -- the beta / alpha logits that recurrence was fed: the chain's function token by token at the
-      decode step's shapes (:func:`gdn_gates`), ``[rows, 2 V]`` bf16 in the pass's row order.  What the adapter makes
-      in ONE call of the same function over the rows of the pass is held to them byte for byte;
+    * ``gate_values`` -- the chain's own beta / alpha logits: its function token by token at the decode step's shapes
+      (:func:`gdn_gates`), ``[rows, 2 V]`` bf16 in the pass's row order.  What the adapter makes in ONE call for the
+      rows of the pass is held to them: byte for byte where that call is the same function, and then they are what
+      the recurrence above is fed.  Where a KERNEL makes the adapter's values (its ``gate_values_band`` names that
+      kernel's band) the recurrence above is fed the BLOCK's values of the same call (``block.gate_values``), as it
+      is fed the block's conv rows: the operation is judged on the operands it was handed, and the kernel's values
+      against the chain's are the line of the gate values alone;
     * ``normed_of(rows)`` -- the chain's gated norm of handed rows before the quantisation, bf16.
 
     ``block`` is the adapter this twin was made for; without one the conv rows fed are this twin's own."""
@@ -1248,13 +1252,19 @@ class GdnPromptEntries(GdnPromptRecurrence):
     def _recurrence(self, c, hidden, idx, p, slots, tokens: int):
         """The chain's recurrence on the conv rows ``c`` ``[rows, channels]``, token by token at the decode step's shapes
         from the state the slots ``idx`` hold, on a pool of its own -> ``(rows [rows, V, D] bf16, state [sequences, V, D,
-        D])``.  The pool of the call is read and left as it is.  Keeps the gate values it was fed (``gate_values``)."""
+        D])``.  The pool of the call is read and left as it is.  Keeps the chain's own gate values (``gate_values``) and
+        feeds the recurrence those -- or, where a kernel made the block's, the block's values of the same call."""
         sequences = int(idx.shape[0])
         work = RecurrentSlots(torch.cat((torch.zeros_like(slots.state[:1]), slots.state[idx])), torch.zeros_like(slots.conv_storage[:1]))
         ids = torch.arange(1, sequences + 1, dtype=torch.int32, device=c.device)
         cs, hs = c.unflatten(0, (sequences, tokens)), hidden.unflatten(0, (sequences, tokens))
         gates = [gdn_gates(hs[:, t], p, self.acc) for t in range(tokens)]  # the chain's: one call a token, one row a sequence
         self.gate_values = torch.stack(gates, dim=1).flatten(0, 1).to(BF16)
+        made = getattr(self.block, "gate_values", None)
+        if getattr(self.block, "gate_values_band", "bitwise") != "bitwise" and getattr(made, "shape", None) == self.gate_values.shape:
+            # a kernel made the block's values and its recurrence read them: the operand of the operation this one is the band of
+            fed = made.unflatten(0, (sequences, tokens)).to(self.acc)
+            gates = [fed[:, t] for t in range(tokens)]
         rows = [gdn_recurrence(cs[:, t].to(self.acc), gates[t], ids, p, work, self.acc) for t in range(tokens)]
         return torch.stack(rows, dim=1).flatten(0, 1), work.state[1:]
 

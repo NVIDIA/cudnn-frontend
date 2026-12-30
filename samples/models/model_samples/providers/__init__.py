@@ -56,6 +56,10 @@ ENTRY_NAMES: Dict[str, str] = {
         "cudnn.ops.causal_conv1d, cudnn.linear_attention.gated_delta_net and cudnn.GatedNormQuantPrefill, one call each for the pass, with "
         "torch_ref.gdn_gates in front of the recurrence (one call for the pass as well under fp64 accumulation)"
     ),
+    "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+fe.batch_invariant_matmul_bf16": (
+        "cudnn.ops.causal_conv1d, cudnn.linear_attention.gated_delta_net and cudnn.GatedNormQuantPrefill, one call each for the pass, with "
+        "the beta / alpha projection on a cudnn.pygraph matmul of bf16 operands, numerical note BATCH_INVARIANT, one call for the pass as well"
+    ),
     "fe.attention_prepare_decode": "cudnn.AttentionPrepareDecode",
     "fe.gated_attention_block_extend": "cudnn.GatedAttentionBlockFwd",
     "fe.attention_gate_quant_decode": "cudnn.AttentionGateQuantDecode",
@@ -346,6 +350,7 @@ def factories() -> Dict[str, Callable]:
         "fe.gdn_verify_fused": fe.GdnVerifyFusedBlock,
         "fe.gated_delta_net+torch_ref.gdn_chains": fe.GatedDeltaNetPromptBlock,
         "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates": fe.GdnPromptEntriesBlock,
+        "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+fe.batch_invariant_matmul_bf16": fe_graph.GdnPromptGraphGatesBlock,
         "fe.attention_prepare_decode": fe.AttentionPrepareDecodeBlock,
         "fe.gated_attention_block_extend": fe.GatedAttentionExtendBlock,
         "fe.attention_gate_quant_decode": fe.AttentionGateQuantDecodeBlock,

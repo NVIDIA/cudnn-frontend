@@ -859,6 +859,31 @@ def _locked_compile(cute, fn, args, kwargs):
         return cute.compile(fn, *args, **kwargs)
 
 
+def _lookup_memo(cache_key: str, symbol: str, options: str, portable: bool = False, *, device_index: Optional[int] = None) -> Tuple[Optional[tuple], Any]:
+    """Look up a compiled object before building the DSL arguments. A caller that always compiles
+    under device_context(device_index) can supply that ordinal to avoid binding a context on hits.
+    A scoped build still targets the scope's device, independent of the live compilation device.
+    """
+    if not memo_enabled():
+        return None, None
+    if device_index is None:
+        devices = _memo_device()
+    else:
+        from cudnn.frost.device import build_scope_device
+
+        target = build_scope_device()
+        devices = (device_index if target is None else target, device_index)
+    # Each tier has its own directory for recording entries.
+    memo_key = (*devices, os.environ.get("CUTE_DSL_ARCH", "auto"), cache_key, symbol, options, portable)
+
+    with _LOCK:
+        memo = _MEMO.get(memo_key)
+    if memo is not None:
+        _count("memo_hits")
+        _record(memo)
+    return memo_key, memo
+
+
 def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: str = "kernel", portable: bool = False, **kwargs: Any) -> Any:
     """``cute.compile(fn, *args, **kwargs)`` with a persistent object behind it.
 
@@ -886,15 +911,9 @@ def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: s
         _refuse_compile(symbol)
         _count("bypassed")
         return _locked_compile(cute, fn, args, kwargs)
-    # The tier is part of the key: a kernel memoised under one tier has no entry in the other tier's directory to record.
-    memo_key = (*_memo_device(), os.environ.get("CUTE_DSL_ARCH", "auto"), cache_key, symbol, options, portable) if memo_enabled() else None
-    if memo_key is not None:
-        with _LOCK:
-            memo = _MEMO.get(memo_key)
-        if memo is not None:
-            _count("memo_hits")
-            _record(memo)
-            return memo
+    memo_key, memo = _lookup_memo(cache_key, symbol, options, portable)
+    if memo is not None:
+        return memo
     compiled = _compile_persistent(fn, args, kwargs, cache_key=cache_key, symbol=symbol, options=options, portable=portable)
     if memo_key is not None:
         with _LOCK:

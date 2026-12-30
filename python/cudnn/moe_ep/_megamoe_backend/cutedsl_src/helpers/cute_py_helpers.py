@@ -9,6 +9,29 @@ from cutlass.cute.nvgpu import OperandMajorMode
 from .smem_workspace import SmemRegion
 
 
+def check_tensor_shape(name, tensor, expected_shape):
+    """Check fixed extents before a kernel reinterprets a layout. None leaves an axis to the caller."""
+    if len(tensor.shape) != len(expected_shape):
+        raise ValueError(f"{name} must be rank {len(expected_shape)}.")
+    invalid = None
+    for axis, (actual, expected) in enumerate(zip(tensor.shape, expected_shape)):
+        if expected is None:
+            continue
+        if isinstance(actual, int):
+            if actual != expected:
+                raise ValueError(f"{name} axis {axis} has {actual} entries, expected {expected}.")
+        else:
+            mismatch = cutlass.Int64(actual) != expected
+            invalid = mismatch if invalid is None else invalid | mismatch
+    if invalid is not None:
+        # Dynamic direct-JIT extents must be checked on the host before the first launch.
+        import cuda.bindings.driver as cuda
+        from cutlass._mlir.dialects import cuda as cuda_dialect
+
+        status = cutlass.Int32(invalid) * int(cuda.CUresult.CUDA_ERROR_INVALID_VALUE)
+        cuda_dialect.return_if_error([status.ir_value()])
+
+
 # Every block-scaled tcgen05 MMA kind accumulates in F32 and no other accumulator is legal, so
 # this belongs to the instruction family rather than being a caller choice.
 tcgen05_block_scaled_acc_dtype = cutlass.Float32
@@ -538,6 +561,7 @@ def _make_sf_region(
 __all__ = [
     "Tcgen05MmaInstruction",
     "Tcgen05TmemPlan",
+    "check_tensor_shape",
     "make_smem_layouts",
     "make_tcgen05_tmem_plan",
     "tcgen05_block_scaled_acc_dtype",

@@ -29,6 +29,10 @@ python files). Exit status 1 when any file violates a rule:
   ``running_max_step_finite_sentinel`` or ``row_max_for_exp2``; each
   ``running_max_step_finite_sentinel`` call passes the raw tile max first and a
   ``masked=`` guard (an inlined step turns a fully masked leading tile into NaN).
+* placement-admission: ``PLACEMENT_FILES`` rank plans that already passed admission, so they
+  carry no correctness verdict (``PLACEMENT_VERDICT_WORDS``: wrong, non-finite, crash, hang,
+  misread, ...). A backend defect is a guard in sdpa/fwd/backend_guard.py with a ``*_FIXED_IN``
+  bound; placement may key a lead on the guard's exported predicate.
 * gemm templates (run on the whole template set when any file under
   python/cudnn/gemm/frost/ is checked):
   - epilogue-parity: every template belongs to exactly one group per
@@ -101,6 +105,10 @@ TWO_PHASE_BARRIERS = {"python/cudnn/gemm/frost/projection_decode/kernel/fp8_proj
 
 SM107_FWD_ROOT = "python/cudnn/sdpa/fwd/kernels/sm107/"
 SM90_D128_MULTI_Q = "python/cudnn/sdpa/fwd/kernels/sm90/d128_f16_multi_q/kernel.py"
+PLACEMENT_FILES = ("python/cudnn/sdpa/fwd/placement.py",)
+PLACEMENT_VERDICT_WORDS = re.compile(
+    r"\b(correct(?:ness|ly)?|incorrect\w*|wrong\w*|non-?finite|crash\w*|hangs?|hung|misreads?|defects?|segfaults?|sigsegv|corrupt\w*)\b", re.I
+)
 _RAW_TILE_MAX = ("raw_max", "current_max_unscaled", "current_max_raw")
 
 GEMM_ROOT = "python/cudnn/gemm/frost/"
@@ -183,6 +191,10 @@ def missing_name_prefixes(tree: ast.AST, scope: tuple = ()) -> list:
                 child_scope = (*scope, child.name) if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) else scope
                 missing.extend(missing_name_prefixes(child, child_scope))
     return missing
+
+
+def placement_verdict_lines(text: str) -> list:
+    return [n for n, line in enumerate(text.splitlines(), 1) if PLACEMENT_VERDICT_WORDS.search(line)]
 
 
 def device0_queries(tree: ast.AST, lines: list) -> list:
@@ -317,6 +329,9 @@ def check_file(path: str, text: str) -> list:
         errors.extend(f"{rel}:{e}" for e in two_phase_barrier_errors(tree, TWO_PHASE_BARRIERS[rel]))
     if rel == SM90_D128_MULTI_Q:
         errors.extend(f"{rel}:{e}" for e in sm90_d128_multi_q_errors(tree))
+    if rel in PLACEMENT_FILES:
+        for line in placement_verdict_lines(text):
+            errors.append(f"{rel}:{line}: placement only ranks admitted plans; state a backend correctness verdict as a guard in sdpa/fwd/backend_guard.py")
     return errors
 
 
