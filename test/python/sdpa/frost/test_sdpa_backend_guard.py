@@ -2142,13 +2142,22 @@ def _dense_override_graph(d, mask):
     return g, (B, hq, hk, S)
 
 
-def _run_dense_override(g, declared, d, mask, b, s_q, s_kv, index=None):
-    """Run ``g`` at the live extent on declaration-sized buffers whose unused rows hold NaN; the max error of the live O."""
+def _run_dense_override(g, declared, d, mask, b, s_q, s_kv, index=None, finite_tail=False):
+    """Run ``g`` at the live extent on declaration-sized buffers whose unused rows hold NaN, or with ``finite_tail`` large
+    finite values; the max error of the live O."""
     import torch
 
     B, hq, hk, S = declared
     gen = torch.Generator(device="cuda").manual_seed(7)
-    full = {n: torch.full((B, S, h, d), float("nan"), device="cuda", dtype=torch.bfloat16) for n, h in (("q", hq), ("k", hk), ("v", hk), ("o", hq))}
+    tail_gen = torch.Generator(device="cuda").manual_seed(11)
+
+    def tail(h):
+        if finite_tail:
+            return (torch.randn(B, S, h, d, device="cuda", generator=tail_gen) * 30.0).to(torch.bfloat16)
+        return torch.full((B, S, h, d), float("nan"), device="cuda", dtype=torch.bfloat16)
+
+    full = {n: tail(h) for n, h in (("q", hq), ("k", hk), ("v", hk))}
+    full["o"] = torch.full((B, S, hq, d), float("nan"), device="cuda", dtype=torch.bfloat16)
     live = {n: torch.randn(b, s, h, d, device="cuda", generator=gen).to(torch.bfloat16) * 0.5 for n, s, h in (("q", s_q, hq), ("k", s_kv, hk), ("v", s_kv, hk))}
     for n, t in live.items():
         full[n][:b, : t.shape[1]] = t
@@ -2208,9 +2217,9 @@ def test_dense_override_default_is_right(monkeypatch, d, mask, b, s_q, s_kv):
 
 
 def test_dense_override_guard_is_current(monkeypatch):
-    """Detector for DENSE_OVERRIDE_WRONG_O_FIXED_IN: with the guard lifted, every backend plan runs the trigger runs. Below the
-    recorded fix at least one must be wrong (all right fails with the version to record); at or above it every one must be
-    right."""
+    """Detector for DENSE_OVERRIDE_WRONG_O_FIXED_IN: with the guard lifted, every backend plan runs the trigger runs over large
+    finite tails (a NaN-only failure would be a padding-content contract, not a wrong O). Below the recorded fix at least one
+    must be wrong (all right fails with the version to record); at or above it every one must be right."""
     _requires_dense_override_device()
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     recorded = _bg.DENSE_OVERRIDE_WRONG_O_FIXED_IN
@@ -2224,7 +2233,7 @@ def test_dense_override_guard_is_current(monkeypatch):
                 g.build_plan_at_index(index)
             except cudnn.cudnnGraphNotSupportedError:
                 continue
-            errors[(d, mask, b, s_q, s_kv, g.get_plan_name_at_index(index))] = _run_dense_override(g, declared, d, mask, b, s_q, s_kv, index)
+            errors[(d, mask, b, s_q, s_kv, g.get_plan_name_at_index(index))] = _run_dense_override(g, declared, d, mask, b, s_q, s_kv, index, finite_tail=True)
     if not errors:
         pytest.skip(f"cuDNN {cudnn.backend_version()} builds no backend plan for the trigger graphs")
     wrong = {k: v for k, v in errors.items() if v > 0.05}

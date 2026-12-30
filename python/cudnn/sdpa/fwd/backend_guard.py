@@ -137,11 +137,12 @@ def _fp8_thd_sq1_small_d_wrong_o(facts) -> Optional[str]:
 
 # The backend serves a dense half-precision forward graph with execute-time shape overrides wrongly when a run is shorter
 # than the declaration: every engine reads the unused Q/K/V rows past the live extent and writes O over the whole
-# declaration, so a non-finite tail (a fresh torch.empty) turns live O rows into NaN. Fixed in the 9.30.0.38 release.
-# Measured with declaration-sized buffers, BF16 GQA 8/2, D64 / D128, no mask and causal top-left / bottom-right, NaN
-# tails: on A100 and L40S (engine 8) 9.24.0.43, 9.29.0.40 and 9.30.0.32 are wrong, 9.30.0.38 right on all 60 runs; on
-# H100 (engines 9, 8) and B200 (engines 10, 8) 9.24.0.43, 9.29.0.40 and 9.30.0.26 are wrong on 12 of 16 runs, 9.30.0.38
-# and 9.30.0.39 right on all. cc 8.6 / 8.7 / 10.3 run the same engines and are guarded on that ground, not measured.
+# declaration, so a non-finite tail (a fresh torch.empty) turns live O rows into NaN. Finite tail values change live O
+# rows too wherever keys past the live S_kv are left visible: mask-free off the KV tile, and top-left causal with S_q >
+# S_kv on engines 9 / 10. Fixed in the 9.30.0.38 release. Measured with declaration-sized buffers, BF16 GQA 8/2, D64 /
+# D128, no mask and causal top-left / bottom-right, NaN and zero / random / large finite tails, on A100 and L40S (engine
+# 8), H100 (engines 9, 8) and B200 (engines 10, 8): 9.24.0.43, 9.29.0.40 and 9.30.0.26 are wrong, 9.30.0.38 (and
+# 9.30.0.39 on H100 / B200) right on every run and tail. cc 8.6 / 8.7 / 10.3 run the same engines and are guarded on that ground, not measured.
 # On cc 8.x the K-prefetch body serves these graphs on its head dims (engines._sm80_dense_override_decline); elsewhere
 # the graph is declined. On cc 10.x only causal graphs are guarded: FROST declines mask-free override graphs there.
 # Every 9.30.0 build reports 93000, so 9.30.0 development builds before .38 (still wrong) pass this bound too.
