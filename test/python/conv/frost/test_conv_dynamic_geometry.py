@@ -184,21 +184,20 @@ def test_sm107_dense_fprop_determinism(monkeypatch, sm107_dense, cta_group):
     original = snapshot({"image": image, "weight": weight})
     execute, y = make_plan(image, weight, want)
 
-    def run():
-        current = torch.empty_like(y)
-        outputs = execute(image, current)
-        torch.testing.assert_close(current, want, atol=0, rtol=0)
-        return outputs
+    def run(inputs):
+        # An unwritten row can otherwise match a previous batch's output.
+        return execute(inputs, torch.full_like(y, torch.nan))
 
-    baseline = assert_replays(run)
+    baseline = assert_replays(lambda: run(image))
+    torch.testing.assert_close(baseline["y"], want, atol=0, rtol=0)
     single, y_single = make_plan(image[:1], weight, want[:1])
-    assert_bitwise(snapshot(single(image[:1], y_single)), {"y": baseline["y"][:1]}, "alone")
-    assert_bitwise(snapshot(execute(image.flip(0), y)), {"y": baseline["y"].flip(0)}, "reordered")
+    assert_bitwise(snapshot(single(image[:1], y_single.fill_(torch.nan))), {"y": baseline["y"][:1]}, "alone")
+    assert_bitwise(snapshot(run(image.flip(0))), {"y": baseline["y"].flip(0)}, "reordered")
     duplicate = image[:1].expand_as(image).contiguous(memory_format=torch.channels_last_3d)
-    assert_bitwise(snapshot(execute(duplicate, y)), {"y": baseline["y"][:1].expand_as(y)}, "duplicated")
+    assert_bitwise(snapshot(run(duplicate)), {"y": baseline["y"][:1].expand_as(y)}, "duplicated")
     changed = make_input(image.shape, dtype, 53)
     changed[0].copy_(image[0])
-    assert_bitwise({"y": snapshot(execute(changed, y))["y"][:1]}, {"y": baseline["y"][:1]}, "changed neighbors")
+    assert_bitwise({"y": snapshot(run(changed))["y"][:1]}, {"y": baseline["y"][:1]}, "changed neighbors")
     assert_bitwise(snapshot({"image": image, "weight": weight}), original)
 
 
@@ -206,6 +205,7 @@ def test_sm107_dense_fprop_determinism(monkeypatch, sm107_dense, cta_group):
 @requires_sm107
 @pytest.mark.parametrize("cta_group", [1, 2], ids=["1cta", "2cta"])
 def test_sm107_dense_fprop_golden(monkeypatch, sm107_dense, cta_group):
+    import torch
     from determinism_utils import assert_golden, snapshot
 
     dtype_name, dtype, make_plan = sm107_dense
@@ -213,7 +213,10 @@ def test_sm107_dense_fprop_golden(monkeypatch, sm107_dense, cta_group):
     image, weight, want = _dense_inputs(dtype, cta_group)
     execute, y = make_plan(image, weight, want)
     prefix = "frost_conv_fprop_sm107" if cta_group == 1 else "frost_conv_fprop_sm107_2cta"
-    assert_golden(f"{prefix}_{dtype_name}", snapshot({"image": image, "weight": weight}), execute(image, y))
+    inputs = snapshot({"image": image, "weight": weight})
+    outputs = execute(image, y.fill_(torch.nan))
+    torch.testing.assert_close(outputs["y"], want, atol=0, rtol=0)
+    assert_golden(f"{prefix}_{dtype_name}", inputs, outputs)
 
 
 @pytest.mark.L0
