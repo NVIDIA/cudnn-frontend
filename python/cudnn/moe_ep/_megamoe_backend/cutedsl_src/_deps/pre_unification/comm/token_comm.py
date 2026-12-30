@@ -214,10 +214,8 @@ IKET_MEGA_GRID_SYNC_WAIT_SINGLE_BARRIER_TAIL = 15
 # messages or pull iterations. Suppressing those ranges is a compile-time
 # choice and does not change the kernel data or sync paths.
 
-# The BF16 gather-reduce moves 16-byte vectors (b128 loads and stores); the
-# b64 form and the non-issue-first loop lost the fixed-allocation A/B
-# (2797660) and were removed 2026-09-21. Every combine worker serves one
-# message.
+# Each BF16 gather-reduce worker serves one message using 16-byte vectors
+# for both loads and stores.
 _GIN_COMBINE_VECTOR_BYTES = 16
 # Stage 1 and the combine return are coalesced range puts whose credits ride
 # on bundled signals; the per-message put paths, the per-chunk reduce loop
@@ -231,12 +229,8 @@ _NCCL_GIN_SIGNAL_OP_ADD = 1
 # flips), and SM0 arrives at the tail rail barrier right after the last
 # return put (Invariant I8). The scratch-only reduce, the fixed path choice
 # and the arrive-and-wait tail barrier were removed 2026-09-21.
-# Stage 3 bucket prefetch: every dispatch warp walks all expert x source-slot
-# buckets serially, and each bucket costs two dependent global loads (the
-# static expected count and the arrival counts) whether or not the warp serves
-# it, about 2 us per bucket. With the prefetch the static expected counts are
-# loaded for all buckets up front, and the arrival counts are read only by the
-# warps that serve a bucket.
+# Prefetch static expected counts for all buckets in one pass. Each warp
+# then reads arrival counts only for the buckets it serves.
 # DIAGNOSTIC ONLY (results are wrong when != 0): skip parts of the direct-L1
 # fan-out hit so the busiest warp's copy/publish envelopes attribute the
 # per-message cost. 1 skips the swizzled scale-factor scatter (112 scalar
@@ -250,19 +244,14 @@ _NCCL_GIN_SIGNAL_OP_ADD = 1
 # (dispatch_barrier, the NVLink barriers of inter_meta_exchange) keeps slot 0.
 # software_grid_sync counts one arrival per CTA per call and flips bit 31 when
 # num_sms arrivals land, so two warp groups syncing on the same word at the
-# same time corrupt each other's round: the early push let the relay group's
-# Stage 1 rendezvous overlap the dispatch group's Step 5b/6 grid syncs and
-# hung staged runs at N2R2 (hang dump 3061640: rank 0 never left its Stage 1
-# grid sync). The relay group therefore uses slot 1 and the dispatch group
-# keeps slot 0 (the shared-word rollback MEGA_RELAY_GRID_SYNC_SLOT=0 was
-# removed 2026-09-21).
+# same time corrupt each other's round. The early push can overlap the relay
+# group's Stage 1 rendezvous with the dispatch group's Step 5b/6 grid syncs.
+# Use slot 1 for relay and slot 0 for dispatch.
 _RELAY_GRID_SYNC_SLOT = 1
 # The Step 3 metadata puts post through the GPU-shared GIN handle, the same
 # ordered-commit protocol on the shared GDAKI QP that Stage 1, the fan-out
-# and the combine use. A THREAD-scoped handle raced that QP once the early
-# push let SM0's Stage 1 put overlap Step 3 (hang dumps 3061957/3061958,
-# fix 96050ec); the rollback MEGA_STEP3_GIN_SHARING=thread was removed
-# 2026-09-21.
+# and the combine use. A thread-scoped handle can race the shared QP
+# when SM0's Stage 1 put overlaps Step 3.
 # After the relay grid sync, lanes 0..slots-1 of SM0 relay warp 0 post the
 # coalesced combine return puts from one instruction stream (the serial
 # issuer was removed 2026-09-21).
@@ -274,8 +263,7 @@ _RELAY_GRID_SYNC_SLOT = 1
 # The intra-node token-back warps start their pushes only after SM0 issued
 # the combine return puts (monotonic per-rank issue counter), so the pushes
 # no longer overlap the straggler CTAs' FC2 publication drains and the
-# combine's critical route/reduce (3098857/3098858). The immediate and the
-# tile-loop-exit-gated forms were removed 2026-09-21.
+# combine's critical route/reduce.
 
 
 # ---------------------------------------------------------------------------
@@ -762,9 +750,7 @@ class TokenInPullTokenBackPush:
     # Developer-only knob of the atomic_counter token-back schedule; set per
     # instance from ``MegaMoEConfig.token_back_atomic_batch``.
     token_back_atomic_batch: int = 1
-    # ``clock64`` counts SM cycles.  120G cycles is at least 60 seconds even
-    # at 2GHz: far longer than a healthy rail barrier, but short enough to turn
-    # a lost peer into an actionable CUDA failure instead of an unbounded hang.
+    # Bound the rail barrier wait in SM cycles so a lost peer triggers a CUDA failure.
     rail_barrier_timeout_cycles: int = 120_000_000_000
     # ncclGinSignalOp_t values from gin_device_host_common.h. Signal strength
     # is a separate descriptor bit; nccl4py 0.3.1 does not expose that bit.
@@ -920,12 +906,8 @@ class TokenInPullTokenBackPush:
         if int(token_back_atomic_batch) < 1:
             raise ValueError("token_back_atomic_batch must be positive")
         self.token_back_atomic_batch = int(token_back_atomic_batch)
-        # Dispatch candidates of the 2026-09-21 campaign, opt-in through
-        # MegaMoEConfig.experimental (each alone measured negative:
-        # 3118225/3118432/3118511/3118512; together -3.8 us median at N2R2
-        # 3118513, -6.4 us at N4R8 3118514; with staged scale factors on top
-        # -10.1 / -11.2 us 3118895/3118896; kept opt-in by the 2026-09-21
-        # review). early_stage1 bundles three mechanisms: the relay warps
+        # Enable the dispatch options through MegaMoEConfig.experimental.
+        # early_stage1 bundles three mechanisms: the relay warps
         # pack Stage 1 right after their own dispatch_prep and skip
         # dispatch_barrier, message m of slot s is packed by relay warp
         # (prefix_s + m) mod W over the whole grid, and the Stage 1 issuer
@@ -1110,9 +1092,7 @@ class TokenInPullTokenBackPush:
         # on the owner and raises a per-row flag; the owner's dispatch warps
         # scatter the row into the swizzled atoms and release the same static
         # readiness credit at GPU scope (I1: the SF plane's writer becomes the
-        # owner; I7, I10 unchanged). Skip diagnostics 3052131/3052132
-        # attributed about 14 us of the busiest relay warp to the scalar SF
-        # stores at N4R8.
+        # owner, with I7 and I10 unchanged). This avoids scalar SF stores on the relay warp.
         if direct_l1_sf_staging and not enable_nccl_gin:
             raise ValueError("direct_l1_sf_staging requires enable_nccl_gin")
         self.direct_l1_sf_staging = bool(direct_l1_sf_staging)
@@ -3297,9 +3277,8 @@ class TokenInPullTokenBackPush:
                     # group of this CTA is still inside inter_meta_exchange and
                     # uses named barrier 10 with dispatch_group_threads (Step
                     # 5b CTA barrier, grid syncs); sharing that id with a
-                    # 128-thread relay barrier is undefined and hung the
-                    # staged perf runs 3059254/3060429/3060636 once the pack
-                    # prefetch and lane layout shifted the timing.
+                    # 128-thread relay barrier is undefined and can deadlock when the
+                    # pack prefetch or lane layout changes the arrival order.
                     cute.arch.barrier(
                         barrier_id=self.relay_early_push_bar_id,
                         number_of_threads=self.num_relay_threads,
@@ -3420,7 +3399,7 @@ class TokenInPullTokenBackPush:
             )
             # Field 46 slot pointer, taken outside the message loop: a
             # cute.struct object cannot be captured by the dynamic while, only
-            # the pointer derived from it can (exact gates 3052244-3052247).
+            # the pointer derived from it can.
             fan_ready_smem = token_comm_storage.smem_fanout_ready.data_ptr()
             # Messages of earlier source slots already consumed by the
             # flattened stride; the residue selects this slot's first
@@ -3855,9 +3834,7 @@ class TokenInPullTokenBackPush:
             lane_vec_valid = Int32(lane_idx < Int32(sf_vectors))
             # Bucket table in lanes: lane l of round r holds bucket r*32 + l
             # (count, DATA base, SF base, exclusive row prefix). One load burst
-            # instead of a serial walk over every bucket (the staged-mode
-            # relay_copy paid about 1.2 us per bucket for that walk; diag
-            # 3118224 measured the same 45 us here at 36 buckets).
+            # replaces a serial walk over the buckets.
             bucket_rounds: cutlass.Constexpr[int] = (num_buckets + 31) // 32
             lane_cnt = []
             lane_db = []

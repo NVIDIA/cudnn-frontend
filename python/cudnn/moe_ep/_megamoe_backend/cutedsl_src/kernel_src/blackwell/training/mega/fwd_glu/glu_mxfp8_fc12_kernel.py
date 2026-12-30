@@ -30,7 +30,7 @@ from ......communication.nvlink_domain.token_comm import TokenCommArgs
 from .....schedulers.fc12_mapping import BlockPhase
 from .....schedulers.base import WorkIdAcquisitionMode
 from .....schedulers.fc12_scheduler import BlackwellFusedFc12Scheduler, PhaseInterleavedFc12Scheduler
-from .glu_mxfp8_fc12_epilogue import GluMxfp8Epilogue
+from .glu_mxfp8_fc12_epilogue import Fc1CTMAStages, GluMxfp8Epilogue
 from .glu_mxfp8_fc12_extension import GluMxFp8Fc12SchedExtension
 from ......helpers.discrete_weight import (
     WeightStorageMode,
@@ -106,9 +106,12 @@ class Sm100Mxfp8GluFc12Kernel:
         combine_format: Optional[Any] = None,
         fc2_use_bulk: bool = False,
         fc2_tma_stages: Optional[int] = None,
+        fc2_bulk_ring: int = 1,
+        fc2_row_skew_bytes: int = 0,
         weight_storage_mode: WeightStorageMode = "contiguous",
         use_stg_fc1_c: bool = False,
         gate_up_interleaved: bool = True,
+        allow_extended_geometry: bool = False,
     ) -> None:
         # Non-interleaved fc1 weight: rows [0, I) are gate and rows [I, 2I) are up.
         if not gate_up_interleaved and (
@@ -122,12 +125,15 @@ class Sm100Mxfp8GluFc12Kernel:
         # Discrete TensorMaps, bulk stores, and top-k reduction use the shared
         # training ABI.  Keep the SM100 MMA/overlapping-accumulator geometry;
         # those memory and communication choices do not change its TMEM plan.
-        if not getattr(self, "batch_invariant", False) and (
-            mma_tiler_mnk != (256, 256, 128) or cluster_shape_mnk != (2, 1, 1)
-        ):
+        native_tile = mma_tiler_mnk == (256, 256, 128) and cluster_shape_mnk == (2, 1, 1)
+        extended_tile = (allow_extended_geometry and mma_tiler_mnk[:2] in ((256, 128), (256, 256))
+                         and mma_tiler_mnk[2] in (128, 256) and cluster_shape_mnk in ((2, 1, 1), (2, 2, 1)))
+        single_cta_tile = (allow_extended_geometry and not use_2cta_instrs
+                           and mma_tiler_mnk in ((128, 128, 128), (128, 256, 128))
+                           and cluster_shape_mnk == (1, 1, 1))
+        if not (native_tile or extended_tile or single_cta_tile):
             raise NotImplementedError(
-                "Blackwell training currently requires mma_tiler_mnk=(256, 256, 128) "
-                "and cluster_shape_mnk=(2, 1, 1)."
+                f"Unsupported Blackwell training tile {mma_tiler_mnk} and cluster {cluster_shape_mnk}."
             )
         if not force_static_sched:
             raise NotImplementedError(
@@ -176,8 +182,14 @@ class Sm100Mxfp8GluFc12Kernel:
                 "'swiglu' is currently supported (geglu support is planned)."
             )
 
-        if not use_2cta_instrs:
-            raise ValueError("Sm100Mxfp8GluFc12Kernel requires use_2cta_instrs=True.")
+        # Each CTA owns 128 token rows in either MMA group.
+        m, n, _k = mma_tiler_mnk
+        if m != (256 if use_2cta_instrs else 128) or n not in (128, 256):
+            raise ValueError(
+                "Sm100Mxfp8GluFc12Kernel only supports mma_tiler (M, N) = "
+                "(128, 128/256) for one CTA or (256, 128/256) for two CTAs; "
+                f"got mma_tiler_mnk={mma_tiler_mnk}, use_2cta_instrs={use_2cta_instrs}."
+            )
 
         # Store ab_dtype so workspace-size helpers can use it without tensors.
         self.ab_dtype = ab_dtype
@@ -196,6 +208,28 @@ class Sm100Mxfp8GluFc12Kernel:
         self.use_stg_fc1_c = use_stg_fc1_c
         self.fc2_use_bulk = fc2_use_bulk
         self.weight_storage_mode = weight_storage_mode
+        self.fc2_bulk_ring = fc2_bulk_ring
+        self.fc2_row_skew_bytes = fc2_row_skew_bytes
+        self.ab_direct_wait = False
+        self.rotate_scale_tmem = False
+        self.cache_weight_last = False
+        self.cache_activation_first = False
+        self.dedicated_scale_warp = False
+        self.fc1_prefix_tiles = 0
+        self.epilogue_registers = 0
+        self.separate_scale_barrier = False
+        self.early_weight_scale = False
+        self.mma_k_unroll = 1
+        self.evict_saved_gate_up = False
+        self.warp_output_tma = False
+        self.compact_output_tma = False
+        self.warp_gate_tma = False
+        self.fc1_unroll = False
+        self.fc2_prefetch_peer = False
+        self.fc2_wait_at_reuse = False
+        self.fc2_unroll = 1
+        self.defer_fc2_remote = False
+        self.fc1_c_stages = Fc1CTMAStages
         self._fc2_tma_stages_arg = fc2_tma_stages
         self.fc2_tma_stages = fc2_tma_stages if fc2_tma_stages is not None else 0
         self.gate_up_clamp = (
@@ -256,7 +290,7 @@ class Sm100Mxfp8GluFc12Kernel:
         self.epi_subtile_bar_ids = (4, 5, 6, 7)
 
         self.enable_token_comm: bool = False
-        self.dispatch_warp_id: Optional[Tuple[int, int, int, int]] = None
+        self.dispatch_warp_id: Optional[Tuple[int, ...]] = None
         self.token_back_warp_id: Optional[Tuple[int, int, int, int]] = None
         self.token_back_standalone: bool = False
 
@@ -400,6 +434,10 @@ class Sm100Mxfp8GluFc12Kernel:
             else BlackwellFusedFc12Scheduler
         )
         self.scheduler = scheduler(problem_desc, impl_desc)
+        self.scheduler.raster_group_n = getattr(self, "raster_group_n", 0)
+        if getattr(self, "expert_splits", 1) != 1:
+            self.scheduler.expert_split_factor = self.expert_splits
+            self.scheduler.expert_split_chunk_tokens = -1
 
         sched_smem_ws = SmemWorkspace()
         self.scheduler.register_smem_regions(sched_smem_ws)
@@ -417,7 +455,8 @@ class Sm100Mxfp8GluFc12Kernel:
         The fc12 path shares ``mma_tiler_mnk`` and SMEM layouts across phases.
         """
         if self.enable_token_comm:
-            self.dispatch_warp_id = (8, 9, 10, 11)
+            if self.dispatch_warp_id is None:
+                self.dispatch_warp_id = (8, 9, 10, 11)
             num_token_back_warps = (
                 len(self.token_back_warp_id) if self.token_back_standalone else 0
             )
@@ -429,6 +468,7 @@ class Sm100Mxfp8GluFc12Kernel:
                 + 1  # sched
                 + len(self.dispatch_warp_id)
                 + num_token_back_warps
+                + getattr(self, "column_warps", 0)
             )
 
         self.mma_inst_shape_mn = (self.mma_tiler[0], self.mma_tiler[1])
@@ -507,12 +547,35 @@ class Sm100Mxfp8GluFc12Kernel:
             act_func=self.act_func,
             fc2_use_bulk=self.fc2_use_bulk,
             fc2_tma_stages=self._fc2_tma_stages_arg,
+            fc2_bulk_ring=self.fc2_bulk_ring,
+            fc2_row_skew_bytes=self.fc2_row_skew_bytes,
         )
         self.epilogue = GluMxfp8Epilogue(**_epi_common)
 
         if self.num_sched_stages is None:
             self.num_sched_stages = 2
 
+        self.epilogue.evict_saved_gate_up = self.evict_saved_gate_up
+        self.epilogue.warp_output_tma = self.warp_output_tma
+        self.epilogue.compact_output_tma = self.compact_output_tma
+        self.epilogue.warp_gate_tma = self.warp_gate_tma
+        self.epilogue.fc1_unroll = self.fc1_unroll
+        self.epilogue.fc2_prefetch_peer = self.fc2_prefetch_peer
+        self.epilogue.fc2_wait_at_reuse = self.fc2_wait_at_reuse
+        self.epilogue.fc2_unroll = self.fc2_unroll
+        self.epilogue.defer_fc2_remote = self.defer_fc2_remote
+        if self.compact_output_tma:
+            if self.use_stg_fc1 or self.epilogue.subtile_cnt != 4:
+                raise ValueError("Compact FC1 output requires a 256-column FC1 tile and TMA output.")
+            self.epilogue._epi_tile = (32, 64)
+        if self.warp_gate_tma:
+            if self.use_stg_fc1_c:
+                raise ValueError("Warp gate TMA requires the raw-context TMA store path.")
+            self.epilogue._epi_tile_c = (32, self.epilogue.epi_tile_c[1])
+        self.epilogue.fc1_c_stages = self.fc1_c_stages
+        self.epilogue.async_ready = getattr(self, "async_ready", (False, False))
+        self.epilogue.fc1_column_redux = getattr(self, "fc1_column_redux", False)
+        self.epilogue.post_act_token_padding = getattr(self, "token_padding_block", 128)
         # Each epilogue warp stores one token slice, irrespective of the N tile.
         self.num_d_stage = len(self.epilogue_warp_id)
         # Direct FC1 stores bypass this staging buffer. Reclaim its SMEM for
@@ -524,8 +587,7 @@ class Sm100Mxfp8GluFc12Kernel:
         # Raw gate+up SMEM (BF16, ping-pong) — only when generate_c=True.
         c_bytes_total = 0
         if self.generate_c and not self.use_stg_fc1_c:
-            from .glu_mxfp8_fc12_epilogue import Fc1CTMAStages
-            self.num_c_raw_stage = Fc1CTMAStages
+            self.num_c_raw_stage = self.fc1_c_stages
             c_bytes_total += self.epilogue.c_bytes_per_stage * self.num_c_raw_stage
         else:
             self.num_c_raw_stage = 0
@@ -534,6 +596,13 @@ class Sm100Mxfp8GluFc12Kernel:
         fc2_tma_bytes_total = (
             self.epilogue.fc2_tma_staging_bytes + self.epilogue.fc2_reduce_staging_bytes
         )
+        self.share_epi_staging = getattr(self, "fc2_share_epilogue_smem", False)
+        self.fc1_d_bytes = d_bytes_total
+        self.epi_storage_bytes = c_bytes_total + d_bytes_total + fc2_tma_bytes_total
+        if self.share_epi_staging:
+            if not self.epilogue._bf16_bulk_combine:
+                raise ValueError("Sharing FC1/FC2 staging is enabled for BF16 bulk combine only.")
+            self.epi_storage_bytes = max(c_bytes_total + d_bytes_total, fc2_tma_bytes_total)
 
         (
             self.num_acc_stage,
@@ -547,7 +616,7 @@ class Sm100Mxfp8GluFc12Kernel:
             self.b_dtype,
             self.sf_dtype,
             self.sf_vec_size,
-            c_bytes_total + d_bytes_total + fc2_tma_bytes_total,
+            self.epi_storage_bytes,
             self.smem_capacity,
             self.occupancy,
             self.num_sched_stages,
@@ -597,6 +666,8 @@ class Sm100Mxfp8GluFc12Kernel:
         self.num_accumulator_tmem_cols = self.epilogue.num_accumulator_tmem_cols
         self.overlapping_accum = self.epilogue.overlapping_accum
         self.num_sf_tmem_cols = self.epilogue.num_sf_tmem_cols
+        if self.rotate_scale_tmem and 2 * (self.num_sfa_tmem_cols + self.num_sfb_tmem_cols) > self.num_sf_tmem_cols:
+            raise ValueError("Two scale slots exceed the TMEM space reserved by this epilogue.")
 
         # TMA load bytes per stage (A + B + SFA + SFB).
         atom_thr_size = cute.size(tiled_mma.thr_id.shape)
@@ -615,6 +686,11 @@ class Sm100Mxfp8GluFc12Kernel:
         sfb_copy_size = cute.size_in_bytes(self.sf_dtype, sfb_smem_layout)
         self.num_tma_load_a_bytes = (a_copy_size + sfa_copy_size) * atom_thr_size
         self.num_tma_load_b_bytes = (b_copy_size + sfb_copy_size) * atom_thr_size
+        if self.separate_scale_barrier:
+            if self.cluster_shape_mn != (2, 1) or self.num_a_stage != self.num_b_stage:
+                raise ValueError("Separate scale readiness requires matching rings and a 2x1 cluster.")
+            self.num_tma_load_a_bytes = (a_copy_size + b_copy_size) * atom_thr_size
+            self.num_tma_load_b_bytes = (sfa_copy_size + sfb_copy_size) * atom_thr_size
 
     def _smem_misc_budget_bytes(self) -> int:
         """Per-CTA SMEM reserved outside the ABC-stage pipeline."""
@@ -664,6 +740,9 @@ class Sm100Mxfp8GluFc12Kernel:
             self._smem_misc_budget_bytes() + c_bytes_total
         )
 
+        if getattr(self, "retired_gemm_io", "warp") in ("warp_prefetch", "warp_prefetch_epi"):
+            fixed_overhead += 128  # Retirement mbarrier and alignment to the next allocation.
+
         num_ab_stage = (
             smem_capacity // occupancy - fixed_overhead
         ) // ab_bytes_per_stage
@@ -680,7 +759,7 @@ class Sm100Mxfp8GluFc12Kernel:
 
         smem_per_cta = smem_capacity // occupancy
         unused_smem = smem_per_cta - fixed_overhead - num_ab_stage * ab_bytes_per_stage
-        if unused_smem > b_bytes_per_stage:
+        if unused_smem > b_bytes_per_stage and not self.separate_scale_barrier:
             num_b_stage = num_b_stage + 1
             unused_smem = unused_smem - b_bytes_per_stage
         print(
@@ -932,6 +1011,9 @@ class Sm100Mxfp8GluFc12Kernel:
         # make_weight_descriptor_workspace_pointer(); MegaMoE supplies its
         # registered DeviceWorkspace region directly.
         weight_descriptor_workspace: Optional[cute.Pointer] = None,
+        x_col_data: Optional[cute.Tensor] = None,
+        x_col_sf: Optional[cute.Tensor] = None,
+        post_act_columns=None,
     ) -> None:
         """Launch the fused fc1+fc2 GLU MXFP8 kernel."""
 
@@ -1537,14 +1619,60 @@ class Sm100Mxfp8GluFc12Kernel:
             tma_atom_fc2_output,
             fc2_tma_output,
             weight_descriptor_workspace,
+            x_col_data,
+            x_col_sf,
+            post_act_columns,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
             cluster=(*self.cluster_shape_mn, 1),
             stream=stream,
             min_blocks_per_mp=self.occupancy,
+            use_pdl=False,
         )
 
+
+    @cute.jit
+    def _load_pair_tile(
+        self, scales: cutlass.Constexpr, fc1: cutlass.Constexpr, tile, ext, producer, k_tiles,
+        a_atom, a_tensor, a_smem, a_coord, a_layout, a_mask, a_mma,
+        b_atom, b_tensor, b_smem, b_coord, b_layout, b_mask, b_mma, b_shape,
+        mma_coord, mma_ctas, a_cache_options, b_cache_options,
+    ):
+        """Stream A and B of the same kind into one transaction-counted ring."""
+        a_name = cutlass.const_expr(("fc1_activation_sf" if scales else "fc1_activation") if fc1
+                                    else ("fc2_activation_sf" if scales else "fc2_activation"))
+        b_name = cutlass.const_expr(("fc1_weight_sf" if scales else "fc1_weight") if fc1
+                                    else ("fc2_weight_sf" if scales else "fc2_weight"))
+        ga, desc_a = ext.get_gmem_tensor(a_name, a_tensor, tile)
+        gb, desc_b = ext.get_gmem_tensor(b_name, b_tensor, tile)
+        n = tile.tile_n_idx
+        if cutlass.const_expr(fc1 and not self.gate_up_interleaved):
+            half_tile = cutlass.const_expr(self.mma_tiler[1] // 2)
+            half_expert = cutlass.const_expr(self.static_expert_shape[1] // 2)
+            upper = mma_coord
+            if cutlass.const_expr(scales):
+                upper = b_coord // cutlass.Int32(self.cluster_shape_mn[0] // 2)
+            gb = cute.domain_offset((upper * cutlass.Int32(half_expert - half_tile)
+                                     + (n & cutlass.Int32(1)) * cutlass.Int32(half_tile), 0, 0), gb)
+            n = n // cutlass.Int32(2)
+        ta = a_mma.partition_A(cute.local_tile(ga, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None, None)))
+        tb = b_mma.partition_B(cute.local_tile(gb, cute.slice_(b_shape, (0, None, None)), (None, None, None)))
+        sa, ga_part = cpasync.tma_partition(a_atom, a_coord, a_layout, cute.group_modes(a_smem, 0, 3), cute.group_modes(ta, 0, 3))
+        sb, gb_part = cpasync.tma_partition(b_atom, b_coord, b_layout, cute.group_modes(b_smem, 0, 3), cute.group_modes(tb, 0, 3))
+        if cutlass.const_expr(scales):
+            sa, ga_part = cute.filter_zeros(sa), cute.filter_zeros(ga_part)
+            sb, gb_part = cute.filter_zeros(sb), cute.filter_zeros(gb_part)
+        m = tile.tile_m_idx // mma_ctas
+        a_slice, b_slice = ga_part[(None, m, None, 0)], gb_part[(None, n, None, 0)]
+        producer.reset()
+        for k in cutlass.range(k_tiles, unroll=self.mma_k_unroll):
+            handle = producer.acquire_and_advance()
+            cute.copy(a_atom, a_slice[(None, k)], sa[(None, handle.index)], tma_bar_ptr=handle.barrier,
+                      tma_desc_ptr=desc_a, mcast_mask=a_mask, **a_cache_options)
+            cute.copy(b_atom, b_slice[(None, k)], sb[(None, handle.index)], tma_bar_ptr=handle.barrier,
+                      tma_desc_ptr=desc_b, mcast_mask=b_mask, **b_cache_options)
+        return producer
 
     @cute.kernel
     def kernel(
@@ -1617,6 +1745,9 @@ class Sm100Mxfp8GluFc12Kernel:
         tma_atom_fc2_output: Optional[cute.CopyAtom] = None,
         fc2_tma_output: Optional[cute.Tensor] = None,
         weight_descriptor_workspace: Optional[cute.Pointer] = None,
+        x_col_data: Optional[cute.Tensor] = None,
+        x_col_sf: Optional[cute.Tensor] = None,
+        post_act_columns=None,
     ):
         """Device kernel for fused fc1+fc2 swap-AB GLU MXFP8 grouped GEMM."""
         a_smem_layout = cute.slice_(a_smem_layout_staged, (None, None, None, 0))
@@ -1651,6 +1782,13 @@ class Sm100Mxfp8GluFc12Kernel:
 
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
+        if cutlass.const_expr(self.epilogue_registers):
+            # Only full warpgroups redistribute. The two communication warps
+            # keep their entry allocation throughout dispatch and tail reset.
+            if warp_idx >= cutlass.Int32(4) and warp_idx < cutlass.Int32(8):
+                cute.arch.setmaxregister_decrease(80)
+            if warp_idx < cutlass.Int32(4):
+                cute.arch.setmaxregister_increase(self.epilogue_registers)
         use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
 
         bidx, _, _ = cute.arch.block_idx()
@@ -1701,6 +1839,12 @@ class Sm100Mxfp8GluFc12Kernel:
 
         smem = utils.SmemAllocator()
         storage = smem.allocate(SharedStorage)
+        mixed_prefetch = cutlass.const_expr(getattr(self, "retired_gemm_io", "warp") in ("warp_prefetch", "warp_prefetch_epi"))
+        if cutlass.const_expr(mixed_prefetch):
+            retire_bar = cute.recast_ptr(smem.allocate(8, byte_alignment=8), dtype=cutlass.Int64)
+            if tidx == 0:
+                cute.arch.mbarrier_init(retire_bar, _mega_cluster_size)
+                cute.arch.mbarrier_init_fence()
 
         # next scheduler SMEM: a self-contained workspace carved from the same
         # allocator; its transport regions resolve against ``sched_smem_base``.
@@ -1814,18 +1958,47 @@ class Sm100Mxfp8GluFc12Kernel:
         pipeline_init_arrive(cluster_shape_mn=self.cluster_shape_mn, is_relaxed=True)
 
         # ── SMEM tensors A / B / SFA / SFB (shared by fc1 / fc2) ──
-        sA = smem.allocate_tensor(
-            element_type=self.a_dtype,
-            layout=a_smem_layout_staged.outer,
-            byte_alignment=128,
-            swizzle=a_smem_layout_staged.inner,
-        )
-        sB = smem.allocate_tensor(
-            element_type=self.b_dtype,
-            layout=b_smem_layout_staged.outer,
-            byte_alignment=128,
-            swizzle=b_smem_layout_staged.inner,
-        )
+        retired_width = cutlass.const_expr(128)
+        epi_slices = cutlass.const_expr(getattr(self, "retired_gemm_io", "warp") == "warp_prefetch_epi")
+        if cutlass.const_expr(mixed_prefetch):
+            a_bytes = cutlass.const_expr(cute.cosize(a_smem_layout_staged.outer) * self.a_dtype.width // 8)
+            b_bytes = cutlass.const_expr(cute.cosize(b_smem_layout_staged.outer) * self.b_dtype.width // 8)
+            b_offset = cutlass.const_expr((a_bytes + 127) // 128 * 128)
+            arena_bytes = cutlass.const_expr(b_offset + b_bytes)
+            # The ingress staging remains live. Fit the private double buffers in
+            # the drained GEMM rings, using SFA for their per-stage barriers.
+            ab_workers = cutlass.const_expr(arena_bytes // 16384)
+            extra_workers = cutlass.const_expr(0)
+            if cutlass.const_expr(epi_slices):
+                if cutlass.const_expr(not self.generate_c or self.use_stg_fc1_c or self.use_stg_fc1):
+                    raise ValueError("Borrowing epilogue scratch requires staged C and D outputs.")
+                d_workers = cutlass.const_expr(cute.cosize(d_smem_layout_staged.outer) * self.fc1_output_dtype.width // 8 // 16384)
+                c_workers = cutlass.const_expr(cute.cosize(c_smem_layout_staged.outer) * self.epilogue._c_dtype.width // 8 // 16384)
+                extra_workers = cutlass.const_expr(d_workers + c_workers)
+            if cutlass.const_expr(ab_workers + extra_workers < self.retired_gemm_warps):
+                retired_width = cutlass.const_expr(64)
+            if cutlass.const_expr((retired_width == 64 and arena_bytes < self.retired_gemm_warps * 8192)
+                                  or cute.cosize(sfa_smem_layout_staged) * self.sf_dtype.width // 8 < self.retired_gemm_warps * 16):
+                raise ValueError("Double-buffered X slices do not fit in the drained mixed CTA operand rings.")
+            operand_arena = smem.allocate(arena_bytes, byte_alignment=128)
+            sA = cute.make_tensor(cute.recast_ptr(operand_arena, a_smem_layout_staged.inner, dtype=self.a_dtype),
+                                  a_smem_layout_staged.outer)
+            b_base = cute.recast_ptr(operand_arena, dtype=cutlass.Uint8) + b_offset
+            sB = cute.make_tensor(cute.recast_ptr(b_base, b_smem_layout_staged.inner, dtype=self.b_dtype),
+                                  b_smem_layout_staged.outer)
+        else:
+            sA = smem.allocate_tensor(
+                element_type=self.a_dtype,
+                layout=a_smem_layout_staged.outer,
+                byte_alignment=128,
+                swizzle=a_smem_layout_staged.inner,
+            )
+            sB = smem.allocate_tensor(
+                element_type=self.b_dtype,
+                layout=b_smem_layout_staged.outer,
+                byte_alignment=128,
+                swizzle=b_smem_layout_staged.inner,
+            )
         sSFA = smem.allocate_tensor(
             element_type=self.sf_dtype,
             layout=sfa_smem_layout_staged,
@@ -1875,10 +2048,12 @@ class Sm100Mxfp8GluFc12Kernel:
             * self.epilogue._atom_thr_size
         )
 
+
+
         # ════════════════════════════════════════════════════════════════════
         # Scheduler warp (warp 7) — lean path
         # ════════════════════════════════════════════════════════════════════
-        if warp_idx == self.sched_warp_id:
+        if (warp_idx == self.sched_warp_id):
             # MegaMoE: block until the Router has published this rank's per-expert sizes
             # (cross-rank), so the lazy size walk in ``gen_next_work`` reads valid counts.
             # No-op on the lean path.
@@ -1899,8 +2074,70 @@ class Sm100Mxfp8GluFc12Kernel:
         # TMA-B loads weights/SFB into the B pipeline and waits for
         # fc1 workspace readiness in the fc2 phase.
 
+        a_cache_options = {}
+        b_cache_options = {}
+        if cutlass.const_expr(self.cache_activation_first):
+            a_cache_options["cache_policy"] = cutlass.Int64(0x12F0000000000000)
+        if cutlass.const_expr(self.cache_weight_last):
+            b_cache_options["cache_policy"] = cutlass.Int64(0x14F0000000000000)
+
+        if cutlass.const_expr(self.dedicated_scale_warp):
+            for role in cutlass.range_constexpr(2):
+                if (warp_idx == self.tma_a_warp_id + role):
+                    # Both issuers read an activation operand. Acquire the dispatch or FC1
+                    # publication on both warps before either TMA engine sees the buffer.
+                    if cutlass.const_expr(role == 0):
+                        ring, shared_a, shared_b = a_producer.clone(), sA, sB
+                        b_layout_all, b_coord_all = cluster_layout_vmnk, block_in_cluster_coord_vmnk
+                        b_mma, b_shape = tiled_mma.get_slice(mma_tile_coord_v), self.mma_tiler
+                        atom_a1, tensor_a1 = tma_atom_fc1_activation_1, tma_tensor_fc1_activation_1
+                        atom_a2, tensor_a2 = tma_atom_fc2_activation, tma_tensor_fc2_activation
+                        atom_b1, tensor_b1 = tma_atom_weight, tma_tensor_weight
+                        atom_b2, tensor_b2 = tma_atom_fc2_weight, tma_tensor_fc2_weight
+                    else:
+                        ring, shared_a, shared_b = b_producer.clone(), sSFA, sSFB
+                        b_layout_all, b_coord_all = cluster_layout_sfb_vmnk, block_in_cluster_coord_sfb_vmnk
+                        b_mma, b_shape = tiled_mma_sfb.get_slice(mma_tile_coord_v), self.mma_tiler_sfb
+                        atom_a1, tensor_a1 = tma_atom_fc1_activation_1_sf, tma_tensor_fc1_activation_1_sf
+                        atom_a2, tensor_a2 = tma_atom_fc2_activation_sf, tma_tensor_fc2_activation_sf
+                        atom_b1, tensor_b1 = tma_atom_fc1_weight_sf, tma_tensor_fc1_weight_sf
+                        atom_b2, tensor_b2 = tma_atom_fc2_weight_sf, tma_tensor_fc2_weight_sf
+                    a_mask = cpasync.create_tma_multicast_mask(cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=2)
+                    b_mask = cpasync.create_tma_multicast_mask(b_layout_all, b_coord_all, mcast_mode=1)
+                    a_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
+                    b_layout = cute.make_layout(cute.slice_(b_layout_all, (0, None, 0, 0)).shape)
+                    a_mma = tiled_mma.get_slice(mma_tile_coord_v)
+                    role_consumer = scheduler.make_consumer()
+                    tile = role_consumer.consume_work()
+                    while tile.is_valid_tile:
+                        if tile.phase == cutlass.Int32(BlockPhase.Linear1):
+                            ext.wait_for_input(tile)
+                            if cutlass.const_expr(role == 0):
+                                self.token_comm_hook_fc1_tma_b_predispatch_spin(token_comm_args, tile)
+                            ring = self._load_pair_tile(
+                                role == 1, True, tile, ext, ring, k_tile_cnt_fc1,
+                                atom_a1, tensor_a1, shared_a, block_in_cluster_coord_vmnk[2], a_layout, a_mask, a_mma,
+                                atom_b1, tensor_b1, shared_b, b_coord_all[1], b_layout, b_mask, b_mma, b_shape,
+                                mma_tile_coord_v, cute.size(tiled_mma.thr_id.shape), a_cache_options, b_cache_options,
+                            )
+                        else:
+                            slot = tile.cumulative_token_block_count + tile.tile_m_idx // cutlass.Int32(self.epilogue._atom_thr_size)
+                            ptr = fc1_done_counter.iterator + slot
+                            spin_wait(ptr, lambda v: v >= fc2_spin_threshold, sleep_cycles=20)
+                            cute.arch.load(ptr, ptr.dtype, sem="acquire", scope="gpu")
+                            cute.arch.fence_proxy("async")
+                            cute.arch.fence_proxy("async.global")
+                            ring = self._load_pair_tile(
+                                role == 1, False, tile, ext, ring, k_tile_cnt_fc2,
+                                atom_a2, tensor_a2, shared_a, block_in_cluster_coord_vmnk[2], a_layout, a_mask, a_mma,
+                                atom_b2, tensor_b2, shared_b, b_coord_all[1], b_layout, b_mask, b_mma, b_shape,
+                                mma_tile_coord_v, cute.size(tiled_mma.thr_id.shape), a_cache_options, b_cache_options,
+                            )
+                        tile = role_consumer.consume_work()
+                    ring.tail()
+
         # ── TMA-A warp (warp 5) ─────────────────────────────────────────────
-        if warp_idx == self.tma_a_warp_id:
+        if cutlass.const_expr(not self.dedicated_scale_warp) and (warp_idx == self.tma_a_warp_id):
             _iket_active = (tidx == cutlass.Int32(160))
             a_full_mcast_mask = None
             sfa_full_mcast_mask = None
@@ -1938,7 +2175,13 @@ class Sm100Mxfp8GluFc12Kernel:
                     # fc1 phase A-side
                     if _iket_active:
                         iket.range_push("tma_token_fc1")
-                    ext.wait_for_input(work_tile_info)
+                    if cutlass.const_expr(self.fc1_prefix_tiles):
+                        prefix = self._mega_device_workspace.ptr(self.token_comm.fc1_prefix_ready_region)
+                        prefix = prefix + ext._counter_slot(work_tile_info)
+                        spin_wait(prefix, lambda value: value >= work_tile_info.valid_tokens_in_cluster_tile)
+                        cute.arch.fence_proxy("async.global")
+                    else:
+                        ext.wait_for_input(work_tile_info)
                     self.token_comm_hook_fc1_tma_b_predispatch_spin(
                         token_comm_args, work_tile_info,
                     )
@@ -1988,9 +2231,16 @@ class Sm100Mxfp8GluFc12Kernel:
                     tAgSFA_slice = tAgSFA[(None, mma_tile_m, None, 0)]
 
                     a_producer.reset()
-                    peek_a_empty_status = a_producer.try_acquire()
+                    peek_a_empty_status = cutlass.Boolean(0)
+                    if cutlass.const_expr(not self.ab_direct_wait):
+                        peek_a_empty_status = a_producer.try_acquire()
 
-                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=self.mma_k_unroll):
+                        if cutlass.const_expr(self.fc1_prefix_tiles):
+                            if k_tile == cutlass.Int32(self.fc1_prefix_tiles):
+                                full = ext.fc1_ready_counter_pointer + ext._counter_slot(work_tile_info)
+                                spin_wait(full, lambda value: value >= work_tile_info.valid_tokens_in_cluster_tile)
+                                cute.arch.fence_proxy("async.global")
                         # Producer-side backpressure: TMA-A blocked waiting for the
                         # MMA to free an A SMEM slot. First k-tile only (later tiles
                         # overlap via peek-ahead). Complements mma_ab_operand_wait.
@@ -2001,24 +2251,31 @@ class Sm100Mxfp8GluFc12Kernel:
                         )
                         if _iket_active:
                             iket.range_pop()  # tma_a_buf_acquire_wait
-                        peek_a_empty_status = cutlass.Boolean(1)
-                        if handle.count + 1 < k_tile_cnt:
-                            peek_a_empty_status = a_producer.try_acquire()
+                        peek_a_empty_status = cutlass.Boolean(not self.ab_direct_wait)
+                        if cutlass.const_expr(not self.ab_direct_wait):
+                            if handle.count + 1 < k_tile_cnt:
+                                peek_a_empty_status = a_producer.try_acquire()
+                        matrix_barrier = handle.barrier
+                        scale_barrier = handle.barrier
+                        if cutlass.const_expr(self.separate_scale_barrier):
+                            scale_barrier = storage.b_full_mbar_ptr.data_ptr() + handle.index
                         cute.copy(
                             tma_atom_fc1_activation_1,
                             tAgA_slice[(None, handle.count)],
                             tAsA[(None, handle.index)],
-                            tma_bar_ptr=handle.barrier,
+                            tma_bar_ptr=matrix_barrier,
                             tma_desc_ptr=desc_ptr_a,
                             mcast_mask=a_full_mcast_mask,
+                            **a_cache_options,
                         )
                         cute.copy(
                             tma_atom_fc1_activation_1_sf,
                             tAgSFA_slice[(None, handle.count)],
                             tAsSFA[(None, handle.index)],
-                            tma_bar_ptr=handle.barrier,
+                            tma_bar_ptr=scale_barrier,
                             tma_desc_ptr=desc_ptr_sfa,
                             mcast_mask=sfa_full_mcast_mask,
+                            **a_cache_options,
                         )
                 else:
                     # fc2 phase A-side: load fc1_output (M=tokens) + wait for fc1 done
@@ -2108,9 +2365,11 @@ class Sm100Mxfp8GluFc12Kernel:
                     tAgSFA_slice = tAgSFA[(None, mma_tile_m, None, 0)]
 
                     a_producer.reset()
-                    peek_a_empty_status = a_producer.try_acquire()
+                    peek_a_empty_status = cutlass.Boolean(0)
+                    if cutlass.const_expr(not self.ab_direct_wait):
+                        peek_a_empty_status = a_producer.try_acquire()
 
-                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=self.mma_k_unroll):
                         # Producer-side backpressure: TMA-A blocked waiting for the
                         # MMA to free an A SMEM slot. First k-tile only (later tiles
                         # overlap via peek-ahead). Complements mma_ab_operand_wait.
@@ -2121,24 +2380,31 @@ class Sm100Mxfp8GluFc12Kernel:
                         )
                         if _iket_active:
                             iket.range_pop()  # tma_a_buf_acquire_wait
-                        peek_a_empty_status = cutlass.Boolean(1)
-                        if handle.count + 1 < k_tile_cnt:
-                            peek_a_empty_status = a_producer.try_acquire()
+                        peek_a_empty_status = cutlass.Boolean(not self.ab_direct_wait)
+                        if cutlass.const_expr(not self.ab_direct_wait):
+                            if handle.count + 1 < k_tile_cnt:
+                                peek_a_empty_status = a_producer.try_acquire()
+                        matrix_barrier = handle.barrier
+                        scale_barrier = handle.barrier
+                        if cutlass.const_expr(self.separate_scale_barrier):
+                            scale_barrier = storage.b_full_mbar_ptr.data_ptr() + handle.index
                         cute.copy(
                             tma_atom_fc2_activation,
                             tAgA_slice[(None, handle.count)],
                             tAsA[(None, handle.index)],
-                            tma_bar_ptr=handle.barrier,
+                            tma_bar_ptr=matrix_barrier,
                             tma_desc_ptr=desc_ptr_a,
                             mcast_mask=a_full_mcast_mask,
+                            **a_cache_options,
                         )
                         cute.copy(
                             tma_atom_fc2_activation_sf,
                             tAgSFA_slice[(None, handle.count)],
                             tAsSFA[(None, handle.index)],
-                            tma_bar_ptr=handle.barrier,
+                            tma_bar_ptr=scale_barrier,
                             tma_desc_ptr=desc_ptr_sfa,
                             mcast_mask=sfa_full_mcast_mask,
+                            **a_cache_options,
                         )
 
                 if _iket_active:
@@ -2148,7 +2414,7 @@ class Sm100Mxfp8GluFc12Kernel:
             a_producer.tail()
 
         # ── TMA-B warp (warp 6) ─────────────────────────────────────────────
-        if warp_idx == self.tma_b_warp_id:
+        if cutlass.const_expr(not self.dedicated_scale_warp) and (warp_idx == self.tma_b_warp_id):
             _iket_active = (tidx == cutlass.Int32(192))
             b_full_mcast_mask = None
             sfb_full_mcast_mask = None
@@ -2261,9 +2527,11 @@ class Sm100Mxfp8GluFc12Kernel:
                     tBgSFB_slice = tBgSFB[(None, fc1_b_slice_n, None, 0)]
 
                     b_producer.reset()
-                    peek_b_empty_status = b_producer.try_acquire()
+                    peek_b_empty_status = cutlass.Boolean(0)
+                    if cutlass.const_expr(not self.ab_direct_wait):
+                        peek_b_empty_status = b_producer.try_acquire()
 
-                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=self.mma_k_unroll):
                         # Producer-side backpressure: TMA-B blocked waiting for the
                         # MMA to free a B SMEM slot. First k-tile only (later tiles
                         # overlap via peek-ahead). Complements mma_ab_operand_wait.
@@ -2274,24 +2542,31 @@ class Sm100Mxfp8GluFc12Kernel:
                         )
                         if _iket_active:
                             iket.range_pop()  # tma_b_buf_acquire_wait
-                        peek_b_empty_status = cutlass.Boolean(1)
-                        if handle.count + 1 < k_tile_cnt:
-                            peek_b_empty_status = b_producer.try_acquire()
+                        peek_b_empty_status = cutlass.Boolean(not self.ab_direct_wait)
+                        if cutlass.const_expr(not self.ab_direct_wait):
+                            if handle.count + 1 < k_tile_cnt:
+                                peek_b_empty_status = b_producer.try_acquire()
+                        matrix_barrier = handle.barrier
+                        scale_barrier = handle.barrier
+                        if cutlass.const_expr(self.separate_scale_barrier):
+                            matrix_barrier = storage.a_full_mbar_ptr.data_ptr() + handle.index
                         cute.copy(
                             tma_atom_weight,
                             tBgB_slice[(None, handle.count)],
                             tBsB[(None, handle.index)],
-                            tma_bar_ptr=handle.barrier,
+                            tma_bar_ptr=matrix_barrier,
                             tma_desc_ptr=desc_ptr_b,
                             mcast_mask=b_full_mcast_mask,
+                            **b_cache_options,
                         )
                         cute.copy(
                             tma_atom_fc1_weight_sf,
                             tBgSFB_slice[(None, handle.count)],
                             tBsSFB[(None, handle.index)],
-                            tma_bar_ptr=handle.barrier,
+                            tma_bar_ptr=scale_barrier,
                             tma_desc_ptr=desc_ptr_sfb,
                             mcast_mask=sfb_full_mcast_mask,
+                            **b_cache_options,
                         )
                 else:
                     # fc2 phase B-side: load fc2_weight (N=hidden)
@@ -2341,9 +2616,11 @@ class Sm100Mxfp8GluFc12Kernel:
                     tBgSFB_slice = tBgSFB[(None, fc2_b_hidden_tile, None, 0)]
 
                     b_producer.reset()
-                    peek_b_empty_status = b_producer.try_acquire()
+                    peek_b_empty_status = cutlass.Boolean(0)
+                    if cutlass.const_expr(not self.ab_direct_wait):
+                        peek_b_empty_status = b_producer.try_acquire()
 
-                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=self.mma_k_unroll):
                         # Producer-side backpressure: TMA-B blocked waiting for the
                         # MMA to free a B SMEM slot. First k-tile only (later tiles
                         # overlap via peek-ahead). Complements mma_ab_operand_wait.
@@ -2356,24 +2633,31 @@ class Sm100Mxfp8GluFc12Kernel:
                         if _iket_active:
                             if k_tile == 0:
                                 iket.range_pop()  # tma_b_buf_acquire_wait
-                        peek_b_empty_status = cutlass.Boolean(1)
-                        if handle.count + 1 < k_tile_cnt:
-                            peek_b_empty_status = b_producer.try_acquire()
+                        peek_b_empty_status = cutlass.Boolean(not self.ab_direct_wait)
+                        if cutlass.const_expr(not self.ab_direct_wait):
+                            if handle.count + 1 < k_tile_cnt:
+                                peek_b_empty_status = b_producer.try_acquire()
+                        matrix_barrier = handle.barrier
+                        scale_barrier = handle.barrier
+                        if cutlass.const_expr(self.separate_scale_barrier):
+                            matrix_barrier = storage.a_full_mbar_ptr.data_ptr() + handle.index
                         cute.copy(
                             tma_atom_fc2_weight,
                             tBgB_slice[(None, handle.count)],
                             tBsB[(None, handle.index)],
-                            tma_bar_ptr=handle.barrier,
+                            tma_bar_ptr=matrix_barrier,
                             tma_desc_ptr=desc_ptr_b,
                             mcast_mask=b_full_mcast_mask,
+                            **b_cache_options,
                         )
                         cute.copy(
                             tma_atom_fc2_weight_sf,
                             tBgSFB_slice[(None, handle.count)],
                             tBsSFB[(None, handle.index)],
-                            tma_bar_ptr=handle.barrier,
+                            tma_bar_ptr=scale_barrier,
                             tma_desc_ptr=desc_ptr_sfb,
                             mcast_mask=sfb_full_mcast_mask,
+                            **b_cache_options,
                         )
                 if _iket_active:
                     iket.range_pop()
@@ -2386,7 +2670,7 @@ class Sm100Mxfp8GluFc12Kernel:
         # ════════════════════════════════════════════════════════════════════
         #
         # Both phases share tiled_mma and TMEM; only K-tile count differs.
-        if warp_idx == self.mma_warp_id:
+        if (warp_idx == self.mma_warp_id):
             _iket_active = (tidx == cutlass.Int32(128))
 
             tCrA = tiled_mma.make_fragment_A(sA)
@@ -2455,6 +2739,8 @@ class Sm100Mxfp8GluFc12Kernel:
                         iket.range_push("mma_fc2")
 
                 acc_stage_index = acc_producer_state.phase ^ 1
+                if cutlass.const_expr(not self.overlapping_accum):
+                    acc_stage_index = acc_producer_state.index
 
                 if is_leader_cta:
                     tCtAcc = acc_base[(None, None, None, acc_stage_index)]
@@ -2463,54 +2749,74 @@ class Sm100Mxfp8GluFc12Kernel:
                         iket.range_push("mma_acc_acquire")
                     a_consumer.reset()
                     b_consumer.reset()
-                    peek_a_full_status = cutlass.Boolean(1)
-                    peek_b_full_status = cutlass.Boolean(1)
+                    peek_a_full_status = cutlass.Boolean(not self.ab_direct_wait)
+                    peek_b_full_status = cutlass.Boolean(not self.ab_direct_wait)
                     if k_tile_cnt > 0:
-                        peek_a_full_status = a_consumer.try_wait()
-                        peek_b_full_status = b_consumer.try_wait()
+                        if cutlass.const_expr(not self.ab_direct_wait):
+                            peek_a_full_status = a_consumer.try_wait()
+                            peek_b_full_status = b_consumer.try_wait()
                         acc_pipeline.producer_acquire(acc_producer_state)
                     if _iket_active:
                         iket.range_pop()
 
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=self.mma_k_unroll):
                         # Isolate the real AB-operand stall: the initial k-tile wait
                         # for A/B to arrive from the TMA warps. Later k-tiles overlap
                         # with MMA compute via the peek-ahead pipeline, so only the
                         # first tile's wait reflects true operand-arrival latency.
                         if _iket_active:
                             iket.range_push("mma_ab_operand_wait")
-                        handle_a = a_consumer.wait_and_advance(peek_a_full_status)
-                        handle_b = b_consumer.wait_and_advance(peek_b_full_status)
+                        scale_a, scale_b = tCtSFA, tCtSFB
+                        copy_a, copy_b = tCtSFA_compact_s2t, tCtSFB_compact_s2t
+                        if cutlass.const_expr(self.rotate_scale_tmem):
+                            # The 32 reserved TMEM columns hold two disjoint 4+8-column scale slots.
+                            offset = (k_tile & cutlass.Int32(1)) * cutlass.Int32(self.num_sfa_tmem_cols + self.num_sfb_tmem_cols)
+                            ptr_a = acc_tmem_ptr + self.num_accumulator_tmem_cols + offset
+                            ptr_b = ptr_a + self.num_sfa_tmem_cols
+                            scale_a = cute.make_tensor(cute.recast_ptr(ptr_a, dtype=self.sf_dtype), tCtSFA_layout)
+                            scale_b = cute.make_tensor(cute.recast_ptr(ptr_b, dtype=self.sf_dtype), tCtSFB_layout)
+                            copy_a = cute.make_tensor(cute.recast_ptr(ptr_a, dtype=copy_a.element_type), copy_a.layout)
+                            copy_b = cute.make_tensor(cute.recast_ptr(ptr_b, dtype=copy_b.element_type), copy_b.layout)
+                        if cutlass.const_expr(self.separate_scale_barrier):
+                            handle_b = b_consumer.wait_and_advance(peek_b_full_status)
+                            cute.copy(tiled_copy_s2t_sfa, tCsSFA_compact_s2t[(None, None, None, None, handle_b.index)], copy_a)
+                            cute.copy(tiled_copy_s2t_sfb, tCsSFB_compact_s2t[(None, None, None, None, handle_b.index)], copy_b)
+                            if cutlass.const_expr(self.dedicated_scale_warp):
+                                handle_b.release()
+                            handle_a = a_consumer.wait_and_advance(peek_a_full_status)
+                        elif cutlass.const_expr(self.early_weight_scale):
+                            handle_b = b_consumer.wait_and_advance(peek_b_full_status)
+                            cute.copy(tiled_copy_s2t_sfb, tCsSFB_compact_s2t[(None, None, None, None, handle_b.index)], copy_b)
+                            handle_a = a_consumer.wait_and_advance(peek_a_full_status)
+                        else:
+                            handle_a = a_consumer.wait_and_advance(peek_a_full_status)
+                            handle_b = b_consumer.wait_and_advance(peek_b_full_status)
                         if _iket_active:
                             iket.range_pop()  # mma_ab_operand_wait
-                        peek_a_full_status = cutlass.Boolean(1)
-                        peek_b_full_status = cutlass.Boolean(1)
-                        if handle_a.count + 1 < k_tile_cnt:
-                            peek_a_full_status = a_consumer.try_wait()
-                            peek_b_full_status = b_consumer.try_wait()
+                        peek_a_full_status = cutlass.Boolean(not self.ab_direct_wait)
+                        peek_b_full_status = cutlass.Boolean(not self.ab_direct_wait)
+                        if cutlass.const_expr(not self.ab_direct_wait):
+                            if handle_a.count + 1 < k_tile_cnt:
+                                peek_a_full_status = a_consumer.try_wait()
+                                peek_b_full_status = b_consumer.try_wait()
 
-                        cute.copy(
-                            tiled_copy_s2t_sfa,
-                            tCsSFA_compact_s2t[(None, None, None, None, handle_a.index)],
-                            tCtSFA_compact_s2t,
-                        )
-                        cute.copy(
-                            tiled_copy_s2t_sfb,
-                            tCsSFB_compact_s2t[(None, None, None, None, handle_b.index)],
-                            tCtSFB_compact_s2t,
-                        )
+                        if cutlass.const_expr(not self.separate_scale_barrier):
+                            cute.copy(tiled_copy_s2t_sfa, tCsSFA_compact_s2t[(None, None, None, None, handle_a.index)], copy_a)
+                        if cutlass.const_expr(not self.early_weight_scale and not self.separate_scale_barrier):
+                            cute.copy(tiled_copy_s2t_sfb, tCsSFB_compact_s2t[(None, None, None, None, handle_b.index)], copy_b)
 
                         tiled_mma.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
                         cute.gemm(
                             tiled_mma,
                             tCtAcc,
-                            [tCrA[(None, None, None, handle_a.index)], tCtSFA],
-                            [tCrB[(None, None, None, handle_b.index)], tCtSFB],
+                            [tCrA[(None, None, None, handle_a.index)], scale_a],
+                            [tCrB[(None, None, None, handle_b.index)], scale_b],
                             tCtAcc,
                         )
                         handle_a.release()
-                        handle_b.release()
+                        if cutlass.const_expr(not self.dedicated_scale_warp):
+                            handle_b.release()
 
                     if k_tile_cnt > 0:
                         acc_pipeline.producer_commit(acc_producer_state)
@@ -2524,35 +2830,38 @@ class Sm100Mxfp8GluFc12Kernel:
 
             acc_pipeline.producer_tail(acc_producer_state)
 
-        # ── sD SMEM (fc1 output staging; fc2 doesn't use it) ──
+        # Each epilogue warp drains its bulk writes and participates in
+        # task_tile_boundary_bar before changing FC1/FC2 roles.
+        if cutlass.const_expr(self.share_epi_staging):
+            epi_arena = smem.allocate(self.epi_storage_bytes, byte_alignment=128)
         sD = None
         if cutlass.const_expr(not self.use_stg_fc1):
-            sD = smem.allocate_tensor(
-                element_type=self.fc1_output_dtype,
-                layout=d_smem_layout_staged.outer,
-                byte_alignment=128,
-                swizzle=d_smem_layout_staged.inner,
-            )
+            if cutlass.const_expr(self.share_epi_staging):
+                sD = cute.make_tensor(cute.recast_ptr(epi_arena, d_smem_layout_staged.inner, dtype=self.fc1_output_dtype),
+                                      d_smem_layout_staged.outer)
+            else:
+                sD = smem.allocate_tensor(element_type=self.fc1_output_dtype, layout=d_smem_layout_staged.outer,
+                                          byte_alignment=128, swizzle=d_smem_layout_staged.inner)
 
         # ── sC SMEM for TMA stores of raw gate/up training outputs ──
         sC = None
         if cutlass.const_expr(self.generate_c and not self.use_stg_fc1_c):
-            sC = smem.allocate_tensor(
-                element_type=self.epilogue._c_dtype,
-                layout=c_smem_layout_staged.outer,
-                byte_alignment=128,
-                swizzle=c_smem_layout_staged.inner,
-            )
+            if cutlass.const_expr(self.share_epi_staging):
+                c_base = cute.recast_ptr(epi_arena, dtype=cutlass.Uint8) + self.fc1_d_bytes
+                sC = cute.make_tensor(cute.recast_ptr(c_base, c_smem_layout_staged.inner, dtype=self.epilogue._c_dtype),
+                                      c_smem_layout_staged.outer)
+            else:
+                sC = smem.allocate_tensor(element_type=self.epilogue._c_dtype, layout=c_smem_layout_staged.outer,
+                                          byte_alignment=128, swizzle=c_smem_layout_staged.inner)
 
         # ── sFC2 SMEM (FC2 bulk-store staging; fc2_use_bulk only) ──
         if cutlass.const_expr(self.epilogue.fc2_needs_staging):
-            sFC2 = smem.allocate_tensor(
-                element_type=self.epilogue._fc2_wire_dtype,
-                layout=self.epilogue.fc2_tma_staged_smem_layout(
-                    self.epilogue.fc2_tma_stages
-                ),
-                byte_alignment=128,
-            )
+            fc2_layout = self.epilogue.fc2_tma_staged_smem_layout(self.epilogue.fc2_tma_stages)
+            if cutlass.const_expr(self.share_epi_staging):
+                sFC2 = cute.make_tensor(cute.recast_ptr(epi_arena, dtype=self.epilogue._fc2_wire_dtype), fc2_layout)
+            else:
+                sFC2 = smem.allocate_tensor(element_type=self.epilogue._fc2_wire_dtype, layout=fc2_layout,
+                                            byte_alignment=128)
 
         # ── sRED SMEM (in-kernel reduce coalescing transpose; reduce_topk only) ──
         if cutlass.const_expr(self.epilogue.fc2_reduce_coalesce):
@@ -2568,7 +2877,7 @@ class Sm100Mxfp8GluFc12Kernel:
         #
         # Fully delegated to ``self.epilogue.run(...)`` -- the epilogue owns
         # the entire 2-phase task-tile loop.
-        if warp_idx < self.mma_warp_id:
+        if (warp_idx < self.mma_warp_id):
             epi_warp_idx = warp_idx
 
             tmem.allocate(self.num_tmem_alloc_cols)
@@ -2619,6 +2928,8 @@ class Sm100Mxfp8GluFc12Kernel:
             )
 
             _run_extra = {}
+            if cutlass.const_expr(post_act_columns is not None and not getattr(self, "retired_dw2_columns", False)):
+                _run_extra["post_act_columns"] = post_act_columns
             if cutlass.const_expr(fc2_output_sf is not None):
                 _run_extra["gmem_fc2_output_sf"] = fc2_output_sf
             if cutlass.const_expr(self.epilogue.fc2_needs_staging):
@@ -2663,7 +2974,80 @@ class Sm100Mxfp8GluFc12Kernel:
         # ``enable_token_comm=False`` → warps 8-11 don't exist (threads_per_cta
         # = 256), so the guard is const_expr-eliminated in the lean path.
         if cutlass.const_expr(self.enable_token_comm):
-            if warp_idx >= self.dispatch_warp_id[0]:
+            if cutlass.const_expr(getattr(self, "retired_gemm_columns", "off") != "off"):
+                worker_warps = cutlass.const_expr(self.retired_gemm_warps)
+                first_warp = cutlass.const_expr(8 - worker_warps)
+                worker_ctas = cutlass.const_expr(self.launch_cluster_count * _mega_cluster_size)
+                retired_slab, retired_barriers = None, None
+                retired_b_slab, retired_a_slices = None, 0
+                if cutlass.const_expr(self.retired_gemm_smem):
+                    if cutlass.const_expr(mixed_prefetch):
+                        if warp_idx < 8:
+                            cute.arch.barrier(barrier_id=13, number_of_threads=256)
+                            if tidx == 0:
+                                for peer in cutlass.range_constexpr(_mega_cluster_size):
+                                    cute.arch.mbarrier_arrive(retire_bar, peer)
+                            cute.arch.mbarrier_wait(retire_bar, 0)
+                        retired_slab = cute.make_ptr(cutlass.BFloat16, operand_arena.toint(), cute.AddressSpace.smem, assumed_align=128)
+                        retired_barriers = cute.make_ptr(cutlass.Int64, sSFA.iterator.toint(), cute.AddressSpace.smem, assumed_align=8)
+                    else:
+                        # Keep the B-ring prefix for mbarriers. Its remaining
+                        # bytes can hold worker slices that do not fit in A.
+                        retired_a_slices = cutlass.const_expr(cute.cosize(a_smem_layout_staged.outer) * self.a_dtype.width // 8 // 8192)
+                        if cutlass.const_expr(retired_a_slices < worker_warps):
+                            retired_b_bytes = cutlass.const_expr(cute.cosize(b_smem_layout_staged.outer) * self.b_dtype.width // 8)
+                            if cutlass.const_expr(128 + (worker_warps - retired_a_slices) * 8192 > retired_b_bytes):
+                                raise ValueError("The drained A and B rings cannot hold the X worker slices and barriers.")
+                            retired_b_slab = cute.make_ptr(cutlass.BFloat16, sB.iterator.toint() + 128,
+                                                          cute.AddressSpace.smem, assumed_align=128)
+                        if (warp_idx < 8):
+                            # The scheduler and every GEMM producer/consumer must drain
+                            # before replacing the A/B rings. Dispatch warps use their own staging.
+                            cute.arch.barrier(barrier_id=13, number_of_threads=256)
+                        retired_slab = cute.make_ptr(cutlass.BFloat16, sA.iterator.toint(), cute.AddressSpace.smem, assumed_align=128)
+                        retired_barriers = cute.make_ptr(cutlass.Int64, sB.iterator.toint(), cute.AddressSpace.smem, assumed_align=8)
+                if (warp_idx >= first_warp) & (warp_idx < 8):
+                    if cutlass.const_expr(self.retired_x_columns):
+                        if cutlass.const_expr(self.retired_gemm_trace):
+                            self.token_comm.stamp_operand_event(3, warp_idx * cutlass.Int32(2), 1)
+                        if cutlass.const_expr(epi_slices):
+                            # Each of these buffers is distinct and its stores have
+                            # drained at the epilogue tile boundary before retirement.
+                            worker = warp_idx - cutlass.Int32(first_warp)
+                            private_address = retired_slab.toint() + worker * cutlass.Int32(2 * 32 * retired_width * 2)
+                            if cutlass.const_expr(retired_width == 128 and ab_workers < worker_warps):
+                                if worker >= cutlass.Int32(ab_workers):
+                                    index = worker - cutlass.Int32(ab_workers)
+                                    private_address = sD.iterator.toint() + index * cutlass.Int32(16384)
+                                if cutlass.const_expr(ab_workers + d_workers < worker_warps):
+                                    if worker >= cutlass.Int32(ab_workers + d_workers):
+                                        index = worker - cutlass.Int32(ab_workers + d_workers)
+                                        private_address = sC.iterator.toint() + index * cutlass.Int32(16384)
+                            retired_slab = cute.make_ptr(cutlass.BFloat16, private_address, cute.AddressSpace.smem, assumed_align=128)
+                        self.save_x_columns(
+                            x_col_data, x_col_sf, _mega_linear_cta_idx, worker_ctas, worker_warps, first_warp,
+                            retired_slab=retired_slab, retired_barriers=retired_barriers,
+                            retired_stages=2 if cutlass.const_expr(mixed_prefetch) else 1,
+                            retired_b_slab=retired_b_slab, retired_a_slices=retired_a_slices, width=retired_width, private_slab=epi_slices,
+                        )
+                        if cutlass.const_expr(self.retired_gemm_trace):
+                            cute.arch.fence_acq_rel_gpu()
+                            cute.arch.sync_warp()
+                            self.token_comm.stamp_operand_event(3, warp_idx * cutlass.Int32(2) + cutlass.Int32(1), 1)
+                    if cutlass.const_expr(self.retired_dw2_columns):
+                        worker = _mega_linear_cta_idx * cutlass.Int32(worker_warps) + warp_idx - cutlass.Int32(first_warp)
+                        self.save_retired_fc2_columns(
+                            worker, worker_ctas * worker_warps, fc1_output_gemm, fc1_output_sf_gemm,
+                            fc1_done_counter, fc2_spin_threshold, post_act_columns,
+                        )
+            if cutlass.const_expr(getattr(self, "column_warps", 0)):
+                if warp_idx > self.dispatch_warp_id[-1]:
+                    self.token_comm.wait_for_sizes_ready(self._mega_device_workspace)
+                    self.save_x_columns(
+                        x_col_data, x_col_sf, _mega_linear_cta_idx, self.launch_cluster_count * _mega_cluster_size,
+                        self.column_warps, self.dispatch_warp_id[-1] + 1,
+                    )
+            if (warp_idx >= self.dispatch_warp_id[0]) & (warp_idx < self.threads_per_cta // 32 - getattr(self, "column_warps", 0)):
                 lane_idx_for_dispatch = cute.arch.lane_idx()
                 if cutlass.const_expr(self.token_back_standalone):
                     if warp_idx < self.token_back_warp_id[0]:

@@ -26,6 +26,7 @@ which is counted per expert in refine blocks, so ``run_tma_b`` gates each FC1 ti
 on its own expert.
 """
 
+import os
 from typing import ClassVar, Optional, Tuple
 
 import cutlass
@@ -1638,7 +1639,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
                     spin_wait(
                         fc1_done_counter_pointer + counter_slot,
                         lambda value: value >= fc2_spin_threshold,
-                        sleep_cycles=500,
+                        sleep_cycles=int(os.environ.get("MEGAMOE_FC2_SLEEP", "500")),
                         peek_status=work_tile.peek_ready,
                     )
                 else:
@@ -1652,7 +1653,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
                         spin_wait(
                             cute.make_ptr(Int32, wait_address, AddressSpace.gmem, assumed_align=4),
                             lambda value: value >= wait_target,
-                            sleep_cycles=500,
+                            sleep_cycles=int(os.environ.get("MEGAMOE_FC2_SLEEP", "500")),
                             peek_status=work_tile.peek_ready,
                         )
             iket.range_pop()

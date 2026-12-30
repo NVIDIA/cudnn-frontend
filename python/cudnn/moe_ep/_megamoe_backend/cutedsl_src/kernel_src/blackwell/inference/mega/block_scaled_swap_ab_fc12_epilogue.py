@@ -41,7 +41,7 @@ from .....api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc
 from .....helpers.constants import Nvfp4E2M1RcpLimit, Fp8E4M3RcpLimit, Fp8E5M2RcpLimit, Fp32Max
 from .....helpers.cute_py_helpers import tcgen05_block_scaled_acc_dtype
 from .....helpers.dsl_helpers import fc1_sf_needs_padding, mark_alignment, store_fc1_scale_factor
-from .....helpers.flag_batch import SysReleaseFlagBatchTracker, make_flag_batch_tracker
+from .....helpers.flag_batch import GpuReleaseFlagBatchTracker, SysReleaseFlagBatchTracker, make_flag_batch_tracker
 from .....helpers.ptx_helpers import (
     cp_async_bulk_s2g,
     cp_reduce_async_bulk_add_bf16_s2g,
@@ -52,6 +52,7 @@ from .....helpers.ptx_helpers import (
     situ_pair_tanh_approx,
 )
 from .....helpers.smem_workspace import SmemRegion, SmemWorkspace
+from .....helpers.macro_batch import macro_batch_geometry
 from ....function_mapping import CoordinateSpace, FunctionMapping
 from ....schedulers.fc12_mapping import BlockPhase, SwapAbFc12WorkTileInfo
 from ....schedulers.base import SchedulerConsumer
@@ -1081,6 +1082,13 @@ class SwapABGatedActEpilogue(KernelComponent):
             raise ValueError("SiTU does not support gate_up_clamp; the two activation variants are exclusive.")
         return float(beta), None if linear_beta is None else float(linear_beta)
 
+    @cute.jit
+    def _weight_expert_idx(self, expert):
+        result = expert
+        if cutlass.const_expr(self.macro_weight_experts > 0):
+            result = expert % cutlass.Int32(self.macro_weight_experts)
+        return result
+
     @classmethod
     def _resolve_gate_activation(cls, problem_desc: ProblemDesc) -> str:
         """Resolve the gated-activation core name; absent means SwiGLU.
@@ -1103,6 +1111,10 @@ class SwapABGatedActEpilogue(KernelComponent):
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
 
+        macro_count, _ = macro_batch_geometry(problem_desc.get("max_tokens_per_rank", 16384),
+            impl_desc.get("macro_batch_mode", "off"), impl_desc.get("macro_batch_size", 8192))
+        self.macro_weight_experts = (problem_desc["expert_count"] // (macro_count + 1)
+            if impl_desc.get("macro_batch_mode", "off") != "off" else 0)
         self.quant_kind = QuantKind(problem_desc["quant_kind"])
         self.batch_invariant = bool(problem_desc.get("batch_invariant", False))
         self.batch_invariant_activation = problem_desc.get("batch_invariant_activation")
@@ -1444,6 +1456,9 @@ class SwapABGatedActEpilogue(KernelComponent):
         optional_epi_args: Optional[GatedActEpilogueArgs] = None,
         relay_landing: Optional[cute.Tensor] = None,  # (slot, message, k, hidden) BF16 landing on the rail peer (internode)
         fc2_done_fanout=None,  # internode: fans the fc2_done increments out to the node peers' mirrors (make_tracker)
+        fc2_tile_arrived=None,
+        fc2_tile_layout=None,
+        fc2_tile_mirror=None,
     ):
         if cutlass.const_expr(not smem_workspace.finalized):
             raise RuntimeError("SwapABGatedActEpilogue.run requires a finalized SmemWorkspace.")
@@ -1523,7 +1538,7 @@ class SwapABGatedActEpilogue(KernelComponent):
         # that wait is what orders the pool reads after every rank's router pushes. So the CTA's
         # first FC1 tile loads its own scales after its acc wait (the one exposed load per CTA) and
         # prefetches the next tile from there; every other tile is prefetched at the loop top.
-        prefetch_act_scales = cutlass.const_expr(optional_epi_args.fc1_activation_per_token_scale is not None)
+        prefetch_act_scales = cutlass.const_expr(optional_epi_args.fc1_activation_per_token_scale is not None and fc2_tile_arrived is None)
         # Whether the CURRENT tile's first-half scales sit in the prefetch registers.
         act_scales_prefetched = cutlass.Int32(0)
         loop_iteration = cutlass.Int32(0)
@@ -1553,6 +1568,11 @@ class SwapABGatedActEpilogue(KernelComponent):
                 thread_idx=tidx % (self._EpilogueWarpCnt * 32),
             )
 
+        if cutlass.const_expr(fc2_tile_arrived is not None):
+            fc1_gpu_tracker = GpuReleaseFlagBatchTracker(
+                flag_address=Int64(0), accumulated_flags=cutlass.Int32(0),
+                phase=cutlass.Int32(BlockPhase.Linear1),
+                thread_idx=tidx % (self._EpilogueWarpCnt * 32))
         while work_tile_info.is_valid_tile:
             if cutlass.const_expr(prefetch_act_scales):
                 # The current tile is valid, so the scheduler publishes at least a terminal tile
@@ -1606,21 +1626,56 @@ class SwapABGatedActEpilogue(KernelComponent):
             if cutlass.const_expr(self.overlapping_accum):
                 is_odd_turn = cutlass.Int32(1) - is_odd_turn
 
-            if cutlass.const_expr(prefetch_act_scales):
-                work_tile_info = next_work_tile_info
-            else:
-                work_tile_info = sched_consumer.consume_work()
+            if cutlass.const_expr(fc2_tile_arrived is None):
+                if cutlass.const_expr(prefetch_act_scales):
+                    work_tile_info = next_work_tile_info
+                else:
+                    work_tile_info = sched_consumer.consume_work()
 
             # Every asynchronous store commits at issue; drain before completion or scratch reuse.
             cute.arch.cp_async_bulk_wait_group(0)
-            # _fence_rel_gpu()
+            # Order every storing thread before the elected release publisher.
+            # The publisher's system release also covers writes received through
+            # this CTA synchronization; per-thread system fences are redundant.
             wait_only_named_barrier.arrive_and_wait()
 
             # Publish completion for the work tile snapshotted above.
             if cur_was_linear1:
-                flag_tracker = fc1_epi.signal_fc1_done(prev_work_tile_info, work_tile_info, flag_tracker)
+                if cutlass.const_expr(fc2_tile_arrived is not None):
+                    # FC1 intermediate and its completion consumer are in
+                    # this GPU and this fused kernel's memory domain. Keep
+                    # the actual contribution guard and immediate batch=1.
+                    fc1_gpu_tracker = fc1_epi.signal_fc1_done(prev_work_tile_info, work_tile_info, fc1_gpu_tracker)
+                else:
+                    flag_tracker = fc1_epi.signal_fc1_done(prev_work_tile_info, work_tile_info, flag_tracker)
             else:
-                flag_tracker = fc2_epi.signal_fc2_done(prev_work_tile_info, work_tile_info, flag_tracker)
+                if cutlass.const_expr(fc2_tile_arrived is not None and fc2_done_fanout is not None):
+                    # relay_first uses immediate per-task signals (batch=1).
+                    # Keep both counters in the same explicit release pattern.
+                    slot = prev_work_tile_info.cumulative_token_block_count + prev_work_tile_info.tile_n_idx
+                    local_only = cutlass.Boolean(False)
+                    if cutlass.const_expr(fc2_tile_layout is not None):
+                        local_only = prev_work_tile_info.tile_n_idx < fc2_tile_layout[prev_work_tile_info.expert_idx, cutlass.Int32(0)]
+                    if local_only:
+                        flag_tracker = flag_tracker.publish_local_fc2_arrival_gpu(
+                            (fc2_done_counter.iterator + prev_work_tile_info.expert_idx).toint(),
+                            (fc2_tile_arrived.iterator + slot * cutlass.Int32(32)).toint(),
+                            cutlass.Int32((self.hidden_size + self.cta_tile_m - 1) // self.cta_tile_m),
+                            cutlass.Int32(prev_work_tile_info.phase),
+                        )
+                    else:
+                        flag_tracker = flag_tracker.publish_fc2_arrival_and_mirrors(
+                            (fc2_done_counter.iterator + prev_work_tile_info.expert_idx).toint(),
+                            (fc2_tile_arrived.iterator + slot * cutlass.Int32(32)).toint(),
+                            cutlass.Int32((self.hidden_size + self.cta_tile_m - 1) // self.cta_tile_m),
+                            (fc2_tile_mirror.iterator + slot * cutlass.Int32(32)).toint(),
+                            cutlass.Int32(prev_work_tile_info.phase),
+                        )
+                else:
+                    flag_tracker = fc2_epi.signal_fc2_done(prev_work_tile_info, work_tile_info, flag_tracker)
+            if cutlass.const_expr(fc2_tile_arrived is not None):
+                # Completion must precede this potentially blocking consume.
+                work_tile_info = sched_consumer.consume_work()
         # Tail flush
         flag_tracker.fire()
 
@@ -1717,7 +1772,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         tiles load, and only lanes whose token is valid (the pool view ends at the expert's valid
         rows). The values stay in this lane's registers until stage_act_scales moves them to SMEM.
         """
-        if cutlass.const_expr(self.optional_epi_args.fc1_activation_per_token_scale is None):
+        if cutlass.const_expr(self.optional_epi_args.fc1_activation_per_token_scale is None or work_tile_info is None):
             return
         if work_tile_info.is_valid_tile:
             if work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1):
@@ -1725,7 +1780,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                     "fc1_act_scale", self.optional_epi_args.fc1_activation_per_token_scale, work_tile_info
                 )
                 if cutlass.const_expr(self.optional_epi_args.fc1_alpha is not None):
-                    self.prefetched_act_alpha[0] = self.optional_epi_args.fc1_alpha[work_tile_info.expert_idx]
+                    self.prefetched_act_alpha[0] = self.optional_epi_args.fc1_alpha[self._weight_expert_idx(work_tile_info.expert_idx)]
                 tile_token_base = work_tile_info.tile_n_idx * self.cta_tile_n
                 valid_tokens = work_tile_info.valid_tokens_in_cta_tile
                 for subtile in cutlass.range_constexpr(self.subtile_cnt):
@@ -1804,11 +1859,11 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         real_fc1_output_sf, _ = self.kernel_extension.get_gmem_tensor("sfc", self.fc1_output_sf, work_tile_info)
         # Load the per-expert scale once for all subtiles.
         if cutlass.const_expr(self.optional_epi_args.fc1_alpha is not None):
-            alpha_val = self.optional_epi_args.fc1_alpha[work_tile_info.expert_idx]
+            alpha_val = self.optional_epi_args.fc1_alpha[self._weight_expert_idx(work_tile_info.expert_idx)]
         else:
             alpha_val = None
         if cutlass.const_expr(self.optional_epi_args.fc1_norm_const is not None):
-            norm_const = self.optional_epi_args.fc1_norm_const[work_tile_info.expert_idx]
+            norm_const = self.optional_epi_args.fc1_norm_const[self._weight_expert_idx(work_tile_info.expert_idx)]
         else:
             norm_const = None
         # FC1 bias: this thread's gate-row and up-row biases, once per CTA tile, ahead of the accumulator wait.
@@ -1946,7 +2001,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             gate_row = last_row
         if up_row > last_row:
             up_row = last_row
-        return fc1_bias[work_tile_info.expert_idx, gate_row], fc1_bias[work_tile_info.expert_idx, up_row]
+        return fc1_bias[self._weight_expert_idx(work_tile_info.expert_idx), gate_row], fc1_bias[self._weight_expert_idx(work_tile_info.expert_idx), up_row]
 
     @cute.jit
     def run_subtile(
@@ -2665,7 +2720,7 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         last_row = cutlass.Int32(fc2_bias.shape[1]) - cutlass.Int32(1)
         if bias_row > last_row:
             bias_row = last_row
-        return fc2_bias[work_tile_info.expert_idx, bias_row]
+        return fc2_bias[self._weight_expert_idx(work_tile_info.expert_idx), bias_row]
 
     @cute.jit
     def _fc2_bias_scores(self, work_tile_info: SwapAbFc12WorkTileInfo, subtile_idx: cutlass.Int32):
@@ -2752,7 +2807,7 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
     ):
         # Apply the per-expert FC2 scale before converting the accumulators.
         if cutlass.const_expr(self.optional_epi_args.fc2_alpha is not None):
-            alpha_val = self.optional_epi_args.fc2_alpha[work_tile_info.expert_idx]
+            alpha_val = self.optional_epi_args.fc2_alpha[self._weight_expert_idx(work_tile_info.expert_idx)]
         else:
             alpha_val = None
         acc_ready = False
