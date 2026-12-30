@@ -56,11 +56,10 @@ def unsupported(class_name: str, what: str, limit: str) -> BatchInvariantUnsuppo
 
 def byte_range(t: torch.Tensor) -> Tuple[int, int]:
     start = t.data_ptr()
-    numel = t.numel()
-    if numel == 0:
-        return (start, start)
     if t.is_contiguous():
-        return (start, start + numel * t.element_size())
+        return (start, start + t.nbytes)
+    if t.numel() == 0:
+        return (start, start)
     extent = 1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride(), strict=True) if n > 1)
     return (start, start + extent * t.element_size())
 
@@ -131,7 +130,7 @@ def overlaps_a_pool(t: torch.Tensor, exclude: Optional[torch.Tensor] = None) -> 
 
 def capturing(device: torch.device) -> bool:
     """Whether a CUDA graph capture is open on ``device`` (which need not be the current device)."""
-    with torch.cuda.device(device):
+    with torch.cuda.device(device.index):
         return torch.cuda.is_current_stream_capturing()
 
 
@@ -145,6 +144,10 @@ def get_pool(pool: torch.Tensor, num_q_heads: int) -> "GdnPool":
         if gp is not None and not gp._alive(key[0]):
             _POOLS.pop(key, None)
             gp = None
+        # Only a new or growing registration can overlap a second pool. Check it
+        # under the registration lock so two overlapping views cannot both enter.
+        if (gp is None or pool.shape[0] > gp.slots) and overlaps_a_pool(pool, exclude=pool):
+            raise unsupported(CLASS, "initial_state that overlaps another state pool of the class", "disjoint state pools")
         if gp is not None:
             if int(pool.shape[0]) > gp.slots:
                 raise unsupported(
@@ -314,7 +317,7 @@ class GdnPool:
         self._base_ptr = pool.untyped_storage().data_ptr()
         self._storages: List[weakref.ref] = []
         self._pending = init_order.pending_of(dev)
-        self._alloc_stream = torch.cuda.current_stream(dev).cuda_stream
+        self._alloc_stream = torch.cuda.current_stream(dev)
 
         with torch.cuda.device(dev), torch.inference_mode(False):
 
@@ -355,7 +358,7 @@ class GdnPool:
         #: slot -> open rows a prefill left for the next step to build (their raw rows are in ``_hist``)
         self.pending: Dict[int, int] = {}
         self._hist: Optional[Tuple[torch.Tensor, ...]] = None
-        self._hist_stream: Optional[int] = None
+        self._hist_stream: Optional[torch.cuda.Stream] = None
         # Compile the step/span/stash kernels outside graph capture.
         _module().load(dev)
 
@@ -392,9 +395,13 @@ class GdnPool:
         )
 
     def _order_and_retain(self, *tensors: torch.Tensor, internal: Sequence[torch.Tensor] = ()) -> None:
-        stream = torch.cuda.current_stream(self.device)
+        stream = torch.cuda.current_stream(self.device.index)
         if self._pending:
             init_order.order_behind(self._pending, stream, (init_order.span(t) for t in tensors))
+        # The allocator already tracks the allocation stream. History may have
+        # been allocated later on a different stream, so check both origins.
+        if stream == self._alloc_stream and (self._hist_stream is None or self._hist_stream == stream):
+            return
         for t in internal:
             if t.numel():
                 t.record_stream(stream)
@@ -421,7 +428,7 @@ class GdnPool:
                 hist = tuple(torch.zeros((n, *x.shape[1:]), dtype=x.dtype, device=self.device) for x in rows)
             init_order.record(self._pending, hist)
             self._hist = hist
-            self._hist_stream = torch.cuda.current_stream(self.device).cuda_stream
+            self._hist_stream = torch.cuda.current_stream(self.device)
         return self._hist
 
     def stash(self, slots, starts, ends, slot_list, tails, packed, pool) -> None:
@@ -516,7 +523,7 @@ class GdnPool:
         """A prefill of whole chunks from the slots' states, over the caller's tensors as they are; it drops the
         pending tails of ``slot_list`` (None inside a graph capture, where the slots are checked on device)."""
         if cu is None:
-            cu = self._idx(offs)
+            (cu,) = index_tensors("cu", offs, self.device, lambda: (offs,))
         _pinned(packed, cu, list(offs), pool, slots, slots, scale, output=out)
         n_seqs = len(offs) - 1
         if default:
@@ -562,9 +569,16 @@ class GdnPool:
                 rows += [-1] * (chunks - 1) + [slot] * (chunks > 0)
                 starts.append(len(rows))
                 tail_starts.append(offs[i] + chunks * CHUNK)
-            meta = self._idx(np.concatenate([rows, starts, [-1] * N, tail_starts, offs[1:], offs]))
-            cuts = np.cumsum([0, len(rows), N + 1, N, N, N, N + 1])
-            ck_rows, ck_starts, no_write, t0, t1, cu_up = (meta[a:b] for a, b in zip(cuts, cuts[1:], strict=False))
+            # Immutable indices depend on both sequence boundaries and physical
+            # slot order. Reuse the same bounded, per-stream cache as stateless prefill.
+            (meta,) = index_tensors(
+                "checkpoints",
+                (*offs, *slot_list),
+                self.device,
+                lambda: (rows + starts + [-1] * N + tail_starts + list(offs),),
+            )
+            ck_rows, ck_starts, no_write, t0, cu_up = meta.split((len(rows), N + 1, N, N, N + 1))
+            t1 = cu_up[1:]
             _pinned(
                 packed,
                 cu if cu is not None else cu_up,

@@ -5045,7 +5045,7 @@ def _sm100_short_q_split(facts) -> Tuple[Tuple[int, bool], str]:
         return choice, "wave"
     if tuple(facts.device_cc or ()) == (10, 3) and facts.dynamic_scale and not _device_scale(facts):
         # A host runtime attn_scale keeps the unsplit tile there: it trails the backend (placement._runtime_scale_behind_backend).
-        # A device-resident one leads it (placement._device_scale_leads) and halves like a float scale.
+        # A device-resident one leads it (placement._device_scale_guarded_lead) and halves like a float scale.
         return choice, "wave"
     # Past the wave budget a 1-7 row launch is still bound by its KV loop: halving it beats the unsplit tile.
     if kv_tiles // 2 >= SM100_THD_SHORT_Q_OVERFULL_MIN_TILES:
@@ -5911,7 +5911,9 @@ def _fused_single_q_selected(facts, knobs: SdpaFwdKnobs) -> bool:
     group = facts.h_q // facts.h_kv if knobs.pack_gqa else 1
     # The heads the lowering packs per tile: the divisor form (api_dsl._decode_tile_pack_g_divisor) packs gcd(G, 128).
     divisor = (
-        128 % group != 0 and int(knobs.cga or 1) == 1 and not decode_tile_packs_whole(int(facts.b), int(facts.h_kv), facts.window_left is not None, sm_count)
+        128 % group != 0
+        and int(knobs.cga or 1) == 1
+        and not decode_tile_packs_whole(int(facts.b), int(facts.h_kv), facts.window_left is not None, sm_count, int(facts.s_q), int(facts.d_qk), int(facts.h_q))
     )
     pack = pack_gqa_group_size(group, 128, partial=True, requires_divisible=divisor) or 1
     units = int(facts.b) * (int(facts.h_q) // pack) * _ceil_div(int(facts.s_q), max(128 // pack, 1))

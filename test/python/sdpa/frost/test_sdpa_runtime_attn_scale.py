@@ -956,12 +956,15 @@ def test_cc103_runtime_scale_is_admitted_and_placed(engine, d, behind_backend):
         ("sdpa_fwd_sm100_d128_single_q", 64, True),
     ],
 )
-def test_cc103_device_scale_leads_the_backend(engine, d, paged):
-    """On cc 10.3 a device-resident attn_scale (sign unknown while planning) puts the rows that read it ahead of the backend,
-    whose ragged prefill engine is wrong for a value of zero or below; the same rows keep trailing a host runtime scale."""
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+def test_device_scale_keeps_the_native_engine_off_and_leads(engine, d, paged, cc):
+    """A device-resident attn_scale (sign unknown while planning) keeps the backend's native engine 10 off the graph
+    (backend_guard, non-finite O at a value of zero or below), and the rows that read the value on the device lead the
+    backend's remaining plans."""
     import copy
 
     from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.backend_guard import backend_engine_guard
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch
     from cudnn.sdpa.fwd.placement import LEAD, place
 
@@ -974,7 +977,8 @@ def test_cc103_device_scale_leads_the_backend(engine, d, paged):
     g.validate()
     g.build_operation_graph()
     facts = copy.copy(ga.analyze(g))
-    object.__setattr__(facts, "device_cc", (10, 3))
+    object.__setattr__(facts, "device_cc", cc)
     spec = next(s for s in ENGINE_SPECS if s.name == engine)
-    assert ga.device_scale(facts) and mismatch(spec.capabilities, facts) is None, f"{engine} d{d} on cc 10.3"
-    assert place(spec, facts) == LEAD, f"{engine} d{d} on cc 10.3"
+    assert ga.device_scale(facts) and mismatch(spec.capabilities, facts) is None, f"{engine} d{d} on cc {cc}"
+    assert "device-resident attn_scale" in backend_engine_guard(None, facts).get(10, ""), f"{engine} d{d} on cc {cc}"
+    assert place(spec, facts) == LEAD, f"{engine} d{d} on cc {cc}"
