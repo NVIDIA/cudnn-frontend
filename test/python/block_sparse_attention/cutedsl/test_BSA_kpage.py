@@ -455,7 +455,7 @@ def test_q_padding_matches_reference(block_sizes):
 
 @pytest.mark.L0
 @torch_fork_set_rng(seed=20)
-@pytest.mark.parametrize("with_block_sizes", [False, True])
+@pytest.mark.parametrize("partial_kv_size", [None, 40, 95])
 @pytest.mark.parametrize(
     "seqlen_q, seqlen_k",
     [
@@ -464,7 +464,7 @@ def test_q_padding_matches_reference(block_sizes):
         (960, 704),  # 7 * 128 + 64 / 5 * 128 + 64: the tails SM90 takes (its 64-row halves end with the sequence)
     ],
 )
-def test_seqlen_not_multiple_of_128(with_block_sizes, seqlen_q, seqlen_k):
+def test_seqlen_not_multiple_of_128(partial_kv_size, seqlen_q, seqlen_k):
     """Rows past seqlen_q / seqlen_k are padding of the final block, with or without block_sizes.
 
     The base path needs block_sizes for a partial final KV block (its contract); kpage derives the tail itself.
@@ -479,9 +479,9 @@ def test_seqlen_not_multiple_of_128(with_block_sizes, seqlen_q, seqlen_k):
     nq, nk = (seqlen_q + BLOCK - 1) // BLOCK, (seqlen_k + BLOCK - 1) // BLOCK
     q, do = (torch.randn((1, heads, seqlen_q, 128), device="cuda", dtype=torch.bfloat16) for _ in range(2))
     k, v = (torch.randn((1, heads, seqlen_k, 128), device="cuda", dtype=torch.bfloat16) for _ in range(2))
-    q2k = torch.stack([torch.randperm(nk, device="cuda")[:3] for _ in range(heads * nq)]).view(1, heads, nq, 3).to(torch.int32)
-    nums = torch.randint(1, 4, (1, heads, nq), device="cuda", dtype=torch.int32)
-    bs = torch.tensor([128, 40, 128, 128, 128, 128], dtype=torch.int32, device="cuda") if with_block_sizes else None  # last entry exceeds the tail
+    q2k, nums = random_metadata(heads, nq, nk, kmax=3)
+    # The 60/64-row tail shares a tile with 40 rows, but packs ahead of 95 rows in a separate tile.
+    bs = torch.tensor([128, partial_kv_size, 128, 128, 128, 128], dtype=torch.int32, device="cuda") if partial_kv_size else None
     bs_eff = torch.full((nk,), BLOCK, dtype=torch.int32, device="cuda") if bs is None else bs.clone()
     bs_eff[-1] = min(int(bs_eff[-1]), seqlen_k % BLOCK)
     kv_valid = valid_rows(bs_eff, BLOCK)[:seqlen_k]

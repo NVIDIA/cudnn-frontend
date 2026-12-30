@@ -1887,22 +1887,6 @@ class BlockSparseAttnBackwardSm100KPage:
         return t[coord]
 
     @cute.jit
-    def apply_seqlen_k_mask(
-        self,
-        acc_S: cute.Tensor,
-        tScS_t2r: cute.Tensor,
-        n_block: Int32,
-        seqlen,
-    ):
-        col = 0
-        thr_col_offset = tScS_t2r[0][col]
-        seqlenk_col_limit = seqlen.seqlen_k - n_block * self.tile_n - thr_col_offset
-        if seqlenk_col_limit <= 0:
-            # Applied to P after the exp2 (see compute_loop), so the fill is 0 rather than an S = -inf sentinel.
-            for i in cutlass.range(cute.size(acc_S.shape), unroll_full=True):
-                acc_S[i] = cutlass.Float32(0.0)
-
-    @cute.jit
     def compute_loop(
         self,
         thr_mma_S: cute.ThrMma,
@@ -2039,6 +2023,8 @@ class BlockSparseAttnBackwardSm100KPage:
             for sub in cutlass.range_constexpr(FRAGS_PER_TILE - 1):
                 kv_full = kv_full & (kv_frag_raw[sub + 1] == kv_frag_raw[0] + Int32(sub + 1))
             kv_blk_full = kv_frag_raw[0] // FRAGS_PER_TILE
+            # n_block indexes packed tiles. The pair mask excludes dummy pages, and
+            # per-page valid counts already include the physical seqlen_k cutoff.
             kv_pg_slot = tScS_t2r[0][0] // PAGE
             kv_row_valid = cutlass.Boolean(True)
             if const_expr(self.mask_rows):
@@ -2096,7 +2082,6 @@ class BlockSparseAttnBackwardSm100KPage:
                             # padding kv row (block tail): no pair is valid
                             for v in cutlass.range_constexpr(cute.size(tSrS_cur.shape)):
                                 tSrS_cur[v] = Float32(0.0)
-                    self.apply_seqlen_k_mask(tSrS_cur, tScS_t2r, n_block, seqlen)
                     utils.cvt_f16(tSrS_cur, tSrP_r2t[None, stage, 0, 0])
                     if const_expr(stage == 0):
                         cute.arch.fence_view_async_tmem_load()
