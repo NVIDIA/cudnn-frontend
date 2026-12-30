@@ -2079,23 +2079,28 @@ def test_sm100_paged_d128_one_packed_tile_splits_at_any_head_count(h_q, h_kv, s_
 @pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize(
-    "h_q,h_kv,b,s_q,s_kv,leads",
+    "h_q,h_kv,b,s_q,s_kv,split_leads",
     [
         (128, 8, 4, 4, 131168, True),
         (128, 8, 4, 8, 262144, True),
         (128, 8, 4, 4, 262145, False),
         (128, 8, 4, 16, 131168, False),  # past one packed tile
         (128, 32, 16, 32, 131200, True),
-        (128, 32, 32, 32, 131200, False),  # split partials past the caller workspace: the split declines, so no lead
+        (128, 32, 32, 32, 131200, False),  # split partials past the caller workspace: the split declines
         (512, 32, 2, 4, 131200, False),  # past the split's heads
     ],
     ids=["kv131168", "kv256k", "kv_past_256k", "two_tiles", "partials_fit", "partials_past_budget", "h512"],
 )
-def test_b200_paged_d128_prefix_rule_admits_one_tile_caches_past_128k_only_split(h_q, h_kv, b, s_q, s_kv, leads):
+def test_b200_paged_d128_one_tile_past_128k_leads_only_its_split_candidate(h_q, h_kv, b, s_q, s_kv, split_leads):
+    from types import SimpleNamespace
+
     from cudnn.sdpa.fwd import placement
 
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
     facts = _sm100_paged_prefix(128, h_q, h_kv, b=b, s_q=s_q, s_kv=s_kv, max_total_seq_len_q=None)
-    assert placement._sm100_paged_d128_prefix(facts) == leads
+    assert not placement._sm100_paged_d128_prefix(facts)
+    for knobs, leads in ((None, split_leads), (SimpleNamespace(split_kv=2), split_leads), (SimpleNamespace(split_kv=1), False)):
+        assert (placement._place_sm100_f16(spec.capabilities, facts, knobs) == placement.LEAD) == leads, knobs
 
 
 @pytest.mark.host_only(100)

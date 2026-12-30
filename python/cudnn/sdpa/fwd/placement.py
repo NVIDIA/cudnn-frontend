@@ -744,9 +744,9 @@ backend's time, so those trail. A 270-cell holdout at fresh head pairs (36/12, 2
 b 2-32), scored once: the 139 changed cells came to 0.213 of develop's time (geomean), worst 1.045.
 One packed Q tile (study sm100_paged_d128_mtp_heads_20261229, ``heuristics.SM100_PAGED_D128_ONE_TILE_*``): a THD graph whose
 packed group fits one 128-row tile (S_q x G <= 128, MTP verify and short prefixes) splits at 1-256 query heads (the split had
-kept its first study's 4-64, so h_q 3 or 80-240 ran the unsplit multi-Q tile), and the split takes S_kv to 262144. This prefix
-rule leads such a graph past 131072 only where the split serves it (``heuristics.sm100_paged_d128_one_tile_split``); one whose
-split partials exceed the workspace budget, or with more than 256 query heads, runs unsplit there and keeps the backend.
+kept its first study's 4-64, so h_q 3 or 80-240 ran the unsplit multi-Q tile), and the split takes S_kv to 262144. Past 131072
+only a split candidate leads (``_place_sm100_f16``'s split check); this prefix rule keeps 131072, so an unsplit candidate there
+(partials past the workspace budget, more than 256 query heads, or the fallback plan) keeps the backend.
 B200 1000 W, 200 pre-registered cells (h_q 1-256, groups 1-16, b 1-64, S_q 1-32, S_kv 2048-262144, both declarations): the 139
 changed cells ran 0.182 of develop's time on cuDNN 9.30.0.39 and 9.24.0.43 alike (geomean, worst 0.772, none slower); a 64-cell
 holdout scored once, 0.147 over 58 changed cells (worst 0.659); 62 witnesses at page 128, b 60-512 and the partials-budget edge,
@@ -2877,8 +2877,6 @@ def _sm100_paged_d128_long_prefix(facts, group: int) -> bool:
 def _sm100_paged_d128_prefix(facts) -> bool:
     """cc 10.0 / 10.3 paged bf16 d128 GQA prefix, S_q < S_kv, exact declaration with or without a total-Q (module docstring).
     Groups 3-7 lead up to one 128-token tile, where single-Q (S_q = 1) and multi-Q pack them whole."""
-    from .heuristics import sm100_paged_d128_one_tile_split
-
     group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
     return (
         facts.device_cc in SM100_PAGED_D128_PREFILL_CCS
@@ -2891,8 +2889,7 @@ def _sm100_paged_d128_prefix(facts) -> bool:
         and SM100_PAGED_D128_PREFIX_Q[0] <= facts.s_q
         and (facts.s_q <= SM100_PAGED_D128_PREFIX_Q[1] or _sm100_paged_d128_long_prefix(facts, group))
         and (facts.s_q >= 16 or (facts.thd and facts.s_kv >= SM100_PAGED_D128_PREFIX_SHORT_MIN_KV))
-        and facts.s_q < facts.s_kv
-        and (facts.s_kv <= SM100_PAGED_D128_PREFIX_MAX_KV or sm100_paged_d128_one_tile_split(facts))
+        and facts.s_q < facts.s_kv <= SM100_PAGED_D128_PREFIX_MAX_KV
         and facts.page_size in SM100_PAGED_D128_PREFIX_PAGES
         and facts.causal
         and facts.bottom_right

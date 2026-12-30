@@ -4815,16 +4815,6 @@ def sm100_paged_d128_one_tile(facts) -> bool:
     return facts.device_cc in SM100_PAGED_D128_WIDE_CCS and facts.thd and group > 0 and facts.s_q * group <= 128
 
 
-def sm100_paged_d128_one_tile_split(facts) -> bool:
-    """A one-packed-tile graph past SM100_PAGED_D128_WIDE_MAX_KV that the paged d128 split serves: the only graphs placement's prefix
-    lead admits up to SM100_PAGED_D128_ONE_TILE_MAX_KV (an unsplit plan there was not measured)."""
-    return (
-        sm100_paged_d128_one_tile(facts)
-        and SM100_PAGED_D128_WIDE_MAX_KV < facts.s_kv <= SM100_PAGED_D128_ONE_TILE_MAX_KV
-        and paged_thd_split_choice(sm100_legacy_policy_spec().capabilities, facts)[0] > 1
-    )
-
-
 def _sm100_paged_d128_max_b(facts) -> int:
     """Past SM100_PAGED_D128_WIDE_MAX_B requests only one packed Q tile per unit splits: unsplit, the pair tile leaves most rows idle.
 
