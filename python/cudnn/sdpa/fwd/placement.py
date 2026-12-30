@@ -728,6 +728,16 @@ transfer to 3.5-9.9x. 120 d128 prefix cells (S_q 1-2048, b 1-64): groups 3-7 2.1
 128, b >= 4 packed multi-Q ran 1.3-1.9x faster than the backend. Past one tile (S_q 512, 2048) packed multi-Q ran 0.97-1.29x the
 backend's time, so those trail. A 270-cell holdout at fresh head pairs (36/12, 20/4, 30/5, 28/4, 60/10, 16/4 control; S_q 1-1000,
 b 2-32), scored once: the 139 changed cells came to 0.213 of develop's time (geomean), worst 1.045.
+One packed Q tile (study sm100_paged_d128_mtp_heads_20261229, ``heuristics.SM100_PAGED_D128_ONE_TILE_*``): a THD graph whose
+packed group fits one 128-row tile (S_q x G <= 128, MTP verify and short prefixes) splits at 1-256 query heads (the split had
+kept its first study's 4-64, so h_q 3 or 80-240 ran the unsplit multi-Q tile), and the split takes S_kv to 262144. Past 131072
+only a split candidate leads (``_place_sm100_f16``'s split check); this prefix rule keeps 131072, so an unsplit candidate there
+(partials past the workspace budget, more than 256 query heads, or the fallback plan) keeps the backend.
+B200 1000 W, 200 pre-registered cells (h_q 1-256, groups 1-16, b 1-64, S_q 1-32, S_kv 2048-262144, both declarations): the 139
+changed cells ran 0.182 of develop's time on cuDNN 9.30.0.39 and 9.24.0.43 alike (geomean, worst 0.772, none slower); a 64-cell
+holdout scored once, 0.147 over 58 changed cells (worst 0.659); 62 witnesses at page 128, b 60-512 and the partials-budget edge,
+0.122 / 0.124 over 29 changed cells (worst 0.643). GB300: train 0.195, holdout 0.159, witnesses 0.118 / 0.120 (worst 0.915),
+none slower on either tier. Past one packed tile nothing changed.
 
 Generated trees (study sm100_paged_d128_tree_20261229, ``benchmark/placement_gen/tree``): on cc 10.0 / 10.3, placement_table
 answers paged d128 GQA causal prefill (and cc 10.3 single-row decode) with THD Q before these rules, so the rules here decide
