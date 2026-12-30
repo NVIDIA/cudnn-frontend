@@ -199,6 +199,17 @@ def test_plan_follows_the_split_rule(monkeypatch, path):
     assert_plans_follow_the_rule(monkeypatch, la.sm_count(), code_paths(la.sm_count())[path])
 
 
+@pytest.mark.L0
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="requires SM90")
+def test_sm90_proposed_warmup_dispatches_uncut():
+    plan = build_plan(lengths=[CHUNK], in_place=False)
+    assert plan.proposed_scheme == "warmup"
+    assert plan.dispatch_scheme == "uncut"
+    plan.assert_dispatch("uncut")
+    with pytest.raises(AssertionError, match="selected call 'warmup'"):
+        plan.assert_dispatch("warmup")
+
+
 @pytest.mark.L1
 @pytest.mark.parametrize("num_sm", SM_COUNTS)
 def test_plans_follow_the_split_rule_at_every_length(monkeypatch, num_sm):

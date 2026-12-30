@@ -241,12 +241,14 @@ class CompiledGdn:
         if self.pieces and chain_by_cost and not chain_group and not chain_pays(pieces=self.pieces, num_seqs=N, total_tokens=q_rows, split=dv_split):
             self.pieces = 0
         self.chain = self.pieces > 0
-        self.dv_split = not self.chain and dv_split
-        self.split = not self.chain and not self.dv_split and not self.batch_invariant and not self.overwrite_initial_state
-        self.tiles_per_head = DV_SPLIT_TILES if self.dv_split else 1
+        self.proposed_dv_split = not self.chain and dv_split
+        self.proposed_split = not self.chain and not self.proposed_dv_split and not self.batch_invariant and not self.overwrite_initial_state
+        self.proposed_scheme = "chain" if self.chain else "dv_split" if self.proposed_dv_split else "warmup" if self.proposed_split else "uncut"
+        self.dispatch_scheme = "chain" if self.chain else "uncut"
+        self.tiles_per_head = DV_SPLIT_TILES if self.proposed_dv_split else 1
         self.tail = None
         self.ragged_pieces = 0 if self.chain else chain_group
-        if not self.chain and not self.dv_split and not self.batch_invariant:
+        if not self.chain and not self.proposed_dv_split and not self.batch_invariant:
             self.tail = choose_tail(
                 num_seqs=N,
                 heads_out=HO,
@@ -272,7 +274,7 @@ class CompiledGdn:
 
         HK = int(k.dim[1])
         self.io_name = "float16" if q.get_data_type().name == "HALF" else "bfloat16"
-        scheme = "chain" if self.chain else "dv_split" if self.dv_split else "warmup" if self.split else "uncut"
+        scheme = self.proposed_scheme
         state_in_place = bool(
             self.overwrite_initial_state
             and "final_state" in node.outputs
@@ -401,13 +403,20 @@ class CompiledGdn:
             final_state = w["scratch_state"]
         q, k = self.run_l2norm(t["q"], t["k"], w, stream) if self.use_qk_l2norm and self.total > 0 else (t["q"], t["k"])
         if self.chain:
+            self.assert_dispatch("chain")
             self.run_chain(t, w, q, k, initial_state, final_state, stream)
             return
+        self.assert_dispatch("uncut")
         self.kernel_module.run(
             q, k, t["v"], t["g"], t["beta"], t["cu_seqlens"], initial_state, t["O"], final_state,
             self.scale, stream, persistent=self.persistent, order_buf=w.get("order"),
             **self.gate_kw(t, w),
         )  # fmt: skip
+
+    def assert_dispatch(self, selected_scheme: str) -> None:
+        planned_scheme = "chain" if self.chain else "uncut"
+        if self.dispatch_scheme != planned_scheme or selected_scheme != self.dispatch_scheme:
+            raise AssertionError(f"{self.plan_name}: plan dispatch {self.dispatch_scheme!r} does not match selected call {selected_scheme!r}")
 
     def run_l2norm(self, q, k, w, stream):
         """FROST's q / k L2-norm pre-pass (frost/common/l2norm.py): normalized bf16 copies into the workspace regions
