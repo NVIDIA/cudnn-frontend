@@ -924,7 +924,7 @@ def sass_wiring_facts(sass_lines):
 def _device_or_skip(width=WIDTH, source=None):
     """The current CUDA device when the entry serves ``width`` (under ``source``) on it; a skip that names what is missing
     otherwise (no device, a part of another class, a compute capability the width or the source is not listed for, a DSL that
-    does not serve the part)."""
+    does not serve the part or the source)."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required")
     dev = torch.device("cuda", torch.cuda.current_device())
@@ -933,7 +933,7 @@ def _device_or_skip(width=WIDTH, source=None):
         pytest.skip(f"the FP4 row quantization decode step serves cc 10.x; this device is {cc[0]}.{cc[1]}")
     msg = entry.width_cc_error(width, cc) if source is None else entry.source_cc_error(source, cc)
     if msg is None:
-        msg = entry._dsl_error(cc)
+        msg = entry._dsl_error(cc, source)
     if msg is not None:
         pytest.skip(msg)
     return dev

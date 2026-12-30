@@ -135,6 +135,13 @@ width's list records device tests of the default source and does not stand in fo
 constructs, `compile()` or the first call declines by name (the text names the listed compute capabilities, the part, and
 what lists a compute capability for a source), and the part keeps serving the default source.
 
+The source also has its own compiler gate (`SOURCE_MIN_COMPILER` of the entry): it is served under a CuTe DSL whose compiler
+is CUDA 13.4 or later -- the compiler its device tests ran with -- on every part of its list. Under an older compiler (the
+CUDA 12.9 flavour of the DSL) the entry constructs and `compile()` or the first call declines the source by name before JIT;
+the text names the compiler the source is qualified with, the one found and the package flavour to install. The default
+source keeps the compiler gate of the [support matrix](#support-matrix): on compute capability 10.0 it is served under both
+flavours.
+
 ## Usage
 
 ```python
@@ -228,8 +235,9 @@ alignment, a device mismatch, an overlap, or an empty call; `NotImplementedError
 first call declines; the text names the listed compute capabilities, the part, and what lists a compute capability for a
 width), the gate / up source on a compute capability it is not listed for (the same way, by the source's own list), a row
 count above 8192, a non-contiguous operand, a
-compute capability outside 10.x, and the CuTe DSL gates (not installed, below 4.8.0, without the part's target, or with a
-compiler that cannot assemble it). The operand checks import no DSL module and run before every compile and every launch; the
+compute capability outside 10.x, and the CuTe DSL gates (not installed, below 4.8.0, without the part's target, with a
+compiler that cannot assemble it, or -- under the gate / up source -- with a compiler older than CUDA 13.4, the one the source
+is qualified with). The operand checks import no DSL module and run before every compile and every launch; the
 architecture gate, the capability list of the width or of the source and the DSL gates run in `compile()`, in that order,
 before the kernel module is imported.
 
@@ -293,7 +301,7 @@ are byte for byte the kernels without it.
 | dtypes | bf16 `x` (bf16 gate and up values under the gate / up source); one fp32 `scale`; packed E2M1 `codes` (uint8); E4M3 `scales`; fp32 arithmetic |
 | layouts | contiguous slabs; 16-byte aligned operands (`scale`: 4-byte); no written operand overlapping another |
 | determinism | bitwise replay and batch invariance (the [status page](/operations/determinism)) |
-| DSL | nvidia-cutlass-dsl >= 4.8.0. On cc 10.0 / 10.3 both compiler flavours of the DSL (CUDA 12.9 and CUDA 13.4) assemble the kernel and are served; on cc 10.0 both ran under CuTe DSL 4.8.0 and 4.8.1 and wrote the same bytes at width 5120. On cc 10.7 the compiler must be CUDA 13.4 or later (the CUDA 12.9 flavour rejects the `sm_107a` target and is declined by name before JIT). Other DSL versions are served unverified |
+| DSL | nvidia-cutlass-dsl >= 4.8.0. The default source: on cc 10.0 / 10.3 both compiler flavours of the DSL (CUDA 12.9 and CUDA 13.4) assemble the kernel and are served; on cc 10.0 both ran under CuTe DSL 4.8.0 and 4.8.1 and wrote the same bytes at width 5120. On cc 10.7 the compiler must be CUDA 13.4 or later (the CUDA 12.9 flavour rejects the `sm_107a` target and is declined by name before JIT). The gate / up source: served under a compiler of CUDA 13.4 or later on every part of its list (cc 10.0 and cc 10.7) -- the compiler its device tests ran with; under an older compiler, the CUDA 12.9 flavour among them, the source is declined by name before JIT, and on cc 10.0 the default source is served there as before. Other DSL versions are served unverified |
 
 Tests: `test/python/row_quantize/frost/test_row_quantize_fp4_decode.py` (host declines, the config's limits and tables, the
 rendering pinned per target with the byte every global load and store addresses and the compiled kernel's operand wiring, and

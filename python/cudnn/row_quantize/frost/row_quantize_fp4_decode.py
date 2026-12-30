@@ -51,15 +51,18 @@ every other block of the row and every other row is unaffected.
 Served (declined otherwise, by name): ``width`` 5120 (one thread block a row) on every compute capability 10.x part, and 17408
 (two thread blocks a row) on the parts of ``WIDTH_CC`` -- compute capability 10.0 and 10.7; a 10.3 part declines that width by
 name; ``source`` ``None`` at both widths and ``"swiglu"`` at width 17408 on the parts of ``SOURCE_CC`` -- compute capability
-10.0 and 10.7; every other part declines that source by name (the source has its own list: the width's list records device tests
-of the default source, and the two lists hold the same parts only because both sets of tests have run on them); ``rows`` 1 .. 8192 (a RUNTIME kernel argument); ``x`` bf16 ``[rows, width]`` (``[rows, 2 x width]`` under the
-gate / up source);
-``scale`` one fp32 element (0-d or ``[1]``; by contract a finite positive value in ``2**-100 .. 2**100`` -- its value is never read
-on the host, and outside that range the reciprocal chain overflows or flushes); ``codes`` uint8 ``[>= rows, width / 2]`` (two codes
-per byte, the even element in the low nibble); ``scales`` E4M3 ``[>= scale_rows(rows), width / 16]`` in the 128 x 4 scale layout
-over (rows, blocks); every operand contiguous, 16-byte aligned (``scale``: 4) and on the entry's device; no written operand
-overlapping another operand; a compute capability 10.x part; a CuTe DSL >= 4.8.0 that holds the part's target and compiles it
-(cc 10.7: the CUDA 13 toolchain flavour).  A block that holds a NaN or an infinity leaves THAT BLOCK's codes and scale unspecified;
+10.0 and 10.7 -- under a DSL compiler of ``SOURCE_MIN_COMPILER`` or later (CUDA 13.4, the compiler the source's device tests ran
+with); every other part declines that source by name, and so does every part under an older compiler, which keeps serving the
+default source where the part's own gate admits it (the source has its own list: the width's list records device tests of the
+default source, and the two lists hold the same parts only because both sets of tests have run on them); ``rows`` 1 .. 8192 (a
+RUNTIME kernel argument); ``x`` bf16 ``[rows, width]`` (``[rows, 2 x width]`` under the gate / up source); ``scale`` one fp32
+element (0-d or ``[1]``; by contract a finite positive value in ``2**-100 .. 2**100`` -- its value is never read on the host, and
+outside that range the reciprocal chain overflows or flushes); ``codes`` uint8 ``[>= rows, width / 2]`` (two codes per byte, the
+even element in the low nibble); ``scales`` E4M3 ``[>= scale_rows(rows), width / 16]`` in the 128 x 4 scale layout over (rows,
+blocks); every operand contiguous, 16-byte aligned (``scale``: 4) and on the entry's device; no written operand overlapping
+another operand; a compute capability 10.x part; a CuTe DSL >= 4.8.0 that holds the part's target and compiles it (cc 10.7, and
+the gate / up source on every part: the CUDA 13 toolchain flavour).  A block that holds a NaN or an infinity leaves THAT BLOCK's
+codes and scale unspecified;
 every other block of the row and every other row is unaffected.  A zero block has scale byte 0 and the codes of its signed zeros; a
 block whose scale rounds to the zero code encodes as signed zeros; a block whose scale saturates encodes its largest elements at
 +-6.  Nothing is checked on the host (Rule 3).  The overlap rule reads the bytes a launch touches: of ``x`` that is its whole
@@ -151,6 +154,12 @@ WIDTH_CC: Dict[int, Tuple[Tuple[int, int], ...]] = {17408: ((10, 0), (10, 7))}
 #: capability is listed for a source once the entry's device tests of that source have passed on it, and a part outside the
 #: list declines the source by name.
 SOURCE_CC: Dict[str, Tuple[Tuple[int, int], ...]] = {SOURCE_SWIGLU: ((10, 0), (10, 7))}
+#: a source other than the default: source -> the oldest DSL compiler it is served under, as ``(major, minor)``, on EVERY part of
+#: its list.  A source's bytes depend on how the compiler lowers its approximate instructions (the gate / up source: the SiLU's
+#: exponential and division, and the constant of the exponential's argument), and its device tests ran with the DSL compiling
+#: with this CUDA version: an older compiler is declined by what was qualified, never by a property of the compiler found.  The
+#: default source has no entry here: its compiler gate is the part's alone (:func:`_dsl_compiler_error`).
+SOURCE_MIN_COMPILER: Dict[str, Tuple[int, int]] = {SOURCE_SWIGLU: (13, 4)}
 
 
 def cc_supported(cc) -> bool:
@@ -225,9 +234,11 @@ def dsl_compiler_cuda_version() -> Tuple[int, int]:
 
 
 def _dsl_compiler_error(device_cc) -> Optional[str]:
-    """The Rule-7 compiler gate.  On cc 10.0 / 10.3 both toolchain flavours of the DSL assemble the kernel, so both are served.
-    cc 10.7 is not: the CUDA 12.9 flavour rejects the ``sm_107a`` target at compile time although the DSL's target list names it, so a
-    compiler below ``SM107_MIN_COMPILER`` (the one observed to assemble it) is declined here, before JIT, naming what was found."""
+    """The Rule-7 compiler gate of the PART.  On cc 10.0 / 10.3 both toolchain flavours of the DSL assemble the kernel, and the default
+    source is served under both.  cc 10.7 is not: the CUDA 12.9 flavour rejects the ``sm_107a`` target at compile time although the DSL's
+    target list names it, so a compiler below ``SM107_MIN_COMPILER`` (the one observed to assemble it) is declined here, before JIT,
+    naming what was found.  A source other than the default has a compiler gate of its own on every part
+    (:func:`source_compiler_error`)."""
     if tuple(device_cc) != (10, 7):
         return None
     found = dsl_compiler_cuda_version()
@@ -241,14 +252,36 @@ def _dsl_compiler_error(device_cc) -> Optional[str]:
     )
 
 
-def _dsl_error(device_cc) -> Optional[str]:
-    """The DSL gates in order -- installed, the version floor, the part's target, the compiler that assembles it; None when the installed
-    DSL serves the part.  Only the last two import the DSL (``cutlass.base_dsl``), after the version gate."""
+def source_compiler_error(source) -> Optional[str]:
+    """The Rule-7 compiler gate of a SOURCE other than the default (``SOURCE_MIN_COMPILER``), the same on every part: None for the
+    default source (``None``: its compiler gate is the part's, :func:`_dsl_compiler_error`) and under a compiler the source's device
+    tests ran with; under an older one the decline text, before JIT, naming the source, the compiler it is qualified with and the one
+    found.  Reads the DSL's compiler through :func:`dsl_compiler_cuda_version` -- call it behind the version gate."""
+    if source is None:
+        return None
+    floor = SOURCE_MIN_COMPILER[source]
+    found = dsl_compiler_cuda_version()
+    if found >= floor:
+        return None
+    need = ".".join(str(x) for x in floor)
+    return (
+        f"{NAME} serves the {source} source under a CuTe DSL whose compiler is CUDA {need} or later: the source is qualified with that "
+        f"compiler and has not run under an older one; the installed DSL compiles with CUDA {found[0]}.{found[1]}. Install the CUDA 13 "
+        f"toolchain flavour (pip install 'nvidia-cutlass-dsl[cu13]>={DSL_FLOOR_TEXT}') under a CUDA 13 driver"
+    )
+
+
+def _dsl_error(device_cc, source=None) -> Optional[str]:
+    """The DSL gates in order -- installed, the version floor, the part's target, the compiler that assembles it, and for a ``source``
+    other than the default the compiler that source is qualified with; None when the installed DSL serves the part and the source.
+    Only the gates behind the version gate import the DSL (``cutlass.base_dsl``)."""
     msg = _dsl_version_error()
     if msg is None:
         msg = _dsl_target_error(device_cc)
     if msg is None:
         msg = _dsl_compiler_error(device_cc)
+    if msg is None:
+        msg = source_compiler_error(source)
     return msg
 
 
@@ -378,7 +411,8 @@ def check_support(cfg: Cfg, x, scale, codes=None, scales=None, device_cc=None, d
     """Typed declines without a DSL import: the binding checks of :func:`check_binding` plus the architecture gate
     (``NotImplementedError`` for operands off a CUDA device, a part this kernel does not serve, or a width or a source the part's
     compute capability is not listed for).  ``device_cc`` overrides the compute-capability probe (tests).  The DSL gates (installed,
-    version floor, the part's target, its compiler) run in :meth:`RowQuantizeFp4Decode.compile`."""
+    version floor, the part's target, its compiler, the compiler a source is qualified with) run in
+    :meth:`RowQuantizeFp4Decode.compile`."""
     import torch
 
     rows = check_binding(validate_cfg(cfg), x, scale, codes, scales, device=device)
@@ -409,14 +443,14 @@ def _flat(t):
 class RowQuantizeFp4Decode:
     """The step in ONE form, compiled once and shared by every row count: all tensors are launch arguments, the row count is a
     runtime argument.  ``width`` is the width of the quantized row; ``pdl`` / ``pdl_release`` the launch knobs; ``source`` the
-    source of the values (``None``: ``x`` holds them; ``"swiglu"``: ``x`` holds the gate and up halves, twice as wide) -- the module
-    docstring.  The device is
-    resolved to a concrete CUDA ordinal at construction, and every operand of every launch must live on exactly it.  An entry built
-    for a non-CUDA device (host tests) runs every decline; its compile raises the typed decline of the device.  A width or a
-    source that is served on some compute capabilities only (``WIDTH_CC``, ``SOURCE_CC``) constructs everywhere and is declined
-    by name in ``compile()`` on a part outside its list.  What a row count
-    launches is readable without a launch: :meth:`kernel_symbols_for`, :meth:`form_for` and :meth:`launch_shape_for` (the launch
-    facts of :mod:`cudnn.frost.launch_facts`)."""
+    source of the values (``None``: ``x`` holds them; ``"swiglu"``: ``x`` holds the gate and up halves, twice as wide) -- the
+    module docstring.  The device is resolved to a concrete CUDA ordinal at construction, and every operand of every launch must
+    live on exactly it.  An entry built for a non-CUDA device (host tests) runs every decline; its compile raises the typed
+    decline of the device.  A width or a source that is served on some compute capabilities only (``WIDTH_CC``, ``SOURCE_CC``)
+    constructs everywhere and is declined by name in ``compile()`` on a part outside its list; a source that is served from
+    some DSL compiler on (``SOURCE_MIN_COMPILER``) is declined the same way under an older one.  What a row count launches is
+    readable without a launch: :meth:`kernel_symbols_for`, :meth:`form_for` and :meth:`launch_shape_for` (the launch facts of
+    :mod:`cudnn.frost.launch_facts`)."""
 
     def __init__(self, device, width: int, *, pdl: Optional[bool] = None, pdl_release: Optional[bool] = None, source: Optional[str] = None):
         self.cfg: Cfg = make_cfg(width, pdl=pdl, pdl_release=pdl_release, source=source)
@@ -553,7 +587,7 @@ class RowQuantizeFp4Decode:
                 raise NotImplementedError(f"{NAME} serves compute capability {SUPPORTED_CC_TEXT}; this device is {cc[0]}.{cc[1]}")
             msg = form_cc_error(self.cfg, cc)
             if msg is None:
-                msg = _dsl_error(cc)
+                msg = _dsl_error(cc, self.cfg.SOURCE)
             if msg is not None:
                 raise NotImplementedError(msg)
             import cutlass
@@ -620,6 +654,7 @@ __all__ = [
     "cc_supported",
     "width_cc_error",
     "source_cc_error",
+    "source_compiler_error",
     "form_cc_error",
     "scale_rows",
     "make_cfg",

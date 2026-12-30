@@ -10752,11 +10752,12 @@ parts, and no timing was taken.  Both parts ran the same cases with the same out
   (the entry declined the source by name in `compile()`, `compile(rows)` and the first call, launched and built nothing, and the
   default source launched at the width and met its reference), and the 22 cases of the source that launch skipped with the
   entry's decline text.  cc 10.7 was listed after its 24 cases passed.
-A skipped case is a coverage gap, not a pass.  Not run under the gate / up source, and unverified there: the CUDA 12.9 compiler
-flavour on cc 10.0 (both parts compile with CUDA 13.4), an x86 host with a device (both hosts are aarch64; the source's host
-cases ran on x86 without a device), the decline on a cc 10.3 device, and a golden set (the source has no golden case).  With no
-golden set the status page reads "Unverified under the gate / up source" for SM100 and keeps "Unverified" for SM107, and says
-what ran.
+A skipped case is a coverage gap, not a pass.  The source is served under a DSL compiler of CUDA 13.4 or later and declines by
+name under an older one (the CUDA 12.9 flavour): that decline is held by host cases on a modelled DSL, and no installed DSL of
+that flavour ran it (both parts compile with CUDA 13.4).  Not run under the gate / up source, and unverified there: an x86 host
+with a device (both hosts are aarch64; the source's host cases ran on x86 without a device), the decline on a cc 10.3 device,
+and a golden set (the source has no golden case).  With no golden set the status page reads "Unverified under the gate / up
+source" for SM100 and keeps "Unverified" for SM107, and says what ran.
 
 ### FP8 row quantization decode step: replay, batch invariance, locality and goldens
 

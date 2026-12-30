@@ -2908,6 +2908,95 @@ def test_swiglu_source_is_served_by_its_own_list_of_compute_capabilities(monkeyp
         assert not k.compiled and not k.buffers
 
 
+def _model_the_dsl_compiler(model, compiler):
+    """In ``model`` (a ``monkeypatch`` context): the compiler the DSL bound is ``compiler``, and the DSL's package is blocked,
+    so that a ``compile()`` which goes past its gates fails at that package's import -- the first step behind them -- by its
+    name, and a declined one raises its decline in front of it."""
+    model.setattr(entry, "dsl_compiler_cuda_version", lambda: compiler)
+    model.setitem(sys.modules, "cutlass", None)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("cc", ((10, 0), (10, 7)), ids=lambda cc: f"cc{cc[0]}.{cc[1]}")
+def test_swiglu_source_is_served_from_the_compiler_it_is_qualified_with(cc, monkeypatch):
+    """The gate / up source has its OWN compiler gate (``SOURCE_MIN_COMPILER``: CUDA 13.4, the compiler its device tests ran
+    with), the same on every part of its list.  The accept / reject pair per part and compiler, on a MODELLED DSL (its
+    version, its target list and the compiler it bound are stood in for: no device is touched and no DSL is imported).
+
+    ACCEPT, CUDA 13.4 and later: the gates return nothing and ``compile()`` goes past them -- with the DSL's package blocked
+    in the model it fails at that package's import, the first step behind the gates.  DECLINE, the CUDA 12.9 flavour and
+    CUDA 13.3: a ``NotImplementedError`` in ``compile()``, ``compile(rows)`` and the first call, in front of that import;
+    the text names the source, the compiler it is qualified with and the one found; nothing is built or allocated.  On
+    cc 10.7 the part's own compiler gate answers first (the ``sm_107a`` target); with that gate's floor modelled away the
+    source's gate declines by its own text there too, so it does not lean on the part's.
+
+    THE DEFAULT SOURCE'S GATE IS UNCHANGED: under the CUDA 12.9 flavour its answers are those of the part's gate alone --
+    served on cc 10.0 and 10.3 (its ``compile()`` goes past the gates on cc 10.0), declined on cc 10.7 by the part's text --
+    and naming no source is naming the default one."""
+    from cudnn.frost import buffers
+
+    assert entry.SOURCE_MIN_COMPILER == {SWIGLU: (13, 4)}
+    assert set(entry.SOURCE_MIN_COMPILER) == set(entry.SOURCE_CC) == {s for s in kcfg.SOURCES if s is not None}, "every source has a list and a compiler"
+    assert cc in entry.SOURCE_CC[SWIGLU]
+    monkeypatch.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.8.0")))
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: cc)
+    ops = _swiglu_host_operands()
+    past_the_gates = "cutlass"  # the blocked import's error names the package
+
+    def source_text(found):
+        qualified = r"serves the swiglu source under a CuTe DSL whose compiler is CUDA 13\.4 or later: the source is qualified with that compiler "
+        return qualified + rf"and has not run under an older one; the installed DSL compiles with CUDA {found[0]}\.{found[1]}\. .*nvidia-cutlass-dsl\[cu13\]"
+
+    for compiler in ((13, 4), (13, 6), (14, 0)):
+        with monkeypatch.context() as model:
+            _model_the_dsl_compiler(model, compiler)
+            assert entry.source_compiler_error(SWIGLU) is None and entry._dsl_error(cc, SWIGLU) is None, compiler
+            k = make_entry("cuda:0", width=SWIGLU_WIDTH, source=SWIGLU)
+            with pytest.raises(ImportError, match=past_the_gates):
+                k.compile()
+            assert not k.compiled and not k.buffers
+    for compiler in ((12, 9), (13, 3)):
+        with monkeypatch.context() as model:
+            _model_the_dsl_compiler(model, compiler)
+            own = entry.source_compiler_error(SWIGLU)
+            assert own is not None and re.search(source_text(compiler), own) and own.startswith(entry.NAME), own
+            msg = entry._dsl_error(cc, SWIGLU)
+            if cc == (10, 7):  # the part's gate is in front: the sm_107a target's text, the same compiler asked for
+                assert msg == entry._dsl_compiler_error(cc) and "compute capability 10.7" in msg and "CUDA 13.4 or later" in msg
+                with monkeypatch.context() as part:  # the part's floor modelled away: the source's gate declines on its own
+                    part.setattr(entry, "SM107_MIN_COMPILER", (12, 0))
+                    assert entry._dsl_compiler_error(cc) is None and entry._dsl_error(cc, SWIGLU) == own
+                    with pytest.raises(NotImplementedError, match=re.escape(own) + "$"):
+                        make_entry("cuda:0", width=SWIGLU_WIDTH, source=SWIGLU).compile()
+            else:
+                assert msg == own
+            assert f"compiles with CUDA {compiler[0]}.{compiler[1]}" in msg and "cu13" in msg
+            k = make_entry("cuda:0", width=SWIGLU_WIDTH, source=SWIGLU)  # the entry constructs: the compiler is read at compile()
+            for rows in (None, 3):
+                with pytest.raises(NotImplementedError, match=re.escape(msg) + "$"):
+                    k.compile(rows)
+            with monkeypatch.context() as call:  # the first call compiles: with the binding checks stood in for, it reaches the same gate
+                call.setattr(entry, "check_binding", lambda *args, **kwargs: 3)
+                with pytest.raises(NotImplementedError, match=re.escape(msg) + "$"):
+                    k(ops["x"], ops["scale"])
+            assert not k.compiled and not k.buffers and not k._buffer_views, "a declined compile builds and allocates nothing"
+    with monkeypatch.context() as model:  # the default source under the CUDA 12.9 flavour: the part's gate alone, as without the source
+        _model_the_dsl_compiler(model, (12, 9))
+        assert entry.source_compiler_error(None) is None
+        assert entry._dsl_error((10, 0)) is None and entry._dsl_error((10, 3)) is None
+        assert entry._dsl_error((10, 7)) == entry._dsl_compiler_error((10, 7)) and "swiglu" not in entry._dsl_error((10, 7))
+        assert all(entry._dsl_error(part, None) == entry._dsl_error(part) for part in ((10, 0), (10, 3), (10, 7)))
+        k = make_entry("cuda:0", width=SWIGLU_WIDTH)
+        if cc == (10, 7):
+            with pytest.raises(NotImplementedError, match=r"on compute capability 10\.7 requires a CuTe DSL whose compiler is CUDA 13\.4 or later"):
+                k.compile()
+        else:
+            with pytest.raises(ImportError, match=past_the_gates):
+                k.compile()
+        assert not k.compiled and not k.buffers
+
+
 def _patterns(values):
     """The 16-bit patterns of bf16 values (host int64)."""
     return values.view(I16).to(torch.int64) & 0xFFFF
@@ -3055,7 +3144,7 @@ def test_swiglu_source_rendering_pins_the_values_and_their_addresses(arch, cc, t
     evaluated for every (row, block) of an 8192-row call: the four loads, which together read every sixteen bytes of a row of
     ``x`` once, and the default source's two stores.  THE DEPENDENT-LAUNCH SITES: the wait behind the scale's load and in
     front of the first of the four loads; the three arms differ ONLY in the ``griddepcontrol`` blocks."""
-    msg = entry._dsl_error(cc)
+    msg = entry._dsl_error(cc, SWIGLU)
     if msg is not None:
         pytest.skip(msg)
     cells = list(zip(LAUNCH_ARMS, LAUNCH_ARM_IDS))
@@ -3149,7 +3238,7 @@ def test_swiglu_source_entry_binding_compiles_the_pinned_rendering(rows, tmp_pat
     ``sm_100a``: any CUDA device serves; nothing is launched."""
     if not torch.cuda.is_available():
         pytest.skip("a CUDA device is required to build the entry's launch arguments (any compute capability: the cell compiles, never launches)")
-    msg = entry._dsl_error((10, 0))
+    msg = entry._dsl_error((10, 0), SWIGLU)
     if msg is not None:
         pytest.skip(msg)
     arm, texts = (True, None), []
