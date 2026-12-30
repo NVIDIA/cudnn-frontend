@@ -345,6 +345,24 @@ class INode {
     slice(std::shared_ptr<Tensor_attributes> input,
           Slice_attributes attributes,
           std::shared_ptr<Tensor_attributes> output);
+
+    // A node picked for an AUTO implementation is created before the caller configures the output tensors. If those
+    // rule the node out, it hands its attributes over to a node of another implementation, which takes its place in the
+    // graph. Returns nullptr to keep the node.
+    virtual std::unique_ptr<INode>
+    reselect_implementation() {
+        return nullptr;
+    }
+
+    void
+    reselect_implementations_of_sub_nodes() {
+        for (auto& sub_node : sub_nodes) {
+            if (auto replacement = sub_node->reselect_implementation()) {
+                sub_node = std::move(replacement);
+            }
+        }
+    }
+
     error_t
     validate_subtree() {
         // pre validate to catch errors early

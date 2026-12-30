@@ -1398,6 +1398,19 @@ class UnifiedSDPAFP8BackwardNode : public NodeCRTP<UnifiedSDPAFP8BackwardNode> {
                                            error_code_t::ATTRIBUTE_NOT_SET,
                                            "The unified FP8 / MXFP8 SDPA backward is missing a required input");
         }
+        // The lowering forwards whichever lengths are present and prefers a by-value scale, so an inconsistent request
+        // would run unmasked or with the wrong scale.
+        bool const has_seq_len_q  = has_input(input_names::SEQ_LEN_Q);
+        bool const has_seq_len_kv = has_input(input_names::SEQ_LEN_KV);
+        RETURN_CUDNN_FRONTEND_ERROR_IF(attributes.padding_mask && (!has_seq_len_q || !has_seq_len_kv),
+                                       error_code_t::ATTRIBUTE_NOT_SET,
+                                       "Padding mask requires seq_len_q and seq_len_kv to be set.");
+        RETURN_CUDNN_FRONTEND_ERROR_IF(!attributes.padding_mask && (has_seq_len_q || has_seq_len_kv),
+                                       error_code_t::ATTRIBUTE_NOT_SET,
+                                       "seq_len_q and seq_len_kv needs to be set only if padding mask is enabled.");
+        RETURN_CUDNN_FRONTEND_ERROR_IF(has_input(input_names::Attn_scale) && attributes.attn_scale_value.has_value(),
+                                       error_code_t::ATTRIBUTE_NOT_SET,
+                                       "attn_scale with tensor and value cannot be set at the same time.");
         // The backend regenerates no FP8 dropout mask and takes no dropout mask input.
         RETURN_CUDNN_FRONTEND_ERROR_IF(attributes.dropout_probability.has_value() || has_input(input_names::Dropout_mask),
                                        error_code_t::GRAPH_NOT_SUPPORTED,

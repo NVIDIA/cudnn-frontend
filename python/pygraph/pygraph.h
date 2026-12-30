@@ -544,8 +544,6 @@ class PyGraph {
                   bool const use_padding_mask,
                   std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>& seq_len_q,
                   std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>& seq_len_kv,
-                  std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>& cu_seq_len_q,
-                  std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>& cu_seq_len_kv,
                   py::object const& max_total_seq_len_q,
                   py::object const& max_total_seq_len_kv,
                   bool const use_causal_mask,
@@ -563,7 +561,9 @@ class PyGraph {
                   std::optional<PyCallback> fn_bprop,
                   std::shared_ptr<cudnn_frontend::graph::Tensor_attributes> sink_token,
                   std::shared_ptr<cudnn_frontend::graph::Tensor_attributes> dSink_token,
-                  cudnn_frontend::AttentionImplementation_t const& implementation);
+                  cudnn_frontend::AttentionImplementation_t const& implementation,
+                  std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>& cu_seq_len_q,
+                  std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>& cu_seq_len_kv);
 
     // return [o, stats, amax_s, amax_o]
     std::array<std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>, 4>

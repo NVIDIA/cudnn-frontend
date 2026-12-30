@@ -188,3 +188,39 @@ def test_sdpa_dbias_auto_falls_back_to_composite(cudnn_handle):
     graph.build_operation_graph()
     graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     graph.check_support()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(cudnn.backend_version() < 93000, reason="AUTO picks the unified backward from cuDNN 9.30")
+@pytest.mark.parametrize("dq_type", [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16], ids=["dQ_fp16", "dQ_bf16"])
+def test_sdpa_bwd_auto_follows_the_output_configuration(dq_type, cudnn_handle):
+    """AUTO takes the gradients' data types into account although the caller sets them after sdpa_backward() returns:
+    the unified backward needs one 16-bit type, and the composite deterministic plan on SM10x also writes the other."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("only the deterministic plan on SM10x converts dQ to the other 16-bit type")
+    b, h, s, d = 2, 4, 256, 64
+    graph = cudnn.pygraph(
+        io_data_type=cudnn.data_type.HALF, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT, handle=cudnn_handle
+    )
+    stride = (h * s * d, s * d, d, 1)
+    q, k, v, o, dO = (graph.tensor(dim=(b, h, s, d), stride=stride, data_type=cudnn.data_type.HALF) for _ in range(5))
+    stats = graph.tensor(dim=(b, h, s, 1), stride=(h * s, s, 1, 1), data_type=cudnn.data_type.FLOAT)
+    grads = graph.sdpa_backward(q=q, k=k, v=v, o=o, dO=dO, stats=stats, attn_scale=d**-0.5, use_deterministic_algorithm=True)
+    for grad, data_type in zip(grads, (dq_type, cudnn.data_type.HALF, cudnn.data_type.HALF)):
+        grad.set_output(True).set_data_type(data_type)
+    graph.validate()
+    graph.build_operation_graph()
+    graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    graph.check_support()
+    engines = {int(graph.get_engine_and_knobs_at_index(i)[0]) for i in range(graph.get_execution_plan_count())}
+    unified_engines = {12, 13, 14, 19}
+    assert bool(engines & unified_engines) == (dq_type == cudnn.data_type.HALF)
+
+
+@pytest.mark.L0
+def test_sdpa_backward_positional_arguments():
+    """New sdpa_backward() parameters go to the end, so that calls with positional arguments keep their meaning."""
+    signature = cudnn._pybind_module.backend_graph.sdpa_backward.__doc__.split(") ->")[0]
+    names = ["seq_len_kv", "max_total_seq_len_q", "max_total_seq_len_kv", "use_causal_mask", "dSink_token", "implementation", "cu_seq_len_q", "cu_seq_len_kv"]
+    positions = [signature.index(f" {name}:") for name in names]
+    assert positions == sorted(positions)

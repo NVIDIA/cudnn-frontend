@@ -406,8 +406,6 @@ PyGraph::sdpa_backward(std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>
                        bool const use_padding_mask,
                        std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>& seq_len_q,
                        std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>& seq_len_kv,
-                       std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>& cu_seq_len_q,
-                       std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>& cu_seq_len_kv,
                        py::object const& max_total_seq_len_q,
                        py::object const& max_total_seq_len_kv,
                        bool const use_causal_mask,
@@ -425,7 +423,9 @@ PyGraph::sdpa_backward(std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>
                        std::optional<PyCallback> fn_bprop,
                        std::shared_ptr<cudnn_frontend::graph::Tensor_attributes> sink_token,
                        std::shared_ptr<cudnn_frontend::graph::Tensor_attributes> dSink_token,
-                       cudnn_frontend::AttentionImplementation_t const& implementation) {
+                       cudnn_frontend::AttentionImplementation_t const& implementation,
+                       std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>& cu_seq_len_q,
+                       std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>& cu_seq_len_kv) {
     validate_causal_alignment(use_causal_mask, diagonal_alignment);
 
     auto attributes =
@@ -1321,8 +1321,6 @@ init_pygraph_sdpa_submodule(PyGraphClass& m) {
           py::arg("use_padding_mask")             = false,
           py::arg("seq_len_q")                    = py::none(),
           py::arg("seq_len_kv")                   = py::none(),
-          py::arg("cu_seq_len_q")                 = py::none(),
-          py::arg("cu_seq_len_kv")                = py::none(),
           py::arg("max_total_seq_len_q")          = py::none(),
           py::arg("max_total_seq_len_kv")         = py::none(),
           py::arg("use_causal_mask")              = false,
@@ -1341,6 +1339,8 @@ init_pygraph_sdpa_submodule(PyGraphClass& m) {
           py::arg("sink_token")                   = py::none(),
           py::arg("dSink_token")                  = py::none(),
           py::arg("implementation")               = cudnn_frontend::AttentionImplementation_t::AUTO,
+          py::arg("cu_seq_len_q")                 = py::none(),
+          py::arg("cu_seq_len_kv")                = py::none(),
           R"pbdoc(
                 Compute the key, query, value gradients of scaled dot product attention.
 
@@ -1370,6 +1370,8 @@ init_pygraph_sdpa_submodule(PyGraphClass& m) {
                     sink_token (Optional[cudnn_tensor]): The sink attention token tensor for backward. Shape is (1, h_q, 1, 1), type is float32.
                     dSink_token (Optional[cudnn_tensor]): The sink attention token gradient tensor. Shape is (1, h_q, 1, 1), type is float32.
                     implementation (Optional[cudnn.attention_implementation]): One of {"AUTO", "COMPOSITE", "UNIFIED"}. Almost all users should use "AUTO" (the default), which picks UNIFIED when the requested features are supported by it and COMPOSITE otherwise.
+                    cu_seq_len_q (Optional[cudnn_tensor]): Cumulative sequence length of the query, shape (b+1, 1, 1, 1) or 1-D (b+1,) (promoted automatically), int32 or int64. Mutually exclusive with seq_len_q; pair with a KV-side tensor (seq_len_kv or cu_seq_len_kv) and set use_padding_mask=True. Requires UNIFIED (cuDNN 9.30+).
+                    cu_seq_len_kv (Optional[cudnn_tensor]): Cumulative sequence length of the key, shape (b+1, 1, 1, 1) or 1-D (b+1,) (promoted automatically), int32 or int64. Mutually exclusive with seq_len_kv; pair with a Q-side tensor (seq_len_q or cu_seq_len_q) and set use_padding_mask=True. Requires UNIFIED (cuDNN 9.30+).
                 Preferred masking Args:
                     diagonal_alignment (Optional[cudnn.diagonal_alignment]): One of {"TOP_LEFT", "BOTTOM_RIGHT"}. E.g., causal masking can be performed by setting diagonal_alignment=TOP_LEFT, and diagonal_band_right_bound=0. Default is TOP_LEFT.
                     diagonal_band_left_bround (Optional[int]): An integer >= 1 specifying the offset to the left of the main diagonal to attend to. Default is None, implying +Inf.

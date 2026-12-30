@@ -2291,10 +2291,31 @@ class UnifiedSDPABackwardNode : public SDPABackwardNodeBase<UnifiedSDPABackwardN
     // ALiBi slopes live in the frontend workspace (uploaded at execute time), like the other SDPA nodes.
     std::shared_ptr<Tensor_attributes> alibi_slopes;
     int64_t alibi_slopes_size = 0;
+    // The caller left the implementation to AUTO, so the graph may still move to the composite node.
+    bool is_auto_selected = false;
+
+    std::unique_ptr<INode>
+    reselect_implementation() override final {
+        if (!is_auto_selected) return nullptr;
+        attributes.fill_from_context(context);
+        if (attributes
+                .verify_sdpa_backward_support_surface_for_implementation(context, AttentionImplementation_t::UNIFIED)
+                .is_good() ||
+            attributes
+                .verify_sdpa_backward_support_surface_for_implementation(context, AttentionImplementation_t::COMPOSITE)
+                .is_bad()) {
+            return nullptr;
+        }
+        CUDNN_FE_LOG_LABEL_ENDL("INFO: The outputs of " << attributes.name << " need the COMPOSITE SDPA backward");
+        attributes.implementation = AttentionImplementation_t::COMPOSITE;
+        return std::make_unique<CompositeSDPABackwardNode>(std::move(attributes), context);
+    }
 
    public:
-    UnifiedSDPABackwardNode(SDPA_backward_attributes&& attributes_, detail::Context const& context)
-        : SDPABackwardNodeBase(std::move(attributes_), context) {}
+    UnifiedSDPABackwardNode(SDPA_backward_attributes&& attributes_,
+                            detail::Context const& context,
+                            bool is_auto_selected_ = false)
+        : SDPABackwardNodeBase(std::move(attributes_), context), is_auto_selected(is_auto_selected_) {}
 
     virtual int64_t
     get_fe_workspace_size_node() const override final {

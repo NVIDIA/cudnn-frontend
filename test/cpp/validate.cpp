@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/catch_message.hpp>
 
 #include <cuda_runtime_api.h>
@@ -568,10 +569,11 @@ enum class Gradients {
     RAGGED_INHERITED_HALF,  // ragged, untyped gradients under an FP16 graph IO type, FP8 inputs typed explicitly
 };
 
-// The backend FP8 SDPA backward at D128, B1, H2, S512, causal, validated twice and lowered. A ragged graph takes
-// ragged Q/K/V/O/dO/dQ/dK/dV with a padding mask.
+// The backend FP8 SDPA backward at D128, B1, H2, S512, causal, not validated yet. A ragged graph takes ragged
+// Q/K/V/O/dO/dQ/dK/dV with a padding mask. adjust edits the graph and the options before the node is added.
+template <typename Adjust>
 std::unique_ptr<fe::graph::Graph>
-fp8_sdpa_backward_graph(cudnnHandle_t handle, bool deterministic, Gradients gradients) {
+unvalidated_fp8_sdpa_backward_graph(bool deterministic, Gradients gradients, Adjust&& adjust) {
     int64_t const b = 1, h = 2, s = 512, d = 128;
     auto const fp32                  = fe::DataType_t::FLOAT;
     bool const ragged_half_gradients = gradients != Gradients::DENSE_FP8;
@@ -614,6 +616,7 @@ fp8_sdpa_backward_graph(cudnnHandle_t handle, bool deterministic, Gradients grad
     if (ragged_half_gradients) {
         options.set_padding_mask(true).set_seq_len_q(int32("seq_len_q", b)).set_seq_len_kv(int32("seq_len_kv", b));
     }
+    adjust(*graph, options);
     auto outputs = graph->sdpa_fp8_backward(bhsd("Q"),
                                             bhsd("K"),
                                             bhsd("V"),
@@ -641,6 +644,13 @@ fp8_sdpa_backward_graph(cudnnHandle_t handle, bool deterministic, Gradients grad
     for (int i = 3; i < 7; ++i) {
         outputs[i]->set_output(true).set_dim({1, 1, 1, 1}).set_stride({1, 1, 1, 1}).set_data_type(fp32);
     }
+    return graph;
+}
+
+// The same graph, validated twice and lowered.
+std::unique_ptr<fe::graph::Graph>
+fp8_sdpa_backward_graph(cudnnHandle_t handle, bool deterministic, Gradients gradients) {
+    auto graph = unvalidated_fp8_sdpa_backward_graph(deterministic, gradients, [](auto&, auto&) {});
     REQUIRE(graph->validate().is_good());
     REQUIRE(graph->validate().is_good());
     REQUIRE(graph->build_operation_graph(handle).is_good());
@@ -665,6 +675,46 @@ is_deterministic_config(EngineConfig const& config) {
     return stages != config.second.end() && stages->second == 2;
 }
 }  // namespace
+
+TEST_CASE("SDPA FP8 backward rejects inconsistent sequence lengths and scales", "[graph][sdpa][fp8][validate]") {
+    int device = 0;
+    REQUIRE(cudaGetDevice(&device) == cudaSuccess);
+    cudaDeviceProp prop{};
+    REQUIRE(cudaGetDeviceProperties(&prop, device) == cudaSuccess);
+    if (prop.major != 10 || fe::detail::get_backend_version() < 93000) {
+        SKIP("both implementations serve this graph on compute capability 10.x with cuDNN 9.30+");
+    }
+    auto const implementation =
+        GENERATE(fe::AttentionImplementation_t::COMPOSITE, fe::AttentionImplementation_t::UNIFIED);
+    CAPTURE(static_cast<int>(implementation));
+
+    auto validate = [&](bool padding_mask, bool seq_len_q, bool seq_len_kv, bool scale_tensor) {
+        auto graph  = unvalidated_fp8_sdpa_backward_graph(false, Gradients::DENSE_FP8, [&](auto& g, auto& options) {
+            auto one = [&](std::string const& name, fe::DataType_t type) {
+                return g.tensor(fe::graph::Tensor_attributes()
+                                    .set_name(name)
+                                    .set_dim({1, 1, 1, 1})
+                                    .set_stride({1, 1, 1, 1})
+                                    .set_data_type(type));
+            };
+            options.set_implementation(implementation).set_padding_mask(padding_mask);
+            if (seq_len_q) options.set_seq_len_q(one("seq_len_q", fe::DataType_t::INT32));
+            if (seq_len_kv) options.set_seq_len_kv(one("seq_len_kv", fe::DataType_t::INT32));
+            if (scale_tensor) options.set_attn_scale(one("attn_scale", fe::DataType_t::FLOAT));
+        });
+        auto status = graph->validate();
+        INFO(status.get_message());
+        return status.get_code();
+    };
+    CHECK(validate(false, false, false, false) == fe::error_code_t::OK);
+    CHECK(validate(true, true, true, false) == fe::error_code_t::OK);
+
+    CHECK(validate(true, false, false, false) == fe::error_code_t::ATTRIBUTE_NOT_SET);
+    CHECK(validate(true, true, false, false) == fe::error_code_t::ATTRIBUTE_NOT_SET);
+    CHECK(validate(true, false, true, false) == fe::error_code_t::ATTRIBUTE_NOT_SET);
+    CHECK(validate(false, true, true, false) == fe::error_code_t::ATTRIBUTE_NOT_SET);
+    CHECK(validate(false, false, false, true) == fe::error_code_t::ATTRIBUTE_NOT_SET);
+}
 
 TEST_CASE("SDPA FP8 backward revalidation and replay keep the caller's determinism request",
           "[graph][sdpa][fp8][validate]") {

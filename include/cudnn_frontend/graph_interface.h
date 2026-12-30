@@ -1387,6 +1387,7 @@ class Graph : public ICudnn, public INode {
     error_t
     validate() {
         CUDNN_FE_LOG_BANNER("  VALIDATING GRAPH  ");
+        reselect_implementations_of_sub_nodes();
         CHECK_CUDNN_FRONTEND_ERROR(assign_uids());
         CUDNN_FE_LOG(*this << std::endl;);
 
@@ -1426,6 +1427,7 @@ class Graph : public ICudnn, public INode {
         CUDNN_FE_LOG_BANNER("  1/4 INFER PROPERTIES OF NODES  ");
 
         // expand composite nodes
+        reselect_implementations_of_sub_nodes();
         CHECK_CUDNN_FRONTEND_ERROR(expand_subtree());
         CHECK_CUDNN_FRONTEND_ERROR(assign_uids());
 
@@ -5520,7 +5522,8 @@ Graph::sdpa_backward(std::shared_ptr<Tensor_attributes> q,
     auto dK = attributes.outputs[SDPA_backward_attributes::output_names::dK] = output_tensor(attributes.name + "::dK");
     auto dV = attributes.outputs[SDPA_backward_attributes::output_names::dV] = output_tensor(attributes.name + "::dV");
 
-    if (attributes.implementation == AttentionImplementation_t::AUTO) {
+    bool const is_auto = attributes.implementation == AttentionImplementation_t::AUTO;
+    if (is_auto) {
         // Sets attributes.implementation to a supporting implementation,
         // or leaves as AUTO if none found
         attributes._auto_select_implementation(context);
@@ -5534,7 +5537,7 @@ Graph::sdpa_backward(std::shared_ptr<Tensor_attributes> q,
             sub_nodes.emplace_back(std::make_unique<CompositeSDPABackwardNode>(std::move(attributes), context));
             break;
         case AttentionImplementation_t::UNIFIED:
-            sub_nodes.emplace_back(std::make_unique<UnifiedSDPABackwardNode>(std::move(attributes), context));
+            sub_nodes.emplace_back(std::make_unique<UnifiedSDPABackwardNode>(std::move(attributes), context, is_auto));
             break;
     }
 
