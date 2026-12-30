@@ -330,6 +330,20 @@ accumulates in fp64; under fp32 accumulation one call gives other bytes than the
 keeps the chain's calls and the line says so.  A call that hands the check values of another shape or dtype than the
 chain's -- none at all included -- fails the line by the count of the chain's values: a count of what was handed
 alone would read an empty tensor as nothing to judge.
+
+A row whose gate values a KERNEL makes -- the bf16 multiply of a graph of cuDNN Frontend, which sums in fp32 and rounds
+once -- says so (the adapter's ``gate_values_band``, a name of ``BANDS``), and the same line then holds those values to
+the chain's in that kernel's band, ``bf16_rounding`` as defined above for every multiply that rounds once: every value
+finite and within one bf16 unit of the chain's value of the same token (``bf16_units``, the function and the limit
+the band's own judge uses).  The values are the kernel's and no longer a second call of the chain's function, so
+their bytes are the kernel's arithmetic and not the chain's: the line prints how many are another byte and the
+largest distance in units, and gates the count outside the band, at zero.  The chain's side is unchanged and
+independent of the kernel: the twin makes its own values with its own function, token by token, in the run's
+accumulation.  It is ONE line that changed its rule for ONE kind of row; a row on the chain's function is held byte
+for byte as before, and no other line, band or number moved.  The recurrence of such a row reads the kernel's
+values, so the chain's recurrence its band is taken against is fed those values as it is fed the block's conv rows
+(``torch_ref.GdnPromptEntries``): the operation's band stays a statement on its own operands, and the distance of
+the gate values is not charged to it -- it is this line's, and what it adds up to behind the block the hand-over's.
 """
 
 from __future__ import annotations
@@ -408,11 +422,28 @@ BLOCK_ACROSS = 2.0**-7 + 2.0**-6
 #: these rows at the rows of a pass, and one bf16 step of a value from 4 on is wider than it
 #: (``BLOCK_COSINE`` and ``BLOCK_ABSOLUTE`` are the two names above: one value each, for every kernel row of a pass they hold)
 ROW_WISE_BANDS = ("bf16_rounding", "row_quantize_fp4", "swiglu_fp4", "add_norm_quant")
+#: the bands of ``CODE_ROW_BANDS`` (below) whose twin returns ONE code of a bracket of two and keeps the other one per element
+#: (``second_code``: ``torch_ref.GateUpFp4Bound``).  Where the twin's own scaled value is within the bound of the encode
+#: scale of a rounding midpoint (``torch_ref.NVFP4_ENCODE_BOUND``, relative; the midpoint itself included) a kernel's
+#: encode may write either code, and the twin's rows hold the first.  The bar of a pass reads the twin's rows through that
+#: bracket (``_at_ties``): an element stands at the kernel's code where that code is the second code of the twin's
+#: bracket and its block has the twin's scale byte -- a code is comparable only under its scale --, and at the code the
+#: twin returned everywhere else.  The bracket is formed from the twin's values alone, with nothing of the kernel's output
+#: in it.  The bar is ``BLOCK_COSINE`` as for every other row, the band of the row is judged as it is, and the block's line
+#: prints how many codes the bar read so.  One thing this reading cannot see: at an exact rounding tie the bracket holds
+#: the two codes around the midpoint, also where the scale and the block scale are powers of two and the entry's page
+#: states the even code: there the bar takes either, and the tie rule is the entry's own suite's to hold
+TIE_BRACKET_BANDS = ("swiglu_fp4",)
 #: the bands of ``ROW_WISE_BANDS`` whose calls write 4-bit codes with their block scales and no bf16 output.  The bar of a
 #: pass is the same one, ``BLOCK_COSINE``, held on the rows the codes stand for (``_code_rows``): the cosine of every
 #: dequantised row against the same row of the twin's.  The distance of an element is the band's own statement there,
 #: code by code under the block scale the kernel stored, and is not printed a second time
 CODE_ROW_BANDS = ("row_quantize_fp4", "swiglu_fp4")
+#: how the line ``gate values`` of a checked pass holds the beta / alpha logits a kernel row fed its recurrence to the chain's
+#: values token by token, by the band the row's adapter names (``gate_values_band``): ``bitwise`` where they are the chain's own
+#: function in one call, ``bf16_rounding`` where a kernel that sums in fp32 and rounds once makes them.  Names of ``BANDS``, each
+#: judged as that band is judged everywhere else; no band of the line's own
+GATE_VALUE_BANDS = ("bitwise", "bf16_rounding")
 BANDS = {
     "same": "the provider is the reference chain",
     "bitwise": "byte-identical",
@@ -636,7 +667,7 @@ class BlockStats:
     chain_rows_rms: float = 0.0
     chain_state_rms: float = 0.0
     own_equal_bytes: int = 0
-    #: of a row that makes the gate values of a layer in one call of the chain's function (gdn_prompt_entries): the values compared with the
+    #: of a row that makes the gate values of a layer in one call, of the chain's function or of a kernel (gdn_prompt_entries): the values compared with the
     #: chain's token by token, those of them that are another byte, and whether all of both sides were finite; and the values the chain
     #: made in the calls whose own are of another shape or dtype -- a call that hands none is such a call.  No part of the band and of
     #: ``ok``: the line ``gate values`` of a checked feed gates them (``_gate_value_lines``)
@@ -644,6 +675,13 @@ class BlockStats:
     gate_values_differ: int = 0
     gate_values_finite: bool = True
     gate_values_unmatched: int = 0
+    #: of those values, the ones of calls whose row makes them with a kernel and names that kernel's band (``GATE_VALUE_BANDS``; the
+    #: adapter's ``gate_values_band``): how many, how many of them are another byte than the chain's (printed), how many lie outside
+    #: the band (gated at zero) and the largest distance of one in bf16 units (NaN as soon as one is not a number)
+    gate_values_banded: int = 0
+    gate_values_banded_differ: int = 0
+    gate_values_outside: int = 0
+    gate_values_units: float = 0.0
     cells: Dict[int, _Cells] = field(default_factory=dict)
     cell_bytes: Dict[int, Tuple[float, str]] = field(default_factory=dict)  # layer -> (the smallest share of a cell, which cell)
     cell_state: Dict[int, Tuple[float, str]] = field(default_factory=dict)
@@ -680,6 +718,9 @@ class BlockStats:
     row_cosine: float = 1.0
     row_distance: float = 0.0
     row_beyond: int = 0
+    #: ... of a band of ``TIE_BRACKET_BANDS``: the codes of its calls that are the second code of the twin's bracket, under the
+    #: twin's block scale, where the twin returned the first -- the cosine was formed with the twin's row at that code
+    row_ties: int = 0
     #: ... and the bf16 outputs of the twin that no row of the block was held to: the call handed none in their place, or a tensor of
     #: another shape or dtype.  They fail the bar
     row_unheld: int = 0
@@ -704,7 +745,13 @@ class BlockStats:
         if not self.row_outputs:
             return self._band_line() + unheld
         if self.band in CODE_ROW_BANDS:  # 4-bit codes with their block scales: the bar is held on the rows they stand for
-            return f"{self._band_line()}; of a pass: the cosine of a dequantised row >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g}){unheld}"
+            ties = ""
+            if self.band in TIE_BRACKET_BANDS:  # how much of the pass the bar read through the twin's bracket
+                ties = (
+                    f", with {self.row_ties:,} code{'s' if self.row_ties != 1 else ''} at a rounding tie of the fp64 chain read as the chain's: "
+                    f"the second code of its own bracket, under its block scale"
+                )
+            return f"{self._band_line()}; of a pass: the cosine of a dequantised row >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g}){ties}{unheld}"
         return (
             f"{self._band_line()}; of a pass: the cosine of a row of a bf16 output >= {self.row_cosine:.9f} (gated above {BLOCK_COSINE:g}), the largest "
             f"distance of an element {self.row_distance:.4g}, {self.row_beyond:,} beyond {BLOCK_ABSOLUTE:g} (printed, not gated){unheld}"
@@ -1240,8 +1287,10 @@ def _judge_prompt_entries(stats: BlockStats, out, ref, state, ref_state, twin, l
     rounding points on the operands that entry was handed, and the gate values it made token by token
     (``torch_ref.GdnPromptEntries``).  Each part is held to its own entry's band; the figures against the chain's own
     results, and those of one (sequence, value head) and of one row, are kept for the line and gate nothing.  The gate
-    values -- one call of the chain's function for the pass -- are counted against the twin's, byte for byte, for the
-    line ``gate values`` (``_gate_value_lines``): they are no part of the band and do not move its verdict."""
+    values -- one call for the pass, of the chain's function or of a kernel -- are counted against the twin's for the
+    line ``gate values`` (``_gate_value_lines``), byte for byte or in the band of the kernel that made them, as the
+    block's adapter names it (``gate_values_band``, one of ``GATE_VALUE_BANDS``): they are no part of the band of the
+    row and do not move its verdict."""
     if getattr(twin, "forced_rows", None) is None or not hasattr(twin, "normed_of"):  # a table that names this band for a block whose twin is another chain
         raise ValueError(
             "the band gdn_prompt_entries is judged against the chain that keeps every part at its entry's rounding points: the block's twin keeps none"
@@ -1258,10 +1307,25 @@ def _judge_prompt_entries(stats: BlockStats, out, ref, state, ref_state, twin, l
     # the gate values: the one call's against the chain's token by token, byte for byte; values of another shape or dtype all differ, and
     # the chain's own are counted beside them: a call that hands none has nothing to count, and must not read as nothing to judge
     chain_gates = twin.gate_values
+    held_in = getattr(getattr(twin, "block", None), "gate_values_band", "bitwise")  # the adapter says what made its values
+    if held_in not in GATE_VALUE_BANDS:
+        raise ValueError(
+            f"the gate values of a row are held byte for byte or in a kernel's band ({', '.join(GATE_VALUE_BANDS)}); its adapter names {held_in!r}"
+        )
     alike = gate_values.shape == chain_gates.shape and gate_values.dtype == chain_gates.dtype == torch.bfloat16
+    differ = int((gate_values.view(torch.int16) != chain_gates.view(torch.int16)).sum()) if alike else gate_values.numel()
     stats.gate_values += gate_values.numel()
-    stats.gate_values_differ += int((gate_values.view(torch.int16) != chain_gates.view(torch.int16)).sum()) if alike else gate_values.numel()
+    stats.gate_values_differ += differ
     stats.gate_values_unmatched += 0 if alike else chain_gates.numel()
+    if held_in != "bitwise":  # a kernel made them: its band, element by element -- ``<=`` is False for a value that is not a number
+        stats.gate_values_banded += gate_values.numel()
+        stats.gate_values_banded_differ += differ
+        if alike and gate_values.numel():
+            units = bf16_units(gate_values, chain_gates)
+            stats.gate_values_outside += int((~(units <= 1.0)).sum())
+            stats.gate_values_units = _largest(stats.gate_values_units, float(units.amax()))
+        else:
+            stats.gate_values_outside += gate_values.numel()
     stats.gate_values_finite = stats.gate_values_finite and bool(torch.isfinite(gate_values.float()).all()) and bool(torch.isfinite(chain_gates.float()).all())
     (recurrent, conv), (ref_recurrent, ref_conv) = state[0], ref_state[0]
     slots = twin.slot_ids.long()
@@ -1275,7 +1339,7 @@ def _judge_prompt_entries(stats: BlockStats, out, ref, state, ref_state, twin, l
     stats.conv_chain_equal += int((conv_rows.view(torch.int16) == twin.chain_conv.view(torch.int16)).sum())
     stats.conv_units = _largest(stats.conv_units, float(bf16_units(conv_rows, twin.conv_rows).amax()))
     stats.conv_equal = stats.conv_equal and bytes_equal(conv, ref_conv)
-    # the recurrence: the operation's band against the chain's recurrence on the block's own conv rows
+    # the recurrence: the operation's band against the chain's recurrence on the block's own conv rows (and gate values, where a kernel made them)
     stats.rows_rms = _largest(stats.rows_rms, rms_ratio(rows, twin.forced_rows))
     stats.state_rms = _largest(stats.state_rms, rms_ratio(recurrent[slots], twin.forced_state))
     stats.chain_rows_rms = _largest(stats.chain_rows_rms, rms_ratio(rows, ref_rows))
@@ -1345,7 +1409,9 @@ class PassTap:
 
     A row-wise block of a pass (``ROW_WISE_BANDS``) is held in two bars beside its band: every row of every bf16 output
     of a call at a cosine above ``BLOCK_COSINE`` against the twin's row (gated), and the largest distance of an
-    element against ``BLOCK_ABSOLUTE`` (printed).
+    element against ``BLOCK_ABSOLUTE`` (printed).  A call that writes 4-bit codes is held at that cosine on the rows
+    its codes stand for (``CODE_ROW_BANDS``), the twin's read through the twin's own bracket where the band's twin
+    keeps one (``TIE_BRACKET_BANDS``).
 
     ``wrote`` keeps, per judged call that writes a pool of pages -- an attention layer in one call, whose twin keeps
     the position, the tokens per sequence and the sequences of the call (``terms``) --, the layer, the cache, and
@@ -1399,7 +1465,7 @@ class PassTap:
             if row.band in ROW_WISE_BANDS:
                 _judge_rows(stats, compared, ref_compared)
             if row.band in CODE_ROW_BANDS:  # no bf16 output: the same bar on the rows the codes of the two stand for
-                _judge_rows(stats, _code_rows(compared), _code_rows(ref_compared))
+                _judge_code_rows(stats, compared, ref_compared, ref)
         finally:  # every bar of the call is judged, or the comparison raised: what the twin kept for it has the rows of the pass
             _release(ref)
         if self.forced != "reference":  # the pass goes on from what the block left; with the reference's, from what the chain left
@@ -1474,6 +1540,47 @@ def _judge_rows(stats: BlockStats, out, ref) -> None:
         stats.row_distance = _largest(stats.row_distance, float(distance.amax()))
         stats.row_beyond += int((distance > BLOCK_ABSOLUTE).sum())
     stats.ok = stats.ok and stats.row_cosine > BLOCK_COSINE and not stats.row_unheld  # False for a NaN
+
+
+def _judge_code_rows(stats: BlockStats, out, ref, twin) -> None:
+    """The cosine bar of a pass on a call that writes 4-bit codes with their block scales and no bf16 output
+    (``CODE_ROW_BANDS``): the rows the codes of ``out`` stand for against the rows the twin's stand for (``_code_rows``,
+    ``_judge_rows``).  In a band of ``TIE_BRACKET_BANDS`` the twin's codes are read through the twin's own bracket first
+    (``_at_ties``); in every other band they are the bytes the twin returned."""
+    if stats.band in TIE_BRACKET_BANDS:
+        ref = _at_ties(stats, out, ref, twin)
+    _judge_rows(stats, _code_rows(out), _code_rows(ref))
+
+
+def _at_ties(stats: BlockStats, out, ref, twin) -> tuple:
+    """The twin's packed codes and block scales of a call as the cosine bar of a pass reads them where the twin lists two
+    codes for an element (``TIE_BRACKET_BANDS``).  ``twin.second_code`` is, per element, the second code of the twin's
+    bracket under the block scales the twin returned; the twin returned the first, and where its scaled value is not
+    within the encode scale's bound of a rounding midpoint the two are one code.  An element stands at the code of
+    ``out`` where all three hold: that code is the twin's second code, the twin returned another one, and the
+    element's block has the twin's scale byte in ``out``.  Such codes are counted (``row_ties``), call by call of a
+    pass.  Every other element stands at the code the twin returned -- under the twin's block scales, whatever
+    ``out`` holds in their place: a code
+    outside the bracket is held to that code, and so is every code of a block whose scale byte is not the twin's --
+    under another scale the same nibble is another value.  A call without such an element is handed the twin's bytes
+    themselves, so its figure is the one of the bytes alone.  So are a twin that keeps no second code and outputs
+    that are not two pairs of one shape: the band has failed such a call."""
+    from .weights import BLOCK
+
+    second = getattr(twin, "second_code", None)
+    if second is None or len(out) != 2 or len(ref) != 2 or any(o.shape != r.shape or o.dtype != r.dtype for o, r in zip(out, ref)):
+        return ref
+    (packed, scales), (ref_packed, ref_scales) = out, ref
+    if packed.dim() != 2 or scales.dim() != 2 or tuple(second.shape) != (packed.shape[0], 2 * packed.shape[1]) or second.shape[1] != BLOCK * scales.shape[1]:
+        return ref
+    codes, first = (torch.stack((p & 0xF, p >> 4), dim=-1).flatten(-2) for p in (packed, ref_packed))  # one code per element, the even element first
+    taken = (codes == second) & (codes != first) & (scales == ref_scales).repeat_interleave(BLOCK, dim=-1)
+    count = int(taken.sum())
+    if not count:
+        return ref
+    stats.row_ties += count
+    read = torch.where(taken, codes, first)
+    return (read[..., 0::2] | (read[..., 1::2] << 4), ref_scales)
 
 
 def _code_rows(out) -> tuple:
@@ -2692,20 +2799,39 @@ def _gate_value_lines(stats: Dict[str, BlockStats], precision: str, what: str = 
     of the chain's values -- also a call that hands none, where nothing was compared and nothing differs.
     ``precision`` is the run's: under fp32 accumulation such a row keeps the chain's calls, and
     the line says so.  ``what`` names the feed where a comparison prints several.  -> ``(held, the lines)``: no line
-    where no row of the feed makes its gate values so."""
+    where no row of the feed makes its gate values so.
+
+    The values of a row that makes them with a KERNEL (``BlockStats.gate_values_banded``: the bf16 multiply of a graph
+    of cuDNN Frontend) are held in that kernel's band, ``bf16_rounding`` -- every value finite and within one bf16
+    unit of the chain's value of the same token.  Gated at zero values outside the band and on finite values; the
+    count that is another byte than the chain's and the largest distance in units are printed and gate nothing."""
     held, lines = True, []
     for name, each in stats.items():
         if not each.gate_values and not each.gate_values_unmatched:
             continue
-        ok = each.gate_values_differ == 0 and each.gate_values_finite and each.gate_values_unmatched == 0
+        by_bytes = each.gate_values - each.gate_values_banded  # the values of the chain's own function in one call: byte for byte
+        bytes_differ = each.gate_values_differ - each.gate_values_banded_differ
+        ok = bytes_differ == 0 and each.gate_values_outside == 0 and each.gate_values_finite and each.gate_values_unmatched == 0
         held = held and ok
-        made = "from ONE call of the chain's function over the rows of its pass"
-        if precision != "fp64":  # the adapter's own rule: one call gives the chain's bytes where the sums are fp64
-            made = "from the chain's function token by token as well (under this accumulation ONE call over the rows of a pass gives other bytes)"
+        said = []
+        if by_bytes or not each.gate_values_banded:
+            made = "from ONE call of the chain's function over the rows of its pass"
+            if precision != "fp64":  # the adapter's own rule: one call gives the chain's bytes where the sums are fp64
+                made = "from the chain's function token by token as well (under this accumulation ONE call over the rows of a pass gives other bytes)"
+            said.append(
+                f"each call's {made}, against that function token by token at the decode step's shapes "
+                f"({precision}-accumulated): {by_bytes:,} values compared byte for byte, {bytes_differ:,} differ"
+            )
+        if each.gate_values_banded:
+            said.append(
+                "each call's from ONE call of cuDNN Frontend's bf16 multiply over the rows of its pass (fp32 sums, one rounding), against the "
+                f"chain's function token by token at the decode step's shapes ({precision}-accumulated): {each.gate_values_banded:,} values "
+                f"compared in the band bf16_rounding ({BANDS['bf16_rounding']}), {each.gate_values_outside:,} outside it; "
+                f"{each.gate_values_banded_differ:,} are another byte than the chain's, the largest distance {each.gate_values_units:.3g} bf16 units"
+            )
         lines.append(
-            f"  gate values       {what}{name}: the beta / alpha logits of {each.calls} call{'s' if each.calls != 1 else ''}, each call's {made}, "
-            f"against that function token by token at the decode step's shapes "
-            f"({precision}-accumulated): {each.gate_values:,} values compared byte for byte, {each.gate_values_differ:,} differ"
+            f"  gate values       {what}{name}: the beta / alpha logits of {each.calls} call{'s' if each.calls != 1 else ''}, "
+            + "; ".join(said)
             + ("" if each.gate_values_finite else "; NON-FINITE VALUES")
             + (f"; THE CHAIN MADE {each.gate_values_unmatched:,} VALUES OF ANOTHER SHAPE OR DTYPE" if each.gate_values_unmatched else "")
             + f"    {_verdict(ok)}"
@@ -2862,9 +2988,10 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
       of which the hook judged no call fails the comparison on a line of this name, by the block's (``_unjudged``):
       counted by block name over all the passes of the held feed, so one judged call of a block pays for its name
       at every layer and every size of pass (``_unjudged`` states the reach).
-    * **gate values** -- only where a row makes the gate values of a linear-attention layer in ONE call of the chain's
-      function for the rows of a pass: those values against the chain's, token by token, element for element, with
-      the count compared (``_gate_value_lines``).  A line of bytes: zero values may differ.
+    * **gate values** -- only where a row makes the gate values of a linear-attention layer in ONE call for the rows
+      of a pass: those values against the chain's, token by token, element for element, with the count compared
+      (``_gate_value_lines``).  Of the chain's function: a line of bytes, zero values may differ.  Of a kernel (the
+      bf16 multiply of cuDNN Frontend's graph): that kernel's band, ``bf16_rounding`` -- zero values may lie outside it.
     * **hand-over** -- the same prompt once more, fed as the run feeds it (the kernel rows' own results go on), against
       the decode steps: the row of every part by the rule of the run's token line (``token_check``: the logits inside
       the family's band, the ids equal wherever the reference's margin decides them; reported where the family
@@ -3942,8 +4069,8 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
       starts with the size of the side's passes (``the passes of up to N tokens per sequence:``), and its count is
       the side's own: by block name over all the passes of that side, whatever their sizes (``_unjudged`` states
       the reach).
-    * **gate values** -- one line per side whose row makes the gate values of a layer in one call of the chain's
-      function: byte for byte against the chain's token by token, as in ``prompt_checks``.
+    * **gate values** -- one line per side whose row makes the gate values of a layer in one call: against the
+      chain's token by token, byte for byte or in the band of the kernel that made them, as in ``prompt_checks``.
     * **hand-over** -- the same prompt once more in the larger passes as the run feeds it (the kernel rows' own results
       go on), against the smaller passes as they are held above: the row of every part end both sides share by the
       rule of a run's token line (``token_check``; the row behind the prompt is one of them), finite recurrent

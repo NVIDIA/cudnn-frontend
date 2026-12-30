@@ -8,7 +8,7 @@ Listed in ``cudnn/engines/manifest.py`` as ONE row owning the
 family and a graph containing an sdpa() node reaches them through the ordinary
 lifecycle — no registration call. The SM100, SM107, SM120 and SM90 f16/bf16 slots, the
 SM100, SM107 and SM120 per-tensor FP8 slots and the SM107 and SM120 MXFP8 slots are default
-candidates, ranked against the backend per measured shard or qualification verdict
+candidates, ranked against the backend per measured shard or ranking hold
 (``placement.py``); the other slots stay opt-in (``CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1``)
 until they have the arch coverage and the qualification to serve graphs unasked.
 

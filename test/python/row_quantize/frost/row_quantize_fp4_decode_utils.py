@@ -44,6 +44,11 @@ from cudnn.row_quantize.frost import row_quantize_fp4_decode as entry  # noqa: E
 WIDTH = 5120
 BLOCK = 16
 BLOCKS = WIDTH // BLOCK
+#: the width a row of which is TWO thread blocks, and per served width what a launch asks of the device, stated here (not read off
+#: the config): ``(thread blocks a row, threads of a thread block)``
+WIDE_WIDTH = 17408
+WIDTHS = (WIDTH, WIDE_WIDTH)
+LAUNCH_OF_WIDTH = {WIDTH: (1, 320), WIDE_WIDTH: (2, 544)}
 BF16, U8, I16, E4M3 = torch.bfloat16, torch.uint8, torch.int16, torch.float8_e4m3fn
 E4M3_MAX = 448.0
 E2M1_GRID = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)  # the magnitudes of the codes 0 .. 7; code | 8 is the negative
@@ -366,21 +371,96 @@ def exact_operands(scale_bits, width=WIDTH):
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
+# the gate / up producer's exact case: every product exact, every scaled value on the code grid or ON one of its midpoints
+# ---------------------------------------------------------------------------------------------------------------------------
+GATE_UP_HIDDEN = 5120
+GATE_UP_SCALE_BITS = 0x3B800000  # 2^-8
+#: the up weights of the fifteen channels of a block beside its maximum (24); a channel's scaled value is ``|up| / 4``: the seven
+#: midpoints of the code grid (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5), six grid values, and two channels whose gate is ZERO
+GATE_UP_TIE_UPS = (1.0, 3.0, 5.0, 7.0, 10.0, 14.0, 20.0)
+GATE_UP_GRID_UPS = (2.0, 4.0, 6.0, 8.0, 12.0, 16.0)
+GATE_UP_ZERO_GATE_UPS = (5.0, 5.0)
+
+
+def atoms_of(linear):
+    """``[R, B]`` scale bytes in logical (row, block) order -> the flat 128 x 4 layout of the rows padded to whole bands (host
+    uint8, pad bytes 0): the inverse of :func:`scale_bytes_of_rows`."""
+    rows, blocks = linear.shape
+    flat = torch.zeros(scale_rows(rows) * blocks, dtype=U8)
+    flat[scale_byte_index(rows, blocks * BLOCK).reshape(-1)] = linear.reshape(-1)
+    return flat
+
+
+def gate_up_tie_case(rows=64, width=WIDE_WIDTH, hidden=GATE_UP_HIDDEN):
+    """An exact case of the gate / up producer (``cudnn.SwigluFp4Decode`` at ``Geometry(hidden, width)``) on its suite's premise:
+    every gate pre-activation is 0 or at least 32 (there the producer's SiLU is the identity or +0), every sum has ONE term and
+    every product is a bf16 value, and the output scale is ``2^-8``.  The bf16 values ``v`` in front of the producer's quantization
+    are therefore known on the host, and this entry quantizes the same ``v`` under the same global scale.
+
+    Every weight row holds ONE element, at hidden column 0 (the code of +-1.0 under a block scale that IS the element's
+    magnitude); activation row ``t`` holds ``a = 2^(t % 3)`` there.  Output block ``b`` (sixteen channels): gate weight
+    ``g = 32 x 2^(b % 4)``; the up weight 24 at position ``b % 16`` (the block's maximum, at each of the sixteen positions, negative
+    in every third block) and, in the other fifteen positions rolled by ``b`` with alternating signs, the seven tie weights, the
+    six grid weights and two channels whose gate weight is zero (their product is a zero that keeps the sign of the up value).
+    So ``v = a^2 x g x up``, the block scale is ``F = a^2 x g / 64`` -- a power of two -- and the scaled value ``|v| x gs / F`` is
+    ``|up| / 4`` EXACTLY: every tie channel sits ON a midpoint of the code grid, in every block, under eight block scales.
+
+    Host tensors: ``weight`` uint8 ``[2 x width, hidden / 2]`` (the gate rows, then the up rows) and ``weight_scale`` uint8
+    ``[2 x width, hidden / 16]`` in logical order; ``activation`` / ``activation_scale`` likewise for the rows; ``v`` bf16
+    ``[rows, width]``; ``ties`` bool ``[width]``, the tie channels."""
+    blocks = width // BLOCK
+    others = torch.tensor(GATE_UP_TIE_UPS + GATE_UP_GRID_UPS + GATE_UP_ZERO_GATE_UPS)
+    kinds = torch.tensor([1] * len(GATE_UP_TIE_UPS) + [0] * len(GATE_UP_GRID_UPS) + [2] * len(GATE_UP_ZERO_GATE_UPS))  # 1 tie, 2 zero gate
+    signs = torch.tensor([1.0, -1.0]).repeat(8)[:15]
+    up_w, kind = torch.zeros(blocks, BLOCK), torch.zeros(blocks, BLOCK, dtype=torch.long)
+    for b in range(blocks):
+        position = b % BLOCK
+        values, of = others.roll(b) * signs, kinds.roll(b)
+        up_w[b] = torch.cat([values[:position], torch.tensor([-24.0 if b % 3 == 0 else 24.0]), values[position:]])
+        kind[b] = torch.cat([of[:position], torch.tensor([0]), of[position:]])
+    up_w, kind = up_w.reshape(width), kind.reshape(width)
+    gate_w = (32.0 * torch.exp2((torch.arange(blocks) % 4).float())).repeat_interleave(BLOCK)
+    gate_w = torch.where(kind == 2, torch.zeros(()), gate_w)
+    magnitude = torch.cat([gate_w, up_w.abs()])
+    negative = torch.cat([torch.zeros(width, dtype=torch.bool), up_w < 0])
+    byte = magnitude.to(E4M3).view(U8)
+    assert torch.equal(byte.view(E4M3).float(), magnitude), "every weight element is an E4M3 value"
+    one = torch.tensor(0x38, dtype=U8)  # the E4M3 byte of 1.0, the scale of every block that holds no element
+    weight = torch.zeros(2 * width, hidden // 2, dtype=U8)
+    weight[:, 0] = torch.where(magnitude == 0, 0x0, torch.where(negative, 0xA, 0x2)).to(U8)  # +1.0 / -1.0 in the low nibble
+    weight_scale = torch.full((2 * width, hidden // BLOCK), 0x38, dtype=U8)
+    weight_scale[:, 0] = torch.where(magnitude == 0, one, byte)
+    a = torch.exp2((torch.arange(rows) % 3).float())
+    activation = torch.zeros(rows, hidden // 2, dtype=U8)
+    activation[:, 0] = 0x2
+    activation_scale = torch.full((rows, hidden // BLOCK), 0x38, dtype=U8)
+    activation_scale[:, 0] = a.to(E4M3).view(U8)
+    gate, up = a[:, None] * gate_w[None, :], a[:, None] * up_w[None, :]
+    assert bool(((gate == 0) | (gate >= 32)).all()), "the SiLU premise: every gate is 0 or at least 32"
+    product = gate * up  # silu(gate) is gate, or +0 at a zero gate: a zero that keeps the sign of the up value
+    v = product.bfloat16()
+    assert bool((v.float() == product).all()), "a product is not a bf16 value"
+    return dict(weight=weight, weight_scale=weight_scale, activation=activation, activation_scale=activation_scale, v=v.contiguous(), ties=kind == 1)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
 # the kernel's global accesses, read from its PTX: WHERE every byte is read and written
 # ---------------------------------------------------------------------------------------------------------------------------
-def ptx_global_accesses(ptx, rows, threads):
+def ptx_global_accesses(ptx, rows, threads, parts=1, first_row=0):
     """Every global load and store of a rendered kernel with its ADDRESS, from the PTX text (always kept: no disassembler).  The
     integer address arithmetic is EVALUATED -- not matched as text -- for every thread ``0 .. threads - 1`` of every thread block
-    ``0 .. rows - 1``, with 32-bit wrap-around and the sign extensions the instructions state, so the result is the byte each
-    thread addresses whatever instructions the compiler chose for it.  Returns one dict per access, in program order:
+    of the grid ``(rows, parts)`` -- the rows ``first_row .. first_row + rows - 1``, the ``parts`` thread blocks of each -- with
+    32-bit wrap-around and the sign extensions the instructions state, so the result is the byte each thread addresses whatever
+    instructions the compiler chose for it.  Returns one dict per access, in program order:
     ``op`` (the PTX opcode), ``param`` (the kernel parameter the address is based on, by its name in the text -- an identity, never
-    a number), ``offset`` (host int64, broadcastable to ``[rows, threads]``: the byte offset from that parameter) and ``value`` (a
-    store's source operand as text).  ``param`` and ``offset`` are ``None`` for an address this reader cannot follow (an operand of
-    an instruction it does not evaluate): the caller treats that as a failure, never as a pass."""
+    a number), ``offset`` (host int64, broadcastable to ``[rows, parts, threads]``: the byte offset from that parameter) and
+    ``value`` (a store's source operand as text).  ``param`` and ``offset`` are ``None`` for an address this reader cannot follow
+    (an operand of an instruction it does not evaluate): the caller treats that as a failure, never as a pass."""
     import re
 
-    row = torch.arange(rows, dtype=torch.int64).reshape(-1, 1)
-    tid = torch.arange(threads, dtype=torch.int64).reshape(1, -1)
+    row = torch.arange(first_row, first_row + rows, dtype=torch.int64).reshape(-1, 1, 1)
+    part = torch.arange(parts, dtype=torch.int64).reshape(1, -1, 1)
+    tid = torch.arange(threads, dtype=torch.int64).reshape(1, 1, -1)
     env, accesses = {}, []
 
     def u32(v):
@@ -402,7 +482,7 @@ def ptx_global_accesses(ptx, rows, threads):
 
     def value(token):
         if token.startswith("%"):
-            return {"%tid.x": tid, "%ctaid.x": row}.get(token, env.get(token))
+            return {"%tid.x": tid, "%ctaid.x": row, "%ctaid.y": part}.get(token, env.get(token))
         return torch.tensor(int(token, 0), dtype=torch.int64) if re.fullmatch(r"-?(0[xX][0-9a-fA-F]+|\d+)", token) else None
 
     def address(token):
@@ -497,7 +577,7 @@ def sass_wiring_facts(sass_lines):
     * ``zero_else``: the encode scale is ``+0`` where the predicate is false (a zero move: ``IMAD.MOV.U32 r, RZ, RZ, RZ`` or
       ``HFMA2 r, -RZ, RZ, 0, 0``, by assembler);
     * ``code_order``: each E2M1 convert takes the products of elements ``(2i + 1, 2i)`` with the encode scale, the first stored word
-      is elements 0 .. 7 and the second 8 .. 15;
+      is elements 0 .. 7 and the second 8 .. 15 (a word may reach the store's register pair through a register copy);
     * ``scale_store``: the one-byte store writes the E4M3 convert's code;
     * ``no_ftz_multiply``: no multiply carries ``.FTZ``.
 
@@ -567,6 +647,8 @@ def sass_wiring_facts(sass_lines):
             put(ops[0], ("widen", val(ops[2])))
         elif op == "IMAD.MOV.U32" and [reg(t)[0] for t in ops[1:]] == ["RZ", "RZ", "RZ"]:
             put(ops[0], ("zero",))
+        elif op == "IMAD.MOV.U32" and [reg(t)[0] for t in ops[1:3]] == ["RZ", "RZ"] and re.match(r"^R\d+", ops[3]):
+            put(ops[0], val(ops[3]))  # 0 x 0 + r: the assembler's register copy (a stored word moved to the store's register pair)
         elif op == "HFMA2" and ops[1:] == ["-RZ", "RZ", "0", "0"]:
             put(ops[0], ("zero",))  # fma(-0, 0, +0) = +0: another assembler's zero move
         elif op == "MOV" and len(ops) == 2 and re.match(r"^R\d+", ops[1]):
@@ -629,14 +711,18 @@ def sass_wiring_facts(sass_lines):
     return facts
 
 
-def _device_or_skip():
+def _device_or_skip(width=WIDTH):
+    """The current CUDA device when the entry serves ``width`` on it; a skip that names what is missing otherwise (no device, a
+    part of another class, a compute capability the width is not listed for, a DSL that does not serve the part)."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required")
     dev = torch.device("cuda", torch.cuda.current_device())
     cc = torch.cuda.get_device_capability(dev)
     if not entry.cc_supported(cc):
         pytest.skip(f"the FP4 row quantization decode step serves cc 10.x; this device is {cc[0]}.{cc[1]}")
-    msg = entry._dsl_error(cc)
+    msg = entry.width_cc_error(width, cc)
+    if msg is None:
+        msg = entry._dsl_error(cc)
     if msg is not None:
         pytest.skip(msg)
     return dev

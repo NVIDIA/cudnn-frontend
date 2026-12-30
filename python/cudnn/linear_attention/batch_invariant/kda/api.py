@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Adapted from FlashInfer's flashinfer/batch_invariant/kda/api.py (2cc98cb7b).
+# Adapted from FlashInfer's flashinfer/batch_invariant/kda/api.py (2cc98cb7b and PR #10659).
 
 """Torch-facing entry points for batch-invariant recurrent Kimi Delta Attention (class ``kda.bf16.c16``).
 
@@ -24,7 +24,7 @@ back.
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -38,6 +38,7 @@ from .spec import CHUNK, CLASS, HEAD_DIM, KDA_ARCHS, append_split, heads_support
 
 _IO = torch.bfloat16
 _F32_OVERFLOW = float.fromhex("0x1.ffffffp+127")
+_HostInts = Union[Sequence[int], torch.Tensor]
 MAX_SEQUENCES = 65535
 _FIXED_LAYOUT: Dict[Tuple[int, int, int], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
@@ -143,14 +144,34 @@ def _check_pool(pool: torch.Tensor, HV: int, device: torch.device) -> None:
         raise _unsupported("a state on another device than the inputs", "one device")
 
 
-def _slot_ids(indices: Optional[torch.Tensor], N: int, device: torch.device, S: int) -> torch.Tensor:
+def _host_ints(src: _HostInts, name: str) -> List[int]:
+    """Snapshot once so the values checked are exactly the ones uploaded."""
+    if type(src) is torch.Tensor and src.device.type == "cpu" and src.ndim == 1 and src.dtype in (torch.int32, torch.int64):
+        return src.tolist()
+    if isinstance(src, (tuple, list)):
+        values = list(src)
+        if all(type(i) is int for i in values):
+            return values
+    raise _unsupported(name, "a 1-D int32/int64 CPU tensor or a list or tuple of Python integers")
+
+
+def _upload(values, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    return torch.tensor(values, dtype=dtype, device="cpu").to(device, non_blocking=True)
+
+
+def _check_offsets(offsets: List[int], total: int) -> None:
+    if offsets[0] != 0 or offsets[-1] != total or any(b <= a for a, b in zip(offsets, offsets[1:], strict=False)):
+        raise _unsupported("cu_seqlens that are not increasing from 0 to the token count", "nonempty sequences tiling the tokens")
+
+
+def _check_slot_ids(indices: Optional[torch.Tensor], N: int, device: torch.device, S: int) -> None:
     if indices is None:
         if N > S:
             raise _unsupported(
                 f"{N} sequences on a pool of {S} slots",
                 "ssm_state_indices or a pool of at least N slots",
             )
-        return torch.arange(N, dtype=torch.int32, device=device)
+        return
     if not isinstance(indices, torch.Tensor):
         raise TypeError("ssm_state_indices must be a torch.Tensor")
     if indices.dtype != torch.int32 or indices.ndim != 1 or indices.numel() != N:
@@ -160,11 +181,14 @@ def _slot_ids(indices: Optional[torch.Tensor], N: int, device: torch.device, S: 
         )
     if indices.device != device:
         raise _unsupported("ssm_state_indices on another device", "the inputs' device")
-    return indices.contiguous()
 
 
-def _host_slots(slot_ids: torch.Tensor, S: int) -> List[int]:
-    slot_list = slot_ids.tolist()
+def _slot_ids(indices: Optional[torch.Tensor], N: int, device: torch.device, S: int) -> torch.Tensor:
+    _check_slot_ids(indices, N, device, S)
+    return torch.arange(N, dtype=torch.int32, device=device) if indices is None else indices.contiguous()
+
+
+def _checked_slots(slot_list: List[int], S: int) -> List[int]:
     if len(set(slot_list)) != len(slot_list) or any(s < 0 or s >= S for s in slot_list):
         raise _unsupported(
             "ssm_state_indices that repeat a slot or leave the pool",
@@ -338,11 +362,7 @@ def _stateless(
     order = starts_dev = None
     if cu_seqlens is not None:
         offs = cu_seqlens.tolist()
-        if offs[0] != 0 or offs[-1] != T or any(a >= b for a, b in zip(offs, offs[1:], strict=False)):
-            raise _unsupported(
-                "cu_seqlens that are not increasing from 0 to the token count",
-                "nonempty sequences tiling the tokens",
-            )
+        _check_offsets(offs, T)
         lens = [b - a for a, b in zip(offs, offs[1:], strict=False)]
         cu = cu_seqlens.to(torch.int64).contiguous()
     else:
@@ -453,9 +473,11 @@ def _append(
     dt_bias: torch.Tensor,
     lower_bound: float,
     scale_f: float,
+    *,
+    slot_list: List[int],
+    cu_dev: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     dev = pool.device
-    slot_list = _host_slots(slot_ids, int(pool.shape[0]))
     offs = [0]
     for n in lens:
         offs.append(offs[-1] + n)
@@ -463,13 +485,15 @@ def _append(
     splits = [append_split(0 if fresh else c, n) for c, n in zip(counts or lens, lens, strict=True)]
     if fresh:
         short = [slot_list[i] for i, (_, w, _) in enumerate(splits) if not w]
-        ep.begin(pool, torch.tensor(short, dtype=torch.int32, device=dev))
+        if short:
+            ep.begin(pool, _upload(short, torch.int32, dev))
     rows = None
     if any(head or tail for head, _, tail in splits):
         rows = torch.empty_like(packed[2])
 
     def spans(pieces: List[Tuple[int, int]]) -> None:
         if any(n for _, n in pieces):
+            bounds = _upload(list(zip(*pieces, strict=True)), torch.int32, dev)
             ep.span(
                 pool,
                 slot_ids,
@@ -479,8 +503,8 @@ def _append(
                 dt_bias,
                 lower_bound,
                 scale_f,
-                starts=torch.tensor([s for s, _ in pieces], dtype=torch.int32, device=dev),
-                lens=torch.tensor([n for _, n in pieces], dtype=torch.int32, device=dev),
+                starts=bounds[0],
+                lens=bounds[1],
                 checked=False,
             )
 
@@ -489,7 +513,7 @@ def _append(
     if whole and all(head == 0 and tail == 0 for head, _, tail in splits):
         rows, _ = _pinned(
             packed,
-            torch.tensor(offs, dtype=torch.int64, device=dev),
+            cu_dev if cu_dev is not None else _upload(offs, torch.int64, dev),
             pool,
             A_log,
             dt_bias,
@@ -500,14 +524,14 @@ def _append(
         ep.begin(pool, slot_ids)
     elif whole and _gathers_tokens(splits, int(pool.shape[1])):
         pieces = [(offs[i] + splits[i][0], offs[i] + splits[i][0] + splits[i][1]) for i in whole]
-        src = torch.tensor([r for a, b in pieces for r in range(a, b)], dtype=torch.int64, device=dev)
+        src = _upload([r for a, b in pieces for r in range(a, b)], torch.int64, dev)
         cu = [0]
         for a, b in pieces:
             cu.append(cu[-1] + b - a)
-        idx32 = torch.tensor([slot_list[i] for i in whole], dtype=torch.int32, device=dev)
+        idx32 = _upload([slot_list[i] for i in whole], torch.int32, dev)
         out, _ = _pinned(
             tuple(x.index_select(0, src) for x in packed),
-            torch.tensor(cu, dtype=torch.int64, device=dev),
+            _upload(cu, torch.int64, dev),
             pool,
             A_log,
             dt_bias,
@@ -525,13 +549,13 @@ def _append(
                     if is_whole:
                         real.append(len(cuts) - 1)
                     cuts.append(cuts[-1] + n)
-        seg = torch.tensor(real, dtype=torch.int64, device=dev)
-        idx = slot_ids.long().index_select(0, torch.tensor(whole, dtype=torch.int64, device=dev))
+        seg = _upload(real, torch.int64, dev)
+        idx = slot_ids.long().index_select(0, _upload(whole, torch.int64, dev))
         init = torch.zeros((len(cuts) - 1, *pool.shape[1:]), dtype=pool.dtype, device=dev)
         init.index_copy_(0, seg, pool.index_select(0, idx))
         full, final = _pinned(
             packed,
-            torch.tensor(cuts, dtype=torch.int64, device=dev),
+            _upload(cuts, torch.int64, dev),
             init,
             A_log,
             dt_bias,
@@ -540,7 +564,7 @@ def _append(
         )
         heads = [r for i, (head, _, _) in enumerate(splits) for r in range(offs[i], offs[i] + head)]
         if heads:
-            hsrc = torch.tensor(heads, dtype=torch.int64, device=dev)
+            hsrc = _upload(heads, torch.int64, dev)
             full.index_copy_(0, hsrc, rows.index_select(0, hsrc))
         rows = full
         pool.index_copy_(0, idx, final.index_select(0, seg))
@@ -676,6 +700,8 @@ def kimi_delta_attention_forward(
     checkpoint_every_n_tokens: int = 0,
     *,
     batch_invariant: bool = False,
+    cu_seqlens_host: Optional[_HostInts] = None,
+    ssm_state_indices_host: Optional[_HostInts] = None,
 ) -> TupleDict:
     """Batch-invariant recurrent Kimi Delta Attention forward (class ``kda.bf16.c16``).
 
@@ -684,6 +710,13 @@ def kimi_delta_attention_forward(
     single-token decode, and speculative ``num_spec_tokens`` verify) as well as
     stateless whole-sequence execution (``initial_state=None``, with optional
     ``checkpoint_every_n_tokens=16`` writing BF16 or FP32 ``state_checkpoints``).
+
+    For eager pool prefill and decode, ``cu_seqlens_host`` (N + 1 packed offsets)
+    and ``ssm_state_indices_host`` (N distinct pool slots) can each replace or
+    accompany the corresponding device tensor. Pass a 1-D int32/int64 CPU tensor
+    or a list or tuple of Python integers. The host values take precedence.
+    Stateless calls, speculative verify and CUDA graph capture ignore an offset
+    hint paired with device offsets and reject host-only offsets and host slots.
 
     Only ``batch_invariant=True`` is served here; :func:`cudnn.linear_attention.kimi_delta_attention`
     serves the other Kimi Delta Attention paths.
@@ -720,22 +753,35 @@ def kimi_delta_attention_forward(
     B, T = q.shape[:2]
     if B == 0 or T == 0:
         raise _unsupported("an empty call", "at least one token")
-    if cu_seqlens is not None:
-        if B != 1:
-            raise _unsupported(f"cu_seqlens with a batch of {B}", "[1, total_tokens, ...] inputs")
-        if (
-            not isinstance(cu_seqlens, torch.Tensor)
-            or cu_seqlens.ndim != 1
-            or cu_seqlens.numel() < 2
-            or cu_seqlens.device != dev
-            or cu_seqlens.dtype not in (torch.int32, torch.int64)
-        ):
-            raise _unsupported("a malformed cu_seqlens", "a 1-D integer [N + 1] CUDA tensor")
+    if cu_seqlens_host is not None or ssm_state_indices_host is not None:
+        with torch.cuda.device(dev):
+            if initial_state is None or num_spec_tokens is not None or torch.cuda.is_current_stream_capturing():
+                if ssm_state_indices_host is not None or cu_seqlens is None:
+                    raise _unsupported("ssm_state_indices_host or unpaired cu_seqlens_host", "eager prefill or decode on a state pool")
+                # A general caller may always forward an offset hint alongside device offsets.
+                cu_seqlens_host = None
+    if B != 1 and (cu_seqlens is not None or cu_seqlens_host is not None):
+        raise _unsupported(f"cu_seqlens with a batch of {B}", "[1, total_tokens, ...] inputs")
+    if cu_seqlens is not None and (
+        not isinstance(cu_seqlens, torch.Tensor)
+        or cu_seqlens.ndim != 1
+        or cu_seqlens.numel() < 2
+        or cu_seqlens.device != dev
+        or cu_seqlens.dtype not in (torch.int32, torch.int64)
+    ):
+        raise _unsupported("a malformed cu_seqlens", "a 1-D integer [N + 1] CUDA tensor")
+    offsets = None
+    if cu_seqlens_host is not None:
+        offsets = _host_ints(cu_seqlens_host, "cu_seqlens_host")
+        if len(offsets) < 2 or (cu_seqlens is not None and len(offsets) != cu_seqlens.numel()):
+            raise _unsupported("cu_seqlens_host length", "N + 1 offsets matching cu_seqlens when supplied")
+        _check_offsets(offsets, T)
+        N = len(offsets) - 1
+    elif cu_seqlens is not None:
         N = int(cu_seqlens.numel()) - 1
-        decode = T == N
     else:
         N = B
-        decode = T == 1
+    decode = B * T == N
 
     if num_spec_tokens is not None:
         if isinstance(num_spec_tokens, bool) or not isinstance(num_spec_tokens, int) or num_spec_tokens < 1:
@@ -801,7 +847,17 @@ def kimi_delta_attention_forward(
 
     _check_pool(initial_state, HV, dev)
     with torch.cuda.device(dev):
-        slot_ids = _slot_ids(ssm_state_indices, N, dev, int(initial_state.shape[0]))
+        if not decode and torch.cuda.is_current_stream_capturing():
+            # Prefill splits the packed rows on the host. Capturing these temporary offsets would freeze the split.
+            raise _unsupported("a pool prefill inside a CUDA graph capture", "eager prefill or captured decode")
+        S = int(initial_state.shape[0])
+        _check_slot_ids(ssm_state_indices, N, dev, S)
+        slot_list = None
+        if ssm_state_indices_host is not None:
+            slot_list = _host_ints(ssm_state_indices_host, "ssm_state_indices_host")
+            if len(slot_list) != N:
+                raise _unsupported("ssm_state_indices_host length", f"{N} slots")
+            _checked_slots(slot_list, S)
         if output is not None:
             _check_output(output, v)
             if output.requires_grad:
@@ -814,6 +870,12 @@ def kimi_delta_attention_forward(
                     "an output buffer of its own",
                 )
         ep = get_pool(initial_state)
+        if slot_list is not None:
+            slot_ids = _upload(slot_list, torch.int32, dev)
+        elif ssm_state_indices is None:
+            slot_ids = ep.default_slots(N)
+        else:
+            slot_ids = ssm_state_indices.contiguous()
 
         if decode:
             out = output
@@ -847,17 +909,16 @@ def kimi_delta_attention_forward(
                 _bump_version(output)
             return TupleDict(output=out, final_state=initial_state if output_final_state else None)
 
-        if cu_seqlens is not None:
-            cu = [int(x) for x in cu_seqlens.tolist()]
-            lens = [cu[i + 1] - cu[i] for i in range(N)]
-            if cu[0] != 0 or cu[-1] != T or any(n <= 0 for n in lens):
-                raise _unsupported(
-                    "cu_seqlens that are not increasing from 0 to the token count",
-                    "nonempty sequences tiling the tokens",
-                )
-        else:
-            lens = [T] * N
         packed = _pack(q, k, v, g, beta, H, HV)
+        cu_dev = None
+        if offsets is None and cu_seqlens is not None:
+            offsets = cu_seqlens.tolist()
+            _check_offsets(offsets, T)
+            if cu_seqlens.dtype == torch.int64 and cu_seqlens.is_contiguous():
+                cu_dev = cu_seqlens
+        lens = [T] * N if offsets is None else [b - a for a, b in zip(offsets, offsets[1:], strict=False)]
+        if slot_list is None:
+            slot_list = list(range(N)) if ssm_state_indices is None else _checked_slots(slot_ids.tolist(), S)
         rows = _append(
             ep,
             initial_state,
@@ -869,6 +930,8 @@ def kimi_delta_attention_forward(
             dt_bias,
             lower_bound,
             scale_f,
+            slot_list=slot_list,
+            cu_dev=cu_dev,
         )
         if output is not None:
             output.view(-1, HV, HEAD_DIM).copy_(rows)
@@ -920,7 +983,7 @@ def kimi_delta_attention_extend_forward(
     S = int(initial_state.shape[0])
     with torch.cuda.device(q.device):
         slot_ids = _slot_ids(ssm_state_indices, N, q.device, S)
-        slot_list = list(range(N)) if ssm_state_indices is None else _host_slots(slot_ids, S)
+        slot_list = list(range(N)) if ssm_state_indices is None else _checked_slots(slot_ids.tolist(), S)
         ep = get_pool(initial_state)
         packed = _pack(q, k, v, g, beta, H, HV)
         if T < 2 * CHUNK:
@@ -949,6 +1012,7 @@ def kimi_delta_attention_extend_forward(
             dt_bias,
             lower_bound,
             scale_f,
+            slot_list=slot_list,
         )
     return TupleDict(output=rows.view(v.shape))
 
@@ -1046,5 +1110,5 @@ def kimi_delta_attention_reset_state(
     n = S if ssm_state_indices is None else ssm_state_indices.numel()
     with torch.cuda.device(initial_state.device):
         slot_ids = _slot_ids(ssm_state_indices, n, initial_state.device, S)
-        _host_slots(slot_ids, S)
+        _checked_slots(slot_ids.tolist(), S)
         get_pool(initial_state).begin(initial_state, slot_ids)

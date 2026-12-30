@@ -1976,39 +1976,6 @@ def test_b200_paged_d128_prefix_rule_stays_inside_its_study(over):
 
 @pytest.mark.host_only(100)
 @pytest.mark.L0
-@pytest.mark.parametrize("s_q,s_kv,h_q", [(2049, 2050, 32), (4096, 32768, 64)])
-def test_b200_paged_d128_prefix_rule_admits_long_prefixes(s_q, s_kv, h_q):
-    from cudnn.sdpa.fwd import placement
-
-    assert placement._sm100_paged_d128_prefix(_sm100_paged_prefix(128, h_q, 8, b=4, s_q=s_q, s_kv=s_kv, page_size=64, max_total_seq_len_q=None))
-
-
-@pytest.mark.host_only(100)
-@pytest.mark.L0
-@pytest.mark.parametrize(
-    "over",
-    [
-        dict(device_cc=(10, 3), device_sm_count=152),
-        dict(h_q=128),  # group 16
-        dict(s_kv=32769),
-        dict(page_size=32),
-        dict(dtype=cudnn.data_type.HALF),
-        dict(k_t=SimpleNamespace(get_stride=lambda: (16 * 128 * 8, 128, 8 * 128, 1))),  # token-major (NHD) pool
-    ],
-    ids=["cc103", "g16", "kv32769", "page32", "fp16", "nhd"],
-)
-def test_b200_paged_d128_long_prefix_stays_inside_its_study(over):
-    from cudnn.sdpa.fwd import placement
-
-    values = dict(b=4, h_q=64, s_q=3000, s_kv=8192, max_total_seq_len_q=None)
-    values.update(over)
-    h_q = values.pop("h_q")
-    facts = _sm100_paged_prefix(128, h_q, 8, **values)
-    assert not placement._sm100_paged_d128_prefix(facts)
-
-
-@pytest.mark.host_only(100)
-@pytest.mark.L0
 @pytest.mark.parametrize("s_q,s_kv", [(1, 2048), (8, 2048), (15, 131072)])
 def test_b200_paged_d128_prefix_rule_admits_short_thd_queries(s_q, s_kv):
     from cudnn.sdpa.fwd import placement
@@ -2048,6 +2015,59 @@ def test_sm100_paged_d128_wide_batch_split_needs_one_packed_tile(h_kv, s_q, b, s
     spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
     got = paged_thd_split_choice(spec.capabilities, _sm100_paged_prefix(128, 32, h_kv, b=b, s_q=s_q, s_kv=8192))
     assert (got[0] > 1) == split, got
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "h_q,h_kv,s_q,s_kv,over,split",
+    [
+        (128, 8, 4, 4096, {}, True),
+        (240, 15, 3, 131072, {}, True),
+        (3, 1, 3, 65536, {}, True),
+        (2, 2, 8, 8192, {}, True),
+        (128, 8, 4, 131168, {}, True),
+        (128, 8, 4, 131168, dict(device_cc=(10, 3), device_sm_count=160), True),
+        (128, 8, 16, 4096, {}, False),  # past one packed tile: 4-64 heads
+        (32, 8, 33, 131168, {}, False),  # past one packed tile: the 128K cache bound
+        (128, 8, 4, 262145, {}, False),
+        (512, 32, 4, 4096, {}, False),
+    ],
+    ids=["h128", "h240_kv128k", "h3", "mha_h2", "kv_past_128k", "kv_past_128k_cc103", "h128_two_tiles", "kv_past_128k_two_tiles", "kv_past_256k", "h512"],
+)
+def test_sm100_paged_d128_one_packed_tile_splits_at_any_head_count(h_q, h_kv, s_q, s_kv, over, split):
+    from cudnn.sdpa.fwd.heuristics import paged_thd_split_choice
+
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
+    got = paged_thd_split_choice(spec.capabilities, _sm100_paged_prefix(128, h_q, h_kv, b=2, s_q=s_q, s_kv=s_kv, **over))
+    assert (got[0] > 1) == split, got
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "h_q,h_kv,b,s_q,s_kv,split_leads",
+    [
+        (128, 8, 4, 4, 131168, True),
+        (128, 8, 4, 8, 262144, True),
+        (128, 8, 4, 4, 262145, False),
+        (128, 8, 4, 16, 131168, False),  # past one packed tile
+        (128, 32, 16, 32, 131200, True),
+        (128, 32, 32, 32, 131200, False),  # split partials past the caller workspace: the split declines
+        (512, 32, 2, 4, 131200, False),  # past the split's heads
+    ],
+    ids=["kv131168", "kv256k", "kv_past_256k", "two_tiles", "partials_fit", "partials_past_budget", "h512"],
+)
+def test_b200_paged_d128_one_tile_past_128k_leads_only_its_split_candidate(h_q, h_kv, b, s_q, s_kv, split_leads):
+    from types import SimpleNamespace
+
+    from cudnn.sdpa.fwd import placement
+
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
+    facts = _sm100_paged_prefix(128, h_q, h_kv, b=b, s_q=s_q, s_kv=s_kv, max_total_seq_len_q=None)
+    assert not placement._sm100_paged_d128_prefix(facts)
+    for knobs, leads in ((None, split_leads), (SimpleNamespace(split_kv=2), split_leads), (SimpleNamespace(split_kv=1), False)):
+        assert (placement._place_sm100_f16(spec.capabilities, facts, knobs) == placement.LEAD) == leads, knobs
 
 
 @pytest.mark.host_only(100)

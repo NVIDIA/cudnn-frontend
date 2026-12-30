@@ -1692,7 +1692,7 @@ def _d128_live_columns(s_q: int, group: int, device_cc) -> int:
 
 
 def _single_q_packs_whole(facts) -> bool:
-    return decode_tile_packs_whole(facts.b, facts.h_kv, facts.window_left is not None, facts.device_sm_count or 0)
+    return decode_tile_packs_whole(facts.b, facts.h_kv, facts.window_left is not None, facts.device_sm_count or 0, facts.s_q, facts.d_qk, facts.h_q)
 
 
 def pack_gqa_partial(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> bool:
@@ -4856,6 +4856,9 @@ def _sm107_half_specs():
                 score_sum_exp=name == _sm107_small_half.MULTI_Q,
                 score_stats_d_shapes=base.score_stats_d_shapes if name == _sm107_small_half.MULTI_Q else None,
                 split_kv_supported=name != _sm107_small_half.BATCH_PAIR,
+                # The native multi-Q and D256 lookahead bodies derive a device-resident attn_scale's sign per role; the shared SM100
+                # single-Q and D256 lookahead bodies read one at any sign too.
+                device_scale=name in (_sm107_small_half.MULTI_Q, _sm107_mid_half.LOOKAHEAD, _sm107_shared_half.SINGLE_Q, _sm107_shared_half.LOOKAHEAD),
                 **({"d_pad_multiple": 8, "d_envelope_floors": ()} if name in body_shapes else {}),
             ),
             partial(
@@ -4900,6 +4903,7 @@ def _sm107_bi_spec():
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
         key_mask=True,
         key_mask_thd=True,
         # The TMA-LDG warp gathers pages below one TMA box with cp.async (D64 / D128, FP16 / BF16 K/V).
@@ -4943,6 +4947,7 @@ def _sm107_bi_lookahead_spec():
         score_sum_exp=False,
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
         mixed_fp8_kv_d_shapes=sm100.mixed_fp8_kv_d_shapes,
         kv_descales=frozenset({"tensor"}),  # per-(token, KV head) scales at D256 stay SM100 / SM103
         # The SM107 row serves D256 key_mask on its swap-AB decode placement only.
@@ -6994,6 +6999,9 @@ def lower_dsl_prefill(
             # whether the split's partials are reduced inside the launch (one launch) or by the separate pass
             cluster_reduce=bool(getattr(api, "_cluster_combine", False)),
         )
+        if hasattr(selected_kernel, "persist"):
+            # a selection that chooses persistent CTAs (the FP8 swap-AB 64-row body): whether the compiled kernel has them
+            implementation_config["persistent"] = bool(getattr(params, "decode_persist", 0))
         # A kernel whose in-launch reduction is the plan's CLUSTER_K_REDUCE knob must have compiled the selected form.
         reduce_by_knob = bool(getattr(kernel_module, "CLUSTER_COMBINE_BY_KNOB", False))
         if (
@@ -7007,6 +7015,7 @@ def lower_dsl_prefill(
             or (not getattr(params, "runtime_split", False) and params.split_kv != knobs.split_kv)
             or bool(params.pack_gqa) != bool(knobs.pack_gqa)
             or (reduce_by_knob and implementation_config["cluster_reduce"] != bool(knobs.cluster_reduce))
+            or implementation_config.get("persistent", False) != bool(getattr(selected_kernel, "persist", False))
         ):
             raise RuntimeError(f"{spec.name}: compiled implementation disagrees with the selected configuration: {implementation_config}")
 

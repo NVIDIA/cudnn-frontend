@@ -4,6 +4,7 @@
 """Forward-only routed experts. The rollout API has no gradient entry."""
 
 import functools
+import inspect
 import re
 import warnings
 from pathlib import Path
@@ -192,6 +193,101 @@ def test_flashinfer_layer_parity(recipe):
             small_input = xq[:3] if sf is None else (xq[:3], sf[:3])
             sub = forward(recipe)(small_input, w, routing_logits=logits[:3], top_k=2)
             assert_bitwise(sub, {"output": ref[:3]}, "decode logits")
+
+
+CHECKPOINT_RECIPES = ("fp8_per_tensor", "nvfp4", "nvfp4_static", "mxfp4", "mxfp4_mxfp8")
+
+
+def checkpoint_args(recipe, weights, *, prepared=False):
+    kw = dict(recipe=recipe.removesuffix("_static"), batch_invariant=True, checkpoint_layout="prepared" if prepared else "linear")
+    if recipe == "fp8_per_tensor":
+        kw.update(weight_scales=(weights.s_w1, weights.s_w2), input_scales=(weights.s_x, weights.s_inter))
+        if prepared:
+            kw.update(hidden_states_scale_global=weights.m_x, intermediate_scale_global=weights.m_inter)
+    if recipe.startswith("nvfp4"):
+        kw.update(weight_scales=(weights.w1_alpha, weights.w2_alpha))
+    if recipe == "nvfp4_static":
+        kw.update(intermediate="static", intermediate_scales=weights.gs2)
+        if prepared:
+            kw.update(intermediate_scales_inv=weights.inv2)
+    if prepared:
+        if recipe == "fp8_per_tensor":
+            return dict(kw, fc1=weights.w1q, fc2=weights.w2q)
+        return dict(kw, fc1=weights.w1, fc2=weights.w2, block_scales=(weights.w1_sf, weights.w2_sf))
+    return dict(kw, gate_first=True, **weights.restore_weights(gate_first=True))
+
+
+def tensor_fields(view):
+    return {k: v for k, v in view.items() if isinstance(v, torch.Tensor)}
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("recipe", CHECKPOINT_RECIPES)
+def test_checkpoint_reload(recipe):
+    x, w1, w2, ids, scores = make_inputs()
+    reference = prepare(recipe, w1, w2)
+    load = cudnn.ops.moe_prepare_weights
+    kw = checkpoint_args(recipe, reference)
+    pack = load(**kw)
+    fields = tensor_fields(pack.view())
+    assert_bitwise(fields, {k: reference.view()[k] for k in fields}, "repacked weights")
+    inp = (x.float() * 2).to(torch.float8_e4m3fn) if recipe == "fp8_per_tensor" else x
+    fn = forward(recipe)
+    expected = fn(inp, reference, ids, scores)
+    assert_bitwise(assert_replays(lambda: fn(inp, pack, ids, scores), repeats=4), expected, "checkpoint forward")
+    idx = [136, 0, 7, 0]
+    sub = inp.view(torch.uint8)[idx].view(inp.dtype)
+    assert_bitwise(fn(sub, pack, ids[idx], scores[idx]), {"output": expected["output"][idx]}, "checkpoint subset")
+
+    # Reuse the prepared buffers without reading a scale back to the host.
+    mode = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        shared = load(**checkpoint_args(recipe, pack, prepared=True))
+    finally:
+        torch.cuda.set_sync_debug_mode(mode)
+    for k, t in fields.items():
+        assert shared.view()[k].data_ptr() == t.data_ptr()
+
+    # Scale destinations must be refreshed, even if the caller retained the old pack.
+    for k, t in fields.items():
+        if t.ndim < 3:
+            t.zero_()
+    updated = load(**kw, inplace=True, out=pack)
+    for k, t in fields.items():
+        if t.ndim < 3:
+            assert updated.view()[k].data_ptr() == t.data_ptr()
+    assert_bitwise(tensor_fields(updated.view()), {k: reference.view()[k] for k in fields}, "reload")
+    assert_bitwise(fn(inp, updated, ids, scores), expected, "reload forward")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("recipe", CHECKPOINT_RECIPES)
+def test_checkpoint_flashinfer_parity(recipe):
+    fi = pytest.importorskip("flashinfer.fused_moe")
+    fp8 = recipe == "fp8_per_tensor"
+    backend = getattr(fi, "BatchInvariantFp8PerTensorConfig" if fp8 else "BatchInvariantFp4Config", None)
+    if not hasattr(backend, "prepare_quantized_weights"):
+        pytest.skip("requires FlashInfer prequantized weight support")
+    if "gate_first" not in inspect.signature(backend.prepare_quantized_weights).parameters:
+        pytest.skip("requires FlashInfer weight lifecycle support")
+    _, w1, w2, _, _ = make_inputs()
+    kw = checkpoint_args(recipe, prepare(recipe, w1, w2))
+    pack = cudnn.ops.moe_prepare_weights(**kw)
+    args = dict(gate_first=True, activation=fi.SwiGLU())
+    if fp8:
+        s1, s2 = kw["weight_scales"]
+        args.update(w1_input_scale=kw["input_scales"][0], w2_input_scale=kw["input_scales"][1])
+    else:
+        s1, s2 = kw["block_scales"]
+        fmt = fi.QuantFormat.NVFP4 if recipe.startswith("nvfp4") else fi.QuantFormat.MXFP4
+        args.update(quant=fi.QuantConfig(weight=fmt, activation=fi.QuantFormat.MXFP8 if recipe == "mxfp4_mxfp8" else fmt))
+        if recipe.startswith("nvfp4"):
+            args.update(w1_global_scale=kw["weight_scales"][0], w2_global_scale=kw["weight_scales"][1])
+        if recipe == "nvfp4_static":
+            args.update(intermediate="static", intermediate_scales=kw["intermediate_scales"])
+    view = backend.prepare_quantized_weights(kw["fc1"], s1, kw["fc2"], s2, **args)
+    assert_bitwise(tensor_fields(pack.view()), tensor_fields(view), recipe)
 
 
 @pytest.mark.L0
@@ -674,6 +770,19 @@ def test_current_stream_and_cuda_graph(recipe):
                     torch.cuda.set_sync_debug_mode(prev_mode)
             graph.replay()
             assert_bitwise(output, ref, "capture")
+            if recipe in CHECKPOINT_RECIPES:
+                # A graph keeps the addresses captured for the first set of experts.
+                # Refill those same addresses from a different checkpoint before replay.
+                other = prepare(recipe, w1.flip(0), w2.flip(0))
+                kw = checkpoint_args(recipe, other)
+                dst = checkpoint_args(recipe, w, prepared=True)
+                for key in ("fc1", "fc2"):
+                    kw[key] = dst[key].copy_(kw[key])
+                cudnn.ops.moe_prepare_weights(**kw, inplace=True, out=w)
+                graph.replay()
+                expected = fn(inp, other, ids, scales)
+                assert not torch.equal(expected["output"], ref["output"])
+                assert_bitwise(output, expected, "graph after reloading experts")
             scales.zero_()
             graph.replay()
             assert torch.count_nonzero(output["output"]).item() == 0

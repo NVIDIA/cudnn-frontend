@@ -22,7 +22,7 @@ import torch
 from cutlass import BFloat16, Float32, Int32, Int64
 
 from cudnn._cutlass_compat import SmemAllocator
-from cudnn.frost.compiled_cache import compile_cached
+from cudnn.frost.compiled_cache import _lookup_memo, compile_cached
 from cudnn.frost.device import device_context, resolve_device
 from cudnn.frost.tile_dsl.consume import consumed_zero, release_zero
 from cudnn.quantize.batch_invariant.blocks import compile_options
@@ -1164,14 +1164,19 @@ def _fake(dtype, ndim: int, align: int):
 
 def _compiled(kind: str, device_index: int, cu_i64: bool = False, prefix_i64: bool = False):
     """``kind`` is ``step``, ``span`` or ``stash``; cached through ``compile_cached`` per device and metadata width."""
-    stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     options = compile_options(device_index)
-    i32 = lambda: _fake(Int32, 1, 4)  # noqa: E731
-    i64 = lambda: _fake(Int64, 1, 8)  # noqa: E731
-    row = lambda: _fake(BFloat16, 3, 16)  # noqa: E731
-    gate = lambda: _fake(Float32, 2, 4)  # noqa: E731
-
+    suffix = f"{kind}_{'i64' if cu_i64 else 'i32'}_{'i64' if prefix_i64 else 'i32'}" if kind == "span" else kind
+    cache_key = f"{MODULE}_v6_{suffix}"
+    symbol = f"{MODULE}_{suffix}"
+    _, cached = _lookup_memo(cache_key, symbol, options, device_index=device_index)
+    if cached is not None:
+        return cached
     with device_context(device_index):
+        stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+        i32 = lambda: _fake(Int32, 1, 4)  # noqa: E731
+        i64 = lambda: _fake(Int64, 1, 8)  # noqa: E731
+        row = lambda: _fake(BFloat16, 3, 16)  # noqa: E731
+        gate = lambda: _fake(Float32, 2, 4)  # noqa: E731
         if kind == "stash":
             return compile_cached(
                 _launch_stash,
@@ -1189,13 +1194,12 @@ def _compiled(kind: str, device_index: int, cu_i64: bool = False, prefix_i64: bo
                 gate(),
                 gate(),
                 stream,
-                cache_key=f"{MODULE}_v6_stash",
-                symbol=f"{MODULE}_stash",
+                cache_key=cache_key,
+                symbol=symbol,
                 options=options,
             )
         cu_fk = i64 if cu_i64 else i32
         pre_fk = i64 if prefix_i64 else i32
-        suffix = f"{kind}_{'i64' if cu_i64 else 'i32'}_{'i64' if prefix_i64 else 'i32'}" if kind == "span" else kind
         return compile_cached(
             _launch_step,
             row(),
@@ -1223,8 +1227,8 @@ def _compiled(kind: str, device_index: int, cu_i64: bool = False, prefix_i64: bo
             cu_i64,
             prefix_i64,
             stream,
-            cache_key=f"{MODULE}_v6_{suffix}",
-            symbol=f"{MODULE}_{suffix}",
+            cache_key=cache_key,
+            symbol=symbol,
             options=options,
         )
 
@@ -1235,7 +1239,7 @@ def _kernel(kind: str, device: torch.device, cu_i64: bool = False, prefix_i64: b
 
 def _call(fn, device: torch.device, *args) -> None:
     try:
-        with torch.cuda.device(device):
+        with torch.cuda.device(device.index):
             fn(*args)
     except ValueError as e:
         raise RuntimeError(str(e)) from e

@@ -2254,7 +2254,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             return False
         if 128 % (h_q // h_kv) == 0:
             return False
-        return not decode_tile_packs_whole(b, h_kv, self.window_left is not None, _device_sm_count(self.q_desc.device))
+        s_q, d_qk = int(self.q_desc.shape[2]), int(self.q_desc.shape[3])
+        return not decode_tile_packs_whole(b, h_kv, self.window_left is not None, _device_sm_count(self.q_desc.device), s_q, d_qk, h_q)
 
     def _effective_tile_n(self) -> int:
         """The KV tile width this plan renders: the request, else -- on the Rubin small tiles -- the heuristics' measured pick

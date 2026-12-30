@@ -25,78 +25,15 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.metadata
 import json
-import math
 import os
 from pathlib import Path
-import platform
 import statistics
-import subprocess
 import time
 import warnings
 
 
-def positive(value):
-    value = int(value)
-    if value < 1:
-        raise argparse.ArgumentTypeError("must be positive")
-    return value
-
-
-def summary(values):
-    if not values or any(not math.isfinite(value) or value <= 0 for value in values):
-        raise ValueError("timings and speedups must be finite and positive")
-    return {"median": statistics.median(values), "min": min(values), "geomean": math.exp(statistics.mean(math.log(value) for value in values))}
-
-
-def write_json(path, value):
-    encoded = json.dumps(value, indent=2, allow_nan=False) + "\n"
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(encoded)
-    temporary.replace(path)
-
-
-def provenance(cudnn, torch):
-    root = Path(__file__).resolve().parents[3]
-    if Path(cudnn.__file__).resolve() != root / "python/cudnn/__init__.py":
-        raise RuntimeError("benchmark must use the cudnn package installed from this source checkout")
-    distributions = {}
-    for distribution in importlib.metadata.distributions():
-        name = distribution.metadata.get("Name", "")
-        if name.lower().startswith("nvidia-cutlass-dsl"):
-            distributions[name] = distribution.version
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    import cutlass
-
-    return {
-        "host": platform.node(),
-        "gpu": props.name,
-        "compute_capability": [props.major, props.minor],
-        "sm_count": props.multi_processor_count,
-        "torch": torch.__version__,
-        "torch_cuda": torch.version.cuda,
-        "cudnn": cudnn.backend_version(),
-        "cudnn_module": str(Path(cudnn.__file__).resolve()),
-        "dsl_distributions": distributions,
-        "cutlass_module": str(Path(cutlass.__file__).resolve()),
-        "dsl_cuda_version": str(cutlass.CUDA_VERSION),
-        "nvcc_version": subprocess.check_output(["nvcc", "--version"], text=True).strip(),
-        "loaded_cuda_libraries": sorted(
-            {
-                line.split()[-1]
-                for line in Path("/proc/self/maps").read_text().splitlines()
-                if "/" in line and any(name in line for name in ("libcudnn", "libcuda", "libcudart"))
-            }
-        ),
-        "source_revision": subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip(),
-        "source_diff_sha256": hashlib.sha256(subprocess.check_output(["git", "-C", str(root), "diff", "HEAD", "--", "python/cudnn"])).hexdigest(),
-        "benchmark_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-        "native_extensions": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in (root / "python/cudnn").glob("*.so")},
-        "gpu_driver_and_clocks": subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=uuid,name,driver_version,clocks.sm,clocks.mem,power.limit,power.draw", "--format=csv,noheader"], text=True
-        ).strip(),
-    }
+from benchmark_utils import positive, provenance, summary, write_json
 
 
 def measure_captured(arms, execute, handle, x, reference, args, cudnn, torch):
@@ -316,7 +253,7 @@ def main():
         cases = [case for case in cases if case["id"] == args.case]
         if not cases:
             parser.error("unknown case")
-    before = provenance(cudnn, torch)
+    before = provenance(cudnn, torch, benchmark_path=__file__)
     result = dict(
         complete=False,
         provenance=before,
@@ -329,7 +266,7 @@ def main():
         result["cases"].append(measure_case(case, args, cudnn, torch))
         write_json(args.output, result)
         print(case["id"], result["cases"][-1]["automatic_speedup"], result["cases"][-1]["depthwise_speedup"], flush=True)
-    after = provenance(cudnn, torch)
+    after = provenance(cudnn, torch, benchmark_path=__file__)
     for key in ("source_revision", "source_diff_sha256", "benchmark_sha256", "cudnn_module", "dsl_distributions", "native_extensions"):
         if before[key] != after[key]:
             raise RuntimeError(f"provenance changed during measurement: {key}")

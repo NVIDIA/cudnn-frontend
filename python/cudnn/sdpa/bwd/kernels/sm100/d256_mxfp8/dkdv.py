@@ -3870,14 +3870,15 @@ class BlackwellFmhaBackwardDKDV256:
                     (tTR_rVDO[i], tTR_rVDO[i + 1]),
                     (tTR_rKQ[i], tTR_rKQ[i + 1]),
                 )
-                tTR_rVDO[i], tTR_rVDO[i + 1] = cute.arch.mul_packed_f32x2(
-                    (tTR_rVDO[i], tTR_rVDO[i + 1]),
-                    (dS_mul, dS_mul),
-                )
+                # amax_dP (per-tensor only) is max|dS| before scale_dP: taken ahead of dS_mul, so scale_dP = 0 stays defined.
                 if cutlass.const_expr(amax_dP is not None):
                     dS_amax = cute.arch.fmax(
                         dS_amax, cute.arch.fmax(cute.arch.fmax(tTR_rVDO[i], -tTR_rVDO[i]), cute.arch.fmax(tTR_rVDO[i + 1], -tTR_rVDO[i + 1]))
                     )
+                tTR_rVDO[i], tTR_rVDO[i + 1] = cute.arch.mul_packed_f32x2(
+                    (tTR_rVDO[i], tTR_rVDO[i + 1]),
+                    (dS_mul, dS_mul),
+                )
 
             tTR_rdPT_scaled = cute.make_rmem_tensor_like(tTR_rVDO)
             tTR_rdPT_scaled.store(tTR_rVDO.load())
@@ -3954,7 +3955,7 @@ class BlackwellFmhaBackwardDKDV256:
             if iter_index == iter_end:
                 iter_index = iter_start
         if cutlass.const_expr(amax_dP is not None):
-            _fold_amax(dS_amax / pt[8], amax_dP)
+            _fold_amax(dS_amax * cute.arch.fmax(scale_softmax, -scale_softmax), amax_dP)
 
     @cute.jit
     def zero_epilogue(self, blk_coord, blk_offset, problem_shape, dK: cute.Tensor, dV: cute.Tensor):
