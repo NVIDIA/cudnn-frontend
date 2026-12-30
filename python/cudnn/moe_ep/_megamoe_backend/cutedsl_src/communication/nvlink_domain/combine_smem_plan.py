@@ -13,18 +13,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Tuple
 
-from ......communication.nvlink_domain.combine_push.plan import PushRingPlan
-from ......helpers.utils import round_up
+from .combine_push.plan import PushRingPlan
+from ...helpers.utils import round_up
 
 
-def mbarrier_free_span(smem_workspace) -> Tuple[int, int]:
+def mbarrier_free_span(*workspaces) -> Tuple[int, int]:
     """Largest ``[lo, hi)`` byte span of a finalized ``SmemWorkspace`` that no mbarrier region overlaps (``lo`` aligned
     to ``PushRingPlan.SPAN_ALIGN``)."""
     align = PushRingPlan.SPAN_ALIGN
-    total = int(smem_workspace.total_bytes)
+    total = max(int(workspace.total_bytes) for workspace in workspaces)
     blocked = sorted(
-        (smem_workspace.offset(r.name), smem_workspace.offset(r.name) + r.nbytes)
-        for r in smem_workspace.regions() if r.kind == "mbarrier"
+        (workspace.offset(region.name), workspace.offset(region.name) + region.nbytes)
+        for workspace in workspaces
+        for region in workspace.regions()
+        if region.kind == "mbarrier"
     )
     best, cursor = (0, 0), 0
     for lo, hi in blocked + [(total, total)]:

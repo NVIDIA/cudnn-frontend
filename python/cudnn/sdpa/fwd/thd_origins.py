@@ -50,7 +50,9 @@ def descriptor_bytes(batch):
 
 
 def compact_word_offset(batch):
-    """Byte offset, from the map storage base, of the INT64 word that setup
-    sets to one when every live origin equals its compact prefix and the load
-    ports therefore use single maps."""
+    """Byte offset from the map storage base of the INT64 load-map flag.
+
+    One selects a single map per load port. Zero selects sequence-local maps,
+    which can be required even for compact origins to isolate adjacent values.
+    """
     return 4 * (batch + 1) * 128 + 5 * batch * 8

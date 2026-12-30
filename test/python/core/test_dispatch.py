@@ -2190,11 +2190,14 @@ def test_behavior_notes_follow_plan_configuration_and_selection(monkeypatch):
         pytest.param([(7, "B"), (9, "A")], 7, id="first-B-entry"),
         pytest.param([(1, None), (5, "FALLBACK")], None, id="no-A-or-B-entry"),
         pytest.param([], None, id="no-backend-plan"),
+        pytest.param([(9, "A", True), (8, "A")], 8, id="first-A-entry-barred"),
+        pytest.param([(9, "A", True), (7, "B", True)], None, id="every-A-and-B-entry-barred"),
     ],
 )
 def test_rank_hands_the_backend_lead_engine_to_a_family_that_declares_it(monkeypatch, entries, want):
-    """``rank`` gives a family whose facts declare ``backend_lead_engine`` the engine of the backend's first mode-A / B entry:
-    a mode-less delegate and FALLBACK entries never count, and no such entry is None (the placement keys on it)."""
+    """``rank`` gives a family whose facts declare ``backend_lead_engine`` the engine of the backend's first mode-A / B entry
+    that no filter bars: a mode-less delegate, FALLBACK and barred entries never count, and no such entry is None (the
+    placement keys on it)."""
     from dataclasses import dataclass
     from typing import Optional
 
@@ -2216,14 +2219,70 @@ def test_rank_hands_the_backend_lead_engine_to_a_family_that_declares_it(monkeyp
         def _facts_for(self, analyzer):
             return analyzer(self)
 
+        def _backend_entry_barred(self, cfg):
+            return cfg.cpp_index in barred
+
     family = object()
     monkeypatch.setattr(manifest, "family_for", lambda graph: family)
     monkeypatch.setattr(manifest, "resolve_heuristics", lambda fam: hook)
     monkeypatch.setattr(manifest, "resolve_analyzer", lambda fam: lambda graph: Facts())
     modes = {"A": cudnn.heur_mode.A, "B": cudnn.heur_mode.B, "FALLBACK": cudnn.heur_mode.FALLBACK, None: None}
-    plans = [PlanConfig(e, None, cpp_index=i, mode=modes[m]) for i, (e, m) in enumerate(entries)]
+    plans = [PlanConfig(e[0], None, cpp_index=i, mode=modes[e[1]]) for i, e in enumerate(entries)]
+    barred = {i for i, e in enumerate(entries) if e[2:] == (True,)}
     heuristics.rank(Graph(), [], plans, [cudnn.heur_mode.A, cudnn.heur_mode.B, cudnn.heur_mode.FALLBACK])
     assert seen and set(seen) == {want}, seen
+
+
+@pytest.mark.L0
+def test_backend_lead_engine_skips_an_entry_deselected_before_planning(monkeypatch):
+    """A restricted offer: ``deselect_engines()`` before planning bars the backend's first entry, so the lead engine a family
+    places against is the first entry that can still run, not the one the backend ranked first."""
+    from dataclasses import dataclass
+    from typing import Optional
+
+    import cudnn
+    from cudnn.engines import heuristics, manifest
+
+    def graph():
+        half, fp32 = cudnn.data_type.HALF, cudnn.data_type.FLOAT
+        g = pygraph(io_data_type=half, intermediate_data_type=fp32, compute_data_type=fp32)
+        a, b = (g.tensor(dim=[1, 64, 64], stride=[4096, 64, 1], data_type=half) for _ in range(2))
+        g.matmul(a, b).set_output(True).set_data_type(half)
+        return g
+
+    probe = graph()
+    lead = [c for c in probe.backend_plan_entries() if c.mode in (cudnn.heur_mode.A, cudnn.heur_mode.B)]
+    if not lead:
+        pytest.skip("the backend offers no mode-A / B plan for the probe matmul")
+    name = f"eng{lead[0].engine_id}_"  # every configuration of the backend's lead engine
+    names = [probe._lowered_graph.get_plan_name_at_index(c.cpp_index) for c in lead]
+    want = next((c.engine_id for c, n in zip(lead, names) if name not in n), None)
+    if want is None or want == lead[0].engine_id:
+        pytest.skip("the backend ranks a single engine in modes A / B for the probe matmul")
+
+    @dataclass(frozen=True)
+    class Facts:
+        backend_lead_engine: Optional[int] = None
+
+    seen = []
+
+    def hook(kind, facts, offered):
+        seen.append(facts.backend_lead_engine)
+        return []
+
+    unfiltered, restricted = graph(), graph()
+    restricted.deselect_engines([name])
+    entries = {g: g.backend_plan_entries() for g in (unfiltered, restricted)}  # the backend's answer, before the stub family
+    family = object()
+    monkeypatch.setattr(manifest, "family_for", lambda g: family)
+    monkeypatch.setattr(manifest, "resolve_heuristics", lambda fam: hook)
+    monkeypatch.setattr(manifest, "resolve_analyzer", lambda fam: lambda g: Facts())
+    modes = [cudnn.heur_mode.A, cudnn.heur_mode.B]
+    heuristics.rank(unfiltered, [], entries[unfiltered], modes)
+    assert set(seen) == {lead[0].engine_id}, seen
+    seen.clear()
+    heuristics.rank(restricted, [], entries[restricted], modes)
+    assert set(seen) == {want}, (name, names, seen)
 
 
 # ---------------------------------------------------------------------------

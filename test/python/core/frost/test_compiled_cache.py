@@ -834,6 +834,25 @@ def test_manifest_separates_bound_compiler_and_arch_override(monkeypatch, tmp_pa
 
 
 @pytest.mark.cpu_only_test
+def test_early_memo_lookup_preserves_scoped_and_live_device(monkeypatch):
+    from cudnn.frost import device
+
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
+    monkeypatch.setattr(cc, "_compile_persistent", lambda *a, **k: object())
+    monkeypatch.setattr(device, "ambient_device", lambda: 1)
+    args = ("scoped-kernel", "kernel", "--enable-tvm-ffi")
+    with device.build_device(0):
+        compiled = cc.compile_cached(lambda: None, cache_key=args[0], options=args[2])
+        assert cc._lookup_memo(*args, device_index=1)[1] is compiled
+        assert cc._lookup_memo(*args, device_index=0)[1] is None
+        assert cc._lookup_memo(*args, portable=True, device_index=1)[1] is None
+        with monkeypatch.context() as env:
+            env.setenv("CUTE_DSL_ARCH", "another-target")
+            assert cc._lookup_memo(*args, device_index=1)[1] is None
+    assert cc._lookup_memo(*args, device_index=1)[1] is None
+
+
+@pytest.mark.cpu_only_test
 def test_in_process_memo_separates_forced_architecture(monkeypatch):
     monkeypatch.setattr(cc, "_compile_persistent", lambda *a, **k: object())
     monkeypatch.setattr(cc, "_record", lambda *a, **k: None)

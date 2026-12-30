@@ -104,6 +104,8 @@ def test_entries_are_well_formed_and_name_known_rows():
                     "gqa_untimed",
                     "gqa_xwide",
                     "gqa_thd",
+                    "gqa_swap_ab",
+                    "gqa_swap_ab16",
                 )
                 or _SM120_PLAN_GROUP.fullmatch(group)
             )
@@ -127,12 +129,30 @@ def test_entries_are_well_formed_and_name_known_rows():
         assert group != "gqa_thd" or (row, phase, layout) == ("sdpa_fwd_prefill_sm100", "q1", "paged"), key
         assert group != "gqa_long_cache" or (row, heads, layout, mask, kv_off_tile) == ("sdpa_fwd_prefill_sm100", (192, 128), "dense", "window", False), key
         assert isinstance(kv_off_tile, bool)
-        assert entry.direction in ("always", "never", "ge", "le") and entry.study
-        assert (entry.log2_work is None) == (entry.direction in ("always", "never"))
+        assert entry.direction in ("always", "never", "ge", "le", "tree") and entry.study
+        assert (entry.log2_work is None) == (entry.direction in ("always", "never", "tree"))
+        assert (entry.tree is not None) == (entry.direction == "tree") and _tree_leaves(entry.tree) <= 16, key
         assert entry.feature in pt.FEATURES
         assert entry.also is None or (
             entry.direction in ("ge", "le") and entry.also[0] in ("ge", "le") and isinstance(entry.also[1], float) and entry.also[2] in pt.FEATURES
         ), key
+
+
+def _tree_leaves(node) -> int:
+    """Verdict leaves; a None leaf (no verdict) does not count."""
+    if node is None or isinstance(node, bool):
+        return int(node is not None)
+    feature, threshold, low, high = node
+    assert feature in pt.FEATURES and isinstance(threshold, float), node
+    return _tree_leaves(low) + _tree_leaves(high)
+
+
+@pytest.mark.L0
+def test_tree_entry_takes_the_low_branch_at_its_threshold():
+    facts = _facts()
+    kv, q = pt.FEATURES["kv"](facts), pt.FEATURES["q"](facts)
+    assert pt._answer(pt.Entry("tree", None, "synthetic", tree=("kv", float(kv), ("q", float(q), True, False), False)), facts) is True
+    assert pt._answer(pt.Entry("tree", None, "synthetic", tree=("kv", float(kv) - 1.0, True, False)), facts) is False
 
 
 @pytest.mark.L0
@@ -269,6 +289,10 @@ def test_kv_off_the_tile_is_its_own_class_with_its_own_entry():
         if key[8] == "gqa_long_cache":
             # Keyed on the tile only: off it the graph keeps `gqa`, whose off-tile entry answers every cache length.
             assert key[-1] is False and key[:8] + ("gqa", True) in pt.TABLE, key
+            continue
+        if key[8] == "gqa_swap_ab16":
+            # Keyed off the tile only: on it the graph keeps `gqa`, whose on-tile entry answers it.
+            assert key[-1] is True and key[:8] + ("gqa", False) in pt.TABLE, key
             continue
         twin = key[:-1] + (not key[-1],)
         assert twin in pt.TABLE or twin in pt.HAND_RULE_SIDES, key
@@ -911,3 +935,29 @@ def test_transfer_drift_counts_a_borrower_lost_only_when_it_resolves_to_no_entry
         assert {k for k, _, _ in changed} == set(before) and not td.lost(changed, pt)
     else:
         assert td.lost(changed, pt) == changed
+
+
+@pytest.mark.L0
+def test_window_decode_swap_ab_class_answers_both_dtypes_and_only_swap_ab_graphs():
+    decode = dict(b=16, h_q=32, h_kv=8, d_qk=128, d_v=128, s_kv=4096, window_left=511, causal=True, bottom_right=True, page_size=16)
+    bf16, f16 = _facts(**decode), _facts(dtype=cudnn.data_type.HALF, **decode)
+    key = pt.class_key(ROW, bf16)
+    assert key[8] == "gqa_swap_ab" and pt.class_key(ROW, f16)[8] == "gqa_swap_ab"
+    assert pt.matched_entry(ROW, bf16) is pt.TABLE[key] and pt.matched_entry(ROW, f16) is pt.TABLE[key]
+    # A THD Q never runs the swap-AB tile, so it keeps the single-Q family's key.
+    thd = _facts(**{**decode, "b": 4, "thd": True, "max_total_seq_len_q": 4})
+    assert pt.class_key(ROW, thd)[8] != "gqa_swap_ab"
+
+
+@pytest.mark.L0
+def test_window_decode_g16_keys_its_sixteen_row_swap_ab_body_off_the_kv_tile_only():
+    """G = 16 runs the swap-AB tile's sixteen-row body: off the 128-key tile it keys its own class (both dtypes); on the tile, and at
+    the neighbouring groups, the single-Q class keeps it."""
+    decode = dict(b=96, h_q=176, h_kv=11, d_qk=128, d_v=128, s_kv=32832, window_left=199, causal=True, bottom_right=True, page_size=16)
+    bf16, f16 = _facts(**decode), _facts(dtype=cudnn.data_type.HALF, **decode)
+    key = pt.class_key(ROW, bf16)
+    assert key[8:] == ("gqa_swap_ab16", True) and pt.class_key(ROW, f16)[8:] == ("gqa_swap_ab16", True)
+    assert pt.matched_entry(ROW, bf16) is pt.TABLE[key] and pt.matched_entry(ROW, f16) is pt.TABLE[key]
+    assert pt.class_key(ROW, _facts(**{**decode, "s_kv": 32768}))[8:] == ("gqa", False)
+    for h_q in (165, 187):  # G = 15 and 17 run the single-Q tile
+        assert pt.class_key(ROW, _facts(**{**decode, "h_q": h_q}))[8] == "gqa"

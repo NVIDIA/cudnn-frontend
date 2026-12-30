@@ -72,8 +72,8 @@ _OUT = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
 _DTYPE_OF = {v: k for k, v in _OUT.items()}
 
 
-def interleave_fc1(w1: torch.Tensor) -> torch.Tensor:
-    """FlashInfer's canonical ``fc1 [E, 2I, H]`` (up rows first, then gate rows) -> the GEMM1 weight with gate and up
+def interleave_fc1(w1: torch.Tensor, *, gate_first: bool = False) -> torch.Tensor:
+    """FlashInfer's canonical ``fc1 [E, 2I, H]`` (up rows first by default) -> the GEMM1 weight with gate and up
     interleaved in groups of ``GROUP`` rows (``u_0..u_7, g_0..g_7, u_8..``), so the two accumulators of one SwiGLU term
     sit in one thread's fragment. A row permutation: no arithmetic."""
     from cudnn.moe.batch_invariant.blocks.epilogue import GROUP
@@ -82,7 +82,7 @@ def interleave_fc1(w1: torch.Tensor) -> torch.Tensor:
     I = N2 // 2
     if N2 % (2 * GROUP):
         raise ValueError(f"intermediate size {I} must be a multiple of {GROUP}")
-    up, gate = w1[:, :I], w1[:, I:]
+    up, gate = (w1[:, I:], w1[:, :I]) if gate_first else (w1[:, :I], w1[:, I:])
     return (
         torch.stack(
             [
