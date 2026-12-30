@@ -416,7 +416,7 @@ def test_native_trained_call_keeps_native_forward_when_se_declines():
 
 @pytest.mark.parametrize("case", ["fp16", "width-three"])
 def test_training_uses_se_only_where_native_declines(case):
-    from cudnn.ops import causal_conv1d
+    from cudnn.ops.causal_conv1d import causal_conv1d
 
     semantic = _semantic()
     generator = torch.Generator(device="cuda").manual_seed(20261217)

@@ -529,7 +529,7 @@ def test_public_causal_conv1d_deterministic_with_bias_dense_and_packed(packed):
     if not is_functional_arch(capability):
         pytest.skip(f"unsupported compute capability {capability}")
 
-    from cudnn.ops.causal_conv1d import causal_conv1d, causal_conv1d_is_supported
+    from cudnn.ops.causal_conv1d import _get_causal_conv1d_last_route, causal_conv1d, causal_conv1d_is_supported
 
     generator = torch.Generator(device="cuda").manual_seed(20260913 + int(packed))
     batch, tokens, channels = (1, 512, 256) if packed else (2, 512, 256)
@@ -550,6 +550,7 @@ def test_public_causal_conv1d_deterministic_with_bias_dense_and_packed(packed):
             w = w_data.clone().requires_grad_()
             b = b_data.clone().requires_grad_()
             y = causal_conv1d(x.transpose(1, 2), w, b, activation="silu", cu_seqlens=cu_seqlens)
+            assert _get_causal_conv1d_last_route() in ("native-autograd", "se-forward-native-backward")
             y.backward(dy_bdt)
             return x.grad, w.grad, b.grad
 
