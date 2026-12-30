@@ -175,8 +175,9 @@ def test_a_trail_only_row_leads_where_a_generated_entry_says_so(monkeypatch, ent
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("dims", [(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)], ids=lambda d: f"d{d[0]}x{d[1]}")
 def test_dense_override_graphs_put_every_frost_plan_ahead_of_the_backend(monkeypatch, cc, dims):
-    """Correctness, not timing: on these parts every FROST plan of a dense causal override-enabled half graph, the
-    trail-only rows included, ranks ahead of the backend's block, whatever a table entry or hand rule says of the shape."""
+    """A ranking hold (placement._sm100_dense_override_hold): on these parts every FROST plan of a dense causal
+    override-enabled half graph, the trail-only rows included, ranks ahead of the backend's block, whatever a table entry or
+    hand rule says of the shape."""
     from cudnn.sdpa import placement_table
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -188,7 +189,7 @@ def test_dense_override_graphs_put_every_frost_plan_ahead_of_the_backend(monkeyp
     monkeypatch.setattr(heuristics, "recommend", Mock(return_value=ours))
     assert heuristics.propose("A", facts, _OFFERED) == ours + [BACKEND]
     for outside in (dict(shape_overrides=False), dict(device_cc=(9, 0)), dict(thd=True), dict(has_paged_kv=True, page_size=16), dict(causal=False)):
-        assert not placement._backend_misreads_dense_overrides(replace(facts, **outside)), outside
+        assert not placement._sm100_dense_override_hold(replace(facts, **outside)), outside
 
 
 @pytest.mark.L0
@@ -1246,7 +1247,7 @@ def test_thd_one_row_cc103_halving_keeps_the_unsplit_verdict(d, h_q, h_kv, b, s_
 def test_cc103_short_q_halving_stays_off_a_runtime_scale(scale):
     """The cc 10.3 short-Q halving leaves a host runtime attn_scale graph on the unsplit multi-Q tile, which trails the backend
     (placement._runtime_scale_behind_backend); a float scale and a device-resident one, which leads the backend
-    (placement._device_scale_leads), halve the same launch."""
+    (placement._device_scale_guarded_lead), halve the same launch."""
     runtime = {}
     if scale != "float":
         scale_t = Mock(**{"get_data_type.return_value": cudnn.data_type.FLOAT, "get_dim.return_value": [1, 1, 1, 1]})

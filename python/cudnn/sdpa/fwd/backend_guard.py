@@ -6,7 +6,7 @@
 (``EngineFamily.backend_engine_guard``).
 
 Four documented defects.  The second (wrong single-query per-tensor FP8 output on cc 10.0 / 10.3) is described at
-``FP8_SQ1_WRONG_O_FIXED_IN`` below, the third (wrong dense shape-override output on cc 8.x) at
+``FP8_SQ1_WRONG_O_FIXED_IN`` below, the third (wrong dense shape-override output on cc 8.x, 9.0 and 10.x) at
 ``DENSE_OVERRIDE_WRONG_O_FIXED_IN``, the fourth (keys dropped by per-tensor FP8 THD one-token decode at d <= 64 on cc 10.x) at
 ``FP8_THD_SQ1_SMALL_D_WRONG_O_FIXED_IN``.  The first: on cc 10.7 the backend kills the process while planning or building a block-scale MXFP8
 (``sdpa_mxfp8``) forward graph with a single query row and no sink token.  Measured on cuDNN 9.26.0.51 and 9.27.0.28
@@ -135,16 +135,20 @@ def _fp8_thd_sq1_small_d_wrong_o(facts) -> Optional[str]:
     )
 
 
-# On cc 8.x a dense half-precision forward graph with execute-time shape overrides has a FROST plan only on the
-# K-prefetch body's head dims (engines._sm80_dense_override_decline), and the backend's engine 8 serves a run shorter
-# than the declaration wrongly: it reads the unused Q/K/V rows past the live extent and writes O over the whole
-# declaration, so a non-finite tail (a fresh torch.empty) turns live O rows into NaN. Measured on A100 and L40S with
-# declaration-sized buffers, BF16 GQA 8/2, D64 / D128, no mask and causal top-left / bottom-right, NaN tails: 9.30.0.32
-# is wrong on 48 of 60 runs below the declaration, the 9.30.0.38 release right on all 60. 9.24.0.43 and 9.29.0.40 are
-# wrong the same way on A100. cc 8.6 / 8.7 run the same engine 8 and are guarded on that ground, not measured. Every
-# 9.30.0 build reports 93000, so 9.30.0 development builds before .38 (.32 among them, still wrong) pass this bound too.
+# The backend serves a dense half-precision forward graph with execute-time shape overrides wrongly when a run is shorter
+# than the declaration: every engine reads the unused Q/K/V rows past the live extent and writes O over the whole
+# declaration, so a non-finite tail (a fresh torch.empty) turns live O rows into NaN. Finite tail values change live O
+# rows too wherever keys past the live S_kv are left visible: mask-free off the KV tile, and top-left causal with S_q >
+# S_kv on engines 9 / 10. Fixed in the 9.30.0.38 release. Measured with declaration-sized buffers, BF16 GQA 8/2, D64 /
+# D128, no mask and causal top-left / bottom-right, NaN and zero / random / large finite tails, on A100 and L40S (engine
+# 8), H100 (engines 9, 8) and B200 (engines 10, 8): 9.24.0.43, 9.29.0.40 and 9.30.0.26 are wrong, 9.30.0.38 (and
+# 9.30.0.39 on H100 / B200) right on every run and tail. cc 8.6 / 8.7 / 10.3 run the same engines and are guarded on that ground, not measured.
+# On cc 8.x the K-prefetch body serves these graphs on its head dims (engines._sm80_dense_override_decline); elsewhere
+# the graph is declined. On cc 10.x only causal graphs are guarded: FROST declines mask-free override graphs there.
+# Every 9.30.0 build reports 93000, so 9.30.0 development builds before .38 (still wrong) pass this bound too.
 DENSE_OVERRIDE_WRONG_O_FIXED_IN: Optional[int] = 93000
-DENSE_OVERRIDE_WRONG_O_DEVICES = frozenset({(8, 0), (8, 6), (8, 7), (8, 9)})
+DENSE_OVERRIDE_WRONG_O_DEVICES = frozenset({(8, 0), (8, 6), (8, 7), (8, 9), (9, 0), (10, 0), (10, 3)})
+DENSE_OVERRIDE_WRONG_O_CAUSAL_ONLY = frozenset({(10, 0), (10, 3)})
 
 
 def _dense_override_wrong_o(facts) -> Optional[str]:
@@ -152,15 +156,18 @@ def _dense_override_wrong_o(facts) -> Optional[str]:
 
     if not facts.shape_overrides or facts.device_cc not in DENSE_OVERRIDE_WRONG_O_DEVICES:
         return None
+    if facts.device_cc in DENSE_OVERRIDE_WRONG_O_CAUSAL_ONLY and not facts.causal:
+        return None
     if facts.thd or facts.padded or facts.has_paged_kv or facts.window_left is not None or facts.right_bound not in (None, 0):
         return None
     if facts.has_bias or facts.has_dropout or facts.has_alibi or facts.has_score_mod or facts.has_sink:
         return None
     if DENSE_OVERRIDE_WRONG_O_FIXED_IN is not None and cudnn.backend_version() >= DENSE_OVERRIDE_WRONG_O_FIXED_IN:
         return None
+    cc = "{}.{}".format(*facts.device_cc)
     return (
         f"cuDNN {cudnn.backend_version_string()} backend returns a wrong O for dense SDPA forward graphs with execute-time shape "
-        f"overrides on cc 8.x when a run is shorter than the declaration (engine 8 reads Q/K/V rows and writes O past the live "
+        f"overrides on cc {cc} when a run is shorter than the declaration (its engines read Q/K/V rows and write O past the live "
         f"extent; fixed in the 9.30.0.38 release): use cuDNN 9.30.0.38 or later, or build the graph at the run's shape without "
         f"overrides; the backend is not consulted for this graph"
     )
@@ -364,8 +371,10 @@ def _fp8_paged_sq1_bf16_o_engine_guard(graph, facts) -> Dict[int, str]:
 
 # The native forward engines of cc 9.0 (global id 9) and cc 10.x (10, and 18 on cc 10.7) return a non-finite O and Stats
 # for f16 / bf16 SDPA forward with attn_scale <= 0 wherever a score is masked: a causal band, or a sequence that ends
-# inside a key tile. Engine 8 serves those graphs. The scale of a tensor attn_scale is unknown while planning and is not
-# guarded.
+# inside a key tile. Engine 8 serves those graphs. A device-resident attn_scale has no value while planning, so its sign
+# is unknown and the engines are kept off every such graph (engine 10 on cc 10.0 and engine 9 on cc 9.0 were measured
+# non-finite with a device value <= 0 on 9.24.0.43 through 9.30.0.39). A pass-by-value runtime scale is checked at
+# execute (``graph_analyzer.read_runtime_scale``) and is not guarded here.
 NONPOSITIVE_SCALE_NAN_ENGINES = {(9, 0): (9,), (10, 0): (10,), (10, 3): (10,), (10, 7): (18, 10)}
 # First backend version that returns a finite O on these engines; None while no such version is known. The detector is
 # test_sdpa_backend_guard.py::test_nonpositive_scale_engine_guard_is_current.
@@ -377,18 +386,33 @@ def _nonpositive_scale_engine_guard(graph, facts) -> Dict[int, str]:
 
     if facts is None or facts.invalid is not None or facts.is_backward or facts.is_fp8 or facts.is_mxfp8:
         return {}
-    if facts.device_cc not in NONPOSITIVE_SCALE_NAN_ENGINES or facts.scale is None or facts.scale > 0:
+    if facts.device_cc not in NONPOSITIVE_SCALE_NAN_ENGINES:
         return {}
+    if facts.dynamic_scale:
+        from ..graph_analyzer import device_scale
+
+        if not device_scale(facts):
+            return {}
+        what = "a device-resident attn_scale, whose sign is unknown while planning (non-finite O at a value <= 0 where a score is masked)"
+    elif facts.scale is None or facts.scale > 0:
+        return {}
+    else:
+        what = "attn_scale <= 0 where a score is masked"
     if facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
         return {}
     if NONPOSITIVE_SCALE_NAN_FIXED_IN is not None and cudnn.backend_version() >= NONPOSITIVE_SCALE_NAN_FIXED_IN:
         return {}
     cc = "{}.{}".format(*facts.device_cc)
     return {
-        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} returns a non-finite O for SDPA forward with attn_scale <= 0 "
-        f"where a score is masked on cc {cc}; the backend's other engines serve this graph"
+        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} returns a non-finite O for SDPA forward with {what} on cc {cc}; "
+        f"the backend's other engines serve this graph"
         for engine in NONPOSITIVE_SCALE_NAN_ENGINES[facts.device_cc]
     }
+
+
+def nonpositive_scale_guarded(facts) -> bool:
+    """True while the guard above drops the backend's native engine for ``facts``; placement keys FROST's lead on it."""
+    return bool(_nonpositive_scale_engine_guard(None, facts))
 
 
 # The backend's per-tensor FP8 (``sdpa_fp8``) forward hangs the GPU on cc 10.0 / 10.7 for packed graphs (THD: ragged Q, K
