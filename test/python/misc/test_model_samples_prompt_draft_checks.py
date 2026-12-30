@@ -20,7 +20,8 @@ routes.  Here is what stands on it:
   fails both checks by name;
 * what the route serves of a session with a drafter that it refused before, each on a stand-in for a kernel row: a kernel
   row of a pass, which the checks of the run judge in its band; the row a pass takes by default -- that of a session
-  without draft tokens, row for row at the published widths --, on which a run is held with its gate values and
+  without draft tokens, row for row at the published widths --, and the row below the first row of the
+  linear-attention block, on which a run is held with its gate values and
   every entry is handed what it is handed on a state of one token per sequence; the decode step of a part of one
   token on the rows of the prompt's decode step; a kernel row of the drafter's passes, called at the two row counts
   of a step and at no other -- and what a pass is handed on a state of several tokens per sequence: the rows of its

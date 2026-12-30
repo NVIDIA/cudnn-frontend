@@ -206,19 +206,66 @@ entry's rounding points and the gate values token by token (``torch_ref.GdnPromp
 ``fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+fe.batch_invariant_matmul_bf16`` is that block with its
 fourth part on the package as well: the beta / alpha projection is ONE call of a bf16 multiply this sample builds with
 the public graph API under the numerical note ``BATCH_INVARIANT`` (``fe_graph.MatmulBf16Graph``,
-``fe_graph.GdnPromptGraphGatesBlock``).  Its adapter differs from the block above in two statements and in nothing
-else.  The gate values are the graph's, on the normed rows and the stored bf16 weight where they stand, whatever
-precision the reference accumulates in -- the kernel sums in fp32 and rounds once, so a checked pass holds them to the
-chain's values in the band of that multiply and no longer byte for byte (``gate_values_band``; ``tie_out``: ``gate
-values``).  And the recurrence is handed the queries, keys and values as the columns of the conv's rows where the conv
-entry wrote them, with no copy: the operation documents that it takes a column slice of a wider per-token buffer whose
-token pitch and column offset are multiples of 16 bytes (``docs/operations/LinearAttention.md``, "Operands may be
-strided views"), and the head counts the row names give that.  Nothing writes the conv's rows behind the conv entry:
-they are a buffer of the call's own, and between that entry and the recurrence stand launches of PyTorch's (the copies
-of the beta and alpha logits, ``cu_seqlens``), which start once every kernel in front of them has ended.  The copy of
-the rows of the pass in front of the conv stays: this block calls the conv as the block above does, on channel-last
-storage of the call's own.  The operation also reads token rows that stand at a pitch in a wider buffer, for inference
-(``docs/operations/causal_conv1d/causal_conv1d.md``); neither block hands it such rows.
+``fe_graph.GdnPromptGraphGatesBlock``).  Its adapter differs from the block above in the statements it overrides and
+in nothing else.  The gate values are the graph's, on the normed rows and the stored bf16 weight where they stand,
+whatever precision the reference accumulates in -- the kernel sums in fp32 and rounds once, so a checked pass holds them
+to the chain's values in the band of that multiply and no longer byte for byte (``gate_values_band``; ``tie_out``:
+``gate values``).  The recurrence is handed its operands where they stand, with no copy: the queries, keys and values
+as the columns of the conv's rows where the conv entry wrote them, and the alpha and beta logits as the two column
+ranges of the multiply's rows.  The operation documents that its operands may be strided views
+(``docs/operations/LinearAttention.md``, "Operands may be strided views"): that sentence is what the logits rest on,
+``[rows, V]`` operands the kernels do not move through TMA.  For the rank-3 operands they do move through TMA -- the
+queries, keys and values -- the document goes on to a column slice of a wider per-token buffer whose token pitch and
+column offset are multiples of 16 bytes, and the head counts the row names give that.  ``cu_seqlens`` is a row of the
+plan: made at the block's first call for a pass size and kept.  And the history is read and written where the session
+keeps it: the slots of
+the pass are one slice of the pool -- the session made them a range and hands that range down as host integers beside
+the tensor (``state.SequenceSlots``), so no value of the tensor is read --, the slice's contiguous copy is the initial
+state and the slice itself what the conv entry writes the history into (its keyword ``final_states_out``).  With other
+slot ids than the session's own tensor, with that tensor once it has been written in place, and with a package whose
+conv has no such keyword, the history is read and written as the block above does it: the same bytes by an index.
+The bytes do not say which of the two a call took, so the block does (``history_by``: ``"pool"`` or ``"index"``, of
+its last call).  The scratch call of the plan's first use is a call as any other and leaves its word: behind planning
+on a CUDA device ``history_by`` is already set -- to ``"pool"`` where the installed conv takes ``final_states_out``,
+the scratch operands carry a pair as a state makes it -- whatever way the calls of the run then take.  So a run that
+times or counts a call of this row reads the word BEHIND that call, for every call it counts.
+
+**Launch order of a call of that row.**  A call does without six launches of the block above: the cast of the slot
+ids, the gather and the scatter of the history, the copies of the two logits and ``cu_seqlens``.  Launches of PyTorch's
+are left only in front of the multiply: two statements of this block -- the copy of the rows of the pass and the copy
+of the history that is the conv's initial state -- and those the conv operation makes itself around its kernels, the
+copy of the history it leaves into the pool among them.  The block's two, against the eight of the block above, are
+counted by a test of a call on the host
+(``test_a_call_of_the_row_of_the_multiply_writes_values_in_two_statements_of_its_own``); which launches the conv makes
+is its own choice for the call, and the launches of a traced call on a GPU are the count of record.  What orders the
+launches is each launch's own wait, and no launch of PyTorch's stands between the multiply and the recurrence any more:
+
+* up to the conv entry -- the copy of the rows of the pass, the copy of the history, the conv's own launches and the
+  copy of the history it leaves into the pool -- no launch carries the dependent-launch attribute, and none releases
+  its dependents: each starts when the launch in front of it has ended.  The last item in front of the multiply, the
+  conv operation's copy of the history into the slice of the pool, need not be a kernel: on a state of one token per
+  sequence, where the slice is one dense block, it is a device-to-device memory copy on the stream.  Kernel or
+  memory copy, it requests no overlap, and the toolkit lets a dependent launch overlap only with a KERNEL in front
+  of it in the stream that requests it: the multiply starts when that copy has ended;
+* the multiply carries the attribute where the package launches so, and waits in front of its first read.  It releases
+  its dependents: at its entry in a pass of few rows (its engine's choice: 64 rows at most on some GPU classes), at
+  its end otherwise;
+* the first launch of the recurrence may therefore START while the multiply still runs.  It carries the attribute and
+  its first statement is its wait, which returns when the multiply has ended -- and it reads the queries and keys,
+  which the conv wrote, not what the multiply writes.  The multiply allocates its tensor memory BEHIND that release,
+  so a dependent that held tensor memory while it waits could keep the multiply from ever ending: this one
+  allocates no tensor memory, no shared memory and no barrier, it holds nothing the multiply still needs.  A first
+  launch of the recurrence that allocates tensor memory in front of its wait may not stand here;
+* each further launch of the recurrence waits, in front of its first read of memory, for the launch directly in
+  front of it, and none of them releases its dependents -- the first launch included, so no further launch starts
+  before the multiply has ended.  So the kernel that reads the logits passes its wait when
+  the set-up launch has ended, which was not before the first launch had, which was not before the multiply had:
+  the multiply's rows are complete when they are read;
+* the gated norm + quantise carries no attribute: it starts when the recurrence has ended.
+
+The copy of the rows of the pass in front of the conv stays: this block hands the conv its rows as the block above
+does, on channel-last storage of the call's own.  The operation also reads token rows that stand at a pitch in a wider
+buffer, for inference (``docs/operations/causal_conv1d/causal_conv1d.md``); neither block hands it such rows.
 
 A provider row says in which form its entry is called (``row.form``: fields of the entry's own form, under the entry's names).
 An adapter passes exactly those to the entry and nothing else that fixes the kernel, so the row is the whole statement;
@@ -254,7 +301,7 @@ import re
 import struct
 
 from ..census import Facts, Kernel, RecordingOnly
-from ..state import PagedKvCache, RecurrentSlots, TokenSlots
+from ..state import PagedKvCache, RecurrentSlots, SequenceSlots, TokenSlots
 from ..weights import (
     BLOCK,
     TILE_COLUMNS,
@@ -927,8 +974,12 @@ class GatedDeltaNetPromptBlock(BlockBase):
         qkv = (2 * g.la_key_heads + NV) * D
         bf16 = dict(dtype=torch.bfloat16, device=device)
         x, z = split_qkvz(torch.zeros((rows, qkv + NV * D), **bf16), qkv, NV, D)
+        said = SequenceSlots.made(1, sequences, device)  # as a state makes them: the tensor, and the same slots as host integers
+        slot_ids = said.ids
         slots = RecurrentSlots(
-            torch.zeros((sequences + 1, NV, D, D), dtype=torch.float32, device=device), torch.zeros((sequences + 1, g.la_conv_width - 1, qkv), **bf16)
+            torch.zeros((sequences + 1, NV, D, D), dtype=torch.float32, device=device),
+            torch.zeros((sequences + 1, g.la_conv_width - 1, qkv), **bf16),
+            sequence_slots=said,
         )
         params = GdnParams(
             g.la_key_heads,
@@ -942,7 +993,6 @@ class GatedDeltaNetPromptBlock(BlockBase):
             torch.ones(1, dtype=torch.float32, device=device),
             1.0,
         )
-        slot_ids = torch.arange(1, sequences + 1, dtype=torch.int32, device=device)
         return x, z, torch.zeros((rows, g.hidden), **bf16), slot_ids, params, slots, tokens
 
     def first_use(self, sequences: int, tokens: int) -> None:
@@ -982,6 +1032,7 @@ class GatedDeltaNetPromptBlock(BlockBase):
         import dataclasses
 
         plain = type(self)(dataclasses.replace(self.row, form=()), self.model, self.facts, self.options)
+        plain.check_support(sequences, tokens)  # a block of the plan of this pass, as the plan checked this one: what it holds a call to is that plan's
         try:
             plain(*plain._scratch(sequences, tokens))
         except RuntimeError as error:
@@ -1079,6 +1130,14 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
     #: how a checked pass holds those values to the chain's token by token, by the name of a band (``tie_out.BANDS``):
     #: byte for byte where they are the chain's own function in one call; an adapter whose values a kernel makes names that kernel's band
     gate_values_band = "bitwise"
+    #: how the last call of this block took the history of its sequences: ``"index"`` -- the cast of the slot ids, the
+    #: gather and the scatter, the one way of this block --, ``"pool"`` on a row that takes it as one slice of the session's
+    #: pool (``fe_graph.GdnPromptGraphGatesBlock``), ``None`` until the block's first call.  Where a plan makes a first
+    #: use (``first_use``: a real CUDA device) that first call is its scratch call, so behind planning the word is
+    #: already set, by a call that is none of the run's.  The two ways leave the same bytes, so nothing else of a run
+    #: says which was taken: whoever times or counts a call of a row that has both reads it here BEHIND that call, for
+    #: every call it counts
+    history_by = None
     _asked = "cudnn.linear_attention.gated_delta_net"  # the entry the last call reached last: whose answer a decline is
 
     def _declining(self) -> str:
@@ -1136,6 +1195,7 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
         reads channel-last rows of its own: the rows of the pass are copied once into ``[sequences, tokens, channels]``.
         The history of every sequence goes in as the initial state and what the entry returns for it is written back
         into the slots: the last columns of the old history and the rows of the pass, as that many decode steps leave it."""
+        self.history_by = "index"
         idx = slot_ids.long()
         rows = x.unflatten(0, (sequences, tokens)).contiguous()
         weight = p.conv_weight if p.conv_weight.is_contiguous() else p.conv_weight.contiguous()
@@ -1195,6 +1255,18 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
         call's own."""
         return columns.unflatten(1, (heads, dim)).contiguous()
 
+    def _gate_operands(self, ba, heads: int):
+        """The logits of a call as the two operands of the recurrence -> ``(g, beta)``, ``[rows, V]`` each: the alpha
+        logits (the second half of a row) and the beta logits (the first), as contiguous copies of the call's own."""
+        return ba[:, heads:].contiguous(), ba[:, :heads].contiguous()
+
+    def _cu_seqlens(self, sequences: int, tokens: int, device):
+        """The first row of every sequence among the rows of a pass, and the row count -> ``[sequences + 1]`` int32 on
+        ``device``: made in every call."""
+        import torch
+
+        return torch.arange(0, (sequences + 1) * tokens, tokens, dtype=torch.int32, device=device)
+
     def compared(self, out):
         """What the block check compares with the twin: the rows the operation returned and the codes of the call, as the
         block above hands them, then the conv's rows and the gated norm's rows -- each as its entry wrote it -- and the
@@ -1211,8 +1283,6 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
         return GdnPromptEntries(reference.row, reference.model, reference.facts, reference.options, block=self)
 
     def __call__(self, x, z, hidden, slot_ids, params, slots, tokens):
-        import torch
-
         p, sequences = params, int(slot_ids.shape[0])
         K0, V0 = p.key_heads * p.head_dim, 2 * p.key_heads * p.head_dim
         declines = self._declines()
@@ -1223,8 +1293,8 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
             q = self._heads(c[:, :K0], p.key_heads, p.head_dim)
             k = self._heads(c[:, K0:V0], p.key_heads, p.head_dim)
             v = self._heads(c[:, V0:], p.value_heads, p.head_dim)
-            g, beta = ba[:, p.value_heads :].contiguous(), ba[:, : p.value_heads].contiguous()
-            cu_seqlens = torch.arange(0, (sequences + 1) * tokens, tokens, dtype=torch.int32, device=x.device)
+            g, beta = self._gate_operands(ba, p.value_heads)
+            cu_seqlens = self._cu_seqlens(sequences, tokens, x.device)
             self._asked = "cudnn.linear_attention.gated_delta_net"
             self.rows = self._recurrence(q, k, v, g, beta, cu_seqlens, slots.state, slot_ids, p.a_log, p.dt_bias)
             self._asked = "cudnn.GatedNormQuantPrefill"

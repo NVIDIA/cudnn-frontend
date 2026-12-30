@@ -29,6 +29,12 @@ weights:
   while the seven lines of the held pass still hold.  And one planted in the gate values: one value of a call moved
   to the bf16 value next to it must fail the line ``gate values`` by its count.  The same prompt without a defect
   passes.
+* **the row above, its statements against the block's below** -- the prompts of the accept cells through passes as the
+  run makes them, twice from a fresh state: once as the row calls its entries (the logits and ``cu_seqlens`` where
+  they stand, the history as one slice of the session's pool) and once with those statements replaced by the ones
+  of the block it extends (the copies, the cast of the slot ids, the gather and the scatter).  The codes and the
+  recurrence's rows of every call, the state pool and the history pool of every layer -- every slot -- and the first
+  new ids are the same bytes.
 
 The attention layer of these passes is on a kernel row too where a row of the gated attention block serves it -- the
 same GPU class, this stack, one sequence and four: both accept cells there, not the reject cell of two sequences.  The
@@ -644,6 +650,104 @@ def test_the_gated_lines_of_an_accept_cell_of_the_row_above():
     fields = dict(
         deadline=1, package_root="", cudnn_file="", models="", whole_run=True, sequences=2, cases=[[33]], layers=LAYERS, block=BLOCK, byte_lines=BYTE_LINES
     )
-    for program in (ACCEPT_PROGRAM, REJECT_PROGRAM, BAND_PROGRAM):
+    for program in (ACCEPT_PROGRAM, REJECT_PROGRAM, BAND_PROGRAM, STATEMENTS_PROGRAM):
         for row in (KEY, GATES):
             compile(program.format(row=row, **fields), "<the program of a cell>", "exec")
+
+
+# ---------------------------------------------------------------------- the row above: its statements against the block's below
+STATEMENTS_PROGRAM = HEAD + """
+from model_samples.providers import fe_graph
+
+CLS, BELOW = fe_graph.GdnPromptGraphGatesBlock, fe.GdnPromptEntriesBlock
+STATEMENTS = ("_conv_rows", "_gate_operands", "_cu_seqlens")  # the statements of a call the row has of its own
+assert all(name in vars(CLS) for name in STATEMENTS), "the row no longer has these statements of its own"
+OWN = {{name: vars(CLS)[name] for name in STATEMENTS}}
+REAL, INDEXED, kept, indexed = CLS.__call__, BELOW._conv_rows, [], []
+
+
+def keeping(self, *operands):
+    out = REAL(self, *operands)
+    kept.append((out.codes.clone(), self.rows.clone(), self.history_by))  # and how the block says this call took the history
+    return out
+
+
+def counted(self, *operands):  # the history by the cast, the gather and the scatter: the row reaches it where it cannot take a slice
+    indexed.append(1)
+    return INDEXED(self, *operands)
+
+
+CLS.__call__, BELOW._conv_rows = keeping, counted
+
+
+def a_run(calls):
+    # the prompt of a case from a fresh state, as the run feeds it -> the first new ids, what every call of the block returned, the
+    # pools of every linear-attention layer behind the last pass, and the calls that indexed the history
+    session.reset()
+    kept.clear()
+    indexed.clear()
+    for prompts in prompts_of(calls):
+        ids = session.prefill(prompts)
+    pools = [tensor.clone() for layer in session.state.layers if hasattr(layer, "conv_storage") for tensor in layer.tensors()]
+    return ids.clone(), list(kept), pools, len(indexed)
+
+
+def same(a, b):
+    return a.shape == b.shape and a.dtype == b.dtype and torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+
+def words(ok):
+    return "the same bytes" if ok else "OTHER BYTES"
+
+
+passed = True
+for calls in CASES:
+    a_run(calls)  # the plans of the case's passes and their first use, a call of the block on scratch operands: not of the runs compared
+    ids, returned, pools, by_index = a_run(calls)
+    for name in STATEMENTS:
+        setattr(CLS, name, getattr(BELOW, name))
+    try:
+        ids_below, returned_below, pools_below, by_index_below = a_run(calls)
+    finally:
+        for name in STATEMENTS:
+            setattr(CLS, name, OWN[name])
+    said, said_below = sorted({{str(mine[2]) for mine in returned}}), sorted({{str(theirs[2]) for theirs in returned_below}})
+    if (said, said_below) != (["pool"], ["index"]):  # the bytes are the same either way: the block's own word is what a timed run reads
+        say(f"[layer] the block says its calls took the history by {{said}} and, with the statements below, by {{said_below}}: expected pool and index")
+    routes = (said, said_below) == (["pool"], ["index"]) and by_index == 0 and by_index_below == len(returned_below) == len(returned) > 0
+    codes = routes and all(same(mine[0], theirs[0]) for mine, theirs in zip(returned, returned_below))
+    rows = routes and all(same(mine[1], theirs[1]) for mine, theirs in zip(returned, returned_below))
+    left = len(pools) == len(pools_below) > 0 and all(same(mine, theirs) for mine, theirs in zip(pools, pools_below))
+    moved = any(bool(pool.count_nonzero()) for pool in pools)
+    held = routes and codes and rows and left and moved and same(ids, ids_below)
+    say(f"[layer] case {{SEQUENCES}} x {{' + '.join(str(tokens) for tokens in calls)}} tokens: {{len(returned)}} calls of the block took the history as a slice of "
+        f"the pool ({{by_index}} by an index) and {{len(returned_below)}} by an index ({{by_index_below}}); codes {{words(codes)}}; rows of the recurrence "
+        f"{{words(rows)}}; {{len(pools)}} pools of state and history {{words(left)}}{{'' if moved else ', ALL ZERO'}}; first new ids {{words(same(ids, ids_below))}}")
+    passed = passed and held
+say("[layer] PASS" if passed else "[layer] FAIL")
+raise SystemExit(0 if passed else 1)
+"""
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("sequences, cases", [(1, [[2], [65]]), (4, [[64, 64]])], ids=["1 sequence", "4 sequences"])
+def test_the_statements_of_the_row_above_leave_the_bytes_of_the_blocks_below(sequences, cases):
+    """The row above hands the recurrence the logits and ``cu_seqlens`` where they stand and has the conv read and write
+    the history as one slice of the session's pool.  The same prompts through the same passes with those statements
+    replaced by the ones of the block it extends -- two copies of the logits, a ``cu_seqlens`` a call, the cast of the
+    slot ids, the gather and the scatter of the history -- leave the same bytes: the codes and the recurrence's rows
+    of every call of the block, the state pool and the history pool of every linear-attention layer in every slot, and
+    the first new ids.  Every call of the row took the slice; every call of the replaced statements indexed -- counted,
+    and as the block itself says of each call (``history_by``).  At one
+    sequence: a pass of two rows, where the multiply releases its dependents at its entry, and one of 65.  At four
+    sequences: a prompt in two calls, the second pass on the history the first left in the pool."""
+    out = _run(STATEMENTS_PROGRAM, sequences, cases, "its statements against the block's below", GATES)
+    assert f"the row of {BLOCK}: {GATES}, band gdn_prompt_entries" in out
+    calls_of = {tuple(calls): RECURRENT * len(calls) for calls in cases}
+    for calls, count in calls_of.items():
+        said = (
+            f"[layer] case {sequences} x {' + '.join(str(tokens) for tokens in calls)} tokens: {count} calls of the block took the history as a slice of "
+            f"the pool (0 by an index) and {count} by an index ({count}); codes the same bytes; rows of the recurrence the same bytes; "
+            f"{2 * RECURRENT} pools of state and history the same bytes; first new ids the same bytes"
+        )
+        assert said in out, out[-6000:]

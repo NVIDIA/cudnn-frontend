@@ -7057,10 +7057,15 @@ def test_a_prompt_pass_on_token_0_of_a_state_of_several_tokens_leaves_the_bytes_
     26 tokens in one pass, and 200 tokens in passes of 64, 64, 64 and 8.
 
     Every block of a pass is handed the same operands in both states -- the same shapes, strides, dtypes and values;
-    what differs is the size of the pool behind the view of the recurrent state and the stride of the history view,
-    which no entry is handed as one block (``test/python/misc/test_model_samples_prompt_draft_checks.py`` holds this on
-    stand-ins).  So equal bytes are expected by construction -- the same kernel on the same rows with the same launch
-    shape -- and that is what this cell holds on the device: the plans of the passes are the same rows; what every
+    what differs is the size of the pool behind the view of the recurrent state and the stride of the history view.
+    On the rows below the first of the linear-attention block no entry is handed that view as one block
+    (``test/python/misc/test_model_samples_prompt_draft_checks.py`` holds this on stand-ins).  On the first row, which
+    a pass takes on compute capability 10.0, one entry is: the conv is handed the slice of the pool as
+    ``final_states_out``, at the pool's pitch, and the operation copies the history it leaves into it -- into one
+    dense block on a state of one token per sequence, into a view at a pitch on a state of several.  So equal bytes
+    are expected by construction -- the same kernels of the package on the same rows, each with the same launch
+    shape; that copy of the history is PyTorch's and need not be the same launch in the two states -- and that is
+    what this cell holds on the device: the plans of the passes are the same rows; what every
     layer stands on behind the prompt, the ids and the logits behind every part and the last final-norm row are the
     bytes the passes leave on the state of one token per sequence; and the pass check of every state holds its
     passes against decode steps of the reference stack, every kernel row of a pass in its band at every call.  On
