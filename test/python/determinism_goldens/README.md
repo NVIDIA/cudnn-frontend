@@ -5457,6 +5457,75 @@ This changes no kernel arithmetic or default selection.
 
 Record new goldens in a fresh directory only after numerical and replay checks
 pass, then compare them in a separate process with `CUDNN_DETERMINISM_GOLDENS`.
+## Low-channel convolution graph engine
+
+`conv/frost/test_low_channel_determinism.py` pins `conv_low_channel` through
+the public engine/knob plan API. The only output is Y; X, W and optional bias
+must retain their bytes. There are no saved statistics or workspace.
+Backward, dgrad and wgrad are unsupported. No determinism switch is needed;
+the guarantee is per fixed configuration, not between reduction algorithms.
+
+| Check | Parameters | Cases |
+| --- | --- | ---: |
+| L0 golden | Three leading modules (variants 1, 4, 8) and ROWPAD (variant 2), FP16/BF16, bias/ReLU; N2 Ci4 Co16 H33 W35 | 8 |
+| L1 replay | All nine configurations, FP16/BF16, plain and bias/ReLU; N2 Ci4 Co16 H33 W35 | 36 |
+| L0 batch isolation | Four fitted configurations plus default knobs, FP16/BF16; Ci4 Co16 H33 W35 3x3 stride-1 plain and Ci16 Co32 H73 W75 7x7 stride-2 bias/ReLU; N1/2/4/8/9/32, reordered/duplicated samples and changed neighbors | 20 |
+| L0 partial-row batch isolation | Row-local tcgen05 plus default knobs, FP16/BF16; Ci16 Co64 H65 W67 7x7 stride-1 bias/ReLU, partial 61-wide output row | 4 |
+| L1 batch isolation | Five nonleading configurations, same general batch shapes/dtypes/epilogues | 20 |
+| L0 stage-refill stress | Flattened and row-local tcgen05 configurations, FP16/BF16; N32 Ci8 Co16 H65 W67, more than two CTAs per SM | 4 |
+
+Replay uses fresh NaN-poisoned outputs, concurrent side-stream work and
+raw-byte comparisons. Independent FP64 spatial accumulation checks numerical
+correctness separately. Batch tests preserve the target's exact input bytes
+and recompute the nonlinear epilogue after changing neighbors. Warm stress
+checks 3,000 ordinary and 3,000 poisoned launches per case; the shared unsafe
+control must reproduce on the GPU or the result is explicitly unverified.
+
+Run from `test/python` in a runtime admitted by the engine:
+
+```bash
+python -m pytest conv/frost/test_low_channel_determinism.py -m "L0 or L1" --collect-only -q
+python -m pytest conv/frost/test_low_channel_determinism.py -m L1 -q -ra
+CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest conv/frost/test_low_channel_determinism.py -m L0 -q -ra
+```
+
+ROWPAD restarts the 16-term reduction tiles at each filter row. With Ci4
+and a 3x3 filter, each row contributes 12 terms, so the grouping differs
+from the flattened reduction. Both tcgen05 indexing modes traverse the
+reduction in the same order and share one representative per dtype.
+
+Default knobs exercise the pinned family's chooser. Golden filenames use
+module and knob values. The original six records per runtime passed at
+`84ae54a585` (34 L0 cases on each GPU, including the matching SM107 retry).
+
+The review changes on top of `84ae54a585` add two ROWPAD records per runtime.
+On 2026-12-29, each GPU passed all eight strict golden checks as part of L0.
+
+| GPU | L1 | Strict L0 | Golden runtime key |
+| --- | --- | --- | --- |
+| SM100, 148 SMs | 56 passed, zero skips | 36 passed, zero skips | `b58be37aa3a70e9d` |
+| SM107, 208 SMs | 56 passed, zero skips | 36 passed, zero skips | `363a83a02af1a3c1` |
+
+Each GPU's four stress cases completed 24,000 launches with zero byte
+mismatches. Its unsafe control failed 200/200 checks.
+
+To record ROWPAD alone, start with an empty directory and run from `test/python`.
+
+```bash
+CUDNN_DETERMINISM_RECORD="$(mktemp -d)" python -m pytest -m L0 \
+  conv/frost/test_low_channel_determinism.py -k 'test_golden and low_channel_rowpad_pf' -q -ra
+```
+
+All four cases passed the independent FP64 reference, input immutability and
+byte replay before recording. With the same inputs as WINDOW, ROWPAD produced
+different FP16 output bytes on both GPUs. BF16 matched for this input.
+A separate process checked the new files alongside the twelve unchanged
+records using the strict command above. All sixteen files match the checked
+bytes. SM103 remains unverified locally and always TRAILs. Other runtime
+fingerprints require their own reviewed records. A missing golden is a skip.
+
 ## Depthwise convolution graph engine
 
 `conv/frost/test_depthwise_determinism.py` pins `conv_depthwise` through the

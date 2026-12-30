@@ -24,26 +24,27 @@ class Forbid(importlib.abc.MetaPathFinder):
             raise AssertionError('eager optional import: ' + fullname)
 sys.meta_path.insert(0, Forbid())
 import cudnn
-from cudnn.conv.frost import family_analyzer, configs, selector, engine_base, depthwise_engine, depthwise_configs
+from cudnn.conv.frost import family_analyzer, configs, selector, engine_base, depthwise_engine, depthwise_configs, low_channel_engine, low_channel_configs
 assert not any(name.split('.')[0] in {'torch', 'cutlass', 'jax'} for name in sys.modules)
 """
     result = subprocess.run([sys.executable, "-c", probe], text=True, capture_output=True)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_factory_and_depthwise_registration_do_not_import_kernels():
+def test_factory_and_family_registration_do_not_import_kernels():
     probe = """
 import importlib.abc
 import sys
 class Forbid(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.startswith('cudnn.conv.cutedsl.'):
+        if fullname.startswith(('cudnn.conv.cutedsl.', 'cudnn.conv.frost.depthwise.', 'cudnn.conv.frost.low_channel.')):
             raise AssertionError('eager kernel import: ' + fullname)
 sys.meta_path.insert(0, Forbid())
 from cudnn.conv.frost.fprop_engine import FrostConvFpropEngines
 from cudnn.engines.engine_ids import FROST_CONV_FPROP_ID_BASE
-engines = FrostConvFpropEngines({'conv_depthwise': FROST_CONV_FPROP_ID_BASE + 1})
-assert len(engines) == 1 and engines[0].name == 'conv_depthwise'
+slots = {'conv_depthwise': 1, 'conv_low_channel': 3}
+engines = FrostConvFpropEngines({name: FROST_CONV_FPROP_ID_BASE + slot for name, slot in slots.items()})
+assert {engine.name: engine.engine_id for engine in engines} == {name: FROST_CONV_FPROP_ID_BASE + slot for name, slot in slots.items()}
 """
     result = subprocess.run([sys.executable, "-c", probe], text=True, capture_output=True, timeout=90)
     assert result.returncode == 0, result.stdout + result.stderr
