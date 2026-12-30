@@ -1424,6 +1424,7 @@ SM100_FP8_PAGED_D128_PAGES = (16, 32, 64)  # measured page sizes
 FP8_SYNTH_KV_MIN_TILE_KV = 2**21  # S_kv off the KV tile, mask-free: Q tiles * s_kv from which FROST wins (0.41-0.89)
 SM100_PAGED_GQA16_MAX_B = 4  # SM100 paged bf16 GQA prefill: measured batch range (module docstring)
 SM100_PAGED_D128_PREFIX_MAX_B = 64  # SM100 paged bf16 d128 GQA prefix lead: measured bounds (module docstring)
+SM100_PAGED_D128_Q1_UNTABLED_LEAD = True  # cc 10.0 / 10.3 paged d128 MHA / group-2 single-row decode no entry decides: its split leads
 SM100_PAGED_D128_PREFIX_Q = (1, 2048)  # declared S_q 1-15: study sm100_paged_short_declared_q_20261211, THD Q only
 SM100_PAGED_D128_PREFIX_SHORT_MIN_KV = 2048  # S_q 1-15: the paged split envelopes' S_kv floor
 SM100_PAGED_D128_PREFIX_MAX_KV = 131072
@@ -2866,6 +2867,23 @@ def _sm100_paged_d128_prefix(facts) -> bool:
     )
 
 
+def _sm100_paged_d128_q1(facts) -> bool:
+    """cc 10.0 / 10.3 paged bf16 / f16 d128 MHA or group-2 single-row decode without a window or sink."""
+    return (
+        SM100_PAGED_D128_Q1_UNTABLED_LEAD
+        and facts.device_cc in SM100_PAGED_D128_PREFILL_CCS
+        and facts.h_kv > 0
+        and facts.h_q in (facts.h_kv, 2 * facts.h_kv)
+        and facts.has_paged_kv
+        and facts.s_q == 1
+        and not facts.shape_overrides
+        and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and facts.window_left is None
+        and not (facts.has_sink or facts.right_band_widening)
+    )
+
+
 def _sm100_paged_mha_prefill(facts) -> bool:
     """cc 10.0 / 10.3 paged bf16 / f16 MHA prefix (S_q < S_kv) with THD Q, head-major in-page K, any total-Q declaration (module
     docstring): d256 at S_q <= SM100_PAGED_MHA_PREFILL_MAX_Q, d64 within one 128-row Q tile."""
@@ -3096,6 +3114,8 @@ def _place_sm100_f16(caps: Capabilities, facts, knobs=None) -> str:
         # Unsplit too: FROST's D256 pair tile ran 0.45-0.51 of the backend on every MHA prefix of study sm100_paged_split_v2_20261112.
         return LEAD
     if not unsplit and nonpaged_thd_split_choice(caps, facts)[0] > 1:
+        return LEAD
+    if not unsplit and getattr(knobs, "split_kv", None) not in (None, 1) and _sm100_paged_d128_q1(facts):
         return LEAD
     if _sm100_paged_gqa_prefill(facts) or _sm100_paged_full_square(facts) or _sm100_paged_d128_prefix(facts) or _sm100_paged_mha_prefill(facts):
         return LEAD
