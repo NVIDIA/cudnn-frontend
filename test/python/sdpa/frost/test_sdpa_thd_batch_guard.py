@@ -4,8 +4,10 @@
 """Ragged SDPA with more than 4096 sequences: the native SM100 engines refuse it at execute (sdpa/{fwd,bwd}/backend_guard.py)."""
 
 import math
+import re
 
 import cudnn
+
 import pytest
 from cudnn.sdpa import graph_analyzer
 from cudnn.sdpa.bwd import backend_guard as bwd
@@ -283,7 +285,8 @@ def test_large_batch_limit_is_current(cudnn_handle, monkeypatch, way):
         try:
             errors = _errors(g, pack, outputs, want, index)
         except RuntimeError as e:
-            assert "CUDA" in str(e), e
+            # The recorded failure: the launch is refused (CUDA_ERROR_INVALID_VALUE for the grid), not a memory or other error.
+            assert re.search(r"err 1 != CUDA_SUCCESS.*LaunchKernel", str(e)) and "EXECUTION_FAILED_CUDA_DRIVER" in str(e), e
             limited = True
         else:
             assert max(errors) < 0.03, errors

@@ -425,7 +425,8 @@ def _fp8_thd_d192_hang_engine_guard(graph, facts) -> Dict[int, str]:
 
 # The native SM90 forward engine (global id 9; 2 under implementation=COMPOSITE) can return a wrong O for f16 / bf16 SDPA
 # with dropout while other work occupies the GPU (reported by the backend team for 9.29 and 9.30.0 builds up to 9.30.0.41,
-# fixed in 9.30.0.42; not reproduced here under a concurrent GEMM load). Engine 8 (composite: engine 1) serves these graphs.
+# fixed in 9.30.0.42; not reproduced here under a concurrent GEMM load). Engine 8 (composite: engine 1) serves these graphs
+# up to LARGE_BATCH_LAUNCH_MAX sequences; past it no backend engine is left and the graph is declined.
 # Every 9.30.0 build reports 93000, so the bound is the next version and 9.30.0.42 stays guarded.
 SM90_DROPOUT_WRONG_O_ENGINES = {(9, 0): (9, 2)}
 # First backend version without the defect. test_sdpa_dropout_backend_guard.py::test_sm90_dropout_guard_is_current (opt-in)
@@ -445,7 +446,7 @@ def _sm90_dropout_engine_guard(graph, facts) -> Dict[int, str]:
     return {
         engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} can return a wrong O for SDPA forward with dropout on cc 9.0 while "
         "the GPU runs other work (fixed in 9.30.0.42, which reports the same version 9.30.0 and so stays guarded); engine 8 "
-        "(composite: engine 1) serves this graph"
+        f"(composite: engine 1) serves this graph up to {LARGE_BATCH_LAUNCH_MAX} sequences"
         for engine in SM90_DROPOUT_WRONG_O_ENGINES[facts.device_cc]
     }
 

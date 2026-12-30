@@ -246,6 +246,10 @@ def _backward_case(torch, bias, alibi):
     return ops, o, stats, ref
 
 
+def _rel(got, want):
+    return ((got.float() - want).abs().max() / want.abs().max()).nan_to_num(float("inf")).item()
+
+
 def _requires_dropout_bias_device(torch):
     if torch.cuda.get_device_capability() not in bwd.DROPOUT_BIAS_GRAD_ENGINES:
         pytest.skip("the dropout-with-bias backward guard covers cc 10.0 / 10.3 / 10.7")
@@ -282,9 +286,13 @@ def test_dropout_bias_guard_is_current(monkeypatch, bias, alibi):
         for grad in grads:
             grad.fill_(float("nan"))
         _run(torch, g, pack, index)
-        err = [((got.float() - want).abs().max() / want.abs().max()).nan_to_num(float("inf")).item() for got, want in zip(grads, ref)]
+        err = [_rel(got, want) for got, want in zip(grads, ref)]
         assert err[2] < 0.05, ("dV", err)
-        wrong = max(err[:2]) > 0.05
+        scaled = [_rel(got, (1 - _P) * want) for got, want in zip(grads[:2], ref[:2])]
+        nonfinite = all(not torch.isfinite(got).all() for got in grads[:2])
+        # Only the reported signals count as the defect: dQ and dK both scaled by (1 - p), or both non-finite.
+        wrong = max(scaled) < 0.05 or nonfinite
+        assert wrong or max(err[:2]) < 0.05, f"dQ / dK match neither the reference nor the recorded defect: {err[:2]}, scaled {scaled}"
         assert straddles or wrong == recorded, (
             f"cuDNN {cudnn.backend_version()} {g.get_plan_name_at_index(index)}: dQ / dK relative errors {err[:2]}, "
             f"guard says {'wrong' if recorded else 'right'}: update DROPOUT_BIAS_GRAD_FIXED_IN in sdpa/bwd/backend_guard.py"
