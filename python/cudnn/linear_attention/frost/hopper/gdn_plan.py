@@ -209,6 +209,7 @@ class CompiledGdn:
         self.batch_invariant = bool(node.params.get("batch_invariant", False))
         self.overwrite_initial_state = bool(node.params.get("overwrite_initial_state", False))
         expand_num = max(1, int(node.params.get("num_householder", 1) or 1))
+        self.expand_num = expand_num
         q_rows = T // expand_num
         self.pieces, self.unit_chunks = choose_pieces(
             num_seqs=N,
@@ -220,6 +221,8 @@ class CompiledGdn:
             batch_invariant=self.batch_invariant,
             expand_num=expand_num,
         )
+        if self.checkpoint_every:
+            self.pieces = 0
         dv_split = not self.batch_invariant and is_dv_split(
             num_seqs=N,
             heads_out=HO,
@@ -442,7 +445,17 @@ class CompiledGdn:
         args = (q, k, t["v"], t["g"], t["beta"], t["cu_seqlens"])
         # the piece table, on the device from cu_seqlens (no host sync)
         run_piece_table(
-            t["cu_seqlens"], w["cu_pieces"], w["main_rows"], w["summary_rows"], stream, heads_out=self.h_o, b_t=self.kernel_module.BT, device=self.device
+            t["cu_seqlens"],
+            w["cu_pieces"],
+            w["main_rows"],
+            w["summary_rows"],
+            stream,
+            heads_out=self.h_o,
+            b_t=self.kernel_module.BT,
+            unit_chunks=self.unit_chunks,
+            expand_num=self.expand_num,
+            length_rule=self.batch_invariant,
+            device=self.device,
         )
         piece_table = (w["cu_pieces"], w["main_rows"])
         # summaries: every piece's H (from zero, as FROST's) and M, one launch; the summary pass writes no output, so it
