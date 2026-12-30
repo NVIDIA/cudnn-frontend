@@ -744,11 +744,14 @@ backend's time, so those trail. A 270-cell holdout at fresh head pairs (36/12, 2
 b 2-32), scored once: the 139 changed cells came to 0.213 of develop's time (geomean), worst 1.045.
 One packed Q tile (study sm100_paged_d128_mtp_heads_20261229, ``heuristics.SM100_PAGED_D128_ONE_TILE_*``): a THD graph whose
 packed group fits one 128-row tile (S_q x G <= 128, MTP verify and short prefixes) splits at 1-256 query heads (the split had
-kept its first study's 4-64, so h_q 3 or 80-240 ran the unsplit multi-Q tile), and the split and this prefix rule take S_kv to 262144
-(past 131072 such graphs fell to the backend's engine 8). B200 1000 W, cuDNN 9.30.0.39, 200 pre-registered cells (h_q 1-256,
-groups 1-16, b 1-64, S_q 1-32, S_kv 2048-262144, both declarations): the 139 changed cells ran 0.182 of develop's time
-(geomean, worst 0.764, none slower); a 64-cell holdout at fresh heads, scored once, 0.147 over 58 changed cells (worst 0.628).
-GB300: 0.190 / 0.155 (worst 0.918 / 0.808). Past one packed tile nothing changed.
+kept its first study's 4-64, so h_q 3 or 80-240 ran the unsplit multi-Q tile), and the split takes S_kv to 262144. This prefix
+rule leads such a graph past 131072 only where the split serves it (``heuristics.sm100_paged_d128_one_tile_split``); one whose
+split partials exceed the workspace budget, or with more than 256 query heads, runs unsplit there and keeps the backend.
+B200 1000 W, 200 pre-registered cells (h_q 1-256, groups 1-16, b 1-64, S_q 1-32, S_kv 2048-262144, both declarations): the 139
+changed cells ran 0.182 of develop's time on cuDNN 9.30.0.39 and 9.24.0.43 alike (geomean, worst 0.772, none slower); a 64-cell
+holdout scored once, 0.147 over 58 changed cells (worst 0.659); 62 witnesses at page 128, b 60-512 and the partials-budget edge,
+0.122 / 0.124 over 29 changed cells (worst 0.643). GB300: train 0.195, holdout 0.159, witnesses 0.118 / 0.120 (worst 0.915),
+none slower on either tier. Past one packed tile nothing changed.
 
 Long prefixes (``_sm100_paged_d128_long_prefix``): on cc 10.0, bf16 THD Q, GQA 4 / 8, head-major pages 16 / 64 and
 S_kv <= 32768, the prefix lead extends from S_q 2048 to S_q 4096. The range stops at the measured scope; outside it these
