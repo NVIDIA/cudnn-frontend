@@ -14,9 +14,9 @@ DENSE_CUTEDSL_MIN_VERSION = (4, 9)
 
 
 def _check_sm100():
-    sm = buffers.current_sm()
-    if sm not in (100, 103):  # the SM100-family kernels compile for the device's own target
-        raise NotImplementedError(f"frost_conv requires SM100 or SM103, but found {sm}")
+    cc = device.compute_capability(device.current_device())
+    if cc not in device.SM100_FAMILY_TARGETS:
+        raise NotImplementedError(f"frost_conv requires SM100 or SM103, but found SM{cc[0]}{cc[1]}")
 
 
 def _check_dense_fprop_sm() -> tuple[int, int]:

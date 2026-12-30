@@ -496,16 +496,19 @@ class FrostConvFpropEngine(BaseEngine):
     name = "frost_conv_fprop"
     behavior_notes = (behavior_note.RUNTIME_COMPILATION,)
 
-    def check_support(self, graph: "pygraph") -> None:
+    @staticmethod
+    def _supported_analysis(graph: "pygraph") -> FpropGraph:
         analysis = analyze_fprop(graph)
         plan_type = _Sm100FrostBlockScaleConvFpropPlan if analysis.block_scale_data is not None else _Sm100FrostConvFpropPlan
         plan_type.check_support(analysis)
+        return analysis
+
+    def check_support(self, graph: "pygraph") -> None:
+        self._supported_analysis(graph)
 
     def build_plan(self, graph: "pygraph", plan: PlanConfig, ctx: ExecutionContext = None) -> CompiledPlan:
-        analysis = analyze_fprop(graph)
-        # Explicitly selected plans can reach build without a prior support check.
-        if analysis.block_scale_data is None:
-            _Sm100FrostConvFpropPlan.check_support(analysis)
+        # Explicit and deserialized plans can reach build without a prior support check.
+        analysis = self._supported_analysis(graph)
         node = analysis.conv_node
         image, weight, output = analysis.image, analysis.weight, analysis.output
         ncdhw = tuple(image.dim)
@@ -515,7 +518,6 @@ class FrostConvFpropEngine(BaseEngine):
         stride = _tuple_param(node, "stride", _ONE)
         dilation = _tuple_param(node, "dilation", _ONE)
         if analysis.block_scale_data is not None:
-            _check_cutedsl("frost_conv block-scale convolution", BLOCK_SCALE_CUTEDSL_MIN_VERSION)
             # Keep compiler-template imports lazy so engine discovery does not load them.
             from .templates.sm100_block_scale_conv_fprop import compile
 

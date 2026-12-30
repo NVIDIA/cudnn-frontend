@@ -14,15 +14,7 @@ from utils import requires_block_scale_cutedsl, requires_dense_cutedsl, requires
 pytestmark = pytest.mark.L0
 
 
-@pytest.mark.parametrize(
-    "block_scaled",
-    (
-        pytest.param(False, marks=(requires_dense_cutedsl, requires_dense_frost_conv_sm), id="dense"),
-        pytest.param(True, marks=(requires_block_scale_cutedsl, requires_frost_conv_sm), id="block-scaled"),
-    ),
-)
-@pytest.mark.parametrize("mode", (None, "CROSS_CORRELATION", "CONVOLUTION"), ids=("default", "cross-correlation", "convolution"))
-def test_frost_conv_convolution_mode(block_scaled, mode) -> None:
+def _graph(block_scaled, mode, sfb_reordering=cudnn.tensor_reordering.F8_128x4):
     graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
 
     def tensor(name, shape, dtype, **kwargs):
@@ -34,7 +26,7 @@ def test_frost_conv_convolution_mode(block_scaled, mode) -> None:
     weight = tensor("weight", (128, 128, 3, 3, 3), input_dtype)
     if block_scaled:
         sfa = tensor("SFA", (1, 8, 4, 8, 8), cudnn.data_type.FP8_E4M3)
-        sfb = tensor("SFB", (128, 8, 3, 3, 3), cudnn.data_type.FP8_E4M3, reordering_type=cudnn.tensor_reordering.F8_128x4)
+        sfb = tensor("SFB", (128, 8, 3, 3, 3), cudnn.data_type.FP8_E4M3, reordering_type=sfb_reordering)
         image = graph.block_scale_dequantize(input=image, descale=sfa, block_size=(1, 16, 1, 1, 1))
         weight = graph.block_scale_dequantize(input=weight, descale=sfb, block_size=(1, 16, 1, 1, 1))
 
@@ -50,7 +42,19 @@ def test_frost_conv_convolution_mode(block_scaled, mode) -> None:
     )
     output.set_output(True).set_data_type(cudnn.data_type.BFLOAT16).set_dim((1, 128, 4, 8, 8)).set_stride((32768, 1, 8192, 1024, 128))
     graph.validate()
+    return graph
 
+
+@pytest.mark.parametrize(
+    "block_scaled",
+    (
+        pytest.param(False, marks=(requires_dense_cutedsl, requires_dense_frost_conv_sm), id="dense"),
+        pytest.param(True, marks=(requires_block_scale_cutedsl, requires_frost_conv_sm), id="block-scaled"),
+    ),
+)
+@pytest.mark.parametrize("mode", (None, "CROSS_CORRELATION", "CONVOLUTION"), ids=("default", "cross-correlation", "convolution"))
+def test_frost_conv_convolution_mode(block_scaled, mode) -> None:
+    graph = _graph(block_scaled, mode)
     expectation = (
         pytest.raises(NotImplementedError, match=r"frost_conv: expect convolution mode to be .*CROSS_CORRELATION but got .*CONVOLUTION")
         if mode == "CONVOLUTION"
@@ -58,3 +62,25 @@ def test_frost_conv_convolution_mode(block_scaled, mode) -> None:
     )
     with expectation:
         FrostConvFpropEngine().check_support(graph)
+
+
+@requires_block_scale_cutedsl
+@requires_frost_conv_sm
+@pytest.mark.parametrize(
+    "mode,reordering,error",
+    [
+        ("CONVOLUTION", cudnn.tensor_reordering.F8_128x4, "expect convolution mode"),
+        ("CROSS_CORRELATION", cudnn.tensor_reordering.NONE, "SFB must declare F8_128x4"),
+    ],
+    ids=["convolution", "unswizzled-sfb"],
+)
+def test_block_scale_explicit_plan_checks_support(monkeypatch, mode, reordering, error):
+    from cudnn.engines.engine_ids import FROST_CONV_FPROP_ID_BASE
+
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    graph = _graph(True, mode, reordering)
+    graph.build_operation_graph()
+    graph.create_execution_plan(FROST_CONV_FPROP_ID_BASE, None)
+    graph.select_plan(0)
+    with pytest.raises(NotImplementedError, match=error):
+        graph.build_plans()
