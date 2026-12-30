@@ -2027,7 +2027,12 @@ def _sm107_spec() -> EngineSpec:
 
 
 def _sm107_d256_native_spec() -> EngineSpec:
-    return explicit_engine(_sm107_spec(), _sm107_d256_half.NATIVE, partial(lower_dsl_bwd, api_type=_SM107_D256_NATIVE))
+    return explicit_engine(
+        _sm107_spec(),
+        _sm107_d256_half.NATIVE,
+        partial(lower_dsl_bwd, api_type=_SM107_D256_NATIVE),
+        declaration_check=_sm107_native_half_mismatch,
+    )
 
 
 def _sm107_d256_two_by_two_spec() -> EngineSpec:
@@ -2383,27 +2388,32 @@ def _sm107_mxfp8_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     return _sm107_chunk_launch_mismatch(facts, version) or _d256_mxfp8_scale_mismatch(facts) or _dense_bshd_physical_mismatch(facts)
 
 
-def _sm107_chunk_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+def _sm107_chunk_launch_mismatch(facts: "ga.SdpaGraphFacts", version, *, allow_sm107_subgroups: bool = False) -> Optional[str]:
     from .chunk_grid import GRID_Z_MAX, launch_error
 
     group = facts.h_q // max(facts.h_kv, 1)
     quantized = facts.is_fp8 or facts.is_mxfp8
     subgroups = False
-    # Only the SM100 BF16 dense adapter has the qualified subgroup path.
-    # Consult its existing host switch only at the boundary that needs it;
-    # ordinary declarations do not import the adapter through this check.
+    # Only the qualified dense BF16 adapters (SM100 2x2 and SM107 native 4x1)
+    # have the subgroup path. Consult the host switch only at the boundary that
+    # needs it; ordinary declarations do not import the adapter through this check.
     cc = facts.device_cc[0] * 10 + facts.device_cc[1]
-    if group > GRID_Z_MAX and not facts.thd and not quantized and 100 <= cc <= 106 and facts.dtype == cudnn.data_type.BFLOAT16:
+    arch_ok = (100 <= cc <= 106) or (allow_sm107_subgroups and _RUBIN[0] <= cc <= _RUBIN[1])
+    if group > GRID_Z_MAX and not facts.thd and not quantized and arch_ok and facts.dtype == cudnn.data_type.BFLOAT16:
         from .api_dsl_sm107 import DQ_SINGLE_LAUNCH
 
         subgroups = DQ_SINGLE_LAUNCH
     return launch_error(facts.b, group, thd=facts.thd, batch_chunking=not quantized, allow_subgroups=subgroups)
 
 
-def _sm107_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+def _sm107_half_mismatch(facts: "ga.SdpaGraphFacts", version, *, allow_subgroups: bool = False) -> Optional[str]:
     if facts.deterministic and facts.thd:
         return "the Rubin D256 half bodies serve use_deterministic_algorithm on dense graphs only"
-    return _sm107_chunk_launch_mismatch(facts, version) or _dense_bshd_physical_mismatch(facts)
+    return _sm107_chunk_launch_mismatch(facts, version, allow_sm107_subgroups=allow_subgroups) or _dense_bshd_physical_mismatch(facts)
+
+
+def _sm107_native_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    return _sm107_half_mismatch(facts, version, allow_subgroups=True)
 
 
 def _sm107_d192_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
