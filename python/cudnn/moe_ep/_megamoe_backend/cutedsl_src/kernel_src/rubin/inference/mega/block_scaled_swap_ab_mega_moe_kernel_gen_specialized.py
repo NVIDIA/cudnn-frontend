@@ -296,6 +296,10 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             "epilogue_entry_prefetch_mb": OptionalRequirement(Optional[int]),
             "peer_ring_order": OptionalRequirement(bool),
             "peer_split_pushers": OptionalRequirement(bool),
+            "sparse_peer_push": OptionalRequirement(Optional[bool]),
+            "compact_exchange": OptionalRequirement(Optional[bool]),
+            "exchange_cta_count": OptionalRequirement(Optional[int]),
+            "parallel_helper_fold": OptionalRequirement(Optional[bool]),
             "alternate_token_tile_n": OptionalRequirement(Optional[int]),
             "alternate_decode_lead": OptionalRequirement(Optional[int]),
             "alternate_weight_evict": OptionalRequirement(Optional[str]),
@@ -533,7 +537,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             {
                 **impl_desc,
                 "pusher_cta_count": self.pusher_cta_count,
-                "refine_participant_groups": self.refine_participant_groups,
+                "refine_participant_groups": (int(os.environ.get("MEGAMOE_REFINE_GROUPS", "0")) or self.refine_participant_groups),
                 "refine_output_stages": self.refine_output_stages,
                 "strided_n192": self.cta_tile_n == 192,
                 **({"runtime_tile_mode": self._runtime_tile_mode, "workspace_strided_n192": self.workspace_strided_n192} if self._runtime_tile_mode is not None else {}),
@@ -700,7 +704,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 batch_invariant=self.batch_invariant,
                 num_experts=self.adaptive_route_experts or self.expert_count,
                 shared_term=self.reduce_shared_output,
-                outlive_producer=self.shared_expert and self.epilogue.combine_ll_encoded,
+                outlive_producer=(self.shared_expert and self.epilogue.combine_ll_encoded and os.environ.get("MEGAMOE_NO_OUTLIVE", "0") != "1"),
                 rms_norm=self.rms_norm,
                 # Small buckets spread a token over a CTA cluster (more SMs per token); from 256 tokens per rank one
                 # CTA per token wins: the reduce starts under the producer tail, where a cluster waits for a GPC to
@@ -1012,6 +1016,10 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             + (f"_epipf{self.epilogue_entry_prefetch_mb}" if self.epilogue_entry_prefetch_mb is not None else "")
             + ("_ring" if self.token_comm.peer_ring_order else "")
             + ("_ps" if self.token_comm.peer_split_pushers else "")
+            + ("_nospp" if self.token_comm.sparse_peer_push != self.token_comm._default_sparse_peer_push else "")
+            + ("_nocex" if self.token_comm.compact_exchange != self.token_comm._default_compact_exchange else "")
+            + (f"_exc{self.token_comm.exchange_cta_count_override}" if self.token_comm.exchange_cta_count_override != self.token_comm._default_exchange_cta_count else "")
+            + (f"_phf{int(self.token_comm.parallel_helper_fold)}" if self.token_comm.parallel_helper_fold != self.token_comm._default_parallel_helper_fold else "")
             + (f"_altn4_{self.alternate_token_tile_n}" if self.alternate_token_tile_n is not None else "")
             + (f"_g{self._runtime_tile_mode}_{self.runtime_tile_gate_role}" if self.runtime_tile_gate_role is not None else "")
             + ("_notc" if self.skip_token_comm else "")
@@ -2179,7 +2187,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 self._device_workspace.ptr(self.token_comm.sizes_ready_region),
                 lambda value: value == Int32(1),
                 scope="gpu",
-                sleep_cycles=150,
+                sleep_cycles=int(os.environ.get("MEGAMOE_SPIN_SLEEP", "150")),
             )
             iket.range_pop()
             if cutlass.const_expr(self.decode_lead is not None):

@@ -10,8 +10,8 @@ import subprocess
 import sys
 import tempfile
 
-BASELINE = "2ff66aa301486a6fc8f88123ab7552f78b851342"
-PATCHED_TREE = "0162c6a2115efa085478d1c8d779801159565f0a"
+BASELINE = "f77324213cccb2c69697743e4ae3e860d1638075"
+PATCHED_TREE = "6bdbdb4bc4c3eced22b77d82226b9e73095d191c"
 KERNELS = (
     "BatchInvariantMegaMoE",
     "RubinTrainingFwdGluMegaMoE",

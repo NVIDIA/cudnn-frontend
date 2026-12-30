@@ -123,9 +123,10 @@ output is unchanged. Ordinary rollout retains automatic router tuning.
 
 Rollout prepares its resources lazily. Training requires a collective
 `MoeEp.prepare_training()` before the first `training_forward()`. One
-instance can run both roles sequentially. Rollout returns a fresh BF16
-tensor. Training returns the active rows of the instance's symmetric
-output, which a later training call can overwrite.
+instance can run both roles sequentially. Rollout returns a fresh tensor,
+BF16 by default. BF16 pointwise experts can request FP32 output.
+Training returns the active rows of the instance's symmetric output,
+which a later training call can overwrite.
 
 ### BF16, FP4 and mixed formats
 

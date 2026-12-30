@@ -519,7 +519,10 @@ class TopkReduce:
             # thread in flight without a register cap. The static path is fastest with one CTA per token (measured
             # on Rubin, K3.1 shape). Default: polled -> 4 (fewer when the token has fewer warps), static -> 1.
             token_warps = self.hidden_tiles // self._Lanes
-            if rms_cluster is None:
+            _rc_env = int(os.environ.get("MEGAMOE_RMS_CLUSTER", "0"))
+            if _rc_env > 0:
+                rms_cluster = _rc_env
+            elif rms_cluster is None:
                 rms_cluster = min(4, 1 << (token_warps.bit_length() - 1)) if self.ll_encoded else 1
             if rms_cluster not in (1, 2, 4, 8) or rms_cluster > token_warps:
                 raise ValueError(
@@ -770,6 +773,8 @@ class TopkReduce:
     ):
         """One thread per (token, hidden_tile) worker; the grid carries the
         token count. This is the default path."""
+        if cutlass.const_expr(os.environ.get("MEGAMOE_TOPK_EARLY_PDL", "0") == "1"):
+            cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(self.pdl and self.pdl_trigger_after_wait):
             cute.arch.griddepcontrol_wait()
         else:
@@ -829,7 +834,7 @@ class TopkReduce:
             target = cute.arch.load(ready_target.iterator, Int32, sem="relaxed", scope="gpu")
             for rank in cutlass.range_constexpr(cute.size(ready_flags.shape)):
                 while cute.arch.load(ready_flags.iterator + rank, Int32, sem="acquire", scope="sys") < target:
-                    nanosleep(64)
+                    nanosleep(int(os.environ.get("MEGAMOE_REDUCE_SLEEP", "64")))
         cute.arch.sync_threads()
 
     @cute.jit
@@ -939,6 +944,8 @@ class TopkReduce:
         fold, right before loading that term.
         The arithmetic is the bf16 ``_reduce_cell``'s (convert-then-FMA form), term for term.
         """
+        if cutlass.const_expr(os.environ.get("MEGAMOE_TOPK_LL_EARLY_PDL", "0") == "1"):
+            cute.arch.griddepcontrol_launch_dependents()
         threads = self.cta_threads
         hidden_per_thread = self.hidden_per_thread
         hidden_tiles = self.hidden_tiles
@@ -1034,7 +1041,7 @@ class TopkReduce:
                 while stale != Int64(0):
                     # Launched while the producer's last tiles still stream: one short sleep per round, then every
                     # stale slot is reloaded at once (never one sleep per slot).
-                    nanosleep(128)
+                    nanosleep(int(os.environ.get("MEGAMOE_REDUCE_SLEEP", "128")))
                     for j in cutlass.range_constexpr(nb):
                         if (_zero_half_mask(words[2 * j]) | _zero_half_mask(words[2 * j + 1])) != Int64(0):
                             low, high = ld_relaxed_sys_v2_b64(terms[b + j, None].iterator.toint())

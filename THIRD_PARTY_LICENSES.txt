@@ -411,7 +411,7 @@ specifications come from flashinfer/fused_moe/batch_invariant/ and flashinfer/ge
 The cuDNN Frontend port uses its own kernel compilation and quantization APIs. The
 models and cases in test/python/moe/cutedsl/lean/ come from flashinfer/batch_invariant/lean/.
 
-The MegaMoE training export at 2ff66aa301486a6fc8f88123ab7552f78b851342
+The MegaMoE training export at f77324213cccb2c69697743e4ae3e860d1638075
 includes FlashInfer batch-invariant arithmetic under
 python/cudnn/moe_ep/_megamoe_backend/cutedsl_src/helpers/bi_arithmetic/.
 The following modules retain the FlashInfer team copyright (2026) and
@@ -427,7 +427,7 @@ flashinfer/batch_invariant/lean/BIKernels/{MoEW4a16.lean,MoEW4a16Cases.lean}.
 
 The MegaMoE snapshot in python/cudnn/moe_ep/_megamoe_backend/cutedsl_src/
 includes FlashInfer contributions via cutedsl_megamoe (see VENDOR.md in that
-directory for the revisions). The files with FlashInfer copyright notices
+directory for the revision). The files with FlashInfer copyright notices
 in helpers/bi_arithmetic/ and the decoder in
 kernel_src/blackwell/inference/w4a16/decoder_nvfp4.py retain Apache-2.0.
 The files epilogue.py, mainloop.py, megamoe_kernel.py, tmem_epilogue.py
