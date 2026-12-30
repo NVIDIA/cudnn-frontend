@@ -248,7 +248,11 @@ def rank(graph, engines: List[BaseEngine], backend_plans: List[PlanConfig], mode
 
         import cudnn
 
-        lead = next((c.engine_id for c in backend_plans if c.mode in (cudnn.heur_mode.A, cudnn.heur_mode.B)), None)
+        # An entry deselect_engines() or a BATCH_INVARIANT selection already bars never runs, so it is not the lead.
+        lead = next(
+            (c.engine_id for c in backend_plans if c.mode in (cudnn.heur_mode.A, cudnn.heur_mode.B) and not graph._backend_entry_barred(c)),
+            None,
+        )
         facts = dataclasses.replace(facts, backend_lead_engine=None if lead is None else int(lead))
     plans = _assemble(modes, lambda kind: list(recommend(kind, facts, offered)), backend_plans)
     own = set(offered.values())
