@@ -531,6 +531,11 @@ def _tmaldg_warp_group(
                 bars.mb_kv_full[kv_state.idx].smem_ptr,
             )
             kv_state = advance(kv_state, STAGES)
+        # Exit drain: the MMA warp frees each slot with an async tcgen05.commit on kv_empty and nothing above waits for the
+        # last STAGES of them; wait here so none lands on this CTA's shared memory after it has exited.
+        for _s in cutlass.range_constexpr(STAGES):
+            bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
+            kv_state = advance(kv_state, STAGES)
 
 
 @cute.jit
@@ -1522,5 +1527,6 @@ def compile(  # noqa: A001
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
+        portable=True,
         symbol="frost_sdpa_fwd_decode",
     )

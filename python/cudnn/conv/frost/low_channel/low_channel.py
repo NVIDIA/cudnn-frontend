@@ -1,0 +1,163 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Small-channel implicit convolution using FROST-style register MMA primitives."""
+
+import cutlass
+import cutlass.cute as cute
+from cutlass.experimental import primitives as prims
+import cuda.bindings.driver as cuda
+from cudnn.frost.tile_dsl.mma import mma_m16n8k16_f32
+
+
+@cute.kernel
+def lowc_conv(
+    X: cute.Tensor,
+    W: cute.Tensor,
+    B,
+    SIDE,
+    Y: cute.Tensor,
+    N: cutlass.Constexpr[int],
+    HI: cutlass.Constexpr[int],
+    WI: cutlass.Constexpr[int],
+    CI: cutlass.Constexpr[int],
+    CO: cutlass.Constexpr[int],
+    HO: cutlass.Constexpr[int],
+    WO: cutlass.Constexpr[int],
+    R: cutlass.Constexpr[int],
+    S: cutlass.Constexpr[int],
+    SH: cutlass.Constexpr[int],
+    SW: cutlass.Constexpr[int],
+    PH: cutlass.Constexpr[int],
+    PW: cutlass.Constexpr[int],
+    BIAS: cutlass.Constexpr[bool],
+    SIDE_SCALE: cutlass.Constexpr[int],
+    RELU: cutlass.Constexpr[bool],
+    WM: cutlass.Constexpr[int],
+    WN: cutlass.Constexpr[int],
+    TN: cutlass.Constexpr[int],
+    TM: cutlass.Constexpr[int],
+):
+    tid = cute.arch.thread_idx()[0]
+    lane = tid % 32
+    warp = tid // 32
+    bx, by, _ = cute.arch.block_idx()
+    warp_m, warp_n = warp // WN, warp % WN
+    row0 = bx * (16 * WM * TM) + warp_m * 16 + lane // 4
+    col0 = by * (8 * WN * TN) + warp_n * 8
+    cc = (lane % 4) * 2
+    xp, wp, yp = X.iterator.raw_ptr(), W.iterator.raw_ptr(), Y.iterator.raw_ptr()
+    if cutlass.const_expr(BIAS):
+        bp = B.iterator.raw_ptr()
+    acc = cutlass.Array(cutlass.Float32, TM * TN * 4, alignment=16)
+    for i in cutlass.range_constexpr(TM * TN * 4):
+        acc[i] = cutlass.Float32(0.0)
+    for kk in cutlass.range_constexpr((R * S * CI + 15) // 16):
+        ar = cutlass.Array(cutlass.Int32, TM * 4, alignment=16)
+        br = cutlass.Array(cutlass.Int32, TN * 2, alignment=8)
+        for mi in cutlass.range_constexpr(TM):
+            for i in cutlass.range_constexpr(4):
+                m = row0 + mi * WM * 16 + (i % 2) * 8
+                k = kk * 16 + cc + (i // 2) * 8
+                n = m // (HO * WO)
+                oh = m // WO % HO
+                ow = m % WO
+                kh = k // (S * CI)
+                kw = k // CI % S
+                c = k % CI
+                ih = oh * SH + kh - PH
+                iw = ow * SW + kw - PW
+                av = cutlass.Int32(0)
+                if cutlass.const_expr(CI % 2 == 0):
+                    if (n < N) & (kh < R) & (ih >= 0) & (ih < HI) & (iw >= 0) & (iw < WI):
+                        av = prims.load_ext(xp + ((n * HI + ih) * WI + iw) * CI + c, dtype=cutlass.Int32)
+                else:
+                    half0, half1 = cutlass.Int16(0), cutlass.Int16(0)
+                    if (n < N) & (kh < R) & (ih >= 0) & (ih < HI) & (iw >= 0) & (iw < WI):
+                        half0 = prims.load_ext(xp + ((n * HI + ih) * WI + iw) * CI + c, dtype=cutlass.Int16)
+                    k1 = k + 1
+                    kh1 = k1 // (S * CI)
+                    kw1 = k1 // CI % S
+                    c1 = k1 % CI
+                    ih1 = oh * SH + kh1 - PH
+                    iw1 = ow * SW + kw1 - PW
+                    if (n < N) & (kh1 < R) & (ih1 >= 0) & (ih1 < HI) & (iw1 >= 0) & (iw1 < WI):
+                        half1 = prims.load_ext(xp + ((n * HI + ih1) * WI + iw1) * CI + c1, dtype=cutlass.Int16)
+                    av = cutlass.Vector.from_elements((half0, half1), cutlass.Int16).bitcast(cutlass.Int32)[0]
+                ar[mi * 4 + i] = av
+        for ni in cutlass.range_constexpr(TN):
+            oc = col0 + ni * WN * 8 + lane // 4
+            for i in cutlass.range_constexpr(2):
+                k = kk * 16 + cc + i * 8
+                bv = cutlass.Int32(0)
+                if cutlass.const_expr(CI % 2 == 0):
+                    if (oc < CO) & (k < R * S * CI):
+                        bv = prims.load_ext(wp + oc * (R * S * CI) + k, dtype=cutlass.Int32)
+                else:
+                    half0, half1 = cutlass.Int16(0), cutlass.Int16(0)
+                    if (oc < CO) & (k < R * S * CI):
+                        half0 = prims.load_ext(wp + oc * (R * S * CI) + k, dtype=cutlass.Int16)
+                    if (oc < CO) & (k + 1 < R * S * CI):
+                        half1 = prims.load_ext(wp + oc * (R * S * CI) + k + 1, dtype=cutlass.Int16)
+                    bv = cutlass.Vector.from_elements((half0, half1), cutlass.Int16).bitcast(cutlass.Int32)[0]
+                br[ni * 2 + i] = bv
+        for mi in cutlass.range_constexpr(TM):
+            for ni in cutlass.range_constexpr(TN):
+                idx: cutlass.Constexpr = (mi * TN + ni) * 4
+                a0, a1, a2, a3 = mma_m16n8k16_f32(
+                    ar[mi * 4],
+                    ar[mi * 4 + 1],
+                    ar[mi * 4 + 2],
+                    ar[mi * 4 + 3],
+                    br[ni * 2],
+                    br[ni * 2 + 1],
+                    acc[idx],
+                    acc[idx + 1],
+                    acc[idx + 2],
+                    acc[idx + 3],
+                    X.element_type,
+                )
+                acc[idx], acc[idx + 1], acc[idx + 2], acc[idx + 3] = a0, a1, a2, a3
+    for mi in cutlass.range_constexpr(TM):
+        for ni in cutlass.range_constexpr(TN):
+            for rr in cutlass.range_constexpr(2):
+                m = row0 + mi * WM * 16 + rr * 8
+                oc = col0 + ni * WN * 8 + cc
+                if (m < N * HO * WO) & (oc < CO):
+                    idx: cutlass.Constexpr = (mi * TN + ni) * 4 + rr * 2
+                    v0, v1 = acc[idx], acc[idx + 1]
+                    if cutlass.const_expr(SIDE_SCALE != 0):
+                        sbits = prims.load_ext(SIDE.iterator.raw_ptr() + m * CO + oc, dtype=cutlass.Int32)
+                        ss = cutlass.Vector.from_elements((sbits,), cutlass.Int32).bitcast(X.element_type)
+                        v0, v1 = prims.fma_packed_f32x2(
+                            (ss[0].to(cutlass.Float32), ss[1].to(cutlass.Float32)),
+                            (cutlass.Float32(SIDE_SCALE), cutlass.Float32(SIDE_SCALE)),
+                            (v0, v1),
+                            ftz=False,
+                            rnd=prims.FPRoundingMode.RN,
+                        )
+                    if cutlass.const_expr(BIAS):
+                        bbits = prims.load_ext(bp + oc, dtype=cutlass.Int32)
+                        bb = cutlass.Vector.from_elements((bbits,), cutlass.Int32).bitcast(X.element_type)
+                        v0, v1 = prims.add_packed_f32x2(
+                            (v0, v1), (bb[0].to(cutlass.Float32), bb[1].to(cutlass.Float32)), ftz=False, rnd=prims.FPRoundingMode.RN
+                        )
+                    if cutlass.const_expr(RELU):
+                        v0, v1 = cute.math.max(v0, cutlass.Float32(0.0), propagate_nan=True), cute.math.max(v1, cutlass.Float32(0.0), propagate_nan=True)
+                    packed = cutlass.Vector.from_elements((v0.to(Y.element_type), v1.to(Y.element_type)), Y.element_type).bitcast(cutlass.Int32)[0]
+                    prims.store_ext(packed, yp + m * CO + oc)
+
+
+lowc_conv.set_name_prefix("cudnn")
+
+
+class Conv:
+    def __init__(self, shape, wm, wn, tn, tm):
+        n, hi, wi, ci, co, ho, wo, r, s, sh, sw, ph, pw, groups, bias, side, relu = shape
+        assert groups == 1 and co % 2 == 0 and 1 <= ci <= 32 and r == s and r in (1, 3, 7)
+        self.args = (n, hi, wi, ci, co, ho, wo, r, s, sh, sw, ph, pw, bias, side, relu, wm, wn, tn, tm)
+        self.grid = ((n * ho * wo + 16 * wm * tm - 1) // (16 * wm * tm), (co + 8 * wn * tn - 1) // (8 * wn * tn), 1)
+        self.threads = wm * wn * 32
+
+    @cute.jit
+    def __call__(self, x: cute.Tensor, w: cute.Tensor, b, side, y: cute.Tensor, stream: cuda.CUstream):
+        lowc_conv(x, w, b, side, y, *self.args).launch(grid=self.grid, block=(self.threads, 1, 1), stream=stream)

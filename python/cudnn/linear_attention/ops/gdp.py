@@ -35,7 +35,7 @@ from .common import (
     summary_setup_context,
     torch_dtype_to_cudnn,
 )
-from .gdp_open_chunk import OPEN_PIECE_ROWS, WINDOW_LONG_ROWS, check_accepted, check_open_chunk, check_span, device_positions, open_chunk_size
+from .gdp_open_chunk import OPEN_PIECE_ROWS, check_accepted, check_open_chunk, check_span, device_positions, open_chunk_size
 from .gdp_open_chunk import span_positions, window_limit
 from .gdp_train_states import OPERAND_NAMES, check_train_states, refuse_train_states_flags, train_state_rows, train_state_slots
 
@@ -1828,7 +1828,7 @@ def gdp_backward(ctx, dO, dFinal, dstate_checkpoints, d_composed_initial_state, 
     initial_state = ctx.initial_state
 
     if dO is None:
-        dO = torch.zeros(q.shape[0], max(q.shape[1], v.shape[1]), v.shape[2], dtype=q.dtype, device=q.device)
+        dO = torch.zeros(q.shape[0], max(q.shape[1], v.shape[-2]), v.shape[-1], dtype=q.dtype, device=q.device)
     dstate_in = dFinal if (dFinal is not None and dFinal.numel() > 0) else None
     dq, dk, dv, dg, dbeta, dstate0, d_a_log, d_dt_bias = (bwd or torch.ops.cudnn.gated_delta_product_bwd)(
         dO,
@@ -1966,8 +1966,8 @@ def gated_delta_product_open_chunk_size(
     matter.  The head counts are the call's (the heads of one rank under tensor parallelism).  ``long_sequences``: the
     row for sequences past 8192 tokens, 131072 bytes per head larger (it keeps the open piece of the schedule
     ``call_invariant`` cuts such a sequence by); a buffer of the default size holds sequences of up to 8192 tokens, and
-    a call takes the path of the size its buffer has.  A window call (``num_accepted_tokens``) takes rows of the
-    default size."""
+    a call takes the path of the size its buffer has.  A window call (``num_accepted_tokens``) takes rows of either
+    size."""
     return open_chunk_size(num_heads, num_v_heads, num_k_heads, long_sequences)
 
 
@@ -2177,9 +2177,11 @@ def gated_delta_product(
             while the slot's 64-token block is open: :func:`gated_delta_product_window_limit` is the most tokens a
             window may hold for every draft to stay so.  A count that does not lead to the position, a position
             behind the tokens the slot holds or in front of its last block boundary is refused as a position
-            mismatch is (NaN rows, the slot invalid).  A window call runs inside a sequence's first 8192 tokens, on
-            rows of the default size: with rows of the ``long_sequences`` size it is a ``ValueError``, and a window
-            that would take the sequence past 8192 tokens is refused as a position past the slot's token range is.
+            mismatch is (NaN rows, the slot invalid).  A window call runs on rows of either size.  On rows of the
+            default size a window that would take the sequence past 8192 tokens is refused as a position past the
+            slot's token range is; on rows of the ``long_sequences`` size a window runs at any position the rows
+            serve (before and past 8192 tokens under the dtypes, gate form and head counts that take a sequence
+            past them), with the bytes of the same tokens fed one call at a time.
         train_states: with ``call_invariant`` and no ``initial_state``, a caller-owned fp32 buffer
             ``[slots, HO, 64, 128]`` (:func:`gated_delta_product_train_state_slots` rows or more, contiguous, 16-byte
             aligned, sharing no bytes with another operand) that the forward's own launch fills with the state each
@@ -2294,8 +2296,6 @@ def gated_delta_product(
             raise ValueError("gated_delta_product: output_context cannot combine with overwrite_initial_state or state_indices (inference only)")
         if open_chunk is not None:
             long_rows = open_chunk.dim() == 2 and open_chunk.shape[1] == open_chunk_size(q.shape[1], v.shape[-2], k.shape[-2], True)
-            if long_rows and num_accepted_tokens is not None:
-                raise ValueError(f"gated_delta_product: {WINDOW_LONG_ROWS}")
             stepped = q.dtype == torch.bfloat16 and not safe_gate and not use_beta_sigmoid_in_kernel and q.shape[1] == v.shape[-2] == k.shape[-2]
             positions = device_positions(positions, state_indices, cu_seqlens, q.shape[0], q.device, long_rows and stepped, long_rows)
             if q.shape[0] == 0:

@@ -71,8 +71,10 @@ def make_cfg_d128_fp8_decode(params: TemplateParams) -> Tuple[CfgD128Fp8Decode, 
     for ok, message in checks:
         if not ok:
             raise ValueError(f"d128 FP8 decode: {message}")
-    # The 64-row body runs two softmax warpgroups (alternate KV tiles); the swap-AB tiles four warps per 16 columns.
+    # The 64-row body runs two softmax warpgroups (alternate KV tiles), plus a scheduler warp when its CTAs are persistent; the
+    # swap-AB tiles four warps per 16 columns.
     softmax_warps = 8 if params.decode_q_tile == 64 else 4 * (params.decode_q_tile // 16)
+    total_warps = softmax_warps + (3 if params.decode_q_tile == 64 and getattr(params, "decode_persist", 0) else 2)
     cfg = CfgD128Fp8Decode(
         N_Q=params.decode_q_tile,
         # Two CTAs per SM leave the shared memory for five K / V stages; one CTA per SM (the 64-row body, or a 32-column launch
@@ -81,8 +83,8 @@ def make_cfg_d128_fp8_decode(params: TemplateParams) -> Tuple[CfgD128Fp8Decode, 
         SOFTMAX_WARPS=softmax_warps,
         MMA_WARP_ID=softmax_warps,
         TMALDG_WARP_ID=softmax_warps + 1,
-        TOTAL_WARPS=softmax_warps + 2,
-        THREADS_PER_CTA=32 * (softmax_warps + 2),
+        TOTAL_WARPS=total_warps,
+        THREADS_PER_CTA=32 * total_warps,
         DTYPE_QKV=params.dtype_qkv,
         DTYPE_O=dtype_o,
         BPE_O=bpe(dtype_o),

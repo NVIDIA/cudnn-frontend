@@ -3,6 +3,10 @@
 
 """The native D256 body over the shared parser, workspace and prepared chain."""
 
+import torch
+
+from cudnn.sdpa.bwd import api_dsl_sm107 as _sm107
+from cudnn.sdpa.bwd import prepared_sm107 as _prepared
 from cudnn.sdpa.bwd.api_dsl_sm107 import SdpaBwdDslSm107
 
 from .config import PROFILE
@@ -12,6 +16,15 @@ from .contract import KERNEL_FILE, LEGACY_ROW, NAME, TEMPLATE_TAG
 class SdpaBwdDslSm107D256FourByOne(SdpaBwdDslSm107):
     _NAME = NAME
     _BINDING_NAME = LEGACY_ROW
+
+    def _allow_head_subgroups(self) -> bool:
+        """The dense BF16 chain folds global dK/dV partials after all head chunks.
+
+        Smaller chunks share their group's single K head in the grouped dQ
+        rendering. Keep FP16, packed, per-member dQ and other arch lines on
+        their original whole-group choices.
+        """
+        return not self.thd and self.dtype == torch.bfloat16 and _sm107.DQ_SINGLE_LAUNCH and 107 <= _prepared._sm(self) <= 109
 
     def _check_head_dims(self):
         self._value_error_if(

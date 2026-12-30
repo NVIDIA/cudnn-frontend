@@ -47,7 +47,8 @@ def _host(lse, prefix, output, batch, tokens, heads, max_seqlen, strides, prefix
 
 @lru_cache(maxsize=128)
 def compile_packed_lse(prefix_dtype, device_index, arch):
-    key = template_key(globals(), locals(), "compile_packed_lse")
+    # The ordinal is not part of the kernel (the arch is in the options): another GPU of this part reuses the entry.
+    key = template_key(globals(), {k: v for k, v in locals().items() if k != "device_index"}, "compile_packed_lse")
     prefix_type = {"torch.int32": cutlass.Int32, "torch.int64": cutlass.Int64}[prefix_dtype]
 
     def pointer(dtype):
@@ -67,5 +68,6 @@ def compile_packed_lse(prefix_dtype, device_index, arch):
         driver.CUstream(0),
         options=f"--enable-tvm-ffi --gpu-arch {arch}",
         cache_key=key,
+        portable=True,
         symbol="cudnn_sdpa_packed_lse",
     )

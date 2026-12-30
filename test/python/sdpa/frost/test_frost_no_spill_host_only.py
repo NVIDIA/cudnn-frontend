@@ -61,7 +61,7 @@ elif body == "sm90_bwd":
     from cudnn.sdpa.bwd.kernels.sm90 import prepared_host
 
     prepared_host.compile_host(bwd_geometry(), relay_workspace_layout(B, HQ, S, d)[0], CDT, 0 if causal else None, ratio=HQ // HKV)
-elif body in ("sm100_fwd", "sm100_fwd_decode"):
+elif body in ("sm100_fwd", "sm100_fwd_decode", "sm100_fwd_bias_f32"):
     import inspect
 
     from cudnn.sdpa.fwd.api_dsl import _exp2_fma_split_for, _load_kernel_template, _load_sm100_kernel_module, supported_cgas_for
@@ -73,27 +73,30 @@ elif body in ("sm100_fwd", "sm100_fwd_decode"):
         params = TemplateParams(dtype_qkv=DT, dtype_o=DT, cta_mma=1, **mask)
     else:
         cta = max(supported_cgas_for((d, dv), fp8=False, device_cc=cc))
-        params = TemplateParams(dtype_qkv=DT, dtype_o=DT, cta_mma=cta, qh_per_kh=HQ // HKV, exp2_fma_split=_exp2_fma_split_for(cc, kind="f16", flavor=(d, dv)), **mask)
+        bias = {"bias_mode": 4, "bias_f32": int(body == "sm100_fwd_bias_f32")} if body.startswith("sm100_fwd_bias") else {}
+        params = TemplateParams(dtype_qkv=DT, dtype_o=DT, cta_mma=cta, qh_per_kh=HQ // HKV, exp2_fma_split=_exp2_fma_split_for(cc, kind="f16", flavor=(d, dv)), **mask, **bias)
     if (d, dv) == (192, 128):
         from cudnn.sdpa.fwd.kernels.sm100.d192_f16_multi_q.contract import KERNEL_FILE, NAME, Geometry
 
         mod = _load_kernel_template(KERNEL_FILE, Geometry(cga=params.cta_mma).configure_params(params), NAME)
     else:
         mod = _load_sm100_kernel_module((d, dv), params, fp8=False, pertensor=False, rubin=False)
-    mod.compile(**{k: v for k, v in {"d_qk": d, "d_v": dv}.items() if k in inspect.signature(mod.compile).parameters})
+    kw = {"d_qk": d, "d_v": dv, "has_bias": body.startswith("sm100_fwd_bias")}
+    mod.compile(**{k: v for k, v in kw.items() if k in inspect.signature(mod.compile).parameters})
 elif body == "sm100_bwd":
     from cudnn.sdpa.bwd.d128_contract import workspace_layout
     from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.prepared_host import compile_host_accum
 
     compile_host_accum(bwd_geometry(), workspace_layout(B, HQ, S, d)[0], CDT, causal, int(arch[3:6]), 0)
-elif body == "sm120_fwd":
+elif body in ("sm120_fwd", "sm120_fwd_bias", "sm120_fwd_bias_io"):
     from cudnn.sdpa.fwd.api_dsl import _load_sm120_kernel_module
     from cudnn.sdpa.fwd.config_sm120 import TemplateParams
 
     tiles = {256: {"q_tile": 64, "kv_tile": 64}, 512: {"q_tile": 64, "kv_tile": 32}}.get(d, {})
     params = TemplateParams(dtype_qkv=DT, dtype_o=DT, window_right=0 if causal else None, **tiles)
     mod = _load_sm120_kernel_module({256: (256, 256), 512: (512, 512)}.get(d), params)  # None: the general template
-    mod.compile((12, 0), b=B, qh=HQ, kh=HKV, sq=S, skv=S, d_qk=d, d_v=dv)
+    bias = {"sm120_fwd_bias": {"bias_dtype": "float32"}, "sm120_fwd_bias_io": {"bias_dtype": "io"}}.get(body, {})
+    mod.compile((12, 0), b=B, qh=HQ, kh=HKV, sq=S, skv=S, d_qk=d, d_v=dv, **bias)
 elif body == "sm120_bwd":
     import os
 
@@ -145,12 +148,23 @@ _CASES = [
     ("sm_100a", "sm100_fwd", 256, 256, 8),
     ("sm_100a", "sm100_fwd", 512, 512, 8),
     ("sm_100a", "sm100_fwd_decode", 128, 128, 8),
+    ("sm_100a", "sm100_fwd_bias_f32", 128, 128, 8),
+    ("sm_100a", "sm100_fwd_bias_f32", 192, 128, 8),
+    ("sm_100a", "sm100_fwd_bias_f32", 256, 256, 8),
     ("sm_100a", "sm100_bwd", 128, 128, 1),
     ("sm_103a", "sm100_fwd", 128, 128, 8),
     ("sm_103a", "sm100_bwd", 128, 128, 1),
     ("sm_120a", "sm120_fwd", 128, 128, 8),
     ("sm_120a", "sm120_fwd", 256, 256, 8),
     ("sm_120a", "sm120_fwd", 512, 512, 8),
+    ("sm_120a", "sm120_fwd_bias", 64, 64, 8),
+    ("sm_120a", "sm120_fwd_bias", 72, 72, 8),
+    ("sm_120a", "sm120_fwd_bias", 80, 80, 8),
+    ("sm_120a", "sm120_fwd_bias", 128, 128, 8),
+    ("sm_120a", "sm120_fwd_bias_io", 64, 64, 8),
+    ("sm_120a", "sm120_fwd_bias_io", 72, 72, 8),
+    ("sm_120a", "sm120_fwd_bias_io", 80, 80, 8),
+    ("sm_120a", "sm120_fwd_bias_io", 128, 128, 8),
     ("sm_120a", "sm120_bwd", 128, 128, 8),
     ("sm_120a", "sm120_bwd", 256, 256, 8),
     ("sm_120a", "sm120_bwd_wide", 512, 512, 8),
@@ -165,6 +179,8 @@ _ALLOWED = {
     ("sm_103a", "sm100_fwd", 128, 128): (112, "pre-existing: 64-bit values of one role's item loop go to the stack on every supported DSL"),
     ("sm_100a", "sm100_fwd", 256, 256): (24, "pre-existing frame on every supported DSL"),
     ("sm_100a", "sm100_fwd_decode", 128, 128): (8, "pre-existing frame on every supported DSL"),
+    ("sm_100a", "sm100_fwd_bias_f32", 128, 128): (112, "the plain body's pre-existing frame; the FP32 bias read adds none"),
+    ("sm_100a", "sm100_fwd_bias_f32", 256, 256): (24, "the plain body's pre-existing frame; the FP32 bias read adds none"),
 }
 
 # Called subroutines with frames of their own that never run on the steady-state path: the IEEE-division slow path (only

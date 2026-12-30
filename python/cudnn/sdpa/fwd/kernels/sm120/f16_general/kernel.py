@@ -81,6 +81,7 @@ from cudnn.sdpa.fwd.kernels.thd_helpers import (
     THD_SETUP_THREADS,
 )
 from cudnn.sdpa.fwd.kernels.sm120._common import (
+    device_scale_terms,
     thd_row_origin,
     load_paged_half_tile,
     SCHED_L2_BUDGET_BYTES,
@@ -95,6 +96,7 @@ from cudnn.sdpa.fwd.config_sm120 import (
     SEQ_Q_TILES as _SEQ_Q_TILES,
     GENERAL_HEAD_TILES as _SUPPORTED_HEAD_TILES,
     TemplateParams,
+    bias_decline,
     paged_head_dims_supported,
     register_budgets,
     validate_params,
@@ -961,6 +963,7 @@ class SM120FusedMultiHeadAttentionForward:
         consume_scratch=None,
         bias=None,
         score_scale=None,
+        q_bits=None,
     ) -> cutlass.Int32:
         """One unit of work: the (Q tile, sequence, head) triple named by
         q_tile_idx, batch_idx and head_idx.
@@ -1257,6 +1260,9 @@ class SM120FusedMultiHeadAttentionForward:
 
             # Load Q into registers.
             q_regs = self.load_q_tile(basic_params)
+            if cutlass.const_expr(q_bits is not None):  # a device attn_scale's sign / zero (device_scale_terms)
+                for i in cutlass.range_constexpr(self.qk_d_frags * 4):
+                    q_regs[i] = (q_regs[i] ^ q_bits[0]) & q_bits[1]
             if cutlass.const_expr(PARAMS.negate_scores):  # attn_scale < 0; the host passes |attn_scale| (#1435)
                 for i in cutlass.range_constexpr(self.qk_d_frags * 4):
                     q_regs[i] = q_regs[i] ^ cutlass.Int32(-2147450880)  # 0x80008000: every element's sign bit
@@ -1542,6 +1548,7 @@ class SM120FusedMultiHeadAttentionForward:
         thd_origin_specs: cutlass.Constexpr = None,
         bias=None,
         score_scale=None,
+        attn_scale=None,
     ) -> None:
         """SM120 FMHA prefill kernel.
 
@@ -1564,6 +1571,11 @@ class SM120FusedMultiHeadAttentionForward:
         tidx, _, _ = cute.arch.thread_idx()
         lane = tidx % cute.arch.WARP_SIZE
         warp = cute.arch.warp_idx()
+        q_bits = None
+        if cutlass.const_expr(attn_scale is not None):
+            # A device-resident attn_scale (the host passes log2(e)): loaded once per CTA, any sign.
+            softmax_scale_log2, q_flip, q_keep = device_scale_terms(softmax_scale_log2, attn_scale)
+            q_bits = (q_flip, q_keep)
 
         # Shared-memory layout:
         #   sK: one kv_tile x head_tile_qk K tile
@@ -1678,6 +1690,7 @@ class SM120FusedMultiHeadAttentionForward:
                     consume_scratch=consume_scratch,
                     bias=bias,
                     score_scale=score_scale,
+                    q_bits=q_bits,
                 )
                 _uid = thd_claim_next(seq_kv_lens, cutlass.Int32(4 * _nb + 3), _slot, cutlass.Int32(tidx))
         else:
@@ -1756,6 +1769,7 @@ class SM120FusedMultiHeadAttentionForward:
                 consume_scratch=consume_scratch,
                 bias=bias,
                 score_scale=score_scale,
+                q_bits=q_bits,
             )
 
     kernel.set_name_prefix("cudnn")
@@ -1785,6 +1799,7 @@ class SM120FusedMultiHeadAttentionForward:
         thd_origin_specs: cutlass.Constexpr = None,
         bias: Optional[cute.Tensor] = None,
         score_scale: Optional[cutlass.Float32] = None,
+        attn_scale: Optional[cute.Tensor] = None,
     ) -> None:
         """Launch the SM120 cutlass FMHA kernel.
 
@@ -1994,6 +2009,7 @@ class SM120FusedMultiHeadAttentionForward:
             thd_origin_specs=thd_origin_specs,
             bias=bias,
             score_scale=score_scale,
+            attn_scale=attn_scale,
         ).launch(
             grid=grid,
             block=(self.threads_per_cta, 1, 1),
@@ -2029,20 +2045,25 @@ def compile(  # noqa: A001
     persistent_ctas: int = 0,
     thd_origin_specs=None,
     bias_dtype: Optional[str] = None,
+    has_device_scale: bool = False,
 ) -> Callable:
-    """Compile the dense/packed pointer host; geometry binds at execution."""
+    """Compile the dense/packed pointer host; geometry binds at execution. ``has_device_scale`` (appended): the kernel loads
+    a device-resident FP32 attn_scale per CTA (any sign); the host's scale_softmax_log2 is then log2(e)."""
 
     _cache_key = _template_key(globals(), locals(), "compile")
     if not prepared or any(st is not None for st in (q_stride, k_stride, v_stride, o_stride)):
         raise ValueError("SM120 tensor compilation was retired; bind runtime strides through the prepared pointer entry")
     if PARAMS.page_size and not paged_head_dims_supported(d_qk, d_v):
         raise NotImplementedError("SM120 paged KV requires head dims divisible by 8 through 256")
-    if bias_dtype is not None and (
-        (d_qk, d_v) != (128, 128) or PARAMS.thd_varlen or PARAMS.page_size or PARAMS.pack_gqa or PARAMS.split_kv != 1 or thd_origin_specs is not None
-    ):
-        raise NotImplementedError("SM120 additive bias requires dense exact D128, unpaged, unsplit, unpacked prefill")
+    if bias_dtype is not None:
+        why = bias_decline(d_qk, d_v, thd=PARAMS.thd_varlen, paged=bool(PARAMS.page_size), split_kv=PARAMS.split_kv, pack_gqa=PARAMS.pack_gqa)
+        if why is not None or thd_origin_specs is not None:
+            raise NotImplementedError(why or "SM120 additive bias requires dense prefill without THD origins")
     if bias_dtype not in (None, "float32", "io"):
         raise ValueError("SM120 bias dtype must be float32 or io")
+    if has_device_scale and (bias_dtype is not None or PARAMS.negate_scores):
+        # The device scale carries its own sign; the bias arm folds a host 1 / scale.  Declined by the engine row first.
+        raise ValueError("a device attn_scale is not wired with the bias arm or a compiled negative scale")
     kernel = SM120FusedMultiHeadAttentionForward(
         in_dtype=STORAGE_DTYPE,
         out_dtype=STORAGE_DTYPE,
@@ -2082,4 +2103,5 @@ def compile(  # noqa: A001
         kv_dtype=KV_STORAGE_DTYPE,
         thd_origin_specs=thd_origin_specs,
         bias_dtype=(cutlass.Float32 if bias_dtype == "float32" else STORAGE_DTYPE) if bias_dtype is not None else None,
+        has_device_scale=has_device_scale,
     )

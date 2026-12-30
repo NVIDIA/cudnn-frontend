@@ -50,6 +50,7 @@ NEG = float("-inf")
 GD = 128  # head-dim depth of one gathered granule (128 slots x 128 d, 32 KiB)
 AHEAD_WALK = 2  # granules issued ahead of the one being consumed (a pipeline knob; bits do not depend on it)
 AHEAD_SPLIT = 3
+AHEAD_WALK_ONE = 3  # Hq32 walk with one chunk per row: items are short, so a deeper issue keeps the ring full
 WALK, SPLIT = 0, 1
 FIX_NT = 256
 
@@ -144,6 +145,32 @@ def _gather_q(cpa, mQ8, t, sQ8, tidx, HG: cutlass.Constexpr):
 
 
 @cute.jit
+def _warp_sum_scatter(x, lane, N: cutlass.Constexpr):
+    """Warp sums of x[0 .. N) with the xor tree 16, 8, 4, 2, 1 (each add is own + partner, as in a full butterfly, so
+    the bits match it). Offsets 16 / 8 / 4 halve the values a lane keeps: lane L ends with the sums of entries
+    _scatter_base(L, N) + k, k < N // 8, valid in every lane."""
+    n = N
+    for off in cutlass.range_constexpr(5):
+        o = 16 >> off
+        if cutlass.const_expr(off < 3):
+            half = n // 2
+            up = (lane & o) != 0
+            for k in cutlass.range_constexpr(half):
+                keep = cutlass.select_(up, x[half + k], x[k])
+                send = cutlass.select_(up, x[k], x[half + k])
+                x[k] = fp_rn.add(keep, cute.arch.shuffle_sync_bfly(send, offset=o, mask=-1, mask_and_clamp=31))
+            n = half
+        else:
+            for k in cutlass.range_constexpr(n):
+                x[k] = fp_rn.add(x[k], cute.arch.shuffle_sync_bfly(x[k], offset=o, mask=-1, mask_and_clamp=31))
+
+
+@cute.jit
+def _scatter_base(lane, N: cutlass.Constexpr):
+    return ((lane >> 4) & 1) * (N // 2) + ((lane >> 3) & 1) * (N // 4) + ((lane >> 2) & 1) * (N // 8)
+
+
+@cute.jit
 def _pidx(kt, h, row, HG: cutlass.Constexpr):
     """Flat REP-vector index of P^T[kt][row, h .. h + REP) in the MN-major operand layout (32-head swizzle atoms)."""
     return (kt * (HG * MT) + (h // 32) * (32 * MT) + row * 32 + h % 32) // REP
@@ -162,6 +189,8 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
     OR_COL = 2 * HG  # running O (BIG only)
     NCH = mIdx.shape[1] // CHUNK
     AHEAD = AHEAD_WALK if MODE == WALK else AHEAD_SPLIT
+    if cutlass.const_expr(MODE == WALK and NCH == 1 and not BIG):
+        AHEAD = AHEAD_WALK_ONE
 
     tidx, _, _ = cute.arch.thread_idx()
     blk, _, _ = cute.arch.block_idx()
@@ -382,11 +411,7 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                                 ob[j] = p0.to(cutlass.BFloat16)
                                 ob[j + 1] = p1.to(cutlass.BFloat16)
                             cute.autovec_copy(ob, sPv[_pidx(kt, h0g + sg * REP, row, HG), None])
-                    for j in cutlass.range_constexpr(HPG):
-                        x = lc[j]
-                        for sh in cutlass.range_constexpr(5):
-                            x = fp_rn.add(x, cute.arch.shuffle_sync_bfly(x, offset=16 >> sh, mask=-1, mask_and_clamp=31))
-                        lc[j] = x
+                    _warp_sum_scatter(lc, lane, HPG)
                     # every thread has read the max partials: head h's owner keeps its chunk max, then the sum
                     # partials replace the max partials in the same scratch
                     cute.arch.barrier()
@@ -394,9 +419,9 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                         cute.autovec_copy(sRedM[tidx, None], pv4)
                         mch_h = cute.arch.fmax(cute.arch.fmax(pv4[0], pv4[1]), cute.arch.fmax(pv4[2], pv4[3]))
                     cute.arch.barrier()
-                    if lane == 0:
-                        for j in cutlass.range_constexpr(HPG):
-                            sRedM[h0g + j, lg] = lc[j]
+                    if lane & 3 == 0:
+                        for j in cutlass.range_constexpr(HPG // 8):
+                            sRedM[h0g + _scatter_base(lane, HPG) + j, lg] = lc[j]
                 else:
                     for j in cutlass.range_constexpr(HPG):
                         mc[j] = F32(NEG)
@@ -437,14 +462,10 @@ def _bi_kernel(mQ8, mK8, mV8, mIdx, mVlen, mO, mLse, mPm, mPl, mPO, tmma_qk, tmm
                             ob[j + 1] = p1.to(cutlass.BFloat16)
                         pidx = (kt * P_STAGE + row * 32 + h0g) // REP
                         cute.autovec_copy(ob, sPv[pidx, None])
-                    for j in cutlass.range_constexpr(HPG):
-                        x = lc[j]
-                        for sh in cutlass.range_constexpr(5):
-                            x = fp_rn.add(x, cute.arch.shuffle_sync_bfly(x, offset=16 >> sh, mask=-1, mask_and_clamp=31))
-                        lc[j] = x
-                    if lane == 0:
-                        for j in cutlass.range_constexpr(HPG):
-                            sRedS[h0g + j, lg] = lc[j]
+                    _warp_sum_scatter(lc, lane, HPG)
+                    if lane & 3 == 0:
+                        for j in cutlass.range_constexpr(HPG // 8):
+                            sRedS[h0g + _scatter_base(lane, HPG) + j, lg] = lc[j]
                 cute.arch.fence_view_async_tmem_load()
 
             # ---- consume granule g ----

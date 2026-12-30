@@ -25,6 +25,7 @@ from typing import NamedTuple, Optional
 
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_FP16, DTYPE_KV_NVFP4, SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
 from cudnn.sdpa.fwd.config_common import pack_gqa_group_size
+from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import contract as _three_wg_contract
 
 SCALE_POSITIVE = 1
 SCALE_ZERO = 0
@@ -771,7 +772,7 @@ class TemplateParams:
     # api_dsl.D128_CLAIM_MIN_ROUNDS rounds of items per CTA. D512 refuses it.
     causal_claim: int = 0
     # Additive score bias, appended so every earlier specialization keeps its defaults. ``has_bias`` binds one
-    # [1|B, 1|H_q, S_q, S_kv] operand (key dim contiguous) whose element is added to scale * Q.K in natural units before
+    # [1|B, 1|H_q, 1|S_q, S_kv] operand (key dim contiguous) whose element is added to scale * Q.K in natural units before
     # masking and softmax (SDPA Rule S17); ``bias_fp32`` loads it as FP32 instead of the Q/K/V dtype. The bias leg is
     # dense, nonpaged, unsplit and unpacked, and FP32 only on the D512 body below its 512-column storage (a staged FP32
     # tile fits beside neither that storage nor the D128 template's, D128_NOT_SERVED); validate_params refuses the rest.
@@ -816,8 +817,12 @@ class TemplateParams:
     # K ring to two slots. The launcher runs it only when the bound V and its page table alias K's. Appended.
     shared_kv: bool = False
     # Dense execute-time shape overrides: grid, lengths and the output bound follow the live (B, S_q, S_kv), each at most
-    # its declaration. Unsplit, unpaged, unbiased half-precision multi-Q only, one tile per CTA in NATURAL order.
+    # its declaration. Unpaged, unbiased half precision (multi-Q unpacked and unsplit, or three-warpgroup), one tile per CTA
+    # in NATURAL order.
     dense_bounded: bool = False
+    # A device-resident FP32 attn_scale read at every launch (any sign; the host scale is 1). Three-warpgroup body only, half
+    # Q/K/V, positive scale_mode, no bias and outside the batch-invariant class. Appended.
+    device_scale: bool = False
 
 
 # The measured whole-group band: decode / MTP graphs (declared S_q 1-16, a THD envelope included), and THD queries over paged K/V
@@ -892,23 +897,33 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     persistent_thd = params.thd_varlen and params.persistent and flavor in MULTI_Q_THD_GEOMETRY and params.dtype_qkv in (DTYPE_FP16, DTYPE_BF16)
     if params.runtime_scale and not persistent_thd:
         raise ValueError("SM90 runtime attn_scale requires persistent THD")
+    if params.device_scale and (
+        flavor != D512_FLAVOR
+        or params.scale_mode != SCALE_POSITIVE
+        or params.has_bias
+        or params.batch_invariant
+        or params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16)
+        or params.dtype_kv != -1
+        or params.o_scale
+    ):
+        raise ValueError("SM90 device attn_scale: the three-warpgroup body over half Q/K/V, positive scale mode, no bias, not batch-invariant")
     if params.dense_bounded and (
-        flavor not in MULTI_Q_GEOMETRY
+        (flavor not in MULTI_Q_GEOMETRY and flavor != D512_FLAVOR)
         or params.thd_varlen
         or params.persistent
         or params.causal_walk
         or params.causal_claim
         or params.sched_policy != SCHED_NATURAL
         or params.page_size
-        or params.split_kv != 1
+        or (params.split_kv != 1 and not (flavor == D512_FLAVOR and _three_wg_contract.BOUNDED_SPLIT))
         or params.has_bias
         or params.batch_invariant
-        or params.pack_gqa
+        or (params.pack_gqa and flavor != D512_FLAVOR)
         or params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16)
         or params.dtype_kv != -1
     ):
         raise ValueError(
-            "SM90 dense shape overrides run the multi-Q body unsplit, unpaged, unbiased and unpacked, FP16/BF16, one tile per CTA in NATURAL order"
+            "SM90 dense shape overrides run the multi-Q body unpacked and unsplit or the three-warpgroup body, unpaged and unbiased, FP16/BF16, one tile per CTA in NATURAL order"
         )
     if (flavor in FLAVORS and flavor != D512_FLAVOR) or flavor == D64_FP8:
         declared = declared_features(

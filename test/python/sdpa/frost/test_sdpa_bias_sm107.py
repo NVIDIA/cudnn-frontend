@@ -797,7 +797,7 @@ def _check(out, ref, *, has_stats=True):
 # graph contract -- `_MASK_ONLY_CASES` carries the bottom-right keyless rows on the kv_mask arm alone); the bias in its four
 # broadcast forms (four TMA descriptors); the bias-MAGNITUDE cells (N(0, 1) x {1, 10} and the models' finite -1e9 key fold, which is
 # NOT an empty row by contract); the 64-wide tile at cga1 (1 tile) and cga2 (2 tiles).  ``bias``: the form -- "h" = [1, H, S, S],
-# "1" = [1, 1, S, S], "b" = [B, H, S, S], "b1" = [B, 1, S, S].  The table is shared with ``test_sdpa_bias_sm100.py`` (Rule S6: one
+# "1" = [1, 1, S, S], "b" = [B, H, S, S], "b1" = [B, 1, S, S]; "k" = [1, 1, 1, S_kv], "bk" = [B, 1, 1, S_kv] (one row for every query).  The table is shared with ``test_sdpa_bias_sm100.py`` (Rule S6: one
 # matrix per body on both arch lines); ``bias_x10`` is run there, here the magnitude cell is the one composed with the band.
 _CASES = {
     "dense_one_tile_bh1": dict(b=1, h=1, h_kv=1, s_q=128, s_kv=128),
@@ -814,6 +814,8 @@ _CASES = {
     "bias_head_broadcast": dict(b=2, h=4, h_kv=4, s_q=256, s_kv=256, bias="1"),
     "bias_per_batch": dict(b=2, h=4, h_kv=4, s_q=256, s_kv=256, bias="b"),
     "bias_per_batch_head_broadcast": dict(b=2, h=4, h_kv=4, s_q=256, s_kv=256, bias="b1"),
+    "bias_key_row": dict(b=2, h=4, h_kv=4, s_q=256, s_kv=256, bias="k"),
+    "bias_per_batch_key_row_tail_200": dict(b=3, h=2, h_kv=2, s_q=200, s_kv=200, bias="bk", bias_row_stride=208),
     "bias_x10": dict(b=2, h=4, h_kv=4, s_q=256, s_kv=256, bias_scale=10.0),
     "bias_x10_causal_384": dict(b=1, h=4, h_kv=4, s_q=384, s_kv=384, causal=True, bias_scale=10.0),
     "bias_neg1e9_key_fold": dict(b=2, h=4, h_kv=4, s_q=256, s_kv=256, neg_fold=True),
@@ -862,11 +864,12 @@ def _case_inputs(case, dtype, *, seed=0, kv_mask_p=None, table=None):
     k = _bhsd(c["b"], c["h_kv"], c["s_kv"], d, dtype)
     v = _bhsd(c["b"], c["h_kv"], c["s_kv"], d, dtype)
     form = c.get("bias", "h")
-    bb = c["b"] if form in ("b", "b1") else 1
+    bb = c["b"] if form in ("b", "b1", "bk") else 1
     bh = c["h"] if form in ("h", "b") else 1
+    rows = 1 if form in ("k", "bk") else c["s_q"]
     # A padded row stride (`bias_row_stride`: the TMA 16-byte rule at an S_kv % 8 != 0) makes the bias a strided VIEW; compact otherwise.
     row = c.get("bias_row_stride", c["s_kv"])
-    bias = (torch.randn(bb, bh, c["s_q"], row, device="cuda", dtype=torch.float32) * c.get("bias_scale", 1.0)).to(dtype)[..., : c["s_kv"]]
+    bias = (torch.randn(bb, bh, rows, row, device="cuda", dtype=torch.float32) * c.get("bias_scale", 1.0)).to(dtype)[..., : c["s_kv"]]
     if c.get("neg_fold"):
         # the models' finite key fold: 0 on a live key, -1e9 on a masked one (rounded to the io dtype like the models' bias)
         keep = torch.rand(bb, 1, 1, c["s_kv"], device="cuda") > 0.3

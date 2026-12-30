@@ -83,6 +83,7 @@ CHAIN_GROUP_TILE_TOKENS = 7
 DV_SPLIT_CHUNK_PCT = 86
 
 PIECE_TABLE_ALIGN = 256
+PIECE_TABLE_THREADS = 1024  # split_k.ORDER_THREADS: one CTA, a thread per sequence
 CHAIN_K_WARPS = 4
 CHAIN_ROW_GROUPS = 2
 CHAIN_WARPS = CHAIN_K_WARPS * CHAIN_ROW_GROUPS
@@ -650,6 +651,77 @@ def piece_table_body(
 
 
 # ---- state chain ----------------------------------------------------------------------------------
+
+
+@cute.kernel
+def frost_piece_table(
+    pieces: cutlass.Int32,
+    unit_chunks: cutlass.Constexpr[int],
+    b_t: cutlass.Constexpr[int],
+    expand_num: cutlass.Constexpr[int],
+    length_rule: cutlass.Constexpr[bool],
+    heads_out: cutlass.Int32,
+    num_seqs: cutlass.Int32,
+    mCu: cute.Tensor,
+    mCuPieces: cute.Tensor,
+    mMainRows: cute.Tensor,
+    mSummaryRows: cute.Tensor,
+):
+    """:func:`piece_table_body` alone, in one CTA, for a plan that has no chain prologue to build it in."""
+    piece_table_body(
+        PIECE_TABLE_THREADS,
+        pieces,
+        unit_chunks,
+        b_t,
+        expand_num,
+        length_rule,
+        heads_out,
+        cutlass.Int32(cute.arch.thread_idx()[0]),
+        num_seqs,
+        mCu,
+        mCuPieces,
+        mMainRows,
+        mSummaryRows,
+    )
+
+
+@cute.jit
+def launch_piece_table(
+    pieces: cutlass.Int32,
+    unit_chunks: cutlass.Constexpr[int],
+    b_t: cutlass.Constexpr[int],
+    expand_num: cutlass.Constexpr[int],
+    length_rule: cutlass.Constexpr[bool],
+    heads_out: cutlass.Int32,
+    num_seqs: cutlass.Int32,
+    mCu: cute.Tensor,
+    mCuPieces: cute.Tensor,
+    mMainRows: cute.Tensor,
+    mSummaryRows: cute.Tensor,
+    stream: cuda.CUstream,
+):
+    frost_piece_table(pieces, unit_chunks, b_t, expand_num, length_rule, heads_out, num_seqs, mCu, mCuPieces, mMainRows, mSummaryRows).launch(
+        grid=[1, 1, 1], block=[PIECE_TABLE_THREADS, 1, 1], stream=stream
+    )
+
+
+piece_table_cache = {}
+
+
+def run_piece_table(cu_seqlens, cu_pieces, main_rows, summary_rows, stream, *, heads_out, b_t, unit_chunks=1, expand_num=1, length_rule=False, device) -> None:
+    """The piece table on ``stream`` from ``cu_seqlens`` int32 ``[N + 1]`` (no host sync): ``cu_pieces`` int32 ``[N * pieces + 1]``
+    and the row bases ``main_rows`` / ``summary_rows`` int32 ``[N + 1]``, as a chain prologue writes them (:func:`piece_table_body`).
+    Compiled once per (``b_t``, ``unit_chunks``, ``expand_num``, ``length_rule``, device); the batch and piece counts are launch values."""
+    num_seqs = int(main_rows.shape[0]) - 1
+    pieces = (int(cu_pieces.shape[0]) - 1) // num_seqs
+    key = (int(b_t), int(unit_chunks), int(expand_num), bool(length_rule), int(device))
+    if key not in piece_table_cache:
+        table = from_dlpack(DeviceView(256, (1,), "int32", int(device)), assumed_align=4).mark_layout_dynamic()
+        piece_table_cache[key] = cute.compile(
+            launch_piece_table, cutlass.Int32(1), int(unit_chunks), int(b_t), int(expand_num), bool(length_rule), cutlass.Int32(1),
+            cutlass.Int32(1), table, table, table, table, cuda.CUstream(0), options="--enable-tvm-ffi",
+        )  # fmt: skip
+    piece_table_cache[key](pieces, int(heads_out), num_seqs, cu_seqlens, cu_pieces, main_rows, summary_rows, cuda.CUstream(int(stream)))
 
 
 @cute.jit

@@ -51,7 +51,8 @@ def _host(q, kv, offsets, lengths, n, prefix_strides, token_strides, offset_pitc
 
 @lru_cache(maxsize=128)
 def compile_metadata(q_dtype, kv_dtype, n_q, n_kv, device_index, arch):
-    key = template_key(globals(), locals(), "compile_metadata")
+    # The ordinal is not part of the kernel (the arch is in the options): another GPU of this part reuses the entry.
+    key = template_key(globals(), {k: v for k, v in locals().items() if k != "device_index"}, "compile_metadata")
     types = {"torch.int32": cutlass.Int32, "torch.int64": cutlass.Int64}
 
     def pointer(dtype):
@@ -72,5 +73,6 @@ def compile_metadata(q_dtype, kv_dtype, n_q, n_kv, device_index, arch):
         driver.CUstream(0),
         options=f"--enable-tvm-ffi --gpu-arch {arch}",
         cache_key=key,
+        portable=True,
         symbol="cudnn_sdpa_varlen_metadata",
     )
