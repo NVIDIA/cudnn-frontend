@@ -385,7 +385,16 @@ without being imported. Everything else is the engine's own `check_support()`.
   pin declines there too. Every call that names the id is checked, not only
   the first: a further plan of the id is declined on a graph that was lowered
   since (`key()` lowers it) or that selected a numerical note since, and the
-  plans the graph holds stay. The slot is not listed with the flag unset, so
+  plans the graph holds stay. These rules are stated for a graph whose whole
+  life runs under one setting of the flag. The setting is not stored: each
+  lookup reads the environment, while a graph keeps the candidate engines an
+  earlier call found, so two calls on one graph can answer from different
+  settings and a change between them is not covered. Once the flag is unset,
+  an id the graph found on offer earlier can still be appended beside a
+  numerical note, also on a lowered graph; once the flag is set, a further
+  plan of a pinned id is appended without these rules, as on any graph with
+  the flag set. Decide the setting before the graph is built and leave it.
+  The slot is not listed with the flag unset, so
   its id is read from the public table: `family.engine_id +
   family.slots[name].slot` for its family in `cudnn.engines.MANIFEST` (the
   FROST GEMM slot is `frost_gemm` of the family `frost_gemm`). A caller that

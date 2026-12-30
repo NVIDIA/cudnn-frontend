@@ -39,8 +39,14 @@ graph's plans of the engine, as it does with the flag set. Every call that names
 checked by these rules, not only the first: a further plan of the id is declined, with the
 error a first request gets there, on a graph that was lowered since (`key()` lowers it) or
 that selected a numerical note since, and the plans the graph holds stay with the engine that
-owns them. What the engine accepts stays its own `check_support()`. The FROST GEMM slot
-declares it.
+owns them. These rules are stated for a graph whose whole life runs under one setting of the
+flag. The setting is not stored: each lookup reads the environment, while a graph keeps the
+candidate engines an earlier call found, so two calls on one graph can answer from different
+settings and a change between them is not covered. Once the flag is unset, an id the graph
+found on offer earlier can still be appended beside a numerical note, also on a lowered graph;
+once the flag is set, a further plan of a pinned id is appended without these rules, as on any
+graph with the flag set. Decide the setting before the graph is built and leave it. What the
+engine accepts stays its own `check_support()`. The FROST GEMM slot declares it.
 
 This document is the contract for the FROST side of that mechanism. If you are
 an agent or a human adding an engine, a kernel, a knob, or an op: read "The

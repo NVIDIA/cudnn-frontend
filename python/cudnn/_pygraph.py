@@ -2575,6 +2575,13 @@ class pygraph:
         the id is declined on a graph that ``key()`` lowered or that selected
         a numerical note since the first one, and the plans the graph holds
         stay as they are.
+
+        These rules are stated for a graph whose whole life runs under one
+        setting of the flag. The setting is not stored: each lookup reads the
+        environment, while a graph keeps the candidate engines an earlier call
+        found, so two calls on one graph can answer from different settings
+        and a change between them is not covered. Decide the setting before
+        the graph is built and leave it.
         """
         from .engines import manifest
         from .engines.base import PlanConfig
