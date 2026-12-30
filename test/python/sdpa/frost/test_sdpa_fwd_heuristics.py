@@ -2052,6 +2052,41 @@ def test_sm100_paged_d128_wide_batch_split_needs_one_packed_tile(h_kv, s_q, b, s
 
 @pytest.mark.host_only(100)
 @pytest.mark.L0
+@pytest.mark.parametrize(
+    "h_q,h_kv,s_q,s_kv,over,split",
+    [
+        (128, 8, 4, 4096, {}, True),
+        (240, 15, 3, 131072, {}, True),
+        (3, 1, 3, 65536, {}, True),
+        (2, 2, 8, 8192, {}, True),
+        (128, 8, 4, 131168, {}, True),
+        (128, 8, 4, 131168, dict(device_cc=(10, 3), device_sm_count=160), True),
+        (128, 8, 16, 4096, {}, False),  # past one packed tile: 4-64 heads
+        (32, 8, 33, 131168, {}, False),  # past one packed tile: the 128K cache bound
+        (128, 8, 4, 262145, {}, False),
+        (512, 32, 4, 4096, {}, False),
+    ],
+    ids=["h128", "h240_kv128k", "h3", "mha_h2", "kv_past_128k", "kv_past_128k_cc103", "h128_two_tiles", "kv_past_128k_two_tiles", "kv_past_256k", "h512"],
+)
+def test_sm100_paged_d128_one_packed_tile_splits_at_any_head_count(h_q, h_kv, s_q, s_kv, over, split):
+    from cudnn.sdpa.fwd.heuristics import paged_thd_split_choice
+
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
+    got = paged_thd_split_choice(spec.capabilities, _sm100_paged_prefix(128, h_q, h_kv, b=2, s_q=s_q, s_kv=s_kv, **over))
+    assert (got[0] > 1) == split, got
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
+@pytest.mark.parametrize("s_q,s_kv,leads", [(4, 131168, True), (8, 262144, True), (4, 262145, False), (16, 131168, False)])
+def test_b200_paged_d128_prefix_rule_admits_one_tile_caches_past_128k(s_q, s_kv, leads):
+    from cudnn.sdpa.fwd import placement
+
+    assert placement._sm100_paged_d128_prefix(_sm100_paged_prefix(128, 128, 8, b=4, s_q=s_q, s_kv=s_kv, max_total_seq_len_q=None)) == leads
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.L0
 @pytest.mark.parametrize("b,s_q,s_kv", [(4, 128, 131072), (4, 128, 65536), (16, 16, 8192), (8, 64, 32768)])
 def test_rubin_paged_d64_one_tile_gqa_chunk_that_fills_a_wave_splits(b, s_q, s_kv):
     from cudnn.sdpa.fwd.heuristics import paged_thd_split_choice
