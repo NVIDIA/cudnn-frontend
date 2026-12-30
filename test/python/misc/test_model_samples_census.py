@@ -7417,7 +7417,8 @@ def test_a_decode_step_of_33_to_64_sequences_keeps_the_in_projection_on_its_entr
     # a 10.x class the rows do not name keeps the copy at these counts as at every other
     assert _stack_plan(2, cc=(10, 1), sms=148, sequences=64)[0].rows[block].key == copy_key
 
-    # the two rows of the entry: one form, one band, one set of call sites -- they differ in their ranges alone
+    # the two rows of the entry: one form, one band, one set of call sites -- they differ in their ranges, and in the
+    # weights the second names as read with one scale (the cell below)
     first, grid = (row for row in configs.PROVIDERS[block] if row.key == entry_key)
     assert all(getattr(grid, field) == getattr(first, field) for field in ("stack", "band", "form", "sites", "widths", "fallback", "ci"))
     assert (first.sequences, first.tokens, first.rows) == ((1, 32), (1, None), (1, 32))
@@ -7458,6 +7459,109 @@ def test_a_decode_step_of_33_to_64_sequences_keeps_the_in_projection_on_its_entr
     for tokens, key in ((32, entry_key), (33, "fe.batch_invariant_matmul_fp8"), (48, "fe.batch_invariant_matmul_fp8"), (64, "fe.batch_invariant_matmul_fp8")):
         assert selected(configs.PROMPT_PROVIDERS, published.pass_model(), 1, tokens) == key, tokens
     assert [row.rows for row in configs.PROMPT_PROVIDERS[block] if row.key == entry_key] == [(2, 32)], "one row of the entry in a pass"
+
+
+#: what a plan says of the FP8 projection entry under the merge rule that keeps one scale per weight row: the sentence a
+#: table prints in the row that serves where the entry's row was passed over, and the decline of a row that was taken
+PROJECTION_PASSED_OVER = "cudnn.Fp8ProjectionDecode takes one scale per weight; the merge rule 'own_scale' keeps one per weight row"
+PROJECTION_DECLINES = (
+    r"^cudnn.Fp8ProjectionDecode takes one scale per weight; the merge rule 'own_scale' keeps one per weight row: load with the merge rule "
+    r'"largest_scale", or select another declared row of the block with --provider$'
+)
+
+
+def _ruled_plan(model, sequences, stack, merge_rule=None, cc=(10, 0), sms=148):
+    """A plan of a decode step of ``stack`` on stated device facts for a load made with ``merge_rule`` (without one: the
+    plan is handed no rule, as by a caller that names none)."""
+    from model_samples.blocks import DeviceFacts, plan
+
+    facts = DeviceFacts(cc, "stated device", sms, 180 * GIB, 80 * GIB)
+    options = {"device": "cpu", "max_model_len": DEFAULT_LENGTH, **({} if merge_rule is None else {"merge_rule": merge_rule})}
+    return plan(model.provider_table, model.regimes, facts, sequences, 1, stack, model=model, options=options)
+
+
+@pytest.mark.cpu_only_test
+def test_a_load_of_one_scale_per_weight_row_keeps_a_decode_step_of_33_to_64_sequences_on_the_copy(monkeypatch):
+    """The FP8 projection entry reads ONE scale per weight.  Its row of 33 to 64 sequences names the two call sites whose
+    merged weight it multiplies on with one (``ProviderRow.one_scale``): which loads that row serves is data of the
+    table, asked before an adapter is built.  Accept: under ``largest_scale``, the default, named or not, a decode step
+    of 33, 48 and 64 sequences is on the entry.  Reject: under ``own_scale``, which keeps one scale per weight row, the
+    row is no row of the run and the multiply over a copy behind it serves, which applies a scale per row -- on both
+    checked stacks and the three classes of the row, by name and with the reason a table prints, no adapter of the
+    entry built, the step of ``native`` launched from Python -- and a session with that rule plans it.  The row of 1 to
+    32 sequences names no weight; what a plan of it ends in under that rule is the next cell's.  Stated device facts,
+    no load."""
+    from model_samples import Session, TextIO, blocks
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import QwenDense, configs
+
+    block, entry_key, copy_key = "projection.fp8.in", "fe.fp8_projection_decode", "cublas.bf16_dequantized"
+    model = QwenDense.reduced(2)
+    first, grid = (row for row in configs.PROVIDERS[block] if row.key == entry_key)
+
+    for cc, sms in (((10, 0), 148), ((10, 3), 152), ((10, 7), 212)):
+        for stack in configs.CHECKED_STACKS:
+            for sequences in (33, 48, 64):
+                # accept: the default rule, named or not -- the entry's row, nothing passed over
+                for accepted in (_ruled_plan(model, sequences, stack, cc=cc, sms=sms), _ruled_plan(model, sequences, stack, "largest_scale", cc=cc, sms=sms)):
+                    assert accepted.rows[block] == grid and type(accepted[block]) is fe.Fp8ProjectionDecodeBlock, (cc, stack, sequences)
+                    assert block not in accepted.declined
+                # reject: the entry's row is not the run's -- the copy behind it is, by name, and no adapter of the entry is built
+                ruled = _ruled_plan(model, sequences, stack, "own_scale", cc=cc, sms=sms)
+                row = ruled.rows[block]
+                assert (row.key, row.fallback, row.band) == (copy_key, "bf16 copy of 8-bit weights", grid.band), (cc, stack, sequences)
+                assert not isinstance(ruled[block], fe.Fp8ProjectionDecodeBlock), (cc, stack, sequences)
+                assert ruled.declined[block] == PROJECTION_PASSED_OVER, "why the entry's row was passed over, in the row that serves"
+                line = next(line for line in ruled.table().splitlines() if line.split()[0] == block)
+                assert line.endswith(f"fallback: bf16 copy of 8-bit weights ({PROJECTION_PASSED_OVER})"), line
+        # on a fallback row the step of native is launched from Python, as at every count the copy serves
+        assert "projection.fp8.in is on a fallback row" in _ruled_plan(model, 64, "native", "own_scale", cc=cc, sms=sms).recordable()
+
+    # the rows as data: the second names both call sites of the block; the first, and the rows behind them, name none
+    assert grid.one_scale == tuple(site for site, _ in configs.PROJECTION_SITES) == ("linear_attention.qkvz", "full_attention.qkv")
+    assert all(row.one_scale == () for row in configs.PROVIDERS[block] if row is not grid), "the row of 33 to 64 sequences alone names a weight"
+    assert grid.serves_merge(model) and grid.serves_merge(model, "largest_scale") and not grid.serves_merge(model, "own_scale")
+    assert first.serves_merge(model, "own_scale"), "the first row is asked under every rule: its entry answers"
+
+    # a session hands its rule to its plan: 64 sequences on the copy with it, on the entry without
+    text = TextIO.synthetic(model.geometry.vocab)
+    stated, resolve = DeviceFacts((10, 0), "stated device", 148, 0, 0), blocks.plan
+    monkeypatch.setattr(blocks, "plan", lambda table, regimes, device, *rest, **named: resolve(table, regimes, stated, *rest, **named))
+    for stack in configs.CHECKED_STACKS:
+        ruled = Session(model, text, sequences=64, stack=stack, device="cpu", capacity=16, merge_rule="own_scale").resolve()
+        assert ruled.rows[block].key == copy_key and ruled.declined[block] == PROJECTION_PASSED_OVER, stack
+        assert Session(model, text, sequences=64, stack=stack, device="cpu", capacity=16).resolve().rows[block] == grid, stack
+
+
+@pytest.mark.cpu_only_test
+def test_no_decode_step_of_33_to_64_sequences_ends_in_a_decline_under_either_merge_rule():
+    """What a plan of a decode step ends in at every sequence count of the entry's two rows, under each rule a load is
+    merged with, on both checked stacks.  From 33 to 64 sequences no plan ends in a decline: the entry serves under
+    ``largest_scale`` and the multiply over a copy under ``own_scale``, so the row a plan takes there is never one
+    whose adapter then declines the load.  From 1 to 32 the entry serves the default rule, and under ``own_scale`` every
+    plan ends in the first row's one sentence, which names the rule and what to load with.  Compute capability 10.0 at
+    every count; 10.3 and 10.7 at the first and the last count of each row."""
+    from model_samples import weights
+    from model_samples.qwen_dense import QwenDense, configs
+
+    block, entry_key, copy_key = "projection.fp8.in", "fe.fp8_projection_decode", "cublas.bf16_dequantized"
+    model = QwenDense.reduced(2)
+    with pytest.raises(ValueError, match="merge rule"):
+        weights.merge_scaled((), "another_rule")  # a load takes the two rules of this sweep and no other
+    first, grid = (row.sequences for row in configs.PROVIDERS[block] if row.key == entry_key)
+    assert (first, grid) == ((1, 32), (33, 64))
+    ends = (*first, *grid)
+    for cc, sms, counts in (((10, 0), 148, range(first[0], grid[1] + 1)), ((10, 3), 152, ends), ((10, 7), 212, ends)):
+        for stack in configs.CHECKED_STACKS:
+            for sequences in counts:
+                at = (cc, stack, sequences)
+                assert _ruled_plan(model, sequences, stack, "largest_scale", cc=cc, sms=sms).rows[block].key == entry_key, at
+                if sequences >= grid[0]:  # no decline: the copy, as at every count behind the entry's rows
+                    assert _ruled_plan(model, sequences, stack, "own_scale", cc=cc, sms=sms).rows[block].key == copy_key, at
+                else:  # the first row's decline, by its sentence
+                    with pytest.raises(NotImplementedError, match=PROJECTION_DECLINES):
+                        _ruled_plan(model, sequences, stack, "own_scale", cc=cc, sms=sms)
 
 
 @pytest.mark.cpu_only_test

@@ -156,7 +156,8 @@ PROJECTION_SITES = (
 
 #: the rows of the FP8 projection entry at the in-projection, by row count: (first row count, last row count, tokens per
 #: sequence, the GPU classes of the row, those of them on which a sequence alone against the sequence among the others is
-#: a gate).  A row names a class once its form has run there at both weight shapes: the first row at every row count,
+#: a gate, the call sites whose merged weight the row names under ``one_scale``).  A row names a class once its form
+#: has run there at both weight shapes: the first row at every row count,
 #: each a kernel of its own; the second in its one rendering, which is the kernel of all its row counts.  The entry's
 #: own cells run that rendering at 33 and 64 rows, and in the row's form at 33, on each class the second row names; this
 #: sample ran it at 33, 48 and 64 sequences on compute capability 10.0 and 10.7.  On a class a row leaves out, the block
@@ -166,10 +167,14 @@ PROJECTION_SITES = (
 #: token tiles, each the thread blocks of a call of 32 rows -- nothing is reduced across tiles, so a row's bytes are
 #: those it has in a call of one tile and the gate is the first row's.  That grid always releases the tensor memory
 #: late, which the form of both rows states.  The second row is a decode step's alone: a step of several tokens per
-#: sequence and a prompt pass keep the ranges they had
+#: sequence and a prompt pass keep the ranges they had.  The entry reads ONE scale per weight.  The second row names
+#: both call sites for it: under a merge rule that keeps one scale per weight row the plan passes that row over, and a
+#: decode step of 33 to 64 sequences is on the multiply over a copy below, which applies a scale per row -- the table
+#: says why in that row.  The first row names none: up to 32 sequences the plan takes it under every rule, and its
+#: entry declines such a load by name before anything is loaded
 IN_PROJECTION_ROWS = (
-    (1, 32, (1, None), ("cc10.0", "cc10.3", "cc10.7"), ("cc10.0", "cc10.3", "cc10.7")),
-    (33, 64, (1, 1), ("cc10.0", "cc10.3", "cc10.7"), ("cc10.0", "cc10.3", "cc10.7")),
+    (1, 32, (1, None), ("cc10.0", "cc10.3", "cc10.7"), ("cc10.0", "cc10.3", "cc10.7"), ()),
+    (33, 64, (1, 1), ("cc10.0", "cc10.3", "cc10.7"), ("cc10.0", "cc10.3", "cc10.7"), tuple(site for site, _ in PROJECTION_SITES)),
 )
 
 #: the out-projection of a layer, by call site of the wiring: the layer's kind.  Both kinds multiply by a weight of one
@@ -423,8 +428,11 @@ PROVIDERS = {
                     ("attn_kv_heads", 4),
                     ("attn_head_dim", 256),
                 ),
+                # the weights the entry multiplies on with one scale, where the row names them: a load that keeps one scale per
+                # weight row is then no load of this row, and the multiply over a copy below serves it
+                one_scale=one_scale,
             )
-            for first, last, tokens, classes, invariant in IN_PROJECTION_ROWS
+            for first, last, tokens, classes, invariant, one_scale in IN_PROJECTION_ROWS
         ),
         ProviderRow(*ANY, "cublas.bf16_dequantized", PROVIDER_STACKS, serves="any", fallback="bf16 copy of 8-bit weights", band="bf16_rounding"),
         ProviderRow(*ANY, "torch_ref.linear", "reference", serves="any", fallback="reference"),

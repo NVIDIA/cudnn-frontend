@@ -554,8 +554,13 @@ rows ("The verify step"), and a prompt pass of 33 rows or more keeps the row it 
 On every other class, from 65 sequences of a decode step and from 33 rows of a step of several tokens per sequence
 the block stays on its multiply over a copy
 (`fallback: bf16 copy of 8-bit weights`), as it does for a checkpoint of the family whose layer widths give other
-weight shapes, and with a weight merged at one scale per row (`merge_rule="own_scale"` of a session) the plan declines
-the row by name: the entry reads one scale per weight. The 8-bit out-projection is not this row's: in a plain step a
+weight shapes. The entry reads one scale per weight, so a weight merged at one scale per row
+(`merge_rule="own_scale"` of a session) is no operand of it, and the two rows answer such a load each in its way. Up
+to 32 sequences the plan declines the first row by name. The second row names the two weights it multiplies on with
+one scale (`one_scale` in `configs.py`): the plan passes it over, a decode step of 33 to 64 sequences is on the
+multiply over a copy as it is from 65, and the table says why in that row (`fallback: bf16 copy of 8-bit weights
+(cudnn.Fp8ProjectionDecode takes one scale per weight; the merge rule 'own_scale' keeps one per weight row)`). The
+8-bit out-projection is not this row's: in a plain step a
 library multiply serves it. In a step of several tokens per sequence the out-projection of a
 linear-attention layer is this entry's as well, on rows of its own (the section "The verify step").
 
