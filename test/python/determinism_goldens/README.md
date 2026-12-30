@@ -19071,3 +19071,35 @@ tests=(sdpa/frost/test_sdpa_fwd_thd_whole_pack_sm100_determinism.py
 CUDNN_DETERMINISM_RECORD="$new_dir" python -m pytest -vv -rs -m L0 "${tests[@]}"   # parent
 CUDNN_DETERMINISM_GOLDENS="$new_dir" python -m pytest -vv -rs -m L0 "${tests[@]}"  # change
 ```
+
+### Two-CTA overlap and causal value tails
+
+The graph selection above also covers top-left causal masking. On GB200 and
+GB300 with CuTeDSL 4.9.0, the six adjacent-sequence cases failed on the
+parent and passed after isolation. The four graph cases exercise packed
+and unpacked queries with and without the causal mask. A separate delay
+test exercises the lifetime of the final probability fragment and the
+output tile, including a second group with only one live row.
+
+Both GPUs used CUDA 13.5, cuDNN 9.30 and PyTorch 2.15.0a0+fd23299d96.nv26.11.
+Each passed the 64-case forward determinism selection above against 60
+fresh parent references from the same GPU and runtime.
+
+| Additional forward L0 selection | GB200 | GB300 |
+|---|---|---|
+| Adjacent values | 6 passed | 6 passed |
+| Delayed MMA and store | 8 passed | 8 passed |
+| Nonpaged THD and physical origins, including the preceding cases | 362 passed, 1 skipped | 482 passed, 1 skipped |
+
+The skipped case targets SM107 D64 split attention. Run from `test/python`
+with the same test file variable as above.
+
+```bash
+python -m pytest -vv -rs -m L0 "$T" -k "thd_final_p1_reuse_under_mma_skew or thd_output_reuse_under_store_skew"
+CUDNN_DETERMINISM_GOLDENS="$new_dir" python -m pytest -vv -rs -m L0 "$T" -k "(thd or PhysicalOrigins) and not paged"
+```
+
+With CuTeDSL 4.8.0 on the same GPU types and software stack, the final source
+also passed all six adjacent cases, eight delay cases and 64 determinism
+cases per device. The six adjacent cases failed on the parent. Each run
+compared against 60 fresh references recorded with the same DSL version.

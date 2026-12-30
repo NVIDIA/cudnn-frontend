@@ -135,7 +135,11 @@ still has to read must be ordered after that read.**
 - A DSL version gate does not prove every PTX modifier assembles: cross-compile with the public package's default CUDA
   flavor. A CTA-group-1 kernel using all 512 TMEM columns uses ordinary alloc/dealloc (`.exclusive` can fail).
 - A synthetic final ownership event keeps the consumer-completion dependency of the real lookahead event (D192 FP8
-  rotated-P: final S0 waits for PV1[j-1]). Detector: `test_fp8_d192_final_p1_reuse_under_mma_skew`.
+  rotated-P: final S0 waits for PV1[j-1]). Detectors: `test_fp8_d192_final_p1_reuse_under_mma_skew` and
+  `test_dsl_sm100_thd_final_p1_reuse_under_mma_skew`.
+- For interleaved Q tiles, skip a group MMA only when both CTAs have no live rows in that group. Keep all
+  barrier arrivals even if one CTA can skip its local math. Exercise the delayed MMA test above with a single
+  live token in the second group and compare both O and Stats.
 
 **Rule S4 — Split-K partial Stats keep the combiner's log base.**
 
