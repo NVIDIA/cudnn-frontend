@@ -2536,7 +2536,7 @@ def test_multi_device_launch():
 @pytest.mark.L0
 @pytest.mark.parametrize("ratio,coff", [(2, 2), (4, 2), (128, 1)])
 @pytest.mark.parametrize("deterministic", [False, True], ids=["atomic", "deterministic"])
-def test_packed_segment_count_reuses_one_plan(ratio, coff, deterministic):
+def test_packed_segment_count_reuses_one_plan(monkeypatch, ratio, coff, deterministic):
     """One compiled plan and one wrapper cache entry pair serve every packed segment count."""
     _require_csa_device(ratio)
     total, d = 1024, 128
@@ -2561,7 +2561,7 @@ def test_packed_segment_count_reuses_one_plan(ratio, coff, deterministic):
         [ratio - 1, 2 * ratio + 1, 1, 3 * ratio, ratio // 2, tail_seg],
         [512, 512, 0, 0, 0, 0, 0, 0],
     ]
-    csa_api._api_cache._data.clear()
+    monkeypatch.setattr(csa_api, "_api_cache", csa_api._LruDict())
 
     for lens in layouts:
         assert sum(lens) == total
@@ -2577,12 +2577,13 @@ def test_packed_segment_count_reuses_one_plan(ratio, coff, deterministic):
         gs_shared = torch.full_like(score2, float("nan"))
         gape_shared = torch.full_like(ape, float("nan")) if deterministic else torch.zeros_like(ape)
 
+        sync_debug_mode = torch.cuda.get_sync_debug_mode()
         torch.cuda.set_sync_debug_mode("error")
         try:
             fwd.execute(kv2, score2, ape, cu, cuc, out_shared)
             bwd.execute(kv2, score2, ape, cu, cuc, go, gkv_shared, gs_shared, gape_shared, workspace=workspace)
         finally:
-            torch.cuda.set_sync_debug_mode("default")
+            torch.cuda.set_sync_debug_mode(sync_debug_mode)
 
         exact_samples = _meta_samples(total=total, d=d, ratio=ratio, coff=coff, n_seg=len(lens), total_comp=capacity)
         fwd_exact = compressor.CSACompressorForward(**exact_samples, ratio=ratio, coff=coff)
