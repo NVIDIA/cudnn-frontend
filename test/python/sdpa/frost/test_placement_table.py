@@ -105,6 +105,7 @@ def test_entries_are_well_formed_and_name_known_rows():
                     "gqa_xwide",
                     "gqa_thd",
                     "gqa_swap_ab",
+                    "gqa_swap_ab16",
                 )
                 or _SM120_PLAN_GROUP.fullmatch(group)
             )
@@ -288,6 +289,10 @@ def test_kv_off_the_tile_is_its_own_class_with_its_own_entry():
         if key[8] == "gqa_long_cache":
             # Keyed on the tile only: off it the graph keeps `gqa`, whose off-tile entry answers every cache length.
             assert key[-1] is False and key[:8] + ("gqa", True) in pt.TABLE, key
+            continue
+        if key[8] == "gqa_swap_ab16":
+            # Keyed off the tile only: on it the graph keeps `gqa`, whose on-tile entry answers it.
+            assert key[-1] is True and key[:8] + ("gqa", False) in pt.TABLE, key
             continue
         twin = key[:-1] + (not key[-1],)
         assert twin in pt.TABLE or twin in pt.HAND_RULE_SIDES, key
@@ -942,3 +947,17 @@ def test_window_decode_swap_ab_class_answers_both_dtypes_and_only_swap_ab_graphs
     # A THD Q never runs the swap-AB tile, so it keeps the single-Q family's key.
     thd = _facts(**{**decode, "b": 4, "thd": True, "max_total_seq_len_q": 4})
     assert pt.class_key(ROW, thd)[8] != "gqa_swap_ab"
+
+
+@pytest.mark.L0
+def test_window_decode_g16_keys_its_sixteen_row_swap_ab_body_off_the_kv_tile_only():
+    """G = 16 runs the swap-AB tile's sixteen-row body: off the 128-key tile it keys its own class (both dtypes); on the tile, and at
+    the neighbouring groups, the single-Q class keeps it."""
+    decode = dict(b=96, h_q=176, h_kv=11, d_qk=128, d_v=128, s_kv=32832, window_left=199, causal=True, bottom_right=True, page_size=16)
+    bf16, f16 = _facts(**decode), _facts(dtype=cudnn.data_type.HALF, **decode)
+    key = pt.class_key(ROW, bf16)
+    assert key[8:] == ("gqa_swap_ab16", True) and pt.class_key(ROW, f16)[8:] == ("gqa_swap_ab16", True)
+    assert pt.matched_entry(ROW, bf16) is pt.TABLE[key] and pt.matched_entry(ROW, f16) is pt.TABLE[key]
+    assert pt.class_key(ROW, _facts(**{**decode, "s_kv": 32768}))[8:] == ("gqa", False)
+    for h_q in (165, 187):  # G = 15 and 17 run the single-Q tile
+        assert pt.class_key(ROW, _facts(**{**decode, "h_q": h_q}))[8] == "gqa"
