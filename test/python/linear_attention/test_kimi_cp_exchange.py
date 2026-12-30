@@ -136,22 +136,25 @@ def test_crossing_scan_discards_padding(monkeypatch):
 
 @pytest.mark.L0
 @pytest.mark.cpu_only_test
-@pytest.mark.parametrize("heads", [8, 10])
-def test_head_exchange_junction(monkeypatch, heads):
+@pytest.mark.parametrize("heads, rank", [(8, 0), (10, 0), (10, 2)])
+def test_head_exchange_junction(monkeypatch, heads, rank):
     """Rank 0 owns heads despite having no crossing tokens. Rank 2 is a junction."""
     from types import SimpleNamespace
 
     from cudnn.linear_attention._kimi_cp_pieces import CrossingPieceExchange
 
     plan = SimpleNamespace(group=None, sent_bytes=0, received_bytes=0)
-    exchange = CrossingPieceExchange([0, 8, 20, 32], 4, 0, torch.device("cpu"), head_exchange=True)
+    exchange = CrossingPieceExchange([0, 8, 20, 32], 4, rank, torch.device("cpu"), head_exchange=True)
     scan, runs, _ = exchange._schedule_for_heads(heads)
-    assert not runs
-    # Simulate the two owned heads from each rank. Distinct values at the
-    # junction distinguish the nonzero incoming state from the next zero seed.
-    updates = torch.arange(8, dtype=torch.float32).view(4, 2, 1, 1)
-    packed = torch.cat((updates, torch.ones_like(updates)), dim=2).view(8, 2, 1)
-    expected = iter((packed, None, -updates.flatten(0, 1), None))
+    assert bool(runs) == (rank == 2)
+    # Each crossing rank and head has a distinct value. Rank 2 owns heads
+    # 5 and 6 in the uneven split, but receives all ten heads in order.
+    updates = torch.arange(4 * heads, dtype=torch.float32).view(4, heads, 1, 1)
+    updates[0].zero_()
+    owned = updates[:, :2] if rank == 0 else updates[:, 5:7]
+    packed = torch.cat((owned, torch.ones_like(owned)), dim=2).view(8, 2, 1)
+    expected = iter((packed, None, -owned.flatten(0, 1), None))
+    incoming = iter((updates[1], -updates[3]))
     returned = []
 
     def exchange_rows(out, local, group, input_split_sizes=None, output_split_sizes=None):
@@ -161,10 +164,11 @@ def test_head_exchange_junction(monkeypatch, heads):
             assert (input_split_sizes, output_split_sizes) == ((tokens, owners) if rows is None else (owners, tokens))
             assert (len(local), len(out)) == (sum(input_split_sizes), sum(output_split_sizes))
         if rows is None:
-            returned.append(local.view(4, 2).tolist())
-            out.zero_()
+            returned.append(local.view_as(owned))
+            out.view_as(updates[0]).copy_(next(incoming) if rank == 2 else updates[0])
         else:
-            assert local.count_nonzero() == 0
+            if rank == 0:
+                assert local.count_nonzero() == 0
             out.copy_(rows)
 
     def two_rank_scan(h, m, states, reverse):
@@ -174,11 +178,18 @@ def test_head_exchange_junction(monkeypatch, heads):
 
     monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange_rows)
     monkeypatch.setattr(scan, "_scan_into", two_rank_scan)
-    empty = torch.empty((0, heads, 1, 1))
-    seeds, m = scan.forward_seeds(empty, empty, plan)
-    assert seeds is None and m.untyped_storage().nbytes() == 8 * 4
-    assert scan.backward_seeds(empty, m, plan) is None
-    assert returned == [[[0, 0], [0, 0], [2, 3], [4, 5]], [[0, 0], [-4, -5], [-6, -7], [0, 0]]]
+    local = updates[:0] if rank == 0 else updates[2:3]
+    seeds, m = scan.forward_seeds(local, torch.ones_like(local), plan)
+    grads = scan.backward_seeds(-local, m, plan)
+    assert m.untyped_storage().nbytes() == 8 * 4
+    if rank == 0:
+        assert seeds is None and grads is None
+    else:
+        # Only the left fragment receives a state, and only the right a gradient.
+        assert torch.equal(seeds, updates[[1, 0]])
+        assert torch.equal(grads, -updates[[0, 3]])
+    assert torch.equal(returned[0], owned[[0, 0, 1, 2]])
+    assert torch.equal(returned[1], -owned[[0, 2, 3, 0]])
     assert plan.sent_bytes == (3 * (heads - 2) + 2 * 6) * 4
     assert plan.received_bytes == (3 * 6 + 2 * (heads - 2)) * 4
 
