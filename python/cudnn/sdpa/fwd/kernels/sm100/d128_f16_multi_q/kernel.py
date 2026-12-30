@@ -563,6 +563,10 @@ V_BOXES = CFG.TILE_N // V_BOX_ROWS
 # Rows past a row's KV length inside its last tile hold stale pool or padding data: P = +0 there, but 0 * NaN would reach
 # O, so the load warps zero them in their V half before the tile's PV.
 BI_ZERO_V_TAIL = BI and CFG.MASK_FLAGS != MASK_NONE and bool(PAGED_KV or CFG.SEQ_KV_LENS_PRESENT)
+# A packed THD allocation can put another sequence in the final V tile.
+# Even a masked probability of zero propagates that sequence's NaNs in PV.
+_ISOLATE_THD_V = CFG.THD_VARLEN and PARAMS.d_flavor == 128 and not PAGED_KV and not MIXED_FP8_KV and SPLIT_KV == 1
+
 # D64 runs the prefill-optimized class only: the decode class's merged-O slot is laid out for D128.
 if BI and (
     SPLIT_KV != 1
@@ -988,7 +992,10 @@ def _kernel(
         )
 
     tmem_ptr_i32 = cutlass.Array(cutlass.Int32, 1, alignment=16, space=cutlass.AddressSpace.smem)
-    bi_v_bars = cutlass.Array(cutlass.Int64, 2, alignment=16, space=cutlass.AddressSpace.smem) if cutlass.const_expr(BI_ZERO_V_TAIL) else None
+    # Graph loads clip at sequence boundaries. Standalone loads only
+    # have the packed extent, so clear out-of-range rows before PV.
+    clear_v_tail = BI_ZERO_V_TAIL or (_ISOLATE_THD_V and thd_origins is None)
+    bi_v_bars = cutlass.Array(cutlass.Int64, 2, alignment=16, space=cutlass.AddressSpace.smem) if cutlass.const_expr(clear_v_tail) else None
     bi_slot_smem = cutlass.Array(cutlass.Int32, 1, alignment=16, space=cutlass.AddressSpace.smem) if cutlass.const_expr(BI_OM) else None
 
     # tile_id_smem stride 8 Int32/stage (32 B) = 16 B try_cancel payload + 16 B padding.
@@ -1043,7 +1050,7 @@ def _kernel(
                     raw_cmd[rs] = cutlass.Int32(1)
             bars.mb_tmem_dealloc.init()
             bars.mb_empty_mainloop.init()
-            if cutlass.const_expr(BI_ZERO_V_TAIL):
+            if cutlass.const_expr(bi_v_bars is not None):
                 nvvm.mbarrier_init(bi_v_bars.subview(0), CFG.ONE_LANE)
                 nvvm.mbarrier_init(bi_v_bars.subview(1), CFG.ONE_LANE)
             if cutlass.const_expr(_BIAS_RESIDENT):
@@ -1696,7 +1703,7 @@ def _tmaldg_warp_group(
     kv_state = PipelineState.start(phase=1)
     # Mixed FP8 K/V: producer state over the raw slots (pre-armed: the first RAW_STAGES fills wait on nothing).
     raw_state = PipelineState.start(phase=1) if cutlass.const_expr(MIXED_FP8_KV) else None
-    if cutlass.const_expr(BI_ZERO_V_TAIL):
+    if cutlass.const_expr(bi_v_bars is not None):
         bi_v_phase = cutlass.Int32(0)
     # mb_bias_empty consumer phase, PRE-ARMED at 1 (P5 b): the first item's block is untouched, so the first wait must return with no
     # producer arrive.  Loop-carried like q_empty_phase; flips once per NON-empty item on both sides.
@@ -1979,7 +1986,7 @@ def _tmaldg_warp_group(
                 bars.mb_v_empty[kv_state.idx].wait(kv_state.phase, spin=SPIN_RING_WAITS)
             else:
                 mb_raw_empty[raw_state.idx + cutlass.Int32(RAW_STAGES)].wait(raw_state.phase)
-            if cutlass.const_expr(BI_ZERO_V_TAIL):
+            if cutlass.const_expr(bi_v_bars is not None):
                 bi_v_phase = _bi_v_load(
                     sV[kv_state.idx],
                     tma_v,
@@ -2146,7 +2153,7 @@ def _tmaldg_warp_group(
                     bars.mb_v_empty[kv_state.idx].wait(kv_state.phase, spin=SPIN_RING_WAITS)
                 else:
                     mb_raw_empty[raw_state.idx + cutlass.Int32(RAW_STAGES)].wait(raw_state.phase)
-                if cutlass.const_expr(BI_ZERO_V_TAIL):
+                if cutlass.const_expr(bi_v_bars is not None):
                     bi_v_phase = _bi_v_load(
                         sV[kv_state.idx],
                         tma_v,
@@ -4549,7 +4556,7 @@ def _host(
                 n_thd_units,
                 paged=PAGED_KV,
                 rank_by_kv=PAGED_KV and bool(CFG.BOTTOM_RIGHT) and (CFG.MASK_FLAGS & MASK_SWA) == 0,
-                single_maps=True,
+                single_maps=not _ISOLATE_THD_V,
                 single_batch_fast=True,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         else:

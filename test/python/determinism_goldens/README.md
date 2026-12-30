@@ -19079,3 +19079,43 @@ D=sdpa/frost/test_sdpa_runtime_attn_scale.py
 CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q $D -k "paged_thd_device_scale_determinism and lookahead"     # 2 passed
 CUDNN_DETERMINISM_GOLDENS=<that directory> python -m pytest -m L0 -q $D -k "paged_thd_device_scale_determinism and lookahead"   # 2 passed
 ```
+
+## D128 THD value isolation
+
+Checked 2026-12-29 on GB200 (SM100) and GB300 (SM103) with CUDA 13.5,
+cuDNN 9.30, PyTorch 2.15.0a0+fd23299d96.nv26.11 and CuTeDSL 4.8.0.
+
+| Forward coverage | Output check | SM100 | SM103 |
+|---|---|---|---|
+| Standalone BF16 D128 THD, packed and unpacked | First sequence against FP32 and raw bytes after replacing the next sequence's V with NaNs in a fresh output allocation | 2 passed | 2 passed |
+| Graph BF16 D128 THD, packed and unpacked | O and Stats against per-sequence FP32 after replay with NaNs in V at zero-query neighbors | 2 passed | 2 passed |
+
+The tests pin two CTAs and LPT scheduling. The graph check uses an independent
+reference. The standalone check also compares the byte view of the live output.
+These tests cover the forward V load only. Backward uses separate kernels.
+
+From `test/python` on each device, run the same selection against the parent
+and the change. The parent failed all four cases with NaNs in the first
+sequence. All four passed with isolated V loads.
+
+```bash
+T=sdpa/frost/test_sdpa_fwd_dsl_sm100.py
+python -m pytest -vv -rs -m L0 "$T::test_dsl_sm100_thd_adjacent_v_tail" "$T::test_dsl_sm100_thd_standalone_adjacent_v_tail"
+```
+
+Each GPU also passed the forward determinism selection below twice, with 64
+tests per run and 60 fresh parent references. The second run used the
+same GPU and runtime. No committed reference changed.
+
+```bash
+tests=(sdpa/frost/test_sdpa_fwd_thd_whole_pack_sm100_determinism.py
+       sdpa/frost/test_sdpa_bias_sm100_determinism.py
+       "$T::TestD64ThdPackedUnsplit::test_batch_and_golden"
+       "$T::TestPagedD256PackedSplit::test_batch_and_golden"
+       "$T::TestDecodeLiveColumns::test_golden"
+       "$T::TestSplitCombineZeroWeight::test_replay_and_batch_invariance"
+       "$T::TestSingleSequenceSetup::test_batch_bytes"
+       "$T::TestUnifiedSplitSetup::test_batch_bytes")
+CUDNN_DETERMINISM_RECORD="$new_dir" python -m pytest -vv -rs -m L0 "${tests[@]}"   # parent
+CUDNN_DETERMINISM_GOLDENS="$new_dir" python -m pytest -vv -rs -m L0 "${tests[@]}"  # change
+```
