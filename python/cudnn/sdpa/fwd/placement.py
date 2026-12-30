@@ -742,6 +742,13 @@ transfer to 3.5-9.9x. 120 d128 prefix cells (S_q 1-2048, b 1-64): groups 3-7 2.1
 128, b >= 4 packed multi-Q ran 1.3-1.9x faster than the backend. Past one tile (S_q 512, 2048) packed multi-Q ran 0.97-1.29x the
 backend's time, so those trail. A 270-cell holdout at fresh head pairs (36/12, 20/4, 30/5, 28/4, 60/10, 16/4 control; S_q 1-1000,
 b 2-32), scored once: the 139 changed cells came to 0.213 of develop's time (geomean), worst 1.045.
+One packed Q tile (study sm100_paged_d128_mtp_heads_20261229, ``heuristics.SM100_PAGED_D128_ONE_TILE_*``): a THD graph whose
+packed group fits one 128-row tile (S_q x G <= 128, MTP verify and short prefixes) splits at 1-256 query heads (the split had
+kept its first study's 4-64, so h_q 3 or 80-240 ran the unsplit multi-Q tile), and the split and this prefix rule take S_kv to 262144
+(past 131072 such graphs fell to the backend's engine 8). B200 1000 W, cuDNN 9.30.0.39, 200 pre-registered cells (h_q 1-256,
+groups 1-16, b 1-64, S_q 1-32, S_kv 2048-262144, both declarations): the 139 changed cells ran 0.182 of develop's time
+(geomean, worst 0.764, none slower); a 64-cell holdout at fresh heads, scored once, 0.147 over 58 changed cells (worst 0.628).
+GB300: 0.190 / 0.155 (worst 0.918 / 0.808). Past one packed tile nothing changed.
 
 Long prefixes (``_sm100_paged_d128_long_prefix``): on cc 10.0, bf16 THD Q, GQA 4 / 8, head-major pages 16 / 64 and
 S_kv <= 32768, the prefix lead extends from S_q 2048 to S_q 4096. The range stops at the measured scope; outside it these
