@@ -3701,14 +3701,16 @@ Both used CUDA 13.2, cuDNN 9.22, CuTe DSL 4.8.1 and TVM FFI 0.1.16.
 Separate strict runs using the committed files passed all 8 GB200 and
 9 Rubin golden checks with no failures or skips. These checks cover
 forward outputs only.
+
 From `test/python`, run the following with `CUDNN_DETERMINISM_RECORD`
-unset. Omit the final exclusion on SM107 to include the MXFP4 case.
+unset. The BF16 rollout check selects only the SwiGLU case recorded here.
+On SM107, remove `and not [mxfp4]` to include the MXFP4 case.
 
 ```sh
 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -m "" \
     moe_ep/test_moe_ep_batch_invariance.py moe_ep/test_megamoe_bf16_bi.py \
     moe_ep/test_megamoe_inference_bi.py \
-    -k '(batch_invariant_rollout_matches_training and ep1 or bf16_rollout_matches_training or megamoe_inference_batch_invariance) and not [mxfp4]'
+    -k '(batch_invariant_rollout_matches_training and ep1 or (bf16_rollout_matches_training and swiglu-bf16-i256) or megamoe_inference_batch_invariance) and not [mxfp4]'
 ```
 
 ### Rubin Shared Expert forward
