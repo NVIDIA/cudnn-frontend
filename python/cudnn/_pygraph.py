@@ -2582,7 +2582,8 @@ class pygraph:
 
         if is_python_engine(engine_id):
             # Asked BEFORE validation and from the manifest table alone, at every call: only an id whose slot declares
-            # the pin for this graph leaves the ordinary path below, which every other request takes unchanged.
+            # the pin for this graph leaves the ordinary path below. That path declines an id this graph pinned earlier
+            # when the declaration no longer covers the graph; every other request takes it unchanged.
             owner = manifest.declared_pin_engine(engine_id, self)
             if owner is not None:
                 return self._create_declared_pin(owner, knobs)
