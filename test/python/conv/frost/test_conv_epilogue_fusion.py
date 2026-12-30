@@ -20,7 +20,7 @@ _ATOL = 2.0e-2
 _RTOL = 2.0e-2
 
 
-pytestmark = [pytest.mark.L1, requires_dense_frost_conv_sm, requires_dense_cutedsl]
+pytestmark = [pytest.mark.L1, requires_dense_cutedsl]
 
 
 def _canonical_channels_last(tensor: torch.Tensor) -> torch.Tensor:
@@ -52,6 +52,8 @@ def _make_operands(input_profile: str) -> tuple[torch.Tensor, torch.Tensor]:
     return image, weight
 
 
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
 def test_epilogue_cases_match_the_engine_contract() -> None:
     """Adding an engine mode must also add an end-to-end case here."""
     from cudnn.conv.frost.templates.epilogue import SUPPORTED_UNARY_EPILOGUES as TEMPLATE_UNARY_EPILOGUES
@@ -59,6 +61,7 @@ def test_epilogue_cases_match_the_engine_contract() -> None:
     assert {case.mode for case in EPILOGUE_CASES} == set(SUPPORTED_UNARY_EPILOGUES) == set(TEMPLATE_UNARY_EPILOGUES)
 
 
+@requires_dense_frost_conv_sm
 def test_plain_conv_does_not_require_a_float_intermediate() -> None:
     image_gpu, weight_gpu = _make_operands("signed")
     graph = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, compute_data_type=cudnn.data_type.FLOAT)
@@ -80,6 +83,7 @@ def test_plain_conv_does_not_require_a_float_intermediate() -> None:
     FrostConvFpropEngine().check_support(graph)
 
 
+@requires_dense_frost_conv_sm
 @pytest.mark.parametrize(
     "intermediate_dtype,compute_dtype,error",
     (
@@ -114,6 +118,7 @@ def test_frost_conv_rejects_unsupported_precision_contracts(intermediate_dtype, 
         FrostConvFpropEngine().check_support(graph)
 
 
+@requires_dense_frost_conv_sm
 @pytest.mark.parametrize("case", EPILOGUE_CASES, ids=lambda case: case.name)
 def test_frost_conv_supported_unary_epilogues(monkeypatch, case: EpilogueCase) -> None:
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")

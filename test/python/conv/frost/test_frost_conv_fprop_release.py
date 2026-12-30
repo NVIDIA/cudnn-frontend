@@ -160,7 +160,7 @@ def _check_dense_release_rendering(tmp_path, target=None):
         _assert_tmem_release_order(_move_line_past(peer_ptx, "tcgen05.fence::after_thread_sync;", first_mma_line), sites=1, words=32)
 
 
-@pytest.mark.skipif(_active_sm() != 100, reason="BF16 C96 causal convolution is qualified only on SM100")
+@requires_frost_conv_sm
 @pytest.mark.host_only(100)
 def test_c96_fprop_release_rendering(tmp_path) -> None:
     # C96 four-output schedule (m_tiles_per_work == 4 -> 4 adjacent accumulator slots).

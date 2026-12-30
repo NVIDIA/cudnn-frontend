@@ -113,7 +113,7 @@ _SHAPE_CASES = (
 ) + _geometry_cases()
 
 
-pytestmark = [pytest.mark.L1, requires_dense_frost_conv_sm, requires_dense_cutedsl]
+pytestmark = [pytest.mark.L1, requires_dense_cutedsl]
 
 
 def _output_spatial(case: ConvCase) -> tuple[int, int, int]:
@@ -130,6 +130,8 @@ def _output_spatial(case: ConvCase) -> tuple[int, int, int]:
     )
 
 
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
 def test_shape_cases_obey_frost_alignment_and_geometry_contract() -> None:
     """Keep generated cases within the kernel's advertised support envelope."""
     for case in _SHAPE_CASES:
@@ -148,6 +150,7 @@ def test_shape_cases_obey_frost_alignment_and_geometry_contract() -> None:
         assert {case.dilation[axis] for case in _geometry_cases()} == set(range(1, 9))
 
 
+@requires_dense_frost_conv_sm
 @pytest.mark.parametrize("case", _SHAPE_CASES, ids=lambda case: case.name)
 def test_frost_conv_supported_shapes_and_geometry(monkeypatch, case: ConvCase) -> None:
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
@@ -201,6 +204,7 @@ def test_frost_conv_supported_shapes_and_geometry(monkeypatch, case: ConvCase) -
     torch.testing.assert_close(output_gpu.float(), expected, atol=2 * epsilon, rtol=2 * epsilon)
 
 
+@requires_dense_frost_conv_sm
 @pytest.mark.parametrize(
     "dtype,channels,multiple",
     [(cudnn.data_type.BFLOAT16, 4, 8), (cudnn.data_type.FLOAT, 2, 4), (cudnn.data_type.FP8_E4M3, 8, 16)],
