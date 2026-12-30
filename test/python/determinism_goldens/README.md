@@ -1125,6 +1125,18 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/linear_attention/batch_invariant/gdn/goldens" \
 - **Rule 11 PTX pin, shared-memory stage warm stress, contract checks, and sanitizers**: `test_no_deprecation_warnings_and_ptx_pins` compiles `prefill_bt64`, `step`, and `span` to PTX and verifies `warm_stress.release_dependence` across all 15 SMEM/TMEM consumer stage-release arrives (`consume_then_arrive`), register-dependent `barrier.sync.aligned`, and unaligned `barrier.sync` on the subset barrier. `test_warm_stress_stage_handback` ran 3,000 warm + 3,000 SMEM-poisoned launches on `gdn_bi_decode_step` (320 thread blocks = 2.16/SM, 4 stage refills/launch), `gdn_bi_span_commit` (320 thread blocks = 2.16/SM, 6 stage refills/launch), and `gdn_bi_prefill_bt64` with **0 failures** (95% upper rate bound `< 0.0998%`, positive control ring 200/200 failures on SM100). Contract tests cover pre-import DSL/compiler/target declines, disjoint arena views, host-read-free short-span mirror dispatch and captured offset lifetime, PyTorch autograd version tracking (`initial_state`, `output`, `train_states`) and inference-mode transitions, CUDA Graph capture/replay under `torch.cuda.set_sync_debug_mode("error")` with zero allocations, side-stream pool initialization ordered via `cudnn.frost.init_order`, fresh-process `compiled_cache` reload, L1 1,023-step decode sweeps, Lean 4 proofs, and `compute-sanitizer` (`memcheck`, `synccheck`, `racecheck`: `0 errors`, `0 warnings`).
 - **Unverified lanes**: Physical SM103 and SM107 GPU execution were unavailable on this host and remain unverified.
 
+#### GDN warm calls and checkpoint reuse (2026-12-29)
+
+Rechecked the forward-only `gdn.bf16.c64` path on SM100 with the host-side changes based on `0023fb394`, cuDNN 9.26.0, PyTorch 2.15.0+cu132, and CuTe DSL 4.8.1 (CUDA 13.4 compiler). The packed case keeps 130 tokens while alternating the split between 65 and 63 and swapping slot order. It compares the output rows, next decode row and FP32 state byte for byte with independent one-sequence calls. The cache test checks warm prefill and decode with fresh pools, entry recording, and disabled and cleared memoization.
+
+From `test/python`, the following run passed all 86 cases, including both existing goldens, graph replay, cross-stream ordering, warm stress and Lean conformance. No failures or skips. SM103 and SM107 remain unverified for this change. This entry has no backward operation.
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/linear_attention/batch_invariant/gdn/goldens" \
+  python -m pytest -q -rs --tb=short -n 1 -m 'L0 or L1' linear_attention/batch_invariant/gdn
+```
+
 ### Windowed NVFP4 MegaMoE weight gradients
 
 Run `pytest -m L0 moe_ep/test_nvfp4_megamoe_backward.py -k per_window_wgrad_sr_rht_parity`
