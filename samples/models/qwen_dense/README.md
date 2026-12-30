@@ -2822,7 +2822,11 @@ graph on another engine is a SKIP that names both.
   multiply by the rows --, so the row names none. The kernel check holds every call of the graph to the kernels of
   that engine by name (`cudnn_kernel_cutlass_kernel_cudnngemmbatch_invariant_...`, the id `batch_invariant_gemm`),
   at least one a call, and prints what was launched with its count; a kernel of that engine in any other call fails
-  by the call's name, and so does a kernel of another operation's engine in a call of the graph. The engine's
+  by the call's name, and so does a kernel of another operation's engine in a call of the graph. Where the engine's
+  plan for a row count splits the input width over a workspace, a call launches one kernel more behind the
+  multiply's: the engine's fold of the fp32 partials (`cudnn_kernel_cutlass__fold_...`, the id
+  `batch_invariant_fold`). It is taken in a call of a graph of that engine, beside the multiply's kernel and never
+  in its place, and fails any other call by that call's name. The engine's
   kernel carries no dependent-launch attribute at this graph: it starts when the launch in front of it has ended.
 - **Batch invariance** is what the graph asks of its plan; the row states no GPU class on which a pass is gated on
   it, and one sequence alone against the same sequence among several is not run for a pass.
@@ -3336,7 +3340,9 @@ of their own:
   one kernel of the operation's engine (`cudnn_kernel_cutlass_frost_gdn_...`, the id `gdn_forward`), and a kernel of
   that engine in any other call fails by the call's name. A call of a projection's graph is held the same way to the
   kernels of ITS engine (the id `batch_invariant_gemm`): an engine's kernels are no kernels of another engine's
-  call. The exact kernels of a call -- the eight of the gated attention block -- are held by name, by count and in
+  call. The fold that engine launches behind its multiply where its plan splits the input width (the id
+  `batch_invariant_fold`) is taken in such a call alone, and never as the multiply's kernel. The exact kernels of a
+  call -- the eight of the gated attention block -- are held by name, by count and in
   the order of the row, and nothing may stand between the first of them and the last: no other kernel and no copy;
   what the adapter launches in front of them is of the family its row declares. Which kernels an engine launches
   for a call, and how

@@ -1555,3 +1555,69 @@ def test_the_kernel_check_of_a_traced_pass_holds_a_call_of_the_row_to_a_kernel_o
     status, sentences = census.TracedPass.of(below, _records(census, below, change=with_the_multiply)).judge()
     assert status == census.FAIL and len(sentences) == 2, sentences
     assert all("launched batch_invariant_gemm (" in each and each.endswith(", which the row of its block does not declare") for each in sentences), sentences
+
+
+FOLD_KERNEL = "cudnn_kernel_cutlass__fold_4_tensorptrf32_gmem_align16_o_rows_columns_chunks_tensorptrbf16_gmem_align16_o_rows_columns_0"
+
+
+def test_the_kernel_check_of_a_traced_pass_takes_the_fold_of_the_multiply_in_a_call_of_its_row_alone():
+    """The multiply's engine plans a call by its shape, and at some row counts its plan splits the input width over a
+    workspace: the call then launches the multiply's kernel on fp32 partials and, behind it, the engine's fold kernel,
+    which adds them and writes the output.  That kernel is the engine's by its name -- the chunk count and the fp32
+    partials it reads -- and no member of the engine's family (``census.ENGINE_PARTS``).  A call of the row that
+    launched both holds, and the fold is printed with the call's kernels.  It stands in for no kernel of the family:
+    a call with the fold and without the multiply's kernel fails by the engine's name.  On the row below, which
+    declares no such engine, and in a call of a chain the fold fails the call by name, as the multiply's kernel
+    does."""
+    from model_samples import census
+
+    def kernel(name):
+        return census.canonical(census.Launch(name, "kernel", 0.0, 1.0))
+
+    assert kernel(FOLD_KERNEL) == kernel(FOLD_KERNEL.replace("_fold_4_", "_fold_16_")) == "batch_invariant_fold", "whatever the chunk count"
+    assert census.ENGINE_PARTS == {"batch_invariant_gemm": ("batch_invariant_fold",)} and "batch_invariant_fold" not in census.FAMILY_OF
+    others = {
+        "no chunk count": FOLD_KERNEL.replace("_fold_4_", "_fold_"),
+        "no fp32 partials": FOLD_KERNEL.replace("tensorptrf32", "tensorptrbf16"),
+        "another kernel": FOLD_KERNEL.replace("__fold_", "__folded_"),
+        "a kernel of another module": FOLD_KERNEL.replace("cutlass__fold_", "cutlass_frost_fold_"),
+    }
+    assert {what: kernel(name) for what, name in others.items()} == {**dict.fromkeys(others, ""), "a kernel of another module": "cudnn_fe"}
+
+    plans = {}
+    for key in (GATES, KEY):
+        with _the_entries_are(key=key, multiply=_Multiply()):
+            _, passes = _pair(2, 80, key=key)
+            plans[key] = census.expected(passes.pass_plans[passes.pass_chunk], passes.pass_model)
+
+    def split(index, site, call, launch):  # the multiply's kernel on partials, then the fold
+        return [call[0], launch(GEMM_KERNEL), launch(FOLD_KERNEL), *call[1:]] if site.block == BLOCK else call
+
+    def fold_alone(index, site, call, launch):
+        return [call[0], launch(FOLD_KERNEL), *call[1:]] if site.block == BLOCK else call
+
+    def in_a_chain(index, site, call, launch):  # the row's calls as they hold, and the fold in every call of a chain
+        return split(index, site, call, launch) if site.block in (BLOCK, "embedding") else [*call, launch(FOLD_KERNEL)]
+
+    sites = plans[GATES]
+    traced = census.TracedPass.of(sites, _records(census, sites, change=split))
+    assert traced.judge() == (census.PASS, []), traced.judge()
+    assert traced.summary().endswith("; 2 of 2 calls of an operation with an engine of its own launched its kernels")
+    assert traced.details()[0] == (
+        f"{BLOCK} (layers 0, 2): its 3 operations with an engine of their own launched 5 kernels of cuDNN Frontend a call (printed, not gated)"
+    )
+    assert any(each.startswith("  1 x 'cudnn_kernel_cutlass__fold_4_tensorptrf32_gmem_") for each in traced.details())
+    alone = census.TracedPass.of(sites, _records(census, sites, change=fold_alone))  # the fold is no kernel of the family
+    status, sentences = alone.judge()
+    assert status == census.FAIL and len(sentences) == 2 and all("(batch_invariant_gemm: none among 6 launches)" in each for each in sentences), sentences
+    assert alone.summary().endswith("; 0 of 2 calls of an operation with an engine of its own launched its kernels")
+    chains = sum(site.block not in (BLOCK, "embedding") for site in sites)
+    status, sentences = census.TracedPass.of(sites, _records(census, sites, change=in_a_chain)).judge()
+    assert status == census.FAIL and chains and len(sentences) == chains, sentences
+    assert all("launched batch_invariant_fold (" in each and each.endswith(", which the row of its block does not declare") for each in sentences), sentences
+    below = plans[KEY]
+    status, sentences = census.TracedPass.of(below, _records(census, below, change=split)).judge()
+    assert status == census.FAIL and len(sentences) == 4, sentences
+    assert (
+        sum("launched batch_invariant_fold (" in each and each.endswith(", which the row of its block does not declare") for each in sentences) == 2
+    ), sentences
