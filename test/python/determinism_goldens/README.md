@@ -1379,14 +1379,15 @@ FP32 Stats byte for byte.
 
 The CPU cells in `test_sdpa_fwd_decode_cluster_reduce.py` cover the contract predicate, the heuristics rule over a
 grid of batches, query lengths, key lengths, head ratios and SM counts (marks only splits the plan list already holds,
-only within `FUSED_SINGLE_Q_UNIT_BOUND`, nothing on a 152-SM part), and the batch-invariant rows, which keep their
+only within `FUSED_SINGLE_Q_UNIT_BOUND`, whose rows cover 148- and 152-SM parts), and the batch-invariant rows, which keep their
 ordered fixup and carry no such form.
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
 | B200 (SM100, 148 SMs, 1000 W) | cuDNN 9.28.1.4, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 8 sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py "sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce"` plus the decode, heuristics, placement and API-contract suites | 1762 passed, 2 skipped (the D256 suite and the D128 cells above among them) |
+| GB200 (SM100, 152 SMs, aarch64 host; 2026-12-30 PT) | cuDNN 9.30.0.39, CUDA 13 (NGC PyTorch 26.11), CuTe DSL 4.8.0 | `pytest -m "L0 or L1" -n 8 sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py "sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce" sdpa/frost/test_sdpa_fwd_heuristics.py` | 481 passed, 2 skipped |
 
-Not covered: SM103 (declined), other SM100 SM counts (the heuristics do not apply the form there), the concurrent-load replay of the D256 suite, golden records for
+Not covered: SM103 (declined), SM100 SM counts other than 148 and 152 (the heuristics do not apply the form there), the concurrent-load replay of the D256 suite, golden records for
 the D128 form, and equality across split counts or with the unsplit plan (not expected).
 
 ### SM120 THD-Q paged-KV per-tensor FP8 forward (2026-12-12 PT)
