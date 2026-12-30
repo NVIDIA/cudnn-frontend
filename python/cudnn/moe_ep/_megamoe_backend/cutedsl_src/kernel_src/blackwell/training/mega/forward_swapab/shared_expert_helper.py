@@ -9,6 +9,7 @@ import cutlass.cute as cute
 from cutlass.cutlass_dsl import Int32
 
 from ......api import ImplDesc, OptionalRequirement, ProblemDesc
+from ......helpers.cute_py_helpers import check_tensor_shape
 from ......helpers.device_workspace import DeviceWorkspace
 from ......helpers.utils import round_up
 from ......quant_def import CombineFormat
@@ -173,7 +174,9 @@ class SharedExpertKernelMixin:
                 "generate_c": False,
             }
         )
-        self.shared_epilogue = SwapABGatedActBF16Epilogue(shared_epilogue_problem_desc, shared_epilogue_impl_desc)
+        self.shared_epilogue = SwapABGatedActBF16Epilogue(
+            shared_epilogue_problem_desc, shared_epilogue_impl_desc, fc1_projections=self.fc1_projections
+        )
 
     def _shared_smem_kwargs(self) -> dict:
         """Epilogue SMEM arguments that add the shared FC2 store tile to the routed scratch."""
@@ -235,7 +238,7 @@ class SharedExpertKernelMixin:
                 cutlass.BFloat16, self.get_aux_output_shapes()["shared_fc1_c"], (1, 0), set(), 32
             )
         if self.reduce_shared_output:
-            fake_arguments["output_activation"] = fake_tensor(cutlass.BFloat16, (tokens, hidden), (1, 0), {0}, 32)
+            fake_arguments["output_activation"] = fake_tensor(self.output_dtype, (tokens, hidden), (1, 0), set(), 32)
         return fake_arguments
 
     def _check_shared_operands(self, operands: dict) -> None:
@@ -253,7 +256,6 @@ class SharedExpertKernelMixin:
         tokens = self.max_tokens_per_rank
         hidden = self.hidden_size
         gateup = self.intermediate_gateup_size
-        # (dtype, shape, token-indexed); a token-indexed tensor needs at least ``tokens`` rows.
         expected = {
             "shared_activation": (tokens, hidden),
             "shared_fc1_weight": (1, hidden, gateup),
@@ -266,12 +268,7 @@ class SharedExpertKernelMixin:
                 continue
             if operand.element_type is not cutlass.BFloat16:
                 raise TypeError(f"{operand_name} must be BFloat16, got {operand.element_type}.")
-            shape = expected[operand_name]
-            if len(operand.shape) != len(shape):
-                raise ValueError(f"{operand_name} must be rank {len(shape)}.")
-            for axis, (extent, expected_extent) in enumerate(zip(operand.shape, shape)):
-                if isinstance(extent, int) and extent != expected_extent:
-                    raise ValueError(f"{operand_name} axis {axis} has {extent} entries, expected {expected_extent}.")
+            check_tensor_shape(operand_name, operand, expected[operand_name])
 
     def _prepare_shared_operands(
         self,

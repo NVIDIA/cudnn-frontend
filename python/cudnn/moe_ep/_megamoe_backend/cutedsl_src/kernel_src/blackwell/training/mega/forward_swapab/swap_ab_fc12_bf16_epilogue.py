@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Autonomous epilogue for the fused FC1+FC2 swap-AB BF16 MegaMoE kernel.
 
-Per-thread RMEM tensors flow between the transpose / SwiGLU / cast / fc2
+Per-thread RMEM tensors flow between the transpose / activation / cast / fc2
 store steps as bare ``cute.Tensor`` fragments; their thread distribution is a
 fixed physical property of the surrounding atom sequence and is documented in
 local comments. FC2 store mappings are finite ``FunctionMapping`` objects
@@ -30,6 +30,8 @@ from ......communication.token_protocol import TokenSrcMetadata
 from ......quant_def import CombineFormat
 from ......api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
 from ......helpers.bi_arithmetic.activation import ActivationVariant, PackedF32, activation_accumulator
+from ......helpers.bi_arithmetic.bf16_pointwise import bf16_pointwise
+from ......helpers.act_quant import srelu_act, tanh_srelu_act
 from ......helpers.flag_batch import GpuReleaseFlagBatchTracker
 from ......helpers.ptx_helpers import (
     cp_async_bulk_s2g,
@@ -433,7 +435,7 @@ class SwapABGatedActBF16Epilogue(KernelComponent):
             "hidden_size": StaticOrRuntimeIntegerType,
             "intermediate_gateup_size": StaticOrRuntimeIntegerType,
             "combine_format": CombineFormat,
-            "gate_up_clamp": Optional[float],
+            "gate_up_clamp": OptionalRequirement(Optional[float]),
             "batch_invariant": OptionalRequirement(bool),
             "gate_up_interleave": OptionalRequirement(int),
             # SiTU (Kimi K3) selects a different gated-activation core; optional so
@@ -452,6 +454,8 @@ class SwapABGatedActBF16Epilogue(KernelComponent):
             "use_2cta_instrs": bool,
             "fc2_use_bulk": bool,
             "communication_enabled": bool,
+            "act_func": OptionalRequirement(Optional[str]),
+            "tanh_clamp_scale": OptionalRequirement(Optional[float]),
             "fc1_epi_flag_batch": int,
             "fc2_epi_flag_batch": int,
             "fc2_tma_stages": OptionalRequirement(int),
@@ -482,22 +486,28 @@ class SwapABGatedActBF16Epilogue(KernelComponent):
             raise ValueError("SiTU does not support gate_up_clamp; the two activation variants are exclusive.")
         return float(beta), float(linear_beta)
 
-    def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
+    def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc, *, fc1_projections: int = 2) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
 
         self.acc_dtype = cutlass.Float32
         self.hidden_size = problem_desc["hidden_size"]
         self.intermediate_gateup_size = problem_desc["intermediate_gateup_size"]
         self.combine_format = problem_desc["combine_format"]
-        self.gate_up_clamp = problem_desc["gate_up_clamp"]
+        self.gate_up_clamp = problem_desc.get("gate_up_clamp")
         self.batch_invariant = problem_desc.get("batch_invariant", False)
+        self.act_func = impl_desc.get("act_func")
+        self.fc1_projections = fc1_projections
+        self.tanh_clamp_scale = impl_desc.get("tanh_clamp_scale")
         self.gate_up_interleave = problem_desc.get("gate_up_interleave", self._EpilogueFc1GateUpInterleave)
         if self.gate_up_interleave not in SupportedGateUpInterleaves:
             raise ValueError(
                 f"gate_up_interleave must be one of {SupportedGateUpInterleaves}, got {self.gate_up_interleave}."
             )
         self.activation_suffix = ""
-        if self.batch_invariant:
+        if self.fc1_projections == 1:
+            if self.gate_up_interleave != self._EpilogueFc1GateUpInterleave:
+                raise ValueError("BF16 pointwise activation requires a single FC1 accumulator.")
+        elif self.batch_invariant:
             self.situ_beta = problem_desc.get("situ_beta")
             self.situ_linear_beta = problem_desc.get("situ_linear_beta")
             # The ordered BI recipe clamps gate and up before either activation.
@@ -569,11 +579,10 @@ class SwapABGatedActBF16Epilogue(KernelComponent):
             )
         if not 1 <= self.fc1_epi_flag_batch <= 32 or not 1 <= self.fc2_epi_flag_batch <= 32:
             raise ValueError("Epilogue flag batch sizes must be in [1, 32].")
-        # Down-projection outputs of one FC1 work tile.  Its accumulator rows are gate / up pairs; with gate and
-        # up stored apart they are one output each: the work tile is two accumulator stages, the gate GEMM and
-        # the up GEMM of the same rows.
+        # Interleaved gate/up pairs halve the output width of an accumulator tile.
+        # Both pointwise and separate gate/up produce all 128 columns per block.
         self.cta_tile_intermediate_downproj = self._EpilogueFc1IntermediateDownTileSize * (
-            2 if self.gate_up_interleave == 0 else 1
+            2 if self.fc1_projections == 1 or self.gate_up_interleave == 0 else 1
         )
         self.cluster_tile_intermediate_downproj = self.cta_tile_intermediate_downproj * self.cluster_shape_mn[0]
 
@@ -597,7 +606,7 @@ class SwapABGatedActBF16Epilogue(KernelComponent):
             self.fc2_hidden_needs_predicate: bool = True
 
         if isinstance(self.intermediate_gateup_size, int):
-            self.intermediate_downproj: Optional[int] = self.intermediate_gateup_size // 2
+            self.intermediate_downproj: Optional[int] = self.intermediate_gateup_size // self.fc1_projections
         else:
             self.intermediate_downproj: Optional[int] = None
 
@@ -613,8 +622,7 @@ class SwapABGatedActBF16Epilogue(KernelComponent):
                     f"down-projection width of {self.intermediate_downproj}."
                 )
 
-        # Staging stages per token subtile, each an (epi_tile_n, epi_tile_m // 2) BF16 tile: one, or one per
-        # 64-wide half of the 128 down-projection outputs when gate and up are stored apart.
+        # Each 64-column half of a token subtile needs one BF16 staging tile.
         self.fc1_staging_stages_per_subtile = (
             self.cta_tile_intermediate_downproj // self._EpilogueFc1IntermediateDownTileSize
         )
@@ -1151,13 +1159,23 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         tmem_acc_up_tensor: Optional[cute.Tensor] = None,  # (cta_tile_m, cta_tile_n) up GEMM (gate_up_interleave 0)
         up_consumer_state=None,
     ):
-        # (tokens_this_expert, intermediate_down, 1)
-        real_fc1_output, _ = self.kernel_extension.get_gmem_tensor("d", self.fc1_output, work_tile_info)
+        # Widen the token tile index before multiplying by the physical row stride.
+        # Both STG pools can exceed 2**31 elements within one expert. TMA uses coordinates.
+        real_fc1_output, _ = self.kernel_extension.get_gmem_tensor(
+            "d", self.fc1_output, work_tile_info, use_stg_fc1=self.use_stg_fc1
+        )
+        tile_n = work_tile_info.tile_n_idx
+        output_tile_n = Int64(tile_n) if cutlass.const_expr(self.use_stg_fc1) else tile_n
+        fc1_gmem_cta_view = cute.flat_divide(real_fc1_output, (self.cta_tile_n, self.cta_tile_intermediate_downproj))[
+            None, None, output_tile_n, work_tile_info.tile_m_idx, 0
+        ]
         if cutlass.const_expr(self.generate_c):
-            # (tokens_this_expert, intermediate_gateup, 1)
             real_fc1_c, _ = self.kernel_extension.get_gmem_tensor("c", self.fc1_c, work_tile_info)
+            fc1_c_cta_view = cute.flat_divide(
+                real_fc1_c, (self.cta_tile_n, self._EpilogueFc1IntermediateGateUpTileSize)
+            )[None, None, Int64(tile_n), work_tile_info.tile_m_idx, 0]
         else:
-            real_fc1_c = None
+            fc1_c_cta_view = None
         # (cta_tile_m, cta_tile_n) -> (epi_tile_m, epi_tile_n, iters)
         tmem_acc_tensor_tiled_by_epi_tile = cute.flat_divide(
             tmem_acc_tensor, (self._EpilogueFc1IntermediateGateUpTileSize, self._EpilogueTokenTileSize)
@@ -1174,22 +1192,25 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         for i in cutlass.range(self.subtile_cnt, unroll=1):
             subtile_idx = cutlass.Int32(i)
             if subtile_idx * cutlass.Int32(self._EpilogueTokenTileSize) < valid_tokens:
-                if cutlass.const_expr(self.gate_up_interleave != 0):
+                if cutlass.const_expr(self.fc1_staging_stages_per_subtile == 1):
                     self.run_subtile(
                         work_tile_info=work_tile_info,
                         subtile_idx=subtile_idx,
                         tmem_subtile_tensor=tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx],
-                        fc1_output=real_fc1_output,
-                        fc1_c=real_fc1_c,
+                        fc1_gmem_cta_view=fc1_gmem_cta_view,
+                        fc1_c_cta_view=fc1_c_cta_view,
                     )
                 else:
-                    self.run_subtile_separate_gate_up(
+                    up_subtile = None
+                    if cutlass.const_expr(self.fc1_projections == 2):
+                        up_subtile = tmem_acc_up_tensor_tiled_by_epi_tile[None, None, subtile_idx]
+                    self.run_subtile_full_width(
                         work_tile_info=work_tile_info,
                         subtile_idx=subtile_idx,
                         tmem_gate_subtile=tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx],
-                        tmem_up_subtile=tmem_acc_up_tensor_tiled_by_epi_tile[None, None, subtile_idx],
-                        fc1_output=real_fc1_output,
-                        fc1_c=real_fc1_c,
+                        tmem_up_subtile=up_subtile,
+                        fc1_gmem_cta_view=fc1_gmem_cta_view,
+                        fc1_c_cta_view=fc1_c_cta_view,
                     )
 
         # Release at the natural task-tile boundary.
@@ -1205,10 +1226,8 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         subtile_idx: cutlass.Int32,
         # (intermedaite_gateup_tile, token_subtile), fundamentally (epi_tile_m, epi_tile_n)
         tmem_subtile_tensor: cute.Tensor,
-        # (tokens_this_expert, intermediate_down, 1)
-        fc1_output: cute.Tensor,
-        # (tokens_this_expert, intermediate_gateup, 1) when generate_c, else None
-        fc1_c: Optional[cute.Tensor] = None,
+        fc1_gmem_cta_view: cute.Tensor,  # (cta_token, 64)
+        fc1_c_cta_view: Optional[cute.Tensor] = None,  # (cta_token, 128)
     ):
         if cutlass.const_expr(self.topk_scores is not None):
             # This means we need to perform DeepGEMM computation graph, topk_score at fc1 pre-store
@@ -1275,10 +1294,6 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         )
 
         if cutlass.const_expr(self.generate_c):
-            # (token, gateup, l=1) -> this CTA tile -> this token subtile: (token_64, gateup_128).
-            fc1_c_cta_view = cute.flat_divide(
-                fc1_c, (self.cta_tile_n, self._EpilogueFc1IntermediateGateUpTileSize)
-            )[None, None, work_tile_info.tile_n_idx, work_tile_info.tile_m_idx, 0]
             fc1_c_subtile_view = cute.flat_divide(
                 fc1_c_cta_view, (self._EpilogueTokenTileSize, self._EpilogueFc1IntermediateGateUpTileSize)
             )[None, None, subtile_idx, 0]
@@ -1333,10 +1348,6 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             )
             token_0_32_pre_store = token_0_32_tmem_trans.from_r1_perm_until_last_store()
 
-        # (token, intermediate_down, l=1) -> (cta_token, cta_intermediate_down)
-        fc1_gmem_cta_view = cute.flat_divide(fc1_output, (self.cta_tile_n, self.cta_tile_m // 2))[
-            None, None, work_tile_info.tile_n_idx, work_tile_info.tile_m_idx, 0
-        ]
         # (cta_token, cta_intermediate_down) -> (token_64, intermediate_64)
         fc1_gmem_subtile_view = cute.flat_divide(
             fc1_gmem_cta_view, (self._EpilogueTokenTileSize, self._EpilogueFc1IntermediateDownTileSize)
@@ -1384,25 +1395,37 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             tma_ready_to_read_smem_named_barrier.arrive()
 
     @cute.jit
-    def run_subtile_separate_gate_up(
+    def pointwise(self, acc: cute.Tensor):
+        """Return the preactivation for training and the FP32 input to score weighting."""
+        if cutlass.const_expr(self.act_func == "identity"):
+            if cutlass.const_expr(self.batch_invariant):
+                acc.store(acc.load().to(cutlass.BFloat16).to(cutlass.Float32))
+            return acc, acc
+        if cutlass.const_expr(self.batch_invariant):
+            return bf16_pointwise(acc, self.tanh_clamp_scale)
+
+        out = cute.make_rmem_tensor(acc.shape, cutlass.Float32)
+        if cutlass.const_expr(self.tanh_clamp_scale is None):
+            srelu_act(out, acc)
+        else:
+            tanh_srelu_act(out, acc, self.tanh_clamp_scale)
+        return acc, out
+
+    @cute.jit
+    def run_subtile_full_width(
         self,
         work_tile_info: SwapAbFc12WorkTileInfo,
         subtile_idx: cutlass.Int32,
-        # (128 down-projection outputs, token_subtile) each: the gate GEMM and the up GEMM of the same rows
+        # Pointwise uses the first accumulator alone. Separate gate/up uses both.
         tmem_gate_subtile: cute.Tensor,
-        tmem_up_subtile: cute.Tensor,
-        # (tokens_this_expert, intermediate_down, 1)
-        fc1_output: cute.Tensor,
-        # (tokens_this_expert, intermediate_gateup, 1) when generate_c, else None
-        fc1_c: Optional[cute.Tensor] = None,
+        tmem_up_subtile: Optional[cute.Tensor],
+        fc1_gmem_cta_view: cute.Tensor,  # (cta_token, 128)
+        fc1_c_cta_view: Optional[cute.Tensor] = None,  # (cta_token, 128)
     ):
-        """``run_subtile`` for gate and up stored apart (``gate_up_interleave`` 0).
+        """Process 128 down-projection outputs for one 64-token subtile.
 
-        One warp's 32 accumulator rows are 32 down-projection outputs, with gate and up in the same rows of two
-        accumulator stages.  Each token half (32 tokens) is four 16-row loads: gate / up x the lower / upper 16 rows.
-        The two loads of a row half share one thread distribution, so SwiGLU pairs them register by register, and the
-        32x32 transpose of a token half then leaves each thread with its token's 32 outputs.  The transposes scratch
-        the gate stage only.
+        Each warp processes 32 rows per token, in two 16-row loads per accumulator and token half.
+        The 32x32 transpose of a token half leaves each thread with its token's 32 outputs.
 
         Mapping of the transposed outputs: (epi_tid, val_id) -> (token_idx, intermediate_down_idx)
         token_idx = epi_tid % 32 + 32 * token_half
@@ -1434,8 +1457,11 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         # Step 0: the raw accumulator blocks.
         # (warp_local 32 rows, token_64) -> (((16, 32), 1), (2, 2)): block row_half + 2 * token_half.
         atom = cute.make_copy_atom(tcgen05.Ld16x64bOp(tcgen05.Repetition.x16), cutlass.Float32)
-        raw_views = []  # gate, up
-        for tmem_subtile_tensor in (tmem_gate_subtile, tmem_up_subtile):
+        raw_views = []
+        accumulators = (tmem_gate_subtile,) if cutlass.const_expr(self.fc1_projections == 1) else (
+            tmem_gate_subtile, tmem_up_subtile
+        )
+        for tmem_subtile_tensor in accumulators:
             tmem_subtile_tensor_per_warp = cute.logical_divide(tmem_subtile_tensor, (32, None))[(None, 0), None]
             raw_views.append(
                 cute.logical_divide(cute.zipped_divide(tmem_subtile_tensor_per_warp, (16, 32)), ((16, 32), 1))
@@ -1451,16 +1477,30 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             return regs
 
         if cutlass.const_expr(self.generate_c):
-            # (token, gateup, l=1) -> the gate block of this CTA tile -> this token subtile: (token_64, 128).  The up
-            # block of the same rows lies inter_half columns further; fc1_c_part_store reaches it through its window
-            # index rather than through a second, offset view: the pool-row offset then stays the single product
-            # of the view below, which is computed in 64 bits (the pool can exceed 2^31 elements).
-            fc1_c_cta_view = cute.flat_divide(fc1_c, (self.cta_tile_n, self.cta_tile_intermediate_downproj))[
-                None, None, work_tile_info.tile_n_idx, work_tile_info.tile_m_idx, 0
-            ]
             fc1_c_subtile_view = cute.flat_divide(
                 fc1_c_cta_view, (self._EpilogueTokenTileSize, self.cta_tile_intermediate_downproj)
             )[None, None, subtile_idx, 0]
+
+        if cutlass.const_expr(self.fc1_projections == 1):
+            # Transpose before rounding in both roles. Overlap the last TMEM loads of the
+            # second transpose with the first half's activation and optional preactivation store.
+            first = TmemTranspose32x32Inplace(
+                tmem_gate_subtile.iterator, reg_tensor_top=load_raw(0, 0), reg_tensor_bot=load_raw(0, 1)
+            )
+            first.issue_through_r4_load()
+            second = TmemTranspose32x32Inplace(
+                tmem_gate_subtile.iterator + 32, reg_tensor_top=load_raw(0, 2), reg_tensor_bot=load_raw(0, 3)
+            )
+            first_raw = join_rmem_halves(*first.finish_r4_perm())
+            second.issue_through_r4_load()
+            first_z, token_0_32_pre_store = self.pointwise(first_raw)
+            if cutlass.const_expr(self.generate_c):
+                self.fc1_c_part_store(first_z, fc1_c_subtile_view, 0, 0, work_tile_info)
+            second_raw = join_rmem_halves(*second.finish_r4_perm())
+            second_z, token_32_64_pre_store = self.pointwise(second_raw)
+            if cutlass.const_expr(self.generate_c):
+                self.fc1_c_part_store(second_z, fc1_c_subtile_view, 0, 1, work_tile_info)
+        elif cutlass.const_expr(self.generate_c):
             # generate_c: gate and up transpose raw, each in its own stage's columns, so the raw values land
             # token-major.  The raw blocks are loaded per token half, and tokens 32-64 are finished (C store,
             # swiglu) before the 0-32 transposes start: both halves raw (128 values) next to the transposes'
@@ -1520,11 +1560,6 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                 reg_tensor_bot=token_32_64_upper_pre_trans,
             )
             token_32_64_pre_store = join_rmem_halves(*token_32_64_trans.from_r1_perm_until_last_store())
-
-        # (token, intermediate_down, l=1) -> (cta_token, cta_intermediate_down_128)
-        fc1_gmem_cta_view = cute.flat_divide(fc1_output, (self.cta_tile_n, self.cta_tile_intermediate_downproj))[
-            None, None, work_tile_info.tile_n_idx, work_tile_info.tile_m_idx, 0
-        ]
 
         if cutlass.const_expr(self.use_stg_fc1):
             # Steps 2+3 (STG): topk-weight + cast, then registers go straight to GMEM.
@@ -1790,17 +1825,18 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
     @cute.jit
     def fc1_c_part_store(
         self,
-        pre_act: cute.Tensor,  # (32,) fp32; this lane's token, raw transposed gate (or up) of this warp's 32 outputs
-        fc1_c_subtile_view: cute.Tensor,  # (token_64, 128) GMEM view of the gate block
-        part: int,  # 0: gate, 1: up (the same rows, inter_half columns further)
+        pre_act: cute.Tensor,  # (32,) BF16 or FP32 preactivation
+        fc1_c_subtile_view: cute.Tensor,  # (token_64, 128) GMEM view
+        part: int,  # 0: pointwise or gate, 1: up
         half: int,
         work_tile_info: SwapAbFc12WorkTileInfo,
     ):
-        # gate_up_interleave 0: the gate and up blocks of a row are stored apart, so each is this lane's own 64 B
-        # row segment.  Ordering-free like ``fc1_c_pair_store``.
         values_per_token = cute.size(pre_act)
-        casted = cute.make_rmem_tensor((values_per_token,), cutlass.BFloat16)
-        casted.store(pre_act.load().to(cutlass.BFloat16))
+        if cutlass.const_expr(pre_act.element_type is cutlass.BFloat16):
+            casted = pre_act
+        else:
+            casted = cute.make_rmem_tensor((values_per_token,), cutlass.BFloat16)
+            casted.store(pre_act.load().to(cutlass.BFloat16))
 
         # A trailing partial tile must not spill into the up block or the next token row.
         window_down_idx = (
@@ -1869,12 +1905,11 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
     @cute.jit
     def fc1_cast_store(
         self,
-        two_token: Tuple[cute.Tensor, cute.Tensor],  # two rmem tensor, each fp32 @ (token_1, intermediate_16)
+        two_token: Tuple[cute.Tensor, cute.Tensor],  # two FP32 fragments of 16 or 32 elements
         topk_scores: Optional[Tuple[cutlass.Float32, cutlass.Float32]],
         subtile_idx: cutlass.Int32,
     ):
-        # ``two_token`` are the two post-swiglu, transposed token rmem tensors; each lane holds one
-        # token's 16 intermediate-output values. half 0 -> token (lane), half 1 -> (lane+32).
+        # Each thread holds a feature window for one token in each 32-token half.
         #
         # Per token:
         #   1. (Path A) pre-multiply topk weight into the values, if present.
@@ -1887,11 +1922,11 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
 
         # This subtile's (token, intermediate) shared output stage, tiled into (1, 16) blocks so
         # each thread's cells slice out directly.
-        if cutlass.const_expr(self.gate_up_interleave != 0):
+        if cutlass.const_expr(self.fc1_staging_stages_per_subtile == 1):
             smem_stage = self.smem_tensor[None, None, subtile_idx]
             stage_warp_idx = self.warp_idx
         else:
-            # Gate and up stored apart: two warps (64 outputs) per staged half of the 128 outputs.
+            # Full width uses two warps (64 outputs) per stage.
             warps_per_stage = self._EpilogueWarpCnt // self.fc1_staging_stages_per_subtile
             smem_stage = self.smem_tensor[
                 None, None, subtile_idx * self.fc1_staging_stages_per_subtile + self.warp_idx // warps_per_stage

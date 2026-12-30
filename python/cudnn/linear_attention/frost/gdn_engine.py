@@ -672,11 +672,14 @@ class CompiledGdn:
 
             # rows of the long size: the tokens behind the open block run the carried chain over these tables too
             if self.open_chunk:
+                from .common.gdp_slot import WINDOW_STEP_TOKENS as window_step_tokens
                 from .common.gdp_slot import slot_tables as long_tables
 
                 self.long_slots = int(node.inputs["open_chunk"].dim[-1]) == long_tables(HK, int(v.dim[-2]), HO, True).size
             step_served = self.io_name == "bfloat16" and not self.safe_gate and not self.use_beta_sigmoid and HK == HO == HQ == int(v.dim[-2])
-            carried = self.span or (self.long_slots and self.q_rows >= 2 and not (step_served and self.q_rows == B))
+            # the calls that step their tokens (the one-token step, a short window call) run no chain
+            stepped = step_served and (self.q_rows <= window_step_tokens * B if self.window else self.q_rows == B)
+            carried = self.span or (self.long_slots and self.q_rows >= 2 and not stepped)
             self.rest_pieces = anchor_capacity(num_seqs=B, total_tokens=self.q_rows, carried=True) if carried else 0
             factor_pieces = max(self.num_pieces, self.rest_pieces)
             rows = tinv_module.tinv_rows(factor_tokens, factor_pieces, self.expand_num, self.b_t)
@@ -1249,8 +1252,9 @@ class CompiledGdn:
         the pool and the long regions and leaving both at the sequence's last block boundary; ``leave``; and the fill
         that brings the step regions to the new position.  That is the call over rows of the long size.  Rows without
         the long region hold sequences inside the first piece: the tokens behind the open block run as an uncut forward,
-        as one forward with the open block where the call's k and v rows lie as the slot's do, and nothing folds; a
-        window call runs on such rows only."""
+        as one forward with the open block where the call's k and v rows lie as the slot's do, and nothing folds.  A
+        window call runs on rows of either size: it starts at or behind the slot's last block boundary, where the
+        pool row and the long region stand."""
         from .common.gdp_slot import FORMAT_STEP, MAX_TOKENS, format_word
         from .common.piece_chain import ANCHOR_HI
         from .kernel import gdp_open_chunk_f16 as slot_kernels
@@ -1295,7 +1299,7 @@ class CompiledGdn:
 
                 loop = dict(step, accepted=accepted, good=region["oc_good"])
                 if self.window_launch is None:
-                    self.window_launch = window_kernels.build_window_step(loop, **build)
+                    self.window_launch = window_kernels.build_window_step(loop, long_rows=self.long_slots, **build)
                 window_kernels.run_window_step(self.window_launch, loop, **step_launch)
                 return
             if self.step_call:

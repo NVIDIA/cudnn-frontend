@@ -59,15 +59,19 @@ class _CausalConv1dBulkAutogradFunction(torch.autograd.Function):
         bias: torch.Tensor | None,
         initial_state: torch.Tensor | None,
         output_final_state: bool,
+        forward_output: torch.Tensor | None,
     ):
-        result = causal_conv1d_bulk_fwd_wrapper_sm100(
-            x,
-            weight,
-            cu_seqlens_tensor=cu_seqlens,
-            bias_tensor=bias,
-            initial_state_tensor=initial_state,
-            output_final_state=output_final_state,
-        )
+        if forward_output is None:
+            result = causal_conv1d_bulk_fwd_wrapper_sm100(
+                x,
+                weight,
+                cu_seqlens_tensor=cu_seqlens,
+                bias_tensor=bias,
+                initial_state_tensor=initial_state,
+                output_final_state=output_final_state,
+            )
+        else:
+            result = forward_output
         saved = [x, weight]
         if bias is not None:
             saved.append(bias)
@@ -83,6 +87,9 @@ class _CausalConv1dBulkAutogradFunction(torch.autograd.Function):
         ctx.backend = backend
         if output_final_state:
             return result["output_tensor"], result["final_state_tensor"]
+        if forward_output is not None:
+            # An input returned as-is becomes a custom-function view, which refuses in-place ops such as a residual add_.
+            return forward_output.detach()
         return result["output_tensor"]
 
     @staticmethod
@@ -157,7 +164,7 @@ class _CausalConv1dBulkAutogradFunction(torch.autograd.Function):
             d_initial_state=d_initial_state,
         )
         db = db_accum.to(bias.dtype) if db_accum is not None else None
-        return dx, dw_accum.to(weight.dtype), None, None, db, d_initial_state, None
+        return dx, dw_accum.to(weight.dtype), None, None, db, d_initial_state, None, None
 
 
 class CausalConv1dBulkAutogradPrototype:
@@ -216,7 +223,10 @@ class CausalConv1dBulkAutogradPrototype:
         bias: torch.Tensor | None = None,
         initial_state: torch.Tensor | None = None,
         output_final_state: bool | None = None,
+        forward_output: torch.Tensor | None = None,
     ) -> torch.Tensor | TupleDict:
+        """``forward_output``, when given, is this call's output computed by another implementation of the same
+        function; only the backward runs here. The backward reads ``x``, ``weight`` and ``bias``, never the output."""
         assert self.backward_backend.x_row_stride is not None
         self.backward_backend._validate_runtime_btd_tensor(
             x,
@@ -249,6 +259,11 @@ class CausalConv1dBulkAutogradPrototype:
             raise TypeError(f"output_final_state must be bool or None, got {type(output_final_state).__name__}")
         if output_final_state != self.output_final_state:
             raise ValueError("output_final_state must match the compiled signature")
+        if forward_output is not None:
+            if initial_state is not None or output_final_state:
+                raise ValueError("forward_output is supported only without initial or final state")
+            if forward_output.shape != x.shape or forward_output.dtype != x.dtype or forward_output.device != x.device:
+                raise ValueError("forward_output must match x in shape, dtype and device")
         result = _CausalConv1dBulkAutogradFunction.apply(
             x,
             weight,
@@ -257,6 +272,7 @@ class CausalConv1dBulkAutogradPrototype:
             bias,
             initial_state,
             output_final_state,
+            forward_output,
         )
         if output_final_state:
             output, final_state = result

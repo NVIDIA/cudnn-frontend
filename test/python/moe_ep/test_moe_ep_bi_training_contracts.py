@@ -33,6 +33,53 @@ def test_activation_format_defaults_to_operand_format():
         replace(config, batch_invariant=False, data_path=replace(config.data_path, activation_format=MoeFormat.BF16))
 
 
+@pytest.mark.parametrize("scale", [None, True, 0, -1, 1e-60, 1e40, float("nan"), float("inf")])
+def test_pointwise_clamp_requires_positive_finite_fp32(scale):
+    with pytest.raises(ValueError, match="tanh_clamp_scale"):
+        replace(_config(MoeFormat.BF16).data_path, act_func="tanh_clamp_srelu_act", tanh_clamp_scale=scale)
+
+
+def test_bi_rejects_unsupported_sm107_compiler_before_occupancy_probe(monkeypatch):
+    from cudnn.frost import buffers
+    from cudnn.moe_ep._megamoe_backend.mxfp8._compile import prepare_environment
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 7))
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: (12, 9))
+    with pytest.raises(RuntimeError, match="SM107.*13.4.*12.9"):
+        prepare_environment(torch.device("cuda", 0), batch_invariant=True)
+
+
+def test_pointwise_bf16_config_and_weight_contract():
+    config = _config(MoeFormat.BF16)
+    path = replace(config.data_path, act_func="srelu")
+    with pytest.raises(ValueError, match="act_func"):
+        replace(path, act_func="relu")
+    with pytest.raises(ValueError, match="operand_format"):
+        replace(path, operand_format=MoeFormat.MXFP8)
+    with pytest.raises(ValueError, match="apply_topk_in_fc1"):
+        replace(path, apply_topk_in_fc1=False)
+    with pytest.raises(ValueError, match="gate_up_clamp"):
+        replace(path, gate_up_clamp=1.0)
+    with pytest.raises(ValueError, match="tanh_clamp_scale"):
+        replace(path, tanh_clamp_scale=16.0)
+    with pytest.raises(ValueError, match="batch_invariant=True"):
+        replace(config, data_path=path, batch_invariant=False)
+    with MoeEp(replace(config, data_path=path)) as op, pytest.raises(ValueError, match="fc1_weight"):
+        op(torch.empty(1, 512), torch.empty(2, 512, 1024), torch.empty(2, 512, 512), torch.tensor([[0, 1]]), torch.ones(1, 2))
+
+
+def test_fp32_only_selects_pointwise_output():
+    path = _config(MoeFormat.BF16).data_path
+    with pytest.raises(ValueError, match="output_format"):
+        replace(path, output_format=MoeFormat.FP32)
+    for field in ("operand_format", "activation_format", "combine_format"):
+        with pytest.raises(ValueError, match="output_format"):
+            replace(path, act_func="identity", **{field: MoeFormat.FP32})
+    with pytest.raises(ValueError, match="BlockScaledTensor"):
+        BlockScaledTensor(torch.empty(1), torch.empty(1), MoeFormat.FP32, (1,))
+
+
 def test_w8a16_rejects_late_topk():
     from cudnn.moe_ep import _backend
     from cudnn.moe_ep._config import resolve_moe_ep_config
