@@ -144,6 +144,9 @@ def test_a_pinned_plan_the_engine_cannot_build_declines_typed(monkeypatch, arch,
 def _run(g, pack, out, handle):
     workspace = torch.empty(max(1, g.get_workspace_size()), device="cuda", dtype=torch.uint8)
     out.fill_(float("nan"))
+    # The handle launches on its own stream, which does not wait for torch's: order it behind the operand writes
+    # and the fill above. The synchronize below orders the read behind the launch.
+    torch.cuda.ExternalStream(cudnn.get_stream(handle)).wait_stream(torch.cuda.current_stream())
     g.execute(pack, workspace, handle=handle)
     torch.cuda.synchronize()
     return out.clone()
