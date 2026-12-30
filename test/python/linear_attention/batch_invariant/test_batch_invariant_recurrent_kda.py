@@ -624,7 +624,7 @@ def test_stateless_forward_and_checkpoints_match_pool(ckpt_dtype: torch.dtype):
 @pytest.mark.L0
 @pytest.mark.parametrize("lens", [(16, 32), (15, 17), (33, 7), (401, 409)])
 def test_host_metadata_prefill_and_decode(lens):
-    """Host-only and conflicting device metadata agree with the device-only reference, including the next step."""
+    """Host, mixed and conflicting metadata agree with the device-only reference, including the next step."""
     _skip_if_unsupported_device()
     h = 16
     p = make_params(h)
@@ -638,9 +638,23 @@ def test_host_metadata_prefill_and_decode(lens):
     ref = bi_prefill(pieces, ref_pool, slots, p)
     boundary = ref_pool.clone()
     step = bi_decode(tokens, ref_pool, slots, p)
+    expected = {"rows": ref, "boundary": boundary, "step": step, "pool": ref_pool}
     stale = dict(cu_seqlens=torch.tensor([0, 1, 2], device="cuda"), ssm_state_indices=torch.tensor([0, 0], dtype=torch.int32, device="cuda"))
     offsets = (0, lens[0], sum(lens))
     op = cudnn.ops.kimi_delta_attention_forward
+
+    # Mixed prefill still reads one device array on the host, so only guard the all-host cases against synchronization.
+    for metadata in (
+        dict(cu_seqlens_host=offsets, ssm_state_indices=torch.tensor(slots, dtype=torch.int32, device="cuda")),
+        dict(cu_seqlens=torch.tensor(offsets, dtype=torch.int64, device="cuda"), ssm_state_indices_host=slots),
+    ):
+        pool = new_pool(seqs, slots)
+        got = op(*args, batch_invariant=True, initial_state=pool, output_final_state=True, **p, **metadata)
+        assert got["final_state"] is pool
+        after_prefill = pool.clone()
+        row = bi_decode(tokens, pool, slots, p)
+        assert_bitwise({"rows": got["output"][0], "boundary": after_prefill, "step": row, "pool": pool}, expected, ", ".join(metadata))
+
     for extra in ({}, stale):
         pool = new_pool(seqs, slots)
         kw = dict(
@@ -660,7 +674,7 @@ def test_host_metadata_prefill_and_decode(lens):
         assert got["final_state"] is pool and row["final_state"] is pool
         assert_bitwise(
             {"rows": got["output"][0], "boundary": after_prefill, "step": row["output"][0], "pool": pool},
-            {"rows": ref, "boundary": boundary, "step": step, "pool": ref_pool},
+            expected,
         )
 
 
