@@ -3748,6 +3748,25 @@ statement, not a tolerance of this sample: on the published checkpoint no block 
 chain's in the run of the default prompt and 3 of 1,114,112 were in a run of a chat request body, each inside its
 interval; about 7 codes in 10,000 were another code in both.
 
+The second rounding of that twin -- SiLU x up to bf16 -- has one place where what it rounds is not the fp64 value: a
+large gate. The entry's page states the SiLU as `x / (1 + 2**(x * fp32(-log2 e)))` in fp32. From a gate of 16.75 on,
+the first bf16 value at which that fp32 sum is exactly 1, the divisor is 1, the kernel's SiLU is the gate itself, and
+what the kernel rounds is the product `gate x up`, which is exact in fp32 for two bf16 values. The fp64 value of
+SiLU x up lies under that product by the share `exp(-gate)` of it, 5.4e-8 at most. Where the product is the midpoint
+of two bf16 values, a rounding of the fp64 value therefore takes the neighbour toward zero and the kernel takes the
+even one. That is one bf16 unit, and where the element is the largest of its block it can be one byte of the block
+scale: every value the block's codes stand for is then apart by the step between two scale bytes, 7 to 12.5 %, and a
+row with enough of its largest values in such blocks reads under the cosine bar of a pass with every byte inside the
+band. So where `fp32(1 + fp32(exp(-gate)))` is
+exactly 1 the twin rounds the exact product once, a tie to the even neighbour (`torch_ref.silu_up_bf16`); at every
+other gate it rounds the fp64 value once. This is exact arithmetic, shared by every kernel whose fp32 divisor is 1
+there, and no kernel's exponential or division is modelled. It is the one place where this twin leaves the rule that
+the reference rounds a value of its accumulation precision once, as the SiLU behind the conv of the linear-attention
+step does for a reason of its own. The bar stays 0.999, the band `swiglu_fp4` is judged against the fp64 value with
+its bound at a large gate as at any other, and no gate of a decode step reads the twin's codes: of a step, only the
+printed counts of other bytes are taken against them. The counts of other block scales and codes this file states
+were read with the fp64 value rounded at every gate.
+
 The attention preparation entry is compared with its twin as well, the preparation written at the kernel's rounding
 points (`AttentionPrepareRounded`), and its band (`attention_prepare`) is the numerics contract on its page
 (`docs/operations/attention/attention_prepare_decode.md`). The twin takes the mean of the squares and its reciprocal

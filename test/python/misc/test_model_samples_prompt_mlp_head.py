@@ -33,6 +33,12 @@ Nothing of a kernel runs here -- the GPU cells of ``test/python/linear_attention
   calls, and what the twin lists two codes for is a value within the bound of the encode scale of a midpoint, at
   which the bar takes either code; the second codes are the twin's for the comparison of a call alone: behind a
   judged call of a pass or of a step the twin holds none and none it formed is allocated;
+* the second rounding of the gate / up twin, SiLU x up to bf16: where an fp32 ``1 + exp(-gate)`` is 1 -- a kernel's
+  fp32 SiLU is then the gate itself -- the exact product, a tie to the even neighbour, so that the row an fp32 chain
+  writes at tied products of a large gate is the twin's and the row rounded toward zero there is under the bar; the
+  bar tells the two rows apart whichever the twin holds; the band, judged against the fp64 value, takes both and
+  fails a block scale beyond its interval, and a step holds the block to that band alone; at every other gate the
+  twin's value is the fp64 one rounded once;
 * the lines the table renders of these rows for a README (``configs.readme_table``): the row of that pass, and at any
   length of a pass the row the plan of that pass selects.
 
@@ -1190,7 +1196,7 @@ def _the_gate_up_call_is_checked(call, fault, calls=1, step=False):
     codes stand for against the rows the codes the twin returned stand for, with no bracket read.  With ``step`` the
     hook is the one of a checked step of one sequence: it judges the band of the row and forms no cosine."""
     from model_samples import tie_out
-    from model_samples.weights import BLOCK, BlockScaledTensor
+    from model_samples.weights import BLOCK
 
     codes, scales, tied = call.first.clone(), call.scales.clone(), call.tied
     if fault in (SECOND, SCALED, LOST, MIXED, APART, AMONG):
@@ -1216,26 +1222,36 @@ def _the_gate_up_call_is_checked(call, fault, calls=1, step=False):
     if fault == LATE:
         codes[tied], scales[tied] = call.first[tied - 1], call.scales[tied - 1]
     wrote = (codes[..., 0::2] | (codes[..., 1::2] << 4), scales)
+    stats = _under_the_hook(call.twin, call.operands, wrote, calls, step)
+    alone = tie_out.BlockStats("swiglu_fp4")
+    tie_out._judge_rows(alone, tie_out._code_rows(wrote), tie_out._code_rows((call.first[..., 0::2] | (call.first[..., 1::2] << 4), call.scales)))
+    return stats, alone.row_cosine, wrote
+
+
+def _under_the_hook(twin, operands, wrote, calls=1, step=False):
+    """The hook of a checked pass on a call of the gate / up, ``calls`` times as the layers of one pass, the block a
+    stand-in that writes the packed codes and block scales ``wrote`` and names ``twin`` -> the block's figures.  With
+    ``step`` the hook is the one of a checked step of one sequence: it judges the band of the row and forms no cosine."""
+    from model_samples import tie_out
+    from model_samples.weights import BlockScaledTensor
 
     class Entry:
         state_args = ()
 
         def __call__(self, *handed):
-            return BlockScaledTensor(*wrote, float(call.operands[2].scale))
+            return BlockScaledTensor(*wrote, float(operands[2].scale))
 
         def compared(self, out):
             return out
 
         def twin(self, reference):
-            return call.twin
+            return twin
 
-    plan = SimpleNamespace(rows={"mlp.gate_up": SimpleNamespace(band="swiglu_fp4")}, tokens=int(codes.shape[0]), sequences=1)
+    plan = SimpleNamespace(rows={"mlp.gate_up": SimpleNamespace(band="swiglu_fp4")}, tokens=int(wrote[1].shape[0]), sequences=1)
     held = tie_out.BlockTap(plan, {"mlp.gate_up": None}) if step else tie_out.PassTap(SimpleNamespace(_running=plan), lambda tokens: {"mlp.gate_up": None})
     for layer in range(calls):
-        held("mlp.gate_up", layer, Entry(), call.operands)
-    alone = tie_out.BlockStats("swiglu_fp4")
-    tie_out._judge_rows(alone, tie_out._code_rows(wrote), tie_out._code_rows((call.first[..., 0::2] | (call.first[..., 1::2] << 4), call.scales)))
-    return held.stats["mlp.gate_up"], alone.row_cosine, wrote
+        held("mlp.gate_up", layer, Entry(), operands)
+    return held.stats["mlp.gate_up"]
 
 
 @pytest.mark.cpu_only_test
@@ -1429,6 +1445,283 @@ def test_a_judged_call_leaves_no_second_code_of_the_gate_up_allocated(monkeypatc
             else:
                 assert len(call.read) == calls and int((call.read[-1] != call.first).sum()) == TIES, "the comparison was handed the 82 ties"
                 assert (stats.row_cosine, stats.row_ties) == (1.0, TIES), stats.line()
+
+
+#: made-up products of a gate / up call at a large gate, each ``(gate, up, nearer zero, even)``: two bf16 values whose
+#: exact product is the midpoint of two neighbouring bf16 values, the even one of them the farther from zero.  From the
+#: first of these gates on an fp32 ``1 + exp(-gate)`` is 1; up to the last of them an fp64 sigmoid is under 1
+LARGE = {
+    "the first bf16 gate at which the fp32 sum is 1": (16.75, 1.25, 20.875, 21.0),
+    "a gate of 17": (17.0, 3.375, 57.25, 57.5),
+    "a gate of 20": (20.0, 0.859375, 17.125, 17.25),
+    "the last bf16 gate at which the fp64 sigmoid is under 1": (36.5, 1.75, 63.75, 64.0),
+}
+#: ... and three such products at which a rounding of the fp64 value and an fp32 kernel agree, each ``(gate, up, nearer
+#: zero, farther, the one both take)``: under the first of those gates, where the kernel's fp32 SiLU is under its gate
+#: as the fp64 one is; above the last of them, where the fp64 sigmoid is 1; and a product whose even neighbour is the
+#: one nearer zero
+SETTLED = {
+    "the last bf16 gate under them": (16.625, 1.5, 24.875, 25.0, 24.875),
+    "a gate of 40": (40.0, 0.859375, 34.25, 34.5, 34.5),
+    "a gate of 18 whose even neighbour is the nearer one": (18.0, 0.90625, 16.25, 16.375, 16.25),
+}
+#: made-up products under a large gate, each ``(gate, up, the fp64 value rounded once, its neighbour)``: the fp64 value
+#: of ``SiLU(gate) * up`` stands so near the midpoint of the two bf16 values that a SiLU formed in fp32 gives the
+#: neighbour.  At the third a cast of the fp64 value through fp32 gives the neighbour as well
+NEAR = (
+    (0.78515625, 1.7421875, 0.94140625, 0.9375),
+    (-0.1923828125, 1.0078125, -0.08740234375, -0.087890625),
+    (-0.7578125, 1.5546875, -0.376953125, -0.375),
+    (-7.0625, 1.234375, -0.0074462890625, -0.007476806640625),
+)
+SCALE_ONE, SCALE_NEXT = 0x38, 0x39  # the bytes of the block scales 1.0 and 1.125
+
+
+def _a_scale_that_tells_apart(midpoint):
+    """The static scale under which a block whose largest magnitude is one of the two bf16 values around ``midpoint``
+    has the block scale 1.0 for the one nearer zero and 1.125 for the other: ``midpoint`` over six static scales is
+    the rounding midpoint of those two block scales.  One bf16 unit of that element is then one scale byte."""
+    return abs(midpoint) / (6 * 1.0625)
+
+
+def _quantised(rows, static):
+    """``(packed 4-bit codes, block scales)`` of the bf16 ``rows`` under the static scale ``static``, by the rule the
+    gate / up twin quantises with: the block scale of a block's largest magnitude and, under it, the first code of
+    every element's bracket."""
+    from model_samples.providers import torch_ref
+    from model_samples.weights import BLOCK
+
+    scales = torch_ref.nvfp4_block_scales(rows.float().abs().unflatten(-1, (-1, BLOCK)).amax(-1), static)
+    codes = torch_ref.nvfp4_code_bracket(rows, scales, static)[0]
+    return codes[..., 0::2] | (codes[..., 1::2] << 4), scales
+
+
+def _in_fp32(gate, up):
+    """The bf16 rows a kernel that forms ``SiLU(gate) * up`` in fp32 holds in front of its quantise:
+    ``gate / (1 + exp(-gate))`` in fp32, times ``up``, one rounding to bf16."""
+    g, u = gate.float(), up.float()
+    return (g / (1 + torch.exp(-g)) * u).to(torch.bfloat16)
+
+
+def _the_gate_up_twin_on(monkeypatch, gate, up, static):
+    """One call of the gate / up twin on made-up products ``gate`` and ``up``, ``[rows, elements]`` in fp64 and every
+    element a bf16 value, put in the place of its multiply (``torch_ref.gate_up_bound``) with the fp64 value of
+    ``SiLU(gate) * up`` and 2**-8 of it as its error bound -> the twin, the operands of the call, that fp64 value and
+    the packed codes and block scales the twin returned.  The twin reads the products where it is called: every call
+    of it, also under a hook, is made in front of the next call of this function."""
+    from model_samples.providers import Quant, torch_ref
+
+    assert all(bool((products.to(torch.bfloat16).double() == products).all()) for products in (gate, up)), "every made-up product is a bf16 value"
+    value = gate * torch.sigmoid(gate) * up
+    monkeypatch.setattr(torch_ref, "gate_up_bound", lambda qx, weight: (value, value.abs() * 2.0**-8 + 2.0**-20, gate, up))
+    twin = torch_ref.GateUpFp4Bound(None, None, None, {})
+    operands = (None, None, Quant("nvfp4", static))
+    return SimpleNamespace(twin=twin, operands=operands, value=value, returned=twin(*operands).tensors())
+
+
+def _the_second_rounding_of(monkeypatch, gate, up, nearer, farther):
+    """The bf16 value the gate / up twin rounds ``SiLU(gate) * up`` to, read from the bytes it returns: one call of one
+    block whose first element is that product and whose other elements are zero, under the static scale that tells
+    the neighbouring bf16 values ``nearer`` (to zero) and ``farther`` apart by the block's scale byte."""
+    from model_samples.weights import BLOCK
+
+    static = _a_scale_that_tells_apart((nearer + farther) / 2)
+    by_byte = {}
+    for value, byte in ((nearer, SCALE_ONE), (farther, SCALE_NEXT)):
+        row = torch.zeros(1, BLOCK, dtype=torch.bfloat16)
+        row[0, 0] = value
+        assert float(row[0, 0]) == value and int(_quantised(row, static)[1][0, 0]) == byte, "a bf16 value, told from its neighbour by the scale byte"
+        by_byte[byte] = value
+    products = torch.zeros(2, 1, BLOCK, dtype=torch.float64)
+    products[0, 0, 0], products[1, 0, 0] = gate, up
+    scales = _the_gate_up_twin_on(monkeypatch, products[0], products[1], static).returned[1]
+    assert tuple(scales.shape) == (1, 1) and int(scales[0, 0]) in by_byte, f"the block scale of neither neighbour: byte {int(scales[0, 0]):#x}"
+    return by_byte[int(scales[0, 0])]
+
+
+def _rows_of_a_tied_product(gate, up, nearer, even):
+    """Made-up products of a gate / up call of two rows of eight blocks, every element zero but the first of each
+    block, which is its block's largest magnitude.  In the first four blocks of the second row that element is the
+    product ``gate * up`` -- the midpoint of the bf16 values ``nearer`` (to zero) and ``even`` --, with the sign of
+    ``up`` turned in every other block; in every other block it is ``nearer`` itself, as an exact product at a gate
+    of 32, which is no tie.  The static scale of the call tells the two neighbours apart by the scale byte of their
+    block (``_a_scale_that_tells_apart``).  -> the products, that scale, and the bf16 rows in front of the quantise
+    with the four tied products rounded to ``nearer`` (``toward``) and to ``even`` (``even``): they differ in those
+    four elements, by one bf16 unit each."""
+    from model_samples.weights import BLOCK
+
+    blocks, tied = 8, 4
+    products = torch.zeros(2, 2, blocks * BLOCK, dtype=torch.float64)  # the gates, then the ups
+    rounded = torch.zeros(2, 2, blocks * BLOCK, dtype=torch.float64)  # the tied products to ``nearer``, then to ``even``
+    first = torch.arange(blocks) * BLOCK
+    products[0, :, first], products[1, :, first] = 32.0, nearer / 32.0
+    rounded[:, :, first] = nearer
+    sign = torch.where(torch.arange(tied) % 2 == 0, 1.0, -1.0).double()
+    products[0, 1, first[:tied]], products[1, 1, first[:tied]] = gate, sign * up
+    rounded[0, 1, first[:tied]], rounded[1, 1, first[:tied]] = sign * nearer, sign * even
+    toward, to_even = rounded[0].to(torch.bfloat16), rounded[1].to(torch.bfloat16)
+    assert bool((toward.double() == rounded[0]).all()) and bool((to_even.double() == rounded[1]).all()) and int((toward != to_even).sum()) == tied
+    assert float(products[0, 1, 0] * products[1, 1, 0]) == (nearer + even) / 2, "the exact product is the midpoint of the two bf16 values"
+    return SimpleNamespace(gate=products[0], up=products[1], static=_a_scale_that_tells_apart(gate * up), toward=toward, even=to_even, blocks=blocks, tied=tied)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("product", list(LARGE))
+def test_the_gate_up_twin_takes_the_even_neighbour_of_a_tied_product_at_a_large_gate(monkeypatch, product):
+    """A kernel forms the SiLU of the gate / up as ``gate / (1 + exp(-gate))`` in fp32.  From a gate of 16.75 on that
+    fp32 sum is 1: the kernel's SiLU is the gate itself and what it rounds is the exact product ``gate * up``.  The
+    fp64 value of ``SiLU(gate) * up`` lies just under that product, so at a product that is the midpoint of two bf16
+    values a rounding of the fp64 value takes the neighbour toward zero and the kernel the even one -- one bf16
+    unit, and under the static scale of this cell the scale byte of a block whose largest magnitude it is.  The twin
+    rounds the exact product there.
+
+    Held on a row with four such blocks among eight, each product a made-up pair of bf16 values: the row an fp32
+    chain writes is the twin's row, byte for byte, and reads 1 under the bar of a pass; the row with those four
+    products rounded toward zero differs from it in four scale bytes and no code, is inside the band, and is the one
+    under the bar.  The step's line counts no block scale and no code of the fp32 chain's row as another than the
+    twin's.  Element by element the twin's value is the even neighbour, read from the bytes of a call of one block,
+    and so is the value of the function that makes the second rounding."""
+    from model_samples import tie_out
+    from model_samples.providers import torch_ref
+
+    gate, up, nearer, even = LARGE[product]
+    rows = _rows_of_a_tied_product(gate, up, nearer, even)
+    in_fp32 = _in_fp32(rows.gate, rows.up)
+    assert torch.equal(in_fp32.view(torch.int16), rows.even.view(torch.int16)), "an fp32 chain holds the even neighbour at each of the four products"
+    kernel, other = _quantised(rows.even, rows.static), _quantised(rows.toward, rows.static)
+    assert torch.equal(kernel[0], other[0]) and int((kernel[1] != other[1]).sum()) == rows.tied, "the two rows differ in the scale bytes of the four blocks"
+    assert set(kernel[1][1, : rows.tied].tolist()) == {SCALE_NEXT} and set(other[1].flatten().tolist()) == {SCALE_ONE}
+    call = _the_gate_up_twin_on(monkeypatch, rows.gate, rows.up, rows.static)
+    stats = _under_the_hook(call.twin, call.operands, kernel)
+    assert stats.ok and stats.row_cosine == 1.0, f"the row an fp32 chain writes is the twin's row: {stats.line()}"
+    control = _under_the_hook(call.twin, call.operands, other)
+    assert not control.ok and control.row_cosine < tie_out.BLOCK_COSINE, f"the row rounded toward zero at its four ties is under the bar: {control.line()}"
+    assert (control.outside, control.finite) == (0, True), "... by the bar alone: every byte of it is inside the band"
+    assert all(torch.equal(a, b) for a, b in zip(call.returned, kernel)), "the bytes the twin returns are the fp32 chain's"
+    step = _under_the_hook(call.twin, call.operands, kernel, step=True)
+    assert step.ok and (step.blocks - step.blocks_equal, step.total_bytes - step.equal_bytes) == (0, 0), step.line()
+    assert step.line().startswith(f"{2 * rows.blocks} block scales, 0 of them another byte than the fp64 chain's; "), step.line()
+    for sign in (1.0, -1.0):
+        assert _the_second_rounding_of(monkeypatch, gate, sign * up, sign * nearer, sign * even) == sign * even, "the even neighbour, under either sign"
+    rounded = torch_ref.silu_up_bf16(torch.tensor([gate, gate], dtype=torch.float64), torch.tensor([up, -up], dtype=torch.float64))
+    assert rounded.dtype == torch.bfloat16 and rounded.tolist() == [even, -even]
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("product", list(LARGE))
+def test_the_bar_of_a_pass_tells_one_bf16_unit_of_a_tied_product_apart(monkeypatch, product):
+    """The bar of a pass is where it was, and as sharp: 0.999 on the cosine of every row.  Of the two rows a tied
+    product of a large gate can be rounded to -- the even neighbour in four blocks of eight, or the one toward zero --
+    one is the twin's and reads 1, and the other reads under the bar, at the figure the row's make-up gives: four
+    blocks whose one element stands under a block scale of 1.125 against 1.0, beside four that are the same.  Which
+    of the two is the twin's is not this cell's to say."""
+    from model_samples import tie_out
+
+    gate, up, nearer, even = LARGE[product]
+    rows = _rows_of_a_tied_product(gate, up, nearer, even)
+    call = _the_gate_up_twin_on(monkeypatch, rows.gate, rows.up, rows.static)
+    read = [_under_the_hook(call.twin, call.operands, _quantised(written, rows.static)) for written in (rows.even, rows.toward)]
+    assert tie_out.BLOCK_COSINE == 0.999 and all(stats.row_outputs == 1 and stats.calls == 1 for stats in read)
+    same, apart = rows.blocks - rows.tied, rows.tied
+    moved = (apart * 1.125 + same) / math.sqrt((apart * 1.125**2 + same) * rows.blocks)  # of the tied row; every element is the largest code under its scale
+    assert moved < tie_out.BLOCK_COSINE, "one bf16 unit of four of a row's eight largest magnitudes is beyond the bar"
+    assert sorted(stats.row_cosine for stats in read) == [pytest.approx(moved, abs=1e-12), 1.0], [stats.line() for stats in read]
+    assert sorted(stats.ok for stats in read) == [False, True] and all(stats.ok == (stats.row_cosine == 1.0) for stats in read)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("step", [False, True], ids=["the hook of a checked pass", "the hook of a checked step"])
+def test_the_band_of_the_gate_up_takes_either_neighbour_of_a_tied_product_at_a_large_gate(monkeypatch, step):
+    """The band of the gate / up is judged against the fp64 value of ``SiLU(gate) * up`` with its error bound, at a
+    large gate as at any other: at a tied product that value is under the exact product, and the row rounded to the
+    even neighbour and the row rounded toward zero are both inside, each with the same figures under the hook of a
+    pass and under the hook of a step.  One bf16 unit of the product is what the band cannot see; a block scale one
+    byte beyond either end of its interval is what it fails.  A decode step holds the block to this band alone: it
+    forms no cosine, so both rows pass it, and how many block scales are another byte than the twin's is printed on
+    its line and gates nothing -- none for one of the two rows, the four of the tied blocks for the other."""
+    gate, up, nearer, even = LARGE["a gate of 17"]
+    rows = _rows_of_a_tied_product(gate, up, nearer, even)
+    call = _the_gate_up_twin_on(monkeypatch, rows.gate, rows.up, rows.static)
+    value, error = call.twin.bound
+    tied = torch.arange(rows.tied) * 16
+    assert value is call.value and bool((value[1, tied].abs() < abs(gate * up)).all()) and bool((error == value.abs() * 2.0**-8 + 2.0**-20).all())
+    written = {name: _quantised(row, rows.static) for name, row in (("even", rows.even), ("toward zero", rows.toward))}
+    read = {name: _under_the_hook(call.twin, call.operands, wrote, step=step) for name, wrote in written.items()}
+    for name, stats in read.items():
+        assert (stats.outside, stats.finite, stats.blocks, stats.total_bytes) == (0, True, 2 * rows.blocks, 2 * rows.blocks * 16), (name, stats.line())
+        assert 0.0 < stats.worst_share < 1.0 and stats.line().endswith("; 0 outside their bounds") == step, (name, stats.line())
+    others = sorted(stats.blocks - stats.blocks_equal for stats in read.values())
+    assert others == [0, rows.tied], "printed: the four scale bytes of the row that is not the twin's"
+    assert all(stats.total_bytes == stats.equal_bytes for stats in read.values()), "no code of either row is another than the twin's"
+    if step:
+        assert all(stats.ok and stats.row_outputs == 0 for stats in read.values()), "a step forms no cosine: its gate is the band, and both rows are inside"
+    else:
+        assert all(stats.row_outputs == 1 for stats in read.values()), "a pass has its bar beside the band"
+        assert sorted(stats.ok for stats in read.values()) == [False, True], "... and one of the two rows is under it"
+    for name, beyond in (("even", SCALE_NEXT + 1), ("toward zero", SCALE_ONE - 1)):
+        codes, scales = written[name][0], written[name][1].clone()
+        scales[1, 0] = beyond
+        stats = _under_the_hook(call.twin, call.operands, (codes, scales), step=step)
+        assert not stats.ok and stats.outside == 1, f"a block scale one byte beyond the {name} neighbour's is outside the interval: {stats.line()}"
+
+
+@pytest.mark.cpu_only_test
+def test_the_gate_up_twin_rounds_the_fp64_value_once_where_no_fp32_sum_is_one(monkeypatch):
+    """Away from the tied products of a large gate the second rounding of the gate / up twin is what it was: the fp64
+    value of ``SiLU(gate) * up`` rounded to bf16 once.
+
+    * Under a large gate, at four made-up products whose fp64 value stands next to the midpoint of two bf16 values,
+      the twin's value is the rounding of the fp64 value.  A SiLU formed in fp32 gives the neighbour at each of the
+      four, and a cast of the fp64 value through fp32 does at one: neither is the twin's rule.
+    * At three tied products the twin's value is the one a rounding of the fp64 value and an fp32 kernel agree on:
+      under the first large gate the neighbour toward zero, where an fp64 sigmoid is 1 the even one, and the even
+      one where it is the nearer.
+    * On drawn products -- bf16 gates from -40 to the last one under a large gate, with gates at both ends -- and on
+      drawn operands through the twin's own multiply, every byte the twin returns is the byte of the fp64 value
+      rounded once, written out here by the reference's other single rounding."""
+    from model_samples.providers import Quant, torch_ref
+    from model_samples.weights import dequantize, quantize_nvfp4
+
+    for gate, up, once, neighbour in NEAR:
+        nearer, farther = sorted((once, neighbour), key=abs)
+        products = torch.tensor([[gate], [up]], dtype=torch.float64)
+        assert (1 + torch.exp(-products[0]).float()).item() != 1.0, "under a large gate"
+        in_fp32 = (torch_ref.conv_silu_fp32(products[0].float()) * products[1].float()).to(torch.bfloat16)
+        assert float(torch_ref.round_bf16(products[0] * torch.sigmoid(products[0]) * products[1])) == once and float(in_fp32) == neighbour
+        assert float(_in_fp32(products[0], products[1])) in (once, neighbour)
+        assert _the_second_rounding_of(monkeypatch, gate, up, nearer, farther) == once, f"gate {gate}, up {up}: the fp64 value rounded once"
+    gate, up, once, neighbour = NEAR[2]
+    through_fp32 = (torch.tensor(gate, dtype=torch.float64) * torch.sigmoid(torch.tensor(gate, dtype=torch.float64)) * up).float().to(torch.bfloat16)
+    assert float(through_fp32) == neighbour, "two roundings give the neighbour there"
+
+    for name, (gate, up, nearer, farther, both) in SETTLED.items():
+        products = torch.tensor([[gate], [up]], dtype=torch.float64)
+        assert float(products[0] * products[1]) == (nearer + farther) / 2, name
+        once = torch_ref.round_bf16(products[0] * torch.sigmoid(products[0]) * products[1])
+        assert float(_in_fp32(products[0], products[1])) == both and float(once) == both, name
+        for sign in (1.0, -1.0):
+            assert _the_second_rounding_of(monkeypatch, gate, sign * up, sign * nearer, sign * farther) == sign * both, name
+
+    generator = torch.Generator().manual_seed(29)
+    gate = (torch.randn(6, 256, generator=generator) * 8.0).clamp(-40.0, 16.625).to(torch.bfloat16).double()
+    gate[0, :4] = torch.tensor([16.625, -16.75, -40.0, 0.0], dtype=torch.float64)
+    up = (torch.randn(6, 256, generator=generator) * 3.0).to(torch.bfloat16).double()
+    assert float(gate.max()) == 16.625 and int((gate == 16.625).sum()) > 4 and not bool(((1 + torch.exp(-gate).float()) == 1).any())
+    call = _the_gate_up_twin_on(monkeypatch, gate, up, 0.37)
+    once = _quantised(torch_ref.round_bf16(call.value), 0.37)
+    assert all(torch.equal(a, b) for a, b in zip(call.returned, once)), "made-up products under a large gate: the fp64 value rounded once"
+    monkeypatch.undo()  # the twin's own multiply again
+
+    torch.manual_seed(7)  # 3 rows of a 256-wide activation on a merged weight of 64 gate and 64 up rows
+    weight = dequantize(quantize_nvfp4(torch.randn(128, 256) * 256**-0.5, 6.5 * 256**-0.5 / (448 * 6)))
+    qx, quant = quantize_nvfp4(torch.randn(3, 256), 8.0 / (448 * 6)), Quant("nvfp4", 32.0 / (448 * 6))
+    twin = torch_ref.GateUpFp4Bound(None, None, None, {})
+    returned = twin(qx, weight, quant).tensors()
+    value, _, gate, up = torch_ref.gate_up_bound(qx, weight)
+    gate, up = torch_ref.round_bf16(gate).double(), torch_ref.round_bf16(up).double()
+    assert bool(torch.equal(twin.bound[0], value)) and float(gate.abs().max()) < 16.75, "drawn operands: no large gate"
+    once = _quantised(torch_ref.round_bf16(gate * torch.sigmoid(gate) * up), quant.scale)
+    assert all(torch.equal(a, b) for a, b in zip(returned, once)), "drawn operands through the twin's multiply: the fp64 value rounded once"
 
 
 @pytest.mark.cpu_only_test

@@ -11,11 +11,14 @@ the matmul precision mode of the environment, and a small accumulation error can
 linear-attention step rounds its gate logits, its rows in front of the gated norm and its gated norm to bf16 ONCE from
 that precision (:func:`round_bf16`), and so does the twin of a prompt pass on its entries for its gated norm: a cast of
 an fp64 tensor rounds twice, and takes the even bf16 neighbour of a value near a midpoint whichever side the value
-stands on.  The SiLU behind the step's conv is the exception, and the one value the reference does not evaluate in
+stands on.  The SiLU behind the step's conv is the exception, and the one value a reference chain does not evaluate in
 that precision: the kernel computes it in fp32 with an approximate exponential and an approximate division, so a
 rounding of the exact value is often not the kernel's value near a midpoint.  The reference computes it in fp32 as well
 -- by one operation sequence on every device -- and rounds that fp32 value to bf16 once (:func:`conv_silu_fp32`), in
-the step and in the twin of a pass alike.
+the step and in the twin of a pass alike.  The twin of the fused gate / up entry takes a kernel's fp32 value at one
+place too, and only there: at a gate so large that an fp32 ``1 + exp(-gate)`` is 1 it rounds the exact product ``gate
+* up``, which a kernel that forms the SiLU in fp32 holds there, and not the fp64 value just under it
+(:func:`silu_up_bf16`).
 
 A block that runs here is not fast and is not meant to be: one launch per PyTorch operator, temporaries allocated per call.
 """
@@ -553,6 +556,30 @@ def gate_up_bound(qx, weight: Dequantized, rows_per_chunk: int = 4096):
     return value, error, gate, up
 
 
+def silu_up_bf16(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """``SiLU(gate) * up`` of the fused gate / up step rounded to bf16 ONCE: the second rounding of the twin of a kernel
+    that forms the SiLU in fp32 (``cudnn.SwigluFp4Decode``).  ``gate`` and ``up`` are the two products, each a bf16
+    value held in fp64 -> a bf16 tensor.
+
+    What is rounded is the fp64 value ``gate * sigmoid(gate) * up``, with one exception: a large gate.  The kernel
+    forms the SiLU as ``gate / (1 + exp(-gate))`` in fp32.  Where that fp32 sum is exactly 1 -- at every bf16 gate
+    from 16.75 on -- its divisor is 1, its SiLU is the gate itself, and what it rounds is the product ``gate * up``,
+    which is exact in fp32 for two bf16 values.  The fp64 value lies under that product by the share ``exp(-gate)`` of
+    it, 5.4e-8 of it at most.  So where the product is the midpoint of two bf16 values, a rounding of the fp64 value
+    takes the neighbour toward zero and the kernel takes the even one: one bf16 unit, and it can be one scale byte of a
+    block whose largest magnitude that element is.  There, and only there, this function rounds the exact product, a
+    tie to the even neighbour.  That is exact arithmetic, the same for every kernel whose fp32 divisor is 1 there: no
+    exponential and no division of one kernel is modelled.  The sum is formed as a kernel forms it -- ``exp(-gate)``
+    rounded to fp32, then ``1 +`` in fp32 --, and no bf16 gate is near enough to the threshold for the last bit of an
+    exponential to decide it.
+
+    At every other gate the value is the fp64 one rounded once, and what a kernel's fp32 arithmetic makes of it near a
+    midpoint is left to the band.  The band reads nothing of this function: it is judged against the fp64 value with
+    its error bound (:func:`gate_up_bound`), at a large gate as at any other."""
+    value = torch.where((1 + torch.exp(-gate).float()) == 1, gate * up, gate * torch.sigmoid(gate) * up)
+    return bf16_bracket(value)[0]
+
+
 def conv_silu_fp32(total: torch.Tensor) -> torch.Tensor:
     """The SiLU behind the causal conv of a linear-attention layer, computed in fp32 -> an fp32 tensor on ``total``'s
     device, which the caller rounds to bf16 ONCE.  The conv's sum ``total`` is rounded to fp32 (an fp32 sum is taken as
@@ -972,7 +999,9 @@ class GateUpFp4Bound(_Reference):
     codes under block scales it forms from that value; the reference pair of this block (``linear``, then
     ``silu_mul_quantize``) rounds at the same points from fp64, and no bracket of two values holds the distance of an
     fp32 sum of thousands of products.  This block is the twin of that entry's adapter, not a row of any table.  It
-    returns the codes and block scales of the fp64 chain at the kernel's rounding points and keeps of the last call
+    returns the codes and block scales of the fp64 chain at the kernel's rounding points -- at a large gate, where the
+    kernel's fp32 SiLU is the gate itself, the second of them rounds the exact product ``gate * up``
+    (:func:`silu_up_bf16`) -- and keeps of the last call
     what the band of the entry is judged with (``tie_out``: ``swiglu_fp4``): ``bound`` = the fp64 value of every
     element and its error bound, ``quant`` = the quantisation of the call.  It keeps one thing more of the last call,
     for the cosine bar of a pass (``tie_out.TIE_BRACKET_BANDS``): ``second_code`` = per element, the second code of the
@@ -999,7 +1028,7 @@ class GateUpFp4Bound(_Reference):
         value, error, gate, up = gate_up_bound(qx, weight)
         self.bound, self.quant = (value, error), quant
         gate, up = bf16_bracket(gate)[0].double(), bf16_bracket(up)[0].double()  # each product rounded once to bf16
-        nearest = bf16_bracket(gate * torch.sigmoid(gate) * up)[0]  # SiLU x up, the second rounding
+        nearest = silu_up_bf16(gate, up)  # SiLU x up, the second rounding
         scales = nvfp4_block_scales(nearest.float().abs().unflatten(-1, (-1, BLOCK)).amax(-1), quant.scale)
         low, self.second_code = nvfp4_code_bracket(nearest, scales, quant.scale)
         return BlockScaledTensor(low[..., 0::2] | (low[..., 1::2] << 4), scales, float(quant.scale))
