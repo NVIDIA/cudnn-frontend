@@ -37,8 +37,6 @@ def _gap(kind, d):
         return "packed THD on SM90: sdpa_bwd_sm90 serves dense graphs only"
     if kind == "thd" and _SM == 107:
         return "packed THD on SM107: the deterministic FROST rows at D128 / D256 serve dense graphs only"
-    if kind == "thd" and _SM // 10 == 12:
-        return "packed THD on SM12x: no deterministic backward plan from the backend or the SM120 rows (GitHub #3659)"
     return None
 
 
@@ -393,7 +391,9 @@ def test_dsink_in_the_padding_of_dq_is_served():
     if _SM // 10 == 8:
         pytest.skip("SM80 / SM89 rows require a contiguous dSink")
     if _SM == 107:
-        pytest.skip("SM107 rows take compact BSHD gradients only; the D256 rows admit a padded dQ and refuse it at build (GitHub #3735)")
+        pytest.skip(
+            "SM107 native rows take compact BSHD gradients only; sdpa_bwd_sm107_d256_envelope admits D128 padded dQ via dense_flex, unverified on GR100"
+        )
     case = _Case("dense", 128, torch.bfloat16)
     # SM12x writes contiguous dSink in the first gap. Shared-pass rows place one head in each gap.
     contiguous = _SM // 10 == 12

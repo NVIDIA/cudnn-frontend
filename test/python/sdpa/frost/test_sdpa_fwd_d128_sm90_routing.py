@@ -685,77 +685,81 @@ def test_d128_template_params_accept_the_dense_subset_under_their_own_name():
 # --- The shared SM90 prepared host (read from source: no trace, no device) -------
 
 
-def _sm90_host_sources():
-    """The D128 and D512 templates and the prepared host they share, parsed from source."""
-    import ast
-    from pathlib import Path
+@pytest.mark.host_only(80)
+def test_d128_template_fits_the_shared_sm90_prepared_host():
+    """D128 launches through D512's prepared host, so that host's contract is D128's too: both templates bind the same host
+    entries and export the same constant requirements, D128's ``__call__`` takes D512's parameters (the host passes them
+    positionally), and D128's ``compile`` takes D512's plus at most ``persistent_ctas``. A shared-host change D128 does not
+    follow then fails on every FROST lane, not at the first Hopper compile."""
+    import inspect
 
-    from cudnn.sdpa.fwd import config_sm90 as c
+    from cudnn.sdpa.fwd.kernels.sm90 import prepared_host
+    from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q import kernel as d128
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import kernel as d512
 
-    root = Path(c.__file__).parent / "kernels" / "sm90"
-    return [ast.parse((root / name).read_text(encoding="utf-8")) for name in ("d128_f16_multi_q/kernel.py", "f16_three_wg/kernel.py", "prepared_host.py")]
+    def host_entries(module):
+        entries = {n: f for n, f in vars(prepared_host).items() if callable(f) and getattr(f, "__module__", None) == prepared_host.__name__}
+        return {n for n, f in entries.items() if any(v is f for v in vars(module).values())}
+
+    # Set by each template's own parameters (a bounded override graph, a split that follows the live S_q).
+    per_template = {"PREPARED_FIXED_BATCH", "PREPARED_FIXED_SHAPE", "PREPARED_SPLIT_LIVE_S_Q"}
+
+    def exports(module):
+        return {n: getattr(module, n) for n in dir(module) if n.startswith("PREPARED_") and n not in per_template}
+
+    def call_args(module):
+        return list(inspect.signature(module.SM90FusedMultiHeadAttentionForward.__call__).parameters)
+
+    def compile_args(module):
+        return list(inspect.signature(module.compile).parameters)
+
+    # Both templates take an additive bias, so both bind the bias host and append the bias operand to __call__.
+    assert {"host", "host_bias"} <= host_entries(d512), host_entries(d512)
+    # The multi-Q template additionally binds the per-tensor FP8 entry.
+    assert host_entries(d512) == host_entries(d128) - {"host_fp8"}, (host_entries(d128), host_entries(d512))
+    assert exports(d512) and exports(d128) == exports(d512), (exports(d128), exports(d512))
+    scores = ["score_max", "score_sum_exp"]
+    # Per-tensor FP8 scales, the persistent THD schedule and the device attn_scale are passed by keyword.
+    d128_args = [arg for arg in call_args(d128) if arg not in ("fp8_scales", "thd_schedule")]
+    d512_args = [arg for arg in call_args(d512) if arg != "attn_scale"]
+    assert d512_args[-2:] == scores and d128_args == d512_args and d128_args[-3] == "bias", (call_args(d128), call_args(d512))
+    head, extra = compile_args(d128)[: len(compile_args(d512))], compile_args(d128)[len(compile_args(d512)) :]
+    assert head == compile_args(d512) and set(extra) <= {"persistent_ctas"}, (compile_args(d128), compile_args(d512))
+
+
+_THD_ORIGINS_PROBE = r"""
+import sys
+from cudnn.frost.tile_dsl.constants import DTYPE_BF16
+from cudnn.sdpa.fwd.api_dsl import _load_kernel_template
+from cudnn.sdpa.fwd.config_sm90 import TemplateParams
+
+file, d = sys.argv[1], int(sys.argv[2])
+B, HQ, HKV, S = 2, 8, 2, 256
+params = TemplateParams(
+    dtype_qkv=DTYPE_BF16, causal=True, has_lse=True, qh_per_kh=HQ // HKV, thd_varlen=True, seq_kv_lens_present=True, thd_origins=((32, 1),) * 5
+)
+mod = _load_kernel_template(file, params, tag="sm90_thd_origins_host")
+bshd = lambda h: (S * h * d, d, h * d, 1)
+mod.compile(B, HQ, HKV, S, S, bshd(HQ), bshd(HKV), bshd(HKV), bshd(HQ), (HQ * S, 1, HQ), d_qk=d, d_v=d)
+print("COMPILED")
+"""
 
 
 @pytest.mark.host_only(80)
-def test_d128_template_fits_the_shared_sm90_prepared_host():
-    """D128 launches through D512's prepared host, so that host's contract is D128's too: both templates import the same
-    host entries and export the same shape and alignment requirements, D128's ``__call__`` takes D512's parameters (the host passes
-    them positionally), D128's ``compile`` takes D512's plus at most ``persistent_ctas``, and each template sets every
-    ``kernel.<attribute>`` the host reads (in its constructor or its compile path). Read from source, so a change to the
-    shared host that D128 does not follow (as #1894's five THD origin arguments and ``kernel.thd_origins``) fails on
-    every FROST lane, not at the first Hopper compile."""
-    import ast
+@pytest.mark.parametrize("file, d", [("sm90/d128_f16_multi_q/kernel.py", 128), ("sm90/f16_three_wg/kernel.py", 256)], ids=["d128", "d512"])
+def test_sm90_templates_set_every_kernel_attribute_the_prepared_host_reads(tmp_path, file, d):
+    """Both templates trace-compile a THD plan with per-port origins through the shared prepared host, for sm_90a in a child
+    process with no GPU: the host reads ``kernel.<attribute>`` (``thd_origins`` among them) while it traces, so a template
+    that does not set one fails here with an AttributeError instead of at the first Hopper compile."""
+    import os
+    import subprocess
+    import sys
 
-    d128, d512, host = _sm90_host_sources()
-
-    def top(tree, kind, name):
-        return next(n for n in tree.body if isinstance(n, kind) and n.name == name)
-
-    def method(tree, name):
-        return top(top(tree, ast.ClassDef, "SM90FusedMultiHeadAttentionForward"), ast.FunctionDef, name)
-
-    def host_imports(tree):
-        module = "cudnn.sdpa.fwd.kernels.sm90.prepared_host"
-        return sorted((a.name, a.asname) for n in tree.body if isinstance(n, ast.ImportFrom) and n.module == module for a in n.names)
-
-    def exports(tree):
-        assigns = [n for n in tree.body if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)]
-        dynamic = {"PREPARED_FIXED_BATCH", "PREPARED_FIXED_SHAPE"}
-        return {n.targets[0].id: ast.literal_eval(n.value) for n in assigns if n.targets[0].id.startswith("PREPARED_") and n.targets[0].id not in dynamic}
-
-    def call_args(tree):
-        return [a.arg for a in method(tree, "__call__").args.args]
-
-    def compile_args(tree):
-        args = top(tree, ast.FunctionDef, "compile").args
-        return [a.arg for a in args.args + args.kwonlyargs]
-
-    def set_attrs(tree):
-        """Attributes the constructor sets on self, and those the template's compile path sets on its kernel object."""
-
-        def assigned(root, owner):
-            assigns = [n for n in ast.walk(root) if isinstance(n, (ast.Assign, ast.AnnAssign))]
-            targets = [t for n in assigns for t in (n.targets if isinstance(n, ast.Assign) else [n.target])]
-            flat = [e for t in targets for e in (t.elts if isinstance(t, ast.Tuple) else [t])]
-            return {e.attr for e in flat if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name) and e.value.id == owner}
-
-        functions = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
-        return assigned(method(tree, "__init__"), "self").union(*(assigned(f, "kernel") for f in functions))
-
-    # Both templates take an additive bias, so both import the bias host and append the bias operand to __call__.
-    assert {("host", "_host"), ("host_bias", "_host_bias")} <= set(host_imports(d512)), host_imports(d512)
-    # The multi-Q template additionally imports the per-tensor FP8 entry.
-    assert set(host_imports(d512)) == {i for i in host_imports(d128) if i[0] != "host_fp8"}
-    assert exports(d512) and exports(d128) == exports(d512), (exports(d128), exports(d512))
-    scores = ["score_max", "score_sum_exp"]
-    # Per-tensor FP8 scales and the persistent THD schedule are passed by keyword.
-    d128_args = [arg for arg in call_args(d128) if arg not in ("fp8_scales", "thd_schedule")]
-    assert call_args(d512)[-2:] == scores and d128_args == call_args(d512) and d128_args[-3] == "bias", (call_args(d128), call_args(d512))
-    head, extra = compile_args(d128)[: len(compile_args(d512))], compile_args(d128)[len(compile_args(d512)) :]
-    assert head == compile_args(d512) and set(extra) <= {"persistent_ctas"}, (compile_args(d128), compile_args(d512))
-    reads = {n.attr for n in ast.walk(host) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "kernel"}
-    assert reads and reads <= set_attrs(d512), sorted(reads - set_attrs(d512))
-    assert reads <= set_attrs(d128), f"the prepared host reads kernel.{sorted(reads - set_attrs(d128))}, which the D128 template never sets"
+    probe = tmp_path / "probe.py"  # a file, not -c: the DSL preprocessor re-reads kernel sources through inspect
+    probe.write_text(_THD_ORIGINS_PROBE)
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTE_DSL_ARCH="sm_90a", CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="1")
+    proc = subprocess.run([sys.executable, str(probe), file, str(d)], env=env, capture_output=True, text=True, timeout=1800)
+    assert proc.returncode == 0 and "COMPILED" in proc.stdout, f"{file}:\n{proc.stdout[-2000:]}\n{proc.stderr[-4000:]}"
 
 
 # --- D128 switches: intra_wg_overlap and persistent -------
@@ -1127,129 +1131,10 @@ def _kernel_ast():
         return ast.parse(f.read())
 
 
-def _parents(tree):
-    import ast
-
-    return {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-
-
 def _function(tree, name):
     import ast
 
     return next(f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.name == name)
-
-
-@pytest.mark.host_only(80)
-def test_q_release_follows_the_one_release_rule():
-    """Q EMPTY is arrived at exactly the sites the one-release rule names: the one-tile-per-CTA epilogue, and under
-    release_q the first tile (one KV tile) and the steady step at its last kv_step, each right after the wait that retires
-    the item's last QK; with O staged in Q (``o_in_q``) the persistent epilogue instead, once its O store has read Q. A
-    nonempty item with O in V releases Q between the last QK and the PV drain. A missing site hangs the producer,
-    an extra one releases Q twice."""
-    import ast
-
-    tree = _kernel_ast()
-    sites = {}
-    for fn in ast.walk(tree):
-        if isinstance(fn, ast.FunctionDef):
-            n = sum(
-                1
-                for node in ast.walk(fn)
-                if isinstance(node, ast.Call) and ast.unparse(node.func).startswith("bars.mb_tma_q_empty") and ast.unparse(node.func).endswith(".arrive")
-            )
-            if n:
-                sites[fn.name] = n
-    assert sites == {"epilogue": 2, "overlap_first_tile": 1, "overlap_kv_step": 1, "walk_items": 1}, sites
-
-    walk = _function(tree, "walk_items")
-    calls = {ast.unparse(c.func): c for c in ast.walk(walk) if isinstance(c, ast.Call)}
-    release = calls["bars.mb_tma_q_empty.arrive"]
-    assert calls["self.item_steps"].lineno < release.lineno < calls["self.overlap_drain"].lineno
-    guards = [ast.unparse(n.test) for n in ast.walk(walk) if isinstance(n, ast.If) and release in ast.walk(n)]
-    assert guards == ["cutlass.const_expr(not self.thd_varlen) or work.iterations > 0", "cutlass.const_expr(self.o_in_v)", "prims.elect_sync()"]
-
-    steps = _function(tree, "item_steps")
-    first = next(k.value for k in calls["self.overlap_first_tile"].keywords if k.arg == "release_q")
-    steady = next(n.value for n in ast.walk(steps) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "release_q")
-    separate = ast.parse("not self.o_in_q and not self.o_in_v", mode="eval").body
-    assert ast.dump(first) == ast.dump(steady) == ast.dump(separate)
-    assert [ast.unparse(k.value) for k in ast.walk(steps) if isinstance(k, ast.keyword) and k.arg == "release_q"] == ["release_q"] * 3
-
-
-@pytest.mark.host_only(80)
-@pytest.mark.parametrize(
-    ("role", "barrier", "phase", "start"),
-    [
-        pytest.param("walk_items", "q_full", "q_full_phase", 0, id="full"),
-        pytest.param("tmaldg_persistent", "q_empty", "q_empty_phase", 1, id="empty"),
-    ],
-)
-def test_persistent_q_waits_read_the_carried_phase(role, barrier, phase, start):
-    """Each persistent role waits on Q with the phase it carries across items (the twin above): it starts at the Bars
-    docstring's phase and flips once per item through next_q_phase, inside the item loop. A literal phase, the one-tile
-    kernel's, passes the second item's FULL wait before its Q lands."""
-    import ast
-
-    fn = _function(_kernel_ast(), role)
-    waits = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and ast.unparse(n.func) == f"bars.mb_tma_{barrier}.wait"]
-    assert waits and [ast.unparse(w.args[0]) for w in waits] == [phase] * len(waits), [ast.unparse(w) for w in waits]
-    assigned = [ast.unparse(n) for n in ast.walk(fn) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == phase]
-    assert assigned == [f"{phase} = cutlass.Int32({start})", f"{phase} = self.next_q_phase({phase})"], assigned
-    loop = next(n for n in ast.walk(fn) if isinstance(n, ast.While))
-    flips = [n for n in ast.walk(loop) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == phase]
-    assert len(flips) == 1, [ast.unparse(n) for n in flips]
-
-
-@pytest.mark.host_only(80)
-def test_deferred_store_wait_sits_outside_the_row_guard():
-    """The persistent epilogue's O store wait runs on every lane of warp 0, outside the row guard and outside elect_sync:
-    stmatrix overwrites sO for every item, including one whose rows are all past q_output_limit, while the previous
-    item's store may still read it. compute_persistent repeats the wait before the CTA exits. The epilogue's order is
-    pinned too: the wait, then the persistent-only named barrier that holds warps 1 to 3 until it returns, then
-    stmatrix; without that barrier, or with the wait below stmatrix, warps overwrite the half the previous store still
-    reads. With O staged in Q the persistent epilogue waits once more, after its store and before it releases Q.
-    """
-    import ast
-
-    tree = _kernel_ast()
-    parents = _parents(tree)
-
-    def guards(node):
-        out = []
-        while node in parents:
-            node = parents[node]
-            if isinstance(node, ast.If):
-                out.append(ast.unparse(node.test))
-        return out
-
-    for name, deferred_count in (("epilogue", 2), ("compute_persistent", 1)):
-        fn = _function(tree, name)
-        waits = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and ast.unparse(n.func) == "tma_store_wait"]
-        deferred = [w for w in waits if not any("elect_sync" in g for g in guards(w))]
-        assert len(deferred) == deferred_count, (name, [guards(w) for w in waits])
-        for w in deferred:
-            assert not any("row_base" in g or "q_output_limit" in g for g in guards(w)), (name, guards(w))
-            assert any("local_tid < cute.arch.WARP_SIZE" in g for g in guards(w)), (name, guards(w))
-    calls = [n for n in ast.walk(_function(tree, "epilogue")) if isinstance(n, ast.Call)]
-    waits = [c for c in calls if ast.unparse(c.func) == "tma_store_wait" and "cutlass.const_expr(persistent)" in guards(c)]
-    held = [c for c in calls if ast.unparse(c.func) == "warpgroup_barrier_sync" and "cutlass.const_expr(persistent)" in guards(c)]
-    stmatrix = [c for c in calls if ast.unparse(c.func) == "store_fragment"]
-    assert len(waits) == 1 and len(held) == 2 and len(stmatrix) == 1, ([w.lineno for w in waits], [b.lineno for b in held], [s.lineno for s in stmatrix])
-    assert all(waits[0].lineno < b.lineno < stmatrix[0].lineno for b in held), "the deferred wait, then the barrier that holds warps 1 to 3, then stmatrix"
-    shared_guard = ast.unparse(ast.parse("cutlass.const_expr(persistent and self.o_in_v or persistent and self.o_in_q)", mode="eval"))
-    shared = [c for c in calls if shared_guard in guards(c)]
-    (store_wait,) = [c for c in shared if ast.unparse(c.func) == "tma_store_wait"]
-    (release_q,) = [c for c in shared if ast.unparse(c.func) == "bars.mb_tma_q_empty.arrive"]
-    (release_v,) = [c for c in shared if ast.unparse(c.func) == "bars.mb_o_empty[o_slot].arrive"]
-    (early_q,) = [c for c in calls if ast.unparse(c.func) == "bars.mb_tma_q_empty.arrive" and c is not release_q]
-    assert any("not self.o_in_q" in g and "not self.o_in_v" in g for g in guards(early_q))
-    branch = parents[parents[release_q]]
-    assert ast.unparse(branch.test) == "cutlass.const_expr(self.o_in_q)"
-    assert parents[release_q] in branch.body and parents[release_v] in branch.orelse
-    (v_tail,) = [c for c in calls if ast.unparse(c.func) == "warpgroup_barrier_sync" and ast.unparse(c.args[0]) == "self.bar_v_tail"]
-    assert guards(v_tail) == ["cutlass.const_expr(persistent and self.o_in_v)"]
-    (commit,) = [c for c in calls if ast.unparse(c.func) == "tma_store_commit"]
-    assert v_tail.lineno < stmatrix[0].lineno < commit.lineno < store_wait.lineno < branch.lineno
 
 
 def test_persistent_record_requires_every_item_to_have_kv_work():

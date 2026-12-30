@@ -724,19 +724,39 @@ def _kernel(
                     # offset would over-shoot into unwritten TMEM (reading back zero).
                     # The global k128..255 offset is applied on the STORE side
                     # (band_smem_base + k_off), not here.
-                    tmem = prims.make_tmem_ptr_from_warp_row_col(
-                        tmem_raw_addr,
-                        warp_m_idx,
-                        base_col_id + subtile_idx * subtile_n,
-                        cutlass.Float32,
-                    )
-                    # offset= is mandatory for 16x32bx2 and None for 32x32b.
-                    t2r_rmem = prims.tcgen05_ld(
-                        t2r_inst_shape,
-                        tmem,
-                        num=t2r_inst_repx,
-                        offset=t2r_ld_offset,
-                    )
+                    if cutlass.const_expr(acc_dtype is cutlass.Float16):
+                        # An FP16 accumulator takes one 32-bit TMEM column per element,
+                        # in the low half. .pack::16b merges two adjacent columns into
+                        # one 32-bit register, so half the repetitions read the same
+                        # columns. Keep the loaded words as Int32 across the wait and
+                        # Rule 11 release, then bitcast to Float16 and widen to FP32.
+                        tmem = prims.make_tmem_ptr_from_warp_row_col(
+                            tmem_raw_addr,
+                            warp_m_idx,
+                            base_col_id + subtile_idx * subtile_n,
+                            cutlass.Int32,
+                        )
+                        t2r_rmem = prims.tcgen05_ld(
+                            t2r_inst_shape,
+                            tmem,
+                            num=t2r_inst_repx // 2,
+                            pack=True,
+                            offset=t2r_ld_offset,
+                        )
+                    else:
+                        tmem = prims.make_tmem_ptr_from_warp_row_col(
+                            tmem_raw_addr,
+                            warp_m_idx,
+                            base_col_id + subtile_idx * subtile_n,
+                            cutlass.Float32,
+                        )
+                        # offset= is mandatory for 16x32bx2 and None for 32x32b.
+                        t2r_rmem = prims.tcgen05_ld(
+                            t2r_inst_shape,
+                            tmem,
+                            num=t2r_inst_repx,
+                            offset=t2r_ld_offset,
+                        )
                     prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
                     prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                     # Release the accumulator slot after TMEM load completion and
@@ -756,6 +776,8 @@ def _kernel(
                             t2r_rmem,
                             release_zero_mask,
                         )
+                    if cutlass.const_expr(acc_dtype is cutlass.Float16):
+                        t2r_rmem = t2r_rmem.bitcast(cutlass.Float16).to(cutlass.Float32)
                     # Apply the user-supplied epilogue_op (constexpr fn) on the FP32
                     # accumulator before casting to the output dtype (defaults to
                     # identity).

@@ -42,6 +42,7 @@ back to zero after every launch) and the debug buffers.
 from dataclasses import replace
 from typing import Any, Dict, Optional, Tuple
 
+from cudnn import cpp_launcher
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
 from cudnn.frost.pdl import cleared
 from cudnn.frost.launch_facts import LaunchShape, kernel_symbols, plain_form
@@ -299,11 +300,31 @@ def check_support(rows, x, cs, cw, al, dt, state, idx, z, w, scale, hidden, baw,
 
 
 def _flat(t):
-    """A 1-D DSL view covering a (possibly strided) tensor's whole footprint (16-byte aligned; the kernel addresses by element)."""
+    """A 1-D view covering a (possibly strided) tensor's whole footprint; the kernel addresses by element."""
+    n = 1 + sum((d - 1) * s for d, s in zip(t.shape, t.stride()))
+    return t.detach().as_strided((n,), (1,))
+
+
+# Positions in the operand list of ``idx`` and ``scale``: read one element at a time.
+_SCALAR_READS = (6, 9)
+
+
+def _align(i: int) -> int:
+    """The alignment a placeholder assumes for operand ``i``: fixed by its role, never by a call's tensor, so every call that shares an
+    entry's key also shares the compiled kernel's alignment. The scalar-read operands may be a single element: 4 bytes."""
+    return 4 if i in _SCALAR_READS else 16
+
+
+def _operand_facts(views) -> list:
+    """What a placeholder bakes beyond the entry's key: each operand's dtype and alignment."""
+    return [None if v is None else (str(v.dtype), _align(i)) for i, v in enumerate(views)]
+
+
+def _placeholders(views) -> list:
+    """The compile-time stand-ins of :func:`_flat` views: a length is a launch value, so one kernel serves every pool size."""
     from cutlass.cute.runtime import from_dlpack
 
-    n = 1 + sum((d - 1) * s for d, s in zip(t.shape, t.stride()))
-    return from_dlpack(t.detach().as_strided((n,), (1,)), assumed_align=16 if n > 1 else 4)
+    return [None if v is None else from_dlpack(v, assumed_align=_align(i)).mark_layout_dynamic() for i, v in enumerate(views)]
 
 
 class GdnDecodeFused:
@@ -506,14 +527,17 @@ class GdnDecodeFused:
         msg = cutedsl_arch_requirement_error(tuple(torch.cuda.get_device_capability(self.device)))
         if msg is not None:
             raise NotImplementedError(msg)
-        import cutlass.cute as cute
         from cutlass.cute.runtime import make_fake_stream
+
+        from cudnn.frost.compiled_cache import compile_cached
 
         from .kernel import gdn_decode_fused_f16 as mod
 
-        args = self._args(rows, x, cs, cw, al, dt, state, idx, z, w, scale, hidden, baw)
+        views = self._args(rows, x, cs, cw, al, dt, state, idx, z, w, scale, hidden, baw)
+        facts, args = _operand_facts(views), _placeholders(views)
         with torch.cuda.device(self.device):
-            self.compiled[key] = cute.compile(
+            # Environment-keyed, not portable: the config carries this part's shared-memory readings and the form its SM count picked.
+            self.compiled[key] = compile_cached(
                 mod.launch,
                 self.cfg_for(rows),
                 *args,
@@ -523,7 +547,10 @@ class GdnDecodeFused:
                 *(int(s) for s in cs.stride()),
                 int(state.stride(0)),
                 self.eps,
-                make_fake_stream(),
+                make_fake_stream(use_tvm_ffi_env_stream=False),
+                cache_key=repr((__name__, key, facts)),
+                symbol="frost_la_gdn_decode_fused",
+                options="--enable-tvm-ffi",
             )
 
     def __call__(self, rows, x, cs, cw, al, dt, state, idx, z, w, scale, hidden, baw):
@@ -539,5 +566,5 @@ class GdnDecodeFused:
         if key not in self.compiled:
             self.compile(rows, x, cs, cw, al, dt, state, idx, z, w, scale, hidden, baw)
         args = self._args(rows, x, cs, cw, al, dt, state, idx, z, w, scale, hidden, baw)
-        self.compiled[key](*args, cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream))
+        cpp_launcher.launch(self.compiled[key], *args, cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream))
         return self.outputs(rows)["qout"]

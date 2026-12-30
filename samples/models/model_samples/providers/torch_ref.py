@@ -974,12 +974,24 @@ class GateUpFp4Bound(_Reference):
     fp32 sum of thousands of products.  This block is the twin of that entry's adapter, not a row of any table.  It
     returns the codes and block scales of the fp64 chain at the kernel's rounding points and keeps of the last call
     what the band of the entry is judged with (``tie_out``: ``swiglu_fp4``): ``bound`` = the fp64 value of every
-    element and its error bound, ``quant`` = the quantisation of the call."""
+    element and its error bound, ``quant`` = the quantisation of the call.  It keeps one thing more of the last call,
+    for the cosine bar of a pass (``tie_out.TIE_BRACKET_BANDS``): ``second_code`` = per element, the second code of the
+    bracket of this twin's own value under the block scales it returns (:func:`nvfp4_code_bracket`).  The code it
+    returns is the first; the two are one code wherever the scaled value is not within :data:`NVFP4_ENCODE_BOUND` of a
+    rounding midpoint, and within it a kernel's encode may write either.  Nothing of a kernel's output is in it.  It is a
+    byte an element of the call, and this twin lives as long as the adapter that made it: the hook of a check drops it
+    once it has judged the call (``release``), so no checked step or pass leaves one allocated."""
 
     entry = "torch_ref.linear + torch_ref.silu_mul_quantize at the kernel's rounding points"
     kernels = PYTORCH_CHAIN_WITH_MULTIPLY
     bound = None
     quant = None
+    second_code = None
+
+    def release(self) -> None:
+        """Drop the second codes of the last call: a reader of the bracket without a call in front of it then finds none.
+        What the band is judged with (``bound``, ``quant``) stays as the call left it."""
+        self.second_code = None
 
     def __call__(self, qx, weight, quant):
         if quant is None or quant.fmt != "nvfp4":
@@ -989,7 +1001,7 @@ class GateUpFp4Bound(_Reference):
         gate, up = bf16_bracket(gate)[0].double(), bf16_bracket(up)[0].double()  # each product rounded once to bf16
         nearest = bf16_bracket(gate * torch.sigmoid(gate) * up)[0]  # SiLU x up, the second rounding
         scales = nvfp4_block_scales(nearest.float().abs().unflatten(-1, (-1, BLOCK)).amax(-1), quant.scale)
-        low, _ = nvfp4_code_bracket(nearest, scales, quant.scale)
+        low, self.second_code = nvfp4_code_bracket(nearest, scales, quant.scale)
         return BlockScaledTensor(low[..., 0::2] | (low[..., 1::2] << 4), scales, float(quant.scale))
 
 
@@ -1206,9 +1218,13 @@ class GdnPromptEntries(GdnPromptRecurrence):
     * ``forced_rows`` / ``forced_state`` -- the chain's recurrence, token by token from the state the call started
       from, on the conv rows the BLOCK made in the same call (``block.conv``): the rows in front of the gated norm and
       the state of the call's sequences.  The band of the recurrence is that operation's own, on its own operands;
-    * ``gate_values`` -- the beta / alpha logits that recurrence was fed: the chain's function token by token at the
-      decode step's shapes (:func:`gdn_gates`), ``[rows, 2 V]`` bf16 in the pass's row order.  What the adapter makes
-      in ONE call of the same function over the rows of the pass is held to them byte for byte;
+    * ``gate_values`` -- the chain's own beta / alpha logits: its function token by token at the decode step's shapes
+      (:func:`gdn_gates`), ``[rows, 2 V]`` bf16 in the pass's row order.  What the adapter makes in ONE call for the
+      rows of the pass is held to them: byte for byte where that call is the same function, and then they are what
+      the recurrence above is fed.  Where a KERNEL makes the adapter's values (its ``gate_values_band`` names that
+      kernel's band) the recurrence above is fed the BLOCK's values of the same call (``block.gate_values``), as it
+      is fed the block's conv rows: the operation is judged on the operands it was handed, and the kernel's values
+      against the chain's are the line of the gate values alone;
     * ``normed_of(rows)`` -- the chain's gated norm of handed rows before the quantisation, bf16.
 
     ``block`` is the adapter this twin was made for; without one the conv rows fed are this twin's own."""
@@ -1236,13 +1252,19 @@ class GdnPromptEntries(GdnPromptRecurrence):
     def _recurrence(self, c, hidden, idx, p, slots, tokens: int):
         """The chain's recurrence on the conv rows ``c`` ``[rows, channels]``, token by token at the decode step's shapes
         from the state the slots ``idx`` hold, on a pool of its own -> ``(rows [rows, V, D] bf16, state [sequences, V, D,
-        D])``.  The pool of the call is read and left as it is.  Keeps the gate values it was fed (``gate_values``)."""
+        D])``.  The pool of the call is read and left as it is.  Keeps the chain's own gate values (``gate_values``) and
+        feeds the recurrence those -- or, where a kernel made the block's, the block's values of the same call."""
         sequences = int(idx.shape[0])
         work = RecurrentSlots(torch.cat((torch.zeros_like(slots.state[:1]), slots.state[idx])), torch.zeros_like(slots.conv_storage[:1]))
         ids = torch.arange(1, sequences + 1, dtype=torch.int32, device=c.device)
         cs, hs = c.unflatten(0, (sequences, tokens)), hidden.unflatten(0, (sequences, tokens))
         gates = [gdn_gates(hs[:, t], p, self.acc) for t in range(tokens)]  # the chain's: one call a token, one row a sequence
         self.gate_values = torch.stack(gates, dim=1).flatten(0, 1).to(BF16)
+        made = getattr(self.block, "gate_values", None)
+        if getattr(self.block, "gate_values_band", "bitwise") != "bitwise" and getattr(made, "shape", None) == self.gate_values.shape:
+            # a kernel made the block's values and its recurrence read them: the operand of the operation this one is the band of
+            fed = made.unflatten(0, (sequences, tokens)).to(self.acc)
+            gates = [fed[:, t] for t in range(tokens)]
         rows = [gdn_recurrence(cs[:, t].to(self.acc), gates[t], ids, p, work, self.acc) for t in range(tokens)]
         return torch.stack(rows, dim=1).flatten(0, 1), work.state[1:]
 

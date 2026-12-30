@@ -59,8 +59,9 @@ slot's last block boundary ``P``, live once ``P >= LONG_FROM``::
     h  [64, 128]   the piece's state summary up to ``P`` (the recurrence from zero)
     m  [128, 128]  the piece's transition up to ``P`` (the recurrence without values from the identity)
 
-On a boundary ``x`` is the pool row, ``h`` zero and ``m`` the identity.  A window call runs on rows without the long
-region only (:func:`slot_operand_refusal`).
+On a boundary ``x`` is the pool row, ``h`` zero and ``m`` the identity.  A window call runs on rows of either size:
+the long region changes only when a block closes, and a window call starts at or behind the slot's last block boundary,
+so the tokens it drops left the region as that boundary did.
 """
 
 import threading
@@ -138,17 +139,11 @@ def row_pitch_served(pitch: int, size: int) -> bool:
     return pitch % 16 == 0 and size <= pitch < MAX_ROW_PITCH
 
 
-WINDOW_LONG_ROWS = (
-    "num_accepted_tokens (a window call) is served on open_chunk rows without the long region, inside a sequence's first "
-    f"{LONG_FROM} tokens; rows of the long_sequences size take calls without it"
-)
-
-
 def slot_operand_refusal(ports, sequences: int, heads_k: int, heads_v: int, heads_o: int):
     """Why the declared slot operands are not a slot call's of ``sequences`` sequences, or ``None``.  ``ports`` maps a
     port to its ``(dtype name, dims)``: the kernels index ``positions`` and ``num_accepted_tokens`` by sequence and write
     a row of ``open_chunk`` through its last byte for every row of the state pool, which is fp32.  The row has one of
-    the two sizes of :func:`slot_tables`; a window call takes the one without the long region."""
+    the two sizes of :func:`slot_tables`."""
     size, long_size = slot_tables(heads_k, heads_v, heads_o).size, slot_tables(heads_k, heads_v, heads_o, True).size
     pool = ports.get("initial_state")
     if pool is None or pool[0] != "FLOAT":
@@ -160,8 +155,6 @@ def slot_operand_refusal(ports, sequences: int, heads_k: int, heads_v: int, head
             f"open_chunk must be uint8 [N_pool, open_chunk_size] = [{pool_rows}, {size}] (one row per state pool row; "
             f"{long_size} with long_sequences), got {dtype} {list(dims)}"
         )
-    if "num_accepted_tokens" in ports and dims[1] == long_size:
-        return WINDOW_LONG_ROWS
     for port, wants in (("positions", ("INT32", "INT64")), ("state_indices", ("INT32", "INT64")), ("num_accepted_tokens", ("INT32",))):
         if port not in ports:
             continue

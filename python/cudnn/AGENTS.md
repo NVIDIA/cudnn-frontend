@@ -250,6 +250,7 @@ These break at `compile()`, not import: `python -c "import ..."` and `pytest --c
 
 Control flow and helpers:
 - **Do not factor `@cute.kernel` body code into a plain Python helper.** The DSL AST-transforms only the decorated function (`for` → `ir_loop`, `if` → `scf` region); a helper's ops can land outside the enclosing region (`Error building ...` through `ir_loop` → `scf_execute_dynamic`). Duplicate across flavors, or mark the helper `@cute.jit`.
+- **Convert runtime CuTe DSL scalars with `.to(dtype)` when changing integer width.** `Int64(query_row)` in `SparseKVIndices.bind_query_row` raised `UNSUP_META_CONDITIONAL_WRITE`; `query_row.to(Int64)` avoids that constructor path. Detector: `test/python/sparse_mla/cutedsl/test_sparse_mla_determinism.py::test_reference_replay_and_placements` compiles and exercises sparse query rows.
 - `for x in (a, b)` over a Python tuple becomes a dynamic `ir_loop` and cannot iterate heterogeneous objects (`GridConstant[TensorMap]`). Unroll or use `cutlass.range_constexpr`.
 - Never reuse a persistent loop index in a nested unrolled loop. Detectors: GDN-2 `test_prep_fwd_matches_uncut_and_reference`, `test_prep_checkpoint_series` in `linear_attention/test_la.py`.
 - Loaded integer vectors can infer `Int8` without signedness; set the declared dtype before widening to INT32. CuTeDSL 4.8.0 unary integer vector negation can crash; subtract from a typed zero vector. Keep each node's compute dtype. Detector: `gemm/frost/test_matmul_mainloop_fusion.py::test_mainloop_int8_identity_preserves_signed_arithmetic`.

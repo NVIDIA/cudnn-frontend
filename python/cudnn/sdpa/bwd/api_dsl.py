@@ -2388,7 +2388,11 @@ class SdpaBwdDslSm100(SdpaBwdDsl):
         #   3. under THD with a sliding window the trim is switched off outright
         #      (below), so stage 3 reads EVERY k tile of the group, skipped ones
         #      included.
-        self._zero_ws = self.is_causal
+        # A sliding window WITHOUT the causal mask needs it too: stage 2 still
+        # skips the k tiles left of the window (MASK_SWA in
+        # `compute_kv_loop_bounds`), but stage 3 renders CAUSAL_K_NONE and reads
+        # every k tile, dense and THD alike.
+        self._zero_ws = self.is_causal or self.window_size_left is not None
         # THD: the trim is PER SEQUENCE, and the same arithmetic as the dense
         # path's.  Every bound in `_causal_k_range` is a sequence-relative row
         # once the kernel hands it the tile's M base inside its sequence and the

@@ -277,14 +277,20 @@ from whatever GPU you have.**
 - A dtype transfer (`DTYPE_TRANSFERS`) is gated against its twin: a changed cell above 1.10 passes when its regret is
   within 1.10x of the same cell's regret in the source dtype, which is timed in the same holdout. Detector: the score
   prints each changed cell beside its twin's regret.
+- Transfers (`PART_TRANSFERS`, `DTYPE_TRANSFERS`) lend by study id. A refit that replaces a lent entry moves the replaced
+  entry to `TRANSFER_RETAINED`, unless the borrower is timed and the new study is added to the transfer. Detector:
+  `benchmark/placement_gen/transfer_drift.py origin/develop` reports 0 changed borrowers (the `placement-transfer-drift`
+  pre-commit hook fails a commit that leaves one with no entry);
+  `test_replacing_a_lent_entry_drops_its_borrowers_unless_retained`.
 - A split-chooser fit times every split `split_kv_candidates` can return, then runs the real-path check (new vs
   committed chooser on fresh cases) before commit.
 - Keep refinements local; an unqualified new class gets no entry. Check both sides of the first tile boundary
   (`test_short_square_class_does_not_reclassify_other_measured_rows`).
 - Test an entry by its effect, not a pinned verdict: add its study's cells to the near-best fixture
-  (`benchmark/placement_gen/near_best_cells.py`) and run `test_placement_near_best.py -m L1`. Hand-written placement tests
-  assert machinery (keys, transfers, fallbacks) on synthetic entries. Square causal canonicalizes to bottom-right; use
-  unequal Q/KV for top-left. Re-run placement tests on the develop integration when another study lands.
+  (`benchmark/placement_gen/near_best_cells.py`, one shard per study under `placement_cells/`) and run
+  `test_placement_near_best.py -m L1`. Hand-written placement tests assert machinery (keys, transfers, fallbacks) on
+  synthetic entries. Square causal canonicalizes to bottom-right; use unequal Q/KV for top-left. Re-run placement tests
+  on the develop integration when another study lands.
 - A near-best fixture cell is evidence only for the backend it was timed on: it records `backend` and `fe`, and a
   re-price that re-times a leg updates them. Price a lead on the oldest supported backend (9.24) and the latest one
   before deleting or widening a rule. Detector: `test_fixture_is_well_formed`; the L1 report counts classes timed on one
