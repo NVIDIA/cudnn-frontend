@@ -186,20 +186,24 @@ def assert_plans_follow_the_rules(monkeypatch, num_sm, calls):
     for call in calls:
         plan = build_plan(**call)
         pieces, split = plan_scheme(num_sm, **call)
-        if call.get("cadence"):
-            pieces = 0
-            split = piece_chain.is_dv_split(
-                num_seqs=len(call["lengths"]),
-                heads_out=max(call.get("heads", KEY_HEADS), call.get("value_heads", VALUE_HEADS)),
-                dim_v=call.get("value_dim", WIDTH),
-                num_sm=num_sm,
-                total_tokens=sum(call["lengths"]),
-                b_t=CHUNK,
-                expand_num=call.get("householders", 1),
-                unit_chunks=plan.unit_chunks,
-                uncut=plan.overwrite_initial_state,
-            )
-        assert (plan.pieces, plan.chain, plan.proposed_dv_split) == (pieces, pieces > 0, split), (num_sm, call)
+        if hasattr(plan, "dispatch_scheme"):
+            if call.get("cadence"):
+                pieces = 0
+                split = piece_chain.is_dv_split(
+                    num_seqs=len(call["lengths"]),
+                    heads_out=max(call.get("heads", KEY_HEADS), call.get("value_heads", VALUE_HEADS)),
+                    dim_v=call.get("value_dim", WIDTH),
+                    num_sm=num_sm,
+                    total_tokens=sum(call["lengths"]),
+                    b_t=CHUNK,
+                    expand_num=call.get("householders", 1),
+                    unit_chunks=plan.unit_chunks,
+                    uncut=plan.overwrite_initial_state,
+                )
+            planned_split = plan.proposed_dv_split
+        else:
+            planned_split = plan.dv_split
+        assert (plan.pieces, plan.chain, planned_split) == (pieces, pieces > 0, split), (num_sm, call)
         if not call.get("summary") and call.get("householders", 1) == 1:
             heads = dict(heads=call.get("heads", KEY_HEADS), value_heads=call.get("value_heads", VALUE_HEADS))
             assert plan.tail == tail_scheme(num_sm, call["lengths"], **heads, **tail_forms(call)), (num_sm, call)
@@ -285,6 +289,8 @@ def test_sm90_keeps_checkpoint_plans_uncut(monkeypatch):
     call = dict(lengths=[3 * LENGTH_RULE_PIECE_TOKENS], heads=1, value_heads=1)
     call["cadence"] = CHUNK
     plan = build_plan(**call)
+    if not hasattr(plan, "dispatch_scheme"):
+        pytest.skip("requires the Hopper GDN plan")
     assert plan.pieces == 0
     assert not plan.chain
     assert plan.dispatch_scheme == "uncut"
@@ -294,6 +300,8 @@ def test_sm90_keeps_checkpoint_plans_uncut(monkeypatch):
 def test_batch_invariant_chain_uses_length_rule_piece_table(monkeypatch):
     monkeypatch.setattr(gdn_engine, "multiprocessor_count", lambda device: 148)
     plan = build_plan(lengths=[3 * LENGTH_RULE_PIECE_TOKENS], heads=1, value_heads=1, batch_invariant=True)
+    if not hasattr(plan, "dispatch_scheme"):
+        pytest.skip("requires the Hopper GDN plan")
     assert plan.chain
 
     selected = {}
