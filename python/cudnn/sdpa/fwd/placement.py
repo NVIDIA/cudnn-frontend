@@ -1260,6 +1260,14 @@ SM100_PAGED_D192X128_FAST_BACKEND_MAX_S_Q = 256
 SM100_PAGED_UNPACKED_FAST_BACKEND_ENGINES = frozenset({10})
 SM100_PAGED_UNPACKED_FAST_BACKEND_SINCE = 92900
 SM100_PAGED_UNPACKED_FAST_BACKEND_MAX_GROUP = 2
+# cc 10.0 windowed paged single-row D128 decode on the single-Q tile (`_sm100_window_decode_single_q_trails`): an in-launch KV fold
+# costs about SM100_WINDOW_DECODE_FOLD_STEPS KV tile steps per CTA. From SM100_WINDOW_DECODE_FAST_BACKEND_SINCE the backend's
+# SM100_WINDOW_DECODE_FAST_BACKEND_ENGINES run launches of SM100_WINDOW_DECODE_FAST_BACKEND_WAVES or more waves faster than FROST;
+# earlier backends run the same engine and knobs slower there, so the lead engine alone does not say which one runs.
+SM100_WINDOW_DECODE_FOLD_STEPS = 2
+SM100_WINDOW_DECODE_FAST_BACKEND_ENGINES = frozenset({10})
+SM100_WINDOW_DECODE_FAST_BACKEND_SINCE = 93000
+SM100_WINDOW_DECODE_FAST_BACKEND_WAVES = 4
 # Backend engines that run native nonpaged THD one-row graphs on the SM100 family faster than FROST's unsplit plans. Backends before
 # cuDNN 9.30.0.39 rank eng10 (eng18 on cc 10.7) first there, which FROST beats at every length.
 THD_Q1_FAST_BACKEND_ENGINES = frozenset({8})
@@ -1617,7 +1625,12 @@ def place(spec, facts, knobs=None) -> str:
 
     # Studies for an explicit implementation take precedence over inherited
     # placement, including a measured TRAIL and non-default legal variants.
-    if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts) or _sm100_paged_unpacked_behind_fast_backend(facts):
+    if (
+        _sm100_paged_d192x128_behind_fast_backend(facts)
+        or _thd_q1_behind_fast_backend(facts)
+        or _sm100_paged_unpacked_behind_fast_backend(facts)
+        or _sm100_window_decode_single_q_trails(facts)
+    ):
         return TRAIL
     if _paged_thd_q1_ahead_of_eng10(spec, facts):
         return LEAD
@@ -1796,7 +1809,12 @@ def place(spec, facts, knobs=None) -> str:
             return LEAD
         if spec.name == "sdpa_fwd_prefill_sm90" and _sm90_multi_q_d256_lead(facts):
             return LEAD
-        if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts) or _sm100_paged_unpacked_behind_fast_backend(facts):
+        if (
+            _sm100_paged_d192x128_behind_fast_backend(facts)
+            or _thd_q1_behind_fast_backend(facts)
+            or _sm100_paged_unpacked_behind_fast_backend(facts)
+            or _sm100_window_decode_single_q_trails(facts)
+        ):
             return TRAIL
         if _paged_thd_q1_ahead_of_eng10(spec, facts):
             return LEAD
@@ -3035,6 +3053,39 @@ def _sm100_paged_unpacked_behind_fast_backend(facts) -> bool:
     if key is None or key[4:6] != ("prefill_short_q", "paged"):  # exact paged only: a bounded declaration keys its own class
         return False
     return bool(facts.device_sm_count) and placement_table.PAGED_UNPACKED_CLUSTER_CTAS * facts.b * facts.h_q > facts.device_sm_count
+
+
+def _sm100_window_decode_single_q_trails(facts) -> bool:
+    """cc 10.0 windowed paged single-row D128 decode in the single-Q class on the KV tile (``placement_table`` key `gqa`, off-tile
+    False): FROST trails when its first plan reduces a KV split in a second launch, when the in-launch fold of a split saves fewer
+    than SM100_WINDOW_DECODE_FOLD_STEPS of the visible KV tiles per CTA, or, behind a lead engine in
+    SM100_WINDOW_DECODE_FAST_BACKEND_ENGINES on a backend from SM100_WINDOW_DECODE_FAST_BACKEND_SINCE, when the launch spans
+    SM100_WINDOW_DECODE_FAST_BACKEND_WAVES or more waves (study sm100_window_decode_v930_20261230)."""
+    if tuple(facts.device_cc or ()) != (10, 0) or facts.s_q != 1 or facts.window_left is None:
+        return False
+    from cudnn.sdpa import placement_table
+
+    key = placement_table.class_key("sdpa_fwd_prefill_sm100", facts)
+    if key is None or key[3:] != ((128, 128), "q1", "paged", "window", False, "gqa", False):
+        return False
+    from .heuristics import planned_plan
+
+    plan = planned_plan(facts)
+    if plan is None:
+        return False
+    split = getattr(plan[1], "split_kv", None) or 1
+    if split > 1:
+        if not getattr(plan[1], "cluster_reduce", None):
+            return True
+        visible = -(-min(facts.s_kv, facts.window_left + 1) // 128)
+        if visible - -(-visible // split) < SM100_WINDOW_DECODE_FOLD_STEPS:
+            return True
+    return (
+        facts.backend_lead_engine in SM100_WINDOW_DECODE_FAST_BACKEND_ENGINES
+        and cudnn.backend_version() >= SM100_WINDOW_DECODE_FAST_BACKEND_SINCE
+        and bool(facts.device_sm_count)
+        and facts.b * facts.h_kv * split >= SM100_WINDOW_DECODE_FAST_BACKEND_WAVES * facts.device_sm_count
+    )
 
 
 def _paged_thd_q1_ahead_of_eng10(spec, facts) -> bool:

@@ -1174,6 +1174,8 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # (changed-cell geomean 0.163-0.586, net time saved > 0).
     # sm100_window_decode_famkey_20261229: its 144 holdout cells timed in f16 (B200, cuDNN 9.24.0.43 and 9.30.0.39) passed the bf16 rules'
     # bar on both swap-AB class sides (changed-cell geomean 0.843-0.874 / 0.796-0.801, worst 1.083).
+    # sm100_window_decode_v930_20261230: its 120 holdout cells timed in f16 (B200, cuDNN 9.24.0.43 and 9.30.0.39) under the bf16 rule: changed-cell
+    # geomean 0.827 / 0.760, net time saved 1822 / 1417 us, worst 1.131.
     ("sdpa_fwd_prefill_sm100", "f16"): (
         "bf16",
         frozenset(
@@ -1196,6 +1198,7 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm100_q1_paged_untimed_v5_20261228",
                 "sm100_swa_prefill_20261031",
                 "sm100_window_decode_famkey_20261229",
+                "sm100_window_decode_v930_20261230",
                 "sm100_window_decode_v2_20261121",
                 "sm103_swa_prefill_20261031",
             }
@@ -1496,8 +1499,10 @@ TABLE: Dict[Tuple, Entry] = {
     # study sm100_window_decode_v2_20261121: windowed paged single-row decode, each cc fit on its own board (B200 for cc 10.0, B300
     # for cc 10.3). FROST leads between a grid floor and a rows / cost ceiling; partial packs key apart (`_sm100_window_decode_partial_pack`),
     # and unpacked groups keep no entry.
+    # study sm100_window_decode_v930_20261230 replaces the single-Q class on the KV tile (B200 and GB200, cuDNN 9.24.0.43 and 9.30.0.39);
+    # its launch-form, fold and backend-version terms are `placement._sm100_window_decode_single_q_trails`.
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", False): Entry(
-        "le", 11.246, "sm100_window_decode_v2_20261121", "rows", ("ge", 6.696, "tiles")
+        "le", 10.696, "sm100_window_decode_v930_20261230", "tiles", ("ge", 11.044, "kv")
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", True): Entry(
         "le", 11.246, "sm100_window_decode_v2_20261121", "rows", ("ge", 6.904, "tiles")
