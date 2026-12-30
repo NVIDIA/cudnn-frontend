@@ -817,8 +817,8 @@ def test_auto_distributed_replay(monkeypatch):
                     assert mixed.strategy_for_heads(32) == "pieces"
                     assert mixed.strategy_for_heads(64) == "doc_boundary"
                 _check_head_replay(group, device, c_slab, mixed, {32: c_plan, 64: neighbor})
-            # Compare the same cuts with and without head sharding. Include a
-            # single head per owner and replay both backwards on another stream.
+            # Reuse one plan across equal and uneven head splits. Run the
+            # backward passes in reverse order on a separate stream.
             with closing(prepare_kda_cp(c_bounds, group, head_exchange=True)) as sharded:
                 with _collective_checks(group):
                     assert sharded.strategy_for_heads(c_heads) == "head_exchange"

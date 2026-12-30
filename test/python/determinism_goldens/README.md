@@ -5778,7 +5778,7 @@ The explicit PyTorch CP API runs on equal contiguous THD slabs. The fixed-layout
 | Packed slabs, fixed document grouping, two independent neighbors and aligned local documents | Fixed-layout replay and an aligned target document alone, reordered and duplicated | Byte replay of all five gradients, with independent unsharded grouped-head checks |
 | 2,048 tokens/rank, one interior rank, Hout 16 then 128 on the same plan | Explicit and automatic interior cuts agree by bytes, and the interior rank checks its actual transition count | Two outstanding frames run backward in reverse order on a second stream and match the corresponding fixed plans by bytes |
 
-The CP4 and CP8 replay test also forces short-chain selection on a compact layout. It compares 32-head AllGather and 64-head neighbor exchange on one plan against separate plans, checking output bytes and all five gradients in reverse invocation order on another stream. It checks that saved transitions exclude padding. The impulse test activates each of two crossing documents separately on a rank where a local document lies between them. This checks that the shared row carries the right document's state forward and the left document's gradient backward. The eight-rank impulse results are recorded below. Repeatability at CP32 and CP64 remains unverified.
+The CP4 and CP8 replay test also forces short-chain selection on a compact layout. It compares 32-head AllGather and 64-head neighbor exchange on one plan against separate plans, checking output bytes and all five gradients in reverse invocation order on another stream. It checks that saved transitions exclude padding. The impulse test activates each of two crossing documents separately on a rank where a local document lies between them. This checks that the shared row carries the right document's state forward and the left document's gradient backward. The eight-rank impulse results are recorded below. This suite covers CP4 and CP8 only.
 
 The impulse uses exactly representable inputs and closed-form expected values for both directions, so its golden is directly readable in the test. Byte replay is checked separately to catch signed-zero changes. The FP16 evidence covers the impulse and its byte replay. General batch invariance across arithmetic groupings and SM103 execution remain unverified.
 
@@ -5797,14 +5797,17 @@ torchrun --standalone --nproc-per-node=8 -m pytest --noconftest -q -o addopts=''
 
 ### Packed KDA head exchange on eight ranks
 
-With `head_exchange=True`, `test_auto_distributed_replay` compares BF16 head exchange with compact AllGather at 4,096 tokens per rank. A single plan serves two forwards with 8 and 32 output heads. The test runs backward in reverse order on another stream and checks the output and all five gradients byte for byte against the corresponding AllGather results.
+With `head_exchange=True`, `test_auto_distributed_replay` compares BF16 head exchange with compact AllGather at 4,096 tokens per rank. One plan serves three forwards with 8, 12 and 32 output heads. At 12 heads, consecutive ranks alternate between owning one and two heads. The test runs backward in reverse order on another stream and checks the output and all five gradients byte for byte against the corresponding AllGather results.
 
 For the impulse and preparation checks at `e8f8b7991`, each of eight NCCL ranks reported **3 passed, 60 deselected** with PyTorch 2.12.1, CUDA 13.0, NCCL 2.29.7 and CUTLASS DSL 4.9.1. The BF16 and FP16 impulses exercised both crossing documents at a junction with one head per owner. The output and five gradients matched the closed-form values on every rank and replayed byte for byte with misaligned inputs. The preparation test also checked that every rank rejects inconsistent `head_exchange` flags.
 
-To reproduce from `test/python` with FROST enabled, run the following selection.
+At `4640ad0ff`, all eight NCCL ranks passed both selections with PyTorch 2.12.1, CUDA 13.0, NCCL 2.29.7 and CUTLASS DSL 4.8.0. Each rank reported **3 passed, 61 deselected** for the impulses and preparation check and **1 passed, 63 deselected** for distributed replay, including the uneven split.
+
+To reproduce from `test/python` with FROST enabled, run the two selections separately.
 
 ```bash
 torchrun --standalone --nproc-per-node=8 -m pytest --noconftest -q -o addopts='' linear_attention/test_kimi_cp_exchange.py -k 'test_cp_exact_impulse_golden or test_collective_prepare_failure'
+torchrun --standalone --nproc-per-node=8 -m pytest --noconftest -q -o addopts='' linear_attention/test_kimi_cp_exchange.py -k test_auto_distributed_replay
 ```
 
 ### Packed KDA safe-gate replay on SM100
