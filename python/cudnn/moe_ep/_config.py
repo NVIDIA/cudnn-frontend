@@ -101,6 +101,7 @@ class MoeEpDataPathConfig:
 
     Attributes:
         output_format: Output activation format (default ``MoeFormat.BF16``).
+            BF16 pointwise experts also accept ``MoeFormat.FP32`` for the final sum.
         combine_format: Combine reduction format (default ``MoeFormat.BF16``).
         apply_topk_in_fc1: Apply top-k routing probabilities inside FC1 (default ``True``).
         fc1_weight_layout: Logical FC1 weight layout (``GATE_THEN_UP`` for NVFP4;
@@ -133,6 +134,12 @@ class MoeEpDataPathConfig:
         rht_wgrad: Enable 16-point Random Hadamard Transform on NVFP4 WGrad operands
             (default ``False``).
         rht_sign_mask: 16-bit sign mask for ``rht_wgrad=True`` (default ``0xB4D2``).
+        act_func: Leave unset for gated experts. For batch-invariant BF16,
+            ``"identity"``, ``"srelu"`` (squared ReLU) and ``"tanh_clamp_srelu_act"``
+            select a single FC1 projection with the default weight layout and
+            ``apply_topk_in_fc1=True``.
+        tanh_clamp_scale: Positive finite FP32 scale required only for
+            ``"tanh_clamp_srelu_act"``. Applies ``scale * tanh(x / scale)`` before squared ReLU.
     """
 
     output_format: MoeFormat = MoeFormat.BF16
@@ -154,6 +161,12 @@ class MoeEpDataPathConfig:
     stochastic_rounding: bool = False
     rht_wgrad: bool = False
     rht_sign_mask: int = 0xB4D2
+    act_func: Literal["identity", "srelu", "tanh_clamp_srelu_act"] | None = None
+    tanh_clamp_scale: float | None = None
+
+    @property
+    def _fc1_projections(self) -> int:
+        return 2 if self.act_func is None else 1
 
     @property
     def _activation_format(self) -> MoeFormat:
@@ -197,6 +210,8 @@ class MoeEpDataPathConfig:
                 raise TypeError(f"{name} must be a MoeFormat, got {type(value).__name__}")
         if self.activation_format is not None and not isinstance(self.activation_format, MoeFormat):
             raise TypeError("activation_format must be a MoeFormat or None")
+        if MoeFormat.FP32 in (self.operand_format, self.activation_format, self.combine_format):
+            raise ValueError("FP32 is supported only as an output_format")
         if self.compute_format is MoeFormat.NVFP4:
             if self.operand_format is not MoeFormat.MXFP8:
                 raise ValueError(f"operand_format={self.operand_format.name} is not supported with compute_format=MoeFormat.NVFP4")
@@ -218,6 +233,21 @@ class MoeEpDataPathConfig:
             raise ValueError("apply_topk_in_fc1 must be a bool")
         if not isinstance(self.fc1_weight_layout, MoeEpFc1WeightLayout):
             raise TypeError("fc1_weight_layout must be a MoeEpFc1WeightLayout, " f"got {type(self.fc1_weight_layout).__name__}")
+        if self._fc1_projections == 1:
+            if self.act_func not in ("identity", "srelu", "tanh_clamp_srelu_act"):
+                raise ValueError("act_func must be 'identity', 'srelu', 'tanh_clamp_srelu_act' or None")
+            if self.operand_format is not MoeFormat.BF16:
+                raise ValueError("act_func requires operand_format=MoeFormat.BF16")
+            if not self.apply_topk_in_fc1:
+                raise ValueError("Pointwise BF16 requires apply_topk_in_fc1=True")
+            if self.gate_up_clamp is not None:
+                raise ValueError("gate_up_clamp requires gated FC1 weights")
+        elif self.output_format is MoeFormat.FP32:
+            raise ValueError("FP32 output_format requires a BF16 pointwise act_func")
+        if self.act_func == "tanh_clamp_srelu_act":
+            object.__setattr__(self, "tanh_clamp_scale", positive_fp32(self.tanh_clamp_scale, "tanh_clamp_scale"))
+        elif self.tanh_clamp_scale is not None:
+            raise ValueError("tanh_clamp_scale requires act_func='tanh_clamp_srelu_act'")
         value = self.gate_up_clamp
         if value is None:
             return
@@ -235,7 +265,7 @@ class MoeEpDataPathConfig:
 class MoeEpConfig:
     """Complete public semantic configuration for one :class:`MoeEp`.
 
-    Enable ``batch_invariant`` for bitwise-matched BF16 output across rollout
+    Enable ``batch_invariant`` for bitwise-matched output across rollout
     and training forward on SM100, SM103 or SM107. Both phases must use the
     same GPU architecture, expert weights, activation and ordered routes for
     the token being compared.
@@ -280,8 +310,10 @@ class MoeEpConfig:
                 raise ValueError(
                     f"operand_format={data_path.operand_format.name} with {data_path._activation_format.name} activations requires batch_invariant=True"
                 )
-            if data_path.combine_format is not MoeFormat.BF16 or data_path.output_format is not MoeFormat.BF16:
-                raise ValueError(f"operand_format={data_path.operand_format.name} requires BF16 combine_format and output_format")
+            if data_path.combine_format is not MoeFormat.BF16:
+                raise ValueError(f"operand_format={data_path.operand_format.name} requires BF16 combine_format")
+            if data_path.output_format not in (MoeFormat.BF16, MoeFormat.FP32):
+                raise ValueError(f"unsupported output_format={data_path.output_format.name} for operand_format={data_path.operand_format.name}")
         for name, fmt in (
             ("output_format", data_path.output_format),
             ("combine_format", data_path.combine_format),

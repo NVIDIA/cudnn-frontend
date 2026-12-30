@@ -1536,10 +1536,12 @@ class TopkReduce:
 
             out = cute.make_rmem_tensor((hidden_per_thread,), out_dtype)
             out.store(acc.load().to(out_dtype))
+            # FP32 output may take two vector stores. The caller only guarantees
+            # alignment for a single store, even if the fragment is wider.
             cute.copy(
                 cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), out_dtype, num_bits_per_copy=store_bits),
                 out,
-                mark_alignment(dst, hidden_per_thread * out_dtype.width // 8),
+                mark_alignment(dst, store_bits // 8),
             )
 
     @cute.jit

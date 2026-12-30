@@ -48,3 +48,10 @@ repos:
         entry: python scripts/check_python_invariants.py
         files: '^python/cudnn/'
         types: [python]
+    -   id: placement-transfer-drift
+        name: placement transfer borrowers keep an entry
+        description: "No PART_TRANSFERS / DTYPE_TRANSFERS borrower of python/cudnn/sdpa/placement_table.py loses its entry against HEAD (benchmark/placement_gen/transfer_drift.py)"
+        language: python
+        entry: python benchmark/placement_gen/transfer_drift.py --lost-only HEAD
+        files: '^python/cudnn/sdpa/placement_table\.py$'
+        pass_filenames: false

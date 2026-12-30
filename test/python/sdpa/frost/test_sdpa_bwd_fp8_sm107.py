@@ -150,8 +150,9 @@ def _graph_and_ports(
     sink=False,
     stride_fn=_bshd,
     scale="default",
+    do_dtype=None,
 ):
-    """``sdpa_fp8_backward`` with FP8 Q/K/V/O/dO, fp32 Stats, the twelve scalar descales / scales, dQ/dK/dV in
+    """``sdpa_fp8_backward`` with FP8 Q/K/V/O/dO (dO in ``do_dtype`` when given), fp32 Stats, the twelve scalar descales / scales, dQ/dK/dV in
     ``grad_dtypes`` (default: FP8, the contract) and the amax outputs named in ``request_amax`` declared real.  Every
     output carries its dims / strides, so the analyzer reads it host-side without build_operation_graph.  Returns
     ``(graph, {port: tensor})``."""
@@ -167,7 +168,7 @@ def _graph_and_ports(
         k=g.tensor(dim=kv_dims, stride=stride_fn(hkv, skv, d), data_type=fp8, name="k"),
         v=g.tensor(dim=v_dims, stride=stride_fn(hkv, skv, d_v), data_type=fp8, name="v"),
         o=g.tensor(dim=o_dims, stride=stride_fn(h, s, d_v), data_type=o_dtype, name="o"),
-        dO=g.tensor(dim=o_dims, stride=stride_fn(h, s, d_v), data_type=fp8, name="dO"),
+        dO=g.tensor(dim=o_dims, stride=stride_fn(h, s, d_v), data_type=fp8 if do_dtype is None else do_dtype, name="dO"),
         stats=g.tensor(dim=(b, h, s, 1), stride=(h * s, s, 1, 1), data_type=cudnn.data_type.FLOAT, name="stats"),
     )
     for name in _SCALARS:
@@ -747,6 +748,7 @@ def _run_fp8(
     deterministic=False,
     s_descale_mul=1.0,
     split_k=None,
+    do_dtype=None,
 ):
     """Quantize unit-normal operands per tensor, run the oracle (forward for O / Stats, then backward with the oracle's
     Stats injected -- the kernel recomputes P from the forward's exact LSE), build the graph with the contract's twelve
@@ -781,7 +783,9 @@ def _run_fp8(
     q8, q_ds = quant(q32)
     k8, k_ds = quant(k32)
     v8, v_ds = quant(v32)
-    do8, do_ds = quant(do32)
+    do_dtype = input_dtype if do_dtype is None else do_dtype
+    do_scale = get_fp8_scale_factor(do32.abs().max().item(), do_dtype)
+    do8, do_ds = (do32 * do_scale).to(do_dtype), 1.0 / do_scale
     scale = 1.0 / math.sqrt(_D) if attn_scale is None else float(attn_scale)
     s_scale = get_fp8_scale_factor(1.0, input_dtype)  # P <= 1
     s_descale = s_descale_mul / s_scale
@@ -797,6 +801,8 @@ def _run_fp8(
     _disk_key_common = dict(d=_D, in_dtype=str(input_dtype)) if d_v == _D else dict(d=_D, d_v=d_v, in_dtype=str(input_dtype))
     if s_descale_mul != 1.0:
         _disk_key_common["s_descale_mul"] = s_descale_mul
+    if do_dtype != input_dtype:
+        _disk_key_common["do_dtype"] = str(do_dtype)
 
     def _fwd_oracle():
         return compute_ref(
@@ -825,22 +831,23 @@ def _run_fp8(
         return compute_ref_backward(
             q8, k8, v8, o8, do8, scale, q_ds, k_ds, v_ds, s_scale, s_descale, input_dtype, o_ds, do_ds, grad_dtype,
             left_bound=left, right_bound=right, diag_align=align, stats=stats, return_intermediates=return_intermediates,
-            quantize_ds=quantize_ds, quantize_grads=quantize_grads,
+            quantize_ds=quantize_ds, quantize_grads=quantize_grads, ds_dtype=do_dtype,
         )  # fmt: skip
 
     bwd_key = ("bwd", b, hq, hkv, sq, skv, causal, bottom_right, left, seed, scale, ds_knob == DTYPE_E4M3) + fwd_key[11:]
+    bwd_key += (str(do_dtype),) if do_dtype != input_dtype else ()
 
     def _bwd_oracle():
         dq32, dk32, dv32, _dsink, dp_amax, dq_amax, dk_amax, dv_amax, inter = ref_bwd(return_intermediates=True, quantize_grads=False)
         return (dq32, dk32, dv32, dp_amax, dq_amax, dk_amax, dv_amax, inter["ds_scaled"].abs().max().item())
 
     dq32, dk32, dv32, dp_amax, dq_amax, dk_amax, dv_amax, ds_scaled_max = _oracle_memo(
-        (bwd_key, _D, d_v, input_dtype),
+        (bwd_key, _D, d_v, input_dtype, do_dtype),
         lambda: cached_reference(
             "fp8_row_bwd", dict(zip(_KEY_NAMES + ("e4m3_ds",), bwd_key[1:]), recipe="compute_ref_backward fp32 grads", **_disk_key_common), _bwd_oracle
         ),
     )
-    dp_scale = get_fp8_scale_factor(dp_amax, input_dtype)
+    dp_scale = get_fp8_scale_factor(dp_amax, do_dtype)
     ds_amax = ds_scaled_max / dp_scale  # the fp32 dS the contract's amax_dP reduces
     grad_scale = {n: get_fp8_scale_factor(a, grad_dtype) for n, a in (("dQ", dq_amax), ("dK", dk_amax), ("dV", dv_amax))}
     # the reference's own quantize_grads=True cast, applied here per gradient dtype: (grad * get_fp8_scale_factor(amax, torch_otype)).to(torch_otype)
@@ -873,6 +880,7 @@ def _run_fp8(
         left_bound=left,
         grad_dtypes=(cudnn_grad,) * 3,
         fp8=torch_to_cudnn_data_type(input_dtype),
+        do_dtype=torch_to_cudnn_data_type(do_dtype),
         deterministic=deterministic,
         scale=scale,
         request_amax=request_amax,

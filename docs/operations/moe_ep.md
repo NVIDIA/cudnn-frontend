@@ -1,6 +1,6 @@
 # Mixture of Experts with Expert Parallelism
 
-The MoeEP operation fuses token routing, expert SwiGLU computation, and
+The MoeEP operation fuses token routing, expert computation, and
 expert-parallel communication. Global experts are sharded contiguously across
 the ranks of an expert-parallel process group.
 
@@ -34,8 +34,9 @@ requires at runtime.
 ## Operation
 
 Let $x_t \in \mathbb{R}^{H}$ be token $t$, $e_{t,k}$ its $k$-th
-selected global expert, and $p_{t,k}$ the corresponding routing weight. For
-each valid route, split the FC1 result into gate and up projections:
+selected global expert, and $p_{t,k}$ the corresponding routing weight.
+By default, each expert splits the FC1 result into gate and up projections.
+For a single projection, see [BF16 pointwise experts](#bf16-pointwise-experts).
 
 $$
 \left[g_{t,k}, u_{t,k}\right]
@@ -332,9 +333,12 @@ with MoeEp(w4a16) as op:
     output = op(x_bf16, fc1_nvfp4, fc2_nvfp4, topk_idx, topk_weights)
 ```
 
-All rows use BF16 combine and output. The size columns give the required
+All rows use BF16 combine. Output defaults to BF16. Only
+[BF16 pointwise experts](#bf16-pointwise-experts) also support FP32 output.
+The size columns give the required
 multiples of `hidden_size` and `intermediate_size`. Unless indicated, these
-formats run on SM100, SM103 and SM107. Use equal contiguous expert shards,
+formats run on SM100, SM103 and SM107. SM107 requires a CuTe DSL CUDA
+compiler of at least 13.4. Use equal contiguous expert shards,
 `1 <= top_k <= min(32, num_experts)` and `1 <= max_tokens_per_rank <= 65536`.
 The routing metadata supports at most 256 ranks.
 
@@ -434,7 +438,8 @@ count. Incompatible forward configurations raise an error.
 ### BF16 rollout and training forward
 
 Use the same BF16 weights for both calls. The main output matches bit for
-bit for fixed token inputs, routing, weights, clamp, top-k placement,
+bit for fixed token inputs, ordered routes, weights, activation function,
+clamp, top-k placement, output format,
 architecture and EP topology. Save the auxiliary outputs in caller-owned
 buffers sized by `prepare_training`.
 
@@ -468,10 +473,44 @@ with MoeEp(bf16_config) as op:
 ```
 
 `fc1_a` stores dispatched BF16 activations. `fc1_preact` stores the raw
-FC1 outputs in alternating 16-column gate and up strips. Both use padded
+FC1 outputs, with alternating 16-column gate and up strips for gated experts. Both use padded
 local expert segments. Leave all other auxiliary fields unset. BF16
 supports forward only. Backward, WGrad, native packing, discrete weights
 and explicit autotuning require MXFP8.
+
+#### BF16 pointwise experts
+
+For a single FC1 projection, replace the data path in the BF16 example
+above and supply `fc1` of shape `(E_local, H, I)`. Keep `fc2` of shape
+`(E_local, I, H)`. Use the default `fc1_weight_layout` and leave
+`gate_up_clamp` unset. The kernel reads the projection without interleaving.
+
+```python
+pointwise_config = replace(
+    bf16_config,
+    data_path=MoeEpDataPathConfig(
+        operand_format=MoeFormat.BF16,
+        act_func="tanh_clamp_srelu_act",
+        tanh_clamp_scale=16.0,
+        output_format=MoeFormat.FP32,
+    ),
+)
+```
+
+The kernel rounds the FC1 result to BF16. Training saves that value in
+`fc1_preact` with one column per intermediate feature. Choose `act_func`
+to control how the kernel transforms this value before scoring.
+
+| `act_func` | Transform |
+| --- | --- |
+| `"identity"` | Pass the FC1 result through unchanged. |
+| `"srelu"` | Square the positive part in FP32 and round to BF16. |
+| `"tanh_clamp_srelu_act"` | Compute `s * tanh(x / s)` in FP32, round to BF16, then apply squared ReLU as above. Only this option takes `tanh_clamp_scale=s`, a required positive finite FP32 value. |
+
+All three require `apply_topk_in_fc1=True`. The kernel multiplies the
+activation by the FP32 routing weight and rounds to BF16 before FC2.
+It sums the BF16 route results in FP32 in the original top-k slot order.
+`output_format=MoeFormat.FP32` keeps that sum. The default rounds it to BF16.
 
 ### Routing contract
 
@@ -512,11 +551,11 @@ expert-weight tensors:
 ```python
 output = op(
     activation,       # (T, H)
-    fc1_weight,       # (E_local, H, 2I)
+    fc1_weight,       # (E_local, H, 2I) gated or (E_local, H, I) pointwise
     fc2_weight,       # (E_local, I, H)
     topk_idx,         # (T, K), global expert IDs in [0, E)
     topk_weights,     # (T, K)
-)                     # (T, H), BF16
+)                     # (T, H), BF16 by default
 ```
 
 For inference CUDA Graph capture, call `op.warmup(...)` with the exact
@@ -1421,9 +1460,9 @@ Inference uses:
 - `activation`: `(T, H)`;
 - `topk_idx`: `(T, K)`, Int32 or Int64, with every value in `[0, E)`;
 - `topk_weights`: `(T, K)`, floating point;
-- FC1 weights: `(E_local, H, 2I)`;
+- FC1 weights: `(E_local, H, 2I)` for gated experts or `(E_local, H, I)` for BF16 pointwise experts;
 - FC2 weights: `(E_local, I, H)`;
-- output: `(T, H)`, BF16.
+- output: `(T, H)`, BF16 by default or FP32 for BF16 pointwise experts.
 
 All inference tensors must reside on one device, and the local token count must
 satisfy `T <= max_tokens_per_rank`.

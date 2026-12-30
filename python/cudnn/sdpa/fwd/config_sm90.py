@@ -25,6 +25,7 @@ from typing import NamedTuple, Optional
 
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_FP16, DTYPE_KV_NVFP4, SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
 from cudnn.sdpa.fwd.config_common import pack_gqa_group_size
+from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import contract as _three_wg_contract
 
 SCALE_POSITIVE = 1
 SCALE_ZERO = 0
@@ -819,6 +820,9 @@ class TemplateParams:
     # its declaration. Unpaged, unbiased half precision (multi-Q unpacked and unsplit, or three-warpgroup), one tile per CTA
     # in NATURAL order.
     dense_bounded: bool = False
+    # A device-resident FP32 attn_scale read at every launch (any sign; the host scale is 1). Three-warpgroup body only, half
+    # Q/K/V, positive scale_mode, no bias and outside the batch-invariant class. Appended.
+    device_scale: bool = False
 
 
 # The measured whole-group band: decode / MTP graphs (declared S_q 1-16, a THD envelope included), and THD queries over paged K/V
@@ -893,6 +897,16 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     persistent_thd = params.thd_varlen and params.persistent and flavor in MULTI_Q_THD_GEOMETRY and params.dtype_qkv in (DTYPE_FP16, DTYPE_BF16)
     if params.runtime_scale and not persistent_thd:
         raise ValueError("SM90 runtime attn_scale requires persistent THD")
+    if params.device_scale and (
+        flavor != D512_FLAVOR
+        or params.scale_mode != SCALE_POSITIVE
+        or params.has_bias
+        or params.batch_invariant
+        or params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16)
+        or params.dtype_kv != -1
+        or params.o_scale
+    ):
+        raise ValueError("SM90 device attn_scale: the three-warpgroup body over half Q/K/V, positive scale mode, no bias, not batch-invariant")
     if params.dense_bounded and (
         (flavor not in MULTI_Q_GEOMETRY and flavor != D512_FLAVOR)
         or params.thd_varlen
@@ -901,7 +915,7 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         or params.causal_claim
         or params.sched_policy != SCHED_NATURAL
         or params.page_size
-        or (params.split_kv != 1 and flavor != D512_FLAVOR)
+        or (params.split_kv != 1 and not (flavor == D512_FLAVOR and _three_wg_contract.BOUNDED_SPLIT))
         or params.has_bias
         or params.batch_invariant
         or (params.pack_gqa and flavor != D512_FLAVOR)

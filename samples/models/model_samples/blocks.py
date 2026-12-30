@@ -82,6 +82,10 @@ class ProviderRow:
     # several stored tensors: under a merge rule that keeps a scale per weight row the weight is not this entry's operand,
     # the load is not this row's, and the next row of the block is asked (``serves_merge``)
     one_scale: Tuple[str, ...] = ()
+    # True for an INTERIM row: a kernel row that stands in at row counts its entry states no measurement for, until a
+    # kernel written for those rows takes its place in the table.  A plan, the checks and the kernel check take it as
+    # the kernel row it is; a time of a run that has a block on it is no figure of record (``loop.pass_interim``)
+    interim: bool = False
 
     @property
     def stacks(self) -> Tuple[str, ...]:

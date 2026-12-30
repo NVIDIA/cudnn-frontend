@@ -20,6 +20,9 @@ SCHED_LPT_L2 = 2
 # level heuristics/adapter layer merely to read this bound. Heuristics
 # re-exports it and retains the architecture-specific placement policy.
 DECODE_COMBINE_MAX_LEAN_BLOCKS = 128
+# The split-combine lean group: a row of at most this many splits loads them all up front (split_combine.G_S); past it an
+# S_q <= 2 launch takes the decode form. The split models price the two forms on either side of it.
+DECODE_COMBINE_LEAN_GROUP = 16
 
 DTYPE_E4M3 = 0
 DTYPE_E5M2 = 1

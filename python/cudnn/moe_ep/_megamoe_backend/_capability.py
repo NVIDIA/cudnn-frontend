@@ -100,8 +100,6 @@ def validate_config(config: ResolvedMoeEpConfig) -> None:
             "MoeEp MegaMoE routing metadata stores the source rank in 8 bits; "
             f"the expert-parallel size must be <= {_MAX_EP_SIZE}, got {config.topology.ep_size}"
         )
-    if data_path.output_format is not MoeFormat.BF16:
-        raise NotImplementedError("MoeEp training MegaMoE supports output_format='bf16' only")
     supported_combine_formats = {
         MoeFormat.BF16,
         MoeFormat.MXFP8,
@@ -122,6 +120,8 @@ def validate_config(config: ResolvedMoeEpConfig) -> None:
             raise NotImplementedError("MoeEp MegaMoE requires top_k <= 32")
         _validate_bi_forward(config)
         return
+    if data_path.output_format is not MoeFormat.BF16:
+        raise NotImplementedError("MoeEp training MegaMoE supports output_format='bf16' only")
     if model.hidden_size % 128:
         raise NotImplementedError("MoeEp MegaMoE MXFP8 kernel currently requires hidden_size " f"to be divisible by 128, got {model.hidden_size}")
     if model.intermediate_size % 256:

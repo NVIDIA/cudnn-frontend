@@ -43,7 +43,7 @@ def test_frost_thd_sm120_admission(packing, dtype):
         ({"d_qk": 257, "d_v": 128}, "8"),
         ({"d_qk": 127, "d_v": 120}, "8"),
         ({"d_qk": 64, "d_v": 520}, "512"),
-        ({"has_sink": True}, "sink"),
+        ({"has_dsink": True}, "sink_token"),
         ({"scale": float("inf")}, "finite"),
         ({"scale": float("nan")}, "finite"),
         ({"max_total_seq_len_q": None}, "positive"),
@@ -220,6 +220,42 @@ def test_frost_thd_sm120_kv_envelope_launch_boundary(batch):
     with pytest.raises(ValueError, match="KV envelope"):
         validate_bounds(batch, 2, 1, 1, last_safe + 1, 64, 64, batch, batch, 64**-0.5)
     assert "KV envelope" in reason(b=batch, h_q=2, h_kv=1, s_q=1, s_kv=last_safe + 1, d_qk=64, d_v=64, max_total_seq_len_q=batch, max_total_seq_len_kv=batch)
+
+
+class _FakeTensor:
+    def __init__(self, dim, stride, data_type=cudnn.data_type.FLOAT):
+        self._dim, self._stride, self._dtype = tuple(dim), tuple(stride), data_type
+
+    def get_dim(self):
+        return self._dim
+
+    def get_stride(self):
+        return self._stride
+
+    def get_data_type(self):
+        return self._dtype
+
+
+@pytest.mark.parametrize("with_dsink", [False, True])
+def test_frost_thd_sm120_accepts_sink_and_valid_dsink(with_dsink):
+    sink_t = _FakeTensor((1, 4, 1, 1), (4, 1, 1, 1))
+    dsink_t = _FakeTensor((1, 4, 1, 1), (4, 1, 1, 1)) if with_dsink else None
+    assert reason(h_q=4, h_kv=2, has_sink=True, sink_t=sink_t, has_dsink=with_dsink, dsink_t=dsink_t) is None
+
+
+@pytest.mark.parametrize(
+    "dsink_t,token",
+    [
+        (_FakeTensor((1, 4, 1, 1), (4, 1, 1, 1), cudnn.data_type.HALF), "float32"),
+        (_FakeTensor((1, 2, 1, 1), (2, 1, 1, 1)), "(1, H_q, 1, 1)"),
+        (_FakeTensor((1, 4, 1, 1), (4, 0, 1, 1)), "positive head stride"),
+    ],
+    ids=["bad-dtype", "bad-shape", "zero-stride"],
+)
+def test_frost_thd_sm120_rejects_invalid_dsink_port(dsink_t, token):
+    sink_t = _FakeTensor((1, 4, 1, 1), (4, 1, 1, 1))
+    msg = reason(h_q=4, h_kv=2, has_sink=True, sink_t=sink_t, has_dsink=True, dsink_t=dsink_t)
+    assert msg is not None and token in msg
 
 
 @pytest.mark.parametrize("batch", [2, 65535])

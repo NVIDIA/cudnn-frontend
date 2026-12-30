@@ -42,6 +42,7 @@ from .kernels.sm90.d64_f16_one_wg import contract as _sm90_d64_owner
 from .kernels.sm90.f16_three_wg import contract as _sm90_three_wg_owner
 from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi_owner
 from .kernels.sm90.d128_f16_multi_q import contract as _sm90_d128_owner
+from .kernels.sm80.f16_k_prefetch import contract as _sm80_k_prefetch
 from .kernels.sm90.d128_f16_multi_q import contract_fp8 as _sm90_d128_fp8_owner
 from .kernels.sm90.decode_fp8 import contract as _sm90_decode_fp8_owner
 from .kernels.sm90.d192x128_f16_multi_q import contract as _sm90_d192_128_owner
@@ -1300,9 +1301,27 @@ def thd_split_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> 
     )
 
 
-# Under dense shape overrides these owners compile the bounded body, whose split partials bind at the live S_q
-# (PREPARED_SPLIT_LIVE_S_Q): their dense split serves a run shorter than the declaration.
-LIVE_S_Q_SPLIT_OWNERS = (_sm90_three_wg_owner.NAME,)
+def _sm80_dense_override_decline(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", split_kv: Optional[int]) -> Optional[str]:
+    """The K-prefetch body's bounded dense plan, the one SM80 executor for shape overrides: it binds the live batch, lengths and
+    strides of Q / K / V / O / Stats on every launch."""
+    if not (
+        capabilities.implementation == _sm80_k_prefetch.NAME
+        and not (facts.thd or facts.has_paged_kv or facts.padded or (split_kv or 1) > 1)
+        and not (facts.has_bias or facts.has_dropout or facts.has_alibi or facts.has_score_mod or facts.has_sink or facts.has_epilogue_gate)
+        and not (facts.is_fp8 or facts.is_mxfp8 or _has_kv_descale(facts) or not facts.uniform_dtype)
+        and facts.window_left is None
+        and facts.right_bound in (None, 0)
+        and getattr(cudnn._pybind_module._SdpaSm80FwdBinder, "supports_dense_bounded", False)
+    ):
+        return "SM80 shape/stride overrides run the K-prefetch body's bounded dense plan: half precision, unsplit, unpaged and unpadded, without bias, sink or window"
+    if max(facts.b, facts.h_q) > _GRID_YZ_MAX:
+        return f"SM80 dense shape overrides launch heads={facts.h_q} and batch={facts.b} on gridDim.y/z, past the CUDA limit of {_GRID_YZ_MAX}"
+    return None
+
+
+# The owners whose bounded dense split (shape overrides) binds the live S_q: the three-warpgroup owner, as its contract
+# declares (BOUNDED_SPLIT, which config_sm90.validate_params and the adapter also read).
+LIVE_S_Q_SPLIT_OWNERS = (_sm90_three_wg_owner.NAME,) if _sm90_three_wg_owner.BOUNDED_SPLIT else ()
 
 
 def _sm90_three_wg_dense_bounded(facts: "ga.SdpaGraphFacts") -> bool:
@@ -1344,6 +1363,8 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
     if capabilities.sm_lo == 90 and facts.shape_overrides and not facts.thd and max(facts.b, facts.h_q) > _GRID_YZ_MAX:
         # The bounded dense plan launches in NATURAL order whatever the knobs, the live batch up to the declared one on gridDim.z.
         return f"SM90 dense shape overrides launch heads={facts.h_q} and batch={facts.b} on gridDim.y/z, past the CUDA limit of {_GRID_YZ_MAX}"
+    if capabilities.sm_lo == 80 and facts.shape_overrides:
+        return _sm80_dense_override_decline(capabilities, facts, split_kv)
     if capabilities.sm_lo not in (90, 100, 107, 120):
         return "this engine has no prepared shape/stride override executor"
     if (facts.is_fp8 or facts.is_mxfp8) and capabilities.sm_lo == 107 and facts.device_cc != (10, 7):
@@ -1704,7 +1725,7 @@ def effective_sched_policies(capabilities: Capabilities, facts: "ga.SdpaGraphFac
         return frozenset({SCHED_NATURAL})
     if knobs is not None and sm120_decode_tile(capabilities, knobs.tile_m):
         return frozenset({SCHED_NATURAL})
-    if capabilities.implementation in (_sm90_d128_owner.NAME, _sm90_three_wg_owner.NAME) and facts.shape_overrides and not facts.thd:
+    if capabilities.implementation in (_sm90_d128_owner.NAME, _sm90_three_wg_owner.NAME, _sm80_k_prefetch.NAME) and facts.shape_overrides and not facts.thd:
         # The bounded dense plan sizes its grid from the live extents on every launch.
         return frozenset({SCHED_NATURAL})
     selected = _selected_d_shape(capabilities, facts, knobs)
@@ -3575,6 +3596,10 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if ga.device_scale(facts) and (facts.has_bias or facts.has_kv_mask):
             # The additive arms fold 1 / attn_scale on the host.
             return "a device-resident attn_scale is not wired with the bias / kv_mask arms"
+        if ga.device_scale(facts) and (_low_bit_kv(capabilities, facts) or _has_kv_descale(facts)):
+            return "a device-resident attn_scale is not wired with FP8 / NVFP4 K/V or K/V descales under half Q"
+        if ga.device_scale(facts) and (facts.has_score_max or facts.has_score_sum_exp) and capabilities.sm_lo == 90:
+            return "a device-resident attn_scale is not wired with the SM90 score_max / score_sum_exp outputs"
 
     if facts.has_score_max or facts.has_score_sum_exp:
         if facts.thd and not capabilities.score_stats_thd:
@@ -3897,6 +3922,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         reason = capabilities.declaration_check(facts)
         if reason is not None:
             return reason
+    if facts.shape_overrides and capabilities.sm_lo == 80 and knobs is not None and knobs.pack_gqa:
+        return "SM80 dense shape overrides launch one query head per grid row (no PackGQA)"
     if facts.shape_overrides or (capabilities.sm_lo in (100, 107) and _selected_d_shape(capabilities, facts, knobs) == SM100_NATIVE_D576_SHAPE):
         return _prepared_decline_reason(capabilities, facts, knobs.split_kv if knobs is not None else None)
     return None
@@ -4151,6 +4178,8 @@ def _sm100_d192_half_specs():
         small_pages=frozenset({1, 2, 4}),
         # CLUSTER_K_REDUCE: the D128 flavor's in-launch split reduction (contract.cluster_reduce_decline is its domain).
         cluster_reduces=frozenset({False, True}),
+        # A device-resident FP32 attn_scale of any sign, half K/V only (the mismatch rule declines low-bit K/V and K/V descales).
+        device_scale=True,
     )
     specs = tuple(
         EngineSpec(
@@ -4179,6 +4208,7 @@ def _sm100_d192_half_specs():
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
         key_mask=True,
         key_mask_thd=True,
         # D64 / D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
@@ -4402,6 +4432,7 @@ def _sm100_d256_specs():
         kv_mask=True,
         # FP8 K/V widened in the load and store warps; dense, unpacked, unsplit queries outside the batch-invariant class.
         mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
+        device_scale=True,
     )
     swap_ab = replace(
         base,
@@ -4460,6 +4491,7 @@ def _sm100_d256_specs():
         kv_mask=False,
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
         # FP8 and NVFP4 K/V widened exactly in the load and store warps, with per-tensor descales (descale_v multiplies O
         # before its rounding) or, over FP8 K/V on dense or paged K/V, per-(token, KV head) ones.
         mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
@@ -4781,6 +4813,9 @@ def _sm107_half_specs():
                 score_sum_exp=name == _sm107_small_half.MULTI_Q,
                 score_stats_d_shapes=base.score_stats_d_shapes if name == _sm107_small_half.MULTI_Q else None,
                 split_kv_supported=name != _sm107_small_half.BATCH_PAIR,
+                # The native multi-Q and D256 lookahead bodies derive a device-resident attn_scale's sign per role; the shared SM100
+                # single-Q and D256 lookahead bodies read one at any sign too.
+                device_scale=name in (_sm107_small_half.MULTI_Q, _sm107_mid_half.LOOKAHEAD, _sm107_shared_half.SINGLE_Q, _sm107_shared_half.LOOKAHEAD),
                 **({"d_pad_multiple": 8, "d_envelope_floors": ()} if name in body_shapes else {}),
             ),
             partial(
@@ -4825,6 +4860,7 @@ def _sm107_bi_spec():
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
         key_mask=True,
         key_mask_thd=True,
         # The TMA-LDG warp gathers pages below one TMA box with cp.async (D64 / D128, FP16 / BF16 K/V).
@@ -4868,6 +4904,7 @@ def _sm107_bi_lookahead_spec():
         score_sum_exp=False,
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
         mixed_fp8_kv_d_shapes=sm100.mixed_fp8_kv_d_shapes,
         kv_descales=frozenset({"tensor"}),  # per-(token, KV head) scales at D256 stay SM100 / SM103
         # The SM107 row serves D256 key_mask on its swap-AB decode placement only.
@@ -6199,16 +6236,18 @@ def _sm120_d256_all_compute_spec() -> EngineSpec:
     from .kernels.sm120.d256_f16_all_compute.contract import QUERY_TILES
     from .kernels.sm120.d256_f16_all_compute import host
 
-    return _sm120_explicit_spec(
+    spec = _sm120_explicit_spec(
         _sm120_spec(), _SM120_D256_ALL_COMPUTE, {_SM120_D256}, QUERY_TILES, host.lower, packed_hn_stats_override=host.PACKED_HN_STATS_OVERRIDE
     )
+    # The D256 body loads a device-resident attn_scale like the general body (sm120/_common.device_scale_terms).
+    return replace(spec, capabilities=replace(spec.capabilities, device_scale=True))
 
 
 def _sm120_f16_general_spec() -> EngineSpec:
     from .kernels.sm120.f16_general.contract import QUERY_TILES
     from .kernels.sm120.f16_general import host
 
-    return _sm120_explicit_spec(
+    spec = _sm120_explicit_spec(
         _sm120_spec(),
         _SM120_F16_GENERAL,
         _SM120_HALF_EXACT_SHAPES - {_SM120_D256},
@@ -6216,6 +6255,8 @@ def _sm120_f16_general_spec() -> EngineSpec:
         host.lower,
         packed_hn_stats_override=host.PACKED_HN_STATS_OVERRIDE,
     )
+    # The general body loads a device-resident attn_scale (sm120/_common.device_scale_terms), as does the D256 body.
+    return replace(spec, capabilities=replace(spec.capabilities, device_scale=True))
 
 
 def _sm120_bi_spec() -> EngineSpec:
@@ -6240,6 +6281,7 @@ def _sm120_bi_spec() -> EngineSpec:
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
     )
     return EngineSpec(
         _sm120_bi_owner.NAME,
@@ -6547,8 +6589,12 @@ def lower_dsl_prefill(
         **({"use_pdl": True} if getattr(selected_kernel, "use_pdl", False) else {}),
         # BATCH_INVARIANT: forwarded only by a batch-invariant row, so only the adapter that serves the class sees it.
         **({"batch_invariant": True} if spec.capabilities.batch_invariant else {}),
-        # Dense shape overrides: forwarded only to the SM90 multi-Q and three-warpgroup owners, the dense SM90 bodies that read live extents.
-        **({"dense_bounded": True} if facts.shape_overrides and not facts.thd and spec.name in (_sm90_d128_owner.NAME, _sm90_three_wg_owner.NAME) else {}),
+        # Dense shape overrides: forwarded only to the SM90 multi-Q and three-warpgroup owners and the SM80 K-prefetch body, the dense bodies that read live extents.
+        **(
+            {"dense_bounded": True}
+            if facts.shape_overrides and not facts.thd and spec.name in (_sm90_d128_owner.NAME, _sm90_three_wg_owner.NAME, _sm80_k_prefetch.NAME)
+            else {}
+        ),
         # FP8 K/V descale_v: compiled in only when the graph declares it (kv_descales admitted the row).
         **({"o_scale": True} if facts.kv_descale_v_t is not None and not facts.kv_descale_token_head else {}),
         # Per-(token, KV head) FP8 K/V descales: forwarded only when SET (kv_descales admitted "token_head" on the row).
@@ -6904,6 +6950,9 @@ def lower_dsl_prefill(
             # whether the split's partials are reduced inside the launch (one launch) or by the separate pass
             cluster_reduce=bool(getattr(api, "_cluster_combine", False)),
         )
+        if hasattr(selected_kernel, "persist"):
+            # a selection that chooses persistent CTAs (the FP8 swap-AB 64-row body): whether the compiled kernel has them
+            implementation_config["persistent"] = bool(getattr(params, "decode_persist", 0))
         # A kernel whose in-launch reduction is the plan's CLUSTER_K_REDUCE knob must have compiled the selected form.
         reduce_by_knob = bool(getattr(kernel_module, "CLUSTER_COMBINE_BY_KNOB", False))
         if (
@@ -6917,6 +6966,7 @@ def lower_dsl_prefill(
             or (not getattr(params, "runtime_split", False) and params.split_kv != knobs.split_kv)
             or bool(params.pack_gqa) != bool(knobs.pack_gqa)
             or (reduce_by_knob and implementation_config["cluster_reduce"] != bool(knobs.cluster_reduce))
+            or implementation_config.get("persistent", False) != bool(getattr(selected_kernel, "persist", False))
         ):
             raise RuntimeError(f"{spec.name}: compiled implementation disagrees with the selected configuration: {implementation_config}")
 
@@ -7576,6 +7626,8 @@ def _sm90_specs():
                 # FP8 K/V widened by the producer warpgroup, per-tensor descales (the owner's mismatch keeps pages of at
                 # least 8 tokens and no bias).
                 kv_descales=frozenset({"tensor"}),
+                # A device-resident attn_scale over half K/V without bias or score outputs (any sign).
+                device_scale=True,
             )
         else:
             dim = 64 if owner is _sm90_d64_owner else 128
@@ -7641,6 +7693,7 @@ def _sm90_specs():
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        device_scale=False,
         score_max=False,
         score_sum_exp=False,
         score_stats_thd=False,

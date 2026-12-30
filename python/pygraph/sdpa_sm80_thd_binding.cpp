@@ -191,7 +191,7 @@ class SdpaSm80GraphThdBinder : private FixedSdpaOperands {
     int64_t h_, t_q_bound_, t_kv_bound_, s_q_max_, cu_q_offset_, cu_kv_offset_, partials_offset_;
     std::array<int64_t, 6> strides_;
     double scale_log2_, inv_scale_;
-    int64_t right_bound_, sink_stride_;
+    int64_t right_bound_, sink_stride_, workspace_bytes_;
     // Stats: raw storage bound through the declared (head, token) strides, then the kernel's (head, token) pitches.
     int64_t lse_hs_ = 0, lse_ts_ = 0, lse_head_pitch_ = 0, lse_token_pitch_ = 0;
 
@@ -270,7 +270,8 @@ class SdpaSm80GraphThdBinder : private FixedSdpaOperands {
           scale_log2_(py::cast<double>(spec.attr("scale_log2"))),
           inv_scale_(py::cast<double>(spec.attr("inv_scale"))),
           right_bound_(py::cast<int64_t>(spec.attr("right_bound"))),
-          sink_stride_(py::cast<int64_t>(spec.attr("sink_stride"))) {
+          sink_stride_(py::cast<int64_t>(spec.attr("sink_stride"))),
+          workspace_bytes_(py::cast<int64_t>(spec.attr("workspace_bytes"))) {
         const auto roles = py::cast<py::tuple>(spec.attr("roles"));
         if (roles.size() != kRoles) invalid("invalid THD role declarations");
         for (size_t i = 0; i < kRoles; ++i) {
@@ -380,6 +381,54 @@ class SdpaSm80GraphThdBinder : private FixedSdpaOperands {
         auto result      = py::steal<py::object>(PyObject_CallObject(fn_.ptr(), frame.ptr()));
         if (!result) throw py::python_error();
     }
+
+    int64_t
+    ordered_workspace_bytes() const {
+        return workspace_bytes_;
+    }
+
+    // The graph's ordered execute without the Python normalizer. Overrides and producers the shared reader cannot
+    // finish go back to Python, whose prepared launch binds or refuses them with this same binder.
+    py::object
+    execute_ordered(py::handle schema,
+                    py::handle buffers,
+                    py::handle tensor_uids,
+                    const py::dict &auto_bindings,
+                    py::handle workspace,
+                    py::handle override_uids,
+                    py::handle override_shapes,
+                    py::handle override_strides,
+                    const std::vector<int64_t> &indices,
+                    py::object stream) const {
+        DLDevice workspace_device{};
+        auto read = read_ordered_binding(schema,
+                                         buffers,
+                                         tensor_uids,
+                                         auto_bindings,
+                                         workspace,
+                                         override_uids,
+                                         override_shapes,
+                                         override_strides,
+                                         &workspace_device);
+        if (!override_uids.is_none() || !override_shapes.is_none() || !override_strides.is_none() ||
+            !py::cast<py::list>(read[1]).empty() || read[2].is_none())
+            return read;
+        const auto extent = py::cast<py::tuple>(read[2]);
+        const int64_t ptr = py::cast<int64_t>(extent[0]);
+        if (workspace_bytes_) {
+            if (!ptr)
+                invalid("requires a " + std::to_string(workspace_bytes_) +
+                        "-byte workspace but execute() received none; allocate graph.get_workspace_size() bytes");
+            const int64_t bytes = py::cast<int64_t>(extent[1]);
+            if (bytes < workspace_bytes_)
+                invalid("needs a " + std::to_string(workspace_bytes_) + "-byte workspace, got " +
+                        std::to_string(bytes) + " bytes (size it with graph.get_workspace_size())");
+            if (workspace_device.device_type != kDLCUDA || workspace_device.device_id != device_)
+                invalid("workspace must be on CUDA device " + std::to_string(device_));
+        }
+        execute(read[0], indices, ptr, stream.is_none() ? 0 : py::cast<int64_t>(py::int_(stream)));
+        return py::none();
+    }
 };
 }  // namespace
 
@@ -392,7 +441,20 @@ init_sdpa_sm80_thd_binding(py::module_ &m) {
     py::class_<SdpaSm80GraphThdBinder>(m, "_SdpaSm80GraphThdBinder")
         .def(py::init<const py::object &>())
         .def("bind", &SdpaSm80GraphThdBinder::bind)
-        .def("execute", &SdpaSm80GraphThdBinder::execute);
+        .def("execute", &SdpaSm80GraphThdBinder::execute)
+        .def_prop_ro("ordered_workspace_bytes", &SdpaSm80GraphThdBinder::ordered_workspace_bytes)
+        .def("execute_ordered",
+             &SdpaSm80GraphThdBinder::execute_ordered,
+             py::arg("schema"),
+             py::arg("buffers"),
+             py::arg("tensor_uids"),
+             py::arg("auto_bindings"),
+             py::arg("workspace").none(),
+             py::arg("override_uids").none(),
+             py::arg("override_shapes").none(),
+             py::arg("override_strides").none(),
+             py::arg("indices"),
+             py::arg("stream").none());
 }
 }  // namespace python_bindings
 }  // namespace cudnn_frontend

@@ -13,6 +13,10 @@ documented in the parent backend `README.md`.
   `2ff66aa301486a6fc8f88123ab7552f78b851342`.
   This is the official upstream `main` baseline. Select a commit on the
   first-parent history of upstream `main` for each synchronization.
+- **BF16 pointwise update**: apply the six-entry export delta from
+  `909792797c82f8c09e0990253bf1db358ccd7f51` to its direct child
+  `f77324213cccb2c69697743e4ae3e860d1638075` on upstream `main` after
+  the eight-entry export. This preserves the baseline for the other kernels.
 - **Discrete-weight implementation ancestor**:
   `7cc8d2eb2fb2fc9643ccd6244d6c810ed9f4341b`.
 - **Last synced**: 2026-12-23.
@@ -27,9 +31,11 @@ documented in the parent backend `README.md`.
 - **Raw exported source files**: 196 plus 40 generated package markers.
 - **Raw Python tree SHA256**:
   `473eb177ac41688d1464273bd65909920ddbcca3a1d23afba9f59ff8dce8a66a`.
-- **Expected vendored Python files**: 236 after the local overlay.
+- **Python tree after the BF16 pointwise update**: 238 files,
+  `6a5b6aeb12a6c0e1c83a429785bcf208fe095f9ff31a5487e4adbcba9bfa008e`.
+- **Expected vendored Python files**: 238 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `365e0545acf844ad94ff0386c8a10fb2398d74c3c91afc908b424c06ff1bf03a`.
+  `548b004cb56d8955f2201d130440c4d8107cca4ad542e10a4df9ded38a73d5c4`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
@@ -95,7 +101,7 @@ The [helper](../../../../../scripts/moe_ep/export_kernels.py) verifies
 first-parent membership, applies the patch in a temporary clone and
 checks the resulting Git tree
 `0162c6a2115efa085478d1c8d779801159565f0a`. This tree ID is a check
-on the patched files. Only the main baseline needs to be available.
+on the patched files. The raw export requires only the main baseline.
 The optional `--test` runs the host regression for the seven training names,
 K and MN layouts, and device queries with a current context, a visible
 device only, or no device. The helper then runs
@@ -109,30 +115,73 @@ python export_src.py \
   --dst_dir <empty-directory>
 ```
 
-To reproduce the complete Python overlay from an FE revision containing
-this record, run the following in a clean checkout. Use the raw directory
-from the command above. All paths are relative to the FE repository root.
+### Reproduce the BF16 pointwise update and local overlay
+
+The pointwise delta modifies nine files and adds two BSD-3-Clause helpers,
+`helpers/bf16_pointwise.py` and `helpers/bi_arithmetic/bf16_pointwise.py`.
+Nine of the eleven files match the pointwise export byte for byte. For
+`communication/nvlink_domain/token_comm.py` and `helpers/topk_reduce.py`,
+apply only the vector load and store alignment changes. Keep the other
+behavior from the eight-entry snapshot, including the FE ring check.
+
+From the FE repository root, set `UPSTREAM` to the same refreshed clone and
+`RAW` to the raw export above, both as absolute paths. Use a private
+temporary directory outside the FE checkout. The six common entries isolate
+the upstream change without requiring the Shared Expert patch in either
+pointwise checkout. Keep the intermediate sources and diff private.
 
 ```bash
+set -euo pipefail
 vendor=python/cudnn/moe_ep/_megamoe_backend/cutedsl_src
-python - /path/to/raw "$vendor" <<'PYTHON'
+work=$(mktemp -d)
+parent=909792797c82f8c09e0990253bf1db358ccd7f51
+pointwise=f77324213cccb2c69697743e4ae3e860d1638075
+git -C "$UPSTREAM" rev-list --first-parent origin/main | grep -Fx -- "$pointwise"
+test "$(git -C "$UPSTREAM" rev-parse "$pointwise^1")" = "$parent"
+export_pointwise_source() (
+  mkdir "$work/$2-src"
+  git -C "$UPSTREAM" archive "$1" | tar -xf - -C "$work/$2-src"
+  cd "$work/$2-src"
+  python export_src.py --kernels BatchInvariantMegaMoE \
+    RubinTrainingFwdGluMegaMoE RubinTrainingBwdDgluMegaMoE RubinTrainingWgrad \
+    BlackwellTrainingFwdGluMegaMoE BlackwellTrainingBwdDgluMegaMoE \
+    --dst_dir "$work/$2"
+)
+export_pointwise_source "$parent" parent
+export_pointwise_source "$pointwise" pointwise
+(
+  cd "$work"
+  cp -R "$RAW" rebuilt
+  git diff --no-index --binary parent pointwise > pointwise.diff || test "$?" -eq 1
+  git -C rebuilt apply -p2 ../pointwise.diff
+)
+python - "$work" "$RAW" "$vendor" <<'PYTHON'
 import runpy, sys
 from pathlib import Path
-raw, vendor = map(Path, sys.argv[1:])
+work, raw, vendor = map(Path, sys.argv[1:])
 digest = runpy.run_path(str(vendor.parent / "mxfp8/_fingerprint.py"))["source_tree_sha256"]
 def files(folder):
     return {p.relative_to(folder): p.read_bytes() for p in folder.rglob("*.py")}
-a, b = files(raw), files(vendor)
-assert a.keys() == b.keys() and len(a) == 236
-for root in (raw, vendor):
-    assert digest(root) in (vendor / "VENDOR.md").read_text()
+record = (vendor / "VENDOR.md").read_text()
+rebuilt = work / "rebuilt"
+for root, count in ((raw, 236), (work / "parent", 226), (work / "pointwise", 228), (rebuilt, 238), (vendor, 238)):
+    assert len(files(root)) == count and digest(root) in record, root
+a, b = files(rebuilt), files(vendor)
+assert a.keys() == b.keys()
 for name in sorted(a):
     if a[name] != b[name]:
         print(name)
-        (raw / name).write_bytes(b[name])
-assert files(raw) == b
+        (rebuilt / name).write_bytes(b[name])
+assert files(rebuilt) == b
 PYTHON
 ```
+
+The six-entry Python tree digests are
+`b0fff0318b27b00ef82a0b49a1242f186cabebf6c43b8c8e0e8065ea3c843ef2`
+for the parent and
+`0e4414341fb63d25829c193885e9d428f17a9c3d7d88a2a2ea469f1e904887b8`
+for the pointwise revision. The printed paths identify the remaining FE
+overlay, including license headers and wording changes.
 
 ## Exported dependencies
 
@@ -204,7 +253,7 @@ Blackwell backward retains the waits already present in its upstream caller.
 ## Policy
 
 - Vendored Python source bodies track the raw export from the recorded
-  main baseline plus the documented pre-export changes.
+  main baseline plus the documented pre-export changes and BF16 pointwise delta.
 - Repository-required copyright and BSD-3-Clause SPDX headers may be added
   where the upstream snapshot did not carry them.
 - Local kernel fixes should go upstream first and then be synchronized here.
@@ -322,7 +371,10 @@ overflowing destination truncates its local expert sizes.
    upstream equivalents. Update the patch, `BASELINE` and `PATCHED_TREE`
    together. Reproduce the raw export in an empty directory and compare
    its paths and contents with the previous snapshot.
-2. Reapply the local differences that still meet the criteria above to the
+2. Check whether the new baseline already provides the pointwise behavior
+   and alignment fixes. Verify `test_megamoe_bf16_bi.py` and
+   `test_moe_ep_bi_formats.py` before retiring the separate delta.
+   Reapply the local differences that still meet the criteria above to the
    affected files, and carry over the wording-only changes to comments,
    docstrings and error messages from the previously vendored tree.
 3. Diff the vendored tree against the export. Verify
@@ -381,6 +433,8 @@ The vendored Rubin sources require a CUTLASS DSL distribution that provides
 
 - `_megamoe_backend/_bi_forward.py` uses the batch-invariant factory for
   BF16, FP4 and mixed-format forward. `_bi_weights.py` prepares the weights.
+  Single-projection BF16 experts support identity, squared ReLU and
+  tanh-clamped squared ReLU with BF16 or FP32 final output.
   Matching MXFP8 uses the same factory for BI rollout and training forward
   with different auxiliary output settings.
 

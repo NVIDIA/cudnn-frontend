@@ -146,9 +146,11 @@ def _load_router_vectors(router, src, registers, actual_elements, elements_per_v
     reg_vectors = cute.zipped_divide(registers, (elements_per_vector,))
     vector_bits = elements_per_vector * src.dtype.width
     atom = _copy_atom(src.dtype, vector_bits)
-    # BI scores may start at any FP32 boundary. Every vector has the same alignment.
+    # FP32 scores may start at any 4-byte boundary. Their vectors span 16 bytes
+    # for Int32 indices and 8 for Int64. All vector offsets preserve base alignment.
+    check_alignment = src.iterator.max_alignment < vector_bits // 8
     vector_aligned = True
-    if cutlass.const_expr(router.batch_invariant and src.element_type is cutlass.Float32):
+    if cutlass.const_expr(check_alignment):
         vector_aligned = (src.iterator.toint() & Int64(vector_bits // 8 - 1)) == Int64(0)
     for load_round in cutlass.range_constexpr(ceil_div(max_elements, tile_span)):
         start = Int32(load_round * tile_span) + router._router_grid_thread_idx * Int32(elements_per_vector)
@@ -156,7 +158,7 @@ def _load_router_vectors(router, src, registers, actual_elements, elements_per_v
             # Dividing a singleton input layout would give the vector a zero stride.
             vector = cute.make_tensor(src.iterator + start, cute.make_layout((elements_per_vector,)))
             cute.copy(atom, mark_alignment(vector, vector_bits // 8), reg_vectors[None, load_round])
-        elif cutlass.const_expr(router.batch_invariant or max_elements % elements_per_vector != 0):
+        elif cutlass.const_expr(check_alignment or router.batch_invariant or max_elements % elements_per_vector != 0):
             for i in cutlass.range_constexpr(elements_per_vector):
                 if start + Int32(i) < actual_elements:
                     registers[load_round * elements_per_vector + i] = flat[start + Int32(i)]

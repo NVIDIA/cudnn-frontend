@@ -19,8 +19,8 @@ The [public format table](../../../../docs/operations/moe_ep.md#batch-invariant-
 uses `operand_format` for the weights. `activation_format=None` uses the same
 format for activations. The table below gives the required multiples of
 `hidden_size` (H) and `intermediate_size` (I) and the maximum EP group size.
-All rows use BF16 combine and output on Blackwell SM100/SM103 and Rubin
-SM107 unless indicated. `MXFP8` denotes E4M3.
+All rows use BF16 combine and default to BF16 output on Blackwell SM100/SM103
+and Rubin SM107 unless indicated. `MXFP8` denotes E4M3.
 
 | Weight format | Activation format | H | I | Max EP | Supported calls |
 | --- | --- | --- | --- | --- | --- |
@@ -33,8 +33,10 @@ SM107 unless indicated. `MXFP8` denotes E4M3.
 | `MXFP8` or `MXFP8_E5M2` | `BF16` | 32 | 64 | 32 | Rollout (W8A16) |
 
 - Matching MXFP8 means both operands use E4M3 or both use E5M2. Matching
-  MXFP8 and W8A16 require `apply_topk_in_fc1=True`. The other rows allow
-  either routing-weight placement.
+  MXFP8, W8A16 and BF16 pointwise experts require `apply_topk_in_fc1=True`.
+- [BF16 pointwise experts](../../../../docs/operations/moe_ep.md#bf16-pointwise-experts)
+  use a single FC1 projection without gate/up interleaving. Only these experts
+  accept `output_format=MoeFormat.FP32` for the final ordered sum.
 - All rows require 128-row token and scale padding and room for every
   route. BF16, FP4 and mixed formats require `physical_recv_pool_rows=None`,
   default forward tuning and `GATE_THEN_UP` FC1 weights.
@@ -192,10 +194,11 @@ weight gradients and staging bundles.
 
 ## BF16, FP4 and mixed-format inputs and outputs
 
-Rollout accepts logical FC1 and FC2 weights of shape `(E_local, H, 2I)`
-and `(E_local, I, H)`. Use plain BF16 tensors for BF16 weights and
+Rollout accepts logical FC1 weights of shape `(E_local, H, 2I)` for gated
+experts or `(E_local, H, I)` for pointwise experts. FC2 weights have shape
+`(E_local, I, H)`. Use plain BF16 tensors for BF16 weights and
 `BlockScaledTensor(axis=1)` in the configured format for quantized
-weights. `_bi_weights.py` packs FC1 into alternating 16-column gate and up
+weights. `_bi_weights.py` packs gated FC1 into alternating 16-column gate and up
 strips and applies the same permutation to the scales.
 
 - NVFP4 uses one E4M3 scale per 16 values. Block scales carry the full
@@ -215,7 +218,8 @@ BF16 training requires `training_weight_storage_mode=CONTIGUOUS` and
 required fields. Bind `output` to `training_symmetric_buffers()["output"]`
 and allocate two non-overlapping BF16 tensors using the requirements
 returned by `prepare_training()`. `fc1_preact` holds raw FC1 values in
-gate/up strips of 16 and `fc1_a` holds dispatched activations. Both use
+gate/up strips of 16 for gated experts or in projection order for pointwise
+experts. `fc1_a` holds dispatched activations. Both use
 padded expert segments. Leave `fc1_sfa`, `valid_route_counts` and
 `expert_offsets` unset.
 

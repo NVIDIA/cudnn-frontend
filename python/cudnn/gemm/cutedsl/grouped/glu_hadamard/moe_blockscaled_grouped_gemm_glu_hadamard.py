@@ -441,7 +441,11 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         self.num_sf_tmem_cols = self.num_sfa_tmem_cols + self.num_sfb_tmem_cols
         self.num_rht_tmem_cols = HADAMARD_SIZE if self.use_tmem_post_rht_amax else 0
         self.num_reserved_tmem_cols = self.num_sf_tmem_cols + self.num_rht_tmem_cols
-        if self.glu_layout == "gate_then_up" and 2 * self.cta_tile_shape_mnk[1] + self.num_reserved_tmem_cols <= self.num_tmem_alloc_cols:
+        # Use two disjoint accumulator stages for every GLU layout when both stages and the reserved columns fit in
+        # the TMEM allocation. For a 256-column tile on SM107: 2 * 256 + 48 SF (+ 16 TMEM RHT) columns <= 576.
+        # The MMA of the next tile then does not wait for the epilogue to release overlapping columns.
+        # On SM100/SM103 (512 columns) this does not fit, and the overlapping accumulator stays.
+        if 2 * self.cta_tile_shape_mnk[1] + self.num_reserved_tmem_cols <= self.num_tmem_alloc_cols:
             self.num_acc_stage = 2
             self.overlapping_accum = False
         self.num_accumulator_tmem_cols = (
