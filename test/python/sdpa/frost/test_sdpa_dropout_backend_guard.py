@@ -283,14 +283,18 @@ def test_dropout_bias_guard_is_current(monkeypatch, bias, alibi):
     if not native:
         pytest.skip(f"cuDNN {cudnn.backend_version()} does not offer the native backward engine for this graph")
     for index in native:
-        for grad in grads:
-            grad.fill_(float("nan"))
-        _run(torch, g, pack, index)
+        # Finite sentinels (exact in bf16, distinct per gradient): an unwritten element stays finite and matches no arm.
+        def run():
+            for i, grad in enumerate(grads):
+                grad.fill_(2.0 ** (8 + i))
+            _run(torch, g, pack, index)
+            return [not torch.isfinite(got).all() for got in grads[:2]]
+
+        nonfinite = all(run()) and all(run())
         err = [_rel(got, want) for got, want in zip(grads, ref)]
         assert err[2] < 0.05, ("dV", err)
         scaled = [_rel(got, (1 - _P) * want) for got, want in zip(grads[:2], ref[:2])]
-        nonfinite = all(not torch.isfinite(got).all() for got in grads[:2])
-        # Only the reported signals count as the defect: dQ and dK both scaled by (1 - p), or both non-finite.
+        # Only the reported signals count as the defect: dQ and dK both scaled by (1 - p), or both non-finite on two runs.
         wrong = max(scaled) < 0.05 or nonfinite
         assert wrong or max(err[:2]) < 0.05, f"dQ / dK match neither the reference nor the recorded defect: {err[:2]}, scaled {scaled}"
         assert straddles or wrong == recorded, (
