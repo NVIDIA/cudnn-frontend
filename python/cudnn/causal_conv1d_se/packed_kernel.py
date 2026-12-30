@@ -426,8 +426,8 @@ def _packed_forward_rows(
                 if cutlass.const_expr(boundary):
                     while pos >= end and seq + 1 < cu.shape[0] - 1:
                         seq = seq + 1
-                        start = min(max(index_type(cu[seq]), 0), y.shape[0])
-                        end = min(max(index_type(cu[seq + 1]), start), y.shape[0])
+                        start = index_type(min(max(index_type(cu[seq]), 0), y.shape[0]))
+                        end = index_type(min(max(index_type(cu[seq + 1]), start), y.shape[0]))
                     if pos - start < width - 1:
                         for k in cutlass.range_constexpr(width):
                             state_row = pos - start + k
@@ -490,8 +490,8 @@ def packed_forward_tiled(
     cute.arch.cp_async_commit_group()
     if tid == 0:
         seq = _sequence(cu, token_start, index_type)
-        start = min(max(index_type(cu[seq]), 0), x.shape[0])
-        end = min(max(index_type(cu[seq + 1]), start), x.shape[0])
+        start = index_type(min(max(index_type(cu[seq]), 0), x.shape[0]))
+        end = index_type(min(max(index_type(cu[seq + 1]), start), x.shape[0]))
         bounds[0] = seq
         bounds[1] = start
         bounds[2] = end
@@ -571,8 +571,8 @@ def packed_forward_short(
                 shared_b[tid] = cutlass.Float32(0)
     cute.arch.sync_threads()
     if seq < cu.shape[0] - 1 and h < x.shape[1]:
-        start = min(max(index_type(cu[seq]), 0), x.shape[0])
-        end = min(max(index_type(cu[seq + 1]), start), x.shape[0])
+        start = index_type(min(max(index_type(cu[seq]), 0), x.shape[0]))
+        end = index_type(min(max(index_type(cu[seq + 1]), start), x.shape[0]))
         weights = cute.make_rmem_tensor(cute.make_layout((width, vector), stride=(vector, 1)), cutlass.Float32)
         history = cute.make_rmem_tensor(cute.make_layout((width, vector), stride=(vector, 1)), x.element_type)
         history.fill(0)
@@ -699,8 +699,8 @@ def packed_forward_tma(
         cute.copy(atom, gp, sp, tma_bar_ptr=mb.iterator)
     if tid == 0:
         seq = _sequence(cu, token_start, index_type)
-        start = min(max(index_type(cu[seq]), 0), x.shape[0])
-        end = min(max(index_type(cu[seq + 1]), start), x.shape[0])
+        start = index_type(min(max(index_type(cu[seq]), 0), x.shape[0]))
+        end = index_type(min(max(index_type(cu[seq + 1]), start), x.shape[0]))
         bounds[0] = seq
         bounds[1] = start
         bounds[2] = end
@@ -787,8 +787,8 @@ def _packed_forward_register_rows(
                 if cutlass.const_expr(boundary):
                     while pos >= end and seq + 1 < cu.shape[0] - 1:
                         seq = seq + 1
-                        start = min(max(index_type(cu[seq]), 0), y.shape[0])
-                        end = min(max(index_type(cu[seq + 1]), start), y.shape[0])
+                        start = index_type(min(max(index_type(cu[seq]), 0), y.shape[0]))
+                        end = index_type(min(max(index_type(cu[seq + 1]), start), y.shape[0]))
                     if pos - start < width - 1:
                         for k in cutlass.range_constexpr(width):
                             state_row = pos - start + k
@@ -841,8 +841,8 @@ def packed_forward_register(
     if h0 + col < x.shape[1]:
         first = token_start + rbase
         seq = _sequence(cu, first, index_type)
-        start = min(max(index_type(cu[seq]), 0), x.shape[0])
-        end = min(max(index_type(cu[seq + 1]), start), x.shape[0])
+        start = index_type(min(max(index_type(cu[seq]), 0), x.shape[0]))
+        end = index_type(min(max(index_type(cu[seq + 1]), start), x.shape[0]))
         weights = cute.make_rmem_tensor(cute.make_layout((width, vector), stride=(vector, 1)), cutlass.Float32)
         biases = cute.make_rmem_tensor((vector,), cutlass.Float32)
         biases.fill(0)
@@ -982,8 +982,8 @@ def packed_forward_short_prefetch(
                     inline_ptx("trap;", predicate=raw_start != 0)
                 if seq == cu.shape[0] - 2:
                     inline_ptx("trap;", predicate=raw_end != x.shape[0])
-            starts[q] = min(max(raw_start, 0), x.shape[0])
-            ends[q] = min(max(raw_end, starts[q]), x.shape[0])
+            starts[q] = index_type(min(max(raw_start, 0), x.shape[0]))
+            ends[q] = index_type(min(max(raw_end, starts[q]), x.shape[0]))
     for q in cutlass.range_constexpr(rows_per_thread):
         seq = first_sequence + q
         if seq < cu.shape[0] - 1 and h < x.shape[1]:
@@ -1260,8 +1260,8 @@ def _packed_backward_rows(
             window[k, v] = raw[v].to(cutlass.Float32)
     if cutlass.const_expr(boundary):
         seq = _sequence(cu, token_start + rbase, index_type)
-        start = min(max(index_type(cu[seq]), 0), x.shape[0])
-        end = min(max(index_type(cu[seq + 1]), start), x.shape[0])
+        start = index_type(min(max(index_type(cu[seq]), 0), x.shape[0]))
+        end = index_type(min(max(index_type(cu[seq + 1]), start), x.shape[0]))
     for j in cutlass.range_constexpr(rows + width - 1):
         pos = token_start + rbase + j
         raw_x = _nwh_load_vector(sx, (rbase + j + width - 1) * th + col, vector)
@@ -1275,8 +1275,8 @@ def _packed_backward_rows(
             if cutlass.const_expr(boundary):
                 while pos >= end and seq + 1 < cu.shape[0] - 1:
                     seq = seq + 1
-                    start = min(max(index_type(cu[seq]), 0), x.shape[0])
-                    end = min(max(index_type(cu[seq + 1]), start), x.shape[0])
+                    start = index_type(min(max(index_type(cu[seq]), 0), x.shape[0]))
+                    end = index_type(min(max(index_type(cu[seq + 1]), start), x.shape[0]))
                 if cutlass.const_expr(j < rows):
                     ends[j] = cutlass.Int32(end)
                 if pos - start < width - 1:
@@ -1479,8 +1479,8 @@ def packed_backward_tiled(
         cute.arch.cp_async_commit_group()
         if tid == 0:
             tile_seq = _sequence(cu, token_start, index_type)
-            tile_start = min(max(index_type(cu[tile_seq]), 0), x.shape[0])
-            tile_end = min(max(index_type(cu[tile_seq + 1]), tile_start), x.shape[0])
+            tile_start = index_type(min(max(index_type(cu[tile_seq]), 0), x.shape[0]))
+            tile_end = index_type(min(max(index_type(cu[tile_seq + 1]), tile_start), x.shape[0]))
             bounds[0] = tile_start
             bounds[1] = tile_end
         cute.arch.cp_async_wait_group(0)
@@ -1687,8 +1687,8 @@ def packed_backward_pipelined(
         token_start = index_type(tile) * ts
         if tid == 0:
             tile_seq = _sequence(cu, token_start, index_type)
-            tile_start = min(max(index_type(cu[tile_seq]), 0), x.shape[0])
-            tile_end = min(max(index_type(cu[tile_seq + 1]), tile_start), x.shape[0])
+            tile_start = index_type(min(max(index_type(cu[tile_seq]), 0), x.shape[0]))
+            tile_end = index_type(min(max(index_type(cu[tile_seq + 1]), tile_start), x.shape[0]))
             bounds[0] = tile_start
             bounds[1] = tile_end
         cute.arch.cp_async_wait_group(0)
