@@ -168,15 +168,17 @@ def _live_graph(torch):
 
 
 def test_eng11_cga_pin_is_a_typed_decline_and_its_sibling_runs(monkeypatch):
-    """On an armed backend an explicit pin of the withheld configuration is a typed decline; engine 11 at TILE_CGA_M=0
-    runs the same graph right."""
+    """Below ENG11_CGA_HANG_FIXED_IN the guard arms on the live graph and an explicit pin of the withheld configuration is
+    a typed decline; engine 11 at TILE_CGA_M=0 runs the same graph right."""
     torch = _native_device()
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     graph, pack, o, reference = _live_graph(torch)
-    if graph._backend_plan_guard()(_ENGINE, _BAD) is None:
-        pytest.skip(f"the engine 11 cluster plan guard is not armed on cuDNN {cudnn.backend_version()}")
-    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="TILE_CGA_M=1"):
-        graph.create_execution_plan(_ENGINE, _BAD)
+    fixed_in = guard.ENG11_CGA_HANG_FIXED_IN
+    armed = fixed_in is None or cudnn.backend_version() < fixed_in
+    assert (graph._backend_plan_guard()(_ENGINE, _BAD) is not None) == armed
+    if armed:
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="TILE_CGA_M=1"):
+            graph.create_execution_plan(_ENGINE, _BAD)
     graph, pack, o, reference = _live_graph(torch)
     try:
         graph.create_execution_plan(_ENGINE, _GOOD)
