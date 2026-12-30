@@ -15,7 +15,7 @@ import pytest
 import torch
 import cudnn
 
-from cudnn.conv.frost.checks import BLOCK_SCALE_CUTEDSL_MIN_VERSION, DENSE_CUTEDSL_MIN_VERSION
+from cudnn.conv.frost.checks import BLOCK_SCALE_CUTEDSL_MIN_VERSION, DENSE_CUTEDSL_MIN_VERSION, _sm107_dense_compiler_error
 from cudnn.frost.buffers import cutedsl_requirement_error
 from cudnn.frost.device import DENSE_FPROP_TARGETS
 
@@ -52,13 +52,18 @@ requires_frost_conv_sm = pytest.mark.skipif(
 )
 
 
-requires_dense_frost_conv_sm = pytest.mark.skipif(
-    _SM is None or divmod(_SM, 10) not in DENSE_FPROP_TARGETS,
-    reason="dense Frost Conv requires SM100, SM103, or SM107, have " + ("no CUDA device" if _SM is None else f"sm_{_SM}"),
-)
+def _dense_fprop_skip_reason(sm):
+    if sm is None or divmod(sm, 10) not in DENSE_FPROP_TARGETS:
+        return "dense Frost Conv requires SM100, SM103, or SM107, have " + ("no CUDA device" if sm is None else f"sm_{sm}")
+    if sm == 107:
+        error = cutedsl_requirement_error("Frost dense convolution tests", DENSE_CUTEDSL_MIN_VERSION, require_installed=True)
+        return error or _sm107_dense_compiler_error()
+    return None
 
 
-requires_sm107 = pytest.mark.skipif(_SM != 107, reason="qualifies dense Frost Conv on SM107")
+_dense_skip = _dense_fprop_skip_reason(_SM)
+requires_dense_frost_conv_sm = pytest.mark.skipif(_dense_skip is not None, reason=_dense_skip or "supported dense Frost Conv device")
+requires_sm107 = pytest.mark.skipif(_SM != 107 or _dense_skip is not None, reason=_dense_skip or "qualifies dense Frost Conv on SM107")
 
 
 def _requires_cutedsl(what: str, minimum_version: tuple[int, int]):

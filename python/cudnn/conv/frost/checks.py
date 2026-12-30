@@ -19,19 +19,26 @@ def _check_sm100():
         raise NotImplementedError(f"frost_conv requires SM100 or SM103, but found SM{cc[0]}{cc[1]}")
 
 
+def _sm107_dense_compiler_error() -> str | None:
+    # The family target works with the CUDA 12.9 compiler, before native SM107 support.
+    target = device.DENSE_FPROP_TARGETS[(10, 7)]
+    if not buffers._cutedsl_has_target(target):
+        return f"frost_conv dense convolution on SM107 requires CuTe DSL support for {target}"
+    compiler = buffers.cutedsl_compiler_version()
+    if compiler is None or compiler < (12, 9):
+        return "frost_conv dense convolution on SM107 requires a CuTe DSL compiler with CUDA 12.9 or newer"
+    return None
+
+
 def _check_dense_fprop_sm() -> tuple[int, int]:
     cc = device.compute_capability(device.current_device())
     if cc not in device.DENSE_FPROP_TARGETS:
         supported = ", ".join(f"SM{major}{minor}" for major, minor in device.DENSE_FPROP_TARGETS)
         raise NotImplementedError(f"frost_conv dense convolution supports {supported}, but found SM{cc[0]}{cc[1]}")
     if cc == (10, 7):
-        # The family target works with the CUDA 12.9 compiler, before native SM107 support.
-        target = device.DENSE_FPROP_TARGETS[cc]
-        if not buffers._cutedsl_has_target(target):
-            raise NotImplementedError(f"frost_conv dense convolution on SM107 requires CuTe DSL support for {target}")
-        compiler = buffers.cutedsl_compiler_version()
-        if compiler is None or compiler < (12, 9):
-            raise NotImplementedError("frost_conv dense convolution on SM107 requires a CuTe DSL compiler with CUDA 12.9 or newer")
+        error = _sm107_dense_compiler_error()
+        if error is not None:
+            raise NotImplementedError(error)
     return cc
 
 

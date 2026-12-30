@@ -20,7 +20,7 @@ _ATOL = 2.0e-2
 _RTOL = 2.0e-2
 
 
-pytestmark = [pytest.mark.L1, requires_dense_cutedsl]
+pytestmark = requires_dense_cutedsl
 
 
 def _canonical_channels_last(tensor: torch.Tensor) -> torch.Tensor:
@@ -61,6 +61,7 @@ def test_epilogue_cases_match_the_engine_contract() -> None:
     assert {case.mode for case in EPILOGUE_CASES} == set(SUPPORTED_UNARY_EPILOGUES) == set(TEMPLATE_UNARY_EPILOGUES)
 
 
+@pytest.mark.L1
 @requires_dense_frost_conv_sm
 def test_plain_conv_does_not_require_a_float_intermediate() -> None:
     image_gpu, weight_gpu = _make_operands("signed")
@@ -83,6 +84,7 @@ def test_plain_conv_does_not_require_a_float_intermediate() -> None:
     FrostConvFpropEngine().check_support(graph)
 
 
+@pytest.mark.L1
 @requires_dense_frost_conv_sm
 @pytest.mark.parametrize(
     "intermediate_dtype,compute_dtype,error",
@@ -118,6 +120,7 @@ def test_frost_conv_rejects_unsupported_precision_contracts(intermediate_dtype, 
         FrostConvFpropEngine().check_support(graph)
 
 
+@pytest.mark.L1
 @requires_dense_frost_conv_sm
 @pytest.mark.parametrize("case", EPILOGUE_CASES, ids=lambda case: case.name)
 def test_frost_conv_supported_unary_epilogues(monkeypatch, case: EpilogueCase) -> None:

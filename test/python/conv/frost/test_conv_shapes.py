@@ -121,7 +121,7 @@ _SHAPE_CASES = (
 ) + _geometry_cases()
 
 
-pytestmark = [pytest.mark.L1, requires_dense_cutedsl]
+pytestmark = requires_dense_cutedsl
 
 
 def _output_spatial(case: ConvCase) -> tuple[int, int, int]:
@@ -159,6 +159,7 @@ def test_shape_cases_obey_frost_alignment_and_geometry_contract() -> None:
         assert {case.dilation[axis] for case in _geometry_cases()} == set(range(1, 9))
 
 
+@pytest.mark.L1
 @requires_dense_frost_conv_sm
 @pytest.mark.parametrize("case", _SHAPE_CASES, ids=lambda case: case.name)
 def test_frost_conv_supported_shapes_and_geometry(monkeypatch, case: ConvCase) -> None:
@@ -213,6 +214,7 @@ def test_frost_conv_supported_shapes_and_geometry(monkeypatch, case: ConvCase) -
     torch.testing.assert_close(output_gpu.float(), expected, atol=2 * epsilon, rtol=2 * epsilon)
 
 
+@pytest.mark.L1
 @requires_dense_frost_conv_sm
 @pytest.mark.parametrize(
     "dtype,channels,multiple",
@@ -238,6 +240,7 @@ def test_frost_conv_rejects_narrow_channel_rows(dtype, channels: int, multiple: 
         FrostConvFpropEngine().check_support(graph)
 
 
+@pytest.mark.L1
 @requires_dense_frost_conv_sm
 @pytest.mark.parametrize("axis", range(3), ids=["depth", "height", "width"])
 def test_frost_conv_rejects_filter_offset_32(monkeypatch, axis):
