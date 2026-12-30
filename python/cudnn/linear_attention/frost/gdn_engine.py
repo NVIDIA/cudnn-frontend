@@ -86,7 +86,13 @@ def build_gdn(graph):
         # Hopper: the sm90 kernel (frost/hopper), the same plan and workspace contract as the Blackwell one
         from .hopper.gdn_plan import build_gdn_sm90
 
-        return build_gdn_sm90(graph)
+        return build_gdn_sm90(
+            graph,
+            multiprocessor_count=multiprocessor_count,
+            compute_capability=compute_capability,
+            level_plan_refusal=level_plan_refusal,
+            output_first_refusal=output_first_refusal,
+        )
     from .kernel import gdn_prefill_f16 as kernel_module
 
     return CompiledGdn(node, kernel_module)
@@ -163,7 +169,7 @@ class GdnFrostEngine(BaseEngine):
         if current_sm() == SM90:
             from .hopper.gdn_plan import check_support_sm90
 
-            check_support_sm90("GdnFrostEngine", graph, facts)
+            check_support_sm90("GdnFrostEngine", graph, facts, gdn_support_gates=gdn_support_gates)
             return
         frost_la_gate("GdnFrostEngine", facts, "GDN")
         if facts.d_qk not in (64, 128):

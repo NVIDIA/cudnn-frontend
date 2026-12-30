@@ -49,7 +49,14 @@ GB = ("g", "beta")  # read one element at a time through launch-value strides: a
 TMA_PORTS = frozenset({"q", "k", "v", "O", "state_checkpoints", "initial_state", "final_state"})
 
 
-def build_gdn_sm90(graph):
+def build_gdn_sm90(
+    graph,
+    *,
+    multiprocessor_count,
+    compute_capability,
+    level_plan_refusal,
+    output_first_refusal,
+):
     """Import the kernel module and wrap the single node; cute.compile is cached inside the kernel modules per static
     config and runs on first execute, when the real buffers are known."""
     nodes = list(graph.nodes)
@@ -57,7 +64,15 @@ def build_gdn_sm90(graph):
         raise ValueError("build_gdn_sm90: graph does not contain exactly one GDN node")
     from .kernel import gdn_prefill_sm90 as kernel_module
 
-    return CompiledGdn(nodes[0], kernel_module, graph._facts_for(analyze))
+    return CompiledGdn(
+        nodes[0],
+        kernel_module,
+        graph._facts_for(analyze),
+        multiprocessor_count=multiprocessor_count,
+        compute_capability=compute_capability,
+        level_plan_refusal=level_plan_refusal,
+        output_first_refusal=output_first_refusal,
+    )
 
 
 def hopper_la_gate(engine: str, facts, op: str) -> None:
@@ -88,12 +103,10 @@ def hopper_la_gate(engine: str, facts, op: str) -> None:
         raise NotImplementedError(f"{engine}: 'cu_seqlens' must be int32, got {facts.cu_dtype}")
 
 
-def gdn_support_gates_sm90(engine: str, facts) -> None:
+def gdn_support_gates_sm90(engine: str, facts, *, gdn_support_gates) -> None:
     """FROST's GDN gates (``frost/gdn_engine.py``, ``gdn_support_gates``), then what the sm90 kernel does not serve: the
     context buffer and composed summaries / state, rows after each block, 16-bit / fp8 states or fp8 checkpoints, and
     int64 state_indices."""
-    from ..gdn_engine import gdn_support_gates
-
     gdn_support_gates(engine, facts)
     if facts.has_composed_summaries or facts.has_composed_state or facts.output_context or facts.input_context:
         raise NotImplementedError(f"{engine}: on SM90, context-parallel summaries, composed state and the context buffer are not served")
@@ -122,7 +135,7 @@ def gdn_support_gates_sm90(engine: str, facts) -> None:
     # cluster P split are bitwise neutral.
 
 
-def check_support_sm90(engine: str, graph, facts) -> None:
+def check_support_sm90(engine: str, graph, facts, *, gdn_support_gates) -> None:
     """``GdnFrostEngine.check_support`` on SM90: what the sm90 kernel serves (head dim 128, bf16, forward)."""
     hopper_la_gate(engine, facts, "GDN")
     if facts.d_qk != HEAD_DIM:
@@ -142,7 +155,7 @@ def check_support_sm90(engine: str, graph, facts) -> None:
     reason = declared_layout_reason(node, engine, skip=QKV)
     if reason is not None:
         raise NotImplementedError(reason)
-    gdn_support_gates_sm90(engine, facts)
+    gdn_support_gates_sm90(engine, facts, gdn_support_gates=gdn_support_gates)
 
 
 class CompiledGdn:
@@ -155,7 +168,17 @@ class CompiledGdn:
 
     tma_ports = TMA_PORTS
 
-    def __init__(self, node, kernel_module, facts):
+    def __init__(
+        self,
+        node,
+        kernel_module,
+        facts,
+        *,
+        multiprocessor_count,
+        compute_capability,
+        level_plan_refusal,
+        output_first_refusal,
+    ):
         self.kernel_module = kernel_module
         self.plan_name = "GdnFrostEngine (GDN, sm90)"
         self.device = current_device()
@@ -178,11 +201,10 @@ class CompiledGdn:
         self.state_pool = bool(facts.has_state_indices)
         # state checkpoints are written by the uncut kernel's state chain (no context-parallel split)
         self.checkpoint_every = int(facts.checkpoint_every_n_tokens or 0)
-        from .. import gdn_engine
         from ..common.piece_chain import DV_SPLIT_TILES, chain_group_pays, chain_pays, choose_pieces, is_dv_split, ragged_pieces
         from ..common.tail import choose_tail
 
-        self.num_sm = gdn_engine.multiprocessor_count(self.device)
+        self.num_sm = multiprocessor_count(self.device)
         self.b_t = kernel_module.BT
         self.batch_invariant = bool(node.params.get("batch_invariant", False))
         self.overwrite_initial_state = bool(node.params.get("overwrite_initial_state", False))
@@ -258,8 +280,8 @@ class CompiledGdn:
             and node.inputs["initial_state"].get_data_type().name == "FLOAT"
         )
         folded_seed = "preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs
-        compute_capability = gdn_engine.compute_capability(self.device)
-        self.level_refusal = gdn_engine.level_plan_refusal(
+        device_compute_capability = compute_capability(self.device)
+        self.level_refusal = level_plan_refusal(
             planner_kernel,
             LevelFacts(
                 io_name=self.io_name,
@@ -271,7 +293,7 @@ class CompiledGdn:
                 rows=q_rows,
                 b_t=self.b_t,
                 num_sm=self.num_sm,
-                compute_capability=compute_capability,
+                compute_capability=device_compute_capability,
                 expand_num=expand_num,
                 scheme=scheme,
                 batch_invariant=self.batch_invariant,
@@ -286,9 +308,9 @@ class CompiledGdn:
         self.level_plan = self.level_refusal is None
         if self.level_plan:
             self.tail = None
-        self.output_first_refusal = gdn_engine.output_first_refusal(
+        self.output_first_refusal = output_first_refusal(
             OutputFirstFacts(
-                compute_capability=compute_capability,
+                compute_capability=device_compute_capability,
                 num_seqs=N,
                 rows=q_rows,
                 scheme=scheme,
