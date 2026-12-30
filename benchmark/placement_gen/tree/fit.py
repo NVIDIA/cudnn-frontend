@@ -15,10 +15,16 @@ when the verdict matches develop's) over the per-cell best; pass = non-inferiori
 net time >= 0, worst <= max(develop's worst on the same cells, 1.5). Changed cells are reported, not gated.
 --emit prints the TABLE entries for both dtypes of every pool, and refuses unless the gate and the bar pass.
 --envelope gives graphs outside THD Q at groups 3-16 no verdict (leaf None): the hand rules keep them.
+--score RULES scores frozen rules (a rules.json this tool wrote) on --holdout / --arm without fitting.
+Each record's class is recomputed from its cell's facts and must equal the key it was recorded under. A record whose
+legs report non-finite or non-positive times, or no O comparison, is refused; so is a pool with no train or no holdout
+cells, and an --arm that yields no cells or reaches a pool without a tree.
 Usage: fit.py <part cc> <out dir> --train <jsonl...> --holdout <jsonl...> [--arm <jsonl...>] [--skip-phase mtp] [--envelope] [--emit STUDY]
+       fit.py <part cc> <out dir> --score RULES --holdout <jsonl...> [--arm <jsonl...>] [--skip-phase mtp]
 """
 
 import argparse
+import ast
 import collections
 import hashlib
 import json
@@ -35,13 +41,14 @@ import cells as C  # noqa: E402
 from cudnn.sdpa import placement_table as pt  # noqa: E402
 
 LEAVES = 16
+ROW = "sdpa_fwd_prefill_sm100"
 SMS = {(10, 0): 148, (10, 3): 152}
 NAMES = sorted(k for k in pt.FEATURES if k != "kvw")
 
 
-def pool_key(cls):
-    k = eval(cls)  # a class_key repr: tuples, strings, ints, bools
-    return repr(k[:2] + ("*",) + k[3:])
+def pool_key(key):
+    """The class key with the dtype merged, as the repr rules.json keys pools by."""
+    return repr(tuple(key[:2]) + ("*",) + tuple(key[3:]))
 
 
 def load(paths, cc):
@@ -52,14 +59,20 @@ def load(paths, cc):
             ms = r.get("ms") or {}
             if not {"frost", "be0", "auto"} <= set(ms):
                 continue
-            omax = r.get("omax") or 1.0
-            if any(v > 0.05 * omax for v in r.get("odiff", {}).values()):
-                continue
+            omax, odiff = r.get("omax"), r.get("odiff") or {}
+            legs = {k: ms[k] for k in ("frost", "be0", "auto")}
+            if not (all(math.isfinite(v) and v > 0 for v in legs.values()) and omax is not None and math.isfinite(omax) and set(legs) <= set(odiff)):
+                raise SystemExit(f"{p}: record {r.get('idx')} has invalid timings or no O comparison")
+            if not all(math.isfinite(odiff[k]) for k in legs):
+                raise SystemExit(f"{p}: record {r.get('idx')} has a non-finite O difference on a scored leg")
+            if any(odiff[k] > 0.05 * (omax or 1.0) for k in legs):
+                continue  # two legs disagree on O: not a timing of the same function
             c = r["cell"]
             f = C.facts(c, cc, SMS[cc])
-            rows.append(
-                dict(cell=c, cls=c["cls"], us={k: v * 1e3 for k, v in ms.items()}, x={n: float(pt.FEATURES[n](f)) for n in NAMES}, plan=r.get("plan", {}))
-            )
+            key = pt.class_key(ROW, f)
+            if key != ast.literal_eval(c["cls"]):
+                raise SystemExit(f"{p}: record {r.get('idx')} was recorded as {c['cls']}, its facts now key {key}")
+            rows.append(dict(cell=c, key=key, us={k: v * 1e3 for k, v in legs.items()}, x={n: float(pt.FEATURES[n](f)) for n in NAMES}, plan=r.get("plan", {})))
     rows.sort(key=lambda r: json.dumps(r["cell"], sort_keys=True))
     return rows
 
@@ -149,7 +162,7 @@ def in_envelope(tree):
 def emit(trees, study):
     lines = []
     for k, tree in sorted(trees.items()):
-        key = eval(k)
+        key = ast.literal_eval(k)
         for dt in ("bf16", "f16"):
             entry = (
                 f'Entry("{"always" if tree else "never"}", None, "{study}")'
@@ -164,7 +177,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cc")
     ap.add_argument("out")
-    ap.add_argument("--train", nargs="+", required=True)
+    ap.add_argument("--train", nargs="+", default=[])
+    ap.add_argument("--score", metavar="RULES", help="score these frozen rules; no fit")
     ap.add_argument("--holdout", nargs="+", required=True)
     ap.add_argument("--arm", nargs="*", default=[], help="holdout cells timed on another supported backend version")
     ap.add_argument("--skip-phase", nargs="*", default=[], help="phases left to the hand rules")
@@ -175,16 +189,36 @@ def main():
     os.makedirs(a.out, exist_ok=True)
 
     def pooled(paths):
-        rows = [r for r in load(paths, cc) if eval(r["cls"])[4] not in a.skip_phase]
+        rows = [r for r in load(paths, cc) if r["key"][4] not in a.skip_phase]
         for r in rows:
-            r["cls"] = pool_key(r["cls"])
+            r["cls"] = pool_key(r["key"])
         return rows
 
     train, hold, arm = pooled(a.train), pooled(a.holdout), pooled(a.arm)
+    if a.arm and not arm:
+        sys.exit("--arm yielded no cells")
+    if a.score:
+        rules = json.load(open(a.score))
+        if rules["features"] != NAMES:
+            sys.exit(f"{a.score}: features {rules['features']} differ from FEATURES {NAMES}")
+        trees = rules["trees"]
+        missing = sorted({r["cls"] for r in hold + arm} - set(trees))
+        if missing:
+            sys.exit(f"pools without a tree: {missing}")
+        summary = dict(part=cc, rules=a.score, holdout=score(hold, trees))
+        if arm:
+            summary["arm"] = score(arm, trees)
+        summary["pass"] = summary["holdout"]["non_inferior"] and summary.get("arm", {}).get("non_inferior", True)
+        json.dump(summary, open(os.path.join(a.out, "score.json"), "w"), indent=1, default=str)
+        print(json.dumps(summary, indent=1, default=str))
+        return
     by = collections.defaultdict(lambda: ([], []))
     for i, rows in enumerate((train, hold)):
         for r in rows:
             by[r["cls"]][i].append(r)
+    empty = sorted(k for k, (tr, ho) in by.items() if not tr or not ho)
+    if empty:
+        sys.exit(f"pools with no train or no holdout cells: {empty}")
     trees, trees_b, report = {}, {}, {}
     scope = in_envelope if a.envelope else (lambda t: t)
     for k in sorted(by):
@@ -207,7 +241,10 @@ def main():
         holdout_seed1=score(hold, trees_b),
     )
     if arm:
-        summary["arm"] = score([r for r in arm if r["cls"] in trees], trees)
+        missing = sorted({r["cls"] for r in arm} - set(trees))
+        if missing:
+            sys.exit(f"--arm reaches pools without a tree: {missing}")
+        summary["arm"] = score(arm, trees)
     summary["pass"] = summary["gate"] and summary["holdout"]["non_inferior"] and summary.get("arm", {}).get("non_inferior", True)
     blob = json.dumps(dict(features=NAMES, trees=trees), sort_keys=True, indent=1)
     open(os.path.join(a.out, "rules.json"), "w").write(blob)

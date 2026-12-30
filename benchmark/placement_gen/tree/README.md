@@ -38,6 +38,12 @@ Time on a full-power board (record `power.limit`). Bounded cells near 2^31 query
   worst <= max(default's worst, 1.5). Changed cells are printed and not gated. `--arm` scores the same holdout timed on
   another supported backend (9.24) under the same bar.
 
+Then freeze `rules.json` (record its sha256), draw a fresh holdout no earlier step read, time it on 9.24 and the latest
+backend, and score the frozen rules on each tier: `fit.py 10.0 out --score rules.json --holdout fresh.jsonl --skip-phase mtp`.
+Every tier must pass the bar above; a part that fails keeps its hand rules. `fit.py` checks that each record's class,
+recomputed from the cell's facts, is the key it was recorded under, and refuses invalid timings, empty pools and an empty
+`--arm`.
+
 Paste the emitted block into `TABLE` under a comment naming the study, part, cuDNN version and cell counts, replacing the
 study's previous entries for that part. The holdout is read once; on a failure, pool it into train and draw a fresh
 holdout at new head counts.
