@@ -1027,3 +1027,194 @@ def test_dense_plan_launch_abi_matches_compile_factory_across_all_variants(monke
             assert launch_trailing == ()
     finally:
         sm100_conv_fprop._compile_cached.cache_clear()
+
+
+@pytest.mark.parametrize("with_scale_residual", [False, True], ids=["plain", "scale-residual"])
+def test_dense_declines_override_enabled_graphs_at_support_and_build(monkeypatch, with_scale_residual):
+    graph = cudnn.pygraph(
+        io_data_type=cudnn.data_type.BFLOAT16,
+        intermediate_data_type=cudnn.data_type.FLOAT,
+        compute_data_type=cudnn.data_type.FLOAT,
+        is_override_shape_enabled=True,
+    )
+    x = graph.tensor(dim=_X_SHAPE, stride=_channels_last_3d_stride(_X_SHAPE), data_type=cudnn.data_type.BFLOAT16, name="X")
+    w = graph.tensor(dim=_W_SHAPE, stride=_channels_last_3d_stride(_W_SHAPE), data_type=cudnn.data_type.BFLOAT16, name="W")
+    current = graph.conv_fprop(x, w, pre_padding=(0, 1, 1), post_padding=(0, 1, 1), stride=(1, 1, 1), dilation=(1, 1, 1), name="conv")
+    if with_scale_residual:
+        alpha = _make_scalar(graph, "runtime_param")
+        beta = _make_scalar(graph, "runtime_param")
+        c = graph.tensor(dim=_Y_SHAPE, stride=_channels_last_3d_stride(_Y_SHAPE), data_type=cudnn.data_type.BFLOAT16, name="C")
+        current = graph.add(graph.mul(current, alpha), graph.mul(c, beta))
+    _finalize_output(current, shape=_Y_SHAPE, dtype=cudnn.data_type.BFLOAT16)
+    _infer(graph)
+
+    engine = FrostConvFpropEngine()
+    with pytest.raises(NotImplementedError, match="override"):
+        engine.check_support(graph)
+    with pytest.raises(NotImplementedError, match="override"):
+        engine.build_plan(graph, PlanConfig(0))
+
+
+@pytest.mark.parametrize("with_scale_residual", [False, True], ids=["plain", "scale-residual"])
+def test_dense_enforces_im2col_filter_offset_limit(with_scale_residual):
+    # X=(1,64,1,5,37), W=(64,64,1,1,33), pad=(0,0,16)/(0,0,16): filter-window corners are (-16, -16)
+    # (legal for _check_3d_conv_geometry), but final tap offset (33 - 1) * 1 = 32 exceeds 5-bit im2col limit 31.
+    alpha_op = "mul" if with_scale_residual else None
+    residual_op = "mul" if with_scale_residual else None
+    bad_graph, _ = _build_scale_residual_graph(
+        alpha_op=alpha_op,
+        residual_op=residual_op,
+        x_shape=(1, 64, 1, 5, 37),
+        w_shape=(64, 64, 1, 1, 33),
+        y_shape=(1, 64, 1, 5, 37),
+        pre_padding=(0, 0, 16),
+        post_padding=(0, 0, 16),
+    )
+    _infer(bad_graph)
+    with pytest.raises(NotImplementedError, match="dilated filter offsets"):
+        FrostConvFpropEngine().check_support(bad_graph)
+
+    # Dilated filter tap exceeding 31 also declines: (17 - 1) * 2 = 32.
+    dil_graph, _, _, acc, out_dtype, y_shape = _dense_graph(
+        x_shape=(1, 64, 1, 5, 37),
+        w_shape=(64, 64, 1, 1, 17),
+        y_shape=(1, 64, 1, 5, 37),
+        pre_padding=(0, 0, 16),
+        post_padding=(0, 0, 16),
+        dilation=(1, 1, 2),
+    )
+    _finalize_output(acc, shape=y_shape, dtype=out_dtype)
+    _infer(dil_graph)
+    with pytest.raises(NotImplementedError, match="dilated filter offsets"):
+        FrostConvFpropEngine().check_support(dil_graph)
+
+    # Exact 5-bit boundary (32 - 1) * 1 = 31 with legal corners (-16, -16) is admitted.
+    ok_graph, _ = _build_scale_residual_graph(
+        alpha_op=alpha_op,
+        residual_op=residual_op,
+        x_shape=(1, 64, 1, 5, 37),
+        w_shape=(64, 64, 1, 1, 32),
+        y_shape=(1, 64, 1, 5, 37),
+        pre_padding=(0, 0, 16),
+        post_padding=(0, 0, 15),
+    )
+    _infer(ok_graph)
+    FrostConvFpropEngine().check_support(ok_graph)
+
+
+def test_torch_dtype_declaration_matches_raw_pointer_bindings(monkeypatch):
+    import ctypes
+    import torch
+    from cudnn.conv.frost.fprop_engine import _Sm100FrostConvFpropPlan
+    from cudnn.conv.frost.graph_analyzer import analyze_fprop
+    from cudnn.engines.base import ExecutionContext
+
+    graph, refs = _build_scale_residual_graph(alpha_form="explicit", beta_form="explicit")
+    refs["residual"].set_data_type(torch.bfloat16)
+    _infer(graph)
+    FrostConvFpropEngine().check_support(graph)
+
+    analysis = analyze_fprop(graph)
+    plan = _Sm100FrostConvFpropPlan(
+        compiled=object(),
+        tensors=(analysis.image, analysis.weight, analysis.output),
+        device=0,
+        conv_params=((0, 1, 1), (0, 1, 1), (1, 1, 1), (1, 1, 1)),
+        alpha_scale=analysis.alpha_scale,
+        beta_residual=analysis.beta_residual,
+        context=analysis.context,
+    )
+    monkeypatch.setattr(fprop_engine, "current_device", lambda: 0)
+    monkeypatch.setattr(fprop_engine, "pointer_device", lambda ptr: 0)
+    monkeypatch.setattr(cudnn.frost.device, "current_device", lambda: 0)
+
+    alpha_cpu = torch.tensor([1.25], dtype=torch.float32)
+    beta_cpu = torch.tensor([-0.5], dtype=torch.float32)
+    x_ptr, w_ptr, y_ptr, c_ptr = 0x1000000, 0x2000000, 0x3000000, 0x4000000
+    uid_map = {
+        refs["x"].uid: x_ptr,
+        refs["w"].uid: w_ptr,
+        refs["y"].uid: y_ptr,
+        refs["residual"].uid: c_ptr,
+        refs["alpha"].uid: alpha_cpu,
+        refs["beta"].uid: beta_cpu,
+    }
+    ctx = ExecutionContext(stream=0)
+
+    # Mapping normalization with raw integer device address for torch-dtype-declared residual C.
+    pack_map = graph._normalize(uid_map, None)
+    assert pack_map is not None
+    c_op = pack_map.operand(pack_map.index_of(refs["residual"].uid))
+    assert c_op.dtype == "bfloat16"
+    operands, _, alpha_v, beta_v, _ = plan._validate_execution(pack_map, ctx)
+    assert operands[3].dtype == "bfloat16" and float(alpha_v) == 1.25 and float(beta_v) == -0.5
+
+    # Ordered normalization with raw integer device address for torch-dtype-declared residual C.
+    uids = [refs["x"].uid, refs["w"].uid, refs["y"].uid, refs["residual"].uid, refs["alpha"].uid, refs["beta"].uid]
+    bufs = [x_ptr, w_ptr, y_ptr, c_ptr, alpha_cpu, beta_cpu]
+    pack_ord = graph._normalize_ordered(bufs, uids, None)
+    operands_ord, _, alpha_ord, beta_ord, _ = plan._validate_execution(pack_ord, ctx)
+    assert operands_ord[3].dtype == "bfloat16" and float(alpha_ord) == 1.25 and float(beta_ord) == -0.5
+    assert ctypes.c_float(float(beta_ord)).value == -0.5
+
+
+def test_dense_plan_prepares_slot_indices_per_uid_order_and_reuses_checked_pointers(monkeypatch):
+    import ctypes
+    from cudnn.engines.base import ExecutionContext, VariantPack
+
+    plan, refs = _make_dense_validation_plan(monkeypatch, workspace_bytes=384)
+    alpha_buf, beta_buf = ctypes.c_float(1.5), ctypes.c_float(-0.25)
+    ws_obj = type("Ws", (), {"__dlpack_device__": lambda self: (2, 0)})()
+    ctx = ExecutionContext(stream=0, workspace=ws_obj)
+
+    # Two fresh packs with the same UID ordering prepare slot indices once without building VariantPack._index_of.
+    pack1 = _make_dense_validation_pack(
+        plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, ptrs=(0x1000000, 0x2000000, 0x3000000, 0x4000000), workspace_ptr=0x5000000
+    )
+    pack2 = _make_dense_validation_pack(
+        plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, ptrs=(0x1100000, 0x2100000, 0x3100000, 0x4100000), workspace_ptr=0x5100000
+    )
+    plan._validate_execution(pack1, ctx)
+    first_prepared = plan._prepared_slots
+    assert pack1._index_of is None
+    assert first_prepared is not None
+
+    plan._validate_execution(pack2, ctx)
+    assert pack2._index_of is None
+    assert plan._prepared_slots is first_prepared
+
+    # A pack with a different UID ordering refreshes prepared slot indices cleanly.
+    rev_uids = tuple(reversed(pack1.uids))
+    rev_native = cudnn._pybind_module.VariantPackNative(len(rev_uids))
+    alpha_buf2, beta_buf2 = ctypes.c_float(3.25), ctypes.c_float(0.75)
+    rev_native.set_operand(0, ctypes.addressof(beta_buf2), (1,), (1,), 2, 32, 1, 4, 1, 0)
+    rev_native.set_operand(1, ctypes.addressof(alpha_buf2), (1,), (1,), 2, 32, 1, 4, 1, 0)
+    rev_ptrs = (0x4200000, 0x3200000, 0x2200000, 0x1200000)  # C, Y, W, X in reversed order
+    for rev_i, orig_i in enumerate((3, 2, 1, 0)):
+        rev_native.set_operand(2 + rev_i, rev_ptrs[rev_i], plan._shapes[orig_i], plan._strides[orig_i], 4, 16, 1, plan._nbytes[orig_i], 2, 0)
+    rev_pack = VariantPack(rev_uids, rev_native, workspace_ptr=0x5200000, workspace_bytes=384)
+    _, _, alpha_v, beta_v, _ = plan._validate_execution(rev_pack, ctx)
+    assert rev_pack._index_of is None
+    assert plan._prepared_slots is not first_prepared
+    assert float(alpha_v) == 3.25 and float(beta_v) == 0.75
+
+    # Overlap and workspace checks reuse native.pointer() from the first loop instead of re-fetching operand.data_ptr().
+    orig_operands = VariantPack.operands
+
+    class _NoDataPtrView:
+        def __init__(self, inner):
+            self.shape = inner.shape
+            self.dtype = inner.dtype
+            self._inner = inner
+
+        def stride(self):
+            return self._inner.stride()
+
+        def data_ptr(self):
+            raise AssertionError("operand.data_ptr() must not be re-fetched when native is present")
+
+    monkeypatch.setattr(VariantPack, "operands", lambda self, idx: [_NoDataPtrView(op) for op in orig_operands(self, idx)])
+    pack3 = _make_dense_validation_pack(
+        plan, refs, alpha_buf=alpha_buf, beta_buf=beta_buf, ptrs=(0x1000000, 0x2000000, 0x3000000, 0x4000000), workspace_ptr=0x5000000
+    )
+    plan._validate_execution(pack3, ctx)

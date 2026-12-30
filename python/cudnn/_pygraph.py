@@ -3083,6 +3083,15 @@ class pygraph:
         workspace_ptr, workspace_bytes = self._workspace_extent(workspace)
         return VariantPack(tuple(order), native, workspace_ptr, workspace_bytes, tuple(from_graph), tuple(indices) if override_uids else ())
 
+    def _declared_data_type(self, declared: Tensor):
+        """Canonical cuDNN enum for a declared tensor, matching get_data_type()."""
+        dt = declared.get_data_type() if hasattr(declared, "get_data_type") else declared.data_type
+        if dt is None:
+            dt = self._context.intermediate_data_type if declared.is_virtual else self._context.io_data_type
+        if dt is not None and type(dt).__module__ == "torch":
+            dt = _torch_to_cudnn_data_type(dt)
+        return dt
+
     def _declared_layout(self, order: List[int]):
         """The storage-slot geometry each slot of ``order`` was declared with,
         built once per graph: the declaration is fixed once the graph is, and
@@ -3096,17 +3105,18 @@ class pygraph:
                 declared = self._tensor_by_uid.get(uid)
                 if declared is None:
                     continue
-                storage = storage_geometry(declared.dim, declared.stride, declared.data_type) if declared.dim else None
+                declared_dt = self._declared_data_type(declared)
+                storage = storage_geometry(declared.dim, declared.stride, declared_dt) if declared.dim else None
                 if storage is None:
-                    layout.set_dtype(i, *_dlpack_code_bits(declared.data_type), _dlpack_lanes(declared.data_type))  # overrides still speak its dtype
+                    layout.set_dtype(i, *_dlpack_code_bits(declared_dt), _dlpack_lanes(declared_dt))  # overrides still speak its dtype
                     continue
                 layout.set(
                     i,
                     list(storage[0]),
                     list(storage[1]),
-                    storage_slot_bytes(declared.data_type) or 0,
-                    *_dlpack_code_bits(declared.data_type),
-                    _dlpack_lanes(declared.data_type),
+                    storage_slot_bytes(declared_dt) or 0,
+                    *_dlpack_code_bits(declared_dt),
+                    _dlpack_lanes(declared_dt),
                     declared.get_reordering_type() == _pybind_module.tensor_reordering.F8_128x4,
                 )
             self._declared_layout_native = layout
@@ -3147,11 +3157,12 @@ class pygraph:
             declared = self._tensor_by_uid.get(uid)
             if declared is None or not declared.dim:
                 return data, Tensor(uid=uid), _UNKNOWN_DEVICE, None
+            declared_dt = self._declared_data_type(declared)
             # The slot speaks storage slots (fp4: two elements per slot), like
             # every other description in the pack.
-            storage = storage_geometry(declared.dim, declared.stride, declared.data_type)
+            storage = storage_geometry(declared.dim, declared.stride, declared_dt)
             dim, stride = storage if storage is not None else (tuple(declared.dim), tuple(declared.stride))
-            return data, describing_tensor(uid, tuple(dim), tuple(stride), declared.data_type), _UNKNOWN_DEVICE, None
+            return data, describing_tensor(uid, tuple(dim), tuple(stride), declared_dt), _UNKNOWN_DEVICE, None
         dim = getattr(data, "shape", None)
 
         # torch: pointer from data_ptr(), strides from stride() in ELEMENTS

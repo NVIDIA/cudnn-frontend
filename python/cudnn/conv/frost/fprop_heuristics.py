@@ -65,6 +65,7 @@ def propose(kind: str, facts: FpropGraph | Conv2dAnalysis, offered: dict[str, in
     # no demonstrated complete-operation speed advantage. Explicit selection and
     # OPENSOURCE still expose this plan. Preserve the existing preference for
     # channels that fill whole mainloop tiles.
-    channel_tile = _CHANNEL_TILE.get(facts.image.data_type)
+    image_dt = facts.image.get_data_type() if hasattr(facts.image, "get_data_type") else facts.image.data_type
+    channel_tile = _CHANNEL_TILE.get(image_dt)
     channel_tail = channel_tile is not None and facts.image.dim[1] % channel_tile != 0
     return [BACKEND] + ours if channel_tail else ours

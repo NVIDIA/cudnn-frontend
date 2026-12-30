@@ -36,6 +36,7 @@ from .checks import (
     _check_dense_scalar,
     _check_dense_virtual_intermediates,
     _check_epilogue_op,
+    _check_filter_offset_limit,
     _check_output_shapes,
     _check_alignment,
     _check_channels_last_3d_layout,
@@ -56,6 +57,7 @@ from .utils import (
     _CUTLASS_STORAGE_DTYPES,
     _HostScalarDescriptor,
     _ONE,
+    _UNSET,
     _ZERO,
     _storage_dtype_name,
     _tuple_param,
@@ -86,6 +88,11 @@ def _check_dense_workspace_device(buffer, ptr: int, expected_device: int) -> Non
 
 def _ranges_overlap(start_a: int, nbytes_a: int, start_b: int, nbytes_b: int) -> bool:
     return start_a < start_b + nbytes_b and start_b < start_a + nbytes_a
+
+
+def _check_no_shape_overrides(graph: "pygraph") -> None:
+    if getattr(graph, "_cpp_graph_kwargs", {}).get("is_override_shape_enabled", False):
+        raise NotImplementedError("frost_conv: fixed-declaration engine does not support execute-time shape/stride overrides")
 
 
 def _trailing_launch_args(*, has_alpha: bool, has_beta: bool, flags, alpha, beta, c_input) -> tuple:
@@ -137,6 +144,7 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
         _check_matching_channels(image, weight)
         _check_conv_mode(node)
         expected_output = _check_3d_conv_geometry(node, image, weight)
+        _check_filter_offset_limit("frost_conv", weight, _tuple_param(node, "dilation", _ONE))
 
         image_dt = _effective_dtype(image, analysis.context)
         weight_dt = _effective_dtype(weight, analysis.context)
@@ -254,17 +262,45 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
         self._tensors = device_tensors
         self._shapes = tuple(tuple(int(v) for v in t.dim) for t in device_tensors)
         self._strides = tuple(_channels_last_3d_stride(s) for s in self._shapes)
-        self._dtypes = tuple(_storage_dtype_name(t.data_type if context is None else _effective_dtype(t, context)) for t in device_tensors)
+        self._dtypes = tuple(
+            _storage_dtype_name((t.get_data_type() if hasattr(t, "get_data_type") else t.data_type) if context is None else _effective_dtype(t, context))
+            for t in device_tensors
+        )
         self._nbytes = tuple(prod(s) * buffers.DTYPE_ITEMSIZE[dt] for s, dt in zip(self._shapes, self._dtypes))
+        self._prepared_slots = None
         self._device = int(device)
         self._workspace_bytes = int(getattr(compiled, "workspace_bytes", 0))
 
     def get_workspace_size(self) -> int:
         return self._workspace_bytes
 
-    def _resolve_scalars(self, variant_pack) -> tuple[cutlass.Float32 | None, cutlass.Float32 | None]:
-        alpha = _read_host_fp32_scalar(variant_pack, self._alpha_spec, "frost_conv") if self._alpha_spec is not None else None
-        beta = _read_host_fp32_scalar(variant_pack, self._beta_spec, "frost_conv") if self._beta_spec is not None else None
+    def _resolve_slots(self, variant_pack):
+        """Prepare device and scalar operand slot indices once per UID ordering."""
+        uids = getattr(variant_pack, "uids", None)
+        if uids is not None:
+            prepared = self._prepared_slots
+            if prepared is not None and (prepared[0] is uids or prepared[0] == uids):
+                return prepared[1], prepared[2], prepared[3]
+            uid_to_index = {uid: i for i, uid in enumerate(uids)}
+            try:
+                device_indices = tuple(uid_to_index[tensor.uid] for tensor in self._tensors)
+            except KeyError as exc:
+                raise ValueError(f"frost_conv: tensor uid {exc} is bound by the kernel but is not an operand of this graph") from exc
+            alpha_index = uid_to_index.get(self._alpha_spec.uid) if self._alpha_spec is not None and self._alpha_spec.uid is not None else None
+            beta_index = uid_to_index.get(self._beta_spec.uid) if self._beta_spec is not None and self._beta_spec.uid is not None else None
+            self._prepared_slots = (uids, device_indices, alpha_index, beta_index)
+            return device_indices, alpha_index, beta_index
+        try:
+            device_indices = tuple(variant_pack.index_of(tensor.uid) for tensor in self._tensors)
+        except KeyError as exc:
+            raise ValueError(f"frost_conv: tensor uid {exc} is bound by the kernel but is not an operand of this graph") from exc
+        alpha_index = variant_pack.index_of_uid.get(self._alpha_spec.uid) if self._alpha_spec is not None and self._alpha_spec.uid is not None else None
+        beta_index = variant_pack.index_of_uid.get(self._beta_spec.uid) if self._beta_spec is not None and self._beta_spec.uid is not None else None
+        return device_indices, alpha_index, beta_index
+
+    def _resolve_scalars(self, variant_pack, *, alpha_index=_UNSET, beta_index=_UNSET) -> tuple[cutlass.Float32 | None, cutlass.Float32 | None]:
+        alpha = _read_host_fp32_scalar(variant_pack, self._alpha_spec, "frost_conv", index=alpha_index) if self._alpha_spec is not None else None
+        beta = _read_host_fp32_scalar(variant_pack, self._beta_spec, "frost_conv", index=beta_index) if self._beta_spec is not None else None
         return alpha, beta
 
     def _validate_execution(self, variant_pack, ctx: ExecutionContext):
@@ -279,12 +315,10 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
         if getattr(variant_pack, "overridden", ()):
             raise ValueError("frost_conv: execute-time shape and stride overrides are not supported")
 
-        try:
-            indices = [variant_pack.index_of(tensor.uid) for tensor in self._tensors]
-        except KeyError as exc:
-            raise ValueError(f"frost_conv: tensor uid {exc} is bound by the kernel but is not an operand of this graph") from exc
+        indices, alpha_index, beta_index = self._resolve_slots(variant_pack)
 
         native = getattr(variant_pack, "native", None)
+        ptrs = []
         if native is not None:
             for role, index, required_bytes in zip(self._roles, indices, self._nbytes):
                 if not native.is_filled(index):
@@ -307,9 +341,9 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
                         raise ValueError(f"frost_conv: {role} must reside on cuda:{self._device}")
                 elif kind != 2 or ordinal != self._device:  # kDLCUDA == 2
                     raise ValueError(f"frost_conv: {role} must reside on cuda:{self._device}")
+                ptrs.append(ptr)
 
         operands = variant_pack.operands(indices)
-        ptrs = []
         for role, operand, shape, expected_stride, dtype in zip(self._roles, operands, self._shapes, self._strides, self._dtypes):
             actual_shape = tuple(operand.shape)
             actual_stride = tuple(operand.stride())
@@ -320,12 +354,13 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
                 )
             if operand.dtype != dtype:
                 raise ValueError(f"frost_conv: {role} must have dtype {dtype}; got {operand.dtype}")
-            ptr = int(operand.data_ptr())
-            if not ptr:
-                raise ValueError(f"frost_conv: {role} must have a non-null device pointer")
-            if ptr % 16:
-                raise ValueError(f"frost_conv: {role} must be 16-byte aligned")
-            ptrs.append(ptr)
+            if native is None:
+                ptr = int(operand.data_ptr())
+                if not ptr:
+                    raise ValueError(f"frost_conv: {role} must have a non-null device pointer")
+                if ptr % 16:
+                    raise ValueError(f"frost_conv: {role} must be 16-byte aligned")
+                ptrs.append(ptr)
 
         # Output Y must be disjoint from X and W; with a residual C, Y may be
         # completely disjoint or alias C identically, never partially overlap.
@@ -348,7 +383,7 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
                     raise ValueError(f"frost_conv: workspace must not overlap {role}")
             flags = workspace.view(0, "int32", (96,))
 
-        alpha, beta = self._resolve_scalars(variant_pack)
+        alpha, beta = self._resolve_scalars(variant_pack, alpha_index=alpha_index, beta_index=beta_index)
         stream = _cuda.CUstream(require_stream(ctx.stream, "frost_conv"))
         return operands, flags, alpha, beta, stream
 
@@ -597,6 +632,7 @@ class _Sm100FrostBlockScaleConvFpropPlan(CompiledPlan):
 
         _check_conv_mode(node)
         expected_output = _check_3d_conv_geometry(node, image, weight)
+        _check_filter_offset_limit("frost_conv", weight, _tuple_param(node, "dilation", _ONE))
         _check_output_shapes(expected_output, (("convolution result", conv_output), ("epilogue result", epilogue_output), ("D", output)))
 
         output_dtype_name, output_bits = _BLOCK_SCALE_OUTPUT_SPECS[output.data_type]
@@ -652,11 +688,13 @@ class FrostConvFpropEngine(BaseEngine):
     behavior_notes = (behavior_note.RUNTIME_COMPILATION,)
 
     def check_support(self, graph: "pygraph") -> None:
+        _check_no_shape_overrides(graph)
         analysis = analyze_fprop(graph)
         plan_type = _Sm100FrostBlockScaleConvFpropPlan if analysis.block_scale_data is not None else _Sm100FrostConvFpropPlan
         plan_type.check_support(analysis)
 
     def build_plan(self, graph: "pygraph", plan: PlanConfig, ctx: ExecutionContext = None) -> CompiledPlan:
+        _check_no_shape_overrides(graph)
         analysis = analyze_fprop(graph)
         if analysis.block_scale_data is not None:
             _Sm100FrostBlockScaleConvFpropPlan.check_support(analysis)

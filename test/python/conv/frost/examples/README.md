@@ -110,3 +110,18 @@ python test/python/conv/frost/examples/05_conv_dgrad.py
 
 It runs BF16 and FP32 operands on SM100/SM103 with the dense FROST CuTe DSL
 gate.
+
+# Convolution alpha/beta scaling and residual add
+
+[`06_alpha_beta.py`](06_alpha_beta.py) builds the graph expression
+`relu(alpha * conv_fprop(X, W) + beta * C)` with `cudnn.pygraph`, using host
+FP32 runtime scalars for `alpha` and `beta`. One compiled plan is executed with
+several scalar combinations and checked elementwise against PyTorch evaluated in
+FP64.
+
+```bash
+CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 \
+  python test/python/conv/frost/examples/06_alpha_beta.py
+```
+
+It runs BF16 operands on SM100/SM103 with the dense FROST CuTe DSL gate.

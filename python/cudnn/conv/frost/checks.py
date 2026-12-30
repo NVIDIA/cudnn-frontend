@@ -179,7 +179,14 @@ def _check_fp32_compute_type(context: GraphContext):
 
 
 def _effective_dtype(tensor, context: GraphContext):
-    return tensor.get_data_type() or (context.intermediate_data_type if tensor.is_virtual else context.io_data_type)
+    dt = tensor.get_data_type() if hasattr(tensor, "get_data_type") else tensor.data_type
+    if dt is None:
+        dt = context.intermediate_data_type if tensor.is_virtual else context.io_data_type
+    if dt is not None and type(dt).__module__ == "torch":
+        from cudnn.datatypes import _torch_to_cudnn_data_type
+
+        dt = _torch_to_cudnn_data_type(dt)
+    return dt
 
 
 def _check_no_ragged_or_reordering(role: str, tensor) -> None:

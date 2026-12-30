@@ -134,6 +134,7 @@ class _DenseConvPlan(CompiledPlan):
 
 _FP32_DLPACK_DTYPE = _dlpack_code_bits(cudnn.data_type.FLOAT)
 _HOST_DLPACK_DEVICES = (1, 3)  # kDLCPU, kDLCUDAHost
+_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -158,12 +159,19 @@ def _host_scalar_descriptor(role: str, tensor) -> _HostScalarDescriptor:
     )
 
 
-def _read_host_fp32_scalar(variant_pack, spec: _HostScalarDescriptor, owner: str = "frost_conv") -> cutlass.Float32:
+def _read_host_fp32_scalar(
+    variant_pack,
+    spec: _HostScalarDescriptor,
+    owner: str = "frost_conv",
+    *,
+    index: Any = _UNSET,
+) -> cutlass.Float32:
     """Resolve and read an FP32 host scalar from a normalized VariantPack without copies or device sync."""
     if spec.uid is None or spec.scalar_type == cudnn.scalar_type.COMPILE_TIME_CONST:
         return cutlass.Float32(spec.default_value)
 
-    index = variant_pack.index_of_uid.get(spec.uid)
+    if index is _UNSET:
+        index = variant_pack.index_of_uid.get(spec.uid)
     filled = index is not None and variant_pack.native.is_filled(index)
     if not filled:
         if spec.scalar_type == cudnn.scalar_type.RUNTIME_PARAM:
