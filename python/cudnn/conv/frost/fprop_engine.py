@@ -95,17 +95,6 @@ def _check_no_shape_overrides(graph: "pygraph") -> None:
         raise NotImplementedError("frost_conv: fixed-declaration engine does not support execute-time shape/stride overrides")
 
 
-def _trailing_launch_args(*, has_alpha: bool, has_beta: bool, flags, alpha, beta, c_input) -> tuple:
-    """Build trailing launch arguments matching templates.sm100_conv_fprop.compile()."""
-    if has_beta:
-        return (flags, alpha if has_alpha else None, beta, c_input)
-    if has_alpha:
-        return (flags, alpha)
-    if flags is not None:
-        return (flags,)
-    return ()
-
-
 class _Sm100FrostConvFpropPlan(CompiledPlan):
     """A convolution artifact and fixed graph bindings, with runtime geometry."""
 
@@ -395,14 +384,6 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
 
         image, weight, output = operands[:3]
         c_input = operands[3].permute(0, 2, 3, 4, 1) if self._has_beta else None
-        trailing = _trailing_launch_args(
-            has_alpha=self._has_alpha,
-            has_beta=self._has_beta,
-            flags=flags,
-            alpha=alpha,
-            beta=beta,
-            c_input=c_input,
-        )
         # The graph follows PyTorch/cuDNN's NCDHW/KCTRS convention, while the
         # im2col template consumes zero-copy NDHWC/KTRSC/NZPQK views.
         self._compiled(
@@ -411,7 +392,10 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
             output.permute(0, 2, 3, 4, 1),
             stream,
             *self._conv_params,
-            *trailing,
+            flags,
+            alpha,
+            beta,
+            c_input,
         )
 
 

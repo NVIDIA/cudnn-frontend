@@ -1779,8 +1779,8 @@ class _PaddedFrameConv:
     launch: object
     workspace_bytes: int = 96 * 4
 
-    def __call__(self, image, weight, output, stream, upper_padding_dhw, lower_padding_dhw, stride_dhw, dilation_dhw, flags, *extra):
-        self.launch(image, weight, output, stream, upper_padding_dhw, lower_padding_dhw, stride_dhw, dilation_dhw, flags, *extra)
+    def __call__(self, image, weight, output, stream, upper_padding_dhw, lower_padding_dhw, stride_dhw, dilation_dhw, flags, alpha, beta, c_input):
+        self.launch(image, weight, output, stream, upper_padding_dhw, lower_padding_dhw, stride_dhw, dilation_dhw, flags, alpha, beta, c_input)
 
 
 def compile(
@@ -1921,14 +1921,9 @@ def _compile_cached(
 
         max_active_clusters = utils.HardwareInfo().get_max_active_clusters(cluster_size)
         flags = make_fake_compact_tensor(cutlass.Int32, (96,), assumed_align=16) if use_padded_plane_scan else None
-        extra_args: tuple[Any, ...] = ()
-        if has_beta:
-            fake_c_input = make_fake_compact_tensor(c_dtype, fake_nzpqk, stride_order=(4, 3, 2, 1, 0), assumed_align=16)
-            extra_args = (flags, cutlass.Float32(1.0) if has_alpha else None, cutlass.Float32(0.0), fake_c_input)
-        elif has_alpha:
-            extra_args = (flags, cutlass.Float32(1.0))
-        elif use_padded_plane_scan:
-            extra_args = (flags,)
+        alpha = cutlass.Float32(1.0) if has_alpha else None
+        beta = cutlass.Float32(0.0) if has_beta else None
+        c_input = make_fake_compact_tensor(c_dtype, fake_nzpqk, stride_order=(4, 3, 2, 1, 0), assumed_align=16) if has_beta else None
 
         launch = cute.compile(
             fprop_op,
@@ -1942,7 +1937,10 @@ def _compile_cached(
             runtime_tuple,
             runtime_tuple,
             epilogue_op,
-            *extra_args,
+            flags,
+            alpha,
+            beta,
+            c_input,
             options=f"--enable-tvm-ffi --gpu-arch {gpu_arch}",
         )
         return _PaddedFrameConv(launch) if use_padded_plane_scan else launch

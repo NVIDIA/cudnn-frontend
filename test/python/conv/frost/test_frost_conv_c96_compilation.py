@@ -69,7 +69,9 @@ def test_frost_c96_compiler_uses_build_device_and_target(monkeypatch, depth, k):
         assert active[0] == target[0]
         assert args[4] == 10 + active[0]
         assert options == f"--enable-tvm-ffi --gpu-arch {target[1]}"
-        assert len(args) == (12 if depth == 1 and k == 96 else 11)
+        assert len(args) == 15
+        assert (args[11] is not None) is (depth == 1 and k == 96)
+        assert args[12:] == (None, None, None)
         assert all(len(values) == 3 for values in args[6:10])
         result = object()
         compiled.append(result)

@@ -401,7 +401,7 @@ def test_frost_fprop_warm_refill(group: int) -> None:
     assert_warm_stress(
         StressCase(
             f"frost_conv_fprop_bf16_group{group}",
-            lambda: compiled(a_view, b_view, c_view, stream, *conv_params),
+            lambda: compiled(a_view, b_view, c_view, stream, *conv_params, None, None, None, None),
             {"y": c_view},
             min(work_items, max_clusters) * group,
             refills,

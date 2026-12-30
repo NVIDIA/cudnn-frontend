@@ -442,12 +442,13 @@ def test_build_plan_connects_four_coefficient_variants_and_reuses_cache(monkeypa
     sm100_conv_fprop._compile_cached.cache_clear()
     engine = FrostConvFpropEngine()
     try:
-        # 1) Plain conv: (has_alpha=False, has_beta=False) -> 11 args (no extra args).
+        # 1) Plain conv: (has_alpha=False, has_beta=False) -> 15 compile args (4 trailing None slots).
         plain_g, _ = _build_scale_residual_graph(alpha_op=None, residual_op=None)
         _infer(plain_g)
         plain_plan = engine.build_plan(plain_g, PlanConfig(0))
         assert len(calls) == 1
-        assert len(calls[-1][0]) == 11
+        assert len(calls[-1][0]) == 15
+        assert calls[-1][0][11:] == (None, None, None, None)
         assert not plain_plan._has_alpha and not plain_plan._has_beta
         assert plain_plan._alpha_spec is None and plain_plan._beta_spec is None
         assert plain_plan._roles == ("image", "weight", "Y")
@@ -1030,32 +1031,24 @@ def test_dense_plan_launch_abi_matches_compile_factory_across_all_variants(monke
         # Compile-side has 3 extra constexpr prefix args (kernel, max_active_clusters, epilogue_op) -> 11 leading args.
         compile_trailing = compiled_calls[0][11:]
         launch_trailing = launch_args[8:]
-        assert len(launch_trailing) == len(compile_trailing)
+        assert len(launch_trailing) == len(compile_trailing) == 4
         assert int(launch_args[3]) == stream_handle
 
+        flags_arg, alpha_arg, beta_arg, c_in_arg = launch_trailing
+        assert (flags_arg is not None) is padded_scan
+        if has_alpha:
+            assert isinstance(alpha_arg, cutlass.Float32) and float(alpha_arg) == 2.25
+        else:
+            assert alpha_arg is None
         if has_beta:
-            assert len(launch_trailing) == 4
-            flags_arg, alpha_arg, beta_arg, c_in_arg = launch_trailing
-            assert (flags_arg is not None) is padded_scan
-            if has_alpha:
-                assert isinstance(alpha_arg, cutlass.Float32) and float(alpha_arg) == 2.25
-            else:
-                assert alpha_arg is None
             expected_beta = 1.0 if residual_mode == "direct" else -0.75
             assert isinstance(beta_arg, cutlass.Float32) and float(beta_arg) == expected_beta
             # Zero-copy NDHWC permutation matching output view.
             expected_ndhwc = (y_shape[0], y_shape[2], y_shape[3], y_shape[4], y_shape[1])
             assert tuple(c_in_arg.shape) == expected_ndhwc == tuple(launch_args[2].shape)
             assert int(c_in_arg.data_ptr()) == ptrs[3]
-        elif has_alpha:
-            assert len(launch_trailing) == 2
-            flags_arg, alpha_arg = launch_trailing
-            assert (flags_arg is not None) is padded_scan
-            assert isinstance(alpha_arg, cutlass.Float32) and float(alpha_arg) == 2.25
-        elif padded_scan:
-            assert len(launch_trailing) == 1 and launch_trailing[0] is not None
         else:
-            assert launch_trailing == ()
+            assert beta_arg is None and c_in_arg is None
     finally:
         sm100_conv_fprop._compile_cached.cache_clear()
 
