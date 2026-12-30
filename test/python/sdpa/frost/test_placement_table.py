@@ -127,12 +127,30 @@ def test_entries_are_well_formed_and_name_known_rows():
         assert group != "gqa_thd" or (row, phase, layout) == ("sdpa_fwd_prefill_sm100", "q1", "paged"), key
         assert group != "gqa_long_cache" or (row, heads, layout, mask, kv_off_tile) == ("sdpa_fwd_prefill_sm100", (192, 128), "dense", "window", False), key
         assert isinstance(kv_off_tile, bool)
-        assert entry.direction in ("always", "never", "ge", "le") and entry.study
-        assert (entry.log2_work is None) == (entry.direction in ("always", "never"))
+        assert entry.direction in ("always", "never", "ge", "le", "tree") and entry.study
+        assert (entry.log2_work is None) == (entry.direction in ("always", "never", "tree"))
+        assert (entry.tree is not None) == (entry.direction == "tree") and _tree_leaves(entry.tree) <= 16, key
         assert entry.feature in pt.FEATURES
         assert entry.also is None or (
             entry.direction in ("ge", "le") and entry.also[0] in ("ge", "le") and isinstance(entry.also[1], float) and entry.also[2] in pt.FEATURES
         ), key
+
+
+def _tree_leaves(node) -> int:
+    """Verdict leaves; a None leaf (no verdict) does not count."""
+    if node is None or isinstance(node, bool):
+        return int(node is not None)
+    feature, threshold, low, high = node
+    assert feature in pt.FEATURES and isinstance(threshold, float), node
+    return _tree_leaves(low) + _tree_leaves(high)
+
+
+@pytest.mark.L0
+def test_tree_entry_takes_the_low_branch_at_its_threshold():
+    facts = _facts()
+    kv, q = pt.FEATURES["kv"](facts), pt.FEATURES["q"](facts)
+    assert pt._answer(pt.Entry("tree", None, "synthetic", tree=("kv", float(kv), ("q", float(q), True, False), False)), facts) is True
+    assert pt._answer(pt.Entry("tree", None, "synthetic", tree=("kv", float(kv) - 1.0, True, False)), facts) is False
 
 
 @pytest.mark.L0
