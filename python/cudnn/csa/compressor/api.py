@@ -90,6 +90,8 @@ from .compressor_sm100_r128 import (
 
 # int32 flat offsets: every element offset the kernels compute must fit in int32.
 _INT32_LIMIT = 2**31
+# Device-side binary searches evaluate (lower + upper) // 2 in signed int32.
+_MAX_SEGMENTS = (_INT32_LIMIT - 1) // 2
 # Forward launch schedule gridDim.y bound: at 128 threads per column CTA the largest
 # launchable head_dim is 128 * 65535 (identical for the 64-thread vec == 2 path, which
 # halves the column count).
@@ -193,7 +195,6 @@ class _CSACompressorBase(APIBase):
         self.total_tokens = None
         self.total_comp = None
         self.head_dim = None
-        self.n_seg = None
         self.target_device: Optional[torch.device] = None
         self._compute_capability = None
 
@@ -249,6 +250,10 @@ class _CSACompressorBase(APIBase):
         self._value_error_if(
             self.cu_desc.shape != self.cuc_desc.shape or self.cu_desc.shape[0] < 2,
             f"cu_seqlens and cu_seqlens_comp must both have B + 1 >= 2 entries, got {self.cu_desc.shape} and {self.cuc_desc.shape}",
+        )
+        self._value_error_if(
+            self.cu_desc.shape[0] - 1 > _MAX_SEGMENTS,
+            f"segment count must be <= {_MAX_SEGMENTS} for int32 binary search, got {self.cu_desc.shape[0] - 1}",
         )
 
         self._check_dtype(self.kv_desc, torch.bfloat16, name="kv")
@@ -332,7 +337,6 @@ class _CSACompressorBase(APIBase):
         self.total_tokens = total_tokens
         self.total_comp = total_comp
         self.head_dim = head_dim
-        self.n_seg = self.cu_desc.shape[0] - 1
         self.target_device = target
         self._compute_capability = capability
         self._is_supported = True
@@ -352,6 +356,20 @@ class _CSACompressorBase(APIBase):
         # kernels' pointer wrappers assume it.
         if tensor.data_ptr() % align:
             raise ValueError(f"{name} base pointer must be {align}-byte aligned, got 0x{tensor.data_ptr():x}")
+
+    def _validate_runtime_cu_seqlens(self, cu_seqlens: torch.Tensor, cu_seqlens_comp: torch.Tensor, device: torch.device) -> None:
+        """Cheap per-call validation of the paired segment-offset tables (segment count may vary per execute)."""
+        if cu_seqlens.ndim != 1 or cu_seqlens_comp.ndim != 1:
+            raise ValueError("cu_seqlens and cu_seqlens_comp must be 1-D")
+        cu_len = cu_seqlens.shape[0]
+        if cu_seqlens_comp.shape[0] != cu_len or cu_len < 2:
+            raise ValueError(
+                f"cu_seqlens and cu_seqlens_comp must both have B + 1 >= 2 entries, got {tuple(cu_seqlens.shape)} and {tuple(cu_seqlens_comp.shape)}"
+            )
+        if cu_len - 1 > _MAX_SEGMENTS:
+            raise ValueError(f"segment count must be <= {_MAX_SEGMENTS} for int32 binary search, got {cu_len - 1}")
+        self._validate_runtime_tensor(cu_seqlens, "cu_seqlens", (cu_len,), torch.int32, device, CU_ALIGN_BYTES)
+        self._validate_runtime_tensor(cu_seqlens_comp, "cu_seqlens_comp", (cu_len,), torch.int32, device, CU_ALIGN_BYTES)
 
     @staticmethod
     def _record_streams(tensors, current_stream: Optional[cuda.CUstream], device: torch.device) -> None:
@@ -426,8 +444,7 @@ class CSACompressorForward(_CSACompressorBase):
         self._validate_runtime_tensor(kv, "kv", (self.total_tokens, width), torch.bfloat16, device, PTR_ALIGN_BYTES)
         self._validate_runtime_tensor(score, "score", (self.total_tokens, width), torch.bfloat16, device, PTR_ALIGN_BYTES)
         self._validate_runtime_tensor(ape, "ape", (self.ratio, width), torch.float32, device, PTR_ALIGN_BYTES)
-        self._validate_runtime_tensor(cu_seqlens, "cu_seqlens", (self.n_seg + 1,), torch.int32, device, CU_ALIGN_BYTES)
-        self._validate_runtime_tensor(cu_seqlens_comp, "cu_seqlens_comp", (self.n_seg + 1,), torch.int32, device, CU_ALIGN_BYTES)
+        self._validate_runtime_cu_seqlens(cu_seqlens, cu_seqlens_comp, device)
         self._validate_runtime_tensor(out, "out", (self.total_comp, self.head_dim), torch.bfloat16, device, PTR_ALIGN_BYTES)
         if out.numel() == 0:
             return
@@ -673,8 +690,7 @@ class CSACompressorBackward(_CSACompressorBase):
         self._validate_runtime_tensor(kv, "kv", (self.total_tokens, width), torch.bfloat16, device, PTR_ALIGN_BYTES)
         self._validate_runtime_tensor(score, "score", (self.total_tokens, width), torch.bfloat16, device, PTR_ALIGN_BYTES)
         self._validate_runtime_tensor(ape, "ape", (self.ratio, width), torch.float32, device, PTR_ALIGN_BYTES)
-        self._validate_runtime_tensor(cu_seqlens, "cu_seqlens", (self.n_seg + 1,), torch.int32, device, CU_ALIGN_BYTES)
-        self._validate_runtime_tensor(cu_seqlens_comp, "cu_seqlens_comp", (self.n_seg + 1,), torch.int32, device, CU_ALIGN_BYTES)
+        self._validate_runtime_cu_seqlens(cu_seqlens, cu_seqlens_comp, device)
         self._validate_runtime_tensor(grad_out, "grad_out", (self.total_comp, self.head_dim), torch.bfloat16, device, PTR_ALIGN_BYTES)
         self._validate_runtime_tensor(grad_kv, "grad_kv", (self.total_tokens, width), torch.bfloat16, device, PTR_ALIGN_BYTES)
         self._validate_runtime_tensor(grad_score, "grad_score", (self.total_tokens, width), torch.bfloat16, device, PTR_ALIGN_BYTES)
@@ -708,7 +724,7 @@ class CSACompressorBackward(_CSACompressorBase):
 
 
 # module-level bounded LRU cache of compiled API instances (thread-safe):
-#   (kind, ratio, coff, deterministic, head_dim, kv_shape, total_comp, n_seg, device) -> api
+#   (kind, ratio, coff, deterministic, head_dim, kv_shape, total_comp, device) -> api
 # The compiled kernel underneath is shared per
 # (ratio, head_dim, coff, deterministic, rows_per_cta, device) through
 # compressor_sm100's compile cache. Shape changes within one schedule only rebuild the
@@ -721,7 +737,7 @@ _api_build_lock = threading.Lock()
 
 def _get_api(kind, kv, score, ape, cu_seqlens, cu_seqlens_comp, out_shape, ratio, coff, deterministic=False):
     """Build (or fetch) a compiled forward/backward API instance for these tensors."""
-    key = (kind, int(ratio), int(coff), bool(deterministic), out_shape[1], tuple(kv.shape), out_shape[0], cu_seqlens.shape[0], kv.device.index)
+    key = (kind, int(ratio), int(coff), bool(deterministic), out_shape[1], tuple(kv.shape), out_shape[0], kv.device.index)
     api = _api_cache.get(key)
     if api is not None:
         return api

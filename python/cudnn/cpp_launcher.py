@@ -77,7 +77,7 @@ HOT_CALLS = 16  # the call of a signature that is recorded: a recording costs ab
 # Its first half is counted by the first argument's shape alone, so shapes that keep changing do not pay for a key.
 VERIFIED = collections.Counter()  # verify mode: calls whose recording matched, and why calls were not recorded
 
-_state = threading.local()  # .capture: the call being recorded on this thread; .verifying: a call being verified
+_state = threading.local()  # .capture: the call being recorded on this thread, or a _building() block; .verifying: a call being verified
 _capturing = threading.Lock()  # one recording at a time: it patches the DSL's call paths
 _NOT_REPLAYED = object()  # the recording does not apply to this call: run the function
 _DECLINED = -1  # a signature whose call could not be recorded
@@ -109,6 +109,33 @@ def launch(fn, *args):
     if capture is None:
         return fn(*args)
     return capture.launch(fn, args)
+
+
+class _Building:
+    """What :func:`_building` puts in a recording's place: its launches do nothing."""
+
+    def launch(self, fn, args):
+        return None
+
+    def scratch(self, t):
+        return None
+
+
+@contextlib.contextmanager
+def _building():
+    """Run this thread's calls inside the block without launching a kernel: every :func:`launch` returns at once, so what
+    the calls compile and cache is what they leave behind.  Only :func:`launch` is held: a kernel launched any other way
+    and the calls' own torch work (allocations, fills) still run, and what a held launch would have written stays
+    unwritten (only for functions whose launches initialise nothing a later call trusts).  No call is recorded or
+    replayed inside it (a call there may still be counted towards ``HOT_CALLS``).  Not inside a recording, and not
+    nested.  Private: ``GdpBlockFused.compile()`` is its user."""
+    if getattr(_state, "capture", None) is not None:
+        raise RuntimeError("cpp_launcher._building() cannot start inside a recording or another _building() block")
+    _state.capture = _Building()
+    try:
+        yield
+    finally:
+        _state.capture = None
 
 
 def scratch(tensor):

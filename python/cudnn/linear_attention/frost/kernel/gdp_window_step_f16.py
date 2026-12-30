@@ -14,6 +14,10 @@ block (``gdp_open_chunk_f16.py``).  Two launches:
   the same 64-row chunk, goes on from them (a token never reads the rows behind it); one that stands in a later chunk
   rebuilds its rows from the pool row and the slot's tables first, as the fill does.  It then steps the window's tokens, stores their
   rows in the slot and writes the header and the window words.  A sequence the call brings no token keeps its slot.
+  Over rows of the long size a token that closes a 64-token block past the first piece folds it into the head's long
+  region, as the one-token step does; a draft that stays droppable closes none, so a rewind finds that region as the
+  slot's last block boundary left it.  The fold refills the shared-memory tiles behind the CTA barrier that follows the
+  token's step, and the step stores its results in front of that barrier (Rule 11).
 
 The step kernel's file is not changed by this one: a call without counts compiles what it compiled before.
 """
@@ -37,6 +41,7 @@ from .gdp_step_f16 import (  # noqa: F401
     I64,
     INVALID_POSITION,
     KEY_DIM,
+    LONG_BYTES,
     RCP_LN2,
     SCAN_LOADS,
     SCAN_SEQS,
@@ -50,6 +55,7 @@ from .gdp_step_f16 import (  # noqa: F401
     USE_PDL,
     VALUE_DIM,
     add_rn,
+    close_block,
     exchange,
     fill_chunk,
     fp32_to_fp16,
@@ -118,6 +124,7 @@ frost_gdp_window_verdict.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 def frost_gdp_window_step(
     log_gate: cutlass.Constexpr[bool],
     heads: cutlass.Constexpr[int],
+    long_rows: cutlass.Constexpr[bool],
     mPos: cute.Tensor,
     mCu: cute.Tensor,
     mIdx: cute.Tensor,
@@ -145,7 +152,7 @@ def frost_gdp_window_step(
     bidx = I32(cute.arch.block_idx()[0])
     b = bidx // heads
     head = bidx - b * heads
-    tables = slot_tables(heads, heads, heads)
+    tables = slot_tables(heads, heads, heads, long_rows)
     sK = cutlass.Array(BF16, 64 * KEY_DIM, space=cutlass.AddressSpace.smem, alignment=16)
     sT = cutlass.Array(BF16, 64 * 64, space=cutlass.AddressSpace.smem, alignment=16)
     sY = cutlass.Array(BF16, 64 * 64, space=cutlass.AddressSpace.smem, alignment=16)
@@ -281,6 +288,13 @@ def frost_gdp_window_step(
             sK, sT, sY, sU, sM, sTb, sBo, sScal,
         )  # fmt: skip
         nvvm.barrier_cta_sync()
+        if cutlass.const_expr(long_rows):
+            if t == I32(BLOCK_TOKENS - 1):
+                # the tile of u_bf takes -M
+                close_block(
+                    log_gate, heads, tidx, head, I32(position) + done + I32(1), a_slot_k, a_slot_v, slot_g, slot_beta, a_step, a_pool, pool_row_bytes,
+                    a_row + I64(tables.long) + I64(head) * I64(LONG_BYTES), sK, sT, sY, sU,
+                )  # fmt: skip
         done = done + I32(1)
 
     if slot_ok and (tidx == 0):
@@ -314,6 +328,7 @@ frost_gdp_window_step.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 def window_host(
     log_gate: cutlass.Constexpr[bool],
     heads: cutlass.Constexpr[int],
+    long_rows: cutlass.Constexpr[bool],
     mPos: cute.Tensor,
     mCu: cute.Tensor,
     mIdx: cute.Tensor,
@@ -347,7 +362,7 @@ def window_host(
     )
     rows_k, rows_v, rows_beta = token_major(mK, STEPS, 3), token_major(mV, STEPS, 3), token_major(mBeta, STEPS, 2)
     frost_gdp_window_step(
-        log_gate, heads, mPos, mCu, mIdx, mHeader, mGood, mQ, rows_k, rows_v, mG, rows_beta, mSlotBeta, mSlotG, mPool, mO,
+        log_gate, heads, long_rows, mPos, mCu, mIdx, mHeader, mGood, mQ, rows_k, rows_v, mG, rows_beta, mSlotBeta, mSlotG, mPool, mO,
         row_bytes, n_pool, word, max_tokens, scale, nan,
     ).launch(grid=(num_ctas, 1, 1), block=(THREADS, 1, 1), stream=stream, use_pdl=USE_PDL, min_blocks_per_mp=CTAS_PER_SM)  # fmt: skip
 
@@ -356,10 +371,12 @@ WINDOW_BUFFERS = ("positions", "cu_seqlens", "state_indices", "header", "accepte
 ALIGNED = ("header", "q", "k", "v", "slot_beta", "slot_g", "pool", "o")
 
 
-def build_window_step(buffers, *, log_gate, heads, device, stream):
-    """Compile (cached per gate domain, head count, dtypes, ranks and device) the verdict and loop launches of a window
-    call over ``buffers`` (``WINDOW_BUFFERS``)."""
-    disk_key = (bool(log_gate), int(heads), tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) for name in WINDOW_BUFFERS))
+def build_window_step(buffers, *, log_gate, heads, device, stream, long_rows=False):
+    """Compile (cached per gate domain, head count, row size, dtypes, ranks and device) the verdict and loop launches of
+    a window call over ``buffers`` (``WINDOW_BUFFERS``).  ``long_rows``: the loop over rows of the long size, which
+    folds the blocks it closes past the first piece."""
+    sized = ("long_rows",) if long_rows else ()  # rows of the default size add nothing to the key
+    disk_key = (bool(log_gate), int(heads), *sized, tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) for name in WINDOW_BUFFERS))
     key = (*disk_key, int(device))
     if key not in window_cache:
         placed = [
@@ -370,6 +387,7 @@ def build_window_step(buffers, *, log_gate, heads, device, stream):
             window_host,
             bool(log_gate),
             int(heads),
+            bool(long_rows),
             *placed,
             *([cutlass.Int32(0)] * 5),
             cutlass.Float32(0.0),

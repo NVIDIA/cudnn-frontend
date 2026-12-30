@@ -140,6 +140,7 @@ def _tiled_forward(problem, impl, rubin, genphase, is_inference):
     if kind == "bf16":
         from .kernel_src.blackwell.training.mega.forward_swapab.swap_ab_mega_moe_bf16_kernel import (
             SwapAbMegaMoeBf16Kernel,
+            SwapAbMegaMoeBf16PtwKernel,
         )
 
         tile = impl.get("mma_tiler_mnk", (256, 128, 64))
@@ -153,7 +154,8 @@ def _tiled_forward(problem, impl, rubin, genphase, is_inference):
             generate_c=True,
             external_dispatch_pool=True,
         )
-        return SwapAbMegaMoeBf16Kernel(ProblemDesc(problem), ImplDesc(options | impl), is_inference=is_inference)
+        kernel = SwapAbMegaMoeBf16PtwKernel if "act_func" in impl else SwapAbMegaMoeBf16Kernel
+        return kernel(ProblemDesc(problem), ImplDesc(options | impl), is_inference=is_inference)
     options.update(mma_tiler_mnk=canonical_tile(kind, rubin=rubin, genphase=genphase), epi_flag_batches=(4, 2))
     if rubin or genphase:
         mode = "2x" if rubin else "1x"
@@ -201,6 +203,9 @@ class BatchInvariantMegaMoE(KernelFactory):
 
     The result is the concrete KernelClass, so sizing, AOT compilation and launches
     use its native ABI. Both roles share training forward for BF16 and MXFP8.
+    BF16 selects the single-projection kernel for ImplDesc.act_func of
+    "identity", "srelu" or "tanh_clamp_srelu_act". Its intermediate_gateup_size
+    is the full FC2 K dimension and output_dtype selects the final row dtype.
     For other formats only inference is available. Requesting training explicitly
     for those formats fails before allocating any workspace.
     """
@@ -233,6 +238,13 @@ class BatchInvariantMegaMoE(KernelFactory):
         kind = problem.get("quant_kind")
         if kind not in ("bf16", *_MXFP8, *_BLOCK_SCALED, "bf16_nvfp4", *_W8A16):
             raise ValueError(f"Unsupported batch_invariant quant_kind={kind!r}.")
+        if kind != "bf16" and "output_dtype" in problem:
+            raise ValueError("batch_invariant ProblemDesc.output_dtype requires quant_kind='bf16'.")
+        if kind != "bf16" and impl.get("act_func") in ("identity", "srelu", "tanh_clamp_srelu_act"):
+            raise ValueError("A pointwise batch_invariant ImplDesc.act_func requires quant_kind='bf16'.")
+        for field in ("act_func", "tanh_clamp_scale"):
+            if field in problem:
+                raise ValueError(f"Set {field} on ImplDesc for the BF16 PTW kernel.")
         for field in (
             "expert_count",
             "intermediate_gateup_size",

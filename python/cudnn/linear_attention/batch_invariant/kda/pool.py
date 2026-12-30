@@ -168,6 +168,7 @@ class ExactPool:
             return torch.zeros(shape, dtype=dtype, device=dev)
 
         with _own_tensors(), torch.cuda.device(dev):
+            self._default_slots = torch.arange(S, dtype=torch.int32, device=dev)
             self.cnt = torch.full((S, HV), -1, dtype=torch.int32, device=dev)
             self.stamp = zeros(S, HV, STAMP, dtype=torch.float32)
             self.state_bf16 = zeros(S, HV, HEAD_DIM, HEAD_DIM)
@@ -179,6 +180,7 @@ class ExactPool:
             self.l_rows = zeros(S, HV, CHUNK, CHUNK)
 
             self._side_tensors = (
+                self._default_slots,
                 self.cnt,
                 self.stamp,
                 self.state_bf16,
@@ -207,6 +209,12 @@ class ExactPool:
             rec_spans = () if self.record is None else self.record.spans
             ranges = self._side_spans + rec_spans + tuple(init_order.span(t) for t in extra_written)
             init_order.order_behind(self._pending, stream, ranges)
+
+    def default_slots(self, n: int) -> torch.Tensor:
+        """The identity slot map may be read by prefill before the first step launch."""
+        self._order_side_buffers()
+        self._default_slots.record_stream(torch.cuda.current_stream(self.device))
+        return self._default_slots[:n]
 
     def mutable(self) -> Tuple[torch.Tensor, ...]:
         """Tensors a decode step may mutate besides the pool and the newly written open-chunk row."""

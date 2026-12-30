@@ -9,7 +9,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass._mlir import ir
 from cutlass.cute.typing import Pointer
-from cutlass.cutlass_dsl import Int32, extract_mlir_values, new_from_mlir_values
+from cutlass.cutlass_dsl import Int32, Int64, extract_mlir_values, new_from_mlir_values
 
 from ......helpers.dsl_helpers import spin_peek, spin_wait
 from .....schedulers.fc12_mapping import BlockPhase, SwapAbFc12WorkTileInfo, peek_ready_bit
@@ -139,7 +139,12 @@ class SwapAbFc12Bf16Extension:
 
     @cute.jit
     def get_gmem_tensor(
-        self, tensor_name: TensorRole, tensor: cute.Tensor, work_tile: SwapAbFc12WorkTileInfo
+        self,
+        tensor_name: TensorRole,
+        tensor: cute.Tensor,
+        work_tile: SwapAbFc12WorkTileInfo,
+        *,
+        use_stg_fc1: cutlass.Constexpr[bool] = False,
     ) -> Tuple[cute.Tensor, Optional[Pointer]]:
         """Resolve one kernel tensor to its current expert/task-tile view."""
         expert_idx = work_tile.expert_idx
@@ -152,6 +157,9 @@ class SwapAbFc12Bf16Extension:
             return (_rewrite_tensor_shape(result, (shape[0], shape[1], singleton)), None)
 
         if cutlass.const_expr(tensor_name in ("fc1_activation", "fc2_activation", "d", "c")):
+            # Real pool pointers need a wide row-stride product. TMA uses row coordinates.
+            if cutlass.const_expr(tensor_name == "c" or use_stg_fc1):
+                data_token_offset = Int64(data_token_offset)
             result = cute.domain_offset((data_token_offset, 0, 0), tensor)
             return (_rewrite_tensor_shape(result, (shape[0], shape[1], singleton)), None)
 

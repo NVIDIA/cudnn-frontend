@@ -44,16 +44,32 @@ def moe_prepare_weights(
     intermediate_scales=None,
     device=None,
     block_scales=None,
+    checkpoint_layout=None,
+    weight_scales=None,
+    input_scales=None,
+    intermediate_scales_inv=None,
+    gate_first=False,
+    inplace=False,
+    out=None,
 ):
     """Prepare expert weights for reuse across batches. fc1 is [E, 2I, H] (up then gate) or [E, I, H], fc2 is [E, H, I].
 
     recipe is bf16, fp8_per_tensor, nvfp4, mxfp4, mxfp4_mxfp8 or mxfp4_bf16 (weight then activation).
     For mxfp4_bf16 supply floating weights (converted to BF16 per expert) or packed uint8 weights with the last dimension halved
     and block_scales=(fc1_scales, fc2_scales), uint8 UE8M0 with one byte per 32 elements along K.
-    H and I must be multiples of 128 and at most 65536 for floating weights. Gated FC1 stores up rows first, then gate rows.
-    FP8 requires hidden_states_scale_global and intermediate_scale_global, both encoding multipliers.
+    For mxfp4_bf16, H and I must be multiples of 128 and at most 65536 for floating weights. Gated FC1 stores up rows first, then gate rows.
+    Quantizing floating weights to FP8 requires hidden_states_scale_global and intermediate_scale_global, both encoding multipliers.
     NVFP4 accepts global_scales=(fc1_scales, fc2_scales), intermediate="per_token" or "static", and
     intermediate_scales for the static recipe. FP4 weights may be packed onto an explicit CUDA device.
+
+    Use checkpoint_layout="linear" for prequantized fp8_per_tensor, nvfp4, mxfp4 or mxfp4_mxfp8.
+    FP8 takes E4M3 weights, weight_scales (one FP32 dequantization factor per expert for each matrix) and
+    input_scales (one dequantization factor per layer input). NVFP4 takes weight_scales and block_scales.
+    Both MXFP4 recipes take only block_scales. FP4 codes are packed uint8 and linear scale bytes have one
+    entry per 16 (NV) or 32 (MX) K elements. Set gate_first for gate/up order or inplace to consume FC1.
+    Use checkpoint_layout="prepared" for trusted interleaved weights and already swizzled FP4 scales.
+    Supply both FP8 encoding multipliers or the static NVFP4 intermediate_scales_inv to reuse them directly.
+    out reuses the scale buffers of an earlier pack. Use pack.restore_weights() to recover linear weights.
     The returned weight object fixes the activation and numerical recipe of moe_forward. Only batch_invariant=True is served.
     """
     require_batch_invariant(batch_invariant)
@@ -66,22 +82,32 @@ def moe_prepare_weights(
     if gated and fc1.shape[1] % 2:
         raise ValueError("gated fc1 must have an even number of up and gate rows")
     fp4 = recipe in ("nvfp4", "mxfp4", "mxfp4_mxfp8", "mxfp4_bf16")
-    if block_scales is not None and recipe != "mxfp4_bf16":
+    checkpoint = checkpoint_layout is not None
+    if checkpoint:
+        if recipe in ("bf16", "mxfp4_bf16"):
+            raise ValueError(f"checkpoint_layout does not apply to {recipe}")
+        if global_scales is not None:
+            raise ValueError("checkpoints take weight_scales (dequantization factors), not global_scales")
+    elif any(v is not None for v in (weight_scales, input_scales, intermediate_scales_inv, out)) or gate_first or inplace:
+        raise ValueError("checkpoint options require checkpoint_layout='linear' or 'prepared'")
+    elif block_scales is not None and recipe != "mxfp4_bf16":
         raise ValueError("block_scales applies only to mxfp4_bf16")
     if fc1.device != fc2.device:
         raise ValueError("fc1 and fc2 must be on the same device")
-    if not fp4 and device is not None:
+    if not checkpoint and not fp4 and device is not None:
         raise ValueError("device option applies only to FP4 recipes")
     if recipe != "fp8_per_tensor" and (hidden_states_scale_global is not None or intermediate_scale_global is not None):
         raise ValueError("hidden_states_scale_global and intermediate_scale_global apply only to fp8_per_tensor")
-    if recipe != "nvfp4" and (intermediate != "per_token" or intermediate_scales is not None or global_scales is not None):
-        raise ValueError("intermediate, intermediate_scales and global_scales apply only to nvfp4")
-    if recipe == "fp8_per_tensor" and (hidden_states_scale_global is None or intermediate_scale_global is None):
+    if recipe != "nvfp4" and (
+        intermediate != "per_token" or intermediate_scales is not None or global_scales is not None or intermediate_scales_inv is not None
+    ):
+        raise ValueError("intermediate, intermediate_scales, intermediate_scales_inv and global_scales apply only to nvfp4")
+    if not checkpoint and recipe == "fp8_per_tensor" and (hidden_states_scale_global is None or intermediate_scale_global is None):
         raise ValueError("fp8_per_tensor requires hidden_states_scale_global and intermediate_scale_global")
     pack_device = fc1.device if device is None else torch.device(device)
     fc1, fc2 = fc1.detach(), fc2.detach()
     # A packed checkpoint only needs a layout change and can stay on the host.
-    host_checkpoint = block_scales is not None and pack_device.type == "cpu"
+    host_checkpoint = (checkpoint or block_scales is not None) and pack_device.type == "cpu"
     if host_checkpoint:
         from cudnn.frost.buffers import cutedsl_requirement_error
 
@@ -90,6 +116,28 @@ def moe_prepare_weights(
             raise ImportError(error)
     with torch.no_grad(), nullcontext() if host_checkpoint else _device(pack_device):
         common = dict(gated=gated, act=activation, params=activation_params)
+        if checkpoint:
+            from ._checkpoint import prepare_checkpoint
+
+            return prepare_checkpoint(
+                fc1,
+                fc2,
+                recipe,
+                checkpoint_layout,
+                pack_device,
+                **common,
+                gate_first=gate_first,
+                inplace=inplace,
+                out=out,
+                weight_scales=weight_scales,
+                input_scales=input_scales,
+                block_scales=block_scales,
+                hidden_states_scale_global=hidden_states_scale_global,
+                intermediate_scale_global=intermediate_scale_global,
+                intermediate=intermediate,
+                intermediate_scales=intermediate_scales,
+                intermediate_scales_inv=intermediate_scales_inv,
+            )
         if recipe == "mxfp4_bf16":
             from .api_w4a16 import MoEWeightsW4A16
 

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pack logical gate-then-up weights for the gate16/up16 MegaMoE inference kernels."""
+"""Pack logical MegaMoE weights, interleaving gate and up only for a gated FC1."""
 
 from __future__ import annotations
 
@@ -12,9 +12,9 @@ from .._types import BlockScaledTensor
 from .mxfp8._adapter import _stack_blocked_scales, _tensor_fingerprint, _to_blocked_bytes
 
 
-def _kernel_rows(tensor: torch.Tensor, fc1: bool) -> torch.Tensor:
+def _kernel_rows(tensor: torch.Tensor, interleave: bool) -> torch.Tensor:
     """Make contiguous [E, N, K] rows, applying the same FC1 permutation to payload and scales."""
-    if fc1:
+    if interleave:
         experts, reduction, columns = tensor.shape
         # Split gate and up before grouping their output channels into pairs of 16.
         paired = tensor.unflatten(2, (2, -1, 16)).permute(0, 3, 2, 4, 1)
@@ -25,8 +25,8 @@ def _kernel_rows(tensor: torch.Tensor, fc1: bool) -> torch.Tensor:
     return rows if rows.data_ptr() % 16 == 0 else rows.clone()
 
 
-def _packed_scales(scale: torch.Tensor, fc1: bool) -> torch.Tensor:
-    rows = _kernel_rows(scale.view(torch.uint8), fc1)
+def _packed_scales(scale: torch.Tensor, interleave: bool) -> torch.Tensor:
+    rows = _kernel_rows(scale.view(torch.uint8), interleave)
     experts, columns, _ = rows.shape
     # Each expert starts a new 128-row atom. Aligned experts can be swizzled in one pass.
     if columns % 128 == 0:
@@ -34,16 +34,15 @@ def _packed_scales(scale: torch.Tensor, fc1: bool) -> torch.Tensor:
     return _stack_blocked_scales(rows)
 
 
-def _pack(kind: str, request: _ForwardCall) -> dict[str, torch.Tensor]:
+def _pack(kind: str, request: _ForwardCall, fc1_projections: int) -> dict[str, torch.Tensor]:
     result = {}
     for name, weight in (("fc1", request.fc1_weight), ("fc2", request.fc2_weight)):
-        fc1 = name == "fc1"
+        interleave = name == "fc1" and fc1_projections == 2
         if kind == "bf16":
-            # The kernel reads storage directly, including when FC2 is already K-major.
-            result[name + "_weight"] = _kernel_rows(weight.detach().resolve_neg(), fc1).transpose(1, 2)
+            result[name + "_weight"] = _kernel_rows(weight.detach().resolve_neg(), interleave).transpose(1, 2)
             continue
-        payload = _kernel_rows(weight.data.view(torch.uint8), fc1)
-        scales = _packed_scales(weight.scale, fc1)
+        payload = _kernel_rows(weight.data.view(torch.uint8), interleave)
+        scales = _packed_scales(weight.scale, interleave)
         # W4A16 consumes raw bytes for both tensors. The block-scaled MMA kernels
         # accept the same packed FP4 pairs with their native torch dtype.
         dtype = torch.float4_e2m1fn_x2 if kind in ("nvfp4", "mxfp4", "mxfp4_mxfp8") else weight.data.dtype
@@ -62,8 +61,9 @@ def _pack(kind: str, request: _ForwardCall) -> dict[str, torch.Tensor]:
 class BiWeights:
     """Cache a single validated weight pair. The backend orders calls across streams."""
 
-    def __init__(self, kind: str) -> None:
+    def __init__(self, kind: str, *, fc1_projections: int = 2) -> None:
         self._kind = kind
+        self._fc1_projections = fc1_projections
         self.clear()
 
     def clear(self) -> None:
@@ -98,7 +98,7 @@ class BiWeights:
                 tensor.record_stream(stream)
 
         self.clear()
-        packed = _pack(self._kind, request)
+        packed = _pack(self._kind, request, self._fc1_projections)
         if versioned:
             self._sources, self._key, self._packed = sources, key, packed
         return packed

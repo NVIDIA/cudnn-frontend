@@ -124,6 +124,7 @@ def test_the_rows_of_a_pass_and_the_parts_of_a_long_prompt():
     assert (row.key, row.rows, row.serves) == ("torch_ref.gdn_prompt", (1, ROWS), "up to 8,192 rows")
     above = configs.PROMPT_PROVIDERS["linear_attention.prompt"][:-1]  # ... and the kernel rows above it take the same number
     assert [row.key for row in above] == [
+        "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+fe.batch_invariant_matmul_bf16",
         "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates",
         "fe.gated_delta_net+torch_ref.gdn_chains",
     ] and all(row.rows == (2, ROWS) and row.serves.startswith("2 to 8,192 rows") for row in above)

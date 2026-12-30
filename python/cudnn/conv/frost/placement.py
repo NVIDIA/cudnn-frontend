@@ -91,6 +91,34 @@ no losses and one SM100 flushed tie. Automatic training warm/flushed geomeans
 are 1.420/1.320 (SM100) and 1.356/1.334 (SM107). These are training estimates,
 not held-out GO. Unmeasured alignments remain behind the backend.
 
+
+Low-channel rules use training seed 208811 (64 cells per SM100/SM107), with
+independent validation/hold-out seeds 208812/208813 (32 cells each). Training
+stratifies Ci4/8/16/32, filters 3/7, strides 1/2 and small/large images,
+with both FP16/BF16 and equal plain/bias/ReLU/bias+ReLU coverage. The measured
+sampled envelope is N1..8, H/W48..288, Ci4..32 (4-aligned), Co16..64
+(16-aligned), padding 0/1. Timing follows the captured warm/flushed protocol above.
+Ranking and promotion project this envelope onto per-sample geometry: the
+short-grid cutoff uses Ho*Wo, and no batch-size cutoff changes promotion.
+Batch-dependent address and grid safety checks still apply. This preserves
+the selected reduction algorithm when batch neighbors change; it does not
+claim timing measurements for every admitted batch size.
+Only the first fitted legal candidate can lead; alternate/unmeasured cases trail.
+
+* Ci>16 -> TRAIL on both GPUs: the 16-cell upper band includes losses on
+  small and large images. Cells 050/051 (224x288), 056/057 (64x112), and
+  060/061 (96x96) span warm 0.608..0.801/flushed 0.500..0.693 on SM100 and
+  warm 0.485..0.783/flushed 0.337..0.703 on SM107. The whole band spans
+  warm 0.608..6.930/flushed 0.500..5.429 and 0.485..5.778/0.337..4.802,
+  respectively. The broad exclusion retains winning cells too.
+* Before the per-sample projection, the remaining 48/64 cells led on each GPU. Their first-plan minimum
+  warm/flushed ratios are 1.007/0.998 on SM100 and 1.045/0.953 on SM107.
+  Training estimated automatic-routing geomeans are 1.338/1.367 and
+  1.388/1.385 respectively; these historical training estimates do not qualify
+  the projected policy. Validation/hold-out must be rerun without refitting.
+* SM103 is not natively qualified and always TRAILs. It retains the same
+  legal configuration proposals for explicit replay and autotuning.
+
 """
 
 from math import prod
@@ -99,6 +127,9 @@ from cudnn import data_type
 
 from .depthwise_configs import choose, measured_placement
 from .small_dense_configs import measured_placement as small_dense_measured_placement
+
+
+from .low_channel_configs import choose as choose_low_channel, measured_placement as low_channel_measured_placement
 
 LEAD = "lead"
 TRAIL = "trail"
@@ -152,9 +183,19 @@ def _small_dense(engine_name, facts, config):
     return LEAD if leading else TRAIL
 
 
+def _low_channel(engine_name, facts, config):
+    if engine_name != "conv_low_channel":
+        return None
+    if not low_channel_measured_placement(facts, config) or config != choose_low_channel(facts)[0]:
+        return TRAIL
+    # The upper channel band has mixed wins at both small and large spatial
+    # extents. Keep the entire band behind the backend, including its wins.
+    return LEAD if facts.image.dim[1] <= 16 else TRAIL
+
+
 # Each rule accepts (engine_name, Conv2dFacts, Config) and returns a
 # placement or None outside its measured domain. First applicable rule wins.
-RULES = (_depthwise, _small_dense)
+RULES = (_depthwise, _small_dense, _low_channel)
 
 
 def position(engine_name, facts, config):
