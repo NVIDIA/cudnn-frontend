@@ -2078,11 +2078,24 @@ def test_sm100_paged_d128_one_packed_tile_splits_at_any_head_count(h_q, h_kv, s_
 
 @pytest.mark.host_only(100)
 @pytest.mark.L0
-@pytest.mark.parametrize("s_q,s_kv,leads", [(4, 131168, True), (8, 262144, True), (4, 262145, False), (16, 131168, False)])
-def test_b200_paged_d128_prefix_rule_admits_one_tile_caches_past_128k(s_q, s_kv, leads):
+@pytest.mark.parametrize(
+    "h_q,h_kv,b,s_q,s_kv,leads",
+    [
+        (128, 8, 4, 4, 131168, True),
+        (128, 8, 4, 8, 262144, True),
+        (128, 8, 4, 4, 262145, False),
+        (128, 8, 4, 16, 131168, False),  # past one packed tile
+        (128, 32, 16, 32, 131200, True),
+        (128, 32, 32, 32, 131200, False),  # split partials past the caller workspace: the split declines, so no lead
+        (512, 32, 2, 4, 131200, False),  # past the split's heads
+    ],
+    ids=["kv131168", "kv256k", "kv_past_256k", "two_tiles", "partials_fit", "partials_past_budget", "h512"],
+)
+def test_b200_paged_d128_prefix_rule_admits_one_tile_caches_past_128k_only_split(h_q, h_kv, b, s_q, s_kv, leads):
     from cudnn.sdpa.fwd import placement
 
-    assert placement._sm100_paged_d128_prefix(_sm100_paged_prefix(128, 128, 8, b=4, s_q=s_q, s_kv=s_kv, max_total_seq_len_q=None)) == leads
+    facts = _sm100_paged_prefix(128, h_q, h_kv, b=b, s_q=s_q, s_kv=s_kv, max_total_seq_len_q=None)
+    assert placement._sm100_paged_d128_prefix(facts) == leads
 
 
 @pytest.mark.host_only(100)

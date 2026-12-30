@@ -2874,10 +2874,9 @@ def _sm100_paged_d128_long_prefix(facts, group: int) -> bool:
 def _sm100_paged_d128_prefix(facts) -> bool:
     """cc 10.0 / 10.3 paged bf16 d128 GQA prefix, S_q < S_kv, exact declaration with or without a total-Q (module docstring).
     Groups 3-7 lead up to one 128-token tile, where single-Q (S_q = 1) and multi-Q pack them whole."""
-    from .heuristics import SM100_PAGED_D128_ONE_TILE_MAX_KV, sm100_paged_d128_one_tile
+    from .heuristics import sm100_paged_d128_one_tile_split
 
     group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
-    max_kv = max(SM100_PAGED_D128_PREFIX_MAX_KV, SM100_PAGED_D128_ONE_TILE_MAX_KV) if sm100_paged_d128_one_tile(facts) else SM100_PAGED_D128_PREFIX_MAX_KV
     return (
         facts.device_cc in SM100_PAGED_D128_PREFILL_CCS
         and facts.has_paged_kv
@@ -2889,7 +2888,8 @@ def _sm100_paged_d128_prefix(facts) -> bool:
         and SM100_PAGED_D128_PREFIX_Q[0] <= facts.s_q
         and (facts.s_q <= SM100_PAGED_D128_PREFIX_Q[1] or _sm100_paged_d128_long_prefix(facts, group))
         and (facts.s_q >= 16 or (facts.thd and facts.s_kv >= SM100_PAGED_D128_PREFIX_SHORT_MIN_KV))
-        and facts.s_q < facts.s_kv <= max_kv
+        and facts.s_q < facts.s_kv
+        and (facts.s_kv <= SM100_PAGED_D128_PREFIX_MAX_KV or sm100_paged_d128_one_tile_split(facts))
         and facts.page_size in SM100_PAGED_D128_PREFIX_PAGES
         and facts.causal
         and facts.bottom_right
