@@ -1857,6 +1857,16 @@ class pygraph:
             return self
         return self._filter_notes("numerical", notes, keep=True)
 
+    def _backend_entry_barred(self, cfg) -> bool:
+        """Whether a filter set before planning bars backend entry ``cfg``: the
+        same rule ``_barred_indices`` applies to a backend entry once it is ranked."""
+        if self._requires_batch_invariant:
+            return True
+        if not self._barred_names or cfg.cpp_index is None:
+            return False
+        name = self._lowered_graph.get_plan_name_at_index(cfg.cpp_index)
+        return any(p in name for p in self._barred_names)
+
     @property
     def _requires_batch_invariant(self) -> bool:
         return bool(self._note_filters) and ("numerical", cudnn.numerical_note.BATCH_INVARIANT, True) in self._note_filters

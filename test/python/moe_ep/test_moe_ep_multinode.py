@@ -318,28 +318,36 @@ _MIXED_CGA_PHASE_INTERLEAVE = {"mixed_cga": True, "scheduling": "phase_interleav
 
 
 @pytest.mark.parametrize(
-    "combine_format",
+    "ep_size,combine_format,sm_dispatch,rank_dedup",
     [
-        pytest.param("bf16", id="combine-wgrad-ep8-world8-rolling-rank-bf16"),
-        pytest.param("mxfp8", id="combine-wgrad-ep8-world8-rolling-rank-mxfp8"),
+        pytest.param(ep, fmt, mode == "sm", dedup == "rank", id=f"combine-wgrad-ep{ep}-world{ep}-{mode}-{dedup}-{fmt}")
+        for ep in (8, 16, 32)
+        for mode, dedup in (("sm", "rank"), ("rolling", "rank"), ("sm", "off"), ("baseline", "off"))
+        if ep == 16 or dedup == "rank"
+        for fmt in ("bf16", "mxfp8")
     ],
 )
-def test_combine_wgrad_multinode(torchrun_world, combine_format):
+def test_combine_wgrad_multinode(torchrun_world, ep_size, combine_format, sm_dispatch, rank_dedup, record_property):
     world = torchrun_world
-    if world.world_size != 8 or world.local_world_size != 4:
-        pytest.skip("Combine–WGrad EP8 requires two nodes with four ranks each")
-    layout = [None] * 8
+    if world.world_size != ep_size or world.local_world_size != 4:
+        pytest.skip(f"Combine–WGrad EP{ep_size} test requires {ep_size // 4} nodes with four ranks each")
+    layout = [None] * ep_size
     dist.all_gather_object(layout, (socket.gethostname(), torch.cuda.get_device_capability(world.device)))
     assert all(capability == (10, 7) for _, capability in layout), layout
     hosts = [host for host, _ in layout]
-    assert hosts[:4] == [hosts[0]] * 4 and hosts[4:] == [hosts[4]] * 4 and hosts[0] != hosts[4], hosts
+    assert len(set(hosts)) == ep_size // 4 and hosts == [host for host in hosts[::4] for _ in range(4)], hosts
+    # Route to the opposite half of the group so EP16 traffic crosses the old eight-offset boundary.
     _run_combine_wgrad_case(
         device=world.device,
         ep_group=dist.group.WORLD,
         rank=world.rank,
-        world=8,
+        world=ep_size,
+        record_metrics=record_property,
         combine_format=combine_format,
-        peer_stride=4,
+        peer_stride=ep_size // 2,
+        check_routes=True,
+        sm_dispatch=sm_dispatch,
+        rank_dedup=rank_dedup,
         replays=20,
     )
 
@@ -555,3 +563,79 @@ def test_training_prepare_multinode_rejects_rank_schema_mismatch(
         assert "symmetric workspace region counts differ" in message or "ABI differs" in message, f"rank {world.rank} got unexpected prepare error: {message}"
     finally:
         op.close()
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_nvfp4_training_ep8_peer_preparation(torchrun_world, fused):
+    """Use the same global batch and weight banks to check both kinds of peer arena."""
+    from cudnn.moe_ep import (
+        MoeEp,
+        MoeEpConfig,
+        MoeEpDataPathConfig,
+        MoeEpModelConfig,
+        MoeEpNvfp4ForwardWeights,
+        MoeEpParallelConfig,
+        MoeEpTrainingBackwardOutputs,
+        MoeEpTrainingForwardOutputs,
+        MoeFormat,
+    )
+    from moe_ep.test_nvfp4_megamoe_backward import _alloc_bundle, _ref_moe_swiglu_autograd, _require_sm100
+
+    world = torchrun_world
+    if world.world_size != 8:
+        pytest.skip("requires EP8")
+    _require_sm100()
+    t, e, h, i, k = 32, 2, 256, 256, 2
+    device = world.device
+    batch, experts = t * world.world_size, e * world.world_size
+    tokens = slice(world.rank * t, (world.rank + 1) * t)
+    bank = slice(world.rank * e, (world.rank + 1) * e)
+    cfg = MoeEpConfig(
+        model=MoeEpModelConfig(num_experts=experts, hidden_size=h, intermediate_size=i, top_k=k),
+        parallel=MoeEpParallelConfig(ep_group=dist.group.WORLD, max_tokens_per_rank=t),
+        data_path=MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, nvfp4_fused_forward=fused),
+    )
+    with MoeEp(cfg) as op:
+        requirements = op.prepare_training(device=device)
+        record = _alloc_bundle(requirements, MoeEpTrainingForwardOutputs, device)
+        out = _alloc_bundle(requirements, MoeEpTrainingBackwardOutputs, device)
+        # Each rank has just 64 probability gradients per batch. Test each full
+        # batch and each rank across batches, using the same cosine limits for both.
+        generator = torch.Generator(device=device)
+
+        def sample(*shape):
+            return torch.randn(shape, device=device, generator=generator, dtype=torch.bfloat16)
+
+        statistics = []
+        for seed in range(17, 21):
+            generator.manual_seed(seed)
+            x, dy = sample(batch, h) * 0.5, sample(batch, h) * 0.5
+            w1, w2 = sample(experts, 2 * i, h) * 0.1, sample(experts, h, i) * 0.1
+            ids = sample(batch, experts).float().topk(k, dim=-1).indices.int()
+            prob = sample(batch, k).float().softmax(dim=-1)
+            fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(
+                w1[bank],
+                w2[bank],
+                input_norm=2688.0 / x.abs().amax().float().reshape(1),
+                fc1_norm_const=torch.full((e,), 1344.0, device=device),
+                fused_forward=fused,
+            )
+            dw1, dw2 = torch.empty_like(w1[bank], dtype=torch.float32), torch.empty_like(w2[bank], dtype=torch.float32)
+            y = op.training_forward(x[tokens], ids[tokens], prob[tokens], weights=fw, out=record)
+            dx, dp, _ = op.training_backward(dy[tokens], ids[tokens], prob[tokens], weights=bw, forward_record=record, out=out, dw1=dw1, dw2=dw2)
+            refs = _ref_moe_swiglu_autograd(x, w1, w2, ids, prob, dy)
+            products = []
+            for actual, ref, rows in zip((y, dx, dw1, dw2, dp), refs, (tokens, tokens, bank, bank, tokens)):
+                a, b = actual.float().flatten(), ref[rows].flatten()
+                products.append(torch.stack((a @ b, a @ a, b @ b)))
+            statistics.append(torch.stack(products))
+
+        local = torch.stack(statistics)
+        gathered = [torch.empty_like(local) for _ in range(world.world_size)]
+        dist.all_gather(gathered, local)
+        stats = torch.stack(gathered)
+        for group, totals in (("seed", stats.sum(dim=0)), ("rank", stats.sum(dim=1))):
+            dot, norm_a_sq, norm_b_sq = totals.unbind(dim=-1)
+            scores = dot / (norm_a_sq * norm_b_sq).sqrt()
+            for name, values, limit in zip(("y", "dx", "dw1", "dw2", "dprob"), scores.T.tolist(), (0.96, 0.94, 0.94, 0.94, 0.94)):
+                assert all(score > limit for score in values), f"{name} cosine by {group} must exceed {limit}: {values}"

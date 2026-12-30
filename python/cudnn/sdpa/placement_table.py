@@ -22,17 +22,20 @@ hand-written rules in ``sdpa/fwd/placement.py`` / ``sdpa/bwd/heuristics.py`` dec
 from __future__ import annotations
 
 import math
-from typing import Dict, FrozenSet, NamedTuple, Optional, Tuple
+from typing import Dict, FrozenSet, NamedTuple, Optional, Tuple, Union
 
 import cudnn
 
 
 class Entry(NamedTuple):
-    direction: str  # "always" | "never" | "ge" | "le"
+    direction: str  # "always" | "never" | "ge" | "le" | "tree"
     log2_work: Optional[float]  # the threshold for "ge" / "le", in the entry's feature
     study: str  # the frozen study that produced it (grid + holdout hashes live in its record)
     feature: str = "cost"  # which scalar the threshold reads: a key of FEATURES
     also: Optional[Tuple[str, float, str]] = None  # (direction, threshold, feature): a second condition a lead must also meet
+    # direction "tree": a generated decision tree, a leaf (True LEAD, False TRAIL, None: no verdict, the hand rules decide)
+    # or (feature, threshold, node if <= threshold, node if above)
+    tree: Optional[Union[bool, Tuple]] = None
 
 
 def _dtype_name(dtype) -> Optional[str]:
@@ -269,6 +272,24 @@ def _sm100_window_decode_partial_pack(row: str, facts) -> bool:
     return pack is not None and 1 < pack < facts.h_q // facts.h_kv
 
 
+def _sm100_window_decode_swap_ab(row: str, facts) -> bool:
+    """cc 10.0 windowed single-row D128 decode on the swap-AB tile's eight-row body (the heuristics' own eligibility: paged, padded
+    Q, G <= 8), the family sm100_window_decode_famkey_20261229 timed apart from the single-Q tile. G = 16 rides the 16-row swap-AB
+    body but was timed in the single-Q class and stays there."""
+    from cudnn.sdpa.fwd import heuristics
+
+    group = facts.h_q // max(1, facts.h_kv)
+    return (
+        row == "sdpa_fwd_prefill_sm100"
+        and tuple(facts.device_cc or ()) == (10, 0)
+        and facts.s_q == 1
+        and facts.window_left is not None
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and group <= 8
+        and heuristics.sm100_d128_paged_swap_ab(facts, 1, group, 1) > 0
+    )
+
+
 def _sm100_q1_paged_decode(row: str, facts, thd: bool = False) -> bool:
     """cc 10.0 unwindowed paged single-row GQA decode at D64 or D128 (the domain of sm100_q1_paged_d64_d128_v2_20261227 and its D128
     re-score sm100_q1_paged_d128_v4_20261227), with a padded Q, or with a THD Q when ``thd``."""
@@ -397,7 +418,8 @@ def sm120_dense_q_split_leads(facts, spec, knobs) -> bool:
 
 
 def _packed_split(row: str, facts) -> bool:
-    """A paged GQA prefix the SM100 row packs and splits (``heuristics.sm100_paged_packed_split_choice``): a different kernel
+    """A paged GQA prefix the SM100 row packs and splits (``heuristics.sm100_paged_packed_split_choice``, or at D128
+    ``heuristics.paged_thd_split_choice``): a different kernel
     regime from the unsplit graphs beside it (B200 D64: 0.02-0.61 of the backend split, 0.24-1.08 unsplit), so it is a class
     of its own, read from the row's own decision as ``_unpacked_decode`` is."""
     if row != "sdpa_fwd_prefill_sm100" or not facts.has_paged_kv or facts.h_q == facts.h_kv:
@@ -417,6 +439,8 @@ def _packed_split(row: str, facts) -> bool:
         if in_pilot_domain(facts) or in_wide_half_domain(facts) or in_small_half_domain(facts)
         else spec.capabilities
     )
+    if (facts.d_qk, facts.d_v) == (128, 128) and heuristics.paged_thd_split_choice(spec.capabilities, facts)[0] > 1:
+        return True  # the D128 split chooser places these ahead of any class entry; a tree fitted on unsplit plans never answers them
     return heuristics.sm100_paged_packed_split_choice(caps, facts) > 1
 
 
@@ -664,6 +688,8 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         group = "gqa_xwide"
     if group == "gqa" and _sm100_q1_paged_d128_untimed_group(row, facts):
         group = "gqa_untimed"
+    if group == "gqa" and _sm100_window_decode_swap_ab(row, facts):
+        group = "gqa_swap_ab"
     if group == "gqa" and _sm100_q1_paged_decode(row, facts, thd=True):
         # THD Q keys apart of the padded-Q entries; sm100_q1_paged_untimed_v5 timed THD groups 2-32 only.
         group = "gqa_untimed" if facts.h_q // max(1, facts.h_kv) > 32 else "gqa_thd"
@@ -769,6 +795,16 @@ def log2_kv_over_window(facts) -> float:
     return 0.0 if facts.window_left is None else math.log2(s_kv / min(s_kv, facts.window_left + 1))
 
 
+def _group(facts) -> float:
+    return float(facts.h_q // max(1, facts.h_kv))
+
+
+def _token_major_pool(facts) -> float:
+    """1.0 for a token-major (NHD) paged K pool, 0.0 for head-major (HND) or dense K."""
+    k = getattr(facts, "k_t", None)
+    return float(bool(facts.has_paged_kv and k is not None and k.get_stride()[2] >= k.get_stride()[1]))
+
+
 FEATURES = {
     "cost": log2_work,
     "tiles": log2_tiles,
@@ -778,8 +814,14 @@ FEATURES = {
     "waves": log2_cluster_waves,
     "kv_tiles": log2_kv_tiles,
     "kvw": log2_kv_over_window,
+    "group": _group,
+    "page": lambda facts: float(facts.page_size or 0),
+    "pool_nhd": _token_major_pool,
+    "total_declared": lambda facts: float(facts.max_total_seq_len_q is not None),
+    "thd": lambda facts: float(bool(facts.thd)),
 }
-"""The scalars a class may be thresholded on; the generator picks, per class, the one its data is monotone in."""
+"""The scalars a class may be thresholded on; the generator picks, per class, the one its data is monotone in. A tree entry may also
+split on the categorical facts its class holds (group, page size, pool order, total-Q declaration, THD Q), read as numbers."""
 
 
 PART_TRANSFERS: Dict[Tuple[int, int], Tuple[Tuple[int, int], FrozenSet[str]]] = {
@@ -986,7 +1028,12 @@ sm107_d128_paged_q1_lead_20261223 and of sm90_paged_unmeasured_20261228's d192 x
 moved)."""
 
 
-def _answer(entry: Entry, facts) -> bool:
+def _answer(entry: Entry, facts) -> Optional[bool]:
+    if entry.direction == "tree":
+        node = entry.tree
+        while isinstance(node, tuple):
+            node = node[2] if FEATURES[node[0]](facts) <= node[1] else node[3]
+        return node
     if entry.direction in ("always", "never"):
         return entry.direction == "always"
     lead = _holds(entry.direction, entry.log2_work, entry.feature, facts)
@@ -1125,6 +1172,10 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # sides (changed-cell geomean 0.886 / 0.928).
     # sm100_q1_paged_untimed_v5_20261228: its 172 holdout cells timed in f16 (same board and backend) passed the same bar on all six class sides
     # (changed-cell geomean 0.163-0.586, net time saved > 0).
+    # sm100_window_decode_famkey_20261229: its 144 holdout cells timed in f16 (B200, cuDNN 9.24.0.43 and 9.30.0.39) passed the bf16 rules'
+    # bar on both swap-AB class sides (changed-cell geomean 0.843-0.874 / 0.796-0.801, worst 1.083).
+    # sm100_window_decode_v930_20261230: its 120 holdout cells timed in f16 (B200, cuDNN 9.24.0.43 and 9.30.0.39) under the bf16 rule: changed-cell
+    # geomean 0.827 / 0.760, net time saved 1822 / 1417 us, worst 1.131.
     ("sdpa_fwd_prefill_sm100", "f16"): (
         "bf16",
         frozenset(
@@ -1146,6 +1197,8 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm100_q1_paged_d64_wide_group_v3_20261227",
                 "sm100_q1_paged_untimed_v5_20261228",
                 "sm100_swa_prefill_20261031",
+                "sm100_window_decode_famkey_20261229",
+                "sm100_window_decode_v930_20261230",
                 "sm100_window_decode_v2_20261121",
                 "sm103_swa_prefill_20261031",
             }
@@ -1383,6 +1436,28 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa", True): Entry(
         "le", 30.427, "sm100_q1_paged_d64_d128_v2_20261227", "cost", ("ge", 9.908, "kv")
     ),
+    # study sm100_paged_d128_tree_20261229 (benchmark/placement_gen/tree; B200 1000 W, cuDNN 9.30.0.39, S12 paired-clock ABBA):
+    # verdict trees for paged d128 GQA causal prefill, bf16 and f16 pooled; THD Q at groups 3-16 only (elsewhere a None leaf
+    # leaves the hand rules to decide). cc 10.0: 660 train cells, a fresh 150-cell holdout.
+    # fmt: off
+    ('sdpa_fwd_prefill_sm100', (10, 0), 'bf16', (128, 128), 'prefill', 'paged', 'causal_br', False, 'gqa', False): Entry("tree", None, "sm100_paged_d128_tree_20261229", tree=('thd', 0.5, None, ('group', 2.5, None, ('group', 16.5, ('kv_tiles', 3.084963, False, ('q', 9.292481, ('cost', 26.775373, ('total_declared', 0.5, True, False), ('q', 7.292481, True, ('group', 6.5, ('cost', 32.453445, True, ('kv', 16.792481, False, True)), True))), ('thd', 0.5, ('group', 7.5, False, ('page', 24.0, False, True)), True))), None)))),
+    ('sdpa_fwd_prefill_sm100', (10, 0), 'f16', (128, 128), 'prefill', 'paged', 'causal_br', False, 'gqa', False): Entry("tree", None, "sm100_paged_d128_tree_20261229", tree=('thd', 0.5, None, ('group', 2.5, None, ('group', 16.5, ('kv_tiles', 3.084963, False, ('q', 9.292481, ('cost', 26.775373, ('total_declared', 0.5, True, False), ('q', 7.292481, True, ('group', 6.5, ('cost', 32.453445, True, ('kv', 16.792481, False, True)), True))), ('thd', 0.5, ('group', 7.5, False, ('page', 24.0, False, True)), True))), None)))),
+    ('sdpa_fwd_prefill_sm100', (10, 0), 'bf16', (128, 128), 'prefill', 'paged', 'causal_br', False, 'gqa', True): Entry("tree", None, "sm100_paged_d128_tree_20261229", tree=('thd', 0.5, None, ('group', 2.5, None, ('group', 16.5, ('cost', 25.881043, ('thd', 0.5, ('cost', 23.781121, ('kv', 6.292481, False, ('kv_tiles', 2.292481, False, True)), True), ('kv', 7.509795, False, ('waves', -0.916972, True, False))), ('group', 3.5, ('kv_tiles', 12.011888, ('rows', 14.12337, True, False), True), ('kv', 17.000148, True, ('thd', 0.5, False, True)))), None)))),
+    ('sdpa_fwd_prefill_sm100', (10, 0), 'f16', (128, 128), 'prefill', 'paged', 'causal_br', False, 'gqa', True): Entry("tree", None, "sm100_paged_d128_tree_20261229", tree=('thd', 0.5, None, ('group', 2.5, None, ('group', 16.5, ('cost', 25.881043, ('thd', 0.5, ('cost', 23.781121, ('kv', 6.292481, False, ('kv_tiles', 2.292481, False, True)), True), ('kv', 7.509795, False, ('waves', -0.916972, True, False))), ('group', 3.5, ('kv_tiles', 12.011888, ('rows', 14.12337, True, False), True), ('kv', 17.000148, True, ('thd', 0.5, False, True)))), None)))),
+    ('sdpa_fwd_prefill_sm100', (10, 0), 'bf16', (128, 128), 'prefill', 'paged_bounded', 'causal_br', False, 'gqa', False): Entry("tree", None, "sm100_paged_d128_tree_20261229", tree=('thd', 0.5, None, ('group', 2.5, None, ('group', 16.5, ('kv', 16.5, ('tiles', 7.953445, ('page', 24.0, True, False), True), ('rows', 32.775373, ('rows', 31.084963, ('pool_nhd', 0.5, True, False), False), True)), None)))),
+    ('sdpa_fwd_prefill_sm100', (10, 0), 'f16', (128, 128), 'prefill', 'paged_bounded', 'causal_br', False, 'gqa', False): Entry("tree", None, "sm100_paged_d128_tree_20261229", tree=('thd', 0.5, None, ('group', 2.5, None, ('group', 16.5, ('kv', 16.5, ('tiles', 7.953445, ('page', 24.0, True, False), True), ('rows', 32.775373, ('rows', 31.084963, ('pool_nhd', 0.5, True, False), False), True)), None)))),
+    # cc 10.3 (GB300, cuDNN 9.30.0.39; q1 pools also scored on 9.24.0.43): 1,100 train cells, a fresh 250-cell holdout.
+    ('sdpa_fwd_prefill_sm100', (10, 3), 'bf16', (128, 128), 'prefill', 'paged', 'causal_br', False, 'gqa', False): Entry("tree", None, "sm100_paged_d128_tree_20261229", tree=('thd', 0.5, None, ('group', 2.5, None, ('group', 16.5, ('kv_tiles', 2.792481, False, ('kv', 8.292481, ('cost', 26.696158, False, True), ('q', 7.292481, True, ('thd', 0.5, ('kv', 11.377444, ('cost', 30.860336, True, ('group', 5.5, False, True)), ('rows', 20.199372, True, False)), ('group', 3.5, ('kv_tiles', 9.792481, True, ('waves', 5.00696, False, True)), True))))), None)))),
+    ('sdpa_fwd_prefill_sm100', (10, 3), 'f16', (128, 128), 'prefill', 'paged', 'causal_br', False, 'gqa', False): Entry("tree", None, "sm100_paged_d128_tree_20261229", tree=('thd', 0.5, None, ('group', 2.5, None, ('group', 16.5, ('kv_tiles', 2.792481, False, ('kv', 8.292481, ('cost', 26.696158, False, True), ('q', 7.292481, True, ('thd', 0.5, ('kv', 11.377444, ('cost', 30.860336, True, ('group', 5.5, False, True)), ('rows', 20.199372, True, False)), ('group', 3.5, ('kv_tiles', 9.792481, True, ('waves', 5.00696, False, True)), True))))), None)))),
+    ('sdpa_fwd_prefill_sm100', (10, 3), 'bf16', (128, 128), 'prefill', 'paged', 'causal_br', False, 'gqa', True): Entry("tree", None, "sm100_paged_d128_tree_20261229", tree=('thd', 0.5, None, ('group', 2.5, None, ('group', 16.5, ('cost', 25.881043, ('thd', 0.5, ('cost', 23.781121, ('kv', 6.292481, False, ('kv_tiles', 2.292481, False, True)), True), ('kv', 7.509795, False, ('waves', -0.955446, True, False))), ('group', 3.5, ('kv', 11.332348, False, True), ('kv', 8.038408, ('cost', 26.669925, False, ('q', 7.292481, True, ('kv_tiles', 7.660964, True, False))), ('cost', 38.670681, True, ('cost', 38.997406, False, True))))), None)))),
+    ('sdpa_fwd_prefill_sm100', (10, 3), 'f16', (128, 128), 'prefill', 'paged', 'causal_br', False, 'gqa', True): Entry("tree", None, "sm100_paged_d128_tree_20261229", tree=('thd', 0.5, None, ('group', 2.5, None, ('group', 16.5, ('cost', 25.881043, ('thd', 0.5, ('cost', 23.781121, ('kv', 6.292481, False, ('kv_tiles', 2.292481, False, True)), True), ('kv', 7.509795, False, ('waves', -0.955446, True, False))), ('group', 3.5, ('kv', 11.332348, False, True), ('kv', 8.038408, ('cost', 26.669925, False, ('q', 7.292481, True, ('kv_tiles', 7.660964, True, False))), ('cost', 38.670681, True, ('cost', 38.997406, False, True))))), None)))),
+    ('sdpa_fwd_prefill_sm100', (10, 3), 'bf16', (128, 128), 'prefill', 'paged_bounded', 'causal_br', False, 'gqa', False): Entry("tree", None, "sm100_paged_d128_tree_20261229", tree=('thd', 0.5, None, ('group', 2.5, None, ('group', 16.5, True, None)))),
+    ('sdpa_fwd_prefill_sm100', (10, 3), 'f16', (128, 128), 'prefill', 'paged_bounded', 'causal_br', False, 'gqa', False): Entry("tree", None, "sm100_paged_d128_tree_20261229", tree=('thd', 0.5, None, ('group', 2.5, None, ('group', 16.5, True, None)))),
+    ('sdpa_fwd_prefill_sm100', (10, 3), 'bf16', (128, 128), 'q1', 'paged', 'none', False, 'gqa', False): Entry("tree", None, "sm100_paged_d128_tree_20261229", tree=('thd', 0.5, None, ('group', 2.5, None, ('group', 16.5, ('kv', 9.0, ('thd', 0.5, True, False), ('thd', 0.5, ('cost', 23.457575, False, ('tiles', 6.292481, ('kv', 11.5, True, ('kv_tiles', 8.292481, True, ('waves', -1.162965, ('kv_tiles', 10.792481, True, False), True))), ('page', 48.0, True, False))), True)), None)))),
+    ('sdpa_fwd_prefill_sm100', (10, 3), 'f16', (128, 128), 'q1', 'paged', 'none', False, 'gqa', False): Entry("tree", None, "sm100_paged_d128_tree_20261229", tree=('thd', 0.5, None, ('group', 2.5, None, ('group', 16.5, ('kv', 9.0, ('thd', 0.5, True, False), ('thd', 0.5, ('cost', 23.457575, False, ('tiles', 6.292481, ('kv', 11.5, True, ('kv_tiles', 8.292481, True, ('waves', -1.162965, ('kv_tiles', 10.792481, True, False), True))), ('page', 48.0, True, False))), True)), None)))),
+    ('sdpa_fwd_prefill_sm100', (10, 3), 'bf16', (128, 128), 'q1', 'paged', 'none', False, 'gqa', True): Entry("tree", None, "sm100_paged_d128_tree_20261229", tree=('thd', 0.5, None, ('group', 2.5, None, ('group', 16.5, ('kv', 9.22431, ('thd', 0.5, ('page', 96.0, False, ('tiles', 5.5, False, True)), False), ('thd', 0.5, False, True)), None)))),
+    ('sdpa_fwd_prefill_sm100', (10, 3), 'f16', (128, 128), 'q1', 'paged', 'none', False, 'gqa', True): Entry("tree", None, "sm100_paged_d128_tree_20261229", tree=('thd', 0.5, None, ('group', 2.5, None, ('group', 16.5, ('kv', 9.22431, ('thd', 0.5, ('page', 96.0, False, ('tiles', 5.5, False, True)), False), ('thd', 0.5, False, True)), None)))),
+    # fmt: on
     # study sm100_q1_paged_d128_v4_20261227 (B200 1000 W, cold timing; GB200 check): sm100_q1_paged_d64_d128_v2_20261227's frozen D128 rules,
     # re-scored on fresh head pairs (G2-G32) and re-timed v2 holdout cells with the cluster-reduce split at 148 and 152 SMs.
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "none", False, "gqa", False): Entry(
@@ -1424,11 +1499,19 @@ TABLE: Dict[Tuple, Entry] = {
     # study sm100_window_decode_v2_20261121: windowed paged single-row decode, each cc fit on its own board (B200 for cc 10.0, B300
     # for cc 10.3). FROST leads between a grid floor and a rows / cost ceiling; partial packs key apart (`_sm100_window_decode_partial_pack`),
     # and unpacked groups keep no entry.
+    # study sm100_window_decode_v930_20261230 replaces the single-Q class on the KV tile (B200 and GB200, cuDNN 9.24.0.43 and 9.30.0.39);
+    # its launch-form, fold and backend-version terms are `placement._sm100_window_decode_single_q_trails`.
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", False): Entry(
-        "le", 11.246, "sm100_window_decode_v2_20261121", "rows", ("ge", 6.696, "tiles")
+        "le", 10.696, "sm100_window_decode_v930_20261230", "tiles", ("ge", 11.044, "kv")
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", True): Entry(
         "le", 11.246, "sm100_window_decode_v2_20261121", "rows", ("ge", 6.904, "tiles")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa_swap_ab", False): Entry(
+        "le", 9.624, "sm100_window_decode_famkey_20261229", "kvw", ("ge", 11.357, "kv")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa_swap_ab", True): Entry(
+        "le", 12.085, "sm100_window_decode_famkey_20261229", "rows", ("ge", 6.696, "tiles")
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa_partial", False): Entry(
         "le", 11.246, "sm100_window_decode_v2_20261121", "rows", ("ge", 7.292, "tiles")

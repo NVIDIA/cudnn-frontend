@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -37,6 +37,18 @@ class BackendUnavailableError(RuntimeError):
 class _TrainingPreflightError:
     kind: str
     message: str
+
+
+class _TrainingCollectiveError(RuntimeError):
+    """A failed exchange, distinct from a successful exchange that rejected preparation."""
+
+
+@contextmanager
+def _training_collective():
+    try:
+        yield
+    except Exception as exc:
+        raise _TrainingCollectiveError(f"MoeEp training collective failed: {exc}") from exc
 
 
 def training_collective_device(group: dist.ProcessGroup | None, device: torch.device | None):
@@ -75,7 +87,7 @@ def gather_training_preflight(
 
     payload = value if error is None else _TrainingPreflightError(type(error).__name__, str(error))
     gathered: list[object] = [None] * config.topology.ep_size
-    with training_collective_device(group, device):
+    with _training_collective(), training_collective_device(group, device):
         dist.all_gather_object(gathered, payload, group=group)
     if error is not None:
         raise error
@@ -91,9 +103,43 @@ def training_preflight(config: ResolvedMoeEpConfig, *, device: torch.device | No
     error = None
     try:
         yield
-    except Exception as exc:
+    except BaseException as exc:
         error = exc
     gather_training_preflight(config, device=device, stage=stage, error=error)
 
 
 __all__: list[str] = []
+
+
+class _TrainingPeerPreparation:
+    """Keep the local error exchange outside every blocking operation."""
+
+    def __init__(self, local, config, device):
+        self.local = local
+        self.config = config
+        self.device = device
+
+    def begin_local(self, stage):
+        self.local.enter_context(training_preflight(self.config, device=self.device, stage=stage))
+
+    def gather(self, value, *, stage, error):
+        self.local.close()
+        values = gather_training_preflight(self.config, value, device=self.device, stage=stage, error=error)
+        self.begin_local("NVFP4 arena preparation")
+        return values
+
+    def connect(self, rendezvous, buffer, group):
+        # A failed rendezvous must never cause another exchange on this group.
+        self.local.close()
+        with _training_collective():
+            handle = rendezvous(buffer, group)
+        self.begin_local("NVFP4 peer binding")
+        return handle
+
+
+@contextmanager
+def training_peer_preparation(config: ResolvedMoeEpConfig, device: torch.device):
+    with ExitStack() as local:
+        peers = _TrainingPeerPreparation(local, config, device)
+        peers.begin_local("NVFP4 local preparation")
+        yield peers

@@ -227,6 +227,9 @@ def test_training_dedup_candidate_keys_use_effective_mode():
     explicit_rank = replace(baseline, input_dedup_mode="rank")
     ds3 = replace(baseline, dgrad_optimization="ds3_ep4_pattern")
     ds3_rank = replace(ds3, input_dedup_mode="rank")
+    sm = replace(baseline, dgrad_optimization="sm_specialized")
+    assert _training_tuning_key(sm) == _training_tuning_key(replace(sm, input_dedup_mode="off"))
+    assert _training_tuning_key(sm) != _training_tuning_key(replace(sm, dfc2_role_clusters=6))
     standalone = replace(explicit_rank, token_back_mode="standalone_warps")
     candidates = [explicit_off, explicit_rank, ds3, ds3_rank, standalone]
     assert normalize_candidates(baseline, candidates, warmup_iters=0, timed_iters=1, max_candidates=4, key=_training_tuning_key) == (

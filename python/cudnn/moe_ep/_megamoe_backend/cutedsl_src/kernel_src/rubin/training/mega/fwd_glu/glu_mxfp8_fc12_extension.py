@@ -162,10 +162,23 @@ class GluMxFp8Fc12SchedExtension:
         return self.fc1_ring_slots > 0 and self.fc2_read_target > 0
 
     @cute.jit
+    def _ring_row_offset_for_tile(self, tile_m_idx: Int32, cum_block_count: Int32) -> Int32:
+        """Row offset that lands ``(tile_m_idx, cum_block_count)``'s expert-local rows in its ring slot."""
+        local_block = tile_m_idx // Int32(self.cluster_m)
+        if cutlass.const_expr(self.fc1_ring_slots > 0 and (self.fc1_ring_slots & (self.fc1_ring_slots - 1)) == 0):
+            slot = (cum_block_count + local_block) & Int32(self.fc1_ring_slots - 1)
+        else:
+            slot = (cum_block_count + local_block) % Int32(self.fc1_ring_slots)
+        return (slot - local_block) * Int32(self.fc1_ring_block_rows)
+
+    @cute.jit
     def _ring_row_offset(self, work_tile: NonSwapAbFc12WorkTileInfo) -> Int32:
         """Row offset that lands this tile's expert-local rows in its ring slot."""
         local_block = work_tile.tile_m_idx // Int32(self.cluster_m)
-        slot = (work_tile.cumulative_token_block_count + local_block) % Int32(self.fc1_ring_slots)
+        if cutlass.const_expr(self.fc1_ring_slots > 0 and (self.fc1_ring_slots & (self.fc1_ring_slots - 1)) == 0):
+            slot = (work_tile.cumulative_token_block_count + local_block) & Int32(self.fc1_ring_slots - 1)
+        else:
+            slot = (work_tile.cumulative_token_block_count + local_block) % Int32(self.fc1_ring_slots)
         return (slot - local_block) * Int32(self.fc1_ring_block_rows)
 
     @cute.jit
@@ -192,10 +205,9 @@ class GluMxFp8Fc12SchedExtension:
     def signal_fc2_ring_read(self, counter_slot: Int32) -> None:
         """Count one finished FC2 tile (its A operand fully consumed) for this block.
 
-        Relaxed on purpose: the count must not order the tile's FC2 output stores before it
-        (a release here waits for all of them, ~10 us per launch at DS3). The A-operand TMA
-        loads it vouches for are already complete: the MMA consumed them before the
-        accumulator this epilogue waited on became full.
+        A relaxed increment avoids waiting for the tile's FC2 output stores. The A-operand
+        TMA loads are already complete because the MMA consumed them before the accumulator
+        this epilogue waited on became full.
         """
         if cutlass.const_expr(self.fc1_ring_enabled):
             red_add_relaxed_gpu_s32(self.fc2_read_done_pointer + counter_slot, Int32(1))

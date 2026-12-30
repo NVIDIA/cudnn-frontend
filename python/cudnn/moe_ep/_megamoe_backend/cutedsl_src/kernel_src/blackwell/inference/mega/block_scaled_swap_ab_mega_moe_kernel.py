@@ -45,6 +45,8 @@ from .....helpers.smem_workspace import SmemWorkspace
 from .....helpers.topk_reduce import REDUCE_OPERAND_ALIGN_BYTES, TopkReduce, check_reduce_operand_alignment
 from .....helpers.topk_reduce_dedup import TopkReduceDedup
 from .....helpers.utils import ceil_div, ring_token_blocks_in_effect, round_up
+from .....helpers.macro_batch import macro_batch_geometry
+from .....helpers.relay_implementation import relay_implementation
 from .....helpers.helper_weight_ready_gate import (
     derive_helper_weight_ready_topology,
     make_helper_weight_ready_generation_gate,
@@ -176,6 +178,11 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             "token_back_ready_granularity": OptionalRequirement(str),
             "reduce_topk_in_kernel": bool,
             "skip_topk_reduce": OptionalRequirement(bool),
+            "relay_implementation": OptionalRequirement(str),
+            "tile_queue_policy": OptionalRequirement(str),
+            "token_in_queue_policy": OptionalRequirement(str),
+            "macro_batch_mode": OptionalRequirement(str),
+            "macro_batch_size": OptionalRequirement(int),
             "helper_expert_count": OptionalRequirement(int),
             # > 0: the router maps this many experts' staged ids to slots and counts them (adaptive load balancer;
             # communication/nvlink_domain/adaptive_route.py). 0 (the default) builds the kernel without it.
@@ -214,6 +221,24 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             problem_desc, impl_desc, rubin=False, genphase=False
         )
 
+        self.relay_implementation = relay_implementation(impl_desc)
+
+        # Internal (macro, expert) groups share the original weight tensors.
+        # Only the opt-in experiment expands the router/scheduler expert axis.
+        self.macro_batch_mode = impl_desc.get("macro_batch_mode", "off")
+        if self.macro_batch_mode not in ("off", "whole", "chunk"):
+            raise ValueError("macro_batch_mode must be off, whole or chunk")
+        self.macro_batch_size = impl_desc.get("macro_batch_size", 8192)
+        self.macro_count, self.macro_chunks = macro_batch_geometry(
+            problem_desc["max_tokens_per_rank"], self.macro_batch_mode, self.macro_batch_size)
+        self.weight_expert_count = problem_desc["expert_count"]
+        if self.macro_batch_mode != "off":
+            if (impl_desc.get("tile_queue_policy") != "relay_first"
+                or impl_desc.get("token_in_queue_policy", "relay_first") != "relay_first"
+                or impl_desc.get("reduce_topk_in_kernel")
+                or impl_desc.get("helper_expert_count", 0)):
+                raise ValueError("macro batches require relay-first input/compute, separate reduce and no helpers")
+            problem_desc = ProblemDesc({**problem_desc, "expert_count": (self.macro_count + 1) * self.weight_expert_count})
         self.expert_count = problem_desc["expert_count"]
         self.intermediate_gateup_size = problem_desc["intermediate_gateup_size"]
         self.hidden_size = problem_desc["hidden_size"]
@@ -320,6 +345,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         # relay warps, no component token in the compile-cache name; the internode keys must be absent. True selects
         # the internode_gin component (communication/internode/).
         self.internode = bool(impl_desc.get("internode", False))
+        if self.relay_implementation == "legacy" and not self.internode:
+            raise ValueError("legacy relay requires internode GIN")
         self.token_comm_kind = impl_desc.get("token_comm_kind", "internode_gin" if self.internode else "nvlink")
         if self.token_comm_kind not in ("nvlink", "internode_gin"):
             raise ValueError(f"token_comm_kind must be 'nvlink' or 'internode_gin', got {self.token_comm_kind!r}.")
@@ -539,11 +566,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 "num_accumulator_consumer_warps_per_cta": len(self.epilogue_warp_ids),
                 "communication_enabled": True,
                 "token_back_push_data": self.token_comm.token_back_push_data,
-                "fc1_epi_flag_batch": self.epi_flag_batches[0],
-                "epi_async_release": impl_desc.get("epi_async_release", True),
-                "fc2_epi_flag_batch": self.epi_flag_batches[1],
-                # With the local FC2 output in the ring workspace an FC2 tile stores into the ring slot of its
-                # block and publishes its completion per block.
+                "fc1_epi_flag_batch": 1 if impl_desc.get("tile_queue_policy", "fifo") == "relay_first" else self.epi_flag_batches[0],
+                "epi_async_release": False if impl_desc.get("tile_queue_policy", "fifo") == "relay_first" else impl_desc.get("epi_async_release", True),
+                "fc2_epi_flag_batch": 1 if impl_desc.get("tile_queue_policy", "fifo") == "relay_first" else self.epi_flag_batches[1],
                 "fc2_output_ring_blocks": self.ring_token_blocks if self.ring_covers_fc2_output else 0,
                 "fc2_done_release_scope": self.token_comm.fc2_done_release_scope,
                 # Optional int: absent when the component has no relay records (validation rejects None).
@@ -570,7 +595,23 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         scheduler_type = (
             BlackwellFusedFc12Scheduler if self.schedule_mode == "grouped" else PhaseInterleavedFc12Scheduler
         )
+        if impl_desc.get("tile_queue_policy", "fifo") == "relay_first":
+            from ....schedulers.relay_first_scheduler import RelayFirstFc12Scheduler
+            scheduler_type = RelayFirstFc12Scheduler
         self.scheduler = scheduler_type(fc12_problem_desc, resolved_impl_desc)
+        self.tile_queue_policy = impl_desc.get("tile_queue_policy", "fifo")
+        if self.tile_queue_policy not in ("fifo", "relay_first"):
+            raise ValueError("tile_queue_policy must be fifo or relay_first")
+        if self.tile_queue_policy == "relay_first":
+            if (not self.internode or not self.token_comm.relays
+                or self.quant_kind != QuantKind.nvfp4
+                or self.cluster_shape_mn != (1, 1) or self.use_2cta_instrs
+                or self.mixed_cga_config.is_mixed or self.work_id_mode != "atomic_counter"
+                or self.schedule_mode != "phase_interleave"
+                or self.helper_expert_count
+                or self.ring_token_blocks or self.combine_dedup or self.adaptive_route_experts):
+                raise ValueError("relay_first requires Blackwell NVFP4 internode GIN, phase_interleave, "
+                                 "atomic_counter, cluster=(1,1), single CTA and no permutation/helpers")
         if self.combine_dedup:
             self.epilogue = SwapABGatedActEpilogueDedup(fc12_problem_desc, resolved_impl_desc)
         else:
@@ -606,10 +647,10 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         self.masks_invalid_combine_slots = not self.reduce_topk_in_kernel and not self.internode
         # The reduce and the route reset read the caller's ids: with the adaptive route those are expert ids, of which
         # the router routes [0, adaptive_route_experts) only, so the rest are dropped on both sides.
-        routed_ids = self.adaptive_route_experts or self.expert_count
+        routed_ids = self.adaptive_route_experts or self.weight_expert_count
         # With relay tokens the reduce adds one returned BF16 node partial per remote node (I11).
         internode_reduce = (
-            (self.local_expert_count, self.token_comm.ranks_per_node, self.token_comm.relay_slot_count)
+            (self.weight_expert_count // self.world_size, self.token_comm.ranks_per_node, self.token_comm.relay_slot_count)
             if self.token_comm.relay_slot_count > 0
             else None
         )
@@ -1044,6 +1085,28 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             )
         self.scheduler.register_device_workspace(device_workspace)
         self.token_comm.register_device_workspace(device_workspace)
+        if self.tile_queue_policy == "relay_first":
+            device_workspace.register("relay_first.layout", Int32, (self.local_expert_count, 3),
+                                      stride=(3, 1), buffer_space="shared")
+            device_workspace.register("relay_first.gather_claim", Int32, (1,),
+                                      buffer_space="local", reset="tail_reset")
+            device_workspace.register("relay_first.gather_done", Int32, (1,),
+                                      buffer_space="local", reset="tail_reset")
+            route_shape = (self.token_comm.relay_slot_count, self.max_tokens_per_rank, self.topk)
+            device_workspace.register("relay_first.route_done_ptr", Int64, route_shape,
+                                      stride=(self.max_tokens_per_rank * self.topk, self.topk, 1), buffer_space="local")
+            device_workspace.register("relay_first.route_mapped", Int32,
+                                      (self.token_comm.relay_slot_count, self.max_tokens_per_rank),
+                                      stride=(self.max_tokens_per_rank, 1), buffer_space="local", reset="tail_reset")
+            device_workspace.register("relay_first.fc1_issued", Int32, (counter_slot_count,), stride=(32,), byte_alignment=128,
+                                      buffer_space="local", reset="tail_reset")
+            device_workspace.register("relay_first.fc2_arrived", Int32, (counter_slot_count,), stride=(32,), byte_alignment=128,
+                                      buffer_space="local", reset="tail_reset")
+        if self.tile_queue_policy == "relay_first":
+            device_workspace.register("relay_first.fc2_ready_mirror", Int32,
+                                      (self.token_comm.ranks_per_node, counter_slot_count),
+                                      stride=(counter_slot_count * 32, 32), byte_alignment=128,
+                                      buffer_space="shared", reset="tail_reset")
         device_workspace.finalize()
         return device_workspace
 
@@ -1129,6 +1192,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             f"{'inkernel_redg' if self.reduce_topk_in_kernel else 'separate_reduce'}"
             # Empty for the NVLink-domain component: the internode=False kernel carries no component token.
             + (f"_{self.token_comm.name_token}" if self.token_comm.name_token else "")
+            + ("_relayfirst_interonly_v1" if self.tile_queue_policy == "relay_first" else "")
             + "_dlb_v1"
             # The key has no effect, and no tag, with the local FC2 output in the ring workspace.
             + (
@@ -1405,7 +1469,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             fc2_bias,
             expects_fc1_bias=self.fc1_bias,
             expects_fc2_bias=self.fc2_bias,
-            local_experts=self.local_expert_count,
+            local_experts=self.weight_expert_count // self.world_size,
             fc1_rows=self.intermediate_gateup_size,
             hidden=self.hidden_size,
         )
@@ -1587,7 +1651,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             else None
         )
 
-        experts = self.local_expert_count
+        experts = self.weight_expert_count // self.world_size
         hidden = self.hidden_size
         intermediate_gateup = self.intermediate_gateup_size
         intermediate_downproj = intermediate_gateup // 2
@@ -1761,7 +1825,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             fc2_output_tma_tensor,
             fc2_output,
             fc2_output_sf,
-            (experts, intermediate_gateup, hidden),
+            (self.local_expert_count, intermediate_gateup, hidden),
             activation,
             activation_sf,
             pre_reduced_activation,
@@ -1966,6 +2030,12 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             is_fallback_cluster=is_fallback_cluster,
         )
         scheduler = self.scheduler
+        if cutlass.const_expr(self.tile_queue_policy == "relay_first"):
+            scheduler.bind_readiness(
+                self._device_workspace,
+                self.token_comm.fc1_ready_counter_pointer(self._device_workspace),
+                fc1_done_counter.iterator,
+            )
 
         fc2_spin_threshold = (intermediate_gateup + self._mainloop.cta_tile_m - 1) // self._mainloop.cta_tile_m
         helper_weight_ready_gate = None
@@ -1978,6 +2048,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 expected_generation=hot_expert_weight_ready_generation,
             )
         kernel_extension = BlockScaledSwapAbFc12Extension(
+            weight_expert_count=self.weight_expert_count // self.world_size if self.macro_batch_mode != "off" else 0,
             sf_vec_size=self.sf_vec_size,
             fc1_done_counter_pointer=fc1_done_counter.iterator,
             fc2_spin_threshold=fc2_spin_threshold,
@@ -2040,6 +2111,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                         prepared_tile.expert_idx, helper_ready_latched
                     )
                 scheduler.publish_work(prepared_tile)
+                if cutlass.const_expr(self.tile_queue_policy == "relay_first"):
+                    scheduler.mark_issued(prepared_tile)
                 iket.range_pop()
                 iket.range_push("scheduler.gen_work")
                 work_tile = scheduler.gen_next_work()
@@ -2141,6 +2214,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 optional_epilogue_args,
                 self.token_comm.relay_landing_tensor(self._device_workspace),
                 self.token_comm.fc2_done_fanout(self._device_workspace, peer_rank_ptr_mapper),
+                self._device_workspace.tensor("relay_first.fc2_arrived") if cutlass.const_expr(self.tile_queue_policy == "relay_first") else None,
+                self._device_workspace.tensor("relay_first.layout") if cutlass.const_expr(self.tile_queue_policy == "relay_first") else None,
+                self._device_workspace.tensor("relay_first.fc2_ready_mirror")[self.token_comm._local_rank % cutlass.Int32(self.token_comm.ranks_per_node), None] if cutlass.const_expr(self.tile_queue_policy == "relay_first") else None,
             )
             tmem_allocator.relinquish_alloc_permit()
             tmem_allocator.free(tmem_allocator.retrieve_ptr(self.acc_dtype), self._mainloop.num_tmem_alloc_cols)
@@ -2162,6 +2238,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 iket.range_push("mega.token_in")
                 self.token_comm.token_in(self._smem_workspace, smem_base)
                 iket.range_pop()
+                if cutlass.const_expr(self.tile_queue_policy == "relay_first"):
+                    self.token_comm.input_gather_tail_body(self._smem_workspace, smem_base)
                 if cutlass.const_expr(
                     self.token_comm.token_back_enabled
                     and self.token_back_mode not in ("standalone_warps",)
