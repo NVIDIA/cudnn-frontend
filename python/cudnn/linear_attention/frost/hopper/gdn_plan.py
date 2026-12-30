@@ -214,13 +214,9 @@ class CompiledGdn:
         chain_group = 0
         if not self.batch_invariant and "preceding_state_update" not in node.inputs and "composed_initial_state" not in node.inputs:
             chain_group = ragged_pieces(heads_out=HO, num_sm=self.num_sm, total_tokens=q_rows)
-            if chain_group and chain_by_cost and not chain_group_pays(
-                pieces=chain_group, num_seqs=N, heads_out=HO, num_sm=self.num_sm, total_tokens=q_rows
-            ):
+            if chain_group and chain_by_cost and not chain_group_pays(pieces=chain_group, num_seqs=N, heads_out=HO, num_sm=self.num_sm, total_tokens=q_rows):
                 chain_group = 0
-        if self.pieces and chain_by_cost and not chain_group and not chain_pays(
-            pieces=self.pieces, num_seqs=N, total_tokens=q_rows, split=dv_split
-        ):
+        if self.pieces and chain_by_cost and not chain_group and not chain_pays(pieces=self.pieces, num_seqs=N, total_tokens=q_rows, split=dv_split):
             self.pieces = 0
         self.chain = self.pieces > 0
         self.dv_split = not self.chain and dv_split
@@ -241,8 +237,11 @@ class CompiledGdn:
             )
             if self.tail is not None and self.tail.batch_base == 0 and ("preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs):
                 self.tail = None
-            if self.tail is not None and not self.tail.dv_split and chain_by_cost and not chain_pays(
-                pieces=self.tail.pieces, num_seqs=N, total_tokens=q_rows, tail=True
+            if (
+                self.tail is not None
+                and not self.tail.dv_split
+                and chain_by_cost
+                and not chain_pays(pieces=self.tail.pieces, num_seqs=N, total_tokens=q_rows, tail=True)
             ):
                 self.tail = None
         self.n_tiles = N * HO * self.tiles_per_head
