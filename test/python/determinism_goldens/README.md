@@ -84,6 +84,25 @@ Not covered: GB200 / GB300 / VR200; the disassembly is of the kept PTX assembled
 the launch loaded; the warm stress restores the slots inside its launch, so two copies and the call's verdict launch run
 between the helper's poison launch and the loop; on R100 its 576 thread blocks are 2.67 per SM, below the control's 3.
 
+### Prequantized batch-invariant routed MoE weights on SM100 (2026-12-28 PT)
+
+`ops.moe_prepare_weights` loads linear or already prepared weights for the existing forward-only
+per-tensor FP8, NVFP4 (per-token and static intermediate), MXFP4 and MXFP4 with MXFP8 activation recipes.
+No kernel arithmetic or golden record changes. Backward remains unsupported. SM103 and SM107 are unverified.
+
+On SM100 (148 SMs), torch 2.15.0+cu132, CUDA driver 13030, cuDNN 9.26 and CuTe DSL 4.8.1,
+`test_checkpoint_reload` compared the original pack and the restored and reloaded tensors byte for byte.
+For each recipe it compared four forward executions with concurrent stream work and a reordered subset with a duplicate token
+against the floating-weight preparation path (137 tokens, four experts, top two, H=I=128).
+`test_current_stream_and_cuda_graph` also verified that graph replay uses a second set of experts loaded into the original buffers.
+All five `test_checkpoint_flashinfer_parity` cases matched the FlashInfer `b2d7494ee` weight and scale bytes.
+
+From `test/python`, run `python -m pytest moe/cutedsl/test_batch_invariant_moe.py -m L0 -k 'checkpoint_reload or checkpoint_flashinfer_parity or current_stream_and_cuda_graph'`
+and `python -m pytest moe/cutedsl/test_moe_checkpoint.py -m cpu_only_test`.
+The 19 CPU cases cover both gate orders and ungated experts, the inverse permutation, padding and invalid reloads.
+The existing W4A16 identity case has no committed record for runtime `7a2f74b324cc8da1`.
+It matched a separate recording made on the unmodified `ffa0c0279` base and the input and output hashes in `aa6120c0182e69f6`.
+
 ### SM100 / SM103 / SM107 paged D128 FP8 64-row body: persistent CTAs (2026-12-28 PT)
 
 When a plan's grid runs more than two waves of units of at most 16 KV tiles (`contract.persist_fields`), the paged D128
