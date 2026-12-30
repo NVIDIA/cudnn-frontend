@@ -9,6 +9,12 @@ and SM103. On SM107, only dense forward convolution is supported, using
 each heuristic mode, SM107 prefers cuDNN backend plans over dense Frost
 Conv. You can still select Frost explicitly.
 
+On SM107, `cudnn.frost.cutedsl_runtime_available((10, 7))` checks for the
+native `sm_107a` target and a CUDA 13.4 or newer compiler. It can return
+`False` even when dense forward convolution is available through `sm_100f`
+with CuTe DSL 4.9 and a CUDA 12.9 compiler. Use the graph's `check_support()`
+to check the selected plan.
+
 `conv_depthwise` adds plain 2D depthwise convolution in slot 1 of the same family.
 `conv_small_dense` adds small-spatial dense 2D convolution in opt-in slot 2.
 

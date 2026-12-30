@@ -24,10 +24,10 @@ def cutedsl_runtime_available(device_cc=None) -> bool:
     """Whether the installed CuTe DSL can run the FROST engines -- on the part
     ``device_cc`` names, when one is given.
 
-    Two halves, each the engines' own gate (``python/cudnn/AGENTS.md`` Rule 7),
-    establishing common runtime eligibility. Individual engines can require a
-    newer DSL, compiler, or additional primitives; norm requires DSL 4.8.0 and
-    CUDA compiler 13.4 on SM107. True does not imply graph support:
+    This checks the DSL version and native target support. Individual
+    engines can require a newer DSL, compiler, or additional primitives.
+    For example, norm requires DSL 4.8.0 and CUDA compiler 13.4 on SM107.
+    A True result does not guarantee support for a specific graph.
 
     * **version** -- ``nvidia-cutlass-dsl`` is installed and not below
       :data:`cudnn.frost.buffers.CUTEDSL_MIN_VERSION`, the same floor as this
@@ -45,10 +45,12 @@ def cutedsl_runtime_available(device_cc=None) -> bool:
       A part below cc 8.0 has no target in any DSL and reads False.
       This half imports the DSL once, on a cc 10.7 part only.
 
-    A device-blind call (``device_cc=None``) answers the version half alone:
-    True there says nothing about a part the DSL has no target for, so a caller
-    that routes by GPU passes the GPU it routes to -- on a cc 10.7 part with a
-    DSL lacking ``sm_107a`` the blind form reads True while every FROST row declines.
+    With ``device_cc=None``, only the version is checked. Pass the device's
+    compute capability to check native target support as well.
+
+    On cc 10.7, rank-5 dense forward convolution can use the family target
+    ``sm_100f`` even when this native target check returns False. Use graph
+    support checks to determine whether a specific convolution is supported.
 
     False when the DSL is absent or below the floor (no exception); a
     ``device_cc`` that is not a pair of integers raises ``TypeError``.
