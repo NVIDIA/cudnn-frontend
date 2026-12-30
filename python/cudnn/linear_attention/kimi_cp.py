@@ -182,7 +182,7 @@ def prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, head_exchange=False):
     In eligible short-boundary packs, a 64-head forward can select a different
     prepared route. Set head_exchange=True on every rank to shard compact
     crossing scans by output head using two all-to-alls per direction when
-    the head count is divisible by the CP size. Neighbor routes keep priority.
+    there is at least one head per rank. Neighbor routes keep priority.
     Inspect plan.strategy_for_heads(Hout) for the route used.
     Interior neighbor shards also select local cuts by head count. Close the
     plan after its last explicit backward.

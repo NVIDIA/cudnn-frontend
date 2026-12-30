@@ -106,17 +106,33 @@ class PieceScan:
 class HeadExchange(PieceScan):
     """Transpose summary rows from [local rank, all heads] to [all ranks, owned heads]."""
 
-    def __init__(self, counts, spans, device, documents):
+    def __init__(self, counts, spans, device, documents, heads, rank):
         super().__init__(counts, spans, device)
         self.documents = documents
+        size = len(counts)
+        self.splits = None
+        if heads % size:
+            # Spread extra heads across the group instead of concentrating
+            # the longest scans and heaviest receives on the first nodes.
+            cuts = [r * heads // size for r in range(size + 1)]
+            self.splits = [b - a for a, b in zip(cuts, cuts[1:])]
+            self.owned = [self.splits[rank]] * size
 
-    def _exchange(self, x, plan):
-        size = len(self.counts)
-        out = torch.empty_like(x)
-        dist.all_to_all_single(out, x, group=plan.group)
-        remote_bytes = x.nbytes // size * (size - 1)
-        plan.sent_bytes += remote_bytes
-        plan.received_bytes += remote_bytes
+    def _exchange(self, x, plan, *, return_seeds=False):
+        if self.splits is None:
+            out = torch.empty_like(x)
+            dist.all_to_all_single(out, x, group=plan.group)
+            local_bytes = x.nbytes // len(self.counts)
+        else:
+            # One split unit is a whole head. The inverse transpose returns
+            # each contiguous head range to its original token rank.
+            send, recv = (self.owned, self.splits) if return_seeds else (self.splits, self.owned)
+            x = x.view(-1, *x.shape[-2:])
+            out = x.new_empty((sum(recv), *x.shape[1:]))
+            dist.all_to_all_single(out, x, output_split_sizes=recv, input_split_sizes=send, group=plan.group)
+            local_bytes = self.owned[0] * x[0].nbytes
+        plan.sent_bytes += x.nbytes - local_bytes
+        plan.received_bytes += out.nbytes - local_bytes
         return out
 
     def _return_seeds(self, updates, transitions, plan, reverse):
@@ -125,7 +141,7 @@ class HeadExchange(PieceScan):
         states = torch.zeros_like(updates)
         for lo, hi in self.documents if reverse else reversed(self.documents):
             self._scan_into(updates[lo:hi], transitions[lo:hi], states[lo:hi], reverse)
-        incoming = self._exchange(states, plan).flatten(0, 1).unsqueeze(0)
+        incoming = self._exchange(states, plan, return_seeds=True).view(1, -1, *states.shape[2:])
         if not self.spans:
             return None
         if len(self.spans) == 1:
@@ -543,7 +559,7 @@ class CrossingPieceExchange:
         return chain
 
     def uses_head_exchange(self, heads):
-        return self.head_exchange and self.size > 1 and heads % self.size == 0 and bool(self.crossing_docs)
+        return self.head_exchange and self.size > 1 and heads >= self.size and bool(self.crossing_docs)
 
     def _schedule_for_heads(self, heads):
         sched = self._by_heads.get(heads)
@@ -599,7 +615,7 @@ class CrossingPieceExchange:
 
         if self.uses_head_exchange(heads):
             documents = [(a // slab, (b - 1) // slab + 1) for a, b in self.crossing_docs]
-            scan = HeadExchange(self.frag_counts, frag_spans, self.device, documents)
+            scan = HeadExchange(self.frag_counts, frag_spans, self.device, documents, heads, rank)
         else:
             scan = PieceScan(self.frag_counts, frag_spans, self.device)
         sched = (scan, run_objs, tuple(frag_piece_counts))

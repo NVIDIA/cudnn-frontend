@@ -100,7 +100,7 @@ def make_plan(bounds, mode, heads=64):
         plan = prepare_kda_cp(cu, dist.group.WORLD, head_exchange=True)
         if plan.strategy_for_heads(heads) != mode:
             plan.close()
-            raise ValueError("--compare-head-exchange requires a compact crossing plan and evenly divisible output heads")
+            raise ValueError("--compare-head-exchange requires a compact crossing plan and at least one output head per rank")
         return plan
     if mode == "auto":
         return prepare_kda_cp(cu, dist.group.WORLD)

@@ -87,7 +87,7 @@ def test_short_chain_dispatch(monkeypatch):
     with closing(prepare_kda_cp(bounds, None, head_exchange=True)) as plan:
         assert plan.strategy_for_heads(64) == "doc_boundary"
         assert plan.strategy_for_heads(32) == "head_exchange"
-        assert plan.strategy_for_heads(48) == "pieces"
+        assert plan.strategy_for_heads(48) == "head_exchange"
         assert plan.strategy_for_heads(16) == "pieces"
     with pytest.raises(ValueError, match="head_exchange"):
         prepare_kda_cp(bounds, None, head_exchange=1)
@@ -136,7 +136,8 @@ def test_crossing_scan_discards_padding(monkeypatch):
 
 @pytest.mark.L0
 @pytest.mark.cpu_only_test
-def test_head_exchange_junction(monkeypatch):
+@pytest.mark.parametrize("heads", [8, 10])
+def test_head_exchange_junction(monkeypatch, heads):
     """Rank 0 owns heads despite having no crossing tokens. Rank 2 is a junction."""
     from types import SimpleNamespace
 
@@ -144,7 +145,7 @@ def test_head_exchange_junction(monkeypatch):
 
     plan = SimpleNamespace(group=None, sent_bytes=0, received_bytes=0)
     exchange = CrossingPieceExchange([0, 8, 20, 32], 4, 0, torch.device("cpu"), head_exchange=True)
-    scan, runs, _ = exchange._schedule_for_heads(8)
+    scan, runs, _ = exchange._schedule_for_heads(heads)
     assert not runs
     # Simulate the two owned heads from each rank. Distinct values at the
     # junction distinguish the nonzero incoming state from the next zero seed.
@@ -153,10 +154,14 @@ def test_head_exchange_junction(monkeypatch):
     expected = iter((packed, None, -updates.flatten(0, 1), None))
     returned = []
 
-    def exchange_rows(out, local, group):
+    def exchange_rows(out, local, group, input_split_sizes=None, output_split_sizes=None):
         rows = next(expected)
+        if heads == 10:
+            owners, tokens = [2, 3, 2, 3], [2] * 4
+            assert (input_split_sizes, output_split_sizes) == ((tokens, owners) if rows is None else (owners, tokens))
+            assert (len(local), len(out)) == (sum(input_split_sizes), sum(output_split_sizes))
         if rows is None:
-            returned.append(local.squeeze(-1).squeeze(-1).tolist())
+            returned.append(local.view(4, 2).tolist())
             out.zero_()
         else:
             assert local.count_nonzero() == 0
@@ -169,12 +174,13 @@ def test_head_exchange_junction(monkeypatch):
 
     monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange_rows)
     monkeypatch.setattr(scan, "_scan_into", two_rank_scan)
-    empty = torch.empty((0, 8, 1, 1))
+    empty = torch.empty((0, heads, 1, 1))
     seeds, m = scan.forward_seeds(empty, empty, plan)
     assert seeds is None and m.untyped_storage().nbytes() == 8 * 4
     assert scan.backward_seeds(empty, m, plan) is None
     assert returned == [[[0, 0], [0, 0], [2, 3], [4, 5]], [[0, 0], [-4, -5], [-6, -7], [0, 0]]]
-    assert plan.sent_bytes == plan.received_bytes == 5 * 3 * 2 * 4
+    assert plan.sent_bytes == (3 * (heads - 2) + 2 * 6) * 4
+    assert plan.received_bytes == (3 * 6 + 2 * (heads - 2)) * 4
 
 
 @pytest.mark.L0
@@ -816,10 +822,16 @@ def test_auto_distributed_replay(monkeypatch):
             with closing(prepare_kda_cp(c_bounds, group, head_exchange=True)) as sharded:
                 with _collective_checks(group):
                     assert sharded.strategy_for_heads(c_heads) == "head_exchange"
-                _check_head_replay(group, device, c_slab, sharded, {size: c_plan, c_heads: c_plan})
+                uneven = 3 * size // 2
+                _check_head_replay(group, device, c_slab, sharded, {size: c_plan, uneven: c_plan, c_heads: c_plan})
                 with _collective_checks(group):
                     row_bytes = (size + c_heads) * 128 * 128 * 4
-                    assert sharded.sent_bytes == sharded.received_bytes == 5 * (row_bytes // size) * (size - 1)
+                    even_bytes = 5 * (row_bytes // size) * (size - 1)
+                    owned = 1 + dist.get_rank(group) % 2
+                    sent = 3 * (uneven - owned) + 2 * owned * (size - 1)
+                    received = 3 * owned * (size - 1) + 2 * (uneven - owned)
+                    assert sharded.sent_bytes == even_bytes + sent * 128 * 128 * 4
+                    assert sharded.received_bytes == even_bytes + received * 128 * 128 * 4
             c_max_pieces = torch.tensor(max(c_frag_pieces, default=0), dtype=torch.int32, device=device)
             dist.all_reduce(c_max_pieces, op=dist.ReduceOp.MAX)
             assert c_max_pieces.item() > 1, "CrossingPieceExchange test did not enter multi-piece fold/expansion"
