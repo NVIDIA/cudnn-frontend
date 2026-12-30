@@ -4787,6 +4787,11 @@ SM100_PAGED_D128_PACKED_SPLIT_BYTES = 120 << 20  # its device-split partials; wi
 SM100_PAGED_D128_WIDE_MIN_Q = 16  # cc 10.7
 SM100_PAGED_D128_SHORT_MIN_Q = 1  # cc 10.0 / 10.3: declared S_q 1-15 (study sm100_paged_short_declared_q_20261211)
 SM100_PAGED_D128_WIDE_MAX_KV = 131072
+# cc 10.0 / 10.3, packed Q within one 128-row tile (s_q * G <= 128): any head count up to this many query heads splits (past one
+# tile, 4-64), and caches past SM100_PAGED_D128_WIDE_MAX_KV up to SM100_PAGED_D128_ONE_TILE_MAX_KV (study
+# sm100_paged_d128_mtp_heads_20261229).
+SM100_PAGED_D128_ONE_TILE_MAX_HEADS = 256
+SM100_PAGED_D128_ONE_TILE_MAX_KV = 262144
 SM107_PAGED_PREFILL_SPLIT_WAVES = 2  # Rubin paged d128 GQA (group >= 4) split budget past one Q tile, in waves of SMs
 # Rubin paged d128 on caches up to SM107_PAGED_SPLIT_WAVE_MAX_KV keys: a split that needs a second wave of CTAs must bring its loop work
 # (waves x KV tiles per partition) below SM107_PAGED_SPLIT_WAVE_MAX_WORK of the unsplit launch's (study rubin_paged_split_floor_20261127).
@@ -4802,6 +4807,12 @@ SM107_PAGED_D64_SPLIT_KV = (2048, 131072)
 SM107_PAGED_D64_SPLIT_PAGES = (16, 64)
 # A one-tile D64 GQA chunk the budgets above leave unsplit splits on this many waves of SMs (study rubin_d64_one_tile_split_20261223).
 SM107_PAGED_D64_ONE_TILE_SPLIT_WAVES = 3
+
+
+def sm100_paged_d128_one_tile(facts) -> bool:
+    """cc 10.0 / 10.3 THD Q whose packed group fits one 128-row tile (s_q * G <= 128): the class SM100_PAGED_D128_ONE_TILE_* widen."""
+    group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
+    return facts.device_cc in SM100_PAGED_D128_WIDE_CCS and facts.thd and group > 0 and facts.s_q * group <= 128
 
 
 def _sm100_paged_d128_max_b(facts) -> int:
@@ -4866,13 +4877,14 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
     if (facts.d_qk, facts.d_v) == (256, 256):
         return _paged_d256_thd_split_choice(caps, facts), False
     wide = (caps.sm_lo == 100 and facts.device_cc in SM100_PAGED_D128_WIDE_CCS) or caps.sm_lo == 107
+    one_tile = caps.sm_lo == 100 and sm100_paged_d128_one_tile(facts)
     d128 = (
         paged_thd_split_domain(caps, facts)
         and (facts.d_qk, facts.d_v) == (128, 128)
         and getattr(cudnn._pybind_module._SdpaThdBinder, "supports_paged_packed_split", False)
         and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
         and 1 <= facts.b <= (64 if caps.sm_lo == 107 else _sm100_paged_d128_max_b(facts) if wide else 4)
-        and 4 <= facts.h_q <= 64
+        and (4 <= facts.h_q <= 64 or (one_tile and 1 <= facts.h_q <= SM100_PAGED_D128_ONE_TILE_MAX_HEADS))
         and facts.h_kv > 0
         and facts.h_q % facts.h_kv == 0
         and (facts.h_q // facts.h_kv in (1, 2, 4, 8, 16) or (caps.sm_lo == 100 and facts.h_q // facts.h_kv <= 16))
@@ -4881,7 +4893,13 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
         and facts.bottom_right
         and facts.window_left is None
         and ((SM100_PAGED_D128_SHORT_MIN_Q if caps.sm_lo == 100 else SM100_PAGED_D128_WIDE_MIN_Q) if wide else 64) <= facts.s_q <= 1024
-        and 2048 <= facts.s_kv <= (SM100_PAGED_D128_WIDE_MAX_KV if wide else SM107_PAGED_PREFIX_SPLIT_MAX_KV if caps.sm_lo == 107 else 32768)
+        and 2048
+        <= facts.s_kv
+        <= (
+            max(SM100_PAGED_D128_WIDE_MAX_KV, SM100_PAGED_D128_ONE_TILE_MAX_KV)
+            if one_tile
+            else SM100_PAGED_D128_WIDE_MAX_KV if wide else SM107_PAGED_PREFIX_SPLIT_MAX_KV if caps.sm_lo == 107 else 32768
+        )
         and facts.k_t is not None
         and (facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1] or facts.device_cc in SM100_PAGED_D128_WIDE_CCS)
     )
