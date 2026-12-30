@@ -5894,6 +5894,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `test_gdn_decode_fused.py` / `test_gdn_verify_fused.py` (the `rank_geometry` cells) | `GdnDecodeFused`, `GdnVerifyFused` (the fused GDN decode / MTP-verify step kernels, per-rank `Geometry`) | FP8 output, BF16 output, SSM state slots, conv-state pool, reader tickets | — (inference-only step kernels; no backward) |
 | `test_custom_reduction_determinism.py` | `pygraph.custom_reduction`: finite Torch-rule argmax/argmin and direct ADD body | INT32 index projection for FP16/BF16/FP32 values; FP32 sum output | — (no custom-reduction backward entry point) |
 | `block_sparse_attention/cutedsl/test_BSA_determinism.py` (`TestBlk64Forward`, `TestBlk64Backward`) | `block_sparse_attention_forward`, `block_sparse_attention_backward`, `block_sparse_attention_backward_metadata` with `sparse_block_size=64` (SM90 blk64 kernels; the SM100/SM103 blk64 path through the same API) | O, LSE (BF16, FP16; SM100/SM103: BF16) | dQ, dK, dV (BF16; bytes measured on every route, asserted only for the prepared regular route's dK/dV; order-free golden patterns) |
+| `block_sparse_attention/cutedsl/test_BSA_determinism.py` (`TestKPageReorderedTail`) | Prepared blk128 KPage on SM100, two reordered KV blocks | BF16 O and FP32 LSE | BF16 dQ, dK and dV, replay and batch invariance for one Q group |
 | `block_sparse_attention/cutedsl/test_BSA_determinism.py` (`TestSm120Cluster`) | `block_sparse_attention_forward`, SM120 blk64, `kv_splits=4` | O and LSE, BF16 replay and batch invariance | Unsupported on SM120 |
 | `sdpa/frost/test_sdpa_fwd_d128_sm90_determinism.py` | the SM90 D128 template (`SdpaFwdDslSm90`, the 128 x 128 tile pinned) | O, Stats | none (forward-only template; no backward) |
 | `sdpa/frost/test_sdpa_fwd_sm90_owned_determinism.py` | fixed SM90 dedicated D128 and three-WG D512 bodies, FP16/BF16 | O, Stats; claim counter in stress | none (forward-only qualification) |
@@ -8751,6 +8752,23 @@ LSE and negative-infinity max logits for empty rows. DSA also checks the exact
 empty-row locations. Snapshots own their storage. Helper controls reject
 changed signed zeros, NaN payloads, missing gradients, wrong infinity signs,
 and golden mutations.
+
+## Block-sparse attention blk128 KPage on B200, 2026-12-29
+
+On `80d61f663` the 40-row control passed. All three cases with a 95-row KV block
+and both two-block layouts failed against the FP32 reference. Uniform attention previously lost
+62 dV rows for `[95, 33]` and 80 for `[112, 32]`. Kernel `f7285e36f` passed the
+earlier 2,304-pair sweep and matches the [161-token golden](04a410678cc84cf4/bsa-kpage-blk128-bf16-q128-k161.json).
+
+From `test/python`, run
+`CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -m L0 -s -v -rs block_sparse_attention/cutedsl/test_BSA_kpage.py block_sparse_attention/cutedsl/test_BSA_determinism.py::TestKPageReorderedTail`.
+All 46 KPage and four determinism tests passed in 99.56 s with no skips.
+Both layouts matched bytewise across eight replays and batch changes.
+The 3,000 warm and 3,000 poisoned launches had no mismatches. The unsafe
+control failed all 200 launches.
+
+B200 (148 SMs), driver 620.70.10, Torch 2.15.0+cu132, cuDNN 92600, FE 1.35.1
+native extension, CuTe DSL 4.8.1 and TVM FFI 0.1.15.post1. SM103 remains unverified.
 
 ## Block-sparse attention blk64 on SM120 with four splits
 

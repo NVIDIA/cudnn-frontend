@@ -78,7 +78,7 @@ also under `cudnn.attention_gate.frost`) is a direct-call step entry of the
 same kind.
 The block-sparse attention (BSA) APIs `block_sparse_attention_forward`,
 `block_sparse_attention_backward` and `block_sparse_attention_backward_metadata`
-are in `cudnn.ops`; their rows cover the blk64 kernels (`sparse_block_size=64`).
+are in `cudnn.ops`. The table covers blk64 and two blk128 KPage tail configurations.
 On SM120 (cc 12.0), the BF16 blk64 forward with `kv_splits=4` supports
 bitwise replay and batch invariance of O and LSE at a fixed split count
 for the tested configurations. Different split counts can round differently.
@@ -238,6 +238,8 @@ arbitrary user callbacks.
 | `block_sparse_attention_forward` (blk64, `sparse_block_size=64`) | fprop | BF16 | Supported | Supported (cc 10.3 verified; cc 10.0 unverified) | Unverified |
 | `block_sparse_attention_forward` (blk64, `sparse_block_size=64`) | fprop | FP16 | Supported | Unsupported (the SM100/SM103 blk64 forward serves BF16 only) | Unverified |
 | `block_sparse_attention_backward` (blk64, `sparse_block_size=64`; the default route and, on SM90, the `metadata=` route of `block_sparse_attention_backward_metadata`) | bprop | BF16 | Not guaranteed | Not guaranteed (cc 10.3 measured; cc 10.0 unverified; the prepared route is SM90-only) | Unverified |
+| `block_sparse_attention_forward` (blk128, prepared KPage tails below) | fprop | BF16 | Unverified | cc 10.0 verified for both configurations, cc 10.3 unverified | Unverified |
+| `block_sparse_attention_backward` (blk128, prepared KPage tails below) | bprop | BF16 | Unverified | cc 10.0 verified for both configurations, cc 10.3 unverified | Unverified |
 | `pygraph.custom_reduction` with `reduction_modifiers.argmax/argmin` (Torch finite-value rule; index output) | fprop | FP16, BF16, FP32 values; INT32 indices | Unverified | Supported (SM100, tested configurations); SM103 unverified | Unverified |
 | `pygraph.custom_reduction` with a direct FLOAT ADD body (sum output) | fprop | FP32 | Unverified | Supported (SM100, tested configurations); SM103 unverified | Unverified |
 | `pygraph.sdpa`, FROST SM90 paged MLA decode (D576/V512, page 64, fixed packing and split count; V separate or aliasing K) | fprop | matching FP16/BF16 Q/K/V/O, FP32 Stats | Supported (tested H100 configurations) | Unsupported for this owner | Unsupported for this owner |
@@ -1397,12 +1399,19 @@ for replay, batch-invariance, and stress-test results.
   and dV replay bitwise while dQ still differs; this does not raise the row's
   status. GQA/MQA, head dimensions 64 and 96, BSHD, the blk128 paths, KPage and
   FP8 are outside these rows.
+- Block-sparse attention blk128 with a prepared `KPageLayout` has no determinism
+  switch. On SM100, O, LSE, dQ, dK and dV replay bitwise and are batch invariant
+  for BF16 BHSD MHA with head dimension 128 and both KV blocks selected.
+  The two configurations are one head with Q/K lengths 128/161 and
+  `block_sizes=[95, 33]`, and 32 heads with lengths 512/160 and
+  `block_sizes=[112, 32]`. Each dQ tile sums just two contributions, and
+  each dK/dV tile has a single query group. Larger reductions remain unverified.
 - Use a compatible CuTe DSL runtime, including `sm_107a` support for SM107.
 
 Linear-attention backends other than FROST and SM90 `gdn_hopper_cuda`, FP16 indexer inputs, MXFP4, paged indexer,
 separate Top-K generation, THD dense indexer backward, score recompute,
-pooled DSA, distributed execution, and the block-sparse attention blk128,
-KPage and FP8 paths are outside this status page's scope.
+pooled DSA, distributed execution, other block-sparse attention blk128 and
+KPage configurations, and FP8 BSA are outside this status page's scope.
 
 See the [test report](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/determinism_goldens/README.md)
 for the covered configurations, validation runtimes, and supporting measurements.
