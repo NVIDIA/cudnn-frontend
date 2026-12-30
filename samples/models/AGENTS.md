@@ -1235,8 +1235,9 @@ The recurrence of a linear-attention layer of a pass runs on cuDNN Frontend's pu
   `.data`, through a NumPy or DLPack alias, or by a kernel handed the tensor as an output moves no count, so
   nothing writes that tensor at all -- other slot ids are a new pair or a tensor of the caller's own.
 - Two ways through a block that leave the same bytes are told apart by the block's own word, never by its results:
-  `history_by` says how the last call took the history. A run that times or counts a call of such a row asserts
-  that word before it reads a figure; a silent way back otherwise reads as "no gain".
+  `history_by` says how the last call took the history. A plan's first use is a call too, on scratch operands, so
+  the word is already set behind planning. A run that times or counts a call of such a row asserts that word BEHIND
+  each call it times or counts, before it reads a figure; a silent way back otherwise reads as "no gain".
 - A count of launches in a text is held by a cell, or the text says whose count it is. The row's own statements are
   counted on the host as the operations that write values
   (`test_a_call_of_the_row_of_the_multiply_writes_values_in_two_statements_of_its_own`); what an operation

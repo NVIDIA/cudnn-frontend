@@ -641,7 +641,12 @@ class TokenSlots:
 def writes_of(tensor) -> Optional[int]:
     """How often ``tensor`` has been written in place, as PyTorch counts it for every tensor (its version counter): an
     integer the host holds, so asking reads no value and nothing of the device.  A write through a view of the
-    tensor counts as well.  ``None`` for a tensor PyTorch keeps no count for, one made in inference mode."""
+    tensor counts as well.  ``None`` for a tensor PyTorch keeps no count for, one made in inference mode.
+
+    The count is read as ``Tensor._version``: PyTorch's own attribute for it, private by its name; no public getter
+    for the count is known here.  Where the answer is ``None`` no pool takes a range for the tensor
+    (``RecurrentSlots.slot_range``) and a block takes the history by an index, the same bytes.  A PyTorch without
+    the attribute is no such decline: the read raises ``AttributeError``."""
     return None if tensor.is_inference() else tensor._version
 
 

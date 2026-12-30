@@ -2715,9 +2715,11 @@ row above with these changes; every other call of it is that row's:
   as the row above does, contiguous channel-last rows of the call's own, and the rows of a pass are a column range of
   the in-projection's. The conv's operation also reads token rows that stand at a pitch in a wider buffer, for
   inference (`docs/operations/causal_conv1d/causal_conv1d.md`); neither row hands it such rows.
-* **the alpha and beta logits** go to the recurrence the same way, as the two column ranges of the multiply's rows
-  where the multiply wrote them, not as two copies: a row of the logits is 192 bytes, the beta logits at byte 0 and
-  the alpha logits at byte 96. And **`cu_seqlens`** is a tensor of the plan: made at the block's first call for a
+* **the alpha and beta logits** go to the recurrence as views as well, as the two column ranges of the multiply's
+  rows where the multiply wrote them, not as two copies: a row of the logits is 192 bytes, the beta logits at byte 0
+  and the alpha logits at byte 96. They are `[rows, 48]` operands the kernels do not move through TMA: what they
+  rest on is the document's general sentence, that operands may be strided views, and not its 16-byte sentence,
+  which is about the rank-3 operands. And **`cu_seqlens`** is a tensor of the plan: made at the block's first call for a
   pass size -- its first use, while the run is planned -- and handed to every later call, which launches nothing
   for it.
 * **the history** is read and written where the session keeps it. The slots of the sequences are a range, and the
@@ -2734,8 +2736,11 @@ row above with these changes; every other call of it is that row's:
   that are not the session's own tensor, with that tensor once it has been written in place (its slots are then
   known by its values alone), and on an installed package whose conv has no `final_states_out`, the block makes
   the row above's statements: the cast, the gather and the scatter. The bytes are the same either way, so the
-  block says which way its last call took the history (`history_by`: `"pool"` or `"index"`): a run that times or
-  counts a call of this row reads it first.
+  block says which way its last call took the history (`history_by`: `"pool"` or `"index"`). The block's first use,
+  while the run is planned on a GPU, is a call on scratch operands and leaves its word as any call does: behind
+  planning `history_by` is already set, to `"pool"` where the installed conv has `final_states_out`, whatever way
+  the calls of the run then take. So a run that times or counts a call of this row reads the word behind that call,
+  for every call it counts.
 
 A call of the row so does without six launches of the row above: the cast of the slot ids, the gather and the
 scatter of the history, the two copies of the logits and `cu_seqlens`. Launches of PyTorch's are left only in front
@@ -2752,7 +2757,7 @@ and the recurrence, so nothing but those waits orders them:
 | launch | starts | reads what an earlier launch wrote |
 |---|---|---|
 | the launches of PyTorch's and the conv's kernels, in call order | each when the launch in front of it has ended: none carries the dependent-launch attribute, none releases its dependents | each the result of the one in front |
-| the bf16 multiply | where the package launches it as a dependent, when the launch in front releases it or ends -- the conv's copy of the history, which releases nothing: when it has ended. It waits in front of its first read | the normed rows of the pass, written in front of the block |
+| the bf16 multiply | where the package launches it as a dependent, when the item in front of it in the stream releases it or ends. That item is the conv operation's copy of the history into the slice of the pool, which need not be a kernel: on a state of one token per sequence, where the slice is one dense block, it is a device-to-device memory copy. Kernel or memory copy, it requests no overlap, and the toolkit lets a dependent launch overlap only with a kernel in front of it in the stream that requests it: when that copy has ended. It waits in front of its first read | the normed rows of the pass, written in front of the block |
 | the recurrence's first launch (the L2 norm of the queries and keys) | when the multiply releases its dependents: at the multiply's entry in a pass of few rows (its engine's choice; 64 rows at most on some GPU classes), at its end otherwise. Its first statement is its wait, which returns when the multiply has ended. The multiply allocates its tensor memory behind that release; this launch allocates no tensor memory, no shared memory and no barrier, so while it waits it holds nothing the multiply still needs | the conv's rows -- not what the multiply writes |
 | the recurrence's set-up launch, then its kernel | each waits, in front of its first read of memory, for the launch directly in front of it; none releases its dependents, and neither does the first launch, so none starts before the multiply has ended | the kernel reads the logits behind its wait: the set-up launch has ended, so the first launch has, so the multiply has -- its rows are complete |
 | the gated norm + quantise | when the recurrence has ended: it carries no attribute | the rows the recurrence returned |
@@ -3519,7 +3524,10 @@ The passes of such a session, the decode step of a part of one token and the dra
 their own tables, as those of a session without a drafter do. A pass works on token 0 of the session's state of N + 1
 tokens per sequence (`DecodeState.prompt_layers`): the rows of its plan are those of a session of decode steps, and
 every block call is handed operands of the same shapes, strides and values -- the history view of a linear-attention
-layer apart, which keeps the stride of its pool and is handed to no entry as one block. A part of one token is the
+layer apart, which keeps the stride of its pool. That view is handed to no entry as one block, with one exception:
+on the first row of the linear-attention block (compute capability 10.0) the conv is handed the slice of the pool as
+`final_states_out`, at the pool's pitch, and the operation copies the history it leaves into it.
+A part of one token is the
 decode step of the prompt on the rows of that step. The drafter's own rows are called at the two row counts of a step
 -- one row, and the rows of a verify step -- and at no other: the call behind a pass goes to its own plan at every
 size. That plan alone is held to reference chains, which is read from the plan (no row whose band is not `same`) and

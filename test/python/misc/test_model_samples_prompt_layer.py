@@ -2043,9 +2043,9 @@ def test_the_row_of_the_multiply_makes_cu_seqlens_once_and_hands_the_logits_wher
     """A call of the row hands the recurrence the alpha and beta logits as the two column ranges of the ONE block the
     multiply returned -- the row below hands it two contiguous copies -- and ``cu_seqlens`` as a tensor it made at
     its first call for a pass of that size and kept: a later call of that size makes none, a pass of another size has
-    its own.  The row below makes one in every call.  The operation states that it reads a column slice of a wider
-    per-token buffer whose token pitch and column offset are multiples of 16 bytes: a row of the logits is 192 bytes
-    at the published 48 value heads, the alpha logits at byte 96."""
+    its own.  The row below makes one in every call.  The operation states that its operands may be strided views;
+    the 16-byte sentence behind that one is about the rank-3 operands the kernels move through TMA, which the logits
+    are not.  A row of the logits is 192 bytes at the published 48 value heads, the alpha logits at byte 96."""
     from model_samples.blocks import DeviceFacts
     from model_samples.qwen_dense import QwenDense
 

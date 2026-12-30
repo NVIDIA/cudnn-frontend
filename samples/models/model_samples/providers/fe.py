@@ -212,17 +212,23 @@ whatever precision the reference accumulates in -- the kernel sums in fp32 and r
 to the chain's values in the band of that multiply and no longer byte for byte (``gate_values_band``; ``tie_out``:
 ``gate values``).  The recurrence is handed its operands where they stand, with no copy: the queries, keys and values
 as the columns of the conv's rows where the conv entry wrote them, and the alpha and beta logits as the two column
-ranges of the multiply's rows -- the operation documents that it takes a column slice of a wider per-token buffer whose
-token pitch and column offset are multiples of 16 bytes (``docs/operations/LinearAttention.md``, "Operands may be
-strided views"), and the head counts the row names give that.  ``cu_seqlens`` is a row of the plan: made at the block's
-first call for a pass size and kept.  And the history is read and written where the session keeps it: the slots of
+ranges of the multiply's rows.  The operation documents that its operands may be strided views
+(``docs/operations/LinearAttention.md``, "Operands may be strided views"): that sentence is what the logits rest on,
+``[rows, V]`` operands the kernels do not move through TMA.  For the rank-3 operands they do move through TMA -- the
+queries, keys and values -- the document goes on to a column slice of a wider per-token buffer whose token pitch and
+column offset are multiples of 16 bytes, and the head counts the row names give that.  ``cu_seqlens`` is a row of the
+plan: made at the block's first call for a pass size and kept.  And the history is read and written where the session
+keeps it: the slots of
 the pass are one slice of the pool -- the session made them a range and hands that range down as host integers beside
 the tensor (``state.SequenceSlots``), so no value of the tensor is read --, the slice's contiguous copy is the initial
 state and the slice itself what the conv entry writes the history into (its keyword ``final_states_out``).  With other
 slot ids than the session's own tensor, with that tensor once it has been written in place, and with a package whose
 conv has no such keyword, the history is read and written as the block above does it: the same bytes by an index.
 The bytes do not say which of the two a call took, so the block does (``history_by``: ``"pool"`` or ``"index"``, of
-its last call): a run that times or counts a call of this row reads it first.
+its last call).  The scratch call of the plan's first use is a call as any other and leaves its word: behind planning
+on a CUDA device ``history_by`` is already set -- to ``"pool"`` where the installed conv takes ``final_states_out``,
+the scratch operands carry a pair as a state makes it -- whatever way the calls of the run then take.  So a run that
+times or counts a call of this row reads the word BEHIND that call, for every call it counts.
 
 **Launch order of a call of that row.**  A call does without six launches of the block above: the cast of the slot
 ids, the gather and the scatter of the history, the copies of the two logits and ``cu_seqlens``.  Launches of PyTorch's
@@ -236,7 +242,11 @@ launches is each launch's own wait, and no launch of PyTorch's stands between th
 
 * up to the conv entry -- the copy of the rows of the pass, the copy of the history, the conv's own launches and the
   copy of the history it leaves into the pool -- no launch carries the dependent-launch attribute, and none releases
-  its dependents: each starts when the launch in front of it has ended;
+  its dependents: each starts when the launch in front of it has ended.  The last item in front of the multiply, the
+  conv operation's copy of the history into the slice of the pool, need not be a kernel: on a state of one token per
+  sequence, where the slice is one dense block, it is a device-to-device memory copy on the stream.  Kernel or
+  memory copy, it requests no overlap, and the toolkit lets a dependent launch overlap only with a KERNEL in front
+  of it in the stream that requests it: the multiply starts when that copy has ended;
 * the multiply carries the attribute where the package launches so, and waits in front of its first read.  It releases
   its dependents: at its entry in a pass of few rows (its engine's choice: 64 rows at most on some GPU classes), at
   its end otherwise;
@@ -1122,8 +1132,11 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
     gate_values_band = "bitwise"
     #: how the last call of this block took the history of its sequences: ``"index"`` -- the cast of the slot ids, the
     #: gather and the scatter, the one way of this block --, ``"pool"`` on a row that takes it as one slice of the session's
-    #: pool (``fe_graph.GdnPromptGraphGatesBlock``), ``None`` before a call.  The two ways leave the same bytes, so nothing
-    #: else of a run says which was taken: whoever times or counts a call of a row that has both reads it here
+    #: pool (``fe_graph.GdnPromptGraphGatesBlock``), ``None`` until the block's first call.  Where a plan makes a first
+    #: use (``first_use``: a real CUDA device) that first call is its scratch call, so behind planning the word is
+    #: already set, by a call that is none of the run's.  The two ways leave the same bytes, so nothing else of a run
+    #: says which was taken: whoever times or counts a call of a row that has both reads it here BEHIND that call, for
+    #: every call it counts
     history_by = None
     _asked = "cudnn.linear_attention.gated_delta_net"  # the entry the last call reached last: whose answer a decline is
 

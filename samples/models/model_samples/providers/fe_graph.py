@@ -546,9 +546,11 @@ class GdnPromptGraphGatesBlock(GdnPromptEntriesBlock):
     def _gate_operands(self, ba, heads: int):
         """The logits as the two operands of the recurrence where the multiply wrote them -> ``(g, beta)``, views of
         ``[rows, V]``: the alpha logits are the second half of a row of ``2 V`` bf16 values and the beta logits the
-        first, so the token pitch is ``4 V`` bytes and the column offsets ``2 V`` bytes and 0 -- multiples of 16 bytes
-        at the value heads the row names (48: 192, 96 and 0).  Nothing writes the multiply's rows behind the multiply:
-        they are a buffer of the call's own."""
+        first, so the token pitch is ``4 V`` bytes and the column offsets ``2 V`` bytes and 0 (192, 96 and 0 at the 48
+        value heads the row names).  The operation takes them under its document's general sentence, "Operands may be
+        strided views" (``docs/operations/LinearAttention.md``); the 16-byte sentence behind it is about the rank-3
+        operands the kernels move through TMA, which these are not.  Nothing writes the multiply's rows behind the
+        multiply: they are a buffer of the call's own."""
         return ba[:, heads:], ba[:, :heads]
 
     def _cu_seqlens(self, sequences: int, tokens: int, device):
