@@ -739,6 +739,15 @@ holdout scored once, 0.147 over 58 changed cells (worst 0.659); 62 witnesses at 
 0.122 / 0.124 over 29 changed cells (worst 0.643). GB300: train 0.195, holdout 0.159, witnesses 0.118 / 0.120 (worst 0.915),
 none slower on either tier. Past one packed tile nothing changed.
 
+MHA and group 2 (study sm100_paged_d128_mha_q1_split_20261230): a one-tile MHA prefix splits like a packed group, up to
+b 512 within the partials budget and, on a cache of at least ``heuristics.SM100_PAGED_D128_MHA_WAVE_SPLIT_MIN_KV`` keys, past one
+wave of units; it leads through the split check. A single-row paged decode with MHA or group 2 (``_sm100_paged_d128_q1``) that no
+table entry decides leads on its split candidates. No rule took either before, so they fell to the backend's engine 8 / 10.
+B200 1000 W / GB300 1400 W, cuDNN 9.30.0.39 and 9.24.0.43 alike, 190 pre-registered cells and a 64-cell holdout: the MHA split
+ran 0.64 / 0.61 of develop's time on train (geomean, worst 0.85) and 0.63 / 0.60 on holdout; MHA / group-2 decode 0.28 / 0.26 on
+train (worst 1.10) and 0.41 / 0.24 on holdout (worst 0.85). Past one wave on a cache below 4096 keys the split lost to the
+backend (1.33-1.47x on h1 b256 S_q 8) and stays unsplit.
+
 Generated trees (study sm100_paged_d128_tree_20261229, ``benchmark/placement_gen/tree``): on cc 10.0 / 10.3, placement_table
 answers paged d128 GQA causal prefill (and cc 10.3 single-row decode) with THD Q before these rules, so the rules here decide
 only padded Q and the MTP phase (S_q 2-4). The THD-only cc 10.0 long-prefix extension (S_q 2049-4096) and packed full-prefill
@@ -1424,7 +1433,6 @@ SM100_FP8_PAGED_D128_PAGES = (16, 32, 64)  # measured page sizes
 FP8_SYNTH_KV_MIN_TILE_KV = 2**21  # S_kv off the KV tile, mask-free: Q tiles * s_kv from which FROST wins (0.41-0.89)
 SM100_PAGED_GQA16_MAX_B = 4  # SM100 paged bf16 GQA prefill: measured batch range (module docstring)
 SM100_PAGED_D128_PREFIX_MAX_B = 64  # SM100 paged bf16 d128 GQA prefix lead: measured bounds (module docstring)
-SM100_PAGED_D128_Q1_UNTABLED_LEAD = True  # cc 10.0 / 10.3 paged d128 MHA / group-2 single-row decode no entry decides: its split leads
 SM100_PAGED_D128_PREFIX_Q = (1, 2048)  # declared S_q 1-15: study sm100_paged_short_declared_q_20261211, THD Q only
 SM100_PAGED_D128_PREFIX_SHORT_MIN_KV = 2048  # S_q 1-15: the paged split envelopes' S_kv floor
 SM100_PAGED_D128_PREFIX_MAX_KV = 131072
@@ -2868,10 +2876,10 @@ def _sm100_paged_d128_prefix(facts) -> bool:
 
 
 def _sm100_paged_d128_q1(facts) -> bool:
-    """cc 10.0 / 10.3 paged bf16 / f16 d128 MHA or group-2 single-row decode without a window or sink."""
+    """cc 10.0 / 10.3 paged bf16 / f16 d128 MHA or group-2 single-row decode without a window or sink (module docstring): a split
+    candidate leads where no table entry or earlier rule decides the graph."""
     return (
-        SM100_PAGED_D128_Q1_UNTABLED_LEAD
-        and facts.device_cc in SM100_PAGED_D128_PREFILL_CCS
+        facts.device_cc in SM100_PAGED_D128_PREFILL_CCS
         and facts.h_kv > 0
         and facts.h_q in (facts.h_kv, 2 * facts.h_kv)
         and facts.has_paged_kv
