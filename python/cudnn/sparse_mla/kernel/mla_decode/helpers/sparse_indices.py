@@ -148,45 +148,82 @@ class SparseKVIndices:
         return ratio
 
     @cute.jit
+    def _primary_length_for_row(self, query_row):
+        if cutlass.const_expr(self.is_bound):
+            return self.primary_length
+        return Int32(self.primary_lengths[query_row.to(Int64)])
+
+    @cute.jit
+    def _primary_span_for_row(self, query_row):
+        if cutlass.const_expr(self.is_bound):
+            return self.primary_span
+        return (Int32(self.primary_lengths[query_row.to(Int64)]) + Int32(127)) // Int32(128) * Int32(128)
+
+    @cute.jit
+    def _extra_length_for_row(self, query_row):
+        if cutlass.const_expr(self.is_bound):
+            return self.extra_length
+        return Int32(self.extra_lengths[query_row.to(Int64)])
+
+    @cute.jit
+    def _source_indices_for_tile(self, tile_start, query_row):
+        return cute.make_tensor(
+            cute.make_ptr(
+                Int32,
+                (
+                    (
+                        self.extra_indices.iterator.toint()
+                        + (self.query_row if cutlass.const_expr(self.is_bound) else query_row.to(Int64)) * Int64(self.extra_indices.stride[0]) * Int64(4)
+                    )
+                    if tile_start >= self._primary_span_for_row(query_row)
+                    else (
+                        self.primary_indices.iterator.toint()
+                        + (self.query_row if cutlass.const_expr(self.is_bound) else query_row.to(Int64)) * Int64(self.primary_indices.stride[0]) * Int64(4)
+                    )
+                ),
+                assumed_align=4,
+            ),
+            cute.make_layout((self.capacity,), stride=(1,)),
+        )
+
+    @cute.jit
     def select_source_tile(self, tile_start, query_row=None, *, for_mask: cutlass.Constexpr[bool] = False):
-        primary_length = self.primary_length if cutlass.const_expr(self.is_bound) else Int32(self.primary_lengths[query_row.to(Int64)])
-        primary_span = self.primary_span if cutlass.const_expr(self.is_bound) else (primary_length + Int32(127)) // Int32(128) * Int32(128)
         if cutlass.const_expr(not self.has_extra):
             # A single-pool plan needs no second length, pointer selection or tag.
             if cutlass.const_expr(for_mask and self.assume_valid_prefix):
-                return SparseSourceTile((None, Int32(0), primary_length, None), valid_prefix=True)
+                return SparseSourceTile((None, Int32(0), self._primary_length_for_row(query_row), None), valid_prefix=True)
             return SparseSourceTile(
                 (
                     self.primary_indices[self.query_row if cutlass.const_expr(self.is_bound) else query_row.to(Int64), None],
                     Int32(0),
-                    primary_length,
+                    self._primary_length_for_row(query_row),
                     Int32(0),
                 ),
                 valid_prefix=self.assume_valid_prefix,
             )
-        extra_length = self.extra_length if cutlass.const_expr(self.is_bound) else Int32(self.extra_lengths[query_row.to(Int64)])
-        use_extra = tile_start >= primary_span
-        origin = primary_span if use_extra else Int32(0)
-        length = extra_length if use_extra else primary_length
         if cutlass.const_expr(for_mask and self.assume_valid_prefix):
             # Analytic masks need no index pointer or index loads.
-            return SparseSourceTile((None, origin, length, None), valid_prefix=True)
-        primary_ptr = self.primary_indices.iterator.toint() + (self.query_row if cutlass.const_expr(self.is_bound) else query_row.to(Int64)) * Int64(
-            self.primary_indices.stride[0]
-        ) * Int64(4)
-        extra_ptr = self.extra_indices.iterator.toint() + (self.query_row if cutlass.const_expr(self.is_bound) else query_row.to(Int64)) * Int64(
-            self.extra_indices.stride[0]
-        ) * Int64(4)
+            return SparseSourceTile(
+                (
+                    None,
+                    self._primary_span_for_row(query_row) if tile_start >= self._primary_span_for_row(query_row) else Int32(0),
+                    self._extra_length_for_row(query_row) if tile_start >= self._primary_span_for_row(query_row) else self._primary_length_for_row(query_row),
+                    None,
+                ),
+                valid_prefix=True,
+            )
         # Source tensors can have different layouts; select numeric addresses.
-        address = extra_ptr if use_extra else primary_ptr
-        indices = cute.make_tensor(
-            cute.make_ptr(Int32, address, assumed_align=4),
-            cute.make_layout((self.capacity,), stride=(1,)),
-        )
         # The first coordinate chooses a shared TMA descriptor, even when
         # invalid. Preserve this source tag on every synthesized tail entry.
-        tag = Int32(-2147483648) if use_extra else Int32(0)
-        return SparseSourceTile((indices, origin, length, tag), valid_prefix=self.assume_valid_prefix)
+        return SparseSourceTile(
+            (
+                self._source_indices_for_tile(tile_start, query_row),
+                self._primary_span_for_row(query_row) if tile_start >= self._primary_span_for_row(query_row) else Int32(0),
+                self._extra_length_for_row(query_row) if tile_start >= self._primary_span_for_row(query_row) else self._primary_length_for_row(query_row),
+                Int32(-2147483648) if tile_start >= self._primary_span_for_row(query_row) else Int32(0),
+            ),
+            valid_prefix=self.assume_valid_prefix,
+        )
 
 
 class SparseSourceTile:
@@ -210,19 +247,21 @@ class SparseSourceTile:
     # Clamp an index load inside source storage and return its separate live-token
     # validity.
     @cute.jit
-    def _bounded_index(self, token):
-        position = token - self.origin
+    def _safe_index_position(self, token):
         # A zero-capacity source binds one dummy index. Even masked scalar
         # loads stay inside its backing; validity is determined separately.
-        safe = cute.math.min(
-            cute.math.max(position, Int32(0)),
+        return cute.math.min(
+            cute.math.max(token - self.origin, Int32(0)),
             cute.math.max(self.length - Int32(1), Int32(0)),
         )
-        index = Int32(self.indices[safe])
-        valid = (position >= Int32(0)) & (position < self.length)
-        if cutlass.const_expr(not self.valid_prefix):
-            valid = valid & (index >= Int32(0))
-        return index, valid
+
+    @cute.jit
+    def _bounded_index(self, token):
+        return (
+            Int32(self.indices[self._safe_index_position(token)]),
+            ((token - self.origin >= Int32(0)) & (token - self.origin < self.length))
+            & (Int32(self.indices[self._safe_index_position(token)]) >= Int32(0) if cutlass.const_expr(not self.valid_prefix) else cutlass.Boolean(True)),
+        )
 
     # Return one physical row with its source tag, or the tagged invalid-row sentinel.
     @cute.jit
@@ -265,8 +304,7 @@ class SparseSourceTile:
         del request
         if cutlass.const_expr(self.valid_prefix):
             return (token < self.origin) | (token >= self.origin + self.length)
-        _, valid = self._bounded_index(token)
-        return ~valid
+        return ~self._bounded_index(token)[1]
 
     # Check that a 128-token tile fits both the selected source and live execution span.
     @cute.jit
