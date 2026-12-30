@@ -202,6 +202,9 @@ def test_limit_is_current(cudnn_handle, monkeypatch, way):
     _requires_measured_device()
     module, engine = PASSES[way]
     recorded = _limited_by_the_record(module)
+    # The fix landed inside 9.30.0, whose builds all report 93000; the bound is the next version, and a 9.30.0 build may
+    # measure either way.
+    straddles = module.THD_REMAP_BATCH_FIXED_IN == cudnn.backend_version() + 1
     monkeypatch.setattr(module, "THD_REMAP_BATCH_FIXED_IN", 0)  # lifts the guard
     g, pack, outputs, want = _case(way, 4097, 4, cudnn_handle)
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
@@ -219,5 +222,72 @@ def test_limit_is_current(cudnn_handle, monkeypatch, way):
             assert max(errors) < 0.03, errors
             limited = False
         assert (
-            limited == recorded
+            straddles or limited == recorded
         ), f"engine {engine} on cuDNN {cudnn.backend_version()}: limited is {limited}, THD_REMAP_BATCH_SINCE / _FIXED_IN say {recorded}"
+
+
+# More than 65535 sequences: engine 8 (composite: 1) and engine 12 fail at launch on every device, dense or packed.
+_LAUNCH = fwd.LARGE_BATCH_LAUNCH_ENGINES
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("cc", [(8, 0), (8, 9), (9, 0), (10, 0), (12, 0)])
+@pytest.mark.parametrize("thd", [True, False])
+@pytest.mark.parametrize("b,limited", [(65535, False), (65536, True)])
+def test_large_batch_guard_arms_past_the_grid_limit(monkeypatch, cc, thd, b, limited):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    excluded = fwd.backend_engine_guard(None, _facts("forward", device_cc=cc, thd=thd, b=b))
+    assert (set(_LAUNCH) <= set(excluded)) if limited else not set(_LAUNCH) & set(excluded)
+    assert not limited or "more than 65535 sequences" in excluded[8]
+    assert not set(_LAUNCH) & set(bwd.backend_engine_guard(None, _facts("backward", device_cc=cc, thd=thd, b=b)))
+
+
+@pytest.mark.cpu_only_test
+def test_large_batch_recorded_fix_lifts_the_guard(monkeypatch):
+    monkeypatch.setattr(fwd, "LARGE_BATCH_LAUNCH_FIXED_IN", 93100)
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    assert 8 in fwd.backend_engine_guard(None, _facts("forward", device_cc=(8, 0), b=65536))
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
+    assert 8 not in fwd.backend_engine_guard(None, _facts("forward", device_cc=(8, 0), b=65536))
+
+
+@pytest.mark.parametrize("way", ["forward", "composite"])
+def test_large_batch_default_runs_or_declines(cudnn_handle, monkeypatch, way):
+    """Past 65535 sequences the default walk runs an engine that serves the graph, or the graph is declined by name."""
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    g, pack, outputs, want = _case(way, 65536, 4, cudnn_handle)
+    try:
+        g.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    except cudnn.cudnnGraphNotSupportedError as e:
+        assert fwd.LARGE_BATCH_LAUNCH_FIXED_IN is None and "more than 65535 sequences" in str(e)
+        return
+    errors = _errors(g, pack, outputs, want)
+    assert max(errors) < 0.03, (g.get_plan_name(), errors)
+
+
+@pytest.mark.parametrize("way", ["forward", "composite"])
+def test_large_batch_limit_is_current(cudnn_handle, monkeypatch, way):
+    """With the guard lifted, engines 8 / 1 / 12 fail at launch past 65535 sequences until LARGE_BATCH_LAUNCH_FIXED_IN."""
+    fixed_in = fwd.LARGE_BATCH_LAUNCH_FIXED_IN
+    recorded = fixed_in is None or cudnn.backend_version() < fixed_in
+    monkeypatch.setattr(fwd, "LARGE_BATCH_LAUNCH_FIXED_IN", 0)
+    for module in (fwd, bwd):
+        monkeypatch.setattr(module, "THD_REMAP_BATCH_FIXED_IN", 0)
+    g, pack, outputs, want = _case(way, 65536, 4, cudnn_handle)
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    listed = [i for i, p in enumerate(g.plans) if int(p.engine_id) in _LAUNCH]
+    if not listed:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} offers none of engines {_LAUNCH} for this graph")
+    for index in listed:
+        g.build_plan_at_index(index)
+        try:
+            errors = _errors(g, pack, outputs, want, index)
+        except RuntimeError as e:
+            assert "CUDA" in str(e), e
+            limited = True
+        else:
+            assert max(errors) < 0.03, errors
+            limited = False
+        assert (
+            limited == recorded
+        ), f"{g.get_plan_name_at_index(index)} on cuDNN {cudnn.backend_version()}: limited is {limited}, update LARGE_BATCH_LAUNCH_FIXED_IN"

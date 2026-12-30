@@ -423,6 +423,58 @@ def _fp8_thd_d192_hang_engine_guard(graph, facts) -> Dict[int, str]:
     }
 
 
+# The native SM90 forward engine (global id 9; 2 under implementation=COMPOSITE) can return a wrong O for f16 / bf16 SDPA
+# with dropout while other work occupies the GPU (reported by the backend team for 9.29 and 9.30.0 builds up to 9.30.0.41,
+# fixed in 9.30.0.42; not reproduced here under a concurrent GEMM load). Engine 8 (composite: engine 1) serves these graphs.
+# Every 9.30.0 build reports 93000, so the bound is the next version and 9.30.0.42 stays guarded.
+SM90_DROPOUT_WRONG_O_ENGINES = {(9, 0): (9, 2)}
+# First backend version without the defect. test_sdpa_dropout_backend_guard.py::test_sm90_dropout_guard_is_current (opt-in)
+# re-measures it.
+SM90_DROPOUT_WRONG_O_FIXED_IN: Optional[int] = 93001
+
+
+def _sm90_dropout_engine_guard(graph, facts) -> Dict[int, str]:
+    import cudnn
+
+    if facts is None or facts.invalid is not None or facts.is_backward or not facts.has_dropout:
+        return {}
+    if facts.device_cc not in SM90_DROPOUT_WRONG_O_ENGINES or facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
+        return {}
+    if SM90_DROPOUT_WRONG_O_FIXED_IN is not None and cudnn.backend_version() >= SM90_DROPOUT_WRONG_O_FIXED_IN:
+        return {}
+    return {
+        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} can return a wrong O for SDPA forward with dropout on cc 9.0 while "
+        "the GPU runs other work (fixed in 9.30.0.42, which reports the same version 9.30.0 and so stays guarded); engine 8 "
+        "(composite: engine 1) serves this graph"
+        for engine in SM90_DROPOUT_WRONG_O_ENGINES[facts.device_cc]
+    }
+
+
+# The backend's SM80-generation forward engine (global id 8; 1 under implementation=COMPOSITE) and engine 12 put the batch in
+# a grid dimension capped at 65535: with more sequences the plan builds and execute fails at launch. Measured for engines 8 and
+# 1 on cc 8.0 / 8.9 / 9.0 / 10.0, dense and packed, in 9.24.0.43 and 9.30.0.42; engine 12 is listed on the backend team's
+# report. The native engines and FROST run such graphs where they accept them.
+LARGE_BATCH_LAUNCH_MAX = 65535
+LARGE_BATCH_LAUNCH_ENGINES = (8, 1, 12)
+# First backend version that runs more than LARGE_BATCH_LAUNCH_MAX sequences on these engines, or None.
+# test_sdpa_thd_batch_guard.py::test_large_batch_limit_is_current re-measures it.
+LARGE_BATCH_LAUNCH_FIXED_IN: Optional[int] = None
+
+
+def _large_batch_engine_guard(graph, facts) -> Dict[int, str]:
+    import cudnn
+
+    if facts is None or facts.invalid is not None or facts.is_backward or facts.b <= LARGE_BATCH_LAUNCH_MAX:
+        return {}
+    if LARGE_BATCH_LAUNCH_FIXED_IN is not None and cudnn.backend_version() >= LARGE_BATCH_LAUNCH_FIXED_IN:
+        return {}
+    return {
+        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} fails at launch for SDPA forward with more than "
+        f"{LARGE_BATCH_LAUNCH_MAX} sequences, this one has {facts.b}; another engine has to serve it"
+        for engine in LARGE_BATCH_LAUNCH_ENGINES
+    }
+
+
 def backend_engine_guard(graph, facts) -> Dict[int, str]:
     """Backend engines (global ids) that must not run ``graph`` (its SDPA facts), each with the reason."""
     excluded = _wide_v_engine_guard(graph, facts)
@@ -444,6 +496,10 @@ def backend_engine_guard(graph, facts) -> Dict[int, str]:
         excluded.setdefault(engine, reason)
     for engine, reason in _thd_remap_batch_engine_guard(graph, facts).items():
         excluded.setdefault(engine, reason)
+    for engine, reason in _sm90_dropout_engine_guard(graph, facts).items():
+        excluded.setdefault(engine, reason)
+    for engine, reason in _large_batch_engine_guard(graph, facts).items():
+        excluded.setdefault(engine, reason)
     return excluded
 
 
@@ -453,8 +509,9 @@ def backend_engine_guard(graph, facts) -> Dict[int, str]:
 THD_REMAP_MAX_BATCH = 4096
 THD_REMAP_BATCH_ENGINES = {(10, 0): (10, 3), (10, 3): (10, 3)}
 THD_REMAP_BATCH_SINCE = 92500
-# First backend version without the limit, or None. test_sdpa_thd_batch_guard.py::test_limit_is_current reports it.
-THD_REMAP_BATCH_FIXED_IN: Optional[int] = None
+# First backend version without the limit. Fixed in 9.30.0.42; every 9.30.0 build reports 93000, so the bound is the next
+# version and later 9.30.0 builds stay guarded. test_sdpa_thd_batch_guard.py::test_limit_is_current re-measures it.
+THD_REMAP_BATCH_FIXED_IN: Optional[int] = 93001
 
 
 def _thd_remap_batch_engine_guard(graph, facts) -> Dict[int, str]:
