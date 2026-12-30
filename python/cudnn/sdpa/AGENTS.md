@@ -252,6 +252,10 @@ from whatever GPU you have.**
   with `benchmark/placement_gen/gen.py` from a frozen sweep, qualify on a frozen holdout used once, cite the study.
   Never edit `TABLE` by hand. The table holds only entries that change a verdict: `--emit` leaves out a class whose entry
   placement without it already answers on every study cell (twins go together).
+- Placement ranks admitted plans only. A backend correctness defect (wrong or non-finite output, crash, hang) is a guard in
+  `fwd/backend_guard.py` with a `*_FIXED_IN` bound and its re-measuring detector; placement may key a lead on the guard's
+  exported predicate (`sm90_ragged_score_guarded`, `nonpositive_scale_guarded`). Detector: the `placement-admission` rule
+  of `scripts/check_python_invariants.py`.
 - A new boundary is a study: class key from graph facts, one monotone threshold per class on a
   `placement_table.FEATURES` scalar. Hand rules in `placement.py` only for what the table cannot express, with a reason.
   A second condition (`Entry.also`) is allowed when no single feature orders a class; pre-register the candidate set

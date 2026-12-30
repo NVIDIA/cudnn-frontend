@@ -65,6 +65,17 @@ step_out, _ = cudnn.ops.kimi_delta_attention_forward(
 )
 ```
 
+## Host offsets and slots
+
+For eager prefill and decode on a state pool, pass offsets and slot IDs already available on the CPU to `cudnn.ops.kimi_delta_attention_forward`. This avoids reading those values back from CUDA. Each argument accepts a 1-D int32 or int64 CPU tensor, a list of Python integers, or a tuple of Python integers.
+
+- `cu_seqlens_host` partitions packed inputs with batch size 1 into N nonempty sequences. Its N + 1 entries must increase strictly from zero to the total token count.
+- `ssm_state_indices_host` selects N distinct slots in the pool. It also works for unpacked inputs. Omitting both slot arguments selects slots 0 through N − 1.
+
+Each host argument can replace its device counterpart. When both are supplied, the device tensor must still have the expected shape, dtype and device. The host values determine the result even if the device values differ. For example, `cu_seqlens_host=[0, 15, 32]` and `ssm_state_indices_host=[3, 1]` send the first 15 packed tokens to slot 3 and the remaining 17 to slot 1.
+
+Stateless forward, speculative verification and CUDA graph capture ignore `cu_seqlens_host` when `cu_seqlens` is supplied. They reject host-only offsets and any `ssm_state_indices_host`. Warm the pool before capturing decode. Run pool prefill eagerly.
+
 ## Stateless training forward and checkpoints
 
 When `initial_state=None`, every sequence runs from the zero state through the pinned BT = 16 prefill kernel and returns `TupleDict(output=..., final_state=None)`. Passing `checkpoint_every_n_tokens=16` additionally writes the state before each started 16-token chunk (BF16 by default, or matching a preallocated BF16/FP32 `state_checkpoints` tensor) and returns `TupleDict(output=..., final_state=None, state_checkpoints=...)`. Backward gradients are not provided by this rollout class.

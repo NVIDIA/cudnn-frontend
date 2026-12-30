@@ -109,9 +109,9 @@ arbitrary user callbacks.
 | `ops.nvfp4_qdq_forward`, `ops.nvfp4_qdq_grouped_forward` | fprop | BF16 and FP16 inputs/outputs (1x16 standard NVFP4 and Four Over Six MAE/MSE, E4M3 max 256/448, exact and FP16 error; optional FP32 amax) | Unsupported | Supported on SM100 and SM103 for the tested configurations | Unverified at runtime (compiles for `sm_107a`) |
 | `ops.rmsnorm_rht_nvfp4_quantize_forward`, `ops.swiglu_nvfp4_quantize_forward`, `ops.swiglu_nvfp4_quantize_backward`, `ops.nvfp4_adamw_step_forward` | fprop / bprop / step | BF16, FP16, FP32 inputs -> NVFP4 (`E2M1` codes, `E4M3` 128x4/linear scales; deterministic counter-based Philox4x32-7 SR with fixed `(rng_seed, rng_offset)`) | Unsupported | Unverified (replay-repeatable on tested SM100/SM103 shapes; batch invariance not claimed for `collect_amax` / multi-block reductions) | Unverified at runtime (compiles for `sm_107a` with CUDA >= 13.4) |
 | `ops.moe_forward` with `batch_invariant=True` (weights from `ops.moe_prepare_weights`) | fprop | BF16, per-tensor E4M3, NVFP4 (per-token and static intermediate), MXFP4 and MXFP4 weights with MXFP8 or BF16 activations. BF16 output. | Unsupported | Replay and batch invariance supported for tested SM100 configurations, including slot-order combine at `top_k=3`. SM103 unverified | Unverified |
-| `ops.kimi_delta_attention_forward`, `ops.kimi_delta_attention_extend_forward` and `ops.kimi_delta_attention_verify_forward` with `batch_invariant=True`, `ops.kimi_delta_attention_accept_tokens`, `ops.kimi_delta_attention_reset_state` ([usage](/operations/LinearAttention/batch_invariant_recurrent_kda), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/batch_invariant_recurrent_kda.md)) | fprop | BF16 Q/K/V/G/beta, FP32 `A_log` and `dt_bias` (fused L2-norm, bounded sigmoid gate and beta sigmoid, head dim 128), BF16 output, FP32 boundary state pool `[slots, H, 128, 128]`, optional stateless BF16/FP32 16-token `state_checkpoints` | Unsupported | Supported on SM100 for the tested configurations (prefill, chunked prefill, decode, open-chunk extend, speculative verify/accept, and stateless checkpoints). SM103 unverified | Unverified |
+| `ops.kimi_delta_attention_forward`, `ops.kimi_delta_attention_extend_forward` and `ops.kimi_delta_attention_verify_forward` with `batch_invariant=True`, `ops.kimi_delta_attention_accept_tokens`, `ops.kimi_delta_attention_reset_state` ([usage](/operations/LinearAttention/batch_invariant_recurrent_kda), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/batch_invariant_recurrent_kda.md)) | fprop | BF16 Q/K/V/G/beta, FP32 `A_log` and `dt_bias` (fused L2-norm, bounded sigmoid gate and beta sigmoid, head dim 128), BF16 output, FP32 boundary state pool `[slots, H, 128, 128]`, optional stateless BF16/FP32 16-token `state_checkpoints` | Unsupported | Supported on SM100 for the tested configurations (prefill and decode with host or device metadata, chunked prefill, open-chunk extend, speculative verify/accept, and stateless checkpoints). SM103 unverified | Unverified |
 | `ops.sparse_mla_forward` with `batch_invariant=True` ([usage](/operations/sparse_attention/sparse_mla), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/sparse_attention/sparse_mla.md)) | fprop only | BF16 or FP8 E4M3 query and KV, BF16 output and FP32 LSE, D512 and D576 | Unsupported | SM100 replay and batch invariance supported with CuTe DSL 4.8 and 4.9, SM103 unverified | Unverified |
-| `ops.gated_delta_net_forward` with `batch_invariant=True` (`gdn.bf16.c64`, pooled prefill / span / decode and stateless `train_states`; [usage](/operations/LinearAttention/batch_invariant_gated_delta_net), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/batch_invariant_gated_delta_net.md)) | fprop; bprop unsupported | BF16 Q/K/V (`head_dim=128`, `HV % HQ == 0`, in-kernel Q/K L2-norm), FP32 log-domain `g` and `beta`, BF16 output, FP32 64-token boundary state pool and `train_states` | Unsupported | Supported on SM100 for the tested configurations (replay, batch/slot invariance, prefill/span/decode equivalence, and stage hand-back warm stress). SM103 unverified | Unverified |
+| `ops.gated_delta_net_forward` with `batch_invariant=True` (`gdn.bf16.c64`, pooled prefill / span / decode and stateless `train_states`; [usage](/operations/LinearAttention/batch_invariant_gated_delta_net), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/batch_invariant_gated_delta_net.md)) | fprop; bprop unsupported | BF16 Q/K/V (`head_dim=128`, `HV % HQ == 0`, in-kernel Q/K L2-norm), FP32 log-domain `g` and `beta`, BF16 output, FP32 64-token boundary state pool and `train_states` | Unsupported | Supported on SM100 for the tested configurations (replay, batch/slot invariance including reused checkpoint indices, prefill/span/decode equivalence, and stage hand-back warm stress). SM103 unverified | Unverified |
 | `Conv3dRawSm100`, `Conv3dRmsNormSiluSm100`, `Conv3dRmsNormSiluPadSm100`, `Conv3dBiasResidualPadSm100`, `CausalConv3dWithCacheSm100` and their wrappers | fprop | BF16; FP32 with `allow_tf32=True` | Unsupported | Supported on SM100 | Unsupported |
 | `RmsNormSiluPadSm100` and its wrapper | fprop | BF16, FP32 | Unsupported | Supported on SM100 | Unsupported |
 | `graph.conv_wgrad` pinned to `frost_conv_wgrad` | wgrad | Matching FP16/BF16/FP32 (TF32)/FP8 E4M3/E5M2 inputs; independently any of those five dW types; FP32 accumulation | Unsupported | SM100: Replay only (fixed configuration); SM103: Unverified | Unsupported |
@@ -148,6 +148,8 @@ arbitrary user callbacks.
 | `conv_depthwise` graph engine | dgrad, wgrad | FP16, BF16 | Unsupported | Unsupported | Unsupported |
 | `conv_small_dense` graph engine | fprop | FP16, BF16 | Supported (tested MMA configurations) | SM100: Supported (tested configurations); SM103: Unverified | Supported (tested configurations) |
 | `conv_small_dense` graph engine | dgrad, wgrad | FP16, BF16 | Unsupported | Unsupported | Unsupported |
+| `conv_low_channel` graph engine | fprop | FP16, BF16 | Unsupported | SM100: Supported for fixed configurations; SM103: Unverified | Supported for fixed configurations |
+| `conv_low_channel` graph engine | dgrad, wgrad | FP16, BF16 | Unsupported | Unsupported | Unsupported |
 | `gated_delta_product` (GDP) | fprop, bprop | FP16, BF16 | Unverified | Supported | Supported |
 | `gated_delta_product` (GDP) with `use_qk_l2norm_in_kernel`, at the default `qk_l2norm_eps` and at a custom one | fprop, bprop | BF16 | Unverified | Supported | Supported |
 | `gated_delta_product` (GDP) with `call_invariant=True` (`gdp_step_frost`: `batch_invariant=True`, three Householder steps, K=128, V=64) | fprop; bprop is declined | BF16 | Unsupported | Supported; a prefix of a sequence also returns the whole sequence's bytes for its tokens. A sequence past 8192 tokens is cut at fixed positions of its own (8192, then every 2048 tokens up to 32768, then every 8192), with the same statement | Unverified |
@@ -782,6 +784,24 @@ for replay, batch-invariance, and stress-test results.
   until that lane passes.
   The engine's geometry, compiler, alignment and workspace requirements apply.
   Backward/dgrad/wgrad are unsupported; fallback plans are outside this contract.
+
+
+- Low-channel convolution: pin `conv_low_channel` (FROST convolution slot 3)
+  through the graph plan API. There is no separate determinism switch.
+  Channels-last FP16/BF16 forward cross-correlation supports optional channel
+  bias followed by optional ReLU, with FP32 accumulation and intermediates.
+  The engine's geometry, alignment and runtime requirements still apply.
+  Replay is checked for every admitted configuration; batch invariance and
+  changed-neighbor isolation cover every kernel module. Refilled tcgen05
+  stages also pass warm stress on SM100 and SM107. These statuses apply to
+  fixed configurations, not byte equality between different reduction paths
+  or whole-graph backend/FROST routing. L0 tests cover all four fitted
+  configurations and default knobs of the pinned engine, including row-local
+  partial tiles and both tcgen05 refill paths; broader sweeps remain L1.
+  Automatic ranking uses per-sample geometry. The expanded leading/default batch
+  matrix passes on SM100 and SM107 for the tested configurations.
+  SM103 is unverified locally and always trails automatic backend routing;
+  residual addition, dgrad and wgrad are unsupported by this engine.
 - Linear attention: select the FROST plan with `batch_invariant=True`.
   Initial/final state and state gradients use FP32.
   KDA's packed workspace uses a shape-only bound on the number of piece slots;

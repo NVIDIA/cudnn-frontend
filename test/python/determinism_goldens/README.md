@@ -1125,6 +1125,18 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/linear_attention/batch_invariant/gdn/goldens" \
 - **Rule 11 PTX pin, shared-memory stage warm stress, contract checks, and sanitizers**: `test_no_deprecation_warnings_and_ptx_pins` compiles `prefill_bt64`, `step`, and `span` to PTX and verifies `warm_stress.release_dependence` across all 15 SMEM/TMEM consumer stage-release arrives (`consume_then_arrive`), register-dependent `barrier.sync.aligned`, and unaligned `barrier.sync` on the subset barrier. `test_warm_stress_stage_handback` ran 3,000 warm + 3,000 SMEM-poisoned launches on `gdn_bi_decode_step` (320 thread blocks = 2.16/SM, 4 stage refills/launch), `gdn_bi_span_commit` (320 thread blocks = 2.16/SM, 6 stage refills/launch), and `gdn_bi_prefill_bt64` with **0 failures** (95% upper rate bound `< 0.0998%`, positive control ring 200/200 failures on SM100). Contract tests cover pre-import DSL/compiler/target declines, disjoint arena views, host-read-free short-span mirror dispatch and captured offset lifetime, PyTorch autograd version tracking (`initial_state`, `output`, `train_states`) and inference-mode transitions, CUDA Graph capture/replay under `torch.cuda.set_sync_debug_mode("error")` with zero allocations, side-stream pool initialization ordered via `cudnn.frost.init_order`, fresh-process `compiled_cache` reload, L1 1,023-step decode sweeps, Lean 4 proofs, and `compute-sanitizer` (`memcheck`, `synccheck`, `racecheck`: `0 errors`, `0 warnings`).
 - **Unverified lanes**: Physical SM103 and SM107 GPU execution were unavailable on this host and remain unverified.
 
+#### GDN warm calls and checkpoint reuse (2026-12-29)
+
+Rechecked the forward-only `gdn.bf16.c64` path on SM100 with the host-side changes based on `0023fb394`, cuDNN 9.26.0, PyTorch 2.15.0+cu132, and CuTe DSL 4.8.1 (CUDA 13.4 compiler). The packed case keeps 130 tokens while alternating the split between 65 and 63 and swapping slot order. It compares the output rows, next decode row and FP32 state byte for byte with independent one-sequence calls. The cache test checks warm prefill and decode with fresh pools, entry recording, and disabled and cleared memoization.
+
+From `test/python`, the following run passed all 86 cases, including both existing goldens, graph replay, cross-stream ordering, warm stress and Lean conformance. No failures or skips. SM103 and SM107 remain unverified for this change. This entry has no backward operation.
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/linear_attention/batch_invariant/gdn/goldens" \
+  python -m pytest -q -rs --tb=short -n 1 -m 'L0 or L1' linear_attention/batch_invariant/gdn
+```
+
 ### Windowed NVFP4 MegaMoE weight gradients
 
 Run `pytest -m L0 moe_ep/test_nvfp4_megamoe_backward.py -k per_window_wgrad_sr_rht_parity`
@@ -3266,6 +3278,23 @@ To reproduce the strict check with CuTe DSL 4.8.1 and CUDA 13.4, run from `test/
 ```bash
 CUDNN_DETERMINISM_GOLDENS="$PWD/moe/cutedsl/goldens" CUBLAS_WORKSPACE_CONFIG=:4096:8 \
     python -m pytest -n0 -q -rs -m 'L0 or L1' moe/cutedsl/ -k 'mxfp4_bf16 and not flashinfer'
+```
+
+### Recurrent KDA host offsets and slots (2026-12-28)
+
+The [forward suite](../linear_attention/batch_invariant/test_batch_invariant_recurrent_kda.py) compares BF16 prefill rows, FP32 boundary states, the next decode row and the updated pool byte for byte against device-only calls. It covers host-only inputs, conflicting device values, default and reordered slots, and packed lengths (16, 32), (15, 17), (33, 7) and (401, 409). The captured decode replays changed tokens with a stale host offset hint. Stateless forward and speculative verification also ignore a paired hint. Invalid host metadata is rejected before updating the pool.
+
+Tested on one SM100 with the host metadata change based on `8996dfb6d`, cuDNN 9.26.0, PyTorch 2.15.0+cu132, CuTe DSL 4.8.1 and CUDA 13.4 compilation. No goldens changed. SM103 and SM107 remain unverified for this change. This class has no backward API.
+
+```bash
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+export CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+suite=linear_attention/batch_invariant/test_batch_invariant_recurrent_kda.py
+python -m pytest "$suite" -m L0 -q -rs
+# 25 passed in 23.09s
+python -m pytest "$suite" -m 'L0 or L1' -q -rs --tb=short
+# 29 passed in 48.51s, including the 25 L0 cases
 ```
 
 ### Batch-invariant recurrent KDA forward (`kda.bf16.c16`, 2026-12-13)
@@ -5457,6 +5486,75 @@ This changes no kernel arithmetic or default selection.
 
 Record new goldens in a fresh directory only after numerical and replay checks
 pass, then compare them in a separate process with `CUDNN_DETERMINISM_GOLDENS`.
+## Low-channel convolution graph engine
+
+`conv/frost/test_low_channel_determinism.py` pins `conv_low_channel` through
+the public engine/knob plan API. The only output is Y; X, W and optional bias
+must retain their bytes. There are no saved statistics or workspace.
+Backward, dgrad and wgrad are unsupported. No determinism switch is needed;
+the guarantee is per fixed configuration, not between reduction algorithms.
+
+| Check | Parameters | Cases |
+| --- | --- | ---: |
+| L0 golden | Three leading modules (variants 1, 4, 8) and ROWPAD (variant 2), FP16/BF16, bias/ReLU; N2 Ci4 Co16 H33 W35 | 8 |
+| L1 replay | All nine configurations, FP16/BF16, plain and bias/ReLU; N2 Ci4 Co16 H33 W35 | 36 |
+| L0 batch isolation | Four fitted configurations plus default knobs, FP16/BF16; Ci4 Co16 H33 W35 3x3 stride-1 plain and Ci16 Co32 H73 W75 7x7 stride-2 bias/ReLU; N1/2/4/8/9/32, reordered/duplicated samples and changed neighbors | 20 |
+| L0 partial-row batch isolation | Row-local tcgen05 plus default knobs, FP16/BF16; Ci16 Co64 H65 W67 7x7 stride-1 bias/ReLU, partial 61-wide output row | 4 |
+| L1 batch isolation | Five nonleading configurations, same general batch shapes/dtypes/epilogues | 20 |
+| L0 stage-refill stress | Flattened and row-local tcgen05 configurations, FP16/BF16; N32 Ci8 Co16 H65 W67, more than two CTAs per SM | 4 |
+
+Replay uses fresh NaN-poisoned outputs, concurrent side-stream work and
+raw-byte comparisons. Independent FP64 spatial accumulation checks numerical
+correctness separately. Batch tests preserve the target's exact input bytes
+and recompute the nonlinear epilogue after changing neighbors. Warm stress
+checks 3,000 ordinary and 3,000 poisoned launches per case; the shared unsafe
+control must reproduce on the GPU or the result is explicitly unverified.
+
+Run from `test/python` in a runtime admitted by the engine:
+
+```bash
+python -m pytest conv/frost/test_low_channel_determinism.py -m "L0 or L1" --collect-only -q
+python -m pytest conv/frost/test_low_channel_determinism.py -m L1 -q -ra
+CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest conv/frost/test_low_channel_determinism.py -m L0 -q -ra
+```
+
+ROWPAD restarts the 16-term reduction tiles at each filter row. With Ci4
+and a 3x3 filter, each row contributes 12 terms, so the grouping differs
+from the flattened reduction. Both tcgen05 indexing modes traverse the
+reduction in the same order and share one representative per dtype.
+
+Default knobs exercise the pinned family's chooser. Golden filenames use
+module and knob values. The original six records per runtime passed at
+`84ae54a585` (34 L0 cases on each GPU, including the matching SM107 retry).
+
+The review changes on top of `84ae54a585` add two ROWPAD records per runtime.
+On 2026-12-29, each GPU passed all eight strict golden checks as part of L0.
+
+| GPU | L1 | Strict L0 | Golden runtime key |
+| --- | --- | --- | --- |
+| SM100, 148 SMs | 56 passed, zero skips | 36 passed, zero skips | `b58be37aa3a70e9d` |
+| SM107, 208 SMs | 56 passed, zero skips | 36 passed, zero skips | `363a83a02af1a3c1` |
+
+Each GPU's four stress cases completed 24,000 launches with zero byte
+mismatches. Its unsafe control failed 200/200 checks.
+
+To record ROWPAD alone, start with an empty directory and run from `test/python`.
+
+```bash
+CUDNN_DETERMINISM_RECORD="$(mktemp -d)" python -m pytest -m L0 \
+  conv/frost/test_low_channel_determinism.py -k 'test_golden and low_channel_rowpad_pf' -q -ra
+```
+
+All four cases passed the independent FP64 reference, input immutability and
+byte replay before recording. With the same inputs as WINDOW, ROWPAD produced
+different FP16 output bytes on both GPUs. BF16 matched for this input.
+A separate process checked the new files alongside the twelve unchanged
+records using the strict command above. All sixteen files match the checked
+bytes. SM103 remains unverified locally and always TRAILs. Other runtime
+fingerprints require their own reviewed records. A missing golden is a skip.
+
 ## Depthwise convolution graph engine
 
 `conv/frost/test_depthwise_determinism.py` pins `conv_depthwise` through the

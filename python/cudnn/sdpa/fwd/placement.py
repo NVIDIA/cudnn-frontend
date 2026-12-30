@@ -327,14 +327,12 @@ build on 9.24; regret of the old default geomean 9.3-9.5, worst 181, -> 1.000. D
 engine 10 (engine 8 on 9.24) ran 1.1-8x slower; geomean 1.47-1.55, worst 5.3-6.9 -> 1.000. Prefill declarations (S_q 65536)
 keep their rules: FROST already leads there, and MHA and single 512-token sequences trail engine 10 by 1.07-1.39.
 
-SM90 f16/bf16 nonpaged dense graphs with shape overrides lead on correctness wherever the multi-Q owner serves them
-(D128, D192, D256 on its pinned 128-row tile). Engine 9 stores past the live extent (a
-run-sized output with a guard after it had the whole 1M-word guard overwritten, then a later illegal address) and engine 8
-reads the declared tails (#3448); both return wrong rows when live b / s_q / s_kv are below the declaration (H100, cuDNN
-9.30.0.27, BF16 GQA 32/8, live 300 of 1024 causal: 88-300 wrong rows of 300). The multi-Q owner's bounded plan launches on
-the live extents with TMA bounds clipping loads and stores, and was exact on every probed cell (D128, D192, D256).
-Speed, same run, BF16 D128 graph replay: at the full declaration the owner ran 0.96-1.01 of engine 9 and 0.53-0.55 of
-engine 8; at live 2 of 8 x 512 of 2048 and 4 of 32 x 1024 of 4096 it ran 0.09 / 0.03 of engine 9 and 0.56-0.60 of engine 8.
+SM90 f16/bf16 nonpaged dense graphs with shape overrides lead wherever the multi-Q owner serves them (D128, D192, D256 on
+its pinned 128-row tile): the owner's bounded plan launches on the live extents with TMA bounds clipping loads and stores,
+while engines 9 and 8 run the declared extent. Speed, BF16 D128 graph replay (H100, cuDNN 9.30.0.27): at the full
+declaration the owner ran 0.96-1.01 of engine 9 and 0.53-0.55 of engine 8; at live 2 of 8 x 512 of 2048 and 4 of 32 x 1024
+of 4096 it ran 0.09 / 0.03 of engine 9 and 0.56-0.60 of engine 8. Below cuDNN 9.30.0 ``backend_guard`` keeps the backend
+off these graphs (``DENSE_OVERRIDE_WRONG_O_FIXED_IN``, #3448).
 
 SM100 per-tensor FP8 row (B200, E4M3 Q/K/V/O, Amax_O; FROST does not produce Amax_S, so graphs
 requesting it keep the backend): prefill d256 0.47-0.58 and d512 0.34-0.49 -> LEAD; d192 0.92-0.99 and
@@ -388,8 +386,7 @@ over a cache below 16k. FP16 and BF16 O time the same (geomean 1.00), so FP16 ta
 led cells run at 0.76 / 0.67 (B200 E4M3 / half) and 0.81 / 0.81 (B300) of the backend's time, worst 1.01.
 A cc 10.0 half-O group of 16 over at most 32k keys leads past its unit cap: sixteen live swap-AB columns hold the whole group (fresh B200 holdout
 0.84 / 0.93 of 9.30 / 9.24 geomean, worst 1.10 at 160 units over 20k keys).
-cuDNN 9.24's ``eng3`` writes a wrong BF16 O on this graph (rel_rms 10-161 against an
-fp32 reference; FP16 / E4M3 O and 9.30's ``eng10`` agree with FROST within 3%).
+On cuDNN 9.24 ``backend_guard`` keeps ``eng3`` off this graph with a BF16 O (``_fp8_paged_sq1_bf16_o_engine_guard``).
 Half O (``_fp8_decode_dtypes``): the decode classes above take a BF16 or FP16 O (what serving callers bind over an E4M3 cache)
 with the verdict of the same graph with E4M3 O; the body is the same and only the epilogue store differs. The paged d128 ``s_q == 1``
 class above is the exception: its bound is per O dtype. Study
@@ -519,24 +516,13 @@ Rubin row has its own arm ("SM107 per-tensor FP8 row" below).
 SM107 MXFP8 row (``sdpa_fwd_prefill_sm107_mxfp8``, offered by default since 2026-10): LEAD on exact
 cc 10.7 for every graph the row admits (D64 trails without Amax_O, below) -- dense BSHD, exact d64 / d128 / d192x128 / d256 / d512, E4M3 / E5M2
 in, half / FP8 / block-scaled O, every mask, sink, Stats on or off, ``s_q >= 1`` on the prefill bodies.
-A qualification verdict, not a per-shard timing one: the backend's cc 10.7 MXFP8 engines are not a
-qualified alternative. (1) Their Amax_O is wrong on dense MXFP8 graphs (``BACKEND_AMAX_O_ISSUE`` in
-test/python/sdpa/fp8.py, cuDNN 9.26.0.51). (2) Their planner crashes the process (SIGSEGV inside the
-C++ plan creation -- the ``create_execution_plans`` heuristics query and the explicit
-``create_execution_plan(engine_id, knobs)`` engine-config path alike -- after lowering, validate and
-build_operation_graph completed) while planning any single-query MXFP8 graph without a sink token: dense
-BSHD and BHSD and THD, Stats on or off, every O dtype, E4M3 and E5M2, causal or not, KV 128 / 2048 / 4096,
-batch 1 / 2 / 4 -- every d128 contract of the detector's 21-contract matrix, measured on a 216-SM cc 10.7
-board with cuDNN 9.26.0.51 and 9.27.0.28 (2026-10-08); a sink makes them plan, and d192x128 / d256 / d512
-and paged pools decline cleanly there; on cuDNN 9.28.0 (the cc 10.7 CI lane) the heuristics plan every
-contract but building the backend's BHSD single-query plan kills the process instead, so no build is clean yet;
-``sdpa/fwd/backend_guard.py`` keeps the backend out of planning on that domain on every known build (the
-detector re-measures the whole matrix through plan, check_support and build on every run of that lane), and
-an explicit backend pin there is a typed decline. (3) Their d256 and d512
-MXFP8 plans are offered but fail to build on both engines (NVRTC
-``CUDNN_STATUS_INTERNAL_ERROR_COMPILATION_FAILED``, same board, 9.26.0.51 and 9.27.0.28), so without
-this row those two flavors have no provider on cc 10.7. Timing is evidence, not the criterion -- measured
-2026-10-08 on that board (cuDNN 9.26.0.51; every plan of the flag-less [A, FALLBACK] list on a fresh graph,
+A ranking hold, not a per-shard timing fit. Admission of the backend's cc 10.7 MXFP8 plans is decided
+elsewhere: ``backend_guard`` keeps the backend out of single-query graphs without a sink token
+(``SQ1_MXFP8_PLANNING_CRASH_FIXED_IN``); its d256 and d512 plans are offered but do not build on either engine
+(NVRTC ``CUDNN_STATUS_INTERNAL_ERROR_COMPILATION_FAILED``, 9.26.0.51 and 9.27.0.28), so this row is those flavors'
+only provider; its Amax_O (``BACKEND_AMAX_O_ISSUE`` in test/python/sdpa/fp8.py, observed 9.26.0.51) has no guard
+yet, an open admission item. Measured 2026-10-08 on a 216-SM cc 10.7 board
+(cuDNN 9.26.0.51; every plan of the flag-less [A, FALLBACK] list on a fresh graph,
 CUDA-graph replay, 7 interleaved rounds of 50 replays after an L2 flush, SM clock 2364-2424 MHz unless
 noted, median us; the harness numerics checks passed on every FROST plan and on every backend plan except
 where Amax_O is named):
@@ -544,18 +530,18 @@ where Amax_O is named):
   B2 H8/2 S4096 d128 causal ............... FROST 37.6 (LPT_L2; LPT 35.6) vs eng16 30.0 (1.25x)
   B2 H8/2 S4096 d128 Stats, e4m3 O ........ FROST 52.2 vs eng16 50.5 (1.03x)
   B2 H8/2 S4096 d192x128 causal, sink ..... FROST 38.2 vs eng16 31.1 (1.23x)
-  B1 H16/4 S8192 d256 causal .............. FROST 125.0; neither backend plan builds (defect 3)
-  B2 H8/8 S4096 d512 dense ................ FROST 92.1; neither backend plan builds (defect 3)
-  B4 H8/2 S_q 1 KV2048 d128 ............... FROST 16.1; the backend is not consulted (defect 2)
-  B4 H8/2 S_q 1 KV2048 d128, sink ......... FROST 16.0 vs eng3 20.0 (0.80x; eng3 reports Amax_O = 0, defect 1), eng16 16.8
+  B1 H16/4 S8192 d256 causal .............. FROST 125.0; neither backend plan builds
+  B2 H8/8 S4096 d512 dense ................ FROST 92.1; neither backend plan builds
+  B4 H8/2 S_q 1 KV2048 d128 ............... FROST 16.1; the backend is not consulted (backend_guard)
+  B4 H8/2 S_q 1 KV2048 d128, sink ......... FROST 16.0 vs eng3 20.0 (0.80x; eng3 reports Amax_O = 0), eng16 16.8
   B64 H8/2 S_q 1 KV4096 d128, sink ........ FROST 113.3 vs eng3 81.5 / eng16 70.1 (1.39x / 1.62x)
   B128 H32/8 S_q 1 KV2048 d128, sink ...... FROST 766.8 vs eng3 423.3 / eng16 375.8 (1.81x; board at 2256 MHz and falling)
   B64 H8/2 S_q 8 KV4096 d128 .............. FROST 114.2 vs eng3 81.6 / eng16 69.9 (1.40x / 1.63x)
   B64 H8/2 S_q 8 KV4096 d128 causal-BR, sink  FROST 129.3 (NATURAL 122.5) vs eng16 91.7 (1.41x)
 Prefill shapes sit at parity to 1.25x of the backend's pick; decode-shaped graphs (S_q <= 8 at large batch)
 run the row's 512-row 2-CTA prefill tile with 1..8 live rows and trail the backend's decode-shaped engines
-by 1.4-1.8x where those plan at all (with a sink token; without one the backend's planner crashes). The
-lead stays a qualification verdict (FROST-first; the backend's plans carry defects 1-3): the gap is a
+by 1.4-1.8x where those plan at all (with a sink token; without one ``backend_guard`` keeps the backend out). The
+lead is held there unchanged until a study times it: the gap is a
 kernel follow-up -- an MXFP8 decode tile for cc 10.7, recorded in SUPPORT_MATRIX_TRACKER.md's gaps table
 -- not a backend-relative placement rule. Devices other than exact cc 10.7 (10.8-11.9 are in the row's
 arch range) TRAIL until measured.
@@ -841,8 +827,8 @@ Rows with no measurement rank after the backend (``TRAIL_ONLY_ROWS``): SM80, the
 (offered by default since 2026-11-16) together with the opt-in MXFP8 row they split, outside the windowed squares above,
 and the SM107 D64 / D128 swap-AB decode row until a placement fit says where it leads.
 On cc 8.x the K-prefetch body's bounded dense plan leads half-precision dense graphs with shape overrides
-(``_sm80_dense_override_leads``). The backend's engine 8 is right there only when the override strides equal the declared
-ones (cuDNN 9.30.0.38), and below that build the guard leaves no backend plan. Study PREREG_SM80OVR_20261227 (A100, L40S;
+(``_sm80_dense_override_leads``). From cuDNN 9.30.0.38 the backend's engine 8 serves them when the override strides equal
+the declared ones; below that build ``backend_guard`` leaves no backend plan. Study PREREG_SM80OVR_20261227 (A100, L40S;
 cuDNN 9.30.0.38, declared-stride buffers): BF16 train 144 cells geomean 0.861 of eng8, 5 slower, worst 1.074; FP16 holdout
 96 cells geomean 0.799, 3 slower, worst 1.044. cc 8.6 / 8.7 were not timed.
 On cc 12.0 the SM80 later-parts body leads causal bf16 D512 GQA THD prefill of at least 128 query rows over paged K/V without a window or sink
@@ -1565,7 +1551,7 @@ TRAIL_ONLY_ROWS = frozenset(
     }
 )
 """Default-offered rows with no hand-written lead shard: offered after the backend's block, so they serve a graph only when
-the backend declines it (a correctness fallback), unless a generated ``placement_table`` entry leads the graph. An SM80
+the backend declines it (a fallback), unless a generated ``placement_table`` entry leads the graph. An SM80
 implementation engine inherits its row's policy; an SM100 MXFP8 owner resolves to its opt-in row, which :func:`place` trails."""
 
 
@@ -1576,7 +1562,7 @@ def place(spec, facts, knobs=None) -> str:
     their measured shard table. The SM107 half row leads for a selected native THD split,
     qualified packed paged prefill, the measured dense shards, or dense d128 decode / verify with an
     attention sink inside its measured band; the SM107 MXFP8 row leads on exact cc 10.7 for every graph it
-    admits (a qualification verdict, module docstring); the SM107 per-tensor FP8 row leads at d256 / d512 on exact
+    admits (a ranking hold, module docstring); the SM107 per-tensor FP8 row leads at d256 / d512 on exact
     cc 10.7 (module docstring); the SM120 per-tensor FP8 row leads outside its short-cache d128 prefill band and
     the SM120 MXFP8 row leads everywhere (the backend has no MXFP8 SDPA on cc 12.x). ``TRAIL_ONLY_ROWS`` (SM80, the
     SM100 MXFP8 explicit owners) and the opt-in SM100 MXFP8 row rank after the backend.
@@ -1602,11 +1588,11 @@ def place(spec, facts, knobs=None) -> str:
 
     from .kernels.sm120.d512_f16_paired.contract import NAME as SM120_D512_PAIRED, LEGACY_ROW as SM120_LEGACY_ROW
 
-    if _backend_misreads_dense_overrides(facts):
+    if _sm100_dense_override_hold(facts):
         return LEAD
     if _sm80_dense_override_leads(spec, facts):
         return LEAD
-    if _device_scale_leads(spec, facts):
+    if _device_scale_guarded_lead(spec, facts):
         return LEAD
     if _runtime_scale_behind_backend(spec, facts):
         return TRAIL
@@ -2114,14 +2100,14 @@ def _sm107_d512_dense_q1(facts) -> bool:
 def _place_sm107_mxfp8(caps: Capabilities, facts) -> str:
     """LEAD on exact cc 10.7 for every graph the row admits; TRAIL on any other device.
 
-    A qualification verdict, not a per-shard timing one (module docstring, "SM107 MXFP8 row"): the
-    backend's cc 10.7 MXFP8 engines are not a qualified alternative.  Eligibility stays with
+    A ranking hold, not a per-shard timing fit (module docstring, "SM107 MXFP8 row").  Eligibility stays with
     ``engines.mismatch`` (dense BSHD, exact native head dims; THD / paged / split / PackGQA decline
     there) -- nothing is admitted here.  The row's arch range reaches cc 11.9 (``sm_hi``); any part other
     than the one it was qualified on trails, as the half row does.
 
     D64 trails the backend unless the graph asks for Amax_O: backend engine 18 runs the dense D64 prefill ahead of
-    the D128 body's D64 flavor, and its single-query crash is excluded by ``backend_guard``, not by this rule."""
+    the D128 body's D64 flavor. The Amax_O clause stands in for the backend's Amax_O, which ``backend_guard`` does not
+    cover yet (module docstring); its single-query planning is excluded by ``backend_guard``, not by this rule."""
     if facts.device_cc != (10, 7):
         return TRAIL
     if (facts.d_qk, facts.d_v) == (64, 64) and facts.amax_o_t is None:
@@ -2684,7 +2670,7 @@ def _place_sm90_f16(caps: Capabilities, facts) -> str:
     if facts.thd and facts.shape_overrides and not facts.has_paged_kv and _sm90_thd_override_leads(facts):
         return LEAD
     if not facts.thd and facts.shape_overrides and not facts.has_paged_kv:
-        # The backend's dense override engines read or write past the live extent (module docstring): correctness, not speed.
+        # The owner launches on the live extents, the backend's engines on the declared one (module docstring).
         return LEAD
     from .backend_guard import sm90_ragged_score_guarded
 
@@ -2902,18 +2888,18 @@ _SM100_PAGED_D192X128_CLASSES = frozenset(
 )
 
 
-OVERRIDE_UNSAFE_BACKEND_CCS = frozenset({(10, 0), (10, 3)})
+SM100_DENSE_OVERRIDE_HOLD_CCS = frozenset({(10, 0), (10, 3)})
 
 
-def _backend_misreads_dense_overrides(facts) -> bool:
-    """A correctness verdict, not a timing one: under execute-time shape overrides the backend's dense half-precision causal
-    forward plans on these parts read Q/K/V rows past the live length and write O past it, so non-finite unused rows corrupt
-    the live rows of O. The FROST plans proposed here serve every live length of a causal graph, so FROST leads. A mask-free
-    graph keeps its timed order: FROST refuses a live S_kv off the 128-key tile there, while the backend serves zero-filled
-    unused rows correctly. Windows, bias, dropout and sinks were not probed."""
+def _sm100_dense_override_hold(facts) -> bool:
+    """Dense half-precision causal graphs with execute-time shape overrides keep FROST first, a ranking hold: below cuDNN
+    9.30.0 ``backend_guard`` keeps the backend off them (``DENSE_OVERRIDE_WRONG_O_FIXED_IN``), and from 9.30.0 the order
+    is not yet timed (a 148-SM cc 10.0 A/B at 350 W on 9.30.0.38 ran FROST at 0.24-1.50 of engine 10). The FROST plans
+    proposed here serve every live length of a causal graph. A mask-free graph keeps its timed order: FROST declines a
+    live S_kv off the 128-key tile there."""
     return bool(
         facts.shape_overrides
-        and tuple(facts.device_cc or ()) in OVERRIDE_UNSAFE_BACKEND_CCS
+        and tuple(facts.device_cc or ()) in SM100_DENSE_OVERRIDE_HOLD_CCS
         and facts.causal
         and facts.window_left is None
         and not (facts.thd or facts.has_paged_kv or facts.is_fp8 or facts.is_mxfp8)
@@ -2928,26 +2914,12 @@ def _sm80_dense_override_leads(spec, facts) -> bool:
     return bool(facts.shape_overrides and not facts.thd and (facts.device_cc or (0,))[0] == 8 and spec.capabilities.implementation == SM80_K_PREFETCH)
 
 
-DEVICE_SCALE_LEAD_CCS = frozenset({(10, 3)})
+def _device_scale_guarded_lead(spec, facts) -> bool:
+    """A device-resident attn_scale on a row that reads it on the device leads while ``backend_guard`` keeps the backend's
+    native engine off the graph (``nonpositive_scale_guarded``): the backend's plans left are its slower fallback engines."""
+    from .backend_guard import nonpositive_scale_guarded
 
-
-def _device_scale_leads(spec, facts) -> bool:
-    """A correctness verdict, not a timing one: a device-resident attn_scale's sign is unknown while planning, and on these
-    parts the backend's ragged prefill engine returns a non-finite O (causal) or a wrong finite O (mask-free) for a value of
-    zero or below. The SM100 half D128 multi-Q, D128 single-Q and D256 lookahead rows read the value on the device and
-    serve any sign, so they lead. A host runtime scale keeps its timed order."""
-    from ..graph_analyzer import device_scale
-    from .kernels.sm100.d128_f16_multi_q.contract import NAME as SMALL_HALF_MULTI_Q
-    from .kernels.sm100.d128_f16_single_q.contract import NAME as HALF_SINGLE_Q
-    from .kernels.sm100.d256_f16_contract import LOOKAHEAD
-
-    return bool(
-        facts.dynamic_scale
-        and tuple(facts.device_cc or ()) in DEVICE_SCALE_LEAD_CCS
-        and device_scale(facts)
-        and spec.capabilities.device_scale
-        and spec.capabilities.implementation in (SMALL_HALF_MULTI_Q, HALF_SINGLE_Q, LOOKAHEAD)
-    )
+    return bool(facts.dynamic_scale and spec.capabilities.device_scale and nonpositive_scale_guarded(facts))
 
 
 def _runtime_scale_behind_backend(spec, facts) -> bool:
