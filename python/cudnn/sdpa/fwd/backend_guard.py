@@ -673,16 +673,49 @@ def _half_fp32_bias_plan_guard(facts, engine_id, knobs) -> Optional[str]:
     )
 
 
+# Engine 11 at KERNEL_CFG=1 with a two-CTA cluster (TILE_CGA_M=1) passes support and build for FP16 / BF16 SDPA forward
+# with paged K/V, but its launch never completes; the same engine at TILE_CGA_M=0 completes on the same graphs. Dense
+# K/V fails to build that configuration. The heuristic does not list it, so only knob enumeration or an explicit pin
+# reaches it, and the opaque fallback stays. cc 10.3 is guarded on the ground that it runs the same kernels.
+ENG11_CGA_HANG_ENGINE = 11
+ENG11_CGA_HANG_KERNEL_CFG = 1
+ENG11_CGA_HANG_TILE_CGA_M = 1
+# First backend version whose launch completes, or None. Recorded from
+# test_sdpa_eng11_cga_backend_guard.py::test_eng11_cga_plan_guard_is_current (opt-in: its probe hangs an affected GPU).
+ENG11_CGA_HANG_FIXED_IN: Optional[int] = None
+ENG11_CGA_HANG_DEVICES = frozenset({(10, 0), (10, 3)})
+
+
+def _eng11_cga_hang_plan_guard(facts, engine_id, knobs) -> Optional[str]:
+    """Reject engine 11 at KERNEL_CFG=1 / TILE_CGA_M=1 for a paged half forward graph; its TILE_CGA_M=0 sibling stays."""
+    import cudnn
+
+    if facts.is_fp8 or facts.is_mxfp8 or not facts.has_paged_kv or facts.device_cc not in ENG11_CGA_HANG_DEVICES:
+        return None
+    if facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
+        return None
+    if ENG11_CGA_HANG_FIXED_IN is not None and cudnn.backend_version() >= ENG11_CGA_HANG_FIXED_IN:
+        return None
+    if engine_id != ENG11_CGA_HANG_ENGINE or not knobs:
+        return None
+    if knobs.get(cudnn.knob_type.KERNEL_CFG) != ENG11_CGA_HANG_KERNEL_CFG or knobs.get(cudnn.knob_type.TILE_CGA_M) != ENG11_CGA_HANG_TILE_CGA_M:
+        return None
+    return (
+        f"cuDNN {cudnn.backend_version_string()} engine 11 at KERNEL_CFG=1 / TILE_CGA_M=1 never completes its launch for FP16 / BF16 "
+        f"SDPA forward with paged K/V on cc 10.0 / 10.3; TILE_CGA_M=0 and other engines remain available"
+    )
+
+
 def backend_plan_guard(graph, facts, engine_id, knobs) -> Optional[str]:
-    """Reject an affected backend configuration while retaining its siblings: the native FP8 split (STREAM_K=1) and
-    the native engines' 64-wide KV tile under an FP32 bias."""
+    """Reject an affected backend configuration while retaining its siblings: the native FP8 split (STREAM_K=1),
+    the native engines' 64-wide KV tile under an FP32 bias and engine 11's two-CTA cluster at KERNEL_CFG=1."""
     import cudnn
     from cudnn.engines.engine_ids import BACKEND_HEURISTIC_ENGINE_ID
 
     if facts is None or facts.invalid is not None or facts.is_backward:
         return None
     if not facts.is_fp8:
-        return _half_fp32_bias_plan_guard(facts, engine_id, knobs)
+        return _half_fp32_bias_plan_guard(facts, engine_id, knobs) or _eng11_cga_hang_plan_guard(facts, engine_id, knobs)
     if facts.device_cc not in ((10, 0), (10, 3)) or facts.s_q <= 1:
         return None
     if facts.dtype_o not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2):
