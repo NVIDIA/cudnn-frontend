@@ -32,8 +32,8 @@ def test_boundary_at_slab_and_invalid_layout():
 
 @pytest.mark.L0
 @pytest.mark.cpu_only_test
-@pytest.mark.parametrize("size,slab", [(32, 8192), (32, 16384), (64, 4096), (64, 8192)])
-def test_short_chain_limit(size, slab):
+@pytest.mark.parametrize("size,slab,limit", [(32, 8192, 4), (32, 16384, 2), (64, 4096, 10), (64, 8192, 10)])
+def test_short_chain_limit(size, slab, limit):
     from cudnn.linear_attention.kimi_cp import _prefer_short_chain
 
     def prefers(end):
@@ -41,11 +41,10 @@ def test_short_chain_limit(size, slab):
         return _prefer_short_chain([0, 1, end, *rest], size)
 
     # A document ending exactly at a slab boundary still ends on the preceding rank.
-    ends = range(2 * slab, size * slab, slab)
-    choices = [prefers(end) for end in ends]
-    assert choices[0] and not choices[-1]
-    assert choices == sorted(choices, reverse=True)
-    assert [prefers(end + 1) for end in ends] == choices[1:] + [False]
+    for hops in range(1, size - 1):
+        end = (hops + 1) * slab
+        assert prefers(end) == (hops <= limit)
+        assert prefers(end + 1) == (hops + 1 <= limit)
     assert not _prefer_short_chain([0, 2 * slab, size * slab], size)
     assert not _prefer_short_chain(list(range(0, size * slab + 1, slab)), size)
     assert not _prefer_short_chain([0, 2 * slab, 4 * slab], 4)
