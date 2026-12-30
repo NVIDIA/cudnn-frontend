@@ -160,7 +160,10 @@ def _check_default_plan(handle, dtype, shape, image, weight):
     _skip_without_fp8(dtype)
     x, w, ref = _operands(dtype, image, weight, shape)
     g, X, W, Y = _graph(dtype, image, weight, shape, handle=handle)
-    g.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    try:
+        g.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    except cudnn.cudnnGraphNotSupportedError as exc:
+        pytest.skip(f"no plan supports this graph here: {exc}")
     assert _relative_error(g, X, W, Y, x, w, ref) <= (0 if dtype == INT8 else 1e-3)
 
 
