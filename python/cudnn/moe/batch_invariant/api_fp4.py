@@ -370,7 +370,7 @@ class MoEWeightsFp4:
 
     def restore_weights(self, *, gate_first=False, inplace=False):
         """Return linear fc1, fc2 and block_scales. FC2 is shared. In-place restoration consumes the packed FC1."""
-        from ._checkpoint import restore
+        from ._checkpoint_layout import restore
 
         return restore(self.w1, self.w2, self.gated, gate_first, inplace, self.pair, (self.w1_sf, self.w2_sf))
 
