@@ -2287,10 +2287,10 @@ class _LoweredGraph(_FakeBackend):
 
     def create_execution_plans(self, heur):
         if self._no_engine:
-            import cudnn
+            from cudnn import cudnnGraphNotSupportedError
 
             self.calls.append("create_execution_plans")
-            raise cudnn.cudnnGraphNotSupportedError("stand-in: No valid engine configs")
+            raise cudnnGraphNotSupportedError("stand-in: No valid engine configs")
         super().create_execution_plans(heur)
 
     def deselect_workspace_greater_than(self, cap):
@@ -2323,14 +2323,14 @@ def _matmul_graph():
 
 def _unlowerable_matmul_graph():
     """A graph of the matmul family that the backend has no lowering for: its quantize epilogue binds a global scale."""
-    import cudnn
+    from cudnn import data_type
 
-    g = pygraph(io_data_type=cudnn.data_type.HALF, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    g = pygraph(io_data_type=data_type.HALF, intermediate_data_type=data_type.FLOAT, compute_data_type=data_type.FLOAT)
     C = g.matmul(A=g.tensor(dim=[2, 64, 32], stride=[2048, 32, 1]), B=g.tensor(dim=[2, 32, 48], stride=[1536, 48, 1]), name="mm")
-    scale = g.tensor(name="global_scale", dim=[1, 1, 1], stride=[1, 1, 1], data_type=cudnn.data_type.FLOAT)
+    scale = g.tensor(name="global_scale", dim=[1, 1, 1], stride=[1, 1, 1], data_type=data_type.FLOAT)
     Q, SF = g.block_scale_quantize(input=C, block_size=16, global_scale=scale)
-    Q.set_output(True).set_data_type(cudnn.data_type.FP4_E2M1)
-    SF.set_output(True).set_data_type(cudnn.data_type.FP8_E4M3)
+    Q.set_output(True).set_data_type(data_type.FP4_E2M1)
+    SF.set_output(True).set_data_type(data_type.FP8_E4M3)
     assert g._unlowerable_node() is not None
     return g
 
@@ -2443,9 +2443,9 @@ def test_a_ranking_cannot_name_the_declared_pin(monkeypatch, opt_in_unset, ranke
 def test_declared_pin_resolves_with_the_opt_in_flag_unset(monkeypatch, opt_in_unset, record):
     """Naming the declaring slot's id appends its plan: the graph validates under the family's python rules, is
     not lowered for the backend, and is frozen with the engine as its one candidate. Only that slot is built."""
-    import cudnn
+    from cudnn import knob_type
 
-    knobs = {"none": None, "empty": {}, "two_axes": {cudnn.knob_type.TILE_M: 128, cudnn.knob_type.TILE_N: 64}}[record]
+    knobs = {"none": None, "empty": {}, "two_axes": {knob_type.TILE_M: 128, knob_type.TILE_N: 64}}[record]
     built = _slot_engines(monkeypatch)
     lowered = _scripted_lowering(monkeypatch)
     family, pin_id = _declared_pin()
@@ -2469,7 +2469,7 @@ def test_declared_pin_resolves_with_the_opt_in_flag_unset(monkeypatch, opt_in_un
 def test_declared_pin_leaves_the_state_of_a_pin_under_the_opt_in_flag(monkeypatch):
     """The pin is the same plan either way: with the flag unset it leaves what the same call leaves with the
     flag set, a second plan of the same id included, and it dispatches to the engine's build and execute."""
-    import cudnn
+    from cudnn import knob_type
     from cudnn.engines import manifest
 
     _slot_engines(monkeypatch)
@@ -2480,7 +2480,7 @@ def test_declared_pin_leaves_the_state_of_a_pin_under_the_opt_in_flag(monkeypatc
         monkeypatch.setenv(manifest._ENABLE_ENV, flag)
         g = pygraph()
         C = g.matmul(torch.randn(2, 3), torch.randn(3, 2), name="mm")
-        g.create_execution_plan(pin_id).create_execution_plan(pin_id, {cudnn.knob_type.TILE_M: 128, cudnn.knob_type.TILE_N: 64})
+        g.create_execution_plan(pin_id).create_execution_plan(pin_id, {knob_type.TILE_M: 128, knob_type.TILE_N: 64})
         states[flag] = _state(g)
         g.select_plan(1)
         out = torch.zeros(2, 2)
@@ -2494,7 +2494,7 @@ def test_declared_pin_leaves_the_state_of_a_pin_under_the_opt_in_flag(monkeypatc
 def test_an_id_on_offer_is_not_a_declared_pin(monkeypatch):
     """With the flag set the slot is on offer, so the declaration is not consulted and the order rule does not
     apply: a graph that planning lowered still takes the explicit plan of the id, behind its ranked list."""
-    import cudnn
+    from cudnn import knob_type
     from cudnn.engines import manifest
 
     monkeypatch.setenv(manifest._ENABLE_ENV, "1")
@@ -2506,7 +2506,7 @@ def test_an_id_on_offer_is_not_a_declared_pin(monkeypatch):
     ranked = _plan_names(g)
     assert len(lowered) == 1 and g._lowered_graph is lowered[0], "planning lowers a graph the backend can lower"
     assert manifest.declared_pin_engine(pin_id, g) is None
-    g.create_execution_plan(pin_id, {cudnn.knob_type.TILE_M: 128, cudnn.knob_type.TILE_N: 64})
+    g.create_execution_plan(pin_id, {knob_type.TILE_M: 128, knob_type.TILE_N: 64})
     assert _plan_names(g) == ranked + ["frost_gemm[TILE_M=128, TILE_N=64]"]
     assert g._pinned_engines == [] and g._lowered_graph is lowered[0]
 
@@ -2515,7 +2515,7 @@ def test_an_id_on_offer_is_not_a_declared_pin(monkeypatch):
 def test_a_note_selected_after_the_declared_pin_bars_its_plan(monkeypatch):
     """A numerical note asked for after the pin is a filter over the plans, as it is with the flag set: the
     general engine's plan does not carry the note and is barred."""
-    import cudnn
+    from cudnn import numerical_note
     from cudnn.engines import manifest
 
     _slot_engines(monkeypatch)
@@ -2526,7 +2526,7 @@ def test_a_note_selected_after_the_declared_pin_bars_its_plan(monkeypatch):
         monkeypatch.setenv(manifest._ENABLE_ENV, flag)
         g = _matmul_graph()
         g.create_execution_plan(pin_id)
-        g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+        g.select_numeric_notes([numerical_note.BATCH_INVARIANT])
         barred[flag] = (0 in g._barred_indices(), sorted(engine.name for engine in g._candidate_engines()))
     assert barred["0"] == barred["1"] == (True, ["batch_invariant_gemm", "frost_gemm"])
 
@@ -2595,7 +2595,7 @@ def test_a_refused_declared_pin_leaves_no_trace(monkeypatch, opt_in_unset, refus
     """A pin that appends no plan leaves the graph as it was: the engine is not a candidate, the graph has no
     python validator and keeps the validation it came with (none, or its own from an earlier ``validate()``),
     and planning it afterwards lists the backend's plans alone."""
-    import cudnn
+    from cudnn import cudnnGraphNotSupportedError, knob_type
 
     _slot_engines(monkeypatch)
     lowered = _scripted_lowering(monkeypatch)
@@ -2604,16 +2604,16 @@ def test_a_refused_declared_pin_leaves_no_trace(monkeypatch, opt_in_unset, refus
     if refused_by == "knob_record":
         g.matmul(torch.randn(2, 3), torch.randn(3, 2), name="mm")
         with pytest.raises(ValueError, match="missing required axes"):
-            g.create_execution_plan(pin_id, {cudnn.knob_type.TILE_M: 128})
+            g.create_execution_plan(pin_id, {knob_type.TILE_M: 128})
     elif refused_by == "validation":
         g.matmul(torch.randn(2, 3), torch.randn(4, 2), name="mm")
-        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="contraction mismatch"):
+        with pytest.raises(cudnnGraphNotSupportedError, match="contraction mismatch"):
             g.create_execution_plan(pin_id)
     else:
         g = _unlowerable_matmul_graph()
         g.validate()
         with pytest.raises(ValueError, match="missing required axes"):
-            g.create_execution_plan(pin_id, {cudnn.knob_type.TILE_M: 128})
+            g.create_execution_plan(pin_id, {knob_type.TILE_M: 128})
         assert _state(g) == {**_UNPLANNED, "validated": True} and g._pinned_engines == [] and lowered == []
         return
     assert _state(g) == _UNPLANNED and g._python_native_validator() is None and g._pinned_engines == [] and lowered == []
@@ -2631,7 +2631,7 @@ def test_declared_pin_declines_a_graph_lowered_for_the_backend(monkeypatch, opt_
     validation does not cover, declines with a typed error naming the order; the lowering is left as it is and
     the graph still plans on the backend's list. A graph the backend built and has no engine for stays lowered
     when ``create_execution_plans()`` refuses it, and declines the same way."""
-    import cudnn
+    from cudnn import cudnnGraphNotSupportedError
 
     _slot_engines(monkeypatch)
     lowered = _scripted_lowering(monkeypatch, no_engine=order == "a_refused_plan_list")
@@ -2645,12 +2645,12 @@ def test_declared_pin_declines_a_graph_lowered_for_the_backend(monkeypatch, opt_
         if order == "build_operation_graph":
             g.build_operation_graph()
         elif order == "a_refused_plan_list":
-            with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="No valid engine configs"):
+            with pytest.raises(cudnnGraphNotSupportedError, match="No valid engine configs"):
                 g.create_execution_plans()
             assert g._lowered_graph is lowered[0], "the backend built the graph: it stays lowered"
             refused = list(lowered[0].calls)
             assert refused[:2] == ["validate", "build_operation_graph"] and "create_execution_plans" in refused
-    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="not lowered for the backend") as declined:
+    with pytest.raises(cudnnGraphNotSupportedError, match="not lowered for the backend") as declined:
         g.create_execution_plan(pin_id)
     assert f"engine_id {pin_id}" in str(declined.value) and "before validate()" in str(declined.value)
     assert len(lowered) == 1 and g._lowered_graph is lowered[0]
@@ -2670,7 +2670,7 @@ def test_declared_pin_resolves_on_a_validated_graph_that_is_not_lowered(monkeypa
     no lowering for stays unlowered through ``validate()`` and ``build_operation_graph()``, and
     ``create_execution_plans()`` drops the lowering of a graph the backend could not build. The pin resolves on
     each: the graph keeps the validation it has, the pin lowers nothing, and the state is a pin-first graph's."""
-    import cudnn
+    from cudnn import cudnnGraphNotSupportedError
 
     _slot_engines(monkeypatch)
     lowered = _scripted_lowering(monkeypatch, unbuildable=True)
@@ -2680,7 +2680,7 @@ def test_declared_pin_resolves_on_a_validated_graph_that_is_not_lowered(monkeypa
         g = make()
         g.validate()
         assert g._lowered_graph is lowered[0], "validate() lowered it"
-        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="cannot build this operation graph"):
+        with pytest.raises(cudnnGraphNotSupportedError, match="cannot build this operation graph"):
             g.create_execution_plans()
     else:
         make = _unlowerable_matmul_graph
@@ -2701,7 +2701,7 @@ def test_declared_pin_resolves_on_a_validated_graph_that_is_not_lowered(monkeypa
 def test_restoring_a_declared_pin_needs_the_opt_in_flag(monkeypatch):
     """``deserialize()`` validates the graph before it replays the plan, so with the flag unset the record of a
     declared pin declines by the same rule and the receiving graph stays empty; with the flag set it restores."""
-    import cudnn
+    from cudnn import cudnnGraphNotSupportedError
     from cudnn.engines import manifest
 
     _slot_engines(monkeypatch)
@@ -2713,7 +2713,7 @@ def test_restoring_a_declared_pin_needs_the_opt_in_flag(monkeypatch):
     record = g.serialize(as_bytes=True, include_kernels=False)
 
     restored = pygraph()
-    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="not lowered for the backend"):
+    with pytest.raises(cudnnGraphNotSupportedError, match="not lowered for the backend"):
         restored.deserialize(record)
     assert restored.nodes == [] and restored.plans == [] and restored._lowered_graph is None
 
@@ -2731,7 +2731,7 @@ def test_requests_the_declaration_does_not_cover_decline_as_before(monkeypatch, 
     """Everything but the declaring slot's id on a graph of its own family that selects no numerical note keeps
     the answer it had: the same error at ``create_execution_plan``, after the same validation, with no engine of
     a gated slot constructed. A numerical note names its own engine, so the pin beside it is not honoured."""
-    import cudnn
+    from cudnn import numerical_note
     from cudnn.engines import manifest
 
     built = _slot_engines(monkeypatch)
@@ -2751,10 +2751,10 @@ def test_requests_the_declaration_does_not_cover_decline_as_before(monkeypatch, 
         "another_familys_id": conv.engine_id,
     }.get(request_kind, pin_id)
     if request_kind == "beside_a_note":
-        g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+        g.select_numeric_notes([numerical_note.BATCH_INVARIANT])
         built.clear()
     elif request_kind == "beside_another_note":
-        g.select_numeric_notes([cudnn.numerical_note.TENSOR_CORE])
+        g.select_numeric_notes([numerical_note.TENSOR_CORE])
     assert manifest.declared_pin_engine(engine_id, g) is None and manifest.declared_pin_engine(engine_id, None) is None
     with pytest.raises(ValueError, match=f"no python engine on this graph owns engine_id {engine_id}"):
         g.create_execution_plan(engine_id)
