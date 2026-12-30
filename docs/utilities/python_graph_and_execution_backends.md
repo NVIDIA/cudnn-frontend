@@ -382,8 +382,11 @@ without being imported. Everything else is the engine's own `check_support()`.
   `create_execution_plans()` drops the lowering of a graph the backend could
   not build: the pin resolves on both. A graph the backend built and has no
   engine for stays lowered after `create_execution_plans()` refuses it, so the
-  pin declines there too. The slot is not listed with the flag unset, so its
-  id is read from the public table: `family.engine_id +
+  pin declines there too. Every call that names the id is checked, not only
+  the first: a further plan of the id is declined on a graph that was lowered
+  since (`key()` lowers it) or that selected a numerical note since, and the
+  plans the graph holds stay. The slot is not listed with the flag unset, so
+  its id is read from the public table: `family.engine_id +
   family.slots[name].slot` for its family in `cudnn.engines.MANIFEST` (the
   FROST GEMM slot is `frost_gemm` of the family `frost_gemm`). A caller that
   must know whether the installed library declares the pin for an engine id

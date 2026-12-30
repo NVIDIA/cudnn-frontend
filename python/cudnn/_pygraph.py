@@ -2571,15 +2571,18 @@ class pygraph:
         selects no numerical note and is not lowered for the backend when the
         id is asked for. ``validate()`` and ``build_operation_graph()`` lower a
         graph the backend has a lowering for, so ask for the plan before them.
+        Every call that names the id is checked this way: a further plan of
+        the id is declined on a graph that ``key()`` lowered or that selected
+        a numerical note since the first one, and the plans the graph holds
+        stay as they are.
         """
+        from .engines import manifest
         from .engines.base import PlanConfig
         from .engines.engine_ids import is_python_engine
 
-        if is_python_engine(engine_id) and all(engine.engine_id != engine_id for engine in self._pinned_engines):
-            from .engines import manifest
-
-            # Asked BEFORE validation and from the manifest table alone: only an id whose slot declares the pin for
-            # this graph leaves the ordinary path below, which every other request takes unchanged.
+        if is_python_engine(engine_id):
+            # Asked BEFORE validation and from the manifest table alone, at every call: only an id whose slot declares
+            # the pin for this graph leaves the ordinary path below, which every other request takes unchanged.
             owner = manifest.declared_pin_engine(engine_id, self)
             if owner is not None:
                 return self._create_declared_pin(owner, knobs)
@@ -2587,6 +2590,11 @@ class pygraph:
             self.validate()
         if is_python_engine(engine_id):
             owners = self._owners_for_id(engine_id)
+            if any(engine.engine_id == engine_id for engine in self._pinned_engines) and manifest.engine_for_id(engine_id, self) is None:
+                # The id is this graph's candidate through an earlier declared pin only, and the declaration does not
+                # cover the graph now (it selected a numerical note since). The engine keeps the plans it has; a new
+                # plan is answered as on a graph that never pinned.
+                owners = []
             if not owners:
                 raise ValueError(f"no python engine on this graph owns engine_id {engine_id}")
             if len(owners) > 1:
@@ -2619,6 +2627,10 @@ class pygraph:
         backend has no lowering for, and one whose lowering ``create_execution_plans()`` dropped because the
         backend could not build it, are not lowered and keep the validation they have. A graph the backend
         built and has no engine for stays lowered when ``create_execution_plans()`` refuses it, and is declined.
+
+        The same holds for a further plan of an id the graph already pinned: it is declined on a graph that
+        was lowered since (``key()`` lowers it), and it joins the engine that owns the plans the graph holds.
+        A further call that appends no plan leaves that engine and its plans as they are.
         """
         from .engines.base import PlanConfig
 
@@ -2631,11 +2643,15 @@ class pygraph:
             )
 
         if self._lowered_graph is not None:
-            # Declined before anything is touched: a lowered graph keeps its candidates cache.
+            # Declined before anything is touched: a lowered graph keeps its candidates cache and the plans it has.
             raise lowered()
+        held = next((engine for engine in self._pinned_engines if engine.engine_id == owner.engine_id), None)
         validated = self._is_validated
-        self._pinned_engines = self._pinned_engines + [owner]
-        self._candidates = None
+        if held is not None:
+            owner = held  # one engine per id: the plans this graph holds dispatch to it, and so does the next one
+        else:
+            self._pinned_engines = self._pinned_engines + [owner]
+            self._candidates = None
         try:
             if not self._is_validated:
                 self.validate()
@@ -2644,12 +2660,13 @@ class pygraph:
             if knobs is None or isinstance(knobs, dict):
                 knobs = owner.knobs_from_public(knobs or {})
         except BaseException:
-            self._pinned_engines = [engine for engine in self._pinned_engines if engine is not owner]
-            self._candidates = None
-            if self._lowered_graph is None:
-                # Not lowered: what this call validated ran under the family's python rules only, so the graph
-                # goes back to the validation it came with and, if it had none, validates again on its own.
-                self._is_validated = validated
+            if held is None:
+                self._pinned_engines = [engine for engine in self._pinned_engines if engine is not owner]
+                self._candidates = None
+                if self._lowered_graph is None:
+                    # Not lowered: what this call validated ran under the family's python rules only, so the graph
+                    # goes back to the validation it came with and, if it had none, validates again on its own.
+                    self._is_validated = validated
             raise
         self._plans = list(self._plans) + [PlanConfig(owner.engine_id, knobs)]
         self._planning_done = True

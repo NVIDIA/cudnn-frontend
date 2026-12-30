@@ -2296,6 +2296,10 @@ class _LoweredGraph(_FakeBackend):
     def deselect_workspace_greater_than(self, cap):
         return self
 
+    def key(self):
+        self.calls.append("key")
+        return 0
+
 
 def _scripted_lowering(monkeypatch, unbuildable=False, no_engine=False):
     """Lower every graph of the test to a scripted backend graph; returns the lowered graphs in order. Lowering
@@ -2525,6 +2529,64 @@ def test_a_note_selected_after_the_declared_pin_bars_its_plan(monkeypatch):
         g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
         barred[flag] = (0 in g._barred_indices(), sorted(engine.name for engine in g._candidate_engines()))
     assert barred["0"] == barred["1"] == (True, ["batch_invariant_gemm", "frost_gemm"])
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("since", ["key", "a_numerical_note"])
+def test_a_further_declared_pin_is_declined_on_a_graph_that_changed_since_the_first(monkeypatch, opt_in_unset, since):
+    """The rules of the pin are asked at every call that names the id, not only at the first. A graph that
+    ``key()`` lowered, or that selected a numerical note, since its first pin declines the next one with the
+    error a first pin gets on such a graph. The refusal appends nothing: the graph keeps its one plan and the
+    engine that owns it."""
+    from cudnn import cudnnGraphNotSupportedError, knob_type, numerical_note
+
+    _slot_engines(monkeypatch)
+    lowered = _scripted_lowering(monkeypatch)
+    _, pin_id = _declared_pin()
+    g = _matmul_graph()
+    g.create_execution_plan(pin_id)
+    owner, held = g._engine_for(g.plans[0]), _state(g)
+    assert lowered == []
+    if since == "key":
+        g.key()
+        assert g._lowered_graph is lowered[0], "key() lowers a graph the backend has a lowering for"
+        asked = list(lowered[0].calls)
+        with pytest.raises(cudnnGraphNotSupportedError, match="not lowered for the backend"):
+            g.create_execution_plan(pin_id, {knob_type.TILE_M: 128, knob_type.TILE_N: 64})
+        assert lowered[0].calls == asked, "the declined pin asked the backend nothing"
+        held = {**held, "lowered": True}
+    else:
+        g.select_numeric_notes([numerical_note.BATCH_INVARIANT])
+        with pytest.raises(ValueError, match=f"no python engine on this graph owns engine_id {pin_id}"):
+            g.create_execution_plan(pin_id, {knob_type.TILE_M: 128, knob_type.TILE_N: 64})
+        assert g._barred_indices() == {0} and lowered == []
+        held = {**held, "candidates": ["batch_invariant_gemm", "frost_gemm"]}
+    assert _state(g) == held and g.get_execution_plan_count() == 1
+    assert len(g._pinned_engines) == 1 and g._engine_for(g.plans[0]) is owner
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("record", ["accepted", "refused"])
+def test_a_further_declared_pin_joins_the_engine_of_the_first(monkeypatch, opt_in_unset, record):
+    """One engine answers for an id on a graph: a second plan of the pinned id dispatches to the engine that
+    owns the first, and a second call whose knob record the engine refuses leaves that engine and its plan."""
+    from cudnn import knob_type
+
+    _slot_engines(monkeypatch)
+    _scripted_lowering(monkeypatch)
+    _, pin_id = _declared_pin()
+    g = _matmul_graph()
+    g.create_execution_plan(pin_id)
+    owner, held = g._engine_for(g.plans[0]), _state(g)
+    if record == "accepted":
+        knobs = {knob_type.TILE_M: 128, knob_type.TILE_N: 64}
+        g.create_execution_plan(pin_id, knobs)
+        held = {**held, "plans": held["plans"] + [(pin_id, knobs)], "names": held["names"] + ["frost_gemm[TILE_M=128, TILE_N=64]"]}
+    else:
+        with pytest.raises(ValueError, match="missing required axes"):
+            g.create_execution_plan(pin_id, {knob_type.TILE_M: 128})
+    assert _state(g) == held
+    assert len(g._pinned_engines) == 1 and all(g._engine_for(cfg) is owner for cfg in g.plans)
 
 
 @pytest.mark.cpu_only_test

@@ -35,8 +35,12 @@ the backend built and has no engine for stays lowered after `create_execution_pl
 it, so the pin declines there too. A graph that selects a numerical note, an id whose slot does
 not declare the pin and a graph of another family are declined as before with
 `no python engine on this graph owns engine_id N`; a note selected after a pin bars that
-graph's plans of the engine, as it does with the flag set. What the engine accepts stays its
-own `check_support()`. The FROST GEMM slot declares it.
+graph's plans of the engine, as it does with the flag set. Every call that names the id is
+checked by these rules, not only the first: a further plan of the id is declined, with the
+error a first request gets there, on a graph that was lowered since (`key()` lowers it) or
+that selected a numerical note since, and the plans the graph holds stay with the engine that
+owns them. What the engine accepts stays its own `check_support()`. The FROST GEMM slot
+declares it.
 
 This document is the contract for the FROST side of that mechanism. If you are
 an agent or a human adding an engine, a kernel, a knob, or an op: read "The
