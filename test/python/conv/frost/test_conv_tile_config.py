@@ -696,25 +696,24 @@ def test_block_scale_compiler_cache_keys_on_the_build_device(monkeypatch, order)
 )
 @requires_dense_cutedsl
 def test_dense_compiler_cache_keys_on_the_build_device(monkeypatch, order) -> None:
-    """The dense cache follows the graph handle even when the other GPU is current."""
+    """The dense cache follows the build device and its active cluster limit, even when another GPU is current."""
     from cudnn.frost.device import build_device
     from cudnn.conv.frost.templates import sm100_conv_fprop
 
     current, compiled = _model_two_parts(monkeypatch, sm100_conv_fprop, order)
-    queried = []
+    builds = [(0, 24), (1, 24), (0, 120), (0, 24), (1, 24), (0, 120)]
 
     def max_active_clusters(size, device):
-        queried.append((size, device))
-        return 1
+        assert size == 1 and device == ordinal
+        return limit
 
     monkeypatch.setattr(sm100_conv_fprop.occupancy, "max_active_clusters", max_active_clusters)
     sm100_conv_fprop._compile_cached.cache_clear()
     try:
-        for device in (0, 1, 0, 1):
-            current[0] = 1 - device
-            with build_device(device):
-                assert sm100_conv_fprop.compile(ncdhw=(1, 128, 1, 1, 1), ktrs=(128, 1, 1, 1), tile_config=ConvTileConfig(128, 128, 128, 1))[0] == device
+        for ordinal, limit in builds:
+            current[0] = 1 - ordinal
+            with build_device(ordinal):
+                assert sm100_conv_fprop.compile(ncdhw=(1, 128, 1, 1, 1), ktrs=(128, 1, 1, 1), tile_config=ConvTileConfig(128, 128, 128, 1))[0] == ordinal
     finally:
         sm100_conv_fprop._compile_cached.cache_clear()
-    assert queried == [(1, 0), (1, 1)]
-    assert compiled == [(device, f"--enable-tvm-ffi --gpu-arch {_TARGETS[order[device]]}") for device in (0, 1)]
+    assert compiled == [(device, f"--enable-tvm-ffi --gpu-arch {_TARGETS[order[device]]}") for device in (0, 1, 0)]

@@ -105,7 +105,7 @@ def test_frost_c96_compiler_uses_build_device_and_target(monkeypatch, depth, k):
             active[0] = previous
 
     def max_active_clusters(cluster_size, device):
-        assert device == active[0] == target[0]
+        assert device == target[0]
         queried.append(device)
         return 10 + device
 
@@ -138,6 +138,6 @@ def test_frost_c96_compiler_uses_build_device_and_target(monkeypatch, depth, k):
         assert results[0] is results[2] is compiled[0]
         assert results[1] is results[3] is compiled[1]
         assert results[0] is not results[1]
-        assert queried == [0, 1]
+        assert queried == [0, 1, 0, 1]
     finally:
         sm100_conv_fprop._compile_cached.cache_clear()

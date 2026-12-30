@@ -1597,8 +1597,8 @@ def compile(
     """Select a tile and compile a convolution artifact with runtime geometry.
 
     Shapes, padding, stride, and dilation select the tile but do not specialize
-    the artifact. Dtypes, epilogue, resolved tile, build device, and GPU target
-    define the compile-cache key. C96 additionally specializes its channel sizes,
+    the artifact. Dtypes, epilogue, resolved tile, build device, GPU target and
+    active cluster limit define the cache key. C96 also specializes its channel sizes,
     grouped-output schedule, and padded-plane scan. Graph geometry is validated
     by the engine.
     """
@@ -1652,6 +1652,8 @@ def compile(
     ):
         m_tiles_per_work = 4
     device, gpu_arch = build_target(DENSE_FPROP_TARGETS)
+    # The persistent grid uses a compile-time limit that can vary across partitions of one GPU.
+    cluster_size = tile_config.cluster_shape_mn[0] * tile_config.cluster_shape_mn[1]
     return _compile_cached(
         epilogue,
         epilogue_attrs,
@@ -1660,6 +1662,7 @@ def compile(
         tile_config,
         device=device,
         gpu_arch=gpu_arch,
+        max_active_clusters=occupancy.max_active_clusters(cluster_size, device=device),
         c96_output_channels=K if allow_c96 else 0,
         m_tiles_per_work=m_tiles_per_work,
         use_padded_plane_scan=use_padded_plane_scan,
@@ -1676,11 +1679,12 @@ def _compile_cached(
     *,
     device: int,
     gpu_arch: str,
+    max_active_clusters: int,
     c96_output_channels: int = 0,
     m_tiles_per_work: int = 1,
     use_padded_plane_scan: bool = False,
 ):
-    """Reuse runtime geometry within each device, target, and C96 schedule variant."""
+    """Reuse runtime geometry within each device, target, cluster limit and C96 schedule variant."""
     with device_context(device):
         epilogue_op = get_unary_epilogue_op(epilogue, epilogue_attrs)
         fprop_op = _FpropKernel(
@@ -1688,7 +1692,6 @@ def _compile_cached(
             tile_config,
             m_tiles_per_work=m_tiles_per_work,
         )
-        cluster_size = tile_config.cluster_shape_mn[0] * tile_config.cluster_shape_mn[1]
         fake_N = cute.sym_int()
         # C need not fill the mainloop channel tile (TMA zero-fills a partial
         # final tile), so promise only the 16-byte TMA row, matching fake_K.
@@ -1704,7 +1707,6 @@ def _compile_cached(
         fake_c = make_fake_compact_tensor(c_dtype, fake_nzpqk, stride_order=(4, 3, 2, 1, 0), assumed_align=16)
         runtime_tuple = (cutlass.Int32(0),) * 3
 
-        max_active_clusters = occupancy.max_active_clusters(cluster_size, device=device)
         if use_padded_plane_scan:
             flags = make_fake_compact_tensor(cutlass.Int32, (96,), assumed_align=16)
             return _PaddedFrameConv(
