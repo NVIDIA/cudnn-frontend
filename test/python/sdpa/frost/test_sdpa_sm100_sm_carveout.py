@@ -197,7 +197,7 @@ def test_deserialize_seeds_nonportable_kernel_under_green_stream_partition_and_b
                 {
                     "environment": {"schema": compiled_cache._SCHEMA, "cudnn_frontend": "test", "sm_count": "64"},
                     "entry": "a" * 24,
-                    "record": {"schema": compiled_cache._SCHEMA},
+                    "record": {"schema": compiled_cache._SCHEMA, "host_cpu": []},
                     "offset": 0,
                     "size": len(payload),
                 }
@@ -863,22 +863,21 @@ else:
     vp = {1: q_buf, 2: k_buf, 3: v_buf, 4: cu, 5: cu, 6: qo_off, 7: kv_off, 8: st_off, 9: o_buf, 10: st_buf}
     g.execute(vp, ws)
     torch.cuda.synchronize()
-    launch_err = None
+    launch_err = []
 
     def _run_checked():
-        nonlocal launch_err
         try:
             g.execute(vp, ws)
             torch.cuda.synchronize()
         except BaseException as exc:
-            launch_err = exc
+            launch_err.append(exc)
             raise
 
     try:
         recs = kernel_records(_run_checked)
     except Exception:
-        if launch_err is not None:
-            raise launch_err
+        if launch_err:
+            raise launch_err[0]
         recs = None
     if recs is None:
         grids = []
