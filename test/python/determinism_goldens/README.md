@@ -10722,11 +10722,11 @@ cc 10.0 runtime), the decline on a cc 10.3 device, and a golden set (the width h
 width the status page keeps "Unverified at width 17408" for SM100 and "Unverified" for SM107, and says what ran; SM103 stays
 unverified.
 
-Gate / up source record (2026-12-29 UTC).  A later change adds the gate / up source (`source="swiglu"`, width 17408).  `<suite>`
+Gate / up source record (2026-12-30 UTC).  A later change adds the gate / up source (`source="swiglu"`, width 17408).  `<suite>`
 holds 10 cases of the source (49 in all; none of the 10 is a golden case) and `<module>` 15 device cases of it (114 device cases in
-all).  Every run below is one in-process pytest session from `test/python` of a clean tree with the files of that change as they
-stand before this text, on one visible device, with the test memory gate armed (`CUDNN_TEST_SHARED_GPU=1`) and no golden directory
-set, on the two parts and with the software of the width-17408 record above (cc 10.0: a GB200, 152 SMs, driver API 13020;
+all).  Every run below but the last is one in-process pytest session from `test/python` of a clean tree at the head of that
+change, this text included, on one visible device, with the test memory gate armed (`CUDNN_TEST_SHARED_GPU=1`) and no golden
+directory set, on the two parts and with the software of the width-17408 record above (cc 10.0: a GB200, 152 SMs, driver API 13020;
 cc 10.7: a VR200-class part, 212 SMs, driver API 13050; aarch64 hosts, Python 3.12, torch 2.14.0+cu130, CUDA 13.0, cuDNN 92700,
 nvidia-cutlass-dsl 4.8.0 compiling with CUDA 13.4, tvm-ffi 0.1.14.post0); these are correctness runs on shared development
 parts, and no timing was taken.  Both parts ran the same cases with the same outcomes:
@@ -10747,8 +10747,9 @@ parts, and no timing was taken.  Both parts ran the same cases with the same out
   memory).  The skipped case is `test_swiglu_source_declines_by_name_on_a_part_it_is_not_listed_for`: both parts are listed.
 - Inside that session, the cases of the default source run on the changed kernel source: `<suite>` 35 passed, 4 skipped and
   `<module>` 97 passed, 2 skipped -- the counts of the width-17408 record.
-- The source's decline on a device: at the commit that adds the source, where its list held cc 10.0 alone, the cc 10.7 part ran
-  the same session -> 237 passed, 35 skipped.  `test_swiglu_source_declines_by_name_on_a_part_it_is_not_listed_for` passed there
+- The source's decline on a device, an earlier run (2026-12-29 UTC) of the same session on the cc 10.7 part: with the files of
+  the commit that adds the source, on an earlier base of the main branch, where the source's list held cc 10.0 alone -> 237
+  passed, 35 skipped.  `test_swiglu_source_declines_by_name_on_a_part_it_is_not_listed_for` passed there
   (the entry declined the source by name in `compile()`, `compile(rows)` and the first call, launched and built nothing, and the
   default source launched at the width and met its reference), and the 22 cases of the source that launch skipped with the
   entry's decline text.  cc 10.7 was listed after its 24 cases passed.

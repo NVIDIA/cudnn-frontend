@@ -110,11 +110,13 @@ What that pins:
 - From a gate of 16.75 up, the fp32 sum of step 1 is exactly 1, the SiLU is the gate itself and the value is the exact
   product `gate * up` rounded ONCE to bf16, a tie to the even neighbour. There the source writes the bytes the default
   source writes on those rounded products (the suite compares the two by raw bytes, ties of the rounding included).
-- Below 16.75 the fp32 product is within a relative `(6 + |gate|) x 2^-23` of the exact `silu(gate) * up` -- the documented
-  bounds of the two approximate instructions and the fp32 roundings. The value is the bf16 value nearest the exact product,
-  or either neighbour where the exact product sits within that bound of a rounding midpoint.
-- That bound holds down to a gate of about -87.3. From there to about -88.7 the division's operand is outside its accuracy
-  range and the SiLU is a zero or a value of magnitude below `2^-119`; below about -88.7 it is a negative zero.
+- Below 16.75, for a gate above -80 and a product that is zero or of magnitude at least `2^-100`, the fp32 product is within
+  a relative `(6 + |gate|) x 2^-23` of the exact `silu(gate) * up` -- the documented bounds of the two approximate
+  instructions and the fp32 roundings. The value is the bf16 value nearest the exact product, or either neighbour where the
+  exact product sits within that bound of a rounding midpoint.
+- No bound is stated outside that domain: a gate of -80 or below, where the exact SiLU is of magnitude below `2^-109`, or a
+  non-zero product of magnitude below `2^-100`. From a gate of about -87.3 to about -88.7 the division's operand is outside
+  its accuracy range and the SiLU is a zero or a value of magnitude below `2^-119`; below about -88.7 it is a negative zero.
 - A zero gate gives a zero of the up value's sign (of the opposite sign under a negative zero gate), and a zero block has
   scale byte 0 as above.
 

@@ -38,11 +38,13 @@ convention (``cudnn.frost.tile_dsl.pointwise.silu_ex2_div_approx``: an fp32 mult
 exponential, an fp32 add of 1, an approximate division), one fp32 multiply by the up value, ONE nearest-even rounding of that
 product to bf16, then the chain above on the sixteen rounded values.  From a gate of 16.75 up the fp32 sum ``1 + 2^(...)`` is
 exactly 1, the SiLU is the gate itself and ``x_j`` is the exact product ``gate_j * up_j`` rounded once (a tie to the even
-neighbour).  Below 16.75 the fp32 product is within a relative ``(6 + |gate|) * 2**-23`` of the exact ``silu(gate) * up`` (the
-documented bounds of the two approximate instructions and the fp32 roundings), so ``x_j`` is the bf16 value nearest the exact
-product, or either neighbour where the exact product sits within that bound of a rounding midpoint.  That bound holds down to a
-gate of about -87.3; from there to about -88.7 the division's operand is outside its accuracy range and the SiLU is a zero or
-a value of magnitude below ``2**-119``, and from there down it is a negative zero.  A block is unspecified when one of its
+neighbour).  Below 16.75, for a gate above -80 and a product that is zero or of magnitude at least ``2**-100``, the fp32
+product is within a relative ``(6 + |gate|) * 2**-23`` of the exact ``silu(gate) * up`` (the documented bounds of the two
+approximate instructions and the fp32 roundings), so ``x_j`` is the bf16 value nearest the exact product, or either neighbour
+where the exact product sits within that bound of a rounding midpoint.  No bound is stated outside that domain (a gate of -80
+or below, where the exact SiLU is of magnitude below ``2**-109``, or a non-zero product of magnitude below ``2**-100``); from
+a gate of about -87.3 to about -88.7 the division's operand is outside its accuracy range and the SiLU is a zero or a value
+of magnitude below ``2**-119``, and from there down it is a negative zero.  A block is unspecified when one of its
 sixteen ``x_j`` is not finite: a NaN or an infinity among its gate or up values, or FINITE values whose product leaves the bf16
 range (``|silu(gate) * up|`` from ``(2 - 2**-8) * 2**127`` up rounds to an infinity: ``gate = up = 2**64``).  The block
 maximum is the kernel's own (``max.f32``), so on such a block the bytes may differ from another kernel of the same convention;

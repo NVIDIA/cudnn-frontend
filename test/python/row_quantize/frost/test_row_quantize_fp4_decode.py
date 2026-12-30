@@ -3129,9 +3129,9 @@ def _swiglu_value_wiring(ptx):
 @pytest.mark.parametrize("arch, cc", (("sm_100a", (10, 0)), ("sm_103a", (10, 3)), ("sm_107a", (10, 7))))
 def test_swiglu_source_rendering_pins_the_values_and_their_addresses(arch, cc, tmp_path):
     """Trace-compile the kernel of the gate / up source for a target on this box under the three launch arms and pin what the
-    source adds to the convention.  ``sm_100a`` is the target of the compute capability the source is served on; ``sm_103a``
-    and ``sm_107a`` are rendered to show that the kernel ASSEMBLES there and is the ``sm_100a`` text (the entry declines the
-    source on those parts until its device tests have passed there).
+    source adds to the convention.  ``sm_100a`` and ``sm_107a`` are the targets of the compute capabilities the source is
+    served on; ``sm_103a`` is rendered to show that the kernel ASSEMBLES there, and the ``sm_103a`` and ``sm_107a`` renderings
+    are the ``sm_100a`` text (the entry declines the source on a cc 10.3 part until its device tests have passed there).
 
     In EVERY rendering (``SWIGLU_PTX_PINS``): the default source's opcodes with FOUR 128-bit loads and, sixteen times each, the
     SiLU's ``ex2.approx.ftz.f32``, ``add.f32`` and ``div.approx.f32``, one ``cvt.rn.bf16.f32`` and its widening back; the only

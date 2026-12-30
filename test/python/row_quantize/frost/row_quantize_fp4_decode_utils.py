@@ -47,8 +47,8 @@ the values themselves:
    documented two units in the last place); half a unit for the sum and for the product each.  So the value is ``bf16(p)`` unless
    ``p`` sits within that bound of a bf16 rounding midpoint, where it is either neighbour: a block all of whose sixteen values
    are decided is held to statements 1 to 4 on them, and a block with an undecided value to the same statements over its two
-   candidates (:func:`assert_swiglu_reference`).  The bound holds for a gate above -80 and a product of normal magnitude; the
-   operand builders stay inside that domain and the reference refuses an operand outside it.  A value outside the bracket is a
+   candidates (:func:`assert_swiglu_reference`).  The bound is stated for a gate above -80 and a product that is zero or of
+   magnitude at least ``2^-100``; the operand builders stay inside that domain and the reference refuses an operand outside it.  A value outside the bracket is a
    finding with its magnitude, never a reason to widen.
 """
 
