@@ -2532,12 +2532,12 @@ def test_a_note_selected_after_the_declared_pin_bars_its_plan(monkeypatch):
 
 
 @pytest.mark.cpu_only_test
-@pytest.mark.parametrize("since", ["key", "a_numerical_note"])
+@pytest.mark.parametrize("since", ["key", "a_numerical_note", "another_numerical_note", "key_then_a_numerical_note"])
 def test_a_further_declared_pin_is_declined_on_a_graph_that_changed_since_the_first(monkeypatch, opt_in_unset, since):
     """The rules of the pin are asked at every call that names the id, not only at the first. A graph that
     ``key()`` lowered, or that selected a numerical note, since its first pin declines the next one with the
-    error a first pin gets on such a graph. The refusal appends nothing: the graph keeps its one plan and the
-    engine that owns it."""
+    error a first pin gets on such a graph: whichever note it is, and on a graph that ``key()`` lowered before
+    the note as well. The refusal appends nothing: the graph keeps its one plan and the engine that owns it."""
     from cudnn import cudnnGraphNotSupportedError, knob_type, numerical_note
 
     _slot_engines(monkeypatch)
@@ -2556,11 +2556,18 @@ def test_a_further_declared_pin_is_declined_on_a_graph_that_changed_since_the_fi
         assert lowered[0].calls == asked, "the declined pin asked the backend nothing"
         held = {**held, "lowered": True}
     else:
-        g.select_numeric_notes([numerical_note.BATCH_INVARIANT])
+        if since == "key_then_a_numerical_note":
+            g.key()
+            held = {**held, "lowered": True}
+        note = numerical_note.TENSOR_CORE if since == "another_numerical_note" else numerical_note.BATCH_INVARIANT
+        g.select_numeric_notes([note])
+        asked = [list(graph.calls) for graph in lowered]
         with pytest.raises(ValueError, match=f"no python engine on this graph owns engine_id {pin_id}"):
             g.create_execution_plan(pin_id, {knob_type.TILE_M: 128, knob_type.TILE_N: 64})
-        assert g._barred_indices() == {0} and lowered == []
-        held = {**held, "candidates": ["batch_invariant_gemm", "frost_gemm"]}
+        assert g._barred_indices() == {0} and [graph.calls for graph in lowered] == asked, "the declined pin asked the backend nothing"
+        assert len(lowered) == (1 if since == "key_then_a_numerical_note" else 0), "only key() lowers; the note and the declined pin do not"
+        if note == numerical_note.BATCH_INVARIANT:
+            held = {**held, "candidates": ["batch_invariant_gemm", "frost_gemm"]}  # the note brings its own engine in
     assert _state(g) == held and g.get_execution_plan_count() == 1
     assert len(g._pinned_engines) == 1 and g._engine_for(g.plans[0]) is owner
 
