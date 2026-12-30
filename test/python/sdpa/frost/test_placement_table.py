@@ -104,6 +104,7 @@ def test_entries_are_well_formed_and_name_known_rows():
                     "gqa_untimed",
                     "gqa_xwide",
                     "gqa_thd",
+                    "gqa_swap_ab",
                 )
                 or _SM120_PLAN_GROUP.fullmatch(group)
             )
@@ -929,3 +930,15 @@ def test_transfer_drift_counts_a_borrower_lost_only_when_it_resolves_to_no_entry
         assert {k for k, _, _ in changed} == set(before) and not td.lost(changed, pt)
     else:
         assert td.lost(changed, pt) == changed
+
+
+@pytest.mark.L0
+def test_window_decode_swap_ab_class_answers_both_dtypes_and_only_swap_ab_graphs():
+    decode = dict(b=16, h_q=32, h_kv=8, d_qk=128, d_v=128, s_kv=4096, window_left=511, causal=True, bottom_right=True, page_size=16)
+    bf16, f16 = _facts(**decode), _facts(dtype=cudnn.data_type.HALF, **decode)
+    key = pt.class_key(ROW, bf16)
+    assert key[8] == "gqa_swap_ab" and pt.class_key(ROW, f16)[8] == "gqa_swap_ab"
+    assert pt.matched_entry(ROW, bf16) is pt.TABLE[key] and pt.matched_entry(ROW, f16) is pt.TABLE[key]
+    # A THD Q never runs the swap-AB tile, so it keeps the single-Q family's key.
+    thd = _facts(**{**decode, "b": 4, "thd": True, "max_total_seq_len_q": 4})
+    assert pt.class_key(ROW, thd)[8] != "gqa_swap_ab"
