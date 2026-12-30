@@ -1089,7 +1089,7 @@ def test_d256_partial_pack_gqa_builds_and_keeps_the_bits(monkeypatch):
 
 @pytest.mark.L0
 def test_decode_pack_form_follows_sm_count_not_bits(monkeypatch):
-    """GQA 12/2: a group of 6 does not divide the 128-row tile. A windowed D128 decode below one wave (B x H_KV < SM
+    """GQA 12/2: a group of 6 does not divide the 128-row tile. A windowed D128 two-row decode below one wave (B x H_KV < SM
     count) compiles its divisor PackGQA form, at or above one wave the whole-group form. Which form runs follows the SM
     count the adapter reads; both store the THD rows' bytes under every plan."""
     if _SM not in (100, 103):
@@ -1108,10 +1108,10 @@ def test_decode_pack_form_follows_sm_count_not_bits(monkeypatch):
             monkeypatch.setattr(module, "_device_sm_count", lambda *_, n=sm_count: n)
         seen = whole.setdefault(sm_count, set())
         monkeypatch.setattr(api_dsl, "decode_tile_packs_whole", lambda *a, seen=seen: seen.add(original(*a)) or original(*a))
-        run = _dense(reqs, _paged_decode(reqs), d, dtype, window=window, page=64)
+        run = _dense(reqs, [(r, p - 1, e) for r, p, e in _paged_decode(reqs) if p > 0], d, dtype, window=window, page=64)
         for plan in run.plans:
             _assert_rows_equal(reference, run.launch(plan), f"SM count {sm_count}, plan {run.g.get_plan_name_at_index(plan)}")
-    # Six decode rows over two KV heads: one wave of 12 CTAs or more packs whole, a wider part the divisor form.
+    # Five two-row decodes over two KV heads: one wave of 12 CTAs or more packs whole, a wider part the divisor form.
     assert whole == {1: {True}, 1000: {False}}, whole
 
 

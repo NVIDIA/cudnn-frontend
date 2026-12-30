@@ -1689,7 +1689,7 @@ def _d128_live_columns(s_q: int, group: int, device_cc) -> int:
 
 
 def _single_q_packs_whole(facts) -> bool:
-    return decode_tile_packs_whole(facts.b, facts.h_kv, facts.window_left is not None, facts.device_sm_count or 0)
+    return decode_tile_packs_whole(facts.b, facts.h_kv, facts.window_left is not None, facts.device_sm_count or 0, facts.s_q, facts.d_qk, facts.h_q)
 
 
 def pack_gqa_partial(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> bool:
