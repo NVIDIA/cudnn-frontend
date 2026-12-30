@@ -2397,6 +2397,7 @@ def _run_dsl_thd_graph(
     capture=False,
     on_graph=None,
     sdpa_kwargs=None,
+    knob_overrides=None,
 ):
     """Build + execute a packed THD/varlen graph; returns the flat packed O
     storage buffer — plus, with ``check_stats``, the flat Stats storage and
@@ -2499,10 +2500,13 @@ def _run_dsl_thd_graph(
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
     _select_engine(g, half_engine_names(_ARCH))
-    if pack_gqa is not None:
+    if pack_gqa is not None or knob_overrides:
         # Exercise the requested support directly, independently of automatic candidate proposals.
         engine, knobs = g.get_engine_and_knobs_at_index(g._plan_index)
-        knobs.update({cudnn.knob_type.PACK_GQA: int(pack_gqa), cudnn.knob_type.SPLIT_KV: 1})
+        if pack_gqa is not None:
+            knobs.update({cudnn.knob_type.PACK_GQA: int(pack_gqa), cudnn.knob_type.SPLIT_KV: 1})
+        if knob_overrides:
+            knobs.update(knob_overrides)
         g.create_execution_plan(engine, knobs)
         g.select_plan(g.get_execution_plan_count() - 1)
     g.check_support()
@@ -2605,6 +2609,8 @@ def _run_thd_stats_case(
     cu_lens=False,
     pack_gqa=None,
     capture=False,
+    knob_overrides=None,
+    poison_unused_v=False,
 ):
     """Run a THD (ragged) graph with generate_stats and check O and the ragged
     Stats against per-sequence references, in the declared Stats layout."""
@@ -2625,6 +2631,10 @@ def _run_thd_stats_case(
     q_pk = torch.randn(T_q, H_q, d, device=dev, dtype=dtype)
     k_pk = torch.randn(T_kv, H_kv, d, device=dev, dtype=dtype)
     v_pk = torch.randn(T_kv, H_kv, d, device=dev, dtype=dtype)
+    if poison_unused_v:
+        for i, nq in enumerate(seq_lens_q):
+            if nq == 0:
+                v_pk[cu_k[i] : cu_k[i + 1]].fill_(float("nan"))
     sink_t = torch.randn(1, H_q, 1, 1, dtype=torch.float32, device=dev) if with_sink else None
 
     o_stor, stats_stor, t_cap = _run_dsl_thd_graph(
@@ -2647,6 +2657,7 @@ def _run_thd_stats_case(
         cu_lens=cu_lens,
         pack_gqa=pack_gqa,
         capture=capture,
+        knob_overrides=knob_overrides,
     )
 
     if T_q == 0:
@@ -2701,6 +2712,63 @@ def test_dsl_sm100_thd_pack_gqa_stats_capture(dtype, stats_layout, H_q, H_kv):
         cu_lens=True,
         pack_gqa=True,
         capture=True,
+    )
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="SM100 D128 multi-Q")
+@pytest.mark.parametrize("pack_gqa", [False, True])
+@torch_fork_set_rng(seed=1140)
+def test_dsl_sm100_thd_standalone_adjacent_v_tail(pack_gqa):
+    """A live neighbor must not change the preceding sequence, including with NaNs in V."""
+    _require_dsl()
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    b, h, hk, s, d = 2, 8, 2, 384, 128
+    q = _bhsd(b, h, s, d, torch.bfloat16)
+    k, v = (_bhsd(b, hk, s, d, torch.bfloat16) for _ in range(2))
+    o = torch.empty_like(q)
+    scale = 1.0 / math.sqrt(d)
+    api = SdpaFwdDslSm100(sample_q=q, sample_k=k, sample_v=v, sample_o=o, thd=True, cga=2, sched_policy=1, pack_gqa=pack_gqa, scale_softmax=scale)
+    assert api.check_support()
+    api.compile()
+    nq, nk = 339, 155
+    lens_q = torch.tensor([nq, 49], dtype=torch.int32, device="cuda")
+    lens_kv = torch.tensor([nk, 181], dtype=torch.int32, device="cuda")
+
+    def run(out):
+        api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=out, seq_q_lens=lens_q, seq_kv_lens=lens_kv)
+        return out[:1, :, :nq].contiguous()
+
+    expected, _ = _ref_sdpa_full(q[:1, :, :nq], k[:1, :, :nk], v[:1, :, :nk], scale=scale, return_stats=True)
+    clean = run(o)
+    torch.testing.assert_close(clean, expected, atol=5e-2, rtol=3e-2)
+    v[0, :, nk : nk + 181].fill_(float("nan"))
+    adjacent = run(torch.empty_like(o))
+    torch.testing.assert_close(adjacent, expected, atol=5e-2, rtol=3e-2)
+    assert torch.equal(clean.view(torch.uint8), adjacent.view(torch.uint8))
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="SM100 D128 multi-Q")
+@pytest.mark.parametrize("pack_gqa", [False, True])
+@torch_fork_set_rng(seed=1139)
+def test_dsl_sm100_thd_adjacent_v_tail(pack_gqa):
+    """A masked probability of zero still propagates NaN from the next sequence in PV."""
+    import cudnn
+
+    _run_thd_stats_case(
+        seq_lens_q=[513, 0, 257, 0, 129],
+        seq_lens_kv=[153, 128, 31, 128, 256],
+        dtype=torch.bfloat16,
+        H_q=8,
+        H_kv=2,
+        mask="none",
+        cu_lens=True,
+        pack_gqa=pack_gqa,
+        capture=True,
+        knob_overrides={cudnn.knob_type.TILE_CGA_M: 2, cudnn.knob_type.SCHED_POLICY: 1},
+        poison_unused_v=True,
     )
 
 
