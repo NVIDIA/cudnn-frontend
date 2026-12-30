@@ -913,13 +913,13 @@ PASS_RANGE = (("any",), (1, None), (1, None))  # the classes, sequences and toke
 #: linear-attention layer, which names the one class its bf16 multiply of the gate values has run on in a pass.  Each class
 #: stands here by its name, never as ``cc10.x`` for the classes in between.  The rows were decided on compute capability
 #: 10.0 -- their row ranges, and the row counts at which a graph takes a multiply over, are the ones run and timed
-#: there.  10.7 is named because the entry behind every row serves it in the row's form at the rows of a
-#: pass, by its own gate and typed declines (with a CuTe DSL whose compiler is CUDA 13.4 or later, which the
-#: adapters ask for where the plan makes its first use), and because the library's rows are the decode step's rows,
-#: which name ``cc10.x``.  10.3 is not named: no row of a pass has been held on a device of that class, so a pass there
+#: there.  10.7 is named because a pass has run on the rows there: runs with the 27B checkpoint on the stack ``native``,
+#: each of one sequence with a prompt of 8,192 tokens fed as one pass, and the GPU cells of the two projections and of the
+#: graph (the entries serve that class with a CuTe DSL whose compiler is CUDA 13.4 or later, which the adapters ask for
+#: where the plan makes its first use).  10.3 is not named: no row of a pass has been held on a device of that class, so a pass there
 #: is on its chains, as on every class in between.  The GPU cells of the pass rows follow this table on the device they
-#: run on: on a class named here they hold the kernel rows, on any other the chains.  On which class a pass has run is
-#: the family README's to say
+#: run on: on a class named here they hold the kernel rows, on any other the chains.  The date, the versions and the part
+#: of each run are the family README's to say
 PASS_KERNEL_CLASSES = ("cc10.0", "cc10.7")
 #: the first row count of a pass at which the graph of a multiply (``fe.batch_invariant_matmul_fp8``) serves it, to
 #: ``PASS_ROWS``: the in-projection's behind the last row count of the decode entry's row, and the out-projection's per

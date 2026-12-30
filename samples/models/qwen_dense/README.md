@@ -2484,9 +2484,14 @@ cuDNN Frontend's operation, the two projections around it on the decode step's r
 the decode step's entry, the attention layer on the gated attention block, and the MLP and the head on the decode
 step's rows, all below -- each where its row serves, and a reference chain elsewhere. The rows were decided, run and
 timed on compute capability 10.0: their row ranges, and the row counts at which a graph takes a multiply over, are
-the ones of that class. They name 10.7 because the entry behind each row serves that class at the rows of
-a pass by its own checks (with a CuTe DSL whose compiler is CUDA 13.4 or later); this file records no run of
-a pass there, and until the GPU cells of the rows have run on a class a pass there is uncovered, not passing. No
+the ones of that class. They name 10.7 because a pass has run on them there (2026-12-30; cuDNN Frontend 1.36.0,
+CuTe DSL 4.8.0, PyTorch 2.14.0, FlashInfer 0.7.2.post1; a VR200-class part, compute capability 10.7, 212 SMs;
+functional runs: correctness only, nothing timed): two runs with the 27B checkpoint on the stack `native`, each of
+one sequence with a prompt of 8,192 tokens of a text of its own fed as one pass, ended in `[00] PASS`, their checks
+holding nine of nine provider blocks of the prompt's passes inside their bands, and the GPU cells of the two
+projections and of the graph passed. The entry behind each row serves that class at the rows of a pass with a CuTe
+DSL whose compiler is CUDA 13.4 or later. A row of the table that neither those runs nor those cells took is
+uncovered on 10.7 by them, not passing. No
 other class of 10.x is named, and each has the chains: 10.3 too, where the rows of the decode step serve and no row
 of a pass has been held on a device. The route is there to be
 checked, not to be fast: no time of it has been measured and it states no speed, and a run
@@ -2624,8 +2629,9 @@ key stands for the three functions of the chain in the table above and is no fun
 built with `overrides={"linear_attention.prompt": "torch_ref.gdn_prompt"}` on the chain alone; an override that
 names a block only a pass has selects its row in the passes and is no override of the steps. On another GPU class, on
 the stack `reference` and for a checkpoint with other head counts the chain serves, as the table above says. The row
-names compute capability 10.0, the class it has run on, and 10.7, which is in the operation's own range and
-on which it has not run yet. The adapter reads no stack -- the three provider stacks select the same row and
+names compute capability 10.0, the class it has run on, and 10.7, where the recurrence it calls has run at the rows
+of a pass on the row above it, which makes the same call: the runs of 2026-12-30 at the top of this section are on
+that row and did not take this one. The adapter reads no stack -- the three provider stacks select the same row and
 make the same call --; the GPU cells of the row run the stack `fe-entries`, which needs no library beside cuDNN
 Frontend, and the launch list of a pass was read there.
 
@@ -2702,8 +2708,8 @@ row. The seven byte lines of a held pass and the hand-over line are those of the
 chain's own result and leaves the chain's state and history, so a held pass goes on as a pass of reference chains.
 In the kernel check of a traced pass every call of the block launches at least one kernel of the conv and of the
 recurrence -- named and counted, never pinned -- and exactly one of the gated norm's entry. The row has run on
-compute capability 10.0; it names 10.7 too, which is in the entries' own ranges and on which it has not run
-yet.
+compute capability 10.0 and on 10.7, where a pass with no override is on it: the runs of 2026-12-30 at the top of
+this section, a pass of 8,192 tokens each, ran the layer on this row.
 
 **The gate values on the bf16 multiply.** The first kernel row of the block
 (`fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+fe.batch_invariant_matmul_bf16`), the row a pass
@@ -2741,7 +2747,7 @@ kernel check of a traced pass a call of the block launches at least one kernel o
 the multiply, and exactly one of the gated norm's entry. Where the row does not serve -- another GPU class, another
 width -- the block is on the row below it that does, by the table of the pass, which every run prints: nothing is
 chosen at run time and nothing falls back on a failure. The row names compute capability 10.0 alone, the class its
-multiply has run on in a pass; the row above names 10.7 as well, and a pass there is on that row.
+multiply has run on in a pass; the row below it names 10.7 as well, and a pass there is on that row.
 
 **The two projections of a linear-attention layer.** The in-projection and the out-projection of a linear-attention
 layer are blocks the decode step has too. In a pass each has two rows above its chain, and every row count of a pass
@@ -2796,8 +2802,9 @@ keeps them whatever the step's rows are, and every part runs on the row the tabl
 row reads a stored form that no plan of the load named runs on the row of the full chunk's plan instead
 (`Session.pass_plan`). On the stacks
 `fe-cublas` and `reference`, on a GPU class the rows do not name, and for a checkpoint with other
-weight shapes both blocks are their chains: the rows name compute capability 10.0, the class they have run on at the
-rows of a pass, and 10.7, which the entries behind them serve and on which they have not run yet. The step's rows of the entry for the out-projection of a verify step are no
+weight shapes both blocks are their chains: the rows name compute capability 10.0 and 10.7, the classes they have run
+on at the rows of a pass -- on 10.7 in the GPU cells of the two projections and of the graph, and the graph's rows
+in the runs of 2026-12-30 at the top of this section too. The step's rows of the entry for the out-projection of a verify step are no
 rows of a pass. On the stack `native` the library is asked for where its row serves: a pass does not fall to the
 chain when it is not installed, the run stops with the library's name. In a pass only the linear-attention layers
 call the two blocks; the projections of an attention layer are inside its own block (`attention.prompt`): its
@@ -2830,7 +2837,8 @@ graph on another engine is a SKIP that names both.
   row count before it, on the operands of a pass (`configs.GRAPH_IN_FIRST`, `configs.GRAPH_OUT_FIRST`): the chain for
   the in-projection behind the entry's 32 rows, the library's multiply for the out-projection on `native`, the chain
   on `fe-entries`. Those row counts are of compute capability 10.0, where the rows were run and timed; on
-  10.7 the rows start at the same counts, which no run there has timed.
+  10.7 the rows start at the same counts, where the GPU cells of the projections and of the graph have run them
+  and no run has timed them.
 - **Its kernels.** Which kernel the engine launches for a call is its plan for the shape -- it picks the tile of its
   multiply by the rows --, so the row names none. The kernel check holds every call of the graph to the kernels of
   that engine by name (`cudnn_kernel_cutlass_kernel_cudnngemmbatch_invariant_...`, the id `batch_invariant_gemm`),
@@ -2968,8 +2976,8 @@ layers, where the chain is PyTorch's launches. What the row states for itself:
 
 * **Its rows: 2 to 8,192.** The entry serves 8,192 rows a call, the rows of the longest pass; the step's own row ends
   at 1,024. A part of one token is a decode step and takes the step's row.
-* **Its classes: compute capability 10.0 and 10.7.** The row has run on 10.0 at the rows of a pass; the entry
-  serves the other at those rows too, and the row has not run there yet. On another class of 10.x and on 12.x, in
+* **Its classes: compute capability 10.0 and 10.7.** The row has run on both at the rows of a pass: on 10.7 in the
+  runs of 2026-12-30 at the top of this section, a pass of 8,192 rows each. On another class of 10.x and on 12.x, in
   the stacks `fe-cublas` and `reference`, and for a model of another width, the chain serves.
 * **Its launch form: the step's**, early release included (`PDL_RELEASE`). In a pass every launch behind a norm is one
   of PyTorch's -- the first launch of the reference chain of the in-projection, of an attention layer, of the MLP's
@@ -3080,8 +3088,9 @@ it has the two lines of cuDNN Frontend's entries, and the two multiplies stay on
   tokens as at 64 --, with a line
   per block under it, and `kernels, a pass` holds every call to the row of its block.
 * **Where these rows do not serve**: the stacks `fe-cublas` and `reference`, and every GPU class the rows do not
-  name. The table of a pass has the chains' lines there. On compute capability 10.7 the rows serve and have
-  not run yet.
+  name. The table of a pass has the chains' lines there. On compute capability 10.7 the rows serve, and the runs
+  of 2026-12-30 at the top of this section, a pass of 8,192 rows each, are on four of them: the interim row of the
+  gate / up, the down multiply, the quantise of the head's operand and the head.
 
 **What the route costs on a provider stack today.** The reference chains of a pass multiply on bf16 copies of the
 weights. The plan of a pass is one of the session's plans, so the load of a session with a pass keeps a bf16 copy of
@@ -3589,8 +3598,9 @@ layer, at one sequence and at four on those stacks, and those of the MLP and the
 sequence, the head's multiply on the stack `native`. The quantise of
 the head's operand at two sequences or more and the attention layer at any other
 sequence count or on the stack `fe-cublas` are reference chains. A run of those rows on
-another GPU class than compute capability 10.0 -- the rows name 10.7 and wait for a run of each row there,
-and a class the block has not run on is uncovered, not passing. A kernel row of a pass on compute capability 10.3: no
+another GPU class than compute capability 10.0 and 10.7, and on 10.7 a run of every one of them -- the runs of
+2026-12-30 at the top of this section feed 8,192 tokens of one sequence in one pass on the stack `native`,
+and a row or a class a pass has not run on is uncovered, not passing. A kernel row of a pass on compute capability 10.3: no
 row names that class until its rows have been held on a device of it. A prompt longer than one pass in one call of the operation. Any time
 of a kernel row in a pass: the rows were run for what they compute. The working memory of the block in the memory
 sentence, and a load that drops the bf16 copies of the two projections the block multiplies on. A pick between the
