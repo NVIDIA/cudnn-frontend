@@ -45,7 +45,7 @@ candidate engines an earlier call found, so two calls on one graph can answer fr
 settings and a change between them is not covered. Once the flag is unset, an id the graph
 found on offer earlier can still be appended beside a numerical note, also on a lowered graph;
 once the flag is set, a further plan of a pinned id is appended without these rules, as on any
-graph with the flag set. Decide the setting before the graph is built and leave it. What the
+graph with the flag set. Decide the setting before the graph is created and leave it. What the
 engine accepts stays its own `check_support()`. The FROST GEMM slot declares it.
 
 This document is the contract for the FROST side of that mechanism. If you are

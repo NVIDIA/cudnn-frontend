@@ -393,7 +393,7 @@ without being imported. Everything else is the engine's own `check_support()`.
   an id the graph found on offer earlier can still be appended beside a
   numerical note, also on a lowered graph; once the flag is set, a further
   plan of a pinned id is appended without these rules, as on any graph with
-  the flag set. Decide the setting before the graph is built and leave it.
+  the flag set. Decide the setting before the graph is created and leave it.
   The slot is not listed with the flag unset, so
   its id is read from the public table: `family.engine_id +
   family.slots[name].slot` for its family in `cudnn.engines.MANIFEST` (the

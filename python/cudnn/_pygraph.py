@@ -2581,7 +2581,7 @@ class pygraph:
         environment, while a graph keeps the candidate engines an earlier call
         found, so two calls on one graph can answer from different settings
         and a change between them is not covered. Decide the setting before
-        the graph is built and leave it.
+        the graph is created and leave it.
         """
         from .engines import manifest
         from .engines.base import PlanConfig
