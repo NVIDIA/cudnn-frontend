@@ -1884,7 +1884,12 @@ def test_a_call_of_the_row_of_the_multiply_reads_nothing_of_the_slot_ids():
         return SimpleNamespace(seen=list(seen), history=slots.conv_storage.clone(), codes=out.codes.clone(), by=block.history_by)
 
     wired = call(GATES)
-    assert wired.seen == [".shape", "is_inference", "._version"], f"the row read, cast or indexed with the slot ids: {wired.seen}"
+    # held by name, not by order or count: which names a PyTorch hands the watch for a read is its own.  The three facts
+    # are read, and every other name the tensor kept is the read of an attribute -- no function of torch was handed
+    # the slot ids, so no cast, no index, no comparison and no read of a value on the host
+    facts = {".shape", "is_inference", "._version"}
+    assert facts <= set(wired.seen), f"the row did not read the three facts the host holds of the slot ids: {wired.seen}"
+    assert all(name in facts or name.startswith(".") for name in wired.seen), f"the row read, cast or indexed with the slot ids: {wired.seen}"
     assert wired.by == "pool"
     below = call(KEY)
     assert below.seen[:2] == [".shape", "long"] and "__getitem__" in below.seen and "__setitem__" in below.seen, below.seen
