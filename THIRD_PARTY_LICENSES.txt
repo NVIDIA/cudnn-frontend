@@ -423,7 +423,8 @@ flashinfer/batch_invariant/lean/BIKernels/{MoEW4a16.lean,MoEW4a16Cases.lean}.
 
 The MegaMoE snapshot in python/cudnn/moe_ep/_megamoe_backend/cutedsl_src/
 includes FlashInfer contributions via cutedsl_megamoe (see VENDOR.md in that
-directory for the revision). The arithmetic in helpers/bi_arithmetic/ and
+directory for the revisions). The files with FlashInfer copyright notices
+in helpers/bi_arithmetic/ and the decoder in
 kernel_src/blackwell/inference/w4a16/decoder_nvfp4.py retain Apache-2.0.
 The files epilogue.py, mainloop.py, megamoe_kernel.py, tmem_epilogue.py
 and token_comm.py in that W4A16 directory and the workspace layout in

@@ -1259,6 +1259,12 @@ SM90_PAGED_THD_D256_MAX_BACKEND_TILE_USE = 0.9
 SM100_PAGED_D192X128_FAST_BACKEND_ENGINES = frozenset({10})
 SM100_PAGED_D192X128_FAST_BACKEND_SINCE = 92900
 SM100_PAGED_D192X128_FAST_BACKEND_MAX_S_Q = 256
+# Backend engines that run B200 paged THD d128 prefill in the `prefill_short_q` class (unpacked, unsplit) faster than FROST's unpacked
+# multi-Q plan once its 2-CTA clusters overflow one wave, for MHA and groups up to SM100_PAGED_UNPACKED_FAST_BACKEND_MAX_GROUP, and the
+# first backend that runs one there. The class's entries were priced against the eng8 cuDNN 9.24 runs, which FROST beats.
+SM100_PAGED_UNPACKED_FAST_BACKEND_ENGINES = frozenset({10})
+SM100_PAGED_UNPACKED_FAST_BACKEND_SINCE = 92900
+SM100_PAGED_UNPACKED_FAST_BACKEND_MAX_GROUP = 2
 # Backend engines that run native nonpaged THD one-row graphs on the SM100 family faster than FROST's unsplit plans. Backends before
 # cuDNN 9.30.0.39 rank eng10 (eng18 on cc 10.7) first there, which FROST beats at every length.
 THD_Q1_FAST_BACKEND_ENGINES = frozenset({8})
@@ -1307,6 +1313,23 @@ def _thd_q1_class_keys(classes):
 THD_Q1_BEHIND_FAST_BACKEND_KEYS = _thd_q1_class_keys(THD_Q1_BEHIND_FAST_BACKEND)
 THD_Q1_BEHIND_UNRUN_ENG10_KEYS = _thd_q1_class_keys(THD_Q1_BEHIND_UNRUN_ENG10)
 THD_Q1_ENG10_UNRUN_CCS = frozenset(cc for cc, _, _ in THD_Q1_BEHIND_UNRUN_ENG10)
+# Paged THD one-row D64 classes FROST leads once the backend runs their lead eng10 (from PAGED_THD_Q1_ENG10_RUNS_SINCE): that eng10 is
+# the paged regression of NVBug 7356621; drop these leads when it is fixed. Earlier backends rank eng10 but run eng8, and the classes
+# keep their develop placement there.
+PAGED_THD_Q1_ENG10_RUNS_SINCE = 92800
+PAGED_THD_Q1_AHEAD_OF_ENG10 = frozenset(
+    ("sdpa_fwd_prefill_sm100", cc, dtype, (64, 64), "q1", "paged", "none", False, group, off_tile)
+    for cc, group, off_tile in (
+        ((10, 0), "gqa_unpacked", True),
+        ((10, 0), "gqa_unpacked", False),
+        ((10, 0), "gqa_thd", False),
+        ((10, 3), "gqa", True),
+        ((10, 3), "gqa", False),
+        ((10, 3), "gqa_unpacked", True),
+        ((10, 3), "gqa_unpacked", False),
+    )
+    for dtype in ("bf16", "f16")
+)
 # Bounded THD (shape overrides) behind the backend's engine 9: that engine pays ~0.18 us per DECLARED batch entry whatever the
 # live batch (a per-CTA prologue), FROST's multi-Q owner does not. From this declared batch FROST leads.
 SM90_THD_OVERRIDE_LEAD_MIN_DECL_B = 256
@@ -1587,6 +1610,8 @@ def place(spec, facts, knobs=None) -> str:
         return LEAD
     if _sm80_dense_override_leads(spec, facts):
         return LEAD
+    if _device_scale_leads(spec, facts):
+        return LEAD
     if _runtime_scale_behind_backend(spec, facts):
         return TRAIL
     if _sm107_divisor_lead(spec, facts):
@@ -1600,8 +1625,10 @@ def place(spec, facts, knobs=None) -> str:
 
     # Studies for an explicit implementation take precedence over inherited
     # placement, including a measured TRAIL and non-default legal variants.
-    if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts):
+    if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts) or _sm100_paged_unpacked_behind_fast_backend(facts):
         return TRAIL
+    if _paged_thd_q1_ahead_of_eng10(spec, facts):
+        return LEAD
     if _sm120_paged_body_split_lead(spec, facts):
         return LEAD
     if _sm100_d512_swap_ab_decode_lead(spec, facts):
@@ -1777,8 +1804,10 @@ def place(spec, facts, knobs=None) -> str:
             return LEAD
         if spec.name == "sdpa_fwd_prefill_sm90" and _sm90_multi_q_d256_lead(facts):
             return LEAD
-        if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts):
+        if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts) or _sm100_paged_unpacked_behind_fast_backend(facts):
             return TRAIL
+        if _paged_thd_q1_ahead_of_eng10(spec, facts):
+            return LEAD
         if _sm120_paged_body_split_lead(spec, facts):
             return LEAD
         measured = placement_table.lookup(spec.name, facts)
@@ -2918,6 +2947,28 @@ def _sm80_dense_override_leads(spec, facts) -> bool:
     return bool(facts.shape_overrides and not facts.thd and (facts.device_cc or (0,))[0] == 8 and spec.capabilities.implementation == SM80_K_PREFETCH)
 
 
+DEVICE_SCALE_LEAD_CCS = frozenset({(10, 3)})
+
+
+def _device_scale_leads(spec, facts) -> bool:
+    """A correctness verdict, not a timing one: a device-resident attn_scale's sign is unknown while planning, and on these
+    parts the backend's ragged prefill engine returns a non-finite O (causal) or a wrong finite O (mask-free) for a value of
+    zero or below. The SM100 half D128 multi-Q, D128 single-Q and D256 lookahead rows read the value on the device and
+    serve any sign, so they lead. A host runtime scale keeps its timed order."""
+    from ..graph_analyzer import device_scale
+    from .kernels.sm100.d128_f16_multi_q.contract import NAME as SMALL_HALF_MULTI_Q
+    from .kernels.sm100.d128_f16_single_q.contract import NAME as HALF_SINGLE_Q
+    from .kernels.sm100.d256_f16_contract import LOOKAHEAD
+
+    return bool(
+        facts.dynamic_scale
+        and tuple(facts.device_cc or ()) in DEVICE_SCALE_LEAD_CCS
+        and device_scale(facts)
+        and spec.capabilities.device_scale
+        and spec.capabilities.implementation in (SMALL_HALF_MULTI_Q, HALF_SINGLE_Q, LOOKAHEAD)
+    )
+
+
 def _runtime_scale_behind_backend(spec, facts) -> bool:
     """A runtime attn_scale on the SM100 half D128 multi-Q and D256 lookahead rows: within 1.05x of the backend on
     TransformerEngine's THD graphs on cc 10.0 only, so the backend leads on cc 10.3."""
@@ -3002,13 +3053,47 @@ def _sm100_paged_d192x128_behind_fast_backend(facts) -> bool:
     return bool(facts.device_sm_count) and -(-facts.s_q // 128) * facts.b * facts.h_q > facts.device_sm_count
 
 
+def _sm100_paged_unpacked_behind_fast_backend(facts) -> bool:
+    """B200 exact paged THD d128 prefill in the `prefill_short_q` class (``placement_table._paged_unpacked_band``), MHA or a group up to
+    SM100_PAGED_UNPACKED_FAST_BACKEND_MAX_GROUP, trails a backend engine in SM100_PAGED_UNPACKED_FAST_BACKEND_ENGINES on a backend
+    that runs it here (from SM100_PAGED_UNPACKED_FAST_BACKEND_SINCE) once FROST's 2-CTA clusters overflow one wave; within one wave
+    FROST keeps its lead."""
+    if tuple(facts.device_cc or ()) != (10, 0) or facts.backend_lead_engine not in SM100_PAGED_UNPACKED_FAST_BACKEND_ENGINES:
+        return False
+    if (facts.d_qk, facts.d_v) != (128, 128):  # d64 keys its own `prefill_short_q` class
+        return False
+    if not facts.h_kv or facts.h_q % facts.h_kv or facts.h_q // facts.h_kv > SM100_PAGED_UNPACKED_FAST_BACKEND_MAX_GROUP:
+        return False
+    if cudnn.backend_version() < SM100_PAGED_UNPACKED_FAST_BACKEND_SINCE:
+        return False
+    from cudnn.sdpa import placement_table
+
+    key = placement_table.class_key("sdpa_fwd_prefill_sm100", facts)
+    if key is None or key[4:6] != ("prefill_short_q", "paged"):  # exact paged only: a bounded declaration keys its own class
+        return False
+    return bool(facts.device_sm_count) and placement_table.PAGED_UNPACKED_CLUSTER_CTAS * facts.b * facts.h_q > facts.device_sm_count
+
+
+def _paged_thd_q1_ahead_of_eng10(spec, facts) -> bool:
+    """A THD graph of a PAGED_THD_Q1_AHEAD_OF_ENG10 class on a backend that runs its lead eng10 (from PAGED_THD_Q1_ENG10_RUNS_SINCE).
+    Padded-Q paged decode keys into the same classes but was not timed."""
+    if facts.backend_lead_engine != 10 or not (facts.thd and facts.has_paged_kv) or facts.s_q != 1:
+        return False
+    if cudnn.backend_version() < PAGED_THD_Q1_ENG10_RUNS_SINCE:
+        return False
+    from cudnn.sdpa import placement_table
+
+    return placement_table.class_key(spec.name, facts) in PAGED_THD_Q1_AHEAD_OF_ENG10
+
+
 def _thd_q1_behind_fast_backend(facts) -> bool:
     """A native nonpaged THD graph with one query row behind a backend engine in THD_Q1_FAST_BACKEND_ENGINES, or behind an eng10 the
     backend cannot run (THD_Q1_ENG10_UNRUN_CCS before THD_Q1_ENG10_RUNS_SINCE, where it runs eng8). A launch its row splits over KV
     (``placement_table._sm100_thd_split``) trails below THD_Q1_FAST_BACKEND_SPLIT_MIN_KV, and at any length when only the
     short-cache halving split it (``heuristics.sm100_q1_short_kv_split``: two halves of fewer than eight KV tiles on an overfull or
     short launch, still behind such an engine); an unsplit one trails in the classes of THD_Q1_BEHIND_FAST_BACKEND_KEYS
-    (THD_Q1_BEHIND_UNRUN_ENG10_KEYS behind the unrun eng10)."""
+    (THD_Q1_BEHIND_UNRUN_ENG10_KEYS behind the unrun eng10), and so does a cc 10.3 one the short-Q overfull or short_q halving split,
+    keyed as the unsplit tile it replaces."""
     cc = tuple(facts.device_cc or ())
     row = THD_Q1_FAST_BACKEND_ROWS.get(cc)
     if row is None or facts.s_q != 1 or not facts.thd or facts.has_paged_kv:
@@ -3018,14 +3103,19 @@ def _thd_q1_behind_fast_backend(facts) -> bool:
         return False
     from cudnn.sdpa import placement_table
 
+    key = placement_table.class_key(row, facts)
     if placement_table._sm100_thd_split(row, facts):
-        from .heuristics import sm100_legacy_policy_spec, sm100_q1_short_kv_split
+        from .heuristics import sm100_legacy_policy_spec, sm100_short_q_split_reason
 
-        if sm100_q1_short_kv_split(sm100_legacy_policy_spec(row).capabilities, facts):
+        reason = sm100_short_q_split_reason(sm100_legacy_policy_spec(row).capabilities, facts)
+        if reason == "short_kv":
             return True
-        return (facts.d_qk, facts.d_v) in ((64, 64), (128, 128)) and facts.s_kv < THD_Q1_FAST_BACKEND_SPLIT_MIN_KV.get(cc, 0)
+        if not (cc == (10, 3) and reason in ("overfull", "short_q")):
+            return (facts.d_qk, facts.d_v) in ((64, 64), (128, 128)) and facts.s_kv < THD_Q1_FAST_BACKEND_SPLIT_MIN_KV.get(cc, 0)
+        # This halving was never timed against such an engine: the launch keeps the verdict of the unsplit tile it replaces.
+        key = key[:8] + ("gqa" if key[8] == "gqa_split" else key[8],) + key[9:]
     keys = THD_Q1_BEHIND_FAST_BACKEND_KEYS if facts.backend_lead_engine in THD_Q1_FAST_BACKEND_ENGINES else THD_Q1_BEHIND_UNRUN_ENG10_KEYS
-    return placement_table.class_key(row, facts) in keys
+    return key in keys
 
 
 def _place_sm100_f16(caps: Capabilities, facts, knobs=None) -> str:

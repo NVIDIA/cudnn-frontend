@@ -21,10 +21,16 @@ def _prepare_environment(
     context: str,
     batch_invariant: bool = False,
 ) -> tuple[tuple[int, int], int]:
+    from cudnn.frost.buffers import cutedsl_compiler_requirement_error
+
     require_megamoe_cutedsl()
     torch.cuda.set_device(device)
     capability = torch.cuda.get_device_capability(device)
     architecture = architecture_for(capability, batch_invariant=batch_invariant)
+    # HardwareInfo compiles an occupancy probe for the target architecture.
+    error = cutedsl_compiler_requirement_error(capability)
+    if error:
+        raise RuntimeError(error)
 
     configured_architecture = os.environ.get("CUTE_DSL_ARCH")
     if configured_architecture is None:

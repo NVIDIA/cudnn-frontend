@@ -203,27 +203,35 @@ def test_public_w_minus_one_state_matches_oracle_and_initial_gradient(
     torch.testing.assert_close(initial_states.grad.float(), reference_initial_states.grad, atol=5e-2, rtol=5e-2)
 
 
+@pytest.mark.parametrize("packed", [True, False], ids=("packed", "dense"))
 @pytest.mark.parametrize("requires_grad", [False, True], ids=("inference", "autograd"))
-def test_public_all_empty_pack_declines(requires_grad: bool) -> None:
+def test_public_all_empty_pack_declines(requires_grad: bool, packed: bool) -> None:
     """Zero-length sequences are supported, but the pack still needs one token."""
 
     _require_native_route()
     from cudnn.ops.causal_conv1d import causal_conv1d
 
     channels = 8
+    sequences = 2 if packed else 1
     x = torch.zeros((1, channels, 0), device="cuda", dtype=torch.bfloat16, requires_grad=requires_grad)
     weight = torch.zeros((channels, 4), device="cuda", dtype=torch.bfloat16, requires_grad=requires_grad)
-    cu_seqlens = torch.zeros(3, device="cuda", dtype=torch.int32)
-    initial_states = torch.zeros((2, channels, 3), device="cuda", dtype=torch.bfloat16)
+    cu_seqlens = torch.zeros(sequences + 1, device="cuda", dtype=torch.int32) if packed else None
+    initial_states = torch.zeros((sequences, channels, 3), device="cuda", dtype=torch.bfloat16)
 
     with pytest.raises(NotImplementedError):
         causal_conv1d(x, weight, activation="silu", cu_seqlens=cu_seqlens, initial_states=initial_states, return_final_states=True)
 
 
-def test_public_inference_separates_bf16_and_fp32_weight_plans() -> None:
+def test_public_inference_separates_bf16_and_fp32_weight_plans(monkeypatch) -> None:
     """A same-shape FP32 call must not reuse the preceding BF16 plan."""
 
     _require_native_route()
+    import importlib
+
+    # Keep the BF16 call on the native route, which ``auto`` would otherwise send to SE.
+    semantic = importlib.import_module("cudnn.ops.causal_conv1d")
+    monkeypatch.setattr(semantic, "_se_admits", lambda *args, **kwargs: False)
+    monkeypatch.setattr(semantic, "_try_causal_conv1d_se_dense", lambda *args, **kwargs: None)
     from cudnn.ops.causal_conv1d import (
         _get_causal_conv1d_last_route,
         causal_conv1d,

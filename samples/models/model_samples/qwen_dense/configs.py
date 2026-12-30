@@ -61,13 +61,18 @@ in every stack.  A pass feeds a chunk of a prompt, ``C`` tokens per sequence at 
 row-wise blocks are the step's blocks at those rows, a linear-attention layer is one block for its ``C`` steps and an
 attention layer one block from its 8-bit operand to its branch.  Every block of it has a reference chain in every
 stack, and the table says so on that row; the decode steps behind a pass run on the rows of ``PROVIDERS``.  Five blocks
-have rows above their chain.  A linear-attention layer over a whole pass has two.  On the first, the default of a pass where the
-row was run (``fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates``), the conv, the
+have rows above their chain.  A linear-attention layer over a whole pass has three.  On the first, the default of a pass where the
+row was run (``fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+fe.batch_invariant_matmul_bf16``), the conv, the
 recurrence and the gated norm + quantise are one call each of their own entries of cuDNN Frontend -- the recurrence is
-the public gated delta-rule operation in its default form -- and the beta / alpha projection, which has no entry,
-stays the chain's function: one call for the rows of the pass, held byte for byte to the chain's calls token by token
-in a checked pass.  On the second (``fe.gated_delta_net+torch_ref.gdn_chains``) the recurrence alone is that call of
-the operation, between the chain's own conv, beta / alpha projection and gated norm: it serves where the first does
+the public gated delta-rule operation in its default form -- and the beta / alpha projection is one call of a bf16
+multiply this sample builds with the public graph API under the numerical note ``BATCH_INVARIANT``: its values are
+held to the chain's calls token by token in the band of that multiply in a checked pass, and the recurrence reads the
+conv's rows where they stand.  On the second
+(``fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates``), which serves where the first
+does not, the three entries are called alike and the beta / alpha projection stays the chain's function: one call for
+the rows of the pass, held byte for byte to the chain's calls token by token
+in a checked pass.  On the third (``fe.gated_delta_net+torch_ref.gdn_chains``) the recurrence alone is that call of
+the operation, between the chain's own conv, beta / alpha projection and gated norm: it serves where the rows above do
 not, and by an override of the block.  An override of the block (``linear_attention.prompt=torch_ref.gdn_prompt``)
 puts the pass back on the chain.  The two projections of a
 linear-attention layer have two rows each above their chain, one row count of a pass on exactly one of them.  At few rows
@@ -1040,9 +1045,10 @@ _NORM_PASS_ROWS = _step_rows("add_norm_quantize", last=PASS_ROWS)
 #: entry, at the one call site a pass has (the attention layers' in-projection is inside ``attention.prompt``).  A pass
 #: of more rows is the graph's row below: the entry's kernel of record is one token tile of 32 rows.  Launch order: the row keeps
 #: the step's form -- a dependent of the norm in front, which it waits for right before it reads the 8-bit operand, and
-#: an early release of its successor.  Behind it stands the first launch of ``linear_attention.prompt``: on both of that
-#: block's rows a launch of PyTorch's own (the conv of the reference chain over the split rows), which carries no
-#: dependent-launch attribute and so starts when this kernel has ended -- the release changes nothing there
+#: an early release of its successor.  Behind it stands the first launch of ``linear_attention.prompt``: on every one of that
+#: block's rows a launch of PyTorch's own (the conv of the reference chain over the split rows, or the copy of those rows in
+#: front of the conv's entry), which carries no dependent-launch attribute and so starts when this kernel has ended -- the
+#: release changes nothing there
 _IN_PROJECTION_PASS_ROWS = _step_rows("projection.fp8.in")
 #: the out-projection of a linear-attention layer in a pass: the library's 8-bit multiply of the decode step, at the
 #: row counts of a pass in front of the graph's first (``native``).  The step's rows of the FP8 projection entry for a
@@ -1145,20 +1151,37 @@ PROMPT_PROVIDERS = {
     "add_norm_quantize": [*_NORM_PASS_ROWS, _pass_row("torch_ref.add_norm_quantize")],
     "projection.fp8.in": [*_IN_PROJECTION_PASS_ROWS, *_IN_PROJECTION_GRAPH_ROWS, _pass_row("torch_ref.linear")],
     "linear_attention.prompt": [
+        # the row below with its fourth part on cuDNN Frontend as well: the beta / alpha projection is one call of a bf16 multiply this
+        # sample builds with the public graph API under the numerical note ``BATCH_INVARIANT`` (``fe_graph.MatmulBf16Graph``), and the
+        # recurrence reads the queries, keys and values as columns of the conv's rows where they stand.  The class is the one that
+        # multiply has run on in a pass; the widths are the row's below and the hidden width, which with the value heads is the shape
+        # of the multiply's weight (96 x 5,120).  The first row: the default of a pass where it serves.  Where it does not -- another
+        # class, another width -- the row below serves the pass with the chain's function, and the table a run prints names that row
+        ProviderRow(
+            ("cc10.0",),  # the class the bf16 multiply of the gate values has run on in a pass
+            (1, None),
+            (2, None),
+            "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+fe.batch_invariant_matmul_bf16",
+            PROVIDER_STACKS,
+            serves=f"2 to {PASS_ROWS:,} rows, two tokens per sequence or more",
+            band="gdn_prompt_entries",
+            rows=(2, PASS_ROWS),
+            widths=(("hidden", 5120), ("la_key_heads", 16), ("la_value_heads", 48), ("la_head_dim", 128), ("la_conv_width", 4)),
+        ),
         # a linear-attention layer of a whole pass on entries of cuDNN Frontend, one call each for the pass: the causal conv with its
         # history (``cudnn.ops.causal_conv1d``), the recurrence (the public gated delta-rule operation in its default form: the
         # row names no field, so the operation's own ranking serves the call and a later default of it reaches the sample with no
         # change here; ``PLAN`` is the one field a row may name, the operation's ``plan_name``) and the gated norm + quantise
         # (``cudnn.GatedNormQuantPrefill``).  The beta / alpha projection has no entry and stays the chain's function, one call
-        # for the pass.  The head counts and the conv width are the published model's.  The first row: the default of a pass
-        # where it serves
+        # for the pass.  The head counts and the conv width are the published model's.  Below the row above: reached where
+        # that row does not serve, or by an override of the block
         ProviderRow(
             ("cc10.0",),  # the class the row has run on: kept as it is until the row is run on another class (the operation's own range is wider)
             (1, None),
             (2, None),
             "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates",
             PROVIDER_STACKS,
-            serves=f"2 to {PASS_ROWS:,} rows, two tokens per sequence or more",
+            serves=f"2 to {PASS_ROWS:,} rows, two tokens per sequence or more, where the row above does not serve",
             band="gdn_prompt_entries",
             rows=(2, PASS_ROWS),
             widths=(("la_key_heads", 16), ("la_value_heads", 48), ("la_head_dim", 128), ("la_conv_width", 4)),

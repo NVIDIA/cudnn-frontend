@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Managed BF16 training forward and gate16/up16 rollout kernels for MoeEp."""
+"""Managed BF16 training forward and batch-invariant rollout kernels for MoeEp."""
 
 from __future__ import annotations
 
@@ -47,11 +47,13 @@ class _ForwardPlan:
         self.topk = public.model.top_k
         self.kind = _quant_kind(public.data_path)
         self.a16 = self.kind.startswith("bf16_")
-        self.weights = BiWeights(self.kind)
+        self.weights = BiWeights(self.kind, fc1_projections=public.data_path._fc1_projections)
+        self.output_dtype = torch.float32 if public.data_path.output_format is MoeFormat.FP32 else torch.bfloat16
         self._captured_weights: dict[int, dict[str, torch.Tensor]] = {}
 
     def _compile(self):
         capability, clusters = prepare_environment(self.device, batch_invariant=True)
+        import cutlass
         from cutlass.cutlass_dsl import CuTeDSL
 
         from .cutedsl_src.api import ImplDesc, ProblemDesc
@@ -61,22 +63,25 @@ class _ForwardPlan:
         if (target.major, target.minor) != capability:
             raise RuntimeError(f"MoeEp compiler target {target} does not match device capability {capability}")
         public = self.config.public_config
-        problem = ProblemDesc(
-            dict(
-                batch_invariant=True,
-                quant_kind=self.kind,
-                expert_count=public.model.num_experts,
-                hidden_size=self.hidden,
-                intermediate_gateup_size=2 * public.model.intermediate_size,
-                world_size=self.config.topology.ep_size,
-                topk=self.topk,
-                max_tokens_per_rank=self.capacity,
-                gate_up_clamp=public.data_path.gate_up_clamp,
-                apply_topk_at_fc1=public.data_path.apply_topk_in_fc1,
-            )
+        data = public.data_path
+        problem_args = dict(
+            batch_invariant=True,
+            quant_kind=self.kind,
+            expert_count=public.model.num_experts,
+            hidden_size=self.hidden,
+            intermediate_gateup_size=data._fc1_projections * public.model.intermediate_size,
+            world_size=self.config.topology.ep_size,
+            topk=self.topk,
+            max_tokens_per_rank=self.capacity,
+            gate_up_clamp=data.gate_up_clamp,
+            apply_topk_at_fc1=data.apply_topk_in_fc1,
         )
-        impl = ImplDesc(dict(launch_cluster_count=clusters))
-        self.kernel = BatchInvariantMegaMoE(problem, impl, is_inference=not self.training)
+        impl = dict(launch_cluster_count=clusters)
+        if data._fc1_projections == 1:
+            impl.update(act_func=data.act_func, tanh_clamp_scale=data.tanh_clamp_scale)
+            problem_args["output_dtype"] = cutlass.Float32 if self.output_dtype is torch.float32 else cutlass.BFloat16
+        problem = ProblemDesc(problem_args)
+        self.kernel = BatchInvariantMegaMoE(problem, ImplDesc(impl), is_inference=not self.training)
         self.run = self.kernel.aot_compile()
         self.quantize = None
         if not self.a16 and self.kind != "bf16":
@@ -91,7 +96,7 @@ class _ForwardPlan:
             BufferRegion("kernel_shared", shared_bytes),
             BufferRegion("ids", t * k * 8),
             BufferRegion("scores", t * k * 4),
-            BufferRegion("output", t * h * 2),
+            BufferRegion("output", t * h * self.output_dtype.itemsize),
         ]
         if self.quantize is None:
             self.payload_dtype = torch.bfloat16
@@ -137,7 +142,7 @@ class _ForwardPlan:
             self.local, self.symmetric = views.local, views.symmetric
             self.local["kernel_local"].zero_()
             self.symmetric["kernel_shared"].zero_()
-            self.output = self.symmetric["output"].view(torch.bfloat16).view(self.capacity, self.hidden)
+            self.output = self.symmetric["output"].view(self.output_dtype).view(self.capacity, self.hidden)
             mapping = views.peer_mapping
             if self.a16:
                 from .cutedsl_src._deps.pre_unification.comm.sym_buffer import SymBufferHost

@@ -999,6 +999,63 @@ def test_sm100_paged_d192x128_short_prefill_trails_only_a_fast_backend_engine(mo
 
 
 @pytest.mark.L0
+def test_sm100_paged_unpacked_short_q_trails_only_a_fast_backend_engine(monkeypatch):
+    """B200 paged THD d128 prefill in the `prefill_short_q` class, MHA or group 2: behind a backend engine in
+    SM100_PAGED_UNPACKED_FAST_BACKEND_ENGINES on a backend that runs it, FROST trails once its 2-CTA clusters overflow one wave. Within
+    one wave, behind any other engine, on an older backend, at a wider group, on B300, or outside the class, the table decides as before."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    since = placement.SM100_PAGED_UNPACKED_FAST_BACKEND_SINCE
+    version = [since]
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: version[0])
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM100)
+    fast = next(iter(placement.SM100_PAGED_UNPACKED_FAST_BACKEND_ENGINES))
+    behind = placement._sm100_paged_unpacked_behind_fast_backend
+    paged = dict(has_paged_kv=True, thd=True, padded=True, d_qk=128, d_v=128)
+    cells = (dict(b=32, h_q=32, h_kv=32, s_q=128, s_kv=8320, page_size=64), dict(b=32, h_q=48, h_kv=24, s_q=72, s_kv=18983, page_size=16))
+
+    for cell in cells:
+        f = lambda **over: _facts(**{**paged, **cell, "backend_lead_engine": fast, **over})  # noqa: E731
+        assert placement_table.class_key(_SM100, f())[4] == "prefill_short_q", cell
+        assert behind(f()) and placement.place(spec, f()) == placement.TRAIL, cell
+        for engine in (8, None):
+            assert not behind(f(backend_lead_engine=engine)), f"{cell}: trails behind engine {engine}"
+        bounded = (dict(shape_overrides=True), dict(has_paged_kv=False, page_size=0, s_kv=65536, shape_overrides=True))
+        for outside in (dict(device_cc=(10, 3)), dict(s_q=192), dict(h_q=3 * cell["h_kv"]), dict(d_qk=64, d_v=64), *bounded):
+            assert not behind(f(**outside)), f"{cell}: trails at {outside}"
+        version[0] = since - 1
+        assert not behind(f()), f"{cell}: trails on a backend that does not run the engine here"
+        version[0] = since
+
+    one_wave = dict(b=3, h_q=14, h_kv=14, s_q=111, s_kv=28288, page_size=64)
+    f = _facts(**paged, **one_wave, backend_lead_engine=fast)
+    assert placement_table.class_key(_SM100, f)[4] == "prefill_short_q" and not behind(f), "a launch within one wave trails"
+    row = [behind(_facts(**paged, **{**one_wave, "b": b}, backend_lead_engine=fast)) for b in (1, 2, 3, 4, 6, 8, 16, 64)]
+    assert row == sorted(row) and row[-1], "a bigger launch turns a trail back into a lead"
+
+
+@pytest.mark.L0
+def test_sm100_paged_unpacked_short_q_keeps_frost_past_group_two(monkeypatch):
+    """Groups past SM100_PAGED_UNPACKED_FAST_BACKEND_MAX_GROUP stay on FROST behind eng10. The row packs them (another class); run
+    unpacked they would key `prefill_short_q`, where no timing backs a trail."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd import heuristics
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: placement.SM100_PAGED_UNPACKED_FAST_BACKEND_SINCE)
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM100)
+    fast = next(iter(placement.SM100_PAGED_UNPACKED_FAST_BACKEND_ENGINES))
+    cells = [dict(b=32, h_q=g * 8, h_kv=8, s_q=96, s_kv=4096, page_size=64) for g in (3, 4, 5, 6, 7, 8)]
+    f = lambda cell: _facts(has_paged_kv=True, thd=True, padded=True, d_qk=128, d_v=128, backend_lead_engine=fast, **cell)  # noqa: E731
+    assert all(placement_table.class_key(_SM100, f(c))[4] != "prefill_short_q" for c in cells)
+    monkeypatch.setattr(heuristics, "_prefer_thd_pack_gqa", lambda caps, facts: False)
+    for c in cells:
+        assert placement_table.class_key(_SM100, f(c))[4] == "prefill_short_q", c
+        assert not placement._sm100_paged_unpacked_behind_fast_backend(f(c)) and placement.place(spec, f(c)) != placement.TRAIL, c
+
+
+@pytest.mark.L0
 def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
     """Native nonpaged THD with one query row behind a backend engine in THD_Q1_FAST_BACKEND_ENGINES: an unsplit launch in a listed class
     trails, a split one trails only below its device's cache floor and a longer cache never turns its trail back into a lead. Behind
@@ -1051,7 +1108,7 @@ def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
     # behind eng8 and an unsplit one trails in its own listed classes; from that backend on, and on cc 10.7, an eng10 lead places as before.
     for key in placement.THD_Q1_BEHIND_UNRUN_ENG10_KEYS:
         assert key[0] == placement.THD_Q1_FAST_BACKEND_ROWS[key[1]] and key[4:7] == ("q1", "thd", "none"), key
-    cc103 = [dict(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv) for d in (64, 128) for h_q, h_kv, b, s_kv in ((64, 4, 48, 6144), (64, 64, 24, 1536))]
+    cc103 = [dict(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv) for d in (64, 128) for h_q, h_kv, b, s_kv in ((64, 4, 48, 896), (64, 64, 24, 1536))]
     cells = [(cc, c) for cc in ((10, 0), (10, 3)) for c in unsplit + cc103 + [dict(split, s_kv=s) for s in kvs]]
     version[0] = since - 1
     for cc, cell in cells:
@@ -1076,6 +1133,63 @@ def test_thd_one_row_trails_only_a_fast_backend_engine(monkeypatch):
     assert unsplit_behind_unrun((10, 0), unsplit[0]) and unsplit_behind_unrun((10, 3), cc103[2])
     assert not unsplit_behind_unrun((10, 3), cc103[0]) and not unsplit_behind_unrun((10, 3), cc103[1])
     assert behind(_facts(**thd, **cc103[0], backend_lead_engine=fast, device_cc=(10, 3))), "cc 10.3 D64 GQA trails 9.30.0.39's eng8"
+
+
+@pytest.mark.L0
+def test_paged_thd_one_row_leads_an_eng10_the_backend_runs(monkeypatch):
+    """Paged THD D64 one-row graphs of the PAGED_THD_Q1_AHEAD_OF_ENG10 classes lead behind an eng10 the backend runs. Before
+    PAGED_THD_Q1_ENG10_RUNS_SINCE (eng10 ranked, eng8 run), behind another engine, with padded Q or in another class, every graph
+    places as without the rule."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM100)
+    since = placement.PAGED_THD_Q1_ENG10_RUNS_SINCE
+    version = [since]
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: version[0])
+
+    def place(f, rule=True):
+        if rule:
+            return placement.place(spec, f)
+        with monkeypatch.context() as m:
+            m.setattr(placement, "_paged_thd_q1_ahead_of_eng10", lambda spec, facts: False)
+            return placement.place(spec, f)
+
+    paged = dict(thd=True, padded=True, has_cu_seq_len=True, has_paged_kv=True, page_size=32, d_qk=64, d_v=64, causal=False, bottom_right=False)
+    cells = [(6, 1, 1, 2599), (32, 2, 3, 721), (12, 2, 46, 260), (40, 8, 10, 284), (32, 8, 2, 6528), (16, 8, 64, 4096), (6, 1, 1, 2560), (40, 8, 10, 2048)]
+    listed = set()
+    for (cc, sms), (h_q, h_kv, b, s_kv), dtype in itertools.product((((10, 0), 148), ((10, 3), 152)), cells, (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)):
+        f = _facts(**paged, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, device_cc=cc, device_sm_count=sms, dtype=dtype, backend_lead_engine=10)
+        key = placement_table.class_key(_SM100, f)
+        cell = (cc, h_q, h_kv, b, s_kv, dtype)
+        version[0] = since
+        if key in placement.PAGED_THD_Q1_AHEAD_OF_ENG10:
+            listed.add(key)
+            assert place(f) == placement.LEAD, cell
+        else:
+            assert place(f) == place(f, rule=False), cell
+        for engine in (8, None):
+            assert place(replace(f, backend_lead_engine=engine)) == place(replace(f, backend_lead_engine=engine), rule=False), (cell, engine)
+        for older in (since - 1, 92400):
+            version[0] = older
+            assert place(f) == place(f, rule=False), (cell, older)
+    assert listed == placement.PAGED_THD_Q1_AHEAD_OF_ENG10
+    # Both dtypes lead, on and off the 128-key decode tile.
+    version[0] = since
+    for dtype, (h_q, h_kv, b, s_kv) in ((cudnn.data_type.HALF, (6, 1, 1, 2599)), (cudnn.data_type.BFLOAT16, (32, 8, 2, 6528))):
+        for cc, sms in (((10, 0), 148), ((10, 3), 152)):
+            f = _facts(**paged, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, device_cc=cc, device_sm_count=sms, dtype=dtype, backend_lead_engine=10)
+            assert place(f) == placement.LEAD, (cc, dtype, h_q, h_kv, b, s_kv)
+
+    # Padded-Q paged decode keys into the same classes (the class key reads the KV layout only); the study timed THD graphs only.
+    version[0] = since
+    padded = dict(paged, thd=False, has_cu_seq_len=False)
+    keyed = 0
+    for (cc, sms), (h_q, h_kv, b, s_kv) in itertools.product((((10, 0), 148), ((10, 3), 152)), cells):
+        f = _facts(**padded, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, device_cc=cc, device_sm_count=sms, backend_lead_engine=10)
+        keyed += placement_table.class_key(_SM100, f) in placement.PAGED_THD_Q1_AHEAD_OF_ENG10
+        assert place(f) == place(f, rule=False), ("padded Q", cc, h_q, h_kv, b, s_kv)
+    assert keyed, "no padded-Q graph keys into a listed class: the case above no longer guards the THD check"
 
 
 @pytest.mark.L0
@@ -1104,6 +1218,67 @@ def test_thd_one_row_short_cache_split_trails_a_fast_backend(d, h_q, h_kv, monke
     assert heuristics.sm100_q1_short_kv_split(heuristics.sm100_legacy_policy_spec().capabilities, short)
     assert not heuristics.sm100_q1_short_kv_split(heuristics.sm100_legacy_policy_spec().capabilities, wave)
     assert not placement._thd_q1_behind_fast_backend(_facts(**{**cell, "backend_lead_engine": fast + 2}, b=48)), "trails a slow engine"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "d,h_q,h_kv,b,s_kv,trails",
+    [(128, 24, 8, 24, 1024, True), (64, 8, 8, 24, 2048, True), (64, 48, 8, 48, 6144, True), (128, 32, 32, 64, 4096, False)],
+)
+def test_thd_one_row_cc103_halving_keeps_the_unsplit_verdict(d, h_q, h_kv, b, s_kv, trails, monkeypatch):
+    """A cc 10.3 one-row launch the short-Q overfull or short_q halving splits places behind a fast backend engine as the unsplit
+    tile it replaces: it trails in a listed class (D64, D128 GQA) and keeps the lead in an unlisted one (D128 MHA)."""
+    from cudnn.sdpa import placement_table
+
+    # A backend that runs the eng10 it ranks, so eng10 below stands for a slow engine whatever backend the suite loads.
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: placement.THD_Q1_ENG10_RUNS_SINCE)
+    fast = next(iter(placement.THD_Q1_FAST_BACKEND_ENGINES))
+    f = _facts(thd=True, padded=True, has_cu_seq_len=True, d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, device_cc=(10, 3), backend_lead_engine=fast)
+    caps = heuristics.sm100_legacy_policy_spec().capabilities
+    assert placement_table._sm100_thd_split(_SM100, f)
+    assert heuristics.sm100_short_q_split_reason(caps, f) in ("overfull", "short_q")
+    assert placement._thd_q1_behind_fast_backend(f) == trails
+    assert not placement._thd_q1_behind_fast_backend(replace(f, backend_lead_engine=fast + 2)), "trails a slow engine"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("scale", ["float", "host", "device"])
+def test_cc103_short_q_halving_stays_off_a_runtime_scale(scale):
+    """The cc 10.3 short-Q halving leaves a host runtime attn_scale graph on the unsplit multi-Q tile, which trails the backend
+    (placement._runtime_scale_behind_backend); a float scale and a device-resident one, which leads the backend
+    (placement._device_scale_leads), halve the same launch."""
+    runtime = {}
+    if scale != "float":
+        scale_t = Mock(**{"get_data_type.return_value": cudnn.data_type.FLOAT, "get_dim.return_value": [1, 1, 1, 1]})
+        scale_t.get_is_pass_by_value.return_value = scale == "host"
+        runtime = dict(dynamic_scale=True, scale_t=scale_t)
+    f = _facts(thd=True, padded=True, has_cu_seq_len=True, d_qk=64, d_v=64, h_q=8, h_kv=8, b=48, s_q=4, s_kv=4096, device_cc=(10, 3), **runtime)
+    offered = _FAMILY.offered_ids()
+    plan = heuristics.recommend("A", f, offered)[0]
+    spec = next(s for s in heuristics.ENGINE_SPECS if offered.get(s.name) == plan.engine_id)
+    caps = heuristics.sm100_legacy_policy_spec().capabilities
+    if scale == "host":
+        assert heuristics.sm100_short_q_split_reason(caps, f) == "wave" and (plan.knobs.split_kv or 1) == 1
+        assert placement.place(spec, f, plan.knobs) == placement.TRAIL
+        return
+    assert heuristics.sm100_short_q_split_reason(caps, f) == "overfull" and plan.knobs.split_kv == 2
+    if scale == "device":
+        assert placement.place(spec, f, plan.knobs) == placement.LEAD
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d,h_q,h_kv", [(64, 8, 1), (256, 16, 4)])
+def test_device_scale_generates_the_float_scale_split(d, h_q, h_kv):
+    """A device-resident attn_scale leaves knob generation as for a float scale: a paged GQA decode keeps its split and packing."""
+    scale_t = Mock(**{"get_data_type.return_value": cudnn.data_type.FLOAT, "get_dim.return_value": [1, 1, 1, 1]})
+    scale_t.get_is_pass_by_value.return_value = False
+    shape = dict(thd=True, padded=True, has_cu_seq_len=True, has_paged_kv=True, page_size=64, d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=8, s_q=1, s_kv=4096)
+    offered = _FAMILY.offered_ids()
+    for cc in ((10, 0), (10, 3)):
+        float_plan = heuristics.recommend("A", _facts(device_cc=cc, **shape), offered)[0]
+        device_plan = heuristics.recommend("A", _facts(device_cc=cc, scale=None, dynamic_scale=True, scale_t=scale_t, **shape), offered)[0]
+        assert float_plan.knobs.split_kv > 1 and float_plan.knobs.pack_gqa
+        assert device_plan == float_plan, cc
 
 
 @pytest.mark.L0

@@ -68,5 +68,6 @@ def compile_packed_lse(prefix_dtype, device_index, arch):
         driver.CUstream(0),
         options=f"--enable-tvm-ffi --gpu-arch {arch}",
         cache_key=key,
+        portable=True,
         symbol="cudnn_sdpa_packed_lse",
     )

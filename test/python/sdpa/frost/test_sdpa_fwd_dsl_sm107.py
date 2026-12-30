@@ -3302,12 +3302,12 @@ def test_shared_d256_body_gate_is_wired_through_every_layer():
     names = list(kparams)
     tail = names[names.index("tma_gate_desc") :]
     appended = {"kv_mask_tensor", "inv_scale_softmax", "bias_tensor", "o_scale", "key_mask", "sf_k_tensor", "sf_v_tensor", "rz_arg"}
-    appended |= {"raw_k_tensor", "raw_v_tensor"}
+    appended |= {"raw_k_tensor", "raw_v_tensor", "attn_scale_tensor"}
     assert tail[:2] == ["tma_gate_desc", "thd_origins"] and set(tail[2:]) <= appended, tail
     assert {"kv_mask_tensor", "inv_scale_softmax", "bias_tensor", "o_scale"} <= set(tail), tail
     assert all(kparams[n].default is None for n in tail), [n for n in tail if kparams[n].default is not None]
     hparams = list(inspect.signature(mod._host).parameters)
-    assert hparams[-10:] == [
+    assert hparams[-12:] == [
         "gate_ptr",
         "gate_strides",
         "thd_origin_ptrs",
@@ -3317,6 +3317,8 @@ def test_shared_d256_body_gate_is_wired_through_every_layer():
         "sf_v_ptr",
         "sf_k_strides",
         "sf_v_strides",
+        "attn_scale_ptr",
+        "bi_om_slots",
         "stream",
     ]
     # Both slots are REQUIRED (the sm107 d256 body's convention): gate_strides is a runtime tuple slot on every rendering (the binders
@@ -4864,6 +4866,7 @@ def test_sm107_half_split_direct_template_stats_base(d, stats_log2):
                 kv_mask_ptr=None,
                 kv_mask_batch_stride=0,
                 inv_scale_softmax=math.sqrt(d),
+                attn_scale_ptr=None,
                 stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
             ),
         )

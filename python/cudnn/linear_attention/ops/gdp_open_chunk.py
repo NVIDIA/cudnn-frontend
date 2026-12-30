@@ -13,7 +13,7 @@ import torch
 
 from cudnn._buffer_utils import check_buffers_disjoint, tensor_byte_span
 from ..frost.common.gdp_slot import BLOCK_TOKENS, DTYPE_CODES, KEY_DIM, LONG_FROM, MAX_ROW_PITCH, MAX_SEQUENCES, MAX_TOKENS, OPEN_PIECE_ROWS, STEPS, VALUE_DIM
-from ..frost.common.gdp_slot import WINDOW_LONG_ROWS, row_pitch_served, slot_tables
+from ..frost.common.gdp_slot import row_pitch_served, slot_tables
 from ..frost.common.gdp_slot import window_limit as slot_window_limit
 
 
@@ -70,8 +70,6 @@ def check_open_chunk(
             f"(one row per state pool row; {sizes[1]} with long_sequences), got {open_chunk.dtype} {tuple(open_chunk.shape)}"
         )
     size = int(open_chunk.shape[1])
-    if size == sizes[1] and any(label == "num_accepted_tokens" and tensor is not None for label, tensor in others):
-        raise ValueError(f"{name}: {WINDOW_LONG_ROWS}")
     if open_chunk.device != q.device:
         raise ValueError(f"{name}: open_chunk must be on q's device ({q.device}); got {open_chunk.device}")
     if open_chunk.stride(1) != 1 or not row_pitch_served(open_chunk.stride(0), size) or open_chunk.data_ptr() % 16 or open_chunk.storage_offset() % 16:
