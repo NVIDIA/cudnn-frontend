@@ -2752,8 +2752,9 @@ def test_dsl_sm100_thd_standalone_adjacent_v_tail(pack_gqa):
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103), reason="SM100 D128 multi-Q")
 @pytest.mark.parametrize("pack_gqa", [False, True])
+@pytest.mark.parametrize("mask", ["none", "causal"])
 @torch_fork_set_rng(seed=1139)
-def test_dsl_sm100_thd_adjacent_v_tail(pack_gqa):
+def test_dsl_sm100_thd_adjacent_v_tail(pack_gqa, mask):
     """A masked probability of zero still propagates NaN from the next sequence in PV."""
     import cudnn
 
@@ -2763,13 +2764,73 @@ def test_dsl_sm100_thd_adjacent_v_tail(pack_gqa):
         dtype=torch.bfloat16,
         H_q=8,
         H_kv=2,
-        mask="none",
+        mask=mask,
         cu_lens=True,
         pack_gqa=pack_gqa,
         capture=True,
         knob_overrides={cudnn.knob_type.TILE_CGA_M: 2, cudnn.knob_type.SCHED_POLICY: 1},
         poison_unused_v=True,
     )
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="SM100 D128 multi-Q")
+@pytest.mark.parametrize("pack_gqa,one_row", [(False, False), (True, False), (False, True), (True, True)])
+@torch_fork_set_rng(seed=1138)
+def test_dsl_sm100_thd_final_p1_reuse_under_mma_skew(monkeypatch, pack_gqa, one_row):
+    """Exercise the last alias handoff with the previous P1 read still in flight."""
+    _run_thd_skew_case(monkeypatch, pack_gqa, one_row, "_DEBUG_MMA_P1_DELAY_US", copies=1)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="SM100 D128 multi-Q")
+@pytest.mark.parametrize("pack_gqa,one_row", [(False, False), (True, False), (False, True), (True, True)])
+@torch_fork_set_rng(seed=1138)
+def test_dsl_sm100_thd_output_reuse_under_store_skew(monkeypatch, pack_gqa, one_row):
+    """Delay the output read across consecutive partial and empty tiles."""
+    # Use enough tiles for persistent CTAs to recycle the output slots.
+    _run_thd_skew_case(monkeypatch, pack_gqa, one_row, "_DEBUG_O_READ_US", copies=10)
+
+
+def _run_thd_skew_case(monkeypatch, pack_gqa, one_row, delay_attr, copies):
+    from pathlib import Path
+
+    import cudnn
+    from cudnn.sdpa.fwd import api_dsl
+
+    loader = api_dsl.load_template
+    seen = []
+    delay_us = 100
+
+    def skewed(path, params, tag="template", extra_key=None):
+        if not Path(path).as_posix().endswith("sm100/d128_f16_multi_q/kernel.py"):
+            return loader(path, params, tag=tag, extra_key=extra_key)
+        # Isolate the skewed module and its compiled plans from normal execution.
+        mod = loader(path, params, tag=tag, extra_key=(extra_key, delay_attr, delay_us))
+        monkeypatch.setattr(mod, delay_attr, delay_us)
+        seen.append(mod._INTERLEAVE_Q if delay_attr == "_DEBUG_O_READ_US" else mod._XP)
+        return mod
+
+    monkeypatch.setattr(api_dsl, "load_template", skewed)
+    # In the last cluster either the second group is empty or only its first
+    # row of tokens is live. The other CTA still owes every barrier arrival.
+    group_tokens = 64 if pack_gqa else 256
+    lengths = [512, 513, 257, 128, 511]
+    if one_row:
+        lengths = [2 * group_tokens, 3 * group_tokens + 1, group_tokens + 1, group_tokens, 2 * group_tokens - 1]
+    _run_thd_stats_case(
+        seq_lens_q=lengths * copies,
+        seq_lens_kv=[256, 385, 0, 128, 257] * copies,
+        dtype=torch.bfloat16,
+        H_q=8,
+        H_kv=2,
+        mask="none",
+        cu_lens=True,
+        pack_gqa=pack_gqa,
+        capture=True,
+        knob_overrides={cudnn.knob_type.TILE_CGA_M: 2, cudnn.knob_type.SCHED_POLICY: 1},
+    )
+    assert seen and all(seen), seen
 
 
 @pytest.mark.L0
