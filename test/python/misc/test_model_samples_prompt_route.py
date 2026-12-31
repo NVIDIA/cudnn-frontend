@@ -221,13 +221,15 @@ def _the_copies_of_the_route(monkeypatch):
             held.append(full.memory_bytes(1, 600, **session._kept(), **session._paged()))
         return (held[0] - held[1]) / (1 << 30)
 
-    counted = {(stack, cc): more(stack, cc) for stack in ("native", "fe-entries", "fe-cublas") for cc in classes}
-    assert all(counted[stack, (10, 3)] == counted[stack, (10, 7)] for stack in ("native", "fe-entries")), "one figure for the two classes named together"
+    counted = {(stack, cc): more(stack, cc) for stack in ("native", "fe-entries", "fe-cublas") for cc in (*classes, (10, 1))}
+    for stack in ("native", "fe-entries"):
+        assert counted[stack, (10, 0)] == counted[stack, (10, 7)], "one figure for the two classes the rows of a pass name"
+        for cc in ((10, 3), (10, 1)):  # a class they do not name: every block of a pass on its chain
+            assert counted[stack, (10, 0)] < counted[stack, cc], "fewer where more blocks of a pass have rows"
     assert not any(counted["fe-cublas", cc] for cc in classes), "the stack that holds a copy of every weight keeps none more"
-    assert all(counted[stack, (10, 0)] < counted[stack, (10, 3)] for stack in ("native", "fe-entries")), "fewer where more blocks of a pass have rows"
     native, entries = (tuple(round(counted[stack, cc]) for cc in ((10, 0), (10, 3))) for stack in ("native", "fe-entries"))
     return (
-        f"with the 27B checkpoint about {native[0]} GiB more on the stack native on compute capability 10.0 and about {native[1]} GiB on 10.3 and 10.7",
+        f"with the 27B checkpoint about {native[0]} GiB more on the stack native on compute capability 10.0 and 10.7 and about {native[1]} GiB on 10.3",
         f"on the stack fe-entries about {entries[0]} GiB and about {entries[1]} GiB",
         "none on the stack fe-cublas, which holds a copy of every weight",
     )
@@ -277,7 +279,7 @@ def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatc
     for sentence in (
         "decode-step (default): one decode step per prompt token.",
         "prompt-pass: prompt passes over chunks of every sequence, each block of a pass a reference chain but where a kernel row of the printed "
-        "table of a pass serves it, on compute capability 10.0 (which blocks: by the stack, the sequence count and the rows of the pass): the "
+        "table of a pass serves it, on compute capability 10.0 and 10.7 (which blocks: by the stack, the sequence count and the rows of the pass): the "
         "route states no speed",
         "its tokens can differ from the default route's on a provider stack",
         "the run holds its passes against decode steps of the reference stack in its last line (--pass-check-tokens)",

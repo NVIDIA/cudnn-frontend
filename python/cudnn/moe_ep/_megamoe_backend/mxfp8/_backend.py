@@ -11,6 +11,7 @@ from dataclasses import replace
 
 import torch
 
+from ..._backend import _note_cleanup_error
 from ..._config import ResolvedMoeEpConfig
 from ..._contracts import BackendUnavailableError, _ForwardCall, gather_training_preflight, training_preflight
 from ..._types import MoeFormat
@@ -59,6 +60,7 @@ class Mxfp8Backend:
         self._device_work_may_be_pending = False
         self.inference_launch_ready = config.topology.ep_size == 1
         self._training_state = None
+        self._failed_training_state = None
         self._lock = threading.RLock()
 
     @property
@@ -112,27 +114,23 @@ class Mxfp8Backend:
             },
         }
 
-    def _ensure_prepared_kernel(self) -> PreparedMxfp8Kernel:
-        if self._prepared_kernel is None:
-            try:
-                architecture, launch_cluster_count = self._ensure_prepare_context()
-                inference_architecture_for(architecture, batch_invariant=self.resolved_config.public_config.batch_invariant)
-                kernel_config = Mxfp8KernelConfig.for_inference(
-                    self.resolved_config,
-                    launch_cluster_count=launch_cluster_count,
-                    mixed_cga_launch=self._mixed_cga_launch_for(self.resolved_config.public_config.inference_tuning),
-                )
-                self._prepared_kernel = prepare_kernel(
-                    self.resolved_config,
-                    kernel_config,
-                    self.device,
-                    architecture=architecture,
-                )
-            except (ImportError, OSError) as exc:
-                raise BackendUnavailableError(
-                    "MoeEp MXFP8 backend requires the 'cutedsl' and 'comm' " "optional dependencies and their shared libraries"
-                ) from exc
-        return self._prepared_kernel
+    def _prepare_inference_kernel(self) -> PreparedMxfp8Kernel:
+        try:
+            architecture, launch_cluster_count = self._ensure_prepare_context()
+            inference_architecture_for(architecture, batch_invariant=self.resolved_config.public_config.batch_invariant)
+            kernel_config = Mxfp8KernelConfig.for_inference(
+                self.resolved_config,
+                launch_cluster_count=launch_cluster_count,
+                mixed_cga_launch=self._mixed_cga_launch_for(self.resolved_config.public_config.inference_tuning),
+            )
+            return prepare_kernel(
+                self.resolved_config,
+                kernel_config,
+                self.device,
+                architecture=architecture,
+            )
+        except (ImportError, OSError) as exc:
+            raise BackendUnavailableError("MoeEp MXFP8 backend requires the 'cutedsl' and 'comm' " "optional dependencies and their shared libraries") from exc
 
     def _inference_signature(self, prepared: PreparedMxfp8Kernel) -> tuple:
         public = self.resolved_config.public_config
@@ -145,7 +143,7 @@ class Mxfp8Backend:
             public.data_path.operand_format.value,
             prepared.config.combine_format,
             capacity.physical_recv_pool_rows,
-            capacity.inference_logical_route_capacity,
+            capacity.raw_route_count,
             capacity.inference_sf_pool_rows,
             prepared.config.token_padding_block,
             prepared.config.sf_padding_block,
@@ -164,12 +162,12 @@ class Mxfp8Backend:
         # Other formats also use this exchange, even if preparation fails.
         resources = signature = error = None
         try:
-            prepared = self._ensure_prepared_kernel()
+            prepared = self._prepare_inference_kernel()
             resources = _InferenceRuntimeWorkspaceOwner(self.resolved_config, self.device, prepared.workspace_requirements)
             if self.resolved_config.topology.ep_size > 1:
                 stream.synchronize()
                 signature = self._inference_signature(prepared)
-        except Exception as exc:
+        except BaseException as exc:
             error = exc
         rank_signatures = gather_training_preflight(self.resolved_config, signature, device=self.device, stage="MXFP8 forward configuration", error=error)
         if any(item != rank_signatures[0] for item in rank_signatures[1:]):
@@ -180,12 +178,13 @@ class Mxfp8Backend:
                 f"{rank_signatures}"
             )
         assert resources is not None
+        self._prepared_kernel = prepared
         self._inference_resources = resources
 
     def forward(self, request: _ForwardCall):
         with self._lock:
-            if self._closed:
-                raise RuntimeError("MoeEp MXFP8 backend is closed")
+            if self._closed or self._failed_training_state is not None:
+                raise RuntimeError("MoeEp MXFP8 backend is closed or requires teardown")
             if request.device != self.device:
                 raise ValueError(f"MoeEp MXFP8 backend is bound to {self.device}, " f"got {request.device}")
 
@@ -278,10 +277,12 @@ class Mxfp8Backend:
                 self._warmed_up = True
                 return output
 
-    def prepare_training(self, *, enable_combine_wgrad: bool = False):
+    def prepare_training(self, *, enable_combine_wgrad: bool = False, enable_shared_expert: bool = False):
         """Allocate private instance state for stateless training calls."""
 
         with self._lock:
+            if self._failed_training_state is not None:
+                raise RuntimeError("MoeEp training initialization failed; close the instance")
             state = None
             try:
                 with training_preflight(self.resolved_config, device=self.device, stage="prepare_training local state"):
@@ -295,84 +296,107 @@ class Mxfp8Backend:
                         from ._combine_wgrad_compile import validate_combine_wgrad
 
                         validate_combine_wgrad(self.resolved_config, torch.cuda.get_device_capability(self.device))
-                    architecture, launch_cluster_count = self._ensure_prepare_context()
-                    forward_tuning = self.resolved_config.public_config.training_forward_tuning
-                    # Before the mixed-CGA occupancy query and any allocation, so every rank declines alike.
-                    kernel_architecture = architecture_for(architecture, batch_invariant=self.resolved_config.public_config.batch_invariant)
-                    kernel_architecture.validate_forward_tuning(
-                        "training_forward_tuning",
-                        forward_tuning,
-                        self.resolved_config.public_config.data_path.combine_format,
-                    )
-                    kernel_architecture.validate_backward_tuning(self.resolved_config.public_config.training_backward_tuning)
-                    forward_kernel_config = Mxfp8KernelConfig.for_training_forward(
-                        self.resolved_config,
-                        launch_cluster_count=launch_cluster_count,
-                        mixed_cga_launch=self._mixed_cga_launch_for(forward_tuning),
-                    )
-                    backward_kernel_config = Mxfp8KernelConfig.for_training_backward(
-                        self.resolved_config,
-                        launch_cluster_count=launch_cluster_count,
-                    )
-                    if enable_combine_wgrad:
-                        backward_kernel_config = replace(backward_kernel_config, token_back_mode=None)
-                    forward = prepare_kernel(
-                        self.resolved_config,
-                        forward_kernel_config,
-                        self.device,
-                        architecture=architecture,
-                    )
-                    backward = prepare_backward_kernel(
-                        self.resolved_config,
-                        backward_kernel_config,
-                        self.device,
-                        architecture=architecture,
-                    )
-                    from ._training_resources import _Mxfp8TrainingState
-                    from ._wgrad_compile import prepare_wgrad, wgrad_unavailable_reason
+                    if enable_shared_expert:
+                        from ._shared_forward import prepare_shared_forward
 
-                    # WGrad is optional: on an architecture without a WGrad kernel or
-                    # without a DSL that has Rubin TMA overrides, forward/backward still
-                    # prepare and training_wgrad reports why.
-                    wgrad = None
-                    combine = combine_callable = None
-                    if enable_combine_wgrad:
-                        from ._combine_wgrad_compile import compile_combine_wgrad_or_get, prepare_combine_wgrad
+                        forward = prepare_shared_forward(self.resolved_config, self.device)
+                        from ._training_resources import _Mxfp8TrainingState
 
-                        combine = prepare_combine_wgrad(backward)
-                        combine_callable = compile_combine_wgrad_or_get(combine)
-                        wgrad_reason = "standalone training_wgrad is unavailable for a fused training instance"
-                    elif forward_kernel_config.operand_format is MoeFormat.MXFP8_E5M2:
-                        wgrad_reason = "MoeEp training WGrad requires MXFP8 E4M3 operands"
+                        state = _Mxfp8TrainingState(self.resolved_config, self.device, forward, None)
                     else:
-                        wgrad_reason = wgrad_unavailable_reason(kernel_architecture)
-                    if wgrad_reason is None:
-                        wgrad = prepare_wgrad(
+                        forward_tuning = self.resolved_config.public_config.training_forward_tuning
+                        if forward_tuning.shared_expert_token_back_warps is not None:
+                            raise ValueError("shared_expert_token_back_warps requires enable_shared_expert=True")
+                        architecture, launch_cluster_count = self._ensure_prepare_context()
+                        # Before the mixed-CGA occupancy query and any allocation, so every rank declines alike.
+                        kernel_architecture = architecture_for(architecture, batch_invariant=self.resolved_config.public_config.batch_invariant)
+                        kernel_architecture.validate_forward_tuning(
+                            "training_forward_tuning",
+                            forward_tuning,
+                            self.resolved_config.public_config.data_path.combine_format,
+                        )
+                        kernel_architecture.validate_backward_tuning(self.resolved_config.public_config.training_backward_tuning)
+                        forward_kernel_config = Mxfp8KernelConfig.for_training_forward(
                             self.resolved_config,
-                            pool_rows=backward.pool_token_capacity,
-                            token_padding=backward_kernel_config.token_padding_block,
-                            sf_padding=backward_kernel_config.sf_padding_block,
-                            device=self.device,
+                            launch_cluster_count=launch_cluster_count,
+                            mixed_cga_launch=self._mixed_cga_launch_for(forward_tuning),
+                        )
+                        backward_kernel_config = Mxfp8KernelConfig.for_training_backward(
+                            self.resolved_config,
+                            launch_cluster_count=launch_cluster_count,
+                        )
+                        if enable_combine_wgrad:
+                            backward_kernel_config = replace(backward_kernel_config, token_back_mode=None)
+                        forward = prepare_kernel(
+                            self.resolved_config,
+                            forward_kernel_config,
+                            self.device,
                             architecture=architecture,
                         )
-                    state = _Mxfp8TrainingState(
-                        self.resolved_config,
-                        self.device,
-                        forward,
-                        backward,
-                        wgrad=wgrad,
-                        wgrad_unavailable_reason=wgrad_reason,
-                        combine=combine,
-                        combine_callable=combine_callable,
-                    )
-                    if combine is not None:
-                        state.public_requirements()
-                assert state is not None
+                        backward = prepare_backward_kernel(
+                            self.resolved_config,
+                            backward_kernel_config,
+                            self.device,
+                            architecture=architecture,
+                        )
+                        from ._training_resources import _Mxfp8TrainingState
+                        from ._wgrad_compile import prepare_wgrad, wgrad_unavailable_reason
+
+                        # WGrad is optional: on an architecture without a WGrad kernel or
+                        # without a DSL that has Rubin TMA overrides, forward/backward still
+                        # prepare and training_wgrad reports why.
+                        wgrad = None
+                        standalone = None
+                        if backward_kernel_config.dgrad_optimization == "sm_specialized" and not enable_combine_wgrad:
+                            from ._standalone_combine import prepare_standalone
+
+                            standalone = prepare_standalone(backward)
+                        combine = combine_callable = None
+                        if enable_combine_wgrad:
+                            from ._combine_wgrad_compile import compile_combine_wgrad_or_get, prepare_combine_wgrad
+
+                            combine = prepare_combine_wgrad(backward)
+                            combine_callable = compile_combine_wgrad_or_get(combine)
+                            wgrad_reason = "standalone training_wgrad is unavailable for a fused training instance"
+                        elif forward_kernel_config.operand_format is MoeFormat.MXFP8_E5M2:
+                            wgrad_reason = "MoeEp training WGrad requires MXFP8 E4M3 operands"
+                        else:
+                            wgrad_reason = wgrad_unavailable_reason(kernel_architecture)
+                        if wgrad_reason is None:
+                            wgrad = prepare_wgrad(
+                                self.resolved_config,
+                                pool_rows=backward.pool_token_capacity,
+                                token_padding=backward_kernel_config.token_padding_block,
+                                sf_padding=backward_kernel_config.sf_padding_block,
+                                device=self.device,
+                                architecture=architecture,
+                            )
+                        state = _Mxfp8TrainingState(
+                            self.resolved_config,
+                            self.device,
+                            forward,
+                            backward,
+                            wgrad=wgrad,
+                            wgrad_unavailable_reason=wgrad_reason,
+                            combine=combine,
+                            combine_callable=combine_callable,
+                            standalone=standalone,
+                        )
+                    state.public_requirements()
+            except BaseException as primary:
+                if state is not None:
+                    try:
+                        state.close()
+                    except Exception as exc:
+                        self._failed_training_state = state
+                        _note_cleanup_error(primary, exc)
+                raise
+            assert state is not None
+            try:
                 state.prepare()
             except BaseException:
-                if state is not None:
-                    with contextlib.suppress(Exception):
-                        state.close()
+                if state.requires_teardown:
+                    self._failed_training_state = state
                 raise
             self._training_state = state
             return state
@@ -386,6 +410,9 @@ class Mxfp8Backend:
                     raise RuntimeError("MoeEp MXFP8 backend cannot be closed during " "CUDA graph capture")
                 if self._inference_resources is not None or self._training_state is not None:
                     torch.cuda.synchronize(self.device)
+                if self._failed_training_state is not None:
+                    self._failed_training_state.close()
+                    self._failed_training_state = None
                 self._adapter.close()
                 self._captured_weights.clear()
                 if self._training_state is not None:

@@ -763,6 +763,23 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
         source = self._source
         coord = worker.cta_coord_in_preferred_cluster
         resolved = Boolean(False)
+        if cutlass.const_expr(self.shared_fc2_position == "mid"):
+            if source >= Int32(1):
+                stage = self._shared_stage
+                next_id = Int32(0)
+                if cutlass.const_expr(not self.shared_ids_atomic):
+                    next_id = self._shared_next
+                if cutlass.const_expr(self.shared_die_split):
+                    if stage < Int32(_DIE_SHARED_DONE):
+                        work_tile, stage, worker = self._next_die_shared_tile(worker, stage, _DIE_SHARED_DONE)
+                else:
+                    if stage == Int32(_SHARED_FC2):
+                        work_tile, stage, next_id, worker = self._claim_shared_tile(worker, stage, next_id, 1)
+                self._shared_stage = stage
+                if cutlass.const_expr(not self.shared_ids_atomic):
+                    self._shared_next = next_id
+                if work_tile.is_valid_tile:
+                    resolved = Boolean(True)
         while not resolved:
             if source >= Int32(len(self.sources)):
                 work_tile = make_fc12_done_tile(True)  # the only Done: every source returned past-the-end
@@ -800,7 +817,7 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
                             mapping = reset_phase_interleaved_cursors_for_owner(
                                 mapping, Int32(1) - Int32(mapping.owner_index)
                             )
-        if cutlass.const_expr(self.shared_fc2_position == "tail"):
+        if cutlass.const_expr(self.shared_fc2_position in ("tail", "mid")):
             # Every routed source is exhausted: the shared FC2 units end the launch.
             stage = self._shared_stage
             next_id = Int32(0)  # used by grid-stride shared ids only

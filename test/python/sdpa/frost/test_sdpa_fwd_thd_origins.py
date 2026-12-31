@@ -404,14 +404,14 @@ def test_independent_thd_origins_rebind_and_capture(
             captured.reset()
 
 
-@pytest.mark.parametrize("dim", [pytest.param(128, marks=pytest.mark.L0), pytest.param(256, marks=pytest.mark.L1)])
+@pytest.mark.L0
+@pytest.mark.parametrize("dim", [128, 256])
 def test_compact_thd_origins_use_single_load_maps(dim):
-    """Offsets equal to the compact prefixes publish one map per load port.
+    """D128 bounds V by sequence even when all offsets are compact.
 
-    A sequence votes with its Q/O/Stats origins when it has query rows and
-    with its K/V origins when it has keys; other offsets are ignored. A gap
-    in any bound port switches that launch back to sequence-local maps, also
-    on graph replay.
+    D256 shares load maps only when each occupied port follows its compact
+    prefix. A gap in any such port selects sequence-local maps on that launch,
+    including graph replay.
     """
     import inspect
 
@@ -553,12 +553,23 @@ def test_compact_thd_origins_use_single_load_maps(dim):
         assert single_maps() == expect_single
 
     lengths, keyless, queryless = ([129, 0, 65, 33], [147, 0, 92, 50]), ([97, 0, 49, 17], [101, 0, 76, 0]), ([129, 0, 65, 33], [147, 83, 92, 50])
-    # Compact prefixes in every port: single load maps.
-    run(fill(*lengths), 1)
+    compact_single = int(dim == 256)
+
+    def poisoned_neighbor():
+        # The first partial V tile can reach a compact neighbor with keys but no queries.
+        ql, kl, origins = fill(*queryless)
+        start = origins["v"][1]
+        flat(values["v"])[start : start + kl[1]].fill_(float("nan"))
+        return ql, kl, origins
+
+    if dim == 128:
+        run(poisoned_neighbor(), 0)
+
+    run(fill(*lengths), compact_single)
     # A sequence without query rows or keys does not vote, whatever its offsets say.
-    run(fill(*lengths, elsewhere=[(name, 1) for name in ports]), 1)
+    run(fill(*lengths, elsewhere=[(name, 1) for name in ports]), compact_single)
     # A keyless sequence does not vote with its K/V offsets.
-    run(fill(*keyless, elsewhere=[("k", 3), ("v", 3)]), 1)
+    run(fill(*keyless, elsewhere=[("k", 3), ("v", 3)]), compact_single)
     # A sequence with keys but no query rows votes with its K/V offsets: its
     # rows sit inside the packed KV prefix that its predecessor's tail reads.
     run(fill(*queryless, elsewhere=[("k", 1), ("v", 1)]), 0)
@@ -572,10 +583,12 @@ def test_compact_thd_origins_use_single_load_maps(dim):
         with torch.cuda.graph(captured):
             graph.execute(pack, workspace)
         # Replay reads the offsets of each launch: compact, every gap, keys without queries elsewhere, compact.
-        run(fill(*lengths), 1, replay=captured)
+        run(fill(*lengths), compact_single, replay=captured)
+        if dim == 128:
+            run(poisoned_neighbor(), 0, replay=captured)
         for shifts in gaps:
             run(fill(*lengths, shifts=shifts), 0, replay=captured)
         run(fill(*queryless, elsewhere=[("k", 1), ("v", 1)]), 0, replay=captured)
-        run(fill(*keyless), 1, replay=captured)
+        run(fill(*keyless), compact_single, replay=captured)
     finally:
         captured.reset()

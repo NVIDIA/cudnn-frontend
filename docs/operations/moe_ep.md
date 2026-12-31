@@ -1,6 +1,6 @@
 # Mixture of Experts with Expert Parallelism
 
-The MoeEP operation fuses token routing, expert SwiGLU computation, and
+The MoeEP operation fuses token routing, expert computation, and
 expert-parallel communication. Global experts are sharded contiguously across
 the ranks of an expert-parallel process group.
 
@@ -34,8 +34,9 @@ requires at runtime.
 ## Operation
 
 Let $x_t \in \mathbb{R}^{H}$ be token $t$, $e_{t,k}$ its $k$-th
-selected global expert, and $p_{t,k}$ the corresponding routing weight. For
-each valid route, split the FC1 result into gate and up projections:
+selected global expert, and $p_{t,k}$ the corresponding routing weight.
+By default, each expert splits the FC1 result into gate and up projections.
+For a single projection, see [BF16 pointwise experts](#bf16-pointwise-experts).
 
 $$
 \left[g_{t,k}, u_{t,k}\right]
@@ -167,8 +168,10 @@ dgrad configurations:
 The tuned defaults of `"rolling"` and `"ds3_ep4_pattern"` depend on the
 architecture:
 
-- On Rubin SM107 both use M16 traversal and scaled FP8 conversion and require
-  compiling for `sm_107a`, which is the default when `CUTE_DSL_ARCH` is unset.
+- On Rubin SM107 both use M16 traversal for supported shapes. Compile for
+  `sm_107a`, the default when `CUTE_DSL_ARCH` is unset. On this target all
+  three profiles use scaled FP8 conversion with E8M0 scales, including
+  `"baseline"`. This can change rounding relative to earlier releases.
 - On Blackwell SM100 both keep the portable FP8 conversion and `"rolling"`
   keeps M1 traversal. `"ds3_ep4_pattern"` requires the qualified DS3 EP4
   workload with `combine_format="mxfp8"`. For other workloads,
@@ -330,9 +333,12 @@ with MoeEp(w4a16) as op:
     output = op(x_bf16, fc1_nvfp4, fc2_nvfp4, topk_idx, topk_weights)
 ```
 
-All rows use BF16 combine and output. The size columns give the required
+All rows use BF16 combine. Output defaults to BF16. Only
+[BF16 pointwise experts](#bf16-pointwise-experts) also support FP32 output.
+The size columns give the required
 multiples of `hidden_size` and `intermediate_size`. Unless indicated, these
-formats run on SM100, SM103 and SM107. Use equal contiguous expert shards,
+formats run on SM100, SM103 and SM107. SM107 requires a CuTe DSL CUDA
+compiler of at least 13.4. Use equal contiguous expert shards,
 `1 <= top_k <= min(32, num_experts)` and `1 <= max_tokens_per_rank <= 65536`.
 The routing metadata supports at most 256 ranks.
 
@@ -432,7 +438,8 @@ count. Incompatible forward configurations raise an error.
 ### BF16 rollout and training forward
 
 Use the same BF16 weights for both calls. The main output matches bit for
-bit for fixed token inputs, routing, weights, clamp, top-k placement,
+bit for fixed token inputs, ordered routes, weights, activation function,
+clamp, top-k placement, output format,
 architecture and EP topology. Save the auxiliary outputs in caller-owned
 buffers sized by `prepare_training`.
 
@@ -466,10 +473,44 @@ with MoeEp(bf16_config) as op:
 ```
 
 `fc1_a` stores dispatched BF16 activations. `fc1_preact` stores the raw
-FC1 outputs in alternating 16-column gate and up strips. Both use padded
+FC1 outputs, with alternating 16-column gate and up strips for gated experts. Both use padded
 local expert segments. Leave all other auxiliary fields unset. BF16
 supports forward only. Backward, WGrad, native packing, discrete weights
 and explicit autotuning require MXFP8.
+
+#### BF16 pointwise experts
+
+For a single FC1 projection, replace the data path in the BF16 example
+above and supply `fc1` of shape `(E_local, H, I)`. Keep `fc2` of shape
+`(E_local, I, H)`. Use the default `fc1_weight_layout` and leave
+`gate_up_clamp` unset. The kernel reads the projection without interleaving.
+
+```python
+pointwise_config = replace(
+    bf16_config,
+    data_path=MoeEpDataPathConfig(
+        operand_format=MoeFormat.BF16,
+        act_func="tanh_clamp_srelu_act",
+        tanh_clamp_scale=16.0,
+        output_format=MoeFormat.FP32,
+    ),
+)
+```
+
+The kernel rounds the FC1 result to BF16. Training saves that value in
+`fc1_preact` with one column per intermediate feature. Choose `act_func`
+to control how the kernel transforms this value before scoring.
+
+| `act_func` | Transform |
+| --- | --- |
+| `"identity"` | Pass the FC1 result through unchanged. |
+| `"srelu"` | Square the positive part in FP32 and round to BF16. |
+| `"tanh_clamp_srelu_act"` | Compute `s * tanh(x / s)` in FP32, round to BF16, then apply squared ReLU as above. Only this option takes `tanh_clamp_scale=s`, a required positive finite FP32 value. |
+
+All three require `apply_topk_in_fc1=True`. The kernel multiplies the
+activation by the FP32 routing weight and rounds to BF16 before FC2.
+It sums the BF16 route results in FP32 in the original top-k slot order.
+`output_format=MoeFormat.FP32` keeps that sum. The default rounds it to BF16.
 
 ### Routing contract
 
@@ -510,11 +551,11 @@ expert-weight tensors:
 ```python
 output = op(
     activation,       # (T, H)
-    fc1_weight,       # (E_local, H, 2I)
+    fc1_weight,       # (E_local, H, 2I) gated or (E_local, H, I) pointwise
     fc2_weight,       # (E_local, I, H)
     topk_idx,         # (T, K), global expert IDs in [0, E)
     topk_weights,     # (T, K)
-)                     # (T, H), BF16
+)                     # (T, H), BF16 by default
 ```
 
 For inference CUDA Graph capture, call `op.warmup(...)` with the exact
@@ -626,6 +667,15 @@ the instance; quantize directly into the input pairs and bind the returned outpu
 tensors in the public output bundles. The caller allocates the remaining
 entries of the requirements mapping. cuDNN validates exact shape, stride,
 dtype, alignment, device, and non-aliasing before launch.
+
+Reserve both symmetric input buffers for the corresponding phase. For
+in-place MXFP8 input, use the data and scale views together, starting at
+their original addresses and preserving the padded scale row stride.
+Otherwise supply both from external storage. Even with external inputs,
+the operation stages data into these buffers. Do not reuse either region
+for routing tensors, weight data or scales, saved tensors, or destinations.
+This restriction applies to ordinary and shared forward, backward, and
+Combine–WGrad in both strict and trusted mode.
 
 `device=None` binds the current CUDA device. An explicit CUDA device takes
 precedence. Every later training tensor must use the bound device.
@@ -887,10 +937,50 @@ buffer addresses and token count during replay.
 
 Fused training requires Rubin SM107, MXFP8 E4M3 operands, a CuTe DSL CUDA compiler version 13.4 or
 later with Rubin TMA overrides, contiguous native weights, and
-`drop_on_overflow=False`. Use up to eight EP ranks within one NVLink domain.
+`drop_on_overflow=False`. All EP ranks must have direct peer access within
+one NVLink domain, which can span multiple hosts. The fused path uses
+the EP group's actual size and shares the backend's routing and capacity limits.
 Hidden and intermediate sizes must be multiples of 512. Use `baseline + off`
-or `rolling + rank` backward tuning with the default `token_back_mode`.
+or `rolling + rank`, or the experimental Rubin SM preset with off or rank and the default `token_back_mode`.
+Tests with CuTe DSL 4.8.1 covered BF16 and MXFP8 combine at EP16
+(four hosts) and EP32 (eight hosts), with four GPUs per host.
+The EP32 tests used rank deduplication with either rolling or SM dispatch.
+Larger groups remain unverified for fused training.
 Prepare a separate instance for the standalone training path.
+
+### Experimental Rubin SM dispatch
+
+Rubin tests covered ordinary and fused SM dispatch at EP1, EP2, EP4, EP8,
+EP16 and EP32. The EP32 tests used rank deduplication.
+Warp dispatch remains the default.
+To request SM dispatch explicitly, set the backward tuning on every EP rank.
+
+```python
+from dataclasses import replace
+from cudnn import MoeEp, MoeEpTuningConfig
+
+tuning = MoeEpTuningConfig(dgrad_optimization="sm_specialized", input_dedup_mode="rank")
+op = MoeEp(replace(config, training_backward_tuning=tuning))
+contracts = op.prepare_training()
+```
+
+Ordinary backward uses two extra launches to push rows and reduce them into
+dx. It still returns dx, router gradients and operands for optional independent
+WGrad. Use a separate instance with `prepare_training(enable_combine_wgrad=True)`
+for the fused consumer.
+
+Both SM paths require a full padded training receive pool, even with input
+deduplication off. Ordinary backward still requires the full pool when
+`drop_on_overflow=True`. Fused Combine–WGrad requires `drop_on_overflow=False`
+regardless of pool size. Leave `physical_recv_pool_rows=None` for automatic
+sizing. An undersized explicit pool raises `ValueError`. Ordinary SM also reserves a
+symmetric landing buffer of max tokens per rank times top-k times packed row bytes.
+
+Leave token-back and flag batches at their defaults. For N resident dgrad
+clusters (N >= 2), optional `dfc2_role_clusters` defaults to N // 2. Explicit
+values outside ceil(N / 3) through N - 1 are rejected. Leave `group_hint`
+unset or select an allowed value equal to N. Backward autotuning rejects
+SM baselines and candidates. Blackwell does not offer this preset.
 
 ### Training WGrad
 
@@ -993,6 +1083,34 @@ clipped.
 - `MoeEp.close()` releases only private runtime resources and never clears or
   frees caller memory.
 
+### Training preparation failures
+
+For a multi-rank group, training preparation uses the EP process group's
+host store to confirm that each rank has finished initializing its
+symmetric memory. The store must support atomic `compare_set`. Keep the
+group's rendezvous service available during preparation and rollback.
+A rank that times out requests a group abort. If the abort wins, even
+late participants reject the attempt. A commit can win the race only
+after all ranks reported success for the same stage. The first decision
+applies to the entire group while the store is healthy. Forward, backward and graph replay do not use
+this exchange.
+
+After a coordinated local preparation error, correct the input and retry
+on every rank only if rollback succeeded and the group is healthy.
+This includes local errors rebuilding the agreed workspace layout before
+the training ABI check. If a training preparation collective itself fails,
+close the affected instance and recover the process group before preparing
+a new instance. A successful local release alone cannot establish that
+the group is usable. If stream synchronization, final status exchange or
+rollback fails, stop using the instance. Call `close()` in the same order on all participating
+ranks once teardown is safe. A failed close retains the resources still
+awaiting release. A later explicit close can retry that cleanup.
+
+If the store becomes unreachable, ranks may be unable to learn the same
+decision. Stop work across the group even if one rank returned successfully.
+Store, device or process-group failures may require application-level recovery.
+MoeEp does not destroy a caller-owned group or reset the device.
+
 ### Overflow
 
 Overflow is private per-launch state. Each forward and backward applies the
@@ -1020,6 +1138,97 @@ not cleared. Under dense, non-overflow routing every active
 `(token, top-k slot)` is completely overwritten before reduction. Rows in
 `[T, max_tokens_per_rank)` stay unspecified and must not be returned or
 consumed.
+
+### Shared-expert forward
+
+All ranks in a Rubin SM107 group call `prepare_training(enable_shared_expert=True)`
+with the same configuration. EP4 and EP32 require direct NVLink peer
+access across the entire group. EP4 ranks may span hosts. The default
+token-back configuration passed dual-output tests at EP4 on one host
+with four GPUs and on two hosts with two workers each, using both public
+CuTe DSL 4.8.1 and 4.9.0. EP32 was tested on eight hosts with four GPUs
+each using 4.8.1 only. These are tested placements.
+
+Use public CuTe DSL 4.8.1 or 4.9.0 with the CUDA 13 compiler and a
+mixed-CGA launch with fallback clusters. Give the persistent launch
+exclusive GPU access.
+Run one eager forward on every rank before CUDA Graph capture. This
+path requires MXFP8 E4M3 operands, BF16
+combine, contiguous native weights, `batch_invariant=False` and a hidden
+size divisible by 256. Do not enable Combine–WGrad on this instance.
+Each rank provides one shared expert with the same hidden
+and intermediate dimensions as its routed experts. Shared forward can be
+prepared independently of training backward. Backward and WGrad are
+unavailable on a shared-forward instance.
+
+The default uses eight token-back warps per communication CTA.
+Set `training_forward_tuning=MoeEpTuningConfig(shared_expert_token_back_warps=2)`
+or use `4` or `8` to select the count explicitly. All EP ranks must
+request the same warp setting, including whether it was specified. For
+forward, `input_dedup_mode="off"` and `None` are equivalent across ranks.
+Keep all other forward fields at their defaults.
+
+Pass raw output buffers, blocked scales and native weight tensors without
+the PyTorch negative view bit. The kernel binds their underlying storage.
+
+Pack the shared expert with the module-level `cudnn.moe_ep.pack_forward_weights`
+using single-expert source weights and staging. Use the regular per-instance
+packer for routed weights. Allocate the saved tensors and local BF16 output from the specifications
+returned by `prepare_training`. This example takes a prequantized MXFP8
+activation. Use the logical E8M0 scale columns only, excluding any transport
+padding. The rank-two blocked input uses 128-row tiles with groups of four
+scale columns. Its storage shape is `[round_up(T_max, 128), H / 32]`.
+The query returns shape, stride, dtype and byte alignment. The example
+explicitly packs the scales on the GPU. A producer that already writes
+these blocked bytes can supply its buffer directly.
+
+```python
+requirements = op.prepare_training(enable_shared_expert=True)
+buffers = op.training_symmetric_buffers()
+shape, stride, dtype, alignment = op.training_shared_activation_scale_spec()
+rows, cols = shape
+device = buffers["output"].device
+blocked = torch.empty_strided(shape, stride, dtype=dtype, device=device)
+assert blocked.data_ptr() % alignment == 0
+plain = torch.zeros(shape, dtype=torch.uint8, device=device)
+plain[:activation.scale.shape[0]].copy_(activation.scale.view(torch.uint8))
+tiles = blocked.view(torch.uint8).view(rows // 128, cols // 4, 32, 4, 4)
+tiles.permute(0, 3, 2, 1, 4).copy_(plain.view(rows // 128, 4, 32, cols // 4, 4))
+saved = {
+    name: torch.empty_strided(shape, stride, dtype=dtype, device=device)
+    for name, (shape, stride, dtype, _) in requirements.items()
+    if name != "output"
+}
+out = MoeEpTrainingForwardOutputs(output=buffers["output"], **saved)
+y = op.training_forward(
+    activation, topk_idx, topk_weights, weights=routed_weights,
+    shared_weights=shared_weights, shared_activation_scale=blocked, out=out,
+)
+shared = out.shared_output[:y.shape[0]]
+```
+
+The returned view `y` contains only the routed BF16 rows. The next call
+can overwrite it. The caller owns `out.shared_output`, which contains the
+unweighted local shared FC2 result. Its address must be 32-byte aligned
+for the shared FC2 stores. Only the first T rows are valid.
+To combine the branches explicitly, `torch.add(y, shared, out=y)` launches
+an extra GPU operation and overwrites the routed result.
+
+Supply matching blocked scales on every call, including zero-token ranks.
+For BF16 or FP32 inputs, the producer must match the MXFP8 quantization of
+the staged input. Prefer prequantized input when both layouts come from
+the same producer. Shape checks cannot verify the scale values or byte order.
+Update scales at the captured address whenever inputs change. Include any
+per-step scale packing and addition in end-to-end timings. Normal routed
+staging, routing, reduction and metadata operations still run.
+
+`shared_fc1_preact` stores BF16 preactivation.
+`shared_fc1_a` stores the E4M3 column-requantized input with unit token stride,
+and `shared_fc1_sfa` stores the associated E8M0 scales in blocked order.
+The caller owns these destinations and can use a separate bundle per
+microbatch. If routes are dropped on overflow, they contribute zero and the
+shared expert still processes each active local token. Warm each input shape
+before Graph capture and keep the capture's shapes and buffer addresses stable.
 
 ### CUDA Graph capture
 
@@ -1139,6 +1348,20 @@ The NVFP4 MegaMoE public entry points (`nvfp4_moe_ep_apply`, the
 `cudnn._api.api_info(...)` and emitting NVTX ranges when NVTX tracing is
 active).
 
+Select training by `compute_format`. NVFP4 weight storage in a rollout
+configuration does not select this training implementation. Do not combine
+NVFP4 training with Shared Expert inputs, SM-specialized dispatch or
+`enable_combine_wgrad`. Use inline WGrad in `training_backward` instead.
+All ranks must agree on the format and training switches before preparation.
+The physical pool must cover the padded routes in multiples of 256 rows.
+
+Pass format-specific `MoeEpTrainingForwardOutputs` fields by keyword.
+The first six fields are common. Positions 7–10 hold `saved_a`, `saved_sfa`,
+`route_slots` and `activation_norms`. Shared Expert callers must use the
+`shared_*` names for their additional outputs. Leave fields for other paths
+unset. Import the NVFP4 weight classes and `nvfp4_moe_ep_apply` from
+`cudnn.moe_ep` or through the lazy `cudnn` exports.
+
 When `MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, fc1_weight_layout=MoeEpFc1WeightLayout.GATE_THEN_UP, ...)`
 is prepared via `prepare_training(device=...)` on an SM100-family GPU (compute
 capability `10.x`, with CuTe DSL compiler ≥ CUDA 13.4 on SM107), the following
@@ -1245,9 +1468,9 @@ Inference uses:
 - `activation`: `(T, H)`;
 - `topk_idx`: `(T, K)`, Int32 or Int64, with every value in `[0, E)`;
 - `topk_weights`: `(T, K)`, floating point;
-- FC1 weights: `(E_local, H, 2I)`;
+- FC1 weights: `(E_local, H, 2I)` for gated experts or `(E_local, H, I)` for BF16 pointwise experts;
 - FC2 weights: `(E_local, I, H)`;
-- output: `(T, H)`, BF16.
+- output: `(T, H)`, BF16 by default or FP32 for BF16 pointwise experts.
 
 All inference tensors must reside on one device, and the local token count must
 satisfy `T <= max_tokens_per_rank`.
@@ -1304,15 +1527,20 @@ capacity = (active + (raw - active) // token_padding_size) * token_padding_size
 `raw` above is the unbounded raw-route limit; the padded capacity is
 deliberately not the same as rounding that route count once.
 
-An explicit capacity `P` must satisfy `P % 128 == 0`. For each operation
-padding policy, the frontend resolves the largest logical route limit `L`
-bounded by `raw` whose worst-case padded requirement is at most `P`. The
-kernel receives `L` and exact `P` independently, so overprovisioned tail rows
-remain part of the strict tensor/workspace ABI without becoming work items.
-Because `L` is conservative, a favorable expert distribution that would in
-fact fit in `P` can still be refused. On
-overflow the launch may raise or drop work according to `drop_on_overflow`,
-and its numerical outputs are not guaranteed usable.
+An explicit capacity `P` must satisfy `P % 128 == 0`. The pool retains
+exactly `P` rows. Each operation can use `C = (P // block) * block` rows,
+where `block` is 128 for training and `token_padding_size` for inference.
+The pool must hold at least one such block. Token and scale-factor padding
+sizes must divide one another.
+
+For each destination rank, round each expert's actual route count up to
+`block` and sum the results. A sum above `C` causes overflow. Earlier
+versions could reject a distribution that fits because they applied a
+conservative logical limit. For example, four experts with 128 routes each
+fit in 512 rows at block size 128. Counts of 129, 127, 128 and 128 require
+640 rows. The existing `drop_on_overflow` policy applies to the whole group.
+Batch invariance and rank input deduplication still require a pool that can
+hold the worst-case distribution.
 
 For the qualified DS3 workload, the backward kernel requires the exact
 logical route limit

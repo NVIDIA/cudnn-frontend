@@ -6,6 +6,9 @@
 `frost_conv_fprop` serves rank-5 SM100 dense/block-scale convolution. `conv_depthwise`
 adds plain 2D depthwise convolution in slot 1 of the same engine family.
 `conv_small_dense` adds small-spatial dense 2D convolution in opt-in slot 2.
+
+
+`conv_low_channel` adds low-channel 2D convolution in opt-in slot 3 (20803).
 Enable available engines with `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`.
 
 Dense convolution needs 16-byte channel rows: C must be a multiple of 8 for
@@ -176,6 +179,80 @@ All accumulate in FP32. Reuse variants expose `TILE_ROWS`, `TILE_COLS`,
 `ARRAY_SIZE_PER_THREAD`. Explicit replay supplies every axis. The fast
 configuration `(rows=8, columns=2, threads=64, vector=4)` is always excluded.
 
+## Low-channel support and measurement
+
+`conv_low_channel` serves fixed rank-4, groups-one 2D cross-correlation with
+compact channels-last FP16 or BF16 X, W and Y and FP32 accumulation. Its
+support envelope is N=1..512, H/W=32..1024, Ci=1..32, even Co=4..64,
+square 3x3 or 7x7 filters, equal spatial stride 1 or 2, dilation one, and
+symmetric spatial padding 0 or 1. Native configuration alignment, launch
+and indexing bounds further restrict admission. Targets are SM100/103/107;
+DSL and compiler checks run before importing or compiling a kernel.
+SM103 is unverified locally and always trails; native compile/execute evidence
+comes from the PR's FE GPU CI SM103 convolution lane. If that lane fails,
+SM103 admission must be removed before merge.
+
+Plain convolution, optional same-dtype channel bias, and optional ReLU are
+supported in that order. ReLU propagates NaNs. Padded input taps still multiply
+their weights, so a NaN or Inf weight produces NaN at those taps as in the
+reference convolution. Fused intermediates must be FP32. Residual addition,
+other activations, mixed storage dtypes and grouped convolution decline.
+The dynamic shape flag alone permits a plan specialized to the declared
+dimensions and strides. Graphs that enable shape overrides decline, and
+execution rejects shape or stride overrides. The family uses zero workspace and
+the common current-buffer and caller-stream execution contract above.
+
+Nine finite configurations across five kernel variants reuse public knob
+types. Get an offered engine/knob record with
+`graph.get_engine_and_knobs_at_index(index)` and replay it with
+`graph.create_execution_plan(engine_id, knobs)`; explicit records must supply
+the complete native configuration. Register-prefetch, register-window and
+tcgen05 unsigned-address modules lead measured regions; the scalar and
+row-padded register modules serve even output-channel tails not divisible by
+eight. Retired variant IDs are refused during explicit replay.
+
+For register MMA, `WARPS_M` and `WARPS_N` give the warp grid along the
+output-position and output-channel axes of the block tile. In the window
+kernel, `STAGES` counts the 16-term reduction steps prefetched into registers
+per window (three). For tcgen05, `IDX_MODE` flattens output positions (0)
+or tiles each output row separately (1).
+
+The first fitted legal candidate can lead cuDNN only within the per-sample
+training envelope: H/W=48..288, Ci=4..16 divisible by four and Co=16..64
+divisible by sixteen. Ranking and promotion are independent of batch size;
+batch-dependent address and launch limits still apply. The training sampled
+N=1..8, so this projection does not establish performance at every admitted N.
+Upper-channel, unmeasured and alternate candidates
+trail. The same broad rule serves both dtypes on SM100 and SM107. SM103
+always trails pending native qualification, while explicit replay remains available.
+Public training, validation and hold-out geometries are disjoint; qualification
+does not refit the selector. Aggregate gains do not promise a gain per shape.
+
+Run from an installed checkout on one GPU:
+
+```bash
+python benchmark/conv/frost/benchmark_low_channel.py \
+  --grid benchmark/conv/frost/low_channel_validation.json --output low_channel_validation_results.json
+python benchmark/conv/frost/benchmark_low_channel.py \
+  --grid benchmark/conv/frost/low_channel_holdout.json --output low_channel_holdout_results.json
+```
+
+Each grid has 32 cells. The benchmark measures actual automatic opt-in off/on,
+an explicitly pinned low-channel plan, and the best numerically valid backend
+plan from a bounded search: up to 32 distinct configurations from modes
+A/B/FALLBACK with a 1 GiB workspace cap. Only eligible `backend_*` arms
+compete, even when one matches the automatic baseline. If none survive,
+the winner and both ratios against it are null. Summaries count cases with
+a winner and omit missing ratios. A metric with no observations is null.
+Optional candidates failing the numerical reference are recorded and
+excluded. Every automatic and low-channel arm must pass.
+Results retain selected identities, losses, all timing samples and exclusions.
+Timing uses 11 samples of 50 captured GPU replays, 10 warmups, and warm or
+512 MiB-flushed caches. Independent FP64 numerics, poisoned outputs and
+changed-input capture are checked before and after timing. Use
+`--case <id> --samples 3 --iterations 5` for a smoke run; `--all-configs`
+measures every legal configuration for offline training.
+
 ## Shared family lifecycle
 
 `fprop_heuristics.analyze_facts` uses upstream's dense analyzer for rank-5 graphs
@@ -238,7 +315,6 @@ use a temporary one-channel 1x1 test engine that is never in the manifest.
   graph contract and current-buffer validation.
 - Complete current-backend SM103 correctness, determinism and placement
   qualification with published framework packages.
-- Add the 2D bias/residual/ReLU grammar with the small-spatial dense family.
 - Improve first-pick selector quality on independent public grids.
 
 Graphs declared with `is_override_shape_enabled=True` decline at support

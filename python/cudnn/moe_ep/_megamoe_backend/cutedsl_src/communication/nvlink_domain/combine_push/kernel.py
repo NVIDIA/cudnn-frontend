@@ -5,11 +5,10 @@
 
 Composition: ``role.CombinePushRole`` on the CTA's whole SMEM, wrapped in ``sync.PushSync`` (landing-free release at
 launch start -> push -> last CTA waits for every rank's rows, resets the per-launch words). On return every row this
-rank owns has landed. 28 CTAs reach 1.08-1.14 TB/s one way (copy engine ~1.07 TB/s).
+rank owns has landed.
 
 Arguments (identical every launch, CUDA-graph capturable):
-  ``src_pool``    (P, row_bytes) byte pool with strides (row_bytes, 1), per expert a ``pad``-row block with the valid
-                  rows first;
+  ``src_pool``    (P, row_bytes) pool rows, per expert a ``pad``-row block with the valid rows first;
   ``metadata``    (P,) Int64 ``TokenSrcMetadata`` (src_rank, src_token, src_topk) per row;
   ``counts``      (experts,) Int32 valid rows per local expert (device only);
   ``pre_reduced`` (T, topk, row_bytes) symmetric landing buffer; its reader must be stream-ordered before the next

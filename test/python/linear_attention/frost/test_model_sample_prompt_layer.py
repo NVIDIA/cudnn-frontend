@@ -7,8 +7,11 @@ linear-attention layer on entries of cuDNN Frontend, ONE call each a layer for t
 the static 8-bit quantisation (``cudnn.GatedNormQuantPrefill``), at the published head pair of the family (16 key
 heads, 48 value heads of 128), on the stack of cuDNN Frontend's entries (``fe-entries``).  The beta / alpha projection
 has no entry and stays the reference chain's function, called once a layer for the rows of the pass.  The row is
-the first of its block, the default of a pass where it serves; the cells name it by an override of the block all
-the same, so they hold this row wherever it stands in the table.  The host tests of the row are
+the second of its block; the cells name it by an override of the block, so they hold this row wherever it stands
+in the table.  The row above it -- the default of a pass where it serves -- runs the same three entries and makes
+the gate values in ONE call of the bf16 multiply of a graph the sample builds (``cudnn.pygraph``, numerical note
+``BATCH_INVARIANT``), with the queries, keys and values read as columns of the conv's rows: its cells are the last
+section here, named by an override as well.  The host tests of both rows are
 ``test/python/misc/test_model_samples_prompt_layer.py``; here the entries themselves run.
 
 Every cell is a small program in a fresh interpreter (the helper of ``test_model_sample_qwen_dense``), on seeded
@@ -37,7 +40,9 @@ between them.  The cells of that block are in ``test_model_sample_qwen_dense``.
 The cells run where the row serves: the run reads that from the sample's own table.  Elsewhere they skip by the run's
 own line -- uncovered there, not passing."""
 
+import importlib.util
 import re
+import sys
 
 import pytest
 
@@ -49,6 +54,7 @@ from linear_attention.frost import test_model_sample_qwen_dense as area  # noqa:
 
 BLOCK = "linear_attention.prompt"
 KEY = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"
+GATES = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+fe.batch_invariant_matmul_bf16"  # the row above it: the gate values on a kernel
 BYTE_LINES = ("recurrent state", "history", "attention cache", "last rows", "first new token")
 LAYERS = 4  # the last four layers of the published order: three linear-attention layers and one attention layer
 RECURRENT = 3  # ... the linear-attention layers among them: the calls of each entry in a pass
@@ -195,9 +201,10 @@ raise SystemExit(0 if passed else 1)
 """
 
 
-def _run(program, sequences, cases, which):
+def _run(program, sequences, cases, which, row=KEY):
     key = f"model sample qwen_dense prompt pass with the conv and the gated norm on entries, {sequences} sequence{'s' if sequences > 1 else ''}, {which}"
-    fields = dict(sequences=sequences, cases=cases, layers=LAYERS, block=BLOCK, row=KEY, byte_lines=BYTE_LINES)  # "row": "key" is the helper's own name
+    key += ", the gate values on the bf16 multiply" if row == GATES else ""
+    fields = dict(sequences=sequences, cases=cases, layers=LAYERS, block=BLOCK, row=row, byte_lines=BYTE_LINES)  # "row": "key" is the helper's own name
     return area._program(program, "[layer]", key, "run of prompt passes with the conv and the gated norm on entries", **fields)
 
 
@@ -209,6 +216,19 @@ def _case(out, sequences, calls):
     body = lines[start + 1 : end]
     named = {line[2:20].strip(): line for line in body[1:] if line.startswith("  ") and not line.startswith("    ")}
     return lines[start], body, named
+
+
+def _conv_kernels():
+    """The census's pattern for the conv's kernels, which names whichever kernels the operation's route launches."""
+
+    spec = importlib.util.spec_from_file_location("_model_samples_census", area.MODELS / "model_samples" / "census.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # a dataclass resolves its module while the file runs
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[spec.name]
+    return dict(module.FAMILIES)["causal_conv1d"]
 
 
 def _kernel_line_counts_the_plan(body, line):
@@ -226,8 +246,10 @@ def _kernel_line_counts_the_plan(body, line):
     assert f"; {counted} of {counted} calls of an operation with an engine of its own launched its kernels" in line, line
 
 
-def _a_pass_holds(out, sequences, calls):
-    """What a case whose every part is a pass shows; -> what the record keeps of it."""
+def _a_pass_holds(out, sequences, calls, row=KEY):
+    """What a case whose every part is a pass shows; -> what the record keeps of it.  ``row``: the row the passes ran on --
+    on the row whose gate values a kernel makes (``GATES``) the line of the gate values is that kernel's band, and a
+    call has a third operation with an engine of its own, the multiply."""
     header, body, named = _case(out, sequences, calls)
     other = area._pass_has_the_block(out.splitlines())  # the run's own table of a pass: the gated attention block serves its attention layer
     gated = 7 + other  # the seven lines of the held pass; and, with the gated attention block, the ids of the pass as the run makes it
@@ -250,11 +272,23 @@ def _a_pass_holds(out, sequences, calls):
     normed = re.search(r"gated norm: (\d[\d,]*) of (\d[\d,]*) elements beyond one bf16 unit", line)
     assert normed and normed.group(1) == "0", line
     assert "; the codes the static rule's of the entry's own rows, byte for byte; " in line, line
-    # the gate values: one call of the chain's function a layer and part, every value the chain's token by token
-    gates = re.search(r": ([\d,]+) values compared byte for byte, ([\d,]+) differ    PASS$", named["gate values"])
-    assert gates and gates.group(2) == "0", named["gate values"]
+    if row == GATES:
+        # the gate values: one call of the bf16 multiply a layer and part, every value within one bf16 unit of the chain's token by token
+        gates = re.search(
+            r": ([\d,]+) values compared in the band bf16_rounding \(finite and within one bf16 rounding\), ([\d,]+) outside it; ([\d,]+) are another byte "
+            r"than the chain's, the largest distance (\S+) bf16 units    PASS$",
+            named["gate values"],
+        )
+        assert gates and gates.group(2) == "0" and 0.0 <= float(gates.group(4)) <= 1.0, named["gate values"]
+        made = "each call's from ONE call of cuDNN Frontend's bf16 multiply over the rows of its pass"
+        assert "byte for byte" not in named["gate values"], named["gate values"]
+    else:
+        # the gate values: one call of the chain's function a layer and part, every value the chain's token by token
+        gates = re.search(r": ([\d,]+) values compared byte for byte, ([\d,]+) differ    PASS$", named["gate values"])
+        assert gates and gates.group(2) == "0", named["gate values"]
+        made = "each call's from ONE call of the chain's function"
     assert int(gates.group(1).replace(",", "")) == sequences * sum(calls) * RECURRENT * GATE_VALUES, f"every row of every judged call: {named['gate values']}"
-    assert f"the beta / alpha logits of {RECURRENT * len(calls)} calls, each call's from ONE call of the chain's function" in named["gate values"]
+    assert f"the beta / alpha logits of {RECURRENT * len(calls)} calls, {made}" in named["gate values"]
     assert named["hand-over"].endswith("    PASS"), named["hand-over"]
     of_other = [line for line in body if line.split()[:1] == [OTHER] and "[band: " in line]
     if other:  # the gated attention block in the pass: its line beside the row's, and the ids of that feed a gate of their own
@@ -272,13 +306,25 @@ def _a_pass_holds(out, sequences, calls):
         _kernel_line_counts_the_plan(body, kernels[0])
         several = f"; the exact kernels of {ATTENTION} call of several held in the order of their row, with nothing between them"
         assert (several in kernels[0]) == other, f"the block's kernels of a call in the order of its row, where it serves: {kernels[0]}"
-        launched = [each for each in body if each.startswith(f"    {BLOCK} (layer") and ": its 2 operations with an engine of their own launched " in each]
+        engines = 3 if row == GATES else 2  # the conv and the recurrence; on the row of the multiply, the multiply as well
+        launched = [
+            each for each in body if each.startswith(f"    {BLOCK} (layer") and f": its {engines} operations with an engine of their own launched " in each
+        ]
         assert launched, "the kernels of the conv and of the recurrence are named and counted"
-        assert any("causal_conv1d_bulk" in each for each in body if each.startswith("      ")), "a kernel of the conv, by its name"
+        conv_kernels = _conv_kernels()
+        named_kernels = [each.split("'")[1] for each in body if each.startswith("      ") and each.count("'") >= 2]
+        assert any(conv_kernels.search(name) for name in named_kernels), "a kernel of the conv, by its name"
+        multiply = any("batch_invariant_quantizedkernelBlockGemm_" in each for each in body if each.startswith("      "))
+        assert multiply == (row == GATES), f"a kernel of the bf16 multiply, by its name, on the row that declares it and on no other: {launched}"
     return (
         f"{' + '.join(str(tokens) for tokens in calls)} tokens: conv 0 of {conv.group(2)} outside its band ({conv.group(3)} % the bytes of the conv with one "
         f"rounding); rms ratios {ratios[0]:.2e} (rows), {ratios[1]:.2e} (state); gated norm 0 of {normed.group(2)} beyond one unit; codes the static rule's; "
-        f"gate values 0 of {gates.group(1)} differ; kernels of a pass {kernels[0].rsplit('    ', 1)[-1]}"
+        + (
+            f"gate values 0 of {gates.group(1)} outside one bf16 unit ({gates.group(3)} another byte than the chain's, the largest distance {gates.group(4)} units)"
+            if row == GATES
+            else f"gate values 0 of {gates.group(1)} differ"
+        )
+        + f"; kernels of a pass {kernels[0].rsplit('    ', 1)[-1]}"
     )
 
 
@@ -357,7 +403,7 @@ def _made_up_run(sequences, calls, other):
         f"  kernels, a pass   of a prompt pass: a made-up count{SEVERAL if other else ''}; {RECURRENT} of {RECURRENT} calls of an operation with an engine "
         "of its own launched its kernels    PASS",
         f"    {BLOCK} (layer 0): its 2 operations with an engine of their own launched 2 kernels of cuDNN Frontend a call (printed, not gated)",
-        "      1 x 'a_made_up_causal_conv1d_bulk_kernel'",
+        "      1 x 'a_made_up_causal_conv1d_bulk_fwd_kernel'",
         f"[layer] case engines: the plan of its first pass has 1 blocks with an engine of their own ({BLOCK})",
         "[layer] case end (0 s, not a time of the pass)",
     ]
@@ -412,3 +458,192 @@ def test_the_gated_lines_of_an_accept_cell_follow_the_runs_own_table_of_a_pass()
                 continue
             held.append(what)
         assert not held, f"{sequences} x {calls}: a case holds although {held}"
+
+
+# ---------------------------------------------------------------------- the row above: the gate values on the bf16 multiply
+BAND_PROGRAM = HEAD + """
+from model_samples.providers import fe_graph
+
+CLS = fe_graph.GdnPromptGraphGatesBlock
+REAL = CLS._logits
+
+
+def moved(steps):
+    def logits(self, hidden, p, sequences, tokens):
+        values = REAL(self, hidden, p, sequences, tokens)
+        if bool(values.any()):  # not the zero rows of a plan's first use
+            # the value of the largest magnitude of the call -- a bf16 step there is one unit of the band --, set to the reference multiply's value
+            # of the same element (fp64 sums, one rounding: what the chain's function makes of these rows) moved ``steps`` bf16 values toward zero
+            ref = (hidden.double() @ p.ba_weight.double().T).to(torch.bfloat16)
+            at = int(ref.float().abs().argmax())
+            values.view(-1)[at] = ref.view(-1)[at]
+            values.view(torch.int16).view(-1)[at] -= steps
+        return values
+
+    return logits
+
+
+def first_is(value):
+    def logits(self, hidden, p, sequences, tokens):
+        values = REAL(self, hidden, p, sequences, tokens)
+        values[0, 0] = value
+        return values
+
+    return logits
+
+
+# what is planted in the gate values the kernel made for a call -> (the adapter's method with it, whether the line still passes, what the line must say)
+PLANTED = {{
+    "one value one bf16 unit from the chain's": (moved(1), True, r"within one bf16 rounding., 0 outside it; "),
+    "one value two bf16 units from the chain's": (moved(2), False, r"within one bf16 rounding., [1-9][0-9,]* outside it; "),
+    "a value that is not a number": (first_is(float("nan")), False, r"within one bf16 rounding., [1-9][0-9,]* outside it; .*; NON-FINITE VALUES"),
+    "a value that is infinite": (first_is(float("inf")), False, r"within one bf16 rounding., [1-9][0-9,]* outside it; .*; NON-FINITE VALUES"),
+}}
+prompts = prompts_of(CASES[0])
+missed = []
+for name, (planted, passes, said) in PLANTED.items():
+    CLS._logits = planted
+    try:
+        against = tie_out.prompt_checks(session, plain, prompts, kernels=False)
+    finally:
+        CLS._logits = REAL
+    lines = against.lines
+    named = {{line[2:20].strip(): line.rsplit("    ", 1)[-1] for line in lines[1:] if line.startswith("  ") and not line.startswith("    ")}}
+    gates = next((line for line in lines if line.startswith("  gate values  ")), "")
+    held = all(named.get(each) == "PASS" for each in ("parts", "position", *BYTE_LINES))
+    found = __import__("re").search(said, gates)
+    if passes:  # inside the band: the line of the gate values passes with the value in it
+        wanted, as_wanted = "inside the band, the line of the gate values passes", bool(found) and named.get("gate values") == "PASS"
+    else:  # outside it: the line fails by its count, and the checks with it
+        wanted, as_wanted = "caught by the line of the gate values", bool(found) and named.get("gate values") == "FAIL" and not against.ok
+    say(f"[layer] planted '{{name}}': {{wanted if as_wanted else 'MISSED'}} ({{found.group(0) if found else 'not said'}}); the seven "
+        f"lines of the held pass {{'hold' if held else 'DO NOT HOLD'}}")
+    if not (as_wanted and held):
+        missed.append(name)
+clean = tie_out.prompt_checks(session, plain, prompts, kernels=False)
+say(f"[layer] the same prompt without a planted value: {{'held' if clean.ok else 'NOT HELD'}}")
+passed = not missed and clean.ok
+say("[layer] PASS" if passed else f"[layer] MISSED {{', '.join(missed) or 'the clean run'}}")
+raise SystemExit(0 if passed else 1)
+"""
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("sequences, cases", [(1, [[2], [65]]), (4, [[64, 64]])], ids=["1 sequence", "4 sequences"])
+def test_a_prompt_pass_makes_its_gate_values_on_the_bf16_multiply_and_reads_q_k_v_where_they_stand(sequences, cases):
+    """Accept, on the row above: the cases of the accept cell of the row below, with the gate values of every layer from
+    ONE call of the bf16 multiply of a graph the sample builds and the queries, keys and values handed to the
+    recurrence as columns of the conv's rows.  Every line of the row below holds as it does there -- the seven lines
+    of the held pass byte for byte, every part of the block inside its entry's band --; the line ``gate values`` holds
+    the kernel's values within one bf16 unit of the chain's, token by token, with none outside; and the traced pass
+    shows a kernel of the multiply in every call of the block, by its name."""
+    out = _run(ACCEPT_PROGRAM, sequences, cases, "accept", GATES)
+    assert f"the row of {BLOCK}: {GATES}, band gdn_prompt_entries" in out
+    kept = "; ".join(_a_pass_holds(out, sequences, calls, GATES) for calls in cases)
+    frost_routing.measured(
+        f"model sample qwen_dense prompt pass with the conv and the gated norm on entries, the gate values on the bf16 multiply, {sequences} sequence(s): the passes",
+        kept,
+    )
+
+
+@pytest.mark.L0
+def test_the_band_of_the_kernels_gate_values_bites():
+    """Reject, on the row above.  Two sequences, a prompt of 33 tokens, with one value of the gate values the kernel made
+    for a call replaced: the reference multiply's value of that element moved ONE bf16 value toward zero stays inside
+    the band, and the line ``gate values`` passes with it; moved TWO values it fails the line by the count outside
+    the band; a NaN and an inf fail it by that count and by name.  The seven byte and integer lines of the held pass
+    hold in every case, and the same prompt without a planted value passes."""
+    out = _run(BAND_PROGRAM, 2, [[33]], "the band of the gate values", GATES)
+    said = [line for line in out.splitlines() if line.startswith("[layer] planted '")]
+    assert len(said) == 4 and all(line.endswith("the seven lines of the held pass hold") for line in said), said
+    assert said[0].startswith("[layer] planted 'one value one bf16 unit from the chain's': inside the band, the line of the gate values passes ("), said[0]
+    assert all(": caught by the line of the gate values (" in line for line in said[1:]), said
+    assert "[layer] the same prompt without a planted value: held" in out
+    frost_routing.measured(
+        "model sample qwen_dense prompt pass with the conv and the gated norm on entries, the gate values on the bf16 multiply: the band",
+        "; ".join(line[len("[layer] ") :] for line in said),
+    )
+
+
+def _printed_gate_line(calls, values):
+    """The line of the gate values as the SAMPLE prints it for a row whose values a kernel made (``tie_out._gate_value_lines``),
+    from made-up counts: ``values`` values of ``calls`` calls held in the kernel's band, none outside it, three of another
+    byte than the chain's, the largest one unit off.  Asked of the sample, not written out here: the words a device cell
+    reads are the words a run prints."""
+    import sys
+
+    sys.path.insert(0, str(area.MODELS))
+    try:
+        from model_samples import tie_out
+
+        stats = tie_out.BlockStats("gdn_prompt_entries", calls=calls, gate_values=values)
+        stats.gate_values_banded, stats.gate_values_banded_differ, stats.gate_values_differ, stats.gate_values_units = values, 3, 3, 1.0
+        held, lines = tie_out._gate_value_lines({BLOCK: stats}, "fp64")
+    finally:
+        sys.path.remove(str(area.MODELS))
+        for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+            del sys.modules[name]
+    assert held and len(lines) == 1, lines
+    return lines[0]
+
+
+MULTIPLY_KERNEL = "      1 x 'a_made_up_batch_invariant_quantizedkernelBlockGemm_kernel'"
+
+
+def _made_up_run_of_the_row_above(sequences, calls, other):
+    """``_made_up_run`` as a run on the row above prints it: the row's key, its line of the gate values in the sample's own
+    words (``_printed_gate_line``), three operations with an engine of their own in a call and a kernel of the multiply
+    among the kernels of the traced pass."""
+    values = sequences * sum(calls) * RECURRENT * GATE_VALUES
+    out = _made_up_run(sequences, calls, other)
+    for old, new in (
+        (f"the row of {BLOCK}: {KEY},", f"the row of {BLOCK}: {GATES},"),
+        (GATE_LINE.format(calls=RECURRENT * len(calls), values=values), _printed_gate_line(RECURRENT * len(calls), values)),
+        (": its 2 operations with an engine of their own launched 2 kernels", ": its 3 operations with an engine of their own launched 3 kernels"),
+        ("      1 x 'a_made_up_causal_conv1d_bulk_fwd_kernel'", "      1 x 'a_made_up_causal_conv1d_bulk_fwd_kernel'\n" + MULTIPLY_KERNEL),
+    ):
+        assert out.count(old) == 1, old
+        out = out.replace(old, new)
+    return out
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_the_gated_lines_of_an_accept_cell_of_the_row_above():
+    """What an accept cell asks of a case on the row whose gate values a kernel makes (``_a_pass_holds`` with that row),
+    without a GPU, on made-up lines -- the line of the gate values is the one the sample prints for such a row, from
+    made-up counts: the line of the gate values in the kernel's band with none outside it and a
+    distance of one unit at most, three operations with an engine of their own in a call, a kernel of the multiply by
+    name.  The lines of one row do not hold as the other's, in either direction; a value outside the band, a distance
+    of two units or one that is no number, a failed line, a call without the multiply's kernel each fail the case.
+    And the programs of the cells of both rows are Python as a cell formats them: a child runs them on a GPU."""
+    for sequences, calls in ((1, [2]), (4, [64, 64])):
+        for other in (False, True):
+            below, above = _made_up_run(sequences, calls, other), _made_up_run_of_the_row_above(sequences, calls, other)
+            assert _a_pass_holds(below, sequences, calls) and _a_pass_holds(above, sequences, calls, GATES)
+            wrong = {
+                "the lines of the row below, held as the row above": (below, GATES),
+                "the lines of the row above, held as the row below": (above, KEY),
+                "a value outside the band": (above.replace(", 0 outside it; ", ", 1 outside it; "), GATES),
+                "a distance of two units": (above.replace("the largest distance 1 bf16 units", "the largest distance 2 bf16 units"), GATES),
+                "a distance that is not a number": (above.replace("the largest distance 1 bf16 units", "the largest distance nan bf16 units"), GATES),
+                "the line of the gate values fails": (above.replace("bf16 units    PASS", "bf16 units    FAIL"), GATES),
+                "another count of gate values": (above.replace(" values compared in the band", "0 values compared in the band"), GATES),
+                "no kernel of the multiply in the traced pass": (above.replace("\n" + MULTIPLY_KERNEL, ""), GATES),
+                "two operations with an engine of their own in a call": (above.replace(": its 3 operations", ": its 2 operations"), GATES),
+            }
+            held = []
+            for what, (out, row) in wrong.items():
+                assert out not in (below, above) or row != (GATES if out is above else KEY), what  # the change was made
+                try:
+                    _a_pass_holds(out, sequences, calls, row)
+                except (AssertionError, KeyError):
+                    continue
+                held.append(what)
+            assert not held, f"{sequences} x {calls}: a case holds although {held}"
+    fields = dict(
+        deadline=1, package_root="", cudnn_file="", models="", whole_run=True, sequences=2, cases=[[33]], layers=LAYERS, block=BLOCK, byte_lines=BYTE_LINES
+    )
+    for program in (ACCEPT_PROGRAM, REJECT_PROGRAM, BAND_PROGRAM):
+        for row in (KEY, GATES):
+            compile(program.format(row=row, **fields), "<the program of a cell>", "exec")

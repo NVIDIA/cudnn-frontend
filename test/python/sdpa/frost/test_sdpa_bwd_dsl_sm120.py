@@ -2450,9 +2450,13 @@ def test_sdpa_bwd_dsl_sm120_pdl_waits_behind_an_early_releasing_writer(monkeypat
     CUDA graph replay. A control without a wait must see the early start first; where it does not, the case skips (a coverage
     gap, not a pass)."""
     _require_dsl()
+    from cudnn.frost import pdl
     from cudnn.frost.pdl import ENV_DISABLE
     from cudnn.sdpa.bwd.api_dsl import SdpaBwdDslSm120
     from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
+
+    # A process that read both policies marks its compiled cache "unknown" (pdl.cache_tag); keep this test's reads its own.
+    monkeypatch.setattr(pdl, "_SEEN", set())
 
     dev = torch.device("cuda")
     b, h, s, d, dtype = 2, 4, 512, 128, torch.bfloat16
