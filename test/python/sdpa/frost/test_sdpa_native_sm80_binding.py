@@ -6,6 +6,7 @@ import ast
 import math
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import cudnn
 import pytest
@@ -95,6 +96,27 @@ def test_sm80_actual_host_frame_matches_python(dtype, features, wide, scale, pla
         assert list(frames[-1]) == expected
         held.append((actual, tuple(expected)))
     assert all(actual == expected for actual, expected in held)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("scale", [None, 0.5, 4.0])
+@pytest.mark.parametrize("planned", [0.25, -0.25, 0.0])
+def test_sm80_unmarked_spec_keeps_the_reciprocal_bias_scale(scale, planned):
+    """A spec without natural_bias_scale comes from Python whose bias kernels expect 1 / |scale|; only that slot differs."""
+    spec, facts, frames = _fixture(planned=planned)
+    # The fields a LaunchSpec had before the marker.
+    fields = ("artifact", "fn", "operands", "device_index", "scale", "workspace_bytes", "kv_fp8", "bounded")
+    unmarked = SimpleNamespace(**{name: getattr(spec, name) for name in fields})
+    if scale is not None:
+        scale = math.copysign(scale, planned) if planned else 0.0
+    resolved = abs(planned if scale is None else scale) or 1.0
+    expected = reference_bind(spec, facts, 17, scale=scale)
+    assert expected[-2] == resolved
+    expected[-2] = 1.0 / resolved
+    legacy = cudnn._pybind_module._SdpaSm80FwdBinder(unmarked)
+    assert list(legacy.bind(_pack(facts), _INDICES, 17, scale, (), False)) == expected
+    legacy.execute(_pack(facts), _INDICES, 17, scale, (), False)
+    assert list(frames[-1]) == expected
 
 
 @pytest.mark.cpu_only_test

@@ -24,6 +24,7 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
     bool o_scale_slot_;
     // Dense shape overrides: Q/K/V/O/Stats bind their live extents and strides, each within the declaration.
     bool bounded_;
+    bool natural_bias_scale_;
 
     int64_t
     numel(std::span<const int64_t> shape) const {
@@ -117,12 +118,12 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
     append_scales(py::list &frame, const py::object &scale, const py::object &o_scale) const {
         const double current_scale = scale.is_none() ? scale_ : py::cast<double>(scale);
         // The kernel folds the scale's sign into the scores at compile time (score_sign) and runs at |scale|, or 1 for
-        // 0: its base-2 scale, then the natural one a bias plan forms scale * Q.K + bias with.
+        // 0: its base-2 scale, then the one a bias plan reads, in the units its launch spec declares.
         if ((current_scale > 0) != (scale_ > 0) || (current_scale < 0) != (scale_ < 0))
             throw py::value_error("sdpa_fwd_sm80: attn_scale sign must match the compiled plan's");
         const double kernel_scale = current_scale == 0.0 ? 1.0 : std::fabs(current_scale);
         frame.append(py::float_(kernel_scale * 1.4426950408889634));
-        frame.append(py::float_(kernel_scale));
+        frame.append(py::float_(natural_bias_scale_ ? kernel_scale : 1.0 / kernel_scale));
         if (o_scale_slot_) frame.append(py::float_(o_scale.is_none() ? 1.0 : py::cast<double>(o_scale)));
     }
 
@@ -168,7 +169,10 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
           owner_(spec.attr("artifact")),
           scale_(py::cast<double>(spec.attr("scale"))),
           o_scale_slot_(py::hasattr(spec, "kv_fp8") && py::cast<bool>(spec.attr("kv_fp8"))),
-          bounded_(py::hasattr(spec, "bounded") && py::cast<bool>(spec.attr("bounded"))) {
+          bounded_(py::hasattr(spec, "bounded") && py::cast<bool>(spec.attr("bounded"))),
+          // An unmarked spec comes from Python whose bias kernels fold 1 / |scale| into the bias.
+          natural_bias_scale_(py::hasattr(spec, "natural_bias_scale") &&
+                              py::cast<bool>(spec.attr("natural_bias_scale"))) {
         const auto ops = py::cast<py::tuple>(spec.attr("operands"));
         std::vector<std::string> roles{"q", "k", "v", "o", "stats", "seq_kv", "seq_q", "sink", "bias"};
         if (ops.size() == 11) {
@@ -284,7 +288,8 @@ init_sdpa_sm80_binding(py::module_ &m) {
         .def_prop_ro_static("supports_paged_kv", [](py::handle) { return true; })
         .def_prop_ro_static("supports_fp8_kv", [](py::handle) { return true; })
         .def_prop_ro_static("supports_dense_bounded", [](py::handle) { return true; })
-        // The frame's second scale is |scale|, which bias plans multiply Q.K by. Older binders passed 1 / |scale|.
+        // A spec marked natural_bias_scale gets |scale| as the frame's second scale; an unmarked one gets 1 / |scale|,
+        // which is all that binders without this property pass.
         .def_prop_ro_static("supports_natural_bias_scale", [](py::handle) { return true; })
         .def(py::init<const py::object &>())
         .def("bind",

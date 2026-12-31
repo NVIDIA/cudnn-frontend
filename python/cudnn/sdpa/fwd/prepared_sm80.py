@@ -37,6 +37,8 @@ class LaunchSpec:
     kv_fp8: bool = False
     # Dense shape overrides: the binder reads each operand's live extent and strides (within the declaration) into the frame.
     bounded: bool = False
+    # The bias kernels read the frame's second scale as |scale|. The binder gives an unmarked (older) spec 1 / |scale|.
+    natural_bias_scale: bool = True
     native: object = field(init=False, default=None, repr=False, compare=False)
 
     def __post_init__(self):
