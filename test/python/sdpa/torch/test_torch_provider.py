@@ -643,8 +643,8 @@ def test_sdpa_is_served_without_the_cutedsl_runtime():
 
 
 @pytest.mark.L0
-def test_dense_no_lse_returns_none_stats_and_zero_philox():
-    """compute_log_sumexp=False omits the empty stats tensor and returns zero int64 CUDA philox scalars."""
+def test_dense_no_lse_returns_none_stats_and_distinct_philox():
+    """compute_log_sumexp=False omits the empty stats tensor and returns distinct int64 CUDA philox scalars."""
     torch.manual_seed(0)
     q = torch.randn(1, 14, 1, 64, device="cuda", dtype=torch.bfloat16)
     k = torch.randn(1, 2, 128, 64, device="cuda", dtype=torch.bfloat16)
@@ -655,10 +655,11 @@ def test_dense_no_lse_returns_none_stats_and_zero_philox():
     assert out[1] is None
     for idx in (6, 7):
         assert out[idx].shape == () and out[idx].dtype == torch.int64 and out[idx].device == q.device
-        assert out[idx].item() == 0
     assert out[6] is not out[7]
-    out[6].add_(1)
-    assert out[7].item() == 0
+    assert out[6].data_ptr() != out[7].data_ptr()
+    out[6].fill_(1)
+    out[7].fill_(2)
+    assert out[6].item() == 1 and out[7].item() == 2
     out_lse = torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, None, True, 0.0, False, False)
     assert (out_lse[0].float() - o_ref).abs().max().item() < 2.5e-2
     assert out_lse[1].shape == (1, 14, 1, 1) and out_lse[1].dtype == torch.float32 and torch.isfinite(out_lse[1]).all()
@@ -710,12 +711,13 @@ def test_dense_provider_cuda_graph_replay_and_no_sync():
         captured.reset()
     o_ref, _, _, _ = math_ref(q, k, v, False, None, enable_gqa=True)
     assert (out.float() - o_ref).abs().max().item() < 2.5e-2
+    prev_sync_debug_mode = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
         with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]), torch.no_grad():
             _ = F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
     finally:
-        torch.cuda.set_sync_debug_mode("default")
+        torch.cuda.set_sync_debug_mode(prev_sync_debug_mode)
 
 
 @pytest.mark.L0

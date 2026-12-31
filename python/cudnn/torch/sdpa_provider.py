@@ -145,8 +145,10 @@ def _fwd(
 
     # aten contract: (output, logsumexp(B,H,S,1) f32, cum_seq_q, cum_seq_k,
     #                 max_q, max_k, philox_seed, philox_offset, debug_attn_mask)
-    philox_seed = torch.zeros((), dtype=torch.long, device=query.device)
-    philox_offset = torch.zeros((), dtype=torch.long, device=query.device)
+    # Match native aten::_cudnn_attention_forward when dropout_p == 0.0: leave
+    # Philox scalars uninitialized to avoid two cudaMemsetAsync nodes per call.
+    philox_seed = torch.empty((), dtype=torch.long, device=query.device)
+    philox_offset = torch.empty((), dtype=torch.long, device=query.device)
     return (o, stats, None, None, query.size(-2), key.size(-2), philox_seed, philox_offset, None)
 
 
