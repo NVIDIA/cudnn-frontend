@@ -4937,6 +4937,7 @@ def _host_dsm_rt(
     sf_k_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     sf_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     n_splits: cutlass.Int32 = 2,
+    attn_scale_ptr: Optional[cute.Pointer] = None,
     stream: _cuda_driver.CUstream = None,
     use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
@@ -4987,6 +4988,7 @@ def _host_dsm_rt(
         use_pdl=use_pdl,
         paged_v_hnd=paged_v_hnd,
         table_v_strides=table_v_strides,
+        attn_scale_ptr=attn_scale_ptr,
     )
 
 

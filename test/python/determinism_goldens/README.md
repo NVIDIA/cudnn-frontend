@@ -1392,8 +1392,9 @@ the D128 form, and equality across split counts or with the unsplit plan (not ex
 
 The [SM103 DSM device suite](../sdpa/frost/test_sdpa_fwd_decode_cluster_reduce_sm103.py)
 separately verified byte replay of O and base-2 Stats on a 148-SM device with
-16 chunks, BF16, 8 query heads and 2 KV heads. Both the uneven THD case and
-the dense-query sink case passed eight fresh-workspace executions and CUDA
+8 and 16 chunks, BF16, 8 query heads and 2 KV heads across both host-scalar and
+device-resident FP32 `attn_scale` (positive, negative, and zero). Both the uneven
+THD case and the dense-query sink case passed fresh-workspace executions and CUDA
 Graph replay. This does not establish equality across chunk counts or with
 the separate reduction.
 

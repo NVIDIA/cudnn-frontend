@@ -870,6 +870,80 @@ def test_sm103_d128_dsm_cluster_contract_and_cost_model():
     assert dsm_heavy is None and not heavy_leads
 
 
+def test_sm103_d128_dsm_host_rt_abi_accepts_attn_scale_ptr(monkeypatch):
+    """_host_dsm_rt (used when DSM_CLUSTER and RUNTIME_SPLIT) exposes attn_scale_ptr before the trailing stream slot, forwards
+    it to _host_chain, and binds every keyword compile() passes for both host-scalar and device-resident attn_scale."""
+    import importlib.util
+    import inspect
+    import os
+
+    from cudnn.sdpa.fwd import api_dsl
+
+    kernel_path = Path(api_dsl.__file__).resolve().parent / "kernels" / single_q.KERNEL_FILE
+    tree = ast.parse(kernel_path.read_text(encoding="utf-8"), filename=str(kernel_path))
+    fn_dsm = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_host_dsm_rt")
+    all_args = [*fn_dsm.args.posonlyargs, *fn_dsm.args.args]
+    non_constexpr = [a.arg for a in all_args if a.annotation is None or "Constexpr" not in ast.unparse(a.annotation)]
+    assert non_constexpr[-1] == "stream"
+    assert "attn_scale_ptr" in non_constexpr and "n_splits" in non_constexpr
+    assert non_constexpr.index("attn_scale_ptr") < non_constexpr.index("stream")
+    assert not (set(non_constexpr) - prep._FILLED_AT_BUILD - prep._FILLED_PER_CALL)
+    assert "attn_scale_ptr" in prep._FILLED_AT_BUILD_DENSE and "n_splits" in prep._FILLED_AT_BUILD_DENSE
+
+    chain_calls = [n for n in ast.walk(fn_dsm) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_host_chain"]
+    assert len(chain_calls) == 1
+    assert any(kw.arg == "attn_scale_ptr" and isinstance(kw.value, ast.Name) and kw.value.id == "attn_scale_ptr" for kw in chain_calls[0].keywords)
+
+    if importlib.util.find_spec("cutlass") is None:
+        return
+
+    from cudnn.frost.template_loader import load_template
+    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.config import TemplateParams
+
+    nhd_pool = SimpleNamespace(get_stride=lambda: (16 * 8 * 128, 128, 8 * 128, 1))
+    f_64k = d128_facts(b=1, s_q=16, s_kv=65536, cc=(10, 3), heads=(32, 8), thd=True, max_total_seq_len_q=16, k_t=nhd_pool, v_t=nhd_pool)
+    dsm_knobs = SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, sched_policy=1, pack_gqa=True, split_kv=8, cluster_reduce=True)
+    geom = single_q.small_geometry(f_64k, dsm_knobs)
+    assert geom.dsm_cluster and geom.runtime_split and not geom.device_split
+
+    params = geom.configure_params(
+        TemplateParams(
+            dtype_qkv=2,
+            split_kv=8,
+            thd_varlen=True,
+            seq_kv_lens_present=True,
+            paged_kv=True,
+            page_size=16,
+            pack_gqa=True,
+            qh_per_kh=4,
+        )
+    )
+    mod = load_template(os.fspath(kernel_path), params, tag=geom.template, extra_key=("part", (10, 3)))
+    assert mod.DSM_CLUSTER and mod.RUNTIME_SPLIT
+    assert mod._host is mod._host_dsm_rt
+    assert prep._host_parameter_order(mod._host_dsm_rt) == tuple(non_constexpr)
+
+    captured = []
+
+    def stub_compile_cached(host_fn, *args, **kwargs):
+        host_kw = {k: v for k, v in kwargs.items() if k not in ("options", "cache_key", "portable", "symbol")}
+        bound = inspect.signature(host_fn).bind(*args, **host_kw)
+        captured.append((host_fn, bound.arguments))
+        return ("stub", len(captured))
+
+    monkeypatch.setattr(mod, "_compile_cached", stub_compile_cached)
+    mod.compile.cache_clear()
+    try:
+        mod.compile(lse_kind="head", cluster_combine=True, has_device_scale=False)
+        mod.compile(lse_kind="head", cluster_combine=True, has_device_scale=True)
+    finally:
+        mod.compile.cache_clear()
+
+    assert len(captured) == 2
+    assert captured[0][0] is mod._host_dsm_rt and captured[0][1]["attn_scale_ptr"] is None
+    assert captured[1][0] is mod._host_dsm_rt and captured[1][1]["attn_scale_ptr"] is not None
+
+
 # --- the half D128 swap-AB tile (paged, eight or sixteen live columns) -------------------------------------------------
 
 
