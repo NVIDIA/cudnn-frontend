@@ -792,7 +792,7 @@ def test_d128_rule_marks_only_listed_splits_inside_the_recorded_units(monkeypatc
                 bound = heur.FUSED_SINGLE_Q_UNIT_BOUND[(f.device_sm_count, knobs.split_kv)]
                 assert 0 < _d128_units(f, knobs) <= bound, cell
                 seen.add((f.device_sm_count, knobs.split_kv))
-    assert seen and all(sm == 148 for sm, _ in seen), seen
+    assert {sm for sm, _ in seen} == {148, 152}, seen
     monkeypatch.setattr(heur, "fused_selected", lambda *_: False)
     for cell, plans in marked.items():
         cleared = [(name, dataclasses.replace(k, cluster_reduce=None)) for name, k in plans]

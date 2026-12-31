@@ -22,6 +22,7 @@ from cutlass.cute.nvgpu.tcgen05 import CollectorOp
 
 
 from ......helpers.iket_compat import iket
+from ......helpers.ptx_helpers import prefetch_global_l2
 from ......api import ImplDesc, KernelClass, ProblemDesc, StaticOrRuntimeIntegerType
 from ......helpers.device_workspace import DeviceWorkspace
 from ......helpers.smem_workspace import SmemWorkspace
@@ -139,6 +140,15 @@ class Sm107Mxfp8GluFc12Kernel:
     # True when the FC2 epilogue of this kernel requantises the routed pool column-wise (the fused
     # routed col-quant) and no launch behind the kernel does.
     fuse_routed_col_quant: bool = False
+    # True on the routed-only Pure Mega kernel (enables hoisted FC2 router, early acc release,
+    # lazy UBLK read-wait, FC1-overlapped 2-buffer col-quant, and single-thread exit sysfence).
+    fc1_weight_prewarm_experts: int = 0
+    hoist_fc2_router: bool = False
+    early_fc2_acc_release: bool = False
+    defer_fc2_ublk_read_wait: bool = False
+    elide_unit_norm_mul: bool = False
+    fc1_overlapped_col_quant: bool = False
+    single_thread_epi_sys_fence: bool = False
 
     @property
     def sched_sizes_from_router(self) -> bool:
@@ -564,10 +574,11 @@ class Sm107Mxfp8GluFc12Kernel:
                 )
 
         # Neither packed half of the fc1_done slot (see FC1_DONE_FC2_PASS_UNIT) may overflow within a token band.
-        if self.use_pdl and self.static_expert_shape is not None:
+        if (self.use_pdl and not getattr(self, "enable_token_comm", False)) and self.static_expert_shape is not None:
             _experts, intermediate_gateup, hidden = self.static_expert_shape
             cluster_tile_n = n * cn
-            ctas_per_cluster_tile = cn * (2 if self.use_2cta_instrs else 1)
+            slot_m = cm if getattr(self, "enable_token_comm", False) else (2 if self.use_2cta_instrs else 1)
+            ctas_per_cluster_tile = cn * slot_m
             fc2_spin_threshold = (
                 (intermediate_gateup + cluster_tile_n - 1) // cluster_tile_n
             ) * ctas_per_cluster_tile
@@ -819,6 +830,7 @@ class Sm107Mxfp8GluFc12Kernel:
             if self.enable_token_comm
             else (2 if self.use_2cta_instrs else 1)
         )
+        self._self_reset_fc1_done = bool(self.use_pdl and not self.enable_token_comm)
 
         # Epilogue owns all epi-side decisions (acc stages, subtile dispatch,
         # TMA commit/drain, and piggyback red.add).
@@ -858,7 +870,22 @@ class Sm107Mxfp8GluFc12Kernel:
         if self.enable_breuse:
             self.epilogue = GluMxfp8BreuseEpilogue(**_epi_common)
         else:
-            self.epilogue = GluMxfp8Epilogue(**_epi_common, fuses_col_quant=self.fuse_routed_col_quant)
+            _fc1_cq = bool(
+                self.fc1_overlapped_col_quant
+                and self.fuse_routed_col_quant
+                and self.cluster_shape_mn[1] == 1
+                and self.static_expert_shape is not None
+                and self.static_expert_shape[1] % self.mma_tiler_mnk[1] == 0
+            )
+            self.epilogue = GluMxfp8Epilogue(
+                **_epi_common,
+                fuses_col_quant=self.fuse_routed_col_quant,
+                hoist_fc2_router=self.hoist_fc2_router,
+                early_fc2_acc_release=self.early_fc2_acc_release,
+                defer_fc2_ublk_read_wait=self.defer_fc2_ublk_read_wait,
+                elide_unit_norm_mul=self.elide_unit_norm_mul,
+                fc1_overlapped_col_quant=_fc1_cq,
+            )
         self.epilogue.fc2_done_per_token_tile = getattr(self, "fc2_done_per_token_tile", False)
 
         if self.num_sched_stages is None:
@@ -3177,7 +3204,7 @@ class Sm107Mxfp8GluFc12Kernel:
                 // _fc1_n_cluster_tile
             )
             * cluster_n
-            * self.epilogue._atom_thr_size
+            * self.fc1_done_slot_m
         )
 
         # Warpgroup-scoped register redistribution: warps 8..11 form one warpgroup and must all
@@ -3366,7 +3393,7 @@ class Sm107Mxfp8GluFc12Kernel:
                     counter_ptr = fc1_done_counter.iterator + counter_slot
                     if _iket_active:
                         iket.range_push("tma_token_fc2_a_wait")
-                    if cutlass.const_expr(self.use_pdl):
+                    if cutlass.const_expr(self._self_reset_fc1_done):
                         # Self-resetting slot: the high half is only non-zero after the low half
                         # completed, so the masked test is exact.
                         spin_wait(
@@ -3389,7 +3416,7 @@ class Sm107Mxfp8GluFc12Kernel:
                     # stores and published by their fc1_done release; the A TMA below reads it
                     # through the async proxy. Only that global generic->async ordering is
                     # needed, so fence the global state space only: the unqualified
-                    # fence.proxy.async lowers to MEMBAR.ALL.GPU (~0.9 us per FC2 tile here).
+                    # fence.proxy.async lowers to MEMBAR.ALL.GPU.
                     cute.arch.fence_proxy("async.global")
 
                     k_tile_cnt = k_tile_cnt_fc2
@@ -3473,7 +3500,7 @@ class Sm107Mxfp8GluFc12Kernel:
                             mcast_mask=sfa_full_mcast_mask,
                         )
 
-                    if cutlass.const_expr(self.use_pdl):
+                    if cutlass.const_expr(self._self_reset_fc1_done):
                         # Self-resetting slot: count this pass in the high half; the last consumer
                         # of the band resets the slot for the next launch (relaxed ordering suffices).
                         if cute.arch.lane_idx() == 0:
@@ -3609,6 +3636,25 @@ class Sm107Mxfp8GluFc12Kernel:
             b_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_b_stage
             )
+
+            if cutlass.const_expr(
+                self.fc1_weight_prewarm_experts > 0 and self.weight_storage_mode == "contiguous"
+            ):
+                _wpre_n = cutlass.const_expr(min(self.fc1_weight_prewarm_experts, self.static_expert_shape[0]))
+                _wpre_lines = cutlass.const_expr(
+                    (_wpre_n * self.static_expert_shape[1] * self.static_expert_shape[2] * (self.a_dtype.width // 8)) // 128
+                )
+                _bx_w, _, _bz_w = cute.arch.block_idx()
+                _gx_w, _, _gz_w = cute.arch.grid_dim()
+                _cta_w = cutlass.Int32(_bx_w) + cutlass.Int32(_bz_w) * cutlass.Int32(_gx_w)
+                _ncta_w = cutlass.Int32(_gx_w) * cutlass.Int32(_gz_w)
+                _lane_w = cute.arch.lane_idx()
+                _base_w = fc1_weight_gemm.iterator.toint()
+                _idx_w = _cta_w * cutlass.Int32(32) + _lane_w
+                _step_w = _ncta_w * cutlass.Int32(32)
+                while _idx_w < cutlass.Int32(_wpre_lines):
+                    prefetch_global_l2(_base_w + cutlass.Int64(_idx_w) * cutlass.Int64(128))
+                    _idx_w = _idx_w + _step_w
 
             work_tile_info = sched_consumer.consume_work()
 
@@ -4209,7 +4255,7 @@ class Sm107Mxfp8GluFc12Kernel:
                 warp_idx=epi_warp_idx,
                 tidx=tidx,
                 alpha=cutlass.Float32(1.0),
-                norm_const=cutlass.Float32(1.0),
+                norm_const=1.0 if self.elide_unit_norm_mul else cutlass.Float32(1.0),
             )
 
             _run_extra = {}
@@ -4255,8 +4301,25 @@ class Sm107Mxfp8GluFc12Kernel:
                     dst_sf=col_quant_sf.iterator.toint(),
                     scratch=epi_scratch_ptr,
                     load_barriers=load_barriers,
+                    num_fc1_n_tiles=(
+                        self.static_expert_shape[1] // self.mma_tiler_mnk[1]
+                        if self.epilogue._fc1_overlapped_col_quant
+                        else 0
+                    ),
                 )
             if cutlass.const_expr(self.fc2_epilogue_to_token_pool):
+                if cutlass.const_expr(
+                    self.hoist_fc2_router
+                    and not getattr(self.epilogue, "_token_back_by_dispatch", False)
+                ):
+                    # Establish a single .sys acquire edge against all peer Routers' metadata
+                    # pushes before fc2_output_router.prefetch() reads token_src_metadata.
+                    if epi_warp_idx == cutlass.Int32(0):
+                        self.token_comm._router.wait_for_metadata_ready(self._mega_device_workspace)
+                    pipeline.NamedBarrier(
+                        barrier_id=self.epilogue._epilog_sync_bar_id,
+                        num_threads=len(self.epilogue_warp_id) * 32,
+                    ).arrive_and_wait()
                 # MegaMoE (push model): bridge next's TokenComm accessors + peer mapper into
                 # the epilogue's Fc2OutputDest peer-store expectations.
                 _epi_comm = _EpilogueCommView(
@@ -4291,7 +4354,15 @@ class Sm107Mxfp8GluFc12Kernel:
                     or getattr(self, "reduce_topk_in_kernel", False)
                 )
             ):
-                cute.arch.fence_acq_rel_sys()
+                if cutlass.const_expr(self.single_thread_epi_sys_fence):
+                    pipeline.NamedBarrier(
+                        barrier_id=self.epilogue._epilog_sync_bar_id,
+                        num_threads=len(self.epilogue_warp_id) * 32,
+                    ).arrive_and_wait()
+                    if tidx == cutlass.Int32(0):
+                        cute.arch.fence_acq_rel_sys()
+                else:
+                    cute.arch.fence_acq_rel_sys()
 
         # ════════════════════════════════════════════════════════════════════
         # Dispatch warps hook (warps 8-11; MegaMoE-only)

@@ -415,6 +415,9 @@ class TemplateParams:
     # (APPENDED) The runtime count is chosen on the device from the live lengths (launch count 0 means "choose"). A pinned
     # count compiles without that code, so pinned plans keep the runtime_split kernel unchanged.
     device_split: bool = False
+    # (APPENDED) The device count rule (with device_split): 0 the wave rule, 1 the cc 10.0 priced rule (per-CTA cost and a per-split
+    # combine charge over a fixed candidate set up to DEVICE_SPLIT_MAX_CC100). 0 renders every record byte-identically.
+    device_split_model: int = 0
     # (APPENDED) The batch-invariant D256 split's chunks per CTA pair: > 1 walks that many consecutive absolute chunks, each
     # stored raw at its own partial. 1 renders every record byte-identically.
     bi_walk_chunks: int = 1

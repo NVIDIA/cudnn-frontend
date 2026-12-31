@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import fields
+from dataclasses import fields, replace
 
 import pytest
 import torch
@@ -104,6 +104,10 @@ def test_nvfp4_megamoe_forward_accuracy_and_ring(ring_slots, recompute_fc1):
         else:
             assert "fc1_preact" in reqs and "saved_a" in reqs
         out = _alloc_forward_out(reqs, x.device)
+        with pytest.raises(ValueError, match="shared_output"):
+            op.training_forward(x, topk_idx, topk_weights, weights=fw, out=replace(out, shared_output=x))
+        with pytest.raises(ValueError, match="shared inputs"):
+            op.training_forward(x, topk_idx, topk_weights, weights=fw, out=out, shared_activation_scale=x)
         y = op.training_forward(x, topk_idx, topk_weights, weights=fw, out=out)
         torch.cuda.synchronize()
 
@@ -645,7 +649,7 @@ def test_nvfp4_megamoe_forward_review_guards(monkeypatch):
         neg_preact_out = MoeEpTrainingForwardOutputs(
             **{**{k2: getattr(out_ref, k2) for k2 in out_ref.__dataclass_fields__}, "fc1_preact": torch._neg_view(out_ref.fc1_preact)}
         )
-        with pytest.raises(ValueError, match="lazy-negative view"):
+        with pytest.raises(ValueError, match="fc1_preact must not be a negative view"):
             op.training_forward(x_norm, ids_pos, topk_weights, weights=fw, out=neg_preact_out)
 
         # 5c. Large fc1_norm_const (2**127) with tiny post-SwiGLU activation (2**-126) must not clamp
@@ -787,3 +791,41 @@ def test_nvfp4_inference_refusal_participates_in_ep_preflight(monkeypatch, metho
         else:
             with pytest.raises(RuntimeError, match="inference entry failed.*NotImplementedError"):
                 mxfp8_op.autotune_inference(x, w1, w2, topk_idx, topk_weights, candidates=[MoeEpTuningConfig()])
+
+
+@pytest.mark.cpu_only_test
+def test_nvfp4_output_positions_and_shared_keywords():
+    record = MoeEpTrainingForwardOutputs(*range(10), shared_output=10)
+    assert (record.saved_a, record.saved_sfa, record.route_slots, record.activation_norms) == (6, 7, 8, 9)
+    assert record.shared_output == 10
+    assert record.shared_fc1_preact is None
+
+
+@pytest.mark.cpu_only_test
+def test_nvfp4_rejects_rubin_options_before_backend_creation():
+    from cudnn import MoeEpTuningConfig
+
+    config = _make_config()
+    with MoeEp(config) as op:
+        with pytest.raises(NotImplementedError, match="Shared Expert"):
+            op.prepare_training(enable_shared_expert=True)
+        with pytest.raises(ValueError, match="enable_combine_wgrad"):
+            op.prepare_training(enable_combine_wgrad=True)
+    sm = MoeEpTuningConfig(dgrad_optimization="sm_specialized")
+    with MoeEp(replace(config, training_backward_tuning=sm)) as op:
+        with pytest.raises(NotImplementedError, match="sm_specialized"):
+            op.prepare_training()
+    shared = MoeEpTuningConfig(shared_expert_token_back_warps=4)
+    with MoeEp(replace(config, training_forward_tuning=shared)) as op:
+        with pytest.raises(ValueError, match="shared_expert_token_back_warps"):
+            op.prepare_training()
+
+
+@pytest.mark.cpu_only_test
+def test_nvfp4_lazy_exports():
+    import cudnn
+    import cudnn.moe_ep as moe_ep
+
+    for name in ("MoeEpNvfp4ForwardWeights", "MoeEpNvfp4FusedForwardWeights", "MoeEpNvfp4BackwardWeights", "nvfp4_moe_ep_apply"):
+        assert name in moe_ep.__all__
+        assert getattr(cudnn, name) is getattr(moe_ep, name)

@@ -6,18 +6,51 @@ A claimed token's topk rows are contiguous in the landing buffer: one TMA copy s
 ``TopkReduce._reduce_cell`` reduces them, so the result equals a ``TopkReduce`` launch bit for bit.
 Thread 0 claims tokens and issues the copies into a ring of ``stages`` slots (``full`` / ``empty`` mbarriers); the
 other warps reduce, taking turns over the tokens' cell groups. The ring sits in a given SMEM span
-(``smem_plan.plan_reduce_ring``); the landing buffer must be complete before ``run``.
+(``combine_smem_plan.plan_reduce_ring``); the landing buffer must be complete before ``run``.
 """
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import cutlass
 import cutlass.cute as cute
+from cutlass.base_dsl.dsl import get_mlir_types, new_from_mlir_values
+from cutlass.base_dsl.runtime.jit_arg_adapters import JitArgAdapterRegistry
+from cutlass.base_dsl.typing import get_c_pointers
 from cutlass.cutlass_dsl import Int32, Int64
 
-from ......helpers.ptx_helpers import tma_load_1d
-from ......helpers.topk_reduce import TopkReduce
-from ......quant_def import CombineFormat
-from .smem_plan import plan_reduce_ring
+from ...helpers.ptx_helpers import tma_load_1d
+from ...helpers.topk_reduce import TopkReduce
+from ...quant_def import CombineFormat
+from .combine_smem_plan import plan_reduce_ring
+
+
+class CombineBuffers(NamedTuple):
+    """Buffers of the push and the reduce. ``counter`` / ``aux`` are zeroed once, before the first launch."""
+
+    src_pool: cute.Tensor   # (pool rows, row_bytes) uint8: the rows to push, CombinePush's row format
+    metadata: cute.Tensor   # the pool rows' token source metadata
+    counts: cute.Tensor     # Int32[experts]: the producer's per-expert row counts (device)
+    landing: cute.Tensor    # (T, topk, row_bytes) uint8, symmetric
+    counter: cute.Tensor    # symmetric Int64[counter_words]
+    aux: cute.Tensor        # local Int32[aux_words]
+    output: cute.Tensor     # (T, hidden): the reduced grad_x
+    mapper: object          # SymmetricBufferHost of the symmetric pool
+    my_rank: Int32
+
+    # the DSL adapts only top-level arguments, so the group adapts its mapper itself before flattening
+    def _jit_fields(self) -> tuple:
+        adapter = JitArgAdapterRegistry.get_registered_adapter(self.mapper)
+        return tuple(self._replace(mapper=adapter(self.mapper))) if adapter else tuple(self)
+
+    def __c_pointers__(self) -> list:
+        return get_c_pointers(self._jit_fields())
+
+    def __get_mlir_types__(self) -> list:
+        return get_mlir_types(self._jit_fields())
+
+    def __new_from_mlir_values__(self, values: list) -> "CombineBuffers":
+        return CombineBuffers(*new_from_mlir_values(self._jit_fields(), values))
 
 
 class TopkReduceRole(TopkReduce):
@@ -153,4 +186,4 @@ class TopkReduceRole(TopkReduce):
                     go = Int32(0)
 
 
-__all__ = ["TopkReduceRole"]
+__all__ = ["CombineBuffers", "TopkReduceRole"]

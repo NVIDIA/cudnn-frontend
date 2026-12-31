@@ -47,8 +47,8 @@ about 60 GiB on compute capability 12.x; fe-cublas, which holds a bf16 copy of e
 on compute capability 12.x).
 A prompt goes through the decode step, one step per prompt token, unless --prompt-route prompt-pass feeds it in prompt
 passes.  A run on that route keeps a bf16 copy of every weight a reference chain of a pass multiplies on beside what
-its stack holds: with the 27B checkpoint about 15 GiB more on the stack native on compute capability 10.0 and about
-51 GiB on 10.3 and 10.7; on the stack fe-entries about 13 GiB and about 34 GiB; none on the stack fe-cublas, which
+its stack holds: with the 27B checkpoint about 15 GiB more on the stack native on compute capability 10.0 and 10.7
+and about 51 GiB on 10.3; on the stack fe-entries about 13 GiB and about 34 GiB; none on the stack fe-cublas, which
 holds a copy of every weight.  With draft tokens the route calls the
 drafter once behind every pass, on reference chains.
 With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request; its verify step is
@@ -183,7 +183,7 @@ def _arguments(argv):
         choices=PROMPT_ROUTES,
         help="how a prompt reaches its first new token.  decode-step (default): one decode step per prompt token.  prompt-pass: prompt passes over "
         "chunks of every sequence, each block of a pass a reference chain but where a kernel row of the printed table of a pass serves it, on "
-        "compute capability 10.0 (which blocks: by the stack, the sequence count and the rows of the pass): the route states no speed, its "
+        "compute capability 10.0 and 10.7 (which blocks: by the stack, the sequence count and the rows of the pass): the route states no speed, its "
         "tokens can differ from the "
         "default route's on a provider stack, and the run holds its passes against decode steps of the reference stack in its last line "
         '(--pass-check-tokens); see "The prompt pass" in samples/models/qwen_dense/README.md.  With draft tokens the drafter is called once '

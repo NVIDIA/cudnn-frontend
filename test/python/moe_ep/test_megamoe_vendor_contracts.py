@@ -163,7 +163,7 @@ def test_megamoe_rejects_incompatible_descriptors(bi_factory):
         (dict(topk=5), "topk"),
         (dict(world_size=3), "equal expert shards"),
         (dict(max_recv_size_per_rank=511), "receive capacity"),
-        (dict(max_recv_size_per_rank=511, data_token_capacity=1024), "receive capacity"),
+        (dict(max_recv_size_per_rank=511, data_token_capacity=1024), "max_recv_size_per_rank"),
         (dict(data_token_capacity=512), "data_token_capacity"),
     ]:
         with pytest.raises(ValueError, match=message):
