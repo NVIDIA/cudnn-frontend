@@ -153,7 +153,7 @@ class TestD128Fp8PhysicalOrigins:
 
 @requires_rubin
 class TestNativeFp8WholeGroupPack:
-    """Whole-group PackGQA on the paged D64 / D128 per-tensor FP8 multi-Q body: dead tail rows write nothing."""
+    """Whole-group PackGQA on the paged D64 / D128 / D256 per-tensor FP8 bodies (multi-Q, swap-AB and D256 single-Q): dead tail rows write nothing."""
 
     from sdpa.frost import native_fp8_decode_sm100 as _decode
     from sdpa.frost import native_fp8_decode_determinism as _determinism
@@ -189,7 +189,8 @@ class TestFp8PersistentSm107:
 
 @requires_rubin
 class TestNativeFp8PagedSwapAB:
-    """Paged D128 per-tensor FP8 decode on the swap-AB body: replay, batch-order and warm-refill bytes; the graph routes (D128 past eight rows, D64 in one unit)."""
+    """Paged D128 and D256 per-tensor FP8 decode on the swap-AB body: replay, batch-order and warm-refill bytes; the graph routes
+    (D128 past eight rows, D64 in one unit)."""
 
     from sdpa.frost import native_fp8_decode_determinism as _determinism
 

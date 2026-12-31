@@ -274,8 +274,8 @@ def _sm100_window_decode_partial_pack(row: str, facts) -> bool:
 
 def _sm100_window_decode_swap_ab(row: str, facts) -> bool:
     """cc 10.0 windowed single-row D128 decode on the swap-AB tile's eight-row body (the heuristics' own eligibility: paged, padded
-    Q, G <= 8), the family sm100_window_decode_famkey_20261229 timed apart from the single-Q tile. G = 16 rides the 16-row swap-AB
-    body but was timed in the single-Q class and stays there."""
+    Q, G <= 8), the family sm100_window_decode_famkey_20261229 timed apart from the single-Q tile. G = 16 rides the 16-row body:
+    `_sm100_window_decode_swap_ab16`."""
     from cudnn.sdpa.fwd import heuristics
 
     group = facts.h_q // max(1, facts.h_kv)
@@ -287,6 +287,23 @@ def _sm100_window_decode_swap_ab(row: str, facts) -> bool:
         and (facts.d_qk, facts.d_v) == (128, 128)
         and group <= 8
         and heuristics.sm100_d128_paged_swap_ab(facts, 1, group, 1) > 0
+    )
+
+
+def _sm100_window_decode_swap_ab16(row: str, facts) -> bool:
+    """cc 10.0 windowed single-row D128 decode off the 128-key tile at G = 16, which runs the swap-AB tile's sixteen-row body: the
+    class sm100_window_decode_g16_20261230 timed. On the tile, G = 16 stays in the single-Q class (no rule beat its entry there)."""
+    from cudnn.sdpa.fwd import heuristics
+
+    return (
+        row == "sdpa_fwd_prefill_sm100"
+        and tuple(facts.device_cc or ()) == (10, 0)
+        and facts.s_q == 1
+        and facts.window_left is not None
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and facts.s_kv % 128 != 0
+        and facts.h_q == 16 * facts.h_kv
+        and heuristics.sm100_d128_paged_swap_ab(facts, 1, 16, 1) == 16
     )
 
 
@@ -330,6 +347,17 @@ def _sm100_q1_paged_d128_untimed_group(row: str, facts) -> bool:
     two 2-32 only, and other groups run other kernels and splits (G10 on the single-row tile ran 2.8x the backend on GB200)."""
     g = facts.h_q // max(1, facts.h_kv)
     return _sm100_q1_paged_decode(row, facts) and facts.d_qk == 128 and (g & (g - 1) != 0 or g > 32)
+
+
+def _sm100_q1_paged_d128_swap_ab_rows(row: str, facts) -> int:
+    """The swap-AB body rows (8 or 16) a padded D128 :func:`_sm100_q1_paged_decode` graph at a timed group runs, else 0. Groups 2-8 run
+    the eight-row body, 16 the sixteen-row body, 32 the single-Q tile: each keys apart, as its windowed twins do."""
+    from cudnn.sdpa.fwd import heuristics
+
+    g = facts.h_q // max(1, facts.h_kv)
+    if not (_sm100_q1_paged_decode(row, facts) and facts.d_qk == 128 and g in (2, 4, 8, 16)):
+        return 0
+    return heuristics.sm100_d128_paged_swap_ab(facts, 1, g, 1)
 
 
 def _sm107_verify_partial_pack(row: str, facts) -> bool:
@@ -688,8 +716,14 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         group = "gqa_xwide"
     if group == "gqa" and _sm100_q1_paged_d128_untimed_group(row, facts):
         group = "gqa_untimed"
+    if group == "gqa":
+        swap_ab_rows = _sm100_q1_paged_d128_swap_ab_rows(row, facts)
+        if swap_ab_rows in (8, 16):
+            group = "gqa_swap_ab" if swap_ab_rows == 8 else "gqa_swap_ab16"
     if group == "gqa" and _sm100_window_decode_swap_ab(row, facts):
         group = "gqa_swap_ab"
+    if group == "gqa" and _sm100_window_decode_swap_ab16(row, facts):
+        group = "gqa_swap_ab16"
     if group == "gqa" and _sm100_q1_paged_decode(row, facts, thd=True):
         # THD Q keys apart of the padded-Q entries; sm100_q1_paged_untimed_v5 timed THD groups 2-32 only.
         group = "gqa_untimed" if facts.h_q // max(1, facts.h_kv) > 32 else "gqa_thd"
@@ -1170,10 +1204,15 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # sides (changed-cell geomean 0.603 / 0.617, no losing cell).
     # sm100_q1_paged_d128_v4_20261227: its 168 holdout cells timed in f16 (same board and backend) passed the same bar on both D128
     # sides (changed-cell geomean 0.886 / 0.928).
+    # sm100_q1_paged_d128_swap_ab_20261231: its 80 holdout cells timed in f16 (B200, cuDNN 9.24.0.43 and 9.30.0.39) under the bf16 rules:
+    # changed-cell geomean 0.921 / 0.904 (G 16 off the tile, no losing cell); G 2-8 on the tile changed no cell. Its 40 G 16 on-tile
+    # holdout2 cells in f16 under the bf16 tree: changed-cell geomean 0.717 / 0.711, no losing cell.
     # sm100_q1_paged_untimed_v5_20261228: its 172 holdout cells timed in f16 (same board and backend) passed the same bar on all six class sides
     # (changed-cell geomean 0.163-0.586, net time saved > 0).
     # sm100_window_decode_famkey_20261229: its 144 holdout cells timed in f16 (B200, cuDNN 9.24.0.43 and 9.30.0.39) passed the bf16 rules'
     # bar on both swap-AB class sides (changed-cell geomean 0.843-0.874 / 0.796-0.801, worst 1.083).
+    # sm100_window_decode_g16_20261230: its 80 holdout cells timed in f16 (B200, cuDNN 9.24.0.43 and 9.30.0.39) under the bf16 rule: changed-cell
+    # geomean 0.813 / 0.854, net time saved 328 / 242 us, worst 1.140.
     # sm100_window_decode_v930_20261230: its 120 holdout cells timed in f16 (B200, cuDNN 9.24.0.43 and 9.30.0.39) under the bf16 rule: changed-cell
     # geomean 0.827 / 0.760, net time saved 1822 / 1417 us, worst 1.131.
     ("sdpa_fwd_prefill_sm100", "f16"): (
@@ -1192,12 +1231,14 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm100_paged_d64_d256_prefill_20261111",
                 "sm100_paged_unpacked_short_q_20261128",
                 "sm100_prefill_d192_gaps_20261118",
+                "sm100_q1_paged_d128_swap_ab_20261231",
                 "sm100_q1_paged_d128_v4_20261227",
                 "sm100_q1_paged_d64_d128_v2_20261227",
                 "sm100_q1_paged_d64_wide_group_v3_20261227",
                 "sm100_q1_paged_untimed_v5_20261228",
                 "sm100_swa_prefill_20261031",
                 "sm100_window_decode_famkey_20261229",
+                "sm100_window_decode_g16_20261230",
                 "sm100_window_decode_v930_20261230",
                 "sm100_window_decode_v2_20261121",
                 "sm103_swa_prefill_20261031",
@@ -1466,6 +1507,25 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "none", False, "gqa", True): Entry(
         "le", 15.364, "sm100_q1_paged_d128_v4_20261227", "kv"
     ),
+    # study sm100_q1_paged_d128_swap_ab_20261231 (B200 1000 W and GB200, cold timing, cuDNN 9.24.0.43 and 9.30.0.39): the swap-AB bodies of
+    # the classes above, keyed apart (`_sm100_q1_paged_d128_swap_ab_rows`). Fitted where the holdout passed (G 16 on the tile: a second,
+    # fresh holdout); the other sides keep the entries above, under their study.
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "none", False, "gqa_swap_ab", False): Entry(
+        "le", 30.324, "sm100_q1_paged_d128_swap_ab_20261231", "cost", ("ge", 9.904, "kv")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "none", False, "gqa_swap_ab", True): Entry(
+        "le", 15.364, "sm100_q1_paged_d128_v4_20261227", "kv"
+    ),
+    # G 16 on the tile: the entry above, or FROST at any cache past 2^9.696 keys when the launch has fewer tile units than SMs (log2 6.281).
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "none", False, "gqa_swap_ab16", False): Entry(
+        "tree",
+        None,
+        "sm100_q1_paged_d128_swap_ab_20261231",
+        tree=("tiles", 6.281, ("kv", 9.696, False, True), ("kv", 9.696, False, ("cost", 30.195, True, False))),
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "none", False, "gqa_swap_ab16", True): Entry(
+        "ge", 1.953, "sm100_q1_paged_d128_swap_ab_20261231", "tiles", ("ge", 9.574, "kv")
+    ),
     # study sm100_q1_paged_d64_wide_group_v3_20261227 (B200 1000 W, cold timing, cuDNN 9.24.0.43 fit, 9.24 + 9.30.0.32 holdout, GB200 check):
     # whole packs at GQA group 16 / 32 (`_sm100_q1_paged_d64_wide_group`); FROST leads the whole class.
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "none", False, "gqa_wide", False): Entry(
@@ -1512,6 +1572,11 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa_swap_ab", True): Entry(
         "le", 12.085, "sm100_window_decode_famkey_20261229", "rows", ("ge", 6.696, "tiles")
+    ),
+    # study sm100_window_decode_g16_20261230: G = 16 off the KV tile runs the swap-AB tile's sixteen-row body (B200 and GB200, cuDNN
+    # 9.24.0.43 and 9.30.0.39); FROST leads below a grid ceiling once the cache is long.
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa_swap_ab16", True): Entry(
+        "le", 10.489, "sm100_window_decode_g16_20261230", "tiles", ("ge", 12.01, "kv")
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa_partial", False): Entry(
         "le", 11.246, "sm100_window_decode_v2_20261121", "rows", ("ge", 7.292, "tiles")

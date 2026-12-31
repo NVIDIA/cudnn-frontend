@@ -22,9 +22,11 @@ class SdpaBwdDslSm107D256FourByOne(SdpaBwdDslSm107):
 
         Smaller chunks share their group's single K head in the grouped dQ
         rendering. Keep FP16, packed, per-member dQ and other arch lines on
-        their original whole-group choices.
+        their original whole-group choices. A group of one head has nothing to split, so it never asks the device.
         """
-        return not self.thd and self.dtype == torch.bfloat16 and _sm107.DQ_SINGLE_LAUNCH and 107 <= _prepared._sm(self) <= 109
+        if self.thd or self.dtype != torch.bfloat16 or not _sm107.DQ_SINGLE_LAUNCH or self._gqa_group <= 1:
+            return False
+        return 107 <= _prepared._sm(self) <= 109
 
     def _check_head_dims(self):
         self._value_error_if(

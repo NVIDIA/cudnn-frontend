@@ -28,6 +28,14 @@ IDS = [
     "e4-e4-d64-q3-g8",
     "e5-bf16-d64-q4-g4-split4",
 ]
+# The D256 flavor of the swap-AB tile (contract.d256_tile): 16 and 32 columns, a padded width. Replay and batch
+# invariance only (no golden).
+D256_CASES = [
+    (torch.float8_e4m3fn, torch.bfloat16, 1, 8, 256, 256, 4, True, True, False),
+    (torch.float8_e5m2, torch.float8_e4m3fn, 4, 8, 256, 256, 1, True, True, True),
+    (torch.float8_e4m3fn, torch.float16, 2, 4, 192, 224, 2, False, False, False),
+]
+D256_IDS = ["e4-bf16-d256-q1-g8-split4", "e5-e4-d256-q4-g8-unit32-log2", "e4-f16-d192-v224-q2-g4-split2-no-amax-stats"]
 
 
 def _runner(
@@ -54,8 +62,8 @@ def _runner(
     arch = "sm107" if torch.cuda.get_device_capability() == (10, 7) else "sm100"
     if arch == "sm107" and body == "swap_ab" and max(d, dv) <= 64:
         pytest.skip("cc 10.7 serves paged per-tensor FP8 D64 on its multi-Q body only")
-    if arch == "sm107" and body not in ("swap_ab", "multi_q", "d256"):
-        pytest.skip("cc 10.7 serves paged per-tensor FP8 on its swap-AB, multi-Q and D256 bodies")
+    if arch == "sm107" and body not in ("swap_ab", "multi_q", "single_q"):
+        pytest.skip("cc 10.7 serves paged per-tensor FP8 on its swap-AB, multi-Q and D256 single-Q bodies")
     if arch == "sm107" and body == "multi_q" and d == 128 and cga != 2:
         pytest.skip("the cc 10.7 D128 multi-Q body runs two-CTA clusters")
 
@@ -166,26 +174,41 @@ def _runner(
                 cga=cga,
                 split_kv=split,
                 pack_gqa=True,
-                swap_ab=swap_ab if swap_ab is not None else (1 if body == "swap_ab" and (max(d, dv) <= 64 or arch == "sm107") else None),
+                # The D256 flavor is bound below as the selected implementation; the adapter's SWAP_AB request names D64 / D128.
+                swap_ab=swap_ab if swap_ab is not None else (1 if body == "swap_ab" and max(d, dv) <= 128 and (max(d, dv) <= 64 or arch == "sm107") else None),
                 sched_policy=sched_policy,
             )
+            if body == "swap_ab" and max(d, dv) > 128:
+                # The D256 flavor of the swap-AB tile (contract.d256_tile) at the residency the graph engine builds for this batch:
+                # one CTA per SM, or two past one wave of 16-column units (contract.d256_resident_ctas).
+                from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.contract import Geometry as SwapAB, d256_resident_ctas, d256_tile
+                from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_swap_ab.contract import Geometry as RubinSwapAB
+
+                tile, live = d256_tile(sq * h, h, torch.cuda.get_device_capability(), n_q)
+                sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+                resident = d256_resident_ctas(tile, b * -(-sq // max(1, tile // h)), split, sms)
+                api._selected_kernel = (RubinSwapAB if arch == "sm107" else SwapAB)(
+                    d_flavor=256, query_tile=tile, decode_q_tile=tile, live_columns=live, resident_ctas=resident
+                )
             if body != "swap_ab":
                 # The fixed implementation record the graph engine binds before support: it owns the packing contract.
                 from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_dual_kv.contract import Geometry as DualKv
                 from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_multi_q.contract import Geometry as MultiQ
-                from cudnn.sdpa.fwd.kernels.sm100.d256_fp8_single_q.contract import Geometry as D256
+                from cudnn.sdpa.fwd.kernels.sm100.d256_fp8_single_q.contract import Geometry as SingleQ
                 from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q.contract import Geometry as RubinMultiQ
-                from cudnn.sdpa.fwd.kernels.sm107.d256_fp8_single_q.contract import Geometry as RubinD256
+                from cudnn.sdpa.fwd.kernels.sm107.d256_fp8_single_q.contract import Geometry as RubinSingleQ
 
                 if arch == "sm107":
-                    api._selected_kernel = RubinD256() if body == "d256" else RubinMultiQ(d_flavor=d, cga=cga)
+                    api._selected_kernel = RubinSingleQ() if body == "single_q" else RubinMultiQ(d_flavor=d, cga=cga)
                 else:
-                    api._selected_kernel = {"dual_kv": DualKv(), "d256": D256()}.get(body) or MultiQ(d_flavor=d, cga=cga)
+                    api._selected_kernel = {"dual_kv": DualKv(), "single_q": SingleQ()}.get(body) or MultiQ(d_flavor=d, cga=cga)
             api.check_support()
             api.compile()
             source = "sm100" if body == "swap_ab" else arch
-            assert api._k_mod.__file__.endswith(f"{arch}/d256_fp8_single_q/kernel.py" if body == "d256" else f"{source}/d128_fp8_{body}/kernel.py")
-            if body == "swap_ab":
+            assert api._k_mod.__file__.endswith(f"{arch}/d256_fp8_single_q/kernel.py" if body == "single_q" else f"{source}/d128_fp8_{body}/kernel.py")
+            if body == "swap_ab" and max(d, dv) > 128:
+                assert (api._k_mod.COLS, api._k_mod.N_Q, api._k_mod.TILE_K, api._k_mod.STAGES) == (live, tile, 256, 3 if resident == 2 else 6)
+            elif body == "swap_ab":
                 # Nine or more packed rows fill sixteen live columns on cc 10.0 / 10.3 (D64: a group dividing 8, two groups past 16
                 # rows) and, at D128, on cc 10.7.
                 cc = torch.cuda.get_device_capability()
@@ -255,7 +278,7 @@ def _runner(
     return run, before, buffers, prepare, outputs
 
 
-@pytest.mark.parametrize("dtype,out_dtype,sq,h,d,dv,split,amax,stats,log2", CASES, ids=IDS)
+@pytest.mark.parametrize("dtype,out_dtype,sq,h,d,dv,split,amax,stats,log2", CASES + D256_CASES, ids=IDS + D256_IDS)
 def test_replay_batch(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2):
     run, _, _, _, _ = _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2)
     target = assert_replays(lambda: run([0]), repeats=4)
@@ -274,8 +297,8 @@ def test_replay_batch(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2):
         ("dual_kv", torch.float8_e4m3fn, torch.bfloat16, 4, 6, 128, 4, 1),
         ("multi_q", torch.float8_e5m2, torch.float8_e4m3fn, 8, 10, 64, 1, 1),
         ("multi_q", torch.float8_e4m3fn, torch.bfloat16, 4, 6, 128, 4, 2),
-        ("d256", torch.float8_e4m3fn, torch.bfloat16, 4, 6, 256, 2, 1),
-        ("d256", torch.float8_e4m3fn, torch.bfloat16, 1, 6, 256, 1, 1),
+        ("single_q", torch.float8_e4m3fn, torch.bfloat16, 4, 6, 256, 2, 1),
+        ("single_q", torch.float8_e4m3fn, torch.bfloat16, 1, 6, 256, 1, 1),
     ],
     ids=["dual_kv-g6-q4-split4", "multi_q-d64-g10-q8", "multi_q-cga2-g6-q4-split4", "d256-g6-q4-split2", "d256-g6-q1-single-tile"],
 )
@@ -446,7 +469,7 @@ def test_golden(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2):
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group("gpu_exclusive")
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2], ids=["e4m3", "e5m2"])
-@pytest.mark.parametrize("d,sq", [(128, 1), (64, 3)], ids=["d128-q1", "d64-q3"])
+@pytest.mark.parametrize("d,sq", [(128, 1), (64, 3), (256, 1)], ids=["d128-q1", "d64-q3", "d256-q1"])
 def test_warm_refill(dtype, d, sq):
     from warm_stress import StressCase, assert_warm_stress
 
@@ -463,11 +486,11 @@ def test_warm_refill(dtype, d, sq):
     expected = {name: value if name == "amax" else value.expand((b,) + value.shape[1:]).contiguous() for name, value in reference.items()}
     assert_bitwise(outputs(t), expected, "stress batch invariance")
     # Five visited KV tiles issue five K loads and five V loads, refilling the
-    # five-slot ring within one CTA. Four CTA waves exercise the reuse order (one CTA per token unit, head group and split).
+    # STAGES-slot ring within one CTA. Four CTA waves exercise the reuse order (one CTA per token unit, head group and split).
     m = launch.kernel_module
     ctas = b * -(-sq // m.Q_BOX_TOKENS) * (8 // m.HEADS_PER_TILE) * m.SPLIT_KV
     assert_warm_stress(
-        StressCase(f"FP8 D{d} Q{sq} five-slot decode", launch, outputs(t), thread_blocks=ctas, refills_per_launch=5, reference=expected),
+        StressCase(f"FP8 D{d} Q{sq} {m.STAGES}-slot decode", launch, outputs(t), thread_blocks=ctas, refills_per_launch=10 - m.STAGES, reference=expected),
         warm=256,
         poisoned=256,
     )

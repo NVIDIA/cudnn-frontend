@@ -1288,7 +1288,8 @@ def test_sm90_decode_split_uses_its_own_constants(monkeypatch, s_q, causal, wind
         (2, True, None, False, 128, (10, 0), True),
         (8, True, None, False, 128, (10, 0), True),
         (2, True, None, False, 128, (10, 3), False),
-        (2, True, None, False, 128, (10, 0, 152), False),  # a Grace-Blackwell board (152 SMs)
+        (2, True, None, False, 128, (10, 0, 152), True),  # a Grace-Blackwell board (152 SMs)
+        (2, True, None, False, 128, (10, 0, 160), False),  # an SM count the constants were not timed on
         (16, True, None, False, 128, (10, 0), False),
         (2, True, 128, False, 128, (10, 0), False),
         (2, True, None, True, 128, (10, 0), False),
