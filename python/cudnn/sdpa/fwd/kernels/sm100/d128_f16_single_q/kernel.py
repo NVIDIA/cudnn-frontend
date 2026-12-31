@@ -554,25 +554,23 @@ def _device_split_count(meta_t, n_batch, sm_count, split_rows, split_pitch):
     if ws_cap >= cutlass.Int32(2):
         count = cutlass.Int32(2)
     if cutlass.const_expr(DEVICE_SPLIT_MODEL == 1):
-        # waves x (chunk tiles + per-CTA cost) + per-partial combine, in fifths of a KV tile; lane i prices candidate i. Each
-        # partition keeps at least two KV tiles. The price saturates far past any launch this serves, keeping the encoding in Int32.
-        none1 = cutlass.Int32(0x7FFFFFFF)
-        priced = none1
-        for i in cutlass.range_constexpr(len(DEVICE_SPLIT_MODEL1_SPLITS)):
+        # waves x (chunk tiles + per-CTA cost) + per-partial combine, in fifths of a KV tile; lane i prices candidate i, every lane on
+        # one path (the rule runs at every CTA's start). Each partition keeps at least two KV tiles. The price saturates far past any
+        # launch this serves; the low six bits carry the count, so the warp minimum decodes without a lookup.
+        c = cutlass.Int32(DEVICE_SPLIT_MODEL1_SPLITS[0])
+        for i in cutlass.range_constexpr(1, len(DEVICE_SPLIT_MODEL1_SPLITS)):
             if lane == cutlass.Int32(i):
                 c = cutlass.Int32(DEVICE_SPLIT_MODEL1_SPLITS[i])
-                if (c <= ws_cap) & (kv_tiles // c >= cutlass.Int32(2)):
-                    waves = (units * c + sms - cutlass.Int32(1)) // sms
-                    chunk = cutlass.Int32(5) * ((kv_tiles + c - cutlass.Int32(1)) // c) + cutlass.Int32(DEVICE_SPLIT_MODEL1_CTA)
-                    price = cute.math.min(waves, cutlass.Int32(1 << 12)) * cute.math.min(chunk, cutlass.Int32(1 << 13)) + c
-                    priced = price * cutlass.Int32(32) + lane
+        waves = cute.math.min((units * c + sms - cutlass.Int32(1)) // sms, cutlass.Int32(1 << 11))
+        chunk = cute.math.min(cutlass.Int32(5) * ((kv_tiles + c - cutlass.Int32(1)) // c) + cutlass.Int32(DEVICE_SPLIT_MODEL1_CTA), cutlass.Int32(1 << 13))
+        none1 = cutlass.Int32(0x7FFFFFFF)
+        priced = none1
+        if (lane < cutlass.Int32(len(DEVICE_SPLIT_MODEL1_SPLITS))) & (c <= ws_cap) & (kv_tiles // c >= cutlass.Int32(2)):
+            priced = (waves * chunk + c) * cutlass.Int32(64) + c
         for i in cutlass.range_constexpr(5):
             priced = cute.math.min(priced, cute.arch.shuffle_sync_bfly(priced, 1 << i))
         if priced != none1:
-            pick = priced % cutlass.Int32(32)
-            for i in cutlass.range_constexpr(len(DEVICE_SPLIT_MODEL1_SPLITS)):
-                if pick == cutlass.Int32(i):
-                    count = cutlass.Int32(DEVICE_SPLIT_MODEL1_SPLITS[i])
+            count = priced % cutlass.Int32(64)
     else:
         cap = cute.math.min(cute.math.min(cutlass.Int32(DEVICE_SPLIT_MAX), kv_tiles // cutlass.Int32(4)), ws_cap)
         # One candidate count per lane; the warp minimum of (work, count) is the serial search's first minimum.
