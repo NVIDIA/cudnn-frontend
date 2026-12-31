@@ -194,8 +194,42 @@ In a 64-GPU NVFP4 MoE training run on GB300 trays, one run of 250 iterations per
   colwise RHT cast, Hadamard amax and NVFP4 transpose kernels took 16.5 ms less per step with the bound and 22.9 ms less with the exact
   amax (0.9 % and 1.2 % of the step). FC1 accounts for about 10 ms of each.
 - **Per call.** The fused kernel took about 9 % longer than the dSReLU kernel it replaces, against 0.97-0.99x in the benchmark above.
-  It removes a 0.32 ms colwise RHT cast per call, plus a 0.26 ms amax pass with the exact amax.
+  It removes a 0.32 ms colwise RHT cast per call, plus a 0.26 ms amax pass with the exact amax. The run predates the fix in the next
+  section: its activations have many all-zero blocks, which the benchmark's random input does not.
 - **Step time.** -0.22 % (bound) and -0.51 % (exact) against the baseline, within one standard error of the run (0.4-0.8 %).
+
+### All-zero 16-token blocks
+
+Trained squared-ReLU activations are mostly zero, so many 16-token blocks are all zero and get decode scale 0. The encode scale of a
+block is `min(1 / (decode scale * gd), FLT_MAX)` with an IEEE reciprocal (`rcp.rn.f32`, which keeps TE's bytes). A zero input fails
+the reciprocal's fast-path range check, so those lanes called its slow subroutine and their warps diverged. A GPU-metrics profile of the
+training run above showed the fused kernel spending 11 % more cycles per call than the dSReLU kernel at the same SM clock, with equal
+tensor-core and DRAM work. `encode_scale_rcp` now returns `FLT_MAX` for a +0 input, the value the reciprocal gave, without computing it.
+
+The outputs are unchanged byte for byte. Every output of the three kernels below matches the previous kernel's in every data mode,
+except `dprob`, which already differs between two runs of the previous kernel. The helper also matches `min(rcp.rn(x), FLT_MAX)` on
+all 2^32 f32 inputs on both GPUs.
+
+The kernels are called as TE calls them: the wrapper with the dynamic scheduler, `use_dsrelu_reuse`, discrete expert weights, sign mask
+0xD7E8 and one encode scale per expert, on the uniform 8 x 10240 vector. Times are the median of 40 CUDA-graph replays in ms, averaged
+over two runs in opposite order on two GPUs, previous kernel -> this one:
+
+| GPU | activation input | zero-scale blocks | (a) dSReLU | (d) fused | (e) fused, exact amax | (d)/(a) |
+|---|---|---|---|---|---|---|
+| GB300 | uniform random | 0.1 % | 1.391 | 1.291 -> 1.297 (+0.5 %) | 1.479 -> 1.477 (-0.2 %) | 0.928 -> 0.933 |
+| GB300 | 90 % of values negative | 31.5 % | 1.389 | 1.526 -> 1.296 (-15.1 %) | 1.725 -> 1.475 (-14.5 %) | 1.099 -> 0.933 |
+| GB300 | all negative | 100 % | 1.390 | 1.462 -> 1.295 (-11.4 %) | 1.667 -> 1.474 (-11.6 %) | 1.052 -> 0.932 |
+| SM107 | uniform random | 0.1 % | 0.809 | 0.737 -> 0.770 (+4.5 %) | 0.942 -> 0.944 (+0.2 %) | 0.911 -> 0.952 |
+| SM107 | 90 % of values negative | 31.5 % | 0.809 | 0.889 -> 0.770 (-13.4 %) | 1.004 -> 0.943 (-6.0 %) | 1.099 -> 0.952 |
+| SM107 | all negative | 100 % | 0.809 | 0.853 -> 0.770 (-9.8 %) | 0.978 -> 0.944 (-3.5 %) | 1.055 -> 0.952 |
+
+- **The fused kernel no longer depends on the data.** With 90 % of the inputs negative it was 1.10x the dSReLU kernel, close to the
+  training run. Now it takes 0.93x (GB300) and 0.95x (SM107) of it on every input.
+- **Uniform random input costs (d) +4.5 % on SM107** and nothing beyond noise elsewhere. Two other exact forms of the guard, a
+  hand-written reciprocal fast path and a branch around the reciprocal, cut that to +2.1 % and +2.5 %. On SM107 they cost (e) +3.7 % and
+  +2.3 % instead, and on GB300 they cost (d) +1.6 % and +2.2 %. These differences come from how the whole epilogue is scheduled, not
+  from the guard's own latency.
+- The burst and steady-state tables above were measured before this change, on uniform random input.
 
 ## Earlier measurements
 
@@ -258,7 +292,6 @@ same time within 0.5 %. The kernel stack needs DSL >= 4.8.0 (4.6.0 cannot import
 * MXFP8: the fusion is the NVFP4 colwise RHT quantization and has no MXFP8 counterpart here.
 * The convergence effect of the 4x bound. The wgrad consumption is tested at the kernel level (`test_dsrelu_fused_rht_col_feeds_wgrad`),
   with a random NVFP4 operand A.
-* Why the fused kernel is about 9 % slower than the dSReLU kernel in the training run while it matches or beats it in the benchmark.
-  The training run differs in its per-expert sizes, in concurrent communication kernels, and in having every GPU of the tray busy.
+* The training step with the all-zero-block fix: the run was not repeated. The 90 %-negative input reproduces its per-call ratio.
 * An earlier design that adds the quantization to the existing act warps was not measured; the ncu analysis predicts that it does not pay (it
   lengthens a latency-bound critical path).
