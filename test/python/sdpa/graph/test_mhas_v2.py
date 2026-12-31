@@ -2528,7 +2528,7 @@ def _exec_sdpa_fp8_expect_frost(cfg, request, cudnn_handle, strict=True, engine=
         (64, 64): ("sdpa_fwd_sm100_d128_fp8_multi_q", "sdpa_fwd_sm100_d128_fp8_dual_kv", "sdpa_fwd_sm100_d128_fp8_swap_ab"),
         (128, 128): ("sdpa_fwd_sm100_d128_fp8_multi_q", "sdpa_fwd_sm100_d128_fp8_dual_kv", "sdpa_fwd_sm100_d128_fp8_swap_ab"),
         (192, 128): ("sdpa_fwd_sm100_d192_fp8_multi_q",),
-        (256, 256): ("sdpa_fwd_sm100_d256_fp8_single_q",),
+        (256, 256): ("sdpa_fwd_sm100_d256_fp8_single_q", "sdpa_fwd_sm100_d128_fp8_swap_ab"),
         (512, 512): ("sdpa_fwd_sm100_d512_fp8_role_split",),
     }
     owner_shape = padded_shape(cfg) if torch.cuda.get_device_capability() in ((10, 0), (10, 3)) else (cfg.d_qk, cfg.d_v)
@@ -2540,7 +2540,7 @@ def _exec_sdpa_fp8_expect_frost(cfg, request, cudnn_handle, strict=True, engine=
             (64, 64): ("sdpa_fwd_sm107_d128_fp8_multi_q",),
             (128, 128): ("sdpa_fwd_sm107_d128_fp8_multi_q", "sdpa_fwd_sm107_d128_fp8_swap_ab"),
             (192, 128): ("sdpa_fwd_sm107_d192_fp8_multi_q",),
-            (256, 256): ("sdpa_fwd_sm107_d256_fp8_single_q",),
+            (256, 256): ("sdpa_fwd_sm107_d256_fp8_single_q", "sdpa_fwd_sm107_d128_fp8_swap_ab"),
             (512, 512): ("sdpa_fwd_sm107_d512_fp8_role_split",),
         }.get(rubin_padded_shape(cfg), (engine,))
     keys = tuple(f"frost:{name}" for name in names)

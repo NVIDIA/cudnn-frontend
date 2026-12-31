@@ -2059,17 +2059,18 @@ def test_sm100_fp8_paged_swap_split_prices_only_swap_ab_plans(device_cc, monkeyp
     assert [k for e, k in before[-1] if e == swap] != [k for e, k in after[-1] if e == swap]
 
 
-# Recorded split x reduction-form ladders of the paged FP8 D128 swap-AB tile (GB200 and GB300, 152 SMs; VR200, 212 SMs): every
-# cell's time in us at each split, "<split>" over two launches and "<split>c" in-launch; 16- and 32-column units first, then the
-# 64-row body. FP8_SWAP_AB_SPLIT_COSTS serves cc 10.0 and 10.3 with one model and cc 10.7 with its own; the bounds sit above
-# each capability's regret.
-_D128_SWAP_SPLIT_LADDERS = "swap_split_ladders_sm100_fp8_d128.json"
-_D128_SWAP_SPLIT_GEOMEAN_BOUND = 1.02
-_D128_SWAP_SPLIT_CELL_BOUND = 1.12
+# Recorded split x reduction-form ladders of the paged FP8 swap-AB tile's D128 and D256 flavors (GB200 and GB300, 152 SMs;
+# VR200, 212 SMs): every cell's time in us at each split, "<split>" over two launches and "<split>c" in-launch. The D128
+# flavor's 16- and 32-column units first, then the 64-row body; the D256 flavor's units in their own file (each cell names
+# its "d"). FP8_SWAP_AB_SPLIT_COSTS serves cc 10.0 and 10.3 with one model and cc 10.7 with its own; the bounds (geomean per
+# part, cell) sit above each capability's regret.
+_D128_D256_SWAP_SPLIT_LADDERS = (("swap_split_ladders_sm100_fp8_d128.json", 1.12), ("swap_split_ladders_sm100_fp8_d256.json", 1.2))
+_D128_D256_SWAP_SPLIT_GEOMEAN_BOUND = 1.02
 
 
 @pytest.mark.host_only(80)
-def test_sm100_fp8_d128_swap_split_is_near_best_on_recorded_ladders(monkeypatch):
+@pytest.mark.parametrize("ladders,cell_bound", _D128_D256_SWAP_SPLIT_LADDERS, ids=["d128", "d256"])
+def test_sm100_fp8_d128_d256_swap_split_is_near_best_on_recorded_ladders(ladders, cell_bound, monkeypatch):
     """The first FROST plan of a recorded cell runs the swap-AB tile at a timed split and reduction form within the bounds of
     the cell's best, and within the geomean bound per part."""
     import json
@@ -2086,10 +2087,10 @@ def test_sm100_fp8_d128_swap_split_is_near_best_on_recorded_ladders(monkeypatch)
     monkeypatch.setattr(engines, "cutedsl_compiler_requirement_error", lambda cc: None)
 
     offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
-    cells = json.loads((Path(__file__).parent / _D128_SWAP_SPLIT_LADDERS).read_text())
+    cells = json.loads((Path(__file__).parent / ladders).read_text())
     by_cc, over = {}, []
     for c in cells:
-        facts = _fp8_paged_decode(dict(c, d=128))
+        facts = _fp8_paged_decode(dict(c, d=c.get("d", 128)))
         plan = next(p for p in H.recommend("A", facts, offered) if not is_backend_block(p))
         arch = "sm107" if tuple(c["cc"]) == (10, 7) else "sm100"
         assert plan.engine_id == offered[f"sdpa_fwd_{arch}_d128_fp8_swap_ab"], (c, plan)
@@ -2097,12 +2098,99 @@ def test_sm100_fp8_d128_swap_split_is_near_best_on_recorded_ladders(monkeypatch)
         assert key in c["us"], (c, key)
         regret = c["us"][key] / min(c["us"].values())
         by_cc.setdefault(tuple(c["cc"]), []).append(regret)
-        if regret > _D128_SWAP_SPLIT_CELL_BOUND:
+        if regret > cell_bound:
             over.append((round(regret, 3), key, c))
     assert not over, over
     for cc, regrets in by_cc.items():
         geomean = math.exp(sum(map(math.log, regrets)) / len(regrets))
-        assert geomean <= _D128_SWAP_SPLIT_GEOMEAN_BOUND, (cc, geomean)
+        assert geomean <= _D128_D256_SWAP_SPLIT_GEOMEAN_BOUND, (cc, geomean)
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.parametrize("cc, sm", [((10, 0), 148), ((10, 3), 152), ((10, 7), 212)])
+def test_fp8_d256_swap_ab_route_tile_and_residency(cc, sm, monkeypatch):
+    """Paged D256 decode runs the swap-AB tile's D256 flavor on the unit its packed rows name (eight live columns up to 8 rows,
+    sixteen up to 16, the 32-column unit up to 32; an explicit TILE_M of 16 or 32 past 16 rows), at two CTAs per SM only for a
+    16-column launch past one wave. The route's first plan is admitted by the engine row; dense K/V, more than 32 rows, a
+    window past eight rows and SWAP_AB=0 keep the single-Q body."""
+    from dataclasses import replace
+
+    from cudnn.engines.heuristics import is_backend_block
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import engines
+    from cudnn.sdpa.fwd import heuristics as H
+    from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.contract import d256_resident_ctas, d256_tile
+
+    monkeypatch.setattr(engines, "cutedsl_arch_requirement_error", lambda c: None)
+    monkeypatch.setattr(engines, "cutedsl_compiler_requirement_error", lambda c: None)
+    assert [d256_tile(rows, 8, cc) for rows in (8, 16, 24, 32, 40)] == [(16, 8), (16, 16), (32, 16), (32, 16), None]
+    assert [d256_tile(24, 8, cc, tile_m) for tile_m in (16, 32, 64)] == [(16, 16), (32, 16), None]
+    assert d256_tile(8, 8, cc, 32) is None and d256_tile(16, 32, cc) is None
+    assert [d256_resident_ctas(16, units, 2, sm) for units in (sm // 2, sm // 2 + 1)] == [1, 2]
+    assert d256_resident_ctas(32, 4 * sm, 1, sm) == 1
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    swap = offered[f"sdpa_fwd_{'sm107' if cc == (10, 7) else 'sm100'}_d128_fp8_swap_ab"]
+
+    def first(f):
+        return next(p for p in H.recommend("A", f, offered) if not is_backend_block(p))
+
+    for s_q, h_q, tile in ((1, 16, 16), (2, 16, 16), (4, 16, 32)):
+        f = _fp8_paged_decode(dict(cc=cc, sm=sm, b=8, h_q=h_q, h_kv=2, s_q=s_q, s_kv=8192, d=256))
+        plan = first(f)
+        assert plan.engine_id == swap and plan.knobs.tile_m == tile, (s_q, plan)
+        assert engines.mismatch(next(x for x in engines.ENGINE_SPECS if offered.get(x.name) == swap).capabilities, f, plan.knobs) is None
+    declined = (
+        _fp8_paged_decode(dict(cc=cc, sm=sm, b=8, h_q=32, h_kv=2, s_q=4, s_kv=8192, d=256)),
+        _fp8_paged_decode(dict(cc=cc, sm=sm, b=8, h_q=16, h_kv=2, s_q=2, s_kv=8192, d=256, window=1023)),
+        replace(_fp8_paged_decode(dict(cc=cc, sm=sm, b=8, h_q=16, h_kv=2, s_q=1, s_kv=8192, d=256)), has_paged_kv=False, page_size=0),
+    )
+    for f in declined:
+        assert first(f).engine_id != swap, f
+    f = _fp8_paged_decode(dict(cc=cc, sm=sm, b=8, h_q=16, h_kv=2, s_q=1, s_kv=8192, d=256))
+    assert not H.fp8_d256_swap_ab_route(f, engines.SdpaFwdKnobs(pack_gqa=True, cga=1, swap_ab=0))
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.parametrize("cc, sm", [((10, 0), 148), ((10, 3), 152), ((10, 7), 212)])
+def test_fp8_d256_swap_split_past_one_wave_counts_the_built_residency(cc, sm, monkeypatch):
+    """Up to one wave of units the D256 flavor's own split model prices its launch; one unit past it the shared model does, at
+    the CTAs per SM the unit is built for (contract.d256_resident_ctas): two for a 16-column unit, one for a 32-column unit."""
+    from cudnn.sdpa.fwd import heuristics as H
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+    from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.contract import d256_resident_ctas
+
+    caps = next(sp for sp in ENGINE_SPECS if sp.name == f"sdpa_fwd_{'sm107' if cc == (10, 7) else 'sm100'}_d128_fp8_swap_ab").capabilities
+    shared, residency = H.choose_split_kv, []
+    monkeypatch.setattr(H, "choose_split_kv", lambda **kw: residency.append(kw.get("ctas_per_sm", 1)) or shared(**kw))
+    for s_q, tile in ((1, 16), (4, 32)):
+        for units in (sm, sm + 2):
+            residency.clear()
+            facts = _fp8_paged_decode(dict(cc=cc, sm=sm, b=units // 2, h_q=16, h_kv=2, s_q=s_q, s_kv=8192, d=256))
+            H._split_points(caps, facts, tile, 128, 1, 8)
+            assert residency == ([] if units <= sm else [d256_resident_ctas(tile, units, 1, sm)]), (s_q, units, residency)
+    assert d256_resident_ctas(16, sm + 2, 1, sm) == 2 and d256_resident_ctas(32, sm + 2, 1, sm) == 1
+
+
+@pytest.mark.host_only(100)
+@pytest.mark.parametrize("cc, sm", [((10, 0), 148), ((10, 3), 152), ((10, 7), 212)])
+def test_fp8_d256_swap_ab_releases_its_dependent_grid_early_only_for_short_chunks(cc, sm, monkeypatch):
+    """A one-wave D256 launch releases its dependent grid after the prologue only while each CTA streams at most PDL_WIDE_KEYS
+    keys; D128 always. CUDNN_FRONTEND_DISABLE_PDL=1 turns off both the launch and the release."""
+    from cudnn.frost import pdl
+    from cudnn.sdpa.fwd import engines
+    from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.contract import PDL_WIDE_KEYS, pdl_fields
+
+    knobs = engines.SdpaFwdKnobs(pack_gqa=True, cga=1, split_kv=2)
+    cells = ((256, 2 * PDL_WIDE_KEYS, True), (256, 2 * PDL_WIDE_KEYS + 128, False), (128, 8 * PDL_WIDE_KEYS, True))
+    monkeypatch.setattr(pdl, "_SEEN", set())
+    monkeypatch.delenv(pdl.ENV_DISABLE, raising=False)
+    for d, s_kv, early in cells:
+        fields = pdl_fields(_fp8_paged_decode(dict(cc=cc, sm=sm, b=8, h_q=16, h_kv=2, s_q=1, s_kv=s_kv, d=d)), knobs, 8)
+        assert fields["use_pdl"] and (fields["pdl_release_ctas"] == sm) == early, (d, s_kv, fields)
+    monkeypatch.setenv(pdl.ENV_DISABLE, "1")
+    for d, s_kv, _ in cells:
+        fields = pdl_fields(_fp8_paged_decode(dict(cc=cc, sm=sm, b=8, h_q=16, h_kv=2, s_q=1, s_kv=s_kv, d=d)), knobs, 8)
+        assert fields == dict(use_pdl=False, pdl_release_ctas=0), (d, s_kv, fields)
 
 
 @pytest.mark.host_only(100)
@@ -2129,22 +2217,22 @@ def test_sm100_fp8_d128_swap_split_counts_the_keys_it_walks(device_cc):
 
 
 @pytest.mark.host_only(100)
-def test_sm100_fp8_d128_swap_split_cost_orders_by_its_terms():
+def test_sm100_fp8_swap_ab_split_cost_orders_by_its_terms():
     """The swap-AB split model's cost grows with the CTAs an SM runs in turn and with the reduction it adds: on every tile an
     in-launch split costs less than the same split over two launches, a deeper split of a launch of whole waves costs more,
     and an unsplit launch pays no reduction."""
     from cudnn.sdpa.fwd import heuristics as H
     from cudnn.sdpa.fwd.heuristics import fp8_swap_ab_split_cost
 
-    for (q_tile, live), costs in ((key, c) for c in H.FP8_SWAP_AB_SPLIT_COSTS.values() for key in c.tiles):
-        geometry = dict(costs=costs, kv_tiles=128, q_tile=q_tile, live=live, sm_count=152)
+    for (q_tile, live, head_dim), costs in ((key, c) for c in H.FP8_SWAP_AB_SPLIT_COSTS.values() for key in c.tiles):
+        geometry = dict(costs=costs, kv_tiles=128, q_tile=q_tile, live=live, sm_count=152, head_dim=head_dim)
         for split in (2, 4, 8, 16):
             fold, combine = (fp8_swap_ab_split_cost(split, units=4, in_launch=f, **geometry) for f in (True, False))
             assert fold < combine, (q_tile, split)
         assert fp8_swap_ab_split_cost(1, units=4, in_launch=True, **geometry) == fp8_swap_ab_split_cost(1, units=4, in_launch=False, **geometry)
         full = [fp8_swap_ab_split_cost(s, units=2 * 152, in_launch=False, **geometry) for s in (1, 2, 4, 8)]
         assert full == sorted(full), (q_tile, full)
-        if costs.tiles[(q_tile, live)].partial_bytes_per_us:
+        if costs.tiles[(q_tile, live, head_dim)].partial_bytes_per_us:
             # The combine reads d_v-wide partials; the in-launch fold reads none.
             narrow, wide = (fp8_swap_ab_split_cost(4, units=4, in_launch=False, d_v=d_v, **geometry) for d_v in (96, 128))
             assert narrow < wide, (q_tile, narrow, wide)
@@ -2173,7 +2261,7 @@ def _with_body64_entry(monkeypatch, cc, **change):
     from cudnn.sdpa.fwd import heuristics as H
 
     costs = H.fp8_swap_ab_split_costs(cc)
-    tiles = {**costs.tiles, (64, 16): costs.tiles[(64, 16)]._replace(**change)}
+    tiles = {**costs.tiles, (64, 16, 128): costs.tiles[(64, 16, 128)]._replace(**change)}
     monkeypatch.setitem(H.FP8_SWAP_AB_SPLIT_COSTS, H.fp8_swap_ab_line(cc), costs._replace(tiles=tiles))
 
 
@@ -2188,7 +2276,7 @@ def test_fp8_d128_body64_split_model_prices_its_fitted_domain(cc, sm, monkeypatc
 
     monkeypatch.setattr(engines, "cutedsl_arch_requirement_error", lambda c: None)
     monkeypatch.setattr(engines, "cutedsl_compiler_requirement_error", lambda c: None)
-    longest = H.fp8_swap_ab_split_costs(cc).tiles[(64, 16)].max_kv_tiles * 128
+    longest = H.fp8_swap_ab_split_costs(cc).tiles[(64, 16, 128)].max_kv_tiles * 128
     cells = [(sm, 16384), (sm + 1, 16384), (sm, longest), (sm, longest + 128)]
     before = [_body64_split(cc, sm, b, s_kv) for b, s_kv in cells]
     _with_body64_entry(monkeypatch, cc, shared=0.25)
@@ -2209,7 +2297,7 @@ def test_fp8_d128_body64_two_launch_chunks_keep_the_thinnest(cc, sm, monkeypatch
     monkeypatch.setattr(engines, "cutedsl_arch_requirement_error", lambda c: None)
     monkeypatch.setattr(engines, "cutedsl_compiler_requirement_error", lambda c: None)
     s_kv = 65536
-    thinnest = H.fp8_swap_ab_split_costs(cc).tiles[(64, 16)].min_chunk_tiles
+    thinnest = H.fp8_swap_ab_split_costs(cc).tiles[(64, 16, 128)].min_chunk_tiles
     kept = _body64_split(cc, sm, 1, s_kv)
     assert kept <= CLUSTER_REDUCE_SPLITS[1] or s_kv // 128 // kept >= thinnest, kept
     _with_body64_entry(monkeypatch, cc, min_chunk_tiles=1)

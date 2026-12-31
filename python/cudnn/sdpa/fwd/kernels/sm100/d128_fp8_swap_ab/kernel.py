@@ -1,17 +1,20 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT
 
-"""Per-tensor FP8 dense or paged decode with swap-AB MMA and a D128 physical tile.
+"""Per-tensor FP8 dense or paged decode with swap-AB MMA and a D128 or D256 physical tile.
 
-The D64 flavor uses TMA zero fill for the physical tile's extra columns; output stores keep the runtime logical widths.
+TMA zero fill covers the physical tile's columns past the logical width (the D64 flavor or a D128-envelope width below 128 on
+the D128 tile, a D256-envelope width below 256 on the D256 tile); output stores keep the runtime logical widths. The D256
+flavor runs the 16- and 32-column units with two 128-column O^T blocks, at one CTA per SM or, for a 16-column launch past one
+wave, two (contract.d256_resident_ctas).
 
 Keys occupy the 128-lane MMA M axis and the unit's packed query rows the N columns: a 16-column tile (eight or sixteen live
-columns) or, for paged D128 past sixteen rows, a 32-column unit of two sixteen-column groups; MTP queries past a unit's
-columns span token units. Four softmax warps serve each sixteen columns, and one warp each issues MMA and TMA. The softmax
-takes two 128-key KV tiles per pass (four S and four P^T slots); K and V share one ring of STAGES 16-KiB slots in pair
-order: K(0), K(1), then per pair j K(2j + 2), K(2j + 3), V(2j), V(2j + 1). P^T is stored K-major, one 128-byte swizzled
-row per query column (stmatrix.trans). 33-64 packed rows run the 64-row body instead (its section below): query rows on
-the MMA M axis, two softmax groups on alternate KV tiles, P read by BMM2 from tensor memory.
+columns) or, for paged D128 and D256 past sixteen rows, a 32-column unit of two sixteen-column groups; MTP queries past a
+unit's columns span token units. Four softmax warps serve each sixteen columns, and one warp each issues MMA and TMA. The
+softmax takes two 128-key KV tiles per pass (four S and four P^T slots); K and V share one ring of STAGES slots (16 KiB at
+D128, 32 KiB at D256) in pair order: K(0), K(1), then per pair j K(2j + 2), K(2j + 3), V(2j), V(2j + 1). P^T is stored
+K-major, one 128-byte swizzled row per query column (stmatrix.trans). 33-64 packed rows run the 64-row body instead (its
+section below): query rows on the MMA M axis, two softmax groups on alternate KV tiles, P read by BMM2 from tensor memory.
 
 Probabilities are cast to FP8 as P * 2^P_CAST_LOG2_SCALE and the value scale divides it back out. Runtime Q/K descales
 scale the running maximum, including negative and zero values. Output AMAX is computed before output scaling. Split-KV
@@ -74,8 +77,8 @@ STORAGE_DTYPE = cutlass.Float8E4M3FN if CFG.DTYPE_QKV == 0 else cutlass.Float8E5
 # scale divides it back out. E4M3 takes 2^8 so a long row's small probabilities stay above the
 # subnormal floor (config_common.E4M3_P_CAST_LOG2_SCALE).
 P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 4.0
-# The scale a zero Q / K descale runs with: -inf x 0 would be NaN on a masked key. A raw score of FP8 Q and K over at most 128
-# dims stays below 2^39, so every scaled score stays below 2^-61: the softmax is uniform over the live keys to FP32 precision.
+# The scale a zero Q / K descale runs with: -inf x 0 would be NaN on a masked key. A raw score of FP8 Q and K over at most 256
+# dims stays below 2^40, so every scaled score stays below 2^-60: the softmax is uniform over the live keys to FP32 precision.
 ZERO_SCALE_STAND_IN = 2.0**-100
 # The 64-row body's exponent fuses the scale into one multiply-add against the rounded scaled max, exact to 2^-24 of it: inside
 # the P cast's headroom while the max stays below this many log2 units. A warp with a lane past it subtracts the raw max before
@@ -278,12 +281,18 @@ _FOLD_G = _FOLD_SMALL if SPLIT_KV <= _FOLD_SMALL else _FOLD_MAX_SPLITS
 # shared memory; one CTA per SM has the whole SM. Where a
 # separate reduce slab would not fit beside the rings, it aliases the K/V ring instead: free once the CTA's last BMM2 has
 # landed, so the softmax warps arrive on the cluster barrier only there (a later send for every peer).
-# A tile whose TMEM fills the SM (more than 256 columns) runs one CTA per SM and has the whole budget.
-# A 32-column unit built for one CTA per SM (decode_resident_ctas = 1) has it too.
-RESIDENT_CTAS = 1 if TMEM_COLS > 256 or int(getattr(PARAMS, "decode_resident_ctas", 0)) == 1 else 2
+# A tile whose TMEM fills the SM (more than 256 columns) runs one CTA per SM and has the whole budget, and so does a D256 unit
+# unless it is built for two (decode_resident_ctas = 2). A 32-column unit built for one CTA per SM (decode_resident_ctas = 1)
+# has it too.
+_RESIDENT_REQUEST = int(getattr(PARAMS, "decode_resident_ctas", 0))
+RESIDENT_CTAS = 1 if TMEM_COLS > 256 or _RESIDENT_REQUEST == 1 or (TILE_K > 128 and _RESIDENT_REQUEST != 2) else 2
 _SMEM_BUDGET_BYTES = (227 * 1024 - 1024) if RESIDENT_CTAS == 1 else 228 * 1024 // 2 - 2048
-_SMEM_RINGS_BYTES = (qBufferElems + STAGES * kvBufferElems) * 1 + P_SLOTS * pBufferWords * 4 + (MAX_RED_WORDS + RED_WORDS + DSM_LSE_WORDS) * 4 + 1024
+# The in-launch reduction's Stats slab exists at the splits that form takes (2 .. _FOLD_MAX_SPLITS chunks).
+_DSM_LSE_BYTES = DSM_LSE_WORDS * 4 if SPLIT_KV <= _FOLD_MAX_SPLITS else 0
+_SMEM_RINGS_BYTES = (qBufferElems + STAGES * kvBufferElems) * 1 + P_SLOTS * pBufferWords * 4 + (MAX_RED_WORDS + RED_WORDS) * 4 + _DSM_LSE_BYTES + 1024
 DSM_ON_RING = _SMEM_RINGS_BYTES + DSM_O_WORDS * 4 > _SMEM_BUDGET_BYTES
+if not ROWS and _SMEM_RINGS_BYTES > _SMEM_BUDGET_BYTES:
+    raise ValueError(f"decode_d128_fp8: Q, {STAGES} K / V stages and P^T need {_SMEM_RINGS_BYTES} of {_SMEM_BUDGET_BYTES} B of shared memory")
 
 
 @cute.jit
@@ -388,6 +397,16 @@ def _dp_vec(a, b):
     )
 
 
+def _causal_last_key(q_tok, causal_diag):
+    """The last key row token ``q_tok`` keeps under the causal / right bound, ``q_tok + causal_diag + WINDOW_RIGHT``. With a
+    bottom-right diagonal and a right bound that sum can pass INT32_MAX on a cache near 2**31 keys; the band's last key then
+    saturates at INT32_MAX (past every key) instead of wrapping and masking the whole row. Plain Python: traced inline into the
+    caller."""
+    if CFG.BOTTOM_RIGHT and CFG.WINDOW_RIGHT != 0:
+        return cute.math.min(q_tok + causal_diag, cutlass.Int32(2**31 - 1 - CFG.WINDOW_RIGHT)) + cutlass.Int32(CFG.WINDOW_RIGHT)
+    return q_tok + causal_diag + cutlass.Int32(CFG.WINDOW_RIGHT)
+
+
 @cute.jit
 def _mask_scores_dp(s_vec, kv_tile, key_base, q_abs, tok0, causal_diag, eff_seqlen_kv, mask_val):
     """One tile's raw scores in the 16dp layout with every key past a length, causal or window bound of its column's token at
@@ -399,7 +418,7 @@ def _mask_scores_dp(s_vec, kv_tile, key_base, q_abs, tok0, causal_diag, eff_seql
     if cutlass.const_expr(CFG.MASK_FLAGS & MASK_PADDED):
         need_mask = need_mask | (key_hi >= eff_seqlen_kv)
     if cutlass.const_expr(CFG.MASK_FLAGS & MASK_CAUSAL):
-        need_mask = need_mask | (key_hi > (tok0 + causal_diag + cutlass.Int32(CFG.WINDOW_RIGHT)))
+        need_mask = need_mask | (key_hi > _causal_last_key(tok0, causal_diag))
     if cutlass.const_expr(CFG.MASK_FLAGS & MASK_SWA):
         need_mask = need_mask | (key_lo < (tok0 + cutlass.Int32(Q_BOX_TOKENS - 1) + causal_diag - cutlass.Int32(CFG.WINDOW_LEFT)))
     if need_mask:
@@ -414,7 +433,7 @@ def _mask_scores_dp(s_vec, kv_tile, key_base, q_abs, tok0, causal_diag, eff_seql
                         if cutlass.const_expr(CFG.MASK_FLAGS & MASK_PADDED):
                             masked = key_abs >= eff_seqlen_kv
                         if cutlass.const_expr(CFG.MASK_FLAGS & MASK_CAUSAL):
-                            term = key_abs > (qa + causal_diag + cutlass.Int32(CFG.WINDOW_RIGHT))
+                            term = key_abs > _causal_last_key(qa, causal_diag)
                             masked = term if masked is None else (masked | term)
                         if cutlass.const_expr(CFG.MASK_FLAGS & MASK_SWA):
                             term = key_abs < (qa + causal_diag - cutlass.Int32(CFG.WINDOW_LEFT))
@@ -797,7 +816,7 @@ def _mma_warp_group(
         idesc=idesc_qk,
         kind=MMA_KIND,
     )
-    # BMM2: O^T = V^T . P^T -- V^T [128 d x 128 keys] MN-major (d contiguous),
+    # BMM2: O^T = V^T . P^T per 128-column block of d -- V^T [128 d x 128 keys] MN-major (d contiguous),
     # P^T [N_Q x 128 keys] K-major (the 128 keys of one column contiguous).
     bmm2_desc = MmaDesc(
         M=128,
@@ -875,7 +894,7 @@ def _mma_warp_group(
                     for blk in cutlass.range_constexpr(O_BLOCKS):
                         mma_ss(
                             bmm2_desc,
-                            sVt[slot_v].shifted(blk * 2 * TILE_N * GRANU_ELEMS).desc(),
+                            sVt[slot_v].shifted(blk * (128 // GRANU_ELEMS) * TILE_N * GRANU_ELEMS).desc(),
                             desc_P,
                             tmem_raw.subview(cutlass.Int32(O_OFF[blk])),
                             accumulate=accum,
@@ -1438,19 +1457,24 @@ def _softmax_warp_group(
         nvvm.barrier_cluster_wait_aligned()
         DSM_SLICE_V = _dsm_slice(D_V)
         DSM_OWNERS = (D_V + DSM_SLICE_V - 1) // DSM_SLICE_V
-        if lane < cutlass.Int32(D_V):
-            owner = lane // cutlass.Int32(DSM_SLICE_V)
-            base = (split_idx * cutlass.Int32(DSM_SLICE_V) + lane - owner * cutlass.Int32(DSM_SLICE_V)) * cutlass.Int32(DSM_COLS) + col0
-            for c in cutlass.range_constexpr(COLS // 4):
-                _dsm_send4(
-                    dsm_o.subview((base + cutlass.Int32(4 * c)) * cutlass.Int32(4)),
-                    dsm_part[4 * c],
-                    dsm_part[4 * c + 1],
-                    dsm_part[4 * c + 2],
-                    dsm_part[4 * c + 3],
-                    dsm_bar.smem_ptr,
-                    owner,
-                )
+        # dsm_part holds, per half of the columns, the O_HALF words of each O^T block that starts below D_V (the epilogue's order).
+        O_SENT_BLOCKS = min(O_BLOCKS, (D_V + 127) // 128)
+        for blk in cutlass.range_constexpr(O_SENT_BLOCKS):
+            d_idx = lane if cutlass.const_expr(blk == 0) else lane + cutlass.Int32(blk * 128)
+            if d_idx < cutlass.Int32(D_V):
+                owner = d_idx // cutlass.Int32(DSM_SLICE_V)
+                base = (split_idx * cutlass.Int32(DSM_SLICE_V) + d_idx - owner * cutlass.Int32(DSM_SLICE_V)) * cutlass.Int32(DSM_COLS) + col0
+                for c in cutlass.range_constexpr(COLS // 4):
+                    k0 = ((4 * c) // O_HALF * O_SENT_BLOCKS + blk) * O_HALF + (4 * c) % O_HALF
+                    _dsm_send4(
+                        dsm_o.subview((base + cutlass.Int32(4 * c)) * cutlass.Int32(4)),
+                        dsm_part[k0],
+                        dsm_part[k0 + 1],
+                        dsm_part[k0 + 2],
+                        dsm_part[k0 + 3],
+                        dsm_bar.smem_ptr,
+                        owner,
+                    )
         if lane < cutlass.Int32(COLS):
             for o in cutlass.range_constexpr(DSM_OWNERS):
                 _dsm_send1(dsm_lse.subview(split_idx * cutlass.Int32(DSM_COLS) + col0 + lane), my_lse, dsm_bar.smem_ptr, cutlass.Int32(o))
@@ -3082,7 +3106,7 @@ def _kernel(
         tma_subtile_stride_elems=TILE_N * GRANU_ELEMS,
     )
     # ... and as the MN-major A operand of BMM2 (V^T: d contiguous, LBO steps
-    # the 64-wide d atoms).  Same storage, different descriptor.
+    # the 128-wide d atoms).  Same storage, different descriptor.
     sVt = SmemTile(
         base=sKV_raw,
         elems_per_stage=kvBufferElems,
@@ -3374,8 +3398,8 @@ def _host(
         cluster=(1, 1, SPLIT_KV) if cutlass.const_expr(final_o_ptr is not None) else (1, 1, 1),
         stream=stream,
         # Two 320-thread CTAs per SM need <= 96 registers a thread; the FP8-O AMAX epilogue otherwise compiles past it,
-        # leaving one CTA resident and a short walk with nothing to overlap.
-        min_blocks_per_mp={32: RESIDENT_CTAS, 64: 1}.get(N_Q, 0),
+        # leaving one CTA resident and a short walk with nothing to overlap. A D256 unit is built for its residency too.
+        min_blocks_per_mp={32: RESIDENT_CTAS, 64: 1}.get(N_Q, RESIDENT_CTAS if TILE_K > 128 else 0),
         use_pdl=use_pdl,
     )
 
@@ -3402,7 +3426,7 @@ def compile_prepared(
 
     if cluster_combine and (not cluster_combine_supported(d_qk, d_v) or not has_lse or has_amax):
         raise ValueError(
-            f"cluster_combine needs 2 .. {_FOLD_MAX_SPLITS} KV chunks on the D128 FP8 swap-AB rendering with partial Stats, a half O whose "
+            f"cluster_combine needs 2 .. {_FOLD_MAX_SPLITS} KV chunks on a D128 or D256 physical tile with partial Stats, a half O whose "
             "head width is a multiple of 32, and no Amax, sink or base-2 Stats"
         )
 
@@ -3440,11 +3464,11 @@ CLUSTER_COMBINE_BY_KNOB = True
 
 def cluster_combine_supported(d_qk: int, d_v: int) -> bool:
     """Whether THIS rendering has the in-launch reduction: 2 .. ``_FOLD_MAX_SPLITS`` chunks (past eight a non-portable cluster),
-    the D128 rendering on any of its tiles, a half O whose head width is whole warps, no sink and natural-log Stats."""
+    a D128 or D256 physical tile at any MMA width, a half O whose head width is whole warps, no sink and natural-log Stats."""
     return bool(
         2 <= SPLIT_KV <= _FOLD_MAX_SPLITS
-        and CFG.TILE_K == 128
-        and CFG.TILE_O == 128
+        and CFG.TILE_K == CFG.TILE_O
+        and CFG.TILE_K in (128, 256)
         and 0 < d_qk <= CFG.TILE_K
         and 0 < d_v <= CFG.TILE_O
         and d_v % 32 == 0

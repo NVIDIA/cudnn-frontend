@@ -2666,7 +2666,7 @@ class TestNativeFp8DecodeDeterminism:
 @pytest.mark.L0
 @requires_pre_rubin_blackwell
 class TestNativeFp8WholeGroupPack:
-    """Whole-group PackGQA on the paged D64/D128/D256 FP8 bodies, which ship on SM100 and SM103 (paged swap-AB cases stay SM100-only per case)."""
+    """Whole-group PackGQA on the paged D64/D128/D256 FP8 bodies, which ship on SM100 and SM103 (the explicit swap-AB case serves cc 10.0 and 10.3)."""
 
     from sdpa.frost import native_fp8_decode_sm100 as _decode
     from sdpa.frost import native_fp8_decode_determinism as _determinism
@@ -2716,6 +2716,16 @@ class TestFp8ClusterReduceSweep:
     test_reduction_matches_reference_and_two_launch_bytes = staticmethod(_checks.test_fp8_reduction_matches_reference_and_two_launch_bytes)
     test_byte_identity_element_budget = staticmethod(_checks.test_fp8_byte_identity_element_budget)
     test_body64_persistent_split_index = staticmethod(_checks.test_fp8_body64_persistent_split_index_past_int16)
+
+
+@pytest.mark.skipif(_SM != 107, reason="test_sdpa_fwd_paged_sm100.py runs this check on cc 10.0 and 10.3")
+class TestFp8SwapAbRightBandSm107:
+    """The paged FP8 swap-AB tile's bottom-right right band near 2**31 keys on the SM107 engine. The check carries its own L1
+    marker and parameters."""
+
+    from sdpa.frost import test_sdpa_fwd_paged_sm100 as _paged
+
+    test_right_band_near_int32_keys = staticmethod(_paged.test_paged_graph_fp8_swap_ab_right_band_near_int32_keys)
 
 
 @pytest.mark.L0
