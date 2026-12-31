@@ -249,9 +249,13 @@ def test_single_token_and_reversed_bounds(supported_gpu):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("scale", [0.0, -0.125, 0.1])
-def test_runtime_scale(supported_gpu, scale):
-    inputs = make_inputs((5, 12), 12, 1, empty=True)
+@pytest.mark.parametrize(
+    "lengths,scale",
+    [((5, 12), 0.0), ((5, 12), -0.125), ((5, 12), 0.1), ((513,), 0.0), ((513,), -0.125)],
+    ids=["short-zero", "short-negative", "short-positive", "dense-tiles-zero", "dense-tiles-negative"],
+)
+def test_runtime_scale(supported_gpu, lengths, scale):
+    inputs = make_inputs(lengths, 12, 1, empty=True)
     inputs["scale"] = scale
     check_case(inputs)
 
