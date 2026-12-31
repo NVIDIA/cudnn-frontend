@@ -1037,6 +1037,23 @@ def test_kda_upstream_alignment():
         assert torch.equal(out, expected)
 
 
+def _cp_impulse(bounds, doc, rank, n, heads, device, dtype):
+    pos = torch.arange(rank * n, (rank + 1) * n, device=device)
+    first, last = bounds[doc], bounds[doc + 1] - 1
+    q, k, v = (torch.zeros((n, heads, 128), device=device, dtype=dtype) for _ in range(3))
+    g, beta = torch.zeros_like(q, dtype=torch.float32), torch.full((n, heads), 0.5, device=device)
+    q[pos == last, :, 0] = 1
+    k[pos == first, :, 0] = v[pos == first, :, 0] = 1
+    dy = q.clone()
+    # The first token injects S[0,0] = 1/2; the last reads that entry at scale one.
+    # Each intervening log gate differentiates the same exactly representable state.
+    dg, dbeta = torch.zeros_like(g), torch.zeros_like(beta)
+    dg[(pos > first) & (pos <= last), :, 0] = 0.5
+    dbeta[pos == first] = 1
+    golden = (q * 0.5, q * 0.5, k * 0.5, v * 0.5, dg, dbeta)
+    return (q, k, v, g, beta), dy, golden
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 def test_cp_exact_impulse_golden(dtype):
@@ -1081,19 +1098,7 @@ def test_cp_exact_impulse_golden(dtype):
             (full, 0, {"strategy": "doc_boundary", "pieces_per_rank": 2}),
         ):
             heads = size if options.get("head_exchange") else 2
-            pos = torch.arange(rank * n, (rank + 1) * n, device=device)
-            first, last = bounds[doc], bounds[doc + 1] - 1
-            q, k, v = (torch.zeros((n, heads, 128), device=device, dtype=dtype) for _ in range(3))
-            g, beta = torch.zeros_like(q, dtype=torch.float32), torch.full((n, heads), 0.5, device=device)
-            q[pos == last, :, 0] = 1
-            k[pos == first, :, 0] = v[pos == first, :, 0] = 1
-            dy = q.clone()
-            # The first token injects S[0,0] = 1/2; the last reads that entry at scale one.
-            # Each intervening log gate differentiates the same exactly representable state.
-            dg, dbeta = torch.zeros_like(g), torch.zeros_like(beta)
-            dg[(pos > first) & (pos <= last), :, 0] = 0.5
-            dbeta[pos == first] = 1
-            golden = (q * 0.5, q * 0.5, k * 0.5, v * 0.5, dg, dbeta)
+            (q, k, v, g, beta), dy, golden = _cp_impulse(bounds, doc, rank, n, heads, device, dtype)
             if not options or options.get("strategy") == "baseline":
                 _require_cp_frost(q, k, v, g, beta)
             plan = _prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, **options) if options else prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD)
@@ -1415,7 +1420,7 @@ def test_cp_input_gradients(learn_amplitude, learn_bias):
 
 @pytest.mark.L0
 @pytest.mark.xdist_group(name="gpu_exclusive")
-def test_hopper_cp_safe_gate_l2norm():
+def test_hopper_cp_safe_gate_l2norm(monkeypatch):
     """Run under torchrun. A junction and an uneven head split exercise both transposes."""
     import os
 
@@ -1448,29 +1453,56 @@ def test_hopper_cp_safe_gate_l2norm():
         a, bias = draw(heads) * 0.1, draw(heads, 128) * 0.1
         sl = slice(rank * slab, (rank + 1) * slab)
 
-        def run(plan):
+        def run(plan, *, padded=False):
+            def local(x):
+                # Keep the last stride and base alignment valid while changing the row pitch.
+                return torch.nn.functional.pad(x[sl], (0, 16))[..., :128] if padded else x[sl]
+
             out, saved = kda_cp_forward(
-                q[sl], k[sl], v[sl], g[sl], beta[sl], plan=plan, safe_gate=True, gate_lower_bound=-3.5, a_log=a, dt_bias=bias, use_qk_l2norm=True
+                local(q), local(k), local(v), local(g), beta[sl], plan=plan, safe_gate=True, gate_lower_bound=-3.5, a_log=a, dt_bias=bias, use_qk_l2norm=True
             )
-            return dict(output=out, **kda_cp_backward(dy[sl], saved))
+            return dict(output=out, **kda_cp_backward(local(dy), saved))
 
         with closing(prepare_kda_cp(bounds, group)) as base, closing(prepare_kda_cp(bounds, group, head_exchange=True)) as exchange:
             if not exchange.hopper:
                 pytest.skip("requires the SM90 KDA CP route")
             assert exchange.strategy_for_heads(heads) == "head_exchange"
             assert base.strategy_for_heads(heads) == "pieces"
-            expected = run(base)
-            result = run(exchange)
+            from cudnn.linear_attention.hopper.summary_engine import KdaSummaryHopperScanPlan
+
+            launches = 0
+            original = KdaSummaryHopperScanPlan._launch
+
+            def counted(self, *args, **kwargs):
+                nonlocal launches
+                launches += 1
+                return original(self, *args, **kwargs)
+
+            monkeypatch.setattr(KdaSummaryHopperScanPlan, "_launch", counted)
+            with _collective_checks(group):
+                expected = snapshot(run(base))
+            with _collective_checks(group):
+                result = snapshot(run(exchange))
+                assert_bitwise(result, expected, "SM90 compact AllGather")
+                assert 0 < exchange.sent_bytes < base.sent_bytes
+
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
-                replay = run(exchange)
+                replay = run(exchange, padded=True)
             torch.cuda.current_stream().wait_stream(stream)
-            # Finish every exchange before raising a rank-local assertion.
             with _collective_checks(group):
-                assert_bitwise(snapshot(result), snapshot(expected), "SM90 compact AllGather")
                 assert_bitwise(snapshot(replay), result, "SM90 head exchange replay")
-                assert 0 < exchange.sent_bytes < 2 * base.sent_bytes
+                assert launches >= 3  # Each call must use the state-only reverse scan.
+
+            # Reuse the plan with preactivated gates and a known exact state
+            # that crosses the junction and reaches the last rank.
+            inputs, upstream, golden = _cp_impulse(bounds.tolist(), 2, rank, slab, heads, device, torch.bfloat16)
+            out, saved = kda_cp_forward(*inputs, plan=exchange, safe_gate=False, scale=1.0)
+            values = (out, *kda_cp_backward(upstream, saved))
+            with _collective_checks(group):
+                for value, target in zip(values, golden, strict=True):
+                    torch.testing.assert_close(value, target, atol=0, rtol=0)
 
         # The two transports share local kernels. Check the full derivative
         # independently, including each rank's share of both gate reductions.

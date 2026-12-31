@@ -776,9 +776,21 @@ class CrossingPieceExchange:
                 g_parts = []
                 for tok_slice, cu, _ in crossing_runs:
                     rq, rk, _, rg, rbeta = (x[tok_slice] for x in inputs)
+                    # Forward already saved M. Let Hopper use the ordinary backward's
+                    # state-only scan for G, with direct FP32 fallback for unsupported grids.
                     g_parts.append(
                         ops.kimi_delta_attention_summary_bwd(
-                            rq, rk, rg, rbeta, dout[tok_slice], cu, scale=scale, plan_name=self.summary_engine, checkpoint_every_n_tokens=cadence, **gate
+                            rq,
+                            rk,
+                            rg,
+                            rbeta,
+                            dout[tok_slice],
+                            cu,
+                            scale=scale,
+                            plan_name=None if plan.hopper else self.summary_engine,
+                            batch_invariant=plan.hopper,
+                            checkpoint_every_n_tokens=cadence,
+                            **gate,
                         )
                     )
                     self.backward_summary_tokens += len(rq)

@@ -2362,7 +2362,7 @@ GEMM configurations, or strict golden hashes.
 
 ### Packed distributed KDA on SM90
 
-The SM90 compact route uses BF16 Q/K/V and FP32 summaries. The distributed L0 test compares head exchange with compact AllGather for raw Q/K, safe-gate logits and replicated gate parameters. It checks the output and all seven local gradients and compares the assembled derivative with an independent FP64 recurrence. GPU replay and batch invariance remain unverified.
+With a fixed partition, the SM90 distributed L0 test found byte-identical output and seven local gradients for head exchange and compact AllGather. Replaying head exchange with padded inputs on a second CUDA stream also matched. Both routes used the same reverse scan. This check covers BF16 Q/K/V, Q/K normalization, safe-gate logits and replicated gate parameters. A separate comparison with an unsplit FP64 recurrence checks numerical accuracy after summing the replicated parameter gradients. It does not establish batch invariance or byte equality across different reverse kernels.
 
 ### Packed distributed KDA on SM100
 

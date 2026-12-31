@@ -5812,7 +5812,9 @@ torchrun --standalone --nproc-per-node=8 -m pytest --noconftest -q -o addopts=''
 
 ### Packed KDA safe-gate and Q/K normalization on SM90
 
-Run `torchrun --standalone --nproc-per-node=4 -m pytest -m L0 linear_attention/test_kimi_cp_exchange.py::test_hopper_cp_safe_gate_l2norm` from `test/python`. The test uses an uneven head split, a local document between two crossing fragments, BF16 activations and a non-default gate bound. Compact AllGather supplies the byte reference. The FP64 reference includes the sum of replicated parameter gradients across the group. GPU replay remains unverified.
+Run `torchrun --standalone --nproc-per-node=4 -m pytest -m L0 linear_attention/test_kimi_cp_exchange.py::test_hopper_cp_safe_gate_l2norm` from `test/python`. The test uses an uneven head split, a local document between two crossing fragments, BF16 activations and a non-default gate bound. Compact AllGather supplies the byte reference. The FP64 comparison includes the sum of replicated parameter gradients across the group.
+
+On H200 with CUDA 13.0 and CuTeDSL 4.8.0, this test passed on 4, 8 and 16 ranks. Output and seven local gradients matched compact AllGather byte for byte, including a replay with padded inputs on another stream. The test checks that the state-only reverse scan runs. A separate impulse with preactivated gates checked the exact output and five gradients on the same plan. Batch invariance and equality across reverse kernels remain outside this check.
 
 ### Packed KDA safe-gate replay on SM100
 

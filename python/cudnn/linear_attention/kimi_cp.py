@@ -517,7 +517,10 @@ def kda_cp_forward(
         q, k = _qk_l2norm(q), _qk_l2norm(k)
     raw_gate = g if plan.hopper else None
     if plan.hopper:
-        g, beta = _hopper_gate(g, gate), beta.float()
+        # The state-only reverse scan requires packed rows. Pack once for
+        # both summaries and the local kernels, including preactivated inputs.
+        q, k = q.contiguous(), k.contiguous()
+        g, beta = _hopper_gate(g, gate).contiguous(), beta.float()
     out, saved = _forward((q, k, v, g, beta), plan, scale, cadence, {} if plan.hopper else gate)
     saved.gate = gate
     saved.raw_qk = raw_qk
@@ -583,6 +586,8 @@ def kda_cp_backward(dO, saved):
                 if tensor is not None:
                     tensor.record_stream(current)
     dO = _aligned_thd(dO)
+    if plan.hopper:
+        dO = dO.contiguous()
     parameter_grads = None
     if not plan.hopper and (saved.gate.get("a_log") is not None or saved.gate.get("dt_bias") is not None):
         parameter_grads = [None, None]
