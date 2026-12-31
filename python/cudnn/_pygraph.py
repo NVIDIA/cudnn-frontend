@@ -3106,17 +3106,18 @@ class pygraph:
                 declared = self._tensor_by_uid.get(uid)
                 if declared is None:
                     continue
-                storage = storage_geometry(declared.dim, declared.stride, declared.data_type) if declared.dim else None
+                dtype = declared.get_data_type()
+                storage = storage_geometry(declared.dim, declared.stride, dtype) if declared.dim else None
                 if storage is None:
-                    layout.set_dtype(i, *_dlpack_code_bits(declared.data_type), _dlpack_lanes(declared.data_type))  # overrides still speak its dtype
+                    layout.set_dtype(i, *_dlpack_code_bits(dtype), _dlpack_lanes(dtype))  # overrides still speak its dtype
                     continue
                 layout.set(
                     i,
                     list(storage[0]),
                     list(storage[1]),
-                    storage_slot_bytes(declared.data_type) or 0,
-                    *_dlpack_code_bits(declared.data_type),
-                    _dlpack_lanes(declared.data_type),
+                    storage_slot_bytes(dtype) or 0,
+                    *_dlpack_code_bits(dtype),
+                    _dlpack_lanes(dtype),
                     declared.get_reordering_type() == _pybind_module.tensor_reordering.F8_128x4,
                 )
             self._declared_layout_native = layout
@@ -3159,9 +3160,10 @@ class pygraph:
                 return data, Tensor(uid=uid), _UNKNOWN_DEVICE, None
             # The slot speaks storage slots (fp4: two elements per slot), like
             # every other description in the pack.
-            storage = storage_geometry(declared.dim, declared.stride, declared.data_type)
+            dtype = declared.get_data_type()
+            storage = storage_geometry(declared.dim, declared.stride, dtype)
             dim, stride = storage if storage is not None else (tuple(declared.dim), tuple(declared.stride))
-            return data, describing_tensor(uid, tuple(dim), tuple(stride), declared.data_type), _UNKNOWN_DEVICE, None
+            return data, describing_tensor(uid, tuple(dim), tuple(stride), dtype), _UNKNOWN_DEVICE, None
         dim = getattr(data, "shape", None)
 
         # torch: pointer from data_ptr(), strides from stride() in ELEMENTS
