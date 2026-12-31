@@ -1203,7 +1203,8 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # sm100_q1_paged_d128_v4_20261227: its 168 holdout cells timed in f16 (same board and backend) passed the same bar on both D128
     # sides (changed-cell geomean 0.886 / 0.928).
     # sm100_q1_paged_d128_swap_ab_20261231: its 80 holdout cells timed in f16 (B200, cuDNN 9.24.0.43 and 9.30.0.39) under the bf16 rules:
-    # changed-cell geomean 0.921 / 0.904 (G 16 off the tile, no losing cell); G 2-8 on the tile changed no cell.
+    # changed-cell geomean 0.921 / 0.904 (G 16 off the tile, no losing cell); G 2-8 on the tile changed no cell. Its 40 G 16 on-tile
+    # holdout2 cells in f16 under the bf16 tree: changed-cell geomean 0.717 / 0.711, no losing cell.
     # sm100_q1_paged_untimed_v5_20261228: its 172 holdout cells timed in f16 (same board and backend) passed the same bar on all six class sides
     # (changed-cell geomean 0.163-0.586, net time saved > 0).
     # sm100_window_decode_famkey_20261229: its 144 holdout cells timed in f16 (B200, cuDNN 9.24.0.43 and 9.30.0.39) passed the bf16 rules'
@@ -1505,16 +1506,20 @@ TABLE: Dict[Tuple, Entry] = {
         "le", 15.364, "sm100_q1_paged_d128_v4_20261227", "kv"
     ),
     # study sm100_q1_paged_d128_swap_ab_20261231 (B200 1000 W and GB200, cold timing, cuDNN 9.24.0.43 and 9.30.0.39): the swap-AB bodies of
-    # the classes above, keyed apart (`_sm100_q1_paged_d128_swap_ab_rows`). Fitted where the holdout passed; the other sides keep the
-    # entries above, under their study.
+    # the classes above, keyed apart (`_sm100_q1_paged_d128_swap_ab_rows`). Fitted where the holdout passed (G 16 on the tile: a second,
+    # fresh holdout); the other sides keep the entries above, under their study.
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "none", False, "gqa_swap_ab", False): Entry(
         "le", 30.324, "sm100_q1_paged_d128_swap_ab_20261231", "cost", ("ge", 9.904, "kv")
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "none", False, "gqa_swap_ab", True): Entry(
         "le", 15.364, "sm100_q1_paged_d128_v4_20261227", "kv"
     ),
+    # G 16 on the tile: the entry above, or FROST at any cache past 2^9.696 keys when the launch has fewer tile units than SMs (log2 6.281).
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "none", False, "gqa_swap_ab16", False): Entry(
-        "le", 30.195, "sm100_q1_paged_d128_v4_20261227", "cost", ("ge", 9.696, "kv")
+        "tree",
+        None,
+        "sm100_q1_paged_d128_swap_ab_20261231",
+        tree=("tiles", 6.281, ("kv", 9.696, False, True), ("kv", 9.696, False, ("cost", 30.195, True, False))),
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "none", False, "gqa_swap_ab16", True): Entry(
         "ge", 1.953, "sm100_q1_paged_d128_swap_ab_20261231", "tiles", ("ge", 9.574, "kv")
