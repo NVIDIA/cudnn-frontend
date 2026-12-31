@@ -24,6 +24,7 @@ import torch
 
 import cudnn
 from cudnn.sdpa.fwd import prepared as prep_mod
+from cudnn.sdpa.fwd import device_split
 from cudnn.engines.engine_ids import is_python_engine
 from cudnn.sdpa.fwd.engines import engine_name
 from frost_test_utils import _dsl_installed, requires_blackwell, requires_blackwell_geforce, requires_dsl, requires_pre_rubin_blackwell
@@ -991,7 +992,7 @@ def test_unbounded_override_declaration_splits_short_q_and_runs_long_prefill_on_
         ws = torch.full((max(g.get_workspace_size(), 1),), 0xFF, device=DEV, dtype=torch.uint8)
         _override_execute(g, t, short, b, ql, kl, hq, hk, d, ws=ws)
         count, bits = _split_count_word(g, ws, hq)
-        assert 2 <= count <= prep_mod.device_split_max(torch.cuda.get_device_capability(DEV)) and count == int(count), (count, hex(bits & 0xFFFFFFFF))
+        assert 2 <= count <= device_split.device_split_max(torch.cuda.get_device_capability(DEV)) and count == int(count), (count, hex(bits & 0xFFFFFFFF))
         o_ref, lse_ref = _reference(short, b, ql, kl, hq, hk, d, bottom_right=True)
         torch.testing.assert_close(short["o"].float(), o_ref, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(short["lse"], lse_ref, atol=1e-3, rtol=1e-3)

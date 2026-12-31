@@ -518,7 +518,7 @@ def read_clc_payload(sched, base_word):
 # launch published -- live units (the unscaled total) and the longest KV -- capped by DEVICE_SPLIT_MAX
 # and by the partial reservation at the launch's slab pitch, with a floor of 2 (a split plan never runs a single partial when two fit).
 # PARAMS.device_split_model 1 (cc 10.0) prices each candidate of DEVICE_SPLIT_MODEL1_SPLITS instead (_device_split_count).
-from cudnn.sdpa.fwd.prepared import DEVICE_SPLIT_LAYOUT_MAX, DEVICE_SPLIT_MAX, DEVICE_SPLIT_MAX_CC100
+from cudnn.sdpa.fwd.device_split import DEVICE_SPLIT_LAYOUT_MAX, DEVICE_SPLIT_MAX, DEVICE_SPLIT_MAX_CC100
 
 DEVICE_SPLIT_MODEL = int(getattr(PARAMS, "device_split_model", 0))
 DEVICE_SPLIT_MODEL1_SPLITS = (2, 3, 4, 6, 8, 12, 16, DEVICE_SPLIT_MAX_CC100)

@@ -6156,7 +6156,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             map_bytes = descriptor_bytes(b)
         base = ws_align(self._thd_meta_words() * 4) + ws_align(map_bytes) + (0 if self.has_sink else ws_align(qh * 4))
         if self.packed_thd_split:
-            from cudnn.sdpa.fwd.prepared import device_split_max, thd_split_workspace
+            from cudnn.sdpa.fwd.device_split import device_split_max
+            from cudnn.sdpa.fwd.prepared import thd_split_workspace
 
             capacity = b * self.s_q_max
             if self.max_total_seq_len_q is not None:
@@ -6231,7 +6232,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         wave_geometry = None
         env = units = self._thd_unit_envelope()
         if self.packed_thd_split:
-            from cudnn.sdpa.fwd.prepared import device_split_max
+            from cudnn.sdpa.fwd.device_split import device_split_max
 
             env = units = env * (device_split_max(self._device_cc) if self._device_split() else self.split_kv)
         if getattr(self._k_mod, "THD_PERSISTENT", False):
