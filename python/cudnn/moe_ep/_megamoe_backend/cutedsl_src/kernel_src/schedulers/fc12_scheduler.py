@@ -186,7 +186,7 @@ class SharedExpertStreamMixin:
         if position is None or position == "auto":
             # DeepGEMM's rule: FC2 goes first when one wave of clusters covers its tiles.
             position = "early" if self._shared_phase_tiles[1] <= self.compute_cluster_count else "tail"
-        if position not in ("early", "tail"):
+        if position not in ("early", "tail", "mid"):
             raise ValueError(f"shared_l2_position must be 'auto', 'early' or 'tail', got {position!r}.")
         self.shared_fc2_position = position
         swizzle = int(impl_desc.get("shared_fc1_swizzle") or 0)

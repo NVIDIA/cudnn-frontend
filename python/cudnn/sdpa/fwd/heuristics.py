@@ -424,6 +424,8 @@ _SM100_FP8_DECODE_SPLIT = dict(cta_cost=8.0, combine_floor=0.0, combine_launch=6
 _SM100_FP8_DECODE_SPLIT_MAX_S_Q = 8
 # The SM count of the part the calibration timed (B200). Grace-Blackwell boards (152 SMs) keep the shared constants until timed there.
 _SM100_DECODE_SPLIT_SM_COUNT = 148
+# The SM counts _SM100_DECODE_SPLIT itself was timed on: B200 (148) and Grace-Blackwell (152).
+_SM100_HALF_DECODE_SPLIT_SM_COUNTS = (148, 152)
 # SM80 half d256 decode on the short-d256 tile (64-row Q tile, 32-key KV tiles), paged at S_q <= 16 and dense single-row: the wave
 # model mis-splits it in both directions, so it takes a direct rule (_sm80_d256_decode_split_choice): the largest power-of-two split
 # that keeps >= 8 KV tiles per split and <= 16 waves of CTAs. Dense S_q 2-16 keeps the shared model: its S_q 16 cells conflict with
@@ -3979,15 +3981,14 @@ def _sm100_fp8_paged_decode_split(caps: Capabilities, facts, pack_g: int, cga: O
 
 
 def _sm100_half_decode_split(caps: Capabilities, facts, cga: Optional[int]) -> bool:
-    """cc 10.0 half d128 decode at cga1 (the single-Q decode tile, whichever row lowers onto it) on the timed part's SM count, causal
-    (or single-row), no window or sink, S_q <= 8, not THD: the domain of _SM100_DECODE_SPLIT. cc 10.3 and Grace-Blackwell boards keep the
-    shared constants."""
+    """cc 10.0 half d128 decode at cga1 (the single-Q decode tile, whichever row lowers onto it) on a timed part's SM count, causal
+    (or single-row), no window or sink, S_q <= 8, not THD: the domain of _SM100_DECODE_SPLIT. cc 10.3 keeps the shared constants."""
     return (
         caps.sm_lo == 100
         and cga in (None, 1)
         and not (caps.is_fp8 or caps.is_mxfp8)
         and tuple(facts.device_cc or ()) == (10, 0)
-        and facts.device_sm_count == _SM100_DECODE_SPLIT_SM_COUNT
+        and facts.device_sm_count in _SM100_HALF_DECODE_SPLIT_SM_COUNTS
         and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
         and not (facts.is_fp8 or facts.is_mxfp8)
         and (facts.d_qk, facts.d_v) == (128, 128)
@@ -4772,7 +4773,12 @@ def sm100_paged_d128_split_class(facts) -> Tuple[int, bool]:
     # Whole-group tiles hold 128 // G tokens (dead tail rows when G does not divide 128).
     pack = group > 1 and _ceil_div(facts.s_q, 128 // group) * facts.h_kv < _ceil_div(facts.s_q, 128) * facts.h_q
     units, sm_count = _d128_thd_split_units(facts, group if pack else 1), facts.device_sm_count or 128
-    fits = (pack or units <= sm_count) if one_tile else 2 * units <= (3 if facts.s_kv >= 4096 else 1) * sm_count
+    # One-tile MHA has no group to pack; past one wave of units its single-Q split still beats the multi-Q tile on a 4K+ cache, at any
+    # batch within the partials budget.
+    mha_wave = (
+        group == 1 and facts.s_kv >= SM100_PAGED_D128_MHA_WAVE_SPLIT_MIN_KV and _sm100_paged_d128_split_partials(facts) <= SM100_PAGED_D128_PACKED_SPLIT_BYTES
+    )
+    fits = (pack or units <= sm_count or mha_wave) if one_tile else 2 * units <= (3 if facts.s_kv >= 4096 else 1) * sm_count
     capped = not one_tile and (facts.s_kv > 16384 or group == 16) and _ceil_div(2 * units, sm_count) > 2
     return (2, pack) if units and fits and not capped else (1, False)
 
@@ -4792,6 +4798,9 @@ SM100_PAGED_D128_WIDE_MAX_KV = 131072
 # sm100_paged_d128_mtp_heads_20261229).
 SM100_PAGED_D128_ONE_TILE_MAX_HEADS = 256
 SM100_PAGED_D128_ONE_TILE_MAX_KV = 262144
+# cc 10.0 / 10.3 one-tile MHA splits up to SM100_PAGED_D128_PACKED_MAX_B, and past one wave of units from this cache length (study
+# sm100_paged_d128_mha_q1_split_20261230).
+SM100_PAGED_D128_MHA_WAVE_SPLIT_MIN_KV = 4096
 SM107_PAGED_PREFILL_SPLIT_WAVES = 2  # Rubin paged d128 GQA (group >= 4) split budget past one Q tile, in waves of SMs
 # Rubin paged d128 on caches up to SM107_PAGED_SPLIT_WAVE_MAX_KV keys: a split that needs a second wave of CTAs must bring its loop work
 # (waves x KV tiles per partition) below SM107_PAGED_SPLIT_WAVE_MAX_WORK of the unsplit launch's (study rubin_paged_split_floor_20261127).
@@ -4815,17 +4824,22 @@ def sm100_paged_d128_one_tile(facts) -> bool:
     return facts.device_cc in SM100_PAGED_D128_WIDE_CCS and facts.thd and group > 0 and facts.s_q * group <= 128
 
 
+def _sm100_paged_d128_split_partials(facts) -> int:
+    """Bytes the device split reserves for partials: twice the declared Q capacity."""
+    capacity = facts.b * facts.s_q
+    if facts.max_total_seq_len_q is not None:
+        capacity = min(capacity, facts.max_total_seq_len_q)
+    return 2 * capacity * facts.h_q * (facts.d_v + 1) * 4
+
+
 def _sm100_paged_d128_max_b(facts) -> int:
-    """Past SM100_PAGED_D128_WIDE_MAX_B requests only one packed Q tile per unit splits: unsplit, the pair tile leaves most rows idle.
+    """Past SM100_PAGED_D128_WIDE_MAX_B requests only one Q tile per unit (a packed group, or MHA) splits: unsplit, the pair tile
+    leaves most rows idle.
 
     The device split reserves partials for twice the declared Q capacity. Past SM100_PAGED_D128_PACKED_SPLIT_BYTES a fixed caller
     workspace would deselect the split and fall to the unsplit pair tile, which trails the backend on G2 (#3480)."""
     group = facts.h_q // facts.h_kv if facts.h_kv else 0
-    capacity = facts.b * facts.s_q
-    if facts.max_total_seq_len_q is not None:
-        capacity = min(capacity, facts.max_total_seq_len_q)
-    partials = 2 * capacity * facts.h_q * (facts.d_v + 1) * 4
-    fits = group > 1 and facts.s_q * group <= 128 and partials <= SM100_PAGED_D128_PACKED_SPLIT_BYTES
+    fits = group >= 1 and facts.s_q * group <= 128 and _sm100_paged_d128_split_partials(facts) <= SM100_PAGED_D128_PACKED_SPLIT_BYTES
     return SM100_PAGED_D128_PACKED_MAX_B if fits else SM100_PAGED_D128_WIDE_MAX_B
 
 
@@ -5925,11 +5939,15 @@ def fused_cluster_bound(sm_count: int, split: int) -> int:
 # The D128 single-Q tile's form, keyed (SM count, split): the most grid units (one cluster of `split` CTAs each) up to which
 # the part has a measured cell with the form ahead of the two launches. Same reading as FUSED_CLUSTER_BOUND. Past one wave of
 # CTAs the form trails: a chunk that ended holds its SM until its cluster's slowest chunk ends. Clusters of 8 stop fitting
-# together before the wave fills, so that row stops short of it.
+# together before the wave fills, so that row stops short of it. The 152-SM rows stop at one wave of CTAs (152 / split) where
+# the form was measured ahead past it, and at 12 units for split 8, as on 148 SMs.
 FUSED_SINGLE_Q_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (148, 2): 64,
     (148, 4): 32,
     (148, 8): 12,
+    (152, 2): 76,
+    (152, 4): 38,
+    (152, 8): 12,
 }
 
 # Measured SM103 (148 SMs) driver cuOccupancyMaxActiveClusters map at 230,368 B dynamic SMEM (1 CTA/SM, GPC cluster packing).

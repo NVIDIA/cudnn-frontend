@@ -172,6 +172,7 @@ def test_device_split_workspace_reservation_respects_split_ceiling(monkeypatch):
         split_kv=2,
         _thd_origin_specs=None,
         q_desc=SimpleNamespace(device=SimpleNamespace(index=0)),
+        _device_cc=(10, 3),
     )
     stub._thd_meta_words = lambda: api_dsl.SdpaFwdDslSm100._thd_meta_words(stub)
     stub._device_split = lambda: True

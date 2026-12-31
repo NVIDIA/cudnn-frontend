@@ -40,6 +40,7 @@ own line: uncovered there, not passing.  What a passing cell shows goes to the r
 (``frost_routing.measured``)."""
 
 import re
+import sys
 
 import pytest
 
@@ -56,6 +57,10 @@ BAND = rows.BAND
 ENGINE = "batch_invariant_gemm"
 KERNELS = "cudnn_kernel_cutlass_kernel_cudnngemmbatch_invariant_"  # how the names of the engine's kernels begin
 FIRST = 64  # the first row count of the out-projection's row: the smallest pass with both projections on the graph
+#: GPU classes no kernel row of a prompt pass names -- a 10.x class among them.  The cell of what the graph declines restates the
+#: device's facts at each and holds both projections to their chains there, so its line is the table's and not the device's: a
+#: class the rows name in this list fails the cell on every GPU.  A list of this module's own; a host cell holds it to the rows
+UNNAMED_CLASSES = ((10, 1), (12, 0))
 
 
 #: what the two programs below share behind the head of the step's rows: the graph's rows of both multiplies with the
@@ -160,8 +165,8 @@ below = {{block: planned(1, first[block] - 1).rows[block].key for block in (IN, 
 passed = hold("in front of the first row count", KEY not in below.values(), f"one row in front of each row's first: {{below}}") and passed
 others = {{stack: tuple(planned(1, ROWS, stack).rows[block].key for block in (IN, OUT)) for stack in ("fe-cublas", "reference")}}
 passed = hold("the other stacks", set(others.values()) == {{(CHAIN, CHAIN)}}, f"a pass of 1 x {{ROWS}} tokens: {{others}}") and passed
-classes = {{cc: tuple(planned(1, ROWS, at=dataclasses.replace(facts, cc=cc)).rows[block].key for block in (IN, OUT)) for cc in ((10, 3), (10, 7), (12, 0))}}
-passed = hold("the other GPU classes", set(classes.values()) == {{(CHAIN, CHAIN)}}, f"a pass of 1 x {{ROWS}} tokens: {{classes}}") and passed
+classes = {{cc: tuple(planned(1, ROWS, at=dataclasses.replace(facts, cc=cc)).rows[block].key for block in (IN, OUT)) for cc in {unnamed}}}
+passed = hold("a GPU class the rows do not name", set(classes.values()) == {{(CHAIN, CHAIN)}}, f"a pass of 1 x {{ROWS}} tokens: {{classes}}") and passed
 narrow = QwenDense(dataclasses.replace(model.geometry, la_value_heads=24), reductions=("another head count",)).pass_model()
 shape = tuple(planned(1, ROWS, of=narrow).rows[block].key for block in (IN, OUT))
 passed = hold("another weight shape", shape == (CHAIN, CHAIN), f"24 value heads: {{shape}}") and passed
@@ -456,16 +461,18 @@ def test_what_the_graph_of_a_projection_declines():
     held to, and a call at those rows returns.  Declined by name: a call at another row count than its plan's, where
     a graph of that row count exists in the process; a call of a block no plan checked; a row whose graph no engine
     plans, while the run is planned and with no byte allocated; a graph planned on an engine of another name.  In
-    front of each row's first row count, on the other stacks, on the other GPU classes and for another weight shape
-    the table selects what served there before.  The adapter sets nothing of the process."""
+    front of each row's first row count, on the other stacks, on a GPU class the rows do not name
+    (``UNNAMED_CLASSES``) and for another weight shape the table selects what served there before.  The adapter sets
+    nothing of the process."""
     key = "model sample qwen_dense prompt pass, what the graph of a projection declines, stack fe-entries"
     wanted = [(IN, KEY, FIRST), (OUT, KEY, FIRST)]
-    out = area._program(DECLINES_PROGRAM, "[proj]", key, "run of what the graph of a projection declines", **_fields("fe-entries", 1, wanted, FIRST))
+    fields = _fields("fe-entries", 1, wanted, FIRST, unnamed=UNNAMED_CLASSES)
+    out = area._program(DECLINES_PROGRAM, "[proj]", key, "run of what the graph of a projection declines", **fields)
     held = _held(out)
     per_block = ("the graph of the plan", "a call at its plan's rows", "another row count than its plan's", "a block no plan checked")
     per_block += ("a graph no engine plans", "another engine than the row's")
     names = [f"{block}, {name}" for block in (IN, OUT) for name in per_block]
-    names += ["in front of the first row count", "the other stacks", "the other GPU classes", "another weight shape", "the environment"]
+    names += ["in front of the first row count", "the other stacks", "a GPU class the rows do not name", "another weight shape", "the environment"]
     assert list(held) == names, list(held)
     assert all(line.endswith("    PASS") for line in held.values()), held
     for block in (IN, OUT):
@@ -474,6 +481,45 @@ def test_what_the_graph_of_a_projection_declines():
         assert "no plan under the note BATCH_INVARIANT serves that graph" in held[f"{block}, a graph no engine plans"]
     assert re.search(r"^\[proj\] the engines' opt-in variable of this process: ", out, re.MULTILINE), "the run says whether the variable is set"
     frost_routing.measured(key, f"{len(held)} lines PASS: the graphs of a pass of {FIRST} rows on {ENGINE}; every decline by name")
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_the_classes_the_decline_cell_restates_are_classes_no_kernel_row_of_a_pass_names():
+    """Without a GPU, on stated device facts.  The cell of what the graph declines restates the facts of its device at
+    the classes of ``UNNAMED_CLASSES`` and holds both projections to their chains there.  The list is not read from a
+    row and the line does not depend on the device, so no cell on a GPU can tell that the list is stale: with a class
+    in it that a kernel row of a pass names, the cell fails wherever it runs.  Held here: the list has a 10.x class;
+    none of its classes is one the kernel rows of a pass name (``configs.PASS_KERNEL_CLASSES``); and the line as the
+    cell's program evaluates it -- the plan of a pass of 64 tokens of one sequence on the stack ``fe-entries``, the
+    facts of the device restated at each class of the list -- has both projections on their chains, on a stated
+    device of every class the rows name, where the cell runs and that pass has both on the graph."""
+    import dataclasses
+
+    paths = list(sys.path)
+    sys.path.insert(0, str(area.MODELS))
+    try:
+        from model_samples import blocks
+        from model_samples.qwen_dense import QwenDense, configs
+
+        passes = QwenDense.reduced(layers=rows.LAYERS).pass_model()
+        named = [tuple(int(part) for part in label[2:].split(".")) for label in configs.PASS_KERNEL_CLASSES]
+
+        def served(facts):  # what serves the two projections in the pass of the line, on these facts
+            plan = blocks.plan(passes.provider_table, passes.regimes, facts, 1, FIRST, "fe-entries", model=passes)
+            return tuple(plan.rows[block].key for block in (IN, OUT))
+
+        on_its_own = {device: served(blocks.DeviceFacts(device)) for device in named}
+        restated = {device: {cc: served(dataclasses.replace(blocks.DeviceFacts(device), cc=cc)) for cc in UNNAMED_CLASSES} for device in named}
+    finally:
+        sys.path[:] = paths
+        for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+            del sys.modules[name]
+    assert any(major == 10 for major, _ in UNNAMED_CLASSES), "a 10.x class the rows do not name: the rows name classes, not a range"
+    assert not set(UNNAMED_CLASSES) & set(named), "a class of the list is one the kernel rows of a pass name"
+    assert set(on_its_own.values()) == {(KEY, KEY)}, f"the pass of the line on a class the rows name, both projections on the graph: {on_its_own}"
+    for device, classes in restated.items():
+        assert set(classes.values()) == {(CHAIN_KEY, CHAIN_KEY)}, f"the line on a device of compute capability {device}: {classes}"
 
 
 @pytest.mark.L0

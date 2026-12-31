@@ -739,6 +739,15 @@ holdout scored once, 0.147 over 58 changed cells (worst 0.659); 62 witnesses at 
 0.122 / 0.124 over 29 changed cells (worst 0.643). GB300: train 0.195, holdout 0.159, witnesses 0.118 / 0.120 (worst 0.915),
 none slower on either tier. Past one packed tile nothing changed.
 
+MHA and group 2 (study sm100_paged_d128_mha_q1_split_20261230): a one-tile MHA prefix splits like a packed group, up to
+b 512 within the partials budget and, on a cache of at least ``heuristics.SM100_PAGED_D128_MHA_WAVE_SPLIT_MIN_KV`` keys, past one
+wave of units; it leads through the split check. A single-row paged decode with MHA or group 2 (``_sm100_paged_d128_q1``) that no
+table entry decides leads on its split candidates. No rule took either before, so they fell to the backend's engine 8 / 10.
+B200 1000 W / GB300 1400 W, cuDNN 9.30.0.39 and 9.24.0.43 alike, 190 pre-registered cells and a 64-cell holdout: the MHA split
+ran 0.64 / 0.61 of develop's time on train (geomean, worst 0.85) and 0.63 / 0.60 on holdout; MHA / group-2 decode 0.28 / 0.26 on
+train (worst 1.10) and 0.41 / 0.24 on holdout (worst 0.85). Past one wave on a cache below 4096 keys the split lost to the
+backend (1.33-1.47x on h1 b256 S_q 8) and stays unsplit.
+
 Generated trees (study sm100_paged_d128_tree_20261229, ``benchmark/placement_gen/tree``): on cc 10.0 / 10.3, placement_table
 answers paged d128 GQA causal prefill (and cc 10.3 single-row decode) with THD Q before these rules, so the rules here decide
 only padded Q and the MTP phase (S_q 2-4). The THD-only cc 10.0 long-prefix extension (S_q 2049-4096) and packed full-prefill
@@ -1260,6 +1269,14 @@ SM100_PAGED_D192X128_FAST_BACKEND_MAX_S_Q = 256
 SM100_PAGED_UNPACKED_FAST_BACKEND_ENGINES = frozenset({10})
 SM100_PAGED_UNPACKED_FAST_BACKEND_SINCE = 92900
 SM100_PAGED_UNPACKED_FAST_BACKEND_MAX_GROUP = 2
+# cc 10.0 windowed paged single-row D128 decode on the single-Q tile (`_sm100_window_decode_single_q_trails`): an in-launch KV fold
+# costs about SM100_WINDOW_DECODE_FOLD_STEPS KV tile steps per CTA. From SM100_WINDOW_DECODE_FAST_BACKEND_SINCE the backend's
+# SM100_WINDOW_DECODE_FAST_BACKEND_ENGINES run launches of SM100_WINDOW_DECODE_FAST_BACKEND_WAVES or more waves faster than FROST;
+# earlier backends run the same engine and knobs slower there, so the lead engine alone does not say which one runs.
+SM100_WINDOW_DECODE_FOLD_STEPS = 2
+SM100_WINDOW_DECODE_FAST_BACKEND_ENGINES = frozenset({10})
+SM100_WINDOW_DECODE_FAST_BACKEND_SINCE = 93000
+SM100_WINDOW_DECODE_FAST_BACKEND_WAVES = 4
 # Backend engines that run native nonpaged THD one-row graphs on the SM100 family faster than FROST's unsplit plans. Backends before
 # cuDNN 9.30.0.39 rank eng10 (eng18 on cc 10.7) first there, which FROST beats at every length.
 THD_Q1_FAST_BACKEND_ENGINES = frozenset({8})
@@ -1617,7 +1634,12 @@ def place(spec, facts, knobs=None) -> str:
 
     # Studies for an explicit implementation take precedence over inherited
     # placement, including a measured TRAIL and non-default legal variants.
-    if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts) or _sm100_paged_unpacked_behind_fast_backend(facts):
+    if (
+        _sm100_paged_d192x128_behind_fast_backend(facts)
+        or _thd_q1_behind_fast_backend(facts)
+        or _sm100_paged_unpacked_behind_fast_backend(facts)
+        or _sm100_window_decode_single_q_trails(facts)
+    ):
         return TRAIL
     if _paged_thd_q1_ahead_of_eng10(spec, facts):
         return LEAD
@@ -1796,7 +1818,12 @@ def place(spec, facts, knobs=None) -> str:
             return LEAD
         if spec.name == "sdpa_fwd_prefill_sm90" and _sm90_multi_q_d256_lead(facts):
             return LEAD
-        if _sm100_paged_d192x128_behind_fast_backend(facts) or _thd_q1_behind_fast_backend(facts) or _sm100_paged_unpacked_behind_fast_backend(facts):
+        if (
+            _sm100_paged_d192x128_behind_fast_backend(facts)
+            or _thd_q1_behind_fast_backend(facts)
+            or _sm100_paged_unpacked_behind_fast_backend(facts)
+            or _sm100_window_decode_single_q_trails(facts)
+        ):
             return TRAIL
         if _paged_thd_q1_ahead_of_eng10(spec, facts):
             return LEAD
@@ -2866,6 +2893,23 @@ def _sm100_paged_d128_prefix(facts) -> bool:
     )
 
 
+def _sm100_paged_d128_q1(facts) -> bool:
+    """cc 10.0 / 10.3 paged bf16 / f16 d128 MHA or group-2 single-row decode without a window or sink (module docstring): a split
+    candidate leads where no table entry or earlier rule decides the graph."""
+    return (
+        facts.device_cc in SM100_PAGED_D128_PREFILL_CCS
+        and facts.h_kv > 0
+        and facts.h_q in (facts.h_kv, 2 * facts.h_kv)
+        and facts.has_paged_kv
+        and facts.s_q == 1
+        and not facts.shape_overrides
+        and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and facts.window_left is None
+        and not (facts.has_sink or facts.right_band_widening)
+    )
+
+
 def _sm100_paged_mha_prefill(facts) -> bool:
     """cc 10.0 / 10.3 paged bf16 / f16 MHA prefix (S_q < S_kv) with THD Q, head-major in-page K, any total-Q declaration (module
     docstring): d256 at S_q <= SM100_PAGED_MHA_PREFILL_MAX_Q, d64 within one 128-row Q tile."""
@@ -3037,6 +3081,39 @@ def _sm100_paged_unpacked_behind_fast_backend(facts) -> bool:
     return bool(facts.device_sm_count) and placement_table.PAGED_UNPACKED_CLUSTER_CTAS * facts.b * facts.h_q > facts.device_sm_count
 
 
+def _sm100_window_decode_single_q_trails(facts) -> bool:
+    """cc 10.0 windowed paged single-row D128 decode in the single-Q class on the KV tile (``placement_table`` key `gqa`, off-tile
+    False): FROST trails when its first plan reduces a KV split in a second launch, when the in-launch fold of a split saves fewer
+    than SM100_WINDOW_DECODE_FOLD_STEPS of the visible KV tiles per CTA, or, behind a lead engine in
+    SM100_WINDOW_DECODE_FAST_BACKEND_ENGINES on a backend from SM100_WINDOW_DECODE_FAST_BACKEND_SINCE, when the launch spans
+    SM100_WINDOW_DECODE_FAST_BACKEND_WAVES or more waves (study sm100_window_decode_v930_20261230)."""
+    if tuple(facts.device_cc or ()) != (10, 0) or facts.s_q != 1 or facts.window_left is None:
+        return False
+    from cudnn.sdpa import placement_table
+
+    key = placement_table.class_key("sdpa_fwd_prefill_sm100", facts)
+    if key is None or key[3:] != ((128, 128), "q1", "paged", "window", False, "gqa", False):
+        return False
+    from .heuristics import planned_plan
+
+    plan = planned_plan(facts)
+    if plan is None:
+        return False
+    split = getattr(plan[1], "split_kv", None) or 1
+    if split > 1:
+        if not getattr(plan[1], "cluster_reduce", None):
+            return True
+        visible = -(-min(facts.s_kv, facts.window_left + 1) // 128)
+        if visible - -(-visible // split) < SM100_WINDOW_DECODE_FOLD_STEPS:
+            return True
+    return (
+        facts.backend_lead_engine in SM100_WINDOW_DECODE_FAST_BACKEND_ENGINES
+        and cudnn.backend_version() >= SM100_WINDOW_DECODE_FAST_BACKEND_SINCE
+        and bool(facts.device_sm_count)
+        and facts.b * facts.h_kv * split >= SM100_WINDOW_DECODE_FAST_BACKEND_WAVES * facts.device_sm_count
+    )
+
+
 def _paged_thd_q1_ahead_of_eng10(spec, facts) -> bool:
     """A THD graph of a PAGED_THD_Q1_AHEAD_OF_ENG10 class on a backend that runs its lead eng10 (from PAGED_THD_Q1_ENG10_RUNS_SINCE).
     Padded-Q paged decode keys into the same classes but was not timed."""
@@ -3096,6 +3173,8 @@ def _place_sm100_f16(caps: Capabilities, facts, knobs=None) -> str:
         # Unsplit too: FROST's D256 pair tile ran 0.45-0.51 of the backend on every MHA prefix of study sm100_paged_split_v2_20261112.
         return LEAD
     if not unsplit and nonpaged_thd_split_choice(caps, facts)[0] > 1:
+        return LEAD
+    if not unsplit and getattr(knobs, "split_kv", None) not in (None, 1) and _sm100_paged_d128_q1(facts):
         return LEAD
     if _sm100_paged_gqa_prefill(facts) or _sm100_paged_full_square(facts) or _sm100_paged_d128_prefix(facts) or _sm100_paged_mha_prefill(facts):
         return LEAD

@@ -58,6 +58,8 @@ from cutlass.cutlass_dsl import Int32, Int64
 
 from ......helpers.iket_compat import iket
 from ......helpers.mxfp8_col_requant import Mxfp8ColRequant, cp_async_bulk_s2g, tma_load_1d
+from ......helpers.ptx_helpers import red_add_relaxed_gpu_s32, red_async_add_release_gpu_s32
+from ......helpers.ptx_helpers import TmaCacheHintEvictFirst
 
 
 @dataclasses.dataclass(frozen=True)
@@ -103,6 +105,9 @@ class FusedColQuant:
     scratch: Pointer
     # Shared-memory Int64 pointer to the Slots load barriers.
     load_barriers: Pointer
+    # Number of FC1 N tiles per token tile when partitioning hidden atoms across FC1 tiles (0 = FC2 mode).
+    num_fc1_n_tiles: int = 0
+    # True when active FC1 tiles hold -1/+1 on per-block fc2_done until their col-quant slice has read the ring.
 
     @staticmethod
     def make_tma_atom(activation: cute.Tensor):
@@ -326,6 +331,189 @@ class FusedColQuant:
         # The slot and the atom are free for the next tile when both stores have read them. Nothing in the
         # kernel reads the two outputs: their completion is left to the drain at the epilogue's exit.
         cute.arch.cp_async_bulk_wait_group(0, read=True)
+
+    @cute.jit
+    def _issue_slice_load(
+        self,
+        tile_m_idx,
+        cum_data_row,
+        cum_sf_row,
+        cum_block_count,
+        hidden_atom,
+        slot_idx: Int32,
+        sched_ext,
+    ) -> None:
+        """Issue the scale-atom 1-D bulk load and L2::evict_first 2-D tile TMA load into ``slot_idx``."""
+        cute.arch.fence_proxy("async.global")
+        tile_row0 = tile_m_idx * Int32(self.TileRows)
+        data_row0 = cum_data_row + tile_row0
+        sf_row0 = cum_sf_row + tile_row0
+        if cutlass.const_expr(sched_ext.dispatch_pool_in_ring):
+            offset = sched_ext._ring_row_offset_for_tile(tile_m_idx, cum_block_count)
+            data_row0 = offset + tile_row0
+            sf_row0 = offset + tile_row0
+        barrier = self.load_barriers + slot_idx
+        slots = cute.make_tensor(
+            cute.make_ptr(cutlass.Uint32, self.scratch.toint(), AddressSpace.smem, assumed_align=128),
+            cute.make_layout(
+                (self.TileRows, self.TileCols // 4, self.Slots),
+                stride=(self.TileCols // 4, 1, self.SlotBytes // 4),
+            ),
+        )
+        tiles = cute.group_modes(
+            cute.local_tile(self.tma_tensor, (self.TileRows, self.TileCols // 4), (None, None)), 0, 2
+        )
+        slot_tiles, pool_tiles = cpasync.tma_partition(
+            self.tma_atom, 0, cute.make_layout(1), cute.group_modes(slots, 0, 2), tiles
+        )
+        with cute.arch.elect_one():
+            cute.arch.mbarrier_arrive_and_expect_tx(barrier, Int32(self.LoadBytes))
+            tma_load_1d(
+                cute.make_ptr(
+                    self.col_quant.sf_dtype, self._sf_atom_address(slot_idx), AddressSpace.smem, assumed_align=16
+                ),
+                Int64(self.src_sf)
+                + (
+                    Int64(sf_row0 // Int32(self.TileRows)) * Int64(self.col_quant.hidden // self.TileCols)
+                    + Int64(hidden_atom)
+                )
+                * Int64(self.SfAtomBytes),
+                barrier,
+                Int32(self.SfAtomBytes),
+            )
+        cute.copy(
+            self.tma_atom,
+            pool_tiles[(None, data_row0 // Int32(self.TileRows), hidden_atom)],
+            slot_tiles[(None, slot_idx)],
+            tma_bar_ptr=barrier,
+            cache_policy=Int64(TmaCacheHintEvictFirst),
+        )
+
+    @cute.jit
+    def _issue_slice_store(
+        self, tile_m_idx, expert_idx, cum_data_row, cum_sf_row, hidden_atom, slot_idx: Int32
+    ) -> None:
+        """Issue the 1-D scale bulk store and 2-D K-major TMA store from ``slot_idx`` without waiting yet."""
+        data_row0 = cum_data_row + tile_m_idx * Int32(self.TileRows)
+        slot = cute.make_tensor(
+            cute.make_ptr(cutlass.Uint8, self._slot_address(slot_idx), AddressSpace.smem, assumed_align=128),
+            self.col_quant.fused_col_quant_tile_smem_layout(),
+        )
+        tiles_st = cute.group_modes(
+            cute.local_tile(self.tma_tensor_st, (self.TileCols, self.TileRows), (None, None)), 0, 2
+        )
+        slot_tile, dst_tiles = cpasync.tma_partition(
+            self.tma_atom_st, 0, cute.make_layout(1), cute.group_modes(slot, 0, 2), tiles_st
+        )
+        expert_tokens = Int32(self.expert_sizes[expert_idx])
+        with cute.arch.elect_one():
+            cp_async_bulk_s2g(
+                Int64(self.dst_sf)
+                + (
+                    Int64(cum_sf_row // Int32(self.TileRows))
+                    * Int64(self.col_quant.hidden // self.TileCols)
+                    + Int64(hidden_atom)
+                    * Int64((expert_tokens + Int32(self.TileRows - 1)) // Int32(self.TileRows))
+                    + Int64(tile_m_idx)
+                )
+                * Int64(self.SfAtomBytes),
+                cute.make_ptr(
+                    self.col_quant.sf_dtype, self._sf_atom_address(slot_idx), AddressSpace.smem, assumed_align=16
+                ),
+                Int32(self.SfAtomBytes),
+            )
+        cute.copy(
+            self.tma_atom_st, slot_tile, dst_tiles[(None, hidden_atom, data_row0 // Int32(self.TileRows))]
+        )
+        cute.arch.cp_async_bulk_commit_group()
+
+    @cute.jit
+    def run_fc1_slice(
+        self,
+        tile_m_idx,
+        tile_n_idx,
+        expert_idx,
+        cum_data_row,
+        cum_sf_row,
+        valid_rows,
+        cum_block_count,
+        sched_ext,
+        phase0: Int32,
+        phase1: Int32,
+        warp_idx,
+        lane_idx,
+        group_barrier,
+    ):
+        """2-buffer ping-pong requantisation of one FC1 N-tile's proportional share of hidden atoms."""
+        n_atoms = Int32(self.col_quant.hidden // self.TileCols)
+        n_fc1 = Int32(self.num_fc1_n_tiles)
+        c0 = (tile_n_idx * n_atoms) // n_fc1
+        c1 = ((tile_n_idx + Int32(1)) * n_atoms) // n_fc1
+        cnt = c1 - c0
+        if cnt > Int32(0):
+            if warp_idx == 0:
+                self._issue_slice_load(
+                    tile_m_idx, cum_data_row, cum_sf_row, cum_block_count, c0, Int32(0), sched_ext
+                )
+            for idx in cutlass.range(0, cnt, 1, unroll=1):
+                s = idx & Int32(1)
+                next_s = Int32(1) - s
+                ha = c0 + idx
+                if s == Int32(0):
+                    cute.arch.mbarrier_wait(self.load_barriers, phase0)
+                    phase0 = phase0 ^ Int32(1)
+                else:
+                    cute.arch.mbarrier_wait(self.load_barriers + Int32(1), phase1)
+                    phase1 = phase1 ^ Int32(1)
+                if warp_idx == 0:
+                    if idx + Int32(1) < cnt:
+                        if idx > Int32(0):
+                            cute.arch.cp_async_bulk_wait_group(0, read=True)
+                        self._issue_slice_load(
+                            tile_m_idx, cum_data_row, cum_sf_row, cum_block_count, ha + Int32(1), next_s, sched_ext
+                        )
+                self.col_quant.fused_col_quant_block(
+                    self._slot_address(s),
+                    self._sf_atom_address(s),
+                    valid_rows=valid_rows,
+                    block_in_tile=warp_idx,
+                    lane=lane_idx,
+                    tile_barrier=group_barrier,
+                )
+                cute.arch.fence_proxy("async.shared", space="cta")
+                group_barrier.arrive_and_wait()
+                if warp_idx == 0:
+                    self._issue_slice_store(tile_m_idx, expert_idx, cum_data_row, cum_sf_row, ha, s)
+            if warp_idx == 0:
+                cute.arch.cp_async_bulk_wait_group(0, read=True)
+            group_barrier.arrive_and_wait()
+        return phase0, phase1
+
+
+    @cute.jit
+    def hold_tile_retirement(self, work_tile, sched_ext, fc2_done_counter, cluster_m: int) -> None:
+        """Hold ``-1`` on ``fc2_done_counter`` for ``work_tile``'s ring block until its deferred slices finish."""
+        if cutlass.const_expr(sched_ext.dispatch_pool_in_ring and fc2_done_counter is not None):
+            block_idx = work_tile.cumulative_token_block_count + work_tile.tile_m_idx // Int32(cluster_m)
+            red_add_relaxed_gpu_s32(fc2_done_counter.iterator + block_idx, Int32(-1))
+
+    @cute.jit
+    def must_flush_before_tile(self, held_block: Int32, next_tile, sched_ext, cluster_m: int):
+        """Whether a deferred slice of ``held_block`` must flush before entering ``next_tile`` on a ring."""
+        if cutlass.const_expr(sched_ext.dispatch_pool_in_ring):
+            hazard = cutlass.Boolean(False)
+            if next_tile.is_valid_tile:
+                next_block = next_tile.cumulative_token_block_count + next_tile.tile_m_idx // Int32(cluster_m)
+                hazard = next_block >= (held_block + Int32(sched_ext.fc1_ring_slots))
+            return hazard
+        return False
+
+    @cute.jit
+    def release_tile_retirement(self, held_block: Int32, sched_ext, fc2_done_counter) -> None:
+        """Release the ``+1`` ``fc2_done_counter`` hold after all deferred slices have drained."""
+        if cutlass.const_expr(sched_ext.dispatch_pool_in_ring and fc2_done_counter is not None):
+            with cute.arch.elect_one():
+                red_async_add_release_gpu_s32(fc2_done_counter.iterator + held_block, Int32(1))
 
 
 __all__ = ["FusedColQuant"]

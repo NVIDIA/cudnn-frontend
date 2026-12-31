@@ -604,10 +604,6 @@ class ThdSplitWorkspace(NamedTuple):
     off_lse: int
 
 
-# The largest THD split count a device-chosen plan can take (the grid envelope and the count rule's cap).
-DEVICE_SPLIT_MAX = 16
-
-
 class ThdDeviceSplitWorkspace(NamedTuple):
     """A device-chosen split count: ``splits`` is its maximum and ``rows`` the partial token budget it stays within."""
 

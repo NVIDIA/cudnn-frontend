@@ -9,13 +9,16 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import AddressSpace
+from cutlass.cutlass_dsl import Int32, Int64
 
 from ......api import ImplDesc, KernelClass, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
 from ......helpers.device_workspace import DeviceWorkspace
 from ......helpers.mxfp8_col_requant import Mxfp8ColRequant
 from ......helpers.route_reset import ClearInvalidRoutes
 from ......helpers.smem_workspace import SmemWorkspace
+from ......helpers.ptx_helpers import nanosleep
 from ......helpers.topk_reduce import TopkReduce
+from ......helpers.training_dispatch import training_rank_mode
 from ......helpers.training_fwd_batch_invariant import (
     StaticTrainingFwd,
     activation_suffix,
@@ -31,6 +34,7 @@ from ......helpers.discrete_weight import (
     discrete_weight_descriptor_workspace_size,
 )
 from .glu_mxfp8_fc12_kernel import Sm100Mxfp8GluFc12Kernel
+from .x_columns import issue_column_slice, save_column_tile
 
 
 _AB_DTYPE_TO_QUANT_KIND = {cutlass.Float8E4M3FN: QuantKind.mxfp8_e4m3, cutlass.Float8E5M2: QuantKind.mxfp8_e5m2}
@@ -49,6 +53,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
     fc1_done_counter_region = "blackwell.glu_mxfp8.mega.fc1_done_counter"
     sched_work_id_region = "blackwell.glu_mxfp8.mega.sched_work_id"
     col_quant_sizes_region = "blackwell.glu_mxfp8.mega.col_quant_expert_token_sizes"
+    dispatch_complete_region = "blackwell.glu_mxfp8.mega.column_dispatch_complete"
     col_quant_previous_sizes_region = "blackwell.glu_mxfp8.mega.col_quant_previous_expert_token_sizes"
     weight_descriptor_region = "blackwell.glu_mxfp8.mega.weight_descriptors"
 
@@ -63,6 +68,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             "intermediate_gateup_size": StaticOrRuntimeIntegerType,
             "hidden_size": StaticOrRuntimeIntegerType,
             "quant_kind": str,
+            "dispatch_dtype": OptionalRequirement(str),
             "combine_format": CombineFormat,
             "world_size": int,
             "local_rank": int,
@@ -112,8 +118,70 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             "gate_up_interleaved": OptionalRequirement(bool),
             "act_func": str,
             "fc2_use_bulk": bool,
+            "fc2_share_epilogue_smem": OptionalRequirement(bool),
+            "raster_group_n": OptionalRequirement(tuple),
             "fc2_tma_stages": OptionalRequirement(int),
+            "fc1_c_stages": OptionalRequirement(int),
+            "fc2_bulk_ring": OptionalRequirement(int),
+            "fc2_row_skew_bytes": OptionalRequirement(int),
+            "ab_direct_wait": OptionalRequirement(bool),
+            "rotate_scale_tmem": OptionalRequirement(bool),
+            "cache_weight_last": OptionalRequirement(bool),
+            "cache_activation_first": OptionalRequirement(bool),
+            "early_weight_scale": OptionalRequirement(bool),
+            "separate_scale_barrier": OptionalRequirement(bool),
+            "dedicated_scale_warp": OptionalRequirement(bool),
+            "mma_k_unroll": OptionalRequirement(int),
+            "evict_saved_gate_up": OptionalRequirement(bool),
+            "warp_output_tma": OptionalRequirement(bool),
+            "compact_output_tma": OptionalRequirement(bool),
+            "warp_gate_tma": OptionalRequirement(bool),
+            "fc1_unroll": OptionalRequirement(bool),
+            "defer_fc2_remote": OptionalRequirement(bool),
             "enable_col_quant": OptionalRequirement(bool),
+            "dispatch_quant_stages": OptionalRequirement(int),
+            "x_column_tile_width": OptionalRequirement(int),
+            "x_column_stages": OptionalRequirement(int),
+            "dispatch_rows_per_warp": OptionalRequirement(int),
+            "dispatch_tile_quant": OptionalRequirement(bool),
+            "dispatch_prefix_parts": OptionalRequirement(int),
+            "combine_vector_bytes": OptionalRequirement(int),
+            "epilogue_registers": OptionalRequirement(int),
+            "fc2_prefetch_peer": OptionalRequirement(bool),
+            "fc2_wait_at_reuse": OptionalRequirement(bool),
+            "fc2_unroll": OptionalRequirement(int),
+            "expert_splits": OptionalRequirement(int),
+            "router_push_stripes": OptionalRequirement(int),
+            "router_warp_prefix": OptionalRequirement(bool),
+            "dedup_parallel_scales": OptionalRequirement(bool),
+            "packed_row_cvt": OptionalRequirement(bool),
+            "packed_col_cvt": OptionalRequirement(bool),
+            "dedup_inplace": OptionalRequirement(bool),
+            "dedup_defer_writes": OptionalRequirement(bool),
+            "dedup_prefetch_next": OptionalRequirement(bool),
+            "dedup_save_first": OptionalRequirement(bool),
+            "dedup_refill_before_fanout": OptionalRequirement(bool),
+            "pair_stage_trace": OptionalRequirement(bool),
+            "dedup_single_store": OptionalRequirement(bool),
+            "dispatch_register_pull": OptionalRequirement(bool),
+            "column_warps": OptionalRequirement(int),
+            "retired_gemm_columns": OptionalRequirement(str),
+            "retired_gemm_trace": OptionalRequirement(bool),
+            "receive_row_trace": OptionalRequirement(bool),
+            "retired_gemm_warps": OptionalRequirement(int),
+            "retired_gemm_smem": OptionalRequirement(bool),
+            "retired_gemm_io": OptionalRequirement(str),
+            "pdl_columns": OptionalRequirement(bool),
+            "pdl_tile_columns": OptionalRequirement(bool),
+            "fc1_fuse_columns": OptionalRequirement(bool),
+            "fc1_column_redux": OptionalRequirement(bool),
+            "async_ready": OptionalRequirement(tuple),
+            "token_back_chunk_bytes": OptionalRequirement(int),
+            "token_back_pacing": OptionalRequirement(bool),
+            "token_back_after_dispatch_percent": OptionalRequirement(int),
+            "dispatch_warps": OptionalRequirement(int),
+            "input_dedup_mode": OptionalRequirement(str),
+            "dispatch_quant_chunk_elements": OptionalRequirement(int),
             "col_quant_num_ctas": OptionalRequirement(int),
             "weight_storage_mode": OptionalRequirement(str),
         }
@@ -132,6 +200,70 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             f"fc2bulk{int(self.fc2_use_bulk)}x{self.fc2_tma_stages}_"
             f"redtopk{int(self.reduce_topk_in_kernel)}_"
             f"weight{self.weight_storage_mode}"
+            + ("_cluster2x2" if self.cluster_shape_mn == (2, 2) else "")
+            + (f"_bf16dispatch{self.token_comm.dispatch_quant_stages}x{self.token_comm.dispatch_quant_chunk_elements}"
+               if self.token_comm.bf16_dispatch else "")
+            + (f"_pushring{self.fc2_bulk_ring}" if self.fc2_bulk_ring > 1 else "")
+            + ("_shareepi" if self.fc2_share_epilogue_smem else "")
+            + (f"_fc2skew{self.fc2_row_skew_bytes}" if self.fc2_row_skew_bytes else "")
+            + ("_abwait" if self.ab_direct_wait else "")
+            + ("_sfrotate" if self.rotate_scale_tmem else "")
+            + ("_keepb" if self.cache_weight_last else "")
+            + ("_streama" if self.cache_activation_first else "")
+            + ("_sfearly" if self.early_weight_scale else "")
+            + ("_sfring" if self.separate_scale_barrier else "")
+            + ("_sfwarp" if self.dedicated_scale_warp else "")
+            + ("_evictc" if self.evict_saved_gate_up else "")
+            + ("_warpd" if self.warp_output_tma else "")
+            + ("_compactd" if self.compact_output_tma else "")
+            + ("_warpc" if self.warp_gate_tma else "")
+            + ("_fc1unroll" if self.fc1_unroll else "")
+            + ("_fc2drain" if self.defer_fc2_remote else "")
+            + (f"_cstages{self.fc1_c_stages}" if self.fc1_c_stages > 1 else "")
+            + (f"_kunroll{self.mma_k_unroll}" if self.mma_k_unroll != 1 else "")
+            + (f"_raster{self.raster_group_n[0]}x{self.raster_group_n[1]}" if self.raster_group_n != (0, 0) else "")
+            + ("_atomicwork" if self.load_balance_mode == "atomic_counter" else "")
+            + (f"_pullrows{self.token_comm.dispatch_rows_per_warp}" if self.token_comm.dispatch_rows_per_warp > 1 else "")
+            + ("_regpull" if self.token_comm.dispatch_register_pull else "")
+            + (f"_dispatchwarps{len(self.dispatch_warp_id)}" if len(self.dispatch_warp_id) != 4 else "")
+            + (f"_expertsplits{self.expert_splits}" if self.expert_splits != 1 else "")
+            + (f"_routerstripes{self.token_comm._router.router_push_stripes}" if self.token_comm._router.router_push_stripes != 1 else "")
+            + ("_routerwarpprefix" if self.token_comm._router.router_warp_prefix else "")
+            + ("_tileq" if self.token_comm.dispatch_tile_quant else "")
+            + (f"_prefix{self.dispatch_prefix_parts}" if self.dispatch_prefix_parts else "")
+            + (f"_redvec{self.combine_vector_bytes}" if self.combine_vector_bytes != 16 else "")
+            + (f"_epiregs{self.epilogue_registers}" if self.epilogue_registers else "")
+            + ("_fc2peer" if self.fc2_prefetch_peer else "")
+            + ("_fc2reusewait" if self.fc2_wait_at_reuse else "")
+            + (f"_fc2unr{self.fc2_unroll}" if self.fc2_unroll != 1 else "")
+            + ("_parallelscales" if self.token_comm.dedup_parallel_scales else "")
+            + ("_packrow" if self.token_comm.packed_row_cvt else "")
+            + ("_packcol" if self.packed_col_cvt else "")
+            + ("_inplacefp8" if self.token_comm.dedup_inplace else "")
+            + ("_deferunique" if self.token_comm.dedup_defer_writes else "")
+            + ("_nextunique" if self.token_comm.dedup_prefetch_next else "")
+            + ("_savefirst" if self.token_comm.dedup_save_first else "")
+            + ("_earlyrefill" if self.token_comm.dedup_refill_before_fanout else "")
+            + ("_pairtrace" if self.token_comm.pair_stage_trace else "")
+            + ("_singleout" if self.token_comm.dedup_single_store else "")
+            + (f"_xcol{self.x_column_tile_width}s{self.x_column_stages}" if self.x_column_tile_width or self.x_column_stages else "")
+            + (f"_colwarps{self.column_warps}" if self.column_warps else "")
+            + (f"_gemmcols{self.retired_gemm_columns}{self.retired_gemm_warps}" if self.retired_gemm_columns != "off" else "")
+            + ("_operandtrace" if self.retired_gemm_trace else "")
+            + ("_rxrowtrace" if self.token_comm.receive_row_trace else "")
+            + ("_retiredldm" if self.retired_gemm_smem else "")
+            + (f"_retired{self.retired_gemm_io}" if self.retired_gemm_io != "warp" else "")
+            + ("_pdl_columns" if self.pdl_columns else "")
+            + ("_pdltile" if self.pdl_tile_columns else "")
+            + ("_fc1colredux" if self.fc1_column_redux else "")
+            + (f"_async{int(self.async_ready[0])}{int(self.async_ready[1])}" if any(self.async_ready) else "")
+            + ("_fc1cols" if self.fc1_fuse_columns else "")
+            + (f"_pushbytes{self.token_comm.token_back_chunk_bytes}" if self.token_comm.token_back_chunk_bytes else "")
+            + ("_unpaced" if not self.token_comm.token_back_pacing else "")
+            + (f"_rxgate{self.token_comm.token_back_after_dispatch_percent}" if self.token_comm.token_back_after_dispatch_percent else "")
+            + (f"_ordered{self.token_comm.dispatch_quant_stages}x{self.token_comm.dispatch_quant_chunk_elements}"
+               if self.token_comm.input_dedup_mode == "unique_list" and not self.token_comm.bf16_dispatch else "")
+            + (f"_inputdedup_{self.token_comm.input_dedup_mode}" if self.token_comm.input_dedup_mode != "off" else "")
             + activation_suffix(self.activation_variant)
             + ("_persistent" if self.topk_reduce_persistent else "")
             + ("_phase" if self.schedule_mode == "phase_interleave" else "")
@@ -152,7 +284,6 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
 
         from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_ptr
         from cutlass.cute.typing import AddressSpace, sym_int64
-        from cutlass.cutlass_dsl import Int32, Int64
 
         from ......communication.nvlink_domain.symmetric_buffer import SymmetricBufferHost
 
@@ -219,8 +350,8 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             )
 
         fake_arguments = dict(
-            activation=fake_tensor(self.token_comm.activation_dtype, (tokens, hidden), (1, 0), {0}, 16),
-            activation_sf=fake_tensor(
+            activation=fake_tensor(self.token_comm.wire_dtype, (tokens, hidden), (1, 0), {0}, 16),
+            activation_sf=None if self.token_comm.bf16_dispatch else fake_tensor(
                 self.token_comm.activation_sf_dtype,
                 (tokens, self.token_comm.activation_sf_hidden_padded),
                 (1, 0),
@@ -266,6 +397,13 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         if self.topk_reduce_persistent:
             fake_arguments["num_valid_tokens"] = fake_tensor(cutlass.Int32, (1,), (0,), set(), 4)
         entry = self if self.topk_reduce_persistent else StaticTrainingFwd(self)
+        if self.fc1_fuse_columns:
+            fake_arguments["post_act_data"] = fake_tensor(
+                self.ab_dtype, aux_shapes["post_act_data"], (1, 0), set(), 16)
+            fake_arguments["post_act_sf"] = fake_tensor(
+                cutlass.Uint8, aux_shapes["post_act_sf"], (0,), set(), 16)
+            # Static column-saving and persistent launches have distinct TVM-FFI signatures.
+            entry = self._forward if self.topk_reduce_persistent else self.forward_with_fc2_columns
         compiled = cute.compile[cute.EnableTVMFFI(True)](entry, **fake_arguments)
         if out_path is None:
             return compiled
@@ -330,6 +468,69 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         gate_up_interleaved: bool = True,
         batch_invariant: bool = False,
         is_inference: bool = False,
+        dispatch_dtype: Literal["mxfp8", "bf16"] = "mxfp8",
+        dispatch_quant_chunk_elements: int = 1280,
+        dispatch_quant_stages: Optional[int] = None,
+        x_column_tile_width: int = 0,
+        x_column_stages: int = 0,
+        dispatch_rows_per_warp: int = 1,
+        dispatch_tile_quant: bool = False,
+        dispatch_prefix_parts: int = 0,
+        combine_vector_bytes: int = 16,
+        epilogue_registers: int = 0,
+        fc2_prefetch_peer: bool = False,
+        fc2_wait_at_reuse: bool = False,
+        fc2_unroll: int = 1,
+        expert_splits: int = 1,
+        router_push_stripes: int = 1,
+        router_warp_prefix: bool = False,
+        dedup_parallel_scales: bool = False,
+        packed_row_cvt: bool = False,
+        packed_col_cvt: bool = False,
+        dedup_inplace: bool = False,
+        dedup_defer_writes: bool = False,
+        dedup_prefetch_next: bool = False,
+        dedup_save_first: bool = False,
+        dedup_refill_before_fanout: bool = False,
+        pair_stage_trace: bool = False,
+        dedup_single_store: bool = False,
+        dispatch_warps: int = 4,
+        input_dedup_mode: str = "off",
+        token_back_chunk_bytes: int = 0,
+        token_back_pacing: bool = True,
+        token_back_after_dispatch_percent: int = 0,
+        fc2_share_epilogue_smem: bool = False,
+        fc2_bulk_ring: int = 1,
+        fc2_row_skew_bytes: int = 0,
+        ab_direct_wait: bool = False,
+        rotate_scale_tmem: bool = False,
+        cache_weight_last: bool = False,
+        cache_activation_first: bool = False,
+        early_weight_scale: bool = False,
+        separate_scale_barrier: bool = False,
+        dedicated_scale_warp: bool = False,
+        mma_k_unroll: int = 1,
+        evict_saved_gate_up: bool = False,
+        warp_output_tma: bool = False,
+        compact_output_tma: bool = False,
+        warp_gate_tma: bool = False,
+        fc1_unroll: bool = False,
+        defer_fc2_remote: bool = False,
+        fc1_c_stages: int = 1,
+        dispatch_register_pull: bool = False,
+        column_warps: int = 0,
+        retired_gemm_columns: str = "off",
+        retired_gemm_trace: bool = False,
+        receive_row_trace: bool = False,
+        retired_gemm_warps: int = 8,
+        retired_gemm_smem: bool = False,
+        retired_gemm_io: str = "warp",
+        pdl_columns: bool = False,
+        pdl_tile_columns: bool = False,
+        fc1_fuse_columns: bool = False,
+        fc1_column_redux: bool = False,
+        async_ready: tuple[bool, bool] = (False, False),
+        raster_group_n: tuple = (0, 0),
         apply_topk_at_fc1: bool = True,
         swiglu_alpha: Optional[float] = None,
         swiglu_beta: Optional[float] = None,
@@ -372,6 +573,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                 # Present only for the physical capacity mode (absent == legacy logical limit).
                 **({"data_token_capacity": data_token_capacity} if data_token_capacity is not None else {}),
                 "gate_up_clamp": gate_up_clamp,
+                "dispatch_dtype": dispatch_dtype,
                 "batch_invariant": batch_invariant,
                 "apply_topk_at_fc1": apply_topk_at_fc1,
                 "swiglu_alpha": swiglu_alpha,
@@ -402,11 +604,73 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                 "token_back_mode": token_back_mode,
                 "epi_flag_batch": tuple(epi_flag_batch) if epi_flag_batch is not None else (1, 1),
                 "flag_batch": flag_batch,
+                "dispatch_quant_chunk_elements": dispatch_quant_chunk_elements,
+                "x_column_tile_width": x_column_tile_width,
+                "x_column_stages": x_column_stages,
+                "dispatch_rows_per_warp": dispatch_rows_per_warp,
+                "dispatch_tile_quant": dispatch_tile_quant,
+                "dispatch_prefix_parts": dispatch_prefix_parts,
+                "combine_vector_bytes": combine_vector_bytes,
+                "epilogue_registers": epilogue_registers,
+                "fc2_prefetch_peer": fc2_prefetch_peer,
+                "fc2_wait_at_reuse": fc2_wait_at_reuse,
+                "fc2_unroll": fc2_unroll,
+                "expert_splits": expert_splits,
+                "router_push_stripes": router_push_stripes,
+                "router_warp_prefix": router_warp_prefix,
+                "dedup_parallel_scales": dedup_parallel_scales,
+                "packed_row_cvt": packed_row_cvt,
+                "packed_col_cvt": packed_col_cvt,
+                "dedup_inplace": dedup_inplace,
+                "dedup_defer_writes": dedup_defer_writes,
+                "dedup_prefetch_next": dedup_prefetch_next,
+                "dedup_save_first": dedup_save_first,
+                "dedup_refill_before_fanout": dedup_refill_before_fanout,
+                "pair_stage_trace": pair_stage_trace,
+                "dedup_single_store": dedup_single_store,
+                "dispatch_register_pull": dispatch_register_pull,
+                "column_warps": column_warps,
+                "retired_gemm_columns": retired_gemm_columns,
+                "retired_gemm_trace": retired_gemm_trace,
+                "receive_row_trace": receive_row_trace,
+                "retired_gemm_warps": retired_gemm_warps,
+                "retired_gemm_smem": retired_gemm_smem,
+                "retired_gemm_io": retired_gemm_io,
+                "pdl_columns": pdl_columns,
+                "pdl_tile_columns": pdl_tile_columns,
+                "fc1_fuse_columns": fc1_fuse_columns,
+                "fc1_column_redux": fc1_column_redux,
+                "async_ready": async_ready,
+                "token_back_chunk_bytes": token_back_chunk_bytes,
+                "token_back_pacing": token_back_pacing,
+                "token_back_after_dispatch_percent": token_back_after_dispatch_percent,
+                "dispatch_warps": dispatch_warps,
+                "input_dedup_mode": input_dedup_mode,
+                **({"dispatch_quant_stages": dispatch_quant_stages} if dispatch_quant_stages is not None else {}),
                 "generate_c": generate_c,
                 "use_stg_fc1": use_stg_fc1,
                 "use_stg_fc1_c": use_stg_fc1_c,
                 "act_func": act_func,
                 "fc2_use_bulk": fc2_use_bulk,
+                "fc2_share_epilogue_smem": fc2_share_epilogue_smem,
+                "fc2_bulk_ring": fc2_bulk_ring,
+                "fc2_row_skew_bytes": fc2_row_skew_bytes,
+                "ab_direct_wait": ab_direct_wait,
+                "rotate_scale_tmem": rotate_scale_tmem,
+                "cache_weight_last": cache_weight_last,
+                "cache_activation_first": cache_activation_first,
+                "early_weight_scale": early_weight_scale,
+                "separate_scale_barrier": separate_scale_barrier,
+                "dedicated_scale_warp": dedicated_scale_warp,
+                "mma_k_unroll": mma_k_unroll,
+                "evict_saved_gate_up": evict_saved_gate_up,
+                "warp_output_tma": warp_output_tma,
+                "compact_output_tma": compact_output_tma,
+                "warp_gate_tma": warp_gate_tma,
+                "fc1_unroll": fc1_unroll,
+                "defer_fc2_remote": defer_fc2_remote,
+                "fc1_c_stages": fc1_c_stages,
+                "raster_group_n": raster_group_n,
                 "weight_storage_mode": weight_storage_mode,
                 # OptionalRequirement: present only when set (absent == None).
                 **({"fc2_tma_stages": fc2_tma_stages} if fc2_tma_stages is not None else {}),
@@ -483,10 +747,71 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         use_stg_fc1_c = bool(impl_desc.get("use_stg_fc1_c") or False)
         act_func = impl_desc["act_func"]
         fc2_use_bulk = impl_desc["fc2_use_bulk"]
+        self.fc2_share_epilogue_smem = impl_desc.get("fc2_share_epilogue_smem", False)
+        if self.fc2_share_epilogue_smem and not fc2_use_bulk:
+            raise ValueError("Sharing FC1/FC2 epilogue staging requires bulk combine.")
         fc2_tma_stages = impl_desc.get("fc2_tma_stages")
         weight_storage_mode = impl_desc.get("weight_storage_mode") or "contiguous"
         skip_topk_reduce = bool(impl_desc.get("skip_topk_reduce") or False)
         self.enable_col_quant = bool(impl_desc.get("enable_col_quant") or False)
+        self.column_warps = impl_desc.get("column_warps", 0)
+        self.packed_col_cvt = impl_desc.get("packed_col_cvt", False)
+        self.retired_gemm_columns = impl_desc.get("retired_gemm_columns", "off")
+        self.retired_gemm_warps = impl_desc.get("retired_gemm_warps", 8)
+        self.retired_x_columns = self.retired_gemm_columns in ("x", "both")
+        self.retired_dw2_columns = self.retired_gemm_columns in ("dw2", "both")
+        self.retired_gemm_smem = impl_desc.get("retired_gemm_smem", False)
+        self.retired_gemm_io = impl_desc.get("retired_gemm_io", "warp")
+        if self.retired_gemm_io not in ("warp", "warp_prefetch", "warp_prefetch_epi"):
+            raise ValueError("retired_gemm_io must be warp, warp_prefetch or warp_prefetch_epi.")
+        if self.retired_gemm_io != "warp" and (
+            self.retired_gemm_columns != "x" or not self.retired_gemm_smem or token_padding_block != 128
+        ):
+            raise ValueError("Retired GEMM prefetch requires X-only columns, shared staging and 128-row token padding.")
+        if self.retired_gemm_smem and not self.retired_x_columns:
+            raise ValueError("Borrowing GEMM staging requires X column work.")
+        self.retired_gemm_trace = impl_desc.get("retired_gemm_trace", False)
+        if self.retired_gemm_trace and (self.retired_gemm_columns == "off" or token_back_mode != "reuse_dispatch_warps"):
+            raise ValueError("Operand/return stamps require retired compute warps and dispatch-warp returns.")
+        if self.retired_gemm_columns not in ("off", "x", "dw2", "both") or self.retired_gemm_warps not in (4, 8):
+            raise ValueError("Expected retired GEMM columns off/x/dw2/both and 4 or 8 warp workers.")
+        if self.retired_gemm_columns != "off" and problem_desc.get("dispatch_dtype") != "bf16":
+            raise ValueError('retired_gemm_columns requires BF16 dispatch. Use "off" with native MXFP8 dispatch.')
+        if self.retired_gemm_columns != "off" and (
+            not self.enable_col_quant
+            or self.column_warps or sf_padding_block != 128
+            or impl_desc.get("expert_splits", 1) != 1
+            or (self.retired_dw2_columns and not impl_desc.get("fc1_fuse_columns", False))
+        ):
+            raise ValueError("Retired GEMM warps require in-grid BF16 training, FC1 column outputs for dW2, and compatible shared memory for X.")
+        if self.column_warps not in (0, 1, 2, 4) or (self.column_warps and (
+            not self.enable_col_quant or problem_desc.get("dispatch_dtype", "mxfp8") != "bf16"
+            or token_back_mode != "epi_warps"
+        )):
+            raise ValueError("Dedicated X column warps require saved BF16 inputs and epilogue writeback.")
+        self.in_kernel_x_columns = self.retired_x_columns or bool(self.column_warps)
+        self.pdl_columns = impl_desc.get("pdl_columns", False)
+        self.pdl_tile_columns = impl_desc.get("pdl_tile_columns", False)
+        if self.pdl_tile_columns and (not self.pdl_columns or token_padding_block != 128 or mma_tiler_mnk[0] != 256):
+            raise ValueError("Tile-ready columns require PDL, 128-row padding and two 128-row CTA halves.")
+        if self.pdl_columns and (not self.enable_col_quant or self.in_kernel_x_columns
+                or problem_desc.get("dispatch_dtype", "mxfp8") != "bf16"):
+            raise ValueError("Concurrent column quantization requires mixed-CTA BF16 dispatch and saved X.")
+        self.fc1_fuse_columns = impl_desc.get("fc1_fuse_columns", False)
+        self.fc1_column_redux = impl_desc.get("fc1_column_redux", False)
+        self.async_ready = impl_desc.get("async_ready", (False, False))
+        if len(self.async_ready) != 2 or any(type(flag) is not bool for flag in self.async_ready):
+            raise ValueError("async_ready must contain separate FC1 and FC2 boolean flags")
+        if any(flag and batch != 1 for flag, batch in zip(self.async_ready, epi_flag_batch)):
+            raise ValueError("Asynchronous ready publication requires a flag batch of one")
+        if self.async_ready[1] and token_back_mode != "reuse_dispatch_warps":
+            raise ValueError("Asynchronous FC2 ready publication requires reused dispatch warps")
+        if self.fc1_column_redux and not self.fc1_fuse_columns:
+            raise ValueError("Warp-reduced dW2 scales require FC1 column output.")
+        if self.fc1_fuse_columns and not self.enable_col_quant:
+            raise ValueError("FC1 column output requires the column-quantized training path.")
+        self.x_column_tile_width = impl_desc.get("x_column_tile_width", 0)
+        self.x_column_stages = impl_desc.get("x_column_stages", 0)
         self._col_quant_num_ctas = int(impl_desc.get("col_quant_num_ctas") or -1)
 
         if static_expert_shape is None:
@@ -505,8 +830,10 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         if ab_dtype not in _AB_DTYPE_TO_QUANT_KIND:
             raise ValueError(f"ab_dtype {ab_dtype} has no mxfp8 QuantKind.")
         # FC2 bulk store
-        if fc2_use_bulk and not combine_format.is_quantized:
-            raise ValueError("fc2_use_bulk currently supports only a quantized (mxfp8) combine format.")
+        if fc2_use_bulk and not combine_format.is_quantized and (
+            token_back_by_dispatch or fc2_in_kernel_topk_reduce or hidden % mma_tiler_mnk[1]
+        ):
+            raise ValueError("BF16 bulk combine requires direct per-route writes and complete N tiles.")
         if fc2_tma_stages is not None and not fc2_use_bulk:
             raise ValueError("fc2_tma_stages requires fc2_use_bulk=True.")
 
@@ -534,20 +861,74 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             use_stg_fc1=use_stg_fc1,
             use_stg_fc1_c=use_stg_fc1_c,
             gate_up_interleaved=impl_desc.get("gate_up_interleaved") is not False,
+            allow_extended_geometry=self.batch_invariant or problem_desc.get("dispatch_dtype", "mxfp8") == "bf16",
             act_func=act_func,
             fc2_use_bulk=fc2_use_bulk,
             fc2_tma_stages=fc2_tma_stages,
+            fc2_bulk_ring=impl_desc.get("fc2_bulk_ring", 1),
+            fc2_row_skew_bytes=impl_desc.get("fc2_row_skew_bytes", 0),
             weight_storage_mode=weight_storage_mode,
         )
 
         # --- Warp topology: expand to 12 warps (or 16 for standalone token-back). ---
         self.enable_token_comm = True
-        self.dispatch_warp_id = (8, 9, 10, 11)
+        self.ab_direct_wait = impl_desc.get("ab_direct_wait", False)
+        self.rotate_scale_tmem = impl_desc.get("rotate_scale_tmem", False)
+        self.cache_weight_last = impl_desc.get("cache_weight_last", False)
+        self.cache_activation_first = impl_desc.get("cache_activation_first", False)
+        self.early_weight_scale = impl_desc.get("early_weight_scale", False)
+        self.separate_scale_barrier = impl_desc.get("separate_scale_barrier", False)
+        self.dedicated_scale_warp = impl_desc.get("dedicated_scale_warp", False)
+        self.fc2_prefetch_peer = impl_desc.get("fc2_prefetch_peer", False)
+        self.fc2_wait_at_reuse = impl_desc.get("fc2_wait_at_reuse", False)
+        self.fc2_unroll = impl_desc.get("fc2_unroll", 1)
+        if self.fc2_unroll not in (1, 2, 4, 8):
+            raise ValueError("fc2_unroll must be 1, 2, 4, or 8.")
+        if (self.fc2_prefetch_peer or self.fc2_wait_at_reuse) and (
+            not fc2_use_bulk or token_back_by_dispatch or combine_format.is_quantized or fc2_in_kernel_topk_reduce
+        ):
+            raise ValueError("FC2 peer staging options require BF16 bulk epilogue writeback.")
+        self.dispatch_prefix_parts = impl_desc.get("dispatch_prefix_parts", 0)
+        if self.dispatch_prefix_parts and (
+            self.dispatch_prefix_parts not in (2, 4, 8)
+            or problem_desc.get("dispatch_dtype") != "bf16"
+            or not impl_desc.get("dispatch_tile_quant", False)
+            or impl_desc.get("dispatch_quant_chunk_elements") != 128
+            or mma_tiler_mnk[2] != 128 or hidden < 256
+            or self.dedicated_scale_warp or self.pdl_columns
+        ):
+            raise ValueError("Partial FC1 input requires in-grid K128 BF16 tile dispatch with a joint A/SFA producer.")
+        self.fc1_prefix_tiles = max(1, hidden // (128 * self.dispatch_prefix_parts)) if self.dispatch_prefix_parts else 0
+        if self.dedicated_scale_warp and not self.separate_scale_barrier:
+            raise ValueError("A scale-only TMA warp requires independent matrix and scale rings.")
+        self.evict_saved_gate_up = impl_desc.get("evict_saved_gate_up", False)
+        self.warp_output_tma = impl_desc.get("warp_output_tma", False)
+        self.compact_output_tma = impl_desc.get("compact_output_tma", False)
+        self.warp_gate_tma = impl_desc.get("warp_gate_tma", False)
+        self.fc1_unroll = impl_desc.get("fc1_unroll", False)
+        self.defer_fc2_remote = impl_desc.get("defer_fc2_remote", False)
+        self.fc1_c_stages = impl_desc.get("fc1_c_stages", 1)
+        if self.fc1_c_stages not in (1, 2, 4) or (self.fc1_c_stages != 1 and use_stg_fc1_c):
+            raise ValueError("fc1_c_stages must be 1, 2 or 4, and multiple stages require TMA stores.")
+        self.mma_k_unroll = impl_desc.get("mma_k_unroll", 1)
+        if self.mma_k_unroll not in (1, 2, 4):
+            raise ValueError("mma_k_unroll must be 1, 2 or 4.")
+        dispatch_warps = impl_desc.get("dispatch_warps", 4)
+        if dispatch_warps not in (1, 2, 4, 8):
+            raise ValueError("dispatch_warps must be 1, 2, 4 or 8.")
+        self.dispatch_warp_id = tuple(range(8, 8 + dispatch_warps))
         self.token_back_mode = token_back_mode
         self.token_back_standalone = token_back_by_dispatch and token_back_mode == "standalone_warps"
-        self.token_back_warp_id = (12, 13, 14, 15) if self.token_back_standalone else None
+        self.token_back_warp_id = (
+            tuple(range(8 + dispatch_warps, 8 + 2 * dispatch_warps)) if self.token_back_standalone else None
+        )
         num_token_back_warps = len(self.token_back_warp_id) if self.token_back_standalone else 0
-        self.threads_per_cta = 32 * (len(self.epilogue_warp_id) + 4 + len(self.dispatch_warp_id) + num_token_back_warps)
+        self.threads_per_cta = 32 * (len(self.epilogue_warp_id) + 4 + len(self.dispatch_warp_id) + num_token_back_warps + self.column_warps)
+
+        self.epilogue_registers = impl_desc.get("epilogue_registers", 0)
+        if self.epilogue_registers and (self.epilogue_registers not in (208, 232)
+                or self.threads_per_cta != 320 or dispatch_warps != 2):
+            raise ValueError("Epilogue register redistribution requires a 320-thread CTA with two receive warps.")
 
         # --- MegaMoE constants. ---
         self.world_size = world_size
@@ -571,10 +952,14 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         cta_tile_m = mma_tiler_mnk[0] // mma_cta_count
         cluster_m, cluster_n = self.cluster_shape_mn
         tokens_per_fc1_ready_slot = cta_tile_m * cluster_m
-        hidden_per_fc2_cluster_tile = cta_tile_m * cluster_m
+        hidden_per_fc2_cluster_tile = mma_tiler_mnk[1] * cluster_n
         fc2_done_signals_per_token_tile = ceil_div(hidden, hidden_per_fc2_cluster_tile) * cluster_m * cluster_n
         promised_launchable_sm_count = launch_cluster_count * cluster_m * cluster_n
         quant_kind = _AB_DTYPE_TO_QUANT_KIND[ab_dtype]
+        dispatch_dtype = problem_desc.get("dispatch_dtype", "mxfp8")
+        if dispatch_dtype not in ("mxfp8", "bf16"):
+            raise ValueError(f"Unsupported MXFP8 dispatch dtype {dispatch_dtype!r}.")
+        rank_dispatch = training_rank_mode(impl_desc.get("input_dedup_mode", "off")) == "rank"
         tc_problem_desc = ProblemDesc(
             {
                 "world_size": world_size,
@@ -587,6 +972,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                 "quant_kind": str(quant_kind),
                 "combine_format": combine_format,
                 "apply_topk_at_fc1": self.apply_topk_at_fc1,
+                "bf16_dispatch": dispatch_dtype == "bf16",
                 "batch_invariant": self.batch_invariant,
             }
         )
@@ -599,7 +985,32 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                 "promised_launchable_sm_count": promised_launchable_sm_count,
                 "drop_on_overflow": drop_on_overflow,
                 "token_in_flag_batch": flag_batch,
+                "token_in_transfer_warp_count": len(self.dispatch_warp_id),
+                "dispatch_rows_per_warp": impl_desc.get("dispatch_rows_per_warp", 1),
+                "dispatch_tile_quant": impl_desc.get("dispatch_tile_quant", False),
+                "fc1_prefix_tiles": self.fc1_prefix_tiles,
+                "router_push_stripes": impl_desc.get("router_push_stripes", 1),
+                "router_warp_prefix": impl_desc.get("router_warp_prefix", False),
+                "dedup_parallel_scales": impl_desc.get("dedup_parallel_scales", False),
+                "packed_row_cvt": impl_desc.get("packed_row_cvt", False),
+                "dedup_inplace": impl_desc.get("dedup_inplace", False),
+                "dedup_defer_writes": impl_desc.get("dedup_defer_writes", False),
+                "dedup_prefetch_next": impl_desc.get("dedup_prefetch_next", False),
+                "dedup_save_first": impl_desc.get("dedup_save_first", False),
+                "dedup_refill_before_fanout": impl_desc.get("dedup_refill_before_fanout", False),
+                "pair_stage_trace": impl_desc.get("pair_stage_trace", False),
+                "dedup_single_store": impl_desc.get("dedup_single_store", False),
+                "dispatch_register_pull": impl_desc.get("dispatch_register_pull", False),
+                "token_back_chunk_bytes": impl_desc.get("token_back_chunk_bytes", 0),
+                "token_back_pacing": impl_desc.get("token_back_pacing", True),
+                "token_back_after_dispatch_percent": impl_desc.get("token_back_after_dispatch_percent", 0),
+                "retired_gemm_trace": self.retired_gemm_trace,
+                "receive_row_trace": impl_desc.get("receive_row_trace", False),
+                "dispatch_quant_chunk_elements": impl_desc.get("dispatch_quant_chunk_elements", 1280),
+                "dispatch_quant_stages": impl_desc.get("dispatch_quant_stages", 2 if dispatch_dtype == "bf16" or rank_dispatch else 1),
+                "save_dispatch_bf16": dispatch_dtype == "bf16" and self.enable_col_quant,
                 "interleave_source_ranks": True,
+                "input_dedup_mode": "unique_list" if rank_dispatch else "off",
                 "token_back_mode": token_back_mode,
                 "token_back_schedule_mode": self.token_back_schedule_mode,
                 "reduce_topk_in_kernel": fc2_in_kernel_topk_reduce,
@@ -615,6 +1026,16 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         self.tc_smem_ws = tc_smem_ws
         self._token_comm_smem_bytes = tc_smem_ws.total_bytes
 
+        self.expert_splits = impl_desc.get("expert_splits", 1)
+        if self.expert_splits not in (1, 2, 4, 8):
+            raise ValueError("expert_splits must be 1, 2, 4 or 8.")
+        if self.expert_splits != 1:
+            cluster_rows = (mma_tiler_mnk[0] // (2 if use_2cta_instrs else 1)) * self.cluster_shape_mn[0]
+            if cluster_rows % token_padding_block or cluster_rows % sf_padding_block or self.batch_invariant:
+                raise ValueError("Virtual expert chunks require cluster-aligned padded row and scale layouts.")
+        self.raster_group_n = impl_desc.get("raster_group_n", (0, 0))
+        if len(self.raster_group_n) != 2 or any(type(n) is not int or n < 0 for n in self.raster_group_n):
+            raise ValueError("raster_group_n must hold nonnegative FC1 and FC2 tile band widths.")
         # Build the scheduler
         _ec, _ig, _hd = static_expert_shape
         self._build_scheduler(
@@ -625,12 +1046,14 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         assert sched_local_bytes <= 16 and sched_shared_bytes == 0
 
         # --- Post-kernel top-k reduction (skipped under in-kernel REDG reduce). ---
+        self.combine_vector_bytes = impl_desc.get("combine_vector_bytes", 16)
         self._topk_reduce = (
             None
             if fc2_in_kernel_topk_reduce or skip_topk_reduce
             else TopkReduce(
                 hidden, num_topk, combine_format,
                 num_experts=self.num_total_experts if self.batch_invariant else None,
+                vector_bytes=self.combine_vector_bytes,
                 batch_invariant=self.batch_invariant,
                 persistent=self.topk_reduce_persistent,
                 num_sms=promised_launchable_sm_count,
@@ -692,11 +1115,14 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                 scaled_cvt=False,
                 # Local integration ABI consumed by MoeEP WGrad operands.
                 dst_k_major=False,
+                source_bf16=self.token_comm.bf16_dispatch,
+                bf16_tile_width=self.x_column_tile_width,
+                bf16_stages=self.x_column_stages,
             )
 
     def get_aux_output_shapes(self) -> dict:
         """Return receiver-domain auxiliary output shapes."""
-        return {
+        shapes = {
             "fc1_c": (self.pool_token_capacity, self.intermediate_gateup),
             "col_quant_data": (self.pool_token_capacity, self.hidden),
             "col_quant_sf": (
@@ -704,6 +1130,12 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                 * (self.hidden // self.sf_vec_size),
             ),
         }
+        if self.fc1_fuse_columns:
+            shapes["post_act_data"] = (self.pool_token_capacity, self.intermediate_downproj)
+            shapes["post_act_sf"] = (
+                self.token_comm.worst_case_sf_token_count * (self.intermediate_downproj // self.sf_vec_size),
+            )
+        return shapes
 
     @cute.jit
     def _validate_fixed_matrix(
@@ -774,6 +1206,9 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             byte_alignment=16,
             reset="tail_reset",
         )
+        if self.pdl_columns:
+            column_flags = 1 + (ceil_div(self.pool_token_capacity, 128) if self.pdl_tile_columns else 0)
+            device_workspace.register(self.dispatch_complete_region, cutlass.Int32, (column_flags,), buffer_space="local", byte_alignment=16)
         if self.enable_col_quant:
             # Persistent per-expert token-count snapshot for the post-kernel col-quant launch.
             device_workspace.register(
@@ -866,13 +1301,27 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
 
     @cute.jit
     def token_comm_hook_fc1_tma_b_predispatch_spin(self, token_comm_args, work_tile_info):
-        """No-op: FC1 input readiness is enforced by the scheduler extension's fc1_ready spin."""
-        pass
+        """Publish each physical 128-row slab after the FC1 input acquire."""
+        if cutlass.const_expr(self.pdl_tile_columns):
+            lane = cute.arch.lane_idx()
+            if lane == cutlass.Int32(0) and work_tile_info.tile_n_idx == cutlass.Int32(0) and work_tile_info.valid_tokens_in_cta_tile > cutlass.Int32(0):
+                dw = self._mega_device_workspace
+                slot = work_tile_info.cumulative_token_block_count + work_tile_info.tile_m_idx // cutlass.Int32(2)
+                ready = self.token_comm.fc1_ready_counter_pointer(dw)
+                cute.arch.load(ready + slot, cutlass.Int32, sem="acquire", scope="gpu")
+                row_tile = work_tile_info.cumulative_data_physical_row // cutlass.Int32(128) + work_tile_info.tile_m_idx
+                cute.arch.store(dw.ptr(self.dispatch_complete_region) + cutlass.Int32(1) + row_tile,
+                                cutlass.Int32(1), sem="release", scope="gpu")
 
     @cute.jit
     def token_comm_hook_dispatch_warp_body(self, token_comm_args, token_comm_storage, *, warp_idx, lane_idx, tidx):
         """Transfer warps (8-11): pull activation from peers into the local FC1 pool."""
+        if cutlass.const_expr(self.pdl_tile_columns):
+            self.token_comm.wait_for_sizes_ready(self._mega_device_workspace)
+            self._publish_received_rows(warp_idx, lane_idx)
         self.token_comm.token_in(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
+        if cutlass.const_expr(self.pdl_columns and not self.pdl_tile_columns):
+            self._publish_received_rows(warp_idx, lane_idx)
         if cutlass.const_expr(self.token_comm.token_back_enabled and not self.token_back_standalone):
             self.token_comm.token_back(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
 
@@ -885,6 +1334,162 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
     def token_comm_hook_tail_reset_shared_counters(self, token_comm_args, *, warp_idx, lane_idx, tidx):
         """Absorbed into reset_tail (kernel_tail hook)."""
         pass
+
+    @cute.jit
+    def save_x_columns(self, data, scales, cta, worker_ctas: cutlass.Constexpr,
+                       worker_warps: cutlass.Constexpr, first_warp: cutlass.Constexpr,
+                       retired_slab=None, retired_barriers=None, retired_stages: cutlass.Constexpr = 1,
+                       retired_b_slab=None, retired_a_slices: cutlass.Constexpr = 0,
+                       width: cutlass.Constexpr = 128, private_slab: cutlass.Constexpr = False):
+        """Quantize saved expert rows for dW1 on retired GEMM or dedicated column warps."""
+        lane = cute.arch.lane_idx()
+        warp = cute.arch.make_warp_uniform(cute.arch.warp_idx()) - Int32(first_warp)
+        group = cta * Int32(worker_warps) + warp
+        workers = cutlass.const_expr(worker_ctas * worker_warps)
+        comm = self.token_comm
+        dw = self._mega_device_workspace
+        sizes = comm.local_expert_sizes(dw, comm._local_rank)
+        bases = comm._router.pool_expert_base_tensor(dw)
+        ready = dw.ptr(comm.fc1_ready_region)
+        saved = dw.ptr(comm.bf16_source_region)
+        group_base, slot_base, sf_base = Int32(0), Int32(0), Int32(0)
+        if cutlass.const_expr(self.retired_gemm_trace):
+            trace_group = Int32(0)
+        if cutlass.const_expr(retired_slab is not None):
+            slab = retired_slab
+            if cutlass.const_expr(not private_slab):
+                slab = retired_slab + warp * Int32(retired_stages * 32 * width)
+            if cutlass.const_expr(retired_b_slab is not None):
+                if warp >= Int32(retired_a_slices):
+                    slab = retired_b_slab + (warp - Int32(retired_a_slices)) * Int32(32 * width)
+            barrier = retired_barriers + warp * Int32(retired_stages)
+            if lane == Int32(0):
+                for stage in cutlass.range_constexpr(retired_stages):
+                    cute.arch.mbarrier_init(barrier + stage, 1)
+                if cutlass.const_expr(retired_stages == 2):
+                    cute.arch.mbarrier_init_fence()
+            cute.arch.sync_warp()
+            phase = Int32(0)
+        exp = cutlass.const_expr(8 if comm.quant_kind == "mxfp8_e4m3" else 15)
+        for expert in cutlass.range(self.num_experts_per_rank, unroll=1):
+            count = sizes[expert]
+            end = group_base + (count + Int32(31)) // Int32(32)
+            while group < end:
+                first = (group - group_base) * Int32(32)
+                slot = first // Int32(comm.tokens_per_fc1_ready_slot)
+                goal = cutlass.min(count - slot * Int32(comm.tokens_per_fc1_ready_slot), Int32(comm.tokens_per_fc1_ready_slot))
+                if lane == Int32(0):
+                    ptr = ready + slot_base + slot
+                    while cute.arch.load(ptr, Int32, sem="acquire", scope="gpu") < goal:
+                        nanosleep(Int32(64))
+                cute.arch.sync_warp()
+                pool_row = bases[expert] + first
+                row_ptr = saved + Int64(pool_row) * Int64(self.hidden)
+                if cutlass.const_expr(self.retired_gemm_trace):
+                    if warp == Int32(0):
+                        comm.stamp_operand_event(0, trace_group, 1)
+                    trace_group += Int32(1)
+                if cutlass.const_expr(retired_stages == 2):
+                    # Phase counts full slices across all groups owned by this warp.
+                    # A masked tail bypasses the ring and leaves both barrier parities intact.
+                    if count - first >= Int32(32):
+                        cute.arch.fence_proxy("async.global")
+                        stage = phase & Int32(1)
+                        issue_column_slice(slab + stage * Int32(32 * width), barrier + stage, row_ptr, Int32(0), lane, self.hidden, width)
+                for block in cutlass.range(self.hidden // width, unroll=1):
+                    column = block * Int32(width)
+                    if cutlass.const_expr(retired_slab is not None):
+                        valid = cutlass.min(Int32(32), count - first)
+                        if valid == Int32(32):
+                            current = slab
+                            if cutlass.const_expr(retired_stages == 2):
+                                stage = phase & Int32(1)
+                                next_stage = stage ^ Int32(1)
+                                if block + Int32(1) < Int32(self.hidden // width):
+                                    issue_column_slice(
+                                        slab + next_stage * Int32(32 * width), barrier + next_stage,
+                                        row_ptr, column + Int32(width), lane, self.hidden, width,
+                                    )
+                                cute.arch.mbarrier_wait(barrier + stage, (phase >> Int32(1)) & Int32(1))
+                                current = slab + stage * Int32(32 * width)
+                                phase += Int32(1)
+                            else:
+                                cute.arch.fence_proxy("async.global")
+                                issue_column_slice(slab, barrier, row_ptr, column, lane, self.hidden, width)
+                                cute.arch.mbarrier_wait(barrier, phase)
+                                phase ^= Int32(1)
+                            save_column_tile(current, data,
+                                             scales, pool_row, column, valid, first,
+                                             sf_base, (count + Int32(127)) // Int32(128), lane, width,
+                                             self.hidden, comm.activation_dtype, exp, transpose_load=True,
+                                             packed_cvt=self.packed_col_cvt)
+                            cute.arch.sync_warp()
+                        else:
+                            save_column_tile(row_ptr + column, data,
+                                             scales, pool_row, column,
+                                             cutlass.min(Int32(32), count - first), first, sf_base,
+                                             (count + Int32(127)) // Int32(128), lane, width, self.hidden,
+                                             comm.activation_dtype, exp, row_stride=self.hidden)
+                    else:
+                        save_column_tile(row_ptr + column, data,
+                                         scales, pool_row, column,
+                                         cutlass.min(Int32(32), count - first), first, sf_base,
+                                         (count + Int32(127)) // Int32(128), lane, width, self.hidden,
+                                         comm.activation_dtype, exp, row_stride=self.hidden)
+                group += Int32(workers)
+            sf_base += ((count + Int32(self.sf_padding_block - 1)) // Int32(self.sf_padding_block)) * Int32(self.sf_padding_block)
+            slot_base += (count + Int32(comm.tokens_per_fc1_ready_slot - 1)) // Int32(comm.tokens_per_fc1_ready_slot)
+            group_base = end
+
+    @cute.jit
+    def save_retired_fc2_columns(self, worker, workers: cutlass.Constexpr, rows, row_sf,
+                                 ready, threshold, columns):
+        """Requantize the saved FC2 input after this warp has finished GEMM."""
+        data, sf, sizes = columns
+        lane = cute.arch.lane_idx()
+        width = cutlass.const_expr(self.intermediate_downproj)
+        pad = cutlass.const_expr(self.token_padding_block)
+        block_rows = cutlass.const_expr(self.token_comm.tokens_per_fc1_ready_slot)
+        bases = self.token_comm._router.pool_expert_base_tensor(self._mega_device_workspace)
+        sf_base, slot_base, task_base = cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0)
+        if cutlass.const_expr(self.retired_gemm_trace):
+            trace_tile = cutlass.Int32(0)
+        for expert in cutlass.range(self.num_experts_per_rank, unroll=1):
+            count = sizes[expert]
+            sf_rows = (count + cutlass.Int32(127)) // cutlass.Int32(128) * cutlass.Int32(128)
+            padded = (count + cutlass.Int32(pad - 1)) // cutlass.Int32(pad) * cutlass.Int32(pad)
+            task_end = task_base + cutlass.max(sf_rows, padded) // cutlass.Int32(32) * cutlass.Int32(width // 32)
+            while worker < task_end:
+                group = (worker - task_base) // cutlass.Int32(width // 32)
+                col = ((worker - task_base) % cutlass.Int32(width // 32)) * cutlass.Int32(32)
+                first = group * cutlass.Int32(32)
+                row = first + lane
+                raw = cutlass.Int32(0)
+                words = cute.make_rmem_tensor((8,), cutlass.Int32)
+                words.fill(0)
+                if first < count:
+                    if lane == cutlass.Int32(0):
+                        ptr = ready.iterator + slot_base + first // cutlass.Int32(block_rows)
+                        while cute.arch.load(ptr, cutlass.Int32, sem="acquire", scope="gpu") < threshold:
+                            nanosleep(64)
+                    cute.arch.sync_warp()
+                    if row < count:
+                        addr = rows.iterator + cutlass.Int64(bases[expert] + row) * cutlass.Int64(width) + col
+                        src = cute.make_ptr(cutlass.Int32, addr.toint(), AddressSpace.gmem, assumed_align=16)
+                        atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Int32, num_bits_per_copy=128)
+                        cute.copy(atom, cute.make_tensor(src, cute.make_layout((8,))), words)
+                        loc = cute.local_tile(row_sf, (1, 1, 1), (sf_base + row, col, cutlass.Int32(0)))
+                        scale = cute.make_ptr(cutlass.Uint8, loc.iterator.toint(), AddressSpace.gmem, assumed_align=1)
+                        raw = cutlass.Int32(cute.arch.load(scale, cutlass.Uint8))
+                if cutlass.const_expr(self.retired_gemm_trace):
+                    if cute.arch.warp_idx() == cutlass.Int32(8 - self.retired_gemm_warps):
+                        self.token_comm.stamp_operand_event(1, trace_tile, 16)
+                    trace_tile += cutlass.Int32(1)
+                self.epilogue._store_fc2_column_group(words, raw, data, sf, row, count, col, lane, bases[expert], sf_base)
+                worker += cutlass.Int32(workers)
+            task_base = task_end
+            slot_base += (count + cutlass.Int32(block_rows - 1)) // cutlass.Int32(block_rows)
+            sf_base += sf_rows
 
     @cute.jit
     def token_comm_hook_kernel_tail(self, token_comm_args, *, warp_idx, lane_idx, tidx):
@@ -900,7 +1505,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         """
         # Preserve the per-expert dispatch token counts before reset_tail zeros the
         # shared sizes_region.
-        if cutlass.const_expr(self.enable_col_quant):
+        if cutlass.const_expr(self.enable_col_quant and not self.pdl_columns):
             self._snapshot_col_quant_expert_sizes(tidx)
         cute.arch.sync_threads()
         # reset_tail must run on EXACTLY the 4 transfer/token_in warps (8-11).  For
@@ -911,9 +1516,36 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             self.token_comm.reset_tail()
         self.token_comm.remove_device_members()
 
+    @cute.kernel
+    def _reset_column_flag(self, flag: cute.Tensor):
+        tid, _, _ = cute.arch.thread_idx()
+        block, _, _ = cute.arch.block_idx()
+        width, _, _ = cute.arch.block_dim()
+        index = block * width + tid
+        if index < cutlass.Int32(flag.shape[0]):
+            flag[index] = cutlass.Int32(0)
+
+    @cute.jit
+    def _publish_received_rows(self, warp, lane):
+        from ......helpers.ptx_helpers import red_add_release_gpu_s32
+        dw = self._mega_device_workspace
+        if self.token_comm._linear_cta_idx == cutlass.Int32(0) and warp == cutlass.Int32(self.dispatch_warp_id[0]):
+            sizes = self.token_comm.local_expert_sizes(dw, self.token_comm._local_rank)
+            previous = dw.tensor(self.col_quant_previous_sizes_region)
+            snapshot = dw.tensor(self.col_quant_sizes_region)
+            for block in cutlass.range_constexpr(ceil_div(self.num_experts_per_rank, 32)):
+                index = lane + cutlass.Int32(32 * block)
+                if index < cutlass.Int32(self.num_experts_per_rank):
+                    previous[index] = snapshot[index]
+                    snapshot[index] = sizes[index]
+        cute.arch.fence_acq_rel_gpu()
+        cute.arch.sync_warp()
+        if lane == cutlass.Int32(0):
+            red_add_release_gpu_s32(dw.ptr(self.dispatch_complete_region), cutlass.Int32(1))
+            cute.arch.griddepcontrol_launch_dependents()
+
     @cute.jit
     def _snapshot_col_quant_expert_sizes(self, tidx) -> None:
-        from cutlass.cutlass_dsl import Int32, Int64
         """CTA 0 copies this rank's per-expert token counts into the persistent
         col-quant region before token_comm's tail_reset zeros ``sizes_region``."""
         dw = self._mega_device_workspace
@@ -936,7 +1568,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
     def __call__(
         self,
         activation: cute.Tensor,  # (max_tokens_per_rank, hidden) raw per-rank, symmetric heap
-        activation_sf: cute.Tensor,  # (max_tokens_per_rank, hidden // sf_vec_size), symmetric
+        activation_sf: Optional[cute.Tensor],  # source scale rows for prequantized inputs
         topk_indices: cute.Tensor,  # (max_tokens_per_rank, topk)
         topk_scores: cute.Tensor,  # (max_tokens_per_rank, topk) Float32
         fc1_weight,  # Contiguous tensor or device Int64 pointer array
@@ -954,12 +1586,76 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         stream: cuda.CUstream,
         num_valid_tokens: Optional[cute.Tensor] = None,
     ) -> None:
+        self._forward(
+            activation, activation_sf, topk_indices, topk_scores, fc1_weight, fc1_weight_sf,
+            fc2_weight, fc2_weight_sf, output_activation, fc1_c, col_quant_data, col_quant_sf,
+            overflow_flag, local_workspace, shared_workspace, peer_rank_ptr_mapper_host, stream, None, None, num_valid_tokens,
+        )
+
+    @cute.jit
+    def forward_with_fc2_columns(
+        self,
+        activation: cute.Tensor,  # (max_tokens_per_rank, hidden) raw per-rank, symmetric heap
+        activation_sf: Optional[cute.Tensor],  # source scale rows for prequantized inputs
+        topk_indices: cute.Tensor,  # (max_tokens_per_rank, topk)
+        topk_scores: cute.Tensor,  # (max_tokens_per_rank, topk) Float32
+        fc1_weight,  # Contiguous tensor or device Int64 pointer array
+        fc1_weight_sf,
+        fc2_weight,  # Contiguous tensor or device Int64 pointer array
+        fc2_weight_sf,
+        output_activation: cute.Tensor,  # (max_tokens_per_rank, topk, hidden) final combined output
+        fc1_c: Optional[cute.Tensor],  # (pool_token_capacity, intermediate_gateup) when generate_c=True
+        col_quant_data: Optional[cute.Tensor],  # dispatch-pool-strided fp8 segments
+        col_quant_sf: Optional[cute.Tensor],  # flat concat_e [hidden_atom][token_atom] E8M0 bytes
+        overflow_flag: cute.Tensor,  # (1,) Int32, group-wide router overflow bit stored per rank
+        local_workspace: cute.Pointer,
+        shared_workspace: cute.Pointer,  # symmetric (NVLink) heap base
+        peer_rank_ptr_mapper_host,
+        stream: cuda.CUstream,
+        post_act_data: Optional[cute.Tensor] = None,
+        post_act_sf: Optional[cute.Tensor] = None,
+    ) -> None:
+        self._forward(
+            activation, activation_sf, topk_indices, topk_scores, fc1_weight, fc1_weight_sf,
+            fc2_weight, fc2_weight_sf, output_activation, fc1_c, col_quant_data, col_quant_sf,
+            overflow_flag, local_workspace, shared_workspace, peer_rank_ptr_mapper_host, stream,
+            post_act_data, post_act_sf, None,
+        )
+
+    @cute.jit
+    def _forward(
+        self,
+        activation: cute.Tensor,  # (max_tokens_per_rank, hidden) raw per-rank, symmetric heap
+        activation_sf: Optional[cute.Tensor],  # source scale rows for prequantized inputs
+        topk_indices: cute.Tensor,  # (max_tokens_per_rank, topk)
+        topk_scores: cute.Tensor,  # (max_tokens_per_rank, topk) Float32
+        fc1_weight,  # Contiguous tensor or device Int64 pointer array
+        fc1_weight_sf,
+        fc2_weight,  # Contiguous tensor or device Int64 pointer array
+        fc2_weight_sf,
+        output_activation: cute.Tensor,  # (max_tokens_per_rank, topk, hidden) final combined output
+        fc1_c: Optional[cute.Tensor],  # (pool_token_capacity, intermediate_gateup) when generate_c=True
+        col_quant_data: Optional[cute.Tensor],  # dispatch-pool-strided fp8 segments
+        col_quant_sf: Optional[cute.Tensor],  # flat concat_e [hidden_atom][token_atom] E8M0 bytes
+        overflow_flag: cute.Tensor,  # (1,) Int32, group-wide router overflow bit stored per rank
+        local_workspace: cute.Pointer,
+        shared_workspace: cute.Pointer,  # symmetric (NVLink) heap base
+        peer_rank_ptr_mapper_host,
+        stream: cuda.CUstream,
+        post_act_data: Optional[cute.Tensor],
+        post_act_sf: Optional[cute.Tensor],
+        num_valid_tokens: Optional[cute.Tensor],
+    ) -> None:
         """Launch the Router, then the fused main kernel, then (optionally) the top-k reduce."""
         from cutlass.cutlass_dsl import Int64
 
         dw = self._mega_device_workspace
         local_rank = peer_rank_ptr_mapper_host.rank
         aux_shapes = self.get_aux_output_shapes()
+        if cutlass.const_expr(activation.element_type is not self.token_comm.wire_dtype):
+            raise TypeError("activation dtype must match the dispatch wire format.")
+        if cutlass.const_expr((activation_sf is None) != self.token_comm.bf16_dispatch):
+            raise ValueError("BF16 dispatch takes no activation_sf; MXFP8 dispatch requires activation_sf.")
         if cutlass.const_expr(self.generate_c):
             if cutlass.const_expr(fc1_c is None):
                 raise ValueError("generate_c=True requires a receiver-domain fc1_c tensor.")
@@ -990,6 +1686,16 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         )
         peer_mapper = peer_rank_ptr_mapper_host.make_device_object()
         dw.assign_device_members(local_workspace, shared_workspace)
+        if cutlass.const_expr(self.pdl_columns):
+            # Keep the host-side base independent of DeviceWorkspace's temporary
+            # kernel-region bindings, which are rebuilt while tracing the megakernel.
+            columns_flag_ptr = cute.make_ptr(cutlass.Int32,
+                                             local_workspace.toint() + Int64(dw.offset(self.dispatch_complete_region)),
+                                             AddressSpace.gmem, assumed_align=16)
+            column_flags = 1 + (ceil_div(self.pool_token_capacity, 128) if cutlass.const_expr(self.pdl_tile_columns) else 0)
+            flags = cute.make_tensor(columns_flag_ptr, cute.make_layout((column_flags,)))
+            self._reset_column_flag(flags).launch(grid=[ceil_div(flags.shape[0], 128), 1, 1],
+                                                  block=[128, 1, 1], stream=stream)
 
         activation_pool = self.token_comm.fc1_activation_tensor(dw)
         _sf_pool_atom = self.token_comm.fc1_activation_sf_tensor(dw)
@@ -1041,6 +1747,14 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         if cutlass.const_expr(self.weight_storage_mode == "discrete"):
             weight_descriptor_workspace = dw.ptr(self.weight_descriptor_region)
 
+        post_act_columns = None
+        if cutlass.const_expr(self.fc1_fuse_columns):
+            if cutlass.const_expr(post_act_data is None or post_act_sf is None):
+                raise ValueError("FC1 column quantization requires DATA and SF destination buffers.")
+            self._validate_fixed_matrix(post_act_data, self.ab_dtype, aux_shapes["post_act_data"])
+            self._validate_fixed_vector(post_act_sf, cutlass.Uint8, aux_shapes["post_act_sf"][0])
+            post_act_columns = (post_act_data, post_act_sf, self.token_comm.local_expert_sizes(dw, local_rank))
+
         super().__call__(
             activation_pool,
             fc1_weight,
@@ -1067,51 +1781,71 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             mega_pre_reduced_activation=pre_reduced,
             mega_pre_reduced_activation_sf=pre_reduced_sf,
             weight_descriptor_workspace=weight_descriptor_workspace,
+            x_col_data=col_quant_data if cutlass.const_expr(self.in_kernel_x_columns) else None,
+            x_col_sf=col_quant_sf if cutlass.const_expr(self.in_kernel_x_columns) else None,
+            post_act_columns=post_act_columns,
         )
 
-        # Late routing folds the scores into the post-kernel reduction.
-        if cutlass.const_expr(not self.reduce_topk_in_kernel and not self.skip_topk_reduce):
-            # Masked slots have no FC2 writer and can contain a previous call's data.
+        # With PDL, launch the column kernel immediately after its producer, then reduce.
+        run_reduce = cutlass.const_expr(not self.reduce_topk_in_kernel and not self.skip_topk_reduce)
+        if cutlass.const_expr(run_reduce):
             indices = topk_indices if cutlass.const_expr(self.batch_invariant) else None
             scores = None if cutlass.const_expr(self.apply_topk_at_fc1) else topk_scores
             if cutlass.const_expr(self.topk_reduce_persistent != (num_valid_tokens is not None)):
                 raise ValueError("num_valid_tokens is required exactly when topk_reduce_persistent=True.")
-            self._topk_reduce(
-                pre_reduced, pre_reduced_sf, output_activation, scores, stream,
-                counters=counters, num_tokens_dev=num_valid_tokens, topk_indices=indices,
-            )
+            if cutlass.const_expr(not self.pdl_columns):
+                self._topk_reduce(
+                    pre_reduced, pre_reduced_sf, output_activation, scores, stream,
+                    counters=counters, num_tokens_dev=num_valid_tokens, topk_indices=indices,
+                )
 
-        # Post-kernel token-axis MXFP8 requantization of the preserved dispatch-local
-        # FC1 activation pool, stored by the tail snapshot of per-expert token counts.
         if cutlass.const_expr(self.enable_col_quant):
+            # Requantize the received X pool using the snapshotted per-expert counts.
             lw = local_workspace
-            data_offset = dw.offset(self.token_comm.fc1_activation_region)
+            data_offset = dw.offset(
+                self.token_comm.bf16_source_region if self.token_comm.bf16_dispatch else self.token_comm.fc1_activation_region
+            )
             sf_offset = dw.offset(self.token_comm.fc1_activation_sf_region)
             sizes_offset = dw.offset(self.col_quant_sizes_region)
             sf_pool_bytes = self.token_comm.worst_case_sf_token_count * (self.hidden // self.sf_vec_size)
             src_data = cute.make_tensor(
                 cute.make_ptr(
-                    self.ab_dtype, lw.toint() + Int64(data_offset), AddressSpace.gmem, assumed_align=128
+                    self.token_comm.wire_dtype, lw.toint() + Int64(data_offset), AddressSpace.gmem, assumed_align=128
                 ),
                 cute.make_layout(
                     (self.token_comm.worst_case_token_count, self.hidden), stride=(self.hidden, 1)
                 ),
             )
-            src_sf_u8 = cute.make_tensor(
-                cute.make_ptr(cutlass.Uint8, lw.toint() + Int64(sf_offset), AddressSpace.gmem, assumed_align=16),
-                cute.make_layout((sf_pool_bytes,)),
-            )
+            src_sf_u8 = None
+            if cutlass.const_expr(not self.token_comm.bf16_dispatch):
+                src_sf_u8 = cute.make_tensor(
+                    cute.make_ptr(cutlass.Uint8, lw.toint() + Int64(sf_offset), AddressSpace.gmem, assumed_align=16),
+                    cute.make_layout((sf_pool_bytes,)),
+                )
             expert_sizes = cute.make_tensor(
                 cute.make_ptr(cutlass.Int32, lw.toint() + Int64(sizes_offset), AddressSpace.gmem, assumed_align=16),
                 cute.make_layout((self.num_experts_per_rank,)),
             )
-            # Local integration ABI: retired-row clearing requires K-major output, and
-            # MoeEP leaves the row-major capacity tail unspecified.
-            self.col_quant(
-                src_data,
-                src_sf_u8,
-                expert_sizes,
-                col_quant_data,
-                col_quant_sf,
-                stream,
+            previous_expert_sizes = cute.make_tensor(
+                cute.make_ptr(
+                    cutlass.Int32,
+                    lw.toint() + Int64(dw.offset(self.col_quant_previous_sizes_region)),
+                    AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                cute.make_layout((self.num_experts_per_rank,)),
             )
+            if cutlass.const_expr(self.in_kernel_x_columns):
+                self.col_quant.finish_fused_columns(expert_sizes, previous_expert_sizes, col_quant_data,
+                                                    col_quant_sf).launch(grid=[self.num_experts_per_rank, 1, 1],
+                                                    block=[self.col_quant.ThreadsPerCta, 1, 1], stream=stream)
+            elif cutlass.const_expr(self.pdl_columns):
+                self.col_quant(src_data, src_sf_u8, expert_sizes, col_quant_data, col_quant_sf, stream,
+                               previous_expert_token_sizes=previous_expert_sizes,
+                               dispatch_ready=flags,
+                               wait_for_tiles=self.pdl_tile_columns,
+                               required_warps=self.launch_cluster_count * self.cluster_shape_mn[0]
+                                              * self.cluster_shape_mn[1] * len(self.dispatch_warp_id))
+            else:
+                # Row-major output leaves retired rows unspecified. Clearing requires K-major.
+                self.col_quant(src_data, src_sf_u8, expert_sizes, col_quant_data, col_quant_sf, stream)

@@ -10,6 +10,8 @@ exposes it as ``resolved_dgrad_config`` after construction.
 from collections.abc import Mapping
 from enum import Enum
 
+from ......helpers.training_dispatch import training_rank_mode
+
 
 class _Unspecified(Enum):
     VALUE = "unspecified"
@@ -158,13 +160,9 @@ def resolve_dgrad_config(problem: Mapping, implementation: Mapping) -> dict:
         raise ValueError("dfc1_m_group must be 1 or 16")
     if resolved["dfc1_m_group"] != 1 and not rolling:
         raise ValueError("M16 traversal requires phase_interleave")
-    if resolved["input_dedup_mode"] not in ("off", "rank"):
-        raise ValueError("input_dedup_mode must be 'off' or 'rank'")
+    resolved["input_dedup_mode"] = training_rank_mode(resolved["input_dedup_mode"])
     if resolved["num_ctas_grad_y2_col_quant"] == -1 and not resolved.get("enable_grad_y2_col_quant", False):
         raise ValueError("automatic grad_y2 grid requires enable_grad_y2_col_quant=True")
-    if resolved["input_dedup_mode"] == "rank":
-        _require_values(resolved, dict(flag_batch=1, token_in_transfer_warp_count=4,
-                                      token_back_mode="epi_warps"), "rank input dedup")
     if resolved["dfc2_subtile_publish"]:
         extent = problem["intermediate_gateup_size"]
         tile_n = resolved["mma_tiler_mnk"][1]

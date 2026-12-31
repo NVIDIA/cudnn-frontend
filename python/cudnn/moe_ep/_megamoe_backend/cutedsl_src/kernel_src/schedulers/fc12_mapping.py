@@ -518,7 +518,11 @@ def _load_expert_batch_metrics(
             real_expert = expert_idx // Int32(mapping_state.expert_split_factor)
             chunk_idx = expert_idx - real_expert * Int32(mapping_state.expert_split_factor)
             chunk_tokens = Int32(mapping_state.expert_split_chunk_tokens)
-            remaining = mapping_state.expert_token_sizes[real_expert] - chunk_idx * chunk_tokens
+            real_count = mapping_state.expert_token_sizes[real_expert]
+            if cutlass.const_expr(mapping_state.expert_split_chunk_tokens == -1):
+                grain = cutlass.const_expr(mapping_state.mapping_cluster_tile_m * mapping_state.expert_split_factor)
+                chunk_tokens = ((real_count + Int32(grain - 1)) // Int32(grain)) * Int32(mapping_state.mapping_cluster_tile_m)
+            remaining = real_count - chunk_idx * chunk_tokens
             token_count = cutlass.min(cutlass.max(remaining, Int32(0)), chunk_tokens)
     elif cutlass.const_expr(mapping_state.expert_token_sizes is not None):
         if expert_idx < mapping_state.expert_count:
@@ -900,13 +904,28 @@ def _decode_inside_expert(
     remaining_cluster_tokens = cutlass.max(cursor.current_expert_token_count - cluster_token_start, Int32(0))
     valid_tokens_in_cluster_tile = cutlass.min(remaining_cluster_tokens, Int32(cluster_tile_m))
     valid_tokens_in_cta_cluster_tile = (valid_tokens_in_cta_tile << Int32(16)) | valid_tokens_in_cluster_tile
+    data_base = cursor.current_data_cumulative
+    sf_base = cursor.current_sf_cumulative
+    ready_base = cursor.current_token_block_cumulative
+    if cutlass.const_expr(mapping_state.expert_split_factor > 1 and mapping_state.expert_split_chunk_tokens == -1):
+        # Keep the consumer ABI in real-expert coordinates, including the WGrad scale layout.
+        grain = cutlass.const_expr(mapping_state.mapping_cluster_tile_m * mapping_state.expert_split_factor)
+        count = mapping_state.expert_token_sizes[real_expert_idx]
+        chunk_tiles = (count + Int32(grain - 1)) // Int32(grain)
+        chunk_idx = cursor.current_expert_idx - real_expert_idx * Int32(mapping_state.expert_split_factor)
+        block_offset = chunk_idx * chunk_tiles
+        offset = block_offset * Int32(mapping_state.mapping_cluster_tile_m)
+        data_base -= offset
+        sf_base -= offset
+        ready_base -= block_offset
+        cta_token_block_idx += block_offset * Int32(mapping_state.mapping_cluster_shape_mn[0])
     return NonSwapAbFc12WorkTileInfo(
         expert_idx=real_expert_idx,
         tile_m_idx=cta_token_block_idx,
         tile_n_idx=cta_output_block_idx,
-        cumulative_data_physical_row=cursor.current_data_cumulative,
-        cumulative_sf_physical_row=cursor.current_sf_cumulative,
-        cumulative_token_block_count=(cursor.current_token_block_cumulative),
+        cumulative_data_physical_row=data_base,
+        cumulative_sf_physical_row=sf_base,
+        cumulative_token_block_count=ready_base,
         valid_tokens_in_cta_cluster_tile=(valid_tokens_in_cta_cluster_tile),
         phase_and_flags=cursor.current_phase,
     )

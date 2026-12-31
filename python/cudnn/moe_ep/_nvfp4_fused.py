@@ -721,7 +721,7 @@ class CheckPeerNorm:
 
 
 class FusedForward:
-    def __init__(self, state):
+    def __init__(self, state, *, peers=None):
         dev, self.group = state.device, state.group
         self.t, self.h, self.i, self.k = t, h, i, k = state.max_tokens, state.h, state.i, state.k
         topo = state.topology
@@ -801,13 +801,11 @@ class FusedForward:
             parse_error = exc
         effective_env = (gc_val, combine_dedup, phase_hint, ring_token_blocks)
         if self.ep > 1:
-            peer_env = gather_training_preflight(
-                state.resolved,
-                effective_env,
-                device=dev,
-                stage="NVFP4 fused forward env",
-                error=parse_error,
-            )
+            stage = "NVFP4 fused forward env"
+            if peers is None:
+                peer_env = gather_training_preflight(state.resolved, effective_env, device=dev, stage=stage, error=parse_error)
+            else:
+                peer_env = peers.gather(effective_env, stage=stage, error=parse_error)
             if len(set(peer_env)) != 1:
                 raise ValueError(
                     f"NVFP4 fused forward settings (gather_clusters, combine_dedup, hint, ring_blocks) must match across all EP ranks; got {peer_env}"
@@ -882,7 +880,7 @@ class FusedForward:
         self.handle = None
         if self.ep > 1:
             self.arena = symm.empty(arena_size, dtype=torch.uint8, device=dev)
-            self.handle = symm.rendezvous(self.arena, self.group)
+            self.handle = symm.rendezvous(self.arena, self.group) if peers is None else peers.connect(symm.rendezvous, self.arena, self.group)
             peer_addrs = [self.handle.get_buffer(r, (arena_size,), torch.uint8).data_ptr() for r in range(self.ep)]
             offsets = tuple(addr - self.arena.data_ptr() for addr in peer_addrs)
         else:
