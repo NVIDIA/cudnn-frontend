@@ -163,6 +163,10 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
         ``mma_tiler_mn == (256, 256)``, BF16 ``d``, no ``generate_sfd`` / ``generate_dbias``.
     :param generate_rht_amax: With ``generate_rht_col``, four more warps (12-15, 512 threads) compute the exact per-expert
         post-RHT amax of the dgrad output ``d`` (the global scale of its own wgrad quantization).
+    :param rht_sign_mask: 16-bit random sign mask of every RHT this kernel computes (the activation quantization and the
+        ``d`` amax): bit ``i`` negates token ``i`` of each 16-token block before the Hadamard transform, the convention of
+        ``rht_sign_mask`` in the GLU-Hadamard kernels and of TE's ``NVFP4Quantizer``. It must be the mask the wgrad's other
+        operand was transformed with, or the wgrad is silently wrong. ``0`` (default) is the plain Hadamard transform.
     """
 
     FIX_PAD_SIZE = 256
@@ -227,6 +231,7 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
         tanh_clamp_scale: Optional[float] = None,
         generate_rht_col: bool = False,
         generate_rht_amax: bool = False,
+        rht_sign_mask: int = 0,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if self.FIX_PAD_SIZE % mma_tile_m != 0:
@@ -264,6 +269,11 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
         self.amax_warp_id = (12, 13, 14, 15) if (generate_rht_col and generate_rht_amax) else ()
         if generate_rht_amax and not generate_rht_col:
             raise ValueError("generate_rht_amax requires generate_rht_col")
+        if not isinstance(rht_sign_mask, int) or isinstance(rht_sign_mask, bool) or not 0 <= rht_sign_mask <= 0xFFFF:
+            raise ValueError(f"rht_sign_mask must be a 16-bit integer, got {rht_sign_mask!r}")
+        if rht_sign_mask and not generate_rht_col:
+            raise ValueError("rht_sign_mask requires generate_rht_col")
+        self.rht_sign_mask = rht_sign_mask
         if generate_rht_col:
             if tuple(mma_tiler_mn) != (256, 256):
                 raise ValueError(f"generate_rht_col requires mma_tiler_mn == (256, 256), got {tuple(mma_tiler_mn)}")
@@ -722,7 +732,7 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
         stream: cuda.CUstream,
         rht_col_tensor: Optional[cute.Tensor] = None,  # OUTPUT: flat per-expert NVFP4 colwise-RHT(d_srelu), (M*N,)
         sfrht_col_tensor: Optional[cute.Tensor] = None,  # OUTPUT: flat per-expert swizzled E4M3 block scales, (M*N/16,)
-        rht_norm_const_tensor: Optional[cute.Tensor] = None,  # INPUT: (1,) f32 global encode scale 2688/post-RHT-amax
+        rht_norm_const_tensor: Optional[cute.Tensor] = None,  # INPUT: f32 global encode scale 2688/post-RHT-amax per expert, (L,)
         rht_amax_tensor: Optional[cute.Tensor] = None,  # OUTPUT: (L, 1) f32 per-expert post-RHT amax of the dgrad output d
     ):
         """Execute the backward GEMM.
@@ -2682,7 +2692,6 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
         if cutlass.const_expr(self.generate_rht_col):
             if warp_idx >= self.rht_warp_id[0] and warp_idx <= self.rht_warp_id[-1] and total_token > 0:
                 epi_tidx = tidx % 128
-                rht_norm_const = rht_norm_const_tensor[0]
                 pingpong_rht_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_pingpong_stage)
                 rht_ext = self._make_extension(workspace_ptr)
                 # The RHT warps issue the dH1 TMA stores from sD (the act warps only stage it).
@@ -2712,6 +2721,7 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
                     )
                     rht_tile_n_idx = rht_work_tile_info.tile_n_idx
                     rht_ext.update_expert_info(padded_offsets, rht_work_tile_info.expert_idx)
+                    rht_norm_const = rht_norm_const_tensor[rht_work_tile_info.expert_idx]
                     # Expert token offset / count (256-aligned, so the divisions by 16 below are exact)
                     rht_t_off, rht_t_cnt = compute_expert_token_range(padded_offsets, rht_work_tile_info.expert_idx)
                     # global token row of this thread within the expert, then its 16-token block index
@@ -2764,6 +2774,7 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
                             feat0=rht_tile_n_idx * self.cta_tile_shape_mnk_d[1],
                             tok16=(rht_sf_row - epi_tidx) // HADAMARD_SIZE,
                             gSf=mSfRht_col,
+                            sign_mask=self.rht_sign_mask,
                         )
                         pingpong_pipeline.consumer_release(pingpong_rht_consumer_state)
                         pingpong_rht_consumer_state.advance()
@@ -2810,7 +2821,7 @@ class BlockScaledMoEGroupedGemmQuantBwdKernel:
                         # wgrad quantization. Subtile order does not matter for a max.
                         dh1_ld = load_colwise_pairs_bf16(sD, d_buffer, epi_tidx)
                         self.epilog_lockstep_barrier.arrive_unaligned()
-                        amax_thread = fmax(amax_thread, hadamard_rmem_colwise_fwht_amax(dh1_ld))
+                        amax_thread = fmax(amax_thread, hadamard_rmem_colwise_fwht_amax(dh1_ld, self.rht_sign_mask))
                         pingpong_pipeline.consumer_release(pingpong_amax_consumer_state)
                         pingpong_amax_consumer_state.advance()
                         num_prev_amax_subtiles = num_prev_amax_subtiles + 1

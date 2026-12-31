@@ -1,0 +1,13 @@
+{
+  "_source": "Synthetic per-expert token counts for 8 local experts, not measured routing data: random.Random(20261218) Dirichlet splits of round totals (49152 to 114688 tokens), one vector with a dominant expert and one with a nearly empty expert; uniform_mean spreads 81920 evenly. Unpadded M; the benchmark pads each expert to m_aligned.",
+  "vectors": {
+    "uniform_mean": [10240, 10240, 10240, 10240, 10240, 10240, 10240, 10240],
+    "min_total": [5542, 4520, 4694, 6295, 4410, 14550, 4673, 4468],
+    "p25_total": [8160, 7671, 3260, 15277, 6497, 8214, 6533, 9924],
+    "median_total": [9573, 11192, 14756, 6746, 13195, 9916, 7655, 8887],
+    "p75_total": [6336, 15187, 10974, 12502, 13218, 9704, 11707, 10484],
+    "max_total": [12540, 25341, 7822, 18995, 7889, 10868, 6546, 24687],
+    "most_skewed": [9089, 10742, 5847, 8896, 34322, 12656, 11965, 4787],
+    "tiny_expert": [15421, 11661, 16462, 13533, 6189, 7356, 16, 11282]
+  }
+}

@@ -89,6 +89,7 @@ def grouped_gemm_dsrelu_wrapper_sm100(
     current_stream: Optional[cuda.CUstream] = None,
     rht_norm_const_tensor: Optional[torch.Tensor] = None,
     generate_rht_amax: bool = False,
+    rht_sign_mask: int = 0,
 ) -> TupleDict:
     """Convenience wrapper for grouped GEMM dSReLU backward operation.
 
@@ -137,18 +138,23 @@ def grouped_gemm_dsrelu_wrapper_sm100(
             this wrapper. ``None`` (default) follows ``torch.use_deterministic_algorithms``.
             See docs/operations/gemm_fusions/grouped_gemm_dsrelu.md#deterministic-dprob.
         current_stream: CUDA stream
-        rht_norm_const_tensor: ``(1,)`` float32 device tensor, the global encode scale ``2688 / post-RHT amax`` of the
-            recomputed activation. Providing it fuses the colwise 16-token RHT + NVFP4 quantization of that activation
-            (the FC2 wgrad operand) into the epilogue: ``rht_col_tensor`` / ``sfrht_col_tensor`` are returned and the BF16
-            ``d_srelu_tensor`` is not written (it is returned as ``None``). Needs NVFP4 A/B and BF16 D; torch only. ``n`` must be a
-            multiple of ``mma_tiler_mn[1] * cluster_shape_mn[1]`` (``ValueError`` otherwise, on every call, also when the compiled
-            kernel is reused from a call with another ``n``).
+        rht_norm_const_tensor: ``(l,)`` float32 device tensor, the global encode scale ``2688 / post-RHT amax`` of the recomputed
+            activation of each expert (repeat one value for a scale shared by all experts). Providing it fuses the colwise 16-token
+            RHT + NVFP4 quantization of that activation (the FC2 wgrad operand) into the epilogue: ``rht_col_tensor`` /
+            ``sfrht_col_tensor`` are returned and the BF16 ``d_srelu_tensor`` is not written (it is returned as ``None``). Needs
+            NVFP4 A/B and BF16 D; torch only. ``n`` must be a multiple of ``mma_tiler_mn[1] * cluster_shape_mn[1]`` (``ValueError``
+            otherwise, on every call, also when the compiled kernel is reused from a call with another ``n``).
         generate_rht_amax: With ``rht_norm_const_tensor``, also return ``rht_amax_tensor``, ``(l, 1)`` float32: the
             per-expert post-RHT amax of ``d_row_tensor`` (the global scale of dH1's own colwise quantization), computed
             exactly in the epilogue. ``4 * amax_tensor`` estimates it if the exact value is not needed: that bounds the
             orthonormal 16-point transform of the exact values, but the kernel transforms the BF16-rounded activation and rounds
             the result through BF16 again, so the exact maximum can exceed it by up to ``(1 + 2**-8) ** 2 - 1`` (0.8 %); scale by
             ``(1 + 2**-8) ** 2`` where a strict bound is needed.
+        rht_sign_mask: 16-bit random sign mask of the fused RHTs (``rht_col_tensor`` and ``rht_amax_tensor``): bit ``i``
+            negates token ``i`` of each 16-token block before the Hadamard transform, the convention of
+            ``grouped_gemm_glu_hadamard``'s ``rht_sign_mask`` and TE's ``NVFP4Quantizer`` (``0xD7E8`` by default there). It must
+            equal the mask the other wgrad operand was quantized with, or the wgrad is silently wrong. ``0`` (default) is the
+            plain Hadamard transform. Needs ``rht_norm_const_tensor``.
 
     Returns:
         TupleDict with keys, in unpacking order: d_row_tensor, d_col_tensor, d_srelu_tensor, dprob_tensor,
@@ -162,6 +168,8 @@ def grouped_gemm_dsrelu_wrapper_sm100(
     generate_rht = rht_norm_const_tensor is not None
     if generate_rht_amax and not generate_rht:
         raise ValueError("generate_rht_amax requires rht_norm_const_tensor")
+    if rht_sign_mask and not generate_rht:
+        raise ValueError("rht_sign_mask requires rht_norm_const_tensor")
     if generate_rht and framework != "torch":
         raise NotImplementedError(f"the fused colwise RHT quantization is only implemented for the torch framework, got {framework}")
 
@@ -536,6 +544,7 @@ def grouped_gemm_dsrelu_wrapper_sm100(
             generate_rht,
             generate_rht_amax,
             *tensor_signature(rht_norm_const_tensor),
+            rht_sign_mask,
         )
     else:
         cache_key = (
@@ -573,6 +582,7 @@ def grouped_gemm_dsrelu_wrapper_sm100(
             generate_rht,
             generate_rht_amax,
             *tensor_signature(rht_norm_const_tensor),
+            rht_sign_mask,
         )
 
     # ---- Cache lookup or create + compile ----
@@ -618,6 +628,7 @@ def grouped_gemm_dsrelu_wrapper_sm100(
                 sample_sfrht_col=sfrht_col_tensor,
                 sample_rht_norm_const=rht_norm_const_tensor,
                 sample_rht_amax=rht_amax_tensor,
+                rht_sign_mask=rht_sign_mask,
             )
         else:
             api = GroupedGemmDsreluSm100(
@@ -658,6 +669,7 @@ def grouped_gemm_dsrelu_wrapper_sm100(
                 sample_sfrht_col=sfrht_col_tensor,
                 sample_rht_norm_const=rht_norm_const_tensor,
                 sample_rht_amax=rht_amax_tensor,
+                rht_sign_mask=rht_sign_mask,
             )
 
         if not api.check_support():

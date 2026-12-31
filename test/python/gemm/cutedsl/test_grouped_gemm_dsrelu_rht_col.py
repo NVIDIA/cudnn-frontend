@@ -6,6 +6,8 @@
 The kernel recomputes the weighted squared-ReLU activation (the FC2 wgrad operand) next to the FC2 dgrad. With
 ``sample_rht_col`` it also applies the 16-token Hadamard transform to it and quantizes to NVFP4 in the epilogue, writing
 the flat per-expert data / swizzled-scale layout the wgrad kernel consumes, so the BF16 activation never reaches gmem.
+A consumer such as TE's NVFP4 recipe randomizes the transform with a sign mask and gives every expert its own global encode scale;
+``TE_SIGN_MASK`` and ``_per_expert_norms`` reproduce that configuration.
 """
 
 import pytest
@@ -20,6 +22,8 @@ from test_utils import torch_fork_set_rng
 
 N = 768  # three 256-wide MMA tiles
 K = 512
+# TE's default NVFP4 wgrad sign mask (bit i set: token i of each 16-token block is negated before the Hadamard transform)
+TE_SIGN_MASK = 0xD7E8
 
 # The wrapper's result, in unpacking order: nine fields with or without the fusion's outputs appended after them.
 _DEFAULT_KEYS = (
@@ -57,18 +61,57 @@ def _build(group_m_list, n=N):
 
 
 def _rht_buffers(tensor_m, n, experts, norm_const=1.0, amax=False):
-    """The fused outputs for a ``tensor_m`` x ``n`` call: flat NVFP4 data, flat E4M3 scales, the global encode scale (and the amax)."""
+    """The fused outputs for a ``tensor_m`` x ``n`` call: flat NVFP4 data, flat E4M3 scales, the global encode scale of each expert (and the amax)."""
     rht = dict(
         rht_col=torch.empty_strided((tensor_m * n // 2,), (1,), dtype=torch.float4_e2m1fn_x2, device="cuda"),
         sfrht_col=torch.empty_strided((tensor_m * n // 16,), (1,), dtype=torch.float8_e4m3fn, device="cuda"),
-        norm=torch.tensor([norm_const], dtype=torch.float32, device="cuda"),
+        norm=torch.full((experts,), norm_const, dtype=torch.float32, device="cuda"),
     )
     if amax:
         rht["amax"] = torch.full((experts, 1), float("-inf"), dtype=torch.float32, device="cuda")
     return rht
 
 
-def _make_api(inputs, outputs, clamp_scale, rht, cluster_shape_mn=None):
+def _signed_rht_ref(act, sign_mask):
+    """``_rht_ref`` of the randomized transform: token ``i`` of every 16-token block negated (bit ``i`` of ``sign_mask``) before H16."""
+    signs = torch.tensor([-1.0 if (sign_mask >> i) & 1 else 1.0 for i in range(16)], dtype=act.dtype, device=act.device)
+    return _rht_ref(act * signs.repeat(act.shape[0] // 16).view(-1, 1, 1), rowwise=False)
+
+
+def _per_expert_norms(inputs, rht_ref):
+    """One global encode scale per expert, ``2688 / post-RHT amax`` over its padded rows; 1.0 for an empty or all-zero expert."""
+    norms, start = [], 0
+    for padded_m in inputs["aligned_group_m_list"]:
+        amax = rht_ref[start : start + padded_m].float().abs().max().item() if padded_m else 0.0
+        norms.append(2688.0 / amax if amax > 0 else 1.0)
+        start += padded_m
+    return norms
+
+
+def _check_rht_per_expert(inputs, rht_col, sfrht_col, rht_ref, norms):
+    """``_check_colwise_rht`` with one global encode scale per expert: each expert's slice of the flat buffers on its own."""
+    n = rht_ref.shape[1]
+    data, scales = rht_col.view(torch.uint8), sfrht_col.view(torch.uint8)
+    start = 0
+    for e, padded_m in enumerate(inputs["aligned_group_m_list"]):
+        end = start + padded_m
+        if padded_m:
+            _check_colwise_rht(
+                {"aligned_group_m_list": [padded_m]},
+                {
+                    "rht_rowwise_tensor": None,
+                    "sfrht_rowwise_tensor": None,
+                    "rht_colwise_tensor": data[n * start // 2 : n * end // 2],
+                    "sfrht_colwise_tensor": scales[n * start // 16 : n * end // 16].view(torch.float8_e4m3fn),
+                },
+                rht_ref[start:end],
+                norms[e],
+                None,
+            )
+        start = end
+
+
+def _make_api(inputs, outputs, clamp_scale, rht, cluster_shape_mn=None, **extra):
     """The op, constructed only: ``check_support`` and ``compile`` are the caller's."""
     from cudnn import GroupedGemmDsreluSm100
 
@@ -95,18 +138,18 @@ def _make_api(inputs, outputs, clamp_scale, rht, cluster_shape_mn=None):
         sf_vec_size=16,
         tanh_clamp_scale=clamp_scale,
         **kw,
+        **extra,
     )
 
 
-def _api(inputs, outputs, clamp_scale, rht, cluster_shape_mn=None):
-    api = _make_api(inputs, outputs, clamp_scale, rht, cluster_shape_mn)
+def _api(inputs, outputs, clamp_scale, rht, cluster_shape_mn=None, **extra):
+    api = _make_api(inputs, outputs, clamp_scale, rht, cluster_shape_mn, **extra)
     assert api.check_support()
     api.compile()
     return api
 
 
 def _run(api, inputs, outputs, rht):
-    from cuda.bindings import driver as cuda
 
     kw = {}
     if rht is not None:
@@ -126,10 +169,41 @@ def _run(api, inputs, outputs, rht):
         prob_tensor=inputs["prob_tensor"],
         dprob_tensor=outputs["dprob_tensor"],
         amax_tensor=outputs.get("amax_tensor"),
-        current_stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        current_stream=_stream(),
         **kw,
     )
     torch.cuda.synchronize()
+
+
+def _require_sm10x():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("dSReLU grouped GEMM needs SM100/SM103")
+
+
+def _stream():
+    """The launch stream at the time of the call: under a graph capture it is the capture stream."""
+    from cuda.bindings import driver as cuda
+
+    return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+
+
+def _wrapper_args(inputs, **extra):
+    """Dense-weight wrapper arguments shared by the calls here (TE's clamp scale); ``current_stream`` is the caller's."""
+    return dict(
+        a_tensor=inputs["a_tensor"],
+        b_tensor=inputs["b_tensor"],
+        c_tensor=inputs["c_tensor"],
+        sfa_tensor=inputs["sfa_tensor"],
+        sfb_tensor=inputs["sfb_tensor"],
+        padded_offsets=inputs["padded_offsets_tensor"],
+        alpha_tensor=inputs["alpha_tensor"],
+        prob_tensor=inputs["prob_tensor"],
+        acc_dtype=torch.float32,
+        d_dtype=torch.bfloat16,
+        mma_tiler_mn=(256, 256),
+        tanh_clamp_scale=16.0,
+        **extra,
+    )
 
 
 @pytest.mark.L0
@@ -141,8 +215,7 @@ def _run(api, inputs, outputs, rht):
     ids=["aligned", "ragged_with_empty_expert"],
 )
 def test_dsrelu_fused_rht_col_quant(group_m_list, clamp_scale):
-    if torch.cuda.get_device_capability()[0] != 10:
-        pytest.skip("dSReLU grouped GEMM needs SM100/SM103")
+    _require_sm10x()
     try:
         from cudnn import GroupedGemmDsreluSm100  # noqa: F401
     except ImportError:
@@ -162,7 +235,7 @@ def test_dsrelu_fused_rht_col_quant(group_m_list, clamp_scale):
     rht = dict(
         rht_col=torch.empty_strided((tensor_m * N // 2,), (1,), dtype=torch.float4_e2m1fn_x2, device="cuda"),
         sfrht_col=torch.empty_strided((tensor_m * N // 16,), (1,), dtype=torch.float8_e4m3fn, device="cuda"),
-        norm=torch.tensor([rht_norm_const], dtype=torch.float32, device="cuda"),
+        norm=torch.full((len(group_m_list),), rht_norm_const, dtype=torch.float32, device="cuda"),
         amax=torch.full((len(group_m_list), 1), float("-inf"), dtype=torch.float32, device="cuda"),
     )
 
@@ -202,9 +275,73 @@ def test_dsrelu_fused_rht_col_quant(group_m_list, clamp_scale):
 
 
 @pytest.mark.L0
+@torch_fork_set_rng(seed=0)
+def test_dsrelu_fused_rht_col_quant_te_config():
+    """The configuration TE's NVFP4 recipe needs: randomized transform, one global encode scale per expert, ``use_dsrelu_reuse``.
+
+    The quantized activation and the post-RHT amax of dH1 are checked against the sign-randomized reference. A kernel that drops the mask
+    produces an orthogonal transform the wgrad's other operand was not quantized with (relative error of order 1 against this reference).
+    """
+    _require_sm10x()
+    group_m_list = [300, 1000, 17, 0, 256]
+    inputs, outputs = _build(group_m_list)
+    tensor_m = inputs["tensor_m"]
+
+    base = _api(inputs, outputs, 16.0, None, use_dsrelu_reuse=True)
+    _run(base, inputs, outputs, None)
+    d_row_ref = outputs["d_row_tensor"].clone()
+    rht_ref = _signed_rht_ref(outputs["d_srelu_tensor"].view(tensor_m, N, 1).clone(), TE_SIGN_MASK)
+    norms = _per_expert_norms(inputs, rht_ref)
+    assert len(set(norms)) > 2, "the experts should not share one encode scale, or the per-expert read is not exercised"
+
+    rht = _rht_buffers(tensor_m, N, len(group_m_list), amax=True)
+    rht["norm"] = torch.tensor(norms, dtype=torch.float32, device="cuda")
+    outputs["d_row_tensor"].zero_()
+    _run(_api(inputs, outputs, 16.0, rht, use_dsrelu_reuse=True, rht_sign_mask=TE_SIGN_MASK), inputs, outputs, rht)
+
+    assert torch.equal(outputs["d_row_tensor"], d_row_ref), "d_row (dH1) changed when the RHT quantization was fused"
+    dh1_rht = _signed_rht_ref(d_row_ref.view(tensor_m, N, 1), TE_SIGN_MASK).float()
+    got, start = rht["amax"].view(-1).tolist(), 0
+    for e, padded_m in enumerate(inputs["aligned_group_m_list"]):
+        if padded_m:
+            want = dh1_rht[start : start + padded_m].abs().max().item()
+            assert abs(got[e] - want) <= 2e-2 * want, f"expert {e}: post-RHT amax of dH1 {got[e]} vs signed reference {want}"
+        else:
+            assert got[e] == float("-inf"), f"expert {e}: empty expert must leave its amax untouched, got {got[e]}"
+        start += padded_m
+    _check_rht_per_expert(inputs, rht["rht_col"], rht["sfrht_col"], rht_ref.cpu(), norms)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "case, match",
+    [
+        ("mask_negative", "16-bit integer"),
+        ("mask_too_wide", "16-bit integer"),
+        ("mask_without_rht", "requires sample_rht_col"),
+        ("norm_length", "RHT_norm_const"),
+    ],
+)
+def test_dsrelu_fused_rht_col_rejects_bad_mask_and_norm(case, match):
+    _require_sm10x()
+    inputs, outputs = _build([256, 256])
+    rht = _rht_buffers(inputs["tensor_m"], N, 2)
+    extra = {}
+    if case == "mask_negative":
+        extra["rht_sign_mask"] = -1
+    elif case == "mask_too_wide":
+        extra["rht_sign_mask"] = 1 << 16
+    elif case == "mask_without_rht":
+        rht, extra["rht_sign_mask"] = None, TE_SIGN_MASK
+    else:
+        rht["norm"] = torch.ones(1, dtype=torch.float32, device="cuda")  # one shared scale for two experts
+    with pytest.raises(ValueError, match=match):
+        _make_api(inputs, outputs, 16.0, rht, **extra).check_support()
+
+
+@pytest.mark.L0
 def test_dsrelu_fused_rht_col_requires_all_three_outputs():
-    if torch.cuda.get_device_capability()[0] != 10:
-        pytest.skip("dSReLU grouped GEMM needs SM100/SM103")
+    _require_sm10x()
     inputs, outputs = _build([256])
     rht = dict(
         rht_col=torch.empty_strided((inputs["tensor_m"] * N // 2,), (1,), dtype=torch.float4_e2m1fn_x2, device="cuda"),
@@ -238,30 +375,13 @@ def test_dsrelu_fused_rht_col_requires_all_three_outputs():
 @torch_fork_set_rng(seed=0)
 def test_dsrelu_fused_rht_col_wrapper():
     """The wrapper allocates the outputs, skips the BF16 activation and returns the fused RHT quantization."""
-    if torch.cuda.get_device_capability()[0] != 10:
-        pytest.skip("dSReLU grouped GEMM needs SM100/SM103")
-    from cuda.bindings import driver as cuda
+    _require_sm10x()
     from cudnn import grouped_gemm_dsrelu_wrapper_sm100
 
     group_m_list = [300, 1000, 17, 256]
     inputs, outputs = _build(group_m_list)
     tensor_m = inputs["tensor_m"]
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    common = dict(
-        a_tensor=inputs["a_tensor"],
-        b_tensor=inputs["b_tensor"],
-        c_tensor=inputs["c_tensor"],
-        sfa_tensor=inputs["sfa_tensor"],
-        sfb_tensor=inputs["sfb_tensor"],
-        padded_offsets=inputs["padded_offsets_tensor"],
-        alpha_tensor=inputs["alpha_tensor"],
-        prob_tensor=inputs["prob_tensor"],
-        acc_dtype=torch.float32,
-        d_dtype=torch.bfloat16,
-        mma_tiler_mn=(256, 256),
-        tanh_clamp_scale=16.0,
-        current_stream=stream,
-    )
+    common = _wrapper_args(inputs, current_stream=_stream())
     ref_out = grouped_gemm_dsrelu_wrapper_sm100(**common)
     torch.cuda.synchronize()
     # Without the fusion the result keeps the nine fields it had before it existed: TupleDict unpacks every inserted value, so an
@@ -274,7 +394,7 @@ def test_dsrelu_fused_rht_col_wrapper():
 
     out = grouped_gemm_dsrelu_wrapper_sm100(
         **common,
-        rht_norm_const_tensor=torch.tensor([rht_norm_const], dtype=torch.float32, device="cuda"),
+        rht_norm_const_tensor=torch.full((len(group_m_list),), rht_norm_const, dtype=torch.float32, device="cuda"),
         generate_rht_amax=True,
     )
     torch.cuda.synchronize()
@@ -283,10 +403,22 @@ def test_dsrelu_fused_rht_col_wrapper():
     assert torch.equal(out["d_row_tensor"], ref_out["d_row_tensor"])
     assert out["rht_amax_tensor"].shape == (len(group_m_list), 1)
     # and the amax-free call still works (cache key distinguishes the two)
-    out2 = grouped_gemm_dsrelu_wrapper_sm100(**common, rht_norm_const_tensor=torch.tensor([rht_norm_const], dtype=torch.float32, device="cuda"))
+    out2 = grouped_gemm_dsrelu_wrapper_sm100(
+        **common, rht_norm_const_tensor=torch.full((len(group_m_list),), rht_norm_const, dtype=torch.float32, device="cuda")
+    )
     torch.cuda.synchronize()
     assert tuple(out2.keys()) == _FUSED_KEYS
     assert out2["rht_amax_tensor"] is None
+    # The mask is a trace-time constant: with the same norm signature as out2, only the cache key keeps the two kernels apart.
+    signed_ref = _signed_rht_ref(ref_out["d_srelu_tensor"].view(tensor_m, N, 1), TE_SIGN_MASK)
+    signed_norm = 2688.0 / signed_ref.float().abs().max().item()
+    out3 = grouped_gemm_dsrelu_wrapper_sm100(
+        **common,
+        rht_norm_const_tensor=torch.full((len(group_m_list),), signed_norm, dtype=torch.float32, device="cuda"),
+        rht_sign_mask=TE_SIGN_MASK,
+    )
+    torch.cuda.synchronize()
+    _check_rht_per_expert(inputs, out3["rht_col_tensor"], out3["sfrht_col_tensor"], signed_ref.cpu(), [signed_norm] * len(group_m_list))
     for o in (out, out2):
         _check_colwise_rht(
             inputs,
@@ -306,9 +438,7 @@ def test_dsrelu_fused_rht_col_wrapper():
 @torch_fork_set_rng(seed=0)
 def test_dsrelu_fused_rht_col_wrapper_discrete():
     """Same fusion through the discrete (per-expert pointer) weight mode."""
-    if torch.cuda.get_device_capability()[0] != 10:
-        pytest.skip("dSReLU grouped GEMM needs SM100/SM103")
-    from cuda.bindings import driver as cuda
+    _require_sm10x()
     from cudnn import grouped_gemm_dsrelu_wrapper_sm100
     from gemm.cutedsl.test_discrete_grouped_gemm_swiglu_utils import allocate_discrete_input_tensors
 
@@ -346,7 +476,7 @@ def test_dsrelu_fused_rht_col_wrapper_discrete():
         d_dtype=torch.bfloat16,
         mma_tiler_mn=(256, 256),
         tanh_clamp_scale=16.0,
-        current_stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        current_stream=_stream(),
     )
     ref_out = grouped_gemm_dsrelu_wrapper_sm100(**common)
     torch.cuda.synchronize()
@@ -354,7 +484,7 @@ def test_dsrelu_fused_rht_col_wrapper_discrete():
     rht_norm_const = 2688.0 / rht_ref.float().abs().max().item()
     out = grouped_gemm_dsrelu_wrapper_sm100(
         **common,
-        rht_norm_const_tensor=torch.tensor([rht_norm_const], dtype=torch.float32, device="cuda"),
+        rht_norm_const_tensor=torch.full((len(group_m_list),), rht_norm_const, dtype=torch.float32, device="cuda"),
         generate_rht_amax=True,
     )
     torch.cuda.synchronize()
@@ -381,7 +511,8 @@ def test_dsrelu_fused_rht_col_feeds_wgrad():
 
     The wgrad kernel has to read the data / swizzled-scale layout the dSReLU epilogue wrote exactly as the independent decoder of
     ``_check_colwise_rht`` does, and the weight gradient it produces has to track the unquantized post-RHT activation to NVFP4 accuracy.
-    Operand A (the FC2 output gradient in the real pipeline) is an arbitrary NVFP4 tensor here.
+    The operand is quantized as TE's recipe consumes it (``TE_SIGN_MASK``, one global scale per expert, read back as per-expert
+    ``global_scale_b``). Operand A (the FC2 output gradient in the real pipeline) is an arbitrary NVFP4 tensor here.
     """
     if torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("dSReLU grouped GEMM and the block-scaled wgrad kernel need SM100/SM103")
@@ -406,14 +537,12 @@ def test_dsrelu_fused_rht_col_feeds_wgrad():
 
     base = _api(inputs, outputs, 16.0, None)
     _run(base, inputs, outputs, None)
-    rht_ref = _rht_ref(outputs["d_srelu_tensor"].view(tensor_m, N, 1).clone(), rowwise=False)  # unquantized post-RHT activation (tokens, N)
-    rht_norm_const = 2688.0 / rht_ref.float().abs().max().item()
-    rht = dict(
-        rht_col=torch.empty_strided((tensor_m * N // 2,), (1,), dtype=torch.float4_e2m1fn_x2, device="cuda"),
-        sfrht_col=torch.empty_strided((tensor_m * N // 16,), (1,), dtype=torch.float8_e4m3fn, device="cuda"),
-        norm=torch.tensor([rht_norm_const], dtype=torch.float32, device="cuda"),
-    )
-    fused = _api(inputs, outputs, 16.0, rht)
+    # unquantized post-RHT activation (tokens, N)
+    rht_ref = _signed_rht_ref(outputs["d_srelu_tensor"].view(tensor_m, N, 1).clone(), TE_SIGN_MASK)
+    norms = _per_expert_norms(inputs, rht_ref)
+    rht = _rht_buffers(tensor_m, N, experts)
+    rht["norm"] = torch.tensor(norms, dtype=torch.float32, device="cuda")
+    fused = _api(inputs, outputs, 16.0, rht, rht_sign_mask=TE_SIGN_MASK)
     _run(fused, inputs, outputs, rht)
 
     # Independent decode of the fused operand: unscaled e2m1 values (tokens, N) and the per-expert logical scales (N, tokens_e / 16).
@@ -432,8 +561,8 @@ def test_dsrelu_fused_rht_col_feeds_wgrad():
     a_fp4, logical_a = _wgrad_create_fp4_tensor((hidden, tensor_m), packed_dim=-1, return_logical=True)
     raw_scale_a = [_wgrad_create_scale_tensor((hidden, k // 16), torch.float8_e4m3fn) for k in group_k_list]
     global_scale_a = torch.randint(1, 3, (experts,), dtype=torch.float32, device="cuda")
-    # The kernel's global encode scale is rht_norm_const, so the decode scale per expert is its inverse.
-    global_scale_b = torch.full((experts,), 1.0 / rht_norm_const, dtype=torch.float32, device="cuda")
+    # Each expert's decode scale is the inverse of the encode scale the kernel read for it.
+    global_scale_b = torch.tensor([1.0 / x for x in norms], dtype=torch.float32, device="cuda")
     offsets = torch.tensor([sum(group_k_list[: i + 1]) for i in range(experts)], dtype=torch.int32, device="cuda")
 
     result = grouped_gemm_wgrad_wrapper_sm100(
@@ -478,32 +607,6 @@ def test_dsrelu_fused_rht_col_feeds_wgrad():
 # ---- Bounds of the flat stores -------------------------------------------------------------------------------------------------------------
 # The RHT warps store the quantized data and scales through raw addresses; nothing clips them the way TMA bounds clip the BF16 outputs. What the
 # host has to guarantee is therefore tested here: which n the scheduler's whole-cluster tiling can cover, and what each call's buffers hold.
-
-
-def _require_sm10x():
-    if torch.cuda.get_device_capability()[0] != 10:
-        pytest.skip("dSReLU grouped GEMM needs SM100/SM103")
-
-
-def _wrapper_args(inputs, **extra):
-    from cuda.bindings import driver as cuda
-
-    return dict(
-        a_tensor=inputs["a_tensor"],
-        b_tensor=inputs["b_tensor"],
-        c_tensor=inputs["c_tensor"],
-        sfa_tensor=inputs["sfa_tensor"],
-        sfb_tensor=inputs["sfb_tensor"],
-        padded_offsets=inputs["padded_offsets_tensor"],
-        alpha_tensor=inputs["alpha_tensor"],
-        prob_tensor=inputs["prob_tensor"],
-        acc_dtype=torch.float32,
-        d_dtype=torch.bfloat16,
-        mma_tiler_mn=(256, 256),
-        tanh_clamp_scale=16.0,
-        current_stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
-        **extra,
-    )
 
 
 @pytest.mark.L0
@@ -557,7 +660,7 @@ def test_dsrelu_fused_rht_col_execute_checks_the_live_shape():
     """``execute`` validates every call against its own ``valid_m`` and ``n`` before the kernel is launched.
 
     The compiled kernel keeps both symbolic and binds the flat outputs' extents independently of them, so an output left over from a smaller call
-    would be overrun. One op is compiled for (M=256, n=512); each short output on its own (data, scales, amax) and an n that leaves half of the
+    would be overrun. One op is compiled for (M=256, n=512); each short output on its own (data, scales, amax), a norm of the wrong length and an n that leaves half of the
     last tile outside the matrix are rejected, and the kernel (replaced by a spy for these calls) is never launched. An output with room to spare
     is accepted and only its prefix is written.
     """
@@ -574,10 +677,12 @@ def test_dsrelu_fused_rht_col_execute_checks_the_live_shape():
     try:
         big_inputs, big_outputs = _build([256, 256], n=n)  # twice the rows, two experts
         full = _rht_buffers(big_inputs["tensor_m"], n, 2, amax=True)
-        for short, expected in (("rht_col", r"^rht_col_tensor holds"), ("sfrht_col", r"^sfrht_col_tensor holds"), ("amax", r"^rht_amax_tensor holds")):
+        wrong = dict(small, amax=full["amax"][:1], norm=torch.ones(1, dtype=torch.float32, device="cuda"))  # one scale for two experts
+        for short in ("rht_col", "sfrht_col", "amax", "norm"):
             rht = dict(full)
-            rht[short] = full["amax"][:1] if short == "amax" else small[short]
-            with pytest.raises(ValueError, match=expected):
+            rht[short] = wrong[short]
+            name = {"amax": "rht_amax_tensor", "norm": "rht_norm_const_tensor"}.get(short, f"{short}_tensor")
+            with pytest.raises(ValueError, match=rf"^{name} holds"):
                 _run(api, big_inputs, big_outputs, rht)
         odd_inputs, odd_outputs = _build([256], n=384)
         with pytest.raises(ValueError, match="multiple of the MMA tile N times the cluster N"):
@@ -610,11 +715,13 @@ def test_dsrelu_fused_rht_col_wrapper_declines_n_after_the_kernel_is_cached(monk
 
     monkeypatch.setenv("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1")
     dsrelu_api._cache_of_GroupedGemmDsreluSm100Objects.clear()
-    norm = torch.tensor([1.0], dtype=torch.float32, device="cuda")
+    norm = torch.ones(2, dtype=torch.float32, device="cuda")
 
     def call(n):
         inputs, _ = _build([512, 512], n=n)  # M = 1024
-        out = grouped_gemm_dsrelu_wrapper_sm100(**_wrapper_args(inputs), cluster_shape_mn=(2, 1), deterministic=False, rht_norm_const_tensor=norm)
+        out = grouped_gemm_dsrelu_wrapper_sm100(
+            **_wrapper_args(inputs, current_stream=_stream()), cluster_shape_mn=(2, 1), deterministic=False, rht_norm_const_tensor=norm
+        )
         torch.cuda.synchronize()
         return out
 
@@ -634,10 +741,10 @@ def test_dsrelu_fused_rht_col_wrapper_zero_m_keeps_the_result_arity():
 
     inputs, _ = _build([0, 0])
     assert inputs["a_tensor"].shape[0] == 0
-    plain = grouped_gemm_dsrelu_wrapper_sm100(**_wrapper_args(inputs))
+    plain = grouped_gemm_dsrelu_wrapper_sm100(**_wrapper_args(inputs, current_stream=_stream()))
     assert tuple(plain.keys()) == _DEFAULT_KEYS
     fused = grouped_gemm_dsrelu_wrapper_sm100(
-        **_wrapper_args(inputs), rht_norm_const_tensor=torch.ones(1, dtype=torch.float32, device="cuda"), generate_rht_amax=True
+        **_wrapper_args(inputs, current_stream=_stream()), rht_norm_const_tensor=torch.ones(2, dtype=torch.float32, device="cuda"), generate_rht_amax=True
     )
     assert tuple(fused.keys()) == _FUSED_KEYS
     assert fused["rht_col_tensor"].numel() == 0 and fused["sfrht_col_tensor"].numel() == 0

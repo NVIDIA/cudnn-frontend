@@ -121,7 +121,7 @@ def main(argv=None):
     p.add_argument(
         "--vectors",
         default="uniform_mean,median_total,max_total,most_skewed,min_total",
-        help="comma list of names from real_expert_m.json (per-expert token counts of a real MoE routing trace), or 'm0:m1:...:m7'",
+        help="comma list of names from synthetic_expert_m.json (synthetic per-expert token counts), or 'm0:m1:...:m7'",
     )
     p.add_argument("--n", type=int, default=10240, help="moe_act width (routed expert FFN hidden)")
     p.add_argument("--k", type=int, default=3072, help="FC2 out / reduction dim (moe latent size)")
@@ -140,7 +140,7 @@ def main(argv=None):
         assert f"{cc[0]}.{cc[1]}" == expect, (expect, cc)
 
     print_env()
-    with open(os.path.join(HERE, "real_expert_m.json")) as f:
+    with open(os.path.join(HERE, "synthetic_expert_m.json")) as f:
         named = json.load(f)["vectors"]
     for spec in args.vectors.split(","):
         m_list = [int(x) for x in spec.split(":")] if ":" in spec else named[spec]

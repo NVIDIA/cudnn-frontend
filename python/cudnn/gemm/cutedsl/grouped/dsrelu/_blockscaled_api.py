@@ -250,6 +250,7 @@ class GroupedGemmDsreluSm100(APIBase):
         sample_sfrht_col: Optional[torch.Tensor] = None,
         sample_rht_norm_const: Optional[torch.Tensor] = None,
         sample_rht_amax: Optional[torch.Tensor] = None,
+        rht_sign_mask: int = 0,
     ):
         """Initialize the GroupedGemmDsreluSm100 API.
 
@@ -296,12 +297,17 @@ class GroupedGemmDsreluSm100(APIBase):
             ``mma_tiler_mn[1] * cluster_shape_mn[1]``: the scheduler hands out whole clusters, and the flat stores of a CTA that starts past
             ``n`` are not clipped. Checked in ``check_support`` and again, for the live ``n``, in ``execute``
         :param sample_sfrht_col: Block scales of ``sample_rht_col``, flat per-expert swizzled E4M3, ``(valid_m * n // 16,)``
-        :param sample_rht_norm_const: ``(1,)`` float32 global encode scale ``2688 / post-RHT amax`` (device tensor, read in-kernel)
+        :param sample_rht_norm_const: ``(expert_cnt,)`` float32 global encode scale ``2688 / post-RHT amax`` of each expert (device
+            tensor, read in-kernel), as TE's grouped NVFP4 quantization uses; repeat one value for a scale shared by all experts
         :param sample_rht_amax: Optional ``(expert_cnt, 1)`` float32 output: per-expert post-RHT amax of the dgrad output ``d_row``
             (the global scale of dH1's own colwise quantization). Initialize to ``-inf``. Without it, ``4 * amax`` (the pre-RHT
             amax) estimates it: that bounds the orthonormal 16-point transform of the exact values, but the kernel transforms the
             BF16-rounded activation and rounds the result through BF16 again, so the exact maximum can exceed ``4 * amax`` by up to
             ``(1 + 2**-8) ** 2 - 1`` (0.8 %); scale by ``(1 + 2**-8) ** 2`` where a strict bound is needed
+        :param rht_sign_mask: 16-bit random sign mask of the fused RHTs (the activation quantization and ``sample_rht_amax``):
+            bit ``i`` negates token ``i`` of each 16-token block before the Hadamard transform, as ``rht_sign_mask`` of
+            ``grouped_gemm_glu_hadamard`` and TE's ``NVFP4Quantizer`` (``0xD7E8`` by default there). It must equal the mask the
+            other wgrad operand was quantized with, or the wgrad is silently wrong. ``0`` (default) is the plain transform.
         :param deterministic: Compute dprob and dbias run-to-run bit-exactly. dprob and dbias keep
             their shapes and dtypes; what the flag adds is the two scratch tensors above, which the
             kernel writes instead, and a reduction the caller runs after execute():
@@ -383,6 +389,7 @@ class GroupedGemmDsreluSm100(APIBase):
         )
         self.rht_amax_desc = self._make_tensor_desc(sample_rht_amax, name="sample_rht_amax", canonical=True)
         self.generate_rht_col = self.rht_col_desc is not None
+        self.rht_sign_mask = rht_sign_mask
 
         # ---- Mode-specific state ----
         if self.weight_mode == MoEWeightMode.DENSE:
@@ -584,7 +591,7 @@ class GroupedGemmDsreluSm100(APIBase):
         self._check_tensor_shape(self.d_srelu_desc, (tensor_m, n_out, 1), "D_srelu")
         self._check_tensor_shape(self.rht_col_desc, (tensor_m * n_out,), "RHT_col")
         self._check_tensor_shape(self.sfrht_col_desc, (tensor_m * n_out // 16,), "SFRHT_col")
-        self._check_tensor_shape(self.rht_norm_const_desc, (1,), "RHT_norm_const")
+        self._check_tensor_shape(self.rht_norm_const_desc, (self.expert_cnt,), "RHT_norm_const")
         self._check_tensor_shape(self.rht_amax_desc, (self.expert_cnt, 1), "RHT_amax")
 
         rest_k = ceil_div(ceil_div(k, self.sf_vec_size), 4)
@@ -784,6 +791,14 @@ class GroupedGemmDsreluSm100(APIBase):
             "sample_rht_amax requires sample_rht_col (the RHT warps compute it)",
         )
         self._check_dtype(self.rht_amax_desc, dtype=cutlass.Float32, name="RHT_amax", extra_error_msg="RHT_amax must be float32")
+        self._value_error_if(
+            not isinstance(self.rht_sign_mask, int) or isinstance(self.rht_sign_mask, bool) or not 0 <= self.rht_sign_mask <= 0xFFFF,
+            f"rht_sign_mask must be a 16-bit integer, got {self.rht_sign_mask!r}",
+        )
+        self._value_error_if(
+            self.rht_sign_mask != 0 and not self.generate_rht_col,
+            "rht_sign_mask applies to the fused colwise RHT: it requires sample_rht_col",
+        )
         if self.generate_rht_col:
             self._value_error_if(
                 not self._is_fp4x2(self.ab_dtype) or self.sf_dtype is not cutlass.Float8E4M3FN or self.sf_vec_size != 16,
@@ -1014,6 +1029,7 @@ class GroupedGemmDsreluSm100(APIBase):
             tanh_clamp_scale=self.tanh_clamp_scale,
             generate_rht_col=self.generate_rht_col,
             generate_rht_amax=self.rht_amax_desc is not None,
+            rht_sign_mask=self.rht_sign_mask,
         )
 
         hardware_info = cutlass.utils.HardwareInfo()
@@ -1346,7 +1362,7 @@ class GroupedGemmDsreluSm100(APIBase):
         self._compiled_kernel = tensor_api
 
     def _make_rht_col_fakes(self, valid_m):
-        """Compile-time stand-ins for the fused RHT outputs: flat per-expert data / scale buffers, (1,) global scale."""
+        """Compile-time stand-ins for the fused RHT tensors: flat per-expert data / scale buffers, (expert_cnt,) encode scales (and amax)."""
         if not self.generate_rht_col:
             return None, None, None, None
         n_out = self.d_row_desc.shape[1]
@@ -1625,6 +1641,7 @@ class GroupedGemmDsreluSm100(APIBase):
         d_row_tensor: torch.Tensor,
         rht_col_tensor: torch.Tensor,
         sfrht_col_tensor: torch.Tensor,
+        rht_norm_const_tensor: torch.Tensor,
         rht_amax_tensor: Optional[torch.Tensor],
         padded_offsets: torch.Tensor,
     ) -> None:
@@ -1651,8 +1668,13 @@ class GroupedGemmDsreluSm100(APIBase):
                 f"{name} holds {have} bytes but the fused colwise RHT quantization of valid_m={valid_m} x n={n_out} writes {required}: "
                 f"allocate it for this call's shape (valid_m * n // {2 if name == 'rht_col_tensor' else 16})",
             )
+        experts = padded_offsets.shape[0]
+        # The kernel reads the scale of every expert that has a tile.
+        self._value_error_if(
+            rht_norm_const_tensor.numel() != experts,
+            f"rht_norm_const_tensor holds {rht_norm_const_tensor.numel()} entries but this call has {experts} experts: pass one encode scale per expert",
+        )
         if rht_amax_tensor is not None:
-            experts = padded_offsets.shape[0]
             self._value_error_if(
                 rht_amax_tensor.numel() < experts,
                 f"rht_amax_tensor holds {rht_amax_tensor.numel()} entries but this call has {experts} experts",
@@ -1721,7 +1743,8 @@ class GroupedGemmDsreluSm100(APIBase):
         :param rht_col_tensor: Fused colwise-RHT NVFP4 output of the recomputed activation (iff built with sample_rht_col);
             at least ``valid_m * n // 2`` bytes for this call's ``valid_m`` and ``n`` (only that prefix is written)
         :param sfrht_col_tensor: Its block scales (iff built with sample_rht_col); at least ``valid_m * n // 16`` bytes
-        :param rht_norm_const_tensor: ``(1,)`` float32 global encode scale ``2688 / post-RHT amax`` (iff built with sample_rht_col)
+        :param rht_norm_const_tensor: ``(expert_cnt,)`` float32 global encode scale ``2688 / post-RHT amax`` of each expert (iff built
+            with sample_rht_col)
         :param rht_amax_tensor: ``(expert_cnt, 1)`` float32 post-RHT amax of ``d_row`` per expert, initialized to ``-inf``
             (iff built with sample_rht_amax)
         :raises ValueError: If the fused outputs cannot hold this call's ``valid_m`` x ``n`` result, or ``n`` is not a multiple of
@@ -1753,7 +1776,7 @@ class GroupedGemmDsreluSm100(APIBase):
             "rht_amax_tensor must be provided exactly when the op was built with sample_rht_amax",
         )
         if self.generate_rht_col:
-            self._check_rht_col_live_shape(a_tensor, d_row_tensor, rht_col_tensor, sfrht_col_tensor, rht_amax_tensor, padded_offsets)
+            self._check_rht_col_live_shape(a_tensor, d_row_tensor, rht_col_tensor, sfrht_col_tensor, rht_norm_const_tensor, rht_amax_tensor, padded_offsets)
         if self._has_dbias:
             self._value_error_if(
                 dbias_tensor is None,

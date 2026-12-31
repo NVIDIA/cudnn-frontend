@@ -4,6 +4,20 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### dSReLU fused colwise RHT quantization in TE's NVFP4 configuration (2026-12-29 PT)
+
+`test_grouped_gemm_dsrelu_rht_col_determinism.py` now runs the fused path as TE's NVFP4 recipe calls it: `rht_sign_mask=0xD7E8`,
+one global encode scale per expert (`rht_norm_const_tensor` of shape `(l,)`, the only shape the fused path accepts) and `use_dsrelu_reuse=True`, with
+`deterministic=True`. Replays over fresh outputs under a concurrent stream (static and dynamic scheduling, uniform and ragged
+experts with an empty one), neighbor isolation and the stage-reuse warm stress (with and without `generate_rht_amax`) are
+unchanged; every run also passes the independent per-expert decode against the sign-randomized reference.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| GB300 (SM103, 152 SMs) | torch 2.13.0a0 (CUDA 13.3), CuTe DSL 4.8.0, FE 1.36.0 overlay | `pytest -m L0 gemm/cutedsl/test_grouped_gemm_dsrelu_rht_col_determinism.py` | 7 passed |
+
+Not covered: goldens, batch invariance (reordering or packing experts alone), SM100.
+
 ### SM107 paged D192/V128 per-tensor FP8 and MXFP8 D64 forward (2026-12-17 PT)
 
 Paged D192/V128 per-tensor FP8 (engine 20561, the D128-family body at its D192 flavor, two CTAs):

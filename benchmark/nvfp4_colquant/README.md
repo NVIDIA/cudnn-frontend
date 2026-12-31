@@ -3,8 +3,8 @@
 The FC2 weight gradient of an NVFP4 MoE wants the recomputed activation (`moe_act`, a tanh-clamped squared ReLU) Hadamard-transformed
 over 16 tokens and quantized to NVFP4 along the token dimension. Unfused, the grouped dSReLU kernel writes that activation in BF16 and a
 second kernel (TransformerEngine's colwise RHT NVFP4 quantizer) reads it back. This directory measures the fusion of the second step into
-the first, `GroupedGemmDsreluSm100(sample_rht_col=..., sample_sfrht_col=..., sample_rht_norm_const=...[, sample_rht_amax=...])` /
-`grouped_gemm_dsrelu_wrapper_sm100(..., rht_norm_const_tensor=..., generate_rht_amax=...)`; see
+the first, `GroupedGemmDsreluSm100(sample_rht_col=..., sample_sfrht_col=..., sample_rht_norm_const=...[, sample_rht_amax=...], rht_sign_mask=...)` /
+`grouped_gemm_dsrelu_wrapper_sm100(..., rht_norm_const_tensor=..., generate_rht_amax=..., rht_sign_mask=...)`; see
 `docs/operations/gemm_fusions/grouped_gemm_dsrelu.md` for the API.
 
 ## Contents
@@ -12,94 +12,148 @@ the first, `GroupedGemmDsreluSm100(sample_rht_col=..., sample_sfrht_col=..., sam
 | File | What |
 |---|---|
 | `bench_baseline.py` | the unfused path: dSReLU kernel (BF16 activation out) + TE colwise RHT NVFP4 quant; prints the software environment |
-| `bench_fused.py` | unfused vs fused through the class API (`--rht-amax` adds the exact post-RHT amax of dH1; `--profile` brackets one launch for ncu) |
-| `bench_steady.py` | steady-state interleaved A/B of every candidate with NVML clock / power (what matters on power-capped trays); `--rht-amax` adds the exact-amax variant |
+| `bench_fused.py` | unfused vs fused through the class API (`--rht-sign-mask 0xD7E8 --per-expert-norm`: TE's configuration; `--rht-amax` adds the exact post-RHT amax of dH1 and TE's own pass for it; `--profile` brackets one launch for ncu) |
+| `bench_steady.py` | steady-state interleaved A/B of every candidate with NVML clock / power (what matters on power-capped trays); same flags |
 | `bench_overlap.py` | both paths while an NCCL all-to-all runs (torchrun, 4 GPUs), sweeping `use_dynamic_sched` and `CUDNNFE_CLUSTER_OVERLAP_MARGIN` |
-| `real_expert_m.json` | per-expert token counts of the 8 local experts of a rank, taken from a real MoE routing trace (see below) |
+| `synthetic_expert_m.json` | synthetic per-expert token counts of 8 local experts (seeded, not measured routing data; see below) |
 
 Run from the repository root with a CuTeDSL-capable GPU environment (SM100/SM103; the TE baselines need `transformer_engine`):
 
 ```bash
+TE_CFG="--rht-sign-mask 0xD7E8 --per-expert-norm"
 python benchmark/nvfp4_colquant/bench_baseline.py --vectors median_total               # the unfused path (--skip-te: the dSReLU kernel alone)
-python benchmark/nvfp4_colquant/bench_fused.py --vectors median_total,max_total        # add --rht-amax for the exact amax
-python benchmark/nvfp4_colquant/bench_steady.py --vectors median_total --out steady.json
-torchrun --nproc_per_node=4 benchmark/nvfp4_colquant/bench_overlap.py --vector median_total
+python benchmark/nvfp4_colquant/bench_fused.py --vectors median_total,max_total --rht-amax $TE_CFG
+python benchmark/nvfp4_colquant/bench_steady.py --vectors median_total --rht-amax $TE_CFG --out steady.json
+torchrun --nproc_per_node=4 benchmark/nvfp4_colquant/bench_overlap.py --vector median_total --rht-sign-mask 0xD7E8
 ```
 
 Shapes: 8 experts per rank, `moe_act` width N = 10240, FC2 output K = 3072 (`M x 10240 x 3072`), `activation_func_tanh_clamp_scale = 16`.
-The per-expert M are **not** uniform. `real_expert_m.json` holds representative vectors of the observed rank loads (rank totals
-49.5k-114.5k rows, per-expert 9-34.7k, median 10 k; the balanced 8 x 10240 case is `uniform_mean`).
+The per-expert M are **not** uniform. The vectors of `synthetic_expert_m.json` are synthetic per-expert token counts: seeded Dirichlet
+splits of round totals, with the skew of MoE routing. They are not measured routing data. The tables below use `bench_fused.py`'s five
+default vectors; the file also holds `p25_total`, `p75_total` and `tiny_expert` (one expert with 16 tokens), which can be passed to `--vectors`.
+
+| Vector | M_e (8 experts) | Σ M_e |
+|---|---|---:|
+| `min_total` | 5542, 4520, 4694, 6295, 4410, 14550, 4673, 4468 | 49,152 |
+| `uniform_mean` | 10240 × 8 | 81,920 |
+| `median_total` | 9573, 11192, 14756, 6746, 13195, 9916, 7655, 8887 | 81,920 |
+| `most_skewed` | 9089, 10742, 5847, 8896, 34322, 12656, 11965, 4787 | 98,304 |
+| `max_total` | 12540, 25341, 7822, 18995, 7889, 10868, 6546, 24687 | 114,688 |
 
 ## Method
 
-CUDA-event timing, 10 warm-up launches, median of 50, class API (so no wrapper allocation in the timed region), GB300 (152 SMs), one
-GPU. The BF16 activation is written to gmem in the unfused case and not at all in the fused one. The TE call quantizes the whole
-padded activation as one tensor (not per expert) and, as configured, also computes the post-RHT amax (`with_post_rht_amax=True`).
-The table below uses stock TE 2.21.0 with its flat `NVFP4Quantizer` call; the next subsection repeats the baseline with NVIDIA/TransformerEngine
-PR #3740 applied and with TE's grouped (per-expert) quantizer.
+*Burst*: CUDA-event timing, 10 warm-up launches, median of 50, class API (so no wrapper allocation in the timed region), one GPU; every
+candidate of a vector is measured in the same process. *Steady state*: `bench_steady.py` runs every candidate back to back for 2 s, in
+three interleaved rounds, and samples the SM clock and board power through NVML.
 
-Environment of the numbers up to the "Second stack" section: GB300, CuTeDSL 4.8.0 (cu13 flavor, CUDA 13.4 compiler), torch 2.14.0a0
-(CUDA 13.4), TE 2.21.0, cuDNN backend 9.26.0, this checkout's Python overlaid on FE binding 1.29.1. The second stack (TE 2.20.0.dev0, torch
-2.13.0a0, cuDNN backend 9.24, CUDA 13.3 toolchain) is measured in its own section below.
+The fused kernel runs in TransformerEngine's NVFP4 configuration: `rht_sign_mask=0xD7E8`, the random sign mask of TE's default
+`NVFP4Quantizer` (which the TE baselines below also use, so both paths compute the same transform), and one global encode scale per expert
+(`2688 / (4 * amax)` of each expert's activation; the values change which codes are written, not the work). The BF16 activation is written
+to gmem in the unfused case and not at all in the fused one. TE's flat quantizer quantizes the whole padded activation as one tensor, its
+grouped quantizer (`tex.group_quantize`) every expert on its own, as a training stack does; both also compute the post-RHT amax
+(`with_post_rht_amax=True`).
+
+Stack: one GB300 tray (152 SMs per GPU, 1400 W power cap, 2070 MHz maximum SM clock), driver 580.167.08, torch 2.13.0a0 (CUDA 13.3),
+stock TE 2.20.0.dev0, cuDNN backend 9.24, public CuTeDSL 4.8.0 wheels (cu13 flavor, CUDA 13.4 compiler) in front of the stack's own
+CuTeDSL build, and this checkout's `python/cudnn` over the FE 1.33.0 native module.
 
 ## Results
 
-### Fused vs unfused (no overlap), ms
+### Fused vs unfused, burst, ms
 
-| vector | padded rows | (a) dSReLU, BF16 act | (b) TE col quant | (c) unfused = a + b | (d) fused | (c)/(d) | saved |
+(b) = TE's flat quantizer, (b') = TE's grouped per-expert quantizer.
+
+| vector | (a) dSReLU, BF16 act | (b) TE flat | (c) = a + b | (b') TE grouped | (c') = a + b' | (d) fused | (c)/(d) | (c')/(d) | saved vs (c) / (c') |
+|---|---|---|---|---|---|---|---|---|---|
+| uniform 8 x 10240 | 1.379 | 0.628 | 2.007 | 0.782 | 2.162 | 1.336 | 1.50x | 1.62x | 0.67 / 0.83 |
+| median total | 1.383 | 0.624 | 2.006 | 0.767 | 2.150 | 1.338 | 1.50x | 1.61x | 0.67 / 0.81 |
+| most skewed | 1.652 | 0.741 | 2.393 | 0.912 | 2.564 | 1.611 | 1.49x | 1.59x | 0.78 / 0.95 |
+| max total | 1.931 | 0.844 | 2.775 | 1.048 | 2.979 | 1.902 | 1.46x | 1.57x | 0.87 / 1.08 |
+| min total | 0.858 | 0.418 | 1.277 | 0.512 | 1.371 | 0.834 | 1.53x | 1.64x | 0.44 / 0.54 |
+
+`d_row` (dH1) is bit-identical to the unfused kernel's on every vector, with and without the exact amax below. The fused kernel takes
+0.97-0.99x the time of the dSReLU kernel alone: the quantization is hidden behind the GEMM and the BF16 activation is no longer written.
+Run-to-run noise is about 1.5 %.
+
+The TE configuration costs nothing measurable. The same GPU with the plain transform and one repeated encode scale (`--skip-te`, no
+flags) gave 1.345 ms (median total) and 1.859 ms (max total) for (d), against 1.338 and 1.902 ms above, i.e. -0.5 % and +2.3 %, inside
+the spread of the individual launches (1.84-1.92 ms on the max-total vector). The mask resolves into negations at trace time, and the
+per-expert scale is one more load per tile.
+
+### The post-RHT amax of dH1
+
+TE quantizes dH1 (the FC1 output gradient) rowwise for the FC1 dgrad and colwise with the RHT for the FC1 wgrad, which needs the
+per-expert pre-RHT and post-RHT amax of dH1. The pre-RHT amax is `amax_tensor`, which the kernel always writes. The post-RHT amax can
+come three ways, ms:
+
+| vector | (d) fused, 4x bound from `amax_tensor` (free) | (e) fused, exact amax in-kernel | (e) - (d) | (f) TE's amax pass of dH1 | (d) + (f) | (d) + (f) - (e) | bound / exact |
 |---|---|---|---|---|---|---|---|
-| uniform 8 x 10240 | 81920 | 1.322 | 0.596 | 1.918 | 1.319 | 1.45x | 0.599 |
-| median total | 83456 | 1.335 | 0.608 | 1.943 | 1.326 | 1.47x | 0.617 |
-| most skewed (34.7k on one expert) | 101376 | 1.614 | 0.725 | 2.339 | 1.623 | 1.44x | 0.716 |
-| max total | 115712 | 1.828 | 0.818 | 2.646 | 1.859 | 1.42x | 0.788 |
-| min total | 50176 | 0.817 | 0.390 | 1.206 | 0.808 | 1.49x | 0.398 |
+| uniform 8 x 10240 | 1.336 | 1.508 | +0.172 (13 %) | 0.242 | 1.578 | 0.070 | 6.6-7.0 |
+| median total | 1.338 | 1.495 | +0.157 (12 %) | 0.244 | 1.583 | 0.088 | 6.0-7.9 |
+| most skewed | 1.611 | 1.793 | +0.181 (11 %) | 0.289 | 1.901 | 0.108 | 6.3-7.4 |
+| max total | 1.902 | 2.081 | +0.179 (9 %) | 0.335 | 2.237 | 0.156 | 6.3-7.3 |
+| min total | 0.834 | 0.935 | +0.101 (12 %) | 0.155 | 0.989 | 0.053 | 5.9-7.0 |
 
-`d_row` (dH1) is bit-identical with and without the fusion on every vector. The fused kernel costs the same as the dSReLU kernel alone:
-the col quant is hidden. Run-to-run noise is about 1.5 %. The TE kernel moves 3.4-3.5 GB at 5.6-5.8 TB/s, i.e. it is memory bound as expected.
+- (e) is `generate_rht_amax` (`--rht-amax`): four more warps transform each dH1 subtile a second time and reduce it to the per-expert
+  maximum. It costs 9-13 % of the fused kernel.
+- (f) is the device time of TE's amax kernels (`GraphSafeGroupHadamardAmaxTmaKernel` plus the zeroing of its outputs) inside TE's grouped
+  quantization of dH1 (rowwise + colwise RHT), read from the PyTorch profiler: this TE has no standalone entry for that pass (newer TE has
+  `tex.nvfp4_group_hadamard_amax`, which `bench_fused.py` times directly when present). The kernel computes the pre- and post-RHT amax
+  in one read of dH1. With (e) the TE side can skip it, so (e) is 0.05-0.16 ms faster than (d) followed by (f).
+- Counting that pass on the unfused side, the exact-amax fused kernel is 1.49-1.53x the flat and 1.59-1.63x the grouped unfused path,
+  i.e. ((c) + (f)) / (e) and ((c') + (f)) / (e).
+- The free alternative is the bound `4 * (1 + 2**-8) ** 2 * amax_tensor`, which held on every expert. On these random inputs it is
+  5.9-7.9 times the exact value. A global scale that much too large divides every block scale of dH1's colwise quantization by the same
+  factor (about 2.6-3 binades): blocks whose scale then falls below E4M3's normal range lose precision. Whether that matters for training
+  is a convergence question these random inputs cannot answer.
 
-(d) above does **not** include the exact post-RHT amax of dH1 (the 4x bound is free); see the section after next.
+### Steady state
 
-### The unfused baseline with TE PR #3740 ("Optimize NVFP4 RHT cast-fusion kernels") and TE's grouped quantizer
+`bench_steady.py`, same configuration (`--rht-amax`, TE flags), mean of three interleaved 2 s rounds, ms:
 
-PR #3740 (head 6e8a54b9) touches only the Hadamard cast-fusion kernels. Its diff applies cleanly to the TE of this stack (none of the five
-files changed on main in between), so only `libtransformer_engine.so` was rebuilt (CUDA 13.4, archs 100/100a/103a; it exports the same 328
-`nvte_*` symbols as the stock library) and swapped in through a copy of the `transformer_engine` package on `PYTHONPATH`. The PR's own
-quantize test file passes completely with it (592 tests; on the stock library its new `test_grouped_rowwise_equal_splits_without_first_dims`
-is the first failure with `-x`, which also shows the swap took effect).
+| | median total | max total | min total |
+|---|---|---|---|
+| (a) dSReLU | 1.410 | 1.970 | 0.861 |
+| (b) TE flat | 0.560 | 0.773 | 0.348 |
+| (c) = a then b in one loop | 1.942 | 2.701 | 1.194 |
+| (b') TE grouped | 0.710 | 0.981 | 0.446 |
+| (c') = a then b' | 2.070 | 2.872 | 1.282 |
+| (d) fused | 1.389 | 1.942 | 0.855 |
+| (e) fused, exact post-RHT amax | 1.542 | 2.155 | 0.944 |
+| (c)/(d) | 1.40x | 1.39x | 1.40x |
+| (c')/(d) | 1.49x | 1.48x | 1.50x |
+| time saved vs (c) / (c') | 0.55 / 0.68 | 0.76 / 0.93 | 0.34 / 0.43 |
+| cost of the exact amax, (e) - (d) | +0.15 (11 %) | +0.21 (11 %) | +0.09 (11 %) |
 
-TE colwise RHT NVFP4 quantization of the activation, ms (the post-RHT amax is included):
+The dSReLU kernel, the fused kernel and the exact-amax variant run at the 1400 W cap for 100 % of the samples, at 1.93-1.99 GHz (93-96 % of
+the maximum) and 1.36-1.38 kW; the TE quantizers are memory bound and stay below the cap (2.07 GHz, 1.0-1.24 kW). The fused kernel draws
+more power per cycle than the dSReLU kernel (1.94 against 1.98 GHz under the same cap) and is still 0.7-1.5 % faster in time; in
+clock-independent terms (ms x MHz) it needs 2.69 Mcycles against 2.80 on the median vector (-3.8 %; -3.8 % max, -2.6 % min). The
+steady-state speedups (1.39-1.40x / 1.48-1.50x) are below the burst ones (1.46-1.53x / 1.57-1.64x) mainly because a back-to-back TE
+quantizer amortizes its launch gap (0.560 ms against 0.624 ms in the burst on the median vector). The exact amax costs 11 % here, in line
+with the 9-13 % of the burst.
 
-| vector | flat `quantizer(act)`, stock | flat, PR #3740 | grouped per expert, stock | grouped per expert, PR #3740 |
-|---|---|---|---|---|
-| uniform 8 x 10240 | 0.599 | 0.600 | 0.759 | 0.592 |
-| median total | 0.606 | 0.611 | 0.770 | 0.605 |
-| most skewed | 0.723 | 0.725 | 0.916 | 0.726 |
-| max total | 0.820 | 0.823 | 1.033 | 0.814 |
+### NCCL overlap
 
-The PR does not change the flat path and makes the grouped path about 21 % faster, to the flat path's time. The flat-path baseline used throughout
-this README therefore equals the PR's grouped quantizer, and the fused kernel's advantage is unchanged against it: 1.44-1.46x (saves 0.59-0.82 ms).
-Against the unpatched grouped quantizer, which is what an unpatched stack would run, it is 1.56-1.58x (saves 0.76-1.02 ms).
+4 GPUs of one tray, an all-to-all of 250 / 500 MB per rank from a side thread, median-total vector, flat TE quantizer in the unfused arm,
+`--rht-sign-mask 0xD7E8` with one shared encode scale (the scale values do not change the work, see above). Median over ranks of the per-rank
+median, ms until the kernel(s) finish:
 
-### Post-RHT amax of dH1
+| scheduler | margin (2-SM clusters removed) | fused 250 MB | unfused 250 MB | fused 500 MB | unfused 500 MB |
+|---|---|---|---|---|---|
+| static | 0 | 1.831 | 2.534 | 2.306 | 3.017 |
+| static | 16 | 1.758 | 2.381 | 1.769 | 2.416 |
+| dynamic | 0 | 1.486 | 2.117 | 1.579 | 2.228 |
+| dynamic | 16 | 1.744 | 2.393 | 1.768 | 2.416 |
 
-The global scale of dH1's own colwise quantization needs the post-RHT amax of dH1 (`generate_rht_amax` / `sample_rht_amax`). Two ways:
+`use_dynamic_sched` at margin 0 is best for both arms; a margin of 16 helps the static scheduler (0.07-0.15 ms at 250 MB, 0.54-0.60 ms at
+500 MB) and costs the dynamic one 0.19-0.28 ms; the fused kernel stays 0.62-0.71 ms ahead in every cell. The 4 GPUs of a tray share one
+NVLink domain, so this does not model the SM budget of a real expert-parallel dispatcher (for example HybridEP).
 
-| (class API, no overlap, ms) | median total | max total |
-|---|---|---|
-| dSReLU kernel alone | 1.339 | 1.851 |
-| fused, `4 * amax_tensor` as the bound (free, a looser scale) | 1.324 | 1.832 |
-| fused, exact amax in the RHT warps | 1.666 | 2.287 |
-| fused, exact amax in four dedicated amax warps (what ships, 512 threads) | 1.627 | 2.235 |
+## Earlier measurements
 
-Here and below, "the 4x bound" is an estimate, not a strict bound: the kernel transforms the BF16-rounded activation and rounds the result through BF16
-again, so the exact post-RHT amax can exceed `4 * amax_tensor` by up to 0.8 % (`(1 + 2**-8) ** 2 - 1`; scale by `(1 + 2**-8) ** 2` where a
-strict bound is needed).
-
-The exact value is a second 16-token transform per subtile (about 300 more instructions and 16 more shared loads per thread, which have a 2-way
-bank conflict). Moving it to its own warps recovered only 3 %, so it is bound by issue slots / shared-memory bandwidth, not by one warp's latency.
-It costs 0.29-0.38 ms (22-27 %). The unfused flow needs a separate pass over dH1 for the same number, which I did not measure (one read of
-1.7 GB, roughly 0.3 ms), so exact-amax fused is about 1.35x the unfused path and the 4x-bound variant 1.45x. Not tried: a tensor-core
-16 x 16 Hadamard for the amax, and a conflict-free layout for the colwise shared-memory reads (it would help the quantization warps too).
+Measured before the switch to synthetic token counts, on unpublished vectors with the same names and similar totals, and on the tree
+before the sign mask, the per-expert encode scales and the rebase onto `develop`. They explain the design and are not repeated above.
 
 ### ncu (median-total vector, GB300)
 
@@ -122,125 +176,39 @@ The fused design therefore does not add the work to the act warps: four more war
 already stage in shared memory and quantize it, and also issue the dH1 TMA stores, so the act warps never wait on them. The RHT warps issue
 ~22 % of the time and wait on the act warps ~44 %, i.e. they are not the bottleneck; the SM sub-partitions' issue slots go from 28 % to 55 % busy.
 
-### NCCL overlap (4 GPUs, all-to-all of 250 / 500 MB per rank, median-total vector), ms until the kernel(s) finish
+The exact post-RHT amax is a second 16-token transform per subtile (about 300 more instructions and 16 more shared loads per thread, which have a
+2-way bank conflict). Computed in the RHT warps it was 2-3 % slower than in the four dedicated amax warps that ship, so it is bound by issue
+slots / shared-memory bandwidth, not by one warp's latency. Not tried: a tensor-core 16 x 16 Hadamard for the amax, and a conflict-free layout for the
+colwise shared-memory reads (it would help the quantization warps too).
 
-| scheduler | margin (2-SM clusters removed) | fused 250 MB | unfused 250 MB | fused 500 MB | unfused 500 MB |
-|---|---|---|---|---|---|
-| static | 0 | 1.837 | 2.487 | 2.297 | 2.977 |
-| static | 16 | 1.741 | 2.353 | 1.757 | 2.391 |
-| dynamic | 0 | 1.489 | 2.078 | 1.577 | 2.193 |
-| dynamic | 16 | 1.752 | 2.334 | 1.767 | 2.364 |
+### The unfused baseline with TE PR #3740 ("Optimize NVFP4 RHT cast-fusion kernels")
 
-(without communication: fused 1.32, unfused 1.94). Dynamic scheduling at margin 0 is best; among static configurations only a large margin
-helps. The all-to-all always finished before the kernels did (combined = kernel time + ~3 us), so the kernel slowdown is SM contention, and
-the fused kernel stays ~0.6 ms ahead in every cell. The payload sizes are my choice (80 k routed tokens x 3072 latent x BF16 = 500 MB is the
-realistic upper end); a real expert-parallel dispatcher (for example HybridEP) runs its own SM budget, so the margin that matters there should
-be re-swept in the real stack.
+On TE 2.21 (CUDA 13.4), with only `libtransformer_engine.so` rebuilt from NVIDIA/TransformerEngine PR #3740 (head 6e8a54b9), TE colwise RHT
+NVFP4 quantization of the activation, ms (the post-RHT amax is included):
+
+| vector | flat `quantizer(act)`, stock | flat, PR #3740 | grouped per expert, stock | grouped per expert, PR #3740 |
+|---|---|---|---|---|
+| uniform 8 x 10240 | 0.599 | 0.600 | 0.759 | 0.592 |
+| median total | 0.606 | 0.611 | 0.770 | 0.605 |
+| most skewed | 0.723 | 0.725 | 0.916 | 0.726 |
+| max total | 0.820 | 0.823 | 1.033 | 0.814 |
+
+The PR does not change the flat path and makes the grouped path about 21 % faster, to the flat path's time. With it, the fused kernel's
+advantage over the grouped quantizer becomes the one over the flat quantizer, the (c)/(d) column above. The PR does not apply to TE 2.20
+(the stack above): a 3-way merge conflicts in 3 of its 4 kernel files, because TE 2.20 lacks the null-amax handling and the thread layout
+the PR builds on.
 
 ### CuTeDSL version / compiler flavor (python/cudnn/AGENTS.md Rule 7)
 
-The 7 layout / amax / wrapper tests pass cold (empty JIT caches, separate processes) on DSL 4.8.0 and 4.8.1, each with the cu12 (CUDA 12.9) and
-cu13 (CUDA 13.4) compilers. The fused kernel takes 1.33-1.34 ms (median total) / 1.61-1.64 ms (most skewed) in every flavor; the unfused dSReLU
-kernel the same within 0.5 %. The kernel stack needs DSL >= 4.8.0 (4.6.0 cannot import it at all: `FastDivmodDivisorV2`).
-
-### Second stack (GB300 trays at a 1400 W power cap)
-
-The same measurements on a second software stack: GB300 tray (1400 W cap, 2070 MHz max SM clock), CUDA 13.3 toolchain (ptxas 13.3), torch
-2.13.0a0, **stock TE 2.20.0.dev0** (it has `tex.group_quantize`), cuDNN backend 9.24. The stack's own FE (1.28.0) has none of these kernels, so
-this checkout's `python/cudnn` is laid over the FE 1.33.0 native module on `PYTHONPATH`. The numbers below were measured with the stack's
-bundled CuTeDSL build; the correctness tests were also run with the public 4.8.0 wheels in front of it.
-
-This section was re-measured on the final tree, after the rebase onto the current `develop`. Everything above it (the first stack, TE PR #3740, the amax
-and ncu tables, the DSL-flavor matrix) was measured earlier, on the tree before that rebase, and can differ from this section by a few percent. The
-kernel file at the end of that work differs from the final one only in two `set_name_prefix` calls and an `Int32` cast.
-
-*Correctness.* The 8 tests of `test_grouped_gemm_dsrelu_rht_col.py` and the 7 of `test_grouped_gemm_dsrelu_rht_col_determinism.py` (replay, neighbor
-isolation, warm stress) pass with public 4.8.0 in front of the stack (15 passed). With the bundled DSL 13 pass and the 2 warm-stress tests skip, because
-their positive control cannot be built there. Of the first file, seven tests check the
-layout, scales, amax and wrapper behaviour. The eighth, `test_dsrelu_fused_rht_col_feeds_wgrad`, hands the fused buffers to
-`grouped_gemm_wgrad_wrapper_sm100(input_order="tensor_ragged")` as its B operand (data viewed as the K-major `(tokens, N)` operand, scales as
-`sfb_tensor`, global decode scale `1 / rht_norm_const`), and the resulting dW is **bit-identical** to an independent decode of the same buffers
-followed by a float32 product (max |dW - ref| = 0, max |dW| = 260). Against the unquantized post-RHT activation dW has the expected NVFP4 error
-(relative Frobenius 0.093). Operand A (the FC2 output gradient in a real pipeline) is a random NVFP4 tensor in that test. The test is RED on three
-mis-fed variants (scale buffer shifted by one 512-byte atom, data shifted by one byte, global decode scale doubled).
-
-*Burst timing* (event timing as in Method; (b) = TE's flat quantizer, (b') = TE's grouped per-expert quantizer), ms. The dH1 output is
-bit-identical to the unfused kernel's on every vector:
-
-| vector | padded rows | (a) dSReLU | (b) TE flat | (c) = a + b | (b') TE grouped | (c') = a + b' | (d) fused | (c)/(d) | (c')/(d) |
-|---|---|---|---|---|---|---|---|---|---|
-| uniform 8 x 10240 | 81920 | 1.381 | 0.606 | 1.987 | 0.760 | 2.141 | 1.320 | 1.50x | 1.62x |
-| median total | 83456 | 1.400 | 0.614 | 2.014 | 0.768 | 2.167 | 1.324 | 1.52x | 1.64x |
-| most skewed | 101376 | 1.693 | 0.730 | 2.424 | 0.910 | 2.604 | 1.619 | 1.50x | 1.61x |
-| max total | 115712 | 1.922 | 0.824 | 2.746 | 1.028 | 2.949 | 1.838 | 1.49x | 1.60x |
-| min total | 50176 | 0.860 | 0.400 | 1.260 | 0.493 | 1.353 | 0.815 | 1.55x | 1.66x |
-
-Stock TE 2.20's flat quantizer is as fast as 2.21's and its grouped quantizer as slow (0.77 ms vs 0.76 ms on the median vector), so TE 2.20's grouped
-path is the slower baseline that PR #3740 speeds up on newer TE. In this run the fused kernel takes 0.95-0.96x the time of the dSReLU kernel alone (it
-does not write the BF16 activation), where the same measurement before the rebase, on another tray, gave 1.00x (dSReLU alone 1.345 ms against 1.400 ms
-here on the median vector; I did not isolate the cause). The speedups here are therefore about 0.05x above the earlier second-stack ones
-(1.44-1.47x flat, 1.54-1.59x grouped) and the first stack's (1.42-1.49x). The steady-state table below compares in clock-independent terms.
-
-With the exact post-RHT amax of dH1 (`bench_fused.py --rht-amax`, same method, another tray), median / max / min total: dSReLU alone 1.402 / 1.931 /
-0.862 ms, TE flat quantizer 0.622 / 0.832 / 0.402, unfused 2.024 / 2.764 / 1.264, fused with the exact amax 1.465 / 2.009 / 0.899 (1.04x of the dSReLU
-time), i.e. 1.38x / 1.38x / 1.41x against the flat quantizer and 1.48x / 1.48x / 1.51x against the grouped one. The 4x bound stays free.
-
-*The unfused kernel is unchanged by this change.* On one node, interleaved three times (`bench_baseline.py --skip-te`, wrapper API, so the absolute
-times include its allocations): the base commit's kernel and API against this branch with the fused mode off give 1.483 / 1.477 ms (median total, mean of
-three medians) and 1.999 / 1.999 ms (max total), with identical dH1 fingerprints. The shift of the dSReLU baseline against the pre-rebase run above is
-therefore not caused by this change.
-
-*Steady state* (`bench_steady.py`: every candidate runs back to back for 2 s, three interleaved rounds, mean; NVML clock and power), ms:
-
-| | median total | max total | min total |
-|---|---|---|---|
-| (a) dSReLU | 1.403 | 1.946 | 0.846 |
-| (b) TE flat | 0.557 | 0.765 | 0.344 |
-| (c) = a then b in one loop | 1.933 | 2.670 | 1.179 |
-| (b') TE grouped | 0.715 | 0.973 | 0.444 |
-| (c') = a then b' | 2.092 | 2.880 | 1.281 |
-| (d) fused | 1.358 | 1.877 | 0.819 |
-| (d) + exact post-RHT amax of dH1 | 1.489 | 2.060 | 0.902 |
-| (c)/(d) | 1.42x | 1.42x | 1.44x |
-| (c')/(d) | 1.54x | 1.53x | 1.56x |
-| time saved vs (c) / (c') | 0.57 / 0.73 | 0.79 / 1.00 | 0.36 / 0.46 |
-| cost of the exact amax | +0.13 (10 %) | +0.18 (10 %) | +0.08 (10 %) |
-
-The dSReLU kernel, the fused kernel and the exact-amax variant run at the 1400 W cap for 100 % of the samples, at 1.97-2.03 GHz (95-98 % of the
-maximum) and 1.36-1.37 kW; the TE quantizers are memory bound and do not reach the cap (2.07 GHz, 0.9-1.1 kW). The work per call in
-clock-independent terms (ms x MHz) is 2.673 Mcycles fused vs 2.832 for the dSReLU kernel alone on the median vector (-5.6 %): the quantization costs
-no cycles under the cap, and the fused kernel is 3-5 % faster in time than the BF16-writing kernel it extends. A likely reason is its two D stages (the
-act warps do not wait for a TMA store), which the ncu section above measured as an 8 % win for the unfused kernel; I did not isolate it. NVFP4 is far
-less power-hungry than BF16 GEMMs of this size, so the cap only costs about 2-5 % of the clock here. The steady-state speedup (1.42-1.44x / 1.53-1.56x) is below the burst one
-(1.49-1.55x / 1.60-1.66x) because a back-to-back TE quantizer amortizes its launch gap (0.557 ms against 0.614 ms in the burst); the saved time is
-0.4-1.0 ms per call. A first steady-state run on another tray gave dSReLU 1.435 ms and fused 1.368 ms on the median vector (1.43x / 1.53x), so
-trays differ by a few percent in the absolute times and by 0.01x in the ratios. The exact amax costs 10 % on top of the fused kernel here (15 % in an earlier
-steady-state run of this stack, 22-27 % in the first stack's burst numbers), i.e. the "free" 4x bound remains the cheaper switch.
-
-*NCCL overlap* (4 GPUs of one tray, all-to-all of 250 / 500 MB per rank from a side thread, median-total vector, flat TE quantizer in the
-unfused arm), ms until the kernel(s) finish:
-
-| scheduler | margin | fused 250 MB | unfused 250 MB | fused 500 MB | unfused 500 MB |
-|---|---|---|---|---|---|
-| static | 0 | 1.837 | 2.532 | 2.292 | 3.026 |
-| static | 16 | 1.726 | 2.420 | 1.751 | 2.455 |
-| dynamic | 0 | 1.471 | 2.130 | 1.565 | 2.236 |
-| dynamic | 16 | 1.717 | 2.405 | 1.740 | 2.429 |
-
-The same picture as on the first stack: `use_dynamic_sched` at margin 0 is best for both arms; a margin of 16 helps the static scheduler (0.11 ms at
-250 MB, 0.54-0.57 ms at 500 MB) and costs the dynamic one 0.2-0.3 ms; and the fused kernel stays 0.66-0.73 ms ahead in every cell. The 4 GPUs of a
-tray share one NVLink domain, so this does not model the SM budget of a real expert-parallel dispatcher (for example HybridEP) either.
-
-*TE PR #3740 on TE 2.20.0.dev0.* It does not apply: the PR is built on a TE main from December, TE 2.20.0.dev0 (October) lacks the null-amax
-handling and the thread layout of that main, and a 3-way merge of the PR onto it conflicts in 3 of the 4 kernel files (4 hunks in
-`*_row_cast_col_hadamard_transform_cast_fusion.cu`). Backporting it means reworking the warp-group layout of those kernels, which is TE's job. The
-baseline above is therefore stock TE 2.20; the first stack shows what the PR gives on a newer TE.
+The layout / amax / wrapper tests passed cold (empty JIT caches, separate processes) on DSL 4.8.0 and 4.8.1, each with the cu12 (CUDA 12.9) and
+cu13 (CUDA 13.4) compilers. The fused kernel took 1.33-1.34 ms on the median-total vector in every flavor, and the unfused dSReLU kernel the
+same time within 0.5 %. The kernel stack needs DSL >= 4.8.0 (4.6.0 cannot import it at all: `FastDivmodDivisorV2`).
 
 ## Not covered
 
-* An earlier attempt that adds the quantization to the existing act warps was not measured. The analysis above predicts that it does not pay (it
-  lengthens a latency-bound critical path).
+* SM100 (B200) and SM107 timings; the numbers above are GB300 (SM103) only.
 * MXFP8: the fusion is the NVFP4 colwise RHT quantization and has no MXFP8 counterpart here.
-* An end-to-end training step (MCore + TE calling the fused kernel and the wgrad GEMM): the wgrad consumption is tested at the kernel level only
-  (above), and operand A of that test is random NVFP4 data.
-* TE PR #3740 on TE 2.20 (does not apply, see above).
+* An end-to-end training step (MCore + TE calling the fused kernel and the wgrad GEMM), and with it the convergence effect of the 4x bound.
+  The wgrad consumption is tested at the kernel level (`test_dsrelu_fused_rht_col_feeds_wgrad`), with a random NVFP4 operand A.
+* An earlier design that adds the quantization to the existing act warps was not measured; the ncu analysis predicts that it does not pay (it
+  lengthens a latency-bound critical path).

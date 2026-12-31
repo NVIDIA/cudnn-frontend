@@ -340,11 +340,12 @@ is validated against a torch reference of the transform and the NVFP4 quantizati
 (`test/python/gemm/cutedsl/test_grouped_gemm_dsrelu_rht_col.py`).
 
 ```python
-norm_const = (2688.0 / post_rht_amax).reshape(1)          # float32, device tensor; amax saved by the forward pass
+norm_const = 2688.0 / post_rht_amax                       # (l,) float32 device tensor, one per expert; amax from the forward pass
 result = grouped_gemm_dsrelu_wrapper_sm100(
     ...,                                                   # as above, NVFP4 A/B (E4M3 scales, sf_vec_size=16), d_dtype=bfloat16
     tanh_clamp_scale=16.0,
     rht_norm_const_tensor=norm_const,                      # turns the fusion on
+    rht_sign_mask=0xD7E8,                                  # the random sign mask the other wgrad operand used (TE's default)
     generate_rht_amax=True,                                # optional: post-RHT amax of d_row per expert
 )
 result["rht_col_tensor"]      # (valid_m * n // 2,) float4_e2m1fn_x2, per expert [n][tokens], tokens contiguous
@@ -362,26 +363,34 @@ grouped_gemm_wgrad_wrapper_sm100(
     a_tensor=..., sfa_tensor=..., global_scale_a=...,       # the other NVFP4 operand, expert-ragged (e.g. the FC2 output gradient)
     b_tensor=result["rht_col_tensor"].view(n, tokens // 2).permute(1, 0),   # K-major (tokens, n)
     sfb_tensor=result["sfrht_col_tensor"].view(n, tokens // 16),
-    global_scale_b=(1.0 / norm_const).repeat(l),            # the global decode scale, one float32 entry per expert
+    global_scale_b=1.0 / norm_const,                        # the global decode scale, one float32 entry per expert
     offsets_tensor=padded_offsets, input_order="tensor_ragged", sf_vec_size=16, ...,
 )
 ```
 
 `test_dsrelu_fused_rht_col_feeds_wgrad` runs exactly this and checks the weight gradient against an independent decode of the same buffers.
 
-Class API: pass `sample_rht_col`, `sample_sfrht_col`, `sample_rht_norm_const` (and optionally `sample_rht_amax`) to the constructor and
-`rht_col_tensor`, `sfrht_col_tensor`, `rht_norm_const_tensor` (and `rht_amax_tensor`) to `execute()`. All three of the first group are
-required together; do not pass `sample_d_srelu` with them. The kernel stores to the two flat buffers through raw addresses, so `execute()`
+Class API: pass `sample_rht_col`, `sample_sfrht_col`, `sample_rht_norm_const` (and optionally `sample_rht_amax` and `rht_sign_mask`) to the
+constructor and `rht_col_tensor`, `sfrht_col_tensor`, `rht_norm_const_tensor` (and `rht_amax_tensor`) to `execute()`. All three of the first
+group are required together; do not pass `sample_d_srelu` with them. The kernel stores to the two flat buffers through raw addresses, so `execute()`
 checks them against that call's own `valid_m` and `n` before every launch (the compiled kernel keeps both symbolic): `rht_col_tensor`
-must hold at least `valid_m * n // 2` bytes, `sfrht_col_tensor` at least `valid_m * n // 16` bytes and `rht_amax_tensor` one entry per
-expert, else `ValueError`. A buffer left over from a call with a smaller `valid_m` or `n` is therefore rejected rather than overrun; a larger
-one is fine, only its prefix is written.
+must hold at least `valid_m * n // 2` bytes, `sfrht_col_tensor` at least `valid_m * n // 16` bytes, `rht_amax_tensor` one entry per
+expert and `rht_norm_const_tensor` exactly one entry per expert, else `ValueError`. A buffer left over from a call with a
+smaller `valid_m` or `n` is therefore rejected rather than overrun; a larger one is fine, only its prefix is written.
 
-- `rht_norm_const_tensor` is read on the device, so no host synchronization is needed. Per-expert token counts are the padded ones
-  (`m_aligned == 256`); padded rows are processed like any other row.
+- The weight gradient is only correct when both of its operands went through the same transform, `(Q dY)^T (Q X) = dY^T X`. The
+  transform here is `H16 · diag(s)`: bit `i` of `rht_sign_mask` negates token `i` of every 16-token block before the Hadamard transform,
+  the convention of `rht_sign_mask` in [`grouped_gemm_glu_hadamard`](grouped_gemm_glu_hadamard.md) and of TE's `NVFP4Quantizer`
+  (`0xD7E8` by default there). Pass the mask the other operand was quantized with: a mismatch raises no error and gives a wrong weight
+  gradient. The default `0` is the plain transform. `rht_amax_tensor` uses the same mask.
+- `rht_norm_const_tensor` is the global encode scale `2688 / post-RHT amax`, `(l,)` with one entry per expert (TE's grouped NVFP4
+  quantization scales every expert by its own amax; repeat one value for a scale shared by all experts). It is read on the device, so no
+  host synchronization is needed. Per-expert token counts are the padded ones (`m_aligned == 256`); padded rows are processed like any other row.
 - `rht_amax_tensor` is the exact per-expert maximum of `|RHT(d_row)|`, rounded through BF16 like the transform's output. Initialize it to
-  `-inf` (the wrapper does). It is computed by four additional warps (the kernel then launches 512 threads) and adds roughly 10-25 % to the
-  kernel's time on GB300, depending on the software stack (`benchmark/nvfp4_colquant/README.md`). If the exact value is not needed,
+  `-inf` (the wrapper does). It is computed by four additional warps (the kernel then launches 512 threads), which read the `d_row` tiles
+  through the fused mode's shared-memory hand-off (two D stages whose TMA stores the RHT warps issue), so it is only available with the
+  fusion on (`generate_rht_amax` requires `rht_norm_const_tensor`). It adds 9-13 % to the kernel's time on GB300, less than a separate
+  amax pass over `d_row` takes (`benchmark/nvfp4_colquant/README.md`). If the exact value is not needed,
   `4 * amax_tensor` (the pre-RHT amax) estimates it at no cost. It bounds the orthonormal 16-point transform of the exact values, but the
   kernel collects `amax_tensor` before the BF16 cast, transforms the BF16-rounded tile and rounds the result through BF16 again, so the exact
   maximum can exceed `4 * amax_tensor` by up to `(1 + 2**-8) ** 2 - 1` (0.8 %): sixteen equal values of 1.005 become 1.0078125 in BF16,

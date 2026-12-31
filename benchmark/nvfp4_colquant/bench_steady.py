@@ -138,7 +138,7 @@ def candidates(spec, m_list, args, stream):
     run_base()
     torch.cuda.synchronize()
     act = outputs["d_srelu_tensor"].view(tot_m, n)
-    amax_pre = act.float().abs().max().item()
+    norm = BF.encode_scales(act, list(inputs["aligned_group_m_list"]), args.per_expert_norm)
     fns = {"dsrelu": run_base}
 
     if not args.skip_te:
@@ -184,14 +184,8 @@ def candidates(spec, m_list, args, stream):
             print("TE flat quantizer unavailable:", repr(e)[:240], flush=True)
 
     def make_fused(with_amax):
-        rht = dict(
-            rht_col=torch.empty_strided((tot_m * n // 2,), (1,), dtype=torch.float4_e2m1fn_x2, device="cuda"),
-            sfrht_col=torch.empty_strided((tot_m * n // 16,), (1,), dtype=torch.float8_e4m3fn, device="cuda"),
-            norm=torch.tensor([2688.0 / (4.0 * amax_pre)], dtype=torch.float32, device="cuda"),
-        )
-        if with_amax:
-            rht["amax"] = torch.full((len(m_list), 1), float("-inf"), dtype=torch.float32, device="cuda")
-        api = BF.make_api(inputs, outputs, args.clamp_scale, rht)
+        rht = BF.rht_buffers(tot_m, n, norm, len(m_list) if with_amax else 0)
+        api = BF.make_api(inputs, outputs, args.clamp_scale, rht, rht_sign_mask=args.rht_sign_mask)
 
         def run():
             BF.run_api(api, inputs, outputs, stream, rht)
@@ -216,13 +210,16 @@ def main(argv=None):
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--skip-te", action="store_true")
     p.add_argument("--rht-amax", action="store_true", help="also time the fused kernel with the exact post-RHT amax of dH1")
+    p.add_argument("--rht-sign-mask", type=lambda x: int(x, 0), default=0, help="random sign mask of the fused RHT (0xD7E8: TE's default)")
+    p.add_argument("--per-expert-norm", action="store_true", help="one encode scale per expert from its own amax (default: one value repeated)")
     p.add_argument("--out", default=None, help="write all rounds as JSON")
     args = p.parse_args(argv)
 
     torch.manual_seed(0)
     print(f"device={torch.cuda.get_device_name()} cc={'.'.join(map(str, torch.cuda.get_device_capability()))}")
     print_env()
-    with open(os.path.join(HERE, "real_expert_m.json")) as f:
+    print(f"fused config: rht_sign_mask={args.rht_sign_mask:#06x} encode scales={'per expert' if args.per_expert_norm else 'one value repeated'}")
+    with open(os.path.join(HERE, "synthetic_expert_m.json")) as f:
         named = json.load(f)["vectors"]
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     sampler = Sampler()

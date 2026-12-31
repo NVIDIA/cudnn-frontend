@@ -23,39 +23,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "..", "test", "python"))
 
-import cudnn  # noqa: E402
-from bench_fused import build, run_api  # noqa: E402
+from bench_fused import build, make_api, rht_buffers, run_api  # noqa: E402
 from cuda.bindings import driver as cuda  # noqa: E402
-
-
-def make_api(inputs, outputs, clamp_scale, rht, dynamic):
-    kw = {}
-    if rht is not None:
-        kw = dict(sample_rht_col=rht["rht_col"], sample_sfrht_col=rht["sfrht_col"], sample_rht_norm_const=rht["norm"])
-    api = cudnn.GroupedGemmDsreluSm100(
-        sample_a=inputs["a_tensor"],
-        sample_b=inputs["b_tensor"],
-        sample_c=inputs["c_tensor"],
-        sample_d_row=outputs["d_row_tensor"],
-        sample_d_col=outputs["d_row_tensor"],
-        sample_d_srelu=None if rht is not None else outputs["d_srelu_tensor"],
-        sample_sfa=inputs["sfa_tensor"],
-        sample_sfb=inputs["sfb_tensor"],
-        sample_padded_offsets=inputs["padded_offsets_tensor"],
-        sample_alpha=inputs["alpha_tensor"],
-        sample_prob=inputs["prob_tensor"],
-        sample_dprob=outputs["dprob_tensor"],
-        sample_amax=outputs.get("amax_tensor"),
-        acc_dtype=torch.float32,
-        mma_tiler_mn=(256, 256),
-        sf_vec_size=16,
-        tanh_clamp_scale=clamp_scale,
-        use_dynamic_sched=dynamic,
-        **kw,
-    )
-    assert api.check_support()
-    api.compile()
-    return api
 
 
 def med(xs):
@@ -104,24 +73,21 @@ def main(argv=None):
     p.add_argument("--iters", type=int, default=20)
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--skip-unfused", action="store_true")
+    p.add_argument("--rht-sign-mask", type=lambda x: int(x, 0), default=0, help="random sign mask of the fused RHT (0xD7E8: TE's default)")
     args = p.parse_args(argv)
 
     dist.init_process_group("nccl")
     rank, world = dist.get_rank(), dist.get_world_size()
     torch.cuda.set_device(rank)
     torch.manual_seed(0)
-    with open(os.path.join(HERE, "real_expert_m.json")) as f:
+    with open(os.path.join(HERE, "synthetic_expert_m.json")) as f:
         named = json.load(f)["vectors"]
     m_list = [int(x) for x in args.vector.split(":")] if ":" in args.vector else named[args.vector]
     inputs, outputs = build(m_list, args.n, args.k, args.clamp_scale)
     tot_m = inputs["tensor_m"]
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     n = args.n
-    rht = dict(
-        rht_col=torch.empty_strided((tot_m * n // 2,), (1,), dtype=torch.float4_e2m1fn_x2, device="cuda"),
-        sfrht_col=torch.empty_strided((tot_m * n // 16,), (1,), dtype=torch.float8_e4m3fn, device="cuda"),
-        norm=torch.tensor([1.0], dtype=torch.float32, device="cuda"),
-    )
+    rht = rht_buffers(tot_m, n, torch.ones(len(m_list), dtype=torch.float32, device="cuda"))
     q = None
     if not args.skip_unfused:
         from transformer_engine.pytorch.tensor.nvfp4_tensor import NVFP4Quantizer  # noqa: E402
@@ -144,8 +110,8 @@ def main(argv=None):
     for dyn in [bool(int(x)) for x in args.dynamic.split(",")]:
         for margin in [int(x) for x in args.margins.split(",")]:
             os.environ["CUDNNFE_CLUSTER_OVERLAP_MARGIN"] = str(margin)
-            fused = make_api(inputs, outputs, args.clamp_scale, rht, dyn)
-            base = None if args.skip_unfused else make_api(inputs, outputs, args.clamp_scale, None, dyn)
+            fused = make_api(inputs, outputs, args.clamp_scale, rht, rht_sign_mask=args.rht_sign_mask, use_dynamic_sched=dyn)
+            base = None if args.skip_unfused else make_api(inputs, outputs, args.clamp_scale, None, use_dynamic_sched=dyn)
             run_fused = lambda: run_api(fused, inputs, outputs, stream, rht)  # noqa: E731
 
             def run_unfused():

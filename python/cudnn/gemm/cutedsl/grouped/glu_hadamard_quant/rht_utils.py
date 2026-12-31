@@ -68,6 +68,20 @@ def _colwise_fwht_inplace(tCompute):
 
 
 @cute.jit
+def _apply_colwise_input_signs(tCompute, sign_mask):
+    """Negate the tokens ``sign_mask`` selects (bit i = token i of each 16-token block) before the FWHT.
+
+    This is the randomized Hadamard transform ``H @ diag(s)`` of an NVFP4 consumer that sets a random sign mask (TE's
+    ``rht_matrix_random_sign_mask_t``; the same bit order as ``rht_sign_mask`` of the GLU-Hadamard kernels). A wgrad GEMM
+    is only correct when both operands are transformed with the same matrix, so the mask must be the consumer's.
+    ``sign_mask`` is a Python int: the negations resolve at trace time and cost no instructions with mask 0."""
+    for i in cutlass.range_constexpr(HADAMARD_SIZE):
+        if cutlass.const_expr((sign_mask >> i) & 1):
+            for c in cutlass.range_constexpr(2):
+                tCompute[2 * i + c] = -tCompute[2 * i + c]
+
+
+@cute.jit
 def hadamard_rmem_colwise_fwht(rmem_bf16, d_buffer, tidx, sRht):
     """Per-feature bf16 FWHT over 16-token blocks from the load_colwise_pairs_bf16
     registers, stored to sRht at the SAME (token, feature) coords the input was
@@ -100,17 +114,18 @@ def hadamard_rmem_colwise_fwht(rmem_bf16, d_buffer, tidx, sRht):
 
 
 @cute.jit
-def hadamard_rmem_colwise_fwht_amax(rmem_bf16):
+def hadamard_rmem_colwise_fwht_amax(rmem_bf16, sign_mask=0):
     """Per-thread amax of the colwise 16-token FWHT output from the load_colwise_pairs_bf16 registers.
 
     Same arithmetic as hadamard_rmem_colwise_fwht (orthonormal scale rounded through bf16, i.e. the bf16 RHT values an
     unfused consumer would see), reduced to max(|x|) instead of stored. This is the "post-RHT amax"
-    that sets an NVFP4 tensor's global encode scale."""
+    that sets an NVFP4 tensor's global encode scale. It depends on ``sign_mask`` (see _apply_colwise_input_signs)."""
     n_vals = 2 * HADAMARD_SIZE
     tCompute = cute.make_rmem_tensor((n_vals,), cutlass.Float32)
     for i in cutlass.range_constexpr(n_vals):
         tCompute[i] = rmem_bf16[i].to(cutlass.Float32)
 
+    _apply_colwise_input_signs(tCompute, sign_mask)
     _colwise_fwht_inplace(tCompute)
 
     for i in cutlass.range_constexpr(n_vals):
@@ -135,16 +150,19 @@ def hadamard_rmem_colwise_fwht_quant(
     feat0=None,
     tok16=None,
     gSf=None,
+    sign_mask=0,
 ):
     """Colwise FWHT + NVFP4 quantization from the load_colwise_pairs_bf16 registers,
     stored transposed: packed nibbles pair adjacent tokens of one feature. The
     default target stages into sRht for a transposed TMA store; with gRht set,
-    stores go directly into a flat per-expert ragged output buffer."""
+    stores go directly into a flat per-expert ragged output buffer. ``sign_mask``
+    selects the randomized transform (see _apply_colwise_input_signs)."""
     n_vals = 2 * HADAMARD_SIZE
     tCompute = cute.make_rmem_tensor((n_vals,), cutlass.Float32)
     for i in cutlass.range_constexpr(n_vals):
         tCompute[i] = rmem_bf16[i].to(cutlass.Float32)
 
+    _apply_colwise_input_signs(tCompute, sign_mask)
     _colwise_fwht_inplace(tCompute)
 
     # Orthonormal scale, rounded through bf16 (== the bf16 output values).
