@@ -193,6 +193,18 @@ def test_standalone_window_pack_form_reads_the_resolved_width():
     assert auto.pack_g_divisor and explicit.pack_g_divisor, "a windowed launch below one wave runs the divisor form at either spelling"
     assert not params(1, 12, 2, 1, None).pack_g_divisor, "unwindowed: the whole group"
     assert not params(1, 16, 2, 1, 63).pack_g_divisor and not params(1, 16, 2, None, 63).pack_g_divisor, "G = 8 divides the tile"
+
+    def q1(h_q):
+        q = torch.empty(1, h_q, 1, D, dtype=torch.bfloat16, device="cuda")
+        kv = torch.empty(1, 2, 512, D, dtype=torch.bfloat16, device="cuda")
+        api = SdpaFwdDslSm100(q, kv, kv, torch.empty_like(q), None, window_size_left=63, cga=1, split_kv=2, pack_gqa=True)
+        assert api.check_support()
+        return api.template_params()
+
+    assert not q1(20).pack_g_divisor, "single-row window below one wave, even group: the whole group"
+    from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole
+
+    assert not decode_tile_packs_whole(1, 2, True, 148, 1, D, 18), "single-row window below one wave, odd group: the divisor form"
     # Admission reads the resolved width too: an unwindowed odd group with cga omitted packs whole, as with cga1.
     odd = params(1, 6, 2, None, None)
     assert odd.cta_mma == 1 and odd.pack_gqa and not odd.pack_g_divisor
@@ -724,8 +736,20 @@ def test_decode_kernel_pack_gqa_groups(group):
         (10, 2, 5, 25, 1, None),
         (20, 2, 10, 13, 2, None),
         (256, 1, 128, 1, 1, None),
+        (20, 2, 10, 1, 2, 127),
     ],
-    ids=["g12", "g12_mtp4_br", "g12_mtp2_split2", "g6", "g6_two_tiles", "g3_window_split4", "g5_one_tile_edge", "g10_two_tiles_split2", "g256_packs128"],
+    ids=[
+        "g12",
+        "g12_mtp4_br",
+        "g12_mtp2_split2",
+        "g6",
+        "g6_two_tiles",
+        "g3_window_split4",
+        "g5_one_tile_edge",
+        "g10_two_tiles_split2",
+        "g256_packs128",
+        "g10_q1_window_split2",
+    ],
 )
 def test_decode_kernel_whole_group_pack_gqa(h, kh, pack_g, s_q, splits, window_left):
     """Whole-group PackGQA on the decode tile (``CfgD128Decode.PACK_G = G`` up to

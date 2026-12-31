@@ -4360,7 +4360,7 @@ def _split_points(
         # reduce rows; every unit
         # owning its KV head's stream (packed, or MHA): an unpacked GQA unit shares the stream with its group's other heads, and
         # that sharing is not modeled
-        and _d128_full_cache_decode(facts)
+        and (_d128_full_cache_decode(facts) or _d128_swap_ab_mtp_window(facts, sm_count))
         and swap_pack_g * facts.h_kv == facts.h_q
     ):
         # The D128 swap-AB decode tile is the d256 decode tile's machine at half the bytes per KV tile: one CTA per
@@ -4368,7 +4368,7 @@ def _split_points(
         # tile) under-splits it; its own model does not.
         geometry = dict(
             units=facts.b * (facts.h_q // swap_pack_g),
-            kv_tiles=_ceil_div(facts.s_kv, 128),
+            kv_tiles=_swa_kv_tiles(facts, token_span=facts.s_q, tile_n=128),
             sm_count=sm_count,
             q_tile=16,
             device_cc=decode_tile_line_cc(caps),
@@ -4772,7 +4772,12 @@ def sm100_paged_d128_split_class(facts) -> Tuple[int, bool]:
     # Whole-group tiles hold 128 // G tokens (dead tail rows when G does not divide 128).
     pack = group > 1 and _ceil_div(facts.s_q, 128 // group) * facts.h_kv < _ceil_div(facts.s_q, 128) * facts.h_q
     units, sm_count = _d128_thd_split_units(facts, group if pack else 1), facts.device_sm_count or 128
-    fits = (pack or units <= sm_count) if one_tile else 2 * units <= (3 if facts.s_kv >= 4096 else 1) * sm_count
+    # One-tile MHA has no group to pack; past one wave of units its single-Q split still beats the multi-Q tile on a 4K+ cache, at any
+    # batch within the partials budget.
+    mha_wave = (
+        group == 1 and facts.s_kv >= SM100_PAGED_D128_MHA_WAVE_SPLIT_MIN_KV and _sm100_paged_d128_split_partials(facts) <= SM100_PAGED_D128_PACKED_SPLIT_BYTES
+    )
+    fits = (pack or units <= sm_count or mha_wave) if one_tile else 2 * units <= (3 if facts.s_kv >= 4096 else 1) * sm_count
     capped = not one_tile and (facts.s_kv > 16384 or group == 16) and _ceil_div(2 * units, sm_count) > 2
     return (2, pack) if units and fits and not capped else (1, False)
 
@@ -4787,6 +4792,14 @@ SM100_PAGED_D128_PACKED_SPLIT_BYTES = 120 << 20  # its device-split partials; wi
 SM100_PAGED_D128_WIDE_MIN_Q = 16  # cc 10.7
 SM100_PAGED_D128_SHORT_MIN_Q = 1  # cc 10.0 / 10.3: declared S_q 1-15 (study sm100_paged_short_declared_q_20261211)
 SM100_PAGED_D128_WIDE_MAX_KV = 131072
+# cc 10.0 / 10.3, packed Q within one 128-row tile (s_q * G <= 128): any head count up to this many query heads splits (past one
+# tile, 4-64), and caches past SM100_PAGED_D128_WIDE_MAX_KV up to SM100_PAGED_D128_ONE_TILE_MAX_KV (study
+# sm100_paged_d128_mtp_heads_20261229).
+SM100_PAGED_D128_ONE_TILE_MAX_HEADS = 256
+SM100_PAGED_D128_ONE_TILE_MAX_KV = 262144
+# cc 10.0 / 10.3 one-tile MHA splits up to SM100_PAGED_D128_PACKED_MAX_B, and past one wave of units from this cache length (study
+# sm100_paged_d128_mha_q1_split_20261230).
+SM100_PAGED_D128_MHA_WAVE_SPLIT_MIN_KV = 4096
 SM107_PAGED_PREFILL_SPLIT_WAVES = 2  # Rubin paged d128 GQA (group >= 4) split budget past one Q tile, in waves of SMs
 # Rubin paged d128 on caches up to SM107_PAGED_SPLIT_WAVE_MAX_KV keys: a split that needs a second wave of CTAs must bring its loop work
 # (waves x KV tiles per partition) below SM107_PAGED_SPLIT_WAVE_MAX_WORK of the unsplit launch's (study rubin_paged_split_floor_20261127).
@@ -4804,17 +4817,28 @@ SM107_PAGED_D64_SPLIT_PAGES = (16, 64)
 SM107_PAGED_D64_ONE_TILE_SPLIT_WAVES = 3
 
 
+def sm100_paged_d128_one_tile(facts) -> bool:
+    """cc 10.0 / 10.3 THD Q whose packed group fits one 128-row tile (s_q * G <= 128): the class SM100_PAGED_D128_ONE_TILE_* widen."""
+    group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
+    return facts.device_cc in SM100_PAGED_D128_WIDE_CCS and facts.thd and group > 0 and facts.s_q * group <= 128
+
+
+def _sm100_paged_d128_split_partials(facts) -> int:
+    """Bytes the device split reserves for partials: twice the declared Q capacity."""
+    capacity = facts.b * facts.s_q
+    if facts.max_total_seq_len_q is not None:
+        capacity = min(capacity, facts.max_total_seq_len_q)
+    return 2 * capacity * facts.h_q * (facts.d_v + 1) * 4
+
+
 def _sm100_paged_d128_max_b(facts) -> int:
-    """Past SM100_PAGED_D128_WIDE_MAX_B requests only one packed Q tile per unit splits: unsplit, the pair tile leaves most rows idle.
+    """Past SM100_PAGED_D128_WIDE_MAX_B requests only one Q tile per unit (a packed group, or MHA) splits: unsplit, the pair tile
+    leaves most rows idle.
 
     The device split reserves partials for twice the declared Q capacity. Past SM100_PAGED_D128_PACKED_SPLIT_BYTES a fixed caller
     workspace would deselect the split and fall to the unsplit pair tile, which trails the backend on G2 (#3480)."""
     group = facts.h_q // facts.h_kv if facts.h_kv else 0
-    capacity = facts.b * facts.s_q
-    if facts.max_total_seq_len_q is not None:
-        capacity = min(capacity, facts.max_total_seq_len_q)
-    partials = 2 * capacity * facts.h_q * (facts.d_v + 1) * 4
-    fits = group > 1 and facts.s_q * group <= 128 and partials <= SM100_PAGED_D128_PACKED_SPLIT_BYTES
+    fits = group >= 1 and facts.s_q * group <= 128 and _sm100_paged_d128_split_partials(facts) <= SM100_PAGED_D128_PACKED_SPLIT_BYTES
     return SM100_PAGED_D128_PACKED_MAX_B if fits else SM100_PAGED_D128_WIDE_MAX_B
 
 
@@ -4866,13 +4890,14 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
     if (facts.d_qk, facts.d_v) == (256, 256):
         return _paged_d256_thd_split_choice(caps, facts), False
     wide = (caps.sm_lo == 100 and facts.device_cc in SM100_PAGED_D128_WIDE_CCS) or caps.sm_lo == 107
+    one_tile = caps.sm_lo == 100 and sm100_paged_d128_one_tile(facts)
     d128 = (
         paged_thd_split_domain(caps, facts)
         and (facts.d_qk, facts.d_v) == (128, 128)
         and getattr(cudnn._pybind_module._SdpaThdBinder, "supports_paged_packed_split", False)
         and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
         and 1 <= facts.b <= (64 if caps.sm_lo == 107 else _sm100_paged_d128_max_b(facts) if wide else 4)
-        and 4 <= facts.h_q <= 64
+        and (4 <= facts.h_q <= 64 or (one_tile and 1 <= facts.h_q <= SM100_PAGED_D128_ONE_TILE_MAX_HEADS))
         and facts.h_kv > 0
         and facts.h_q % facts.h_kv == 0
         and (facts.h_q // facts.h_kv in (1, 2, 4, 8, 16) or (caps.sm_lo == 100 and facts.h_q // facts.h_kv <= 16))
@@ -4881,7 +4906,13 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
         and facts.bottom_right
         and facts.window_left is None
         and ((SM100_PAGED_D128_SHORT_MIN_Q if caps.sm_lo == 100 else SM100_PAGED_D128_WIDE_MIN_Q) if wide else 64) <= facts.s_q <= 1024
-        and 2048 <= facts.s_kv <= (SM100_PAGED_D128_WIDE_MAX_KV if wide else SM107_PAGED_PREFIX_SPLIT_MAX_KV if caps.sm_lo == 107 else 32768)
+        and 2048
+        <= facts.s_kv
+        <= (
+            max(SM100_PAGED_D128_WIDE_MAX_KV, SM100_PAGED_D128_ONE_TILE_MAX_KV)
+            if one_tile
+            else SM100_PAGED_D128_WIDE_MAX_KV if wide else SM107_PAGED_PREFIX_SPLIT_MAX_KV if caps.sm_lo == 107 else 32768
+        )
         and facts.k_t is not None
         and (facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1] or facts.device_cc in SM100_PAGED_D128_WIDE_CCS)
     )
@@ -5045,7 +5076,7 @@ def _sm100_short_q_split(facts) -> Tuple[Tuple[int, bool], str]:
         return choice, "wave"
     if tuple(facts.device_cc or ()) == (10, 3) and facts.dynamic_scale and not _device_scale(facts):
         # A host runtime attn_scale keeps the unsplit tile there: it trails the backend (placement._runtime_scale_behind_backend).
-        # A device-resident one leads it (placement._device_scale_leads) and halves like a float scale.
+        # A device-resident one leads it (placement._device_scale_guarded_lead) and halves like a float scale.
         return choice, "wave"
     # Past the wave budget a 1-7 row launch is still bound by its KV loop: halving it beats the unsplit tile.
     if kv_tiles // 2 >= SM100_THD_SHORT_Q_OVERFULL_MIN_TILES:
@@ -5725,6 +5756,38 @@ def _d128_full_cache_decode(facts) -> bool:
     )
 
 
+# SM counts on which a bottom-right MTP or windowed single-token D128 decode (:func:`_d128_swap_ab_mtp_window`) takes the D128
+# swap-AB split rule and its reduce rows; elsewhere such a set keeps the shared split model and the unmeasured bound.
+_D128_SWAP_AB_MTP_WINDOW_SMS = (152,)
+# The measured domain there: S_q 2 / 4 whose packed rows fill the 16-column tile; a single token under a window of at least
+# _D128_SWAP_AB_MIN_WINDOW keys at a group of at least _D128_SWAP_AB_WINDOW_MIN_GROUP.
+_D128_SWAP_AB_MTP_S_Q = (2, 4)
+_D128_SWAP_AB_MTP_ROWS = 16
+_D128_SWAP_AB_MIN_WINDOW = 4096
+_D128_SWAP_AB_WINDOW_MIN_GROUP = 4
+
+
+def _d128_swap_ab_mtp_window(facts, sm_count: int) -> bool:
+    """A bottom-right causal D128 / D128 decode outside :func:`_d128_full_cache_decode` that the swap-AB split rule prices on
+    ``sm_count``: S_q 2 or 4 filling the 16-column tile, or a single token under a long left window; no sink, not THD, on a part
+    whose swap-AB rows hold (:func:`_d128_swap_ab_fitted`)."""
+    if not (
+        sm_count in _D128_SWAP_AB_MTP_WINDOW_SMS
+        and _d128_swap_ab_fitted(sm_count, facts.device_cc)
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and facts.causal
+        and facts.bottom_right
+        and not facts.has_sink
+        and not facts.thd
+        and facts.h_kv
+    ):
+        return False
+    group = facts.h_q // facts.h_kv
+    if facts.s_q == 1:
+        return facts.window_left is not None and facts.window_left + 1 >= _D128_SWAP_AB_MIN_WINDOW and group >= _D128_SWAP_AB_WINDOW_MIN_GROUP
+    return facts.window_left is None and facts.s_q in _D128_SWAP_AB_MTP_S_Q and facts.s_q * group == _D128_SWAP_AB_MTP_ROWS
+
+
 def sm100_d128_paged_swap_ab(facts, s_q: int, group: int, cga: Optional[int]) -> int:
     """The live Q columns of the swap-AB decode tile (sm100/d256_f16_swap_ab at head_dim 128) a D128 half set of ``s_q``
     rows x the packed ``group`` at ``cga`` runs on, 0 when it does not: the body :func:`select_sm100_small_half_geometry`
@@ -5875,11 +5938,15 @@ def fused_cluster_bound(sm_count: int, split: int) -> int:
 # The D128 single-Q tile's form, keyed (SM count, split): the most grid units (one cluster of `split` CTAs each) up to which
 # the part has a measured cell with the form ahead of the two launches. Same reading as FUSED_CLUSTER_BOUND. Past one wave of
 # CTAs the form trails: a chunk that ended holds its SM until its cluster's slowest chunk ends. Clusters of 8 stop fitting
-# together before the wave fills, so that row stops short of it.
+# together before the wave fills, so that row stops short of it. The 152-SM rows stop at one wave of CTAs (152 / split) where
+# the form was measured ahead past it, and at 12 units for split 8, as on 148 SMs.
 FUSED_SINGLE_Q_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (148, 2): 64,
     (148, 4): 32,
     (148, 8): 12,
+    (152, 2): 76,
+    (152, 4): 38,
+    (152, 8): 12,
 }
 
 
@@ -5911,7 +5978,9 @@ def _fused_single_q_selected(facts, knobs: SdpaFwdKnobs) -> bool:
     group = facts.h_q // facts.h_kv if knobs.pack_gqa else 1
     # The heads the lowering packs per tile: the divisor form (api_dsl._decode_tile_pack_g_divisor) packs gcd(G, 128).
     divisor = (
-        128 % group != 0 and int(knobs.cga or 1) == 1 and not decode_tile_packs_whole(int(facts.b), int(facts.h_kv), facts.window_left is not None, sm_count)
+        128 % group != 0
+        and int(knobs.cga or 1) == 1
+        and not decode_tile_packs_whole(int(facts.b), int(facts.h_kv), facts.window_left is not None, sm_count, int(facts.s_q), int(facts.d_qk), int(facts.h_q))
     )
     pack = pack_gqa_group_size(group, 128, partial=True, requires_divisible=divisor) or 1
     units = int(facts.b) * (int(facts.h_q) // pack) * _ceil_div(int(facts.s_q), max(128 // pack, 1))
@@ -6145,7 +6214,7 @@ def _swap_ab_fused_admitted(facts, tile_m: int, split: int) -> bool:
     units = int(facts.b) * (int(facts.h_q) // pack_g) * decode_d256_q_units(facts.s_q, pack_g, tile_m)
     if tuple(padded_shape(facts)) == (128, 128):
         bound = FUSED_D128_SWAP_AB_UNIT_BOUND.get((sm_count, split), 0) if _d128_swap_ab_fitted(sm_count, facts.device_cc) else 0
-        if not _d128_full_cache_decode(facts):
+        if not (_d128_full_cache_decode(facts) or _d128_swap_ab_mtp_window(facts, sm_count)):
             bound = FUSED_D128_SWAP_AB_UNMEASURED_UNIT_BOUND.get((sm_count, split), bound)
         resident = FUSED_D128_SWAP_AB_RESIDENT_CLUSTERS.get((sm_count, split))
         if resident and _ceil_div(units, resident) > _ceil_div(units * split, _D128_SWAP_AB_CTAS_PER_SM * sm_count):

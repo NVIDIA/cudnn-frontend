@@ -151,6 +151,7 @@ def quant_sfd_row(
     sf_vec_size,
     sf_dtype,
     d_dtype,
+    skip_unit_norm_mul: bool = False,
 ):
     """Quantize the ``sf_vec_size`` values in ``src`` to ``d_dtype`` with one block scale."""
     rcp_limit = Fp8E4M3RcpLimit if d_dtype == cutlass.Float8E4M3FN else Fp8E5M2RcpLimit
@@ -165,15 +166,17 @@ def quant_sfd_row(
     if cutlass.const_expr(use_scaled_cvt):
         qpvscale_raw = cvt_f32_to_ue8m0_raw_i32(avg_fp32)
 
-        # Preserve the general St contract. Production MXFP8 passes 1.0, so
-        # this multiply constant-folds away in the intended path.
-        for ei in cutlass.range_constexpr(0, sf_vec_size, 2):
-            src[ei], src[ei + 1] = cute.arch.mul_packed_f32x2(
-                (src[ei], src[ei + 1]),
-                (norm_const, norm_const),
-                rnd="rn",
-                ftz=False,
-            )
+        # Preserve the general St contract unless the caller opts out of the unit multiply.
+        if cutlass.const_expr(
+            not (skip_unit_norm_mul and isinstance(norm_const, (int, float)) and norm_const == 1.0)
+        ):
+            for ei in cutlass.range_constexpr(0, sf_vec_size, 2):
+                src[ei], src[ei + 1] = cute.arch.mul_packed_f32x2(
+                    (src[ei], src[ei + 1]),
+                    (norm_const, norm_const),
+                    rnd="rn",
+                    ftz=False,
+                )
 
         dst_i32 = cute.recast_tensor(dst, cutlass.Int32)
         acc_vec = src.load()

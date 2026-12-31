@@ -175,8 +175,9 @@ def test_a_trail_only_row_leads_where_a_generated_entry_says_so(monkeypatch, ent
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("dims", [(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)], ids=lambda d: f"d{d[0]}x{d[1]}")
 def test_dense_override_graphs_put_every_frost_plan_ahead_of_the_backend(monkeypatch, cc, dims):
-    """Correctness, not timing: on these parts every FROST plan of a dense causal override-enabled half graph, the
-    trail-only rows included, ranks ahead of the backend's block, whatever a table entry or hand rule says of the shape."""
+    """A ranking hold (placement._sm100_dense_override_hold): on these parts every FROST plan of a dense causal
+    override-enabled half graph, the trail-only rows included, ranks ahead of the backend's block, whatever a table entry or
+    hand rule says of the shape."""
     from cudnn.sdpa import placement_table
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -188,7 +189,7 @@ def test_dense_override_graphs_put_every_frost_plan_ahead_of_the_backend(monkeyp
     monkeypatch.setattr(heuristics, "recommend", Mock(return_value=ours))
     assert heuristics.propose("A", facts, _OFFERED) == ours + [BACKEND]
     for outside in (dict(shape_overrides=False), dict(device_cc=(9, 0)), dict(thd=True), dict(has_paged_kv=True, page_size=16), dict(causal=False)):
-        assert not placement._backend_misreads_dense_overrides(replace(facts, **outside)), outside
+        assert not placement._sm100_dense_override_hold(replace(facts, **outside)), outside
 
 
 @pytest.mark.L0
@@ -1246,7 +1247,7 @@ def test_thd_one_row_cc103_halving_keeps_the_unsplit_verdict(d, h_q, h_kv, b, s_
 def test_cc103_short_q_halving_stays_off_a_runtime_scale(scale):
     """The cc 10.3 short-Q halving leaves a host runtime attn_scale graph on the unsplit multi-Q tile, which trails the backend
     (placement._runtime_scale_behind_backend); a float scale and a device-resident one, which leads the backend
-    (placement._device_scale_leads), halve the same launch."""
+    (placement._device_scale_guarded_lead), halve the same launch."""
     runtime = {}
     if scale != "float":
         scale_t = Mock(**{"get_data_type.return_value": cudnn.data_type.FLOAT, "get_dim.return_value": [1, 1, 1, 1]})
@@ -2692,3 +2693,37 @@ def test_propose_places_sm107_trailing_unsplit_runner_ups_behind_backend():
         max_total_seq_len_q=64,
     )
     _assert_split_before_backend_unsplit_after(facts)
+
+
+@pytest.mark.L0
+def test_sm100_window_decode_single_q_trails_split_launches_and_a_fast_backend(monkeypatch):
+    """cc 10.0 windowed paged single-row D128 decode in the single-Q class: FROST trails a plan that reduces its KV split in a second
+    launch or folds too few visible KV tiles, and, behind eng10 on a backend from SM100_WINDOW_DECODE_FAST_BACKEND_SINCE, a launch of
+    SM100_WINDOW_DECODE_FAST_BACKEND_WAVES or more waves. An older backend, another lead engine or a smaller launch keeps the table's lead."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    since = placement.SM100_WINDOW_DECODE_FAST_BACKEND_SINCE
+    version = [since]
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: version[0])
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM100)
+    fast = next(iter(placement.SM100_WINDOW_DECODE_FAST_BACKEND_ENGINES))
+    trails = placement._sm100_window_decode_single_q_trails
+    decode = dict(has_paged_kv=True, padded=True, page_size=16, h_q=156, h_kv=13, s_kv=33408, window_left=135, backend_lead_engine=fast)
+    f = lambda **over: _facts(**{**decode, **over})  # noqa: E731
+    big = f(b=64)
+    assert placement_table.class_key(_SM100, big)[3:] == ((128, 128), "q1", "paged", "window", False, "gqa", False)
+    assert big.b * big.h_kv >= placement.SM100_WINDOW_DECODE_FAST_BACKEND_WAVES * big.device_sm_count
+    assert placement_table.lookup(_SM100, big) and trails(big) and placement.place(spec, big) == placement.TRAIL
+    assert not trails(f(b=64, backend_lead_engine=8)), "trails behind an engine the gate does not name"
+    version[0] = since - 1
+    assert not trails(big) and placement.place(spec, big) == placement.LEAD, "trails on a backend before the fast one"
+    version[0] = since
+    row = [trails(f(b=b)) for b in (16, 24, 32, 40, 48, 64, 96, 128)]
+    assert row == sorted(row) and not row[0] and row[-1], "a smaller launch trails where a bigger one leads"
+
+    for split, cluster_reduce, window, want in ((2, False, 1023, True), (2, True, 255, True), (2, True, 1023, False), (1, None, 255, False)):
+        knobs = replace(heuristics.SdpaFwdKnobs(), split_kv=split, cluster_reduce=cluster_reduce)
+        small = f(b=1, window_left=window)
+        monkeypatch.setattr(heuristics, "planned_plan", lambda facts, k=knobs: (spec, k))
+        assert trails(small) == want, (split, cluster_reduce, window)

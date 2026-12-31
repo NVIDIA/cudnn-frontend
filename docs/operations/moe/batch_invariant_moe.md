@@ -34,6 +34,39 @@ y = result["output"]
 - **NVFP4.** The default intermediate quantization is per token. To use calibrated intermediate scales pass `intermediate="static"` and `intermediate_scales` of shape `[E]`. Supply `global_scales=(fc1_scales, fc2_scales)` to set the weight multipliers. Each member of the pair can contain one multiplier shared by all experts or a vector of `E` per-expert multipliers. The prequantized activation form is `(codes, block_scales, per_token_scale)`, or `(codes, block_scales)` for unit per-token factors.
 - **MXFP4 and mixed MX.** The recipe names put the weight first. `mxfp4` takes packed E2M1 activation bytes and UE8M0 block scales. `mxfp4_mxfp8` takes E4M3 activations and linear `[T, H/32]` UE8M0 scales. Pass the two tensors as a tuple. For packed NVFP4 or MXFP4 activations use `sf_layout="linear"` or `"128x4"` when the shape admits both interpretations. FP4 weight preparation also accepts `device=` to pack CPU-resident or foreign-device floating weights onto the target CUDA device one expert at a time.
 
+### Load prequantized FP8 or FP4 experts
+
+Pass `checkpoint_layout="linear"` to load checkpoint codes without dequantizing or requantizing them. FC1 contains up rows followed by gate rows by default. Use `gate_first=True` when both the codes and the corresponding scale rows store the gate first. For ungated layers, pass `gated=False` and use `I` FC1 rows. FC2 always has `H` rows. You can prepare a CPU checkpoint on the host or pass `device="cuda"` to load it onto the current CUDA device.
+
+| Recipe | FC1 and FC2 data | Scale arguments |
+| --- | --- | --- |
+| `fp8_per_tensor` | `torch.float8_e4m3fn` with the same shapes as the floating weights | `weight_scales=(s_w1, s_w2)`, `input_scales=(s_x, s_inter)` |
+| `nvfp4` | Packed E2M1 in `uint8`, two values per byte, even index in the low nibble | `weight_scales=(alpha1, alpha2)` and `block_scales=(sf1, sf2)` with one E4M3 byte per 16 values |
+| `mxfp4`, `mxfp4_mxfp8` | The same packed E2M1 format | Only `block_scales=(sf1, sf2)` with one UE8M0 byte per 32 values |
+
+For FP4, halve the final dimension of each weight. The corresponding linear block scales have shape `[E, rows, K / block_size]`, where `K` is the unpacked width. Supply raw `uint8` bytes or the matching float8 dtype. Loading interleaves the FC1 codes and scales together and packs both scale matrices in the 128x4 layout.
+
+`weight_scales` contains **dequantization factors** used directly by each GEMM. Each member is a scalar or an FP32 vector of length `E`. The gate and up projections share a factor per expert. The separate `global_scales` argument applies to quantizing floating NVFP4 weights.
+
+For FP8, `s_x` and `s_inter` are scalar dequantization factors. The loader computes their FP32 reciprocals unless you supply the exact encoding multipliers as `hidden_states_scale_global` and `intermediate_scale_global`. For static NVFP4, pass `intermediate="static"` with the intermediate encoding multipliers in `intermediate_scales` and optionally their precomputed reciprocals in `intermediate_scales_inv`. Use finite positive normal FP32 factors.
+
+The following example uses the floating weights from the first example to produce checkpoint tensors.
+
+```python
+c1, sf1 = cudnn.ops.mxfp4_quantize_forward(fc1, sf_layout="linear")
+c2, sf2 = cudnn.ops.mxfp4_quantize_forward(fc2, sf_layout="linear")
+weights = cudnn.ops.moe_prepare_weights(
+    c1, c2, recipe="mxfp4", batch_invariant=True, checkpoint_layout="linear",
+    block_scales=(sf1.reshape(E, 2 * I, H // 32), sf2.reshape(E, H, I // 32)),
+)
+linear = weights.restore_weights()
+assert torch.equal(linear["fc1"], c1)
+```
+
+- **Share a prepared layout.** Use `checkpoint_layout="prepared"` with trusted, contiguous, device-local buffers. Supply FC1 in groups of eight up and eight gate rows and each FP4 scale matrix as `[E, padded_rows * padded_blocks]` with rows rounded up to 128 and blocks to four. Use contiguous FP32 vectors of length `E` and one-element FP32 tensors for FP8 input scales. The loader checks metadata and trusts the contents. Supply the encoding multipliers or reciprocals as well to avoid allocating them. Omit `gate_first` and `inplace`.
+- **Reuse storage.** For linear inputs, `inplace=True` permutes contiguous FC1 on its device, one expert at a time. FC2 and ungated FC1 may share the supplied storage even with default options. Pass `out=previous_weights` to overwrite matching scale buffers. The returned object uses the new weight tensors. For CUDA graph replay, refill the original FC1 and FC2 addresses as well and finish all outstanding reads before writing any shared buffer.
+- **Restore a checkpoint.** `weights.restore_weights(gate_first=False)` returns a `TupleDict` with linear `fc1`, shared `fc2` and, for FP4, a pair of linear `uint8` tensors in `block_scales`. Retain the per-expert and activation factors separately. Use `gate_first=True` to recover gate-first rows. With `inplace=True` the pack is consumed. Prepare it again before inference.
+
 ### MXFP4 weights with BF16 activations (W4A16)
 
 Use `recipe="mxfp4_bf16"` to keep both expert matrices in MXFP4. Each grouped GEMM decodes its weight tiles to BF16 as it consumes them. With the same routing and activation, the numerical reference is the `bf16` recipe on the **decoded** weights. Quantizing an original BF16 checkpoint can change its values.
