@@ -517,14 +517,21 @@ def read_clc_payload(sched, base_word):
 # The device-chosen THD split count (PARAMS.runtime_split, n_splits 0): the wave-count rule over the live lengths the setup
 # launch published -- live units (the unscaled total) and the longest KV -- capped by DEVICE_SPLIT_MAX
 # and by the partial reservation at the launch's slab pitch, with a floor of 2 (a split plan never runs a single partial when two fit).
-from cudnn.sdpa.fwd.prepared import DEVICE_SPLIT_MAX
+# PARAMS.device_split_model 1 (cc 10.0) prices each candidate of DEVICE_SPLIT_MODEL1_SPLITS instead (_device_split_count).
+from cudnn.sdpa.fwd.device_split import DEVICE_SPLIT_LAYOUT_MAX, DEVICE_SPLIT_MAX, DEVICE_SPLIT_MAX_CC100
+
+DEVICE_SPLIT_MODEL = int(getattr(PARAMS, "device_split_model", 0))
+DEVICE_SPLIT_MODEL1_SPLITS = (2, 3, 4, 6, 8, 12, 16, DEVICE_SPLIT_MAX_CC100)
+# Model 1 prices in fifths of a KV tile: a CTA pays DEVICE_SPLIT_MODEL1_CTA fifths beyond its chunk, and every partial costs
+# the combine one fifth.
+DEVICE_SPLIT_MODEL1_CTA = 15
 
 
 @cute.jit
 def _partial_extent(n_splits):
     extent = n_splits
     if n_splits <= cutlass.Int32(0):
-        extent = cutlass.Int32(DEVICE_SPLIT_MAX)
+        extent = cutlass.Int32(DEVICE_SPLIT_LAYOUT_MAX)
     return extent
 
 
@@ -543,35 +550,54 @@ def _device_split_count(meta_t, n_batch, sm_count, split_rows, split_pitch):
     # Partial slabs are split_pitch tokens per split (the bound Q rows, which can exceed the live total), and the partial
     # Stats are head-major with that pitch, so count x pitch must fit the split_rows reservation.
     ws_cap = split_rows // cute.math.max(split_pitch, cutlass.Int32(1))
-    cap = cute.math.min(cute.math.min(cutlass.Int32(DEVICE_SPLIT_MAX), kv_tiles // cutlass.Int32(4)), ws_cap)
-    # One candidate count per lane; the warp minimum of (work, count) is the serial search's first minimum.
-    s = lane + cutlass.Int32(2)
-    work = ((units * s + sms - cutlass.Int32(1)) // sms) * ((kv_tiles + s - cutlass.Int32(1)) // s)
-    none = cutlass.Int32(0x7FFFFFFF)
-    one_wave, three_waves = none, none
-    if s <= cute.math.min(cap, sms // units):
-        one_wave = work * cutlass.Int32(32) + s
-    if s <= cute.math.min(cap, cutlass.Int32(3) * sms // units):
-        three_waves = work * cutlass.Int32(32) + s
-    for i in cutlass.range_constexpr(5):
-        one_wave = cute.math.min(one_wave, cute.arch.shuffle_sync_bfly(one_wave, 1 << i))
-        three_waves = cute.math.min(three_waves, cute.arch.shuffle_sync_bfly(three_waves, 1 << i))
-    best = cutlass.Int32(0)
-    if one_wave != none:
-        best = one_wave % cutlass.Int32(32)
-    elif (max_kv >= cutlass.Int32(4096)) & (three_waves != none):
-        # Caches of 4K keys or more take three waves when no split fits one.
-        best = three_waves % cutlass.Int32(32)
-    if best > cutlass.Int32(1):
-        # Long caches (and GQA16) refuse a split whose waves outnumber its partitions.
-        if (max_kv > cutlass.Int32(16384)) | cutlass.Boolean(CFG.QH_PER_KH == 16):
-            if (units * best + sms - cutlass.Int32(1)) // sms > best:
-                best = cutlass.Int32(0)
     count = cutlass.Int32(1)
     if ws_cap >= cutlass.Int32(2):
         count = cutlass.Int32(2)
-    if best > cutlass.Int32(1):
-        count = best
+    if cutlass.const_expr(DEVICE_SPLIT_MODEL == 1):
+        # waves x (chunk tiles + per-CTA cost) + per-partial combine, in fifths of a KV tile; lane i prices candidate i, every lane on
+        # one path (the rule runs at every CTA's start). Each partition keeps at least two KV tiles. The price saturates far past any
+        # launch this serves; the low six bits carry the count, so the warp minimum decodes without a lookup.
+        c = cutlass.Int32(DEVICE_SPLIT_MODEL1_SPLITS[0])
+        for i in cutlass.range_constexpr(1, len(DEVICE_SPLIT_MODEL1_SPLITS)):
+            if lane == cutlass.Int32(i):
+                c = cutlass.Int32(DEVICE_SPLIT_MODEL1_SPLITS[i])
+        waves = cute.math.min((units * c + sms - cutlass.Int32(1)) // sms, cutlass.Int32(1 << 11))
+        chunk = cute.math.min(cutlass.Int32(5) * ((kv_tiles + c - cutlass.Int32(1)) // c) + cutlass.Int32(DEVICE_SPLIT_MODEL1_CTA), cutlass.Int32(1 << 13))
+        none1 = cutlass.Int32(0x7FFFFFFF)
+        priced = none1
+        if (lane < cutlass.Int32(len(DEVICE_SPLIT_MODEL1_SPLITS))) & (c <= ws_cap) & (kv_tiles // c >= cutlass.Int32(2)):
+            priced = (waves * chunk + c) * cutlass.Int32(64) + c
+        for i in cutlass.range_constexpr(5):
+            priced = cute.math.min(priced, cute.arch.shuffle_sync_bfly(priced, 1 << i))
+        if priced != none1:
+            count = priced % cutlass.Int32(64)
+    else:
+        cap = cute.math.min(cute.math.min(cutlass.Int32(DEVICE_SPLIT_MAX), kv_tiles // cutlass.Int32(4)), ws_cap)
+        # One candidate count per lane; the warp minimum of (work, count) is the serial search's first minimum.
+        s = lane + cutlass.Int32(2)
+        work = ((units * s + sms - cutlass.Int32(1)) // sms) * ((kv_tiles + s - cutlass.Int32(1)) // s)
+        none = cutlass.Int32(0x7FFFFFFF)
+        one_wave, three_waves = none, none
+        if s <= cute.math.min(cap, sms // units):
+            one_wave = work * cutlass.Int32(32) + s
+        if s <= cute.math.min(cap, cutlass.Int32(3) * sms // units):
+            three_waves = work * cutlass.Int32(32) + s
+        for i in cutlass.range_constexpr(5):
+            one_wave = cute.math.min(one_wave, cute.arch.shuffle_sync_bfly(one_wave, 1 << i))
+            three_waves = cute.math.min(three_waves, cute.arch.shuffle_sync_bfly(three_waves, 1 << i))
+        best = cutlass.Int32(0)
+        if one_wave != none:
+            best = one_wave % cutlass.Int32(32)
+        elif (max_kv >= cutlass.Int32(4096)) & (three_waves != none):
+            # Caches of 4K keys or more take three waves when no split fits one.
+            best = three_waves % cutlass.Int32(32)
+        if best > cutlass.Int32(1):
+            # Long caches (and GQA16) refuse a split whose waves outnumber its partitions.
+            if (max_kv > cutlass.Int32(16384)) | cutlass.Boolean(CFG.QH_PER_KH == 16):
+                if (units * best + sms - cutlass.Int32(1)) // sms > best:
+                    best = cutlass.Int32(0)
+        if best > cutlass.Int32(1):
+            count = best
     return count
 
 
@@ -4402,7 +4428,7 @@ def _host_chain(
         lse_kind=lse_kind,
         thd=CFG.THD_VARLEN,
         split_kv=SPLIT_KV,
-        # A device-chosen count (n_splits 0) addresses up to DEVICE_SPLIT_MAX partial slabs within its token budget.
+        # A device-chosen count (n_splits 0) addresses up to DEVICE_SPLIT_LAYOUT_MAX partial slabs within its token budget.
         split_extent=(_partial_extent(n_splits) if DEVICE_SPLIT else n_splits) if RUNTIME_SPLIT else None,
         tensor_map_qwords=16,
         paged=PAGED_KV,
