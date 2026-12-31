@@ -99,8 +99,8 @@ NEUTRAL = {
     "stop": (([],), _STOP),
     "include_stop_str_in_output": ((False,), _STOP),
     "stop_token_ids": (([],), "a sequence ends at the end tokens of the checkpoint and at no other"),
-    "ignore_eos": ((False,), "an end token ends a sequence; --force-tokens N decodes exactly N tokens instead"),
-    "min_tokens": ((0,), "an end token ends a sequence whenever it comes"),
+    "ignore_eos": ((False,), "an end token ends a sequence, and nothing is decoded past one"),
+    "min_tokens": ((0,), "an end token ends a sequence whenever it comes; --force-tokens N decodes exactly N tokens, none of them an end token, instead"),
     "repetition_detection": ((), "a sequence ends at an end token of the checkpoint or at its limit of new tokens, whatever it repeats"),
     "thinking_token_budget": ((), f"{_REASONING}, and no budget is put on it"),
     "include_reasoning": ((True,), f"{_REASONING}: the output is not parsed"),
@@ -351,6 +351,7 @@ def new_tokens(
     forced: Optional[int] = None,
     flag_name: str = "--max-tokens",
     reserve: int = 0,
+    of_cell: bool = False,
 ):
     """The limit of new tokens of one request, held against the context length: ``(limit, note)``.
 
@@ -363,10 +364,13 @@ def new_tokens(
     ``reserve`` is the positions a run writes behind its last new token, which share the context too: the last verify
     step of a speculative run writes a row for every token it drafted, and all but one of those rows lie behind the
     last new token.  A run that writes none leaves it at 0.  The room is what the prompt and the reserve leave: the
-    limit that is returned, the count an error names and the default's cut all fit the context together with those rows."""
+    limit that is returned, the count an error names and the default's cut all fit the context together with those rows.
+
+    ``of_cell``: the forced count is that of a benchmark card's cell (``run.py --benchmark-card``), which no flag names
+    and no flag lowers: an error names the cell as its source and offers the context length alone."""
     note = ""
     if forced is not None:
-        limit, source = forced, f"--force-tokens {forced}"
+        limit, source = forced, "the count of the card's cell" if of_cell else f"--force-tokens {forced}"
         if request.max_tokens is not None:
             note = (
                 f'{request.shown}: its "{request.limit_field}": {request.max_tokens} does not apply beside --force-tokens {forced}, '
@@ -390,9 +394,10 @@ def new_tokens(
             "the context, and no position is left for a new token; raise --max-model-len"
         )
     if limit > room and source:
+        fewer = "" if of_cell and forced is not None else f"ask for at most {room:,} new tokens, or "
         raise ValueError(
             f"{request.shown}: {prompt_tokens:,} prompt tokens + {limit:,} new tokens ({source}){held} are {prompt_tokens + limit + reserve:,} positions and "
-            f"--max-model-len is {max_model_len:,}; ask for at most {room:,} new tokens, or raise --max-model-len"
+            f"--max-model-len is {max_model_len:,}; {fewer}raise --max-model-len"
         )
     if limit > room:
         note = (

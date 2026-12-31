@@ -503,6 +503,11 @@ class SdpaGraphFacts:
     key_mask_stride: tuple = ()
     # Build-local copy only. The caller may change the hard limit after ranking.
     build_workspace_limit: Optional[int] = None
+    # Name of the device the facts describe (cudnn._device.device_info, cuDeviceGetName); keys the per-part split models.
+    device_name: Optional[str] = None
+    # Per-tensor FP8 backward only: E4M3 Q/K/V/O with an E5M2 dO, the node rounding dS to dO's dtype. ``uniform_dtype``
+    # is False for it, so a row serves this mix only by reading this fact.
+    fp8_hybrid: bool = False
 
     def __post_init__(self):
         # Facts built directly with batch_invariant=True (not by the analyzer) name the default class.
@@ -814,6 +819,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     # fold this into ``uniform_dtype`` (everything equals Q there).
     uniform_out = True
     grad_dtype = None
+    fp8_hybrid = False
     if _fp8_family:
         # FP8 in: O dtype is independent of the input; only K/V must match Q.
         # The per-tensor FP8 BACKWARD consumes O as an FP8 payload too (it
@@ -829,6 +835,11 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
             uniform_out = all(t.get_data_type() == o_dtype for t in (rec["dO_f16"], rec["dQ"], rec["dK"], rec["dV"]))
         elif is_fp8_bwd:
             grad_dtype = rec["dQ"].get_data_type() if rec["dQ"].get_data_type() in _KNOWN_DTYPES else None
+            fp8_hybrid = (
+                q_dtype == cudnn.data_type.FP8_E4M3
+                and all(t.get_data_type() == q_dtype for t in (k, v, o))
+                and rec["dO"].get_data_type() == cudnn.data_type.FP8_E5M2
+            )
             uniform_out = all(t.get_data_type() == grad_dtype for t in (rec["dK"], rec["dV"]))
     else:
         _uniform_ports = [k, v, o] + ([rec["dO"], rec["dQ"], rec["dK"], rec["dV"]] if is_backward else [])
@@ -1045,6 +1056,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         d_v=d_v,
         dtype=q_dtype,
         uniform_dtype=uniform,
+        fp8_hybrid=fp8_hybrid,
         kv_dtype=k.get_data_type() if k.get_data_type() == v.get_data_type() else None,
         uniform_qo_dtype=q_dtype == o_dtype,
         uniform_out_dtype=uniform_out,
@@ -1099,6 +1111,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         device_cc=_device_cc(),
         device_sm_count=_device_sm_count(),
         device_l2_bytes=_device_l2_bytes(),
+        device_name=_device_fact("device_name"),
         q_t=q,
         k_t=k,
         v_t=v,
@@ -1431,15 +1444,23 @@ def _host_fp32_scalar(t) -> bool:
     return bool(by_value) and t.get_data_type() == cudnn.data_type.FLOAT and all(int(d) == 1 for d in t.get_dim())
 
 
-def runtime_scale_decline(facts: SdpaGraphFacts) -> Optional[str]:
-    """Why a runtime attn_scale cannot be served by an engine that reads it on the host at execute, or None.
+def device_scale(facts: SdpaGraphFacts) -> bool:
+    """Whether the graph's attn_scale is a device-resident tensor (not a pass-by-value host scalar)."""
+    return facts.scale_t is not None and not _host_fp32_scalar(facts.scale_t)
 
-    Only a pass-by-value FP32 (1, 1, 1, 1) scalar is read: its value is in host memory at execute, so no device sync."""
+
+def runtime_scale_decline(facts: SdpaGraphFacts, device_ok: bool = False) -> Optional[str]:
+    """Why a runtime attn_scale cannot be served, or None.
+
+    A pass-by-value FP32 (1, 1, 1, 1) scalar is read on the host at execute, with no device sync. A device-resident FP32
+    (1, 1, 1, 1) tensor is served only by an engine whose kernel loads it (``device_ok``)."""
     t = facts.scale_t
-    if t is None:
+    if t is None or _host_fp32_scalar(t):
         return None
-    if not _host_fp32_scalar(t):
-        return "a tensor attn_scale is served only as a pass-by-value FP32 (1, 1, 1, 1) scalar (a device-resident scale would need a host sync)"
+    if not device_ok:
+        return "a device-resident tensor attn_scale is not read by this engine (it serves a pass-by-value FP32 (1, 1, 1, 1) scalar)"
+    if t.get_data_type() != cudnn.data_type.FLOAT or any(int(d) != 1 for d in t.get_dim()):
+        return f"a device-resident attn_scale must be FP32 (1, 1, 1, 1); got {t.get_data_type()} {tuple(t.get_dim())}"
     return None
 
 

@@ -1,3 +1,4 @@
+import os
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 """Genphase MegaMoE token communication.
@@ -235,6 +236,21 @@ class GenphaseTokenCommArgs:
     adaptive_route: Optional[tuple] = None
 
 
+
+
+@cute.jit
+def ld_relaxed_sys_v2_b64(address: Int64) -> Tuple[Int64, Int64]:
+    """Single 16-byte system-scope relaxed vector load returning (low64, high64)."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i64(), T.i64()]),
+        [address.ir_value()],
+        "ld.relaxed.sys.global.v2.b64 {$0, $1}, [$2];",
+        "=l,=l,l",
+        has_side_effects=True,
+    )
+    return Int64(llvm.extractvalue(T.i64(), res, [0])), Int64(llvm.extractvalue(T.i64(), res, [1]))
+
+
 class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
     """One-round-trip token dispatch for generation-phase MegaMoE.
 
@@ -297,7 +313,12 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
     # Local regions: produced and consumed on this rank only.
     expert_sizes_region: ClassVar[str] = "genphase.token_comm.expert_sizes"
     sizes_ready_region: ClassVar[str] = "genphase.token_comm.sizes_ready"
+    runtime_tile_choice_region: ClassVar[str] = "genphase.token_comm.runtime_tile_choice"
     source_expert_base_region: ClassVar[str] = "genphase.token_comm.source_expert_base"
+    pooled_expert_cnt_region: ClassVar[str] = "genphase.token_comm.pooled_expert_cnt"
+    pooled_peer_cnt_region: ClassVar[str] = "genphase.token_comm.pooled_peer_cnt"
+    pooled_send_arrived_region: ClassVar[str] = "genphase.token_comm.pooled_send_arrived"
+    pooled_sort_cursor_region: ClassVar[str] = "genphase.token_comm.pooled_sort_cursor"
     slot_to_expert_region: ClassVar[str] = "genphase.token_comm.slot_to_expert"
     expert_sizes_by_slot_region: ClassVar[str] = "genphase.token_comm.expert_sizes_by_slot"
     data_expert_base_region: ClassVar[str] = "genphase.token_comm.data_expert_base"
@@ -402,8 +423,14 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         return {
             "token_padding_block": int,
             "strided_n192": OptionalRequirement(bool),
+            "workspace_strided_n192": OptionalRequirement(Optional[bool]),
+            "runtime_tile_mode": OptionalRequirement(Optional[str]),
             "peer_ring_order": OptionalRequirement(bool),
             "peer_split_pushers": OptionalRequirement(bool),
+            "sparse_peer_push": OptionalRequirement(Optional[bool]),
+            "compact_exchange": OptionalRequirement(Optional[bool]),
+            "exchange_cta_count": OptionalRequirement(Optional[int]),
+            "parallel_helper_fold": OptionalRequirement(Optional[bool]),
             "sf_padding_block": int,
             "pusher_cta_count": int,
             "refine_participant_groups": int,
@@ -451,12 +478,68 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
 
         self.token_padding_block = impl_desc["token_padding_block"]
         self.strided_n192 = bool(impl_desc.get("strided_n192", False))
+        self.workspace_strided_n192 = bool(impl_desc.get("workspace_strided_n192", self.strided_n192))
+        self.runtime_tile_mode = impl_desc.get("runtime_tile_mode", None)
         self.peer_ring_order = bool(impl_desc.get("peer_ring_order", False))
         self.peer_split_pushers = bool(impl_desc.get("peer_split_pushers", False))
+        _spp = impl_desc.get("sparse_peer_push", None)
+        self._default_sparse_peer_push = True
+        self.sparse_peer_push = self._default_sparse_peer_push if _spp is None else bool(_spp)
+
+        _compact_domain_ok = (
+            self.max_tokens_per_rank <= 1024
+            and self.topk <= 16
+            and self.local_expert_bucket_count <= 256
+        )
+        self._default_compact_exchange = _compact_domain_ok
+        _cex = impl_desc.get("compact_exchange", None)
+        if _cex is None:
+            self.compact_exchange = self._default_compact_exchange
+        else:
+            self.compact_exchange = bool(_cex)
+            if self.compact_exchange and not _compact_domain_ok:
+                raise ValueError("compact_exchange requires T<=1024, K<=16, local_experts<=256.")
+
+        _ecc = impl_desc.get("exchange_cta_count", None)
+        self._default_exchange_cta_count = (
+            min(self.world_size, max(4, ceil_div(self.routes_per_rank, 1024) * 2), 16)
+            if (self.compact_exchange and self.world_size > 128 and self.adaptive_route_experts == 0)
+            else None
+        )
+        if _ecc is not None:
+            _ecc = int(_ecc)
+            if _ecc < 1:
+                raise ValueError(f"exchange_cta_count must be >= 1, got {_ecc}")
+            if not self.compact_exchange:
+                raise ValueError("exchange_cta_count requires compact_exchange=True.")
+            if self.adaptive_route_experts > 0:
+                raise ValueError("Pooled exchange_cta_count does not support adaptive_route_experts > 0.")
+            self.exchange_cta_count_override = _ecc
+        elif self.compact_exchange and self.world_size > 128 and self.adaptive_route_experts == 0:
+            # A bounded pool lets exchange and sort share the device with FC12.
+            # The persistent grid can then make progress without one resident CTA per rank.
+            self._default_exchange_cta_count = min(
+                self.world_size,
+                max(4, ceil_div(self.routes_per_rank, 1024) * 2),
+                16,
+            )
+            self.exchange_cta_count_override = self._default_exchange_cta_count
+        else:
+            self._default_exchange_cta_count = None
+            self.exchange_cta_count_override = None
+
+        self._default_parallel_helper_fold = (self.exchange_cta_count_override is not None) or (self.world_size > 64)
+        _phf = impl_desc.get("parallel_helper_fold", None)
+        if _phf is None:
+            self.parallel_helper_fold = self._default_parallel_helper_fold
+        else:
+            self.parallel_helper_fold = bool(_phf)
         self.sf_padding_block = impl_desc["sf_padding_block"]
         self.pusher_cta_count = impl_desc["pusher_cta_count"]
         self.refine_participant_groups = impl_desc["refine_participant_groups"]
-        self.refine_output_stages = impl_desc["refine_output_stages"]
+        if self.refine_participant_groups > 2:
+            self.threads_per_cta = self.refine_participant_groups * 128
+        self.refine_output_stages = 1 if int(os.environ.get("MEGAMOE_REFINE_DIRECT_LIVE", "0")) > 0 else impl_desc["refine_output_stages"]
         self.smem_limit_bytes = impl_desc.get("smem_limit_bytes", self.default_smem_limit_bytes)
         # Scale factors as a bulk-copied plane gated by a flag (the refine then waits for the metadata
         # and the flag) instead of tagged LL words; faster where the SF rows are wide and the token count high.
@@ -850,13 +933,13 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
 
     @property
     def worst_case_data_rows(self) -> int:
-        if self.strided_n192:
+        if self.workspace_strided_n192:
             return (self.worst_case_padded_rows(192) // 192) * 256
         return self.worst_case_padded_rows(self.token_padding_block)
 
     @property
     def worst_case_sf_rows(self) -> int:
-        if self.strided_n192:
+        if self.workspace_strided_n192:
             return self.worst_case_data_rows
         return self.worst_case_padded_rows(self.sf_padding_block)
 
@@ -869,16 +952,26 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
     # ------------------------------------------------------------------
 
     @property
-    def helper_cta_index(self) -> int:
+    def exchange_cta_count(self) -> int:
+        if self.exchange_cta_count_override is not None:
+            return min(self.world_size, self.exchange_cta_count_override)
         return self.world_size
 
     @property
+    def use_pooled_exchange(self) -> bool:
+        return self.exchange_cta_count_override is not None
+
+    @property
+    def helper_cta_index(self) -> int:
+        return self.exchange_cta_count
+
+    @property
     def pusher_cta_begin(self) -> int:
-        return self.world_size + 1
+        return self.exchange_cta_count + 1
 
     @property
     def grid_cta_count(self) -> int:
-        return self.world_size + 1 + self.pusher_cta_count
+        return self.exchange_cta_count + 1 + self.pusher_cta_count
 
     @property
     def launch_cluster_count(self) -> int:
@@ -968,18 +1061,19 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         # tag (epoch + 1) in the high half, written with single-copy-atomic stores so a
         # word is its own readiness flag. Zeroed once at allocation and never reset:
         # the per-call tag already tells this call's words from any earlier one.
-        workspace.register(
-            self.topk_index_inbox_region,
-            cutlass.Int64,
-            (self.world_size, self.routes_per_rank),
-            buffer_space="shared",
-            stride=(self.routes_per_rank, 1),
-            byte_alignment=16,
-            reset="zero_on_first_allocate",
-        )
-        if self.apply_topk_at_fc1:
+        if self.compact_exchange and self.apply_topk_at_fc1:
             workspace.register(
-                self.topk_score_inbox_region,
+                self.topk_index_inbox_region,
+                cutlass.Int64,
+                (self.world_size, self.routes_per_rank * 2),
+                buffer_space="shared",
+                stride=(self.routes_per_rank * 2, 1),
+                byte_alignment=16,
+                reset="zero_on_first_allocate",
+            )
+        else:
+            workspace.register(
+                self.topk_index_inbox_region,
                 cutlass.Int64,
                 (self.world_size, self.routes_per_rank),
                 buffer_space="shared",
@@ -987,6 +1081,16 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                 byte_alignment=16,
                 reset="zero_on_first_allocate",
             )
+            if self.apply_topk_at_fc1:
+                workspace.register(
+                    self.topk_score_inbox_region,
+                    cutlass.Int64,
+                    (self.world_size, self.routes_per_rank),
+                    buffer_space="shared",
+                    stride=(self.routes_per_rank, 1),
+                    byte_alignment=16,
+                    reset="zero_on_first_allocate",
+                )
         # The shape is the logical column extent and the row padding is a stride.
         # Bulk copies move whole padded rows, so the trailing row's padding has to
         # be inside the region even though no index reaches it; the workspace sizes
@@ -1037,12 +1141,13 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                 reset="zero_on_first_allocate",
             )
         # Per-source routes-per-local-expert vectors, as LL words like the routes.
+        _c_cols = self.local_expert_bucket_count + (1 if self.compact_exchange else 0)
         workspace.register(
             self.count_ll_inbox_region,
             cutlass.Int64,
-            (self.world_size, self.local_expert_bucket_count),
+            (self.world_size, _c_cols),
             buffer_space="shared",
-            stride=(self.local_expert_bucket_count, 1),
+            stride=(_c_cols, 1),
             byte_alignment=16,
             reset="zero_on_first_allocate",
         )
@@ -1133,6 +1238,15 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
             buffer_space="local",
             byte_alignment=128,
         )
+        if self.runtime_tile_mode is not None:
+            workspace.register(
+                self.runtime_tile_choice_region,
+                cutlass.Int32,
+                (1,),
+                buffer_space="local",
+                byte_alignment=16,
+                reset="zero_on_first_allocate",
+            )
         for region_name in (
             self.sizes_ready_region,
             self.prefix_ready_region,
@@ -1153,6 +1267,19 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         workspace.register(
             self.fc1_sf_ready_region, cutlass.Int32, (self.experts_per_rank,), buffer_space="local", reset="tail_reset"
         )
+        if self.use_pooled_exchange:
+            workspace.register(
+                self.pooled_expert_cnt_region, cutlass.Int32, (self.expert_count,), buffer_space="local", reset="tail_reset"
+            )
+            workspace.register(
+                self.pooled_peer_cnt_region, cutlass.Int32, (self.world_size,), buffer_space="local", reset="tail_reset"
+            )
+            workspace.register(
+                self.pooled_send_arrived_region, cutlass.Int32, (1,), buffer_space="local", reset="tail_reset"
+            )
+            workspace.register(
+                self.pooled_sort_cursor_region, cutlass.Int32, (1,), buffer_space="local", reset="tail_reset"
+            )
 
     # ------------------------------------------------------------------
     # SMEM plan
@@ -1189,7 +1316,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         if self.exchange_count_tables_in_plan:
             for region_name in (self.exchange_histogram_region,):
                 exchange.register_tensor(
-                    region_name, cutlass.Int32, (self.local_expert_bucket_count,), byte_alignment=16
+                    region_name, cutlass.Int32, (self.local_expert_bucket_count + (1 if self.compact_exchange else 0),), byte_alignment=16
                 )
         if self.adaptive_route_experts > 0:
             # The route table's leading entries (AdaptiveRouteMixin._adaptive_table_load): every exchange CTA maps
@@ -1467,6 +1594,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
             block=[self.threads_per_cta, 1, 1],
             min_blocks_per_mp=1,
             stream=stream,
+            use_pdl=(os.environ.get("MEGAMOE_TC_USE_PDL", "0") != "0"),
         )
 
     @cute.kernel
@@ -1524,16 +1652,20 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         # the target is known without the epoch. In a pipeline the previous tail is long done by
         # the time the next MoE call starts, so this normally costs one load. Released dependents
         # come after it, so the main kernel of this call is ordered after that tail too.
+        if cutlass.const_expr(os.environ.get("MEGAMOE_TC_USE_PDL", "0") == "1"):
+            cute.arch.griddepcontrol_wait()
         if thread_idx == Int32(0):
             calls_done = cute.arch.load(device_workspace.ptr(self.call_sync_region), Int32, sem="relaxed", scope="gpu")
             spin_wait(
                 device_workspace.ptr(GenphaseTail.epoch_region),
                 lambda value: value == calls_done,
                 scope="gpu",
-                sleep_cycles=64,
+                sleep_cycles=int(os.environ.get("MEGAMOE_SPIN_SLEEP", "64")),
             )
         cute.arch.sync_threads()
         cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(os.environ.get("MEGAMOE_TC_USE_PDL", "0") == "2"):
+            cute.arch.griddepcontrol_wait()
 
         adaptive = None
         if cutlass.const_expr(self.adaptive_route_experts > 0):
@@ -1547,21 +1679,35 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                 adaptive_stats_first,
             )
 
-        if linear_cta_idx < Int32(self.world_size):
-            # Dual identity: this CTA sends to peer `linear_cta_idx` and then
-            # counting-sorts what that same peer sent back.
-            self._run_exchange(
-                device_workspace,
-                peer_rank_ptr_mapper,
-                local_rank,
-                topk_indices,
-                topk_scores,
-                smem_base,
-                linear_cta_idx,
-                thread_idx,
-                adaptive,
-            )
-            self._run_sort(device_workspace, local_rank, smem_base, linear_cta_idx, thread_idx)
+        if linear_cta_idx < Int32(self.exchange_cta_count):
+            if cutlass.const_expr(self.use_pooled_exchange):
+                self._run_exchange_pooled(
+                    device_workspace,
+                    peer_rank_ptr_mapper,
+                    local_rank,
+                    topk_indices,
+                    topk_scores,
+                    smem_base,
+                    linear_cta_idx,
+                    thread_idx,
+                )
+                self._run_sort_pooled(device_workspace, local_rank, smem_base, thread_idx)
+            else:
+                self._run_exchange(
+                    device_workspace,
+                    peer_rank_ptr_mapper,
+                    local_rank,
+                    topk_indices,
+                    topk_scores,
+                    smem_base,
+                    linear_cta_idx,
+                    thread_idx,
+                    adaptive,
+                )
+                self._run_sort(device_workspace, local_rank, smem_base, linear_cta_idx, thread_idx)
+            if cutlass.const_expr(os.environ.get("MEGAMOE_EXCH_JOIN_REFINE", "0") == "1"):
+                cute.arch.sync_threads()
+                self._run_refine(device_workspace, smem_base, thread_idx)
             self._leave(device_workspace, thread_idx)
             exit()
         elif linear_cta_idx == Int32(self.helper_cta_index):
@@ -1604,6 +1750,242 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
     # ------------------------------------------------------------------
     # Roles
     # ------------------------------------------------------------------
+
+
+    @cute.jit
+    def _run_exchange_pooled(
+        self,
+        device_workspace: DeviceWorkspace,
+        peer_rank_ptr_mapper: SymmetricBufferDevice,
+        local_rank: Int32,
+        topk_indices: cute.Tensor,
+        topk_scores: Optional[cute.Tensor],
+        smem_base: cute.Pointer,
+        cta_id: Int32,
+        thread_idx: Int32,
+    ) -> None:
+        """1-pass W-independent token-sharded exchange across C_ex CTAs (O(T*K) total, zero duplicate reads)."""
+        iket.range_push("exchange.pooled")
+        call_tag = self._call_tag(device_workspace)
+        tag_high = Int64(call_tag) << Int64(32)
+        raw_indices = cute.make_tensor(topk_indices.iterator, cute.make_layout((self.routes_per_rank,)))
+        if cutlass.const_expr(self.apply_topk_at_fc1):
+            score_bits = cute.make_tensor(
+                cute.recast_ptr(topk_scores.iterator, dtype=cutlass.Int32), cute.make_layout((self.routes_per_rank,))
+            )
+        exp_cnt_ptr = device_workspace.ptr(self.pooled_expert_cnt_region)
+        peer_cnt_ptr = device_workspace.ptr(self.pooled_peer_cnt_region)
+        own_index_slab = device_workspace.tensor(self.topk_index_inbox_region)[local_rank, None].iterator.toint()
+        own_count_slab = device_workspace.tensor(self.count_ll_inbox_region)[local_rank, None].iterator.toint()
+
+        stride = Int32(self.exchange_cta_count * self.threads_per_cta)
+        route = cta_id * Int32(self.threads_per_cta) + thread_idx
+        while route < Int32(self.routes_per_rank):
+            raw_index = raw_indices[route]
+            if cutlass.Uint32(raw_index) < cutlass.Uint32(self.expert_count):
+                g_exp = Int32(raw_index)
+                dst = g_exp // Int32(self.experts_per_rank)
+                le = g_exp - dst * Int32(self.experts_per_rank)
+                off = Int32(cute.arch.atomic_add(exp_cnt_ptr + g_exp, Int32(1), sem="relaxed", scope="gpu"))
+                cidx = Int32(cute.arch.atomic_add(peer_cnt_ptr + dst, Int32(1), sem="relaxed", scope="gpu"))
+                tok = route // Int32(self.topk)
+                slt = route % Int32(self.topk)
+                packed32 = (tok << Int32(22)) | (slt << Int32(18)) | (le << Int32(10)) | off
+                peer_offset = peer_rank_ptr_mapper.map(Int64(0), dst, Int64(0))
+                w_lo = tag_high | (Int64(packed32) & Int64(0xFFFFFFFF))
+                if cutlass.const_expr(self.apply_topk_at_fc1):
+                    w_hi = tag_high | (Int64(score_bits[route]) & Int64(0xFFFFFFFF))
+                    st_relaxed_sys_v2_b64(own_index_slab + peer_offset + Int64(cidx) * Int64(16), w_lo, w_hi)
+                else:
+                    st_relaxed_sys_b64(own_index_slab + peer_offset + Int64(cidx) * Int64(8), w_lo)
+            route = route + stride
+
+        cute.arch.sync_threads()
+        histogram = self._smem_workspace.tensor(self.exchange_histogram_region, smem_base)
+        if thread_idx == Int32(0):
+            arrived = cute.arch.atomic_add(
+                device_workspace.ptr(self.pooled_send_arrived_region), Int32(1), sem="acq_rel", scope="gpu"
+            )
+            histogram[Int32(0)] = Int32(1) if arrived == Int32(self.exchange_cta_count - 1) else Int32(0)
+        cute.arch.sync_threads()
+        if histogram[Int32(0)] == Int32(1):
+            exp_cnt = device_workspace.tensor(self.pooled_expert_cnt_region)
+            peer_cnt = device_workspace.tensor(self.pooled_peer_cnt_region)
+            for e_round in cutlass.range_constexpr(ceil_div(self.expert_count, self.threads_per_cta)):
+                g_exp = Int32(e_round * self.threads_per_cta) + thread_idx
+                if g_exp < Int32(self.expert_count):
+                    dst = g_exp // Int32(self.experts_per_rank)
+                    le = g_exp - dst * Int32(self.experts_per_rank)
+                    poff = peer_rank_ptr_mapper.map(Int64(0), dst, Int64(0))
+                    cv = Int64(exp_cnt[g_exp]) & Int64(0xFFFFFFFF)
+                    st_relaxed_sys_b64(own_count_slab + poff + Int64(le) * Int64(8), tag_high | cv)
+            for p_round in cutlass.range_constexpr(ceil_div(self.world_size, self.threads_per_cta)):
+                dst = Int32(p_round * self.threads_per_cta) + thread_idx
+                if dst < Int32(self.world_size):
+                    poff = peer_rank_ptr_mapper.map(Int64(0), dst, Int64(0))
+                    nv = Int64(peer_cnt[dst]) & Int64(0xFFFFFFFF)
+                    st_relaxed_sys_b64(
+                        own_count_slab + poff + Int64(self.local_expert_bucket_count) * Int64(8),
+                        tag_high | nv,
+                    )
+        cute.arch.sync_threads()
+        iket.range_pop()
+
+    @cute.jit
+    def _run_sort_pooled(
+        self,
+        device_workspace: DeviceWorkspace,
+        local_rank: Int32,
+        smem_base: cute.Pointer,
+        thread_idx: Int32,
+    ) -> None:
+        """Dynamic CTA pool claiming src in [0..W): skips n_valid==0 empty peers in O(1), scatters non-empty via 16B v2.b64."""
+        iket.range_push("sort.pooled")
+        call_tag = self._call_tag(device_workspace)
+        histogram = self._smem_workspace.tensor(self.sort_histogram_region, smem_base)
+        base_row = self._smem_workspace.tensor(self.sort_prefix_region, smem_base)
+        cursor_ptr = device_workspace.ptr(self.pooled_sort_cursor_region)
+        source_expert_base = device_workspace.tensor(self.source_expert_base_region)
+        gather_index = device_workspace.tensor(self.gather_index_region)
+        row_source_ll_address = Int64(0)
+        row_source_ll_address = Int64(0)
+        if cutlass.const_expr(not self.sf_plain_transport):
+            row_source_ll_address = device_workspace.ptr(self.refine_row_source_ll_region).toint()
+        token_metadata = device_workspace.tensor(self.token_src_metadata_region)
+        routed_scores = self.fc1_topk_scores_tensor(device_workspace)
+
+        done_srcs = Int32(0)
+        prefix_ready_seen = cutlass.Boolean(False)
+        keep_claiming = cutlass.Boolean(True)
+        while keep_claiming:
+            if thread_idx == Int32(0):
+                histogram[Int32(0)] = Int32(cute.arch.atomic_add(cursor_ptr, Int32(1), sem="relaxed", scope="gpu"))
+            cute.arch.sync_threads()
+            source_rank = histogram[Int32(0)]
+            if source_rank >= Int32(self.world_size):
+                keep_claiming = cutlass.Boolean(False)
+            else:
+                count_inbox_addr = device_workspace.tensor(self.count_ll_inbox_region)[source_rank, None].iterator.toint()
+                if thread_idx == Int32(0):
+                    _naddr = count_inbox_addr + Int64(self.local_expert_bucket_count) * Int64(8)
+                    _nw = load_ll_word(_naddr)
+                    while Int32(_nw >> Int64(32)) != call_tag:
+                        _nw = load_ll_word(_naddr)
+                    histogram[Int32(1)] = Int32(_nw & Int64(0xFFFFFFFF))
+                cute.arch.sync_threads()
+                n_valid = histogram[Int32(1)]
+                if n_valid > Int32(0):
+                    index_slab_address = device_workspace.tensor(self.topk_index_inbox_region)[source_rank, None].iterator.toint()
+                    w0_p32 = Int32(0)
+                    w0_sc32 = Int32(0)
+                    if thread_idx < n_valid:
+                        if cutlass.const_expr(self.apply_topk_at_fc1):
+                            _a0 = index_slab_address + Int64(thread_idx) * Int64(16)
+                            _lo0, _hi0 = ld_relaxed_sys_v2_b64(_a0)
+                            while (Int32(_lo0 >> Int64(32)) != call_tag) or (Int32(_hi0 >> Int64(32)) != call_tag):
+                                _lo0, _hi0 = ld_relaxed_sys_v2_b64(_a0)
+                            w0_p32 = Int32(_lo0 & Int64(0xFFFFFFFF))
+                            w0_sc32 = Int32(_hi0 & Int64(0xFFFFFFFF))
+                        else:
+                            _a0 = index_slab_address + Int64(thread_idx) * Int64(8)
+                            _lo0 = load_ll_word(_a0)
+                            while Int32(_lo0 >> Int64(32)) != call_tag:
+                                _lo0 = load_ll_word(_a0)
+                            w0_p32 = Int32(_lo0 & Int64(0xFFFFFFFF))
+                    if not prefix_ready_seen:
+                        if thread_idx == Int32(0):
+                            spin_wait(device_workspace.ptr(self.prefix_ready_region), lambda value: value == Int32(1), scope="gpu")
+                        cute.arch.sync_threads()
+                        prefix_ready_seen = cutlass.Boolean(True)
+                    for bucket_round in cutlass.range_constexpr(ceil_div(self.local_expert_bucket_count, self.threads_per_cta)):
+                        bucket = Int32(bucket_round * self.threads_per_cta) + thread_idx
+                        if bucket < Int32(self.local_expert_bucket_count):
+                            base_row[bucket] = source_expert_base[source_rank, bucket]
+                    cute.arch.sync_threads()
+                    dense_row_begin = source_rank * Int32(self.max_tokens_per_rank)
+                    if thread_idx < n_valid:
+                        source_token = (w0_p32 >> Int32(22)) & Int32(0x3FF)
+                        source_slot = (w0_p32 >> Int32(18)) & Int32(0xF)
+                        _bkt = (w0_p32 >> Int32(10)) & Int32(0xFF)
+                        _off = w0_p32 & Int32(0x3FF)
+                        pool_row = Int32(0)
+                        if cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+                            if device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] == Int32(0):
+                                _r = base_row[_bkt] + _off
+                                _db = device_workspace.tensor(self.data_expert_base_region)[_bkt]
+                                pool_row = _db + (_r // Int32(192)) * Int32(256) + (_r % Int32(192))
+                            else:
+                                pool_row = base_row[_bkt] + _off
+                        elif cutlass.const_expr(self.strided_n192):
+                            _r = base_row[_bkt] + _off
+                            _db = device_workspace.tensor(self.data_expert_base_region)[_bkt]
+                            pool_row = _db + (_r // Int32(192)) * Int32(256) + (_r % Int32(192))
+                        else:
+                            pool_row = base_row[_bkt] + _off
+                        gather_index[pool_row] = dense_row_begin + source_token
+                        if cutlass.const_expr(not self.sf_plain_transport):
+                            st_relaxed_gpu_b64(
+                                row_source_ll_address + Int64(pool_row) * Int64(8),
+                                (Int64(call_tag) << Int64(32)) | Int64(dense_row_begin + source_token),
+                            )
+                        token_metadata[pool_row] = TokenSrcMetadata(
+                            src_rank=source_rank, src_token=source_token, src_topk=source_slot
+                        ).pack()
+                        if cutlass.const_expr(self.apply_topk_at_fc1):
+                            routed_scores[pool_row] = _int32_bits_to_float32(w0_sc32)
+                    cidx = thread_idx + Int32(self.threads_per_cta)
+                    while cidx < n_valid:
+                        p32 = Int32(0)
+                        sc32 = Int32(0)
+                        if cutlass.const_expr(self.apply_topk_at_fc1):
+                            _ac = index_slab_address + Int64(cidx) * Int64(16)
+                            _lo, _hi = ld_relaxed_sys_v2_b64(_ac)
+                            while (Int32(_lo >> Int64(32)) != call_tag) or (Int32(_hi >> Int64(32)) != call_tag):
+                                _lo, _hi = ld_relaxed_sys_v2_b64(_ac)
+                            p32 = Int32(_lo & Int64(0xFFFFFFFF))
+                            sc32 = Int32(_hi & Int64(0xFFFFFFFF))
+                        else:
+                            _ac = index_slab_address + Int64(cidx) * Int64(8)
+                            _lo = load_ll_word(_ac)
+                            while Int32(_lo >> Int64(32)) != call_tag:
+                                _lo = load_ll_word(_ac)
+                            p32 = Int32(_lo & Int64(0xFFFFFFFF))
+                        source_token = (p32 >> Int32(22)) & Int32(0x3FF)
+                        source_slot = (p32 >> Int32(18)) & Int32(0xF)
+                        _bkt = (p32 >> Int32(10)) & Int32(0xFF)
+                        _off = p32 & Int32(0x3FF)
+                        pool_row = Int32(0)
+                        if cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+                            if device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] == Int32(0):
+                                _r = base_row[_bkt] + _off
+                                _db = device_workspace.tensor(self.data_expert_base_region)[_bkt]
+                                pool_row = _db + (_r // Int32(192)) * Int32(256) + (_r % Int32(192))
+                            else:
+                                pool_row = base_row[_bkt] + _off
+                        elif cutlass.const_expr(self.strided_n192):
+                            _r = base_row[_bkt] + _off
+                            _db = device_workspace.tensor(self.data_expert_base_region)[_bkt]
+                            pool_row = _db + (_r // Int32(192)) * Int32(256) + (_r % Int32(192))
+                        else:
+                            pool_row = base_row[_bkt] + _off
+                        gather_index[pool_row] = dense_row_begin + source_token
+                        if cutlass.const_expr(not self.sf_plain_transport):
+                            st_relaxed_gpu_b64(
+                                row_source_ll_address + Int64(pool_row) * Int64(8),
+                                (Int64(call_tag) << Int64(32)) | Int64(dense_row_begin + source_token),
+                            )
+                        token_metadata[pool_row] = TokenSrcMetadata(
+                            src_rank=source_rank, src_token=source_token, src_topk=source_slot
+                        ).pack()
+                        if cutlass.const_expr(self.apply_topk_at_fc1):
+                            routed_scores[pool_row] = _int32_bits_to_float32(sc32)
+                        cidx = cidx + Int32(self.threads_per_cta)
+                done_srcs = done_srcs + Int32(1)
+                cute.arch.sync_threads()
+        if thread_idx == Int32(0):
+            if done_srcs > Int32(0):
+                red_async_add_release_gpu_s32(device_workspace.ptr(self.metadata_ready_region), done_srcs)
+        iket.range_pop()
 
     @cute.jit
     def _run_exchange(
@@ -1707,6 +2089,9 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
             bucket = Int32(bucket_round * self.threads_per_cta) + thread_idx
             if bucket < Int32(self.local_expert_bucket_count):
                 histogram[bucket] = Int32(0)
+        if cutlass.const_expr(self.compact_exchange):
+            if thread_idx == Int32(0):
+                histogram[Int32(self.local_expert_bucket_count)] = Int32(0)
         cute.arch.sync_threads()
 
         if cutlass.const_expr(self.exchange_stages_topk_indices):
@@ -1780,22 +2165,67 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                 score_bits = cute.make_tensor(
                     cute.recast_ptr(topk_scores.iterator, dtype=cutlass.Int32), cute.make_layout((self.routes_per_rank,))
                 )
-            score_slab_address = (
-                device_workspace.tensor(self.topk_score_inbox_region)[local_rank, None].iterator.toint() + peer_offset
-            )
+            score_slab_address = Int64(0)
+            if cutlass.const_expr(not self.compact_exchange):
+                score_slab_address = (
+                    device_workspace.tensor(self.topk_score_inbox_region)[local_rank, None].iterator.toint() + peer_offset
+                )
         for bucket_round in cutlass.range_constexpr(ceil_div(self.local_expert_bucket_count, self.threads_per_cta)):
             bucket = Int32(bucket_round * self.threads_per_cta) + thread_idx
             if bucket < Int32(self.local_expert_bucket_count):
                 count_value = Int64(histogram[bucket]) & Int64(0xFFFFFFFF)
                 st_relaxed_sys_b64(count_slab_address + Int64(bucket) * Int64(8), tag_high | count_value)
-        for route_round in cutlass.range_constexpr(route_rounds):
-            route = Int32(route_round * self.threads_per_cta) + thread_idx
-            if route < Int32(self.routes_per_rank):
-                value = Int64(route_words[route_round]) & Int64(0xFFFFFFFF)
-                st_relaxed_sys_b64(index_slab_address + Int64(route) * Int64(8), tag_high | value)
-                if cutlass.const_expr(self.apply_topk_at_fc1):
-                    score_value = Int64(score_bits[route]) & Int64(0xFFFFFFFF)
-                    st_relaxed_sys_b64(score_slab_address + Int64(route) * Int64(8), tag_high | score_value)
+        if cutlass.const_expr(self.compact_exchange):
+            lane_idx = thread_idx & Int32(31)
+            lane_lt_mask = (cutlass.Uint32(1) << cutlass.Uint32(lane_idx)) - cutlass.Uint32(1)
+            for route_round in cutlass.range_constexpr(route_rounds):
+                route = Int32(route_round * self.threads_per_cta) + thread_idx
+                rw = route_words[route_round]
+                is_val = (route < Int32(self.routes_per_rank)) and (rw != Int32(self.route_word_invalid))
+                bmask = cutlass.Uint32(cute.arch.vote_ballot_sync(is_val))
+                if bmask != cutlass.Uint32(0):
+                    w_cnt = Int32(cute.arch.popc(bmask))
+                    first_lane = Int32(cute.arch.clz(cute.arch.brev(bmask)))
+                    w_base = Int32(0)
+                    if lane_idx == first_lane:
+                        w_base = Int32(
+                            cute.arch.atomic_add(
+                                histogram.iterator + Int32(self.local_expert_bucket_count),
+                                w_cnt,
+                                sem="relaxed",
+                                scope="cta",
+                            )
+                        )
+                    w_base = cute.arch.shuffle_sync(w_base, offset=first_lane, mask=0xFFFFFFFF, mask_and_clamp=31)
+                    if is_val:
+                        cidx = w_base + Int32(cute.arch.popc(bmask & lane_lt_mask))
+                        tok = route // Int32(self.topk)
+                        slt = route % Int32(self.topk)
+                        le = rw >> Int32(16)
+                        off = rw & Int32(0xFFFF)
+                        packed32 = (tok << Int32(22)) | (slt << Int32(18)) | (le << Int32(10)) | off
+                        w_lo = tag_high | (Int64(packed32) & Int64(0xFFFFFFFF))
+                        if cutlass.const_expr(self.apply_topk_at_fc1):
+                            w_hi = tag_high | (Int64(score_bits[route]) & Int64(0xFFFFFFFF))
+                            st_relaxed_sys_v2_b64(index_slab_address + Int64(cidx) * Int64(16), w_lo, w_hi)
+                        else:
+                            st_relaxed_sys_b64(index_slab_address + Int64(cidx) * Int64(8), w_lo)
+            cute.arch.sync_threads()
+            if thread_idx == Int32(0):
+                n_val64 = Int64(histogram[Int32(self.local_expert_bucket_count)]) & Int64(0xFFFFFFFF)
+                st_relaxed_sys_b64(
+                    count_slab_address + Int64(self.local_expert_bucket_count) * Int64(8),
+                    tag_high | n_val64,
+                )
+        else:
+            for route_round in cutlass.range_constexpr(route_rounds):
+                route = Int32(route_round * self.threads_per_cta) + thread_idx
+                if route < Int32(self.routes_per_rank):
+                    value = Int64(route_words[route_round]) & Int64(0xFFFFFFFF)
+                    st_relaxed_sys_b64(index_slab_address + Int64(route) * Int64(8), tag_high | value)
+                    if cutlass.const_expr(self.apply_topk_at_fc1):
+                        score_value = Int64(score_bits[route]) & Int64(0xFFFFFFFF)
+                        st_relaxed_sys_b64(score_slab_address + Int64(route) * Int64(8), tag_high | score_value)
         cute.arch.sync_threads()
         iket.range_pop()
 
@@ -2230,29 +2660,61 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                 row_address = own_plane_address + Int64(local_rank * Int32(self.max_tokens_per_rank) + token) * Int64(
                     self.sf_ll_row_words * 8
                 )
-                for _step in cutlass.range_constexpr(self.world_size):
-                    _peer = (
-                        (local_rank + Int32(1 + _step)) % Int32(self.world_size)
-                        if cutlass.const_expr(self.peer_ring_order)
-                        else Int32(_step)
-                    )
-                    _mw = _peer >> Int32(5)
-                    _pb = cutlass.Uint32(1) << cutlass.Uint32(_peer & Int32(31))
-                    _mask_w = destination_masks[token_round, 0]
-                    if cutlass.const_expr(self.destination_mask_words > 1):
-                        for _w in cutlass.range_constexpr(1, self.destination_mask_words):
-                            if _mw == Int32(_w):
-                                _mask_w = destination_masks[token_round, _w]
-                    if (_mask_w & _pb) != cutlass.Uint32(0):
-                        peer_row_address = peer_rank_ptr_mapper.map(row_address, _peer, Int64(0))
-                        for pair_round in cutlass.range_constexpr(self.sf_ll_pairs_per_lane):
-                            pair_idx = Int32(pair_round * 32) + lane_idx
-                            if pair_idx < Int32(pairs):
-                                st_relaxed_sys_v2_b64(
-                                    peer_row_address + Int64(pair_idx) * Int64(16),
-                                    tag_high | (values[pair_round] & Int64(0xFFFFFFFF)),
-                                    tag_high | ((values[pair_round] >> Int64(32)) & Int64(0xFFFFFFFF)),
-                                )
+                if cutlass.const_expr(self.sparse_peer_push):
+                    # Scan the peer bitmap one 32-bit word at a time.
+                    _start_p = (local_rank + Int32(1)) % Int32(self.world_size) if cutlass.const_expr(self.peer_ring_order) else Int32(0)
+                    _start_w = _start_p >> Int32(5)
+                    _start_b = _start_p & Int32(31)
+                    _n_words = self.destination_mask_words
+                    _total_w_iters = _n_words + (1 if self.peer_ring_order else 0)
+                    for _wi in cutlass.range_constexpr(_total_w_iters):
+                        _w_idx = (_start_w + Int32(_wi)) % Int32(_n_words) if cutlass.const_expr(self.peer_ring_order) else Int32(_wi)
+                        _mw = destination_masks[token_round, 0]
+                        if cutlass.const_expr(_n_words > 1):
+                            for _k in cutlass.range_constexpr(1, _n_words):
+                                if _w_idx == Int32(_k):
+                                    _mw = destination_masks[token_round, _k]
+                        if cutlass.const_expr(self.peer_ring_order and _wi == 0):
+                            _mw = _mw & (cutlass.Uint32(0xFFFFFFFF) << cutlass.Uint32(_start_b))
+                        elif cutlass.const_expr(self.peer_ring_order and _wi == _n_words):
+                            _mw = _mw & ((cutlass.Uint32(1) << cutlass.Uint32(_start_b)) - cutlass.Uint32(1))
+                        while _mw != cutlass.Uint32(0):
+                            _bit = Int32(cute.arch.clz(cute.arch.brev(_mw)))
+                            _mw = _mw & (_mw - cutlass.Uint32(1))
+                            _peer = (_w_idx << Int32(5)) + _bit
+                            peer_row_address = peer_rank_ptr_mapper.map(row_address, _peer, Int64(0))
+                            for pair_round in cutlass.range_constexpr(self.sf_ll_pairs_per_lane):
+                                pair_idx = Int32(pair_round * 32) + lane_idx
+                                if pair_idx < Int32(pairs):
+                                    st_relaxed_sys_v2_b64(
+                                        peer_row_address + Int64(pair_idx) * Int64(16),
+                                        tag_high | (values[pair_round] & Int64(0xFFFFFFFF)),
+                                        tag_high | ((values[pair_round] >> Int64(32)) & Int64(0xFFFFFFFF)),
+                                    )
+                else:
+                    for _step in cutlass.range_constexpr(self.world_size):
+                        _peer = (
+                            (local_rank + Int32(1 + _step)) % Int32(self.world_size)
+                            if cutlass.const_expr(self.peer_ring_order)
+                            else Int32(_step)
+                        )
+                        _mw = _peer >> Int32(5)
+                        _pb = cutlass.Uint32(1) << cutlass.Uint32(_peer & Int32(31))
+                        _mask_w = destination_masks[token_round, 0]
+                        if cutlass.const_expr(self.destination_mask_words > 1):
+                            for _w in cutlass.range_constexpr(1, self.destination_mask_words):
+                                if _mw == Int32(_w):
+                                    _mask_w = destination_masks[token_round, _w]
+                        if (_mask_w & _pb) != cutlass.Uint32(0):
+                            peer_row_address = peer_rank_ptr_mapper.map(row_address, _peer, Int64(0))
+                            for pair_round in cutlass.range_constexpr(self.sf_ll_pairs_per_lane):
+                                pair_idx = Int32(pair_round * 32) + lane_idx
+                                if pair_idx < Int32(pairs):
+                                    st_relaxed_sys_v2_b64(
+                                        peer_row_address + Int64(pair_idx) * Int64(16),
+                                        tag_high | (values[pair_round] & Int64(0xFFFFFFFF)),
+                                        tag_high | ((values[pair_round] >> Int64(32)) & Int64(0xFFFFFFFF)),
+                                    )
 
     @cute.jit
     def _preload_first_row(
@@ -2345,7 +2807,49 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                 iket.range_push("pusher.out_of_smem")
                 destination_row = destination_plane[local_rank, token, None]
                 _dst_row_base = destination_row.iterator.toint()
-                if cutlass.const_expr(self.peer_ring_order or peer_split > 1):
+                if cutlass.const_expr(self.sparse_peer_push):
+                    # Preserve ring order and the peer split across bitmap words.
+                    _start_p = (local_rank + Int32(1)) % Int32(self.world_size) if cutlass.const_expr(self.peer_ring_order) else Int32(0)
+                    _start_w = _start_p >> Int32(5)
+                    _start_b = _start_p & Int32(31)
+                    _n_words = self.destination_mask_words
+                    _total_w_iters = _n_words + (1 if self.peer_ring_order else 0)
+                    _ps_mask32 = 0
+                    if cutlass.const_expr(peer_split > 1):
+                        for _b in range(0, 32, peer_split):
+                            _ps_mask32 |= 1 << _b
+                    for _wi in cutlass.range_constexpr(_total_w_iters):
+                        _w_idx = (_start_w + Int32(_wi)) % Int32(_n_words) if cutlass.const_expr(self.peer_ring_order) else Int32(_wi)
+                        _mw = destination_masks[token_round, 0]
+                        if cutlass.const_expr(_n_words > 1):
+                            for _k in cutlass.range_constexpr(1, _n_words):
+                                if _w_idx == Int32(_k):
+                                    _mw = destination_masks[token_round, _k]
+                        if cutlass.const_expr(self.peer_ring_order and _wi == 0):
+                            _mw = _mw & (cutlass.Uint32(0xFFFFFFFF) << cutlass.Uint32(_start_b))
+                        elif cutlass.const_expr(self.peer_ring_order and _wi == _n_words):
+                            _mw = _mw & ((cutlass.Uint32(1) << cutlass.Uint32(_start_b)) - cutlass.Uint32(1))
+                        if cutlass.const_expr(peer_split > 1):
+                            _w_base_step = ((_w_idx << Int32(5)) - _start_p) & Int32(peer_split - 1)
+                            _grp_shift = (peer_group - _w_base_step) & Int32(peer_split - 1)
+                            _mw = _mw & (cutlass.Uint32(_ps_mask32) << cutlass.Uint32(_grp_shift))
+                        while _mw != cutlass.Uint32(0):
+                            _bit = Int32(cute.arch.clz(cute.arch.brev(_mw)))
+                            _mw = _mw & (_mw - cutlass.Uint32(1))
+                            _peer = (_w_idx << Int32(5)) + _bit
+                            peer_offset = peer_rank_ptr_mapper.map(Int64(0), _peer, Int64(0))
+                            with cute.arch.elect_one():
+                                cp_async_bulk_s2g(
+                                    cute.make_ptr(
+                                        destination_plane.element_type,
+                                        _dst_row_base + peer_offset,
+                                        AddressSpace.gmem,
+                                        assumed_align=16,
+                                    ),
+                                    slot_stage.iterator,
+                                    Int32(row_bytes),
+                                )
+                elif cutlass.const_expr(self.peer_ring_order or peer_split > 1):
                     _steps = self.world_size // peer_split
                     for _st in cutlass.range_constexpr(_steps):
                         _ring_step = Int32(_st * peer_split) + peer_group
@@ -2506,108 +3010,249 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         cute.arch.sync_threads()
         call_tag = self._call_tag(device_workspace)
 
-        iket.range_push("sort.count")
-        route_rounds = ceil_div(self.routes_per_rank, self.threads_per_cta)
-        buckets = cute.make_rmem_tensor((route_rounds,), cutlass.Int32)
-        offsets = cute.make_rmem_tensor((route_rounds,), cutlass.Int32)
+        if cutlass.const_expr(self.compact_exchange):
+            iket.range_push("sort.sol_poll")
+            count_inbox_addr = device_workspace.tensor(self.count_ll_inbox_region)[source_rank, None].iterator.toint()
+            if thread_idx == Int32(0):
+                _naddr = count_inbox_addr + Int64(self.local_expert_bucket_count) * Int64(8)
+                _nw = load_ll_word(_naddr)
+                while Int32(_nw >> Int64(32)) != call_tag:
+                    _nw = load_ll_word(_naddr)
+                histogram[Int32(0)] = Int32(_nw & Int64(0xFFFFFFFF))
+            cute.arch.sync_threads()
+            n_valid = histogram[Int32(0)]
+            index_slab_address = device_workspace.tensor(self.topk_index_inbox_region)[source_rank, None].iterator.toint()
 
-        # Indexed with the (token, slot) pair rather than a flat route number. A
-        # single integer coordinate into a rank-2 layout walks it leftmost-mode
-        # fastest, which would classify one route while labelling another; the pair
-        # is both the address and the route identity, so the two cannot drift.
-        index_slab_address = device_workspace.tensor(self.topk_index_inbox_region)[source_rank, None].iterator.toint()
-        local_expert_begin = local_rank * Int32(self.experts_per_rank)
+            w0_p32 = Int32(0)
+            w0_sc32 = Int32(0)
+            if thread_idx < n_valid:
+                if cutlass.const_expr(self.apply_topk_at_fc1):
+                    _a0 = index_slab_address + Int64(thread_idx) * Int64(16)
+                    _lo0, _hi0 = ld_relaxed_sys_v2_b64(_a0)
+                    while (Int32(_lo0 >> Int64(32)) != call_tag) or (Int32(_hi0 >> Int64(32)) != call_tag):
+                        _lo0, _hi0 = ld_relaxed_sys_v2_b64(_a0)
+                    w0_p32 = Int32(_lo0 & Int64(0xFFFFFFFF))
+                    w0_sc32 = Int32(_hi0 & Int64(0xFFFFFFFF))
+                else:
+                    _a0 = index_slab_address + Int64(thread_idx) * Int64(8)
+                    _lo0 = load_ll_word(_a0)
+                    while Int32(_lo0 >> Int64(32)) != call_tag:
+                        _lo0 = load_ll_word(_a0)
+                    w0_p32 = Int32(_lo0 & Int64(0xFFFFFFFF))
+            iket.range_pop()
 
-        # All of a chunk's route words are loaded before any tag is tested: polling them
-        # one at a time costs one dependent round trip per route round (8 for 2048
-        # routes), even when every word has already landed.
-        present_invalid = (Int64(call_tag) << Int64(32)) | Int64(self.route_word_invalid)
-        for chunk_begin in cutlass.range_constexpr(0, route_rounds, self.sort_poll_chunk):
-            chunk_rounds = min(self.sort_poll_chunk, route_rounds - chunk_begin)
-            words = cute.make_rmem_tensor((chunk_rounds,), Int64)
-            addresses = cute.make_rmem_tensor((chunk_rounds,), Int64)
-            for j in cutlass.range_constexpr(chunk_rounds):
-                route = Int32((chunk_begin + j) * self.threads_per_cta) + thread_idx
-                addresses[j] = index_slab_address + Int64(route) * Int64(8)
-                # A route past the plane reads as a present, unrouted word.
-                words[j] = present_invalid
-                if route < Int32(self.routes_per_rank):
-                    words[j] = load_ll_word(addresses[j])
-            poll_ll_words(words, addresses, chunk_rounds, call_tag)
-            for j in cutlass.range_constexpr(chunk_rounds):
-                # The sender packed (local expert, offset in this source's segment).
-                route_word = Int32(words[j] & Int64(0xFFFFFFFF))
-                buckets[chunk_begin + j] = Int32(self.trash_bucket_index)
-                offsets[chunk_begin + j] = Int32(0)
-                if route_word != Int32(self.route_word_invalid):
-                    buckets[chunk_begin + j] = route_word >> Int32(16)
-                    offsets[chunk_begin + j] = route_word & Int32(0xFFFF)
-        iket.range_pop()
+            iket.range_push("sort.wait_prefix")
+            if thread_idx == Int32(0):
+                spin_wait(device_workspace.ptr(self.prefix_ready_region), lambda value: value == Int32(1), scope="gpu")
+            cute.arch.sync_threads()
+            iket.range_pop()
 
-        iket.range_push("sort.wait_prefix")
-        if thread_idx == Int32(0):
-            spin_wait(device_workspace.ptr(self.prefix_ready_region), lambda value: value == Int32(1), scope="gpu")
-        cute.arch.sync_threads()
-        iket.range_pop()
+            iket.range_push("sort.sol_scatter")
+            source_expert_base = device_workspace.tensor(self.source_expert_base_region)
+            for bucket_round in cutlass.range_constexpr(ceil_div(self.local_expert_bucket_count, self.threads_per_cta)):
+                bucket = Int32(bucket_round * self.threads_per_cta) + thread_idx
+                if bucket < Int32(self.local_expert_bucket_count):
+                    base_row[bucket] = source_expert_base[source_rank, bucket]
+            cute.arch.sync_threads()
 
-        iket.range_push("sort.scatter")
-        # This source's segment start inside each expert, staged once: every thread
-        # needs it for up to `route_rounds` unrelated buckets.
-        source_expert_base = device_workspace.tensor(self.source_expert_base_region)
-        for bucket_round in cutlass.range_constexpr(ceil_div(self.local_expert_bucket_count, self.threads_per_cta)):
-            bucket = Int32(bucket_round * self.threads_per_cta) + thread_idx
-            if bucket < Int32(self.local_expert_bucket_count):
-                base_row[bucket] = source_expert_base[source_rank, bucket]
-        cute.arch.sync_threads()
+            gather_index = device_workspace.tensor(self.gather_index_region)
+            row_source_ll_address = Int64(0)
+            if cutlass.const_expr(not self.sf_plain_transport):
+                row_source_ll_address = device_workspace.ptr(self.refine_row_source_ll_region).toint()
+            token_metadata = device_workspace.tensor(self.token_src_metadata_region)
+            routed_scores = self.fc1_topk_scores_tensor(device_workspace)
+            dense_row_begin = source_rank * Int32(self.max_tokens_per_rank)
 
-        gather_index = device_workspace.tensor(self.gather_index_region)
-        if cutlass.const_expr(not self.sf_plain_transport):
-            row_source_ll_address = device_workspace.ptr(self.refine_row_source_ll_region).toint()
-        token_metadata = device_workspace.tensor(self.token_src_metadata_region)
-        routed_scores = self.fc1_topk_scores_tensor(device_workspace)
-        if cutlass.const_expr(self.apply_topk_at_fc1):
-            score_slab_address = device_workspace.tensor(self.topk_score_inbox_region)[source_rank, None].iterator.toint()
-        dense_row_begin = source_rank * Int32(self.max_tokens_per_rank)
-
-        present_zero = Int64(call_tag) << Int64(32)
-        for chunk_begin in cutlass.range_constexpr(0, route_rounds, self.sort_poll_chunk):
-            chunk_rounds = min(self.sort_poll_chunk, route_rounds - chunk_begin)
-            if cutlass.const_expr(self.apply_topk_at_fc1):
-                # The scores travel right behind their route words; load the chunk's
-                # together, as for the routes.
-                score_words = cute.make_rmem_tensor((chunk_rounds,), Int64)
-                score_addresses = cute.make_rmem_tensor((chunk_rounds,), Int64)
-                for j in cutlass.range_constexpr(chunk_rounds):
-                    route = Int32((chunk_begin + j) * self.threads_per_cta) + thread_idx
-                    score_addresses[j] = score_slab_address + Int64(route) * Int64(8)
-                    score_words[j] = present_zero
-                    if buckets[chunk_begin + j] != Int32(self.trash_bucket_index):
-                        score_words[j] = load_ll_word(score_addresses[j])
-                poll_ll_words(score_words, score_addresses, chunk_rounds, call_tag)
-            for j in cutlass.range_constexpr(chunk_rounds):
-                route_round = chunk_begin + j
-                route = Int32(route_round * self.threads_per_cta) + thread_idx
-                if buckets[route_round] != Int32(self.trash_bucket_index):
-                    source_token = route // Int32(self.topk)
-                    source_slot = route % Int32(self.topk)
-                    if cutlass.const_expr(self.strided_n192):
-                        _bkt = buckets[route_round]
-                        _r = base_row[_bkt] + offsets[route_round]
+            if thread_idx < n_valid:
+                source_token = (w0_p32 >> Int32(22)) & Int32(0x3FF)
+                source_slot = (w0_p32 >> Int32(18)) & Int32(0xF)
+                _bkt = (w0_p32 >> Int32(10)) & Int32(0xFF)
+                _off = w0_p32 & Int32(0x3FF)
+                pool_row = Int32(0)
+                if cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+                    if device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] == Int32(0):
+                        _r = base_row[_bkt] + _off
                         _db = device_workspace.tensor(self.data_expert_base_region)[_bkt]
                         pool_row = _db + (_r // Int32(192)) * Int32(256) + (_r % Int32(192))
                     else:
-                        pool_row = base_row[buckets[route_round]] + offsets[route_round]
-                    gather_index[pool_row] = dense_row_begin + source_token
-                    if cutlass.const_expr(not self.sf_plain_transport):
-                        st_relaxed_gpu_b64(
-                            row_source_ll_address + Int64(pool_row) * Int64(8),
-                            (Int64(call_tag) << Int64(32)) | Int64(dense_row_begin + source_token),
-                        )
-                    token_metadata[pool_row] = TokenSrcMetadata(
-                        src_rank=source_rank, src_token=source_token, src_topk=source_slot
-                    ).pack()
-                    if cutlass.const_expr(self.apply_topk_at_fc1):
-                        routed_scores[pool_row] = _int32_bits_to_float32(Int32(score_words[j] & Int64(0xFFFFFFFF)))
+                        pool_row = base_row[_bkt] + _off
+                elif cutlass.const_expr(self.strided_n192):
+                    _r = base_row[_bkt] + _off
+                    _db = device_workspace.tensor(self.data_expert_base_region)[_bkt]
+                    pool_row = _db + (_r // Int32(192)) * Int32(256) + (_r % Int32(192))
+                else:
+                    pool_row = base_row[_bkt] + _off
+                gather_index[pool_row] = dense_row_begin + source_token
+                if cutlass.const_expr(not self.sf_plain_transport):
+                    st_relaxed_gpu_b64(
+                        row_source_ll_address + Int64(pool_row) * Int64(8),
+                        (Int64(call_tag) << Int64(32)) | Int64(dense_row_begin + source_token),
+                    )
+                token_metadata[pool_row] = TokenSrcMetadata(
+                    src_rank=source_rank, src_token=source_token, src_topk=source_slot
+                ).pack()
+                if cutlass.const_expr(self.apply_topk_at_fc1):
+                    routed_scores[pool_row] = _int32_bits_to_float32(w0_sc32)
+
+            cidx = thread_idx + Int32(self.threads_per_cta)
+            while cidx < n_valid:
+                p32 = Int32(0)
+                sc32 = Int32(0)
+                if cutlass.const_expr(self.apply_topk_at_fc1):
+                    _ac = index_slab_address + Int64(cidx) * Int64(16)
+                    _lo, _hi = ld_relaxed_sys_v2_b64(_ac)
+                    while (Int32(_lo >> Int64(32)) != call_tag) or (Int32(_hi >> Int64(32)) != call_tag):
+                        _lo, _hi = ld_relaxed_sys_v2_b64(_ac)
+                    p32 = Int32(_lo & Int64(0xFFFFFFFF))
+                    sc32 = Int32(_hi & Int64(0xFFFFFFFF))
+                else:
+                    _ac = index_slab_address + Int64(cidx) * Int64(8)
+                    _lo = load_ll_word(_ac)
+                    while Int32(_lo >> Int64(32)) != call_tag:
+                        _lo = load_ll_word(_ac)
+                    p32 = Int32(_lo & Int64(0xFFFFFFFF))
+                source_token = (p32 >> Int32(22)) & Int32(0x3FF)
+                source_slot = (p32 >> Int32(18)) & Int32(0xF)
+                _bkt = (p32 >> Int32(10)) & Int32(0xFF)
+                _off = p32 & Int32(0x3FF)
+                pool_row = Int32(0)
+                if cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+                    if device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] == Int32(0):
+                        _r = base_row[_bkt] + _off
+                        _db = device_workspace.tensor(self.data_expert_base_region)[_bkt]
+                        pool_row = _db + (_r // Int32(192)) * Int32(256) + (_r % Int32(192))
+                    else:
+                        pool_row = base_row[_bkt] + _off
+                elif cutlass.const_expr(self.strided_n192):
+                    _r = base_row[_bkt] + _off
+                    _db = device_workspace.tensor(self.data_expert_base_region)[_bkt]
+                    pool_row = _db + (_r // Int32(192)) * Int32(256) + (_r % Int32(192))
+                else:
+                    pool_row = base_row[_bkt] + _off
+                gather_index[pool_row] = dense_row_begin + source_token
+                if cutlass.const_expr(not self.sf_plain_transport):
+                    st_relaxed_gpu_b64(
+                        row_source_ll_address + Int64(pool_row) * Int64(8),
+                        (Int64(call_tag) << Int64(32)) | Int64(dense_row_begin + source_token),
+                    )
+                token_metadata[pool_row] = TokenSrcMetadata(
+                    src_rank=source_rank, src_token=source_token, src_topk=source_slot
+                ).pack()
+                if cutlass.const_expr(self.apply_topk_at_fc1):
+                    routed_scores[pool_row] = _int32_bits_to_float32(sc32)
+                cidx = cidx + Int32(self.threads_per_cta)
+        else:
+            iket.range_push("sort.count")
+            route_rounds = ceil_div(self.routes_per_rank, self.threads_per_cta)
+            buckets = cute.make_rmem_tensor((route_rounds,), cutlass.Int32)
+            offsets = cute.make_rmem_tensor((route_rounds,), cutlass.Int32)
+
+            # Indexed with the (token, slot) pair rather than a flat route number. A
+            # single integer coordinate into a rank-2 layout walks it leftmost-mode
+            # fastest, which would classify one route while labelling another; the pair
+            # is both the address and the route identity, so the two cannot drift.
+            index_slab_address = device_workspace.tensor(self.topk_index_inbox_region)[source_rank, None].iterator.toint()
+            local_expert_begin = local_rank * Int32(self.experts_per_rank)
+
+            # All of a chunk's route words are loaded before any tag is tested: polling them
+            # one at a time costs one dependent round trip per route round (8 for 2048
+            # routes), even when every word has already landed.
+            present_invalid = (Int64(call_tag) << Int64(32)) | Int64(self.route_word_invalid)
+            for chunk_begin in cutlass.range_constexpr(0, route_rounds, self.sort_poll_chunk):
+                chunk_rounds = min(self.sort_poll_chunk, route_rounds - chunk_begin)
+                words = cute.make_rmem_tensor((chunk_rounds,), Int64)
+                addresses = cute.make_rmem_tensor((chunk_rounds,), Int64)
+                for j in cutlass.range_constexpr(chunk_rounds):
+                    route = Int32((chunk_begin + j) * self.threads_per_cta) + thread_idx
+                    addresses[j] = index_slab_address + Int64(route) * Int64(8)
+                    # A route past the plane reads as a present, unrouted word.
+                    words[j] = present_invalid
+                    if route < Int32(self.routes_per_rank):
+                        words[j] = load_ll_word(addresses[j])
+                poll_ll_words(words, addresses, chunk_rounds, call_tag)
+                for j in cutlass.range_constexpr(chunk_rounds):
+                    # The sender packed (local expert, offset in this source's segment).
+                    route_word = Int32(words[j] & Int64(0xFFFFFFFF))
+                    buckets[chunk_begin + j] = Int32(self.trash_bucket_index)
+                    offsets[chunk_begin + j] = Int32(0)
+                    if route_word != Int32(self.route_word_invalid):
+                        buckets[chunk_begin + j] = route_word >> Int32(16)
+                        offsets[chunk_begin + j] = route_word & Int32(0xFFFF)
+            iket.range_pop()
+
+            iket.range_push("sort.wait_prefix")
+            if thread_idx == Int32(0):
+                spin_wait(device_workspace.ptr(self.prefix_ready_region), lambda value: value == Int32(1), scope="gpu")
+            cute.arch.sync_threads()
+            iket.range_pop()
+
+            iket.range_push("sort.scatter")
+            # This source's segment start inside each expert, staged once: every thread
+            # needs it for up to `route_rounds` unrelated buckets.
+            source_expert_base = device_workspace.tensor(self.source_expert_base_region)
+            for bucket_round in cutlass.range_constexpr(ceil_div(self.local_expert_bucket_count, self.threads_per_cta)):
+                bucket = Int32(bucket_round * self.threads_per_cta) + thread_idx
+                if bucket < Int32(self.local_expert_bucket_count):
+                    base_row[bucket] = source_expert_base[source_rank, bucket]
+            cute.arch.sync_threads()
+
+            gather_index = device_workspace.tensor(self.gather_index_region)
+            if cutlass.const_expr(not self.sf_plain_transport):
+                row_source_ll_address = device_workspace.ptr(self.refine_row_source_ll_region).toint()
+            token_metadata = device_workspace.tensor(self.token_src_metadata_region)
+            routed_scores = self.fc1_topk_scores_tensor(device_workspace)
+            if cutlass.const_expr(self.apply_topk_at_fc1):
+                score_slab_address = device_workspace.tensor(self.topk_score_inbox_region)[source_rank, None].iterator.toint()
+            dense_row_begin = source_rank * Int32(self.max_tokens_per_rank)
+
+            present_zero = Int64(call_tag) << Int64(32)
+            for chunk_begin in cutlass.range_constexpr(0, route_rounds, self.sort_poll_chunk):
+                chunk_rounds = min(self.sort_poll_chunk, route_rounds - chunk_begin)
+                if cutlass.const_expr(self.apply_topk_at_fc1):
+                    # The scores travel right behind their route words; load the chunk's
+                    # together, as for the routes.
+                    score_words = cute.make_rmem_tensor((chunk_rounds,), Int64)
+                    score_addresses = cute.make_rmem_tensor((chunk_rounds,), Int64)
+                    for j in cutlass.range_constexpr(chunk_rounds):
+                        route = Int32((chunk_begin + j) * self.threads_per_cta) + thread_idx
+                        score_addresses[j] = score_slab_address + Int64(route) * Int64(8)
+                        score_words[j] = present_zero
+                        if buckets[chunk_begin + j] != Int32(self.trash_bucket_index):
+                            score_words[j] = load_ll_word(score_addresses[j])
+                    poll_ll_words(score_words, score_addresses, chunk_rounds, call_tag)
+                for j in cutlass.range_constexpr(chunk_rounds):
+                    route_round = chunk_begin + j
+                    route = Int32(route_round * self.threads_per_cta) + thread_idx
+                    if buckets[route_round] != Int32(self.trash_bucket_index):
+                        source_token = route // Int32(self.topk)
+                        source_slot = route % Int32(self.topk)
+                        pool_row = Int32(0)
+                        if cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+                            if device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] == Int32(0):
+                                _bkt = buckets[route_round]
+                                _r = base_row[_bkt] + offsets[route_round]
+                                _db = device_workspace.tensor(self.data_expert_base_region)[_bkt]
+                                pool_row = _db + (_r // Int32(192)) * Int32(256) + (_r % Int32(192))
+                            else:
+                                pool_row = base_row[buckets[route_round]] + offsets[route_round]
+                        elif cutlass.const_expr(self.strided_n192):
+                            _bkt = buckets[route_round]
+                            _r = base_row[_bkt] + offsets[route_round]
+                            _db = device_workspace.tensor(self.data_expert_base_region)[_bkt]
+                            pool_row = _db + (_r // Int32(192)) * Int32(256) + (_r % Int32(192))
+                        else:
+                            pool_row = base_row[buckets[route_round]] + offsets[route_round]
+                        gather_index[pool_row] = dense_row_begin + source_token
+                        if cutlass.const_expr(not self.sf_plain_transport):
+                            st_relaxed_gpu_b64(
+                                row_source_ll_address + Int64(pool_row) * Int64(8),
+                                (Int64(call_tag) << Int64(32)) | Int64(dense_row_begin + source_token),
+                            )
+                        token_metadata[pool_row] = TokenSrcMetadata(
+                            src_rank=source_rank, src_token=source_token, src_topk=source_slot
+                        ).pack()
+                        if cutlass.const_expr(self.apply_topk_at_fc1):
+                            routed_scores[pool_row] = _int32_bits_to_float32(Int32(score_words[j] & Int64(0xFFFFFFFF)))
 
         cute.arch.sync_threads()
         if thread_idx == Int32(0):
@@ -2647,26 +3292,48 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
 
         iket.range_push("helper.fold")
         bucket_rounds = ceil_div(self.local_expert_bucket_count, self.threads_per_cta)
-        for bucket_round in cutlass.range_constexpr(bucket_rounds):
-            bucket = Int32(bucket_round * self.threads_per_cta) + thread_idx
-            if bucket < Int32(self.local_expert_bucket_count):
-                # The W count words are loaded together and only stale ones re-polled.
-                count_words = cute.make_rmem_tensor((self.world_size,), Int64)
-                count_addresses = cute.make_rmem_tensor((self.world_size,), Int64)
-                for source_rank in cutlass.range_constexpr(self.world_size):
-                    count_addresses[source_rank] = (
-                        count_inbox_address
-                        + Int64(source_rank * self.local_expert_bucket_count) * Int64(8)
-                        + Int64(bucket) * Int64(8)
-                    )
-                    count_words[source_rank] = load_ll_word(count_addresses[source_rank])
-                poll_ll_words(count_words, count_addresses, self.world_size, call_tag)
-                expert_total = Int32(0)
-                for source_rank in cutlass.range_constexpr(self.world_size):
-                    source_count = Int32(count_words[source_rank] & Int64(0xFFFFFFFF))
-                    count_matrix[Int32(source_rank), bucket] = source_count
-                    expert_total = expert_total + source_count
-                totals[bucket] = expert_total
+        if cutlass.const_expr(self.parallel_helper_fold):
+            _c_stride = self.local_expert_bucket_count + (1 if self.compact_exchange else 0)
+            total_cells = self.world_size * self.local_expert_bucket_count
+            cell_rounds = ceil_div(total_cells, self.threads_per_cta)
+            for cell_round in cutlass.range_constexpr(cell_rounds):
+                cell = Int32(cell_round * self.threads_per_cta) + thread_idx
+                if cell < Int32(total_cells):
+                    sr = cell // Int32(self.local_expert_bucket_count)
+                    bkt = cell % Int32(self.local_expert_bucket_count)
+                    caddr = count_inbox_address + Int64(sr * Int32(_c_stride) + bkt) * Int64(8)
+                    cw = load_ll_word(caddr)
+                    while Int32(cw >> Int64(32)) != call_tag:
+                        cw = load_ll_word(caddr)
+                    count_matrix[sr, bkt] = Int32(cw & Int64(0xFFFFFFFF))
+            cute.arch.sync_threads()
+            for bucket_round in cutlass.range_constexpr(bucket_rounds):
+                bucket = Int32(bucket_round * self.threads_per_cta) + thread_idx
+                if bucket < Int32(self.local_expert_bucket_count):
+                    expert_total = Int32(0)
+                    for source_rank in cutlass.range_constexpr(self.world_size):
+                        expert_total = expert_total + count_matrix[Int32(source_rank), bucket]
+                    totals[bucket] = expert_total
+        else:
+            for bucket_round in cutlass.range_constexpr(bucket_rounds):
+                bucket = Int32(bucket_round * self.threads_per_cta) + thread_idx
+                if bucket < Int32(self.local_expert_bucket_count):
+                    count_words = cute.make_rmem_tensor((self.world_size,), Int64)
+                    count_addresses = cute.make_rmem_tensor((self.world_size,), Int64)
+                    for source_rank in cutlass.range_constexpr(self.world_size):
+                        count_addresses[source_rank] = (
+                            count_inbox_address
+                            + Int64(source_rank * (self.local_expert_bucket_count + (1 if self.compact_exchange else 0))) * Int64(8)
+                            + Int64(bucket) * Int64(8)
+                        )
+                        count_words[source_rank] = load_ll_word(count_addresses[source_rank])
+                    poll_ll_words(count_words, count_addresses, self.world_size, call_tag)
+                    expert_total = Int32(0)
+                    for source_rank in cutlass.range_constexpr(self.world_size):
+                        source_count = Int32(count_words[source_rank] & Int64(0xFFFFFFFF))
+                        count_matrix[Int32(source_rank), bucket] = source_count
+                        expert_total = expert_total + source_count
+                    totals[bucket] = expert_total
         cute.arch.sync_threads()
 
         iket.range_push("helper.rank_by_load")
@@ -2679,6 +3346,32 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
             if bucket < Int32(self.experts_per_rank):
                 expert_sizes[bucket] = totals[bucket]
         cute.arch.sync_threads()
+        if cutlass.const_expr(self.runtime_tile_mode == "n128_n64"):
+            if thread_idx == Int32(0):
+                _t64 = Int32(0)
+                _t128 = Int32(0)
+                for _e in cutlass.range_constexpr(self.experts_per_rank):
+                    _v = totals[Int32(_e)]
+                    if _v > Int32(0):
+                        _t64 = _t64 + (_v + Int32(63)) // Int32(64)
+                        _t128 = _t128 + (_v + Int32(127)) // Int32(128)
+                device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] = (
+                    Int32(1) if (_t128 * Int32(100) > _t64 * Int32(85)) else Int32(0)
+                )
+            cute.arch.sync_threads()
+        elif cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+            if thread_idx == Int32(0):
+                _t128 = Int32(0)
+                _t192 = Int32(0)
+                for _e in cutlass.range_constexpr(self.experts_per_rank):
+                    _v = totals[Int32(_e)]
+                    if _v > Int32(0):
+                        _t128 = _t128 + (_v + Int32(127)) // Int32(128)
+                        _t192 = _t192 + (_v + Int32(191)) // Int32(192)
+                device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] = (
+                    Int32(1) if (_t192 * Int32(100) > _t128 * Int32(85)) else Int32(0)
+                )
+            cute.arch.sync_threads()
         if thread_idx == Int32(0):
             red_async_add_release_gpu_s32(device_workspace.ptr(self.sizes_ready_region), Int32(1))
         iket.range_pop()
@@ -2692,34 +3385,64 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         loads_in_scan_order = self._smem_workspace.tensor(self.helper_totals_by_slot_region, smem_base)
         scan_order_experts = self._smem_workspace.tensor(self.helper_slot_to_expert_region, smem_base)
 
-        for padding_block, region_name in (
-            (self.token_padding_block, self.data_expert_base_region),
-            (self.sf_padding_block, self.sf_expert_base_region),
+        if cutlass.const_expr(
+            os.environ.get("MEGAMOE_FAST_HELPER_PREFIX", "0") == "1"
+            and self.token_padding_block == self.sf_padding_block
         ):
-            self._publish_padded_prefix(
+            _br = ceil_div(self.local_expert_bucket_count, self.threads_per_cta)
+            for _r in cutlass.range_constexpr(_br):
+                _se = Int32(_r * self.threads_per_cta) + thread_idx
+                if _se < Int32(self.local_expert_bucket_count):
+                    scan_input[_se] = ceil_div(loads_in_scan_order[_se], Int32(self.sf_padding_block))
+            cute.arch.sync_threads()
+            _bt = smem_exclusive_prefix(
+                scan_input, prefix, warp_totals, self.threads_per_cta, thread_idx, lane_idx, warp_idx
+            )
+            cute.arch.sync_threads()
+            _dst_data = device_workspace.tensor(self.data_expert_base_region)
+            _dst_sf = device_workspace.tensor(self.sf_expert_base_region)
+            _dst_rb = device_workspace.tensor(self.refine_block_base_region)
+            for _r in cutlass.range_constexpr(_br):
+                _se = Int32(_r * self.threads_per_cta) + thread_idx
+                if _se < Int32(self.local_expert_bucket_count):
+                    _ex = scan_order_experts[_se]
+                    _pv = prefix[_se]
+                    _rb_rows = _pv * Int32(self.sf_padding_block)
+                    _dst_rb[_ex] = _pv
+                    _dst_data[_ex] = _rb_rows
+                    _dst_sf[_ex] = _rb_rows
+            if thread_idx == Int32(0):
+                device_workspace.tensor(self.refine_block_total_region)[0] = _bt
+            cute.arch.sync_threads()
+        else:
+            for padding_block, region_name in (
+                (self.token_padding_block, self.data_expert_base_region),
+                (self.sf_padding_block, self.sf_expert_base_region),
+            ):
+                self._publish_padded_prefix(
+                    device_workspace,
+                    loads_in_scan_order,
+                    scan_order_experts,
+                    scan_input,
+                    prefix,
+                    warp_totals,
+                    padding_block,
+                    region_name,
+                    thread_idx,
+                    lane_idx,
+                    warp_idx,
+                )
+            self._publish_refine_block_prefix(
                 device_workspace,
                 loads_in_scan_order,
                 scan_order_experts,
                 scan_input,
                 prefix,
                 warp_totals,
-                padding_block,
-                region_name,
                 thread_idx,
                 lane_idx,
                 warp_idx,
             )
-        self._publish_refine_block_prefix(
-            device_workspace,
-            loads_in_scan_order,
-            scan_order_experts,
-            scan_input,
-            prefix,
-            warp_totals,
-            thread_idx,
-            lane_idx,
-            warp_idx,
-        )
         self._publish_source_segment_bases(device_workspace, count_matrix, local_rank, thread_idx)
 
         cute.arch.sync_threads()
@@ -2935,7 +3658,12 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         for bucket_round in cutlass.range_constexpr(bucket_rounds):
             scan_entry = Int32(bucket_round * self.threads_per_cta) + thread_idx
             if scan_entry < Int32(self.local_expert_bucket_count):
-                if cutlass.const_expr(self.strided_n192):
+                if cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+                    if device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] == Int32(0):
+                        scan_input[scan_entry] = ceil_div(loads_in_scan_order[scan_entry], Int32(192)) * Int32(256)
+                    else:
+                        scan_input[scan_entry] = padded_expert_rows(loads_in_scan_order[scan_entry], padding_block)
+                elif cutlass.const_expr(self.strided_n192):
                     scan_input[scan_entry] = ceil_div(loads_in_scan_order[scan_entry], Int32(192)) * Int32(256)
                 else:
                     scan_input[scan_entry] = padded_expert_rows(loads_in_scan_order[scan_entry], padding_block)
@@ -2983,7 +3711,12 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         for bucket_round in cutlass.range_constexpr(bucket_rounds):
             scan_entry = Int32(bucket_round * self.threads_per_cta) + thread_idx
             if scan_entry < Int32(self.local_expert_bucket_count):
-                if cutlass.const_expr(self.strided_n192):
+                if cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+                    if device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] == Int32(0):
+                        scan_input[scan_entry] = ceil_div(loads_in_scan_order[scan_entry], Int32(192)) * Int32(2)
+                    else:
+                        scan_input[scan_entry] = ceil_div(loads_in_scan_order[scan_entry], Int32(self.sf_padding_block))
+                elif cutlass.const_expr(self.strided_n192):
                     scan_input[scan_entry] = ceil_div(loads_in_scan_order[scan_entry], Int32(192)) * Int32(2)
                 else:
                     scan_input[scan_entry] = ceil_div(loads_in_scan_order[scan_entry], Int32(self.sf_padding_block))
@@ -3019,7 +3752,11 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         for bucket_round in cutlass.range_constexpr(ceil_div(self.local_expert_bucket_count, self.threads_per_cta)):
             bucket = Int32(bucket_round * self.threads_per_cta) + thread_idx
             if bucket < Int32(self.local_expert_bucket_count):
-                segment_begin = Int32(0) if cutlass.const_expr(self.strided_n192) else data_expert_base[bucket]
+                segment_begin = Int32(0)
+                if cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+                    segment_begin = Int32(0) if device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] == Int32(0) else data_expert_base[bucket]
+                else:
+                    segment_begin = Int32(0) if cutlass.const_expr(self.strided_n192) else data_expert_base[bucket]
                 for ring_position in cutlass.range_constexpr(self.world_size):
                     source_rank = (local_rank + Int32(ring_position)) % Int32(self.world_size)
                     source_expert_base[source_rank, bucket] = segment_begin
@@ -3082,7 +3819,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
 
         fc1_sf_ready = device_workspace.ptr(self.fc1_sf_ready_region)
         owning_expert = self._claim_next_block(
-            claim, expert_table, work_counter, block_total, group_idx, thread_in_group, group_barrier, group_threads
+            device_workspace, claim, expert_table, work_counter, block_total, group_idx, thread_in_group, group_barrier, group_threads
         )
         cute.copy(claim_atom, claim[group_idx, None], claimed)
 
@@ -3143,13 +3880,14 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                         group_threads,
                     )
             iket.range_push("refine.publish_block")
-            cute.arch.cp_async_bulk_wait_group(0)
+            if cutlass.const_expr(int(os.environ.get("MEGAMOE_REFINE_DIRECT_LIVE", "0")) == 0):
+                cute.arch.cp_async_bulk_wait_group(0)
             cute.arch.barrier(barrier_id=group_barrier, number_of_threads=group_threads)
             if thread_in_group == Int32(0):
                 red_async_add_release_gpu_s32(fc1_sf_ready + owning_expert, Int32(1))
             iket.range_pop()
             owning_expert = self._claim_next_block(
-                claim, expert_table, work_counter, block_total, group_idx, thread_in_group, group_barrier, group_threads
+                device_workspace, claim, expert_table, work_counter, block_total, group_idx, thread_in_group, group_barrier, group_threads
             )
             cute.copy(claim_atom, claim[group_idx, None], claimed)
             if cutlass.const_expr(self.sf_plain_transport):
@@ -3192,6 +3930,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
     @cute.jit
     def _claim_next_block(
         self,
+        device_workspace: DeviceWorkspace,
         claim: cute.Tensor,
         expert_table: cute.Tensor,
         work_counter: cute.Pointer,
@@ -3235,7 +3974,28 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                 block_rows = Int32(self.sf_padding_block)
                 # `claimed_block` is the work item; the rows are its block's.
                 item_block = claimed_block // Int32(self.refine_parts_per_block)
-                owning_expert = self._resolve_block_expert(expert_table, item_block, thread_in_group)
+                _di = int(os.environ.get("MEGAMOE_REFINE_DIE_INTERLEAVE", "0"))
+                if cutlass.const_expr(_di > 0):
+                    _total_b = block_total // Int32(self.refine_parts_per_block)
+                    _half_b = (_total_b + Int32(1)) >> Int32(1)
+                    _C = Int32(_di)
+                    _pairs = (_total_b - _half_b) // _C
+                    _limit = _pairs * Int32(2 * _di)
+                    if item_block < _limit:
+                        _grp = item_block // Int32(2 * _di)
+                        _rem = item_block - _grp * Int32(2 * _di)
+                        if _rem < _C:
+                            item_block = _grp * _C + _rem
+                        else:
+                            item_block = _half_b + _grp * _C + (_rem - _C)
+                    else:
+                        _tail = item_block - _limit
+                        _d0_rem = _half_b - _pairs * _C
+                        if _tail < _d0_rem:
+                            item_block = _pairs * _C + _tail
+                        else:
+                            item_block = _half_b + _pairs * _C + (_tail - _d0_rem)
+                owning_expert = self._resolve_block_expert(device_workspace, expert_table, item_block, thread_in_group)
                 local_block = item_block - expert_table[self.refine_table_block_base, owning_expert]
                 rows_before = local_block * block_rows
                 expert_size = expert_table[self.refine_table_expert_size, owning_expert]
@@ -3243,7 +4003,17 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                 sf_base = expert_table[self.refine_table_sf_base, owning_expert]
                 resolved[self.refine_claim_data_row] = data_base + rows_before
                 resolved[self.refine_claim_sf_row] = sf_base + rows_before
-                if cutlass.const_expr(self.strided_n192):
+                if cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+                    if device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] == Int32(0):
+                        tile_i = local_block // Int32(2)
+                        sub_i = local_block % Int32(2)
+                        logical_start = tile_i * Int32(192) + sub_i * Int32(128)
+                        max_sub = Int32(128) - sub_i * Int32(64)
+                        rem = expert_size - logical_start
+                        resolved[self.refine_claim_live_rows] = cutlass.max(Int32(0), cutlass.min(rem, max_sub))
+                    else:
+                        resolved[self.refine_claim_live_rows] = cutlass.min(expert_size - rows_before, block_rows)
+                elif cutlass.const_expr(self.strided_n192):
                     tile_i = local_block // Int32(2)
                     sub_i = local_block % Int32(2)
                     logical_start = tile_i * Int32(192) + sub_i * Int32(128)
@@ -3345,7 +4115,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         return stage_state
 
     @cute.jit
-    def _resolve_block_expert(self, expert_table: cute.Tensor, block_index: Int32, lane_idx: Int32) -> Int32:
+    def _resolve_block_expert(self, device_workspace: DeviceWorkspace, expert_table: cute.Tensor, block_index: Int32, lane_idx: Int32) -> Int32:
         """Which local expert owns a linear refine block.
 
         One lane per bucket, so the answer comes out of a ballot rather than a scan
@@ -3364,7 +4134,15 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
             bucket_owns_block = cutlass.Boolean(False)
             if bucket < Int32(self.local_expert_bucket_count):
                 bucket_base = expert_table[self.refine_table_block_base, bucket]
-                if cutlass.const_expr(self.strided_n192):
+                bucket_blocks = Int32(0)
+                if cutlass.const_expr(self.runtime_tile_mode == "n192_n128"):
+                    if device_workspace.tensor(self.runtime_tile_choice_region)[Int32(0)] == Int32(0):
+                        bucket_blocks = ceil_div(expert_table[self.refine_table_expert_size, bucket], Int32(192)) * Int32(2)
+                    else:
+                        bucket_blocks = ceil_div(
+                            expert_table[self.refine_table_expert_size, bucket], Int32(self.sf_padding_block)
+                        )
+                elif cutlass.const_expr(self.strided_n192):
                     bucket_blocks = ceil_div(expert_table[self.refine_table_expert_size, bucket], Int32(192)) * Int32(2)
                 else:
                     bucket_blocks = ceil_div(
@@ -3483,7 +4261,12 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         )
         words = cute.make_rmem_tensor(cute.make_layout((item_words,)), cutlass.Int64)
         word_load_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Int64, num_bits_per_copy=128)
-        cute.copy(word_load_atom, cute.zipped_divide(staged_words, (2,)), cute.zipped_divide(words, (2,)))
+        staged_row = (thread_in_group % Int32(4)) * Int32(32) + thread_in_group // Int32(4)
+        if cutlass.const_expr(os.environ.get("MEGAMOE_REFINE_LIVE_GUARD", "0") == "1"):
+            if staged_row < live_rows:
+                cute.copy(word_load_atom, cute.zipped_divide(staged_words, (2,)), cute.zipped_divide(words, (2,)))
+        else:
+            cute.copy(word_load_atom, cute.zipped_divide(staged_words, (2,)), cute.zipped_divide(words, (2,)))
 
         # Row `(t % 4) * 32 + t // 4` of the block sits in staging row `t`.
         staged_row = (thread_in_group % Int32(4)) * Int32(32) + thread_in_group // Int32(4)
@@ -3519,49 +4302,70 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                                 value = poll_ll_word(row_address + Int64(w * 8), sf_tag)
                                 words[w] = (Int64(sf_tag) << Int64(32)) | (Int64(value) & Int64(0xFFFFFFFF))
 
-        for part_run in cutlass.range_constexpr(item_runs):
-            run = part * Int32(self.refine_item_runs) + Int32(part_run)
-            # Group-uniform: the whole group works on one item.
-            if run < Int32(self.refine_run_count):
-                stage_slot = part_run % self.refine_output_stages
-                live_atoms = cutlass.min(
-                    Int32(self.refine_atoms_per_stage),
-                    Int32(self.refine_total_atoms) - run * Int32(self.refine_atoms_per_stage),
-                )
-                # Word `t` of each 512-byte atom of the run.
-                out_words = cute.make_tensor(
-                    cute.recast_ptr(output[group_idx, stage_slot, None].iterator, dtype=cutlass.Int32),
-                    cute.make_layout((128 * atoms_per_run,)),
-                )
-                for atom in cutlass.range_constexpr(atoms_per_run):
-                    out_words[thread_in_group + Int32(atom * 128)] = Int32(
-                        words[part_run * atoms_per_run + atom] & Int64(0xFFFFFFFF)
-                    )
-                # The atoms were written through the generic proxy and leave through the
-                # async one (the bulk store below): every writer orders its stores for
-                # the async proxy before the barrier hands the slot to the issuer.
-                cute.arch.fence_proxy("async.shared", space="cta")
-                cute.arch.barrier(barrier_id=group_barrier, number_of_threads=group_threads)
-
-                # `sf_row_begin` is atom-aligned and the run starts on an atom
-                # boundary, so the tensor's own layout hands back the run base.
-                destination = cute.domain_offset((sf_row_begin, run * Int32(columns_per_run * sf_vec_size)), canonical)
-                # Elected inside the group's first warp, not in every warp: the stage
-                # slot is written cooperatively by all `group_threads` threads, so it
-                # leaves as one store. A bare `elect_one` would issue the same address
-                # once per warp.
-                #
-                # Only the live atoms are stored; a partial last run built the rest
-                # from staging padding and they have no place in the pool.
-                if thread_in_group // Int32(32) == Int32(0):
-                    with cute.arch.elect_one():
-                        cp_async_bulk_s2g(
-                            destination.iterator, output[group_idx, stage_slot, None].iterator, live_atoms * Int32(512)
+        _direct_mode = int(os.environ.get("MEGAMOE_REFINE_DIRECT_LIVE", "0"))
+        if cutlass.const_expr(_direct_mode > 0):
+            if (_direct_mode == 2) | (staged_row < live_rows):
+                for part_run in cutlass.range_constexpr(item_runs):
+                    run = part * Int32(self.refine_item_runs) + Int32(part_run)
+                    if run < Int32(self.refine_run_count):
+                        live_atoms = cutlass.min(
+                            Int32(self.refine_atoms_per_stage),
+                            Int32(self.refine_total_atoms) - run * Int32(self.refine_atoms_per_stage),
                         )
-                cute.arch.cp_async_bulk_commit_group()
-                cute.arch.cp_async_bulk_wait_group(self.refine_output_stages - 1, read=True)
-                cute.arch.barrier(barrier_id=group_barrier, number_of_threads=group_threads)
+                        destination = cute.domain_offset((sf_row_begin, run * Int32(columns_per_run * sf_vec_size)), canonical)
+                        dst_base = destination.iterator.toint()
+                        for atom in cutlass.range_constexpr(atoms_per_run):
+                            if Int32(atom) < live_atoms:
+                                val_w = Int32(words[part_run * atoms_per_run + atom] & Int64(0xFFFFFFFF))
+                                cute.arch.store(
+                                    cute.make_ptr(Int32, dst_base + Int64(atom * 512) + Int64(thread_in_group * 4), AddressSpace.gmem, assumed_align=4),
+                                    val_w,
+                                    sem="relaxed",
+                                    scope="gpu",
+                                )
+        else:
+            for part_run in cutlass.range_constexpr(item_runs):
+                run = part * Int32(self.refine_item_runs) + Int32(part_run)
+                # Group-uniform: the whole group works on one item.
+                if run < Int32(self.refine_run_count):
+                    stage_slot = part_run % self.refine_output_stages
+                    live_atoms = cutlass.min(
+                        Int32(self.refine_atoms_per_stage),
+                        Int32(self.refine_total_atoms) - run * Int32(self.refine_atoms_per_stage),
+                    )
+                    # Word `t` of each 512-byte atom of the run.
+                    out_words = cute.make_tensor(
+                        cute.recast_ptr(output[group_idx, stage_slot, None].iterator, dtype=cutlass.Int32),
+                        cute.make_layout((128 * atoms_per_run,)),
+                    )
+                    for atom in cutlass.range_constexpr(atoms_per_run):
+                        out_words[thread_in_group + Int32(atom * 128)] = Int32(
+                            words[part_run * atoms_per_run + atom] & Int64(0xFFFFFFFF)
+                        )
+                    # The atoms were written through the generic proxy and leave through the
+                    # async one (the bulk store below): every writer orders its stores for
+                    # the async proxy before the barrier hands the slot to the issuer.
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    cute.arch.barrier(barrier_id=group_barrier, number_of_threads=group_threads)
 
+                    # `sf_row_begin` is atom-aligned and the run starts on an atom
+                    # boundary, so the tensor's own layout hands back the run base.
+                    destination = cute.domain_offset((sf_row_begin, run * Int32(columns_per_run * sf_vec_size)), canonical)
+                    # Elected inside the group's first warp, not in every warp: the stage
+                    # slot is written cooperatively by all `group_threads` threads, so it
+                    # leaves as one store. A bare `elect_one` would issue the same address
+                    # once per warp.
+                    #
+                    # Only the live atoms are stored; a partial last run built the rest
+                    # from staging padding and they have no place in the pool.
+                    if thread_in_group // Int32(32) == Int32(0):
+                        with cute.arch.elect_one():
+                            cp_async_bulk_s2g(
+                                destination.iterator, output[group_idx, stage_slot, None].iterator, live_atoms * Int32(512)
+                            )
+                    cute.arch.cp_async_bulk_commit_group()
+                    cute.arch.cp_async_bulk_wait_group(self.refine_output_stages - 1, read=True)
+                    cute.arch.barrier(barrier_id=group_barrier, number_of_threads=group_threads)
     @cute.jit
     def _block_row_source_plain(
         self, device_workspace: DeviceWorkspace, data_row_begin: Int32, live_rows: Int32, thread_in_group: Int32

@@ -25,14 +25,26 @@ Nothing of a kernel runs here -- the GPU cells of ``test/python/linear_attention
   output stand for, with faults planted in those codes, also above the first token tile of a pass on the interim row
   -- and a held pass that goes on with the chain's bytes where the twin of a row is written at a kernel's rounding
   points;
+* the cosine of the gate / up's code rows reads the twin's own bracket where the twin lists two codes for an element:
+  the second code under the twin's block scale is read as the twin's and counted on the line; a code off the bracket,
+  a code under another block scale, a block scale that is no finite value and a row written one row late read as
+  they did, and a call without such an element gives the figure of the bytes alone; the rows the bar reads keep the
+  twin's block scales and, in a block of another scale byte, the twin's codes; the count of a pass is the sum of its
+  calls, and what the twin lists two codes for is a value within the bound of the encode scale of a midpoint, at
+  which the bar takes either code; the second codes are the twin's for the comparison of a call alone: behind a
+  judged call of a pass or of a step the twin holds none and none it formed is allocated;
 * the lines the table renders of these rows for a README (``configs.readme_table``): the row of that pass, and at any
   length of a pass the row the plan of that pass selects.
 
 No GPU, no weights on disk, no profiler."""
 
+import contextlib
 import dataclasses
+import gc
 import math
+import re
 import sys
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -65,7 +77,8 @@ IN_AT_ATTENTION = "projection.fp8.in at full_attention.qkv"  # the weight the at
 STACKS = {block: ("native", "fe-entries") if key.startswith("fe.") else ("native",) for block, key in KERNEL.items()}
 SIZES = (2, 32, 33, 64, 65, 1024, 8192)  # tokens of a pass of one sequence: around the last row of the gate / up entry's token tiles, and two long passes
 ONE_TILE = 64  # the rows one token tile of the gate / up entry holds: the last row of its rows of the step
-OTHER_CLASSES = ((10, 3), (10, 7), (12, 0), (8, 0))
+PASS_CLASSES = ((10, 0), (10, 7))  # the GPU classes the kernel rows of a pass name, each by its name
+OTHER_CLASSES = ((10, 1), (12, 0), (8, 0), (10, 3))  # classes they do not name: two 10.x classes in between, and two other families
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -133,7 +146,8 @@ def _counts(asked, what, plan):
 @pytest.mark.cpu_only_test
 def test_the_rows_above_the_chains_are_the_decode_steps():
     """Each of the four blocks has the decode step's kernel row above its chain: the row of the step in key, stack, band, form,
-    call sites and widths, on compute capability 10.0 alone, with no record and no fallback.  The gate / up entry
+    call sites and widths, on compute capability 10.0 and 10.7 and on no other class, with no record and no
+    fallback.  The gate / up entry
     keeps its four rows, one per token tile, in the step's own ranges from two rows, and has one row more behind them,
     the interim row: the step's last row once more -- the same form, the 64-token tile -- for every row count of a pass
     above it, in one launch.  The down multiply takes every row count of a pass; the head's quantise names one
@@ -155,10 +169,14 @@ def test_the_rows_above_the_chains_are_the_decode_steps():
         for row, served in zip(rows, of_step):
             same = ("key", "stacks", "band", "form", "sites", "widths", "ci")
             assert all(getattr(row, name) == getattr(served, name) for name in same), (block, row)
-            assert (row.classes, row.band, row.stacks) == (("cc10.0",), BAND[block], STACKS[block]), block
+            assert (row.classes, row.band, row.stacks) == (("cc10.0", "cc10.7"), BAND[block], STACKS[block]), block
             assert (row.measured, row.batch_invariant, row.fallback, row.passed) == ((), (), "", ()), block
+            assert row.interim == (row is configs.GATE_UP_INTERIM_ROW) and not served.interim and not chain.interim, (block, row)
             assert row.band in tie_out.BANDS and row.band in tie_out.ROW_WISE_BANDS, "a row-wise block: the cosine beside its band"
-            assert row.key in providers.KEYS and row.serves_class((10, 0)) and not any(row.serves_class(cc) for cc in OTHER_CLASSES), block
+            assert row.key in providers.KEYS and all(row.serves_class(cc) for cc in PASS_CLASSES), block
+            assert not any(row.serves_class(cc) for cc in OTHER_CLASSES), block
+            assert all(served.serves_class(cc) for cc in PASS_CLASSES), "no class the step's own row does not serve"
+
     gate_up = table["mlp.gate_up"][:-1]
     ranges = [(2, 8), (9, 16), (17, 32), (33, ONE_TILE), (ONE_TILE + 1, configs.PASS_ROWS)]
     assert [row.rows for row in gate_up] == ranges, "the step's ranges from two rows, then the interim row's: no row count is two rows'"
@@ -166,10 +184,13 @@ def test_the_rows_above_the_chains_are_the_decode_steps():
     assert [row.serves for row in gate_up[:-1]] == [f"rows {low}-{high} of 2-8,192" for low, high in ranges[:-1]]
     interim, last = gate_up[-1], gate_up[-2]
     assert interim.serves == "rows 65-8,192 of 2-8,192, one launch" and interim.form == last.form, "the form of the step's last row: nothing of it is another"
-    assert dataclasses.replace(interim, rows=last.rows, serves=last.serves) == last, "... and no other field: the band, the stacks, the class, the widths"
+    assert interim.interim and not last.interim, "the row says of itself that it is an interim row"
+    assert (
+        dataclasses.replace(interim, rows=last.rows, serves=last.serves, interim=False) == last
+    ), "... and no other field differs: the band, the stacks, the class, the widths"
     assert (interim.sequences, interim.classes, interim.stacks, interim.band, interim.widths) == (
         (1, None),
-        ("cc10.0",),
+        ("cc10.0", "cc10.7"),
         STACKS["mlp.gate_up"],
         "swiglu_fp4",
         last.widths,
@@ -194,7 +215,7 @@ def test_the_rows_above_the_chains_are_the_decode_steps():
 
 @pytest.mark.cpu_only_test
 def test_where_each_row_serves():
-    """On compute capability 10.0 the gate / up entry serves a pass of 2 to 8,192 rows in the stacks ``native`` and
+    """On compute capability 10.0 and 10.7 the gate / up entry serves a pass of 2 to 8,192 rows in the stacks ``native`` and
     ``fe-entries``: up to 64 rows each row count on the row of its token tile, above them on the interim row; the library's
     multiply serves the down projection at every row count of a pass and the head at every sequence count, in the
     stack ``native``; the quantise entry serves the head of one sequence in ``native`` and ``fe-entries``, and the
@@ -211,16 +232,18 @@ def test_where_each_row_serves():
         return select_row(block, table[block], DeviceFacts(cc), sequences, passes.tokens_of(block, tokens), stack, key, passes)
 
     for tokens in SIZES:
-        for stack in configs.EVERY:
-            gate_up = selected("mlp.gate_up", tokens, stack=stack)
-            on_entry = stack in STACKS["mlp.gate_up"]
-            assert gate_up.key == (KERNEL if on_entry else CHAIN)["mlp.gate_up"], (stack, tokens)
-            if on_entry and tokens <= ONE_TILE:  # the row of the token tile that holds the rows of the pass
-                assert gate_up.rows[0] <= tokens <= gate_up.rows[1] == dict(gate_up.form)["TOKEN_TILE"], (stack, tokens)
-            elif on_entry:  # above one token tile: the interim row, on the widest tile
-                assert gate_up is configs.GATE_UP_INTERIM_ROW and dict(gate_up.form)["TOKEN_TILE"] == ONE_TILE, (stack, tokens)
-            for block in BLOCKS[1:]:
-                assert selected(block, tokens, stack=stack).key == (KERNEL if stack in STACKS[block] else CHAIN)[block], (block, stack, tokens)
+        for cc in PASS_CLASSES:  # the two classes the rows name: the same row on each
+            for stack in configs.EVERY:
+                gate_up = selected("mlp.gate_up", tokens, stack=stack, cc=cc)
+                on_entry = stack in STACKS["mlp.gate_up"]
+                assert gate_up.key == (KERNEL if on_entry else CHAIN)["mlp.gate_up"], (cc, stack, tokens)
+                assert gate_up is selected("mlp.gate_up", tokens, stack=stack), (cc, stack, tokens)
+                if on_entry and tokens <= ONE_TILE:  # the row of the token tile that holds the rows of the pass
+                    assert gate_up.rows[0] <= tokens <= gate_up.rows[1] == dict(gate_up.form)["TOKEN_TILE"], (cc, stack, tokens)
+                elif on_entry:  # above one token tile: the interim row, on the widest tile
+                    assert gate_up is configs.GATE_UP_INTERIM_ROW and dict(gate_up.form)["TOKEN_TILE"] == ONE_TILE, (cc, stack, tokens)
+                for block in BLOCKS[1:]:
+                    assert selected(block, tokens, stack=stack, cc=cc).key == (KERNEL if stack in STACKS[block] else CHAIN)[block], (cc, block, stack, tokens)
         for cc in OTHER_CLASSES:
             assert [selected(block, tokens, cc=cc).key for block in BLOCKS] == [CHAIN[block] for block in BLOCKS], (cc, tokens)
     # several sequences: the rows of a pass decide for the MLP, the sequences for the head
@@ -242,14 +265,14 @@ def test_where_each_row_serves():
         selected("mlp.gate_up", configs.PASS_ROWS + 1, key=KERNEL["mlp.gate_up"])
     with pytest.raises(NotImplementedError, match=r"cudnn\.RowQuantizeFp4Decode serves rows 1-1,024, sequences 1; this run has 2 sequences x 1 tokens"):
         selected("output_head.quantize", 64, sequences=2, key=KERNEL["output_head.quantize"])
-    with pytest.raises(NotImplementedError, match=r"serves compute capability 10\.0; this device is 10\.3"):
-        selected("mlp.down", 64, cc=(10, 3), key=KERNEL["mlp.down"])
+    with pytest.raises(NotImplementedError, match=r"serves compute capability 10\.0 or 10\.7; this device is 10\.1"):
+        selected("mlp.down", 64, cc=(10, 1), key=KERNEL["mlp.down"])
 
 
 @pytest.mark.cpu_only_test
 def test_every_row_count_of_a_pass_is_on_exactly_one_row_of_the_gate_up():
     """Every row count a pass can have, 2 to 8,192, is served by exactly one row of the gate / up: in the stacks ``native``
-    and ``fe-entries`` on compute capability 10.0 by one of the entry's five rows -- no row count is two rows', none is
+    and ``fe-entries`` on compute capability 10.0 and 10.7 by one of the entry's five rows -- no row count is two rows', none is
     left out, and the chain below them is never reached --, in the stacks ``reference`` and ``fe-cublas`` and on every
     other GPU class by the chain.  A row count holds as one sequence and as several: what decides is sequences x tokens
     per sequence.  One row more than a pass, 8,193, is no row's: the stack declines it, and so does the entry asked for
@@ -294,6 +317,9 @@ def test_every_row_count_of_a_pass_is_on_exactly_one_row_of_the_gate_up():
                 assert (row is configs.GATE_UP_INTERIM_ROW) == (sequences * tokens > ONE_TILE), (stack, sequences, tokens)
             else:
                 assert row is chain, (stack, sequences, tokens)
+        for cc in PASS_CLASSES[1:]:  # the other class the rows name: the row of compute capability 10.0, at the edges of every row
+            for count in (2, 8, 9, 16, 17, 32, 33, ONE_TILE, ONE_TILE + 1, 1024, configs.PASS_ROWS):
+                assert selected(stack, cc, 1, count) is selected(stack, (10, 0), 1, count), (stack, cc, count)
         for cc in OTHER_CLASSES:
             assert all(selected(stack, cc, 1, count) is chain for count in (2, ONE_TILE, ONE_TILE + 1, 1024, configs.PASS_ROWS)), (stack, cc)
         # one row more than a pass: no row of the stack, and none of the entry's
@@ -303,7 +329,7 @@ def test_every_row_count_of_a_pass_is_on_exactly_one_row_of_the_gate_up():
             with pytest.raises(NotImplementedError, match=r"cudnn\.SwigluFp4Decode serves rows 2-8 of 2-8,192; this run has"):
                 selected(stack, (10, 0), sequences, tokens, key=KERNEL["mlp.gate_up"])
     for cc in OTHER_CLASSES:  # the entry asked for by its key on a class its rows of a pass do not name: declined by the class
-        with pytest.raises(NotImplementedError, match=r"cudnn\.SwigluFp4Decode serves compute capability 10\.0; this device is"):
+        with pytest.raises(NotImplementedError, match=r"cudnn\.SwigluFp4Decode serves compute capability 10\.0 or 10\.7; this device is"):
             selected("native", cc, 1, 1024, key=KERNEL["mlp.gate_up"])
 
 
@@ -566,7 +592,11 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     therefore names the entry for the block, as the plan of a prompt of 26 tokens of one sequence does.  What a run
     says served the passes of a prompt it fed (``Session.fed_blocks``, the list of a performance report and of its
     first-token line) is read from the plan of every part: a short prompt, a prompt of a full chunk and a short
-    remainder and a prompt whose passes are all above 64 rows name the block once, among the kernels.  The down
+    remainder and a prompt whose passes are all above 64 rows name the block once, among the kernels.  A pass above 64
+    rows names it once more, in the list of the interim rows -- with the passes that ran it there where a shorter part
+    did not --, by the attribute of its row and not by what the row says it serves: a time of such a prompt is no
+    figure of record, though none of its blocks is on a fallback row.  A prompt of one token is a decode step and ran
+    no pass: its lists are the full chunk's three, and no interim row is named for a request that ran on none.  The down
     multiply and the head, whose rows serve every pass, are named alike for every part, and so is the
     in-projection: its entry serves up to 32 rows and the graph's row behind it every pass above them, a kernel either
     way.  On the stack of the entries the out-projection is on its chain below the graph's first row count and is
@@ -579,6 +609,7 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     A block that is served two ways among the passes of a prompt is named in both lists, each time with the passes it
     is said of: the out-projection on the stack of the entries and, on the table without the interim row, the gate /
     up -- there a full chunk keeps the block on its chain and a part behind a step's override runs on that row.
+    The two sentences of a pass above 64 rows that the sample's README shows are the printed ones.
     Stated device facts, no load."""
     from model_samples import Session, TextIO, blocks, loop
     from model_samples.qwen_dense import QwenDense, configs
@@ -610,34 +641,68 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     native = loaded("native")
     nominal = native.pass_blocks()  # of the full chunk: what the table of a pass and the line before the load say
     on_kernels = [norm, in_projection, recurrence, out_projection, gate_up, down, attention, quantise, head]
-    assert native.pass_chunk == 8192 and nominal == {"kernels": on_kernels, "copies": [], "chains": []}, "the gate / up of a full chunk is on the interim row"
+    on_the_steps_rows = {"kernels": on_kernels, "copies": [], "chains": []}  # a kernel row under every block, none of them an interim row
+    assert native.pass_chunk == 8192 and nominal == {**on_the_steps_rows, "interim": [gate_up]}, "the gate / up of a full chunk is on the interim row"
     assert native.pass_plans[8192].rows[gate_up] is configs.GATE_UP_INTERIM_ROW
-    # a short prompt: its one pass ran the entry on the row of its token tile, and the list names the block as the full chunk's does
+    assert loop.pass_fallbacks(nominal) == [] and loop.pass_interim(nominal) == [gate_up], "no block on a fallback row, one on an interim row"
+    # a short prompt: its one pass ran the entry on the row of its token tile -- the kernels the full chunk's list names, and no interim row
     parts, short = fed(native, 26)
-    assert parts == "26 tokens" and short == nominal
+    assert parts == "26 tokens" and short == on_the_steps_rows
     assert native.pass_plans[26].rows[gate_up].key == KERNEL[gate_up] and native.pass_plans[26].rows[gate_up] is not configs.GATE_UP_INTERIM_ROW
     assert short == loop.served_by(native.pass_plans[26]), "read from the plan the pass runs on"
     said = loop.pass_blocks_text(short)
     assert said == f"of a pass a kernel serves {', '.join(short['kernels'])}", "with the norm's row no block of this pass is left on a chain"
     assert gate_up not in loop.pass_fallbacks(short) and loop.pass_fallbacks(short) == short["chains"], "a block on a fallback row is named; this pass has none"
+    assert loop.pass_interim(short) == [], "... and none on an interim row: the one shape of a pass whose time no row keeps from being a figure of record"
     # 2 to 8,192 rows: the graph's row serves the in-projection behind its entry's last row count, the library's the out-projection in
     # front of the graph's first, the interim row the gate / up above its last token tile -- a kernel row under every block of the pass,
-    # at either end and on either side of each row's limit
+    # at either end and on either side of each row's limit; and above the last token tile one of them is the interim row
     for tokens in (2, 32, 33, 40, 63, ONE_TILE, ONE_TILE + 1, 130, 1024, 8192):
         wider = fed(native, tokens)[1]
-        assert wider == short and loop.pass_fallbacks(wider) == [], f"a pass of {tokens} rows has no block on a fallback row"
-    assert loop.pass_blocks_text(fed(native, ONE_TILE + 1)[1]) == said, "one row above a token tile: the line of a pass names no chain"
+        assert (
+            wider == (short if tokens <= ONE_TILE else nominal) and loop.pass_fallbacks(wider) == []
+        ), f"a pass of {tokens} rows has no block on a fallback row"
+        assert loop.pass_interim(wider) == (
+            [gate_up] if tokens > ONE_TILE else []
+        ), f"a pass of {tokens} rows: the gate / up on the interim row above {ONE_TILE}"
+    above = f"{said}; of them on an interim row: {gate_up}"
+    assert loop.pass_blocks_text(fed(native, ONE_TILE + 1)[1]) == above, "one row above a token tile: the line of a pass names no chain, and the interim row"
     for tokens, parts in ((65, "65 tokens"), (8192, "8,192 tokens"), (8192 + 65, "8,192 + 65 tokens"), (2 * 8192 + 1, "2 x 8,192 tokens + 1 decode step")):
         assert fed(native, tokens) == (parts, nominal), tokens
+    # a prompt of one token is a decode step: no pass ran, so its lists are the full chunk's three without the interim row -- what a
+    # pass would run on, and no row that keeps the time of a request that ran on none from being a figure of record
+    parts, of_none = fed(native, 1)
+    assert parts == "1 decode step" and loop.fed_counts(native.prompt_parts(1)) == (0, 1), "one decode step, no pass"
+    assert of_none == on_the_steps_rows and loop.pass_interim(of_none) == [] == loop.pass_fallbacks(of_none), "the kernels of a full chunk, no interim row"
+    assert loop.pass_blocks_text(of_none) == said and native.pass_blocks() == nominal, "the full chunk's own list, of the line before the load, keeps the row"
     # a full chunk and a short remainder: the block is on the interim row in one pass and on a row of the step in the other -- the entry in
-    # both, named once; so is the in-projection, on its entry in the remainder and on the graph in the full chunk
+    # both, named once among the kernels, and on the interim row with the pass that ran it there; so is the in-projection named once, on its
+    # entry in the remainder and on the graph in the full chunk
     for tokens, parts in ((8192 + 26, "8,192 + 26 tokens"), (8192 + 40, "8,192 + 40 tokens"), (3 * 8192 + 2, "3 x 8,192 + 2 tokens")):
-        assert fed(native, tokens) == (parts, nominal), tokens
+        assert fed(native, tokens) == (parts, {**on_the_steps_rows, "interim": [of_passes(gate_up, "8,192")]}), tokens
+    assert loop.pass_blocks_text(fed(native, 8192 + 26)[1]) == f"{said}; of them on an interim row: {of_passes(gate_up, '8,192')}"
+    # the mark is the row's attribute, not what the row says it serves: the same row without it -- its range, its form and its words kept --
+    # is a kernel row like the others, and the list of a full chunk names no interim row
+    unmarked = dataclasses.replace(configs.GATE_UP_INTERIM_ROW, interim=False)
+    assert unmarked.serves == configs.GATE_UP_INTERIM_ROW.serves and unmarked.serves.endswith(", one launch")
+    with monkeypatch.context() as patched:
+        patched.setitem(
+            configs.PROMPT_PROVIDERS, gate_up, [unmarked if row is configs.GATE_UP_INTERIM_ROW else row for row in configs.PROMPT_PROVIDERS[gate_up]]
+        )
+        dropped = loaded("native")
+        assert dropped.pass_plans[8192].rows[gate_up] is unmarked and dropped.pass_blocks() == on_the_steps_rows == fed(dropped, 8192)[1]
+        assert loop.pass_interim(dropped.pass_blocks()) == [] and loop.pass_blocks_text(dropped.pass_blocks()) == said
+    # ... and it is the one row of the tables that carries it
+    tables = (configs.PROVIDERS, configs.PROMPT_PROVIDERS, configs.DRAFTER_PROVIDERS, configs.DRAFT_WRITE_PROVIDERS)
+    assert [row for table in tables for rows in table.values() for row in rows if row.interim] == [configs.GATE_UP_INTERIM_ROW]
     # rows, not tokens: at four sequences a pass of 16 tokens is 64 rows and one of 17 tokens 68; the quantise entry of the head serves one sequence
     four = loaded("native", sequences=4)
     assert four.pass_chunk == 2048 and four.pass_blocks()["kernels"] == [norm, in_projection, recurrence, out_projection, gate_up, down, attention, head]
-    assert four.pass_blocks()["chains"] == [quantise]
-    assert fed(four, 16)[1] == fed(four, 17)[1] == fed(four, 8)[1] == four.pass_blocks(), "64 rows, 68 rows, 32 rows: the entry"
+    assert four.pass_blocks()["chains"] == [quantise] and four.pass_blocks()["interim"] == [gate_up]
+    assert fed(four, 17)[1] == four.pass_blocks(), "68 rows: the entry, on the interim row as in the full chunk"
+    assert (
+        fed(four, 16)[1] == fed(four, 8)[1] == {kind: labels for kind, labels in four.pass_blocks().items() if kind != "interim"}
+    ), "64 rows, 32 rows: the entry"
     assert four.pass_plans[16].rows[gate_up].rows == (33, ONE_TILE) and four.pass_plans[17].rows[gate_up] is configs.GATE_UP_INTERIM_ROW
     # the stack of the entries alone: the two entries of the MLP and of the head beside the in-projection's, the recurrence and the attention
     # block; the down multiply and the head on their chains, at every row count: the blocks a pass of this stack keeps on a fallback row;
@@ -647,15 +712,28 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
         "kernels": [norm, in_projection, recurrence, out_projection, gate_up, attention, quantise],
         "copies": [],
         "chains": [down, head],
+        "interim": [gate_up],
     }
     assert fed(entries, 26)[1]["kernels"] == [norm, in_projection, recurrence, gate_up, attention, quantise]
     assert fed(entries, 26)[1]["chains"] == [out_projection, down, head] == loop.pass_fallbacks(fed(entries, 26)[1])
     assert fed(entries, 65)[1] == fed(entries, 8192)[1] == entries.pass_blocks() and loop.pass_fallbacks(entries.pass_blocks()) == [down, head]
+    # one token on this stack: the three lists of the full chunk as they are, its chains among them, and no interim row
+    assert fed(entries, 1) == ("1 decode step", {kind: labels for kind, labels in entries.pass_blocks().items() if kind != "interim"})
     said = loop.pass_blocks_text(entries.pass_blocks())
-    assert said == f"of a pass a kernel serves {', '.join(entries.pass_blocks()['kernels'])}; a reference chain serves {down}, {head}"
+    assert said == (
+        f"of a pass a kernel serves {', '.join(entries.pass_blocks()['kernels'])}; of them on an interim row: {gate_up}; a reference chain serves {down}, {head}"
+    )
+    # the sample's README shows the words of a run for a pass above 64 rows: this stack's sentence whole, and that of the stack
+    # ``native`` at four sequences with the kernels between the first and the last left out -- both as they are printed here
+    page = " ".join((MODELS / "README.md").read_text(encoding="utf-8").split())
+    shortened = loop.pass_blocks_text(four.pass_blocks()).replace(", ".join(four.pass_blocks()["kernels"][1:-1]), "...")
+    assert said in page, "the README's sentence of this stack is the printed one"
+    assert shortened.startswith(f"of a pass a kernel serves {norm}, ..., {head}; ") and shortened in page, "... and so is the one of four sequences"
+    assert "interim" not in fed(entries, 26)[1], "a pass of 26 rows: the entry on the row of its token tile"
     both = fed(entries, 8192 + 26)[1]
     assert both["kernels"] == [norm, in_projection, recurrence, of_passes(out_projection, "8,192"), gate_up, attention, quantise]
     assert both["chains"] == [of_passes(out_projection, 26), down, head], "the remainder ran the out-projection on its chain"
+    assert both["interim"] == [of_passes(gate_up, "8,192")] == loop.pass_interim(both), "the full chunk ran the gate / up on the interim row"
     assert of_passes(out_projection, 26) in loop.pass_fallbacks(both), "a block of one pass on a fallback row: the time of that prompt is no figure of record"
     for stack in ("fe-cublas", "reference"):  # a stack without the rows: no change
         other = loaded(stack)
@@ -663,7 +741,7 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     # a step's override selects no row of a pass: the part behind it runs the entry, and is named as it ran
     moved = loaded("native", overrides={gate_up: CHAIN[gate_up]})
     assert moved.plan.rows[gate_up].key == CHAIN[gate_up] and moved.pass_blocks() == nominal and moved.pass_plan(26).rows[gate_up].key == KERNEL[gate_up]
-    assert fed(moved, 26)[1] == fed(moved, 8192 + 26)[1] == nominal
+    assert fed(moved, 26)[1] == short and fed(moved, 8192 + 26)[1] == fed(native, 8192 + 26)[1]
     # route decode-step has no pass: no parts, no list
     steps = loaded("native", prefill="decode-step")
     assert steps.prompt_parts(26) == [] and steps.fed_blocks([]) is None and steps.pass_blocks() is None
@@ -674,7 +752,7 @@ def test_what_served_the_mlp_and_the_head_in_the_passes_of_a_prompt_is_read_from
     without = loaded("native")
     lists = without.pass_blocks()
     assert lists == {"kernels": [label for label in on_kernels if label != gate_up], "copies": [], "chains": [gate_up]}
-    assert fed(without, 26)[1] == nominal and fed(without, ONE_TILE)[1] == nominal, "up to 64 rows: the entry, a kernel row under every block"
+    assert fed(without, 26)[1] == short and fed(without, ONE_TILE)[1] == short, "up to 64 rows: the entry, a kernel row under every block"
     # one row more: the entry's rows of the step end at 64 rows, the line names the chain and the pass keeps a block on a fallback row
     beyond = fed(without, ONE_TILE + 1)[1]
     said = loop.pass_blocks_text(beyond)
@@ -1016,7 +1094,10 @@ def _the_code_rows_of_a_block_are_held(block, rows):
 
     control = checked()
     assert (control.ok, control.calls, control.row_outputs, control.row_cosine) == (True, 1, 1, 1.0), control.line()
-    assert control.line().endswith("; of a pass: the cosine of a dequantised row >= 1.000000000 (gated above 0.999)") and "bf16 output" not in control.line()
+    # the gate / up's line says behind the bar how many codes it read through the twin's bracket; the head's quantise has no such clause
+    behind = _read_at_ties(0) if block == "mlp.gate_up" else ""
+    assert control.line().endswith("; of a pass: the cosine of a dequantised row >= 1.000000000 (gated above 0.999)" + behind), control.line()
+    assert "bf16 output" not in control.line() and ("rounding tie" in control.line()) == (block == "mlp.gate_up")
     dequantised = tie_out._code_rows(written(*operands).tensors())
     assert len(dequantised) == 1 and dequantised[0].dtype == torch.bfloat16 and tuple(dequantised[0].shape) == (rows, written(*operands).shape[-1])
     figures = {}
@@ -1024,7 +1105,10 @@ def _the_code_rows_of_a_block_are_held(block, rows):
         stats = checked(fault)
         assert not stats.ok and stats.row_outputs == 1 and not stats.row_cosine > tie_out.BLOCK_COSINE, (fault, stats.line())
         alone = tie_out.BlockStats(band)  # the rows alone, without the band: the bar itself fails them
-        tie_out._judge_rows(alone, tie_out._code_rows(Entry(fault)(*operands).tensors()), dequantised)
+        if block == "mlp.gate_up":  # ... the twin's read through its bracket, as the hook reads them: the bracket of a twin called in front of the reading
+            tie_out._judge_code_rows(alone, Entry(fault)(*operands).tensors(), written(*operands).tensors(), written)
+        else:
+            tie_out._judge_rows(alone, tie_out._code_rows(Entry(fault)(*operands).tensors()), dequantised)
         assert alone.row_outputs == 1 and not alone.ok, fault
         assert alone.row_cosine == stats.row_cosine or (math.isnan(alone.row_cosine) and math.isnan(stats.row_cosine)), fault
         figures[fault] = stats
@@ -1035,6 +1119,326 @@ def _the_code_rows_of_a_block_are_held(block, rows):
     # what is no pair of packed codes and block scales gives no rows: the band of the row has failed such a call
     assert tie_out._code_rows((torch.zeros(2, 8, dtype=torch.bfloat16),)) == () and tie_out._code_rows(()) == ()
     assert tie_out._code_rows((torch.zeros(2, 8, dtype=torch.uint8), torch.zeros(2, 2, dtype=torch.uint8))) == (), "8 bytes of codes are 16 elements: one block"
+
+
+TIES = 82  # the elements of one row of a made-up gate / up call at which the twin's bracket holds two codes
+SECOND = "the second code at every tie"
+OFF = "as many codes one step off where the bracket holds one code"
+BEYOND = "the code beyond the second at every tie"
+SCALED = "the second code at every tie under another block scale"
+LOST = "the second code at every tie beside a block scale that is no finite value"
+LATE = "a row written one row late"
+MIXED = "the second code at every tie beside codes one step off the bracket"
+APART = "the second code at every tie beside another block scale in a block without a tie"
+AMONG = "the second code at every tie beside other codes in a block of two ties under another block scale"
+EVEN = "the code round to nearest even names at every tie"
+UNEVEN = "the code round to nearest even does not name at every tie"
+
+
+def _read_at_ties(count):
+    """The end of the gate / up's line of a pass: how many codes its cosine read through the twin's own bracket."""
+    plural = "s" if count != 1 else ""
+    return f", with {count:,} code{plural} at a rounding tie of the fp64 chain read as the chain's: the second code of its own bracket, under its block scale"
+
+
+def _a_gate_up_call(monkeypatch, ties, static=1.0):
+    """One made-up call of the gate / up twin whose rows are known element by element: six rows of 64 blocks of sixteen.
+    The products the twin evaluates are put in the place of its multiply (``torch_ref.gate_up_bound``), so that
+    ``SiLU(gate) * up`` is a chosen bf16 value at every element -- the gate at 32, where its sigmoid is 1 to the last bit
+    of a bf16 value -- and the twin's own rounding, block scales and bracket run on them.  Under a static scale of 1 a
+    block whose largest magnitude is ``6 x 2**k`` has the block scale ``2**k``: every other element is a code value
+    times that scale, where the bracket holds one code, and in row 3 ``ties`` elements -- two a block -- are the
+    midpoint of two code values, where it holds two.  Under a ``static`` scale of 3 every value is three times that:
+    the block scales are the same, and a scaled value is its code value or midpoint times ``3 x fp32(1 / 3)`` -- a
+    few 1e-8 off it.  -> the twin, the operands of the call, the chosen values, the nibbles and the block scales the
+    twin returns, the columns of the ties and as many columns of row 3 without one, and ``read``: per call of the
+    reader of the bracket (``tie_out._at_ties``, which the hook of a pass reaches in its comparison), a copy of the
+    second codes the twin held there.  The twin holds them for that comparison alone: a cell that judges what the
+    bracket is reads ``read``, not the twin behind the hook."""
+    from model_samples import tie_out
+    from model_samples.providers import Quant, torch_ref
+    from model_samples.weights import BLOCK, E2M1_VALUES
+
+    rows, blocks, tied = 6, 64, 3
+    generator = torch.Generator().manual_seed(23)
+    values = torch.tensor(E2M1_VALUES, dtype=torch.float64)[torch.randint(0, 8, (rows, blocks, BLOCK), generator=generator)]
+    values = values * torch.where(torch.rand(rows, blocks, BLOCK, generator=generator) < 0.5, -1.0, 1.0)
+    values[:, :, 0] = 6.0  # the largest magnitude of every block: its block scale is the power of two below
+    number = torch.arange(TIES)
+    block, slot = number % (TIES // 2), 1 + number // (TIES // 2)
+    values[tied, block, slot + 2] = torch.where(number % 2 == 0, -2.0, 2.0).double()  # a code value with a code above it
+    midpoints = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5], dtype=torch.float64)  # each with two codes above the lower one
+    if ties:
+        assert ties == TIES
+        values[tied, block, slot] = midpoints[number % len(midpoints)] * torch.where(number % 3 == 0, -1.0, 1.0)
+    values = (values * static * 2.0 ** torch.randint(-2, 3, (rows, blocks, 1), generator=generator)).flatten(1)
+    assert bool((values.to(torch.bfloat16).double() == values).all()), "every chosen value is a bf16 value"
+    gate = torch.full_like(values, 32.0)
+    up = values / 32.0
+    chain = gate * torch.sigmoid(gate) * up
+    monkeypatch.setattr(torch_ref, "gate_up_bound", lambda qx, weight: (chain, chain.abs() * 2.0**-8 + 2.0**-20, gate, up))
+    read, at_ties = [], tie_out._at_ties
+
+    def reader(stats, out, ref, twin):
+        second = getattr(twin, "second_code", None)
+        read.append(None if second is None else second.clone())
+        return at_ties(stats, out, ref, twin)
+
+    monkeypatch.setattr(tie_out, "_at_ties", reader)
+    twin = torch_ref.GateUpFp4Bound(None, None, None, {})
+    operands = (None, None, Quant("nvfp4", static))
+    codes, scales = twin(*operands).tensors()
+    first = torch.stack((codes & 0xF, codes >> 4), dim=-1).flatten(-2)
+    at, plain = block * BLOCK + slot, block * BLOCK + slot + 2
+    return SimpleNamespace(twin=twin, operands=operands, values=values, first=first, scales=scales, tied=tied, at=at, plain=plain, read=read)
+
+
+def _the_gate_up_call_is_checked(call, fault, calls=1, step=False):
+    """The hook of a checked pass on the made-up call, ``calls`` times as the layers of one pass, the block a stand-in
+    that writes the twin's bytes with ``fault`` planted in row 3 -> ``(the block's figures, the figure of the bytes
+    alone, the bytes the stand-in wrote)``.  The figure of the bytes alone is the cosine of the rows the stand-in's
+    codes stand for against the rows the codes the twin returned stand for, with no bracket read.  With ``step`` the
+    hook is the one of a checked step of one sequence: it judges the band of the row and forms no cosine."""
+    from model_samples import tie_out
+    from model_samples.weights import BLOCK, BlockScaledTensor
+
+    codes, scales, tied = call.first.clone(), call.scales.clone(), call.tied
+    if fault in (SECOND, SCALED, LOST, MIXED, APART, AMONG):
+        codes[tied, call.at] += 1
+    if fault in (EVEN, UNEVEN):  # the low bit of a code is its mantissa bit: of the two codes of a tie, the even one has none
+        codes[tied, call.at] += ((call.first[tied, call.at] & 1) == (fault == EVEN)).to(codes.dtype)
+    if fault == OFF:
+        codes[tied, call.plain] += 1
+    if fault == MIXED:
+        codes[tied, call.plain[:6]] += 1
+    if fault == BEYOND:
+        codes[tied, call.at] += 2
+    if fault == SCALED:
+        scales[tied, call.at // BLOCK] += 8  # the next power of two, in every block that holds a tie
+    if fault == APART:
+        scales[tied, -1] += 8  # the next power of two, in the last block of the row: it holds no tie
+    if fault == AMONG:
+        last = int(call.at[-1]) // BLOCK  # the block of the last tie of the row: it holds two, behind its largest element
+        scales[tied, last] += 8  # the next power of two there ...
+        codes[tied, last * BLOCK + 3 : (last + 1) * BLOCK] ^= 1  # ... and the mantissa bit of the thirteen codes behind its ties
+    if fault == LOST:
+        scales[tied, 0] = 0x7F
+    if fault == LATE:
+        codes[tied], scales[tied] = call.first[tied - 1], call.scales[tied - 1]
+    wrote = (codes[..., 0::2] | (codes[..., 1::2] << 4), scales)
+
+    class Entry:
+        state_args = ()
+
+        def __call__(self, *handed):
+            return BlockScaledTensor(*wrote, float(call.operands[2].scale))
+
+        def compared(self, out):
+            return out
+
+        def twin(self, reference):
+            return call.twin
+
+    plan = SimpleNamespace(rows={"mlp.gate_up": SimpleNamespace(band="swiglu_fp4")}, tokens=int(codes.shape[0]), sequences=1)
+    held = tie_out.BlockTap(plan, {"mlp.gate_up": None}) if step else tie_out.PassTap(SimpleNamespace(_running=plan), lambda tokens: {"mlp.gate_up": None})
+    for layer in range(calls):
+        held("mlp.gate_up", layer, Entry(), call.operands)
+    alone = tie_out.BlockStats("swiglu_fp4")
+    tie_out._judge_rows(alone, tie_out._code_rows(wrote), tie_out._code_rows((call.first[..., 0::2] | (call.first[..., 1::2] << 4), call.scales)))
+    return held.stats["mlp.gate_up"], alone.row_cosine, wrote
+
+
+@pytest.mark.cpu_only_test
+def test_the_cosine_of_the_gate_up_reads_the_twins_bracket_at_a_tie(monkeypatch):
+    """Where the scaled value of the gate / up twin is at the midpoint of two codes, the twin lists both and returns
+    the first; a kernel's encode may write either.  A row whose codes are the twin's but for the second code at 82 such
+    elements is under the bar against the bytes the twin returned, and above it as the bar of a pass reads it: those
+    elements stand at the kernel's code, the row is the twin's, and the line says that 82 codes were read so.  The band
+    of the row holds beside it: at a midpoint both codes are half a step from the value.  The count of the line is of
+    the pass: two calls on one hook with 82 such codes each read 164.  The second code the twin hands the comparison
+    of a call is formed from its own values: it is the code above the first at the 82 elements and the first at every
+    other one, whatever the block wrote -- read where the reader of the bracket is handed it, in each of the four
+    calls of this cell."""
+    from model_samples import tie_out
+
+    call = _a_gate_up_call(monkeypatch, TIES)
+    stats, of_bytes, _ = _the_gate_up_call_is_checked(call, SECOND)
+    assert of_bytes < tie_out.BLOCK_COSINE, "against the bytes the twin returned the row is under the bar"
+    assert stats.row_cosine > tie_out.BLOCK_COSINE and stats.ok, f"82 codes, each one of the two the twin lists: {stats.line()}"
+    assert stats.row_cosine == 1.0 and stats.outside == 0 and stats.total_bytes - stats.equal_bytes == TIES, stats.line()
+    assert stats.line().endswith(f"; of a pass: the cosine of a dequantised row >= 1.000000000 (gated above 0.999){_read_at_ties(TIES)}"), stats.line()
+    twice, _, _ = _the_gate_up_call_is_checked(call, SECOND, calls=2)
+    assert (twice.calls, twice.row_ties, twice.ok) == (2, 2 * TIES, True), f"the count of a pass is the sum of its calls: {twice.line()}"
+    assert twice.line().endswith(f" (gated above 0.999){_read_at_ties(2 * TIES)}"), twice.line()
+    control, of_bytes, _ = _the_gate_up_call_is_checked(call, "")
+    assert (control.ok, control.row_cosine, of_bytes) == (True, 1.0, 1.0) and control.line().endswith(_read_at_ties(0)), control.line()
+    assert len(call.read) == 4 and all(second is not None for second in call.read), "every comparison was handed the twin's second code"
+    second = call.read[-1]
+    two = second != call.first
+    assert int(two.sum()) == TIES and bool(two[call.tied, call.at].all()) and bool((second[two] == call.first[two] + 1).all())
+    assert all(
+        bool((beside == second).all()) for beside in call.read[:3]
+    ), "the bracket is the twin's: it is the same beside a block that wrote the second codes"
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("fault", [OFF, BEYOND, SCALED, LOST, LATE, MIXED, APART, AMONG])
+def test_the_bracket_of_the_gate_up_takes_nothing_but_its_second_code_under_its_block_scale(monkeypatch, fault):
+    """What the bracket does not take, in the row of the 82 ties.  As many codes one step off where the twin lists one
+    code; the code beyond the second at every tie; the second code in blocks whose scale byte is not the twin's --
+    under another scale the nibble is another value --: each reads the figure of the bytes alone, under the bar, with
+    0 codes read through the bracket.  A block scale that is no finite value leaves no number, with the ties of the
+    other blocks read.  A row written one row late is under the bar, and no more codes are read than the twin lists
+    ties.  And with the second code at every tie beside six codes off the bracket in the same row, the figure is that
+    of the twin's bytes with the 82 elements at the kernel's code: the six are compared as they were, they keep the
+    row off 1, and the band of the row fails them.  So it is with the second code at every tie beside another finite
+    block scale in a block of the row that holds no tie: the 82 are read, and the rows the bar reads keep the twin's
+    block scales -- the figure is that of the twin's codes with the 82 at the kernel's code under the TWIN's scales,
+    under the bar, not the 1 it would be under the kernel's.  Those rows keep the twin's codes in a block of another
+    scale byte as well: where such a block holds two of the ties and thirteen other codes than the twin's, the 80 ties
+    of the other blocks are read and every element of that block stands at the code the twin returned -- its two
+    second codes and its thirteen other codes alike."""
+    from model_samples import tie_out
+    from model_samples.weights import BLOCK
+
+    call = _a_gate_up_call(monkeypatch, TIES)
+    stats, of_bytes, wrote = _the_gate_up_call_is_checked(call, fault)
+    figure = re.search(
+        r"the cosine of a dequantised row >= (\S+) \(gated above 0.999\), with ([\d,]+) codes? at a rounding tie of the fp64 chain read as", stats.line()
+    )
+    assert figure, f"the line says how many codes the bar read through the bracket: {stats.line()}"
+    read = int(figure.group(2).replace(",", ""))
+    assert not stats.ok and (fault == MIXED or not stats.row_cosine > tie_out.BLOCK_COSINE), (fault, stats.line())
+    if fault in (OFF, BEYOND, SCALED):
+        assert (stats.row_cosine, read) == (of_bytes, 0) and figure.group(1) == f"{of_bytes:.9f}", (fault, of_bytes, stats.line())
+    elif fault == LOST:
+        in_lost = int((call.at // BLOCK == 0).sum())  # the ties of the block without a scale
+        assert math.isnan(stats.row_cosine) and math.isnan(of_bytes) and figure.group(1) == "nan" and read == TIES - in_lost > 0, stats.line()
+    elif fault == LATE:
+        assert abs(stats.row_cosine) < 0.5 and read <= TIES, stats.line()
+    elif fault == AMONG:
+        apart = call.at // BLOCK == call.at[-1] // BLOCK  # the ties of the block of the other scale byte
+        taken = call.first.clone()
+        taken[call.tied, call.at[~apart]] += 1  # the twin's codes with the ties of every other block at the kernel's code
+        as_read = tie_out.BlockStats("swiglu_fp4")
+        tie_out._judge_rows(as_read, tie_out._code_rows(wrote), tie_out._code_rows((taken[..., 0::2] | (taken[..., 1::2] << 4), call.scales)))
+        assert int(apart.sum()) == 2 and (stats.row_cosine, read) == (as_read.row_cosine, TIES - 2), (as_read.row_cosine, stats.line())
+        assert of_bytes < stats.row_cosine < tie_out.BLOCK_COSINE and stats.outside > 0, (of_bytes, stats.line())
+    else:
+        mixed = call.first.clone()
+        mixed[call.tied, call.at] += 1  # the twin's codes with the 82 elements at the kernel's code
+        as_read = tie_out.BlockStats("swiglu_fp4")
+        tie_out._judge_rows(as_read, tie_out._code_rows(wrote), tie_out._code_rows((mixed[..., 0::2] | (mixed[..., 1::2] << 4), call.scales)))
+        assert (stats.row_cosine, read) == (as_read.row_cosine, TIES), (as_read.row_cosine, stats.line())
+        if fault == MIXED:
+            assert of_bytes < tie_out.BLOCK_COSINE < stats.row_cosine < 1.0, (of_bytes, stats.line())
+            assert stats.outside == 6, "the six codes off the bracket are outside the band of the row"
+        else:  # the block of the other scale holds the row under the bar, with the 82 read: above the figure of the bytes alone
+            assert of_bytes < stats.row_cosine < tie_out.BLOCK_COSINE and stats.outside > 0, (of_bytes, stats.line())
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("static", [3.0, 1.0], ids=["a static scale whose reciprocal is rounded", "power-of-two scales"])
+def test_a_tie_of_the_gate_up_is_a_value_within_the_encode_bound_of_a_midpoint(monkeypatch, static):
+    """What the twin of the gate / up lists two codes for: a scaled value within the bound of the encode scale of the
+    midpoint of two codes (``torch_ref.NVFP4_ENCODE_BOUND``, relative), the midpoint itself included -- and one code for
+    every other value.  Under a static scale of 3 the fp32 reciprocal of the scale is rounded, so no element of the
+    call is at a midpoint: the 82 are a few 1e-8 off one, the twin lists two codes for each, and the bar reads the
+    second code there as at an exact tie.  Under power-of-two scales the 82 are exact ties, where round to nearest
+    even names one code -- the first at half of them, the second at the others.  The bar reads a block that wrote
+    that code at every tie and a block that wrote the other one at every tie alike, as the twin's: it takes either,
+    so the tie rule is not judged by this line."""
+    from model_samples.providers import torch_ref
+    from model_samples.weights import BLOCK, _e4m3_values
+
+    call = _a_gate_up_call(monkeypatch, TIES, static)
+    stored = _e4m3_values(call.scales, torch.float64).repeat_interleave(BLOCK, dim=-1)
+    scaled = (call.values * torch_ref.nvfp4_global_scale(static, call.values.device).double() / stored).abs()
+    midpoints = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=torch.float64)
+    off = ((scaled.unsqueeze(-1) - midpoints).abs() / midpoints).amin(-1)  # the relative distance from the nearest midpoint
+    tie = torch.zeros_like(scaled, dtype=torch.bool)
+    tie[call.tied, call.at] = True
+    stats, _, _ = _the_gate_up_call_is_checked(call, SECOND)
+    assert len(call.read) == 1 and call.read[0] is not None, "the reader of the call was handed the twin's second code"
+    two = call.read[0] != call.first
+    assert bool((two == tie).all()) and int(two.sum()) == TIES, "the twin lists two codes at the 82 elements and one at every other"
+    assert bool((off[tie] <= torch_ref.NVFP4_ENCODE_BOUND).all()) and bool((off[~tie] > 0.1).all()), "two codes within the bound of a midpoint, one far from it"
+    assert bool((off[tie] == 0).all() if static == 1.0 else (off[tie] > 0).all()), "exact ties under power-of-two scales; under a static scale of 3 none"
+    assert (stats.ok, stats.row_cosine, stats.row_ties, stats.outside) == (True, 1.0, TIES, 0), stats.line()
+    if static != 1.0:
+        return
+    even_is_first = (call.first[call.tied, call.at] & 1) == 0
+    for fault, read in ((EVEN, int((~even_is_first).sum())), (UNEVEN, int(even_is_first.sum()))):
+        stats, _, _ = _the_gate_up_call_is_checked(call, fault)
+        assert 0 < read < TIES and (stats.ok, stats.row_cosine, stats.row_ties, stats.outside) == (True, 1.0, read, 0), (fault, stats.line())
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("fault", ["", OFF])
+def test_a_gate_up_call_without_a_tie_reads_the_figure_of_its_bytes(monkeypatch, fault):
+    """A call in which the twin lists one code for every element: its second code is its first everywhere, nothing is
+    read through a bracket, and the figure of the line is the figure of the bytes alone to the last digit -- the
+    twin's own bytes at 1, and codes one step off at their figure under the bar."""
+    from model_samples import tie_out
+
+    call = _a_gate_up_call(monkeypatch, 0)
+    stats, of_bytes, _ = _the_gate_up_call_is_checked(call, fault)
+    assert stats.row_cosine == of_bytes and (of_bytes == 1.0 if not fault else of_bytes < tie_out.BLOCK_COSINE), (of_bytes, stats.line())
+    assert stats.ok == (not fault)
+    assert stats.line().endswith(f"; of a pass: the cosine of a dequantised row >= {of_bytes:.9f} (gated above 0.999){_read_at_ties(0)}"), stats.line()
+    assert len(call.read) == 1, "the reader of the call was handed the bracket once"
+    second = call.read[0]
+    assert second is not None and bool((second == call.first).all()), "no element of this call has two codes"
+
+
+@contextlib.contextmanager
+def _second_codes_watched(monkeypatch):
+    """Inside: Python's collection of reference cycles is off, so a tensor that a cycle keeps stays alive and is counted.
+    -> ``(made, alive)``: ``made`` gets, per bracket of codes a twin forms, a weak reference to its second codes;
+    ``alive()`` is how many of them still exist."""
+    from model_samples.providers import torch_ref
+
+    formed, made = torch_ref.nvfp4_code_bracket, []
+
+    def watched(*operands):
+        result = formed(*operands)
+        made.append(weakref.ref(result[1]))
+        return result
+
+    monkeypatch.setattr(torch_ref, "nvfp4_code_bracket", watched)
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        yield made, lambda: sum(second() is not None for second in made)
+    finally:
+        if collecting:
+            gc.enable()
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("step", [False, True], ids=["the hook of a checked pass", "the hook of a checked step"])
+def test_a_judged_call_leaves_no_second_code_of_the_gate_up_allocated(monkeypatch, step):
+    """The twin of the gate / up keeps, of a call, the second code of its bracket for the cosine of that call: one byte
+    an element.  The twin is kept by the adapter, the adapter by the plan of its step or of its pass size and the plan
+    by the session, so second codes that outlived their comparison would stay allocated for the session's life, once
+    for every pass size a prompt was fed in.  A call of the twin alone leaves them with the twin.  Behind a call under
+    the hook of a check the twin holds none and none it formed is alive, call after call -- and in the comparison of
+    a pass the reader of the bracket was handed them, with the 82 ties, which the line counts.  The hook of a step
+    forms no cosine and reads no bracket; it drops the second codes of its call the same way.  Held by weak
+    references to the tensors the twin formed."""
+    with _second_codes_watched(monkeypatch) as (made, alive):
+        call = _a_gate_up_call(monkeypatch, TIES)
+        assert len(made) == 1 and alive() == 1 and call.twin.second_code is made[0](), "the twin's own call: it holds the second codes it formed"
+        for calls in (1, 2):
+            stats, _, _ = _the_gate_up_call_is_checked(call, SECOND, step=step)
+            assert stats.calls == 1 and stats.ok and len(made) == 1 + calls, f"the hook called the twin once: {stats.line()}"
+            kept = call.twin.second_code is not None
+            assert not kept and not alive(), f"behind judged call {calls}: second codes held by the twin {kept}, alive {alive()} of the {len(made)} it formed"
+            if step:
+                assert not call.read and (stats.row_outputs, stats.row_ties) == (0, 0), "a step forms no cosine: nothing reads the bracket"
+            else:
+                assert len(call.read) == calls and int((call.read[-1] != call.first).sum()) == TIES, "the comparison was handed the 82 ties"
+                assert (stats.row_cosine, stats.row_ties) == (1.0, TIES), stats.line()
 
 
 @pytest.mark.cpu_only_test
@@ -1089,7 +1493,7 @@ def test_a_held_pass_goes_on_with_the_bytes_of_the_chain(twin):
 @pytest.mark.cpu_only_test
 def test_the_readme_lines_of_the_rows_are_the_rendered_table():
     """The lines the table of a pass renders for a README (``configs.readme_table``): the kernel rows of the MLP and the head
-    stand in the place of the chains' lines on compute capability 10.0, in a pass of one sequence of 64 tokens, in the
+    stand in the place of the chains' lines on compute capability 10.0 and 10.7, in a pass of one sequence of 64 tokens, in the
     stacks ``native`` and ``fe-entries`` -- for the gate / up entry the row of that pass's token tile, and above 64
     tokens the same line, the interim row's: the entry in the form of its widest tile.  On another
     class, and in the other two stacks, the table of a pass holds the chains' lines.  The table of a pass of any length
@@ -1116,6 +1520,9 @@ def test_the_readme_lines_of_the_rows_are_the_rendered_table():
         assert all(
             rendered(stack, tokens=tokens)["mlp.gate_up"] == lines["mlp.gate_up"] for tokens in (65, 1024, 8192)
         ), "the interim row: the line of 64 tokens"
+        layer = "linear_attention.prompt"  # its first row names compute capability 10.0 alone (``test_model_samples_prompt_op.py``)
+        for cc in PASS_CLASSES[1:]:  # the other class the rows name: the lines of compute capability 10.0, but for that block's
+            assert {**rendered(stack, cc), layer: lines[layer]} == lines and rendered(stack, cc)[layer] != lines[layer], (stack, cc)
         assert all(rendered(stack, cc)[block] == chains[block] for cc in OTHER_CLASSES[:2] for block in BLOCKS), stack
     assert all(rendered("fe-cublas")[block] == chains[block] for block in BLOCKS)
     # the table of a pass is the plan of that pass: at every length, the row of each block -- the head's at one row per sequence

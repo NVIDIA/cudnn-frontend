@@ -16,6 +16,7 @@ import pytest
 
 import cudnn
 from cudnn.engines.manifest import MANIFEST
+from cudnn.frost.tile_dsl.constants import DECODE_COMBINE_LEAN_GROUP
 from cudnn.sdpa.fwd import engines, heuristics as heur, placement
 from cudnn.sdpa.fwd import prepared as prep
 from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
@@ -531,10 +532,8 @@ def test_cluster_barrier_is_one_ordered_pair_behind_every_role():
 
 @pytest.mark.host_only(80)
 def test_form_holds_the_split_counts_of_the_lean_group():
-    """The contract's split range is the lean wide group of the separate pass (read from its source: the module needs the DSL)."""
-    combine = ast.parse((Path(prep.__file__).parent / "kernels/sm100/split_combine.py").read_text())
-    lean = next(n.value.value for n in combine.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "G_S")
-    assert swap_ab.CLUSTER_REDUCE_SPLITS == (2, lean)
+    """The contract's split range is the lean wide group of the separate pass (split_combine.G_S, owned DSL-free by tile_dsl.constants)."""
+    assert swap_ab.CLUSTER_REDUCE_SPLITS == (2, DECODE_COMBINE_LEAN_GROUP)
 
 
 @pytest.mark.parametrize("s_kv", [128, 2048, 16384])
@@ -572,6 +571,7 @@ def test_adapter_passes_the_keywords_only_for_a_requested_plan(stats, requested)
         _paged_pool_stride=lambda desc: (1, 2, 3, 4),
         k_desc=None,
         use_pdl=False,
+        device_scale=False,
         stats_log2=False,
         key_mask_desc=None,
         gate_desc=None,
@@ -654,8 +654,10 @@ def _paged_fused_fixture(stats):
     host = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == "_host")
     values = dict(zip(spec.order, spec.template))
     spec.order = [arg.arg for arg in host.args.args if arg.annotation is None or "Constexpr" not in ast.unparse(arg.annotation)]
-    # The low-bit side-scale slots sit between the final O / Stats and the stream; a half plan binds them as None.
-    tail = ["final_o_ptr", "final_lse_ptr", "final_o_strides", "final_lse_strides", "sf_k_ptr", "sf_v_ptr", "sf_k_strides", "sf_v_strides", "stream"]
+    # The low-bit side-scale slots and the batch-invariant persistent-CTA count sit between the final O / Stats and the stream;
+    # a half plan outside the class binds them as None.
+    tail = ["final_o_ptr", "final_lse_ptr", "final_o_strides", "final_lse_strides", "sf_k_ptr", "sf_v_ptr", "sf_k_strides", "sf_v_strides"]
+    tail += ["bi_persist_ctas", "stream"]
     assert spec.order[-len(tail) :] == tail
     spec.index = {name: i for i, name in enumerate(spec.order)}
     spec.template = [values.get(name) for name in spec.order]
@@ -748,7 +750,7 @@ D128_GRID = [
 
 def _d128_units(f, knobs):
     group = f.h_q // f.h_kv if knobs.pack_gqa else 1
-    divisor = 128 % group and f.window_left is not None and f.b * f.h_kv < f.device_sm_count
+    divisor = 128 % group and (f.s_q > 1 or group % 2) and f.window_left is not None and f.b * f.h_kv < f.device_sm_count
     pack = math.gcd(group, 128) if divisor else group
     return f.b * (f.h_q // pack) * -(-f.s_q // max(128 // pack, 1))
 
@@ -790,7 +792,7 @@ def test_d128_rule_marks_only_listed_splits_inside_the_recorded_units(monkeypatc
                 bound = heur.FUSED_SINGLE_Q_UNIT_BOUND[(f.device_sm_count, knobs.split_kv)]
                 assert 0 < _d128_units(f, knobs) <= bound, cell
                 seen.add((f.device_sm_count, knobs.split_kv))
-    assert seen and all(sm == 148 for sm, _ in seen), seen
+    assert {sm for sm, _ in seen} == {148, 152}, seen
     monkeypatch.setattr(heur, "fused_selected", lambda *_: False)
     for cell, plans in marked.items():
         cleared = [(name, dataclasses.replace(k, cluster_reduce=None)) for name, k in plans]
@@ -799,13 +801,14 @@ def test_d128_rule_marks_only_listed_splits_inside_the_recorded_units(monkeypatc
 
 @pytest.mark.parametrize("window_left", [None, 256])
 def test_d128_rule_counts_the_lowered_pack(window_left):
-    """A group of 12 packs whole (32 units at 16 users) but, windowed below one wave, the divisor form packs 4 of its heads
-    (96 units): only the unwindowed graph fits the split-4 row."""
-    f = d128_facts(16, s_q=1, heads=(24, 2), window_left=window_left)
+    """A group of 12 packs whole (32 units at 16 users) but, on a two-row decode windowed below one wave, the divisor form
+    packs 4 of its heads (96 units): only the unwindowed graph fits the split-4 row. A single-row decode packs whole either way."""
+    f = d128_facts(16, s_q=2, heads=(24, 2), window_left=window_left)
     k = SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=4)
     assert _d128_units(f, k) == (32 if window_left is None else 96)
     assert heur.fused_selected(f, k, single_q.NAME) == (window_left is None)
     assert heur.fused_selected(d128_facts(5, s_q=1, heads=(24, 2), window_left=window_left), k, single_q.NAME)
+    assert _d128_units(d128_facts(16, s_q=1, heads=(24, 2), window_left=window_left), k) == 32
 
 
 def test_d128_rule_follows_the_recorded_rows(monkeypatch):
@@ -871,21 +874,71 @@ def test_d128_swap_ab_sets_outside_the_measured_decode_keep_the_split16_bound():
     assert [heur.fused_selected(d128_swap_facts(b, **windowed), k) for b in (8, 9)] == [True, False]
 
 
+def test_d128_swap_ab_single_token_decode_reduces_four_chunks_up_to_one_resident_wave():
+    """Clusters of four do not all stay resident at 72 units x 4 chunks on 148 SMs (the two-CTA wave of 296 slots does), so the
+    single-token full-cache decode reduces four chunks in-launch up to 68 units and takes the two launches at 72."""
+    k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=4)
+    assert [heur.fused_selected(d128_swap_facts(b, heads=(16, 2)), k) for b in (34, 36)] == [True, False]
+    # An MTP set keeps its 128-unit bound, less the units where its clusters of four lose a wave (72 x 4 CTAs fit one wave of
+    # 296 slots; 72 clusters do not).
+    assert [heur.fused_selected(d128_swap_facts(b, heads=(8, 1), s_q=2), k) for b in (68, 72, 96, 128, 129)] == [True, False, True, True, False]
+    # 152 SMs: 72 units x 4 chunks still fit one wave of clusters of four; 74 do not.
+    assert [heur.fused_selected(d128_swap_facts(b, sm=152, heads=(16, 2)), k) for b in (36, 37)] == [True, False]
+
+
+def test_d128_swap_ab_reduce_takes_no_more_cluster_waves_than_the_two_launches():
+    """The form reduces only where its clusters fit in as many resident waves as the same CTAs as two launches: on 152 SMs
+    38 units x 8 chunks fill one wave of CTAs but not of clusters of eight; 36 and 40 units do not lose a wave."""
+    k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=8)
+    assert [heur.fused_selected(d128_swap_facts(b, sm=152, heads=(16, 2)), k) for b in (18, 19, 20)] == [True, False, True]
+    # 148 SMs: 33 clusters of eight fit one wave, 34 do not, though 272 CTAs fill under one wave of 296 slots.
+    assert [heur.fused_selected(d128_swap_facts(b, heads=(8, 1)), k) for b in (33, 34, 38)] == [True, False, True]
+
+
+def test_d128_swap_ab_sets_outside_the_full_cache_decode_keep_two_launches_on_152_sms():
+    """On 152 SMs a D128 swap-AB set outside the full-cache decode and outside the measured MTP / long-window domain keeps the
+    two launches at every split; on 148 SMs it reduces."""
+    br = dict(causal=True, bottom_right=True)
+    for split in (2, 4, 8, 16):
+        k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=split)
+        assert not heur.fused_selected(d128_swap_facts(1, sm=152, heads=(8, 1), s_q=2), k)
+        assert not heur.fused_selected(d128_swap_facts(1, s_kv=65536, sm=152, heads=(8, 1), window_left=127, **br), k)
+        assert not heur.fused_selected(d128_swap_facts(1, s_kv=65536, sm=152, heads=(8, 1), window_left=4095, has_sink=True, **br), k)
+        assert not heur.fused_selected(d128_swap_facts(1, sm=152, cc=(10, 3), heads=(8, 1), s_q=2, **br), k)
+    k = SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=4)
+    assert heur.fused_selected(d128_swap_facts(1, heads=(8, 1), s_q=2), k)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [dict(heads=(8, 1), s_q=2), dict(heads=(4, 1), s_q=4), dict(heads=(8, 1), s_q=1, s_kv=65536, window_left=4095)],
+    ids=["q2-g8", "q4-g4", "q1-window"],
+)
+def test_d128_swap_ab_mtp_and_long_window_decode_reduce_on_152_sms(shape):
+    """A bottom-right MTP set filling the 16-column tile, or a single token under a long window, takes the D128 swap-AB split
+    rule on 152 cc 10.0 SMs: two dozen units over a long cache lead with a reduced split, as the full-cache decode does."""
+    f = d128_swap_facts(24, sm=152, causal=True, bottom_right=True, **dict(dict(s_kv=32768), **shape))
+    lead = [k for name, k in _plans(f) if name == SWAP_AB][0]
+    assert lead.split_kv and lead.split_kv > 1 and lead.cluster_reduce, lead
+    assert engines.mismatch(SPECS[SWAP_AB].capabilities, f, lead) is None
+
+
 def test_d128_swap_ab_default_plan_marks_inside_the_rows_only():
     """The ranked list marks a D128 swap-AB set only at a split and unit count of a recorded row, and the marked set is one
     the row admits."""
     caps = SPECS[SWAP_AB].capabilities
-    marked = 0
-    for heads in ((16, 2), (32, 8), (16, 1)):
-        for b in (1, 2, 4, 8, 16, 32, 64, 128):
-            for s_kv in (1024, 2048, 8192, 32768):
-                f = d128_swap_facts(b, s_kv=s_kv, heads=heads)
-                for name, k in _plans(f):
-                    if name == SWAP_AB and k.cluster_reduce:
-                        assert engines.mismatch(caps, f, k) is None, (heads, b, s_kv, k)
-                        assert f.b * f.h_kv <= heur.FUSED_D128_SWAP_AB_UNIT_BOUND[(148, k.split_kv)], (heads, b, s_kv, k)
-                        marked += 1
-    assert marked
+    marked = {148: 0, 152: 0}
+    for sm in marked:
+        for heads in ((16, 2), (32, 8), (16, 1)):
+            for b in (1, 2, 4, 8, 16, 32, 64, 128):
+                for s_kv in (1024, 2048, 8192, 32768):
+                    f = d128_swap_facts(b, s_kv=s_kv, sm=sm, heads=heads)
+                    for name, k in _plans(f):
+                        if name == SWAP_AB and k.cluster_reduce:
+                            assert engines.mismatch(caps, f, k) is None, (sm, heads, b, s_kv, k)
+                            assert f.b * f.h_kv <= heur.FUSED_D128_SWAP_AB_UNIT_BOUND[(sm, k.split_kv)], (sm, heads, b, s_kv, k)
+                            marked[sm] += 1
+    assert all(marked.values()), marked
 
 
 # --- the D128 FP8 swap-AB tile ----------------------------------------------------------------------------------------
@@ -930,7 +983,6 @@ def _fp8_request(**knobs):
         (dict(stats_log2=True), "does not carry"),
         (dict(half_o=False), "does not carry"),
         (dict(has_amax=True), "does not carry"),
-        (dict(q_tile=64), "64-row decode body"),
     ],
 )
 def test_fp8_contract_predicate_rows(kwargs, reason):
@@ -949,9 +1001,8 @@ def test_fp8_contract_predicate_rows(kwargs, reason):
         (dict(dtype_o=cudnn.data_type.FP8_E4M3), {}, "does not carry"),
         (dict(has_stats_log2=True), {}, "does not carry"),
         (dict(has_sink=True), {}, "does not carry"),
-        (dict(b=64, s_q=5), dict(tile_m=64), "64-row decode body"),
     ],
-    ids=["unsplit", "split32", "amax", "fp8-out", "log2-stats", "sink", "body64"],
+    ids=["unsplit", "split32", "amax", "fp8-out", "log2-stats", "sink"],
 )
 def test_fp8_row_declines_a_request_outside_the_form(overrides, knobs, reason):
     caps = SPECS[fp8_swap_ab.NAME].capabilities
@@ -966,6 +1017,8 @@ def test_fp8_row_admits_an_explicit_record_of_the_form():
     caps = SPECS[fp8_swap_ab.NAME].capabilities
     for split in range(2, 17):
         assert engines.mismatch(caps, fp8_facts(), _fp8_request(split_kv=split)) is None
+        # the 64-row body (33-64 packed rows) folds its splits in the launch too
+        assert engines.mismatch(caps, fp8_facts(b=64, s_q=5), _fp8_request(split_kv=split, tile_m=64)) is None
 
 
 FP8_GRID = [
@@ -1019,7 +1072,22 @@ def test_fp8_rule_follows_the_recorded_rows(monkeypatch):
         # The other line's rows do not apply at this SM count.
         other = (10, 7) if line == (10, 0) else (10, 0)
         if (other, sm, split, cols) not in heur.FUSED_FP8_SWAP_AB_UNIT_BOUND:
-            assert not heur.fused_selected(fp8_facts(b=1, cc=other, device_sm_count=sm), k, FP8_SWAP_AB_SM107 if other == (10, 7) else fp8_swap_ab.NAME)
+            other_name = FP8_SWAP_AB_SM107 if other == (10, 7) else fp8_swap_ab.NAME
+            assert not heur.fused_selected(fp8_facts(b=1, cc=other, device_sm_count=sm), k, other_name)
     monkeypatch.setattr(heur, "FUSED_FP8_SWAP_AB_UNIT_BOUND", {})
     for cell in FP8_GRID[::7]:
         assert all(not k.cluster_reduce for name, k in _plans(_fp8_grid_facts(*cell)) if name == fp8_swap_ab.NAME), cell
+
+
+@pytest.mark.parametrize("cc, sm", [((10, 0), 148), ((10, 0), 152), ((10, 3), 152), ((10, 7), 212)])
+def test_fp8_body64_rule_takes_one_wave_of_clusters(cc, sm):
+    """The 64-row body (40 packed rows here) reduces in the launch up to the part's co-resident one-SM clusters of its split,
+    the capability's cluster fill of the SM count, and keeps the two launches one unit past them or with an Amax output."""
+    name = fp8_swap_ab.NAME if cc != (10, 7) else FP8_SWAP_AB_SM107
+    for split in (2, 4, 8, 16):
+        k = _fp8_request(split_kv=split, cluster_reduce=None, tile_m=64)
+        units = heur.one_sm_clusters(fp8_facts(cc=cc, device_sm_count=sm, s_q=5), split)
+        assert 0 < units * split <= sm, (cc, sm, split, units)
+        sel = [heur.fused_selected(fp8_facts(b=b, cc=cc, device_sm_count=sm, s_q=5), k, name) for b in (1, units, units + 1)]
+        assert sel == [True, True, False], (cc, sm, split, units)
+        assert not heur.fused_selected(fp8_facts(b=1, cc=cc, device_sm_count=sm, s_q=5, amax_o_t=object()), k, name)

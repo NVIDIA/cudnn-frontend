@@ -146,9 +146,11 @@ def _load_router_vectors(router, src, registers, actual_elements, elements_per_v
     reg_vectors = cute.zipped_divide(registers, (elements_per_vector,))
     vector_bits = elements_per_vector * src.dtype.width
     atom = _copy_atom(src.dtype, vector_bits)
-    # BI scores may start at any FP32 boundary. Every vector has the same alignment.
+    # FP32 scores may start at any 4-byte boundary. Their vectors span 16 bytes
+    # for Int32 indices and 8 for Int64. All vector offsets preserve base alignment.
+    check_alignment = src.iterator.max_alignment < vector_bits // 8
     vector_aligned = True
-    if cutlass.const_expr(router.batch_invariant and src.element_type is cutlass.Float32):
+    if cutlass.const_expr(check_alignment):
         vector_aligned = (src.iterator.toint() & Int64(vector_bits // 8 - 1)) == Int64(0)
     for load_round in cutlass.range_constexpr(ceil_div(max_elements, tile_span)):
         start = Int32(load_round * tile_span) + router._router_grid_thread_idx * Int32(elements_per_vector)
@@ -156,7 +158,7 @@ def _load_router_vectors(router, src, registers, actual_elements, elements_per_v
             # Dividing a singleton input layout would give the vector a zero stride.
             vector = cute.make_tensor(src.iterator + start, cute.make_layout((elements_per_vector,)))
             cute.copy(atom, mark_alignment(vector, vector_bits // 8), reg_vectors[None, load_round])
-        elif cutlass.const_expr(router.batch_invariant or max_elements % elements_per_vector != 0):
+        elif cutlass.const_expr(check_alignment or router.batch_invariant or max_elements % elements_per_vector != 0):
             for i in cutlass.range_constexpr(elements_per_vector):
                 if start + Int32(i) < actual_elements:
                     registers[load_round * elements_per_vector + i] = flat[start + Int32(i)]
@@ -198,6 +200,9 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
 
     router_smem_limit_bytes: ClassVar[int] = 227 * 1024
     router_warps_per_cta: ClassVar[int] = 16
+    router_size_matrix_in_gmem: ClassVar[bool] = False
+    router_maximum_cta_capacity: ClassVar[int] = 16384
+    router_reserved_cta_count: ClassVar[int] = 0
 
     sizes_by_rank_region = "nvlink.token_comm.sizes_by_rank"
     sizes_region = "nvlink.token_comm.sizes"
@@ -303,6 +308,11 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         self.router_elements_per_lane, self.router_data_cta_count = self._router_launch_configuration()
         self.router_tokens_per_cta = self.router_elements_per_lane * self.router_warps_per_cta * 32
         self.router_push_cta_count = ceil_div(self.expert_count, self.router_warps_per_cta)
+        if self.router_size_matrix_in_gmem:
+            # Push workers already partition by route, independently of expert count.
+            self.router_push_cta_count = min(
+                self.router_push_cta_count, max(1, self.promised_launchable_sm_count - self.router_reserved_cta_count)
+            )
         self.router_grid_cta_count = max(self.router_data_cta_count + 1, self.router_push_cta_count)
         # CTAs a subclass appends after the DATA / HELPER / PUSH roles start at this index.
         self.router_base_grid_cta_count = self.router_grid_cta_count
@@ -371,7 +381,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
 
         routed_token_capacity = self.max_tokens_per_rank * self.topk
         minimum_cta_capacity = 2048
-        maximum_cta_capacity = 16384
+        maximum_cta_capacity = self.router_maximum_cta_capacity
         maximum_data_cta_count = 128
         maximum_supported_tokens = maximum_cta_capacity * maximum_data_cta_count
         if routed_token_capacity > maximum_supported_tokens:
@@ -406,13 +416,14 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
 
         self._register_extra_data_smem(data_lifetime)
         helper_lifetime = overlay.add_lifetime("helper_cta")
-        helper_lifetime.register_tensor(
-            self.router_helper_size_matrix_region,
-            cutlass.Int32,
-            (self.world_size, self.expert_count_padded),
-            stride=(self.expert_count_padded, 1),
-            byte_alignment=16,
-        )
+        if not self.router_size_matrix_in_gmem:
+            helper_lifetime.register_tensor(
+                self.router_helper_size_matrix_region,
+                cutlass.Int32,
+                (self.world_size, self.expert_count_padded),
+                stride=(self.expert_count_padded, 1),
+                byte_alignment=16,
+            )
         helper_lifetime.register_tensor(
             self.router_helper_totals_region, cutlass.Int32, (self.expert_count_padded,), byte_alignment=16
         )
@@ -1202,7 +1213,10 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         owner_expert_begin = Int32(self._router_local_rank) * Int32(self.experts_per_rank)
         matrix_bytes = self.world_size * self.expert_count_padded * 4
 
-        size_matrix = self._router_smem_workspace.tensor(self.router_helper_size_matrix_region, smem_base)
+        if cutlass.const_expr(self.router_size_matrix_in_gmem):
+            size_matrix = self._device_workspace.tensor(self.sizes_by_rank_region)
+        else:
+            size_matrix = self._router_smem_workspace.tensor(self.router_helper_size_matrix_region, smem_base)
         padded_totals = self._router_smem_workspace.tensor(self.router_helper_totals_region, smem_base)
         prefix = self._router_smem_workspace.tensor(self.router_helper_prefix_region, smem_base)
         warp_totals = self._router_smem_workspace.tensor(self.router_helper_warp_totals_region, smem_base)
@@ -1225,14 +1239,15 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         iket.range_pop()
 
         iket.range_push("router.load_sizes_and_prefix")
-        if self._router_thread_idx == Int32(0):
-            cute.arch.mbarrier_arrive_and_expect_tx(load_mbarrier, Int32(matrix_bytes))
-            tma_load_1d(
-                size_matrix.iterator,
-                self._device_workspace.ptr(self.sizes_by_rank_region),
-                load_mbarrier,
-                Int32(matrix_bytes),
-            )
+        if cutlass.const_expr(not self.router_size_matrix_in_gmem):
+            if self._router_thread_idx == Int32(0):
+                cute.arch.mbarrier_arrive_and_expect_tx(load_mbarrier, Int32(matrix_bytes))
+                tma_load_1d(
+                    size_matrix.iterator,
+                    self._device_workspace.ptr(self.sizes_by_rank_region),
+                    load_mbarrier,
+                    Int32(matrix_bytes),
+                )
 
         padded_expert_rounds = ceil_div(self.expert_count_padded, block_thread_count)
         for expert_round in cutlass.range_constexpr(padded_expert_rounds):
@@ -1259,7 +1274,8 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             if local_expert < Int32(self.experts_per_rank):
                 pool_expert_base[local_expert] = prefix[owner_expert_begin + local_expert] - prefix[owner_expert_begin]
 
-        cute.arch.mbarrier_wait(load_mbarrier, 0)
+        if cutlass.const_expr(not self.router_size_matrix_in_gmem):
+            cute.arch.mbarrier_wait(load_mbarrier, 0)
         iket.range_pop()
 
         iket.range_push("router.build_push_destinations")
@@ -1291,7 +1307,16 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
                         self.ranks_per_node
                     )
                     if Int32(ring_position) < local_ring_position:
-                        source_ring_offset = source_ring_offset + size_matrix[source_rank, global_expert]
+                        if cutlass.const_expr(self.router_size_matrix_in_gmem):
+                            # Only this node's source rows were published. Remote
+                            # destination entries are never consumed by metadata push.
+                            if destination_node_base == self._router_node_base:
+                                source_ring_offset = source_ring_offset + cute.arch.load(
+                                    size_matrix.iterator + source_rank * Int32(self.expert_count_padded) + global_expert,
+                                    Int32, cop="cg",
+                                )
+                        else:
+                            source_ring_offset = source_ring_offset + size_matrix[source_rank, global_expert]
                 if cutlass.const_expr(self.pool_source_interleave > 0):
                     # The push adds the round-robin offset per route; the table keeps the expert's pool base.
                     source_ring_offset = Int32(0)
@@ -1304,6 +1329,14 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
                 self._device_workspace.ptr(self.push_table_ready_region), Int32(1), sem="release", scope="gpu"
             )
         iket.range_pop()
+
+    @property
+    def logical_expert_count(self) -> int:
+        return self.expert_count
+
+    @cute.jit
+    def _map_route_expert(self, expert: Int32, token: Int32) -> Int32:
+        return expert
 
     @cute.jit
     def _load_router_inputs(
@@ -1328,17 +1361,19 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
                         self._router_local_rank,
                     )
                     if cutlass.const_expr(self.dropped_pick_cells is not None):
-                        if expert_registers_u32[register_idx] >= cutlass.Uint32(self.expert_count):
+                        if expert_registers_u32[register_idx] >= cutlass.Uint32(self.logical_expert_count):
                             self._zero_dropped_pick_cells(self._device_workspace, token_idx * Int32(self.topk) + topk_slot)
                 else:
                     expert_registers[register_idx] = Int32(-1)
-                is_invalid = expert_registers_u32[register_idx] >= cutlass.Uint32(self.expert_count)
+                is_invalid = expert_registers_u32[register_idx] >= cutlass.Uint32(self.logical_expert_count)
             else:
-                is_invalid = (expert_registers_u32[register_idx] >= cutlass.Uint32(self.expert_count)) | (
+                is_invalid = (expert_registers_u32[register_idx] >= cutlass.Uint32(self.logical_expert_count)) | (
                     token_idx >= actual_token_count
                 )
             if is_invalid:
                 expert_registers[register_idx] = Int32(self.expert_count_padded)
+            else:
+                expert_registers[register_idx] = self._map_route_expert(expert_registers[register_idx], token_idx)
         return expert_registers, score_registers
 
     @cute.jit
@@ -1598,7 +1633,9 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
             "ring_retire_threshold": OptionalRequirement(Optional[int]),
         }
 
-    def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
+    def __init__(
+        self, problem_desc: ProblemDesc, impl_desc: ImplDesc, *, token_in_grouped_depth1: bool = False
+    ) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
 
         self.world_size = problem_desc["world_size"]
@@ -1696,6 +1733,11 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
         if self.gate_release_percent != 100 and self.combine_gated_warps == 0:
             raise ValueError("combine_gate_release_percent requires combine_gated_warps > 0.")
         self.dispatch_gate_threshold = self.dispatch_cta_count * self.dispatch_warp_count * self.gate_release_percent // 100
+        # Opt-in (the non-swap-AB kernel sets it at comm_stage_depths[0] == 1 with dispatch_sf_group == 4): the
+        # grouped token_in loop on a ring of one stage; see token_in_grouped. A constructor argument, not a descriptor
+        # key: a kernel that forwards its caller's descriptor here (the swap-AB kernel) cannot turn it on without
+        # naming it.
+        self.token_in_grouped_depth1 = token_in_grouped_depth1
 
         self._validate_configuration()
         self._router = self._make_router(problem_desc, impl_desc)
@@ -1735,6 +1777,15 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
     def dispatch_stage_depth(self) -> int:
         """Tokens one token_in warp keeps in flight; ``1`` is the single-buffered loop."""
         return self.comm_stage_depths[0]
+
+    @property
+    def token_in_grouped(self) -> bool:
+        """token_in runs the grouped loop (``_token_in_multi_stage``): at every depth above 1, and at depth 1 with
+        the opt-in ``token_in_grouped_depth1``. There the ring has one stage per warp: a group's tokens are pulled
+        one at a time (one token in flight, as in the single-buffered loop), and their scale rows still leave as
+        one group through the scale group buffer, which is the only SMEM the argument adds to depth 1."""
+        # getattr: host stand-ins of this component (contract tests) may lack the field.
+        return self.dispatch_stage_depth > 1 or getattr(self, "token_in_grouped_depth1", False)
 
     @property
     def combine_stage_depth(self) -> int:
@@ -1873,6 +1924,21 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
             if self.token_back_mode == "reuse_dispatch_warps" and self.combine_stage_depth != 1:
                 raise NotImplementedError(
                     "token_in_stage_split with reuse_dispatch_warps requires comm_stage_depths[1]=1."
+                )
+        # getattr: contract-test stand-ins lack the field.
+        if getattr(self, "token_in_grouped_depth1", False):
+            # Built for one configuration: the fused NVLink-domain component, a quantized wire in groups of four,
+            # standalone token-back (the grouped loop returns before the transfer-lifetime barrier of the other
+            # modes), no ring (the grouped loop has no ring rows). A depth above 1 is grouped anyway; the split stage
+            # needs the BF16 wire.
+            if (
+                type(self) is not TokenCommNonDeterministic or self.cta_specialized or self.dispatch_stage_depth != 1
+                or not self.activation_is_quantized or self.dispatch_sf_group != 4 or self.ring_enabled
+                or (self.token_back_enabled and self.token_back_mode != "standalone_warps")
+            ):
+                raise NotImplementedError(
+                    "token_in_grouped_depth1 is built for the fused NVLink-domain component at comm_stage_depths[0]=1 "
+                    "with a quantized wire, dispatch_sf_group=4, standalone token-back and ring_token_blocks=0."
                 )
 
         if self.token_back_enabled and self.combine_stage_depth > 1:
@@ -2472,7 +2538,7 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
         dispatch_rings = self.dispatch_warp_count
         dispatch_depth = self.dispatch_stage_depth
         sf_padded = self.activation_sf_hidden_padded
-        if dispatch_depth == 1:
+        if not self.token_in_grouped:
             activation_shape = (dispatch_rings, self.activation_hidden_size // self._token_in_stage_chunk_count)
             sf_shape = (dispatch_rings, (self.activation_sf_vector_size, sf_padded))
             sf_stride = (sf_padded, (0, 1))
@@ -2498,11 +2564,12 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
                 stride=sf_stride,
                 byte_alignment=16,
             )
-        if self.activation_is_quantized and self.dispatch_stage_depth > 1:
+        if self.activation_is_quantized and self.token_in_grouped:
             # One k-group of a token group, laid out the way the destination wants it. Shares the token_in
             # lifetime because it is only live between a group's first arrival and its scale store. The
             # condition is the depth rather than the group size, because it is the depth that selects the
-            # grouped loop -- a group of one still stages its scales here.
+            # grouped loop -- a group of one still stages its scales here. (Depth 1 with token_in_grouped_depth1
+            # runs the grouped loop too: token_in_grouped.)
             staging_lifetime.register_tensor(
                 self.token_in_sf_group_region,
                 self.activation_sf_dtype,
@@ -2664,6 +2731,7 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
 
         A depth that is a multiple of the group reads a whole group at once. A smaller depth (a divisor of
         the group) reads the group in batches of ``depth`` tokens; only the scale group buffer spans the group.
+        Depth 1 (opt-in ``token_in_grouped_depth1``) is the smallest such ring: batches of one token on stage 0.
         """
         group_size = self.dispatch_sf_group
         depth = self.dispatch_stage_depth
@@ -3160,7 +3228,7 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
             )
             sizes_ready_barrier.arrive()
 
-        if cutlass.const_expr(self.dispatch_stage_depth > 1):
+        if cutlass.const_expr(self.token_in_grouped):
             self._token_in_multi_stage(
                 smem_workspace,
                 smem_base,

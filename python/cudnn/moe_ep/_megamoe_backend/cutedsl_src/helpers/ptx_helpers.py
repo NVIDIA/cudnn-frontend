@@ -21,6 +21,22 @@ def _address_value(pointer_or_address, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def prefetch_global_l2(gmem_addr: Int64, *, loc=None, ip=None) -> None:
+    """Prefetch one cache line into L2 from global memory."""
+    llvm.inline_asm(
+        None,
+        [Int64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "prefetch.global.L2 [$0];",
+        "l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def nanosleep(sleep_cycles: int, *, loc: Optional[ir.Location] = None, ip: Optional[ir.InsertionPoint] = None) -> None:
     """Suspend the calling thread for approximately the requested nanoseconds."""
     if cutlass.const_expr(hasattr(cute.arch, "nanosleep")):
@@ -1267,7 +1283,20 @@ def tma_reduce_add_override(
         ip=ip,
     )
 
+@dsl_user_op
+def add_rn_bf16x2_words(a, b, *, loc=None, ip=None) -> Int32:
+    result = llvm.inline_asm(
+        T.i32(), [Int32(a).ir_value(loc=loc, ip=ip), Int32(b).ir_value(loc=loc, ip=ip)],
+        "add.rn.bf16x2 $0, $1, $2;", "=r,r,r",
+        has_side_effects=False, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+    )
+    return Int32(result)
+
+
+
 __all__ = [
+    "add_rn_bf16x2_words",
     "barrier_sync_unaligned",
     "TmaCacheHintEvictFirst",
     "cp_async_bulk_s2g",
@@ -1287,6 +1316,7 @@ __all__ = [
     "mbarrier_inval",
     "movmatrix_b16",
     "nanosleep",
+    "prefetch_global_l2",
     "read_clock64",
     "opaque_i32",
     "read_globaltimer_ns",

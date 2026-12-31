@@ -101,9 +101,11 @@ class EarlyTail:
     _SIGN_BIT = -2147483648  # 0x80000000 as Int32: sense bit of software grid counter
 
     tail_early_counter_region = "nvlink.token_comm.sm_specialized.early_grid_counter"
+    tail_dispatch_done_region = "nvlink.token_comm.sm_specialized.dispatch_done"
     tail_dprob_counter_region = "nvlink.token_comm.sm_specialized.dprob_done_counter"
     tail_dprob_phase_region = "nvlink.token_comm.sm_specialized.dprob_done_phase"
     tail_dprob_signal_region = "nvlink.token_comm.sm_specialized.dprob_done_signal"
+    publish_dispatch_done: bool = False
 
     @property
     def sizes_copy_row_ints(self) -> int:
@@ -113,6 +115,9 @@ class EarlyTail:
     def register_early_tail(self, workspace: DeviceWorkspace) -> None:
         workspace.register(self.tail_early_counter_region, cutlass.Int32, (1,), buffer_space="local",
                            byte_alignment=16, reset="zero_on_first_allocate")
+        if self.publish_dispatch_done:
+            workspace.register(self.tail_dispatch_done_region, cutlass.Int32, (1,), buffer_space="local",
+                               byte_alignment=16, reset="tail_reset")
         # Local count of dFC2-role CTAs that finished all dFC2 tiles / remote dprob adds; reset by reset_tail.
         workspace.register(self.tail_dprob_counter_region, cutlass.Int32, (1,), buffer_space="local",
                            byte_alignment=16, reset="tail_reset")
@@ -321,6 +326,14 @@ class EarlyTail:
         iket.range_pop()
         if self._linear_cta_idx == Int32(0):
             iket.range_push("tail.early_publish")
+            if cutlass.const_expr(self.publish_dispatch_done):
+                if transfer_thread_idx == Int32(0):
+                    cute.arch.store(
+                        self._device_workspace.ptr(self.tail_dispatch_done_region),
+                        Int32(1),
+                        sem="release",
+                        scope="gpu",
+                    )
             early_ranges, _ = self._tail_shared_granules()
             self._tail_zero_bytes("shared", early_ranges, transfer_thread_idx, self.transfer_thread_count)
             self._tail_cross_rank_arrive(transfer_thread_idx)

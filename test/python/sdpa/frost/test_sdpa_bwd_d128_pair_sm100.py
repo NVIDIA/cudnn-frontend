@@ -49,7 +49,7 @@ def test_pair_workspace_layout():
     plane, strides, part = (4, 384, 2, 128), (384 * 256, 256, 128, 1), 4 * 4 * 384 * 2 * 128
     assert regions == ((0, (2, 8, 384), (8 * 384, 384, 1)), (24576, plane, strides), (24576 + part, plane, strides))
     assert total == 24576 + 2 * part + 240
-    for args in ((0, 3, 300), (2, 8, 300, 3, 2, 300, 128), (2, 8, 300, 2, 0, 300, 128)):
+    for args in ((0, 3, 300), (2, 8, 300, 17, 2, 300, 128), (2, 8, 300, 2, 0, 300, 128)):
         with pytest.raises(ValueError):
             pair_workspace_layout(*args)
 
@@ -61,8 +61,20 @@ def test_pair_split_heuristic():
     assert PAIR_SPLITS == (1, 2, 4)
     assert pair_split(1, 8, 8192, 8192, 4, 148) == 2  # 512 key tiles over 148 SMs leave the last wave half empty
     assert pair_split(1, 32, 6144, 6144, 1, 148) == 1  # 1536 tiles: a small tail, and a split would re-fold 48-step tiles
-    assert pair_split(1, 8, 8192, 8192, 4, 148, masked=True) == 1
+    # masked graphs split the query-head group: a divisor of the ratio
+    assert pair_split(1, 1, 1024, 1024, 16, 148, masked=True, causal=True) in (2, 4, 8, 16)
+    assert pair_split(1, 2, 1024, 1024, 1, 148, masked=True, causal=True) == 1
+    assert 6 % pair_split(1, 1, 2048, 2048, 6, 148, masked=True, causal=True) == 0
+    assert 32 % pair_split(1, 1, 1024, 1024, 32, 148, masked=True, causal=True) == 0 < pair_split(1, 1, 1024, 1024, 32, 148, masked=True, causal=True) <= 16
     assert pair_split(1, 8, 8192, 8192, 4, 0) == 1
+    for b, hkv, s, ratio in ((1, 8, 4096, 4), (2, 8, 2048, 4), (8, 2, 2048, 6), (4, 2, 8192, 16), (6, 2, 6144, 12), (1, 1, 1024, 16), (2, 2, 2048, 14)):
+        grid, split = b * hkv * (s // 128), pair_split(b, hkv, s, s, ratio, 148, masked=True, causal=True)
+        # no split into one- or two-head CTAs on a full grid; below one wave the model's split stands
+        assert split == 1 or (grid < 2.25 * 148 and (grid < 148 or grid * split <= 2 * 148 or ratio // split >= 4))
+        assert grid >= 148 or split > 1
+    for masked in (False, True):  # a batch-invariance request gets the batch-1 split for every batch
+        one = pair_split(1, 1, 1024, 1024, 16, 148, masked, masked)
+        assert all(pair_split(b, 1, 1024, 1024, 16, 148, masked, masked, batch_invariant=True) == one for b in (1, 3, 64))
     assert pair_split(1, 1, 128, 128, 1, 148) == 1
 
 
@@ -80,6 +92,7 @@ def test_deterministic_request_selects_the_pair(monkeypatch, d, left):
     from test_sdpa_bwd_dsl_sm107 import _adapter
 
     monkeypatch.setattr(device, "compute_capability", lambda device: (10, 0))
+    monkeypatch.setattr(device, "multiprocessor_count", lambda device: 148)
     monkeypatch.setattr(_pybind_module, "_SdpaBwdBinder", SimpleNamespace(supports_zero_workspace=True))
     monkeypatch.setattr(api_dsl_sm100_d128, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.1")), raising=False)
     monkeypatch.setattr(buffers, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.1")))
@@ -199,13 +212,13 @@ def _tensors(dt, d, causal, left, b, hq, hkv, sq, sk, seed=729):
 
 def _grouped_case(dt, d, causal, left, b, hq, hkv, sq, sk, seed=729, split=None, monkeypatch=None):
     """A dense GQA / MQA graph under a deterministic request: the pair, its workspace, the fp64 gate.
-    ``split`` forces the key-owner kernel's q-range split; otherwise the device rule decides and is mirrored here."""
+    ``split`` forces the key-owner kernel's split; otherwise the device rule decides and is mirrored here."""
     from cudnn.sdpa.bwd import api_dsl_sm100_d128
     from cudnn.sdpa.bwd.d128_contract import pair_split, pair_workspace_layout
 
     if split is None:
         sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-        split = pair_split(b, hkv, sk, sq, hq // hkv, sms, causal or left is not None)
+        split = pair_split(b, hkv, sk, sq, hq // hkv, sms, causal or left is not None, causal)
     else:
         monkeypatch.setattr(api_dsl_sm100_d128, "pair_split", lambda *args, **kwargs: split)
     tensors, expected, keep = _tensors(dt, d, causal, left, b, hq, hkv, sq, sk, seed)
@@ -279,6 +292,42 @@ def test_pair_split_matches_fp64(monkeypatch, dt, d, split, hq, hkv, sq, sk):
     """Forced q-range splits of the key-owner kernel: fp32 partials folded in a fixed order pass the fp64 gate."""
     _require_pair()
     _grouped_case(dt, d, False, None, 2, hq, hkv, sq, sk, split=split, monkeypatch=monkeypatch)
+
+
+@requires_pair_row
+@pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize(
+    "d,split,causal,left,hq,hkv,sq,sk",
+    [
+        (128, 2, True, None, 4, 2, 257, 385),
+        (128, 8, True, None, 8, 1, 333, 333),
+        (128, 3, True, None, 6, 2, 640, 257),
+        (128, 2, False, 128, 4, 2, 257, 385),
+        (64, 4, True, None, 8, 1, 512, 512),
+        (64, 2, True, 128, 4, 2, 257, 385),
+    ],
+    ids=["d128-s2-causal-tails", "d128-s8-mqa-causal", "d128-s3-causal-past-q", "d128-s2-w128", "d64-s4-mqa-causal", "d64-s2-causal-w128"],
+)
+def test_pair_head_split_matches_fp64(monkeypatch, dt, d, split, causal, left, hq, hkv, sq, sk):
+    """Forced query-head splits of a masked graph's key-owner kernel pass the fp64 gate."""
+    _require_pair()
+    _grouped_case(dt, d, causal, left, 2, hq, hkv, sq, sk, split=split, monkeypatch=monkeypatch)
+
+
+@requires_pair_row
+def test_pair_head_split_replay_and_batch_isolation(monkeypatch):
+    """At a fixed head split, replays are bitwise and each batch's dQ / dK / dV bytes match that batch run alone."""
+    _require_pair()
+    full = _grouped_case(torch.bfloat16, 128, True, None, 3, 8, 1, 1024, 1153, split=4, monkeypatch=monkeypatch)
+    _assert_bitwise_replay(full)
+    for i in range(3):
+        one = _grouped_case(torch.bfloat16, 128, True, None, 1, 8, 1, 1024, 1153, split=4, monkeypatch=monkeypatch)
+        for name in ("q", "k", "v", "o", "do", "stats"):
+            one.tensors[name].copy_(full.tensors[name][i : i + 1])
+        one.graph.execute(one.pack, one.workspace)
+        torch.cuda.synchronize()
+        for name in ("dq", "dk", "dv"):
+            assert torch.equal(one.tensors[name].view(torch.uint8), full.tensors[name][i : i + 1].view(torch.uint8)), name
 
 
 @requires_pair_row

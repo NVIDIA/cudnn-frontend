@@ -1,0 +1,271 @@
+{
+  "inputs": {
+    "dO": {
+      "dtype": "torch.float8_e5m2",
+      "sha256": "6c1b2f34dee8bbfe471adc09dfe6f08495eafe30e8d0c21a7e30a2d9358fea1b",
+      "shape": [
+        3,
+        17,
+        2,
+        256
+      ]
+    },
+    "descale_dO": {
+      "dtype": "torch.float32",
+      "sha256": "a50c4fe393bde2a458935daf4e5413dc0efab26d466fa63ef8fb2457423c3b42",
+      "shape": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "descale_dP": {
+      "dtype": "torch.float32",
+      "sha256": "4082763076bdaee3a85e52eb5893169d45d057397616251e0e699e6403238e66",
+      "shape": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "descale_k": {
+      "dtype": "torch.float32",
+      "sha256": "a50c4fe393bde2a458935daf4e5413dc0efab26d466fa63ef8fb2457423c3b42",
+      "shape": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "descale_o": {
+      "dtype": "torch.float32",
+      "sha256": "e696a8ec6b7f294aa56059125664931f12997987bb52fffefc209d35492adc3c",
+      "shape": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "descale_q": {
+      "dtype": "torch.float32",
+      "sha256": "e696a8ec6b7f294aa56059125664931f12997987bb52fffefc209d35492adc3c",
+      "shape": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "descale_s": {
+      "dtype": "torch.float32",
+      "sha256": "75ce1f4e6c052ea6fec089042a96928fda84ea969c99b35f6894a1819226ac5e",
+      "shape": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "descale_v": {
+      "dtype": "torch.float32",
+      "sha256": "a50c4fe393bde2a458935daf4e5413dc0efab26d466fa63ef8fb2457423c3b42",
+      "shape": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "k": {
+      "dtype": "torch.float8_e5m2",
+      "sha256": "da64a5c8528477acf127f8312012b6e5282e61ef62d556fbba4e8c7bd5636ae8",
+      "shape": [
+        3,
+        33,
+        1,
+        256
+      ]
+    },
+    "o": {
+      "dtype": "torch.float8_e5m2",
+      "sha256": "768aabec32059a9c62c17d418dd26dca430669fc158dc2e5d204c42583cff7fa",
+      "shape": [
+        3,
+        17,
+        2,
+        256
+      ]
+    },
+    "q": {
+      "dtype": "torch.float8_e5m2",
+      "sha256": "2b5b43e9a8cce6310956c80e65f0fd4ae57049e5cc8e5200eaae3adbfe94930e",
+      "shape": [
+        3,
+        17,
+        2,
+        256
+      ]
+    },
+    "scale_dK": {
+      "dtype": "torch.float32",
+      "sha256": "e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c",
+      "shape": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "scale_dP": {
+      "dtype": "torch.float32",
+      "sha256": "ad286c64373644140ff927b256b8415467b5d27645ff997010b15519d022631b",
+      "shape": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "scale_dQ": {
+      "dtype": "torch.float32",
+      "sha256": "e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c",
+      "shape": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "scale_dV": {
+      "dtype": "torch.float32",
+      "sha256": "e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c",
+      "shape": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "scale_s": {
+      "dtype": "torch.float32",
+      "sha256": "514970ce425bbbe11b969e5cd683f4c1b7722f7f026b45006c53a8031b2fc32e",
+      "shape": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "stats": {
+      "dtype": "torch.float32",
+      "sha256": "7aa222d40da47e1317e5e5463ef2618ef495db874d82c01b36c075e3573026d0",
+      "shape": [
+        3,
+        2,
+        17,
+        1
+      ]
+    },
+    "v": {
+      "dtype": "torch.float8_e5m2",
+      "sha256": "e15b4d3e550acb143eee5db2c32dc3a59755f843aa98fbbac13db0952d1c155e",
+      "shape": [
+        3,
+        33,
+        1,
+        256
+      ]
+    }
+  },
+  "outputs": {
+    "amax_dK": {
+      "dtype": "torch.float32",
+      "sha256": "59662f13c9e7440b114909105fbebfb7df1e54495509f02a7c9ae265b676f606",
+      "shape": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "amax_dP": {
+      "dtype": "torch.float32",
+      "sha256": "8b0873a7427dc560e714a1c868f0da70639fe399ab2f647983b78a76fbecc835",
+      "shape": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "amax_dQ": {
+      "dtype": "torch.float32",
+      "sha256": "7db784227c03140db7451d4d1e0693e788ed9a26b7764f1527df9cf3ddbe39bc",
+      "shape": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "amax_dV": {
+      "dtype": "torch.float32",
+      "sha256": "1f83be100e9bec181910215628e2176685c41d443971a347b5af3f285ace31ce",
+      "shape": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "dK": {
+      "dtype": "torch.bfloat16",
+      "sha256": "3e592ed15b59708da1543723a819e0f58280364e7488d60cedba9abc2e83e06f",
+      "shape": [
+        3,
+        33,
+        1,
+        256
+      ]
+    },
+    "dQ": {
+      "dtype": "torch.bfloat16",
+      "sha256": "8cc5b08bde72069d836d0d6ab08065ef38aa962d98bf8bb0f580dd16f4390fcb",
+      "shape": [
+        3,
+        17,
+        2,
+        256
+      ]
+    },
+    "dV": {
+      "dtype": "torch.bfloat16",
+      "sha256": "215a20b1b0275dbaba9748da0ed45a146c3751603750840ce9c96d91a17152e0",
+      "shape": [
+        3,
+        33,
+        1,
+        256
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13050,
+    "cudnn": 93000,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA DRIVE P2021",
+    "sm": [
+      10,
+      0
+    ],
+    "sm_count": 68,
+    "torch": "2.14.1+cu130",
+    "tvm_ffi": "0.1.14.post1"
+  },
+  "schema": 1
+}

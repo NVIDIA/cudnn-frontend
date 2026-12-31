@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Warp-specialized, persistent, TMA MXFP8 row-scale -> column-scale requant.
+"""Warp-specialized, persistent, TMA column quantization of MXFP8 or BF16 tokens.
 
 Data uses the padded row-major dispatch pool. Destination SF is concatenated
 per expert in ``[hidden_atom][token_atom]`` order.
@@ -33,11 +33,17 @@ from cutlass.cutlass_dsl import (
 from cutlass._mlir.dialects import arith, llvm
 from cutlass.cute.typing import AddressSpace
 
+from .ptx_helpers import nanosleep
 from .constants import Fp8E4M3FNMax, Fp8E5M2Max
+from .dsl_helpers import ReadyFlag, wait_ready
 
 # Fixed by the MXFP8 spec and the dispatch pool's 32x4x4 SF atom layout.
 Mxfp8BlockSize = 32
 SfPaddingBlock = 128
+
+
+def _align_up(value: int, align: int) -> int:
+    return ((value + align - 1) // align) * align
 
 
 def _lcm(a: int, b: int) -> int:
@@ -270,13 +276,25 @@ def cvt_dn_fp8x2_portable(v_bf16x2, inv_lo, inv_hi, fp8_type, *, loc=None, ip=No
 
 
 @dsl_user_op
-def max_xorsign_abs_bf16x2(a, b, *, loc=None, ip=None) -> Int32:
-    """Packed magnitude max of two BF16x2."""
+def warp_max_u32(value, *, loc=None, ip=None) -> Int32:
+    """Return the largest unsigned magnitude across one converged warp."""
+    return Int32(llvm.inline_asm(
+        T.i32(), [Int32(value).ir_value(loc=loc, ip=ip)],
+        "redux.sync.max.u32 $0, $1, 0xffffffff;", "=r,r",
+        has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc, ip=ip,
+    ))
+
+
+@dsl_user_op
+def max_xorsign_abs_bf16x2(a, b, *, propagate_nan=False, loc=None, ip=None) -> Int32:
+    """Packed magnitude max, optionally propagating NaNs to the E8M0 encoder."""
+    op = "max.NaN" if propagate_nan else "max"
     return Int32(
         llvm.inline_asm(
             T.i32(),
             [Int32(a).ir_value(loc=loc, ip=ip), Int32(b).ir_value(loc=loc, ip=ip)],
-            "max.xorsign.abs.bf16x2 $0, $1, $2;",
+            f"{op}.xorsign.abs.bf16x2 $0, $1, $2;",
             "=r,r,r",
             has_side_effects=False,
             is_align_stack=False,
@@ -377,6 +395,7 @@ class Mxfp8ColRequant:
     MinTilesRefExperts: int = 256
 
     ConsumerBarrierId: int = 1
+    FusedConsumerBarrierId: int = 5
 
     @classmethod
     def _require_token_padding_block(cls, block) -> int:
@@ -422,6 +441,9 @@ class Mxfp8ColRequant:
         *,
         scaled_cvt: "bool | None" = None,
         dst_k_major: bool = False,
+        source_bf16: bool = False,
+        bf16_tile_width: int = 0,
+        bf16_stages: int = 0,
     ) -> None:
         """``scaled_cvt`` selects the requant path: ``None`` asks the
         compilation target, ``True`` and ``False`` force the block-scaled and
@@ -434,6 +456,10 @@ class Mxfp8ColRequant:
         self.token_padding_block = int(token_padding_block)
         self.sf_padding_block = int(sf_padding_block)
         self.dst_k_major = bool(dst_k_major)
+        self.source_bf16 = bool(source_bf16)
+        if self.source_bf16 and not self.dst_k_major:
+            raise ValueError("Direct BF16 column quantization requires K-major output")
+        self.source_element_bytes = 2 if self.source_bf16 else 1
 
         self._require_token_padding_block(self.token_padding_block)
         if self.sf_padding_block <= 0 or self.sf_padding_block % self.SfAtomNonK:
@@ -466,9 +492,8 @@ class Mxfp8ColRequant:
         if self.scaled_cvt:
             _cols_choices = (self.ColsPerLaneScaled, self.ColsPerLanePortable)
             _preferred_tile_hid = self.TileHidScaled
-            # The extra K-major staging tile makes 256 columns faster on Rubin:
-            # it preserves two resident CTAs and wins despite twice as many
-            # hidden groups (84 us versus 101 us for the DS3 production case).
+            # With the extra K-major staging tile, limiting the tile width to 256 columns
+            # keeps two CTAs resident on Rubin even though it doubles the hidden groups.
             if self.dst_k_major:
                 _preferred_tile_hid = min(
                     _preferred_tile_hid, self.TileHidPortable
@@ -476,6 +501,12 @@ class Mxfp8ColRequant:
         else:
             _cols_choices = (self.ColsPerLanePortable,)
             _preferred_tile_hid = self.TileHidPortable
+        if bf16_tile_width or bf16_stages:
+            if not self.source_bf16 or self.scaled_cvt or not self.dst_k_major:
+                raise ValueError("BF16 column tile overrides require direct BF16 to K-major quantization.")
+            if bf16_tile_width not in (0, 128, 256) or bf16_stages not in (0, 1, 2, 3):
+                raise ValueError("Unsupported BF16 column tile width or stage count.")
+            _preferred_tile_hid = bf16_tile_width or _preferred_tile_hid
         _picked = None
         for _c in _cols_choices:
             _grain = _lcm(self.SfAtomNonK, 32 * _c)
@@ -511,14 +542,16 @@ class Mxfp8ColRequant:
             self._data_limit_exponent = fp8_limit_exponent(float(Fp8E5M2Max))
         else:
             raise ValueError(f"Unsupported quant_type: {quant_type!r}")
+        self.source_dtype = cutlass.BFloat16 if self.source_bf16 else self.quant_dtype
         self.sf_dtype = cutlass.Float8E8M0FNU
 
         self.sf_in_pad = self.SfInPad
         self.sf_out_pad = self.SfOutPad
         self.smem_capacity = _smem_capacity()
+        self.NumOutStages = 1
         self.NumStages = self.KMajorStages if self.dst_k_major else self.NSTAGE
         if self.dst_k_major and not self.scaled_cvt:
-            self.NumStages = self.KMajorStagesPortable
+            self.NumStages = bf16_stages or self.KMajorStagesPortable
         while (
             self._smem_bytes_for(self.TILE_HID, self.NumStages) > self.smem_capacity
             and len(self._tile_hid_choices) > 1
@@ -526,7 +559,7 @@ class Mxfp8ColRequant:
             self._tile_hid_choices.pop()
             self.TILE_HID = self._tile_hid_choices[-1]
 
-        self.TmaBoxHidU32 = self.TILE_HID // 4
+        self.TmaBoxHidU32 = self.TILE_HID * self.source_element_bytes // 4
 
         self._hidden_atoms = self.hidden // self.SfAtomNonK
         self.HidAtomsPerTile = self.TILE_HID // self.SfAtomNonK
@@ -534,8 +567,8 @@ class Mxfp8ColRequant:
         self.TokBlocks = self.TILE_TOK // self.TokensPerBlock  # 4
         self.ConsumerWarps = self.HidSegs * self.TokBlocks
         self.SfInStride = self.SfAtomBytes + self.sf_in_pad
-        self.SfTileBytes = self.HidAtomsPerTile * self.SfInStride
-        self.SfTileXferBytes = self.HidAtomsPerTile * self.SfAtomBytes
+        self.SfTileBytes = 0 if self.source_bf16 else self.HidAtomsPerTile * self.SfInStride
+        self.SfTileXferBytes = 0 if self.source_bf16 else self.HidAtomsPerTile * self.SfAtomBytes
 
         if (self.ProducerWarps + self.ConsumerWarps) * 32 > 1024:
             raise ValueError(
@@ -549,7 +582,7 @@ class Mxfp8ColRequant:
         self.MaxNTid = max(self.MaxNTidTarget, self.ThreadsPerCta)
 
         # --- SMEM ------------------------------------------------------------
-        self.smem_data_bytes = self.NumStages * self.TILE_TOK * self.TILE_HID
+        self.smem_data_bytes = self.NumStages * self.TILE_TOK * self.TILE_HID * self.source_element_bytes
         # K-major output staging is separate from the input pipeline.
         self.smem_data_out_bytes = (
             self.TILE_TOK * self.TILE_HID if self.dst_k_major else 0
@@ -628,16 +661,118 @@ class Mxfp8ColRequant:
         self._search_needs_guard = (self.num_experts & (self.num_experts - 1)) != 0
         self._experts_per_lane = (self.num_experts + 31) // 32
 
-    # ------------------------------------------------------------------ host
-    def _k_major_tma_smem_layout(self):
-        """Canonical swizzled FP8 hidden-by-token TMA staging tile."""
-        staged = sm100_utils.make_smem_layout_epi(
-            self.quant_dtype,
-            utils.LayoutEnum.ROW_MAJOR,
-            (self.TILE_HID, self.TILE_TOK),
-            1,
+    # ------------------------------------------------------ fused tail config
+    def _compute_fused_smem_layout(
+        self, num_pipes: int, tile_hid: int, s_in: int, s_out: int
+    ) -> dict:
+        """Partition a host SMEM arena into prefix tables and per-pipe double-buffered staging."""
+        hid_atoms = tile_hid // self.SfAtomNonK
+        sf_in_tile = hid_atoms * self.SfInStride
+        sf_out_tile = hid_atoms * self.SfOutStride
+        table_len = self.num_experts + 1
+        tbl_stride = _align_up(table_len * 4, 16)
+
+        off_tbl_vend = tbl_stride
+        off_prev_rows = off_tbl_vend + tbl_stride
+        off_pipes = _align_up(off_prev_rows + 16, 1024)
+
+        tile_bytes = self.TILE_TOK * tile_hid
+        size_data_in = _align_up(s_in * tile_bytes, 1024)
+        pipe_off_data_out = size_data_in
+        size_data_out = _align_up(s_out * tile_bytes, 128)
+        pipe_off_sf_in = pipe_off_data_out + size_data_out
+        size_sf_in = _align_up(s_in * sf_in_tile, 128)
+        pipe_off_sf_out = pipe_off_sf_in + size_sf_in
+        size_sf_out = _align_up(s_out * sf_out_tile, 128)
+        pipe_off_stage_work = pipe_off_sf_out + size_sf_out
+        pipe_off_mbar_full = pipe_off_stage_work + _align_up(s_in * 8, 16)
+        pipe_off_mbar_empty = pipe_off_mbar_full + _align_up(s_in * 8, 16)
+        pipe_stride = _align_up(pipe_off_mbar_empty + _align_up(s_in * 8, 16), 1024)
+        total_bytes = off_pipes + num_pipes * pipe_stride
+        return dict(
+            off_tbl_vend=off_tbl_vend,
+            off_prev_rows=off_prev_rows,
+            off_pipes=off_pipes,
+            pipe_stride=pipe_stride,
+            off_data_out=pipe_off_data_out,
+            off_sf_in=pipe_off_sf_in,
+            off_sf_out=pipe_off_sf_out,
+            off_stage_work=pipe_off_stage_work,
+            off_mbar_full=pipe_off_mbar_full,
+            off_mbar_empty=pipe_off_mbar_empty,
+            total_bytes=total_bytes,
         )
-        return cute.select(staged, mode=[0, 1])
+
+    def configure_fused_tail(
+        self,
+        available_smem_bytes: int,
+        *,
+        threads_per_cta: int,
+        total_ctas: int,
+        producer_warp_id: int = 8,
+        consumer_reg_cnt: int = 200,
+        clear_retired_tail: bool = True,
+    ) -> None:
+        """Configure this instance for post-epilogue multi-pipe execution inside a shared SMEM arena."""
+        if not self.dst_k_major:
+            raise ValueError("Fused post-epilogue col_quant requires dst_k_major=True.")
+        if self.source_bf16:
+            raise ValueError("Fused post-epilogue col_quant does not support source_bf16=True.")
+        if self.token_padding_block != self.sf_padding_block:
+            raise ValueError(
+                f"Fused post-epilogue col_quant requires token_padding_block == sf_padding_block, "
+                f"got token_padding_block={self.token_padding_block} and sf_padding_block={self.sf_padding_block}."
+            )
+        cta_warps = int(threads_per_cta) // 32
+        producer_warp_id = int(producer_warp_id)
+        cons_per_pipe = self.TILE_TOK // self.TokensPerBlock
+        max_pipes = min(2, producer_warp_id // cons_per_pipe, cta_warps - producer_warp_id)
+        if max_pipes < 1:
+            raise ValueError(
+                f"Fused col_quant requires at least {cons_per_pipe} consumer warps before "
+                f"producer_warp_id={producer_warp_id} and 1 producer warp "
+                f"(cta_warps={cta_warps})."
+            )
+        tile_widths = (
+            (2 * self.SfAtomNonK, self.SfAtomNonK)
+            if self.scaled_cvt and self.hidden % (2 * self.SfAtomNonK) == 0
+            else (self.SfAtomNonK,)
+        )
+        candidates = (
+            (num_pipes, tile_hid, s_in, s_out, self._compute_fused_smem_layout(num_pipes, tile_hid, s_in, s_out))
+            for s_in in (2, 1)
+            for num_pipes in range(max_pipes, 0, -1)
+            for tile_hid in tile_widths
+            for s_out in ((2, 1) if s_in == 2 else (1,))
+        )
+        chosen = next((c for c in candidates if c[4]["total_bytes"] <= available_smem_bytes), None)
+        if chosen is None:
+            raise ValueError(
+                f"Fused col_quant requires at least "
+                f"{self._compute_fused_smem_layout(1, self.SfAtomNonK, 1, 1)['total_bytes']} B of SMEM, "
+                f"got {available_smem_bytes} B."
+            )
+        num_pipes, tile_hid, s_in, s_out, layout = chosen
+        self._fused_threads_per_cta = int(threads_per_cta)
+        self._fused_total_ctas = int(total_ctas)
+        self._fused_producer_warp_id = producer_warp_id
+        self._fused_consumer_reg_cnt = int(consumer_reg_cnt)
+        self._fused_clear_retired_tail = bool(clear_retired_tail)
+        self.NumPipes = num_pipes
+        self.TILE_HID = tile_hid
+        self.ColsPerLane = tile_hid // 32
+        self.sp_lw = min(self.SP_LW, self.ColsPerLane)
+        self.NumStages = s_in
+        self.NumOutStages = s_out
+        self.TmaBoxHidU32 = tile_hid // 4
+        self.HidAtomsPerTile = tile_hid // self.SfAtomNonK
+        self.hidden_groups = self.hidden // tile_hid
+        self.HidSegs = 1
+        self.ConsumerWarps = cons_per_pipe
+        self.SfTileBytes = self.HidAtomsPerTile * self.SfInStride
+        self.SfTileXferBytes = self.HidAtomsPerTile * self.SfAtomBytes
+        self.smem_sf_out_bytes = self.HidAtomsPerTile * self.SfOutStride
+        self._fused_smem = layout
 
     def fused_col_quant_tile_smem_layout(self):
         """The layout in which ``fused_col_quant_block`` leaves a tile's data: ``SfAtomNonK`` hidden columns
@@ -648,6 +783,68 @@ class Mxfp8ColRequant:
             self.quant_dtype, utils.LayoutEnum.ROW_MAJOR, (self.SfAtomNonK, self.TILE_TOK), 1
         )
         return cute.select(staged, mode=[0, 1])
+
+    # ------------------------------------------------------------------ host
+    def _k_major_tma_smem_layout(self):
+        """Canonical 1-stage swizzled FP8 hidden-by-token TMA staging tile."""
+        return cute.select(
+            sm100_utils.make_smem_layout_epi(
+                self.quant_dtype,
+                utils.LayoutEnum.ROW_MAJOR,
+                (self.TILE_HID, self.TILE_TOK),
+                1,
+            ),
+            mode=[0, 1],
+        )
+
+    def make_tma_atoms(
+        self,
+        src_data: cute.Tensor,
+        dst_data: cute.Tensor,
+    ):
+        """Construct 2D TMA G2S load and S2G store descriptors on the host."""
+        W = cutlass.const_expr(self.TILE_HID)
+        HID_U32 = cutlass.const_expr(self.hidden * self.source_element_bytes // 4)
+        BOX_H = cutlass.const_expr(self.TmaBoxHidU32)
+        BOX_T = cutlass.const_expr(self.TILE_TOK)
+        src_u32 = cute.make_tensor(
+            cute.recast_ptr(src_data.iterator, dtype=cutlass.Uint32),
+            cute.make_layout((src_data.shape[0], HID_U32), stride=(HID_U32, 1)),
+        )
+        tma_atom, tma_tensor = cpasync.make_tiled_tma_atom(
+            cpasync.CopyBulkTensorTileG2SOp(),
+            src_u32,
+            cute.make_layout((BOX_T, BOX_H), stride=(BOX_H, 1)),
+            (BOX_T, BOX_H),
+        )
+
+        if cutlass.const_expr(self.dst_k_major):
+            k_major_smem_layout = self._k_major_tma_smem_layout()
+            dst_u8 = cute.make_tensor(
+                cute.recast_ptr(dst_data.iterator, dtype=cutlass.Uint8),
+                cute.make_layout(
+                    (self.hidden, dst_data.shape[0]),
+                    stride=(dst_data.shape[0], 1),
+                ),
+            )
+            tma_atom_st, tma_tensor_st = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileS2GOp(),
+                dst_u8,
+                k_major_smem_layout,
+                (W, BOX_T),
+            )
+        else:
+            dst_u32 = cute.make_tensor(
+                cute.recast_ptr(dst_data.iterator, dtype=cutlass.Uint32),
+                cute.make_layout((dst_data.shape[0], HID_U32), stride=(HID_U32, 1)),
+            )
+            tma_atom_st, tma_tensor_st = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileS2GOp(),
+                dst_u32,
+                cute.make_layout((BOX_T, BOX_H), stride=(BOX_H, 1)),
+                (BOX_T, BOX_H),
+            )
+        return tma_atom, tma_tensor, tma_atom_st, tma_tensor_st
 
     def _prepare_kernel_args(
         self,
@@ -670,8 +867,10 @@ class Mxfp8ColRequant:
                 f"({self.token_padding_block}); the launch geometry is derived from "
                 f"the constructor value, so construct a new instance instead."
             )
-        if cutlass.const_expr(src_data.element_type is not self.quant_dtype):
-            raise TypeError(f"src_data must use {self.quant_dtype}, got {src_data.element_type}.")
+        if cutlass.const_expr(src_data.element_type is not self.source_dtype):
+            raise TypeError(f"src_data must use {self.source_dtype}, got {src_data.element_type}.")
+        if cutlass.const_expr(self.source_bf16 != (src_sf_u8 is None)):
+            raise ValueError("BF16 source takes no row scales; MXFP8 source requires row scales.")
         if cutlass.const_expr(dst_data.element_type is not self.quant_dtype):
             raise TypeError(f"dst_data must use {self.quant_dtype}, got {dst_data.element_type}.")
 
@@ -681,46 +880,9 @@ class Mxfp8ColRequant:
             if cutlass.const_expr(previous_expert_token_sizes.shape[0] != self.num_experts):
                 raise ValueError("Previous expert counts must match the current expert count")
 
-        HID_U32 = cutlass.const_expr(self.hidden // 4)
-        BOX_H = cutlass.const_expr(self.TmaBoxHidU32)
-        BOX_T = cutlass.const_expr(self.TILE_TOK)
-        src_u32 = cute.make_tensor(
-            cute.recast_ptr(src_data.iterator, dtype=cutlass.Uint32),
-            cute.make_layout((src_data.shape[0], HID_U32), stride=(HID_U32, 1)),
+        tma_atom, tma_tensor, tma_atom_st, tma_tensor_st = self.make_tma_atoms(
+            src_data, dst_data
         )
-        tma_atom, tma_tensor = cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileG2SOp(),
-            src_u32,
-            cute.make_layout((BOX_T, BOX_H), stride=(BOX_H, 1)),
-            (BOX_T, BOX_H),
-        )
-
-        if cutlass.const_expr(self.dst_k_major):
-            k_major_smem_layout = self._k_major_tma_smem_layout()
-            dst_u8 = cute.make_tensor(
-                cute.recast_ptr(dst_data.iterator, dtype=cutlass.Uint8),
-                cute.make_layout(
-                    (dst_data.shape[1], dst_data.shape[0]),
-                    stride=(dst_data.shape[0], 1),
-                ),
-            )
-            tma_atom_st, tma_tensor_st = cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileS2GOp(),
-                dst_u8,
-                k_major_smem_layout,
-                (self.TILE_HID, BOX_T),
-            )
-        else:
-            dst_u32 = cute.make_tensor(
-                cute.recast_ptr(dst_data.iterator, dtype=cutlass.Uint32),
-                cute.make_layout((dst_data.shape[0], HID_U32), stride=(HID_U32, 1)),
-            )
-            tma_atom_st, tma_tensor_st = cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileS2GOp(),
-                dst_u32,
-                cute.make_layout((BOX_T, BOX_H), stride=(BOX_H, 1)),
-                (BOX_T, BOX_H),
-            )
         return (
             src_data,
             src_sf_u8,
@@ -746,6 +908,9 @@ class Mxfp8ColRequant:
         cuda_stream: cuda.CUstream,
         token_padding_block: cutlass.Constexpr = None,
         previous_expert_token_sizes: cute.Tensor = None,
+        dispatch_ready: cute.Tensor = None,
+        required_warps: cutlass.Constexpr = 0,
+        wait_for_tiles: cutlass.Constexpr = False,
     ) -> None:
         kernel_args = self._prepare_kernel_args(
             src_data,
@@ -756,7 +921,7 @@ class Mxfp8ColRequant:
             token_padding_block=token_padding_block,
             previous_expert_token_sizes=previous_expert_token_sizes,
         )
-        k = self.ws_kernel(*kernel_args)
+        k = self.ws_kernel(*kernel_args, dispatch_ready=dispatch_ready, required_warps=required_warps, wait_for_tiles=wait_for_tiles)
         # Validated in __init__, not here: __call__ is DSL-preprocessed and a
         # plain if/raise in a traced body is rejected at trace time.
         _ntid = cutlass.const_expr(self.MaxNTid)
@@ -765,7 +930,7 @@ class Mxfp8ColRequant:
             block=[self.ThreadsPerCta, 1, 1],
             max_number_threads=[_ntid, 1, 1],
             stream=cuda_stream,
-            use_pdl=cutlass.const_expr(self.pdl),
+            use_pdl=cutlass.const_expr(self.pdl or dispatch_ready is not None),
         )
 
     # ------------------------------------------------------- prefix tables
@@ -789,6 +954,9 @@ class Mxfp8ColRequant:
     def build_prefix_tables(
         self, expert_token_sizes, tbl_vend, tbl_data, tbl_sf, lane_idx,
         token_padding_block: cutlass.Constexpr = None,
+        *,
+        previous_expert_token_sizes=None,
+        previous_data_rows=None,
     ):
         """Exclusive prefixes of the padded-data / padded-SF row counts."""
         E = cutlass.const_expr(self.num_experts)
@@ -797,10 +965,15 @@ class Mxfp8ColRequant:
             self.token_padding_block if token_padding_block is None else token_padding_block
         )
         self._require_token_padding_block(TOKPAD)
+        HAS_SF_TBL = cutlass.const_expr(tbl_sf is not None)
+        HAS_PREV_ROWS = cutlass.const_expr(
+            previous_expert_token_sizes is not None and previous_data_rows is not None
+        )
 
         counts = cute.make_rmem_tensor((EPL,), cutlass.Int32)
         local_data = Int32(0)
         local_sf = Int32(0)
+        local_prev = Int32(0)
         for slot in cutlass.range_constexpr(0, EPL, 1):
             expert = lane_idx * Int32(EPL) + Int32(slot)
             count = Int32(0)
@@ -808,10 +981,22 @@ class Mxfp8ColRequant:
                 count = Int32(expert_token_sizes[expert])
             counts[slot] = count
             local_data = local_data + self._pad_up(count, TOKPAD)
-            local_sf = local_sf + self._pad_up(count, self.sf_padding_block)
+            if cutlass.const_expr(HAS_SF_TBL):
+                local_sf = local_sf + self._pad_up(count, self.sf_padding_block)
+            if cutlass.const_expr(HAS_PREV_ROWS):
+                if expert < Int32(E):
+                    local_prev = local_prev + self._pad_up(
+                        Int32(previous_expert_token_sizes[expert]), TOKPAD
+                    )
 
         base_data = self.warp_prefix_sum(local_data, lane_idx) - local_data
-        base_sf = self.warp_prefix_sum(local_sf, lane_idx) - local_sf
+        base_sf = Int32(0)
+        if cutlass.const_expr(HAS_SF_TBL):
+            base_sf = self.warp_prefix_sum(local_sf, lane_idx) - local_sf
+        if cutlass.const_expr(HAS_PREV_ROWS):
+            total_prev = self.warp_prefix_sum(local_prev, lane_idx)
+            if lane_idx == Int32(31):
+                previous_data_rows[0] = total_prev
 
         for slot in cutlass.range_constexpr(0, EPL, 1):
             expert = lane_idx * Int32(EPL) + Int32(slot)
@@ -819,15 +1004,18 @@ class Mxfp8ColRequant:
             if expert <= Int32(E):
                 tbl_vend[expert] = base_data + count
                 tbl_data[expert] = base_data
-                tbl_sf[expert] = base_sf
+                if cutlass.const_expr(HAS_SF_TBL):
+                    tbl_sf[expert] = base_sf
             base_data = base_data + self._pad_up(count, TOKPAD)
-            base_sf = base_sf + self._pad_up(count, self.sf_padding_block)
+            if cutlass.const_expr(HAS_SF_TBL):
+                base_sf = base_sf + self._pad_up(count, self.sf_padding_block)
 
         # When 32 * EPL == E no lane owns index E, so it is written separately.
         if (lane_idx + Int32(1)) * Int32(EPL) == Int32(E):
             tbl_vend[E] = base_data
             tbl_data[E] = base_data
-            tbl_sf[E] = base_sf
+            if cutlass.const_expr(HAS_SF_TBL):
+                tbl_sf[E] = base_sf
 
     @cute.jit
     def find_expert(self, tbl, key):
@@ -843,9 +1031,58 @@ class Mxfp8ColRequant:
                     lo = probe
         return lo
 
+    @cute.kernel
+    def finish_fused_columns(self, sizes: cute.Tensor, previous_sizes: cute.Tensor,
+                             dst_data: cute.Tensor, dst_sf: cute.Tensor):
+        """Clear padding beyond the receiver's last K32 block and rows retired since the last forward."""
+        tid, _, _ = cute.arch.thread_idx()
+        expert, _, _ = cute.arch.block_idx()
+        grid, _, _ = cute.arch.grid_dim()
+        header = cutlass.utils.SmemAllocator().allocate_tensor(Int32, cute.make_layout((4,)), 16)
+        if tid == Int32(0):
+            data_prefix, sf_prefix, total, previous = Int32(0), Int32(0), Int32(0), Int32(0)
+            for e in cutlass.range(self.num_experts, unroll=1):
+                size = sizes[e]
+                padded = self._pad_up(size, self.token_padding_block)
+                if e < expert:
+                    data_prefix += padded
+                    sf_prefix += self._pad_up(size, self.sf_padding_block)
+                total += padded
+                previous += self._pad_up(previous_sizes[e], self.token_padding_block)
+            header[0], header[1], header[2], header[3] = data_prefix, sf_prefix, total, previous
+        cute.arch.sync_threads()
+        count = sizes[expert]
+        received = self._pad_up(count, 32)
+        padded = self._pad_up(count, self.token_padding_block)
+        sf_rows = self._pad_up(count, self.sf_padding_block)
+        if received < cutlass.max(padded, sf_rows):
+            zero = cute.make_rmem_tensor((4,), Int32)
+            for i in cutlass.range_constexpr(4):
+                zero[i] = Int32(0)
+            store = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), Int32, num_bits_per_copy=128)
+            col = tid
+            while col < Int32(self.hidden):
+                row = received
+                while row < padded:
+                    byte = Int64(col) * Int64(dst_data.shape[0]) + Int64(header[0] + row)
+                    ptr = cute.make_ptr(Int32, dst_data.iterator.toint() + byte, AddressSpace.gmem, assumed_align=16)
+                    cute.copy(store, zero, cute.make_tensor(ptr, cute.make_layout((4,))))
+                    row += Int32(16)
+                row = received
+                while row < sf_rows:
+                    atom = (Int64(header[1] // Int32(128)) * Int64(self.hidden // 128)
+                            + Int64(col // Int32(128)) * Int64(sf_rows // Int32(128)) + Int64(row // Int32(128)))
+                    inom = (col % Int32(32)) * Int32(16) + ((col % Int32(128)) // Int32(32)) * Int32(4)
+                    dst_sf[atom * Int64(512) + Int64(inom + (row % Int32(128)) // Int32(32))] = Uint8(0)
+                    row += Int32(32)
+                col += Int32(self.ThreadsPerCta)
+        self._clear_retired_data_rows(dst_data, header[2], header[3], tid, expert, grid)
+
     @cute.jit
     def _clear_retired_data_rows(
         self, dst_data, current_rows, previous_rows, tidx, bidx, grid_dim_x,
+        *,
+        threads_per_cta: cutlass.Constexpr = None,
     ):
         """Clear only the retired rectangle in the K-major DATA carrier.
 
@@ -855,11 +1092,14 @@ class Mxfp8ColRequant:
         writes [0, current_rows); these stores own [current_rows, previous_rows).
         The carrier starts zeroed, and unchanged/growing extents do no work.
         """
+        cta_threads = cutlass.const_expr(
+            self.ThreadsPerCta if threads_per_cta is None else threads_per_cta
+        )
         if previous_rows > current_rows:
             row_vectors = (previous_rows - current_rows) // Int32(16)
             total_vectors = Int64(row_vectors) * Int64(self.hidden)
-            vector_index = Int64(bidx) * Int64(self.ThreadsPerCta) + Int64(tidx)
-            vector_stride = Int64(grid_dim_x) * Int64(self.ThreadsPerCta)
+            vector_index = Int64(bidx) * Int64(cta_threads) + Int64(tidx)
+            vector_stride = Int64(grid_dim_x) * Int64(cta_threads)
             zero = cute.make_rmem_tensor((4,), Int32)
             for element in cutlass.range_constexpr(4):
                 zero[element] = Int32(0)
@@ -920,6 +1160,29 @@ class Mxfp8ColRequant:
                 cute.copy(store_atom, zero, destination)
                 vector_index = vector_index + vector_stride
 
+    @cute.jit
+    def _consumer_barrier(self, pipe_idx=None) -> None:
+        """Synchronize the consumer warps of one pipe using an independent named barrier per pipe."""
+        CONS_THREADS = cutlass.const_expr(self.ConsumerWarps * 32)
+        if cutlass.const_expr(pipe_idx is not None and self.NumPipes == 2):
+            if pipe_idx == Int32(0):
+                cute.arch.barrier(
+                    barrier_id=self.FusedConsumerBarrierId,
+                    number_of_threads=CONS_THREADS,
+                )
+            else:
+                cute.arch.barrier(
+                    barrier_id=self.FusedConsumerBarrierId + 1,
+                    number_of_threads=CONS_THREADS,
+                )
+        else:
+            cute.arch.barrier(
+                barrier_id=cutlass.const_expr(
+                    self.ConsumerBarrierId if pipe_idx is None else self.FusedConsumerBarrierId
+                ),
+                number_of_threads=CONS_THREADS,
+            )
+
     # ---------------------------------------------------------------- kernel
     @cute.kernel
     def ws_kernel(
@@ -935,6 +1198,9 @@ class Mxfp8ColRequant:
         tma_tensor_st=None,
         token_padding_block: cutlass.Constexpr = None,
         previous_expert_token_sizes: cute.Tensor = None,
+        dispatch_ready: cute.Tensor = None,
+        required_warps: cutlass.Constexpr = 0,
+        wait_for_tiles: cutlass.Constexpr = False,
     ) -> None:
         # Compile-time constant, folded before a single instruction is emitted.
         TOKPAD = cutlass.const_expr(
@@ -957,6 +1223,11 @@ class Mxfp8ColRequant:
         grid_dim_x, _, _ = cute.arch.grid_dim()
         warp_idx = tidx // Int32(32)
         lane_idx = tidx % Int32(32)
+        if cutlass.const_expr(dispatch_ready is not None):
+            if lane_idx == Int32(0):
+                while cute.arch.load(dispatch_ready.iterator, Int32, sem="acquire", scope="gpu") < Int32(required_warps):
+                    nanosleep(128)
+            cute.arch.sync_warp()
 
         smem = cutlass.utils.SmemAllocator()
         mbar_full = smem.allocate_array(cutlass.Int64, S)
@@ -969,17 +1240,21 @@ class Mxfp8ColRequant:
             previous_data_rows = smem.allocate_tensor(
                 cutlass.Int32, cute.make_layout((1,)), 16
             )
-        smem_sf_in = smem.allocate_array(self.sf_dtype, S * SFB, byte_alignment=128)
+        smem_sf_in_base = None
+        if cutlass.const_expr(not self.source_bf16):
+            smem_sf_in_base = smem.allocate_array(self.sf_dtype, S * SFB, byte_alignment=128).toint()
         smem_sf_out = smem.allocate_array(
             self.sf_dtype, cutlass.const_expr(self.smem_sf_out_bytes), byte_alignment=128
         )
         smem_data = smem.allocate_array(
-            self.quant_dtype, self.NumStages * TOK * W, byte_alignment=128
+            self.source_dtype, self.NumStages * TOK * W, byte_alignment=128
         )
         smem_data_out = None
         if cutlass.const_expr(self.dst_k_major):
             smem_data_out = smem.allocate_array(
-                self.quant_dtype, TOK * W, byte_alignment=1024
+                self.quant_dtype,
+                TOK * W,
+                byte_alignment=1024,
             )
 
         if tidx == Int32(0):
@@ -990,16 +1265,10 @@ class Mxfp8ColRequant:
 
         if warp_idx == Int32(0):
             self.build_prefix_tables(
-                expert_token_sizes, tbl_vend, tbl_data, tbl_sf, lane_idx, TOKPAD
+                expert_token_sizes, tbl_vend, tbl_data, tbl_sf, lane_idx, TOKPAD,
+                previous_expert_token_sizes=previous_expert_token_sizes,
+                previous_data_rows=previous_data_rows,
             )
-            if cutlass.const_expr(previous_expert_token_sizes is not None):
-                if lane_idx == Int32(0):
-                    old_rows = Int32(0)
-                    for expert in cutlass.range_constexpr(self.num_experts):
-                        old_rows = old_rows + self._pad_up(
-                            Int32(previous_expert_token_sizes[expert]), TOKPAD
-                        )
-                    previous_data_rows[0] = old_rows
         cute.arch.sync_threads()
 
         if cutlass.const_expr(previous_expert_token_sizes is not None):
@@ -1019,9 +1288,8 @@ class Mxfp8ColRequant:
         smem_data_out_base = None
         if cutlass.const_expr(self.dst_k_major):
             smem_data_out_base = smem_data_out.toint()
-        smem_sf_in_base = smem_sf_in.toint()
         smem_sf_out_base = smem_sf_out.toint()
-        src_sf_base = src_sf_u8.iterator.toint()
+        src_sf_base = src_sf_u8.iterator.toint() if cutlass.const_expr(not self.source_bf16) else None
         dst_sf_base = dst_sf_u8.iterator.toint()
 
         if warp_idx < Int32(self.ProducerWarps):
@@ -1030,6 +1298,7 @@ class Mxfp8ColRequant:
                 tbl_data, tbl_sf, src_sf_base,
                 bidx, grid_dim_x, total_tiles, lane_idx,
                 tma_atom, tma_tensor, TOKPAD,
+                row_ready=dispatch_ready if cutlass.const_expr(wait_for_tiles) else None,
             )
         else:
             self.consume_scaled(
@@ -1040,7 +1309,8 @@ class Mxfp8ColRequant:
                 warp_idx - Int32(self.ProducerWarps), lane_idx,
                 tma_atom_st, tma_tensor_st, TOKPAD,
             )
-        if cutlass.const_expr(self.pdl and self.pdl_wait_end):
+        if cutlass.const_expr(dispatch_ready is not None or (self.pdl and self.pdl_wait_end)):
+            # A later stream operation can consume both dispatch and column-quant outputs.
             cute.arch.griddepcontrol_wait()
 
     @cute.jit
@@ -1065,6 +1335,9 @@ class Mxfp8ColRequant:
         mbar_empty: cute.Pointer,
         smem_base_1024: cute.Pointer,
         token_padding_block: cutlass.Constexpr = None,
+        dispatch_slots=None,
+        slot_rows: cutlass.Constexpr = 0,
+        direct_store: cutlass.Constexpr = False,
     ) -> None:
         """Execute MXFP8 column requantization in-place inside a persistent CTA."""
         TOKPAD = cutlass.const_expr(
@@ -1078,7 +1351,7 @@ class Mxfp8ColRequant:
         NCONS = cutlass.const_expr(self.ConsumerWarps)
         table_len = cutlass.const_expr(self.num_experts + 1)
 
-        data_bytes = cutlass.const_expr(((self.NumStages * TOK * W + 1023) // 1024) * 1024)
+        data_bytes = cutlass.const_expr(((self.smem_data_bytes + 1023) // 1024) * 1024)
         data_out_bytes = cutlass.const_expr(
             ((TOK * W + 127) // 128) * 128 if self.dst_k_major else 0
         )
@@ -1086,7 +1359,7 @@ class Mxfp8ColRequant:
         sf_out_bytes = cutlass.const_expr(((self.smem_sf_out_bytes + 127) // 128) * 128)
         tbl_stride_bytes = cutlass.const_expr(((table_len * 4 + 15) // 16) * 16)
 
-        smem_data = cute.recast_ptr(smem_base_1024, dtype=self.quant_dtype)
+        smem_data = cute.recast_ptr(smem_base_1024, dtype=self.source_dtype)
         smem_data_out = (
             cute.recast_ptr(smem_base_1024 + data_bytes, dtype=self.quant_dtype)
             if cutlass.const_expr(self.dst_k_major)
@@ -1116,6 +1389,15 @@ class Mxfp8ColRequant:
             cute.make_layout((table_len,)),
         )
 
+        slot_state = None
+        if cutlass.const_expr(dispatch_slots is not None):
+            if cutlass.const_expr(slot_rows < TOK or slot_rows % TOK or TOKPAD != TOK):
+                raise ValueError("A column tile must fit in one aligned dispatch slot.")
+            slot_prefix = cute.make_tensor(
+                cute.recast_ptr(smem_base_1024 + off_tbl + 3 * tbl_stride_bytes, dtype=Int32),
+                cute.make_layout((table_len,)),
+            )
+            slot_state = (dispatch_slots, slot_prefix, tbl_vend)
         ALL_REQ_THREADS = cutlass.const_expr(
             (self.ProducerWarps + self.ConsumerWarps) * 32
         )
@@ -1126,6 +1408,12 @@ class Mxfp8ColRequant:
                     cute.arch.mbarrier_init(mbar_empty + s, NCONS)
             cute.arch.mbarrier_init_fence()
 
+            if cutlass.const_expr(dispatch_slots is not None):
+                if tidx == Int32(0):
+                    slot_base = Int32(0)
+                    for expert in cutlass.range(self.num_experts, unroll=1):
+                        slot_prefix[expert] = slot_base
+                        slot_base += (expert_token_sizes[expert] + Int32(slot_rows - 1)) // Int32(slot_rows)
             if warp_idx == Int32(0):
                 self.build_prefix_tables(
                     expert_token_sizes, tbl_vend, tbl_data, tbl_sf, lane_idx, TOKPAD
@@ -1147,7 +1435,7 @@ class Mxfp8ColRequant:
                 smem_data_out_base = smem_data_out.toint()
             smem_sf_in_base = smem_sf_in.toint()
             smem_sf_out_base = smem_sf_out.toint()
-            src_sf_base = src_sf_u8.iterator.toint()
+            src_sf_base = src_sf_u8.iterator.toint() if cutlass.const_expr(not self.source_bf16) else None
             dst_sf_base = dst_sf_u8.iterator.toint()
 
             if warp_idx < Int32(self.ProducerWarps):
@@ -1155,7 +1443,7 @@ class Mxfp8ColRequant:
                     smem_data_base, smem_sf_in_base, mbar_full, mbar_empty,
                     tbl_data, tbl_sf, src_sf_base,
                     bidx, grid_dim_x, total_tiles, lane_idx,
-                    tma_atom, tma_tensor, TOKPAD,
+                    tma_atom, tma_tensor, TOKPAD, slot_state=slot_state, slot_rows=slot_rows,
                 )
             else:
                 self.consume_scaled(
@@ -1165,69 +1453,199 @@ class Mxfp8ColRequant:
                     bidx, grid_dim_x, total_tiles,
                     warp_idx - Int32(self.ProducerWarps), lane_idx,
                     tma_atom_st, tma_tensor_st, TOKPAD,
+                    direct_dst=dst_data if cutlass.const_expr(direct_store) else None,
                 )
             cute.arch.barrier(barrier_id=2, number_of_threads=ALL_REQ_THREADS)
 
+    @cute.jit
+    def _smem_i32_tensor(self, addr: Int32, length: cutlass.Constexpr):
+        return cute.make_tensor(
+            cute.make_ptr(cutlass.Int32, addr, AddressSpace.smem, assumed_align=16),
+            cute.make_layout((length,)),
+        )
+
+    @cute.jit
+    def _fused_pipe_sync(self, pbase: Int32):
+        stage_work_idx = self._smem_i32_tensor(
+            pbase + Int32(self._fused_smem["off_stage_work"]),
+            cutlass.const_expr(self.NumStages * 2),
+        )
+        mbar_full = cute.make_ptr(
+            cutlass.Int64,
+            pbase + Int32(self._fused_smem["off_mbar_full"]),
+            AddressSpace.smem,
+            assumed_align=8,
+        )
+        mbar_empty = cute.make_ptr(
+            cutlass.Int64,
+            pbase + Int32(self._fused_smem["off_mbar_empty"]),
+            AddressSpace.smem,
+            assumed_align=8,
+        )
+        return stage_work_idx, mbar_full, mbar_empty
+
+    @cute.jit
+    def run_device_fused_tail(
+        self,
+        *,
+        smem_base_1024: Int32,
+        owned_sizes: cute.Tensor,
+        src_sf_base: Int64,
+        dispatch_done_ptr: cute.Pointer,
+        work_counter_ptr: cute.Pointer,
+        previous_expert_sizes: cute.Tensor,
+        dst_data: cute.Tensor,
+        dst_sf_u8: cute.Tensor,
+        tma_atom_ld,
+        tma_tensor_ld,
+        tma_atom_st,
+        tma_tensor_st,
+        tidx: Int32,
+        warp_idx: Int32,
+        lane_idx: Int32,
+        linear_cta_idx: Int32,
+    ) -> None:
+        """Execute post-epilogue multi-pipe 2D-TMA col_quant reusing a CTA's SMEM arena."""
+        S_IN = cutlass.const_expr(self.NumStages)
+        NPIPES = cutlass.const_expr(self.NumPipes)
+        CONS_PER_PIPE = cutlass.const_expr(self.ConsumerWarps)
+        NCONS = cutlass.const_expr(NPIPES * CONS_PER_PIPE)
+        PROD0 = cutlass.const_expr(self._fused_producer_warp_id)
+        OFF_PIPES = cutlass.const_expr(self._fused_smem["off_pipes"])
+        PIPE_STRIDE = cutlass.const_expr(self._fused_smem["pipe_stride"])
+        table_len = cutlass.const_expr(self.num_experts + 1)
+        TOTAL_PIPES = cutlass.const_expr(self._fused_total_ctas * NPIPES)
+
+        tbl_data = self._smem_i32_tensor(smem_base_1024, table_len)
+        tbl_vend = self._smem_i32_tensor(
+            smem_base_1024 + Int32(self._fused_smem["off_tbl_vend"]), table_len
+        )
+        prev_rows = None
+        if cutlass.const_expr(self._fused_clear_retired_tail):
+            prev_rows = self._smem_i32_tensor(
+                smem_base_1024 + Int32(self._fused_smem["off_prev_rows"]), 1
+            )
+
+        if tidx == Int32(0):
+            for p in cutlass.range_constexpr(0, NPIPES, 1):
+                pbase = smem_base_1024 + Int32(OFF_PIPES + p * PIPE_STRIDE)
+                _, p_mbar_full, p_mbar_empty = self._fused_pipe_sync(pbase)
+                for s in cutlass.range_constexpr(0, S_IN, 1):
+                    cute.arch.mbarrier_init(p_mbar_full + s, 1)
+                    cute.arch.mbarrier_init(p_mbar_empty + s, 1)
+        cute.arch.mbarrier_init_fence()
+
+        if warp_idx == Int32(0):
+            self.build_prefix_tables(
+                owned_sizes,
+                tbl_vend,
+                tbl_data,
+                None,
+                lane_idx,
+                self.token_padding_block,
+                previous_expert_token_sizes=(
+                    previous_expert_sizes
+                    if cutlass.const_expr(self._fused_clear_retired_tail)
+                    else None
+                ),
+                previous_data_rows=prev_rows,
+            )
+        cute.arch.sync_threads()
+
+        if cutlass.const_expr(self._fused_clear_retired_tail):
+            self._clear_retired_data_rows(
+                dst_data,
+                Int32(tbl_data[self.num_experts]),
+                Int32(prev_rows[0]),
+                tidx,
+                linear_cta_idx,
+                Int32(self._fused_total_ctas),
+                threads_per_cta=self._fused_threads_per_cta,
+            )
+
+        total_tiles = Int32(tbl_data[self.num_experts]) // Int32(self.TILE_TOK)
+        if tidx == Int32(0):
+            wait_ready(ReadyFlag(dispatch_done_ptr, 1))
+        cute.arch.sync_threads()
+
+        dst_sf_base = dst_sf_u8.iterator.toint()
+
+        if (warp_idx >= Int32(PROD0)) & (warp_idx < Int32(PROD0 + NPIPES)):
+            pipe_idx = warp_idx - Int32(PROD0)
+            pbase = smem_base_1024 + Int32(OFF_PIPES) + pipe_idx * Int32(PIPE_STRIDE)
+            stage_work_idx, mbar_full, mbar_empty = self._fused_pipe_sync(pbase)
+            self.produce(
+                pbase,
+                pbase + Int32(self._fused_smem["off_sf_in"]),
+                mbar_full, mbar_empty, tbl_data, None, src_sf_base,
+                Int32(0), Int32(1), total_tiles, lane_idx,
+                tma_atom_ld, tma_tensor_ld, self.token_padding_block,
+                work_counter_ptr=work_counter_ptr,
+                stage_work_idx=stage_work_idx,
+                fence_async_global=True,
+                static_pipe_id=linear_cta_idx * Int32(NPIPES) + pipe_idx,
+                total_pipes=TOTAL_PIPES,
+            )
+        elif warp_idx < Int32(NCONS):
+            # Warps 0..NCONS-1 already hold consumer_reg_cnt registers from the epilogue branch;
+            # restating setmaxnreg.inc informs ptxas of their register budget after the
+            # post-epilogue CFG merge with lower-register task warps, preventing spills.
+            cute.arch.warpgroup_reg_alloc(self._fused_consumer_reg_cnt)
+            pipe_idx = warp_idx // Int32(CONS_PER_PIPE)
+            cw = warp_idx - pipe_idx * Int32(CONS_PER_PIPE)
+            pbase = smem_base_1024 + Int32(OFF_PIPES) + pipe_idx * Int32(PIPE_STRIDE)
+            stage_work_idx, mbar_full, mbar_empty = self._fused_pipe_sync(pbase)
+            self.consume_scaled(
+                pbase,
+                pbase + Int32(self._fused_smem["off_data_out"]),
+                pbase + Int32(self._fused_smem["off_sf_in"]),
+                pbase + Int32(self._fused_smem["off_sf_out"]),
+                mbar_full, mbar_empty, tbl_vend, tbl_data, None, dst_sf_base,
+                Int32(0), Int32(1), total_tiles, cw, lane_idx,
+                tma_atom_st, tma_tensor_st, self.token_padding_block,
+                stage_work_idx=stage_work_idx,
+                pipe_idx=pipe_idx,
+            )
+
     # -------------------------------------------------------------- producer
     @cute.jit
-    def produce(
-        self, smem_data_base, smem_sf_in_base, mbar_full, mbar_empty,
-        tbl_data, tbl_sf, src_sf_base,
-        bidx, grid_dim_x, total_tiles, lane_idx,
-        tma_atom=None, tma_tensor=None,
-        token_padding_block: cutlass.Constexpr = None,
+    def _issue_produce_tile(
+        self,
+        smem_sf_in_base,
+        mbar_full,
+        tbl_data,
+        tbl_sf,
+        src_sf_base,
+        lane_idx,
+        tma_atom,
+        tDgD,
+        tDsD,
+        stage,
+        token_tile,
+        hid_grp,
+        SF_PREFIX_DIFFERS: cutlass.Constexpr,
     ):
-        TOKPAD = cutlass.const_expr(
-            self.token_padding_block if token_padding_block is None else token_padding_block
-        )
-        self._require_token_padding_block(TOKPAD)
+        """Issue 2D TMA data load and 1D bulk SF loads for one tile into ``stage``."""
         TOK = cutlass.const_expr(self.TILE_TOK)
         W = cutlass.const_expr(self.TILE_HID)
-        S = cutlass.const_expr(self.NumStages)
         SFB = cutlass.const_expr(self.SfTileBytes)
-        # data bytes + SF bytes, both fenced by bar_full[stage]
-        EXPECT = cutlass.const_expr(TOK * W + self.SfTileXferBytes)
-        SF_PREFIX_DIFFERS = cutlass.const_expr(TOKPAD != self.sf_padding_block)
+        EXPECT = cutlass.const_expr(TOK * W * self.source_element_bytes + self.SfTileXferBytes)
 
-        BOX_H = cutlass.const_expr(self.TmaBoxHidU32)
-        sD = cute.make_tensor(
-            cute.make_ptr(
-                cutlass.Uint32, smem_data_base, AddressSpace.smem, assumed_align=128,
-            ),
-            cute.make_layout((TOK, BOX_H, S), stride=(BOX_H, 1, TOK * BOX_H)),
-        )
-        gD = cute.group_modes(
-            cute.local_tile(tma_tensor, (TOK, BOX_H), (None, None)), 0, 2
-        )
-        tDsD, tDgD = cpasync.tma_partition(
-            tma_atom, 0, cute.make_layout(1), cute.group_modes(sD, 0, 2), gD,
-        )
-        cpasync.prefetch_descriptor(tma_atom)
+        hid_begin = hid_grp * Int32(W)
+        data_row0 = token_tile * Int32(TOK)
+        sf_row0 = data_row0
+        if cutlass.const_expr(SF_PREFIX_DIFFERS and not self.source_bf16):
+            owner = self.find_expert(tbl_data, data_row0)
+            sf_row0 = Int32(tbl_sf[owner]) + (data_row0 - Int32(tbl_data[owner]))
+            sf_row0 = cutlass.min(
+                sf_row0, Int32(tbl_sf[owner + Int32(1)]) - Int32(self.SfAtomNonK)
+            )
 
-        t = Int32(0)
-        work_idx = Int32(bidx)
-        total_work = total_tiles * Int32(self.hidden_groups)
-        while work_idx < total_work:
-            stage = t % Int32(S)
-            token_tile = work_idx // Int32(self.hidden_groups)
-            hid_begin = (work_idx % Int32(self.hidden_groups)) * Int32(W)
+        if lane_idx == Int32(0):
+            cute.arch.mbarrier_arrive_and_expect_tx(mbar_full + stage, Int32(EXPECT))
+        cute.arch.sync_warp()
 
-            data_row0 = token_tile * Int32(TOK)
-            sf_row0 = data_row0
-            if cutlass.const_expr(SF_PREFIX_DIFFERS):
-                owner = self.find_expert(tbl_data, data_row0)
-                sf_row0 = Int32(tbl_sf[owner]) + (data_row0 - Int32(tbl_data[owner]))
-                sf_row0 = cutlass.min(
-                    sf_row0, Int32(tbl_sf[owner + Int32(1)]) - Int32(self.SfAtomNonK)
-                )
-
-            if t >= Int32(S):
-                cute.arch.mbarrier_wait(mbar_empty + stage, ((t // Int32(S)) - Int32(1)) % Int32(2))
-
-            if lane_idx == Int32(0):
-                cute.arch.mbarrier_arrive_and_expect_tx(mbar_full + stage, Int32(EXPECT))
-            cute.arch.sync_warp()
-
+        if cutlass.const_expr(not self.source_bf16):
             if lane_idx == Int32(0):
                 sf_src = (
                     Int64(src_sf_base)
@@ -1249,17 +1667,320 @@ class Mxfp8ColRequant:
                         Int32(self.SfAtomBytes),
                     )
 
-            cute.copy(
-                tma_atom,
-                tDgD[(None, token_tile, hid_begin // Int32(W))],
-                tDsD[(None, stage)],
-                tma_bar_ptr=mbar_full + stage,
+        cute.copy(
+            tma_atom,
+            tDgD[(None, token_tile, hid_grp)],
+            tDsD[(None, stage)],
+            tma_bar_ptr=mbar_full + stage,
+        )
+
+    @cute.jit
+    def _claim_dynamic_work(self, work_counter_ptr, lane_idx):
+        work_idx = Int32(0)
+        if lane_idx == Int32(0):
+            work_idx = cute.arch.atomic_add(
+                work_counter_ptr, Int32(1), sem="relaxed", scope="gpu"
+            )
+        return Int32(cute.arch.shuffle_sync(work_idx, Int32(0)))
+
+    @cute.jit
+    def produce(
+        self, smem_data_base, smem_sf_in_base, mbar_full, mbar_empty,
+        tbl_data, tbl_sf, src_sf_base,
+        bidx, grid_dim_x, total_tiles, lane_idx,
+        tma_atom=None, tma_tensor=None,
+        token_padding_block: cutlass.Constexpr = None,
+        row_ready: cute.Tensor = None,
+        slot_state=None,
+        slot_rows: cutlass.Constexpr = 0,
+        *,
+        work_counter_ptr=None,
+        stage_work_idx=None,
+        fence_async_global: cutlass.Constexpr = False,
+        static_pipe_id=None,
+        total_pipes: cutlass.Constexpr = 0,
+    ):
+        TOKPAD = cutlass.const_expr(
+            self.token_padding_block if token_padding_block is None else token_padding_block
+        )
+        self._require_token_padding_block(TOKPAD)
+        TOK = cutlass.const_expr(self.TILE_TOK)
+        S = cutlass.const_expr(self.NumStages)
+        SF_PREFIX_DIFFERS = cutlass.const_expr(TOKPAD != self.sf_padding_block)
+        HGROUPS = cutlass.const_expr(self.hidden_groups)
+        DYNAMIC = cutlass.const_expr(work_counter_ptr is not None)
+
+        BOX_H = cutlass.const_expr(self.TmaBoxHidU32)
+        sD = cute.make_tensor(
+            cute.make_ptr(
+                cutlass.Uint32, smem_data_base, AddressSpace.smem, assumed_align=128,
+            ),
+            cute.make_layout((TOK, BOX_H, S), stride=(BOX_H, 1, TOK * BOX_H)),
+        )
+        gD = cute.group_modes(
+            cute.local_tile(tma_tensor, (TOK, BOX_H), (None, None)), 0, 2
+        )
+        tDsD, tDgD = cpasync.tma_partition(
+            tma_atom, 0, cute.make_layout(1), cute.group_modes(sD, 0, 2), gD,
+        )
+        cpasync.prefetch_descriptor(tma_atom)
+
+        if cutlass.const_expr(fence_async_global):
+            # Single async-proxy visibility fence after the CTA-wide dispatch_done acquire +
+            # sync_threads so generic-proxy dispatch writes are visible to TMA loads.
+            cute.arch.fence_proxy("async.global")
+
+        t = Int32(0)
+        total_work = total_tiles * Int32(HGROUPS)
+        if cutlass.const_expr(DYNAMIC):
+            use_static = total_work <= Int32(total_pipes)
+            static_work = (
+                Int32(0) if cutlass.const_expr(static_pipe_id is None) else static_pipe_id
             )
 
-            t = t + Int32(1)
-            work_idx = work_idx + grid_dim_x
+            done = Int32(0)
+            while done == Int32(0):
+                stage = t % Int32(S)
+                if t >= Int32(S):
+                    cute.arch.mbarrier_wait(
+                        mbar_empty + stage, ((t // Int32(S)) - Int32(1)) % Int32(2)
+                    )
+                work_idx = Int32(0)
+                if use_static:
+                    work_idx = static_work
+                    static_work = static_work + Int32(total_pipes)
+                else:
+                    work_idx = self._claim_dynamic_work(work_counter_ptr, lane_idx)
+
+                if work_idx >= total_work:
+                    if lane_idx == Int32(0):
+                        stage_work_idx[stage * Int32(2)] = Int32(-1)
+                        cute.arch.mbarrier_arrive(mbar_full + stage)
+                    done = Int32(1)
+                else:
+                    token_tile = work_idx // Int32(HGROUPS)
+                    hid_grp = work_idx - token_tile * Int32(HGROUPS)
+                    if lane_idx == Int32(0):
+                        stage_work_idx[stage * Int32(2)] = token_tile
+                        stage_work_idx[stage * Int32(2) + Int32(1)] = hid_grp
+                    self._issue_produce_tile(
+                        smem_sf_in_base, mbar_full, tbl_data, tbl_sf, src_sf_base,
+                        lane_idx, tma_atom, tDgD, tDsD, stage, token_tile, hid_grp,
+                        SF_PREFIX_DIFFERS,
+                    )
+                    t = t + Int32(1)
+        else:
+            work_idx = Int32(bidx)
+            while work_idx < total_work:
+                stage = t % Int32(S)
+                token_tile = work_idx // Int32(HGROUPS)
+                hid_grp = work_idx % Int32(HGROUPS)
+                if cutlass.const_expr(row_ready is not None):
+                    if lane_idx == Int32(0):
+                        while cute.arch.load(row_ready.iterator + Int32(1) + token_tile, Int32, sem="acquire", scope="gpu") == Int32(0):
+                            nanosleep(64)
+                    cute.arch.sync_warp()
+                    cute.arch.fence_proxy("async.global")
+                if cutlass.const_expr(slot_state is not None):
+                    slots, prefix, valid_end = slot_state
+                    data_row0 = token_tile * Int32(TOK)
+                    if lane_idx == Int32(0):
+                        expert = self.find_expert(tbl_data, data_row0)
+                        slot = (data_row0 - tbl_data[expert]) // Int32(slot_rows)
+                        goal = cutlass.min(Int32(slot_rows), valid_end[expert] - tbl_data[expert] - slot * Int32(slot_rows))
+                        while cute.arch.load(slots + prefix[expert] + slot, Int32, sem="acquire", scope="gpu") < goal:
+                            nanosleep(64)
+                    cute.arch.sync_warp()
+                    cute.arch.fence_proxy("async.global")
+                if t >= Int32(S):
+                    cute.arch.mbarrier_wait(
+                        mbar_empty + stage, ((t // Int32(S)) - Int32(1)) % Int32(2)
+                    )
+                self._issue_produce_tile(
+                    smem_sf_in_base, mbar_full, tbl_data, tbl_sf, src_sf_base,
+                    lane_idx, tma_atom, tDgD, tDsD, stage, token_tile, hid_grp,
+                    SF_PREFIX_DIFFERS,
+                )
+                t = t + Int32(1)
+                work_idx = work_idx + grid_dim_x
 
     # ------------------------------------------------- consumer (scaled cvt)
+    @cute.jit
+    def _tile_sf_meta(
+        self,
+        tbl_vend,
+        tbl_data,
+        tbl_sf,
+        token_tile,
+        SF_PREFIX_DIFFERS: cutlass.Constexpr,
+    ):
+        """Resolve valid row count and per-expert SF atom coordinates for ``token_tile``."""
+        TOK = cutlass.const_expr(self.TILE_TOK)
+        data_row0 = token_tile * Int32(TOK)
+        owner = self.find_expert(tbl_data, data_row0)
+        valid_rows = cutlass.min(Int32(TOK), Int32(tbl_vend[owner]) - data_row0)
+
+        # Destination SF is concatenated by expert, with token atoms
+        # contiguous inside each hidden atom.
+        _tbl_sf = tbl_data if cutlass.const_expr(tbl_sf is None) else tbl_sf
+        expert_sf_base = Int32(_tbl_sf[owner])
+        sf_expert_token_atom = expert_sf_base // Int32(TOK)
+        sf_token_atom = (data_row0 - Int32(tbl_data[owner])) // Int32(TOK)
+        sf_token_atoms = (Int32(_tbl_sf[owner + Int32(1)]) - expert_sf_base) // Int32(TOK)
+        sf_live = Int32(1)
+        if cutlass.const_expr(SF_PREFIX_DIFFERS):
+            sf_live = cutlass.min(Int32(1), cutlass.max(Int32(0), valid_rows))
+        return valid_rows, sf_expert_token_atom, sf_token_atom, sf_token_atoms, sf_live
+
+    @cute.jit
+    def _store_requant_tile(
+        self,
+        data_out_cur,
+        sfout,
+        dst_sf_base,
+        mbar_empty,
+        stage,
+        token_tile,
+        hid_grp,
+        sf_expert_token_atom,
+        sf_token_atom,
+        sf_token_atoms,
+        sf_live,
+        cw,
+        lane_idx,
+        tma_atom_st,
+        k_major_smem_layout,
+        gDo,
+        tDsDo,
+        tDgDo,
+        *,
+        pipe_idx=None,
+        single_arrive_empty: cutlass.Constexpr = False,
+        direct_dst=None,
+        tb=None,
+        seg=None,
+    ):
+        """Fence SMEM, issue TMA data + 1D bulk SF stores for one tile, and release its input stage."""
+        S_OUT = cutlass.const_expr(self.NumOutStages)
+        HATOMS = cutlass.const_expr(self.HidAtomsPerTile)
+
+        # Cross-proxy ordering, and it is NOT optional.  The consumer warps
+        # wrote this tile's SMEM through the generic proxy; the store below
+        # reads it through the async proxy.  Without this fence the store may
+        # observe stale bytes, and the kernel becomes nondeterministic: the
+        # same input yields different outputs from run to run.
+        cute.arch.fence_proxy("async.shared", space="cta")
+        self._consumer_barrier(pipe_idx)
+
+        if cutlass.const_expr(self.dst_k_major and single_arrive_empty):
+            if cw == Int32(0) and lane_idx == Int32(0):
+                cute.arch.mbarrier_arrive(mbar_empty + stage)
+
+        # The whole tile goes out, padding rows included; those were
+        # neutralised to zero in shared memory, which is what the pool
+        # expects to find there.
+        if cutlass.const_expr(direct_dst is not None):
+            # The ablation keeps the producer and arithmetic identical to the TMA-store path.
+            self._drain_kmajor_direct(
+                data_out_cur,
+                sfout,
+                direct_dst,
+                dst_sf_base,
+                token_tile * Int32(self.TILE_TOK),
+                hid_grp * Int32(self.TILE_HID),
+                sf_expert_token_atom,
+                sf_token_atom,
+                sf_token_atoms,
+                tb,
+                seg,
+                lane_idx,
+            )
+        elif cutlass.const_expr(self.dst_k_major):
+            if cw == Int32(0):
+                if cutlass.const_expr(tDsDo is None):
+                    sDoT_stage = cute.make_tensor(
+                        cute.make_ptr(
+                            cutlass.Uint8,
+                            data_out_cur,
+                            AddressSpace.smem,
+                            assumed_align=1024,
+                        ),
+                        k_major_smem_layout,
+                    )
+                    tDsDo_stage, tDgDo_stage = cpasync.tma_partition(
+                        tma_atom_st,
+                        0,
+                        cute.make_layout(1),
+                        cute.group_modes(sDoT_stage, 0, 2),
+                        gDo,
+                    )
+                    cute.copy(
+                        tma_atom_st,
+                        tDsDo_stage,
+                        tDgDo_stage[(None, hid_grp, token_tile)],
+                    )
+                else:
+                    cute.copy(
+                        tma_atom_st,
+                        tDsDo,
+                        tDgDo[(None, hid_grp, token_tile)],
+                    )
+        else:
+            if cw == Int32(0):
+                cute.copy(
+                    tma_atom_st,
+                    tDsDo[(None, stage)],
+                    tDgDo[(None, token_tile, hid_grp)],
+                )
+
+        if (
+            cutlass.const_expr(direct_dst is None)
+            and cw == Int32(0)
+            and lane_idx >= Int32(16)
+            and lane_idx < Int32(16) + Int32(HATOMS) * sf_live
+        ):
+            atom = lane_idx - Int32(16)
+            cp_async_bulk_s2g(
+                Int64(dst_sf_base)
+                + (
+                    Int64(sf_expert_token_atom) * Int64(self._hidden_atoms)
+                    + (Int64(hid_grp * Int32(HATOMS)) + Int64(atom))
+                    * Int64(sf_token_atoms)
+                    + Int64(sf_token_atom)
+                )
+                * Int64(self.SfAtomBytes),
+                cute.make_ptr(
+                    self.sf_dtype,
+                    sfout + atom * Int32(self.SfOutStride),
+                    AddressSpace.smem,
+                    assumed_align=16,
+                ),
+                Int32(self.SfAtomBytes),
+            )
+
+        # Only consumer warp 0 issues async stores.  Its wait followed by
+        # the CTA barrier makes completion visible to every consumer before
+        # either the output buffer or the producer stage is reused.
+        if cutlass.const_expr(direct_dst is None) and cw == Int32(0):
+            cute.arch.cp_async_bulk_commit_group()
+        if cutlass.const_expr(self.dst_k_major):
+            # K-major has a separate output tile: release the input stage
+            # while its async store drains, overlapping the next TMA load.
+            if cutlass.const_expr(not single_arrive_empty):
+                if lane_idx == Int32(0):
+                    cute.arch.mbarrier_arrive(mbar_empty + stage)
+            if cutlass.const_expr(direct_dst is None) and cw == Int32(0):
+                cute.arch.cp_async_bulk_wait_group(S_OUT - 1, read=True)
+            self._consumer_barrier(pipe_idx)
+        else:
+            # Row-major stores directly from the input stage, so it cannot
+            # be released until the async store has finished reading it.
+            if cutlass.const_expr(direct_dst is None) and cw == Int32(0):
+                cute.arch.cp_async_bulk_wait_group(0, read=True)
+            self._consumer_barrier(pipe_idx)
+            if lane_idx == Int32(0):
+                cute.arch.mbarrier_arrive(mbar_empty + stage)
+
     @cute.jit
     def consume_scaled(
         self, smem_data_base, smem_data_out_base, smem_sf_in_base,
@@ -1268,6 +1989,10 @@ class Mxfp8ColRequant:
         bidx, grid_dim_x, total_tiles, cw, lane_idx,
         tma_atom_st=None, tma_tensor_st=None,
         token_padding_block: cutlass.Constexpr = None,
+        direct_dst=None,
+        *,
+        stage_work_idx=None,
+        pipe_idx=None,
     ):
         """The single-pass all-BF16 consumer, shared by every target."""
         TOKPAD = cutlass.const_expr(
@@ -1277,47 +2002,52 @@ class Mxfp8ColRequant:
         TOK = cutlass.const_expr(self.TILE_TOK)
         W = cutlass.const_expr(self.TILE_HID)
         S = cutlass.const_expr(self.NumStages)
+        S_OUT = cutlass.const_expr(self.NumOutStages)
         SFB = cutlass.const_expr(self.SfTileBytes)
+        SFB_OUT = cutlass.const_expr(self.smem_sf_out_bytes)
         NB = cutlass.const_expr(self.TokensPerBlock)
-        CONS_THREADS = cutlass.const_expr(self.ConsumerWarps * 32)
-        HATOMS = cutlass.const_expr(self.HidAtomsPerTile)
         SF_PREFIX_DIFFERS = cutlass.const_expr(TOKPAD != self.sf_padding_block)
         C = cutlass.const_expr(self.ColsPerLane)     # hidden columns per lane
         SEGW = cutlass.const_expr(32 * C)            # columns per consumer segment
+        DYNAMIC = cutlass.const_expr(stage_work_idx is not None)
 
         tb = cw // Int32(self.HidSegs)
         seg = cw % Int32(self.HidSegs)
 
         LW = cutlass.const_expr(self.sp_lw)
         ldsw = cute.make_copy_atom(
-            cute.nvgpu.CopyUniversalOp(), cutlass.Int32, num_bits_per_copy=LW * 8
+            cute.nvgpu.CopyUniversalOp(), cutlass.Int32, num_bits_per_copy=LW * self.source_element_bytes * 8
         )
         data_lane_off = tb * Int32(NB * W) + seg * Int32(SEGW) + lane_idx * Int32(LW)
 
         hb0 = seg * Int32(C) + (lane_idx * Int32(LW)) // Int32(32)
         sf_lane_off = tb * Int32(4)
 
+        k_major_smem_layout = None
+        tDsDo = None
+        tDgDo = None
         if cutlass.const_expr(self.dst_k_major):
             k_major_smem_layout = self._k_major_tma_smem_layout()
-            sDoT = cute.make_tensor(
-                cute.make_ptr(
-                    cutlass.Uint8,
-                    smem_data_out_base,
-                    AddressSpace.smem,
-                    assumed_align=128,
-                ),
-                k_major_smem_layout,
-            )
             gDo = cute.group_modes(
                 cute.local_tile(tma_tensor_st, (W, TOK), (None, None)), 0, 2
             )
-            tDsDo, tDgDo = cpasync.tma_partition(
-                tma_atom_st,
-                0,
-                cute.make_layout(1),
-                cute.group_modes(sDoT, 0, 2),
-                gDo,
-            )
+            if cutlass.const_expr(S_OUT == 1):
+                sDoT = cute.make_tensor(
+                    cute.make_ptr(
+                        cutlass.Uint8,
+                        smem_data_out_base,
+                        AddressSpace.smem,
+                        assumed_align=128,
+                    ),
+                    k_major_smem_layout,
+                )
+                tDsDo, tDgDo = cpasync.tma_partition(
+                    tma_atom_st,
+                    0,
+                    cute.make_layout(1),
+                    cute.group_modes(sDoT, 0, 2),
+                    gDo,
+                )
             cpasync.prefetch_descriptor(tma_atom_st)
         else:
             BOX_HS = cutlass.const_expr(self.TmaBoxHidU32)
@@ -1335,151 +2065,104 @@ class Mxfp8ColRequant:
             )
             cpasync.prefetch_descriptor(tma_atom_st)
 
-        # Loop shape note: this consumer is also compiled into the CTA-Sp megakernel (in-kernel
-        # shared col-quant), which is one large function. Its exact control flow (the `running`
-        # flag, the never-taken `work_idx < 0` exit, `gw`, `ob`) steers ptxas' register allocation
-        # and scheduling of the WHOLE megakernel: the equivalent straight `while work_idx <
-        # total_work` loop re-schedules ~2100 SASS lines kernel-wide and costs ~8 us end to end
-        # (DS3 split_ctasp_mcga, c07). Keep the shape unless the megakernel SASS is re-checked.
-        t = Int32(0)
-        work_idx = Int32(bidx)
-        tile_lo = Int32(0)
-        tile_hi = total_tiles
-        work_base = tile_lo * Int32(self.hidden_groups)
-        total_work = (tile_hi - tile_lo) * Int32(self.hidden_groups)
-        running = work_idx < total_work
-        while running:
-          stage = t % Int32(S)
-          if work_idx < Int32(0):
-            running = cutlass.Boolean(False)
-          else:
-            gw = work_idx + work_base
-            token_tile = gw // Int32(self.hidden_groups)
-            hid_begin = (work_idx % Int32(self.hidden_groups)) * Int32(W)
-
-            data_row0 = token_tile * Int32(TOK)
-            owner = self.find_expert(tbl_data, data_row0)
-            valid_rows = cutlass.min(Int32(TOK), Int32(tbl_vend[owner]) - data_row0)
-
-            # Destination SF is concatenated by expert, with token atoms
-            # contiguous inside each hidden atom.
-            sf_expert_token_atom = Int32(tbl_sf[owner]) // Int32(TOK)
-            sf_token_atom = (
-                data_row0 - Int32(tbl_data[owner])
-            ) // Int32(TOK)
-            sf_token_atoms = (
-                Int32(tbl_sf[owner + Int32(1)]) - Int32(tbl_sf[owner])
-            ) // Int32(TOK)
-            sf_live = Int32(1)
-            if cutlass.const_expr(SF_PREFIX_DIFFERS):
-                sf_live = cutlass.min(Int32(1), cutlass.max(Int32(0), valid_rows))
-
-            cute.arch.mbarrier_wait(
-                mbar_full + stage, (t // Int32(S)) % Int32(2)
-            )
-            stage_data = (
-                smem_data_base + stage * Int32(TOK * W) + data_lane_off
-            )
-            stage_sf = (
-                smem_sf_in_base + stage * Int32(SFB) + sf_lane_off
-            )
-            ob = Int32(0)
-            sfout = smem_sf_out_base + ob * Int32(((self.smem_sf_out_bytes + 127) // 128) * 128)
-            data_out_cur = None
-            if cutlass.const_expr(self.dst_k_major):
-                data_out_cur = smem_data_out_base + ob * Int32(TOK * W)
-
-            self._sp_tile_body(
-                stage_data,
-                stage_sf,
-                sfout,
-                data_out_cur,
-                ldsw,
-                hb0,
-                seg,
-                tb,
-                lane_idx,
-                valid_rows,
-            )
-
-            # Cross-proxy ordering, and it is NOT optional.  The consumer warps
-            # wrote this tile's SMEM through the generic proxy; the store below
-            # reads it through the async proxy.  Without this fence the store may
-            # observe stale bytes, and the kernel becomes nondeterministic: the
-            # same input yields different outputs from run to run.
-            cute.arch.fence_proxy("async.shared", space="cta")
-            cute.arch.barrier(barrier_id=self.ConsumerBarrierId, number_of_threads=CONS_THREADS)
-
-            # The whole tile goes out, padding rows included; those were
-            # neutralised to zero in shared memory, which is what the pool
-            # expects to find there.
-            if cutlass.const_expr(self.dst_k_major):
-                if cw == Int32(0):
-                    cute.copy(
-                        tma_atom_st,
-                        tDsDo,
-                        tDgDo[(None, hid_begin // Int32(W), token_tile)],
-                    )
-            else:
-                if cw == Int32(0):
-                    cute.copy(
-                        tma_atom_st,
-                        tDsDo[(None, stage)],
-                        tDgDo[(None, token_tile, hid_begin // Int32(W))],
-                    )
-            if cw == Int32(0) and lane_idx >= Int32(16) and lane_idx < Int32(16) + Int32(HATOMS) * sf_live:
-                atom = lane_idx - Int32(16)
-                cp_async_bulk_s2g(
-                    Int64(dst_sf_base)
-                    + (
-                        Int64(sf_expert_token_atom) * Int64(self._hidden_atoms)
-                        + (
-                            Int64(hid_begin // Int32(self.SfAtomNonK))
-                            + Int64(atom)
-                        )
-                        * Int64(sf_token_atoms)
-                        + Int64(sf_token_atom)
-                    )
-                    * Int64(self.SfAtomBytes),
-                    cute.make_ptr(
-                        self.sf_dtype,
-                        sfout + atom * Int32(self.SfOutStride),
-                        AddressSpace.smem,
-                        assumed_align=16,
-                    ),
-                    Int32(self.SfAtomBytes),
+        if cutlass.const_expr(DYNAMIC):
+            t = Int32(0)
+            done = Int32(0)
+            while done == Int32(0):
+                in_stage = t % Int32(S)
+                cute.arch.mbarrier_wait(
+                    mbar_full + in_stage, (t // Int32(S)) % Int32(2)
                 )
-            # Only consumer warp 0 issues async stores.  Its wait followed by
-            # the CTA barrier makes completion visible to every consumer before
-            # either the output buffer or the producer stage is reused.
-            if cw == Int32(0):
-                cute.arch.cp_async_bulk_commit_group()
-            if cutlass.const_expr(self.dst_k_major):
-                # K-major has a separate output tile: release the input stage
-                # while its async store drains, overlapping the next TMA load.
-                if lane_idx == Int32(0):
-                    cute.arch.mbarrier_arrive(mbar_empty + stage)
-                if cw == Int32(0):
-                    cute.arch.cp_async_bulk_wait_group(0, read=True)
-                cute.arch.barrier(
-                    barrier_id=self.ConsumerBarrierId,
-                    number_of_threads=CONS_THREADS,
-                )
-            else:
-                # Row-major stores directly from the input stage, so it cannot
-                # be released until the async store has finished reading it.
-                if cw == Int32(0):
-                    cute.arch.cp_async_bulk_wait_group(0, read=True)
-                cute.arch.barrier(
-                    barrier_id=self.ConsumerBarrierId,
-                    number_of_threads=CONS_THREADS,
-                )
-                if lane_idx == Int32(0):
-                    cute.arch.mbarrier_arrive(mbar_empty + stage)
-
-            t = t + Int32(1)
-            work_idx = work_idx + grid_dim_x
+                token_tile = Int32(stage_work_idx[in_stage * Int32(2)])
+                if token_tile < Int32(0):
+                    done = Int32(1)
+                else:
+                    hid_grp = Int32(stage_work_idx[in_stage * Int32(2) + Int32(1)])
+                    valid_rows, sf_expert_token_atom, sf_token_atom, sf_token_atoms, sf_live = (
+                        self._tile_sf_meta(tbl_vend, tbl_data, tbl_sf, token_tile, SF_PREFIX_DIFFERS)
+                    )
+                    out_stage = t % Int32(S_OUT) if cutlass.const_expr(S_OUT > 1) else Int32(0)
+                    stage_data = (
+                        smem_data_base + (in_stage * Int32(TOK * W) + data_lane_off) * self.source_element_bytes
+                    )
+                    stage_sf = None
+                    if cutlass.const_expr(not self.source_bf16):
+                        stage_sf = smem_sf_in_base + in_stage * Int32(SFB) + sf_lane_off
+                    stage_data_out = (
+                        smem_data_out_base + out_stage * Int32(TOK * W)
+                        if cutlass.const_expr(self.dst_k_major and S_OUT > 1)
+                        else smem_data_out_base
+                    )
+                    sfout = (
+                        smem_sf_out_base + out_stage * Int32(SFB_OUT)
+                        if cutlass.const_expr(S_OUT > 1)
+                        else smem_sf_out_base
+                    )
+                    self._sp_tile_body(
+                        stage_data, stage_sf, sfout, stage_data_out,
+                        ldsw, hb0, seg, tb, lane_idx, valid_rows,
+                    )
+                    self._store_requant_tile(
+                        stage_data_out, sfout, dst_sf_base, mbar_empty, in_stage,
+                        token_tile, hid_grp,
+                        sf_expert_token_atom, sf_token_atom, sf_token_atoms, sf_live,
+                        cw, lane_idx, tma_atom_st, k_major_smem_layout, gDo, tDsDo, tDgDo,
+                        pipe_idx=pipe_idx, single_arrive_empty=True,
+                    )
+                    t = t + Int32(1)
+            if cw == Int32(0) and t > Int32(0):
+                cute.arch.cp_async_bulk_wait_group(0)
+        else:
+            # Preserve this control-flow shape (`running`, `work_idx < 0`, `gw`, `ob`):
+            # `consume_scaled` is inlined into the CTA-Sp megakernel, where altering the
+            # loop structure shifts ptxas register allocation and whole-kernel scheduling.
+            t = Int32(0)
+            work_idx = Int32(bidx)
+            tile_lo = Int32(0)
+            tile_hi = total_tiles
+            work_base = tile_lo * Int32(self.hidden_groups)
+            total_work = (tile_hi - tile_lo) * Int32(self.hidden_groups)
             running = work_idx < total_work
+            while running:
+              stage = t % Int32(S)
+              if work_idx < Int32(0):
+                running = cutlass.Boolean(False)
+              else:
+                gw = work_idx + work_base
+                token_tile = gw // Int32(self.hidden_groups)
+                hid_grp = work_idx % Int32(self.hidden_groups)
+                valid_rows, sf_expert_token_atom, sf_token_atom, sf_token_atoms, sf_live = (
+                    self._tile_sf_meta(tbl_vend, tbl_data, tbl_sf, token_tile, SF_PREFIX_DIFFERS)
+                )
+                cute.arch.mbarrier_wait(
+                    mbar_full + stage, (t // Int32(S)) % Int32(2)
+                )
+                stage_data = (
+                    smem_data_base + (stage * Int32(TOK * W) + data_lane_off) * self.source_element_bytes
+                )
+                stage_sf = None
+                if cutlass.const_expr(not self.source_bf16):
+                    stage_sf = smem_sf_in_base + stage * Int32(SFB) + sf_lane_off
+                ob = Int32(0)
+                sfout = smem_sf_out_base + ob * Int32(((self.smem_sf_out_bytes + 127) // 128) * 128)
+                data_out_cur = None
+                if cutlass.const_expr(self.dst_k_major):
+                    data_out_cur = smem_data_out_base + ob * Int32(TOK * W)
+
+                self._sp_tile_body(
+                    stage_data, stage_sf, sfout, data_out_cur,
+                    ldsw, hb0, seg, tb, lane_idx, valid_rows,
+                )
+                self._store_requant_tile(
+                    data_out_cur, sfout, dst_sf_base, mbar_empty, stage,
+                    token_tile, hid_grp,
+                    sf_expert_token_atom, sf_token_atom, sf_token_atoms, sf_live,
+                    cw, lane_idx, tma_atom_st, k_major_smem_layout, gDo, tDsDo, tDgDo,
+                    direct_dst=direct_dst, tb=tb, seg=seg,
+                )
+                t = t + Int32(1)
+                work_idx = work_idx + grid_dim_x
+                running = work_idx < total_work
 
     # ------------------------------- one block of a caller's tile, in place
     @cute.jit
@@ -1539,6 +2222,37 @@ class Mxfp8ColRequant:
 
     # ------------- the tile body of consume_scaled and fused_col_quant_block
     @cute.jit
+    def _drain_kmajor_direct(
+        self, data_smem, sf_smem, dst, sf_dst, row0, hid0, sf_expert, sf_tile, sf_tiles, tb, seg, lane,
+    ):
+        atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), Int32, num_bits_per_copy=128)
+        layout = cute.make_layout((4,))
+        for part in cutlass.range_constexpr(self.ColsPerLane):
+            col = seg * Int32(32 * self.ColsPerLane) + lane + Int32(part * 32)
+            for half in cutlass.range_constexpr(2):
+                tok = tb * Int32(32) + Int32(half * 16)
+                linear = col * Int32(self.TILE_TOK) + tok
+                source = data_smem + (linear ^ ((linear & Int32(0x380)) >> Int32(3)))
+                target = dst.iterator.toint() + Int64(hid0 + col) * Int64(dst.shape[0]) + Int64(row0 + tok)
+                regs = cute.make_rmem_tensor((4,), Int32)
+                cute.copy(
+                    atom, cute.make_tensor(cute.make_ptr(Int32, source, AddressSpace.smem, assumed_align=16), layout),
+                    regs,
+                )
+                cute.copy(
+                    atom, regs,
+                    cute.make_tensor(cute.make_ptr(Int32, target, AddressSpace.gmem, assumed_align=16), layout),
+                )
+            sf_byte = col % Int32(32) * Int32(16) + (col % Int32(128)) // Int32(32) * Int32(4) + tb
+            src = cute.make_ptr(Uint8, sf_smem + col // Int32(128) * Int32(self.SfOutStride) + sf_byte, AddressSpace.smem)
+            sf_atom = (
+                Int64(sf_expert) * Int64(self._hidden_atoms)
+                + Int64((hid0 + col) // Int32(128)) * Int64(sf_tiles) + Int64(sf_tile)
+            )
+            target_sf = cute.make_ptr(Uint8, sf_dst + sf_atom * Int64(self.SfAtomBytes) + Int64(sf_byte), AddressSpace.gmem)
+            cute.make_tensor(target_sf, cute.make_layout((1,)))[0] = cute.make_tensor(src, cute.make_layout((1,)))[0]
+
+    @cute.jit
     def _sp_tile_body(
         self,
         stage_data,
@@ -1557,14 +2271,10 @@ class Mxfp8ColRequant:
     ):
         """The single-pass arithmetic for one lane's share of one tile."""
         TOK = cutlass.const_expr(self.TILE_TOK)
-        W = cutlass.const_expr(self.TILE_HID)
+        W = cutlass.const_expr(self.TILE_HID if tile_hid is None else tile_hid)
         NB = cutlass.const_expr(self.TokensPerBlock)
-        C = cutlass.const_expr(self.ColsPerLane)
-        if cutlass.const_expr(tile_hid is not None):
-            # A caller's own tile: its row stride and its columns per lane.
-            W = cutlass.const_expr(tile_hid)
-            C = cutlass.const_expr(cols_per_lane)
-        LW = cutlass.const_expr(self.sp_lw)
+        C = cutlass.const_expr(self.ColsPerLane if cols_per_lane is None else cols_per_lane)
+        LW = cutlass.const_expr(min(self.SP_LW, C))
         NWc = cutlass.const_expr(LW // 4)   # 4-byte words per sub-tile row
         NPc = cutlass.const_expr(LW // 2)   # BF16x2 registers per sub-tile row
         NCH = cutlass.const_expr(C // LW)   # sub-tiles per lane per tile
@@ -1575,65 +2285,50 @@ class Mxfp8ColRequant:
         # PADDED extent, not its valid count, so counts like 127,127,127 leave a
         # padded tail in every expert's last tile.  Neutralising them here needs
         # no barrier: a consumer thread only reads the bytes it just wrote.
-        zeros = cute.make_rmem_tensor((NWc,), cutlass.Int32)
-        for w in cutlass.range_constexpr(0, NWc, 1):
+        src_width = cutlass.const_expr(LW * self.source_element_bytes)
+        src_words = cutlass.const_expr(src_width // 4)
+        src_stride = cutlass.const_expr(W * self.source_element_bytes)
+        zeros = cute.make_rmem_tensor((src_words,), cutlass.Int32)
+        for w in cutlass.range_constexpr(src_words):
             zeros[w] = Int32(0)
 
         for ch in cutlass.range_constexpr(0, NCH, 1):
-            base = stage_data + Int32(ch * 32 * LW)
-            hbc = hb0 + Int32(ch * LW)
-            sfb = (
-                stage_sf_base
-                + (hbc // Int32(4)) * Int32(self.SfInStride)
-                + hbc % Int32(4)
-            )
+            base = stage_data + Int32(ch * 32 * src_width)
+            sfb = None
+            if cutlass.const_expr(not self.source_bf16):
+                hbc = hb0 + Int32(ch * LW)
+                sfb = stage_sf_base + (hbc // Int32(4)) * Int32(self.SfInStride) + hbc % Int32(4)
 
-            # The dead row's SCALE has to be neutralised as well as its data.
-            # ``cvt.rn.scaled::n2::ue8m0.bf16x2`` turns a NaN scale (raw 0xFF)
-            # into a NaN BF16 even from a zero payload.  The amax survives --
-            # ``max.xorsign.abs`` returns the non-NaN operand -- so the payload
-            # stays right and only the PADDING row is written back as 0x7F
-            # instead of 0x00.  The fc1 pool really does leave 0xFF in padding
-            # scale bytes.  Writing 127 is the same value the masked arm
-            # substitutes, paid once per tile instead of once per read.
-            dead_tt = cutlass.min(
-                Int32(NB),
-                cutlass.max(Int32(0), valid_rows - tb * Int32(NB)),
-            )
+            dead_tt = cutlass.min(Int32(NB), cutlass.max(Int32(0), valid_rows - tb * Int32(NB)))
             while dead_tt < Int32(NB):
-                self._store_words(
-                    base + dead_tt * Int32(W), ldsw, zeros, NWc, LW
-                )
-                sf_t = cute.make_tensor(
-                    cute.make_ptr(
-                        cutlass.Uint8, sfb + dead_tt * Int32(16),
-                        AddressSpace.smem, assumed_align=1,
-                    ),
-                    cute.make_layout((1,)),
-                )
-                sf_t[0] = Uint8(127)
+                self._store_words(base + dead_tt * Int32(src_stride), ldsw, zeros, src_words, src_width)
+                if cutlass.const_expr(not self.source_bf16):
+                    # A zero payload with an uninitialized (possibly NaN) scale need not decode to zero.
+                    sf_t = cute.make_tensor(
+                        cute.make_ptr(cutlass.Uint8, sfb + dead_tt * Int32(16), AddressSpace.smem, assumed_align=1),
+                        cute.make_layout((1,)),
+                    )
+                    sf_t[0] = Uint8(127)
                 dead_tt = dead_tt + Int32(1)
 
-            # ---- the one scan: unpack-with-scale, keep BF16, accumulate amax --
+            # Both source formats converge on BF16x2 registers. The column scale
+            # and final K-major store are shared, including all padded rows.
             d = [[None] * NPc for _ in range(NB)]
             acc = [Int32(0)] * NPc
             for tt in cutlass.range_constexpr(0, NB, 1):
-                # Both loads are issued before either is consumed, so the scale
-                # load overlaps the data load.
-                words = self._load_words(
-                    base + Int32(tt * W), ldsw, NWc, LW
-                )
-                raw_sf = self._src_scale_raw(sfb + Int32(tt * 16))
-                s16 = raw_sf | (raw_sf << Int32(8))
-                for w in cutlass.range_constexpr(0, NWc, 1):
-                    qw = Int32(words[w])
-                    lo = cvt_scaled_up_bf16x2(qw, s16, 0, QT)
-                    hi = cvt_scaled_up_bf16x2(qw, s16, 1, QT)
-                    # Kept LIVE across the amax -- this is the single pass.
-                    d[tt][2 * w] = lo
-                    d[tt][2 * w + 1] = hi
-                    acc[2 * w] = max_xorsign_abs_bf16x2(acc[2 * w], lo)
-                    acc[2 * w + 1] = max_xorsign_abs_bf16x2(acc[2 * w + 1], hi)
+                words = self._load_words(base + Int32(tt * src_stride), ldsw, src_words, src_width)
+                if cutlass.const_expr(self.source_bf16):
+                    for k in cutlass.range_constexpr(NPc):
+                        d[tt][k] = Int32(words[k])
+                else:
+                    raw_sf = self._src_scale_raw(sfb + Int32(tt * 16))
+                    s16 = raw_sf | (raw_sf << Int32(8))
+                    for w in cutlass.range_constexpr(NWc):
+                        qw = Int32(words[w])
+                        d[tt][2 * w] = cvt_scaled_up_bf16x2(qw, s16, 0, QT)
+                        d[tt][2 * w + 1] = cvt_scaled_up_bf16x2(qw, s16, 1, QT)
+                for k in cutlass.range_constexpr(NPc):
+                    acc[k] = max_xorsign_abs_bf16x2(acc[k], d[tt][k], propagate_nan=self.source_bf16)
 
             # max.xorsign.abs leaves junk in every sign bit.
             raws = [None] * LW
@@ -1917,9 +2612,9 @@ class Mxfp8ColRequant:
         """SMEM a (tile_hid, stages) pair would need, in bytes."""
         hid_atoms = tile_hid // self.SfAtomNonK
         return (
-            stages * self.TILE_TOK * tile_hid
+            stages * self.TILE_TOK * tile_hid * self.source_element_bytes
             + (self.TILE_TOK * tile_hid if self.dst_k_major else 0)
-            + stages * hid_atoms * (self.SfAtomBytes + self.sf_in_pad)
+            + (0 if self.source_bf16 else stages * hid_atoms * (self.SfAtomBytes + self.sf_in_pad))
             + hid_atoms * (self.SfAtomBytes + self.sf_out_pad)
             + 3 * (self.num_experts + 1) * 4
             + 2 * stages * 8
