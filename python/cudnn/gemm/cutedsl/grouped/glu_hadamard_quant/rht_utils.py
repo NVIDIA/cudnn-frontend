@@ -8,14 +8,47 @@ FWHT/quant compute and all stores then overlap the ACT warps' next subtile."""
 
 import cutlass
 import cutlass.cute as cute
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 
-from .moe_kernel_helpers import amax_reduction_per_thread, fmax, fmin
+from .moe_kernel_helpers import amax_reduction_per_thread, fmax
 from .quant_utils import (
     _nvfp4_quant_row,
     get_dtype_rcp_limits,
 )
 
 HADAMARD_SIZE = 16
+
+
+@dsl_user_op
+def encode_scale_rcp(x, *, loc=None, ip=None):
+    """``min(1 / x, FLT_MAX)`` with an IEEE round-to-nearest reciprocal, except that ``x == +0`` returns
+    ``FLT_MAX`` (the value ``min(1 / +0, FLT_MAX)`` has) without dividing.
+
+    A zero divisor fails the reciprocal's fast-path range check and calls its slow subroutine. Sparse
+    activations have many all-zero 16-element blocks, whose decode scale is 0, so the reciprocal would diverge
+    most warps. The test is on the bit pattern: ``-0`` still takes the reciprocal, as before. Inline PTX keeps the
+    compiler from folding the reciprocal back onto the unguarded divisor.
+    """
+    return cutlass.Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [cutlass.Float32(x).ir_value(loc=loc, ip=ip)],
+            "{\n"
+            ".reg .pred z;\n"
+            ".reg .f32 d;\n"
+            "setp.eq.b32 z, $1, 0;\n"
+            "selp.f32 d, 0f3F800000, $1, z;\n"
+            "rcp.rn.f32 d, d;\n"
+            "min.NaN.f32 d, d, 0f7F7FFFFF;\n"
+            "selp.f32 $0, 0f7F7FFFFF, d, z;\n"
+            "}",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
 
 
 @cute.jit
@@ -253,9 +286,8 @@ def _nvfp4_quant_colwise_transposed(
         else:
             sSf[(sf_row_base + feature + c, token_block)] = tCrSFC_f8x4[c]
 
-    fp32_max = cutlass.Float32(3.40282346638528859812e38)
-    acc_scale_min0 = fmin(cutlass.Float32(1.0) / (tCrSFC_f32x4[0] * gd), fp32_max, nan=True)
-    acc_scale_min1 = fmin(cutlass.Float32(1.0) / (tCrSFC_f32x4[1] * gd), fp32_max, nan=True)
+    acc_scale_min0 = encode_scale_rcp(tCrSFC_f32x4[0] * gd)
+    acc_scale_min1 = encode_scale_rcp(tCrSFC_f32x4[1] * gd)
     for i in cutlass.range_constexpr(HADAMARD_SIZE):
         tCompute[2 * i], tCompute[2 * i + 1] = cute.arch.mul_packed_f32x2(
             (tCompute[2 * i], tCompute[2 * i + 1]),
