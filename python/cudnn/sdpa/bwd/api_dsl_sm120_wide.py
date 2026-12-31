@@ -21,6 +21,41 @@ class SdpaBwdDslSm120Wide(SdpaBwdDslSm80):
     def _check_native_scale(self, scale):
         validate_signed_scale(self.scale_softmax if scale is None else scale)
 
+    def _use_sm120_d512_8warp(self) -> bool:
+        return type(self) is SdpaBwdDslSm120Wide and not self.thd
+
+    def compile(self) -> None:
+        self._ensure_support_checked()
+        if not self._use_sm120_d512_8warp():
+            return super().compile()
+        self._logger.debug("Entering compile (SM120 8-warp wide)")
+        from .kernels.sm120.d512_half import host as wide_host, kernel as wide_kernel
+        from .prepared_sm80 import build_spec
+
+        self._kmod = wide_kernel
+        has_swa = bool(self.swa_window_runtime > 0 or (self.window_size_left is not None and self.window_size_left >= 0))
+        self._prepared = build_spec(
+            self,
+            None,
+            host_compile=wide_host.compile_host,
+            extra_key=dict(
+                dtype=str(self.dtype),
+                causal=bool(self.is_causal),
+                bottom_right=bool(self.causal_bottom_right),
+                has_swa=has_swa,
+            ),
+        )
+        self._compiled_kernel = self._prepared.artifact
+        self._logger.debug("compile completed (SM120 8-warp wide)")
+
+    def scratch_workspace_bytes(self) -> int:
+        self._ensure_support_checked()
+        if not self._use_sm120_d512_8warp():
+            return super().scratch_workspace_bytes()
+        from .kernels.sm120.d512_half.host import workspace_regions
+
+        return workspace_regions(self)[1]
+
     def check_support(self):
         b, h, sq, dq = self.q_desc.shape
         _, hk, skv, _ = self.k_desc.shape

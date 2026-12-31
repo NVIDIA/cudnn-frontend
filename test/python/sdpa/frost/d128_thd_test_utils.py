@@ -14,7 +14,9 @@ D = 128
 SCALE = D**-0.5
 
 
-def reference_sequences(lens_q, lens_kv, heads, dtype, causal, seed, d_qk=D, d_v=D, kv_heads=None, bottom_right=False, window_left=None, scale=None):
+def reference_sequences(
+    lens_q, lens_kv, heads, dtype, causal, seed, d_qk=D, d_v=D, kv_heads=None, bottom_right=False, window_left=None, scale=None, right_bound=None
+):
     """FP64 autograd on CPU, independently for each sequence.
 
     Inputs are rounded to the caller's storage dtype before the oracle sees
@@ -36,13 +38,14 @@ def reference_sequences(lens_q, lens_kv, heads, dtype, causal, seed, d_qk=D, d_v
             k_grouped = k64.repeat_interleave(heads // kv_heads, dim=0) if kv_heads != heads else k64
             v_grouped = v64.repeat_interleave(heads // kv_heads, dim=0) if kv_heads != heads else v64
             scores = (q64 @ k_grouped.transpose(-1, -2)) * (d_qk**-0.5 if scale is None else scale)
-            if causal:
-                keep = torch.arange(nk)[None, :] <= torch.arange(nq)[:, None] + (nk - nq if bottom_right else 0)
+            if causal or right_bound is not None:
+                rb = 0 if right_bound is None else right_bound
+                keep = torch.arange(nk)[None, :] <= torch.arange(nq)[:, None] + (nk - nq if bottom_right else 0) + rb
                 scores = scores.masked_fill(~keep, float("-inf"))
             if window_left is not None:
                 anchor = torch.arange(nq)[:, None] + (nk - nq if bottom_right else 0)
                 scores = scores.masked_fill(torch.arange(nk)[None, :] < anchor - window_left, float("-inf"))
-            if bottom_right or window_left is not None:
+            if bottom_right or window_left is not None or right_bound is not None:
                 live = torch.isfinite(scores).any(dim=-1, keepdim=True)
                 probs = torch.softmax(torch.where(live, scores, 0.0), dim=-1)
                 probs = torch.where(live, probs, 0.0)

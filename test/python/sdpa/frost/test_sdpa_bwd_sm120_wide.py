@@ -68,54 +68,88 @@ def test_graph_wide_dense(dtype, deterministic, mask, padded):
     check_graph_wide_dense(dtype, deterministic, mask, padded, "sdpa_bwd_sm120_f16_two_subgroup")
 
 
-def check_graph_wide_dense(dtype, deterministic, mask, padded, engine):
-    """A dense D512 graph on the caller's engine: strided storage, FP64 gradients and, under a deterministic request, replay bytes."""
+def check_graph_wide_dense(
+    dtype,
+    deterministic,
+    mask,
+    padded,
+    engine,
+    *,
+    b=2,
+    sq=33,
+    sk=49,
+    d_qk=512,
+    d_v=512,
+    window_left=None,
+    right_bound=None,
+    scale=None,
+    runtime_scale=False,
+    graph_replay=False,
+    check_delta_ws=False,
+    seed=317,
+    atol=None,
+):
+    """A dense wide graph on the caller's engine: strided storage, FP64 gradients, optional delta-only workspace and replay byte checks."""
     import cudnn
     from d128_thd_test_utils import reference_sequences, GRADS
     from frost_test_utils import select_engine
 
-    h, hk, sq, sk = 6, 2, 33, 49
-    lens_q = (sq - 7, 0) if padded else (sq, sq)
-    lens_k = (sk - 3, 0) if padded else (sk, sk)
-    seqs = reference_sequences(lens_q, lens_k, h, dtype, mask != "full", 317, 512, 512, hk, mask == "br_swa", 7 if "swa" in mask else None)
+    h, hk = 6, 2
+    causal = mask != "full"
+    bottom_right = mask == "br_swa"
+    if window_left is None and "swa" in mask:
+        window_left = 7
+    eff_scale = (d_qk**-0.5) if scale is None else scale
+    lens_q = (sq - 7, 0) if (padded and b == 2) else (sq,) * b
+    lens_k = (sk - 3, 0) if (padded and b == 2) else (sk,) * b
+    seqs = reference_sequences(lens_q, lens_k, h, dtype, causal, seed, d_qk, d_v, hk, bottom_right, window_left, scale=eff_scale, right_bound=right_bound)
     bufs = {}
     bases = {}
     for role in ("q", "k", "v", "o", "do", *GRADS):
         is_q = role in ("q", "o", "do", "dq")
-        heads, n, d = (h if is_q else hk), (sq if is_q else sk), 512
-        base = torch.full((2, n, heads, d + 8), -7.0, device="cuda", dtype=dtype)
+        heads, n, d = (h if is_q else hk), (sq if is_q else sk), (d_qk if role in ("q", "k", "dq", "dk") else d_v)
+        base = torch.full((b, n, heads, d + 8), -7.0, device="cuda", dtype=dtype)
         buf = base[..., :d].transpose(1, 2)
         if role not in GRADS:
             buf.fill_(float("nan"))
             for bi, seq in enumerate(seqs):
-                buf[bi, :, : seq[role].shape[0]].copy_(seq[role].to(dtype).transpose(0, 1))
+                if seq[role].shape[0] > 0:
+                    buf[bi, :, : seq[role].shape[0]].copy_(seq[role].transpose(0, 1))
         bufs[role], bases[role] = buf, base
-    sb = torch.full((2, h, sq * 2, 1), float("nan"), device="cuda")
+    sb = torch.full((b, h, sq * 2, 1), float("nan"), device="cuda")
     bufs["stats"] = sb[:, :, ::2]
     for bi, seq in enumerate(seqs):
-        bufs["stats"][bi, :, : seq["stats"].shape[0], 0].copy_(seq["stats"].T)
+        if seq["stats"].shape[0] > 0:
+            bufs["stats"][bi, :, : seq["stats"].shape[0], 0].copy_(seq["stats"].T)
     if padded:
-        bufs["seq_q"] = torch.tensor(lens_q, dtype=torch.int32, device="cuda").view(2, 1, 1, 1)
-        bufs["seq_kv"] = torch.tensor(lens_k, dtype=torch.int32, device="cuda").view(2, 1, 1, 1)
+        bufs["seq_q"] = torch.tensor(lens_q, dtype=torch.int32, device="cuda").view(b, 1, 1, 1)
+        bufs["seq_kv"] = torch.tensor(lens_k, dtype=torch.int32, device="cuda").view(b, 1, 1, 1)
     io = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
     graph = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     refs = {r: graph.tensor_like(t, name=r) for r, t in bufs.items() if r not in GRADS}
-    outs = graph.sdpa_backward(
+    kw = dict(
         q=refs["q"],
         k=refs["k"],
         v=refs["v"],
         o=refs["o"],
         dO=refs["do"],
         stats=refs["stats"],
-        attn_scale=512**-0.5,
-        use_causal_mask=mask in ("causal", "swa"),
-        use_causal_mask_bottom_right=mask == "br_swa",
-        diagonal_band_left_bound=8 if "swa" in mask else None,
+        use_causal_mask=causal and not bottom_right,
+        use_causal_mask_bottom_right=bottom_right,
+        diagonal_band_left_bound=(window_left + 1) if window_left is not None else None,
+        diagonal_band_right_bound=right_bound,
         use_deterministic_algorithm=deterministic,
         use_padding_mask=padded,
         seq_len_q=refs.get("seq_q"),
         seq_len_kv=refs.get("seq_kv"),
     )
+    if runtime_scale:
+        refs["attn_scale"] = graph.tensor(name="attn_scale", dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+        bufs["attn_scale"] = torch.tensor([[[[eff_scale]]]], dtype=torch.float32, device="cpu")
+        kw["attn_scale"] = refs["attn_scale"]
+    else:
+        kw["attn_scale"] = eff_scale
+    outs = graph.sdpa_backward(**kw)
     for r, out in zip(GRADS, outs):
         out.set_output(True).set_dim(bufs[r].shape).set_stride(bufs[r].stride()).set_data_type(io)
         refs[r] = out
@@ -125,21 +159,38 @@ def check_graph_wide_dense(dtype, deterministic, mask, padded, engine):
     select_engine(graph, engine)
     graph.check_support()
     graph.build_plans()
-    workspace = make_workspace(graph.get_workspace_size())
+    ws_size = graph.get_workspace_size()
+    if check_delta_ws:
+        assert ws_size == ((b * h * sq * 4 + 127) // 128) * 128
+    workspace = make_workspace(ws_size)
     pack = {refs[r]: t for r, t in bufs.items()}
+    eff_atol = (0.006 if dtype == torch.float16 else 0.035) if atol is None else atol
     previous = None
-    for _ in range(3):
+    reps = 3 if deterministic else (2 if graph_replay else 1)
+    for rep in range(reps):
         workspace.tensor.fill_(0xFF)
         for r in GRADS:
             bufs[r].fill_(float("nan"))
-        graph.execute(pack, workspace.tensor)
+        if graph_replay and rep == 1:
+            capture = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(capture):
+                graph.execute(pack, workspace.tensor)
+            workspace.tensor.fill_(0xFF)
+            for r in GRADS:
+                bufs[r].fill_(float("nan"))
+            capture.replay()
+            capture.reset()
+        else:
+            graph.execute(pack, workspace.tensor)
         torch.cuda.synchronize()
         for r in GRADS:
+            d = d_qk if r in ("dq", "dk") else d_v
             expected = torch.zeros(bufs[r].shape, dtype=torch.float64)
             for bi, seq in enumerate(seqs):
-                expected[bi, :, : seq[r].shape[0]] = seq[r].transpose(0, 1)
-            torch.testing.assert_close(bufs[r].cpu().double(), expected, atol=0.006 if dtype == torch.float16 else 0.035, rtol=0.03)
-            assert torch.all(bases[r][..., 512:] == -7)
+                if seq[r].shape[0] > 0:
+                    expected[bi, :, : seq[r].shape[0]] = seq[r].transpose(0, 1)
+            torch.testing.assert_close(bufs[r].cpu().double(), expected, atol=eff_atol, rtol=0.03)
+            assert torch.all(bases[r][..., d:] == -7)
         if deterministic:
             from determinism_utils import snapshot, assert_bitwise
 
@@ -253,3 +304,177 @@ def test_wide_rebind_and_changed_lengths_capture(dtype, deterministic):
         check_case(old, workspace)
     assert_bitwise({r: fresh.tensors[r] for r in GRADS}, untouched, "wide retained replay changed fresh bindings")
     capture.reset()
+
+
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        dict(
+            name="d504x248_bf16_br_swa_pad",
+            b=2,
+            sq=41,
+            sk=37,
+            d_qk=504,
+            d_v=248,
+            dtype=torch.bfloat16,
+            mask="br_swa",
+            window_left=9,
+            padded=True,
+        ),
+        dict(name="d128x384_dv_gt_dqk", b=1, sq=45, sk=53, d_qk=128, d_v=384, dtype=torch.float16, mask="swa", window_left=7),
+        dict(
+            name="d576x512_bf16_mla_pad",
+            b=2,
+            sq=37,
+            sk=41,
+            d_qk=576,
+            d_v=512,
+            dtype=torch.bfloat16,
+            mask="br_swa",
+            window_left=9,
+            padded=True,
+            deterministic=True,
+        ),
+        dict(name="d576x512_fp16_mla", b=1, sq=65, sk=65, d_qk=576, d_v=512, dtype=torch.float16, mask="causal"),
+        dict(name="d512_neg_scale", b=1, sq=33, sk=49, d_qk=512, d_v=512, dtype=torch.bfloat16, mask="br_swa", window_left=7, scale=-0.1),
+        dict(name="d512_zero_scale", b=1, sq=33, sk=49, d_qk=512, d_v=512, dtype=torch.bfloat16, mask="br_swa", window_left=7, scale=0.0),
+        dict(name="d512_runtime_zero", b=1, sq=33, sk=49, d_qk=512, d_v=512, dtype=torch.bfloat16, mask="causal", scale=0.0, runtime_scale=True),
+        dict(
+            name="d512_right_band_br",
+            b=1,
+            sq=33,
+            sk=49,
+            d_qk=512,
+            d_v=512,
+            dtype=torch.bfloat16,
+            mask="br_swa",
+            window_left=5,
+            right_bound=4,
+        ),
+        dict(name="d512_window_zero", b=1, sq=33, sk=33, d_qk=512, d_v=512, dtype=torch.bfloat16, mask="full", window_left=0),
+        dict(name="d512_single_query", b=1, sq=1, sk=33, d_qk=512, d_v=512, dtype=torch.bfloat16, mask="br_swa"),
+        dict(name="d512_graph_replay_det", b=2, sq=65, sk=65, d_qk=512, d_v=512, dtype=torch.bfloat16, mask="causal", deterministic=True, graph_replay=True),
+    ],
+    ids=lambda c: c["name"],
+)
+def test_graph_wide_dense_8warp_edges(cfg):
+    """Dense SM120 8-warp wide backward edge cases and delta-only workspace check."""
+    dtype = cfg["dtype"]
+    check_graph_wide_dense(
+        dtype,
+        cfg.get("deterministic", False),
+        cfg["mask"],
+        cfg.get("padded", False),
+        "sdpa_bwd_sm120_f16_two_subgroup",
+        b=cfg["b"],
+        sq=cfg["sq"],
+        sk=cfg["sk"],
+        d_qk=cfg["d_qk"],
+        d_v=cfg["d_v"],
+        window_left=cfg.get("window_left"),
+        right_bound=cfg.get("right_bound"),
+        scale=cfg.get("scale"),
+        runtime_scale=cfg.get("runtime_scale", False),
+        graph_replay=cfg.get("graph_replay", False),
+        check_delta_ws=True,
+        seed=421,
+        atol=0.008 if dtype == torch.float16 else 0.035,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dims", [(512, 512), (576, 512)])
+def test_graph_wide_dense_deterministic_batch_and_capture(dtype, dims):
+    """Dense 8-warp wide backward keeps raw gradient bytes across replay, batch split/reorder/duplicate, fresh allocations, and changed-neighbor capture."""
+    import cudnn
+    from d128_thd_test_utils import GRADS, reference_sequences
+    from determinism_utils import assert_bitwise, snapshot
+    from frost_test_utils import select_engine
+
+    h, hk, sq, sk = 6, 2, 33, 49
+    d_qk, d_v = dims
+    io = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
+    target = reference_sequences((sq,), (sk,), h, dtype, True, 521, d_qk, d_v, hk, True, 7)[0]
+    neighbor = reference_sequences((sq,), (sk,), h, dtype, True, 523, d_qk, d_v, hk, True, 7)[0]
+    changed_neighbor = reference_sequences((sq,), (sk,), h, dtype, True, 527, d_qk, d_v, hk, True, 7)[0]
+    atol = 0.008 if dtype == torch.float16 else 0.035
+    expected = None
+
+    def stage(seqs):
+        b = len(seqs)
+        bufs = {}
+        for role in ("q", "k", "v", "o", "do", *GRADS):
+            is_q = role in ("q", "o", "do", "dq")
+            heads, n, d = (h if is_q else hk), (sq if is_q else sk), (d_qk if role in ("q", "k", "dq", "dk") else d_v)
+            buf = torch.empty((b, n, heads, d), device="cuda", dtype=dtype).transpose(1, 2)
+            if role not in GRADS:
+                for bi, seq in enumerate(seqs):
+                    buf[bi].copy_(seq[role].transpose(0, 1))
+            bufs[role] = buf
+        bufs["stats"] = torch.empty((b, h, sq, 1), device="cuda", dtype=torch.float32)
+        for bi, seq in enumerate(seqs):
+            bufs["stats"][bi, :, :, 0].copy_(seq["stats"].T)
+        return bufs
+
+    for order in ([0], [0, 1, 0], [1, 0, 1]):
+        seqs = [target if i == 0 else neighbor for i in order]
+        bufs = stage(seqs)
+        graph = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+        refs = {r: graph.tensor_like(t, name=r) for r, t in bufs.items() if r not in GRADS}
+        outs = graph.sdpa_backward(
+            q=refs["q"],
+            k=refs["k"],
+            v=refs["v"],
+            o=refs["o"],
+            dO=refs["do"],
+            stats=refs["stats"],
+            attn_scale=d_qk**-0.5,
+            use_causal_mask_bottom_right=True,
+            diagonal_band_left_bound=8,
+            use_deterministic_algorithm=True,
+        )
+        for r, out in zip(GRADS, outs):
+            out.set_output(True).set_dim(bufs[r].shape).set_stride(bufs[r].stride()).set_data_type(io)
+            refs[r] = out
+        graph.validate()
+        graph.build_operation_graph()
+        graph.create_execution_plans([cudnn.heur_mode.A])
+        select_engine(graph, "sdpa_bwd_sm120_f16_two_subgroup")
+        graph.check_support()
+        graph.build_plans()
+        ws = make_workspace(graph.get_workspace_size())
+        pack = {refs[r]: t for r, t in bufs.items()}
+        for rep in range(3):
+            fresh = {r: torch.full_like(bufs[r], float("nan")) for r in GRADS} if rep > 0 else bufs
+            run_pack = dict(pack)
+            for r in GRADS:
+                fresh[r].fill_(float("nan"))
+                run_pack[refs[r]] = fresh[r]
+            ws.tensor.fill_(0xFF)
+            graph.execute(run_pack, ws.tensor)
+            torch.cuda.synchronize()
+            for r in GRADS:
+                exp = torch.stack([s[r].transpose(0, 1) for s in seqs])
+                torch.testing.assert_close(fresh[r].cpu().double(), exp, atol=atol, rtol=0.03)
+            for bi, src in enumerate(order):
+                if src == 0:
+                    slice_grads = {r: fresh[r][bi] for r in GRADS}
+                    if expected is None:
+                        expected = snapshot(slice_grads)
+                    else:
+                        assert_bitwise(slice_grads, expected, f"dense wide batch {order} entry {bi}")
+        if order == [0, 1, 0]:
+            capture = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(capture):
+                graph.execute(pack, ws.tensor)
+            changed = stage([target, changed_neighbor, target])
+            for role in ("q", "k", "v", "o", "do", "stats"):
+                bufs[role].copy_(changed[role])
+            ws.tensor.fill_(0xFF)
+            for r in GRADS:
+                bufs[r].fill_(float("nan"))
+            capture.replay()
+            torch.cuda.synchronize()
+            assert_bitwise({r: bufs[r][0] for r in GRADS}, expected, "dense wide changed-neighbor replay[0]")
+            assert_bitwise({r: bufs[r][2] for r in GRADS}, expected, "dense wide changed-neighbor replay[2]")
+            capture.reset()
