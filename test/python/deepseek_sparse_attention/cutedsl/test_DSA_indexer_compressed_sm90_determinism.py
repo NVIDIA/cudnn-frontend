@@ -64,7 +64,7 @@ def _pack(samples, q_causal_offsets=None):
     return packed
 
 
-def _invoke(packed, precision: str, preallocated, *, topk: int = 8, return_lse: bool = True, stream=None):
+def _invoke(packed, precision: str, preallocated, *, topk: int = 8, return_lse: bool = True, stream=None, tie_break: int = 0):
     return DSA.indexer_forward_top_k_wrapper(
         packed["q"],
         packed["k"],
@@ -83,13 +83,14 @@ def _invoke(packed, precision: str, preallocated, *, topk: int = 8, return_lse: 
         q_causal_offsets=packed.get("q_causal_offsets"),
         topk_indices_global=False,
         deterministic=True,
+        tie_break=tie_break,
         return_lse=return_lse,
         stream=stream,
         **preallocated,
     )
 
 
-def _run(samples, precision: str, *, topk: int = 8, preallocated=None, q_causal_offsets=None, stream=None):
+def _run(samples, precision: str, *, topk: int = 8, preallocated=None, q_causal_offsets=None, stream=None, tie_break: int = 0):
     packed = _pack(samples, q_causal_offsets)
     total_q = packed["q"].shape[0]
     if preallocated is None:
@@ -102,7 +103,7 @@ def _run(samples, precision: str, *, topk: int = 8, preallocated=None, q_causal_
             "softmax_out": torch.empty(total_q, topk, dtype=torch.float32, device="cuda"),
             "lse_out": torch.empty(total_q, dtype=torch.float32, device="cuda"),
         }
-    result = _invoke(packed, precision, preallocated, topk=topk, stream=stream)
+    result = _invoke(packed, precision, preallocated, topk=topk, stream=stream, tie_break=tie_break)
     return packed, preallocated, result
 
 
@@ -187,35 +188,14 @@ def test_sm90_compressed_indexer_tie_break_wrapper_and_plan(tie_break):
     sample = _sample(32, 8, "bf16", 24)
     sample["q"].zero_()
     sample["k"].zero_()
-    packed = _pack([sample], [0])
-    offsets, count = DSA.compress_topk_cand_buffer_size_thd(packed["cu_q"], packed["cu_k"], 4, packed["q_causal_offsets"])
-    wrapper_out = DSA.indexer_forward_top_k_wrapper(
-        packed["q"],
-        packed["k"],
-        packed["w"],
-        top_k=4,
-        ratio=4,
-        qhead_per_kv_head=64,
-        cu_seqlens_q=packed["cu_q"],
-        cu_seqlens_k=packed["cu_k"],
-        max_seqlen_q=packed["max_q"],
-        max_seqlen_k=packed["max_k"],
-        q_causal_offsets=packed["q_causal_offsets"],
-        topk_indices_global=False,
-        return_softmax=False,
-        tie_break=tie_break,
-    )["indices"]
+    packed, bufs, result = _run([sample], "bf16", topk=4, q_causal_offsets=[0], tie_break=tie_break)
+    common = (packed["q"], packed["k"], packed["w"], packed["cu_q"], packed["cu_k"], bufs["cand_batch_offsets"])
     plan = DSA.prepare_indexer_forward_top_k(
-        packed["q"],
-        packed["k"],
-        packed["w"],
-        packed["cu_q"],
-        packed["cu_k"],
-        offsets,
+        *common,
         top_k=4,
         max_seqlen_q=packed["max_q"],
         max_seqlen_k=packed["max_k"],
-        max_candidate_count=count,
+        max_candidate_count=bufs["cand_buffer"].numel(),
         ratio=4,
         sample_q_causal_offsets=packed["q_causal_offsets"],
         return_softmax=False,
@@ -224,29 +204,14 @@ def test_sm90_compressed_indexer_tie_break_wrapper_and_plan(tie_break):
     out_idx = torch.empty((32, 4), dtype=torch.int32, device="cuda")
     out_val = torch.empty((32, 4), dtype=torch.float32, device="cuda")
     ws = torch.empty(plan.get_workspace_size(), dtype=torch.uint8, device="cuda")
-    plan.execute(
-        packed["q"],
-        packed["k"],
-        packed["w"],
-        packed["cu_q"],
-        packed["cu_k"],
-        offsets,
-        out_idx,
-        out_val,
-        workspace=ws,
-        q_causal_offsets=packed["q_causal_offsets"],
-    )
+    plan.execute(*common, out_idx, out_val, workspace=ws, q_causal_offsets=packed["q_causal_offsets"])
     for row in range(32):
         visible = min(8, (row + 1) // 4)
         valid = min(4, visible)
-        expected = (
-            torch.arange(visible - valid, visible, device="cuda", dtype=torch.int32)
-            if tie_break == 2
-            else torch.arange(valid, device="cuda", dtype=torch.int32)
-        )
-        for actual in (wrapper_out[row], out_idx[row]):
-            selected = actual[actual >= 0].sort().values
-            assert torch.equal(selected, expected)
+        lo = visible - valid if tie_break == 2 else 0
+        expected = torch.arange(lo, lo + valid, device="cuda", dtype=torch.int32)
+        for actual in (result["indices"][row], out_idx[row]):
+            assert torch.equal(actual[actual >= 0].sort().values, expected)
 
 
 def test_sm90_compressed_indexer_caller_lse_buffer_enables_lse():

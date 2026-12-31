@@ -479,9 +479,8 @@ def pooled_indexer_select(
     The ratio-causal rule of the compressed indexer forward with ``ratio = pool_size``
     is the pooled eligibility rule; ``predict`` feeds ``pooled_indexer_backward``
     directly, so the backward needs no predict recompute. ``tie_break`` selects
-    how exact-value ties at the K-th boundary are broken: 0 (arbitrary;
-    smallest when ``deterministic=True``), 1 (smaller pool id), or 2 (larger
-    pool id).
+    which pool IDs win exact ties at the K-th boundary: 0 (arbitrary; smallest
+    when ``deterministic=True``), 1 (smaller pool ID), or 2 (larger pool ID).
     """
     from cudnn.deepseek_sparse_attention.indexer_forward.api import indexer_forward_top_k_wrapper
 

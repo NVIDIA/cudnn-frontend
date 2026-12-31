@@ -138,8 +138,8 @@ casts weights; their dtype selects the arithmetic and scratch dtype.
 Pool sizes 4/16 and page sizes 64/128/256 are supported. `selected_pools`
 must be a multiple of 32, at most 2048. The default is 512 pools of four
 tokens, with output width at least 2051. Output rows may exceed `N`.
-All padded rows and columns are filled with `-1`. `tie_break` selects how
-exact-value ties are broken (`0` unspecified default, `1` smaller pool ID,
+All padded rows and columns are filled with `-1`. `tie_break` selects which
+pool IDs win exact ties (`0` unspecified default, `1` smaller pool ID,
 `2` larger pool ID); output slot order remains unspecified.
 
 ```python

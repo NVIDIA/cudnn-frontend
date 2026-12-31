@@ -108,35 +108,26 @@ def test_DSA_prepared_indexer_plan_tie_break_validation_and_forwarding(monkeypat
     cu_q = torch.tensor([0, 4], dtype=torch.int32, device="cuda")
     cu_k = torch.tensor([0, 2], dtype=torch.int32, device="cuda")
     offsets = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
-
+    common = (q, k, w, cu_q, cu_k, offsets)
     monkeypatch.setattr(prepared, "device_capability", lambda _dev: (9, 0))
     monkeypatch.setattr(prepared, "cutedsl_arch_requirement_error", lambda _cap: None)
 
     for bad in (-1, 3, True, 1.0):
-        bad_plan = DSA.IndexerForwardTopKPlan(q, k, w, cu_q, cu_k, offsets, top_k=1, max_seqlen_q=4, max_seqlen_k=2, max_candidate_count=1, tie_break=bad)
         with pytest.raises(ValueError, match="tie_break"):
-            bad_plan.check_support()
+            DSA.IndexerForwardTopKPlan(*common, top_k=1, max_seqlen_q=4, max_seqlen_k=2, max_candidate_count=1, tie_break=bad).check_support()
 
     seen = {}
-    monkeypatch.setattr(prepared, "indexer_fwd_sm90", lambda *args, **kwargs: "score_stub")
+    monkeypatch.setattr(prepared, "indexer_fwd_sm90", lambda *a, **kw: "score_stub")
+    monkeypatch.setattr(prepared, "precompile_compress_stage2_topk_varlen", lambda *a, **kw: seen.update(compile=kw.get("tie_break")) or "topk_stub")
+    monkeypatch.setattr(prepared, "indexer_fwd_compress_topk_sm90", lambda *a, **kw: seen.update(exec=kw.get("tie_break")))
 
-    def fake_precompile(*args, **kwargs):
-        seen["compile_tie_break"] = kwargs.get("tie_break")
-        return "topk_stub"
-
-    def fake_exec(*args, **kwargs):
-        seen["exec_tie_break"] = kwargs.get("tie_break")
-
-    monkeypatch.setattr(prepared, "precompile_compress_stage2_topk_varlen", fake_precompile)
-    monkeypatch.setattr(prepared, "indexer_fwd_compress_topk_sm90", fake_exec)
-
-    plan = DSA.prepare_indexer_forward_top_k(q, k, w, cu_q, cu_k, offsets, top_k=1, max_seqlen_q=4, max_seqlen_k=2, max_candidate_count=1, tie_break=2)
+    plan = DSA.prepare_indexer_forward_top_k(*common, top_k=1, max_seqlen_q=4, max_seqlen_k=2, max_candidate_count=1, tie_break=2)
+    ws = torch.empty(plan.get_workspace_size(), dtype=torch.uint8, device="cuda")
     out_idx = torch.empty((4, 1), dtype=torch.int32, device="cuda")
     out_val = torch.empty((4, 1), dtype=torch.float32, device="cuda")
     out_sm = torch.empty((4, 1), dtype=torch.float32, device="cuda")
-    ws = torch.empty(plan.get_workspace_size(), dtype=torch.uint8, device="cuda")
-    plan.execute(q, k, w, cu_q, cu_k, offsets, out_idx, out_val, workspace=ws, softmax_out=out_sm)
-    assert seen == {"compile_tie_break": 2, "exec_tie_break": 2}
+    plan.execute(*common, out_idx, out_val, workspace=ws, softmax_out=out_sm)
+    assert seen == {"compile": 2, "exec": 2}
 
 
 def _allocate_inputs(cfg, weight_dtype=torch.bfloat16):

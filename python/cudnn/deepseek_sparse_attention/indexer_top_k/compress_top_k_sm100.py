@@ -864,12 +864,7 @@ def compress_stage2_topk(
     if kv_lens is not None:
         compile_key = ("paged", *compile_key)
     if compile_key not in _compile_cache:
-        kernel_obj = CompressTopkStage2(
-            topk=topk,
-            ratio=ratio,
-            block_threads=block_threads,
-            tie_break=effective_tie_break,
-        )
+        kernel_obj = CompressTopkStage2(topk=topk, ratio=ratio, block_threads=block_threads, tie_break=effective_tie_break)
         _compile_cache[compile_key] = cute.compile(
             kernel_obj,
             _to_cute_tensor(cand_buffer, leading_dim=0),
