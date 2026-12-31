@@ -716,8 +716,10 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         group = "gqa_xwide"
     if group == "gqa" and _sm100_q1_paged_d128_untimed_group(row, facts):
         group = "gqa_untimed"
-    if group == "gqa" and _sm100_q1_paged_d128_swap_ab_rows(row, facts) in (8, 16):
-        group = "gqa_swap_ab" if _sm100_q1_paged_d128_swap_ab_rows(row, facts) == 8 else "gqa_swap_ab16"
+    if group == "gqa":
+        swap_ab_rows = _sm100_q1_paged_d128_swap_ab_rows(row, facts)
+        if swap_ab_rows in (8, 16):
+            group = "gqa_swap_ab" if swap_ab_rows == 8 else "gqa_swap_ab16"
     if group == "gqa" and _sm100_window_decode_swap_ab(row, facts):
         group = "gqa_swap_ab"
     if group == "gqa" and _sm100_window_decode_swap_ab16(row, facts):
