@@ -820,6 +820,8 @@ class MoeEpTrainingForwardOutputs:
     ``valid_route_counts``, and ``expert_offsets``. NVFP4 MegaMoE training also populates
     ``saved_a``, ``saved_sfa``, ``route_slots``, and ``activation_norms`` (and omits
     ``fc1_preact``, ``saved_a``, and ``saved_sfa`` when ``recompute_fc1=True``).
+    Shared MXFP8 forward additionally writes the four ``shared_*`` fields.
+    Pass format-specific fields by name and leave unused fields unset.
     """
 
     fc1_preact: torch.Tensor | None = None
@@ -832,6 +834,10 @@ class MoeEpTrainingForwardOutputs:
     saved_sfa: torch.Tensor | None = None
     route_slots: torch.Tensor | None = None
     activation_norms: torch.Tensor | None = None
+    shared_fc1_preact: torch.Tensor | None = None
+    shared_fc1_a: torch.Tensor | None = None
+    shared_fc1_sfa: torch.Tensor | None = None
+    shared_output: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)

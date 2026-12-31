@@ -6156,7 +6156,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             map_bytes = descriptor_bytes(b)
         base = ws_align(self._thd_meta_words() * 4) + ws_align(map_bytes) + (0 if self.has_sink else ws_align(qh * 4))
         if self.packed_thd_split:
-            from cudnn.sdpa.fwd.prepared import DEVICE_SPLIT_MAX, thd_split_workspace
+            from cudnn.sdpa.fwd.device_split import device_split_max
+            from cudnn.sdpa.fwd.prepared import thd_split_workspace
 
             capacity = b * self.s_q_max
             if self.max_total_seq_len_q is not None:
@@ -6166,7 +6167,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 # tiles of tokens; twice the capacity keeps the floor of 2 for any step.
                 pack_g = self.h_q // self.h_kv if self.pack_gqa and self.h_q != self.h_kv else 1
                 rule_tokens = 3 * _device_sm_count(self.q_desc.device) * (128 // pack_g) // max(1, qh // pack_g)
-                rows = min(DEVICE_SPLIT_MAX * capacity, max(2 * capacity, rule_tokens))
+                split_max = device_split_max(self._device_cc)
+                rows = min(split_max * capacity, max(2 * capacity, rule_tokens))
                 if getattr(self, "_unsplit_sibling", False):
                     # The declared capacity bounds nothing here; a launch too large for two partials runs the sibling.
                     rows = min(rows, rule_tokens)
@@ -6175,7 +6177,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                     )
                     # Only the rows bound a launch on this path; B x S_q may exceed Int32.
                     capacity = min(capacity, rows)
-                return thd_split_workspace(base, DEVICE_SPLIT_MAX, capacity, qh, self.head_dim_v, rows=rows)
+                return thd_split_workspace(base, split_max, capacity, qh, self.head_dim_v, rows=rows)
             return thd_split_workspace(base, self.split_kv, capacity, qh, self.head_dim_v)
         # The batch-invariant D256 prefill's merged-O scratch follows the metadata (base is 16-byte aligned).
         return None, base + self._bi_om_bytes()
@@ -6230,9 +6232,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         wave_geometry = None
         env = units = self._thd_unit_envelope()
         if self.packed_thd_split:
-            from cudnn.sdpa.fwd.prepared import DEVICE_SPLIT_MAX
+            from cudnn.sdpa.fwd.device_split import device_split_max
 
-            env = units = env * (DEVICE_SPLIT_MAX if self._device_split() else self.split_kv)
+            env = units = env * (device_split_max(self._device_cc) if self._device_split() else self.split_kv)
         if getattr(self._k_mod, "THD_PERSISTENT", False):
             from cudnn.frost.device import build_scope_sm_budget
 
