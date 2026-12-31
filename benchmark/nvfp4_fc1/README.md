@@ -31,7 +31,9 @@ gradient. When FC1 hands TE both amaxes, TE no longer needs its own Hadamard ama
 
 Most timings below were measured on unpublished token-count vectors with the same names, 49K to 115K tokens in total
 and a similar skew. [On the synthetic vectors](#on-the-synthetic-vectors) repeats the develop A/B, TE's quantization and
-the overlap sweep on the vectors above; every conclusion holds there, and the times differ by at most 1–2 %.
+the overlap sweep on the vectors above, and every conclusion holds there. Across the 30 timings both sets report
+(develop and final, three variants, five vectors), the synthetic vectors' medians range from 2.6 % lower to 1.0 %
+higher. `most_skewed` differs most, at 2.2–2.6 % lower.
 
 ## Running
 
@@ -41,6 +43,7 @@ python benchmark/nvfp4_fc1/bench_fc1.py           # every variant on the five ve
 python benchmark/nvfp4_fc1/bench_fc1.py --vectors median_total --variants fused,epi_proxy
 python benchmark/nvfp4_fc1/bench_fc1.py --vectors median_total --profile fused   # one launch between cudaProfilerStart/Stop, for ncu
 torchrun --nproc_per_node=4 benchmark/nvfp4_fc1/bench_overlap.py                 # FC1 under a concurrent NCCL all-to-all
+python benchmark/nvfp4_fc1/fc1_steady.py          # steady state: 2 s back to back per candidate, NVML clock and power
 ```
 
 | Variant | What it runs |
@@ -59,10 +62,11 @@ once, outside the timed region. The padded rows of A are zero and have prob 0, a
 **Recorded facts.** Each run prints the DSL distributions, the DSL's CUDA, ptxas, torch, TE, the GPU clocks and power
 limit, and the module path and a source hash for every kernel it loads.
 
-**Checks.** The fused variants check two things:
+**Checks.** The fused variants check three things:
 
 - that both amaxes equal TE's, computed on the same D with `te_quant`;
-- that the TMEM and SMEM post-RHT paths give the same bytes.
+- that the TMEM and SMEM post-RHT paths give the same bytes;
+- with `--vector-f32`, that `vector_f32=False` gives the same C, D, Amax and PostRhtAmax bytes.
 
 **Mainloop floor.** The mainloop floor quoted below is not a variant of the script; it took a temporary kernel patch.
 The patch ran no epilogue subtiles in either epilogue role, and the activation warps released the accumulator as soon
@@ -271,10 +275,11 @@ Develop, v4 and the final source ran in the same jobs: two rounds for every vect
 - **The tests pass.** The run and its commands are recorded in
   [test/python/determinism_goldens/README.md](../../test/python/determinism_goldens/README.md), under "Hadamard SReLU
   epilogue: two-stage ACT/RHT handoff".
-- **`vector_f32=True` is 1.5 % faster with the same bytes.** It packs the α, 1/s, t² and prob products of the
+- **`vector_f32=True` is 1.5 % faster with the same outputs.** It packs the α, 1/s, t² and prob products of the
   activation warps. It made `fused` 1.5 % faster on `median_total` and `min_total`, and `epi_proxy` 2.4–2.5 % faster on
-  those two and `max_total`. On `max_total`, `fused` varied too much between rounds to resolve the gain. C, D, Amax and
-  PostRhtAmax matched the default path's (amaxes exactly, C and D by fingerprint). The flag is the caller's, and this change leaves its default
+  those two and `max_total`. On `max_total`, `fused` varied too much between rounds to resolve the gain. In these runs
+  the amaxes equalled the default path's and the C and D fingerprints matched. A later run compared bytes (see
+  [On the synthetic vectors](#on-the-synthetic-vectors)). The flag is the caller's, and this change leaves its default
   off.
 
 ### Under a concurrent all-to-all
@@ -366,7 +371,9 @@ Each cell is the median of the rounds, as `fused` / `fused_tmem` / `epi_proxy`:
 - **Speed:** the same gains as on the unpublished vectors. Develop's `max_total` `fused` median includes one slow
   round (2.131 ms against 2.092 ms), which accounts for its −28.9 %. `fused` is 11.0–12.1 % faster than `srelu` alone.
 - **Outputs:** `fused_tmem`'s D and PostRhtAmax equal `fused`'s byte for byte, and both amaxes TE computes from D
-  equal the fused kernel's, on all five vectors.
+  equal the fused kernel's, on all five vectors. With `--vector-f32`, the `vector_f32=False` rendering wrote C and D
+  into NaN-filled buffers and the amaxes into zeroed ones, and all four equalled the `vector_f32=True` outputs byte
+  for byte on all five vectors.
 - **End to end** (`bench_overlap.py`, no communication, dynamic scheduler, margin 0): `fused+q` against `srelu+q` is
   1.663 against 2.050 ms on `median_total` (−18.9 %) and 2.304 against 2.847 ms on `max_total` (−19.1 %).
 - **Under an all-to-all:** the overlap sweep reproduces every pattern above, with times within 0.03 ms of the earlier sweep. At margin 0, a 250 MB
@@ -375,12 +382,61 @@ Each cell is the median of the rounds, as `fused` / `fused_tmem` / `epi_proxy`:
   `max_total`. Started together at margin 0, a 250 MB all-to-all overlaps `fused` under the dynamic scheduler
   (1.389 ms) and runs after it under the static one (1.567 ms).
 
+### On SM107
+
+One VR NVL72 GPU (SM107, 2300 W limit, 2424 MHz maximum SM clock, driver 620.70.10) with CuTe DSL 4.8.0 (CUDA 13.4
+compiler), PyTorch 2.14.0a0 (CUDA 13.4), TE 2.20.2 and cuDNN backend 9.26.0. Develop `0873161c2` and this change on the
+same base ran through a source overlay on the FE 1.32.0 native module. Each run logged that no `cudnn` module loaded
+from outside its tree. The test runs are recorded in
+[test/python/determinism_goldens/README.md](../../test/python/determinism_goldens/README.md). Burst timings, ms, median of two rounds that agree within 0.1 %, develop → change:
+
+| Vector | `fused` | `fused_tmem` | `epi_proxy` |
+|---|---|---|---|
+| `min_total` | 0.5245 → 0.3871 (−26.2 %) | 0.6783 → 0.4482 (−33.9 %) | 0.4821 → 0.3389 (−29.7 %) |
+| `uniform_mean` | 0.8454 → 0.6199 (−26.7 %) | 1.0964 → 0.7199 (−34.3 %) | 0.7797 → 0.5470 (−29.9 %) |
+| `median_total` | 0.8477 → 0.6256 (−26.2 %) | 1.1006 → 0.7255 (−34.1 %) | 0.7905 → 0.5516 (−30.2 %) |
+| `most_skewed` | 1.0120 → 0.7438 (−26.5 %) | 1.3122 → 0.8850 (−32.6 %) | 0.9481 → 0.6605 (−30.3 %) |
+| `max_total` | 1.1766 → 0.8629 (−26.7 %) | 1.5291 → 1.0308 (−32.6 %) | 1.1056 → 0.7679 (−30.5 %) |
+
+- **The GB300 results hold on SM107** within about 2 points for `fused` (GB300: −27.6 to −28.9 %), and within 4–5 points
+  for the epilogue proxy.
+- `fused` takes 0.894–0.902 of the time of `srelu` alone. The TMEM post-RHT path is 16 % slower than the shared-memory
+  one, as on GB300. The static scheduler is 1.6–2.3 % slower than the dynamic one TE uses.
+- `vector_f32=True` makes `fused` 3.5–3.8 % faster, with C, D, Amax and PostRhtAmax byte-identical to the default path
+  on all five vectors.
+- Both amaxes equal TE's, and the TMEM and shared-memory paths write the same D bytes.
+
+### Steady state under the power cap
+
+`fc1_steady.py`, three interleaved rounds of 2 s per candidate on one GPU with the other three idle. Rounds agree
+within 0.15 %. The SM107 GPU is the one above. The GB300 (1400 W, 2070 MHz, driver 620.78) ran PyTorch 2.14.0a0,
+CuTe DSL 4.8.0 and TE 2.21.0 over the FE 1.29.1 native module. Develop → change, `median_total` / `max_total`:
+
+| | GB300 | SM107 |
+|---|---|---|
+| `fused`, burst (above) | −27.8 / −28.9 % | −26.2 / −26.7 % |
+| `fused`, steady-state time | −23.0 / −22.9 % | −20.0 / −19.9 % |
+| `fused`, steady-state cycles (ms × MHz) | −29.0 / −30.3 % | −26.6 / −27.0 % |
+| change's SM clock against develop's | −7.8 / −9.5 % | −8.2 / −8.9 % |
+| `fused` against `srelu` alone, steady state | 0.930 / 0.930 | 0.951 / 0.951 |
+| `vector_f32=True` on the change, steady state | −1.0 / −0.9 % | −1.3 / −1.1 % |
+
+- **Under sustained load the gain shrinks by 5–6 points on both GPUs.** Develop's kernel stays under the power cap at
+  full clock (1284–1307 W of 1400 on GB300). The change does the same work in 29–30 % fewer cycles, so it reaches the cap
+  and its clock drops by 8–10 %.
+- `srelu`, which neither tree changes, timed the same in both trees within 0.1 %.
+- `vector_f32` keeps its cycle saving (3–4 %) under the cap, but most of it turns into a lower clock.
+
 ## Verdict
 
 **The fusion pays only with the restructured epilogue.** Develop's fused kernel was slower than the unfused pair, so
 turning the fusion on in TE would have cost time. With the final source, FC1 plus quantization takes 19 % less time,
 measured end to end: 0.39 ms less per call on `median_total` and 0.54 ms on `max_total`. The lead holds under a
 concurrent all-to-all.
+
+**Under sustained load the gain is smaller but holds.** Back to back on one GPU, the fused kernel is 23 % faster than
+develop's on GB300 and 20 % on SM107, against 28 % and 26 % in burst: it saves the same cycles, but reaches the power
+cap that develop's kernel stays under.
 
 **Keep the overlap margin at 0 unless a large all-to-all overlaps FC1.** Each 2 clusters of margin cost about 2.5 % of
 FC1. With TE's quantization after FC1, a 250 MB all-to-all added 0.13–0.21 ms at margin 0, and no margin did
@@ -406,7 +462,11 @@ measurably better. A 500 MB one is worth a margin of 8–16 clusters, which save
      one's stores, which needs three or more stages. Evidence: the store warp's read wait is 11 % of all RHT samples,
      the activation warps wait 23 % for a free stage, and four stages alone gave at most 1.8 %.
   2. Have TE pass `vector_f32=True`. The flag saves about 64 of the 334 instructions per subtile in the activation
-     warps. It made `fused` 1.5 % faster with matching outputs (see "Final source on a second GB300").
+     warps. It made `fused` 1.5 % faster (see "Final source on a second GB300") with byte-identical outputs (see "On
+     the synthetic vectors"). A trial TE change that passes it ran TE's NVFP4 SReLU grouped-MLP tests. Every test
+     passed, and each FC1 call, rerun with `vector_f32=False`, gave the same C, D, Amax and PostRhtAmax bytes. On a
+     GB300 it made FC1 1.6–2.0 % faster in burst and 1.1–1.35 % in steady state; that run timed weights in one dense
+     tensor, while TE passes per-expert weight pointers.
   3. Remove the 2-way bank conflict of the RHT pair loads: rows t and t + 16 share a bank half. 22.8 M of the
      load-side conflicts remain.
   4. Apply the same handoff to `GroupedGemmSreluSm100`. With BF16 D it has one C and one D stage, and its first

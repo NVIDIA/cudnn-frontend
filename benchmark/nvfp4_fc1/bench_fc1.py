@@ -158,11 +158,12 @@ def build_inputs(m_list, n, k, seed):
 _API_CACHE = {}
 
 
-def make_fused(inputs, args, *, tmem=False):
-    key = ("fused", tmem, inputs["a_tensor"].shape[1], len(inputs["aligned_group_m_list"]))
+def make_fused(inputs, args, *, tmem=False, vector_f32=None):
+    vector_f32 = args.vector_f32 if vector_f32 is None else vector_f32
+    key = ("fused", tmem, vector_f32, inputs["a_tensor"].shape[1], len(inputs["aligned_group_m_list"]))
     api = _API_CACHE.get(key)
     if api is None:
-        api = _API_CACHE[key] = _compile_fused(inputs, args, tmem)
+        api = _API_CACHE[key] = _compile_fused(inputs, args, tmem, vector_f32=vector_f32)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
     def run():
@@ -184,7 +185,7 @@ def make_fused(inputs, args, *, tmem=False):
     return run
 
 
-def _compile_fused(inputs, args, tmem):
+def _compile_fused(inputs, args, tmem, vector_f32=None):
     api = cudnn.GroupedGemmGluHadamardSm100(
         sample_a=inputs["a_tensor"],
         sample_c=inputs["c"],
@@ -200,7 +201,7 @@ def _compile_fused(inputs, args, tmem):
         acc_dtype=torch.float32,
         mma_tiler_mn=(256, 256),
         sf_vec_size=16,
-        vector_f32=args.vector_f32,
+        vector_f32=args.vector_f32 if vector_f32 is None else vector_f32,
         m_aligned=256,
         act_func="srelu",
         use_dynamic_sched=args.dynamic,
@@ -266,7 +267,8 @@ def _compile_srelu(inputs, args):
 def fingerprint(t, inputs, m_list):
     """(sum, sum of squares, position-weighted sum) of the int16 bit patterns over the valid rows.
 
-    The weighted sum makes a permutation of the same values show, so equal fingerprints mean the same numbers in the same places.
+    Equal fingerprints are evidence, not proof, of equal outputs: the weights repeat every 65521 elements, so swapping two
+    values that far apart leaves all three sums unchanged. Byte-for-byte checks use same_bytes.
     """
     tot_m, n = t.shape[0], t.shape[1]
     v = t.view(tot_m, n).view(torch.int16)
@@ -364,6 +366,27 @@ def run_vector(name, m_list, args, variants):
     if args.kernel_names:
         for k_, (us, cnt) in kernel_times_us(fused, 5).items():
             print(f"kernel fused: {us:9.1f} us x{cnt}  {k_[:160]}")
+
+    if args.vector_f32:
+        # The default rendering into independently initialized destinations, compared with the vector_f32 outputs above.
+        run = make_fused(inputs, args, vector_f32=False)
+        inputs["amax"].zero_()
+        inputs["post_rht_amax"].zero_()
+        inputs["c"].fill_(float("nan"))
+        inputs["d"].fill_(float("nan"))
+        run()
+        torch.cuda.synchronize()
+        same = {
+            "C": same_bytes(inputs["c"], ref_c, inputs, m_list),
+            "D": same_bytes(inputs["d"], ref_d, inputs, m_list),
+            "Amax": torch.equal(inputs["amax"].view(-1).view(torch.int32), amax_fused.view(torch.int32)),
+            "PostRhtAmax": torch.equal(inputs["post_rht_amax"].view(-1).view(torch.int32), post_fused.view(torch.int32)),
+        }
+        print(f"vector_f32: bytes identical to vector_f32=False: {all(same.values())} {same}")
+        inputs["amax"].zero_()
+        inputs["post_rht_amax"].zero_()
+        fused()  # the vector_f32 outputs again, for the variants below
+        torch.cuda.synchronize()
 
     if "fused" in variants:
         res["fused"] = gpu_time_ms(fused, args.warmup, args.iters)

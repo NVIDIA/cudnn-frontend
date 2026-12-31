@@ -14358,6 +14358,89 @@ CUDA_VISIBLE_DEVICES=0 python -m pytest -m "L0 or L1" gemm/cutedsl/test_grouped_
   `max_total` and `min_total`, both rounds. Amaxes and fingerprints equalled
   the unguarded PR head's.
 
+Compiled release order (Rule 11), 2026-12-29 (PT). This ran on a GB300
+(SM103) with the same software, and the SASS was disassembled with CUDA 13.3
+`nvdisasm`. Each rendering was compiled through `GroupedGemmGluHadamardSm100`
+without launching it (8 experts, N=10240, K=3072, MMA tile (256, 256), cluster
+(2, 1)). It was compiled twice with `CUTE_DSL_KEEP=ptx,cubin`, once as shipped
+and once with `CUTE_DSL_LINEINFO=1`. In every rendering the two cubins had the
+same instruction stream, so the shipped SASS (`nvdisasm -c`) took its source
+lines from the line-info twin. Two passes ran over the SASS control-flow graph,
+back-edges included:
+
+- A data-flow pass followed every register loaded from shared or tensor memory
+  until an instruction read it. A predicated read did not count.
+- A branch-aware pass checked that no path from a C/D TMA store (`UTMASTG`)
+  reaches a stage release without the store warp's `DEPBAR.LE SB0, 0x0`
+  (`cp.async.bulk.wait_group.read 0`).
+
+There were 17 renderings, all with BF16 C/D, dense weights, the dynamic
+scheduler and sign mask `0xD7E8` unless noted:
+
+- SReLU, with tanh clamp off or 16, on both post-RHT amax paths, with
+  `vector_f32` off and on (8 renderings).
+- At clamp 16, one change each: sign mask 0; FP16 C/D and discrete weights on
+  both paths; the static scheduler.
+- SwiGLU on both paths, with sign mask 0.
+
+Leaving out `post_rht_amax` compiles the same kernel, because the API then
+allocates the buffer itself. The branch with no post-RHT amax is therefore not
+reachable through the API.
+
+Each rendering was compiled under CuTe DSL 4.8.0 and under the container's
+bundled DSL build. Discrete weights with the TMEM path do not compile under the
+bundled build (`cute.derefine` fails to legalize). The PR base fails the same
+way, so this change did not cause it. Every other rendering compiled. The same
+results held under both DSLs:
+
+- **Shared-memory path.** The 16 32-bit `LDS` of `hadamard_smem_load_pairs`
+  feed the `IADD3` chain of `consume_then_arrive`. That chain is masked by a
+  `LOP3` with the release-zero argument and added into the `LEA` of the
+  barrier address. The release (`SYNCS.ARRIVE.TRANS64.A1T0`) is reached with
+  none of them unread. The store warp reaches it only through
+  `DEPBAR.LE SB0, 0x0`. In the GEMM kernel's PTX entry,
+  `warm_stress.release_dependence` finds exactly one arrive whose address goes
+  through the release-zero mask. That address is computed from 16 loaded
+  registers.
+- **TMEM path.** Each `hadamard_tmem_round` issues 16 `LDS.U16` and packs
+  them into one `STTM`. It waits for that store with `FENCE.VIEW.ASYNC.T`
+  (`tcgen05.wait::st`) before its Hadamard-barrier arrive. None of the 16 is
+  unread at that arrive. Every `LDTM` destination is read before those arrives
+  and before the stage release. The stage release (`consumer_release`) is
+  reached with no stage or tensor-memory register unread, and only through the
+  store wait.
+- **Back-edges.** No back-edge carries an unread stage or tensor-memory
+  register. This covers the subtile loop, the tile loop and the barrier-wait
+  retry loops.
+- **Other unread loads.** On the TMEM path, one to three other loaded
+  registers reach the stage release unread. They are tile-info words and the
+  tensor-memory address, read from shared memory that the stage barrier does
+  not guard.
+
+This check covers the stage handoff only. The tile-info credits are older than
+this change, and this change does not touch them.
+
+SM107, 2026-12-30 (PT). One NVIDIA VR NVL72 GPU per suite (SM107, driver
+620.70.10) with PyTorch 2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, cuDNN backend
+9.26.0, CuTe DSL 4.8.0 and TE 2.20.2. The source was develop `0873161c2` plus
+this change, run through a source overlay on the FE 1.32.0 native module. The
+overlay logged that no `cudnn` module loaded from outside the change's tree.
+Each command ran with `-p no:cacheprovider -rfEs` and
+`CUDNN_TEST_NO_ISOLATION=1`.
+
+```bash
+cd test/python
+python -m pytest -m "L0 or L1" gemm/cutedsl/test_grouped_gemm_glu_hadamard.py   # 78 passed, 1 skipped
+python -m pytest gemm/cutedsl/test_grouped_gemm_glu_hadamard_determinism.py      # 23 passed
+python -m pytest -m L0 gemm/cutedsl/test_grouped_gemm_glu_hadamard_layout.py    # 17 passed
+```
+
+- The skip is the two-device wrapper-cache test: each suite saw one GPU.
+- In `benchmark/nvfp4_fc1/bench_fc1.py`, both amaxes equalled TE's on all five
+  vectors. The TMEM path's D equalled the shared-memory path's byte for byte.
+  With `--vector-f32`, C, D, Amax and PostRhtAmax equalled the default path's
+  byte for byte. SM100 is unverified.
+
 ### SM107 D256 per-tensor FP8 two-warpgroup body — 2026-11-19
 
 The two-warpgroup D256 per-tensor FP8 body (Q resident in TMEM, one softmax
