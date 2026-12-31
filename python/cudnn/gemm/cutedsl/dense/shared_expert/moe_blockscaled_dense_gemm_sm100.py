@@ -881,7 +881,7 @@ class BlockScaledMoEDenseGemmKernel:
                 if ab_producer_state.count < k_tile_cnt:
                     peek_ab_empty_status = ab_pipeline.producer_try_acquire(ab_producer_state)
                 # Tma load loop
-                for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                     # Conditionally wait for AB buffer empty
                     ab_pipeline.producer_acquire(ab_producer_state, peek_ab_empty_status)
 

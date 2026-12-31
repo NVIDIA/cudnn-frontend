@@ -510,7 +510,7 @@ class MoEDenseGemmBf16Kernel(moe_dense_gemm_sm100.MoEDenseGemmBf16Kernel):
                 peek_ab_empty_status = ab_producer.try_acquire()
 
                 # Tma load loop
-                for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                     # Conditionally wait for AB buffer empty
                     handle = ab_producer.acquire_and_advance(peek_ab_empty_status)
 
