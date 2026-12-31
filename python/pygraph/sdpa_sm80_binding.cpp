@@ -284,6 +284,8 @@ init_sdpa_sm80_binding(py::module_ &m) {
         .def_prop_ro_static("supports_paged_kv", [](py::handle) { return true; })
         .def_prop_ro_static("supports_fp8_kv", [](py::handle) { return true; })
         .def_prop_ro_static("supports_dense_bounded", [](py::handle) { return true; })
+        // The frame's second scale is |scale|, which bias plans multiply Q.K by. Older binders passed 1 / |scale|.
+        .def_prop_ro_static("supports_natural_bias_scale", [](py::handle) { return true; })
         .def(py::init<const py::object &>())
         .def("bind",
              &SdpaSm80FwdBinder::bind,

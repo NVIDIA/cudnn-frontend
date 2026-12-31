@@ -52,11 +52,27 @@ def native_layouts(api):
     return forward_adapter_mismatch(api) is None
 
 
+def bias_binder_mismatch():
+    """Why the loaded native binder cannot launch a bias plan, or None.
+
+    The bias kernels read the frame's second scale as |scale|. A binder built before that change passes 1 / |scale| through
+    the same call, which would silently change O and Stats.
+    """
+    from cudnn import _pybind_module
+
+    if getattr(_pybind_module._SdpaSm80FwdBinder, "supports_natural_bias_scale", False):
+        return None
+    return "SM80 additive bias requires the matching native cuDNN Frontend extension (its binder predates the natural bias scale); rebuild the extension"
+
+
 def build_spec(api):
     from cudnn.frost.buffers import is_contiguous
     from cudnn.frost.compiled_cache import template_key
     from cudnn.sdpa.fwd.kernels.sm80.prepared_host import compile_bounded_host, compile_host
 
+    # Every graph and standalone bias plan passes here, before anything compiles.
+    if api._bias_present and (reason := bias_binder_mismatch()) is not None:
+        raise NotImplementedError(reason)
     operands, geometry = [], []
 
     def add(shape, strides, dtype, alignment, *, bshd=False):

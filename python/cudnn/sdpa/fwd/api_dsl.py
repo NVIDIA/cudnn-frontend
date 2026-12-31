@@ -9101,9 +9101,12 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             "block-scaled O (sf_o / FP4 O) is served by the SM100-family per-tensor FP8 engines only",
         )
 
+        from cudnn.sdpa.fwd.prepared_sm80 import bias_binder_mismatch
         from cudnn.sdpa.graph_analyzer import dense_layout_ok, thd_stats_packing
         from cudnn.sdpa.native_sm80 import forward_thd_layout_mismatch
 
+        reason = bias_binder_mismatch() if self._bias_present else None
+        self._not_implemented_error_if(reason is not None, reason)
         if self.paged:
             from cudnn import _pybind_module
 

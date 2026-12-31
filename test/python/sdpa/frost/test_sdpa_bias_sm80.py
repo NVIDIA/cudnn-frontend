@@ -626,3 +626,61 @@ def test_sm80_bias_default_discovery_offers_the_owner(change):
 def test_sm80_bias_owners_claim_the_bias():
     for name in half_engine_names("sm80"):
         assert _caps(name).bias, name
+
+
+def _use_stale_binder(monkeypatch):
+    """Load a binder that passes 1 / |scale|: the current one's other capabilities without the natural-scale flag."""
+    from cudnn import _pybind_module
+
+    class StaleBinder:
+        supports_paged_kv = supports_fp8_kv = supports_dense_bounded = True
+
+        def __init__(self, spec):
+            pytest.fail("a stale binder must be refused before it binds a bias plan")
+
+    monkeypatch.setattr(_pybind_module, "_SdpaSm80FwdBinder", StaleBinder)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("owner,d", [(K_PREFETCH, (128, 128)), (D256, (256, 256)), (WIDE, (512, 512)), (LATER_PARTS, (128, 128))])
+@pytest.mark.parametrize("change", [case[1] for case in _GATE if case[2]], ids=[case[0] for case in _GATE if case[2]])
+def test_sm80_bias_graph_refuses_a_stale_binder(owner, d, change, monkeypatch):
+    """A binder without the natural-scale capability declines every bias form with a rebuild message; bias-free graphs keep it."""
+    from cudnn.sdpa.fwd.engines import mismatch
+
+    cc = {"device_cc": (9, 0), "device_sm_count": 132} if owner == LATER_PARTS else {}
+    facts = _facts(d_qk=d[0], d_v=d[1], **change, **cc)
+    assert mismatch(_caps(owner), facts) is None
+    _use_stale_binder(monkeypatch)
+    assert "rebuild the extension" in mismatch(_caps(owner), facts)
+    assert mismatch(_caps(owner), _facts(d_qk=d[0], d_v=d[1], has_bias=False, bias_t=None, bias_dim=(), bias_stride=(), **cc)) is None
+
+
+@pytest.mark.cpu_only_test
+def test_sm80_bias_launch_build_refuses_a_stale_binder(monkeypatch):
+    """The launch build shared by graph and standalone plans refuses a stale binder before it compiles."""
+    from types import SimpleNamespace
+
+    from cudnn.sdpa.fwd.prepared_sm80 import build_spec
+
+    _use_stale_binder(monkeypatch)
+    with pytest.raises(NotImplementedError, match="rebuild the extension"):
+        build_spec(SimpleNamespace(_bias_present=True))
+
+
+@pytest.mark.parametrize("declare", ["sample_bias", "bias_present", "wrapper"])
+def test_sm80_bias_standalone_refuses_a_stale_binder(declare, monkeypatch):
+    """The standalone adapter, declared either way, and its wrapper refuse a stale binder; no output is written."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm80, sdpa_fwd_wrapper_sm80
+
+    q, k, v = (torch.randn(B, heads, seq, 128, dtype=torch.bfloat16, device="cuda") for heads, seq in ((H, SQ), (HK, SK), (HK, SK)))
+    o, lse = torch.full_like(q, 7), torch.full((B, H, SQ), 7.0, device="cuda")
+    bias = torch.randn(1, H, SQ, SK, device="cuda")
+    _use_stale_binder(monkeypatch)
+    with pytest.raises(NotImplementedError, match="rebuild the extension"):
+        if declare == "wrapper":
+            sdpa_fwd_wrapper_sm80(q, k, v, bias_tensor=bias, scale_softmax=0.5)
+        else:
+            kwargs = {"sample_bias": bias} if declare == "sample_bias" else {"bias_present": True, "bias_fp32": True}
+            SdpaFwdDslSm80(q, k, v, o, sample_lse=lse, scale_softmax=0.5, **kwargs).check_support()
+    assert (o == 7).all() and (lse == 7).all()

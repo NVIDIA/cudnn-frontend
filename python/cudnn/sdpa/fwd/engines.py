@@ -3825,6 +3825,11 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             return "SM90 bias above 256 head columns must be in the Q/K/V dtype: an FP32 bias tile does not fit beside the D512 storage"
 
     if facts.has_bias and capabilities.sm_lo == 80:
+        from cudnn.sdpa.fwd.prepared_sm80 import bias_binder_mismatch
+
+        reason = bias_binder_mismatch()
+        if reason is not None:
+            return reason
         # Dense K/V: the kernels read the declared (1|B, 1|H_q, 1|S_q, S_kv) bias at its element strides, index 0 on a
         # broadcast axis (prepared_sm80.build_spec). Paged K/V keeps the one compact (1, H_q, S_q, S_kv) plane.
         dims, strides = facts.bias_dim, facts.bias_stride
