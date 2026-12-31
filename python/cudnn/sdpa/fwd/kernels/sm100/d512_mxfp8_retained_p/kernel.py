@@ -104,6 +104,7 @@ else:
 # so total_sum carries the same factor and O_acc / total_sum cancels it; the published (safe max,
 # sum) pair, and with it the LSE and the sink fold, is unchanged.
 P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 0.0
+DYNAMIC_SF_P: bool = CFG.DTYPE_QKV == 0
 
 
 def _p_cast_offset(row_max):
@@ -177,6 +178,10 @@ from cudnn.sdpa.fwd.kernels._common_blackwell import (
     row_max_for_exp2,
     make_sdpa_helpers,
     sanitize_mxfp8_v_sf_padding_pair,
+    mxfp8_p_dynamic_shift,
+    mxfp8_store_tmem_sf_p,
+    mxfp8_scale_from_e8m0,
+    mxfp8_unpack_alpha_pscale,
 )
 
 CGA_SIZE = CFG.CGA_M * CFG.CGA_N
@@ -350,7 +355,7 @@ class KernelTmemLayout:
     # steady-state Q/K use WG1's consumed high score half while P/V retain the
     # selected low-half addresses released by WG0.
     SF_HEAD_OFFSET: int = 64 if CFG.FUSED_CORR_SPLIT_P else 8
-    SF_AFTER_P_OFFSET: int = 32
+    SF_AFTER_P_OFFSET: int = 40 if DYNAMIC_SF_P else 32
     SF_Q_PRO_OFF: int = 256
     SF_K_PRO_OFF: int = 256 + SF_TMEM_COLS_Q
 
@@ -867,10 +872,11 @@ def _kernel(
 
             bars.mb_q_o_alias.arrive()
 
-    for sf_i in cutlass.range_constexpr((SF_SMEM_SIZE_P + CFG.THREADS_PER_CTA - 1) // CFG.THREADS_PER_CTA):
-        sf_off = tidx + cutlass.Int32(sf_i * CFG.THREADS_PER_CTA)
-        if sf_off < cutlass.Int32(SF_SMEM_SIZE_P):
-            sP_SF_raw.subview(sf_off).store(cutlass.Int8(SF_CONST_VALUE))
+    if cutlass.const_expr(not DYNAMIC_SF_P):
+        for sf_i in cutlass.range_constexpr((SF_SMEM_SIZE_P + CFG.THREADS_PER_CTA - 1) // CFG.THREADS_PER_CTA):
+            sf_off = tidx + cutlass.Int32(sf_i * CFG.THREADS_PER_CTA)
+            if sf_off < cutlass.Int32(SF_SMEM_SIZE_P):
+                sP_SF_raw.subview(sf_off).store(cutlass.Int8(SF_CONST_VALUE))
 
     nvvm.fence_mbarrier_init()
     nvvm.barrier_cta_sync()
@@ -1878,13 +1884,14 @@ def _mma_warp_group(
             )
 
     def _utccp_bmm2_sf(tmem_sf_p, tmem_sf_v, smem_desc_p, smem_desc_v):
-        nvvm.tcgen05_cp(
-            nvvm.Tcgen05CpShape.SHAPE_32X128B,
-            tmem_sf_p,
-            smem_desc_p,
-            group=CTA_GROUP_KIND,
-            multicast=nvvm.Tcgen05CpMulticast.WARPX4,
-        )
+        if cutlass.const_expr(not DYNAMIC_SF_P):
+            nvvm.tcgen05_cp(
+                nvvm.Tcgen05CpShape.SHAPE_32X128B,
+                tmem_sf_p,
+                smem_desc_p,
+                group=CTA_GROUP_KIND,
+                multicast=nvvm.Tcgen05CpMulticast.WARPX4,
+            )
         for sf_n in cutlass.range_constexpr(SF_NUM_BLOCKS_V):
             nvvm.tcgen05_cp(
                 nvvm.Tcgen05CpShape.SHAPE_32X128B,
@@ -1895,13 +1902,14 @@ def _mma_warp_group(
             )
 
     def _utccp_bmm2_p_sf(tmem_sf_p, smem_desc_p):
-        nvvm.tcgen05_cp(
-            nvvm.Tcgen05CpShape.SHAPE_32X128B,
-            tmem_sf_p,
-            smem_desc_p,
-            group=CTA_GROUP_KIND,
-            multicast=nvvm.Tcgen05CpMulticast.WARPX4,
-        )
+        if cutlass.const_expr(not DYNAMIC_SF_P):
+            nvvm.tcgen05_cp(
+                nvvm.Tcgen05CpShape.SHAPE_32X128B,
+                tmem_sf_p,
+                smem_desc_p,
+                group=CTA_GROUP_KIND,
+                multicast=nvvm.Tcgen05CpMulticast.WARPX4,
+            )
 
     def _utccp_bmm2_v_sf(tmem_sf_v, smem_desc_v):
         for sf_n in cutlass.range_constexpr(SF_NUM_BLOCKS_V):
@@ -2437,7 +2445,15 @@ def _softmax_warp_group(
                     reg_S_half = reg_S_full[0:CHUNK]
 
                     exchange_base = parity_rt * cutlass.Int32(2 * CFG.TILE_M)
-                    softmax_exchange.subview(exchange_base + cutlass.Int32(CFG.TILE_M) + tid_in_wg).store(total_max_safe)
+                    if cutlass.const_expr(DYNAMIC_SF_P):
+                        p_exp_offset, sf_p_exp_byte = mxfp8_p_dynamic_shift(current_max, total_max, total_max_safe)
+                        p_scale = mxfp8_scale_from_e8m0(sf_p_exp_byte)
+                        softmax_exchange.subview(exchange_base + cutlass.Int32(CFG.TILE_M) + tid_in_wg).store(p_exp_offset)
+                        if cutlass.const_expr(CFG.SOFTMAX_WARPGROUPS == 2):
+                            softmax_exchange.subview(cutlass.Int32(4 * CFG.TILE_M) + parity_rt * cutlass.Int32(CFG.TILE_M) + tid_in_wg).store(alpha * p_scale)
+                    else:
+                        p_exp_offset = total_max_safe
+                        softmax_exchange.subview(exchange_base + cutlass.Int32(CFG.TILE_M) + tid_in_wg).store(total_max_safe)
                 else:
                     reg_S_half = RegTile(
                         nvvm.tcgen05_ld(
@@ -2457,17 +2473,23 @@ def _softmax_warp_group(
                     nvvm.barrier_cta_sync(barrier_id=8, thread_count=256)
                 if cutlass.const_expr(softmax_half == 1):
                     exchange_base = parity_rt * cutlass.Int32(2 * CFG.TILE_M)
-                    new_total_max_safe = softmax_exchange.subview(exchange_base + cutlass.Int32(CFG.TILE_M) + tid_in_wg).load()
-                    alpha = cute.math.exp2(
-                        cute.math.min(total_max_safe - new_total_max_safe, cutlass.Float32(0.0)),
-                        fastmath=True,
-                    )
-                    total_max_safe = new_total_max_safe
+                    if cutlass.const_expr(DYNAMIC_SF_P):
+                        p_exp_offset = softmax_exchange.subview(exchange_base + cutlass.Int32(CFG.TILE_M) + tid_in_wg).load()
+                        alpha_packed = softmax_exchange.subview(cutlass.Int32(4 * CFG.TILE_M) + parity_rt * cutlass.Int32(CFG.TILE_M) + tid_in_wg).load()
+                        alpha, p_scale = mxfp8_unpack_alpha_pscale(alpha_packed)
+                    else:
+                        new_total_max_safe = softmax_exchange.subview(exchange_base + cutlass.Int32(CFG.TILE_M) + tid_in_wg).load()
+                        alpha = cute.math.exp2(
+                            cute.math.min(total_max_safe - new_total_max_safe, cutlass.Float32(0.0)),
+                            fastmath=True,
+                        )
+                        total_max_safe = new_total_max_safe
+                        p_exp_offset = total_max_safe
 
                 if cutlass.const_expr(softmax_half == 0):
                     if cutlass.const_expr(CFG.FUSED_CORR_SPLIT_P):
                         exchange_base = parity_rt * cutlass.Int32(2 * CFG.TILE_M)
-                        softmax_exchange.subview(exchange_base + tid_in_wg).store(alpha)
+                        softmax_exchange.subview(exchange_base + tid_in_wg).store(alpha * p_scale if cutlass.const_expr(DYNAMIC_SF_P) else alpha)
                     elif cutlass.const_expr(_E5_STYLE_KV_PIPELINE):
                         exchange_base = parity_rt * cutlass.Int32(2 * CFG.TILE_M)
                         softmax_exchange.subview(exchange_base + tid_in_wg).store(alpha)
@@ -2478,9 +2500,9 @@ def _softmax_warp_group(
                     bars.mb_stat_full.arrive()
 
                 if cutlass.const_expr(softmax_half == 0):
-                    reg_S_half = reg_S_half * scale_log2 - total_max_safe
+                    reg_S_half = reg_S_half * scale_log2 - p_exp_offset
                 else:
-                    reg_S_half = reg_S_half - total_max_safe
+                    reg_S_half = reg_S_half - p_exp_offset
                 chunk_P_a = _exp2_chunk0a_mixed(
                     reg_S_half[0:P_SUBCHUNK].vec,
                     False,
@@ -2499,6 +2521,8 @@ def _softmax_warp_group(
                     ),
                     chunk_P_a.to(STORAGE_DTYPE),
                 )
+                if cutlass.const_expr(DYNAMIC_SF_P and softmax_half == 0):
+                    mxfp8_store_tmem_sf_p(s_addr_base + cutlass.Int32(LAYOUT.SF_AFTER_P_OFFSET), sf_p_exp_byte)
                 chunk_P_b = _exp2_chunk1b_mixed(
                     reg_S_half[P_SUBCHUNK:CHUNK].vec,
                     dense=True,
@@ -2516,6 +2540,8 @@ def _softmax_warp_group(
                 nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.STORE)
                 bars.mb_bmm2_ready[parity_rt * cutlass.Int32(N_CHUNKS) + cutlass.Int32(softmax_half)].arrive(leader_cta_id=leader_cta_id, cta_group=CFG.CTA_MMA)
 
+                if cutlass.const_expr(DYNAMIC_SF_P):
+                    new_p_sum_pair = new_p_sum_pair * cutlass.Vector.from_elements((p_scale, p_scale), cutlass.Float32)
                 alpha_pair = cutlass.Vector.from_elements((alpha, alpha), cutlass.Float32)
                 total_sum = total_sum * alpha_pair + new_p_sum_pair
 
@@ -2604,15 +2630,20 @@ def _softmax_warp_group(
                 new_total_max_safe = _p_cast_offset(row_max_for_exp2(total_max))
                 alpha = cute.math.exp2(cute.math.min(total_max_safe - new_total_max_safe, cutlass.Float32(0.0)), fastmath=True)
                 total_max_safe = new_total_max_safe
+                if cutlass.const_expr(DYNAMIC_SF_P):
+                    p_exp_offset, sf_p_exp_byte = mxfp8_p_dynamic_shift(current_max, total_max, total_max_safe)
+                    p_scale = mxfp8_scale_from_e8m0(sf_p_exp_byte)
+                else:
+                    p_exp_offset = total_max_safe
                 if cutlass.const_expr(CFG.FUSED_CORR_SPLIT_P):
                     exchange_base = parity_rt * cutlass.Int32(2 * CFG.TILE_M)
-                    softmax_exchange.subview(exchange_base + tid_in_wg).store(alpha)
-                    softmax_exchange.subview(exchange_base + cutlass.Int32(CFG.TILE_M) + tid_in_wg).store(total_max_safe)
+                    softmax_exchange.subview(exchange_base + tid_in_wg).store(alpha * p_scale if cutlass.const_expr(DYNAMIC_SF_P) else alpha)
+                    softmax_exchange.subview(exchange_base + cutlass.Int32(CFG.TILE_M) + tid_in_wg).store(p_exp_offset)
                 else:
                     exchange_base = parity_rt * cutlass.Int32(CFG.TILE_M)
                     softmax_exchange.subview(exchange_base + tid_in_wg).store(alpha)
                 bars.mb_stat_full.arrive()
-                reg_S = reg_S * scale_log2 - total_max_safe
+                reg_S = reg_S * scale_log2 - p_exp_offset
 
                 zero_p_storage = cutlass.Vector.from_elements(
                     tuple(STORAGE_DTYPE(0.0) for _ in range(P_SUBCHUNK)),
@@ -2632,6 +2663,8 @@ def _softmax_warp_group(
                     bars.mb_stat_empty.wait(stat_empty_phase)
                     stat_empty_phase = stat_empty_phase ^ cutlass.Int32(1)
                 nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(p_addr_base, cutlass.Float32), chunk_P_0a_storage)
+                if cutlass.const_expr(DYNAMIC_SF_P):
+                    mxfp8_store_tmem_sf_p(s_addr_base + cutlass.Int32(LAYOUT.SF_AFTER_P_OFFSET), sf_p_exp_byte)
                 chunk_P_0b_storage = zero_p_storage
                 if cutlass.const_expr(not _SWA_DENSE_EXACT_MASK) or swa_row_quadrant <= cutlass.Int32(1):
                     chunk_P_0b = cute.math.exp2(reg_S[P_SUBCHUNK:CHUNK].vec, fastmath=True)
@@ -2671,6 +2704,8 @@ def _softmax_warp_group(
                 new_p_sum_pair = hoisted_sum
                 if cutlass.const_expr(N_CHUNKS == 2 and not CFG.FUSED_CORR_SPLIT_P):
                     new_p_sum_pair = new_p_sum_pair + deferred_sum_1
+                if cutlass.const_expr(DYNAMIC_SF_P):
+                    new_p_sum_pair = new_p_sum_pair * cutlass.Vector.from_elements((p_scale, p_scale), cutlass.Float32)
                 alpha_pair = cutlass.Vector.from_elements((alpha, alpha), cutlass.Float32)
                 total_sum = total_sum * alpha_pair + new_p_sum_pair
                 if cutlass.const_expr(not CFG.FUSED_CORR_SPLIT_P):
@@ -2721,15 +2756,20 @@ def _softmax_warp_group(
                 new_total_max_safe = _p_cast_offset(total_max)
                 alpha = cute.math.exp2(cute.math.min(total_max_safe - new_total_max_safe, cutlass.Float32(0.0)), fastmath=True)
                 total_max_safe = new_total_max_safe
+                if cutlass.const_expr(DYNAMIC_SF_P):
+                    p_exp_offset, sf_p_exp_byte = mxfp8_p_dynamic_shift(current_max, total_max, total_max_safe)
+                    p_scale = mxfp8_scale_from_e8m0(sf_p_exp_byte)
+                else:
+                    p_exp_offset = total_max_safe
                 if cutlass.const_expr(CFG.FUSED_CORR_SPLIT_P):
                     exchange_base = parity_rt * cutlass.Int32(2 * CFG.TILE_M)
-                    softmax_exchange.subview(exchange_base + tid_in_wg).store(alpha)
-                    softmax_exchange.subview(exchange_base + cutlass.Int32(CFG.TILE_M) + tid_in_wg).store(total_max_safe)
+                    softmax_exchange.subview(exchange_base + tid_in_wg).store(alpha * p_scale if cutlass.const_expr(DYNAMIC_SF_P) else alpha)
+                    softmax_exchange.subview(exchange_base + cutlass.Int32(CFG.TILE_M) + tid_in_wg).store(p_exp_offset)
                 else:
                     exchange_base = parity_rt * cutlass.Int32(CFG.TILE_M)
                     softmax_exchange.subview(exchange_base + tid_in_wg).store(alpha)
                 bars.mb_stat_full.arrive()
-                reg_S = reg_S * scale_log2 - total_max_safe
+                reg_S = reg_S * scale_log2 - p_exp_offset
 
                 chunk_P_0a = _exp2_chunk0a_mixed(reg_S[0:P_SUBCHUNK].vec, False)
                 if cutlass.const_expr(not _E5_STYLE_SOFTMAX):
@@ -2739,6 +2779,8 @@ def _softmax_warp_group(
                     bars.mb_stat_empty.wait(stat_empty_phase)
                     stat_empty_phase = stat_empty_phase ^ cutlass.Int32(1)
                 nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(p_addr_base, cutlass.Float32), chunk_P_0a.to(STORAGE_DTYPE))
+                if cutlass.const_expr(DYNAMIC_SF_P):
+                    mxfp8_store_tmem_sf_p(s_addr_base + cutlass.Int32(LAYOUT.SF_AFTER_P_OFFSET), sf_p_exp_byte)
                 if cutlass.const_expr(_E5_STYLE_SOFTMAX):
                     hoisted_sum = row_reduction_pair(chunk_P_0a)
                 if cutlass.const_expr(not _E5_STYLE_SOFTMAX):
@@ -2782,6 +2824,8 @@ def _softmax_warp_group(
                 new_p_sum_pair = hoisted_sum
                 if cutlass.const_expr(N_CHUNKS == 2 and not CFG.FUSED_CORR_SPLIT_P):
                     new_p_sum_pair = new_p_sum_pair + deferred_sum_1
+                if cutlass.const_expr(DYNAMIC_SF_P):
+                    new_p_sum_pair = new_p_sum_pair * cutlass.Vector.from_elements((p_scale, p_scale), cutlass.Float32)
                 alpha_pair = cutlass.Vector.from_elements((alpha, alpha), cutlass.Float32)
                 total_sum = total_sum * alpha_pair + new_p_sum_pair
                 if cutlass.const_expr(not CFG.FUSED_CORR_SPLIT_P):
@@ -2874,15 +2918,20 @@ def _softmax_warp_group(
                         prior_empty = (total_sum[0] + total_sum[1]) == cutlass.Float32(0.0)
                         alpha = cutlass.Float32(arith.select(prior_empty.ir_value(), cutlass.Float32(1.0).ir_value(), alpha.ir_value()))
                     total_max_safe = new_total_max_safe
+                    if cutlass.const_expr(DYNAMIC_SF_P):
+                        p_exp_offset, sf_p_exp_byte = mxfp8_p_dynamic_shift(current_max, total_max, total_max_safe)
+                        p_scale = mxfp8_scale_from_e8m0(sf_p_exp_byte)
+                    else:
+                        p_exp_offset = total_max_safe
                     if cutlass.const_expr(CFG.FUSED_CORR_SPLIT_P):
                         exchange_base = parity_rt * cutlass.Int32(2 * CFG.TILE_M)
-                        softmax_exchange.subview(exchange_base + tid_in_wg).store(alpha)
-                        softmax_exchange.subview(exchange_base + cutlass.Int32(CFG.TILE_M) + tid_in_wg).store(total_max_safe)
+                        softmax_exchange.subview(exchange_base + tid_in_wg).store(alpha * p_scale if cutlass.const_expr(DYNAMIC_SF_P) else alpha)
+                        softmax_exchange.subview(exchange_base + cutlass.Int32(CFG.TILE_M) + tid_in_wg).store(p_exp_offset)
                     else:
                         exchange_base = parity_rt * cutlass.Int32(CFG.TILE_M)
                         softmax_exchange.subview(exchange_base + tid_in_wg).store(alpha)
                     bars.mb_stat_full.arrive()
-                    reg_S = reg_S * scale_log2 - total_max_safe
+                    reg_S = reg_S * scale_log2 - p_exp_offset
 
                     zero_p_storage = cutlass.Vector.from_elements(
                         tuple(STORAGE_DTYPE(0.0) for _ in range(P_SUBCHUNK)),
@@ -2898,6 +2947,8 @@ def _softmax_warp_group(
                         bars.mb_stat_empty.wait(stat_empty_phase)
                         stat_empty_phase = stat_empty_phase ^ cutlass.Int32(1)
                     nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(p_addr_base, cutlass.Float32), chunk_P_0a.to(STORAGE_DTYPE))
+                    if cutlass.const_expr(DYNAMIC_SF_P):
+                        mxfp8_store_tmem_sf_p(s_addr_base + cutlass.Int32(LAYOUT.SF_AFTER_P_OFFSET), sf_p_exp_byte)
                     chunk_P_0b_storage = zero_p_storage
                     if cutlass.const_expr(not _SWA_DENSE_EXACT_MASK) or swa_row_quadrant >= cutlass.Int32(1):
                         chunk_P_0b = cute.math.exp2(reg_S[P_SUBCHUNK:CHUNK].vec, fastmath=True)
@@ -2940,6 +2991,8 @@ def _softmax_warp_group(
                     new_p_sum_pair = hoisted_sum
                     if cutlass.const_expr(N_CHUNKS == 2 and not CFG.FUSED_CORR_SPLIT_P):
                         new_p_sum_pair = new_p_sum_pair + deferred_sum_1
+                    if cutlass.const_expr(DYNAMIC_SF_P):
+                        new_p_sum_pair = new_p_sum_pair * cutlass.Vector.from_elements((p_scale, p_scale), cutlass.Float32)
                     alpha_pair = cutlass.Vector.from_elements((alpha, alpha), cutlass.Float32)
                     total_sum = total_sum * alpha_pair + new_p_sum_pair
                     if cutlass.const_expr(not CFG.FUSED_CORR_SPLIT_P):
@@ -2948,6 +3001,10 @@ def _softmax_warp_group(
 
         total_sum_scalar = total_sum[0] + total_sum[1]
         if cutlass.const_expr(CFG.SOFTMAX_WARPGROUPS == 2):
+            if cutlass.const_expr(DYNAMIC_SF_P and not CFG.FUSED_CORR_SPLIT_P):
+                nvvm.barrier_cta_sync(barrier_id=8, thread_count=256)
+            if cutlass.const_expr(DYNAMIC_SF_P and CFG.FUSED_CORR_SPLIT_P and softmax_half == 0):
+                softmax_exchange.subview(tid_in_wg).store(total_max_safe)
             tail_idx = cutlass.Int32(4 * CFG.TILE_M + softmax_half * CFG.TILE_M) + tid_in_wg
             peer_tail_idx = cutlass.Int32(4 * CFG.TILE_M + (1 - softmax_half) * CFG.TILE_M) + tid_in_wg
             softmax_exchange.subview(tail_idx).store(total_sum_scalar)
@@ -3268,7 +3325,11 @@ def _correction_warp_group(
 
         bars_arg.mb_stat_full.wait(stat_phase)
         exchange_base = parity_cur_rt * cutlass.Int32(2 * CFG.TILE_M)
-        alpha = exchange_arg.subview(exchange_base + tid_in_wg_arg).load()
+        if cutlass.const_expr(DYNAMIC_SF_P):
+            alpha_packed = exchange_arg.subview(exchange_base + tid_in_wg_arg).load()
+            alpha, p_scale = mxfp8_unpack_alpha_pscale(alpha_packed)
+        else:
+            alpha = exchange_arg.subview(exchange_base + tid_in_wg_arg).load()
         total_max_safe = exchange_arg.subview(exchange_base + cutlass.Int32(CFG.TILE_M) + tid_in_wg_arg).load()
         bars_arg.mb_stat_empty.arrive()
         stat_phase = stat_phase ^ cutlass.Int32(1)
@@ -3335,6 +3396,8 @@ def _correction_warp_group(
             leader_cta_id=leader_cta_id_arg,
             cta_group=CFG.CTA_MMA,
         )
+        if cutlass.const_expr(DYNAMIC_SF_P):
+            new_p_sum_pair = new_p_sum_pair * cutlass.Vector.from_elements((p_scale, p_scale), cutlass.Float32)
         alpha_pair = cutlass.Vector.from_elements((alpha, alpha), cutlass.Float32)
         total_sum_pair = total_sum_pair * alpha_pair + new_p_sum_pair
         return total_max_safe, total_sum_pair, bmm1_phase_pair, bmm2_phase_pair, stat_phase
@@ -3482,6 +3545,8 @@ def _correction_warp_group(
             peer_tail_idx = cutlass.Int32(4 * CFG.TILE_M) + tid_in_wg
             softmax_exchange.subview(tail_idx).store(fused_sum_scalar)
             nvvm.barrier_cta_sync(barrier_id=8, thread_count=256)
+            if cutlass.const_expr(DYNAMIC_SF_P):
+                total_max_scaled = softmax_exchange.subview(tid_in_wg).load()
             total_sum = fused_sum_scalar + softmax_exchange.subview(peer_tail_idx).load()
             nvvm.barrier_cta_sync(barrier_id=8, thread_count=256)
         else:

@@ -7,6 +7,7 @@ from cudnn.frost.tile_dsl.thd import THD_WORK_PREFIX_OFF, THD_WORK_META_WORDS, T
 import cutlass
 import cutlass.cute as cute
 from cutlass.base_dsl.typing import Pointer
+from cutlass.cute.arch.nvvm_wrappers import inline_ptx
 from cutlass.experimental import primitives as nvvm
 from cutlass._mlir.dialects import arith
 
@@ -608,6 +609,75 @@ def running_max_step_finite_sentinel(raw_max, current_max, total_max, neg_inf, r
     if cutlass.const_expr(masked):
         exp_shift = cutlass.Float32(arith.select(tile_dead.ir_value(), cutlass.Float32(0.0).ir_value(), total_max.ir_value()))
     return total_max, alpha, exp_shift
+
+
+@cute.jit
+def mxfp8_p_dynamic_shift(current_max: cutlass.Float32, total_max: cutlass.Float32, base_offset: cutlass.Float32):
+    """Per-row dynamic UE8M0 P block-scale shift for MXFP8 online softmax.
+
+    When lazy rescaling skips updating ``total_max`` (``0 < current_max - total_max <= RESCALE_THRESHOLD``),
+    returns ``(p_exp_offset, exp_byte)`` where ``k = min(ceil(max(current_max - total_max, 0)), 120)``,
+    ``p_exp_offset = base_offset + float(k)`` keeps ``2**(s - p_exp_offset) <= 2**P_CAST_LOG2_SCALE``
+    below E4M3 saturation, and ``exp_byte = 127 + k`` is the UE8M0 scale exponent ``2**k`` for ``tmem_SF_P``
+    and ``total_sum``. Non-finite / NaN differences (e.g. ``-inf - (-inf)`` on a dead tile) take ``k = 0``
+    via the ordered ``setp.gt.f32`` guard. Emits scalar FP32/integer ops only (0 ``MUFU.EX2``).
+    """
+    return inline_ptx(
+        "{\n\t"
+        ".reg .pred p;\n\t"
+        ".reg .f32 d, kf;\n\t"
+        ".reg .u32 ki;\n\t"
+        "sub.f32 d, {$r0}, {$r1};\n\t"
+        "setp.gt.f32 p, d, 0f00000000;\n\t"
+        "selp.f32 d, d, 0f00000000, p;\n\t"
+        "cvt.rpi.f32.f32 kf, d;\n\t"
+        "cvt.rzi.u32.f32 ki, kf;\n\t"
+        "min.u32 ki, ki, 120;\n\t"
+        "add.u32 {$w1}, ki, 127;\n\t"
+        "add.f32 {$w0}, {$r2}, kf;\n\t"
+        "}",
+        write_only_types=[cutlass.Float32, cutlass.Int32],
+        read_only_args=[current_max, total_max, base_offset],
+    )
+
+
+@cute.jit
+def mxfp8_store_tmem_sf_p(tmem_sf_p_base: cutlass.Int32, exp_byte: cutlass.Int32):
+    """Write a row's UE8M0 P scale byte (replicated across the 4 K-blocks) into this warp's TMEM SF quadrant."""
+    warp_q = cute.arch.make_warp_uniform(cute.arch.warp_idx()) & cutlass.Int32(3)
+    sf_word = inline_ptx(
+        "prmt.b32 {$w0}, {$r0}, 0, 0x0000;",
+        write_only_types=[cutlass.Int32],
+        read_only_args=[exp_byte],
+    )
+    nvvm.tcgen05_st(
+        "32x32b",
+        nvvm.make_tmem_ptr(tmem_sf_p_base + warp_q, cutlass.Int32),
+        cutlass.Vector.from_elements((sf_word,), cutlass.Int32),
+    )
+
+
+@cute.jit
+def mxfp8_scale_from_e8m0(exp_byte: cutlass.Int32) -> cutlass.Float32:
+    """Exact ``2**(exp_byte - 127)`` as FP32 for ``exp_byte`` in ``[1, 254]``."""
+    return (exp_byte << cutlass.Int32(23)).bitcast(cutlass.Float32)
+
+
+@cute.jit
+def mxfp8_unpack_alpha_pscale(packed: cutlass.Float32):
+    """Unpack ``alpha * p_scale`` (since ``alpha < 1`` and ``p_scale > 1`` are mutually exclusive)."""
+    one = cutlass.Float32(1.0)
+    return cute.math.min(packed, one), cute.math.max(packed, one)
+
+
+@cute.jit
+def mxfp8_e8m0_from_packed_alpha(packed: cutlass.Float32) -> cutlass.Int32:
+    """Recover the UE8M0 exponent byte (127 + k) from ``alpha * p_scale`` without keeping a second live register."""
+    return inline_ptx(
+        "{\n\t" ".reg .f32 ps;\n\t" ".reg .b32 bits;\n\t" "max.f32 ps, {$r0}, 0f3F800000;\n\t" "mov.b32 bits, ps;\n\t" "shr.u32 {$w0}, bits, 23;\n\t" "}",
+        write_only_types=[cutlass.Int32],
+        read_only_args=[packed],
+    )
 
 
 def assert_tile_n_supported(CFG):

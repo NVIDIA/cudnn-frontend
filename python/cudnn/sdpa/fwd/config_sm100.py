@@ -852,7 +852,7 @@ def _make_cfg_d256(params: TemplateParams, *, mxfp8: bool) -> Tuple[CfgD256, Tma
         K_SWZ_BYTES=q_swz_bytes(256, b),
         V_SWZ_BYTES=v_swz_bytes(256, 1 if fp8 else 2, b),
         O_SWZ_BYTES=o_swz_bytes(256, b_o),
-        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv),
+        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv, dynamic_sf_p=mxfp8),
         TILE_K_HW_BMM1=32 if fp8 else tile_k_hw(params.dtype_qkv),
         TILE_K_HW_BMM2=32 if fp8 else tile_k_hw(params.dtype_qkv),
         STAGES_KV=2,
