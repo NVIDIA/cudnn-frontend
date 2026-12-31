@@ -27,14 +27,14 @@ Forward only; MXFP8 backward kernels are unchanged, and `pygraph.sdpa_mxfp8` dec
 | --- | --- | --- | --- |
 | NVIDIA H20G / B300 (cc 10.3, 148 SMs) | cuDNN 9.30.0, Torch 2.12.1+cu130, CUDA 13.0, CuTe DSL 4.9.0 | `pytest -m L0 -n 8 sdpa/frost/test_sdpa_fwd_mxfp8_sm100.py` | 352 passed, 25 skipped (goldens without a record for this runtime and SM107-only cases) |
 | same | same | `pytest -m L0 sdpa/frost/test_frost_no_spill_host_only.py -k "sm100 or sm103"` | 22 passed (`sm_100a` and `sm_103a` zero-spill cubin audit) |
-| same | same | `pytest -m L0 sdpa/frost/test_sdpa_fwd_fp8_peaked_row.py` (initial shift-4 D128..D512 run) | 18 passed |
+| same | same | `pytest -m L0 sdpa/frost/test_sdpa_fwd_fp8_peaked_row.py` (2026-12-28 initial shift-4 D128..D512 run) | 18 passed |
+| NVIDIA H20G / B300 (cc 10.3, 148 SMs) | cuDNN 9.20.0 (backend 92000), Torch 2.12.1+cu130, CUDA 13.0, CuTe DSL 4.9.0 (2026-12-31) | `CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" pytest -n 0 -v -rs -m L0 sdpa/frost/test_sdpa_fwd_fp8_peaked_row.py` | 61 passed (11 peaked-row tail-mass + 40 stepped-max `D64..D512` `k in {1, 2, 3, 4}` incl. `D512` second slice + 10 stepped-max raw-byte replay cases) |
 
-- **Unverified / not run locally:** runtime execution of the expanded `D64` + intermediate shifts `k in {1, 2, 3}` + `D512`
-  second-slice + `test_mxfp8_peaked_row_stepped_max_repeatability` raw-byte replay cases (added after the SM103 session;
-  pending GPU CI on SM100 and SM103); SM100 (cc 10.0) runtime execution on the updated rounding path; general batch invariance
-  (unsupported by contract on `sdpa_mxfp8`); `d512_mxfp8_retained_p` multi-tile shifts (unreachable by contract: single 128-key
-  window `window_left=128` only); block-scaled `O` (`sf_o` E2M1/E4M3) stepped-row replay; SM107 MXFP8 (unchanged, retains static
-  `0.75`-bit threshold); no golden hashes changed or recorded.
+- **Unverified / not run locally:** SM100 (cc 10.0) runtime execution on the updated rounding path (including the expanded `D64`,
+  intermediate shifts `k in {1, 2, 3}`, `D512` second-slice, and `test_mxfp8_peaked_row_stepped_max_repeatability` raw-byte replay
+  cases); general batch invariance (unsupported by contract on `sdpa_mxfp8`); `d512_mxfp8_retained_p` multi-tile shifts
+  (unreachable by contract: single 128-key window `window_left=128` only); block-scaled `O` (`sf_o` E2M1/E4M3) stepped-row replay;
+  SM107 MXFP8 (unchanged, retains static `0.75`-bit threshold); no golden hashes changed or recorded.
 
 ### GDP window calls on rows of the long size (2026-12-28 PT)
 
