@@ -91,7 +91,9 @@ def explicit_geometry(implementation, knobs, *, facts=None):
     if implementation == SWAP_AB and facts is not None and padded_shape(facts) == (128, 128):
         group = facts.h_q // facts.h_kv if knobs is not None and knobs.pack_gqa and facts.h_kv else 1
         tile = default if knobs is None or knobs.tile_m is None else knobs.tile_m
-        return D256Geometry(implementation, tile, head_dim=128, live_columns=swap_ab.d128_live_columns(facts.s_q, group, facts.device_cc) or 8, early_q=True)
+        # The swap-AB tile is already selected: on a D128_LIVE16_FUSED_CCS part it runs its 9-16 rows in sixteen columns too.
+        live = swap_ab.d128_live_columns(facts.s_q, group, facts.device_cc, live16=True) or 8
+        return D256Geometry(implementation, tile, head_dim=128, live_columns=live, early_q=True)
     return D256Geometry(implementation, default if knobs is None or knobs.tile_m is None else knobs.tile_m)
 
 

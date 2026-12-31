@@ -18,7 +18,7 @@ LEGACY_ROW = "sdpa_fwd_prefill_sm100"
 # unit's chunks form one thread-block cluster and reduce with the separate pass's lean group, which holds 8 splits.
 CLUSTER_REDUCE_SPLITS = (2, 8)
 # The compute capabilities the form has run on. Another part of the line stays declined until a device run exists for it.
-CLUSTER_REDUCE_VERIFIED_CCS = ((10, 0),)
+CLUSTER_REDUCE_VERIFIED_CCS = ((10, 0), (10, 3))
 
 
 def cluster_reduce_decline(
@@ -31,7 +31,7 @@ def cluster_reduce_decline(
     in the Q/K/V half type.  A graph outside it keeps its two-launch and unsplit plans; only the request is declined."""
     lo, hi = CLUSTER_REDUCE_SPLITS
     if tuple(device_cc) not in CLUSTER_REDUCE_VERIFIED_CCS:
-        return "CLUSTER_K_REDUCE=1 on the D128 single-Q tile is verified on compute capability 10.0 only; it is unverified on this device"
+        return "CLUSTER_K_REDUCE=1 on the D128 single-Q tile is verified on compute capability 10.0 and 10.3 only; it is unverified on this device"
     if d_flavor != 128:
         return "CLUSTER_K_REDUCE=1 is implemented on the D128 flavor of the single-Q tile"
     if not lo <= split_kv <= hi:
