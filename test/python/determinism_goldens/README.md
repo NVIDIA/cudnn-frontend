@@ -16,8 +16,9 @@ cells skip there (the D256 form is declined on 10.3).
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
 | GB300 (SM103, 152 SMs, 1400 W) | cuDNN 9.30.0.39, CUDA 13.0 (PyTorch 2.14.1), CuTe DSL 4.8.0, Python 3.12 | `pytest -k TestClusterReduce sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py` | 22 passed, 71 skipped (D256 and the other tiles' cells) |
+| B300 (SM103, 148 SMs, 1100 W) | cuDNN 9.30.0.39, CUDA 13.0 (PyTorch 2.14.1), CuTe DSL 4.8.0, Python 3.12 | `pytest -k TestClusterReduce sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py` | 22 passed, 71 skipped (D256 and the other tiles' cells) |
 
-Not covered: SM103 SM counts other than 152 (the heuristics do not apply the form there; B300 unmeasured), golden
+Not covered: SM103 SM counts other than 148 and 152 (the heuristics do not apply the form there), golden
 records for the D128 forms, and equality across split counts or with the unsplit plan (not expected).
 
 ### SM100 / SM103 / SM107 paged D256 FP8 swap-AB decode (2026-12-29 PT)
