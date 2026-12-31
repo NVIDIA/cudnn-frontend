@@ -79,6 +79,10 @@ def execution_routes(graph):
         from .grouped_lowering import lower_gather_state
 
         chain, binding = lower_gather_state(state)
+        if _graph_shapes_fixed(graph):
+            reason = _fused_operand_pitch_reject(chain, binding)
+            if reason is not None:
+                raise NotImplementedError(reason)
     except (NotImplementedError, ValueError):
         # Storage projections can decline a mathematically valid gather. The
         # unmodified snapshot below remains available to the materializer.
@@ -149,6 +153,57 @@ def execution_routes(graph):
             raise NotImplementedError("materialized gather graph has no observable output")
         chain, binding = None, GemmBinding()
     yield ExecutionRoute(chain, binding, tuple(stages))
+
+
+def _fused_operand_pitch_reject(chain, binding) -> str | None:
+    """Reject a fused gather route whose projected operand pitch the template cannot bind.
+
+    The grouped gather templates declare every non-unit operand stride as a
+    16-byte multiple (``_sym_operand_strides`` in the SM100/SM120 templates).
+    A pitch that breaks this rule passes graph validation and plan building,
+    then fails inside the TVM FFI call on a ``problem_size`` field. Check the
+    projected declared layouts during preparation so the fused route declines
+    and the materialized route can serve the graph.
+    """
+    from .fusion_ir import MoeSwapAbSpec
+
+    if isinstance(chain.moe, MoeSwapAbSpec):
+        return None
+    views = {id(t): view for t, view in binding.operand_views}
+
+    def projected(tensor, transposed):
+        view = views.get(id(tensor))
+        if view is not None:
+            dim, stride = view.target_shape, view.target_stride
+        else:
+            dim = tuple(int(d) for d in tensor.get_dim())
+            stride = tuple(int(s) for s in tensor.get_stride())
+        if transposed and len(dim) >= 2:
+            dim = (*dim[:-2], dim[-1], dim[-2])
+            stride = (*stride[:-2], stride[-1], stride[-2])
+        return dim, stride
+
+    # Kernel order is (M|N, K, L): the token projection is [1, rows, K] and the
+    # weight projection is [E, K, N], then both are permuted for the launch.
+    roles = (
+        ("A", binding.a_operands, binding.a_transposed, chain.matmul.a_major, chain.matmul.a_dtype, (1, 2, 0)),
+        ("B", binding.b_operands, binding.b_transposed, chain.matmul.b_major, chain.matmul.b_dtype, (2, 1, 0)),
+    )
+    for role, tensors, flags, major, dtype, order in roles:
+        unit = 0 if major in ("m", "n") else 1
+        for i, tensor in enumerate(tensors):
+            dim, stride = projected(tensor, bool(flags and flags[i]))
+            if len(stride) != 3:
+                return f"fused indirect row loader requires rank-3 {role} operand[{i}], got dim={dim}"
+            kernel_stride = tuple(stride[axis] for axis in order)
+            for mode, value in enumerate(kernel_stride):
+                if mode != unit and (value * DTYPE_BYTES[dtype]) % 16:
+                    name = ("M" if role == "A" else "N") if mode == 0 else ("K" if mode == 1 else "L")
+                    return (
+                        f"fused indirect row loader cannot bind {role} operand[{i}] {name} stride {value}: "
+                        f"the {dtype} template requires non-unit operand strides to be 16-byte aligned"
+                    )
+    return None
 
 
 def available_routes(graph):

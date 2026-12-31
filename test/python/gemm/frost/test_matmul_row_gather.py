@@ -158,6 +158,82 @@ def test_frost_row_gather_declines_unsupported(case, reason):
         _lowered_graph(g)
 
 
+def _row_pitch_graph(*, a_pitch, b_pitch, rows=128, k=128, n=128):
+    """``matmul(gather(source, indices), weight)`` with padded row pitches."""
+    graph = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    source = graph.tensor(dim=[rows, k], stride=[a_pitch, 1], data_type=cudnn.data_type.BFLOAT16, name="source")
+    indices = graph.tensor(dim=[rows], stride=[1], data_type=cudnn.data_type.INT32, name="indices")
+    weight = graph.tensor(dim=[k, n], stride=[b_pitch, 1], data_type=cudnn.data_type.BFLOAT16, name="weight")
+    gathered = graph.gather(source, indices, axis=0, name="selected")
+    out = graph.matmul(gathered, weight, name="out").set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
+    for node in graph.nodes:
+        node.infer_properties(graph.context)
+    return graph, source, indices, weight, out
+
+
+@pytest.mark.parametrize(
+    "a_pitch,b_pitch,fused",
+    [(136, 128, True), (129, 128, False), (136, 129, False)],
+)
+def test_frost_fused_gather_requires_16b_operand_pitches(a_pitch, b_pitch, fused):
+    """A pitch the grouped template cannot bind declines before plan building."""
+    from cudnn.gemm.frost.gather_execution import available_routes
+
+    graph, *_ = _row_pitch_graph(a_pitch=a_pitch, b_pitch=b_pitch)
+    routes = available_routes(graph)
+    if fused:
+        assert [len(route.gathers) for route in routes] == [0, 1]
+        assert routes[0].chain.has_moe
+        from cudnn.gemm.frost.gather_execution import _fused_operand_pitch_reject
+        from cudnn.gemm.frost.grouped_lowering import lower_gather_state
+        from cudnn.gemm.frost.graph_analyzer import _state_from_graph
+
+        chain, binding = lower_gather_state(_state_from_graph(graph))
+        assert _fused_operand_pitch_reject(chain, binding) is None
+    else:
+        assert [len(route.gathers) for route in routes] == [1]
+        assert routes[0].chain is not None and not routes[0].chain.has_moe
+        from cudnn.gemm.frost.gather_execution import _fused_operand_pitch_reject
+        from cudnn.gemm.frost.grouped_lowering import lower_gather_state
+        from cudnn.gemm.frost.graph_analyzer import _state_from_graph
+
+        chain, binding = lower_gather_state(_state_from_graph(graph))
+        reason = _fused_operand_pitch_reject(chain, binding)
+        assert reason is not None and "16-byte aligned" in reason
+
+
+@pytest.mark.parametrize(
+    "a_pitch,b_pitch",
+    [(136, 128), (129, 128), (136, 129)],
+)
+def test_frost_gather_public_graph_handles_operand_pitches(a_pitch, b_pitch):
+    """The public graph runs padded pitches through the materialized fallback."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (10, 12):
+        pytest.skip("FROST GEMM requires Blackwell")
+    graph, source, indices, weight, out = _row_pitch_graph(a_pitch=a_pitch, b_pitch=b_pitch)
+    graph.validate()
+    graph.create_execution_plans([cudnn.heur_mode.A])
+    graph.check_support()
+    graph.build_plans()
+    src = torch.empty_strided(source.dim, source.stride, device="cuda", dtype=torch.bfloat16).normal_()
+    ids = torch.arange(128, device="cuda", dtype=torch.int32)
+    w = torch.empty_strided(weight.dim, weight.stride, device="cuda", dtype=torch.bfloat16).normal_()
+    y = torch.full(out.dim, float("nan"), device="cuda", dtype=torch.bfloat16)
+    workspace = torch.empty(graph.get_workspace_size(), device="cuda", dtype=torch.uint8)
+    handle = cudnn.create_handle()
+    stream = torch.cuda.Stream()
+    cudnn.set_stream(handle, stream.cuda_stream)
+    try:
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            graph.execute({source: src, indices: ids, weight: w, out: y}, workspace, handle=handle)
+        stream.synchronize()
+        expected = (src.float() @ w.float()).to(torch.bfloat16)
+        torch.testing.assert_close(y, expected, rtol=2e-2, atol=2e-2)
+    finally:
+        cudnn.destroy_handle(handle)
+
+
 @pytest.mark.parametrize("pipeline", ["sm100", "sm120"])
 def test_frost_row_gather_loader_selection(pipeline):
     from dataclasses import replace
