@@ -21,6 +21,7 @@ from cudnn.sdpa.fwd import engines, heuristics as heur, placement
 from cudnn.sdpa.fwd import prepared as prep
 from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
 from cudnn.sdpa.fwd.kernels.sm100.d256_f16_contract import LOOKAHEAD, SWAP_AB
+from cudnn.sdpa.fwd.kernels.sm100 import d256_f16_contract as d256_contract
 from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab import contract as swap_ab
 from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import contract as single_q
 from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab import contract as fp8_swap_ab
@@ -1117,7 +1118,10 @@ def test_d128_live16_on_cc103_serves_the_in_launch_reduce_only():
     for cluster_reduce in (True, False):
         explicit = dataclasses.replace(request, cluster_reduce=cluster_reduce)
         assert engines.mismatch(caps, f, explicit) is None
-        assert heur.select_sm100_small_half_geometry(f, explicit).implementation == SWAP_AB
+        selected = heur.select_sm100_small_half_geometry(f, explicit)
+        assert selected.implementation == SWAP_AB and selected.live_columns == 16
+        # the engine's own geometry of the selected tile renders the same sixteen columns
+        assert d256_contract.explicit_geometry(SWAP_AB, explicit, facts=f).live_columns == 16
     assert swap_ab.cluster_reduce_decline(device_cc=(10, 3), d_shape=(128, 128), tile=16, split_kv=8) is None
     assert "unverified on this device" in swap_ab.cluster_reduce_decline(device_cc=(10, 3), d_shape=(256, 256), tile=16, split_kv=8)
 
