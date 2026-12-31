@@ -758,7 +758,7 @@ def _d128_units(f, knobs):
 @pytest.mark.parametrize(
     "kwargs,reason",
     [
-        (dict(device_cc=(10, 3)), "verified on compute capability 10.0 only"),
+        (dict(device_cc=(10, 7)), "verified on compute capabilities 10.0 and 10.3 only"),
         (dict(d_flavor=64), "D128 flavor"),
         (dict(split_kv=1), "2 to 8"),
         (dict(split_kv=16), "2 to 8"),
@@ -823,6 +823,125 @@ def test_d128_rule_follows_the_recorded_rows(monkeypatch):
     monkeypatch.setattr(heur, "FUSED_SINGLE_Q_UNIT_BOUND", {})
     for cell in D128_GRID[:200]:
         assert all(not k.cluster_reduce for name, k in _plans(d128_facts(*cell[:4], heads=cell[4])) if name == single_q.NAME), cell
+
+
+def test_sm103_d128_dsm_cluster_contract_and_cost_model():
+    """SM103 DSM CLUSTER_K_REDUCE admits 2..16 splits across dense/paged and THD (including sinks and base-2 Stats), models GPC
+    active-cluster cliffs, and promotes DSM ahead of 2-launch Split-KV when latency leads or caller workspace is tight."""
+    base_sm103 = dict(device_cc=(10, 3), d_flavor=128, split_kv=8, sched_policy=0)
+    assert all(single_q.cluster_reduce_decline(**{**base_sm103, "split_kv": s}) is None for s in range(2, 17))
+    assert single_q.cluster_reduce_decline(**{**base_sm103, "thd": True, "sched_policy": 1, "has_sink": True, "stats_log2": True}) is None
+    assert "2 to 16" in single_q.cluster_reduce_decline(**{**base_sm103, "split_kv": 17})
+    assert "RAGGED_Q" in single_q.cluster_reduce_decline(**{**base_sm103, "thd": True, "ragged_q": True})
+    assert "ungated half-precision" in single_q.cluster_reduce_decline(**{**base_sm103, "gated": True})
+
+    # Measured SM103 (148 SMs) GPC cluster occupancy cliffs at 230,368 B dynamic SMEM.
+    assert [heur.sm103_max_active_clusters(148, c) for c in (2, 4, 8, 10, 12, 16)] == [74, 33, 15, 11, 7, 7]
+
+    # B=1, Q=16, KV=65536, H=32/8 (8 packed Q units): C=12/16 drop to 7 active clusters (2 waves), so the model picks C <= 10.
+    nhd_pool = SimpleNamespace(get_stride=lambda: (16 * 8 * 128, 128, 8 * 128, 1))
+    f_64k = d128_facts(b=1, s_q=16, s_kv=65536, cc=(10, 3), heads=(32, 8), thd=True, max_total_seq_len_q=16, k_t=nhd_pool, v_t=nhd_pool)
+    base_knobs = SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, sched_policy=1, pack_gqa=True, split_kv=2, split_kv_runtime=True)
+    dsm_knobs, dsm_leads = heur.select_sm103_d128_dsm_plan(f_64k, base_knobs)
+    assert dsm_knobs is not None and dsm_knobs.cluster_reduce and 2 <= dsm_knobs.split_kv <= 10
+    assert dsm_leads
+    assert dsm_knobs.split_kv_runtime is None
+
+    # A fixed DSM cluster and a device-selected two-launch split are valid separately.
+    assert single_q.mismatch(f_64k, dsm_knobs) is None
+    assert single_q.mismatch(f_64k, base_knobs) is None
+    invalid = dataclasses.replace(dsm_knobs, split_kv_runtime=True)
+    reason = engines.mismatch(SPECS[single_q.NAME].capabilities, f_64k, invalid)
+    assert reason and "SPLIT_KV_RUNTIME=1" in reason and "CLUSTER_K_REDUCE=1" in reason
+
+    # At KV=131072 (8 units), unconstrained workspace prefers 2-launch Split-KV (S=16 fits 128 CTAs in 1 wave vs C=16's 7-cluster
+    # GPC cliff), whereas a tight 16 KiB workspace limit promotes DSM Cluster ahead of 2-launch Split-KV.
+    f_128k = dataclasses.replace(f_64k, s_kv=131072)
+    dsm_128k, leads_128k = heur.select_sm103_d128_dsm_plan(f_128k, base_knobs)
+    assert dsm_128k is not None and dsm_128k.cluster_reduce and not leads_128k
+
+    f_128k_tight = dataclasses.replace(f_128k, build_workspace_limit=16384)
+    dsm_tight, tight_leads = heur.select_sm103_d128_dsm_plan(f_128k_tight, base_knobs)
+    assert dsm_tight is not None and dsm_tight.cluster_reduce and tight_leads
+
+    # Multi-wave batch exceeding 2 cluster waves even at C=2 (256 units > 2 * 74) declines DSM and keeps 2-launch Split-KV.
+    f_heavy = dataclasses.replace(f_64k, b=16, s_q=64, max_total_seq_len_q=1024, s_kv=131072)
+    dsm_heavy, heavy_leads = heur.select_sm103_d128_dsm_plan(f_heavy, base_knobs)
+    assert dsm_heavy is None and not heavy_leads
+
+
+def test_sm103_d128_dsm_host_rt_abi_accepts_attn_scale_ptr(monkeypatch):
+    """_host_dsm_rt (used when DSM_CLUSTER and RUNTIME_SPLIT) exposes attn_scale_ptr before the trailing stream slot, forwards
+    it to _host_chain, and binds every keyword compile() passes for both host-scalar and device-resident attn_scale."""
+    import importlib.util
+    import inspect
+    import os
+
+    from cudnn.sdpa.fwd import api_dsl
+
+    kernel_path = Path(api_dsl.__file__).resolve().parent / "kernels" / single_q.KERNEL_FILE
+    tree = ast.parse(kernel_path.read_text(encoding="utf-8"), filename=str(kernel_path))
+    fn_dsm = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_host_dsm_rt")
+    all_args = [*fn_dsm.args.posonlyargs, *fn_dsm.args.args]
+    non_constexpr = [a.arg for a in all_args if a.annotation is None or "Constexpr" not in ast.unparse(a.annotation)]
+    assert non_constexpr[-1] == "stream"
+    assert "attn_scale_ptr" in non_constexpr and "n_splits" in non_constexpr
+    assert non_constexpr.index("attn_scale_ptr") < non_constexpr.index("stream")
+    assert not (set(non_constexpr) - prep._FILLED_AT_BUILD - prep._FILLED_PER_CALL)
+    assert "attn_scale_ptr" in prep._FILLED_AT_BUILD_DENSE and "n_splits" in prep._FILLED_AT_BUILD_DENSE
+
+    chain_calls = [n for n in ast.walk(fn_dsm) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_host_chain"]
+    assert len(chain_calls) == 1
+    assert any(kw.arg == "attn_scale_ptr" and isinstance(kw.value, ast.Name) and kw.value.id == "attn_scale_ptr" for kw in chain_calls[0].keywords)
+
+    if importlib.util.find_spec("cutlass") is None:
+        return
+
+    from cudnn.frost.template_loader import load_template
+    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.config import TemplateParams
+
+    nhd_pool = SimpleNamespace(get_stride=lambda: (16 * 8 * 128, 128, 8 * 128, 1))
+    f_64k = d128_facts(b=1, s_q=16, s_kv=65536, cc=(10, 3), heads=(32, 8), thd=True, max_total_seq_len_q=16, k_t=nhd_pool, v_t=nhd_pool)
+    dsm_knobs = SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, sched_policy=1, pack_gqa=True, split_kv=8, cluster_reduce=True)
+    geom = single_q.small_geometry(f_64k, dsm_knobs)
+    assert geom.dsm_cluster and geom.runtime_split and not geom.device_split
+
+    params = geom.configure_params(
+        TemplateParams(
+            dtype_qkv=2,
+            split_kv=8,
+            thd_varlen=True,
+            seq_kv_lens_present=True,
+            paged_kv=True,
+            page_size=16,
+            pack_gqa=True,
+            qh_per_kh=4,
+        )
+    )
+    mod = load_template(os.fspath(kernel_path), params, tag=geom.template, extra_key=("part", (10, 3)))
+    assert mod.DSM_CLUSTER and mod.RUNTIME_SPLIT
+    assert mod._host is mod._host_dsm_rt
+    assert prep._host_parameter_order(mod._host_dsm_rt) == tuple(non_constexpr)
+
+    captured = []
+
+    def stub_compile_cached(host_fn, *args, **kwargs):
+        host_kw = {k: v for k, v in kwargs.items() if k not in ("options", "cache_key", "portable", "symbol")}
+        bound = inspect.signature(host_fn).bind(*args, **host_kw)
+        captured.append((host_fn, bound.arguments))
+        return ("stub", len(captured))
+
+    monkeypatch.setattr(mod, "_compile_cached", stub_compile_cached)
+    mod.compile.cache_clear()
+    try:
+        mod.compile(lse_kind="head", cluster_combine=True, has_device_scale=False)
+        mod.compile(lse_kind="head", cluster_combine=True, has_device_scale=True)
+    finally:
+        mod.compile.cache_clear()
+
+    assert len(captured) == 2
+    assert captured[0][0] is mod._host_dsm_rt and captured[0][1]["attn_scale_ptr"] is None
+    assert captured[1][0] is mod._host_dsm_rt and captured[1][1]["attn_scale_ptr"] is not None
 
 
 # --- the half D128 swap-AB tile (paged, eight or sixteen live columns) -------------------------------------------------

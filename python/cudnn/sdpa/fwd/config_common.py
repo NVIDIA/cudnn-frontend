@@ -424,6 +424,9 @@ class TemplateParams:
     # (APPENDED) An FP32 additive bias over half Q/K/V: 1 = the bias read from global memory (``bias_mode = 4``) loads FP32
     # granules instead of the io dtype. 0 renders every record byte-identically.
     bias_f32: int = 0
+    # (APPENDED) Blackwell Thread-Block-Cluster Distributed Shared Memory (DSM) in-launch split-KV reduction on the D128
+    # single-Q tile: eliminates global Partial O / Partial LSE workspace and the separate combine kernel launch.
+    dsm_cluster: bool = False
 
 
 _PAGED_KV_FLAVORS = frozenset({"d64", "d128", "d192", "d256", "d512", "d576"})
@@ -489,8 +492,12 @@ def _validate_params(
     bi_body = (k.cta_mma == 1 and flavor in ("d64", "d128")) or (k.cta_mma == 2 and flavor == "d256") or slotted_d128 or prefill_pair_d64
     if k.bi_walk_chunks != 1 and not (flavor == "d256" and k.batch_invariant == 1 and k.split_kv > k.bi_walk_chunks > 1):
         raise ValueError(f"{flavor}: bi_walk_chunks walks the batch-invariant D256 split (1 < bi_walk_chunks < split_kv)")
-    if k.runtime_split and not (k.thd_varlen and k.split_kv > 1 and not k.batch_invariant):
-        raise ValueError(f"{flavor}: runtime_split requires the THD split path (thd_varlen, split_kv > 1, not batch-invariant)")
+    if k.runtime_split and not ((k.thd_varlen or k.dsm_cluster) and k.split_kv > 1 and not k.batch_invariant):
+        raise ValueError(f"{flavor}: runtime_split requires the THD split or DSM cluster path (split_kv > 1, not batch-invariant)")
+    if k.dsm_cluster and not (
+        flavor == "d128" and k.d_flavor == 128 and k.cta_mma == 1 and k.split_kv > 1 and not k.batch_invariant and not k.ragged_q and not k.device_split
+    ):
+        raise ValueError(f"{flavor}: dsm_cluster requires the D128 cga1 single-Q split tile without device_split, ragged_q, or batch-invariant")
     if k.runtime_split and (k.key_mask or k.kv_scale_th or k.dtype_kv == DTYPE_KV_NVFP4):
         raise ValueError(f"{flavor}: runtime_split binds no key mask or K/V side-scale pointers (NVFP4, kv_scale_th)")
     if k.bias_f32:
