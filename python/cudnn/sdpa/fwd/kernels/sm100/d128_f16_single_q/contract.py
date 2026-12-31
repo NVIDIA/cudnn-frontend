@@ -66,6 +66,8 @@ class Geometry:
     runtime_split: bool = False
     # SPLIT_KV_RUNTIME: the kernel chooses the count on the device (TemplateParams.device_split).
     device_split: bool = False
+    # The device count rule (TemplateParams.device_split_model): 1 on cc 10.0, 0 elsewhere.
+    device_split_model: int = 0
 
     @property
     def pack_gqa_requires_divisible(self):
@@ -85,7 +87,7 @@ class Geometry:
 
     def configure_params(self, params):
         if self.runtime_split and params.thd_varlen and params.split_kv > 1 and not params.batch_invariant:
-            params = replace(params, split_kv=2, runtime_split=True, device_split=self.device_split)
+            params = replace(params, split_kv=2, runtime_split=True, device_split=self.device_split, device_split_model=self.device_split_model)
         return replace(
             params,
             d_flavor=self.d_flavor,
@@ -109,7 +111,8 @@ def small_geometry(facts, knobs, *, d_flavor=None):
     side_scales = facts.kv_block_descale_k_t is not None or facts.kv_descale_token_head
     runtime_split = facts.device_cc in ((10, 0), (10, 3)) and facts.thd and not ragged_q and d_flavor == 128 and split_on and not side_scales
     device_split = runtime_split and bool(knobs is not None and knobs.split_kv_runtime)
-    return Geometry(d_flavor=d_flavor, head_dim=128, early_q=early_q, runtime_split=runtime_split, device_split=device_split)
+    model = 1 if device_split and facts.device_cc == (10, 0) else 0
+    return Geometry(d_flavor=d_flavor, head_dim=128, early_q=early_q, runtime_split=runtime_split, device_split=device_split, device_split_model=model)
 
 
 def mismatch(facts, knobs):
