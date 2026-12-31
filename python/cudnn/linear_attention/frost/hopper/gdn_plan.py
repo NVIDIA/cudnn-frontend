@@ -163,6 +163,10 @@ class CompiledGdn:
     (one item per sequence and head, one persistent launch) or ``chain`` (per-piece H and M from the fused summary, an
     fp32 state chain seeding every piece, the prefill over the pieces as independent sequences; :meth:`run_chain`).
 
+    ``proposed_scheme`` records the shared planner's recommendation, not the SM90 launch contract. Both ``warmup``
+    and ``dv_split`` proposals intentionally dispatch as ``uncut``: the fused SM90 kernel owns the state chain and
+    its two-CTA value-width partition in one persistent launch. Only a ``chain`` proposal selects :meth:`run_chain`.
+
     The kernel is destination-passing: ``O`` and ``final_state`` are written in place.  It always reads a seed and
     writes a final state, so a graph without them gets a zero seed and a scratch final state."""
 
