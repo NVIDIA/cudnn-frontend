@@ -6053,9 +6053,12 @@ FUSED_SINGLE_Q_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (152, 4): 38,
     (152, 8): 12,
 }
-# cc 10.3 rows (GB300, 152 SMs): split 4 stops at 36 units, where its 4-CTA clusters stop fitting together. Another cc 10.3 SM count
-# keeps the two launches.
+# cc 10.3 rows. On 152 SMs (GB300) split 4 stops at 36 units, where its 4-CTA clusters stop fitting together; the 148-SM rows
+# (B300) are cc 10.0's. Another cc 10.3 SM count keeps the two launches.
 FUSED_SINGLE_Q_UNIT_BOUND_CC103: Dict[Tuple[int, int], int] = {
+    (148, 2): 64,
+    (148, 4): 32,
+    (148, 8): 12,
     (152, 2): 76,
     (152, 4): 36,
     (152, 8): 12,

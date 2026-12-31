@@ -827,7 +827,7 @@ def test_d128_rule_follows_the_recorded_rows(monkeypatch):
     # a cc 10.3 part of another SM count has no rows and keeps the two launches
     for split in (2, 4, 8):
         k = dataclasses.replace(knobs, split_kv=split)
-        assert not heur.fused_selected(d128_facts(1, sm=148, cc=(10, 3)), k, single_q.NAME)
+        assert not heur.fused_selected(d128_facts(1, sm=144, cc=(10, 3)), k, single_q.NAME)
     monkeypatch.setattr(heur, "FUSED_SINGLE_Q_UNIT_BOUND", {})
     for cell in D128_GRID[:200]:
         assert all(not k.cluster_reduce for name, k in _plans(d128_facts(*cell[:4], heads=cell[4])) if name == single_q.NAME), cell
@@ -1131,7 +1131,7 @@ def test_d128_live16_on_cc103_serves_the_in_launch_reduce_only():
 @pytest.mark.parametrize("heads, s_q", [((16, 1), 1), ((8, 1), 2), ((4, 1), 4)], ids=["q1-g16", "q2-g8", "q4-g4"])
 def test_cc103_sixteen_row_sets_take_the_swap_ab_tile_only_with_the_in_launch_reduce(heads, s_q):
     """On cc 10.3 with 152 SMs a default 9-16-row D128 set lists the packed swap-AB tile only as a marked in-launch set; on another
-    cc 10.3 SM count no packed swap-AB set and no in-launch set is listed."""
+    cc 10.3 SM count no packed swap-AB set and no in-launch swap-AB set is listed."""
     mask = dict(causal=True, bottom_right=True) if s_q > 1 else {}
     seen = 0
     for b in (1, 2, 4, 8, 16, 24, 32, 48, 64, 128):
@@ -1142,6 +1142,6 @@ def test_cc103_sixteen_row_sets_take_the_swap_ab_tile_only_with_the_in_launch_re
                     assert k.cluster_reduce, (b, s_kv, k)
                     seen += 1
             other = dataclasses.replace(f, device_sm_count=148)
-            assert not any(k.cluster_reduce for name, k in _plans(other) if name in (SWAP_AB, single_q.NAME)), (b, s_kv)
+            assert not any(k.cluster_reduce for name, k in _plans(other) if name == SWAP_AB), (b, s_kv)
             assert not any(name == SWAP_AB and k.pack_gqa for name, k in _plans(other)), (b, s_kv)
     assert seen
