@@ -23,6 +23,7 @@ from cuda.bindings import driver as cuda
 from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cute.runtime import from_dlpack, make_fake_stream, make_ptr
 
+from cudnn._api import cudnn_api, kernel_range
 from cudnn._cutlass_compat import LayoutEnum
 from cudnn._cutlass_helpers.static_persistent_tile_scheduler import StaticPersistentTileScheduler
 from cudnn._torch_stream import device_context, stream_context
@@ -53,6 +54,7 @@ def _dsl_compiler_version() -> Optional[Tuple[int, int]]:
         return None
 
 
+@cudnn_api(stability="experimental")
 def shared_expert_gemm_workspace_size(scheduler: str = "counter") -> int:
     """Bytes of the caller-zeroed workspace a scheduler needs (zero except for ``counter``)."""
     return CLAIM_WORKSPACE_BYTES if scheduler == "counter" else 0
@@ -417,24 +419,26 @@ class SharedExpertGemm(APIBase):
                     keywords = {"preactivation": (_as_mkl(act_tensor, m, n) if gated else None, _as_mkl(preactivation_tensor, m, 2 * n))}
                 else:
                     keywords = {"preactivation": _as_mkl(preactivation_tensor, m, n)} if gated else {}
-                self._compiled_kernel(*tensors, stream, *self._workspace_arguments(workspace_ptr), **keywords)
+                with kernel_range("shared_expert_gemm"):
+                    self._compiled_kernel(*tensors, stream, *self._workspace_arguments(workspace_ptr), **keywords)
                 return
             h = _pointer(cutlass.BFloat16, preactivation_tensor, 16) if preactivation_tensor is not None else None
             if self.direction == "dglu":
                 keywords = {"preactivation_ptr": (_pointer(cutlass.BFloat16, act_tensor, 16) if gated else None, h)}
             else:
                 keywords = {"preactivation_ptr": h} if gated else {}
-            self._compiled_kernel(
-                _pointer(cutlass.Float8E4M3FN, a_tensor, 16),
-                _pointer(cutlass.Float8E4M3FN, b_tensor, 16),
-                _pointer(cutlass.Float8E8M0FNU, a_scales, 32),
-                _pointer(cutlass.Float8E8M0FNU, b_scales, 32),
-                _pointer(cutlass.BFloat16, c_tensor, 16),
-                (m, n, k, 1),
-                stream,
-                *self._workspace_arguments(workspace_ptr),
-                **keywords,
-            )
+            with kernel_range("shared_expert_gemm"):
+                self._compiled_kernel(
+                    _pointer(cutlass.Float8E4M3FN, a_tensor, 16),
+                    _pointer(cutlass.Float8E4M3FN, b_tensor, 16),
+                    _pointer(cutlass.Float8E8M0FNU, a_scales, 32),
+                    _pointer(cutlass.Float8E8M0FNU, b_scales, 32),
+                    _pointer(cutlass.BFloat16, c_tensor, 16),
+                    (m, n, k, 1),
+                    stream,
+                    *self._workspace_arguments(workspace_ptr),
+                    **keywords,
+                )
 
 
 def _fake_mkl():
@@ -476,6 +480,7 @@ def _cached(
     return api
 
 
+@cudnn_api(stability="experimental")
 def shared_expert_gemm_forward(
     a_tensor: Any,
     b_tensor: Any,
@@ -528,6 +533,7 @@ def shared_expert_gemm_forward(
         return TupleDict(c_tensor=c_tensor, preactivation_tensor=preactivation_tensor if store_preactivation else None)
 
 
+@cudnn_api(stability="experimental")
 def shared_expert_gemm_dglu_backward(
     a_tensor: Any,
     b_tensor: Any,
