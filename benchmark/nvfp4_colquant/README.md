@@ -17,7 +17,7 @@ the first, `GroupedGemmDsreluSm100(sample_rht_col=..., sample_sfrht_col=..., sam
 | `bench_overlap.py` | both paths while an NCCL all-to-all runs (torchrun, 4 GPUs), sweeping `use_dynamic_sched` and `CUDNNFE_CLUSTER_OVERLAP_MARGIN` |
 | `synthetic_expert_m.json` | synthetic per-expert token counts of 8 local experts (seeded, not measured routing data; see below) |
 
-Run from the repository root with a CuTeDSL-capable GPU environment (SM100/SM103; the TE baselines need `transformer_engine`):
+Run from the repository root with a CuTeDSL-capable GPU environment (SM100, SM103 or SM107; the TE baselines need `transformer_engine`):
 
 ```bash
 TE_CFG="--rht-sign-mask 0xD7E8 --per-expert-norm"
@@ -150,6 +150,53 @@ median, ms until the kernel(s) finish:
 500 MB) and costs the dynamic one 0.19-0.28 ms; the fused kernel stays 0.62-0.71 ms ahead in every cell. The 4 GPUs of a tray share one
 NVLink domain, so this does not model the SM budget of a real expert-parallel dispatcher (for example HybridEP).
 
+### On SM107
+
+One VR NVL72 GPU (SM107, 2300 W power cap, 2424 MHz maximum SM clock, driver 620.70.10) with CuTe DSL 4.8.0 (CUDA 13.4 compiler),
+PyTorch 2.14.0a0 (CUDA 13.4), TE 2.20.2 and cuDNN backend 9.26.0, this change's `python/cudnn` over the FE 1.32.0 native module (every
+run logged that no `cudnn` module loaded from outside the tree). Same flags and vectors as above. The test runs are recorded in
+[test/python/determinism_goldens/README.md](../../test/python/determinism_goldens/README.md). Burst, ms, median of two rounds:
+
+| vector | (a) dSReLU, BF16 act | (c) = a + b | (c') = a + b' | (d) fused | (e) fused, exact amax | (c)/(d) | (c')/(d) | (d)/(a) |
+|---|---|---|---|---|---|---|---|---|
+| uniform 8 x 10240 | 0.812 | 1.223 | 1.249 | 0.740 | 0.848 | 1.65x | 1.69x | 0.910 |
+| median total | 0.794 | 1.212 | 1.252 | 0.745 | 0.853 | 1.63x | 1.68x | 0.939 |
+| most skewed | 0.940 | 1.429 | 1.487 | 0.890 | 1.019 | 1.61x | 1.67x | 0.947 |
+| max total | 1.087 | 1.601 | 1.728 | 1.035 | 1.185 | 1.55x | 1.67x | 0.952 |
+| min total | 0.488 | 0.748 | 0.779 | 0.468 | 0.533 | 1.60x | 1.66x | 0.959 |
+
+Steady state (`bench_steady.py`, as above):
+
+| | median total | max total |
+|---|---|---|
+| (c)/(d) / (c')/(d) | 1.43x / 1.47x | 1.43x / 1.47x |
+| (d)/(a) | 0.997 | 1.001 |
+| cost of the exact amax, (e) - (d) | +10.4 % | +10.7 % |
+| SM clock, (a) / (d) / (e) | 2286 / 2174 / 2262 MHz | 2290 / 2174 / 2257 MHz |
+
+- **The GB300 results hold on SM107.** Against the unfused paths the fused kernel is 1.55-1.65x / 1.66-1.69x in burst (GB300:
+  1.46-1.53x / 1.57-1.64x) and 1.43x / 1.47x in steady state (GB300: 1.39-1.40x / 1.48-1.50x). `d_row` is bit-identical to the
+  unfused kernel's with and without the exact amax, and the exact amax stays within the bound on every expert.
+- **Under the power cap the fused kernel only matches the dSReLU kernel alone.** Every dSReLU variant runs at the 2300 W cap. The
+  fused kernel needs 5 % fewer cycles (1.772 against 1.870 Mcycles on the median vector), but its clock settles 4.9 % lower (GB300: 2 %).
+- The exact amax costs 14-15 % in burst and 10-11 % in steady state (GB300: 9-13 % and 11 %).
+- `vector_f32=True` is slower here too: +3.1 to +3.7 % for (d), +4.6 to +7.4 % for (e).
+
+### In TransformerEngine and a training step
+
+A trial TransformerEngine change routes the NVFP4 SReLU grouped MLP's FC2 dgrad through the fused path: sign mask 0xD7E8, one encode
+scale per expert, and either the 4x bound or the exact post-RHT amax of dH1 (which replaces TE's own amax pass). TE's NVFP4 RHT
+grouped-MLP tests passed with both amax choices.
+
+In a 64-GPU NVFP4 MoE training run on GB300 trays, one run of 250 iterations per arm, rank 0's profile showed:
+
+- **Kernel time.** Both arms also ran a faster FC1 GLU-Hadamard kernel. Against a baseline with neither change, the FC1, dSReLU,
+  colwise RHT cast, Hadamard amax and NVFP4 transpose kernels took 16.5 ms less per step with the bound and 22.9 ms less with the exact
+  amax (0.9 % and 1.2 % of the step). FC1 accounts for about 10 ms of each.
+- **Per call.** The fused kernel took about 9 % longer than the dSReLU kernel it replaces, against 0.97-0.99x in the benchmark above.
+  It removes a 0.32 ms colwise RHT cast per call, plus a 0.26 ms amax pass with the exact amax.
+- **Step time.** -0.22 % (bound) and -0.51 % (exact) against the baseline, within one standard error of the run (0.4-0.8 %).
+
 ## Earlier measurements
 
 Measured before the switch to synthetic token counts, on unpublished vectors with the same names and similar totals, and on the tree
@@ -206,9 +253,12 @@ same time within 0.5 %. The kernel stack needs DSL >= 4.8.0 (4.6.0 cannot import
 
 ## Not covered
 
-* SM100 (B200) and SM107 timings; the numbers above are GB300 (SM103) only.
+* SM100 (B200): neither timings nor tests.
+* The NCCL overlap sweep on SM107.
 * MXFP8: the fusion is the NVFP4 colwise RHT quantization and has no MXFP8 counterpart here.
-* An end-to-end training step (MCore + TE calling the fused kernel and the wgrad GEMM), and with it the convergence effect of the 4x bound.
-  The wgrad consumption is tested at the kernel level (`test_dsrelu_fused_rht_col_feeds_wgrad`), with a random NVFP4 operand A.
+* The convergence effect of the 4x bound. The wgrad consumption is tested at the kernel level (`test_dsrelu_fused_rht_col_feeds_wgrad`),
+  with a random NVFP4 operand A.
+* Why the fused kernel is about 9 % slower than the dSReLU kernel in the training run while it matches or beats it in the benchmark.
+  The training run differs in its per-expert sizes, in concurrent communication kernels, and in having every GPU of the tray busy.
 * An earlier design that adds the quantization to the existing act warps was not measured; the ncu analysis predicts that it does not pay (it
   lengthens a latency-bound critical path).

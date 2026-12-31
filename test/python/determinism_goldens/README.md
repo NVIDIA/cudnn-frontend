@@ -15,6 +15,18 @@ unchanged; every run also passes the independent per-expert decode against the s
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
 | GB300 (SM103, 152 SMs) | torch 2.13.0a0 (CUDA 13.3), CuTe DSL 4.8.0, FE 1.36.0 overlay | `pytest -m L0 gemm/cutedsl/test_grouped_gemm_dsrelu_rht_col_determinism.py` | 7 passed |
+| VR NVL72 (SM107, 212 SMs), 2026-12-30 | torch 2.14.0a0 (CUDA 13.4), CuTe DSL 4.8.0, cuDNN 9.26.0, TE 2.20.2, source overlay on the FE 1.32.0 native module | same | 7 passed |
+| GB300 (SM103, 152 SMs), 2026-12-30 | torch 2.14.0a0 (CUDA 13.4), CuTe DSL 4.8.0, cuDNN 9.26.0, TE 2.21.0, source overlay on the FE 1.29.1 native module | same | 7 passed |
+
+The two 2026-12-30 runs also ran, with `CUDNN_TEST_NO_ISOLATION=1` (SM107 / GB300):
+
+| Command (from `test/python`) | SM107 | GB300 |
+| --- | --- | --- |
+| `pytest -m "L0 or L1" gemm/cutedsl/test_grouped_gemm_dsrelu_rht_col.py` | 21 passed | 21 passed |
+| `pytest -m L0 gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant.py` | 25 passed | 19 passed, 6 skipped (UE5M3 scale factors need SM107) |
+| `pytest -m L0 gemm/cutedsl/test_grouped_gemm_dsrelu.py` | 122 passed, 80 skipped | 122 passed, 80 skipped |
+
+The 80 skips are unsupported dtype and cluster combinations. Each overlay logged that no `cudnn` module loaded from outside the tree.
 
 Not covered: goldens, batch invariance (reordering or packing experts alone), SM100.
 
