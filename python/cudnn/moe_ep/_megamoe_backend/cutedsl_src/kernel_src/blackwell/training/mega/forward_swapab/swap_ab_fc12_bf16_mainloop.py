@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Mainloop component for the BF16 swap-AB GLU FC12 kernel."""
+"""Mainloop component for the BF16 swap-AB FC12 kernel."""
 
 from typing import ClassVar, Optional, Tuple
 
@@ -81,7 +81,7 @@ class SwapAbFc12Bf16Mainloop(KernelComponent):
             "num_accumulator_consumer_warps_per_cta": int,
         }
 
-    def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
+    def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc, *, fc1_projections: int = 2) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
 
         self.a_dtype = cutlass.BFloat16
@@ -92,6 +92,7 @@ class SwapAbFc12Bf16Mainloop(KernelComponent):
         self.hidden_size = problem_desc["hidden_size"]
         self.intermediate_gateup_size = problem_desc["intermediate_gateup_size"]
         self.gate_up_interleave = problem_desc.get("gate_up_interleave", 16)
+        self.fc1_projections = fc1_projections
         self.shared_expert = bool(problem_desc.get("shared_expert", False))
         self.mma_tiler_mnk = impl_desc["mma_tiler_mnk"]
         self.cluster_shape_mn = impl_desc["cluster_shape_mn"]
@@ -154,6 +155,8 @@ class SwapAbFc12Bf16Mainloop(KernelComponent):
         self.token_pipeline_tx_count = self.b_stage_tma_bytes * self.mma_cta_count
 
     def _validate_configuration(self) -> None:
+        if self.fc1_projections == 1 and self.shared_expert:
+            raise ValueError("Pointwise BF16 activation does not support shared_expert fusion.")
         if self.a_major_mode != OperandMajorMode.K or self.b_major_mode != OperandMajorMode.K:
             raise ValueError(
                 "The dynamic BF16 MMA descriptor currently supports only K-major A and B operands; "
@@ -205,8 +208,8 @@ class SwapAbFc12Bf16Mainloop(KernelComponent):
         if isinstance(self.intermediate_gateup_size, int):
             if self.intermediate_gateup_size <= 0:
                 raise ValueError("intermediate_gateup_size must be positive.")
-            if self.intermediate_gateup_size % 2 != 0:
-                raise ValueError("intermediate_gateup_size must be even.")
+            if self.intermediate_gateup_size % self.fc1_projections != 0:
+                raise ValueError("intermediate_gateup_size must be divisible by the number of FC1 projections.")
 
     def register_smem_regions(self, smem_workspace: SmemWorkspace) -> None:
         """Register the selected mainloop SMEM plan."""
@@ -456,9 +459,10 @@ class SwapAbFc12Bf16Mainloop(KernelComponent):
             else intermediate_gateup_size
         )
         self.fc1_k_tile_count = ceil_div(bound_hidden_size, self.mma_tile_k)
-        self.fc2_k_tile_count = ceil_div(bound_intermediate_gateup_size // 2, self.mma_tile_k)
+        fc2_k = bound_intermediate_gateup_size // self.fc1_projections
+        self.fc2_k_tile_count = ceil_div(fc2_k, self.mma_tile_k)
         # Gate and up stored apart: the up row of a down-projection row sits this far down W1's gateup axis.
-        self.fc1_up_row_offset = bound_intermediate_gateup_size // 2
+        self.fc1_up_row_offset = fc2_k
 
     @cute.jit
     def create_ab_pipeline(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer) -> pipeline.PipelineAsync:

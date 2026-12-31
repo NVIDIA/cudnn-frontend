@@ -187,7 +187,8 @@ def validate_forward(
 
     activation_shape = _logical_shape(activation)
     model = config.public_config.model
-    layout = config.public_config.data_path.fc1_weight_layout
+    data_path = config.public_config.data_path
+    layout = data_path.fc1_weight_layout
     if len(activation_shape) != 2 or activation_shape[1] != model.hidden_size:
         raise ValueError(f"activation logical shape must be (T, {model.hidden_size}), " f"got {activation_shape}")
     token_count = activation_shape[0]
@@ -198,7 +199,7 @@ def validate_forward(
         (
             config.topology.experts_per_rank,
             model.hidden_size,
-            2 * model.intermediate_size,
+            data_path._fc1_projections * model.intermediate_size,
         ),
     )
     _validate_tensor_representation(
@@ -210,7 +211,6 @@ def validate_forward(
             model.hidden_size,
         ),
     )
-    data_path = config.public_config.data_path
     for name, tensor, expected in (
         ("activation", activation, data_path._activation_format),
         ("fc1_weight", fc1_weight, data_path.operand_format),
@@ -360,6 +360,8 @@ def _validate_native_weight(
         ("payload", weight.payload),
         ("scale", weight.scale),
     ):
+        if tensor.is_neg():
+            raise ValueError(f"{name}.{field_name} must not be a negative view")
         if tensor.data_ptr() % 16:
             raise ValueError(f"{name}.{field_name} must be at least 16-byte aligned")
     if device is not None and weight.device != device:
@@ -396,18 +398,20 @@ def validate_native_forward_weights(
     weights: MoeEpNativeForwardWeights,
     *,
     device: torch.device | None = None,
+    shared: bool = False,
 ) -> torch.device:
+    name = "shared_weights" if shared else "weights"
     if not isinstance(weights, MoeEpNativeForwardWeights):
-        raise TypeError("weights must be a MoeEpNativeForwardWeights, " f"got {type(weights).__name__}")
+        raise TypeError(f"{name} must be a MoeEpNativeForwardWeights, got {type(weights).__name__}")
     if config.public_config.data_path.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32:
         raise ValueError("native training weights require " "fc1_weight_layout=GATE_UP_INTERLEAVED_32")
-    experts = config.topology.experts_per_rank
+    experts = 1 if shared else config.topology.experts_per_rank
     hidden = config.public_config.model.hidden_size
     intermediate = config.public_config.model.intermediate_size
     sf_dtype = _require_torch_dtype("float8_e8m0fnu")
     expected = (
         (
-            "weights.fc1",
+            f"{name}.fc1",
             weights.fc1,
             MoeEpNativeWeightLayout.FORWARD_FC1_GATE_UP_INTERLEAVED_32_V1,
             (experts, hidden, 2 * intermediate),
@@ -415,7 +419,7 @@ def validate_native_forward_weights(
             _blocked_scale_elements(2 * intermediate, hidden // 32),
         ),
         (
-            "weights.fc2",
+            f"{name}.fc2",
             weights.fc2,
             MoeEpNativeWeightLayout.FORWARD_FC2_K_MAJOR_V1,
             (experts, intermediate, hidden),
@@ -637,6 +641,8 @@ def validate_training_input(
 
 def _tensor_byte_range(tensor: torch.Tensor) -> tuple[int, int]:
     byte_start = tensor.data_ptr()
+    if tensor.is_contiguous():
+        return byte_start, byte_start + tensor.numel() * tensor.element_size()
     max_element_offset = sum((int(extent) - 1) * int(step) for extent, step in zip(tensor.shape, tensor.stride()) if int(extent) > 0)
     byte_end = byte_start + (0 if tensor.numel() == 0 else (max_element_offset + 1) * tensor.element_size())
     return byte_start, byte_end
@@ -666,6 +672,9 @@ def _validate_named_buffers(
         qualified_name = f"{prefix}.{name}"
         if not isinstance(tensor, torch.Tensor):
             raise TypeError(f"{qualified_name} must be a torch.Tensor")
+        # The raw storage bound to the kernel cannot represent a logical sign bit.
+        if tensor.is_neg():
+            raise ValueError(f"{qualified_name} must not be a negative view")
         shape, stride, dtype, alignment = requirement
         if tuple(tensor.shape) != tuple(shape):
             raise ValueError(f"{qualified_name} shape must be {tuple(shape)}, got {tuple(tensor.shape)}")
@@ -675,8 +684,6 @@ def _validate_named_buffers(
             raise ValueError(f"{qualified_name} dtype must be {dtype}, got {tensor.dtype}")
         if tensor.device != device:
             raise ValueError(f"{qualified_name} must be on {device}, got {tensor.device}")
-        if tensor.is_neg():
-            raise ValueError(f"{qualified_name} must not be a lazy-negative view")
         if tensor.data_ptr() % alignment:
             raise ValueError(f"{qualified_name} must be {alignment}-byte aligned")
         byte_start, byte_end = _tensor_byte_range(tensor)
@@ -699,16 +706,57 @@ def _validate_output_buffers(
 
 def validate_training_non_aliasing(
     tensors: Mapping[str, torch.Tensor | None],
+    *,
+    staging: tuple[torch.Tensor, torch.Tensor] | None = None,
+    backward: bool = False,
 ) -> None:
     """Reject overlapping caller inputs, saved state, weights, and outputs."""
 
     ranges: list[tuple[int, int, str]] = []
+    in_place_names: tuple[str, ...] = ()
+    if staging is not None:
+        data, scale = staging
+        region = "backward_input" if backward else "forward_input"
+        source = "grad_output" if backward else "activation"
+        # Reserve both complete write regions, even when the caller supplies external inputs.
+        for name, destination in ((region, data), (f"{region}_scale", scale)):
+            start, end = _tensor_byte_range(destination)
+            _assert_no_overlap(name, (start, end), ranges)
+            ranges.append((start, end, name))
+        data_name, scale_name = f"{source}.data", f"{source}.scale"
+        source_data, source_scale = tensors.get(data_name), tensors.get(scale_name)
+        if (
+            source_data is not None
+            and source_scale is not None
+            and source_data.data_ptr() == data.data_ptr()
+            and source_scale.data_ptr() == scale.data_ptr()
+            and (source_scale.shape[0] <= 1 or source_scale.stride(0) == scale.stride(0))
+        ):
+            in_place_names = (data_name, scale_name)
     for name, tensor in tensors.items():
+        if name in in_place_names:
+            continue
         if tensor is None or tensor.numel() == 0:
             continue
         byte_start, byte_end = _tensor_byte_range(tensor)
         _assert_no_overlap(name, (byte_start, byte_end), ranges)
         ranges.append((byte_start, byte_end, name))
+
+
+def shared_activation_scale_spec(config: ResolvedMoeEpConfig) -> tuple[tuple[int, int], tuple[int, int], torch.dtype, int]:
+    """The shared GEMM and column quantizer consume compact 128x4 scale tiles."""
+    rows = round_up(config.public_config.parallel.max_tokens_per_rank, 128)
+    columns = config.public_config.model.hidden_size // 32
+    return (rows, columns), (columns, 1), torch.float8_e8m0fnu, 16
+
+
+def validate_shared_activation_scale(config: ResolvedMoeEpConfig, scale: torch.Tensor | None, *, device: torch.device) -> None:
+    _validate_named_buffers(
+        {"shared_activation_scale": scale},
+        {"shared_activation_scale": shared_activation_scale_spec(config)},
+        device=device,
+        prefix="inputs",
+    )
 
 
 def validate_readonly_against_outputs(readonly: Mapping[str, torch.Tensor], outputs: Mapping[str, torch.Tensor]) -> None:
@@ -727,6 +775,9 @@ def validate_training_forward_outputs(
 ) -> None:
     if not isinstance(output, MoeEpTrainingForwardOutputs):
         raise TypeError("out must be a MoeEpTrainingForwardOutputs, " f"got {type(output).__name__}")
+    for name in ("saved_a", "saved_sfa", "route_slots", "activation_norms"):
+        if getattr(output, name) is not None:
+            raise ValueError(f"out.{name} requires NVFP4 training")
     _validate_output_buffers(output, requirements, device=device)
 
 
@@ -761,6 +812,9 @@ def validate_training_backward_outputs(
 ) -> None:
     if not isinstance(output, MoeEpTrainingBackwardOutputs):
         raise TypeError("out must be a MoeEpTrainingBackwardOutputs, " f"got {type(output).__name__}")
+    for name in ("fc1_wgrad_a", "fc1_wgrad_sfa", "wgrad_expert_offsets", "wgrad_valid_route_counts"):
+        if getattr(output, name) is not None:
+            raise ValueError(f"out.{name} requires NVFP4 training")
     _validate_output_buffers(output, requirements, device=device)
 
 
@@ -790,6 +844,8 @@ def validate_training_wgrad_operands(
 
     if not isinstance(operands, MoeEpTrainingWgradOperands):
         raise TypeError("operands must be a MoeEpTrainingWgradOperands, " f"got {type(operands).__name__}")
+    if operands.encoding_norms is not None:
+        raise ValueError("encoding_norms requires NVFP4 training")
     _validate_named_buffers(
         {name: getattr(operands, name) for name in _WGRAD_OPERAND_NAMES},
         {name: requirements[name] for name in _WGRAD_OPERAND_NAMES},

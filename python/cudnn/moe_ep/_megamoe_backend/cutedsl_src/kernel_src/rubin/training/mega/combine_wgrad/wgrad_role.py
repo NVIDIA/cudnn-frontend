@@ -14,8 +14,6 @@ cluster shapes completes every ticket.
 """
 from __future__ import annotations
 
-from typing import NamedTuple
-
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
@@ -45,9 +43,8 @@ def wgrad_descriptors(*, experts: int, hidden: int, intermediate: int, quant_kin
     kind = QuantKind(quant_kind)
     if kind.weight_dtype is not kind.activation_dtype:
         raise NotImplementedError(f"wgrad role: mixed operand formats ({kind.value}) are not supported")
-    # fixed clusters: a mixed-CGA configuration binds its TMA atoms and multicast masks at run time on every load,
-    # which made the overlap stage 25 us slower on V3 MXFP8 (TS4B c01, 2026-11-27); the 2x1 clusters get their own
-    # fixed configuration instead
+    # Give 2x1 clusters a fixed configuration so each load can reuse its TMA atoms
+    # and multicast masks without binding them at runtime.
     impl = ImplDesc({"mma_tiler_mnk": DualWgradRole.mma_tiler_mnk,
                      "cluster_shape_mn": tuple(cluster_shape_mn or DualWgradRole.cluster_shape_mn),
                      "use_2cta_instrs": True})
@@ -267,17 +264,6 @@ def gemm_views(k, mat_a, mat_b, scale_a, scale_b, output):
     )
     real_c = c_gemm if cutlass.const_expr(k.extension.uses_override("c")) else None
     return (ta, aa, tb, ab, tsfa, asfa, tsfb, asfb, tma_c_atom, tma_c_tensor, real, real_c)
-
-
-class WgradOperands(NamedTuple):
-    """One wgrad GEMM's operands, as the standalone wgrad kernel takes them (token extent = the pool capacity)."""
-
-    a: cute.Tensor
-    b: cute.Tensor
-    sfa: cute.Tensor
-    sfb: cute.Tensor
-    out: cute.Tensor
-    offs: cute.Tensor    # padded per-expert token prefix sums (device); they bound every tile
 
 
 class DualWgradRole:
@@ -511,4 +497,4 @@ class DualWgradRole:
             tmem_allocator.free(tmem_pointer, self.g1.mainloop.num_tmem_alloc_cols)
 
 
-__all__ = ["DualWgradRole", "WgradOperands", "gemm_views", "wgrad_descriptors"]
+__all__ = ["DualWgradRole", "gemm_views", "wgrad_descriptors"]

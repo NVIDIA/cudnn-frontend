@@ -607,6 +607,7 @@ def test_sm90_thd_cuda_graph_compact_and_gapped_kv_transition():
     _check(lens_q, lens_kv, packed, stor, geom, "causal_br", stats="token_major")
     b = len(lens_q)
     flag_off = THD_MAPS_OFF(b) * 4 + b * TENSOR_MAP_QWORDS * 8
+    orig_o, orig_stats = stor["o"].clone(), stor["stats"].clone()
     orig_k, orig_v = stor["k"].clone(), stor["v"].clone()
     orig_rok, orig_rov = h.ro["k"].clone(), h.ro["v"].clone()
     graph = torch.cuda.CUDAGraph()
@@ -664,6 +665,8 @@ def test_sm90_thd_cuda_graph_compact_and_gapped_kv_transition():
         graph.replay()
         torch.cuda.synchronize()
         _check(lens_q, lens_kv, packed, stor, geom, "causal_br", stats="token_major")
+        assert torch.equal(stor["o"].contiguous().view(torch.uint8), orig_o.contiguous().view(torch.uint8))
+        assert torch.equal(stor["stats"].contiguous().view(torch.uint8), orig_stats.contiguous().view(torch.uint8))
     finally:
         graph.reset()
 

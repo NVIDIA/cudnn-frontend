@@ -205,30 +205,31 @@ def _the_copies_of_the_route(monkeypatch):
     its sentences, their figures counted here as the memory sentence counts them -- the published geometry, the plans
     of a session on each route on stated device facts, per stack and GPU class -- and rounded to the GiB.  A row of a
     pass that takes a block off its chain, or puts one back, changes these figures and so the text."""
-    import model_samples
-    from model_samples import blocks
+    from model_samples import Session, TextIO, blocks
     from model_samples.qwen_dense import QwenDense
 
     full, classes = QwenDense(), ((10, 0), (10, 3), (10, 7))
-    text = model_samples.TextIO.synthetic(full.geometry.vocab)
+    text = TextIO.synthetic(full.geometry.vocab)
     monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
 
     def more(stack, cc):
         monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls(cc, "stated device", 148, 0, 200 << 30)))
         held = []
         for route in (ROUTE, "decode-step"):
-            session = model_samples.Session(full, text, sequences=1, stack=stack, device="cuda:0", capacity=600, prefill=route)
+            session = Session(full, text, sequences=1, stack=stack, device="cuda:0", capacity=600, prefill=route)
             session.plan_table()
             held.append(full.memory_bytes(1, 600, **session._kept(), **session._paged()))
         return (held[0] - held[1]) / (1 << 30)
 
-    counted = {(stack, cc): more(stack, cc) for stack in ("native", "fe-entries", "fe-cublas") for cc in classes}
-    assert all(counted[stack, (10, 3)] == counted[stack, (10, 7)] for stack in ("native", "fe-entries")), "one figure for the two classes named together"
+    counted = {(stack, cc): more(stack, cc) for stack in ("native", "fe-entries", "fe-cublas") for cc in (*classes, (10, 1))}
+    for stack in ("native", "fe-entries"):
+        assert counted[stack, (10, 0)] == counted[stack, (10, 7)], "one figure for the two classes the rows of a pass name"
+        for cc in ((10, 3), (10, 1)):  # a class they do not name: every block of a pass on its chain
+            assert counted[stack, (10, 0)] < counted[stack, cc], "fewer where more blocks of a pass have rows"
     assert not any(counted["fe-cublas", cc] for cc in classes), "the stack that holds a copy of every weight keeps none more"
-    assert all(counted[stack, (10, 0)] < counted[stack, (10, 3)] for stack in ("native", "fe-entries")), "fewer where more blocks of a pass have rows"
     native, entries = (tuple(round(counted[stack, cc]) for cc in ((10, 0), (10, 3))) for stack in ("native", "fe-entries"))
     return (
-        f"with the 27B checkpoint about {native[0]} GiB more on the stack native on compute capability 10.0 and about {native[1]} GiB on 10.3 and 10.7",
+        f"with the 27B checkpoint about {native[0]} GiB more on the stack native on compute capability 10.0 and 10.7 and about {native[1]} GiB on 10.3",
         f"on the stack fe-entries about {entries[0]} GiB and about {entries[1]} GiB",
         "none on the stack fe-cublas, which holds a copy of every weight",
     )
@@ -277,9 +278,9 @@ def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatc
     assert stop.value.code == 0 and "--prompt-route{decode-step,prompt-pass}" in text
     for sentence in (
         "decode-step (default): one decode step per prompt token.",
-        "prompt-pass: prompt passes over chunks of every sequence, each block of a pass a reference chain but two where a row of the printed table "
-        "serves them on compute capability 10.0 (the recurrence of a linear-attention layer on cuDNN Frontend's operation in the provider stacks, "
-        "the attention layer one kernel call in the stacks native and fe-entries): the route states no speed",
+        "prompt-pass: prompt passes over chunks of every sequence, each block of a pass a reference chain but where a kernel row of the printed "
+        "table of a pass serves it, on compute capability 10.0 and 10.7 (which blocks: by the stack, the sequence count and the rows of the pass): the "
+        "route states no speed",
         "its tokens can differ from the default route's on a provider stack",
         "the run holds its passes against decode steps of the reference stack in its last line (--pass-check-tokens)",
         'see "The prompt pass" in samples/models/qwen_dense/README.md.',
@@ -301,6 +302,10 @@ def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatc
 
     limits = (f"{configs.PASS_ROWS:,}", f"1 to {configs.PASS_ROWS // configs.ATTENTION_PAGE} sequences")
     assert not any("".join(limit.split()) in text for limit in limits), "a limit of a pass written into the help text"
+    # ... nor a count of the blocks of a pass that have a kernel row above their chain: the table of a pass holds them, and has more than the two
+    # the text once counted
+    with_kernel_rows = [block for block, rows in configs.PROMPT_PROVIDERS.items() if any(row.band != "same" and not row.fallback for row in rows)]
+    assert len(with_kernel_rows) > 2 and "areferencechainbuttwo" not in text, with_kernel_rows
 
 
 @pytest.mark.cpu_only_test
@@ -822,7 +827,8 @@ def test_what_a_run_says_of_a_prefill_kernel_follows_the_plan_of_the_pass(monkey
     of a pass that leaves its chain changes
     the sentence without a change of it -- and not what the sentence is for: one kernel row beside chains, or a
     library call over a copy, leaves blocks of the pass on fallback rows, and the class of the run's record stays
-    ``orientation`` until the last of them is gone."""
+    ``orientation`` until the last of them is gone.  So it does while a kernel row of the pass is an interim row
+    (``ProviderRow.interim``): the sentence names that block, and the class has a reason of its own for it."""
     import serving_options
     from model_samples import loop, perf
     from model_samples.qwen_dense import configs
@@ -898,9 +904,32 @@ def test_what_a_run_says_of_a_prefill_kernel_follows_the_plan_of_the_pass(monkey
         every == {"kernels": labels, "copies": [], "chains": []} and loop.pass_fallbacks(every) == []
     ), "a kernel row for every block: no fallback row is left"
     assert loop.pass_blocks_text(every) == f"of a pass a kernel serves {', '.join(labels)}"
-    # the class of a run's record follows the same blocks: orientation, by a reason of its own, until the last block of a pass leaves its fallback row
-    for blocks, reasons in ((chains, [perf.PASS_FALLBACK_ROWS]), (one, [perf.PASS_FALLBACK_ROWS]), (copy, [perf.PASS_FALLBACK_ROWS]), (every, []), (None, [])):
-        assert perf.record_class(False, False, True, "", "", (), perf.passes_reason(blocks))[1] == reasons, blocks
+    assert loop.pass_interim(every) == loop.pass_interim(chains) == loop.pass_interim(None) == [], "no row of these plans is an interim row"
+    # a kernel row for every block, one of them an INTERIM row: a kernel row like the others in what serves the block, named once more behind
+    # them -- no block is on a fallback row, and the time is still no figure of record
+    an_interim = dict(a_kernel, interim=True)
+    stood_in = served({**dict.fromkeys(labels, a_kernel), second: an_interim})
+    assert stood_in == {"kernels": labels, "copies": [], "chains": [], "interim": [second]}
+    assert loop.pass_fallbacks(stood_in) == [] and loop.pass_interim(stood_in) == [second]
+    assert loop.pass_blocks_text(stood_in) == f"of a pass a kernel serves {', '.join(labels)}; of them on an interim row: {second}"
+    # ... by the attribute of the row alone: what the interim row of the family's table says it serves, on a row without the attribute, marks nothing
+    worded = served({**dict.fromkeys(labels, a_kernel), second: dict(a_kernel, serves=configs.GATE_UP_INTERIM_ROW.serves)})
+    assert configs.GATE_UP_INTERIM_ROW.interim and worded == every and loop.pass_interim(worded) == []
+    # ... beside chains both are said; and the attribute on a fallback row marks no kernel
+    beside = served({first: an_interim})
+    assert beside == {"kernels": [first], "copies": [], "chains": [second, *rest], "interim": [first]}
+    assert loop.pass_blocks_text(beside) == (
+        f"of a pass a kernel serves {first}; of them on an interim row: {first}; a reference chain serves {', '.join([second, *rest])}"
+    )
+    assert served({first: dict(a_copy, interim=True)}) == copy, "a library call over a copy is a fallback row, whatever else its row carries"
+    # the class of a run's record follows the same blocks: orientation, by a reason of its own, until the last block of a pass leaves its fallback
+    # row -- and by another one while a kernel row of the pass is an interim row
+    fallback, interim = perf.PASS_FALLBACK_ROWS, perf.PASS_INTERIM_ROWS
+    assert interim == "blocks of a prompt pass on interim rows" != fallback
+    of_class = ((chains, [fallback]), (one, [fallback]), (copy, [fallback]), (every, []), (None, []), (stood_in, [interim]), (beside, [fallback, interim]))
+    for blocks, reasons in of_class:
+        of_passes = (perf.passes_reason(blocks), perf.interim_reason(blocks))
+        assert perf.record_class(False, False, True, "", "", (), of_passes)[1] == reasons, blocks
 
 
 def _decode_session():

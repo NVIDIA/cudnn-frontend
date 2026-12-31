@@ -279,3 +279,30 @@ def test_sm107_running_max_rule_only_on_kernel_bodies():
 def test_cutlass_symbol_choice_is_per_kernel():
     src = 'k.set_name_prefix(f"cudnn_{NAME}", remove_cutlass_symbol=True)\n'
     assert lint.check_file("python/cudnn/sdpa/fwd/x.py", src) == []
+
+
+def test_sm90_d128_multi_q_source_invariants():
+    path = Path(__file__).resolve().parents[3] / lint.SM90_D128_MULTI_Q
+    src = path.read_text(encoding="utf-8")
+    assert lint.check_file(lint.SM90_D128_MULTI_Q, src) == []
+    for old, new in (
+        ("bars.mb_tma_q_empty.arrive()", "pass"),
+        ("bars.mb_o_empty[o_slot].arrive()", "pass"),
+        ("bars.mb_tma_q_full.wait(q_full_phase)", "bars.mb_tma_q_full.wait(0)"),
+        ("tma_store_wait(0)", "tma_store_wait(1)"),
+    ):
+        assert lint.check_file(lint.SM90_D128_MULTI_Q, src.replace(old, new, 1)), old
+
+
+@pytest.mark.parametrize(
+    "src, errors",
+    [
+        ('def place(spec, facts):\n    """FROST ran 0.8 of engine 10 (study x)."""\n    return LEAD\n', 0),
+        ("# The backend returns a wrong O here: correctness, not speed.\n", 1),
+        ('"""Engine 9 crashes on this graph."""\n', 1),
+        ("# the default changes here\n", 0),
+    ],
+)
+def test_placement_carries_no_correctness_verdict(src, errors):
+    assert len(lint.check_file("python/cudnn/sdpa/fwd/placement.py", src)) == errors
+    assert lint.check_file("python/cudnn/sdpa/fwd/backend_guard.py", src) == []

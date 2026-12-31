@@ -49,9 +49,9 @@ block of its own session's plans reads it: on this stack no block of a session o
 layer of that pass runs on its reference chain.  The cells of the block itself are in ``test_model_sample_qwen_dense``;
 on the sample's stack, where such a state has the table, they hold a step of several tokens behind a pass on the block.
 
-The row is the second of its block: the first also runs the conv and the gated norm on their entries
-(``test_model_sample_prompt_layer.py``) and is the default of a pass where both serve, so every session of the route
-here selects this row by an override of the block.  The cells run where the row serves: the run reads that from the
+The row is the third of its block: the two above it also run the conv and the gated norm on their entries
+(``test_model_sample_prompt_layer.py``) and the first of them that serves is the default of a pass, so every session
+of the route here selects this row by an override of the block.  The cells run where the row serves: the run reads that from the
 sample's own table -- the GPU class, the stack and the head counts the row claims -- and with the CuTe DSL the
 operation's engine needs.  Elsewhere they skip by the run's own
 line -- uncovered there, not passing.  What a passing cell shows goes to the routing record (``frost_routing.measured``):
@@ -395,9 +395,9 @@ def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRE
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "every other call of the pass computes what a pass of reference chains computes"
     # the operation at every layer and part, against the chain from the chain's own state -- and beside its row whatever other kernel rows a
-    # pass of this stack has at these rows (that of the in-projection, where a part is a pass of at most 32 rows on compute capability 10.0,
-    # the MLP's and the head's entries, and that of the gated attention block, where it serves the attention layer): every kernel row of the
-    # plans of the case's passes, as the run counted them from those plans, inside its band -- and no other count
+    # pass of this stack has at these rows (that of the in-projection, where a part is a pass of at most 32 rows on compute capability 10.0
+    # and 10.7, the MLP's and the head's entries, and that of the gated attention block, where it serves the attention layer): every
+    # kernel row of the plans of the case's passes, as the run counted them from those plans, inside its band -- and no other count
     planned = re.search(r"^\[op\] case rows: the plans of its passes have (\d+) kernel rows \((.*)\)$", "\n".join(body), re.MULTILINE)
     assert planned and BLOCK in planned.group(2).split(", "), "the run prints the kernel rows of the plans of the case's passes, the operation's among them"
     planned_rows = planned.group(2).split(", ")

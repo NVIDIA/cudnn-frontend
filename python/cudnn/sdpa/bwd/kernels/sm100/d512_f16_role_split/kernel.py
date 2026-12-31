@@ -1245,24 +1245,23 @@ def _compute_warp_group(
             _row_pk = q_tok + q_row_safe
             # Stats is the caller's: under independent origins its rows start at the Stats port's own token origin.
             # do_dot is the chain's compact scratch and stays at the packed prefix.
-            if cutlass.const_expr(thd_origins is not None):
-                # Dead initial units have no scalar row. Clamping their batch to the last sequence is unsafe:
-                # an empty final sequence may place its Stats origin exactly at the allocation's end.
-                # Predicate the reads, keeping every role in the existing barrier protocol.
-                lse_q_log2e = cutlass.Float32(0.0)
-                scaled_do_dot_q = cutlass.Float32(0.0)
-                if batch_idx < n_batch and seqlen_q > cutlass.Int32(0):
+            #
+            # Dead initial units (batch == n_batch, so q_tok == T_q) and empty sequences have no scalar row: the
+            # packed row q_tok + 0 is one past the caller's Stats when it ends at T_q, and clamping the batch to the
+            # last sequence is unsafe too (an empty final sequence may place its Stats origin exactly at the
+            # allocation's end). Predicate the reads, with or without bound origins, keeping every role in the
+            # existing barrier protocol.
+            lse_q_log2e = cutlass.Float32(0.0)
+            scaled_do_dot_q = cutlass.Float32(0.0)
+            if batch_idx < n_batch and seqlen_q > cutlass.Int32(0):
+                if cutlass.const_expr(thd_origins is not None):
                     _row_lse = cutlass.Int32(thd_port_origin(thd_origins, stats_origin_row, batch_idx, q_tok)) + q_row_safe
-                    if cutlass.const_expr(len(lse_tensor.shape) == 2):
-                        lse_q_log2e = lse_tensor[_row_lse, head_g] * cutlass.Float32(LOG2E)
-                    else:
-                        lse_q_log2e = lse_tensor[cutlass.Int32(0), head_g, _row_lse] * cutlass.Float32(LOG2E)
-                    scaled_do_dot_q = do_dot_tensor[cutlass.Int32(0), head_g, _row_pk] * attn_scale_in
-            else:
-                if cutlass.const_expr(len(lse_tensor.shape) == 2):
-                    lse_q_log2e = lse_tensor[_row_pk, head_g] * cutlass.Float32(LOG2E)
                 else:
-                    lse_q_log2e = lse_tensor[cutlass.Int32(0), head_g, _row_pk] * cutlass.Float32(LOG2E)
+                    _row_lse = _row_pk
+                if cutlass.const_expr(len(lse_tensor.shape) == 2):
+                    lse_q_log2e = lse_tensor[_row_lse, head_g] * cutlass.Float32(LOG2E)
+                else:
+                    lse_q_log2e = lse_tensor[cutlass.Int32(0), head_g, _row_lse] * cutlass.Float32(LOG2E)
                 scaled_do_dot_q = do_dot_tensor[cutlass.Int32(0), head_g, _row_pk] * attn_scale_in
         else:
             lse_q_log2e = lse_tensor[batch_g, head_g, q_row_safe] * cutlass.Float32(LOG2E)

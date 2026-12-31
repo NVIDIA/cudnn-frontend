@@ -42,6 +42,7 @@ class BlockScaledSwapAbFc12Extension:
     ring_token_blocks: int = 0
     ring_data_rows_per_block: int = 0
     ring_sf_rows_per_block: int = 0
+    weight_expert_count: int = 0
 
     def __post_init__(self) -> None:
         if self.sf_vec_size <= 0:
@@ -80,6 +81,7 @@ class BlockScaledSwapAbFc12Extension:
                 f"BlockScaledSwapAbFc12Extension MLIR value count mismatch: consumed {value_index}, got {len(values)}."
             )
         return type(self)(
+            weight_expert_count=self.weight_expert_count,
             sf_vec_size=self.sf_vec_size,
             fc1_done_counter_pointer=fc1_done_counter_pointer,
             fc2_spin_threshold=fc2_spin_threshold,
@@ -162,6 +164,8 @@ class BlockScaledSwapAbFc12Extension:
     ) -> Tuple[cute.Tensor, Optional[Pointer]]:
         """Resolve one kernel tensor to its current expert/task-tile view."""
         expert_idx = work_tile.expert_idx
+        if cutlass.const_expr(self.weight_expert_count > 0):
+            expert_idx = expert_idx % Int32(self.weight_expert_count)
         data_token_offset = work_tile.cumulative_data_physical_row
         sf_token_offset = work_tile.cumulative_sf_physical_row
         # Row of the token block in the pools read as B and written as C. With a ring workspace the tile carries

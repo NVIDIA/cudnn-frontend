@@ -37,20 +37,24 @@ def _runtime_debug_enabled() -> bool:
 def _runtime_debug(event: str, **details: object) -> None:
     if not _runtime_debug_enabled():
         return
-    fields = {
-        "time": f"{time.monotonic():.6f}",
-        "host": socket.gethostname(),
-        "pid": os.getpid(),
-        "rank": os.environ.get("RANK", "?"),
-        "local_rank": os.environ.get("LOCAL_RANK", "?"),
-        "event": event,
-        **details,
-    }
-    print(
-        "[moe-ep-runtime] " + " ".join(f"{name}={value}" for name, value in fields.items()),
-        file=sys.stderr,
-        flush=True,
-    )
+    # Diagnostics must not let a rank abandon a peer-visible operation.
+    try:
+        fields = {
+            "time": f"{time.monotonic():.6f}",
+            "host": socket.gethostname(),
+            "pid": os.getpid(),
+            "rank": os.environ.get("RANK", "?"),
+            "local_rank": os.environ.get("LOCAL_RANK", "?"),
+            "event": event,
+            **details,
+        }
+        print(
+            "[moe-ep-runtime] " + " ".join(f"{name}={value}" for name, value in fields.items()),
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception:
+        return
 
 
 def _runtime_debug_init_status(core) -> object:
@@ -400,6 +404,11 @@ class _ActiveRuntime:
     owns_runtime: bool
     ref_count: int = 1
     cleanup_required: bool = False
+    shutdown_started: bool = False
+
+    def check_shutdown(self) -> None:
+        if self.shutdown_started:
+            raise RuntimeError("MegaMoE runtime shutdown did not complete. Restart the affected worker processes before reuse.")
 
 
 class _ProcessRuntimeRegistry:
@@ -502,6 +511,7 @@ class RuntimeManager:
                     owns_runtime=active.owns_runtime,
                     cleanup_required=active.cleanup_required,
                 )
+                active.check_shutdown()
                 if active.cleanup_required:
                     raise RuntimeError("MegaMoE process runtime requires cleanup before reacquire")
                 if active.device != device:
@@ -689,11 +699,17 @@ class RuntimeManager:
                 return
             if active.ref_count != 0:
                 raise RuntimeError("cannot shut down the MegaMoE process runtime while " f"{active.ref_count} handles remain active")
-            if active.provider is not None and (active.owns_runtime or active.cleanup_required):
+            active.check_shutdown()
+            if active.cleanup_required:
+                return self.retry_cleanup()
+            if active.provider is not None and active.owns_runtime:
                 _runtime_debug(
                     "manager.shutdown-finalize.begin",
                     cleanup_required=active.cleanup_required,
                 )
+                # A failed finalize may already have torn down the binding. Only
+                # a successful return lets us discard the process-wide guard.
+                active.shutdown_started = True
                 active.provider.finalize()
                 _runtime_debug("manager.shutdown-finalize.end")
             _PROCESS_RUNTIME_REGISTRY.active = None

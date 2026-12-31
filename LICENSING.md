@@ -22,6 +22,11 @@ generator in `test/python/gemm/batch_invariant/test_flashinfer_integration.py`
 retain the upstream Apache-2.0 license and attribution. Entry 12 in
 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the sources.
 
+The FlashInfer activation, MX arithmetic and wire format helpers in
+`python/cudnn/moe_ep/_megamoe_backend/cutedsl_src/helpers/bi_arithmetic/`
+retain their Apache-2.0 license and attribution. Entry 12 in
+[THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) lists the files.
+
 The MXFP8, MXFP4 and NVFP4 quantizers in `python/cudnn/quantize/batch_invariant/` adapt FlashInfer's
 batch-invariant quantizers, the reduction engine and the floating-point interface they share. The Lean model of the
 quantizers in `test/python/quantize/batch_invariant/lean/` and its case generator adapt FlashInfer's as well, and so do
@@ -55,6 +60,11 @@ adapt FlashInfer's `kda.bf16.c16` implementation; `prefill_bt16.py` retains the
 BSD-3-Clause notice of FlashInfer's `kda_chunked_bt16.py` and applies Apache-2.0
 to local changes. Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)
 identifies the sources.
+
+The batch-invariant sparse MLA implementation in `python/cudnn/sparse_mla/`, its
+reference cases and Lean model in `test/python/sparse_mla/` adapt FlashInfer's
+Apache-2.0 sources. Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)
+identifies the original kernel and tests.
 
 The batch-invariant Gated Delta Net (`gdn.bf16.c64`) implementation in `python/cudnn/linear_attention/batch_invariant/gdn/`
 and its Lean model and tests in `test/python/linear_attention/batch_invariant/gdn/` adapt FlashInfer's Apache-2.0

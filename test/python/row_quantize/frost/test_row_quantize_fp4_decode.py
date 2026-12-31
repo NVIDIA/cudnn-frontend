@@ -3,14 +3,17 @@
 
 """The FP4 row quantization decode step (``cudnn.row_quantize.frost.row_quantize_fp4_decode``): on the host the config's limits and
 tables, the three launch arms, every typed decline of the entry (CPU tensors), the DSL gates (version, target, compiler), the
-plan-time-only compile key, the launch facts, the lazy export, why the reference's global scales are what they are, and the kernel's
+plan-time-only compile key, the launch facts, the lazy export, why the reference's global scales are what they are, the accept /
+reject pair of width 17408 per compute capability, the gate / up exact case the device cell launches, and the kernel's
 RENDERING for the claimed targets (the instructions that define the rounding chain, the position of the dependent-launch wait, the
 byte every global load and store addresses, one text for every claimed target, the operand wiring of the compiled kernel, the
 form inside the first 100 characters of the symbol) and the scale positions against the layout a block-scaled FP4 multiply
 reads; on a cc 10.x device the bytes
 against the independent references of ``row_quantize_fp4_decode_utils`` (the block scales bitwise, the two-code bracket), the scale
 byte of EVERY finite bf16 block maximum under eleven global scales, the exact cells (codes bitwise), the equality with the NVFP4 form
-of the add + RMSNorm + quantize step, blocks with a NaN or an infinity, output ownership per output, the bit-neutral arms, the wait
+of the add + RMSNorm + quantize step, at width 17408 (two thread blocks a row) the reference at 1 .. 8192 rows, the seam between a
+row's two thread blocks, the equality with the gate / up entry on exact rounding ties and the decline on a part the width is not
+listed for, blocks with a NaN or an infinity, output ownership per output, the bit-neutral arms, the wait
 behind a predecessor that released early, the release beside a dependent launch, CUDA-graph replay, the warm path's allocation /
 synchronization discipline, the ordering of a launch behind the pending initialization of every entry-owned pair it writes, however
 the tensor reached the call (by default, passed back whole or as a view, the pair of another row count; eager, in a raw capture and in
@@ -27,7 +30,7 @@ import re
 import subprocess
 import sys
 import textwrap
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 
 import pytest
@@ -44,21 +47,29 @@ from row_quantize_fp4_decode_utils import (  # noqa: E402  (the launch arms, the
     E4M3,
     EXACT_ROWS,
     FP4_MAX_RCP_BITS,
+    GATE_UP_HIDDEN,
+    GATE_UP_SCALE_BITS,
     LAUNCH_ARM_IDS,
     LAUNCH_ARMS,
+    LAUNCH_OF_WIDTH,
     ODD_SCALE_BITS,
     PLAIN_SCALE_BITS,
     POWER_OF_TWO_SCALE_BITS,
     SCALE_BITS,
     U8,
+    WIDE_WIDTH,
     WIDTH,
+    WIDTHS,
     _device_or_skip,
     all_maxima_operand,
     assert_codes,
     assert_reference,
+    atoms_of,
     code_domain_operand,
+    exact_blocks,
     exact_codes,
     exact_operands,
+    gate_up_tie_case,
     make_entry,
     make_operands,
     maxima_scale_bytes,
@@ -87,6 +98,16 @@ ROWS = (1, 2, 3, 6, 8, 64, 129, 1024)
 WAVE_ROWS = 1024
 SYMBOL = "cudnn_kernel_cutlass_frost_row_quantize_fp4_"
 THREADS = WIDTH // BLOCK
+WIDE_BLOCKS = WIDE_WIDTH // BLOCK
+#: the row counts of the wide-width reference cells: one row, the two sides of 64, one whole scale band, the row ceiling
+WIDE_ROWS = (1, 64, 65, 128, 8192)
+#: rows of a slab the wide-width reference runs on (whole scale bands)
+WIDE_SLAB_ROWS = 512
+QUARTER_SCALE_BITS = 0x3E800000  # 0.25: a power-of-two global scale (exact blocks are pinned bitwise under it)
+
+
+def wid(width):
+    return f"w{width}"
 
 
 def _cfg(arm=(None, None), width=WIDTH):
@@ -101,18 +122,28 @@ def test_config_constants_and_tables():
     """The limits, the derived launch quantities, the layout arithmetic and the two EMPTY tables (no shared-memory buffer, no
     synchronization object).  ``MAX_ROWS x MAX_WIDTH`` stays inside the signed 32-bit element index: an invariant of the constants,
     which is why no call declines on it."""
-    assert (kcfg.BLOCK, kcfg.WARP, kcfg.WIDTH_STEP, kcfg.MAX_WIDTH, kcfg.MAX_ROWS) == (16, 32, 512, 16384, 8192)
-    assert kcfg.SERVED_WIDTH == (WIDTH,) and all(kcfg.validate_width(w) == w for w in kcfg.SERVED_WIDTH)
-    assert kcfg.MAX_ROWS * kcfg.MAX_WIDTH <= kcfg.ROW_ADDRESS_LIMIT == 2**31 - 1
+    limits = (kcfg.BLOCK, kcfg.WARP, kcfg.WIDTH_STEP, kcfg.MAX_THREADS, kcfg.MAX_ROW_CTAS, kcfg.ONE_CTA_MAX_WIDTH, kcfg.MAX_WIDTH, kcfg.MAX_ROWS)
+    assert limits == (16, 32, 512, 1024, 2, 16384, 32768, 8192)
+    assert kcfg.SERVED_WIDTH == WIDTHS == (5120, 17408) and all(kcfg.validate_width(w) == w for w in kcfg.SERVED_WIDTH)
+    assert kcfg.MAX_ROWS * kcfg.MAX_WIDTH == 268_435_456 <= kcfg.ROW_ADDRESS_LIMIT == 2**31 - 1
     assert (kcfg.SF_TILE_ROWS, kcfg.SF_ATOM_COLS, kcfg.SF_ATOM_BYTES, kcfg.SM_THREADS) == (128, 4, 512, 2048)
-    cfg = _cfg()
-    assert (cfg.THREADS, cfg.WARPS, cfg.SMEM_BYTES, cfg.SF_BLOCKS, cfg.SF_ATOMS, cfg.CTAS_PER_SM) == (320, 10, 0, 320, 80, 6)
+    cfg, wide = _cfg(), _cfg(width=WIDE_WIDTH)
+    assert (cfg.ROW_CTAS, cfg.THREADS, cfg.WARPS, cfg.SMEM_BYTES, cfg.SF_BLOCKS, cfg.SF_ATOMS, cfg.CTAS_PER_SM) == (1, 320, 10, 0, 320, 80, 6)
+    assert (wide.ROW_CTAS, wide.THREADS, wide.WARPS, wide.SMEM_BYTES, wide.SF_BLOCKS, wide.SF_ATOMS, wide.CTAS_PER_SM) == (2, 544, 17, 0, 1088, 272, 3)
+    assert all((form.ROW_CTAS, form.THREADS) == LAUNCH_OF_WIDTH[form.WIDTH] for form in (cfg, wide))
     assert cfg.THREADS % kcfg.WARP == 0 and cfg.SF_BLOCKS % kcfg.SF_ATOM_COLS == 0, "full warps; whole scale atoms (no padded scale column)"
-    for width in range(kcfg.WIDTH_STEP, kcfg.MAX_WIDTH + 1, kcfg.WIDTH_STEP):
-        wide = kcfg.Cfg(WIDTH=width, PDL=False, PDL_RELEASE=False)
-        assert wide.THREADS * kcfg.BLOCK == width and wide.THREADS <= 1024 and wide.THREADS % kcfg.WARP == 0 and wide.SF_ATOMS * 4 == wide.SF_BLOCKS
-    assert kcfg.smem_table(cfg) == () and kcfg.barrier_ledger(cfg) == {}
-    assert sum(kcfg.barrier_ledger(cfg).values()) == 0, "SUM(issuing lanes) == the count of every barrier: there is none"
+    one = range(kcfg.WIDTH_STEP, kcfg.ONE_CTA_MAX_WIDTH + 1, kcfg.WIDTH_STEP)
+    two = range(kcfg.ONE_CTA_MAX_WIDTH + 2 * kcfg.WIDTH_STEP, kcfg.MAX_WIDTH + 1, 2 * kcfg.WIDTH_STEP)
+    for width in (*one, *two):  # every structural width: full warps and whole scale atoms per thread block, every block owned once
+        form = kcfg.Cfg(WIDTH=kcfg.validate_width(width), PDL=False, PDL_RELEASE=False)
+        assert form.ROW_CTAS == (1 if width in one else 2) and form.ROW_CTAS * form.THREADS * kcfg.BLOCK == width, width
+        assert (
+            0 < form.THREADS <= 1024 and form.THREADS % kcfg.WARP == 0 and form.THREADS % kcfg.SF_ATOM_COLS == 0 and form.SF_ATOMS * 4 == form.SF_BLOCKS
+        ), width
+        assert form.SMEM_BYTES == 0 and form.CTAS_PER_SM == 2048 // form.THREADS >= 2, width
+    for form in (cfg, wide):
+        assert kcfg.smem_table(form) == () and kcfg.barrier_ledger(form) == {}
+        assert sum(kcfg.barrier_ledger(form).values()) == 0, "SUM(issuing lanes) == the count of every barrier: there is none"
     assert [kcfg.scale_rows(r) for r in (1, 127, 128, 129, 256, 257, 1024, 8191, 8192)] == [128, 128, 128, 256, 256, 384, 1024, 8192, 8192]
     assert entry.scale_rows is kcfg.scale_rows and all(scale_rows(r) == kcfg.scale_rows(r) for r in range(1, kcfg.MAX_ROWS + 1))
     index = scale_byte_index(300)  # the layout written out in the test helpers, not through the package
@@ -120,6 +151,10 @@ def test_config_constants_and_tables():
         assert [kcfg.scale_byte_offset(cfg, row, block) for block in range(BLOCKS)] == index[row].tolist(), row
     whole = sorted(kcfg.scale_byte_offset(cfg, row, block) for row in range(256) for block in range(BLOCKS))
     assert whole == list(range(256 * BLOCKS)), "two whole bands: the layout is a bijection onto the scale buffer's bytes"
+    index = scale_byte_index(130, WIDE_WIDTH)
+    for row in (0, 31, 32, 127, 128, 129):
+        assert [kcfg.scale_byte_offset(wide, row, block) for block in range(WIDE_BLOCKS)] == index[row].tolist(), row
+    assert sorted(scale_byte_index(256, WIDE_WIDTH).reshape(-1).tolist()) == list(range(256 * WIDE_BLOCKS)), "the wide width: a bijection as well"
 
 
 @pytest.mark.cpu_only_test
@@ -137,12 +172,18 @@ def test_cfg_knobs_validate_by_name():
     for width in ("5120", 5120.0, None, True):
         with pytest.raises(TypeError, match="width must be an int"):
             entry.make_cfg(width)
-    for width in (0, -512, 511, 5121, 5136, 256, 16384 + 512):
-        with pytest.raises(ValueError, match="width must be a multiple of 512 in 512 .. 16384"):
+    structure = (
+        r"width must be a multiple of 512 in 512 \.\. 16384 \(one thread block a row\) or a multiple of 1024 above 16384 up to 32768 "
+        r"\(two thread blocks a row\); .* at most 1024 threads in a thread block; got "
+    )
+    # not a multiple of 512; above 16384 and not a multiple of 1024 (16896, 17920); above the structure (33792)
+    for width in (0, -512, 511, 5121, 5136, 256, 16384 + 512, 17920, 32768 + 1024):
+        with pytest.raises(ValueError, match=structure + f"{width}$"):
             entry.make_cfg(width)
-    for width in (512, 2048, 4096, 5632, 16384):
-        with pytest.raises(NotImplementedError, match=rf"serves width 5120 \(validated\); got width {width}"):
+    for width in (512, 2048, 4096, 5632, 16384, 18432, 32768):  # structurally valid, not served
+        with pytest.raises(NotImplementedError, match=rf"serves width 5120, 17408 \(validated\); got width {width}$"):
             entry.make_cfg(width)
+    assert entry.make_cfg(WIDE_WIDTH) == kcfg.Cfg(WIDE_WIDTH, False, False) and entry.make_cfg(WIDE_WIDTH, pdl=True) == kcfg.Cfg(WIDE_WIDTH, True, True)
     for knob in ("pdl", "pdl_release"):
         for bad in (1, 0, "yes", 1.0):
             with pytest.raises(TypeError, match=f"{knob} must be a bool or None"):
@@ -172,17 +213,17 @@ def test_cfg_knobs_validate_by_name():
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the typed declines of a call (CPU tensors; nothing is compiled or launched)
 # ---------------------------------------------------------------------------------------------------------------------------
-def _host_operands(rows=3, own=True, extra_rows=0):
+def _host_operands(rows=3, own=True, extra_rows=0, width=WIDTH):
     """Served CPU operands of ``rows`` rows: ``x``, ``scale`` and (``own``) caller-owned ``codes`` and ``scales``."""
-    ops = dict(x=torch.zeros(rows, WIDTH, dtype=BF16), scale=torch.ones(1, dtype=torch.float32))
+    ops = dict(x=torch.zeros(rows, width, dtype=BF16), scale=torch.ones(1, dtype=torch.float32))
     if own:
-        ops["codes"] = torch.zeros(rows + extra_rows, WIDTH // 2, dtype=U8)
-        ops["scales"] = torch.zeros(scale_rows(rows) + (128 if extra_rows else 0), BLOCKS, dtype=E4M3)
+        ops["codes"] = torch.zeros(rows + extra_rows, width // 2, dtype=U8)
+        ops["scales"] = torch.zeros(scale_rows(rows) + (128 if extra_rows else 0), width // BLOCK, dtype=E4M3)
     return ops
 
 
-def _check(ops, **kw):
-    return entry.check_support(_cfg(), ops["x"], ops["scale"], ops.get("codes"), ops.get("scales"), **kw)
+def _check(ops, width=WIDTH, **kw):
+    return entry.check_support(_cfg(width=width), ops["x"], ops["scale"], ops.get("codes"), ops.get("scales"), **kw)
 
 
 @pytest.mark.cpu_only_test
@@ -194,6 +235,13 @@ def test_served_operands_pass_the_host_checks():
     ops = _host_operands()
     assert _check(dict(ops, scale=torch.ones((), dtype=torch.float32)), device_cc=(10, 3)) == 3, "a 0-d scale"
     assert entry.check_binding(_cfg((True, None)), ops["x"], ops["scale"]) == 3
+    for rows in (1, 129):  # the wide width: the same checks on its own shapes
+        for own in (True, False):
+            assert _check(_host_operands(rows, own, width=WIDE_WIDTH), WIDE_WIDTH, device_cc=(10, 0)) == rows
+    with pytest.raises(ValueError, match=r"x must be \[rows, 17408\] with at least one row; got \(3, 5120\)"):
+        _check(_host_operands(), WIDE_WIDTH, device_cc=(10, 0))
+    with pytest.raises(ValueError, match=r"scales must be \[>= 128, 1088\]; got \(128, 320\)"):
+        _check(dict(_host_operands(width=WIDE_WIDTH), scales=torch.zeros(128, BLOCKS, dtype=E4M3)), WIDE_WIDTH, device_cc=(10, 0))
 
 
 def _misaligned(dtype, shape, elements=1):
@@ -554,14 +602,67 @@ def test_compile_declines_an_unserved_part_on_the_entrys_own_path(monkeypatch):
 
 
 @pytest.mark.cpu_only_test
+def test_width_17408_is_served_by_class_and_declined_elsewhere_by_name(monkeypatch):
+    """Width 17408 is served on the compute capabilities of the entry's ``WIDTH_CC`` -- 10.0 and 10.7 -- and declined BY NAME on
+    every other 10.x part, which keeps serving width 5120: the accept / reject pair of each class, in ``check_support`` and on the
+    path a caller reaches (``compile()``, ``compile(rows)`` and the first call, on modelled part facts: no device is touched).
+    The reject half holds 10.3 and two minors no list names (10.1, 10.9): the list ADMITS, so a part it does not name is declined
+    whatever its minor.  The decline names the listed capabilities, the part, and what lists a capability for the width; it sits
+    behind the class gate and in front of the DSL gates, and a declined compile builds and allocates nothing."""
+    from cudnn.frost import buffers
+
+    assert entry.WIDTH_CC == {WIDE_WIDTH: ((10, 0), (10, 7))}
+    narrow, wide = _host_operands(), _host_operands(width=WIDE_WIDTH)
+    listed, unlisted = ((10, 0), (10, 7)), ((10, 3), (10, 1), (10, 9))
+
+    def text(cc):
+        here = rf"{cc[0]}\.{cc[1]}"
+        served = rf"serves width 17408 on compute capability 10\.0, 10\.7; this device is {here}\. "
+        return served + rf".* device tests at that width have passed on it, and they have not on {here}$"
+
+    for cc in listed:
+        assert _check(wide, WIDE_WIDTH, device_cc=cc) == 3 and entry.width_cc_error(WIDE_WIDTH, cc) is None
+    for cc in unlisted:
+        with pytest.raises(NotImplementedError, match=text(cc)):
+            _check(wide, WIDE_WIDTH, device_cc=cc)
+    assert all(_check(narrow, device_cc=cc) == 3 and entry.width_cc_error(WIDTH, cc) is None for cc in listed + unlisted)
+    with pytest.raises(NotImplementedError, match=r"serves compute capability 10\.x \(SM100-class\); this device is 9\.0"):
+        _check(wide, WIDE_WIDTH, device_cc=(9, 0))  # another class is declined as a class
+    for cc in unlisted:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None, cc=cc: cc)
+        k = make_entry("cuda:0", width=WIDE_WIDTH)  # the entry constructs: the part is known at compile()
+        for rows in (None, 3):
+            with pytest.raises(NotImplementedError, match=text(cc)):
+                k.compile(rows)
+        with monkeypatch.context() as bound:  # the first call compiles: with the binding checks stood in for, it reaches the same gate
+            bound.setattr(entry, "check_binding", lambda *args, **kwargs: 3)
+            with pytest.raises(NotImplementedError, match=text(cc)):
+                k(wide["x"], wide["scale"])
+        with monkeypatch.context() as bound:  # in front of the DSL gates: the width's decline is the one a part without a DSL reads
+            bound.setattr(buffers, "_DSL_STATE", (False, None))
+            with pytest.raises(NotImplementedError, match=text(cc)):
+                k.compile()
+        assert not k.compiled and not k.buffers and not k._buffer_views, "a declined compile builds and allocates nothing"
+    monkeypatch.setattr(buffers, "_DSL_STATE", (False, None))  # a served (width, part) pair passes the gate and reaches the next one
+    for width, ccs in ((WIDTH, unlisted), (WIDE_WIDTH, listed)):
+        for cc in ccs:
+            monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None, cc=cc: cc)
+            k = make_entry("cuda:0", width=width)
+            with pytest.raises(NotImplementedError, match="requires nvidia-cutlass-dsl >= 4.8.0; the CuTe DSL is not installed"):
+                k.compile()
+            assert not k.compiled and not k.buffers
+
+
+@pytest.mark.cpu_only_test
 def test_compile_key_is_plan_time_only():
     """One key per entry whatever the row count; it changes with each field of the config."""
     k = make_entry("cpu", (True, None))
     assert k.key() == (k.cfg,) and all(k.cfg_for(rows) is k.cfg for rows in (1, 17, kcfg.MAX_ROWS))
     keys = {k.key()}
-    for change in (dict(PDL_RELEASE=False), dict(PDL=False, PDL_RELEASE=False), dict(WIDTH=2048)):
+    for change in (dict(PDL_RELEASE=False), dict(PDL=False, PDL_RELEASE=False), dict(WIDTH=2048), dict(WIDTH=WIDE_WIDTH)):
         keys.add((replace(k.cfg, **change),))
-    assert len(keys) == 4
+    assert len(keys) == 5
+    assert [f.name for f in fields(kcfg.Cfg)] == ["WIDTH", "PDL", "PDL_RELEASE"], "the thread blocks a row are derived: no field of the form"
     with pytest.raises(NotImplementedError, match="at most 8192 rows"):
         k.cfg_for(kcfg.MAX_ROWS + 1)
 
@@ -570,16 +671,20 @@ def test_compile_key_is_plan_time_only():
 # host-only: the launch facts (cudnn.frost.launch_facts) -- the symbol of the compiled form, the form as plain data, the launch shape
 # ---------------------------------------------------------------------------------------------------------------------------
 @pytest.mark.cpu_only_test
+@pytest.mark.parametrize("width", WIDTHS, ids=wid)
 @pytest.mark.parametrize("arm, arm_id", list(zip(LAUNCH_ARMS, LAUNCH_ARM_IDS)), ids=LAUNCH_ARM_IDS)
-def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(arm, arm_id):
-    """EVERY served row count, 1 .. 8192, per launch arm: one thread block per row of ``width / 16`` threads and NO shared memory;
-    the form is the config's fields -- nothing else, because the compile key is the config alone."""
-    k = make_entry("cpu", arm)
+def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(arm, arm_id, width):
+    """EVERY served row count, 1 .. 8192, per launch arm and served width: one thread block per row of ``width / 16`` threads at
+    width 5120, two per row of ``width / 32`` threads each at width 17408, and NO shared memory; the form is the config's fields
+    -- nothing else, because the compile key is the config alone."""
+    k = make_entry("cpu", arm, width)
     want_form = asdict(k.cfg)
-    assert want_form == dict(WIDTH=WIDTH, PDL=bool(arm[0]), PDL_RELEASE=arm_id == "wait-release")
+    assert want_form == dict(WIDTH=width, PDL=bool(arm[0]), PDL_RELEASE=arm_id == "wait-release")
+    row_ctas, threads = LAUNCH_OF_WIDTH[width]
+    assert row_ctas * threads * BLOCK == width
     for rows in range(1, kcfg.MAX_ROWS + 1):
         shape = k.launch_shape_for(rows)
-        assert shape == ((rows, 1, 1), (THREADS, 1, 1), 0), (rows, shape)
+        assert shape == ((rows, row_ctas, 1), (threads, 1, 1), 0), (rows, shape)
         assert all(type(v) is int for v in (*shape.grid, *shape.block, shape.shared_memory)), shape
         assert k.form_for(rows) == want_form, rows
     assert k.kernel_symbols_for(1) == () == k.kernel_symbols_for(kcfg.MAX_ROWS), "nothing is compiled: no symbol"
@@ -766,6 +871,48 @@ def test_operand_builders_enumerate_what_they_state():
     assert int(live.sum()) >= 2_045_270, "the enumerated (scale byte, element) pairs of one sign"
 
 
+@pytest.mark.cpu_only_test
+def test_gate_up_case_puts_every_tie_on_a_midpoint_and_binds_to_its_producer():
+    """The exact case of the gate / up producer, on the host: its bf16 values quantize under ``2^-8`` with a power-of-two scale in
+    EVERY block (eight values, 0.5 .. 64), so the reference holds one code per element; the scaled value of every tie channel is
+    one of the seven midpoints of the code grid, each of them in every block and in both signs, and the reference rounds each to
+    the EVEN code; the block maximum sits at each of the sixteen positions; the zero-gate channels are zeros of both signs.  And
+    the case's operands pass the producer's own binding checks at ``Geometry(5120, 17408)`` in the form the device cell launches
+    (the weight interleaved by the producer's loader, the scales in the 128 x 4 layout)."""
+    from cudnn.gemm.frost.swiglu_decode import swiglu_fp4_decode as gate_up
+
+    rows = 64
+    case = gate_up_tie_case(rows)
+    v, ties = case["v"], case["ties"]
+    assert tuple(v.shape) == (rows, WIDE_WIDTH) and v.dtype == BF16 and int(ties.sum()) == 7 * WIDE_BLOCKS
+    scale = scale_tensor(GATE_UP_SCALE_BITS, "cpu")
+    assert float(scale) == 2.0**-8
+    stored = scale_bytes(v, scale)
+    assert bool(exact_blocks(stored, scale).all()), "every block scale is a non-zero power of two"
+    assert sorted(stored.view(E4M3).float().unique().tolist()) == [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0]
+    scaled = v.double() * float(scale) / stored.view(E4M3).double().repeat_interleave(BLOCK, dim=1)
+    midpoints = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=torch.float64)
+    on_tie = scaled[:, ties].abs().reshape(rows, WIDE_BLOCKS, 7)
+    assert torch.equal(on_tie.sort(dim=2).values, midpoints.expand(rows, WIDE_BLOCKS, 7)), "every midpoint, exactly, in every block of every row"
+    assert {(float(m), s) for m in midpoints for s in (1, -1)} == {(abs(q), 1 if q > 0 else -1) for q in scaled[0, ties].tolist()}, "both signs"
+    want = exact_codes(v, stored, scale)
+    assert set((want[:, ties] & 7).unique().tolist()) == {0, 2, 4, 6}, "a tie rounds to the even code"
+    blocks = v.float().reshape(rows, WIDE_BLOCKS, BLOCK)
+    assert set(blocks[0].abs().argmax(dim=1).tolist()) == set(range(BLOCK)), "the block maximum sits at each of the sixteen positions"
+    assert bool((scaled.abs().reshape(rows, WIDE_BLOCKS, BLOCK).amax(dim=2) == 6.0).all()), "the block maximum is the largest code"
+    zeros = v.view(torch.int16).to(torch.int32) & 0xFFFF
+    assert int((zeros == 0x0000).sum()) and int((zeros == 0x8000).sum()), "zeros of both signs"
+    assert int(((zeros & 0x7FFF) == 0).sum()) == 2 * WIDE_BLOCKS * rows
+    geometry = cudnn.gemm.SwigluGeometry(GATE_UP_HIDDEN, WIDE_WIDTH)
+    weight, weight_scale = gate_up.interleave_gate_up(case["weight"], atoms_of(case["weight_scale"]))
+    assert weight.shape == case["weight"].shape and torch.equal(weight.sort(dim=0).values, case["weight"].sort(dim=0).values)
+    out = torch.zeros(rows, WIDE_WIDTH // 2, dtype=U8)
+    out_scale = torch.zeros(scale_rows(rows) * WIDE_BLOCKS, dtype=U8)
+    one = torch.ones(1, dtype=torch.float32)
+    bound = gate_up.check_binding(weight, weight_scale, case["activation"], atoms_of(case["activation_scale"]), one, scale, out, out_scale, geometry=geometry)
+    assert bound == rows
+
+
 GOLDEN_CASES = ("random-rows1", "random-rows8", "structured-rows130", "code-domain-rows854")
 
 
@@ -794,16 +941,17 @@ _RENDER_PROBE = textwrap.dedent("""
         before = set(os.listdir(dump))
         parts = spec.split("|")
         pdl, release = (None if p == "None" else p == "True" for p in parts[1:3])
-        cfg = entry.make_cfg(5120, pdl=pdl, pdl_release=release)
+        width = int(parts[3])
+        cfg = entry.make_cfg(width, pdl=pdl, pdl_release=release)
         try:
             if parts[0] == "bind":  # the launch arguments the ENTRY builds from CUDA tensors of that many rows
                 import torch
 
-                rows = int(parts[3])
+                rows = int(parts[4])
                 dev = torch.device("cuda", torch.cuda.current_device())
-                k = entry.RowQuantizeFp4Decode(dev, 5120, pdl=pdl, pdl_release=release)
+                k = entry.RowQuantizeFp4Decode(dev, width, pdl=pdl, pdl_release=release)
                 views = k._owned_views(rows)
-                args = [entry._flat(torch.zeros(rows, 5120, dtype=torch.bfloat16, device=dev)), entry._flat(torch.ones(1, dtype=torch.float32, device=dev)),
+                args = [entry._flat(torch.zeros(rows, width, dtype=torch.bfloat16, device=dev)), entry._flat(torch.ones(1, dtype=torch.float32, device=dev)),
                         views["codes"], views["scales"]]
                 cute.compile(mod.launch, cfg, *args, cutlass.Int32(rows), make_fake_stream())
             else:
@@ -819,8 +967,8 @@ _RENDER_PROBE = textwrap.dedent("""
 _UNSERVED = "Unsupported GPU architecture"  # the DSL's message when its compiler flavour has no such target
 
 
-def _spec(arm, kind="fake", rows=None):
-    return "|".join(str(v) for v in (kind, arm[0], arm[1]) + (() if rows is None else (rows,)))
+def _spec(arm, kind="fake", rows=None, width=WIDTH):
+    return "|".join(str(v) for v in (kind, arm[0], arm[1], width) + (() if rows is None else (rows,)))
 
 
 def _render(tmp_path, arch, specs):
@@ -920,44 +1068,58 @@ PTX_PINS = {
 PTX_ABSENT = ("div.", "fma.", "shfl.", "bar.", "mbarrier", "cp.async", "tcgen05", "ld.shared", "st.shared", "redux.", "atom.", "rsqrt.", "sqrt.")
 
 
-#: arch -> {arm id: the rendering from its entry on}: this session's renderings (a cache of what a cell rendered, never an input)
+#: (arch, width) -> {arm id: the rendering from its entry on}: this session's renderings (a cache of what a cell rendered, never an input)
 _RENDERED_BODIES = {}
+#: rows of one evaluation of a rendering's addresses (a whole number of scale bands)
+ADDRESS_SLAB_ROWS = 1024
 
 
-def _assert_addresses(ptx, what):
+def _assert_addresses(ptx, what, width=WIDTH):
     """WHERE the kernel reads and writes, from the PTX of a rendering (``ptx_global_accesses``: the integer address arithmetic
-    evaluated for every thread of every thread block of a ``MAX_ROWS`` call).  Five global accesses on four distinct kernel
-    parameters: the scale's 32-bit load at byte 0 of its own; the two 128-bit loads at the bf16 elements ``row x width + 16 t``
-    and eight elements on; the 64-bit store at byte ``row x width / 2 + 8 t`` of the codes; the byte store at the position of
-    block scale ``(row, t)`` in the 128 x 4 layout WRITTEN OUT in the test helpers (``scale_byte_index``) -- and what that store
-    writes is the E4M3 convert's code.  A row-major scale index, a dropped band term or another quarter of the atom FAILS here."""
-    rows = kcfg.MAX_ROWS  # the row ceiling: the largest element, code and scale index a served call forms
-    accesses = ptx_global_accesses(ptx, rows, THREADS)
-    assert sorted(a["op"] for a in accesses) == ["ld.global.b32", "ld.global.v4.b32", "ld.global.v4.b32", "st.global.b8", "st.global.v2.b32"], what
-    lost = [a["op"] for a in accesses if a["param"] is None]
-    assert not lost, f"{what}: the address of {lost} is not followed by the reader (an instruction it does not evaluate feeds it)"
-    by_op = {a["op"]: a for a in accesses}
-    row = torch.arange(rows, dtype=torch.int64).reshape(-1, 1)
-    block = torch.arange(THREADS, dtype=torch.int64).reshape(1, -1)
-    element = row * WIDTH + block * BLOCK
+    evaluated for every thread of every thread block of a ``MAX_ROWS`` call, slab by slab of rows).  With ``b`` the block of
+    sixteen a thread owns -- its thread index at one thread block a row; ``threads x (the thread block's index in its row) + its
+    thread index`` at two -- five global accesses on four distinct kernel parameters: the scale's 32-bit load at byte 0 of its
+    own; the two 128-bit loads at the bf16 elements ``row x width + 16 b`` and eight elements on; the 64-bit store at byte
+    ``row x width / 2 + 8 b`` of the codes; the byte store at the position of block scale ``(row, b)`` in the 128 x 4 layout
+    WRITTEN OUT in the test helpers (``scale_byte_index``) -- and what that store writes is the E4M3 convert's code.  Every block
+    of a row is addressed by exactly ONE thread of the grid, so no two threads write one byte.  A row-major scale index, a
+    dropped band term, another quarter of the atom, or a second thread block that addresses the first one's blocks FAILS here."""
+    parts, threads = LAUNCH_OF_WIDTH[width]
+    blocks = parts * threads
+    assert blocks * BLOCK == width
+    operands = None
+    for first_row in range(0, kcfg.MAX_ROWS, ADDRESS_SLAB_ROWS):  # up to the row ceiling: the largest element, code and scale index a served call forms
+        rows = min(ADDRESS_SLAB_ROWS, kcfg.MAX_ROWS - first_row)
+        accesses = ptx_global_accesses(ptx, rows, threads, parts, first_row)
+        assert sorted(a["op"] for a in accesses) == ["ld.global.b32", "ld.global.v4.b32", "ld.global.v4.b32", "st.global.b8", "st.global.v2.b32"], what
+        lost = [a["op"] for a in accesses if a["param"] is None]
+        assert not lost, f"{what}: the address of {lost} is not followed by the reader (an instruction it does not evaluate feeds it)"
+        by_op = {a["op"]: a for a in accesses}
+        row = torch.arange(first_row, first_row + rows, dtype=torch.int64).reshape(-1, 1)
+        block = torch.arange(blocks, dtype=torch.int64).reshape(1, -1)  # thread block by thread block of a row: its blocks in order
+        element = row * width + block * BLOCK
 
-    def at(access, want, name):
-        got = access["offset"].expand(rows, THREADS)
-        differing = got != want.expand(rows, THREADS)
-        first = tuple(int(v) for v in differing.nonzero()[0]) if bool(differing.any()) else None
-        assert first is None, (
-            f"{what}: {name} addresses another byte for {int(differing.sum())} of {rows * THREADS} (row, block) pairs "
-            f"(first at {first}: byte {int(got[first])}, want {int(want.expand(rows, THREADS)[first])})"
-        )
+        def at(access, want, name, distinct=False):
+            got = access["offset"].expand(rows, parts, threads).reshape(rows, blocks)
+            differing = got != want.expand(rows, blocks)
+            first = tuple(int(v) for v in differing.nonzero()[0]) if bool(differing.any()) else None
+            assert first is None, (
+                f"{what}: {name} addresses another byte for {int(differing.sum())} of {rows * blocks} (row, block) pairs of rows "
+                f"{first_row} .. {first_row + rows - 1} (first at row {first_row + first[0]}, block {first[1]}: byte {int(got[first])}, "
+                f"want {int(want.expand(rows, blocks)[first])})"
+            )
+            assert not distinct or got.unique().numel() == got.numel(), f"{what}: two threads address one byte with {name}"
 
-    row_loads = [a for a in accesses if a["op"] == "ld.global.v4.b32"]
-    at(by_op["ld.global.b32"], torch.zeros((), dtype=torch.int64), "the scale's load")
-    at(row_loads[0], 2 * element, "the first row load")
-    at(row_loads[1], 2 * (element + BLOCK // 2), "the second row load")
-    at(by_op["st.global.v2.b32"], row * (WIDTH // 2) + block * (BLOCK // 2), "the code store")
-    at(by_op["st.global.b8"], scale_byte_index(rows), "the scale byte's store")
-    operands = [by_op["ld.global.b32"]["param"], row_loads[0]["param"], by_op["st.global.v2.b32"]["param"], by_op["st.global.b8"]["param"]]
-    assert row_loads[1]["param"] == row_loads[0]["param"] and len(set(operands)) == 4, f"{what}: the accesses are not on four distinct operands: {operands}"
+        row_loads = [a for a in accesses if a["op"] == "ld.global.v4.b32"]
+        at(by_op["ld.global.b32"], torch.zeros((), dtype=torch.int64), "the scale's load")
+        at(row_loads[0], 2 * element, "the first row load", distinct=True)
+        at(row_loads[1], 2 * (element + BLOCK // 2), "the second row load", distinct=True)
+        at(by_op["st.global.v2.b32"], row * (width // 2) + block * (BLOCK // 2), "the code store", distinct=True)
+        at(by_op["st.global.b8"], scale_byte_index(first_row + rows, width)[first_row:], "the scale byte's store", distinct=True)
+        seen = [by_op["ld.global.b32"]["param"], row_loads[0]["param"], by_op["st.global.v2.b32"]["param"], by_op["st.global.b8"]["param"]]
+        assert row_loads[1]["param"] == row_loads[0]["param"] and len(set(seen)) == 4, f"{what}: the accesses are not on four distinct operands: {seen}"
+        assert operands in (None, seen), what
+        operands = seen
     convert = re.search(r"cvt\.rn\.satfinite\.e4m3x2\.f32\s+(\w+)\s*,[^;]*;\s*cvt\.u32\.u16\s+(%\w+)\s*,\s*\1\s*;", ptx)
     assert convert is not None, f"{what}: the E4M3 convert's code register"
     code = convert.group(2)
@@ -988,18 +1150,22 @@ def _assert_arm_sites(ops, lines, wait, release, what):
 
 @pytest.mark.cpu_only_test
 @pytest.mark.host_only(100)
+@pytest.mark.parametrize("width", WIDTHS, ids=wid)
 @pytest.mark.parametrize("arch, cc", (("sm_100a", (10, 0)), ("sm_103a", (10, 3)), ("sm_107a", (10, 7)), ("sm_120a", None)))
-def test_rendering_pins_the_convention(arch, cc, tmp_path):
+def test_rendering_pins_the_convention(arch, cc, width, tmp_path):
     """Trace-compile the kernel for a target on this box (fake tensors with symbolic extents: no device needed) under the three
-    launch arms and pin the instructions that ARE the contract.  ``sm_100a`` / ``sm_103a`` / ``sm_107a`` are the claimed targets;
-    ``sm_120a`` is rendered to show that the kernel ASSEMBLES there (the entry declines that class).
+    launch arms, at each served width, and pin the instructions that ARE the contract.  ``sm_100a`` / ``sm_103a`` / ``sm_107a``
+    are the claimed targets; ``sm_120a`` is rendered to show that the kernel ASSEMBLES there (the entry declines that class).
+    The rendering is a property of the kernel and the target: which compute capability the entry serves a width on is the
+    entry's list.  The two widths differ in the thread count, in the width's constants and in ONE integer term: the index of the
+    thread block in its row is read (``%ctaid.y``) only where a row has two thread blocks.
 
     In EVERY rendering, exactly (``PTX_PINS``): ONE 32-bit global load (the scale), two 128-bit global loads (the block), one 64-bit
     store (the codes), one byte store (the scale); fifteen ``max.f32`` on sixteen ``abs.f32``; nineteen ``mul.f32``; ONE E4M3 convert,
     the zero rule's one compare, two ``rcp.approx.ftz.f32``, eight E2M1 pair converts; fp32(1/6) once, as the bits ``0x3E2AAAAB``, and
     no reciprocal of a constant; NO division, no fused multiply-add, no shuffle, barrier or shared-memory access of any kind
-    (``PTX_ABSENT``), no ``.shared`` declaration; ``.reqntid 320``; the symbol = the kernel's name + the form text inside the first
-    100 characters; four kernel parameters.  THE DEPENDENT-LAUNCH SITES (``_assert_arm_sites``): the wait sits in the entry block,
+    (``PTX_ABSENT``), no ``.shared`` declaration; ``.reqntid 320`` (width 5120) or ``.reqntid 544`` (width 17408); the symbol =
+    the kernel's name + the form text inside the first 100 characters; four kernel parameters.  THE DEPENDENT-LAUNCH SITES (``_assert_arm_sites``): the wait sits in the entry block,
     behind the scale's load and in front of the first read of the row and of every store; the release is the very next instruction.
     THE ADDRESSES (``_assert_addresses``): the byte every global load and store addresses, evaluated from the PTX for every
     (row, block) of an 8192-row call -- the scale byte at its position in the 128 x 4 layout written out in the test helpers.
@@ -1029,38 +1195,40 @@ def test_rendering_pins_the_convention(arch, cc, tmp_path):
         except Exception:
             pytest.skip(f"this cutlass-dsl has no {arch}")
     cells = list(zip(LAUNCH_ARMS, LAUNCH_ARM_IDS))
-    compiler, kept, rejected = _render(tmp_path, arch, [_spec(arm) for arm, _ in cells])
+    row_ctas, threads = LAUNCH_OF_WIDTH[width]
+    compiler, kept, rejected = _render(tmp_path, arch, [_spec(arm, width=width) for arm, _ in cells])
     if rejected:
         if cc is None and all(_UNSERVED in text for text in rejected.values()):
             pytest.skip(f"the installed compiler flavour of the DSL (CUDA {compiler[0]}.{compiler[1]}) does not assemble {arch}")
         pytest.fail(f"{arch}: the trace-compile was rejected: {rejected}")
     bodies, decoded = {}, 0
     for arm, arm_id in cells:
-        files = kept.get(_spec(arm), [])
+        files = kept.get(_spec(arm, width=width), [])
         ptx_files = [f for f in files if f.endswith(".ptx")]
         assert len(ptx_files) == 1, f"{arch} {arm_id}: expected one PTX, kept {files}"
         ptx = Path(ptx_files[0]).read_text()
         lines = ptx.splitlines()
         ops = [tokens[0] for tokens in _statements(ptx)]
         wait, release = arm_id != "plain", arm_id == "wait-release"
-        what = f"{arch} {arm_id} (compiler CUDA {compiler[0]}.{compiler[1]})"
+        what = f"{arch} width {width} {arm_id} (compiler CUDA {compiler[0]}.{compiler[1]})"
         want = dict(PTX_PINS, **{"griddepcontrol.wait": int(wait), "griddepcontrol.launch_dependents": int(release)})
         got = {op: ops.count(op) for op in want}
         assert got == want, f"{what}: " + ", ".join(f"{k} {got[k]} (want {want[k]})" for k in want if got[k] != want[k])
         stray = sorted({op for op in ops if op.startswith(PTX_ABSENT)})
         assert not stray, f"{what}: {stray}"
         assert sum(op.startswith("ld.global") for op in ops) == 3 and sum(op.startswith("st.global") for op in ops) == 2, f"{what}: another global access"
-        assert ".shared" not in ptx and f".target {arch}" in ptx and f".reqntid {THREADS}, 1, 1" in ptx, what
+        assert ".shared" not in ptx and f".target {arch}" in ptx and f".reqntid {threads}, 1, 1" in ptx, what
+        assert ptx.count("%ctaid.x") == 1 and ptx.count("%ctaid.y") == int(row_ctas > 1) and "%ctaid.z" not in ptx, f"{what}: the thread block's indices"
         sixth = [tokens for tokens in _statements(ptx) if any("3E2AAAAB" in t.upper() or "1042983595" in t for t in tokens)]
         assert len(sixth) == 1 and sixth[0][0] == "mov.b32", f"{what}: fp32(1/6) as bits, once: {sixth}"
         constant_rcp = [tokens for tokens in _statements(ptx) if tokens[0].startswith("rcp.") and not tokens[-1].startswith("%")]
         assert not constant_rcp, f"{what}: a reciprocal of a constant: {constant_rcp}"
         assert len(re.findall(r"^\s*\.param", ptx, re.M)) == 4, f"{what}: the kernel's parameters"
         symbol = re.search(r"\.entry\s+(\w+)", ptx).group(1)
-        head = SYMBOL + str(_cfg(arm))
+        head = SYMBOL + str(_cfg(arm, width))
         assert symbol.startswith(head + "_") and len(head) <= 100, f"{what}: the symbol {symbol[:120]} does not carry the form in its first 100 characters"
         _assert_arm_sites(ops, lines, wait, release, what)
-        _assert_addresses(ptx, what)
+        _assert_addresses(ptx, what, width)
         bodies[arm_id] = _body(ptx)
         cubins = [f for f in files if f.endswith(".cubin")]
         sass = _sass(cubins[0]) if cubins else None
@@ -1091,43 +1259,48 @@ def test_rendering_pins_the_convention(arch, cc, tmp_path):
     for arm_id in ("wait", "wait-release"):
         assert _without_pdl_blocks(bodies[arm_id]) == _without_pdl_blocks(
             bodies["plain"]
-        ), f"{arch}: the {arm_id} arm changes more than its griddepcontrol blocks"
-    _RENDERED_BODIES[arch] = bodies
+        ), f"{arch} width {width}: the {arm_id} arm changes more than its griddepcontrol blocks"
+    _RENDERED_BODIES[arch, width] = bodies
     if not decoded:
-        pytest.skip(f"compiled + PTX pinned for {arch}; SASS half skipped: no nvdisasm candidate decodes the target")
+        pytest.skip(f"compiled + PTX pinned for {arch} at width {width}; SASS half skipped: no nvdisasm candidate decodes the target")
 
 
-def _arm_bodies(tmp_path, arch):
-    """The three launch arms' renderings of ``arch`` from their entry on (the symbol normalized): rendered once per session."""
-    if arch not in _RENDERED_BODIES:
+def _arm_bodies(tmp_path, arch, width=WIDTH):
+    """The three launch arms' renderings of ``arch`` at ``width`` from their entry on (the symbol normalized): rendered once per
+    session."""
+    if (arch, width) not in _RENDERED_BODIES:
         cells = list(zip(LAUNCH_ARMS, LAUNCH_ARM_IDS))
-        where = tmp_path / arch
+        where = tmp_path / f"{arch}_{width}"
         where.mkdir()
-        compiler, kept, rejected = _render(where, arch, [_spec(arm) for arm, _ in cells])
+        compiler, kept, rejected = _render(where, arch, [_spec(arm, width=width) for arm, _ in cells])
         assert not rejected, f"{arch} (compiler CUDA {compiler[0]}.{compiler[1]}): the trace-compile was rejected: {rejected}"
-        _RENDERED_BODIES[arch] = {arm_id: _body(Path(next(f for f in kept[_spec(arm)] if f.endswith(".ptx"))).read_text()) for arm, arm_id in cells}
-    return _RENDERED_BODIES[arch]
+        _RENDERED_BODIES[arch, width] = {
+            arm_id: _body(Path(next(f for f in kept[_spec(arm, width=width)] if f.endswith(".ptx"))).read_text()) for arm, arm_id in cells
+        }
+    return _RENDERED_BODIES[arch, width]
 
 
 @pytest.mark.cpu_only_test
+@pytest.mark.parametrize("width", WIDTHS, ids=wid)
 @pytest.mark.parametrize("arch, cc", (("sm_103a", (10, 3)), ("sm_107a", (10, 7))))
-def test_rendering_of_a_claimed_target_is_the_sm_100a_text(arch, cc, tmp_path):
+def test_rendering_of_a_claimed_target_is_the_sm_100a_text(arch, cc, width, tmp_path):
     """The kernel is arch-portable PTX: from its entry on (the ``.target`` line sits in the header in front of it) the rendering
-    for ``sm_103a`` and for ``sm_107a`` is, line for line, the ``sm_100a`` rendering of the same launch arm.  So the text whose
-    bytes the device cells check on a cc 10.0 part is the text the entry admits the other compute capability 10.x parts on; what
-    a part of another class adds is its own assembler and its own approximate reciprocal -- the device run that class is owed,
-    not another kernel.  A DSL that does not serve one of the two targets SKIPS with the gate's text."""
+    for ``sm_103a`` and for ``sm_107a`` is, line for line, the ``sm_100a`` rendering of the same launch arm and width.  So the
+    text whose bytes the device cells check on a cc 10.0 part is the text of the other compute capability 10.x parts; what a
+    part of another class adds is its own assembler and its own approximate reciprocal -- the device run that class is owed
+    (and, for width 17408, the entry's list of compute capabilities waits for), not another kernel.  A DSL that does not serve
+    one of the two targets SKIPS with the gate's text."""
     for target_cc in ((10, 0), cc):
         msg = entry._dsl_error(target_cc)
         if msg is not None:
             pytest.skip(msg)
-    reference, other = _arm_bodies(tmp_path, "sm_100a"), _arm_bodies(tmp_path, arch)
+    reference, other = _arm_bodies(tmp_path, "sm_100a", width), _arm_bodies(tmp_path, arch, width)
     for arm_id in LAUNCH_ARM_IDS:
         want, got = reference[arm_id].splitlines(), other[arm_id].splitlines()
         differing = [i for i, (a, b) in enumerate(zip(want, got)) if a != b]
         assert (
             len(want) == len(got) and not differing
-        ), f"{arch} {arm_id}: the rendering is not the sm_100a text ({len(got)} lines against {len(want)}; {len(differing)} differing" + (
+        ), f"{arch} width {width} {arm_id}: the rendering is not the sm_100a text ({len(got)} lines against {len(want)}; {len(differing)} differing" + (
             f", first at line {differing[0]}: {got[differing[0]]!r} against {want[differing[0]]!r})" if differing else ")"
         )
 
@@ -1201,7 +1374,8 @@ def test_scale_positions_are_those_a_block_scaled_fp4_multiply_reads(tmp_path):
 
 @pytest.mark.cpu_only_test
 def test_wiring_reader_refuses_a_miswired_kernel():
-    """The reader of the compiled kernel's wiring can FAIL: on a correct disassembly of the kernel's shape every fact holds, and each
+    """The reader of the compiled kernel's wiring can FAIL: on a correct disassembly of the kernel's shape every fact holds (also
+    with the stored words moved through register copies, exchanged copies being a wrong word order), and each
     of ten one-line changes -- swapped nibbles of one code byte, the two stored words exchanged, the first reciprocal taken of the
     scale value instead of the global scale, an unpredicated reciprocal, an unpredicated multiply between the reciprocals, the
     product in the scale convert's upper slot, the constant multiplied into the global scale first, the constant one unit lower, a
@@ -1297,13 +1471,23 @@ def test_wiring_reader_refuses_a_miswired_kernel():
     for other_zero in ("HFMA2 R22, -RZ, RZ, 0, 0",):  # another assembler's zero move is the same fact
         got = sass_wiring_facts(good.replace("IMAD.MOV.U32 R22, RZ, RZ, RZ", other_zero).splitlines())
         assert got is not None and all(got.values()), got
+    # the stored words may reach the store's register pair through register copies (the wide rendering's code does): the same
+    # facts, and the two copies exchanged are the two words exchanged
+    store = "/*05a0*/ STG.E.64 desc[UR4][R4.64], R6 ;"
+    copies = "/*0580*/ IMAD.MOV.U32 R26, RZ, RZ, {} ;\n/*0590*/ IMAD.MOV.U32 R27, RZ, RZ, {} ;\n/*05a0*/ STG.E.64 desc[UR4][R4.64], R26 ;"
+    assert good.count(store) == 1
+    got = sass_wiring_facts(good.replace(store, copies.format("R6", "R7")).splitlines())
+    assert got is not None and all(got.values()), got
+    got = sass_wiring_facts(good.replace(store, copies.format("R7", "R6")).splitlines())
+    assert got is not None and not got["code_order"], got
 
 
-def test_entry_binding_compiles_the_pinned_rendering(tmp_path):
+@pytest.mark.parametrize("width", WIDTHS, ids=wid)
+def test_entry_binding_compiles_the_pinned_rendering(width, tmp_path):
     """The launch arguments the ENTRY builds from CUDA tensors -- of 1 row and of 8192 rows -- compile to the PTX text of the
-    fake-tensor rendering pinned above, byte for byte, the kernel symbol and its parameter block included: the kernel the entry
-    ships is the pinned one whatever row count it is compiled at (no extent of an operand enters it).  Compile-only, for
-    ``sm_100a`` (a target both compiler flavours assemble): any CUDA device serves; nothing is launched."""
+    fake-tensor rendering pinned above, byte for byte, the kernel symbol and its parameter block included, at each served width:
+    the kernel the entry ships is the pinned one whatever row count it is compiled at (no extent of an operand enters it).
+    Compile-only, for ``sm_100a`` (a target both compiler flavours assemble): any CUDA device serves; nothing is launched."""
     if not torch.cuda.is_available():
         pytest.skip("a CUDA device is required to build the entry's launch arguments (any compute capability: the cell compiles, never launches)")
     msg = entry._dsl_error((10, 0))
@@ -1312,7 +1496,8 @@ def test_entry_binding_compiles_the_pinned_rendering(tmp_path):
     arm = (True, None)
     texts = []
     # one fresh process per rendering: inside one process the DSL serves the second binding from its own compile cache and keeps no file
-    for tag, spec in (("fake", _spec(arm)), ("rows1", _spec(arm, "bind", 1)), (f"rows{kcfg.MAX_ROWS}", _spec(arm, "bind", kcfg.MAX_ROWS))):
+    specs = (("fake", _spec(arm, width=width)), ("rows1", _spec(arm, "bind", 1, width)), (f"rows{kcfg.MAX_ROWS}", _spec(arm, "bind", kcfg.MAX_ROWS, width)))
+    for tag, spec in specs:
         sub = tmp_path / tag
         sub.mkdir()
         _, kept, rejected = _render(sub, "sm_100a", [spec])
@@ -1334,11 +1519,12 @@ def test_entry_binding_compiles_the_pinned_rendering(tmp_path):
 _ENTRIES = {}
 
 
-def _entry(dev, arm=(None, None)):
-    """One entry per (device, launch arm) for the cells that only launch (an entry is one compiled kernel for every row count)."""
-    key = (str(dev), arm)
+def _entry(dev, arm=(None, None), width=WIDTH):
+    """One entry per (device, launch arm, width) for the cells that only launch (an entry is one compiled kernel for every row
+    count)."""
+    key = (str(dev), arm, width)
     if key not in _ENTRIES:
-        _ENTRIES[key] = make_entry(dev, arm)
+        _ENTRIES[key] = make_entry(dev, arm, width)
     return _ENTRIES[key]
 
 
@@ -1359,11 +1545,11 @@ def _assert_same(got, want, label, names=("codes", "scales")):
         assert _same(got[name], want[name]), f"{label}: {name} differs in {differing} of {got[name].numel()} bytes"
 
 
-def _outs(rows, dev, extra=0, codes_fill=0xA5, scales_fill=0):
+def _outs(rows, dev, extra=0, codes_fill=0xA5, scales_fill=0, width=WIDTH):
     """Fresh caller-owned outputs of ``rows`` rows (``extra`` more code rows and, with them, one more scale band)."""
     return dict(
-        codes=torch.full((rows + extra, WIDTH // 2), codes_fill, dtype=U8, device=dev),
-        scales=torch.full((scale_rows(rows) + (128 if extra else 0), BLOCKS), scales_fill, dtype=U8, device=dev).view(E4M3),
+        codes=torch.full((rows + extra, width // 2), codes_fill, dtype=U8, device=dev),
+        scales=torch.full((scale_rows(rows) + (128 if extra else 0), width // BLOCK), scales_fill, dtype=U8, device=dev).view(E4M3),
     )
 
 
@@ -1416,6 +1602,110 @@ def test_matches_the_reference_at_the_row_ceiling(rows):
     assert len(k.compiled) == 1, "the compiled kernel of every other row count served the ceiling"
 
 
+@pytest.mark.parametrize("rows", WIDE_ROWS, ids=lambda rows: f"rows{rows}")
+def test_wide_rows_match_the_reference(rows):
+    """Width 17408 -- two thread blocks a row -- at 1, 64, 65, 128 and 8192 rows (a row alone, the producer's one-tile call and the
+    first row behind it, one whole scale band, the row ceiling: 64 whole bands and the last served element index), structured
+    operands, the wait + release arm, entry-owned outputs.  Under the non-power-of-two plain scale the call is held to the
+    reference slab by slab of 512 rows: every block scale bitwise through the layout, every code inside the two-code bracket, the
+    padded rows zero.  Under the power-of-two scale 0.25 the LAST rows of the call are the exact rows (every rounding tie in both
+    signs under every power-of-two block scale, signed zeros, an underflowing and a saturating block): there every code is ONE
+    code, pinned bitwise, in both thread blocks of the row and at the far end of the address range.  Then the same operands 512
+    rows per call write the bytes of the one call: the row count moved nothing."""
+    dev = _device_or_skip(WIDE_WIDTH)
+    k = _entry(dev, (True, None), WIDE_WIDTH)
+    assert k.launch_shape_for(rows) == ((rows, 2, 1), (WIDE_WIDTH // BLOCK // 2, 1, 1), 0)
+    for bits in (ODD_SCALE_BITS, QUARTER_SCALE_BITS):
+        scale = scale_tensor(bits, dev)
+        x = make_operands(rows, "cpu", seed=17 + rows, kind="structured", width=WIDE_WIDTH)
+        if bits == QUARTER_SCALE_BITS:
+            exact = exact_operands(bits, WIDE_WIDTH)
+            x[max(0, rows - exact.shape[0]) :] = exact[: min(rows, exact.shape[0])]
+        x = x.to(dev)
+        whole = _snap(k, x, scale)
+        assert tuple(whole["codes"].shape) == (rows, WIDE_WIDTH // 2) and tuple(whole["scales"].shape) == (scale_rows(rows), WIDE_BLOCKS)
+        for begin in range(0, rows, WIDE_SLAB_ROWS):
+            end = min(rows, begin + WIDE_SLAB_ROWS)
+            bands = whole["scales"][begin : begin + scale_rows(end - begin)]
+            label = f"width {WIDE_WIDTH} {scale_id(bits)} rows {begin} .. {end - 1} of ONE call of {rows} rows"
+            assert_reference(whole["codes"][begin:end], bands, x[begin:end], scale, label=label)
+        if rows > WIDE_SLAB_ROWS:
+            pieces = [_snap(k, x[b : b + WIDE_SLAB_ROWS], scale) for b in range(0, rows, WIDE_SLAB_ROWS)]
+            assert torch.equal(
+                torch.cat([piece["codes"] for piece in pieces]), whole["codes"]
+            ), f"the codes of ONE call of {rows} rows against {len(pieces)} calls"
+            chunked = torch.cat([scale_bytes_of_rows(piece["scales"], piece["codes"].shape[0], WIDE_WIDTH) for piece in pieces])
+            assert torch.equal(chunked, scale_bytes_of_rows(whole["scales"], rows, WIDE_WIDTH)), f"the block scales of ONE call of {rows} rows"
+    assert len(k.compiled) == 1, "one compiled kernel served every row count of the width"
+
+
+def test_wide_row_writes_each_half_from_its_own_thread_block():
+    """The seam of a 17408-wide row: block 543 is the last block of the row's first thread block, block 544 the first of its
+    second.  Three rows whose every block holds its own index as a value (block ``b`` of row ``r``: the maximum ``6 x 2^(r % 3)``
+    at position ``b % 16``, and ``(b % 7 + 1) / 2`` in the other positions -- so two neighbouring blocks differ in their codes),
+    under the scale 0.25: every code and every block scale is pinned bitwise by the reference, and a block's eight code bytes
+    and its scale byte are the bytes of the same sixteen values in ANY other block of the row -- the row moved by 544 blocks
+    (its halves exchanged) writes the first call's bytes moved by 544 blocks.  A second thread block that addressed the first
+    one's blocks leaves the upper half of every row at the sentinel."""
+    dev = _device_or_skip(WIDE_WIDTH)
+    half = WIDE_BLOCKS // 2
+    rows = 3
+    b = torch.arange(WIDE_BLOCKS)
+    x = ((b % 7 + 1).float() / 2).reshape(1, WIDE_BLOCKS, 1).repeat(rows, 1, BLOCK)
+    for r in range(rows):
+        x[r, b, b % BLOCK] = 6.0 * 2.0 ** (r % 3)
+    x = x.reshape(rows, WIDE_WIDTH).bfloat16()
+    moved = x.reshape(rows, 2, half * BLOCK).flip(1).reshape(rows, WIDE_WIDTH).contiguous()
+    scale = scale_tensor(QUARTER_SCALE_BITS, dev)
+    for arm in LAUNCH_ARMS:
+        k = _entry(dev, arm, WIDE_WIDTH)
+        got = _snap(k, x.to(dev), scale, **_outs(rows, dev, width=WIDE_WIDTH))
+        assert_reference(got["codes"], got["scales"], x, scale, label="the seam rows")
+        stored = scale_bytes_of_rows(got["scales"], rows, WIDE_WIDTH)
+        assert bool(exact_blocks(stored, scale).all()), "every block of the seam rows is exact: one code per element"
+        codes = got["codes"].cpu().reshape(rows, WIDE_BLOCKS, BLOCK // 2)
+        assert not bool((codes == 0xA5).all(dim=2).any()), "a block of the row kept the sentinel"
+        assert not torch.equal(codes[:, half - 1], codes[:, half]) and not torch.equal(codes[:, 0], codes[:, half]), "the seam blocks hold their own values"
+        other = _snap(k, moved.to(dev), scale, **_outs(rows, dev, width=WIDE_WIDTH))
+        other_codes = other["codes"].cpu().reshape(rows, 2, half, BLOCK // 2).flip(1).reshape(rows, WIDE_BLOCKS, BLOCK // 2)
+        assert torch.equal(other_codes, codes), "a block's codes follow its values across the seam"
+        other_scales = scale_bytes_of_rows(other["scales"], rows, WIDE_WIDTH).reshape(rows, 2, half).flip(1).reshape(rows, WIDE_BLOCKS)
+        assert torch.equal(other_scales, stored), "a block's scale follows its values across the seam"
+
+
+def test_width_17408_declines_by_name_on_a_part_it_is_not_listed_for():
+    """The device half of the width's accept / reject pair, on a cc 10.x part OUTSIDE the width's list (cc 10.3): the part serves
+    width 5120 -- one launch, held to the reference -- and declines width 17408 by name in ``compile()``, ``compile(rows)`` and
+    the first call, which launches nothing (the caller's outputs keep their sentinel).  On a listed part the pair's accept half
+    is every 17408 cell of this module and its reject half has no device to run on: a skip that says so."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    dev = torch.device("cuda", torch.cuda.current_device())
+    cc = torch.cuda.get_device_capability(dev)
+    if not entry.cc_supported(cc):
+        pytest.skip(f"the FP4 row quantization decode step serves cc 10.x; this device is {cc[0]}.{cc[1]}")
+    text = entry.width_cc_error(WIDE_WIDTH, cc)
+    if text is None:
+        pytest.skip(f"cc {cc[0]}.{cc[1]} is on the list of width {WIDE_WIDTH}: the decline needs a cc 10.x part that is not (cc 10.3)")
+    if entry._dsl_error(cc) is not None:
+        pytest.skip(entry._dsl_error(cc))
+    scale = scale_tensor(ODD_SCALE_BITS, dev)
+    x = make_operands(3, dev, seed=5)
+    got = _snap(_entry(dev), x, scale)
+    assert_reference(got["codes"], got["scales"], x, scale, label="width 5120 on a part that declines width 17408")
+    k = make_entry(dev, width=WIDE_WIDTH)
+    for rows in (None, 3):
+        with pytest.raises(NotImplementedError, match=re.escape(text) + "$"):
+            k.compile(rows)
+    wide = make_operands(3, dev, seed=6, width=WIDE_WIDTH)
+    sentinel = _outs(3, dev, codes_fill=0x77, scales_fill=0x77, width=WIDE_WIDTH)
+    with pytest.raises(NotImplementedError, match=re.escape(text) + "$"):
+        k(wide, scale, **sentinel)
+    torch.cuda.synchronize()
+    assert bool((sentinel["codes"] == 0x77).all()) and bool((sentinel["scales"].view(U8) == 0x77).all()), "a declined call launches nothing"
+    assert not k.compiled and not k.buffers, "a declined compile builds and allocates nothing"
+
+
 @pytest.mark.parametrize("bits", SCALE_BITS, ids=[scale_id(b) for b in SCALE_BITS])
 def test_scale_byte_of_every_block_maximum(bits):
     """EVERY finite bf16 magnitude as the maximum of one block (32,640 blocks, one call of 102 rows), per global scale: the stored
@@ -1436,21 +1726,22 @@ def test_scale_byte_of_every_block_maximum(bits):
     assert_reference(got["codes"], got["scales"], x, scale, label=f"{scale_id(bits)} every block maximum")
 
 
+@pytest.mark.parametrize("width", WIDTHS, ids=wid)
 @pytest.mark.parametrize("bits", POWER_OF_TWO_SCALE_BITS, ids=[scale_id(b) for b in POWER_OF_TWO_SCALE_BITS])
-def test_exact_cells(bits):
+def test_exact_cells(bits, width):
     """Power-of-two global scales and block scales: both reciprocals are exact, so EVERY code is pinned BITWISE.  Row by row
     (``exact_operands``): every E2M1 rounding tie (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5 times the step, both signs) goes to the even
     code, under every power-of-two block scale E4M3 holds and with the block maximum at each of the sixteen positions; zeros of both
     signs encode as 0 and 8 under scale byte 0; a block whose scale underflows to the zero code encodes as zeros with the signs
     kept; a block of the largest finite bf16 magnitude saturates its scale at ``0x7E`` and its large elements at +-6; bf16
-    subnormals have scale byte 0."""
-    dev = _device_or_skip()
-    x = exact_operands(bits)
+    subnormals have scale byte 0.  At width 17408 the tie row spans both thread blocks of its row."""
+    dev = _device_or_skip(width)
+    x = exact_operands(bits, width)
     scale = scale_tensor(bits, dev)
     for arm in LAUNCH_ARMS:
-        got = _snap(_entry(dev, arm), x.to(dev), scale)
-        assert_reference(got["codes"], got["scales"], x, scale, label=f"exact {scale_id(bits)}")
-        stored = scale_bytes_of_rows(got["scales"], x.shape[0])
+        got = _snap(_entry(dev, arm, width), x.to(dev), scale)
+        assert_reference(got["codes"], got["scales"], x, scale, label=f"exact {scale_id(bits)} width {width}")
+        stored = scale_bytes_of_rows(got["scales"], x.shape[0], width)
         codes = unpack_e2m1(got["codes"].cpu())
         want = exact_codes(x, stored, scale)
         rows = [r for name, r in EXACT_ROWS.items() if name != "saturating"]
@@ -1460,7 +1751,7 @@ def test_exact_cells(bits):
         ), f"exact {scale_id(bits)}: {int(bad.sum())} codes differ from e2m1(x x gs / F) (first at {tuple(int(v) for v in bad.nonzero()[0])})"
         ties = stored[EXACT_ROWS["ties"]]
         assert set(ties.tolist()) == {int(v) for v in torch.exp2(torch.arange(-9.0, 9.0)).to(E4M3).view(U8)}, "every power-of-two block scale"
-        tie_row = x[EXACT_ROWS["ties"]].float().reshape(BLOCKS, BLOCK)
+        tie_row = x[EXACT_ROWS["ties"]].float().reshape(width // BLOCK, BLOCK)
         assert set(tie_row.abs().argmax(dim=1).tolist()) == set(range(BLOCK)), "the block maximum sits at each of the sixteen positions"
         assert bool((stored[EXACT_ROWS["zeros"]] == 0).all()) and set(codes[EXACT_ROWS["zeros"]].tolist()) == {0, 8}
         assert bool((stored[EXACT_ROWS["underflow"]] == 0).all()) and set(codes[EXACT_ROWS["underflow"]].tolist()) == {0, 8}
@@ -1488,6 +1779,49 @@ def test_codes_equal_the_norm_entrys_nvfp4_form(rows):
         want = dict(codes=codes.clone(), scales=scales.clone())
         got = _snap(_entry(dev), out.clone(), scale)
         _assert_same(got, want, f"rows {rows} {scale_id(bits)}: this entry on the norm entry's bf16 rows")
+
+
+def test_codes_equal_the_gate_up_entrys_bytes_on_exact_ties():
+    """Two kernels of one convention at width 17408: ``cudnn.SwigluFp4Decode`` at ``Geometry(5120, 17408)`` quantizes its bf16
+    values ``v`` in the launch that forms them; this entry quantizes the same ``v`` under the same global scale.  64 rows of the
+    exact case (``gate_up_tie_case``: gates 0 or at least 32, every product a bf16 value, ``v`` known on the host): in every block
+    seven channels sit EXACTLY ON a midpoint of the code grid, in both signs, and two are signed zeros.  The codes and the scale
+    buffer of the two kernels are the SAME bytes -- a tie is where two encoders of one bracket could part -- and both are the
+    reference's one code per element (the even code on a tie)."""
+    dev = _device_or_skip(WIDE_WIDTH)
+    from cudnn.gemm.frost.swiglu_decode import swiglu_fp4_decode as gate_up
+
+    msg = gate_up.dsl_error(torch.cuda.get_device_capability(dev))
+    if msg is not None:
+        pytest.skip(msg)
+    rows = 64
+    case = gate_up_tie_case(rows)
+    scale = scale_tensor(GATE_UP_SCALE_BITS, dev)
+    producer = cudnn.SwigluFp4Decode(dev, cudnn.gemm.SwigluGeometry(GATE_UP_HIDDEN, WIDE_WIDTH))
+    weight, weight_scale = gate_up.interleave_gate_up(case["weight"].to(dev), atoms_of(case["weight_scale"]).to(dev))
+    produced = _outs(rows, dev, width=WIDE_WIDTH)
+    producer(
+        weight,
+        weight_scale,
+        case["activation"].to(dev),
+        atoms_of(case["activation_scale"]).to(dev),
+        scale_tensor(0x3F800000, dev),
+        scale,
+        produced["codes"],
+        produced["scales"].reshape(-1),
+    )
+    torch.cuda.synchronize()
+    want = dict(codes=produced["codes"].clone(), scales=produced["scales"].clone())
+    v = case["v"]
+    for arm in LAUNCH_ARMS:
+        got = _snap(_entry(dev, arm, WIDE_WIDTH), v.to(dev), scale, **_outs(rows, dev, width=WIDE_WIDTH))
+        _assert_same(got, want, f"this entry on the gate / up entry's bf16 values ({rows} rows, width {WIDE_WIDTH})")
+        assert_reference(got["codes"], got["scales"], v, scale, label="the gate / up exact case")
+        stored = scale_bytes_of_rows(got["scales"], rows, WIDE_WIDTH)
+        assert bool(exact_blocks(stored, scale).all()), "every block of the case is exact: one code per element"
+        codes = unpack_e2m1(got["codes"].cpu())
+        assert torch.equal(codes, exact_codes(v, stored, scale)), "the codes of the exact case"
+        assert set((codes[:, case["ties"]] & 7).unique().tolist()) == {0, 2, 4, 6}, "a tie rounds to the even code"
 
 
 def test_nan_and_infinity_blocks_touch_only_their_block():
@@ -2239,16 +2573,19 @@ def test_entry_on_another_device_launches_there_and_keeps_the_callers_device_cur
     assert_reference(codes, scales, x, scale, label="an entry on a non-current device")
 
 
+@pytest.mark.parametrize("width", WIDTHS, ids=wid)
 @pytest.mark.parametrize("arm, arm_id", list(zip(LAUNCH_ARMS, LAUNCH_ARM_IDS)), ids=LAUNCH_ARM_IDS)
 @pytest.mark.parametrize("rows", (1, 6, 160))
-def test_launch_facts_equal_the_profilers_record_of_a_launch(rows, arm, arm_id):
+def test_launch_facts_equal_the_profilers_record_of_a_launch(rows, arm, arm_id, width):
     """One call is ONE kernel launch whose profiler record equals the entry's launch facts: the kernel's name is the entry's symbol
     of the compiled form -- which carries the form's text directly behind the kernel's name -- and grid, block and shared memory
-    (zero) are the launch shape.  Before the first compile the entry names no symbol."""
-    dev = _device_or_skip()
-    k = make_entry(dev, arm)
+    (zero) are the launch shape: one thread block a row at width 5120, two at width 17408.  Before the first compile the entry
+    names no symbol."""
+    dev = _device_or_skip(width)
+    k = make_entry(dev, arm, width)
     assert k.kernel_symbols_for(rows) == (), "nothing is compiled yet"
-    x = make_operands(rows, dev, seed=95)
+    assert k.launch_shape_for(rows).grid == (rows, LAUNCH_OF_WIDTH[width][0], 1) and k.launch_shape_for(rows).block == (LAUNCH_OF_WIDTH[width][1], 1, 1)
+    x = make_operands(rows, dev, seed=95, width=width)
     scale = scale_tensor(ODD_SCALE_BITS, dev)
     record = assert_facts_equal_the_launch(k, lambda: k(x, scale), rows)
     head = SYMBOL + str(k.cfg)

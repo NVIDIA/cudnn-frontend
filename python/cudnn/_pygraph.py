@@ -75,6 +75,15 @@ def _default_backend_handle() -> int:
 _IN_DEVICE_SCOPE: contextvars.ContextVar = contextvars.ContextVar("cudnn_pygraph_in_device_scope", default=False)
 
 
+def _refuse_lazy_bits(data: Any, uid: int) -> None:
+    """Refuse a torch view with the lazy negative / conjugate bit: its memory holds the opposite values. The native
+    reader applies the same rule to the buffers it reads."""
+    for bit, remedy in (("is_neg", "negative bit set (resolve it with .resolve_neg())"), ("is_conj", "conjugate bit set (resolve it with .resolve_conj())")):
+        probe = getattr(data, bit, None)
+        if probe is not None and probe():
+            raise ValueError(f"the buffer for tensor uid {uid} is a lazy view whose memory holds the opposite values: it has the {remedy}")
+
+
 def _device_scope(handle: Any, stream: Any = None):
     """Scope device facts and JIT builds to ``handle``'s GPU (no device scope without a handle) and
     to the green-context partition of ``stream`` (default: the handle's, else the caller's)."""
@@ -1848,6 +1857,16 @@ class pygraph:
             return self
         return self._filter_notes("numerical", notes, keep=True)
 
+    def _backend_entry_barred(self, cfg) -> bool:
+        """Whether a filter set before planning bars backend entry ``cfg``: the
+        same rule ``_barred_indices`` applies to a backend entry once it is ranked."""
+        if self._requires_batch_invariant:
+            return True
+        if not self._barred_names or cfg.cpp_index is None:
+            return False
+        name = self._lowered_graph.get_plan_name_at_index(cfg.cpp_index)
+        return any(p in name for p in self._barred_names)
+
     @property
     def _requires_batch_invariant(self) -> bool:
         return bool(self._note_filters) and ("numerical", cudnn.numerical_note.BATCH_INVARIANT, True) in self._note_filters
@@ -2768,6 +2787,11 @@ class pygraph:
                     self._normalize_ordered(tensor_dict, tensor_uids, workspace, None, None, None)
                     uid_to_data = dict(self._data_bindings)
                     uid_to_data.update(zip(tensor_uids, tensor_dict))
+                else:
+                    # The map reaches this plan unread: apply the readers' lazy-bit refusal here.
+                    for uid, data in uid_to_data.items():
+                        if type(data) is not int:
+                            _refuse_lazy_bits(data, uid)
                 plan.execute(self, uid_to_data, ctx)
             return
 
@@ -2929,6 +2953,8 @@ class pygraph:
                 continue
             if type(data) is int:
                 from_graph.append(i)
+            else:
+                _refuse_lazy_bits(data, order[i])
             ptr, tensor, (dev_type, dev_id), observed = self._describe_observed(data, order[i])
             if (observed is not None and observed < 0) or any(extent < 0 for extent in tensor.dim):
                 raise ValueError(f"the buffer for tensor uid {order[i]} reports a negative size")
@@ -3234,7 +3260,12 @@ class pygraph:
 
             return cudnn._pybind_module._get_data_ptr(d)  # dlpack fallback
 
-        return {uid: _ptr(d) for uid, d in uid_to_data.items()}, (_ptr(workspace) if workspace is not None else 0)
+        def _operand_ptr(uid, d):
+            if type(d) is not int:
+                _refuse_lazy_bits(d, uid)
+            return _ptr(d)
+
+        return {uid: _operand_ptr(uid, d) for uid, d in uid_to_data.items()}, (_ptr(workspace) if workspace is not None else 0)
 
     def get_cuda_graph_retention(self):
         """The CUDA graph retention mode in effect for this graph: the one passed as

@@ -56,7 +56,7 @@ def route_table(ids, first, experts, rows):
 class Nvfp4Training:
     weight_storage_mode = "contiguous"
 
-    def __init__(self, resolved, device):
+    def __init__(self, resolved, device, *, peers):
         from ._nvfp4_compat import require_nvfp4_cutedsl
 
         require_nvfp4_cutedsl("Blackwell NVFP4 MoE training", device)
@@ -318,12 +318,12 @@ class Nvfp4Training:
         self.weight_join = torch.cuda.Event()
         from ._nvfp4_peer import TileExchange
 
-        self.exchange = TileExchange(self)
+        self.exchange = TileExchange(self, connect=peers.connect)
         self.fused = None
         if self.path.nvfp4_fused_forward:
             from ._nvfp4_fused import FusedForward
 
-            self.fused = FusedForward(self)
+            self.fused = FusedForward(self, peers=peers)
             out_shape, out_stride, out_dtype, _ = self.requirements["output"]
             self.requirements["output"] = (out_shape, out_stride, out_dtype, self.fused.out_align)
             self.grouped_forward = None
@@ -736,6 +736,10 @@ class Nvfp4Training:
         if not isinstance(bundle, cls):
             raise TypeError(f"expected {cls.__name__}")
         items = {f.name: getattr(bundle, f.name) for f in fields(cls)}
+        if cls is MoeEpTrainingForwardOutputs:
+            for name in ("shared_fc1_preact", "shared_fc1_a", "shared_fc1_sfa", "shared_output"):
+                if items.pop(name) is not None:
+                    raise ValueError(f"out.{name} requires Shared Expert forward")
         if cls is MoeEpTrainingForwardOutputs and self.recompute_fc1:
             for skipped in ("fc1_preact", "saved_a", "saved_sfa"):
                 if items[skipped] is not None:

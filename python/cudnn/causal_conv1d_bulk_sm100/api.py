@@ -31,6 +31,7 @@ from cudnn._causal_conv1d_arch import (
     uses_vec8_schedule,
 )
 from cudnn.frost.buffers import CUTEDSL_MIN_VERSION, cutedsl_state, cutedsl_too_old
+from cudnn.frost.compiled_cache import compile_cached
 
 _API_CACHE = OrderedDict()
 _API_CACHE_LOCK = threading.Lock()
@@ -83,6 +84,45 @@ def _require_storage_alignment(tensor: torch.Tensor, alignment: int, name: str) 
     remainder = tensor.data_ptr() % alignment
     if remainder:
         raise ValueError(f"{name} data pointer must be {alignment}-byte aligned, " f"got address modulo {alignment} = {remainder}")
+
+
+def _lazy_negative_view_error(name: str) -> str:
+    return (
+        f"{name} is a lazy negative view (Tensor.is_neg()): its storage holds the negation of its values, and the kernel "
+        "reads and writes storage. Pass a tensor without the bit; resolve_neg() resolves an input"
+    )
+
+
+def _zero_tensor_error(name: str) -> str:
+    return (
+        f"{name} is a zero tensor (Tensor._is_zerotensor()): it has no storage, and the kernel reads and writes storage. "
+        "Pass a tensor with storage; clone() gives a zero tensor one"
+    )
+
+
+def _stored_values_error(tensor: torch.Tensor, name: str) -> Optional[str]:
+    """Say why the storage of ``tensor`` does not hold its values, or None.
+
+    A lazy negative view has the shape, the strides and the address of the
+    tensor it views, and no operand of the kernel carries its sign.  A zero
+    tensor has a layout and no storage: its data pointer is an offset from
+    null, aligned wherever that offset is.  Every layout check passes both.
+    The answer reads two flags of the tensor.
+    """
+
+    if tensor.is_neg():
+        return _lazy_negative_view_error(name)
+    if tensor._is_zerotensor():
+        return _zero_tensor_error(name)
+    return None
+
+
+def _require_stored_values(tensor: torch.Tensor, name: str) -> None:
+    """Turn away a lazy negative view and a zero tensor."""
+
+    error = _stored_values_error(tensor, name)
+    if error is not None:
+        raise ValueError(error)
 
 
 def _packed_num_sequences(cu_seqlens: torch.Tensor, total_tokens: int) -> int:
@@ -138,31 +178,51 @@ def _make_packed_fake_operands(api: APIBase, cu_seqlens_desc, state_descs, assum
     return fake_cu_seqlens, fake_states
 
 
+def _tensor_byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+    """Half-open device byte range a tensor addresses, the bytes between the rows of a pitched view included."""
+
+    begin = tensor.data_ptr()
+    if tensor.numel() == 0:
+        return begin, begin
+    last_element = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+    return begin, begin + (last_element + 1) * tensor.element_size()
+
+
 def _tensors_overlap(lhs: torch.Tensor, rhs: torch.Tensor) -> bool:
-    """Return whether two exact-contiguous tensors share any device bytes.
+    """Return whether two tensors share any device bytes.
 
     ``torch._C._overlaps`` only compares PyTorch Storage identity.  DLPack can
-    wrap the same device address in a distinct Storage, so use the byte spans
-    guaranteed by this API's exact-contiguous tensor contract instead.
+    wrap the same device address in a distinct Storage, so compare the byte
+    spans addressed through shape and stride.  For an exact-contiguous tensor
+    that span is its element count; for X rows at a pitch it conservatively
+    includes the bytes between the rows.
     """
 
-    lhs_begin = lhs.data_ptr()
-    rhs_begin = rhs.data_ptr()
-    lhs_end = lhs_begin + lhs.numel() * lhs.element_size()
-    rhs_end = rhs_begin + rhs.numel() * rhs.element_size()
+    lhs_begin, lhs_end = _tensor_byte_span(lhs)
+    rhs_begin, rhs_end = _tensor_byte_span(rhs)
     return lhs_begin < rhs_end and rhs_begin < lhs_end
 
 
 class CausalConv1dBulkFwdSm100(APIBase):
     """Compile and execute BF16 width-four bulk causal convolution.
 
-    The native layout is contiguous ``x[B, T, D]`` and ``weight[D, 4]``.
-    Dense mode treats each batch row as a sequence.  Packed mode requires
+    The native layout is ``x[B, T, D]`` with strides ``(T * P, P, 1)`` and
+    contiguous ``weight[D, 4]``.  ``P`` is the row pitch of ``x`` in elements:
+    ``P == D`` is contiguous storage; the vector schedule also reads rows that
+    stand at a pitch ``P > D`` with ``P % 8 == 0``, where they are.  The pitch is
+    compiled in, so an object serves the pitch of its sample.  The output is
+    always contiguous.  Dense mode treats each batch row as a sequence.  Packed mode requires
     ``B == 1`` and a CUDA int32 ``cu_seqlens[N + 1]`` tensor.  Optional initial
     and final states use the full-width ``[N, D, 4]`` decode-cache layout.
 
     An optional contiguous BF16 ``bias[D]`` is added before SiLU.  The operation
     remains inference-only until the matching backward primitive exists.
+
+    The kernel reads and writes storage.  A lazy negative view
+    (``Tensor.is_neg()``) of any operand stores the negation of its values,
+    and a zero tensor (``Tensor._is_zerotensor()``) has no storage, so both
+    are rejected with ``ValueError``: a sample by ``check_support()``, a
+    tensor of a call by every ``execute()``.
     """
 
     def __init__(
@@ -208,7 +268,11 @@ class CausalConv1dBulkFwdSm100(APIBase):
         # CuTe during compilation.
         # Metadata-only samples have no pointer to validate. Defer their
         # alignment check to the live tensors passed to execute().
+        # The lazy negative bit and the zero-tensor flag are not layout
+        # either: note what a sample that carries one is declined with by
+        # check_support(); execute() asks the live tensors.
         self._sample_alignment_remainders = {}
+        self._sample_storage_errors = []
         for name, sample, alignment in (
             ("X", sample_x, 16),
             ("Weight", sample_weight, 16),
@@ -221,10 +285,14 @@ class CausalConv1dBulkFwdSm100(APIBase):
             data_ptr = getattr(sample, "data_ptr", None)
             if callable(data_ptr):
                 self._sample_alignment_remainders[name] = data_ptr() % alignment
+            storage_error = _stored_values_error(sample, name) if isinstance(sample, torch.Tensor) else None
+            if storage_error is not None:
+                self._sample_storage_errors.append(storage_error)
 
         self.batch_size = None
         self.sample_sequence_length = None
         self.n_channels = None
+        self.x_row_pitch = None
         self.num_sequences = None
         self.compute_capability = None
         self.use_vec8_schedule = None
@@ -302,11 +370,17 @@ class CausalConv1dBulkFwdSm100(APIBase):
         if self.final_state_desc is not None:
             self._check_tensor_shape(self.final_state_desc, (num_sequences, n_channels, 4), "Final state")
 
-        self._check_tensor_stride(
-            self.x_desc,
-            stride=(sequence_length * n_channels, n_channels, 1),
-            name="X",
-            extra_error_msg="X must be [B, T, D] contiguous",
+        # The kernel steps x.stride[0] elements a token row over the flat [B * T, D] view, so the batch axis must continue the
+        # same pitch, and a row beside the next (P > D) must still start on the 16-byte boundary of the vector loads.
+        x_batch_stride, x_row_pitch, x_channel_stride = self.x_desc.stride
+        self._value_error_if(
+            x_channel_stride != 1 or x_batch_stride != sequence_length * x_row_pitch,
+            "X must be [B, T, D] with strides (T * P, P, 1), contiguous (P == D) or rows at a pitch P > D, " f"got stride {self.x_desc.stride}",
+        )
+        self._value_error_if(x_row_pitch < n_channels, f"X row pitch P must be at least D={n_channels}, got P={x_row_pitch}")
+        self._value_error_if(
+            x_row_pitch > n_channels and x_row_pitch % 8 != 0,
+            "Pitched X rows must start at 16-byte-aligned addresses (P % 8 == 0), " f"got D={n_channels}, P={x_row_pitch}",
         )
         self._check_tensor_stride(
             self.weight_desc,
@@ -365,6 +439,8 @@ class CausalConv1dBulkFwdSm100(APIBase):
                 remainder != 0,
                 f"{name} data pointer must be {alignment}-byte aligned, " f"got address modulo {alignment} = {remainder}",
             )
+        for storage_error in self._sample_storage_errors:
+            self._value_error_if(True, storage_error)
 
         descs = [
             ("X", self.x_desc),
@@ -394,6 +470,10 @@ class CausalConv1dBulkFwdSm100(APIBase):
         use_vec8_schedule = uses_vec8_schedule(compute_capability, n_channels)
         if not use_vec8_schedule:
             self._value_error_if(
+                x_row_pitch != n_channels,
+                f"The scalar schedule requires contiguous X rows (P == D), got D={n_channels}, P={x_row_pitch}",
+            )
+            self._value_error_if(
                 batch_size * sequence_length * n_channels > _INT32_MAX,
                 "The scalar schedule requires X and Output to contain at most " f"{_INT32_MAX} elements",
             )
@@ -406,6 +486,7 @@ class CausalConv1dBulkFwdSm100(APIBase):
         self.batch_size = batch_size
         self.sample_sequence_length = sequence_length
         self.n_channels = n_channels
+        self.x_row_pitch = x_row_pitch
         self.num_sequences = num_sequences
         self.compute_capability = compute_capability
         self.use_vec8_schedule = use_vec8_schedule
@@ -425,7 +506,7 @@ class CausalConv1dBulkFwdSm100(APIBase):
         fake_x = self._make_fake_cute_tensor(
             dtype=self.x_desc.dtype,
             shape=(valid_tokens, self.n_channels),
-            stride=(self.n_channels, 1),
+            stride=(self.x_row_pitch, 1),
             assumed_align=16,
         )
         fake_weight = self._make_fake_cute_tensor_from_desc(self.weight_desc, assumed_align=16)
@@ -448,8 +529,29 @@ class CausalConv1dBulkFwdSm100(APIBase):
 
         kernel = CausalConv1dBulkForwardKernel(use_vec8=self.use_vec8_schedule)
         dense_tokens_per_sequence = self.sample_sequence_length if not self.is_packed else 0
+
+        def layout(desc, packed=False):  # packed states fix their stride and leave N symbolic
+            if desc is None:
+                return None
+            return (desc.shape[1:], str(desc.dtype)) if packed else (desc.shape, desc.stride, str(desc.dtype))
+
+        states = (self.initial_state_desc, self.final_state_desc)
+        descs = [layout(self.weight_desc), layout(self.bias_desc), *(layout(d, self.is_packed) for d in states)]
+        # Every fact the trace bakes: the static layouts, the row pitch and the dtypes of the token-dynamic tensors, and the schedule.
+        key = repr(
+            (
+                __name__,
+                self.use_vec8_schedule,
+                self.is_packed,
+                self.n_channels,
+                self.x_row_pitch,
+                str(self.x_desc.dtype),
+                str(self.output_desc.dtype),
+                descs,
+            )
+        )
         with torch.cuda.device(self.x_desc.device):
-            self._compiled_kernel = cute.compile(
+            self._compiled_kernel = compile_cached(
                 kernel,
                 fake_x,
                 fake_weight,
@@ -463,6 +565,9 @@ class CausalConv1dBulkFwdSm100(APIBase):
                 cutlass.Int32(self.n_channels),
                 fake_stream,
                 options="--enable-tvm-ffi --generate-line-info",
+                cache_key=key,
+                symbol="causal_conv1d_bulk",
+                portable=True,
             )
 
     @staticmethod
@@ -478,7 +583,7 @@ class CausalConv1dBulkFwdSm100(APIBase):
         if tensor.device != desc.device:
             raise ValueError(f"{name} device mismatch: expected {desc.device}, got {tensor.device}")
 
-    def _validate_runtime_x_or_output(self, tensor: torch.Tensor, name: str) -> int:
+    def _validate_runtime_x_or_output(self, tensor: torch.Tensor, name: str, row_pitch: int) -> int:
         if not isinstance(tensor, torch.Tensor):
             raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
         if tensor.ndim != 3:
@@ -492,9 +597,11 @@ class CausalConv1dBulkFwdSm100(APIBase):
             raise ValueError(f"{name} B*T exceeds the safe Int32 tiled-indexing limit")
         if not self.use_vec8_schedule and batch_size * sequence_length * n_channels > _INT32_MAX:
             raise ValueError(f"The scalar schedule requires {name} to contain at most {_INT32_MAX} elements")
-        expected_stride = (sequence_length * n_channels, n_channels, 1)
+        expected_stride = (sequence_length * row_pitch, row_pitch, 1)
         if tuple(tensor.stride()) != expected_stride:
-            raise ValueError(f"{name} must be [B, T, D] contiguous, got stride {tuple(tensor.stride())}")
+            if row_pitch == n_channels:
+                raise ValueError(f"{name} must be [B, T, D] contiguous, got stride {tuple(tensor.stride())}")
+            raise ValueError(f"{name} must keep the compiled row pitch P={row_pitch} with strides (T * P, P, 1), got stride {tuple(tensor.stride())}")
         if tensor.dtype != torch.bfloat16:
             raise TypeError(f"{name} dtype mismatch: expected torch.bfloat16, got {tensor.dtype}")
         if tensor.device != self.x_desc.device:
@@ -518,8 +625,8 @@ class CausalConv1dBulkFwdSm100(APIBase):
             "CausalConv1dBulkFwdSm100 kernel not compiled; call compile() first",
         )
 
-        sequence_length = self._validate_runtime_x_or_output(x_tensor, "X")
-        output_sequence_length = self._validate_runtime_x_or_output(output_tensor, "Output")
+        sequence_length = self._validate_runtime_x_or_output(x_tensor, "X", self.x_row_pitch)
+        output_sequence_length = self._validate_runtime_x_or_output(output_tensor, "Output", self.n_channels)
         if output_sequence_length != sequence_length:
             raise ValueError(f"Output T must match X T={sequence_length}, got {output_sequence_length}")
         num_sequences = self.batch_size
@@ -562,6 +669,8 @@ class CausalConv1dBulkFwdSm100(APIBase):
         ):
             if tensor is not None:
                 _require_storage_alignment(tensor, alignment, name)
+                # Asked on every call, a reused object included: the bit belongs to the tensor of the call, not to the plan.
+                _require_stored_values(tensor, name)
 
         grad_inputs = [x_tensor, weight_tensor]
         if bias_tensor is not None:
@@ -674,6 +783,7 @@ def _cache_key(
         batch_size,
         num_sequences if cu_seqlens_tensor is None else None,
         n_channels,
+        x_tensor.stride(1),  # the row pitch, a compile fact: one object a pitch
         bias_tensor is not None,
         cu_seqlens_tensor is not None,
         initial_state_tensor is not None,
@@ -698,6 +808,11 @@ def causal_conv1d_bulk_fwd_wrapper_sm100(
     CUDA sentinel with shape ``(0,)``.  Packed metadata is consumed on device;
     it must start at zero, end at ``total_T``, and be non-decreasing.
     A zero-length sequence's final state is its initial state, or zeros.
+
+    ``x_tensor`` is ``[B, T, D]`` with strides ``(T * P, P, 1)``: contiguous
+    (``P == D``) or, on the vector schedule, rows read where they stand at a
+    pitch ``P > D`` with ``P % 8 == 0`` and a 16-byte aligned first row.  The
+    output is a contiguous buffer of the call either way.
     """
 
     for name, tensor in (("X", x_tensor), ("Weight", weight_tensor)):

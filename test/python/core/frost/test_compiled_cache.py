@@ -671,13 +671,82 @@ def _fake_entry(root, manifest, key="k|kernel|--enable-tvm-ffi"):
     entry.mkdir(parents=True)
     (entry.parent / cc._MANIFEST).write_text(json.dumps(manifest))
     (entry / cc._OBJECT).write_bytes(b"\x7fELF object")
-    (entry / cc._ENTRY).write_text(json.dumps({"schema": cc._SCHEMA, "key": "k", "symbol": "kernel", "wrapper": {}}))
+    (entry / cc._ENTRY).write_text(json.dumps({"schema": cc._SCHEMA, "key": "k", "symbol": "kernel", "wrapper": {}, "host_cpu": []}))
     return entry
 
 
 def _loaded_from(entry):
     """A stand-in for a kernel reloaded from ``entry``."""
     return type("Loaded", (), {"_compiled_cache_entry": str(entry)})()
+
+
+@pytest.mark.cpu_only_test
+def test_a_reloaded_kernel_names_the_kernels_it_launches(tmp_path, monkeypatch):
+    """The launch-facts symbols of a compiled host function survive the disk round trip, in launch order."""
+    import cutlass
+
+    from cudnn.frost.launch_facts import kernel_symbols
+
+    class Compiled:
+        kernel_info = {"second_kernel": object(), "first_kernel": object()}
+
+        def export_to_c(self, path, function_name):
+            pathlib.Path(path).write_bytes(b"\x7fELF object")
+
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0"}
+    entry = cc._entry_dir(tmp_path, manifest, "k|kernel|--enable-tvm-ffi")
+    spec = {"arg_names": ["a"], "arg_defaults": [], "kwonly_names": [], "kwonly_defaults": {}}
+    cc._export(entry, Compiled(), "k", "kernel", manifest, spec)
+    monkeypatch.setattr(cutlass.runtime, "load_module", lambda path, enable_tvm_ffi: type("Module", (), {"kernel": staticmethod(lambda a: a)}))
+    reloaded = cc._try_load(entry, "k", "kernel")
+    assert kernel_symbols([reloaded], "test") == ("second_kernel", "first_kernel")
+
+
+@pytest.mark.cpu_only_test
+def test_cpu_features_are_the_instruction_set_extensions():
+    x86 = "processor\t: 0\nmodel name\t: X\nflags\t\t: fpu sse4_2 avx512f avx2 constant_tsc ibrs\n\nprocessor\t: 1\nflags\t\t: amx_tile\n"
+    assert cc._parse_cpu_features(x86) == ("avx2", "avx512f", "sse4_2")
+    assert cc._parse_cpu_features("processor\t: 0\nFeatures\t: fp asimd sve\n") == ("asimd", "fp", "sve")
+    assert cc._parse_cpu_features("") == ()
+
+
+@pytest.mark.cpu_only_test
+def test_an_entry_built_for_a_newer_cpu_is_a_miss_and_is_replaced(tmp_path, monkeypatch):
+    """Hosts sharing a cache directory (a cluster's home directories) converge on an object all of them can execute."""
+    import cutlass
+
+    class Compiled:
+        def __init__(self, code):
+            self.code = code
+
+        def export_to_c(self, path, function_name):
+            pathlib.Path(path).write_bytes(self.code)
+
+    manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "tier": "portable"}
+    entry = cc._entry_dir(tmp_path, manifest, "k|kernel|--enable-tvm-ffi")
+    spec = {"arg_names": ["a"], "arg_defaults": [], "kwonly_names": [], "kwonly_defaults": {}}
+    monkeypatch.setattr(cutlass.runtime, "load_module", lambda path, enable_tvm_ffi: type("Module", (), {"kernel": staticmethod(lambda a: a)}))
+    on_host = lambda *features: monkeypatch.setattr(cc, "_HOST_CPU_FEATURES", features)
+
+    on_host("avx2", "avx512f")
+    cc._export(entry, Compiled(b"avx512"), "k", "kernel", manifest, spec)
+    assert cc._try_load(entry, "k", "kernel") is not None
+    bundle = cc.read_entry(entry)
+
+    on_host("avx2")
+    cc.reset_stats()
+    assert cc._try_load(entry, "k", "kernel") is None and cc.stats()["foreign_host"] == 1
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifest))
+    cc.set_cache_dir(tmp_path / "seeded")
+    try:
+        assert not cc.seed_entry(*bundle) and cc.stats()["seed_rejected"] == 1
+    finally:
+        cc.set_cache_dir(None)
+    cc._export(entry, Compiled(b"avx2"), "k", "kernel", manifest, spec)
+    assert cc._try_load(entry, "k", "kernel") is not None
+
+    on_host("avx2", "avx512f")
+    assert cc._try_load(entry, "k", "kernel") is not None and (entry / cc._OBJECT).read_bytes() == b"avx2"
 
 
 @pytest.mark.cpu_only_test
@@ -762,6 +831,25 @@ def test_manifest_separates_bound_compiler_and_arch_override(monkeypatch, tmp_pa
     forced = cc.environment_manifest()
     entries = [cc._entry_dir(tmp_path, m, "same-kernel") for m in (native, cu12, forced)]
     assert len(set(entries)) == 3
+
+
+@pytest.mark.cpu_only_test
+def test_early_memo_lookup_preserves_scoped_and_live_device(monkeypatch):
+    from cudnn.frost import device
+
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
+    monkeypatch.setattr(cc, "_compile_persistent", lambda *a, **k: object())
+    monkeypatch.setattr(device, "ambient_device", lambda: 1)
+    args = ("scoped-kernel", "kernel", "--enable-tvm-ffi")
+    with device.build_device(0):
+        compiled = cc.compile_cached(lambda: None, cache_key=args[0], options=args[2])
+        assert cc._lookup_memo(*args, device_index=1)[1] is compiled
+        assert cc._lookup_memo(*args, device_index=0)[1] is None
+        assert cc._lookup_memo(*args, portable=True, device_index=1)[1] is None
+        with monkeypatch.context() as env:
+            env.setenv("CUTE_DSL_ARCH", "another-target")
+            assert cc._lookup_memo(*args, device_index=1)[1] is None
+    assert cc._lookup_memo(*args, device_index=1)[1] is None
 
 
 @pytest.mark.cpu_only_test

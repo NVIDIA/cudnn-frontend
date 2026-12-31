@@ -13,7 +13,12 @@ from core.cutedsl.test_fe_api_utils import (
     create_and_permute_tensor,
     create_scale_factor_tensor,
 )
-from gemm.cutedsl.test_grouped_gemm_dswiglu_utils import compute_reference_row_quant
+from gemm.cutedsl.test_grouped_gemm_dswiglu_utils import (
+    assert_mxfp8_close,
+    compute_reference_row_quant,
+    e8m0_boundary,
+    scales_by_block,
+)
 
 # =============================================================================
 # Parameterization Marks
@@ -389,6 +394,7 @@ def run_discrete_dswiglu_ref(
 
     if generate_sfd:
         norm_const = norm_const_tensor[0].item()
+        ref_tensors["d_boundary"] = e8m0_boundary(ref_d, d_dtype, sf_vec_size, norm_const)
         sfd_row_ref_f32, d_ref_f32 = compute_reference_row_quant(ref_d, d_dtype, sf_dtype, sf_vec_size, norm_const)
         ref_tensors["sfd_row_ref"] = sfd_row_ref_f32.clone()
         ref_tensors["d_ref"] = d_ref_f32.clone()
@@ -492,17 +498,16 @@ def check_ref_discrete_dswiglu(
         fp8_d_rtol = max(rtol, 0.125 if cfg["d_dtype"] == torch.float8_e4m3fn else 0.25)
 
         if ref_tensors.get("sfd_row_ref") is not None:
-            torch.testing.assert_close(
-                outputs["sfd_row_tensor"].cpu().float(),
-                ref_tensors["sfd_row_ref"].cpu().to(torch.float32),
+            assert_mxfp8_close(
+                outputs["d_row_tensor"],
+                ref_tensors["d_ref"].to(cfg["d_dtype"]),
+                scales_by_block(outputs["sfd_row_tensor"]),
+                scales_by_block(ref_tensors["sfd_row_ref"]),
+                ref_tensors["d_boundary"],
                 atol=atol,
                 rtol=rtol,
-            )
-            torch.testing.assert_close(
-                outputs["d_row_tensor"].cpu().float(),
-                ref_tensors["d_ref"].cpu().to(cfg["d_dtype"]).to(torch.float32),
-                atol=fp8_d_atol,
-                rtol=fp8_d_rtol,
+                code_atol=fp8_d_atol,
+                code_rtol=fp8_d_rtol,
             )
         else:
             torch.testing.assert_close(

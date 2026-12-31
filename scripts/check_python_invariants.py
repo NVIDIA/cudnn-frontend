@@ -29,6 +29,10 @@ python files). Exit status 1 when any file violates a rule:
   ``running_max_step_finite_sentinel`` or ``row_max_for_exp2``; each
   ``running_max_step_finite_sentinel`` call passes the raw tile max first and a
   ``masked=`` guard (an inlined step turns a fully masked leading tile into NaN).
+* placement-admission: ``PLACEMENT_FILES`` rank plans that already passed admission, so they
+  carry no correctness verdict (``PLACEMENT_VERDICT_WORDS``: wrong, non-finite, crash, hang,
+  misread, ...). A backend defect is a guard in sdpa/fwd/backend_guard.py with a ``*_FIXED_IN``
+  bound; placement may key a lead on the guard's exported predicate.
 * gemm templates (run on the whole template set when any file under
   python/cudnn/gemm/frost/ is checked):
   - epilogue-parity: every template belongs to exactly one group per
@@ -100,6 +104,11 @@ TILE_LIBRARY_KERNEL_ROOTS = (
 TWO_PHASE_BARRIERS = {"python/cudnn/gemm/frost/projection_decode/kernel/fp8_projection_decode_e4m3.py": "bar_tmem_alloc"}
 
 SM107_FWD_ROOT = "python/cudnn/sdpa/fwd/kernels/sm107/"
+SM90_D128_MULTI_Q = "python/cudnn/sdpa/fwd/kernels/sm90/d128_f16_multi_q/kernel.py"
+PLACEMENT_FILES = ("python/cudnn/sdpa/fwd/placement.py",)
+PLACEMENT_VERDICT_WORDS = re.compile(
+    r"\b(correct(?:ness|ly)?|incorrect\w*|wrong\w*|non-?finite|crash\w*|hangs?|hung|misreads?|defects?|segfaults?|sigsegv|corrupt\w*)\b", re.I
+)
 _RAW_TILE_MAX = ("raw_max", "current_max_unscaled", "current_max_raw")
 
 GEMM_ROOT = "python/cudnn/gemm/frost/"
@@ -182,6 +191,10 @@ def missing_name_prefixes(tree: ast.AST, scope: tuple = ()) -> list:
                 child_scope = (*scope, child.name) if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) else scope
                 missing.extend(missing_name_prefixes(child, child_scope))
     return missing
+
+
+def placement_verdict_lines(text: str) -> list:
+    return [n for n, line in enumerate(text.splitlines(), 1) if PLACEMENT_VERDICT_WORDS.search(line)]
 
 
 def device0_queries(tree: ast.AST, lines: list) -> list:
@@ -314,6 +327,87 @@ def check_file(path: str, text: str) -> list:
             errors.extend(f"{rel}:{e}" for e in sm107_running_max_errors(tree))
     if rel in TWO_PHASE_BARRIERS:
         errors.extend(f"{rel}:{e}" for e in two_phase_barrier_errors(tree, TWO_PHASE_BARRIERS[rel]))
+    if rel == SM90_D128_MULTI_Q:
+        errors.extend(f"{rel}:{e}" for e in sm90_d128_multi_q_errors(tree))
+    if rel in PLACEMENT_FILES:
+        for line in placement_verdict_lines(text):
+            errors.append(f"{rel}:{line}: placement only ranks admitted plans; state a backend correctness verdict as a guard in sdpa/fwd/backend_guard.py")
+    return errors
+
+
+def sm90_d128_multi_q_errors(tree: ast.AST) -> list:
+    parents = _parent_map(tree)
+    errors = []
+
+    def guards(node):
+        return [ast.unparse(a.test) for a in _ancestors(node, parents) if isinstance(a, ast.If)]
+
+    def arg0(call):
+        return ast.unparse(call.args[0]) if len(call.args) == 1 and not call.keywords else None
+
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
+    q_releases = [c for c in calls if ast.unparse(c.func) == "bars.mb_tma_q_empty.arrive"]
+    if len(q_releases) != 5 or not (
+        any("release_q" in g for c in q_releases for g in guards(c))
+        and any("o_in_v" in g and "o_in_q" not in g for c in q_releases for g in guards(c))
+        and any("o_in_q" in g for c in q_releases for g in guards(c))
+    ):
+        errors.append(f"1: expected 5 Q EMPTY release sites across separate-O, o_in_v, and o_in_q paths, got {len(q_releases)}")
+
+    for barrier, phase in (("q_full", "q_full_phase"), ("q_empty", "q_empty_phase")):
+        fns = [
+            fn
+            for fn in ast.walk(tree)
+            if isinstance(fn, ast.FunctionDef)
+            and any(isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == phase for t in n.targets) for n in ast.walk(fn))
+        ]
+        waits = [c for fn in fns for c in ast.walk(fn) if isinstance(c, ast.Call) and ast.unparse(c.func) == f"bars.mb_tma_{barrier}.wait"]
+        flips = [
+            n
+            for fn in fns
+            for loop in ast.walk(fn)
+            if isinstance(loop, ast.While)
+            for n in ast.walk(loop)
+            if isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == phase for t in n.targets)
+            and f"next_q_phase({phase})" in ast.unparse(n.value)
+        ]
+        if len(fns) != 1 or not waits or any(arg0(w) != phase for w in waits) or len(flips) != 1:
+            errors.append(f"1: persistent {barrier} waits must pass carried {phase} and flip it once inside the item loop")
+
+    store_waits = [c for c in calls if ast.unparse(c.func) == "tma_store_wait"]
+    deferred = [w for w in store_waits if not any("elect_sync" in g or "local_tid == 0" in g for g in guards(w))]
+    if not store_waits or any(arg0(w) != "0" for w in store_waits):
+        errors.append("1: every tma_store_wait must drain all groups with literal 0")
+    if len(deferred) < 3 or any(
+        any("row_base" in g or "q_output_limit" in g for g in guards(w)) or not any("WARP_SIZE" in g for g in guards(w)) for w in deferred
+    ):
+        errors.append("1: deferred tma_store_wait(0) sites must run across warp 0 outside row/elect guards")
+
+    for fn in (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)):
+        fn_calls = [c for c in ast.walk(fn) if isinstance(c, ast.Call)]
+        commits = [c for c in fn_calls if ast.unparse(c.func) == "tma_store_commit"]
+        if not commits:
+            continue
+        stages = [c for c in fn_calls if ast.unparse(c.func) in ("store_fragment", "self.store_fp8_fragment")]
+        p_waits = [w for w in deferred if fn in _ancestors(w, parents) and any("not self.o_in" in g for g in guards(w))]
+        s_waits = [
+            w for w in deferred if fn in _ancestors(w, parents) and any("not self.o_in" not in g and ("o_in_q" in g or "o_in_v" in g) for g in guards(w))
+        ]
+        rel_v = [c for c in fn_calls if ast.unparse(c.func) == "bars.mb_o_empty[o_slot].arrive"]
+        rel_q = [
+            c for c in fn_calls if ast.unparse(c.func) == "bars.mb_tma_q_empty.arrive" and any("not self.o_in" not in g and "o_in_q" in g for g in guards(c))
+        ]
+        if not (
+            stages
+            and p_waits
+            and s_waits
+            and len(rel_q) == 1
+            and len(rel_v) == 1
+            and max(w.lineno for w in p_waits) < min(s.lineno for s in stages)
+            and max(s.lineno for s in stages) < min(c.lineno for c in commits) < min(w.lineno for w in s_waits) < min(rel_q[0].lineno, rel_v[0].lineno)
+        ):
+            errors.append(f"{fn.lineno}: epilogue must wait on prior separate-O stores before staging and drain shared O stores before releasing Q/V")
     return errors
 
 

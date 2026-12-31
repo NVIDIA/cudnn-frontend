@@ -101,6 +101,7 @@ class MoeEpDataPathConfig:
 
     Attributes:
         output_format: Output activation format (default ``MoeFormat.BF16``).
+            BF16 pointwise experts also accept ``MoeFormat.FP32`` for the final sum.
         combine_format: Combine reduction format (default ``MoeFormat.BF16``).
         apply_topk_in_fc1: Apply top-k routing probabilities inside FC1 (default ``True``).
         fc1_weight_layout: Logical FC1 weight layout (``GATE_THEN_UP`` for NVFP4;
@@ -142,6 +143,12 @@ class MoeEpDataPathConfig:
         rht_wgrad: Enable 16-point Random Hadamard Transform on NVFP4 WGrad operands
             (default ``False``).
         rht_sign_mask: 16-bit sign mask for ``rht_wgrad=True`` (default ``0xB4D2``).
+        act_func: Leave unset for gated experts. For batch-invariant BF16,
+            ``"identity"``, ``"srelu"`` (squared ReLU) and ``"tanh_clamp_srelu_act"``
+            select a single FC1 projection with the default weight layout and
+            ``apply_topk_in_fc1=True``.
+        tanh_clamp_scale: Positive finite FP32 scale required only for
+            ``"tanh_clamp_srelu_act"``. Applies ``scale * tanh(x / scale)`` before squared ReLU.
     """
 
     output_format: MoeFormat = MoeFormat.BF16
@@ -163,6 +170,12 @@ class MoeEpDataPathConfig:
     stochastic_rounding: bool = False
     rht_wgrad: bool = False
     rht_sign_mask: int = 0xB4D2
+    act_func: Literal["identity", "srelu", "tanh_clamp_srelu_act"] | None = None
+    tanh_clamp_scale: float | None = None
+
+    @property
+    def _fc1_projections(self) -> int:
+        return 2 if self.act_func is None else 1
 
     @property
     def _activation_format(self) -> MoeFormat:
@@ -211,6 +224,8 @@ class MoeEpDataPathConfig:
                 raise TypeError(f"{name} must be a MoeFormat, got {type(value).__name__}")
         if self.activation_format is not None and not isinstance(self.activation_format, MoeFormat):
             raise TypeError("activation_format must be a MoeFormat or None")
+        if MoeFormat.FP32 in (self.operand_format, self.activation_format, self.combine_format):
+            raise ValueError("FP32 is supported only as an output_format")
         if self.compute_format is MoeFormat.NVFP4:
             if self.operand_format is not MoeFormat.MXFP8:
                 raise ValueError(f"operand_format={self.operand_format.name} is not supported with compute_format=MoeFormat.NVFP4")
@@ -232,6 +247,21 @@ class MoeEpDataPathConfig:
             raise ValueError("apply_topk_in_fc1 must be a bool")
         if not isinstance(self.fc1_weight_layout, MoeEpFc1WeightLayout):
             raise TypeError("fc1_weight_layout must be a MoeEpFc1WeightLayout, " f"got {type(self.fc1_weight_layout).__name__}")
+        if self._fc1_projections == 1:
+            if self.act_func not in ("identity", "srelu", "tanh_clamp_srelu_act"):
+                raise ValueError("act_func must be 'identity', 'srelu', 'tanh_clamp_srelu_act' or None")
+            if self.operand_format is not MoeFormat.BF16:
+                raise ValueError("act_func requires operand_format=MoeFormat.BF16")
+            if not self.apply_topk_in_fc1:
+                raise ValueError("Pointwise BF16 requires apply_topk_in_fc1=True")
+            if self.gate_up_clamp is not None:
+                raise ValueError("gate_up_clamp requires gated FC1 weights")
+        elif self.output_format is MoeFormat.FP32:
+            raise ValueError("FP32 output_format requires a BF16 pointwise act_func")
+        if self.act_func == "tanh_clamp_srelu_act":
+            object.__setattr__(self, "tanh_clamp_scale", positive_fp32(self.tanh_clamp_scale, "tanh_clamp_scale"))
+        elif self.tanh_clamp_scale is not None:
+            raise ValueError("tanh_clamp_scale requires act_func='tanh_clamp_srelu_act'")
         value = self.gate_up_clamp
         if value is None:
             return
@@ -249,7 +279,7 @@ class MoeEpDataPathConfig:
 class MoeEpConfig:
     """Complete public semantic configuration for one :class:`MoeEp`.
 
-    Enable ``batch_invariant`` for bitwise-matched BF16 output across rollout
+    Enable ``batch_invariant`` for bitwise-matched output across rollout
     and training forward on SM100, SM103 or SM107. Both phases must use the
     same GPU architecture, expert weights, activation and ordered routes for
     the token being compared.
@@ -294,8 +324,10 @@ class MoeEpConfig:
                 raise ValueError(
                     f"operand_format={data_path.operand_format.name} with {data_path._activation_format.name} activations requires batch_invariant=True"
                 )
-            if data_path.combine_format is not MoeFormat.BF16 or data_path.output_format is not MoeFormat.BF16:
-                raise ValueError(f"operand_format={data_path.operand_format.name} requires BF16 combine_format and output_format")
+            if data_path.combine_format is not MoeFormat.BF16:
+                raise ValueError(f"operand_format={data_path.operand_format.name} requires BF16 combine_format")
+            if data_path.output_format not in (MoeFormat.BF16, MoeFormat.FP32):
+                raise ValueError(f"unsupported output_format={data_path.output_format.name} for operand_format={data_path.operand_format.name}")
         for name, fmt in (
             ("output_format", data_path.output_format),
             ("combine_format", data_path.combine_format),
@@ -314,6 +346,9 @@ class MoeEpConfig:
             if tuning._effective_input_dedup_mode != "off":
                 raise ValueError(f"{name}.input_dedup_mode must be 'off' or None")
         backward = self.training_backward_tuning
+        for name in ("inference_tuning", "training_backward_tuning"):
+            if getattr(self, name).shared_expert_token_back_warps is not None:
+                raise ValueError(f"{name}.shared_expert_token_back_warps is only supported in training_forward_tuning")
         if backward.token_back_mode not in ("epi_warps", "standalone_warps"):
             raise ValueError("training_backward_tuning requires token_back_mode='epi_warps' or 'standalone_warps'")
         for name, default in _FORWARD_KERNEL_TUNING_DEFAULTS:
@@ -345,41 +380,12 @@ def _required_padded_rows(
     return padded_block_count * padding_block
 
 
-def _max_safe_logical_route_capacity(
-    physical_rows: int,
-    *,
-    raw_route_count: int,
-    experts_per_rank: int,
-    padding_block: int,
-) -> int:
-    """Return the largest topology-valid L whose padded rows fit in P."""
-
-    lower = 0
-    upper = raw_route_count
-    while lower < upper:
-        candidate = (lower + upper + 1) // 2
-        required_rows = _required_padded_rows(
-            candidate,
-            experts_per_rank=experts_per_rank,
-            padding_block=padding_block,
-        )
-        if required_rows <= physical_rows:
-            lower = candidate
-        else:
-            upper = candidate - 1
-    if lower <= 0:
-        raise ValueError("physical_recv_pool_rows cannot hold any positive logical route " f"capacity with padding_block={padding_block}: P={physical_rows}")
-    return lower
-
-
 @dataclass(frozen=True)
 class _ResolvedMoeEpReceiveCapacity:
-    """Static exact-P contract plus operation-scoped logical capacities."""
+    """Exact data pool and full-topology padding requirements."""
 
     raw_route_count: int
     physical_recv_pool_rows: int
-    training_logical_route_capacity: int
-    inference_logical_route_capacity: int
     training_required_padded_rows: int
     inference_required_padded_rows: int
     training_sf_pool_rows: int
@@ -401,88 +407,48 @@ def _resolve_receive_capacity(
 
     training_padding = 256 if config.data_path.compute_format is MoeFormat.NVFP4 else _PHYSICAL_RECV_POOL_ALIGNMENT
     inference_padding = parallel.token_padding_size
-    if parallel.physical_recv_pool_rows is None:
-        canonical_rows = max(
-            _required_padded_rows(
-                raw_route_count,
-                experts_per_rank=topology.experts_per_rank,
-                padding_block=training_padding,
-            ),
-            _required_padded_rows(
-                raw_route_count,
-                experts_per_rank=topology.experts_per_rank,
-                padding_block=inference_padding,
-            ),
-        )
+
+    def full_rows(block: int) -> int:
+        return _required_padded_rows(raw_route_count, experts_per_rank=topology.experts_per_rank, padding_block=block)
+
+    training_required = full_rows(training_padding)
+    inference_required = full_rows(inference_padding)
+    physical_rows = parallel.physical_recv_pool_rows
+    if physical_rows is None:
+        canonical_rows = max(training_required, inference_required)
         pool_align = max(_PHYSICAL_RECV_POOL_ALIGNMENT, training_padding)
         physical_rows = (canonical_rows + pool_align - 1) // pool_align * pool_align
-    else:
-        physical_rows = parallel.physical_recv_pool_rows
     if physical_rows > _MAX_KERNEL_ROUTE_INDEX:
-        raise ValueError("resolved physical receive pool exceeds the kernel Int32 " f"route-index limit: P={physical_rows}")
+        raise ValueError(f"resolved physical receive pool exceeds the kernel Int32 route-index limit: P={physical_rows}")
 
-    training_logical = _max_safe_logical_route_capacity(
-        physical_rows,
-        raw_route_count=raw_route_count,
-        experts_per_rank=topology.experts_per_rank,
-        padding_block=training_padding,
-    )
-    inference_logical = _max_safe_logical_route_capacity(
-        physical_rows,
-        raw_route_count=raw_route_count,
-        experts_per_rank=topology.experts_per_rank,
-        padding_block=inference_padding,
-    )
-    training_required = _required_padded_rows(
-        training_logical,
-        experts_per_rank=topology.experts_per_rank,
-        padding_block=training_padding,
-    )
-    inference_required = _required_padded_rows(
-        inference_logical,
-        experts_per_rank=topology.experts_per_rank,
-        padding_block=inference_padding,
-    )
-
-    if config.training_backward_tuning._effective_input_dedup_mode == "rank":
-        required_for_all_routes = _required_padded_rows(
-            raw_route_count,
-            experts_per_rank=topology.experts_per_rank,
-            padding_block=training_padding,
-        )
-        if physical_rows < required_for_all_routes:
-            raise ValueError(
-                "training backward rank input deduplication requires "
-                "physical_recv_pool_rows >= the padded full-topology "
-                f"capacity ({required_for_all_routes}), got {physical_rows}"
-            )
-        training_logical = raw_route_count
-        training_required = required_for_all_routes
-
-    training_sf_required = _required_padded_rows(
-        training_logical,
-        experts_per_rank=topology.experts_per_rank,
-        padding_block=_PHYSICAL_RECV_POOL_ALIGNMENT,
-    )
-    inference_sf_required = _required_padded_rows(
-        inference_logical,
-        experts_per_rank=topology.experts_per_rank,
-        padding_block=parallel.sf_padding_size,
-    )
-    training_sf_rows = max(physical_rows, training_sf_required)
-    inference_sf_rows = max(physical_rows, inference_sf_required)
-    if max(training_sf_rows, inference_sf_rows) > _MAX_KERNEL_ROUTE_INDEX:
+    backward = config.training_backward_tuning
+    sm = backward.dgrad_optimization == "sm_specialized"
+    if (sm or backward._effective_input_dedup_mode == "rank") and physical_rows < training_required:
+        mode = "sm_specialized dispatch" if sm else "rank input deduplication"
         raise ValueError(
-            "resolved scale-factor row capacity exceeds the kernel Int32 " "route-index limit: " f"training={training_sf_rows}, inference={inference_sf_rows}"
+            f"training backward {mode} requires " "physical_recv_pool_rows >= the padded full-topology " f"capacity ({training_required}), got {physical_rows}"
         )
+
+    # With coarser SF padding, bound SF rows by both raw routes and the
+    # token blocks that fit. Finer SF padding never needs more than P rows.
+    sf = parallel.sf_padding_size
+    inference_sf_rows = physical_rows
+    if sf % inference_padding == 0:
+        block_bound = _required_padded_rows(
+            physical_rows // inference_padding,
+            experts_per_rank=topology.experts_per_rank,
+            padding_block=sf // inference_padding,
+        )
+        inference_sf_rows = max(physical_rows, min(full_rows(sf), block_bound * inference_padding))
+    if inference_sf_rows > _MAX_KERNEL_ROUTE_INDEX:
+        raise ValueError(f"resolved scale-factor row capacity exceeds the kernel Int32 route-index limit: inference={inference_sf_rows}")
+
     return _ResolvedMoeEpReceiveCapacity(
         raw_route_count=raw_route_count,
         physical_recv_pool_rows=physical_rows,
-        training_logical_route_capacity=training_logical,
-        inference_logical_route_capacity=inference_logical,
         training_required_padded_rows=training_required,
         inference_required_padded_rows=inference_required,
-        training_sf_pool_rows=training_sf_rows,
+        training_sf_pool_rows=physical_rows,
         inference_sf_pool_rows=inference_sf_rows,
     )
 

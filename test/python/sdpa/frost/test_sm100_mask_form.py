@@ -31,7 +31,7 @@ _E4M3, _BF16 = 0, 2
 # `sm100/d128_f16_single_q/kernel.py`); "bwd" is the d512 backward's stage-2 kernel.  The site count is the migration table of
 # the port: a count that moves means an arm was added or dropped and the table (and this pin) must say so.
 _KERNELS = {
-    ("f16", (128, 128)): ("d128_f16_multi_q/kernel.py", 3),  # + the resident-block bias / kv_mask arms' two sites (pre-masked tail, masked body)
+    ("f16", (128, 128)): ("d128_f16_multi_q/kernel.py", 4),  # regular masked body, 32-column short tail, padded tail pre-mask, bias / kv_mask body
     ("f16", (192, 128)): ("d192_f16_multi_q/kernel.py", 6),  # + the bias / kv_mask arm's masked body
     ("f16", (256, 256)): ("d256_f16_lookahead/kernel.py", 5),  # fused correction masks its P1 slice independently; + the BI fold's two S halves
     ("f16", (512, 512)): ("d512_f16_role_split/kernel.py", 1),

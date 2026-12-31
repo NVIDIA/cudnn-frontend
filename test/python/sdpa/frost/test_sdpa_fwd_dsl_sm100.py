@@ -505,6 +505,41 @@ def test_dsl_sm100_omitted_attn_scale_is_no_scaling(d):
 
 
 @pytest.mark.L0
+def test_dsl_sm100_device_attn_scale_standalone():
+    """A device_scale adapter passes check_support twice and reads attn_scale_tensor at each execute, at each sign and at
+    zero. A tensor with torch's lazy negative bit shares its storage with the positive value it negates: it is refused
+    before any launch, and its resolve_neg() copy runs at the negative value."""
+    _require_dsl()
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    if _SM not in (100, 103):
+        pytest.skip(f"a device attn_scale is read on sm_100 / sm_103; have sm_{_SM}")
+    b, h, s, d = 1, 2, 256, 128
+    q, k, v = (_bhsd(b, h, s, d, torch.bfloat16) for _ in range(3))
+    o = torch.empty_like(q)
+    api = SdpaFwdDslSm100(sample_q=q, sample_k=k, sample_v=v, sample_o=o, device_scale=True)
+    assert api.check_support() and api.check_support()
+    api.compile()
+    value = torch.empty(1, device="cuda", dtype=torch.float32)
+    for scale in (d**-0.5, -(d**-0.5), 0.0):
+        value.fill_(scale)
+        api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, attn_scale_tensor=value)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(o, _ref_sdpa_full(q, k, v, scale=scale), atol=5e-2, rtol=3e-2)
+    value.fill_(d**-0.5)
+    negated = value._neg_view()
+    assert negated.is_neg() and negated.data_ptr() == value.data_ptr() and negated.item() == -value.item()
+    o.fill_(float("nan"))
+    with pytest.raises(ValueError, match="attn_scale_tensor"):
+        api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, attn_scale_tensor=negated)
+    torch.cuda.synchronize()
+    assert o.isnan().all(), "a refused execute launched"
+    api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, attn_scale_tensor=negated.resolve_neg())
+    torch.cuda.synchronize()
+    torch.testing.assert_close(o, _ref_sdpa_full(q, k, v, scale=-(d**-0.5)), atol=5e-2, rtol=3e-2)
+
+
+@pytest.mark.L0
 def test_dsl_sm100_zero_attn_scale():
     """An explicit scale_softmax = 0.0 is a zero scale, not the 1/sqrt(d) default the adapter used to substitute. A plan is
     not compiled for it (0 * -inf on masked scores, #1435); a positive plan whose kernel takes a signed runtime scale serves
@@ -2362,6 +2397,7 @@ def _run_dsl_thd_graph(
     capture=False,
     on_graph=None,
     sdpa_kwargs=None,
+    knob_overrides=None,
 ):
     """Build + execute a packed THD/varlen graph; returns the flat packed O
     storage buffer — plus, with ``check_stats``, the flat Stats storage and
@@ -2464,10 +2500,13 @@ def _run_dsl_thd_graph(
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
     _select_engine(g, half_engine_names(_ARCH))
-    if pack_gqa is not None:
+    if pack_gqa is not None or knob_overrides:
         # Exercise the requested support directly, independently of automatic candidate proposals.
         engine, knobs = g.get_engine_and_knobs_at_index(g._plan_index)
-        knobs.update({cudnn.knob_type.PACK_GQA: int(pack_gqa), cudnn.knob_type.SPLIT_KV: 1})
+        if pack_gqa is not None:
+            knobs.update({cudnn.knob_type.PACK_GQA: int(pack_gqa), cudnn.knob_type.SPLIT_KV: 1})
+        if knob_overrides:
+            knobs.update(knob_overrides)
         g.create_execution_plan(engine, knobs)
         g.select_plan(g.get_execution_plan_count() - 1)
     g.check_support()
@@ -2570,6 +2609,8 @@ def _run_thd_stats_case(
     cu_lens=False,
     pack_gqa=None,
     capture=False,
+    knob_overrides=None,
+    poison_unused_v=False,
 ):
     """Run a THD (ragged) graph with generate_stats and check O and the ragged
     Stats against per-sequence references, in the declared Stats layout."""
@@ -2590,6 +2631,10 @@ def _run_thd_stats_case(
     q_pk = torch.randn(T_q, H_q, d, device=dev, dtype=dtype)
     k_pk = torch.randn(T_kv, H_kv, d, device=dev, dtype=dtype)
     v_pk = torch.randn(T_kv, H_kv, d, device=dev, dtype=dtype)
+    if poison_unused_v:
+        for i, nq in enumerate(seq_lens_q):
+            if nq == 0:
+                v_pk[cu_k[i] : cu_k[i + 1]].fill_(float("nan"))
     sink_t = torch.randn(1, H_q, 1, 1, dtype=torch.float32, device=dev) if with_sink else None
 
     o_stor, stats_stor, t_cap = _run_dsl_thd_graph(
@@ -2612,6 +2657,7 @@ def _run_thd_stats_case(
         cu_lens=cu_lens,
         pack_gqa=pack_gqa,
         capture=capture,
+        knob_overrides=knob_overrides,
     )
 
     if T_q == 0:
@@ -2667,6 +2713,124 @@ def test_dsl_sm100_thd_pack_gqa_stats_capture(dtype, stats_layout, H_q, H_kv):
         pack_gqa=True,
         capture=True,
     )
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="SM100 D128 multi-Q")
+@pytest.mark.parametrize("pack_gqa", [False, True])
+@torch_fork_set_rng(seed=1140)
+def test_dsl_sm100_thd_standalone_adjacent_v_tail(pack_gqa):
+    """A live neighbor must not change the preceding sequence, including with NaNs in V."""
+    _require_dsl()
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    b, h, hk, s, d = 2, 8, 2, 384, 128
+    q = _bhsd(b, h, s, d, torch.bfloat16)
+    k, v = (_bhsd(b, hk, s, d, torch.bfloat16) for _ in range(2))
+    o = torch.empty_like(q)
+    scale = 1.0 / math.sqrt(d)
+    api = SdpaFwdDslSm100(sample_q=q, sample_k=k, sample_v=v, sample_o=o, thd=True, cga=2, sched_policy=1, pack_gqa=pack_gqa, scale_softmax=scale)
+    assert api.check_support()
+    api.compile()
+    nq, nk = 339, 155
+    lens_q = torch.tensor([nq, 49], dtype=torch.int32, device="cuda")
+    lens_kv = torch.tensor([nk, 181], dtype=torch.int32, device="cuda")
+
+    def run(out):
+        api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=out, seq_q_lens=lens_q, seq_kv_lens=lens_kv)
+        return out[:1, :, :nq].contiguous()
+
+    expected, _ = _ref_sdpa_full(q[:1, :, :nq], k[:1, :, :nk], v[:1, :, :nk], scale=scale, return_stats=True)
+    clean = run(o)
+    torch.testing.assert_close(clean, expected, atol=5e-2, rtol=3e-2)
+    v[0, :, nk : nk + 181].fill_(float("nan"))
+    adjacent = run(torch.empty_like(o))
+    torch.testing.assert_close(adjacent, expected, atol=5e-2, rtol=3e-2)
+    assert torch.equal(clean.view(torch.uint8), adjacent.view(torch.uint8))
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="SM100 D128 multi-Q")
+@pytest.mark.parametrize("pack_gqa", [False, True])
+@pytest.mark.parametrize("mask", ["none", "causal"])
+@torch_fork_set_rng(seed=1139)
+def test_dsl_sm100_thd_adjacent_v_tail(pack_gqa, mask):
+    """A masked probability of zero still propagates NaN from the next sequence in PV."""
+    import cudnn
+
+    _run_thd_stats_case(
+        seq_lens_q=[513, 0, 257, 0, 129],
+        seq_lens_kv=[153, 128, 31, 128, 256],
+        dtype=torch.bfloat16,
+        H_q=8,
+        H_kv=2,
+        mask=mask,
+        cu_lens=True,
+        pack_gqa=pack_gqa,
+        capture=True,
+        knob_overrides={cudnn.knob_type.TILE_CGA_M: 2, cudnn.knob_type.SCHED_POLICY: 1},
+        poison_unused_v=True,
+    )
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="SM100 D128 multi-Q")
+@pytest.mark.parametrize("pack_gqa,one_row", [(False, False), (True, False), (False, True), (True, True)])
+@torch_fork_set_rng(seed=1138)
+def test_dsl_sm100_thd_final_p1_reuse_under_mma_skew(monkeypatch, pack_gqa, one_row):
+    """Exercise the last alias handoff with the previous P1 read still in flight."""
+    _run_thd_skew_case(monkeypatch, pack_gqa, one_row, "_DEBUG_MMA_P1_DELAY_US", copies=1)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="SM100 D128 multi-Q")
+@pytest.mark.parametrize("pack_gqa,one_row", [(False, False), (True, False), (False, True), (True, True)])
+@torch_fork_set_rng(seed=1138)
+def test_dsl_sm100_thd_output_reuse_under_store_skew(monkeypatch, pack_gqa, one_row):
+    """Delay the output read across consecutive partial and empty tiles."""
+    # Use enough tiles for persistent CTAs to recycle the output slots.
+    _run_thd_skew_case(monkeypatch, pack_gqa, one_row, "_DEBUG_O_READ_US", copies=10)
+
+
+def _run_thd_skew_case(monkeypatch, pack_gqa, one_row, delay_attr, copies):
+    from pathlib import Path
+
+    import cudnn
+    from cudnn.sdpa.fwd import api_dsl
+
+    loader = api_dsl.load_template
+    seen = []
+    delay_us = 100
+
+    def skewed(path, params, tag="template", extra_key=None):
+        if not Path(path).as_posix().endswith("sm100/d128_f16_multi_q/kernel.py"):
+            return loader(path, params, tag=tag, extra_key=extra_key)
+        # Isolate the skewed module and its compiled plans from normal execution.
+        mod = loader(path, params, tag=tag, extra_key=(extra_key, delay_attr, delay_us))
+        monkeypatch.setattr(mod, delay_attr, delay_us)
+        seen.append(mod._INTERLEAVE_Q if delay_attr == "_DEBUG_O_READ_US" else mod._XP)
+        return mod
+
+    monkeypatch.setattr(api_dsl, "load_template", skewed)
+    # In the last cluster either the second group is empty or only its first
+    # row of tokens is live. The other CTA still owes every barrier arrival.
+    group_tokens = 64 if pack_gqa else 256
+    lengths = [512, 513, 257, 128, 511]
+    if one_row:
+        lengths = [2 * group_tokens, 3 * group_tokens + 1, group_tokens + 1, group_tokens, 2 * group_tokens - 1]
+    _run_thd_stats_case(
+        seq_lens_q=lengths * copies,
+        seq_lens_kv=[256, 385, 0, 128, 257] * copies,
+        dtype=torch.bfloat16,
+        H_q=8,
+        H_kv=2,
+        mask="none",
+        cu_lens=True,
+        pack_gqa=pack_gqa,
+        capture=True,
+        knob_overrides={cudnn.knob_type.TILE_CGA_M: 2, cudnn.knob_type.SCHED_POLICY: 1},
+    )
+    assert seen and all(seen), seen
 
 
 @pytest.mark.L0
@@ -3762,3 +3926,54 @@ def test_dense_override_pinned_lowering_refuses_a_changed_run(monkeypatch):
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     with pytest.raises(Exception, match="S_q"):
         _override_default_plan_case((192, 128), 8192)
+
+
+@pytest.mark.skipif(_SM not in (100, 103), reason="SM100 / SM103 dense split-KV plans")
+@pytest.mark.parametrize(
+    "b,s_q,s_kv,decl_s_q,decl_s_kv",
+    [
+        pytest.param(1, 16, 8192, 32, 16384, marks=pytest.mark.L0, id="b1_short_q"),
+        pytest.param(8, 4, 4096, 8, 8192, marks=pytest.mark.L1, id="b8_short_q"),
+    ],
+)
+def test_dense_override_default_plan_serves_a_shorter_query_run(b, s_q, s_kv, decl_s_q, decl_s_kv, monkeypatch):
+    """Short-Q dense GQA declared at a bucket and run at fewer query rows: the default plan serves the run. A split-KV plan
+    launches only the declared S_q, so overrides may not offer one."""
+    import cudnn
+
+    _require_dsl()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    hq, hk, d = 32, 8, 128
+    st = lambda h, s: [s * h * d, d, h * d, 1]  # noqa: E731  declaration-sized BSHD storage
+    q = torch.randn(b, decl_s_q, hq, d, device="cuda", dtype=torch.bfloat16)
+    k, v = (torch.randn(b, decl_s_kv, hk, d, device="cuda", dtype=torch.bfloat16) for _ in range(2))
+    g = cudnn.pygraph(
+        io_data_type=cudnn.data_type.BFLOAT16,
+        intermediate_data_type=cudnn.data_type.FLOAT,
+        compute_data_type=cudnn.data_type.FLOAT,
+        is_override_shape_enabled=True,
+    )
+    tq = g.tensor(dim=[b, hq, decl_s_q, d], stride=st(hq, decl_s_q), data_type=cudnn.data_type.BFLOAT16)
+    tk, tv = (g.tensor(dim=[b, hk, decl_s_kv, d], stride=st(hk, decl_s_kv), data_type=cudnn.data_type.BFLOAT16) for _ in range(2))
+    to, _ = g.sdpa(q=tq, k=tk, v=tv, generate_stats=False, attn_scale=d**-0.5, use_causal_mask_bottom_right=True)
+    to.set_output(True).set_dim([b, hq, decl_s_q, d]).set_stride(st(hq, decl_s_q)).set_data_type(cudnn.data_type.BFLOAT16)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    g.check_support()
+    g.build_plans()
+    ov = dict(
+        override_uids=[t.get_uid() for t in (tq, tk, tv, to)],
+        override_shapes=[[b, hq, s_q, d], [b, hk, s_kv, d], [b, hk, s_kv, d], [b, hq, s_q, d]],
+        override_strides=[st(hq, decl_s_q), st(hk, decl_s_kv), st(hk, decl_s_kv), st(hq, decl_s_q)],
+    )
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        q[:, :s_q].transpose(1, 2).float(),
+        *(x[:, :s_kv].transpose(1, 2).float().repeat_interleave(hq // hk, dim=1) for x in (k, v)),
+        attn_mask=torch.ones(s_q, s_kv, dtype=torch.bool, device="cuda").tril(s_kv - s_q),
+    ).transpose(1, 2)
+    ws = torch.empty(max(1, g.get_workspace_size(**ov)), device="cuda", dtype=torch.uint8)
+    o = torch.full((b, decl_s_q, hq, d), -7.0, device="cuda", dtype=torch.bfloat16)
+    g.execute({tq: q, tk: k, tv: v, to: o}, ws, **ov)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(o[:, :s_q].float(), ref, atol=2e-2, rtol=2e-2)
