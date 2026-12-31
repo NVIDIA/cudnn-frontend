@@ -216,8 +216,8 @@ def test_sm90_proposals_dispatch_uncut(monkeypatch, in_place, proposed_scheme):
     monkeypatch.setattr(plan.kernel_module, "run", lambda *args, **kwargs: launches.append((args, kwargs)))
     monkeypatch.setattr(plan, "run_chain", lambda *args, **kwargs: pytest.fail("uncut proposal dispatched the chain"))
     plan.bind(["q", "k", "v", "g", "beta", "cu_seqlens", "initial_state", "O", "final_state"])
-    views = [torch.empty(0) for name in plan.names]
-    workspace = SimpleNamespace(carve=lambda layout: [object() for name in plan.carve_names])
+    views = [torch.empty(0) for _ in plan.names]
+    workspace = SimpleNamespace(carve=lambda layout: [object() for _ in plan.carve_names])
     stream = 1234
     plan.run(views, workspace, stream)
 
