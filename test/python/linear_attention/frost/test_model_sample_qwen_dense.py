@@ -234,6 +234,13 @@ def _in_projection_class() -> bool:
 DRAFT_ROW_SCALED_CLASSES = ((10, 0), (10, 3), (10, 7))
 
 
+#: the classes the kernel rows of a prompt pass name (the family's ``PASS_KERNEL_CLASSES``): on them the cell of the passes on a
+#: state of several tokens per sequence holds the recurrence and the gated attention block among the kernel rows of its plans and
+#: every pass check on its lines of a pass.  A list of this module's own, as the two above; a host cell holds it, and the list
+#: of the cell of a pass against smaller passes, to the classes the rows name
+PASS_ROW_CLASSES = ((10, 0), (10, 7))
+
+
 def _row_scaled_class() -> bool:
     """Whether this device is of a class the drafter's four row-scaled kernel rows name (``DRAFT_ROW_SCALED_CLASSES``)."""
     return tuple(torch.cuda.get_device_capability()) in DRAFT_ROW_SCALED_CLASSES
@@ -5344,12 +5351,12 @@ def test_the_cells_of_the_attention_block_run_where_a_row_of_the_block_serves_th
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *more: True if name == "flashinfer" else find_spec(name, *more))
     classes = [(major, minor) for major in range(7, 14) for minor in range(10)]
     elsewhere = (
-        "the rows of cudnn.GatedAttentionBlockFwd in a prompt pass of the stack {} claim compute capability 10.0; this device is {}.{}, "
+        "the rows of cudnn.GatedAttentionBlockFwd in a prompt pass of the stack {} claim compute capability 10.0 or 10.7; this device is {}.{}, "
         "where the layer is its reference chain: uncovered, not passing"
     )
     for cell, stack in BLOCK_CELLS:
         claimed = [cc for cc in classes if served(cc, stack)]
-        assert claimed == [(10, 0)], "the class the block's rows claim on this stack; another class comes with its sentence below"
+        assert claimed == [(10, 0), (10, 7)], "the classes the block's rows claim on this stack; another class comes with its sentence below"
         assert [cc for cc in classes if called(cell, cc) == "runs"] == claimed, cell.__name__
         assert all(called(cell, cc) == elsewhere.format(stack, *cc) for cc in classes if cc not in claimed), cell.__name__
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *more: None if name == "flashinfer" else find_spec(name, *more))
@@ -5724,10 +5731,10 @@ PASS_OUT_BLOCK = "projection.fp8.out"  # a block of a short pass that the librar
 PASS_OUT_ENTRY = "flashinfer.gemm.bmm_fp8"  # ... and the call the run's table of a pass names in the row of that block
 PASS_IN_BLOCK = "projection.fp8.in"  # the in-projection of a linear-attention layer: on its entry in a pass of up to 32 rows; with the out-projection, on a graph of the sample's own in a full pass
 PASS_GRAPH_ENTRY = "cudnn.pygraph matmul"  # ... and how the entry the run's table of a pass names in the rows of those two blocks begins
-#: the blocks of the MLP and of the head, in the order of the table of a pass: on the decode step's kernel rows on compute capability 10.0 -- the
-#: down multiply and the head on the library's, on the sample's stack; the gate / up on its entry at every row count of a pass (above 64 rows
-#: on its interim row) and the quantise of the head's operand on its entry at one sequence, in the stacks ``native`` and ``fe-entries`` -- and
-#: on their chains elsewhere
+#: the blocks of the MLP and of the head, in the order of the table of a pass: on the decode step's kernel rows on compute capability 10.0
+#: and 10.7 -- the down multiply and the head on the library's, on the sample's stack; the gate / up on its entry at every row count of
+#: a pass (above 64 rows on its interim row) and the quantise of the head's operand on its entry at one sequence, in the stacks ``native``
+#: and ``fe-entries`` -- and on their chains elsewhere
 PASS_BEHIND_BLOCKS = ("mlp.gate_up", "mlp.down", "output_head.quantize", "output_head")
 PASS_NORM_BLOCK = "add_norm_quantize"  # a block of a pass that a decode step's entry serves at the rows of a pass, where its stack has the row
 #: block -> the entry a run's table of a pass names where a kernel row serves the block, in the order of the table
@@ -5934,8 +5941,8 @@ def _pass_judged_rows(on_rows, with_library, stack, rows, with_block=False, behi
     and ``with_library``, the library's row of the out-projection): the in-projection is on a kernel row at every row count where the table
     names the graph for it -- its entry serves a pass of up to 32 rows, the graph one of 33 or more -- and in a pass of up to 32 rows where it
     does not; the out-projection where the table names the library's row, and, where it names the graph, in a pass of 64 rows or more -- on
-    the sample's stack at every row count: the library's row serves below the graph's first.  The class of those rows is the one of the rows
-    ``on_rows`` names (compute capability 10.0).  The projections are calls of a linear-attention layer and count beside the recurrence's row
+    the sample's stack at every row count: the library's row serves below the graph's first.  The classes of those rows are the ones of the rows
+    ``on_rows`` names (compute capability 10.0 and 10.7).  The projections are calls of a linear-attention layer and count beside the recurrence's row
     alone; the MLP is a call of every layer, so its entry counts beside any row of ``on_rows`` (a model without a linear-attention layer: the
     norm's)."""
     entries = stack in ("native", "fe-entries")  # the stacks of the entries of a short pass and of the graph
@@ -6237,11 +6244,11 @@ def _routed_asserts(lines, counts, stack, layers=2):
 def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
     """The cells of the route read from a run's own table of a pass whether the recurrence of a pass is on its kernel row, and
     ask the run's lines for what follows from it.  Without a GPU, on the tables a plan of a pass prints for stated
-    devices: the row is found on compute capability 10.0 on a provider stack, with the count of providers the cells
+    devices: the row is found on compute capability 10.0 and 10.7 on a provider stack, with the count of providers the cells
     expect under it -- beside the row of the norm's entry in the stacks that row names, and with the gated attention block
     beside it where a row of the block serves the attention layer too
     (the stacks ``native`` and ``fe-entries`` at one sequence and at four), without it on the stack ``fe-cublas`` and at
-    another count --; it is not found on another class or on the reference stack, where the chain serves.  The table
+    another count --; it is not found on another class, a 10.x class the rows do not name included, or on the reference stack, where the chain serves.  The table
     prints the entry of a row and never its provider key: a reader that looks for the key finds the row nowhere, and
     the cells then ask a run with the row for the lines of a pass of reference chains.  A line that only quotes the
     entry, and the row of another block, are no row of the recurrence.  The rows of the two projections are read the
@@ -6278,12 +6285,25 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
         plans = {(stack, sequences): judged(stack, sequences) for stack in (*full, "reference") for sequences in (1, 4, 16)}
         # the table of a full pass a run of each of those stacks and counts prints: what the cells read the kernel rows from
         printed = {(stack, sequences): table((10, 0), stack, sequences, view.chunk(sequences)) for stack, sequences in plans}
-        chains = [table((10, 3), "native"), table((12, 0), "native"), table((10, 0), "reference")]
+        chains = [table((10, 1), "native"), table((12, 0), "native"), table((10, 0), "reference")]
+
+        def under(cc, stack, sequences, of_the_layer):
+            """The words of the lines under the table's first, which names the class: the columns follow the longest entry."""
+            lines = [line.split() for line in table(cc, stack, sequences, view.chunk(sequences))[1:]]
+            return [line for line in lines if (line[:1] == [PASS_KERNEL_BLOCK]) == of_the_layer]
+
+        # the other class the kernel rows name: the lines of compute capability 10.0, but for the linear-attention layer's -- its first row names 10.0 alone
+        on_class = {cc: [under(cc, stack, sequences, False) for stack, sequences in plans] for cc in ((10, 0), (10, 7))}
+        layer_on = {cc: [under(cc, stack, sequences, True) for stack, sequences in plans] for cc in ((10, 0), (10, 7))}
     finally:
         sys.path[:] = paths
         for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
             del sys.modules[name]
     assert _pass_has_the_kernel_row(seeded), seeded
+    assert on_class[10, 7] == on_class[10, 0], "a class the kernel rows name has the lines of compute capability 10.0"
+    for (stack, _), ((on_10_0,), (below,)) in zip(plans, zip(layer_on[10, 0], layer_on[10, 7])):
+        assert (on_10_0 == below) == (stack == "reference"), "a kernel row of the layer on each: the first on 10.0, the row below it elsewhere"
+        assert all((PASS_KERNEL_ENTRY in line) == (stack != "reference") for line in (on_10_0, below)), stack
     # a stack of the norm's row names it beside the recurrence's (the two rows ``_pass_kernel_rows`` reads); a provider stack without it the recurrence's alone
     for lines, rows in ((seeded, (PASS_NORM_BLOCK, PASS_KERNEL_BLOCK)), (one_row, (PASS_KERNEL_BLOCK,))):
         assert _pass_has_the_kernel_row(lines) and _pass_kernel_rows(lines) == rows, lines
@@ -6371,7 +6391,9 @@ def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
     assert _projection_rows("native", 4, SEEDED_PROMPT, (10, 0)) == _projection_rows("native", 16, SEEDED_PROMPT, (10, 0)) == (PASS_IN_BLOCK, PASS_OUT_BLOCK)
     assert _projection_rows("fe-entries", 1, SEEDED_PROMPT, (10, 0)) == (PASS_IN_BLOCK,)
     assert _projection_rows("fe-entries", 4, SEEDED_PROMPT, (10, 0)) == (PASS_IN_BLOCK, PASS_OUT_BLOCK)
-    others = (("fe-cublas", (10, 0)), ("reference", (10, 0)), ("native", (10, 3)), ("native", (12, 0)))
+    others = (("fe-cublas", (10, 0)), ("reference", (10, 0)), ("native", (10, 1)), ("native", (10, 3)), ("native", (12, 0)))
+    for stack, sequences in (("native", 1), ("native", 4), ("fe-entries", 1), ("fe-entries", 4)):  # the other class the kernel rows name: the rows of 10.0
+        assert _projection_rows(stack, sequences, SEEDED_PROMPT, (10, 7)) == _projection_rows(stack, sequences, SEEDED_PROMPT, (10, 0)), (stack, sequences)
     assert not any(_projection_rows(stack, 1, SEEDED_PROMPT, cc) for stack, cc in others), others
     # the blocks of the MLP and of the head on a kernel row, read the same two ways: at the 26 rows of the seeded pass of one sequence all four on the
     # sample's stack and the two entries on the stack of the entries; at its 104 rows of four sequences the gate / up's entry -- its interim row --
@@ -6479,8 +6501,8 @@ def test_a_run_on_route_prompt_pass_holds_its_passes_against_decode_steps_in_its
     against decode steps of the reference stack on the same load, the parts, the position, the recurrent states, the
     history, the attention cache, the last rows and the first new token, every byte line gated, at both counts.  The
     table of a pass is printed for both counts and says of every block what serves it.  On compute capability 10.0
-    it names the block for the attention layer at both counts, and the pass check holds that pass by the lines of its
-    kernel rows, by the pass as the run makes it and by the ids of that feed (``_pass_check_lines``)."""
+    and 10.7 it names the block for the attention layer at both counts, and the pass check holds that pass by the
+    lines of its kernel rows, by the pass as the run makes it and by the ids of that feed (``_pass_check_lines``)."""
     _needs_the_library()
     all_kernels = _in_projection_class()  # compute capability 10.0, 10.3 and 10.7: the in-projection on its entry, and with it every row of the stack
     out = _run(None, capsys, ROUTED, "native", NATIVE_ALL_KERNELS if all_kernels else NATIVE, unobserved=True)
@@ -6525,8 +6547,9 @@ def test_a_pass_that_hands_over_no_recurrent_state_fails_the_verdict_of_a_run_on
     so both sides are wrong alike and ``recorded step`` (or ``replay``), ``blocks`` and ``tokens`` hold.  The pass
     check feeds decode steps of the reference stack: its ``recurrent state`` line fails, no other line of the run
     does, and the run's last line is ``[00] FAIL`` with exit code 1.  Where kernel rows serve blocks of that pass
-    (compute capability 10.0: the recurrence, and the attention layer on the gated attention block), the pass check
-    holds a held pass -- the chain's results go on -- so its byte lines stay gated and the line fails all the same."""
+    (compute capability 10.0 and 10.7: the recurrence, and the attention layer on the gated attention block), the
+    pass check holds a held pass -- the chain's results go on -- so its byte lines stay gated and the line fails all the
+    same."""
     import cudnn
 
     _needs_the_library()
@@ -6646,9 +6669,9 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     sides of the run's rule (``perf.passes_reason``).  Where a block of this pass is on a fallback row -- the cuDNN
     Frontend rows alone, whose multiplies of the library's stay chains, and every stack on a class without the rows --
     it names the chains and ends in the caveat, and the reason of the route is among the run's reasons.  Where every
-    block is on a kernel row -- the sample's stack on compute capability 10.0 -- it names no chain and has no caveat,
-    and the reason is not among them.  Which side a run was on, and on which device, goes to the record.  No time of
-    it is held against anything."""
+    block is on a kernel row -- the sample's stack on compute capability 10.0 and 10.7 -- it names no chain and
+    has no caveat, and the reason is not among them.  Which side a run was on, and on which device, goes to the
+    record.  No time of it is held against anything."""
     import json
 
     if not torch.cuda.is_available():  # decided here, before a child is started
@@ -7064,8 +7087,8 @@ def test_a_prompt_pass_on_token_0_of_a_state_of_several_tokens_leaves_the_bytes_
     layer stands on behind the prompt, the ids and the logits behind every part and the last final-norm row are the
     bytes the passes leave on the state of one token per sequence; and the pass check of every state holds its
     passes against decode steps of the reference stack, every kernel row of a pass in its band at every call.  On
-    compute capability 10.0 the plans name the recurrence of a linear-attention layer and the gated attention block
-    among the kernel rows.
+    the classes of ``PASS_ROW_CLASSES`` the plans name the recurrence of a linear-attention layer and the gated attention
+    block among the kernel rows.
 
     The control arm feeds the state of one token per sequence twice more: each prompt on a second session of one token
     per sequence on the same load, and a second time on the first session.  Both must leave the bytes of the first
@@ -7087,7 +7110,7 @@ def test_a_prompt_pass_on_token_0_of_a_state_of_several_tokens_leaves_the_bytes_
         (of_one,) = [line for line in lines if line.startswith(f"[state] pass check, a state of 1 token per sequence, {tokens} prompt tokens: ")]
         assert of_one.endswith("    PASS") and f"; passes of {sizes} tokens; kernel rows of their plans: " in of_one, of_one
         kernels = of_one.split("kernel rows of their plans: ", 1)[1].rsplit("    ", 1)[0]
-        if tuple(torch.cuda.get_device_capability()) == (10, 0):  # the class the kernel rows of a pass serve: what this cell is for
+        if tuple(torch.cuda.get_device_capability()) in PASS_ROW_CLASSES:  # the classes the kernel rows of a pass serve: what this cell is for
             assert PASS_KERNEL_BLOCK in kernels.split(", ") and "attention.prompt" in kernels.split(", "), of_one
         for name in ("a second session", "a second feed of the first session"):  # the control arm: two more feeds of the state of one token per sequence
             (line,) = [line for line in lines if line.startswith(f"[state] control, {name} of 1 token per sequence, {tokens} prompt tokens: ")]
@@ -7107,8 +7130,44 @@ def test_a_prompt_pass_on_token_0_of_a_state_of_several_tokens_leaves_the_bytes_
         0,
         checks,
     ), "every pass check judges the kernel rows of its passes, or none has one"
-    assert len(judged) == checks or tuple(torch.cuda.get_device_capability()) != (10, 0), judged
+    assert len(judged) == checks or tuple(torch.cuda.get_device_capability()) not in PASS_ROW_CLASSES, judged
     frost_routing.measured(key + ": the three states against the state of one token", "; ".join(held))
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_the_class_lists_of_the_pass_cells_are_the_classes_the_kernel_rows_of_a_pass_name(sample):
+    """On which classes the GPU cells of the prompt passes hold the kernel rows of a pass, without a GPU: on stated
+    device facts.  Two cells read a class list of their module where they run: the cell of the passes on a state of
+    several tokens per sequence reads ``PASS_ROW_CLASSES`` of this module, the cell of a pass against smaller passes
+    reads ``BLOCK_CLASSES`` of its own.  Neither list is read from a row, and no cell on a GPU can tell that one is
+    short: on a class a list leaves out, its cell passes without asking one kernel row of the plans it prints.  Held
+    here: every kernel row of a pass names the same classes, the family's ``PASS_KERNEL_CLASSES`` -- but the first row
+    of the linear-attention layer, which names one of them and has the row below it on the other; both lists are
+    those classes and no other; and by the plan of a pass of the sample's stack those are the classes -- of 10.x and
+    of 12.x -- on which the recurrence and the gated attention block, the two blocks the cells ask by name, are on a
+    kernel row."""
+    from model_samples import blocks  # on the path while the fixture holds the program
+    from model_samples.qwen_dense import QwenDense, configs
+
+    from linear_attention.frost import test_model_sample_qwen_dense_prompt_rows as against_smaller_passes
+
+    table, passes = configs.PROMPT_PROVIDERS, QwenDense().pass_model()
+    classes = [(major, minor) for major in (8, 9, 10, 12) for minor in range(10)]
+    on_one_class = table[PASS_KERNEL_BLOCK][0]  # the first row of the linear-attention layer: the row below it serves the layer on the other class
+    kernel_rows = [row for rows in table.values() for row in rows if row.band != "same" and row is not on_one_class]
+    named = tuple(cc for cc in classes if all(row.serves_class(cc) for row in kernel_rows))
+    assert named == tuple(cc for cc in classes if any(row.serves_class(cc) for row in kernel_rows)), "every kernel row of a pass names the same classes"
+    assert [cc for cc in classes if on_one_class.serves_class(cc)] == [(10, 0)] and (10, 0) in named, "but that one, which names one of them"
+    assert [f"cc{major}.{minor}" for major, minor in named] == list(configs.PASS_KERNEL_CLASSES)
+    assert PASS_ROW_CLASSES == named, "the list of the cell of the passes on a state of several tokens: the classes the rows name"
+    assert against_smaller_passes.BLOCK_CLASSES == named, "the list of the cell of a pass against smaller passes: the classes the rows name"
+
+    def on_kernel_rows(cc):  # the two blocks the cells ask by name, in a pass of one page of one sequence on the sample's stack
+        rows = blocks.plan(table, passes.regimes, blocks.DeviceFacts(cc), 1, 64, "native", model=passes).rows
+        return [rows[block].band != "same" for block in (PASS_KERNEL_BLOCK, "attention.prompt")]
+
+    assert all(on_kernel_rows(cc) == [cc in PASS_ROW_CLASSES] * 2 for cc in classes if cc[0] >= 10)
 
 
 @pytest.mark.L0
