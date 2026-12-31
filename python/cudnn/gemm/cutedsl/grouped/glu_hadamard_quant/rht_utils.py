@@ -8,14 +8,47 @@ FWHT/quant compute and all stores then overlap the ACT warps' next subtile."""
 
 import cutlass
 import cutlass.cute as cute
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 
-from .moe_kernel_helpers import fmax, fmin
+from .moe_kernel_helpers import amax_reduction_per_thread, fmax
 from .quant_utils import (
     _nvfp4_quant_row,
     get_dtype_rcp_limits,
 )
 
 HADAMARD_SIZE = 16
+
+
+@dsl_user_op
+def encode_scale_rcp(x, *, loc=None, ip=None):
+    """``min(1 / x, FLT_MAX)`` with an IEEE round-to-nearest reciprocal, except that ``x == +0`` returns
+    ``FLT_MAX`` (the value ``min(1 / +0, FLT_MAX)`` has) without dividing.
+
+    A zero divisor fails the reciprocal's fast-path range check and calls its slow subroutine. Sparse
+    activations have many all-zero 16-element blocks, whose decode scale is 0, so the reciprocal would diverge
+    most warps. The test is on the bit pattern: ``-0`` still takes the reciprocal, as before. Inline PTX keeps the
+    compiler from folding the reciprocal back onto the unguarded divisor.
+    """
+    return cutlass.Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [cutlass.Float32(x).ir_value(loc=loc, ip=ip)],
+            "{\n"
+            ".reg .pred z;\n"
+            ".reg .f32 d;\n"
+            "setp.eq.b32 z, $1, 0;\n"
+            "selp.f32 d, 0f3F800000, $1, z;\n"
+            "rcp.rn.f32 d, d;\n"
+            "min.NaN.f32 d, d, 0f7F7FFFFF;\n"
+            "selp.f32 $0, 0f7F7FFFFF, d, z;\n"
+            "}",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
 
 
 @cute.jit
@@ -68,6 +101,20 @@ def _colwise_fwht_inplace(tCompute):
 
 
 @cute.jit
+def _apply_colwise_input_signs(tCompute, sign_mask):
+    """Negate the tokens ``sign_mask`` selects (bit i = token i of each 16-token block) before the FWHT.
+
+    This is the randomized Hadamard transform ``H @ diag(s)`` of an NVFP4 consumer that sets a random sign mask (TE's
+    ``rht_matrix_random_sign_mask_t``; the same bit order as ``rht_sign_mask`` of the GLU-Hadamard kernels). A wgrad GEMM
+    is only correct when both operands are transformed with the same matrix, so the mask must be the consumer's.
+    ``sign_mask`` is a Python int: the negations resolve at trace time and cost no instructions with mask 0."""
+    for i in cutlass.range_constexpr(HADAMARD_SIZE):
+        if cutlass.const_expr((sign_mask >> i) & 1):
+            for c in cutlass.range_constexpr(2):
+                tCompute[2 * i + c] = -tCompute[2 * i + c]
+
+
+@cute.jit
 def hadamard_rmem_colwise_fwht(rmem_bf16, d_buffer, tidx, sRht):
     """Per-feature bf16 FWHT over 16-token blocks from the load_colwise_pairs_bf16
     registers, stored to sRht at the SAME (token, feature) coords the input was
@@ -100,6 +147,27 @@ def hadamard_rmem_colwise_fwht(rmem_bf16, d_buffer, tidx, sRht):
 
 
 @cute.jit
+def hadamard_rmem_colwise_fwht_amax(rmem_bf16, sign_mask=0):
+    """Per-thread amax of the colwise 16-token FWHT output from the load_colwise_pairs_bf16 registers.
+
+    Same arithmetic as hadamard_rmem_colwise_fwht (orthonormal scale rounded through bf16, i.e. the bf16 RHT values an
+    unfused consumer would see), reduced to max(|x|) instead of stored. This is the "post-RHT amax"
+    that sets an NVFP4 tensor's global encode scale. It depends on ``sign_mask`` (see _apply_colwise_input_signs)."""
+    n_vals = 2 * HADAMARD_SIZE
+    tCompute = cute.make_rmem_tensor((n_vals,), cutlass.Float32)
+    for i in cutlass.range_constexpr(n_vals):
+        tCompute[i] = rmem_bf16[i].to(cutlass.Float32)
+
+    _apply_colwise_input_signs(tCompute, sign_mask)
+    _colwise_fwht_inplace(tCompute)
+
+    for i in cutlass.range_constexpr(n_vals):
+        tCompute[i] = (tCompute[i] * cutlass.Float32(0.25)).to(cutlass.BFloat16).to(cutlass.Float32)
+    # side-effect-free reduction (no inline-asm max): lets the scheduler interleave this chain with the quantization's
+    return amax_reduction_per_thread(tCompute, cutlass.Float32(0.0))
+
+
+@cute.jit
 def hadamard_rmem_colwise_fwht_quant(
     rmem_bf16,
     d_buffer,
@@ -115,16 +183,19 @@ def hadamard_rmem_colwise_fwht_quant(
     feat0=None,
     tok16=None,
     gSf=None,
+    sign_mask=0,
 ):
     """Colwise FWHT + NVFP4 quantization from the load_colwise_pairs_bf16 registers,
     stored transposed: packed nibbles pair adjacent tokens of one feature. The
     default target stages into sRht for a transposed TMA store; with gRht set,
-    stores go directly into a flat per-expert ragged output buffer."""
+    stores go directly into a flat per-expert ragged output buffer. ``sign_mask``
+    selects the randomized transform (see _apply_colwise_input_signs)."""
     n_vals = 2 * HADAMARD_SIZE
     tCompute = cute.make_rmem_tensor((n_vals,), cutlass.Float32)
     for i in cutlass.range_constexpr(n_vals):
         tCompute[i] = rmem_bf16[i].to(cutlass.Float32)
 
+    _apply_colwise_input_signs(tCompute, sign_mask)
     _colwise_fwht_inplace(tCompute)
 
     # Orthonormal scale, rounded through bf16 (== the bf16 output values).
@@ -215,9 +286,8 @@ def _nvfp4_quant_colwise_transposed(
         else:
             sSf[(sf_row_base + feature + c, token_block)] = tCrSFC_f8x4[c]
 
-    fp32_max = cutlass.Float32(3.40282346638528859812e38)
-    acc_scale_min0 = fmin(cutlass.Float32(1.0) / (tCrSFC_f32x4[0] * gd), fp32_max, nan=True)
-    acc_scale_min1 = fmin(cutlass.Float32(1.0) / (tCrSFC_f32x4[1] * gd), fp32_max, nan=True)
+    acc_scale_min0 = encode_scale_rcp(tCrSFC_f32x4[0] * gd)
+    acc_scale_min1 = encode_scale_rcp(tCrSFC_f32x4[1] * gd)
     for i in cutlass.range_constexpr(HADAMARD_SIZE):
         tCompute[2 * i], tCompute[2 * i + 1] = cute.arch.mul_packed_f32x2(
             (tCompute[2 * i], tCompute[2 * i + 1]),
