@@ -4,8 +4,9 @@
 """The performance mode of a model sample: timed requests of the decode loop, one definition per statistic, a report on the
 screen and a report file.
 
-A **timed request** is one prompt from a zero state, its first new token, then a fixed number of forced decode steps (the
-end token is ignored).  A run of the mode (``run``) is one process and makes, in this order:
+A **timed request** is one prompt from a zero state, its first new token, then a fixed number of forced decode steps.  The
+program's session keeps the end tokens out of the token choice, so none of those tokens is one; the report says which of
+the two a run was (``protocol.stop_rule``).  A run of the mode (``run``) is one process and makes, in this order:
 
 1. the **checked request**, with the recorder of the checks on, and the reference checks on it (``tie_out.run_checks``):
    replay over the whole request, every provider block against the reference at the **judged positions**
@@ -39,7 +40,10 @@ session holds the steps behind the prompt: the judged positions are then the fir
 and the last two, the positions of the prompt are the passes', and the run holds those against decode steps of the
 reference stack behind its checks (``tie_out.pass_checks``; a line that fails ends the run as a failed check does).
 While a block of a pass is on a fallback row -- a reference chain, a library call over a copy -- such a run is of class
-``orientation`` (``PASS_FALLBACK_ROWS``) and its time to first token says that it is no figure of record.
+``orientation`` (``PASS_FALLBACK_ROWS``) and its time to first token says that it is no figure of record.  So it is
+while a block of a pass is on an interim row -- a kernel row that stands in at rows its entry states no measurement
+for (``PASS_INTERIM_ROWS``) --, and the line names that block.  The interim row counts for the passes that ran on it:
+a prompt of one token is a decode step and ran none, so its run has neither that reason nor those words for it.
 
 **The GPU side** comes from the launch records of the traced request and never from a timed one.  GPU busy of a step is
 the union of the intervals of its kernel and copy records (``timing.step_facts``).  What a timed step leaves beside GPU
@@ -69,6 +73,17 @@ steps launched from Python (``census.recorded_step``), and their GPU busy is the
 (``gpu_busy_replayed``).  A replayed step has no launch path from Python between its blocks, so no launch overhead
 and no stretch of tracing is formed for such a run.
 
+**A run of a benchmark card** (``run(further=..., card=...)``; the program's ``--benchmark-card``).  The cell of a card names
+several prompts.  The checked request, the warm-up request and the traced request are the first prompt's, and so is
+every statistic above; the timed requests go in **rounds** -- every prompt of the cell once, in the cell's order, each
+from the state zeroed in place -- and the checks after also hold that the rounds of a prompt behind the first made one
+list of ids and left one state.  The file's ``benchmark_card`` section is made by the caller from the span, the steps
+and the new ids of every timed request (``card``); a run without a card writes ``null`` there.  A request renders and
+tokenizes for itself, behind the caller's own read of the prompts, and a chat template may print the time: where the
+caller hands the ids every prompt of the cell became at that read (``prompt_ids``), the checks after hold what every
+request fed its session against them.  A request of other ids fails the second statement and the run states no rate
+(``NOT_THE_PROMPT``): the section keeps the digest that was recorded, and nothing is corrected.
+
 **What a run may call itself** (``record_class``).  A run is a ``controlled`` run only when it observed every condition
 itself -- a checkpoint, no block on a fallback row, a captured launch sequence, the three statements of its ``checks``
 lines, no other process on the GPU, the clocks -- and prints ``orientation`` with every reason otherwise.
@@ -94,16 +109,22 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import census, observe, tie_out
-from .loop import PROMPT_PASS, fed_counts, fed_text, parts_text, pass_blocks_text, pass_fallbacks
+from .loop import PROMPT_PASS, fed_counts, fed_text, parts_text, pass_blocks_text, pass_fallbacks, pass_interim
 from .timing import now, step_facts
 
-SCHEMA = "model-sample-performance/7"
+SCHEMA = "model-sample-performance/8"
 REPLAYED_TRACED = 16  # the steps of the second traced request of a run whose steps are replays
 WIDTH = 110  # of the screen: no line is wider
+#: ``protocol.stop_rule`` of a report, and the words of its screen line.  The count of new tokens of a timed request is forced;
+#: what that did with the end tokens is the session's: one that keeps them out of the token choice (``Session(end_tokens_out=True)``,
+#: what the program builds for a forced count) made no end token, and any other ignored the end token and decoded past it
+KEPT_OUT, IGNORED = "forced, end tokens kept out of the token choice", "forced"
+STOP_WORDS = {KEPT_OUT: "end tokens kept out", IGNORED: "end token ignored"}
 ORIENTATION, CONTROLLED = "orientation", "controlled"
 PASS, FAIL, NOT_OBSERVED = census.PASS, census.FAIL, census.NOT_OBSERVED
 GIB = 2.0**30
 NOT_COMPUTED = "the timed requests did not compute the checked request's tokens"
+NOT_THE_PROMPT = "a request did not run the ids its prompt became before the load"  # of a run of a benchmark card
 CLOCK = "time.perf_counter, one process"  # of every statistic that is taken from stamps
 NOT_THE_PLAN = "the kernels of the traced steps are not the plan's"
 #: what launch overhead is wherever it is printed or stored, and why: the file's ``label`` and the line under the equation
@@ -333,6 +354,7 @@ class Request:
     t_token: List[float] = field(default_factory=list)
     ids: List[List[int]] = field(default_factory=list)
     state: str = ""  # the SHA-256 of the state the request left; "" where it was not taken
+    prompts: list = field(default_factory=list)  # what its own text path made and its session was fed: one prompt per sequence
 
     def intervals_ms(self) -> List[float]:
         """The time between the host reads of two consecutive tokens, one per forced step."""
@@ -532,7 +554,7 @@ def record_class(
     checks: str,
     others: str = "other processes not observed",
     clocks: Sequence[str] = ("clocks not observed",),
-    passes: str = "",
+    passes: Sequence[str] = "",
 ) -> Tuple[str, List[str]]:
     """``(class, reasons)`` of a run, the reasons in the order of the conditions.  A run is ``controlled`` only when every
     condition was observed by the run itself; each argument is a condition, or the reason it is not met (``""``: met):
@@ -541,7 +563,7 @@ def record_class(
     all hold; ``others`` -- why the run cannot say it had the GPU alone; ``clocks`` -- every reason for which its clocks
     are not a controlled run's (one reason, or several); ``passes`` -- of a run whose prompt is fed in prompt passes,
     why its time to first token is no figure of record (``PASS_FALLBACK_ROWS``: a block of a pass is on a fallback
-    row)."""
+    row; ``PASS_INTERIM_ROWS``: one is on an interim row; one reason, or several)."""
     reasons = [
         "reduced model" if reduced else "",
         "fallback rows present" if fallback_rows else "",
@@ -549,7 +571,7 @@ def record_class(
         checks,
         others,
         *([clocks] if isinstance(clocks, str) else clocks),
-        passes,
+        *([passes] if isinstance(passes, str) else passes),
     ]
     reasons = [reason for reason in reasons if reason]
     return (ORIENTATION if reasons else CONTROLLED), reasons
@@ -558,13 +580,24 @@ def record_class(
 #: the reason of class ``orientation`` of a run on route ``prompt-pass`` while a block of a pass is on a fallback row of the plan of
 #: the pass -- a reference chain, a library call over a copy of the weights (``loop.pass_fallbacks``): every block, until the first kernel row
 PASS_FALLBACK_ROWS = "blocks of a prompt pass on fallback rows"
+#: the reason of class ``orientation`` of a run on route ``prompt-pass`` while a block of a pass is on an interim row of the plan of
+#: the pass -- a kernel row that stands in until the block has a kernel written for the rows of a pass (``loop.pass_interim``)
+PASS_INTERIM_ROWS = "blocks of a prompt pass on interim rows"
 
 
 def passes_reason(blocks) -> str:
     """The ``passes`` condition of ``record_class`` for a run whose passes have ``blocks`` (``Session.fed_blocks`` of the parts
     of its prompt; ``None`` on route ``decode-step``): ``PASS_FALLBACK_ROWS`` while one of them is on a fallback row, ``""``
-    once a kernel row serves every block."""
+    once a kernel row serves every block.  A kernel row that is an interim row has a reason of its own (``interim_reason``)."""
     return PASS_FALLBACK_ROWS if pass_fallbacks(blocks) else ""
+
+
+def interim_reason(blocks) -> str:
+    """The second reason of the ``passes`` condition of ``record_class``, beside ``passes_reason``: ``PASS_INTERIM_ROWS`` while
+    a block of a pass the run's requests ran is on an interim row (``loop.pass_interim``), ``""`` once none is and on route
+    ``decode-step``.  It is a reason of a pass that ran: a prompt of one token is a decode step, the lists of such a run name no
+    interim row (``Session.fed_blocks``) though the full chunk's plan has one, and the reason is not there."""
+    return PASS_INTERIM_ROWS if pass_interim(blocks) else ""
 
 
 #: the verdict of the pass check of a run whose prompt has no pass: the check judged nothing, and says so in place of a PASS
@@ -637,6 +670,14 @@ def _packed(label: str, parts: Sequence[str], column: int = 22, joint: str = " |
 wrapped, packed = _wrapped, _packed
 
 
+def card_lines(block: Optional[dict]) -> List[str]:
+    """The lines of a screen for a run of a benchmark card, from the ``benchmark_card`` section of its file, which holds
+    what the run says of its benchmark (``lines``); none for a run without a card."""
+    if not block:
+        return []
+    return [line for index, said in enumerate(block["lines"]) for line in _wrapped("" if index else "benchmark card", said)]
+
+
 def id_bytes(ids) -> bytes:
     """The bytes a digest of token ids is formed over: four per id, little-endian, in order."""
     return b"".join(int(token).to_bytes(4, "little") for token in ids)
@@ -691,7 +732,7 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     lines += _wrapped("kernels", f"{exact:,} launch{'es' if exact != 1 else ''} per step on exact rows: {providers}", 12)
     lines += _packed("", [calls, beside], 12, "; ")
     path = "launch sequence captured" if protocol["launch_path"] == "captured" else "launched from Python, not captured"
-    timed = f"timed {protocol['timed_steps']} steps x {protocol['timed_requests']}, end token ignored"
+    timed = f"timed {protocol['timed_steps']} steps x {protocol['timed_requests']}, {STOP_WORDS[protocol['stop_rule']]}"
     lines += _packed("protocol", [f"warm-up {protocol['warmup_steps']} steps", timed, path], 12)
     lines += _checks_lines(data["checks"]) + [""]
     rate, tpot = stats["decode_rate"], stats["time_per_output_token"]
@@ -711,7 +752,8 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
         blocks, parts = protocol["prompt"]["pass_blocks"], protocol["prompt"]["parts"]
         fed = fed_text(protocol["prompt"]["passes"], protocol["prompt"]["decode_steps"])
         route = f"(route {PROMPT_PASS}: {fed if fed == parts else f'{fed}, {parts}'}; {pass_blocks_text(blocks)}"
-        route += "; not a time to first token of record)" if pass_fallbacks(blocks) else ")"  # while a block of a pass is on a fallback row
+        # while a block of a pass is on a fallback row or on an interim row
+        route += "; not a time to first token of record)" if pass_fallbacks(blocks) or pass_interim(blocks) else ")"
     lines += _wrapped("time to first token", f"{prefix}{stats['time_to_first_token']['value']:.1f}  ms for a {prompt}-token prompt {route}")
     lines += _step_lines(stats, traced, prefix)
     lines += ["with draft tokens     not timed by a plain run: --perf with --draft-tokens N times it, in a run of its own"]
@@ -725,6 +767,8 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
         share = f"{prefix}launch overhead (an estimate) {overhead['value'] / stats['step']['mean'] * 100:.0f} % of the mean step{each}"
         lines += _wrapped("note", f"{share}: time in this sample's call path from Python, not kernel time")
     lines += [""] + _kernel_lines(data["per_kernel"], prefix, protocol.get("recorded_step"))
+    card = card_lines(data["benchmark_card"])
+    lines += [""] + card if card else []
     if unwritten:
         return lines + [""] + _wrapped("report file", f"not written: {unwritten}")
     lines += [""] + _packed("report file", [data["report_file"], "(every number, its definition, the protocol, the environment)"], joint=" ")
@@ -939,6 +983,9 @@ def run(
     text_path: Optional[dict] = None,
     observer: Optional[observe.Observer] = None,
     pass_tokens: Optional[int] = None,
+    further: Sequence[Callable[[], list]] = (),
+    card: Optional[Callable[[list, str], dict]] = None,
+    prompt_ids: Optional[Sequence[Sequence[int]]] = None,
 ) -> Outcome:
     """One run of the mode on a loaded session (the module docstring has the phases).  ``tokenize()`` is the text path of
     the request -- render and tokenize -- and returns one prompt per sequence; ``say`` prints a line of the run;
@@ -946,6 +993,14 @@ def run(
     ``sink`` takes the text of sequence 0 once, behind the report; ``report`` is the report file; ``verdict(passed,
     judged, unobserved)`` is the run's last line without its tag; ``source`` says where the prompt came from;
     ``observer`` is the observation of the GPU the caller began before the load (``None``: it begins here).
+
+    A run of a benchmark card: ``further`` are the text paths of the cell's prompts behind the first, each timed once a
+    round behind the first prompt's timed request, and ``card(rounds, rate_missing)`` makes the file's
+    ``benchmark_card`` section -- ``rounds[round][prompt]`` is ``{"span_ms", "steps", "new_ids"}`` of one timed request,
+    sequence 0's ids, and ``rate_missing`` why the run states no rate.  Without ``card`` the section is ``None``.
+    ``prompt_ids`` are the ids every prompt of the cell became where the caller read them, before the load -- the first
+    prompt's, then one list per entry of ``further``: the checks after hold what every request's own text path made
+    against the list of its prompt (``None``: they are not held).
 
     A session that feeds its prompt in prompt passes (route ``prompt-pass``) runs the same requests: every request feeds
     its prompt by the route, so the time to first token is the route's.  Its record holds the steps behind the
@@ -955,7 +1010,8 @@ def run(
     nothing is timed, no file.  The file and the screen name the route, the parts and the blocks of the passes of
     those parts by what served them (``Session.fed_blocks``: read from the plan of each part that ran, not from the
     full chunk's, whose table the run prints before the load); while one is on a fallback row -- a reference chain,
-    a library call over a copy -- the run's class is ``orientation`` (``PASS_FALLBACK_ROWS``)."""
+    a library call over a copy -- the run's class is ``orientation`` (``PASS_FALLBACK_ROWS``), and so it is while one
+    is on an interim row (``PASS_INTERIM_ROWS``)."""
     import torch
 
     routed = session.prefill_route == PROMPT_PASS
@@ -963,11 +1019,12 @@ def run(
     cuda = device.type == "cuda"
     watch = observe.Observer(device) if observer is None else observer
 
-    def begin(kind: str) -> Tuple[Request, Callable[[int], None]]:
-        """A request up to its first new token, and the loop body of its forced steps."""
+    def begin(kind: str, encoded: Callable[[], list] = tokenize) -> Tuple[Request, Callable[[int], None]]:
+        """A request up to its first new token, and the loop body of its forced steps (``encoded``: its text path)."""
         made = Request(kind)
         made.t_request = now()
-        ids = [session.prefill(tokenize())]  # render, tokenize, the copy of the ids, the prompt's decode steps
+        made.prompts = encoded()  # render, tokenize: kept as fed, and read behind the last request
+        ids = [session.prefill(made.prompts)]  # the copy of the ids, the prompt's decode steps
         made.ids.append(session.read(ids[0]))  # the host read of the first new token
         made.t_first = now()
 
@@ -980,8 +1037,8 @@ def run(
 
         return made, step
 
-    def request(kind: str, steps: int) -> Request:
-        made, step = begin(kind)
+    def request(kind: str, steps: int, encoded: Callable[[], list] = tokenize) -> Request:
+        made, step = begin(kind, encoded)
         for index in range(steps):
             step(index)
         made.state = state_digest(session.state)  # behind the last stamp
@@ -1070,10 +1127,16 @@ def run(
     requests = [checked]
     with stages.stage("the warm-up request"):
         requests.append(request("warm-up", protocol.warmup))
+    others: List[List[Request]] = []  # of a run of a benchmark card: per round, the timed requests of the cell's prompts behind the first
     for _ in range(protocol.requests):
         zeroed()
         with stages.stage("the timed requests"):
             requests.append(request("timed", protocol.steps))
+        others.append([])
+        for other in further:  # a round is every prompt of the cell once
+            zeroed()
+            with stages.stage("the timed requests"):
+                others[-1].append(request("timed", protocol.steps, other))
     timed, timed_peaks = requests[2:], peaks_now()
     peaks = (max(peaks[0], timed_peaks[0]), max(peaks[1], timed_peaks[1]))
     watch.read("behind the last timed request")  # the other processes and the host's load again; the sampler goes on beside the traced request
@@ -1101,11 +1164,24 @@ def run(
             replays_trace, replays_missing = session.trace_replays(step, count)
             requests.append(again)
     watch.stop()  # the sampler's loops end and their files are read: behind every request
-    watched = watch.section([(made.kind, made.t_request, made.t_token[-1] if made.t_token else made.t_first) for made in requests[1:]])
+    sampled = sorted(
+        [*requests[1:], *(made for round_ in others for made in round_)], key=lambda made: made.t_request
+    )  # every request behind the sampler's start
+    watched = watch.section([(made.kind, made.t_request, made.t_token[-1] if made.t_token else made.t_first) for made in sampled])
 
     # phase 10: the checks after
     with stages.stage("the checks after"):
         held, missing = PASS, ""  # statement 2, and where it does not hold why no rate is printed: the first thing that differs
+        if prompt_ids is not None:  # of a benchmark card: every request fed the ids its prompt became where the caller read them
+            asked = [("the report's prompt", prompts, 0), ("checked request", checked.prompts, 0), ("warm-up request", requests[1].prompts, 0)]
+            for number, (made, round_) in enumerate(zip(timed, others), 1):
+                asked += [(f"request {number}", made.prompts, 0)]
+                asked += [(f"prompt {index + 2} of the cell, round {number}", other.prompts, index + 1) for index, other in enumerate(round_)]
+            asked += [("traced request", traced.prompts, 0), *([("replayed traced request", again.prompts, 0)] if again is not None else [])]
+            recorded_ids = [[int(token) for token in ids] for ids in prompt_ids]
+            differing = next((label for label, fed, index in asked if any(prompt.tolist() != recorded_ids[index] for prompt in fed)), None)
+            if differing is not None:
+                held, missing = f"FAIL ({differing}, prompt ids)", NOT_THE_PROMPT
         for number, made in enumerate([*timed, traced, *([again] if again is not None else [])], 1):
             who = f"request {number}" if made.kind == "timed" else ("traced request" if made.kind == "traced" else "replayed traced request")
             differs = next((index for index, read in enumerate(made.ids) if read != checked.ids[index]), None)
@@ -1113,6 +1189,12 @@ def run(
                 held, missing = f"FAIL ({who}, step {differs})", NOT_COMPUTED if made.kind == "timed" else NOT_COMPUTED.replace("timed requests", who)
             if made.kind == "timed" and made.state != checked.state and held == PASS:
                 held, missing = f"FAIL ({who}, end state)", "a timed request did not leave the checked request's state"
+        for index in range(len(further)):  # of a benchmark card: the rounds of a prompt behind the first made one list of ids and left one state
+            rounds = [round_[index] for round_ in others]
+            if any(made.ids != rounds[0].ids for made in rounds[1:]) and held == PASS:
+                held, missing = f"FAIL (prompt {index + 2} of the cell, its rounds)", "the timed requests of one prompt did not compute one list of tokens"
+            if any(made.state != rounds[0].state for made in rounds[1:]) and held == PASS:  # the same tokens, another state behind them
+                held, missing = f"FAIL (prompt {index + 2} of the cell, its rounds, end state)", "the timed requests of one prompt did not leave one state"
         changed = tie_out.changed_weights(session.weights)
         if changed and held == PASS:
             held, missing = f"FAIL (stored weights: {', '.join(changed)})", "a stored weight no longer holds the bytes of its load"
@@ -1134,7 +1216,8 @@ def run(
     rate_missing = f"not printed: {missing}" if held != PASS else (f"not printed: {NOT_THE_PLAN}" if status == FAIL else "")
     rate_missing = rate_missing or ("not printed for a reduced model" if reduced else "")
     alone, steady = observe.others_reason(watched), observe.clock_reasons(watched)
-    kind, reasons = record_class(reduced, kernels["fallback_rows"], replayed, failed, alone, steady, passes_reason(pass_blocks))
+    of_passes = (passes_reason(pass_blocks), interim_reason(pass_blocks))
+    kind, reasons = record_class(reduced, kernels["fallback_rows"], replayed, failed, alone, steady, of_passes)
     weights = model.copy_bytes(session.uncopied_weights()) + model.stored_bytes(session.stored_weights())
     raw = []
     for made in requests:
@@ -1168,6 +1251,14 @@ def run(
         stats["launch_overhead"].update(value=None, reason=no_path, label=None, host_time_per_block_call_us=None)
         stats["tracing_stretch"].update(value=None, reason="not formed: the traced steps are launched from Python, the timed steps are replays")
     recorded = session.recorded if replayed else None
+    section = None  # of a run of a benchmark card: the cell, the prompts as run, the stop read from the ids, the spans and the cell's statistics
+    if card is not None:
+        spans = [[first, *rest] for first, rest in zip(timed, others)]  # per round: the cell's prompts in order
+        timings = [
+            [{"span_ms": (made.t_token[-1] - made.t_first) * 1e3, "steps": len(made.t_token), "new_ids": [read[0] for read in made.ids]} for made in round_]
+            for round_ in spans
+        ]
+        section = card(timings, rate_missing)
     data = {
         "schema": SCHEMA,
         "kind": "run",
@@ -1217,7 +1308,7 @@ def run(
             "new_tokens_per_request": protocol.steps + 1,
             "intervals_per_request": protocol.steps,
             "profiler_first_started": "behind the last timed request, in the traced request" if covered else None,  # None: no traced step was observed
-            "stop_rule": "forced",
+            "stop_rule": KEPT_OUT if session.end_tokens_out else IGNORED,
             "in_a_timed_request": {
                 "recorder": "off (a record of 0 steps)",
                 "call_log": "off",
@@ -1234,11 +1325,13 @@ def run(
                 "passes": fed_counts(parts)[0] if routed else 0,  # the prompt passes that feed the prompt of a request: none on route decode-step
                 "decode_steps": fed_counts(parts)[1] if routed else prompt_tokens,  # and the decode steps: every token on route decode-step
                 "parts": parts_text(parts) if routed else None,  # of a prompt fed in prompt passes: a part of two tokens or more is one pass
-                "pass_blocks": pass_blocks,  # of a prompt fed in prompt passes: the blocks of its passes by what served them (kernels, copies, chains)
+                # of a prompt fed in prompt passes: the blocks of its passes by what served them (kernels, copies, chains; interim where a pass ran on one)
+                "pass_blocks": pass_blocks,
             },
             "first_timed_position": prompt_tokens,
             "last_timed_position": prompt_tokens + protocol.steps - 1,
         },
+        "benchmark_card": section,  # None: a run without a card, a run of what was typed
         "checks": {
             "judged_positions": [{"position": position, "why": why} for position, why in positions if position in judged_at],
             "positions_text": listed,

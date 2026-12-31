@@ -38,6 +38,10 @@ provider that multiplies on it.  A load then holds that ONE tensor, never the ch
 A library multiply on the stored 4-bit format reads the rows in the checkpoint's order and the block scales in the
 128 x 4 layout (:class:`TiledBlockScaledWeight`): built at load in the same way, and kept as that weight's one stored form.
 
+A static scale is a Python number.  An entry that binds one as a tensor reads it from one fp32 element on the device,
+made before the first call of the block that reads it (:class:`ScaleElements`): a call of a block neither copies a
+scale over from the host nor fills one on the device.
+
 The quantisers follow the public arithmetic of the two formats (round to nearest even, saturating); they are not promised to
 make the midpoint choices of another quantiser.
 
@@ -118,6 +122,53 @@ class ScaledTensor:
 
     def tensors(self):
         return (self.codes,)
+
+
+@dataclass
+class BandOrderWeight(ScaledTensor):
+    """An 8-bit weight in the row order a provider multiplies on, in place of the checkpoint's: the same code bytes row by
+    row, and the same one scale.  ``back`` ``[rows]`` int64, on the device of the codes: row ``n`` of the checkpoint's
+    order is row ``back[n]`` here.  The merged in-projection of an attention layer in the band order of
+    ``cudnn.GatedAttentionBlockFwd`` -- the queries of every head, then the gates, then the keys, then the values, where
+    the checkpoint has ``[q | gate]`` per query head -- is the one such weight of this area; its adapter builds it once
+    per weight at load with the block's own helper, and a load that keeps it keeps no other form of the stored weight.
+    A reader of a bf16 copy gets one from it in the checkpoint's order (:func:`dequantize`), bit for bit the copy of the
+    stored weight.  A multiply on the codes writes its rows in the weight's order, and says so with them
+    (:meth:`written`)."""
+
+    back: Optional[torch.Tensor] = None
+
+    def row_major(self) -> ScaledTensor:
+        """The weight in the checkpoint's row order: one gather of the rows, a copy."""
+        return ScaledTensor(self.codes.index_select(0, self.back), self.scale)
+
+    def clone(self) -> "BandOrderWeight":
+        return BandOrderWeight(self.codes.clone(), self.scale, self.back)
+
+    def written(self, rows: torch.Tensor) -> "BandOrderRows":
+        """``rows`` -- what a multiply on these codes wrote, a column per weight row -- as rows that carry the weight's
+        order: the same tensor (nothing is copied, nothing launched) under the type its readers ask for."""
+        banded = rows.as_subclass(BandOrderRows)
+        banded.back = self.back
+        return banded
+
+
+class BandOrderRows(torch.Tensor):
+    """Rows a multiply wrote on a :class:`BandOrderWeight`: column ``n`` is the product with row ``n`` of that weight, so
+    the columns stand in the weight's row order.  The type travels with the rows -- a slice of them is one too -- from
+    the block that wrote them to the block that reads them by the place of a column (``providers.attention_rows``): the
+    order is a fact of the load, never chosen per call, and the rows of a multiply over a bf16 copy, which keeps the
+    checkpoint's order, are plain tensors.  ``back`` is the weight's: the tensor a multiply returned has it, a slice of
+    that tensor has not."""
+
+    back: Optional[torch.Tensor] = None
+
+    def row_major(self) -> torch.Tensor:
+        """These rows with their columns in the checkpoint's order, a plain tensor: one gather, a copy -- for a check that
+        compares them with the rows of a multiply over a copy, never for a step."""
+        if self.back is None:
+            raise ValueError("these rows are a slice of what a multiply returned: the way back to the checkpoint's order is kept by the tensor it returned")
+        return self.as_subclass(torch.Tensor).index_select(1, self.back)
 
 
 @dataclass
@@ -381,6 +432,51 @@ class OnDemand:
         return Dequantized(copy, weight.scale, weight.stored)
 
 
+class ScaleElements:
+    """The static scales of a block's calls as the tensors an entry binds: one fp32 element per scale on the block's
+    device, made BEFORE the block's first call.
+
+    A static scale is a Python number the load fixed: of a quantised operand (``providers.Quant.scale``,
+    ``providers.GdnParams.out_scale_value``) or of a stored weight (``ScaledTensor.scale``).  An entry that reads one
+    as a tensor operand needs it on the device, and a call of a block cannot put it there.  Built from the Python
+    value it is filled on the host and copied over, and that copy waits for the stream; filled on the device it is a
+    launch of PyTorch's inside the call, which the row of the block does not declare.  So the elements are made where
+    the plan and the weights are both held and no block is being called (``blocks.Plan.make_scale_elements``), and a
+    call looks its own up (``of``).
+
+    ``make`` copies each scale from the host and returns when the device holds it.  The element is then complete for
+    every later reader, on whatever stream that reader launches -- a fill is ordered on the stream it was issued on
+    alone, and one issued while a launch sequence is recorded does not run until a replay.  The copy waits for the
+    device: that is why it stands where a session loads or resolves a plan, and never in a call.
+
+    ``of`` makes nothing.  A scale it has no element for was stated by nobody before the call: an error of the
+    hand-over, a ``ValueError`` that names the block and the call site."""
+
+    def __init__(self, device, block: str = ""):
+        self.device, self.block = torch.device(device), block
+        self._made: Dict[float, torch.Tensor] = {}
+
+    def make(self, scales: Iterable[float]) -> None:
+        """One element per scale of ``scales`` this object does not hold yet; a scale it holds is left as it is."""
+        for scale in scales:
+            if float(scale) not in self._made:
+                self._made[float(scale)] = torch.tensor([float(scale)], dtype=torch.float32, device=self.device)
+
+    def of(self, scale: float, device, site: str = "", entry: str = "") -> torch.Tensor:
+        """The element of ``scale`` on ``device`` -- the device of the call's operands, by the name a tensor there states
+        -- for a call at ``site`` of the block's ``entry``."""
+        element = self._made.get(float(scale))
+        if element is None or element.device != torch.device(device):
+            block = self.block or "a block no plan handed its scales"
+            raise ValueError(
+                f"{entry + ', ' if entry else ''}{block}{' at ' + site if site else ''}: no element on {device} for the static scale {float(scale)!r}. "
+                f"The elements of a block's static scales are made before its first call, from the scales of its call sites, where the session "
+                f"loads or resolves the plan (Plan.make_scale_elements); this block holds {len(self._made)} on {self.device}. A call makes none: "
+                f"it neither copies a scale from the host nor fills one on the device"
+            )
+        return element
+
+
 def _e4m3(x: torch.Tensor) -> torch.Tensor:
     """fp32 -> E4M3 code bytes: saturating at +-448, round to nearest even."""
     return x.clamp(-E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn).view(torch.uint8)
@@ -515,8 +611,8 @@ def dequantize(t, rows_per_chunk: int = 2048) -> Dequantized:
     brought to the stored form first, here, by the block that reads it: block scales in the 128 x 4 layout are gathered
     (:class:`TiledBlockScaledTensor`).  A merged
     gate / up weight kept in a fused kernel's layout (:class:`InterleavedBlockScaledTensor`) gives its copy in the
-    checkpoint's row order."""
-    if isinstance(t, TiledBlockScaledTensor):
+    checkpoint's row order, and so does an 8-bit weight kept in a provider's row order (:class:`BandOrderWeight`)."""
+    if isinstance(t, (TiledBlockScaledTensor, BandOrderWeight)):
         t = t.row_major()
     if isinstance(t, ScaledTensor):
         return Dequantized(_e4m3_values(t.codes, torch.bfloat16), t.scale)

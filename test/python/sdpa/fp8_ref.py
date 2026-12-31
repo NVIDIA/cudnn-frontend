@@ -230,7 +230,7 @@ def compute_ref_backward(q, k, v, o, dO, attn_scale,
                          padding=None, bias=None,
                          left_bound=None, right_bound=None, diag_align=None, sink_token=None,
                          stats=None, return_intermediates=False, quantize_ds=True, dP_scale_dtype=None, dP_descale_dtype=None,
-                         dP_scale=None, quantize_grads=True, delta=None):
+                         dP_scale=None, quantize_grads=True, delta=None, quantize_p=True, ds_dtype=None):
     """Compute backward pass reference.
     Returns (dQ, dK, dV, dSink_token, dP_amax, dQ_amax, dK_amax, dV_amax).
 
@@ -249,7 +249,9 @@ def compute_ref_backward(q, k, v, o, dO, attn_scale,
     holds dS in fp32 for those products: the reference for an engine whose dQ / dK consume dS in a wider dtype (that
     chain's bf16-dS TWIN, ``api_dsl_sm107.FP8_DS_DTYPE = DTYPE_BF16``), which an e4m3-dS reference would misreport by
     the dS rounding noise alone (0.56 % of dQ / 0.54 % of dK outside atol 0.08 at B1 H2 S512, max |diff| 0.17, dV
-    untouched).  P is quantized either way.
+    untouched).  P is quantized unless ``quantize_p=False`` (appended): with ``quantize_ds=False`` and
+    ``quantize_grads=False`` that is the same arithmetic with unrounded intermediates, the ``exact`` anchor of
+    ``fp8.assert_lp_grad``'s norm layer.
 
     ``return_intermediates`` (default False: nothing changes) APPENDS a dict, as ``compute_ref`` does:
     ``p_scaled`` (``p * s_scale``, quantized into dV), ``ds_scaled`` (``dS * dP_scale``, quantized into
@@ -268,6 +270,7 @@ def compute_ref_backward(q, k, v, o, dO, attn_scale,
     scalars from other dtypes names them here, so the reference rounds and descales dS exactly where its graph does (the
     cuDNN backend suite's ``fp8.py``: scale from the output dtype, descale from the input dtype -- the pair its graph is
     fed)."""
+    ds_type = torch_itype if ds_dtype is None else ds_dtype  # dS rounds to dO's dtype on a HYBRID graph
     b, s_q, h_q, d_qk = q.shape
     _, s_kv, h_k, _ = k.shape
     _, _, h_v, d_v = v.shape
@@ -320,7 +323,7 @@ def compute_ref_backward(q, k, v, o, dO, attn_scale,
         # dK inflated by exactly that factor (4x at scale_dP = 0.25) against a kernel that was right.  A caller whose graph is
         # fed another pair names the dtypes (the backend suite mirrors its own graph scalars); the default is bitwise the
         # former pair whenever torch_otype == torch_itype (every fp8-gradient config).
-        dP_scale = get_fp8_scale_factor(dP_amax, torch_itype if dP_scale_dtype is None else dP_scale_dtype)
+        dP_scale = get_fp8_scale_factor(dP_amax, ds_type if dP_scale_dtype is None else dP_scale_dtype)
         dP_descale = 1.0 / dP_scale if dP_descale_dtype is None else get_fp8_descale_factor(dP_amax, dP_descale_dtype)
     else:
         # ONE given scale for every sequence of a packed batch (the kernel's scale_dP); its descale is the exact reciprocal.
@@ -338,13 +341,13 @@ def compute_ref_backward(q, k, v, o, dO, attn_scale,
 
         # P (FP32) -> P (FP8); P (FP8) @ dO (FP8) -> dV (FP32)
         p_scaled = p * s_scale
-        p_quant = p_scaled.to(torch_itype).float()
+        p_quant = p_scaled.to(torch_itype).float() if quantize_p else p_scaled
         dV[:, :, start:end, :] = _kv_reduce(p_quant, dO, h_v) * s_descale * dO_descale
 
         dS = p * (dP_block(start, end) - D) * attn_scale
         # dS (FP32) -> dS (FP8)
         ds_scaled = dS * dP_scale
-        dS_quant = (ds_scaled.to(torch_itype)).float() if quantize_ds else ds_scaled
+        dS_quant = (ds_scaled.to(ds_type)).float() if quantize_ds else ds_scaled
         if collect is not None:
             collect.add("p_scaled", start, end, p_scaled)
             collect.add("ds_scaled", start, end, ds_scaled)

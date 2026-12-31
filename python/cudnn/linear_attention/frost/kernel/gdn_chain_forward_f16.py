@@ -34,8 +34,10 @@ from cudnn.frost.buffers import DeviceView
 from cudnn.frost.compiled_cache import compile_cached
 
 from ..common import l2norm
+from ..common.gdp_slot import LONG_BYTES, LONG_H, LONG_M, LONG_X
+from ..common.thd import SEQ_PLAN_FIELDS, SEQ_PLAN_POSITION, SEQ_PLAN_QO_TOKENS
 from ..common.host import get_dtype, family_slots
-from ..common.piece_chain import chain_rows_per_cta, dtype_name, launch_state_chain
+from ..common.piece_chain import chain_rows_per_cta, dtype_name, launch_state_chain, split_views
 from . import gdn_chain_prologue_f16, gdn_prefill_f16, gdn_summary_f16, gdn_tinv_f16
 
 CHAIN_FORWARD_BUFFERS = (
@@ -156,7 +158,33 @@ def chain_forward_host(
     l2norm_inv_q: Optional[cute.Tensor] = None,
     l2norm_inv_k: Optional[cute.Tensor] = None,
     l2norm_eps: cutlass.Float32 = l2norm.L2_NORM_EPS,
+    anchored: cutlass.Constexpr[bool] = False,
+    seq_plan: Optional[cute.Tensor] = None,
+    place: Optional[cute.Tensor] = None,
+    slot_long: Optional[cute.Tensor] = None,
+    row_units: cutlass.Int32 = 0,
+    split_tables: Optional[cute.Tensor] = None,
+    work_items_first: Optional[cute.Tensor] = None,
+    first_cfg: cutlass.Constexpr = None,
+    apart_end: cutlass.Constexpr[int] = 0,
 ) -> None:
+    # the carried form: the plan places the tokens and holds their positions; seeds are the pool and the long regions
+    positions = None
+    long_x = None
+    long_h = None
+    long_m = None
+    if cutlass.const_expr(place is not None):
+        positions = cute.make_tensor(seq_plan.iterator + SEQ_PLAN_POSITION, cute.make_layout((num_seqs,), stride=(SEQ_PLAN_FIELDS,)))
+        row_words = row_units * cutlass.Int32(4)
+        long_x = cute.make_tensor(
+            slot_long.iterator + LONG_X // 4, cute.make_layout((num_seqs, heads_out, dim_v, dim_k), stride=(row_words, LONG_BYTES // 4, dim_k, 1))
+        )
+        long_h = cute.make_tensor(
+            slot_long.iterator + LONG_H // 4, cute.make_layout((num_seqs, heads_out, dim_v, dim_k), stride=(row_words, LONG_BYTES // 4, dim_k, 1))
+        )
+        long_m = cute.make_tensor(
+            slot_long.iterator + LONG_M // 4, cute.make_layout((num_seqs, heads_out, dim_k, dim_k), stride=(row_words, LONG_BYTES // 4, dim_k, 1))
+        )
     if cutlass.const_expr(fold_update is not None):
         launch_state_chain(
             heads_out,
@@ -279,79 +307,288 @@ def chain_forward_host(
         cu_full=cu_full,
         batch_base=batch_base,
         tail_enable=tail_enable,
-        summary_skip=1,
+        summary_skip=0 if place is not None else 2 if split_tables is not None else 1,
+        anchored=anchored,
+        positions=positions,
+        seq_plan=seq_plan,
+        place=place,
+        split_tables=split_tables,
+        work_items_first=work_items_first,
+        seed_indices=seed_indices if cutlass.const_expr(has_seed) else None,
+        first_stores=final_state is not None,
+        apart_end=apart_end,
     )
     gdn_tinv_f16.host(tinv_cfg, False, k, tinv_words, gate, a_log, dt_bias, beta, cu_pieces, tinv, tinv_rows, tinv_row_count, stream)
-    gdn_summary_f16.host(
-        summary_cfg,
-        k,
-        v,
-        gate,
-        a_log,
-        dt_bias,
-        cu_pieces,
-        tinv,
-        None,
-        None,
-        state_h_summary,
-        state_m_summary,
-        work_items_summary,
-        summary_count,
-        scheduler_summary,
-        summary_words,
-        stream,
-    )
-    launch_state_chain(
-        heads_out,
-        dim_v,
-        dim_k,
-        chain_rows,
-        pieces,
-        False,
-        False,
-        has_seed,
-        False,
-        False,
-        True,
-        num_seqs,
-        state_h_chain,
-        state_m_chain,
-        state_x_chain,
-        seed,
-        None,
-        None,
-        main_rows,
-        seed_indices,
-        composed,
-        stream,
-        mTailEnable=tail_enable,
-        first_head_lo=first_head_lo,
-    )
-    gdn_prefill_f16.host(
-        prefill_cfg,
-        q,
-        k,
-        v,
-        gate,
-        a_log,
-        dt_bias,
-        None,
-        o,
-        cu_pieces,
-        state_x_prefill,
-        None,
-        final_state,
-        None,
-        final_indices,
-        tinv,
-        work_items,
-        main_count,
-        scheduler_prefill,
-        checkpoint_every_n,
-        scale,
-        prefill_words,
-        stream,
-    )
+    first_scheduler = None
+    if cutlass.const_expr(split_tables is not None):
+        first_scheduler = cute.make_tensor(
+            scheduler_all.iterator + cutlass.Int32(scheduler_all.shape[0]) - cutlass.Int32(2), cute.make_layout((2,), stride=(1,))
+        )
+    if cutlass.const_expr(split_tables is not None and place is None):
+        # the split form: every sequence's first slot as its own item, the chain from the state that item stored
+        first_rows, rest_rows, first_x, first_count, seed_rows, chain_seqs = split_views(
+            split_tables, num_seqs, cutlass.Int32(cu_pieces.shape[0]) - cutlass.Int32(1)
+        )
+        carry = state_x_prefill
+        carry_rows = first_x
+        if cutlass.const_expr(final_state is not None):
+            carry = final_state
+            carry_rows = final_indices
+        gdn_prefill_f16.host(
+            first_cfg,
+            q,
+            k,
+            v,
+            gate,
+            a_log,
+            dt_bias,
+            None,
+            o,
+            cu_pieces,
+            seed,
+            None,
+            carry,
+            seed_rows if cutlass.const_expr(has_seed) else None,
+            carry_rows,
+            tinv,
+            work_items_first,
+            first_count,
+            first_scheduler,
+            checkpoint_every_n,
+            scale,
+            prefill_words,
+            stream,
+        )
+        gdn_summary_f16.host(
+            summary_cfg,
+            k,
+            v,
+            gate,
+            a_log,
+            dt_bias,
+            cu_pieces,
+            tinv,
+            None,
+            None,
+            state_h_summary,
+            state_m_summary,
+            work_items_summary,
+            summary_count,
+            scheduler_summary,
+            summary_words,
+            stream,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        launch_state_chain(
+            heads_out,
+            dim_v,
+            dim_k,
+            chain_rows,
+            pieces,
+            False,
+            False,
+            True,
+            False,
+            False,
+            True,
+            cutlass.Int32(chain_seqs.shape[0]),
+            state_h_chain,
+            state_m_chain,
+            state_x_chain,
+            carry,
+            None,
+            None,
+            main_rows,
+            carry_rows,
+            None,
+            stream,
+            inner_slots=True,
+            mSeqMap=chain_seqs,
+        )
+        gdn_prefill_f16.host(
+            prefill_cfg,
+            q,
+            k,
+            v,
+            gate,
+            a_log,
+            dt_bias,
+            None,
+            o,
+            cu_pieces,
+            state_x_prefill,
+            None,
+            final_state,
+            seed_rows,
+            final_indices,
+            tinv,
+            work_items,
+            main_count,
+            scheduler_prefill,
+            checkpoint_every_n,
+            scale,
+            prefill_words,
+            stream,
+        )
+    if cutlass.const_expr(split_tables is None or place is not None):
+        if cutlass.const_expr(split_tables is not None):
+            # the split carried form: every sequence's first slot as its own item, from the pool and stored back to it
+            carried_tables = split_views(split_tables, num_seqs, cutlass.Int32(cu_pieces.shape[0]) - cutlass.Int32(1))
+            gdn_prefill_f16.host(
+                prefill_cfg,
+                q,
+                k,
+                v,
+                gate,
+                a_log,
+                dt_bias,
+                None,
+                o,
+                cu_pieces,
+                seed,
+                None,
+                final_state,
+                carried_tables[4],
+                final_indices,
+                tinv,
+                work_items_first,
+                carried_tables[3],
+                first_scheduler,
+                checkpoint_every_n,
+                scale,
+                prefill_words,
+                stream,
+            )
+        # anchored: a sequence's seed is its first slot's start state, which chain H of that slot continues
+        summary_seed = None
+        summary_seed_indices = None
+        if cutlass.const_expr(anchored and has_seed and place is None):
+            summary_seed = seed
+            summary_seed_indices = seed_indices
+        chain_seed = seed
+        summary_pool = None
+        chain_start = None
+        if cutlass.const_expr(place is not None):
+            summary_seed_indices = seed_indices
+            summary_pool = seed
+            chain_seed = long_x
+            chain_start = seed
+        gdn_summary_f16.host(
+            summary_cfg,
+            k,
+            v,
+            gate,
+            a_log,
+            dt_bias,
+            cu_pieces,
+            tinv,
+            summary_seed,
+            None,
+            state_h_summary,
+            state_m_summary,
+            work_items_summary,
+            summary_count,
+            scheduler_summary,
+            summary_words,
+            stream,
+            summary_seed_indices,
+            summary_pool,
+            long_h,
+            long_m,
+            positions,
+        )
+        if cutlass.const_expr(place is not None):
+            # the sequences' last slots, behind every other slot: they store to the long regions the first launch read its seeds from
+            gdn_summary_f16.host(
+                summary_cfg,
+                k,
+                v,
+                gate,
+                a_log,
+                dt_bias,
+                cu_pieces,
+                tinv,
+                None,
+                None,
+                state_h_summary,
+                state_m_summary,
+                work_items_summary,
+                summary_count,
+                cute.make_tensor(scheduler_all.iterator + 4, cute.make_layout((2,), stride=(1,))),
+                summary_words,
+                stream,
+                summary_seed_indices,
+                summary_pool,
+                long_h,
+                long_m,
+                positions,
+                cutlass.Int32(1),
+            )
+        launch_state_chain(
+            heads_out,
+            dim_v,
+            dim_k,
+            chain_rows,
+            pieces,
+            False,
+            False,
+            has_seed,
+            False,
+            False,
+            True,
+            num_seqs,
+            state_h_chain,
+            state_m_chain,
+            state_x_chain,
+            chain_seed,
+            None,
+            None,
+            main_rows,
+            seed_indices,
+            composed,
+            stream,
+            mTailEnable=tail_enable,
+            first_head_lo=first_head_lo,
+            seed_start=anchored and has_seed and place is None,
+            inner_slots=anchored,
+            mStart=chain_start,
+            mPos0=positions,
+            mLen0=(
+                cute.make_tensor(seq_plan.iterator + SEQ_PLAN_QO_TOKENS, cute.make_layout((num_seqs,), stride=(SEQ_PLAN_FIELDS,)))
+                if cutlass.const_expr(place is not None and split_tables is not None)
+                else None
+            ),
+            apart_end=apart_end,
+        )
+        gdn_prefill_f16.host(
+            prefill_cfg,
+            q,
+            k,
+            v,
+            gate,
+            a_log,
+            dt_bias,
+            None,
+            o,
+            cu_pieces,
+            state_x_prefill,
+            None,
+            final_state,
+            None,
+            final_indices,
+            tinv,
+            work_items,
+            main_count,
+            scheduler_prefill,
+            checkpoint_every_n,
+            scale,
+            prefill_words,
+            stream,
+        )
 
 
 def build_configs(
@@ -375,6 +612,10 @@ def build_configs(
     v_slots,
     beta_slots,
     skip_first_m=False,
+    call_invariant_rows=False,
+    summary_seed=None,
+    slot_carry=False,
+    first_seed=None,
 ):
     tinv_cfg = gdn_tinv_f16.build_cfg(
         io_dtype,
@@ -387,12 +628,17 @@ def build_configs(
         expand_num=expand_num,
         k_slots=k_slots,
         beta_slots=beta_slots,
+        call_invariant_rows=bool(call_invariant_rows),
     )
     summary_cfg = gdn_summary_f16.build_cfg(
         io_dtype,
         summary_dtype,
         max_active_clusters=num_sm,
-        use_initial_state=False,
+        use_initial_state=summary_seed is not None or slot_carry,
+        state_table=bool(summary_seed) and not slot_carry,
+        seq_seeds=bool(summary_seed) and not slot_carry,
+        seq_slots=summary_seed is not None or slot_carry,
+        slot_carry=bool(slot_carry),
         log_gate=log_gate,
         safe_gate=safe_gate,
         d_k=d_k,
@@ -420,7 +666,33 @@ def build_configs(
         k_slots=k_slots,
         v_slots=v_slots,
         beta_slots=beta_slots,
+        call_invariant_rows=bool(call_invariant_rows),
+        block_store=bool(slot_carry),
     )
+    if first_seed is not None:
+        # the split form's first slots: the uncut call-invariant item, stored as the chain's start
+        first_cfg = gdn_prefill_f16.build_cfg(
+            io_dtype,
+            state_dtype,
+            max_active_clusters=num_sm,
+            use_initial_state=bool(first_seed),
+            state_table=bool(first_seed),
+            store_final_state=True,
+            enable_checkpoints=enable_checkpoints,
+            checkpoint_dtype=checkpoint_dtype,
+            checkpoint_after_block=checkpoint_after_block,
+            log_gate=log_gate,
+            safe_gate=safe_gate,
+            tinv_source="gmem",
+            d_k=d_k,
+            d_v=d_v,
+            expand_num=expand_num,
+            k_slots=k_slots,
+            v_slots=v_slots,
+            beta_slots=beta_slots,
+            call_invariant_rows=True,
+        )
+        return tinv_cfg, summary_cfg, prefill_cfg, first_cfg
     return tinv_cfg, summary_cfg, prefill_cfg
 
 
@@ -484,11 +756,35 @@ def build_chain_forward(
     l2norm_skip_k=False,
     l2norm_eps=l2norm.L2_NORM_EPS,
     compile_host=None,
+    anchored=False,
+    call_invariant_rows=False,
+    seq_plan=None,
+    place=None,
+    slot_long=None,
+    split_tables=None,
+    work_items_first=None,
+    apart_end=0,
 ):
     """Compile (cached per static config: dtypes, heads, dims, gate flags, checkpoint and final-state presence, seed dtype,
     chain rows, device) the chain forward launch over the buffers of one plan; ``pieces``, ``heads_out`` and ``num_seqs`` are
     launch arguments, and so is ``l2norm_eps`` (the q/k normalize's additive epsilon, absent from the key).  The placeholders
-    repeat the marks of the standalone modules' builds so every kernel compiles as it does there."""
+    repeat the marks of the standalone modules' builds so every kernel compiles as it does there.  ``anchored``: the piece
+    table of the anchored schedule (``piece_chain.anchor_slots``); ``call_invariant_rows``: the chunk factor and the
+    prefill of the call-invariant rows (``gdn_prefill_f16.build_cfg``).  ``seq_plan``, ``place`` and ``slot_long`` (the
+    first slot's long region as fp32 ``[HO, LONG_BYTES // 4]``): the carried form for a slot call's tokens behind the open
+    block, with ``seed`` the state pool and ``seed_indices`` / ``final_indices`` the sequences' pool rows.
+    ``split_tables`` and ``work_items_first``: the split form of the anchored table (``piece_chain.piece_table_body``), fp32
+    states only."""
+    slot_carry = place is not None
+    split = split_tables is not None
+    if split and not (anchored and call_invariant_rows and not tail and composed is None):
+        raise ValueError("the split chain forward is the anchored call-invariant form without a tail or a composed state")
+    if split and any(dtype_name(t.dtype) != "float32" for t in (seed, final_state, state_x) if t is not None):
+        raise ValueError("the split chain forward carries fp32 states")
+    if slot_carry and not (
+        anchored and call_invariant_rows and seed is not None and seed_indices is not None and final_state is not None and tail_enable is not None
+    ):
+        raise ValueError("the carried chain forward is anchored, call-invariant, and seeded from and stored to the state pool by indices under an enable word")
     _HQ, DK = q.shape[1], q.shape[2]
     DV = v.shape[-1]
     HO = gate.shape[1]
@@ -550,13 +846,19 @@ def build_chain_forward(
         l2norm_k_slots,
         l2norm_k_expand_num,
         bool(l2norm_skip_k),
+        bool(anchored),
+        bool(call_invariant_rows),
+        slot_carry,
+        split,
+        int(apart_end),
     )
     key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_forward_cache:
-        tinv_cfg, summary_cfg, prefill_cfg = build_configs(
+        tinv_cfg, summary_cfg, prefill_cfg, *first_cfg = build_configs(
             io_dtype,
             get_dtype(state_h.dtype),
             state_dtype,
+            first_seed=has_seed if split and not slot_carry else None,
             store_final_state=final_state is not None,
             enable_checkpoints=int(checkpoint_every_n_tokens) > 0,
             checkpoint_dtype=get_dtype(checkpoints.dtype) if int(checkpoint_every_n_tokens) > 0 else None,
@@ -572,7 +874,11 @@ def build_chain_forward(
             k_slots=k_slots,
             v_slots=v_slots,
             beta_slots=beta_slots,
-            skip_first_m=not has_seed and composed is None,
+            skip_first_m=(anchored and not slot_carry) or (not has_seed and composed is None),
+            call_invariant_rows=call_invariant_rows,
+            # anchored: chain H starts from each sequence's seed (a zero state without one), the state the first slot's prefill starts from
+            summary_seed=(False if split else has_seed) if anchored else None,
+            slot_carry=slot_carry,
         )
 
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
@@ -588,6 +894,10 @@ def build_chain_forward(
         final_state_placeholder = None
         if final_state is not None:
             final_state_placeholder = from_dlpack(final_state, assumed_align=16).mark_layout_dynamic(leading_dim=3)
+        first_items_placeholder = None
+        if split:
+            first_items_placeholder = from_dlpack(work_items_first, assumed_align=16)
+            first_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
         fold_placeholders = [None] * 4
         if fold_update is not None:
             fold_placeholders = [
@@ -676,6 +986,15 @@ def build_chain_forward(
             from_dlpack(l2norm_inv_q, assumed_align=16).mark_layout_dynamic(leading_dim=1) if l2norm_inv_q is not None else None,
             from_dlpack(l2norm_inv_k, assumed_align=16).mark_layout_dynamic(leading_dim=1) if l2norm_inv_k is not None else None,
             float(l2norm_eps),
+            bool(anchored),
+            from_dlpack(seq_plan, assumed_align=16).mark_layout_dynamic(leading_dim=1) if slot_carry else None,
+            from_dlpack(place, assumed_align=4).mark_layout_dynamic() if slot_carry else None,
+            from_dlpack(slot_long, assumed_align=16).mark_layout_dynamic(leading_dim=1) if slot_carry else None,
+            cutlass.Int32(0),
+            from_dlpack(split_tables, assumed_align=16).mark_layout_dynamic() if split else None,
+            first_items_placeholder,
+            first_cfg[0] if first_cfg else None,
+            int(apart_end),
             cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn_chain_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
@@ -734,6 +1053,12 @@ def run_chain_forward(
     tail_enable=None,
     lead_buffers=(None,) * 8,
     l2norm_eps=l2norm.L2_NORM_EPS,
+    seq_plan=None,
+    place=None,
+    slot_long=None,
+    row_units=0,
+    split_tables=None,
+    work_items_first=None,
 ) -> None:
     """Replay the chain forward: one crossing into the DSL for the five launches.  The plan validated the contract at build,
     so nothing here raises."""
@@ -752,6 +1077,12 @@ def run_chain_forward(
         tail_enable,
         *lead_buffers,
         float(l2norm_eps),
+        seq_plan,
+        place,
+        slot_long,
+        int(row_units),
+        split_tables,
+        work_items_first,
     )
 
 

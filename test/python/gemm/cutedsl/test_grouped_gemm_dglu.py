@@ -38,8 +38,10 @@ from gemm.cutedsl.test_grouped_gemm_dswiglu_utils import (
     with_grouped_gemm_dswiglu_params_dbias_fp8,
     allocate_grouped_gemm_dswiglu_tensors,
     allocate_dglu_h_tensors,
+    assert_mxfp8_close,
     check_ref_dglu_h,
     check_ref_grouped_gemm_dswiglu,
+    e8m0_boundary,
 )
 from gemm.cutedsl.test_discrete_grouped_gemm_dswiglu_utils import (
     discrete_dswiglu_init,
@@ -986,6 +988,52 @@ def test_grouped_gemm_dglu_dense_wrapper_dsituglu_mxfp8(request, alpha_beta_dtyp
         act_func="dsituglu",
         situ_beta1=situ_beta1,
     )
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("kernel_error", [-(2.0**-19), 2.0**-19], ids=["kernel_below", "kernel_above"])
+def test_mxfp8_check_accepts_only_boundary_scale_flips(kernel_error):
+    """A block may be one exponent away from the reference only at a power-of-two scale, with its codes and scale together."""
+
+    def quantize(src):
+        amax = src.abs().unflatten(1, (-1, 32)).amax(dim=2)
+        scales = torch.exp2(torch.ceil(torch.log2(amax.double() / 448.0))).float()
+        return (src / scales.repeat_interleave(32, dim=1)).to(torch.float8_e4m3fn).float(), scales
+
+    def check(codes, scales):
+        assert_mxfp8_close(codes, codes_ref, scales, scales_ref, boundary, atol=1e-1, rtol=1e-2, code_atol=0.125, code_rtol=0.125)
+
+    def shift(block, exponents):
+        codes, scales = codes_ref.clone(), scales_ref.clone()
+        codes[0, block * 32 : (block + 1) * 32] *= 2.0**-exponents
+        scales[0, block] *= 2.0**exponents
+        return codes, scales
+
+    src = torch.linspace(-1.0, 1.0, 4 * 64).view(4, 64, 1)
+    # Block (0, 0) sits just across the boundary from the kernel's value.
+    src[0, :32] *= 448.0 * 2.0**-9 * (1.0 - kernel_error / 2) / src[0, :32].abs().max()
+    codes_ref, scales_ref = quantize(src)
+    boundary = e8m0_boundary(src, torch.float8_e4m3fn, 32, 1.0)
+    assert boundary.nonzero().tolist() == [[0, 0, 0]] and boundary[0, 0] == 2.0**-9
+
+    codes, scales = quantize(src * (1.0 + kernel_error))
+    assert scales[0, 0] / scales_ref[0, 0] == (2.0 if kernel_error > 0 else 0.5)
+    check(codes_ref, scales_ref)
+    check(codes, scales)
+    toward = 1 if kernel_error > 0 else -1
+    wrong_way, wrong_block = shift(0, -toward)[1], shift(1, toward)[1]
+    for bad_codes, bad_scales in [
+        shift(1, toward),
+        shift(0, 2 * toward),
+        shift(0, -toward),
+        (codes, scales_ref),
+        (codes_ref, scales),
+        (codes, wrong_way),
+        (codes, wrong_block),
+    ]:
+        with pytest.raises(AssertionError):
+            check(bad_codes, bad_scales)
 
 
 @pytest.mark.L0
@@ -2845,7 +2893,8 @@ def test_grouped_gemm_dglu_deterministic_dprob(request, use_dynamic_sched):
     kernels = [
         o._implementation._kernel_obj for o in dglu_api._cache_of_GroupedGemmDgluSm100Objects.values() if getattr(o._implementation, "_deterministic", False)
     ]
-    assert any(k is not None and k.dprob_slot_parking for k in kernels)
+    # The cache is module-wide: BF16 kernels from earlier tests in this worker have no dprob slots.
+    assert any(getattr(k, "dprob_slot_parking", False) for k in kernels)
 
 
 @pytest.mark.L1
@@ -2987,6 +3036,38 @@ def test_grouped_gemm_dglu_wrapper_generate_h(request, monkeypatch, dynamic_mnkl
 
 
 @pytest.mark.L0
+@torch_fork_set_rng(seed=42)
+@pytest.mark.parametrize("act_func", ["dswiglu", "dgeglu", "dsituglu"])
+def test_grouped_gemm_dglu_h_cached_width(request, monkeypatch, act_func):
+    """A dynamic interleaved plan must reject N=192 even after a valid N=256 call."""
+    _skip_unless_h_supported()
+    if torch.cuda.get_device_capability() == (10, 7) and act_func != "dswiglu":
+        pytest.skip("SM107 h requires dswiglu")
+    from cudnn.gemm.cutedsl.grouped.dglu import api as dglu_api
+
+    launches = []
+
+    def record_compile(api):
+        api._implementation._compiled_kernel = lambda **kwargs: launches.append(kwargs)
+
+    monkeypatch.setenv("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1")
+    monkeypatch.setattr(dglu_api, "_cache_of_GroupedGemmDgluSm100Objects", {})
+    monkeypatch.setattr(dglu_api, "_dglu_wrapper_memo", {})
+    monkeypatch.setattr(dglu_api.GroupedGemmDgluSm100, "compile", record_compile)
+
+    def run(n):
+        case = _build_dglu_case(request, *_DGLU_FP8_ARGS, overrides={"n": n, "k": 256, "group_m_list": [256]})
+        _run_dglu_case(case, act_func=act_func, generate_h=True)
+
+    run(256)
+    with pytest.raises(ValueError, match="divisible by 128"):
+        run(192)
+    run(128)
+    assert [call["b_tensor"].shape[0] for call in launches] == [256, 128]
+    assert len(dglu_api._cache_of_GroupedGemmDgluSm100Objects) == 1
+
+
+@pytest.mark.L0
 @torch_fork_set_rng(seed=43)
 def test_grouped_gemm_dglu_h_rejections(request):
     """Invalid h requests raise ValueError: at check_support, at execute when the h tensors do not match the plan, and
@@ -3038,7 +3119,8 @@ def test_grouped_gemm_dglu_h_rejections(request):
 
     rejected("together", sample_sfh_col=None)
     rejected("together", sample_h=None)
-    rejected("dswiglu", act_func="dgeglu")
+    if torch.cuda.get_device_capability() == (10, 7):
+        rejected("dswiglu", act_func="dgeglu")
     rejected("h dtype", sample_h=tensors["h_tensor"].view(torch.float8_e5m2))
     rejected("h", sample_h=tensors["h_tensor"][:, : n // 2])
     rejected("SFH_col", sample_sfh_col=tensors["sfh_col_tensor"][: rows * n // 64])
@@ -3078,11 +3160,18 @@ def test_grouped_gemm_dglu_h_rejections(request):
     ]:
         with pytest.raises(ValueError, match=match):
             api.execute(**{**tensors, **overrides}, workspace=ws(api))
+    # Both widths are aligned, but C must have exactly twice the current weight N.
+    for layout in ("interleaved_32", "gate_then_up"):
+        api = make_api(glu_layout=layout)
+        assert api.check_support()
+        api._implementation._compiled_kernel = lambda **kwargs: launches.append(kwargs)
+        with pytest.raises(ValueError, match="C width"):
+            api.execute(**{**tensors, "b_tensor": tensors["b_tensor"][: n - 128]}, workspace=ws(api))
     assert len(launches) == 1, "a malformed h buffer reached the launch"
 
-    # The wrapper: an h request the kernel cannot serve.
-    with pytest.raises(ValueError, match="dswiglu"):
-        _run_dglu_case(case, act_func="dgeglu", generate_h=True)
+    if torch.cuda.get_device_capability() == (10, 7):
+        with pytest.raises(ValueError, match="dswiglu"):
+            _run_dglu_case(case, act_func="dgeglu", generate_h=True)
 
     # The BF16 backend has no h output, in the class API or the wrapper.
     problem = make_grouped_gemm_dglu_bf16_problem(discrete=False, b_major="k")

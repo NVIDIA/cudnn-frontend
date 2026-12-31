@@ -2591,7 +2591,7 @@ class TestMidwidthPhysicalOrigins:
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM != 100, reason="native FP8 decode lowering is selected on SM100")
+@pytest.mark.skipif(_SM not in (100, 103), reason="native FP8 decode lowering is selected on SM100 and SM103")
 class TestNativeFp8Decode:
     """Paged D64/D128 swap-AB through the architecture-selected CI entry."""
 
@@ -2604,6 +2604,8 @@ class TestNativeFp8Decode:
     test_d64_public_choice = staticmethod(_decode.test_d64_swap_ab_public_choice)
     test_d64_knob_declines = staticmethod(_decode.test_d64_swap_ab_declines_unsupported)
     test_d128_sixteen_live_choice = staticmethod(_decode.test_d128_sixteen_live_swap_ab_choice)
+    test_d128_wide_rows = staticmethod(_decode.test_d128_wide_rows_take_swap_ab)
+    test_d128_body64_sink = staticmethod(_decode.test_d128_body64_folds_a_sink)
 
     test_optional_outputs = staticmethod(_decode.test_native_fp8_decode_optional_outputs)
     test_direct_partial_log_base = staticmethod(_decode.test_native_fp8_decode_direct_partial_log_base)
@@ -2611,7 +2613,7 @@ class TestNativeFp8Decode:
 
 
 @pytest.mark.L1
-@pytest.mark.skipif(_SM != 100, reason="native FP8 decode lowering is selected on SM100")
+@pytest.mark.skipif(_SM not in (100, 103), reason="native FP8 decode lowering is selected on SM100 and SM103")
 class TestNativeFp8DecodePageChunks:
     """Paged D128 swap-AB across page sizes: the block-table chunks the TMA warp reads ahead."""
 
@@ -2655,6 +2657,10 @@ class TestNativeFp8DecodeDeterminism:
     test_warm_refill = staticmethod(_decode.test_warm_refill)
     test_sixteen_live_swap_ab_replay_batch = staticmethod(_decode.test_sixteen_live_swap_ab_replay_batch)
     test_wide_d64_swap_ab_replay_batch = staticmethod(_decode.test_wide_d64_swap_ab_replay_batch)
+    test_wide_d128_swap_ab_replay_batch = staticmethod(_decode.test_wide_d128_swap_ab_replay_batch)
+    test_nonpositive_descale_swap_ab = staticmethod(_decode.test_nonpositive_descale_swap_ab)
+    test_large_logits_swap_ab = staticmethod(_decode.test_large_logits_swap_ab)
+    test_explicit_swap_ab_request_past_sixteen_rows = staticmethod(_decode.test_explicit_swap_ab_request_past_sixteen_rows)
 
 
 @pytest.mark.L0
@@ -2689,21 +2695,27 @@ class TestDenseFp8SwapAB:
 @pytest.mark.L0
 @requires_pre_rubin_blackwell
 class TestFp8ClusterReduce:
-    """The FP8 swap-AB split tile's in-launch reduction (CLUSTER_K_REDUCE): one cell of each form, batch invariance and replay."""
+    """The FP8 swap-AB split tile's in-launch reduction (CLUSTER_K_REDUCE) on the SM100 engine: one cell of each form, batch
+    invariance and replay, and the 64-row body's persistent CTAs. test_sdpa_fp8_sm107.py runs the same checks on the SM107
+    engine."""
 
     from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
 
     test_reduction_smoke = staticmethod(_checks.test_fp8_reduction_smoke)
     test_batch_invariance_and_replay = staticmethod(_checks.test_fp8_batch_invariance_and_replay)
+    test_body64_cluster_bound_fits_the_device = staticmethod(_checks.test_fp8_body64_cluster_bound_fits_the_device)
+    test_body64_persistent_batch_invariance = staticmethod(_checks.test_fp8_body64_persistent_batch_invariance_and_replay)
+    test_body64_persistent_warm_stress = staticmethod(_checks.test_fp8_body64_persistent_warm_stress)
 
 
 @pytest.mark.L1
-@requires_pre_rubin_blackwell
+@requires_blackwell
 class TestFp8ClusterReduceSweep:
     from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
 
     test_reduction_matches_reference_and_two_launch_bytes = staticmethod(_checks.test_fp8_reduction_matches_reference_and_two_launch_bytes)
     test_byte_identity_element_budget = staticmethod(_checks.test_fp8_byte_identity_element_budget)
+    test_body64_persistent_split_index = staticmethod(_checks.test_fp8_body64_persistent_split_index_past_int16)
 
 
 @pytest.mark.L0

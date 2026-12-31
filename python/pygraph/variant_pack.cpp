@@ -50,6 +50,9 @@ struct TypeCache {
     py::ft_mutex mutex;
     PyTypeObject *types[kTypeCacheSlots]     = {};
     DLPackExchangeAPI *apis[kTypeCacheSlots] = {};
+    // The type's is_neg / is_conj methods (torch's lazy sign and conjugate bits, which DLPack cannot carry), or null.
+    PyObject *is_neg[kTypeCacheSlots]  = {};
+    PyObject *is_conj[kTypeCacheSlots] = {};
     // Entries are append-only and never modified or reclaimed after publication.
     // A release store publishes both arrays; readers acquire the prefix length
     // once and never inspect slots beyond that immutable prefix.
@@ -83,13 +86,56 @@ compatible_api(DLPackExchangeAPI *api) {
 // protocol at a version we speak. A missing attribute is the common case for
 // older frameworks, not an error, so the python exception it raises is
 // swallowed and the caller falls back to reading the buffer from python.
-DLPackExchangeAPI *
-exchange_api_for(PyObject *obj) {
+// The probes are borrowed from the cache, which never evicts, or owned by the entry for a type the full cache
+// could not take.
+struct ExchangeEntry {
+    DLPackExchangeAPI *api = nullptr;
+    PyObject *is_neg       = nullptr;
+    PyObject *is_conj      = nullptr;
+    bool owned             = false;
+
+    ExchangeEntry() = default;
+    ExchangeEntry(DLPackExchangeAPI *a, PyObject *neg, PyObject *conj, bool own = false)
+        : api(a), is_neg(neg), is_conj(conj), owned(own) {}
+    ExchangeEntry(const ExchangeEntry &) = delete;
+    ExchangeEntry &
+    operator=(const ExchangeEntry &) = delete;
+    ExchangeEntry(ExchangeEntry &&other) noexcept
+        : api(other.api), is_neg(other.is_neg), is_conj(other.is_conj), owned(other.owned) {
+        other.owned = false;
+    }
+    ExchangeEntry &
+    operator=(ExchangeEntry &&) = delete;
+    ~ExchangeEntry() {
+        if (owned) {
+            Py_XDECREF(is_neg);
+            Py_XDECREF(is_conj);
+        }
+    }
+};
+
+// A callable attribute of the type, as a new reference, or null.
+PyObject *
+type_method(PyTypeObject *type, const char *name) {
+    PyObject *method = PyObject_GetAttrString(reinterpret_cast<PyObject *>(type), name);
+    if (method == nullptr) {
+        PyErr_Clear();
+        return nullptr;
+    }
+    if (!PyCallable_Check(method)) {
+        Py_DECREF(method);
+        return nullptr;
+    }
+    return method;
+}
+
+ExchangeEntry
+exchange_entry_for(PyObject *obj) {
     PyTypeObject *type  = Py_TYPE(obj);
     TypeCache &cache    = type_cache();
     const int published = cache.count.load(std::memory_order_acquire);
     for (int i = 0; i < published; i++) {
-        if (cache.types[i] == type) return cache.apis[i];
+        if (cache.types[i] == type) return ExchangeEntry(cache.apis[i], cache.is_neg[i], cache.is_conj[i]);
     }
     // Attribute lookup and capsule destruction can run Python and re-enter
     // this function. Never hold the cache mutex across either operation.
@@ -111,21 +157,65 @@ exchange_api_for(PyObject *obj) {
     // type that got collected could be replaced by a different type allocated
     // at the same address, and this would hand out its vtable. The cache never
     // evicts, so this pins at most kTypeCacheSlots types.
-    if (api != nullptr) {
+    if (api == nullptr) return ExchangeEntry{};
+    // Looked up outside the mutex (attribute lookup can run Python); the cache takes ownership when it publishes.
+    PyObject *is_neg  = type_method(type, "is_neg");
+    PyObject *is_conj = type_method(type, "is_conj");
+    {
         py::ft_lock_guard lock(cache.mutex);
         const int count = cache.count.load(std::memory_order_relaxed);
         // Another thread (or a reentrant lookup) may have published it first.
         for (int i = 0; i < count; i++) {
-            if (cache.types[i] == type) return cache.apis[i];
+            if (cache.types[i] == type) {
+                Py_XDECREF(is_neg);
+                Py_XDECREF(is_conj);
+                return ExchangeEntry(cache.apis[i], cache.is_neg[i], cache.is_conj[i]);
+            }
         }
         if (count < kTypeCacheSlots) {
             Py_INCREF(reinterpret_cast<PyObject *>(type));
-            cache.types[count] = type;
-            cache.apis[count]  = api;
+            cache.types[count]   = type;
+            cache.apis[count]    = api;
+            cache.is_neg[count]  = is_neg;
+            cache.is_conj[count] = is_conj;
             cache.count.store(count + 1, std::memory_order_release);
+            return ExchangeEntry(api, is_neg, is_conj);
         }
     }
-    return api;
+    // The cache is full: this read owns the probes.
+    return ExchangeEntry{api, is_neg, is_conj, true};
+}
+
+DLPackExchangeAPI *
+exchange_api_for(PyObject *obj) {
+    return exchange_entry_for(obj).api;
+}
+
+// True when ``method(buffer)`` returns True.
+bool
+lazy_bit_set(PyObject *method, PyObject *buffer) {
+    if (method == nullptr) return false;
+    PyObject *result = PyObject_CallOneArg(method, buffer);
+    if (result == nullptr) throw py::python_error();
+    const bool set = result == Py_True;
+    Py_DECREF(result);
+    return set;
+}
+
+// A torch view with the lazy negative or conjugate bit exports its storage, which holds the un-negated /
+// un-conjugated values: refuse it rather than read the opposite sign.
+void
+refuse_lazy_bits(const ExchangeEntry &entry, PyObject *buffer, DLDataType dtype, int64_t uid, size_t index) {
+    const char *bit = nullptr;
+    if (lazy_bit_set(entry.is_neg, buffer)) {
+        bit = "negative bit set (resolve it with .resolve_neg())";
+    } else if (dtype.code == kDLComplex && lazy_bit_set(entry.is_conj, buffer)) {
+        bit = "conjugate bit set (resolve it with .resolve_conj())";
+    }
+    if (bit == nullptr) return;
+    const std::string what =
+        uid >= 0 ? "the buffer for tensor uid " + std::to_string(uid) : "buffer " + std::to_string(index);
+    throw py::value_error((what + " is a lazy view whose memory holds the opposite values: it has the " + bit).c_str());
 }
 
 // The name each DLPack (code, bits) travels under in the kernels' vocabulary,
@@ -216,11 +306,56 @@ span_of(const std::vector<int64_t> &shape, const std::vector<int64_t> &stride) {
     return span;
 }
 
+// Slots from the base to one past the highest addressed slot (a zero or negative stride adds none; empty strides are
+// compact); false when an extent is negative or the count does not fit in int64.
+bool
+forward_span_of(const std::vector<int64_t> &shape, const std::vector<int64_t> &stride, int64_t &span) {
+    const int64_t limit = std::numeric_limits<int64_t>::max();
+    for (int64_t extent : shape)
+        if (extent < 0) return false;
+    for (int64_t extent : shape)
+        if (extent == 0) return span = 0, true;
+    span = 1;
+    for (size_t d = 0; d < shape.size(); d++) {
+        const int64_t steps = shape[d] - 1;
+        if (stride.empty()) {
+            if (span > limit / shape[d]) return false;
+            span *= shape[d];
+        } else if (stride[d] > 0 && steps > 0) {
+            if (steps > (limit - span) / stride[d]) return false;
+            span += steps * stride[d];
+        }
+    }
+    return true;
+}
+
+// Element count; false when an extent is negative or the count does not fit in int64.
+bool
+checked_numel_of(const std::vector<int64_t> &shape, int64_t &count) {
+    count = 1;
+    for (int64_t extent : shape) {
+        if (extent < 0) return false;
+        if (extent == 0) return count = 0, true;
+        if (count > std::numeric_limits<int64_t>::max() / extent) return false;
+        count *= extent;
+    }
+    return true;
+}
+
+// Bytes of a storage slot whose dtype fills whole bytes (fp4 x 2 lanes is one), else 0: never re-described.
 int64_t
-numel_of(const std::vector<int64_t> &shape) {
-    int64_t n = 1;
-    for (int64_t extent : shape) n *= extent;
-    return n;
+whole_slot_bytes(DLDataType dtype) {
+    const int64_t bits = static_cast<int64_t>(dtype.bits) * dtype.lanes;
+    return bits % 8 == 0 ? bits / 8 : 0;
+}
+
+// Whole bytes that `slots` packed slots of the dtype fill; false with no stated width or a count past int64.
+bool
+packed_bytes_of(int64_t slots, DLDataType dtype, int64_t &bytes) {
+    const int64_t bits = static_cast<int64_t>(dtype.bits) * dtype.lanes;
+    if (bits <= 0 || slots < 0 || slots > std::numeric_limits<int64_t>::max() / bits) return false;
+    bytes = slots * bits / 8;
+    return true;
 }
 
 // Whether two layouts address the same elements in another axis order: equal (extent, stride) pairs over the
@@ -258,6 +393,30 @@ dense_on_extents(const std::vector<int64_t> &shape, const std::vector<int64_t> &
         dense *= shape[d];
     }
     return true;
+}
+
+bool
+dense_on_any_axis_order(const std::vector<int64_t> &shape, const std::vector<int64_t> &stride) {
+    if (!stride.empty() && stride.size() != shape.size()) return false;
+    int64_t count = 0;
+    if (!checked_numel_of(shape, count)) return false;
+    if (count == 0) return true;
+    if (stride.empty()) return true;
+
+    std::vector<std::pair<int64_t, int64_t>> axes;
+    for (size_t d = 0; d < shape.size(); d++) {
+        if (shape[d] <= 1) continue;
+        if (stride[d] <= 0) return false;
+        axes.emplace_back(stride[d], shape[d]);
+    }
+    std::sort(axes.begin(), axes.end());
+    int64_t expected_stride = 1;
+    for (const auto &[actual_stride, extent] : axes) {
+        if (actual_stride != expected_stride || expected_stride > std::numeric_limits<int64_t>::max() / extent)
+            return false;
+        expected_stride *= extent;
+    }
+    return expected_stride == count;
 }
 
 // A cuDNN (element) geometry as the STORAGE-slot geometry a buffer reports
@@ -415,6 +574,12 @@ class OperandBuffer {
         return tensor_;
     }
 
+    // What the producer behind this view held (-1: unknown), whatever the view was described as since.
+    int64_t
+    producer_bytes() const {
+        return operand_.observed_bytes;
+    }
+
     int64_t
     data_ptr() const {
         return reinterpret_cast<int64_t>(tensor_.data);
@@ -519,6 +684,15 @@ class OperandBuffer {
     OperandBuffer *
     metadata_view(const std::vector<int64_t> &shape, const std::vector<int64_t> &strides) const {
         return make_metadata_view(shape, strides, source_geometry());
+    }
+
+    // The same slots read as another type of the same width: an fp4 output is written through an int8 carrier.
+    OperandBuffer *
+    storage_view(int dtype_code, int dtype_bits) const {
+        if (dtype_bits != 8 * element_size()) throw py::value_error("storage view must keep the slot width");
+        Operand out = operand_;
+        out.dtype   = DLDataType{static_cast<uint8_t>(dtype_code), static_cast<uint8_t>(dtype_bits), 1};
+        return new OperandBuffer(std::move(out), tensor_.device.device_id);
     }
 
     // Fold only affine leading batch axes. Unlike reshape, this preserves the
@@ -797,11 +971,19 @@ class VariantPackNative {
     // implement the exchange protocol and python must describe it instead.
     bool
     read_operand(size_t index, py::handle buffer) {
-        Operand &operand       = operands_.at(index);
-        DLPackExchangeAPI *api = exchange_api_for(buffer.ptr());
+        return read_operand_of(index, buffer, -1);
+    }
+
+    // ``uid`` (or -1) names the operand in a refusal.
+    bool
+    read_operand_of(size_t index, py::handle buffer, int64_t uid) {
+        Operand &operand          = operands_.at(index);
+        const ExchangeEntry entry = exchange_entry_for(buffer.ptr());
+        DLPackExchangeAPI *api    = entry.api;
         if (api == nullptr || api->dltensor_from_py_object_no_sync == nullptr) return false;
         DLTensor t{};
         if (api->dltensor_from_py_object_no_sync(buffer.ptr(), &t) != 0) throw py::python_error();
+        refuse_lazy_bits(entry, buffer.ptr(), t.dtype, uid, index);
         operand.data  = static_cast<char *>(t.data) + t.byte_offset;
         operand.ndim  = t.ndim;
         operand.dtype = t.dtype;
@@ -813,12 +995,16 @@ class VariantPackNative {
         }
         operand.filled = true;
         {
-            // A zero-element producer spans nothing: the affine formula assumes a nonempty index domain.
-            const int64_t elems    = numel_of(operand.shape) == 0 ? 0
-                                     : operand.stride.empty()     ? numel_of(operand.shape)
-                                                                  : span_of(operand.shape, operand.stride);
-            const int64_t bytes    = (static_cast<int64_t>(t.dtype.bits) * t.dtype.lanes + 7) / 8;
-            operand.observed_bytes = elems * bytes;
+            // A span that does not fit is no evidence of capacity: report none.
+            int64_t elems = 0, bytes = 0;
+            const bool fits =
+                forward_span_of(operand.shape, operand.stride, elems) && packed_bytes_of(elems, t.dtype, bytes);
+            operand.observed_bytes = fits ? bytes : 0;
+            // A view a pack handed out holds no more than the producer it was read from.
+            if (api->dltensor_from_py_object_no_sync == buffer_dltensor_from_py_object) {
+                const int64_t held = py::cast<OperandBuffer *>(buffer)->producer_bytes();
+                if (held >= 0) operand.observed_bytes = std::min(operand.observed_bytes, held);
+            }
         }
         operand.observed_device_type = static_cast<int32_t>(t.device.device_type);
         operand.observed_device_id   = t.device.device_id;
@@ -841,7 +1027,7 @@ class VariantPackNative {
             PyObject *buffer = PyDict_GetItem(uid_to_data.ptr(), py::int_(uids[i]).ptr());
             if (buffer == nullptr || buffer == Py_None) {
                 skip_operand(i);
-            } else if (!read_operand(i, py::handle(buffer))) {
+            } else if (!read_operand_of(i, py::handle(buffer), uids[i])) {
                 unread.push_back(i);
             }
         }
@@ -903,9 +1089,9 @@ class VariantPackNative {
                 ("variant-pack operand " + std::to_string(index) + " has no buffer to re-describe").c_str());
         }
         if (dtype_bits > 0) {
-            const int64_t own_bytes  = (static_cast<int64_t>(operand.dtype.bits) * operand.dtype.lanes + 7) / 8;
+            const int64_t own_bytes  = whole_slot_bytes(operand.dtype);
             const int64_t want_bytes = (static_cast<int64_t>(dtype_bits) * dtype_lanes + 7) / 8;
-            if (own_bytes == want_bytes) {
+            if (own_bytes > 0 && own_bytes == want_bytes) {
                 operand.dtype = DLDataType{static_cast<uint8_t>(dtype_code),
                                            static_cast<uint8_t>(dtype_bits),
                                            static_cast<uint16_t>(dtype_lanes)};
@@ -1009,14 +1195,15 @@ class VariantPackNative {
             // BYTES, not slots: a uint8 view spanning as many slots as a bf16
             // declaration covers half its bytes. A width the producer did not
             // spell (bits == 0) never qualifies.
-            const int64_t own_bytes = (static_cast<int64_t>(operand.dtype.bits) * operand.dtype.lanes + 7) / 8;
+            const int64_t own_bytes = whole_slot_bytes(operand.dtype);
             if (own_bytes <= 0) continue;
             if (want.preserve_extent) {
                 if (own_bytes == want.slot_bytes && want.dtype.bits > 0) operand.dtype = want.dtype;
                 if (want.shape.size() == 3 && operand.shape.size() != 3) {
-                    const int64_t elements = numel_of(operand.shape);
-                    const int64_t batches  = want.shape[0];
-                    if (operand_contiguous(i) && batches > 0 && elements % batches == 0) {
+                    int64_t elements      = 0;
+                    const int64_t batches = want.shape[0];
+                    if (checked_numel_of(operand.shape, elements) && operand_contiguous(i) && batches > 0 &&
+                        elements % batches == 0) {
                         const int64_t per_batch = elements / batches;
                         operand.ndim            = 3;
                         operand.shape           = {batches, per_batch, 1};
@@ -1053,10 +1240,12 @@ class VariantPackNative {
                 described.push_back(i);
                 continue;
             }
-            const int64_t own_span =
-                operand.stride.empty() ? numel_of(operand.shape) : span_of(operand.shape, operand.stride);
-            if (own_span != numel_of(operand.shape)) continue;
-            if (own_span * own_bytes < want.span * want.slot_bytes) continue;
+            int64_t own_count = 0, own_total = 0;
+            if (!checked_numel_of(operand.shape, own_count) ||
+                (own_count > 0 && !dense_on_any_axis_order(operand.shape, operand.stride)))
+                continue;
+            if (!packed_bytes_of(own_count, operand.dtype, own_total) || own_total < want.span * want.slot_bytes)
+                continue;
             operand.ndim   = static_cast<int32_t>(want.shape.size());
             operand.shape  = want.shape;
             operand.stride = want.stride;
@@ -1371,11 +1560,12 @@ read_buffer_extent_with_device(py::handle buffer, DLDevice *device) {
     // A byte count is only a byte RANGE when the buffer is dense; a carve
     // bounds-checked against a strided one would write outside the allocation.
     if (!is_dense(t)) return py::none();
-    int64_t numel = 1;
-    for (int d = 0; d < t.ndim; d++) numel *= t.shape[d];
-    const int64_t itemsize = (static_cast<int64_t>(t.dtype.bits) * t.dtype.lanes + 7) / 8;
+    // A buffer whose bytes cannot be counted holds none.
+    int64_t numel = 0, bytes = 0;
+    const std::vector<int64_t> shape(t.shape, t.shape + t.ndim);
+    if (!checked_numel_of(shape, numel) || !packed_bytes_of(numel, t.dtype, bytes)) bytes = 0;
     if (device) *device = t.device;
-    return py::make_tuple(reinterpret_cast<int64_t>(static_cast<char *>(t.data) + t.byte_offset), numel * itemsize);
+    return py::make_tuple(reinterpret_cast<int64_t>(static_cast<char *>(t.data) + t.byte_offset), bytes);
 }
 
 py::object
@@ -1624,7 +1814,8 @@ class OrderedBindingSchema {
                 auto value = PyDict_GetItem(auto_bindings.ptr(), py::int_(uids_[i]).ptr());
                 if (value) buffer = py::borrow<py::object>(value);
             }
-            if (buffer && !buffer.is_none() && !pack->read_operand(i, buffer)) unread.append(py::make_tuple(i, buffer));
+            if (buffer && !buffer.is_none() && !pack->read_operand_of(i, buffer, uids_[i]))
+                unread.append(py::make_tuple(i, buffer));
         }
         std::vector<size_t> described;
         if (unread.empty()) described = finish(*pack, {});
@@ -1755,6 +1946,7 @@ capsule built in python.
                                       return self.reshape(std::move(shape));
                                   })
                              .def("flatten_batch", &OperandBuffer::flatten_batch)
+                             .def("storage_view", &OperandBuffer::storage_view)
                              .def("metadata_view", &OperandBuffer::metadata_view)
                              .def("permute",
                                   [](const OperandBuffer &self, py::args axes) {

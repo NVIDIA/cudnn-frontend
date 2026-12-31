@@ -122,6 +122,26 @@ def decline_reasons(engines: List[BaseEngine], graph) -> Tuple[Dict[str, str], L
     return declined, accepted
 
 
+_WRONG_DEVICE = "; current device is "
+
+
+def decline_summary(declined: Dict[str, str]) -> str:
+    """``declined`` (from :func:`decline_reasons`) as one line: reasons that apply to the current device first, then the
+    architecture declines ("requires X; current device is Y"), each identical reason once with the engines that gave it,
+    so the reason that matters on this device is not buried among every other architecture's rows."""
+    here, elsewhere = {}, {}
+    for name, msg in declined.items():
+        reason = msg[len(name) + 2 :] if msg.startswith(name + ": ") else msg
+        requirement, sep, device = reason.partition(_WRONG_DEVICE)
+        if sep and requirement.startswith("requires "):
+            elsewhere.setdefault(f"{requirement} (current device is {device})", []).append(name)
+        elif msg.startswith(name) and reason is msg:
+            here[msg] = None  # names itself without the "<engine>: " prefix: kept verbatim
+        else:
+            here.setdefault(reason, []).append(name)
+    return "; ".join(reason if names is None else f"{', '.join(names)}: {reason}" for reason, names in [*here.items(), *elsewhere.items()])
+
+
 def _unranked(graph, engines: List[BaseEngine], backend_plans: List[PlanConfig]) -> List[PlanConfig]:
     """The list for a family with no hook: accepting engines, then the backend."""
     return [PlanConfig(e.engine_id, None) for e in engines if accepts(e, graph)] + [_strip(c) for c in backend_plans]
@@ -228,7 +248,11 @@ def rank(graph, engines: List[BaseEngine], backend_plans: List[PlanConfig], mode
 
         import cudnn
 
-        lead = next((c.engine_id for c in backend_plans if c.mode in (cudnn.heur_mode.A, cudnn.heur_mode.B)), None)
+        # An entry deselect_engines() or a BATCH_INVARIANT selection already bars never runs, so it is not the lead.
+        lead = next(
+            (c.engine_id for c in backend_plans if c.mode in (cudnn.heur_mode.A, cudnn.heur_mode.B) and not graph._backend_entry_barred(c)),
+            None,
+        )
         facts = dataclasses.replace(facts, backend_lead_engine=None if lead is None else int(lead))
     plans = _assemble(modes, lambda kind: list(recommend(kind, facts, offered)), backend_plans)
     own = set(offered.values())

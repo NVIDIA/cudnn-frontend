@@ -33,6 +33,11 @@ def graph_origin_specs(facts):
         multiplier = int(tensor.get_ragged_offset_multiplier() or 1)
         if stride <= 0 or multiplier <= 0 or stride % multiplier:
             raise NotImplementedError("THD offset multiplier must divide the port's token stride")
+        if name in ("k", "v") and facts.kv_block_descale_k_t is not None:
+            # FP4_E2M1 K / V bind as packed bytes and the kernels divide by that tensor's stride: count bytes here too.
+            if multiplier % 2:
+                raise NotImplementedError("FP4_E2M1 K / V ragged offset multipliers must count whole bytes (even values)")
+            multiplier, stride = multiplier // 2, stride // 2
         specs.append((row, multiplier, stride, 64 if dtype == cudnn.data_type.INT64 else 32))
     return tuple(specs)
 
@@ -45,7 +50,9 @@ def descriptor_bytes(batch):
 
 
 def compact_word_offset(batch):
-    """Byte offset, from the map storage base, of the INT64 word that setup
-    sets to one when every live origin equals its compact prefix and the load
-    ports therefore use single maps."""
+    """Byte offset from the map storage base of the INT64 load-map flag.
+
+    One selects a single map per load port. Zero selects sequence-local maps,
+    which can be required even for compact origins to isolate adjacent values.
+    """
     return 4 * (batch + 1) * 128 + 5 * batch * 8

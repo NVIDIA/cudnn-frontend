@@ -614,3 +614,7 @@ class FusedMask:
             if cutlass.const_expr(mask_type == MaskEnum.RESIDUAL_MASK or mask_type == MaskEnum.RESIDUAL_MASK_BWD):
                 if index_k >= seqlen_k or index_q >= seqlen_q:
                     acc_qk[i] = Float32(mask_value)
+            elif cutlass.const_expr(window_size_left is None and window_size_right is None):
+                # Unwindowed window masks still bound the tile: zero-filled tail rows would otherwise enter P, dS and the amaxes.
+                if index_k >= seqlen_k or index_q >= seqlen_q:
+                    acc_qk[i] = Float32(mask_value)

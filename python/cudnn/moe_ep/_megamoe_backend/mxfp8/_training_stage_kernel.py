@@ -11,6 +11,9 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import Float32, Int32
 
+from ..cutedsl_src.helpers.bi_arithmetic.mxfp4_spec import input_block_amax
+from ..cutedsl_src.helpers.bi_arithmetic.mxfp8_device import ScalarF32
+from ..cutedsl_src.helpers.bi_arithmetic.mxfp8_spec import input_quantize_amax_precast
 from ..cutedsl_src.helpers.constants import Fp32Max, Fp8E4M3RcpLimit, Fp8E5M2RcpLimit
 from ..cutedsl_src.helpers.ptx_helpers import cvt_f32_to_fp8_to_f32
 
@@ -21,7 +24,8 @@ class Mxfp8TrainingStageKernel:
     _threads_per_cta = 128
     _sf_vec = 32
 
-    def __init__(self, hidden: int, top_k: int) -> None:
+    def __init__(self, hidden: int, top_k: int, *, batch_invariant: bool) -> None:
+        self.batch_invariant = batch_invariant
         self.hidden = int(hidden)
         self.top_k = int(top_k)
         if self.hidden <= 0 or self.hidden % self._sf_vec:
@@ -75,7 +79,6 @@ class Mxfp8TrainingStageKernel:
         block_count: cutlass.Constexpr[int] = hidden // sf_vec
         rounds: cutlass.Constexpr[int] = (block_count + threads - 1) // threads
 
-        rcp_limit = cutlass.const_expr(Fp8E5M2RcpLimit if output.element_type is cutlass.Float8E5M2 else Fp8E4M3RcpLimit)
         for block_round in cutlass.range_constexpr(rounds):
             block = tid + Int32(block_round * threads)
             if block < Int32(block_count):
@@ -89,33 +92,42 @@ class Mxfp8TrainingStageKernel:
                         ]
                     )
                     values[element] = value
-                    absmax = cute.arch.fmax(
-                        absmax,
-                        cute.arch.fmax(value, -value),
-                    )
+                    if cutlass.const_expr(not self.batch_invariant):
+                        absmax = cute.arch.fmax(absmax, cute.arch.fmax(value, -value))
 
-                scale_f32 = Float32(
-                    cvt_f32_to_fp8_to_f32(
-                        absmax * Float32(rcp_limit),
-                        cutlass.Float8E8M0FNU,
+                if cutlass.const_expr(self.batch_invariant):
+                    # Match BatchInvariantMegaMoE.input_quantization while fusing route staging.
+                    # Its input scale is clamped to the FP32 normal range and omits the FC1 soft mask.
+                    kind = "mxfp8_e5m2" if cutlass.const_expr(output.element_type is cutlass.Float8E5M2) else "mxfp8_e4m3"
+                    row = tuple(values[i] for i in range(sf_vec))
+                    maximum = input_block_amax(ScalarF32, row, "mxfp4_mxfp8")
+                    scaled, scale = input_quantize_amax_precast(ScalarF32, row, maximum, kind)
+                    for element in cutlass.range_constexpr(sf_vec):
+                        output[token, block * Int32(sf_vec) + Int32(element)] = scaled[element].to(output.element_type)
+                else:
+                    rcp_limit = cutlass.const_expr(Fp8E5M2RcpLimit if output.element_type is cutlass.Float8E5M2 else Fp8E4M3RcpLimit)
+                    scale_f32 = Float32(
+                        cvt_f32_to_fp8_to_f32(
+                            absmax * Float32(rcp_limit),
+                            cutlass.Float8E8M0FNU,
+                        )
                     )
-                )
-                scale = scale_f32.to(cutlass.Float8E8M0FNU)
-                reciprocal = cute.arch.fmin(
-                    cute.arch.rcp_approx(scale_f32),
-                    Float32(Fp32Max),
-                )
-                reciprocal = reciprocal * cute.arch.fmin(
-                    scale_f32 * Float32(1.0e30),
-                    Float32(1.0),
-                )
-                for element in cutlass.range_constexpr(sf_vec):
-                    output[
-                        token,
-                        block * Int32(sf_vec) + Int32(element),
-                    ] = (
-                        values[element] * reciprocal
-                    ).to(output.element_type)
+                    scale = scale_f32.to(cutlass.Float8E8M0FNU)
+                    reciprocal = cute.arch.fmin(
+                        cute.arch.rcp_approx(scale_f32),
+                        Float32(Fp32Max),
+                    )
+                    reciprocal = reciprocal * cute.arch.fmin(
+                        scale_f32 * Float32(1.0e30),
+                        Float32(1.0),
+                    )
+                    for element in cutlass.range_constexpr(sf_vec):
+                        output[
+                            token,
+                            block * Int32(sf_vec) + Int32(element),
+                        ] = (
+                            values[element] * reciprocal
+                        ).to(output.element_type)
                 output_sf[token, block] = scale
 
         if tid < Int32(self.top_k):

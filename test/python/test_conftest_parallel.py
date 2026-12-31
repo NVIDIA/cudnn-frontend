@@ -459,14 +459,19 @@ def test_gpu_exclusive_protocol_blocks_conflicts_and_releases(top_conftest, monk
     import fcntl
 
     monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setattr(top_conftest, "_host_only", False)
     monkeypatch.setattr(top_conftest, "_FROST_ROUTING_DIR", str(tmp_path))
-    item = SimpleNamespace(get_closest_marker=lambda name: object() if exclusive else None)
+    monkeypatch.setattr(top_conftest, "_gpu_lock_devices", lambda: ["own", "other"])
+    item = SimpleNamespace(get_closest_marker=lambda name: pytest.mark.gpu_exclusive.mark if exclusive else None)
     protocol = top_conftest.pytest_runtest_protocol(item, None)
     next(protocol)
     path = tmp_path / "gpu.lock"
     try:
         assert _probe_lock(path, fcntl.LOCK_SH) == int(exclusive)
         assert _probe_lock(path, fcntl.LOCK_EX) == 1
+        if not exclusive:
+            assert [_probe_lock(tmp_path / f"gpu-{device}.lock", fcntl.LOCK_EX) for device in ("own", "other")] == [1, 1]
+            assert [_probe_lock(tmp_path / f"gpu-{device}.lock", fcntl.LOCK_SH) for device in ("own", "other")] == [0, 0]
     finally:
         if body_raises:
             with pytest.raises(RuntimeError, match="test body failed"):
@@ -475,6 +480,42 @@ def test_gpu_exclusive_protocol_blocks_conflicts_and_releases(top_conftest, monk
             with pytest.raises(StopIteration):
                 protocol.send(None)
     assert _probe_lock(path, fcntl.LOCK_EX) == 0
+    assert [_probe_lock(tmp_path / f"gpu-{device}.lock", fcntl.LOCK_EX) for device in ("own", "other")] == [0, 0]
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.skipif(os.name != "posix", reason="POSIX GPU test locking")
+@pytest.mark.parametrize("body_raises", [False, True], ids=["return", "raise"])
+def test_gpu_exclusive_own_device_protocol_leaves_the_other_devices_free(top_conftest, monkeypatch, tmp_path, body_raises):
+    import fcntl
+
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setattr(top_conftest, "_host_only", False)
+    monkeypatch.setattr(top_conftest, "_FROST_ROUTING_DIR", str(tmp_path))
+    monkeypatch.setattr(top_conftest, "_gpu_lock_devices", lambda: ["own", "other"])
+    item = SimpleNamespace(get_closest_marker=lambda name: pytest.mark.gpu_exclusive(own_device=True).mark)
+    protocol = top_conftest.pytest_runtest_protocol(item, None)
+    next(protocol)
+    run, own, other = (tmp_path / name for name in ("gpu.lock", "gpu-own.lock", "gpu-other.lock"))
+    try:
+        assert (_probe_lock(own, fcntl.LOCK_SH), _probe_lock(own, fcntl.LOCK_EX)) == (1, 1)
+        assert _probe_lock(other, fcntl.LOCK_EX) == 0
+        assert (_probe_lock(run, fcntl.LOCK_SH), _probe_lock(run, fcntl.LOCK_EX)) == (0, 1)
+    finally:
+        if body_raises:
+            with pytest.raises(RuntimeError, match="test body failed"):
+                protocol.throw(RuntimeError("test body failed"))
+        else:
+            with pytest.raises(StopIteration):
+                protocol.send(None)
+    assert [_probe_lock(path, fcntl.LOCK_EX) for path in (run, own, other)] == [0, 0, 0]
+
+
+def test_gpu_lock_devices_names_every_visible_device_once(top_conftest, monkeypatch):
+    monkeypatch.setattr(top_conftest, "_GPU_LOCK_DEVICES", None)
+    devices = top_conftest._gpu_lock_devices()
+    assert len(devices) == top_conftest._cudart_call(top_conftest.cudart.cudaGetDeviceCount) >= 1
+    assert len(set(devices)) == len(devices) and all(re.fullmatch(r"[0-9a-f]{32}", device) for device in devices), devices
 
 
 @pytest.mark.cpu_only_test

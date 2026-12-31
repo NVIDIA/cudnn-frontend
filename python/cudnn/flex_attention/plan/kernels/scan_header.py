@@ -23,6 +23,7 @@ class VarlenGeometry:
         build_backward: bool,
         bwd_tile_m: int,
         bwd_tile_n: int,
+        bwd_qhead_per_kvhead: int = 1,
     ) -> None:
         self.fwd_tile_m = fwd_tile_m
         self.fwd_tile_n = fwd_tile_n
@@ -30,6 +31,7 @@ class VarlenGeometry:
         self.build_backward = build_backward
         self.bwd_tile_m = bwd_tile_m
         self.bwd_tile_n = bwd_tile_n
+        self.bwd_qhead_per_kvhead = bwd_qhead_per_kvhead
 
     @cute.jit
     def __call__(
@@ -85,6 +87,7 @@ class VarlenGeometry:
         qhead_per_kvhead = Int32(self.qhead_per_kvhead)
         bwd_tile_m = Int32(self.bwd_tile_m)
         bwd_tile_n = Int32(self.bwd_tile_n)
+        bwd_qhead_per_kvhead = Int32(self.bwd_qhead_per_kvhead)
         batch_size = cute.size(mCuSeqlensQ) - Int32(1)
 
         invalid = Boolean(False)
@@ -127,7 +130,8 @@ class VarlenGeometry:
             if const_expr(self.build_backward):
                 assert mCuTotalBwdMBlocks is not None
                 assert mCuTotalBwdNBlocks is not None
-                bwd_m_blocks = (q_len_clamped + bwd_tile_m - Int32(1)) // bwd_tile_m
+                bwd_physical_q_len = q_len_clamped * bwd_qhead_per_kvhead
+                bwd_m_blocks = (bwd_physical_q_len + bwd_tile_m - Int32(1)) // bwd_tile_m
                 bwd_n_blocks = (k_len_clamped + bwd_tile_n - Int32(1)) // bwd_tile_n
                 mCuTotalBwdMBlocks[batch_idx + Int32(1)] = mCuTotalBwdMBlocks[batch_idx] + bwd_m_blocks
                 mCuTotalBwdNBlocks[batch_idx + Int32(1)] = mCuTotalBwdNBlocks[batch_idx] + bwd_n_blocks

@@ -16,8 +16,12 @@ from ..shared_f16_single_q import batch_invariant as _sm107_bi
 
 NAME = "sdpa_fwd_sm107_bi_lookahead"
 QUERY_TILE = _sm100_bi_lookahead.QUERY_TILE
-split_domain = _sm100_bi_lookahead.split_domain
 chunk_count = _sm100_bi_lookahead.chunk_count
+
+
+def split_domain(facts) -> bool:
+    """No KV split: this placement runs the fused fold only (its lowering launches one unsplit grid)."""
+    return False
 
 
 def mismatch(facts, knobs):
@@ -27,6 +31,8 @@ def mismatch(facts, knobs):
         return "requires an SM107 FP16/BF16 forward graph"
     if (facts.d_qk, facts.d_v) != (256, 256):
         return "the batch-invariant lookahead placement serves exact D256"
+    if knobs is not None and (knobs.kv_chunk_split or (knobs.split_kv or 1) != 1):
+        return "the SM107 batch-invariant lookahead placement runs the fused fold only (no KV_CHUNK_SPLIT or SPLIT_KV)"
     return _sm100_bi_lookahead.placement_mismatch(facts, knobs)
 
 

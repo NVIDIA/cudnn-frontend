@@ -193,6 +193,18 @@ def test_standalone_window_pack_form_reads_the_resolved_width():
     assert auto.pack_g_divisor and explicit.pack_g_divisor, "a windowed launch below one wave runs the divisor form at either spelling"
     assert not params(1, 12, 2, 1, None).pack_g_divisor, "unwindowed: the whole group"
     assert not params(1, 16, 2, 1, 63).pack_g_divisor and not params(1, 16, 2, None, 63).pack_g_divisor, "G = 8 divides the tile"
+
+    def q1(h_q):
+        q = torch.empty(1, h_q, 1, D, dtype=torch.bfloat16, device="cuda")
+        kv = torch.empty(1, 2, 512, D, dtype=torch.bfloat16, device="cuda")
+        api = SdpaFwdDslSm100(q, kv, kv, torch.empty_like(q), None, window_size_left=63, cga=1, split_kv=2, pack_gqa=True)
+        assert api.check_support()
+        return api.template_params()
+
+    assert not q1(20).pack_g_divisor, "single-row window below one wave, even group: the whole group"
+    from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole
+
+    assert not decode_tile_packs_whole(1, 2, True, 148, 1, D, 18), "single-row window below one wave, odd group: the divisor form"
     # Admission reads the resolved width too: an unwindowed odd group with cga omitted packs whole, as with cga1.
     odd = params(1, 6, 2, None, None)
     assert odd.cta_mma == 1 and odd.pack_gqa and not odd.pack_g_divisor
@@ -359,8 +371,8 @@ def test_heuristics_propose_the_decode_tile_for_decode_and_mtp_shapes():
 @pytest.mark.L0
 def test_heuristics_keep_the_prefill_tile_when_the_rows_overflow_one_tile():
     """S_q * G > 128 on the packed leg and dense prefill shapes list both widths
-    (the wave rule picks the lead, issue #1518); THD, paged K/V and the other
-    flavors stay on cga2.  The unpacked runner-up of an overflowing packed leg
+    (the wave rule picks the lead, issue #1518); THD's unsplit legs, paged K/V
+    and the other flavors stay on cga2.  The unpacked runner-up of an overflowing packed leg
     is judged on ITS rows (S_q per head): see
     test_heuristics_decode_geometry_follows_the_selected_packing."""
     nine = _plans(_facts(s_q=9))  # 9 * 16 = 144 packed rows; 9 unpacked
@@ -369,7 +381,10 @@ def test_heuristics_keep_the_prefill_tile_when_the_rows_overflow_one_tile():
     assert {p.knobs.cga for p in _plans(_facts(s_q=512, h_q=8, h_kv=8, s_kv=512, padded=False))} == {1, 2}
     assert {p.knobs.cga for p in _plans(_facts(s_q=2048, causal=True, padded=False))} == {1, 2}
     assert all(p.knobs.cga == 2 for p in _plans(_facts(s_q=9, has_paged_kv=True, page_size=16)) if p.knobs.pack_gqa)
-    assert all(p.knobs.cga == 2 for p in _plans(_facts(thd=True)))
+    thd = _plans(_facts(thd=True))
+    assert all(p.knobs.cga == 2 for p in thd if (p.knobs.split_kv or 1) == 1)
+    # Short-Q nonpaged THD leads with the single-Q KV split, which runs one CTA per cluster.
+    assert (thd[0].knobs.split_kv or 1) > 1 and thd[0].knobs.cga == 1
     # The dedicated small-head owners decline D256. Swap-AB intentionally
     # serves both paged D128 and D256, so keep it out of this negative control.
     from cudnn.sdpa.fwd.heuristics import recommend
@@ -721,8 +736,20 @@ def test_decode_kernel_pack_gqa_groups(group):
         (10, 2, 5, 25, 1, None),
         (20, 2, 10, 13, 2, None),
         (256, 1, 128, 1, 1, None),
+        (20, 2, 10, 1, 2, 127),
     ],
-    ids=["g12", "g12_mtp4_br", "g12_mtp2_split2", "g6", "g6_two_tiles", "g3_window_split4", "g5_one_tile_edge", "g10_two_tiles_split2", "g256_packs128"],
+    ids=[
+        "g12",
+        "g12_mtp4_br",
+        "g12_mtp2_split2",
+        "g6",
+        "g6_two_tiles",
+        "g3_window_split4",
+        "g5_one_tile_edge",
+        "g10_two_tiles_split2",
+        "g256_packs128",
+        "g10_q1_window_split2",
+    ],
 )
 def test_decode_kernel_whole_group_pack_gqa(h, kh, pack_g, s_q, splits, window_left):
     """Whole-group PackGQA on the decode tile (``CfgD128Decode.PACK_G = G`` up to
@@ -1953,6 +1980,7 @@ def test_packed_thd_split_declines_a_requested_pdl_form(pdl):
         packed_thd_split=True,
         paged=False,
         use_pdl=pdl,
+        device_scale=False,
         lse_desc=object(),
         thd_stats_head_major=True,
         flavor=(128, 128),

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Native SM120 D128 bias: declared storage, routing, rebinding and capture."""
+"""Native SM120 bias at D64/D72/D80/D128: declared storage, routing, rebinding and capture."""
 
 import cudnn
 import pytest
@@ -25,6 +25,7 @@ def _case(
     stats=True,
     stats_log2=False,
     sink=False,
+    bias_rows=None,
 ):
     torch.manual_seed(381)
     b, h, hk, sq, sk = 2, 4, 2, 67, 139
@@ -41,7 +42,7 @@ def _case(
             tensors[name] = g.tensor_like(buf, name=name)
             vp[tensors[name]] = buf
     bdtype = torch.float32 if bias_fp32 else dtype
-    raw = torch.randn(*broadcast, sq, 144, dtype=bdtype, device="cuda") * 1.5
+    raw = torch.randn(*broadcast, sq if bias_rows is None else bias_rows, 144, dtype=bdtype, device="cuda") * 1.5
     bufs["bias"], storage["bias"] = raw[..., :sk], raw
     if wide_bias:
         stride = list(bufs["bias"].stride())
@@ -256,14 +257,28 @@ def test_frost_sm120_bias_standalone_and_validation(dtype, bias_fp32, monkeypatc
     _check(bufs, storage, "none")
 
 
-@pytest.mark.parametrize("change", [{"d_qk": 96}, {"d_v": 96}, {"thd": True}, {"split_kv": 2}, {"pack_gqa": True}, {"tile_m": 16}, {"bottom_right": True}])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"d_qk": 96},
+        {"d_v": 96},
+        {"d_qk": 112, "d_v": 112},
+        {"d_qk": 72, "d_v": 80},
+        {"thd": True},
+        {"split_kv": 2},
+        {"pack_gqa": True},
+        {"tile_m": 16},
+        {"bottom_right": True},
+    ],
+)
 def test_frost_sm120_bias_bounded_route(change):
-    from cudnn.sdpa.fwd.config_sm120 import bias_decline
+    from cudnn.sdpa.fwd.config_sm120 import BIAS_HEAD_DIMS, bias_decline
 
+    for d in BIAS_HEAD_DIMS:
+        assert bias_decline(d_qk=d, d_v=d, tile_m=64) is None
     kwargs = dict(d_qk=128, d_v=128, tile_m=64)
-    assert bias_decline(**kwargs) is None
     kwargs.update(change)
-    assert "dense exact D128" in bias_decline(**kwargs)
+    assert "SM120 additive bias" in bias_decline(**kwargs)
 
 
 def test_frost_sm120_bias_row_claim():
@@ -275,7 +290,10 @@ def test_frost_sm120_bias_row_claim():
         assert not caps.bias_io_dtype_only, name
 
 
-@pytest.mark.parametrize("change", [{}, {"d_qk": 96}, {"d_v": 96}, {"thd": True}, {"shape_overrides": True}])
+@pytest.mark.parametrize(
+    "change",
+    [{}, {"d_qk": 64, "d_v": 64}, {"d_qk": 80, "d_v": 80}, {"d_qk": 96}, {"d_v": 96}, {"d_qk": 112, "d_v": 112}, {"thd": True}, {"shape_overrides": True}],
+)
 def test_frost_sm120_bias_graph_capability_gate(change):
     from cudnn.sdpa import graph_analyzer as ga
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS, SdpaFwdKnobs, mismatch
@@ -304,7 +322,22 @@ def test_frost_sm120_bias_graph_capability_gate(change):
     facts = ga.SdpaGraphFacts(**base)
     caps = next(s.capabilities for s in ENGINE_SPECS if s.name == sm120_half_owner(facts.d_qk, facts.d_v, 64))
     reason = mismatch(caps, facts, SdpaFwdKnobs(tile_m=64, tile_n=64, cga=1, split_kv=1, pack_gqa=False))
-    assert (reason is None) == (not change), reason
+    admitted = not change or change.get("d_qk") in (64, 80) and change.get("d_qk") == change.get("d_v")
+    assert (reason is None) == admitted, reason
+
+
+@pytest.mark.parametrize("d", [64, 72, 80])
+@pytest.mark.parametrize("dtype,bias_fp32,tile_m", [(torch.float16, False, 64), (torch.bfloat16, True, 128)])
+def test_frost_sm120_bias_small_head_dims(d, dtype, bias_fp32, tile_m):
+    g, vp, ws, bufs, _, storage = _case(dtype, bias_fp32, (2, 4), "causal", d=d, tile_m=tile_m)
+    g.execute(vp, ws)
+    _check(bufs, storage, "causal")
+    api = _standalone(bufs, scale=d**-0.5)
+    api.check_support()
+    api.compile()
+    bufs["bias"].mul_(-0.8)
+    api.execute(bufs["q"], bufs["k"], bufs["v"], bufs["o"], bufs["lse"], bias_tensor=bufs["bias"])
+    _check(bufs, storage, "none")
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -315,6 +348,15 @@ def test_frost_sm120_bias_mask_composition(dtype, mask):
     bufs["bias"][:, :, 0, :] = -float("inf")
     g.execute(vp, ws)
     _check(bufs, storage, mask)
+
+
+@pytest.mark.parametrize("dtype,broadcast", [(torch.bfloat16, (1, 1)), (torch.float16, (2, 1))])
+def test_frost_sm120_bias_key_row(dtype, broadcast):
+    """A bias declared with one query row ``[1|B, 1, 1, S_kv]`` (TransformerEngine's 111s form) adds that row to every query."""
+    g, vp, ws, bufs, _, storage = _case(dtype, True, broadcast, "causal", bias_rows=1)
+    assert tuple(bufs["bias"].shape[2:]) == (1, 139)
+    g.execute(vp, ws)
+    _check(bufs, storage, "causal")
 
 
 @pytest.mark.parametrize("wide_bias,broadcast", [(1, (2, 1)), (2, (1, 4))])

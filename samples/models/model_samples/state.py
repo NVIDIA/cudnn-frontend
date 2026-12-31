@@ -41,7 +41,10 @@ starts at the first rejected position and writes as many positions as the last o
 again before a row behind the kept position is read.  A kernel that READS such a pool is handed two more tables
 (``PagedKvCache.attended(position)``): the page table, which says which pages of the pool a sequence owns, and the
 positions each sequence holds after the step.  A state holds them where it is given the run's maximum length
-(``DecodeState(max_model_len=)``), which a session does where a block of its plans reads them.
+(``DecodeState(max_model_len=)``), which a session does where a block of its plans reads them.  The tables hold the
+rows of two row counts, the tokens of a step of the state and one.  A call that inserts another number of positions
+through ``write`` and reads no table takes either layout by ``for_write(tokens)``: the plain cache as any pass
+takes it, a pool at that count with no rows of its tables to hand out.
 
 **What a drafter reads of the step before it** is part of the state too: ``hidden``, the final-norm rows of the model's last
 step, by reference -- the tensor that step's last norm returned, never a copy -- and ``greedy``, the ids that step chose
@@ -58,6 +61,14 @@ buffer and three rows of the cursor, set from the tables (``Cursor.set``) and mo
 for and is off until its holder switches it on for the one pass in which a step is recorded: only then do the two
 accessors hand out its rows.  Every step launched from Python reads the rows of the tables by the host position, as it
 does on a state without a cursor.
+
+**What the recorded passes of a drafter read** (``DecodeState.draft_cursor()``, ``draft_row_cursor()``,
+``draft_buffers()``).  The passes of a step are recorded as one launch sequence too, and nothing of them is selected by
+a host integer either.  The drafter's cache has the tables of the two row counts of a pass, and each table gets a
+cursor of its own: the rows of the first pass behind a verify step, which stand where that step started, and the row
+of every later pass.  The sequence's own launches move the first on by the kept-count row and set the second from
+it; the first step behind a prompt reads two buffers of the state, the prompt's last final-norm row and the first new
+token, which have one writer outside a recording as everything else here has.
 
 ``snapshot`` / ``restore`` exist for the replay and batch-invariance checks of ``tie_out``; a sample has no other use for them.
 """
@@ -112,6 +123,12 @@ class KvCache:
         """The same cache as a pass that inserts ``tokens`` positions per sequence takes it.  For a cache whose passes do not
         all insert the same number -- a drafter's: the pass says how many, the cache how it is taken at that count."""
         return KvCache(self.k, self.v, tokens)
+
+    def for_write(self, tokens: int) -> "KvCache":
+        """The same cache as a call takes it that inserts ``tokens`` positions per sequence through ``write`` and reads no
+        table of a state -- the drafter's call behind a prompt pass, whose rows are those of a part of the prompt: this
+        cache at that count, as a pass takes it (``for_pass``)."""
+        return self.for_pass(tokens)
 
     def write(self, position: int, k: torch.Tensor, v: torch.Tensor) -> None:
         """Insert the key and value rows of one token per sequence, ``[sequences, kv_heads, head_dim]`` each, at ``position``."""
@@ -183,6 +200,11 @@ class PageTable:
         from .providers.torch_ref import rope_cos_sin  # the provider module imports this one: asked for here, when a state is built
 
         return torch.stack([torch.cat(rope_cos_sin(position, rotary_dim, theta, device)) for position in range(capacity)])
+
+    @staticmethod
+    def pages(page: int, capacity: int) -> int:
+        """The pages a sequence owns where none are stated: as many as hold ``capacity`` positions."""
+        return -(-int(capacity) // page)
 
     @staticmethod
     def width(page: int, pages: int, max_model_len: int) -> int:
@@ -339,7 +361,12 @@ class PagedKvCache:
     or tokens would hand a kernel slots past the pool's end or inside another sequence's pages, so it is a
     ``ValueError`` here, as is a window that is not of the pool's sequences.  The accessors are indexing, as the plain
     cache's are, and take the positions a session's steps name, which a session holds inside its capacity: a row of a
-    sequence's last page past the capacity is a row of the pool like any other, and ``write`` does not refuse it."""
+    sequence's last page past the capacity is a row of the pool like any other, and ``write`` does not refuse it.
+
+    One form stands at a tokens count the tables have no rows for (``tabled`` is False; ``for_write`` hands it out):
+    the pool as a call takes it that reaches it through the accessors alone, at the rows of a part of a prompt.
+    The accessors form the page and the row of a position from the host integer, at every count alike; no row of a
+    table is handed out there -- ``at`` and ``attended`` are a ``ValueError`` that names the counts the tables hold."""
 
     pool: torch.Tensor
     pages: int  # per sequence
@@ -347,10 +374,12 @@ class PagedKvCache:
     tokens: int = 1
     first: int = 0
     sequences: Optional[int] = None
+    tabled: bool = True  # False: at a tokens count the tables hold no rows for (``for_write``)
 
     def __post_init__(self):
         table, held, page = self.table, int(self.pool.shape[0]), int(self.pool.shape[2])
-        if (table.sequences * table.pages, table.pages, table.page, table.tokens) != (held, self.pages, page, self.tokens):
+        of_pool = (table.sequences * table.pages, table.pages, table.page) == (held, self.pages, page)
+        if not of_pool or (self.tabled and table.tokens != self.tokens):
             raise ValueError(
                 f"the tables of a paged cache are built for its pool: these are for a pool of {table.sequences * table.pages} pages ({table.pages} a sequence) "
                 f"of {table.page} positions, tokens per sequence {table.tokens}; the cache has a pool of {held} pages ({self.pages} a sequence) of {page} "
@@ -389,7 +418,7 @@ class PagedKvCache:
         """The cache of the sequences that own the rows ``start`` to ``stop`` of a step (``tokens`` rows each): the same pool,
         the same tables, and those sequences as the window."""
         first, last = start // self.tokens, stop // self.tokens
-        return PagedKvCache(self.pool, self.pages, self.table, self.tokens, self.first + first, last - first)
+        return PagedKvCache(self.pool, self.pages, self.table, self.tokens, self.first + first, last - first, self.tabled)
 
     def of(self, sequence: int) -> tuple:
         """Where ``sequence`` lives in each tensor of ``tensors()``: its pages."""
@@ -407,16 +436,36 @@ class PagedKvCache:
 
     def for_pass(self, tokens: int) -> "PagedKvCache":
         """The same pool as a pass that inserts ``tokens`` positions per sequence takes it, as :meth:`KvCache.for_pass`: this
-        object at its own tokens per sequence, its token-0 form at one.  A pool has the position and slot rows of those
-        two counts and of no other, so any other count is a ``ValueError`` that names both."""
-        if tokens == self.tokens:
-            return self
+        object at the tokens per sequence of its tables, its token-0 form at one.  A pool has the position and slot rows
+        of those two counts and of no other, so any other count is a ``ValueError`` that names both -- one count on the
+        token-0 form, whose table is that of one token alone."""
+        if tokens == self.table.tokens:
+            return self if self.tabled else PagedKvCache(self.pool, self.pages, self.table, tokens, self.first, self.sequences)
         if tokens == 1:
             return self.first_token()
-        raise ValueError(
-            f"this attention cache has the position and slot tables of passes of {self.tokens} tokens per sequence and of 1; "
-            f"a pass of {tokens} was handed it"
-        )
+        raise ValueError(f"this attention cache has the position and slot tables of passes of {self._counts_held()}; a pass of {tokens} was handed it")
+
+    def _counts_held(self) -> str:
+        """The tokens per sequence this pool's tables hold rows for, as a refusal names them: those of its table and one,
+        which on the token-0 form are the same count and are named once."""
+        if self.table.tokens == 1:
+            return "1 token per sequence"
+        return f"{self.table.tokens} tokens per sequence and of 1"
+
+    def for_write(self, tokens: int) -> "PagedKvCache":
+        """The same pool as a call takes it that inserts ``tokens`` positions per sequence through ``write`` and reads no
+        table of the state -- the drafter's call behind a prompt pass, whose rows are those of a part of the prompt:
+        any count from one.  At the two counts the tables have rows for it is the form a pass of that count takes
+        (:meth:`for_pass`).  At any other count it is this pool and this window at that count without rows of the
+        tables (``tabled`` is False): what the call writes lands where ``tokens`` calls of one position write it, since
+        ``write`` forms a position's page and row from the host integer alone; a kernel that would read a position
+        or a slot row there is refused by name where it asks (:meth:`at`, :meth:`attended`).  ``ValueError`` for a
+        count that is no whole number from one."""
+        if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 1:
+            raise ValueError(f"a call inserts a whole number of positions per sequence, from 1; got {tokens!r}")
+        if tokens in (self.table.tokens, 1):
+            return self.for_pass(tokens)
+        return PagedKvCache(self.pool, self.pages, self.table, tokens, self.first, self.sequences, tabled=False)
 
     def write(self, position: int, k: torch.Tensor, v: torch.Tensor) -> None:
         """Insert the key and value rows of one token per sequence, ``[sequences, kv_heads, head_dim]`` each, at ``position``:
@@ -452,7 +501,9 @@ class PagedKvCache:
         the position and slot tables for this object's sequences -- ``[3, rows]`` and ``[rows]`` int64, views inside the
         tables (the token axis contiguous, each aligned to its element).  What an adapter to a kernel hands on; the
         reference chains never ask.  ``IndexError`` for a position no step of this object's tokens starts at: one past
-        the last row, and a negative one, which would index the tables from their end."""
+        the last row, and a negative one, which would index the tables from their end.  ``ValueError`` on the form
+        that stands at a count the tables hold no rows for (:meth:`for_write`)."""
+        self._rows_held()
         self._starts(position)
         first, last = self.first * self.tokens, (self.first + self.sequences) * self.tokens
         cursor = self._recording(position)
@@ -473,6 +524,14 @@ class PagedKvCache:
             )
         return cursor
 
+    def _rows_held(self) -> None:
+        """``ValueError`` on the form of this pool that stands at a tokens count its tables hold no rows for."""
+        if not self.tabled:
+            raise ValueError(
+                f"this attention cache is taken at {self.tokens} positions per sequence by a call that writes it through its accessors; its tables "
+                f"hold the position and slot rows of passes of {self._counts_held()}, and none of this count"
+            )
+
     def _starts(self, position: int) -> None:
         """``IndexError`` for a position no step of this object's tokens starts at."""
         steps = int(self.table.positions.shape[0])
@@ -488,7 +547,9 @@ class PagedKvCache:
         inside the state's tables, contiguous, each starting 16 bytes aligned, for every sequence of the pool and for a
         window of them; behind a window's last row stands the next sequence's row or the slack row.  What an adapter to a
         kernel that reads the pool through a page table hands on beside ``k_pool`` / ``v_pool``; the reference chains never
-        ask.  ``IndexError`` as :meth:`at`; ``ValueError`` on a state that was built without the two tables."""
+        ask.  ``IndexError`` and ``ValueError`` as :meth:`at`; ``ValueError`` on a state that was built without the two
+        tables."""
+        self._rows_held()
         self._starts(position)
         if self.table.blocks is None:
             raise ValueError(
@@ -653,7 +714,7 @@ class DecodeState:
                 raise ValueError(
                     f"the page of an attention cache is a whole number of positions from 1, and a sequence owns a whole number of pages; got page={page!r}, pages={pages!r}"
                 )
-            pages = -(-int(capacity) // page) if pages is None else pages
+            pages = PageTable.pages(page, capacity) if pages is None else pages
         self.sequences, self.capacity, self.position, self.tokens = int(sequences), int(capacity), 0, int(tokens)
         self.device = torch.device(device)
         self.page, self.pages = page, pages
@@ -707,6 +768,11 @@ class DecodeState:
         self.kept_base: Optional[torch.Tensor] = None  # [sequences] int64: sequence x tokens, the row of every sequence's token 0
         self.pair: Optional[torch.Tensor] = None
         self.kept_rule: Optional[tuple] = None
+        #: what the recorded passes of the first step behind a prompt read at fixed addresses (``draft_buffers``): the
+        #: prompt's last final-norm row ``[sequences, hidden]`` and the first new token ``[sequences]`` int32; built at the
+        #: first call, written by the one writer outside a recording, never by a step launched from Python
+        self.first_hidden: Optional[torch.Tensor] = None
+        self.first_ids: Optional[torch.Tensor] = None
 
     def step_cursor(self) -> Cursor:
         """The cursor of this state's own step (:class:`Cursor`): built at the first call, at position 0, and the same
@@ -747,6 +813,46 @@ class DecodeState:
             self.kept_base = torch.arange(self.sequences, dtype=torch.int64, device=self.device) * self.tokens
             self.kept_index = self.kept_base.clone()
             self.kept_rule = kept_constants(self.tokens, self.device)
+
+    def _draft_table(self) -> PageTable:
+        """The table of the drafter's cache at the rows of the first pass behind a verify step.  ``ValueError`` on a state
+        without a drafter's cache, and on one whose cache is plain: the rows a cursor holds are rows of a pool's tables."""
+        table = getattr(self.draft, "table", None)
+        if table is None:
+            raise ValueError(
+                "the recorded passes of a drafter read the position rows of a paged cache of its own; this state has "
+                + ("no drafter's cache" if self.draft is None else "a plain one (no block of the drafter's plans asks for pages)")
+            )
+        return table
+
+    def draft_cursor(self) -> Cursor:
+        """The cursor of the first pass of a step behind a verify step, on the drafter's own cache (:class:`Cursor`): the
+        rows of every token of that verify step, which the pass stands on.  Built at the first call, at position 0, and
+        the same object from then on.  Its ids buffer is not read: a pass is handed its ids.  ``ValueError`` as
+        ``_draft_table``."""
+        table = self._draft_table()
+        if table.cursor is None:
+            table.cursor = Cursor.build(table, self.device)
+        return table.cursor
+
+    def draft_row_cursor(self) -> Cursor:
+        """The cursor of every pass of one row per sequence, on the table of one token of the drafter's cache: the later
+        passes of a step, and every pass of the first step behind a prompt.  Built at the first call.  ``ValueError`` as
+        ``_draft_table``, and on a cache whose passes all have one row (it has one table, and one cursor)."""
+        table = self._draft_table()
+        if table.single is None:
+            raise ValueError("a drafter's cache of one row per pass has one table and one cursor (DecodeState.draft_cursor)")
+        if table.single.cursor is None:
+            table.single.cursor = Cursor.build(table.single, self.device)
+        return table.single.cursor
+
+    def draft_buffers(self, width: int, dtype) -> None:
+        """What the recorded passes of the first step behind a prompt read at fixed addresses, built at the first call:
+        ``first_hidden`` ``[sequences, width]`` in ``dtype`` -- the final-norm row the prompt's last step left -- and
+        ``first_ids`` ``[sequences]`` int32, the first new token of every sequence."""
+        if self.first_hidden is None:
+            self.first_hidden = torch.zeros((self.sequences, int(width)), dtype=dtype, device=self.device)
+            self.first_ids = torch.zeros(self.sequences, dtype=torch.int32, device=self.device)
 
     def hold_kept(self, accept: int) -> bool:
         """Outside a recording, in front of a replay of the verify step: ``kept1`` and ``kept_index`` are held to the
@@ -810,8 +916,9 @@ class DecodeState:
     def clear(self) -> None:
         """Back to position 0 of a new prompt set in the existing allocations: every state tensor zero, the drafter's cache
         too, no token kept, no verify step run, and nothing left of a last step (``hidden``, ``greedy``).  What a
-        recorded step reads at fixed addresses (the cursors, ``kept1``, ``kept_index``) is not written here: its one
-        writer outside a recording stands in front of the next replay."""
+        recorded step reads at fixed addresses (the cursors, the drafter's included, ``kept1``, ``kept_index``, the two
+        buffers of a first step) is not written here: its one writer outside a recording stands in front of the next
+        replay."""
         self.position = self.verify_steps = 0
         self.hidden = self.greedy = None
         if self.slots is not None:

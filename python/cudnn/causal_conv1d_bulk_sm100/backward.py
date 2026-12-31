@@ -108,6 +108,15 @@ def select_bulk_bwd_schedule(total_tokens: int) -> str:
     return "t128" if total_tokens >= 16384 else "t64"
 
 
+def streams_single_sequence(*, packed: bool, batch_size: int, sequence_length: int, n_channels: int, has_bias: bool, has_state: bool) -> bool:
+    """Whether ``auto`` selects the single-sequence streaming schedule (``v2-cpasync``/``v4-stream``).
+
+    It covers one dense sequence of at least 8192 tokens, without bias or state, whose channels fill whole CTAs.
+    """
+
+    return not packed and batch_size == 1 and not has_bias and not has_state and n_channels % _VEC4_CHANNELS_PER_CTA == 0 and sequence_length >= 8192
+
+
 def _alert_nondeterministic(reason: str) -> None:
     """Mirror torch deterministic-mode semantics: strict raises, warn-only warns."""
 
@@ -480,15 +489,13 @@ class CausalConv1dBulkBwdPrototype(APIBase):
             )
 
         schedule_extent = total_tokens if self.is_packed else sequence_length
-        auto_streaming = (
-            self.requested_schedule == _AUTO_SCHEDULE
-            and not self.is_packed
-            and batch_size == 1
-            and self.bias_desc is None
-            and self.initial_state_desc is None
-            and self.d_final_state_desc is None
-            and n_channels % _VEC4_CHANNELS_PER_CTA == 0
-            and sequence_length >= 8192
+        auto_streaming = self.requested_schedule == _AUTO_SCHEDULE and streams_single_sequence(
+            packed=self.is_packed,
+            batch_size=batch_size,
+            sequence_length=sequence_length,
+            n_channels=n_channels,
+            has_bias=self.bias_desc is not None,
+            has_state=self.initial_state_desc is not None or self.d_final_state_desc is not None,
         )
         if auto_streaming:
             schedule = "v2-cpasync" if compute_capability in F32X2_COMPUTE_CAPABILITIES else "v4-stream"
@@ -950,4 +957,5 @@ __all__ = [
     "CausalConv1dBulkBwdPrototype",
     "compile_causal_conv1d_bulk_bwd_prototype",
     "select_bulk_bwd_schedule",
+    "streams_single_sequence",
 ]

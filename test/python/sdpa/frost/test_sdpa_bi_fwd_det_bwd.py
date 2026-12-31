@@ -7,7 +7,7 @@ The forward requests the ``BATCH_INVARIANT`` numerical note and writes O and FP3
 batch-invariant backward: the contract checked here is that every plan the deterministic backward offers
 
 * stores the same dQ / dK / dV (and dSink) bytes on every launch, into fresh or NaN-filled outputs and a poisoned
-  workspace, with other work running on a side stream (a backend plan's dSink is the one named exception below);
+  workspace, with other work running on a side stream;
 * keeps one sequence's dQ / dK / dV bytes when every other sequence's Q / K / V / dO is redrawn (batch isolation; the
   forward's rows for that sequence keep their bytes too, by the class's contract);
 * matches an FP64 reference within tolerance.
@@ -38,11 +38,6 @@ THD_LENS = (700, 257, 1, 130)
 # The sequence whose bytes must survive its neighbours being redrawn: not first, so its offsets are nonzero.
 TARGET = 1
 
-# On the backend's deterministic backward dQ / dK / dV repeat but dSink moves in its last bits between launches. Only a
-# backend plan may show it, and only within a relative 1e-5 of dSink's magnitude; the cell then xfails. Remove this when
-# the backend's dSink repeats.
-_BACKEND_DSINK_GAP = "the backend's deterministic backward does not repeat dSink bitwise"
-
 
 def _gap(kind, sink, provider):
     """Why ``provider`` may offer no plan for a cell. Any other empty cell fails, unless the other provider serves it and
@@ -51,10 +46,12 @@ def _gap(kind, sink, provider):
         return "packed THD on SM90: sdpa_bwd_sm90 serves dense graphs only"
     if provider == "frost" and kind == "thd" and _SM == 107:
         return "packed THD on SM107: the deterministic FROST rows at D64 / D128 / D256 serve dense graphs only"
-    if kind == "thd" and _SM // 10 == 12:
-        return "packed THD on SM12x: no deterministic backward plan from the backend or the SM120 rows (GitHub #3659)"
+    if provider == "backend" and kind == "thd" and _SM // 10 == 12:
+        return "packed THD on SM12x: the backend offers no deterministic backward plan"
     if provider == "backend" and kind == "thd" and sink and cudnn.backend_version() < 92600:
         return "packed THD with a sink: the backend's ragged sink backward needs cuDNN 9.26"
+    if provider == "backend" and sink and cudnn.backend_version() < 93000:
+        return "a sink: the frontend declines the backend's deterministic dSink below cuDNN 9.30 (unordered reduction)"
     return None
 
 
@@ -355,7 +352,6 @@ def test_bi_forward_feeds_deterministic_backward(kind, d, dtype, sink, provider)
     other = _problem(lens, d, dtype, seed=7)
     moved = [s if i == TARGET else other[i] for i, s in enumerate(seqs)]
 
-    unrepeatable_dsink = set()
     for plan in pair.plans:
         name = pair.plan_name(plan)
         pair.set_inputs(seqs)
@@ -372,19 +368,9 @@ def test_bi_forward_feeds_deterministic_backward(kind, d, dtype, sink, provider)
             err = _err(first["dsink"].view(H_Q), exact_dsink, exact_dsink.abs().max().item())
             assert err < tol, f"{label} plan {name}: dSink relative error {err:.3g} >= {tol}"
 
-        # Repeat: fresh NaN-filled outputs and a poisoned workspace per launch, under side-stream work. A FROST plan's dSink
-        # repeats with the rest.
-        frost = provider == "frost"
-        kept = lambda out: {g: t for g, t in out.items() if frost or g != "dsink"}
-        grads = assert_replays(lambda: kept(pair.backward(plan)), repeats=4)
-        assert_bitwise(grads, kept(first), f"{label} plan {name}")
-        if sink and not frost:
-            again = pair.backward(plan)["dsink"]
-            spread = (again - first["dsink"]).abs().max().item()
-            if spread or not torch.equal(again, first["dsink"]):
-                # A backend plan may move dSink only in its last bits.
-                assert spread <= 1e-5 * exact_dsink.abs().max().item(), f"{label} plan {name}: dSink moved by {spread:.3g} between launches"
-                unrepeatable_dsink.add(name)
+        # Repeat: fresh NaN-filled outputs and a poisoned workspace per launch, under side-stream work.
+        grads = assert_replays(lambda: pair.backward(plan), repeats=4)
+        assert_bitwise(grads, first, f"{label} plan {name}")
         assert_bitwise({**pair.inputs, "o": pair.o, "stats": pair.stats}, consumed, f"{label} plan {name}: inputs mutated")
 
         # Batch isolation: TARGET's forward rows and gradients keep their bytes when its neighbours change.
@@ -397,5 +383,3 @@ def test_bi_forward_feeds_deterministic_backward(kind, d, dtype, sink, provider)
             {g: lay.unpack(first[g], TARGET) for g in ("dq", "dk", "dv")},
             f"{label} plan {name}: sequence {TARGET} with its neighbours redrawn",
         )
-    if unrepeatable_dsink:
-        pytest.xfail(f"gap: {_BACKEND_DSINK_GAP} ({sorted(unrepeatable_dsink)}); dQ / dK / dV repeat and isolate")

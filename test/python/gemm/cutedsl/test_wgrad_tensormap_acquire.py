@@ -134,3 +134,86 @@ def test_wgrad_tensormaps_rebind_and_replay(fp4, discrete, cga):
         check(second, third_lengths)
     finally:
         graph.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("discrete", [False, True], ids=["dense", "discrete"])
+@pytest.mark.parametrize("ragged", [False, True], ids=["tensor2d", "ragged"])
+@pytest.mark.parametrize("accumulate", [False, True], ids=["overwrite", "accumulate"])
+def test_wgrad_consecutive_bindings_in_one_graph(discrete, ragged, accumulate):
+    """Consecutive calls sharing a cached plan must read each call's rebuilt maps."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("Exercises the SM100 blockscaled wgrad kernel.")
+
+    stream = torch.cuda.Stream()
+    calls, outputs = [], []
+    workspace = torch.empty(
+        cudnn.get_grouped_gemm_wgrad_workspace_size_sm100(
+            4, output_mode="discrete" if discrete else "dense", input_order="tensor_ragged" if ragged else "tensor2d"
+        ),
+        device="cuda",
+        dtype=torch.uint8,
+    )
+    # Identical signatures reuse one plan/workspace, but every call changes
+    # input, scale and output addresses, as well as which expert is empty.
+    for value, scale_byte, tokens in ((1, 127, (128, 128, 0, 256)), (2, 128, (256, 0, 128, 128))):
+        a = torch.full((512, 256), value, device="cuda").to(torch.float8_e4m3fn).T
+        b = torch.ones((512, 256), device="cuda").to(torch.float8_e4m3fn)
+        # Constant inputs and scales are valid in both physical input layouts.
+        sa = torch.full((256, 16), scale_byte, device="cuda", dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        sb = sa.clone()
+        offsets = torch.tensor(tokens, device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
+        if discrete:
+            dest = [torch.empty((256, 256), device="cuda", dtype=torch.bfloat16) for _ in tokens]
+            pointers = torch.tensor([out.data_ptr() for out in dest], device="cuda", dtype=torch.int64)
+            output_args = dict(output_mode="discrete", wgrad_ptrs=pointers)
+        else:
+            dense = torch.empty((4, 256, 256), device="cuda", dtype=torch.bfloat16)
+            dest = list(dense.unbind())
+            output_args = dict(output_mode="dense", wgrad_tensor=dense)
+        calls.append(
+            dict(
+                a_tensor=a,
+                b_tensor=b,
+                sfa_tensor=sa,
+                sfb_tensor=sb,
+                offsets_tensor=offsets,
+                **output_args,
+                wgrad_dtype=torch.bfloat16,
+                acc_dtype=torch.float32,
+                sf_vec_size=32,
+                input_order="tensor_ragged" if ragged else "tensor2d",
+                accumulate_on_output=accumulate,
+                current_stream=stream.cuda_stream,
+                descriptor_workspace=workspace,
+            )
+        )
+        scale = 2 ** (scale_byte - 127)
+        outputs.extend((out, n * value * scale * scale + int(accumulate)) for out, n in zip(dest, tokens))
+
+    def run():
+        for kwargs in calls:
+            cudnn.grouped_gemm_wgrad_wrapper_sm100(**kwargs)
+
+    def check(fn):
+        # Reset outside capture so warmup/replay results cannot hide a missing
+        # store, and accumulation always starts from the same value.
+        for out, _ in outputs:
+            out.fill_(1 if accumulate else -1)
+        fn()
+        for out, expected in outputs:
+            torch.testing.assert_close(out, torch.full_like(out, expected), rtol=0, atol=0)
+
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                check(run)
+            with torch.cuda.graph(graph, stream=stream):
+                run()
+            for _ in range(8):
+                check(graph.replay)
+    finally:
+        torch.cuda.current_stream().wait_stream(stream)
+        graph.reset()

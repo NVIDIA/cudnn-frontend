@@ -51,6 +51,40 @@ def test_batch_invariant_decode_rows_match_the_batch(gemm_device):
         assert_bitwise(build_matmul(x[80 - m :], w.T)(), {"out": out[80 - m :]}, f"tokens {m}")
 
 
+@pytest.mark.parametrize("blocks,tile_n,decode_ms", [(1, 96, (64,)), (2, 64, (65, 128))], ids=["bf16-fwd-64x96", "bf16-fwd-128x64"])
+def test_batch_invariant_bf16_decode_boundaries(gemm_device, blocks, tile_n, decode_ms):
+    """Keep the FP32 result across both SM103 tile changes, with eight elements in each N and K tail."""
+    from cudnn.gemm.batch_invariant._schedule import _hardware, select_schedule
+
+    part, _, _, capacity = _hardware(gemm_device.index)
+    if part.family != "sm_103":
+        pytest.skip("the BF16 decode placements require SM103")
+    # Fill one wave, leaving eight live columns in the final tile.
+    clusters = capacity[blocks]
+    n = (clusters - 1) * tile_n + 8
+    if n <= (tile_n - 32) * clusters:
+        pytest.skip("too few resident clusters for an eight-column tail in this decode window")
+    k = 264
+    for m in decode_ms:
+        plan = select_schedule(m, n, k, "k", gemm_device.index)
+        assert plan.knobs.mma_tiler_mn == (64 * blocks, tile_n)
+        assert plan.knobs.cluster_shape_mn == (blocks, 1)
+        assert plan.knobs.use_2cta_instrs == (blocks == 2)
+        assert plan.total_clusters == plan.resident_clusters == clusters
+
+    rng = torch.Generator(device=gemm_device).manual_seed(77)
+    x = torch.randn((129, k + 8), device=gemm_device, dtype=torch.bfloat16, generator=rng)
+    x[:, k:] = torch.nan
+    w = torch.randn((n, k), device=gemm_device, dtype=torch.bfloat16, generator=rng) * k**-0.5
+    bias = torch.randn((1, n), device=gemm_device, dtype=torch.bfloat16, generator=rng)
+    expected = build_matmul(x[:, :k], w.T, bias, torch.float32)()["out"]
+    torch.testing.assert_close(expected.double(), x[:, :k].double() @ w.double().T + bias.double(), atol=1e-4, rtol=1e-4)
+    for m in (64, 65, 128):
+        rows = [128, *range(m - 2), 128]
+        run = build_matmul(x[rows][:, :k], w.T, bias, torch.float32)
+        assert_bitwise(assert_replays(run), {"out": expected[rows]}, f"reordered {m} tokens")
+
+
 @pytest.mark.parametrize("n,k", [(64, 2048), (128, 4096), (256, 7168)], ids=["experts64", "experts128", "experts256"])
 def test_batch_invariant_fp32_router_logits(bf16_gemm_device, n, k):
     """Router GEMM: tokens x hidden against an (experts, hidden) weight, FP32 logits.

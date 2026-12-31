@@ -213,6 +213,26 @@ def test_replay_and_batch_slot_invariance(gdn_device, heads):
     assert_bitwise({"o": o_def, "od": od_def, "p": p_def}, {"o": o_exp, "od": od_exp, "p": p_exp}, "default slots vs arange")
 
 
+def test_checkpoint_indices_follow_offsets_and_slot_order(gdn_device):
+    # Reuse the same token and sequence counts while changing each part of the cached mapping.
+    x, _ = make_gdn_inputs(132, 4, 8, 53, gdn_device)
+    for split, slots in ((65, [0, 1]), (65, [1, 0]), (63, [1, 0]), (65, [0, 1])):
+        offsets = [0, split, 130]
+        pool = _pool(8, gdn_device, slots=2)
+        rows = _bi(pool, slots, _cut(x, 0, 130), cu=offsets, cu_seqlens_cpu=offsets)["output"]
+        step = _bi(pool, slots, _cut(x, 130, 132), cu=[0, 1, 2])["output"]
+        for i, slot in enumerate(slots):
+            a, b = offsets[i : i + 2]
+            single = _pool(8, gdn_device, slots=1)
+            ref = _bi(single, [0], _cut(x, a, b))["output"]
+            nxt = _bi(single, [0], _cut(x, 130 + i, 131 + i))["output"]
+            assert_bitwise(
+                {"rows": rows[a:b], "step": step[i], "state": pool[slot]},
+                {"rows": ref, "step": nxt[0], "state": single[0]},
+                f"split={split}, slots={slots}, sequence={i}",
+            )
+
+
 @pytest.mark.parametrize("heads", HEADS[:2], ids=lambda h: f"fprop-bf16-h{h[0]}x{h[1]}")
 @pytest.mark.parametrize("pieces", [[64, 128, 9], [192, 64], [37, 100, 64, 70], [5, 3, 9, 300]])
 def test_prefill_in_pieces_and_multi_token_spans(gdn_device, heads, pieces):
@@ -680,7 +700,7 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
         graph.reset()
 
 
-@pytest.mark.gpu_exclusive
+@pytest.mark.gpu_exclusive(own_device=True)
 @pytest.mark.xdist_group("warm_stress")
 @pytest.mark.parametrize("kernel_kind", ["decode_step", "span_commit", "prefill_bt64"])
 def test_warm_stress_stage_handback(gdn_device, kernel_kind):

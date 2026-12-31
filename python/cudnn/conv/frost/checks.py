@@ -117,13 +117,13 @@ def _check_fp32_conv_and_epilogue(owner: str, analysis, conv_output_port: str) -
 def _check_epilogue_op(owner: str, epilogue: str, epilogue_attrs, *, binary: bool = False) -> None:
     """Validate epilogue mode and attributes after the CuTeDSL version gate."""
     from cutlass.testing import CantImplementError
-    from .templates.epilogue import get_backward_epilogue_op, get_epilogue_op
+    from .templates.epilogue import get_backward_epilogue_op, get_unary_epilogue_op
 
     try:
         if binary:
             get_backward_epilogue_op(epilogue, epilogue_attrs)
         else:
-            get_epilogue_op(epilogue, epilogue_attrs)
+            get_unary_epilogue_op(epilogue, epilogue_attrs)
     except (CantImplementError, KeyError) as exc:
         raise NotImplementedError(f"{owner}: {exc}") from exc
 

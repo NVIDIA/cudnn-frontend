@@ -222,7 +222,7 @@ def test_thd_chunk_uses_sequence_count_not_storage_batch(monkeypatch, kind, dtyp
 def test_dense_group_preserves_qualified_subgroup_path(monkeypatch, kind, dtype, single_dq):
     monkeypatch.setattr(shared, "DQ_SINGLE_LAUNCH", single_dq)
     api, facts, spec = _api(monkeypatch, kind, b=1, h=65536, hk=1, dtype=dtype)
-    accepted = kind in ("sm100-half", "sm103-half") and dtype == torch.bfloat16 and single_dq
+    accepted = kind in ("sm100-half", "sm103-half", "sm107-half") and dtype == torch.bfloat16 and single_dq
     reason = engines.mismatch(spec.capabilities, facts)
     if accepted:
         assert reason is None, reason

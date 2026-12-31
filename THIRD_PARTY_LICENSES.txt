@@ -410,6 +410,41 @@ The routing, permutation, grouped GEMMs, schedules, quantized epilogues and nume
 specifications come from flashinfer/fused_moe/batch_invariant/ and flashinfer/gemm/batch_invariant/.
 The cuDNN Frontend port uses its own kernel compilation and quantization APIs. The
 models and cases in test/python/moe/cutedsl/lean/ come from flashinfer/batch_invariant/lean/.
+The prequantized FP8 and FP4 checkpoint handling in
+python/cudnn/moe/batch_invariant/{_checkpoint.py,_checkpoint_layout.py} and its tests
+adapt flashinfer/fused_moe/batch_invariant/weight_layout.py from FlashInfer at commit
+43e1d31e9650213fd09fb8d575ef75a229cbeb66 under Apache-2.0.
+
+The MegaMoE training export at f77324213cccb2c69697743e4ae3e860d1638075
+includes FlashInfer batch-invariant arithmetic under
+python/cudnn/moe_ep/_megamoe_backend/cutedsl_src/helpers/bi_arithmetic/.
+The following modules retain the FlashInfer team copyright (2026) and
+Apache-2.0 license: activation.py, mxfp4_device.py, mxfp4_spec.py,
+mxfp8_device.py, mxfp8_spec.py, wire_device.py and wire_spec.py.
+
+The mxfp4_bf16 (W4A16) routed expert FFN in python/cudnn/moe/batch_invariant/
+adapts Apache-2.0 sources from FlashInfer at commit 578472bf43782d7a7fabd153d2af579192456d90.
+The packed weight preparation, grouped GEMM and numerical specification derive from
+flashinfer/fused_moe/batch_invariant/{api_w4a16.py,blocks/swap_w4a16.py,spec_w4a16.py}.
+The W4A16 Lean model and cases in test/python/moe/cutedsl/lean/RoutedMoE/ adapt
+flashinfer/batch_invariant/lean/BIKernels/{MoEW4a16.lean,MoEW4a16Cases.lean}.
+
+The MegaMoE snapshot in python/cudnn/moe_ep/_megamoe_backend/cutedsl_src/
+includes FlashInfer contributions via cutedsl_megamoe (see VENDOR.md in that
+directory for the revision). The files with FlashInfer copyright notices
+in helpers/bi_arithmetic/ and the decoder in
+kernel_src/blackwell/inference/w4a16/decoder_nvfp4.py retain Apache-2.0.
+The files epilogue.py, mainloop.py, megamoe_kernel.py, tmem_epilogue.py
+and token_comm.py in that W4A16 directory and the workspace layout in
+_deps/pre_unification/common/workspace.py retain BSD-3-Clause (entry 3).
+Copyright (c) 2026 FlashInfer contributors.
+
+The LLVM IR transformation in the same MegaMoE snapshot's
+helpers/nccl_device_bitcode.py adapts FlashInfer's
+flashinfer/moe_ep/kernel_src/sm90/pull_style_cutedsl_megakernel/shim/nccl_bitcode.py
+at https://github.com/flashinfer-ai/flashinfer/commit/fa9dde96e0ecf668d2222c8f7765744ac184728e.
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+This transformation retains BSD-3-Clause (entry 3).
 
 The batch-invariant recurrent Kimi Delta Attention (class kda.bf16.c16) in
 python/cudnn/linear_attention/batch_invariant/kda/ adapts sources from FlashInfer at
@@ -478,6 +513,19 @@ with symbolic fake tensors, orders cross-stream pool initialization via
 cudnn.frost.init_order, fixes the divergent TMEM subset barrier and pipeline tail wait,
 and adds Rule 11 consume_then_arrive stage-release ordering.
 
+The batch-invariant sparse MLA operator in python/cudnn/sparse_mla/ and its
+tests and Lean model in test/python/sparse_mla/ adapt Apache-2.0 sources
+from FlashInfer at commit f7ed40bf77396f5078a8f4c43695a5afb4698c74.
+These include the two-CTA kernel, compiler interface and reference digests
+from flashinfer/batch_invariant/mla/ and the sparse MLA proofs and cases
+from flashinfer/batch_invariant/lean/. The CuTe DSL 4.9 schedule adapts
+the work queue and tasks from the same revision of
+flashinfer/attention/prims_ts/variants/mla_decode/kernel/throughput_2cta/.
+The frontend adds its own Torch entry point and compiler gates,
+binds a scalar sink and read-only aliases
+for the unused cache source, and adapts the scheduler to the CuTe DSL
+divisor interface. The Lean build and axiom checker follow the GDN port.
+
 FlashInfer's NOTICE:
 
     FlashInfer
@@ -531,3 +579,78 @@ The port contains no code from Mixture-of-Kittens' ThunderKittens dependency.
 Copyright 2026 Cursor Research
 
 License: Apache License 2.0 (same text as this repository's LICENSE.txt)
+
+-------------------------------------------------------------------------------
+15. cuLA (inclusionAI/cuLA)
+    https://github.com/inclusionAI/cuLA/tree/8ceeabdedbac76700c339a80e51b7ad9eb40cc3f
+
+The host helpers _layout.py, _metadata.py, _planner.py, _routing.py and
+_windows.py under python/cudnn/csa/selection_cp/ adapt cuLA's packed THD
+layouts, row redistribution and causal selection windows. The training
+example in benchmark/csa/selection_cp_training.py adapts the upstream
+benchmarks/bench_full_csa_cp.py example.
+
+Copyright 2025-2026 Ant Group Co., Ltd.
+
+License: Apache License 2.0 (same text as this repository's LICENSE.txt)
+
+-------------------------------------------------------------------------------
+16. ASpec (inclusionAI/ASpec)
+    https://github.com/inclusionAI/ASpec
+
+The virtual-row GQA backward layout helpers and backward kernel folding paths in
+the following Flex Attention files adapt ASpec's CuTe DSL GQA backward
+implementation under aspec/kernels/cutedsl/cudnn_gqa/, pinned to commit
+80a780b6b47682abf69cbed4f23db1193ee322c9:
+
+- python/cudnn/flex_attention/kernels/common/pack_gqa.py (from helpers.py)
+- python/cudnn/flex_attention/kernels/common/backward_preprocess.py (from preprocess.py)
+- python/cudnn/flex_attention/kernels/common/backward_postprocess.py (from postprocess.py)
+- python/cudnn/flex_attention/kernels/sm100/bwd/backward.py (from backward.py)
+- python/cudnn/flex_attention/kernels/sm90/bwd/backward.py (from backward_sm90.py)
+
+Those files retain their pre-existing BSD-3-Clause notices and the upstream
+ASpec attribution ('ASpec modifications Copyright (c) 2026 Ant Group Co., Ltd.')
+in their file headers. The cuDNN Frontend port generalizes the fixed group size
+(GROUP = 4) to arbitrary power-of-two group sizes dividing tile_m and integrates
+virtual-row folding directly into MaskPlan and FlexAttentionBwd.
+
+Copyright (c) 2026 Ant Group Co., Ltd.
+
+License: Apache License 2.0 (same text as this repository's LICENSE.txt);
+pre-existing kernel code retains BSD-3-Clause terms (see entry 2).
+
+-------------------------------------------------------------------------------
+17. NVIDIA TensorRT-LLM Blackwell CuTeDSL MegaMoE
+
+Source: https://github.com/NVIDIA/TensorRT-LLM/tree/50251c23a58de21e6a7a853007eb8ffb8255a060/tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe
+Port location: python/cudnn/moe_ep/_trt_blackwell
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+Files marked Apache-2.0 use the Apache License 2.0 in LICENSE.txt. Files
+marked BSD-3-Clause use the following terms.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* Neither the name of the copyright holder nor the names of its
+  contributors may be used to endorse or promote products derived from
+  this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE, ARISING FROM, OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

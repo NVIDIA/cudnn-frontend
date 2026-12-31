@@ -37,8 +37,6 @@ def _gap(kind, d):
         return "packed THD on SM90: sdpa_bwd_sm90 serves dense graphs only"
     if kind == "thd" and _SM == 107:
         return "packed THD on SM107: the deterministic FROST rows at D128 / D256 serve dense graphs only"
-    if kind == "thd" and _SM // 10 == 12:
-        return "packed THD on SM12x: no deterministic backward plan from the backend or the SM120 rows (GitHub #3659)"
     return None
 
 
@@ -266,12 +264,10 @@ def test_pass_declines_tokens_past_int32():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("bad", ["short_dsink", "sink_in_workspace", "dq_in_pass_scratch", "dsink_on_dq"])
+@pytest.mark.parametrize("bad", ["short_dsink", "sink_in_workspace", "dq_in_pass_scratch", "dsink_on_dq", "dsink_on_dk", "dsink_on_dv"])
 def test_composite_refuses_bad_sink_binding_before_writing(bad):
     """The pass's binding is checked against the whole caller workspace, and dQ / dK / dV against the pass's scratch and
     dSink, before the row's chain writes a gradient."""
-    if bad == "dsink_on_dq" and _SM // 10 == 12:
-        pytest.skip("SM12x rows compute dSink in their own chain, whose binder does not check it against dQ (GitHub #3725)")
     case = _Case("dense", 128, torch.bfloat16)
     g, p, vp, plans = _frost_plans(case)
     for i in plans:
@@ -288,8 +284,8 @@ def test_composite_refuses_bad_sink_binding_before_writing(bad):
         dsink = torch.full((1, H_Q, 1, 1), 7.0, device="cuda")
         if bad == "short_dsink":
             dsink = torch.full((H_Q // 2,), 7.0, device="cuda")
-        elif bad == "dsink_on_dq":
-            dsink = canary["dq"].view(-1)[: 2 * H_Q].view(torch.float32).view(1, H_Q, 1, 1)
+        elif bad.startswith("dsink_on_"):
+            dsink = canary[bad.removeprefix("dsink_on_")].view(-1)[: 2 * H_Q].view(torch.float32).view(1, H_Q, 1, 1)
         elif bad == "sink_in_workspace":
             sink = ws[: 4 * H_Q].view(torch.float32).view(1, H_Q, 1, 1)
             sink.copy_(case.sink.view(1, H_Q, 1, 1))
@@ -388,23 +384,26 @@ def test_dsink_on_a_packed_thd_dk_token_is_refused():
 
 @pytest.mark.L0
 def test_dsink_in_the_padding_of_dq_is_served():
-    """dSink's heads in the row padding of a padded dQ share dQ's span but no address (Rule S5): every shared-pass row that
+    """dSink's heads in the row padding of a padded dQ share dQ's span but no address (Rule S5): every backward row that
     takes this layout serves it, with the dQ and dSink bytes of separate buffers."""
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS
 
     if _SM // 10 == 8:
         pytest.skip("SM80 / SM89 rows require a contiguous dSink")
-    if _SM // 10 == 12:
-        pytest.skip("SM12x rows compute dSink in their own chain, which takes a contiguous dSink (GitHub #3725)")
     if _SM == 107:
-        pytest.skip("SM107 rows take compact BSHD gradients only; the D256 rows admit a padded dQ and refuse it at build (GitHub #3735)")
+        pytest.skip(
+            "SM107 native rows take compact BSHD gradients only; sdpa_bwd_sm107_d256_envelope admits D128 padded dQ via dense_flex, unverified on GR100"
+        )
     case = _Case("dense", 128, torch.bfloat16)
-    pitch = case.d + 8
-    stride = pitch * case.dtype.itemsize // 4  # one FP32 per padded dQ row: head h lands in row h's padding
+    # SM12x writes contiguous dSink in the first gap. Shared-pass rows place one head in each gap.
+    contiguous = _SM // 10 == 12
+    pitch = case.d + (2 * H_Q if contiguous else 8)
+    stride = 1 if contiguous else pitch * case.dtype.itemsize // 4
     g, p, vp, plans = _frost_plans(case, dq_pitch=pitch, dsink_head_stride=stride)
-    pass_rows = {spec.name for spec in ENGINE_SPECS if spec.capabilities.dsink_pass}
-    plans = [i for i in plans if g.get_plan_name_at_index(i).split("[")[0] in pass_rows]
-    assert plans, f"SM{_SM} D{case.d}: no shared-pass FROST plan serves a padded dQ with a strided dSink"
+    if not contiguous:
+        pass_rows = {spec.name for spec in ENGINE_SPECS if spec.capabilities.dsink_pass}
+        plans = [i for i in plans if g.get_plan_name_at_index(i).split("[")[0] in pass_rows]
+        assert plans, f"SM{_SM} D{case.d}: no shared-pass FROST plan serves a padded dQ with a strided dSink"
     for i in plans:
         g.select_plan(i)
         g.build_plans()
@@ -421,9 +420,52 @@ def test_dsink_in_the_padding_of_dq_is_served():
             pack.update({p[n]: torch.empty(case.rows, H_KV, case.d, dtype=case.dtype, device="cuda") for n in ("dk", "dv")})
             g.execute(pack, ws)
             torch.cuda.synchronize()
-            return dq.contiguous().view(torch.int16), dsink.reshape(H_Q).contiguous().view(torch.int32)
+            assert torch.isfinite(dq).all() and torch.isfinite(dsink).all()
+            return tuple(pack[p[n]].reshape(-1).contiguous().view(torch.uint8) for n in ("dq", "dk", "dv", "dsink"))
 
         alone, shared = run(False), run(True)
         name = g.get_plan_name_at_index(i)
-        assert torch.equal(alone[0], shared[0]), f"{name}: dQ bytes changed with dSink in its padding"
-        assert torch.equal(alone[1], shared[1]), f"{name}: dSink bytes changed in dQ's padding"
+        for port, expected, actual in zip(("dq", "dk", "dv", "dsink"), alone, shared):
+            assert torch.equal(expected, actual), f"{name}: {port} bytes changed with dSink in dQ padding"
+
+
+@pytest.mark.L0
+def test_backend_deterministic_dsink_repeats_or_is_declined():
+    """Before cuDNN 9.30.0 the backend reduces dSink in hardware order, so the node declines a deterministic dSink and
+    only FROST plans remain; from 9.30.0 every backend plan that builds repeats dSink bitwise."""
+    case = _Case("dense", 128, torch.bfloat16)
+    try:
+        g, p, vp = case.graph()
+    except cudnn.cudnnGraphNotSupportedError:
+        pytest.skip(f"SM{_SM}: no plan for a deterministic sink backward")
+    backend = [i for i in range(len(g.plans)) if not is_python_engine(g.plans[i].engine_id)]
+    if cudnn.backend_version() < 93000:
+        assert not backend, [g.get_plan_name_at_index(i) for i in backend]
+        return
+    built, unrepeatable = 0, []
+    for i in backend:
+        g.select_plan(i)
+        try:
+            g.check_support()
+            g.build_plans()
+        except cudnn.cudnnGraphNotSupportedError:
+            continue
+        built += 1
+        label = f"SM{_SM} {g.get_plan_name_at_index(i)}"
+        first = snapshot(case.run(g, p, vp))
+        dsinks = []
+
+        def grads():
+            out = case.run(g, p, vp)
+            dsinks.append(snapshot({"dsink": out["dsink"]}))
+            return {n: out[n] for n in ("dq", "dk", "dv")}
+
+        assert_bitwise(assert_replays(grads, repeats=8), {n: first[n] for n in ("dq", "dk", "dv")}, label)
+        try:
+            for dsink in dsinks:
+                assert_bitwise(dsink, {"dsink": first["dsink"]}, label)
+        except AssertionError as error:
+            unrepeatable.append(str(error))
+    assert not unrepeatable, unrepeatable
+    if not built:
+        pytest.skip(f"SM{_SM}: the backend builds no deterministic sink backward plan")

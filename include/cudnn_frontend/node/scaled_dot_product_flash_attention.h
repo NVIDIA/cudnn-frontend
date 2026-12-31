@@ -1222,6 +1222,9 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
     // sequence length). Set at expand time when eligible.
     mutable bool use_sm90_ordered_dq_deterministic = false;
     mutable bool is_d256_on_blackwell              = false;  // Will be edited in pre_validate_node()
+    // The caller's is_deterministic_algorithm, or true where only a deterministic plan exists (d256 on Blackwell).
+    // Kept apart from the attribute so a second validate() still sees what the caller asked for.
+    mutable bool deterministic_effective = false;  // Will be edited in pre_validate_node()
     // Head dims in (256, 512] on Blackwell. This band has NO cuDNN backend
     // plan -- it is served only by the frontend-only FROST engine
     // (sdpa_bwd_sm100), which is opt-in. Recorded so override_heuristics_query()
@@ -1378,6 +1381,16 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
             "9.26.0 to 9.29.x for every sequence whose ragged offset is nonzero. Upgrade to cuDNN 9.30.0, declare Stats ragged, or "
             "omit dSink_token and reduce dSink = -sum(exp(sink - Stats) * rowsum(O * dO)) over the valid tokens.");
 
+        deterministic_effective = attributes.is_deterministic_algorithm;
+
+        // Before cuDNN 9.30.0 the backend's dSink reduction adds in hardware order under every engine, so a
+        // deterministic request with a dSink output would repeat dQ/dK/dV but not dSink.
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            has_dsink && attributes.is_deterministic_algorithm && detail::get_backend_version() < 93000,
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "Deterministic SDPA backward with a dSink_token output requires cuDNN 9.30.0 or newer: older versions "
+            "reduce dSink in a nondeterministic order. Upgrade cuDNN or omit dSink_token.");
+
         CHECK_CUDNN_FRONTEND_ERROR(context.populate_sm_version_from_device());
         int32_t const sm_version = context.get_sm_version();
         int32_t const prop_major = sm_version / 10;
@@ -1407,8 +1420,8 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
                                         error_code_t::GRAPH_NOT_SUPPORTED,
                                         "Num hidden_dim d_v should be equal to 128 if d_qk is 192");
             } else if (detail::get_backend_version() >= 92300 && d_qk == 256 && d_v == 256) {
-                is_d256_on_blackwell = true;
-                attributes.is_deterministic_algorithm = true;
+                is_d256_on_blackwell    = true;
+                deterministic_effective = true;
             } else {
                 // Head dims in (256, 512] on BOTH sides are served by the
                 // frontend-only FROST SM100 backward engine (sdpa_bwd_sm100),
@@ -1544,7 +1557,7 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
                                        "Dropout probability cannot be 1 as corresponding scale wont be well formed.");
 
         // validate options for deterministic algorithm
-        if(attributes.is_deterministic_algorithm && (prop_major == 10)) {
+        if(deterministic_effective && (prop_major == 10)) {
             RETURN_CUDNN_FRONTEND_ERROR_IF( (detail::get_backend_version() < 91800),
                                         error_code_t::GRAPH_NOT_SUPPORTED,
                                         "Deterministic algorithm is not supported on blackwell architecture with cudnn version below 9.18.0");
@@ -1558,7 +1571,7 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
         }
 
         if (detail::get_backend_version() >= 91801) {
-            RETURN_CUDNN_FRONTEND_ERROR_IF(is_ragged && (8 == prop_major || 12 == prop_major) && attributes.is_deterministic_algorithm,
+            RETURN_CUDNN_FRONTEND_ERROR_IF(is_ragged && (8 == prop_major || 12 == prop_major) && deterministic_effective,
                                         error_code_t::GRAPH_NOT_SUPPORTED,
                                         "Deterministic algorithm is not supported for bprop thd on SM8X and SM12X GPUs");
 
@@ -1820,7 +1833,7 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
         // allocate) request the linear-workspace deterministic path. The
         // dense-layout formula below is a lower bound for ragged layouts,
         // so opting in is conservative there.
-        if (attributes.is_deterministic_algorithm && (prop_major == 9) && (detail::get_backend_version() >= 92500) &&
+        if (deterministic_effective && (prop_major == 9) && (detail::get_backend_version() >= 92500) &&
             !attributes.outputs[output_names::dBias]) {
             bool user_opted_in                           = false;
             const char* env_dp_workspace_limit_char_sm90 = get_environment("CUDNN_FRONTEND_ATTN_DP_WORKSPACE_LIMIT");
@@ -1844,7 +1857,7 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
         //  - the user force requests deterministic algorithm on hopper and the
         //    ordered-dQ route is not taken
         if (attributes.outputs[output_names::dBias] ||
-            (attributes.is_deterministic_algorithm && !use_sm90_ordered_dq_deterministic)) {
+            (deterministic_effective && !use_sm90_ordered_dq_deterministic)) {
             use_dp_workspace = true;
         }
 

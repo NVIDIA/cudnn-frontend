@@ -32,6 +32,7 @@ class TestD512Fp8Backward:
     test_graph_numerics = staticmethod(d512_checks.test_graph_numerics)
     test_replay_batch_and_golden = staticmethod(d512_checks.test_replay_batch_and_golden)
     test_default_planning_serves_large_head = staticmethod(d512_checks.test_default_planning_serves_large_head)
+    test_non_reciprocal_s_scales = staticmethod(d512_checks.test_non_reciprocal_s_scales)
 
     @pytest.mark.gpu_exclusive
     @pytest.mark.xdist_group("gpu_exclusive")

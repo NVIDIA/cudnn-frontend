@@ -15,7 +15,7 @@ import torch
 from cudnn.linear_attention.frost.kernel.kda_chain_backward_f16 import head_wave_items
 from linear_attention.test_la import frost_la_unavailable
 
-pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
+pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive(own_device=True), pytest.mark.xdist_group(name="gpu_exclusive")]
 
 
 @cute.jit

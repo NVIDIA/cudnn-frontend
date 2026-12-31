@@ -263,10 +263,9 @@ def main() -> int:
     configs = parse_tile_configs(args.configs)
     from cudnn.conv.frost.templates.sm100_conv_wgrad import check_config
 
-    out_dtype = frost_output_dtype(args.dtype)
     for name in configs:
         try:
-            check_config(by_name(name), out_dtype)
+            check_config(by_name(name))
         except ValueError as exc:
             raise SystemExit(f"{name}: {exc}") from exc
 

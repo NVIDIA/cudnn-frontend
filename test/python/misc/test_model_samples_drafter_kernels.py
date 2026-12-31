@@ -25,8 +25,8 @@ table is an entry's.
 
 The stand-ins run their entry's rule on the CPU.  No GPU, no weights, no checkpoint.
 
-Behind them, the kernel rows that take or form one scale per row, which the two checked stacks serve on compute capability
-10.0 -- the norm pair in front of the first multiply, the five multiplies with a scale per weight row and per row of
+Behind them, the kernel rows that take or form one scale per row, which the two checked stacks serve on the GPU classes
+the rows name -- the norm pair in front of the first multiply, the five multiplies with a scale per weight row and per row of
 the step, the two norm + quantise calls and the gate:
 
 * The twins of the three row-scaled entries and the judge of their bands (``norm_row_fp8``, ``gate_row_fp8``): the per-row
@@ -34,7 +34,8 @@ the step, the two norm + quantise calls and the gate:
   the judge, each planted and seen to fail with its own count.
 * The adapters over stand-in entries that compute the entries' functions on the CPU: the row's form as the entry's own
   constructor arguments, the operands of every call (the two scale vectors of the multiply among them), buffers of the
-  call's own, the claim, the first use and the compile stage of the drafter's two plans, and every decline.  One pass
+  call's own, the claim, the first use and the compile stage of the drafter's two plans, and every decline -- among them
+  the compiler an entry asks for on compute capability 10.7, which is the installation's.  One pass
   of the drafter through a plan's blocks is then judged block by block through the tap of a run's checks.
 * The kernel check of a pass whose first pass has more rows than the plan of one row per sequence: the facts of the
   first pass at its own row count, and the launches that fail it.
@@ -477,11 +478,13 @@ def _on_chains(model):
     return {block: [replace(next(row for row in rows if "reference" in row.stacks), stack=configs.EVERY)] for block, rows in model.provider_table.items()}
 
 
-def _session(monkeypatch, calls, drafted=3, new=12, prompt=4, defect="", entries=("draft.activation_quantize",), page=None):
+def _session(monkeypatch, calls, drafted=3, new=12, prompt=4, defect="", entries=("draft.activation_quantize",), page=None, ends=None):
     """A plain session and a session with a drafter on its weights -- the stack ``native`` on the CPU, the tiny geometry,
     the model's blocks on their chains and the blocks ``entries`` of the drafter on the stand-in entry -- both loaded;
     the prompt; the plain run's new tokens.  ``page``: the attention preparation of the drafter's plans asks for a cache
-    in pages of that many positions, as the adapter of a kernel that writes a pool does."""
+    in pages of that many positions, as the adapter of a kernel that writes a pool does.  ``ends``: the end tokens of
+    the text side, and both sessions are told to keep them out of the token choice, as the program tells the sessions
+    of a run that forces its count of new tokens."""
     import cudnn
 
     from model_samples import Session, TextIO
@@ -497,6 +500,9 @@ def _session(monkeypatch, calls, drafted=3, new=12, prompt=4, defect="", entries
     drafter.provider_table = _served_table(drafter, entries)
     text = TextIO.synthetic(model.geometry.vocab)
     common = dict(sequences=1, stack="native", device="cpu", capacity=prompt + new + drafted)
+    if ends is not None:
+        text.eos_ids = tuple(int(i) for i in ends)
+        common["end_tokens_out"] = True
     plain = Session(model, text, **common)
     session = Session(model, text, share=plain, draft_tokens=drafted, drafter=drafter, **common)
     if page is not None:
@@ -946,6 +952,54 @@ def test_the_kernel_check_lists_the_window_behind_a_token_choice_on_an_entry(mon
     assert [kernel.relation for kernel in on_chain[53].kernels] == ["fallback"] and on_chain[53].kernels == on_chain[17].kernels
 
 
+def test_a_session_that_keeps_the_end_tokens_out_states_no_launch_in_front_of_its_drafters_token_choice(monkeypatch):
+    """A run that forces its count of new tokens keeps the end tokens out of the model's token choice and leaves its
+    drafter's proposals alone: nothing is launched between the drafter's head and its token choice.  So the sites a
+    session's traced pass is held against are the same for a session that was not told, for one that was told and whose
+    drafter's list holds an end token, and for one whose list holds none -- a token choice on an entry declares its
+    exact kernel alone, and in the last pass the window behind it -- and the drafter's token choice of every one of
+    them is handed the very tensor its head returned."""
+    from model_samples import census
+
+    entries = ("draft.activation_quantize", "draft.token_choice")
+
+    def traced_passes(ends):
+        _, session, prompts, stream = _session(monkeypatch, [], entries=entries, ends=ends)
+        head, choice = [], []
+
+        def tap(name, index, block, operands):
+            out = block(*operands)
+            if name == "draft.head":
+                head.append(out)
+            elif name == "draft.token_choice":
+                choice.append(operands[0])
+            return out
+
+        session.draft_tap = tap
+        _loop(session, prompts, stream)
+        session.draft_tap = None
+        assert len(head) == len(choice) > 0 and all(a is b for a, b in zip(head, choice)), "the token choice reads the head's own logits"
+        session.trace(2, records=True)  # on the CPU nothing is observed: what the pass would be held against is kept
+        assert session.traced is not None and session.traced.missing
+        count = session.draft_tokens * session.drafter.calls_per_pass()
+        assert session.traced.sites[count:] == census.expected(session.plan, session.model)
+        return session, session.traced.sites[:count]
+
+    untold, bare = traced_passes(None)
+    assert untold.end_tokens_out is False and untold.kept_out is None
+    listed = untold.draft_weights.head_ids.tolist()
+    inside, outside = listed[0], next(index for index in range(untold.model.geometry.vocab) if index not in set(listed))
+    assert bare == census.passes(untold.draft_plan, untold.drafter, 3, first=untold.draft_first_plan)
+    choice = [index for index, site in enumerate(bare) if site.block == "draft.token_choice"]
+    assert choice == [17, 35, 53]
+    assert [[kernel.relation for kernel in bare[index].kernels] for index in choice] == [["exact"], ["exact"], ["exact", "host"]], "the window alone"
+
+    for end in (inside, outside):
+        told, sites = traced_passes((end,))
+        assert told.end_tokens_out is True and told.kept_out is not None, "the model's token choice keeps the end token out"
+        assert sites == bare, "and the drafter's sites are those of a session that keeps nothing out"
+
+
 def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):
     """The two sentences of ``run.py --draft-tokens N`` about its drafter.  The first line of a run on a checked stack says
     that the drafter runs on the rows of its own table -- the plan, printed below it, decides them -- and the last line of
@@ -1014,7 +1068,7 @@ def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):
 
 
 # =================================================================================================
-# the kernel rows that take or form one scale per row (compute capability 10.0)
+# the kernel rows that take or form one scale per row (on the stated facts of compute capability 10.0)
 # =================================================================================================
 def _bytes(t) -> bytes:
     return t.contiguous().view(torch.uint8).numpy().tobytes()
@@ -1373,6 +1427,40 @@ def test_the_judge_of_a_row_scaled_entry_and_every_way_a_call_fails_it():
         tie_out.BlockTap._judge(tie_out.BlockStats("gate_row_fp8"), (of_nearest, one), (of_nearest, one), [], [], 0, SimpleNamespace())
 
 
+@pytest.mark.parametrize("band", ["norm_row_fp8", "gate_row_fp8"])
+def test_row_scales_of_other_rows_than_the_twins_fail_their_block(band):
+    """The judge of a row-scaled entry holds a call to one scale per row of its twin.  A call of ONE row that hands scales of
+    no row is compared with nothing -- no scale, and under no scale no code --, and one that hands the scales of two
+    rows is held to codes its twin never made: each fails its block, read from the block line of a run.  The same
+    call with its one scale holds, whichever shape the scale has."""
+    from model_samples import tie_out
+    from model_samples.providers import torch_ref
+
+    nearest = torch.tensor([[448.0, 1.0546875, 0.5]], dtype=BF16)  # ONE row, at scale 1
+    other = torch.tensor([[448.0, 1.0703125, 0.5]], dtype=BF16)
+    margin = torch.tensor([[float("inf"), 50.0, float("inf")]], dtype=torch.float64)
+    limit = {"limit": torch.tensor([[0.0, 60.0, 0.0]], dtype=torch.float64)} if band == "gate_row_fp8" else {}
+    twin = SimpleNamespace(bracket=(nearest, other, margin), outputs=("codes", "scales"), **limit)
+    one = torch.ones(1, dtype=torch.float32)
+    codes = torch_ref.fp8_row_codes(nearest, one)
+
+    def judged(scales):
+        stats = tie_out.BlockStats(band)
+        stats.calls = 1
+        tie_out.BlockTap._judge(stats, (codes, scales), (codes, one), [], [], 0, twin)
+        held, _, lines = tie_out._block_lines(SimpleNamespace(calls=1, stats={"a block": stats}), "fp64")
+        return stats, held, lines[1]
+
+    for what, scales in (("of no row", one[:0]), ("of two rows", torch.ones(2))):
+        stats, held, line = judged(scales)
+        assert not stats.ok and not held and line.endswith(f"[band: {band}]  FAIL"), (what, line)
+        assert (stats.outside, stats.blocks, stats.total_bytes) == (1, 0, 0), (what, line)
+    for what, scales in (("the twin's", one), ("the twin's, as a column", one.reshape(1, 1))):
+        stats, held, line = judged(scales)
+        assert stats.ok and held and line.endswith(f"[band: {band}]  PASS"), (what, line)
+        assert (stats.outside, stats.blocks, stats.blocks_equal, stats.total_bytes, stats.equal_bytes) == (0, 1, 1, 3, 3), (what, line)
+
+
 # ------------------------------------------------------------------------------------------------- the adapters
 def test_the_band_of_the_drafters_multiply_judges_every_row_as_a_call_of_its_own():
     """The drafter's multiply reads a scale per row of the step, so each of its rows is judged at its own size
@@ -1584,6 +1672,105 @@ def test_the_drafters_kernel_rows_over_stand_in_entries(monkeypatch):
         fe.AttentionGateRowQuantDecodeBlock(plan.rows["draft.gate_quantize"], drafter, plan.facts, {"device": "cpu"}).check_support(1, 4)
     # the merge rule is not asked of a per-channel-row row: it reads the scale of every weight row
     fe.Fp8ProjectionDecodeBlock(plan.rows["draft.projection"], drafter, plan.facts, {"device": "cpu", "merge_rule": "per_row"}).check_support(1, 1)
+
+
+def test_a_compiler_the_entry_declines_on_compute_capability_10_7_is_the_installations(monkeypatch):
+    """The entries of the norm pair, of the gate and of the multiply ask one thing more of the installation on compute
+    capability 10.7 than on the other classes they serve: a CuTe DSL whose compiler is CUDA 13.4 or later (their pages).
+    Their adapters ask the same question.  So a typed decline of the entry's build is the installation's there: at the
+    first use, while the run is planned, the entry's own sentence -- a SKIP -- and at load, behind the plan, an error
+    that says whose the decline is.  With that compiler, or on a class either flavour of the CuTe DSL serves, the same
+    decline is no answer about the installation an adapter can name: an ERROR about what the adapter built.  A CuTe DSL
+    that does not say which compiler it bound is not unmet by that for the multiply, whose entry declines nothing on a
+    value it could not read.
+
+    Each adapter is built on its row, on the stated facts of a class, without a plan: the question is the adapter's, and
+    it is asked whichever classes the row names."""
+    import cudnn.frost
+
+    pytest.importorskip("cutlass", reason="the CuTe DSL is not installed: this case states the compiler a CuTe DSL bound on the DSL's own module")
+    import cutlass.base_dsl.version_info as dsl_version
+
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import fe
+
+    entries = _stand_ins(monkeypatch)
+    drafter, _ = _drafter()
+    decline, recorded = [""], _StandIn.compile
+
+    def build(self, rows=None):  # the entry's build: recorded as the stand-in records it, then the entry's typed decline
+        recorded(self, rows)
+        if decline[0]:
+            raise NotImplementedError(decline[0])
+
+    monkeypatch.setattr(_StandIn, "compile", build)
+    monkeypatch.setattr(cudnn.frost, "cutedsl_runtime_available", lambda cc=None: True)  # the part's target is there on every class
+    table = drafter.provider_table
+    adapters = (
+        ("draft.pre_fc_norm", fe.NormPairQuantDecodeBlock, "cudnn.NormPairQuantDecode", "pair", "the norm pair + quantize decode step"),
+        (
+            "draft.gate_quantize",
+            fe.AttentionGateRowQuantDecodeBlock,
+            "cudnn.AttentionGateRowQuantDecode",
+            "gate",
+            "the attention gate + row quantize decode step",
+        ),
+        ("draft.projection", fe.Fp8ProjectionDecodeBlock, "cudnn.Fp8ProjectionDecode", "multiply", "the FP8 projection decode kernel"),
+    )
+    cases = (  # (compute capability, SMs, the compiler the CuTe DSL bound, whether the adapter can name an unmet requirement)
+        ((10, 7), 212, (12, 9), True),
+        ((10, 7), 212, (13, 3), True),
+        ((10, 7), 212, (13, 4), False),
+        ((10, 7), 212, (14, 0), False),
+        ((10, 0), 148, (12, 9), False),  # either flavour serves 10.0 and 10.3: there the flavour explains nothing
+        ((10, 3), 152, (12, 9), False),
+    )
+    for block, adapter, entry, stand_in, name in adapters:
+        row = table[block][0]
+        assert row.key.startswith("fe.") and not row.fallback, f"{block}: its kernel row"
+        needs = f"{name} on compute capability 10.7 requires a CuTe DSL whose compiler is CUDA 13.4 or later"
+
+        def made(cc, sms):  # the adapter of a run on a real device of that class: the claim holds, nothing is built yet
+            monkeypatch.setattr(fe, "_ENTRIES", {})
+            entries[stand_in].built = []
+            block_ = adapter(row, drafter, DeviceFacts(cc, "stated device", sms, 1 << 30, 1 << 30), {"device": "cpu"})
+            block_.check_support(1, 1)
+            return block_
+
+        for cc, sms, compiler, unmet in cases:
+            monkeypatch.setattr(dsl_version, "CUDA_VERSION", SimpleNamespace(major=compiler[0], minor=compiler[1]))
+            # while the run is planned: the entry's own sentence where the adapter can name the requirement, else the adapter's
+            decline[0] = needs
+            planned = made(cc, sms)
+            with pytest.raises(NotImplementedError if unmet else ValueError) as declined:
+                planned.first_use(1, 1)
+            own = needs if unmet else f"{entry} declined the operands this adapter built for its first use: {needs}"
+            assert str(declined.value) == own, (block, cc, compiler)
+            assert [kind for built in entries[stand_in].built for kind, *_ in built.calls] == ["compile"], f"{block}: declined by the first build"
+            # behind the plan nothing skips: the same decline at load is an error of the run, and its sentence says whose it is
+            decline[0] = ""
+            loaded = made(cc, sms)
+            loaded.first_use(1, 1)
+            decline[0] = needs
+            with pytest.raises(RuntimeError) as declined:
+                loaded.compile(1, 1)
+            whose = "declines this installation at" if unmet else "declined the operands this adapter built for"
+            assert str(declined.value) == f"{entry} {whose} its first launch: {needs}", (block, cc, compiler)
+            assert type(declined.value.__cause__) is NotImplementedError and str(declined.value.__cause__) == needs, "raised from the entry's own decline"
+        decline[0] = ""
+    # a CuTe DSL that does not say which compiler it bound: the multiply's entry declines nothing by that, and its adapter's
+    # question does not raise -- a decline there is about what the adapter built
+    multiply = adapters[-1]
+    needs = "the FP8 projection decode kernel is written on cutlass.cute.experimental; the installed CuTe DSL does not export tma_load"
+    with monkeypatch.context() as installed:
+        installed.delattr(dsl_version, "CUDA_VERSION")
+        monkeypatch.setattr(fe, "_ENTRIES", {})
+        block_ = multiply[1](table[multiply[0]][0], drafter, DeviceFacts((10, 7), "stated device", 212, 1 << 30, 1 << 30), {"device": "cpu"})
+        block_.check_support(1, 1)
+        decline[0] = needs
+        with pytest.raises(ValueError) as declined:
+            block_.first_use(1, 1)
+    assert str(declined.value) == f"cudnn.Fp8ProjectionDecode declined the operands this adapter built for its first use: {needs}"
 
 
 def test_a_pass_of_the_drafter_on_its_kernel_rows_is_judged_block_by_block(monkeypatch):

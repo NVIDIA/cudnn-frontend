@@ -239,8 +239,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         :param glu_layout: Branch order for C, D and dbias. ``gate_then_up``
             keeps gate/up halves contiguous, including both output scale directions.
         :param sample_h: Optional h output (valid_m, n, 1) in D's FP8 dtype: the forward activation
-            prob * silu(beta * gate) * (beta * up), column-quantized for the FC2 weight gradient.
-            Requires dswiglu, FP8 D with E8M0 scales and SM100/103/107. Give both or neither.
+            weighted by prob if supplied, column-quantized for the FC2 weight gradient.
+            Requires FP8 D with E8M0 scales on SM100/103, or dswiglu on SM107. Give both or neither.
         :param sample_sfh_col: Column scales of h, 1-D E8M0 (valid_m * n / 32,): one scale per 32-row block
             of a column, per expert in the MMA scale-factor layout of an n x rows operand
         """
@@ -813,10 +813,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         # ---- Optional h output ----
         if self.h_desc is not None or self.sfh_col_desc is not None:
             self._value_error_if(self.h_desc is None or self.sfh_col_desc is None, "sample_h and sample_sfh_col must be given together")
-            self._value_error_if(
-                self.act_func != "dswiglu" or not self.generate_sfd,
-                "sample_h requires dswiglu and an MXFP8 D (FP8 D with E8M0 scales)",
-            )
+            self._value_error_if(self._is_rubin_kernel and self.act_func != "dswiglu", "SM107 sample_h requires dswiglu")
+            self._value_error_if(not self.generate_sfd, "sample_h requires an MXFP8 D (FP8 D with E8M0 scales)")
             self._value_error_if(n % 128 != 0, f"sample_h requires N divisible by 128, got N={n}")
             self._check_tensor_shape(self.h_desc, (tensor_m, n, 1), "h")
             self._check_tensor_stride(self.h_desc, stride=[(n, 1, tensor_m * n)], extra_error_msg="h must have n-major layout")
@@ -1607,18 +1605,23 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         check_streaming_signal_capacity(self.streaming_signal_capacity, a_tensor)
         if (h_tensor is None) != (self.h_desc is None) or (sfh_col_tensor is None) != (self.sfh_col_desc is None):
             raise ValueError("h_tensor / sfh_col_tensor presence must match sample_h / sample_sfh_col at construction")
-        if h_tensor is not None:
-            self._check_h_buffers(a_tensor, c_tensor, h_tensor, sfh_col_tensor)
         if (d_col_tensor is None) != (self.d_col_desc is None):
             raise ValueError("d_col_tensor presence must match sample_d_col at construction")
-        if self.glu_layout == "gate_then_up":
-            n_weight = (
-                b_nkl(b_tensor, self.b_major)[0]
-                if b_tensor is not None
-                else self.b_shape[0] if self.weight_mode == MoEWeightMode.DISCRETE else self.b_desc.shape[0]
-            )
+        if h_tensor is not None or self.glu_layout == "gate_then_up":
+            if self.weight_mode == MoEWeightMode.DISCRETE:
+                n_weight = self.b_shape[0]
+            else:
+                if b_tensor is None:
+                    raise ValueError("b_tensor is required for dense weights")
+                n_weight = b_nkl(b_tensor, self.b_major)[0]
+            # Dynamic plans can change N. The h column scales use complete 128-column groups in both layouts.
             if n_weight % 128 or c_tensor.shape[1] % 256:
-                raise ValueError("gate_then_up dGLU requires each gate/up half to be divisible by 128; padding is not implicit")
+                feature = "h" if h_tensor is not None else "gate_then_up dGLU"
+                raise ValueError(f"{feature} requires each gate/up half to be divisible by 128; padding is not implicit")
+            if h_tensor is not None:
+                if c_tensor.shape[1] != 2 * n_weight:
+                    raise ValueError(f"h requires C width to be twice the weight N, got {c_tensor.shape[1]} and N={n_weight}")
+                self._check_h_buffers(a_tensor, c_tensor, h_tensor, sfh_col_tensor)
         current_stream = self._get_default_stream(current_stream)
 
         if a_tensor.shape[0] == 0:

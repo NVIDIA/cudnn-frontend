@@ -27,6 +27,7 @@ No GPU, no weights on disk, no profiler."""
 
 import contextlib
 import dataclasses
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -309,18 +310,23 @@ def test_the_chunks_of_a_prompt():
 
 
 # ---------------------------------------------------------------------- the step's kernel rows as rows of a pass
+@pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_kernel_rows_of_a_step_as_rows_of_a_pass():
     """How a kernel row of a pass is written from the decode step's table (``configs._step_rows``): the step's row in
-    every field but the ones a pass states for itself -- compute capability 10.0 alone, every pass, no record and no
+    every field but the ones a pass states for itself -- the GPU classes of a pass's kernel rows, each by its name
+    (``configs.PASS_KERNEL_CLASSES``: compute capability 10.0 and 10.7), every pass, no record and no
     batch-invariance gate of the step -- and no fallback row of the step.  Every row keeps its own range of rows: the
     rows of the gate / up entry stay one per token tile, a part is the row's of its tile, and behind the last tile, on
     another GPU class and in the two reference stacks it is the chain's.  A last row count other than the step's is
-    asked for by name and refused where a block has several kernel rows, as is a row left without a row count."""
+    asked for by name and refused where a block has several kernel rows, as is a row left without a row count.  One
+    row more behind the step's rows -- the last of them once more, for the row counts above its own -- is asked for
+    by name too (``beyond``), and refused where it would start inside the step's rows."""
     from model_samples.blocks import DeviceFacts, select_row
     from model_samples.qwen_dense import QwenDense, configs
 
     step, most = configs.PROVIDERS, configs.PASS_ROWS
+    named = ("cc10.0", "cc10.7")  # each class by its name: no row of a pass names cc10.x
     head = dict(first=1, tokens=(1, None))  # the head of a pass is called on one row per sequence
     asked = {
         "add_norm_quantize": dict(last=most),
@@ -339,7 +345,7 @@ def test_the_kernel_rows_of_a_step_as_rows_of_a_pass():
             # the step's row in key, stack, band, form, call sites and widths, and in whether a test of this repository runs it
             stated = {name: getattr(of_step, name) for name in ("classes", "sequences", "tokens", "rows", "serves", "measured", "batch_invariant")}
             assert dataclasses.replace(row, **stated) == of_step, block
-            assert (row.classes, row.sequences, row.tokens) == (("cc10.0",), how.get("sequences", (1, None)), how.get("tokens", (2, None))), block
+            assert (row.classes, row.sequences, row.tokens) == (named, how.get("sequences", (1, None)), how.get("tokens", (2, None))), block
             assert (row.measured, row.batch_invariant, row.fallback) == ((), (), ""), block
             assert row.rows == (max(how.get("first", 2), of_step.rows[0]), min(how.get("last") or of_step.rows[1] or most, most)), block
             assert row.serves.startswith(f"rows {row.rows[0]:,}-{row.rows[1]:,}"), block
@@ -371,7 +377,8 @@ def test_the_kernel_rows_of_a_step_as_rows_of_a_pass():
     assert selected(widest // 4, sequences=4) is tiles[-1], "the rows of a pass are its sequences x its tokens per sequence"
     assert selected(widest + 1) is chain and selected(most) is chain
     assert all(selected(8, stack=stack) is chain for stack in configs.BOTH)
-    assert all(selected(8, cc=cc) is chain for cc in ((10, 3), (10, 7), (12, 0), (8, 0)))
+    assert selected(8, cc=(10, 7)) is tiles[0] and selected(widest, cc=(10, 7)) is tiles[-1], "the other class the rows name"
+    assert all(selected(8, cc=cc) is chain for cc in ((10, 1), (10, 3), (12, 0), (8, 0)))
 
     with pytest.raises(ValueError, match=r"mlp\.gate_up.*one kernel row"):
         configs._step_rows("mlp.gate_up", last=most)
@@ -380,21 +387,235 @@ def test_the_kernel_rows_of_a_step_as_rows_of_a_pass():
     with pytest.raises(ValueError, match=r"mlp\.gate_up.*without a row count"):
         configs._step_rows("mlp.gate_up", first=tiles[0].rows[1] + 1)
 
+    # one row more behind the step's, asked for by name: the last kernel row once more, for the row counts above its own
+    *as_they_were, more = configs._step_rows("mlp.gate_up", beyond=most)
+    assert [row.rows for row in as_they_were] == [row.rows for row in tiles] and more.rows == (widest + 1, most)
+    assert more.interim and not any(row.interim for row in as_they_were), "the one row more says of itself that it stands in"
+    assert (
+        dataclasses.replace(more, rows=tiles[-1].rows, serves=tiles[-1].serves, interim=False) == tiles[-1]
+    ), "the step's last row in every other field: its form, its band"
+    assert more.serves == f"rows {widest + 1}-{most:,} of 2-{most:,}, one launch" and all(row.serves.endswith(f" of 2-{most:,}") for row in as_they_were)
+    assert [
+        dataclasses.replace(row, serves=of_step.serves) for row, of_step in zip(as_they_were, tiles)
+    ] == tiles, "the step's rows: what they serve names the whole range"
+    assert [selected(tokens) for tokens in (widest, widest + 1, most)] == [tiles[-1], chain, chain], "the table of this cell has no such row"
+    below = configs._step_rows("mlp.gate_up", beyond=widest + 1)[-1]  # the least such row: one row count
+    assert below.rows == (widest + 1, widest + 1) and below.serves == f"rows {widest + 1}-{widest + 1} of 2-{widest + 1}, one launch"
+    assert configs._step_rows("mlp.gate_up", beyond=most + 1)[-1].rows == (widest + 1, most), "no row of a pass is above the rows of a pass"
+    for wrong in (widest, 1):
+        with pytest.raises(ValueError, match=r"mlp\.gate_up: a row beyond the step's rows starts above their last row count"):
+            configs._step_rows("mlp.gate_up", beyond=wrong)
+    with pytest.raises(ValueError, match=r"add_norm_quantize: a row beyond the step's rows starts above their last row count"):
+        configs._step_rows("add_norm_quantize", keep=lambda row: False, beyond=most)
+
+
+# ---------------------------------------------------------------------- the GPU classes of the kernel rows
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_every_kernel_row_of_a_pass_names_its_gpu_classes_and_serves_each_as_the_first():
+    """The GPU classes of the kernel rows of a pass, per row and per class, on stated devices without a GPU.  Every row
+    above a chain -- 18 rows of 9 blocks -- names compute capability 10.0 and 10.7, each by its name
+    (``configs.PASS_KERNEL_CLASSES``), and no other class: a class of 10.x in between is not named.  One row names
+    fewer: the first of the linear-attention layer, whose gate values are a bf16 multiply, names 10.0 alone.  At the
+    first and the last row count of every row, at the two sequence counts of the attention layer's rows and at the
+    largest of the head's, in every stack, the plan of a pass on 10.7 has the rows of the plan on 10.0 but
+    for that layer, which is on the row below its first: every other kernel row is the row of its block on both
+    classes, in each of its stacks and at both ends of its range, and the last row of the recurrence by an
+    override of the block, as on 10.0.  On a class no row names, a class of 10.x included, every block of a pass is
+    on its chain in every stack.  On the sample's stack at one sequence a pass has a kernel row under every block on
+    both classes.  This holds what a plan selects on a stated device; that a kernel runs on a class and stays in
+    its band there is the GPU cells' to hold, on a device of the class."""
+    from model_samples import blocks
+    from model_samples.qwen_dense import QwenDense, configs
+    from model_samples.qwen_dense.model import PASS_HEAD
+
+    table, view = configs.PROMPT_PROVIDERS, QwenDense().pass_model()
+    named = {(10, 0): 152, (10, 7): 212}  # the classes the rows name, each with the SM count of its stated device
+    others = ((8, 0), (9, 0), (10, 1), (10, 2), (10, 3), (10, 8), (12, 0))
+    kernel = [(block, row) for block, rows in table.items() for row in rows if row.band != "same"]
+    assert len(kernel) == 18 and len({block for block, _ in kernel}) == 9
+    recurrence = "linear_attention.prompt"
+    # the three rows of the layer: the gate values on a bf16 multiply; on the chain's function; the operation between the chain's functions
+    on_one_class, below_it, by_override = table[recurrence][:3]
+    assert on_one_class.classes == ("cc10.0",) and on_one_class.fallback == "", "the one row of a pass that names fewer classes"
+    for block, row in kernel:
+        if row is on_one_class:
+            continue
+        assert row.classes == ("cc10.0", "cc10.7") and row.fallback == "", (block, row.key, row.rows)
+        assert all(row.serves_class(cc) for cc in named) and not any(row.serves_class(cc) for cc in others), (block, row.key, row.rows)
+        assert row.classes_text() == "compute capability 10.0 or 10.7", (block, row.key, row.rows)
+    assert configs.PASS_KERNEL_CLASSES == ("cc10.0", "cc10.7"), "the one list the rows of a pass read"
+    assert all(row.classes == ("any",) for rows in table.values() for row in rows if row.band == "same"), "a chain serves every class"
+
+    # the row counts at which a row starts or ends, as one sequence; the attention layer's second row at its four sequences; the head's last
+    counts = sorted({count for _, row in kernel for count in row.rows if count >= 2})
+    assert counts == [2, 8, 9, 16, 17, 32, 33, 63, 64, 65, 128, 1024, 8192]
+    shapes = [(1, count) for count in counts] + [(4, 2), (4, 2048), (128, 64)]
+
+    def rows_of(cc, stack, sequences, tokens, overrides=None):
+        facts = blocks.DeviceFacts(cc, "stated device", named.get(cc, 152), 2**36, 2**36)
+        return blocks.plan(table, view.regimes, facts, sequences, tokens, stack, overrides, model=view).rows
+
+    served = {cc: {} for cc in named}  # per class: where each kernel row is the row of its block
+    for stack in configs.EVERY:
+        for sequences, tokens in shapes:
+            first = rows_of((10, 0), stack, sequences, tokens)
+            for cc in named:
+                rows = rows_of(cc, stack, sequences, tokens)
+                if cc != (10, 0) and first[recurrence] is on_one_class:  # a class that row does not name: the row below it
+                    assert rows == {**first, recurrence: below_it}, (stack, cc, sequences, tokens)
+                else:
+                    assert rows == first, (stack, cc, sequences, tokens)
+                for block, row in rows.items():
+                    if row.band != "same":
+                        served[cc].setdefault((block, id(row)), []).append((stack, sequences * tokens))
+                if stack in by_override.stacks:
+                    assert rows_of(cc, stack, sequences, tokens, {recurrence: by_override.key})[recurrence] is by_override, (stack, cc, sequences, tokens)
+        for cc in others:  # a class no row names: the chains, at the ends of a pass and on either side of the graph's first rows
+            for sequences, tokens in ((1, 2), (1, 32), (1, 64), (4, 2048), (1, 8192)):
+                assert all(row.band == "same" for row in rows_of(cc, stack, sequences, tokens).values()), (stack, cc, sequences, tokens)
+    for cc in named:
+        for block, row in kernel:
+            if row is by_override or row is (below_it if cc == (10, 0) else on_one_class):
+                assert (block, id(row)) not in served[cc], "never the default of a pass on this class: a row above it serves, or the row does not name it"
+                continue
+            at = served[cc].get((block, id(row)), [])
+            assert {stack for stack, _ in at} == set(row.stacks), (cc, block, row.key, row.rows)
+            if block not in PASS_HEAD:  # a block of the head is called with one row per sequence, never with the rows of the pass
+                ends = {max(row.rows[0], row.sequences[0] * row.tokens[0]), row.rows[1]}
+                assert all(ends <= {count for name, count in at if name == stack} for stack in row.stacks), (cc, block, row.key, row.rows)
+    # ... and under every block of a pass on the sample's stack at one sequence, on both classes
+    every = [block for block in table if block not in ("embedding", "token_choice")]
+    assert len(every) == 9
+    for cc in named:
+        for count in counts:
+            rows = rows_of(cc, "native", 1, count)
+            assert all(rows[block].band != "same" for block in every), (cc, count)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_a_pass_on_compute_capability_10_3_is_on_its_chains_and_a_kernel_row_asked_for_there_is_declined():
+    """Compute capability 10.3 against the kernel rows of a pass, on a stated device without a GPU.  No row of a pass
+    names the class (``configs.PASS_KERNEL_CLASSES``): none has been held on a device of it.  A pass on a part of 10.3
+    is therefore where a pass on a class of 10.x in between is -- every block on its reference chain, in every stack,
+    at the ends of a pass, on either side of the first row count of every kernel row, at one, four and 128 sequences:
+    the plan of compute capability 10.1, row for row -- while the same pass on 10.7 has a kernel row under every
+    block.  A kernel row asked for there by its key is declined by the class, in the words of the row's own classes,
+    for every kernel row of the table and through the plan of a pass as through the selection of one block: an
+    override does not put a pass of 10.3 on a kernel no pass has run with there."""
+    from model_samples import blocks
+    from model_samples.qwen_dense import QwenDense, configs
+
+    table, view = configs.PROMPT_PROVIDERS, QwenDense().pass_model()
+    part = blocks.DeviceFacts((10, 3), "stated device", 152, 2**36, 2**36)
+    kernel = [(block, row) for block, rows in table.items() for row in rows if row.band != "same"]
+    assert "cc10.3" not in configs.PASS_KERNEL_CLASSES and "cc10.x" not in configs.PASS_KERNEL_CLASSES
+    assert len(kernel) == 18 and not any(row.serves_class(part.cc) for _, row in kernel), "no kernel row of a pass names the class"
+
+    def rows_of(cc, stack, sequences, tokens):
+        facts = blocks.DeviceFacts(cc, "stated device", 152, 2**36, 2**36)
+        return blocks.plan(table, view.regimes, facts, sequences, tokens, stack, model=view).rows
+
+    firsts = sorted({row.rows[0] for _, row in kernel if row.rows[0] >= 2})
+    shapes = [(1, count) for count in sorted({2, 8192, *firsts, *(count - 1 for count in firsts if count > 2)})] + [(4, 2), (4, 2048), (128, 64)]
+    assert (1, 64) in shapes and (1, 65) in shapes, "either side of the last token tile of the step's rows"
+    for stack in configs.EVERY:
+        for sequences, tokens in shapes:
+            rows = rows_of(part.cc, stack, sequences, tokens)
+            assert all(row.band == "same" for row in rows.values()), (stack, sequences, tokens)
+            assert rows == rows_of((10, 1), stack, sequences, tokens), (stack, sequences, tokens)
+    every = [block for block in table if block not in ("embedding", "token_choice")]
+    assert all(rows_of((10, 7), "native", 1, 64)[block].band != "same" for block in every), "the same pass on a class the rows name"
+
+    # a kernel row by its key, at a pass the row serves on a class it names: declined by the class
+    asked = 0
+    for block, row in kernel:
+        stack, tokens = row.stacks[0], max(2, -(-row.rows[0] // row.sequences[0]))
+        of_block = (row.sequences[0], view.tokens_of(block, tokens), stack, row.key, view)
+        on_a_class_it_names = blocks.DeviceFacts((10, 0), "stated device", 152, 2**36, 2**36)
+        assert blocks.select_row(block, table[block], on_a_class_it_names, *of_block).key == row.key, (block, row.key, row.rows)
+        declined = rf"serves {re.escape(row.classes_text())}; this device is 10\.3$"
+        with pytest.raises(NotImplementedError, match=declined):
+            blocks.select_row(block, table[block], part, *of_block)
+        with pytest.raises(NotImplementedError, match=declined):
+            blocks.plan(table, view.regimes, part, row.sequences[0], tokens, stack, {block: row.key}, model=view)
+        asked += 1
+    assert asked == len(kernel)
+    assert {row.classes_text() for _, row in kernel} == {"compute capability 10.0 or 10.7", "compute capability 10.0"}, "what the declines name"
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_the_kernel_check_of_a_pass_reads_the_librarys_4_bit_multiply_on_every_class_its_rows_name():
+    """The library's 4-bit multiply under a pass -- the MLP's down multiply and the output head on the stack ``native``
+    -- on every class the kernel rows of a pass name, on stated devices without a GPU.  The library keeps the kernels
+    of that multiply in one module per GPU class: every 10.x class launches from the module of 10.0, and on a newer
+    class a call can launch a kernel of the class's own module instead.  A row of a pass that names a class therefore
+    needs a kernel check that reads that module as the row's kernel on the class; without it a pass there fails its
+    check by the kernel's name, where the chain it had before passed.  For each class of
+    ``configs.PASS_KERNEL_CLASSES``, at 33 and at 8,192 rows of one sequence and at 64 sequences: the plan of a pass
+    has both blocks on the library's rows, each call states the multiply as its one exact kernel, and the call-by-call
+    check of a pass (``census.TracedPass``) holds a launch from the first module and one from the class's own, and
+    fails by name on a launch from the module of a class the plan does not state.  The kernel names are formed from
+    the library's naming, not read from a run."""
+    from model_samples import census
+    from model_samples.blocks import DeviceFacts, plan
+    from model_samples.qwen_dense import QwenDense, configs
+
+    table, passes = configs.PROMPT_PROVIDERS, QwenDense().pass_model()
+    library = {"mlp.down": "flashinfer.mm_fp4", "output_head": "flashinfer.mm_fp4_head"}
+    # every other block of the pass on its chain, by name: the entries of their kernel rows state their launches from a device
+    on_chains = {block: rows[-1].key for block, rows in table.items() if block not in library and len(rows) > 1}
+    classes = [(major, minor) for major in (10, 12) for minor in range(10)]
+    named = [cc for cc in classes if all(row.serves_class(cc) for block in library for row in table[block][:-1])]
+    assert [f"cc{major}.{minor}" for major, minor in named] == list(configs.PASS_KERNEL_CLASSES), "the classes the library's rows of a pass name"
+
+    def launch(cc):  # a kernel of the module the library names by a GPU class
+        module = f"sm{cc[0]}{cc[1]}"
+        name = f"kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_{module}{module.capitalize()}_a_made_up_tail"
+        return census.Launch(name, "kernel", 0.0, 1.0)
+
+    for cc in named:
+        for sequences, tokens in ((1, 33), (1, 8192), (64, 64)):
+            where = (cc, sequences, tokens)
+            resolved = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, "native", on_chains, model=passes)
+            sites = census.expected(resolved, passes)
+            for block, key in library.items():
+                assert resolved.rows[block].key == key, (where, block)
+                calls = [site for site in sites if site.block == block]
+                assert calls and not any(site.wrong for site in calls), (where, block)
+                for site in (calls[0], calls[-1]):
+                    assert [(kernel.id, kernel.launches) for kernel in site.kernels if kernel.relation == "exact"] == [("fi_mm_fp4", 1)], (where, block)
+                    for module in ((10, 0), cc):  # the first class's module, and the class's own
+                        assert census.TracedPass([site], [[launch(module)]]).judge() == (census.PASS, []), (where, block, module)
+                    for module in ((10, 3), (10, 7), (12, 0)):
+                        if module != cc:  # the module of a class the plan does not state
+                            status, sentences = census.TracedPass([site], [[launch(module)]]).judge()
+                            assert status == census.FAIL and "launched a kernel that no pattern names" in sentences[0], (where, block, module)
+
 
 # ---------------------------------------------------------------------- the plan of a pass
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_the_prompt_plan_its_table_and_its_keys():
     """The prompt pass of a model as a plan sees it (``QwenDense.pass_model()``): a provider table of its own, resolved on stated
-    facts in every stack and for every GPU class to the same rows but one; every block has a reference chain but the
-    lookup and the token choice, named as one on its row, and it is the block's last row; the two provider keys a
-    pass added to the closed list; 421 block calls at the published 64 layers, where a decode step has 485; the rows
-    of every call; and the table rendered from the data.  The rows above a chain are kernel rows, on compute
-    capability 10.0 alone: that of the linear-attention block in the provider stacks (its own tests are
-    ``test_model_samples_prompt_op.py``) and those of the two projections of a linear-attention layer -- the
-    out-projection in the stack ``native``, the in-projection in ``native`` and ``fe-entries`` up to 32 rows (their own
-    tests are ``test_model_samples_prompt_projections.py``); everywhere else the plan is the chains' alone.  The model's
-    own table and its calls are as they were."""
+    facts in every stack and for every GPU class; every block has a reference chain but the lookup and the token
+    choice, named as one on its row, and it is the block's last row; the two provider keys a pass added to the closed
+    list; 421 block calls at the published 64 layers, where a decode step has 485; the rows of every call; and the
+    table rendered from the data.  The rows above a chain are kernel rows, on compute capability 10.0 and 10.7, and which
+    of them serves follows the stack, the sequence count and the rows of the pass: the three of the linear-attention
+    block in the provider stacks (``test_model_samples_prompt_op.py``); those of the two projections of a
+    linear-attention layer -- the decode step's row in front of the graph's first row count (the out-projection's in
+    the stack ``native`` alone), the graph from there on in ``native`` and ``fe-entries``
+    (``test_model_samples_prompt_projections.py``, ``test_model_samples_prompt_graph_block.py``); the two of
+    the block that serves the attention layer, one sequence and four in the two checked stacks
+    (``test_model_samples_prompt_block.py``); the decode step's row of the add + RMSNorm + quantise entry, which
+    serves the stacks of that row there (``test_model_samples_prompt_norm.py``); and the decode step's rows of the MLP
+    and of the head -- the gate / up entry on the row of its token tile and on its interim row above them, the down
+    multiply, the quantise of the head's operand at one sequence, the head's multiply
+    (``test_model_samples_prompt_mlp_head.py``).  With those blocks overridden to their chains, and everywhere else,
+    the plan is the chains' alone.  The model's own table and its calls are as they were."""
     from model_samples import providers
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.providers import torch_ref
@@ -438,7 +659,8 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert len(rows) == 421 and rows[:-3] == (1024,) * 418 and rows[-3:] == (4, 4, 4)
     assert [block for block, _ in passes.wiring()[-3:]] == ["output_head.quantize", "output_head", "token_choice"]
 
-    # every row: every stack, any GPU class; a reference chain at up to 8,192 rows, named as one
+    # the last row of every block: every stack, any GPU class; a reference chain at up to 8,192 rows, named as one
+    block_key = "fe.gated_attention_block_extend"  # the two rows in front of the attention layer's chain (held in the block's own module)
     keys = {
         "embedding": "torch.index_select",
         "add_norm_quantize": "torch_ref.add_norm_quantize",
@@ -452,10 +674,45 @@ def test_the_prompt_plan_its_table_and_its_keys():
         "output_head": "torch_ref.linear",
         "token_choice": "torch.argmax",
     }
-    op_key = "fe.gated_delta_net+torch_ref.gdn_chains"  # the kernel row of one block, above its chain
-    entries_key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # ... and the row an override reaches
+    entries_key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+fe.batch_invariant_matmul_bf16"  # the first kernel row of one block: a pass is on it where it serves
+    gates_key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # ... the kernel row below it: the same entries, the gate values the chain's function
+    op_key = "fe.gated_delta_net+torch_ref.gdn_chains"  # ... and the kernel row below that, above the chain
     in_key, out_key = "fe.fp8_projection_decode", "flashinfer.bmm_fp8"  # ... and the decode step's rows of two more, at the rows of a pass
-    above = {"linear_attention.prompt": [op_key, entries_key], "projection.fp8.in": [in_key], "projection.fp8.out": [out_key]}
+    graph_key = "fe.batch_invariant_matmul_fp8"  # ... with a graph the sample builds above each of the two, at the rows behind them
+    norm_key = "fe.add_norm_quant_decode"  # ... and the decode step's row of the add + RMSNorm + quantise, at the rows of a pass
+    # ... and the decode step's kernel rows of the MLP and the head, above theirs (``test_model_samples_prompt_mlp_head.py``)
+    above = {
+        "linear_attention.prompt": [entries_key, gates_key, op_key],
+        "projection.fp8.in": [in_key, graph_key],
+        "projection.fp8.out": [out_key, graph_key],
+        "attention.prompt": [block_key, block_key],
+        "add_norm_quantize": [norm_key],
+        "mlp.gate_up": ["fe.swiglu_fp4_decode"] * (len(configs.GATE_UP_TILES) + 1),  # the step's four rows and the interim row behind them
+        "mlp.down": ["flashinfer.mm_fp4"],
+        "output_head.quantize": ["fe.row_quantize_fp4_decode"],
+        "output_head": ["flashinfer.mm_fp4_head"],
+    }
+    norm_stacks = table["add_norm_quantize"][0].stacks
+    assert norm_stacks == ("native", "fe-entries") and table["linear_attention.prompt"][0].stacks == configs.PROVIDER_STACKS
+
+    def kernel_rows(stack, sequences, tokens, cc=(10, 0)):
+        """The blocks of a pass on a kernel row on a class the kernel rows name, by the stack and by the rows of the pass.  The
+        first row of the linear-attention block names compute capability 10.0 alone: on the other class the row below it."""
+        rows, served = sequences * tokens, {"linear_attention.prompt": entries_key if cc == (10, 0) else gates_key}
+        if stack in ("native", "fe-entries"):  # the decode step's row at its rows, the graph behind them
+            served["projection.fp8.in"] = in_key if rows < configs.GRAPH_IN_FIRST else graph_key
+            if rows >= configs.GRAPH_OUT_FIRST[stack]:
+                served["projection.fp8.out"] = graph_key
+            elif stack == "native":
+                served["projection.fp8.out"] = out_key
+            served["mlp.gate_up"] = "fe.swiglu_fp4_decode"  # at every row count of a pass: the step's rows, the interim row above them
+            served.update({"output_head.quantize": "fe.row_quantize_fp4_decode"} if sequences == 1 else {})
+        if stack == "native":
+            served.update({"mlp.down": "flashinfer.mm_fp4", "output_head": "flashinfer.mm_fp4_head"})
+        if stack in norm_stacks:  # the norm's row: every pass of two rows or more, in the stacks of that row
+            served["add_norm_quantize"] = norm_key
+        return served
+
     assert {block: [row.key for row in rows] for block, rows in table.items()} == {block: [*above.get(block, []), key] for block, key in keys.items()}
     for block, rows in table.items():
         row = rows[-1]  # the chain: the last row of its block
@@ -469,7 +726,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
             assert row.serves == "up to 8,192 rows" and row.fallback.startswith("reference chain") and row.rows == (1, 8192)
             assert row.serves_run(1, 8192) and row.serves_run(16, 512) and row.serves_run(1, 2) and not row.serves_run(1, 8193) and not row.serves_run(129, 64)
     assert table["linear_attention.prompt"][-1].fallback == "reference chain, the decode step's token by token"
-    assert table["attention.prompt"][0].fallback == "reference chain, its preparation and core token by token"
+    assert table["attention.prompt"][-1].fallback == "reference chain, its preparation and core token by token"
     new = ("torch_ref.gdn_prompt", "torch_ref.attention_prompt")
     assert all(key in providers.KEYS and providers.ENTRY_NAMES[key] == key for key in new)
     assert [providers.factories()[key] for key in new] == [torch_ref.GdnPrompt, torch_ref.AttentionPrompt]
@@ -477,29 +734,53 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert torch_ref.GdnPrompt.state_args == torch_ref.AttentionPrompt.state_args == (5,), "the operand of each that is the layer's state"
 
     # a dry plan in every stack: the same rows and, but for the stack's name, the same table -- on compute capability 10.0
-    # the provider stacks apart, where the kernel rows serve their blocks; the overrides of those blocks give the chains' plan there
+    # and 10.7 the provider stacks apart, where kernel rows serve their blocks; the overrides of those blocks give the
+    # chains' plan there.  A class of 10.x the rows do not name (10.1, 10.3) has the chains' plan as it is
     tables = {}
-    chains = {"linear_attention.prompt": "torch_ref.gdn_prompt", "projection.fp8.in": "torch_ref.linear", "projection.fp8.out": "torch_ref.linear"}
-
-    def kernel_rows(stack, rows):
-        """Block -> the key of its kernel row, where one serves a pass of ``rows`` rows on ``stack`` and compute capability 10.0."""
-        served = {"linear_attention.prompt": op_key}
-        if stack in ("native", "fe-entries") and rows <= 32:
-            served["projection.fp8.in"] = in_key
-        if stack == "native":
-            served["projection.fp8.out"] = out_key
-        return served
-
+    chains = {block: keys[block] for block in above}
     for stack in ("fe-cublas", "native", "fe-entries", "reference"):
-        for cc, sequences, tokens in (((10, 0), 1, 1024), ((12, 0), 4, 256), ((8, 0), 16, 64), ((10, 0), 3, 7), ((10, 3), 4, 256)):
-            on_chains = chains if cc == (10, 0) and stack != "reference" else {}
+        for cc, sequences, tokens in (
+            ((10, 0), 1, 1024),
+            ((12, 0), 4, 256),
+            ((8, 0), 16, 64),
+            ((10, 0), 3, 7),
+            ((10, 3), 4, 256),
+            ((10, 7), 1, 1024),
+            ((10, 1), 4, 256),
+            ((10, 0), 4, 256),
+            ((10, 0), 8, 128),
+        ):
+            on_chains = chains if cc in ((10, 0), (10, 7)) and stack != "reference" else {}
             resolved = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, stack, on_chains, model=passes, source=passes.table_source)
             assert {block: row.key for block, row in resolved.rows.items()} == keys and list(resolved) == list(table), (stack, cc)
             assert all(block.provider == "PyTorch" for block in resolved.values())
             assert all([k.relation for k in block.kernels] in (["fallback"], ["fallback", "fallback"]) for name, block in resolved.items() if _is_chain(name))
-            if on_chains:  # ... and without the overrides those blocks are their kernel rows', every other block as it was
+            if on_chains:  # ... and without the overrides each kernel row serves its block where it says so, every other block as it was
                 served = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, stack, model=passes, source=passes.table_source)
-                assert {block: row.key for block, row in served.rows.items()} == {**keys, **kernel_rows(stack, sequences * tokens)}, (stack, cc)
+                # the attention layer's block rows serve one sequence and four, in the two checked stacks; no row of it serves three or eight
+                on_block = sequences in (1, 4) and stack in configs.CHECKED_STACKS
+                # ... beside the rows of the recurrence, of the two projections, of the MLP and of the head, which follow the stack and the rows of the pass
+                on_rows = {**kernel_rows(stack, sequences, tokens, cc), **({"attention.prompt": block_key} if on_block else {})}
+                assert {block: row.key for block, row in served.rows.items()} == {**keys, **on_rows}, (stack, cc, sequences)
+                assert all(block.provider == "PyTorch" for name, block in served.items() if name not in on_rows)
+                assert all(
+                    [k.relation for k in block.kernels] in (["fallback"], ["fallback", "fallback"])
+                    for name, block in served.items()
+                    if _is_chain(name) and name not in on_rows
+                )
+                below = plan(
+                    table,
+                    passes.regimes,
+                    DeviceFacts(cc),
+                    sequences,
+                    tokens,
+                    stack,
+                    {"linear_attention.prompt": op_key},
+                    model=passes,
+                    source=passes.table_source,
+                )
+                expected = {**keys, **on_rows, "linear_attention.prompt": op_key}
+                assert {block: row.key for block, row in below.rows.items()} == expected, (stack, cc, sequences)
         text = plan(
             table, passes.regimes, DeviceFacts((10, 0)), 4, 256, stack, chains if stack != "reference" else {}, model=passes, source=passes.table_source
         )
@@ -516,27 +797,45 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert lines["linear_attention.prompt"].endswith("up to 8,192 rows  fallback: reference chain, the decode step's token by token")
     assert lines["attention.prompt"].split()[1:4] == ["16", "PyTorch", "torch_ref.attention_prompt"]
     assert lines["embedding"].split() == ["embedding", "1", "PyTorch", "torch.index_select", "any", "none"]
-    # a pass of more rows than a row serves is a decline of the plan, by the block's name
+    # a pass of more rows than a row serves is a decline of the plan, by the block's name -- by its entry's where the stack has a kernel row
     with pytest.raises(NotImplementedError, match="add_norm_quantize"):
+        plan(table, passes.regimes, DeviceFacts((10, 0)), 4, 2049, "reference", model=passes)
+    with pytest.raises(NotImplementedError, match=r"cudnn\.AddNormQuantDecode serves rows 2-8,192; this run has 4 sequences x 2049 tokens per sequence"):
         plan(table, passes.regimes, DeviceFacts((10, 0)), 4, 2049, "native", model=passes)
 
     # the README's table of a pass is rendered from this data: the chains' table, the same in every stack and class where no
     # kernel row serves a full pass (a pass of 64 tokens per sequence: every row of the table holds it)
     def rendered_for(stack, cc):
-        return configs.readme_table(passes.calls_text(), stack, cc, table, configs.PROMPT_BLOCK_TITLES, "pass (64 layers)", tokens=64)
+        return configs.readme_table(
+            passes.calls_text(), stack, cc, table, configs.PROMPT_BLOCK_TITLES, "pass (64 layers)", tokens=64, tokens_of=passes.tokens_of
+        )
 
     rendered = rendered_for("reference", (10, 0))
     assert rendered.splitlines()[0] == "| block | calls per pass (64 layers) | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 11
     assert all(rendered == rendered_for(stack, cc) for stack in configs.EVERY for cc in ((10, 0), (12, 0)) if stack == "reference" or cc == (12, 0))
     assert "| linear-attention layer over the tokens of a pass | 48 | `torch_ref.gdn_prompt` | torch_ref.gdn_prompt, fallback: reference chain" in rendered
-    # ... and on compute capability 10.0 the provider stacks' table differs from it in the lines of the kernel rows that serve a
-    # pass of 64 rows: the linear-attention block's and, on the stack of the library, the out-projection's (the in-projection's
-    # row ends at 32 rows: a pass of 64 shows its chain)
+    # ... and on compute capability 10.0 the provider stacks' table differs from it in the line of each kernel row of the stack that
+    # serves a pass of 64 rows: the recurrence's in all three; the MLP's down multiply's and the head's on the stack of the library; the
+    # norm's, the MLP's gate / up's, the attention layer's and the head's quantise's in the two checked stacks and, on those two stacks of
+    # the graph, the projections' -- the in-projection's entry row ends at 32 rows, so a pass of 64 shows the graph; the out-projection's
+    # line is the graph's from the first row count of the stack, and in front of it the library's on its stack
     for stack in configs.PROVIDER_STACKS:
         served = rendered_for(stack, (10, 0)).splitlines()
         differs = [index for index, (mine, theirs) in enumerate(zip(served, rendered.splitlines())) if mine != theirs]
-        assert len(served) == 2 + 11 and f"| 48 | `{op_key}` | " in served[differs[0]], stack
-        assert [served[index].split("`")[1] for index in differs[1:]] == ([out_key] if stack == "native" else []), stack
+        # the keys of those lines in the table's order: a projection stands in front of the linear-attention block, so its line is no longer the first
+        on_rows = {**kernel_rows(stack, 1, 64), **({"attention.prompt": block_key} if stack in configs.CHECKED_STACKS else {})}
+        wanted = [key for block, key in ((block, on_rows.get(block)) for block in table) if key]
+        kernel_lines = (
+            [f"| 48 | `{entries_key}` | "]
+            + [f"| 129 | `{norm_key}` | "] * (stack in norm_stacks)
+            + ([f"| 48 | `{graph_key}` | "] if stack in configs.CHECKED_STACKS else [])
+            + ([f"| 16 | `{block_key}` | "] if stack in configs.CHECKED_STACKS else [])
+        )
+        assert len(served) == 2 + 11 and len(differs) == len(on_rows) and kernel_lines[0] in served[differs[wanted.index(entries_key)]], stack
+        assert all(any(line in served[index] for index in differs) for line in kernel_lines), stack
+        assert all(f"| `{key}` | " in "\n".join(served[index] for index in differs) for key in on_rows.values()), stack
+        # every line that differs, in the table's order: the first is the norm's in the stacks of its row, the recurrence's elsewhere
+        assert [served[index].split("`")[1] for index in differs] == wanted, stack
 
 
 # ---------------------------------------------------------------------- the two blocks of a pass
@@ -833,11 +1132,11 @@ def test_a_row_written_behind_the_prompt_fails_the_cache_line_between_caches_of_
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_decode_session_built_with_draft_tokens_is_refused_in_front_of_the_first_reset():
-    """The comparison reads the record a plain decode session keeps of its steps.  A session built with draft tokens feeds its
-    prompt through decode steps too, and keeps their rows in another record: held against it, the first new token
-    would fail on rows that were never written.  It is refused by name, in front of the first reset -- both sessions
-    stand where they stood.  A session of several tokens a step that has no draft tokens (``tokens=``) feeds no prompt
-    at all: it is refused there too, and the message names what it was built with, not draft tokens."""
+    """The comparison holds two sessions whose states are of one layout: both built without draft tokens, or both with the same
+    count.  A decode session built with draft tokens against a session on the route built without is refused by
+    name, in front of the first reset -- both sessions stand where they stood.  A session of several tokens a step
+    that has no draft tokens (``tokens=``) feeds no prompt at all: it is refused there too, and the message names
+    what it was built with, not draft tokens."""
     from model_samples import Session, TextIO, tie_out
 
     model = _tiny_model()
@@ -850,7 +1149,10 @@ def test_a_decode_session_built_with_draft_tokens_is_refused_in_front_of_the_fir
     passes.load()
     prompts = _prompts(1, 5)
     passes.prefill(prompts)
-    with pytest.raises(ValueError, match=r"built with draft tokens \(draft_tokens=1, 2 tokens per sequence a step\)"):
+    with pytest.raises(
+        ValueError,
+        match="built with the same draft_tokens=, whose states are of one layout; got draft_tokens=None on route prompt-pass and draft_tokens=1 on route",
+    ):
         tie_out.prompt_checks(passes, drafted, prompts)
     assert (passes.state.position, drafted.state.position) == (5, 0), "refused in front of the first reset"
     several = Session(model, text, tokens=3, **common)
@@ -1025,12 +1327,13 @@ def test_the_byte_lines_are_reported_and_hold_finite_values_where_the_decode_ste
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_a_pass_of_another_stack_is_held_to_the_bytes_of_decode_steps_of_the_reference_stack(monkeypatch):
-    """Every block of a pass is a reference chain on every stack.  So where the decode steps run on the reference stack and
+    """Every block of a pass of the session of the route is a reference chain, on its provider stack too: on the CPU no
+    kernel row of a pass serves.  So where the decode steps run on the reference stack and
     the prompt of the session of the route goes through passes alone, the byte lines are gated whatever stack that
     session is of: all seven lines are judged, and a pass that leaves a row a little off fails its line instead of
     being reported.  A part of one token is a decode step of the session's own stack: with one, the byte lines are
     reported again, and the reason is on the line.  (The decode step of that session is on provider rows served by
-    stand-ins that run the reference's own arithmetic; its passes are the reference chains they are on every stack.)"""
+    stand-ins that run the reference's own arithmetic; its passes run on reference chains alone.)"""
     from model_samples import tie_out
     from model_samples.qwen_dense import QwenDense
 
@@ -1306,11 +1609,11 @@ def test_a_traced_pass_feeds_the_prompt_by_the_route(monkeypatch):
 @pytest.mark.L0
 def test_what_the_route_refuses():
     """Each refusal is a ``ValueError`` that names what is asked, in front of the first block call.  Where the session is
-    built: more sequences than a pass of one page has rows for (the sentence names route ``decode-step``), draft tokens,
-    a session of several tokens per sequence, a family without a prompt pass.  At ``prefill``: an empty prompt, prompts
-    of several lengths, a prompt behind the first step, a prompt past the capacity.  At the pass itself
-    (``QwenDense.prompt_pass``): fewer than two tokens, more rows than a pass has, ids that are not ``sequences x
-    tokens`` rows, a chunk past the capacity, a state behind a verify step."""
+    built: more sequences than a pass of one page has rows for (the sentence names route ``decode-step``), draft tokens
+    without a drafter, a session of several tokens per sequence, a family without a prompt pass.  At ``prefill``: an
+    empty prompt, prompts of several lengths, a prompt behind the first step, a prompt past the capacity.  At the pass
+    itself (``QwenDense.prompt_pass``): fewer than two tokens, more rows than a pass has, ids that are not ``sequences
+    x tokens`` rows, a chunk past the capacity, a state behind a verify step."""
     from model_samples import Session, TextIO
     from model_samples.qwen_dense import QwenDense
     from model_samples.state import DecodeState
@@ -1324,7 +1627,10 @@ def test_what_the_route_refuses():
             dict(sequences=17, pass_rows=GATED_ROWS),
             r"at 1,024 rows a pass at most: it serves 1 to 16 sequences; got sequences=17",
         ),
-        "draft tokens": (dict(draft_tokens=2), "route prompt-pass is not built for a session with draft tokens"),
+        "draft tokens without a drafter": (
+            dict(draft_tokens=2),
+            r"feeds the prompt of a session with draft tokens where the session has a drafter \(drafter=\)",
+        ),
         "several tokens per sequence": (dict(tokens=3), "a session of 3 tokens per sequence feeds no prompt"),
     }
     for what, (more, sentence) in built.items():
@@ -1464,12 +1770,16 @@ def test_the_table_and_the_memory_arithmetic_of_a_session_with_a_pass(monkeypatc
     routed, plain = sessions["native", ROUTE], sessions["native", "decode-step"]
     assert routed._pass_bytes(1) == 3 * full.prompt_record_bytes(4, 4) + full.pass_bytes(4, 256)
     assert routed._pass_bytes(2) - routed._pass_bytes(1) == full.prompt_record_bytes(4, 4), "a second reference stack: one record more"
+    # ... but those a kernel multiplies on in the step AND in every pass: the down multiply's and the head's (the library), and the
+    # gate / up's (the entry: up to 64 rows on the step's rows, above them on the interim row) stay on their stored format
     assert (
-        plain.uncopied_weights() and not routed.uncopied_weights()
-    ), "the load of a session with a pass keeps a bf16 copy of every weight a pass multiplies on"
+        set(routed.uncopied_weights()) == {"mlp.gate_up", "mlp.down", "output_head"} < set(plain.uncopied_weights())
+    ), "a bf16 copy of every weight a chain of a pass reads"
     copies = full.memory_bytes(4, 600, **routed._kept(), **routed._paged()) - full.memory_bytes(4, 600, **plain._kept(), **plain._paged())
     assert needs["native", ROUTE] - needs["native", "decode-step"] == routed._pass_bytes(1) + copies
-    assert 51 < copies / (1 << 30) < 52, "the published model: the copies of 64 layers and the head, until a pass multiplies on the stored formats"
+    assert (
+        14 < copies / (1 << 30) < 16
+    ), "the published model: the copies the chains of a pass still read (51 to 52 GiB with the gate / up's, the down multiply's and the head's)"
 
 
 @pytest.mark.cpu_only_test

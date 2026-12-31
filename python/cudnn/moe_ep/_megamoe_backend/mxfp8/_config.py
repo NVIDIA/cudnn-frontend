@@ -96,7 +96,7 @@ class Mxfp8KernelConfig:
     gate_up_clamp: float | None
     generate_c: bool
     physical_recv_pool_size: int
-    # The vendored upstream kernel interprets this field as a logical route limit.
+    # Raw topology bound for plan identity. Only physical rows go to the kernel.
     max_recv_size_per_rank: int
     kernel_drop_on_overflow: bool
     enable_col_quant: bool
@@ -127,6 +127,7 @@ class Mxfp8KernelConfig:
         "baseline",
         "rolling",
         "ds3_ep4_pattern",
+        "sm_specialized",
     ] = "baseline"
     # Forward kernel only; the backward schedule follows dgrad_optimization.
     schedule_mode: str = "grouped"
@@ -136,6 +137,7 @@ class Mxfp8KernelConfig:
     input_dedup_mode: Literal["off", "rank"] = "off"
     batch_invariant: bool = False
     operand_format: MoeFormat = MoeFormat.MXFP8
+    dfc2_role_clusters: int | None = None
 
     def __post_init__(self) -> None:
         if self.physical_recv_pool_size <= 0:
@@ -154,10 +156,21 @@ class Mxfp8KernelConfig:
             "baseline",
             "rolling",
             "ds3_ep4_pattern",
+            "sm_specialized",
         ):
-            raise ValueError("dgrad_optimization must be 'baseline', 'rolling', or " f"'ds3_ep4_pattern', got {self.dgrad_optimization!r}")
+            raise ValueError("dgrad_optimization must be 'baseline', 'rolling', or " f"'ds3_ep4_pattern' or 'sm_specialized', got {self.dgrad_optimization!r}")
         if self.weight_storage_mode not in ("contiguous", "discrete"):
             raise ValueError("weight_storage_mode must be 'contiguous' or 'discrete', " f"got {self.weight_storage_mode!r}")
+        if self.dgrad_optimization == "sm_specialized":
+            n, k = self.launch_cluster_count, self.dfc2_role_clusters
+            if n < 2 or self.group_hint != n:
+                raise ValueError(f"sm_specialized requires N >= 2 and group_hint=None or N ({n})")
+            if type(k) is not int or not (n + 2) // 3 <= k < n:
+                raise ValueError(f"dfc2_role_clusters must be in [{(n + 2) // 3}, {n - 1}] for N={n}, got {k}")
+            if self.token_back_mode is not None:
+                raise ValueError("sm_specialized requires external combine")
+        elif self.dfc2_role_clusters is not None:
+            raise ValueError("dfc2_role_clusters requires sm_specialized")
         if self.input_dedup_mode not in ("off", "rank"):
             raise ValueError(f"invalid input_dedup_mode {self.input_dedup_mode!r}")
         if self.input_dedup_mode == "rank" and not self.dfc2_recompute:
@@ -205,13 +218,17 @@ class Mxfp8KernelConfig:
         sf_padding_block = 128 if training else parallel.sf_padding_size
         receive_capacity = config.receive_capacity
         physical_recv_pool_size = receive_capacity.physical_recv_pool_rows
-        if training:
-            logical_route_limit = receive_capacity.training_logical_route_capacity
-        else:
-            logical_route_limit = receive_capacity.inference_logical_route_capacity
+        if physical_recv_pool_size < token_padding_block:
+            raise ValueError(f"physical_recv_pool_rows must hold at least one token_padding_block ({token_padding_block} rows)")
+        if sf_padding_block % token_padding_block and token_padding_block % sf_padding_block:
+            raise ValueError("token_padding_size and sf_padding_size must divide one another")
+        sm = dgrad_optimization == "sm_specialized"
+        k = tuning.dfc2_role_clusters
+        if sm and k is None:
+            k = launch_cluster_count // 2
         ds3 = dgrad_optimization == "ds3_ep4_pattern"
         if backward:
-            load_balance_mode = "atomic_counter" if dgrad_optimization in ("rolling", "ds3_ep4_pattern") else "static"
+            load_balance_mode = "atomic_counter" if dgrad_optimization in ("rolling", "ds3_ep4_pattern", "sm_specialized") else "static"
             schedule_mode = "grouped"
             fc2_use_bulk, fc2_tma_stages = False, None
         else:
@@ -241,7 +258,7 @@ class Mxfp8KernelConfig:
             operand_format=data_path.operand_format,
             generate_c=training,
             physical_recv_pool_size=physical_recv_pool_size,
-            max_recv_size_per_rank=logical_route_limit,
+            max_recv_size_per_rank=receive_capacity.raw_route_count,
             # Token communication must always complete its publish/tail protocol.
             # The public policy is applied after the kernel returns.
             kernel_drop_on_overflow=True,
@@ -254,7 +271,8 @@ class Mxfp8KernelConfig:
             sf_padding_block=sf_padding_block,
             sf_vec_size=32,
             group_hint=(launch_cluster_count if tuning.group_hint is None else tuning.group_hint),
-            token_back_mode=tuning.token_back_mode,
+            token_back_mode=None if sm else tuning.token_back_mode,
+            dfc2_role_clusters=k,
             input_dedup_mode=tuning._effective_input_dedup_mode if backward else "off",
             epi_flag_batch=((4, 2) if ds3 else tuning.epi_flag_batch),
             flag_batch=tuning.token_in_flag_batch,
@@ -328,7 +346,7 @@ class Mxfp8KernelConfig:
     def tuning_signature(self) -> tuple:
         """Return the effective rank-independent transport/scheduler knobs."""
 
-        return (
+        signature = (
             self.token_back_mode,
             self.epi_flag_batch,
             self.flag_batch,
@@ -340,6 +358,10 @@ class Mxfp8KernelConfig:
             self.cluster_shape_mnk,
             self.fallback_cluster_shape_mn,
         )
+
+        if self.dgrad_optimization == "sm_specialized":
+            return signature + (self.dgrad_optimization, self.dfc2_role_clusters, self.input_dedup_mode)
+        return signature
 
     def effective_config(self) -> dict[str, object]:
         """Return the complete JSON-safe compile-time configuration."""

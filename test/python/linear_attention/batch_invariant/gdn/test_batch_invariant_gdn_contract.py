@@ -89,6 +89,47 @@ def test_tupledict_contract_and_plain_grad_free_outputs(gdn_device):
 
 
 @pytest.mark.L0
+def test_warm_calls_skip_dsl_arguments_and_respect_memo_controls(gdn_device, monkeypatch):
+    from cudnn.frost import compiled_cache
+    from cudnn.linear_attention.batch_invariant.gdn import prefill_bt64, qk_l2norm, step_kernel
+
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
+    rows, s0 = make_gdn_inputs(65, 4, 8, 10, gdn_device)
+    step = _cut(rows, 0, 1)
+
+    def run():
+        pool = s0[None].clone()
+        with compiled_cache.record_entries() as entries:
+            out = cudnn.ops.gated_delta_net_forward(*rows, batch_invariant=True, initial_state=pool)["output"]
+            nxt = cudnn.ops.gated_delta_net_forward(*step, batch_invariant=True, initial_state=pool)["output"]
+        return out, nxt, pool, entries
+
+    reference = run()
+
+    class UnexpectedArgumentConstruction(Exception):
+        pass
+
+    def unexpected(*args, **kwargs):
+        raise UnexpectedArgumentConstruction
+
+    monkeypatch.setattr(step_kernel, "_fake", unexpected)
+    monkeypatch.setattr(qk_l2norm.cute.runtime, "make_fake_compact_tensor", unexpected)
+    monkeypatch.setattr(prefill_bt64, "make_fake_compact_tensor", unexpected)
+    warm = run()
+    for actual, expected in zip(warm[:3], reference[:3], strict=True):
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    assert warm[3] == reference[3]
+
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "0")
+    with pytest.raises(UnexpectedArgumentConstruction):
+        run()
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
+    compiled_cache.clear_memo()
+    with pytest.raises(UnexpectedArgumentConstruction):
+        run()
+
+
+@pytest.mark.L0
 def test_dsl_and_arch_gates_decline_before_compilation(gdn_device):
     """Rule 7 detector: fresh subprocesses decline unsupported DSL, unknown/old SM107 compiler, missing DSL target,
     and unsupported GPU architecture before importing any GDN kernel module."""
@@ -822,7 +863,7 @@ def test_pool_views_dlpack_and_step_module_bounds(gdn_device):
 
 
 @pytest.mark.L0
-@pytest.mark.gpu_exclusive
+@pytest.mark.gpu_exclusive(own_device=True)
 def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device, settled_records):
     import init_order_schedules as sched
 

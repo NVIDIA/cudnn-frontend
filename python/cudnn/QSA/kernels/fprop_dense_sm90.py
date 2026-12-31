@@ -103,7 +103,7 @@ def _tile(cta_smem, offset, dtype, rows):
 
 
 @cute.jit
-def _write_o_half(acc, inv0, inv1, out_ptr, out32_ptr, row0, row1, total, hq, head, col_base: cutlass.Constexpr[int], tid, dtype: cutlass.Constexpr):
+def _write_o_half(acc, inv0, inv1, out_ptr, row0, row1, total, hq, head, col_base: cutlass.Constexpr[int], tid, dtype: cutlass.Constexpr):
     lane_quad = tid % 4
     row0_base = (I64(row0) * hq + head) * D + col_base + 2 * lane_quad
     row1_base = (I64(row1) * hq + head) * D + col_base + 2 * lane_quad
@@ -111,16 +111,12 @@ def _write_o_half(acc, inv0, inv1, out_ptr, out32_ptr, row0, row1, total, hq, he
         for g in cutlass.range_constexpr(16):
             v0 = acc[4 * g] * inv0
             v1 = acc[4 * g + 1] * inv0
-            vec_f32 = cutlass.Vector.from_elements((v0, v1), F32)
-            (out32_ptr + row0_base + g * 8).store(vec_f32, alignment=8)
             vec_dt = cutlass.Vector.from_elements((v0.to(dtype), v1.to(dtype)), dtype)
             (out_ptr + row0_base + g * 8).store(vec_dt, alignment=4)
     if row1 < total:
         for g in cutlass.range_constexpr(16):
             v0 = acc[4 * g + 2] * inv1
             v1 = acc[4 * g + 3] * inv1
-            vec_f32 = cutlass.Vector.from_elements((v0, v1), F32)
-            (out32_ptr + row1_base + g * 8).store(vec_f32, alignment=8)
             vec_dt = cutlass.Vector.from_elements((v0.to(dtype), v1.to(dtype)), dtype)
             (out_ptr + row1_base + g * 8).store(vec_dt, alignment=4)
 
@@ -135,7 +131,6 @@ def frost_qsa_fprop_dense_sm90(
     modes: cute.Tensor,
     order: cute.Tensor,
     out: cute.Tensor,
-    out_fp32: cute.Tensor,
     lse: cute.Tensor,
     scale: F32,
     group_size: cutlass.Constexpr[int],
@@ -332,7 +327,7 @@ def frost_qsa_fprop_dense_sm90(
                         )
                         lse[(I64(head), I64(row1))] = lse_v1
                 bars.inv_full.arrive()
-                _write_o_half(o_acc.load(0, 64), inv0, inv1, out.iterator.raw_ptr(), out_fp32.iterator.raw_ptr(), row0, row1, total, hq, head, 0, ltid, dtype)
+                _write_o_half(o_acc.load(0, 64), inv0, inv1, out.iterator.raw_ptr(), row0, row1, total, hq, head, 0, ltid, dtype)
             else:
                 o_acc = cutlass.Array(F32, 64, alignment=16)
                 o_acc.store(cutlass.Vector.from_elements((F32(0.0),) * 64, F32))
@@ -373,19 +368,19 @@ def frost_qsa_fprop_dense_sm90(
                 inv_smem = _view(cta_smem, OFF_INV, F32, TILE_M, alignment=16)
                 inv0 = inv_smem[r0]
                 inv1 = inv_smem[r1]
-                _write_o_half(o_acc.load(0, 64), inv0, inv1, out.iterator.raw_ptr(), out_fp32.iterator.raw_ptr(), row0, row1, total, hq, head, 128, ltid, dtype)
+                _write_o_half(o_acc.load(0, 64), inv0, inv1, out.iterator.raw_ptr(), row0, row1, total, hq, head, 128, ltid, dtype)
 
 
 frost_qsa_fprop_dense_sm90.set_name_prefix("cudnn")
 
 
 @cute.jit
-def _host(q, k, v, bits, ranges, modes, order, out, out_fp32, lse, scale: F32, group_size: cutlass.Constexpr[int], stream: cuda.CUstream):
+def _host(q, k, v, bits, ranges, modes, order, out, lse, scale: F32, group_size: cutlass.Constexpr[int], stream: cuda.CUstream):
     q_desc = tmap.create_tensor_map_tiled_from_view(q, box_dims=(TILE_M, 1, 64), stride_order=(2, 1, 0), swizzle=tmap.TensorMapSwizzle.s128b)
     k_desc = tmap.create_tensor_map_tiled_from_view(k, box_dims=(TILE_N, 1, 64), stride_order=(2, 1, 0), swizzle=tmap.TensorMapSwizzle.s128b)
     v_desc = tmap.create_tensor_map_tiled_from_view(v, box_dims=(TILE_N, 1, 64), stride_order=(2, 1, 0), swizzle=tmap.TensorMapSwizzle.s128b)
     grid = (cute.ceil_div(q.shape[0], 128) * 2, q.shape[1], 1)
-    frost_qsa_fprop_dense_sm90(q_desc, k_desc, v_desc, bits, ranges, modes, order, out, out_fp32, lse, scale, group_size).launch(
+    frost_qsa_fprop_dense_sm90(q_desc, k_desc, v_desc, bits, ranges, modes, order, out, lse, scale, group_size).launch(
         grid=grid,
         block=(THREADS, 1, 1),
         stream=stream,

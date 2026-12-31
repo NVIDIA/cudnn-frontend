@@ -33,6 +33,7 @@ SEQ_PLAN_QO_TOKENS = 3  # q / O tokens of the sequence: the tokens from SEQ_PLAN
 SEQ_PLAN_SKIP = 4  # leading tokens of the sequence without a q / O row, fewer than one block
 SEQ_PLAN_STORE = 5  # nonzero: the state at the sequence's last block boundary is stored (none without a whole block)
 SEQ_PLAN_FIELDS = 6
+SEQ_PLAN_POSITION = SEQ_PLAN_SKIP  # the plan of a carried piece table skips nothing: the word holds the sequence's token position
 
 TENSOR_MAP_BIT21 = 1 << 21  # qword 1: encoder's "tensor >= 128 KiB" flag; tensormap.replace does not update it (issue #1013)
 
@@ -59,6 +60,7 @@ def emit_seq_descs(
     plan_box: cutlass.Constexpr[int] = 0,
     late_words=None,
     late_tokens: cutlass.Constexpr[int] = 0,
+    place=None,
 ) -> None:
     """Per-BATCH TMA-descriptor array for a VARLEN (THD) tensor whose base
     descriptor carries the head axis as a real dimension (``(d, head,
@@ -85,7 +87,8 @@ def emit_seq_descs(
     box, which the kernel addresses ``SEQ_PLAN_SKIP`` tokens below the sequence's
     own coordinate; emitted for a sequence of more than ``late_tokens`` tokens (one
     block), the only ones that load through it.  A map never starts below its rows: a load whose box leaves the
-    sequence faults on a map based far in front of the mapped rows."""
+    sequence faults on a map based far in front of the mapped rows.  ``place`` (int32, one entry per slot): the
+    token the slot's rows start at, in place of ``cu_seqlens[b]``, which then only counts them."""
     desc_base = desc_words.iterator.raw_ptr()
     src_words = Pointer(base_desc.get_ptr(), dtype=cutlass.Int64)
     cu = cutlass.make_array_view(cu_seqlens)
@@ -103,6 +106,8 @@ def emit_seq_descs(
         for i in cutlass.range_constexpr(TENSOR_MAP_QWORDS):
             (dptr + i).store((src_words + i).load())
         addr = base + cutlass.Int64(cu_b) * cutlass.Int64(base_ptr.stride[0])
+        if cutlass.const_expr(place is not None):
+            addr = base + cutlass.Int64(place[b]) * cutlass.Int64(expand_num) * cutlass.Int64(base_ptr.stride[0])
         if cutlass.const_expr(seq_plan is not None):
             if cutlass.const_expr(plan_field == SEQ_PLAN_QO):
                 addr = base + cutlass.Int64(seq_plan[b, SEQ_PLAN_QO]) * cutlass.Int64(base_ptr.stride[0])
@@ -335,6 +340,7 @@ def emit_family_descs(
     seq_plan=None,
     plan_field: cutlass.Constexpr[int] = 0,
     late_words=None,
+    place=None,
 ) -> None:
     """Per-BATCH descriptor family of a sub-token operand with ``slots`` slots per token (:func:`expanded_view`).
     ``slots == 1``: the operand's rows are uniform and ``base_desc`` is the (dim, head, row) map with the
@@ -347,7 +353,21 @@ def emit_family_descs(
     ``seq_plan[b, plan_field]``) and ``late_words`` (a second family that many words behind) as in :func:`emit_seq_descs`."""
     base_ptr = expanded_view(base_ptr, slots, expand_num)
     if cutlass.const_expr(slots == 1):
-        emit_seq_descs(base_desc, desc_words, cu_seqlens, base_ptr, n_batch, 2, expand_num, lanes, seq_plan, plan_field, late_words=late_words, late_tokens=b_t)
+        emit_seq_descs(
+            base_desc,
+            desc_words,
+            cu_seqlens,
+            base_ptr,
+            n_batch,
+            2,
+            expand_num,
+            lanes,
+            seq_plan,
+            plan_field,
+            late_words=late_words,
+            late_tokens=b_t,
+            place=place,
+        )
     else:
         full_tokens = b_t // slots
         n_slots = 1 if b_t % slots == 0 else slots + 1
@@ -370,6 +390,8 @@ def emit_family_descs(
                     if emit:
                         dptr = desc_base + s * arr_words + b * cutlass.Int32(TENSOR_MAP_QWORDS)
                         addr = base + cutlass.Int64(cu_b) * cutlass.Int64(base_ptr.stride[0])
+                        if cutlass.const_expr(place is not None):
+                            addr = base + cutlass.Int64(place[b]) * cutlass.Int64(base_ptr.stride[0])
                         tokens_b = s_b
                         if cutlass.const_expr(seq_plan is not None):
                             addr = base + cutlass.Int64(seq_plan[b, plan_field])

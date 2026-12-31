@@ -141,6 +141,9 @@ sdpa/frost/test_sdpa_bwd_mxfp8_sm100.py::test_dense[bf16]	bwd mxfp8 SM100 (two-k
 sdpa/frost/test_sdpa_bwd_mxfp8_sm100.py::test_causal	bwd mxfp8 SM100 | causal
 sdpa/frost/test_sdpa_bwd_mxfp8_sm100.py::test_gqa	bwd mxfp8 SM100 | GQA
 sdpa/frost/test_sdpa_bwd_mxfp8_sm100.py::test_ragged_tails	bwd mxfp8 SM100 | ragged tails
+sdpa/frost/test_sdpa_bwd_d256_fp8_sm100.py::test_graph_numerics[mha-full-bf16]	bwd fp8 D256 chain | dense | bf16 grads
+sdpa/frost/test_sdpa_bwd_d256_fp8_sm100.py::test_graph_numerics[gqa-causal-tail-e4m3]	bwd fp8 D256 chain | causal GQA, S tail | e4m3 grads
+sdpa/frost/test_sdpa_bwd_d256_fp8_sm100.py::test_graph_numerics[gqa-rect-tail-fp16]	bwd fp8 D256 chain | residual mask (S_q tail) | fp16 grads
 sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py::test_dense[gqa]	bwd mxfp8 d128 BHSD (CuTeDSL prep / dK-dV / persistent dQ chain) | dense | GQA 8/2, walk split
 sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py::test_sequence_tails[s100]	bwd mxfp8 d128 BHSD | sequence tail (S % 256 != 0): clipped maps, -inf LSE rows, dQ key mask
 sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py::test_causal[gqa-512]	bwd mxfp8 d128 BHSD | causal

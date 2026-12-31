@@ -114,11 +114,95 @@ def _copy_atom(dtype, num_bits_per_copy: int):
     return cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=num_bits_per_copy)
 
 
+def check_bi_token_rows(capacity, *operands):
+    """Check the common BI prefix before either routing or reducing can touch it."""
+    rows = tuple(tensor.shape[0] for tensor in operands if tensor is not None)
+    static = {n for n in rows if isinstance(n, int)}
+    if len(static) > 1 or any(n < 1 or n > capacity for n in static):
+        raise ValueError(f"BI token operands must have the same row count in [1, {capacity}], got {rows}.")
+    if all(isinstance(n, int) for n in rows):
+        return
+
+    # A shared SymInt checks equality in TVM-FFI. Direct JIT calls can have
+    # independent dynamic extents, and both paths need the workspace bound.
+    # Use the same host-side error return as a failed CuTe CUDA launch.
+    from cutlass._mlir.dialects import cuda as cuda_dialect
+
+    tokens = Int64(rows[0])
+    invalid = (tokens < 1) | (tokens > capacity)
+    for n in rows[1:]:
+        invalid = invalid | (Int64(n) != tokens)
+    status = Int32(invalid) * int(cuda.CUresult.CUDA_ERROR_INVALID_VALUE)
+    cuda_dialect.return_if_error([status.ir_value()])
+
+
+@cute.jit
+def _load_router_vectors(router, src, registers, actual_elements, elements_per_vector):
+    """Load complete, aligned vectors and scalarize the remaining valid routes."""
+    grid_threads = router.router_data_cta_count * router.router_warps_per_cta * 32
+    tile_span = grid_threads * elements_per_vector
+    max_elements = router.max_tokens_per_rank * router.topk
+    flat = cute.make_tensor(src.iterator, cute.make_layout((max_elements,)))
+    reg_vectors = cute.zipped_divide(registers, (elements_per_vector,))
+    vector_bits = elements_per_vector * src.dtype.width
+    atom = _copy_atom(src.dtype, vector_bits)
+    # FP32 scores may start at any 4-byte boundary. Their vectors span 16 bytes
+    # for Int32 indices and 8 for Int64. All vector offsets preserve base alignment.
+    check_alignment = src.iterator.max_alignment < vector_bits // 8
+    vector_aligned = True
+    if cutlass.const_expr(check_alignment):
+        vector_aligned = (src.iterator.toint() & Int64(vector_bits // 8 - 1)) == Int64(0)
+    for load_round in cutlass.range_constexpr(ceil_div(max_elements, tile_span)):
+        start = Int32(load_round * tile_span) + router._router_grid_thread_idx * Int32(elements_per_vector)
+        if (start + Int32(elements_per_vector) <= actual_elements) & vector_aligned:
+            # Dividing a singleton input layout would give the vector a zero stride.
+            vector = cute.make_tensor(src.iterator + start, cute.make_layout((elements_per_vector,)))
+            cute.copy(atom, mark_alignment(vector, vector_bits // 8), reg_vectors[None, load_round])
+        elif cutlass.const_expr(check_alignment or router.batch_invariant or max_elements % elements_per_vector != 0):
+            for i in cutlass.range_constexpr(elements_per_vector):
+                if start + Int32(i) < actual_elements:
+                    registers[load_round * elements_per_vector + i] = flat[start + Int32(i)]
+
+
+@cute.jit
+def _load_router_registers(router, topk_indices: cute.Tensor, topk_scores: Optional[cute.Tensor]):
+    """Keep the two metadata routers' register order and live prefix identical."""
+    elements_per_vector = 128 // topk_indices.dtype.width
+    grid_threads = router.router_data_cta_count * router.router_warps_per_cta * 32
+    tile_span = elements_per_vector * grid_threads
+    elements_per_thread = ceil_div(router.max_tokens_per_rank * router.topk, tile_span) * elements_per_vector
+    actual_token_count = Int32(router.max_tokens_per_rank)
+    if cutlass.const_expr(router.batch_invariant):
+        actual_token_count = cutlass.min(actual_token_count, Int32(topk_indices.shape[0]))
+    actual_elements = actual_token_count * Int32(router.topk)
+
+    raw_indices = cute.make_rmem_tensor((elements_per_thread,), topk_indices.dtype)
+    _load_router_vectors(router, topk_indices, raw_indices, actual_elements, elements_per_vector)
+    score_registers = None
+    if cutlass.const_expr(router.apply_topk_at_fc1):
+        score_registers = cute.make_rmem_tensor((elements_per_thread,), cutlass.Float32)
+        _load_router_vectors(router, topk_scores, score_registers, actual_elements, elements_per_vector)
+
+    expert_registers = raw_indices
+    if cutlass.const_expr(topk_indices.dtype.width == 64):
+        expert_registers = cute.make_rmem_tensor((elements_per_thread,), cutlass.Int32)
+        raw_indices_i32 = cute.recast_tensor(raw_indices, cutlass.Int32)
+        for register_idx in cutlass.range_constexpr(elements_per_thread):
+            expert_registers[register_idx] = raw_indices_i32[2 * register_idx]
+    return expert_registers, score_registers, actual_token_count
+
+
+DEFAULT_POOL_SOURCE_INTERLEAVE: int = 128
+
+
 class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
     """Sort and push routing metadata into each destination rank's final pool."""
 
     router_smem_limit_bytes: ClassVar[int] = 227 * 1024
     router_warps_per_cta: ClassVar[int] = 16
+    router_size_matrix_in_gmem: ClassVar[bool] = False
+    router_maximum_cta_capacity: ClassVar[int] = 16384
+    router_reserved_cta_count: ClassVar[int] = 0
 
     sizes_by_rank_region = "nvlink.token_comm.sizes_by_rank"
     sizes_region = "nvlink.token_comm.sizes"
@@ -163,6 +247,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             "topk": int,
             "max_tokens_per_rank": int,
             "apply_topk_at_fc1": bool,
+            "batch_invariant": OptionalRequirement(bool),
             # The FC1 activation was quantized from x / s_t; the router carries s_t to the pool.
             "fc1_activation_per_token_scale": OptionalRequirement(bool),
         }
@@ -181,7 +266,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             # (adaptive_route.py). 0 (the default) reads them as slot ids.
             "adaptive_route_experts": OptionalRequirement(int),
             # > 0: inside an expert the source ranks take turns in blocks of this many tokens instead of
-            # each owning one contiguous segment. 0 (the default) keeps the segments.
+            # each owning one contiguous segment. Defaults to 128 for one NVLink domain (0 disables it).
             "pool_source_interleave": OptionalRequirement(int),
         }
 
@@ -189,17 +274,18 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         self._validate_desc_inputs(problem_desc, impl_desc)
 
         self.adaptive_route_experts = int(impl_desc.get("adaptive_route_experts", 0) or 0)
-        raw_interleave = impl_desc.get("pool_source_interleave", 0)
-        if raw_interleave is None:
-            raw_interleave = 0
-        if isinstance(raw_interleave, bool) or not isinstance(raw_interleave, int):
-            raise ValueError(f"pool_source_interleave must be a Python int, got {raw_interleave!r}.")
-        self.pool_source_interleave = raw_interleave
         self.world_size = problem_desc["world_size"]
         self.ranks_per_node = impl_desc.get("ranks_per_node", self.world_size)
         if self.ranks_per_node <= 0 or self.world_size % self.ranks_per_node != 0:
             raise ValueError(f"ranks_per_node={self.ranks_per_node} must divide world_size={self.world_size}.")
         self.num_nodes = self.world_size // self.ranks_per_node
+        default_interleave = DEFAULT_POOL_SOURCE_INTERLEAVE if self.num_nodes == 1 else 0
+        raw_interleave = impl_desc.get("pool_source_interleave", default_interleave)
+        if raw_interleave is None:
+            raw_interleave = default_interleave
+        if isinstance(raw_interleave, bool) or not isinstance(raw_interleave, int):
+            raise ValueError(f"pool_source_interleave must be a Python int, got {raw_interleave!r}.")
+        self.pool_source_interleave = raw_interleave
         self.expert_count = problem_desc["expert_count"]
         self.topk = problem_desc["topk"]
         if not 0 <= self.adaptive_route_experts <= self.expert_count:
@@ -209,6 +295,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             raise NotImplementedError("The adaptive route is implemented for one NVLink domain only.")
         self.max_tokens_per_rank = problem_desc["max_tokens_per_rank"]
         self.apply_topk_at_fc1 = problem_desc["apply_topk_at_fc1"]
+        self.batch_invariant = problem_desc.get("batch_invariant", False)
         self.fc1_activation_per_token_scale = bool(problem_desc.get("fc1_activation_per_token_scale", False))
 
         self.token_padding_block = impl_desc["token_padding_block"]
@@ -221,6 +308,11 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         self.router_elements_per_lane, self.router_data_cta_count = self._router_launch_configuration()
         self.router_tokens_per_cta = self.router_elements_per_lane * self.router_warps_per_cta * 32
         self.router_push_cta_count = ceil_div(self.expert_count, self.router_warps_per_cta)
+        if self.router_size_matrix_in_gmem:
+            # Push workers already partition by route, independently of expert count.
+            self.router_push_cta_count = min(
+                self.router_push_cta_count, max(1, self.promised_launchable_sm_count - self.router_reserved_cta_count)
+            )
         self.router_grid_cta_count = max(self.router_data_cta_count + 1, self.router_push_cta_count)
         # CTAs a subclass appends after the DATA / HELPER / PUSH roles start at this index.
         self.router_base_grid_cta_count = self.router_grid_cta_count
@@ -289,7 +381,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
 
         routed_token_capacity = self.max_tokens_per_rank * self.topk
         minimum_cta_capacity = 2048
-        maximum_cta_capacity = 16384
+        maximum_cta_capacity = self.router_maximum_cta_capacity
         maximum_data_cta_count = 128
         maximum_supported_tokens = maximum_cta_capacity * maximum_data_cta_count
         if routed_token_capacity > maximum_supported_tokens:
@@ -324,13 +416,14 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
 
         self._register_extra_data_smem(data_lifetime)
         helper_lifetime = overlay.add_lifetime("helper_cta")
-        helper_lifetime.register_tensor(
-            self.router_helper_size_matrix_region,
-            cutlass.Int32,
-            (self.world_size, self.expert_count_padded),
-            stride=(self.expert_count_padded, 1),
-            byte_alignment=16,
-        )
+        if not self.router_size_matrix_in_gmem:
+            helper_lifetime.register_tensor(
+                self.router_helper_size_matrix_region,
+                cutlass.Int32,
+                (self.world_size, self.expert_count_padded),
+                stride=(self.expert_count_padded, 1),
+                byte_alignment=16,
+            )
         helper_lifetime.register_tensor(
             self.router_helper_totals_region, cutlass.Int32, (self.expert_count_padded,), byte_alignment=16
         )
@@ -1120,7 +1213,10 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         owner_expert_begin = Int32(self._router_local_rank) * Int32(self.experts_per_rank)
         matrix_bytes = self.world_size * self.expert_count_padded * 4
 
-        size_matrix = self._router_smem_workspace.tensor(self.router_helper_size_matrix_region, smem_base)
+        if cutlass.const_expr(self.router_size_matrix_in_gmem):
+            size_matrix = self._device_workspace.tensor(self.sizes_by_rank_region)
+        else:
+            size_matrix = self._router_smem_workspace.tensor(self.router_helper_size_matrix_region, smem_base)
         padded_totals = self._router_smem_workspace.tensor(self.router_helper_totals_region, smem_base)
         prefix = self._router_smem_workspace.tensor(self.router_helper_prefix_region, smem_base)
         warp_totals = self._router_smem_workspace.tensor(self.router_helper_warp_totals_region, smem_base)
@@ -1143,14 +1239,15 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         iket.range_pop()
 
         iket.range_push("router.load_sizes_and_prefix")
-        if self._router_thread_idx == Int32(0):
-            cute.arch.mbarrier_arrive_and_expect_tx(load_mbarrier, Int32(matrix_bytes))
-            tma_load_1d(
-                size_matrix.iterator,
-                self._device_workspace.ptr(self.sizes_by_rank_region),
-                load_mbarrier,
-                Int32(matrix_bytes),
-            )
+        if cutlass.const_expr(not self.router_size_matrix_in_gmem):
+            if self._router_thread_idx == Int32(0):
+                cute.arch.mbarrier_arrive_and_expect_tx(load_mbarrier, Int32(matrix_bytes))
+                tma_load_1d(
+                    size_matrix.iterator,
+                    self._device_workspace.ptr(self.sizes_by_rank_region),
+                    load_mbarrier,
+                    Int32(matrix_bytes),
+                )
 
         padded_expert_rounds = ceil_div(self.expert_count_padded, block_thread_count)
         for expert_round in cutlass.range_constexpr(padded_expert_rounds):
@@ -1177,7 +1274,8 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             if local_expert < Int32(self.experts_per_rank):
                 pool_expert_base[local_expert] = prefix[owner_expert_begin + local_expert] - prefix[owner_expert_begin]
 
-        cute.arch.mbarrier_wait(load_mbarrier, 0)
+        if cutlass.const_expr(not self.router_size_matrix_in_gmem):
+            cute.arch.mbarrier_wait(load_mbarrier, 0)
         iket.range_pop()
 
         iket.range_push("router.build_push_destinations")
@@ -1209,7 +1307,16 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
                         self.ranks_per_node
                     )
                     if Int32(ring_position) < local_ring_position:
-                        source_ring_offset = source_ring_offset + size_matrix[source_rank, global_expert]
+                        if cutlass.const_expr(self.router_size_matrix_in_gmem):
+                            # Only this node's source rows were published. Remote
+                            # destination entries are never consumed by metadata push.
+                            if destination_node_base == self._router_node_base:
+                                source_ring_offset = source_ring_offset + cute.arch.load(
+                                    size_matrix.iterator + source_rank * Int32(self.expert_count_padded) + global_expert,
+                                    Int32, cop="cg",
+                                )
+                        else:
+                            source_ring_offset = source_ring_offset + size_matrix[source_rank, global_expert]
                 if cutlass.const_expr(self.pool_source_interleave > 0):
                     # The push adds the round-robin offset per route; the table keeps the expert's pool base.
                     source_ring_offset = Int32(0)
@@ -1223,69 +1330,21 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             )
         iket.range_pop()
 
+    @property
+    def logical_expert_count(self) -> int:
+        return self.expert_count
+
+    @cute.jit
+    def _map_route_expert(self, expert: Int32, token: Int32) -> Int32:
+        return expert
+
     @cute.jit
     def _load_router_inputs(
         self, topk_indices: cute.Tensor, topk_scores: Optional[cute.Tensor]
     ) -> Tuple[cute.Tensor, Optional[cute.Tensor]]:
-        elements_per_vector = 128 // topk_indices.dtype.width
-        grid_thread_count = self.router_data_cta_count * self.router_warps_per_cta * 32
-        tile_span = elements_per_vector * grid_thread_count
-        maximum_elements = self.max_tokens_per_rank * self.topk
-        actual_token_count = Int32(self.max_tokens_per_rank)
-        actual_elements = Int32(maximum_elements)
-        load_round_count = ceil_div(maximum_elements, tile_span)
-        elements_per_thread = load_round_count * elements_per_vector
-
-        topk_flat = cute.make_tensor(topk_indices.iterator, cute.make_layout((maximum_elements,)))
-        topk_vectors = cute.logical_divide(cute.zipped_divide(topk_flat, (tile_span,)), (elements_per_vector, None))
-        load_atom = _copy_atom(topk_indices.dtype, 128)
-        expert_registers = cute.make_rmem_tensor((elements_per_thread,), cutlass.Int32)
-        if cutlass.const_expr(topk_indices.dtype.width == 64):
-            raw_indices = cute.make_rmem_tensor((elements_per_thread,), topk_indices.dtype)
-            raw_vectors = cute.zipped_divide(raw_indices, (elements_per_vector,))
-            for load_round in cutlass.range_constexpr(load_round_count):
-                tile_begin = Int32(load_round * tile_span) + self._router_grid_thread_idx * Int32(elements_per_vector)
-                if tile_begin < actual_elements:
-                    cute.copy(
-                        load_atom,
-                        mark_alignment(topk_vectors[(None, self._router_grid_thread_idx), load_round], 16),
-                        raw_vectors[None, load_round],
-                    )
-        else:
-            expert_vectors = cute.zipped_divide(expert_registers, (elements_per_vector,))
-            for load_round in cutlass.range_constexpr(load_round_count):
-                tile_begin = Int32(load_round * tile_span) + self._router_grid_thread_idx * Int32(elements_per_vector)
-                if tile_begin < actual_elements:
-                    cute.copy(
-                        load_atom,
-                        mark_alignment(topk_vectors[(None, self._router_grid_thread_idx), load_round], 16),
-                        expert_vectors[None, load_round],
-                    )
-
-        score_registers = None
-        if cutlass.const_expr(self.apply_topk_at_fc1):
-            score_registers = cute.make_rmem_tensor((elements_per_thread,), cutlass.Float32)
-            scores_flat = cute.make_tensor(topk_scores.iterator, cute.make_layout((maximum_elements,)))
-            score_vectors = cute.logical_divide(
-                cute.zipped_divide(scores_flat, (tile_span,)), (elements_per_vector, None)
-            )
-            score_atom = _copy_atom(cutlass.Float32, elements_per_vector * 32)
-            score_register_vectors = cute.zipped_divide(score_registers, (elements_per_vector,))
-            for load_round in cutlass.range_constexpr(load_round_count):
-                tile_begin = Int32(load_round * tile_span) + self._router_grid_thread_idx * Int32(elements_per_vector)
-                if tile_begin < actual_elements:
-                    cute.copy(
-                        score_atom,
-                        mark_alignment(score_vectors[(None, self._router_grid_thread_idx), load_round], 16),
-                        score_register_vectors[None, load_round],
-                    )
-
+        expert_registers, score_registers, actual_token_count = _load_router_registers(self, topk_indices, topk_scores)
         expert_registers_u32 = cute.recast_tensor(expert_registers, cutlass.Uint32)
-        if cutlass.const_expr(topk_indices.dtype.width == 64):
-            raw_indices_i32 = cute.recast_tensor(raw_indices, cutlass.Int32)
-        for register_idx in cutlass.range_constexpr(elements_per_thread):
-            if cutlass.const_expr(topk_indices.dtype.width == 64):
-                expert_registers[register_idx] = raw_indices_i32[2 * register_idx]
+        for register_idx in cutlass.range_constexpr(cute.size(expert_registers)):
             token_idx, topk_slot = self._router_value_coordinate(register_idx, topk_indices.dtype)
             if cutlass.const_expr(self.adaptive_route_experts > 0):
                 # Expert ids: count the live rows' picks and route each through the layer's tables; any other
@@ -1302,17 +1361,19 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
                         self._router_local_rank,
                     )
                     if cutlass.const_expr(self.dropped_pick_cells is not None):
-                        if expert_registers_u32[register_idx] >= cutlass.Uint32(self.expert_count):
+                        if expert_registers_u32[register_idx] >= cutlass.Uint32(self.logical_expert_count):
                             self._zero_dropped_pick_cells(self._device_workspace, token_idx * Int32(self.topk) + topk_slot)
                 else:
                     expert_registers[register_idx] = Int32(-1)
-                is_invalid = expert_registers_u32[register_idx] >= cutlass.Uint32(self.expert_count)
+                is_invalid = expert_registers_u32[register_idx] >= cutlass.Uint32(self.logical_expert_count)
             else:
-                is_invalid = (expert_registers_u32[register_idx] >= cutlass.Uint32(self.expert_count)) | (
+                is_invalid = (expert_registers_u32[register_idx] >= cutlass.Uint32(self.logical_expert_count)) | (
                     token_idx >= actual_token_count
                 )
             if is_invalid:
                 expert_registers[register_idx] = Int32(self.expert_count_padded)
+            else:
+                expert_registers[register_idx] = self._map_route_expert(expert_registers[register_idx], token_idx)
         return expert_registers, score_registers
 
     @cute.jit
@@ -1572,7 +1633,9 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
             "ring_retire_threshold": OptionalRequirement(Optional[int]),
         }
 
-    def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
+    def __init__(
+        self, problem_desc: ProblemDesc, impl_desc: ImplDesc, *, token_in_grouped_depth1: bool = False
+    ) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
 
         self.world_size = problem_desc["world_size"]
@@ -1670,6 +1733,11 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
         if self.gate_release_percent != 100 and self.combine_gated_warps == 0:
             raise ValueError("combine_gate_release_percent requires combine_gated_warps > 0.")
         self.dispatch_gate_threshold = self.dispatch_cta_count * self.dispatch_warp_count * self.gate_release_percent // 100
+        # Opt-in (the non-swap-AB kernel sets it at comm_stage_depths[0] == 1 with dispatch_sf_group == 4): the
+        # grouped token_in loop on a ring of one stage; see token_in_grouped. A constructor argument, not a descriptor
+        # key: a kernel that forwards its caller's descriptor here (the swap-AB kernel) cannot turn it on without
+        # naming it.
+        self.token_in_grouped_depth1 = token_in_grouped_depth1
 
         self._validate_configuration()
         self._router = self._make_router(problem_desc, impl_desc)
@@ -1709,6 +1777,15 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
     def dispatch_stage_depth(self) -> int:
         """Tokens one token_in warp keeps in flight; ``1`` is the single-buffered loop."""
         return self.comm_stage_depths[0]
+
+    @property
+    def token_in_grouped(self) -> bool:
+        """token_in runs the grouped loop (``_token_in_multi_stage``): at every depth above 1, and at depth 1 with
+        the opt-in ``token_in_grouped_depth1``. There the ring has one stage per warp: a group's tokens are pulled
+        one at a time (one token in flight, as in the single-buffered loop), and their scale rows still leave as
+        one group through the scale group buffer, which is the only SMEM the argument adds to depth 1."""
+        # getattr: host stand-ins of this component (contract tests) may lack the field.
+        return self.dispatch_stage_depth > 1 or getattr(self, "token_in_grouped_depth1", False)
 
     @property
     def combine_stage_depth(self) -> int:
@@ -1773,6 +1850,7 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
                 combine_stage_depth=self.combine_stage_depth,
                 token_back_schedule_mode=self.token_back_schedule_mode,
                 token_back_mode=self.token_back_mode,
+                tokens_per_block=self.tokens_per_fc1_ready_slot,
             )
             # Dispatch may need a token-back retirement before any dispatch warp can finish.
             if self.fc2_output_in_ring and self.combine_gated_warps == self.combine_warp_count and self.dispatch_gate_threshold > 0:
@@ -1847,6 +1925,21 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
                 raise NotImplementedError(
                     "token_in_stage_split with reuse_dispatch_warps requires comm_stage_depths[1]=1."
                 )
+        # getattr: contract-test stand-ins lack the field.
+        if getattr(self, "token_in_grouped_depth1", False):
+            # Built for one configuration: the fused NVLink-domain component, a quantized wire in groups of four,
+            # standalone token-back (the grouped loop returns before the transfer-lifetime barrier of the other
+            # modes), no ring (the grouped loop has no ring rows). A depth above 1 is grouped anyway; the split stage
+            # needs the BF16 wire.
+            if (
+                type(self) is not TokenCommNonDeterministic or self.cta_specialized or self.dispatch_stage_depth != 1
+                or not self.activation_is_quantized or self.dispatch_sf_group != 4 or self.ring_enabled
+                or (self.token_back_enabled and self.token_back_mode != "standalone_warps")
+            ):
+                raise NotImplementedError(
+                    "token_in_grouped_depth1 is built for the fused NVLink-domain component at comm_stage_depths[0]=1 "
+                    "with a quantized wire, dispatch_sf_group=4, standalone token-back and ring_token_blocks=0."
+                )
 
         if self.token_back_enabled and self.combine_stage_depth > 1:
             if self.token_back_schedule_mode != "static":
@@ -1856,7 +1949,12 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
 
     @staticmethod
     def validate_ring_paths(
-        *, dispatch_stage_depth: int, combine_stage_depth: int, token_back_schedule_mode: str, token_back_mode: str
+        *,
+        dispatch_stage_depth: int,
+        combine_stage_depth: int,
+        token_back_schedule_mode: str,
+        token_back_mode: str,
+        tokens_per_block: int,
     ) -> None:
         """Refuse a ring workspace that the token-in and token-back paths of this component cannot serve.
 
@@ -1865,9 +1963,13 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
         where that ring would save nothing the kernel runs without it and the component never sees it, and a
         requested ring is checked as a ring whatever the problem size.
         """
-        if dispatch_stage_depth != 1:
-            # The staged token_in loop has no ring rows and no admission.
-            raise NotImplementedError("The ring workspace requires comm_stage_depths[0]=1.")
+        if dispatch_stage_depth != 1 and tokens_per_block % 128 != 0:
+            # Grouped scale stores of _token_in_multi_stage span one 128-row scale atom; every 128-row atom must
+            # sit inside one ring token block.
+            raise NotImplementedError(
+                "The ring workspace with comm_stage_depths[0]>1 requires a token tile divisible by 128 "
+                f"(got {tokens_per_block})."
+            )
         if token_back_mode == "standalone_warps":
             # The local FC2 output of this mode is in the ring (fc2_output_in_ring).
             if combine_stage_depth != 1:
@@ -2436,7 +2538,7 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
         dispatch_rings = self.dispatch_warp_count
         dispatch_depth = self.dispatch_stage_depth
         sf_padded = self.activation_sf_hidden_padded
-        if dispatch_depth == 1:
+        if not self.token_in_grouped:
             activation_shape = (dispatch_rings, self.activation_hidden_size // self._token_in_stage_chunk_count)
             sf_shape = (dispatch_rings, (self.activation_sf_vector_size, sf_padded))
             sf_stride = (sf_padded, (0, 1))
@@ -2462,11 +2564,12 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
                 stride=sf_stride,
                 byte_alignment=16,
             )
-        if self.activation_is_quantized and self.dispatch_stage_depth > 1:
+        if self.activation_is_quantized and self.token_in_grouped:
             # One k-group of a token group, laid out the way the destination wants it. Shares the token_in
             # lifetime because it is only live between a group's first arrival and its scale store. The
             # condition is the depth rather than the group size, because it is the depth that selects the
-            # grouped loop -- a group of one still stages its scales here.
+            # grouped loop -- a group of one still stages its scales here. (Depth 1 with token_in_grouped_depth1
+            # runs the grouped loop too: token_in_grouped.)
             staging_lifetime.register_tensor(
                 self.token_in_sf_group_region,
                 self.activation_sf_dtype,
@@ -2628,6 +2731,7 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
 
         A depth that is a multiple of the group reads a whole group at once. A smaller depth (a divisor of
         the group) reads the group in batches of ``depth`` tokens; only the scale group buffer spans the group.
+        Depth 1 (opt-in ``token_in_grouped_depth1``) is the smallest such ring: batches of one token on stage 0.
         """
         group_size = self.dispatch_sf_group
         depth = self.dispatch_stage_depth
@@ -2736,6 +2840,37 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
                 group_in_this_expert = first_group_in_this_expert + group_round * global_warp_count - expert_group_begin
                 block_idx = group_in_this_expert // Int32(32)
                 column_in_block = group_in_this_expert - block_idx * Int32(32)
+                if cutlass.const_expr(self.ring_enabled):
+                    # Each 128-row scale atom sits inside one ring token block (validated: tokens_per_fc1_ready_slot % 128 == 0),
+                    # so all tokens in this group share one ready slot and one ring slot. Skip empty padding groups so a
+                    # warp that contributes no ready flag never writes into a ring slot after that block can retire.
+                    sf_blocks_per_ring_slot = self.tokens_per_fc1_ready_slot // 128
+                    group_has_valid_token = block_idx * Int32(128) + column_in_block < expert_token_count
+                    ring_ready_slot_idx = expert_ready_slot_begin + block_idx // Int32(sf_blocks_per_ring_slot)
+                    ring_slot = ring_ready_slot_idx % Int32(self.ring_token_blocks)
+                    ring_sub_block = block_idx % Int32(sf_blocks_per_ring_slot)
+                    ring_group_row_base = (
+                        ring_slot * Int32(self.tokens_per_fc1_ready_slot)
+                        + ring_sub_block * Int32(128)
+                        + column_in_block
+                    )
+                    # Keep loop-carried state order explicit when flag_tracker is rebound on ring wait.
+                    pull_phase_mask = pull_phase_mask
+                    if group_has_valid_token:
+                        if ring_ready_slot_idx >= Int32(self.ring_token_blocks):
+                            retired = self._previous_occupant_retired(ring_ready_slot_idx)
+                            if not retired:
+                                if cutlass.const_expr(self.token_in_flag_batch > 1):
+                                    # Drain any in-flight bulk stores before publishing held flags and sleeping.
+                                    cute.arch.cp_async_bulk_wait_group(0)
+                                    cute.arch.sync_warp()
+                                    flag_tracker.fire()
+                                    flag_tracker = flag_tracker.drained()
+                                iket.range_push("token_in.ring_wait")
+                                while not retired:
+                                    nanosleep(500)
+                                    retired = self._previous_occupant_retired(ring_ready_slot_idx)
+                                iket.range_pop()
 
                 for token_in_group in cutlass.range_constexpr(group_size):
                     if cutlass.const_expr(group_stage_sets == 0 and token_in_group % batch_tokens == 0):
@@ -2767,10 +2902,13 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
                             (pull_phase_mask >> stage_idx) & Int32(1),
                         )
                         pull_phase_mask = pull_phase_mask ^ (Int32(1) << stage_idx)
+                        if cutlass.const_expr(self.ring_enabled):
+                            pool_row_idx = ring_group_row_base + Int32(32 * token_in_group)
+                        else:
+                            pool_row_idx = pool_expert_base + token_in_expert
                         destination_activation = cute.make_ptr(
                             self.activation_dtype,
-                            fc1_activation_pointer.toint()
-                            + Int64(pool_expert_base + token_in_expert) * Int64(self.bytes_per_token),
+                            fc1_activation_pointer.toint() + Int64(pool_row_idx) * Int64(self.bytes_per_token),
                             AddressSpace.gmem,
                             assumed_align=16,
                         )
@@ -2832,28 +2970,37 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
                         cute.arch.cp_async_bulk_wait_group(0)
                 cute.arch.sync_warp()
 
-                sf_block_byte_base = Int64(expert_sf_begin + block_idx * Int32(128)) // Int64(128) * Int64(
-                    sf_block_bytes
-                ) + Int64(column_in_block) * Int64(4 * group_size)
-                for store_round in cutlass.range_constexpr(ceil_div(k_groups, 32)):
-                    k_group_idx = Int32(store_round * 32) + lane_idx
-                    if k_group_idx < Int32(k_groups):
-                        destination_sf = cute.make_tensor(
-                            cute.make_ptr(
-                                self.activation_sf_dtype,
-                                fc1_activation_sf_pointer.toint()
-                                + sf_block_byte_base
-                                + Int64(k_group_idx) * Int64(512),
-                                AddressSpace.gmem,
-                                assumed_align=16,
-                            ),
-                            cute.make_layout(4 * group_size),
-                        )
-                        cute.copy(
-                            store_atom,
-                            sf_group[transfer_warp_idx, k_group_idx, None],
-                            destination_sf,
-                        )
+                if cutlass.const_expr(self.ring_enabled):
+                    ring_sf_block_idx = ring_slot * Int32(sf_blocks_per_ring_slot) + ring_sub_block
+                    sf_block_byte_base = Int64(ring_sf_block_idx) * Int64(sf_block_bytes) + Int64(
+                        column_in_block
+                    ) * Int64(4 * group_size)
+                    store_sf = group_has_valid_token
+                else:
+                    sf_block_byte_base = Int64(expert_sf_begin + block_idx * Int32(128)) // Int64(128) * Int64(
+                        sf_block_bytes
+                    ) + Int64(column_in_block) * Int64(4 * group_size)
+                    store_sf = True
+                if store_sf:
+                    for store_round in cutlass.range_constexpr(ceil_div(k_groups, 32)):
+                        k_group_idx = Int32(store_round * 32) + lane_idx
+                        if k_group_idx < Int32(k_groups):
+                            destination_sf = cute.make_tensor(
+                                cute.make_ptr(
+                                    self.activation_sf_dtype,
+                                    fc1_activation_sf_pointer.toint()
+                                    + sf_block_byte_base
+                                    + Int64(k_group_idx) * Int64(512),
+                                    AddressSpace.gmem,
+                                    assumed_align=16,
+                                ),
+                                cute.make_layout(4 * group_size),
+                            )
+                            cute.copy(
+                                store_atom,
+                                sf_group[transfer_warp_idx, k_group_idx, None],
+                                destination_sf,
+                            )
                 cute.arch.sync_warp()
 
                 for token_in_group in cutlass.range_constexpr(group_size):
@@ -3081,7 +3228,7 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
             )
             sizes_ready_barrier.arrive()
 
-        if cutlass.const_expr(self.dispatch_stage_depth > 1):
+        if cutlass.const_expr(self.token_in_grouped):
             self._token_in_multi_stage(
                 smem_workspace,
                 smem_base,

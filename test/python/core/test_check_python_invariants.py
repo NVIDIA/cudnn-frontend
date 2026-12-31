@@ -46,24 +46,6 @@ def test_kernel_rule_applies_only_under_its_roots():
 
 
 @pytest.mark.parametrize(
-    "src, reported",
-    [
-        ('k.set_name_prefix("cudnn", remove_cutlass_symbol=True)\n', True),
-        ('k.set_name_prefix("cudnn", remove_cutlass_symbol=(True))\n', True),
-        ('k.set_name_prefix("cudnn", remove_cutlass_symbol=flag)\n', True),
-        ('k.set_name_prefix("cudnn", **{"remove_cutlass_symbol": True})\n', True),
-        ('k.set_name_prefix("cudnn", remove_cutlass_symbol=False)\n', False),
-        ('k.set_name_prefix("cudnn")  # never pass remove_cutlass_symbol=True\n', False),
-        ('"""Do not pass remove_cutlass_symbol=True."""\n', False),
-    ],
-)
-def test_cutlass_symbol_removal_is_read_from_the_call(src, reported):
-    errors = lint.check_file("python/cudnn/x.py", src)
-    assert bool(errors) == reported
-    assert all("remove_cutlass_symbol" in e for e in errors)
-
-
-@pytest.mark.parametrize(
     "call",
     [
         "torch.cuda.get_device_properties(0)",
@@ -294,7 +276,33 @@ def test_sm107_running_max_rule_only_on_kernel_bodies():
     assert lint.check_file("python/cudnn/sdpa/fwd/kernels/sm107/d128_x/host.py", "m = 1\n") == []
 
 
-def test_cutlass_symbol_component_stays():
+def test_cutlass_symbol_choice_is_per_kernel():
     src = 'k.set_name_prefix(f"cudnn_{NAME}", remove_cutlass_symbol=True)\n'
-    assert len(lint.check_file("python/cudnn/sdpa/fwd/x.py", src)) == 1
-    assert lint.check_file("python/cudnn/sdpa/fwd/x.py", 'k.set_name_prefix(f"cudnn_{NAME}")\n') == []
+    assert lint.check_file("python/cudnn/sdpa/fwd/x.py", src) == []
+
+
+def test_sm90_d128_multi_q_source_invariants():
+    path = Path(__file__).resolve().parents[3] / lint.SM90_D128_MULTI_Q
+    src = path.read_text(encoding="utf-8")
+    assert lint.check_file(lint.SM90_D128_MULTI_Q, src) == []
+    for old, new in (
+        ("bars.mb_tma_q_empty.arrive()", "pass"),
+        ("bars.mb_o_empty[o_slot].arrive()", "pass"),
+        ("bars.mb_tma_q_full.wait(q_full_phase)", "bars.mb_tma_q_full.wait(0)"),
+        ("tma_store_wait(0)", "tma_store_wait(1)"),
+    ):
+        assert lint.check_file(lint.SM90_D128_MULTI_Q, src.replace(old, new, 1)), old
+
+
+@pytest.mark.parametrize(
+    "src, errors",
+    [
+        ('def place(spec, facts):\n    """FROST ran 0.8 of engine 10 (study x)."""\n    return LEAD\n', 0),
+        ("# The backend returns a wrong O here: correctness, not speed.\n", 1),
+        ('"""Engine 9 crashes on this graph."""\n', 1),
+        ("# the default changes here\n", 0),
+    ],
+)
+def test_placement_carries_no_correctness_verdict(src, errors):
+    assert len(lint.check_file("python/cudnn/sdpa/fwd/placement.py", src)) == errors
+    assert lint.check_file("python/cudnn/sdpa/fwd/backend_guard.py", src) == []

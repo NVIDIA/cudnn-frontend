@@ -21,6 +21,22 @@ def _address_value(pointer_or_address, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def prefetch_global_l2(gmem_addr: Int64, *, loc=None, ip=None) -> None:
+    """Prefetch one cache line into L2 from global memory."""
+    llvm.inline_asm(
+        None,
+        [Int64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "prefetch.global.L2 [$0];",
+        "l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def nanosleep(sleep_cycles: int, *, loc: Optional[ir.Location] = None, ip: Optional[ir.InsertionPoint] = None) -> None:
     """Suspend the calling thread for approximately the requested nanoseconds."""
     if cutlass.const_expr(hasattr(cute.arch, "nanosleep")):
@@ -135,6 +151,27 @@ def situ_pair_tanh_approx(gate_pair, up_pair, beta: float, linear_beta: Optional
         beta_product = Float32(beta * linear_beta)
         soft_up = cute.arch.mul_packed_f32x2(tanh_up, (beta_product, beta_product))
     return cute.arch.mul_packed_f32x2(cute.arch.mul_packed_f32x2(tanh_gate, sigmoid_gate), soft_up)
+
+
+@dsl_user_op
+def special_register_u32(name: str, *, loc: Optional[ir.Location] = None,
+                         ip: Optional[ir.InsertionPoint] = None) -> Int32:
+    """Read ``%<name>`` (e.g. ``tid.x``, ``laneid``) as a side-effecting asm, so LLVM does not CSE it with an earlier
+    read: a kernel-top thread / lane index then dies early instead of staying live (or spilled) through a long
+    region and being reloaded after it."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [],
+            f"mov.u32 $0, %{name};",
+            "=r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
@@ -538,6 +575,43 @@ def stg_f32(address: Int64, value: Float32, predicate: Optional[Int32] = None, *
         "l,f,r",
         has_side_effects=True,
         asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def stg_u8(address: Int64, value: Int32, predicate: Int32, *, loc=None, ip=None) -> None:
+    """``if predicate: *(uint8_t *)address = value`` as one predicated ``st.global.b8`` (the low byte of ``value``).
+    The caller computes the address and value unconditionally: ptxas if-converts a guarded index computation into
+    predicated definitions, which do not end the old values' live ranges, so they stay loop-carried through an
+    enclosing loop."""
+    llvm.inline_asm(
+        None,
+        [Int64(address).ir_value(loc=loc, ip=ip), Int32(value).ir_value(loc=loc, ip=ip),
+         Int32(predicate).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .pred p;\n\t.reg .b16 h;\n\tsetp.ne.s32 p, $2, 0;\n\tcvt.u16.u32 h, $1;\n\t@p st.global.b8 [$0], h;\n\t}",
+        "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def stg_u32(address: Int64, value: Int32, predicate: Int32, *, loc=None, ip=None) -> None:
+    """``if predicate: *(uint32_t *)address = value`` as one predicated ``st.global.b32``."""
+    llvm.inline_asm(
+        None,
+        [Int64(address).ir_value(loc=loc, ip=ip), Int32(value).ir_value(loc=loc, ip=ip),
+         Int32(predicate).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $2, 0;\n\t@p st.global.b32 [$0], $1;\n\t}",
+        "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
     )
@@ -1209,7 +1283,20 @@ def tma_reduce_add_override(
         ip=ip,
     )
 
+@dsl_user_op
+def add_rn_bf16x2_words(a, b, *, loc=None, ip=None) -> Int32:
+    result = llvm.inline_asm(
+        T.i32(), [Int32(a).ir_value(loc=loc, ip=ip), Int32(b).ir_value(loc=loc, ip=ip)],
+        "add.rn.bf16x2 $0, $1, $2;", "=r,r,r",
+        has_side_effects=False, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+    )
+    return Int32(result)
+
+
+
 __all__ = [
+    "add_rn_bf16x2_words",
     "barrier_sync_unaligned",
     "TmaCacheHintEvictFirst",
     "cp_async_bulk_s2g",
@@ -1229,6 +1316,7 @@ __all__ = [
     "mbarrier_inval",
     "movmatrix_b16",
     "nanosleep",
+    "prefetch_global_l2",
     "read_clock64",
     "opaque_i32",
     "read_globaltimer_ns",
@@ -1247,6 +1335,8 @@ __all__ = [
     "stg_e8m0_from_f32",
     "stg_e8m0x8_from_f32",
     "stg_f32",
+    "stg_u8",
+    "stg_u32",
     "stg_v4_b32",
     "tma_load_1d",
     "fence_acq_rel_gpu",

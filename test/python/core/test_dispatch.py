@@ -978,6 +978,55 @@ def test_a_note_filter_set_before_planning_reaches_the_backend(monkeypatch):
     assert fake.calls == ["create_execution_plans", "create_execution_plans", "deselect_behavior_notes"], fake.calls
 
 
+class _Activations:
+    """Stands in for the tensors a caller holds while planning (weakref-able)."""
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("declined", ["fallback", "all"])
+def test_a_declined_heuristic_mode_does_not_retain_caller_frames(monkeypatch, declined):
+    """With the default [A, FALLBACK], FALLBACK can find no configs once A has
+    added its plans (measured: an SDPA graph on SM100). The swallowed error must
+    not stay referenced from the planning frame: its traceback holds that frame,
+    so the cycle kept every caller frame, and the tensors in it, alive until gc
+    ran. When every mode declines, the error is still raised, without a cycle."""
+    import gc
+    import weakref
+
+    from cudnn import cudnnGraphNotSupportedError, heur_mode
+
+    class Declines(_FakeBackend):
+        def create_execution_plans(self, heur):
+            if declined == "all" or heur == [heur_mode.FALLBACK]:
+                raise cudnnGraphNotSupportedError(f"No valid engine configs for {heur[0]}")
+            super().create_execution_plans(heur)
+
+    g = pygraph()
+    _offer(monkeypatch, StubEngine())
+    g.matmul(torch.randn(2, 3), torch.randn(3, 2))
+    g._lowered_graph = Declines(planned=False)
+    g._cpp_bog_done = True
+
+    def plan():
+        held = _Activations()  # a caller's local, as a training step's activations are
+        try:
+            g._create_backend_plans()
+        except cudnnGraphNotSupportedError as exc:
+            assert declined == "all" and "No valid engine configs" in str(exc)
+        else:
+            assert declined == "fallback" and g._cpp_plans_created
+        return weakref.ref(held)
+
+    was_enabled = gc.isenabled()
+    gc.disable()  # refcounting alone must free it, as it does between gc runs
+    try:
+        held = plan()
+        assert held() is None, "a declined mode's error kept the caller's frame alive"
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 @pytest.mark.cpu_only_test
 def test_cuda_graph_capture_declines_a_python_plan(monkeypatch):
     """populate/update_cuda_graph record the BACKEND's plan. On a python plan
@@ -2141,11 +2190,14 @@ def test_behavior_notes_follow_plan_configuration_and_selection(monkeypatch):
         pytest.param([(7, "B"), (9, "A")], 7, id="first-B-entry"),
         pytest.param([(1, None), (5, "FALLBACK")], None, id="no-A-or-B-entry"),
         pytest.param([], None, id="no-backend-plan"),
+        pytest.param([(9, "A", True), (8, "A")], 8, id="first-A-entry-barred"),
+        pytest.param([(9, "A", True), (7, "B", True)], None, id="every-A-and-B-entry-barred"),
     ],
 )
 def test_rank_hands_the_backend_lead_engine_to_a_family_that_declares_it(monkeypatch, entries, want):
-    """``rank`` gives a family whose facts declare ``backend_lead_engine`` the engine of the backend's first mode-A / B entry:
-    a mode-less delegate and FALLBACK entries never count, and no such entry is None (the placement keys on it)."""
+    """``rank`` gives a family whose facts declare ``backend_lead_engine`` the engine of the backend's first mode-A / B entry
+    that no filter bars: a mode-less delegate, FALLBACK and barred entries never count, and no such entry is None (the
+    placement keys on it)."""
     from dataclasses import dataclass
     from typing import Optional
 
@@ -2167,11 +2219,67 @@ def test_rank_hands_the_backend_lead_engine_to_a_family_that_declares_it(monkeyp
         def _facts_for(self, analyzer):
             return analyzer(self)
 
+        def _backend_entry_barred(self, cfg):
+            return cfg.cpp_index in barred
+
     family = object()
     monkeypatch.setattr(manifest, "family_for", lambda graph: family)
     monkeypatch.setattr(manifest, "resolve_heuristics", lambda fam: hook)
     monkeypatch.setattr(manifest, "resolve_analyzer", lambda fam: lambda graph: Facts())
     modes = {"A": cudnn.heur_mode.A, "B": cudnn.heur_mode.B, "FALLBACK": cudnn.heur_mode.FALLBACK, None: None}
-    plans = [PlanConfig(e, None, cpp_index=i, mode=modes[m]) for i, (e, m) in enumerate(entries)]
+    plans = [PlanConfig(e[0], None, cpp_index=i, mode=modes[e[1]]) for i, e in enumerate(entries)]
+    barred = {i for i, e in enumerate(entries) if e[2:] == (True,)}
     heuristics.rank(Graph(), [], plans, [cudnn.heur_mode.A, cudnn.heur_mode.B, cudnn.heur_mode.FALLBACK])
     assert seen and set(seen) == {want}, seen
+
+
+@pytest.mark.L0
+def test_backend_lead_engine_skips_an_entry_deselected_before_planning(monkeypatch):
+    """A restricted offer: ``deselect_engines()`` before planning bars the backend's first entry, so the lead engine a family
+    places against is the first entry that can still run, not the one the backend ranked first."""
+    from dataclasses import dataclass
+    from typing import Optional
+
+    import cudnn
+    from cudnn.engines import heuristics, manifest
+
+    def graph():
+        half, fp32 = cudnn.data_type.HALF, cudnn.data_type.FLOAT
+        g = pygraph(io_data_type=half, intermediate_data_type=fp32, compute_data_type=fp32)
+        a, b = (g.tensor(dim=[1, 64, 64], stride=[4096, 64, 1], data_type=half) for _ in range(2))
+        g.matmul(a, b).set_output(True).set_data_type(half)
+        return g
+
+    probe = graph()
+    lead = [c for c in probe.backend_plan_entries() if c.mode in (cudnn.heur_mode.A, cudnn.heur_mode.B)]
+    if not lead:
+        pytest.skip("the backend offers no mode-A / B plan for the probe matmul")
+    name = f"eng{lead[0].engine_id}_"  # every configuration of the backend's lead engine
+    names = [probe._lowered_graph.get_plan_name_at_index(c.cpp_index) for c in lead]
+    want = next((c.engine_id for c, n in zip(lead, names) if name not in n), None)
+    if want is None or want == lead[0].engine_id:
+        pytest.skip("the backend ranks a single engine in modes A / B for the probe matmul")
+
+    @dataclass(frozen=True)
+    class Facts:
+        backend_lead_engine: Optional[int] = None
+
+    seen = []
+
+    def hook(kind, facts, offered):
+        seen.append(facts.backend_lead_engine)
+        return []
+
+    unfiltered, restricted = graph(), graph()
+    restricted.deselect_engines([name])
+    entries = {g: g.backend_plan_entries() for g in (unfiltered, restricted)}  # the backend's answer, before the stub family
+    family = object()
+    monkeypatch.setattr(manifest, "family_for", lambda g: family)
+    monkeypatch.setattr(manifest, "resolve_heuristics", lambda fam: hook)
+    monkeypatch.setattr(manifest, "resolve_analyzer", lambda fam: lambda g: Facts())
+    modes = [cudnn.heur_mode.A, cudnn.heur_mode.B]
+    heuristics.rank(unfiltered, [], entries[unfiltered], modes)
+    assert set(seen) == {lead[0].engine_id}, seen
+    seen.clear()
+    heuristics.rank(restricted, [], entries[restricted], modes)
+    assert set(seen) == {want}, (name, names, seen)

@@ -294,7 +294,8 @@ def test_no_profiler_before_the_last_timed_request_and_the_run_says_its_steps_ar
     written = report.read_text()
     data = json.loads(written, parse_constant=lambda name: pytest.fail(f"the file holds {name}"))
     assert data == json.loads(json.dumps(outcome.data)) and perf_draft.screen(data) == screen, "the screen is rendered from the file's data and nothing else"
-    assert data["schema"] == perf_draft.SCHEMA == "model-sample-performance-draft/1" and data["kind"] == "run" and data["report_file"] == "report.json"
+    assert data["schema"] == perf_draft.SCHEMA == "model-sample-performance-draft/2" and data["kind"] == "run" and data["report_file"] == "report.json"
+    assert "benchmark_card" in data and data["benchmark_card"] is None, "a run without a benchmark card says so in its file: a run of what was typed"
     assert str(tmp_path) not in written and os.sep + "home" + os.sep not in written
     assert data["record"] == {"class": "orientation", "reasons": data["record"]["reasons"], "timing_role": "orientation", "performance_claim_eligible": False}
     assert data["record"]["reasons"][:2] == ["reduced model", "fallback rows present"] or data["record"]["reasons"][:2] == [
@@ -304,6 +305,11 @@ def test_no_profiler_before_the_last_timed_request_and_the_run_says_its_steps_ar
     protocol = data["protocol"]
     assert (protocol["draft_tokens"], protocol["new_tokens"], protocol["timed_requests"], protocol["warmup_new_tokens"]) == (3, 13, 2, 5)
     assert (protocol["launch_path"], protocol["launch_path_note"], protocol["acceptance"]) == ("python", perf_draft.FROM_PYTHON, "scheduled")
+    assert protocol["stop_rule"] == "forced", "sessions that were not told to keep the end tokens out: the end token ignored, as the screen line says"
+    # a file of this schema from before that field existed is of a run that ignored the end token: the same screen
+    before = json.loads(written)
+    del before["protocol"]["stop_rule"]
+    assert perf_draft.screen(before) == screen, "a file without protocol.stop_rule is rendered, with the words of a run that ignored the end token"
     assert protocol["prompt"]["tokens"] == 4 and protocol["prompt"]["source"] == "the seeded prompt" and len(protocol["prompt"]["ids_sha256"]) == 64
     assert set(data["statistics"]) == set(perf_draft.DEFINITIONS) and all(entry["definition"] and entry["unit"] for entry in data["statistics"].values())
     assert data["statistics"]["decode_rate"]["value"] is None and data["statistics"]["decode_rate"]["reason"] == perf_draft.SCHEDULED
@@ -324,6 +330,46 @@ def test_no_profiler_before_the_last_timed_request_and_the_run_says_its_steps_ar
         ValueError, match=r"^a report file of schema 'model-sample-performance/5' is not read by this version of the performance mode with draft"
     ):
         perf_draft.screen({"schema": "model-sample-performance/5"})
+    # nor is this mode's own file of the version before, which cannot say whether its run was the cell of a benchmark card
+    before = {key: value for key, value in data.items() if key != "benchmark_card"}
+    with pytest.raises(
+        ValueError, match=r"^a report file of schema 'model-sample-performance-draft/1' is not read by this version .* 'model-sample-performance-draft/2'$"
+    ):
+        perf_draft.screen({**before, "schema": "model-sample-performance-draft/1"})
+
+
+def test_a_report_with_draft_tokens_of_the_schema_before_is_refused_whichever_rule_of_a_forced_count_it_names(monkeypatch, tmp_path):
+    """The schema before this one, ``model-sample-performance-draft/1``, was written by runs that ignored the end token
+    -- without ``protocol.stop_rule``, then with the value ``forced`` -- and by runs that kept the end tokens out of the
+    model's token choice.  This version reads none of the three: the name decides, and ``perf_draft.screen`` says so in
+    one sentence on one line that names both schemas, whatever the file says of the rule.  This version's own file is
+    rendered with the words of the rule it names, and one that holds no such field as a run that ignored the end
+    token."""
+    from model_samples import perf, perf_draft
+
+    outcome, _, _, report = _mode(monkeypatch, tmp_path)
+    data = json.loads(report.read_text())
+    assert outcome.passed and data["schema"] == perf_draft.SCHEMA == "model-sample-performance-draft/2" and data["protocol"]["stop_rule"] == "forced"
+    refusal = "a report file of schema 'model-sample-performance-draft/1' is not read by this version of the performance mode with draft tokens, "
+    refusal += "which writes 'model-sample-performance-draft/2'"
+    line = "protocol    warm-up 5 new tokens | timed 13 new tokens x 2 requests, {}"
+    for rule, words in (
+        (None, "end token ignored"),
+        ("forced", "end token ignored"),
+        ("forced, end tokens kept out of the token choice", "end tokens kept out"),
+    ):
+        file = json.loads(json.dumps(data))
+        if rule is None:
+            del file["protocol"]["stop_rule"]
+        else:
+            file["protocol"]["stop_rule"] = rule
+        assert line.format(words) in perf_draft.screen(file), rule
+        assert rule is None or perf.STOP_WORDS[rule] == words
+        before = {key: value for key, value in file.items() if key != "benchmark_card"}  # the same run as the schema before wrote it
+        before["schema"] = "model-sample-performance-draft/1"
+        with pytest.raises(ValueError) as said:  # a KeyError is not one: it would pass through and fail the test
+            perf_draft.screen(before)
+        assert str(said.value) == refusal and "\n" not in str(said.value), rule
 
 
 def test_a_model_that_is_not_reduced_prints_its_rate_and_still_calls_itself_orientation(monkeypatch, tmp_path):
@@ -372,6 +418,80 @@ def test_a_model_that_is_not_reduced_prints_its_rate_and_still_calls_itself_orie
     assert written == [(len(lines), "the text of the checked request\n")], "once, behind the last line of the report"
 
 
+def test_the_mode_calls_a_run_controlled_only_where_no_block_call_of_a_step_was_launched_from_python(monkeypatch, tmp_path):
+    """What the mode calls its run is what the run observed, by a count.  The run of this module's session launches every
+    step from Python: its requests count the block calls of their steps (``Request.from_python``, from
+    ``Session.python_calls``), the file holds them, the launch path is ``python`` and the class ``orientation``.  The
+    same data with the observation of a run whose steps were two replays -- no block call from Python, nothing
+    written behind the second step, the drafter's own proposals verified, every condition of the plain mode met --
+    renders the screen of a controlled run: the record class without a reason, the launch path in its captured
+    sentence, the rate without ``(orientation)``.  One reason back, and it is an orientation figure again.  The
+    captured sentence says what the time between two host reads holds: two replays and one host read, and -- where
+    the timed requests verified scheduled tokens -- the copy of those tokens, which no recorded sequence holds."""
+    from model_samples import perf, perf_draft
+
+    outcome, said, events, report = _mode(monkeypatch, tmp_path, reduced=False, scheduled=False)
+    data = json.loads(report.read_text())
+    observed = data["protocol"]["from_python"]
+    steps = [len(made["kept"]) for made in data["requests"][1:3]]
+    assert observed["late_writes"] == [0, 0] and observed["block_calls"] == [count * (3 * 18 + 21) for count in steps], observed
+    assert data["protocol"]["launch_path"] == "python" and data["protocol"]["launch_path_note"] == perf_draft.FROM_PYTHON
+    assert data["record"]["class"] == "orientation" and "launched from Python" in data["record"]["reasons"]
+    captured = json.loads(json.dumps(data))
+    captured["record"] = {"class": perf.CONTROLLED, "reasons": [], "timing_role": "orientation", "performance_claim_eligible": False}
+    captured["protocol"].update(launch_path="captured", launch_path_note=perf_draft.CAPTURED, from_python={"block_calls": [0, 0], "late_writes": [0, 0]})
+    screen = perf_draft.screen(captured)
+    assert all(len(line) <= perf.WIDTH for line in screen), [line for line in screen if len(line) > perf.WIDTH]
+    assert screen[1] == "record class          controlled run in one process; a number of record is the median of 3 such runs"
+    path = screen.index(next(line for line in screen if line.startswith("launch path")))
+    told = " ".join(" ".join(screen[path : screen.index(next(line for line in screen if line.startswith("scope ")))]).split())
+    assert told == "launch path " + perf_draft.CAPTURED and "no block call of a step was launched from Python" in told
+    assert told.endswith(": the time between two host reads holds two replays and one host read")
+    assert "            both parts of a step replayed, no block call from Python" in screen
+    assert any(line.startswith("decode rate   ") for line in screen) and not any("(orientation)" in line for line in screen)
+    captured["record"] = {**captured["record"], "class": "orientation", "reasons": [perf_draft.FORCED]}
+    scheduled = perf_draft.CAPTURED + ", and the copy of the scheduled tokens into the window, launched from Python between the two replays"
+    captured["protocol"]["launch_path_note"] = scheduled
+    screen = perf_draft.screen(captured)
+    assert all(len(line) <= perf.WIDTH for line in screen), [line for line in screen if len(line) > perf.WIDTH]
+    record = " ".join(" ".join(screen[1 : screen.index(next(line for line in screen if line.startswith("launch path")))]).split())
+    assert record == "record class orientation, not a number of record: scheduled tokens verified in the place of the drafter's proposals"
+    path = screen.index(next(line for line in screen if line.startswith("launch path")))
+    told = " ".join(" ".join(screen[path : screen.index(next(line for line in screen if line.startswith("scope ")))]).split())
+    assert told == "launch path " + scheduled == "launch path " + perf_draft.CAPTURED + perf_draft.SCHEDULED_COPY
+    assert any(line.startswith("decode rate (orientation)   ") for line in screen)
+    # before the load the mode says what its session decided, and no more: no step recorded, its verify step alone, its drafter's passes too
+    before = [perf_draft.line(perf.Protocol(1, 2, 1), 3, 4, recorded) for recorded in (None, False, True)]
+    assert before[0] == perf_draft.line(perf.Protocol(1, 2, 1), 3, 4) and before[0].endswith("; every step is launched from Python")
+    assert before[1].endswith("; a step is the drafter's passes launched from Python and one replay of the verify step, where this installation records it")
+    assert before[2].endswith("; a step is two replays, of the drafter's passes and of the verify step, where this installation records them")
+
+
+def test_one_block_call_of_a_step_from_python_ends_the_captured_launch_path_of_a_recording_session():
+    """The launch path is formed from the count the timed requests observed, not from what the session recorded.  A
+    session that recorded its verify step and whose timed requests launched no block call of a step from Python is
+    ``captured``; the same session with block calls in ONE of its timed requests is ``python``, with their sum in the
+    sentence and as a reason, beside the session's own reason for them; so is a run without a timed request, which
+    observed nothing; and a session that recorded no step says that every step is launched from Python."""
+    from types import SimpleNamespace
+
+    from model_samples import perf_draft
+
+    session = SimpleNamespace(recorded=object(), draft_reason="a block of the drafter's plan is on a row a recorded sequence cannot hold")
+    replayed, partly = _made("timed", 1.000, [1.020, 1.040], [1, 2]), _made("timed", 2.000, [2.030, 2.060], [1, 2])
+    partly.from_python = 1872
+    assert perf_draft.launch_path(session, [replayed, replayed], forced=False) == ("captured", perf_draft.CAPTURED, [])
+    path, note, reasons = perf_draft.launch_path(session, [replayed, partly], forced=False)
+    assert path == "python" and reasons == ["launched from Python: 1,872 block calls of the steps of the timed requests"]
+    assert note == perf_draft.PARTLY.format(calls="1,872", why=session.draft_reason) and note.startswith("1,872 block calls of the steps of the timed ")
+    assert "(a block of the drafter's plan is on a row a recorded sequence cannot hold); the verify step is one replay" in note
+    scheduled = perf_draft.launch_path(session, [partly, partly], forced=True)
+    assert scheduled[0] == "python" and scheduled[2] == ["launched from Python: 3,744 block calls of the steps of the timed requests", perf_draft.FORCED]
+    assert perf_draft.launch_path(session, [], forced=False)[0] == "python", "a run without a timed request observed no step"
+    unrecorded = SimpleNamespace(recorded=None, draft_reason="")
+    assert perf_draft.launch_path(unrecorded, [replayed], forced=False) == ("python", perf_draft.FROM_PYTHON, ["launched from Python"])
+
+
 def test_a_timed_request_that_does_not_give_the_checked_requests_tokens_prints_no_rate(monkeypatch, tmp_path):
     """A defect planted in the host's count of the kept tokens of ONE step of the second timed request (it keeps one
     drafted token too many, so the request emits a token the model did not choose): the mode's own check names the
@@ -413,6 +533,157 @@ def test_a_timed_request_that_does_not_give_the_checked_requests_tokens_prints_n
     assert "decode rate           not printed: the traced request did not compute the checked request's tokens" in said_late
 
 
+def test_a_run_of_a_benchmark_card_with_draft_tokens_times_every_prompt_of_the_cell_once_a_round(monkeypatch, tmp_path):
+    """The mode on the cell of a benchmark card with 3 draft tokens, three prompts, two rounds, the drafter's own proposals
+    (as on a checkpoint).  The warm-up and the traced request are the first prompt's; a round is one timed request of
+    every prompt, each behind a zeroing of its own.  The file's ``benchmark_card`` section names the card and the cell by
+    their digests -- the draft tokens and the digest of their list in the protocol -- and holds per prompt the ids
+    digest as run, the stop read from its new ids, and per round the span from the first new token to the last and the
+    steps it took: tokens a step AND ms a step, which the count of new tokens alone does not give.  The cell's statistic
+    is formed from those spans, the rate from it.  The new tokens of a timed request are those of its own prompt: three
+    prompts make three lists, and with the cell's prompts in another order every list follows its prompt.  A prompt
+    whose rounds made other tokens fails the run's second statement, and the rate with it; so does one whose rounds made
+    the same tokens and kept other counts, by that reason.  The observation of the GPU and the launch path are formed
+    over every timed request of the cell, not the first prompt's alone."""
+    import hashlib
+    import statistics
+
+    import benchmark_card
+    from model_samples import observe, perf, perf_draft, sampling
+
+    first = torch.randint(0, 272, (4,), generator=torch.Generator().manual_seed(1))  # the prompt of this module's session
+    others = [torch.tensor([7, 8, 9]), torch.tensor([200, 100])]
+    listed = json.dumps(list(range(0, 272, 2))).encode()
+    cell = {"prompts": ["p0", "p1", "p2"], "new_tokens": 13, "sampling": "greedy", "draft_tokens": 3, "statistic": "sum_of_spans"}
+    cell["draft_list"] = {"file": "list.json", "sha256": hashlib.sha256(listed).hexdigest()}
+    prompts = {f"p{index}": {"messages": [{"role": "user", "content": f"prompt {index}"}]} for index in range(3)}
+
+    def run(directory, order=(0, 1, 2), **more):
+        """The mode on the card written into ``directory``, the cell's prompts in ``order`` (the first one is the session's),
+        the cell resolved and told its prompts as the program does."""
+        directory.mkdir()
+        (directory / "list.json").write_bytes(listed)
+        held = {**cell, "prompts": [f"p{place}" for place in order]}
+        (directory / "card.json").write_text(
+            json.dumps({"format": "model-sample-benchmark-card/1", "name": "made-up", "prompts": prompts, "cells": {"drafted": held}})
+        )
+        resolved = benchmark_card.resolve(str(directory / "card.json"), "drafted")
+        made = [[first, *others][place] for place in order]
+        for index, ids in enumerate(made):
+            resolved.ran(index, ids.tolist(), {})
+        section = lambda rounds, missing: resolved.timed_result(rounds, (271,), missing)
+        return _mode(monkeypatch, directory, reduced=False, scheduled=False, further=made[1:], card=section, **more)
+
+    observed, section_of, paths, launch_path = [], observe.Observer.section, [], perf_draft.launch_path
+    monkeypatch.setattr(observe.Observer, "section", lambda self, requests: observed.append(list(requests)) or section_of(self, requests))
+    monkeypatch.setattr(perf_draft, "launch_path", lambda session, timed, forced: paths.append(list(timed)) or launch_path(session, timed, forced))
+    outcome, said, events, report = run(tmp_path / "card")
+    monkeypatch.setattr(observe.Observer, "section", section_of)
+    monkeypatch.setattr(perf_draft, "launch_path", launch_path)
+    # the observation of the GPU is cut over every request behind the sampler's start, in the order they ran, and the launch path is counted
+    # over every timed request: two rounds of three prompts, not the two requests of the first prompt
+    (bounds,), (counted,) = observed, paths
+    assert [kind for kind, _, _ in bounds] == ["warm-up", *["timed"] * 6, "traced"] and [start for _, start, _ in bounds] == sorted(s for _, s, _ in bounds)
+    assert [made.kind for made in counted] == ["timed"] * 6 and len({id(made) for made in counted}) == 6
+    timed = [("reset", False, False), ("timed", 13)]
+    assert events == [("reset", False, False), ("warm-up", 5)] + timed * 6 + [("reset", False, True), ("traced", 13), ("trace", 4)], "two rounds of three"
+    written = report.read_text()
+    data = json.loads(written, parse_constant=lambda name: pytest.fail(f"the file holds {name}"))
+    assert outcome.passed and data == json.loads(json.dumps(outcome.data)) and str(tmp_path) not in written
+    assert [made["kind"] for made in data["requests"]] == ["warm-up", "timed", "timed", "traced"], "the requests section is the first prompt's"
+    block = data["benchmark_card"]
+    assert (block["file"], block["card"], block["cell"], block["rounds"]) == ("card.json", "made-up", "drafted", 2)
+    assert block["card_sha256"] == hashlib.sha256((tmp_path / "card" / "card.json").read_bytes()).hexdigest() and len(block["cell_sha256"]) == 64
+    assert block["protocol"] == {
+        "new_tokens": 13,
+        "intervals": 12,
+        "sampling": "greedy",
+        "draft_tokens": 3,
+        "draft_list_sha256": cell["draft_list"]["sha256"],
+        "statistic": "sum_of_spans",
+        "concurrency": 1,
+    }
+    assert (block["protocol"]["draft_tokens"], block["protocol"]["new_tokens"]) == (data["protocol"]["draft_tokens"], data["protocol"]["new_tokens"])
+    assert [(prompt["id"], prompt["tokens"]) for prompt in block["prompts"]] == [("p0", 4), ("p1", 3), ("p2", 2)]
+    for prompt, ids in zip(block["prompts"], [first, *others]):
+        assert prompt["ids_sha256"] == hashlib.sha256(b"".join(int(token).to_bytes(4, "little") for token in ids)).hexdigest()
+        assert (prompt["stop"]["new_ids"], prompt["intervals"], prompt["rounds_agree"]) == (13, 12, True) and len(prompt["span_ms"]) == 2
+        steps = prompt["steps"]
+        assert steps[0] == steps[1] and 3 <= steps[0] <= 12, "a step yields one to four tokens"
+        assert prompt["tokens_per_step"] == 12 / steps[0] and prompt["ms_per_token"] == statistics.median(span / 12 for span in prompt["span_ms"])
+        assert prompt["ms_per_step"] == statistics.median(span / steps[0] for span in prompt["span_ms"])
+        assert prompt["ms_per_step"] == pytest.approx(prompt["ms_per_token"] * prompt["tokens_per_step"]), "a step's time is its tokens' time"
+    head = block["prompts"][0]
+    assert head["ids_sha256"] == data["protocol"]["prompt"]["ids_sha256"] and head["stop"]["new_ids_sha256"] == data["checks"]["new_tokens_sha256"]
+    assert head["steps"] == [len(made["kept"]) for made in data["requests"][1:3]]
+    for span, made in zip(head["span_ms"], data["requests"][1:3]):  # the first prompt's spans are those of the run's own timed requests
+        assert span == pytest.approx((made["t_token_s"][-1] - made["t_first_s"]) * 1e3, abs=1e-6)
+    value = sum(statistics.median(prompt["span_ms"]) for prompt in block["prompts"]) / 36
+    assert list(block["statistics"]) == ["sum_of_spans"] and block["time_per_output_token_ms"] == pytest.approx(value)
+    assert block["tokens_per_second"] == pytest.approx(1000 / value) and block["reason"] is None and block["every_request_made_the_cells_new_tokens"]
+    screen = perf_draft.screen(data)
+    at = next(index for index, line in enumerate(screen) if line.startswith("benchmark card  "))
+    lines = " ".join(" ".join(screen[at:-2]).split())
+    assert lines.startswith(f"benchmark card card.json, cell drafted: card sha256 {block['card_sha256'][:12]}, cell sha256 {block['cell_sha256'][:12]} "), lines
+    assert f"3 prompts x 2 rounds of 13 new tokens: sum_of_spans {value:.3f} ms per token ({1000 / value:.1f} tokens/s)" in lines
+    assert all(len(line) <= perf.WIDTH for line in screen) and screen == said[said.index(screen[0]) :][: len(screen)]
+
+    # the new tokens of a timed request are its own prompt's: three lists, and in another order of the cell each follows its prompt
+    tokens = [prompt["stop"]["new_ids_sha256"] for prompt in block["prompts"]]
+    assert len(set(tokens)) == 3, "three prompts, three lists of new tokens"
+    _, _, _, swapped_report = run(tmp_path / "swapped", order=(0, 2, 1))
+    swapped = json.loads(swapped_report.read_text())["benchmark_card"]
+    assert [prompt["id"] for prompt in swapped["prompts"]] == ["p0", "p2", "p1"] and swapped["cell_sha256"] != block[
+        "cell_sha256"
+    ], "another order: another cell"
+    assert [prompt["stop"]["new_ids_sha256"] for prompt in swapped["prompts"]] == [tokens[0], tokens[2], tokens[1]]
+    assert [prompt["ids_sha256"] for prompt in swapped["prompts"]] == [block["prompts"][place]["ids_sha256"] for place in (0, 2, 1)]
+
+    # the first step of the second prompt's second round keeps another count than the comparison gave: its rounds are not one request
+    warm, own, second, third = len(data["requests"][0]["kept"]), head["steps"][0], block["prompts"][1]["steps"][0], block["prompts"][2]["steps"][0]
+    calls = []
+
+    def planted(window, greedy):
+        calls.append(1)
+        kept = sampling.accepted(window, greedy)
+        return (kept + 1) % 4 if len(calls) == warm + (own + second + third) + own + 1 else kept
+
+    failed, said_failed, _, failed_report = run(tmp_path / "differs", accepted=planted)
+    checks = json.loads(failed_report.read_text())
+    assert not failed.passed and checks["checks"]["timed_requests"] == "FAIL (prompt 2 of the cell, its rounds)"
+    reason = "not printed: the timed requests of one prompt did not compute one list of tokens"
+    assert checks["statistics"]["decode_rate"]["reason"] == reason and f"decode rate           {reason}" in said_failed
+    section = checks["benchmark_card"]
+    assert (section["tokens_per_second"], section["reason"]) == (None, reason) and not any("tokens/s" in line for line in said_failed)
+    one, two, three = section["prompts"]
+    assert not two["rounds_agree"] or two["steps"][0] != two["steps"][1], "other tokens, or the same tokens in other steps"
+    assert one["rounds_agree"] and three["rounds_agree"] and one["steps"] == [own, own] and three["steps"] == [third, third]
+
+    # a step of the third prompt's second round keeps FEWER drafted tokens than the comparison gave: the tokens are the same, in one step
+    # more -- its rounds made one list of tokens and kept two lists of counts, and the statement fails by that reason
+    del calls[:]
+    before = warm + (own + second + third) + own + second  # the calls in front of that request: the warm-up, round one, two prompts of round two
+    lowered = []
+
+    def fewer(window, greedy):
+        calls.append(1)
+        kept = sampling.accepted(window, greedy)
+        if before < len(calls) <= before + third and kept and not lowered:
+            lowered.append(len(calls))
+            return kept - 1
+        return kept
+
+    slower, said_slower, _, slower_report = run(tmp_path / "fewer", accepted=fewer)
+    checks = json.loads(slower_report.read_text())
+    assert lowered, "a step of that request kept a drafted token"
+    assert not slower.passed and checks["checks"]["timed_requests"] == "FAIL (prompt 3 of the cell, its rounds, kept counts)"
+    reason = "not printed: the timed requests of one prompt did not keep one list of counts"
+    assert checks["statistics"]["decode_rate"]["reason"] == reason and f"decode rate           {reason}" in said_slower
+    section = checks["benchmark_card"]
+    assert [prompt["rounds_agree"] for prompt in section["prompts"]] == [True, True, True], "one list of tokens per prompt: the counts alone differ"
+    assert section["prompts"][2]["steps"] == [third, third + 1] and (section["tokens_per_second"], section["reason"]) == (None, reason)
+
+
 def _sample_script(monkeypatch):
     """The sample's program as a module, for its own functions; what loading it changes in the process leaves with the test."""
     monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
@@ -440,7 +711,7 @@ def test_the_flags_of_the_mode_with_draft_tokens(monkeypatch, capsys):
     assert sample._arguments(["--speculative-config", config, "--perf", "--perf-report", "one.json"]).perf_report == "one.json"
     assert not sample._arguments(["--draft-tokens", "3"]).perf, "without --perf it is the ordinary run with draft tokens"
     monkeypatch.setattr(sys, "argv", ["run.py"])  # the program's name in a usage error is its file's
-    fixed = "--perf produces a fixed count: the first new token and --perf-steps new tokens behind it, the end token ignored; "
+    fixed = "--perf produces a fixed count: the first new token and --perf-steps new tokens behind it, none of them an end token; "
     for arguments, sentence in (
         (["--draft-tokens", "5", "--perf-steps", "8"], "--perf-steps: a flag of the performance mode; it needs --perf"),
         (

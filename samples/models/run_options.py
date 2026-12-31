@@ -5,7 +5,7 @@
 
 ``run.py`` reads its flags through ``_arguments`` and imports every name of this module, so each is a name of the
 program as well.  A refusal here is a usage error, made before anything is imported: this module imports the standard
-library and ``serving_options``, and never cudnn, PyTorch or the helper layer.
+library, ``serving_options`` and ``benchmark_card``, and never cudnn, PyTorch or the helper layer.
 """
 
 from __future__ import annotations
@@ -13,7 +13,8 @@ from __future__ import annotations
 import argparse
 import json
 
-import serving_options  # beside this module: the standard library only
+import benchmark_card  # beside this module, as serving_options is: the standard library only
+import serving_options
 
 #: the sample's stack, the default of every run; and the stacks an explicit ``--stack`` names, for functional validation
 SAMPLE_STACK = "native"
@@ -45,10 +46,13 @@ functional-validation stacks, by --stack alone: fe-entries, about 37 GiB on comp
 about 60 GiB on compute capability 12.x; fe-cublas, which holds a bf16 copy of every weight, about 57 GiB (about 60 GiB
 on compute capability 12.x).
 A prompt goes through the decode step, one step per prompt token, unless --prompt-route prompt-pass feeds it in prompt
-passes.  A run on that route keeps a bf16 copy of every weight a pass multiplies on beside what its stack holds: with
-the 27B checkpoint about 51 GiB of bf16 copies more on the stack native.
+passes.  A run on that route keeps a bf16 copy of every weight a reference chain of a pass multiplies on beside what
+its stack holds: with the 27B checkpoint about 15 GiB more on the stack native on compute capability 10.0 and 10.7
+and about 51 GiB on 10.3; on the stack fe-entries about 13 GiB and about 34 GiB; none on the stack fe-cublas, which
+holds a copy of every weight.  With draft tokens the route calls the
+drafter once behind every pass, on reference chains.
 With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request; its verify step is
-recorded and replayed, the drafter's passes are launched from Python.  With --model it needs a draft vocabulary
+recorded and replayed, and so are the drafter's passes where their blocks can be recorded.  With --model it needs a draft vocabulary
 (--draft-vocab FILE):
     python samples/models/run.py --model DIR --draft-tokens 5 --draft-vocab FILE --prompt TEXT
 With the 27B checkpoint, a list of 65,536 ids and the default context length a run asks for about 61 GiB of free GPU
@@ -57,8 +61,9 @@ compute capability 10.0, 10.3 and 10.7 and about 64 GiB on compute capability 12
 library rows need FlashInfer and its kernel-binary package, for about 33 GiB on compute capability 10.0, 10.3 and 10.7:
 the model as a
 plain run holds it, a state of six tokens per sequence, and the drafter with the bf16 copies its reference blocks
-multiply on.  Only compute capability 10.0 has run with draft tokens: the figures of the other classes are the plan's,
-and no run was made there.
+multiply on.  Compute capability 10.0 has run with draft tokens, and compute capability 10.3 and 10.7 with the
+checkpoint on the stack native alone: the figures of their other stacks and of compute capability 12.x are the plan's,
+and no run was made for them.
 The generated text goes to standard output; every other line of a run goes to standard error.
 The checkpoint, the memory, the checks, a request body field by field, what a run with draft tokens proves per stack,
 the speculative configuration key by key and every flag: samples/models/qwen_dense/README.md
@@ -94,6 +99,15 @@ def _arguments(argv):
         "an error that names it); repeatable",
     )
     parser.add_argument(
+        "--benchmark-card",
+        metavar="FILE",
+        help='with --model and --benchmark-cell: a benchmark card, a JSON file of prompts and cells (samples/models/README.md, "The benchmark '
+        "card\"). The run is the cell's benchmark: its prompts, its count of new tokens, greedy sampling, its draft tokens and their list are "
+        "read from the card and from nowhere else, a flag that would name one of them is a usage error, and every result of the run names "
+        "the card and the cell by a digest",
+    )
+    parser.add_argument("--benchmark-cell", metavar="ID", help="with --benchmark-card: the cell of the card that this run is")
+    parser.add_argument(
         "--max-tokens",
         "--max-new-tokens",
         dest="max_new_tokens",
@@ -122,8 +136,9 @@ def _arguments(argv):
         type=int,
         default=None,
         metavar="N",
-        help="decode exactly N tokens, ignoring the end token (default without --model: 32; with it: off); with draft tokens the default "
-        "without --model is 32, or as many as the scheduled steps need to keep every count of drafted tokens once",
+        help="decode exactly N tokens, none of them an end token: while a count is forced the end tokens are kept out of the token choice "
+        "(default without --model: 32; with it: off); with draft tokens the default without --model is 32, or as many as the scheduled steps "
+        "need to keep every count of drafted tokens once",
     )
     parser.add_argument(
         "--sequences",
@@ -153,8 +168,8 @@ def _arguments(argv):
         "draft pass that has a kernel of cuDNN Frontend runs on it where the GPU has its row and the row serves the row counts of the run, "
         "on native its attention core and its head are calls of FlashInfer as well, a block the table names no kernel for is a reference "
         "chain or PyTorch's own launches, and the printed table says which.  On native a run with draft tokens records "
-        "its verify step and the decode step of its prompt and replays them; the drafter's passes are launched from Python, and the run says "
-        "so with their count",
+        "its verify step and the decode step of its prompt and replays them, and the drafter's passes too where their blocks can be recorded; "
+        "passes that are launched from Python are named by the run with their count",
     )
     parser.add_argument(
         "--no-capture",
@@ -167,10 +182,13 @@ def _arguments(argv):
         default=PROMPT_ROUTES[0],
         choices=PROMPT_ROUTES,
         help="how a prompt reaches its first new token.  decode-step (default): one decode step per prompt token.  prompt-pass: prompt passes over "
-        "chunks of every sequence, each block of a pass a reference chain but the recurrence of a linear-attention layer, which cuDNN Frontend's "
-        "operation serves on compute capability 10.0 in the provider stacks: the route states no speed, its tokens can differ from the "
+        "chunks of every sequence, each block of a pass a reference chain but where a kernel row of the printed table of a pass serves it, on "
+        "compute capability 10.0 and 10.7 (which blocks: by the stack, the sequence count and the rows of the pass): the route states no speed, its "
+        "tokens can differ from the "
         "default route's on a provider stack, and the run holds its passes against decode steps of the reference stack in its last line "
-        '(--pass-check-tokens); see "The prompt pass" in samples/models/qwen_dense/README.md; not with draft tokens',
+        '(--pass-check-tokens); see "The prompt pass" in samples/models/qwen_dense/README.md.  With draft tokens the drafter is called once '
+        "behind every pass, on reference chains, and the run also holds its draft tokens against those behind decode steps of its own stack: "
+        "gated on reference chains, reported where a block runs on a kernel",
     )
     parser.add_argument(
         "--pass-check-tokens",
@@ -178,7 +196,8 @@ def _arguments(argv):
         metavar="N|all",
         help="with --prompt-route prompt-pass: the prompt tokens the pass check holds, the first N (from 2) or all of them (default: the "
         f"whole prompt of the seeded run, the first {PASS_CHECKED_TOKENS} prompt tokens with --model); the check costs a decode step of the "
-        "reference stack per held token and sequence",
+        "reference stack per held token and sequence; with draft tokens the draft check holds the same tokens, at a decode step of the "
+        "run's own stack and a pass of the drafter per held token",
     )
     parser.add_argument(
         "--provider",
@@ -216,7 +235,7 @@ def _arguments(argv):
         metavar="N",
         help="draft N tokens a step, a whole number from 1 (5 in the commands of the README), and keep those the model would have chosen "
         "itself: speculative decoding for one request.  On the stack native the verify step and the prompt's decode step are recorded and "
-        "replayed, and the drafter's passes are launched from Python.  With --model the checkpoint's drafter, which needs "
+        "replayed, and so are the drafter's passes where their blocks can be recorded.  With --model the checkpoint's drafter, which needs "
         "--draft-vocab; without it the reduced seeded model with a seeded drafter, self-checking.  Beside --speculative-config the client's "
         "object is the one that is read, and the two must name one count",
     )
@@ -234,6 +253,7 @@ def _arguments(argv):
         "family README has a recipe that makes one from the files --dump-tokens writes); the seeded run draws its list from the seed",
     )
     args = parser.parse_args(argv)
+    _card_arguments(parser, args, argv)  # a run of a benchmark card: the cell's values stand where the flags that would name them stand
     args.drafting = args.draft_tokens is not None or args.speculative_config is not None  # these two flags select the run with draft tokens
     # the limit of new tokens has two spellings; a sentence about it names the one that was typed
     args.limit_flag = "--max-new-tokens" if any(word.split("=")[0] == "--max-new-tokens" for word in argv) else "--max-tokens"
@@ -296,11 +316,58 @@ def _arguments(argv):
     return args
 
 
+def _card_arguments(parser, args, argv) -> None:
+    """The two flags of a run of a benchmark card, ``--benchmark-card FILE --benchmark-cell ID``, and every refusal of
+    theirs: a usage error, before anything is imported.  The cell is read here, once, for both kinds of run and for the
+    performance mode (``args.benchmark``: ``benchmark_card.Resolved``; ``None`` for a run without a card), and what it
+    names stands where the flag that would name it stands -- the forced count of new tokens (in the performance mode the
+    steps of a request, one fewer), the draft tokens and their list -- so the run behind it is the run of those flags.
+    A flag of that list typed beside the card is refused by name (``benchmark_card.OWNED``): the card's cell names the
+    value, and nothing else does.  The prompts are the cell's (``run.py``: ``_requests``)."""
+    args.benchmark = None
+    if args.benchmark_card is None and args.benchmark_cell is None:
+        return
+    if args.benchmark_card is None or args.benchmark_cell is None:
+        parser.error("--benchmark-card FILE and --benchmark-cell ID go together: a card holds cells, and a run is one of them")
+    limit = "--max-new-tokens" if any(word.split("=")[0] == "--max-new-tokens" for word in argv) else "--max-tokens"
+    typed = {
+        "--prompt": bool(args.prompt),
+        "--messages": bool(args.messages),
+        limit: args.max_new_tokens is not None,
+        "--force-tokens": args.force_tokens is not None,
+        "--perf-steps": args.perf_steps is not None,
+        "--temperature": args.temperature is not None,
+        "--draft-tokens": args.draft_tokens is not None,
+        "--speculative-config": args.speculative_config is not None,
+        "--draft-vocab": args.draft_vocab is not None,
+    }
+    for flag, given in typed.items():
+        if given:
+            parser.error(benchmark_card.owned_refusal(flag))
+    if args.model is None:
+        parser.error("--benchmark-card needs --model: the prompts of a card are language, and the seeded model has none")
+    try:
+        args.benchmark = benchmark_card.resolve(args.benchmark_card, args.benchmark_cell)
+    except benchmark_card.CardError as error:
+        parser.error(str(error))
+    cell = args.benchmark.cell
+    if args.perf:  # a timed request: the first new token and the mode's steps behind it
+        if cell.new_tokens < 3:
+            parser.error(f"--benchmark-cell {cell.id}: {cell.new_tokens} new tokens; --perf times a request of 3 new tokens or more")
+        args.perf_steps = cell.new_tokens - 1
+    else:
+        args.force_tokens = cell.new_tokens
+    if cell.draft_tokens:
+        args.draft_tokens, args.draft_vocab = cell.draft_tokens, args.benchmark.draft_list
+
+
 def _draft_arguments(parser, args) -> None:
     """The flags of a plain run that a run with draft tokens does not serve, and its own against the rest: every refusal
     is a usage error that names the kind of run, before anything is read or loaded.  Such a run records its verify step
     and its prompt's decode step (``--no-capture`` launches them from Python); the written launch records are a plain
-    run's.  With ``--perf`` the run is the performance mode at its count of draft tokens: it produces the mode's own
+    run's.  ``--prompt-route`` is served: what the route does not serve of such a run is the session's to refuse
+    (``loop.RouteRefused``), and the run prints it under the flag.  With ``--perf`` the run is the performance mode
+    at its count of draft tokens: it produces the mode's own
     fixed count (the first new token and ``--perf-steps`` new tokens behind it), checks its kernels and launches every
     step from Python."""
     if args.draft_tokens is not None and args.draft_tokens < 1:
@@ -317,7 +384,7 @@ def _draft_arguments(parser, args) -> None:
             parser.error("--perf times a provider stack and holds it against the reference; --stack reference has no provider to time")
         if args.limit_given or args.force_tokens is not None:
             parser.error(
-                "--perf produces a fixed count: the first new token and --perf-steps new tokens behind it, the end token ignored; "
+                "--perf produces a fixed count: the first new token and --perf-steps new tokens behind it, none of them an end token; "
                 f"{args.limit_flag if args.limit_given else '--force-tokens'} does not apply beside it"
             )
         if len(args.prompt) + len(args.messages) > 1:
@@ -325,16 +392,12 @@ def _draft_arguments(parser, args) -> None:
         for flag, (default, _) in PERF_COUNTS.items():
             setattr(args, flag[2:].replace("-", "_"), default if counts[flag] is None else counts[flag])
         if args.perf_warmup < 1 or args.perf_steps < 2 or args.perf_requests < 1:
-            parser.error("--perf-warmup and --perf-requests take positive integers, --perf-steps an integer from 2")
+            steps = "" if args.benchmark is not None else ", --perf-steps an integer from 2"  # beside a card the cell names the steps
+            parser.error(f"--perf-warmup and --perf-requests take positive integers{steps}")
         if args.perf_clock_lock is not None and args.perf_clock_lock < 1:
             parser.error("--perf-clock-lock takes the declared SM clock in MHz, a positive integer")
         args.force_tokens = args.perf_steps + 1  # a request: the first new token and that many new tokens behind it
         args.check_kernels = True  # the kernels of the traced steps are one of the statements of the report's checks
-    if args.prompt_route != PROMPT_ROUTES[0]:
-        parser.error(
-            f"--prompt-route {args.prompt_route}: not with draft tokens; the prompt of such a run goes through the decode step, each step but "
-            "the first behind one pass of the drafter"
-        )
     if args.dump_census is not None:
         parser.error("--dump-census: not with draft tokens; a plain run writes the launch records of a decode step")
     if args.check_kernels and args.stack == "reference":
@@ -363,9 +426,10 @@ def _perf_flags(parser) -> None:
         action="store_true",
         help="the performance mode: one checked request, a warm-up request, timed requests with nothing but the step inside, then one traced "
         "request and the kernel check on it; prints the decode performance report and writes a report file. Implies one sequence count, the "
-        "kernel check, forced steps with the end token ignored, and the text written once, after the report; not with --stack reference. "
-        "With --draft-tokens N: the decode rate at N draft tokens, every step launched from Python (the report says so); --perf-steps then "
-        "counts the new tokens of a request behind its first",
+        "kernel check, forced steps that make no end token (the end tokens are kept out of the token choice), and the text written once, after the "
+        "report; not with --stack reference. "
+        "With --draft-tokens N: the decode rate at N draft tokens; the report says what the steps of its timed requests launched from Python, "
+        "by a count; --perf-steps then counts the new tokens of a request behind its first",
     )
     for flag, (default, what) in PERF_COUNTS.items():
         parser.add_argument(flag, type=int, default=None, metavar="N", help=f"with --perf: {what} (default {default})")
@@ -400,7 +464,7 @@ def _perf_arguments(parser, args) -> None:
         parser.error("--perf times a provider stack and holds it against the reference; --stack reference has no provider to time")
     if args.limit_given or args.force_tokens is not None:
         parser.error(
-            "--perf decodes a fixed count: the first new token and --perf-steps forced steps behind it, the end token ignored; "
+            "--perf decodes a fixed count: the first new token and --perf-steps forced steps behind it, none of them an end token; "
             f"{args.limit_flag if args.limit_given else '--force-tokens'} does not apply beside it"
         )
     if args.sequences is not None and "," in str(args.sequences):
@@ -410,7 +474,8 @@ def _perf_arguments(parser, args) -> None:
     for flag, (default, _) in PERF_COUNTS.items():
         setattr(args, flag[2:].replace("-", "_"), default if counts[flag] is None else counts[flag])
     if args.perf_warmup < 1 or args.perf_steps < 2 or args.perf_requests < 1 or args.perf_trace_records < 1:
-        parser.error("--perf-warmup, --perf-requests and --perf-trace-records take positive integers, --perf-steps an integer from 2")
+        steps = "" if args.benchmark is not None else ", --perf-steps an integer from 2"  # beside a card the cell names the steps
+        parser.error(f"--perf-warmup, --perf-requests and --perf-trace-records take positive integers{steps}")
     if args.perf_clock_lock is not None and args.perf_clock_lock < 1:
         parser.error("--perf-clock-lock takes the declared SM clock in MHz, a positive integer")
     args.sequences = "1" if args.sequences is None else args.sequences  # one count: the seeded default of an ordinary run is a list

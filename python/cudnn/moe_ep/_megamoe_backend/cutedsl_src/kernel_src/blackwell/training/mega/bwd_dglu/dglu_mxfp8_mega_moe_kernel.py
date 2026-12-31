@@ -13,6 +13,7 @@ from cutlass.cute.typing import AddressSpace
 from cutlass.cutlass_dsl import Int32, Int64
 
 from ......api import ImplDesc, KernelClass, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
+from ...combine_config import resolve_push_clusters
 from .dgrad_config import DGRAD_UNSPECIFIED, resolve_dgrad_config
 from ......helpers.device_workspace import DeviceWorkspace
 from ......helpers.mxfp8_col_requant import Mxfp8ColRequant
@@ -20,7 +21,7 @@ from ......helpers.smem_workspace import SmemWorkspace
 from ......helpers.topk_reduce import TopkReduce
 from ......helpers.utils import ceil_div, round_up
 from ......quant_def import CombineFormat, QuantKind
-from ......communication.nvlink_domain.token_comm_deterministic import TokenCommDeterministic
+from ......communication.nvlink_domain.token_comm_deterministic import TokenCommDeterministic, resolve_receive_limit
 from ......helpers.discrete_weight import (
     WeightStorageMode,
     discrete_weight_descriptor_workspace_alignment,
@@ -51,6 +52,7 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
     token_src_metadata_local_region = "blackwell.dglu_mxfp8.mega.token_src_metadata_local"
     fc1_preact_region = "blackwell.dglu_mxfp8.mega.fc1_preact"
     grad_y2_sizes_region = "blackwell.dglu_mxfp8.mega.grad_y2_expert_token_sizes"
+    combine_row_pool_region = "blackwell.dglu_mxfp8.mega.combine_row_pool"
     grad_y2_previous_sizes_region = "blackwell.dglu_mxfp8.mega.grad_y2_previous_expert_token_sizes"
     weight_descriptor_region = "blackwell.dglu_mxfp8.mega.weight_descriptors"
 
@@ -65,13 +67,16 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             "intermediate_gateup_size": StaticOrRuntimeIntegerType,
             "hidden_size": StaticOrRuntimeIntegerType,
             "quant_kind": str,
+            "dispatch_dtype": OptionalRequirement(str),
             "combine_format": CombineFormat,
             "world_size": int,
             "local_rank": int,
             "topk": int,
             "max_tokens_per_rank": int,
-            "max_recv_size_per_rank": int,
-            "data_token_capacity": OptionalRequirement(int),
+            # Logical route limit L (legacy mode); optional once data_token_capacity is given.
+            "max_recv_size_per_rank": OptionalRequirement(int),
+            # Physical receive-pool rows P; selects the physical capacity mode.
+            "data_token_capacity": OptionalRequirement(Optional[int]),
             "gate_up_clamp": Optional[float],
         }
 
@@ -93,9 +98,25 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             "launch_cluster_count": int,
             "drop_on_overflow": bool,
             "fc2_in_kernel_topk_reduce": bool,
-            "token_back_mode": str,
+            "token_back_mode": Optional[str],
+            "combine_mode": OptionalRequirement(str),
+            "push_clusters": OptionalRequirement(Optional[int]),
             "epi_flag_batch": tuple,
             "flag_batch": int,
+            "dispatch_warps": OptionalRequirement(int),
+            "dispatch_rows_per_warp": OptionalRequirement(int),
+            "dispatch_tile_quant": OptionalRequirement(bool),
+            "dedup_parallel_scales": OptionalRequirement(bool),
+            "dedup_prefetch_next": OptionalRequirement(bool),
+            "dedup_save_first": OptionalRequirement(bool),
+            "dedup_refill_before_fanout": OptionalRequirement(bool),
+            "pair_stage_trace": OptionalRequirement(bool),
+            "dedup_defer_writes": OptionalRequirement(bool),
+            "packed_row_cvt": OptionalRequirement(bool),
+            "dispatch_quant_chunk_elements": OptionalRequirement(int),
+            "dispatch_quant_stages": OptionalRequirement(int),
+            "dispatch_clusters": OptionalRequirement(int),
+            "dispatch_overlap": OptionalRequirement(bool),
             "token_in_async_flags": OptionalRequirement(bool),
             "token_in_transfer_warp_count": OptionalRequirement(int),
             "act_func": str,
@@ -110,8 +131,6 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             "phase_interleave_prologue_tiles": OptionalRequirement(Optional[int]),
             "phase_interleave_defer_consumers_until_full": OptionalRequirement(bool),
             "phase_interleave_fuse_ready_probe_and_producer_claim": OptionalRequirement(bool),
-            # Optional keeps old hand-built ImplDesc objects source-compatible.
-            "use_scaled_cvt": OptionalRequirement(bool),
             "enable_grad_y2_col_quant": bool,
             "num_ctas_grad_y2_col_quant": int,
             "weight_storage_mode": OptionalRequirement(str),
@@ -143,14 +162,30 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             f"extadm{int(self.phase_interleave_defer_linear1_until_input_ready)}_"
             f"tmapf{int(self.prefetch_tma_descriptors)}_"
             f"l2pf{self.dfc1_weight_l2_prefetch_depth}_"
-            f"scaledcvt{int(self.use_scaled_cvt)}_"
             f"redtopk{int(self.reduce_topk_in_kernel)}_preactarg1_"
             f"weight{self.weight_storage_mode}"
             + ("" if self.gate_up_interleaved else "_gusplit")
+            + (f"_pool{self.pool_token_capacity}" if self.token_comm.physical_capacity_mode else "")
+            + (f"_bf16dispatch{self.token_comm.dispatch_quant_stages}x{self.token_comm.dispatch_quant_chunk_elements}"
+               if self.token_comm.bf16_dispatch else "")
+            + (f"_orderedv2s{self.token_comm.dispatch_quant_stages}k{self.token_comm.dispatch_quant_chunk_elements}"
+               if self.input_dedup_mode == "rank" else "")
+            + (f"_dispatchctas{self.token_comm.dispatch_clusters}" if self.token_comm.dispatch_clusters else "")
+            + ("_dispatchpdl" if self.token_comm.dispatch_overlap else "")
             + ("_cleary2tail1" if self.clear_grad_y2_stale_tail else "")
             + (f"_y2ctas{self.num_ctas_grad_y2_col_quant}" if self.num_ctas_grad_y2_col_quant != 2368 else "")
             + (f"_dfc1mg{self.dfc1_m_group}" if self.dfc1_m_group != 1 else "")
-            + ("_inputdedup_rank_batched_expert" if self.token_comm.input_dedup_mode != "off" else "")
+            + (f"_dywarps{self.dispatch_warps}" if self.dispatch_warps != 4 else "")
+            + (f"_pullrows{self.token_comm.dispatch_rows_per_warp}" if self.token_comm.dispatch_rows_per_warp > 1 else "")
+            + ("_tileq" if self.token_comm.dispatch_tile_quant else "")
+            + ("_parallelscales" if self.token_comm.dedup_parallel_scales else "")
+            + ("_nextunique" if self.token_comm.dedup_prefetch_next else "")
+            + ("_savefirst" if self.token_comm.dedup_save_first else "")
+            + ("_earlyrefill" if self.token_comm.dedup_refill_before_fanout else "")
+            + ("_pairtrace" if self.token_comm.pair_stage_trace else "")
+            + ("_deferunique" if self.token_comm.dedup_defer_writes else "")
+            + ("_packrow" if self.token_comm.packed_row_cvt else "")
+            + (f"_inputdedup_{self.input_dedup_mode}_batched_expert" if self.input_dedup_mode != "off" else "")
         )
 
     def aot_compile(self, out_path: Optional[str] = None, **_compile_kwargs):
@@ -176,7 +211,7 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         gate_up = self.intermediate_gateup  # grad_y1 width / dfc1 K = 2 * inter_half
         experts = self.num_experts_per_rank
         vec = self.sf_vec_size
-        activation_dtype = self.token_comm.activation_dtype  # grad_out fp8
+        activation_dtype = self.token_comm.wire_dtype
         sf_dtype = self.token_comm.activation_sf_dtype  # E8M0
         # Atom-swizzled weight SF extents (to_blocked pads rows->128, cols->4).
         fc1_weight_sf_columns = round_up(inter_half, 128) * round_up(hidden // vec, 4)
@@ -227,7 +262,9 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
 
         fake_arguments = dict(
             grad_out=fake_tensor(activation_dtype, (tokens, hidden), (1, 0), {0}, 16),
-            grad_out_sf=fake_tensor(sf_dtype, (tokens, self.token_comm.activation_sf_hidden_padded), (1, 0), {0}, 16),
+            grad_out_sf=None if self.token_comm.bf16_dispatch else fake_tensor(
+                sf_dtype, (tokens, self.token_comm.activation_sf_hidden_padded), (1, 0), {0}, 16
+            ),
             topk_idx=fake_tensor(cutlass.Int32, (tokens, self.num_topk), (1, 0), {0}, 16),
             topk_weights=fake_tensor(cutlass.Float32, (tokens, self.num_topk), (1, 0), {0}, 4),
             fc1_weight=fc1_weight_arg,
@@ -295,11 +332,11 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         local_rank: int,
         num_topk: int,
         max_tokens_per_rank: int,
-        max_recv_size_per_rank: int,
+        max_recv_size_per_rank: Optional[int] = None,
+        data_token_capacity: Optional[int] = None,
         hidden: int,
         launch_cluster_count: int,
         drop_on_overflow: bool,
-        data_token_capacity: Optional[int] = None,
         fc2_in_kernel_topk_reduce: bool = False,
         token_back_mode: Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps"] = "epi_warps",
         epi_flag_batch: Optional[Tuple[int, int]] = DGRAD_UNSPECIFIED,
@@ -312,7 +349,6 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         dfc2_col_output: bool = False,
         enable_grad_y2_col_quant: bool = False,
         num_ctas_grad_y2_col_quant: int = DGRAD_UNSPECIFIED,
-        use_scaled_cvt: bool = DGRAD_UNSPECIFIED,
         schedule_mode: Literal["grouped", "phase_interleave"] = DGRAD_UNSPECIFIED,
         dfc2_subtile_publish: bool = DGRAD_UNSPECIFIED,
         dfc2_c_pipe_stages: int = DGRAD_UNSPECIFIED,
@@ -325,11 +361,28 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         dfc1_weight_l2_prefetch_depth: int = 0,
         weight_storage_mode: WeightStorageMode = "contiguous",
         enable_dgrad_optimizations: bool = False,
+        dispatch_dtype: Literal["mxfp8", "bf16"] = "mxfp8",
+        dispatch_warps: int = 4,
+        dispatch_rows_per_warp: int = 1,
+        dispatch_tile_quant: bool = False,
+        dedup_parallel_scales: bool = False,
+        dedup_prefetch_next: bool = False,
+        dedup_save_first: bool = False,
+        dedup_refill_before_fanout: bool = False,
+        pair_stage_trace: bool = False,
+        dedup_defer_writes: bool = False,
+        packed_row_cvt: bool = False,
+        dispatch_quant_chunk_elements: int = 1280,
+        dispatch_quant_stages: Optional[int] = None,
+        dispatch_clusters: int = 0,
+        dispatch_overlap: bool = False,
         input_dedup_mode: str = DGRAD_UNSPECIFIED,
         dfc1_m_group: int = DGRAD_UNSPECIFIED,
         dgrad_schedule: Optional[str] = None,
         token_in_async_flags: bool = DGRAD_UNSPECIFIED,
         gate_up_interleaved: bool = True,
+        combine_mode: Literal["in_dgrad", "in_wgrad"] = "in_dgrad",
+        push_clusters: Optional[int] = None,
     ) -> "Sm100MegaMoEMxfp8DgluKernel":
         """Build the ``(ProblemDesc, ImplDesc)`` pair from the legacy flat signature."""
         if static_expert_shape is None:
@@ -351,13 +404,16 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 "local_rank": local_rank,
                 "topk": num_topk,
                 "max_tokens_per_rank": max_tokens_per_rank,
-                "max_recv_size_per_rank": max_recv_size_per_rank,
+                # Present only when given (absent == physical capacity mode needs no L).
                 **(
-                    {"data_token_capacity": data_token_capacity}
-                    if data_token_capacity is not None
+                    {"max_recv_size_per_rank": max_recv_size_per_rank}
+                    if max_recv_size_per_rank is not None
                     else {}
                 ),
+                # Present only for the physical capacity mode (absent == legacy logical limit).
+                **({"data_token_capacity": data_token_capacity} if data_token_capacity is not None else {}),
                 "gate_up_clamp": gate_up_clamp,
+                "dispatch_dtype": dispatch_dtype,
             }
         )
         impl_desc = ImplDesc(
@@ -378,6 +434,8 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 "drop_on_overflow": drop_on_overflow,
                 "fc2_in_kernel_topk_reduce": fc2_in_kernel_topk_reduce,
                 "token_back_mode": token_back_mode,
+                "combine_mode": combine_mode,
+                "push_clusters": push_clusters,
                 "epi_flag_batch": epi_flag_batch,
                 "flag_batch": flag_batch,
                 "token_in_async_flags": token_in_async_flags,
@@ -399,11 +457,24 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 ),
                 "prefetch_tma_descriptors": prefetch_tma_descriptors,
                 "dfc1_weight_l2_prefetch_depth": dfc1_weight_l2_prefetch_depth,
-                "use_scaled_cvt": use_scaled_cvt,
                 "enable_grad_y2_col_quant": enable_grad_y2_col_quant,
                 "num_ctas_grad_y2_col_quant": num_ctas_grad_y2_col_quant,
                 "weight_storage_mode": weight_storage_mode,
                 "enable_dgrad_optimizations": enable_dgrad_optimizations,
+                "dispatch_warps": dispatch_warps,
+                "dispatch_rows_per_warp": dispatch_rows_per_warp,
+                "dispatch_tile_quant": dispatch_tile_quant,
+                "dedup_parallel_scales": dedup_parallel_scales,
+                "dedup_prefetch_next": dedup_prefetch_next,
+                "dedup_save_first": dedup_save_first,
+                "dedup_refill_before_fanout": dedup_refill_before_fanout,
+                "pair_stage_trace": pair_stage_trace,
+                "dedup_defer_writes": dedup_defer_writes,
+                "packed_row_cvt": packed_row_cvt,
+                "dispatch_quant_chunk_elements": dispatch_quant_chunk_elements,
+                "dispatch_clusters": dispatch_clusters,
+                "dispatch_overlap": dispatch_overlap,
+                **({"dispatch_quant_stages": dispatch_quant_stages} if dispatch_quant_stages is not None else {}),
                 "input_dedup_mode": input_dedup_mode,
                 "dfc1_m_group": dfc1_m_group,
                 "dgrad_schedule": dgrad_schedule,
@@ -414,12 +485,15 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         return cls(problem_desc, impl_desc)
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
+        self.combine_mode = impl_desc.get("combine_mode", "in_dgrad")
+        self.push_clusters = resolve_push_clusters(self.combine_mode, impl_desc.get("push_clusters"))
+        if self.combine_mode == "in_wgrad":
+            if impl_desc.get("token_back_mode") not in (None, "epi_warps"):
+                raise ValueError("DGrad push warp selection conflicts with combine_mode='in_wgrad'")
+            impl_desc = ImplDesc(dict(impl_desc, token_back_mode=None))
+        elif impl_desc.get("token_back_mode", "epi_warps") is None:
+            raise ValueError("Deferred DGrad writeback requires combine_mode='in_wgrad'")
         resolved = resolve_dgrad_config(problem_desc, impl_desc)
-        if resolved["use_scaled_cvt"]:
-            raise NotImplementedError(
-                "Blackwell dGLU does not support use_scaled_cvt=True; "
-                "scaled FP8 conversion requires Rubin-family instructions"
-            )
         for name, choices in {
             "mma_tiler_mnk": ((256, 256, 128),),
             "cluster_shape_mnk": ((2, 1, 1),),
@@ -443,10 +517,9 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         local_rank = problem_desc["local_rank"]
         num_topk = problem_desc["topk"]
         max_tokens_per_rank = problem_desc["max_tokens_per_rank"]
-        max_recv_size_per_rank = min(
-            problem_desc["max_recv_size_per_rank"], world_size * max_tokens_per_rank * num_topk
+        max_recv_size_per_rank, data_token_capacity = resolve_receive_limit(
+            problem_desc, raw_route_count=world_size * max_tokens_per_rank * num_topk
         )
-        data_token_capacity = problem_desc.get("data_token_capacity")
         hidden = problem_desc["hidden_size"]
         combine_format = problem_desc["combine_format"]
         gate_up_clamp = problem_desc["gate_up_clamp"]
@@ -487,7 +560,6 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         phase_interleave_prologue_tiles = impl_desc["phase_interleave_prologue_tiles"]
         phase_interleave_defer_consumers_until_full = impl_desc["phase_interleave_defer_consumers_until_full"]
         phase_interleave_fuse_ready_probe_and_producer_claim = impl_desc["phase_interleave_fuse_ready_probe_and_producer_claim"]
-        use_scaled_cvt = impl_desc["use_scaled_cvt"]
         self.enable_grad_y2_col_quant = impl_desc["enable_grad_y2_col_quant"]
         # Retired rows must be cleared when a captured graph receives fewer tokens.
         self.clear_grad_y2_stale_tail = self.enable_grad_y2_col_quant
@@ -496,14 +568,17 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
 
         if hidden != static_expert_shape[2]:
             raise ValueError(f"hidden ({hidden}) must equal static_expert_shape[2] ({static_expert_shape[2]}).")
-        token_back_by_dispatch = token_back_mode != "epi_warps"
+        rows_to_pool = token_back_mode is None
+        token_back_by_dispatch = token_back_mode not in ("epi_warps", None)
         combine_format = CombineFormat.parse("bf16" if combine_format is None else str(combine_format))
+        if rows_to_pool and (combine_format.is_quantized or not self.enable_grad_y2_col_quant):
+            raise ValueError("Deferred Blackwell combine requires BF16 rows and grad_y2 expert counts.")
         if fc2_in_kernel_topk_reduce:
             raise ValueError(
                 "fc2_in_kernel_topk_reduce is unsupported in training GLU: "
                 "the in-kernel reduction is not deterministic."
             )
-        if token_back_mode not in ("epi_warps", "standalone_warps", "reuse_dispatch_warps"):
+        if token_back_mode not in ("epi_warps", "standalone_warps", "reuse_dispatch_warps", None):
             raise ValueError(f"unsupported token_back_mode={token_back_mode!r}.")
         if type(token_in_transfer_warp_count) is not int or token_in_transfer_warp_count != 4:
             raise ValueError("token_in_transfer_warp_count must be 4; five-warp experiments are archived.")
@@ -544,7 +619,6 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             phase_interleave_fuse_ready_probe_and_producer_claim=(
                 phase_interleave_fuse_ready_probe_and_producer_claim
             ),
-            use_scaled_cvt=use_scaled_cvt,
             fc2_in_kernel_topk_reduce=fc2_in_kernel_topk_reduce,
             act_func=act_func,
             gate_up_clamp=gate_up_clamp,
@@ -564,6 +638,8 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             range(8, 8 + self.token_in_transfer_warp_count)
         )
         self.token_back_mode = token_back_mode
+        self.rows_to_pool = rows_to_pool
+        self.combine_row_bytes = hidden * 2
         # Thread token_back_by_dispatch to the FC12 base (it hardcodes False) so the
         # epilogue, built later in _setup_attributes(), fires the fc2_done counter for
         # the standalone / reuse_dispatch token-back warps.  Without this the dedicated
@@ -638,6 +714,14 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         fc2_done_signals_per_token_tile = ceil_div(hidden, hidden_per_fc2_cluster_tile) * cluster_m * cluster_n
         promised_launchable_sm_count = launch_cluster_count * cluster_m * cluster_n
         quant_kind = _AB_DTYPE_TO_QUANT_KIND[ab_dtype]
+        dispatch_dtype = problem_desc.get("dispatch_dtype", "mxfp8")
+        if dispatch_dtype not in ("mxfp8", "bf16"):
+            raise ValueError(f"Unsupported MXFP8 dispatch dtype {dispatch_dtype!r}.")
+        bf16_dispatch = dispatch_dtype == "bf16"
+        self.dispatch_warps = impl_desc.get("dispatch_warps", self.token_in_transfer_warp_count)
+        if self.dispatch_warps != 4 and (self.dispatch_warps != 2 or not bf16_dispatch
+                or token_back_mode is not None or impl_desc.get("dispatch_clusters", 0)):
+            raise ValueError("Two DGrad pull warps require in-grid BF16 input and deferred token-back.")
         tc_problem_desc = ProblemDesc(
             {
                 "world_size": world_size,
@@ -645,15 +729,12 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 "topk": num_topk,
                 "max_tokens_per_rank": max_tokens_per_rank,
                 "max_recv_size_per_rank": max_recv_size_per_rank,
-                **(
-                    {"data_token_capacity": data_token_capacity}
-                    if data_token_capacity is not None
-                    else {}
-                ),
+                **({"data_token_capacity": data_token_capacity} if data_token_capacity is not None else {}),
                 "hidden_size": hidden,
                 "quant_kind": str(quant_kind),
                 "combine_format": combine_format,
                 "apply_topk_at_fc1": True,
+                "bf16_dispatch": bf16_dispatch,
             }
         )
         tc_impl_desc = ImplDesc(
@@ -663,11 +744,23 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 "tokens_per_fc1_ready_slot": tokens_per_fc1_ready_slot,
                 "fc2_done_signals_per_token_tile": fc2_done_signals_per_token_tile,
                 "promised_launchable_sm_count": promised_launchable_sm_count,
-                "token_in_transfer_warp_count": self.token_in_transfer_warp_count,
+                "token_in_transfer_warp_count": self.dispatch_warps,
                 "drop_on_overflow": drop_on_overflow,
                 "token_in_flag_batch": flag_batch,
                 "token_in_async_flags": impl_desc["token_in_async_flags"],
-                "input_dedup_mode": self.input_dedup_mode,
+                "input_dedup_mode": "unique_list" if self.input_dedup_mode == "rank" else self.input_dedup_mode,
+                "dispatch_rows_per_warp": impl_desc.get("dispatch_rows_per_warp", 1),
+                "dispatch_tile_quant": impl_desc.get("dispatch_tile_quant", False),
+                "dedup_parallel_scales": impl_desc.get("dedup_parallel_scales", False),
+                "dedup_prefetch_next": impl_desc.get("dedup_prefetch_next", False),
+                "dedup_save_first": impl_desc.get("dedup_save_first", False),
+                "dedup_refill_before_fanout": impl_desc.get("dedup_refill_before_fanout", False),
+                "pair_stage_trace": impl_desc.get("pair_stage_trace", False),
+                "dedup_defer_writes": impl_desc.get("dedup_defer_writes", False),
+                "packed_row_cvt": impl_desc.get("packed_row_cvt", False),
+                "dispatch_quant_chunk_elements": impl_desc.get("dispatch_quant_chunk_elements", 1280),
+                "dispatch_quant_stages": impl_desc.get("dispatch_quant_stages", 2 if bf16_dispatch or self.input_dedup_mode == "rank" else 1),
+                "save_dispatch_bf16": bf16_dispatch and self.enable_grad_y2_col_quant,
                 "interleave_source_ranks": True,
                 "token_back_mode": token_back_mode,
                 "token_back_schedule_mode": self.token_back_schedule_mode,
@@ -684,7 +777,10 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
 
         # --- SMEM sub-buffer for the token_comm transport. ---
         tc_smem_ws = SmemWorkspace()
-        self.token_comm.register_smem_regions(tc_smem_ws)
+        self.token_comm.configure_separate_dispatch(
+            impl_desc.get("dispatch_clusters", 0), overlap=impl_desc.get("dispatch_overlap", False),
+        )
+        self.token_comm.register_smem_regions(tc_smem_ws, token_in=self.token_comm.dispatch_clusters == 0)
         tc_smem_ws.finalize(max_bytes=self.smem_capacity)
         self.tc_smem_ws = tc_smem_ws
         self._token_comm_smem_bytes = tc_smem_ws.total_bytes
@@ -705,7 +801,9 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             )
 
         # --- Post-kernel top-k reduction (skipped under in-kernel reduce). ---
-        self._topk_reduce = None if fc2_in_kernel_topk_reduce else TopkReduce(hidden, num_topk, combine_format)
+        self._topk_reduce = (
+            None if rows_to_pool or fc2_in_kernel_topk_reduce else TopkReduce(hidden, num_topk, combine_format)
+        )
 
         # --- Device workspace (next model): dGLU pools + token_comm regions. ---
         self._mega_device_workspace = self._build_megamoe_device_workspace()
@@ -734,7 +832,6 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         self.act_func = act_func
         self.dfc2_recompute = dfc2_recompute
         self.dfc2_col_output = dfc2_col_output
-        self.use_scaled_cvt = use_scaled_cvt
         self.use_2cta_instrs = use_2cta_instrs
 
         # Optional post-kernel token-axis MXFP8 requantization of the routed
@@ -754,6 +851,8 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 token_padding_block=self.token_padding_block,
                 sf_padding_block=self.sf_padding_block,
                 dst_k_major=True,
+                scaled_cvt=False if bf16_dispatch else None,
+                source_bf16=bf16_dispatch,
             )
 
     def _smem_misc_budget_bytes(self) -> int:
@@ -888,6 +987,15 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 buffer_space="local",
                 byte_alignment=discrete_weight_descriptor_workspace_alignment(),
             )
+        if self.rows_to_pool:
+            dw.register(
+                self.combine_row_pool_region,
+                cutlass.BFloat16,
+                (data_token_capacity, self.hidden),
+                buffer_space="local",
+                mem_order=(1, 0),
+                byte_alignment=128,
+            )
         self.token_comm.register_device_workspace(dw)
         dw.finalize()
         return dw
@@ -957,7 +1065,13 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
     @cute.jit
     def token_comm_hook_dispatch_warp_body(self, token_comm_args, token_comm_storage, *, warp_idx, lane_idx, tidx):
         """Configured transfer warps pull grad_out from peers into the local FC1 pool."""
-        self.token_comm.token_in(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
+        if cutlass.const_expr(self.token_comm.dispatch_clusters == 0):
+            # Keep the original warpgroup for register redistribution and the preact load.
+            if cutlass.const_expr(self.dispatch_warps == self.token_in_transfer_warp_count):
+                self.token_comm.token_in(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
+            else:
+                if warp_idx < self.dispatch_warp_id[0] + self.dispatch_warps:
+                    self.token_comm.token_in(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
         if cutlass.const_expr(self.token_comm.token_back_enabled and not self.token_back_standalone):
             self.token_comm.token_back(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
             # token_back only drains SMEM reads; finish peer writes before
@@ -977,8 +1091,11 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         """Cross-rank drain + workspace tail reset, performed by the transfer warps."""
         if cutlass.const_expr(self.enable_grad_y2_col_quant):
             self._snapshot_grad_y2_expert_sizes(tidx)
+        if cutlass.const_expr(self.token_comm.dispatch_overlap):
+            # Drain the receive launch before any rank clears its metadata and ready flags.
+            cute.arch.griddepcontrol_wait()
         cute.arch.sync_threads()
-        if (warp_idx >= self.dispatch_warp_id[0]) & (warp_idx <= self.dispatch_warp_id[-1]):
+        if (warp_idx >= self.dispatch_warp_id[0]) & (warp_idx < self.dispatch_warp_id[0] + self.dispatch_warps):
             self.token_comm.reset_tail()
         self.token_comm.remove_device_members()
 
@@ -1006,8 +1123,8 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
     @cute.jit
     def __call__(
         self,
-        grad_out: cute.Tensor,  # (max_tokens_per_rank, hidden) fp8
-        grad_out_sf: cute.Tensor,  # (max_tokens_per_rank, activation_sf_hidden_padded) E8M0
+        grad_out: cute.Tensor,  # (max_tokens_per_rank, hidden) in the dispatch wire dtype
+        grad_out_sf: Optional[cute.Tensor],  # source E8M0 scales for prequantized dY
         topk_idx: cute.Tensor,  # (max_tokens_per_rank, num_topk)
         topk_weights: cute.Tensor,  # (max_tokens_per_rank, num_topk) Float32 (prob)
         fc1_weight,  # Contiguous tensor or device Int64 pointer array
@@ -1068,6 +1185,10 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             or grad_y2_sf.shape[0] != aux_shapes["grad_y2_sf"][0]
         ):
             raise ValueError("grad_y2_sf must be the fixed-size flat Uint8 carrier.")
+        if cutlass.const_expr(grad_out.element_type is not self.token_comm.wire_dtype):
+            raise TypeError("grad_out dtype must match the dispatch wire format.")
+        if cutlass.const_expr((grad_out_sf is None) != self.token_comm.bf16_dispatch):
+            raise ValueError("BF16 dispatch takes no grad_out_sf; MXFP8 dispatch requires grad_out_sf.")
         self.token_comm.launch_router(
             topk_indices=topk_idx,
             topk_scores=topk_weights,
@@ -1080,6 +1201,10 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             stream=stream,
         )
         peer_mapper = peer_rank_ptr_mapper_host.make_device_object()
+        if cutlass.const_expr(self.token_comm.dispatch_clusters):
+            self.token_comm.launch_separate_dispatch(
+                grad_out, peer_mapper, local_rank, local_workspace, shared_workspace, dw, stream,
+            )
         dw.assign_device_members(local_workspace, shared_workspace)
 
         activation_pool = self.token_comm.fc1_activation_tensor(dw)
@@ -1114,7 +1239,9 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             pre_reduced = self.token_comm.pre_reduced_activation_tensor(dw)
             pre_reduced_sf = self.token_comm.pre_reduced_activation_sf_tensor(dw)
 
-        if cutlass.const_expr(self.token_comm.token_back_push_data):
+        if cutlass.const_expr(self.rows_to_pool):
+            fc2_output = dw.tensor(self.combine_row_pool_region)
+        elif cutlass.const_expr(self.token_comm.token_back_push_data):
             # token_back-by-dispatch: the epilogue writes grad_x to the LOCAL fc2_activation
             # pool (same pool token_back reads), in its native (tokens, 1, hidden) shape.
             fc2_output = self.token_comm.fc2_activation_tensor(dw)
@@ -1178,29 +1305,33 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         )
 
         # Post-kernel top-k reduction: dequant + K-sum into the final output.
-        if cutlass.const_expr(not self.reduce_topk_in_kernel):
+        if cutlass.const_expr(self._topk_reduce is not None):
             self._topk_reduce(pre_reduced, pre_reduced_sf, output_activation, None, stream)
 
-        # Export the routed dfc2 input in token-axis MXFP8 form. The source
-        # grad_out pool and its row-wise SF remain resident after reset_tail.
+        # Export the token-axis MXFP8 operand for dW2. BF16 dispatch reads the
+        # preserved gradient directly, bypassing the DFC2 row-quantized copy.
         if cutlass.const_expr(self.enable_grad_y2_col_quant):
             lw = local_workspace
-            data_offset = dw.offset(self.token_comm.fc1_activation_region)
+            data_offset = dw.offset(
+                self.token_comm.bf16_source_region if self.token_comm.bf16_dispatch else self.token_comm.fc1_activation_region
+            )
             sf_offset = dw.offset(self.token_comm.fc1_activation_sf_region)
             sizes_offset = dw.offset(self.grad_y2_sizes_region)
             sf_pool_bytes = self.token_comm.worst_case_sf_token_count * (self.hidden // self.sf_vec_size)
             src_data = cute.make_tensor(
                 cute.make_ptr(
-                    self.ab_dtype, lw.toint() + Int64(data_offset), AddressSpace.gmem, assumed_align=128
+                    self.token_comm.wire_dtype, lw.toint() + Int64(data_offset), AddressSpace.gmem, assumed_align=128
                 ),
                 cute.make_layout(
                     (self.token_comm.worst_case_token_count, self.hidden), stride=(self.hidden, 1)
                 ),
             )
-            src_sf_u8 = cute.make_tensor(
-                cute.make_ptr(cutlass.Uint8, lw.toint() + Int64(sf_offset), AddressSpace.gmem, assumed_align=16),
-                cute.make_layout((sf_pool_bytes,)),
-            )
+            src_sf_u8 = None
+            if cutlass.const_expr(not self.token_comm.bf16_dispatch):
+                src_sf_u8 = cute.make_tensor(
+                    cute.make_ptr(cutlass.Uint8, lw.toint() + Int64(sf_offset), AddressSpace.gmem, assumed_align=16),
+                    cute.make_layout((sf_pool_bytes,)),
+                )
             expert_sizes = cute.make_tensor(
                 cute.make_ptr(cutlass.Int32, lw.toint() + Int64(sizes_offset), AddressSpace.gmem, assumed_align=16),
                 cute.make_layout((self.num_experts_per_rank,)),

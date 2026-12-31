@@ -11,7 +11,7 @@ from . import thd_plan
 from .d128_contract import validate_launch, workspace_layout
 from .d128_thd_contract import RAGGED_ROLES
 from .kernels.sm100.prepared_d128_accum_fp8_host import FP8_AMAX, FP8_SCALARS
-from .kernels.sm100.quantized_contract import d128_fp8_on_pair
+from .kernels.sm100.quantized_contract import kernel_window
 
 ROLES_FP8_D128 = ROLES[:9] + FP8_SCALARS + FP8_AMAX
 ATTRIBUTES_FP8_D128 = ATTRIBUTES[:9] + FP8_SCALARS + FP8_AMAX
@@ -76,11 +76,12 @@ def compile_plan(api):
     cc = compute_capability(device)
     grad_dtype = {torch.float8_e4m3fn: cutlass.Float8E4M3FN, torch.bfloat16: cutlass.BFloat16, torch.float16: cutlass.Float16}[api.grad_dtype]
     ratio = api.h_q // api.h_kv
-    window = 0 if api.window_size_left is None else int(api.window_size_left) + 1
-    if d128_fp8_on_pair(api.head_dim_qk, api.window_size_left, api.deterministic):
+    window = kernel_window(api.window_size_left, api.s_q_max, api.s_k_max)
+    if api._on_pair(api.head_dim_qk):
         from .kernels.sm100.prepared_d192_fp8_host import compile_host as compile_pair_host, workspace_layout as pair_workspace_layout
 
-        regions, required = pair_workspace_layout(api.batch_size, api.h_q, api.s_q_max)
+        split = api._pair_split
+        regions, required = pair_workspace_layout(api.batch_size, api.h_q, api.s_q_max, split, api.h_kv, api.s_k_max, api.head_dim_qk, api.head_dim_v)
         compile = partial(
             compile_pair_host,
             tuple(geometry),
@@ -93,6 +94,7 @@ def compile_plan(api):
             api.head_dim_qk,
             ratio,
             window,
+            split=split,
         )
     elif ratio > 1:
         from .kernels.sm100.prepared_d128_accum_fp8_grouped_host import compile_host as compile_grouped_host
@@ -222,7 +224,7 @@ def compile_plan_thd(api):
     grad_dtype = {torch.float8_e4m3fn: cutlass.Float8E4M3FN, torch.bfloat16: cutlass.BFloat16, torch.float16: cutlass.Float16}[api.grad_dtype]
     config = (api.batch_size, api.h_q, api.h_kv, bool(api.thd_stats_token_major))
     with torch.cuda.device(device):
-        window = 0 if api.window_size_left is None else api.window_size_left + 1
+        window = kernel_window(api.window_size_left, api.s_q_max, api.s_k_max)
         entry = compile_host_thd(
             config, api._thd_origins, api._thd_origin_dtypes, grad_dtype, api.is_causal, cc[0] * 10 + cc[1], requested, api.head_dim_qk, window
         )

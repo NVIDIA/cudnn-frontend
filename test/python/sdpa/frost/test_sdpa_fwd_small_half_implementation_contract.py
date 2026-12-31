@@ -25,8 +25,10 @@ def test_multi_q_configuration_defaults_are_independent(dim, monkeypatch):
     expected = asdict(original())
     assert record.__bases__ == (object,)
     own_fields = asdict(record())
-    # The batch-invariant class fields exist only on the isolated record and default to off.
-    assert {k: v for k, v in own_fields.items() if k not in expected} in ({}, {"BI": 0, "BI_CHUNK_TILES": 0, "BI_OM_SLOTS": 0})
+    # The batch-invariant class and FP8 K/V converter fields exist only on the isolated record and default to off.
+    own_only = {k: v for k, v in own_fields.items() if k not in expected}
+    assert set(own_only) <= {"BI", "BI_CHUNK_TILES", "BI_OM_SLOTS", "CONVERT_WARPS", "CONVERT_WARP_BASE", "CONVERT_REGS", "RAW_STAGES"}
+    assert not any(own_only.values())
     assert {k: own_fields[k] for k in expected} == expected
     monkeypatch.setattr(original, "STAGES_KV", 999)
     assert record.STAGES_KV == expected["STAGES_KV"]

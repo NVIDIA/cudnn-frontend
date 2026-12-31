@@ -126,8 +126,8 @@ def test_capabilities_match_what_is_implemented():
     """The row claims exactly what the accept tests run; every deferral is pinned False with its reject test."""
     c = _spec().capabilities
     assert (c.sm_lo, c.sm_hi) == _SM_RANGE and c.sm_extra == frozenset({110}), "SM100 / SM103 (cc 10.0-10.6) plus Thor; the native Rubin row owns 107-109"
-    assert c.d == frozenset(range(8, 257, 8)) and not c.d_envelope and c.dqk_ge_dv
-    assert c.declaration_check is not None, "D256 and D192x128 natively, every other dense D_V <= D_QK <= 256 pair on the D256 geometry"
+    assert c.d == frozenset(range(8, 257, 8)) and not c.d_envelope and c.independent_head_dims
+    assert c.declaration_check is not None, "D256 and D192x128 natively, every other pair up to 256 on the D256 geometry"
     assert c.dtypes == frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16})
     assert not c.is_fp8 and not c.is_mxfp8 and c.out_dtypes == frozenset()
     assert c.causal and c.bottom_right and c.swa and c.gqa
@@ -232,10 +232,12 @@ def test_served_graph_passes_the_row_probe(monkeypatch, kw):
 @pytest.mark.cpu_only_test
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3)], ids=["sm100", "sm103"])
 def test_d256_half_graph_is_served_by_exactly_this_row_on_the_sm100_line(monkeypatch, cc):
-    """No other python row serves the bf16 d256 backward on cc 10.0 / 10.3 (the d512 row's envelope floor is exclusive at
-    256, the MXFP8 row is E4M3-only, the Rubin rows start at 107): the plan list offers this row and the backend's."""
-    assert _eligible(monkeypatch, cc=cc) == {_ENGINE}
-    assert _eligible(monkeypatch, cc=cc, use_causal_mask=True, hq=8, hkv=2) == {_ENGINE}
+    """No other row written for the part serves the bf16 d256 backward on cc 10.0 / 10.3 (the d512 row's envelope floor
+    is exclusive at 256, the MXFP8 row is E4M3-only, the SM107 rows start at cc 10.7): the plan list offers this row, the
+    SM80 body's trailing row and the backend's."""
+    ported = "sdpa_bwd_sm100_f16_two_subgroup"
+    assert _eligible(monkeypatch, cc=cc) == {_ENGINE, ported}
+    assert _eligible(monkeypatch, cc=cc, use_causal_mask=True, hq=8, hkv=2) == {_ENGINE, ported}
 
 
 @pytest.mark.cpu_only_test
@@ -245,8 +247,9 @@ def test_reject_other_head_dims(monkeypatch, d):
 
 
 @pytest.mark.cpu_only_test
-def test_reject_a_value_head_wider_than_the_query_head(monkeypatch):
-    assert _decline_reason(monkeypatch, d=128, d_v=256) is not None
+def test_accept_a_value_head_wider_than_the_query_head(monkeypatch):
+    assert _decline_reason(monkeypatch, d=128, d_v=256) is None
+    assert _decline_reason(monkeypatch, d=8, d_v=64) is None
 
 
 @pytest.mark.cpu_only_test
@@ -262,8 +265,9 @@ def test_reject_gqa_ratio_not_integer(monkeypatch):
         ((2, 2, 256, 256), (131072, 65536, 256, 1), cudnn.data_type.FLOAT),
         ((2, 1, 256, 256), (256, 256, 0, 1), None),
         ((2, 2, 256, 256), (256, 0, 0, 1), None),
+        ((1, 1, 1, 256), (256, 256, 256, 1), None),
     ],
-    ids=["compact", "per-head-fp32", "per-key", "per-key-head-broadcast"],
+    ids=["compact", "per-head-fp32", "per-key", "per-key-head-broadcast", "one-query-row"],
 )
 def test_accept_bias(monkeypatch, dim, stride, dtype):
     assert _decline_reason(monkeypatch, bias=(dim, stride, dtype)) is None
@@ -473,6 +477,15 @@ def test_additive_bias(dt, form):
 
 
 @requires_pre_rubin_blackwell
+@pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
+def test_additive_bias_declared_with_one_query_row(dt):
+    """The bias declared ``[B, 1, 1, S_kv]`` (TransformerEngine's 111s form), not expanded over the queries."""
+    bias = _additive_bias((2, 1, 1), (2, 1), 1, 512, dt)
+    assert bias.shape == (2, 1, 1, 512)
+    _run(dt=dt, bias=bias).check()
+
+
+@requires_pre_rubin_blackwell
 @pytest.mark.parametrize("lead", [(2, 1, 1), (2, 1, 512)], ids=["per-key", "per-cell"])
 def test_additive_bias_fp32(lead):
     _run(bias=_additive_bias(lead, (2, 1), 512, 512, torch.float32)).check()
@@ -488,6 +501,22 @@ def test_additive_bias_lowest_finite_value_masks(dt):
 @pytest.mark.parametrize("lead", [(3, 1, 1), (3, 4, 300)], ids=["per-key", "per-cell-head"])
 def test_additive_bias_gqa_ragged_seqlens(lead):
     _run(b=3, hq=4, hkv=2, sq=300, skv=777, bias=_additive_bias(lead, (3, lead[1]), 300, 777, torch.bfloat16)).check()
+
+
+@requires_pre_rubin_blackwell
+@pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
+@pytest.mark.parametrize("causal", [False, True], ids=["no-mask", "causal"])
+@pytest.mark.parametrize("lead", [(2, 1, 1), (2, 1, 300)], ids=["per-key", "per-cell"])
+def test_additive_bias_fully_masked_rows(dt, causal, lead):
+    """Query rows whose bias masks every key: the forward writes LSE = -inf and O = 0 there, and the rows must contribute zero to
+    every gradient. A per-key bias masks all rows of batch 0, a per-cell bias its first 64."""
+    sq = 300
+    bias = _additive_bias(lead, (2, 1), sq, sq, dt).clone()
+    dead_rows = sq if lead[2] == 1 else 64
+    bias[0, :, :dead_rows] = float("-inf")
+    masks = dict(keep=_causal_keep(sq, sq, causal=True), use_causal_mask=True) if causal else {}
+    run = _run(dt=dt, sq=sq, skv=sq, bias=bias, **masks).check()
+    assert not run.outs[0][0][0, :, :dead_rows].any(), "dQ of a fully masked row must be zero"
 
 
 @requires_pre_rubin_blackwell

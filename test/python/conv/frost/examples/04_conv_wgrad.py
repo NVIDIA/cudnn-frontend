@@ -34,7 +34,7 @@ import torch
 
 from common import ConvGeometry, channels_last_3d, filled, require_dense_frost_env
 
-# A fused epilogue is named by the string the kernel's ``get_epilogue_op`` knows,
+# A fused epilogue is named by the string the kernel's ``get_unary_epilogue_op`` knows,
 # with the matching pointwise op for the reference; "identity" is "no epilogue".
 _EPILOGUES: dict[str, Callable[[torch.Tensor], torch.Tensor] | None] = {"identity": None, "relu": torch.relu}
 

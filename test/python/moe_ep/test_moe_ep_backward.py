@@ -39,10 +39,12 @@ from cudnn.moe_ep import (
     pack_backward_weights,
     pack_forward_weights,
 )
+from cudnn.moe_ep._contracts import _TrainingPreflightError
 from cudnn.moe_ep._megamoe_backend.mxfp8._training_resources import (
     _Mxfp8TrainingState,
     _build_training_abi_facts,
     _harmonize_symmetric_regions,
+    _reduce_symmetric_region_sizes,
 )
 from cudnn.moe_ep._megamoe_backend.mxfp8._training_execute import _stage_input
 from cudnn.moe_ep._megamoe_backend.mxfp8._training_weights import (
@@ -502,15 +504,25 @@ def test_training_bundle_fields_match_public_contracts():
     ]
     assert MoeEpForwardWeights(dummy, dummy).fc1 is dummy
     assert MoeEpBackwardWeights(dummy, dummy).w2_transpose is dummy
-    assert [field.name for field in fields(MoeEpTrainingForwardOutputs)] == [
+    fwd_fields = [field.name for field in fields(MoeEpTrainingForwardOutputs)]
+    assert fwd_fields == [
         "fc1_preact",
         "output",
         "fc1_a",
         "fc1_sfa",
         "valid_route_counts",
         "expert_offsets",
+        "saved_a",
+        "saved_sfa",
+        "route_slots",
+        "activation_norms",
+        "shared_fc1_preact",
+        "shared_fc1_a",
+        "shared_fc1_sfa",
+        "shared_output",
     ]
-    assert [field.name for field in fields(MoeEpTrainingBackwardOutputs)] == [
+    bwd_fields = [field.name for field in fields(MoeEpTrainingBackwardOutputs)]
+    assert bwd_fields[:8] == [
         "grad_activation",
         "dprob",
         "fc1_b",
@@ -519,6 +531,20 @@ def test_training_bundle_fields_match_public_contracts():
         "fc2_sfa",
         "fc2_b",
         "fc2_sfb",
+    ]
+    assert bwd_fields == [
+        "grad_activation",
+        "dprob",
+        "fc1_b",
+        "fc1_sfb",
+        "fc2_a",
+        "fc2_sfa",
+        "fc2_b",
+        "fc2_sfb",
+        "fc1_wgrad_a",
+        "fc1_wgrad_sfa",
+        "wgrad_expert_offsets",
+        "wgrad_valid_route_counts",
     ]
 
 
@@ -717,6 +743,30 @@ def _attach_mock_training_group(op, group):
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
+def test_prepare_training_collective_failure_blocks_retry(monkeypatch):
+    op = MoeEp(_training_public_config(physical_recv_pool_rows=256))
+    _attach_mock_training_group(op, object())
+    monkeypatch.setattr("cudnn.moe_ep.api._resolve_training_device", lambda _: torch.device("cuda", 0))
+    monkeypatch.setattr(torch.cuda, "device", lambda _: contextlib.nullcontext())
+    fault = RuntimeError("injected exchange failure")
+
+    def fail_exchange(*args, **kwargs):
+        raise fault
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fail_exchange)
+    with pytest.raises(RuntimeError, match="injected exchange failure") as caught:
+        op.prepare_training()
+    assert caught.value.__cause__ is fault
+    assert op._training_state is None
+    monkeypatch.setattr(torch.distributed, "all_gather_object", lambda *args, **kwargs: pytest.fail("unsafe retry"))
+    with pytest.raises(RuntimeError, match="unusable"):
+        op.prepare_training()
+    op.close()
+    op.close()
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
 def test_prepare_training_rejects_cross_rank_storage_mode_mismatch(monkeypatch):
     import cudnn.moe_ep.api as api_module
 
@@ -740,9 +790,9 @@ def test_prepare_training_rejects_cross_rank_storage_mode_mismatch(monkeypatch):
     )
 
     def gather(output, value, *, group):
-        assert value == ("discrete", False)
+        assert value == ("discrete", False, False)
         assert group is op.config.parallel.ep_group
-        output[:] = [value, ("contiguous", False)]
+        output[:] = [value, ("contiguous", False, False)]
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     with pytest.raises(RuntimeError, match="must match on every"):
@@ -754,7 +804,6 @@ def test_prepare_training_rejects_cross_rank_storage_mode_mismatch(monkeypatch):
 @pytest.mark.L0
 @pytest.mark.parametrize("local_failure", [True, False], ids=["failing-rank", "peer-rank"])
 def test_prepare_training_exchanges_entry_error_on_bound_device(monkeypatch, local_failure):
-    from cudnn.moe_ep import _backend
 
     device = torch.device("cuda", 1)
     op = MoeEp(_training_public_config(physical_recv_pool_rows=256))
@@ -770,8 +819,8 @@ def test_prepare_training_exchanges_entry_error_on_bound_device(monkeypatch, loc
     def gather(output, value, *, group):
         assert group is op.ep_group
         assert entered_devices == [device]
-        error = _backend._TrainingPreflightError("ValueError", "training device must be CUDA, got cpu")
-        mode = ("contiguous", False)
+        error = _TrainingPreflightError("ValueError", "training device must be CUDA, got cpu")
+        mode = ("contiguous", False, False)
         assert value == (error if local_failure else mode)
         output[:] = [error, mode]
 
@@ -820,7 +869,7 @@ def test_training_peer_creation_error_closes_only_new_backend(monkeypatch, mode)
 
     def gather(output, value, *, group):
         assert group is op.ep_group
-        peer = _backend._TrainingPreflightError("RuntimeError", "creation failed") if next(phases) == "creation" else value
+        peer = _TrainingPreflightError("RuntimeError", "creation failed") if next(phases) == "creation" else value
         output[:] = [value, peer]
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
@@ -846,7 +895,6 @@ def test_training_peer_creation_error_closes_only_new_backend(monkeypatch, mode)
 @pytest.mark.L0
 @pytest.mark.parametrize("local_failure", [True, False], ids=["failing-rank", "peer-rank"])
 def test_training_state_construction_error_is_agreed_before_runtime(monkeypatch, local_failure):
-    from cudnn.moe_ep import _backend
     from cudnn.moe_ep._megamoe_backend.mxfp8 import _backend as mxfp8
     from cudnn.moe_ep._megamoe_backend.mxfp8 import _training_resources, _wgrad_compile
 
@@ -862,12 +910,13 @@ def test_training_state_construction_error_is_agreed_before_runtime(monkeypatch,
             raise ValueError("state construction failed")
         return SimpleNamespace(
             close=lambda: closed.append(True),
+            public_requirements=lambda: {},
             prepare=lambda: pytest.fail("NVSHMEM preparation should not be reached"),
         )
 
     def gather(output, value, *, group):
         assert group is op.ep_group
-        error = _backend._TrainingPreflightError("ValueError", "state construction failed")
+        error = _TrainingPreflightError("ValueError", "state construction failed")
         assert value == (error if local_failure else None)
         output[:] = [error, None]
 
@@ -1084,6 +1133,46 @@ def test_resolve_mixed_cga_launch_matches_vendored_geometry(preferred, fallback_
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
+@pytest.mark.parametrize("tokens", [512, 513, 4096])
+def test_rubin_training_preserves_saved_route_order(tokens):
+    from cudnn.moe_ep._megamoe_backend.mxfp8._backward_compile import prepare_backward_kernel
+    from cudnn.moe_ep._megamoe_backend.mxfp8._compile import prepare_kernel
+    from cudnn.moe_ep._megamoe_backend.mxfp8._cutedsl import require_megamoe_cutedsl
+
+    try:
+        require_megamoe_cutedsl()
+    except RuntimeError as error:
+        pytest.skip(str(error))
+
+    resolved = _training_config(max_tokens_per_rank=tokens, num_experts=8, top_k=8, physical_recv_pool_rows=None)
+    device = torch.device("cuda", 0)
+
+    def geometry(prepare, config):
+        kernel = prepare(resolved, config(resolved, launch_cluster_count=16), device, architecture=(10, 7)).kernel
+        router = kernel.token_comm._router
+        return router.router_data_cta_count, router.router_elements_per_lane
+
+    # At 513 tokens the automatic forward router would split 4104 routes across two CTAs.
+    assert geometry(prepare_kernel, Mxfp8KernelConfig.for_training_forward) == geometry(prepare_backward_kernel, Mxfp8KernelConfig.for_training_backward)
+
+
+@pytest.mark.L1
+@pytest.mark.gpu_exclusive
+def test_rubin_ep1_multicta_router_backward_matches_reference():
+    # 4096 tokens x top-2 triggers the automatic 4096-route CTA cap in forward.
+    _run_backward_reference_case(
+        device=_sm107_device(),
+        ep_group=None,
+        ep_rank=0,
+        ep_size=1,
+        token_count=4096,
+        dedup_peer_stride=0,
+        backward_tuning_kwargs=dict(dgrad_optimization="rolling", input_dedup_mode="rank"),
+    )
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
 @pytest.mark.parametrize(
     "architecture",
     ((10, 7), (10, 0)),
@@ -1094,7 +1183,7 @@ def test_resolve_mixed_cga_launch_matches_vendored_geometry(preferred, fallback_
     [({}, False), ({"token_back_mode": "standalone_warps", "token_in_flag_batch": 8}, False), ({}, True)],
     ids=("default", "standalone-batched", "batch-invariant-e5m2"),
 )
-def test_prepared_kernels_stay_on_integrated_upstream_modes(architecture, forward_tuning, batch_invariant):
+def test_prepared_kernels_stay_on_integrated_upstream_modes(architecture, forward_tuning, batch_invariant, monkeypatch):
     # Standalone backward must retain a token return path. Check the gate/up
     # layout and workspace regions that the frontend relies on after a vendor sync.
     from cudnn import MoeEpTuningConfig
@@ -1114,6 +1203,12 @@ def test_prepared_kernels_stay_on_integrated_upstream_modes(architecture, forwar
     except RuntimeError as error:
         pytest.skip(str(error))
 
+    from cutlass.base_dsl import Arch
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    # BatchInvariantMegaMoE selects the kernel from the active compiler target.
+    target = Arch.from_string(f"sm_{architecture[0]}{architecture[1]}a")
+    monkeypatch.setattr(CuTeDSL._get_dsl(), "get_arch_enum", lambda: target)
     device = torch.device("cuda", 0)
     resolved = _training_config(
         training_forward_tuning=MoeEpTuningConfig(**forward_tuning),
@@ -1137,6 +1232,26 @@ def test_prepared_kernels_stay_on_integrated_upstream_modes(architecture, forwar
     assert forward.kernel.token_back_mode == forward_tuning.get("token_back_mode", "epi_warps")
     assert forward.kernel.batch_invariant is batch_invariant
     assert forward.kernel.token_comm._router.batch_invariant is batch_invariant
+    # FE supplies no live-token pointer and expects a complete token-major WGrad pool.
+    assert forward.kernel.apply_topk_at_fc1 is True
+    assert forward.kernel.topk_reduce_persistent is False
+    assert forward.kernel.col_quant.dst_k_major is False
+    if architecture == (10, 7):
+        assert forward.kernel.pure_mega_fast is (not batch_invariant)
+        assert backward.kernel.grad_y2_col_quant_mode == "standalone"
+        assert forward.kernel.fuse_routed_col_quant is False
+        assert not forward.kernel.requested_ring_token_blocks
+    else:
+        assert not forward.kernel.token_comm.bf16_dispatch
+        assert not forward.kernel.in_kernel_x_columns and not forward.kernel.pdl_columns
+        assert forward.kernel.skip_topk_reduce is False
+    assert forward.kernel.generate_c and forward.kernel.enable_col_quant
+    if batch_invariant:
+        rollout = prepare_kernel(resolved, Mxfp8KernelConfig.for_inference(resolved, launch_cluster_count=16), device, architecture=architecture)
+        assert type(rollout.kernel) is type(forward.kernel)
+        assert not rollout.kernel.generate_c and not rollout.kernel.enable_col_quant
+        assert rollout.kernel.batch_invariant
+        assert rollout.kernel.quant_kind == forward.kernel.quant_kind
     assert forward.kernel.quant_kind == backward.kernel.quant_kind == ("mxfp8_e5m2" if batch_invariant else "mxfp8_e4m3")
     assert backward.kernel.token_back_mode == "epi_warps"
     for prepared in (forward, backward):
@@ -1145,7 +1260,9 @@ def test_prepared_kernels_stay_on_integrated_upstream_modes(architecture, forwar
         name = kernel.name()
         assert "_gusplit" not in name and "_notb" not in name
         assert prepared.pool_token_capacity == kernel.pool_token_capacity
-        assert kernel.token_comm.worst_case_sf_token_count > 0
+        assert kernel.token_comm.physical_capacity_mode
+        assert kernel.token_comm._router.logical_route_capacity == resolved.receive_capacity.raw_route_count
+        assert kernel.token_comm.worst_case_sf_token_count == resolved.receive_capacity.training_sf_pool_rows
         assert kernel.get_workspace_sizes()
         kernel._mega_device_workspace.region(_TOKEN_SRC_METADATA_REGION)
     forward.kernel._mega_device_workspace.region(forward.kernel.col_quant_sizes_region)
@@ -1343,7 +1460,7 @@ def test_backward_transport_tuning_defaults_and_phase_isolation():
 
     combined = replace(standalone, input_dedup_mode="rank")
     resolved = _training_config(training_backward_tuning=combined, physical_recv_pool_rows=None)
-    assert resolved.receive_capacity.training_logical_route_capacity == resolved.receive_capacity.raw_route_count
+    assert resolved.receive_capacity.physical_recv_pool_rows >= resolved.receive_capacity.training_required_padded_rows
     backward = Mxfp8KernelConfig.for_training_backward(resolved, launch_cluster_count=16)
     for config in (
         Mxfp8KernelConfig.for_inference(resolved, launch_cluster_count=16),
@@ -1398,7 +1515,6 @@ def test_rubin_backward_kernel_prepares_standalone_and_rank_dedup(combine_format
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
-    from cudnn.moe_ep import _backend
 
     communication_device = torch.device("cuda", 1)
     op = MoeEp(_training_public_config(physical_recv_pool_rows=256))
@@ -1411,8 +1527,8 @@ def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
         yield
 
     def gather(output, value, *, group):
-        assert isinstance(value, _backend._TrainingPreflightError)
-        output[:] = [value, ("contiguous", False)]
+        assert isinstance(value, _TrainingPreflightError)
+        output[:] = [value, ("contiguous", False, False)]
 
     monkeypatch.setattr(torch.cuda, "device", device_context)
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
@@ -1423,8 +1539,40 @@ def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
-@pytest.mark.parametrize("mismatch", ["transport", "batch_invariant", "operand_format"])
-def test_training_agreement_rejects_different_effective_config(monkeypatch, mismatch):
+@pytest.mark.parametrize("fused", [False, True])
+def test_nvfp4_overlap_margin_failure_reaches_all_ranks(monkeypatch, fused):
+    from cudnn.moe_ep import MoeEpDataPathConfig, _nvfp4_compat
+
+    device = torch.device("cuda", 0)
+    config = _training_public_config(drop_on_overflow=False, physical_recv_pool_rows=1024)
+    op = MoeEp(replace(config, data_path=MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, nvfp4_fused_forward=fused)))
+    _attach_mock_training_group(op, SimpleNamespace(bound_device_id=device))
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "device", lambda selected: contextlib.nullcontext())
+    monkeypatch.setattr(_nvfp4_compat, "require_nvfp4_cutedsl", lambda *args: None)
+    failures = []
+
+    def gather(output, value, *, group):
+        # Replay the failing rank's actual entry payload on the healthy peer.
+        if not failures:
+            assert isinstance(value, _TrainingPreflightError)
+            failures.append(value)
+        output[:] = [failures[0], value]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    monkeypatch.setenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "bad")
+    with pytest.raises(ValueError, match="CUDNNFE_CLUSTER_OVERLAP_MARGIN"):
+        op.prepare_training(device=device)
+    monkeypatch.delenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN")
+    with pytest.raises(RuntimeError, match="prepare_training entry.*rank 0.*CUDNNFE_CLUSTER_OVERLAP_MARGIN"):
+        op.prepare_training(device=device)
+    assert op._training_state is None
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("mismatch", ["transport", "batch_invariant", "operand_format", None])
+def test_training_agreement_checks_effective_config(monkeypatch, mismatch):
     from cudnn import MoeEpTuningConfig
     from cudnn.moe_ep import _backend
     from cudnn.moe_ep import api as api_module
@@ -1437,10 +1585,13 @@ def test_training_agreement_rejects_different_effective_config(monkeypatch, mism
         peer_config = replace(op.config, batch_invariant=True)
     elif mismatch == "operand_format":
         peer_config = replace(op.config, data_path=replace(op.config.data_path, operand_format=MoeFormat.MXFP8_E5M2))
-    else:
+    elif mismatch == "transport":
         peer_config = replace(op.config, training_backward_tuning=MoeEpTuningConfig(token_back_mode="standalone_warps", input_dedup_mode="rank"))
+    else:
+        peer_config = op.config
     peer = replace(resolved, public_config=peer_config)
-    exchanges = iter((("contiguous", False), api_module._training_prepare_signature(peer)))
+    # MXFP8 has no NVFP4 environment signature. A matching peer also participates in backend preflight.
+    exchanges = iter([("contiguous", False, False), (api_module._training_prepare_signature(peer), None)] + ([None] if mismatch is None else []))
 
     def gather(output, value, *, group):
         assert group is op.ep_group
@@ -1449,10 +1600,16 @@ def test_training_agreement_rejects_different_effective_config(monkeypatch, mism
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     monkeypatch.setattr(torch.cuda, "device", lambda selected: contextlib.nullcontext())
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
-    monkeypatch.setattr(_backend, "create_backend", lambda *args: pytest.fail("backend creation should not follow unequal requests"))
-    with pytest.raises(RuntimeError, match="config must match on every expert-parallel rank"):
+
+    def create_backend(*args):
+        assert mismatch is None, "backend creation should not follow unequal requests"
+        raise RuntimeError("reached backend creation")
+
+    monkeypatch.setattr(_backend, "create_backend", create_backend)
+    expected = "reached backend creation" if mismatch is None else "config must match on every expert-parallel rank"
+    with pytest.raises(RuntimeError, match=expected):
         op.prepare_training(device=device)
-    assert next(exchanges, None) is None
+    assert list(exchanges) == []
 
 
 @pytest.mark.cpu_only_test
@@ -1806,14 +1963,14 @@ def test_resolved_dgrad_profile_guard_rejects_upstream_drift():
     with pytest.raises(RuntimeError, match="resolution drifted"):
         _validate_resolved_dgrad_profile(
             ds3,
-            SimpleNamespace(resolved_dgrad_config={**resolved, "use_scaled_cvt": False}),
+            SimpleNamespace(resolved_dgrad_config={**resolved, "dfc1_m_group": 1}),
             RUBIN_SM107,
         )
 
     # Blackwell keeps upstream's named presets; overrides rename ds3_ep4_v1.
     resolved = dict(_BLACKWELL_RESOLVED_DGRAD_PROFILES["ds3_ep4_pattern"])
     _validate_resolved_dgrad_profile(ds3, SimpleNamespace(resolved_dgrad_config=resolved), BLACKWELL_SM100)
-    for drift in ({"dgrad_optimization_profile": "ds3_ep4_v1_custom"}, {"use_scaled_cvt": True}):
+    for drift in ({"dgrad_optimization_profile": "ds3_ep4_v1_custom"}, {"token_in_async_flags": False}):
         with pytest.raises(RuntimeError, match="resolution drifted"):
             _validate_resolved_dgrad_profile(
                 ds3,
@@ -2080,7 +2237,8 @@ def test_training_weight_staging_uses_singleton_expert_abi_strides():
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("payload_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
-def test_batch_invariant_activation_staging_bytes_and_route_tail(dtype, payload_dtype):
+@pytest.mark.parametrize("batch_invariant", [False, True], ids=["ordinary", "batch-invariant"])
+def test_batch_invariant_activation_staging_bytes_and_route_tail(dtype, payload_dtype, batch_invariant):
     from unittest.mock import patch
 
     import cutlass.cute as cute
@@ -2093,14 +2251,16 @@ def test_batch_invariant_activation_staging_bytes_and_route_tail(dtype, payload_
     ulp = torch.finfo(payload_dtype).eps
     block = torch.tensor([limit, -limit, 1.0 + ulp / 2, -(1.0 + 1.5 * ulp)], device=device).repeat(8)
     source = torch.empty(capacity * hidden + 1, device=device, dtype=dtype)[1:].view(capacity, hidden)
-    source.copy_(torch.cat((torch.zeros_like(block), block, block * 2, block * 32)))
+    # Tiny scales distinguish the unified BI input arithmetic from the ordinary FC1 soft mask.
+    last_scale = 2.0**-120 if batch_invariant else 32
+    source.copy_(torch.cat((torch.zeros_like(block), block, block * 2, block * last_scale)))
     assert source.data_ptr() % 16 == source.element_size()
     payload = torch.empty((capacity, hidden), device=device, dtype=payload_dtype)
     scales = torch.empty((256, 16), device=device, dtype=torch.float8_e8m0fnu)
     ids = torch.ones((capacity, top_k), device=device, dtype=torch.int32)
     scores = torch.ones((capacity, top_k), device=device)
     expected = torch.cat((torch.zeros_like(block), block.repeat(3))).to(payload.dtype)
-    expected_sf = torch.tensor([0, 127, 128, 132], device=device, dtype=torch.uint8)
+    expected_sf = torch.tensor([1, 127, 128, 7] if batch_invariant else [0, 127, 128, 132], device=device, dtype=torch.uint8)
     stager = Mxfp8TrainingStager(hidden, top_k)
     with patch.object(cute, "compile", wraps=cute.compile) as compile_kernel:
         for count in (1, 17, capacity, 17, 0):
@@ -2112,7 +2272,7 @@ def test_batch_invariant_activation_staging_bytes_and_route_tail(dtype, payload_
             live_ids, live_scores = ids[:count], scores[:count]
             if count == capacity:
                 live_ids, live_scores = torch._neg_view(-live_ids), torch._neg_view(-live_scores)
-            stager.stage(live, live_ids, live_scores, payload, scales, ids, scores)
+            stager.stage(live, live_ids, live_scores, payload, scales, ids, scores, batch_invariant=batch_invariant)
             assert torch.equal(payload[:count].view(torch.uint8), expected.view(torch.uint8).expand(count, -1))
             assert torch.equal(scales[:count, :4].view(torch.uint8), expected_sf.expand(count, -1))
             assert ids[:count].eq(1).all()
@@ -2292,8 +2452,9 @@ def test_training_output_requirements_reject_missing_fields(phase, missing):
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_training_output_types_remain_optional_before_validation():
-    with pytest.raises(TypeError, match="fc1_preact"):
-        MoeEpTrainingForwardOutputs()
+    empty_forward = MoeEpTrainingForwardOutputs()
+    assert empty_forward.fc1_preact is None
+    assert empty_forward.output is None
     forward = MoeEpTrainingForwardOutputs(fc1_preact=torch.empty(1))
     backward = MoeEpTrainingBackwardOutputs()
     assert forward.output is None
@@ -2604,11 +2765,8 @@ def test_training_workspace_harmonizes_symmetric_regions(monkeypatch):
             tensor.copy_(torch.tensor([257, 257], dtype=torch.int64))
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
-    harmonized = _harmonize_symmetric_regions(
-        requirements,
-        runtime,
-        torch.device("cpu"),
-    )
+    sizes = _reduce_symmetric_region_sizes(requirements, runtime, torch.device("cpu"), preflight=lambda _: contextlib.nullcontext())
+    harmonized = _harmonize_symmetric_regions(requirements, sizes)
 
     assert tuple(region.nbytes for region in harmonized.symmetric_regions) == (
         257,
@@ -2794,6 +2952,18 @@ def test_ds3_prepares_qualified_upstream_kernel(
 @pytest.mark.parametrize("operand_format", ["mxfp8", "mxfp8_e5m2"], ids=["e4m3", "e5m2"])
 def test_blackwell_ep1_backward_after_batch_invariant_forward_matches_reference(operand_format):
     device = _mxfp8_test_device(1, architectures=((10, 0), (10, 3)))
+    _batch_invariant_backward_case(device, operand_format)
+
+
+@pytest.mark.L1
+@pytest.mark.gpu_exclusive
+def test_rubin_sm_e5m2_without_wgrad():
+    from cudnn import MoeEpTuningConfig
+
+    _batch_invariant_backward_case(_sm107_device(), "mxfp8_e5m2", training_backward_tuning=MoeEpTuningConfig(dgrad_optimization="sm_specialized"))
+
+
+def _batch_invariant_backward_case(device, operand_format, **tuning):
     args = make_forward_inputs(device, operand_format=operand_format)
     args = (*args[:4], args[4].float())
     tokens = args[0].shape[0]
@@ -2804,7 +2974,7 @@ def test_blackwell_ep1_backward_after_batch_invariant_forward_matches_reference(
     expected_y, fc1_c, routes = reference(*reference_args)
     expected_grads = reference.backward(grad_output, *reference_args[1:], fc1_c, routes, quantized_router_grad=True)
 
-    config = _training_public_config(batch_invariant=True, operand_format=operand_format, max_tokens_per_rank=tokens, physical_recv_pool_rows=None)
+    config = _training_public_config(batch_invariant=True, operand_format=operand_format, max_tokens_per_rank=tokens, physical_recv_pool_rows=None, **tuning)
     with MoeEp(config) as op:
         requirements = op.prepare_training(device=device)
         source = _fixed_training_weights(args)
@@ -2820,7 +2990,7 @@ def test_blackwell_ep1_backward_after_batch_invariant_forward_matches_reference(
             return {"output": y, "dx": dx, **_training_operand_replay_tensors(operands, ("fc1_a", "fc1_b", "fc2_a", "fc2_b"))}
 
         first = snapshot(run(grad_output))
-        assert_bitwise(run(torch._neg_view(-grad_output)), first, "Blackwell EP1 training replay with a negative grad_output view")
+        assert_bitwise(run(torch._neg_view(-grad_output)), first, "EP1 training replay with a negative grad_output view")
 
 
 @pytest.mark.L1
@@ -3176,7 +3346,7 @@ def test_ds3_ep4_profiles_match_baseline_and_reference(routing, tmp_path):
 
     Kernel and oracle consume one pre-quantized MXFP8 output gradient. Each profile must
     meet norm bounds against the independent oracle and stay within 10% of baseline's
-    error. Profiles that share baseline's FP8 conversion must also reproduce its outputs
+    error. All profiles use the same FP8 conversion and must reproduce baseline outputs
     bit for bit, with dprob allowed FP32 reduction-order noise.
     """
 
@@ -3991,3 +4161,283 @@ def test_native_io_mxfp8_poisoned_capacity_cuda_graph_replay():
         assert_grouped_matches(captured[3])
     finally:
         op.close()
+
+
+@pytest.mark.L1
+@pytest.mark.gpu_exclusive
+@pytest.mark.parametrize("storage,mode,drop", [("discrete", "off", False), ("contiguous", "rank", True)])
+def test_sm_ordinary_geometry_and_role_bounds(storage, mode, drop):
+    device = _sm107_device()
+    from cudnn.moe_ep._megamoe_backend.mxfp8._compile_common import _prepare_environment
+
+    _, n = _prepare_environment(device, cluster_size=2, context="SM dispatch test")
+    k = (n + 2) // 3 if mode == "off" else n - 1
+    _run_backward_reference_case(
+        device=device,
+        ep_group=None,
+        ep_rank=0,
+        ep_size=1,
+        hidden=1152,
+        graph_replay=True,
+        native_weight_storage_mode=storage,
+        dedup_peer_stride=0,
+        sm_drop=drop,
+        backward_tuning_kwargs=dict(dgrad_optimization="sm_specialized", input_dedup_mode=mode, dfc2_role_clusters=k),
+    )
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("backward", [False, True])
+def test_training_staging_aliases(backward):
+    from cudnn.moe_ep._megamoe_backend.mxfp8._training_execute import _activation_views
+
+    data = torch.empty(129, 1280, dtype=torch.float8_e4m3fn)
+    scale = torch.empty(256, 48, dtype=torch.float8_e8m0fnu)
+    workspace = SimpleNamespace(symmetric={"activation_data": data.view(torch.uint8).flatten(), "activation_scale": scale.view(torch.uint8).flatten()})
+    phase = SimpleNamespace(workspace=workspace)
+    execution = SimpleNamespace(forward=None if backward else phase, backward=phase if backward else None)
+    source = "grad_output" if backward else "activation"
+    destination = "backward_input" if backward else "forward_input"
+    paired = {f"{source}.data": data, f"{source}.scale": scale[:129, :40]}
+    external = {key: value.clone() for key, value in paired.items()}
+
+    def check(tensors):
+        _activation_views(execution, backward=backward, caller_tensors=tensors, dtype=data.dtype, capacity=129, hidden=1280)
+
+    for tensors in (external, paired):
+        check(tensors)
+        for region in (data, scale):
+            alias = region.view(torch.int32).flatten()[4:132]
+            with pytest.raises(ValueError, match=f"topk_idx must not alias {destination}"):
+                check({**tensors, "topk_idx": alias})
+    for key in paired:
+        with pytest.raises(ValueError, match=f"must not alias {destination}"):
+            check({**external, key: paired[key]})
+    with pytest.raises(ValueError, match=f"must not alias {destination}"):
+        check({**paired, f"{source}.scale": scale.flatten()[: 129 * 40].view(129, 40)})
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.parametrize("validation_mode", ["strict", "trusted"])
+@pytest.mark.parametrize("fused", [False, True], ids=["ordinary", "fused"])
+def test_sm_staging_rejects_alias_before_write(validation_mode, fused):
+    # Use EP1 so an intentionally rejected call can never strand another rank.
+    device = _sm107_device()
+    t, h, i, experts = 128, 1024, 512, 4
+    config = _training_config(
+        num_experts=experts,
+        hidden_size=h,
+        intermediate_size=i,
+        max_tokens_per_rank=t,
+        physical_recv_pool_rows=None,
+        combine_format="bf16",
+        validation_mode=validation_mode,
+        drop_on_overflow=False,
+        training_backward_tuning=cudnn.MoeEpTuningConfig(dgrad_optimization="sm_specialized"),
+    )
+    with MoeEp(config.public_config) as op:
+        requirements = op.prepare_training(device=device, enable_combine_wgrad=fused)
+        buffers = op.training_symmetric_buffers()
+        forward, backward = _allocate_stateless_training_outputs(requirements, device, buffers)
+        x = BlockScaledTensor(
+            torch.zeros((t, h), device=device, dtype=torch.uint8).view(torch.float8_e4m3fn),
+            torch.full((t, h // 32), 127, device=device, dtype=torch.uint8).view(torch.float8_e8m0fnu),
+            "mxfp8",
+            (t, h),
+        )
+        ids = torch.tensor([[0, 1]], device=device, dtype=torch.int32).repeat(t, 1)
+        gates = torch.full((t, 2), 0.5, device=device)
+        weights = _native_forward(config, device=device)
+        storage = buffers["forward_input"].view(torch.uint8).flatten()
+        scale = storage[16 : 16 + weights.fc2.scale.numel()].view(weights.fc2.scale.dtype).view_as(weights.fc2.scale)
+        weights = replace(weights, fc2=replace(weights.fc2, scale=scale))
+        storage.fill_(127)
+        before = storage.clone()
+        with pytest.raises(ValueError, match=r"weights.fc2.scale must not alias forward_input"):
+            op.training_forward(x, ids, gates, weights=weights, out=forward)
+        assert torch.equal(storage, before)
+
+        storage = buffers["backward_input"].view(torch.uint8).flatten()
+        routes = storage.view(torch.int32)[4 : 4 + ids.numel()].view_as(ids)
+        routes.copy_(ids)
+        before = storage.clone()
+        kwargs = dict(
+            weights=_native_backward(config, device=device),
+            fc1_preact=forward.fc1_preact,
+            fc1_a=forward.fc1_a,
+            fc1_sfa=forward.fc1_sfa,
+            valid_route_counts=forward.valid_route_counts,
+            expert_offsets=forward.expert_offsets,
+            out=backward,
+        )
+        call = op.training_backward
+        if fused:
+            call = op.training_backward_with_wgrad
+            kwargs["wgrad_out"] = cudnn.MoeEpTrainingWgradOutputs(
+                fc1=torch.empty((experts, h, 2 * i), dtype=torch.bfloat16, device=device),
+                fc2=torch.empty((experts, i, h), dtype=torch.bfloat16, device=device),
+            )
+        with pytest.raises(ValueError, match="topk_idx must not alias backward_input"):
+            call(x, routes, gates, **kwargs)
+        assert torch.equal(storage, before)
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_training_initialization_status_is_host_only():
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+
+    from cudnn.moe_ep._megamoe_backend.mxfp8._training_resources import _exchange_status
+
+    store = torch.distributed.HashStore()
+    store.set_timeout(timedelta(seconds=5))
+    fault = RuntimeError("local sync failure")
+
+    def arrive(rank):
+        topology = SimpleNamespace(ep_rank=rank, ep_size=2)
+        _exchange_status(store, topology, "sync", fault if rank else None)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        peer, local = (pool.submit(arrive, rank) for rank in range(2))
+        with pytest.raises(RuntimeError, match=r"sync failed on EP ranks \[1\]"):
+            peer.result(timeout=10)
+        with pytest.raises(RuntimeError, match="local sync failure") as caught:
+            local.result(timeout=10)
+        assert caught.value is fault
+    assert store.num_keys() == 0
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("phase", ["stream synchronization", "rollback"])
+def test_training_initialization_timeout_rejects_late_rank(phase):
+    from datetime import timedelta
+
+    from cudnn.moe_ep._megamoe_backend.mxfp8._training_resources import _exchange_status
+
+    store = torch.distributed.HashStore()
+    store.set_timeout(timedelta(milliseconds=100))
+    first = SimpleNamespace(ep_rank=0, ep_size=2)
+    late = SimpleNamespace(ep_rank=1, ep_size=2)
+    with pytest.raises(RuntimeError, match="(?i)timeout"):
+        _exchange_status(store, first, phase, None)
+    with pytest.raises(RuntimeError, match="aborted"):
+        _exchange_status(store, late, phase, None)
+    assert store.num_keys() == 0
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_training_initialization_timeout_races_commit():
+    from cudnn.moe_ep._megamoe_backend.mxfp8._training_resources import _exchange_status
+
+    store = torch.distributed.HashStore()
+    first = SimpleNamespace(ep_rank=0, ep_size=2)
+    last = SimpleNamespace(ep_rank=1, ep_size=2)
+
+    def expire_after_peer_commits(keys, timeout):
+        # The wait expires, then the last rank arrives and commits before
+        # the first rank can record its timeout. Both must use that decision.
+        _exchange_status(store, last, "stream synchronization", None)
+        raise RuntimeError("Wait timeout")
+
+    delayed = SimpleNamespace(
+        timeout=store.timeout, set=store.set, wait=expire_after_peer_commits, compare_set=store.compare_set, add=store.add, delete_key=store.delete_key
+    )
+    _exchange_status(delayed, first, "stream synchronization", None)
+    assert store.num_keys() == 0
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("existing", [False, True])
+def test_training_initialization_close_preserves_primary(monkeypatch, existing):
+    from cudnn.moe_ep import _backend
+
+    op = MoeEp(_training_public_config(physical_recv_pool_rows=256))
+    device = torch.device("cuda", 0)
+    calls = []
+    primary = RuntimeError("initialization failed")
+
+    def prepare_training():
+        backend._failed_training_state = object()
+        raise primary
+
+    def close():
+        calls.append("close")
+        if len(calls) == 1:
+            raise RuntimeError("cleanup failed")
+
+    backend = SimpleNamespace(device=device, resolved_config=op._execution_state.resolved_config, prepare_training=prepare_training, close=close)
+    if existing:
+        op._execution_state = replace(op._execution_state, backend=backend)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "device", lambda *_: contextlib.nullcontext())
+    monkeypatch.setattr(_backend, "validate_config", lambda _: None)
+    monkeypatch.setattr(_backend, "create_backend", lambda *_: backend)
+    with pytest.raises(RuntimeError, match="initialization failed") as caught:
+        with op:
+            op.prepare_training(device=device)
+    assert caught.value is primary
+    if hasattr(primary, "add_note"):
+        assert "cleanup failed" in primary.__notes__[0]
+    else:
+        assert "cleanup failed" in str(primary.__cause__)
+    assert calls == ["close"] and op._training_state is None
+    monkeypatch.setattr("cudnn.moe_ep.api.gather_training_preflight", lambda *args, **kwargs: pytest.fail("unsafe retry"))
+    with pytest.raises(RuntimeError, match="unusable"):
+        op.prepare_training(device=device)
+    op.close()
+    op.close()
+    assert calls == ["close", "close"]
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("failure", ["before", "between", "after", "rendezvous", None])
+def test_training_peer_preparation_coordinates_each_local_stage(monkeypatch, failure):
+    from cudnn.moe_ep._contracts import _TrainingCollectiveError, training_peer_preparation
+
+    op = MoeEp(_training_public_config())
+    group = SimpleNamespace(bound_device_id=None)
+    _attach_mock_training_group(op, group)
+    events = []
+
+    def gather(output, value, *, group):
+        events.append("error" if isinstance(value, _TrainingPreflightError) else value or "ready")
+        output[:] = [value, None]
+
+    def rendezvous(buffer, peer_group):
+        assert peer_group is group
+        events.append(buffer)
+        if failure == "rendezvous":
+            raise RuntimeError("peer failure")
+        return buffer
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    exc = _TrainingCollectiveError if failure == "rendezvous" else ValueError
+    with pytest.raises(exc) if failure else contextlib.nullcontext():
+        with training_peer_preparation(op._execution_state.resolved_config, torch.device("cpu")) as peers:
+            if failure == "before":
+                raise ValueError("before")
+            assert peers.connect(rendezvous, "heap", group) == "heap"
+            if failure == "between":
+                raise ValueError("between")
+            peers.gather("config", stage="effective environment", error=None)
+            assert peers.connect(rendezvous, "arena", group) == "arena"
+            if failure == "after":
+                raise ValueError("after")
+    assert (
+        events
+        == {
+            "before": ["error"],
+            "between": ["ready", "heap", "error"],
+            "after": ["ready", "heap", "ready", "config", "ready", "arena", "error"],
+            "rendezvous": ["ready", "heap"],
+            None: ["ready", "heap", "ready", "config", "ready", "arena", "ready"],
+        }[failure]
+    )
+    op.close()

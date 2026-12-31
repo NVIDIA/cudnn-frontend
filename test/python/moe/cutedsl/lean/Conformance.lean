@@ -18,3 +18,7 @@ def main : IO Unit := do
     ("combine", MoE.combineT [x, s, m] [m, x, s])]
   for (name, term) in terms do
     IO.println s!"{name} {term.sexpr}"
+  for (name, term) in moeW4a16Cases do
+    IO.println s!"w4a16_{name} {term.sexpr}"
+  for c in moeW4a16SwapSpace do
+    IO.println s!"w4a16_tile_{c.tn} ⟨{c.tm}, {c.tn}, {c.clusterM}, {c.clusterN}, {c.twoCta}, {c.rasterM}, {c.swizzle}, {c.ctaChunks}, {c.clusterK}, {c.swapAb}⟩"

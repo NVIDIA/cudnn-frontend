@@ -109,6 +109,14 @@ def cvt_bf16x2(low: Float32, high: Float32, *, loc=None, ip=None) -> Uint32:
     return Uint32(packed)
 
 
+@cute.jit
+def pack_bf16x2(low: Uint16, high: Uint16) -> Uint32:
+    """Pack two BF16 bit patterns loaded from separate rows of a transposed block."""
+    # A shared view built with recast_ptr(..., dtype=Uint16) can load Int16. CuTe DSL 4.10.0a0 sign-extends
+    # it on widening, so a negative low value would set every bit of the high half.
+    return (Uint32(low) & Uint32(0xFFFF)) | (Uint32(high) << Uint32(16))
+
+
 @dsl_user_op
 def abs_max_bf16x2(running: Uint32, pair: Uint32, *, loc=None, ip=None) -> Uint32:
     """``max(running, |pair|)`` per half on packed BF16 pairs."""
@@ -452,9 +460,7 @@ def quantize_tile(
                     for pair in cutlass.range_constexpr(PAIRS_PER_BLOCK):
                         column = (block << Int32(5)) + ((element_rotation + Int32(pair * 2)) & Int32(BLOCK_ELEMENTS - 1))
                         offset = column * Int32(source_row_stride) + row
-                        low = Uint32(source_halves[offset])
-                        high = Uint32(source_halves[offset + Int32(source_row_stride)])
-                        pairs[pair] = low | (high << Uint32(16))
+                        pairs[pair] = pack_bf16x2(source_halves[offset], source_halves[offset + Int32(source_row_stride)])
                     scale_word = scale_word | (quantize_pairs(pairs, payload_word) << (block << Int32(3)))
                     for word in cutlass.range_constexpr(PAYLOAD_WORDS):
                         # word (row * QUANT_TILE + column) / 4
