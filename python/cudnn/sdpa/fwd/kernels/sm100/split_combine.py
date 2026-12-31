@@ -187,7 +187,7 @@ import hashlib
 from pathlib import Path
 
 from cudnn.sdpa.fwd.kernels._quantized import _unscale_amax_kernel
-from cudnn.sdpa.fwd.prepared import DEVICE_SPLIT_MAX
+from cudnn.sdpa.fwd.prepared import DEVICE_SPLIT_LAYOUT_MAX
 from cudnn.frost.tile_dsl.constants import DECODE_COMBINE_LEAN_GROUP, DECODE_COMBINE_MAX_LEAN_BLOCKS as _DECODE_COMBINE_MAX_LEAN_BLOCKS
 from cudnn.sdpa.fwd.sparse_tile_rules import COMBINE_OUT_ROUNDING_SINGLE, COMBINE_OUT_ROUNDING_STAGED, COMBINE_OUT_ROUNDINGS
 from cudnn._cutlass_compat import SmemAllocator
@@ -3333,7 +3333,7 @@ def _host_ptr_packed(
 def _device_or_explicit_extent(n_splits):
     extent = n_splits
     if n_splits <= cutlass.Int32(0):
-        extent = cutlass.Int32(DEVICE_SPLIT_MAX)
+        extent = cutlass.Int32(DEVICE_SPLIT_LAYOUT_MAX)
     return extent
 
 
