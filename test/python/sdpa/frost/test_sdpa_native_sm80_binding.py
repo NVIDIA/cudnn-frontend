@@ -18,6 +18,7 @@ from cudnn.sdpa.fwd.prepared import BufferFacts, _set_native_fact
 
 pytestmark = [pytest.mark.L0]
 _INDICES = tuple(range(9))
+_BIAS_SHAPES = [(b, h, s, 7) for b in (1, 5) for h in (1, 5) for s in (1, 5)]
 
 
 def _fixture(dtype="bfloat16", features=True, wide=0, planned=0.125):
@@ -210,6 +211,37 @@ def test_sm80_standalone_per_batch_bias_needs_its_extent_and_pitch(carrier):
             spec.native.bind(_pack(changed), _INDICES, 17, None, (), False)
     # Graph storage is raw: the declaration, not the carrier, owns the geometry.
     assert list(spec.native.bind(_pack(changed), _INDICES, 17, None, (), True)) == reference_bind(spec, changed, 17, raw_storage=True)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("override", [False, True], ids=["standalone", "graph-override"])
+@pytest.mark.parametrize("exact", [False, True], ids=["first-plane", "exact-batch"])
+@pytest.mark.parametrize("declared", _BIAS_SHAPES, ids=str)
+def test_sm80_bias_carrier_broadcasts_only_the_declared_axes(declared, exact, override):
+    """H == S_q == B: every broadcast form is told from every other by axis position, not by its nonunit extents."""
+    spec, facts, _ = _fixture()
+    index = prep.ROLES.index("bias")
+
+    def strides(shape):
+        return tuple(math.prod(shape[i + 1 :]) if n > 1 else 0 for i, n in enumerate(shape))
+
+    op = replace(spec.operands[index], shape=declared, strides=strides(declared), span=math.prod(declared))
+    spec = replace(spec, operands=(*spec.operands[:index], op, *spec.operands[index + 1 :]), exact_bias_batch=exact)
+    overridden, roles = ((index,), {"bias"}) if override else ((), None)
+    for shape in _BIAS_SHAPES:
+        first_plane = not (exact or override) and declared[0] == 1
+        accepted = shape[1:] == declared[1:] if first_plane else shape == declared
+        carriers = [strides(shape), tuple(st if n > 1 else 999 for n, st in zip(shape, strides(shape)))]
+        for carrier in carriers:
+            changed = dict(facts, bias=facts["bias"]._replace(shape=shape, strides=carrier, span=4096))
+            if accepted:
+                expected = reference_bind(spec, changed, 17, overridden=roles, raw_storage=override)
+                assert list(spec.native.bind(_pack(changed), _INDICES, 17, None, overridden, override)) == expected
+                continue
+            with pytest.raises(ValueError, match="bias"):
+                reference_bind(spec, changed, 17, overridden=roles, raw_storage=override)
+            with pytest.raises(ValueError, match="bias"):
+                spec.native.bind(_pack(changed), _INDICES, 17, None, overridden, override)
 
 
 @pytest.mark.cpu_only_test

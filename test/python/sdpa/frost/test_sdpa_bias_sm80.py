@@ -312,6 +312,36 @@ def test_sm80_bias_split_and_pack(d, pack, splits, broadcast, cudnn_handle):
     _capture_replay(g, vp, ws, cudnn_handle, mutate, lambda: _check(bufs, storage, "causal"))
 
 
+@requires_sm80_row
+@pytest.mark.parametrize("bias_fp32,fill", [(True, "finfo"), (False, "finfo"), (True, 3e38), (True, 1e12)], ids=["fp32-min", "io-min", "3e38", "1e12"])
+@pytest.mark.parametrize("splits,sq", [(3, SQ), (7, 2), (17, 2), (17, SQ)], ids=["split3", "split7-decode", "split17-decode", "split17"])
+@pytest.mark.parametrize("sink", [False, True], ids=["plain", "sink"])
+@pytest.mark.parametrize("d", [(128, 128), (256, 256), (512, 512)], ids=["k-prefetch", "d256", "wide"])
+def test_sm80_bias_split_keeps_rows_at_a_large_finite_bias(d, sink, splits, sq, bias_fp32, fill):
+    """A row whose keys all carry one large finite bias keeps its softmax under split-KV: the splits hold unequal key counts,
+    and each split's weight needs ln(sum), which its FP32 sum with a row max this large would lose."""
+    knobs = {
+        cudnn.knob_type.PACK_GQA: 0,
+        cudnn.knob_type.TILE_M: 32,
+        cudnn.knob_type.TILE_N: 16,
+        cudnn.knob_type.SPLIT_KV: splits,
+        cudnn.knob_type.SCHED_POLICY: 1,
+    }
+    g, vp, ws, bufs, _, storage = _case(torch.float16, bias_fp32, (B, H), d=d, sink=sink, knobs=knobs, sq=sq)
+    assert g.get_engine_and_knobs_at_index(g._plan_index)[1] == knobs
+    value = torch.finfo(bufs["bias"].dtype).min if fill == "finfo" else fill
+    # Batch 0: every row is uniform. Batch 1, row 0: the last 5 keys keep an ordinary bias. Q is 0 on these rows: FP32 has no
+    # room for Q.K beside such a bias, and the FP64 reference would keep it.
+    bufs["q"][0].zero_()
+    bufs["q"][1, :, 0].zero_()
+    bufs["bias"][0] = value
+    bufs["bias"][1, :, 0, : SK - 5] = value
+    if sink:
+        bufs["sinks"].fill_(value)
+    g.execute(vp, ws)
+    _check(bufs, storage, "none")
+
+
 def _standalone(bufs, scale=128**-0.5, **kw):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm80
 
@@ -373,6 +403,31 @@ def test_sm80_bias_standalone_and_validation(dtype, bias_fp32, broadcast):
 
 
 @requires_sm80_row
+@pytest.mark.parametrize(
+    "declared,handed",
+    [((1, H, 1), (1, 1, H)), ((1, 1, H), (1, H, 1)), ((B, H, 1), (B, 1, H)), ((1, H, H), (B, H, H)), ((1, 1, H), (B, 1, H))],
+    ids=["head-as-row", "row-as-head", "per-batch-head-as-row", "one-plane-per-batch", "one-row-plane-per-batch"],
+)
+def test_sm80_bias_standalone_refuses_another_broadcast(declared, handed):
+    """With H == S_q a head bias and a row bias have the same nonunit extents; neither may stand in for the other, and a
+    per-batch bias is not read as plane 0 of a one-batch declaration."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm80
+
+    q, k, v = (torch.randn(B, heads, seq, 64, dtype=torch.float16, device="cuda") for heads, seq in ((H, H), (HK, SK), (HK, SK)))
+    o = torch.empty_like(q)
+    bias = torch.randn(*declared, SK, device="cuda")
+    api = SdpaFwdDslSm80(q, k, v, o, sample_bias=bias, scale_softmax=0.125)
+    api.check_support()
+    api.compile()
+    api.execute(q, k, v, o, bias_tensor=bias)
+    _check({"q": q, "k": k, "v": v, "o": o, "bias": bias}, {"o": o}, "none", scale=0.125)
+    o.fill_(7)
+    with pytest.raises(ValueError, match="bias"):
+        api.execute(q, k, v, o, bias_tensor=torch.randn(*handed, SK, device="cuda"))
+    assert (o == 7).all()
+
+
+@requires_sm80_row
 @pytest.mark.parametrize("broadcast", [(B, H), (B, 1)], ids=["per-batch-head", "per-batch"])
 def test_sm80_bias_wrapper_reads_every_batch_plane(broadcast):
     """The standalone wrapper declares the bias it is handed, so a per-batch bias is not read as plane 0."""
@@ -387,8 +442,9 @@ def test_sm80_bias_wrapper_reads_every_batch_plane(broadcast):
 @requires_sm80_row
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("mask", ["band", "padded"])
-def test_sm80_bias_mask_composition(dtype, mask):
-    g, vp, ws, bufs, _, storage = _case(dtype, True, (B, H), mask)
+@pytest.mark.parametrize("d", [(128, 128), (256, 256), (512, 512)], ids=["k-prefetch", "d256", "wide"])
+def test_sm80_bias_mask_composition(dtype, mask, d):
+    g, vp, ws, bufs, _, storage = _case(dtype, True, (B, H), mask, d=d)
     # A dead row spans every KV tile, the unmasked interior included.
     bufs["bias"][:, :, 0, :] = -float("inf")
     g.execute(vp, ws)
@@ -397,8 +453,9 @@ def test_sm80_bias_mask_composition(dtype, mask):
 
 @requires_sm80_row
 @pytest.mark.parametrize("scale", [-0.25, 0.0, 1e-38, 1e12, 3e38])
-def test_sm80_bias_scale_composition(scale):
-    g, vp, ws, bufs, _, storage = _case(torch.bfloat16, True, (B, H), scale=scale)
+@pytest.mark.parametrize("d", [(128, 128), (256, 256), (512, 512)], ids=["k-prefetch", "d256", "wide"])
+def test_sm80_bias_scale_composition(scale, d):
+    g, vp, ws, bufs, _, storage = _case(torch.bfloat16, True, (B, H), scale=scale, d=d)
     bufs["bias"].mul_(20)
     if scale > 1e30:
         bufs["q"].mul_(0.001)
@@ -414,8 +471,9 @@ def test_sm80_bias_scale_composition(scale):
 
 @requires_sm80_row
 @pytest.mark.parametrize("stats,stats_log2,sink", [(False, False, False), (True, True, False), (True, False, True)])
-def test_sm80_bias_optional_stats_and_sink(stats, stats_log2, sink):
-    g, vp, ws, bufs, _, storage = _case(stats=stats, stats_log2=stats_log2, sink=sink)
+@pytest.mark.parametrize("d", [(128, 128), (256, 256), (512, 512)], ids=["k-prefetch", "d256", "wide"])
+def test_sm80_bias_optional_stats_and_sink(stats, stats_log2, sink, d):
+    g, vp, ws, bufs, _, storage = _case(d=d, stats=stats, stats_log2=stats_log2, sink=sink)
     bufs["bias"][:, :, 0, :] = -float("inf")
     g.execute(vp, ws)
     _check(bufs, storage, "none", stats_log2=stats_log2)
@@ -423,8 +481,9 @@ def test_sm80_bias_optional_stats_and_sink(stats, stats_log2, sink):
 
 @requires_sm80_row
 @pytest.mark.parametrize("logit", [3e38, -3e38])
-def test_sm80_bias_large_finite_logits(logit):
-    g, vp, ws, bufs, _, storage = _case()
+@pytest.mark.parametrize("d", [(128, 128), (256, 256), (512, 512)], ids=["k-prefetch", "d256", "wide"])
+def test_sm80_bias_large_finite_logits(logit, d):
+    g, vp, ws, bufs, _, storage = _case(d=d)
     bufs["bias"].fill_(logit)
     g.execute(vp, ws)
     _check(bufs, storage, "none")
@@ -434,10 +493,11 @@ def test_sm80_bias_large_finite_logits(logit):
 @pytest.mark.parametrize(
     "bias_fp32,fill", [(True, -1e9), (True, -1e30), (True, "finfo"), (False, "finfo")], ids=["fp32-1e9", "fp32-1e30", "fp32-min", "io-min"]
 )
-def test_sm80_bias_large_negative_finite_masks(bias_fp32, fill):
+@pytest.mark.parametrize("d", [(128, 128), (256, 256), (512, 512)], ids=["k-prefetch", "d256", "wide"])
+def test_sm80_bias_large_negative_finite_masks(bias_fp32, fill, d):
     """HF-style (B, 1, S_q, S_kv) masks: masked keys carry a large finite negative bias, not -inf, so a row's logits spread
     far past the exponent's input range; the masked keys still get probability 0 and the rest a normal softmax."""
-    g, vp, ws, bufs, _, storage = _case(torch.bfloat16, bias_fp32, (B, 1))
+    g, vp, ws, bufs, _, storage = _case(torch.bfloat16, bias_fp32, (B, 1), d=d)
     value = torch.finfo(bufs["bias"].dtype).min if fill == "finfo" else fill
     bufs["bias"][1, :, :, 100:] = value
     bufs["bias"][0, :, :, 10:40] = value
@@ -448,9 +508,10 @@ def test_sm80_bias_large_negative_finite_masks(bias_fp32, fill):
 @requires_sm80_row
 @pytest.mark.parametrize("sink_logit", [-float("inf"), float("inf")])
 @pytest.mark.parametrize("pack", [False, True], ids=["unpacked", "pack"])
-def test_sm80_bias_sink_endpoints(sink_logit, pack, cudnn_handle):
+@pytest.mark.parametrize("d", [(128, 128), (256, 256), (512, 512)], ids=["k-prefetch", "d256", "wide"])
+def test_sm80_bias_sink_endpoints(sink_logit, pack, d, cudnn_handle):
     knobs = {cudnn.knob_type.PACK_GQA: 1, cudnn.knob_type.TILE_M: 32, cudnn.knob_type.TILE_N: 16, cudnn.knob_type.SPLIT_KV: 1} if pack else None
-    g, vp, ws, bufs, _, storage = _case(sink=True, knobs=knobs)
+    g, vp, ws, bufs, _, storage = _case(sink=True, knobs=knobs, d=d)
     bufs["bias"][:, :, 0, :] = -float("inf")
     bufs["sinks"].fill_(sink_logit)
     g.execute(vp, ws)
@@ -464,9 +525,10 @@ def test_sm80_bias_sink_endpoints(sink_logit, pack, cudnn_handle):
 
 @requires_sm80_row
 @pytest.mark.parametrize("broadcast,mask", [((B, 1), "none"), ((B, H), "padded")], ids=["hf-mask", "per-batch-head-padded"])
-def test_sm80_bias_single_query(broadcast, mask):
+@pytest.mark.parametrize("d", [(128, 128), (256, 256), (512, 512)], ids=["k-prefetch", "d256", "wide"])
+def test_sm80_bias_single_query(broadcast, mask, d):
     """One live query row (the decode shape) reads its bias row at the declared strides."""
-    g, vp, ws, bufs, _, storage = _case(torch.float16, True, broadcast, mask, sq=1)
+    g, vp, ws, bufs, _, storage = _case(torch.float16, True, broadcast, mask, sq=1, d=d)
     g.execute(vp, ws)
     _check(bufs, storage, mask)
 
@@ -629,7 +691,7 @@ def test_sm80_bias_owners_claim_the_bias():
 
 
 def _use_stale_binder(monkeypatch):
-    """Load a binder that passes 1 / |scale|: the current one's other capabilities without the natural-scale flag."""
+    """Load a binder that passes 1 / |scale|: the current one's other capabilities without the bias-declaration flag."""
     from cudnn import _pybind_module
 
     class StaleBinder:
@@ -645,7 +707,7 @@ def _use_stale_binder(monkeypatch):
 @pytest.mark.parametrize("owner,d", [(K_PREFETCH, (128, 128)), (D256, (256, 256)), (WIDE, (512, 512)), (LATER_PARTS, (128, 128))])
 @pytest.mark.parametrize("change", [case[1] for case in _GATE if case[2]], ids=[case[0] for case in _GATE if case[2]])
 def test_sm80_bias_graph_refuses_a_stale_binder(owner, d, change, monkeypatch):
-    """A binder without the natural-scale capability declines every bias form with a rebuild message; bias-free graphs keep it."""
+    """A binder without the bias-declaration capability declines every bias form with a rebuild message; bias-free graphs keep it."""
     from cudnn.sdpa.fwd.engines import mismatch
 
     cc = {"device_cc": (9, 0), "device_sm_count": 132} if owner == LATER_PARTS else {}

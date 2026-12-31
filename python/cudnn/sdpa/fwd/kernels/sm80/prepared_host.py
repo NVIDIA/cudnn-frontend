@@ -19,18 +19,19 @@ from cudnn.sdpa.fwd.kernels.sm100.split_combine import (
     DECODE_GRID_OFF,
     DECODE_GRID_ON,
     DECODE_SPLITS_PER_CHAIN,
+    LOG_SUM_STATS_PLANES,
 )
 
 # Past this many lean blocks (B x H x ceil(S_q / 4)) the chain walk outruns the decode-grid kernel on A100.
 SM80_DECODE_GRID_MAX_LEAN_BLOCKS = 64
 
 
-def combine_form(b: int, h: int, s_q: int, d_v: int, splits: int, has_sink: bool) -> int:
+def combine_form(b: int, h: int, s_q: int, d_v: int, splits: int, has_sink: bool, has_bias: bool = False) -> int:
     """The split combine form of an SM80 plan, fixed at trace time.  Up to DECODE_SPLITS_PER_CHAIN splits the module's own
     forms are kept.  Past it a sink-free launch takes the decode-grid kernel on a small grid and the chain walk on a larger
     one.  The two are bitwise equal at every split count, so the batch size may pick between them without changing a row's
-    bytes."""
-    if splits <= DECODE_SPLITS_PER_CHAIN or has_sink or d_v % 4:
+    bytes.  Both read one LSE per split; a bias plan's two-plane Stats slab keeps the module's own forms."""
+    if splits <= DECODE_SPLITS_PER_CHAIN or has_sink or has_bias or d_v % 4:
         return DECODE_GRID_OFF
     return DECODE_GRID_ON if lean_grid_blocks(b, h, s_q) <= SM80_DECODE_GRID_MAX_LEAN_BLOCKS else DECODE_GRID_CHAIN_WALK
 
@@ -96,6 +97,8 @@ def _host(
         partial_o = _view(cute.recast_ptr(workspace, dtype=dtype), ((params.split_kv * b, sq, h, dv), (sq * h * dv, h * dv, dv, 1)))
         partial_stats = _view(cute.recast_ptr(workspace + stats_offset, dtype=cutlass.Float32), ((params.split_kv * b, h, sq), (h * sq, sq, 1)))
         o_view, stats_view = partial_o, partial_stats
+        # A bias split writes ln(sum) one plane past its row maximum; the kernel addresses that plane from the first.
+        stats_planes = LOG_SUM_STATS_PLANES if params.has_bias else 1
         scale_word = None
         if cutlass.const_expr(o_scale is not None):
             # The word after the partial stats: the kernel stores descale_v there and the combine scales the FP32 sum by it.
@@ -155,7 +158,11 @@ def _host(
         if cutlass.const_expr(params.has_sink and params.cu_seq_q_lens):
             # The shared reduction already accepts adjacent prefix pairs.
             combine_q_lens = cute.make_tensor(seq_q, cute.make_layout((b, 2), stride=(1, 1)))
-        decode_grid = combine_form(b, h, sq, dv, params.split_kv, params.has_sink)
+        decode_grid = combine_form(b, h, sq, dv, params.split_kv, params.has_sink, params.has_bias)
+        if cutlass.const_expr(params.has_bias):
+            partial_stats = _view(
+                cute.recast_ptr(workspace + stats_offset, dtype=cutlass.Float32), ((stats_planes * params.split_kv * b, h, sq), (h * sq, sq, 1))
+            )
         _launch_combine(
             partial_o,
             partial_stats,
@@ -176,6 +183,7 @@ def _host(
             stream,
             _view(sink, geometry[7]),
             combine_q_lens,
+            lse_planes=stats_planes,
         )
 
 
@@ -798,7 +806,7 @@ def _thd_host(
         cutlass.Int32(skv),
         cutlass.Int32(d_qk),
         right_bound,
-        inv_scale,
+        inv_scale,  # read by bias plans only, and a THD plan has no bias
         cutlass.Int32((max_sq * p.pack_g + p.tile_m - 1) // p.tile_m),
         cutlass.Int32(n_seq),
         stream,

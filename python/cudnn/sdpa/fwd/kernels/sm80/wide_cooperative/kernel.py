@@ -1512,13 +1512,25 @@ def _sdpa_kernel(
     # LSE output is None-specialized: no Stats output -> the whole block
     # (compute + stores) is compiled out.
     if cutlass.const_expr(LSE is not None):
+        if cutlass.const_expr(has_bias and PARAMS.split_kv > 1):
+            log_sum_plane = cutlass.Int64(LSE.shape[0]) * cutlass.Int64(LSE.stride[0])
         for m_block in cutlass.range_constexpr(m_blocks):
             block_warp_row = warp_m_base + m_block * 16
             block_row_top = block_warp_row + g_lane
             block_row_bot = block_warp_row + g_lane + 8
             row_state_lo = m_block * 2
             row_state_hi = m_block * 2 + 1
-            if cutlass.const_expr(has_bias):
+            if cutlass.const_expr(has_bias and PARAMS.split_kv > 1):
+                # A split keeps the row max and ln(sum) apart (split_combine's LOG_SUM_STATS_PLANES): their FP32 sum
+                # would round ln(sum) away at a large max. A row with no live key is dead, -inf.
+                _dead = cutlass.Float32(float("-inf"))
+                live_top = row_sum[row_state_lo] > cutlass.Float32(0.0)
+                live_bot = row_sum[row_state_hi] > cutlass.Float32(0.0)
+                lse_top = cutlass.Float32(arith.select(live_top.ir_value(), row_max[row_state_lo].ir_value(), _dead.ir_value()))
+                lse_bot = cutlass.Float32(arith.select(live_bot.ir_value(), row_max[row_state_hi].ir_value(), _dead.ir_value()))
+                log_sum_top = LN2 * cute.math.log2(row_sum[row_state_lo])
+                log_sum_bot = LN2 * cute.math.log2(row_sum[row_state_hi])
+            elif cutlass.const_expr(has_bias):
                 # A bias plan keeps row_max in natural units (SDPA Rule S17).
                 lse_top = row_max[row_state_lo] + LN2 * cute.math.log2(row_sum[row_state_lo])
                 lse_bot = row_max[row_state_hi] + LN2 * cute.math.log2(row_sum[row_state_hi])
@@ -1563,13 +1575,20 @@ def _sdpa_kernel(
                 if cutlass.const_expr(is_even_mn):
                     _stf(lse_top_ptr, lse_top)
                     _stf(lse_bot_ptr, lse_bot)
+                    if cutlass.const_expr(has_bias and PARAMS.split_kv > 1):
+                        _stf(lse_top_ptr + log_sum_plane, log_sum_top)
+                        _stf(lse_bot_ptr + log_sum_plane, log_sum_bot)
                 else:
                     top_abs = q_row_base_i32 + block_row_top
                     bot_abs = q_row_base_i32 + block_row_bot
                     if top_abs < sq_store_bound:
                         _stf(lse_top_ptr, lse_top)
+                        if cutlass.const_expr(has_bias and PARAMS.split_kv > 1):
+                            _stf(lse_top_ptr + log_sum_plane, log_sum_top)
                     if bot_abs < sq_store_bound:
                         _stf(lse_bot_ptr, lse_bot)
+                        if cutlass.const_expr(has_bias and PARAMS.split_kv > 1):
+                            _stf(lse_bot_ptr + log_sum_plane, log_sum_bot)
 
     # ---- Final normalization + SMEM-staged STG.128 epilogue --------------
     # Naïve scalar per-lane STG (the previous epilogue) emits 2-fp16 stores

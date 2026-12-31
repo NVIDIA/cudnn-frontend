@@ -7099,8 +7099,8 @@ def lower_dsl_prefill(
     forward_seq_q = seq_q_lens_present or facts.thd
     bias_src = facts.bias_t if facts.has_bias else None
     forward_bias = bias_src is not None and "bias_tensor" in _extra_exec_keys
-    # The DSL adapters bind the bias through its IR dims / strides (a [1|B, 1|H, S_q, S_kv] view over the caller's storage,
-    # like the gate); the SM80 adapter takes the buffer as handed.
+    # The DSL adapters bind the bias through its IR dims / strides (a [1|B, 1|H, 1|S_q, S_kv] view over the caller's
+    # storage, like the gate).
     lay_bias = _layout(binding.bias) if (forward_bias and "sample_bias" in _ctor_params) else None
     kv_mask_src = facts.kv_mask_t if (facts.has_kv_mask and "kv_mask_tensor" in _extra_exec_keys) else None
     lay_kv_mask = _layout(binding.kv_mask) if kv_mask_src is not None else None
@@ -7229,8 +7229,8 @@ def lower_dsl_prefill(
         if device_scale:
             execute_kwargs["attn_scale_tensor"] = _need(resolved, facts.scale_t, "attn_scale")
         if forward_bias:
-            # The bias operand (mismatch admitted it for this row): the SM80 adapter takes the buffer as handed, the
-            # DSL adapters the IR-shaped view (dims / strides declared on the graph tensor).
+            # The bias operand (mismatch admitted it for this row): the IR-shaped view (dims / strides declared on the
+            # graph tensor) for an adapter that declares it.
             execute_kwargs["bias_tensor"] = _ir_view(bias_buf, *lay_bias) if lay_bias is not None else bias_buf
         if kv_mask_src is not None:
             execute_kwargs["kv_mask_tensor"] = _ir_view(_need(resolved, kv_mask_src, "kv_mask"), *lay_kv_mask)

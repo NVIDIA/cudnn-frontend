@@ -9634,7 +9634,11 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         if self.split_kv > 1:
             rows = self.split_kv * self.batch_size * self.h_q * self.s_q_max
             # FP8 K/V: plus the descale_v word the combine reads.
-            partials = ws_align(rows * self.head_dim_v * 2) + ws_align(rows * 4) + (ws_align(4) if self._sm80_kv_fp8 else 0)
+            # A bias split's Stats partials are two planes: the row maximum and ln(sum).
+            from cudnn.sdpa.fwd.kernels.sm100.split_combine import LOG_SUM_STATS_PLANES
+
+            stats_planes = LOG_SUM_STATS_PLANES if self._bias_present else 1
+            partials = ws_align(rows * self.head_dim_v * 2) + ws_align(rows * 4 * stats_planes) + (ws_align(4) if self._sm80_kv_fp8 else 0)
         if self.thd:
             from cudnn.frost.tile_dsl.thd import THD_META_WORDS
 

@@ -39,6 +39,8 @@ class LaunchSpec:
     bounded: bool = False
     # The bias kernels read the frame's second scale as |scale|. The binder gives an unmarked (older) spec 1 / |scale|.
     natural_bias_scale: bool = True
+    # The bias batch extent was declared (sample_bias). Otherwise a declared batch of one reads the carrier's first plane.
+    exact_bias_batch: bool = False
     native: object = field(init=False, default=None, repr=False, compare=False)
 
     def __post_init__(self):
@@ -58,11 +60,11 @@ def bias_binder_mismatch():
     """Why the loaded native binder cannot launch a bias plan, or None.
 
     The bias kernels read the frame's second scale as |scale|. A binder built before that change passes 1 / |scale| through
-    the same call, which would silently change O and Stats.
+    the same call, which would silently change O and Stats, and does not check which axes a bias broadcasts.
     """
     from cudnn import _pybind_module
 
-    if getattr(_pybind_module._SdpaSm80FwdBinder, "supports_natural_bias_scale", False):
+    if getattr(_pybind_module._SdpaSm80FwdBinder, "supports_bias_declaration", False):
         return None
     return "SM80 additive bias requires the matching native cuDNN Frontend extension (its binder predates the natural bias scale); rebuild the extension"
 
@@ -156,6 +158,7 @@ def build_spec(api):
         api.scratch_workspace_bytes(),
         kv_fp8=bool(api._params.kv_fp8),
         bounded=bounded,
+        exact_bias_batch=getattr(api, "bias_desc", None) is not None,
     )
 
 

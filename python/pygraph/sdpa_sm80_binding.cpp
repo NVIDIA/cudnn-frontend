@@ -14,7 +14,6 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
     struct Carrier {
         int64_t numel   = 0;
         bool contiguous = false;
-        Geometry bias_plane;
         std::vector<int64_t> shape, strides;
     };
     py::object fn_, owner_;
@@ -25,6 +24,8 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
     // Dense shape overrides: Q/K/V/O/Stats bind their live extents and strides, each within the declaration.
     bool bounded_;
     bool natural_bias_scale_;
+    // The bias batch extent is part of the declaration; otherwise a declared batch of one reads the first plane.
+    bool exact_bias_batch_;
 
     int64_t
     numel(std::span<const int64_t> shape) const {
@@ -39,6 +40,28 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
         for (size_t i = f.shape.size(); i > 0; --i) {
             if (f.shape[i - 1] != 1 && f.stride[i - 1] != step) return false;
             step = multiply(step, f.shape[i - 1]);
+        }
+        return true;
+    }
+
+    // Whether a bias view has the declared [B,H,SQ,SKV] extents, and strides wherever an axis has more than one
+    // element. Axes are compared by position: an extent of one is a broadcast, so [H,1] and [1,SQ] planes differ even
+    // when H == SQ.
+    bool
+    bias_matches(const NativeOperandView &f, const Carrier &carrier, bool exact_batch) const {
+        if (f.shape.size() < 4 || (!f.stride.empty() && f.stride.size() != f.shape.size())) return false;
+        int64_t compact = 1;
+        for (size_t i = f.shape.size(); i > 0; --i) {
+            const auto axis   = i - 1;
+            const auto extent = f.shape[axis], stride = f.stride.empty() ? compact : f.stride[axis];
+            compact = multiply(compact, extent);
+            if (axis >= 4) {
+                if (extent != 1) return false;
+            } else if (axis == 0 && !exact_batch && carrier.shape[0] == 1) {
+                if (extent < 1) return false;
+            } else if (extent != carrier.shape[axis] || (extent > 1 && stride != carrier.strides[axis])) {
+                return false;
+            }
         }
         return true;
     }
@@ -172,7 +195,8 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
           bounded_(py::hasattr(spec, "bounded") && py::cast<bool>(spec.attr("bounded"))),
           // An unmarked spec comes from Python whose bias kernels fold 1 / |scale| into the bias.
           natural_bias_scale_(py::hasattr(spec, "natural_bias_scale") &&
-                              py::cast<bool>(spec.attr("natural_bias_scale"))) {
+                              py::cast<bool>(spec.attr("natural_bias_scale"))),
+          exact_bias_batch_(py::hasattr(spec, "exact_bias_batch") && py::cast<bool>(spec.attr("exact_bias_batch"))) {
         const auto ops = py::cast<py::tuple>(spec.attr("operands"));
         std::vector<std::string> roles{"q", "k", "v", "o", "stats", "seq_kv", "seq_q", "sink", "bias"};
         if (ops.size() == 11) {
@@ -194,10 +218,8 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
                 carrier.strides    = strides;
                 carrier.numel      = numel(shape);
                 carrier.contiguous = py::cast<bool>(ops[i].attr("contiguous"));
-                if (roles[i] == "bias") {
-                    if (shape.size() != 4 || strides.size() != 4) invalid("invalid fixed bias declaration");
-                    carrier.bias_plane = geometry(std::span(shape).subspan(1), std::span(strides).subspan(1));
-                }
+                if (roles[i] == "bias" && (shape.size() != 4 || strides.size() != 4))
+                    invalid("invalid fixed bias declaration");
             }
             add_operand(roles[i], ops[i], declared);
             carriers_.push_back(std::move(carrier));
@@ -236,14 +258,7 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
                     if (numel(f.shape) != carrier.numel || (carrier.contiguous && !contiguous(f)))
                         invalid("Stats must match the declared element count and storage layout");
                 } else if (!raw_storage && op.name == "bias") {
-                    // Each [H,SQ,SKV] plane keeps the declared strides. A declared batch of one broadcasts the
-                    // carrier's first plane; a per-batch declaration also needs its batch extent and pitch.
-                    if (f.shape.size() != 4 || f.shape[0] < 1 ||
-                        geometry(f.shape.subspan(1), f.stride.empty() ? f.stride : f.stride.subspan(1)) !=
-                            carrier.bias_plane ||
-                        (carrier.shape[0] > 1 &&
-                         (f.shape[0] != carrier.shape[0] ||
-                          (f.stride.empty() ? numel(f.shape.subspan(1)) : f.stride[0]) != carrier.strides[0])))
+                    if (f.shape.size() != 4 || !bias_matches(f, carrier, exact_bias_batch_))
                         invalid("bias must match the declared [B,H,SQ,SKV] extents and strides");
                 } else if (!raw_storage && (op.name == "paged_k" || op.name == "paged_v")) {
                     if (f.shape.size() != 2 || f.shape[0] != carrier.shape[0] || f.shape[1] < carrier.shape[1])
@@ -256,7 +271,8 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
                             invalid(op.name + " strides must match the declared page table");
                 } else if ((!raw_storage ||
                             std::find(overridden.begin(), overridden.end(), indices[i]) != overridden.end()) &&
-                           geometry(f.shape, f.stride) != op.geometry) {
+                           (op.name == "bias" ? !bias_matches(f, carrier, true)
+                                              : geometry(f.shape, f.stride) != op.geometry)) {
                     invalid(op.name + " runtime geometry must match this fixed forward plan");
                 }
             }
@@ -288,9 +304,10 @@ init_sdpa_sm80_binding(py::module_ &m) {
         .def_prop_ro_static("supports_paged_kv", [](py::handle) { return true; })
         .def_prop_ro_static("supports_fp8_kv", [](py::handle) { return true; })
         .def_prop_ro_static("supports_dense_bounded", [](py::handle) { return true; })
-        // A spec marked natural_bias_scale gets |scale| as the frame's second scale; an unmarked one gets 1 / |scale|,
-        // which is all that binders without this property pass.
-        .def_prop_ro_static("supports_natural_bias_scale", [](py::handle) { return true; })
+        // The binder reads the spec's bias fields: natural_bias_scale gets |scale| as the frame's second scale (1 /
+        // |scale| without it, which is all that binders without this property pass), exact_bias_batch fixes the batch
+        // extent.
+        .def_prop_ro_static("supports_bias_declaration", [](py::handle) { return true; })
         .def(py::init<const py::object &>())
         .def("bind",
              &SdpaSm80FwdBinder::bind,

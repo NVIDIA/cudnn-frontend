@@ -11,6 +11,16 @@ def _same_geometry(actual, expected):
     return tuple((n, st) for n, st in zip(*actual) if n != 1) == tuple((n, st) for n, st in zip(*expected) if n != 1)
 
 
+def _same_bias(f, op, exact_batch):
+    """The declared [B,H,SQ,SKV] extents by position, and strides wherever an axis has more than one element."""
+    shape, strides = tuple(f.shape), tuple(f.strides)
+    if len(shape) < 4 or any(n != 1 for n in shape[4:]):
+        return False
+    first = 0 if exact_batch or op.shape[0] > 1 else 1
+    axes = list(zip(shape, strides, op.shape, op.strides))[first:]
+    return shape[0] >= 1 and all(n == dn and (n == 1 or st == dst) for n, st, dn, dst in axes)
+
+
 def bind(spec, facts, stream_int, *, scale=None, overridden=None, raw_storage=False):
     frame = []
     for name, op in zip(ROLES, spec.operands):
@@ -39,18 +49,11 @@ def bind(spec, facts, stream_int, *, scale=None, overridden=None, raw_storage=Fa
             if f.numel != math.prod(op.shape) or (op.contiguous and not f.contiguous):
                 raise ValueError("sdpa_fwd_sm80: Stats must match the declared element count and storage layout")
         elif not raw_storage and name == "bias" and f.shape:
-            # Each [H,SQ,SKV] plane keeps the declared strides. A declared batch of
-            # one broadcasts the carrier's first plane; a per-batch declaration
-            # also needs its batch extent and pitch.
-            if (
-                len(f.shape) != 4
-                or f.shape[0] < 1
-                or not _same_geometry((f.shape[1:], f.strides[1:]), (op.shape[1:], op.strides[1:]))
-                or (op.shape[0] > 1 and (f.shape[0] != op.shape[0] or f.strides[0] != op.strides[0]))
-            ):
+            if len(f.shape) != 4 or not _same_bias(f, op, spec.exact_bias_batch):
                 raise ValueError("sdpa_fwd_sm80: bias must match the declared [B,H,SQ,SKV] extents and strides")
         elif (not raw_storage or (overridden is not None and name in overridden)) and f.shape:
-            if not _same_geometry((f.shape, f.strides), (op.shape, op.strides)):
+            same = _same_bias(f, op, True) if name == "bias" else _same_geometry((f.shape, f.strides), (op.shape, op.strides))
+            if not same:
                 raise ValueError(f"sdpa_fwd_sm80: {name} runtime geometry must match this fixed forward plan")
         frame.append(f.ptr)
     scale = spec.scale if scale is None else float(scale)
