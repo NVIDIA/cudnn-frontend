@@ -1738,9 +1738,11 @@ def test_paged_graph_batch_innermost_block_table():
 _FP8 = {"e4m3": torch.float8_e4m3fn, "e5m2": torch.float8_e5m2}
 _FP8_MAX = {"e4m3": 448.0, "e5m2": 57344.0}
 _FP8_OUT = {"fp16": torch.float16, "bf16": torch.bfloat16, "e4m3": torch.float8_e4m3fn, "e5m2": torch.float8_e5m2}
-# The d128 FP8 kernel casts P as P * 2**4 (P_CAST_LOG2_SCALE) with a lazy-rescale
-# threshold of 4 binades (config_sm100.rescale_threshold); fp8_ref.compute_ref
-# mirrors that with s_scale = 2**(4 + 4) and rescale_threshold=4 in log2 units.
+# The reference's P cast for every body but the swap-AB tile (whose own cast _ref_fp8 models): P * 2**4
+# (as is past 128 dims in _ref_fp8) against a running max moved only past 4 log2 units, i.e.
+# fp8_ref.compute_ref with s_scale = 2**(4 + 4) (2**(0 + 4) past 128 dims) and rescale_threshold=4. It approximates the kernels,
+# whose cast scale (P_CAST_LOG2_SCALE) and lazy-rescale threshold (config_common.rescale_threshold)
+# follow the dtype.
 _FP8_P_CAST_LOG2_SCALE = 4.0
 _FP8_RESCALE_THRESHOLD_LOG2 = 4.0
 
@@ -1837,11 +1839,18 @@ def _ref_fp8(
     v_hnd=None,
     sinks=None,
     seq_q_lens=None,
+    swap_ab=False,
 ):
     """q8 [B, s_q, H, D] fp8 (BSHD); pools in storage layout.  Returns (O [B, H, s_q, D_v]
     fp32, LSE [B, H, s_q] natural log) from sdpa.fp8_ref.compute_ref in fp64.  The band
     (``left_bound`` / ``right_bound``) and ``diag_align`` are the graph's own spelling;
-    bottom-right anchors each batch's diagonal at its ``seq_lens`` entry."""
+    bottom-right anchors each batch's diagonal at its ``seq_lens`` entry. ``swap_ab``: the executed plan is the swap-AB tile, and
+    the reference casts P as that tile does, P * 2**8 (E4M3, config_common.E4M3_P_CAST_LOG2_SCALE) or P * 2**4 (E5M2), against
+    a running max that moves on every 128-key block; the tile's 16- and 32-column units move theirs on every pair of KV tiles
+    and its 64-row body lazily (ROWS_LAZY_MAX_LOG2), so the max cadence is approximated.
+    Otherwise P is cast as P * 2**4 (``_FP8_P_CAST_LOG2_SCALE``) up to 128 dims and as is above, against a running max moved
+    only past ``_FP8_RESCALE_THRESHOLD_LOG2`` log2 units."""
+    from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
     from sdpa.fp8_ref import compute_ref
 
     B = q8.shape[0]
@@ -1849,9 +1858,13 @@ def _ref_fp8(
     P = k_pool.shape[2] if hnd else k_pool.shape[1]
     kd = _gather_pages_fp8(k_pool, block_table, lens, hnd, P, s_max)
     vd = _gather_pages_fp8(v_pool, block_table, lens, hnd if v_hnd is None else v_hnd, P, s_max)
-    # D64/D128 scale P before its FP8 cast; native D256 casts P directly.
-    p_cast_log2_scale = _FP8_P_CAST_LOG2_SCALE if max(q8.shape[-1], v_pool.shape[-1]) <= 128 else 0.0
-    s_scale = 2.0 ** (p_cast_log2_scale + _FP8_RESCALE_THRESHOLD_LOG2)
+    # compute_ref casts P * s_scale * 2**-threshold, so s_scale carries the threshold on top of the cast scale.
+    if swap_ab:
+        p_cast_log2_scale, threshold = (E4M3_P_CAST_LOG2_SCALE if in_key == "e4m3" else 4.0), 0.0
+    else:
+        p_cast_log2_scale = _FP8_P_CAST_LOG2_SCALE if max(q8.shape[-1], v_pool.shape[-1]) <= 128 else 0.0
+        threshold = _FP8_RESCALE_THRESHOLD_LOG2
+    s_scale = 2.0 ** (p_cast_log2_scale + threshold)
     o, lse, _ = compute_ref(
         q8,
         kd.transpose(1, 2),
@@ -1869,7 +1882,7 @@ def _ref_fp8(
         left_bound=left_bound,
         right_bound=right_bound,
         diag_align=diag_align,
-        rescale_threshold=_FP8_RESCALE_THRESHOLD_LOG2,
+        rescale_threshold=threshold,
         dtype=torch.float64,
         quantize_o=False,
         sink_in_max=False,
@@ -2141,6 +2154,7 @@ def _run_graph_fp8(
         v_hnd=v_hnd,
         sinks=sinks,
         seq_q_lens=slq,
+        swap_ab="swap_ab" in g.get_plan_name_at_index(g._plan_index),
     )
     out = o_gpu.float()
     assert not torch.isnan(out).any(), "NaN in O (a dead page was dereferenced, or a padded row was not masked)"
@@ -3615,11 +3629,85 @@ def test_paged_graph_fp8_d256_page_boundaries(page_size, hnd, split):
     )
 
 
+@pytest.mark.L1
+@pytest.mark.parametrize("d,h,s_q", [(128, 8, 1), (256, 8, 1), (256, 2, 4)])
+def test_paged_graph_fp8_swap_ab_right_band_near_int32_keys(d, h, s_q):
+    """A bottom-right right band of a cache close to 2**31 keys keeps each row's window on the swap-AB tile: the band's last key
+    (row + diagonal + right bound) saturates at INT32_MAX instead of wrapping and masking the whole row. The block table points
+    every logical page at four physical pages, so the cache costs a 64 MiB table. test_sdpa_fwd_fp8_sm100.py runs it on cc 10.7."""
+    import cudnn
+    from cudnn.sdpa import graph_analyzer  # noqa: F401 — importing cudnn.sdpa registers the FROST engines
+
+    P, NP, left, right = 128, 4, 64, 256
+    s_kv = 2**31 - P  # the last row's band edge q + (s_kv - s_q) + right passes INT32_MAX
+    B, KH, dev = 1, 1, "cuda"
+    q8, dq = _fp8_quant(torch.randn(B, s_q, h, d, device=dev) * 0.5, "e4m3")
+    k_pool, dk = _fp8_quant(torch.randn(NP, P, KH, d, device=dev) * 0.5, "e4m3")
+    v_pool, dv = _fp8_quant(torch.randn(NP, P, KH, d, device=dev) * 0.5, "e4m3")
+    k_c, v_c = k_pool.permute(0, 2, 1, 3), v_pool.permute(0, 2, 1, 3)
+    bt = (torch.arange(s_kv // P, device=dev) % NP).to(torch.int32).view(B, 1, -1, 1)
+    slq = torch.full((B, 1, 1, 1), s_q, dtype=torch.int32, device=dev)
+    slk = torch.full((B, 1, 1, 1), s_kv, dtype=torch.int32, device=dev)
+    q_gpu = q8.transpose(1, 2)
+    o_gpu = torch.empty(B, s_q, h, d, device=dev, dtype=torch.bfloat16).transpose(1, 2)
+    lse = torch.empty(B, h, s_q, 1, device=dev, dtype=torch.float32)
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.FP8_E4M3, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    q, k, v, tk, sq_t, sk_t = (g.tensor_like(x) for x in (q_gpu, k_c, v_c, bt, slq, slk))
+    scales = [g.tensor(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT) for _ in range(6)]
+    names = ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o")
+    o, st, _, _ = g.sdpa_fp8(
+        q=q,
+        k=k,
+        v=v,
+        **dict(zip(names, scales)),
+        attn_scale=1.0 / math.sqrt(d),
+        generate_stats=True,
+        use_padding_mask=True,
+        seq_len_q=sq_t,
+        seq_len_kv=sk_t,
+        paged_attention_k_table=tk,
+        paged_attention_v_table=tk,
+        paged_attention_max_seq_len_kv=s_kv,
+        diagonal_alignment=cudnn.diagonal_alignment.BOTTOM_RIGHT,
+        left_bound=left,
+        right_bound=right,
+    )
+    o.set_output(True).set_dim(list(o_gpu.shape)).set_stride(list(o_gpu.stride())).set_data_type(cudnn.data_type.BFLOAT16)
+    st.set_output(True).set_dim(list(lse.shape)).set_stride(list(lse.stride())).set_data_type(cudnn.data_type.FLOAT)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    arch = "sm107" if torch.cuda.get_device_capability() == (10, 7) else "sm100"
+    select_engine(g, fp8_engine_names(arch=arch))
+    name = g.get_plan_name_at_index(g._plan_index)
+    assert f"sdpa_fwd_{arch}_d128_fp8_swap_ab" in name, name
+    g.check_support()
+    g.build_plans()
+    ws = torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8)
+    one = torch.ones(1, 1, 1, 1, device=dev)
+    descales = [one * dq, one * dk, one * dv, one, one, one]
+    g.execute({q: q_gpu, k: k_c, v: v_c, tk: bt, sq_t: slq, sk_t: slk, o: o_gpu, st: lse, **dict(zip(scales, descales))}, ws)
+    torch.cuda.synchronize()
+    for row in range(s_q):
+        keys = torch.arange(s_kv - s_q + row - left + 1, min(s_kv, s_kv - s_q + row + right + 1), device=dev)  # the band, in the sequence
+        kw = k_pool[bt.view(-1)[keys // P].long(), keys % P, 0].double() * dk
+        vw = v_pool[bt.view(-1)[keys // P].long(), keys % P, 0].double() * dv
+        s = (q8[0, row].double() * dq) @ kw.T / math.sqrt(d)
+        torch.testing.assert_close(lse[0, :, row, 0].double(), torch.logsumexp(s, dim=1), atol=_fp8_lse_atol(d), rtol=0)
+        _check_fp8_o(o_gpu[0, :, row].float(), (torch.softmax(s, dim=1) @ vw).float(), torch.bfloat16, "e4m3")
+
+
 @pytest.mark.L0
 def test_paged_graph_fp8_d256_matches_dense_arithmetic():
-    """Independent paged loads preserve D256's existing arithmetic exactly."""
+    """Independent paged loads preserve the D256 single-Q body's arithmetic exactly (pinned: paged decode of this shape leads
+    with the swap-AB tile, whose running-max cadence differs)."""
+    from cudnn.engines.manifest import MANIFEST
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+    from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+    from cudnn.sdpa.fwd.kernels.sm100.d256_fp8_single_q.contract import NAME, Geometry
 
+    single_q = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[NAME]
+    record = (single_q, Geometry().canonical_knobs(SdpaFwdKnobs(pack_gqa=False, split_kv=1, sched_policy=0)).to_public())
     sinks = torch.linspace(-120.0, 120.0, 8, device="cuda").view(1, 8, 1, 1)
     _, _, _, bufs, _ = _run_graph_fp8(
         5,
@@ -3640,6 +3728,7 @@ def test_paged_graph_fp8_d256_matches_dense_arithmetic():
         sinks=sinks,
         q_lens=[3, 1, 0, 3, 3],
         return_case=True,
+        record=record,
     )
     table, lengths = bufs["k_table"].view(5, 3), bufs["seq_kv"].view(5)
     # Both containers have logical PHND axes, regardless of physical storage.

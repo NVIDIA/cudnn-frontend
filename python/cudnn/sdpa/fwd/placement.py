@@ -1722,6 +1722,19 @@ def place(spec, facts, knobs=None) -> str:
     if spec.capabilities.implementation in (D256_MXFP8_SINGLE_Q, SMALL_MXFP8, MID_MXFP8):
         spec = sm100_legacy_policy_spec(MXFP8_LEGACY_ROW)
 
+    from .kernels.sm100.d256_fp8_single_q.contract import in_domain as in_d256_fp8_domain
+
+    d256_swap = spec.capabilities.implementation == SMALL_FP8_SWAP_AB and in_d256_fp8_domain(facts)
+    if d256_swap and knobs is None:
+        return TRAIL
+    if (d256_swap or spec.capabilities.implementation == D256_FP8_SINGLE_Q) and knobs is not None:
+        # The D256 FP8 selector (select_sm100_d256_fp8_geometry) names one of the two bodies per knob set; the other body's row trails.
+        from .heuristics import select_sm100_d256_fp8_geometry
+
+        if select_sm100_d256_fp8_geometry(facts, replace(knobs, tile_m=128, swap_ab=None)).implementation != spec.capabilities.implementation:
+            return TRAIL
+        spec = sm100_legacy_policy_spec(FP8_LEGACY_ROW)
+
     if spec.capabilities.implementation in (D512_FP8_ROLE_SPLIT, D256_FP8_SINGLE_Q, D192_FP8_MULTI_Q):
         spec = sm100_legacy_policy_spec(FP8_LEGACY_ROW)
 
