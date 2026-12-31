@@ -23,6 +23,10 @@ O_ATOL = {torch.float16: 2e-2, torch.bfloat16: 5e-2}
 LSE_ATOL = 5e-3
 
 
+# The D128 half tiles' in-launch reduction also runs on cc 10.3 (GB300).
+D128_CCS = ((10, 0), (10, 3))
+
+
 def _device(ccs=((10, 0),)):
     """Skip unless the device is one of ``ccs``, the compute capabilities the tested tile's in-launch reduction is verified on."""
     from frost_test_utils import _dsl_installed
@@ -772,7 +776,7 @@ D128_CELLS = {
 @pytest.mark.parametrize("name", sorted(D128_CELLS))
 def test_d128_reduction_matches_reference_and_two_launch_bytes(name):
     """Both forms of a pinned D128 single-Q split: each against the float64 reference, and the same O and Stats bytes."""
-    _device()
+    _device(D128_CCS)
     kw = dict(D128_CELLS[name])
     split = kw.pop("split")
     runner = Runner(d=128, page=kw.pop("page", 16), seed=sorted(D128_CELLS).index(name) + 201, **kw)
@@ -785,7 +789,7 @@ def test_d128_reduction_matches_reference_and_two_launch_bytes(name):
 def test_d128_byte_identity_element_budget():
     """Byte identity over enough elements to see a one-ulp difference of the fold order (full caches, random scores, 2, 4
     and 8 chunks)."""
-    _device()
+    _device(D128_CCS)
     compared = 0
     for i, split in enumerate((2, 4, 8)):
         runner = Runner(d=128, heads=(32, 2), page=16, s_q=2, causal=True, lens=[2048] * 48, seed=300 + i)
@@ -802,7 +806,7 @@ def test_d128_byte_identity_element_budget():
 def test_d128_batch_invariance_and_replay(split):
     """In the in-launch form, a sequence alone, among 8 and among 64, reordered and duplicated keeps its O and Stats bytes,
     and eight fresh-workspace launches of one batch store the same bytes."""
-    _device()
+    _device(D128_CCS)
     lens = [2048, 1000, 0, 129, 1536, 64, 2047, 1]
     runner = Runner(d=128, heads=(32, 2), page=16, s_q=2, causal=True, lens=lens, seed=353)
     target, _ = _d128_run(runner, [0], split, True)
@@ -848,7 +852,7 @@ D128_SWAP_CELLS = {
 @pytest.mark.parametrize("name", sorted(D128_SWAP_CELLS))
 def test_d128_swap_ab_reduction_matches_reference_and_two_launch_bytes(name):
     """Both forms of a pinned D128 swap-AB split: each against the float64 reference, and the same O and Stats bytes."""
-    _device()
+    _device(D128_CCS)
     kw = dict(D128_SWAP_CELLS[name])
     split = kw.pop("split")
     runner = Runner(d=128, page=kw.pop("page", 16), seed=sorted(D128_SWAP_CELLS).index(name) + 401, **kw)
@@ -860,7 +864,7 @@ def test_d128_swap_ab_reduction_matches_reference_and_two_launch_bytes(name):
 
 def test_d128_swap_ab_byte_identity_element_budget():
     """Byte identity over enough elements to see a one-ulp difference of the fold order (full caches, 2, 4 and 8 chunks)."""
-    _device()
+    _device(D128_CCS)
     compared = 0
     for i, split in enumerate((2, 4, 8, 16)):
         keys = 2048 * max(1, split // 8)
@@ -878,7 +882,7 @@ def test_d128_swap_ab_byte_identity_element_budget():
 def test_d128_swap_ab_batch_invariance_and_replay(split):
     """In the in-launch form, a sequence alone, among 8 and among 64, reordered and duplicated keeps its O and Stats bytes,
     and eight fresh-workspace launches of one batch store the same bytes."""
-    _device()
+    _device(D128_CCS)
     lens = [2048, 1000, 0, 129, 1536, 64, 2047, 1]
     runner = Runner(d=128, heads=(16, 2), page=16, s_q=1, lens=lens, seed=553)
     target, _ = _d128_swap_run(runner, [0], split, True)

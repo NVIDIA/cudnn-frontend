@@ -5145,6 +5145,17 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
 
         d128_live_columns = fp8_d128_live_columns if self._fp8 else half_d128_live_columns
         from .kernels.sm100.d128_fp8_swap_ab.contract import d128_wide as _d128_wide
+        from .kernels.sm100.d256_f16_swap_ab.contract import NAME as _HALF_SWAP_AB
+
+        # A D128_LIVE16_FUSED_CCS part runs sixteen half columns only on the swap-AB tile the graph selected (or, unselected, with
+        # the in-launch reduce requested).
+        selected = getattr(self, "_selected_kernel", None)
+        live16 = getattr(selected, "implementation", None) == _HALF_SWAP_AB if selected is not None else self.cluster_reduce
+        live_columns = (
+            d128_live_columns(self.s_q_max, decode_pack, self._device_cc)
+            if self._fp8
+            else d128_live_columns(self.s_q_max, decode_pack, self._device_cc, live16)
+        )
 
         # D64 uses the same 128-element physical envelope: TMA zero-fills
         # the extra columns, with no staging copy. Short MTP queries run
@@ -5166,7 +5177,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and (
                 0 < decode_rows <= 8
                 or fp8_d64_decode
-                or d128_live_columns(self.s_q_max, decode_pack, self._device_cc)
+                or live_columns
                 or (self._fp8 and self.flavor == (128, 128) and _d128_wide(decode_rows, decode_pack, self._device_cc))
             )
             # SWAP_AB=0 asks for the 128-row FP8 bodies, as on the graph route; so does a scheduler other than NATURAL, which
@@ -5192,7 +5203,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.score_max_desc is None
             and self.score_sum_exp_desc is None
         ):
-            q_tile, live = 16, d128_live_columns(self.s_q_max, decode_pack, self._device_cc) or 8
+            q_tile, live = 16, live_columns or 8
             resident = 0
             if self._fp8 and self.flavor == (128, 128) and decode_rows > 16 and _d128_wide(decode_rows, decode_pack, self._device_cc):
                 from .kernels.sm100.d128_fp8_swap_ab.contract import d128_launch_units, d128_tile, d128_wide_resident_ctas

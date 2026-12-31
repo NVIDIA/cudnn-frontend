@@ -2854,10 +2854,11 @@ def test_d128_swap_ab_decode_split_does_not_land_just_past_a_resident_wave(sms):
 
 @pytest.mark.host_only(100)
 @pytest.mark.L0
-@pytest.mark.parametrize("sms", [B200_SMS, 152])
+@pytest.mark.parametrize("sms", [B200_SMS])
 def test_d128_swap_ab_sm103_decode_ranks_without_the_cc100_measurements(monkeypatch, sms):
-    """The 152-SM rows and the wave term at 64 units or fewer were timed on cc 10.0: a cc 10.3 D128 swap-AB decode at those
-    units ranks the same with the 152-SM rows removed and the wave term off."""
+    """The 152-SM rows and the wave term at 64 units or fewer hold on cc 10.3 only at 152 SMs (test_sdpa_fwd_decode_cluster_reduce
+    covers that part): a cc 10.3 D128 swap-AB decode on another SM count ranks the same with the 152-SM rows removed and the wave
+    term off."""
     from dataclasses import replace
 
     from cudnn.sdpa.fwd import heuristics

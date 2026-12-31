@@ -4396,12 +4396,13 @@ def _split_points(
         )
         return [split, no_split] if split > 1 else [no_split]
     swap_pack_g = _decode_tile_pack_g(facts, pack_g)
+    swap_live = sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga, _d128_live16_fused_part(facts))
     if (
         _sm100_f16(caps, facts)
         and _selected_d_shape(caps, facts) == (128, 128)
-        and sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) in (8, 16)
+        and swap_live in (8, 16)
         and (
-            sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) == 8
+            swap_live == 8
             or (facts.b * (facts.h_q // swap_pack_g) <= _D128_SWAP_AB_FUSED_PRICED_UNITS and _d128_swap_ab_fitted(sm_count, facts.device_cc))
             or _d128_swap_ab_wave_priced(facts.b * (facts.h_q // swap_pack_g), _ceil_div(facts.s_kv, 128), sm_count, facts.device_cc)
         )
@@ -4432,11 +4433,13 @@ def _split_points(
             eager = _d128_swap_ab_fused_split(facts, geometry["q_tile"], geometry, eager, eager_cost)
             captured = _d128_swap_ab_fused_split(facts, geometry["q_tile"], geometry, captured, 0.0)
         lead, runner = (captured, eager) if facts.cuda_graph_replay else (eager, captured)
-        points = [lead]
-        for split in (runner, no_split):
-            if split not in points:
-                points.append(split)
-        return points
+        # A fused-only 16-column part whose lead split keeps two launches runs the single-Q tile: the shared model splits it.
+        if not (swap_live == 16 and _d128_live16_fused_part(facts) and not _swap_ab_fused_admitted(facts, 16, lead)):
+            points = [lead]
+            for split in (runner, no_split):
+                if split not in points:
+                    points.append(split)
+            return points
     unsplit_pack_g = None
     if unsplit_knobs is not None:
         unsplit_pack_g = _pack_gqa_group(caps, facts, unsplit_knobs.tile_m, unsplit_knobs.pack_gqa)
@@ -5885,7 +5888,7 @@ def _d128_swap_ab_mtp_window(facts, sm_count: int) -> bool:
     return facts.window_left is None and facts.s_q in _D128_SWAP_AB_MTP_S_Q and facts.s_q * group == _D128_SWAP_AB_MTP_ROWS
 
 
-def sm100_d128_paged_swap_ab(facts, s_q: int, group: int, cga: Optional[int]) -> int:
+def sm100_d128_paged_swap_ab(facts, s_q: int, group: int, cga: Optional[int], live16: bool = False) -> int:
     """The live Q columns of the swap-AB decode tile (sm100/d256_f16_swap_ab at head_dim 128) a D128 half set of ``s_q``
     rows x the packed ``group`` at ``cga`` runs on, 0 when it does not: the body :func:`select_sm100_small_half_geometry`
     picks and the split model prices (:func:`_split_points`)."""
@@ -5899,7 +5902,7 @@ def sm100_d128_paged_swap_ab(facts, s_q: int, group: int, cga: Optional[int]) ->
         and facts.dtype_o in (None, facts.dtype)
         and not (facts.has_epilogue_gate or facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp or facts.attn_scale_prefolded)
     )
-    return d128_live_columns(s_q, group, facts.device_cc) if eligible else 0
+    return d128_live_columns(s_q, group, facts.device_cc, live16) if eligible else 0
 
 
 def select_sm100_small_half_geometry(facts, knobs):
@@ -5941,7 +5944,12 @@ def select_sm100_small_half_geometry(facts, knobs):
                 decode_tile = facts.has_paged_kv and split == 1 and not knobs.pack_gqa and facts.s_q <= 128
             else:
                 decode_tile = rows <= 128
-    live = sm100_d128_paged_swap_ab(facts, facts.s_q, group, cga) if flavor == (128, 128) else 0
+    # On a D128_LIVE16_FUSED_CCS part the 16-column tile serves a split that reduces inside the launch, or an explicit two-launch
+    # request; a default set at another split runs the single-Q tile.
+    live16 = _d128_live16_fused_part(facts) and (
+        knobs.cluster_reduce is False or (bool(knobs.pack_gqa and facts.h_kv) and _swap_ab_fused_admitted(facts, 16, int(split)))
+    )
+    live = sm100_d128_paged_swap_ab(facts, facts.s_q, group, cga, live16) if flavor == (128, 128) else 0
     if live:
         return D256Geometry(SWAP_AB, 16, head_dim=128, live_columns=live, early_q=True)
     if decode_tile and not facts.thd and rows <= 32:
@@ -6045,11 +6053,18 @@ FUSED_SINGLE_Q_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (152, 4): 38,
     (152, 8): 12,
 }
+# cc 10.3 rows (GB300, 152 SMs): split 4 stops at 36 units, where its 4-CTA clusters stop fitting together. Another cc 10.3 SM count
+# keeps the two launches.
+FUSED_SINGLE_Q_UNIT_BOUND_CC103: Dict[Tuple[int, int], int] = {
+    (152, 2): 76,
+    (152, 4): 36,
+    (152, 8): 12,
+}
 
 
 def _fused_single_q_selected(facts, knobs: SdpaFwdKnobs) -> bool:
     """:func:`fused_selected` for a listed set of the SM100 D128 single-Q tile: its contract's ``cluster_reduce_decline``, and
-    at most :data:`FUSED_SINGLE_Q_UNIT_BOUND` units for the part and the set's split."""
+    at most :data:`FUSED_SINGLE_Q_UNIT_BOUND` (:data:`FUSED_SINGLE_Q_UNIT_BOUND_CC103` on cc 10.3) units for the part and the set's split."""
     from .kernels.sm100.d128_f16_single_q.contract import cluster_reduce_decline
 
     split = int(knobs.split_kv or 1)
@@ -6081,7 +6096,8 @@ def _fused_single_q_selected(facts, knobs: SdpaFwdKnobs) -> bool:
     )
     pack = pack_gqa_group_size(group, 128, partial=True, requires_divisible=divisor) or 1
     units = int(facts.b) * (int(facts.h_q) // pack) * _ceil_div(int(facts.s_q), max(128 // pack, 1))
-    if units <= 0 or units > FUSED_SINGLE_Q_UNIT_BOUND.get((sm_count, split), 0):
+    rows = FUSED_SINGLE_Q_UNIT_BOUND_CC103 if tuple(facts.device_cc or ()) == (10, 3) else FUSED_SINGLE_Q_UNIT_BOUND
+    if units <= 0 or units > rows.get((sm_count, split), 0):
         return False
     return bool(getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_fused_split_paged", False))
 
@@ -6162,17 +6178,30 @@ _D128_SWAP_AB_CTAS_PER_SM = 2
 _D128_SWAP_AB_WAVE_MIN_TILES = 64
 
 
-# SM counts whose D128 swap-AB rows were timed on one compute capability only: a part of that SM count on another keeps the two
+# SM counts whose D128 swap-AB rows were timed on some compute capabilities only: a part of that SM count on another keeps the two
 # launches and the two-launch split.
-_D128_SWAP_AB_ROWS_CC: Dict[int, Tuple[int, int]] = {152: (10, 0)}
-# The compute capability on which the wave term also prices launches of at most _D128_SWAP_AB_FUSED_PRICED_UNITS units.
-_D128_SWAP_AB_SHORT_WAVE_CC = (10, 0)
+_D128_SWAP_AB_ROWS_CC: Dict[int, Tuple[Tuple[int, int], ...]] = {152: ((10, 0), (10, 3))}
+# The compute capabilities on which the wave term also prices launches of at most _D128_SWAP_AB_FUSED_PRICED_UNITS units, each with
+# the SM counts it was timed on (None: any).
+_D128_SWAP_AB_SHORT_WAVE: Dict[Tuple[int, int], Optional[Tuple[int, ...]]] = {(10, 0): None, (10, 3): (152,)}
+# The SM counts on which a D128_LIVE16_FUSED_CCS part takes the in-launch reduce (and so the 16-column tile).
+_D128_SWAP_AB_FUSED_CC_SMS: Dict[Tuple[int, int], Tuple[int, ...]] = {(10, 3): (152,)}
 
 
 def _d128_swap_ab_fitted(sm_count: int, device_cc) -> bool:
     """Whether the D128 swap-AB rows hold on this part: its SM count has rows, timed on its compute capability."""
-    cc = _D128_SWAP_AB_ROWS_CC.get(sm_count)
-    return any(sm == sm_count for sm, _ in FUSED_D128_SWAP_AB_UNIT_BOUND) and (cc is None or tuple(device_cc or ()) == cc)
+    ccs = _D128_SWAP_AB_ROWS_CC.get(sm_count)
+    return any(sm == sm_count for sm, _ in FUSED_D128_SWAP_AB_UNIT_BOUND) and (ccs is None or tuple(device_cc or ()) in ccs)
+
+
+def _d128_swap_ab_short_wave(sm_count: int, device_cc) -> bool:
+    cc = tuple(device_cc or ())
+    return cc in _D128_SWAP_AB_SHORT_WAVE and (_D128_SWAP_AB_SHORT_WAVE[cc] is None or sm_count in _D128_SWAP_AB_SHORT_WAVE[cc])
+
+
+def _d128_live16_fused_part(facts) -> bool:
+    """A part whose 16-column D128 swap-AB tile serves only the in-launch reduce, on an SM count that takes it."""
+    return int(facts.device_sm_count or 0) in _D128_SWAP_AB_FUSED_CC_SMS.get(tuple(facts.device_cc or ()), ())
 
 
 def _d128_swap_ab_wave_priced(units: int, kv_tiles: int, sm_count: int, device_cc) -> bool:
@@ -6180,7 +6209,7 @@ def _d128_swap_ab_wave_priced(units: int, kv_tiles: int, sm_count: int, device_c
     return (
         kv_tiles >= _D128_SWAP_AB_WAVE_MIN_TILES
         and _d128_swap_ab_fitted(sm_count, device_cc)
-        and (units > _D128_SWAP_AB_FUSED_PRICED_UNITS or tuple(device_cc or ()) == _D128_SWAP_AB_SHORT_WAVE_CC)
+        and (units > _D128_SWAP_AB_FUSED_PRICED_UNITS or _d128_swap_ab_short_wave(sm_count, device_cc))
     )
 
 
@@ -6313,6 +6342,10 @@ def _swap_ab_fused_admitted(facts, tile_m: int, split: int) -> bool:
         return False
     units = int(facts.b) * (int(facts.h_q) // pack_g) * decode_d256_q_units(facts.s_q, pack_g, tile_m)
     if tuple(padded_shape(facts)) == (128, 128):
+        from .kernels.sm100.d256_f16_swap_ab.contract import D128_LIVE16_FUSED_CCS
+
+        if tuple(facts.device_cc or ()) in D128_LIVE16_FUSED_CCS and not _d128_live16_fused_part(facts):
+            return False
         bound = FUSED_D128_SWAP_AB_UNIT_BOUND.get((sm_count, split), 0) if _d128_swap_ab_fitted(sm_count, facts.device_cc) else 0
         if not (_d128_full_cache_decode(facts) or _d128_swap_ab_mtp_window(facts, sm_count)):
             bound = FUSED_D128_SWAP_AB_UNMEASURED_UNIT_BOUND.get((sm_count, split), bound)
