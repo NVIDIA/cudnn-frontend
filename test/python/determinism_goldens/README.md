@@ -43,7 +43,7 @@ export CUBLAS_WORKSPACE_CONFIG=:4096:8
 D=sdpa/frost/test_sdpa_bias_sm80_determinism.py
 CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q -rs $D   # 16 passed
 CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens python -m pytest -m L0 -q -rs $D  # 16 passed, 0 skipped
-python -m pytest -q sdpa/frost/test_sdpa_bias_sm80.py                       # 132 passed, 9 skipped
+python -m pytest -q sdpa/frost/test_sdpa_bias_sm80.py                       # 325 passed, 9 skipped
 ```
 
 The D512 cells run the 64 x 32 tile that wide heads take from 64 packed query
@@ -58,9 +58,15 @@ PackGQA with sink, D512, D576x512 causal base-2 Stats) is identical between
 develop (`64f94488`) and this branch, with the A100's tile choices and with the
 cc 8.6 budget's, so their existing goldens still apply. A compact
 `(1, H_q, S_q, S_kv)` bias plan renders differently by design (the logits now
-follow SDPA Rule S17). The 38 SM80 forward files under `sdpa/frost` plus
-`sdpa/cutedsl/test_sdpa_fwd_sm80.py` at `-m "L0 or L1"` gave 2398 passed, 104
+follow SDPA Rule S17). A split-KV bias plan also stores each split's row max and
+`ln(sum)` in two Stats planes, which the shared `sm100/split_combine.py` reads
+only for these plans: 30 of its other variants (sm_80, sm_90a, sm_100a) compile
+to the same PTX as develop. The 38 SM80 forward files under `sdpa/frost` plus
+`sdpa/cutedsl/test_sdpa_fwd_sm80.py` at `-m "L0 or L1"` gave 2632 passed, 104
 skipped, 0 failed on A100-SXM4 40 GB and 80 GB cards with the same software. The
+counts here are from the branch merged into develop `0dfa53db`; the goldens and
+the PTX comparison also hold there. On an H200 (cc 9.0) the later-parts row (20581) gave 103
+passed, 231 skipped in `test_sdpa_bias_sm80.py`; it has no goldens. The A100
 skips are the later-parts cells, multi-GPU tests, long warm-stress cells and
 determinism cells whose goldens belong to another runtime, so those cells are a
 coverage gap on this runtime, not a pass.
@@ -70,6 +76,7 @@ checks in `test_sdpa_bias_sm80.py` but no batch-invariance cells. Bias over page
 KV is checked only in the compact `(1, H_q, S_q, S_kv)` form. Bottom-right causal
 with a bias is refused by the graph validator. THD declines the bias, and there
 is no bias backward or dBias.
+
 ### GDP window calls on rows of the long size (2026-12-28 PT)
 
 A window call (`num_accepted_tokens`) of `gated_delta_product(..., call_invariant=True, open_chunk=...)` and of
