@@ -284,7 +284,6 @@ def test_nvfp4_megamoe_recompute_fc1_matches_saved_dw2_exact(rht_wgrad, norm_val
     fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fc1_norm_const=fc1_norm_arg, fused_forward=True)
 
     grads = {}
-    packed_a = {}
     for recomp in (False, True):
         base_cfg = _make_cfg(t=t, e=e, h=h, i=i, k=k, fused_fwd=True, sr=False, rht_wgrad=rht_wgrad, recompute_fc1=recomp)
         cfg = replace(base_cfg, data_path=replace(base_cfg.data_path, a_wgrad_norm=norm_val))
@@ -310,16 +309,16 @@ def test_nvfp4_megamoe_recompute_fc1_matches_saved_dw2_exact(rht_wgrad, norm_val
             )
             torch.cuda.synchronize()
             grads[recomp] = (dx.clone(), dp.clone(), dw1.clone(), dw2.clone())
-            packed_a[recomp] = (bout.fc2_a.clone(), bout.fc2_sfa.clone())
-    # Recompute reproduces forward feature-axis NVFP4 rounding so packed FC2 WGrad operands and dW2 match closely.
-    live_bytes = packed_a[False][0].numel()
-    byte_match = (packed_a[True][0].view(torch.uint8) == packed_a[False][0].view(torch.uint8)).float().mean().item()
-    sf_match = (packed_a[True][1].view(torch.uint8) == packed_a[False][1].view(torch.uint8)).float().mean().item()
-    assert live_bytes > 0 and byte_match > 0.99 and sf_match > 0.99
-    assert F.cosine_similarity(grads[True][3].reshape(-1), grads[False][3].reshape(-1), dim=0).item() > 0.999
-    torch.testing.assert_close(grads[True][3], grads[False][3], atol=2e-2, rtol=2e-2)
+    # Recompute packs recomputed FP32 gated activations directly (single quantization, no NVFP4 round-trip),
+    # so dX/dP/dW1 match closely and dW2 matches or improves on saved double-quantized dW2 against FP32 ref.
+    _, _, _, ref_dw2, _ = _ref_moe_swiglu_autograd(x, w1, w2, topk_idx, topk_weights, dy)
+    cos_saved = F.cosine_similarity(grads[False][3].reshape(-1), ref_dw2.reshape(-1), dim=0).item()
+    cos_recomp = F.cosine_similarity(grads[True][3].reshape(-1), ref_dw2.reshape(-1), dim=0).item()
+    assert cos_recomp > 0.96 and cos_recomp >= cos_saved - 1e-3, f"recompute dw2 cos={cos_recomp:.4f} vs saved={cos_saved:.4f}"
+    assert F.cosine_similarity(grads[True][3].reshape(-1), grads[False][3].reshape(-1), dim=0).item() > 0.985
     torch.testing.assert_close(grads[True][0], grads[False][0], atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(grads[True][1], grads[False][1], atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(grads[True][2], grads[False][2], atol=2e-2, rtol=2e-2)
 
 
 def test_nvfp4_recompute_dequant_order_matches_saved_midpoint():
@@ -795,7 +794,7 @@ def test_nvfp4_megamoe_recompute_fc1_scalar_fallback_under_empty_cache_pressure(
     torch.testing.assert_close(grads[True][0], grads[False][0], atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(grads[True][1], grads[False][1], atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(grads[True][2], grads[False][2], atol=2e-2, rtol=2e-2)
-    torch.testing.assert_close(grads[True][3], grads[False][3], atol=2e-2, rtol=2e-2)
+    assert F.cosine_similarity(grads[True][3].reshape(-1), grads[False][3].reshape(-1), dim=0).item() > 0.985
 
 
 def test_nvfp4_megamoe_paired_from_master_2d_sm107_decline(monkeypatch):
@@ -2329,6 +2328,7 @@ def test_nvfp4_megamoe_fixed_dw_fallback_and_deferred_wgrad():
         assert torch.equal(fix_s_acc1, ref_s_acc1)
         assert torch.equal(fix_s_acc2, ref_s_acc2)
 
+
 def test_nvfp4_auto_backward_norms_precision_and_zero_sync():
     """Auto backward norms (None) prevent FP8 scale underflow on tiny gradients with zero recaptures and zero sync."""
     _require_sm100()
@@ -2352,7 +2352,19 @@ def test_nvfp4_auto_backward_norms_precision_and_zero_sync():
         return F.cosine_similarity(a.float().reshape(-1), b.float().reshape(-1), dim=0).item()
 
     # Static 1.0 norms underflow FP8 E4M3 block scales on |dy| ~ 1e-4.
-    static_cfg = _make_cfg(t=t, e=e, h=h, i=i, k=k, fused_fwd=True, sr=False, rht_wgrad=True, recompute_fc1=True, validation_mode="trusted")
+    base_static = _make_cfg(t=t, e=e, h=h, i=i, k=k, fused_fwd=True, sr=False, rht_wgrad=True, recompute_fc1=True, validation_mode="trusted")
+    static_cfg = replace(
+        base_static,
+        data_path=replace(
+            base_static.data_path,
+            input_norm="weights",
+            fc1_norm="weights",
+            dy_norm=1.0,
+            dgu_norm=1.0,
+            x_wgrad_norm=1.0,
+            a_wgrad_norm=1.0,
+        ),
+    )
     with MoeEp(static_cfg) as static_op:
         reqs = static_op.prepare_training(device="cuda")
         rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, dev)
@@ -2467,12 +2479,25 @@ def test_nvfp4_auto_backward_norms_deferred_wgrad_parity_and_contracts(dy_only):
             MoeEpDataPathConfig(compute_format=MoeFormat.MXFP8, **{field_name: None})
 
     base_cfg = _make_cfg(t=t, e=e, h=h, i=i, k=k, fused_fwd=True, sr=False, rht_wgrad=False, recompute_fc1=True)
+    base_cfg = replace(base_cfg, data_path=replace(base_cfg.data_path, input_norm="weights", fc1_norm="weights"))
     auto_cfg = replace(
         base_cfg,
         data_path=(
-            replace(base_cfg.data_path, dy_norm=None)
+            replace(
+                base_cfg.data_path,
+                dy_norm=None,
+                dgu_norm=1.0,
+                x_wgrad_norm=1.0,
+                a_wgrad_norm=1.0,
+            )
             if dy_only
-            else replace(base_cfg.data_path, dy_norm=None, dgu_norm=None, x_wgrad_norm=None, a_wgrad_norm=None)
+            else replace(
+                base_cfg.data_path,
+                dy_norm=None,
+                dgu_norm=None,
+                x_wgrad_norm=None,
+                a_wgrad_norm=None,
+            )
         ),
     )
 
@@ -2662,6 +2687,7 @@ def test_nvfp4_auto_dy_ep8(tmp_path, monkeypatch, fused_fwd):
     monkeypatch.setenv("NVIDIA_IMEX_CHANNELS", "0")
     workers = torch.multiprocessing.spawn(_auto_dy_ep8_worker, args=(str(tmp_path / "init"), fused_fwd), nprocs=8, join=False)
     _join_spawned_with_deadline(workers, timeout_seconds=360, what="NVFP4 automatic dy scaling")
+
 
 @pytest.mark.parametrize("recompute_fc1", [False, True])
 def test_nvfp4_megamoe_public_output_allocators_and_optional_backward_out(recompute_fc1):
@@ -3001,6 +3027,7 @@ def test_nvfp4_megamoe_from_master_2d_per_expert_sequences(monkeypatch):
         too_wide = 65536 * 128
         with pytest.raises(ValueError, match="grid"):
             factory([w1[0, :1, :1].expand(256, too_wide)], [w2[0, :1, :1].expand(too_wide, 128)])
+
 
 def test_nvfp4_rht16_matches_scalar_butterflies():
     _require_sm100()

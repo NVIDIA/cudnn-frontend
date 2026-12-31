@@ -11,10 +11,22 @@ import torch
 
 from cudnn._cutlass_compat import AddressSpace, SmemAllocator
 from cudnn.frost.tile_dsl.pointwise import div_rn_f32, opaque_f32_bits
-from cudnn.quantize.nvfp4_training.primitives import pack_e2m1_16_rn, pack_e2m1_16_sr, philox4x32_7, rht16_inplace, st_global_u32
+from cudnn.quantize.nvfp4_training.primitives import (
+    atomic_max_u32_addr,
+    pack_e2m1_16_rn,
+    pack_e2m1_16_sr,
+    philox4x32_7,
+    redux_max_u32,
+    rht16_inplace,
+    st_global_u32,
+)
 
 DEFAULT_RHT_SIGN_MASK = 0xB4D2
 from ._math import NVFP4_INVERSE_SPLIT
+
+_AUTO_NORM_TARGET = 672.0
+_AUTO_NORM_MIN = 2.0**-30
+_AUTO_NORM_MAX = 2.0**30
 
 # Keep FP32 6.0 in a register for div.rn.f32 on CuTeDSL 4.7.
 _FP4_MAX_BITS = 0x40C00000
@@ -453,74 +465,135 @@ class SwiGLUForward:
 class SwiGLUBackward:
     """One CTA per route reduces intermediate-dimension partials in chunk order."""
 
-    def __init__(self, width, limit, device, rows=256, *, record_field=None, fields=0):
+    def __init__(
+        self,
+        width,
+        limit,
+        device,
+        rows=256,
+        *,
+        record_field=None,
+        fields=0,
+        track_dgu_amax: bool = False,
+        indexed_out: bool = False,
+        out_bf16: bool = False,
+        masked: bool = False,
+    ):
         self.width, self.limit = width, limit
         self.rows, self.field = rows, record_field
         self.bound = record_field is not None
+        self.track_dgu_amax = bool(track_dgu_amax)
+        self.indexed_out = bool(indexed_out)
+        self.out_bf16 = bool(out_bf16)
+        self.masked = bool(masked)
         self.chunks = (width + 255) // 256
         self.warps = min(8, self.chunks)
-        self.dgu = torch.empty((rows, 2 * width), dtype=torch.float32, device=device)
+        self.dgu = None if self.indexed_out else torch.empty((rows, 2 * width), dtype=torch.bfloat16 if self.out_bf16 else torch.float32, device=device)
 
         def fake(dtype, *shape):
             return make_fake_compact_tensor(dtype, shape, stride_order=tuple(reversed(range(len(shape)))), assumed_align=4)
 
         f = cutlass.Float32
+        dgu_dt = cutlass.BFloat16 if self.out_bf16 else cutlass.Float32
         self.launch = cute.compile(
             self,
             fake(cutlass.Int64, fields) if self.bound else fake(f, rows, 2 * width),
             fake(f, rows, width),
             fake(f, rows),
             fake(cutlass.Int64, rows),
-            fake(f, rows, 2 * width),
-            fake(f, rows),
-            fake(cutlass.Int64, 1) if self.bound else None,
+            make_fake_compact_tensor(dgu_dt, (cute.sym_int64(),), stride_order=(0,), assumed_align=4) if self.indexed_out else fake(dgu_dt, rows, 2 * width),
+            make_fake_compact_tensor(f, (cute.sym_int64(),), stride_order=(0,), assumed_align=4) if self.indexed_out else fake(f, rows),
+            fake(cutlass.Int64, 2 if self.masked else 1) if (self.bound or self.indexed_out) else None,
             cutlass.Int32(0),
             fake(f, 1) if self.bound else None,
+            fake(cutlass.Uint32, 1) if self.track_dgu_amax else None,
             make_fake_stream(use_tvm_ffi_env_stream=False),
             options="--enable-tvm-ffi",
         )
 
     @cute.kernel
-    def kernel(self, pre, da, p, slots, dgu, dp, base, offset, divisor):
+    def kernel(self, pre, da, p, slots, dgu, dp, base, offset, divisor, dgu_amax_out):
         row = cute.arch.block_idx()[0]
         warp = cute.arch.thread_idx()[0] // 32
         lane = cute.arch.lane_idx()
-        parts = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_layout(self.chunks), byte_alignment=4)
-        valid_row = slots[row] >= cutlass.Int64(0)
-        if cutlass.const_expr(self.bound):
-            start = (base[0] + offset) * 256 * 2 * self.width
-            ptr = cute.make_ptr(cutlass.Float32, pre[self.field], AddressSpace.gmem) + start
-            preact = cute.make_tensor(ptr, cute.make_layout((self.rows, 2 * self.width), stride=(2 * self.width, 1)))
+        smem = SmemAllocator()
+        parts = smem.allocate_tensor(cutlass.Float32, cute.make_layout(self.chunks), byte_alignment=4)
+        if cutlass.const_expr(self.track_dgu_amax):
+            sm_amax = smem.allocate_tensor(cutlass.Uint32, cute.make_layout(self.warps), byte_alignment=4)
         else:
-            preact = pre
-        for group in cutlass.range_constexpr((self.chunks + self.warps - 1) // self.warps):
-            chunk = group * self.warps + warp
-            if chunk < self.chunks:
-                total = cutlass.Float32(0)
-                for col_group in cutlass.range_constexpr(8):
-                    col = chunk * 256 + col_group * 32 + lane
-                    if col < self.width:
-                        dg = cutlass.Float32(0.0)
-                        du = cutlass.Float32(0.0)
-                        if valid_row:
-                            g = preact[row, col]
-                            u = preact[row, col + self.width]
-                            grad = da[row, col]
-                            if cutlass.const_expr(self.bound):
-                                if divisor[0] != 1.0:
-                                    grad = div_rn_f32(grad, divisor[0])
-                            dg, du, total = _swiglu_grad(g, u, grad, p[row], total, self.limit)
-                        dgu[row, col] = dg
-                        dgu[row, col + self.width] = du
-                total = cute.arch.warp_reduction_sum(total)
-                if lane == 0:
-                    parts[chunk] = total
-        cute.arch.sync_threads()
-        if cute.arch.thread_idx()[0] == 0:
-            result = parts[0]
-            for c in cutlass.range_constexpr(1, self.chunks):
-                result += parts[c]
-            dp[row] = result
+            sm_amax = None
+        active = True
+        if cutlass.const_expr(self.masked):
+            active = base[0] + offset + row // 256 < base[1]
+        if active:
+            valid_row = slots[row] >= cutlass.Int64(0)
+            if cutlass.const_expr(self.bound):
+                start = (base[0] + offset) * 256 * 2 * self.width
+                ptr = cute.make_ptr(cutlass.Float32, pre[self.field], AddressSpace.gmem) + start
+                preact = cute.make_tensor(ptr, cute.make_layout((self.rows, 2 * self.width), stride=(2 * self.width, 1)))
+            else:
+                preact = pre
+            if cutlass.const_expr(self.indexed_out):
+                out_row = (base[0] + offset) * cutlass.Int64(256) + cutlass.Int64(row)
+                out_base = out_row * cutlass.Int64(2 * self.width)
+            else:
+                out_row = cutlass.Int64(row)
+                out_base = cutlass.Int64(0)
+            thread_max_u32 = cutlass.Uint32(0)
+            for group in cutlass.range_constexpr((self.chunks + self.warps - 1) // self.warps):
+                chunk = group * self.warps + warp
+                if chunk < self.chunks:
+                    total = cutlass.Float32(0)
+                    for col_group in cutlass.range_constexpr(8):
+                        col = chunk * 256 + col_group * 32 + lane
+                        if col < self.width:
+                            dg = cutlass.Float32(0.0)
+                            du = cutlass.Float32(0.0)
+                            if valid_row:
+                                g = preact[row, col]
+                                u = preact[row, col + self.width]
+                                grad = da[row, col]
+                                if cutlass.const_expr(self.bound):
+                                    if divisor[0] != 1.0:
+                                        grad = div_rn_f32(grad, divisor[0])
+                                dg, du, total = _swiglu_grad(g, u, grad, p[row], total, self.limit)
+                                if cutlass.const_expr(self.track_dgu_amax):
+                                    m_val = cutlass.Float32(cute.math.max(cute.math.abs(dg), cute.math.abs(du)))
+                                    bits = cutlass.Uint32(m_val.bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF))
+                                    safe_b = cutlass.Uint32(cutlass.select_(bits < cutlass.Uint32(0x7F800000), bits, cutlass.Uint32(0)))
+                                    thread_max_u32 = cutlass.Uint32(cutlass.select_(safe_b > thread_max_u32, safe_b, thread_max_u32))
+                            dg_out = dg.to(cutlass.BFloat16) if cutlass.const_expr(self.out_bf16) else dg
+                            du_out = du.to(cutlass.BFloat16) if cutlass.const_expr(self.out_bf16) else du
+                            if cutlass.const_expr(self.indexed_out):
+                                dgu[out_base + cutlass.Int64(col)] = dg_out
+                                dgu[out_base + cutlass.Int64(col + self.width)] = du_out
+                            else:
+                                dgu[row, col] = dg_out
+                                dgu[row, col + self.width] = du_out
+                    total = cute.arch.warp_reduction_sum(total)
+                    if lane == 0:
+                        parts[chunk] = total
+            if cutlass.const_expr(self.track_dgu_amax):
+                wmax_u32 = cutlass.Uint32(redux_max_u32(thread_max_u32))
+                if lane == cutlass.Int32(0):
+                    sm_amax[warp] = wmax_u32
+            cute.arch.sync_threads()
+            if cute.arch.thread_idx()[0] == 0:
+                result = parts[0]
+                for c in cutlass.range_constexpr(1, self.chunks):
+                    result += parts[c]
+                if cutlass.const_expr(self.indexed_out):
+                    dp[out_row] = result
+                else:
+                    dp[row] = result
+                if cutlass.const_expr(self.track_dgu_amax):
+                    cta_max = cutlass.Uint32(sm_amax[0])
+                    for w in cutlass.range_constexpr(1, self.warps):
+                        v_u32 = cutlass.Uint32(sm_amax[w])
+                        cta_max = cutlass.Uint32(cutlass.select_(v_u32 > cta_max, v_u32, cta_max))
+                    if cta_max > cutlass.Uint32(0):
+                        if cta_max > cutlass.Uint32(dgu_amax_out[0]):
+                            atomic_max_u32_addr(dgu_amax_out.iterator.toint(), cta_max)
 
     kernel.set_name_prefix("cudnn")
 
@@ -536,13 +609,465 @@ class SwiGLUBackward:
         base,
         offset: cutlass.Int32,
         divisor,
+        dgu_amax_out,
         stream: cuda.CUstream,
     ):
-        self.kernel(pre, da, p, slots, dgu, dp, base, offset, divisor).launch(grid=(self.rows, 1, 1), block=(self.warps * 32, 1, 1), stream=stream)
+        self.kernel(pre, da, p, slots, dgu, dp, base, offset, divisor, dgu_amax_out).launch(
+            grid=(self.rows, 1, 1), block=(self.warps * 32, 1, 1), stream=stream
+        )
 
-    def run(self, pre, da, p, dp, slots, base=None, offset=0, divisor=None):
-        self.launch(pre, da, p, slots, self.dgu, dp, base, offset, divisor, cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-        return self.dgu
+    def run(self, pre, da, p, dp, slots, base=None, offset=0, divisor=None, *, dgu_amax_out=None, dgu_out=None):
+        dst_dgu = dgu_out.view(-1) if self.indexed_out else self.dgu
+        dst_dp = dp.view(-1) if self.indexed_out else dp
+        self.launch(
+            pre,
+            da,
+            p,
+            slots,
+            dst_dgu,
+            dst_dp,
+            base.reshape(-1) if (self.bound or self.indexed_out) else None,
+            offset,
+            divisor,
+            dgu_amax_out.view(-1) if self.track_dgu_amax else None,
+            cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        )
+        return dgu_out if self.indexed_out else self.dgu
+
+
+class SwiGLUBackwardExactDguAndPackA:
+    """Pass-1 exact current-scaling kernel: emit BF16 dGU + exact amax(dGU) + dp + single-quantized FP32 A."""
+
+    def __init__(
+        self,
+        inner,
+        rows,
+        limit,
+        pre_field,
+        read_fields,
+        write_bindings,
+        device,
+        *,
+        masked: bool = False,
+        rht_wgrad: bool = False,
+        rht_sign_mask: int = DEFAULT_RHT_SIGN_MASK,
+        fused_grouped_a: bool = False,
+        windowed_grouped: bool = False,
+    ):
+        self.inner = inner
+        self.width = 2 * inner
+        self.rows = rows
+        self.limit = limit
+        self.pre_field = pre_field
+        self.masked = bool(masked)
+        self.rht_wgrad = bool(rht_wgrad)
+        self.rht_sign_mask = rht_sign_mask
+        self.fused_grouped_a = bool(fused_grouped_a)
+        self.windowed_grouped = bool(windowed_grouped)
+        self.padded_inner = ((inner + 127) // 128) * 128
+        self.fc2_a_field = write_bindings.names.index("fc2_a")
+        self.fc2_sfa_field = write_bindings.names.index("fc2_sfa")
+        self.chunks = inner // 256
+        self.partials = torch.empty((rows, self.chunks), dtype=torch.float32, device=device)
+
+        def flat(dt, size, align=16):
+            return make_fake_compact_tensor(dt, (size,), stride_order=(0,), assumed_align=align)
+
+        self.fn = cute.compile(
+            self,
+            flat(cutlass.Int64, read_fields, align=8),
+            flat(cutlass.Float32, rows * inner, align=16),
+            flat(cutlass.Float32, rows, align=4),
+            flat(cutlass.Int64, rows, align=8),
+            flat(cutlass.Float32, 1, align=4),
+            flat(cutlass.Float32, 1, align=4),
+            flat(cutlass.BFloat16, cute.sym_int64(), align=16),
+            flat(cutlass.Int64, write_bindings.count, align=8),
+            flat(cutlass.Int64, 2 if self.masked else 1, align=8),
+            cutlass.Int32(0),
+            flat(cutlass.Float32, rows * self.chunks, align=4),
+            flat(cutlass.Float32, cute.sym_int64(), align=4),
+            flat(cutlass.Int64, rows // 256, align=8) if self.fused_grouped_a else None,
+            flat(cutlass.Int64, cute.sym_int(), align=16) if self.fused_grouped_a else None,
+            flat(cutlass.Uint8, cute.sym_int(), align=16) if self.fused_grouped_a else None,
+            flat(cutlass.Int32, cute.sym_int(), align=4) if self.fused_grouped_a else None,
+            flat(cutlass.Uint32, 1, align=4),
+            make_fake_stream(use_tvm_ffi_env_stream=False),
+            options="--enable-tvm-ffi",
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        pre_table,
+        da,
+        prob,
+        slots,
+        divisor,
+        a_norm,
+        dgu_out,
+        write_table,
+        base,
+        offset: cutlass.Int32,
+        partials,
+        experts,
+        grouped_b_data,
+        grouped_b_sf,
+        group_ends,
+        dgu_amax_out,
+    ):
+        rb, chunk, _ = cute.arch.block_idx()
+        tid = cute.arch.thread_idx()[0]
+        warp = tid // 32
+        lane = cute.arch.lane_idx()
+        row = rb * 16 + warp
+        tile_base = base[0] + cutlass.Int64(offset)
+        pitch = 260
+        smem = SmemAllocator()
+        sm_a = smem.allocate_tensor(cutlass.Float32, cute.make_layout(16 * pitch), byte_alignment=16)
+        sm_amax = smem.allocate_tensor(cutlass.Uint32, cute.make_layout(16), byte_alignment=16)
+        active = True
+        if cutlass.const_expr(self.masked):
+            active = tile_base + cutlass.Int64(rb // 16) < base[1]
+        if active:
+            div_val = divisor[0]
+            p_row = prob[row]
+            valid_row = slots[row] >= cutlass.Int64(0)
+            pre_ptr = cute.make_ptr(cutlass.Float32, pre_table[self.pre_field], AddressSpace.gmem)
+            global_row = tile_base * cutlass.Int64(256) + cutlass.Int64(row)
+            pre_row_ptr = pre_ptr + global_row * cutlass.Int64(self.width)
+            dgu_row_ptr = dgu_out.iterator + global_row * cutlass.Int64(self.width)
+            total = cutlass.Float32(0.0)
+            thread_max_u32 = cutlass.Uint32(0)
+            for part in cutlass.range_constexpr(2):
+                col = chunk * 256 + part * 128 + lane * 4
+                dg_bf = cute.make_rmem_tensor((4,), cutlass.BFloat16)
+                du_bf = cute.make_rmem_tensor((4,), cutlass.BFloat16)
+                av = cute.make_rmem_tensor((4,), cutlass.Float32)
+                if valid_row:
+                    gv = cute.make_rmem_tensor((4,), cutlass.Float32)
+                    uv = cute.make_rmem_tensor((4,), cutlass.Float32)
+                    dv = cute.make_rmem_tensor((4,), cutlass.Float32)
+                    cute.autovec_copy(cute.make_tensor((pre_row_ptr + col).align(16), cute.make_layout(4)), gv)
+                    cute.autovec_copy(cute.make_tensor((pre_row_ptr + self.inner + col).align(16), cute.make_layout(4)), uv)
+                    cute.autovec_copy(cute.make_tensor((da.iterator + row * self.inner + col).align(16), cute.make_layout(4)), dv)
+                    if div_val != cutlass.Float32(1.0):
+                        for j in cutlass.range_constexpr(4):
+                            dv[j] = div_rn_f32(dv[j], div_val)
+                    dgv = cute.make_rmem_tensor((4,), cutlass.Float32)
+                    duv = cute.make_rmem_tensor((4,), cutlass.Float32)
+                    for j in cutlass.range_constexpr(0, 4, 2):
+                        dg0, dg1, du0, du1, ap0, ap1, total = _swiglu_grad_and_act_x2(
+                            gv[j], gv[j + 1], uv[j], uv[j + 1], dv[j], dv[j + 1], p_row, total, self.limit
+                        )
+                        dgv[j], dgv[j + 1] = dg0, dg1
+                        duv[j], duv[j + 1] = du0, du1
+                        av[j], av[j + 1] = ap0, ap1
+                    m_dg = cutlass.Float32(cute.math.abs(dgv.load()).reduce(cute.ReductionOp.MAX, cutlass.Float32(0), 0))
+                    m_du = cutlass.Float32(cute.math.abs(duv.load()).reduce(cute.ReductionOp.MAX, cutlass.Float32(0), 0))
+                    m_val = cutlass.Float32(cute.math.max(m_dg, m_du))
+                    bits = cutlass.Uint32(m_val.bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF))
+                    safe_b = cutlass.Uint32(cutlass.select_(bits < cutlass.Uint32(0x7F800000), bits, cutlass.Uint32(0)))
+                    thread_max_u32 = cutlass.Uint32(cutlass.select_(safe_b > thread_max_u32, safe_b, thread_max_u32))
+                    dg_bf.store(dgv.load().to(cutlass.BFloat16))
+                    du_bf.store(duv.load().to(cutlass.BFloat16))
+                else:
+                    dg_bf.fill(cutlass.BFloat16(0.0))
+                    du_bf.fill(cutlass.BFloat16(0.0))
+                    av.fill(0.0)
+                cute.autovec_copy(dg_bf, cute.make_tensor((dgu_row_ptr + col).align(8), cute.make_layout(4)))
+                cute.autovec_copy(du_bf, cute.make_tensor((dgu_row_ptr + self.inner + col).align(8), cute.make_layout(4)))
+                at = warp * pitch + part * 128 + lane * 4
+                cute.autovec_copy(av, cute.make_tensor((sm_a.iterator + at).align(16), cute.make_layout(4)))
+            total = cute.arch.warp_reduction_sum(total)
+            wmax_u32 = cutlass.Uint32(redux_max_u32(thread_max_u32))
+            if lane == cutlass.Int32(0):
+                partials[row * self.chunks + chunk] = total
+                sm_amax[warp] = wmax_u32
+            cute.arch.sync_threads()
+
+            # Threads 0..255 pack single-quantized FP32 A directly into fc2_a/fc2_sfa and grouped[1].b.
+            if tid < 256:
+                ch = chunk * 256 + tid
+                vals = cute.make_rmem_tensor((16,), cutlass.Float32)
+                for j in cutlass.range_constexpr(16):
+                    vals[j] = sm_a[j * pitch + tid]
+                a_packed, a_scale_e4m3 = _encode_block(vals, a_norm[0], rht=self.rht_wgrad, rht_sign_mask=self.rht_sign_mask)
+                a_scale_u8 = a_scale_e4m3.bitcast(cutlass.Uint8)
+                g_tile = tile_base + cutlass.Int64(rb // 16)
+                at_a = (g_tile * cutlass.Int64(self.inner) + cutlass.Int64(ch)) * cutlass.Int64(16) + cutlass.Int64(rb % 16)
+                fc2_a_addr = write_table[self.fc2_a_field]
+                if fc2_a_addr != cutlass.Int64(0):
+                    fc2_a_ptr = cute.make_ptr(cutlass.Int64, fc2_a_addr, AddressSpace.gmem)
+                    fc2_sfa_ptr = cute.make_ptr(cutlass.Uint8, write_table[self.fc2_sfa_field], AddressSpace.gmem)
+                    cute.arch.store(fc2_a_ptr + at_a, a_packed)
+                    cute.arch.store(fc2_sfa_ptr + at_a, a_scale_u8)
+                if cutlass.const_expr(self.fused_grouped_a):
+                    e_a = experts[rb // 16].to(cutlass.Int32)
+                    start_a = cutlass.Int32(0)
+                    if e_a > 0:
+                        start_a = group_ends[e_a - 1] // 256
+                    blocks_a = group_ends[e_a] // 256 - start_a
+                    g_tile_a = cutlass.Int64(offset + rb // 16) if cutlass.const_expr(self.windowed_grouped) else g_tile
+                    col_g = (g_tile_a.to(cutlass.Int32) - start_a) * 16 + (rb % 16)
+                    dst_a = cutlass.Int64(start_a) * self.inner * 16 + cutlass.Int64(ch) * blocks_a * 16 + col_g
+                    grouped_b_data[dst_a] = a_packed
+                    sf_atom = cutlass.Int64(ch // 128) * blocks_a * 4 + col_g // 4
+                    swz_a = (ch % 32) * 16 + (ch % 128 // 32) * 4 + col_g % 4
+                    sf_idx_a = cutlass.Int64(start_a) * self.padded_inner * 16 + sf_atom * 512 + swz_a
+                    grouped_b_sf[sf_idx_a] = a_scale_u8
+
+            # Warp 0 reduces per-warp dGU amax and updates global dgu_amax_out once per CTA.
+            if warp == cutlass.Int32(0):
+                val_u32 = cutlass.Uint32(0)
+                if lane < cutlass.Int32(16):
+                    val_u32 = cutlass.Uint32(sm_amax[lane])
+                cta_max_u32 = cutlass.Uint32(redux_max_u32(val_u32))
+                if lane == cutlass.Int32(0):
+                    if cta_max_u32 > cutlass.Uint32(0):
+                        if cta_max_u32 > cutlass.Uint32(dgu_amax_out[0]):
+                            atomic_max_u32_addr(dgu_amax_out.iterator.toint(), cta_max_u32)
+        elif lane == cutlass.Int32(0):
+            partials[(rb * 16 + warp) * self.chunks + chunk] = 0.0
+
+    kernel.set_name_prefix("cudnn")
+
+    @cute.kernel
+    def finish_dp(self, partials, dp_out, base, offset: cutlass.Int32):
+        row = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        tile_base = base[0] + cutlass.Int64(offset)
+        active = True
+        if cutlass.const_expr(self.masked):
+            active = tile_base + cutlass.Int64(row // 256) < base[1]
+        if active:
+            total = partials[row * self.chunks]
+            for c in cutlass.range_constexpr(1, self.chunks):
+                total += partials[row * self.chunks + c]
+            dp_out[tile_base * cutlass.Int64(256) + cutlass.Int64(row)] = total
+
+    finish_dp.set_name_prefix("cudnn")
+
+    @cute.jit
+    def __call__(
+        self,
+        pre_table: cute.Tensor,
+        da: cute.Tensor,
+        prob: cute.Tensor,
+        slots: cute.Tensor,
+        divisor: cute.Tensor,
+        a_norm: cute.Tensor,
+        dgu_out: cute.Tensor,
+        write_table: cute.Tensor,
+        base: cute.Tensor,
+        offset: cutlass.Int32,
+        partials: cute.Tensor,
+        dp_out: cute.Tensor,
+        experts,
+        grouped_b_data,
+        grouped_b_sf,
+        group_ends,
+        dgu_amax_out: cute.Tensor,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            pre_table,
+            da,
+            prob,
+            slots,
+            divisor,
+            a_norm,
+            dgu_out,
+            write_table,
+            base,
+            offset,
+            partials,
+            experts,
+            grouped_b_data,
+            grouped_b_sf,
+            group_ends,
+            dgu_amax_out,
+        ).launch(grid=(self.rows // 16, self.chunks, 1), block=(512, 1, 1), stream=stream)
+        self.finish_dp(partials, dp_out, base, offset).launch(grid=(self.rows // 128, 1, 1), block=(128, 1, 1), stream=stream)
+
+    def run(
+        self,
+        pre_table,
+        da,
+        prob,
+        slots,
+        divisor,
+        a_norm,
+        dgu_out,
+        write_table,
+        base,
+        offset,
+        dp_out,
+        dgu_amax_out,
+        *,
+        experts=None,
+        grouped_b=None,
+        group_ends=None,
+    ):
+        self.fn(
+            pre_table,
+            da.view(-1),
+            prob,
+            slots.view(-1),
+            divisor,
+            a_norm.view(1),
+            dgu_out.view(-1),
+            write_table,
+            base.reshape(-1),
+            offset,
+            self.partials.view(-1),
+            dp_out.view(-1),
+            experts if self.fused_grouped_a else None,
+            grouped_b.data.view(torch.int64).view(-1) if self.fused_grouped_a else None,
+            grouped_b.sf.view(torch.uint8).view(-1) if self.fused_grouped_a else None,
+            group_ends if self.fused_grouped_a else None,
+            dgu_amax_out.view(1),
+            cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        )
+
+
+class SliceCopyF32:
+    """Copy a device-offset tile window of FP32 per-row values (e.g. exact Pass-1 dp) into a local window buffer."""
+
+    def __init__(self, *, masked: bool = False):
+        self.masked = bool(masked)
+        self.fn = cute.compile(
+            self,
+            make_fake_compact_tensor(cutlass.Float32, (cute.sym_int64(),), stride_order=(0,), assumed_align=4),
+            make_fake_compact_tensor(cutlass.Float32, (cute.sym_int64(),), stride_order=(0,), assumed_align=4),
+            make_fake_compact_tensor(cutlass.Int64, (2 if self.masked else 1,), stride_order=(0,), assumed_align=8),
+            cutlass.Int32(0),
+            make_fake_stream(use_tvm_ffi_env_stream=False),
+            options="--enable-tvm-ffi",
+        )
+
+    @cute.kernel
+    def kernel(self, src, dst, base):
+        tile = cute.arch.block_idx()[0]
+        lane = cute.arch.thread_idx()[0]
+        abs_tile = base[0] + cutlass.Int64(tile)
+        val = cutlass.Float32(0.0)
+        if cutlass.const_expr(self.masked):
+            if abs_tile < base[1]:
+                val = src[abs_tile * cutlass.Int64(256) + cutlass.Int64(lane)]
+        else:
+            val = src[abs_tile * cutlass.Int64(256) + cutlass.Int64(lane)]
+        dst[cutlass.Int64(tile) * cutlass.Int64(256) + cutlass.Int64(lane)] = val
+
+    kernel.set_name_prefix("cudnn")
+
+    @cute.jit
+    def __call__(self, src: cute.Tensor, dst: cute.Tensor, base: cute.Tensor, width: cutlass.Int32, stream: cuda.CUstream):
+        self.kernel(src, dst, base).launch(grid=(width, 1, 1), block=(256, 1, 1), stream=stream)
+
+    def run(self, src, dst, base, width: int):
+        self.fn(src.view(-1), dst.view(-1), base.reshape(-1), width, cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+
+
+class SliceCopyBf16:
+    """Copy a device-offset tile slice of BF16 rows (for scalar-fallback exact Pass-2 dGU) into local tile scratch."""
+
+    def __init__(self, cols: int):
+        self.cols = cols
+        self.words_per_row = cols // 4  # 4 BF16 elements per int64; cols is 2 * I where I % 32 == 0 => cols % 64 == 0
+        self.words_per_tile = 256 * self.words_per_row
+        self.fn = cute.compile(
+            self,
+            make_fake_compact_tensor(cutlass.Int64, (cute.sym_int64(),), stride_order=(0,), assumed_align=16),
+            make_fake_compact_tensor(cutlass.Int64, (cute.sym_int64(),), stride_order=(0,), assumed_align=16),
+            make_fake_compact_tensor(cutlass.Int64, (1,), stride_order=(0,), assumed_align=8),
+            cutlass.Int32(0),
+            cutlass.Int32(0),
+            make_fake_stream(use_tvm_ffi_env_stream=False),
+            options="--enable-tvm-ffi",
+        )
+
+    @cute.kernel
+    def kernel(self, src, dst, base, offset: cutlass.Int32, n_tiles: cutlass.Int32):
+        idx = cutlass.Int64(cute.arch.block_idx()[0]) * cutlass.Int64(256) + cutlass.Int64(cute.arch.thread_idx()[0])
+        stride = cutlass.Int64(cute.arch.grid_dim()[0]) * cutlass.Int64(256)
+        total = cutlass.Int64(n_tiles) * cutlass.Int64(self.words_per_tile)
+        src_off = (base[0] + cutlass.Int64(offset)) * cutlass.Int64(self.words_per_tile)
+        while idx < total:
+            dst[idx] = src[src_off + idx]
+            idx += stride
+
+    kernel.set_name_prefix("cudnn")
+
+    @cute.jit
+    def __call__(self, src: cute.Tensor, dst: cute.Tensor, base: cute.Tensor, offset: cutlass.Int32, n_tiles: cutlass.Int32, stream: cuda.CUstream):
+        self.kernel(src, dst, base, offset, n_tiles).launch(grid=(256, 1, 1), block=(256, 1, 1), stream=stream)
+
+    def run(self, src, dst, base, offset: int, n_tiles: int):
+        self.fn(
+            src.view(torch.int64).view(-1),
+            dst.view(torch.int64).view(-1),
+            base.reshape(1),
+            offset,
+            n_tiles,
+            cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        )
+
+
+class UpdateDguScaleState:
+    """Single-thread GPU update of per-layer delayed-scaling dGU amax history (zero sync, CUDA Graph safe)."""
+
+    def __init__(self):
+        self.launch = cute.compile(
+            self,
+            make_fake_compact_tensor(cutlass.Uint32, (1,), stride_order=(0,), assumed_align=4),
+            make_fake_compact_tensor(cutlass.Float32, (cute.sym_int64(),), stride_order=(0,), assumed_align=4),
+            make_fake_compact_tensor(cutlass.Float32, (1,), stride_order=(0,), assumed_align=4),
+            make_fake_compact_tensor(cutlass.Int64, (1,), stride_order=(0,), assumed_align=8),
+            cutlass.Int32(16),
+            cutlass.Float32(2.0),
+            make_fake_stream(use_tvm_ffi_env_stream=False),
+            options="--enable-tvm-ffi",
+        )
+
+    @cute.kernel
+    def kernel(self, obs_amax_u32, amax_history, dgu_norm_const, cursor, history_len: cutlass.Int32, headroom: cutlass.Float32):
+        cur = cursor[0]
+        rem = cur % cutlass.Int64(history_len)
+        slot = cutlass.select_(rem < cutlass.Int64(0), rem + cutlass.Int64(history_len), rem).to(cutlass.Int32)
+        obs_u32 = cutlass.Uint32(obs_amax_u32[0])
+        if obs_u32 > cutlass.Uint32(0):
+            if obs_u32 < cutlass.Uint32(0x7F800000):
+                amax_history[slot] = obs_u32.bitcast(cutlass.Float32)
+        hist_max = cutlass.Float32(0.0)
+        s = cutlass.Int32(0)
+        while s < history_len:
+            v = cutlass.Float32(amax_history[s])
+            vb = cutlass.Uint32(v.bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF))
+            if vb < cutlass.Uint32(0x7F800000):
+                hist_max = cutlass.Float32(cute.math.max(hist_max, v))
+            s += 1
+        if hist_max > cutlass.Float32(0.0):
+            norm = cutlass.Float32(_AUTO_NORM_TARGET) / (headroom * hist_max)
+            norm = cute.math.min(cute.math.max(norm, cutlass.Float32(_AUTO_NORM_MIN)), cutlass.Float32(_AUTO_NORM_MAX))
+            dgu_norm_const[0] = norm
+        cursor[0] = cur + cutlass.Int64(1)
+
+    kernel.set_name_prefix("cudnn")
+
+    @cute.jit
+    def __call__(self, obs_amax_u32, amax_history, dgu_norm_const, cursor, history_len: cutlass.Int32, headroom: cutlass.Float32, stream: cuda.CUstream):
+        self.kernel(obs_amax_u32, amax_history, dgu_norm_const, cursor, history_len, headroom).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
+
+    def run(self, obs_amax_u32, scale_state, stream):
+        self.launch(
+            obs_amax_u32.view(1),
+            scale_state.dgu_amax_history.view(-1),
+            scale_state.dgu_norm_const.view(1),
+            scale_state.dgu_cursor.view(1),
+            scale_state.history_len,
+            float(scale_state.headroom),
+            stream,
+        )
 
 
 @cute.jit
@@ -605,6 +1130,8 @@ class DualPack:
         fused_grouped_a: bool = False,
         fused_grouped_out: bool = False,
         windowed_grouped: bool = False,
+        track_dgu_amax: bool = False,
+        indexed_by_base: bool = False,
     ):
         self.masked = masked
         self.persistent = persistent
@@ -615,6 +1142,8 @@ class DualPack:
         self.fused_grouped_a = bool(fused_grouped_a and local_pre)
         self.fused_grouped_out = bool(fused_grouped_out)
         self.windowed_grouped = bool(windowed_grouped)
+        self.track_dgu_amax = bool(track_dgu_amax and activation is not None)
+        self.indexed_by_base = bool(indexed_by_base and peers is None and activation is None)
         self.width, self.rows = width, rows
         self.padded_width = (width + 127) // 128 * 128
         self.padded_inner = ((width // 2) + 127) // 128 * 128
@@ -664,7 +1193,6 @@ class DualPack:
                 rng_fake,
                 flat(cutlass.Int64, rows // 256, align=8) if (self.local_pre or self.fused_grouped_out) else None,
                 flat(cutlass.Float32, cute.sym_int(), align=4) if self.local_pre else None,
-                flat(cutlass.Float32, cute.sym_int(), align=4) if self.local_pre else None,
                 flat(cutlass.Float32, 1, align=4) if self.local_pre else None,
                 cutlass.Int32(0),
                 flat(cutlass.Int64, cute.sym_int(), align=16) if self.fused_grouped_a else None,
@@ -672,6 +1200,7 @@ class DualPack:
                 flat(cutlass.Int64, cute.sym_int(), align=16) if self.fused_grouped_out else None,
                 flat(cutlass.Uint8, cute.sym_int(), align=16) if self.fused_grouped_out else None,
                 flat(cutlass.Int32, cute.sym_int(), align=4) if (self.fused_grouped_a or self.fused_grouped_out) else None,
+                flat(cutlass.Uint32, 1, align=4) if self.track_dgu_amax else None,
                 make_fake_stream(use_tvm_ffi_env_stream=False),
                 options="--enable-tvm-ffi",
             )
@@ -682,7 +1211,11 @@ class DualPack:
             peer_args = (flat(cutlass.Int64, rows), flat(cutlass.Float32, rows))
         self.fn = cute.compile(
             self,
-            flat(self.dtype, elements) if peers is None else flat(cutlass.Int64, ranks),
+            (
+                make_fake_compact_tensor(self.dtype, (cute.sym_int64(),), stride_order=(0,), assumed_align=16)
+                if self.indexed_by_base
+                else (flat(self.dtype, elements) if peers is None else flat(cutlass.Int64, ranks))
+            ),
             flat(cutlass.Float32, 1),
             flat(cutlass.Int64, elements // 16),
             flat(cutlass.Float8E4M3FN, self.sf.numel()),
@@ -718,7 +1251,6 @@ class DualPack:
         rng_state,
         recomp_experts,
         recomp_alpha,
-        recomp_fc1_norm,
         a_norm,
         interleaved_pre: cutlass.Int32,
         grouped_b_data,
@@ -726,6 +1258,7 @@ class DualPack:
         grouped_a_data,
         grouped_a_sf,
         group_ends,
+        dgu_amax_out,
     ):
         rb, chunk, _ = cute.arch.block_idx()
         tid = cute.arch.thread_idx()[0]
@@ -738,14 +1271,15 @@ class DualPack:
         smem = SmemAllocator()
         slabs = 3 if self.local_pre else 2
         sm = smem.allocate_tensor(cutlass.Float32, cute.make_layout(slabs * 16 * pitch), byte_alignment=16)
+        if cutlass.const_expr(self.track_dgu_amax):
+            sm_amax = smem.allocate_tensor(cutlass.Uint32, cute.make_layout(16), byte_alignment=16)
+        else:
+            sm_amax = None
         if cutlass.const_expr(self.local_pre):
             pre_ptr = pre.iterator + row * self.width
-            lut_one = smem.allocate_tensor(cutlass.Float32, cute.make_layout(128), byte_alignment=16)
-            lut_1p5 = smem.allocate_tensor(cutlass.Float32, cute.make_layout(128), byte_alignment=16)
         else:
             pre_ptr = cute.make_ptr(cutlass.Float32, pre[self.pre_field], AddressSpace.gmem)
             pre_ptr = pre_ptr + (tile_base * 256 + row) * self.width
-            lut_one = lut_1p5 = None
         active = True
         if cutlass.const_expr(self.masked):
             active = tile_base + rb // 16 < base[1]
@@ -758,12 +1292,6 @@ class DualPack:
             if cutlass.const_expr(self.local_pre):
                 e_tile = recomp_experts[rb // 16].to(cutlass.Int32)
                 a_scale = recomp_alpha[e_tile]
-                fc1_enc = recomp_fc1_norm[e_tile]
-                use_lut = (fc1_enc != cutlass.Float32(1.0)) & (fc1_enc >= cutlass.Float32(2.0**-110)) & (fc1_enc <= cutlass.Float32(2.0**110))
-                if use_lut:
-                    if tid < 128:
-                        _dequant_e2m1_lut_fill(lut_one, lut_1p5, fc1_enc, tid)
-                    cute.arch.sync_threads()
             for part in cutlass.range_constexpr(2):
                 col = chunk * 256 + part * 128 + lane * 4
                 dgv = cute.make_rmem_tensor((4,), cutlass.Float32)
@@ -799,8 +1327,6 @@ class DualPack:
                         duv[j], duv[j + 1] = du0, du1
                         if cutlass.const_expr(self.local_pre):
                             av[j], av[j + 1] = ap0, ap1
-                    if cutlass.const_expr(self.local_pre):
-                        _roundtrip_nvfp4_4lane(av, fc1_enc, use_lut=use_lut, lut_one=lut_one, lut_1p5=lut_1p5)
                 else:
                     dgv.fill(0.0)
                     duv.fill(0.0)
@@ -828,6 +1354,13 @@ class DualPack:
             vals = cute.make_rmem_tensor((16,), cutlass.Float32)
             ptr = frag + thread // 8 * pitch + thread % 8 * 16
             cute.autovec_copy(cute.make_tensor(ptr.align(16), cute.make_layout(16)), vals)
+            if cutlass.const_expr(self.track_dgu_amax):
+                feat_max = cutlass.Float32(cute.math.abs(vals.load()).reduce(cute.ReductionOp.MAX, cutlass.Float32(0), 0))
+                bits = cutlass.Uint32(feat_max.bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF))
+                lane_u32 = cutlass.Uint32(cutlass.select_(bits < cutlass.Uint32(0x7F800000), bits, cutlass.Uint32(0)))
+                wmax_u32 = cutlass.Uint32(redux_max_u32(lane_u32))
+                if lane == cutlass.Int32(0):
+                    sm_amax[warp] = wmax_u32
             feat_idx = row * (self.width // 16) + col // 16
             packed, scale = _encode_block(
                 vals,
@@ -909,6 +1442,17 @@ class DualPack:
                         swz_a = (ch % 32) * 16 + (ch % 128 // 32) * 4 + col_g % 4
                         sf_idx_a = cutlass.Int64(start_a) * self.padded_inner * 16 + sf_atom * 512 + swz_a
                         grouped_b_sf[sf_idx_a] = a_scale_u8
+            if cutlass.const_expr(self.track_dgu_amax):
+                cute.arch.sync_threads()
+                if warp == cutlass.Int32(0):
+                    val_u32 = cutlass.Uint32(0)
+                    if lane < cutlass.Int32(16):
+                        val_u32 = cutlass.Uint32(sm_amax[lane])
+                    cta_max_u32 = cutlass.Uint32(redux_max_u32(val_u32))
+                    if lane == cutlass.Int32(0):
+                        if cta_max_u32 > cutlass.Uint32(0):
+                            if cta_max_u32 > cutlass.Uint32(dgu_amax_out[0]):
+                                atomic_max_u32_addr(dgu_amax_out.iterator.toint(), cta_max_u32)
         elif lane == 0:
             partials[(rb * 16 + warp) * self.chunks + chunk] = 0.0
 
@@ -943,7 +1487,6 @@ class DualPack:
         rng_state,
         recomp_experts,
         recomp_alpha,
-        recomp_fc1_norm,
         a_norm,
         interleaved_pre: cutlass.Int32,
         grouped_b_data,
@@ -951,6 +1494,7 @@ class DualPack:
         grouped_a_data,
         grouped_a_sf,
         group_ends,
+        dgu_amax_out,
         stream: cuda.CUstream,
     ):
         self.swiglu_pack(
@@ -969,7 +1513,6 @@ class DualPack:
             rng_state,
             recomp_experts,
             recomp_alpha,
-            recomp_fc1_norm,
             a_norm,
             interleaved_pre,
             grouped_b_data,
@@ -977,6 +1520,7 @@ class DualPack:
             grouped_a_data,
             grouped_a_sf,
             group_ends,
+            dgu_amax_out,
         ).launch(grid=(self.rows // 16, self.chunks, 1), block=(512, 1, 1), stream=stream)
         self.finish_dp(partials, dp).launch(grid=(self.rows // 128, 1, 1), block=(128, 1, 1), stream=stream)
 
@@ -996,12 +1540,12 @@ class DualPack:
         *,
         recomp_experts=None,
         recomp_alpha=None,
-        recomp_fc1_norm=None,
         a_norm=None,
         interleaved_pre: bool = False,
         grouped_b=None,
         grouped_a=None,
         group_ends=None,
+        dgu_amax_out=None,
     ):
         self.fn(
             pre.view(-1) if self.local_pre else pre,
@@ -1020,7 +1564,6 @@ class DualPack:
             rng_state if self.sr else None,
             recomp_experts if (self.local_pre or self.fused_grouped_out) else None,
             recomp_alpha if self.local_pre else None,
-            recomp_fc1_norm if self.local_pre else None,
             a_norm.view(1) if self.local_pre else None,
             1 if (self.local_pre and interleaved_pre) else 0,
             grouped_b.data.view(torch.int64).view(-1) if self.fused_grouped_a else None,
@@ -1028,6 +1571,7 @@ class DualPack:
             grouped_a.data.view(torch.int64).view(-1) if self.fused_grouped_out else None,
             grouped_a.sf.view(torch.uint8).view(-1) if self.fused_grouped_out else None,
             group_ends if (self.fused_grouped_a or self.fused_grouped_out) else None,
+            dgu_amax_out.view(1) if self.track_dgu_amax else None,
             cuda.CUstream(torch.cuda.current_stream().cuda_stream),
         )
 
@@ -1109,7 +1653,10 @@ class DualPack:
                     if col < self.width:
                         raw = cute.make_rmem_tensor((16,), self.dtype)
                         if cutlass.const_expr(slots is None):
-                            cute.autovec_copy(cute.make_tensor(x.iterator + row * self.width + col, cute.make_layout(16)), raw)
+                            src_row = (tile_base * cutlass.Int64(256) + cutlass.Int64(row)) if cutlass.const_expr(self.indexed_by_base) else cutlass.Int64(row)
+                            cute.autovec_copy(
+                                cute.make_tensor(x.iterator + src_row * cutlass.Int64(self.width) + cutlass.Int64(col), cute.make_layout(16)), raw
+                            )
                         else:
                             slot = slots[row]
                             raw.fill(0.0)
@@ -1201,7 +1748,10 @@ class DualPack:
                     if col < self.width:
                         raw = cute.make_rmem_tensor((16,), self.dtype)
                         if cutlass.const_expr(slots is None):
-                            cute.autovec_copy(cute.make_tensor(x.iterator + row * self.width + col, cute.make_layout(16)), raw)
+                            src_row = (tile_base * cutlass.Int64(256) + cutlass.Int64(row)) if cutlass.const_expr(self.indexed_by_base) else cutlass.Int64(row)
+                            cute.autovec_copy(
+                                cute.make_tensor(x.iterator + src_row * cutlass.Int64(self.width) + cutlass.Int64(col), cute.make_layout(16)), raw
+                            )
                         else:
                             # Gather the BF16 source value once into registers for both
                             # pack directions. Padding contributes exactly zero to both.
@@ -1807,7 +2357,6 @@ class RecomputePreScaleAndPackA:
             flat(cutlass.Int64, rows, align=8),
             flat(cutlass.Int64, rows // 256, align=8),
             flat(cutlass.Float32, cute.sym_int(), align=4),
-            flat(cutlass.Float32, cute.sym_int(), align=4),
             flat(cutlass.Float32, 1, align=4),
             flat(cutlass.Int64, bindings.count, align=8),
             flat(cutlass.Int64, 2, align=8),
@@ -1817,7 +2366,7 @@ class RecomputePreScaleAndPackA:
         )
 
     @cute.kernel
-    def kernel(self, pre, prob, slots, experts, alpha, fc1_norm, norm, table, base, offset: cutlass.Int32):
+    def kernel(self, pre, prob, slots, experts, alpha, norm, table, base, offset: cutlass.Int32):
         # 128 threads/CTA process [16 rows x 128 inner cols] (both gate and up halves).
         rb, cb, _ = cute.arch.block_idx()
         tid = cute.arch.thread_idx()[0]
@@ -1832,7 +2381,6 @@ class RecomputePreScaleAndPackA:
         if tile_base + tile_idx < base[1]:
             e_idx = experts[tile_idx]
             a_val = alpha[e_idx]
-            fc1_enc = fc1_norm[e_idx]
             p_val = prob[row]
             valid_row = slots[row] >= cutlass.Int64(0)
             if col < self.inner:
@@ -1851,7 +2399,6 @@ class RecomputePreScaleAndPackA:
                         uv[j] = u
                         gc, uc, sig = _gate_values(g, u, self.limit)
                         av[j] = ((uc * gc) * sig) * p_val
-                    _roundtrip_nvfp4_16(av, fc1_enc)
                 else:
                     gv.fill(0.0)
                     uv.fill(0.0)
@@ -1875,19 +2422,18 @@ class RecomputePreScaleAndPackA:
     kernel.set_name_prefix("cudnn")
 
     @cute.jit
-    def __call__(self, pre, prob, slots, experts, alpha, fc1_norm, norm, table, base, offset: cutlass.Int32, stream: cuda.CUstream):
-        self.kernel(pre, prob, slots, experts, alpha, fc1_norm, norm, table, base, offset).launch(
+    def __call__(self, pre, prob, slots, experts, alpha, norm, table, base, offset: cutlass.Int32, stream: cuda.CUstream):
+        self.kernel(pre, prob, slots, experts, alpha, norm, table, base, offset).launch(
             grid=(self.rows // 16, (self.inner + 127) // 128, 1), block=(128, 1, 1), stream=stream
         )
 
-    def run(self, pre, prob, slots, experts, alpha, fc1_norm, norm, table, base, offset):
+    def run(self, pre, prob, slots, experts, alpha, norm, table, base, offset):
         self.fn(
             pre.view(-1),
             prob,
             slots.view(-1),
             experts,
             alpha,
-            fc1_norm,
             norm.view(1),
             table,
             base.reshape(-1),

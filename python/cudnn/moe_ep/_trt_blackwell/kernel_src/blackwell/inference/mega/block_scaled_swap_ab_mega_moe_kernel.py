@@ -1535,6 +1535,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         # Iff shared_live_rows: the device address of the forward's live-row word (int32). The shared expert's tiles
         # and its term in the top-k reduce cover the live rows of shared_num_tokens only.
         shared_live_word: Optional[Int64] = None,
+        # Optional (local_experts,) uint32 buffer receiving per-expert finite FP32-bit abs-max of FC1 post-SwiGLU activations.
+        fc1_amax_out: Optional[cute.Tensor] = None,
     ) -> None:
         """Launch router, fused MegaMoE compute, and optional TopK reduce."""
         if cutlass.const_expr((shared_live_word is not None) != self.shared_live_rows):
@@ -1950,6 +1952,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             gin_dev_comm,
             gin_window,
             shared_window_offset,
+            fc1_amax_out,
         )
         if cutlass.const_expr(self.mixed_cga_config.is_mixed):
             kernel.launch(
@@ -2107,6 +2110,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         gin_dev_comm,
         gin_window,
         gin_shared_window_offset,  # Optional[Int64]: None without GIN resources
+        fc1_amax_out: Optional[cute.Tensor] = None,
     ):
         """Compose TokenComm, Scheduler, Mainloop, and Epilogue."""
         # First statement on purpose: a by-value NCCL DevComm argument must be materialized where it
@@ -2275,6 +2279,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 fc1_activation_per_token_scale=pool_activation_scales,
                 training_ptrs=training_ptrs,
                 training_metadata=training_metadata,
+                fc1_amax_out=fc1_amax_out,
                 fc2_remote_output=pre_reduced_activation,
                 local_rank=local_rank,
             )
@@ -2287,6 +2292,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 fc1_activation_per_token_scale=pool_activation_scales,
                 training_ptrs=training_ptrs,
                 training_metadata=training_metadata,
+                fc1_amax_out=fc1_amax_out,
             )
 
         pipeline_init_arrive_mixed_cga(

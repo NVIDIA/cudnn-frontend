@@ -3,6 +3,7 @@
 
 """Prepared TRT-derived single-domain Blackwell fused training forward."""
 
+import logging
 import math
 import os
 
@@ -19,8 +20,17 @@ from cutlass.cute.nvgpu import OperandMajorMode
 from cuda.bindings import driver as cuda
 
 from cudnn._cutlass_compat import AddressSpace, SmemAllocator
+from cudnn._experimental_warnings import warn_experimental_api_once
+
+_logger = logging.getLogger(__name__)
 from ._math import NVFP4_INVERSE_SPLIT
+from ._nvfp4_peer import _peer_amax
 from ._trt_blackwell.api import ProblemDesc, ImplDesc
+
+_AUTO_NORM_TARGET = 672.0
+_AUTO_NORM_MIN = 2.0**-30
+_AUTO_NORM_MAX = 2.0**30
+_FP32_MAX = 3.4028234663852886e38
 from ._trt_blackwell.quant_def import CombineFormat
 from ._trt_blackwell.communication.nvlink_domain.symmetric_buffer import SymmetricBufferHost
 from ._trt_blackwell.helpers.ptx_helpers import cp_async_bulk_s2g_evict_first, match_any_sync_all, tma_load_1d
@@ -306,12 +316,30 @@ class FastPeerGatherX:
 
 
 class StageRoutesAndMeta:
-    """Stage ids (int64 + int32 peer view), probs, alpha/norms, and tape pointers in one launch."""
+    """Stage ids (int64 + int32 peer view), probs, decoupled alpha/norms, tape pointers, and zero fc1_amax in one launch."""
 
-    def __init__(self, max_tokens, k, local, ids_is_int64):
+    def __init__(
+        self,
+        max_tokens,
+        k,
+        local,
+        ids_is_int64,
+        *,
+        h: int = 256,
+        gate_up_clamp: float | None = None,
+        input_from_weights: bool = True,
+        fc1_from_weights: bool = True,
+        auto_fc1_norm: bool = False,
+    ):
         self.total = max_tokens * k
+        self.k = k
         self.local = local
+        self.sqrt_h_div4 = math.sqrt(h) * 0.25
+        self.gate_up_clamp = gate_up_clamp
         self.ids_is_int64 = ids_is_int64
+        self.input_from_weights = input_from_weights
+        self.fc1_from_weights = fc1_from_weights
+        self.auto_fc1_norm = auto_fc1_norm
         self.grid = min(512, max(1, (max(self.total, self.local) + 255) // 256))
         ids_dtype = cutlass.Int64 if ids_is_int64 else cutlass.Int32
         self.launch = cute.compile(
@@ -325,8 +353,11 @@ class StageRoutesAndMeta:
             _flat_fake(cutlass.Float32, local, align=4),
             _flat_fake(cutlass.Float32, local, align=4),
             _flat_fake(cutlass.Float32, 1, align=4),
+            _flat_fake(cutlass.Float32, 1, align=4),
+            _flat_fake(cutlass.Float32, local, align=4),
             _flat_fake(cutlass.Float32, 3 * local, align=4),
             _flat_fake(cutlass.Float32, 2 * local, align=4),
+            _flat_fake(cutlass.Uint32, local, align=4) if auto_fc1_norm else None,
             _flat_fake(cutlass.Int64, 4, align=8),
             cutlass.Int64(0),
             cutlass.Int64(0),
@@ -344,12 +375,15 @@ class StageRoutesAndMeta:
         dst_i64,
         dst_i32,
         dst_prob,
-        fc31_alpha,
-        fc2_alpha,
-        fc1_norm,
-        in_norm,
+        w_fc31_alpha,
+        w_fc2_alpha,
+        w_fc1_norm,
+        w_in_norm,
+        rt_in_norm,
+        rt_fc1_norm,
         alpha_buf,
         act_norms,
+        fc1_amax_out,
         tape,
         p1: cutlass.Int64,
         p2: cutlass.Int64,
@@ -364,13 +398,47 @@ class StageRoutesAndMeta:
             tape[3] = p3
         e_idx = idx
         while e_idx < self.local:
-            a1 = fc31_alpha[e_idx]
-            a2 = fc2_alpha[e_idx]
-            nc = fc1_norm[e_idx]
+            w_in = w_in_norm[0]
+            if cutlass.const_expr(self.input_from_weights):
+                in_n = w_in
+                a1 = w_fc31_alpha[e_idx]
+            else:
+                in_n = rt_in_norm[0]
+                a1 = (w_fc31_alpha[e_idx] * w_in) / in_n
+            if cutlass.const_expr(self.fc1_from_weights):
+                nc = w_fc1_norm[e_idx]
+                a2 = w_fc2_alpha[e_idx]
+            elif cutlass.const_expr(self.auto_fc1_norm):
+                nc = cutlass.Float32(rt_fc1_norm[e_idx])
+                nc_u32 = cutlass.Uint32(nc.bitcast(cutlass.Uint32))
+                if (nc_u32 == cutlass.Uint32(0)) | (nc_u32 >= cutlass.Uint32(0x7F800000)):
+                    # Analytic cold-start estimate tracking (X * W1)^2 (worst-case softmax p <= 1) before delayed history populates.
+                    w1_dec = cutlass.Float32(w_fc31_alpha[e_idx]) * cutlass.Float32(w_in)
+                    s_g = (
+                        (cutlass.Float32(_AUTO_NORM_TARGET) / cutlass.Float32(in_n))
+                        * (cutlass.Float32(_AUTO_NORM_TARGET) * w1_dec)
+                        * cutlass.Float32(self.sqrt_h_div4)
+                    )
+                    if cutlass.const_expr(self.gate_up_clamp is not None):
+                        s_g = cutlass.Float32(cute.math.min(s_g, cutlass.Float32(self.gate_up_clamp)))
+                    est_a = cutlass.Float32(cute.math.max(s_g * s_g, cutlass.Float32(1e-12)))
+                    nc = cutlass.Float32(
+                        cute.math.min(
+                            cute.math.max(cutlass.Float32(_AUTO_NORM_TARGET * 0.5) / est_a, cutlass.Float32(_AUTO_NORM_MIN)),
+                            cutlass.Float32(_AUTO_NORM_MAX),
+                        )
+                    )
+                else:
+                    nc = cutlass.Float32(cute.math.min(cute.math.max(nc, cutlass.Float32(_AUTO_NORM_MIN)), cutlass.Float32(_AUTO_NORM_MAX)))
+                a2 = (w_fc2_alpha[e_idx] * w_fc1_norm[e_idx]) / nc
+                fc1_amax_out[e_idx] = cutlass.Uint32(0)
+            else:
+                nc = rt_fc1_norm[e_idx]
+                a2 = (w_fc2_alpha[e_idx] * w_fc1_norm[e_idx]) / nc
             alpha_buf[e_idx] = a1
             alpha_buf[self.local + e_idx] = a2
             alpha_buf[2 * self.local + e_idx] = nc
-            act_norms[e_idx * 2] = in_norm[0]
+            act_norms[e_idx * 2] = in_n
             act_norms[e_idx * 2 + 1] = nc
             e_idx += stride
         while idx < self.total:
@@ -395,12 +463,15 @@ class StageRoutesAndMeta:
         dst_i64,
         dst_i32,
         dst_prob,
-        fc31_alpha,
-        fc2_alpha,
-        fc1_norm,
-        in_norm,
+        w_fc31_alpha,
+        w_fc2_alpha,
+        w_fc1_norm,
+        w_in_norm,
+        rt_in_norm,
+        rt_fc1_norm,
         alpha_buf,
         act_norms,
+        fc1_amax_out,
         tape,
         p1: cutlass.Int64,
         p2: cutlass.Int64,
@@ -409,8 +480,92 @@ class StageRoutesAndMeta:
         stream: cuda.CUstream,
     ):
         self.kernel(
-            src_ids, src_prob, dst_i64, dst_i32, dst_prob, fc31_alpha, fc2_alpha, fc1_norm, in_norm, alpha_buf, act_norms, tape, p1, p2, p3, n_routes
+            src_ids,
+            src_prob,
+            dst_i64,
+            dst_i32,
+            dst_prob,
+            w_fc31_alpha,
+            w_fc2_alpha,
+            w_fc1_norm,
+            w_in_norm,
+            rt_in_norm,
+            rt_fc1_norm,
+            alpha_buf,
+            act_norms,
+            fc1_amax_out,
+            tape,
+            p1,
+            p2,
+            p3,
+            n_routes,
         ).launch(grid=(self.grid, 1, 1), block=(256, 1, 1), stream=stream)
+
+
+class UpdateScaleState:
+    """Single-CTA GPU update of per-layer delayed-scaling amax history (zero sync, CUDA Graph safe)."""
+
+    def __init__(self, local: int):
+        self.local = local
+        self.launch = cute.compile(
+            self,
+            _flat_fake(cutlass.Uint32, local, align=4),
+            _flat_fake(cutlass.Float32, cute.sym_int64(), align=4),
+            _flat_fake(cutlass.Float32, local, align=4),
+            _flat_fake(cutlass.Int64, 1, align=8),
+            cutlass.Int32(16),
+            cutlass.Float32(2.0),
+            make_fake_stream(use_tvm_ffi_env_stream=False),
+            options="--enable-tvm-ffi",
+        )
+
+    @cute.kernel
+    def kernel(self, obs_amax_u32, amax_history, fc1_norm_const, cursor, history_len: cutlass.Int32, headroom: cutlass.Float32):
+        tid = cute.arch.thread_idx()[0]
+        cur = cursor[0]
+        rem = cur % cutlass.Int64(history_len)
+        slot = cutlass.select_(rem < cutlass.Int64(0), rem + cutlass.Int64(history_len), rem).to(cutlass.Int32)
+        e_idx = tid
+        while e_idx < self.local:
+            obs_u32 = cutlass.Uint32(obs_amax_u32[e_idx])
+            # Defense #1 + #2: commit only strictly positive finite FP32 bit patterns; skip cold (0-token) experts.
+            if obs_u32 > cutlass.Uint32(0):
+                if obs_u32 < cutlass.Uint32(0x7F800000):
+                    amax_history[cutlass.Int64(slot) * self.local + e_idx] = obs_u32.bitcast(cutlass.Float32)
+            hist_max = cutlass.Float32(0.0)
+            s = cutlass.Int32(0)
+            while s < history_len:
+                v = cutlass.Float32(amax_history[cutlass.Int64(s) * self.local + e_idx])
+                vb = cutlass.Uint32(v.bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF))
+                if vb < cutlass.Uint32(0x7F800000):
+                    hist_max = cutlass.Float32(cute.math.max(hist_max, v))
+                s += 1
+            if hist_max > cutlass.Float32(0.0):
+                # Defense #3 + #4: headroom safety margin and [2^-30, 2^30] clamp.
+                norm = cutlass.Float32(_AUTO_NORM_TARGET) / (headroom * hist_max)
+                norm = cute.math.min(cute.math.max(norm, cutlass.Float32(_AUTO_NORM_MIN)), cutlass.Float32(_AUTO_NORM_MAX))
+                fc1_norm_const[e_idx] = norm
+            e_idx += 256
+        cute.arch.sync_threads()
+        if tid == 0:
+            cursor[0] = cur + cutlass.Int64(1)
+
+    kernel.set_name_prefix("cudnn")
+
+    @cute.jit
+    def __call__(self, obs_amax_u32, amax_history, fc1_norm_const, cursor, history_len: cutlass.Int32, headroom: cutlass.Float32, stream: cuda.CUstream):
+        self.kernel(obs_amax_u32, amax_history, fc1_norm_const, cursor, history_len, headroom).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream)
+
+    def run(self, obs_amax_u32, scale_state, stream):
+        self.launch(
+            obs_amax_u32.view(-1),
+            scale_state.amax_history.view(-1),
+            scale_state.fc1_norm_const.view(-1),
+            scale_state.cursor.view(1),
+            scale_state.history_len,
+            float(scale_state.headroom),
+            stream,
+        )
 
 
 class FastRouteTable:
@@ -722,6 +877,7 @@ class CheckPeerNorm:
 
 class FusedForward:
     def __init__(self, state):
+        warn_experimental_api_once(_logger, "MoeEp(nvfp4_fused_forward=True)")
         dev, self.group = state.device, state.group
         self.t, self.h, self.i, self.k = t, h, i, k = state.max_tokens, state.h, state.i, state.k
         topo = state.topology
@@ -904,8 +1060,37 @@ class FusedForward:
         self.indices = torch.empty((t, k), dtype=torch.int64, device=dev)
         self.inverse = torch.empty(t * self.ep * k + 1, device=dev, dtype=torch.int32)
         self.norm_ok = torch.ones((), device=dev, dtype=torch.bool)
-        self.check_norm = CheckPeerNorm(self.ep, chunk_offsets[5]) if self.ep > 1 else None
+        self.input_norm_cfg = state.path.input_norm
+        self.fc1_norm_cfg = state.path.fc1_norm
+        self.auto_input_norm = self.input_norm_cfg is None
+        self.auto_fc1_norm = self.fc1_norm_cfg is None
+        self.check_norm = CheckPeerNorm(self.ep, chunk_offsets[5]) if (self.ep > 1 and self.input_norm_cfg == "weights") else None
         self.alpha = torch.empty((3, local), device=dev, dtype=torch.float32)
+        self._rt_in_norm = torch.ones((1,), device=dev, dtype=torch.float32)
+        self._rt_fc1_norm = torch.zeros((local,), device=dev, dtype=torch.float32)
+        if not self.auto_input_norm and self.input_norm_cfg != "weights":
+            self._rt_in_norm.fill_(self.input_norm_cfg)
+        if not self.auto_fc1_norm and self.fc1_norm_cfg != "weights":
+            self._rt_fc1_norm.fill_(self.fc1_norm_cfg)
+        self._x_amax = torch.empty((1,), device=dev, dtype=torch.float32) if self.auto_input_norm else None
+        self._x_extrema = tuple(torch.empty((), dtype=torch.bfloat16, device=dev) for _ in range(2)) if self.auto_input_norm else None
+        self._one = torch.ones((1,), device=dev, dtype=torch.float32) if self.auto_input_norm else None
+        self._valid = torch.empty((1,), device=dev, dtype=torch.bool) if self.auto_input_norm else None
+        self._pos = torch.empty((1,), device=dev, dtype=torch.bool) if self.auto_input_norm else None
+        self._norm_ptrs = (self.peer_bases + chunk_offsets[5]) if (self.ep > 1 and self.auto_input_norm) else None
+        self._peer_amax = (
+            cute.compile(
+                _peer_amax,
+                _flat_fake(cutlass.Int64, self.ep, align=8),
+                _flat_fake(cutlass.Float32, 1, align=4),
+                make_fake_stream(use_tvm_ffi_env_stream=False),
+                options="--enable-tvm-ffi",
+            )
+            if (self.ep > 1 and self.auto_input_norm)
+            else None
+        )
+        self.fc1_amax = torch.zeros((local,), device=dev, dtype=torch.uint32) if self.auto_fc1_norm else None
+        self.update_scale_state = UpdateScaleState(local) if self.auto_fc1_norm else None
         # Lazy buffers: allocated only if caller uses logical weights or non-direct output.
         self.native_weights = None
         self.output = None
@@ -920,8 +1105,10 @@ class FusedForward:
             topk_indices=self.indices,
             topk_scores=self.prob,
         )
+        if self.auto_fc1_norm:
+            base_args["fc1_amax_out"] = self.fc1_amax
         self.args = {
-            n: ct.from_dlpack(v, assumed_align=4 if n in ("fc1_alpha", "fc2_alpha", "fc1_norm_const") else 16).mark_layout_dynamic(
+            n: ct.from_dlpack(v, assumed_align=4 if n in ("fc1_alpha", "fc2_alpha", "fc1_norm_const", "fc1_amax_out") else 16).mark_layout_dynamic(
                 leading_dim=ct.get_leading_dim(v)
             )
             for n, v in base_args.items()
@@ -966,7 +1153,17 @@ class FusedForward:
 
         # Prepared fast helper kernels.
         self.pack_x = FastForwardPackX(t, h, sf_pitch)
-        self.stage_i32 = StageRoutesAndMeta(t, k, local, ids_is_int64=False)
+        self.stage_i32 = StageRoutesAndMeta(
+            t,
+            k,
+            local,
+            ids_is_int64=False,
+            h=h,
+            gate_up_clamp=state.path.gate_up_clamp,
+            input_from_weights=self.input_norm_cfg == "weights",
+            fc1_from_weights=self.fc1_norm_cfg == "weights",
+            auto_fc1_norm=self.auto_fc1_norm,
+        )
         self.gather_stream = torch.cuda.Stream(device=dev) if (self.ep > 1 and self.gather_clusters > 0) else None
         self.peer_gather = (
             FastPeerGatherX(
@@ -1017,7 +1214,7 @@ class FusedForward:
         )
         return args
 
-    def forward(self, state, x, ids, prob, weights, record):
+    def forward(self, state, x, ids, prob, weights, record, *, scale_state=None):
         main = torch.cuda.current_stream(self.device)
         stream = cuda.CUstream(main.cuda_stream)
         n = x.shape[0]
@@ -1031,7 +1228,37 @@ class FusedForward:
         fc31_alpha = weights.fc31_alpha.resolve_neg().contiguous().view(-1)
         fc2_alpha = weights.fc2_alpha.resolve_neg().contiguous().view(-1)
         fc1_norm_const = weights.fc1_norm_const.resolve_neg().contiguous().view(-1)
-        input_norm = weights.input_norm.resolve_neg().contiguous().reshape(1)
+        w_input_norm = weights.input_norm.resolve_neg().contiguous().reshape(1)
+
+        if self.auto_input_norm:
+            local_slot = self.norm_slot if self.ep > 1 else self._x_amax
+            if n > 0:
+                lo, hi = torch.aminmax(x_in, out=self._x_extrema)
+                torch.maximum(hi.view(1), lo.neg_().view(1), out=local_slot)
+            else:
+                local_slot.zero_()
+            if self.ep > 1:
+                self.handle.barrier()
+                self._peer_amax(self._norm_ptrs, self._x_amax, stream)
+            amax = self._x_amax
+            torch.gt(amax, 0.0, out=self._valid)
+            torch.le(amax, _FP32_MAX, out=self._pos)
+            self._valid.logical_and_(self._pos)
+            torch.where(self._valid, amax, self._one, out=self._rt_in_norm)
+            self._rt_in_norm.reciprocal_().mul_(_AUTO_NORM_TARGET).clamp_(_AUTO_NORM_MIN, _AUTO_NORM_MAX)
+            torch.where(self._valid, self._rt_in_norm, self._one, out=self._rt_in_norm)
+            rt_in_norm = self._rt_in_norm
+        elif self.input_norm_cfg == "weights":
+            rt_in_norm = w_input_norm
+        else:
+            rt_in_norm = self._rt_in_norm
+
+        if self.auto_fc1_norm:
+            rt_fc1_norm = self._rt_fc1_norm if scale_state is None else scale_state.fc1_norm_const.view(-1)
+        elif self.fc1_norm_cfg == "weights":
+            rt_fc1_norm = fc1_norm_const
+        else:
+            rt_fc1_norm = self._rt_fc1_norm
 
         self.stage_i32.launch(
             ids_in.view(-1),
@@ -1042,9 +1269,12 @@ class FusedForward:
             fc31_alpha,
             fc2_alpha,
             fc1_norm_const,
-            input_norm,
+            w_input_norm,
+            rt_in_norm,
+            rt_fc1_norm,
             self.alpha.view(-1),
             record.activation_norms.view(-1),
+            self.fc1_amax.view(-1) if self.auto_fc1_norm else None,
             self.tape,
             0 if self.recompute_fc1 else record.fc1_preact.data_ptr(),
             0 if self.recompute_fc1 else record.saved_a.data_ptr(),
@@ -1053,12 +1283,12 @@ class FusedForward:
             stream,
         )
 
-        self.pack_x.run(x_in, input_norm, self.data, self.wire_sf, self.scale, n, stream)
+        self.pack_x.run(x_in, rt_in_norm, self.data, self.wire_sf, self.scale, n, stream)
 
         if self.check_norm is not None:
-            self.norm_slot.copy_(input_norm)
+            self.norm_slot.copy_(rt_in_norm)
 
-        # One NVLink barrier publishes ids_i32, data, wire_sf, and norm_slot across all peers.
+        # One NVLink barrier publishes ids_i32, data, wire_sf (and norm_slot when checking peer weights) across all peers.
         if self.handle is not None:
             self.handle.barrier()
 
@@ -1108,6 +1338,8 @@ class FusedForward:
         finally:
             if gather_async:
                 main.wait_stream(gstream)
+        if self.auto_fc1_norm and scale_state is not None:
+            self.update_scale_state.run(self.fc1_amax, scale_state, stream)
         if gather_async and self.handle is not None:
             # Ensure all peers finished reading our self.data/wire_sf (and ids_i32 when route_async) before a back-to-back next forward overwrites them.
             self.handle.barrier()

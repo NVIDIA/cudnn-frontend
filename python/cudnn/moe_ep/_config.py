@@ -19,6 +19,7 @@ from ._types import MoeEpNativeWeightStorageMode, MoeFormat
 
 _PHYSICAL_RECV_POOL_ALIGNMENT = 128
 _MAX_KERNEL_ROUTE_INDEX = (1 << 31) - 1
+_UNSET_NORM: object = object()
 
 
 class MoeEpFc1WeightLayout(str, Enum):
@@ -111,8 +112,9 @@ class MoeEpDataPathConfig:
         activation_format: Optional activation compute format for mixed precision.
         compute_format: Compute quantization format (``MoeFormat.MXFP8`` default, or
             ``MoeFormat.NVFP4`` for SM100-family NVFP4 MegaMoE).
-        nvfp4_fused_forward: Enable the fused TRT-derived SM100 NVFP4 MegaMoE forward
-            (requires ``compute_format=MoeFormat.NVFP4``).
+        nvfp4_fused_forward: Enable the experimental fused TRT-derived SM100 NVFP4
+            MegaMoE forward with delayed scaling (requires ``compute_format=MoeFormat.NVFP4``;
+            default ``False`` uses the stateless exact current-scaling path).
         fc1_ring_slots: Bounded FC1 ring size in token blocks for fused NVFP4 forward.
             ``None`` (default) auto-enables ``max(32, min_ring + 8)`` whenever
             ``fc1_ring_overlap=True`` and the ring shrinks intermediate pools; ``0``
@@ -125,23 +127,36 @@ class MoeEpDataPathConfig:
             forward record to reduce saved-activation memory (requires
             ``nvfp4_fused_forward=True``).
         dy_norm: Positive finite FP32 global scale for ``dY`` quantization in NVFP4 backward,
-            or ``None`` to scale by the maximum absolute gradient on each backward call
-            (NVFP4 only, shared across EP8 ranks through symmetric memory).
+            or ``None`` (default under ``MoeFormat.NVFP4``) to scale by the maximum absolute
+            gradient on each backward call (NVFP4 only, shared across EP8 ranks through
+            symmetric memory).
         dgu_norm: Positive finite FP32 global scale for ``dGU`` quantization in NVFP4 backward,
-            or ``None`` to derive it from ``dy_norm`` on each backward call (NVFP4 only).
-            A float ``w2_norm`` leaves the scale unchanged before clamping. A tensor
-            ``w2_norm`` multiplies it by ``w2_norm / (672 * sqrt(H))``.
+            or ``None`` (default under ``MoeFormat.NVFP4``) for automatic GPU scaling (NVFP4 only).
+            On the default stateless unfused path (``nvfp4_fused_forward=False``), computes exact
+            two-pass current scaling ``672 / max(abs(dGU))`` on GPU with zero host sync (and packs
+            single-quantized FP32 ``A`` for FC2 WGrad when ``I % 256 == 0``). On the experimental
+            fused path (``nvfp4_fused_forward=True``), uses delayed layer-wide observed ``amax(dGU)``
+            when an experimental :class:`MoeEpNvfp4ScaleState` is supplied, falling back to an
+            analytic cold-start estimate derived from ``dy_norm``, ``w2_norm``, and ``fc1_norm``.
         x_wgrad_norm: Positive finite FP32 global scale for repacked ``X`` WGrad operands,
-            or ``None`` to derive automatically on GPU from ``forward_record.activation_norms``
-            (NVFP4 only).
+            or ``None`` (default under ``MoeFormat.NVFP4``) to derive automatically on GPU
+            from ``forward_record.activation_norms`` (NVFP4 only).
         a_wgrad_norm: Positive finite FP32 global scale for repacked ``A`` WGrad operands,
-            or ``None`` to derive automatically on GPU from ``forward_record.activation_norms``
-            (NVFP4 only).
+            or ``None`` (default under ``MoeFormat.NVFP4``) to derive automatically on GPU
+            from ``forward_record.activation_norms`` (NVFP4 only).
         stochastic_rounding: Enable hardware Philox4x32-7 stochastic rounding on NVFP4
             backward gradients (default ``False``).
         rht_wgrad: Enable 16-point Random Hadamard Transform on NVFP4 WGrad operands
             (default ``False``).
         rht_sign_mask: 16-bit sign mask for ``rht_wgrad=True`` (default ``0xB4D2``).
+        input_norm: Positive finite FP32 global scale for forward ``X`` quantization,
+            ``"weights"`` to use ``weights.input_norm``, or ``None`` (default under
+            ``MoeFormat.NVFP4``) for automatic per-step current-scaling across EP ranks.
+        fc1_norm: Positive finite FP32 global scale for forward post-SwiGLU ``A`` quantization,
+            ``"weights"`` to use ``weights.fc1_norm_const``, or ``None`` (default under
+            ``MoeFormat.NVFP4``) for automatic per-expert scaling (exact per-expert
+            current-scaling in unfused forward; experimental per-expert delayed scaling with
+            analytic cold-start in fused MegaMoE forward).
     """
 
     output_format: MoeFormat = MoeFormat.BF16
@@ -156,13 +171,62 @@ class MoeEpDataPathConfig:
     fc1_ring_slots: int | None = None
     fc1_ring_overlap: bool = True
     recompute_fc1: bool = False
-    dy_norm: float | None = 1.0
-    dgu_norm: float | None = 1.0
-    x_wgrad_norm: float | None = 1.0
-    a_wgrad_norm: float | None = 1.0
+    dy_norm: float | None = _UNSET_NORM  # type: ignore[assignment]
+    dgu_norm: float | None = _UNSET_NORM  # type: ignore[assignment]
+    x_wgrad_norm: float | None = _UNSET_NORM  # type: ignore[assignment]
+    a_wgrad_norm: float | None = _UNSET_NORM  # type: ignore[assignment]
     stochastic_rounding: bool = False
     rht_wgrad: bool = False
     rht_sign_mask: int = 0xB4D2
+    input_norm: float | Literal["weights"] | None = _UNSET_NORM  # type: ignore[assignment]
+    fc1_norm: float | Literal["weights"] | None = _UNSET_NORM  # type: ignore[assignment]
+
+    @classmethod
+    def nvfp4_training(
+        cls,
+        *,
+        nvfp4_fused_forward: bool = False,
+        recompute_fc1: bool = False,
+        stochastic_rounding: bool = True,
+        rht_wgrad: bool = True,
+        rht_sign_mask: int = 0xB4D2,
+        gate_up_clamp: float | None = None,
+        fc1_ring_slots: int | None = None,
+        fc1_ring_overlap: bool = True,
+        input_norm: float | Literal["weights"] | None = None,
+        fc1_norm: float | Literal["weights"] | None = None,
+        dy_norm: float | None = None,
+        dgu_norm: float | None = None,
+        x_wgrad_norm: float | None = None,
+        a_wgrad_norm: float | None = None,
+    ) -> MoeEpDataPathConfig:
+        """Preset matching Transformer Engine ``NVFP4BlockScaling()`` training defaults.
+
+        Defaults to stateless exact current scaling across all four dynamic tensors
+        (``X``, ``A``, ``dY``, and ``dGU``), hardware stochastic rounding on backward
+        gradients, and 16-point RHT on WGrad operands (zero manual ``*_norm`` constants
+        and no :class:`MoeEpNvfp4ScaleState` required). Pass ``nvfp4_fused_forward=True``
+        to opt into the experimental fused Blackwell MegaMoE forward and delayed-scaling
+        path.
+        """
+        return cls(
+            compute_format=MoeFormat.NVFP4,
+            fc1_weight_layout=MoeEpFc1WeightLayout.GATE_THEN_UP,
+            nvfp4_fused_forward=nvfp4_fused_forward,
+            recompute_fc1=recompute_fc1,
+            stochastic_rounding=stochastic_rounding,
+            rht_wgrad=rht_wgrad,
+            rht_sign_mask=rht_sign_mask,
+            gate_up_clamp=gate_up_clamp,
+            fc1_ring_slots=fc1_ring_slots,
+            fc1_ring_overlap=fc1_ring_overlap,
+            input_norm=input_norm,
+            fc1_norm=fc1_norm,
+            dy_norm=dy_norm,
+            dgu_norm=dgu_norm,
+            x_wgrad_norm=x_wgrad_norm,
+            a_wgrad_norm=a_wgrad_norm,
+        )
 
     @property
     def _activation_format(self) -> MoeFormat:
@@ -200,9 +264,22 @@ class MoeEpDataPathConfig:
             raise ValueError("rht_sign_mask must be a 16-bit integer in [0, 0xFFFF]")
         for name in ("dy_norm", "dgu_norm", "x_wgrad_norm", "a_wgrad_norm"):
             value = getattr(self, name)
-            if value is None:
+            if value is _UNSET_NORM:
+                resolved_val = None if self.compute_format is MoeFormat.NVFP4 else 1.0
+                object.__setattr__(self, name, resolved_val)
+            elif value is None:
                 if self.compute_format is not MoeFormat.NVFP4:
                     raise ValueError(f"{name}=None requires compute_format=MoeFormat.NVFP4")
+            else:
+                object.__setattr__(self, name, positive_fp32(value, name))
+        for name in ("input_norm", "fc1_norm"):
+            value = getattr(self, name)
+            if value is _UNSET_NORM:
+                resolved_val = None if self.compute_format is MoeFormat.NVFP4 else 1.0
+                object.__setattr__(self, name, resolved_val)
+            elif value is None or value == "weights":
+                if self.compute_format is not MoeFormat.NVFP4:
+                    raise ValueError(f"{name}={value!r} requires compute_format=MoeFormat.NVFP4")
             else:
                 object.__setattr__(self, name, positive_fp32(value, name))
         for name in ("operand_format", "output_format", "combine_format"):

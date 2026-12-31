@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import fields
 import threading
 import weakref
@@ -15,6 +16,7 @@ from ._types import (
     MoeEpNvfp4BackwardWeights,
     MoeEpNvfp4ForwardWeights,
     MoeEpNvfp4FusedForwardWeights,
+    MoeEpNvfp4ScaleState,
     MoeEpTrainingBackwardOutputs,
     MoeEpTrainingForwardOutputs,
     MoeFormat,
@@ -210,9 +212,10 @@ class MoeEpNvfp4Function(torch.autograd.Function):
         overlap: bool = True,
         accumulate_wgrad: bool = False,
         rng_seed: int = 0,
-        rng_offset: int = 0,
-        w1_main_grad: torch.Tensor | None = None,
-        w2_main_grad: torch.Tensor | None = None,
+        rng_offset: int | None = None,
+        w1_main_grad: torch.Tensor | Sequence[torch.Tensor] | None = None,
+        w2_main_grad: torch.Tensor | Sequence[torch.Tensor] | None = None,
+        scale_state: MoeEpNvfp4ScaleState | None = None,
     ):
         reqs = op._training_requirements
         st = getattr(op, "_training_state", None)
@@ -232,11 +235,9 @@ class MoeEpNvfp4Function(torch.autograd.Function):
             raise ValueError("accumulate_wgrad=True requires w1_main_grad and w2_main_grad")
         caller_targets: dict[str, torch.Tensor] = {}
         if w1_main_grad is not None:
-            if w1_main_grad.is_neg() or w2_main_grad.is_neg():
-                raise ValueError("w1_main_grad and w2_main_grad must not be lazy-negative views")
-            validate_training_non_aliasing({"w1_main_grad": w1_main_grad, "w2_main_grad": w2_main_grad})
-            caller_targets["w1_main_grad"] = w1_main_grad
-            caller_targets["w2_main_grad"] = w2_main_grad
+            _, _, mg_named, _ = st._prepare_gradients(w1_main_grad, w2_main_grad)
+            validate_training_non_aliasing(mg_named)
+            caller_targets.update(mg_named)
         if forward_record is not None:
             for f in fields(MoeEpTrainingForwardOutputs):
                 buf = getattr(forward_record, f.name, None)
@@ -247,6 +248,26 @@ class MoeEpNvfp4Function(torch.autograd.Function):
                 buf = getattr(backward_out, f.name, None)
                 if isinstance(buf, torch.Tensor):
                     caller_targets[f"backward_out.{f.name}"] = buf
+        if scale_state is not None:
+            if not op.config.data_path.nvfp4_fused_forward:
+                raise ValueError(
+                    "scale_state is only used with experimental nvfp4_fused_forward=True delayed scaling; "
+                    "unfused NVFP4 training uses stateless exact current scaling"
+                )
+            if not isinstance(scale_state, MoeEpNvfp4ScaleState):
+                raise TypeError(f"scale_state must be a MoeEpNvfp4ScaleState or None, got {type(scale_state).__name__}")
+            if scale_state.experts_per_rank != st.topology.experts_per_rank or scale_state.device != device:
+                raise ValueError(
+                    f"scale_state expects {st.topology.experts_per_rank} local experts on {device}, "
+                    f"got {scale_state.experts_per_rank} on {scale_state.device}"
+                )
+            caller_targets["scale_state.amax_history"] = scale_state.amax_history
+            caller_targets["scale_state.fc1_norm_const"] = scale_state.fc1_norm_const
+            caller_targets["scale_state.cursor"] = scale_state.cursor
+            if scale_state.dgu_amax_history is not None:
+                caller_targets["scale_state.dgu_amax_history"] = scale_state.dgu_amax_history
+                caller_targets["scale_state.dgu_norm_const"] = scale_state.dgu_norm_const
+                caller_targets["scale_state.dgu_cursor"] = scale_state.dgu_cursor
         if (forward_weights is None) != (backward_weights is None):
             raise ValueError("supply both forward_weights and backward_weights together, or omit both to auto-quantize master weights")
         if caller_targets:
@@ -267,7 +288,7 @@ class MoeEpNvfp4Function(torch.autograd.Function):
         lease_token = _acquire_record_lease(forward_record) if caller_record else None
         rec = op.alloc_training_forward_outputs() if not caller_record else forward_record
         try:
-            y = op.training_forward(x.detach(), topk_idx, topk_weights.detach(), weights=forward_weights, out=rec)
+            y = op.training_forward(x.detach(), topk_idx, topk_weights.detach(), weights=forward_weights, out=rec, scale_state=scale_state)
         except Exception:
             _release_record_lease(lease_token)
             raise
@@ -286,6 +307,7 @@ class MoeEpNvfp4Function(torch.autograd.Function):
         ctx.rng_offset = rng_offset
         ctx.w1_main_grad = w1_main_grad
         ctx.w2_main_grad = w2_main_grad
+        ctx.scale_state = scale_state
         ctx.x_dtype = x.dtype
         ctx.prob_dtype = topk_weights.dtype
         ctx.w1_dtype = w1_master.dtype
@@ -341,6 +363,7 @@ class MoeEpNvfp4Function(torch.autograd.Function):
                 rng_seed=ctx.rng_seed,
                 rng_offset=ctx.rng_offset,
                 forward_weights=forward_weights,
+                scale_state=ctx.scale_state,
             )
         finally:
             _release_record_lease(ctx.lease_token)
@@ -354,6 +377,7 @@ class MoeEpNvfp4Function(torch.autograd.Function):
             dp_ret,
             grad_w1,
             grad_w2,
+            None,
             None,
             None,
             None,
@@ -384,9 +408,10 @@ def nvfp4_moe_ep_apply(
     overlap: bool = True,
     accumulate_wgrad: bool = False,
     rng_seed: int = 0,
-    rng_offset: int = 0,
-    w1_main_grad: torch.Tensor | None = None,
-    w2_main_grad: torch.Tensor | None = None,
+    rng_offset: int | None = None,
+    w1_main_grad: torch.Tensor | Sequence[torch.Tensor] | None = None,
+    w2_main_grad: torch.Tensor | Sequence[torch.Tensor] | None = None,
+    scale_state: MoeEpNvfp4ScaleState | None = None,
 ) -> torch.Tensor:
     """Apply a prepared NVFP4 ``MoeEp`` layer with full PyTorch autograd support.
 
@@ -401,10 +426,13 @@ def nvfp4_moe_ep_apply(
           Caller-owned output buffers must not overlap master weights or the backward
           pack's payloads, scales, or tensor norms.
         - **Gradient targets**: When ``w1_main_grad`` and ``w2_main_grad`` are supplied
-          (contiguous, 16-byte-aligned non-negative-view FP32 buffers), WGrad writes/accumulates
-          into them and autograd returns ``None`` for ``grad_w1`` / ``grad_w2``.
-          Eager windowed WGrad may stage gradients as described in :meth:`MoeEp.training_backward`.
-          ``accumulate_wgrad=True`` requires both ``w1_main_grad`` and ``w2_main_grad``.
+          (either contiguous 3D FP32 buffers ``(E_local, 2I, H)`` / ``(E_local, H, I)`` or a
+          ``Sequence[torch.Tensor]`` of ``E_local`` contiguous 16-byte-aligned non-negative-view
+          FP32 expert slices; contiguous slabs are zero-copy, non-contiguous lists stage and
+          copy back), WGrad writes/accumulates into them and autograd returns ``None`` for
+          ``grad_w1`` / ``grad_w2``. Eager windowed WGrad may stage gradients as described in
+          :meth:`MoeEp.training_backward`. ``accumulate_wgrad=True`` requires both
+          ``w1_main_grad`` and ``w2_main_grad``.
         - **Dtype conversion**: ``grad_output`` is converted to contiguous BF16 before
           backward, and returned ``dx`` / ``dp`` / ``grad_w1`` / ``grad_w2`` are cast back to
           the original dtypes of ``x``, ``topk_weights``, ``w1_master``, and ``w2_master``.
@@ -413,8 +441,13 @@ def nvfp4_moe_ep_apply(
           When supplying a reusable ``forward_record``, its output is cloned before returning
           and a storage-span lease rejects overlapping unfinished microbatches or
           post-overwrite replay on retained autograd graphs.
+        - **Auto scaling (`scale_state`)**: Optional experimental per-layer
+          :class:`MoeEpNvfp4ScaleState` for ``nvfp4_fused_forward=True`` delayed scaling
+          (forwarded to both :meth:`MoeEp.training_forward` and :meth:`MoeEp.training_backward`).
+          Omit (``None``) for the default stateless exact current-scaling unfused path.
         - **Overlap & SR**: ``overlap`` controls cross-stream overlap; ``rng_seed`` and
-          ``rng_offset`` are forwarded to backward when ``stochastic_rounding=True``.
+          ``rng_offset`` are forwarded to backward when ``stochastic_rounding=True``
+          (``rng_offset=None`` auto-advances a GPU counter on each call and CUDA Graph replay).
     """
     return MoeEpNvfp4Function.apply(
         x,
@@ -433,4 +466,5 @@ def nvfp4_moe_ep_apply(
         rng_offset,
         w1_main_grad,
         w2_main_grad,
+        scale_state,
     )

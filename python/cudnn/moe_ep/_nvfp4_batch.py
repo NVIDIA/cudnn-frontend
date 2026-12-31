@@ -7,7 +7,7 @@ import torch
 from cuda.bindings import driver as cuda
 
 from ._nvfp4 import mma_operand
-from ._nvfp4_pack import DualPack, GatherSwizzleX, RecomputePreScaleAndPackA, SwiGLUBackward
+from ._nvfp4_pack import DualPack, GatherSwizzleX, RecomputePreScaleAndPackA, SwiGLUBackward, SwiGLUBackwardExactDguAndPackA
 from ._nvfp4_peer import PeerDgradStore, PeerKernels
 
 
@@ -28,6 +28,8 @@ class WindowDgrad:
         local_pre=False,
         fused_grouped_a=False,
         fused_grouped_out=False,
+        track_dgu_amax=False,
+        indexed_by_base=False,
     ):
         rows = tiles * 256
         gemm = state.gemms[256, n, k]
@@ -61,6 +63,8 @@ class WindowDgrad:
             fused_grouped_a=fused_grouped_a,
             fused_grouped_out=fused_grouped_out,
             windowed_grouped=state.windowed_wgrad,
+            track_dgu_amax=track_dgu_amax,
+            indexed_by_base=indexed_by_base,
         )
 
     def run(self, x, norm, bank, experts, table, base, offset, mma_ready=None, dest=None, rng_state=None, *, grouped_a=None, group_ends=None):
@@ -105,8 +109,9 @@ class BackwardWindow:
             fused_grouped_out=state.fused_grouped_out,
         )
         self.recompute_fc1 = state.recompute_fc1
+        self.exact_dgu = state.exact_dgu
         field = 0 if self.recompute_fc1 else state.read_window.names.index("fc1_preact")
-        activation = (state.path.gate_up_clamp, field, state.read_window.count) if i % 256 == 0 else None
+        activation = (state.path.gate_up_clamp, field, state.read_window.count) if (i % 256 == 0 and not self.exact_dgu) else None
         direct_return = state.direct_return
         peer_store = PeerDgradStore(state.topology.ep_size, state.max_tokens * state.k, h) if direct_return else None
         self.fc1 = WindowDgrad(
@@ -114,7 +119,7 @@ class BackwardWindow:
             tiles,
             h,
             2 * i,
-            torch.float32,
+            torch.bfloat16 if self.exact_dgu else torch.float32,
             "fc1_b",
             "fc1_sfb",
             activation=activation,
@@ -122,9 +127,41 @@ class BackwardWindow:
             local_pre=self.recompute_fc1,
             fused_grouped_a=state.fused_recomp_grouped,
             fused_grouped_out=state.fused_grouped_out,
+            track_dgu_amax=(state.path.dgu_norm is None and not self.exact_dgu),
+            indexed_by_base=self.exact_dgu,
         )
         self.activation = None
-        if activation is None:
+        self.exact_swiglu = None
+        if self.exact_dgu:
+            if state.direct_pack_a:
+                self.exact_swiglu = SwiGLUBackwardExactDguAndPackA(
+                    i,
+                    rows,
+                    state.path.gate_up_clamp,
+                    field,
+                    state.read_window.count,
+                    state.write_window,
+                    device,
+                    masked=state.bounded_groups,
+                    rht_wgrad=state.path.rht_wgrad,
+                    rht_sign_mask=state.path.rht_sign_mask,
+                    fused_grouped_a=state.fused_grouped_out,
+                    windowed_grouped=state.windowed_wgrad,
+                )
+            else:
+                self.exact_swiglu = SwiGLUBackward(
+                    i,
+                    state.path.gate_up_clamp,
+                    device,
+                    rows,
+                    record_field=field,
+                    fields=state.read_window.count,
+                    track_dgu_amax=True,
+                    indexed_out=True,
+                    out_bf16=True,
+                    masked=state.bounded_groups,
+                )
+        elif activation is None:
             self.activation = SwiGLUBackward(
                 i,
                 state.path.gate_up_clamp,
@@ -132,6 +169,7 @@ class BackwardWindow:
                 rows,
                 record_field=None if self.recompute_fc1 else field,
                 fields=0 if self.recompute_fc1 else state.read_window.count,
+                track_dgu_amax=state.path.dgu_norm is None,
             )
         self.recomp_gather = None
         self.recomp_gathered = None
@@ -310,7 +348,6 @@ class BackwardWindow:
                         slots_g,
                         e,
                         state.recomp_alpha,
-                        state.recomp_fc1_norm,
                         norm_slots["a_wgrad"],
                         state.write_window.external,
                         base if state.bounded_groups else state.recomp_bounds,
@@ -333,12 +370,12 @@ class BackwardWindow:
                     rng_state=rng_state,
                     recomp_experts=e if (self.recompute_fc1 or state.fused_grouped_out) else None,
                     recomp_alpha=state.recomp_alpha if self.recompute_fc1 else None,
-                    recomp_fc1_norm=state.recomp_fc1_norm if self.recompute_fc1 else None,
                     a_norm=norm_slots["a_wgrad"] if self.recompute_fc1 else None,
                     interleaved_pre=fc1_interleaved,
                     grouped_b=state.grouped[1].b if state.fused_recomp_grouped else None,
                     grouped_a=state.grouped[0].a if state.fused_grouped_out else None,
                     group_ends=g_ends,
+                    dgu_amax_out=state._dgu_amax,
                 )
                 if self.notify is not None:
                     route = (*route, (self.dx_peers, slots_g, divisors[:1]))
@@ -346,9 +383,11 @@ class BackwardWindow:
             else:
                 if self.recompute_fc1:
                     torch.div(da, divisors[1], out=self.recomp_da_scaled)
-                    dgu = self.activation.run(pre_source, self.recomp_da_scaled, self.p[buffer], self.dp[buffer], slots_g)
+                    dgu = self.activation.run(pre_source, self.recomp_da_scaled, self.p[buffer], self.dp[buffer], slots_g, dgu_amax_out=state._dgu_amax)
                 else:
-                    dgu = self.activation.run(pre_source, da, self.p[buffer], self.dp[buffer], slots_g, base.view(1), offset, divisors[1:2])
+                    dgu = self.activation.run(
+                        pre_source, da, self.p[buffer], self.dp[buffer], slots_g, base.view(1), offset, divisors[1:2], dgu_amax_out=state._dgu_amax
+                    )
                 dx = self.fc1.run(
                     dgu,
                     norm_slots["dgu"],
@@ -365,4 +404,153 @@ class BackwardWindow:
             self.ready[buffer].record(main)
             writer.wait_event(self.ready[buffer])
             publish(group, dx)
+        main.wait_stream(writer)
+
+    def run_pass1(self, state, record, divisors, banks, overlap, experts, width):
+        """Pass 1 of exact dGU current scaling: FC2 dgrad + SwiGLU backward -> BF16 dGU + exact amax + dp (+ direct A pack)."""
+        main = torch.cuda.current_stream()
+        exchange = state.exchange
+        reader = exchange.get_stream if overlap else main
+        reader.wait_stream(main)
+        t = self.tiles
+        norm_slots = state.norm_slots
+        rows = t * 256
+        groups = width // t
+        base = state.bounds if state.bounded_groups else state.run_base
+        rng_state = state.rng_state
+        g_ends = state.window_ends if state.windowed_wgrad else (state.group_ends if state.fused_grouped_out else None)
+
+        def receive(group):
+            buffer = group % 2
+            slots = record.route_slots[group * rows : (group + 1) * rows]
+            if self.packed is None:
+                self.get(exchange.ptrs, slots, self.dy[buffer], self.p[buffer], cuda.CUstream(reader.cuda_stream))
+            else:
+                max_ctas = 256 if (overlap and group > 0 and state.long_recv_overlap) else 0
+                self.fc2.pack.receive(
+                    exchange.ptrs,
+                    slots,
+                    self.p[buffer],
+                    self.packed[buffer],
+                    norm_slots["dy"],
+                    state.write_window.external,
+                    base,
+                    group * t,
+                    cuda.CUstream(reader.cuda_stream),
+                    max_ctas=max_ctas,
+                    rng_state=rng_state,
+                    grouped_a=state.grouped[1].a if state.fused_grouped_out else None,
+                    experts=experts[group * t : (group + 1) * t] if state.fused_grouped_out else None,
+                    group_ends=g_ends if state.fused_grouped_out else None,
+                )
+            self.received[buffer].record(reader)
+
+        receive(0)
+        for group in range(groups):
+            buffer = group % 2
+            offset = group * t
+            e = experts[offset : offset + t]
+            route = (base, offset) if state.bounded_groups else ()
+            main.wait_event(self.received[buffer])
+            if self.packed is None:
+                da = self.fc2.run(
+                    self.dy[buffer],
+                    norm_slots["dy"],
+                    banks[1],
+                    e,
+                    state.write_window.external,
+                    base,
+                    offset,
+                    self.mma_ready[buffer],
+                    rng_state=rng_state,
+                    grouped_a=state.grouped[1].a if state.fused_grouped_out else None,
+                    group_ends=g_ends if state.fused_grouped_out else None,
+                )
+            else:
+                da = self.fc2.multiply(banks[1], e, self.mma_ready[buffer], packed=self.packed[buffer], route=route)
+            if group + 1 < groups:
+                reader.wait_event(self.mma_ready[buffer])
+                receive(group + 1)
+            slots_g = record.route_slots[group * rows : (group + 1) * rows]
+            if state.direct_pack_a:
+                self.exact_swiglu.run(
+                    state.read_window.external,
+                    da,
+                    self.p[buffer],
+                    slots_g,
+                    divisors[1:2],
+                    norm_slots["a_wgrad"],
+                    state._exact_dgu,
+                    state.write_window.external,
+                    base,
+                    offset,
+                    state._exact_dp,
+                    state._dgu_amax,
+                    experts=e if state.fused_grouped_out else None,
+                    grouped_b=state.grouped[1].b if state.fused_grouped_out else None,
+                    group_ends=g_ends,
+                )
+            else:
+                self.exact_swiglu.run(
+                    state.read_window.external,
+                    da,
+                    self.p[buffer],
+                    state._exact_dp,
+                    slots_g,
+                    base,
+                    offset,
+                    divisors[1:2],
+                    dgu_amax_out=state._dgu_amax,
+                    dgu_out=state._exact_dgu,
+                )
+
+    def run_pass2(self, state, record, divisors, banks, overlap, experts, width):
+        """Pass 2 of exact dGU current scaling: pack BF16 dGU with exact dgu_norm -> FC1 dgrad -> publish dX/dp."""
+        main = torch.cuda.current_stream()
+        exchange = state.exchange
+        writer = exchange.put_stream if overlap else main
+        writer.wait_stream(main)
+        t = self.tiles
+        norm_slots = state.norm_slots
+        rows = t * 256
+        groups = width // t
+        base = state.bounds if state.bounded_groups else state.run_base
+        rng_state = state.rng_state
+        g_ends = state.window_ends if state.windowed_wgrad else (state.group_ends if state.fused_grouped_out else None)
+
+        def publish(group, dx, dp_slice):
+            slots = record.route_slots[group * rows : (group + 1) * rows]
+            stream = cuda.CUstream(writer.cuda_stream)
+            if self.notify is None:
+                self.put(exchange.ptrs, slots, dx, dp_slice, exchange.gen, divisors[:1], stream)
+            else:
+                self.notify(exchange.ptrs, slots, dp_slice, stream)
+            self.sent[group % 2].record(writer)
+
+        for group in range(groups):
+            buffer = group % 2
+            offset = group * t
+            e = experts[offset : offset + t]
+            route = (base, offset) if state.bounded_groups else ()
+            if group >= 2:
+                main.wait_event(self.sent[buffer])
+            slots_g = record.route_slots[group * rows : (group + 1) * rows]
+            dp_g = state.window_dp[group * rows : (group + 1) * rows]
+            self.fc1.pack.run(
+                state._exact_dgu,
+                norm_slots["dgu"],
+                state.write_window.external,
+                base,
+                offset,
+                rng_state=rng_state,
+                grouped_a=state.grouped[0].a if state.fused_grouped_out else None,
+                experts=e if state.fused_grouped_out else None,
+                group_ends=g_ends if state.fused_grouped_out else None,
+            )
+            if self.notify is not None:
+                route = (*route, (self.dx_peers, slots_g, divisors[:1]))
+            dx = self.fc1.multiply(banks[0], e, dest=self.dx[buffer], route=route)
+            self.ready[buffer].record(main)
+            writer.wait_event(self.ready[buffer])
+            publish(group, dx, dp_g)
         main.wait_stream(writer)

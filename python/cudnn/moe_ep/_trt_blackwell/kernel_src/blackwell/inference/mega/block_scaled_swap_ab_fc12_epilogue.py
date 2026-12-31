@@ -51,6 +51,7 @@ from .....helpers.ptx_helpers import (
     stg_u8_l2_evict_first,
     stg_v4_f32_l2_evict_first,
 )
+from cudnn.quantize.nvfp4_training.primitives import atomic_max_u32_addr, redux_max_u32
 from .....helpers.smem_workspace import SmemRegion, SmemWorkspace
 from ....function_mapping import CoordinateSpace, FunctionMapping
 from ....schedulers.fc12_mapping import BlockPhase, SwapAbFc12WorkTileInfo
@@ -946,6 +947,7 @@ class GatedActEpilogueArgs:
     fc1_activation_per_token_scale: Optional[cute.Tensor] = None
     training_ptrs: Optional[cute.Tensor] = None
     training_metadata: Optional[cute.Tensor] = None
+    fc1_amax_out: Optional[cute.Tensor] = None
 
 
 class SwapABGatedActEpilogue(KernelComponent):
@@ -2607,6 +2609,24 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         # 2) Core block quant. One scale factor per token either way; the paired direction spends
         #    its exchange barrier inside this call.
         data_regs, sf_regs = quant(weighted, norm_const=norm_const, smem_intermediate=amax_exchange)
+        if cutlass.const_expr(self.optional_epi_args.fc1_amax_out is not None):
+            # Record per-expert finite abs-max of post-SwiGLU weighted activations for delayed scaling.
+            # Integer bit check (< 0x7F800000) masks NaN and +/-Inf before unsigned atomicMax.
+            in_blocks_amax = cute.zipped_divide(weighted, (values_per_token,))
+            cta_tok_base = subtile_idx * cutlass.Int32(self._EpilogueTokenTileSize) + self.lane_idx
+            in_inter = intermediate_idx < intermediate_output_size
+            lane_max_u32 = cutlass.Uint32(0)
+            for half in cutlass.range_constexpr(2):
+                valid_tok = (cta_tok_base + cutlass.Int32(32 * half) < work_tile_info.valid_tokens_in_cta_tile) & in_inter
+                amax_val = quant._amax_thread_fp32(in_blocks_amax[None, half])
+                bits = cutlass.Uint32(cutlass.Float32(amax_val).bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF))
+                safe_bits = cutlass.Uint32(cutlass.select_(valid_tok & (bits < cutlass.Uint32(0x7F800000)), bits, cutlass.Uint32(0)))
+                lane_max_u32 = cutlass.Uint32(cutlass.select_(safe_bits > lane_max_u32, safe_bits, lane_max_u32))
+            warp_max_u32 = redux_max_u32(lane_max_u32)
+            if self.lane_idx == cutlass.Int32(0):
+                if warp_max_u32 > cutlass.Uint32(0):
+                    amax_addr = self.optional_epi_args.fc1_amax_out.iterator.toint() + cutlass.Int64(work_tile_info.expert_idx) * cutlass.Int64(4)
+                    atomic_max_u32_addr(amax_addr, warp_max_u32)
         data_by_token = cute.zipped_divide(data_regs, (values_per_token,))
         if cutlass.const_expr(self.optional_epi_args.training_ptrs is not None):
             packed = cute.recast_tensor(data_regs, cutlass.Int64)

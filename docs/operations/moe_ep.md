@@ -1144,10 +1144,18 @@ requirements apply.
 - Keep `MoeEpConfig.batch_invariant=False` (the default), including on SM103.
   NVFP4 training rejects `batch_invariant=True` during setup.
 
-- **Forward paths & geometry**:
-  - `nvfp4_fused_forward=True` (recommended): uses the fused TRT-derived Blackwell
+- **Forward paths, stability tiers & geometry**:
+  - `nvfp4_fused_forward=False` (**default, production-ready**): uses the stateless
+    exact current-scaling unfused NVFP4 path requiring `H` and `I` divisible by 32
+    and logical `MoeEpNvfp4ForwardWeights` (allocating full routed-capacity
+    `fc1_a`/`fc1_sfa`). All four dynamic tensors (`X`, `A`, `dY`, `dGU`) use exact
+    per-step current scaling (`672 / max(abs(T))`) on GPU with zero host sync, and
+    backward packs single-quantized FP32 `A` directly from `fc1_preact` for FC2 WGrad
+    when `I % 256 == 0`. No `MoeEpNvfp4ScaleState` is needed (passing `scale_state`
+    raises `ValueError`).
+  - `nvfp4_fused_forward=True` (**experimental**): uses the fused TRT-derived Blackwell
     MegaMoE forward requiring `H` and `I` divisible by 128, `top_k <= 16`, and
-    `experts_per_rank <= 256`; accepts either `MoeEpNvfp4FusedForwardWeights`
+    `experts_per_rank <= 256`; accepts either experimental `MoeEpNvfp4FusedForwardWeights`
     (TRT-native 16-row gate/up interleaved payload with `F8_128x4` scales via
     `from_master_2d`, `from_logical`, or `from_trtllm`) or logical K-packed
     `MoeEpNvfp4ForwardWeights`. Both `from_master_2d` constructors accept either
@@ -1157,9 +1165,6 @@ requirements apply.
     in order share a 16-byte-aligned slab without copying. Separate allocations,
     reordered, misaligned or lazy-negative slices and non-contiguous views
     use a temporary stack. The factories stage one projection at a time.
-  - `nvfp4_fused_forward=False`: uses the unfused NVFP4 forward requiring `H` and
-    `I` divisible by 32 and logical `MoeEpNvfp4ForwardWeights` (allocating full
-    routed-capacity `fc1_a`/`fc1_sfa`).
 - **Inputs**: `activation` and `grad_output` must be BF16 `torch.Tensor` of shape
   `(T, H)` (misaligned contiguous views are safely staged); `topk_idx` is
   contiguous `int32` `(T, K)` and `topk_weights` is contiguous `float32` `(T, K)`.
@@ -1183,7 +1188,9 @@ requirements apply.
   `prepare_training()` omits `fc1_preact`, `saved_a`, and `saved_sfa` from the
   required forward bundle (supplying non-`None` tensors raises `ValueError`),
   and `training_backward()` requires `forward_weights` to recompute FC1
-  preactivations on the fly.
+  preactivations on the fly, packing the recomputed FP32 gated activations
+  directly into token-axis NVFP4 for FC2 WGrad (single quantization without a
+  feature-axis NVFP4 round-trip).
 - **Training autotuning** is unavailable for NVFP4. Both `autotune_training_forward`
   and `autotune_training_backward` raise `NotImplementedError` locally or a
   collective `RuntimeError` with an explicit `ep_group`.
@@ -1193,22 +1200,40 @@ requirements apply.
   plus positive FP32 scalar or 1-element CUDA tensor norms `w1_norm` / `w2_norm`
   (disjoint from writable outputs). Each transpose carries its scale layout.
   `BlockScaledTensor.dequantize()` restores F8_128x4 scales to logical order
-  when the fused factory produces a swizzled pack. Each backward quantization
-  scale defaults to a fixed `1.0`. Set a field to `None` to compute that scale on
-  the GPU at each backward call. For example, to adapt only the output gradient
-  scale and leave the other three fixed, use
+  when the fused factory produces a swizzled pack. Under
+  `compute_format=MoeFormat.NVFP4`, all six quantization scales (`input_norm`,
+  `fc1_norm`, `dy_norm`, `dgu_norm`, `x_wgrad_norm`, `a_wgrad_norm`) default to
+  `None` (automatic GPU-side scaling with zero host synchronization). Use
+  `MoeEpDataPathConfig.nvfp4_training()` for the default stateless exact
+  current-scaling preset (`nvfp4_fused_forward=False`, stochastic rounding,
+  16-point WGrad RHT, and exact current scaling on `X`, `A`, `dY`, and `dGU`).
+  Pass `nvfp4_fused_forward=True` together with experimental `MoeEpNvfp4ScaleState`
+  to opt into the experimental fused MegaMoE + delayed-scaling path.
+  Explicit positive floats override any scale; `input_norm="weights"` /
+  `fc1_norm="weights"` keep the static checkpoint scales stored on the weight
+  pack.
 
   ```python
-  from cudnn.moe_ep import MoeEpDataPathConfig, MoeFormat
+  from cudnn.moe_ep import MoeEpDataPathConfig, MoeEpNvfp4ScaleState
 
-  data_path = MoeEpDataPathConfig(
-      compute_format=MoeFormat.NVFP4,
-      dy_norm=None,
-      dgu_norm=1.0,
-      x_wgrad_norm=1.0,
-      a_wgrad_norm=1.0,
-  )
+  # Default production-ready stateless exact current scaling (no ScaleState needed):
+  data_path = MoeEpDataPathConfig.nvfp4_training()
+
+  # Experimental fused MegaMoE + delayed scaling:
+  fused_data_path = MoeEpDataPathConfig.nvfp4_training(nvfp4_fused_forward=True)
+  scale_state = MoeEpNvfp4ScaleState.create(experts_per_rank, device="cuda")
   ```
+
+  Automatic `input_norm` targets `672 / max(abs(X))` across EP ranks via
+  symmetric memory (with runtime decoupling of `fc31_alpha`; scalar-fallback
+  unfused shapes with `H % 128 != 0` or `I % 128 != 0` gather `X` via
+  `all_gather`). Automatic
+  `fc1_norm` uses exact two-pass per-expert current-scaling on unfused forward
+  (`nvfp4_fused_forward=False`) and experimental Level-1 current-scaling plus
+  Level-2 per-expert delayed scaling (`MoeEpNvfp4ScaleState`, recorded via
+  warp-reduced NaN/Inf-guarded epilogue `atomicMax`, skipping cold 0-token
+  experts, with analytic cold-start when `scale_state` is omitted or
+  uninitialized) on fused forward (`nvfp4_fused_forward=True`).
 
   Automatic `dy_norm` targets `672 / max(abs(dY))` and uses `1.0` for a zero
   maximum. On EP8 each rank publishes one FP32 maximum alongside its
@@ -1216,17 +1241,36 @@ requirements apply.
   zero. Each expert rank reads all eight values from symmetric memory, so
   automatic scaling needs no additional barrier or NCCL collective.
 
-  With a Python `float` for `w2_norm`, automatic `dgu_norm` is the effective
-  `dy_norm` clamped to `[2**-30, 2**30]`. With a tensor for `w2_norm`, it
-  uses `dy_norm * w2_norm / (672 * sqrt(H))` before clamping.
+  On the default unfused path (`nvfp4_fused_forward=False`), automatic `dgu_norm`
+  runs exact two-pass current scaling (`672 / max(abs(dGU))` computed in FP32
+  from SwiGLU backward and finalized on GPU with zero host sync before packing
+  BF16 `dGU` for FC1 dgrad and WGrad, while packing single-quantized FP32 `A`
+  directly for FC2 WGrad when `I % 256 == 0`). On EP8, exact `dgu_norm` is
+  computed rank-locally over each rank's local experts without requiring any
+  cross-rank barrier or collective (each rank unscales `dX` before returning it
+  to peers, and `dW1` is rank-local). On the experimental fused path
+  (`nvfp4_fused_forward=True`), automatic `dgu_norm` uses single-pass delayed
+  scaling when a per-layer `MoeEpNvfp4ScaleState` is supplied to
+  `training_backward()` (or `nvfp4_moe_ep_apply()`), recording the observed
+  layer-wide finite `max(abs(dGU))` in `scale_state.dgu_amax_history` and
+  updating `scale_state.dgu_norm_const` asynchronously on GPU
+  (`672 / (headroom * max)`), falling back on cold start to `dy_norm` (or
+  `dy_norm * w2_norm / (672 * sqrt(H))` for tensor `w2_norm`, scaled by
+  `sqrt(min(fc1_norm) / 672)` when `fc1_norm=None`) before clamping to
+  `[2**-30, 2**30]`.
   Automatic `x_wgrad_norm` and `a_wgrad_norm` use the
   recorded input norm and minimum FC1 norm respectively, each divided by
   four when `rht_wgrad=True`. Automatic scales are clamped to
   `[2**-30, 2**30]`. A fixed scale can still underflow on small gradients.
 
-  `stochastic_rounding=True` accepts integer `rng_seed` and `rng_offset` in
-  `[0, 2**31 - 1]`, and `rht_wgrad=True` applies the 16-point Random Hadamard
-  Transform (`rht_sign_mask`, default `0xB4D2`) on WGrad operands. Passing
+  `stochastic_rounding=True` accepts integer `rng_seed` in `[0, 2**31 - 1]` and
+  optional `rng_offset` (`None` by default, auto-advancing a GPU counter on each
+  call and CUDA Graph replay), and `rht_wgrad=True` applies the 16-point Random
+  Hadamard Transform (`rht_sign_mask`, default `0xB4D2`) on WGrad operands.
+  `dw1` and `dw2` (and `w1_main_grad`/`w2_main_grad` in `nvfp4_moe_ep_apply`)
+  accept either contiguous 3D FP32 tensors or per-expert `Sequence[Tensor]`
+  lists (zero-copy when backed by a contiguous slab, with staging fallback
+  otherwise). Passing
   `out=None` to NVFP4 `training_backward()` auto-allocates a fresh bundle via
   `op.alloc_training_backward_outputs(inline_wgrad=(dw1 is not None))` (a minimal
   `grad_activation`/`dprob` bundle when `dw1` and `dw2` are supplied, or the full

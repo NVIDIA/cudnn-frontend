@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import fields
 from weakref import finalize
 
@@ -22,6 +23,7 @@ from ._types import (
     MoeEpNvfp4BackwardWeights,
     MoeEpNvfp4ForwardWeights,
     MoeEpNvfp4FusedForwardWeights,
+    MoeEpNvfp4ScaleState,
     MoeEpNativeWeightStorageMode,
     MoeEpTrainingBackwardOutputs,
     MoeEpTrainingForwardOutputs,
@@ -108,6 +110,8 @@ class Nvfp4Training:
 
         self.compact_fc1_a = bool(self.path.nvfp4_fused_forward)
         self.recompute_fc1 = bool(self.path.recompute_fc1)
+        self.exact_dgu = (not self.compact_fc1_a) and (self.path.dgu_norm is None)
+        self.direct_pack_a = self.exact_dgu and (i % 256 == 0)
         fc1_a_rows = t * self.topology.ep_size if self.compact_fc1_a else p
         spec("fc1_a", (fc1_a_rows, h // 2), u8)
         spec("fc1_sfa", (fc1_a_rows, h // 16), sf)
@@ -196,7 +200,7 @@ class Nvfp4Training:
             self.window_ends = torch.zeros(e, dtype=torch.int32, device=device)
             self.slot_base = torch.zeros(1, dtype=torch.int64, device=device)
             self.repack_x_ptrs = torch.zeros(6, dtype=torch.int64, device=device)
-            self.repack_a_ptrs = None if self.recompute_fc1 else torch.zeros(6, dtype=torch.int64, device=device)
+            self.repack_a_ptrs = None if (self.recompute_fc1 or self.direct_pack_a) else torch.zeros(6, dtype=torch.int64, device=device)
             wgrad_rows = self.wgrad_slot_tiles * TILE
         else:
             self.window_ends_op = None
@@ -219,11 +223,22 @@ class Nvfp4Training:
             )
             for (m, n), norm in zip(((2 * i, h), (h, i)), wgrad_norms)
         ]
-        from ._nvfp4_pack import GatherSwizzleX, PackTile, RepackSaved, SwiGLUBackward, SwiGLUForward
+        from ._nvfp4_pack import GatherSwizzleX, PackTile, RepackSaved, SliceCopyBf16, SliceCopyF32, SwiGLUBackward, SwiGLUForward, UpdateDguScaleState
 
         self.rng_state = torch.zeros(2, dtype=torch.int32, device=device)
+        self._auto_rng_counter = torch.zeros(1, dtype=torch.int32, device=device)
+        self._dgu_amax = torch.zeros((1,), dtype=torch.uint32, device=device) if self.path.dgu_norm is None else None
+        self._dgu_amax_f32 = self._dgu_amax.view(torch.float32) if self._dgu_amax is not None else None
+        self._update_dgu_scale = UpdateDguScaleState() if (self.path.dgu_norm is None and self.compact_fc1_a) else None
+        self._w1_norm_slot = torch.ones((1,), dtype=torch.float32, device=device) if self.exact_dgu else None
+        self._exact_dgu = torch.empty((self.rows, 2 * i), dtype=torch.bfloat16, device=device) if self.exact_dgu else None
+        self._exact_dp = torch.empty((self.rows,), dtype=torch.float32, device=device) if self.exact_dgu else None
+        self.window_dp = torch.empty((self.window * TILE,), dtype=torch.float32, device=device) if self.exact_dgu else None
+        self.copy_exact_dp = SliceCopyF32(masked=self.bounded_groups) if self.exact_dgu else None
+        self.copy_exact_dgu = SliceCopyBf16(2 * i) if (self.exact_dgu and not self.bounded_groups) else None
+        self.window_exact_dgu = torch.empty((TILE, 2 * i), dtype=torch.bfloat16, device=device) if (self.exact_dgu and not self.bounded_groups) else None
+        self._seq_dw_scratch = None
         self.recomp_alpha = torch.ones(e, dtype=torch.float32, device=device)
-        self.recomp_fc1_norm = torch.ones(e, dtype=torch.float32, device=device)
         self.recomp_bounds = torch.zeros(2, dtype=torch.int64, device=device)
         self.repack_x = RepackSaved(
             h,
@@ -236,7 +251,7 @@ class Nvfp4Training:
         )
         self.repack_a = (
             None
-            if self.recompute_fc1
+            if (self.recompute_fc1 or self.direct_pack_a)
             else RepackSaved(
                 i,
                 1,
@@ -248,53 +263,68 @@ class Nvfp4Training:
             )
         )
         self.tile_recomp_gather = GatherSwizzleX(h, TILE, device, indirect_k=k if self.compact_fc1_a else 0) if self.recompute_fc1 else None
+        need_tile_pack_a = self.recompute_fc1 or (self.direct_pack_a and not self.bounded_groups)
         self.tile_recomp_pack_a = (
-            PackTile(i, torch.float32, True, True, rht=self.path.rht_wgrad, rht_sign_mask=self.path.rht_sign_mask) if self.recompute_fc1 else None
+            PackTile(i, torch.float32, True, False, rht=self.path.rht_wgrad, rht_sign_mask=self.path.rht_sign_mask) if need_tile_pack_a else None
         )
-        self.tile_recomp_a_tmp = (
-            (torch.empty((TILE, i // 2), dtype=torch.uint8, device=device), torch.empty((TILE, i // 16), dtype=torch.float8_e4m3fn, device=device))
-            if self.recompute_fc1
-            else None
-        )
-        # Preallocate scalar-fallback recompute scratch on the prepared plan so
+        # Preallocate scalar-fallback recompute/direct-A scratch on the prepared plan so
         # RouteConditions.while_true child graph capture performs zero dynamic allocations.
         self.tile_recomp_alpha_e = torch.empty((1,), dtype=torch.float32, device=device) if self.recompute_fc1 else None
-        self.tile_recomp_fc1_n_e = torch.empty((1,), dtype=torch.float32, device=device) if self.recompute_fc1 else None
         self.tile_recomp_pre = torch.empty((TILE, 2 * i), dtype=torch.float32, device=device) if self.recompute_fc1 else None
-        self.tile_recomp_valid = torch.empty((TILE, 1), dtype=torch.bool, device=device) if self.recompute_fc1 else None
-        self.tile_recomp_zero = torch.zeros((1,), dtype=torch.float32, device=device) if self.recompute_fc1 else None
-        self.tile_recomp_weighted = torch.empty((TILE, i), dtype=torch.float32, device=device) if self.recompute_fc1 else None
+        self.tile_recomp_valid = torch.empty((TILE, 1), dtype=torch.bool, device=device) if need_tile_pack_a else None
+        self.tile_recomp_zero = torch.zeros((1,), dtype=torch.float32, device=device) if need_tile_pack_a else None
+        self.tile_recomp_weighted = torch.empty((TILE, i), dtype=torch.float32, device=device) if need_tile_pack_a else None
         self.pack_x = PackTile(h, torch.bfloat16, False, False, forward=True)
         self.pack_a = PackTile(i, torch.float32, False, False, forward=True)
         self.activation_fwd = SwiGLUForward(i, self.path.gate_up_clamp, device)
-        self.activation_bwd = SwiGLUBackward(i, self.path.gate_up_clamp, device)
+        self.activation_bwd = SwiGLUBackward(
+            i,
+            self.path.gate_up_clamp,
+            device,
+            track_dgu_amax=self.path.dgu_norm is None,
+            indexed_out=self.exact_dgu,
+            out_bf16=self.exact_dgu,
+        )
         self.tile_starts = torch.arange(0, self.rows, TILE, device=device)
         self.tile_experts = torch.empty_like(self.tile_starts)
 
-        self.pack_feature = {
-            (dim, dt): PackTile(
-                dim,
-                dt,
-                False,
-                False,
-                stochastic_rounding=self.path.stochastic_rounding,
-                philox_key=0x27182818 if dt == torch.bfloat16 else 0x13579BDF,
-            )
-            for dim, dt in {(h, torch.bfloat16), (2 * i, torch.float32)}
-        }
-        self.pack_token = {
-            (dim, dt, deq): PackTile(
-                dim,
-                dt,
-                True,
-                deq,
-                stochastic_rounding=self.path.stochastic_rounding,
-                rht=self.path.rht_wgrad,
-                rht_sign_mask=self.path.rht_sign_mask,
-                philox_key=0x31415926 if dt == torch.bfloat16 else 0x2468ACE0,
-            )
-            for dim, dt, deq in {(h, torch.bfloat16, False), (2 * i, torch.float32, False)}
-        }
+        dgu_pack_dt = torch.bfloat16 if self.exact_dgu else torch.float32
+        self.pack_feature_dy = PackTile(
+            h,
+            torch.bfloat16,
+            False,
+            False,
+            stochastic_rounding=self.path.stochastic_rounding,
+            philox_key=0x27182818,
+        )
+        self.pack_feature_dgu = PackTile(
+            2 * i,
+            dgu_pack_dt,
+            False,
+            False,
+            stochastic_rounding=self.path.stochastic_rounding,
+            philox_key=0x13579BDF,
+        )
+        self.pack_token_dy = PackTile(
+            h,
+            torch.bfloat16,
+            True,
+            False,
+            stochastic_rounding=self.path.stochastic_rounding,
+            rht=self.path.rht_wgrad,
+            rht_sign_mask=self.path.rht_sign_mask,
+            philox_key=0x31415926,
+        )
+        self.pack_token_dgu = PackTile(
+            2 * i,
+            dgu_pack_dt,
+            True,
+            False,
+            stochastic_rounding=self.path.stochastic_rounding,
+            rht=self.path.rht_wgrad,
+            rht_sign_mask=self.path.rht_sign_mask,
+            philox_key=0x2468ACE0,
+        )
         self.norm_slots = {
             "x_wgrad": torch.tensor([init_x], dtype=torch.float32, device=device),
             "dgu": torch.tensor([init_dgu], dtype=torch.float32, device=device),
@@ -303,6 +333,9 @@ class Nvfp4Training:
         }
         self._auto_one = torch.ones((1,), dtype=torch.float32, device=device)
         self._auto_tmp = torch.empty((1,), dtype=torch.float32, device=device)
+        self._e_has_routes = torch.empty((e,), dtype=torch.bool, device=device)
+        self._e_fc1_norms = torch.empty((e,), dtype=torch.float32, device=device)
+        self._inf_f32 = torch.tensor(float("inf"), dtype=torch.float32, device=device)
         self._dgu_w2_denom = _AUTO_NORM_TARGET * (h**0.5)
         self.feature_scratch = {
             dim: (torch.empty((TILE, dim // 2), dtype=torch.uint8, device=device), torch.empty((TILE, dim // 16), dtype=torch.float8_e4m3fn, device=device))
@@ -372,7 +405,11 @@ class Nvfp4Training:
             shape, _, dtype, _ = self.requirements[name]
             rows = TILE * (self.window if name == "route_slots" else fallback)
             self.window_inputs[name] = torch.empty((rows, *shape[1:]), device=device, dtype=dtype)
-        win_output_names = ("fc1_b", "fc1_sfb", "fc2_b", "fc2_sfb", "fc2_a", "fc2_sfa") if self.recompute_fc1 else ("fc1_b", "fc1_sfb", "fc2_b", "fc2_sfb")
+        win_output_names = (
+            ("fc1_b", "fc1_sfb", "fc2_b", "fc2_sfb", "fc2_a", "fc2_sfa")
+            if (self.recompute_fc1 or self.direct_pack_a)
+            else ("fc1_b", "fc1_sfb", "fc2_b", "fc2_sfb")
+        )
         for name in win_output_names:
             shape, _, dtype, _ = self.requirements[name]
             self.window_outputs[name] = torch.empty((fallback, *shape[1:]), device=device, dtype=dtype)
@@ -567,6 +604,12 @@ class Nvfp4Training:
         self.grouped[1].run(dw2, None, None, self.tile_experts, self.window_ends, accumulate=accumulate, skip_a_bind=True)
         self.grouped[0].run(dw1, None, None, self.tile_experts, self.window_ends, accumulate=accumulate, skip_a_bind=True)
 
+    def _run_window_wgrad_fc1(self, dw1, *, accumulate: bool):
+        self.grouped[0].run(dw1, None, None, self.tile_experts, self.window_ends, accumulate=accumulate, skip_a_bind=True)
+
+    def _run_window_wgrad_fc2(self, dw2, *, accumulate: bool):
+        self.grouped[1].run(dw2, None, None, self.tile_experts, self.window_ends, accumulate=accumulate, skip_a_bind=True)
+
     def _bind_repack_ptrs(self, record, exec_out, write_public: bool):
         self.repack_x_ptrs[0].fill_(record.fc1_a.data_ptr())
         self.repack_x_ptrs[1].fill_(record.fc1_sfa.data_ptr())
@@ -597,6 +640,7 @@ class Nvfp4Training:
             self._retired_graphs.clear()
             self._inline_fallback_wgrad = None
             self._fixed_dw = None
+            self._seq_dw_scratch = None
             self._release_weight_stream()
             self._release_capture_stream()
             self.conditions.close()
@@ -604,6 +648,42 @@ class Nvfp4Training:
             if self.fused is not None:
                 self.fused.close()
                 self.fused = None
+
+    def _run_repack_window_x(self, cur, width: int, overlap: bool):
+        repack_stream = self.weight_stream if overlap else cur
+        if overlap:
+            repack_stream.wait_stream(cur)
+        with torch.cuda.stream(repack_stream):
+            self.repack_x.run_window(
+                self.repack_x_ptrs,
+                self.tile_experts,
+                self.norm_slots["x_wgrad"],
+                self.live_tiles,
+                self.slot_base,
+                width,
+                grouped_dst=self.grouped[0].b,
+                ends=self.window_ends,
+            )
+        return repack_stream
+
+    def _run_repack_window_a(self, cur, width: int, overlap: bool):
+        if self.recompute_fc1 or self.direct_pack_a:
+            return None
+        repack_stream = self.weight_stream if overlap else cur
+        if overlap:
+            repack_stream.wait_stream(cur)
+        with torch.cuda.stream(repack_stream):
+            self.repack_a.run_window(
+                self.repack_a_ptrs,
+                self.tile_experts,
+                self.norm_slots["a_wgrad"],
+                self.live_tiles,
+                self.slot_base,
+                width,
+                grouped_dst=self.grouped[1].b,
+                ends=self.window_ends,
+            )
+        return repack_stream
 
     def _run_repack_window(self, cur, width: int, overlap: bool):
         repack_stream = self.weight_stream if overlap else cur
@@ -620,7 +700,7 @@ class Nvfp4Training:
                 grouped_dst=self.grouped[0].b,
                 ends=self.window_ends,
             )
-            if not self.recompute_fc1:
+            if not self.recompute_fc1 and not self.direct_pack_a:
                 self.repack_a.run_window(
                     self.repack_a_ptrs,
                     self.tile_experts,
@@ -632,6 +712,161 @@ class Nvfp4Training:
                     ends=self.window_ends,
                 )
         return repack_stream
+
+    def _finalize_exact_dgu_norm(self) -> None:
+        positive = self._div_ok.view(1)
+        finite = self._div_pos.view(1)
+        torch.gt(self._dgu_amax_f32, 0.0, out=positive)
+        torch.le(self._dgu_amax_f32, 3.4028234663852886e38, out=finite)
+        positive.logical_and_(finite)
+        torch.where(positive, self._dgu_amax_f32, self._auto_one, out=self._auto_tmp)
+        self._auto_tmp.reciprocal_().mul_(_AUTO_NORM_TARGET).clamp_(_AUTO_NORM_MIN, _AUTO_NORM_MAX)
+        torch.where(positive, self._auto_tmp, self._auto_one, out=self.norm_slots["dgu"])
+        torch.mul(self.norm_slots["dgu"].reshape(()), self._w1_norm_slot.reshape(()), out=self.dgrad_divisors[0])
+        self._assert_positive_finite(self.dgrad_divisors[0], "NVFP4 w1_norm * dgu_norm must be finite positive FP32")
+        torch.mul(self.norm_slots["dgu"], self.norm_slots["x_wgrad"], out=self._auto_tmp)
+        torch.reciprocal(self._auto_tmp, out=self._auto_tmp)
+        self._assert_positive_finite(self._auto_tmp, "NVFP4 1 / (dgu_norm * x_wgrad_norm) must be finite positive FP32")
+        self.grouped[0].scale_a.copy_(self._auto_tmp.expand_as(self.grouped[0].scale_a))
+
+    def _live_windows_exact_dgu(
+        self,
+        banks,
+        overlap,
+        *,
+        dw1=None,
+        dw2=None,
+        run_wgrad=False,
+        accum_init=False,
+    ):
+        """Two-pass exact current scaling for dGU: Pass 1 computes BF16 dGU + exact amax (+ A pack); Pass 2 packs dGU + FC1 dgrad."""
+        record = MoeEpTrainingForwardOutputs(**self.window_inputs)
+        out = MoeEpTrainingBackwardOutputs(**self.window_outputs, grad_activation=self.buffers["grad_activation"])
+        # Pass 1: FC2 dgrad -> SwiGLU backward -> BF16 _exact_dgu + exact _dgu_amax + _exact_dp (+ single-quantized A).
+        self.run_base.zero_()
+        if self.windowed_wgrad:
+            first_w = self.window_widths[0]
+            torch.gt(self.live_tiles, first_w, out=self._has_tail)
+            torch.logical_not(self._has_tail, out=self._single_window)
+            with self.conditions.if_true(self._always_true):
+                cur = torch.cuda.current_stream()
+                self.window_ends_op.run(self.group_ends, self.bounds, 0, first_w, self.slot_base, self.window_ends)
+                repack_stream = self._run_repack_window_a(cur, first_w, overlap)
+                self.routes.fn(
+                    self.read_window.external,
+                    self.tile_experts,
+                    self.bounds,
+                    record.route_slots,
+                    self.window_experts,
+                    first_w,
+                    cuda.CUstream(cur.cuda_stream),
+                )
+                self.batches[first_w].run_pass1(self, record, self.dgrad_divisors, banks, overlap, self.window_experts, first_w)
+                if repack_stream is not None and overlap:
+                    cur.wait_stream(repack_stream)
+                self.run_base.add_(first_w)
+            if run_wgrad:
+                with self.conditions.if_true(self._has_tail):
+                    self._run_window_wgrad_fc2(dw2, accumulate=accum_init)
+        for n in self.window_widths:
+            self._update_window_predicate(n)
+            with self.conditions.while_true(self.more_tiles) as update_condition:
+                cur = torch.cuda.current_stream()
+                repack_stream = None
+                if self.windowed_wgrad:
+                    self.window_ends_op.run(self.group_ends, self.bounds, 0, n, self.slot_base, self.window_ends)
+                    repack_stream = self._run_repack_window_a(cur, n, overlap)
+                if self.bounded_groups:
+                    self.routes.fn(
+                        self.read_window.external,
+                        self.tile_experts,
+                        self.bounds,
+                        record.route_slots,
+                        self.window_experts,
+                        n,
+                        cuda.CUstream(cur.cuda_stream),
+                    )
+                else:
+                    self.read_window.copy(self.run_base, n, fields=1 if n in self.batches else None)
+                    torch.add(self.window_ids[:n], self.run_base, out=self.window_index[:n])
+                    torch.index_select(self.tile_experts, 0, self.window_index[:n], out=self.window_experts[:n])
+                if n in self.batches:
+                    self.batches[n].run_pass1(self, record, self.dgrad_divisors, banks, overlap, self.window_experts, n)
+                else:
+                    self._tile_run_pass1(record, out, self.dgrad_divisors, banks, overlap, n, self.window_experts)
+                    self.write_window.copy(self.run_base, n)
+                if repack_stream is not None and overlap:
+                    cur.wait_stream(repack_stream)
+                if self.windowed_wgrad and run_wgrad:
+                    self._run_window_wgrad_fc2(dw2, accumulate=True)
+                self.run_base.add_(n)
+                self._update_window_predicate(n)
+                update_condition()
+
+        # Finalize exact dgu_norm = 672 / max|dGU| on GPU (zero host sync, CUDA Graph safe).
+        self._finalize_exact_dgu_norm()
+
+        # Pass 2: pack BF16 _exact_dgu with exact dgu_norm -> FC1 dgrad -> publish dX and Pass-1 dp.
+        self.run_base.zero_()
+        if self.windowed_wgrad:
+            first_w = self.window_widths[0]
+            with self.conditions.if_true(self._always_true):
+                cur = torch.cuda.current_stream()
+                self.window_ends_op.run(self.group_ends, self.bounds, 0, first_w, self.slot_base, self.window_ends)
+                repack_stream = self._run_repack_window_x(cur, first_w, overlap)
+                self.routes.fn(
+                    self.read_window.external,
+                    self.tile_experts,
+                    self.bounds,
+                    record.route_slots,
+                    self.window_experts,
+                    first_w,
+                    cuda.CUstream(cur.cuda_stream),
+                )
+                self.copy_exact_dp.run(self._exact_dp, self.window_dp, self.bounds, first_w)
+                self.batches[first_w].run_pass2(self, record, self.dgrad_divisors, banks, overlap, self.window_experts, first_w)
+                if overlap:
+                    cur.wait_stream(repack_stream)
+                self.run_base.add_(first_w)
+            if run_wgrad:
+                with self.conditions.if_true(self._has_tail):
+                    self._run_window_wgrad_fc1(dw1, accumulate=accum_init)
+        for n in self.window_widths:
+            self._update_window_predicate(n)
+            with self.conditions.while_true(self.more_tiles) as update_condition:
+                cur = torch.cuda.current_stream()
+                repack_stream = None
+                if self.windowed_wgrad:
+                    self.window_ends_op.run(self.group_ends, self.bounds, 0, n, self.slot_base, self.window_ends)
+                    repack_stream = self._run_repack_window_x(cur, n, overlap)
+                if self.bounded_groups:
+                    self.routes.fn(
+                        self.read_window.external,
+                        self.tile_experts,
+                        self.bounds,
+                        record.route_slots,
+                        self.window_experts,
+                        n,
+                        cuda.CUstream(cur.cuda_stream),
+                    )
+                    self.copy_exact_dp.run(self._exact_dp, self.window_dp, self.bounds, n)
+                else:
+                    self.read_window.copy(self.run_base, n, fields=1)
+                    torch.add(self.window_ids[:n], self.run_base, out=self.window_index[:n])
+                    torch.index_select(self.tile_experts, 0, self.window_index[:n], out=self.window_experts[:n])
+                    self.copy_exact_dp.run(self._exact_dp, self.window_dp, self.run_base, n)
+                if n in self.batches:
+                    self.batches[n].run_pass2(self, record, self.dgrad_divisors, banks, overlap, self.window_experts, n)
+                else:
+                    self._tile_run_pass2(record, out, self.dgrad_divisors, banks, overlap, n, self.window_experts)
+                    self.write_window.copy(self.run_base, n, fields=2)
+                if repack_stream is not None and overlap:
+                    cur.wait_stream(repack_stream)
+                if self.windowed_wgrad and run_wgrad:
+                    self._run_window_wgrad_fc1(dw1, accumulate=True)
+                self.run_base.add_(n)
+                self._update_window_predicate(n)
+                update_condition()
 
     def _update_window_predicate(self, width):
         # Include a partial final group only when it has a live tile. Inline and deferred
@@ -653,6 +888,16 @@ class Nvfp4Training:
         run_wgrad=False,
         accum_init=False,
     ):
+        if self.exact_dgu:
+            self._live_windows_exact_dgu(
+                banks,
+                overlap,
+                dw1=dw1,
+                dw2=dw2,
+                run_wgrad=run_wgrad,
+                accum_init=accum_init,
+            )
+            return
         record = MoeEpTrainingForwardOutputs(**self.window_inputs)
         out = MoeEpTrainingBackwardOutputs(**self.window_outputs, grad_activation=self.buffers["grad_activation"])
         self.run_base.zero_()
@@ -916,40 +1161,118 @@ class Nvfp4Training:
         return dest[:count]
 
     @torch.no_grad()
-    def forward(self, x, ids, prob, weights, out):
+    def forward(self, x, ids, prob, weights, out, *, scale_state: MoeEpNvfp4ScaleState | None = None):
         count = self.validate_inputs(x, ids, prob)
         writable = self.validate_bundle(out, MoeEpTrainingForwardOutputs)
         weight_tensors = self.check_weight(weights, False)
-        validate_training_non_aliasing(dict(writable, x=x, ids=ids, prob=prob, **weight_tensors))
-        validate_readonly_against_outputs({name: getattr(weights, name) for name in _FORWARD_SCALES}, writable)
+        scale_tensors: dict[str, torch.Tensor] = {}
+        if scale_state is not None:
+            if not self.path.nvfp4_fused_forward:
+                raise ValueError(
+                    "scale_state is only used with experimental nvfp4_fused_forward=True delayed scaling; "
+                    "unfused NVFP4 training uses stateless exact current scaling"
+                )
+            if not isinstance(scale_state, MoeEpNvfp4ScaleState):
+                raise TypeError(f"scale_state must be a MoeEpNvfp4ScaleState or None, got {type(scale_state).__name__}")
+            if scale_state.experts_per_rank != self.topology.experts_per_rank or scale_state.device != self.device:
+                raise ValueError(
+                    f"scale_state expects {self.topology.experts_per_rank} local experts on {self.device}, "
+                    f"got {scale_state.experts_per_rank} on {scale_state.device}"
+                )
+            scale_tensors = {
+                "scale_state.amax_history": scale_state.amax_history,
+                "scale_state.fc1_norm_const": scale_state.fc1_norm_const,
+                "scale_state.cursor": scale_state.cursor,
+            }
+            if scale_state.dgu_amax_history is not None:
+                scale_tensors["scale_state.dgu_amax_history"] = scale_state.dgu_amax_history
+                scale_tensors["scale_state.dgu_norm_const"] = scale_state.dgu_norm_const
+                scale_tensors["scale_state.dgu_cursor"] = scale_state.dgu_cursor
+        validate_training_non_aliasing(dict(writable, x=x, ids=ids, prob=prob, **weight_tensors, **scale_tensors))
+        validate_readonly_against_outputs({name: getattr(weights, name) for name in _FORWARD_SCALES}, dict(writable, **scale_tensors))
         if self.fused is not None:
-            return self.fused.forward(self, x, ids, prob, weights, out)
+            return self.fused.forward(self, x, ids, prob, weights, out, scale_state=scale_state)
         ids = self.gather(ids, self.resolved.public_config.model.num_experts)
         slots, counts, ends = route_table(ids, self.topology.ep_rank * self.topology.experts_per_rank, self.topology.experts_per_rank, self.rows)
         out.route_slots.copy_(slots)
         out.valid_route_counts.copy_(counts)
         out.expert_offsets.copy_(ends)
-        out.activation_norms[:, 0].copy_(weights.input_norm.reshape(()))
-        out.activation_norms[:, 1].copy_(weights.fc1_norm_const)
         if self.grouped_forward is not None:
             return self.grouped_forward.run(self.exchange, x, prob, weights, out)
+        # Scalar fallback forward path (small/non-128-aligned H/I).
         x, prob = self.gather(x), self.gather(prob).flatten()
+        w_in_norm = weights.input_norm.resolve_neg().reshape(1)
+        w_fc1_norm = weights.fc1_norm_const.resolve_neg()
+        w_alpha1 = weights.fc31_alpha.resolve_neg()
+        w_alpha2 = weights.fc2_alpha.resolve_neg()
+        if self.path.input_norm is None:
+            if x.numel() > 0:
+                amax_x = x.abs().amax().to(torch.float32).reshape(1)
+                valid = (amax_x > 0.0) & (amax_x <= 3.4028234663852886e38)
+                safe = torch.where(valid, amax_x, torch.ones_like(amax_x))
+                input_norm = torch.where(valid, (_AUTO_NORM_TARGET / safe).clamp(_AUTO_NORM_MIN, _AUTO_NORM_MAX), torch.ones_like(amax_x))
+            else:
+                input_norm = torch.ones((1,), dtype=torch.float32, device=self.device)
+            alpha1 = (w_alpha1 * w_in_norm) / input_norm
+        elif self.path.input_norm == "weights":
+            input_norm = w_in_norm
+            alpha1 = w_alpha1
+        else:
+            input_norm = torch.full((1,), float(self.path.input_norm), dtype=torch.float32, device=self.device)
+            alpha1 = (w_alpha1 * w_in_norm) / input_norm
+        out.activation_norms[:, 0].copy_(input_norm.reshape(()))
+
         routes = x.new_empty((self.rows, self.h))
         fc1, fc2 = self.gemms[TILE, 2 * self.i, self.h], self.gemms[TILE, self.h, self.i]
         bank1, bank2 = fc1.bind_dgrad(weights.fc1), fc2.bind_dgrad(weights.fc2)
-        input_norm = weights.input_norm.resolve_neg()
-        for _, rows, e in self.tiles(ends):
-            slot = slots[rows]
-            ix = slot.clamp_min(0)
-            xt = torch.where(slot[:, None] >= 0, x[ix // self.k], 0)
-            xp = out.fc1_a[rows], out.fc1_sfa[rows]
-            self.pack_x.run(xt, input_norm, *xp)
-            pre = fc1.dgrad(xp, bank1, e) * weights.fc31_alpha.index_select(0, e)
-            out.fc1_preact[rows].copy_(pre)
-            weighted = self.activation_fwd.run(pre, torch.where(slot >= 0, prob[ix], 0.0))
-            ap = out.saved_a[rows], out.saved_sfa[rows]
-            self.pack_a.run(weighted, weights.fc1_norm_const.index_select(0, e), *ap)
-            routes[rows].copy_(fc2.dgrad(ap, bank2, e) * weights.fc2_alpha.index_select(0, e))
+        if self.path.fc1_norm is None:
+            # Pure two-pass current-scaling on A = SwiGLU(FC1(X)) * p.
+            a_amax = torch.zeros((self.topology.experts_per_rank,), dtype=torch.float32, device=self.device)
+            tile_list = list(self.tiles(ends))
+            for _, rows, e in tile_list:
+                slot = slots[rows]
+                ix = slot.clamp_min(0)
+                xt = torch.where(slot[:, None] >= 0, x[ix // self.k], 0)
+                xp = out.fc1_a[rows], out.fc1_sfa[rows]
+                self.pack_x.run(xt, input_norm, *xp)
+                pre = fc1.dgrad(xp, bank1, e) * alpha1.index_select(0, e)
+                out.fc1_preact[rows].copy_(pre)
+                weighted = self.activation_fwd.run(pre, torch.where(slot >= 0, prob[ix], 0.0))
+                finite_w = torch.where(torch.isfinite(weighted), weighted.abs(), torch.zeros_like(weighted))
+                tile_max = finite_w.amax().to(torch.float32).reshape(1)
+                a_amax.index_reduce_(0, e, tile_max, "amax", include_self=True)
+            valid_a = (a_amax > 0.0) & (a_amax <= 3.4028234663852886e38)
+            safe_a = torch.where(valid_a, a_amax, torch.ones_like(a_amax))
+            fc1_norm = torch.where(valid_a, (_AUTO_NORM_TARGET / safe_a).clamp(_AUTO_NORM_MIN, _AUTO_NORM_MAX), torch.ones_like(a_amax))
+            alpha2 = (w_alpha2 * w_fc1_norm) / fc1_norm
+            out.activation_norms[:, 1].copy_(fc1_norm)
+            for _, rows, e in tile_list:
+                slot = slots[rows]
+                ix = slot.clamp_min(0)
+                weighted = self.activation_fwd.run(out.fc1_preact[rows], torch.where(slot >= 0, prob[ix], 0.0))
+                ap = out.saved_a[rows], out.saved_sfa[rows]
+                self.pack_a.run(weighted, fc1_norm.index_select(0, e), *ap)
+                routes[rows].copy_(fc2.dgrad(ap, bank2, e) * alpha2.index_select(0, e))
+        else:
+            if self.path.fc1_norm == "weights":
+                fc1_norm = w_fc1_norm
+                alpha2 = w_alpha2
+            else:
+                fc1_norm = torch.full((self.topology.experts_per_rank,), float(self.path.fc1_norm), dtype=torch.float32, device=self.device)
+                alpha2 = (w_alpha2 * w_fc1_norm) / fc1_norm
+            out.activation_norms[:, 1].copy_(fc1_norm)
+            for _, rows, e in self.tiles(ends):
+                slot = slots[rows]
+                ix = slot.clamp_min(0)
+                xt = torch.where(slot[:, None] >= 0, x[ix // self.k], 0)
+                xp = out.fc1_a[rows], out.fc1_sfa[rows]
+                self.pack_x.run(xt, input_norm, *xp)
+                pre = fc1.dgrad(xp, bank1, e) * alpha1.index_select(0, e)
+                out.fc1_preact[rows].copy_(pre)
+                weighted = self.activation_fwd.run(pre, torch.where(slot >= 0, prob[ix], 0.0))
+                ap = out.saved_a[rows], out.saved_sfa[rows]
+                self.pack_a.run(weighted, fc1_norm.index_select(0, e), *ap)
+                routes[rows].copy_(fc2.dgrad(ap, bank2, e) * alpha2.index_select(0, e))
         return self.combine(routes, slots, out.output, count)
 
     def _bind_recomp_fc1(self, forward_weights, *, fixed_address: bool):
@@ -990,17 +1313,19 @@ class Nvfp4Training:
         *,
         accumulate_wgrad: bool = False,
         rng_seed: int = 0,
-        rng_offset: int = 0,
+        rng_offset: int | None = None,
         forward_weights=None,
+        scale_state: MoeEpNvfp4ScaleState | None = None,
     ):
         count = self.validate_inputs(dy, ids, prob)
         if (dw1 is None) != (dw2 is None):
             raise ValueError("supply both master gradient buffers")
         if accumulate_wgrad and dw1 is None:
             raise ValueError("accumulate_wgrad=True requires dw1 and dw2")
-        for rng_name, rng_val in (("rng_seed", rng_seed), ("rng_offset", rng_offset)):
-            if isinstance(rng_val, bool) or not isinstance(rng_val, int) or not (0 <= rng_val <= 0x7FFFFFFF):
-                raise ValueError(f"{rng_name} must be an integer in [0, 2**31 - 1]; got {rng_val!r}")
+        if isinstance(rng_seed, bool) or not isinstance(rng_seed, int) or not (0 <= rng_seed <= 0x7FFFFFFF):
+            raise ValueError(f"rng_seed must be an integer in [0, 2**31 - 1]; got {rng_seed!r}")
+        if rng_offset is not None and (isinstance(rng_offset, bool) or not isinstance(rng_offset, int) or not (0 <= rng_offset <= 0x7FFFFFFF)):
+            raise ValueError(f"rng_offset must be an integer in [0, 2**31 - 1] or None; got {rng_offset!r}")
         saved = self.validate_bundle(record, MoeEpTrainingForwardOutputs, retained=True)
         if out is None:
             out_targets = {}
@@ -1018,22 +1343,49 @@ class Nvfp4Training:
         divisor2 = None if (w2_norm_t or self.path.dy_norm is None) else positive_fp32(self.path.dy_norm * weights.w2_norm, "FC2 dgrad divisor")
         if self.recompute_fc1 and forward_weights is None:
             raise ValueError("recompute_fc1=True requires forward_weights to be passed to training_backward")
+        scale_targets: dict[str, torch.Tensor] = {}
+        if scale_state is not None:
+            if not self.path.nvfp4_fused_forward:
+                raise ValueError(
+                    "scale_state is only used with experimental nvfp4_fused_forward=True delayed scaling; "
+                    "unfused NVFP4 training uses stateless exact current scaling"
+                )
+            if not isinstance(scale_state, MoeEpNvfp4ScaleState):
+                raise TypeError(f"scale_state must be a MoeEpNvfp4ScaleState or None, got {type(scale_state).__name__}")
+            if scale_state.experts_per_rank != self.topology.experts_per_rank or scale_state.device != self.device:
+                raise ValueError(
+                    f"scale_state expects {self.topology.experts_per_rank} local experts on {self.device}, "
+                    f"got {scale_state.experts_per_rank} on {scale_state.device}"
+                )
+            scale_targets = {
+                "scale_state.amax_history": scale_state.amax_history,
+                "scale_state.fc1_norm_const": scale_state.fc1_norm_const,
+                "scale_state.cursor": scale_state.cursor,
+            }
+            if scale_state.dgu_amax_history is not None:
+                scale_targets["scale_state.dgu_amax_history"] = scale_state.dgu_amax_history
+                scale_targets["scale_state.dgu_norm_const"] = scale_state.dgu_norm_const
+                scale_targets["scale_state.dgu_cursor"] = scale_state.dgu_cursor
+        seq_scatter = None
         if dw1 is not None:
-            self.check_gradients(dw1, dw2)
-            out_targets["dw1"] = dw1
-            out_targets["dw2"] = dw2
-        validate_training_non_aliasing(out_targets)
+            dw1_3d, dw2_3d, dw_named, seq_scatter = self._prepare_gradients(dw1, dw2)
+            out_targets.update(dw_named)
+            dw1, dw2 = dw1_3d, dw2_3d
+        all_writable = dict(out_targets, **scale_targets)
+        validate_training_non_aliasing(all_writable)
         validate_training_non_aliasing(saved)
         # Read-only inputs (including dy aliasing saved record.output, e.g. y.backward(y.detach()))
         # may overlap each other, but must never overlap any writable backward output or wgrad target.
         readonly_inputs = dict(saved, dy=dy, ids=ids, prob=prob, **weight_tensors)
-        validate_readonly_against_outputs(readonly_inputs, out_targets)
+        validate_readonly_against_outputs(readonly_inputs, all_writable)
         if self.recompute_fc1:
             fw_tensors = self.check_weight(forward_weights, False)
-            validate_readonly_against_outputs(dict(fw_tensors, fc31_alpha=forward_weights.fc31_alpha), out_targets)
+            validate_readonly_against_outputs(dict(fw_tensors, fc31_alpha=forward_weights.fc31_alpha, input_norm=forward_weights.input_norm), all_writable)
         if dw1 is not None and accumulate_wgrad:
             for g_op in self.grouped:
                 g_op.prepare_accumulate()
+        if seq_scatter is not None and accumulate_wgrad:
+            self._gather_seq_gradients(seq_scatter, dw1, dw2)
         # Fresh buffers cannot overlap live inputs. Reject all caller-owned
         # aliases and capture warmup guards before allocating even the minimal inline bundle.
         if out is None:
@@ -1043,7 +1395,11 @@ class Nvfp4Training:
             torch._assert_async(self.more_tiles, "NVFP4 expert offsets exceed retained record capacity")
         if self.path.stochastic_rounding:
             self.rng_state[0].fill_(rng_seed)
-            self.rng_state[1].fill_(rng_offset)
+            if rng_offset is None:
+                self._auto_rng_counter.add_(1).bitwise_and_(0x7FFFFFFF)
+                self.rng_state[1:2].copy_(self._auto_rng_counter)
+            else:
+                self.rng_state[1].fill_(rng_offset)
         main = torch.cuda.current_stream()
         worker = self.weight_stream if overlap else main
         exchange = self.exchange
@@ -1118,8 +1474,11 @@ class Nvfp4Training:
         fc1_interleaved = False
         if self.recompute_fc1:
             fc1_fwd_bank, fc1_fwd_sf, fc31_alpha, fc1_interleaved = self._bind_recomp_fc1(forward_weights, fixed_address=use_fixed_weights)
-            self.recomp_alpha.copy_(fc31_alpha)
-            self.recomp_fc1_norm.copy_(record.activation_norms[:, 1])
+            if self.path.input_norm == "weights":
+                self.recomp_alpha.copy_(fc31_alpha)
+            else:
+                torch.mul(fc31_alpha, forward_weights.input_norm.resolve_neg().reshape(1), out=self.recomp_alpha)
+                self.recomp_alpha.div_(record.activation_norms[0:1, 0])
             self.recomp_x_ptrs[0].fill_(record.fc1_a.data_ptr())
             self.recomp_x_ptrs[1].fill_(record.fc1_sfa.data_ptr())
         # Prepare/lookup eager graphs BEFORE exchange.begin() so any first-time
@@ -1178,7 +1537,9 @@ class Nvfp4Training:
                 eager_wgrad_entry = self._capture_eager_wgrad_graph(wgrad_mode, graph_dw1, graph_dw2)
         exchange.begin(dy, prob, overlap)
         if self._has_auto_norms:
-            self._update_auto_backward_norms(record, weights)
+            self._update_auto_backward_norms(record, weights, scale_state=scale_state)
+        if self._dgu_amax is not None:
+            self._dgu_amax.zero_()
         torch.searchsorted(record.expert_offsets, self.tile_starts, right=True, out=self.tile_experts)
         torch.div(record.expert_offsets[-1], TILE, rounding_mode="floor", out=self.live_tiles)
         self.group_ends.copy_(record.expert_offsets)
@@ -1217,7 +1578,7 @@ class Nvfp4Training:
                     ends=self.group_ends,
                     write_public=write_public_wgrad,
                 )
-                if not self.recompute_fc1:
+                if not self.recompute_fc1 and not self.direct_pack_a:
                     self.repack_a.run(
                         record.saved_a,
                         record.saved_sfa,
@@ -1234,7 +1595,13 @@ class Nvfp4Training:
                     )
         self.read_window.bind(record)
         self.write_window.bind(exec_out)
-        if w1_norm_t or self.path.dgu_norm is None:
+        if self.exact_dgu:
+            if w1_norm_t:
+                self._w1_norm_slot.copy_(weights.w1_norm.reshape(1))
+            else:
+                self._w1_norm_slot.fill_(weights.w1_norm)
+            self._assert_positive_finite(self._w1_norm_slot, "NVFP4 w1_norm must be finite positive FP32")
+        elif w1_norm_t or self.path.dgu_norm is None:
             if w1_norm_t:
                 torch.mul(weights.w1_norm.reshape(()), self.norm_slots["dgu"].reshape(()), out=self.dgrad_divisors[0])
             else:
@@ -1269,6 +1636,8 @@ class Nvfp4Training:
             eager_main_graph, eager_main_done = eager_main_entry
             eager_main_graph.replay()
             eager_main_done.record(main)
+        if self._update_dgu_scale is not None and scale_state is not None and scale_state.dgu_amax_history is not None:
+            self._update_dgu_scale.run(self._dgu_amax, scale_state, cuda.CUstream(main.cuda_stream))
         exchange.reader = exchange.writer = main
         if dw1 is not None:
             worker.wait_stream(main)
@@ -1289,7 +1658,7 @@ class Nvfp4Training:
                             graph_dw2.record_stream(worker)
                         eager_wgrad_done.record(worker)
                 else:
-                    if self.recompute_fc1 and not self.fused_recomp_grouped:
+                    if (self.recompute_fc1 and not self.fused_recomp_grouped) or (self.direct_pack_a and not self.fused_grouped_out):
                         self.grouped[1].b.bind(exec_out.fc2_a, exec_out.fc2_sfa, self.tile_experts, self.group_ends)
                     self._grouped_wgrad(
                         exec_out.fc1_b,
@@ -1306,6 +1675,8 @@ class Nvfp4Training:
         grad_x, grad_p = out.grad_activation[:count], out.dprob[:count]
         if dw1 is not None:
             main.wait_event(self.weight_join)
+            if seq_scatter is not None:
+                self._scatter_seq_gradients(seq_scatter, dw1, dw2)
         elif not self.windowed_wgrad:
             main.wait_stream(worker)
         if inline_only:
@@ -1358,11 +1729,11 @@ class Nvfp4Training:
             e = experts[tile : tile + 1]
             slot = record.route_slots[rows]
             yt, pt = exchange.take(tile)
-            self.pack_token[self.h, yt.dtype, False].run(
+            self.pack_token_dy.run(
                 yt, self.norm_slots["dy"], out.fc2_b[tile], out.fc2_sfb[tile], rng_state=self.rng_state, tile_base=self.run_base, tile_offset=tile
             )
             dy_pack = self.feature_scratch[self.h]
-            self.pack_feature[self.h, yt.dtype].run(yt, self.norm_slots["dy"], *dy_pack, rng_state=self.rng_state, tile_base=self.run_base, tile_offset=tile)
+            self.pack_feature_dy.run(yt, self.norm_slots["dy"], *dy_pack, rng_state=self.rng_state, tile_base=self.run_base, tile_offset=tile)
             dgrad2 = self.gemms[TILE, self.i, self.h]
             da = dgrad2.dgrad(dy_pack, banks[1], e, ready=exchange.mma_ready[tile])
             # Release the preceding tile alongside this tile's FC2 MMA. The MMA
@@ -1398,23 +1769,12 @@ class Nvfp4Training:
                 weighted = self.activation_fwd.run(self.tile_recomp_pre, pt)
                 torch.ge(slot.unsqueeze(1), 0, out=self.tile_recomp_valid)
                 torch.where(self.tile_recomp_valid, weighted, self.tile_recomp_zero, out=self.tile_recomp_weighted)
-                torch.index_select(self.recomp_fc1_norm, 0, e, out=self.tile_recomp_fc1_n_e)
-                self.pack_a.run(self.tile_recomp_weighted, self.tile_recomp_fc1_n_e, *self.tile_recomp_a_tmp)
-                self.tile_recomp_pack_a.run(
-                    self.tile_recomp_a_tmp[0],
-                    self.norm_slots["a_wgrad"],
-                    out.fc2_a[tile],
-                    out.fc2_sfa[tile],
-                    source_sf=self.tile_recomp_a_tmp[1],
-                    source_norm=self.tile_recomp_fc1_n_e,
-                )
-                dgu = self.activation_bwd.run(self.tile_recomp_pre, da, pt, self.dp[dest, 0], slot)
+                self.tile_recomp_pack_a.run(self.tile_recomp_weighted, self.norm_slots["a_wgrad"], out.fc2_a[tile], out.fc2_sfa[tile])
+                dgu = self.activation_bwd.run(self.tile_recomp_pre, da, pt, self.dp[dest, 0], slot, dgu_amax_out=self._dgu_amax)
             else:
-                dgu = self.activation_bwd.run(record.fc1_preact[rows], da, pt, self.dp[dest, 0], slot)
+                dgu = self.activation_bwd.run(record.fc1_preact[rows], da, pt, self.dp[dest, 0], slot, dgu_amax_out=self._dgu_amax)
             gu_pack = self.feature_scratch[2 * self.i]
-            self.pack_feature[2 * self.i, dgu.dtype].run(
-                dgu, self.norm_slots["dgu"], *gu_pack, rng_state=self.rng_state, tile_base=self.run_base, tile_offset=tile
-            )
+            self.pack_feature_dgu.run(dgu, self.norm_slots["dgu"], *gu_pack, rng_state=self.rng_state, tile_base=self.run_base, tile_offset=tile)
             dgrad1 = self.gemms[TILE, self.h, 2 * self.i]
             block = dgrad1.dgrad(gu_pack, banks[0], e)
             torch.div(block, divisors[0], out=self.dx[dest])
@@ -1423,7 +1783,7 @@ class Nvfp4Training:
                 pending_return = result
             else:
                 exchange.send(*result)
-            self.pack_token[2 * self.i, dgu.dtype, False].run(
+            self.pack_token_dgu.run(
                 dgu, self.norm_slots["dgu"], out.fc1_b[tile], out.fc1_sfb[tile], rng_state=self.rng_state, tile_base=self.run_base, tile_offset=tile
             )
             exchange.events[1][tile].record(main)
@@ -1432,6 +1792,93 @@ class Nvfp4Training:
         exchange.writer = main
         exchange.reader = main
 
+    def _tile_run_pass1(self, record, out, divisors, banks, overlap, n, experts):
+        main = torch.cuda.current_stream()
+        exchange = self.exchange
+        exchange.reader = exchange.get_stream if overlap else main
+        exchange.reader.wait_stream(main)
+        exchange.prefetch(0, record.route_slots[:TILE])
+        for tile in range(n):
+            rows = slice(tile * TILE, (tile + 1) * TILE)
+            e = experts[tile : tile + 1]
+            slot = record.route_slots[rows]
+            yt, pt = exchange.take(tile)
+            self.pack_token_dy.run(
+                yt, self.norm_slots["dy"], out.fc2_b[tile], out.fc2_sfb[tile], rng_state=self.rng_state, tile_base=self.run_base, tile_offset=tile
+            )
+            dy_pack = self.feature_scratch[self.h]
+            self.pack_feature_dy.run(yt, self.norm_slots["dy"], *dy_pack, rng_state=self.rng_state, tile_base=self.run_base, tile_offset=tile)
+            dgrad2 = self.gemms[TILE, self.i, self.h]
+            da = dgrad2.dgrad(dy_pack, banks[1], e, ready=exchange.mma_ready[tile])
+            if tile + 1 < n:
+                exchange.prefetch(tile + 1, record.route_slots[rows.stop : rows.stop + TILE])
+            da.div_(divisors[1])
+            pre_tile = record.fc1_preact[rows]
+            if self.direct_pack_a:
+                weighted = self.activation_fwd.run(pre_tile, pt)
+                torch.ge(slot.unsqueeze(1), 0, out=self.tile_recomp_valid)
+                torch.where(self.tile_recomp_valid, weighted, self.tile_recomp_zero, out=self.tile_recomp_weighted)
+                self.tile_recomp_pack_a.run(self.tile_recomp_weighted, self.norm_slots["a_wgrad"], out.fc2_a[tile], out.fc2_sfa[tile])
+            self.activation_bwd.run(
+                pre_tile,
+                da,
+                pt,
+                self._exact_dp,
+                slot,
+                base=self.run_base,
+                offset=tile,
+                dgu_amax_out=self._dgu_amax,
+                dgu_out=self._exact_dgu,
+            )
+            exchange.events[1][tile].record(main)
+        main.wait_stream(exchange.reader)
+        exchange.reader = main
+
+    def _tile_run_pass2(self, record, out, divisors, banks, overlap, n, experts):
+        main = torch.cuda.current_stream()
+        exchange = self.exchange
+        exchange.writer = exchange.put_stream if overlap else main
+        exchange.writer.wait_stream(main)
+        pending_return = None
+        for tile in range(n):
+            rows = slice(tile * TILE, (tile + 1) * TILE)
+            e = experts[tile : tile + 1]
+            slot = record.route_slots[rows]
+            self.copy_exact_dgu.run(self._exact_dgu, self.window_exact_dgu, self.run_base, tile, 1)
+            gu_pack = self.feature_scratch[2 * self.i]
+            self.pack_feature_dgu.run(
+                self.window_exact_dgu,
+                self.norm_slots["dgu"],
+                *gu_pack,
+                rng_state=self.rng_state,
+                tile_base=self.run_base,
+                tile_offset=tile,
+            )
+            dgrad1 = self.gemms[TILE, self.h, 2 * self.i]
+            block = dgrad1.dgrad(gu_pack, banks[0], e, ready=exchange.mma_ready[tile])
+            if pending_return is not None:
+                exchange.send(*pending_return, ready=exchange.mma_ready[tile])
+            if tile >= 2:
+                main.wait_event(exchange.sent[tile - 2])
+            dest = slice(tile % 2 * TILE, (tile % 2 + 1) * TILE)
+            torch.div(block, divisors[0], out=self.dx[dest])
+            result = (tile, slot, self.dx[dest], self.window_dp[rows], out.grad_activation)
+            if overlap and tile + 1 < n:
+                pending_return = result
+            else:
+                exchange.send(*result)
+            self.pack_token_dgu.run(
+                self.window_exact_dgu,
+                self.norm_slots["dgu"],
+                out.fc1_b[tile],
+                out.fc1_sfb[tile],
+                rng_state=self.rng_state,
+                tile_base=self.run_base,
+                tile_offset=tile,
+            )
+        main.wait_stream(exchange.writer)
+        exchange.writer = main
+
     def _assert_positive_finite(self, value: torch.Tensor, message: str) -> None:
         v = value.reshape(())
         torch.gt(v, 0.0, out=self._div_ok)
@@ -1439,8 +1886,8 @@ class Nvfp4Training:
         self._div_ok.logical_and_(self._div_pos)
         torch._assert_async(self._div_ok, message)
 
-    def _update_wgrad_scale_a(self, x_norm, dgu_norm, a_norm, dy_norm) -> None:
-        if self.path.dgu_norm is None or self.path.x_wgrad_norm is None:
+    def _update_wgrad_scale_a(self, x_norm, dgu_norm, a_norm, dy_norm, *, skip_fc1: bool = False) -> None:
+        if (not skip_fc1) and (self.path.dgu_norm is None or self.path.x_wgrad_norm is None):
             torch.mul(dgu_norm.reshape(1), x_norm.reshape(1), out=self._auto_tmp)
             torch.reciprocal(self._auto_tmp, out=self._auto_tmp)
             self._assert_positive_finite(self._auto_tmp, "NVFP4 1 / (dgu_norm * x_wgrad_norm) must be finite positive FP32")
@@ -1451,7 +1898,7 @@ class Nvfp4Training:
             self._assert_positive_finite(self._auto_tmp, "NVFP4 1 / (dy_norm * a_wgrad_norm) must be finite positive FP32")
             self.grouped[1].scale_a.copy_(self._auto_tmp.expand_as(self.grouped[1].scale_a))
 
-    def _update_auto_backward_norms(self, record, weights) -> None:
+    def _update_auto_backward_norms(self, record, weights, *, scale_state: MoeEpNvfp4ScaleState | None = None) -> None:
         rht_factor = 0.25 if self.path.rht_wgrad else 1.0
         if self.path.dy_norm is None:
             amax = self.exchange.dy_amax
@@ -1463,22 +1910,45 @@ class Nvfp4Training:
         if self.path.x_wgrad_norm is None:
             torch.mul(record.activation_norms[0:1, 0], rht_factor, out=self.norm_slots["x_wgrad"])
             self.norm_slots["x_wgrad"].clamp_(_AUTO_NORM_MIN, _AUTO_NORM_MAX)
+        need_active_fc1_min = (self.path.a_wgrad_norm is None) or (self.path.dgu_norm is None and not self.exact_dgu and self.path.fc1_norm is None)
+        if need_active_fc1_min:
+            # Exclude cold (0-token) experts whose activation_norms[:, 1] defaulted to 1.0
+            # so a single idle expert never collapses a_wgrad_norm (or cold-start dgu_norm) to 1.0.
+            torch.gt(record.valid_route_counts, 0, out=self._e_has_routes)
+            torch.where(self._e_has_routes, record.activation_norms[:, 1], self._inf_f32, out=self._e_fc1_norms)
+            torch.amin(self._e_fc1_norms, dim=0, keepdim=True, out=self._auto_tmp)
+            torch.le(self._auto_tmp, 3.4028234663852886e38, out=self._div_ok.view(1))
+            torch.where(self._div_ok.view(1), self._auto_tmp, self._auto_one, out=self._auto_tmp)
         if self.path.a_wgrad_norm is None:
-            torch.amin(record.activation_norms[:, 1], dim=0, keepdim=True, out=self._auto_tmp)
             torch.mul(self._auto_tmp, rht_factor, out=self.norm_slots["a_wgrad"])
             self.norm_slots["a_wgrad"].clamp_(_AUTO_NORM_MIN, _AUTO_NORM_MAX)
-        if self.path.dgu_norm is None:
+        if self.path.dgu_norm is None and not self.exact_dgu:
+            if self.path.fc1_norm is None:
+                # Save active-expert min(fc1_norm) before self._auto_tmp is reused for w2_norm scaling.
+                torch.div(self._auto_tmp, _AUTO_NORM_TARGET, out=self._e_fc1_norms[:1])
+                self._e_fc1_norms[:1].sqrt_()
             if isinstance(weights.w2_norm, torch.Tensor):
                 torch.mul(self.norm_slots["dy"], weights.w2_norm.reshape(1), out=self._auto_tmp)
                 torch.div(self._auto_tmp, self._dgu_w2_denom, out=self.norm_slots["dgu"])
             else:
                 self.norm_slots["dgu"].copy_(self.norm_slots["dy"])
+            if self.path.fc1_norm is None:
+                # dGU = dA * (p * g) scales linearly with |g| ~ sqrt(amax(A)) ~ sqrt(672 / fc1_norm).
+                self.norm_slots["dgu"].mul_(self._e_fc1_norms[:1])
             self.norm_slots["dgu"].clamp_(_AUTO_NORM_MIN, _AUTO_NORM_MAX)
+            if scale_state is not None and scale_state.dgu_norm_const is not None:
+                has_hist = self._div_ok.view(1)
+                torch.gt(scale_state.dgu_norm_const, 0.0, out=has_hist)
+                torch.le(scale_state.dgu_norm_const, 3.4028234663852886e38, out=self._div_pos.view(1))
+                has_hist.logical_and_(self._div_pos.view(1))
+                torch.clamp(scale_state.dgu_norm_const, _AUTO_NORM_MIN, _AUTO_NORM_MAX, out=self._auto_tmp)
+                torch.where(has_hist, self._auto_tmp, self.norm_slots["dgu"], out=self.norm_slots["dgu"])
         self._update_wgrad_scale_a(
             self.norm_slots["x_wgrad"],
             self.norm_slots["dgu"],
             self.norm_slots["a_wgrad"],
             self.norm_slots["dy"],
+            skip_fc1=self.exact_dgu,
         )
 
     def validate_wgrad_operands(self, bundle) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
@@ -1536,13 +2006,15 @@ class Nvfp4Training:
     @torch.no_grad()
     def wgrad(self, bundle, dw1, dw2, *, accumulate: bool = False):
         tensors, norm_tensors = self.validate_wgrad_operands(bundle)
-        self.check_gradients(dw1, dw2)
-        validate_training_non_aliasing(dict(tensors, dw1=dw1, dw2=dw2))
+        dw1, dw2, dw_named, seq_scatter = self._prepare_gradients(dw1, dw2)
+        validate_training_non_aliasing(dict(tensors, **dw_named))
         if norm_tensors:
-            validate_readonly_against_outputs(norm_tensors, {"dw1": dw1, "dw2": dw2})
+            validate_readonly_against_outputs(norm_tensors, dw_named)
         if accumulate or self.windowed_wgrad:
             for g_op in self.grouped:
                 g_op.prepare_accumulate()
+        if seq_scatter is not None and accumulate:
+            self._gather_seq_gradients(seq_scatter, dw1, dw2)
         if norm_tensors:
             for name, t in norm_tensors.items():
                 self._assert_positive_finite(t, f"NVFP4 {name} must be finite positive FP32")
@@ -1557,6 +2029,8 @@ class Nvfp4Training:
         if not self.windowed_wgrad:
             self._bind_saved_wgrad(bundle.expert_offsets, bundle.fc1_a, bundle.fc1_sfa, bundle.fc2_a, bundle.fc2_sfa)
             self._grouped_wgrad(bundle.fc1_b, bundle.fc1_sfb, bundle.fc2_b, bundle.fc2_sfb, dw1, dw2, accumulate=accumulate)
+            if seq_scatter is not None:
+                self._scatter_seq_gradients(seq_scatter, dw1, dw2)
             return
         self.group_ends.copy_(bundle.expert_offsets)
         torch.div(bundle.expert_offsets[-1], TILE, rounding_mode="floor", out=self.live_tiles)
@@ -1578,6 +2052,8 @@ class Nvfp4Training:
                 dw1.copy_(graph_dw1)
                 dw2.copy_(graph_dw2)
             done_event.record(torch.cuda.current_stream())
+        if seq_scatter is not None:
+            self._scatter_seq_gradients(seq_scatter, dw1, dw2)
 
     def _bind_saved_wgrad(self, ends, x, sx, a, sa):
         # X/A depend only on this microbatch's forward record. Prepare the
@@ -1590,14 +2066,93 @@ class Nvfp4Training:
         self.grouped[1].run(dw2, y, sy, self.tile_experts, self.group_ends, accumulate=accumulate, skip_a_bind=skip_a_bind)
         self.grouped[0].run(dw1, gu, sgu, self.tile_experts, self.group_ends, accumulate=accumulate, skip_a_bind=skip_a_bind)
 
-    def check_gradients(self, dw1, dw2):
+    def _get_seq_dw_scratch(self):
+        if self._seq_dw_scratch is None:
+            e = self.topology.experts_per_rank
+            with torch.inference_mode(False):
+                self._seq_dw_scratch = (
+                    torch.empty((e, 2 * self.i, self.h), dtype=torch.float32, device=self.device),
+                    torch.empty((e, self.h, self.i), dtype=torch.float32, device=self.device),
+                )
+        return self._seq_dw_scratch
+
+    @staticmethod
+    def _gather_seq_gradients(seq_scatter, dw1_3d, dw2_3d):
+        s1, s2 = seq_scatter
+        if s1 is not None:
+            for idx, t in enumerate(s1):
+                dw1_3d[idx].copy_(t)
+        if s2 is not None:
+            for idx, t in enumerate(s2):
+                dw2_3d[idx].copy_(t)
+
+    @staticmethod
+    def _scatter_seq_gradients(seq_scatter, dw1_3d, dw2_3d):
+        s1, s2 = seq_scatter
+        if s1 is not None:
+            for idx, t in enumerate(s1):
+                t.copy_(dw1_3d[idx])
+        if s2 is not None:
+            for idx, t in enumerate(s2):
+                t.copy_(dw2_3d[idx])
+
+    def _prepare_gradients(self, dw1, dw2):
         e = self.topology.experts_per_rank
-        for name, weight, shape in (("dw1", dw1, (e, 2 * self.i, self.h)), ("dw2", dw2, (e, self.h, self.i))):
-            if not isinstance(weight, torch.Tensor):
-                raise TypeError(f"{name} must be a torch.Tensor, got {type(weight).__name__}")
-            if weight.shape != shape or weight.dtype != torch.float32 or weight.device != self.device or not weight.is_contiguous():
-                raise ValueError(f"expected contiguous FP32 weight gradient of shape {shape} on {self.device}")
-            if weight.is_neg():
-                raise ValueError("NVFP4 weight gradient buffers must not be lazy-negative views")
-            if weight.data_ptr() % 16:
-                raise ValueError("NVFP4 weight gradient buffers must be 16-byte aligned")
+        resolved = []
+        named: dict[str, torch.Tensor] = {}
+        scatter: list[tuple[torch.Tensor, ...] | None] = [None, None]
+        for slot_idx, (name, grad, shape) in enumerate((("dw1", dw1, (e, 2 * self.i, self.h)), ("dw2", dw2, (e, self.h, self.i)))):
+            if isinstance(grad, torch.Tensor):
+                if grad.shape != shape or grad.dtype != torch.float32 or grad.device != self.device or not grad.is_contiguous():
+                    raise ValueError(f"expected contiguous FP32 weight gradient of shape {shape} on {self.device}")
+                if grad.is_neg():
+                    raise ValueError("NVFP4 weight gradient buffers must not be lazy-negative views")
+                if grad.data_ptr() % 16:
+                    raise ValueError("NVFP4 weight gradient buffers must be 16-byte aligned")
+                resolved.append(grad)
+                named[name] = grad
+                continue
+            if not isinstance(grad, Sequence) or isinstance(grad, (str, bytes)):
+                raise TypeError(f"{name} must be a torch.Tensor or Sequence[torch.Tensor], got {type(grad).__name__}")
+            seq = tuple(grad)
+            if len(seq) != e:
+                raise ValueError(f"{name} sequence must contain {e} expert tensors, got {len(seq)}")
+            rows, cols = shape[1], shape[2]
+            for idx, t in enumerate(seq):
+                if not isinstance(t, torch.Tensor):
+                    raise TypeError(f"{name}[{idx}] must be a torch.Tensor, got {type(t).__name__}")
+                if tuple(t.shape) != (rows, cols) or t.dtype != torch.float32 or t.device != self.device or not t.is_contiguous():
+                    raise ValueError(f"{name}[{idx}] must be a contiguous FP32 tensor of shape {(rows, cols)} on {self.device}")
+                if t.is_neg():
+                    raise ValueError("NVFP4 weight gradient buffers must not be lazy-negative views")
+                if t.data_ptr() % 16:
+                    raise ValueError("NVFP4 weight gradient buffers must be 16-byte aligned")
+                named[f"{name}[{idx}]"] = t
+            stride_elems = rows * cols
+            stride_bytes = stride_elems * 4
+            base_ptr = seq[0].data_ptr()
+            base_storage_ptr = seq[0].untyped_storage().data_ptr()
+            is_slab = all(
+                t.untyped_storage().data_ptr() == base_storage_ptr and t.data_ptr() == base_ptr + idx * stride_bytes for idx, t in enumerate(seq)
+            ) and (seq[0].untyped_storage().nbytes() >= seq[0].storage_offset() * 4 + e * stride_bytes)
+            if is_slab:
+                slab = torch.empty((0,), dtype=torch.float32, device=self.device).set_(
+                    seq[0].untyped_storage(),
+                    seq[0].storage_offset(),
+                    (e, rows, cols),
+                    (stride_elems, cols, 1),
+                )
+                resolved.append(slab)
+            else:
+                if not torch.is_inference_mode_enabled() and any(t.is_inference() for t in seq):
+                    raise RuntimeError("copying staged gradients into inference tensors requires inference mode")
+                if self._seq_dw_scratch is None and torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("warm up non-contiguous Sequence[Tensor] dw1/dw2 once before CUDA Graph capture")
+                scratch = self._get_seq_dw_scratch()[slot_idx]
+                resolved.append(scratch)
+                scatter[slot_idx] = seq
+        seq_scatter = None if (scatter[0] is None and scatter[1] is None) else (scatter[0], scatter[1])
+        return resolved[0], resolved[1], named, seq_scatter
+
+    def check_gradients(self, dw1, dw2):
+        self._prepare_gradients(dw1, dw2)

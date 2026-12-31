@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import logging
 import operator
 from dataclasses import dataclass, fields, replace
 from enum import Enum
@@ -12,7 +13,11 @@ from typing import Sequence, Tuple, Union
 
 import torch
 
+from cudnn._api import cudnn_api
+from cudnn._experimental_warnings import warn_experimental_api_once
 from ._math import ceil_div, positive_fp32
+
+_logger = logging.getLogger(__name__)
 
 
 class MoeFormat(str, Enum):
@@ -225,8 +230,8 @@ def _quantize_master_pair(w1, w2, input_norm, fc1_norm_const, w1_norm, w2_norm, 
 
     validate_tensor(w1_spec)
     validate_tensor(w2_spec)
-    in_norm = torch.ones((1,), dtype=torch.float32, device=dev) if input_norm is None else input_norm.to(device=dev, dtype=torch.float32).reshape(1)
-    a1_norm = torch.ones((e,), dtype=torch.float32, device=dev) if fc1_norm_const is None else fc1_norm_const.to(device=dev, dtype=torch.float32).reshape(e)
+    in_norm = _master_norm(input_norm, 1, dev, fresh=True)
+    a1_norm = _master_norm(fc1_norm_const, e, dev, fresh=True)
     enc1 = None if w1_n_arg is None else torch.tensor([w1_n_arg], dtype=torch.float32, device=dev)
     enc2 = None if w2_n_arg is None else torch.tensor([w2_n_arg], dtype=torch.float32, device=dev)
 
@@ -925,7 +930,9 @@ class MoeEpNvfp4ForwardWeights:
             w1_t = w1_t.resolve_neg()
             w2_t = w2_t.resolve_neg()
             if fused_forward:
-                q1 = nvfp4_weight_2d_quantize_forward(w1_t, enc1, return_transpose=True, swizzle_scales=True, swizzle_transpose_scales=swz_t, gate_up_interleave=True)
+                q1 = nvfp4_weight_2d_quantize_forward(
+                    w1_t, enc1, return_transpose=True, swizzle_scales=True, swizzle_transpose_scales=swz_t, gate_up_interleave=True
+                )
                 q2 = nvfp4_weight_2d_quantize_forward(
                     w2_t, enc2, return_transpose=True, swizzle_scales=True, swizzle_transpose_scales=swz_t, gate_up_interleave=False
                 )
@@ -988,7 +995,7 @@ class MoeEpNvfp4ForwardWeights:
 
 @dataclass(frozen=True)
 class MoeEpNvfp4FusedForwardWeights:
-    """TRT-native 16-row interleaved gate/up and SM100 F8_128x4 scale atoms, ready for TMA."""
+    """Experimental TRT-native 16-row interleaved gate/up and SM100 F8_128x4 scale atoms, ready for TMA."""
 
     fc1_weight: torch.Tensor
     fc1_weight_sf: torch.Tensor
@@ -1030,8 +1037,10 @@ class MoeEpNvfp4FusedForwardWeights:
         if self.fc1_weight.device.type == "cuda":
             combined = torch.cat((self.input_norm.reshape(1), self.fc1_norm_const, self.fc31_alpha, self.fc2_alpha))
             torch._assert_async((torch.isfinite(combined) & (combined > 0)).all(), "NVFP4 checkpoint scales must contain finite positive values")
+        warn_experimental_api_once(_logger, "MoeEpNvfp4FusedForwardWeights")
 
     @classmethod
+    @cudnn_api(stability="experimental", name="cudnn.moe_ep.MoeEpNvfp4FusedForwardWeights.from_trtllm")
     def from_trtllm(cls, view, input_norm, *, input_channel_scale):
         """Wrap an existing TRT-LLM Blackwell MoE weight view with an input global scale.
 
@@ -1043,6 +1052,7 @@ class MoeEpNvfp4FusedForwardWeights:
         return cls(view.fc1_weight, view.fc1_weight_sf, view.fc2_weight, view.fc2_weight_sf, input_norm, view.fc1_norm_const, view.fc31_alpha, view.fc2_alpha)
 
     @classmethod
+    @cudnn_api(stability="experimental", name="cudnn.moe_ep.MoeEpNvfp4FusedForwardWeights.from_logical")
     def from_logical(cls, weights: MoeEpNvfp4ForwardWeights):
         """Pack logical K-axis ``MoeEpNvfp4ForwardWeights`` into TRT-native fused layout.
 
@@ -1073,6 +1083,7 @@ class MoeEpNvfp4FusedForwardWeights:
         )
 
     @classmethod
+    @cudnn_api(stability="experimental", name="cudnn.moe_ep.MoeEpNvfp4FusedForwardWeights.from_master_2d")
     @torch.no_grad()
     def from_master_2d(
         cls,
@@ -1443,6 +1454,142 @@ class MoeEpTrainingDiscreteWgradOutputs:
         object.__setattr__(self, "layout", layout)
 
 
+@dataclass(frozen=True)
+class MoeEpNvfp4ScaleState:
+    """Experimental per-layer GPU-resident delayed-scaling state for fused NVFP4 auto scaling.
+
+    Tracks per-expert delayed amax history for experimental fused forward FC1
+    activations (``nvfp4_fused_forward=True, fc1_norm=None``) and optional
+    layer-wide delayed amax history for backward SwiGLU gradients (``dgu_norm=None``).
+    Unfused NVFP4 training (``nvfp4_fused_forward=False``) uses stateless exact
+    current scaling and does not accept ``scale_state``. Multiple transformer layers
+    may share one :class:`MoeEp` instance; pass one ``MoeEpNvfp4ScaleState`` per
+    layer to :meth:`MoeEp.training_forward`, :meth:`MoeEp.training_backward`, or
+    :func:`nvfp4_moe_ep_apply`. All updates execute asynchronously on GPU at fixed
+    buffer addresses with zero host synchronization and are safe for CUDA Graph
+    capture and replay.
+    """
+
+    amax_history: torch.Tensor
+    fc1_norm_const: torch.Tensor
+    cursor: torch.Tensor
+    headroom: float = 2.0
+    dgu_amax_history: torch.Tensor | None = None
+    dgu_norm_const: torch.Tensor | None = None
+    dgu_cursor: torch.Tensor | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.amax_history, torch.Tensor) or self.amax_history.ndim != 2:
+            raise ValueError("amax_history must be a 2D float32 CUDA tensor of shape (history_len, experts_per_rank)")
+        if self.amax_history.dtype != torch.float32 or self.amax_history.device.type != "cuda" or not self.amax_history.is_contiguous():
+            raise ValueError("amax_history must be a contiguous float32 CUDA tensor")
+        if self.amax_history.is_neg() or self.amax_history.shape[0] < 1 or self.amax_history.shape[1] < 1:
+            raise ValueError("amax_history must have positive (history_len, experts_per_rank) and must not be a negative view")
+        dev = self.amax_history.device
+        history_len, experts = self.amax_history.shape
+        if (
+            not isinstance(self.fc1_norm_const, torch.Tensor)
+            or self.fc1_norm_const.shape != (experts,)
+            or self.fc1_norm_const.dtype != torch.float32
+            or self.fc1_norm_const.device != dev
+            or not self.fc1_norm_const.is_contiguous()
+            or self.fc1_norm_const.is_neg()
+        ):
+            raise ValueError(f"fc1_norm_const must be a contiguous float32 tensor of shape ({experts},) on {dev}")
+        if (
+            not isinstance(self.cursor, torch.Tensor)
+            or self.cursor.numel() != 1
+            or self.cursor.dtype != torch.int64
+            or self.cursor.device != dev
+            or not self.cursor.is_contiguous()
+            or self.cursor.is_neg()
+        ):
+            raise ValueError(f"cursor must be a contiguous 1-element int64 tensor on {dev}")
+        dgu_fields = (self.dgu_amax_history, self.dgu_norm_const, self.dgu_cursor)
+        if any(v is not None for v in dgu_fields):
+            if any(v is None for v in dgu_fields):
+                raise ValueError("dgu_amax_history, dgu_norm_const, and dgu_cursor must all be supplied or all be None")
+            if (
+                not isinstance(self.dgu_amax_history, torch.Tensor)
+                or self.dgu_amax_history.shape != (history_len,)
+                or self.dgu_amax_history.dtype != torch.float32
+                or self.dgu_amax_history.device != dev
+                or not self.dgu_amax_history.is_contiguous()
+                or self.dgu_amax_history.is_neg()
+            ):
+                raise ValueError(f"dgu_amax_history must be a contiguous float32 tensor of shape ({history_len},) on {dev}")
+            if (
+                not isinstance(self.dgu_norm_const, torch.Tensor)
+                or self.dgu_norm_const.shape != (1,)
+                or self.dgu_norm_const.dtype != torch.float32
+                or self.dgu_norm_const.device != dev
+                or not self.dgu_norm_const.is_contiguous()
+                or self.dgu_norm_const.is_neg()
+            ):
+                raise ValueError(f"dgu_norm_const must be a contiguous float32 tensor of shape (1,) on {dev}")
+            if (
+                not isinstance(self.dgu_cursor, torch.Tensor)
+                or self.dgu_cursor.numel() != 1
+                or self.dgu_cursor.dtype != torch.int64
+                or self.dgu_cursor.device != dev
+                or not self.dgu_cursor.is_contiguous()
+                or self.dgu_cursor.is_neg()
+            ):
+                raise ValueError(f"dgu_cursor must be a contiguous 1-element int64 tensor on {dev}")
+        object.__setattr__(self, "headroom", positive_fp32(self.headroom, "headroom"))
+        warn_experimental_api_once(_logger, "MoeEpNvfp4ScaleState")
+
+    @property
+    def history_len(self) -> int:
+        return int(self.amax_history.shape[0])
+
+    @property
+    def experts_per_rank(self) -> int:
+        return int(self.amax_history.shape[1])
+
+    @property
+    def device(self) -> torch.device:
+        return self.amax_history.device
+
+    @classmethod
+    @cudnn_api(stability="experimental", name="cudnn.moe_ep.MoeEpNvfp4ScaleState.create")
+    def create(
+        cls,
+        experts_per_rank: int,
+        device: torch.device | str,
+        *,
+        history_len: int = 16,
+        headroom: float = 2.0,
+    ) -> MoeEpNvfp4ScaleState:
+        """Allocate zero-initialized GPU state for one MoE layer."""
+        if isinstance(experts_per_rank, bool) or not isinstance(experts_per_rank, int) or experts_per_rank < 1:
+            raise ValueError(f"experts_per_rank must be a positive integer, got {experts_per_rank!r}")
+        if isinstance(history_len, bool) or not isinstance(history_len, int) or history_len < 1:
+            raise ValueError(f"history_len must be a positive integer, got {history_len!r}")
+        dev = torch.device(device)
+        if dev.type != "cuda":
+            raise ValueError(f"MoeEpNvfp4ScaleState requires a CUDA device, got {dev}")
+        return cls(
+            amax_history=torch.zeros((history_len, experts_per_rank), dtype=torch.float32, device=dev),
+            fc1_norm_const=torch.zeros((experts_per_rank,), dtype=torch.float32, device=dev),
+            cursor=torch.zeros((1,), dtype=torch.int64, device=dev),
+            headroom=headroom,
+            dgu_amax_history=torch.zeros((history_len,), dtype=torch.float32, device=dev),
+            dgu_norm_const=torch.zeros((1,), dtype=torch.float32, device=dev),
+            dgu_cursor=torch.zeros((1,), dtype=torch.int64, device=dev),
+        )
+
+    def reset(self) -> None:
+        """Clear history and norm state in place on device without reallocating."""
+        self.amax_history.zero_()
+        self.fc1_norm_const.zero_()
+        self.cursor.zero_()
+        if self.dgu_amax_history is not None:
+            self.dgu_amax_history.zero_()
+            self.dgu_norm_const.zero_()
+            self.dgu_cursor.zero_()
+
+
 MoeTensor = Union[torch.Tensor, BlockScaledTensor]
 
 
@@ -1463,6 +1610,7 @@ __all__ = [
     "MoeEpNvfp4BackwardWeights",
     "MoeEpNvfp4ForwardWeights",
     "MoeEpNvfp4FusedForwardWeights",
+    "MoeEpNvfp4ScaleState",
     "MoeEpTrainingBackwardOutputs",
     "MoeEpTrainingDiscreteWgradOutputs",
     "MoeEpTrainingForwardOutputs",

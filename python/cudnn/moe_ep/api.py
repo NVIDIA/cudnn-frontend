@@ -48,6 +48,7 @@ from ._types import (
     MoeEpNvfp4BackwardWeights,
     MoeEpNvfp4ForwardWeights,
     MoeEpNvfp4FusedForwardWeights,
+    MoeEpNvfp4ScaleState,
     MoeEpTrainingBackwardOutputs,
     MoeEpTrainingDiscreteWgradOutputs,
     MoeEpTrainingForwardOutputs,
@@ -1503,6 +1504,7 @@ class MoeEp:
         *,
         weights: MoeEpForwardWeights | MoeEpNativeForwardWeights | MoeEpNativeDiscreteForwardWeights | MoeEpNvfp4ForwardWeights | MoeEpNvfp4FusedForwardWeights,
         out: MoeEpTrainingForwardOutputs,
+        scale_state: MoeEpNvfp4ScaleState | None = None,
     ) -> torch.Tensor:
         """Run forward sequentially on this instance's training CUDA stream.
 
@@ -1517,10 +1519,14 @@ class MoeEp:
         MXFP8 requires kernel-native weights and the full forward output bundle.
 
         For ``MoeFormat.NVFP4``, ``activation`` must be a BF16 CUDA tensor ``(T, H)``,
-        ``weights`` must be :class:`MoeEpNvfp4FusedForwardWeights` or logical
-        :class:`MoeEpNvfp4ForwardWeights`, and ``out`` must supply all buffers listed by
-        :meth:`prepare_training` (with ``fc1_preact``, ``saved_a``, and ``saved_sfa``
-        set to ``None`` when ``recompute_fc1=True``). Returns ``out.output[:T]``.
+        ``weights`` must be logical :class:`MoeEpNvfp4ForwardWeights` (or experimental
+        :class:`MoeEpNvfp4FusedForwardWeights` when ``nvfp4_fused_forward=True``), and
+        ``out`` must supply all buffers listed by :meth:`prepare_training` (with
+        ``fc1_preact``, ``saved_a``, and ``saved_sfa`` set to ``None`` when
+        ``recompute_fc1=True``). Pass an optional experimental per-layer ``scale_state``
+        (:class:`MoeEpNvfp4ScaleState`) for delayed ``fc1_norm`` auto scaling when
+        ``nvfp4_fused_forward=True`` (rejected with ``ValueError`` on unfused exact
+        current-scaling NVFP4 or non-NVFP4). Returns ``out.output[:T]``.
         """
 
         with self._lifecycle_lock:
@@ -1529,7 +1535,9 @@ class MoeEp:
             assert self._training_requirements is not None
             if self.config.data_path.compute_format is MoeFormat.NVFP4:
                 with torch.cuda.device(self._training_state.device):
-                    return self._training_state.forward(activation, topk_idx, topk_weights, weights, out)
+                    return self._training_state.forward(activation, topk_idx, topk_weights, weights, out, scale_state=scale_state)
+            if scale_state is not None:
+                raise ValueError("scale_state requires compute_format=MoeFormat.NVFP4")
             execution_state = self._execution_state
             assert execution_state.backend is not None
             device = execution_state.backend.device
@@ -1659,12 +1667,13 @@ class MoeEp:
         out: MoeEpTrainingBackwardOutputs | None = None,
         forward_record: MoeEpTrainingForwardOutputs | None = None,
         overlap: bool = True,
-        dw1: torch.Tensor | None = None,
-        dw2: torch.Tensor | None = None,
+        dw1: torch.Tensor | Sequence[torch.Tensor] | None = None,
+        dw2: torch.Tensor | Sequence[torch.Tensor] | None = None,
         accumulate_wgrad: bool = False,
         rng_seed: int = 0,
-        rng_offset: int = 0,
+        rng_offset: int | None = None,
         forward_weights: MoeEpNvfp4ForwardWeights | MoeEpNvfp4FusedForwardWeights | None = None,
+        scale_state: MoeEpNvfp4ScaleState | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -1690,8 +1699,12 @@ class MoeEp:
 
         - ``overlap``: Overlap peer transport, WGrad repacking and the windowed FC1 input
           gather for recomputation across streams (default ``True``).
-        - ``dw1``, ``dw2``: Contiguous 16-byte-aligned non-negative-view FP32 master-layout
-          gradient targets ``(E_local, 2I, H)`` and ``(E_local, H, I)`` for inline WGrad.
+        - ``dw1``, ``dw2``: Master-layout FP32 gradient targets for inline WGrad, either
+          contiguous 16-byte-aligned non-negative-view 3D buffers ``(E_local, 2I, H)`` and
+          ``(E_local, H, I)`` or a ``Sequence[torch.Tensor]`` of ``E_local`` contiguous
+          2D expert slices ``(2I, H)`` / ``(H, I)`` (contiguous slabs from one storage are
+          zero-copy; non-contiguous lists stage via a plan scratch buffer and must be warmed
+          up once before CUDA Graph capture).
           When supplied together with a minimal ``out`` (only ``grad_activation`` and ``dprob``
           populated), inline WGrad writes directly into internal grouped operands and returns
           ``(grad_x, grad_p, None)``; on scalar-fallback shapes (``fused_grouped_out=False``),
@@ -1703,10 +1716,17 @@ class MoeEp:
           inference mode. Caller capture bypasses this staging.
         - ``accumulate_wgrad``: Accumulate inline WGrad into ``dw1``/``dw2`` via TMA reduce-add
           (requires ``dw1`` and ``dw2``; warm up once before CUDA Graph capture).
-        - ``rng_seed``, ``rng_offset``: Non-bool integers in ``[0, 2**31 - 1]`` for Philox4x32-7
-          stochastic rounding when ``stochastic_rounding=True``. Each eager call sets both
-          values. CUDA Graph replay reuses the values supplied during capture.
+        - ``rng_seed``, ``rng_offset``: Philox4x32-7 stochastic rounding parameters when
+          ``stochastic_rounding=True``. ``rng_seed`` is a non-bool integer in ``[0, 2**31 - 1]``.
+          ``rng_offset`` is either a non-bool integer in ``[0, 2**31 - 1]`` (fixed across CUDA
+          Graph replays) or ``None`` (default), which auto-advances a GPU-resident counter on
+          every eager call and every CUDA Graph replay with zero host synchronization.
         - ``forward_weights``: Required when ``recompute_fc1=True`` to recompute FC1 preactivations.
+        - ``scale_state``: Optional experimental per-layer :class:`MoeEpNvfp4ScaleState`
+          for delayed ``dgu_norm`` auto scaling when ``nvfp4_fused_forward=True`` and
+          ``dgu_norm=None`` (falls back to analytic cold-start estimate until populated;
+          updated asynchronously on GPU with zero host sync; rejected on unfused exact
+          current-scaling NVFP4).
         """
 
         with self._lifecycle_lock:
@@ -1734,6 +1754,7 @@ class MoeEp:
                         rng_seed=rng_seed,
                         rng_offset=rng_offset,
                         forward_weights=forward_weights,
+                        scale_state=scale_state,
                     )
             if (
                 forward_record is not None
@@ -1742,10 +1763,11 @@ class MoeEp:
                 or not overlap
                 or accumulate_wgrad
                 or rng_seed != 0
-                or rng_offset != 0
+                or (rng_offset is not None and rng_offset != 0)
                 or forward_weights is not None
+                or scale_state is not None
             ):
-                raise ValueError("forward_record, scheduled wgrad, overlap, SR, recompute_fc1, and accumulate_wgrad require NVFP4 training")
+                raise ValueError("forward_record, scheduled wgrad, overlap, SR, recompute_fc1, scale_state, and accumulate_wgrad require NVFP4 training")
             if fc1_preact is None:
                 raise TypeError("fc1_preact is required for MXFP8 training_backward")
             return self._training_backward_impl(
@@ -1957,8 +1979,8 @@ class MoeEp:
         *,
         out: MoeEpTrainingWgradOutputs | MoeEpTrainingDiscreteWgradOutputs | None = None,
         accumulate: bool = False,
-        dw1: torch.Tensor | None = None,
-        dw2: torch.Tensor | None = None,
+        dw1: torch.Tensor | Sequence[torch.Tensor] | None = None,
+        dw2: torch.Tensor | Sequence[torch.Tensor] | None = None,
         accumulate_wgrad: bool | None = None,
     ) -> MoeEpTrainingWgradOutputs | MoeEpTrainingDiscreteWgradOutputs | None:
         """Compute dW1 and dW2 from the operands of :meth:`training_backward`.
@@ -1976,9 +1998,10 @@ class MoeEp:
         For ``MoeFormat.NVFP4``, pass either ``out=MoeEpTrainingWgradOutputs(fc1, fc2)``
         (each a 16-byte-aligned non-negative-view FP32 tensor in transposed
         ``WEIGHT_ROW_MAJOR`` layout (a view) or contiguous ``GEMM_ROW_MAJOR`` ``(E_local, H, 2I)`` /
-        ``(E_local, I, H)`` layout, which stages and copies back) or contiguous
-        16-byte-aligned non-negative-view FP32 master-layout buffers ``dw1``
-        ``(E_local, 2I, H)`` and ``dw2`` ``(E_local, H, I)`` (mutually exclusive). Returns
+        ``(E_local, I, H)`` layout, which stages and copies back) or master-layout FP32
+        targets ``dw1`` and ``dw2`` (either contiguous 16-byte-aligned non-negative-view
+        3D buffers ``(E_local, 2I, H)`` / ``(E_local, H, I)`` or a ``Sequence[torch.Tensor]``
+        of ``E_local`` contiguous 2D expert slices; mutually exclusive with ``out``). Returns
         ``out`` when ``out`` is provided, or ``None`` when ``dw1``/``dw2`` are provided.
         ``accumulate`` (or NVFP4 alias ``accumulate_wgrad``) controls TMA accumulation
         (passing ``accumulate=True`` with ``accumulate_wgrad=False`` raises ``ValueError``;
@@ -2193,6 +2216,7 @@ __all__ = [
     "MoeEpNvfp4BackwardWeights",
     "MoeEpNvfp4ForwardWeights",
     "MoeEpNvfp4FusedForwardWeights",
+    "MoeEpNvfp4ScaleState",
     "MoeEpTrainingBackwardOutputs",
     "MoeEpTrainingDiscreteWgradOutputs",
     "MoeEpTrainingForwardOutputs",

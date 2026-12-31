@@ -16,6 +16,7 @@ from cudnn.moe_ep import (
     MoeEpConfig,
     MoeEpDataPathConfig,
     MoeEpModelConfig,
+    MoeEpNvfp4ForwardWeights,
     MoeEpNvfp4FusedForwardWeights,
     MoeEpParallelConfig,
     MoeEpTrainingForwardOutputs,
@@ -51,7 +52,7 @@ def _ref_moe_swiglu(x, w1, w2, topk_idx, topk_weights, clamp_limit=None):
     for ti in range(t):
         for slot in range(topk_idx.shape[1]):
             e = int(topk_idx[ti, slot].item())
-            p = float(topk_weights[ti, slot].item())
+            p = topk_weights[ti, slot].float()
             gu = xf[ti] @ w1f[e].T
             g, u = gu.chunk(2, dim=-1)
             if clamp_limit is not None:
@@ -252,8 +253,11 @@ def test_nvfp4_megamoe_stage_meta_many_experts_small_batch():
         fc2_a,
         fc1_n,
         in_n,
+        in_n,
+        fc1_n,
         alpha_buf,
         act_norms.view(-1),
+        None,
         tape,
         11,
         22,
@@ -601,7 +605,16 @@ def test_nvfp4_megamoe_forward_review_guards(monkeypatch):
             fw.fc31_alpha,
             fw.fc2_alpha,
         )
-    cfg = _make_config(t=t, e=e, h=h, i=i, k=k)
+    cfg = MoeEpConfig(
+        model=MoeEpModelConfig(num_experts=e, hidden_size=h, intermediate_size=i, top_k=k),
+        parallel=MoeEpParallelConfig(max_tokens_per_rank=t, physical_recv_pool_rows=1280),
+        data_path=MoeEpDataPathConfig(
+            compute_format=MoeFormat.NVFP4,
+            nvfp4_fused_forward=True,
+            input_norm="weights",
+            fc1_norm="weights",
+        ),
+    )
     with MoeEp(cfg) as op:
         with pytest.raises(NotImplementedError, match="NVFP4"):
             op.autotune_training_forward(x_tiny, topk_idx, topk_weights, forward_weights=fw, candidates=[])
@@ -877,3 +890,432 @@ def test_software_grid_sync_no_int32_overflow_warning():
         cute.compile(_launch_legacy_and_tail_check, cute.runtime.from_dlpack(counter), Int32(148))
     overflow_warnings = [str(w.message) for w in caught if "TYPE_INT_LITERAL_OUT_OF_RANGE" in str(w.message)]
     assert not overflow_warnings, f"software_grid_sync or EarlyTail emitted Int32 overflow warnings: {overflow_warnings}"
+
+
+@pytest.mark.cpu_only_test
+def test_nvfp4_auto_scaling_preset_and_defaults():
+    """NVFP4 defaults all six scaling norms to auto (None); preset defaults to stateless exact current scaling; delayed/fused APIs are experimental."""
+    from cudnn._api import api_info
+    from cudnn.moe_ep import MoeEpNvfp4FusedForwardWeights, MoeEpNvfp4ScaleState
+
+    dp_nvfp4 = MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4)
+    for field_name in ("input_norm", "fc1_norm", "dy_norm", "dgu_norm", "x_wgrad_norm", "a_wgrad_norm"):
+        assert getattr(dp_nvfp4, field_name) is None
+
+    dp_preset = MoeEpDataPathConfig.nvfp4_training()
+    assert dp_preset.compute_format is MoeFormat.NVFP4
+    assert dp_preset.nvfp4_fused_forward is False
+    assert dp_preset.stochastic_rounding is True
+    assert dp_preset.rht_wgrad is True
+    for field_name in ("input_norm", "fc1_norm", "dy_norm", "dgu_norm", "x_wgrad_norm", "a_wgrad_norm"):
+        assert getattr(dp_preset, field_name) is None
+
+    assert api_info(MoeEpNvfp4ScaleState.create).stability == "experimental"
+    for method_name in ("from_master_2d", "from_logical", "from_trtllm"):
+        assert api_info(getattr(MoeEpNvfp4FusedForwardWeights, method_name)).stability == "experimental"
+    assert api_info(MoeEpNvfp4ForwardWeights.from_master_2d) is None
+    assert api_info(MoeEpDataPathConfig.nvfp4_training) is None
+
+    dp_mxfp8 = MoeEpDataPathConfig()
+    for field_name in ("input_norm", "fc1_norm", "dy_norm", "dgu_norm", "x_wgrad_norm", "a_wgrad_norm"):
+        assert getattr(dp_mxfp8, field_name) == 1.0
+    for field_name in ("input_norm", "fc1_norm", "dy_norm", "dgu_norm", "x_wgrad_norm", "a_wgrad_norm"):
+        with pytest.raises(ValueError, match="compute_format=MoeFormat.NVFP4"):
+            MoeEpDataPathConfig(**{field_name: None})
+    for field_name in ("input_norm", "fc1_norm"):
+        with pytest.raises(ValueError, match="compute_format=MoeFormat.NVFP4"):
+            MoeEpDataPathConfig(**{field_name: "weights"})
+
+
+def test_nvfp4_hybrid_auto_scaling_defenses_graph_and_seq_grads():
+    """Verify fused hybrid & unfused pure current-scaling, NaN/cold-expert defenses, CUDA Graph + auto rng_offset, and dw Sequence[Tensor]."""
+    _require_sm100()
+    import math
+    from cudnn.moe_ep import MoeEpNvfp4ScaleState, nvfp4_moe_ep_apply
+
+    t, e, h, i, k = 128, 8, 512, 256, 2
+    g = torch.Generator(device="cuda").manual_seed(17)
+    w1 = (torch.randn((e, 2 * i, h), generator=g, device="cuda", dtype=torch.bfloat16) / math.sqrt(h)).contiguous()
+    w2 = (torch.randn((e, h, i), generator=g, device="cuda", dtype=torch.bfloat16) / math.sqrt(i)).contiguous()
+    probs_full = torch.softmax(torch.randn((t, e), generator=g, device="cuda", dtype=torch.float32), dim=-1)
+    topk_w, topk_i = torch.topk(probs_full, k=k, dim=-1)
+    topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True)).contiguous()
+    topk_i = topk_i.to(torch.int32).contiguous()
+
+    # 1. Fused hybrid + unfused pure current-scaling across wide dynamic range (zero host sync).
+    for fused, recomp in ((False, False), (True, False), (True, True)):
+        cfg = MoeEpConfig(
+            model=MoeEpModelConfig(num_experts=e, hidden_size=h, intermediate_size=i, top_k=k),
+            parallel=MoeEpParallelConfig(max_tokens_per_rank=t),
+            data_path=MoeEpDataPathConfig.nvfp4_training(nvfp4_fused_forward=fused, recompute_fc1=recomp, stochastic_rounding=False),
+            validation_mode="trusted",
+        )
+        with MoeEp(cfg) as op:
+            op.prepare_training(device="cuda")
+            rec = op.alloc_training_forward_outputs()
+            ss = MoeEpNvfp4ScaleState.create(e, "cuda") if fused else None
+            fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=fused)
+            dw1 = torch.empty((e, 2 * i, h), dtype=torch.float32, device="cuda")
+            dw2 = torch.empty((e, h, i), dtype=torch.float32, device="cuda")
+            for scale in (1e-3, 1.0, 100.0):
+                if ss is not None:
+                    ss.reset()
+                x = (torch.randn((t, h), generator=g, device="cuda", dtype=torch.bfloat16) * scale).contiguous()
+                dy = (torch.randn((t, h), generator=g, device="cuda", dtype=torch.bfloat16) * scale).contiguous()
+                op.training_forward(x, topk_i, topk_w, weights=fw, out=rec, scale_state=ss)
+                op.training_backward(
+                    dy, topk_i, topk_w, weights=bw, forward_record=rec, dw1=dw1, dw2=dw2, forward_weights=fw if recomp else None, scale_state=ss
+                )
+                torch.cuda.synchronize()
+                prev_sync_mode = torch.cuda.get_sync_debug_mode()
+                torch.cuda.set_sync_debug_mode("error")
+                try:
+                    y = op.training_forward(x, topk_i, topk_w, weights=fw, out=rec, scale_state=ss)
+                    dx, dp, _ = op.training_backward(
+                        dy,
+                        topk_i,
+                        topk_w,
+                        weights=bw,
+                        forward_record=rec,
+                        dw1=dw1,
+                        dw2=dw2,
+                        forward_weights=fw if recomp else None,
+                        scale_state=ss,
+                    )
+                finally:
+                    torch.cuda.set_sync_debug_mode(prev_sync_mode)
+                xr = x.float().detach().requires_grad_(True)
+                pr = topk_w.float().detach().requires_grad_(True)
+                w1r = w1.float().detach().requires_grad_(True)
+                w2r = w2.float().detach().requires_grad_(True)
+                ref_y = _ref_moe_swiglu(xr, w1r, w2r, topk_i, pr)
+                ref_y.backward(dy.float())
+                for got, want in ((y, ref_y), (dx, xr.grad), (dp, pr.grad), (dw1, w1r.grad), (dw2, w2r.grad)):
+                    assert F.cosine_similarity(got.float().reshape(-1), want.reshape(-1), dim=0).item() > 0.93
+
+    # 2. NaN/Inf + cold-expert defenses, CUDA Graph + auto rng_offset=None, and Sequence[Tensor] dw1/dw2.
+    cfg_sr = MoeEpConfig(
+        model=MoeEpModelConfig(num_experts=e, hidden_size=h, intermediate_size=i, top_k=k),
+        parallel=MoeEpParallelConfig(max_tokens_per_rank=t),
+        data_path=MoeEpDataPathConfig.nvfp4_training(nvfp4_fused_forward=True, stochastic_rounding=True),
+        validation_mode="trusted",
+    )
+    with MoeEp(cfg_sr) as op:
+        op.prepare_training(device="cuda")
+        rec = op.alloc_training_forward_outputs()
+        bwd_out = op.alloc_training_backward_outputs(inline_wgrad=True)
+        ss = MoeEpNvfp4ScaleState.create(e, "cuda", history_len=4, headroom=2.0)
+        fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=True)
+        x = torch.randn((t, h), generator=g, device="cuda", dtype=torch.bfloat16).contiguous()
+        dy = torch.randn((t, h), generator=g, device="cuda", dtype=torch.bfloat16).contiguous()
+        dw1 = torch.zeros((e, 2 * i, h), dtype=torch.float32, device="cuda")
+        dw2 = torch.zeros((e, h, i), dtype=torch.float32, device="cuda")
+        op.training_forward(x, topk_i, topk_w, weights=fw, out=rec, scale_state=ss)
+        hist_e3 = ss.amax_history[:, 3].clone()
+        norm_e3 = ss.fc1_norm_const[3].clone()
+        # Cold expert 3 receives 0 routes -> history & norm remain intact.
+        cold_i = torch.where(topk_i == 3, torch.zeros_like(topk_i), topk_i)
+        op.training_forward(x, cold_i, topk_w, weights=fw, out=rec, scale_state=ss)
+        assert torch.equal(ss.amax_history[:, 3], hist_e3)
+        assert torch.equal(ss.fc1_norm_const[3], norm_e3)
+        # NaN/Inf in X must never leak into amax_history or fc1_norm_const.
+        x_bad = x.clone()
+        x_bad[0, 0] = float("nan")
+        x_bad[1, 0] = float("inf")
+        op.training_forward(x_bad, topk_i, topk_w, weights=fw, out=rec, scale_state=ss)
+        assert torch.isfinite(ss.amax_history).all()
+        assert torch.isfinite(ss.fc1_norm_const).all() and (ss.fc1_norm_const > 0).all()
+
+        # CUDA Graph capture/replay advances both ScaleState cursors (fc1 + dgu) and auto rng_offset=None.
+        op.training_forward(x, topk_i, topk_w, weights=fw, out=rec, scale_state=ss)
+        op.training_backward(dy, topk_i, topk_w, weights=bw, forward_record=rec, out=bwd_out, dw1=dw1, dw2=dw2, scale_state=ss)
+        torch.cuda.synchronize()
+        assert torch.isfinite(ss.dgu_amax_history).all() and (ss.dgu_norm_const > 0).all()
+        # NaN/Inf and zero dy must never corrupt dgu_amax_history or dgu_norm_const.
+        dgu_hist_before = ss.dgu_amax_history.clone()
+        dgu_norm_before = ss.dgu_norm_const.clone()
+        dy_zero = torch.zeros_like(dy)
+        op.training_backward(dy_zero, topk_i, topk_w, weights=bw, forward_record=rec, out=bwd_out, dw1=dw1, dw2=dw2, scale_state=ss)
+        assert torch.equal(ss.dgu_amax_history, dgu_hist_before)
+        assert torch.equal(ss.dgu_norm_const, dgu_norm_before)
+        dy_bad = dy.clone()
+        dy_bad[0, 0] = float("nan")
+        dy_bad[1, 0] = float("inf")
+        op.training_backward(dy_bad, topk_i, topk_w, weights=bw, forward_record=rec, out=bwd_out, dw1=dw1, dw2=dw2, scale_state=ss)
+        assert torch.isfinite(ss.dgu_amax_history).all()
+        assert torch.isfinite(ss.dgu_norm_const).all() and (ss.dgu_norm_const > 0).all()
+
+        # Negative cursors and caller-poisoned NaN/+Inf norms must never OOB or propagate.
+        ss.cursor.fill_(-3)
+        ss.dgu_cursor.fill_(-5)
+        ss.fc1_norm_const.fill_(float("nan"))
+        ss.dgu_norm_const.fill_(float("inf"))
+        y_recov = op.training_forward(x, topk_i, topk_w, weights=fw, out=rec, scale_state=ss)
+        dx_recov, dp_recov, _ = op.training_backward(dy, topk_i, topk_w, weights=bw, forward_record=rec, out=bwd_out, dw1=dw1, dw2=dw2, scale_state=ss)
+        assert torch.isfinite(y_recov).all() and torch.isfinite(dx_recov).all() and torch.isfinite(dp_recov).all()
+        assert torch.isfinite(ss.fc1_norm_const).all() and (ss.fc1_norm_const > 0).all()
+        assert torch.isfinite(ss.dgu_norm_const).all() and (ss.dgu_norm_const > 0).all()
+
+        c0 = int(ss.cursor.item())
+        dc0 = int(ss.dgu_cursor.item())
+        cg = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(cg):
+                op.training_forward(x, topk_i, topk_w, weights=fw, out=rec, scale_state=ss)
+                op.training_backward(dy, topk_i, topk_w, weights=bw, forward_record=rec, out=bwd_out, dw1=dw1, dw2=dw2, scale_state=ss)
+            cg.replay()
+            dx_r1 = bwd_out.grad_activation[:t].clone()
+            cg.replay()
+            dx_r2 = bwd_out.grad_activation[:t].clone()
+            torch.cuda.synchronize()
+            assert int(ss.cursor.item()) == c0 + 2
+            assert int(ss.dgu_cursor.item()) == dc0 + 2
+            assert not torch.equal(dx_r1, dx_r2)
+        finally:
+            cg.reset()
+
+        # Sequence[Tensor] zero-copy slab and non-contiguous accumulate + autograd scale_state.
+        op.training_backward(dy, topk_i, topk_w, weights=bw, forward_record=rec, dw1=dw1, dw2=dw2, rng_offset=0)
+        slab1 = torch.zeros_like(dw1)
+        slab2 = torch.zeros_like(dw2)
+        op.training_backward(dy, topk_i, topk_w, weights=bw, forward_record=rec, dw1=list(slab1.unbind(0)), dw2=list(slab2.unbind(0)), rng_offset=0)
+        assert torch.equal(slab1, dw1) and torch.equal(slab2, dw2)
+        indiv1 = [torch.full((2 * i, h), 1.0, dtype=torch.float32, device="cuda") for _ in range(e)]
+        indiv2 = [torch.full((h, i), -1.0, dtype=torch.float32, device="cuda") for _ in range(e)]
+        op.training_backward(dy, topk_i, topk_w, weights=bw, forward_record=rec, dw1=indiv1, dw2=indiv2, accumulate_wgrad=True, rng_offset=0)
+        for ex in range(e):
+            assert torch.allclose(indiv1[ex], dw1[ex] + 1.0, atol=1e-4, rtol=1e-4)
+            assert torch.allclose(indiv2[ex], dw2[ex] - 1.0, atol=1e-4, rtol=1e-4)
+        mg1 = list(torch.zeros_like(dw1).unbind(0))
+        mg2 = list(torch.zeros_like(dw2).unbind(0))
+        xr = x.detach().requires_grad_(True)
+        pr = topk_w.detach().requires_grad_(True)
+        y_ag = nvfp4_moe_ep_apply(xr, pr, w1, w2, topk_i, op, w1_main_grad=mg1, w2_main_grad=mg2, scale_state=ss)
+        y_ag.backward(dy)
+        assert torch.isfinite(xr.grad).all() and torch.isfinite(torch.stack(mg1)).all()
+
+
+def test_nvfp4_exact_current_scaling_adversarial_paths_and_stability(caplog):
+    """Verify exact 2-pass dGU current scaling on adversarial SwiGLU outliers, all tile/bounded/windowed/deferred paths, CUDA Graph, and experimental warnings."""
+    _require_sm100()
+    import logging
+    import math
+    from cudnn._experimental_warnings import _reset_experimental_api_warning_registry
+    from cudnn.moe_ep import MoeEpNvfp4FusedForwardWeights, MoeEpNvfp4ScaleState, nvfp4_moe_ep_apply
+
+    # 1. Production stateless path emits zero experimental warnings; fused/delayed APIs warn once.
+    _reset_experimental_api_warning_registry()
+    with caplog.at_level(logging.WARNING, logger="cudnn.moe_ep"):
+        t, e, h, i, k = 2048, 8, 512, 256, 4
+        g = torch.Generator(device="cuda").manual_seed(29)
+        # Adversarial asymmetric SwiGLU (small/negative gate, 50x up) + correlated channels in W2/dY
+        # where analytic dgu_norm underestimates max|dGU| by >50x, while exact 2-pass dGU stays accurate.
+        w1_g = (torch.randn((e, i, h), generator=g, device="cuda", dtype=torch.bfloat16) * 0.01 - 0.02).contiguous()
+        w1_u = (torch.randn((e, i, h), generator=g, device="cuda", dtype=torch.bfloat16) * 2.0).contiguous()
+        w1 = torch.cat([w1_g, w1_u], dim=1).contiguous()
+        w2_base = (torch.randn((e, 1, i), generator=g, device="cuda", dtype=torch.bfloat16) / math.sqrt(i)).expand(e, h, i)
+        w2 = (w2_base + torch.randn((e, h, i), generator=g, device="cuda", dtype=torch.bfloat16) * 0.02).contiguous()
+        x = (torch.randn((t, h), generator=g, device="cuda", dtype=torch.bfloat16) * 0.5).contiguous()
+        dy = (
+            torch.ones((t, h), device="cuda", dtype=torch.bfloat16) * 3.0 + torch.randn((t, h), generator=g, device="cuda", dtype=torch.bfloat16)
+        ).contiguous()
+        probs_full = torch.softmax(torch.randn((t, e), generator=g, device="cuda", dtype=torch.float32), dim=-1)
+        topk_w, topk_i = torch.topk(probs_full, k=k, dim=-1)
+        topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True)).contiguous()
+        topk_i = topk_i.to(torch.int32).contiguous()
+
+        cfg = MoeEpConfig(
+            model=MoeEpModelConfig(num_experts=e, hidden_size=h, intermediate_size=i, top_k=k),
+            parallel=MoeEpParallelConfig(max_tokens_per_rank=t),
+            data_path=MoeEpDataPathConfig.nvfp4_training(stochastic_rounding=False),
+            validation_mode="trusted",
+        )
+        with MoeEp(cfg) as op:
+            op.prepare_training(device="cuda")
+            assert op._training_state.exact_dgu and op._training_state.bounded_groups and op._training_state.direct_pack_a
+            fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=False)
+            assert not any("experimental API" in rec.message for rec in caplog.records if rec.name.startswith("cudnn.moe_ep"))
+
+            rec = op.alloc_training_forward_outputs()
+            bwd_out = op.alloc_training_backward_outputs(inline_wgrad=True)
+            dw1 = torch.empty((e, 2 * i, h), dtype=torch.float32, device="cuda")
+            dw2 = torch.empty((e, h, i), dtype=torch.float32, device="cuda")
+            y = op.training_forward(x, topk_i, topk_w, weights=fw, out=rec)
+            dx, dp, _ = op.training_backward(dy, topk_i, topk_w, weights=bw, forward_record=rec, out=bwd_out, dw1=dw1, dw2=dw2)
+
+            xr = x.float().detach().requires_grad_(True)
+            pr = topk_w.float().detach().requires_grad_(True)
+            w1r = w1.float().detach().requires_grad_(True)
+            w2r = w2.float().detach().requires_grad_(True)
+            ref_y = _ref_moe_swiglu(xr, w1r, w2r, topk_i, pr)
+            ref_y.backward(dy.float())
+            for got, want in ((y, ref_y), (dx, xr.grad), (dp, pr.grad), (dw1, w1r.grad), (dw2, w2r.grad)):
+                assert F.cosine_similarity(got.float().reshape(-1), want.reshape(-1), dim=0).item() > 0.95
+
+            # Deferred WGrad uses the exact finalized dgu_norm snapshot and matches inline WGrad.
+            full_bwd = op.alloc_training_backward_outputs(inline_wgrad=False)
+            dx_def, dp_def, operands = op.training_backward(dy, topk_i, topk_w, weights=bw, forward_record=rec, out=full_bwd)
+            dw1_def = torch.empty_like(dw1)
+            dw2_def = torch.empty_like(dw2)
+            op.training_wgrad(operands, dw1=dw1_def, dw2=dw2_def)
+            assert torch.allclose(dx_def, dx, atol=1e-3, rtol=1e-3)
+            assert torch.allclose(dp_def, dp, atol=1e-3, rtol=1e-3)
+            assert torch.allclose(dw1_def, dw1, atol=1e-2, rtol=1e-2)
+            assert torch.allclose(dw2_def, dw2, atol=1e-2, rtol=1e-2)
+
+            # Zero dy must stay finite and produce zero gradients.
+            dy_zero = torch.zeros_like(dy)
+            dx0, dp0, _ = op.training_backward(dy_zero, topk_i, topk_w, weights=bw, forward_record=rec, out=bwd_out, dw1=dw1, dw2=dw2)
+            assert torch.equal(dx0, torch.zeros_like(dx0)) and torch.equal(dp0, torch.zeros_like(dp0))
+            assert torch.equal(dw1, torch.zeros_like(dw1)) and torch.equal(dw2, torch.zeros_like(dw2))
+
+            # CUDA Graph capture & replay with changed input values at fixed addresses, poisoned outputs, and zero host sync.
+            x_buf = x.clone()
+            dy_buf = dy.clone()
+            op.training_forward(x_buf, topk_i, topk_w, weights=fw, out=rec)
+            op.training_backward(dy_buf, topk_i, topk_w, weights=bw, forward_record=rec, out=bwd_out, dw1=dw1, dw2=dw2)
+            torch.cuda.synchronize()
+            cg = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(cg):
+                    prev_sync = torch.cuda.get_sync_debug_mode()
+                    torch.cuda.set_sync_debug_mode("error")
+                    try:
+                        op.training_forward(x_buf, topk_i, topk_w, weights=fw, out=rec)
+                        op.training_backward(dy_buf, topk_i, topk_w, weights=bw, forward_record=rec, out=bwd_out, dw1=dw1, dw2=dw2)
+                    finally:
+                        torch.cuda.set_sync_debug_mode(prev_sync)
+                x_buf.mul_(2.0)
+                dy_buf.mul_(0.5)
+                dw1.fill_(float("nan"))
+                dw2.fill_(float("nan"))
+                prev_sync = torch.cuda.get_sync_debug_mode()
+                torch.cuda.set_sync_debug_mode("error")
+                try:
+                    cg.replay()
+                finally:
+                    torch.cuda.set_sync_debug_mode(prev_sync)
+                torch.cuda.synchronize()
+                dx_cg = bwd_out.grad_activation[:t].clone()
+                dw1_cg = dw1.clone()
+                dw2_cg = dw2.clone()
+            finally:
+                cg.reset()
+            op.training_forward(x_buf, topk_i, topk_w, weights=fw, out=rec)
+            dx_eager, _, _ = op.training_backward(dy_buf, topk_i, topk_w, weights=bw, forward_record=rec, out=bwd_out, dw1=dw1, dw2=dw2)
+            assert torch.allclose(dx_cg, dx_eager, atol=1e-3, rtol=1e-3)
+            assert torch.allclose(dw1_cg, dw1, atol=1e-2, rtol=1e-2)
+            assert torch.allclose(dw2_cg, dw2, atol=1e-2, rtol=1e-2)
+
+            # scale_state is rejected on stateless unfused exact current scaling.
+            ss = MoeEpNvfp4ScaleState.create(e, "cuda")
+            with pytest.raises(ValueError, match="nvfp4_fused_forward=True"):
+                op.training_forward(x, topk_i, topk_w, weights=fw, out=rec, scale_state=ss)
+            with pytest.raises(ValueError, match="nvfp4_fused_forward=True"):
+                op.training_backward(dy, topk_i, topk_w, weights=bw, forward_record=rec, out=bwd_out, dw1=dw1, dw2=dw2, scale_state=ss)
+            with pytest.raises(ValueError, match="nvfp4_fused_forward=True"):
+                nvfp4_moe_ep_apply(x.detach().requires_grad_(True), topk_w.detach().requires_grad_(True), w1, w2, topk_i, op, scale_state=ss)
+
+        # Experimental APIs emit one-time warnings.
+        MoeEpNvfp4FusedForwardWeights.from_master_2d(w1, w2)
+        cfg_exp = MoeEpConfig(
+            model=MoeEpModelConfig(num_experts=e, hidden_size=h, intermediate_size=i, top_k=k),
+            parallel=MoeEpParallelConfig(max_tokens_per_rank=128),
+            data_path=MoeEpDataPathConfig.nvfp4_training(nvfp4_fused_forward=True),
+            validation_mode="trusted",
+        )
+        with MoeEp(cfg_exp) as op_exp:
+            op_exp.prepare_training(device="cuda")
+        exp_msgs = [rec.message for rec in caplog.records if "experimental API" in rec.message]
+        assert "MoeEpNvfp4ScaleState is an experimental API" in exp_msgs
+        assert "MoeEpNvfp4FusedForwardWeights is an experimental API" in exp_msgs
+        assert "MoeEp(nvfp4_fused_forward=True) is an experimental API" in exp_msgs
+
+    # 2. Scalar-fallback paths with ODD live_tiles (exercising _tile_run_pass1, _tile_run_pass2, and SliceCopyBf16)
+    #    plus cold 0-token expert at small input scale (verifying cold expert never poisons a_wgrad_norm to 1.0).
+    for t_s, e_s, h_s, i_s, scale_s in ((32, 3, 256, 256, 1.0), (200, 3, 256, 256, 1e-3), (200, 3, 256, 128, 1e-3)):
+        g_s = torch.Generator(device="cuda").manual_seed(41 + i_s + t_s)
+        w1_s = (torch.randn((e_s, 2 * i_s, h_s), generator=g_s, device="cuda", dtype=torch.bfloat16) / math.sqrt(h_s)).contiguous()
+        w2_s = (torch.randn((e_s, h_s, i_s), generator=g_s, device="cuda", dtype=torch.bfloat16) / math.sqrt(i_s)).contiguous()
+        x_s = (torch.randn((t_s, h_s), generator=g_s, device="cuda", dtype=torch.bfloat16) * scale_s).contiguous()
+        dy_s = (torch.randn((t_s, h_s), generator=g_s, device="cuda", dtype=torch.bfloat16) * scale_s).contiguous()
+        # Route all tokens to experts 0 and 1 (leaving expert 2 completely cold with 0 routes);
+        # for t_s=200, k=2, expert 0 gets 300 routes (2 tiles) and expert 1 gets 100 routes (1 tile) => live_tiles == 3 (odd!).
+        # For t_s=32, k=2, all 64 routes go to expert 0 => live_tiles == 1 (odd!).
+        ti_s = torch.zeros((t_s, 2), dtype=torch.int32, device="cuda")
+        if t_s > 32:
+            ti_s[t_s // 2 :, 1] = 1
+        tw_s = torch.full((t_s, 2), 0.5, dtype=torch.float32, device="cuda")
+        cfg_s = MoeEpConfig(
+            model=MoeEpModelConfig(num_experts=e_s, hidden_size=h_s, intermediate_size=i_s, top_k=2),
+            parallel=MoeEpParallelConfig(max_tokens_per_rank=t_s),
+            data_path=MoeEpDataPathConfig.nvfp4_training(stochastic_rounding=False),
+            validation_mode="trusted",
+        )
+        with MoeEp(cfg_s) as op_s:
+            op_s.prepare_training(device="cuda")
+            assert op_s._training_state.exact_dgu and not op_s._training_state.bounded_groups
+            fw_s, bw_s = MoeEpNvfp4ForwardWeights.from_master_2d(w1_s, w2_s, fused_forward=False)
+            rec_s = op_s.alloc_training_forward_outputs()
+            dw1_s = torch.empty((e_s, 2 * i_s, h_s), dtype=torch.float32, device="cuda")
+            dw2_s = torch.empty((e_s, h_s, i_s), dtype=torch.float32, device="cuda")
+            y_s = op_s.training_forward(x_s, ti_s, tw_s, weights=fw_s, out=rec_s)
+            assert int(rec_s.expert_offsets[-1].item()) // 256 % 2 == 1
+            dx_s, dp_s, _ = op_s.training_backward(dy_s, ti_s, tw_s, weights=bw_s, forward_record=rec_s, dw1=dw1_s, dw2=dw2_s)
+        xr_s = x_s.float().detach().requires_grad_(True)
+        pr_s = tw_s.float().detach().requires_grad_(True)
+        w1r_s = w1_s.float().detach().requires_grad_(True)
+        w2r_s = w2_s.float().detach().requires_grad_(True)
+        ref_ys = _ref_moe_swiglu(xr_s, w1r_s, w2r_s, ti_s, pr_s)
+        ref_ys.backward(dy_s.float())
+        for got, want in ((y_s, ref_ys), (dx_s, xr_s.grad), (dp_s, pr_s.grad), (dw1_s, w1r_s.grad), (dw2_s, w2r_s.grad)):
+            assert F.cosine_similarity(got.float().reshape(-1), want.reshape(-1), dim=0).item() > 0.93
+
+    # 3. Windowed WGrad on exact_dgu=True (both balanced _single_window and skewed _has_tail flush + accumulate_wgrad).
+    t_w, e_w, h_w, i_w, k_w = 2048, 32, 512, 256, 4
+    g_w = torch.Generator(device="cuda").manual_seed(73)
+    w1_w = (torch.randn((e_w, 2 * i_w, h_w), generator=g_w, device="cuda", dtype=torch.bfloat16) / math.sqrt(h_w)).contiguous()
+    w2_w = (torch.randn((e_w, h_w, i_w), generator=g_w, device="cuda", dtype=torch.bfloat16) / math.sqrt(i_w)).contiguous()
+    x_w = (torch.randn((t_w, h_w), generator=g_w, device="cuda", dtype=torch.bfloat16) * 0.5).contiguous()
+    dy_w = (torch.randn((t_w, h_w), generator=g_w, device="cuda", dtype=torch.bfloat16) * 0.5).contiguous()
+    tw_w = torch.full((t_w, k_w), 0.25, dtype=torch.float32, device="cuda")
+    cfg_w = MoeEpConfig(
+        model=MoeEpModelConfig(num_experts=e_w, hidden_size=h_w, intermediate_size=i_w, top_k=k_w),
+        parallel=MoeEpParallelConfig(max_tokens_per_rank=t_w),
+        data_path=MoeEpDataPathConfig.nvfp4_training(stochastic_rounding=False),
+        validation_mode="trusted",
+    )
+    with MoeEp(cfg_w) as op_w:
+        op_w.prepare_training(device="cuda")
+        st_w = op_w._training_state
+        assert st_w.exact_dgu and st_w.bounded_groups and st_w.windowed_wgrad and st_w.direct_pack_a
+        fw_w, bw_w = MoeEpNvfp4ForwardWeights.from_master_2d(w1_w, w2_w, fused_forward=False)
+        rec_w = op_w.alloc_training_forward_outputs()
+        bout_w = op_w.alloc_training_backward_outputs(inline_wgrad=False)
+        dw1_w = torch.empty((e_w, 2 * i_w, h_w), dtype=torch.float32, device="cuda")
+        dw2_w = torch.empty((e_w, h_w, i_w), dtype=torch.float32, device="cuda")
+        # Balanced (live_tiles == 32 <= window 48) and skewed (each expert gets 257 routes => 64 tiles > 48 window!).
+        bal_ti = (torch.arange(t_w * k_w, dtype=torch.int32, device="cuda") % e_w).reshape(t_w, k_w).contiguous()
+        # Skewed: give 257 routes to each of experts 0..30 (62 tiles) and remaining to expert 31 (1 tile) => 63 tiles > 48 window!
+        skew_flat = torch.cat(
+            [torch.full((257,), ex, dtype=torch.int32, device="cuda") for ex in range(31)]
+            + [torch.full((t_w * k_w - 31 * 257,), 31, dtype=torch.int32, device="cuda")]
+        )
+        skew_ti = skew_flat.reshape(t_w, k_w).contiguous()
+        for expect_tail, ti_case in ((False, bal_ti), (True, skew_ti)):
+            op_w.training_forward(x_w, ti_case, tw_w, weights=fw_w, out=rec_w)
+            live_t = int(rec_w.expert_offsets[-1].item()) // 256
+            assert (live_t > st_w.window) is expect_tail
+            dx_in, _, _ = op_w.training_backward(dy_w, ti_case, tw_w, weights=bw_w, forward_record=rec_w, dw1=dw1_w, dw2=dw2_w)
+            dw1_acc = dw1_w.clone()
+            dw2_acc = dw2_w.clone()
+            op_w.training_backward(dy_w, ti_case, tw_w, weights=bw_w, forward_record=rec_w, dw1=dw1_acc, dw2=dw2_acc, accumulate_wgrad=True)
+            assert torch.allclose(dw1_acc, 2.0 * dw1_w, atol=1e-2, rtol=1e-2)
+            assert torch.allclose(dw2_acc, 2.0 * dw2_w, atol=1e-2, rtol=1e-2)
+            dx_df, _, ops_w = op_w.training_backward(dy_w, ti_case, tw_w, weights=bw_w, forward_record=rec_w, out=bout_w)
+            dw1_df = torch.empty_like(dw1_w)
+            dw2_df = torch.empty_like(dw2_w)
+            op_w.training_wgrad(ops_w, dw1=dw1_df, dw2=dw2_df)
+            assert torch.allclose(dx_df, dx_in, atol=1e-3, rtol=1e-3)
+            assert torch.allclose(dw1_df, dw1_w, atol=1e-2, rtol=1e-2)
+            assert torch.allclose(dw2_df, dw2_w, atol=1e-2, rtol=1e-2)

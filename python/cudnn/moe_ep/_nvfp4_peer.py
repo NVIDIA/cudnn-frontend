@@ -255,7 +255,8 @@ class TileExchange:
         t, h, k = state.max_tokens, state.h, state.k
         kernel = PeerKernels(t, h, k)
         self.handle = None
-        share_amax = state.topology.ep_size > 1 and state.path.dy_norm is None
+        need_amax = state.path.dy_norm is None or state.path.input_norm is None
+        share_amax = state.topology.ep_size > 1 and need_amax
         if state.topology.ep_size == 1:
             self.heap = torch.empty((kernel.nbytes,), dtype=torch.uint8, device=state.device)
             peers = [self.heap.data_ptr()]
@@ -284,7 +285,7 @@ class TileExchange:
         self.ptrs = torch.tensor(peers, device=state.device)
         self.dy_amax = None
         self.peer_amax = None
-        if state.path.dy_norm is None:
+        if need_amax:
             self.dy_amax = torch.empty(1, dtype=torch.float32, device=state.device)
             self.local_amax = view(kernel.nbytes, (1,), torch.float32) if share_amax else self.dy_amax
             self.dy_extrema = tuple(torch.empty((), dtype=torch.bfloat16, device=state.device) for _ in range(2))
