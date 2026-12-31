@@ -246,7 +246,6 @@ def serialize(graph: "pygraph", include_kernels: bool) -> bytes:
 
 def deserialize(graph: "pygraph", data: Any, handle: Any = None, enforce_precompiled: bool = False) -> None:
     """Rebuild a blob from :func:`serialize` into the empty ``graph`` and build its plan."""
-    from ._pygraph import _device_scope
     from .frost import compiled_cache
 
     blob = bytes(data)
@@ -267,7 +266,7 @@ def deserialize(graph: "pygraph", data: Any, handle: Any = None, enforce_precomp
     device = getattr(getattr(eff_handle, "device", None), "ordinal", None)
     sm_count = _decode(header["graph"].get("graph_kwargs", {}).get("sm_count"), {})
     seeded = 0
-    with _device_scope(eff_handle, sm_count=sm_count):
+    with graph._enter_device_scope(eff_handle, sm_count=sm_count):
         for description in header["kernels"]:
             offset, size = int(description.pop("offset")), int(description.pop("size"))
             if offset < 0 or offset + size > len(payload):

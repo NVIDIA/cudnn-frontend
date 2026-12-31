@@ -1411,6 +1411,10 @@ class pygraph:
         self._planning_done = True
         self._plan_index = 0
 
+    @staticmethod
+    def _enter_device_scope(handle: Any, stream: Any = None, sm_count: Any = None):
+        return _device_scope(handle, stream=stream, sm_count=sm_count)
+
     def _planning_scope(self):
         """The graph handle's device scope for planning, unless a caller already scoped one
         (an execute-supplied handle)."""

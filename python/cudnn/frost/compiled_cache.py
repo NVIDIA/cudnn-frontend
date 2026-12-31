@@ -859,13 +859,15 @@ def _locked_compile(cute, fn, args, kwargs):
         return cute.compile(fn, *args, **kwargs)
 
 
-def _lookup_memo(cache_key: str, symbol: str, options: str, portable: bool = False, *, device_index: Optional[int] = None) -> Tuple[Optional[tuple], Any]:
-    """Look up a compiled object before building the DSL arguments. A caller that always compiles
-    under device_context(device_index) can supply that ordinal to avoid binding a context on hits.
-    A scoped build still targets the scope's device, independent of the live compilation device.
-    """
-    if not memo_enabled():
-        return None, None
+def make_memo_key(
+    cache_key: str,
+    symbol: str,
+    options: str,
+    portable: bool = False,
+    *,
+    device_index: Optional[int] = None,
+) -> tuple:
+    """Build the process-wide ``_MEMO`` key for a cacheable compilation, including any scoped SM budget."""
     from cudnn.frost.device import build_scope_device, build_scope_sm_budget
 
     if device_index is None:
@@ -873,9 +875,26 @@ def _lookup_memo(cache_key: str, symbol: str, options: str, portable: bool = Fal
     else:
         target = build_scope_device()
         devices = (device_index if target is None else target, device_index)
-    # Each tier and scoped SM budget has its own directory for recording entries.
     memo_budget = None if portable else build_scope_sm_budget()
-    memo_key = (*devices, os.environ.get("CUTE_DSL_ARCH", "auto"), cache_key, symbol, options, portable, memo_budget)
+    return (*devices, os.environ.get("CUTE_DSL_ARCH", "auto"), cache_key, symbol, options, portable, memo_budget)
+
+
+def _lookup_memo(
+    cache_key: str,
+    symbol: str,
+    options: str,
+    portable: bool = False,
+    *,
+    device_index: Optional[int] = None,
+) -> Tuple[Optional[tuple], Any]:
+    """Look up a compiled object before building the DSL arguments. A caller that always compiles
+    under device_context(device_index) can supply that ordinal to avoid binding a context on hits.
+    A scoped build still targets the scope's device, independent of the live compilation device.
+    """
+    if not memo_enabled():
+        return None, None
+    # Each tier and scoped SM budget has its own directory for recording entries.
+    memo_key = make_memo_key(cache_key, symbol, options, portable, device_index=device_index)
 
     with _LOCK:
         memo = _MEMO.get(memo_key)
