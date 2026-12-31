@@ -1446,7 +1446,10 @@ def test_DSA_compressed_stage2_tie_break_policies(tie_break, seqlen_k, top_k, bl
         candidates = torch.zeros(seqlen_k, dtype=torch.float32, device=device)
     else:
         positions = torch.arange(seqlen_k, device=device)
-        candidates = torch.where(positions % 8 < 4, 1.0, torch.where(positions % 32 == 4, 3.0, -positions.float()))
+        # top_k // 2 strict winners at 3.0, plus >= half the row tied at 1.0 (> _SHRINK_MAX=2048 for 8193).
+        candidates = torch.where(positions < top_k // 2, 3.0, torch.where(positions % 2 == 0, 1.0, -positions.float()))
+        boundary_count = int((candidates == 1.0).sum().item())
+        assert (boundary_count > compress_top_k_sm100._SHRINK_MAX) == (seqlen_k > 4096)
 
     cbo = torch.tensor([0, seqlen_k], dtype=torch.int64, device=device)
     qco = torch.tensor([seqlen_k - 1], dtype=torch.int32, device=device)

@@ -182,36 +182,50 @@ def test_sm90_compressed_indexer_deterministic_ties_choose_smallest_indices():
         assert torch.equal(selected, torch.arange(valid, device="cuda", dtype=torch.int32))
 
 
+def _canonicalize_topk(output):
+    """Sort paired top-k slots by ascending valid column ID (-1 padding last) for byte comparison."""
+    idx = output["indices"]
+    order = torch.where(idx >= 0, idx, torch.full_like(idx, 1 << 30)).argsort(dim=-1, stable=True)
+    return {**output, "indices": idx.gather(-1, order), "logits": output["logits"].gather(-1, order), "softmax": output["softmax"].gather(-1, order)}
+
+
+@pytest.mark.parametrize("precision", ["bf16", "fp8"])
 @pytest.mark.parametrize("tie_break", [1, 2], ids=["small", "large"])
-def test_sm90_compressed_indexer_tie_break_wrapper_and_plan(tie_break):
+def test_sm90_compressed_indexer_tie_break_wrapper_and_plan(precision, tie_break):
     _require_sm90()
-    sample = _sample(32, 8, "bf16", 24)
-    sample["q"].zero_()
-    sample["k"].zero_()
-    packed, bufs, result = _run([sample], "bf16", topk=4, q_causal_offsets=[0], tie_break=tie_break)
-    common = (packed["q"], packed["k"], packed["w"], packed["cu_q"], packed["cu_k"], bufs["cand_batch_offsets"])
-    plan = DSA.prepare_indexer_forward_top_k(
-        *common,
-        top_k=4,
-        max_seqlen_q=packed["max_q"],
-        max_seqlen_k=packed["max_k"],
-        max_candidate_count=bufs["cand_buffer"].numel(),
-        ratio=4,
-        sample_q_causal_offsets=packed["q_causal_offsets"],
-        return_softmax=False,
-        tie_break=tie_break,
-    )
-    out_idx = torch.empty((32, 4), dtype=torch.int32, device="cuda")
-    out_val = torch.empty((32, 4), dtype=torch.float32, device="cuda")
-    ws = torch.empty(plan.get_workspace_size(), dtype=torch.uint8, device="cuda")
-    plan.execute(*common, out_idx, out_val, workspace=ws, q_causal_offsets=packed["q_causal_offsets"])
-    for row in range(32):
-        visible = min(8, (row + 1) // 4)
-        valid = min(4, visible)
-        lo = visible - valid if tie_break == 2 else 0
-        expected = torch.arange(lo, lo + valid, device="cuda", dtype=torch.int32)
-        for actual in (result["indices"][row], out_idx[row]):
-            assert torch.equal(actual[actual >= 0].sort().values, expected)
+    samples = [_sample(24, 6, precision, 24), _sample(32, 8, precision, 25)]
+    for sample in samples:
+        sample["q"] = torch.zeros_like(sample["q"])
+        sample["k"] = torch.zeros_like(sample["k"])
+
+    def run_wrapper(chosen):
+        return _canonicalize_topk(_run(chosen, precision, topk=4, q_causal_offsets=[0] * len(chosen), tie_break=tie_break)[2])
+
+    def run_plan(chosen):
+        return _canonicalize_topk(_run_prepared_plan(chosen, precision, samples[0]["w"].dtype, topk=4, tie_break=tie_break))
+
+    for run in (run_wrapper, run_plan):
+        actual = assert_replays(lambda: run(samples), repeats=3, allowed_inf=ALLOWED_INF)
+        q_base = 0
+        for sample in samples:
+            q_len, k_len = sample["q"].shape[0], sample["k"].shape[0]
+            for row in range(q_len):
+                visible = min(k_len, (row + 1) // 4)
+                valid = min(4, visible)
+                lo = visible - valid if tie_break == 2 else 0
+                expected = torch.arange(lo, lo + valid, device="cuda", dtype=torch.int32)
+                got = actual["indices"][q_base + row]
+                assert torch.equal(got[got >= 0], expected)
+            q_base += q_len
+        individual = [snapshot(run([sample]), allowed_inf=ALLOWED_INF) for sample in samples]
+        for order in ((0, 1), (1, 0), (0, 0)):
+            chosen = [samples[index] for index in order]
+            packed = snapshot(run(chosen), allowed_inf=ALLOWED_INF)
+            q_base = 0
+            for index, sample in zip(order, chosen):
+                q_len = sample["q"].shape[0]
+                assert_bitwise({name: value[q_base : q_base + q_len] for name, value in packed.items()}, individual[index], f"batch order {order}")
+                q_base += q_len
 
 
 def test_sm90_compressed_indexer_caller_lse_buffer_enables_lse():
@@ -407,7 +421,7 @@ def test_sm90_compressed_indexer_cuda_graph_replay_changed_inputs(monkeypatch):
         graph.reset()
 
 
-def _prepare_plan(packed, offsets, count, *, topk=8, precision="bf16", deterministic=True, return_softmax=True, return_lse=True):
+def _prepare_plan(packed, offsets, count, *, topk=8, precision="bf16", deterministic=True, return_softmax=True, return_lse=True, tie_break=0):
     """Build the public plan from one packed sample contract."""
     return DSA.prepare_indexer_forward_top_k(
         packed["q"],
@@ -429,6 +443,7 @@ def _prepare_plan(packed, offsets, count, *, topk=8, precision="bf16", determini
         return_softmax=return_softmax,
         return_lse=return_lse,
         deterministic=deterministic,
+        tie_break=tie_break,
     )
 
 
@@ -463,13 +478,13 @@ def _execute_plan(plan, packed, offsets, outputs, workspace, stream=None):
     )
 
 
-def _run_prepared_plan(samples, precision, weight_dtype):
+def _run_prepared_plan(samples, precision, weight_dtype, *, topk=8, tie_break=0):
     """Pack, prepare, and execute one weight-dtype specialization."""
     packed = _pack(samples, [0] * len(samples))
     packed["w"] = packed["w"].to(weight_dtype)
     offsets, count = DSA.compress_topk_cand_buffer_size_thd(packed["cu_q"], packed["cu_k"], 4, packed["q_causal_offsets"])
-    plan = _prepare_plan(packed, offsets, count, precision=precision)
-    outputs = _plan_outputs(packed["q"].shape[0], 8)
+    plan = _prepare_plan(packed, offsets, count, topk=topk, precision=precision, tie_break=tie_break)
+    outputs = _plan_outputs(packed["q"].shape[0], topk)
     workspace = torch.empty(plan.get_workspace_size(), dtype=torch.uint8, device="cuda")
     _execute_plan(plan, packed, offsets, outputs, workspace)
     return {
