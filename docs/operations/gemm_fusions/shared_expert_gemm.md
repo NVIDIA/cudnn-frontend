@@ -31,7 +31,7 @@ from cudnn.ops import shared_expert_gemm_forward, shared_expert_gemm_workspace_s
 a = torch.randn(8192, 7168, device="cuda", dtype=torch.bfloat16)
 w1 = torch.randn(4096, 7168, device="cuda", dtype=torch.bfloat16)
 out = shared_expert_gemm_forward(a, w1, epilogue="swiglu", store_preactivation=True)
-act, h = out.c_tensor, out.preactivation_tensor
+act, h = out
 
 workspace = torch.zeros(shared_expert_gemm_workspace_size("counter"), dtype=torch.uint8, device="cuda")
 shared_expert_gemm_forward(a, w1, workspace=workspace, scheduler="counter")
@@ -40,6 +40,6 @@ shared_expert_gemm_forward(a, w1, workspace=workspace, scheduler="counter")
 ## Support
 
 - SM100 and SM107; SM103 is not supported and is declined. The CuTe DSL must provide the `sm_107a` target on SM107, and its compiler must be CUDA 13.4 or newer there (the `[cu13]` flavor of the DSL under a CUDA 13 driver; the default CUDA 12 flavor is declined); otherwise the call is declined with an error naming the requirement.
-- `N` of a SwiGLU GEMM is a multiple of 64; `K` of MXFP8 is a multiple of 32; tensors are 16-byte aligned.
+- `N` of a SwiGLU GEMM is a multiple of 64; `K` of MXFP8 is a multiple of 32; data operands and outputs are contiguous and 16-byte aligned; MXFP8 scale tensors are contiguous and 32-byte aligned.
 - Outputs are allocated when not passed in; pass them under CUDA graph capture. Quantized (MXFP8 or NVFP4) outputs are not produced: `C`, `H`, `dH` and the activation are BF16.
 - Tile `mma_tiler_mn` defaults to `(256, 256)` with `cluster_shape_mn=(2, 1)`.
