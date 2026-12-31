@@ -4772,7 +4772,12 @@ def sm100_paged_d128_split_class(facts) -> Tuple[int, bool]:
     # Whole-group tiles hold 128 // G tokens (dead tail rows when G does not divide 128).
     pack = group > 1 and _ceil_div(facts.s_q, 128 // group) * facts.h_kv < _ceil_div(facts.s_q, 128) * facts.h_q
     units, sm_count = _d128_thd_split_units(facts, group if pack else 1), facts.device_sm_count or 128
-    fits = (pack or units <= sm_count) if one_tile else 2 * units <= (3 if facts.s_kv >= 4096 else 1) * sm_count
+    # One-tile MHA has no group to pack; past one wave of units its single-Q split still beats the multi-Q tile on a 4K+ cache, at any
+    # batch within the partials budget.
+    mha_wave = (
+        group == 1 and facts.s_kv >= SM100_PAGED_D128_MHA_WAVE_SPLIT_MIN_KV and _sm100_paged_d128_split_partials(facts) <= SM100_PAGED_D128_PACKED_SPLIT_BYTES
+    )
+    fits = (pack or units <= sm_count or mha_wave) if one_tile else 2 * units <= (3 if facts.s_kv >= 4096 else 1) * sm_count
     capped = not one_tile and (facts.s_kv > 16384 or group == 16) and _ceil_div(2 * units, sm_count) > 2
     return (2, pack) if units and fits and not capped else (1, False)
 
@@ -4792,6 +4797,9 @@ SM100_PAGED_D128_WIDE_MAX_KV = 131072
 # sm100_paged_d128_mtp_heads_20261229).
 SM100_PAGED_D128_ONE_TILE_MAX_HEADS = 256
 SM100_PAGED_D128_ONE_TILE_MAX_KV = 262144
+# cc 10.0 / 10.3 one-tile MHA splits up to SM100_PAGED_D128_PACKED_MAX_B, and past one wave of units from this cache length (study
+# sm100_paged_d128_mha_q1_split_20261230).
+SM100_PAGED_D128_MHA_WAVE_SPLIT_MIN_KV = 4096
 SM107_PAGED_PREFILL_SPLIT_WAVES = 2  # Rubin paged d128 GQA (group >= 4) split budget past one Q tile, in waves of SMs
 # Rubin paged d128 on caches up to SM107_PAGED_SPLIT_WAVE_MAX_KV keys: a split that needs a second wave of CTAs must bring its loop work
 # (waves x KV tiles per partition) below SM107_PAGED_SPLIT_WAVE_MAX_WORK of the unsplit launch's (study rubin_paged_split_floor_20261127).
@@ -4815,17 +4823,22 @@ def sm100_paged_d128_one_tile(facts) -> bool:
     return facts.device_cc in SM100_PAGED_D128_WIDE_CCS and facts.thd and group > 0 and facts.s_q * group <= 128
 
 
+def _sm100_paged_d128_split_partials(facts) -> int:
+    """Bytes the device split reserves for partials: twice the declared Q capacity."""
+    capacity = facts.b * facts.s_q
+    if facts.max_total_seq_len_q is not None:
+        capacity = min(capacity, facts.max_total_seq_len_q)
+    return 2 * capacity * facts.h_q * (facts.d_v + 1) * 4
+
+
 def _sm100_paged_d128_max_b(facts) -> int:
-    """Past SM100_PAGED_D128_WIDE_MAX_B requests only one packed Q tile per unit splits: unsplit, the pair tile leaves most rows idle.
+    """Past SM100_PAGED_D128_WIDE_MAX_B requests only one Q tile per unit (a packed group, or MHA) splits: unsplit, the pair tile
+    leaves most rows idle.
 
     The device split reserves partials for twice the declared Q capacity. Past SM100_PAGED_D128_PACKED_SPLIT_BYTES a fixed caller
     workspace would deselect the split and fall to the unsplit pair tile, which trails the backend on G2 (#3480)."""
     group = facts.h_q // facts.h_kv if facts.h_kv else 0
-    capacity = facts.b * facts.s_q
-    if facts.max_total_seq_len_q is not None:
-        capacity = min(capacity, facts.max_total_seq_len_q)
-    partials = 2 * capacity * facts.h_q * (facts.d_v + 1) * 4
-    fits = group > 1 and facts.s_q * group <= 128 and partials <= SM100_PAGED_D128_PACKED_SPLIT_BYTES
+    fits = group >= 1 and facts.s_q * group <= 128 and _sm100_paged_d128_split_partials(facts) <= SM100_PAGED_D128_PACKED_SPLIT_BYTES
     return SM100_PAGED_D128_PACKED_MAX_B if fits else SM100_PAGED_D128_WIDE_MAX_B
 
 
