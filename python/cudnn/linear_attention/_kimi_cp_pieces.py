@@ -482,7 +482,9 @@ class CrossingPieceExchange:
     padding before saving M with AllGather. Head exchange keeps a shard of M.
     """
 
-    def __init__(self, bounds, size, rank, device, *, head_exchange=False):
+    def __init__(self, bounds, size, rank, device, *, head_exchange=False, hopper=False):
+        self.local_engine = "kda_hopper_cuda" if hopper else "kda_frost"
+        self.summary_engine = "kda_summary_hopper_cuda" if hopper else "kda_summary_frost"
         self.head_exchange = head_exchange
         self.bounds = tuple(bounds)
         self.size = size
@@ -686,7 +688,7 @@ class CrossingPieceExchange:
                 h_parts, m_parts = [], []
                 for tok_slice, cu, _ in crossing_runs:
                     _, rk, rv, rg, rbeta = (x[tok_slice] for x in inputs)
-                    h_p, m_p = ops.kimi_delta_attention_summary(rk, rv, rg, rbeta, cu, plan_name="kda_summary_frost", **gate)
+                    h_p, m_p = ops.kimi_delta_attention_summary(rk, rv, rg, rbeta, cu, plan_name=self.summary_engine, **gate)
                     h_parts.append(h_p)
                     m_parts.append(m_p)
                     self.forward_summary_tokens += len(rk)
@@ -717,7 +719,7 @@ class CrossingPieceExchange:
                 scale,
                 initial_state=None,
                 checkpoint_every_n_tokens=interval,
-                plan_name="kda_frost",
+                plan_name=self.local_engine,
                 output_buffer=output[block.tokens],
                 **gate,
             )
@@ -742,7 +744,7 @@ class CrossingPieceExchange:
                 scale,
                 initial_state=bnd,
                 checkpoint_every_n_tokens=cadence,
-                plan_name="kda_frost",
+                plan_name=self.local_engine,
                 output_buffer=output[tok_slice],
                 **gate,
             )
@@ -776,7 +778,7 @@ class CrossingPieceExchange:
                     rq, rk, _, rg, rbeta = (x[tok_slice] for x in inputs)
                     g_parts.append(
                         ops.kimi_delta_attention_summary_bwd(
-                            rq, rk, rg, rbeta, dout[tok_slice], cu, scale=scale, plan_name="kda_summary_frost", checkpoint_every_n_tokens=cadence, **gate
+                            rq, rk, rg, rbeta, dout[tok_slice], cu, scale=scale, plan_name=self.summary_engine, checkpoint_every_n_tokens=cadence, **gate
                         )
                     )
                     self.backward_summary_tokens += len(rq)
@@ -807,7 +809,7 @@ class CrossingPieceExchange:
                 d_final_state=None,
                 state_checkpoints=checkpoints,
                 checkpoint_every_n_tokens=interval,
-                plan_name="kda_frost",
+                plan_name=self.local_engine,
                 **gate,
             )
             _accumulate_gate_grads(parameter_grads, result)
@@ -834,7 +836,7 @@ class CrossingPieceExchange:
                 d_final_state=bnd,
                 state_checkpoints=checkpoints,
                 checkpoint_every_n_tokens=cadence,
-                plan_name="kda_frost",
+                plan_name=self.local_engine,
                 **gate,
             )
             _accumulate_gate_grads(parameter_grads, result)

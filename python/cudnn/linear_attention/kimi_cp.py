@@ -144,6 +144,7 @@ class Plan:
     sent_bytes: int = 0
     received_bytes: int = 0
     closed: bool = False
+    hopper: bool = False
     graphs: dict = field(default_factory=dict, repr=False)
 
     # A None boundary selects the prepared piece exchange for that head count.
@@ -171,7 +172,7 @@ class Plan:
 
 @cudnn_api(stability="experimental")
 def prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, head_exchange=False):
-    """Collectively prepare an eager KDA plan for equal contiguous THD shards on SM100.
+    """Collectively prepare an eager KDA plan for equal contiguous THD shards on SM90 and SM100.
 
     This setup step builds a shared plan for both forward and backward.
     All members of the NCCL process group supply identical 1D CPU int32 or int64
@@ -179,8 +180,9 @@ def prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, head_exchange=False):
     Set the current CUDA device before calling. Preparation initializes the
     communicator and confirms that all ranks built their plans from matching
     offsets. Each forward must use the same output head count on all ranks.
-    In eligible short-boundary packs, a 64-head forward can select a different
-    prepared route. Set head_exchange=True on every rank to shard compact
+    SM90 uses compact pieces for all packs. On SM100, eligible short chains
+    can use neighbor exchange with 64 output heads.
+    Set head_exchange=True on every rank to shard compact
     crossing scans by output head using two all-to-alls per direction when
     there is at least one head per rank. Neighbor routes keep priority.
     Inspect plan.strategy_for_heads(Hout) for the route used.
@@ -209,7 +211,7 @@ def _prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, strategy=None, pieces_pe
         offsets = array("q", bounds)
         if sys.byteorder != "little":
             offsets.byteswap()
-        signature = hashlib.blake2b(repr((strategy, pieces_per_rank, boundary_split, head_exchange)).encode("ascii"), digest_size=16)
+        signature = hashlib.blake2b(repr((strategy, pieces_per_rank, boundary_split, head_exchange, plan.hopper)).encode("ascii"), digest_size=16)
         signature.update(offsets)
         local.copy_(torch.tensor([[1, *signature.digest()]], dtype=torch.uint8, device="cpu"))
     finally:
@@ -241,23 +243,29 @@ def _prepare_strategy(strategy=None, pieces_per_rank=None, boundary_split=None):
 def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split, head_exchange):
     from .frost.engine import check_frost_la_runtime
 
-    check_frost_la_runtime("KDA CP")
+    hopper = check_frost_la_runtime("KDA CP", state_chain_only=True) == 90
     size, rank = dist.get_world_size(cp_group), dist.get_rank(cp_group)
     layout = Layout.from_bounds(bounds, size, rank)
     if layout.offsets[-1] > torch.iinfo(torch.int32).max:
         raise ValueError("local token slab exceeds int32 offsets")
     automatic = strategy == "auto"
-    if automatic:
+    if hopper:
+        if not automatic or pieces_per_rank is not None:
+            raise ValueError("SM90 KDA CP requires the automatic compact piece schedule")
+        strategy = "pieces"
+    elif automatic:
         strategy = _select_strategy(bounds, size)
         if strategy == "pieces" and pieces_per_rank == 1:
             strategy = "baseline"
     cu = torch.tensor(layout.offsets, device="cuda", dtype=torch.int32)
     ranks = tuple(dist.get_global_rank(cp_group, i) for i in range(size))
-    plan = Plan(layout, cp_group, ranks, cu, strategy)
+    plan = Plan(layout, cp_group, ranks, cu, strategy, hopper=hopper)
     if strategy == "pieces":
         from ._kimi_cp_pieces import CrossingPieceExchange, PieceExchange, PiecePartition
 
-        if automatic and pieces_per_rank is None:
+        if hopper:
+            plan.compact_pieces = CrossingPieceExchange(bounds, size, rank, cu.device, head_exchange=head_exchange, hopper=True)
+        elif automatic and pieces_per_rank is None:
             partition = PiecePartition(bounds, size, 2)
             alternative = partition.compact_route(bounds)
             slab = layout.offsets[-1]
@@ -354,6 +362,8 @@ class Saved:
     frames: dict | None = None
     beta_dtype: torch.dtype | None = None
     gate: dict = field(default_factory=dict, repr=False)
+    raw_qk: tuple = field(default=(), repr=False)
+    raw_gate: torch.Tensor | None = field(default=None, repr=False)
     ready: torch.cuda.Event = field(init=False)
 
     def __post_init__(self):
@@ -397,13 +407,51 @@ def _rank_boundary(plan, inputs, reverse, scale, cadence, gate, dout=None):
     return outputs[0], outputs[1], context
 
 
+def _qk_l2norm(x, grad=None):
+    # The KDA norm adds epsilon to the squared length. Reconstruct the FP32
+    # projection in backward rather than projecting with rounded BF16 values.
+    value = x.float()
+    inv = torch.rsqrt(value.square().sum(-1, keepdim=True) + 1e-6)
+    unit = value * inv
+    if grad is None:
+        return unit.to(x.dtype)
+    grad = grad.float()
+    return ((grad - unit * (unit * grad).sum(-1, keepdim=True)) * inv).to(x.dtype)
+
+
+def _hopper_gate(g, gate, grad=None):
+    # The Hopper summaries and both local passes must see the same FP32 log
+    # decay. Recompute the sigmoid when differentiating the original logits.
+    if not gate:
+        return g.float() if grad is None else (grad.to(g.dtype),)
+    bound = gate["gate_lower_bound"]
+    bound = -5.0 if bound is None else float(bound)
+    a_log, bias = gate["a_log"], gate["dt_bias"]
+    shifted = g.float() if bias is None else g.float() + bias
+    amplitude = 1.0 if a_log is None else a_log.exp()[:, None]
+    prob = torch.sigmoid(shifted * amplitude)
+    if grad is None:
+        return prob.mul_(bound)
+    dg = torch.ops.aten.sigmoid_backward(grad, prob).mul_(bound).mul_(amplitude)
+    if a_log is None and bias is None:
+        return (dg.to(g.dtype),)
+    da = None if a_log is None else (dg * shifted).sum((0, 2))
+    db = None if bias is None else dg.sum(0)
+    return dg.to(g.dtype), da, db
+
+
 @torch.no_grad()
-def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tokens=None, safe_gate=True, gate_lower_bound=None, a_log=None, dt_bias=None):
+def kda_cp_forward(
+    q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tokens=None, safe_gate=True, gate_lower_bound=None, a_log=None, dt_bias=None, use_qk_l2norm=False
+):
     """Run explicit THD forward and return (output, per-invocation saved state).
 
     Accepts matching FP16 or BF16 Q/K/V, gate logits (or log gates with safe_gate=False) and activated beta, equal 128-wide
     heads, and checkpoint intervals divisible by 16 (default 16, zero disables periodic checkpoints). The smaller of Hq and Hv must divide the
     larger. Hk must equal either count, and output and dO have max(Hq, Hv) heads.
+    SM90 requires BF16 Q/K/V with equal head counts and no periodic checkpoints
+    (the default on SM90). Set use_qk_l2norm=True for raw Q/K, including the
+    normalization derivative in backward. Otherwise supply normalized Q/K.
     Lazy negative views are materialized before communication.
     Inputs remain live and unmodified through backward. Each process issues calls
     on its current CUDA stream in group order.
@@ -417,13 +465,17 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     if not min(q.shape[1], v.shape[1]) or heads % min(q.shape[1], v.shape[1]) or k.shape[1] not in (q.shape[1], v.shape[1]):
         raise ValueError("KDA requires compatible Q/K/V head counts")
     if g.shape[1] != heads or beta.shape[1] != heads or any(x.shape[2] != 128 for x in tensors[:4]):
-        raise ValueError("SM100 CP expects 128-wide heads and one gate and beta per output head")
+        raise ValueError("KDA CP expects 128-wide heads and one gate and beta per output head")
     if q.dtype not in (torch.float16, torch.bfloat16) or k.dtype != q.dtype or v.dtype != q.dtype or beta.dtype not in (q.dtype, torch.float32):
         raise ValueError("expected matching half-precision Q/K/V and IO-precision or FP32 beta")
     if g.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError("expected FP16, BF16 or FP32 gates")
     if type(safe_gate) is not bool:
         raise TypeError("safe_gate must be a bool")
+    if type(use_qk_l2norm) is not bool:
+        raise TypeError("use_qk_l2norm must be a bool")
+    if plan.hopper and (q.dtype != torch.bfloat16 or q.shape[1] != v.shape[1]):
+        raise ValueError("SM90 KDA CP requires BF16 Q/K/V with equal head counts")
     gate = {}
     if safe_gate:
         for name, param, shape in (("a_log", a_log, (heads,)), ("dt_bias", dt_bias, (heads, 128))):
@@ -433,9 +485,13 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     elif any(x is not None for x in (a_log, dt_bias, gate_lower_bound)):
         raise ValueError("gate parameters require safe_gate=True")
     scale = k.shape[-1] ** -0.5 if scale is None else scale
-    cadence = 16 if checkpoint_every_n_tokens is None else checkpoint_every_n_tokens
+    cadence = checkpoint_every_n_tokens
+    if cadence is None:
+        cadence = 0 if plan.hopper else 16
     if type(cadence) is not int or cadence < 0 or cadence % 16:
         raise ValueError("checkpoint cadence must be zero or a positive multiple of 16")
+    if plan.hopper and cadence:
+        raise ValueError("SM90 KDA CP requires checkpoint_every_n_tokens=0 or None")
     current = torch.cuda.current_stream(plan.cu.device)
     current.wait_event(plan.ready)
     for tensor in (*tensors, *plan.offset_tensors, *(p for p in (a_log, dt_bias) if p is not None)):
@@ -456,9 +512,16 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     if dt_bias is not None:
         # FROST vector-loads the bias with a 16-byte alignment assumption.
         gate["dt_bias"] = _aligned_thd(dt_bias)
-    tensors = (q, k, v, g, beta)
-    out, saved = _forward(tensors, plan, scale, cadence, gate)
+    raw_qk = (q, k) if use_qk_l2norm else ()
+    if use_qk_l2norm:
+        q, k = _qk_l2norm(q), _qk_l2norm(k)
+    raw_gate = g if plan.hopper else None
+    if plan.hopper:
+        g, beta = _hopper_gate(g, gate), beta.float()
+    out, saved = _forward((q, k, v, g, beta), plan, scale, cadence, {} if plan.hopper else gate)
     saved.gate = gate
+    saved.raw_qk = raw_qk
+    saved.raw_gate = raw_gate
     return out, saved
 
 
@@ -508,7 +571,7 @@ def kda_cp_backward(dO, saved):
         raise ValueError("dO must match the local KDA output")
     current = torch.cuda.current_stream(plan.cu.device)
     dO.record_stream(current)
-    for tensor in (*saved.inputs, *(p for p in (saved.gate.get("a_log"), saved.gate.get("dt_bias")) if p is not None)):
+    for tensor in (*saved.inputs, *saved.raw_qk, *(p for p in (saved.raw_gate, saved.gate.get("a_log"), saved.gate.get("dt_bias")) if p is not None)):
         tensor.record_stream(current)
     if current != saved.stream:
         current.wait_event(saved.ready)
@@ -520,9 +583,19 @@ def kda_cp_backward(dO, saved):
                 if tensor is not None:
                     tensor.record_stream(current)
     dO = _aligned_thd(dO)
-    parameter_grads = [None, None] if saved.gate.get("a_log") is not None or saved.gate.get("dt_bias") is not None else None
+    parameter_grads = None
+    if not plan.hopper and (saved.gate.get("a_log") is not None or saved.gate.get("dt_bias") is not None):
+        parameter_grads = [None, None]
     grads = _backward(dO, saved, parameter_grads)
-    return (*grads, *parameter_grads) if parameter_grads is not None else grads
+    if plan.hopper:
+        dg, *params = _hopper_gate(saved.raw_gate, saved.gate, grads[3])
+        grads = (*grads[:3], dg, grads[4], *params)
+    elif parameter_grads is not None:
+        grads = (*grads, *parameter_grads)
+    if saved.raw_qk:
+        q, k = saved.raw_qk
+        return _qk_l2norm(q, grads[0]), _qk_l2norm(k, grads[1]), *grads[2:]
+    return grads
 
 
 def _accumulate_gate_grads(acc, result):
@@ -541,7 +614,8 @@ def _backward(dO, saved, parameter_grads):
     if boundary is not None:
         return boundary.backward(dO, saved, parameter_grads)
     if plan.compact_pieces is not None:
-        return plan.compact_pieces.backward(saved.inputs, plan, saved.scale, saved.cadence, dO, saved, gate=saved.gate, parameter_grads=parameter_grads)
+        gate = {} if plan.hopper else saved.gate
+        return plan.compact_pieces.backward(saved.inputs, plan, saved.scale, saved.cadence, dO, saved, gate=gate, parameter_grads=parameter_grads)
     if saved.piece_transitions is not None:
         return plan.piece_exchange.backward(dO, saved, parameter_grads)
     rows, trans, ctx = _rank_boundary(plan, saved.inputs, True, saved.scale, saved.cadence, saved.gate, dO)

@@ -14,14 +14,20 @@ __all__ = ["prepare_kda_cp", "kda_cp_forward", "kda_cp_backward"]
 
 
 @cudnn_api(stability="experimental")
-def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tokens=None, safe_gate=True, gate_lower_bound=None, a_log=None, dt_bias=None):
+def kda_cp_forward(
+    q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tokens=None, safe_gate=True, gate_lower_bound=None, a_log=None, dt_bias=None, use_qk_l2norm=False
+):
     """Return a TupleDict with output and saved, in that order.
 
     Each rank supplies local Q/K/V as [T, H, 128] in the same FP16 or BF16
     dtype. Hout is max(Hq, Hv), the smaller count must divide the larger and
     Hk must equal Hq or Hv. Hout must match across CP ranks.
+    On SM90, Q/K/V must be BF16 with equal head counts. Pass use_qk_l2norm=True
+    for raw Q/K. This applies x / sqrt(sum(x**2) + 1e-6) per token and head in
+    FP32, then casts back to the input dtype. Backward includes its derivative.
+    Otherwise the caller supplies normalized Q/K.
     Gates [T, Hout, 128] accept FP16, BF16 or FP32.
-    By default g holds raw logits. The kernel computes log decay as
+    By default g holds raw logits. The operation computes log decay as
     gate_lower_bound * sigmoid(exp(a_log) * (g + dt_bias)), with defaults
     -5.0, zero and zero respectively. Optional contiguous FP32 parameters
     have shapes [Hout] and [Hout,128]. Pass safe_gate=False for activated log gates.
@@ -29,7 +35,8 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     beta with odd Hout uses FP32 storage for four-byte-aligned token cuts.
     Aligned THD views are retained. Incompatible views are packed before communication. The newly allocated
     output has shape [T, Hout, 128] and the Q dtype. Scale defaults to 1/sqrt(128).
-    Checkpoint intervals are multiples of 16 tokens, defaulting to 16. Zero
+    SM90 accepts None or zero for checkpoint_every_n_tokens and stores no periodic checkpoints.
+    On SM100, checkpoint intervals are multiples of 16 tokens, defaulting to 16. Zero
     disables periodic checkpoints. All ranks call on their current CUDA streams
     in matching order. Keep inputs unmodified until this forward's explicit
     backward finishes. Each call owns its saved state.
@@ -50,6 +57,7 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
             gate_lower_bound=gate_lower_bound,
             a_log=a_log,
             dt_bias=dt_bias,
+            use_qk_l2norm=use_qk_l2norm,
         )
         saved.beta_dtype = beta.dtype
     return TupleDict(output=output, saved=saved)

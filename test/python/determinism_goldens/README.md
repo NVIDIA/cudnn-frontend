@@ -5810,6 +5810,10 @@ torchrun --standalone --nproc-per-node=8 -m pytest --noconftest -q -o addopts=''
 torchrun --standalone --nproc-per-node=8 -m pytest --noconftest -q -o addopts='' linear_attention/test_kimi_cp_exchange.py -k test_auto_distributed_replay
 ```
 
+### Packed KDA safe-gate and Q/K normalization on SM90
+
+Run `torchrun --standalone --nproc-per-node=4 -m pytest -m L0 linear_attention/test_kimi_cp_exchange.py::test_hopper_cp_safe_gate_l2norm` from `test/python`. The test uses an uneven head split, a local document between two crossing fragments, BF16 activations and a non-default gate bound. Compact AllGather supplies the byte reference. The FP64 reference includes the sum of replicated parameter gradients across the group. GPU replay remains unverified.
+
 ### Packed KDA safe-gate replay on SM100
 
 On 2026-12-07, four SM100 ranks ran the grouped-KV replay tests from `45a366f00` with PyTorch `2.8.0a0+34c6371d24.nv25.08`, CUDA 13.0, NCCL 2.27.7, cuDNN 9.19.0, CuTe DSL 4.8.0 and TVM FFI 0.1.16. Each of ranks 0, 1, 2 and 3 reported **2 passed, 0 failed, 0 skipped** (55.01–55.03 s per rank).

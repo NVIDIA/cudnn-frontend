@@ -58,6 +58,7 @@ def test_short_chain_dispatch(monkeypatch):
     from unittest.mock import Mock
 
     import torch.distributed as dist
+    from cudnn.linear_attention.kimi_cp import kda_cp_forward
     from cudnn.ops import prepare_kda_cp
 
     # Prepare rank zero of a CP32 pack on the host. The first document spans two slabs.
@@ -91,6 +92,16 @@ def test_short_chain_dispatch(monkeypatch):
         assert plan.strategy_for_heads(16) == "pieces"
     with pytest.raises(ValueError, match="head_exchange"):
         prepare_kda_cp(bounds, None, head_exchange=1)
+
+    sys.modules["cudnn.linear_attention.frost.engine"].check_frost_la_runtime.return_value = 90
+    with closing(prepare_kda_cp(bounds, None, head_exchange=True)) as plan:
+        assert plan.strategy_for_heads(64) == "head_exchange"
+        assert plan.strategy_for_heads(16) == "pieces"
+        assert plan.boundary_for_heads(64) is None
+        q = torch.empty(slab, 1, 128, dtype=torch.bfloat16)
+        for options, error in (({"checkpoint_every_n_tokens": 16}, "checkpoint_every_n_tokens"), ({"use_qk_l2norm": 1}, "use_qk_l2norm")):
+            with pytest.raises((TypeError, ValueError), match=error):
+                kda_cp_forward(q, q, q, q, q[:, :, 0], plan=plan, **options)
 
 
 @pytest.mark.L0
@@ -1374,3 +1385,106 @@ def test_kda_cp_public_api_metadata():
         ("kda_cp_backward", kda_cp_backward),
     ):
         assert api_info(fn) == ApiInfo(f"cudnn.ops.{name}", "experimental")
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("learn_amplitude,learn_bias", [(False, False), (True, False), (False, True), (True, True)])
+def test_cp_input_gradients(learn_amplitude, learn_bias):
+    from cudnn.linear_attention.kimi_cp import _hopper_gate, _qk_l2norm
+
+    generator = torch.Generator().manual_seed(42)
+    x = torch.randn(11, 3, 128, generator=generator)
+    x[0].zero_()
+    x.requires_grad_()
+    dy = torch.randn(x.shape, generator=generator)
+    unit = x / torch.sqrt(x.square().sum(-1, keepdim=True) + 1e-6)
+    torch.testing.assert_close(_qk_l2norm(x), unit)
+    torch.testing.assert_close(_qk_l2norm(x, dy), torch.autograd.grad(unit, x, dy)[0])
+
+    a = torch.randn(3, generator=generator, requires_grad=learn_amplitude)
+    b = torch.randn(3, 128, generator=generator, requires_grad=learn_bias)
+    gate = dict(gate_lower_bound=-3.5, a_log=a if learn_amplitude else None, dt_bias=b if learn_bias else None)
+    logits = (x + b if learn_bias else x) * (a.exp()[:, None] if learn_amplitude else 1)
+    value = -3.5 * logits.sigmoid()
+    torch.testing.assert_close(_hopper_gate(x, gate), value)
+    expected = torch.autograd.grad(value, [t for t in (x, a, b) if t.requires_grad], dy)
+    actual = _hopper_gate(x, gate, dy)
+    torch.testing.assert_close(tuple(g for g in actual if g is not None), expected)
+
+
+@pytest.mark.L0
+@pytest.mark.xdist_group(name="gpu_exclusive")
+def test_hopper_cp_safe_gate_l2norm():
+    """Run under torchrun. A junction and an uneven head split exercise both transposes."""
+    import os
+
+    import torch.distributed as dist
+    from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
+    from determinism_utils import assert_bitwise, snapshot
+    from linear_attention.reference_kda import kda_reference
+
+    size = int(os.environ.get("WORLD_SIZE", "1"))
+    if size not in (4, 8, 16) or "LOCAL_RANK" not in os.environ or not dist.is_nccl_available():
+        pytest.skip("requires torchrun with 4, 8 or 16 NCCL ranks")
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    own_group = not dist.is_initialized()
+    if own_group:
+        dist.init_process_group("nccl", device_id=device)
+    try:
+        group, rank = dist.group.WORLD, dist.get_rank()
+        slab, heads = 32, size + 1
+        total = size * slab
+        bounds = torch.tensor([0, slab + 9, slab + 13, total - 5, total], dtype=torch.int32)
+        gen = torch.Generator().manual_seed(335)
+
+        def draw(*shape):
+            return torch.randn(shape, generator=gen).to(device)
+
+        q, k, v, dy = (draw(total, heads, 128).bfloat16() for _ in range(4))
+        g = (draw(total, heads, 128) - 5).bfloat16()
+        beta = draw(total, heads).sigmoid().bfloat16()
+        a, bias = draw(heads) * 0.1, draw(heads, 128) * 0.1
+        sl = slice(rank * slab, (rank + 1) * slab)
+
+        def run(plan):
+            out, saved = kda_cp_forward(
+                q[sl], k[sl], v[sl], g[sl], beta[sl], plan=plan, safe_gate=True, gate_lower_bound=-3.5, a_log=a, dt_bias=bias, use_qk_l2norm=True
+            )
+            return dict(output=out, **kda_cp_backward(dy[sl], saved))
+
+        with closing(prepare_kda_cp(bounds, group)) as base, closing(prepare_kda_cp(bounds, group, head_exchange=True)) as exchange:
+            if not exchange.hopper:
+                pytest.skip("requires the SM90 KDA CP route")
+            assert exchange.strategy_for_heads(heads) == "head_exchange"
+            assert base.strategy_for_heads(heads) == "pieces"
+            expected = run(base)
+            result = run(exchange)
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                replay = run(exchange)
+            torch.cuda.current_stream().wait_stream(stream)
+            # Finish every exchange before raising a rank-local assertion.
+            with _collective_checks(group):
+                assert_bitwise(snapshot(result), snapshot(expected), "SM90 compact AllGather")
+                assert_bitwise(snapshot(replay), result, "SM90 head exchange replay")
+                assert 0 < exchange.sent_bytes < 2 * base.sent_bytes
+
+        # The two transports share local kernels. Check the full derivative
+        # independently, including each rank's share of both gate reductions.
+        xs = [x.double().requires_grad_() for x in (q, k, v, g, beta, a, bias)]
+        qf, kf = (x / (x.square().sum(-1, keepdim=True) + 1e-6).sqrt() for x in xs[:2])
+        ref, _ = kda_reference(*(x[None] for x in (qf, kf, *xs[2:5])), cu_seqlens=bounds, safe_gate=True, gate_lower_bound=-3.5, a_log=xs[5], dt_bias=xs[6])
+        grads = torch.autograd.grad(ref, xs, dy.double()[None])
+        for key in ("d_a_log", "d_dt_bias"):
+            dist.all_reduce(result[key], group=group)
+        with _collective_checks(group):
+            references = (ref[0, sl], *(x[sl] for x in grads[:5]), *grads[5:])
+            for (name, value), reference in zip(result.items(), references, strict=True):
+                error = (value.double() - reference).norm() / reference.norm().clamp_min(1e-12)
+                assert error < (0.02 if name == "output" else 0.05), (name, error)
+    finally:
+        if own_group:
+            dist.destroy_process_group()

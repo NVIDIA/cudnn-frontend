@@ -2360,6 +2360,10 @@ numerical pass; it does not fix the backend's unsupported scale domain.
 These tests do not qualify SM120, the supported DSL floor, CUDA 12, arbitrary
 GEMM configurations, or strict golden hashes.
 
+### Packed distributed KDA on SM90
+
+The SM90 compact route uses BF16 Q/K/V and FP32 summaries. The distributed L0 test compares head exchange with compact AllGather for raw Q/K, safe-gate logits and replicated gate parameters. It checks the output and all seven local gradients and compares the assembled derivative with an independent FP64 recurrence. GPU replay and batch invariance remain unverified.
+
 ### Packed distributed KDA on SM100
 
 The explicit [packed KDA context parallelism](/operations/LinearAttention/kda_cp) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/kda_cp.md)) prepares its communication routes from CPU document boundaries. Each forward selects its prepared route using the output head count shared by all ranks. The four- and eight-rank L0 replay covers BF16 activations, FP32 log gates (`safe_gate=False`) and beta, K=V=128 and checkpoint interval 16. It compares output and all five gradients byte-for-byte between automatic and explicit selection of the same strategy. A closed-form impulse also checks the output and five gradients in BF16 and FP16, including repeated execution with misaligned inputs. Adjacent crossing documents exercise separate and batched P2P with the same KDA calls. An aligned 16-token target also replays alone, reordered and duplicated with different neighbors under all three explicit routes. The separate correctness harness checks against FP64. Changing the partition or the selected grouping can change floating-point association. Fixed reference schedules are available in the benchmark and accuracy harnesses.
