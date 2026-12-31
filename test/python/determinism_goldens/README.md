@@ -4,6 +4,22 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM103 D128 half in-launch reduction: single-Q and swap-AB (2026-12-31 PT)
+
+The D128 cells of `sdpa/frost/sdpa_decode_cluster_reduce_sm100.py` (collected through
+`test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce`) run on compute capability 10.3 for the D128 single-Q tile
+(`sdpa_fwd_sm100_d128_single_q`) and the half swap-AB tile's D128 rendering (`sdpa_fwd_sm100_d256_swap_ab`, eight and
+sixteen live columns) with `CLUSTER_K_REDUCE=1`: the cells of the SM100 records below, each against the float64 reference,
+O and FP32 Stats byte for byte against the two-launch plan of the same split, batch invariance and replay. The D256
+cells skip there (the D256 form is declined on 10.3).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| GB300 (SM103, 152 SMs, 1400 W) | cuDNN 9.30.0.39, CUDA 13.0 (PyTorch 2.14.1), CuTe DSL 4.8.0, Python 3.12 | `pytest -k TestClusterReduce sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py` | 22 passed, 71 skipped (D256 and the other tiles' cells) |
+
+Not covered: SM103 SM counts other than 152 (the heuristics do not apply the form there; B300 unmeasured), golden
+records for the D128 forms, and equality across split counts or with the unsplit plan (not expected).
+
 ### GDP window calls on rows of the long size (2026-12-28 PT)
 
 A window call (`num_accepted_tokens`) of `gated_delta_product(..., call_invariant=True, open_chunk=...)` and of
