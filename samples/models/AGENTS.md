@@ -1241,6 +1241,12 @@ The two projections of a linear-attention layer of a pass run on a graph the sam
   Python. At few rows two kernels can be level while their calls differ. Time both and say which one decided.
 - A row that is read back, not named: the graph names no engine, so the adapter holds the name the planned graph
   states. An installation that plans the graph elsewhere is a decline with both names, before the load.
+- An engine launches more than the kernels of its multiply: by its plan for a row count the batch-invariant multiply
+  splits the input width over a workspace and folds the partials with a kernel of its own. Trace a pass at a row
+  count of each form the plan takes, and declare a kernel that is the engine's and not its family's beside the
+  engine (`census.ENGINE_PARTS`): the call's where its block declares that engine, never in the place of a kernel of
+  the family. Detector: `test_the_kernel_check_of_a_traced_pass_takes_the_fold_of_the_multiply_in_a_call_of_its_row_alone`
+  (`test_model_samples_prompt_layer.py`).
 - A cache keyed by a device is keyed by the name the device's tensors state. A session may be handed `cuda` with no
   ordinal; a tensor made there says `cuda:0`, so a graph kept under the handed name is not found by its first call.
   Key by type and ordinal (`fe._ordinal`); a host test states the current device and hands the plan both names.

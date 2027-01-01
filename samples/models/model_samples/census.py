@@ -268,6 +268,11 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
     # operands without one (the engine that serves a matmul graph under the numerical note BATCH_INVARIANT).  A name carries
     # the tile of its multiply, never the rows or the weight of a call: which of them a call launches is the engine's plan for the call's shape
     ("batch_invariant_gemm", re.compile(r"^cudnn_kernel_cutlass_kernel_cudnngemmbatch_invariant_quantizedkernel(?:Scaled)?BlockGemm_")),
+    # the fold of that multiply.  Where the engine's plan for a call's shape splits the input width over a workspace, its
+    # kernel writes one fp32 partial per chunk and this kernel adds them in the order of the chunks and writes the output:
+    # one launch more of the call, behind the multiply's.  The name carries the chunk count and the fp32 partials the
+    # kernel reads.  It is a kernel of that engine and no member of its family (``ENGINE_PARTS``)
+    ("batch_invariant_fold", re.compile(r"^cudnn_kernel_cutlass__fold_\d+_tensorptrf32_gmem_")),
     ("gate_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_quant_")),
     ("gate_row_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_row_quant_")),
     ("add_norm_quant", re.compile(r"^cudnn_kernel_cutlass_frost_add_rms_norm_quant_")),
@@ -331,6 +336,10 @@ FAMILY_IDS = ("cublas", "pytorch")
 #: its ``engine`` entries) and the families its row declares: the kernels of cuDNN Frontend that no entry names -- what
 #: an engine launches around its own.  The family of another operation's engine is no member: a call that launches it fails
 ENGINE_AROUND = "cudnn_fe"
+#: the kernels an engine launches that are its own and no member of its family, by the engine's id.  In a call of a block that
+#: declares the engine they are the call's, beside the family's and never in its place: the call still launches a kernel
+#: of the family, so one of these alone fails it by the engine's name.  In any other call they fail by the call's name
+ENGINE_PARTS = {"batch_invariant_gemm": ("batch_invariant_fold",)}
 COPY = "copy"
 #: a copy is a record of the profiler's copy or fill categories -- or, for the copy node of a replayed launch graph that was
 #: captured before the process's first profiler pass, a kernel record of this name
@@ -490,6 +499,11 @@ def split_calls(records: Sequence[Launch], mark: int = CALL_MARK_BYTES) -> Tuple
     return calls, current, sized
 
 
+def _engine_parts(engine) -> set:
+    """The ids of the kernels the engines ``engine`` (ids) launch beside their families (:data:`ENGINE_PARTS`)."""
+    return {part for kernel_id in engine for part in ENGINE_PARTS.get(kernel_id, ())}
+
+
 @dataclass
 class TracedPass:
     """One traced prompt pass against the plan of the pass, call by call: the kernel check of a pass.
@@ -506,7 +520,9 @@ class TracedPass:
       no other kernel and no copy.  What a call launches in front of the first and behind the last is of a family
       its row declares beside them, as in every other call;
     * a block with an ``engine`` entry launched at least one kernel of that family.  Which kernels and how many is the
-      operation's plan for the call and is printed, never gated;
+      operation's plan for the call and is printed, never gated.  A kernel such an engine launches beside its family
+      (:data:`ENGINE_PARTS`: the fold of the batch-invariant multiply) is the call's where its block declares that
+      engine, and stands in for no kernel of the family;
     * a kernel of cuDNN Frontend in a call whose block declares none fails by the call's name;
     * what the pass itself launches behind its last block call (``tail``: the copy of the last row of every sequence
       into the state's buffer, a kernel of PyTorch's where the rows are not one block of memory) is PyTorch's own:
@@ -536,7 +552,8 @@ class TracedPass:
         what the engine launches around them: what the lines of :meth:`details` print."""
         engine = {kernel.id for kernel in self.sites[index].kernels if kernel.relation == "engine"}
         cc = plan_class(self.sites)
-        return Counter(record.name for record in self.calls[index] if record.kind != COPY and engine and canonical(record, cc) in (*engine, ENGINE_AROUND))
+        own = (*engine, *_engine_parts(engine), ENGINE_AROUND)
+        return Counter(record.name for record in self.calls[index] if record.kind != COPY and engine and canonical(record, cc) in own)
 
     def engine_launches(self, index: int) -> int:
         """Of call ``index``: its launches of the kernels of its block's ``engine`` entries, all of them together -- not
@@ -563,6 +580,7 @@ class TracedPass:
             planned = [kernel.id for kernel in site.kernels if kernel.relation == "exact" for _ in range(kernel.launches)]  # in the row's order
             exact = Counter(planned)  # a kernel the row names twice: its launches over both
             engine = {kernel.id for kernel in site.kernels if kernel.relation == "engine"}
+            parts = _engine_parts(engine)  # what those engines launch beside their families: the call's, never in a family's place
             families = {kernel.id for kernel in site.kernels if kernel.relation in ("fallback", "host")}
             found: Counter = Counter()
             ids = [canonical(record, cc) for record in self.calls[index]]
@@ -572,7 +590,7 @@ class TracedPass:
                 found[kernel_id] += 1
                 if not kernel_id:
                     wrong.append(f"{site.name}: launched a kernel that no pattern names: {_short(record.name)}")
-                elif kernel_id in exact or kernel_id in engine or (engine and kernel_id == ENGINE_AROUND):
+                elif kernel_id in exact or kernel_id in engine or kernel_id in parts or (engine and kernel_id == ENGINE_AROUND):
                     continue
                 elif kernel_id in families or FAMILY_OF.get(kernel_id) in families:
                     continue
