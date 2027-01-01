@@ -1439,7 +1439,8 @@ def test_hopper_cp_safe_gate_l2norm(monkeypatch):
         dist.init_process_group("nccl", device_id=device)
     try:
         group, rank = dist.group.WORLD, dist.get_rank()
-        slab, heads = 32, size + 1
+        # Keep the head split uneven. CP16 also exercises the wide H/M kernel.
+        slab, heads = 32, 2 * size + 1
         total = size * slab
         bounds = torch.tensor([0, slab + 9, slab + 13, total - 5, total], dtype=torch.int32)
         gen = torch.Generator().manual_seed(335)

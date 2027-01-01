@@ -138,7 +138,7 @@ arbitrary user callbacks.
 | `kimi_delta_attention` (KDA) | fprop, bprop | FP16 | Unverified | SM103: Supported (re-verified after FP16 FP32-residual update); SM100: Unverified on updated FP16 residual path (retained from earlier run) | Unverified on updated FP16 residual path (retained from earlier run) |
 | `kimi_delta_attention` (KDA) | fprop, bprop | BF16 | Supported for the CUDA K=V=128 path below | Supported | Supported |
 | `kimi_delta_attention`, `plan_name="kda_hopper_cuda"` | fprop, bprop | BF16 Q/K/V; FP32 gates and state | Supported for the qualified configurations below | Unsupported | Unsupported |
-| `kimi_delta_attention_summary` | state / transition summary | BF16 inputs, FP32 outputs | Supported | H and M repeatability and batch invariance verified on SM100 and SM103 with `batch_invariant=True`, K=128, V=64 | Unverified |
+| `kimi_delta_attention_summary` | state / transition summary | BF16 inputs, FP32 outputs | Supported for K=V=128, including packed unseeded forward at 32 or more heads | H and M repeatability and batch invariance verified on SM100 and SM103 with `batch_invariant=True`, K=128, V=64 | Unverified |
 | `kimi_delta_attention_summary` | state / transition summary | FP16 inputs, FP32 outputs | Unsupported | SM103: H and M repeatability and batch invariance verified with `batch_invariant=True`, K=128, V=64. SM100 unverified | Unverified |
 | `kimi_delta_attention_summary_bwd` | state-gradient / transition summary | BF16 inputs, FP32 outputs | Supported | Unverified | Unverified |
 | `kda_cp_forward` | fprop | BF16 inputs and FP16 impulse case, FP32 gates and beta, cadence 16 | Unsupported | SM100: four- and eight-rank fixed-layout BF16 log-gate replay, exact FP16 impulse and replay. CP4 and CP8 safe-gate output replay with grouped KV. SM103 execution unverified | Unverified |
@@ -613,7 +613,11 @@ for replay, batch-invariance, and stress-test results.
   no global scratch buffer or data-dependent compilation. Physical wide
   token strides, near-zero/strong/mixed gates and changed-gate replay are covered.
   For unseeded full summaries, packed token inputs select a specialized
-  kernel at execution. Rebinding any token input to padded rows selects the
+  kernel at execution. At 32 or more heads, packed forward uses eight lanes
+  per row. The first two reduction steps run in registers and preserve the
+  original FP32 addition order. Splitting the same input into two 16-head
+  calls reproduces the H and M bytes of the 32-head call.
+  Rebinding any token input to padded rows selects the
   generic kernel; both paths produce byte-identical state and transition
   outputs in the SM90 rebind test, including strided output buffers.
   Packed unseeded forward and reverse summaries also reproduce each sequence's

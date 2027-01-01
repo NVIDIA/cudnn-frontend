@@ -5386,6 +5386,55 @@ an outer opt-in-off result does not establish disabled-mode execution.
 
 ## Attention suites
 
+### SM90 KDA packed forward H/M at 32 or more heads, 2027-01-01
+
+H200, PyTorch 2.13.0+cu130, CUDA and NVRTC 13.0, cuDNN 9.20.0, CUTLASS
+DSL 4.8.0. Compared with `ab7323fe3` using the same build and inputs.
+The tested CUDA source has Git blob `f74c6886dbf4`.
+
+The packed unseeded forward computes H and M in separate blocks. Groups
+of eight lanes retain four partial dot products per lane and row, fold the
+first two XOR steps in registers, then shuffle within the group. The L0
+tests compare both FP32 outputs across head partitions, replay under
+concurrent work, duplicated sequences, an empty neighbor and padded input
+rebinding with strided outputs. Mixed weak, threshold and underflowing
+gates span up to 1,025 tokens. The general and reverse paths retain one
+warp per row.
+
+The direct suite passed 68 cases and the reverse scan suite passed 22,
+with zero failures or skips under a same-runtime comparison. The harness
+selected SM90, supplied the handle fixture and compared payloads separately
+from runtime metadata. All four committed direct summary records matched
+byte for byte. The separate state-only reverse scan matched the CUDA 13.0
+baseline, including its output digest. Its output differs from both CUDA
+12.8 records on the baseline and candidate. The FP64, ordinary backward
+and replay checks passed. No golden files or tolerances changed.
+
+The new layout uses 121 registers per thread, 27,712 bytes of static
+shared memory and no local memory. Both barriers are CTA-wide. In the
+NVRTC 13.0 binary, all 53 shared loads in the wide loop have a consumer
+before the second barrier, including both branches of the decay update.
+
+| Tile | Producer | Consumers before reuse |
+| --- | --- | --- |
+| K, decay, decay predicate and beta | All blocks, valid tokens only | FP32 state update and dot products in H and M |
+| V | H blocks only | H residual before the rank-one update |
+
+For 64 and 96 heads, 3,000 warm launches and 3,000 more with outputs
+filled with NaNs per shape matched the original H and M bytes. Native
+Compute Sanitizer memcheck and racecheck reported zero errors or hazards
+on the same cubin with 32 heads, lengths 1/0/17 and padded state outputs.
+The Python binding reported 43 `cuGetProcAddress_v2` API errors under
+memcheck with both versions. Device-memory checks were clean.
+
+For standard collection, run the following from `test/python`. The measured
+run used `--noconftest` with the fixture and payload checks described above.
+
+```bash
+python -m pytest -m L0 -vs linear_attention/hopper/test_kda_summary_sm90.py \
+  linear_attention/hopper/test_kda_summary_scan_sm90.py
+```
+
 ### SM90 KDA FP32 summaries — 16-token staging, 2026-11-11
 
 The final SM90 path shares a 16-token K/gate/decay/beta tile across 16 rows
