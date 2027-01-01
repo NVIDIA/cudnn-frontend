@@ -1270,8 +1270,7 @@ class pygraph:
         guard, analyzer = manifest.resolve_backend_plan_guard(family), manifest.resolve_analyzer(family)
         if guard is None or analyzer is None:
             return None
-        facts = self._facts_for(analyzer)
-        return None if facts is None else partial(guard, self, facts)
+        return partial(guard, self, self._facts_for(analyzer))
 
     def build_operation_graph(self) -> None:
         """Validate the graph; lower to C++ when no python engines are registered.

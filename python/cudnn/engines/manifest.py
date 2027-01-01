@@ -138,6 +138,7 @@ class EngineFamily:
     # a correctness decline for one backend configuration. Knobs are the public vocabulary, including backend-
     # resolved defaults on explicit replay. The opaque BACKEND_HEURISTIC_ENGINE_ID sentinel may also be declined
     # when its unfiltered fallback cannot be made safe. This is a measured defect, never ranking policy.
+    # ``facts`` is None when the family's analyzer has none for the graph; the guard is consulted all the same.
     backend_plan_guard: Optional[Tuple[str, str]] = None
     # Skip analyzer/proposal imports and graph analysis when no slot can be offered.
     # Declare only when engines do not need cached facts while disabled and backend
@@ -496,6 +497,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         },
         analyzer=("cudnn.conv.frost.fprop_heuristics", "analyze_facts"),
         heuristics=("cudnn.conv.frost.fprop_heuristics", "propose"),
+        backend_plan_guard=("cudnn.conv.frost.backend_guard", "backend_plan_guard"),
         skip_hooks_when_disabled=True,
     ),
     EngineFamily(
