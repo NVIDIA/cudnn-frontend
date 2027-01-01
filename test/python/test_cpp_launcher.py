@@ -222,6 +222,18 @@ def test_a_negative_zero_argument_is_not_the_recorded_zero(number):
     assert [type(r).__name__ for r in api.recordings.values()] == ["_Recording"] * 4
 
 
+def test_a_negative_view_is_not_the_recorded_tensor():
+    """A negative view of a recorded tensor has its data pointer and metadata but another value: the function runs."""
+    calls = []
+    api = make_api(calls)
+    x = torch.randn(1000, device="cuda")
+    for _ in range(3):
+        api(x, alpha=0.5)
+    assert len(calls) == 2  # the first call and the recorded one; the recording ran the third
+    api(torch._neg_view(x), alpha=0.5)
+    assert len(calls) == 3
+
+
 def test_a_number_that_gives_no_double_is_keyed_by_its_value():
     import struct
 
@@ -401,6 +413,50 @@ def test_integer_stream_argument():
         torch.testing.assert_close(out, x - 1, rtol=0, atol=0)
     assert len(calls) == 3  # the first call, then one recorded call for each relation of the stream to torch's current one
     assert all(type(p).__name__ == "_Recording" for p in api.recordings.values())
+
+
+def test_the_legacy_default_handles_are_one_stream(monkeypatch):
+    """CUstream(0) and CUstream(1) are both torch's default stream: a call recorded on 1 while torch is on its default
+    stream is a call on the current stream, so a later side-stream call does not replay it and allocates on the side."""
+    from cuda.bindings import driver as cuda
+
+    from cudnn._torch_stream import stream_context
+    from cudnn.cpp_launcher import launch, cpp_launched
+
+    calls = []
+
+    @cpp_launched(stream="current_stream")
+    def api(x, *, current_stream):
+        calls.append(1)
+        with stream_context(current_stream, x.device):
+            out = torch.full_like(x, -1.0)
+        launch(scale_add(), x, out, 1.0, x.numel(), current_stream)
+        return out
+
+    side = torch.cuda.Stream()
+    for stream in [cuda.CUstream(1)] * 3 + [cuda.CUstream(side.cuda_stream)] * 2:
+        x = torch.randn(1 << 20, device="cuda")
+        side.wait_stream(torch.cuda.current_stream())
+        out = api(x, current_stream=stream)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out, x - 1, rtol=0, atol=0)
+    assert len(calls) == 3  # the first call, then one recorded call for each relation of the stream to torch's current one
+    allocated_on = []
+    original_empty_strided = torch.empty_strided
+
+    def empty_strided(*args, **kwargs):
+        allocated_on.append(torch.cuda.current_stream().cuda_stream)
+        return original_empty_strided(*args, **kwargs)
+
+    x = torch.randn(1 << 20, device="cuda")
+    side.wait_stream(torch.cuda.current_stream())
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty_strided", empty_strided)
+        out = api(x, current_stream=cuda.CUstream(side.cuda_stream))
+    torch.cuda.synchronize()
+    assert len(calls) == 3, "the side-stream call ran the function instead of its recording"
+    assert allocated_on == [side.cuda_stream]
+    torch.testing.assert_close(out, x - 1, rtol=0, atol=0)
 
 
 def test_overlapping_arguments_at_another_offset_run_the_function():
