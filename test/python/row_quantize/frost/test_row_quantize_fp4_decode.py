@@ -20,6 +20,14 @@ the tensor reached the call (by default, passed back whole or as a view, the pai
 the documented capture flow, per row count, from two streams, on a recycled block; on the host its decision tables and the place of
 the record behind the fill) and the profiler's record of a launch.
 
+THE GATE / UP SOURCE (``source="swiglu"``: ``x`` holds a row's gate and up halves, the kernel quantizes ``bf16(silu(gate) x up)``)
+has the last section of this module: on the host the argument's accept / reject pairs (its values, its width, the shape of ``x``,
+the overlap rule over BOTH halves of ``x``, its own list of compute capabilities), the references' own checks (the one rounding,
+the bracket against a model of the kernel's chain and against three other chains) and the rendering (the four loads and their
+addresses, the SiLU chain and the one rounding per element, which register reaches which operand); on a listed device the bytes
+against the reference, the exact cases (codes equal to the default source's on the same values), blocks whose value is not
+finite, the launch arms, the profiler's record, and the decline on a part outside the source's list.
+
 No cell arms a timer of its own: every device cell synchronizes under the suite's per-test watchdog (``CUDNN_TEST_TIMEOUT`` in
 ``test/python/conftest.py``).  The kernel has no barrier and no shared memory, so a trip of that watchdog on a launch is a hang of the
 dependent-launch pair or of the caller's chain -- audit those; never a larger limit."""
@@ -56,6 +64,11 @@ from row_quantize_fp4_decode_utils import (  # noqa: E402  (the launch arms, the
     PLAIN_SCALE_BITS,
     POWER_OF_TWO_SCALE_BITS,
     SCALE_BITS,
+    SILU_IDENTITY_FROM,
+    SWIGLU,
+    SWIGLU_EXACT_ROWS,
+    SWIGLU_HALF,
+    SWIGLU_WIDTH,
     U8,
     WIDE_WIDTH,
     WIDTH,
@@ -64,14 +77,20 @@ from row_quantize_fp4_decode_utils import (  # noqa: E402  (the launch arms, the
     all_maxima_operand,
     assert_codes,
     assert_reference,
+    assert_swiglu_reference,
     atoms_of,
+    bf16_from_patterns,
+    bf16_round_once,
     code_domain_operand,
     exact_blocks,
     exact_codes,
     exact_operands,
     gate_up_tie_case,
+    interleave_gate_up,
     make_entry,
+    make_gate_up,
     make_operands,
+    make_swiglu_x,
     maxima_scale_bytes,
     ptx_global_accesses,
     sass_wiring_facts,
@@ -82,6 +101,9 @@ from row_quantize_fp4_decode_utils import (  # noqa: E402  (the launch arms, the
     scale_layout_mask,
     scale_rows,
     scale_tensor,
+    silu_identity,
+    swiglu_exact_case,
+    swiglu_value_bracket,
     unpack_e2m1,
 )
 
@@ -110,8 +132,10 @@ def wid(width):
     return f"w{width}"
 
 
-def _cfg(arm=(None, None), width=WIDTH):
-    return entry.make_cfg(width, pdl=arm[0], pdl_release=arm[1])
+def _cfg(arm=(None, None), width=WIDTH, source=None):
+    if source is None:
+        return entry.make_cfg(width, pdl=arm[0], pdl_release=arm[1])
+    return entry.make_cfg(width, pdl=arm[0], pdl_release=arm[1], source=source)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -659,10 +683,10 @@ def test_compile_key_is_plan_time_only():
     k = make_entry("cpu", (True, None))
     assert k.key() == (k.cfg,) and all(k.cfg_for(rows) is k.cfg for rows in (1, 17, kcfg.MAX_ROWS))
     keys = {k.key()}
-    for change in (dict(PDL_RELEASE=False), dict(PDL=False, PDL_RELEASE=False), dict(WIDTH=2048), dict(WIDTH=WIDE_WIDTH)):
+    for change in (dict(PDL_RELEASE=False), dict(PDL=False, PDL_RELEASE=False), dict(WIDTH=2048), dict(WIDTH=WIDE_WIDTH), dict(SOURCE=SWIGLU)):
         keys.add((replace(k.cfg, **change),))
-    assert len(keys) == 5
-    assert [f.name for f in fields(kcfg.Cfg)] == ["WIDTH", "PDL", "PDL_RELEASE"], "the thread blocks a row are derived: no field of the form"
+    assert len(keys) == 6
+    assert [f.name for f in fields(kcfg.Cfg)] == ["WIDTH", "PDL", "PDL_RELEASE", "SOURCE"], "the thread blocks a row are derived: no field of the form"
     with pytest.raises(NotImplementedError, match="at most 8192 rows"):
         k.cfg_for(kcfg.MAX_ROWS + 1)
 
@@ -679,7 +703,7 @@ def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(arm,
     -- nothing else, because the compile key is the config alone."""
     k = make_entry("cpu", arm, width)
     want_form = asdict(k.cfg)
-    assert want_form == dict(WIDTH=width, PDL=bool(arm[0]), PDL_RELEASE=arm_id == "wait-release")
+    assert want_form == dict(WIDTH=width, PDL=bool(arm[0]), PDL_RELEASE=arm_id == "wait-release", SOURCE=None)
     row_ctas, threads = LAUNCH_OF_WIDTH[width]
     assert row_ctas * threads * BLOCK == width
     for rows in range(1, kcfg.MAX_ROWS + 1):
@@ -940,19 +964,20 @@ _RENDER_PROBE = textwrap.dedent("""
     for spec in sys.argv[3:]:
         before = set(os.listdir(dump))
         parts = spec.split("|")
+        kind, _, source = parts[0].partition(":")  # "fake" / "bind", and behind a colon the source when it is not the default
         pdl, release = (None if p == "None" else p == "True" for p in parts[1:3])
         width = int(parts[3])
-        cfg = entry.make_cfg(width, pdl=pdl, pdl_release=release)
+        cfg = entry.make_cfg(width, pdl=pdl, pdl_release=release, source=source or None)
         try:
-            if parts[0] == "bind":  # the launch arguments the ENTRY builds from CUDA tensors of that many rows
+            if kind == "bind":  # the launch arguments the ENTRY builds from CUDA tensors of that many rows
                 import torch
 
                 rows = int(parts[4])
                 dev = torch.device("cuda", torch.cuda.current_device())
-                k = entry.RowQuantizeFp4Decode(dev, width, pdl=pdl, pdl_release=release)
+                k = entry.RowQuantizeFp4Decode(dev, width, pdl=pdl, pdl_release=release, source=source or None)
                 views = k._owned_views(rows)
-                args = [entry._flat(torch.zeros(rows, width, dtype=torch.bfloat16, device=dev)), entry._flat(torch.ones(1, dtype=torch.float32, device=dev)),
-                        views["codes"], views["scales"]]
+                args = [entry._flat(torch.zeros(rows, cfg.X_COLUMNS, dtype=torch.bfloat16, device=dev)),
+                        entry._flat(torch.ones(1, dtype=torch.float32, device=dev)), views["codes"], views["scales"]]
                 cute.compile(mod.launch, cfg, *args, cutlass.Int32(rows), make_fake_stream())
             else:
                 cute.compile(mod.launch, cfg, half(), one(), byte(), byte(), cutlass.Int32(2), make_fake_stream())
@@ -1074,7 +1099,7 @@ _RENDERED_BODIES = {}
 ADDRESS_SLAB_ROWS = 1024
 
 
-def _assert_addresses(ptx, what, width=WIDTH):
+def _assert_addresses(ptx, what, width=WIDTH, source=None):
     """WHERE the kernel reads and writes, from the PTX of a rendering (``ptx_global_accesses``: the integer address arithmetic
     evaluated for every thread of every thread block of a ``MAX_ROWS`` call, slab by slab of rows).  With ``b`` the block of
     sixteen a thread owns -- its thread index at one thread block a row; ``threads x (the thread block's index in its row) + its
@@ -1083,21 +1108,27 @@ def _assert_addresses(ptx, what, width=WIDTH):
     ``row x width / 2 + 8 b`` of the codes; the byte store at the position of block scale ``(row, b)`` in the 128 x 4 layout
     WRITTEN OUT in the test helpers (``scale_byte_index``) -- and what that store writes is the E4M3 convert's code.  Every block
     of a row is addressed by exactly ONE thread of the grid, so no two threads write one byte.  A row-major scale index, a
-    dropped band term, another quarter of the atom, or a second thread block that addresses the first one's blocks FAILS here."""
+    dropped band term, another quarter of the atom, or a second thread block that addresses the first one's blocks FAILS here.
+
+    Under the gate / up source (``source``) the row loads are FOUR, on the one operand: the block's gate values at the bf16
+    elements ``row x 2 x width + 16 b + 64 (b // 4)`` and eight elements on, its up values 64 elements behind each -- and the
+    four loads of a row's blocks together read every sixteen bytes of the row's ``2 x width`` elements exactly once, so the
+    last byte a call reads is the last byte of ``x``.  The stores are those of the default source."""
     parts, threads = LAUNCH_OF_WIDTH[width]
     blocks = parts * threads
     assert blocks * BLOCK == width
     operands = None
+    loads = 4 if source else 2
     for first_row in range(0, kcfg.MAX_ROWS, ADDRESS_SLAB_ROWS):  # up to the row ceiling: the largest element, code and scale index a served call forms
         rows = min(ADDRESS_SLAB_ROWS, kcfg.MAX_ROWS - first_row)
         accesses = ptx_global_accesses(ptx, rows, threads, parts, first_row)
-        assert sorted(a["op"] for a in accesses) == ["ld.global.b32", "ld.global.v4.b32", "ld.global.v4.b32", "st.global.b8", "st.global.v2.b32"], what
+        assert sorted(a["op"] for a in accesses) == ["ld.global.b32"] + ["ld.global.v4.b32"] * loads + ["st.global.b8", "st.global.v2.b32"], what
         lost = [a["op"] for a in accesses if a["param"] is None]
         assert not lost, f"{what}: the address of {lost} is not followed by the reader (an instruction it does not evaluate feeds it)"
         by_op = {a["op"]: a for a in accesses}
         row = torch.arange(first_row, first_row + rows, dtype=torch.int64).reshape(-1, 1)
         block = torch.arange(blocks, dtype=torch.int64).reshape(1, -1)  # thread block by thread block of a row: its blocks in order
-        element = row * width + block * BLOCK
+        element = row * (2 * width) + block * BLOCK + (block // 4) * SWIGLU_HALF if source else row * width + block * BLOCK
 
         def at(access, want, name, distinct=False):
             got = access["offset"].expand(rows, parts, threads).reshape(rows, blocks)
@@ -1114,10 +1145,18 @@ def _assert_addresses(ptx, what, width=WIDTH):
         at(by_op["ld.global.b32"], torch.zeros((), dtype=torch.int64), "the scale's load")
         at(row_loads[0], 2 * element, "the first row load", distinct=True)
         at(row_loads[1], 2 * (element + BLOCK // 2), "the second row load", distinct=True)
+        if source:
+            at(row_loads[2], 2 * (element + SWIGLU_HALF), "the first load of the up values", distinct=True)
+            at(row_loads[3], 2 * (element + SWIGLU_HALF + BLOCK // 2), "the second load of the up values", distinct=True)
+            read = torch.cat([a["offset"].expand(rows, parts, threads).reshape(rows, blocks) for a in row_loads], dim=1).sort(dim=1).values
+            every = torch.arange(0, 4 * width, 16, dtype=torch.int64).reshape(1, -1) + row * (4 * width)
+            assert torch.equal(read, every.expand(rows, -1)), f"{what}: the four loads do not read every sixteen bytes of a row of x exactly once"
         at(by_op["st.global.v2.b32"], row * (width // 2) + block * (BLOCK // 2), "the code store", distinct=True)
         at(by_op["st.global.b8"], scale_byte_index(first_row + rows, width)[first_row:], "the scale byte's store", distinct=True)
         seen = [by_op["ld.global.b32"]["param"], row_loads[0]["param"], by_op["st.global.v2.b32"]["param"], by_op["st.global.b8"]["param"]]
-        assert row_loads[1]["param"] == row_loads[0]["param"] and len(set(seen)) == 4, f"{what}: the accesses are not on four distinct operands: {seen}"
+        assert (
+            all(a["param"] == row_loads[0]["param"] for a in row_loads) and len(set(seen)) == 4
+        ), f"{what}: the accesses are not on four distinct operands: {seen}"
         assert operands in (None, seen), what
         operands = seen
     convert = re.search(r"cvt\.rn\.satfinite\.e4m3x2\.f32\s+(\w+)\s*,[^;]*;\s*cvt\.u32\.u16\s+(%\w+)\s*,\s*\1\s*;", ptx)
@@ -2614,3 +2653,821 @@ def test_code_domain_is_inside_the_bracket():
     assert set(codes[zero_blocks].reshape(-1).tolist()) <= {0, 8}, "a zero scale byte encodes signed zeros"
     assert_codes(got["codes"], x, stored, scale, label="the code domain, blocks with a non-zero scale", blocks=~zero_blocks)
     frost_routing.measured("FP4 row quantization, the enumerated code domain", f"{two} of {x.numel()} elements have a two-code bracket; 0 outside it")
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# the gate / up source (``source="swiglu"``), host-only: the argument, the binding, the overlap rule, the list of compute
+# capabilities, the reference's own checks, the rendering
+# ---------------------------------------------------------------------------------------------------------------------------
+SWIGLU_COLUMNS = 2 * SWIGLU_WIDTH
+SWIGLU_BLOCKS = SWIGLU_WIDTH // BLOCK
+I16 = torch.int16
+#: the row counts of the source's reference cell: one row, the first row behind 64, one whole scale band, the row ceiling
+SWIGLU_ROWS = (1, 65, 128, 8192)
+
+
+def _swiglu_cfg(arm=(None, None)):
+    return _cfg(arm, SWIGLU_WIDTH, SWIGLU)
+
+
+def _swiglu_host_operands(rows=3, own=True):
+    """Served CPU operands of the gate / up source: ``x`` of twice the width, everything else as at that width."""
+    ops = _host_operands(rows, own, width=SWIGLU_WIDTH)
+    ops["x"] = torch.zeros(rows, SWIGLU_COLUMNS, dtype=BF16)
+    return ops
+
+
+def _swiglu_check(ops, **kw):
+    return entry.check_support(_swiglu_cfg(), ops["x"], ops["scale"], ops.get("codes"), ops.get("scales"), **kw)
+
+
+@pytest.mark.cpu_only_test
+def test_swiglu_source_is_one_field_of_the_form_and_moves_no_launch_quantity():
+    """The source is ONE field of the config (the compile key, the form text, ``form_for``); under it ``x`` has twice the width's
+    columns and every launch quantity, both empty tables, the outputs' shapes and the launch shape are those of the default
+    source at the width.  The default source keeps its config, its form text and its spelling: an entry built without the
+    argument and one built with ``source=None`` are the same form.  ``source`` is keyword-only and the last parameter.  The
+    widest operand of a source stays inside the signed 32-bit element index: an invariant of the constants."""
+    import inspect
+
+    assert kcfg.SOURCES == (None, "swiglu") and kcfg.SOURCE_SWIGLU == SWIGLU and kcfg.SWIGLU_SERVED_WIDTH == (SWIGLU_WIDTH,) == (17408,)
+    assert (kcfg.SWIGLU_TILE, kcfg.SWIGLU_HALF, kcfg.SOURCE_MAX_COLUMNS) == (128, 64, 2) and kcfg.SWIGLU_HALF == SWIGLU_HALF == kcfg.SF_ATOM_COLS * kcfg.BLOCK
+    assert kcfg.SOURCE_MAX_COLUMNS * kcfg.MAX_ROWS * kcfg.MAX_WIDTH == 536_870_912 <= kcfg.ROW_ADDRESS_LIMIT
+    default, form = _cfg(width=SWIGLU_WIDTH), _swiglu_cfg()
+    assert default.SOURCE is None and not default.SWIGLU and default.X_COLUMNS == SWIGLU_WIDTH
+    assert form.SOURCE == SWIGLU and form.SWIGLU and form.X_COLUMNS == SWIGLU_COLUMNS == 34816
+    assert form == replace(default, SOURCE=SWIGLU) and form != default
+    derived = ("ROW_CTAS", "THREADS", "WARPS", "SMEM_BYTES", "SF_BLOCKS", "SF_ATOMS", "CTAS_PER_SM", "LAUNCH_ARM")
+    assert all(getattr(form, name) == getattr(default, name) for name in derived), "the source moves no launch quantity"
+    assert kcfg.smem_table(form) == () and kcfg.barrier_ledger(form) == {}
+    for arm, arm_id in zip(LAUNCH_ARMS, LAUNCH_ARM_IDS):
+        text, arm_text = str(_swiglu_cfg(arm)), arm_id.replace("-", "_")
+        assert text == f"w17408_swiglu_{arm_text}" and str(_cfg(arm, SWIGLU_WIDTH)) == f"w17408_{arm_text}"
+        assert len(SYMBOL + text) <= 100 and re.fullmatch(r"[a-z0-9_]+", text)
+    forms = ((WIDTH, None), (SWIGLU_WIDTH, None), (SWIGLU_WIDTH, SWIGLU))
+    assert len({str(_cfg(arm, width, source)) for arm in LAUNCH_ARMS for width, source in forms}) == 9, "no two forms share a form text"
+    assert entry.make_cfg(SWIGLU_WIDTH, source=None) == entry.make_cfg(SWIGLU_WIDTH) == kcfg.Cfg(SWIGLU_WIDTH, False, False)
+    assert asdict(form) == dict(WIDTH=SWIGLU_WIDTH, PDL=False, PDL_RELEASE=False, SOURCE="swiglu")
+    k, plain = make_entry("cpu", (True, None), SWIGLU_WIDTH, SWIGLU), make_entry("cpu", (True, None), SWIGLU_WIDTH)
+    assert k.cfg == _swiglu_cfg((True, None)) and k.key() == (k.cfg,) != plain.key()
+    assert k.form_for(7) == dict(WIDTH=SWIGLU_WIDTH, PDL=True, PDL_RELEASE=True, SOURCE="swiglu") and plain.form_for(7)["SOURCE"] is None
+    assert json.loads(json.dumps(k.form_for(7))) == k.form_for(7)
+    assert k.launch_shape_for(8192) == plain.launch_shape_for(8192) == ((8192, 2, 1), (544, 1, 1), 0)
+    assert {name: tuple(t.shape) for name, t in k.outputs(3).items()} == {name: tuple(t.shape) for name, t in plain.outputs(3).items()}
+    assert tuple(k.outputs(3)["codes"].shape) == (3, SWIGLU_WIDTH // 2) and tuple(k.outputs(3)["scales"].shape) == (128, SWIGLU_BLOCKS)
+    parameters = list(inspect.signature(entry.RowQuantizeFp4Decode.__init__).parameters.values())
+    assert [p.name for p in parameters] == ["self", "device", "width", "pdl", "pdl_release", "source"]
+    assert all(p.kind is inspect.Parameter.KEYWORD_ONLY and p.default is None for p in parameters[3:])
+    assert cudnn.RowQuantizeFp4Decode is entry.RowQuantizeFp4Decode
+
+
+@pytest.mark.cpu_only_test
+def test_source_argument_declines_by_type_by_value_and_by_width():
+    """The accept / reject pairs of the argument, without torch: ``None`` and ``"swiglu"`` are the sources; another ``str`` is a
+    ``ValueError`` that names both, another type a ``TypeError``; the gate / up source is served at width 17408 and declined
+    by name at width 5120, which the default source serves.  The width's own declines come first, and the launch knobs
+    decline under the source as they do without it."""
+    for bad in (1, 0, True, 1.0, b"swiglu", ("swiglu",)):
+        with pytest.raises(TypeError, match=rf"source must be a str or None, got {type(bad).__name__}$"):
+            entry.make_cfg(SWIGLU_WIDTH, source=bad)
+    values = r"source must be None \(x holds the values to quantize\) or 'swiglu' \(x holds the gate and up halves\); got "
+    for bad in ("gate_up", "SWIGLU", "", "swiglu ", "None"):
+        with pytest.raises(ValueError, match=values + re.escape(repr(bad)) + "$"):
+            entry.make_cfg(SWIGLU_WIDTH, source=bad)
+    with pytest.raises(NotImplementedError, match=r"serves the swiglu source at width 17408 \(validated\); got width 5120$"):
+        entry.make_cfg(WIDTH, source=SWIGLU)
+    assert entry.make_cfg(WIDTH, source=None) == entry.make_cfg(WIDTH) and entry.make_cfg(SWIGLU_WIDTH, source=SWIGLU).SOURCE == SWIGLU
+    with pytest.raises(TypeError, match="width must be an int"):
+        entry.make_cfg("17408", source=SWIGLU)
+    with pytest.raises(ValueError, match=r"width must be a multiple of 512 .* got 34816$"):
+        entry.make_cfg(SWIGLU_COLUMNS, source=SWIGLU)  # the width is the quantized row's: twice it is outside the structure
+    with pytest.raises(NotImplementedError, match=r"serves width 5120, 17408 \(validated\); got width 18432$"):
+        entry.make_cfg(18432, source=SWIGLU)
+    with pytest.raises(TypeError, match="pdl must be a bool or None"):
+        entry.make_cfg(SWIGLU_WIDTH, pdl=1, source=SWIGLU)
+    with pytest.raises(ValueError, match="needs pdl=True"):
+        entry.make_cfg(SWIGLU_WIDTH, pdl_release=True, source=SWIGLU)
+    with pytest.raises(TypeError, match="source must be a str or None, got int"):
+        kcfg.validate_cfg(kcfg.Cfg(SWIGLU_WIDTH, False, False, 1))
+    with pytest.raises(ValueError, match=values + "'gate'$"):
+        kcfg.validate_cfg(kcfg.Cfg(SWIGLU_WIDTH, False, False, "gate"))
+    assert kcfg.validate_cfg(kcfg.Cfg(SWIGLU_WIDTH, True, True, SWIGLU)) == _swiglu_cfg((True, None))
+    assert kcfg.validate_source(None) is None and kcfg.validate_source("swiglu") == "swiglu"
+    with pytest.raises(ValueError, match=values + "'gate_up'$"):
+        entry.RowQuantizeFp4Decode("cpu", SWIGLU_WIDTH, source="gate_up")
+    with pytest.raises(TypeError):
+        entry.RowQuantizeFp4Decode("cpu", SWIGLU_WIDTH, None, None, SWIGLU)  # keyword-only
+
+
+@pytest.mark.cpu_only_test
+def test_swiglu_source_binds_x_of_twice_the_width_and_declines_every_other_x():
+    """Under the gate / up source ``x`` is ``[rows, 2 x width]`` and nothing else: the accept half at 1, 3 and 129 rows and at
+    the row ceiling; the reject half names the columns, the source and the width -- an ``x`` of the width (the default
+    source's operand), one row too many, a wrong dtype, a strided view, a misaligned base -- and the outputs keep the WIDTH's
+    shapes.  The default source at the same width keeps its own text and declines the gate / up operand."""
+    ops = _swiglu_host_operands()
+    for rows in (1, 3, 129):
+        for own in (True, False):
+            assert _swiglu_check(_swiglu_host_operands(rows, own), device_cc=(10, 0)) == rows
+    ceiling = dict(x=torch.empty(kcfg.MAX_ROWS + 1, SWIGLU_COLUMNS, dtype=BF16), scale=ops["scale"])
+    assert _swiglu_check(dict(ceiling, x=ceiling["x"][: kcfg.MAX_ROWS]), device_cc=(10, 0)) == kcfg.MAX_ROWS
+    shape = r"x must be \[rows, 34816\] with at least one row under the swiglu source \(the gate and up halves of a row of width 17408\); got "
+    declines = {
+        "x-of-the-width": (dict(ops, x=torch.zeros(3, SWIGLU_WIDTH, dtype=BF16)), ValueError, shape + r"\(3, 17408\)$"),
+        "x-1d": (dict(ops, x=ops["x"].reshape(-1)), ValueError, shape),
+        "zero-rows": (dict(ops, x=ops["x"][:0]), ValueError, shape + r"\(0, 34816\)$"),
+        "rows-above-the-ceiling": (ceiling, NotImplementedError, "serves at most 8192 rows per call; got 8193"),
+        "x-fp16": (dict(ops, x=ops["x"].half()), TypeError, "x must be torch.bfloat16"),
+        "x-not-contiguous": (dict(ops, x=torch.zeros(3, 2 * SWIGLU_COLUMNS, dtype=BF16)[:, ::2]), NotImplementedError, "needs x contiguous"),
+        "x-misaligned": (dict(ops, x=_misaligned(BF16, (3, SWIGLU_COLUMNS), 4)), ValueError, "x must start at a 16-byte aligned address for its 128-bit loads"),
+        "codes-of-the-x-width": (dict(ops, codes=torch.zeros(3, SWIGLU_WIDTH, dtype=U8)), ValueError, r"codes must be \[>= 3, 8704\]; got \(3, 17408\)$"),
+        "scales-of-the-x-width": (dict(ops, scales=torch.zeros(128, 2 * SWIGLU_BLOCKS, dtype=E4M3)), ValueError, r"scales must be \[>= 128, 1088\]"),
+    }
+    for name, (case, error, pattern) in declines.items():
+        with pytest.raises(error, match=pattern):
+            _swiglu_check(case, device_cc=(10, 0))
+        with pytest.raises(error, match=pattern):
+            entry.check_binding(_swiglu_cfg(), case["x"], case["scale"], case.get("codes"), case.get("scales"))
+    with pytest.raises(ValueError, match=r"x must be \[rows, 17408\] with at least one row; got \(3, 34816\)$"):
+        _check(ops, SWIGLU_WIDTH, device_cc=(10, 0))
+
+
+def _swiglu_overlap_buffers(rows=3):
+    """ONE byte buffer under an ``x`` of the gate / up source and code rows at four places: ``behind`` starts at the first byte
+    behind ``x``'s last element; ``upper`` starts at the byte of element ``rows x width`` -- the first element behind the
+    default source's range at that width; ``last`` covers the last sixteen bytes of ``x``; ``lower`` starts at its first byte."""
+    x_bytes, code_bytes = rows * SWIGLU_COLUMNS * 2, rows * (SWIGLU_WIDTH // 2)
+    raw = torch.zeros(x_bytes + code_bytes + 64, dtype=U8)
+    raw = raw[(-raw.data_ptr()) % 16 :]
+    x = raw[:x_bytes].view(BF16).reshape(rows, SWIGLU_COLUMNS)
+    at = lambda offset: raw[offset : offset + code_bytes].reshape(rows, SWIGLU_WIDTH // 2)  # noqa: E731
+    return x, dict(behind=at(x_bytes), upper=at(x_bytes // 2), last=at(x_bytes - 16), lower=at(0))
+
+
+@pytest.mark.cpu_only_test
+def test_swiglu_source_overlap_rule_covers_both_halves_of_x():
+    """A launch of the gate / up source reads ``rows x 2 x width`` elements of ``x``, and the overlap rule reads that range:
+    ``codes`` that start at the first byte BEHIND it are accepted; ``codes`` laid over the upper half of ``x`` -- every byte
+    of them behind element ``rows x width``, where the default source's range at that width ends -- over its last sixteen
+    bytes, or over its first bytes are declined by name, and so are ``scales`` laid over the upper half.  The default source
+    on the lower half of the same bytes accepts the codes over the upper half: the range follows the form.  The same rule
+    holds for an output the call does not pass (the entry's own buffer of the row count, stood in for here by tensors of
+    the byte buffer): declined over the upper half, and with the buffer behind ``x`` the call reaches the next gate, the
+    device's.  CPU tensors: nothing compiles."""
+    rows = 3
+    x, codes = _swiglu_overlap_buffers(rows)
+    ops = _swiglu_host_operands(rows)
+    assert codes["upper"].data_ptr() - x.data_ptr() == rows * SWIGLU_WIDTH * 2 and codes["behind"].data_ptr() - x.data_ptr() == x.numel() * 2
+    assert _swiglu_check(dict(ops, x=x, codes=codes["behind"]), device_cc=(10, 0)) == rows
+    for where in ("upper", "last", "lower"):
+        with pytest.raises(ValueError, match="codes must not overlap x$"):
+            _swiglu_check(dict(ops, x=x, codes=codes[where]), device_cc=(10, 0))
+    one = _swiglu_host_operands(1)
+    band = x.view(U8).reshape(-1)[SWIGLU_COLUMNS : SWIGLU_COLUMNS + 128 * SWIGLU_BLOCKS].view(E4M3).reshape(128, SWIGLU_BLOCKS)
+    assert band.data_ptr() - x.data_ptr() == SWIGLU_WIDTH * 2, "the scale band starts at the first element behind the lower half of one row"
+    with pytest.raises(ValueError, match="scales must not overlap x$"):
+        _swiglu_check(dict(one, x=x[:1], scales=band), device_cc=(10, 0))
+    lower_half = x.reshape(-1)[: rows * SWIGLU_WIDTH].reshape(rows, SWIGLU_WIDTH)
+    assert _check(dict(ops, x=lower_half, codes=codes["upper"]), SWIGLU_WIDTH, device_cc=(10, 0)) == rows, "the default source reads the lower half only"
+    with pytest.raises(ValueError, match="codes must not overlap x$"):
+        _check(dict(ops, x=lower_half, codes=codes["lower"]), SWIGLU_WIDTH, device_cc=(10, 0))
+    k = make_entry("cpu", width=SWIGLU_WIDTH, source=SWIGLU)
+    fresh = torch.zeros(128, SWIGLU_BLOCKS, dtype=E4M3)
+    k.buffers[rows] = dict(codes=codes["upper"], scales=fresh)
+    with pytest.raises(ValueError, match="the entry-owned codes must not overlap x .*pass a caller-owned codes"):
+        k(x, ops["scale"])
+    k.buffers[rows] = dict(codes=codes["behind"], scales=fresh)
+    with pytest.raises(NotImplementedError, match="serves CUDA devices only"):  # the checks passed: the next gate is the device's
+        k(x, ops["scale"])
+    assert not k.compiled
+
+
+@pytest.mark.cpu_only_test
+def test_swiglu_source_is_served_by_its_own_list_of_compute_capabilities(monkeypatch):
+    """The gate / up source has its OWN list (``SOURCE_CC``): compute capability 10.0 and 10.7.  Every other 10.x part declines
+    it BY NAME with a text that names the source, its listed capabilities, the part and what lists a capability.  The accept /
+    reject pair of each class, in ``check_support`` and on the path a caller reaches (``compile()``, ``compile(rows)`` and the
+    first call, on modelled part facts: no device is touched); the decline sits behind the class gate and in front of the DSL
+    gates, and a declined compile builds and allocates nothing.  ONE list is read per form: the default source's answers at the
+    width are those of the width's list alone, and -- the two lists name the same parts today -- with either list shortened to
+    10.0 in the model, 10.7 declines the form of THAT list by name and keeps serving the other."""
+    from cudnn.frost import buffers
+
+    assert entry.SOURCE_CC == {SWIGLU: ((10, 0), (10, 7))} and entry.WIDTH_CC == {WIDE_WIDTH: ((10, 0), (10, 7))}
+    ops, default_ops = _swiglu_host_operands(), _host_operands(width=SWIGLU_WIDTH)
+    listed, unlisted = ((10, 0), (10, 7)), ((10, 3), (10, 1), (10, 9))
+
+    def text(cc):
+        here = rf"{cc[0]}\.{cc[1]}"
+        served = rf"serves the swiglu source on compute capability 10\.0, 10\.7; this device is {here}\. "
+        return served + rf".* device tests of that source have passed on it, and they have not on {here}$"
+
+    form, default = _swiglu_cfg(), _cfg(width=SWIGLU_WIDTH)
+    for cc in listed:
+        assert _swiglu_check(ops, device_cc=cc) == 3 and entry.source_cc_error(SWIGLU, cc) is None and entry.form_cc_error(form, cc) is None
+    for cc in unlisted:
+        with pytest.raises(NotImplementedError, match=text(cc)):
+            _swiglu_check(ops, device_cc=cc)
+        message = entry.source_cc_error(SWIGLU, cc)
+        assert entry.form_cc_error(form, cc) == message and "width" not in message, "the source's decline names the source's list, not the width's"
+    with monkeypatch.context() as model:  # the source's list alone shortened: 10.7 declines the source and serves the default source
+        model.setattr(entry, "SOURCE_CC", {SWIGLU: ((10, 0),)})
+        with pytest.raises(NotImplementedError, match=r"serves the swiglu source on compute capability 10\.0; this device is 10\.7\. "):
+            _swiglu_check(ops, device_cc=(10, 7))
+        assert _check(default_ops, SWIGLU_WIDTH, device_cc=(10, 7)) == 3 and entry.form_cc_error(default, (10, 7)) is None
+    with monkeypatch.context() as model:  # the width's list alone shortened: 10.7 declines the default source and serves the source
+        model.setattr(entry, "WIDTH_CC", {WIDE_WIDTH: ((10, 0),)})
+        with pytest.raises(NotImplementedError, match=r"serves width 17408 on compute capability 10\.0; this device is 10\.7\. "):
+            _check(default_ops, SWIGLU_WIDTH, device_cc=(10, 7))
+        assert _swiglu_check(ops, device_cc=(10, 7)) == 3 and entry.form_cc_error(form, (10, 7)) is None
+    assert all(entry.source_cc_error(None, cc) is None for cc in listed + unlisted)
+    assert all(entry.form_cc_error(default, cc) == entry.width_cc_error(SWIGLU_WIDTH, cc) for cc in listed + unlisted)
+    with pytest.raises(NotImplementedError, match=r"serves compute capability 10\.x \(SM100-class\); this device is 9\.0"):
+        _swiglu_check(ops, device_cc=(9, 0))  # another class is declined as a class
+    for cc in unlisted:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None, cc=cc: cc)
+        k = make_entry("cuda:0", width=SWIGLU_WIDTH, source=SWIGLU)  # the entry constructs: the part is known at compile()
+        for rows in (None, 3):
+            with pytest.raises(NotImplementedError, match=text(cc)):
+                k.compile(rows)
+        with monkeypatch.context() as bound:  # the first call compiles: with the binding checks stood in for, it reaches the same gate
+            bound.setattr(entry, "check_binding", lambda *args, **kwargs: 3)
+            with pytest.raises(NotImplementedError, match=text(cc)):
+                k(ops["x"], ops["scale"])
+        with monkeypatch.context() as bound:  # in front of the DSL gates
+            bound.setattr(buffers, "_DSL_STATE", (False, None))
+            with pytest.raises(NotImplementedError, match=text(cc)):
+                k.compile()
+        assert not k.compiled and not k.buffers and not k._buffer_views, "a declined compile builds and allocates nothing"
+    monkeypatch.setattr(buffers, "_DSL_STATE", (False, None))  # a listed part passes the gate and reaches the next one
+    for cc in listed:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None, cc=cc: cc)
+        k = make_entry("cuda:0", width=SWIGLU_WIDTH, source=SWIGLU)
+        with pytest.raises(NotImplementedError, match="requires nvidia-cutlass-dsl >= 4.8.0; the CuTe DSL is not installed"):
+            k.compile()
+        assert not k.compiled and not k.buffers
+
+
+def _model_the_dsl_compiler(model, compiler):
+    """In ``model`` (a ``monkeypatch`` context): the compiler the DSL bound is ``compiler``, and the DSL's package is blocked,
+    so that a ``compile()`` which goes past its gates fails at that package's import -- the first step behind them -- by its
+    name, and a declined one raises its decline in front of it."""
+    model.setattr(entry, "dsl_compiler_cuda_version", lambda: compiler)
+    model.setitem(sys.modules, "cutlass", None)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("cc", ((10, 0), (10, 7)), ids=lambda cc: f"cc{cc[0]}.{cc[1]}")
+def test_swiglu_source_is_served_from_the_compiler_it_is_qualified_with(cc, monkeypatch):
+    """The gate / up source has its OWN compiler gate (``SOURCE_MIN_COMPILER``: CUDA 13.4, the compiler its device tests ran
+    with), the same on every part of its list.  The accept / reject pair per part and compiler, on a MODELLED DSL (its
+    version, its target list and the compiler it bound are stood in for: no device is touched and no DSL is imported).
+
+    ACCEPT, CUDA 13.4 and later: the gates return nothing and ``compile()`` goes past them -- with the DSL's package blocked
+    in the model it fails at that package's import, the first step behind the gates.  DECLINE, the CUDA 12.9 flavour and
+    CUDA 13.3: a ``NotImplementedError`` in ``compile()``, ``compile(rows)`` and the first call, in front of that import;
+    the text names the source, the compiler it is qualified with and the one found; nothing is built or allocated.  On
+    cc 10.7 the part's own compiler gate answers first (the ``sm_107a`` target); with that gate's floor modelled away the
+    source's gate declines by its own text there too, so it does not lean on the part's.
+
+    THE DEFAULT SOURCE'S GATE IS UNCHANGED: under the CUDA 12.9 flavour its answers are those of the part's gate alone --
+    served on cc 10.0 and 10.3 (its ``compile()`` goes past the gates on cc 10.0), declined on cc 10.7 by the part's text --
+    and naming no source is naming the default one."""
+    from cudnn.frost import buffers
+
+    assert entry.SOURCE_MIN_COMPILER == {SWIGLU: (13, 4)}
+    assert set(entry.SOURCE_MIN_COMPILER) == set(entry.SOURCE_CC) == {s for s in kcfg.SOURCES if s is not None}, "every source has a list and a compiler"
+    assert cc in entry.SOURCE_CC[SWIGLU]
+    monkeypatch.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.8.0")))
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: cc)
+    ops = _swiglu_host_operands()
+    past_the_gates = "cutlass"  # the blocked import's error names the package
+
+    def source_text(found):
+        qualified = r"serves the swiglu source under a CuTe DSL whose compiler is CUDA 13\.4 or later: the source is qualified with that compiler "
+        return qualified + rf"and has not run under an older one; the installed DSL compiles with CUDA {found[0]}\.{found[1]}\. .*nvidia-cutlass-dsl\[cu13\]"
+
+    for compiler in ((13, 4), (13, 6), (14, 0)):
+        with monkeypatch.context() as model:
+            _model_the_dsl_compiler(model, compiler)
+            assert entry.source_compiler_error(SWIGLU) is None and entry._dsl_error(cc, SWIGLU) is None, compiler
+            k = make_entry("cuda:0", width=SWIGLU_WIDTH, source=SWIGLU)
+            with pytest.raises(ImportError, match=past_the_gates):
+                k.compile()
+            assert not k.compiled and not k.buffers
+    for compiler in ((12, 9), (13, 3)):
+        with monkeypatch.context() as model:
+            _model_the_dsl_compiler(model, compiler)
+            own = entry.source_compiler_error(SWIGLU)
+            assert own is not None and re.search(source_text(compiler), own) and own.startswith(entry.NAME), own
+            msg = entry._dsl_error(cc, SWIGLU)
+            if cc == (10, 7):  # the part's gate is in front: the sm_107a target's text, the same compiler asked for
+                assert msg == entry._dsl_compiler_error(cc) and "compute capability 10.7" in msg and "CUDA 13.4 or later" in msg
+                with monkeypatch.context() as part:  # the part's floor modelled away: the source's gate declines on its own
+                    part.setattr(entry, "SM107_MIN_COMPILER", (12, 0))
+                    assert entry._dsl_compiler_error(cc) is None and entry._dsl_error(cc, SWIGLU) == own
+                    with pytest.raises(NotImplementedError, match=re.escape(own) + "$"):
+                        make_entry("cuda:0", width=SWIGLU_WIDTH, source=SWIGLU).compile()
+            else:
+                assert msg == own
+            assert f"compiles with CUDA {compiler[0]}.{compiler[1]}" in msg and "cu13" in msg
+            k = make_entry("cuda:0", width=SWIGLU_WIDTH, source=SWIGLU)  # the entry constructs: the compiler is read at compile()
+            for rows in (None, 3):
+                with pytest.raises(NotImplementedError, match=re.escape(msg) + "$"):
+                    k.compile(rows)
+            with monkeypatch.context() as call:  # the first call compiles: with the binding checks stood in for, it reaches the same gate
+                call.setattr(entry, "check_binding", lambda *args, **kwargs: 3)
+                with pytest.raises(NotImplementedError, match=re.escape(msg) + "$"):
+                    k(ops["x"], ops["scale"])
+            assert not k.compiled and not k.buffers and not k._buffer_views, "a declined compile builds and allocates nothing"
+    with monkeypatch.context() as model:  # the default source under the CUDA 12.9 flavour: the part's gate alone, as without the source
+        _model_the_dsl_compiler(model, (12, 9))
+        assert entry.source_compiler_error(None) is None
+        assert entry._dsl_error((10, 0)) is None and entry._dsl_error((10, 3)) is None
+        assert entry._dsl_error((10, 7)) == entry._dsl_compiler_error((10, 7)) and "swiglu" not in entry._dsl_error((10, 7))
+        assert all(entry._dsl_error(part, None) == entry._dsl_error(part) for part in ((10, 0), (10, 3), (10, 7)))
+        k = make_entry("cuda:0", width=SWIGLU_WIDTH)
+        if cc == (10, 7):
+            with pytest.raises(NotImplementedError, match=r"on compute capability 10\.7 requires a CuTe DSL whose compiler is CUDA 13\.4 or later"):
+                k.compile()
+        else:
+            with pytest.raises(ImportError, match=past_the_gates):
+                k.compile()
+        assert not k.compiled and not k.buffers
+
+
+def _patterns(values):
+    """The 16-bit patterns of bf16 values (host int64)."""
+    return values.view(I16).to(torch.int64) & 0xFFFF
+
+
+@pytest.mark.cpu_only_test
+def test_swiglu_reference_rounds_once_and_separates_other_chains():
+    """Why the gate / up reference says what it says.
+
+    THE ONE ROUNDING (``bf16_round_once``): every finite bf16 value is its own rounding; every midpoint of two neighbours goes
+    to the EVEN one, in both signs; one fp64 step above or below a midpoint goes to the NEARER neighbour whatever its parity
+    -- where rounding through fp32 first lands on the midpoint and then on the even neighbour: 16,320 of those 32,639 values
+    differ between the two; ``(2 - 2^-8) x 2^127`` and everything above is an infinity, the value below it the largest finite
+    one; a zero keeps its sign.
+
+    THE BRACKET (``swiglu_value_bracket``) on 64 seeded rows: it is ONE value wherever the SiLU is the identity (from 16.75 up,
+    not at 16.625) and for all but a small share of the other elements; a model of the kernel's chain -- its fp32 steps with
+    exact functions rounded once each -- is inside it for EVERY element; four other chains are outside it for a large share:
+    the SiLU of the up value times the gate, the SiLU rounded to bf16 before the product (two roundings), the product
+    truncated to bf16, and the plain product.
+
+    THE EXACT CASE (``swiglu_exact_case``): every product of the tie row is an exact tie of the one rounding, and its value is
+    the even neighbour -- below the product for some elements and above it for others; the rows inside the reference's domain
+    have ONE value in the bracket, the stated one; the far-negative row is outside the domain and is refused."""
+    patterns = torch.arange(BF16_FINITE, dtype=torch.int64)
+    values = bf16_from_patterns(patterns).double()
+    assert torch.equal(_patterns(bf16_round_once(values)), patterns) and torch.equal(_patterns(bf16_round_once(-values)), patterns | 0x8000)
+    mid = (values[:-1] + values[1:]) / 2
+    even = torch.where(patterns[:-1] % 2 == 0, patterns[:-1], patterns[1:])
+    assert torch.equal(_patterns(bf16_round_once(mid)), even) and torch.equal(_patterns(bf16_round_once(-mid)), even | 0x8000)
+    assert torch.equal(_patterns(mid.float().bfloat16()), even), "the midpoints are fp32 values: one rounding from fp32 is the same statement"
+    above, below = torch.nextafter(mid, values[1:]), torch.nextafter(mid, values[:-1])
+    assert torch.equal(_patterns(bf16_round_once(above)), patterns[1:]) and torch.equal(_patterns(bf16_round_once(below)), patterns[:-1])
+    twice = _patterns(above.float().bfloat16())
+    assert int((twice != patterns[1:]).sum()) == 16320 == int((patterns[1:] % 2 == 1).sum()), "rounding through fp32 lands on the even neighbour"
+    top, threshold = float(values[-1]), (2.0 - 2.0**-8) * 2.0**127
+    edge = torch.tensor([top, threshold, 2.0**128, -threshold, 0.0, -0.0], dtype=torch.float64)
+    edge = torch.cat([edge, torch.nextafter(torch.tensor([threshold], dtype=torch.float64), torch.zeros(1, dtype=torch.float64))])
+    assert bf16_round_once(edge).float().tolist() == [top, float("inf"), float("inf"), -float("inf"), 0.0, -0.0, top]
+    assert _patterns(bf16_round_once(edge[4:6])).tolist() == [0x0000, 0x8000]
+
+    gate, up = make_gate_up(64, seed=3)
+    lo, hi = swiglu_value_bracket(gate, up)
+    identity, undecided = silu_identity(gate), _patterns(lo) != _patterns(hi)
+    assert silu_identity(torch.tensor([16.625, SILU_IDENTITY_FROM]).bfloat16()).tolist() == [False, True]
+    assert bool(identity.any()) and not bool((undecided & identity).any()), "the value is exact where the SiLU is the identity"
+    assert 0 < int(undecided.sum()) < gate.numel() // 100, f"{int(undecided.sum())} of {gate.numel()} values are undecided"
+    assert torch.equal(_patterns(lo[identity]), _patterns(bf16_round_once(gate.double() * up.double())[identity]))
+    inside = lambda v: (_patterns(v) == _patterns(lo)) | (_patterns(v) == _patterns(hi))  # noqa: E731
+    g, u, constant = gate.float(), up.float(), torch.tensor(0xBFB8AA3B - (1 << 32), dtype=torch.int32).view(torch.float32)
+    silu = lambda a: a / (1.0 + torch.exp2((a * constant).double()).float())  # noqa: E731
+    model = (silu(g) * u).bfloat16()
+    assert bool(inside(model).all()), f"{int((~inside(model)).sum())} values of the model of the kernel's chain are outside the bracket"
+    product = silu(g) * u
+    others = {
+        "the SiLU of the up value times the gate": (silu(u) * g).bfloat16(),
+        "the SiLU rounded to bf16 before the product": (silu(g).bfloat16().float() * u).bfloat16(),
+        "the product truncated to bf16": bf16_from_patterns(product.view(torch.int32).to(torch.int64) >> 16),
+        "the product without the SiLU": (g * u).bfloat16(),
+    }
+    for name, other in others.items():
+        outside = int((~inside(other)).sum())
+        assert outside > gate.numel() // 20, f"{name}: only {outside} of {gate.numel()} values leave the bracket"
+
+    case = swiglu_exact_case()
+    tie = SWIGLU_EXACT_ROWS["ties"]
+    p, v = case["product"][tie], case["v"][tie].double()
+    spacing = torch.exp2((torch.frexp(p.abs())[1] - 8).double())
+    assert bool(((v - p).abs() == spacing / 2).all()), "every product of the tie row is an exact tie of the rounding to bf16"
+    assert bool(((v.abs() / spacing) % 2 == 0).all()) and bool((v.abs() > p.abs()).any()) and bool((v.abs() < p.abs()).any()), "to the even neighbour"
+    inside_domain = [r for name, r in SWIGLU_EXACT_ROWS.items() if name != "far_negative"]
+    lo, hi = swiglu_value_bracket(case["gate"][inside_domain], case["up"][inside_domain])
+    assert torch.equal(_patterns(lo), _patterns(hi)) and torch.equal(_patterns(lo), _patterns(case["v"][inside_domain]))
+    with pytest.raises(AssertionError, match="gates above -80"):
+        swiglu_value_bracket(case["gate"][SWIGLU_EXACT_ROWS["far_negative"]][None], case["up"][SWIGLU_EXACT_ROWS["far_negative"]][None])
+    zeros = case["v"][[SWIGLU_EXACT_ROWS["zero_gates"], SWIGLU_EXACT_ROWS["far_negative"]]]
+    assert bool((zeros.float() == 0).all()) and _patterns(zeros[0, :4]).tolist() == [0, 0x8000, 0x8000, 0]
+    assert _patterns(zeros[1, :4]).tolist() == [0x8000, 0, 0x8000, 0], "a far-negative gate: a zero of the sign opposite to the up value's"
+    largest = case["v"][SWIGLU_EXACT_ROWS["largest"]].float()
+    assert largest[:2].tolist() == [2.0**127, -top] and bool((largest.reshape(-1, BLOCK)[:, 2:] == 0).all())
+
+
+#: the opcode counts of every rendering of the gate / up source: the default source's, two more 128-bit loads and, per element,
+#: the SiLU's multiply, exponential, add and division, the product and the one rounding to bf16 with its widening back
+SWIGLU_PTX_PINS = dict(
+    PTX_PINS,
+    **{"ld.global.v4.b32": 4, "mul.f32": 51, "ex2.approx.ftz.f32": 16, "add.f32": 16, "div.approx.f32": 16, "cvt.rn.bf16.f32": 16, "cvt.f32.bf16": 16},
+)
+_SILU_BLOCK = r"mul\.f32 t, (%\w+), 0fBFB8AA3B; ex2\.approx\.ftz\.f32 e, t; add\.f32 d, e, 0f3F800000; div\.approx\.f32 (%\w+), (%\w+), d;"
+_ROUNDED_PRODUCT = r"mul\.f32\s+(%\w+),\s*(%\w+),\s*(%\w+);\s*cvt\.rn\.bf16\.f32\s+(%\w+),\s*\1;\s*cvt\.f32\.bf16\s+(%\w+),\s*\4;"
+
+
+def _swiglu_value_wiring(ptx):
+    """Which register reaches which operand in a rendering of the gate / up source, from its PTX: ``(values, facts)``.
+    ``values`` maps the register of each rounded product to ``((load, element) of its gate, (load, element) of its up value)``
+    -- ``load`` the 128-bit load in program order, ``element`` 0 .. 7 inside it -- for every product whose first factor is the
+    SiLU block's result on ONE register (argument and dividend the same) and whose result is rounded to bf16 and widened
+    back.  ``facts``: the sixteen magnitudes of the block maximum are those sixteen values; each value is multiplied ONCE
+    more (by the encode scale); no loaded gate or up value reaches a multiply outside its SiLU block and its product."""
+    text = ptx[ptx.index(".entry") :]
+    element = {}
+    for load, words in enumerate(re.findall(r"ld\.global\.v4\.b32\s*\{\s*(%\w+),\s*(%\w+),\s*(%\w+),\s*(%\w+)\s*\}", text)):
+        for index, word in enumerate(words):
+            halves = re.search(
+                r"mov\.b32\s*\{l,\s*h\},\s*" + re.escape(word) + r";\s*mov\.b32\s+(%\w+),\s*\{0,\s*l\};\s*mov\.b32\s+(%\w+),\s*\{0,\s*h\};", text
+            )
+            if halves:
+                element[halves.group(1)], element[halves.group(2)] = (load, 2 * index), (load, 2 * index + 1)
+    copies = dict(re.findall(r"mov\.f32\s+(%\w+),\s*(%\w+);", text))
+    origin = lambda register: element.get(copies.get(register, register), element.get(register))  # noqa: E731
+    silu = {out: argument for argument, out, dividend in re.findall(_SILU_BLOCK, text) if argument == dividend}
+    values = {}
+    for product in re.finditer(_ROUNDED_PRODUCT, text):
+        a, b, value = product.group(2), product.group(3), product.group(5)
+        gate, up = (a, b) if a in silu else (b, a)
+        if gate in silu:
+            values[value] = (origin(silu[gate]), origin(up))
+    multiplies = re.findall(r"mul\.f32\s+%\w+,\s*(%\w+),\s*(%\w+);", text)
+    loaded = set(element) | {copy for copy, source in copies.items() if source in element}
+    facts = dict(
+        maximum_of_the_values=sorted(re.findall(r"abs\.f32\s+%\w+,\s*(%\w+);", text)) == sorted(values),
+        each_value_encoded_once=sorted(r for pair in multiplies for r in pair if r in values) == sorted(values),
+        operands_only_through_the_product=sum(1 for pair in multiplies for r in pair if r in loaded) == len(values),
+    )
+    return values, facts
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.host_only(100)
+@pytest.mark.parametrize("arch, cc", (("sm_100a", (10, 0)), ("sm_103a", (10, 3)), ("sm_107a", (10, 7))))
+def test_swiglu_source_rendering_pins_the_values_and_their_addresses(arch, cc, tmp_path):
+    """Trace-compile the kernel of the gate / up source for a target on this box under the three launch arms and pin what the
+    source adds to the convention.  ``sm_100a`` and ``sm_107a`` are the targets of the compute capabilities the source is
+    served on; ``sm_103a`` is rendered to show that the kernel ASSEMBLES there, and the ``sm_103a`` and ``sm_107a`` renderings
+    are the ``sm_100a`` text (the entry declines the source on a cc 10.3 part until its device tests have passed there).
+
+    In EVERY rendering (``SWIGLU_PTX_PINS``): the default source's opcodes with FOUR 128-bit loads and, sixteen times each, the
+    SiLU's ``ex2.approx.ftz.f32``, ``add.f32`` and ``div.approx.f32``, one ``cvt.rn.bf16.f32`` and its widening back; the only
+    division is that approximate one, the constant of the exponential's argument is the bit pattern ``0xBFB8AA3B``, and no
+    fused multiply-add, shuffle, barrier or shared-memory access appears; the thread count, the symbol and the four kernel
+    parameters are the width's, with the source in the form text.  THE VALUES (``_swiglu_value_wiring``): value ``j`` of a
+    block is the SiLU block on gate element ``j`` times up element ``j`` -- the element at the same position of the load 64
+    columns behind -- rounded to bf16 ONCE; the block maximum is taken over those sixteen values and each is multiplied once
+    more, by the encode scale; no loaded gate or up value reaches another multiply.  THE ADDRESSES (``_assert_addresses``),
+    evaluated for every (row, block) of an 8192-row call: the four loads, which together read every sixteen bytes of a row of
+    ``x`` once, and the default source's two stores.  THE DEPENDENT-LAUNCH SITES: the wait behind the scale's load and in
+    front of the first of the four loads; the three arms differ ONLY in the ``griddepcontrol`` blocks."""
+    msg = entry._dsl_error(cc, SWIGLU)
+    if msg is not None:
+        pytest.skip(msg)
+    cells = list(zip(LAUNCH_ARMS, LAUNCH_ARM_IDS))
+    row_ctas, threads = LAUNCH_OF_WIDTH[SWIGLU_WIDTH]
+    spec = lambda arm: _spec(arm, "fake:" + SWIGLU, width=SWIGLU_WIDTH)  # noqa: E731
+    compiler, kept, rejected = _render(tmp_path, arch, [spec(arm) for arm, _ in cells])
+    assert not rejected, f"{arch}: the trace-compile was rejected: {rejected}"
+    bodies = {}
+    for arm, arm_id in cells:
+        ptx_files = [f for f in kept.get(spec(arm), []) if f.endswith(".ptx")]
+        assert len(ptx_files) == 1, f"{arch} {arm_id}: expected one PTX, kept {kept.get(spec(arm))}"
+        ptx = Path(ptx_files[0]).read_text()
+        ops = [tokens[0] for tokens in _statements(ptx)]
+        wait, release = arm_id != "plain", arm_id == "wait-release"
+        what = f"{arch} the gate / up source {arm_id} (compiler CUDA {compiler[0]}.{compiler[1]})"
+        want = dict(SWIGLU_PTX_PINS, **{"griddepcontrol.wait": int(wait), "griddepcontrol.launch_dependents": int(release)})
+        got = {op: ops.count(op) for op in want}
+        assert got == want, f"{what}: " + ", ".join(f"{k} {got[k]} (want {want[k]})" for k in want if got[k] != want[k])
+        stray = sorted({op for op in ops if op.startswith(tuple(p for p in PTX_ABSENT if p != "div.")) or (op.startswith("div.") and op != "div.approx.f32")})
+        assert not stray, f"{what}: {stray}"
+        assert sum(op.startswith("ld.global") for op in ops) == 5 and sum(op.startswith("st.global") for op in ops) == 2, f"{what}: another global access"
+        assert ".shared" not in ptx and f".target {arch}" in ptx and f".reqntid {threads}, 1, 1" in ptx, what
+        assert ptx.count("%ctaid.x") == 1 and ptx.count("%ctaid.y") == int(row_ctas > 1) and "%ctaid.z" not in ptx, f"{what}: the thread block's indices"
+        assert (
+            len(re.findall(_SILU_BLOCK, ptx)) == BLOCK and ptx.upper().count("BFB8AA3B") == BLOCK
+        ), f"{what}: one SiLU block per element, its constant as bits"
+        assert len(re.findall(r"^\s*\.param", ptx, re.M)) == 4, f"{what}: the kernel's parameters"
+        symbol = re.search(r"\.entry\s+(\w+)", ptx).group(1)
+        head = SYMBOL + str(_swiglu_cfg(arm))
+        assert symbol.startswith(head + "_") and len(head) <= 100 and "_swiglu_" in head, f"{what}: the symbol {symbol[:120]} does not carry the form"
+        values, facts = _swiglu_value_wiring(ptx)
+        pairs = sorted(values.values())
+        want_pairs = [((load, index), (load + 2, index)) for load in (0, 1) for index in range(BLOCK // 2)]
+        assert pairs == want_pairs, f"{what}: the rounded products are not SiLU(gate element j) x up element j for the sixteen elements: {pairs}"
+        assert all(facts.values()), f"{what}: {facts}"
+        _assert_arm_sites(ops, ptx.splitlines(), wait, release, what)
+        _assert_addresses(ptx, what, SWIGLU_WIDTH, SWIGLU)
+        bodies[arm_id] = _body(ptx)
+    for arm_id in ("wait", "wait-release"):
+        assert _without_pdl_blocks(bodies[arm_id]) == _without_pdl_blocks(
+            bodies["plain"]
+        ), f"{arch}: the {arm_id} arm changes more than its griddepcontrol blocks"
+    _RENDERED_BODIES[arch, SWIGLU_WIDTH, SWIGLU] = bodies
+    reference = _RENDERED_BODIES.get(("sm_100a", SWIGLU_WIDTH, SWIGLU))
+    if arch != "sm_100a" and reference is not None:
+        assert bodies == reference, f"{arch}: the rendering of the gate / up source is not the sm_100a text"
+
+
+@pytest.mark.cpu_only_test
+def test_swiglu_wiring_reader_refuses_a_miswired_rendering():
+    """The reader of the rendering cell on a text it must refuse: one element's worth of a gate / up rendering, written out, and
+    five single changes of it -- the SiLU taken of the up value, the up value of another element, a second multiply of a
+    loaded value, the block maximum over a loaded value, and a product that is not rounded to bf16 -- each of which loses the
+    fact it breaks."""
+    good = textwrap.dedent("""
+        .entry k (
+        ld.global.v4.b32 {%r1, %r2, %r3, %r4}, [%rd1];
+        { .reg .b16 l, h; mov.b32 {l, h}, %r1; mov.b32 %r10, {0, l}; mov.b32 %r11, {0, h}; }
+        ld.global.v4.b32 {%r5, %r6, %r7, %r8}, [%rd2];
+        { .reg .b16 l, h; mov.b32 {l, h}, %r5; mov.b32 %r20, {0, l}; mov.b32 %r21, {0, h}; }
+        mov.f32 %r30, %r10;
+        { .reg .f32 t, e, d; mul.f32 t, %r30, 0fBFB8AA3B; ex2.approx.ftz.f32 e, t; add.f32 d, e, 0f3F800000; div.approx.f32 %r31, %r30, d; }
+        mul.f32 %r40, %r20, %r31;
+        cvt.rn.bf16.f32 %rs1, %r40;
+        cvt.f32.bf16 %r50, %rs1;
+        abs.f32 %r60, %r50;
+        mul.f32 %r70, %r99, %r50;
+        """)
+    values, facts = _swiglu_value_wiring(good)
+    assert values == {"%r50": ((0, 0), (1, 0))} and all(facts.values()), (values, facts)
+    changes = {
+        "the SiLU of the up value": ("mov.f32 %r30, %r10;", "mov.f32 %r30, %r20;", None),
+        "the up value of another element": ("mul.f32 %r40, %r20, %r31;", "mul.f32 %r40, %r21, %r31;", None),
+        "a second multiply of a loaded value": ("abs.f32 %r60, %r50;", "abs.f32 %r60, %r50;\nmul.f32 %r71, %r99, %r20;", "operands_only_through_the_product"),
+        "the maximum over a loaded value": ("abs.f32 %r60, %r50;", "abs.f32 %r60, %r20;", "maximum_of_the_values"),
+        "a product that is not rounded": ("cvt.rn.bf16.f32 %rs1, %r40;\ncvt.f32.bf16 %r50, %rs1;", "mov.f32 %r50, %r40;", "maximum_of_the_values"),
+    }
+    for name, (old, new, fact) in changes.items():
+        assert good.count(old) == 1, name
+        values, facts = _swiglu_value_wiring(good.replace(old, new))
+        if fact is None:
+            assert values != {"%r50": ((0, 0), (1, 0))}, f"{name}: the reader still reports gate element 0 times up element 0"
+        else:
+            assert not facts[fact], f"{name}: the reader keeps {fact}: {facts}"
+
+
+@pytest.mark.parametrize("rows", (1, kcfg.MAX_ROWS), ids=lambda rows: f"rows{rows}")
+def test_swiglu_source_entry_binding_compiles_the_pinned_rendering(rows, tmp_path):
+    """The launch arguments the ENTRY builds for the gate / up source from CUDA tensors -- ``x`` of ``2 x width`` columns, of 1
+    row and of 8192 rows -- compile to the PTX text of the fake-tensor rendering pinned above, byte for byte.  Compile-only, for
+    ``sm_100a``: any CUDA device serves; nothing is launched."""
+    if not torch.cuda.is_available():
+        pytest.skip("a CUDA device is required to build the entry's launch arguments (any compute capability: the cell compiles, never launches)")
+    msg = entry._dsl_error((10, 0), SWIGLU)
+    if msg is not None:
+        pytest.skip(msg)
+    arm, texts = (True, None), []
+    # one fresh process per rendering: inside one process the DSL serves the second binding from its own compile cache and keeps no file
+    for tag, spec in (("fake", _spec(arm, "fake:" + SWIGLU, width=SWIGLU_WIDTH)), ("bind", _spec(arm, "bind:" + SWIGLU, rows, SWIGLU_WIDTH))):
+        sub = tmp_path / tag
+        sub.mkdir()
+        _, kept, rejected = _render(sub, "sm_100a", [spec])
+        assert not rejected, rejected
+        ptx_files = [f for f in kept.get(spec, []) if f.endswith(".ptx")]
+        assert len(ptx_files) == 1, f"{spec}: expected one PTX, kept {kept.get(spec)}"
+        texts.append(Path(ptx_files[0]).read_text())
+    assert texts[1] == texts[0], f"the entry's launch arguments ({rows} rows) compile to another kernel than the pinned rendering of the gate / up source"
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# the gate / up source: device
+# ---------------------------------------------------------------------------------------------------------------------------
+def _swiglu_entry(dev, arm=(None, None)):
+    """One entry of the gate / up source per (device, launch arm) for the cells that only launch."""
+    key = (str(dev), arm, SWIGLU_WIDTH, SWIGLU)
+    if key not in _ENTRIES:
+        _ENTRIES[key] = make_entry(dev, arm, SWIGLU_WIDTH, SWIGLU)
+    return _ENTRIES[key]
+
+
+@pytest.mark.parametrize("rows", SWIGLU_ROWS, ids=lambda rows: f"rows{rows}")
+def test_swiglu_source_matches_the_reference(rows):
+    """The gate / up source at 1, 65, 128 and 8192 rows (a row alone, the first row behind 64, one whole scale band, the row
+    ceiling: the last element of ``x`` a served call reads), seeded gate and up values on both sides of the SiLU's identity
+    threshold, the wait + release arm, entry-owned outputs, under the non-power-of-two plain scale.  The call is held to the
+    reference of the values (``assert_swiglu_reference``: the one rounding of ``silu(gate) x up`` in fp64, either neighbour
+    where the product sits within the stated bound of a rounding midpoint) slab by slab of 512 rows: every block scale the
+    byte of the definition, every code inside the two-code bracket, the padded rows zero.  Then the same operands 512 rows
+    per call write the bytes of the one call: the row count moved nothing.  The counts of undecided values and of two-code
+    elements are one line of the run's "measured" section."""
+    dev = _device_or_skip(SWIGLU_WIDTH, SWIGLU)
+    import frost_routing
+
+    k = _swiglu_entry(dev, (True, None))
+    assert k.launch_shape_for(rows) == ((rows, 2, 1), (SWIGLU_WIDTH // BLOCK // 2, 1, 1), 0)
+    scale = scale_tensor(ODD_SCALE_BITS, dev)
+    x, gate, up = make_swiglu_x(rows, dev, seed=23 + rows)
+    assert tuple(x.shape) == (rows, SWIGLU_COLUMNS)
+    whole = _snap(k, x, scale)
+    assert tuple(whole["codes"].shape) == (rows, SWIGLU_WIDTH // 2) and tuple(whole["scales"].shape) == (scale_rows(rows), SWIGLU_BLOCKS)
+    undecided = two = 0
+    for begin in range(0, rows, WIDE_SLAB_ROWS):
+        end = min(rows, begin + WIDE_SLAB_ROWS)
+        bands = whole["scales"][begin : begin + scale_rows(end - begin)]
+        label = f"the gate / up source, rows {begin} .. {end - 1} of ONE call of {rows} rows"
+        counts = assert_swiglu_reference(whole["codes"][begin:end], bands, gate[begin:end], up[begin:end], scale, label=label)
+        undecided, two = undecided + counts[0], two + counts[1]
+    if rows > WIDE_SLAB_ROWS:
+        pieces = [_snap(k, x[b : b + WIDE_SLAB_ROWS], scale) for b in range(0, rows, WIDE_SLAB_ROWS)]
+        assert torch.equal(torch.cat([piece["codes"] for piece in pieces]), whole["codes"]), f"the codes of ONE call of {rows} rows against {len(pieces)} calls"
+        chunked = torch.cat([scale_bytes_of_rows(piece["scales"], piece["codes"].shape[0], SWIGLU_WIDTH) for piece in pieces])
+        assert torch.equal(chunked, scale_bytes_of_rows(whole["scales"], rows, SWIGLU_WIDTH)), f"the block scales of ONE call of {rows} rows"
+    assert len(k.compiled) == 1, "one compiled kernel served every row count of the source"
+    frost_routing.measured(
+        f"FP4 row quantization, the gate / up source at {rows} rows",
+        f"{undecided} of {rows * SWIGLU_WIDTH} values within the bound of a bf16 rounding midpoint (either neighbour); {two} elements have a two-code bracket; 0 outside",
+    )
+
+
+def test_swiglu_source_writes_the_default_sources_bytes_on_exact_values():
+    """Where ``bf16(silu(gate) x up)`` is KNOWN on the host, the gate / up source writes the bytes the default source writes on
+    those values -- raw bytes, the two kernels of this entry on one device, under every launch arm -- and both are held to
+    the reference.  Three operand sets: the exact case of the gate / up entry's suite (64 rows: gates 0 or at least 32,
+    every product a bf16 value, seven channels of every block ON a midpoint of the code grid, every block scale a power of
+    two: ONE code per element, the even code on a tie) and the five exact rows of ``swiglu_exact_case`` under a power-of-two
+    and under the non-power-of-two scale -- products that are exact TIES of the one rounding to bf16 (the even neighbour,
+    below and above), every bf16 gate from the identity threshold up, zero gates of both signs, gates so negative that the
+    SiLU is ``-0``, and ``2^127`` and the largest finite bf16 value as products of ``2^64``-sized factors."""
+    dev = _device_or_skip(SWIGLU_WIDTH, SWIGLU)
+    _device_or_skip(SWIGLU_WIDTH)  # the comparison launches the default source at the width
+    tie, exact = gate_up_tie_case(64), swiglu_exact_case()
+    cases = {"the gate / up entry's exact ties": (tie["gate"], tie["up"], tie["v"], GATE_UP_SCALE_BITS)}
+    for bits in (GATE_UP_SCALE_BITS, ODD_SCALE_BITS):
+        cases[f"the exact rows under {scale_id(bits)}"] = (exact["gate"], exact["up"], exact["v"], bits)
+    for name, (gate, up, v, bits) in cases.items():
+        scale, rows = scale_tensor(bits, dev), v.shape[0]
+        x = interleave_gate_up(gate, up).to(dev)
+        for arm, arm_id in zip(LAUNCH_ARMS, LAUNCH_ARM_IDS):
+            want = _snap(_entry(dev, arm, SWIGLU_WIDTH), v.to(dev), scale, **_outs(rows, dev, width=SWIGLU_WIDTH))
+            got = _snap(_swiglu_entry(dev, arm), x, scale, **_outs(rows, dev, width=SWIGLU_WIDTH))
+            _assert_same(got, want, f"{name}, {arm_id}: the gate / up source against the default source on bf16(silu(gate) x up)")
+            assert_reference(got["codes"], got["scales"], v, scale, label=name)
+            stored = scale_bytes_of_rows(got["scales"], rows, SWIGLU_WIDTH)
+            codes = unpack_e2m1(got["codes"].cpu())
+            if v is tie["v"]:
+                assert bool(exact_blocks(stored, scale).all()), "every block of the tie case is exact: one code per element"
+                assert torch.equal(codes, exact_codes(v, stored, scale)), "the codes of the tie case"
+                assert set((codes[:, tie["ties"]] & 7).unique().tolist()) == {0, 2, 4, 6}, "a tie of the code grid rounds to the even code"
+                continue
+            zero, far, largest = (SWIGLU_EXACT_ROWS[row] for row in ("zero_gates", "far_negative", "largest"))
+            assert bool((stored[[zero, far]] == 0).all()), "a block of zero values has scale byte 0"
+            assert codes[zero, :4].tolist() == [0, 8, 8, 0], "a zero gate: a zero of the up value's sign, flipped under a negative zero gate"
+            assert codes[far, :4].tolist() == [8, 0, 8, 0], "a far-negative gate: a zero of the sign opposite to the up value's"
+            assert set(codes[[zero, far]].reshape(-1).tolist()) == {0, 8}
+            assert bool((stored[largest] == 0x7E).all()), "2^127 and the largest finite bf16 value saturate the block scale"
+            assert codes[largest].reshape(-1, BLOCK).unique(dim=0).tolist() == [[7, 15] + [0] * (BLOCK - 2)], "they encode at +-6 beside zeros"
+
+
+def test_swiglu_source_blocks_with_a_value_that_is_not_finite_touch_only_their_block():
+    """A block of the gate / up source one of whose sixteen values ``bf16(silu(gate) x up)`` is not finite is outside the
+    contract: that block's codes and scale are unspecified.  EVERY other block of the row and every other row writes the
+    bytes of a run without it, and that run is held to the reference.  The operands that make such a value, each in a block
+    of its own in both thread blocks of a row: a NaN gate, a NaN up value, a gate of either infinity, an infinite up value, a
+    whole block of NaN gates -- and FINITE operands whose product leaves the bf16 range: ``2^64 x 2^64`` (an infinity in fp32
+    already) and ``181/128 x 2^64`` times ``181/128 x 2^63`` (finite in fp32, at or above ``(2 - 2^-8) x 2^127``: an infinity
+    after the one rounding to bf16; the host states both).  What the affected blocks hold is one line of the run's "measured"
+    section, never an assertion."""
+    dev = _device_or_skip(SWIGLU_WIDTH, SWIGLU)
+    import frost_routing
+
+    rows, nan, inf, big = 4, float("nan"), float("inf"), 181.0 / 128.0
+    gate, up = make_gate_up(rows, "cpu", seed=79)
+    marks = {  # (row, block): (what, the position in the block, the gate value or None, the up value or None)
+        (0, 5): ("a NaN gate", 3, nan, None),
+        (0, 543): ("a NaN up value", 15, None, nan),
+        (1, 544): ("a +infinity gate", 0, inf, None),
+        (1, 1087): ("a -infinity gate", 7, -inf, None),
+        (2, 100): ("a -infinity up value", 8, None, -inf),
+        (2, 700): ("finite operands: 2^64 x 2^64", 1, 2.0**64, 2.0**64),
+        (3, 271): ("finite operands: 181/128 x 2^64 times 181/128 x 2^63", 12, big * 2.0**64, big * 2.0**63),
+        (3, 816): ("a block of NaN gates", None, nan, None),
+    }
+    dirty_gate, dirty_up = gate.clone(), up.clone()
+    for (row, block), (_, position, gate_value, up_value) in marks.items():
+        channels = slice(block * BLOCK, (block + 1) * BLOCK) if position is None else block * BLOCK + position
+        if gate_value is not None:
+            dirty_gate[row, channels] = gate_value
+        if up_value is not None:
+            dirty_up[row, channels] = up_value
+    finite_pairs = torch.tensor([[2.0**64, 2.0**64], [big * 2.0**64, big * 2.0**63], [2.0**64, 2.0**63]], dtype=torch.float64)
+    assert bool(torch.isfinite(finite_pairs.float().bfloat16().float()).all()) and bool((finite_pairs.float().bfloat16().double() == finite_pairs).all())
+    products = finite_pairs[:, 0] * finite_pairs[:, 1]
+    assert torch.isfinite(products.float()).tolist() == [False, True, True], "the second product is finite in fp32"
+    assert torch.isfinite(bf16_round_once(products).float()).tolist() == [False, False, True], "and is an infinity after the one rounding to bf16"
+    scale = scale_tensor(ODD_SCALE_BITS, dev)
+    k = _swiglu_entry(dev)
+    want = _snap(k, interleave_gate_up(gate, up).to(dev), scale)
+    assert_swiglu_reference(want["codes"], want["scales"], gate, up, scale, label="the run without a non-finite value")
+    got = _snap(k, interleave_gate_up(dirty_gate, dirty_up).to(dev), scale)
+    affected = torch.zeros(rows, SWIGLU_BLOCKS, dtype=torch.bool)
+    for row, block in marks:
+        affected[row, block] = True
+    code_blocks = lambda t: t["codes"].cpu().reshape(rows, SWIGLU_BLOCKS, BLOCK // 2)  # noqa: E731
+    assert torch.equal(code_blocks(got)[~affected], code_blocks(want)[~affected]), "a block whose sixteen values are finite changed its codes"
+    got_scales, want_scales = scale_bytes_of_rows(got["scales"], rows, SWIGLU_WIDTH), scale_bytes_of_rows(want["scales"], rows, SWIGLU_WIDTH)
+    assert torch.equal(got_scales[~affected], want_scales[~affected]), "a block whose sixteen values are finite changed its scale"
+    seen = "; ".join(
+        f"({row}, {block}) {what}: scale {int(got_scales[row, block]):#04x}, codes {code_blocks(got)[row, block].tolist()}"
+        for (row, block), (what, _, _, _) in marks.items()
+    )
+    frost_routing.measured(
+        "FP4 row quantization, the gate / up source, blocks with a value that is not finite (unspecified by contract; reported, not asserted)", seen
+    )
+
+
+@pytest.mark.parametrize("rows", (1, 17, 160))
+def test_swiglu_source_arms_write_the_plain_launchs_bytes(rows):
+    """The launch arms of the gate / up source (wait; wait + release) against its plain launch: identical bytes, behind a torch
+    copy on the same stream that rewrites ``x`` right before the launch; the plain launch is held to the reference."""
+    dev = _device_or_skip(SWIGLU_WIDTH, SWIGLU)
+    x, gate, up = make_swiglu_x(rows, dev, seed=53 + rows)
+    stale = make_swiglu_x(rows, dev, seed=54 + rows)[0]
+    for bits in (ODD_SCALE_BITS, CONSTRUCTED_SCALE_BITS[1]):
+        scale = scale_tensor(bits, dev)
+        base = _snap(_swiglu_entry(dev), x, scale)
+        assert_swiglu_reference(base["codes"], base["scales"], gate, up, scale, label=f"the plain launch, rows {rows} {scale_id(bits)}")
+        for arm, arm_id in zip(LAUNCH_ARMS[1:], LAUNCH_ARM_IDS[1:]):
+            k = _swiglu_entry(dev, arm)
+            operand = stale.clone()
+            k(operand, scale)  # warm (compile outside the compared sequence), on the stale values
+            operand.copy_(x)  # a stream predecessor that writes the operand: an ordinary copy, complete before this launch starts
+            _assert_same(_snap(k, operand, scale), base, f"the gate / up source, {arm_id} rows {rows} {scale_id(bits)}")
+
+
+@pytest.mark.parametrize("arm, arm_id", list(zip(LAUNCH_ARMS, LAUNCH_ARM_IDS)), ids=LAUNCH_ARM_IDS)
+def test_swiglu_source_launch_facts_equal_the_profilers_record_of_a_launch(arm, arm_id):
+    """One call of the gate / up source is ONE kernel launch whose profiler record equals the entry's launch facts: the
+    kernel's name carries the form's text -- the width, the source, the launch arm -- directly behind the kernel's name, and
+    grid, block and shared memory (zero) are those of the width."""
+    dev = _device_or_skip(SWIGLU_WIDTH, SWIGLU)
+    rows = 6
+    k = make_entry(dev, arm, SWIGLU_WIDTH, SWIGLU)
+    assert k.kernel_symbols_for(rows) == (), "nothing is compiled yet"
+    assert k.launch_shape_for(rows) == ((rows, 2, 1), (SWIGLU_WIDTH // BLOCK // 2, 1, 1), 0)
+    x = make_swiglu_x(rows, dev, seed=96)[0]
+    scale = scale_tensor(ODD_SCALE_BITS, dev)
+    record = assert_facts_equal_the_launch(k, lambda: k(x, scale), rows)
+    head = SYMBOL + str(k.cfg)
+    assert record.name.startswith(head + "_") and "_swiglu_" in head and len(head) <= 100, record.name
+    assert k.kernel_symbols_for(rows) == (record.name,) == k.kernel_symbols_for(kcfg.MAX_ROWS), "one compiled kernel answers every row count"
+    assert k.form_for(rows) == asdict(k.cfg) and k.form_for(rows)["SOURCE"] == SWIGLU
+
+
+def test_swiglu_source_declines_by_name_on_a_part_it_is_not_listed_for():
+    """The device half of the source's accept / reject pair, on a cc 10.x part OUTSIDE the source's list: the gate / up source
+    declines by name in ``compile()``, ``compile(rows)`` and the first call, which launches nothing (the caller's outputs keep
+    their sentinel) and builds and allocates nothing; where the part serves the default source at the width, that source
+    still launches there and is held to the reference.  On a listed part the pair's accept half is every device cell of the
+    source and its reject half has no device to run on: a skip that says so."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    dev = torch.device("cuda", torch.cuda.current_device())
+    cc = torch.cuda.get_device_capability(dev)
+    if not entry.cc_supported(cc):
+        pytest.skip(f"the FP4 row quantization decode step serves cc 10.x; this device is {cc[0]}.{cc[1]}")
+    text = entry.source_cc_error(SWIGLU, cc)
+    if text is None:
+        pytest.skip(f"cc {cc[0]}.{cc[1]} is on the list of the gate / up source: the decline needs a cc 10.x part that is not")
+    if entry._dsl_error(cc) is not None:
+        pytest.skip(entry._dsl_error(cc))
+    scale = scale_tensor(ODD_SCALE_BITS, dev)
+    k = make_entry(dev, width=SWIGLU_WIDTH, source=SWIGLU)
+    for rows in (None, 3):
+        with pytest.raises(NotImplementedError, match=re.escape(text) + "$"):
+            k.compile(rows)
+    x = make_swiglu_x(3, dev, seed=7)[0]
+    sentinel = _outs(3, dev, codes_fill=0x77, scales_fill=0x77, width=SWIGLU_WIDTH)
+    with pytest.raises(NotImplementedError, match=re.escape(text) + "$"):
+        k(x, scale, **sentinel)
+    torch.cuda.synchronize()
+    assert bool((sentinel["codes"] == 0x77).all()) and bool((sentinel["scales"].view(U8) == 0x77).all()), "a declined call launches nothing"
+    assert not k.compiled and not k.buffers, "a declined compile builds and allocates nothing"
+    if entry.width_cc_error(SWIGLU_WIDTH, cc) is None:
+        wide = make_operands(3, dev, seed=6, width=SWIGLU_WIDTH)
+        got = _snap(_entry(dev, width=SWIGLU_WIDTH), wide, scale)
+        assert_reference(got["codes"], got["scales"], wide, scale, label="the default source on a part that declines the gate / up source")

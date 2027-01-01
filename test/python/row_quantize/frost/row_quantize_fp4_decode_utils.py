@@ -32,6 +32,24 @@ finite bf16 block maximum: cells under those scales cannot tell the associations
 (``CONSTRUCTED_SCALE_BITS``) are neighbours of ``midpoint / (amax x fp32(1/6))`` for some block maxima: under them the associations
 differ on tens of block maxima each, so a kernel that formed the scale another way writes other bytes
 (``test_reference_separates_the_scale_associations`` pins the counts; the cell over every block maximum runs under all eleven).
+
+THE GATE / UP SOURCE (``source="swiglu"``: ``x`` holds a row's gate and up halves and the kernel quantizes
+``bf16(silu(gate) x up)``).  Its reference is the statements above on values that are known on the host, plus one statement about
+the values themselves:
+
+5. *The values* (:func:`swiglu_value_bracket`).  In fp64, ``p = gate x up`` where the fp32 sum ``1 + exp(-gate)`` is exactly 1
+   (every bf16 gate from 16.75 up: the SiLU of the convention is the gate itself there) and ``p = gate x up / (1 + exp(-gate))``
+   elsewhere; the value is ``p`` rounded ONCE to bf16 (:func:`bf16_round_once`: nearest, a tie to the even neighbour, never
+   through fp32).  Where the SiLU is the identity the value is EXACT.  Elsewhere the kernel's fp32 product is within
+   ``SILU_REL_BOUND(gate) = (6 + |gate|) x 2^-23`` of ``p`` (relative): ``|gate| x 2^-23`` for the rounding of
+   ``gate x fp32(-log2 e)`` and of that constant, which the exponential turns into a relative error of the same size times
+   ``ln 2 x log2 e = 1``; two and a half units for the approximate exponential and for the approximate division each (their
+   documented two units in the last place); half a unit for the sum and for the product each.  So the value is ``bf16(p)`` unless
+   ``p`` sits within that bound of a bf16 rounding midpoint, where it is either neighbour: a block all of whose sixteen values
+   are decided is held to statements 1 to 4 on them, and a block with an undecided value to the same statements over its two
+   candidates (:func:`assert_swiglu_reference`).  The bound is stated for a gate above -80 and a product that is zero or of
+   magnitude at least ``2^-100``; the operand builders stay inside that domain and the reference refuses an operand outside it.  A value outside the bracket is a
+   finding with its magnitude, never a reason to widen.
 """
 
 import pytest
@@ -74,8 +92,19 @@ def scale_id(bits):
     return f"gs{bits:08x}"
 
 
-def make_entry(device, arm=(None, None), width=WIDTH):
-    return entry.RowQuantizeFp4Decode(device, width, pdl=arm[0], pdl_release=arm[1])
+#: the gate / up source of the entry, and the width it is served at
+SWIGLU = "swiglu"
+SWIGLU_WIDTH = WIDE_WIDTH
+#: columns of one gate / up tile of ``x`` under that source, and of each of its halves (stated here, not read off the config)
+SWIGLU_TILE, SWIGLU_HALF = 128, 64
+
+
+def make_entry(device, arm=(None, None), width=WIDTH, source=None):
+    """An entry of the default source -- spelled WITHOUT the ``source`` argument, as every caller older than the argument spells
+    it -- or of ``source``."""
+    if source is None:
+        return entry.RowQuantizeFp4Decode(device, width, pdl=arm[0], pdl_release=arm[1])
+    return entry.RowQuantizeFp4Decode(device, width, pdl=arm[0], pdl_release=arm[1], source=source)
 
 
 def f32(bits):
@@ -407,7 +436,8 @@ def gate_up_tie_case(rows=64, width=WIDE_WIDTH, hidden=GATE_UP_HIDDEN):
 
     Host tensors: ``weight`` uint8 ``[2 x width, hidden / 2]`` (the gate rows, then the up rows) and ``weight_scale`` uint8
     ``[2 x width, hidden / 16]`` in logical order; ``activation`` / ``activation_scale`` likewise for the rows; ``v`` bf16
-    ``[rows, width]``; ``ties`` bool ``[width]``, the tie channels."""
+    ``[rows, width]``; ``ties`` bool ``[width]``, the tie channels; ``gate`` and ``up`` bf16 ``[rows, width]``, the two factors of
+    ``v`` (each a bf16 value)."""
     blocks = width // BLOCK
     others = torch.tensor(GATE_UP_TIE_UPS + GATE_UP_GRID_UPS + GATE_UP_ZERO_GATE_UPS)
     kinds = torch.tensor([1] * len(GATE_UP_TIE_UPS) + [0] * len(GATE_UP_GRID_UPS) + [2] * len(GATE_UP_ZERO_GATE_UPS))  # 1 tie, 2 zero gate
@@ -440,7 +470,187 @@ def gate_up_tie_case(rows=64, width=WIDE_WIDTH, hidden=GATE_UP_HIDDEN):
     product = gate * up  # silu(gate) is gate, or +0 at a zero gate: a zero that keeps the sign of the up value
     v = product.bfloat16()
     assert bool((v.float() == product).all()), "a product is not a bf16 value"
-    return dict(weight=weight, weight_scale=weight_scale, activation=activation, activation_scale=activation_scale, v=v.contiguous(), ties=kind == 1)
+    assert bool((gate.bfloat16().float() == gate).all()) and bool((up.bfloat16().float() == up).all()), "a factor is not a bf16 value"
+    return dict(
+        weight=weight,
+        weight_scale=weight_scale,
+        activation=activation,
+        activation_scale=activation_scale,
+        v=v.contiguous(),
+        ties=kind == 1,
+        gate=gate.bfloat16().contiguous(),
+        up=up.bfloat16().contiguous(),
+    )
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# the gate / up source: the layout of ``x``, the values of the definition and their bracket, the operand builders
+# ---------------------------------------------------------------------------------------------------------------------------
+#: the smallest gate from which the fp32 sum ``1 + exp(-gate)`` is exactly 1 (16.625, the bf16 value below it, is not)
+SILU_IDENTITY_FROM = 16.75
+#: the domain of statement 5's bound: gates above this, products of at least this magnitude (or zero)
+SILU_BOUND_GATE_FLOOR = -80.0
+SILU_BOUND_PRODUCT_FLOOR = 2.0**-100
+
+
+def interleave_gate_up(gate, up):
+    """``x`` of the gate / up source from ``gate`` and ``up`` (``[rows, width]`` each), written from the layout's definition:
+    per row, tiles of 128 columns -- the 64 gate channels ``64 j .. 64 j + 63``, then the 64 up channels of the same indices.
+    ``[rows, 2 x width]``, contiguous, on the operands' device."""
+    rows, width = gate.shape
+    assert up.shape == gate.shape and width % SWIGLU_HALF == 0
+    tiles = torch.stack([gate.reshape(rows, width // SWIGLU_HALF, SWIGLU_HALF), up.reshape(rows, width // SWIGLU_HALF, SWIGLU_HALF)], dim=2)
+    return tiles.reshape(rows, 2 * width).contiguous()
+
+
+def bf16_round_once(p):
+    """An fp64 tensor rounded ONCE to bf16: the nearest bf16 value, a tie to the even neighbour, an infinity from
+    ``(2 - 2^-8) x 2^127`` up, the sign kept on a zero.  Never through fp32 (``p.float().bfloat16()`` rounds twice).  The
+    spacing of bf16 at ``|p| = m x 2^e`` (``m`` in [0.5, 1)) is ``2^(e - 8)``, and ``2^-133`` below ``2^-126``; ``|p|`` over the
+    spacing is exact in fp64 and ``torch.round`` rounds a half to even."""
+    p = p.double()
+    magnitude = p.abs()
+    _, exponent = torch.frexp(magnitude)
+    spacing = torch.exp2((exponent.clamp(min=-125) - 8).double())
+    rounded = torch.copysign(torch.round(magnitude / spacing) * spacing, p)
+    return rounded.float().bfloat16()  # exact: every finite value here is a bf16 value, and 2^128 becomes the infinity
+
+
+def silu_identity(gate):
+    """Where the SiLU of the convention is the gate itself (host bool): the fp32 sum ``1 + fp32(exp(-gate))`` is exactly 1."""
+    return (1.0 + torch.exp(-gate.detach().cpu().double()).float()) == 1.0
+
+
+def swiglu_values(gate, up):
+    """Statement 5's ``p`` in fp64 (host): ``gate x up`` where the SiLU is the identity, ``gate x up / (1 + exp(-gate))``
+    elsewhere."""
+    g, u = gate.detach().cpu().double(), up.detach().cpu().double()
+    return torch.where(silu_identity(gate), g * u, g / (1.0 + torch.exp(-g)) * u)
+
+
+def swiglu_value_bracket(gate, up):
+    """Statement 5: ``(lo, hi)`` host bf16 ``[rows, width]`` -- the kernel's value is one of the two, and they are ONE value
+    wherever the SiLU is the identity and wherever ``p`` is not within the bound of a bf16 rounding midpoint.  Refuses an
+    operand outside the bound's domain (a non-finite value, a gate at or below -80, a non-zero product below ``2^-100``)."""
+    g = gate.detach().cpu().double()
+    p = swiglu_values(gate, up)
+    assert bool(torch.isfinite(g).all()) and bool(torch.isfinite(up.detach().cpu().double()).all()), "the reference needs finite operands"
+    assert bool((g > SILU_BOUND_GATE_FLOOR).all()), "the reference's bound holds for gates above -80"
+    assert bool(((p == 0) | (p.abs() >= SILU_BOUND_PRODUCT_FLOOR)).all()), "the reference's bound holds for products of normal magnitude"
+    bound = torch.where(silu_identity(gate), torch.zeros_like(g), (6.0 + g.abs()) * 2.0**-23)
+    return bf16_round_once(p * (1 - bound)), bf16_round_once(p * (1 + bound))
+
+
+def assert_swiglu_reference(codes, scales, gate, up, scale, label="", padded_zero=True):
+    """Statements 1 to 5 on ONE launch of the gate / up source: every block's stored scale is the byte of the definition for a
+    block maximum between the block's smallest and largest candidate maxima (ONE byte for a block whose sixteen values are
+    decided); every code of a decided block is inside the two-code bracket of its value, and is the ONE exact code in an exact
+    block; every code of a block with an undecided value is inside the bracket of one of that element's two candidates; the
+    padded rows of an owner-zeroed scale buffer are zero.  Returns ``(undecided elements, elements whose bracket holds two
+    codes)``."""
+    rows, width = gate.shape
+    assert codes.dtype == U8 and tuple(codes.shape)[1] == width // 2 and codes.shape[0] >= rows, f"{label}: codes {tuple(codes.shape)} {codes.dtype}"
+    assert scales.dtype == E4M3 and tuple(scales.shape)[1] == width // BLOCK and scales.shape[0] >= scale_rows(rows), f"{label}: scales {tuple(scales.shape)}"
+    lo, hi = swiglu_value_bracket(gate, up)
+    undecided = lo.view(I16) != hi.view(I16)
+    decided = ~undecided.reshape(rows, -1, BLOCK).any(dim=2)
+    lo_is_small = lo.float().abs() <= hi.float().abs()
+    small, big = torch.where(lo_is_small, lo, hi), torch.where(lo_is_small, hi, lo)
+    stored = scale_bytes_of_rows(scales, rows, width)
+    low, high = scale_bytes(small, scale), scale_bytes(big, scale)
+    outside = (stored < low) | (stored > high)
+    n = int(outside.sum())
+    assert n == 0, (
+        f"{label}: {n} of {stored.numel()} block scales differ from e4m3(gs x (amax x fp32(1/6))) of bf16(silu(gate) x up) "
+        f"(first at (row, block) {tuple(int(v) for v in outside.nonzero()[0])}; {int((~decided).sum())} blocks hold an undecided value)"
+    )
+    two = assert_codes(codes[:rows], lo, stored, scale, label, blocks=decided)
+    got = unpack_e2m1(codes[:rows].detach().cpu())
+    allowed = torch.zeros_like(got, dtype=torch.bool)
+    for candidate in (lo, hi):
+        for code in code_bracket(candidate, stored, scale):
+            allowed |= got == code
+    stray = ~allowed & ~decided.repeat_interleave(BLOCK, dim=1)
+    n = int(stray.sum())
+    assert (
+        n == 0
+    ), f"{label}: {n} codes of blocks with an undecided value are outside both candidates' brackets (first at flat element {int(stray.reshape(-1).nonzero()[0]) if n else -1})"
+    if padded_zero:
+        pad = ~scale_layout_mask(scale_rows(rows), rows, width)
+        live_buffer = scales.detach().cpu().view(U8).reshape(-1)[: pad.numel()]
+        assert bool((live_buffer[pad] == 0).all()), f"{label}: the scale buffer's padded rows are not zero"
+    return int(undecided.sum()), two
+
+
+def make_gate_up(rows, device="cpu", seed=0, width=SWIGLU_WIDTH):
+    """``(gate, up)`` bf16 ``[rows, width]``, finite and inside the domain of statement 5's bound, from a CPU generator and moved
+    to ``device``.  ``gate``: normal values of standard deviation 6 (the SiLU's curved range on both sides of zero; a few
+    per cent at or above 16.75, where it is the identity) and, in the first blocks of every row, a ramp through zero, a
+    run from 16.5 up across the identity threshold, zeros of both signs and a run of gates below -40.  ``up``: the
+    structured operand of :func:`make_operands` (twelve octaves of magnitudes, zero blocks, one dominant element at each of
+    the sixteen positions)."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    gate = (torch.randn(rows, width, generator=gen) * 6.0).bfloat16()
+    gate[:, 0:16] = (torch.arange(16, dtype=torch.float32) - 7.5).bfloat16()
+    gate[:, 16:32] = (16.5 + 0.125 * torch.arange(16, dtype=torch.float32)).bfloat16()  # 16.5, 16.625 | 16.75 .. 18.375
+    gate[:, 32:48] = torch.tensor([0.0, -0.0]).bfloat16().repeat(8)
+    gate[:, 48:64] = (-40.0 - 2.0 * torch.arange(16, dtype=torch.float32)).bfloat16()  # -40 .. -70
+    up = make_operands(rows, "cpu", seed + 1, "structured", width)
+    up[:, 48:64] = (torch.arange(16, dtype=torch.float32) - 7.5).bfloat16() * 2.0**20  # products of normal magnitude under tiny SiLU values
+    assert bool(torch.isfinite(gate.float()).all()) and bool((gate.float() > SILU_BOUND_GATE_FLOOR).all())
+    return gate.to(device), up.to(device)
+
+
+def make_swiglu_x(rows, device="cpu", seed=0, width=SWIGLU_WIDTH):
+    """``(x, gate, up)``: the operand of the gate / up source on ``device`` and its two halves on the host."""
+    gate, up = make_gate_up(rows, "cpu", seed, width)
+    return interleave_gate_up(gate, up).to(device), gate, up
+
+
+#: the rows of :func:`swiglu_exact_case`
+SWIGLU_EXACT_ROWS = dict(ties=0, identity=1, zero_gates=2, far_negative=3, largest=4)
+
+
+def swiglu_exact_case(width=SWIGLU_WIDTH):
+    """bf16 ``gate``, ``up`` and ``v`` ``[5, width]`` where ``v = bf16(silu(gate) x up)`` is KNOWN on the host -- no bracket:
+
+    * row 0 (``ties``): gates 17 .. 31 (odd integers, the SiLU is the identity) times odd up values whose product is an odd
+      integer in 257 .. 511 -- nine significant bits, so the ONE rounding to bf16 is an exact TIE -- scaled by a power of two
+      per block; the even neighbour lies below for some products and above for others;
+    * row 1 (``identity``): every bf16 gate in 16.75 .. 32 and octaves above, times seeded up values: products of up to sixteen
+      significant bits, rounded once;
+    * row 2 (``zero_gates``): gates ``+0`` and ``-0``: the value is a zero whose sign is the up value's, flipped under ``-0``;
+    * row 3 (``far_negative``): gates from -128 down: the exponential overflows and the SiLU is ``-0``, so the value is a zero
+      of the sign opposite to the up value's;
+    * row 4 (``largest``): gates ``2^64`` and ``255/128 x 2^64`` times ``2^63``: ``2^127`` and the largest finite bf16 value,
+      both finite; the other elements are zero."""
+    gen = torch.Generator(device="cpu").manual_seed(4242)
+    blocks = width // BLOCK
+    gate, up = torch.zeros(5, width, dtype=torch.float64), torch.zeros(5, width, dtype=torch.float64)
+    pairs = [(g, u) for g in range(17, 32, 2) for u in range(1, 32, 2) if 257 <= g * u <= 511]
+    assert len(pairs) >= 32 and all((g * u) % 2 == 1 for g, u in pairs)
+    index = (torch.arange(width) * 7 + torch.arange(width) // BLOCK) % len(pairs)
+    octave = torch.exp2(((torch.arange(blocks) % 9) - 4).double()).repeat_interleave(BLOCK)
+    sign = torch.tensor([1.0, -1.0], dtype=torch.float64).repeat(width // 2)
+    gate[0] = torch.tensor([pairs[int(i)][0] for i in index], dtype=torch.float64)
+    up[0] = torch.tensor([pairs[int(i)][1] for i in index], dtype=torch.float64) * octave * sign
+    grid = torch.arange(SILU_IDENTITY_FROM, 32.0, 0.125, dtype=torch.float64)
+    gate[1] = grid[torch.arange(width) % grid.numel()] * torch.exp2((torch.arange(width) // grid.numel() % 6).double())
+    up[1] = (torch.randn(width, generator=gen) * 3.0).bfloat16().double()
+    gate[2] = torch.tensor([0.0, -0.0], dtype=torch.float64).repeat(width // 2)
+    up[2] = torch.tensor([3.0, 3.0, -5.0, -5.0], dtype=torch.float64).repeat(width // 4)
+    gate[3] = -128.0 * torch.exp2((torch.arange(width) % 20).double())
+    up[3] = torch.tensor([1.5, -1.5, 96.0, -0.25], dtype=torch.float64).repeat(width // 4)
+    gate[4, 0::BLOCK], up[4, 0::BLOCK] = 2.0**64, 2.0**63
+    gate[4, 1::BLOCK], up[4, 1::BLOCK] = 255.0 / 128.0 * 2.0**64, -(2.0**63)
+    gate_bf16, up_bf16 = gate.float().bfloat16(), up.float().bfloat16()
+    assert bool((gate_bf16.double() == gate).all()) and bool((up_bf16.double() == up).all()), "an exact operand is not a bf16 value"
+    product = gate * up
+    product[2] = torch.copysign(torch.zeros(width, dtype=torch.float64), gate[2]) * up[2]  # silu(+-0) = +-0
+    product[3] = -0.0 * up[3]  # silu = -0
+    v = bf16_round_once(product)
+    assert bool(torch.isfinite(v.float()).all())
+    return dict(gate=gate_bf16.contiguous(), up=up_bf16.contiguous(), v=v.contiguous(), product=product)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -711,18 +921,19 @@ def sass_wiring_facts(sass_lines):
     return facts
 
 
-def _device_or_skip(width=WIDTH):
-    """The current CUDA device when the entry serves ``width`` on it; a skip that names what is missing otherwise (no device, a
-    part of another class, a compute capability the width is not listed for, a DSL that does not serve the part)."""
+def _device_or_skip(width=WIDTH, source=None):
+    """The current CUDA device when the entry serves ``width`` (under ``source``) on it; a skip that names what is missing
+    otherwise (no device, a part of another class, a compute capability the width or the source is not listed for, a DSL that
+    does not serve the part or the source)."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required")
     dev = torch.device("cuda", torch.cuda.current_device())
     cc = torch.cuda.get_device_capability(dev)
     if not entry.cc_supported(cc):
         pytest.skip(f"the FP4 row quantization decode step serves cc 10.x; this device is {cc[0]}.{cc[1]}")
-    msg = entry.width_cc_error(width, cc)
+    msg = entry.width_cc_error(width, cc) if source is None else entry.source_cc_error(source, cc)
     if msg is None:
-        msg = entry._dsl_error(cc)
+        msg = entry._dsl_error(cc, source)
     if msg is not None:
         pytest.skip(msg)
     return dev
