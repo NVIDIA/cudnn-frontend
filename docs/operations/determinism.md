@@ -367,6 +367,13 @@ does not extend the batch invariance guarantee.
 
 SM120 / SM121: `pygraph.sdpa` with numerical note `BATCH_INVARIANT` is supported on the RTX PRO 6000 (cc 12.0) for the tested configurations, FP16 or BF16 at D64 and D128 ([SM120 batch-invariant SDPA forward](#sm120-batch-invariant-sdpa-forward)); cc 12.1 (GB10) is unverified. `pygraph.sdpa_backward` with `use_deterministic_algorithm` on the FROST SM120 FP16/BF16 fused body repeats bitwise on the RTX PRO 6000 for the tested configurations, a negative `attn_scale` included, with batch isolation verified at the negative scale ([SM120 fused backward with a negative attn_scale](../../test/python/determinism_goldens/README.md#sm120-fp16bf16-fused-backward-with-a-negative-attn_scale-2026-12-14-pt)). On engine 20621 (`sdpa_bwd_sm120_f16_two_subgroup`), packed THD with `sink_token` / `dSink_token` (`D_QK, D_V <= 256`) uses the shared fixed-order `dsink_pass`; repeatability and batch isolation of dQ/dK/dV and bitwise dSink replay were verified on RTX 5070 Laptop GPU (cc 12.0; [SM120 packed THD backward with attention sinks](../../test/python/determinism_goldens/README.md#sm120-packed-thd-backward-with-attention-sinks-2026-12-26-pt)), with cc 12.1 unverified. The deterministic BF16 backward split also passed [shared-memory refill checks](../../test/python/determinism_goldens/README.md#sm120-backward-stage-refill) at D128 and D256 on cc 12.0. These kernel checks do not establish batch invariance. The other rows were not run on SM120 / SM121.
 
+On GeForce RTX 5090 (SM120), FP16 and BF16 `pygraph.sdpa` with packed GQA,
+causal padding and D256/V248 replayed O and LSE bitwise. Changing the second
+batch element left the first unchanged. This [D256 output check](../../test/python/determinism_goldens/README.md#sm120-d256-forward-output)
+covers a fixed 64 × 64 plan. Paged THD D256/V256 also replayed O and LSE on
+SM120 with 16-row pages (BF16) and 32-row pages (FP16) in the tested
+bottom-right causal plans. SM121 remains unverified.
+
 On SM89 (GeForce RTX 4090), the FP16 width-four `cudnn.ops.causal_conv1d_update`
 passed replay, batch-isolation, and golden checks for both output and state.
 On SM90 (GH200) the same checks pass, and the golden records equal the SM89
