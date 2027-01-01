@@ -30,6 +30,7 @@ from ._sm90_relay import (
     sm90_deterministic_relay_layout,
     sm90_deterministic_relay_indexing_error,
     sm90_physical_relay_cluster_size,
+    validate_sm90_backward_extents,
 )
 
 torch2cute_dtype_map = {
@@ -128,26 +129,36 @@ def flash_attn_bwd_sm90_workspace_size(
     *,
     dkv_dtype: Optional[torch.dtype] = None,
 ) -> int:
-    """Caller scratch for SM90 stats, optional FP32 dKV planes and deterministic sorted top-k rows."""
+    """Return the required SM90 scratch capacity in bytes.
+
+    Match the launch's Top-K width, dKV dtype and reduction mode. In addition
+    to statistics and any FP32 planes, deterministic execution reserves one
+    aligned int32 array of shape (total_s_q, max_topk) for sorted indices.
+    ``records`` reserves another for rank codes. Both are empty at zero width.
+    """
     seqlen_q_rounded, seqlen_k_rounded, head_dim_rounded = _workspace_extents(total_s_q, total_s_kv, head_dim)
     stats_bytes = ws_align(seqlen_q_rounded * int(num_heads) * torch.float32.itemsize)
     if _use_direct_dkv(total_s_q, total_s_kv, num_heads, max_topk, deterministic, dkv_dtype):
         return 2 * stats_bytes
     if deterministic:
+        conflict_rank = deterministic_dkv_mode == "records"
         num_dkv_planes, physical_plane_elems, _, _, _ = _deterministic_relay_layout(
             total_s_q,
             total_s_kv,
             head_dim,
             num_heads,
             deterministic_relay_cluster_size,
-            conflict_rank=deterministic_dkv_mode == "records",
+            conflict_rank=conflict_rank,
         )
         dkv_elems = num_dkv_planes * physical_plane_elems
-        sorted_rows_bytes = ws_align(int(total_s_q) * int(max_topk) * torch.int32.itemsize)
+        slot_words = int(total_s_q) * int(max_topk)
+        sorted_rows_bytes = ws_align(slot_words * torch.int32.itemsize)
+        rank_codes_bytes = ws_align(slot_words * torch.int32.itemsize) if conflict_rank else 0
     else:
         dkv_elems = seqlen_k_rounded * head_dim_rounded
         sorted_rows_bytes = 0
-    return 2 * stats_bytes + ws_align(dkv_elems * torch.float32.itemsize) + sorted_rows_bytes
+        rank_codes_bytes = 0
+    return 2 * stats_bytes + ws_align(dkv_elems * torch.float32.itemsize) + sorted_rows_bytes + rank_codes_bytes
 
 
 def flash_attn_bwd_sm90(
@@ -175,7 +186,9 @@ def flash_attn_bwd_sm90(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """FlashAttention (DSA) Backward Pass for Hopper (SM90), with K=V.
 
-    Accepts flat (unbatched) contiguous tensors with global topk indices.
+    Accepts flat contiguous tensors on Q's device with positive Q and KV
+    extents. Deterministic calls without a CLI target sort up to 32768
+    slots per query, including zero-width rows.
     Internally wraps as batch=1 for the CuTe DSL kernel. Never allocates:
     the outputs are caller-provided and the FP32 scratch is carved from
     ``workspace`` (sized by ``flash_attn_bwd_sm90_workspace_size``).
@@ -193,11 +206,13 @@ def flash_attn_bwd_sm90(
         dq: preallocated (total_S_q, nheads, headdim), same dtype as q
         dkv: preallocated (total_S_kv, headdim), same dtype as kv or FP32
         d_sink: preallocated (nheads,) float32
-        workspace: uint8 CUDA scratch of at least
-            ``flash_attn_bwd_sm90_workspace_size`` bytes
+        workspace: contiguous, 16-byte-aligned CUDA uint8 scratch on q's device.
+            Size it with ``flash_attn_bwd_sm90_workspace_size`` for this launch.
+            Keep it separate from the inputs and outputs until all work completes.
         softmax_scale: float (default: 1/sqrt(headdim))
         topk_length: (total_S_q,) int32, optional per-query valid prefix
             length, clamped to `[0, topk_max]` by the kernel.
+        current_stream: CUDA stream for all work, defaulting to the current stream.
         deterministic: use fixed-order dSink/dKV reductions for
             bitwise-reproducible results.
         deterministic_relay_cluster_size: SM90 logical dKV relay width: 4, 8,
@@ -205,7 +220,15 @@ def flash_attn_bwd_sm90(
             and 64 use ordered physical launches. The widest C16/C8/C4 size
             admitted by the current device is selected before compilation.
         deterministic_dkv_mode: ``records`` selects four-plane conflict-rank
-            storage; ``shards`` selects the logical cluster relay.
+            storage. This low-level entry point defaults to ``shards``, the
+            logical cluster relay. The public plan defaults to ``records``.
+        cli_target: optional contiguous FP32 output shaped like topk_idxs for
+            a single 64-head block. Preserves slot order. When using fewer than
+            64 real heads, pad unused heads with zero in ``q`` and ``dout`` and
+            ``+inf`` in ``lse``. Deterministic use requires unique valid indices
+            per query.
+        cli_target_head_count: number of real heads (1..64) for cli_target,
+            or zero when cli_target is omitted.
         physical_relay_cluster_size: Preselected physical C4/C8/C16 launch
             width. ``None`` queries the current device before compilation.
             Prepared plans pass their cached support-check result here.
@@ -216,35 +239,39 @@ def flash_attn_bwd_sm90(
     compute_capability = _get_device_capability()
     assert compute_capability == 9, f"Only SM90, got SM{compute_capability}0"
 
+    if q.ndim != 3 or not q.is_cuda or q.dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError("q must be a 3-D CUDA FP16 or BF16 tensor")
     total_S_q, num_head, head_dim = q.shape
+    if kv.ndim != 2:
+        raise ValueError("kv must have shape (total_S_kv, head_dim)")
+    if topk_idxs.ndim != 2:
+        raise ValueError("topk_idxs must have shape (total_S_q, topk_max)")
     total_S_kv = kv.shape[0]
+    max_topk = topk_idxs.shape[1]
+    validate_sm90_backward_extents(total_S_q, total_S_kv, max_topk, sort_rows=deterministic and cli_target is None)
     head_dim_v = 512 if head_dim == 576 else head_dim
     num_head_kv = 1
-
-    assert q.dtype in [torch.float16, torch.bfloat16]
-    assert q.dtype == kv.dtype == out.dtype == dout.dtype
-    assert lse.dtype == torch.float32
-    assert attn_sink.dtype == torch.float32
-    assert attn_sink.shape == (num_head,)
-    assert topk_idxs.dtype == torch.int32
-    if topk_length is not None:
-        assert topk_length.dtype == torch.int32
-    assert all(t.is_cuda for t in (q, kv, out, dout, lse, attn_sink, topk_idxs))
     assert num_head > num_head_kv, "MLA/MQA requires num_head > num_head_kv"
     assert head_dim in [512, 576]
 
-    # check_support() declines strided inputs; execute re-validates (Rule 1) and never repacks (Rule 2).
-    for name, tensor in (
-        ("q", q),
-        ("kv", kv),
-        ("out", out),
-        ("dout", dout),
-        ("lse", lse),
-        ("attn_sink", attn_sink),
-        ("topk_idxs", topk_idxs),
-        ("topk_length", topk_length),
+    # Stats and rank storage are sized from Q. Check the runtime operands that
+    # determine each launch grid before carving scratch or touching any output.
+    out_shape = (total_S_q, num_head, head_dim_v)
+    for name, tensor, shape, dtype in (
+        ("q", q, q.shape, q.dtype),
+        ("kv", kv, (total_S_kv, head_dim), q.dtype),
+        ("out", out, out_shape, q.dtype),
+        ("dout", dout, out_shape, q.dtype),
+        ("lse", lse, (total_S_q, num_head), torch.float32),
+        ("attn_sink", attn_sink, (num_head,), torch.float32),
+        ("topk_idxs", topk_idxs, (total_S_q, max_topk), torch.int32),
+        ("topk_length", topk_length, (total_S_q,), torch.int32),
     ):
-        if tensor is not None and not tensor.is_contiguous():
+        if tensor is None and name == "topk_length":
+            continue
+        if tensor.shape != shape or tensor.dtype != dtype or tensor.device != q.device:
+            raise ValueError(f"{name} must have shape {tuple(shape)}, dtype {dtype}, and device {q.device}")
+        if not tensor.is_contiguous():
             raise ValueError(f"{name} must be contiguous; got shape {tuple(tensor.shape)} strides {tuple(tensor.stride())}")
     for name, tensor, reference in (("dq", dq, q), ("dkv", dkv, kv), ("d_sink", d_sink, attn_sink)):
         if not isinstance(tensor, torch.Tensor):
@@ -305,7 +332,6 @@ def flash_attn_bwd_sm90(
     indexing_error = sm90_deterministic_relay_indexing_error(num_dkv_shards * physical_plane_elems) if deterministic else None
     if indexing_error is not None:
         raise ValueError(indexing_error)
-    max_topk = topk_idxs.shape[-1]
     direct_dkv = _use_direct_dkv(total_S_q, total_S_kv, num_head, max_topk, deterministic, dkv.dtype)
     carver = WorkspaceCarver(
         workspace,
@@ -331,16 +357,17 @@ def flash_attn_bwd_sm90(
         dkv_accum = dkv.view(1, 1, -1)
     else:
         dkv_accum = carver.take(num_dkv_shards * physical_plane_elems, torch.float32).view(1, num_dkv_shards, physical_plane_elems)
-    # Deterministic dKV ranks writers by query order, so every CTA walks its rows in ascending KV order: a writer then
-    # waits only for nearby rows of lower-ranked queries. CLI targets are written per original slot and keep slot order.
-    sort_rows = deterministic and cli_target is None
+    # Sorting groups duplicate rows even when their copies span the 64-slot blocks
+    # visited from last to first. CLI targets preserve the original slot order.
+    sort_rows = deterministic and cli_target is None and max_topk > 0
     sorted_topk4 = carver.take(total_S_q * max_topk, torch.int32).view(1, total_S_q, max_topk) if sort_rows else None
+    rank_codes4 = carver.take(total_S_q * max_topk, torch.int32).view(1, total_S_q, max_topk) if conflict_rank else None
     # Validate and carve all scratch before clearing any caller outputs.
     if cli_target is not None:
         memset_zero_async(cli_target.data_ptr(), cli_target.numel() * cli_target.element_size(), int(current_stream))
     # Deterministic planes include trailing packed relay masks. The mask
     # builder and main kernel share them only through the caller workspace.
-    if conflict_rank and sort_rows:
+    if conflict_rank and cli_target is None:
         # Each plane's first writer of a row stores it, and the postprocess skips planes a row's writers never reached.
         tails = dkv_accum[0, :, seqlen_k_rounded * head_dim_rounded :]
         fill_word_strided_async(tails.data_ptr(), tails.shape, tails.stride(), tails.element_size(), 0, int(current_stream))
@@ -359,13 +386,9 @@ def flash_attn_bwd_sm90(
     tlen4 = topk_length.unsqueeze(0) if topk_length is not None else None  # (1, total_S_q)
     dq4 = dq.unsqueeze(0)  # (1, total_S_q, H, D)
 
-    m_block_size = _M_BLOCK_SIZE
     n_block_size = _N_BLOCK_SIZE
-    KV_stage = 1
     PdS_stage = 1
-    SdP_swapAB = False
     dKV_swapAB = False
-    dQ_swapAB = False
     seqlen_k = total_S_kv
 
     dtype = torch2cute_dtype_map[q.dtype]
@@ -376,7 +399,7 @@ def flash_attn_bwd_sm90(
     compile_key_pre = (
         dtype,
         head_dim_v,
-        m_block_size,
+        _M_BLOCK_SIZE,
         num_threads,
         deterministic,
     )
@@ -390,7 +413,7 @@ def flash_attn_bwd_sm90(
             dtype,
             head_dim_v,
             arch,
-            m_block_size,
+            _M_BLOCK_SIZE,
             num_threads=num_threads,
         )
         flash_attn_bwd_sm90.compile_cache_pre[compile_key_pre] = cute.compile(
@@ -477,6 +500,7 @@ def flash_attn_bwd_sm90(
                 cutlass.Int32(0),
                 cutlass.Int32(0),
                 current_stream,
+                to_cute_tensor(rank_codes4) if conflict_rank else None,
                 options="--enable-tvm-ffi",
             )
         flash_attn_bwd_sm90.compile_cache_relay_masks[compile_key_relay_masks](
@@ -488,10 +512,16 @@ def flash_attn_bwd_sm90(
             total_S_kv,
             seqlen_k_rounded,
             current_stream,
+            rank_codes4,
         )
         if sort_rows:
             topk4 = sorted_topk4
 
+    # Keep all head tiles in one main pass. A separate tail pass forces every
+    # leading tile to update shared dKV rows before any tail can cancel it.
+    use_m32 = num_head <= 32 and cli_target is None
+    m_block_size = 32 if use_m32 else _M_BLOCK_SIZE
+    KV_stage = 2 if use_m32 and not conflict_rank else 1
     compile_key = _Sm90MainCompileKey(
         dtype,
         head_dim,
@@ -504,9 +534,9 @@ def flash_attn_bwd_sm90(
         num_threads,
         KV_stage,
         PdS_stage,
-        SdP_swapAB,
+        use_m32,
         dKV_swapAB,
-        dQ_swapAB,
+        use_m32,
         have_topk_length,
         max_topk,
         cli_target is not None,
@@ -527,6 +557,7 @@ def flash_attn_bwd_sm90(
         dq_tensor = to_cute_tensor(dq4)
         dkv_accum_tensor = _dkv_accum_compile_tensor(direct_dkv=direct_dkv)
         topk_idxs_tensor = to_cute_tensor(topk4)
+        rank_codes_tensor = to_cute_tensor(rank_codes4) if conflict_rank else None
         topk_length_tensor = to_cute_tensor(tlen4) if have_topk_length else None
         cli_target_tensor = to_cute_tensor(cli_target.unsqueeze(0)) if cli_target is not None else None
 
@@ -539,9 +570,9 @@ def flash_attn_bwd_sm90(
             tile_n=n_block_size,
             KV_stage=KV_stage,
             PdS_stage=PdS_stage,
-            SdP_swapAB=SdP_swapAB,
+            SdP_swapAB=use_m32,
             dKV_swapAB=dKV_swapAB,
-            dQ_swapAB=dQ_swapAB,
+            dQ_swapAB=use_m32,
             num_threads=num_threads,
             have_topk_length=have_topk_length,
             max_topk=max_topk,
@@ -572,6 +603,7 @@ def flash_attn_bwd_sm90(
             cutlass.Int32(0),
             softmax_scale,
             current_stream,
+            rank_codes_tensor,
             options="--enable-tvm-ffi",
         )
     with torch.cuda.nvtx.range("flash_attn_bwd_sm90_kernel"):
@@ -591,6 +623,7 @@ def flash_attn_bwd_sm90(
             seqlen_k_rounded if deterministic else 0,
             softmax_scale,
             current_stream,
+            rank_codes4,
         )
 
     if direct_dkv:

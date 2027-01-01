@@ -30,6 +30,7 @@ from ._sm90_relay import (
     sm90_deterministic_relay_indexing_error,
     sm90_deterministic_relay_requirement_error,
     sm90_physical_relay_cluster_size,
+    validate_sm90_backward_extents,
 )
 
 
@@ -79,8 +80,8 @@ class SparseAttentionBackward(APIBase):
 
         ``deterministic_relay_cluster_size`` optionally requests an exact
         4-, 8-, 16-, 32-, or 64-CTA logical deterministic dKV relay. SM90
-        uses this relay only when the option is explicit; otherwise the default
-        ``'records'`` mode uses conflict-rank storage. SM100 generic-M64
+        uses this relay for an explicit width or ``'shards'``. With no explicit
+        width, ``'records'`` uses conflict-rank storage. SM100 generic-M64
         large-context plans retain their automatic relay policy. The widest
         launchable physical C16/C8/C4 cluster is selected for an SM90 relay;
         wider logical relays use ordered same-stream phases. The logical choice
@@ -105,9 +106,9 @@ class SparseAttentionBackward(APIBase):
           launch; the CTAs sharing a plane row add along a per-row chain in a
           fixed order) where its workspace fits, and the ``'records'`` rule
           elsewhere.
-        - ``'shards'``: the bounded-wave shard layout, or the cluster relay
-          for large contexts, chosen from the query and KV extents alone; the
-          private-plane layout for every shape on the H128 two-CTA backends.
+        - ``'shards'``: the cluster relay on SM90. Generic SM100 plans choose
+          the bounded-wave shard layout or the large-context cluster relay
+          from the query and KV extents. H128 two-CTA plans use private planes.
 
         Each mode is bitwise reproducible from run to run; the modes round
         differently from one another. Values other than the default require
@@ -333,6 +334,11 @@ class SparseAttentionBackward(APIBase):
             self._value_error_if(
                 self.topk_length_desc.shape != (total_s_q,),
                 f"topk_length must have shape {(total_s_q,)}, got {self.topk_length_desc.shape}",
+            )
+
+        if major == 9:
+            validate_sm90_backward_extents(
+                total_s_q, self.kv_desc.shape[0], self.topk_idxs_desc.shape[1], sort_rows=self.deterministic and not self.return_cli_target
             )
 
         # Resolve the SM100 backend once so compile()/execute() and the wrapper
@@ -577,11 +583,13 @@ class SparseAttentionBackward(APIBase):
         wave, a total count, and sixteen 32-bit tickets. An explicit logical
         cluster size 4, 8, 16, 32, or 64 instead uses 32, 16, 8, 4, or
         2 FP32 planes respectively, followed by packed relay-mask rows. Both
-        SM90 deterministic layouts add one int32 per top-k slot for each
-        query's rows in ascending order. Ordinary SM90 and two-CTA plans with
-        direct FP32 deposits need only the LSE/OdO statistics workspace. The
-        returned size is authoritative for this plan. ``execute()`` accepts a larger
-        contiguous uint8 buffer on the plan device but never allocates one.
+        SM90 deterministic layouts reserve an int32 array of sorted rows.
+        Conflict-rank ``records`` reserves another for rank codes. Each array
+        has the Top-K shape and rounds up separately to 128 bytes. Ordinary SM90
+        and two-CTA plans with direct FP32 deposits need only the LSE/OdO
+        statistics workspace. The returned size is authoritative for this plan.
+        ``execute()`` accepts a larger contiguous uint8 buffer on the plan
+        device but never allocates one.
         """
         self._ensure_support_checked()
         major, _ = device_capability(self.q_desc.device)
@@ -694,7 +702,8 @@ class SparseAttentionBackward(APIBase):
         pairing makes its overlap decision on device and launches only stages
         compiled by ``compile()``, so replay needs no host branch or D2H read.
         SM100 runtime inputs must match the sample contract used to compile the
-        plan. SM90 retains its legacy first-execute compilation behavior; after
+        plan. SM90 checks companion shapes against the runtime Q and KV extents
+        before using scratch. It compiles on the first execution. After
         one eager warm-up, its allocation-free execute path is CUDA Graph
         capturable with fixed tensor addresses.
         Inputs, outputs, and the live workspace must not overlap; concurrent
@@ -834,7 +843,18 @@ def sparse_attention_backward_wrapper(
     return_cli_target: bool = False,
     cli_target_head_count: Optional[int] = None,
 ) -> TupleDict:
-    """High-level wrapper. Returns ``{'dq', 'dkv', 'd_sink'}``.
+    """Return ``dq``, ``dkv`` and ``d_sink``, plus ``cli_target`` when requested.
+
+    SM90 requires positive Q and KV sequence extents. In deterministic
+    mode without a CLI target, the shared-memory sort accepts a Top-K
+    width from 0 through 32768.
+
+    On SM90 with one 64-head block, ``return_cli_target=True`` also returns
+    contiguous FP32 probabilities in the shape and slot order of ``topk_idxs``,
+    averaged over ``cli_target_head_count`` real heads (1..64, default 64).
+    When using fewer than 64 real heads, pad unused heads with zero in ``q``
+    and ``dout`` and ``+inf`` in ``lse``. Deterministic execution with this
+    output requires unique valid indices per query.
 
     On SM90 and SM100-family D512 and D576 plans, pass an FP32 ``dkv`` buffer
     shaped like KV to retain the FP32 accumulator at writeback. With no buffer
@@ -865,9 +885,10 @@ def sparse_attention_backward_wrapper(
     ``deterministic_relay_cluster_size`` optionally fixes a deterministic
     SM90 or SM100 generic-M64 large-context plan to a 4-, 8-, 16-, 32-, or
     64-CTA logical relay. SM90 uses the widest launchable C16/C8/C4 physical
-    cluster and ordered phases when necessary. ``None`` selects conflict-rank
-    records on SM90 and the automatic policy on SM100. These plan-time
-    choices change the required workspace or launch schedule and remain fixed
+    cluster and ordered phases when necessary. With ``None``, SM90 follows
+    ``deterministic_dkv_mode`` (default ``'records'``, or ``'shards'`` for the
+    cluster relay) and SM100 uses its automatic relay policy. These choices
+    change the required workspace or launch schedule and remain fixed
     across every execution and CUDA Graph replay of the cached plan.
     """
     if return_cli_target and cli_target_head_count is None:
@@ -906,7 +927,7 @@ def sparse_attention_backward_wrapper(
         lse.shape,
         attn_sink.shape,
         topk_idxs.shape,
-        topk_length is not None,
+        topk_length.shape if topk_length is not None else None,
         int(block_tile),
         softmax_scale,
         bool(deterministic),

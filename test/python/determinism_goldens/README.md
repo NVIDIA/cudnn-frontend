@@ -11261,10 +11261,10 @@ out_fp32, LSE and deterministic dQ/dK/dV bytes before and after the change. On `
 fail, because K/V longer than Q is rejected, and so do the new K/V row checks of `test_indexed_contract_rejection`.
 SM100 is unverified. SM107 rejects K/V longer than Q.
 
-### DSA: 131 cases
+### DSA: 139 cases
 
 The suite lives in `deepseek_sparse_attention/cutedsl/test_DSA_determinism.py`:
-78 `TestDSA` cases, 8 `TestSM90FP32DKV` cases and 45 `TestDSADeterministicDKV` cases.
+78 `TestDSA` cases, 16 `TestSM90FP32DKV` cases and 45 `TestDSADeterministicDKV` cases.
 Each `TestDSA` case checks all returned forward tensors. Backward uses deterministic
 execution and checks dQ, the shared K/V latent gradient dKV, and dSink.
 The five `(heads, QK dimension, Top-K)` layouts are `(64,512,64)`,
@@ -11298,6 +11298,27 @@ sequence. Empty-row sentinels retain their actual float dtype and raw bits;
 NaNs and non-finite outputs/gradients still fail.
 
 ### SM90 D512 and D576 FP32 dKV writeback
+
+`TestSM90FP32DKV` checks public forward and backward with both `records`
+and `shards`, for BF16 D512 and FP16 D576.
+
+| Method | Heads and Top-K | Cases |
+| --- | --- | ---: |
+| `test_replay_and_packing` | H16 and H32 at K=256, H64 at K=64 | 12 |
+| `test_golden` | H64 at K=64 | 4 |
+
+The last ragged row at K=256 spans four KV blocks, so the M32 shard
+kernel refills both stages. On H20-3e, the `TestSM90FP32DKV` command
+below passed all 12 replay and packing cases, including the independent
+reference checks. Four H64 golden cases skipped for a missing runtime
+key. In a fresh process, all four passed with `CUDNN_DETERMINISM_GOLDENS`
+pointing to a separate baseline recorded from `develop` at `97dfa876e` on
+the same runtime. All input and output hashes also matched the committed
+H200 records. No committed goldens changed.
+
+This run used kernel blob `c14be06ed`, Python 3.12.16, PyTorch 2.9.1+cu128,
+cuDNN 9.10.2, driver 570.133.20 with the CUDA 13.0 compatibility libraries,
+CuTe DSL 4.8.0 (CUDA 13.4 compiler) and TVM FFI 0.1.15.post2.
 
 On NVIDIA H200 (SM90, 132 SMs), the SM90 changes on top of `a6a16d063`
 used Python 3.12.3, PyTorch 2.12.1+cu130, CUDA and NVRTC 13.0, driver
@@ -11346,7 +11367,7 @@ gradients against autograd, and reject a short workspace before clearing
 the output. Ordinary backward uses atomics and has no replay guarantee.
 Deterministic plans keep their existing reduction and goldens.
 
-All eight `TestSM90FP32DKV` cases require the SM90 forward kernel, which
+All `TestSM90FP32DKV` cases require the SM90 forward kernel, which
 declines the CUDA 12 compiler before JIT. On CUDA 13.4, both `records` and
 `shards` replayed bitwise eight times with varying workspace contents at H64,
 Top-K 64, BF16 D512 and FP16 D576. The four goldens with query lengths
@@ -11444,6 +11465,54 @@ python -m pytest "$d/test_DSA_determinism.py::TestSM90FP32DKV" -m L0 -rs
 python -m pytest "$d/test_DSA_sparse_attention_backward.py" -m 'L0 or L1' -rs \
   -k 'sm90 or fp32_dkv_writeback or fp32_dkv_full_tiles or fp32_dkv_captured_plan'
 ```
+
+#### SM90 H96 cancellation and H32 KV refill
+
+On H20-3e with PyTorch 2.9.1+cu128, driver 570.133.20 and CuTe DSL 4.8.0
+(CUDA 12.9 compiler), the `L0 or L1` DSA suite at `a9703e9ef` passed 326
+tests with 466 skipped. The expanded selection with kernel blob
+`c14be06ed` passed all 25 focused cases and all 162 CPU tests on the
+same runtime. Run the focused cases from `test/python` with the following
+command.
+
+```bash
+python -m pytest -q -rs deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py \
+  -k 'sm90_m32_shards_kv_refill or sm90_h96_cancellation or sm90_deterministic_dsink_cross_warp_cancellation or sm90_inline_rank_codes_fallback or sm90_ragged_kv_blocks or sm90_m32_and_h96_records_duplicates_and_cuda_graph or sm90_deterministic_empty_topk or sm90_launch_limits or sm90_runtime_row_extents'
+```
+
+At `7fa84efc2`, a mismatched Top-K row count reached scratch setup.
+The support check also accepted empty Q or KV sequences and a 32,769-slot
+sort. All four regression cases now reject the invalid inputs before
+launch. Empty Top-K remains valid for positive sequence extents.
+
+Both H96 D512 BF16 cases check FP32 dKV for one shared row. In `records`,
+the first four queries each contribute +65536 and -65536 on their respective
+planes. The next 252 queries each contribute 1/512, giving 0.4921875. In
+atomic mode, 8,192 queries each contribute 31.501953125 and -31.5, giving
+16. Both results matched exactly. These are accuracy checks. Atomic updates
+remain unordered. The H32/H96 inline `mRankCodes=None` fallback matches the
+precomputed-code path byte for byte.
+
+The H32 D512 BF16 `d_sink` cases use one zero logit, a zero sink and
+a value of 2, giving an output of 1. At 257 queries, contributions of
++65536 and -65536 cancel. A small term of `2**-9` or `2**-7` enters in the
+same lane, another lane or another warp. At `a9703e9ef`, adding `2**-9`
+to +65536 before cancellation lost the term on 12 of 32 heads. The
+compensated reduction recovered the expected term on every head.
+
+At 8,192 queries, the first 4,096 contributions cancel. The remaining
+terms sum to `2048 * 3 * 2**-14 - 1/8 = 1/4`. On all 32 heads in both
+`records` and `shards`, `a9703e9ef` returned -0.125 and the compensated
+kernel returned +0.25, matching CPU autograd. All three gradients also
+matched byte for byte across eight executions of each case.
+
+For H32 D576 BF16 `shards`, 128 queries each select all 256 KV rows. Each
+CTA refills both KV stages. dQ, dKV and dSink matched the independent
+reference byte for byte across 3,000 warm and 3,000 poisoned launches.
+The control failed 200 of 200 launches. The shard wave uses 128 CTAs
+(1.64 per SM), below the control's three per SM. At `a9703e9ef` the eight
+SM90 forward/backward determinism cases skipped because forward requires
+the CUDA 13 compiler.
 
 ### SM100 D512 and D576 FP32 dKV writeback
 

@@ -338,10 +338,17 @@ Backward pass for DeepSeek Sparse Attention. Expects the forward wrapper's
   - `attn_sink`: `(H,)` FP32
   - `topk_idxs`: `(total_S_q, topk_max)` INT32 (global)
   - `topk_length` (optional): `(total_S_q,)` INT32 — per-query valid count.
-    The H128 two-CTA backends (D512 and D576) clamp it to `[0, topk_max]`
+    SM90 and the H128 two-CTA backends (D512 and D576) clamp it to `[0, topk_max]`
     and ignore every slot after that prefix, including valid indices pointing
     to nonfinite KV rows; the other backends expect `topk_length <= topk_max`.
     Omitting this tensor uses all `topk_max` slots.
+
+On SM90, both `total_S_q` and `total_S_kv` must be positive. An empty
+selection can use `topk_max = 0` or a zero per-query length. Deterministic
+backward without a CLI target sorts each row in shared memory and supports
+widths up to 32,768. The atomic and CLI target paths skip that sort.
+At execution, `topk_idxs` and the optional `topk_length` must each have
+one row per query.
 
 On Blackwell SM100/SM103, the public backward entry point automatically selects
 the tuned kernel from the device, dtype, and tensor shape. On SM100 (10, 0) and
@@ -396,31 +403,47 @@ in public column order in FP32 scratch; the final kernel rounds once to BF16.
 Short query batches split each query's top-k range across otherwise idle
 two-SM clusters. The plan fixes the split count at compile time.
 
+On SM90, non-deterministic H96 backward schedules both M64 tiles of each
+query in one main kernel launch. This avoids accumulating the first 64 heads
+of every query before any of the remaining 32 heads can contribute to dKV.
+Atomic updates can still arrive in different orders across runs.
+
 On SM90, `deterministic=True` and the default
 `deterministic_dkv_mode='records'` use conflict-rank dKV storage for
 H16/H32/H64/H96/H128. A setup kernel builds an immutable 128-bit
 query-selection bitmap for every referenced `(128-query wave, KV row)` and
-writes each query's valid rows in ascending order to the workspace; a second
-pass counts, for every KV row and wave, the queries of earlier waves that
-select the row. The queries that select a KV row are ranked in query order.
-Rank `r` accumulates into dense FP32 plane `r % 4` after rank `r - 4`
+writes each query's valid rows in ascending order to the workspace. A second
+pass counts how many queries in earlier waves select each KV row. A third
+pass precomputes one packed 32-bit conflict-rank code per `(query, slot)`
+so the main kernel can load rank metadata without random bitmap reads.
+The queries that select a KV row are ranked in query order. Rank `r`
+accumulates into dense FP32 plane `r % 4` after rank `r - 4`
 publishes the row's ticket on that plane, so each plane chains a quarter of the
-row's queries; a query's M64 head tiles follow each other on its plane. Each
-row keeps one ticket per column phase, so a later rank starts a phase as soon as
-the earlier rank publishes it. The plan uses `min(4, 2048 / top-k)` phases,
-at least one. One launch covers every query and head tile, and each CTA
-claims the next `(query, head tile)` item from a counter, so every writer it
-can wait for is already running or done; this needs no co-residency and no
-cooperative launch. Every CTA walks its rows in ascending order, so a writer
-reaches a shared row after the lower-ranked writers that started before it.
-The first writer on each plane stores its row instead of adding, so only the
-plane tails are zeroed; a query that selects a row more than once adds every
-copy into a row the setup kernel zeroes. The postprocess kernel combines, in
-fixed order, the planes a row's ranks reached. One warp per head computes
-`d_sink` with a fixed strided-lane/tree reduction order. A duplicate valid
-top-k index publishes its row only after the query's last copy. With
-`cli_target`, rows keep slot order, every plane is zeroed, and duplicate valid
-top-k indices within one query row remain outside this deterministic contract.
+row's queries. H16 and H32 use a native M32 head tile. H96 and H128 chain
+both M64 tiles of each query on its plane before the next writer on that
+plane updates the same columns. This lets the two contributions cancel
+before smaller updates from later queries arrive. Each row keeps one ticket
+per column phase, so a later rank starts a phase as soon as the earlier rank
+publishes it. The plan uses `min(4, max(1, 1024 // max(1, topk_max)))` phases.
+Each launch covers every query and its head tiles, and each CTA claims the next
+`(query, head tile)` item from a counter, so every writer it can wait for is
+already running or done. This schedule needs no cooperative launch.
+The main kernel visits the sorted 64-slot blocks from last to first. It
+publishes each row only after processing all copies, even when duplicates
+span blocks. The first writer on a plane stores the row directly if it
+appears once. If that first writer selects the row more than once, setup
+zeroes it on that plane so every copy can add to it. The postprocess kernel
+combines the planes each row reached in fixed order. With `cli_target`,
+rows keep slot order, every plane is zeroed, and valid indices must be
+unique per query.
+
+Both deterministic SM90 modes compute `d_sink` in FP32 with one CTA per
+head. Up to 32 queries use a single warp reduction. For longer inputs,
+thread `t` adds queries `t, t + 256, ...` in order. Each warp reduces its
+32 lane sums with a fixed butterfly tree, then thread 0 adds the eight warp
+sums in ascending warp order. The reduction carries a separate FP32
+correction through all three steps to reduce the loss of small contributions
+when larger terms cancel. The result can still differ from an exact sum.
 
 The conflict-rank dKV allocation is
 `4 * (K64 + mask_rows) * D32 * sizeof(float)`, where
@@ -443,9 +466,11 @@ same row, and the postprocess combines `128 / C` planes. Its allocation is
 `(128 / C) * (K64 + mask_rows) * D32 * sizeof(float)`, with
 `mask_rows = ceil(ceil(total_S_q / 128) * ceil(H / 64) *
 (K64 / (mask_bits / C)) * (mask_bits / 32) / D32)` and `mask_bits` equal to
-64 for C64 and 32 otherwise. Both deterministic layouts also hold the sorted
-rows, `total_S_q * topk_max * sizeof(int32)` bytes after the dKV allocation.
-The caller-owned workspace is cleared and the masks are rebuilt on every
+64 for C64 and 32 otherwise. Both deterministic layouts reserve space for
+sorted rows after the dKV allocation. Conflict-rank plans also reserve space
+for the per-slot rank codes. Each array takes
+`align128(total_S_q * topk_max * sizeof(int32))` bytes.
+The masks and rank codes used by the plan are rebuilt on every
 execution, so changing `topk_idxs` or `topk_length` between launches is safe.
 After one eager execution populates the SM90 concrete-tensor compile caches,
 the caller-owned output/workspace path is CUDA Graph capturable. Replay keeps
@@ -459,8 +484,8 @@ accumulates dKV either in private FP32 slots or in conflict-rank storage
 each update a fixed accumulation order, and fixed-order reductions produce
 `dKV` and `d_sink`. With either H128 two-CTA layout, duplicate indices within a
 query row are inside the deterministic contract, as with the generic M64
-conflict-rank layouts (below) and unlike its shard and relay layouts and the
-SM90 deterministic path. The plan option `deterministic_dkv_mode` (below)
+conflict-rank layouts (below). SM100 shard and relay layouts and SM90 with
+`cli_target` require unique indices. The plan option `deterministic_dkv_mode` (below)
 picks the layout of H128 two-CTA plans: under `'records'` (the default) the
 plan chooses between the two layouts from the shapes, `'shards'` keeps the
 private-plane layout for every shape, and `'chain'` is rejected. The
@@ -746,10 +771,13 @@ requirement on every backend. SM90 needs
 LSE. Ordinary SM90 plans that accumulate directly into the caller's FP32 dKV
 need only those statistics. Other ordinary SM90 plans add
 `align128(round64(total_S_kv) * round32(D) * 4)` bytes for dKV. Deterministic
-SM90 plans add the selected relay term above and reserve
-`align128(total_S_q * topk_max * 4)` bytes for sorted row indices. Pass a contiguous CUDA
-`uint8` tensor of at least this size to `execute(..., workspace=workspace)` and
-reuse it across calls. Each launch initializes the accumulators in-kernel
+SM90 plans add the selected dKV allocation above, plus
+`align128(total_S_q * topk_max * 4)` bytes for sorted row indices.
+Conflict-rank `records` plans add the same amount again for rank codes.
+Both arrays take zero bytes when `topk_max == 0`. Pass a contiguous CUDA
+`uint8` tensor of at least the reported size to `execute(..., workspace=workspace)`.
+SM90 requires a 16-byte-aligned base address. Reuse the buffer after the
+previous execution completes. Each launch initializes the accumulators in-kernel
 on SM100. On SM90, sorted `records` plans clear the plane tails and initialize
 rows as described above. Other SM90 plans clear the full dKV accumulator on
 the launch stream. Routes that accumulate `d_sink` atomically also clear it.

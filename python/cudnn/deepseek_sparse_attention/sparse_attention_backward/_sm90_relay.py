@@ -15,6 +15,15 @@ SM90_CONFLICT_RANK_TICKET_PHASES = 4
 SM90_SIGNED_INT32_ELEMENT_LIMIT = 1 << 31
 
 
+def validate_sm90_backward_extents(total_s_q, total_s_kv, max_topk, *, sort_rows):
+    """Check the SM90 launch grids and the per-query shared-memory sort."""
+    if total_s_q <= 0 or total_s_kv <= 0:
+        raise ValueError("SM90 Q and KV sequence extents must be positive")
+    # The next power-of-two sort needs 65536 int32 keys (256 KiB) before the warp flags.
+    if sort_rows and max_topk > 32768:
+        raise ValueError(f"SM90 deterministic row sorting requires topk_max <= 32768, got {max_topk}")
+
+
 def _round_up(value: int, multiple: int) -> int:
     return (int(value) + multiple - 1) // multiple * multiple
 
