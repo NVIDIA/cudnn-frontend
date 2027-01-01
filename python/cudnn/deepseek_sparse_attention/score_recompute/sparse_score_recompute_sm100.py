@@ -462,15 +462,17 @@ class SparseScoreRecomputeSm100:
 
         # S barriers: paired (s_full, s_empty) per TMEM slot
         if warp_idx == 1:
-            cute.arch.mbarrier_init(tmem_dealloc_mbar_ptr, 1)
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_init(tmem_dealloc_mbar_ptr, 1)
         if warp_idx == 0:
-            for _si in cutlass.range_constexpr(self.num_tmem_slots):
-                cute.arch.mbarrier_init(S_mbar_ptr + 2 * _si, 1)
-                cute.arch.mbarrier_init(S_mbar_ptr + 2 * _si + 1, self.s_empty_arrive_count)
-            cute.arch.mbarrier_init(reduce_sync_mbar_ptr, self.reduce_sync_arrive_count)
-            for _mi in cutlass.range_constexpr(2):
-                cute.arch.mbarrier_init(metadata_mbar_ptr + 2 * _mi, self.WARP_SIZE)
-                cute.arch.mbarrier_init(metadata_mbar_ptr + 2 * _mi + 1, self.WARPGROUP_SIZE)
+            with cute.arch.elect_one():
+                for _si in cutlass.range_constexpr(self.num_tmem_slots):
+                    cute.arch.mbarrier_init(S_mbar_ptr + 2 * _si, 1)
+                    cute.arch.mbarrier_init(S_mbar_ptr + 2 * _si + 1, self.s_empty_arrive_count)
+                cute.arch.mbarrier_init(reduce_sync_mbar_ptr, self.reduce_sync_arrive_count)
+                for _mi in cutlass.range_constexpr(2):
+                    cute.arch.mbarrier_init(metadata_mbar_ptr + 2 * _mi, self.WARP_SIZE)
+                    cute.arch.mbarrier_init(metadata_mbar_ptr + 2 * _mi + 1, self.WARPGROUP_SIZE)
 
         # CLC persistent scheduling pipeline
         cluster_size = cute.size(self.cluster_shape_mn)
