@@ -1088,6 +1088,12 @@ class IndexerBackwardSm90:
                 else:
                     dw_h1 = dw_h1 + dw_val
 
+            # Both groups read the full dS tile. The scheduler hands off at
+            # issue, before wait_group(0). Dense already joins at loop entry.
+            if const_expr(not self.is_dense):
+                if bi > 0:
+                    nvvm.barrier_cta_sync(self.COMPUTE_SYNC_BARRIER_ID, thread_count=self.TOTAL_COMPUTE_THREADS)
+
             # Bulk write dS to SMEM via stmatrix (replaces per-element scalar shared-mem stores)
             tRsDS = tiled_r2s_ds.retile(acc_dS)
             cute.copy(tiled_r2s_ds, tRsDS, tRdDS)
