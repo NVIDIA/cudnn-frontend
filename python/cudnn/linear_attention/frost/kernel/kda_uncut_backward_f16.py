@@ -295,11 +295,6 @@ def uncut_backward_host(
     dstate_snapshot: Optional[cute.Tensor],
     stream: cuda.CUstream,
     item_limit_word: Optional[cute.Tensor] = None,
-    gate_lower_bound: cutlass.Constexpr[float] = 0.0,
-    gate_bwd_dgate: Optional[cute.Tensor] = None,
-    gate_bwd_gate: Optional[cute.Tensor] = None,
-    gate_bwd_a_log: Optional[cute.Tensor] = None,
-    gate_bwd_dt_bias: Optional[cute.Tensor] = None,
     gate_part_a: Optional[cute.Tensor] = None,
     gate_part_dt: Optional[cute.Tensor] = None,
     d_a_log: Optional[cute.Tensor] = None,
@@ -580,8 +575,22 @@ def uncut_backward_host(
         dstate_scratch,
         scale,
         stream,
+        gate_part_a,
+        gate_part_dt,
     )
     if cutlass.const_expr(tail_bprop_cfg is not None):
+        tail_part_a = None
+        tail_part_dt = None
+        if cutlass.const_expr(gate_part_a is not None):
+            tail_part_a = cute.make_tensor(
+                gate_part_a.iterator + cutlass.Int64(cu_seqlens.shape[0] - 1) * cutlass.Int64(heads_out),
+                gate_part_a.layout,
+            )
+        if cutlass.const_expr(gate_part_dt is not None):
+            tail_part_dt = cute.make_tensor(
+                gate_part_dt.iterator + cutlass.Int64(cu_seqlens.shape[0] - 1) * cutlass.Int64(heads_out) * cutlass.Int64(bprop_cfg.d_k),
+                gate_part_dt.layout,
+            )
         kda_chain_backward_f16.chain_backward_host(
             tail_unit_chunks,
             b_t,
@@ -669,6 +678,8 @@ def uncut_backward_host(
             tail_seed_row_base,
             stream,
             item_limit_word,
+            tail_part_a,
+            tail_part_dt,
         )
     if cutlass.const_expr(ragged_bprop_cfg is not None):
         kda_chain_backward_f16.chain_backward_host(
@@ -758,23 +769,25 @@ def uncut_backward_host(
             ragged_seed_row_base,
             stream,
             ragged_enable,
+            gate_part_a,
+            gate_part_dt,
         )
-    if cutlass.const_expr(gate_bwd_dgate is not None):
-        gate_tokens = cutlass.Int32(gate_bwd_dgate.shape[0])
-        gate_bwd.channel_gate_bwd_launch(
+    if cutlass.const_expr(d_a_log is not None or d_dt_bias is not None):
+        gate_bwd.fused_channel_gate_bwd_sum_launch(
             bprop_cfg.d_k,
-            gate_bwd_dgate,
-            gate_bwd_gate,
-            gate_bwd_a_log,
-            gate_bwd_dt_bias,
             gate_part_a,
             gate_part_dt,
             d_a_log,
             d_dt_bias,
-            gate_tokens,
-            cutlass.Int32(gate_bwd_dgate.shape[1]),
-            (gate_tokens + cutlass.Int32(gate_bwd.GATE_BWD_BLOCKS - 1)) // cutlass.Int32(gate_bwd.GATE_BWD_BLOCKS),
-            cutlass.Float32(gate_lower_bound),
+            heads_out,
+            cutlass.Int32(cu_seqlens.shape[0] - 1),
+            None,
+            item_limit_word,
+            tail_main_rows if cutlass.const_expr(tail_bprop_cfg is not None) else None,
+            tail_num_seqs,
+            tail_batch_base,
+            tail_first_head_lo,
+            ragged_main_rows if cutlass.const_expr(ragged_bprop_cfg is not None) else None,
             stream,
         )
     if cutlass.const_expr(reduce_dq is not None):
@@ -838,6 +851,7 @@ def build_configs(
     has_composed=False,
     dstate_table=None,
     has_composed_dstate=False,
+    gate_lower_bound=None,
     **flags,
 ):
     recompute_cfg = None
@@ -862,6 +876,7 @@ def build_configs(
         has_composed_dstate=has_composed_dstate,
         use_dstate0=use_dstate0,
         use_initial_state=use_initial_state,
+        gate_lower_bound=gate_lower_bound,
         **flags,
     )
     return recompute_cfg, bprop_cfg
@@ -925,7 +940,7 @@ def build_uncut_backward(
     tail_has_piece_transitions=False,
     tail_scalars=(),
     tail_buffers=(),
-    post_buffers=(None,) * 14,
+    post_buffers=(None,) * 10,
     fold_buffers=(None,) * 4,
     ragged_pieces=0,
     ragged_unit_chunks=0,
@@ -1023,6 +1038,7 @@ def build_uncut_backward(
             l2norm=use_qk_l2norm,
             safe_gate=safe_gate,
             gate_scale_log2=gate_scale_log2,
+            gate_lower_bound=gate_lower_bound,
             log_gate=log_gate,
             beta_sigmoid=use_beta_sigmoid,
             allow_neg_eigval=allow_neg_eigval,
@@ -1053,6 +1069,7 @@ def build_uncut_backward(
                 l2norm=use_qk_l2norm,
                 safe_gate=safe_gate,
                 gate_scale_log2=gate_scale_log2,
+                gate_lower_bound=gate_lower_bound,
                 log_gate=log_gate,
                 beta_sigmoid=use_beta_sigmoid,
                 allow_neg_eigval=allow_neg_eigval,
@@ -1154,6 +1171,7 @@ def build_uncut_backward(
                 l2norm=use_qk_l2norm,
                 safe_gate=safe_gate,
                 gate_scale_log2=gate_scale_log2,
+                gate_lower_bound=gate_lower_bound,
                 log_gate=log_gate,
                 beta_sigmoid=use_beta_sigmoid,
                 allow_neg_eigval=allow_neg_eigval,
@@ -1236,12 +1254,9 @@ def build_uncut_backward(
                 from_dlpack(buffers["seed_row_base"], assumed_align=4).mark_layout_dynamic() if buffers["seed_row_base"] is not None else None,
             ]
             ragged_placeholders += [int(ragged_pieces), from_dlpack(ragged_enable, assumed_align=4).mark_layout_dynamic()]
-        gate_align = 4 * (gate_dtype.width // 8)
         post_placeholders = [
-            from_dlpack(buffer, assumed_align=gate_align).mark_layout_dynamic(leading_dim=2) if buffer is not None else None for buffer in post_buffers[:2]
-        ] + [
             from_dlpack(buffer, assumed_align=4).mark_layout_dynamic(leading_dim=len(buffer.shape) - 1) if buffer is not None else None
-            for buffer in post_buffers[2:]
+            for buffer in post_buffers
         ]
         fold_update, fold_transition, fold_seed, fold_composed = fold_buffers
         fold_placeholders = [None] * 4
@@ -1311,7 +1326,6 @@ def build_uncut_backward(
             from_dlpack(dstate_snapshot, assumed_align=16).mark_layout_dynamic(leading_dim=3) if dstate_snapshot is not None else None,
             cuda.CUstream(int(stream)),
             from_dlpack(item_limit_word, assumed_align=16).mark_layout_dynamic() if item_limit_word is not None else None,
-            float(gate_lower_bound),
             *post_placeholders,
             fold_rows,
             *fold_placeholders,
@@ -1378,7 +1392,7 @@ def run_uncut_backward(
     dstate_snapshot=None,
     tail_scalars=(),
     tail_buffers=(),
-    post_buffers=(None,) * 14,
+    post_buffers=(None,) * 10,
     fold_buffers=(None,) * 4,
     ragged_enable=None,
     ragged_scalars=(),

@@ -133,11 +133,6 @@ def chain_backward_host(
     seed_row_base: Optional[cute.Tensor],
     stream: cuda.CUstream,
     tail_enable: Optional[cute.Tensor] = None,
-    gate_lower_bound: cutlass.Constexpr[float] = 0.0,
-    gate_bwd_dgate: Optional[cute.Tensor] = None,
-    gate_bwd_gate: Optional[cute.Tensor] = None,
-    gate_bwd_a_log: Optional[cute.Tensor] = None,
-    gate_bwd_dt_bias: Optional[cute.Tensor] = None,
     gate_part_a: Optional[cute.Tensor] = None,
     gate_part_dt: Optional[cute.Tensor] = None,
     d_a_log: Optional[cute.Tensor] = None,
@@ -460,23 +455,25 @@ def chain_backward_host(
                 dstate_scratch,
                 scale,
                 stream,
+                gate_part_a,
+                gate_part_dt,
             )
-    if cutlass.const_expr(gate_bwd_dgate is not None):
-        gate_tokens = cutlass.Int32(gate_bwd_dgate.shape[0])
-        gate_bwd.channel_gate_bwd_launch(
+    if cutlass.const_expr(d_a_log is not None or d_dt_bias is not None):
+        gate_bwd.fused_channel_gate_bwd_sum_launch(
             bprop_cfg.d_k,
-            gate_bwd_dgate,
-            gate_bwd_gate,
-            gate_bwd_a_log,
-            gate_bwd_dt_bias,
             gate_part_a,
             gate_part_dt,
             d_a_log,
             d_dt_bias,
-            gate_tokens,
-            cutlass.Int32(gate_bwd_dgate.shape[1]),
-            (gate_tokens + cutlass.Int32(gate_bwd.GATE_BWD_BLOCKS - 1)) // cutlass.Int32(gate_bwd.GATE_BWD_BLOCKS),
-            cutlass.Float32(gate_lower_bound),
+            heads_out,
+            num_seqs,
+            main_rows,
+            None,
+            None,
+            cutlass.Int32(0),
+            cutlass.Int32(0),
+            cutlass.Int32(0),
+            None,
             stream,
         )
     if cutlass.const_expr(reduce_dq is not None):
@@ -526,7 +523,7 @@ def chain_backward_host(
         )
 
 
-def build_configs(io_dtype, state_dtype, transition_dtype, gate_dtype, *, fused_h_m, series, coarse, use_dstate0, **flags):
+def build_configs(io_dtype, state_dtype, transition_dtype, gate_dtype, *, fused_h_m, series, coarse, use_dstate0, gate_lower_bound=None, **flags):
     summary_cfg = None
     transition_cfg = None
     if fused_h_m:
@@ -557,7 +554,9 @@ def build_configs(io_dtype, state_dtype, transition_dtype, gate_dtype, *, fused_
             **flags,
         )
     bwd_summary_cfg = kda_bprop_summary_f16.build_cfg(io_dtype, gate_dtype, use_dstate_in=False, **flags)
-    bprop_cfg = kda_bprop_f16.build_cfg(io_dtype, gate_dtype, use_dstate_in=True, use_dstate0=use_dstate0, use_initial_state=True, **flags)
+    bprop_cfg = kda_bprop_f16.build_cfg(
+        io_dtype, gate_dtype, use_dstate_in=True, use_dstate0=use_dstate0, use_initial_state=True, gate_lower_bound=gate_lower_bound, **flags
+    )
     return summary_cfg, transition_cfg, series_cfg, bwd_summary_cfg, bprop_cfg
 
 
@@ -637,7 +636,7 @@ def build_chain_backward(
     tail_enable=None,
     has_piece_transitions=False,
     has_piece_state_grads=False,
-    post_buffers=(None,) * 14,
+    post_buffers=(None,) * 10,
     fold_buffers=(None,) * 4,
     m_count=None,
     checkpoint_head_divisor=1,
@@ -728,6 +727,7 @@ def build_chain_backward(
             l2norm=use_qk_l2norm,
             safe_gate=safe_gate,
             gate_scale_log2=gate_scale_log2,
+            gate_lower_bound=gate_lower_bound,
             log_gate=log_gate,
             beta_sigmoid=use_beta_sigmoid,
             allow_neg_eigval=allow_neg_eigval,
@@ -751,12 +751,9 @@ def build_chain_backward(
         if series_items is not None:
             series_items_placeholder = from_dlpack(series_items, assumed_align=16)
             series_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
-        gate_align = 4 * (gate_dtype.width // 8)
         post_placeholders = [
-            from_dlpack(buffer, assumed_align=gate_align).mark_layout_dynamic(leading_dim=2) if buffer is not None else None for buffer in post_buffers[:2]
-        ] + [
             from_dlpack(buffer, assumed_align=4).mark_layout_dynamic(leading_dim=len(buffer.shape) - 1) if buffer is not None else None
-            for buffer in post_buffers[2:]
+            for buffer in post_buffers
         ]
         fold_update, fold_transition, fold_seed, fold_composed = fold_buffers
         fold_placeholders = [None] * 4
@@ -871,7 +868,6 @@ def build_chain_backward(
             from_dlpack(seed_row_base, assumed_align=4).mark_layout_dynamic() if seed_row_base is not None else None,
             cuda.CUstream(int(stream)),
             from_dlpack(tail_enable, assumed_align=16).mark_layout_dynamic() if tail_enable is not None else None,
-            float(gate_lower_bound),
             *post_placeholders,
             fold_rows,
             *fold_placeholders,
@@ -958,7 +954,7 @@ def run_chain_backward(
     tail_enable=None,
     has_piece_transitions=False,
     has_piece_state_grads=False,
-    post_buffers=(None,) * 14,
+    post_buffers=(None,) * 10,
     fold_buffers=(None,) * 4,
     m_count=None,
     checkpoint_head_divisor=1,
