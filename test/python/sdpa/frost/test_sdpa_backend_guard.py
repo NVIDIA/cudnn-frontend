@@ -2024,10 +2024,9 @@ def test_device_scale_default_walk_is_right(monkeypatch, scale):
 
 def test_nonpositive_scale_engine_guard_is_current(monkeypatch):
     """Detector for NONPOSITIVE_SCALE_NAN_FIXED_IN: with the guard lifted, the installed backend's native engine plans run
-    the masked graph at attn_scale 0 and -0.1. At or above a recorded fix version every one must be right. Below it a
-    wrong plan confirms the defect, and all right skips instead of failing: whether an affected engine returns a finite
-    O follows earlier work in the same process (on cc 9.0 with 9.24 the same plans are wrong or right depending on which
-    tests ran before), so one right run does not show a fix."""
+    the masked graph at attn_scale 0 and -0.1. At or above a recorded fix version every one must be right; below it every
+    one must be wrong. On cc 9.0 engine 9's result follows earlier work in the same process (the same plans are wrong or
+    right depending on which tests ran before), so there a wrong plan confirms the defect and all right skips."""
     _requires_nonpositive_scale_device()
     import torch
 
@@ -2053,8 +2052,14 @@ def test_nonpositive_scale_engine_guard_is_current(monkeypatch):
         pytest.skip(f"cuDNN {cudnn.backend_version()} offers no executable guarded plans from engines {engines} for this graph")
     wrong = [outcome for outcome in outcomes if outcome[2]]
     if recorded is None or cudnn.backend_version() < recorded:
-        if not wrong:
-            pytest.skip(f"cuDNN {cudnn.backend_version()} (scale, engine, wrong) {outcomes}: not reproduced in this process state")
+        if tuple(torch.cuda.get_device_capability()) == (9, 0):
+            if not wrong:
+                pytest.skip(f"cuDNN {cudnn.backend_version()} (scale, engine, wrong) {outcomes}: not reproduced in this process state")
+        else:
+            assert len(wrong) == len(outcomes), (
+                f"cuDNN {cudnn.backend_version()} (scale, engine, wrong) {outcomes}: some native plans return the right O; narrow the "
+                f"guard to the wrong ones or record NONPOSITIVE_SCALE_NAN_FIXED_IN = {cudnn.backend_version()} in sdpa/fwd/backend_guard.py"
+            )
     else:
         assert not wrong, f"cuDNN {cudnn.backend_version()} (scale, engine, wrong) {outcomes} at or above the recorded fix {recorded}"
 

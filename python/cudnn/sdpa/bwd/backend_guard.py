@@ -114,8 +114,9 @@ def _nonpositive_scale_engine_guard(facts):
 THD_REMAP_MAX_BATCH = 4096
 THD_REMAP_BATCH_ENGINES = {(10, 0): (5,), (10, 3): (5,)}
 THD_REMAP_BATCH_SINCE = 92500
-# First backend version without the limit, or None. test_sdpa_thd_batch_guard.py::test_limit_is_current reports it.
-THD_REMAP_BATCH_FIXED_IN = None
+# First backend version without the limit. Fixed in 9.30.0.42; every 9.30.0 build reports 93000, so the bound is the next
+# version and later 9.30.0 builds stay guarded. test_sdpa_thd_batch_guard.py::test_limit_is_current re-measures it.
+THD_REMAP_BATCH_FIXED_IN: Optional[int] = 93001
 
 
 def _thd_remap_batch_engine_guard(facts):
@@ -138,12 +139,46 @@ def _thd_remap_batch_engine_guard(facts):
     }
 
 
+# The native SM100 / SM107 backward engines scale dQ and dK by an extra (1 - p) for f16 / bf16 SDPA backward with dropout
+# and a bias or ALiBi (dV is right). Measured on cc 10.0 for engine 5 in 9.24.0.43, 9.29.0.40 and 9.30.0.39; 9.30.0.42 is
+# right. Dropout without a bias or ALiBi is right. Engine 17 on cc 10.7 is guarded on the backend team's report. No other
+# engine, and no FROST row, serves such a graph on these devices, so it is declined. Every 9.30.0 build reports 93000, so
+# the bound is the next version and 9.30.0.42 stays guarded.
+DROPOUT_BIAS_GRAD_ENGINES = {(10, 0): (5,), (10, 3): (5,), (10, 7): (17,)}
+# First backend version without the defect. test_sdpa_dropout_backend_guard.py::test_dropout_bias_guard_is_current
+# re-measures it.
+DROPOUT_BIAS_GRAD_FIXED_IN: Optional[int] = 93001
+
+
+def _dropout_bias_engine_guard(facts):
+    import cudnn
+
+    if not facts.has_dropout or not (facts.has_bias or facts.has_alibi) or facts.device_cc not in DROPOUT_BIAS_GRAD_ENGINES:
+        return {}
+    if facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
+        return {}
+    if DROPOUT_BIAS_GRAD_FIXED_IN is not None and cudnn.backend_version() >= DROPOUT_BIAS_GRAD_FIXED_IN:
+        return {}
+    return {
+        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} scales dQ and dK by an extra (1 - p) for SDPA backward with "
+        "dropout and a bias or ALiBi (fixed in 9.30.0.42, which reports the same version 9.30.0 and so stays guarded); no other "
+        "engine serves this graph"
+        for engine in DROPOUT_BIAS_GRAD_ENGINES[facts.device_cc]
+    }
+
+
 def backend_engine_guard(graph, facts):
     """Keep the affected engines off a graph; preserve other backend candidates."""
     if facts is None or facts.invalid is not None or not facts.is_backward:
         return {}
     excluded = _ragged_tile_mapping_engine_guard(facts)
-    for guard in (_nonpositive_scale_engine_guard, _deterministic_dense_dq_engine_guard, _sm120_mxfp8_nvrtc_engine_guard, _thd_remap_batch_engine_guard):
+    for guard in (
+        _nonpositive_scale_engine_guard,
+        _deterministic_dense_dq_engine_guard,
+        _sm120_mxfp8_nvrtc_engine_guard,
+        _thd_remap_batch_engine_guard,
+        _dropout_bias_engine_guard,
+    ):
         for engine, reason in guard(facts).items():
             excluded.setdefault(engine, reason)
     return excluded
