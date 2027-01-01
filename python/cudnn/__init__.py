@@ -877,7 +877,7 @@ def __getattr__(name: str) -> Any:
         globals()["Graph"] = _wrapper.Graph
         return globals()[name]
 
-    if name in ("ops", "experimental"):
+    if name in ("ops", "experimental", "utils"):
         # Use importlib rather than "from . import <name>" to avoid infinite
         # recursion. The cycle:
         #   1. cudnn.<name> accessed → __getattr__("<name>") fires

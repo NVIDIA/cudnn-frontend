@@ -197,6 +197,29 @@ def test_importing_cudnn_ops_pulls_no_framework():
     _assert_absent(_imported_by("import cudnn\nimport cudnn.ops"), "import cudnn.ops")
 
 
+def test_importing_cudnn_utils_pulls_no_framework():
+    _assert_absent(_imported_by("import cudnn\nassert 'oblivious_uniform' in dir(cudnn.utils)"), "cudnn.utils")
+
+
+@pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="Uniform initialization requires torch")
+@pytest.mark.parametrize("implementation_first", [False, True])
+def test_oblivious_uniform_utility_import_order(implementation_first):
+    """The implementation package and the public callable share a basename."""
+    probe = f"""
+import cudnn
+from cudnn._api import ApiInfo, api_info
+if {implementation_first!r}:
+    import cudnn.oblivious_uniform.api
+entry = cudnn.utils.oblivious_uniform
+from cudnn.utils import oblivious_uniform
+from cudnn.oblivious_uniform import api
+assert callable(entry) and entry is oblivious_uniform is api.oblivious_uniform
+assert api_info(entry) == ApiInfo("cudnn.utils.oblivious_uniform", "experimental")
+assert "oblivious_uniform" not in cudnn.ops.__all__
+"""
+    subprocess.run([sys.executable, "-c", probe], check=True, capture_output=True, text=True)
+
+
 @pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="QSA operations require torch")
 @pytest.mark.parametrize("implementation_first", [False, True])
 def test_qsa_public_entries_resolve_after_package_move(implementation_first):
