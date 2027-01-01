@@ -70,7 +70,7 @@ def _launch(
         flat_v = cute.make_tensor(v.iterator, cute.make_layout((cute.size(v),)))
         fprop_prepare.prepare(flat_k, flat_v, sel, lo, hi, bases, origins, first, last, partials, modes, ranges, bits, order, ids, counts, stream)
         if cutlass.const_expr(arch == 90):
-            fprop_dense_sm90._host(q, k, v, bits, ranges, modes, order, out, lse, scale, q.shape[1] // k.shape[1], stream)
+            fprop_dense_sm90._host(q, k, v, bits, ranges, modes, order, out, lse, scale, stream)
             fprop_sm90._fprop_host(q, k, v, out, lse, ids, counts, lo, hi, first, last, modes, scale, stream)
         else:
             total, hq, dim = q.shape
