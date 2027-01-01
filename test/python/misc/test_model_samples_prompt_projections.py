@@ -537,7 +537,7 @@ def test_a_part_whose_row_reads_a_form_the_load_did_not_keep_runs_on_the_row_of_
 
     # a table with the step's rows alone above the chains: the full chunk of the in-projection on its chain, by its rows
     table = configs.PROMPT_PROVIDERS
-    monkeypatch.setitem(table, IN, [*configs._step_rows(IN), table[IN][-1]])
+    monkeypatch.setitem(table, IN, [*configs._IN_PROJECTION_PASS_ROWS, table[IN][-1]])
     monkeypatch.setitem(table, OUT, [*configs._step_rows(OUT, keep=lambda row: row.key == LIBRARY_KEY), table[OUT][-1]])
     assert [[row.key for row in table[block]] for block in (IN, OUT)] == [[ENTRY_KEY, CHAIN_KEY], [LIBRARY_KEY, CHAIN_KEY]]
     for stack, out in (("native", LIBRARY_KEY), ("fe-entries", CHAIN_KEY)):
@@ -648,7 +648,7 @@ def test_what_served_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in
         monkeypatch.setitem(configs.PROMPT_PROVIDERS, block, configs.PROMPT_PROVIDERS[block][-1:])
     # the step's rows alone above the chains: the full chunk of the in-projection on its chain, by its rows
     table = configs.PROMPT_PROVIDERS
-    monkeypatch.setitem(table, IN, [*configs._step_rows(IN), table[IN][-1]])
+    monkeypatch.setitem(table, IN, [*configs._IN_PROJECTION_PASS_ROWS, table[IN][-1]])
     monkeypatch.setitem(table, OUT, [*configs._step_rows(OUT, keep=lambda row: row.key == LIBRARY_KEY), table[OUT][-1]])
 
     def loaded(stack, sequences=1, **more):

@@ -458,7 +458,7 @@ calls of a library, FlashInfer, serve the stack:
 |---|---|---|---|
 | token embedding lookup | 1 | PyTorch's gather | its name, its count and its place in the wiring order |
 | residual add + RMSNorm + quantise | 129 | `cudnn.AddNormQuantDecode`, waiting for the launch before it and releasing the launch after it (`PDL True`, `PDL_RELEASE True`), in one of five forms by call site (the table below); compute capability 10.x | the entry's own symbol and launch shape, its count and its place in the wiring order |
-| 8-bit in-projection | 64 | `cudnn.Fp8ProjectionDecode` on the stored 8-bit weight, the kernel stated whole: one K slice per weight tile of 128 rows, a ring of 8 stages, the weight stream ahead of the wait, 32 tensor-memory columns released late, waiting for the launch before it and releasing the launch after it (`SPLIT_K 1`, `MMA_M 128`, `STAGES 8`, `TMEM_COLS 32`, `PREWAIT_WEIGHTS True`, `HOLD_TMEM True`, `PDL True`, `PDL_RELEASE True`), at one of two weight shapes by call site (the table below); compute capability 10.0, 10.3 and 10.7, 1 to 32 rows | the entry's own symbol and launch shape, its count and its place in the wiring order |
+| 8-bit in-projection | 64 | `cudnn.Fp8ProjectionDecode` on the stored 8-bit weight, the kernel stated whole: one K slice per weight tile of 128 rows, a ring of 8 stages, the weight stream ahead of the wait, 32 tensor-memory columns released late, waiting for the launch before it and releasing the launch after it (`SPLIT_K 1`, `MMA_M 128`, `STAGES 8`, `TMEM_COLS 32`, `PREWAIT_WEIGHTS True`, `HOLD_TMEM True`, `PDL True`, `PDL_RELEASE True`), at one of two weight shapes by call site (the table below); compute capability 10.0, 10.3 and 10.7, 1 to 32 rows, and a decode step of 33 to 64 sequences in one launch over two 32-row token tiles | the entry's own symbol and launch shape, its count and its place in the wiring order |
 | linear-attention step | 48 | `cudnn.GdnDecodeFused` launched as a dependent of the launch before it and releasing the launch after it at entry (`PDL True`, `PDL_RELEASE True`) | the entry's own symbol and launch shape, its count and its place in the wiring order |
 | MLP gate / up + SiLU x up + quantise | 64 | `cudnn.SwigluFp4Decode` on the stored 4-bit weight in the entry's own row order, the kernel stated whole: the token tile of the row count (8 tokens up to 8 rows), two weight stages issued ahead of the wait, the weight stream on the evict-first L2 policy, a persistent grid of at most 148 thread blocks, waiting for the launch before it (`TOKEN_TILE 8`, `PREWAIT_STAGES 2`, `L2_EVICT_FIRST True`, `MAX_CLUSTERS 148`, `PDL True`); compute capability 10.x, 1 to 64 rows | the entry's own symbol and launch shape, its count and its place in the wiring order |
 | gate + quantise | 16 | `cudnn.AttentionGateQuantDecode` with 256 threads per thread block, releasing the launch after it at entry (`THREADS 256`, `PDL_RELEASE True`); compute capability 10.x | the entry's own symbol and launch shape, its count and its place in the wiring order |
@@ -529,14 +529,39 @@ in-projections (9.7 GiB on the published model), and a run with a sequence count
 selected away, holds both. The reference blocks of the checks read copies; for these weights the checks make theirs for
 one call at a time ("What a run holds of a weight" below).
 The scale the kernel reads is the fp32 product of the operand's static scale and the weight's scale, one element built
-on the host once per layer. The row claims compute capability 10.0, 10.3 and 10.7 and 1 to 32 rows -- the classes its form
+on the host once per layer. The entry has two rows at this block, in one form (`configs.IN_PROJECTION_ROWS`). The
+first claims compute capability 10.0, 10.3 and 10.7 and 1 to 32 rows -- the classes its form
 has run on, a limit that is kept as it is until the row is run on another class. On 10.0 it has run at 1, 4, 9, 16, 17
 and 32 rows (the run table below); on 10.3 and 10.7 the entry ran in the row's form at every row count from 1 to 32 and both
 weight shapes, and this sample at 1, 4, 9, 16, 17 and 32 sequences ("What ran on compute capability 10.3 and 10.7" below).
-On every other class and from 33 rows the block stays on its multiply over a copy
+The second row is a decode step of 33 to 64 sequences, on the same three classes: one launch a call as before, in the
+entry's one rendering for every row count above a token tile -- a grid of 32-row token tiles, two of them at these
+counts, each the thread blocks of a call of 32 rows, with the tensor memory released late as the form states. Nothing
+is reduced across token tiles, so a sequence alone against the sequence among the others stays a gate there, and the
+kernel check reads the launch shape of the grid from the entry as it reads that of one tile. What has run of the
+second row is the entry's side: the entry's own suites run that grid at both weight shapes, 33 and 64 rows among
+their counts -- every row against a call of one token tile and replayed, the largest grid against the fp64 bound --
+on compute capability 10.0, 10.3 and 10.7 (`docs/operations/gemm_fusions/fp8_projection_decode.md`,
+`docs/operations/determinism.md`). This sample ran the second row on compute capability 10.0 and 10.7 (2026-12-29; a
+GB200 with 152 SMs and a VR200-class part with 212 SMs; the 27B checkpoint on the default stack, plain decode, at 33,
+48 and 64 sequences; one functional run a count, nothing timed): `[00] PASS` in each, the in-projection on its entry
+inside its band and equal between one sequence alone and the sequence among the others, the step recorded and replayed
+with the launches of a step of 32 sequences, and the kernel check on the grid's kernel and launch shape. On compute
+capability 10.3 this sample has not run above 32 sequences: the class is in the second row on the entry's suites. The
+other runs of this sample recorded on this page are older than the row: none of them had the entry above 32 sequences.
+Nothing above 32 rows is a measured form of the entry, and this page states no time
+of such a step. The second row is a decode step's alone: a step of several tokens per sequence keeps the copy from 33
+rows ("The verify step"), and a prompt pass of 33 rows or more keeps the row it has ("The prompt pass").
+On every other class, from 65 sequences of a decode step and from 33 rows of a step of several tokens per sequence
+the block stays on its multiply over a copy
 (`fallback: bf16 copy of 8-bit weights`), as it does for a checkpoint of the family whose layer widths give other
-weight shapes, and with a weight merged at one scale per row (`merge_rule="own_scale"` of a session) the plan declines
-the row by name: the entry reads one scale per weight. The 8-bit out-projection is not this row's: in a plain step a
+weight shapes. The entry reads one scale per weight, so a weight merged at one scale per row
+(`merge_rule="own_scale"` of a session) is no operand of it, and the two rows answer such a load each in its way. Up
+to 32 sequences the plan declines the first row by name. The second row names the two weights it multiplies on with
+one scale (`one_scale` in `configs.py`): the plan passes it over, a decode step of 33 to 64 sequences is on the
+multiply over a copy as it is from 65, and the table says why in that row (`fallback: bf16 copy of 8-bit weights
+(cudnn.Fp8ProjectionDecode takes one scale per weight; the merge rule 'own_scale' keeps one per weight row)`). The
+8-bit out-projection is not this row's: in a plain step a
 library multiply serves it. In a step of several tokens per sequence the out-projection of a
 linear-attention layer is this entry's as well, on rows of its own (the section "The verify step").
 
@@ -610,9 +635,9 @@ with one run of positions per sequence.
 The adapter converts nothing: the entry reads four views of the in-projection's row (the queries with their gates, the
 keys, the values), the layer's two norm weights, the table rows and the two halves of the pool, and writes the pool and
 two output buffers of the call's own. Nothing is launched between the in-projection's kernel and this one. The
-kernel check holds that on compute capability 10.0, 10.3 and 10.7, where the in-projection is an exact row (up to 32 rows) and both
-are judged one by one. Where the in-projection is on its fallback row -- on a class its row does not name, and
-past 32 rows -- its launches are attributed by family, and a PyTorch launch between the two would be counted among
+kernel check holds that on compute capability 10.0, 10.3 and 10.7, where the in-projection is an exact row (up to 64 sequences of a decode step) and both
+are judged one by one. Where the in-projection is on its fallback row -- on a class its rows do not name, and
+past the rows they claim -- its launches are attributed by family, and a PyTorch launch between the two would be counted among
 them. The attention core behind it is the library's kernel in `native`, which reads the pool through the state's
 page table and lengths ("The attention core on the library" below). In `fe-entries` it is still the reference chain: it
 reads the pool through the cache's accessors -- the pages of a sequence as one run of positions, by views and host
@@ -1019,9 +1044,10 @@ CuTe DSL 4.8.0, FlashInfer 0.7.2.post1: the versions `constraints-native.txt` pi
 Every other row is a run of 2026-11-17 on the cuDNN Frontend rows of the stack, as `--stack native` selected them
 then and `--stack fe-entries` selects them today without the attention preparation's row (PyTorch 2.13.0): the three library rows were fallback rows in those runs, and the counts
 of launches, copies and weights in them are those of `fe-entries`. Where every sequence count of a run is
-at most 32 and no row is selected away, the projection row and the gate / up row serve each count: the run holds the
+at most 64 and no row is selected away, the projection rows and the gate / up row serve each count: the run holds the
 in-projections and the gate / up weights on their stored codes alone, and the reference of its checks reads bf16
-copies made on demand. From 33 sequences the in-projections have their copies, and from 65 the gate / up weights:
+copies made on demand. From 65 sequences both have their copies. The runs of this table are older than the projection
+entry's row of 33 to 64 sequences: in them the in-projections had their copies from 33 sequences on:
 
 | run | result |
 |---|---|
@@ -1038,7 +1064,7 @@ copies made on demand. From 33 sequences the in-projections have their copies, a
 | `--stack native --provider add_norm_quantize=torch_ref.add_norm_quantize` | `[00] PASS` at 1 and at 4 sequences: the norm block on its reference chain, so the gate / up entry is handed block scales row by row and brings them into its kernel's layout itself; inside its band at both counts and equal alone and among 4 |
 | `--stack native --sequences 8,9` | `[00] PASS` at 8 and at 9 sequences: the gate / up entry in its 8-row token tile at 8 and in its 16-row tile at 9, in the same launch shape (the tile shows in the form and in the symbol, `_t8_` and `_t16_`); the projection entry in its 16-row token tile at 9 (147,712 B of shared memory per thread block); both inside their bands, and each sequence alone equal to itself among 8 and among 9 |
 | `--stack native --sequences 16,17` | `[00] PASS` at 16 and at 17 sequences: the gate / up entry in its 16-row and in its 32-row token tile, the projection entry in its 16-row and in its 32-row token tile (164,096 B of shared memory per thread block, the grids as at 1 row), each launch in the shape the entry states; inside their bands, and each sequence alone equal to itself among 16 and among 17. From 17 rows the embedding's gather is PyTorch's vectorized gather, held by name like the kernel of fewer rows. A traced step is 178 kernel launches and 13 copies, 12 judged one by one |
-| `--stack native --sequences 32,33` | `[00] PASS` at both counts. 32 is the last row count of the projection row; at 33 the in-projection is on its multiply over a copy, so the load of the run keeps both forms of the in-projections -- the codes for the 32 sequences, the copies for the 33 -- and the copies made on demand at either count are those of the gate / up weights alone. The gate / up entry in its 32-row token tile at 32 and in its 64-row tile at 33 (230,400 B of shared memory per thread block); at 33 a traced step is 186 kernel launches, 10 judged one by one |
+| `--stack native --sequences 32,33` | `[00] PASS` at both counts. 32 was the last row count of the projection entry in that run; at 33 the in-projection was on its multiply over a copy, so the load of the run kept both forms of the in-projections -- the codes for the 32 sequences, the copies for the 33 -- and the copies made on demand at either count were those of the gate / up weights alone. The gate / up entry in its 32-row token tile at 32 and in its 64-row tile at 33 (230,400 B of shared memory per thread block); at 33 a traced step was 186 kernel launches, 10 judged one by one |
 | `--stack native --sequences 64` | `[00] PASS` at the last row count of the gate / up rows: the 64-row token tile, grid (1, 1, 148), block (192, 1, 1) and 230,400 B of shared memory, as the entry states; inside its band over 114 calls -- 7,938,048 block scales, 7 of them another byte than the fp64 chain's, each inside its interval, and 127,008,768 codes, 122,754 of them another code than the fp64 chain's, the farthest at 91 % of its bound -- and each sequence alone equal to itself among 64. The memory sentence of this run was short (the last section) |
 | `--stack native --sequences 64,65` | `[00] PASS` at both counts: at 65 the gate / up block is on its multiply over a copy (`fallback: bf16 copy of 4-bit weights`; 308 launches a step), so the load of the run keeps both forms of the gate / up weights and no copy is made on demand at either count |
 
@@ -3657,7 +3683,8 @@ PyTorch as the natural provider 2.
 The two 8-bit projections count as one kind of block per provider, and on this class they have two: the in-projection
 is cuDNN Frontend's, the out-projection FlashInfer's (a multiply over a copy in `fe-entries`). The six forms of the norm
 row and the two weight
-shapes of the projection row, by call site, are in the section on the stack `native`. The row of the MLP's gate / up
+shapes of the projection row, by call site, are in the section on the stack `native`. The row of the in-projection is
+the one of 1 to 32 rows; one more row of the same key and form is the decode step of 33 to 64 sequences. The row of the MLP's gate / up
 multiply is the one of 1 to 8 rows; three more rows of the same key name the other token tiles: `TOKEN_TILE 16` from 9
 to 16 rows; `TOKEN_TILE 32` from 17 to 32 rows; `TOKEN_TILE 64` from 33 to 64 rows. From 65 rows the block is the
 multiply over a copy of `fe-cublas`. On a 10.x class the in-projection's row does not name, the
@@ -3992,8 +4019,9 @@ without the attention preparation's row; `native` selected the same rows until 2
 the
 gate / up weights on their codes alone, asked for about 3.5 GiB, reserved 3.6 GiB and grew the device by 3.8 GiB; the
 four-layer run asked for about 4.4 GiB, reserved 4.4 GiB and grew it by 4.6 GiB; the one-layer run asked for about
-3.1 GiB, reserved 2.6 GiB and grew it by 2.8 GiB; `--sequences 32,33` on those rows, which keeps both forms of the
-in-projections, asked for about 4.0 GiB, reserved 4.1 GiB and grew it by 4.2 GiB. The default run of `native` with
+3.1 GiB, reserved 2.6 GiB and grew it by 2.8 GiB; `--sequences 32,33` on those rows, which kept both forms of the
+in-projections in that run (the projection entry ended at 32 sequences then), asked for about 4.0 GiB, reserved
+4.1 GiB and grew it by 4.2 GiB. The default run of `native` with
 its library rows, which keeps every multiplied weight on its codes alone, asked for about 3.2 GiB, reserved 2.7 GiB
 and grew the device by 2.9 GiB; its four-layer run asked for about 3.8 GiB, reserved 3.2 GiB and grew it by 3.4 GiB.
 The room a run takes beyond its
