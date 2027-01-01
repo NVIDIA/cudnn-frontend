@@ -168,6 +168,7 @@ class WindowBindings:
             scalar,
             cutlass.Int32(1),
             cutlass.Int32(self.count),
+            cutlass.Int32(0),
             make_fake_stream(use_tvm_ffi_env_stream=False),
             options="--enable-tvm-ffi",
         )
@@ -178,8 +179,9 @@ class WindowBindings:
             self.external[i].fill_(0 if tensor is None else tensor.data_ptr())
 
     @cute.kernel
-    def copy_window(self, external, local, words, base, n):
+    def copy_window(self, external, local, words, base, n, first_field: cutlass.Int32):
         cta, field, _ = cute.arch.block_idx()
+        field = field + first_field
         ext_addr = external[field]
         if ext_addr != cutlass.Int64(0):
             size = words[field]
@@ -200,18 +202,27 @@ class WindowBindings:
 
     @cute.jit
     def transfer(
-        self, external: cute.Tensor, local: cute.Tensor, words: cute.Tensor, base: cute.Tensor, n: cutlass.Int32, fields: cutlass.Int32, stream: cuda.CUstream
+        self,
+        external: cute.Tensor,
+        local: cute.Tensor,
+        words: cute.Tensor,
+        base: cute.Tensor,
+        n: cutlass.Int32,
+        fields: cutlass.Int32,
+        first_field: cutlass.Int32,
+        stream: cuda.CUstream,
     ):
-        self.copy_window(external, local, words, base, n).launch(grid=(256, fields, 1), block=(256, 1, 1), stream=stream)
+        self.copy_window(external, local, words, base, n, first_field).launch(grid=(256, fields, 1), block=(256, 1, 1), stream=stream)
 
-    def copy(self, base, n, fields=None):
+    def copy(self, base, n, fields=None, *, first_field=0):
         self.fn(
             self.external,
             self.local,
             self.words,
             base.view(1),
             n,
-            self.count if fields is None else fields,
+            self.count - first_field if fields is None else fields,
+            first_field,
             cuda.CUstream(torch.cuda.current_stream().cuda_stream),
         )
 

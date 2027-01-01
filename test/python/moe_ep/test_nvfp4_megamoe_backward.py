@@ -644,6 +644,28 @@ def test_nvfp4_megamoe_deferred_wgrad_nonsquare_bundle_layouts():
             op.training_backward(dy, topk_idx, topk_weights, weights=bw_alias, forward_record=rec, out=bout, dw1=dw1_inline, dw2=dw2_inline)
 
 
+def test_nvfp4_scalar_window_copies_only_completed_projection():
+    """The FC2 pass must leave FC1 untouched until dGU has been scaled."""
+    _require_sm100()
+    from cudnn.moe_ep._nvfp4_schedule import WindowBindings
+
+    names = ("fc1_b", "fc1_sfb", "fc2_b", "fc2_sfb", "fc2_a", "fc2_sfa")
+    local = {name: torch.full((1, 16), i + 1, device="cuda", dtype=torch.uint8) for i, name in enumerate(names)}
+    out = {name: torch.zeros_like(value) for name, value in local.items()}
+    window = WindowBindings(local, 1, torch.device("cuda"), write=True)
+    window.bind(MoeEpTrainingBackwardOutputs(**out))
+    base = torch.zeros(1, device="cuda", dtype=torch.int64)
+    window.copy(base, 1, first_field=2)
+    for name in names[:2]:
+        assert not out[name].count_nonzero()
+    for name in names[2:]:
+        assert torch.equal(out[name], local[name])
+        local[name].zero_()
+    window.copy(base, 1, fields=2)
+    for i, name in enumerate(names):
+        assert (out[name] == i + 1).all()
+
+
 def test_nvfp4_megamoe_scalar_sr_distinct_operands_rng_bounds_and_recompute_extra_buffers():
     """Verify scalar SR uses distinct Philox keys across dY vs dGU, rejects out-of-range RNG args, and rejects extra recompute buffers."""
     _require_sm100()

@@ -666,25 +666,6 @@ class Nvfp4Training:
             )
         return repack_stream
 
-    def _run_repack_window_a(self, cur, width: int, overlap: bool):
-        if self.recompute_fc1 or self.direct_pack_a:
-            return None
-        repack_stream = self.weight_stream if overlap else cur
-        if overlap:
-            repack_stream.wait_stream(cur)
-        with torch.cuda.stream(repack_stream):
-            self.repack_a.run_window(
-                self.repack_a_ptrs,
-                self.tile_experts,
-                self.norm_slots["a_wgrad"],
-                self.live_tiles,
-                self.slot_base,
-                width,
-                grouped_dst=self.grouped[1].b,
-                ends=self.window_ends,
-            )
-        return repack_stream
-
     def _run_repack_window(self, cur, width: int, overlap: bool):
         repack_stream = self.weight_stream if overlap else cur
         if overlap:
@@ -751,7 +732,6 @@ class Nvfp4Training:
             with self.conditions.if_true(self._always_true):
                 cur = torch.cuda.current_stream()
                 self.window_ends_op.run(self.group_ends, self.bounds, 0, first_w, self.slot_base, self.window_ends)
-                repack_stream = self._run_repack_window_a(cur, first_w, overlap)
                 self.routes.fn(
                     self.read_window.external,
                     self.tile_experts,
@@ -762,8 +742,6 @@ class Nvfp4Training:
                     cuda.CUstream(cur.cuda_stream),
                 )
                 self.batches[first_w].run_pass1(self, record, self.dgrad_divisors, banks, overlap, self.window_experts, first_w)
-                if repack_stream is not None and overlap:
-                    cur.wait_stream(repack_stream)
                 self.run_base.add_(first_w)
             if run_wgrad:
                 with self.conditions.if_true(self._has_tail):
@@ -772,10 +750,8 @@ class Nvfp4Training:
             self._update_window_predicate(n)
             with self.conditions.while_true(self.more_tiles) as update_condition:
                 cur = torch.cuda.current_stream()
-                repack_stream = None
                 if self.windowed_wgrad:
                     self.window_ends_op.run(self.group_ends, self.bounds, 0, n, self.slot_base, self.window_ends)
-                    repack_stream = self._run_repack_window_a(cur, n, overlap)
                 if self.bounded_groups:
                     self.routes.fn(
                         self.read_window.external,
@@ -794,9 +770,8 @@ class Nvfp4Training:
                     self.batches[n].run_pass1(self, record, self.dgrad_divisors, banks, overlap, self.window_experts, n)
                 else:
                     self._tile_run_pass1(record, out, self.dgrad_divisors, banks, overlap, n, self.window_experts)
-                    self.write_window.copy(self.run_base, n)
-                if repack_stream is not None and overlap:
-                    cur.wait_stream(repack_stream)
+                    # Pass 2 owns the first two fields (fc1_b and fc1_sfb).
+                    self.write_window.copy(self.run_base, n, first_field=2)
                 if self.windowed_wgrad and run_wgrad:
                     self._run_window_wgrad_fc2(dw2, accumulate=True)
                 self.run_base.add_(n)
