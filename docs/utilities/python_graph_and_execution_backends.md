@@ -363,6 +363,46 @@ without being imported. Everything else is the engine's own `check_support()`.
   `CUDNN_FRONTEND_ENABLE_FROST_ENGINES`), so one implementation can graduate
   while a sibling matures. It lives in the manifest rather than on the engine
   class because the gate must answer without importing the engine.
+- **Three per-slot declarations let a graph reach an opt-in slot with the flag
+  unset**, each for a graph or a call that states something. `unlocked_by`:
+  the graph sets a python-only attribute that only this slot serves.
+  `required_numeric_note`: the graph selects the slot's numerical note.
+  `pin_without_opt_in`: the caller names the slot's engine id in
+  `create_execution_plan(engine_id, knobs)` for a graph of the slot's family
+  that selects no numerical note. The first two make the engine a candidate of
+  that graph, so it is ranked. The third is never ranked or proposed, and a
+  graph that names no engine plans as if the field were absent. With the flag
+  unset the pin resolves only on a graph that is not lowered for the backend
+  when it is asked for. `validate()` and `build_operation_graph()` lower a
+  graph the backend has a lowering for, and the pin's own validation lowers a
+  graph with a node the family's python validation does not cover: on such a
+  graph the pin declines with `cudnnGraphNotSupportedError`, and so does
+  `deserialize()` of such a plan, which validates first (restore it with the
+  flag set). A graph the backend has no lowering for is never lowered, and
+  `create_execution_plans()` drops the lowering of a graph the backend could
+  not build: the pin resolves on both. A graph the backend built and has no
+  engine for stays lowered after `create_execution_plans()` refuses it, so the
+  pin declines there too. Every call that names the id is checked, not only
+  the first: a further plan of the id is declined on a graph that was lowered
+  since (`key()` lowers it) or that selected a numerical note since, and the
+  plans the graph holds stay. These rules are stated for a graph whose whole
+  life runs under one setting of the flag. The setting is not stored: each
+  lookup reads the environment, while a graph keeps the candidate engines an
+  earlier call found, so two calls on one graph can answer from different
+  settings and a change between them is not covered. Once the flag is unset,
+  an id the graph found on offer earlier can still be appended beside a
+  numerical note, also on a lowered graph; once the flag is set, a further
+  plan of a pinned id is appended without these rules, as on any graph with
+  the flag set. Decide the setting before the graph is created and leave it.
+  The slot is not listed with the flag unset, so
+  its id is read from the public table: `family.engine_id +
+  family.slots[name].slot` for its family in `cudnn.engines.MANIFEST` (the
+  FROST GEMM slot is `frost_gemm` of the family `frost_gemm`). A caller that
+  must know whether the installed library declares the pin for an engine id
+  reads the same table instead of trying the call: `any(getattr(slot,
+  "pin_without_opt_in", False) and family.engine_id + slot.slot == engine_id
+  for family in cudnn.engines.MANIFEST if family.owns(engine_id) for slot in
+  family.slots.values())`.
 - **A family may name a `heuristics` hook** — like `analyzer`, a
   `("module", "callable")` pair kept as strings so the coarse key stays
   import-free. It is handed the facts and the family's offered ids and returns
@@ -579,6 +619,14 @@ probe reads package metadata; only the cc 10.7 target check imports the DSL).
   kernels take no tuning decision (linear attention) lists `{}`, which IS its
   complete record. A knob-less plan whose engine picks inside `build_plan` is a
   bug: the record would replay a different kernel after the pick changes.
+- **An explicit plan created with no knobs is a request, not a record.**
+  `create_execution_plan(engine_id)` for an engine with tuning axes asks for
+  the engine's own pick, made when the plan is built; `(engine_id, {})` read
+  back from it replays whatever the engine picks at that build, which a later
+  release may change. To pin the kernel, pass the knobs a listed plan
+  reported. A gated slot's plans are listed only while the slot is on offer,
+  so the knob record for a pin made with the flag unset is taken from a list
+  made with the flag set.
 - Knobs are performance-only: a plan computes the same function under any knob
   value, so an autotuner may pick freely. Anything numerics-changing
   (`softmax_precision`) or a contract on the inputs (`attn_scale_prefolded`:

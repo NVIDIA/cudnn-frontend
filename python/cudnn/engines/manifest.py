@@ -83,6 +83,12 @@ class EngineSlot:
     unlocked_by: Tuple[str, ...] = ()
     # A numerical-mode engine is offered only when the caller requests its contract.
     required_numeric_note: Optional[str] = None
+    # create_execution_plan(engine_id, knobs) may name this slot for a graph of its own family while the
+    # slot is opt-in and the opt-in flag is unset.  Naming an engine id is asking for that engine, so
+    # nothing is served unasked: offered_ids() and engine_for_id() do not read this field, and the slot
+    # stays out of the ranked list and every heuristic's proposals.  What the engine accepts is still its
+    # own check_support().  Read in declared_pin_engine() only.
+    pin_without_opt_in: bool = False
 
 
 @dataclass(frozen=True)
@@ -313,7 +319,10 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "frost_gemm",
         "cudnn.gemm.frost.engine",
         "FrostGemmEngines",
-        slots={"frost_gemm": EngineSlot(0, opt_in=True), "batch_invariant_gemm": EngineSlot(1, opt_in=True, required_numeric_note="BATCH_INVARIANT")},
+        slots={
+            "frost_gemm": EngineSlot(0, opt_in=True, pin_without_opt_in=True),
+            "batch_invariant_gemm": EngineSlot(1, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+        },
         # Facts + heuristics: the plan the engine would build, listed WITH its
         # tile config spelled as public knobs, so a recorded (engine_id, knobs)
         # pins the exact kernel (cudnn.gemm.frost.heuristics). One candidate for
@@ -722,4 +731,27 @@ def engine_for_id(engine_id: int, graph=None):
         if engine_id not in ids.values():
             return None  # a real slot, but gated off in this process
         return next((e for e in instantiate(family, ids) if e.engine_id == engine_id), None)
+    return None
+
+
+def declared_pin_engine(engine_id: int, graph):
+    """The engine an explicit plan may name on ``graph`` while its slot is gated off, or None.
+
+    The one reader of ``EngineSlot.pin_without_opt_in``.  It answers from this table alone and imports
+    the family's module only for an id it resolves: the id's slot declares the pin, ``graph`` belongs to
+    that slot's family, the graph selects no numerical note (a note names its own engine), and the id is
+    not on offer already (the caller's ordinary lookup then serves it).  Any other request gets None and
+    is answered as if the field did not exist.
+    """
+    for family in MANIFEST:
+        if not family.owns(engine_id):
+            continue
+        name = next((n for n, slot in family.slots.items() if slot.pin_without_opt_in and family.engine_id + slot.slot == engine_id), None)
+        if name is None or graph is None or family_for(graph) is not family:
+            return None
+        if any(kind == "numerical" and keep for kind, _note, keep in getattr(graph, "_note_filters", ())):
+            return None
+        if engine_id in family.offered_ids(graph).values():
+            return None
+        return next((e for e in instantiate(family, {name: engine_id}) if e.engine_id == engine_id), None)
     return None
