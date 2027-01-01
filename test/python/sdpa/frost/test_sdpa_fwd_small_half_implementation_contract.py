@@ -248,7 +248,8 @@ def test_central_selection_retains_live_row_boundaries(shape, cga, sq, paged, ex
 )
 def test_d128_swap_ab_live_columns_follow_the_contract(cc, sq, h_q, h_kv, live):
     """The selector, the explicit geometry and the swap-AB contract agree on the D128 live columns: eight up to eight packed
-    rows, sixteen for nine to sixteen rows of a group dividing the tile on cc 10.0, otherwise the single-Q tile."""
+    rows, sixteen for nine to sixteen rows of a group dividing the tile on cc 10.0, otherwise the single-Q tile. On cc 10.3 the
+    default plan keeps the single-Q tile there, but an explicitly selected swap-AB plan still runs sixteen columns."""
     from cudnn.sdpa.fwd.kernels.sm100.d256_f16_contract import explicit_geometry
     from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab import contract as swap_ab
 
@@ -263,7 +264,8 @@ def test_d128_swap_ab_live_columns_follow_the_contract(cc, sq, h_q, h_kv, live):
         assert swap_ab.mismatch(facts, knobs) is None
     else:
         assert selected.implementation != "sdpa_fwd_sm100_d256_swap_ab"
-        assert swap_ab.mismatch(facts, knobs) is not None
+        explicit = swap_ab.d128_live_columns(sq, h_q // h_kv, cc, live16=True)
+        assert (swap_ab.mismatch(facts, knobs) is None) == bool(explicit)
 
 
 def test_mixed_fp8_kv_does_not_take_the_uniform_half_swap_ab_route():
