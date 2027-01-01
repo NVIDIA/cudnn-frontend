@@ -563,6 +563,10 @@ def test_pooled_select_rejects_invalid_buffers_before_launch(monkeypatch):
         {"logits": scores.half()},
         {"logits": scores[:, ::2]},
         {"logits": scores.detach().requires_grad_()},
+        {"tie_break": -1},
+        {"tie_break": 3},
+        {"tie_break": True},
+        {"tie_break": 1.0},
     )
     for override in bad:
         with pytest.raises(ValueError):
@@ -759,3 +763,58 @@ def test_pooled_indexer_updates_cache_before_scoring(dtype, mode, native):
     _check_indexer_result(args, reference, workspace)
     with pytest.raises(ValueError, match="presence"):
         plan.execute(*args[:7], workspace, args[7], max_query_tokens=6)
+
+
+@pytest.mark.parametrize(
+    "mode,score_dtype,columns",
+    [
+        ("decode", torch.float32, 65),
+        ("prefill", torch.bfloat16, 8192),
+        ("decode", torch.bfloat16, 32768),
+        ("prefill", torch.float32, 32768),
+    ],
+    ids=["dec-fp32-65", "pre-bf16-8k", "dec-bf16-32k", "pre-fp32-32k"],
+)
+@pytest.mark.parametrize("tie_break", [1, 2], ids=["small", "large"])
+def test_pooled_select_tie_break_policies(mode, score_dtype, columns, tie_break):
+    pool_size = 4
+    topk = 32 if columns == 65 else 512
+    boundary = topk * pool_size
+    positions = torch.tensor([boundary + 5, max(topk + 8, columns // 2) * pool_size + 2, columns * pool_size - 1], device="cuda", dtype=torch.int64)
+    # Row 0: all equal; Row 1: strict winners + tied boundary; Row 2: 3-bucket ties.
+    scores = torch.zeros((3, columns), dtype=score_dtype, device="cuda")
+    scores[1, : topk // 2], scores[1, topk // 2 :] = 5.0, 1.0
+    scores[2] = (torch.arange(columns, device="cuda") % 3).to(score_dtype)
+    result = dsa.pooled_select_forward(scores, positions, selected_pools=topk, pool_size=pool_size, mode=mode, tie_break=tie_break)["indices"]
+    torch.cuda.synchronize()
+    for row, pos in enumerate(positions.cpu().tolist()):
+        available = min((pos + 1) // pool_size, columns)
+        groups = result[row].cpu()[:boundary].view(topk, pool_size)
+        got_pools = (groups[:, 0] // pool_size).sort().values
+        row_scores = scores[row, :available].float().cpu()
+        small = torch.argsort(row_scores, descending=True, stable=True)[:topk].to(torch.int32).sort().values
+        large = (available - 1 - torch.argsort(row_scores.flip(0), descending=True, stable=True)[:topk]).to(torch.int32).sort().values
+        exp_pools, alt_pools = (large, small) if tie_break == 2 else (small, large)
+        assert torch.equal(got_pools, exp_pools) and not torch.equal(got_pools, alt_pools)
+        torch.testing.assert_close(groups, (groups[:, :1] // pool_size) * pool_size + torch.arange(pool_size, dtype=torch.int32), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("tie_break", [1, 2], ids=["small", "large"])
+def test_pooled_indexer_forward_tie_break(tie_break):
+    args = list(_indexer_case("bf16", selected_pools=32)[0])
+    args[0].zero_()
+    args[2].zero_()
+    for bad in (-1, 3, True, 1.0):
+        with pytest.raises(ValueError, match="tie_break"):
+            pooled.IndexerForward(*args, selected_pools=32, cache_dtype="bf16", mode="decode", tie_break=bad).check_support()
+    result = dsa.pooled_indexer_forward(*args[:6], selected_pools=32, cache_dtype="bf16", mode="decode", max_query_tokens=6, tie_break=tie_break)["indices"]
+    torch.cuda.synchronize()
+    pool_size, topk, boundary, capacity = 4, 32, 128, args[3].shape[1] * 64
+    for row, pos in enumerate(args[5].cpu().tolist()):
+        length = pos + 1 if 0 <= pos < 2**31 - 1 else 0
+        if length <= boundary:
+            continue
+        available = min(length // pool_size, capacity)
+        got_pools = (result[row, :boundary].cpu().view(topk, pool_size)[:, 0] // pool_size).sort().values
+        expected = torch.arange(available - topk, available, dtype=torch.int32) if tie_break == 2 else torch.arange(topk, dtype=torch.int32)
+        assert torch.equal(got_pools, expected)

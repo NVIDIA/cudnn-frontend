@@ -68,15 +68,16 @@ indices = result["indices"]
 | `output` | Optional INT32 matrix, at least `N` rows and `selected_pools * pool_size + pool_size - 1` columns |
 | `workspace` | Optional contiguous UINT8 vector, aligned to 256 bytes, sized with `pooled_select_workspace_size` |
 | `current_stream` | Optional CUDA stream handle or torch stream; defaults to the current stream |
+| `tie_break` | `0` (unspecified, default), `1` (smaller pool ID), or `2` (larger pool ID) among equal logits |
 
 For position `p`, eligible columns are below
 `min(C, floor((p + 1) / pool_size))`. Negative positions and positions at or
 above `2**31 - 1` produce inactive rows. If the causal context fits within
 `selected_pools * pool_size` tokens, the output contains all causal token IDs
 in ascending order. Otherwise, selected pools occupy the fixed history
-region and up to `pool_size - 1` tail tokens follow it. Extra rows and columns
-are filled with `-1`. Tied IDs and selection order are unspecified. Eligible
-logits must not contain NaNs. The caller supplies columns for the history it
+region and up to `pool_size - 1` tail tokens follow it. Extra rows and columns are filled with `-1`. `tie_break` controls exact-value
+ties (`0` unspecified default, `1` smaller pool ID, `2` larger pool ID);
+output slot order remains unspecified. Eligible logits must not contain NaNs. The caller supplies columns for the history it
 wants ranked; the operation does not access a cache or page table.
 
 All tensors must share a CUDA device and require no autograd. Output rows
@@ -137,8 +138,9 @@ casts weights; their dtype selects the arithmetic and scratch dtype.
 Pool sizes 4/16 and page sizes 64/128/256 are supported. `selected_pools`
 must be a multiple of 32, at most 2048. The default is 512 pools of four
 tokens, with output width at least 2051. Output rows may exceed `N`.
-All padded rows and columns are filled with `-1`. Selection order and
-the choice among tied scores are unspecified.
+All padded rows and columns are filled with `-1`. `tie_break` selects which
+pool IDs win exact ties (`0` unspecified default, `1` smaller pool ID,
+`2` larger pool ID); output slot order remains unspecified.
 
 ```python
 from cudnn.ops import dsa

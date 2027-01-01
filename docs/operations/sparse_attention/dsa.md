@@ -952,11 +952,12 @@ and `logits` FP32, plus `softmax` FP32 by default, without materializing dense
 scores. Pass
 `return_softmax=False` to omit `softmax`. BSHD output shape is
 `(B, S_q, top_k)`; THD output shape is `(total_q, top_k)`. Padded slots are
-`-1`/`-inf`, with zero softmax. The selected set is Top-K, but its slot order
-is not guaranteed to be descending. Set `deterministic=True` to break
-exact-value ties at the K-th boundary toward the smallest local KV indices, making the selected set
-reproducible across launches. This does not sort the output slots; the default
-`False` path retains the faster scheduling-dependent tie-break.
+`-1`/`-inf`, with zero softmax. The selected set is Top-K, but its slot order is not guaranteed to be descending.
+`tie_break` controls exact-value ties at the K-th boundary: `0` (default,
+faster scheduling-dependent tie-break), `1` (smallest local KV indices), or
+`2` (largest local KV indices). Setting `deterministic=True` with `tie_break=0`
+resolves ties toward the smallest local KV indices (equivalent to `tie_break=1`),
+making the selected set reproducible across launches without sorting output slots.
 
 The combined compressed path supports different validated rows on SM90 and
 SM100. SM90 initially supports packed THD only with `ratio=4`,
@@ -1528,7 +1529,7 @@ in ``cudnn.deepseek_sparse_attention`` (lazily exported) and compose with the to
 |---|---|---|
 | ``pooled_keys_forward(keys, gates, ape, pool_size)`` | pooled keys ``(B, S_k // P, D)`` from bf16 ``keys (B, S_k, D)``, bf16 ``gates (B, S_k)``, fp32 ``ape (P, D)``; ``D`` is 128 | ``{'pooled'}`` |
 | ``unpool_backward(keys, gates, ape, d_pooled, pool_size)`` | gradients of ``pooled_keys_forward`` | ``{'d_keys', 'd_gates', 'd_ape'}`` |
-| ``pooled_indexer_select(index_q, pooled, weights, k_pools, pool_size, sm_scale)`` | top-``k_pools`` pools per query under the ratio-causal rule and their softmax | ``{'pool_ids' (B, S, K) INT32, 'predict' (B, S, K) FP32, 'logits'}`` |
+| ``pooled_indexer_select(index_q, pooled, weights, k_pools, pool_size, sm_scale, deterministic=False, stream=None, tie_break=0)`` | top-``k_pools`` pools per query under the ratio-causal rule and their softmax | ``{'pool_ids' (B, S, K) INT32, 'predict' (B, S, K) FP32, 'logits'}`` |
 | ``pooled_expand_compact(pool_ids, positions, pool_size, seqlen_k)`` | compact token expansion: valid pools' tokens, then the tail, then ``-1`` | ``{'token_ids' (B, S, W), 'topk_length' (B, S)}`` with ``W = K*P + P - 1`` rounded up to a multiple of 64 |
 | ``pooled_sparse_attention_backward(q, kv, out, dout, lse, pool_ids, positions, pool_size)`` | sparse attention backward over the expanded tokens | ``{'dq', 'dkv', 'd_sink', 'token_ids', 'topk_length'}`` |
 | ``pooled_sparse_attention_backward_with_teacher(..., k_pools, ...)`` | the same backward, plus the pool-level teacher summed inside the kernel | ``{'dq', 'dkv', 'd_sink', 'target' (B, S, K) FP32, 'token_ids', 'topk_length'}`` |
