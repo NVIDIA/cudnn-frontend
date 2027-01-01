@@ -16,8 +16,8 @@ buffer exposes the DRAM latency of each tile.
 This tile holds a unit's packed rows in ``q_tile`` (16 or 32) rows and puts the
 warps on the KEY axis instead:
 
-- one producer warp streams ``kv_stage``-key K/V stages through a ring
-  (TMA for dense K/V, direct paged copies for page pools)
+- producer warps stream ``kv_stage``-key K/V stages through a ring: one
+  issuing TMA for dense K/V, up to four splitting the direct copies of page pools
   (one full and one empty mbarrier per slot), so several stages of every CTA
   are in flight while its consumers compute;
 - four consumer warps form ``q_tile // 16`` M-groups x ``kv_groups`` key
@@ -48,6 +48,7 @@ Constraints:
 """
 
 from cudnn.frost.compiled_cache import template_key as _template_key
+import math
 from functools import lru_cache, partial
 from types import SimpleNamespace
 from typing import Callable, Optional, Type
@@ -217,11 +218,16 @@ class SM120DecodeForward:
             raise ValueError(f"the decode tile cannot ring K/V stages at head tiles ({head_tile_qk}, {head_tile_v}) and q_tile {q_tile}")
         self.num_stages = self.kv_groups * self.slots_per_group
 
-        # Warp roles: consumers fill the first warpgroup; the producer and three
+        # Warp roles: consumers fill the first warpgroup; the producers and the
         # idle warps fill the second, so setmaxregister moves whole warpgroups.
+        # A paged stage is copied vector by vector, each waiting on its page
+        # lookup: one warp cannot keep the consumers fed, so as many warps as
+        # split the stage's vectors evenly share it.
         self.compute_warp_ids = tuple(range(DECODE_CONSUMER_WARPS))
         self.load_warp_id = DECODE_CONSUMER_WARPS
         self.num_warps = 8
+        stage_vectors = math.gcd(*(self.kv_stage * tile // 8 for tile in (head_tile_qk, head_tile_v)))
+        self.num_load_warps = next(w for w in (4, 2, 1) if stage_vectors % (32 * w) == 0) if page_size else 1
         self.load_regs, self.compute_regs = register_budgets(64)
         self.threads_per_cta = cute.arch.WARP_SIZE * self.num_warps
         self.threads_compute = cute.arch.WARP_SIZE * DECODE_CONSUMER_WARPS
@@ -295,6 +301,7 @@ class SM120DecodeForward:
             self.kv_stage,
             self.head_tile_v if is_v else self.head_tile_qk,
             self.v_swizzle_chunk_elems if is_v else self.k_swizzle_chunk_elems,
+            producer_warps=self.num_load_warps,
             first_row=first_row,
         )
 
@@ -676,7 +683,7 @@ class SM120DecodeForward:
                     prims.prefetch_tensormap(tma_k_desc.get_ptr())
                     prims.prefetch_tensormap(tma_v_desc.get_ptr())
                 for s in cutlass.range_constexpr(self.num_stages):
-                    prims.mbarrier_init(full_ptr + s, 32 if self.page_size else 1)
+                    prims.mbarrier_init(full_ptr + s, 32 * self.num_load_warps if self.page_size else 1)
                     # Every lane of every consumer warp of the stage's key group
                     # arrives, each after its own last ldmatrix of the stage.
                     prims.mbarrier_init(empty_ptr + s, self.m_groups * cute.arch.WARP_SIZE)
@@ -743,7 +750,7 @@ class SM120DecodeForward:
         # /////////////////////////////////////////////////////////////////////
         #  PRODUCER: stream the unit's stages through the ring
         # /////////////////////////////////////////////////////////////////////
-        if warp == self.load_warp_id:
+        if warp >= self.load_warp_id and warp < self.load_warp_id + self.num_load_warps:
             prims.setmaxregister(self.load_regs, prims.SetMaxRegisterAction.DECREASE)
             if cutlass.const_expr(self.page_size == 0):
                 k_tx = tma_k_desc.global_tx_bytes() * (self.k_tma_swizzle_chunks if k_envelope else 1)
