@@ -76,6 +76,11 @@ def _validate_strided(name: str, tensor: torch.Tensor) -> None:
         raise ValueError(f"{name} must use torch.strided layout, got {tensor.layout}")
 
 
+def _reject_neg_or_conj(name: str, tensor: torch.Tensor) -> None:
+    if tensor.is_neg() or tensor.is_conj():
+        raise ValueError(f"{name} must not have negative or conjugate view flags")
+
+
 def _is_training_mxfp8_scale_layout(tensor: torch.Tensor) -> bool:
     """Accept compact scales or logical views into padded instance-scale storage."""
 
@@ -102,7 +107,9 @@ def _validate_tensor_representation(
     if tensor.axis != 1:
         raise ValueError(f"{name} block-scaled axis must be 1, got {tensor.axis}")
     _validate_strided(f"{name}.data", tensor.data)
+    _reject_neg_or_conj(f"{name}.data", tensor.data)
     _validate_strided(f"{name}.scale", tensor.scale)
+    _reject_neg_or_conj(f"{name}.scale", tensor.scale)
 
     (
         expected_data_shape,
@@ -130,12 +137,23 @@ def _validate_expert_ids(
 ) -> None:
     expert_ids = topk_idx.reshape(-1)
     num_experts = config.public_config.model.num_experts
+    if config.public_config.validation_mode == "async" and expert_ids.is_cuda:
+        torch._assert_async(((expert_ids >= 0) & (expert_ids < num_experts)).all(), "topk_idx contains an invalid global expert ID")
+        return
     if expert_ids.numel() > 0 and bool(((expert_ids < 0) | (expert_ids >= num_experts)).any().item()):
         raise ValueError(
             "topk_idx must contain a valid global expert id in "
             f"[0, {num_experts}) for every route; negative and "
             "dropped-route sentinel values are not supported"
         )
+
+
+def validate_training_expert_ids(
+    config: ResolvedMoeEpConfig,
+    topk_idx: torch.Tensor,
+) -> None:
+    """Validate global expert IDs for training routes (sync or async device assert)."""
+    _validate_expert_ids(config, topk_idx)
 
 
 def _validate_routes(
@@ -213,14 +231,16 @@ def validate_forward(
     )
     for name, tensor, expected in (
         ("activation", activation, data_path._activation_format),
-        ("fc1_weight", fc1_weight, data_path.operand_format),
-        ("fc2_weight", fc2_weight, data_path.operand_format),
+        ("fc1_weight", fc1_weight, data_path.operand_format._weight_format),
+        ("fc2_weight", fc2_weight, data_path.operand_format._weight_format),
     ):
-        if isinstance(tensor, BlockScaledTensor) and (tensor.format._is_mxfp8 or not data_path._uses_mxfp8_training_kernel):
+        if isinstance(tensor, BlockScaledTensor) and (tensor.format._is_mxfp8 or tensor.format._is_mxfp4 or not data_path._uses_mxfp8_training_kernel):
             field = "activation_format" if name == "activation" and data_path.activation_format is not None else "operand_format"
             _validate_operand_format(name, tensor.format, expected, field)
-    if layout is MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32 and (not isinstance(fc1_weight, BlockScaledTensor) or not fc1_weight.format._is_mxfp8):
-        raise ValueError("fc1_weight_layout=GATE_UP_INTERLEAVED_32 requires an MXFP8 " "BlockScaledTensor for fc1_weight")
+    if layout is MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32 and (
+        not isinstance(fc1_weight, BlockScaledTensor) or not (fc1_weight.format._is_mxfp8 or fc1_weight.format._is_mxfp4)
+    ):
+        raise ValueError("fc1_weight_layout=GATE_UP_INTERLEAVED_32 requires an MXFP8 or MXFP4 " "BlockScaledTensor for fc1_weight")
     _validate_routes(
         config,
         token_count,
@@ -243,7 +263,7 @@ def validate_forward(
             capturing = torch.cuda.is_current_stream_capturing()
     else:
         capturing = False
-    expert_ids_checked = validate_expert_ids and not capturing
+    expert_ids_checked = validate_expert_ids and (not capturing or config.public_config.validation_mode == "async")
     if expert_ids_checked:
         _validate_expert_ids(config, topk_idx)
     return _ForwardCall(
@@ -265,11 +285,12 @@ def _validate_source_weight(
     operand_format: MoeFormat,
 ) -> None:
     _validate_tensor_representation(name, tensor, shape)
+    expected_weight_format = operand_format._weight_format
     if not isinstance(tensor, BlockScaledTensor):
-        raise TypeError(f"{name} must be an MXFP8 BlockScaledTensor")
-    if not tensor.format._is_mxfp8:
-        raise NotImplementedError(f"{name} must use MXFP8 block scaling, got {tensor.format.value!r}")
-    _validate_operand_format(name, tensor.format, operand_format)
+        raise TypeError(f"{name} must be an {expected_weight_format.value.upper()} BlockScaledTensor")
+    if not (tensor.format._is_mxfp8 or tensor.format._is_mxfp4):
+        raise NotImplementedError(f"{name} must use MXFP8 or MXFP4 block scaling, got {tensor.format.value!r}")
+    _validate_operand_format(name, tensor.format, expected_weight_format)
     if not tensor.data.is_contiguous() or not tensor.scale.is_contiguous():
         raise ValueError(f"{name} data and scale must be contiguous")
 
@@ -342,7 +363,9 @@ def _validate_native_weight(
     if weight.layout_id is not layout_id:
         raise ValueError(f"{name}.layout_id must be {layout_id.value!r}, " f"got {weight.layout_id.value!r}")
     _validate_strided(f"{name}.payload", weight.payload)
+    _reject_neg_or_conj(f"{name}.payload", weight.payload)
     _validate_strided(f"{name}.scale", weight.scale)
+    _reject_neg_or_conj(f"{name}.scale", weight.scale)
     if tuple(weight.payload.shape) != payload_shape:
         raise ValueError(f"{name}.payload shape must be {payload_shape}, " f"got {tuple(weight.payload.shape)}")
     if tuple(weight.payload.stride()) != payload_stride:
@@ -409,27 +432,48 @@ def validate_native_forward_weights(
     hidden = config.public_config.model.hidden_size
     intermediate = config.public_config.model.intermediate_size
     sf_dtype = _require_torch_dtype("float8_e8m0fnu")
-    expected = (
-        (
-            f"{name}.fc1",
-            weights.fc1,
-            MoeEpNativeWeightLayout.FORWARD_FC1_GATE_UP_INTERLEAVED_32_V1,
-            (experts, hidden, 2 * intermediate),
-            (hidden * 2 * intermediate, 1, hidden),
-            _blocked_scale_elements(2 * intermediate, hidden // 32),
-        ),
-        (
-            f"{name}.fc2",
-            weights.fc2,
-            MoeEpNativeWeightLayout.FORWARD_FC2_K_MAJOR_V1,
-            (experts, intermediate, hidden),
-            (intermediate * hidden, 1, intermediate),
-            _blocked_scale_elements(hidden, intermediate // 32),
-        ),
-    )
+    operand_format = config.public_config.data_path.operand_format
+    if operand_format._is_w4a8:
+        expected = (
+            (
+                f"{name}.fc1",
+                weights.fc1,
+                MoeEpNativeWeightLayout.FORWARD_FC1_W4A8_GATE_UP_INTERLEAVED_32_V1,
+                (experts, 2 * intermediate, hidden // 2),
+                (2 * intermediate * (hidden // 2), hidden // 2, 1),
+                _blocked_scale_elements(2 * intermediate, hidden // 32),
+            ),
+            (
+                f"{name}.fc2",
+                weights.fc2,
+                MoeEpNativeWeightLayout.FORWARD_FC2_W4A8_K_MAJOR_V1,
+                (experts, hidden, intermediate // 2),
+                (hidden * (intermediate // 2), intermediate // 2, 1),
+                _blocked_scale_elements(hidden, intermediate // 32),
+            ),
+        )
+    else:
+        expected = (
+            (
+                f"{name}.fc1",
+                weights.fc1,
+                MoeEpNativeWeightLayout.FORWARD_FC1_GATE_UP_INTERLEAVED_32_V1,
+                (experts, hidden, 2 * intermediate),
+                (hidden * 2 * intermediate, 1, hidden),
+                _blocked_scale_elements(2 * intermediate, hidden // 32),
+            ),
+            (
+                f"{name}.fc2",
+                weights.fc2,
+                MoeEpNativeWeightLayout.FORWARD_FC2_K_MAJOR_V1,
+                (experts, intermediate, hidden),
+                (intermediate * hidden, 1, intermediate),
+                _blocked_scale_elements(hidden, intermediate // 32),
+            ),
+        )
     return _validate_native_weight_pair(
         expected,
-        payload_dtype=config.public_config.data_path.operand_format._mxfp8_dtype,
+        payload_dtype=operand_format._weight_payload_dtype,
         scale_dtype=sf_dtype,
         device=device,
     )
@@ -449,27 +493,48 @@ def validate_native_backward_weights(
     hidden = config.public_config.model.hidden_size
     intermediate = config.public_config.model.intermediate_size
     sf_dtype = _require_torch_dtype("float8_e8m0fnu")
-    expected = (
-        (
-            "weights.w2_transpose",
-            weights.w2_transpose,
-            MoeEpNativeWeightLayout.BACKWARD_W2_TRANSPOSE_V1,
-            (experts, hidden, intermediate),
-            (hidden * intermediate, intermediate, 1),
-            _blocked_scale_elements(intermediate, hidden // 32),
-        ),
-        (
-            "weights.w1_transpose",
-            weights.w1_transpose,
-            MoeEpNativeWeightLayout.BACKWARD_W1_TRANSPOSE_GATE_UP_INTERLEAVED_32_V1,
-            (experts, 2 * intermediate, hidden),
-            (2 * intermediate * hidden, hidden, 1),
-            _blocked_scale_elements(hidden, 2 * intermediate // 32),
-        ),
-    )
+    operand_format = config.public_config.data_path.operand_format
+    if operand_format._is_w4a8:
+        expected = (
+            (
+                "weights.w2_transpose",
+                weights.w2_transpose,
+                MoeEpNativeWeightLayout.BACKWARD_W2_W4A8_DGRAD_NK_ROW_MAJOR_V1,
+                (experts, intermediate, hidden // 2),
+                (intermediate * (hidden // 2), hidden // 2, 1),
+                _blocked_scale_elements(intermediate, hidden // 32),
+            ),
+            (
+                "weights.w1_transpose",
+                weights.w1_transpose,
+                MoeEpNativeWeightLayout.BACKWARD_W1_W4A8_DGRAD_GATE_UP_INTERLEAVED_32_NK_ROW_MAJOR_V1,
+                (experts, hidden, intermediate),
+                (hidden * intermediate, intermediate, 1),
+                _blocked_scale_elements(hidden, 2 * intermediate // 32),
+            ),
+        )
+    else:
+        expected = (
+            (
+                "weights.w2_transpose",
+                weights.w2_transpose,
+                MoeEpNativeWeightLayout.BACKWARD_W2_TRANSPOSE_V1,
+                (experts, hidden, intermediate),
+                (hidden * intermediate, intermediate, 1),
+                _blocked_scale_elements(intermediate, hidden // 32),
+            ),
+            (
+                "weights.w1_transpose",
+                weights.w1_transpose,
+                MoeEpNativeWeightLayout.BACKWARD_W1_TRANSPOSE_GATE_UP_INTERLEAVED_32_V1,
+                (experts, 2 * intermediate, hidden),
+                (2 * intermediate * hidden, hidden, 1),
+                _blocked_scale_elements(hidden, 2 * intermediate // 32),
+            ),
+        )
     return _validate_native_weight_pair(
         expected,
-        payload_dtype=config.public_config.data_path.operand_format._mxfp8_dtype,
+        payload_dtype=operand_format._weight_payload_dtype,
         scale_dtype=sf_dtype,
         device=device,
     )
@@ -496,6 +561,7 @@ def _validate_discrete_weight(
         ("scale_ptrs", weight.scale_ptrs),
     ):
         _validate_strided(f"{name}.{field_name}", table)
+        _reject_neg_or_conj(f"{name}.{field_name}", table)
         if tuple(table.shape) != (experts,):
             raise ValueError(f"{name}.{field_name} shape must be ({experts},), " f"got {tuple(table.shape)}")
         if table.dtype is not torch.int64:
@@ -530,21 +596,28 @@ def validate_native_discrete_forward_weights(
         raise TypeError("weights must be a MoeEpNativeDiscreteForwardWeights, " f"got {type(weights).__name__}")
     if config.public_config.data_path.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32:
         raise ValueError("native training weights require " "fc1_weight_layout=GATE_UP_INTERLEAVED_32")
+    operand_format = config.public_config.data_path.operand_format
+    fc1_layout = (
+        MoeEpNativeWeightLayout.FORWARD_FC1_W4A8_GATE_UP_INTERLEAVED_32_V1
+        if operand_format._is_w4a8
+        else MoeEpNativeWeightLayout.FORWARD_FC1_GATE_UP_INTERLEAVED_32_V1
+    )
+    fc2_layout = MoeEpNativeWeightLayout.FORWARD_FC2_W4A8_K_MAJOR_V1 if operand_format._is_w4a8 else MoeEpNativeWeightLayout.FORWARD_FC2_K_MAJOR_V1
     resolved = _validate_discrete_weight(
         "weights.fc1",
         weights.fc1,
-        layout_id=MoeEpNativeWeightLayout.FORWARD_FC1_GATE_UP_INTERLEAVED_32_V1,
+        layout_id=fc1_layout,
         experts=config.topology.experts_per_rank,
-        operand_format=config.public_config.data_path.operand_format,
+        operand_format=operand_format,
         device=device,
         validate_pointees=validate_pointees,
     )
     return _validate_discrete_weight(
         "weights.fc2",
         weights.fc2,
-        layout_id=MoeEpNativeWeightLayout.FORWARD_FC2_K_MAJOR_V1,
+        layout_id=fc2_layout,
         experts=config.topology.experts_per_rank,
-        operand_format=config.public_config.data_path.operand_format,
+        operand_format=operand_format,
         device=resolved,
         validate_pointees=validate_pointees,
     )
@@ -563,21 +636,30 @@ def validate_native_discrete_backward_weights(
         raise TypeError("weights must be a MoeEpNativeDiscreteBackwardWeights, " f"got {type(weights).__name__}")
     if config.public_config.data_path.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32:
         raise ValueError("native training weights require " "fc1_weight_layout=GATE_UP_INTERLEAVED_32")
+    operand_format = config.public_config.data_path.operand_format
+    w2_layout = (
+        MoeEpNativeWeightLayout.BACKWARD_W2_W4A8_DGRAD_NK_ROW_MAJOR_V1 if operand_format._is_w4a8 else MoeEpNativeWeightLayout.BACKWARD_W2_DGRAD_NK_ROW_MAJOR_V1
+    )
+    w1_layout = (
+        MoeEpNativeWeightLayout.BACKWARD_W1_W4A8_DGRAD_GATE_UP_INTERLEAVED_32_NK_ROW_MAJOR_V1
+        if operand_format._is_w4a8
+        else MoeEpNativeWeightLayout.BACKWARD_W1_DGRAD_GATE_UP_INTERLEAVED_32_NK_ROW_MAJOR_V1
+    )
     resolved = _validate_discrete_weight(
         "weights.w2_transpose",
         weights.w2_transpose,
-        layout_id=MoeEpNativeWeightLayout.BACKWARD_W2_DGRAD_NK_ROW_MAJOR_V1,
+        layout_id=w2_layout,
         experts=config.topology.experts_per_rank,
-        operand_format=config.public_config.data_path.operand_format,
+        operand_format=operand_format,
         device=device,
         validate_pointees=validate_pointees,
     )
     return _validate_discrete_weight(
         "weights.w1_transpose",
         weights.w1_transpose,
-        layout_id=(MoeEpNativeWeightLayout.BACKWARD_W1_DGRAD_GATE_UP_INTERLEAVED_32_NK_ROW_MAJOR_V1),
+        layout_id=w1_layout,
         experts=config.topology.experts_per_rank,
-        operand_format=config.public_config.data_path.operand_format,
+        operand_format=operand_format,
         device=resolved,
         validate_pointees=validate_pointees,
     )
@@ -592,6 +674,7 @@ def validate_training_input(
     *,
     device: torch.device,
     validate_expert_ids: bool = True,
+    defer_async_expert_ids: bool = False,
 ) -> int:
     logical_shape = _logical_shape(value)
     hidden_size = config.public_config.model.hidden_size
@@ -601,7 +684,7 @@ def validate_training_input(
     if isinstance(value, BlockScaledTensor):
         if not value.format._is_mxfp8:
             raise NotImplementedError(f"{name} only supports MXFP8 block scaling")
-        _validate_operand_format(name, value.format, config.public_config.data_path.operand_format)
+        _validate_operand_format(name, value.format, config.public_config.data_path.operand_format._activation_format)
         if not value.data.is_contiguous():
             raise ValueError(f"{name} MXFP8 data must be contiguous")
         if not _is_training_mxfp8_scale_layout(value.scale):
@@ -611,17 +694,12 @@ def validate_training_input(
     elif not value.is_contiguous():
         raise ValueError(f"{name} must be contiguous")
     token_count = logical_shape[0]
-    if device.type == "cuda":
-        with torch.cuda.device(device):
-            capturing = torch.cuda.is_current_stream_capturing()
-    else:
-        capturing = False
     _validate_routes(
         config,
         token_count,
         topk_idx,
         topk_weights,
-        validate_expert_ids=validate_expert_ids and not capturing,
+        validate_expert_ids=False,
     )
     if topk_idx.dtype is not torch.int32 or not topk_idx.is_contiguous():
         raise TypeError("training topk_idx must be contiguous torch.int32")
@@ -636,6 +714,19 @@ def validate_training_input(
         tensor_device = _tensor_device(tensor)
         if tensor_device != device:
             raise ValueError(f"{tensor_name} must be on {device}, got {tensor_device}")
+    is_async = config.public_config.validation_mode == "async"
+    if validate_expert_ids:
+        if is_async:
+            if not defer_async_expert_ids:
+                _validate_expert_ids(config, topk_idx)
+        else:
+            if device.type == "cuda":
+                with torch.cuda.device(device):
+                    capturing = torch.cuda.is_current_stream_capturing()
+            else:
+                capturing = False
+            if not capturing:
+                _validate_expert_ids(config, topk_idx)
     return token_count
 
 
@@ -672,9 +763,8 @@ def _validate_named_buffers(
         qualified_name = f"{prefix}.{name}"
         if not isinstance(tensor, torch.Tensor):
             raise TypeError(f"{qualified_name} must be a torch.Tensor")
-        # The raw storage bound to the kernel cannot represent a logical sign bit.
-        if tensor.is_neg():
-            raise ValueError(f"{qualified_name} must not be a negative view")
+        # The raw storage bound to the kernel cannot represent a logical sign or conjugate flag.
+        _reject_neg_or_conj(qualified_name, tensor)
         shape, stride, dtype, alignment = requirement
         if tuple(tensor.shape) != tuple(shape):
             raise ValueError(f"{qualified_name} shape must be {tuple(shape)}, got {tuple(tensor.shape)}")
@@ -894,6 +984,7 @@ def validate_training_wgrad_outputs(
         tensor = getattr(out, name)
         if not isinstance(tensor, torch.Tensor):
             raise TypeError(f"out.{name} must be a torch.Tensor")
+        _reject_neg_or_conj(f"out.{name}", tensor)
         if tensor.dtype not in _WGRAD_OUTPUT_DTYPES:
             raise ValueError(f"out.{name} dtype must be one of {_WGRAD_OUTPUT_DTYPES}, got {tensor.dtype}")
         if tensor.device != device:
@@ -924,6 +1015,7 @@ def validate_training_discrete_wgrad_outputs(
         if not isinstance(table, torch.Tensor):
             raise TypeError(f"out.{name} must be a torch.Tensor")
         _validate_strided(f"out.{name}", table)
+        _reject_neg_or_conj(f"out.{name}", table)
         if tuple(table.shape) != (experts,):
             raise ValueError(f"out.{name} shape must be ({experts},), got {tuple(table.shape)}")
         if table.dtype is not torch.int64:

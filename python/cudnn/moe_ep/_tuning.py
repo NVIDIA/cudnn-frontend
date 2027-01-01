@@ -47,6 +47,7 @@ _DGRAD_OPTIMIZATIONS = frozenset(
     {
         "baseline",
         "rolling",
+        "rank_dedup",
         "ds3_ep4_pattern",
         "sm_specialized",
     }
@@ -89,17 +90,13 @@ class MoeEpTuningConfig:
 
     ``dgrad_optimization`` applies only to training backward. ``baseline``
     preserves the default grouped schedule, ``rolling`` selects the upstream
-    phase-interleaved schedule, and ``ds3_ep4_pattern`` additionally enables
-    rank input deduplication and asynchronous token-in flags. It is the preset
-    originally qualified on DS3 EP4. The DS3 profile owns its preset fields and
-    canonicalizes ``epi_flag_batch`` to ``(4, 2)``. On Rubin SM107, ``rolling``
-    and ``ds3_ep4_pattern`` carry upstream's tuned defaults (M16 traversal and
-    scaled FP8 conversion) and require compiling for ``sm_107a``, which is the
-    default when ``CUTE_DSL_ARCH`` is unset; ``ds3_ep4_pattern`` is also
-    supported on additional topology and shape combinations. On Blackwell
-    SM100 both keep the portable FP8 conversion, ``rolling`` keeps M1
-    traversal, and ``ds3_ep4_pattern`` is qualified only for the DS3 EP4
-    workload; other workloads are declined when training is prepared.
+    phase-interleaved schedule, and ``rank_dedup`` additionally enables
+    rank input deduplication and asynchronous token-in flags. Its legacy
+    spelling ``ds3_ep4_pattern`` selects the same kernel. Both require full
+    receive capacity and representable route metadata for the supplied group.
+    On Rubin SM107, both optimized schedules use M16 traversal and scaled
+    FP8 conversion and require compiling for ``sm_107a``. On Blackwell SM100
+    and SM103 both keep portable FP8 conversion and rolling uses M1 traversal.
 
     Rubin training backward also offers ``sm_specialized``. It requires a
     full receive pool and an external combine, selected by prepare_training.
@@ -109,11 +106,11 @@ class MoeEpTuningConfig:
 
     On Rubin, training backward also accepts ``token_back_mode="standalone_warps"``.
     ``input_dedup_mode`` selects how backward dispatch fetches inputs. ``None``
-    uses the profile default: ``"rank"`` for DS3 and ``"off"`` otherwise.
-    DS3 requires rank deduplication. Explicit rank deduplication with other
+    uses ``"rank"`` for ``rank_dedup`` and ``"off"`` otherwise.
+    Explicit rank deduplication with other
     backward profiles is supported on Rubin and requires a full receive pool.
 
-    On every architecture, ``rolling`` and ``ds3_ep4_pattern`` require
+    On every architecture, ``rolling`` and ``rank_dedup`` require
     ``intermediate_size <= 3840``: their dFC2 ready mask holds at most 30 bits,
     two per 256-column intermediate tile. Training preparation raises
     ``ValueError`` for a larger intermediate size; use ``baseline`` instead.
@@ -127,10 +124,12 @@ class MoeEpTuningConfig:
     them through shared memory as bulk stores, with a kernel-chosen depth
     (``auto``) or an explicit depth of 1, 2, 4 or 8 stages. ``mixed_cga``
     launches preferred (4, 1, 1) clusters and fills the remaining SMs with
-    fallback (2, 1, 1) clusters; it requires exclusive use of the GPU. The
-    Blackwell SM100 training forward kernel has neither the interleaved
-    schedule nor mixed-CGA launches: ``scheduling='phase_interleave'`` and
-    ``mixed_cga=True`` are declined there when training is prepared.
+    fallback (2, 1, 1) clusters; it requires exclusive use of the GPU. On
+    Blackwell SM100/SM103, ``scheduling='phase_interleave'`` is supported with
+    ``token_back_mode='epi_warps'`` (enabling the rolling interleaved forward
+    schedule, direct FC1/preact stores, warpgroup register rebalancing, and
+    rank input deduplication when the receive pool is uncapped), while
+    ``mixed_cga=True`` is declined when prepared.
 
     ``shared_expert_token_back_warps`` selects 2, 4 or 8 token-back warps
     per communication CTA in Rubin Shared Expert forward with MXFP8 E4M3
@@ -145,6 +144,7 @@ class MoeEpTuningConfig:
     dgrad_optimization: Literal[
         "baseline",
         "rolling",
+        "rank_dedup",
         "ds3_ep4_pattern",
         "sm_specialized",
     ] = "baseline"
@@ -196,25 +196,30 @@ class MoeEpTuningConfig:
                 raise ValueError("sm_specialized requires the default token_back_mode='epi_warps'")
             if self.token_in_flag_batch != 1 or self.epi_flag_batch != (1, 1):
                 raise ValueError("sm_specialized requires token_in_flag_batch=1 and epi_flag_batch=(1, 1)")
-        if self.dgrad_optimization != "ds3_ep4_pattern":
+        if self._kernel_dgrad_optimization != "ds3_ep4_pattern":
             return
         if self.input_dedup_mode == "off":
-            raise ValueError("dgrad_optimization='ds3_ep4_pattern' requires input_dedup_mode='rank'")
+            raise ValueError(f"dgrad_optimization={self.dgrad_optimization!r} requires input_dedup_mode='rank'")
         if self.token_back_mode != "epi_warps":
-            raise ValueError("dgrad_optimization='ds3_ep4_pattern' requires " "token_back_mode='epi_warps'")
+            raise ValueError(f"dgrad_optimization={self.dgrad_optimization!r} requires token_back_mode='epi_warps'")
         if self.epi_flag_batch not in ((1, 1), (4, 2)):
-            raise ValueError("dgrad_optimization='ds3_ep4_pattern' requires " "epi_flag_batch=(1, 1) or (4, 2)")
+            raise ValueError(f"dgrad_optimization={self.dgrad_optimization!r} requires epi_flag_batch=(1, 1) or (4, 2)")
         if self.token_in_flag_batch != 1:
-            raise ValueError("dgrad_optimization='ds3_ep4_pattern' requires " "token_in_flag_batch=1")
+            raise ValueError(f"dgrad_optimization={self.dgrad_optimization!r} requires token_in_flag_batch=1")
         if self.group_hint is not None:
-            raise ValueError("dgrad_optimization='ds3_ep4_pattern' requires group_hint=None")
+            raise ValueError(f"dgrad_optimization={self.dgrad_optimization!r} requires group_hint=None")
         object.__setattr__(self, "epi_flag_batch", (4, 2))
+
+    @property
+    def _kernel_dgrad_optimization(self) -> Literal["baseline", "rolling", "ds3_ep4_pattern"]:
+        """Keep the original internal preset name for cache and autotune compatibility."""
+        return "ds3_ep4_pattern" if self.dgrad_optimization == "rank_dedup" else self.dgrad_optimization
 
     @property
     def _effective_input_dedup_mode(self) -> InputDedupMode:
         if self.input_dedup_mode is not None:
             return self.input_dedup_mode
-        return "rank" if self.dgrad_optimization == "ds3_ep4_pattern" else "off"
+        return "rank" if self._kernel_dgrad_optimization == "ds3_ep4_pattern" else "off"
 
 
 @dataclass(frozen=True)
