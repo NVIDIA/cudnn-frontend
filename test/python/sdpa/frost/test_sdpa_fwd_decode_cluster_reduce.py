@@ -1103,6 +1103,21 @@ def test_fp8_body64_rule_takes_one_wave_of_clusters(cc, sm):
         assert not heur.fused_selected(fp8_facts(b=1, cc=cc, device_sm_count=sm, s_q=5, amax_o_t=object()), k, name)
 
 
+@pytest.mark.parametrize("cc, sm", [((10, 0), 148), ((10, 0), 152), ((10, 3), 152), ((10, 7), 212)])
+def test_fp8_d64_rule_takes_one_wave_of_two_cta_clusters(cc, sm):
+    """The D64 flavor (eight live columns of a G = 8 unit here) reduces in the launch up to the part's co-resident clusters of
+    its split built for two CTAs per SM, and keeps the two launches one unit past them or with an FP8 O."""
+    name = fp8_swap_ab.NAME if cc != (10, 7) else FP8_SWAP_AB_SM107
+    for split in (2, 4, 8, 16):
+        k = _fp8_request(split_kv=split, cluster_reduce=None)
+        units = heur.resident_clusters(fp8_facts(cc=cc, device_sm_count=sm, d_qk=64, d_v=64), split, 2)
+        assert 0 < units * split <= 2 * sm, (cc, sm, split, units)
+        sel = [heur.fused_selected(fp8_facts(b=b, cc=cc, device_sm_count=sm, d_qk=64, d_v=64), k, name) for b in (1, units, units + 1)]
+        assert sel == [True, True, False], (cc, sm, split, units)
+        fp8_o = fp8_facts(b=1, cc=cc, device_sm_count=sm, d_qk=64, d_v=64, dtype_o=cudnn.data_type.FP8_E4M3)
+        assert not heur.fused_selected(fp8_o, k, name)
+
+
 # --- cc 10.3 (GB300, 152 SMs): the in-launch reduce on both D128 half tiles -------------------------------------------
 
 

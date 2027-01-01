@@ -1060,10 +1060,11 @@ FP8_CELLS = {
     "d256-q4-h8x1-s16-page16-tile32": dict(d=256, s_q=4, heads=(8, 1), split=16, page=16, tile_m=32, declared=4096, lens=(4096, 2048, 1, 0)),
     "d256-dv224-q2-h8x1-s8-page16": dict(d=256, d_v=224, s_q=2, heads=(8, 1), split=8, page=16, lens=(2048, 777, 1, 0)),
     "d256-e5m2-f16-q1-h8x1-s2-page64": dict(d=256, fp8=torch.float8_e5m2, dtype=torch.float16, heads=(8, 1), split=2, page=64, lens=(2048, 129)),
-    # The D64 flavor on the D128 physical tile (contract.d64_columns): eight live columns of a G = 8 group, paged and dense; 24
-    # rows of a G = 8 group on the 32-column unit over eight chunks (token units of eight live columns on cc 10.7); E5M2 at 16
-    # rows over sixteen chunks.
+    # The D64 flavor on the D128 physical tile (contract.d64_columns): eight live columns of a G = 8 group, paged and dense, and
+    # at five chunks, whose fifth rank owns no V column of the 64 and only sends; 24 rows of a G = 8 group on the 32-column unit
+    # over eight chunks (token units of eight live columns on cc 10.7); E5M2 at 16 rows over sixteen chunks.
     "d64-q1-h8x1-s4-page16": dict(d=64, heads=(8, 1), split=4, page=16, lens=(2048, 1010, 1, 0)),
+    "d64-q1-h8x1-s5-page16": dict(d=64, heads=(8, 1), split=5, page=16, lens=(2048, 1010, 641, 1, 0)),
     "d64-q1-h16x2-s8-dense": dict(d=64, heads=(16, 2), split=8, page=0, kv_lens=False, q_lens_present=False, lens=(2048, 2048)),
     "d64-q3-h8x1-s8-page16-tile32": dict(d=64, s_q=3, heads=(8, 1), split=8, page=16, tile_m=32, declared=8192, lens=(8192, 4000, 1, 0, 2047)),
     "d64-e5m2-q2-h8x1-s16-page16": dict(d=64, fp8=torch.float8_e5m2, s_q=2, heads=(8, 1), split=16, page=16, declared=4096, lens=(4096, 2048, 1, 0)),
