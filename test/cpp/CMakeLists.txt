@@ -41,6 +41,7 @@ add_executable(
     kernel_cache.cpp
     plan_selection.cpp
     legacy_slice.cpp
+    conv_int32.cpp
     cuda_graph_lifetime.cpp
     shared_memory_limit.cpp
     disable_cooperative.cpp

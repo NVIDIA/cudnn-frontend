@@ -365,7 +365,7 @@ def test_leaky_relu_backward(cudnn_handle):
 
 
 @cudnn.jit(heur_modes=[cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-def create_conv_int8_graph(handle, X_gpu, W_gpu, padding, stride, dilation):
+def create_conv_int8_graph(handle, X_gpu, W_gpu, padding, stride, dilation, with_identity):
     with cudnn.graph(
         handle,
         io_data_type=cudnn.data_type.INT8,
@@ -375,8 +375,9 @@ def create_conv_int8_graph(handle, X_gpu, W_gpu, padding, stride, dilation):
         X = g.tensor_like(X_gpu)
         W = g.tensor_like(W_gpu)
 
-        conv_output = g.conv_fprop(image=X, weight=W, padding=padding, stride=stride, dilation=dilation)
-        Y = g.identity(name="identity", input=conv_output)
+        Y = g.conv_fprop(image=X, weight=W, padding=padding, stride=stride, dilation=dilation)
+        if with_identity:
+            Y = g.identity(name="identity", input=Y)
         Y.set_output(True).set_data_type(cudnn.data_type.INT32)
 
         return g, [X, W, Y]
@@ -387,38 +388,36 @@ def create_conv_int8_graph(handle, X_gpu, W_gpu, padding, stride, dilation):
     reason="requires cudnn 8.6.0 or higher",
 )
 @pytest.mark.L0
+@pytest.mark.parametrize("with_identity", [False, True], ids=["conv", "conv_identity"])
+@pytest.mark.parametrize("spatial", [(32, 32), (5, 16, 16)], ids=["2d", "3d"])
+@pytest.mark.parametrize("groups", [1, 64], ids=["dense", "depthwise"])
 @torch_fork_set_rng(seed=0)
-def test_conv_int8(cudnn_handle):
-    N, C, H, W = 2, 64, 32, 32
-    K, R, S = 4, 3, 3
-    padding = [1, 1]
-    stride = [1, 1]
-    dilation = [1, 1]
+def test_conv_int8(cudnn_handle, groups, spatial, with_identity):
+    if groups > 1 and with_identity:
+        pytest.skip("cuDNN offers no plan for a depthwise int8 convolution followed by an operation")
 
-    compare_output = True
+    N, C, K = 2, 64, 64
+    ndim = len(spatial)
+    padding, stride, dilation = [1] * ndim, [1] * ndim, [1] * ndim
+    memory_format = torch.channels_last if ndim == 2 else torch.channels_last_3d
+    conv = torch.nn.functional.conv2d if ndim == 2 else torch.nn.functional.conv3d
 
-    # Reference code
-    X_gpu = torch.randint(-127, 128, (N, C, H, W), device="cuda", dtype=torch.int8).to(memory_format=torch.channels_last)
-    W_gpu = torch.randint(-127, 128, (K, C, R, S), device="cuda", dtype=torch.int8).to(memory_format=torch.channels_last)
+    X_gpu = torch.randint(-127, 128, (N, C, *spatial), device="cuda", dtype=torch.int8).to(memory_format=memory_format)
+    W_gpu = torch.randint(-127, 128, (K, C // groups, *[3] * ndim), device="cuda", dtype=torch.int8).to(memory_format=memory_format)
 
-    try:
-        Y_expected = torch.nn.functional.conv2d(X_gpu, W_gpu, padding=padding, stride=stride, dilation=dilation).to("cuda").to(torch.int32)
-    except:
-        print("Torch does not support int8 convolution. Disabling comparison of output tensor")
-        compare_output = False
+    # Every partial sum is an integer far below 2**53, so the fp64 reference is exact.
+    Y_expected = conv(X_gpu.double(), W_gpu.double(), padding=padding, stride=stride, dilation=dilation, groups=groups).to(torch.int32)
 
     stream = torch.cuda.current_stream().cuda_stream
     cudnn.set_stream(handle=cudnn_handle, stream=stream)
 
-    g, uids = create_conv_int8_graph(cudnn_handle, X_gpu, W_gpu, padding, stride, dilation)
+    g, uids = create_conv_int8_graph(cudnn_handle, X_gpu, W_gpu, padding, stride, dilation, with_identity)
     X_uid, W_uid, Y_uid = uids
 
-    Y_actual = torch.randint(0, 127, X_gpu.size(), device="cuda", dtype=torch.int32).to(memory_format=torch.channels_last)
+    Y_actual = torch.zeros_like(Y_expected, memory_format=memory_format)
     workspace = torch.empty(g.get_workspace_size(), device="cuda", dtype=torch.uint8)
 
     g.execute({X_uid: X_gpu, W_uid: W_gpu, Y_uid: Y_actual}, workspace, handle=cudnn_handle)
 
     torch.cuda.synchronize()
-
-    if compare_output:
-        torch.testing.assert_close(Y_expected, Y_actual, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(Y_actual, Y_expected, atol=0, rtol=0)

@@ -105,6 +105,23 @@ class ConvolutionNode : public NodeCRTP<ConvolutionNode> {
         managed_backend_descriptor_t& raw_operations,
         std::unordered_map<int64_t, std::shared_ptr<cudnn_frontend::Tensor>>& tensors) const override final {
         CUDNN_FRONTEND_UNUSED(raw_operations);
+        return create_operation(uids_involved_in_operations, operations, tensors, false);
+    }
+
+    // The convolution computes in INT32 and its result is an INT32 tensor that is not virtual.
+    bool
+    writes_int32() const {
+        auto const Y = attributes.outputs.find(Conv_fprop_attributes::output_names::Y);
+        return attributes.compute_data_type == DataType_t::INT32 && Y != attributes.outputs.end() && Y->second &&
+               Y->second->get_data_type() == DataType_t::INT32 && !Y->second->get_is_virtual();
+    }
+
+    // int32_scalars passes alpha and beta as INT32, see Graph::lower_lone_int32_convolution_().
+    error_t
+    create_operation(std::unordered_set<Tensor_attributes::uid_t>& uids_involved_in_operations,
+                     std::vector<std::shared_ptr<cudnn_frontend::Operation>>& operations,
+                     std::unordered_map<int64_t, std::shared_ptr<cudnn_frontend::Tensor>>& tensors,
+                     bool const int32_scalars) const {
         CUDNN_FE_LOG_LABEL("INFO: Building ConvolutionNode operations " << attributes.name << " ");
 
         // Create convolution descriptor by directly calling cuDNN backend API
@@ -223,13 +240,20 @@ class ConvolutionNode : public NodeCRTP<ConvolutionNode> {
                                                        &conv_desc_ptr));
 
         bool const is_double                        = (attributes.compute_data_type == DataType_t::DOUBLE);
-        cudnnBackendAttributeType_t const attr_type = is_double ? CUDNN_TYPE_DOUBLE : CUDNN_TYPE_FLOAT;
+        cudnnBackendAttributeType_t const attr_type = int32_scalars ? CUDNN_TYPE_INT32
+                                                      : is_double   ? CUDNN_TYPE_DOUBLE
+                                                                    : CUDNN_TYPE_FLOAT;
 
+        int32_t const alpha_i = 1, beta_i = 0;
         double const alpha_d = 1.0, beta_d = 0.0;
         float const alpha_f = 1.0f, beta_f = 0.0f;
 
         void const* alpha = is_double ? static_cast<void const*>(&alpha_d) : static_cast<void const*>(&alpha_f);
         void const* beta  = is_double ? static_cast<void const*>(&beta_d) : static_cast<void const*>(&beta_f);
+        if (int32_scalars) {
+            alpha = &alpha_i;
+            beta  = &beta_i;
+        }
 
         _CUDNN_CHECK_CUDNN_ERROR(detail::set_attribute(
             convolution_operation.get_raw_desc(), CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_ALPHA, attr_type, 1, alpha));
