@@ -111,7 +111,6 @@ from cudnn.sdpa.fwd.config_d128_family import (  # noqa: F401 -- re-exports
     D128_CORRECTION_WARPS as _D128_CORRECTION_WARPS,
     D128_OTHER_WARPS as _D128_OTHER_WARPS,
     D128_SOFTMAX_WG_WARPS as _D128_SOFTMAX_WG_WARPS,
-    D128FamilyArch,
     D128FamilySmallTileFields,
     D128FamilyTmemLayout,
     DEAD_SUBTILE_QUIET_FORMS,
@@ -133,7 +132,6 @@ from cudnn.sdpa.fwd.config_d128_family import (  # noqa: F401 -- re-exports
     bias_block_rows as _bias_block_rows,
     bias_pair_form as _bias_pair_form,
     bias_resident_block_bytes,
-    bias_resident_tiles as _bias_resident_tiles,
     bias_smem_tiles,
     d128_family_tmem_layout as _d128_family_tmem_layout,
     d128_read_tile_arrivers as _d128_read_tile_arrivers,
@@ -153,6 +151,40 @@ from cudnn.sdpa.fwd.config_d128_family import (  # noqa: F401 -- re-exports
     validate_swizzles as _validate_swizzles,
     validate_tile_n as _validate_tile_n_shared,
     validate_warp_layout as _validate_warp_layout,
+)
+from cudnn.sdpa.fwd.kernels.sm107.d256_f16_swap_ab.contract import (  # noqa: F401 -- re-exports
+    _D256_DECODE_WIDE_PACK_MIN,
+    decode_d256_wide_tile_admits,
+)
+from cudnn.sdpa.fwd.kernels.sm107.small_half_policy import (  # noqa: F401 -- re-exports
+    SM107_ARCH,
+    SM107_NARROW_TILE_S_KV_MAX,
+    SM107_ONE_BATCH_ENTRY_STREAMING_D_FLAVORS,
+    SM107_ONE_TILE_FLOOR_MAX_WAVES,
+    SM107_ONE_TILE_N_CHUNK_FLOOR,
+    SM107_PAIR_N_CHUNK_MAX,
+    SM107_PAIR_RING_MULTICAST_D_FLAVORS,
+    SM107_SMALL_D_CGAS,
+    SM107_SMALL_TILE_N_DEFAULT,
+    SM107_SMALL_TILE_N_NARROW,
+    SM107_THREE_WG_B_FLAT_MAX,
+    SM107_THREE_WG_S_KV_MIN,
+    SM107_TILE_NS_BY_D_SHAPE,
+    SMEM_USABLE_BYTES,
+    TMEM_TOTAL_COLS,
+    _SMEM_FIXED_OVERHEAD,
+    _stages_kv_d128,
+    _tile_m_d128,
+    bpe,
+    sm107_bias_auto_cga,
+    sm107_bias_mode_pick,
+    sm107_bias_resident_s_kv_max,
+    sm107_bias_resident_tiles,
+    sm107_bias_ring_stages,
+    sm107_n_chunk_refine,
+    sm107_n_chunk_rule,
+    sm107_softmax_wgs_pick,
+    sm107_tile_n_pick,
 )
 
 __all__ = [
@@ -248,26 +280,10 @@ __all__ = [
 # and the d256/d512 flavors all depend on it.
 SMEM_CAP_BYTES = 327 * 1024
 
-# ...but the CAPACITY is not the budget. The shipped sm107/d128_fp8_multi_q/kernel.py
-# sizes its own guard against 320 KiB ("327 KiB capacity minus reserves"), and
-# the kernels additionally spend ~2 KiB on barriers, the scheduler ring and the
-# TMEM pointer. Validating Q/K/V/O against the raw 327 KiB waves through an
-# allocation that silently overflows: d192 f16 at STAGES_KV=4 sums to exactly
-# 320 KiB of Q/K/V/O, passed a 327 KiB check, and produced an output that was
-# 50 % ZEROS with a numerically EXACT LSE (BMM1 and the softmax are fine; only
-# the clobbered O half is wrong). Check against this, not the capacity.
-SMEM_USABLE_BYTES = 320 * 1024
-_SMEM_FIXED_OVERHEAD = 2 * 1024  # barriers + scheduler + tmem-ptr slack
-
-# TMEM columns.  Rubin raises the Blackwell 512 to 576, which needs
-# `tmem_alloc(..., is_exclusive=True)` (see tile_dsl/tmem.py).
-TMEM_TOTAL_COLS = 576
-
-# The Rubin BUDGET the shared d128-family budgets / validators take as a parameter (config_d128_family): the three numbers above and
-# the exclusive-allocation flag, named "Rubin" in every message exactly as before the lift.
-SM107_ARCH = D128FamilyArch(
-    name="Rubin", smem_usable_bytes=SMEM_USABLE_BYTES, smem_fixed_overhead=_SMEM_FIXED_OVERHEAD, tmem_total_cols=TMEM_TOTAL_COLS, tmem_exclusive_alloc=True
-)
+# ...but the CAPACITY is not the budget: the shipped kernels spend ~2 KiB on barriers/scheduler/tmem-ptr slack and guard
+# against 320 KiB (d192 f16 at STAGES_KV=4 sums to 320 KiB and overflows 327 KiB once barriers are counted).
+# SMEM_USABLE_BYTES, _SMEM_FIXED_OVERHEAD, TMEM_TOTAL_COLS (576, exclusive alloc), and SM107_ARCH live in
+# kernels/sm107/small_half_policy.py and are re-exported above.
 
 _DTYPE_E4M3, _DTYPE_E5M2, _DTYPE_BF16, _DTYPE_FP16 = 0, 1, 2, 3
 # Output-only block-scaled codes (per-tensor FP8 d128 epilogue; see config_sm100):
@@ -416,7 +432,7 @@ SM107_SMALL_D_NATIVE_LEGS = {(32, 32): frozenset(), (64, 64): frozenset({"THD", 
 # 25-50 % of its Q rows at the S = 256-384 crops these tiles exist for.  At TILE_O = 32 a cga2 V operand would be 16 columns
 # = a 32-byte MN-major swizzle atom, which no shipped kernel runs -- declined until measured (a cga2 request at D <= 32 lands
 # on the 64-wide tile, the smallest covering one validated at that width).
-SM107_SMALL_D_CGAS = {(32, 32): frozenset({1}), (64, 64): frozenset({1, 2})}
+# SM107_SMALL_D_CGAS lives in kernels/sm107/small_half_policy.py and is re-exported above.
 
 
 def supports_native_d192_multi_q(d_shape, *, device_cc, fp8, paged, thd, pack_gqa, cga=None, split_kv=1):
@@ -570,12 +586,12 @@ def sm107_f16_tile_width(d_qk: int, d_v: int, *, leg: Optional[str] = None, cga:
 #
 # The bias / kv_mask / ring / row-max vocabulary (BIAS_MODE_*, BIAS_MODES, BIAS_STREAMED_MODES, BIAS_MCAST_CTAS, BIAS_RING_STAGES,
 # KV_MASK_*, BIAS_MAX_*, KV_MASK_ADDITIVE_GRANULE_ELEMS) is defined ONCE in config_d128_family (its docstrings carry the forms) and
-# re-exported above; the Rubin-MEASURED picks that read it stay in this module.
+# re-exported above; the Rubin-MEASURED picks that read it live in this module or kernels/sm107/small_half_policy.py (re-exported above).
 # The KV tile width (TemplateParams.tile_n) each native flavor of the sm107 f16/bf16 row renders: the small tiles take 64 or 128
 # (the one-chunk arm the softmax body carries, validated and trace-compiled at both), the d128 / d192 / d256 / d512 renderings keep
 # 128; 256 is refused by _validate_tile_n at two sub-tiles (2 x 256 S columns + the O slots + STATS exceed the 576-column TMEM).
 # The engine row's per-shape knob domain (Capabilities.tile_ns_by_d_shape) and the adapter's check_support read this ONE constant.
-SM107_TILE_NS_BY_D_SHAPE = (((32, 32), frozenset({64, 128})), ((64, 64), frozenset({64, 128})))
+# SM107_TILE_NS_BY_D_SHAPE lives in kernels/sm107/small_half_policy.py and is re-exported above.
 # Per-tensor D64 uses the scalar FP8 P path; its MMA and row-sum tiles also render N64.
 SM107_FP8_TILE_NS_BY_D_SHAPE = (((64, 64), frozenset({64, 128})),)
 # The KV tile width an fp32 ADDITIVE kv_mask vector TOGETHER WITH a bias is served at on the small tiles: 64, and only 64.  The
@@ -598,9 +614,8 @@ SM107_FP32_VECTOR_WITH_BIAS_TILE_N = 64
 # kv_mask-only padded body a wash or a loss (except one kv tile), the d64 padded plain body above 256 -4 %.
 # Read by the heuristics' pick, the engine row's form evaluation and the adapter's default (one arithmetic, rule 8b'); a
 # REQUESTED width is honoured or declined by the row / the adapter, never degraded.
-SM107_SMALL_TILE_N_DEFAULT, SM107_SMALL_TILE_N_NARROW = 128, 64
-# the d64 bias-only graph and the d64 padded body take the narrow tile up to this S_kv (one or two 128-wide kv tiles)
-SM107_NARROW_TILE_S_KV_MAX = 256
+# SM107_SMALL_TILE_N_DEFAULT, SM107_SMALL_TILE_N_NARROW, and SM107_NARROW_TILE_S_KV_MAX live in
+# kernels/sm107/small_half_policy.py and are re-exported above.
 # How many of a kv step's 64-column bias chunks the softmax lanes pre-load BEFORE the bmm1_done wait (the kernel's
 # BIAS_PRELOAD_CHUNKS), per RENDERING, keyed on the KV tile width -- the sign of the pre-load is a property of the rendering, not of
 # the kernel (MEASURED, bf16 D 32 / 64, a 212-SM cc 10.7 node at the 2376 MHz lock, 100 x 3 graph-replay rounds: a base / 0 / base
@@ -823,46 +838,7 @@ def sm107_dead_subtile_quiet_pick(
 #   (64, 1024, 4, 'plain', True) -> (128, 1, 0, 0, 0) | plain with per-batch KV lengths 0.75 S (TILE_N 64 -17.7 %) | +0.0 % | replay
 
 
-def sm107_tile_n_pick(d_flavor: int, s_kv: int, *, has_bias: bool, has_kv_mask: bool, padded: bool = False, request: Optional[int] = None, domain=None) -> int:
-    """The ``TemplateParams.tile_n`` a knob-less plan on the Rubin 32- / 64-wide tiles gets (the table above): ``request`` when the
-    caller made one (the ``TILE_N`` knob / the adapter's ``tile_n=``: honoured or declined by the row / adapter, never degraded);
-    else :data:`SM107_SMALL_TILE_N_NARROW` for (a) a bias TOGETHER WITH a mask -- a kv_mask of any form (the fp32 vector's only served
-    width, :data:`SM107_FP32_VECTOR_WITH_BIAS_TILE_N`, agrees) or the kernel's padding-mask arm (per-batch KV lengths, or
-    ``s_kv % 128 != 0``: with per-batch lengths of 0.75 S +11..+73 % over the pre-table pick at S 256 / 512 / 1024 / 2048, both D, B 1 / 4 --
-    13 of 13 cells with the table's form measured, the d32 B 1 S 2048 cell through the one-batch-entry ring at 64 (+14 %); +17..+38 % on the
-    ragged leg) -- the combined body is the one over the instruction-cache cliff; (b) a bias alone at one 128-wide kv tile (the pair n4 / n2: +26 / +24 % at d32 / d64 with 128 rows, +35 /
-    +22 % with 512) and at two tiles on the 64-wide tile (the pair n2 / n8: +24 / +4 %) -- at two tiles on the 32-wide tile the
-    one-batch-entry item's streamed ring at 128 is the measured best (+6 / +9 % with 256 / 1024 rows), so 128 stays there; (c) a kv_mask
-    alone at one 128-wide kv tile (+7..+18 %; a wash or a loss above it); (d) a plain graph whose S_kv ends in the FIRST half of a 128-wide
-    tile (``s_kv % 128`` in 1..64, both D): the half tile skips 64 dead columns the 128-wide tile would mask -- d32 S 300 B 1 / 4 +4.2 /
-    +6.2 % over the 128-wide pre-masked tail; d64 S 300 the half tile's LEGACY tail (the 64-wide default) is 0.8..1.1 % BEHIND the
-    128-wide pre-masked tail -- 48.14 vs 47.63 / 47.74 us, two pairs of one process -- inside the per-S rule, which follows ``s_kv % 128``
-    alone (the half tile WITH the pre-masked tail would tie it at 47.54 us, but at TILE_N 64 that form is within noise with a per-cell
-    sign, d32 -2.2..+1.3 % and d64 -0.7..+3.9 %, and is not the default); where the tail holds MORE than 64 columns the 128-wide tile WITH
-    the pre-masked tail (``padded_tail_form`` 1, the 128-wide default) wins: d32 S 200 / 217 / 450 / 600 +1.8 / +3.9 / +11.5 / +13.7 %,
-    d32 B 4 S 217 +5.4 %, d64 S 200 / 600 +7.1 / +20 % over the half tile (212-SM cc 10.7 perf node, 2376 MHz lock, same process) --
-    before the pre-masked tail the 128-wide padded body was the instruction-cache pathology and the half tile served every d32 S and
-    d64 up to 256; not for per-batch lengths at a tile multiple (128 wins there: the narrow tile is -11..-18 % at S 512 / 1024 and -19 /
-    -20 % at d32 / d64 S 2048 with 0.75 S keys).  The pick sees ``s_kv``, never the lengths: where the LENGTHS end mid-tile (0.75 S at
-    S 256 = 192 keys) the half tile measured +58..+119 % and this rule cannot follow it; else :data:`SM107_SMALL_TILE_N_DEFAULT`.
-    ``domain`` = the flavor's served widths (:data:`SM107_TILE_NS_BY_D_SHAPE`); a flavor without the narrow width keeps the default."""
-    if request is not None:
-        return int(request)
-    dom = (
-        frozenset(domain) if domain is not None else dict(SM107_TILE_NS_BY_D_SHAPE).get((int(d_flavor), int(d_flavor)), frozenset({SM107_SMALL_TILE_N_DEFAULT}))
-    )
-    if SM107_SMALL_TILE_N_NARROW not in dom:
-        return SM107_SMALL_TILE_N_DEFAULT
-    padded_body = bool(padded) or int(s_kv) % SM107_SMALL_TILE_N_DEFAULT != 0  # the kernel's padding-mask arm
-    if has_bias and (has_kv_mask or padded_body):
-        return SM107_SMALL_TILE_N_NARROW
-    if has_bias and (int(s_kv) <= SM107_SMALL_TILE_N_DEFAULT or (int(d_flavor) == 64 and int(s_kv) <= SM107_NARROW_TILE_S_KV_MAX)):
-        return SM107_SMALL_TILE_N_NARROW
-    if has_kv_mask and int(s_kv) <= SM107_SMALL_TILE_N_DEFAULT:
-        return SM107_SMALL_TILE_N_NARROW
-    if padded_body and not has_kv_mask and 0 < int(s_kv) % SM107_SMALL_TILE_N_DEFAULT <= SM107_SMALL_TILE_N_NARROW:
-        return SM107_SMALL_TILE_N_NARROW
-    return SM107_SMALL_TILE_N_DEFAULT
+# sm107_tile_n_pick lives in kernels/sm107/small_half_policy.py and is re-exported above.
 
 
 # The bias block's TMA / lane swizzle: the 128-B atom.  BOTH swizzle jobs force it -- the TMA descriptor writes the
@@ -884,41 +860,8 @@ def sm107_bias_pair_form(bias_batch_extent: int, b_flat: int, cta_mma: int) -> b
     return _bias_pair_form(bias_batch_extent, b_flat, cta_mma)
 
 
-def sm107_bias_resident_tiles(
-    tile_k: int, cta_mma: int, *, dtype_qkv: int = _DTYPE_BF16, tile_n: int = 128, tiles_q: int = 2, tile_m: Optional[int] = None, pair: bool = False
-) -> int:
-    """How many ``tile_n``-column bias tiles (``BIAS_BLOCK_ROWS x tile_n`` elements each) the Rubin carveout holds beside
-    the d128 family's Q / O slabs and K / V rings at ``tile_k = tile_o`` and the flavor's ring depth (``_stages_kv_d128``)
-    -- the SAME budget ``_validate_smem`` enforces (320 KiB usable minus the fixed overhead): ``config_d128_family.bias_resident_tiles``
-    at ``SM107_ARCH``.  0 = no resident block fits.  Derived, never a literal: 3 at the 32-wide tile (cga1), 1 / 2 at the 64-wide one
-    (cga1 / cga2), 0 at d128 on the 256-row item; the PAIR item's 128-row block (``pair=True``) holds twice as many -- 6 at the 32-wide
-    tile, 3 at the 64-wide one (cga1)."""
-    stages = _stages_kv_d128(dtype_qkv, cta_mma, mxfp8=False, tile_k=tile_k)
-    # The Q tile height: the seam's (the TILE_M = 64 lever halves the Q / O slabs AND the block's rows) unless the caller pinned one.
-    tile_m = _tile_m_d128(tile_k) if tile_m is None else int(tile_m)
-    return _bias_resident_tiles(SM107_ARCH, tile_k, cta_mma, stages_kv=stages, tile_m=tile_m, bpe_val=bpe(dtype_qkv), tile_n=tile_n, tiles_q=tiles_q, pair=pair)
-
-
-def sm107_bias_resident_s_kv_max(d_flavor: int, cta_mma: int, *, dtype_qkv: int = _DTYPE_BF16, tile_n: int = 128, pair: bool = False, tiles_q: int = 2) -> int:
-    """The largest S_kv (in whole tiles) whose bias row-block the resident form serves at this width and cga: the work
-    item's KV range is at most ceil(S_kv / tile_n) tiles.  0 = the width serves no bias.  ``pair``: the (n, n+1) item's
-    128-row block (``sm107_bias_pair_form``); ``tiles_q``: the body's Q sub-tiles = softmax warp groups (3 on the third-warp-group
-    arm: one more Q and O slab each, so fewer bias tiles fit).  Read by the engine row's mismatch, the adapter's check_support and
-    the config factory (one arithmetic, rule 8b')."""
-    return sm107_bias_resident_tiles(d_flavor, cta_mma, dtype_qkv=dtype_qkv, tile_n=tile_n, tiles_q=tiles_q, pair=pair) * tile_n
-
-
-def sm107_bias_ring_stages(
-    tile_k: int, cta_mma: int, *, dtype_qkv: int = _DTYPE_BF16, tile_n: int = 128, tiles_q: int = 2, tile_m: Optional[int] = None, pair: bool = False
-) -> int:
-    """The deepest STREAMED bias ring (``BIAS_MODE_STREAMED``) the Rubin carveout holds beside the operands at this width:
-    ``min(max(BIAS_RING_STAGES), spare // tile_bytes)`` in whole ``BIAS_BLOCK_ROWS x tile_n`` tiles, **0 when fewer than
-    ``min(BIAS_RING_STAGES)`` fit** (no ring).  The SAME spare the resident budget reads (one arithmetic, rule 8b').  Derived:
-    3 at the 32-wide tile (both item forms, cga1), 3 at the 64-wide tile's pair item (32 KiB stages), 0 at its one-batch-entry
-    item at cga1 (two 64 KiB stages exceed the 126 KiB spare) and 2 at cga2."""
-    tiles = sm107_bias_resident_tiles(tile_k, cta_mma, dtype_qkv=dtype_qkv, tile_n=tile_n, tiles_q=tiles_q, tile_m=tile_m, pair=pair)
-    stages = min(max(BIAS_RING_STAGES), tiles)
-    return stages if stages >= min(BIAS_RING_STAGES) else 0
+# sm107_bias_resident_tiles, sm107_bias_resident_s_kv_max, and sm107_bias_ring_stages live in
+# kernels/sm107/small_half_policy.py and are re-exported above.
 
 
 # PRIVATE, process-local TEST seams beside ``_N_CHUNK_OVERRIDE_FOR_SWEEPS`` (same rules: ``monkeypatch.setattr`` in a test or a
@@ -967,21 +910,7 @@ def sweep_seam_state() -> Optional[tuple]:
     return None if all(v is None for v in state) else ("sm107_sweep_seams",) + tuple(None if v is None else int(v) for v in state)
 
 
-def _tile_m_d128(tile_k: int) -> int:
-    """The Q tile height of a d128-family rendering: 128 everywhere but the 32- / 64-wide f16/bf16 tiles, where the private seam
-    ``_TILE_M_OVERRIDE_FOR_SWEEPS`` may pin 64 (the TILE_M = 64 lever).  Read by the factory AND the bias budgets so the Q / O slabs,
-    the bias block rows and the resident / ring budgets move together (one arithmetic, rule 8b')."""
-    if tile_k > 64:
-        return 128
-    if _TILE_M_OVERRIDE_FOR_SWEEPS is not None:
-        want = int(_TILE_M_OVERRIDE_FOR_SWEEPS)
-        if want not in SMALL_D_TILE_MS:
-            raise ValueError(
-                f"_TILE_M_OVERRIDE_FOR_SWEEPS={want}: the 32- / 64-wide tiles' Q tile height is validated at {sorted(SMALL_D_TILE_MS)} rows "
-                f"(the warp-lane -> row mapping of the softmax / correction groups and the M = 64 tcgen05.mma datapath layout exist for these two only)"
-            )
-        return want
-    return 128
+# _tile_m_d128 lives in kernels/sm107/small_half_policy.py and is re-exported above.
 
 
 # The row-max FORM seam (same rules): pins ``TemplateParams.bias_max_form`` of a knob-less plan (0 = software, 1 = the hardware upper bound);
@@ -1067,59 +996,8 @@ _SOFTMAX_WGS_OVERRIDE_FOR_SWEEPS: Optional[int] = None
 # pair's own even chunk (n4 / n8) on the 3-WG body -2.5..-28.5 % (one or two DEAD rows recomputed per chunk).  The padded (per-batch KV
 # length) form is unmeasured on three groups and keeps two.  A chunk on the 3-WG body is a multiple of THREE (`rows_per_step`): 6 = the
 # largest multiple of 3 under the pair's cap of 8 (n9 within -0.5..+1.5 % of n6 from S 640, -2.9..-3.8 % at S 512: not a default).
-SM107_THREE_WG_S_KV_MIN = 640
-# ... and up to this many FLATTENED batch rows (the Q tensor's batch): the chunk 6 of the 3-WG body makes 4 / 3 the items of the pair's n8,
-# and at 4096 rows (D 32 S 1024, B 4) the per-item cost outran the body's gain (-2.4 % where B 1 at the same S won +3.3 %); 2560 / 3072 rows
-# (B 4 at S 640 / 768) kept +7.2 / +7.4 % at D 32 and +0.8 % at D 64 S 768, so the bound is the largest measured winning flattened batch.
-# A caller that does not know the flattened batch gets two groups.
-SM107_THREE_WG_B_FLAT_MAX = 3072
-
-
-def sm107_softmax_wgs_pick(
-    request=None,
-    *,
-    d_flavor: Optional[int] = None,
-    s_kv: Optional[int] = None,
-    tile_n: int = 128,
-    pair: bool = False,
-    has_bias: bool = False,
-    has_kv_mask: bool = False,
-    padded: bool = False,
-    cga: int = 1,
-    b_flat: Optional[int] = None,
-    s_slots: int = 1,
-) -> int:
-    """The ``TemplateParams.softmax_wgs`` a plan records: the adapter's ``softmax_wgs=`` request, else the sweep seam
-    ``_SOFTMAX_WGS_OVERRIDE_FOR_SWEEPS``, else the MEASURED rule above -- 3 for a bias + kv_mask graph on the (n, n+1) pair item at TILE_N 64 /
-    cga 1 with dense KV lengths, ``s_kv >= SM107_THREE_WG_S_KV_MIN`` and at most ``SM107_THREE_WG_B_FLAT_MAX`` flattened batch rows (the 32- /
-    64-wide tiles), 2 everywhere else (a caller that does not know the flattened batch gets 2; a two-slot record -- ``s_slots`` 2 -- gets 2,
-    the only group count the double-buffered S is served with).  Validity of a REQUEST --
-    TILE_N 64, the pair item, cga1, the f16/bf16 32- / 64-wide tiles -- is :func:`_validate_softmax_wgs`'s, declined typed by the adapter's
-    ``check_support`` before the factory is reached.  ONE arithmetic for the engine row's budget, the adapter and the sweep (rule 8b')."""
-    if request is not None:
-        return int(request)
-    if _SOFTMAX_WGS_OVERRIDE_FOR_SWEEPS is not None:
-        return int(_SOFTMAX_WGS_OVERRIDE_FOR_SWEEPS)
-    if int(s_slots) == 2:
-        # The double-buffered S (``TemplateParams.s_slots`` 2) is served with TWO softmax warp groups only (its MMA issue order hand-unrolls two
-        # sub-tiles; ``_validate_tile_n``): a measured DEFAULT must never produce an invalid record, so a two-slot plan that requests no group
-        # count takes two groups where the rule below would pick three.  A REQUEST of three (or the seam) passes verbatim and the factory declines it typed.
-        return 2
-    if (
-        pair
-        and int(cga) == 1
-        and int(tile_n) == 64
-        and has_bias
-        and has_kv_mask
-        and not padded
-        and d_flavor in (32, 64)
-        and s_kv is not None
-        and int(s_kv) >= SM107_THREE_WG_S_KV_MIN
-        and b_flat is not None
-        and int(b_flat) <= SM107_THREE_WG_B_FLAT_MAX
-    ):
-        return 3
-    return 2
+# SM107_THREE_WG_S_KV_MIN, SM107_THREE_WG_B_FLAT_MAX, and sm107_softmax_wgs_pick live in
+# kernels/sm107/small_half_policy.py and are re-exported above.
 
 
 # ``_S_SLOTS_OVERRIDE_FOR_SWEEPS`` (same rules as the three seams above) pins the S / P TMEM slot count per softmax sub-tile of the
@@ -1254,55 +1132,8 @@ def sm107_q_in_tmem_pick(
 # ring +8.5 / +9.6 %).  The PAIR item keeps "resident where it fits" (its block IS amortised over the chunk: the 2-stage pair ring is
 # -0.3 / -1.7 % at d32 S 384 / 768, a tie at d64), and so does the 64-wide tile (its one-batch-entry item has no cga1 ring; the cga2
 # resident-vs-ring pick is unmeasured).  Measured at two and three kv tiles; at ONE tile the block stays (a ring has nothing to overlap).
-SM107_ONE_BATCH_ENTRY_STREAMING_D_FLAVORS = frozenset({32})
-
-
-def sm107_bias_mode_pick(
-    d_flavor: int,
-    cta_mma: int,
-    s_kv: int,
-    *,
-    dtype_qkv: int = _DTYPE_BF16,
-    tile_n: int = 128,
-    pair: bool = False,
-    request=None,
-    tiles_q: int = 2,
-    global_lengths: bool = False,
-    natural: bool = False,
-) -> int:
-    """The ``TemplateParams.bias_mode`` a BIAS plan gets at this width: ``BIAS_MODE_RESIDENT`` when the resident block holds
-    ``s_kv`` (:func:`sm107_bias_resident_s_kv_max`) -- except the one-batch-entry item at a width in
-    :data:`SM107_ONE_BATCH_ENTRY_STREAMING_D_FLAVORS` (cga1), which takes ``BIAS_MODE_STREAMED`` whenever its ring fits (the measured
-    pick above) -- else ``BIAS_MODE_STREAMED`` when a ring of >= 2 stages fits (:func:`sm107_bias_ring_stages`), else **0 = no form at
-    this width** (a typed decline).  ``request`` (the adapter's ``bias_mode=`` or the test seam) pins the form and returns 0 when THAT
-    form does not fit here -- honoured or declined, never degraded.  ONE arithmetic for the engine row, the heuristics' width pick and
-    the adapter (rule 8b').  The PAIR item's ring takes its cluster-MULTICAST form (``BIAS_MODE_STREAMED_MULTICAST``) at a width in
-    :data:`SM107_PAIR_RING_MULTICAST_D_FLAVORS` when the caller vouches for the two facts the form needs -- ``global_lengths`` (no
-    per-batch KV / Q lengths; a dense S_kv tail the lowering serves through SYNTHESIZED per-batch lengths, ``engines._synth_kv_padding``,
-    is NOT global either: the adapter sees ``seq_kv_lens_present`` and the row reads the same predicate, so a dense mask-free bias graph
-    whose S_kv is not a KV-tile multiple keeps the cga1 ring) and ``natural`` (the NATURAL scheduler pairs the cluster's chunks) -- both
-    False by default, so a caller that cannot vouch gets the cga1 ring as before (the adapter and the engine row pass them)."""
-    want = request if request is not None else _BIAS_MODE_OVERRIDE_FOR_SWEEPS
-    resident_ok = s_kv <= sm107_bias_resident_s_kv_max(d_flavor, cta_mma, dtype_qkv=dtype_qkv, tile_n=tile_n, pair=pair, tiles_q=tiles_q)
-    ring_ok = sm107_bias_ring_stages(d_flavor, cta_mma, dtype_qkv=dtype_qkv, tile_n=tile_n, tiles_q=tiles_q, pair=pair) > 0
-    if want is not None:
-        want = int(want)
-        if want == BIAS_MODE_RESIDENT:
-            return BIAS_MODE_RESIDENT if resident_ok else BIAS_MODE_NONE
-        if want == BIAS_MODE_STREAMED:
-            return BIAS_MODE_STREAMED if ring_ok else BIAS_MODE_NONE
-        if want == BIAS_MODE_STREAMED_MULTICAST:
-            # The multicast ring is the PAIR item's ring at cga1 (two independent CTAs sharing one bias tile sequence): the same
-            # SMEM ring must fit, the item must be the pair (the one-batch-entry item's two CTAs would read different bias rows).
-            return BIAS_MODE_STREAMED_MULTICAST if (ring_ok and pair and int(cta_mma) == 1) else BIAS_MODE_NONE
-        return BIAS_MODE_NONE
-    if ring_ok and not pair and int(cta_mma) == 1 and int(d_flavor) in SM107_ONE_BATCH_ENTRY_STREAMING_D_FLAVORS and int(s_kv) > SM107_SMALL_TILE_N_DEFAULT:
-        return BIAS_MODE_STREAMED  # measured at 2 and 3 kv tiles; one tile keeps the block (nothing to overlap)
-    if resident_ok:
-        return BIAS_MODE_RESIDENT
-    if ring_ok and pair and int(cta_mma) == 1 and int(d_flavor) in SM107_PAIR_RING_MULTICAST_D_FLAVORS and global_lengths and natural:
-        return BIAS_MODE_STREAMED_MULTICAST  # the pair ring's MEASURED default (the record above SM107_PAIR_RING_MULTICAST_D_FLAVORS)
-    return BIAS_MODE_STREAMED if ring_ok else BIAS_MODE_NONE
+# SM107_ONE_BATCH_ENTRY_STREAMING_D_FLAVORS and sm107_bias_mode_pick live in
+# kernels/sm107/small_half_policy.py and are re-exported above.
 
 
 # The PAIR item's streamed ring runs in its cluster-MULTICAST form (bias_mode 3: two chunk-adjacent CTAs of a (1, 1, 2) cluster share
@@ -1317,7 +1148,7 @@ def sm107_bias_mode_pick(
 # the one-batch-entry item (S_q % 256 == 0) keeps its own ring, 5..9 % ahead of every pair form at S 512 / 768 / 1024.  The class is
 # the pair ring under GLOBAL lengths: a dense S_kv tail (S_kv % 128 != 0 with no mask covering it) runs the kernel's padded path with
 # synthesized per-batch lengths and keeps the cga1 ring -- unmeasured for the multicast form (every measured cell was a 128-multiple).
-SM107_PAIR_RING_MULTICAST_D_FLAVORS = frozenset({32})
+# SM107_PAIR_RING_MULTICAST_D_FLAVORS lives in kernels/sm107/small_half_policy.py and is re-exported above.
 
 # The one-batch-entry item's streamed ring runs 2 stages, not the deepest that fits: its 64 KiB stage x 3 buys a lookahead the
 # 2-sub-tile item never uses -- MEASURED +3.6 / +2.0 / +1.5 % at d32 S 512 / 768 / 1024 (B = 1), +3.2 / +2.1 / +1.6 % at B = 4,
@@ -1340,44 +1171,7 @@ def sm107_bias_stages_pick(
     return deepest if pair else min(deepest, SM107_ONE_BATCH_ENTRY_RING_STAGES)
 
 
-def sm107_bias_auto_cga(
-    d_flavor: int, s_kv: int, cgas, *, dtype_qkv: int = _DTYPE_BF16, tile_n: int = 128, pair: bool = False, tiles_q: int = 2
-) -> Optional[int]:
-    """The NARROWEST cga in ``cgas`` whose resident block holds ``s_kv`` (``sm107_bias_resident_s_kv_max``), or ``None``
-    when no width does.  The heuristics' auto pick for a BIAS graph (a kv_mask alone stages no block and keeps the flavor's
-    own width rule), the width the standalone adapter lowers
-    with when none is requested, and the engine row's knob-less eligibility all read it (rule 8b'): a d64 graph at S_kv
-    256 lands on cga2 (two tiles) without a knob, S_kv <= 128 keeps the tuned cga1.  ``pair`` = the graph qualifies for the
-    (n, n+1) item (a batch-broadcast bias on >= 2 rows): the 128-row block is evaluated at cga1 only (the pair runs cga1), the
-    256-row one at every other width.  Second pass (the STREAMED fallback): when no width's resident block holds ``s_kv``, the
-    narrowest width whose ring fits (:func:`sm107_bias_mode_pick` != 0) -- a per-batch bias at the 64-wide tile above S_kv 256
-    lands on cga2 streamed, the pair item stays cga1.  ``None`` when neither form fits anywhere."""
-    for cga in sorted(cgas):
-        if sm107_bias_mode_pick(d_flavor, cga, s_kv, dtype_qkv=dtype_qkv, tile_n=tile_n, pair=pair and cga == 1, tiles_q=tiles_q) == BIAS_MODE_RESIDENT:
-            return cga
-    for cga in sorted(cgas):
-        if sm107_bias_mode_pick(d_flavor, cga, s_kv, dtype_qkv=dtype_qkv, tile_n=tile_n, pair=pair and cga == 1, tiles_q=tiles_q) != BIAS_MODE_NONE:
-            return cga
-    return None
-
-
-def sm107_n_chunk_rule(b_flat: int, h_q: int, s_q: int, sm_count: int, *, tile_m: int = 128, waves: int = 3, rows_per_step: int = 2) -> int:
-    """The default chunk length of the (n, n+1) PAIR item: the largest power of two ``<= h_q * ceil(s_q / tile_m) * b_flat /
-    (waves * sm_count)`` (the ">= 3 waves" reading of the plan's parallelism-vs-amortisation trade), clamped to
-    ``[rows_per_step, b_flat]`` and a MULTIPLE OF ``rows_per_step`` -- EVEN on the pair (2 rows per step: an odd chunk runs a dead
-    sub-tile on its last step), a multiple of three with the third softmax warp group (``softmax_wgs`` 3: a chunk that is not one ends in
-    one or two DEAD rows the body recomputes).  ``sm_count`` 0 / None = 148.  Returns 0 (the one-batch-entry item) when ``b_flat < 2``."""
-    if b_flat < 2:
-        return 0
-    rps = max(1, int(rows_per_step))
-    sms = int(sm_count) if sm_count else 148
-    items = h_q * (-(-s_q // tile_m)) * b_flat
-    n = 1
-    while n * 2 <= items // (waves * sms):
-        n *= 2
-    n = max(rps, min(n, b_flat))
-    n -= n % rps
-    return max(rps, n)
+# sm107_bias_auto_cga and sm107_n_chunk_rule live in kernels/sm107/small_half_policy.py and are re-exported above.
 
 
 # A PRIVATE, process-local TEST seam (None = the rule above; an int pins :func:`sm107_n_chunk_pick`'s result, 0 = the
@@ -1395,7 +1189,7 @@ _N_CHUNK_OVERRIDE_FOR_SWEEPS: Optional[int] = None
 # earlier S = 768 B = 1 miss (16 vs 8, +3.9 %), n64 -> n16 +5.8 % at 3072 rows (n8 unmeasured there); the streamed RING (nothing to
 # amortise over the chunk) n16 / n32 -> n4 / n8 at d64 S_kv 640 / 768 / 896 (+2.4 / +3.8 / +5.5 % for n4, n8 within 1 % of n4, two
 # GPUs), n32 -> n16 +1.0 % at 1024.  n8 itself is the measured best at 512 rows and stays (see sm107_tile_n_pick for the sweep).
-SM107_PAIR_N_CHUNK_MAX = 8
+# SM107_PAIR_N_CHUNK_MAX lives in kernels/sm107/small_half_policy.py and is re-exported above.
 # At ONE 128-wide kv tile the per-item fixed cost (the block fill, the item barriers) dominates and a 4-row chunk amortises it -- as
 # long as the chunking leaves the grid under-filled: n4 beats the clamp-2 pick by +8..+16 % at 128 flattened rows (every D, both
 # widths) while at 512 rows (4.8 waves of 2-row items) n2 wins back by +8 % on the 64-wide tile.  The floor applies while the 2-row
@@ -1410,25 +1204,8 @@ SM107_PAIR_N_CHUNK_MAX = 8
 # the pair n2 beats the n4 pick at 0.75 of the keys live (+3.0 / +3.2 % D 32, +1.7 / +1.5 % D 64; +2.7..+3.9 % with a kv_mask on top)
 # and not at 0.5 (+1.0 / +1.0 % D 32, -0.7 / +0.2 % D 64) or
 # at the full length (-0.9 / -1.6 %) -- the pick sees S_kv, never the lengths, and a single-fraction win is recorded, not folded.
-SM107_ONE_TILE_N_CHUNK_FLOOR, SM107_ONE_TILE_FLOOR_MAX_WAVES = 4, 2
-
-
-def sm107_n_chunk_refine(n: int, b_flat: int, h_q: int, s_q: int, sm_count: int, *, s_kv: int, tile_m: int = 128, rows_per_step: int = 2) -> int:
-    """The knob sweep's corrections to :func:`sm107_n_chunk_rule`'s 3-wave pick for the (n, n+1) pair item (the constants above
-    carry the numbers): the pick is capped at :data:`SM107_PAIR_N_CHUNK_MAX`; at one 128-wide kv tile
-    (``s_kv <= SM107_SMALL_TILE_N_DEFAULT``) it is floored at :data:`SM107_ONE_TILE_N_CHUNK_FLOOR` while the 2-row items fill at most
-    :data:`SM107_ONE_TILE_FLOOR_MAX_WAVES` waves.  The result stays a multiple of ``rows_per_step`` (even on the pair) inside
-    ``[rows_per_step, b_flat]`` (:func:`sm107_n_chunk_rule`'s clamp); with the third softmax warp group (``rows_per_step`` 3) the cap and the
-    floor are rounded DOWN to multiples of three (8 -> 6: n9 measured -2.7..-3.6 % against n6; 4 -> 3)."""
-    rps = max(1, int(rows_per_step))
-    sms = int(sm_count) if sm_count else 148
-    n = min(n, max(rps, SM107_PAIR_N_CHUNK_MAX - SM107_PAIR_N_CHUNK_MAX % rps))
-    items_at_2 = h_q * (-(-s_q // tile_m)) * (-(-b_flat // 2))
-    if s_kv <= SM107_SMALL_TILE_N_DEFAULT and items_at_2 <= SM107_ONE_TILE_FLOOR_MAX_WAVES * sms:
-        n = max(n, max(rps, SM107_ONE_TILE_N_CHUNK_FLOOR - SM107_ONE_TILE_N_CHUNK_FLOOR % rps))
-    n = max(rps, min(n, b_flat))
-    n -= n % rps
-    return max(rps, n)
+# SM107_ONE_TILE_N_CHUNK_FLOOR, SM107_ONE_TILE_FLOOR_MAX_WAVES, and sm107_n_chunk_refine live in
+# kernels/sm107/small_half_policy.py and are re-exported above.
 
 
 def sm107_n_chunk_pick(
@@ -1584,10 +1361,7 @@ def epilogue_gate_layout_declarable(shape_bhsd: tuple, stride_bhsd: tuple, elem_
 # ---------------------------------------------------------------------------
 
 
-def bpe(dtype: int) -> int:
-    """Bytes per STORAGE element. FP8/MXFP8 = 1 (the block-scaled O codes are
-    byte containers too), BF16/FP16 = 2."""
-    return 1 if (dtype <= _DTYPE_E5M2 or dtype in (_DTYPE_O_NVFP4, _DTYPE_O_MXFP8)) else 2
+# bpe lives in kernels/sm107/small_half_policy.py and is re-exported above.
 
 
 def o_pack_div(dtype_o: int) -> int:
@@ -2183,56 +1957,12 @@ _D128_READ_TILE_ARRIVERS = 15
 # the loop state, no bias pre-load (the kernel derives _BIAS_PRELOAD_EFF 0 there).  frost-kernels.md s2.
 
 
-def _stages_kv_d128(dtype_qkv: int, cta_mma: int, *, mxfp8: bool, tile_k: int) -> int:
-    """Rubin d128-family ring depth.
-
-    Per-tensor FP8 at d128/cga2 runs a **9-stage** ring: a Rubin-specific tuning
-    carried by the shipped ``sm107/d128_fp8_multi_q/kernel.py`` (which previously spelled
-    it as a post-hoc ``dataclasses.replace``), and the reason that kernel needs
-    the oversized-SMEM launch mode.
-
-    It is deliberately narrow. At cga1 the per-CTA K/V slabs double and 9 stages
-    need 352 KiB, past the 327 KiB cap; at d192 (``tile_k=192``) the Q/K slabs
-    grow and the tuning was never measured. Both fall back to 4, which is what
-    the kernel bodies were validated with.
-    """
-    if dtype_qkv <= _DTYPE_E5M2:
-        if not mxfp8 and tile_k == 128 and cta_mma == 2:
-            return 9
-        return 4
-    # d192's wider Q/K slabs do not leave room for a 4-deep ring: Q/K/V/O alone
-    # sum to exactly 320 KiB, which overflows the usable carveout once barriers
-    # are counted. Measured on Rubin at n_kv=2: depth 4 -> 50 % of O zeroed,
-    # cos = 0.0015; depth 2 -> cos = 1.000000. d128 at depth 4 sums to 256 KiB
-    # and passes every n_kv, so this is a d192 constraint, not a family one.
-    if tile_k == 192:
-        return 2
-    if tile_k <= 64:
-        # The small head-dim tiles (TILE_K = TILE_O in {32, 64}): a quarter / half of d128's slabs, so a 4-deep ring is
-        # 96 / 192 KiB at cga1 (64 / 128 KiB at cga2), inside the carveout at either width, and 4 is the depth the SM100 d64
-        # flavor runs (its ncu read long_scoreboard as the dominant stall).  A perf lever, not a body constraint (the ring
-        # is depth-generic; the body indexes no accumulator parity from it; ``PipelineState.advance`` runs the index and the
-        # phase over any depth >= 1 on both the TMA-LDG and the MMA side, the pair item's two tiles per kv step included).
-        # ``_STAGES_KV_OVERRIDE_FOR_SWEEPS`` (2 / 3 / 4, the depths the SMEM validator and the body were validated at) pins
-        # the depth for the A/B of the small-tile knob sweep; it is read HERE so the bias budgets (``sm107_bias_resident_tiles``
-        # / ``sm107_bias_ring_stages``, which call this helper) and the factory see ONE depth (rule 8b').  Measured on a
-        # 212-SM cc 10.7 node at the 2376 MHz lock (bf16, graph replay, control pair; the knob sweep's A/B/A): see the
-        # STAGES_KV row of the small-tile heuristics notes before moving the default.
-        if _STAGES_KV_OVERRIDE_FOR_SWEEPS is not None:
-            want = int(_STAGES_KV_OVERRIDE_FOR_SWEEPS)
-            if want not in SMALL_D_STAGES_KV:
-                raise ValueError(
-                    f"_STAGES_KV_OVERRIDE_FOR_SWEEPS={want}: the 32- / 64-wide tiles' K / V ring is validated at {sorted(SMALL_D_STAGES_KV)} stages "
-                    f"(SMEM fit + the ring-wrap axis of the fresh-process census); a depth outside it is unvalidated, not merely slow"
-                )
-            return want
-        return 4
-    return 2 * cta_mma
+# _stages_kv_d128 lives in kernels/sm107/small_half_policy.py and is re-exported above.
 
 
 # The flavors that serve the bias / kv_mask at SOME validated cga -- DERIVED from the resident budget (the d128 tile has no
 # spare for a block at either cga: its Q / O / K / V sum to 256 KiB).  The engine row's ``bias_d_shapes`` and the adapter
-# read this set (rule 8b').  Defined here, after the ring-depth rule the budget reads.
+# read this set (rule 8b').
 SM107_BIAS_D_SHAPES = frozenset(
     shape
     for shape in SM107_F16_SMALL_D_SHAPES | {(128, 128)}
@@ -3911,20 +3641,8 @@ _D256_DECODE_OVERSIZED_Q_TILES = (64,)
 # causal; the padded-only paged arms spill 8-16 B of stack).  A dense cache compiles clean with or without a mask.  Everything
 # else keeps the 32-column tile (two token units) or the prefill tile.  Pinned by the host spill probe in
 # test_sdpa_fwd_decode_d256_sm107.py; a width or form added here is added there.
-_D256_DECODE_WIDE_PACK_MIN = 2
-
-
-def decode_d256_wide_tile_admits(pack_g: int, paged: bool, masked: bool) -> bool:
-    """THE form predicate of the oversized widths (_D256_DECODE_OVERSIZED_Q_TILES: the 64-column tile) -- the facts the record
-    validator (``_validate_cfg_d256_decode_sm107``) checks on the compiled record, read here on a DECLARATION so the route
-    never names a width the record declines: a PACKED group of at least :data:`_D256_DECODE_WIDE_PACK_MIN` heads (``pack_g``
-    = the heads packed per token; 1 = unpacked / MHA), and over a PAGED cache the causal / window mask (``masked``: the record's
-    MASK_CAUSAL or MASK_SWA bit -- a right band (causal) or a left window declared; a dense cache takes any mask).  The
-    adapter reads it on its own declaration (``SdpaFwdDslSm100._decode_q_tile_for``), the facts twins on the graph facts
-    (``engines.decode_d256_q_tile_for_row``), the gated attention block on its always paged, always bottom-right-causal DECODE
-    form; the route functions below take the same three facts.  Two readings of one rule: the validator keeps its own
-    wording and ``test_sdpa_fwd_decode_d256_sm107.py`` pins their agreement over the form matrix."""
-    return int(pack_g) >= _D256_DECODE_WIDE_PACK_MIN and (not bool(paged) or bool(masked))
+# _D256_DECODE_WIDE_PACK_MIN and decode_d256_wide_tile_admits live in
+# kernels/sm107/d256_f16_swap_ab/contract.py and are re-exported above.
 
 
 # The Rubin ROUTE onto the decode tile (the cc 10.7 twin of config_sm100.D256_DECODE_ROUTED_MAX_Q_ROWS /
