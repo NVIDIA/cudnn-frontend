@@ -112,6 +112,111 @@ def test_grouped_gemm_glu_wrapper_bf16(discrete, b_major, offsets_dtype):
 
 
 @pytest.mark.L0
+def test_grouped_gemm_glu_bf16_replay_rejects_negative_view(monkeypatch):
+    """A negative view of A has the recorded call's signature and data pointer; it must not replay the recording."""
+    import functools
+    import inspect
+
+    from cudnn import cpp_launcher
+    from cudnn.gemm.cutedsl.grouped.backend_utils import LAUNCHER_ENV
+
+    _require_bf16_glu_device()
+    if not cpp_launcher.ENABLED or cpp_launcher.VERIFY:
+        pytest.skip("needs the C++ launcher's replay: CUDNN_FRONTEND_CPP_LAUNCHER is 0 or verify")
+    monkeypatch.setattr(cpp_launcher, "HOT_CALLS", 2)  # record a signature's second call
+    plain = inspect.unwrap(cudnn.grouped_gemm_glu_wrapper_sm100)
+    python_calls = []
+
+    @functools.wraps(plain)
+    def counted(*args, **kwargs):
+        python_calls.append(1)
+        return plain(*args, **kwargs)
+
+    run = cpp_launcher.cpp_launched(counted, env=LAUNCHER_ENV, stream="current_stream")
+    problem = make_grouped_gemm_glu_bf16_problem()
+    kwargs = dict(
+        a_tensor=problem["a"],
+        sfa_tensor=None,
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        b_tensor=problem["b"],
+        sfb_tensor=None,
+        prob_tensor=problem["prob"],
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+    )
+    for _ in range(3):  # compile, record, replay
+        run(**kwargs)
+    torch.cuda.synchronize()
+    assert [type(r).__name__ for r in run.recordings.values()] == ["_Recording"]
+    assert len(python_calls) == 2, "the third call ran the Python wrapper instead of the replay"
+    with pytest.raises(ValueError, match="negative view"):
+        run(**dict(kwargs, a_tensor=torch._neg_view(problem["a"])))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    ("discrete", "dynamic", "glu_layout"),
+    [(False, None, "interleaved_32"), (True, True, "interleaved_32"), (False, None, "gate_then_up")],
+    ids=["bf16-dense-default", "bf16-discrete-dynamic", "bf16-dense-gate-then-up"],
+)
+def test_grouped_gemm_glu_forward_matches_sm100_wrapper(discrete, dynamic, glu_layout):
+    """On SM100, cudnn.ops.grouped_gemm_glu_forward is grouped_gemm_glu_wrapper_sm100: the same bytes for the same call.
+
+    Its defaults ``mma_tiler_mn=None`` and ``use_dynamic_sched=None`` select (256, 256) and the static scheduler there.
+    """
+    from cudnn.tensor_adapter import has_tcgen05
+
+    if not has_tcgen05(torch.cuda.get_device_capability()[0]):
+        pytest.skip("Requires SM100+ for grouped GEMM GLU BF16 kernel.")
+
+    problem = make_grouped_gemm_glu_bf16_problem(discrete=discrete, b_major="k", enable_bias=glu_layout == "interleaved_32")
+    kwargs = dict(
+        a_tensor=problem["a"],
+        sfa_tensor=None,
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        bias_tensor=problem["bias"],
+        prob_tensor=problem["prob"],
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        generate_c=True,
+        glu_layout=glu_layout,
+    )
+    if discrete:
+        kwargs.update(b_ptrs=problem["b_ptrs"], n=problem["n"], b_dtype=torch.bfloat16)
+    else:
+        kwargs.update(b_tensor=problem["b"])
+    forward = cudnn.ops.grouped_gemm_glu_forward(**kwargs, **({} if dynamic is None else {"use_dynamic_sched": dynamic}))
+    wrapper = cudnn.grouped_gemm_glu_wrapper_sm100(**kwargs, use_dynamic_sched=bool(dynamic))
+    torch.cuda.synchronize()
+    if glu_layout == "interleaved_32":
+        expected_c, expected_d = grouped_gemm_glu_bf16_reference(
+            problem, act_func="swiglu", linear_offset=0.0, geglu_alpha=1.702, glu_clamp_max=7.0, glu_clamp_min=-7.0
+        )
+        assert_grouped_gemm_glu_bf16_close(forward["d_tensor"], expected_d)
+        assert_grouped_gemm_glu_bf16_close(forward["c_tensor"], expected_c)
+    assert list(forward.keys()) == list(wrapper.keys())
+    for name in ("c_tensor", "d_tensor"):
+        assert torch.equal(bitwise_bits(forward[name].flatten()), bitwise_bits(wrapper[name].flatten())), name
+    for name in ("d_col_tensor", "amax_tensor", "sfd_row_tensor", "sfd_col_tensor"):
+        assert forward[name] is None and wrapper[name] is None, name
+
+
+@pytest.mark.L0
+def test_grouped_gemm_glu_forward_rejects_cpu_and_non_torch_inputs():
+    """cudnn.ops.grouped_gemm_glu_forward takes CUDA torch tensors: CPU tensors and other frameworks raise ValueError."""
+    numpy = pytest.importorskip("numpy")
+
+    a = torch.zeros((256, 128), dtype=torch.bfloat16)
+    common = dict(sfa_tensor=None, padded_offsets=torch.tensor([256], dtype=torch.int32), alpha_tensor=torch.ones(1))
+    with pytest.raises(ValueError, match="CUDA torch tensors"):
+        cudnn.ops.grouped_gemm_glu_forward(a_tensor=a, **common)
+    with pytest.raises(ValueError, match="CUDA torch tensors"):
+        cudnn.ops.grouped_gemm_glu_forward(a_tensor=numpy.zeros((256, 128), dtype=numpy.float32), **common)
+
+
+@pytest.mark.L0
 def test_grouped_gemm_glu_class_bf16_rejects_single_group_runtime_offsets():
     from cudnn.tensor_adapter import has_tcgen05
 
@@ -603,6 +708,64 @@ def test_grouped_gemm_glu_dense_wrapper_fp8(
         use_dynamic_sched=use_dynamic_sched,
         request=request,
     )
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=0)
+def test_grouped_gemm_glu_dense_wrapper_fp4_amax_on_launch_stream(request, monkeypatch):
+    """NVFP4 with BF16 D on a launch stream other than torch's current one: the -inf amax fill is ordered before the
+    kernel on the cold call and on the memoized ones, though the current stream runs late."""
+    from cudnn import grouped_gemm_glu_wrapper_sm100
+    from cudnn.gemm.cutedsl.grouped.glu import api as glu_api
+    from cuda.bindings import driver as cuda
+
+    cfg = grouped_gemm_swiglu_init(
+        request, torch.float4_e2m1fn_x2, torch.bfloat16, torch.bfloat16, "n", torch.float32, (256, 256), (2, 1), 16, torch.float8_e4m3fn
+    )
+    inputs = allocate_grouped_gemm_input_tensors(
+        n=cfg["n"],
+        k=cfg["k"],
+        l=cfg["l"],
+        group_m_list=cfg["group_m_list"],
+        ab_dtype=cfg["ab_dtype"],
+        sf_dtype=cfg["sf_dtype"],
+        sf_vec_size=cfg["sf_vec_size"],
+        m_aligned=cfg["m_aligned"],
+    )
+    kwargs = dict(
+        a_tensor=inputs["a_tensor"],
+        sfa_tensor=inputs["sfa_tensor"],
+        padded_offsets=inputs["padded_offsets_tensor"],
+        alpha_tensor=inputs["alpha_tensor"],
+        b_tensor=inputs["b_tensor"],
+        sfb_tensor=inputs["sfb_tensor"],
+        norm_const_tensor=inputs.get("norm_const_tensor"),
+        prob_tensor=inputs.get("prob_tensor"),
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        mma_tiler_mn=cfg["mma_tiler_mn"],
+        cluster_shape_mn=cfg["cluster_shape_mn"],
+        sf_vec_size=cfg["sf_vec_size"],
+        use_pdl=False,
+    )
+    ambient = torch.cuda.current_stream()
+    # The same-stream reference compiles and loads the kernel: loading a module waits for the device, which would
+    # order a first call's fill on its own.
+    expected = grouped_gemm_glu_wrapper_sm100(**kwargs, current_stream=cuda.CUstream(ambient.cuda_stream))["amax_tensor"]
+    torch.cuda.synchronize()
+    assert expected is not None and torch.isfinite(expected).all()
+    monkeypatch.setattr(glu_api, "_glu_wrapper_memo", {})  # the first call below is a cold one, past the compiled kernel
+    launch = torch.cuda.Stream()
+    wrong = []
+    for call in ("cold", "memoized", "memoized again"):
+        launch.wait_stream(ambient)
+        torch.cuda._sleep(200_000_000)  # torch's current stream runs late: work enqueued on it lands after the launch
+        amax = grouped_gemm_glu_wrapper_sm100(**kwargs, current_stream=cuda.CUstream(launch.cuda_stream))["amax_tensor"]
+        torch.cuda.synchronize()
+        assert len(glu_api._glu_wrapper_memo) == 1
+        if not torch.equal(amax, expected):
+            wrong.append(f"{call}: {amax.flatten().tolist()}")
+    assert not wrong, f"amax differs from the same-stream {expected.flatten().tolist()} on " + "; ".join(wrong)
 
 
 @pytest.mark.L0
