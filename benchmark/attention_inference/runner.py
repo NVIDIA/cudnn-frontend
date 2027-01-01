@@ -42,7 +42,7 @@ CUDNN_LEGS = ("cudnn", "cudnn_oss", "cudnn_auto")
 FI_PINNED_LEGS = ("flashinfer_fa2", "flashinfer_cudnn")
 
 
-_META_FIELDS = ("cudnn_backend_version", "dsl_version", "host_build_ms", "host_exec_us")
+_META_FIELDS = ("cudnn_backend_version", "dsl_version", "host_build_ms", "host_exec_us", "oss_plans", "oss_plan_errors")
 
 
 def kv_layouts_for(config, backend, phase, model=None) -> List[str]:
@@ -164,6 +164,8 @@ def _case_command(case):
         cmd += ["--sm_scale", str(model.sm_scale)]
     if model.has_sink:
         cmd.append("--has_sink")
+    if case["backend"] == "cudnn_oss" and case.get("oss_plans", 0) > 1:
+        cmd += ["--oss_plans", str(case["oss_plans"])]
     return cmd
 
 
@@ -174,8 +176,9 @@ def _case_identity(case) -> str:
 
 
 class InferenceBenchmarkRunner:
-    def __init__(self, verbose: bool = True):
+    def __init__(self, verbose: bool = True, oss_plans: int = 0):
         self.verbose = verbose
+        self.oss_plans = oss_plans
 
     @staticmethod
     def page_sizes_for(config: InferenceBenchmarkConfig, backend: str, model: Optional[ModelPreset] = None) -> List[int]:
@@ -295,7 +298,7 @@ class InferenceBenchmarkRunner:
             _, ms, tflops, gbps, sol, gpu, detail = line.split(",", 6)
             meta = next((json.loads(l[5:]) for l in proc.stdout.splitlines() if l.startswith("META,")), {})
             return BenchmarkResult(
-                **{**base, **{k: v for k, v in meta.items() if k in _META_FIELDS}},
+                **{**base, **{k: json.dumps(v) if isinstance(v, (dict, list)) else v for k, v in meta.items() if k in _META_FIELDS}},
                 time_ms=float(ms),
                 tflops=float(tflops),
                 gbps=float(gbps),
@@ -310,7 +313,7 @@ class InferenceBenchmarkRunner:
     def run_config(self, config, filter_backend=None, filter_model=None, filter_phase=None, *, checkpoint=None, resume=False) -> List[BenchmarkResult]:
         if resume and checkpoint is None:
             raise ValueError("resume requires a checkpoint path")
-        cases = list(self.expand_config(config))
+        cases = [dict(c, oss_plans=self.oss_plans) for c in self.expand_config(config)]
         if filter_backend:
             cases = [c for c in cases if c["backend"] == filter_backend]
         if filter_model:
@@ -389,6 +392,7 @@ def main():
     parser.add_argument("--resume", action="store_true", help="reuse successful cases from an existing --checkpoint")
     parser.add_argument("--output-dir", type=Path, help="override config.output_dir (CSV + charts land here)")
     parser.add_argument("--no-chart", action="store_true")
+    parser.add_argument("--oss-plans", type=int, default=0, metavar="K", help="cudnn_oss rows: also time the first K FROST plans (oss_plans column)")
     parser.add_argument(
         "--replot",
         type=Path,
@@ -432,7 +436,7 @@ def main():
             logger.info(f"Chart: {path}")
         return
 
-    runner = InferenceBenchmarkRunner()
+    runner = InferenceBenchmarkRunner(oss_plans=args.oss_plans)
 
     if args.dry_run:
         cases = list(runner.expand_config(config))
