@@ -226,8 +226,12 @@ def test_hadamard_interleave128_feature_matrix(f, k, discrete, tmem, bias, prob)
 @pytest.mark.L0
 @pytest.mark.parametrize("discrete,tmem", [(False, True), (True, False)])
 def test_hadamard_interleave128_warm_stress(monkeypatch, discrete, tmem):
+    """Warm stress of the canonical GLU + Hadamard kernel (interleave128) over its refilled input stages.
+
+    Any differing byte fails. The warm-stress calibration control (the unsafe twin ring of ``stress_validation``) is not
+    launched in this suite, so by ``assert_warm_stress``'s rule a clean run reports a skip (a coverage gap), not a pass."""
     import cutlass
-    from warm_stress import StressCase, assert_warm_stress, stress_validation
+    from warm_stress import StressCase, Validation, assert_warm_stress
 
     monkeypatch.delenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", raising=False)
     problem = make_problem(f=1024, k=4096, counts=(4096, 0, 8192), precision="nvfp4")
@@ -253,7 +257,7 @@ def test_hadamard_interleave128_warm_stress(monkeypatch, discrete, tmem):
                 thread_blocks=2 * clusters,
                 refills_per_launch=1,
             ),
-            validation=stress_validation(next(iter(outputs.values())).device, cluster=2),
+            validation=Validation(False, "the calibration control is not run in this suite"),
         )
     finally:
         graph.reset()
