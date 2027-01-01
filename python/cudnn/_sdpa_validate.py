@@ -452,6 +452,13 @@ def _validate_backward(node) -> None:
     if node.node_type == NodeType.SDPA_BWD:
         if (d_qk % 8 != 0) or (d_v % 8 != 0):
             raise _not_supported("hidden_dim should be multiple of 8")
+        b, h_q = q.get_dim()[:2]
+        for name, t, last_dim in (("O", o, d_v), ("dO", dO, d_v), ("Stats", node.inputs.get("stats"), 1)):
+            if t is None:
+                continue
+            dim, expected = list(t.get_dim() or ()), [b, h_q, s_q, last_dim]
+            if dim != expected:
+                raise _not_supported(f"{name} of sdpa_backward has dim {dim}, but Q and V require {expected}")
     if node.node_type == NodeType.SDPA_MXFP8_BWD:
         _validate_mxfp8_bwd_descales(node, q, k, v, s_q, s_kv)
 

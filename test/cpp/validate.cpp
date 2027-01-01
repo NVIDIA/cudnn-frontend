@@ -468,6 +468,93 @@ TEST_CASE("SDPA backward validates the same way twice and keeps the caller's det
     }
 }
 
+TEST_CASE("SDPA backward names an O, dO or Stats whose dims do not follow Q and V", "[graph][sdpa][validate]") {
+    namespace fe      = cudnn_frontend;
+    using Dims        = std::vector<int64_t>;
+    int64_t const b   = 2;
+    int64_t const h_q = 4, h_kv = 2;
+    int64_t const s_q = 256, s_kv = 128;
+    int64_t const d_qk = 64, d_v = 32;
+    auto const fp32 = fe::DataType_t::FLOAT;
+
+    Dims const o_dim     = {b, h_q, s_q, d_v};
+    Dims const stats_dim = {b, h_q, s_q, 1};
+
+    // The explicit target SM avoids querying a device.
+    auto validate = [&](Dims const& o, Dims const& dO, Dims const& stats, bool ragged = false) {
+        fe::graph::Graph graph;
+        graph.set_sm_version(80)
+            .set_io_data_type(fe::DataType_t::HALF)
+            .set_intermediate_data_type(fp32)
+            .set_compute_data_type(fp32);
+        auto index = [&](std::string const& name, int64_t n) {
+            return graph.tensor(fe::graph::Tensor_attributes()
+                                    .set_name(name)
+                                    .set_dim({n, 1, 1, 1})
+                                    .set_stride({1, 1, 1, 1})
+                                    .set_data_type(fe::DataType_t::INT32));
+        };
+        // BSHD-physical, so that no stride pattern can be mistaken for a wrong shape.
+        auto bshd    = [](Dims const& dim) { return Dims{dim[1] * dim[2] * dim[3], dim[3], dim[1] * dim[3], 1}; };
+        auto operand = [&](std::string const& name, Dims const& dim) {
+            auto t = graph.tensor(fe::graph::Tensor_attributes().set_name(name).set_dim(dim).set_stride(bshd(dim)));
+            if (ragged) t->set_ragged_offset(index(name + "_offset", b + 1));
+            return t;
+        };
+        // Stats stays padded and packed BHSD, also in the ragged graph.
+        auto Stats = graph.tensor(fe::graph::Tensor_attributes()
+                                      .set_name("Stats")
+                                      .set_dim(stats)
+                                      .set_stride({stats[1] * stats[2] * stats[3], stats[2] * stats[3], stats[3], 1})
+                                      .set_data_type(fp32));
+
+        auto options = fe::graph::SDPA_backward_attributes().set_attn_scale(0.125f);
+        if (ragged) {
+            options.set_padding_mask(true).set_seq_len_q(index("seq_len_q", b)).set_seq_len_kv(index("seq_len_kv", b));
+        }
+        Dims const q_dim = {b, h_q, s_q, d_qk}, k_dim = {b, h_kv, s_kv, d_qk}, v_dim = {b, h_kv, s_kv, d_v};
+        auto [dQ, dK, dV] = graph.sdpa_backward(operand("Q", q_dim),
+                                                operand("K", k_dim),
+                                                operand("V", v_dim),
+                                                operand("O", o),
+                                                operand("dO", dO),
+                                                Stats,
+                                                options);
+        dQ->set_output(true).set_dim(q_dim).set_stride(bshd(q_dim));
+        dK->set_output(true).set_dim(k_dim).set_stride(bshd(k_dim));
+        dV->set_output(true).set_dim(v_dim).set_stride(bshd(v_dim));
+        return graph.validate();
+    };
+    auto check_named = [](fe::error_t status, std::string const& id) {
+        INFO(status.get_message());
+        CHECK(status.get_code() == fe::error_code_t::GRAPH_NOT_SUPPORTED);
+        CHECK(status.get_message().find(id) != std::string::npos);
+    };
+
+    auto const version = fe::detail::get_backend_version();
+    for (bool const ragged : {false, true}) {
+        // THD (ragged offset) needs cuDNN 9.18.1 on SM80.
+        if (ragged && version < 91801) continue;
+        CAPTURE(ragged, version);
+        auto status = validate(o_dim, o_dim, stats_dim, ragged);
+        if (version == 91000 || version == 91001) {
+            // The FP16 backward is refused on these two versions, after the shapes are checked.
+            check_named(status, "not supported on cuDNN 9.10.0/9.10.1");
+        } else {
+            INFO(status.get_message());
+            REQUIRE(status.is_good());
+        }
+
+        // O left in {b, s, h, d} while Q, K, V and dO are {b, h, s, d}.
+        check_named(validate({b, s_q, h_q, d_v}, o_dim, stats_dim, ragged),
+                    "O of sdpa_backward has dim {2, 256, 4, 32}, but Q and V require {2, 4, 256, 32}");
+        check_named(validate(o_dim, {b, h_q, s_q, d_qk}, stats_dim, ragged),
+                    "dO of sdpa_backward has dim {2, 4, 256, 64}, but Q and V require {2, 4, 256, 32}");
+        check_named(validate(o_dim, o_dim, {b, h_kv, s_q, 1}, ragged),
+                    "Stats of sdpa_backward has dim {2, 2, 256, 1}, but Q and V require {2, 4, 256, 1}");
+    }
+}
+
 TEST_CASE("SDPA FP8 backward declines a custom dropout mask with bottom-right causal masking",
           "[graph][sdpa][fp8][validate]") {
     namespace fe         = cudnn_frontend;

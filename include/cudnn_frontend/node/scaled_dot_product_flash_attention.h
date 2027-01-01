@@ -1332,8 +1332,25 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
         auto const& rng_tensor = attributes.outputs.find(output_names::RNG_DUMP);
         bool const is_rng   = (rng_tensor != attributes.outputs.end() && rng_tensor->second != nullptr);
 
+        // The backend can accept a mismatched shape and return wrong gradients.
+        auto const dim_to_string = [](std::vector<int64_t> const& dim) {
+            std::string str;
+            for (auto const extent : dim) str += (str.empty() ? "{" : ", ") + std::to_string(extent);
+            return str + "}";
+        };
+        int64_t const b = attributes.inputs.at(input_names::Q)->get_dim()[0];
+        for (auto const& [port, name, last_dim] : {std::make_tuple(input_names::O, "O", d_v),
+                                                   std::make_tuple(input_names::dO, "dO", d_v),
+                                                   std::make_tuple(input_names::Stats, "Stats", int64_t{1})}) {
+            auto const& dim = attributes.inputs.at(port)->get_dim();
+            std::vector<int64_t> const expected = {b, h_q, s_q, last_dim};
+            RETURN_CUDNN_FRONTEND_ERROR_IF(dim != expected,
+                                           error_code_t::GRAPH_NOT_SUPPORTED,
+                                           std::string(name) + " of sdpa_backward has dim " + dim_to_string(dim) +
+                                           ", but Q and V require " + dim_to_string(expected));
+        }
+
         // validation TODO:
-        //    - validate stats has valid dims
         //    - validate Q and dQ have the same dims
 
         // Stop s_q = S_kv = 1 from running
