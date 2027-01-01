@@ -139,7 +139,7 @@ def test_fusion_required_attributes(frost_candidate, op, attribute, message):
 def test_quantize_with_a_global_scale_is_declined():
     """The GEMM epilogue's block-scale quantize has no global scale: a ``block_scale_quantize`` that binds one is
     declined, where it would otherwise run without it."""
-    from cudnn.gemm.frost.graph_analyzer import probe_gemm_plan
+    from cudnn.gemm.frost import probe_gemm_plan
 
     def graph(global_scale):
         g, c = _matmul_graph(c_dim=(2, 64, 48))
