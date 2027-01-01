@@ -134,11 +134,17 @@ class BackwardWindow:
                 fields=0 if self.recompute_fc1 else state.read_window.count,
             )
         self.recomp_gather = None
+        self.recomp_gathered = None
         self.recomp_pack_a = None
         self.recomp_pre_deint = None
         self.recomp_da_scaled = None
         if self.recompute_fc1:
             self.recomp_gather = GatherSwizzleX(h, rows, device, indirect_k=state.k if state.compact_fc1_a else 0, masked=state.bounded_groups)
+            self.gathered = [torch.cuda.Event() for _ in range(2)]
+            self.recomp_gathered = [
+                (self.recomp_gather.payload, self.recomp_gather.sf),
+                (torch.empty_like(self.recomp_gather.payload), torch.zeros_like(self.recomp_gather.sf)),
+            ]
             self.recomp_gemm = state.recomp_fc1_gemm
             self.recomp_direct = self.recomp_gemm.compile_dgrad(state.topology.experts_per_rank, 2 * i, h, tiles, live=state.bounded_groups)
             self.recomp_pre = torch.empty((1, rows, 2 * i), dtype=torch.float32, device=device).permute(1, 2, 0)
@@ -231,6 +237,9 @@ class BackwardWindow:
                     group_ends=g_ends if state.fused_grouped_out else None,
                 )
             self.received[buffer].record(reader)
+            if self.recompute_fc1:
+                self.recomp_gather.run(state.recomp_x_ptrs, slots, base, group * t, out=self.recomp_gathered[buffer], stream=reader)
+                self.gathered[buffer].record(reader)
 
         def publish(group, dx):
             slots = record.route_slots[group * rows : (group + 1) * rows]
@@ -265,8 +274,9 @@ class BackwardWindow:
             else:
                 da = self.fc2.multiply(banks[1], e, self.mma_ready[buffer], packed=self.packed[buffer], route=route)
             if group + 1 < groups:
-                # FC2 begins after the previous activation consumed this input
-                # buffer. The next transfer can reuse it during the current MMA.
+                # The previous group's FC1 recompute and activation precede
+                # this event on main. The reader can reuse both of that
+                # group's buffers while the current FC2 MMA runs.
                 reader.wait_event(self.mma_ready[buffer])
                 receive(group + 1)
             if group >= 2:
@@ -276,7 +286,8 @@ class BackwardWindow:
             slots_g = record.route_slots[group * rows : (group + 1) * rows]
             pre_source = state.read_window.external
             if self.recompute_fc1:
-                rx, rxsf = self.recomp_gather.run(state.recomp_x_ptrs, slots_g, base, offset)
+                main.wait_event(self.gathered[buffer])
+                rx, rxsf = self.recomp_gathered[buffer]
                 self.recomp_direct(
                     mma_operand(rx),
                     fc1_fwd_bank,

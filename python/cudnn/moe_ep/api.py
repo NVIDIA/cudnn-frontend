@@ -1738,7 +1738,8 @@ class MoeEp:
         callers must ensure every rank supplies valid matching buffers before entry.
         Optional NVFP4 arguments:
 
-        - ``overlap``: Overlap peer transport and WGrad repacking across streams (default ``True``).
+        - ``overlap``: Overlap peer transport, WGrad repacking and the windowed FC1 input
+          gather for recomputation across streams (default ``True``).
         - ``dw1``, ``dw2``: Contiguous 16-byte-aligned non-negative-view FP32 master-layout
           gradient targets ``(E_local, 2I, H)`` and ``(E_local, H, I)`` for inline WGrad.
           When supplied together with a minimal ``out`` (only ``grad_activation`` and ``dprob``
@@ -1748,7 +1749,8 @@ class MoeEp:
         - ``accumulate_wgrad``: Accumulate inline WGrad into ``dw1``/``dw2`` via TMA reduce-add
           (requires ``dw1`` and ``dw2``; warm up once before CUDA Graph capture).
         - ``rng_seed``, ``rng_offset``: Non-bool integers in ``[0, 2**31 - 1]`` for Philox4x32-7
-          stochastic rounding when ``stochastic_rounding=True``.
+          stochastic rounding when ``stochastic_rounding=True``. Each eager call sets both
+          values. CUDA Graph replay reuses the values supplied during capture.
         - ``forward_weights``: Required when ``recompute_fc1=True`` to recompute FC1 preactivations.
         """
 

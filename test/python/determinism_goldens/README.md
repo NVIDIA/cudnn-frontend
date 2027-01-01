@@ -17155,6 +17155,54 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_TEST_NO_ISOLATION=1 \
   -m pytest -p no:cacheprovider -v --tb=short --maxfail=1 -m L0 moe_ep/cutemok/test_cutemok.py
 ```
 
+## NVFP4 MegaMoE backward packing and FC1 recomputation
+
+The L0 cases in `moe_ep/test_nvfp4_megamoe_backward.py` exercise the windowed
+backward kernels and the shared 16-point RHT. The EP1 replay case uses
+`T=2816, E=4, H=512, I=256, K=4`, BF16 inputs, fixed routing, fused forward,
+FC1 recomputation, inline WGrad, RHT and stochastic rounding with seed 19
+and offset 3. Its 44 live tiles reuse the first gather buffer in a partial
+third group. It compares the forward record and all four gradients across
+fresh allocations under concurrent work, then compares the gradients from
+serial execution and CUDA Graph replay. An intervening eager call changes
+the seed and offset before replay. A second replay changes the forward input.
+FC1 norms of 1, 3, 7 and 35 exercise both unit scaling and the division
+table. The midpoint probe compares that table with the 16-element reference.
+BF16 blocks with a single NaN must match the scalar payload and scale bytes.
+The packed SwiGLU case checks dprob rounding and the gate and up gradients
+at and beyond the clamp endpoints in adjacent lanes.
+The gather test starts one tile into a window and checks that the masked
+tile stays untouched. At width 3072, each warp needs multiple iterations
+to copy the payload and scales. Both repack tests cover a 32-channel tail.
+
+At revision `9b3e7bcd9`, the command below from `test/python` passed 24 cases
+with 40 deselected for each combination of CuTe DSL 4.8.0, 4.8.1 and 4.9.0
+with the CUDA 12.9 and 13.4 compilers. Each run used a separate process
+and cache on NVIDIA B300, driver 580.173.02, PyTorch 2.12.1+cu130, CUDA 13.0,
+NVRTC 13.0.88 and cuDNN 9.20.0. All six runs used the CUDA 13 build of
+PyTorch. CUDA 12 coverage was limited to the CuTe DSL compiler.
+
+Persistent DualPack and both direct and indirect RepackSaved
+matched the separate grouped reorder kernel. Each matched its cold result
+on 3,000 warm and 3,000 poisoned launches. The intentionally unsafe control
+failed on all 200 launches. The replay case uses `batch_invariant=False`. SM100,
+SM107 and cross-version golden comparisons remain unverified.
+
+For each of the six compiler and DSL combinations, the SM103 disassembly
+check covered 24 DualPack variants (local, FP32, peer and grouped paths
+with SR and RHT independently toggled) and 12 grouped RepackSaved variants
+(direct and indirect pointers, three routing modes, RHT on and off).
+The two transpose stages alternate. Each shared load feeds a register
+consumer before the next CTA barrier allows the old stage to be reused.
+The final substep barrier also follows the last reads of the division table
+before a persistent CTA refills it for the next job.
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n 0 -m L0 -q -rs --disable-warnings \
+  moe_ep/test_nvfp4_megamoe_backward.py moe_ep/test_nvfp4_megamoe_forward.py \
+  -k "bf16_pack_mixed_nan or recompute_dequant_order or rht16_matches or gather_swizzle_masked_tail or repack_saved or recompute_replay_without_recompile or backward_pack_rounding_boundaries or peer_dx_rounds or swiglu_dprob_divides or dual_pack_stage_reuse or megamoe_forward_odd_and_even_route_capacities or megamoe_backward_and_wgrad_accuracy"
+```
+
 ## MoE MXFP8 scale-row offsets — 2026-11-21
 
 The fused Gate/Up scale loader shifted a blocked scale layout by a signed

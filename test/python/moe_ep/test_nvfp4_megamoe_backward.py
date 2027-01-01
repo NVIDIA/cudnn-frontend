@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import fields, replace
 import gc
+from types import SimpleNamespace
 import weakref
 
 import pytest
@@ -327,12 +328,18 @@ def test_nvfp4_recompute_dequant_order_matches_saved_midpoint():
     import cutlass
     import cutlass.cute as cute
     from cutlass.cute.runtime import make_fake_compact_tensor
-    from cudnn.moe_ep._nvfp4_pack import _encode_block, _roundtrip_nvfp4_16, _roundtrip_nvfp4_4lane
+    from cudnn._cutlass_compat import SmemAllocator
+    from cudnn.moe_ep._nvfp4_pack import _dequant_e2m1_lut_fill, _encode_block, _roundtrip_nvfp4_16, _roundtrip_nvfp4_4lane
 
     @cute.kernel
     def probe_kernel(inp, out_deq16, out_deq4, out_pk16, out_pk4, out_sf16, out_sf4):
         tid = cute.arch.thread_idx()[0]
         fc1_enc = cutlass.Float32(35.0)
+        smem = SmemAllocator()
+        one = smem.allocate_tensor(cutlass.Float32, cute.make_layout(128), byte_alignment=16)
+        one_and_half = smem.allocate_tensor(cutlass.Float32, cute.make_layout(128), byte_alignment=16)
+        _dequant_e2m1_lut_fill(one, one_and_half, fc1_enc, tid)
+        cute.arch.sync_threads()
         # Path 1: 16-element helper per row (lanes 0..15 each own one 16-element row)
         if tid < 16:
             row = cute.make_rmem_tensor((16,), cutlass.Float32)
@@ -350,7 +357,7 @@ def test_nvfp4_recompute_dequant_order_matches_saved_midpoint():
         else:
             for j in cutlass.range_constexpr(4):
                 av[j] = cutlass.Float32(0.0)
-        _roundtrip_nvfp4_4lane(av, fc1_enc)
+        _roundtrip_nvfp4_4lane(av, fc1_enc, use_lut=cutlass.Boolean(True), lut_one=one, lut_1p5=one_and_half)
         if r < 16 and lane4 == 0:
             out_deq4[r] = av[0]
         cute.arch.sync_threads()
@@ -369,7 +376,7 @@ def test_nvfp4_recompute_dequant_order_matches_saved_midpoint():
 
     @cute.jit
     def launch(inp, out_deq16, out_deq4, out_pk16, out_pk4, out_sf16, out_sf4):
-        probe_kernel(inp, out_deq16, out_deq4, out_pk16, out_pk4, out_sf16, out_sf4).launch(grid=(1, 1, 1), block=(64, 1, 1))
+        probe_kernel(inp, out_deq16, out_deq4, out_pk16, out_pk4, out_sf16, out_sf4).launch(grid=(1, 1, 1), block=(128, 1, 1))
 
     fn = cute.compile(
         launch,
@@ -1702,3 +1709,420 @@ def test_nvfp4_megamoe_preswizzled_scales_and_direct_weight_eager_cache():
                 g_unpad.bind_dgrad(bw_swz.w1_transpose, scales_swizzled=True)
         finally:
             g_unpad.expert_sf_pad = orig_pad
+
+
+def test_nvfp4_rht16_matches_scalar_butterflies():
+    _require_sm100()
+    import cutlass
+    from cutlass import cute
+    from cuda.bindings import driver as cuda_drv
+    from cudnn.moe_ep._nvfp4_pack import DEFAULT_RHT_SIGN_MASK
+    from cudnn.quantize.nvfp4_training.primitives import rht16_inplace
+
+    dev = torch.device("cuda")
+    torch.manual_seed(137)
+
+    @cute.kernel
+    def _rht_test_kernel(inp, out):
+        row = cute.arch.block_idx()[0] * 32 + cute.arch.thread_idx()[0]
+        if row < inp.shape[0]:
+            vals = cute.make_rmem_tensor((16,), cutlass.Float32)
+            for j in cutlass.range_constexpr(16):
+                vals[j] = inp[row, j]
+            rht16_inplace(vals, DEFAULT_RHT_SIGN_MASK)
+            for j in cutlass.range_constexpr(16):
+                out[row, j] = vals[j]
+
+    @cute.jit
+    def _rht_test_launch(inp, out, stream):
+        _rht_test_kernel(inp, out).launch(grid=((inp.shape[0] + 31) // 32, 1, 1), block=(32, 1, 1), stream=stream)
+
+    x_rht = torch.randn((64, 16), device=dev, dtype=torch.float32)
+    x_rht[0] = 0.0
+    x_rht[1] = torch.linspace(-3.5, 3.5, 16, device=dev, dtype=torch.float32)
+    y_rht = torch.empty_like(x_rht)
+    compiled_rht = cute.compile(
+        _rht_test_launch,
+        cute.runtime.from_dlpack(x_rht),
+        cute.runtime.from_dlpack(y_rht),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
+        options="--enable-tvm-ffi",
+    )
+    compiled_rht(x_rht, y_rht, cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream))
+    ref_rht = x_rht.cpu()
+    for i in range(16):
+        if (DEFAULT_RHT_SIGN_MASK >> i) & 1:
+            ref_rht[:, i] = -ref_rht[:, i]
+    for step in (1, 2, 4, 8):
+        for base in range(0, 16, step * 2):
+            a = ref_rht[:, base : base + step].clone()
+            b = ref_rht[:, base + step : base + 2 * step].clone()
+            ref_rht[:, base : base + step] = a + b
+            ref_rht[:, base + step : base + 2 * step] = a - b
+    ref_rht = ref_rht * 0.25
+    assert torch.equal(y_rht.cpu().view(torch.int32), ref_rht.view(torch.int32))
+
+
+@pytest.mark.parametrize("width", [3072, 96, 16])
+def test_nvfp4_gather_swizzle_masked_tail(width):
+    _require_sm100()
+    from cudnn.moe_ep._nvfp4_pack import GatherSwizzleX
+
+    dev = torch.device("cuda")
+    torch.manual_seed(137)
+    side_stream = torch.cuda.Stream(device=dev)
+    rows, tokens, k_top = 512, 160, 2
+    groups = width // 16
+    sf_blocks = (width + 63) // 64
+    src_x = torch.randint(0, 256, (tokens, width // 2), dtype=torch.uint8, device=dev)
+    src_sf = torch.randint(1, 120, (tokens, groups), dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+    slots = torch.full((rows,), -1, dtype=torch.int64, device=dev)
+    slots[:200] = torch.randint(0, tokens * k_top, (200,), dtype=torch.int64, device=dev)
+    slots[256:350] = torch.randint(0, tokens * k_top, (94,), dtype=torch.int64, device=dev)
+    ptrs = torch.tensor([src_x.data_ptr(), src_sf.data_ptr()], dtype=torch.int64, device=dev)
+    # Starting one tile into [2, 4) leaves one live tile. Width 3072 takes multiple warp iterations for both copies.
+    bounds = torch.tensor([2, 4], dtype=torch.int64, device=dev)
+    op_g = GatherSwizzleX(width, rows, dev, indirect_k=k_top, masked=True)
+    out_x = torch.full_like(op_g.payload, 0x5A)
+    out_sf = torch.empty_like(op_g.sf)
+    out_sf.view(torch.uint8).fill_(0x5A)
+    side_stream.wait_stream(torch.cuda.current_stream())
+    op_g.run(ptrs, slots, bounds, tile_offset=1, out=(out_x, out_sf), stream=side_stream)
+    torch.cuda.current_stream().wait_stream(side_stream)
+
+    ref_x = torch.zeros((256, width // 2), dtype=torch.uint8, device=dev)
+    ref_sf_lin = torch.zeros((256, sf_blocks * 4), dtype=torch.uint8, device=dev)
+    valid_idx = slots[:256] >= 0
+    src_rows = (slots[:256][valid_idx] // k_top).long()
+    ref_x[valid_idx] = src_x[src_rows]
+    ref_sf_lin[valid_idx, :groups] = src_sf.view(torch.uint8)[src_rows]
+    # Verify tile 0 payload and F8_128x4 swizzled scales match exactly; masked tile 1 untouched.
+    assert torch.equal(out_x[:256], ref_x)
+    assert torch.all(out_x[256:] == 0x5A)
+    assert torch.all(out_sf[:, 2:].view(torch.uint8) == 0x5A)
+    r_idx = torch.arange(256, device=dev)[:, None]
+    g_idx = torch.arange(sf_blocks * 4, device=dev)[None, :]
+    swz_off = ((r_idx // 128) * sf_blocks + (g_idx // 4)) * 512 + (r_idx % 32) * 16 + ((r_idx % 128) // 32) * 4 + (g_idx % 4)
+    got_sf_lin = out_sf.view(torch.uint8).reshape(-1)[swz_off]
+    assert torch.equal(got_sf_lin, ref_sf_lin)
+
+
+@pytest.mark.parametrize("indirect", [False, True])
+def test_nvfp4_repack_saved_norms(indirect):
+    _require_sm100()
+    from cudnn.moe_ep._nvfp4_pack import PackTile, RepackSaved
+
+    dev = torch.device("cuda")
+    torch.manual_seed(137)
+    width = 160  # One full 128-channel block and a partial block.
+    repack = RepackSaved(width, 0, mask_padding=True, indirect_ptrs=indirect)
+    scalar = PackTile(width, torch.float32, token_axis=True, dequantize=True)
+    raw = torch.randint(0, 256, (256, width // 2), dtype=torch.uint8, device=dev)
+    scales = torch.randint(16, 80, (256, width // 16), dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+    slots = torch.arange(256, device=dev)
+    slots[237:] = -1
+    padded = raw.clone()
+    padded[237:] = 0
+    expert = torch.zeros(1, dtype=torch.int64, device=dev)
+    live = torch.ones_like(expert)
+    data = torch.empty((1, width, 128), dtype=torch.uint8, device=dev)
+    sf = torch.empty((1, width, 16), dtype=torch.float8_e4m3fn, device=dev)
+    ref_data, ref_sf = torch.empty_like(data), torch.empty_like(sf)
+    for norm in (1.0, 35.0, 2.0**-115, 2.0**115):
+        # Use the source norm as the encoder so even extreme cases have finite scales.
+        encode = torch.tensor([norm], device=dev)
+        norms = torch.tensor([[norm, 1.0]], device=dev)
+        if indirect:
+            ptrs = torch.tensor([v.data_ptr() for v in (raw, scales, data, sf, norms, slots)], device=dev)
+            repack.run_window(ptrs, expert, encode, live, torch.zeros_like(live), 1)
+        else:
+            repack.run(raw, scales, data, sf, norms, expert, encode, live, route_slots=slots)
+        scalar.run(padded, encode, ref_data, ref_sf, source_sf=scales, source_norm=encode)
+        assert torch.equal(sf.view(torch.uint8), ref_sf.view(torch.uint8)), norm
+        assert torch.equal(data, ref_data), norm
+
+
+def test_nvfp4_recompute_replay_without_recompile(monkeypatch):
+    _require_sm100()
+    from cutlass import cute
+    from determinism_utils import assert_bitwise, assert_replays, snapshot
+
+    dev = torch.device("cuda")
+    torch.manual_seed(137)
+    # 44 live tiles use both gather buffers and reuse the first for a partial group.
+    t, e, h, i, k = 2816, 4, 512, 256, 4
+    x = torch.randn(t, h, device=dev, dtype=torch.bfloat16) * 0.5
+    dy = torch.randn_like(x) * 0.5
+    w1 = torch.randn(e, 2 * i, h, device=dev, dtype=torch.bfloat16) * 0.1
+    w2 = torch.randn(e, h, i, device=dev, dtype=torch.bfloat16) * 0.1
+    ids = torch.rand(t, e, device=dev).argsort(dim=1).int()
+    prob = torch.softmax(torch.randn(t, k, device=dev), dim=-1)
+    fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(
+        w1, w2, input_norm=torch.tensor([3.0], device=dev), fc1_norm_const=torch.tensor([1.0, 3.0, 7.0, 35.0], device=dev), fused_forward=True
+    )
+    cfg = _make_cfg(t=t, e=e, h=h, i=i, k=k, sr=True, rht_wgrad=True, recompute_fc1=True)
+    with MoeEp(cfg) as op:
+        reqs = op.prepare_training(device=dev)
+
+        def forward():
+            record = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, dev)
+            op.training_forward(x, ids, prob, weights=fw, out=record)
+            return record
+
+        def backward(record, outputs, overlap=True, seed=19, offset=3):
+            out = MoeEpTrainingBackwardOutputs(grad_activation=outputs["dx"], dprob=outputs["dp"])
+            op.training_backward(
+                dy,
+                ids,
+                prob,
+                weights=bw,
+                forward_record=record,
+                out=out,
+                dw1=outputs["dw1"],
+                dw2=outputs["dw2"],
+                rng_seed=seed,
+                rng_offset=offset,
+                forward_weights=fw,
+                overlap=overlap,
+            )
+
+        def run():
+            rec = forward()
+            outputs = dict(
+                dx=torch.empty_like(x), dp=torch.empty_like(prob), dw1=torch.empty_like(w1, dtype=torch.float32), dw2=torch.empty_like(w2, dtype=torch.float32)
+            )
+            backward(rec, outputs)
+            return outputs | {name: value for name, value in vars(rec).items() if value is not None}
+
+        expected = assert_replays(run, repeats=3)
+        rec = forward()
+        outputs = {name: torch.empty_like(expected[name]) for name in ("dx", "dp", "dw1", "dw2")}
+        ref = {name: expected[name] for name in outputs}
+        monkeypatch.setattr(cute, "compile", lambda *a, **kw: pytest.fail("recompiled a warmed NVFP4 backward kernel"))
+        backward(rec, outputs, overlap=False)
+        assert_bitwise(outputs, ref, "serial")
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph):
+                backward(rec, outputs)
+            # An eager call rewrites the device RNG state. Replay must restore the captured values.
+            backward(rec, outputs, seed=37, offset=8)
+            assert not torch.equal(outputs["dx"], ref["dx"])
+            for value in outputs.values():
+                value.zero_()
+            graph.replay()
+            assert_bitwise(outputs, ref, "graph replay")
+            # Refill the captured record at the same addresses with different activations.
+            x.neg_()
+            op.training_forward(x, ids, prob, weights=fw, out=rec)
+            backward(rec, outputs, overlap=False)
+            changed = snapshot(outputs)
+            assert not torch.equal(changed["dx"], ref["dx"])
+            for value in outputs.values():
+                value.zero_()
+            graph.replay()
+            assert_bitwise(outputs, changed, "changed input")
+        finally:
+            graph.reset()
+
+
+@pytest.mark.parametrize(
+    "encode,amax,value,scale",
+    [
+        # 3 / 0.9375 times 0.078125 rounds to 0.25, a tie that rounds to E2M1 zero.
+        (3.0, 1.875, 0.078125, 0.9375),
+        # The FP32 predecessor of 7.125 divided by 6 is just below the E4M3 midpoint 1.1875.
+        (1.0, 7.125 - 2**-21, 0.0, 1.125),
+    ],
+)
+def test_nvfp4_backward_pack_rounding_boundaries(encode, amax, value, scale):
+    _require_sm100()
+    from cudnn.moe_ep._nvfp4_pack import DualPack
+
+    x = torch.full((256, 128), amax, device="cuda")
+    x[::2, ::2] = value
+    data = torch.empty((128, 128), dtype=torch.uint8, device=x.device)
+    sf = torch.empty((128, 16), dtype=torch.float8_e4m3fn, device=x.device)
+    table = torch.tensor([data.data_ptr(), sf.data_ptr()], device=x.device)
+    bindings = SimpleNamespace(names=("fc1_b", "fc1_sfb"), count=2)
+    pack = DualPack(128, 256, x.dtype, x.device, bindings, "fc1_b", "fc1_sfb")
+    pack.run(x, torch.tensor([encode], device=x.device), table, torch.zeros(1, dtype=torch.int64, device=x.device), 0)
+    assert (sf.float() == scale).all()
+    assert (data[::2] == 0x70).all()
+    assert (pack.payload[::2] == 0x70).all()
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_nvfp4_bf16_pack_mixed_nan_matches_scalar(persistent):
+    _require_sm100()
+    from cuda.bindings import driver as cuda
+    from cudnn.moe_ep._nvfp4_pack import DualPack, PackTile
+
+    rows, width = 256, 128
+    x = torch.ones((rows, width), device="cuda", dtype=torch.bfloat16)
+    x[0, 0] = x[1, 17] = float("nan")
+    norm = torch.ones(1, device=x.device)
+    ref = torch.empty((rows, width // 2), device=x.device, dtype=torch.uint8)
+    sf = torch.empty((rows, width // 16), device=x.device, dtype=torch.float8_e4m3fn)
+    PackTile(width, x.dtype, token_axis=False, dequantize=False).run(x, norm, ref, sf)
+    bindings = SimpleNamespace(names=("fc2_b", "fc2_sfb"), count=2)
+    pack = DualPack(width, rows, x.dtype, x.device, bindings, "fc2_b", "fc2_sfb", peers=(1, rows, 1), persistent=persistent)
+    peer = torch.cat((x.flatten(), torch.ones(rows, device=x.device).view(x.dtype)))
+    ptrs = torch.tensor([peer.data_ptr()], device=x.device)
+    slots = torch.arange(rows, device=x.device)
+    prob = torch.empty(rows, device=x.device)
+    table = torch.zeros(2, device=x.device, dtype=torch.int64)
+    pack.receive(ptrs, slots, prob, (pack.payload, pack.sf), norm, table, slots[:1], 0, cuda.CUstream(torch.cuda.current_stream().cuda_stream), max_ctas=1)
+    assert torch.equal(pack.payload, ref)
+    linear_sf = pack.sf.permute(0, 1, 4, 3, 2, 5).reshape_as(sf)
+    assert torch.equal(linear_sf.view(torch.uint8), sf.view(torch.uint8))
+
+
+def test_nvfp4_peer_dx_rounds_after_division():
+    _require_sm100()
+    from cuda.bindings import driver as cuda
+    from cutlass import cute
+    from cudnn.moe_ep._nvfp4_peer import PeerKernels
+
+    peer = PeerKernels(1, 1024, 1)
+    heap = torch.zeros(peer.nbytes, device="cuda", dtype=torch.uint8)
+    # The quotient is just below the BF16 midpoint between 1.0078125 and 1.015625.
+    dx = torch.full((1, 1024), 3.03515625 - 2**-22, device=heap.device)
+    args = (
+        torch.tensor([heap.data_ptr()], device=heap.device),
+        torch.zeros(1, dtype=torch.int64, device=heap.device),
+        dx,
+        torch.zeros(1, device=heap.device),
+        torch.zeros(1, dtype=torch.int32, device=heap.device),
+        torch.tensor([3.0], device=heap.device),
+    )
+    put = cute.compile(
+        peer.put, *(cute.runtime.from_dlpack(t) for t in args), cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False), options="--enable-tvm-ffi"
+    )
+    put(*args, cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+    assert (heap[peer.dx : peer.dp].view(torch.bfloat16) == 1.0078125).all()
+
+
+def test_nvfp4_swiglu_dprob_divides_before_reduction_at_clamp_boundaries():
+    _require_sm100()
+    from cudnn.moe_ep._nvfp4_pack import DualPack
+
+    # After clamping, both lanes contribute exactly +/-1024 times the rounded grad / 3.
+    pre = torch.full((256, 512), 32.0, device="cuda")
+    pre[:, 1] = pre[:, 256] = 33.0
+    pre[1::2, 256:] *= -1
+    da = torch.zeros((256, 256), device=pre.device)
+    da[:, :2] = 3.03515625 - 2**-22
+    prob = torch.ones(256, device=pre.device)
+    dp = torch.empty_like(prob)
+    slots = torch.arange(256, device=pre.device)
+    bindings = SimpleNamespace(names=("fc1_b", "fc1_sfb"), count=2)
+    pack = DualPack(512, 256, pre.dtype, pre.device, bindings, "fc1_b", "fc1_sfb", activation=(32.0, 0, 1))
+    pre_ptr = torch.tensor([pre.data_ptr()], device=pre.device)
+    table = torch.zeros(2, dtype=torch.int64, device=pre.device)
+    pack.run_swiglu(pre_ptr, da, prob, slots, torch.tensor([3.0], device=pre.device), prob[:1], table, slots[:1], 0, dp)
+    expected = 2048 * (1.01171875 - 2**-23)
+    assert (dp[::2] == expected).all()
+    assert (dp[1::2] == -expected).all()
+    # Only the endpoint derivatives survive: dG in the low nibble, dU in the high nibble.
+    assert (pack.payload[::2, 0] == 0x07).all()
+    assert (pack.payload[1::2, 0] == 0x0F).all()
+    assert (pack.payload[:, 128] == 0x70).all()
+
+
+def _check_grouped_pack(grouped, data, sf, experts, ends):
+    # The separate reorder kernel is the reference for the fused grouped stores.
+    packed, scales = grouped.data.clone(), grouped.sf.clone()
+    grouped.bind(data, sf, experts, ends)
+    assert torch.equal(packed, grouped.data)
+    assert torch.equal(scales.view(torch.uint8), grouped.sf.view(torch.uint8))
+
+
+@pytest.mark.gpu_exclusive(own_device=True)
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize("indirect", [False, True])
+def test_nvfp4_repack_saved_stage_reuse(indirect):
+    _require_sm100()
+    from cudnn.moe_ep._nvfp4_pack import RepackSaved
+    from cudnn.moe_ep._nvfp4_wgrad import GroupedOperand
+    from warm_stress import StressCase, assert_warm_stress
+
+    # The second job on each CTA changes the norm and refills the division table.
+    tiles, width = 1024, 256
+    torch.manual_seed(51)
+    x = torch.randint(0, 256, (tiles * 256, width // 2), device="cuda", dtype=torch.uint8)
+    xs = torch.randint(16, 80, (tiles * 256, width // 16), device=x.device, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    data = torch.empty((tiles, width, 128), device=x.device, dtype=torch.uint8)
+    sf = torch.empty((tiles, width, 16), device=x.device, dtype=torch.float8_e4m3fn)
+    norms = torch.tensor([[3.0, 1.0], [35.0, 1.0]], device=x.device)
+    experts = torch.arange(tiles, device=x.device) // (tiles // 2)
+    encode = torch.tensor([7.0], device=x.device)
+    live = torch.tensor([tiles], device=x.device)
+    ends = torch.tensor([tiles * 128, tiles * 256], device=x.device, dtype=torch.int32)
+    grouped = GroupedOperand(width, tiles * 256, 2, x.device)
+    repack = RepackSaved(width, 0, rht_wgrad=True, fused_grouped=True, indirect_ptrs=indirect)
+    base = torch.zeros_like(live)
+    ptrs = torch.tensor([x.data_ptr(), xs.data_ptr(), data.data_ptr(), sf.data_ptr(), norms.data_ptr(), 0], device=x.device)
+
+    def launch():
+        if indirect:
+            repack.run_window(ptrs, experts, encode, live, base, tiles, grouped_dst=grouped, ends=ends)
+        else:
+            repack.run(x, xs, data, sf, norms, experts, encode, live, grouped_dst=grouped, ends=ends)
+
+    launch()
+    _check_grouped_pack(grouped, data, sf, experts, ends)
+    outputs = dict(data=data, sf=sf, grouped=grouped.data, grouped_sf=grouped.sf)
+    assert_warm_stress(StressCase("NVFP4 RepackSaved", launch, outputs, thread_blocks=1024, refills_per_launch=1))
+
+
+@pytest.mark.gpu_exclusive(own_device=True)
+@pytest.mark.xdist_group(name="gpu_exclusive")
+def test_nvfp4_dual_pack_stage_reuse():
+    _require_sm100()
+    from cuda.bindings import driver as cuda
+    from cudnn.moe_ep._nvfp4_pack import DualPack
+    from cudnn.moe_ep._nvfp4_wgrad import GroupedOperand
+    from warm_stress import StressCase, assert_warm_stress
+
+    rows, width = 16384, 256
+    torch.manual_seed(52)
+    # Peer layout places FP32 routing probabilities after BF16 input rows.
+    peer = torch.randn(rows * width + 2 * rows, device="cuda", dtype=torch.bfloat16)
+    peer[rows * width :].view(torch.float32).fill_(1.0)
+    dev = peer.device
+    ptrs = torch.tensor([peer.data_ptr()], device=dev)
+    slots = torch.arange(rows, device=dev)
+    prob = torch.empty(rows, device=dev)
+    data = torch.empty((width, rows // 2), dtype=torch.uint8, device=dev)
+    sf = torch.empty((width, rows // 16), dtype=torch.float8_e4m3fn, device=dev)
+    table = torch.tensor([data.data_ptr(), sf.data_ptr()], device=dev)
+    bindings = SimpleNamespace(names=("fc2_b", "fc2_sfb"), count=2)
+    pack = DualPack(width, rows, peer.dtype, dev, bindings, "fc2_b", "fc2_sfb", peers=(1, rows, 1), persistent=True, masked=True, fused_grouped_out=True)
+    norm = torch.tensor([3.0], device=dev)
+    base = torch.tensor([0, rows // 256], device=dev)
+    experts = torch.arange(rows // 256, device=dev) // (rows // 512)
+    ends = torch.tensor([rows // 2, rows], device=dev, dtype=torch.int32)
+    grouped = GroupedOperand(width, rows, 2, dev)
+    outputs = dict(feature=pack.payload, feature_sf=pack.sf, token=data, token_sf=sf, prob=prob, grouped=grouped.data, grouped_sf=grouped.sf)
+
+    def launch():
+        pack.receive(
+            ptrs,
+            slots,
+            prob,
+            (pack.payload, pack.sf),
+            norm,
+            table,
+            base,
+            0,
+            cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+            max_ctas=384,
+            grouped_a=grouped,
+            experts=experts,
+            group_ends=ends,
+        )
+
+    launch()
+    _check_grouped_pack(grouped, data, sf, experts, ends)
+    assert_warm_stress(StressCase("NVFP4 DualPack", launch, outputs, thread_blocks=384, refills_per_launch=1))
