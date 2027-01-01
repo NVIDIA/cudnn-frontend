@@ -32,7 +32,7 @@ def kda_cp_forward(
     -5.0, zero and zero respectively. Optional contiguous FP32 parameters
     have shapes [Hout] and [Hout,128]. Pass safe_gate=False for activated log gates.
     Activated beta [T, Hout] accepts the Q dtype or FP32. On SM90 the
-    wrapper packs Q/K and prepares FP32 log gates and beta. On SM100,
+    wrapper packs Q/K/V and prepares FP32 log gates and beta. On SM100,
     half-precision beta with odd Hout also uses FP32 storage for aligned
     token cuts. The wrapper materializes incompatible input views.
     The output is newly allocated with shape [T, Hout, 128] and the Q
@@ -74,7 +74,7 @@ def kda_cp_backward(dO, saved):
     d_dt_bias. Sum replicated parameter gradients across CP ranks in training.
     dO has the local output's shape, device and dtype. Pass the saved state
     returned by the corresponding forward. Broadcast, non-unit inner strides and TMA-incompatible
-    alignments on dO are materialized. Each newly allocated gradient matches its input's
+    alignments on dO are materialized; on SM90 padded dO views are also packed. Each newly allocated gradient matches its input's
     shape, device and dtype. Group members call in matching order. A different
     CUDA stream may consume the saved state while the plan remains open.
     """

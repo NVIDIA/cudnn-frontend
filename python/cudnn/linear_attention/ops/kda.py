@@ -2499,9 +2499,11 @@ def kimi_delta_attention_summary(
     outer strides with a unit innermost stride are supported, including empty
     sequences. Outputs must not overlap inputs or each other. No workspace is
     needed by the engine; compilation occurs when the graph plan is built.
-    The engine stages 16 tokens of keys and decay factors in shared memory
-    for 16 state rows, preserving direct FP32 recurrence order without a
-    global scratch buffer. This is not a tensor-core apply kernel. Warm the
+    For packed unseeded forward calls with at least 32 heads, the engine uses
+    one 128-row CTA per output matrix with eight lanes per row; smaller
+    launches and the general path stage 16 tokens of keys and decay factors in
+    shared memory for 16 state rows. Both preserve direct FP32 recurrence order
+    without a global scratch buffer. This is not a tensor-core apply kernel. Warm the
     public op before CUDA Graph capture.
     The public wrapper allocates outputs; the graph engine only writes caller
     buffers, on the handle's execution stream. Keep all bindings alive until

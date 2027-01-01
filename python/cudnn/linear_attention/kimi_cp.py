@@ -220,7 +220,7 @@ def _prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, strategy=None, pieces_pe
     if any(report[0] == 0 for report in reports):
         raise RuntimeError("KDA CP preparation failed on another rank")
     if any(report != reports[0] for report in reports[1:]):
-        raise ValueError("KDA CP ranks must supply identical document offsets and preparation options")
+        raise ValueError("KDA CP ranks must supply identical document offsets, preparation options and device family")
     return plan
 
 
@@ -244,6 +244,14 @@ def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split, 
     from .frost.engine import check_frost_la_runtime
 
     hopper = check_frost_la_runtime("KDA CP", state_chain_only=True) == 90
+    if hopper:
+        try:
+            from .cake import compiler
+
+            compiler.nvrtc_version()
+            compiler.cuda_include_dirs()
+        except Exception as exc:
+            raise NotImplementedError(f"KDA CP on SM90 requires NVRTC and CUDA headers: {exc}") from exc
     size, rank = dist.get_world_size(cp_group), dist.get_rank(cp_group)
     layout = Layout.from_bounds(bounds, size, rank)
     if layout.offsets[-1] > torch.iinfo(torch.int32).max:
@@ -499,7 +507,7 @@ def kda_cp_forward(
     # Normalize TMA operands before any receive is posted. Aligned THD views without a negative bit
     # keep their storage. The scalar beta and dbeta adapters require four-byte alignment.
     q, k, v, g = (_aligned_thd(x) for x in tensors[:4])
-    if beta.dtype != torch.float32 and heads % 2:
+    if beta.dtype != torch.float32 and (plan.hopper or heads % 2):
         # A token cut can start on an odd halfword, including in the gradient
         # destination. FP32 rows keep all subviews aligned in both directions.
         beta = beta.to(dtype=torch.float32, memory_format=torch.contiguous_format)
@@ -517,10 +525,10 @@ def kda_cp_forward(
         q, k = _qk_l2norm(q), _qk_l2norm(k)
     raw_gate = g if plan.hopper else None
     if plan.hopper:
-        # The state-only reverse scan requires packed rows. Pack once for
-        # both summaries and the local kernels, including preactivated inputs.
-        q, k = q.contiguous(), k.contiguous()
-        g, beta = _hopper_gate(g, gate).contiguous(), beta.float()
+        # The Hopper kernels and state-only reverse scan index packed rows.
+        # Pack once for summaries and local passes, including preactivated inputs.
+        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+        g = _hopper_gate(g, gate).contiguous()
     out, saved = _forward((q, k, v, g, beta), plan, scale, cadence, {} if plan.hopper else gate)
     saved.gate = gate
     saved.raw_qk = raw_qk

@@ -94,6 +94,13 @@ def test_short_chain_dispatch(monkeypatch):
         prepare_kda_cp(bounds, None, head_exchange=1)
 
     sys.modules["cudnn.linear_attention.frost.engine"].check_frost_la_runtime.return_value = 90
+    compiler_mock = Mock()
+    monkeypatch.setitem(sys.modules, "cudnn.linear_attention.cake", Mock(compiler=compiler_mock))
+    monkeypatch.setitem(sys.modules, "cudnn.linear_attention.cake.compiler", compiler_mock)
+    compiler_mock.cuda_include_dirs.side_effect = RuntimeError("missing cuda_bf16.h")
+    with pytest.raises(NotImplementedError, match="NVRTC.*CUDA headers"):
+        prepare_kda_cp(bounds, None, head_exchange=True)
+    compiler_mock.cuda_include_dirs.side_effect = None
     with closing(prepare_kda_cp(bounds, None, head_exchange=True)) as plan:
         assert plan.strategy_for_heads(64) == "head_exchange"
         assert plan.strategy_for_heads(16) == "pieces"
@@ -108,6 +115,15 @@ def test_short_chain_dispatch(monkeypatch):
         for options, error in (({"checkpoint_every_n_tokens": 16}, "checkpoint_every_n_tokens"), ({"use_qk_l2norm": 1}, "use_qk_l2norm")):
             with pytest.raises((TypeError, ValueError), match=error):
                 kda_cp_forward(q, q, q, q, q[:, :, 0], plan=plan, **options)
+        seen = {}
+        fake_saved = Mock()
+        monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+        monkeypatch.setattr("cudnn.linear_attention.kimi_cp._forward", lambda tensors, *args: (seen.setdefault("tensors", tensors)[0], fake_saved))
+        padded = torch.empty(slab, 2, 136, dtype=torch.bfloat16).zero_()[..., :128]
+        beta = torch.full((slab, 2), 0.5, dtype=torch.bfloat16)
+        kda_cp_forward(padded, padded, padded, padded, beta, plan=plan, safe_gate=False)
+        assert all(t.is_contiguous() for t in seen["tensors"])
+        assert seen["tensors"][3].dtype == torch.float32 and seen["tensors"][4].dtype == torch.float32
 
 
 @pytest.mark.L0
@@ -953,6 +969,7 @@ def test_calibration_rejects_invalid_rank_samples(invalid):
 
 
 @pytest.mark.L0
+@pytest.mark.cpu_only_test
 def test_head_exchange_benchmark_cp16(tmp_path, monkeypatch):
     import runpy
     import sys
@@ -976,6 +993,7 @@ def test_head_exchange_benchmark_cp16(tmp_path, monkeypatch):
 
 
 @pytest.mark.L0
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize(
     "options, error",
     [('{"gate":"safe-learned"}', "check learned gate parameter gradients"), ('{"use_qk_l2norm":true}', "pre-normalized Q/K")],
@@ -1449,9 +1467,38 @@ def test_cp_input_gradients(learn_amplitude, learn_bias):
     expected = torch.autograd.grad(value, [t for t in (x, a, b) if t.requires_grad], dy)
     actual = _hopper_gate(x, gate, dy)
     torch.testing.assert_close(tuple(g for g in actual if g is not None), expected)
+    if not learn_amplitude and not learn_bias:
+        x_bf16 = x.detach().bfloat16()
+        assert _qk_l2norm(x_bf16).dtype == torch.bfloat16
+        assert _qk_l2norm(x_bf16, dy.bfloat16()).dtype == torch.bfloat16
+        assert _hopper_gate(x_bf16, {}).dtype == torch.float32
+        assert torch.equal(_hopper_gate(x_bf16, {}), x_bf16.float())
+        (dg_bf16,) = _hopper_gate(x_bf16, {}, dy)
+        assert dg_bf16.dtype == torch.bfloat16 and torch.equal(dg_bf16, dy.bfloat16())
+
+
+def _require_hopper_cp_runtime(device):
+    import torch.distributed as dist
+    from cudnn.linear_attention.cake import compiler
+    from cudnn.linear_attention.frost.engine import check_frost_la_runtime
+
+    ok = 1
+    try:
+        if check_frost_la_runtime("KDA CP", state_chain_only=True) != 90:
+            ok = 0
+        else:
+            compiler.nvrtc_version()
+            compiler.cuda_include_dirs()
+    except Exception:
+        ok = 0
+    available = torch.tensor(ok, device=device)
+    dist.all_reduce(available, op=dist.ReduceOp.MIN)
+    if not available.item():
+        pytest.skip("a participating rank has no compatible SM90 KDA CP environment")
 
 
 @pytest.mark.L0
+@pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
 def test_hopper_cp_safe_gate_l2norm(monkeypatch):
     """Run under torchrun. A junction and an uneven head split exercise both transposes."""
@@ -1463,14 +1510,17 @@ def test_hopper_cp_safe_gate_l2norm(monkeypatch):
     from linear_attention.reference_kda import kda_reference
 
     size = int(os.environ.get("WORLD_SIZE", "1"))
-    if size not in (4, 8, 16) or "LOCAL_RANK" not in os.environ or not dist.is_nccl_available():
+    if size not in (4, 8, 16) or "LOCAL_RANK" not in os.environ or not torch.cuda.is_available() or not dist.is_nccl_available():
         pytest.skip("requires torchrun with 4, 8 or 16 NCCL ranks")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    if torch.cuda.get_device_capability(device) != (9, 0):
+        pytest.skip("requires SM90 GPUs")
     torch.cuda.set_device(device)
     own_group = not dist.is_initialized()
     if own_group:
         dist.init_process_group("nccl", device_id=device)
     try:
+        _require_hopper_cp_runtime(device)
         group, rank = dist.group.WORLD, dist.get_rank()
         # Keep the head split uneven. CP16 also exercises the wide H/M kernel.
         slab, heads = 32, 2 * size + 1
