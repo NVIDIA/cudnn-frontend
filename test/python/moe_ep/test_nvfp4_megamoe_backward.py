@@ -1943,6 +1943,12 @@ def test_nvfp4_from_master_2d_inplace_out_contracts():
     aliased_overlap_fw = replace(fw_f, fc1_weight=aliased_full)
     with pytest.raises(ValueError, match="overlap|alias"):
         MoeEpNvfp4ForwardWeights.from_master_2d(aliased_in, w2_b, fused_forward=True, out=(aliased_overlap_fw, bw_f))
+    # Reordering forces a stack. The original expert still aliases the output.
+    reordered = list(reversed(aliased_in.unbind()))
+    with pytest.raises(ValueError, match="alias"):
+        MoeEpNvfp4ForwardWeights.from_master_2d(reordered, w2_b, fused_forward=True, out=(aliased_overlap_fw, bw_f))
+    with pytest.raises(ValueError, match="alias"):
+        MoeEpNvfp4FusedForwardWeights.from_master_2d(reordered, w2_b, out=aliased_overlap_fw)
     # Reject non-contiguous view sharing data_ptr() with out.fc1_norm_const (same_slot requires contiguity).
     expanded_norm = fw_f.fc1_norm_const[:1].expand(e)
     with pytest.raises(ValueError, match="overlap|alias"):
@@ -2594,7 +2600,7 @@ def test_nvfp4_auto_backward_norms_deferred_wgrad_parity_and_contracts(dy_only):
         assert torch.equal(dw2_m, dw2_in_a)
 
 
-def _auto_dy_ep8_worker(rank, init_file, fused_fwd):
+def _auto_dy_ep8_worker(rank, init_file, fused_fwd, dy_only):
     from datetime import timedelta
     from unittest.mock import patch
 
@@ -2609,7 +2615,10 @@ def _auto_dy_ep8_worker(rank, init_file, fused_fwd):
         torch.manual_seed(231)
         t, e, h, i, k = 64, 4, 256, 256, 2
         cfg = _make_cfg(e=8 * e, fused_fwd=fused_fwd, validation_mode="trusted")
-        cfg = replace(cfg, parallel=MoeEpParallelConfig(ep_group=dist.group.WORLD, max_tokens_per_rank=t), data_path=replace(cfg.data_path, dy_norm=None))
+        cfg = replace(cfg, parallel=MoeEpParallelConfig(ep_group=dist.group.WORLD, max_tokens_per_rank=t))
+        if dy_only:
+            path = replace(cfg.data_path, input_norm="weights", fc1_norm="weights", dy_norm=None, dgu_norm=1.0, x_wgrad_norm=1.0, a_wgrad_norm=1.0)
+            cfg = replace(cfg, data_path=path)
         # Rank 0 owns the experts receiving rank 1's gradients but has no local tokens.
         n = (0, t, 1, 17, 31, 32, 63, t)[rank]
         x = torch.randn((n, h), device=dev, dtype=torch.bfloat16) * 0.5
@@ -2674,8 +2683,8 @@ def _auto_dy_ep8_worker(rank, init_file, fused_fwd):
 
 
 @pytest.mark.gpu_exclusive
-@pytest.mark.parametrize("fused_fwd", [True, False], ids=["fused", "logical"])
-def test_nvfp4_auto_dy_ep8(tmp_path, monkeypatch, fused_fwd):
+@pytest.mark.parametrize("fused_fwd,dy_only", [(True, True), (False, True), (False, False)], ids=["fused", "logical", "logical-current"])
+def test_nvfp4_auto_dy_ep8(tmp_path, monkeypatch, fused_fwd, dy_only):
     """Remote experts must scale received gradients even when local dy is zero."""
     from moe_ep.moe_ep_test_support import _join_spawned_with_deadline
 
@@ -2685,7 +2694,7 @@ def test_nvfp4_auto_dy_ep8(tmp_path, monkeypatch, fused_fwd):
     if not all(torch.cuda.can_device_access_peer(i, j) for i in range(8) for j in range(8) if i != j):
         pytest.skip("EP8 requires peer access across all eight GPUs")
     monkeypatch.setenv("NVIDIA_IMEX_CHANNELS", "0")
-    workers = torch.multiprocessing.spawn(_auto_dy_ep8_worker, args=(str(tmp_path / "init"), fused_fwd), nprocs=8, join=False)
+    workers = torch.multiprocessing.spawn(_auto_dy_ep8_worker, args=(str(tmp_path / "init"), fused_fwd, dy_only), nprocs=8, join=False)
     _join_spawned_with_deadline(workers, timeout_seconds=360, what="NVFP4 automatic dy scaling")
 
 
@@ -2924,8 +2933,9 @@ def test_nvfp4_megamoe_from_master_2d_per_expert_sequences(monkeypatch):
     stacked_refs = []
 
     def tracking_stack(*args, **kwargs):
-        if stacked_refs:
-            assert stacked_refs[-1]() is None, "previous projection stack must be released before stacking the next"
+        if stacked_refs and stacked_refs[-1]() is not None:
+            # Pytest assertion formatting of a live tensor would re-enter torch.stack.
+            pytest.fail("previous projection stack must be released before stacking the next")
         res = orig_stack(*args, **kwargs)
         stacked_refs.append(weakref.ref(res))
         return res
@@ -2933,7 +2943,9 @@ def test_nvfp4_megamoe_from_master_2d_per_expert_sequences(monkeypatch):
     with monkeypatch.context() as mp:
         mp.setattr(torch, "stack", tracking_stack)
         assert_packs_equal(*MoeEpNvfp4ForwardWeights.from_master_2d(w1_sep, w2_sep, fused_forward=True), fw_ref_fused, bw_ref_fused)
-    assert len(stacked_refs) == 2 and stacked_refs[-1]() is None
+        MoeEpNvfp4ForwardWeights.from_master_2d(w1_sep, w2_sep, fused_forward=True, out=(fw_ref_fused, bw_ref_fused))
+        MoeEpNvfp4FusedForwardWeights.from_master_2d(w1_sep, w2_sep, out=fw_only_ref)
+    assert len(stacked_refs) == 6 and stacked_refs[-1]() is None
     assert_packs_equal(MoeEpNvfp4FusedForwardWeights.from_master_2d(w1_sep, w2_sep), None, fw_only_ref, None)
 
     w1_neg_3d, w2_neg_3d = torch._neg_view(w1), torch._neg_view(w2)
@@ -3179,6 +3191,7 @@ def test_nvfp4_recompute_replay_without_recompile(monkeypatch):
         w1, w2, input_norm=torch.tensor([3.0], device=dev), fc1_norm_const=torch.tensor([1.0, 3.0, 7.0, 35.0], device=dev), fused_forward=True
     )
     cfg = _make_cfg(t=t, e=e, h=h, i=i, k=k, sr=True, rht_wgrad=True, recompute_fc1=True)
+    cfg = replace(cfg, data_path=replace(cfg.data_path, input_norm="weights", fc1_norm="weights"))
     with MoeEp(cfg) as op:
         reqs = op.prepare_training(device=dev)
 
@@ -3213,6 +3226,8 @@ def test_nvfp4_recompute_replay_without_recompile(monkeypatch):
             return outputs | {name: value for name, value in vars(rec).items() if value is not None}
 
         expected = assert_replays(run, repeats=3)
+        assert torch.equal(expected["activation_norms"][:, 0], fw.input_norm.expand(e))
+        assert torch.equal(expected["activation_norms"][:, 1], fw.fc1_norm_const)
         rec = forward()
         outputs = {name: torch.empty_like(expected[name]) for name in ("dx", "dp", "dw1", "dw2")}
         ref = {name: expected[name] for name in outputs}

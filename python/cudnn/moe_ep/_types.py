@@ -175,7 +175,7 @@ def _materialize_master_weights(spec: torch.Tensor | list[torch.Tensor]) -> torc
     return torch.stack([t.detach().resolve_neg() for t in items], dim=0)
 
 
-def _quantize_master_pair(w1, w2, input_norm, fc1_norm_const, w1_norm, w2_norm, *, fused_forward, return_transpose):
+def _quantize_master_pair(w1, w2, input_norm, fc1_norm_const, w1_norm, w2_norm, *, fused_forward, return_transpose, out=None):
     """Validate both master weights, then pack one projection at a time."""
     w1_shape, w1_dev, w1_spec = _inspect_master_weights(w1)
     w2_shape, w2_dev, w2_spec = _inspect_master_weights(w2)
@@ -204,6 +204,25 @@ def _quantize_master_pair(w1, w2, input_norm, fc1_norm_const, w1_norm, w2_norm, 
             raise ValueError("fc1_norm_const must not be a lazy-negative view")
     w1_n_arg = None if w1_norm is None else positive_fp32(w1_norm, "w1_norm")
     w2_n_arg = None if w2_norm is None else positive_fp32(w2_norm, "w2_norm")
+    if out is not None:
+        # Validate the original expert views before any stacking can hide overlap.
+        if return_transpose:
+            _validate_master_2d_out_pair(
+                out,
+                e=e,
+                h=h,
+                i=i,
+                device=w1_dev,
+                fused_forward=fused_forward,
+                w1=w1_spec,
+                w2=w2_spec,
+                input_norm=input_norm,
+                fc1_norm_const=fc1_norm_const,
+                w1_n_arg=w1_n_arg,
+                w2_n_arg=w2_n_arg,
+            )
+        else:
+            _validate_fused_forward_out(out, e=e, h=h, i=i, device=w1_dev, w1=w1_spec, w2=w2_spec, input_norm=input_norm, fc1_norm_const=fc1_norm_const)
     dev = w1_dev
     from ._nvfp4_compat import require_nvfp4_cutedsl
 
@@ -230,8 +249,8 @@ def _quantize_master_pair(w1, w2, input_norm, fc1_norm_const, w1_norm, w2_norm, 
 
     validate_tensor(w1_spec)
     validate_tensor(w2_spec)
-    in_norm = _master_norm(input_norm, 1, dev, fresh=True)
-    a1_norm = _master_norm(fc1_norm_const, e, dev, fresh=True)
+    in_norm = _master_norm(input_norm, 1, dev, fresh=out is None)
+    a1_norm = _master_norm(fc1_norm_const, e, dev, fresh=out is None)
     enc1 = None if w1_n_arg is None else torch.tensor([w1_n_arg], dtype=torch.float32, device=dev)
     enc2 = None if w2_n_arg is None else torch.tensor([w2_n_arg], dtype=torch.float32, device=dev)
 
@@ -645,8 +664,8 @@ def _collect_fw_out_tensors(
 def _validate_out_aliasing(
     writable: dict[str, torch.Tensor],
     *,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
+    w1: torch.Tensor | list[torch.Tensor],
+    w2: torch.Tensor | list[torch.Tensor],
     input_norm: torch.Tensor | None,
     fc1_norm_const: torch.Tensor | None,
     out_fw,
@@ -658,7 +677,13 @@ def _validate_out_aliasing(
             if tensor.is_inference():
                 raise RuntimeError(f"out.{name} is an inference tensor and can only be updated in inference mode")
     validate_training_non_aliasing(writable)
-    validate_readonly_against_outputs({"w1": w1, "w2": w2}, writable)
+    masters = {}
+    for name, spec in (("w1", w1), ("w2", w2)):
+        if isinstance(spec, torch.Tensor):
+            masters[name] = spec
+        else:
+            masters.update({f"{name}[{idx}]": t for idx, t in enumerate(spec)})
+    validate_readonly_against_outputs(masters, writable)
     if input_norm is not None:
         same_slot = (
             input_norm.device == out_fw.input_norm.device
@@ -688,8 +713,8 @@ def _validate_fused_forward_out(
     h: int,
     i: int,
     device: torch.device,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
+    w1: torch.Tensor | list[torch.Tensor],
+    w2: torch.Tensor | list[torch.Tensor],
     input_norm: torch.Tensor | None,
     fc1_norm_const: torch.Tensor | None,
 ) -> None:
@@ -705,9 +730,8 @@ def _validate_master_2d_out_pair(
     i: int,
     device: torch.device,
     fused_forward: bool,
-    swz_t: bool,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
+    w1: torch.Tensor | list[torch.Tensor],
+    w2: torch.Tensor | list[torch.Tensor],
     input_norm: torch.Tensor | None,
     fc1_norm_const: torch.Tensor | None,
     w1_n_arg: float | None,
@@ -719,13 +743,13 @@ def _validate_master_2d_out_pair(
     writable = _collect_fw_out_tensors(out_fw, e=e, h=h, i=i, device=device, fused_forward=fused_forward)
     if not isinstance(out_bw, MoeEpNvfp4BackwardWeights):
         raise TypeError(f"out[1] must be MoeEpNvfp4BackwardWeights, got {type(out_bw).__name__}")
-    if out_bw.scales_swizzled != swz_t:
-        raise ValueError(f"out[1].scales_swizzled ({out_bw.scales_swizzled}) must match fused_forward layout ({swz_t})")
+    if out_bw.scales_swizzled != fused_forward:
+        raise ValueError(f"out[1].scales_swizzled ({out_bw.scales_swizzled}) must match fused_forward layout ({fused_forward})")
     if out_bw.w1_transpose.logical_shape != (e, h, 2 * i) or out_bw.w2_transpose.logical_shape != (e, i, h):
         raise ValueError("out[1] backward weight logical shapes do not match master weights")
     fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
     valid_payload = (torch.uint8, fp4_dtype) if fp4_dtype is not None else (torch.uint8,)
-    align = 16 if swz_t else 0
+    align = 16 if fused_forward else 0
     _check_out_tensor(out_bw.w1_transpose.data, name="bw.w1_transpose.data", shape=(e, h, i), dtypes=valid_payload, device=device, align=align)
     _check_out_tensor(
         out_bw.w1_transpose.scale, name="bw.w1_transpose.scale", shape=(e, h, 2 * i // 16), dtypes=(torch.float8_e4m3fn,), device=device, align=align
@@ -862,8 +886,8 @@ class MoeEpNvfp4ForwardWeights:
         Pass the corresponding output fields to reuse their values when repacking.
 
         When ``out=(fw, bw)`` is supplied, validates that ``fw`` and ``bw`` match the
-        requested geometry, device, layout, contiguity, alignment, and non-aliasing
-        contracts, updates their tensors in place (preserving device addresses so
+        requested geometry, device, layout, contiguity and alignment, checks for
+        overlap with each original master slice, updates their tensors in place (preserving device addresses so
         direct-weight CUDA graphs stay cached across optimizer steps), and returns
         ``out``. Auto-amax quantization (``w1_norm=None`` / ``w2_norm=None``) requires
         tensor ``bw.w1_norm`` / ``bw.w2_norm`` fields; explicit float norms must match
@@ -871,85 +895,15 @@ class MoeEpNvfp4ForwardWeights:
         repacking. Writes run on the current stream and affect all views of ``out``.
         Outputs containing inference tensors require ``torch.inference_mode()``.
         """
-        w1_shape, w1_dev, w1_spec = _inspect_master_weights(w1)
-        w2_shape, w2_dev, w2_spec = _inspect_master_weights(w2)
-        if (
-            len(w1_shape) != 3
-            or len(w2_shape) != 3
-            or w1_dev.type != "cuda"
-            or w2_dev != w1_dev
-            or w1_shape[1] % 2 != 0
-            or w2_shape != (w1_shape[0], w1_shape[2], w1_shape[1] // 2)
-        ):
-            raise ValueError("expected master weights [E,2I,H] and [E,H,I] on one CUDA device")
-        e, two_i, h = w1_shape
-        i = two_i // 2
-        if min(e, i, h) < 1 or (fused_forward and (h % 128 or i % 128)) or (not fused_forward and (h % 16 or i % 16)):
-            raise ValueError("invalid TRT-native NVFP4 matrix or scale geometry" if fused_forward else "invalid NVFP4 master weight dimensions")
-        if input_norm is not None:
-            if not isinstance(input_norm, torch.Tensor) or input_norm.numel() != 1:
-                raise ValueError("input_norm must be a 1-element torch.Tensor")
-            if input_norm.is_neg():
-                raise ValueError("input_norm must not be a lazy-negative view")
-        if fc1_norm_const is not None:
-            if not isinstance(fc1_norm_const, torch.Tensor) or fc1_norm_const.numel() != e:
-                raise ValueError(f"fc1_norm_const must be a torch.Tensor with {e} elements")
-            if fc1_norm_const.is_neg():
-                raise ValueError("fc1_norm_const must not be a lazy-negative view")
-        w1_n_arg = None if w1_norm is None else positive_fp32(w1_norm, "w1_norm")
-        w2_n_arg = None if w2_norm is None else positive_fp32(w2_norm, "w2_norm")
-        dev = w1_dev
-        swz_t = bool(fused_forward and h % 128 == 0 and i % 128 == 0)
+        (e, h, i), q1, q2, scales, bw = _quantize_master_pair(
+            w1, w2, input_norm, fc1_norm_const, w1_norm, w2_norm, fused_forward=fused_forward, return_transpose=True, out=out
+        )
         if out is not None:
-            w1_t = _materialize_master_weights(w1_spec)
-            w2_t = _materialize_master_weights(w2_spec)
-            _validate_master_2d_out_pair(
-                out,
-                e=e,
-                h=h,
-                i=i,
-                device=dev,
-                fused_forward=fused_forward,
-                swz_t=swz_t,
-                w1=w1_t,
-                w2=w2_t,
-                input_norm=input_norm,
-                fc1_norm_const=fc1_norm_const,
-                w1_n_arg=w1_n_arg,
-                w2_n_arg=w2_n_arg,
-            )
-            from ._nvfp4_compat import require_nvfp4_cutedsl
-
-            require_nvfp4_cutedsl("NVFP4 master weight quantization", dev)
-            from cudnn.ops import nvfp4_weight_2d_quantize_forward
-
-            in_norm = _master_norm(input_norm, 1, dev, fresh=False)
-            a1_norm = _master_norm(fc1_norm_const, e, dev, fresh=False)
-            enc1 = None if w1_n_arg is None else torch.tensor([w1_n_arg], dtype=torch.float32, device=dev)
-            enc2 = None if w2_n_arg is None else torch.tensor([w2_n_arg], dtype=torch.float32, device=dev)
-            w1_t = w1_t.resolve_neg()
-            w2_t = w2_t.resolve_neg()
-            if fused_forward:
-                q1 = nvfp4_weight_2d_quantize_forward(
-                    w1_t, enc1, return_transpose=True, swizzle_scales=True, swizzle_transpose_scales=swz_t, gate_up_interleave=True
-                )
-                q2 = nvfp4_weight_2d_quantize_forward(
-                    w2_t, enc2, return_transpose=True, swizzle_scales=True, swizzle_transpose_scales=swz_t, gate_up_interleave=False
-                )
-            else:
-                q1 = nvfp4_weight_2d_quantize_forward(w1_t, enc1, return_transpose=True, swizzle_scales=False)
-                q2 = nvfp4_weight_2d_quantize_forward(w2_t, enc2, return_transpose=True, swizzle_scales=False)
-            w1_n = w1_n_arg if w1_n_arg is not None else q1["encode_scale"]
-            w2_n = w2_n_arg if w2_n_arg is not None else q2["encode_scale"]
-            fc31_alpha = (q1["decode_scale"] / in_norm).expand(e).contiguous().to(torch.float32)
-            fc2_alpha = (q2["decode_scale"] / a1_norm).to(torch.float32)
+            in_norm, a1_norm, fc31_alpha, fc2_alpha = scales
+            w1_n, w2_n = bw.w1_norm, bw.w2_norm
             out_fw, out_bw = out
             combined = torch.cat((in_norm.reshape(1), a1_norm, fc31_alpha, fc2_alpha))
             torch._assert_async((torch.isfinite(combined) & (combined > 0)).all(), "NVFP4 checkpoint scales must contain finite positive values")
-            if isinstance(w1_n, torch.Tensor):
-                torch._assert_async((torch.isfinite(w1_n) & (w1_n > 0)).all(), "w1_norm must contain a finite positive FP32 scale")
-            if isinstance(w2_n, torch.Tensor):
-                torch._assert_async((torch.isfinite(w2_n) & (w2_n > 0)).all(), "w2_norm must contain a finite positive FP32 scale")
             if fused_forward:
                 out_fw.fc1_weight.view(torch.uint8).copy_(q1["packed_tensor"].view(torch.uint8))
                 out_fw.fc1_weight_sf.view(torch.uint8).copy_(q1["scale_tensor"].view(torch.uint8).reshape(out_fw.fc1_weight_sf.shape))
@@ -982,9 +936,6 @@ class MoeEpNvfp4ForwardWeights:
                     out_bw.w2_norm.fill_(w2_n)
             return out_fw, out_bw
 
-        (e, h, i), q1, q2, scales, bw = _quantize_master_pair(
-            w1, w2, input_norm, fc1_norm_const, w1_norm, w2_norm, fused_forward=fused_forward, return_transpose=True
-        )
         if fused_forward:
             return _fused_master_pack(MoeEpNvfp4FusedForwardWeights, e, q1, q2, scales), bw
 
@@ -1109,64 +1060,15 @@ class MoeEpNvfp4FusedForwardWeights:
         and must contain finite positive values (validated asynchronously on CUDA). Optional
         ``w1_norm`` / ``w2_norm`` supply explicit positive FP32 global scales; when omitted,
         auto-amax 2D block scaling is computed on device. When ``out`` is supplied, validates
-        its geometry, device, contiguity, alignment, and non-aliasing contracts, updates its
+        its geometry, device, contiguity, alignment and non-aliasing with the original
+        master slices before stacking, updates its
         tensors in place while preserving device addresses, and returns ``out``.
         """
+        (e, _, _), q1, q2, scales, _ = _quantize_master_pair(
+            w1, w2, input_norm, fc1_norm_const, w1_norm, w2_norm, fused_forward=True, return_transpose=False, out=out
+        )
         if out is not None:
-            w1_shape, w1_dev, w1_spec = _inspect_master_weights(w1)
-            w2_shape, w2_dev, w2_spec = _inspect_master_weights(w2)
-            if (
-                len(w1_shape) != 3
-                or len(w2_shape) != 3
-                or w1_dev.type != "cuda"
-                or w2_dev != w1_dev
-                or w1_shape[1] % 2 != 0
-                or w2_shape != (w1_shape[0], w1_shape[2], w1_shape[1] // 2)
-            ):
-                raise ValueError("expected master weights [E,2I,H] and [E,H,I] on one CUDA device")
-            e, two_i, h = w1_shape
-            i = two_i // 2
-            if min(e, i, h) < 1 or h % 128 or i % 128:
-                raise ValueError("invalid TRT-native NVFP4 matrix or scale geometry")
-            if input_norm is not None:
-                if not isinstance(input_norm, torch.Tensor) or input_norm.numel() != 1:
-                    raise ValueError("input_norm must be a 1-element torch.Tensor")
-                if input_norm.is_neg():
-                    raise ValueError("input_norm must not be a lazy-negative view")
-            if fc1_norm_const is not None:
-                if not isinstance(fc1_norm_const, torch.Tensor) or fc1_norm_const.numel() != e:
-                    raise ValueError(f"fc1_norm_const must be a torch.Tensor with {e} elements")
-                if fc1_norm_const.is_neg():
-                    raise ValueError("fc1_norm_const must not be a lazy-negative view")
-            w1_norm_f = None if w1_norm is None else positive_fp32(w1_norm, "w1_norm")
-            w2_norm_f = None if w2_norm is None else positive_fp32(w2_norm, "w2_norm")
-            dev = w1_dev
-            w1_t = _materialize_master_weights(w1_spec)
-            w2_t = _materialize_master_weights(w2_spec)
-            _validate_fused_forward_out(
-                out,
-                e=e,
-                h=h,
-                i=i,
-                device=dev,
-                w1=w1_t,
-                w2=w2_t,
-                input_norm=input_norm,
-                fc1_norm_const=fc1_norm_const,
-            )
-            from ._nvfp4_compat import require_nvfp4_cutedsl
-
-            require_nvfp4_cutedsl("NVFP4 master weight quantization", dev)
-            from cudnn.ops import nvfp4_weight_2d_quantize_forward
-
-            in_norm = _master_norm(input_norm, 1, dev, fresh=False)
-            a1_norm = _master_norm(fc1_norm_const, e, dev, fresh=False)
-            enc1 = None if w1_norm_f is None else torch.tensor([w1_norm_f], dtype=torch.float32, device=dev)
-            enc2 = None if w2_norm_f is None else torch.tensor([w2_norm_f], dtype=torch.float32, device=dev)
-            q1 = nvfp4_weight_2d_quantize_forward(w1_t.resolve_neg(), enc1, return_transpose=False, swizzle_scales=True, gate_up_interleave=True)
-            q2 = nvfp4_weight_2d_quantize_forward(w2_t.resolve_neg(), enc2, return_transpose=False, swizzle_scales=True, gate_up_interleave=False)
-            fc31_alpha = (q1["decode_scale"] / in_norm).expand(e).contiguous().to(torch.float32)
-            fc2_alpha = (q2["decode_scale"] / a1_norm).to(torch.float32)
+            in_norm, a1_norm, fc31_alpha, fc2_alpha = scales
             combined = torch.cat((in_norm.reshape(1), a1_norm, fc31_alpha, fc2_alpha))
             torch._assert_async((torch.isfinite(combined) & (combined > 0)).all(), "NVFP4 checkpoint scales must contain finite positive values")
             out.fc1_weight.view(torch.uint8).copy_(q1["packed_tensor"].view(torch.uint8))
@@ -1180,7 +1082,6 @@ class MoeEpNvfp4FusedForwardWeights:
             out.fc31_alpha.copy_(fc31_alpha)
             out.fc2_alpha.copy_(fc2_alpha)
             return out
-        (e, _, _), q1, q2, scales, _ = _quantize_master_pair(w1, w2, input_norm, fc1_norm_const, w1_norm, w2_norm, fused_forward=True, return_transpose=False)
         return _fused_master_pack(cls, e, q1, q2, scales)
 
 

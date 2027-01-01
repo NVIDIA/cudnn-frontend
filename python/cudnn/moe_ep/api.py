@@ -1700,7 +1700,9 @@ class MoeEp:
         allocated automatically via :meth:`alloc_training_backward_outputs` with
         ``inline_wgrad=(dw1 is not None)``. On EP8, automatic ``dy_norm`` uses the
         maximum absolute gradient across all ranks, shared through the existing
-        input barrier. On EP2+, NVFP4 backward validates arguments and buffers
+        input barrier. As in forward, strict eager validation synchronizes to
+        check nonempty expert IDs. Trusted mode and graph replay require the
+        caller to ensure valid IDs. On EP2+, NVFP4 backward validates arguments and buffers
         rank-locally before peer barriers and provides no coordinated retry guarantee;
         callers must ensure every rank supplies valid matching buffers before entry.
         Optional NVFP4 arguments:

@@ -995,8 +995,11 @@ The maxima depend on the batch.
 
 From `test/python`, run
 `CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -m L0 moe_ep/test_nvfp4_megamoe_backward.py -k auto_dy_ep8`.
-Both cases passed on eight B300 GPUs with PyTorch 2.12.1+cu130 and CuTe DSL
-4.8.0 using the implementation at `4191ec8f5`. SM100 and SM107 remain unverified.
+The fused and logical dY-only cases passed on eight B300 GPUs with PyTorch
+2.12.1+cu130 and CuTe DSL 4.8.0 at `4191ec8f5`. Those cases explicitly use
+checkpoint forward norms and unit dGU and WGrad norms. The additional
+`logical-current` case uses automatic scaling for all six norms.
+SM100 and SM107 remain unverified.
 
 Each case captures the first backward after fused or logical forward. With
 H and I equal to 256, four local experts, top-k 2 and 0 to 64 tokens per

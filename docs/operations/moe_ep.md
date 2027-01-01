@@ -1178,9 +1178,10 @@ requirements apply.
   full-capacity buffers.
 - **Host synchronization**. Scale reductions, delayed history updates and the
   automatic RNG counter run on the GPU without a host readback. The default
-  `validation_mode="strict"` checks nonempty expert IDs on the host in eager
-  forward, which synchronizes. Use `validation_mode="trusted"` only when the
-  caller guarantees valid routes. During CUDA Graph capture the ID check is
+  `validation_mode="strict"` reads back the validity check for nonempty
+  expert IDs in both eager forward and backward. Each read synchronizes the
+  host. Use `validation_mode="trusted"` only when the caller guarantees valid
+  routes. During CUDA Graph capture the ID check is
   skipped, so every replay must also receive valid IDs. Prepare and warm up
   the intended paths before capture. The synchronization claim excludes
   setup, warmup and explicit record compaction.
