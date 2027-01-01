@@ -72,6 +72,7 @@ from ._validation import (
     validate_native_discrete_backward_weights,
     validate_native_discrete_forward_weights,
     validate_native_forward_weights,
+    validate_readonly_against_outputs,
     validate_shared_activation_scale,
     validate_training_backward_outputs,
     validate_training_discrete_wgrad_outputs,
@@ -1733,9 +1734,11 @@ class MoeEp:
         For ``MoeFormat.NVFP4``, pass ``forward_record`` (from :meth:`training_forward`),
         ``weights`` (:class:`MoeEpNvfp4BackwardWeights`), and ``out``
         (:class:`MoeEpTrainingBackwardOutputs`); MXFP8-only positional/record kwargs
-        must be ``None``. On EP2+, NVFP4 backward validates arguments and buffers
-        rank-locally before peer barriers and provides no coordinated retry guarantee;
-        callers must ensure every rank supplies valid matching buffers before entry.
+        must be ``None``. On EP8, automatic ``dy_norm`` uses the maximum absolute
+        gradient across all ranks, shared through the existing input barrier.
+        NVFP4 backward validates arguments and buffers rank-locally before EP8
+        communication and provides no coordinated retry guarantee. Callers must
+        ensure every rank supplies valid matching buffers before entry.
         Optional NVFP4 arguments:
 
         - ``overlap``: Overlap peer transport and WGrad repacking across streams (default ``True``).
@@ -2056,7 +2059,7 @@ class MoeEp:
                 if out is not None:
                     if not isinstance(out, MoeEpTrainingWgradOutputs):
                         raise TypeError(f"NVFP4 training_wgrad expects MoeEpTrainingWgradOutputs or dw1/dw2, got {type(out).__name__}")
-                    operand_tensors = st.validate_wgrad_operands(operands)
+                    operand_tensors, norm_tensors = st.validate_wgrad_operands(operands)
                     e_loc, h_dim, i_dim = st.topology.experts_per_rank, st.h, st.i
                     for name, buf, expected_shape in (
                         ("out.fc1", out.fc1, (e_loc, h_dim, 2 * i_dim)),
@@ -2077,6 +2080,8 @@ class MoeEp:
                     if not (fc2_t.is_contiguous() or out.fc2.is_contiguous()):
                         raise ValueError("MoeEpTrainingWgradOutputs.fc2 must be contiguous in GEMM_ROW_MAJOR or WEIGHT_ROW_MAJOR transpose layout")
                     validate_training_non_aliasing(dict(operand_tensors, out_fc1=out.fc1, out_fc2=out.fc2))
+                    if norm_tensors:
+                        validate_readonly_against_outputs(norm_tensors, {"out_fc1": out.fc1, "out_fc2": out.fc2})
                     with torch.cuda.device(st.device):
                         if fc1_t.is_contiguous():
                             dw1 = fc1_t

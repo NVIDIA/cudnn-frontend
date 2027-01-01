@@ -879,7 +879,10 @@ class MoeEpTrainingWgradOperands:
     ``fc1_b`` ``(tiles, 2I, 128)`` / ``fc1_sfb`` ``(tiles, 2I, 16)``,
     ``fc2_a`` ``(tiles, I, 128)`` / ``fc2_sfa`` ``(tiles, I, 16)``, and
     ``fc2_b`` ``(tiles, H, 128)`` / ``fc2_sfb`` ``(tiles, H, 16)``, together
-    with ``encoding_norms`` matching the prepared ``MoeEpDataPathConfig``.
+    with ``encoding_norms`` in the order ``(x_wgrad_norm, dgu_norm, a_wgrad_norm,
+    dy_norm)``. Fixed scales are floats. Automatic scales are 1-element FP32
+    CUDA tensors saved by backward. Keep them unchanged with the packed
+    operands until deferred WGrad completes.
 
     For expert ``e``, the physical segment starts at zero or
     ``expert_offsets[e - 1]`` and ends at ``expert_offsets[e]``.  The first
@@ -899,7 +902,7 @@ class MoeEpTrainingWgradOperands:
     fc2_sfb: torch.Tensor
     expert_offsets: torch.Tensor
     valid_route_counts: torch.Tensor
-    encoding_norms: tuple[float, float, float, float] | None = None
+    encoding_norms: tuple[float | torch.Tensor, float | torch.Tensor, float | torch.Tensor, float | torch.Tensor] | None = None
 
 
 class MoeEpWgradLayout(str, Enum):

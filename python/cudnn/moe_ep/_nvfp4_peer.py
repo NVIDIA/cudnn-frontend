@@ -233,20 +233,40 @@ class PeerKernels:
         self.publish(base, slots, dx, dp, gen, divisor).launch(grid=(slots.shape[0], self.chunks, 1), block=(self.threads, 1, 1), stream=stream)
 
 
+@cute.kernel
+def _peer_amax_kernel(slots: cute.Tensor, result: cute.Tensor):
+    maximum = cutlass.Float32(0.0)
+    for rank in cutlass.range_constexpr(slots.shape[0]):
+        ptr = cute.make_ptr(cutlass.Float32, slots[rank], AddressSpace.gmem)
+        maximum = cute.arch.fmax(maximum, cute.arch.load(ptr, cutlass.Float32))
+    result[0] = maximum
+
+
+_peer_amax_kernel.set_name_prefix("cudnn")
+
+
+@cute.jit
+def _peer_amax(slots: cute.Tensor, result: cute.Tensor, stream: cuda.CUstream):
+    _peer_amax_kernel(slots, result).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
+
+
 class TileExchange:
     def __init__(self, state, *, connect):
         t, h, k = state.max_tokens, state.h, state.k
         kernel = PeerKernels(t, h, k)
         self.handle = None
+        share_amax = state.topology.ep_size > 1 and state.path.dy_norm is None
         if state.topology.ep_size == 1:
             self.heap = torch.empty((kernel.nbytes,), dtype=torch.uint8, device=state.device)
             peers = [self.heap.data_ptr()]
         else:
             from torch.distributed import _symmetric_memory as symm
 
-            self.heap = symm.empty(kernel.nbytes, dtype=torch.uint8, device=state.device)
+            # Append the publication slot without changing any tile offsets.
+            nbytes = kernel.nbytes + (torch.float32.itemsize if share_amax else 0)
+            self.heap = symm.empty(nbytes, dtype=torch.uint8, device=state.device)
             self.handle = connect(symm.rendezvous, self.heap, state.group)
-            peers = [self.handle.get_buffer(r, (kernel.nbytes,), torch.uint8).data_ptr() for r in range(state.topology.ep_size)]
+            peers = [self.handle.get_buffer(r, (nbytes,), torch.uint8).data_ptr() for r in range(state.topology.ep_size)]
         self.heap.zero_()
 
         def view(start, shape, dtype):
@@ -262,6 +282,21 @@ class TileExchange:
         self.top_k = k
         self.gen = torch.zeros(1, device=state.device, dtype=torch.int32)
         self.ptrs = torch.tensor(peers, device=state.device)
+        self.dy_amax = None
+        self.peer_amax = None
+        if state.path.dy_norm is None:
+            self.dy_amax = torch.empty(1, dtype=torch.float32, device=state.device)
+            self.local_amax = view(kernel.nbytes, (1,), torch.float32) if share_amax else self.dy_amax
+            self.dy_extrema = tuple(torch.empty((), dtype=torch.bfloat16, device=state.device) for _ in range(2))
+        if share_amax:
+            self.amax_ptrs = self.ptrs + kernel.nbytes
+            self.peer_amax = cute.compile(
+                _peer_amax,
+                make_fake_compact_tensor(cutlass.Int64, (len(peers),), stride_order=(0,), assumed_align=8),
+                make_fake_compact_tensor(cutlass.Float32, (1,), stride_order=(0,), assumed_align=4),
+                make_fake_stream(use_tvm_ffi_env_stream=False),
+                options="--enable-tvm-ffi",
+            )
         self.inputs = [
             (torch.empty((256, h), dtype=torch.bfloat16, device=state.device), torch.empty(256, dtype=torch.float32, device=state.device)) for _ in range(2)
         ]
@@ -353,8 +388,19 @@ class TileExchange:
         if self.combine_all is None:
             self.gen.add_(1)
             torch.mul(self.gen.expand_as(self.flags), self.top_k, out=self.flags)
+        if self.dy_amax is not None:
+            # An empty source can still host experts processing another rank's gradients.
+            if dy.numel():
+                lo, hi = torch.aminmax(dy, out=self.dy_extrema)
+                torch.maximum(hi.view(1), lo.neg_().view(1), out=self.local_amax)
+            else:
+                self.local_amax.zero_()
         if self.handle is not None:
             self.handle.barrier()
+        if self.peer_amax is not None:
+            # The input barrier publishes every local maximum. Keep those slots
+            # read-only until finish() so slower peers can still load them.
+            self.peer_amax(self.amax_ptrs, self.dy_amax, cuda.CUstream(main.cuda_stream))
         self.start.record(main)
 
     def prefetch(self, tile, slots):

@@ -1246,6 +1246,21 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/linear_attention/batch_invariant/gdn/goldens" \
   python -m pytest -q -rs --tb=short -n 1 -m 'L0 or L1' linear_attention/batch_invariant/gdn
 ```
 
+### Automatic NVFP4 backward scaling on EP8
+
+From `test/python`, run
+`CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -m L0 moe_ep/test_nvfp4_megamoe_backward.py -k auto_dy_ep8`.
+Both cases passed on eight B300 GPUs with PyTorch 2.12.1+cu130 and CuTe DSL
+4.8.0 using the implementation at `4191ec8f5`. SM100 and SM107 remain unverified.
+
+Each case captures the first backward after fused or logical forward. With
+H and I equal to 256, four local experts, top-k 2 and 0 to 64 tokens per
+rank, eight fixed-input replays compare dX, dProb, dW1, dW2 and the automatic
+dY scale bytewise under concurrent work. Separate checks double the source
+gradient and compare dW2 and dProb to twice their eager values, then replay
+zero gradients. Forward records stay fixed. Changing the batch can change
+the group maximum, and NVFP4 training does not support `batch_invariant=True`.
+
 ### Windowed NVFP4 MegaMoE weight gradients
 
 Run `pytest -m L0 moe_ep/test_nvfp4_megamoe_backward.py -k per_window_wgrad_sr_rht_parity`
