@@ -1372,3 +1372,309 @@ def test_DSA_indexer_top_k_selector_regimes_and_sample_miss(dtype, tie_break, de
         )
         assert torch.equal(reordered["indices"].view(torch.uint8), out_indices[perm].view(torch.uint8))
         assert torch.equal(reordered["values"].view(torch.uint8), out_values[perm].view(torch.uint8))
+
+
+def _make_ragged_starts_inputs(n_rows: int, num_cols: int, top_k: int, next_n: int, dtype: torch.dtype):
+    """Build deterministic ragged scores, lengths, and starts covering empty, short, and full rows."""
+    batch_size = n_rows // next_n
+    cols = torch.arange(num_cols, device="cuda")
+    rows = torch.arange(n_rows, device="cuda")
+    scores = (((rows[:, None] * 17 + cols[None, :] * 31) % 257) - 128).to(dtype) / 8.0
+    len_pattern = torch.tensor(
+        [0, 1, 2, max(1, top_k // 2), max(1, top_k - 1), top_k, min(num_cols, top_k + 1), num_cols // 2, num_cols], dtype=torch.int32, device="cuda"
+    )
+    seq_lens = len_pattern[torch.arange(batch_size, device="cuda") % len_pattern.numel()].clamp(max=num_cols).contiguous()
+    starts = ((rows * 37) % max(1, num_cols // 4)).to(torch.int32)
+    # Include rows where starts >= effective end to cover empty intervals.
+    starts[::13] = num_cols
+    return scores.contiguous(), seq_lens, starts.contiguous()
+
+
+def _check_interval_topk_ref(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    starts: torch.Tensor,
+    top_k: int,
+    next_n: int,
+    indices: torch.Tensor,
+    values: torch.Tensor,
+    deterministic: bool,
+):
+    """Verify per-row [starts[r], eff_end) Top-K selection with tie_break=1 (smaller column wins)."""
+    n_rows, _ = scores.shape
+    for r in range(n_rows):
+        start = int(starts[r].item())
+        end = int(seq_lens[r // next_n].item()) - next_n + (r % next_n) + 1
+        if end <= start:
+            assert (indices[r] == -1).all()
+            assert values[r].isneginf().all()
+            continue
+        cols = torch.arange(start, end, device=scores.device)
+        chosen = cols[scores[r, cols].argsort(descending=True, stable=True)[:top_k]].sort().values
+        n_valid = chosen.numel()
+        got_ids = indices[r, :n_valid].long()
+        if deterministic:
+            torch.testing.assert_close(got_ids, chosen)
+        else:
+            torch.testing.assert_close(got_ids.sort().values, chosen)
+        assert (indices[r, n_valid:] == -1).all()
+        torch.testing.assert_close(values[r, :n_valid], scores[r, got_ids])
+        assert values[r, n_valid:].isneginf().all()
+
+
+def _run_exact_indexer_topk(scores: torch.Tensor, seq_lens: torch.Tensor, starts: torch.Tensor, top_k: int, next_n: int, deterministic: bool):
+    DSA = _import_dsa()
+    plan = DSA.IndexerTopK(scores, seq_lens, top_k, next_n=next_n, return_val=True, tie_break=1, deterministic=deterministic, has_starts=True)
+    assert plan.check_support()
+    plan.compile()
+    out_indices, out_values, workspace = _allocate_outputs(plan, scores)
+    plan.execute(scores, seq_lens, out_indices=out_indices, out_values=out_values, workspace=workspace, starts=starts)
+    return out_indices, out_values
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("deterministic", [False, True], ids=["fast", "det"])
+def test_indexer_top_k_dynamic_shapes_reuse_one_plan(monkeypatch, dtype, deterministic):
+    """Wrapper cache and direct IndexerTopK plans reuse one specialization across runtime (n_rows, num_cols)."""
+    from collections import OrderedDict
+
+    DSA = _import_dsa()
+    from cudnn.deepseek_sparse_attention.indexer_top_k import api
+
+    monkeypatch.setattr(api, "_cache_of_IndexerTopKObjects", OrderedDict())
+    top_k, next_n = 64, 2
+    large_shapes = [(160, 550), (240, 700), (320, 880), (152, 1024)]
+    small_shapes = [(32, 600), (148, 900)]
+
+    for n_rows, num_cols in large_shapes:
+        scores, seq_lens, starts = _make_ragged_starts_inputs(n_rows, num_cols, top_k, next_n, dtype)
+        result = DSA.indexer_top_k_wrapper(scores, seq_lens, top_k, next_n=next_n, return_val=True, tie_break=1, deterministic=deterministic, starts=starts)
+        assert len(api._cache_of_IndexerTopKObjects) == 1
+        _check_interval_topk_ref(scores, seq_lens, starts, top_k, next_n, result["indices"], result["values"], deterministic)
+        if deterministic:
+            ref_idx, ref_val = _run_exact_indexer_topk(scores, seq_lens, starts, top_k, next_n, deterministic=True)
+            assert torch.equal(result["indices"].view(torch.uint8), ref_idx.view(torch.uint8))
+            assert torch.equal(result["values"].view(torch.uint8), ref_val.view(torch.uint8))
+
+    for n_rows, num_cols in small_shapes:
+        scores, seq_lens, starts = _make_ragged_starts_inputs(n_rows, num_cols, top_k, next_n, dtype)
+        result = DSA.indexer_top_k_wrapper(scores, seq_lens, top_k, next_n=next_n, return_val=True, tie_break=1, deterministic=deterministic, starts=starts)
+        assert len(api._cache_of_IndexerTopKObjects) == 2
+        _check_interval_topk_ref(scores, seq_lens, starts, top_k, next_n, result["indices"], result["values"], deterministic)
+        if deterministic:
+            ref_idx, ref_val = _run_exact_indexer_topk(scores, seq_lens, starts, top_k, next_n, deterministic=True)
+            assert torch.equal(result["indices"].view(torch.uint8), ref_idx.view(torch.uint8))
+            assert torch.equal(result["values"].view(torch.uint8), ref_val.view(torch.uint8))
+
+    # Direct IndexerTopK plan reuse across distinct shapes with zero execute-time allocations or host syncs.
+    sample_scores, sample_lens, _ = _make_ragged_starts_inputs(200, 700, top_k, next_n, dtype)
+    plan = DSA.IndexerTopK(sample_scores, sample_lens, top_k, next_n=next_n, return_val=True, tie_break=1, deterministic=deterministic, has_starts=True)
+    assert plan.check_support()
+    plan.compile()
+
+    direct_shapes = [(160, 550), (320, 880), (240, 1024)]
+    workspace = torch.empty(plan.scratch_workspace_bytes(320, 1024), dtype=torch.uint8, device="cuda")
+    bundles = []
+    for n_rows, num_cols in direct_shapes:
+        scores, seq_lens, starts = _make_ragged_starts_inputs(n_rows, num_cols, top_k, next_n, dtype)
+        out_indices = torch.empty((n_rows, top_k), dtype=torch.int32, device="cuda")
+        out_values = torch.empty((n_rows, top_k), dtype=dtype, device="cuda")
+        bundles.append((scores, seq_lens, starts, out_indices, out_values))
+
+    # Warm once before measuring allocations.
+    s0, l0, st0, oi0, ov0 = bundles[0]
+    plan.execute(s0, l0, out_indices=oi0, out_values=ov0, workspace=workspace, starts=st0)
+    torch.cuda.synchronize()
+    alloc_before = torch.cuda.memory_stats()["allocation.all.allocated"]
+    prev_sync_mode = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        for scores, seq_lens, starts, out_indices, out_values in bundles:
+            plan.execute(scores, seq_lens, out_indices=out_indices, out_values=out_values, workspace=workspace, starts=starts)
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_sync_mode)
+    assert torch.cuda.memory_stats()["allocation.all.allocated"] == alloc_before
+    torch.cuda.synchronize()
+
+    for scores, seq_lens, starts, out_indices, out_values in bundles:
+        _check_interval_topk_ref(scores, seq_lens, starts, top_k, next_n, out_indices, out_values, deterministic)
+        if deterministic:
+            ref_idx, ref_val = _run_exact_indexer_topk(scores, seq_lens, starts, top_k, next_n, deterministic=True)
+            assert torch.equal(out_indices.view(torch.uint8), ref_idx.view(torch.uint8))
+            assert torch.equal(out_values.view(torch.uint8), ref_val.view(torch.uint8))
+
+
+@pytest.mark.L0
+def test_indexer_top_k_wrapper_cache_is_lru_bounded(monkeypatch):
+    """Wrapper object cache evicts least-recently-used specializations past _CACHE_MAXSIZE."""
+    from collections import OrderedDict
+
+    DSA = _import_dsa()
+    from cudnn.deepseek_sparse_attention.indexer_top_k import api
+
+    monkeypatch.setattr(api, "_CACHE_MAXSIZE", 4)
+    monkeypatch.setattr(api, "_cache_of_IndexerTopKObjects", OrderedDict())
+    scores = torch.randn(4, 64, dtype=torch.bfloat16, device="cuda")
+    seq_lens = torch.full((4,), 64, dtype=torch.int32, device="cuda")
+
+    for top_k in (8, 16, 24, 32, 40, 48):
+        DSA.indexer_top_k_wrapper(scores, seq_lens, top_k, return_val=False)
+    cache = api._cache_of_IndexerTopKObjects
+    assert len(cache) == 4
+    assert [key[3] for key in cache.keys()] == [24, 32, 40, 48]
+
+    # Touch top_k=24 so top_k=32 becomes the LRU victim.
+    DSA.indexer_top_k_wrapper(scores, seq_lens, 24, return_val=False)
+    assert [key[3] for key in cache.keys()] == [32, 40, 48, 24]
+
+    DSA.indexer_top_k_wrapper(scores, seq_lens, 56, return_val=False)
+    assert len(cache) == 4
+    assert [key[3] for key in cache.keys()] == [40, 48, 24, 56]
+
+
+@pytest.mark.L0
+def test_indexer_top_k_execute_rejects_mismatched_runtime_specialization_and_shapes(monkeypatch):
+    """Direct execute() and warm wrapper reject mismatched buckets, row grouping, ranks, and undersized workspace."""
+    from collections import OrderedDict
+
+    DSA = _import_dsa()
+    from cudnn.deepseek_sparse_attention.indexer_top_k import api
+    from cudnn.deepseek_sparse_attention.indexer_top_k import indexer_top_k_decode_varlen as kernel_module
+
+    monkeypatch.setattr(api, "_cache_of_IndexerTopKObjects", OrderedDict())
+    sample_scores = torch.randn(200, 700, dtype=torch.bfloat16, device="cuda")
+    sample_lens = torch.full((100,), 700, dtype=torch.int32, device="cuda")
+    plan = DSA.IndexerTopK(sample_scores, sample_lens, 64, next_n=2, return_val=True)
+    assert plan.check_support()
+    plan.compile()
+
+    scratch_plan = DSA.IndexerTopK(sample_scores, sample_lens, 600, next_n=2, return_val=True)
+    assert scratch_plan.check_support()
+    scratch_plan.compile()
+
+    # Warm the wrapper cache for one valid specialization before negative checks.
+    DSA.indexer_top_k_wrapper(sample_scores, sample_lens, 64, next_n=2, return_val=True)
+
+    launch_count = 0
+
+    def launch_stub(*args, **kwargs):
+        nonlocal launch_count
+        launch_count += 1
+
+    monkeypatch.setattr(kernel_module, "launch_topk_kernel", launch_stub)
+
+    def _call(p, s, l, k, ws):
+        out_idx = torch.empty((s.shape[0] if s.ndim == 2 else 1, k), dtype=torch.int32, device="cuda")
+        out_val = torch.empty((s.shape[0] if s.ndim == 2 else 1, k), dtype=torch.bfloat16, device="cuda")
+        p.execute(s, l, out_indices=out_idx, out_values=out_val, workspace=ws)
+
+    ws_200_700 = torch.empty(plan.scratch_workspace_bytes(200, 700), dtype=torch.uint8, device="cuda")
+    ws_small = torch.empty(plan.scratch_workspace_bytes(160, 550), dtype=torch.uint8, device="cuda")
+
+    # Occupancy mismatch: 64 <= 148 vs compiled 200 > 148.
+    with pytest.raises(ValueError, match="large_occupancy"):
+        _call(plan, torch.randn(64, 700, dtype=torch.bfloat16, device="cuda"), torch.full((32,), 700, dtype=torch.int32, device="cuda"), 64, ws_200_700)
+
+    # Column bucket mismatches: 500 -> 512 and 1025 -> 2048 vs compiled 1024.
+    with pytest.raises(ValueError, match="bucket"):
+        _call(plan, torch.randn(200, 500, dtype=torch.bfloat16, device="cuda"), sample_lens, 64, ws_200_700)
+    with pytest.raises(ValueError, match="bucket"):
+        _call(plan, torch.randn(200, 1025, dtype=torch.bfloat16, device="cuda"), sample_lens, 64, ws_200_700)
+
+    # Scratch regime mismatch: num_cols=600 <= top_k=600 vs compiled num_cols=700 > top_k=600.
+    with pytest.raises(ValueError, match="no_scratch"):
+        _call(scratch_plan, torch.randn(200, 600, dtype=torch.bfloat16, device="cuda"), sample_lens, 600, None)
+
+    # Row grouping mismatch: n_rows=200 != 99 * 2.
+    with pytest.raises(ValueError, match="seq_lens.numel\\(\\) \\* next_n"):
+        _call(plan, sample_scores, torch.full((99,), 700, dtype=torch.int32, device="cuda"), 64, ws_200_700)
+
+    # Undersized workspace for runtime (200, 700).
+    with pytest.raises(ValueError, match=r"requires a \d+-byte workspace"):
+        _call(plan, sample_scores, sample_lens, 64, ws_small)
+
+    # Non-2D input_values and non-1D seq_lens rejected on both execute() and warm wrapper.
+    scores_3d = torch.randn(2, 100, 700, dtype=torch.bfloat16, device="cuda")
+    lens_2d = torch.full((10, 10), 700, dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="2-D"):
+        _call(plan, scores_3d, sample_lens, 64, ws_200_700)
+    with pytest.raises(ValueError, match="1-D"):
+        _call(plan, sample_scores, lens_2d, 64, ws_200_700)
+    with pytest.raises(ValueError, match="2-D"):
+        DSA.indexer_top_k_wrapper(scores_3d, sample_lens, 64, next_n=2, return_val=True)
+    with pytest.raises(ValueError, match="1-D"):
+        DSA.indexer_top_k_wrapper(sample_scores, lens_2d, 64, next_n=2, return_val=True)
+
+    # Lazy negative view rejected before raw pointer launch (Rule 1).
+    if hasattr(torch, "_neg_view"):
+        neg_scores = torch._neg_view(sample_scores)
+        assert neg_scores.is_neg()
+        with pytest.raises(ValueError, match="is_neg"):
+            _call(plan, neg_scores, sample_lens, 64, ws_200_700)
+
+    assert launch_count == 0
+
+
+@pytest.mark.L0
+def test_indexer_top_k_sm120_wide_spill_reuses_one_plan(monkeypatch):
+    """On SM120/SM121, wide non-deterministic buckets always spill and share large_occupancy across row counts."""
+    from collections import OrderedDict
+
+    DSA = _import_dsa()
+    from cudnn.deepseek_sparse_attention.indexer_top_k import api
+    from cudnn.deepseek_sparse_attention.indexer_top_k import indexer_top_k_decode_varlen as kernel_module
+
+    monkeypatch.setattr(api, "device_capability", lambda _device=None: (12, 0))
+    monkeypatch.setattr(api, "_cache_of_IndexerTopKObjects", OrderedDict())
+
+    compile_calls = 0
+    launch_calls = 0
+
+    def compile_stub(*args, **kwargs):
+        nonlocal compile_calls
+        compile_calls += 1
+        return object()
+
+    def launch_stub(*args, **kwargs):
+        nonlocal launch_calls
+        launch_calls += 1
+
+    monkeypatch.setattr(kernel_module, "compile_topk_kernel", compile_stub)
+    monkeypatch.setattr(kernel_module, "launch_topk_kernel", launch_stub)
+
+    # Wide FP32 bucket 32768 (> 16384): both <=148 and >148 rows map to large_occupancy=True.
+    s_small_wide = torch.randn(8, 20000, dtype=torch.float32, device="cuda")
+    l_small_wide = torch.full((8,), 20000, dtype=torch.int32, device="cuda")
+    s_large_wide = torch.randn(200, 30000, dtype=torch.float32, device="cuda")
+    l_large_wide = torch.full((200,), 30000, dtype=torch.int32, device="cuda")
+
+    DSA.indexer_top_k_wrapper(s_small_wide, l_small_wide, 64, next_n=1, return_val=False)
+    DSA.indexer_top_k_wrapper(s_large_wide, l_large_wide, 64, next_n=1, return_val=False)
+    assert len(api._cache_of_IndexerTopKObjects) == 1
+    assert compile_calls == 1
+    assert launch_calls == 2
+
+    direct_wide = DSA.IndexerTopK(s_small_wide, l_small_wide, 64, next_n=1, return_val=False)
+    assert direct_wide.check_support()
+    direct_wide.compile()
+    out_large = torch.empty((200, 64), dtype=torch.int32, device="cuda")
+    ws_large = torch.empty(direct_wide.scratch_workspace_bytes(200, 30000), dtype=torch.uint8, device="cuda")
+    direct_wide.execute(s_large_wide, l_large_wide, out_indices=out_large, workspace=ws_large)
+    assert launch_calls == 3
+
+    # Narrow FP32 bucket 16384 (<= 16384): crossing 148 rows still flips large_occupancy.
+    s_small_narrow = torch.randn(8, 12000, dtype=torch.float32, device="cuda")
+    l_small_narrow = torch.full((8,), 12000, dtype=torch.int32, device="cuda")
+    s_large_narrow = torch.randn(200, 12000, dtype=torch.float32, device="cuda")
+    l_large_narrow = torch.full((200,), 12000, dtype=torch.int32, device="cuda")
+
+    DSA.indexer_top_k_wrapper(s_small_narrow, l_small_narrow, 64, next_n=1, return_val=False)
+    DSA.indexer_top_k_wrapper(s_large_narrow, l_large_narrow, 64, next_n=1, return_val=False)
+    assert len(api._cache_of_IndexerTopKObjects) == 3
+
+    direct_narrow = DSA.IndexerTopK(s_small_narrow, l_small_narrow, 64, next_n=1, return_val=False)
+    assert direct_narrow.check_support()
+    direct_narrow.compile()
+    with pytest.raises(ValueError, match="large_occupancy"):
+        direct_narrow.execute(s_large_narrow, l_large_narrow, out_indices=out_large, workspace=ws_large)

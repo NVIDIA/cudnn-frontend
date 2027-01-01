@@ -1176,7 +1176,10 @@ score row. Bounds are in `[0, num_cols]`; an end at or below the start
 produces an empty row. The valid ids and matching values precede the
 `-1` / `-inf` padding. Omitting `starts` uses zero for every row.
 
-`IndexerTopK` owns no device memory. `execute(input_values, seq_lens,
+`IndexerTopK` owns no device memory, and a compiled plan can be reused across
+runtime `(n_rows, num_cols)` shapes that share its specialization (same
+power-of-two column bucket, `num_cols <= top_k` mode, and occupancy regime,
+with `n_rows == seq_lens.numel() * next_n`). `execute(input_values, seq_lens,
 current_stream=None, *, out_indices, out_values=None, workspace=None, starts=None)` writes into
 caller-owned outputs: `out_indices` is `(n_rows, top_k)` INT32 and `out_values`
 is `(n_rows, top_k)` in the input dtype, both contiguous and on `input_values`'
@@ -1185,12 +1188,17 @@ device. `out_values` is required when the object was built with
 
 When the physical score width `num_cols <= top_k`, every eligible column fits.
 The plan copies the interval in column order, pads the remaining slots, and
-returns zero from `scratch_workspace_bytes()`. You can omit `workspace` in
-this case. A supplied workspace is unused.
+returns zero from `scratch_workspace_bytes(n_rows, num_cols)` (and from
+`scratch_workspace_bytes()` for the construction sample shape). You can omit
+`workspace` in this case. A supplied workspace is unused.
 
 For wider inputs, even when all current intervals are short, pass a 32-byte
-aligned CUDA `uint8` workspace of at least `scratch_workspace_bytes()` bytes
+aligned CUDA `uint8` workspace of at least
+`scratch_workspace_bytes(n_rows, num_cols)` bytes
 (`n_rows * (2 for FP32, else 1) * num_cols * 4`, rounded up to 128).
+Omitting both arguments (`scratch_workspace_bytes()`) sizes the workspace for
+the construction-time sample shape only; pass the runtime `(n_rows, num_cols)`
+whenever reusing a compiled plan for another shape in the same specialization.
 An absent or undersized workspace raises before launch.
 Build the plan with `has_starts=True` to bind a contiguous `starts` tensor at
 execution. Its contents may change between CUDA Graph replays.
@@ -1200,9 +1208,10 @@ the same backing allocation are valid. The class API also requires a 32-byte
 aligned input base; the eager wrapper copies a contiguous storage-offset view
 when needed to satisfy this alignment.
 `compile()` builds the kernel from fake tensors and allocates nothing.
-`indexer_top_k_wrapper` allocates the outputs and any required workspace on the
-launch stream. Rows the `next_n` stagger leaves empty are canonicalized to
-`-1` indices and `-inf` values.
+`indexer_top_k_wrapper` reuses compiled plans across shapes in the same
+specialization via a bounded LRU cache and allocates the outputs and any
+required workspace on the launch stream. Rows the `next_n` stagger leaves empty
+are canonicalized to `-1` indices and `-inf` values.
 
 #### Compact vs. non-compact sparse indices
 

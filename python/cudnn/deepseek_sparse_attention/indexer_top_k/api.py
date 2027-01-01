@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import threading
 from typing import Optional, Tuple
 
 import cuda.bindings.driver as cuda
@@ -21,6 +23,11 @@ from .compactify import compactify as _compactify
 from .local_to_global_dsl import local_to_global as _local_to_global
 
 _SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+# Mirrors large_occupancy = num_rows > 148 in indexer_top_k_decode_varlen.compile_topk_kernel (see #4245).
+_LARGE_OCCUPANCY_ROW_THRESHOLD = 148
+_SM120_CAPABILITIES = ((12, 0), (12, 1))
+_CACHE_MAXSIZE = 256
+_CACHE_LOCK = threading.Lock()
 # These limits keep the deterministic radix scratch, maximum selected-index
 # array, bitmap, and synchronization state below SM120's 99 KiB CTA limit.
 _SM120_DETERMINISTIC_MAX_NUM_COLS = {
@@ -28,6 +35,35 @@ _SM120_DETERMINISTIC_MAX_NUM_COLS = {
     torch.float16: 32768,
     torch.bfloat16: 32768,
 }
+
+
+def _bucket_num_cols(num_cols: int) -> int:
+    """Round a positive column extent up to the next power of two."""
+    if num_cols <= 0:
+        return 1
+    return 1 << (num_cols - 1).bit_length()
+
+
+def _buffer_numbers(torch_dtype: torch.dtype) -> int:
+    """int32 radix-scratch words per input element (two passes for fp32)."""
+    return 2 if torch_dtype == torch.float32 else 1
+
+
+def _is_large_occupancy(cap: Tuple[int, int], torch_dtype: torch.dtype, n_rows: int, bucketed_num_cols: int) -> bool:
+    """Mirror compile_topk_kernel's large_occupancy specialization, including SM120/SM121 wide-row spilling."""
+    if n_rows > _LARGE_OCCUPANCY_ROW_THRESHOLD:
+        return True
+    if cap in _SM120_CAPABILITIES:
+        return bucketed_num_cols > _SM120_DETERMINISTIC_MAX_NUM_COLS[torch_dtype]
+    return False
+
+
+def _check_stored_values(tensor: torch.Tensor, name: str) -> None:
+    """Reject lazy negative views and storage-free zero tensors before raw pointer launch (Rule 1)."""
+    if tensor.is_neg():
+        raise ValueError(f"{name} is a lazy negative view (Tensor.is_neg()); call resolve_neg() before execute()")
+    if tensor._is_zerotensor():
+        raise ValueError(f"{name} is a zero tensor without backing storage; pass materialized storage to execute()")
 
 
 def _kernel_module():
@@ -49,6 +85,7 @@ def _check_execute_tensor(tensor, name: str, shape: Tuple[int, ...], dtype: torc
         raise ValueError(f"{name} must be contiguous, got strides {tuple(tensor.stride())}")
     if tensor.device != device:
         raise ValueError(f"{name} must be on {device}, got {tensor.device}")
+    _check_stored_values(tensor, name)
 
 
 def _tensor_byte_span(tensor: Optional[torch.Tensor]) -> Optional[Tuple[int, int]]:
@@ -77,7 +114,10 @@ def _check_no_write_overlap(
 
 
 def _aligned_contiguous_on_stream(tensor: torch.Tensor, stream, alignment: int) -> torch.Tensor:
-    """Stage layout first, then repair a contiguous view with a misaligned base."""
+    """Resolve lazy negation and layout first, then repair a misaligned base."""
+    if tensor.is_neg():
+        with _torch_stream_context(stream, tensor.device):
+            tensor = tensor.resolve_neg()
     tensor = contiguous_on_stream(tensor, stream, tensor.device)
     if tensor.data_ptr() % alignment == 0:
         return tensor
@@ -147,14 +187,19 @@ class IndexerTopK(APIBase):
 
     Memory contract (Rule 8)
     ------------------------
-    The class owns no device memory. ``execute()`` writes into the caller's
-    ``out_indices`` (``(n_rows, top_k)`` int32) and, when ``return_val``,
-    ``out_values`` (``(n_rows, top_k)`` in the input dtype), and carves the
-    radix scratch from the caller's ``workspace`` of
-    :meth:`scratch_workspace_bytes` bytes. When the score width is at most
-    ``top_k``, the plan needs no workspace. All writable output and carved
-    scratch byte ranges must be disjoint from the read-only inputs and from
-    each other; disjoint views of one backing allocation are accepted.
+    The class owns no device memory. ``execute()`` accepts any runtime
+    ``(n_rows, num_cols)`` that shares this plan's compiled specialization
+    (same ``_bucket_num_cols(num_cols)``, ``num_cols <= top_k``, and
+    ``n_rows > 148`` regime—or wide non-deterministic rows on SM120/SM121—with
+    ``n_rows == seq_lens.numel() * next_n``),
+    writes into the caller's ``out_indices`` (``(n_rows, top_k)`` int32) and,
+    when ``return_val``, ``out_values`` (``(n_rows, top_k)`` in the input
+    dtype), and carves the radix scratch from the caller's ``workspace`` of
+    :meth:`scratch_workspace_bytes` bytes (passing runtime ``n_rows, num_cols``
+    when executing another shape in the same bucket). When the score width is
+    at most ``top_k``, the plan needs no workspace. All writable output and
+    carved scratch byte ranges must be disjoint from the read-only inputs and
+    from each other; disjoint views of one backing allocation are accepted.
     ``compile()`` builds the kernel from fake tensors; the module-level cache
     is keyed on the CUDA device, next-power-of-two of ``num_cols``, and the
     plan-time flags.
@@ -189,6 +234,10 @@ class IndexerTopK(APIBase):
         self.num_copy_bits = int(num_copy_bits)
         self._buffer_dims = None
         self._scratch_bytes = None
+        self._bucketed_num_cols: Optional[int] = None
+        self._no_scratch: Optional[bool] = None
+        self._large_occupancy: Optional[bool] = None
+        self._device_cap: Optional[Tuple[int, int]] = None
         self.tie_break = tie_break
         self.deterministic = bool(deterministic)
         self.has_starts = bool(has_starts)
@@ -245,32 +294,113 @@ class IndexerTopK(APIBase):
             f"IndexerTopK requires SM90+ compute capability, found SM{major}",
         )
         # The SM120 family compiles from its own target table; everything else from the shared one.
-        if (major, minor) not in ((12, 0), (12, 1)):
+        if (major, minor) not in _SM120_CAPABILITIES:
             gpu_arch_flag(self.input_desc.device)
-        if self.deterministic and (major, minor) in ((12, 0), (12, 1)):
+        if self.deterministic and (major, minor) in _SM120_CAPABILITIES:
             max_num_cols = _SM120_DETERMINISTIC_MAX_NUM_COLS[self.input_desc.dtype]
             self._runtime_error_if(
                 num_cols > max_num_cols,
                 f"deterministic IndexerTopK on SM120 supports at most {max_num_cols} columns " f"for {self.input_desc.dtype}, got {num_cols}",
             )
+        bucketed_num_cols = _bucket_num_cols(num_cols)
+        self._device_cap = (major, minor)
+        self._bucketed_num_cols = bucketed_num_cols
+        self._no_scratch = num_cols <= self.top_k
+        self._large_occupancy = _is_large_occupancy(self._device_cap, self.input_desc.dtype, n_rows, bucketed_num_cols)
         self._is_supported = True
         return True
 
-    def _buffer_shape(self) -> Tuple[int, int, int]:
-        if self._buffer_dims is None:
-            n_rows, num_cols = self.input_desc.shape
-            self._buffer_dims = (n_rows, _kernel_module().buffer_numbers(self.input_desc.dtype), num_cols)
-        return self._buffer_dims
+    def _buffer_shape(self, n_rows: Optional[int] = None, num_cols: Optional[int] = None) -> Tuple[int, int, int]:
+        if n_rows is None and num_cols is None:
+            if self._buffer_dims is None:
+                sample_rows, sample_cols = self.input_desc.shape
+                self._buffer_dims = (sample_rows, _buffer_numbers(self.input_desc.dtype), sample_cols)
+            return self._buffer_dims
+        rows = self.input_desc.shape[0] if n_rows is None else int(n_rows)
+        cols = self.input_desc.shape[1] if num_cols is None else int(num_cols)
+        return (rows, _buffer_numbers(self.input_desc.dtype), cols)
 
-    def scratch_workspace_bytes(self) -> int:
-        """Bytes of radix scratch required by ``execute()``, or zero when all columns fit."""
-        if self._scratch_bytes is None:
-            if self.input_desc.shape[1] <= self.top_k:
-                self._scratch_bytes = 0
-            else:
-                n_rows, buffer_numbers, num_cols = self._buffer_shape()
-                self._scratch_bytes = ws_align(n_rows * buffer_numbers * num_cols * torch.int32.itemsize)
-        return self._scratch_bytes
+    def scratch_workspace_bytes(self, n_rows: Optional[int] = None, num_cols: Optional[int] = None) -> int:
+        """Bytes of radix scratch required by ``execute()``, or zero when all columns fit.
+
+        Defaults to the construction-time sample extents when ``n_rows`` and
+        ``num_cols`` are omitted; pass runtime ``(n_rows, num_cols)`` to size
+        scratch for another shape sharing this plan's compiled specialization.
+        """
+        if n_rows is None and num_cols is None:
+            if self._scratch_bytes is None:
+                if self.input_desc.shape[1] <= self.top_k:
+                    self._scratch_bytes = 0
+                else:
+                    sample_rows, buf_nums, sample_cols = self._buffer_shape()
+                    self._scratch_bytes = ws_align(sample_rows * buf_nums * sample_cols * torch.int32.itemsize)
+            return self._scratch_bytes
+
+        rows = self.input_desc.shape[0] if n_rows is None else int(n_rows)
+        cols = self.input_desc.shape[1] if num_cols is None else int(num_cols)
+        self._value_error_if(rows <= 0, f"n_rows must be positive, got {rows}")
+        self._value_error_if(cols <= 0, f"num_cols must be positive, got {cols}")
+        if cols <= self.top_k:
+            return 0
+        _, buf_nums, _ = self._buffer_shape(rows, cols)
+        return ws_align(rows * buf_nums * cols * torch.int32.itemsize)
+
+    def _validate_runtime_inputs(self, input_values: torch.Tensor, seq_lens: torch.Tensor) -> Tuple[int, int]:
+        """Validate runtime input tensors against this plan's compiled specialization."""
+        device = self.input_desc.device
+        if input_values is None:
+            raise ValueError("input_values is required")
+        if input_values.ndim != 2:
+            raise ValueError(f"input_values must be 2-D (n_rows, num_cols), got {tuple(input_values.shape)}")
+        if input_values.dtype != self.input_desc.dtype:
+            raise ValueError(f"input_values dtype mismatch: expected {self.input_desc.dtype}, got {input_values.dtype}")
+        if not input_values.is_contiguous():
+            raise ValueError(f"input_values must be contiguous, got strides {tuple(input_values.stride())}")
+        if input_values.device != device:
+            raise ValueError(f"input_values must be on {device}, got {input_values.device}")
+        _check_stored_values(input_values, "input_values")
+
+        n_rows, num_cols = int(input_values.shape[0]), int(input_values.shape[1])
+        if n_rows <= 0:
+            raise ValueError(f"n_rows must be positive, got {n_rows}")
+        if num_cols <= 0:
+            raise ValueError(f"num_cols must be positive, got {num_cols}")
+        bucketed_num_cols = _bucket_num_cols(num_cols)
+        if bucketed_num_cols != self._bucketed_num_cols:
+            raise ValueError(
+                f"input_values num_cols={num_cols} maps to bucket {bucketed_num_cols}, " f"but this plan was compiled for bucket {self._bucketed_num_cols}"
+            )
+        no_scratch = num_cols <= self.top_k
+        if no_scratch != self._no_scratch:
+            raise ValueError(
+                f"input_values num_cols={num_cols} has no_scratch={no_scratch} for top_k={self.top_k}, "
+                f"but this plan was compiled with no_scratch={self._no_scratch}"
+            )
+        large_occupancy = _is_large_occupancy(self._device_cap, self.input_desc.dtype, n_rows, bucketed_num_cols)
+        if large_occupancy != self._large_occupancy:
+            raise ValueError(
+                f"input_values shape ({n_rows}, {num_cols}) has large_occupancy={large_occupancy}, "
+                f"but this plan was compiled with large_occupancy={self._large_occupancy}"
+            )
+
+        if seq_lens is None:
+            raise ValueError("seq_lens is required")
+        if seq_lens.ndim != 1:
+            raise ValueError(f"seq_lens must be 1-D, got {tuple(seq_lens.shape)}")
+        if seq_lens.dtype != torch.int32:
+            raise ValueError(f"seq_lens dtype mismatch: expected {torch.int32}, got {seq_lens.dtype}")
+        if not seq_lens.is_contiguous():
+            raise ValueError(f"seq_lens must be contiguous, got strides {tuple(seq_lens.stride())}")
+        if seq_lens.device != device:
+            raise ValueError(f"seq_lens must be on {device}, got {seq_lens.device}")
+        _check_stored_values(seq_lens, "seq_lens")
+
+        batch_size = int(seq_lens.shape[0])
+        if batch_size <= 0:
+            raise ValueError(f"seq_lens must contain at least one batch, got {batch_size}")
+        if n_rows != batch_size * self.next_n:
+            raise ValueError(f"n_rows ({n_rows}) must equal seq_lens.numel() * next_n ({batch_size} * {self.next_n} = {batch_size * self.next_n})")
+        return n_rows, num_cols
 
     def compile(self) -> None:
         """Compile or reuse the specialization for this plan's CUDA device."""
@@ -306,11 +436,16 @@ class IndexerTopK(APIBase):
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Launch into the caller's ``out_indices`` / ``out_values``; returns them.
 
+        Runtime ``(n_rows, num_cols)`` may vary as long as it matches this
+        plan's compiled specialization (``_bucket_num_cols(num_cols)``,
+        ``num_cols <= top_k``, and ``n_rows > 148``—or wide non-deterministic
+        rows on SM120/SM121) and satisfies
+        ``n_rows == seq_lens.numel() * next_n``.
         ``out_values`` is required when the object was built with ``return_val=True``
         and must be ``None`` otherwise. ``workspace`` is a CUDA uint8 tensor of at
-        least :meth:`scratch_workspace_bytes` bytes on ``input_values``' device.
-        If the plan requires zero scratch bytes, ``workspace`` can be omitted
-        and any supplied workspace is unused.
+        least ``scratch_workspace_bytes(n_rows, num_cols)`` bytes on ``input_values``'
+        device. If the runtime call requires zero scratch bytes, ``workspace`` can
+        be omitted and any supplied workspace is unused.
         After compilation/warmup, calls with stable tensor addresses are safe to
         capture and replay in a CUDA Graph; replay reads the current scores, lengths,
         and optional starts and writes the caller-owned outputs.
@@ -320,14 +455,12 @@ class IndexerTopK(APIBase):
         self._ensure_support_checked()
 
         device = self.input_desc.device
-        n_rows, _ = self.input_desc.shape
+        n_rows, num_cols = self._validate_runtime_inputs(input_values, seq_lens)
         kernel_module = _kernel_module()
-        _check_execute_tensor(input_values, "input_values", self.input_desc.shape, self.input_desc.dtype, device)
         self._value_error_if(
             input_values.data_ptr() % kernel_module.INPUT_ALIGN != 0,
             f"input_values must be {kernel_module.INPUT_ALIGN}-byte aligned; got data_ptr=0x{input_values.data_ptr():x}",
         )
-        _check_execute_tensor(seq_lens, "seq_lens", self.seq_lens_desc.shape, torch.int32, device)
         if self.has_starts:
             _check_execute_tensor(starts, "starts", (n_rows,), torch.int32, device)
         elif starts is not None:
@@ -339,14 +472,15 @@ class IndexerTopK(APIBase):
         else:
             self._value_error_if(out_values is not None, "out_values must be None: this IndexerTopK was built with return_val=False")
 
-        required = self.scratch_workspace_bytes()
+        required = self.scratch_workspace_bytes(n_rows, num_cols)
         buffer = None
         if required:
             carver = WorkspaceCarver(workspace, required, "IndexerTopK")
+            _check_stored_values(workspace, "workspace")
             if workspace.device != device:
                 raise ValueError(f"IndexerTopK workspace must be on input_values' device {device}, got {workspace.device}")
-            _, buffer_numbers, num_cols = self._buffer_shape()
-            buffer = carver.take(n_rows * buffer_numbers * num_cols, torch.int32).view(n_rows, buffer_numbers, num_cols)
+            _, buffer_numbers, buf_cols = self._buffer_shape(n_rows, num_cols)
+            buffer = carver.take(n_rows * buffer_numbers * buf_cols, torch.int32).view(n_rows, buffer_numbers, buf_cols)
             self._value_error_if(
                 buffer.data_ptr() % kernel_module.BUFFER_ALIGN != 0,
                 f"IndexerTopK workspace must be {kernel_module.BUFFER_ALIGN}-byte aligned; got data_ptr=0x{buffer.data_ptr():x}",
@@ -373,7 +507,29 @@ class IndexerTopK(APIBase):
         return out_indices, out_values
 
 
-_cache_of_IndexerTopKObjects: dict = {}
+_cache_of_IndexerTopKObjects: OrderedDict = OrderedDict()
+
+
+def _cache_get(key):
+    """Fetch a cached plan, refreshing LRU recency when backed by an OrderedDict."""
+    with _CACHE_LOCK:
+        cache = _cache_of_IndexerTopKObjects
+        if key not in cache:
+            return None
+        if isinstance(cache, OrderedDict):
+            cache.move_to_end(key)
+        return cache[key]
+
+
+def _cache_put(key, value) -> None:
+    """Insert a plan as most recent, evicting least-recently-used entries past ``_CACHE_MAXSIZE``."""
+    with _CACHE_LOCK:
+        cache = _cache_of_IndexerTopKObjects
+        cache[key] = value
+        if isinstance(cache, OrderedDict):
+            cache.move_to_end(key)
+            while len(cache) > _CACHE_MAXSIZE:
+                cache.popitem(last=False)
 
 
 def indexer_top_k_wrapper(
@@ -426,30 +582,57 @@ def indexer_top_k_wrapper(
         raise ValueError(f"seq_lens must be a CUDA tensor, got {seq_lens.device}")
     if input_values.device != seq_lens.device:
         raise ValueError(f"seq_lens must be on {input_values.device}, got {seq_lens.device}")
+    if input_values.ndim != 2:
+        raise ValueError(f"input_values must be 2-D (n_rows, num_cols), got {tuple(input_values.shape)}")
+    if seq_lens.ndim != 1:
+        raise ValueError(f"seq_lens must be 1-D, got {tuple(seq_lens.shape)}")
 
     if starts is not None:
         if starts.shape != (input_values.size(0),) or starts.dtype != torch.int32 or starts.device != input_values.device:
             raise ValueError("starts must be an int32 tensor of shape (n_rows,) on the input device")
+        if starts.is_neg():
+            with _torch_stream_context(stream, starts.device):
+                starts = starts.resolve_neg()
         starts = contiguous_on_stream(starts, stream, starts.device)
 
     # R1 staging: the originals are record_stream'ed on `stream` before they are rebound.
     input_values = _aligned_contiguous_on_stream(input_values, stream, _kernel_module().INPUT_ALIGN)
+    if seq_lens.is_neg():
+        with _torch_stream_context(stream, seq_lens.device):
+            seq_lens = seq_lens.resolve_neg()
     seq_lens = contiguous_on_stream(seq_lens, stream, seq_lens.device)
+    n_rows, num_cols = int(input_values.shape[0]), int(input_values.shape[1])
+    batch_size = int(seq_lens.shape[0])
+    top_k_int = int(top_k)
+    next_n_int = int(next_n)
+    valid_extents = (
+        input_values.dtype in _SUPPORTED_DTYPES
+        and n_rows > 0
+        and num_cols > 0
+        and batch_size > 0
+        and top_k_int > 0
+        and next_n_int > 0
+        and n_rows == batch_size * next_n_int
+    )
+    if valid_extents:
+        bucketed_cols = _bucket_num_cols(num_cols)
+        cap = device_capability(input_values.device)
+        shape_key = (_is_large_occupancy(cap, input_values.dtype, n_rows, bucketed_cols), bucketed_cols, num_cols <= top_k_int)
+    else:
+        shape_key = ("invalid", n_rows, num_cols, batch_size)
     cache_key = (
         input_values.device,
         input_values.dtype,
-        int(input_values.shape[0]),  # n_rows affects wrapper validation and output shape
-        input_values.shape[-1],  # num_cols buckets internally
-        int(seq_lens.shape[0]),  # batch_size / seq_lens.numel()
-        int(top_k),
-        int(next_n),
+        shape_key,
+        top_k_int,
+        next_n_int,
         bool(return_val),
         int(num_copy_bits),
         tie_break,
         bool(deterministic),
         starts is not None,
     )
-    obj = _cache_of_IndexerTopKObjects.get(cache_key)
+    obj = _cache_get(cache_key)
     if obj is None:
         obj = IndexerTopK(
             sample_input_values=input_values,
@@ -464,15 +647,14 @@ def indexer_top_k_wrapper(
         )
         assert obj.check_support()
         obj.compile()
-        _cache_of_IndexerTopKObjects[cache_key] = obj
+        _cache_put(cache_key, obj)
 
-    n_rows = int(input_values.shape[0])
     device = input_values.device
     # One device/stream scope for the allocations and the launch; execute() re-enters it as a no-op.
     with device_context(device), _torch_stream_context(stream, device):
         indices = torch.empty(n_rows, top_k, dtype=torch.int32, device=device)
         values = torch.empty(n_rows, top_k, dtype=input_values.dtype, device=device) if return_val else None
-        scratch_bytes = obj.scratch_workspace_bytes()
+        scratch_bytes = obj.scratch_workspace_bytes(n_rows, num_cols)
         workspace = torch.empty(scratch_bytes, dtype=torch.uint8, device=device) if scratch_bytes else None
         obj.execute(input_values, seq_lens, out_indices=indices, out_values=values, current_stream=stream, workspace=workspace, starts=starts)
     return TupleDict(indices=indices, values=values)
