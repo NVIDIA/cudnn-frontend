@@ -204,10 +204,7 @@ class IndexerForwardSm90:
                 sLseReduce[lse_reduce_base + qi * 8 + warp_id] = warp_max
 
             cute.arch.fence_view_async_shared()
-            cute.arch.barrier(
-                barrier_id=lse_barrier_id,
-                number_of_threads=self.num_threads_per_warp_group,
-            )
+            nvvm.barrier_cta_sync(barrier_id=lse_barrier_id, thread_count=self.num_threads_per_warp_group)
 
             reduce_base = lse_reduce_base + qi * 8
             global_max = cute.arch.fmax(
@@ -227,10 +224,7 @@ class IndexerForwardSm90:
                 sLseReduce[reduce_base + 4 + warp_id] = warp_sum
 
             cute.arch.fence_view_async_shared()
-            cute.arch.barrier(
-                barrier_id=lse_barrier_id,
-                number_of_threads=self.num_threads_per_warp_group,
-            )
+            nvvm.barrier_cta_sync(barrier_id=lse_barrier_id, thread_count=self.num_threads_per_warp_group)
 
             if wg_tidx == 0 and q_local < seqlen_q:
                 global_sum = sLseReduce[reduce_base + 4] + sLseReduce[reduce_base + 5]
@@ -477,25 +471,19 @@ class IndexerForwardSm90:
         if const_expr(self.is_compressed_logits):
             qgs = Int64(q_causal_offset)
             compact_row_base = cand_batch_base + self._compact_prefix(qgs + Int64(q_local)) - self._compact_prefix(qgs)
-        if const_expr(self.use_unchecked_qh64_full):
-            if const_expr(self.is_varlen):
+        # Lanes 0/2 and 1/3 computed the same keys. Elect owners after the shuffles.
+        store_pair = t0 < 2
+        if const_expr(not self.use_unchecked_qh64_full):
+            store_pair = store_pair and q_local < seqlen_q and k_local_pair < max_seqlen_k
+        if store_pair:
+            if const_expr(self.is_compressed_logits):
+                mOut[compact_row_base + Int64(k_local_pair)] = score_pair
+            elif const_expr(self.is_varlen):
                 mOut[q_batch_offset + q_local, k_local_pair] = score_pair
             else:
                 mOut[batch_idx, q_local, k_local_pair] = score_pair
-        else:
-            if q_local < seqlen_q and k_local_pair < max_seqlen_k:
-                if const_expr(self.is_compressed_logits):
-                    mOut[compact_row_base + Int64(k_local_pair)] = score_pair
-                elif const_expr(self.is_varlen):
-                    mOut[q_batch_offset + q_local, k_local_pair] = score_pair
-                else:
-                    mOut[batch_idx, q_local, k_local_pair] = score_pair
-        if const_expr(self.compute_lse):
-            if t0 < 2:
-                if const_expr(self.use_unchecked_qh64_full):
-                    self._accumulate_lse_score(score_pair, lse_max, lse_sum, 0)
-                elif q_local < seqlen_q and k_local_pair < max_seqlen_k:
-                    self._accumulate_lse_score(score_pair, lse_max, lse_sum, 0)
+            if const_expr(self.compute_lse):
+                self._accumulate_lse_score(score_pair, lse_max, lse_sum, 0)
 
     @cute.jit
     def _epilogue_store_to_gmem_qh64_masked(
@@ -549,31 +537,19 @@ class IndexerForwardSm90:
         if const_expr(self.is_compressed_logits):
             qgs = Int64(q_causal_offset)
             compact_row_base = cand_batch_base + self._compact_prefix(qgs + Int64(q_local)) - self._compact_prefix(qgs)
-        should_store_pair = Boolean(True)
-        should_accum_lse_pair = Boolean(True)
-        if k_local_pair >= seqlen_k or k_local_pair >= col_lim:
-            should_store_pair = Boolean(False)
-            should_accum_lse_pair = Boolean(False)
-        if const_expr(self.use_unchecked_qh64_masked):
-            if should_store_pair:
-                if const_expr(self.is_varlen):
-                    mOut[q_batch_offset + q_local, k_local_pair] = score_pair
-                else:
-                    mOut[batch_idx, q_local, k_local_pair] = score_pair
-        elif should_store_pair and q_local < seqlen_q and k_local_pair < max_seqlen_k:
+        # Lanes 0/2 and 1/3 computed the same keys. Elect owners after the shuffles.
+        store_pair = t0 < 2 and k_local_pair < seqlen_k and k_local_pair < col_lim
+        if const_expr(not self.use_unchecked_qh64_masked):
+            store_pair = store_pair and q_local < seqlen_q and k_local_pair < max_seqlen_k
+        if store_pair:
             if const_expr(self.is_compressed_logits):
                 mOut[compact_row_base + Int64(k_local_pair)] = score_pair
             elif const_expr(self.is_varlen):
                 mOut[q_batch_offset + q_local, k_local_pair] = score_pair
             else:
                 mOut[batch_idx, q_local, k_local_pair] = score_pair
-        if const_expr(self.compute_lse):
-            if t0 < 2:
-                if const_expr(self.use_unchecked_qh64_masked):
-                    if should_accum_lse_pair:
-                        self._accumulate_lse_score(score_pair, lse_max, lse_sum, 0)
-                elif should_accum_lse_pair and q_local < seqlen_q and k_local_pair < max_seqlen_k:
-                    self._accumulate_lse_score(score_pair, lse_max, lse_sum, 0)
+            if const_expr(self.compute_lse):
+                self._accumulate_lse_score(score_pair, lse_max, lse_sum, 0)
 
     @cute.jit
     def producer(
@@ -1381,7 +1357,7 @@ class IndexerForwardSm90:
         sLseReduce = storage.sLseReduce.get_tensor(cute.make_layout((32,), stride=(1,)))
 
         block_x, head_idx, batch_idx = cute.arch.block_idx()
-        if warp_idx == 0:
+        if tidx == 0:
             cute.arch.mbarrier_init(mbar_Q0_ptr, 1)
             cute.arch.mbarrier_init(mbar_Q1_ptr, 1)
             if const_expr(self.use_fp8_scales):
