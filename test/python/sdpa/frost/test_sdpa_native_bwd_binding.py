@@ -693,6 +693,35 @@ def test_sm120_dsink_at_padded_dq_boundary(offset):
 
 
 @pytest.mark.cpu_only_test
+@pytest.mark.parametrize("offset, head_stride, overlaps", [(16, 2, False), (16, 8, False), (24, 2, True), (12, 2, True), (32, 2, True), (64, 2, False)])
+@pytest.mark.parametrize("observed_span", [-1, 24])
+def test_composite_dsink_finite_pitch_gap(offset, head_stride, overlaps, observed_span, monkeypatch):
+    """A finite dSink may fit between dQ's runs even when their strides have a smaller GCD."""
+    from types import SimpleNamespace
+
+    from cudnn.sdpa.bwd.dsink_pass import SinkGradLaunch
+    from cudnn.sdpa.fwd import prepared as fwd_prep
+
+    dq = prep.Operand("bfloat16", (2, 8), (16, 1), 24, 16, 2)
+    dsink = prep.Operand("float32", (1, 2, 1, 1), (2 * head_stride, head_stride, 1, 1), head_stride + 1, 4, 4)
+    base = 0x100000
+    facts = (SimpleNamespace(ptr=base, span=observed_span), SimpleNamespace(ptr=base + offset, span=dsink.span))
+    monkeypatch.setattr(fwd_prep, "facts_of_roles", lambda pack, indices: [facts[i] for i in indices])
+    calls = []
+    main = SimpleNamespace(execute=lambda *args: calls.append("main"))
+    sink = SimpleNamespace(bind=lambda *args, **kwargs: (), spec=SimpleNamespace(workspace_bytes=16, fn=lambda *args: calls.append("sink")))
+    launch = SinkGradLaunch(main, sink, 256, (("dq", 0, dq),), ("dsink", 1, dsink))
+    pack = SimpleNamespace(index_of=lambda uid: uid)
+    if overlaps:
+        with pytest.raises(ValueError, match="dsink overlaps dq"):
+            launch.execute(pack, _WORKSPACE, None, 17)
+        assert not calls
+    else:
+        launch.execute(pack, _WORKSPACE, None, 17)
+        assert calls == ["main", "sink"]
+
+
+@pytest.mark.cpu_only_test
 @pytest.mark.parametrize("engine", ["sm100", "sm107_d512"])
 @pytest.mark.parametrize("shift", [16, 32])
 @pytest.mark.parametrize("flat", [False, True])
