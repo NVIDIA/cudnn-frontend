@@ -1533,6 +1533,201 @@ TEST_CASE("sdpa backward graph serialization", "[graph][serialize]") {
     REQUIRE(graph_deserialized.validate().is_good());
 }
 
+// Builds a dense BF16 SDPA backward graph with every optional input port the unified backward serves (attention scale,
+// bias, dropout seed / offset, sink token, cumulative sequence lengths) plus dBias and dSink.
+static std::array<std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>, 3>
+build_sdpa_backward_with_every_port(cudnn_frontend::graph::Graph &graph,
+                                    cudnn_frontend::AttentionImplementation_t implementation,
+                                    bool with_cu_seq_len) {
+    namespace fe    = cudnn_frontend;
+    int64_t const b = 3, h = 4, s = 256, d = 64;
+
+    graph.set_io_data_type(fe::DataType_t::BFLOAT16)
+        .set_intermediate_data_type(fe::DataType_t::FLOAT)
+        .set_compute_data_type(fe::DataType_t::FLOAT);
+
+    auto const bhsd = [&](const char *name) {
+        return graph.tensor(
+            fe::graph::Tensor_attributes().set_name(name).set_dim({b, h, s, d}).set_stride({h * s * d, s * d, d, 1}));
+    };
+    auto const scalar = [&](const char *name, fe::DataType_t type) {
+        return graph.tensor(fe::graph::Tensor_attributes()
+                                .set_name(name)
+                                .set_dim({1, 1, 1, 1})
+                                .set_stride({1, 1, 1, 1})
+                                .set_data_type(type));
+    };
+    auto q = bhsd("Q"), k = bhsd("K"), v = bhsd("V"), o = bhsd("O"), dO = bhsd("dO");
+    auto stats      = graph.tensor(fe::graph::Tensor_attributes()
+                                  .set_name("stats")
+                                  .set_dim({b, h, s, 1})
+                                  .set_stride({h * s, s, 1, 1})
+                                  .set_data_type(fe::DataType_t::FLOAT));
+    auto attn_scale = graph.tensor(fe::graph::Tensor_attributes()
+                                       .set_name("attn_scale")
+                                       .set_dim({1, 1, 1, 1})
+                                       .set_stride({1, 1, 1, 1})
+                                       .set_is_pass_by_value(true)
+                                       .set_data_type(fe::DataType_t::FLOAT));
+    auto bias       = graph.tensor(
+        fe::graph::Tensor_attributes().set_name("bias").set_dim({b, 1, s, s}).set_stride({s * s, s * s, s, 1}));
+    auto dbias = graph.tensor(
+        fe::graph::Tensor_attributes().set_name("dBias").set_dim({b, 1, s, s}).set_stride({s * s, s * s, s, 1}));
+    auto sink =
+        graph.tensor(fe::graph::Tensor_attributes().set_name("sink").set_dim({1, h, 1, 1}).set_stride({h, 1, 1, 1}));
+    auto dsink =
+        graph.tensor(fe::graph::Tensor_attributes().set_name("dSink").set_dim({1, h, 1, 1}).set_stride({h, 1, 1, 1}));
+
+    auto options =
+        fe::graph::SDPA_backward_attributes()
+            .set_name("sdpa_backward")
+            .set_attn_scale(attn_scale)
+            .set_bias(bias)
+            .set_dbias(dbias)
+            .set_sink_token(sink)
+            .set_dsink_token(dsink)
+            .set_dropout(0.1f, scalar("Seed", fe::DataType_t::INT32), scalar("Offset", fe::DataType_t::INT32))
+            .set_implementation(implementation);
+    if (with_cu_seq_len) {
+        auto const cu_seq_len = [&](const char *name) {
+            return graph.tensor(fe::graph::Tensor_attributes()
+                                    .set_name(name)
+                                    .set_dim({b + 1, 1, 1, 1})
+                                    .set_stride({1, 1, 1, 1})
+                                    .set_data_type(fe::DataType_t::INT32));
+        };
+        options.set_padding_mask(true)
+            .set_cu_seq_len_q(cu_seq_len("cu_seq_len_q"))
+            .set_cu_seq_len_kv(cu_seq_len("cu_seq_len_kv"));
+    }
+
+    auto outputs = graph.sdpa_backward(q, k, v, o, dO, stats, options);
+    for (auto &t : outputs) {
+        t->set_output(true).set_dim({b, h, s, d}).set_stride({h * s * d, s * d, d, 1});
+    }
+    return outputs;
+}
+
+static const json &
+find_sdpa_backward_node(const json &j) {
+    for (auto const &node : j.at("nodes")) {
+        if (node.contains("tag") && node.at("tag") == "SDPA_BWD") {
+            return node;
+        }
+    }
+    FAIL("no SDPA_BWD node in the serialized graph");
+    return j;
+}
+
+// Every input and output port of the unified backward keeps its own name through a structural round trip. A port
+// whose enumerator has no string in utils/serialize.h is written under the first name of the map ("Q").
+TEST_CASE("unified sdpa backward graph serialization keeps every port", "[graph][serialize]") {
+    namespace fe = cudnn_frontend;
+
+    fe::graph::Graph graph;
+    build_sdpa_backward_with_every_port(graph, fe::AttentionImplementation_t::UNIFIED, true);
+
+    json j           = graph;
+    auto const &node = find_sdpa_backward_node(j);
+    REQUIRE(node.at("implementation") == "UNIFIED");
+    for (auto const *name : {"Q",
+                             "K",
+                             "V",
+                             "O",
+                             "dO",
+                             "Stats",
+                             "Attn_scale",
+                             "Bias",
+                             "Seed",
+                             "Offset",
+                             "SINK_TOKEN",
+                             "CU_SEQ_LEN_Q",
+                             "CU_SEQ_LEN_KV"}) {
+        INFO("input port " << name);
+        REQUIRE(node.at("inputs").contains(name));
+    }
+    REQUIRE(node.at("inputs").size() == 13);
+    for (auto const *name : {"dQ", "dK", "dV", "dBias", "DSINK_TOKEN"}) {
+        INFO("output port " << name);
+        REQUIRE(node.at("outputs").contains(name));
+    }
+    REQUIRE(node.at("outputs").size() == 5);
+    REQUIRE(node.at("inputs").at("CU_SEQ_LEN_Q") != node.at("inputs").at("Q"));
+
+    fe::graph::Graph graph_deserialized;
+    REQUIRE(graph_deserialized.deserialize(j).is_good());
+    json j2 = graph_deserialized;
+    REQUIRE(j == j2);
+}
+
+// SDPA_BWD JSON written before the unified backward node existed has no "implementation" key; such graphs were
+// always lowered through the composite node and still load that way. An explicit AUTO stays an error.
+TEST_CASE("sdpa backward graph deserialization of JSON without an implementation", "[graph][serialize]") {
+    namespace fe = cudnn_frontend;
+
+    fe::graph::Graph graph;
+    build_sdpa_backward_with_every_port(graph, fe::AttentionImplementation_t::COMPOSITE, false);
+
+    json j     = graph;
+    json j_old = j;
+    for (auto &node : j_old.at("nodes")) {
+        if (node.contains("tag") && node.at("tag") == "SDPA_BWD") {
+            REQUIRE(node.erase("implementation") == 1);
+        }
+    }
+    fe::graph::Graph graph_deserialized;
+    REQUIRE(graph_deserialized.deserialize(j_old).is_good());
+    json j2 = graph_deserialized;
+    REQUIRE(j == j2);
+
+    json j_auto = j;
+    for (auto &node : j_auto.at("nodes")) {
+        if (node.contains("tag") && node.at("tag") == "SDPA_BWD") {
+            node["implementation"] = "AUTO";
+        }
+    }
+    fe::graph::Graph graph_auto;
+    REQUIRE(graph_auto.deserialize(j_auto).get_code() == fe::error_code_t::INVALID_VALUE);
+}
+
+// The composite backward node transposes K and V in place for the backend when it is expanded. A graph serialized
+// after build_operation_graph still describes K and V as declared, so the deserialized graph expands the same way.
+TEST_CASE("composite sdpa backward graph serialization after build", "[graph][serialize]") {
+    namespace fe = cudnn_frontend;
+
+    fe::graph::Graph graph;
+    build_sdpa_backward_with_every_port(graph, fe::AttentionImplementation_t::COMPOSITE, false);
+    json j_before = graph;
+
+    cudnnHandle_t handle;
+    REQUIRE(cudnnCreate(&handle) == CUDNN_STATUS_SUCCESS);
+    REQUIRE(graph.validate().is_good());
+    REQUIRE(graph.build_operation_graph(handle).is_good());
+    json j_after = graph;
+
+    auto const layout_of = [](json const &j, const char *port) {
+        auto const uid = find_sdpa_backward_node(j).at("inputs").at(port);
+        for (auto const &tensor : j.at("tensors")) {
+            if (tensor.at("uid") == uid) {
+                return std::make_pair(tensor.at("dim"), tensor.at("stride"));
+            }
+        }
+        FAIL("tensor of port " << port << " not found");
+        return std::make_pair(json(), json());
+    };
+    for (auto const *port : {"Q", "K", "V", "O", "dO"}) {
+        INFO("input port " << port);
+        REQUIRE(layout_of(j_after, port) == layout_of(j_before, port));
+    }
+
+    fe::graph::Graph graph_deserialized;
+    REQUIRE(graph_deserialized.deserialize(j_after).is_good());
+    REQUIRE(graph_deserialized.validate().is_good());
+    REQUIRE(graph_deserialized.build_operation_graph(handle).is_good());
+
+    cudnnDestroy(handle);
+}
+
 // Round-trips a plan through binary serialize/deserialize and confirms the variant
 // pack template is populated on the deserialized graph. The check verifies that
 // deserialize(handle, ...) eagerly prepares the template (instead of waiting for

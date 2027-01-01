@@ -560,7 +560,10 @@ class PyGraph {
                   std::optional<PyCallback> fn,
                   std::optional<PyCallback> fn_bprop,
                   std::shared_ptr<cudnn_frontend::graph::Tensor_attributes> sink_token,
-                  std::shared_ptr<cudnn_frontend::graph::Tensor_attributes> dSink_token);
+                  std::shared_ptr<cudnn_frontend::graph::Tensor_attributes> dSink_token,
+                  cudnn_frontend::AttentionImplementation_t const& implementation,
+                  std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>& cu_seq_len_q,
+                  std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>& cu_seq_len_kv);
 
     // return [o, stats, amax_s, amax_o]
     std::array<std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>, 4>
@@ -675,7 +678,8 @@ class PyGraph {
                       std::shared_ptr<cudnn_frontend::graph::Tensor_attributes> sink_token,
                       std::shared_ptr<cudnn_frontend::graph::Tensor_attributes> dSink_token,
                       py::object const& max_total_seq_len_q,
-                      py::object const& max_total_seq_len_kv);
+                      py::object const& max_total_seq_len_kv,
+                      cudnn_frontend::AttentionImplementation_t const& implementation);
 
     // MXFP8 SDPA backward - uses block-wise scale factors (E8M0 with F8_128x4 reordering)
     // return [dQ, dK, dV, amax_dQ, amax_dK, amax_dV]
@@ -714,7 +718,8 @@ class PyGraph {
                         std::shared_ptr<cudnn_frontend::graph::Tensor_attributes> sink_token,
                         std::shared_ptr<cudnn_frontend::graph::Tensor_attributes> dSink_token,
                         py::object const& max_total_seq_len_q,
-                        py::object const& max_total_seq_len_kv);
+                        py::object const& max_total_seq_len_kv,
+                        cudnn_frontend::AttentionImplementation_t const& implementation);
 
     std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>
     moe_grouped_matmul(std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>& token,
