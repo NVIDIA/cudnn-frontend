@@ -61,6 +61,19 @@ def _select_strategy(bounds, size):
     return "doc_boundary"
 
 
+def _prefer_short_chain(bounds, size):
+    """Limit neighbor propagation to short dependency chains at calibrated slab sizes."""
+    slab = bounds[-1] // size
+    # The collective grows with the group, while each hop serializes state transfer.
+    # Larger slabs leave less time for propagation behind the endpoint kernels.
+    # Use global offsets only: every rank must choose the same communication pattern.
+    limit = {(32, 8192): 4, (32, 16384): 2, (64, 4096): 10, (64, 8192): 10}.get((size, slab))
+    if limit is None:
+        return False
+    longest = max((stop - 1) // slab - start // slab for start, stop in zip(bounds, bounds[1:]))
+    return 0 < longest <= limit
+
+
 def _auto_boundary_split(bounds, size):
     """Choose a document grouping for adjacent-rank exchange from the packed offsets."""
     slab = bounds[-1] // size
@@ -141,18 +154,23 @@ class Plan:
 
     def strategy_for_heads(self, heads):
         """Communication route selected for this output head count."""
-        return "pieces" if self.piece_exchange is not None and self.boundary_for_heads(heads) is None else self.strategy
+        if self.boundary_for_heads(heads) is not None:
+            return "doc_boundary"
+        if self.piece_exchange is None and self.compact_pieces is not None and self.compact_pieces.uses_head_exchange(heads):
+            return "head_exchange"
+        return "pieces" if self.piece_exchange is not None else self.strategy
 
     def close(self):
         """Drop private communication streams after the last backward."""
-        if self.doc_boundary is not None:
-            self.doc_boundary.links.clear()
+        for boundary in (self.doc_boundary, *self.boundaries_by_heads.values()):
+            if boundary is not None:
+                boundary.links.clear()
         self.graphs.clear()
         self.closed = True
 
 
 @cudnn_api(stability="experimental")
-def prepare_kda_cp(global_cu_seqlens_cpu, cp_group):
+def prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, head_exchange=False):
     """Collectively prepare an eager KDA plan for equal contiguous THD shards on SM100.
 
     This setup step builds a shared plan for both forward and backward.
@@ -162,14 +180,17 @@ def prepare_kda_cp(global_cu_seqlens_cpu, cp_group):
     communicator and confirms that all ranks built their plans from matching
     offsets. Each forward must use the same output head count on all ranks.
     In eligible short-boundary packs, a 64-head forward can select a different
-    prepared route. Inspect plan.strategy_for_heads(Hout) for the route used.
+    prepared route. Set head_exchange=True on every rank to shard compact
+    crossing scans by output head using two all-to-alls per direction when
+    there is at least one head per rank. Neighbor routes keep priority.
+    Inspect plan.strategy_for_heads(Hout) for the route used.
     Interior neighbor shards also select local cuts by head count. Close the
     plan after its last explicit backward.
     """
-    return _prepare_kda_cp(global_cu_seqlens_cpu, cp_group)
+    return _prepare_kda_cp(global_cu_seqlens_cpu, cp_group, head_exchange=head_exchange)
 
 
-def _prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, strategy=None, pieces_per_rank=None, boundary_split=None):
+def _prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, strategy=None, pieces_per_rank=None, boundary_split=None, head_exchange=False):
     """Shared preparation with schedule overrides for benchmarks and reference checks."""
     # Reserve the NCCL vote before building the route so a local preparation
     # failure can still participate. The first byte is the success flag.
@@ -178,15 +199,17 @@ def _prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, strategy=None, pieces_pe
     local, gathered = vote[:1], vote[1:]
     try:
         strategy = _prepare_strategy(strategy, pieces_per_rank, boundary_split)
+        if type(head_exchange) is not bool:
+            raise ValueError("head_exchange must be a bool")
         if global_cu_seqlens_cpu.device.type != "cpu" or global_cu_seqlens_cpu.ndim != 1 or global_cu_seqlens_cpu.dtype not in (torch.int32, torch.int64):
             raise ValueError("expected 1D CPU integer document offsets")
         bounds = global_cu_seqlens_cpu.tolist()
-        plan = _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split)
+        plan = _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split, head_exchange)
         # Equal offsets in either supported integer dtype have the same signature.
         offsets = array("q", bounds)
         if sys.byteorder != "little":
             offsets.byteswap()
-        signature = hashlib.blake2b(repr((strategy, pieces_per_rank, boundary_split)).encode("ascii"), digest_size=16)
+        signature = hashlib.blake2b(repr((strategy, pieces_per_rank, boundary_split, head_exchange)).encode("ascii"), digest_size=16)
         signature.update(offsets)
         local.copy_(torch.tensor([[1, *signature.digest()]], dtype=torch.uint8, device="cpu"))
     finally:
@@ -215,7 +238,7 @@ def _prepare_strategy(strategy=None, pieces_per_rank=None, boundary_split=None):
     return strategy
 
 
-def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split):
+def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split, head_exchange):
     from .frost.engine import check_frost_la_runtime
 
     check_frost_la_runtime("KDA CP")
@@ -248,7 +271,11 @@ def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split):
                 # Keep the edge fragments separate: the cost bound used their true lengths.
                 automatic = False
             elif slab >= 4096 or alternative == "baseline":
-                plan.compact_pieces = CrossingPieceExchange(bounds, size, rank, cu.device)
+                plan.compact_pieces = CrossingPieceExchange(bounds, size, rank, cu.device, head_exchange=head_exchange)
+                if _prefer_short_chain(bounds, size):
+                    from ._kimi_cp_boundary import BoundaryExchange
+
+                    plan.boundaries_by_heads[64] = BoundaryExchange(plan, cu.device, batched=True, middle_pieces=None)
             else:
                 plan.piece_exchange = PieceExchange(bounds, size, rank, 2, cu.device, partition=partition)
         else:
