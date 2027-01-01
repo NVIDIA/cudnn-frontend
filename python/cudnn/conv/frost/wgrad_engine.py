@@ -20,7 +20,6 @@ from .checks import (
     _check_cutedsl,
     _check_dense_grad_storage,
     _check_epilogue_op,
-    _check_filter_offset_limit,
     _check_fp32_conv_and_epilogue,
     _check_matching_channels,
     _check_output_shapes,
@@ -118,8 +117,7 @@ class FrostConvWgradEngine(BaseEngine):
         _check_epilogue_op(self.name, a.epilogue, a.epilogue_attrs)
 
         dilation = _tuple_param(a.conv_node, "dilation", _ONE)
-        expected = _check_3d_conv_geometry(a.conv_node, a.image, a.weight)
-        _check_filter_offset_limit(self.name, a.weight, dilation)
+        expected = _check_3d_conv_geometry(a.conv_node, a.image, a.weight, owner=self.name)
         _check_output_shapes(expected, (("dY", a.loss),))
         pre = _tuple_param(a.conv_node, "pre_padding", _ZERO)
         post = _tuple_param(a.conv_node, "post_padding", _ZERO)

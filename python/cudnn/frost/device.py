@@ -39,6 +39,8 @@ PORTABLE_ELEMENTWISE_CCS = ((9, 0), (10, 0), (10, 3), (12, 0), (12, 1))
 FP4_CONVERT_CCS = ((10, 0), (10, 3), (12, 0), (12, 1))
 #: Default SM100-family CuTe target names keyed by compute capability.
 SM100_FAMILY_TARGETS = {(10, 0): "sm_100a", (10, 3): "sm_103a"}
+#: Only dense forward convolution is qualified for the family target on SM107.
+DENSE_FPROP_TARGETS = {**SM100_FAMILY_TARGETS, (10, 7): "sm_100f"}
 
 # The device a frost BUILD targets, scoped in by build_device() from the
 # cudnn.Handle the graph was built with. Every device-derived kernel constant

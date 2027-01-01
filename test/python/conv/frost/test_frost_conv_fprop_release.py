@@ -7,25 +7,27 @@ from __future__ import annotations
 
 import cudnn
 import cutlass
-import cutlass.utils as cutlass_utils
 import pytest
 import torch
 from cuda.bindings import driver as cuda_drv
 
 from cudnn.conv.frost.templates import sm100_conv_fprop
 from cudnn.conv.frost.tile_config import by_name
+from cudnn.frost.occupancy import max_active_clusters
 
 from utils import (
     _active_sm,
     dump_compiled_ptx,
     make_input,
     requires_dense_cutedsl,
+    requires_dense_frost_conv_sm,
     requires_frost_conv_sm,
+    requires_sm107,
     select_and_build_frost_plan,
 )
 from warm_stress import StressCase, assert_release_dependence, assert_warm_stress, stress_validation
 
-pytestmark = [pytest.mark.L0, requires_frost_conv_sm, requires_dense_cutedsl]
+pytestmark = [pytest.mark.L0, requires_dense_cutedsl]
 
 _CTA_RELEASE_ARRIVE_OPCODES = (
     "mbarrier.arrive.release.cta.shared::cluster.b64",
@@ -91,9 +93,20 @@ def _move_line_past(ptx: str, token: str, anchor_line: int, *, occurrence: int =
     return "\n".join(lines) + "\n"
 
 
+@requires_frost_conv_sm
 @pytest.mark.host_only(100)
 def test_frost_fprop_release_rendering(tmp_path) -> None:
-    """Verify PTX data dependence and tcgen05 ordering on 1-CTA local, 2-CTA peer, and C96 four-output arrivals."""
+    _check_dense_release_rendering(tmp_path)
+
+
+@requires_sm107
+@pytest.mark.host_only(107)
+def test_sm107_fprop_release_rendering(tmp_path) -> None:
+    _check_dense_release_rendering(tmp_path, target="sm_100f")
+
+
+def _check_dense_release_rendering(tmp_path, target=None):
+    """Verify PTX data dependence and tcgen05 ordering on 1-CTA local and 2-CTA peer arrivals."""
     # 1-CTA local arrival (32x32b LDTM -> 32 words).
     local_dir = tmp_path / "cta1_128x128"
     local_dir.mkdir()
@@ -130,6 +143,26 @@ def test_frost_fprop_release_rendering(tmp_path) -> None:
     assert "mbarrier.arrive.release.cluster.shared::cluster.b64" not in peer_ptx
     assert "mbarrier.arrive.relaxed.cluster.shared::cluster.b64" in peer_ptx
 
+    if target:
+        for ptx in (local_ptx, half_ptx, peer_ptx):
+            assert f".target {target}" in ptx
+
+    # Negative controls on captured PTX (no unsafe kernel execution): moving any
+    # wait or fence past its paired arrive / MMA must fail the order check.
+    with pytest.raises(AssertionError, match="tcgen05.fence::before_thread_sync"):
+        _assert_tmem_release_order(_move_line_past(peer_ptx, "tcgen05.fence::before_thread_sync;", peer_sites[0].line), sites=1, words=32)
+    with pytest.raises(AssertionError, match="tcgen05.wait::ld"):
+        _assert_tmem_release_order(_move_line_past(local_ptx, "tcgen05.wait::ld.sync.aligned;", local_sites[0].line), sites=1, words=32)
+    with pytest.raises(AssertionError, match="tcgen05.fence::before_thread_sync"):
+        _assert_tmem_release_order(_move_line_past(half_ptx, "tcgen05.fence::before_thread_sync;", half_sites[1].line, occurrence=1), sites=2, words=16)
+    first_mma_line = next(i for i, line in enumerate(peer_ptx.splitlines(), 1) if "tcgen05.mma." in line)
+    with pytest.raises(AssertionError, match="tcgen05.fence::after_thread_sync"):
+        _assert_tmem_release_order(_move_line_past(peer_ptx, "tcgen05.fence::after_thread_sync;", first_mma_line), sites=1, words=32)
+
+
+@requires_frost_conv_sm
+@pytest.mark.host_only(100)
+def test_c96_fprop_release_rendering(tmp_path) -> None:
     # C96 four-output schedule (m_tiles_per_work == 4 -> 4 adjacent accumulator slots).
     c96_dir = tmp_path / "c96_4out"
     c96_dir.mkdir()
@@ -142,22 +175,12 @@ def test_frost_fprop_release_rendering(tmp_path) -> None:
     assert all(s.text.split()[0] in _CTA_RELEASE_ARRIVE_OPCODES for s in c96_sites)
     assert "mbarrier.arrive.release.cluster.shared::cluster.b64" not in c96_ptx
 
-    # Negative controls on captured PTX (no unsafe kernel execution): moving any
-    # wait or fence past its paired arrive / MMA must fail the order check.
-    with pytest.raises(AssertionError, match="tcgen05.fence::before_thread_sync"):
-        _assert_tmem_release_order(_move_line_past(peer_ptx, "tcgen05.fence::before_thread_sync;", peer_sites[0].line), sites=1, words=32)
-    with pytest.raises(AssertionError, match="tcgen05.wait::ld"):
-        _assert_tmem_release_order(_move_line_past(local_ptx, "tcgen05.wait::ld.sync.aligned;", local_sites[0].line), sites=1, words=32)
-    with pytest.raises(AssertionError, match="tcgen05.fence::before_thread_sync"):
-        _assert_tmem_release_order(_move_line_past(half_ptx, "tcgen05.fence::before_thread_sync;", half_sites[1].line, occurrence=1), sites=2, words=16)
     with pytest.raises(AssertionError, match="tcgen05.fence::before_thread_sync"):
         _assert_tmem_release_order(_move_line_past(c96_ptx, "tcgen05.fence::before_thread_sync;", c96_sites[2].line, occurrence=2), sites=4, words=32)
-    first_mma_line = next(i for i, line in enumerate(peer_ptx.splitlines(), 1) if "tcgen05.mma." in line)
-    with pytest.raises(AssertionError, match="tcgen05.fence::after_thread_sync"):
-        _assert_tmem_release_order(_move_line_past(peer_ptx, "tcgen05.fence::after_thread_sync;", first_mma_line), sites=1, words=32)
 
 
 @pytest.mark.gpu_exclusive
+@requires_dense_frost_conv_sm
 @pytest.mark.parametrize("group", (1, 2), ids=("cta1", "cta2"))
 def test_frost_fprop_warm_refill(group: int) -> None:
     """Exercise persistent TMEM accumulator slot reuse across both 1-CTA local and 2-CTA peer layouts."""
@@ -192,7 +215,7 @@ def test_frost_fprop_warm_refill(group: int) -> None:
     conv_params = tuple(tuple(cutlass.Int32(v) for v in vals) for vals in (pad, pad, stride, dilation))
     stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
 
-    max_clusters = cutlass_utils.HardwareInfo().get_max_active_clusters(group)
+    max_clusters = max_active_clusters(group)
     work_items = (ncdhw[0] * ncdhw[2] * ncdhw[3] * ncdhw[4]) // (tile.cta_tile_m * group)
     refills = max(1, work_items // max_clusters - 2)
 
@@ -239,7 +262,7 @@ def test_frost_fprop_c96_four_output_warm_refill(monkeypatch) -> None:
     workspace = torch.empty(max(graph.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
     pack = {x: image, w: weight, y: output}
 
-    max_clusters = cutlass_utils.HardwareInfo().get_max_active_clusters(2)
+    max_clusters = max_active_clusters(2)
     work_items = (ncdhw[0] * ncdhw[2] * ncdhw[3] * ncdhw[4]) // (128 * 2 * 4)
     refills = max(1, (work_items // max_clusters - 1) * 4)
 

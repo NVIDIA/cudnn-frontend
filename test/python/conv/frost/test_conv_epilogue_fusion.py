@@ -12,7 +12,7 @@ import torch
 from cudnn.conv.frost.epilogue_contract import SUPPORTED_UNARY_EPILOGUES
 from cudnn.conv.frost.fprop_engine import FrostConvFpropEngine
 from epilogue_cases import EPILOGUE_CASES, EpilogueCase
-from utils import make_input, requires_dense_cutedsl, requires_sm100, select_and_build_frost_plan
+from utils import make_input, requires_dense_cutedsl, requires_dense_frost_conv_sm, select_and_build_frost_plan
 
 _INPUT_SHAPE = (1, 64, 4, 8, 8)
 _WEIGHT_SHAPE = (256, 64, 1, 1, 1)
@@ -20,7 +20,7 @@ _ATOL = 2.0e-2
 _RTOL = 2.0e-2
 
 
-pytestmark = [pytest.mark.L1, requires_sm100, requires_dense_cutedsl]
+pytestmark = requires_dense_cutedsl
 
 
 def _canonical_channels_last(tensor: torch.Tensor) -> torch.Tensor:
@@ -52,6 +52,8 @@ def _make_operands(input_profile: str) -> tuple[torch.Tensor, torch.Tensor]:
     return image, weight
 
 
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
 def test_epilogue_cases_match_the_engine_contract() -> None:
     """Adding an engine mode must also add an end-to-end case here."""
     from cudnn.conv.frost.templates.epilogue import SUPPORTED_UNARY_EPILOGUES as TEMPLATE_UNARY_EPILOGUES
@@ -59,6 +61,8 @@ def test_epilogue_cases_match_the_engine_contract() -> None:
     assert {case.mode for case in EPILOGUE_CASES} == set(SUPPORTED_UNARY_EPILOGUES) == set(TEMPLATE_UNARY_EPILOGUES)
 
 
+@pytest.mark.L1
+@requires_dense_frost_conv_sm
 def test_plain_conv_does_not_require_a_float_intermediate() -> None:
     image_gpu, weight_gpu = _make_operands("signed")
     graph = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, compute_data_type=cudnn.data_type.FLOAT)
@@ -80,6 +84,8 @@ def test_plain_conv_does_not_require_a_float_intermediate() -> None:
     FrostConvFpropEngine().check_support(graph)
 
 
+@pytest.mark.L1
+@requires_dense_frost_conv_sm
 @pytest.mark.parametrize(
     "intermediate_dtype,compute_dtype,error",
     (
@@ -114,6 +120,8 @@ def test_frost_conv_rejects_unsupported_precision_contracts(intermediate_dtype, 
         FrostConvFpropEngine().check_support(graph)
 
 
+@pytest.mark.L1
+@requires_dense_frost_conv_sm
 @pytest.mark.parametrize("case", EPILOGUE_CASES, ids=lambda case: case.name)
 def test_frost_conv_supported_unary_epilogues(monkeypatch, case: EpilogueCase) -> None:
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")

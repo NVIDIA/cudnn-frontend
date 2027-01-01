@@ -5,7 +5,7 @@
 
 import cudnn
 from cudnn import GraphContext
-from cudnn.frost import buffers
+from cudnn.frost import buffers, device
 
 from .utils import _ONE, _ZERO, _channels_last_3d_stride, _expected_output_shape, _storage_dtype_name, _tuple_param
 
@@ -14,9 +14,32 @@ DENSE_CUTEDSL_MIN_VERSION = (4, 9)
 
 
 def _check_sm100():
-    sm = buffers.current_sm()
-    if sm not in (100, 103):  # the SM100-family kernels compile for the device's own target
-        raise NotImplementedError(f"frost_conv requires SM100 or SM103, but found {sm}")
+    cc = device.compute_capability(device.current_device())
+    if cc not in device.SM100_FAMILY_TARGETS:
+        raise NotImplementedError(f"frost_conv requires SM100 or SM103, but found SM{cc[0]}{cc[1]}")
+
+
+def _sm107_dense_compiler_error() -> str | None:
+    # The family target works with the CUDA 12.9 compiler, before native SM107 support.
+    target = device.DENSE_FPROP_TARGETS[(10, 7)]
+    if not buffers._cutedsl_has_target(target):
+        return f"frost_conv dense convolution on SM107 requires CuTe DSL support for {target}"
+    compiler = buffers.cutedsl_compiler_version()
+    if compiler is None or compiler < (12, 9):
+        return "frost_conv dense convolution on SM107 requires a CuTe DSL compiler with CUDA 12.9 or newer"
+    return None
+
+
+def _check_dense_fprop_sm() -> tuple[int, int]:
+    cc = device.compute_capability(device.current_device())
+    if cc not in device.DENSE_FPROP_TARGETS:
+        supported = ", ".join(f"SM{major}{minor}" for major, minor in device.DENSE_FPROP_TARGETS)
+        raise NotImplementedError(f"frost_conv dense convolution supports {supported}, but found SM{cc[0]}{cc[1]}")
+    if cc == (10, 7):
+        error = _sm107_dense_compiler_error()
+        if error is not None:
+            raise NotImplementedError(error)
+    return cc
 
 
 def _check_cutedsl(what: str, minimum_version: tuple[int, int]) -> None:
@@ -86,6 +109,7 @@ def _check_3d_conv_geometry(
     output_shape = _expected_output_shape(image.dim, weight.dim, pre_padding, post_padding, stride, dilation)
     if any(extent <= 0 for extent in output_shape):
         raise NotImplementedError(f"{owner}: convolution parameters produce invalid output shape {output_shape}")
+    _check_filter_offset_limit(owner, weight, dilation)
     return output_shape
 
 

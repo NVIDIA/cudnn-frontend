@@ -26,6 +26,7 @@ from .checks import (
     BLOCK_SCALE_CUTEDSL_MIN_VERSION,
     DENSE_CUTEDSL_MIN_VERSION,
     _check_sm100,
+    _check_dense_fprop_sm,
     _check_cutedsl,
     _check_5d_inputs,
     _check_matching_channels,
@@ -69,7 +70,7 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
     def check_support(analysis: FpropGraph) -> None:
         """Decline unsupported dense graphs before compilation, including unqualified C96 architectures."""
         _check_cutedsl("frost_conv dense convolution", DENSE_CUTEDSL_MIN_VERSION)
-        _check_sm100()
+        cc = _check_dense_fprop_sm()
 
         # The dense template writes its epilogue result straight to Y; it has no
         # path that emits a block-scale factor. Only the block-scale plan can fuse
@@ -125,7 +126,7 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
             and _tuple_param(node, "pre_padding", _ZERO) in ((0, 1, 1), (1, 1, 1), (2, 1, 1))
             and _tuple_param(node, "post_padding", _ZERO) == (0, 1, 1)
         )
-        if c96_causal and buffers.current_sm() != 100:
+        if c96_causal and cc != (10, 0):
             raise NotImplementedError("frost_conv: BF16 C96 causal convolution is qualified only on SM100")
         if c96_family and not c96_causal:
             raise NotImplementedError(
@@ -495,13 +496,19 @@ class FrostConvFpropEngine(BaseEngine):
     name = "frost_conv_fprop"
     behavior_notes = (behavior_note.RUNTIME_COMPILATION,)
 
-    def check_support(self, graph: "pygraph") -> None:
+    @staticmethod
+    def _supported_analysis(graph: "pygraph") -> FpropGraph:
         analysis = analyze_fprop(graph)
         plan_type = _Sm100FrostBlockScaleConvFpropPlan if analysis.block_scale_data is not None else _Sm100FrostConvFpropPlan
         plan_type.check_support(analysis)
+        return analysis
+
+    def check_support(self, graph: "pygraph") -> None:
+        self._supported_analysis(graph)
 
     def build_plan(self, graph: "pygraph", plan: PlanConfig, ctx: ExecutionContext = None) -> CompiledPlan:
-        analysis = analyze_fprop(graph)
+        # Explicit and deserialized plans can reach build without a prior support check.
+        analysis = self._supported_analysis(graph)
         node = analysis.conv_node
         image, weight, output = analysis.image, analysis.weight, analysis.output
         ncdhw = tuple(image.dim)
@@ -511,7 +518,6 @@ class FrostConvFpropEngine(BaseEngine):
         stride = _tuple_param(node, "stride", _ONE)
         dilation = _tuple_param(node, "dilation", _ONE)
         if analysis.block_scale_data is not None:
-            _check_cutedsl("frost_conv block-scale convolution", BLOCK_SCALE_CUTEDSL_MIN_VERSION)
             # Keep compiler-template imports lazy so engine discovery does not load them.
             from .templates.sm100_block_scale_conv_fprop import compile
 
@@ -533,7 +539,6 @@ class FrostConvFpropEngine(BaseEngine):
                 current_device(),
             )
         else:
-            _check_cutedsl("frost_conv dense convolution", DENSE_CUTEDSL_MIN_VERSION)
             # Keep compiler-template imports lazy so engine discovery does not load them.
             from .templates.sm100_conv_fprop import compile
 

@@ -3,8 +3,19 @@
 
 # Convolution graph engines
 
-`frost_conv_fprop` serves rank-5 SM100 dense/block-scale convolution. `conv_depthwise`
-adds plain 2D depthwise convolution in slot 1 of the same engine family.
+`frost_conv_fprop` serves rank-5 dense and block-scaled convolution on SM100
+and SM103. On SM107, only dense forward convolution is supported, using
+`sm_100f` with a CuTe DSL compiler built for CUDA 12.9 or newer. Within
+each heuristic mode, SM107 prefers cuDNN backend plans over dense Frost
+Conv. You can still select Frost explicitly.
+
+On SM107, `cudnn.frost.cutedsl_runtime_available((10, 7))` checks for the
+native `sm_107a` target and a CUDA 13.4 or newer compiler. It can return
+`False` even when dense forward convolution is available through `sm_100f`
+with CuTe DSL 4.9 and a CUDA 12.9 compiler. Use the graph's `check_support()`
+to check the selected plan.
+
+`conv_depthwise` adds plain 2D depthwise convolution in slot 1 of the same family.
 `conv_small_dense` adds small-spatial dense 2D convolution in opt-in slot 2.
 
 
@@ -16,7 +27,7 @@ FP16/BF16 input, 4 for FP32 and 16 for FP8, and K likewise for the output
 dtype. C need not fill the 128-byte mainloop channel tile: TMA zero-fills the
 rest of a partial final tile, and the compiled artifact reuses across aligned
 and partial-tile channel counts. BF16 C96 with K96 or K192 stays limited to
-its qualified causal geometry.
+its qualified causal geometry on SM100.
 
 ## Depthwise support
 
