@@ -65,15 +65,10 @@ def _check_bf16_retries(op, x, fc1, fc2, ids, scores, rank):
 
 
 def _check_bf16_training(train, x, ids, scores, fc1, fc2, expected):
-    from cudnn import MoeEpForwardWeights, MoeEpTrainingForwardOutputs
+    from cudnn import MoeEpForwardWeights
 
-    requirements = train.prepare_training(device=x.device)
-
-    def allocate(name):
-        shape, stride, dtype, _ = requirements[name]
-        return torch.empty_strided(shape, stride, device=x.device, dtype=dtype)
-
-    out = MoeEpTrainingForwardOutputs(output=train.training_symmetric_buffers()["output"], fc1_preact=allocate("fc1_preact"), fc1_a=allocate("fc1_a"))
+    train.prepare_training(device=x.device)
+    out = train.alloc_training_forward_outputs()
     assert out.output.dtype == expected.dtype
     weights = MoeEpForwardWeights(fc1, fc2)
     if train.ep_size == 2:
