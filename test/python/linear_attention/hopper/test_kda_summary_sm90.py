@@ -146,6 +146,22 @@ def test_summary_determinism(backward, seeded):
     assert_golden(f"kda_summary_sm90_{'bwd' if backward else 'fwd'}_bf16{suffix}", target, expected)
 
 
+def test_packed_forward_head_and_batch_invariance():
+    # The same sequence must produce identical bytes when copied across the
+    # wide dispatch boundary, including in a ragged batch with an empty span.
+    target = make_case((33,), heads=32)
+    expected = assert_replays(lambda: outputs(run(target, batch_invariant=True)), repeats=4)
+    for lo in (0, 16):
+        half = {name: value if name == "cu" else value[:, lo : lo + 16].contiguous() for name, value in target.items()}
+        assert_bitwise(outputs(run(half)), {name: value[:, lo : lo + 16] for name, value in expected.items()}, "head partition")
+    other = make_case((17,), heads=32, seed=121)
+    packed = {name: torch.cat((value, other[name], value)) for name, value in target.items() if name in ("k", "v", "g", "beta")}
+    packed["cu"] = target["cu"].new_tensor([0, 33, 50, 50, 83])
+    got = snapshot(outputs(run(packed, batch_invariant=True)))
+    for index in (0, 3):
+        assert_bitwise({name: value[index : index + 1] for name, value in got.items()}, expected, "batch packing")
+
+
 def make_graph(x, backward=False, transition=True, seeded=True):
     graph = cudnn.pygraph()
     names = ("q", "k", "g", "beta", "dO") if backward else ("k", "v", "g", "beta")
@@ -176,20 +192,56 @@ def make_graph(x, backward=False, transition=True, seeded=True):
     return graph, tensors, state_t, transition_t, bindings, state, trans
 
 
-@pytest.mark.parametrize("backward", [False, True], ids=["fwd", "bwd"])
-def test_unseeded_summary_dispatch_on_rebind(backward, monkeypatch):
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+def test_packed_forward_warm_refill():
+    from cudnn.linear_attention.ops.common import get_handle
+    from warm_stress import StressCase, assert_warm_stress
+
+    # A zero seed gives the same recurrence through the general kernel.
+    # Each wide CTA reloads the shared tile twice, ending with one token.
+    lengths, heads = (33,) * 5, 32
+    x = make_case(lengths, heads=heads)
+    x["state"].zero_()
+    expected = outputs(run(x, seeded=True))
+    graph, _, _, _, bindings, state, transition = make_graph(x, seeded=False)
+    workspace = state.new_empty(0, dtype=torch.uint8)
+    handle = get_handle(state.device)
+
+    def launch():
+        graph.execute(bindings, workspace, handle=handle)
+
+    assert_warm_stress(
+        StressCase(
+            "kda-summary-sm90-packed-forward",
+            launch,
+            dict(state=state, transition=transition),
+            thread_blocks=2 * heads * len(lengths),
+            refills_per_launch=2,
+            reference=expected,
+        )
+    )
+
+
+@pytest.mark.parametrize("backward, heads", [(False, 2), (False, 32), (True, 2)], ids=["fwd", "fwd-wide", "bwd"])
+def test_unseeded_summary_dispatch_on_rebind(backward, heads, monkeypatch):
     from cudnn.linear_attention.cake import compiler
     from cudnn.linear_attention.hopper.summary_engine import _library
     from cudnn.linear_attention.ops.common import get_handle
 
-    x = make_case()
+    # Compare the packed and strided recurrences byte for byte across tile
+    # boundaries. Mix both decay branches within each row, including underflow.
+    x = make_case((0, 1, 15, 16, 17, 1025), heads=heads, gate=-1e-8)
+    x["g"][:, :, 1::3] = -0.5
+    x["g"][::17, :, 2::7] = -1e8
     x["cu"] = x["cu"].long()
     graph, tensors, state_t, trans_t, bindings, state, trans = make_graph(x, backward, seeded=False)
     # Output leading strides are independent of the packed token input layout.
     bindings[state_t], bindings[trans_t] = [torch.empty((*a.shape[:-1], 256), device="cuda")[..., :128] for a in (state, trans)]
     library = _library(torch.cuda.current_device())
     symbol = "cudnn_kda_summary_bwd" if backward else "cudnn_kda_summary_fwd"
-    generic, packed = (library.function(symbol + suffix) for suffix in ("", "_packed"))
+    generic = library.function(symbol)
+    packed = library.function(symbol + ("_packed_wide" if heads == 32 else "_packed"))
     launches = []
     launch = compiler.launch
 

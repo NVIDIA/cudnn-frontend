@@ -3,9 +3,10 @@
 
 """FP32 KDA span summaries on SM90, independent of the BF16-MMA apply path.
 
-One warp owns a state/transition row throughout a sequence. A 512-thread CTA
-shares each 16-token tile's keys and decay factors across 16 state rows, keeping
-the direct FP32 recurrence's operation order. Transition rows start from
+Packed unseeded forward calls returning both H and M use one CTA per
+128-row matrix at 32 or more heads. Eight lanes update four independent rows.
+Smaller launches and the general path use one warp per row. Both keep the
+direct FP32 recurrence's operation order. Transition rows start from
 identity and never read V/dO or the caller's boundary state. Subtracting
 ordinary forwards F(I,V)-F(0,V) instead amplifies BF16 operand rounding.
 The ordinary KDA forward/backward kernels are unchanged.
@@ -111,7 +112,10 @@ class KdaSummaryHopperPlan(CompiledPlan):
             name = "cudnn_kda_summary_bwd" if self.is_bwd else "cudnn_kda_summary_fwd"
             self.function = self.library.function(name)
             seed = "d_final_state" if self.is_bwd else "initial_state"
-            self.packed_function = self.library.function(name + "_packed") if seed not in node.inputs and "transition" in self.outputs else None
+            # Two CTAs per head leave too little parallel work for small head counts.
+            self.wide = not self.is_bwd and self.heads >= 32
+            packed_name = name + ("_packed_wide" if self.wide else "_packed")
+            self.packed_function = self.library.function(packed_name) if seed not in node.inputs and "transition" in self.outputs else None
             token_inputs = ("q", "k", "dO", "g", "beta") if self.is_bwd else ("k", "v", "g", "beta")
             self.token_shapes = {port: self.geometry[port][0] for port in token_inputs}
 
@@ -122,13 +126,15 @@ class KdaSummaryHopperPlan(CompiledPlan):
         del spans, variant_pack
         from ..cake import compiler
 
-        groups = 16 if "transition" in x else 8
+        groups, threads = (16 if "transition" in x else 8), 512
         if self.seqs:
             function = self.function
             if self.packed_function is not None and all(marshal.packed(shape, x[port][1][-len(shape) :]) for port, shape in self.token_shapes.items()):
                 function = self.packed_function
+                if self.wide:
+                    groups, threads = 2, 256
             with device_context(self.device):
-                compiler.launch(function, (self.seqs * self.heads * groups, 1, 1), (512, 1, 1), 0, int(ctx.stream or 0), params, self.plan_name)
+                compiler.launch(function, (self.seqs * self.heads * groups, 1, 1), (threads, 1, 1), 0, int(ctx.stream or 0), params, self.plan_name)
 
     def execute(self, graph, variant_pack, ctx):
         from ..cake import compiler

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from itertools import accumulate
 
 import pytest
@@ -28,6 +28,207 @@ def test_boundary_at_slab_and_invalid_layout():
     for bad in ([0, 0, 8], [1, 8], [0, 3], [0]):
         with pytest.raises(ValueError):
             Layout.from_bounds(bad, 2, 0)
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("size,slab", [(32, 8192), (32, 16384), (64, 4096), (64, 8192)])
+def test_short_chain_limit(size, slab):
+    from cudnn.linear_attention.kimi_cp import _prefer_short_chain
+
+    def prefers(end):
+        rest = range((end // slab + 1) * slab, size * slab + 1, slab)
+        return _prefer_short_chain([0, 1, end, *rest], size)
+
+    # A document ending exactly at a slab boundary still ends on the preceding rank.
+    ends = range(2 * slab, size * slab, slab)
+    choices = [prefers(end) for end in ends]
+    assert choices[0] and not choices[-1]
+    assert choices == sorted(choices, reverse=True)
+    assert [prefers(end + 1) for end in ends] == choices[1:] + [False]
+    assert not _prefer_short_chain([0, 2 * slab, size * slab], size)
+    assert not _prefer_short_chain(list(range(0, size * slab + 1, slab)), size)
+    assert not _prefer_short_chain([0, 2 * slab, 4 * slab], 4)
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_short_chain_dispatch(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    import torch.distributed as dist
+    from cudnn.linear_attention.kimi_cp import kda_cp_forward
+    from cudnn.ops import prepare_kda_cp
+
+    # Prepare rank zero of a CP32 pack on the host. The first document spans two slabs.
+    size, slab = 32, 8192
+    bounds = torch.tensor([0, *range(2 * slab, size * slab + 1, slab)], device="cpu")
+    monkeypatch.setitem(sys.modules, "cudnn.linear_attention.frost.engine", Mock())
+    monkeypatch.setattr(dist, "get_world_size", lambda group: size)
+    monkeypatch.setattr(dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(dist, "get_global_rank", lambda group, rank: rank)
+    monkeypatch.setattr(dist, "all_gather_into_tensor", lambda out, local, group: out.copy_(local))
+    zeros, tensor = torch.zeros, torch.tensor
+    monkeypatch.setattr(torch, "zeros", lambda shape, *, device, dtype: zeros(shape, dtype=dtype, device="cpu"))
+    monkeypatch.setattr(torch, "tensor", lambda data, *, device, dtype: tensor(data, dtype=dtype, device="cpu"))
+    monkeypatch.setattr(torch.cuda, "Stream", Mock())
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+
+    plan = prepare_kda_cp(bounds, None)
+    assert plan.compact_pieces is not None
+    assert plan.strategy_for_heads(64) == "doc_boundary"
+    assert plan.strategy_for_heads(32) == "pieces"
+    assert plan.boundary_for_heads(32) is None
+    boundary = plan.boundary_for_heads(64)
+    assert set(boundary.links) == {1}
+    plan.close()
+    assert not boundary.links
+
+    with closing(prepare_kda_cp(bounds, None, head_exchange=True)) as plan:
+        assert plan.strategy_for_heads(64) == "doc_boundary"
+        assert plan.strategy_for_heads(32) == "head_exchange"
+        assert plan.strategy_for_heads(48) == "head_exchange"
+        assert plan.strategy_for_heads(16) == "pieces"
+    with pytest.raises(ValueError, match="head_exchange"):
+        prepare_kda_cp(bounds, None, head_exchange=1)
+
+    sys.modules["cudnn.linear_attention.frost.engine"].check_frost_la_runtime.return_value = 90
+    compiler_mock = Mock()
+    monkeypatch.setitem(sys.modules, "cudnn.linear_attention.cake", Mock(compiler=compiler_mock))
+    monkeypatch.setitem(sys.modules, "cudnn.linear_attention.cake.compiler", compiler_mock)
+    compiler_mock.cuda_include_dirs.side_effect = RuntimeError("missing cuda_bf16.h")
+    with pytest.raises(NotImplementedError, match="NVRTC.*CUDA headers"):
+        prepare_kda_cp(bounds, None, head_exchange=True)
+    compiler_mock.cuda_include_dirs.side_effect = None
+    with closing(prepare_kda_cp(bounds, None, head_exchange=True)) as plan:
+        assert plan.strategy_for_heads(64) == "head_exchange"
+        assert plan.strategy_for_heads(16) == "pieces"
+        assert plan.boundary_for_heads(64) is None
+        q = torch.empty(slab, 1, 128, dtype=torch.bfloat16)
+        half = q.half()
+        with pytest.raises(ValueError, match="SM90.*BF16"):
+            kda_cp_forward(half, half, half, half, half[:, :, 0], plan=plan)
+        grouped = q.expand(-1, 2, -1)
+        with pytest.raises(ValueError, match="equal head counts"):
+            kda_cp_forward(grouped, q, q, grouped, grouped[:, :, 0], plan=plan)
+        too_many = q.expand(-1, 65536, -1)
+        with monkeypatch.context() as check, pytest.raises(ValueError, match="65535"):
+            check.setattr("cudnn.linear_attention.kimi_cp._aligned_thd", Mock(side_effect=AssertionError("unexpected packing")))
+            kda_cp_forward(too_many, too_many, too_many, too_many, too_many[:, :, 0], plan=plan)
+        for options, error in (({"checkpoint_every_n_tokens": 16}, "checkpoint_every_n_tokens"), ({"use_qk_l2norm": 1}, "use_qk_l2norm")):
+            with pytest.raises((TypeError, ValueError), match=error):
+                kda_cp_forward(q, q, q, q, q[:, :, 0], plan=plan, **options)
+        seen = {}
+        fake_saved = Mock()
+        monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+        monkeypatch.setattr("cudnn.linear_attention.kimi_cp._forward", lambda tensors, *args: (seen.setdefault("tensors", tensors)[0], fake_saved))
+        padded = torch.empty(slab, 2, 136, dtype=torch.bfloat16).zero_()[..., :128]
+        beta = torch.full((slab, 2), 0.5, dtype=torch.bfloat16)
+        kda_cp_forward(padded, padded, padded, padded, beta, plan=plan, safe_gate=False)
+        assert all(t.is_contiguous() for t in seen["tensors"])
+        assert seen["tensors"][3].dtype == torch.float32 and seen["tensors"][4].dtype == torch.float32
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_junction_reduces_only_the_outgoing_fragment(monkeypatch):
+    from cudnn.linear_attention._kimi_cp_pieces import CrossingPieceExchange
+
+    exchange = CrossingPieceExchange([0, 12, 24], 3, 1, torch.device("cpu"))
+    updates = torch.arange(1, 4, dtype=torch.float32).view(3, 1, 1, 1)
+    transitions = updates + 10
+    # The opposite fragment has two pieces. Its chain must never launch.
+    monkeypatch.setattr(exchange, "_get_local_chain", lambda *_: pytest.fail("unexpected chain for the opposite fragment"))
+    h, m = exchange._reduce_local_frags(updates, transitions, (2, 1), False, 0)
+    g, _ = exchange._reduce_local_frags(updates, transitions, (1, 2), True, 0)
+    assert (h.item(), m.item(), g.item()) == (3, 13, 1)
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_crossing_scan_discards_padding(monkeypatch):
+    from types import SimpleNamespace
+
+    from cudnn.linear_attention._kimi_cp_pieces import CrossingPieceExchange
+
+    # Ranks 0, 3 and 7 are local-only. Two crossing documents meet on rank 5.
+    exchange = CrossingPieceExchange([0, 8, 24, 32, 44, 56, 64], 8, 5, torch.device("cpu"))
+    scan, _, _, _ = exchange._schedule_for_heads(32)
+
+    def gather(out, local, group):
+        assert out.shape[0] == 8 * len(local)
+        out.view(8, -1).copy_(torch.arange(8)[:, None])
+
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
+    plan = SimpleNamespace(group=None, sent_bytes=0, received_bytes=0)
+    row = torch.zeros(1, 1, 1, 1)
+    h, m = scan.gather_pair(row, row, plan)
+    g = scan.gather(row, plan)
+    assert m.untyped_storage().nbytes() == 5 * row.nbytes
+    for rows in (h, m, g):
+        assert rows.flatten().tolist() == [1, 2, 4, 5, 6]
+    assert scan.spans == [(2, 4, 1, 2), (3, 5, 0, 1)]
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("heads, rank", [(8, 0), (10, 0), (10, 2)])
+def test_head_exchange_junction(monkeypatch, heads, rank):
+    """Rank 0 owns heads despite having no crossing tokens. Rank 2 is a junction."""
+    from types import SimpleNamespace
+
+    from cudnn.linear_attention._kimi_cp_pieces import CrossingPieceExchange
+
+    plan = SimpleNamespace(group=None, sent_bytes=0, received_bytes=0)
+    exchange = CrossingPieceExchange([0, 8, 20, 32], 4, rank, torch.device("cpu"), head_exchange=True)
+    scan, runs, _, _ = exchange._schedule_for_heads(heads)
+    assert bool(runs) == (rank == 2)
+    # Each crossing rank and head has a distinct value. Rank 2 owns heads
+    # 5 and 6 in the uneven split, but receives all ten heads in order.
+    updates = torch.arange(4 * heads, dtype=torch.float32).view(4, heads, 1, 1)
+    updates[0].zero_()
+    owned = updates[:, :2] if rank == 0 else updates[:, 5:7]
+    packed = torch.cat((owned, torch.ones_like(owned)), dim=2).view(8, 2, 1)
+    expected = iter((packed, None, -owned.flatten(0, 1), None))
+    incoming = iter((updates[1], -updates[3]))
+    returned = []
+
+    def exchange_rows(out, local, group, input_split_sizes=None, output_split_sizes=None):
+        rows = next(expected)
+        if heads == 10:
+            owners, tokens = [2, 3, 2, 3], [2] * 4
+            assert (input_split_sizes, output_split_sizes) == ((tokens, owners) if rows is None else (owners, tokens))
+            assert (len(local), len(out)) == (sum(input_split_sizes), sum(output_split_sizes))
+        if rows is None:
+            returned.append(local.view_as(owned))
+            out.view_as(updates[0]).copy_(next(incoming) if rank == 2 else updates[0])
+        else:
+            if rank == 0:
+                assert local.count_nonzero() == 0
+            out.copy_(rows)
+
+    def two_rank_scan(h, m, states, reverse):
+        assert len(h) == 2 and m.eq(1).all()
+        states.zero_()
+        states[0 if reverse else 1].copy_(h[1 if reverse else 0])
+
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange_rows)
+    monkeypatch.setattr(scan, "_scan_into", two_rank_scan)
+    local = updates[:0] if rank == 0 else updates[2:3]
+    seeds, m = scan.forward_seeds(local, torch.ones_like(local), plan)
+    grads = scan.backward_seeds(-local, m, plan)
+    assert m.untyped_storage().nbytes() == 8 * 4
+    if rank == 0:
+        assert seeds is None and grads is None
+    else:
+        # Only the left fragment receives a state, and only the right a gradient.
+        assert torch.equal(seeds, updates[[1, 0]])
+        assert torch.equal(grads, -updates[[0, 3]])
+    assert torch.equal(returned[0], owned[[0, 0, 1, 2]])
+    assert torch.equal(returned[1], -owned[[0, 2, 3, 0]])
+    assert plan.sent_bytes == (3 * (heads - 2) + 2 * 6) * 4
+    assert plan.received_bytes == (3 * 6 + 2 * (heads - 2)) * 4
 
 
 @pytest.mark.L0
@@ -409,7 +610,7 @@ def test_grouped_kv_cp_backward_summary_frost(mode):
 
 def _check_packed_head_dispatch(group, device, choose, route):
     import torch.distributed as dist
-    from cudnn.ops import prepare_kda_cp, kda_cp_forward, kda_cp_backward
+    from cudnn.ops import prepare_kda_cp
 
     size = dist.get_world_size(group)
     slab = 1024 * size  # Four padded piece rows per rank fit the wire budget.
@@ -417,19 +618,25 @@ def _check_packed_head_dispatch(group, device, choose, route):
     cuts = tuple(r * slab + slab // 2 for r in range(size))
     # Exercise each prepared alternative independently of tuning.
     choose.setattr("cudnn.linear_attention._kimi_cp_schedule.packed_schedule", lambda *_: (route, cuts if route == "pieces" else ()))
-    plan = prepare_kda_cp(torch.tensor(bounds), group)
-    with _collective_checks(group):
-        assert plan.compact_pieces is None
-        assert plan.boundary_for_heads(32) is plan.doc_boundary
-        assert plan.boundary_for_heads(64) is not plan.doc_boundary
-        assert plan.strategy_for_heads(64) == ("pieces" if route == "pieces" else "doc_boundary")
+    with closing(prepare_kda_cp(torch.tensor(bounds), group)) as plan:
+        with _collective_checks(group):
+            assert plan.compact_pieces is None
+            assert plan.boundary_for_heads(32) is plan.doc_boundary
+            assert plan.boundary_for_heads(64) is not plan.doc_boundary
+            assert plan.strategy_for_heads(64) == ("pieces" if route == "pieces" else "doc_boundary")
+        _check_head_replay(group, device, slab, plan, {32: plan, 64: plan})
+
+
+def _check_head_replay(group, device, slab, plan, references):
+    from cudnn.ops import kda_cp_forward, kda_cp_backward
+
     frames = []
-    for heads in (32, 64):
+    for heads, reference in references.items():
         q, k = (torch.nn.functional.normalize(torch.randn(slab, heads, 128, device=device), dim=-1).bfloat16() for _ in range(2))
         v, dy = torch.randn_like(q), torch.randn_like(q)
         g, beta = -torch.rand_like(q, dtype=torch.float32), torch.rand(slab, heads, device=device)
         args = (q, k, v, g, beta)
-        ref, first = kda_cp_forward(*args, safe_gate=False, plan=plan)
+        ref, first = kda_cp_forward(*args, safe_gate=False, plan=reference)
         ref = ref.clone()
         grads = tuple(x.clone() for x in kda_cp_backward(dy, first))
         out, second = kda_cp_forward(*args, safe_gate=False, plan=plan)
@@ -445,7 +652,6 @@ def _check_packed_head_dispatch(group, device, choose, route):
             with _collective_checks(group):
                 assert all(torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)) for a, b in zip(got, expected, strict=True))
     consumer.synchronize()
-    plan.close()
 
 
 @pytest.mark.L0
@@ -625,7 +831,7 @@ def test_auto_distributed_replay(monkeypatch):
                 dist.all_reduce(passed, op=dist.ReduceOp.MIN)
                 assert passed.item(), "target document changed across packing, replay or upstream gradient strides"
         # Exercise CrossingPieceExchange (slab >= 4096 with mixed local + multi-rank crossing docs,
-        # multi-piece local reduction/expansion at H=32, zero-row and two-row wire contributors, and
+        # multi-piece local reduction/expansion at H=32, ranks with zero and two crossing fragments, and
         # transition release on non-crossing ranks): verify accuracy against baseline and
         # reverse-order backward on a separate stream.
         from cudnn.linear_attention._kimi_cp_pieces import CrossingPieceExchange
@@ -633,10 +839,10 @@ def test_auto_distributed_replay(monkeypatch):
         c_slab, c_heads = 4096, 32
         if size == 8:
             c_bounds = torch.tensor([0, 4096, 8192, 15360, 20480, 30720, 31744, 32768], dtype=torch.int64)
-            c_expected_counts = [0, 0, 1, 2, 1, 1, 1, 1]
+            c_expected_fragments = [0, 0, 1, 2, 1, 1, 1, 1]
         else:
             c_bounds = torch.tensor([0, 4096, 11264, 16384], dtype=torch.int64)
-            c_expected_counts = [0, 1, 2, 1]
+            c_expected_fragments = [0, 1, 2, 1]
         torch.manual_seed(1811 + dist.get_rank())
         c_q, c_k = (torch.nn.functional.normalize(torch.randn(c_slab, c_heads, 128, device=device), dim=-1).bfloat16() for _ in range(2))
         c_v, c_dy = torch.randn_like(c_q), torch.randn_like(c_q)
@@ -647,21 +853,53 @@ def test_auto_distributed_replay(monkeypatch):
         try:
             with _collective_checks(group):
                 assert c_plan.strategy == "pieces" and isinstance(c_plan.compact_pieces, CrossingPieceExchange)
-                c_scan, c_crossing_runs, c_frag_pieces = c_plan.compact_pieces._schedule_for_heads(c_heads)
-                assert list(c_scan.counts) == c_expected_counts
-                assert 0 in c_scan.counts and 2 in c_scan.counts
+                c_scan, c_crossing_runs, c_frag_pieces, _ = c_plan.compact_pieces._schedule_for_heads(c_heads)
+                assert len(c_frag_pieces) == c_expected_fragments[dist.get_rank()]
+                assert c_scan.capacity == 1
+            # Exercise both routes on one plan even on the smaller CP4/CP8 test groups.
+            with monkeypatch.context() as choose:
+                choose.setattr("cudnn.linear_attention.kimi_cp._prefer_short_chain", lambda *_: True)
+                mixed = prepare_kda_cp(c_bounds, group)
+            with closing(mixed), closing(_prepare_kda_cp(c_bounds, group, strategy="doc_boundary")) as neighbor:
+                with _collective_checks(group):
+                    assert mixed.strategy_for_heads(32) == "pieces"
+                    assert mixed.strategy_for_heads(64) == "doc_boundary"
+                _check_head_replay(group, device, c_slab, mixed, {32: c_plan, 64: neighbor})
+            # Reuse one plan across equal and uneven head splits. Run the
+            # backward passes in reverse order on a separate stream.
+            with closing(prepare_kda_cp(c_bounds, group, head_exchange=True)) as sharded:
+                with _collective_checks(group):
+                    assert sharded.strategy_for_heads(c_heads) == "head_exchange"
+                uneven = 3 * size // 2
+                _check_head_replay(group, device, c_slab, sharded, {size: c_plan, uneven: c_plan, c_heads: c_plan})
+                with _collective_checks(group):
+                    row_bytes = (size + c_heads) * 128 * 128 * 4
+                    even_bytes = 5 * (row_bytes // size) * (size - 1)
+                    owned = 1 + dist.get_rank(group) % 2
+                    sent = 3 * (uneven - owned) + 2 * owned * (size - 1)
+                    received = 3 * owned * (size - 1) + 2 * (uneven - owned)
+                    assert sharded.sent_bytes == even_bytes + sent * 128 * 128 * 4
+                    assert sharded.received_bytes == even_bytes + received * 128 * 128 * 4
             c_max_pieces = torch.tensor(max(c_frag_pieces, default=0), dtype=torch.int32, device=device)
             dist.all_reduce(c_max_pieces, op=dist.ReduceOp.MAX)
             assert c_max_pieces.item() > 1, "CrossingPieceExchange test did not enter multi-piece fold/expansion"
             c_ref_out, c_ref_saved = kda_cp_forward(*c_xs[:5], safe_gate=False, plan=c_ref_plan)
             c_ref = (c_ref_out, *kda_cp_backward(c_xs[5], c_ref_saved))
             c_isolated = []
+            sent, received = c_plan.sent_bytes, c_plan.received_bytes
             for c_v_in, c_dy_in in ((c_xs[2], c_xs[5]), (-c_xs[2], -c_xs[5])):
                 c_out, c_saved = kda_cp_forward(c_xs[0], c_xs[1], c_v_in, c_xs[3], c_xs[4], safe_gate=False, plan=c_plan)
                 with _collective_checks(group):
                     assert (c_saved.piece_transitions is None) == (not c_crossing_runs)
+                    if c_crossing_runs:
+                        active = sum(count > 0 for count in c_expected_fragments)
+                        assert c_saved.piece_transitions.untyped_storage().nbytes() == active * c_heads * 128 * 128 * 4
                 c_isolated.append(c_out.clone())
                 c_isolated.extend(grad.clone() for grad in kda_cp_backward(c_dy_in, c_saved))
+            # Two forward matrices and one backward matrix per peer, even at a document junction.
+            expected_bytes = 2 * 3 * (size - 1) * c_heads * 128 * 128 * 4
+            with _collective_checks(group):
+                assert c_plan.sent_bytes - sent == c_plan.received_bytes - received == expected_bytes
             c_first, c_saved_first = kda_cp_forward(*c_xs[:5], safe_gate=False, plan=c_plan)
             c_second, c_saved_second = kda_cp_forward(c_xs[0], c_xs[1], -c_xs[2], c_xs[3], c_xs[4], safe_gate=False, plan=c_plan)
             with _collective_checks(group):
@@ -735,14 +973,49 @@ def test_calibration_rejects_invalid_rank_samples(invalid):
 
 
 @pytest.mark.L0
-def test_recipe_rejects_unsupported_gate_before_device_setup(tmp_path, monkeypatch, capsys):
+@pytest.mark.cpu_only_test
+def test_head_exchange_benchmark_cp16(tmp_path, monkeypatch, capsys):
+    import runpy
+    import sys
+    from pathlib import Path
+
+    benchmark = Path(__file__).resolve().parents[3] / "benchmark" / "linear_attention" / "benchmark_kimi_cp_boundary.py"
+    monkeypatch.setenv("WORLD_SIZE", "16")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    output = str(tmp_path / "result.json")
+    monkeypatch.setattr(
+        sys, "argv", [str(benchmark), "--compare-head-exchange", "--case", "five", "--gate", "safe-learned", "--use-qk-l2norm", "--output", output]
+    )
+
+    def device_setup(rank):
+        assert rank == 0
+        raise RuntimeError("reached CUDA setup")
+
+    monkeypatch.setattr(torch.cuda, "set_device", device_setup)
+    with pytest.raises(RuntimeError, match="reached CUDA setup"):
+        runpy.run_path(str(benchmark), run_name="__main__")
+
+    sys.argv.extend(["--heads", "15"])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(benchmark), run_name="__main__")
+    assert exc.value.code == 2
+    assert "at least one output head per rank" in capsys.readouterr().err
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize(
+    "options, error",
+    [('{"gate":"safe-learned"}', "check learned gate parameter gradients"), ('{"use_qk_l2norm":true}', "pre-normalized Q/K")],
+)
+def test_recipe_rejects_unsupported_inputs_before_device_setup(tmp_path, monkeypatch, capsys, options, error):
     import runpy
     import sys
     from pathlib import Path
 
     bench = Path(__file__).resolve().parents[3] / "benchmark" / "linear_attention"
     recipe = tmp_path / "recipe.json"
-    recipe.write_text('{"cp_size":4,"gate":"safe-learned","case":"single","heads":4,"offsets":[0,128],"tuning":{"options":{}}}')
+    recipe.write_text(options)
     monkeypatch.syspath_prepend(str(bench))
     monkeypatch.setenv("WORLD_SIZE", "4")
     monkeypatch.setenv("LOCAL_RANK", "0")
@@ -751,7 +1024,7 @@ def test_recipe_rejects_unsupported_gate_before_device_setup(tmp_path, monkeypat
     with pytest.raises(SystemExit) as exc:
         runpy.run_path(str(bench / "check_kimi_cp_boundary.py"), run_name="__main__")
     assert exc.value.code == 2
-    assert "check learned gate parameter gradients" in capsys.readouterr().err
+    assert error in capsys.readouterr().err
 
 
 @pytest.mark.L0
@@ -825,6 +1098,23 @@ def test_kda_upstream_alignment():
         assert torch.equal(out, expected)
 
 
+def _cp_impulse(bounds, doc, rank, n, heads, device, dtype):
+    pos = torch.arange(rank * n, (rank + 1) * n, device=device)
+    first, last = bounds[doc], bounds[doc + 1] - 1
+    q, k, v = (torch.zeros((n, heads, 128), device=device, dtype=dtype) for _ in range(3))
+    g, beta = torch.zeros_like(q, dtype=torch.float32), torch.full((n, heads), 0.5, device=device)
+    q[pos == last, :, 0] = 1
+    k[pos == first, :, 0] = v[pos == first, :, 0] = 1
+    dy = q.clone()
+    # The first token injects S[0,0] = 1/2; the last reads that entry at scale one.
+    # Each intervening log gate differentiates the same exactly representable state.
+    dg, dbeta = torch.zeros_like(g), torch.zeros_like(beta)
+    dg[(pos > first) & (pos <= last), :, 0] = 0.5
+    dbeta[pos == first] = 1
+    golden = (q * 0.5, q * 0.5, k * 0.5, v * 0.5, dg, dbeta)
+    return (q, k, v, g, beta), dy, golden
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 def test_cp_exact_impulse_golden(dtype):
@@ -833,6 +1123,7 @@ def test_cp_exact_impulse_golden(dtype):
     from contextlib import nullcontext
 
     import torch.distributed as dist
+    from cudnn.linear_attention._kimi_cp_pieces import CrossingPieceExchange
     from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
     from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
 
@@ -848,9 +1139,16 @@ def test_cp_exact_impulse_golden(dtype):
     try:
         n, rank = 64, dist.get_rank()
         full, pair = [0, n * size], [0, n - 16, n + 16, *range(2 * n, size * n + 1, n)]
+        # Rank 2 sends the left document's gradient and the right document's state.
+        # A local document separates its two crossing runs. Rank 0 only sends padding.
+        junction = [0, n, 2 * n + 16, 3 * n - 16, n * size]
         fragmented = [*range(n), *range(n + 1, size * n + 1)]
         for bounds, doc, options in (
             (pair, 1, {}),
+            (junction, 1, {}),
+            (junction, 3, {}),
+            (junction, 1, {"head_exchange": True}),
+            (junction, 3, {"head_exchange": True}),
             (full, 0, {"strategy": "baseline"}),
             (full, 0, {"pieces_per_rank": 2}),
             (pair, 1, {"pieces_per_rank": 2}),
@@ -860,19 +1158,8 @@ def test_cp_exact_impulse_golden(dtype):
             (fragmented, n - 1, {"strategy": "baseline"}),
             (full, 0, {"strategy": "doc_boundary", "pieces_per_rank": 2}),
         ):
-            pos = torch.arange(rank * n, (rank + 1) * n, device=device)
-            first, last = bounds[doc], bounds[doc + 1] - 1
-            q, k, v = (torch.zeros((n, 2, 128), device=device, dtype=dtype) for _ in range(3))
-            g, beta = torch.zeros_like(q, dtype=torch.float32), torch.full((n, 2), 0.5, device=device)
-            q[pos == last, :, 0] = 1
-            k[pos == first, :, 0] = v[pos == first, :, 0] = 1
-            dy = q.clone()
-            # The first token injects S[0,0] = 1/2; the last reads that entry at scale one.
-            # Each intervening log gate differentiates the same exactly representable state.
-            dg, dbeta = torch.zeros_like(g), torch.zeros_like(beta)
-            dg[(pos > first) & (pos <= last), :, 0] = 0.5
-            dbeta[pos == first] = 1
-            golden = (q * 0.5, q * 0.5, k * 0.5, v * 0.5, dg, dbeta)
+            heads = size if options.get("head_exchange") else 2
+            (q, k, v, g, beta), dy, golden = _cp_impulse(bounds, doc, rank, n, heads, device, dtype)
             if not options or options.get("strategy") == "baseline":
                 _require_cp_frost(q, k, v, g, beta)
             plan = _prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, **options) if options else prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD)
@@ -882,18 +1169,22 @@ def test_cp_exact_impulse_golden(dtype):
             previous_keys = tuple(set(cache) for cache in caches)
             replay = None
             ok = torch.ones((), device=device, dtype=torch.int32)
+            if bounds is junction:
+                ok &= isinstance(plan.compact_pieces, CrossingPieceExchange)
+            if options.get("head_exchange"):
+                ok &= plan.strategy_for_heads(heads) == "head_exchange"
             for repeat in range(2):
                 upstream = dy
                 if repeat and rank == 0:
                     upstream = dy.new_empty(dy.numel() + 1)[1:].view_as(dy).copy_(dy)
                 elif repeat:
-                    upstream = dy.new_empty((n, 2, 129))[..., :128].copy_(dy)
+                    upstream = dy.new_empty((n, heads, 129))[..., :128].copy_(dy)
                 alternate = (device.index + 1) % torch.cuda.device_count()
                 with torch.cuda.device(alternate) if rank == 0 else nullcontext():
                     if repeat:
                         q_view = q.new_empty(q.numel() + 1)[1:].view_as(q).copy_(q)
                     else:
-                        q_view = q.new_empty((n, 2, 136))[..., :128].copy_(q)
+                        q_view = q.new_empty((n, heads, 136))[..., :128].copy_(q)
                     out, saved = kda_cp_forward(q_view, k, v, g, beta, safe_gate=False, plan=plan, scale=1.0)
                     # Check the public wrapper before backward releases any caller references.
                     retained = saved.inputs[0].untyped_storage().data_ptr() == q_view.untyped_storage().data_ptr()
@@ -936,7 +1227,7 @@ def test_cp_exact_impulse_golden(dtype):
             plan.close()
             ok &= not plan.graphs and all(set(cache) == keys for cache, keys in zip(caches, previous_keys, strict=True))
             dist.all_reduce(ok, op=dist.ReduceOp.MIN)
-            assert ok.item(), (bounds, options)
+            assert ok.item(), (bounds, doc, options)
     finally:
         if own_group:
             dist.destroy_process_group()
@@ -977,6 +1268,8 @@ def test_collective_prepare_failure():
             prepare_kda_cp(bounds.to(device) if failing else bounds, group)
         with expect_prepare_error(ValueError if failing else RuntimeError, "strictly increasing" if failing else "another rank"):
             prepare_kda_cp(torch.tensor([0, 0]) if failing else bounds, group)
+        with expect_prepare_error(ValueError, "identical"):
+            prepare_kda_cp(bounds, group, head_exchange=failing)
         # Both layouts are locally valid, have the same length and token count,
         # and select the same route, but disagree about the first document.
         with expect_prepare_error(ValueError, "identical"):
@@ -1093,6 +1386,27 @@ def test_short_boundary_planner_fallbacks():
 
 
 @pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_hopper_cp_scan_grid():
+    from cudnn.linear_attention._kimi_cp_pieces import CrossingPieceExchange
+
+    # 256 sequences fit at H=255 but exceed the backward grid by one at H=256.
+    device = torch.device("cpu")
+    exchange = CrossingPieceExchange(list(range(1025)), 4, 1, device, hopper=True)
+    for heads, counts in ((255, [256]), (256, [255, 1]), (255, [256])):
+        _, _, _, blocks = exchange._schedule_for_heads(heads)
+        assert [len(block.cu) - 1 for block in blocks] == counts
+        assert [i + block.tokens.start for block in blocks for i in block.cu.tolist()[:-1]] == list(range(256))
+        assert blocks[-1].tokens.stop == 256
+
+    junction = CrossingPieceExchange([0, 12, 24], 3, 1, device, hopper=True)
+    for heads, lengths in ((32767, [2]), (32768, [1, 1])):
+        runs = junction._schedule_for_heads(heads)[1]
+        assert [pieces for _, _, pieces in runs] == lengths
+        assert [i + span.start for span, cu, _ in runs for i in cu.tolist()[:-1]] == [0, 4]
+
+
+@pytest.mark.L0
 def test_crossing_piece_exchange_schedule():
     from cudnn.linear_attention._kimi_cp_pieces import CrossingPieceExchange, _fragment_cuts
 
@@ -1108,36 +1422,37 @@ def test_crossing_piece_exchange_schedule():
     bounds = [0, 16384, 32768, 3 * slab + 32768, size * slab]
     for rank in range(size):
         ex = CrossingPieceExchange(bounds, size, rank, torch.device("cpu"))
-        scan, crossing_runs, frag_piece_counts = ex._schedule_for_heads(96)
+        scan, crossing_runs, frag_piece_counts, blocks = ex._schedule_for_heads(96)
         # Exactly one crossing fragment per rank -> 1 wire row per rank regardless of local piece splits.
         assert list(scan.counts) == [1, 1, 1, 1]
         assert scan.capacity == 1
         assert len(crossing_runs) == 1
         if rank in (0, 3):
-            assert len(ex.local_blocks) == 1
+            assert len(blocks) == 1
             assert frag_piece_counts == (3,)
         else:
-            assert len(ex.local_blocks) == 0
+            assert len(blocks) == 0
             assert frag_piece_counts == (3,)
 
-    # Two contiguous crossing fragments on one rank merge into a single crossing run while keeping 2 wire rows.
+    # Both documents include rank 1 in their scans, but each direction only sends one row.
     bounds_two = [0, slab + 16384, 3 * slab + 16384, size * slab]
     ex_r1 = CrossingPieceExchange(bounds_two, size, 1, torch.device("cpu"))
-    scan, crossing_runs, frag_piece_counts = ex_r1._schedule_for_heads(96)
-    assert list(scan.counts) == [1, 2, 1, 1]
+    scan, crossing_runs, frag_piece_counts, _ = ex_r1._schedule_for_heads(96)
+    assert scan.capacity == 1
+    assert scan.spans == [(0, 2, 1, 2), (1, 4, 0, 1)]
     assert len(crossing_runs) == 1
     assert crossing_runs[0][0] == slice(0, slab)
     assert len(frag_piece_counts) == 2
     assert crossing_runs[0][2] == sum(frag_piece_counts)
 
-    # CP8 mixed layout at H=32 (148 SMs on CPU): zero-row ranks, two-row rank, and 4-piece local splits.
+    # CP8 mixed layout at H=32 (148 SMs on CPU): local-only ranks, two crossing fragments, and 4-piece local splits.
     bounds_cp8 = [0, 4096, 8192, 15360, 20480, 30720, 31744, 32768]
     for rank in range(8):
         ex = CrossingPieceExchange(bounds_cp8, 8, rank, torch.device("cpu"))
-        scan, crossing_runs, frag_piece_counts = ex._schedule_for_heads(32)
-        assert list(scan.counts) == [0, 0, 1, 2, 1, 1, 1, 1]
+        scan, crossing_runs, frag_piece_counts, _ = ex._schedule_for_heads(32)
+        assert scan.capacity == 1
         if rank in (0, 1):
-            assert crossing_runs == [] and frag_piece_counts == ()
+            assert crossing_runs == [] and frag_piece_counts == () and scan.spans == []
         elif rank == 3:
             assert len(crossing_runs) == 1 and frag_piece_counts == (1, 1)
         elif rank in (2, 4, 5, 6):
@@ -1157,3 +1472,176 @@ def test_kda_cp_public_api_metadata():
         ("kda_cp_backward", kda_cp_backward),
     ):
         assert api_info(fn) == ApiInfo(f"cudnn.ops.{name}", "experimental")
+
+
+@pytest.mark.L0
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("learn_amplitude,learn_bias", [(False, False), (True, False), (False, True), (True, True)])
+def test_cp_input_gradients(learn_amplitude, learn_bias):
+    from cudnn.linear_attention.kimi_cp import _hopper_gate, _qk_l2norm
+
+    generator = torch.Generator().manual_seed(42)
+    x = torch.randn(11, 3, 128, generator=generator)
+    x[0].zero_()
+    x.requires_grad_()
+    dy = torch.randn(x.shape, generator=generator)
+    unit = x / torch.sqrt(x.square().sum(-1, keepdim=True) + 1e-6)
+    torch.testing.assert_close(_qk_l2norm(x), unit)
+    torch.testing.assert_close(_qk_l2norm(x, dy), torch.autograd.grad(unit, x, dy)[0])
+
+    a = torch.randn(3, generator=generator, requires_grad=learn_amplitude)
+    b = torch.randn(3, 128, generator=generator, requires_grad=learn_bias)
+    gate = dict(gate_lower_bound=-3.5, a_log=a if learn_amplitude else None, dt_bias=b if learn_bias else None)
+    logits = (x + b if learn_bias else x) * (a.exp()[:, None] if learn_amplitude else 1)
+    value = -3.5 * logits.sigmoid()
+    torch.testing.assert_close(_hopper_gate(x, gate), value)
+    expected = torch.autograd.grad(value, [t for t in (x, a, b) if t.requires_grad], dy)
+    actual = _hopper_gate(x, gate, dy)
+    torch.testing.assert_close(tuple(g for g in actual if g is not None), expected)
+    if not learn_amplitude and not learn_bias:
+        x_bf16 = x.detach().bfloat16()
+        assert _qk_l2norm(x_bf16).dtype == torch.bfloat16
+        assert _qk_l2norm(x_bf16, dy.bfloat16()).dtype == torch.bfloat16
+        assert _hopper_gate(x_bf16, {}).dtype == torch.float32
+        assert torch.equal(_hopper_gate(x_bf16, {}), x_bf16.float())
+        (dg_bf16,) = _hopper_gate(x_bf16, {}, dy)
+        assert dg_bf16.dtype == torch.bfloat16 and torch.equal(dg_bf16, dy.bfloat16())
+
+
+def _require_hopper_cp_runtime(device):
+    import torch.distributed as dist
+    from cudnn.linear_attention.kimi_cp import _check_cp_runtime
+
+    # All ranks must reach the same skip decision. Unexpected errors should
+    # fail the group before any participant enters plan preparation.
+    with _collective_checks(dist.group.WORLD):
+        try:
+            supported = _check_cp_runtime() == 90
+        except NotImplementedError:
+            supported = False
+    available = torch.tensor(int(supported), device=device)
+    dist.all_reduce(available, op=dist.ReduceOp.MIN)
+    if not available.item():
+        pytest.skip("a participating rank has no compatible SM90 KDA CP environment")
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+def test_hopper_cp_safe_gate_l2norm(monkeypatch):
+    """Run under torchrun. A junction and an uneven head split exercise both transposes."""
+    import os
+
+    import torch.distributed as dist
+    from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
+    from determinism_utils import assert_bitwise, snapshot
+    from linear_attention.reference_kda import kda_reference
+
+    size = int(os.environ.get("WORLD_SIZE", "1"))
+    if size not in (4, 8, 16) or "LOCAL_RANK" not in os.environ or not torch.cuda.is_available() or not dist.is_nccl_available():
+        pytest.skip("requires torchrun with 4, 8 or 16 NCCL ranks")
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    own_group = not dist.is_initialized()
+    if own_group:
+        dist.init_process_group("nccl", device_id=device)
+    try:
+        _require_hopper_cp_runtime(device)
+        group, rank = dist.group.WORLD, dist.get_rank()
+        # Keep the head split uneven. CP16 also exercises the wide H/M kernel.
+        slab, heads = 32, 2 * size + 1
+        total = size * slab
+        bounds = torch.tensor([0, slab + 9, slab + 13, total - 5, total], dtype=torch.int32)
+        # Fail toolchain discovery on one rank, then reuse the communicator.
+        with monkeypatch.context() as missing, _collective_checks(group):
+            if rank == 1:
+                from unittest.mock import Mock
+
+                missing.setattr("cudnn.linear_attention.cake.compiler.nvrtc_version", Mock(side_effect=RuntimeError("missing NVRTC")))
+            with pytest.raises(NotImplementedError if rank == 1 else RuntimeError, match="NVRTC" if rank == 1 else "another rank"):
+                prepare_kda_cp(bounds, group, head_exchange=True)
+
+        gen = torch.Generator().manual_seed(335)
+
+        def draw(*shape):
+            return torch.randn(shape, generator=gen).to(device)
+
+        q, k, v, dy = (draw(total, heads, 128).bfloat16() for _ in range(4))
+        g = (draw(total, heads, 128) - 5).bfloat16()
+        beta = draw(total, heads).sigmoid().bfloat16()
+        a, bias = draw(heads) * 0.1, draw(heads, 128) * 0.1
+        sl = slice(rank * slab, (rank + 1) * slab)
+
+        def forward(plan, *, padded=False):
+            def local(x):
+                # Keep the last stride and base alignment valid while changing the row pitch.
+                return torch.nn.functional.pad(x[sl], (0, 16))[..., :128] if padded else x[sl]
+
+            return kda_cp_forward(
+                local(q), local(k), local(v), local(g), beta[sl], plan=plan, safe_gate=True, gate_lower_bound=-3.5, a_log=a, dt_bias=bias, use_qk_l2norm=True
+            )
+
+        def run(plan):
+            out, saved = forward(plan)
+            return dict(output=out, **kda_cp_backward(dy[sl], saved))
+
+        with closing(prepare_kda_cp(bounds, group)) as base, closing(prepare_kda_cp(bounds, group, head_exchange=True)) as exchange:
+            assert base.hopper and exchange.hopper
+            assert exchange.strategy_for_heads(heads) == "head_exchange"
+            assert base.strategy_for_heads(heads) == "pieces"
+            from cudnn.linear_attention.hopper.summary_engine import KdaSummaryHopperScanPlan
+
+            launches = 0
+            original = KdaSummaryHopperScanPlan._launch
+
+            def counted(self, *args, **kwargs):
+                nonlocal launches
+                launches += 1
+                return original(self, *args, **kwargs)
+
+            monkeypatch.setattr(KdaSummaryHopperScanPlan, "_launch", counted)
+            with _collective_checks(group):
+                expected = snapshot(run(base))
+            with _collective_checks(group):
+                result = snapshot(run(exchange))
+                assert_bitwise(result, expected, "SM90 compact AllGather")
+                assert 0 < exchange.sent_bytes < base.sent_bytes
+
+            # Hand the saved inputs back to the original stream. Backward must
+            # wait on the saved event, even with a dense but misaligned dO.
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                out, saved = forward(exchange, padded=True)
+            upstream = dy.new_empty(dy[sl].numel() + 1)[1:].view_as(dy[sl]).copy_(dy[sl])
+            replay = dict(output=out, **kda_cp_backward(upstream, saved))
+            out.record_stream(torch.cuda.current_stream())
+            with _collective_checks(group):
+                assert_bitwise(snapshot(replay), result, "SM90 head exchange replay")
+                assert launches >= 3  # Each call must use the state-only reverse scan.
+
+            # Reuse the plan with preactivated gates and a known exact state
+            # that crosses the junction and reaches the last rank.
+            inputs, upstream, golden = _cp_impulse(bounds.tolist(), 2, rank, slab, heads, device, torch.bfloat16)
+            out, saved = kda_cp_forward(*inputs, plan=exchange, safe_gate=False, scale=1.0)
+            values = (out, *kda_cp_backward(upstream, saved))
+            with _collective_checks(group):
+                for value, target in zip(values, golden, strict=True):
+                    torch.testing.assert_close(value, target, atol=0, rtol=0)
+
+        # The two transports share local kernels. Check the full derivative
+        # independently, including each rank's share of both gate reductions.
+        xs = [x.double().requires_grad_() for x in (q, k, v, g, beta, a, bias)]
+        qf, kf = (x / (x.square().sum(-1, keepdim=True) + 1e-6).sqrt() for x in xs[:2])
+        ref, _ = kda_reference(*(x[None] for x in (qf, kf, *xs[2:5])), cu_seqlens=bounds, safe_gate=True, gate_lower_bound=-3.5, a_log=xs[5], dt_bias=xs[6])
+        grads = torch.autograd.grad(ref, xs, dy.double()[None])
+        for key in ("d_a_log", "d_dt_bias"):
+            dist.all_reduce(result[key], group=group)
+        with _collective_checks(group):
+            references = (ref[0, sl], *(x[sl] for x in grads[:5]), *grads[5:])
+            for (name, value), reference in zip(result.items(), references, strict=True):
+                error = (value.double() - reference).norm() / reference.norm().clamp_min(1e-12)
+                assert error < (0.02 if name == "output" else 0.05), (name, error)
+    finally:
+        if own_group:
+            dist.destroy_process_group()

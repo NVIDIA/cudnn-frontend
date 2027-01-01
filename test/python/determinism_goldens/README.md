@@ -5925,6 +5925,61 @@ an outer opt-in-off result does not establish disabled-mode execution.
 
 ## Attention suites
 
+### SM90 KDA packed forward H/M at 32 or more heads, 2027-01-01
+
+H200, PyTorch 2.13.0+cu130, CUDA and NVRTC 13.0, cuDNN 9.20.0, CUTLASS
+DSL 4.8.0. The reference kernel source matches `develop` at `858454300`
+byte for byte. Both kernels used the same inputs and compiler settings.
+The tested CUDA source has Git blob `f74c6886dbf4`.
+
+The packed unseeded forward computes H and M in separate blocks. Groups
+of eight lanes retain four partial dot products per lane and row, fold the
+first two XOR steps in registers, then shuffle within the group. The L0
+tests compare both FP32 outputs across head partitions, replay under
+concurrent work, duplicated sequences, an empty neighbor and padded input
+rebinding with strided outputs. Mixed weak, threshold and underflowing
+gates span up to 1,025 tokens. The general and reverse paths retain one
+warp per row.
+
+At `dc7d15ca6` the direct suite passed 68 cases and the reverse scan suite passed 22,
+with zero failures or skips under a same-runtime comparison. The harness
+selected SM90, supplied the handle fixture and compared payloads separately
+from runtime metadata. All four committed direct summary records matched
+byte for byte. The separate state-only reverse scan matched the CUDA 13.0
+baseline, including its output digest. Its output differs from both CUDA
+12.8 records on the baseline and candidate. The FP64, ordinary backward
+and replay checks passed. No golden files or tolerances changed.
+
+The new layout uses 121 registers per thread, 27,712 bytes of static
+shared memory and no local memory. Both barriers are CTA-wide. In the
+NVRTC 13.0 binary, all 53 shared loads in the wide loop have a consumer
+before the second barrier, including both branches of the decay update.
+
+| Tile | Producer | Consumers before reuse |
+| --- | --- | --- |
+| K, decay, decay predicate and beta | All blocks, valid tokens only | FP32 state update and dot products in H and M |
+| V | H blocks only | H residual before the rank-one update |
+
+For 64 and 96 heads, 3,000 warm launches and 3,000 more with outputs
+filled with NaNs per shape matched the original H and M bytes. Native
+Compute Sanitizer memcheck and racecheck reported zero errors or hazards
+on the same cubin with 32 heads, lengths 1/0/17 and padded state outputs.
+The Python binding reported 43 `cuGetProcAddress_v2` API errors under
+memcheck with both versions. Device-memory checks were clean.
+
+Those runs used a standalone launch harness. The separate
+`test_packed_forward_warm_refill` exercises both bound output buffers through
+the graph API. It compares each with a zero-seeded general-kernel reference
+and requires the warm-stress control to reproduce before reporting a pass.
+
+For standard collection, run the following from `test/python`. The measured
+run used `--noconftest` with the fixture and payload checks described above.
+
+```bash
+python -m pytest -m L0 -vs linear_attention/hopper/test_kda_summary_sm90.py \
+  linear_attention/hopper/test_kda_summary_scan_sm90.py
+```
+
 ### SM90 KDA FP32 summaries — 16-token staging, 2026-11-11
 
 The final SM90 path shares a 16-token K/gate/decay/beta tile across 16 rows
@@ -6319,6 +6374,8 @@ The explicit PyTorch CP API runs on equal contiguous THD slabs. The fixed-layout
 | Packed slabs, fixed document grouping, two independent neighbors and aligned local documents | Fixed-layout replay and an aligned target document alone, reordered and duplicated | Byte replay of all five gradients, with independent unsharded grouped-head checks |
 | 2,048 tokens/rank, one interior rank, Hout 16 then 128 on the same plan | Explicit and automatic interior cuts agree by bytes, and the interior rank checks its actual transition count | Two outstanding frames run backward in reverse order on a second stream and match the corresponding fixed plans by bytes |
 
+The CP4 and CP8 replay test also forces short-chain selection on a compact layout. It compares 32-head AllGather and 64-head neighbor exchange on one plan against separate plans, checking output bytes and all five gradients in reverse invocation order on another stream. It checks that saved transitions exclude padding. The impulse test activates each of two crossing documents separately on a rank where a local document lies between them. This checks that the shared row carries the right document's state forward and the left document's gradient backward. The eight-rank impulse results are recorded below. This suite covers CP4 and CP8 only.
+
 The impulse uses exactly representable inputs and closed-form expected values for both directions, so its golden is directly readable in the test. Byte replay is checked separately to catch signed-zero changes. The FP16 evidence covers the impulse and its byte replay. General batch invariance across arithmetic groupings and SM103 execution remain unverified.
 
 On B200 with PyTorch 2.11.0+cu130, CUDA 13.0 and CuTeDSL 4.8.1, revision `d2b66ed8c` (2026-12-07) passed all 36 tests on each of four CP4 ranks and each of eight CP8 ranks. On the same packed layout, the suite injects half- and quarter-slab choices and checks byte replay against independently prepared fixed plans. The unmodified selector is checked numerically against rank summaries. Grouped K/V outputs and gradients are checked against the independent FP64 recurrence. The tests also exercise odd token cuts with misaligned BF16 and FP16 beta, isolated and overlapping forward frames, a delayed producer and a consumer on a second stream, rank-local preparation failures and fragmented-checkpoint planning.
@@ -6333,6 +6390,27 @@ From `test/python`, run the following commands with the FROST engines enabled.
 torchrun --standalone --nproc-per-node=4 -m pytest --noconftest -q -o addopts='' linear_attention/test_kimi_cp_exchange.py
 torchrun --standalone --nproc-per-node=8 -m pytest --noconftest -q -o addopts='' linear_attention/test_kimi_cp_exchange.py
 ```
+
+### Packed KDA head exchange on eight ranks
+
+With `head_exchange=True`, `test_auto_distributed_replay` compares BF16 head exchange with compact AllGather at 4,096 tokens per rank. One plan serves three forwards with 8, 12 and 32 output heads. At 12 heads, consecutive ranks alternate between owning one and two heads. The test runs backward in reverse order on another stream and checks the output and all five gradients byte for byte against the corresponding AllGather results.
+
+For the impulse and preparation checks at `e8f8b7991`, each of eight NCCL ranks reported **3 passed, 60 deselected** with PyTorch 2.12.1, CUDA 13.0, NCCL 2.29.7 and CUTLASS DSL 4.9.1. The BF16 and FP16 impulses exercised both crossing documents at a junction with one head per owner. The output and five gradients matched the closed-form values on every rank and replayed byte for byte with misaligned inputs. The preparation test also checked that every rank rejects inconsistent `head_exchange` flags.
+
+At `4640ad0ff`, all eight NCCL ranks passed both selections with PyTorch 2.12.1, CUDA 13.0, NCCL 2.29.7 and CUTLASS DSL 4.8.0. Each rank reported **3 passed, 61 deselected** for the impulses and preparation check and **1 passed, 63 deselected** for distributed replay, including the uneven split.
+
+To reproduce from `test/python` with FROST enabled, run the two selections separately.
+
+```bash
+torchrun --standalone --nproc-per-node=8 -m pytest --noconftest -q -o addopts='' linear_attention/test_kimi_cp_exchange.py -k 'test_cp_exact_impulse_golden or test_collective_prepare_failure'
+torchrun --standalone --nproc-per-node=8 -m pytest --noconftest -q -o addopts='' linear_attention/test_kimi_cp_exchange.py -k test_auto_distributed_replay
+```
+
+### Packed KDA safe-gate and Q/K normalization on SM90
+
+Run `torchrun --standalone --nproc-per-node=4 -m pytest -m L0 linear_attention/test_kimi_cp_exchange.py::test_hopper_cp_safe_gate_l2norm` from `test/python`. The test uses an uneven head split, a local document between two crossing fragments, BF16 activations and a non-default gate bound. Compact AllGather supplies the byte reference. The FP64 comparison includes the sum of replicated parameter gradients across the group.
+
+At `dc7d15ca6` this test passed on 4, 8 and 16 H200s with CUDA 13.0 and CuTeDSL 4.8.0. Output and seven local gradients matched compact AllGather byte for byte, including forward replay with padded inputs on another stream, followed by backward on the original stream with a dense misaligned upstream gradient. The test checks that the state-only reverse scan runs. A separate impulse with preactivated gates checked the exact output and five gradients on the same plan. Batch invariance and equality across reverse kernels remain outside this check.
 
 ### Packed KDA safe-gate replay on SM100
 

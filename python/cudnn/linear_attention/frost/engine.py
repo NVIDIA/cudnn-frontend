@@ -22,11 +22,13 @@ def operand_facts(*fields):
     return fields
 
 
-def check_frost_la_runtime(engine: str) -> None:
+def check_frost_la_runtime(engine: str, *, state_chain_only=False) -> int:
     """Check the device and installed CuTeDSL version before planning FROST linear attention."""
     sm = buffers.current_sm()
-    if sm is None or not (100 <= sm <= 103 or sm == 107):
-        raise NotImplementedError(f"{engine} requires SM100 / SM103 / SM107 (found {sm})")
+    # The FP32 piece chain has a scalar FMA path on Hopper. The local FROST engines do not.
+    if sm is None or not (100 <= sm <= 103 or sm == 107 or (state_chain_only and sm == 90)):
+        targets = "SM90 / SM100 / SM103 / SM107" if state_chain_only else "SM100 / SM103 / SM107"
+        raise NotImplementedError(f"{engine} requires {targets} (found {sm})")
     installed, version = buffers.cutedsl_state()
     if not installed:
         raise NotImplementedError(f"{engine} requires the cutedsl extra (nvidia-cutlass-dsl), which is not installed")
@@ -37,6 +39,7 @@ def check_frost_la_runtime(engine: str) -> None:
     target_error = buffers.cutedsl_arch_requirement_error(cc) or buffers.cutedsl_compiler_requirement_error(cc)
     if target_error:
         raise NotImplementedError(f"{engine}: {target_error}")
+    return sm
 
 
 def frost_la_gate(engine: str, facts, op: str) -> None:

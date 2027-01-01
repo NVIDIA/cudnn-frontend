@@ -82,6 +82,8 @@ def main():
         if a.compare_p2p or a.auto or a.middle or a.small:
             p.error("report and recipe checks use their own shape and route")
         report = json.loads(report_path.read_text())
+        if report.get("use_qk_l2norm"):
+            p.error("the reference checker expects pre-normalized Q/K")
         gate = report.get("gate", "log")
         if gate not in ("log", "matched-log", "safe"):
             p.error("use the grouped-KV FP64 tests to check learned gate parameter gradients")
