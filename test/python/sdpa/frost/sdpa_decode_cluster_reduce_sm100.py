@@ -1060,6 +1060,13 @@ FP8_CELLS = {
     "d256-q4-h8x1-s16-page16-tile32": dict(d=256, s_q=4, heads=(8, 1), split=16, page=16, tile_m=32, declared=4096, lens=(4096, 2048, 1, 0)),
     "d256-dv224-q2-h8x1-s8-page16": dict(d=256, d_v=224, s_q=2, heads=(8, 1), split=8, page=16, lens=(2048, 777, 1, 0)),
     "d256-e5m2-f16-q1-h8x1-s2-page64": dict(d=256, fp8=torch.float8_e5m2, dtype=torch.float16, heads=(8, 1), split=2, page=64, lens=(2048, 129)),
+    # The D64 flavor on the D128 physical tile (contract.d64_columns): eight live columns of a G = 8 group, paged and dense; 24
+    # rows of a G = 8 group on the 32-column unit over eight chunks (token units of eight live columns on cc 10.7); E5M2 at 16
+    # rows over sixteen chunks.
+    "d64-q1-h8x1-s4-page16": dict(d=64, heads=(8, 1), split=4, page=16, lens=(2048, 1010, 1, 0)),
+    "d64-q1-h16x2-s8-dense": dict(d=64, heads=(16, 2), split=8, page=0, kv_lens=False, q_lens_present=False, lens=(2048, 2048)),
+    "d64-q3-h8x1-s8-page16-tile32": dict(d=64, s_q=3, heads=(8, 1), split=8, page=16, tile_m=32, declared=8192, lens=(8192, 4000, 1, 0, 2047)),
+    "d64-e5m2-q2-h8x1-s16-page16": dict(d=64, fp8=torch.float8_e5m2, s_q=2, heads=(8, 1), split=16, page=16, declared=4096, lens=(4096, 2048, 1, 0)),
     # MHA with up to 32 query tokens (a short prefill chunk) runs one 32-token unit per head: bottom-right causal over a longer
     # cache, a square sequence, a shorter Q length and an empty sequence.
     "d256-mha-q32-h4x4-s2-page16-tile32-causal": dict(
@@ -1074,9 +1081,13 @@ FP8_SMOKE = "q1-h8x1-s4-page16"
 @pytest.mark.parametrize("name", sorted(FP8_CELLS))
 def test_fp8_reduction_matches_reference_and_two_launch_bytes(name):
     """Both forms of a pinned FP8 swap-AB split: each against the float64 reference, and the same O and Stats bytes."""
+    from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.contract import D64_WIDE_CCS
+
     _device(FP8_CCS)
     kw = dict(FP8_CELLS[name])
     split, tile_m = kw.pop("split"), kw.pop("tile_m", 16)
+    if kw.get("d") == 64 and torch.cuda.get_device_capability() not in D64_WIDE_CCS:
+        tile_m = 16  # this part serves D64 past eight packed rows in token units of eight live columns
     runner = Fp8Runner(d=kw.pop("d", 128), seed=sorted(FP8_CELLS).index(name) + 401, **kw)
     order = list(range(len(runner.lens)))
     two = _fp8_run(runner, order, split, None, tile_m)
@@ -1106,8 +1117,8 @@ def test_fp8_byte_identity_element_budget():
 
 @pytest.mark.parametrize(
     "split,s_q,tile_m,d_v,d",
-    [(2, 1, 16, None, 128), (8, 1, 16, None, 128), (4, 5, 64, 96, 128), (16, 8, 64, None, 128), (8, 2, 16, None, 256)],
-    ids=["s2", "s8", "body64-dv96-s4", "body64-s16", "d256-q2-s8"],
+    [(2, 1, 16, None, 128), (8, 1, 16, None, 128), (4, 5, 64, 96, 128), (16, 8, 64, None, 128), (8, 2, 16, None, 256), (4, 1, 16, None, 64)],
+    ids=["s2", "s8", "body64-dv96-s4", "body64-s16", "d256-q2-s8", "d64-s4"],
 )
 def test_fp8_batch_invariance_and_replay(split, s_q, tile_m, d_v, d):
     """In the in-launch form, a sequence alone, among 8 and among 64, reordered and duplicated keeps its O and Stats bytes,
@@ -1115,7 +1126,7 @@ def test_fp8_batch_invariance_and_replay(split, s_q, tile_m, d_v, d):
     form stores them too: the default plan changes form at a fixed split once a batch passes one wave of clusters. The
     sixteen-column tile and the 64-row body: its 96-wide V at four chunks sends whole blocks from one thread, at sixteen chunks a
     batch of 64 needs more clusters than one wave holds, and its first sequence's chunks wrap the K/V ring the partials are
-    staged in. The D256 flavor sends two O^T blocks per thread."""
+    staged in. The D256 flavor sends two O^T blocks per thread; the D64 flavor sends the first 64 columns of its one block."""
     _device(FP8_CCS)
     lens = [2048, 1000, 0, 129, 1536, 64, 2047, 1]
     declared = 2048
@@ -1273,5 +1284,5 @@ def test_fp8_body64_cluster_bound_fits_the_device():
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
     facts = types.SimpleNamespace(device_cc=(props.major, props.minor), device_sm_count=props.multi_processor_count)
     for split in (2, 4, 8, 16):
-        bound = heur.one_sm_clusters(facts, split)
+        bound = heur.resident_clusters(facts, split, 1)
         assert 0 < bound <= max_active_clusters(split), (split, bound, max_active_clusters(split))

@@ -949,7 +949,7 @@ def test_d128_swap_ab_default_plan_marks_inside_the_rows_only():
     assert all(marked.values()), marked
 
 
-# --- the FP8 swap-AB tile (D128 and D256 flavors) ---------------------------------------------------------------------
+# --- the FP8 swap-AB tile (D64, D128 and D256 flavors) ---------------------------------------------------------------------
 
 
 def fp8_facts(b=4, s_kv=4096, cc=(10, 0), heads=(8, 1), **overrides):
@@ -982,8 +982,7 @@ def _fp8_request(**knobs):
     "kwargs,reason",
     [
         (dict(device_cc=(10, 9)), "verified on compute capability 10.0, 10.3 and 10.7 only"),
-        (dict(d_shape=(64, 64)), "D128 and D256"),
-        (dict(d_shape=(192, 128)), "D128 and D256"),
+        (dict(d_shape=(192, 128)), "D64, D128 and D256"),
         (dict(split_kv=1), "2 to 16"),
         (dict(split_kv=17), "2 to 16"),
         (dict(d_v=80), "multiples of 32"),
@@ -999,6 +998,7 @@ def test_fp8_contract_predicate_rows(kwargs, reason):
     assert all(fp8_swap_ab.cluster_reduce_decline(**{**base, "split_kv": s}) is None for s in range(2, 17))
     assert all(fp8_swap_ab.cluster_reduce_decline(**{**base, "d_v": d}) is None for d in (32, 64, 96, 128))
     assert all(fp8_swap_ab.cluster_reduce_decline(**{**base, "d_shape": (256, 256), "d_v": d}) is None for d in (160, 224, 256))
+    assert fp8_swap_ab.cluster_reduce_decline(**{**base, "d_shape": (64, 64), "d_v": 64}) is None
     assert reason in fp8_swap_ab.cluster_reduce_decline(**{**base, **kwargs})
 
 
@@ -1096,7 +1096,7 @@ def test_fp8_body64_rule_takes_one_wave_of_clusters(cc, sm):
     name = fp8_swap_ab.NAME if cc != (10, 7) else FP8_SWAP_AB_SM107
     for split in (2, 4, 8, 16):
         k = _fp8_request(split_kv=split, cluster_reduce=None, tile_m=64)
-        units = heur.one_sm_clusters(fp8_facts(cc=cc, device_sm_count=sm, s_q=5), split)
+        units = heur.resident_clusters(fp8_facts(cc=cc, device_sm_count=sm, s_q=5), split, 1)
         assert 0 < units * split <= sm, (cc, sm, split, units)
         sel = [heur.fused_selected(fp8_facts(b=b, cc=cc, device_sm_count=sm, s_q=5), k, name) for b in (1, units, units + 1)]
         assert sel == [True, True, False], (cc, sm, split, units)
