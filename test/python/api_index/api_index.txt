@@ -153,6 +153,9 @@ cudnn.ops.rms_norm_forward_jax
 cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward
 cudnn.ops.sdpa_backward_jax
 cudnn.ops.sdpa_forward_jax
+cudnn.ops.shared_expert_gemm_dglu_backward
+cudnn.ops.shared_expert_gemm_forward
+cudnn.ops.shared_expert_gemm_workspace_size
 cudnn.ops.simplified_sparse_attention_forward
 cudnn.ops.simplified_sparse_attention_forward_jax
 cudnn.ops.simplified_sparse_attention_reserve

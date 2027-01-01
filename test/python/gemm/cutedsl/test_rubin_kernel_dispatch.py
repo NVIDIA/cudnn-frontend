@@ -255,3 +255,36 @@ def test_grouped_gemm_wgrad_rubin_tmem_plan_rejects_invalid_sf_vector():
             sf_vec_size=24,
             architecture="sm_107",
         )
+
+
+SHARED_EXPERT_RUBIN_CASES = [
+    pytest.param("forward", "bf16", "moe_dense_gemm_rubin", "moe_dense_gemm_sm100", id="forward_bf16"),
+    pytest.param("forward", "mxfp8", "moe_blockscaled_dense_gemm_rubin", "moe_blockscaled_dense_gemm_sm100", id="forward_mxfp8"),
+    pytest.param("dglu", "bf16", "moe_dense_gemm_dglu_rubin", "moe_dense_gemm_dglu_sm100", id="dglu_bf16"),
+    pytest.param("dglu", "mxfp8", "moe_dense_gemm_dglu_rubin", "moe_dense_gemm_dglu_sm100", id="dglu_mxfp8"),
+]
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("direction,recipe,rubin_module,blackwell_module", SHARED_EXPERT_RUBIN_CASES)
+def test_shared_expert_gemm_kernel_class_follows_the_device(direction, recipe, rubin_module, blackwell_module):
+    from cudnn.gemm.cutedsl.dense.shared_expert.api import SharedExpertGemm
+
+    for rubin, module in ((True, rubin_module), (False, blackwell_module)):
+        api = SharedExpertGemm(direction=direction, recipe=recipe)
+        api._is_rubin_kernel = rubin
+        assert api._kernel_class().__module__.rsplit(".", 1)[-1] == module
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("direction,recipe,rubin_module,blackwell_module", SHARED_EXPERT_RUBIN_CASES)
+def test_shared_expert_gemm_builds_its_kernel_on_both_devices(direction, recipe, rubin_module, blackwell_module):
+    from cudnn.gemm.cutedsl.dense.shared_expert.api import SharedExpertGemm
+
+    for rubin in (True, False):
+        api = SharedExpertGemm(direction=direction, recipe=recipe, scheduler="counter", use_pdl=True)
+        api._is_rubin_kernel = rubin
+        kernel = api._build_kernel()
+        assert kernel.use_claim_counter and kernel.use_pdl

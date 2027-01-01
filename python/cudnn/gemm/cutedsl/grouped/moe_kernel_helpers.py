@@ -19,6 +19,7 @@ from typing import Dict, Optional, Type, Tuple, Union
 
 import cutlass
 import cutlass.cute as cute
+import cutlass.pipeline as pipeline
 from cudnn._cutlass_helpers.warp_reduce import target_needs_shuffle_amax, warp_amax_with_nan
 from cudnn._cutlass_compat import LayoutEnum
 import cutlass.cute.testing as testing
@@ -421,6 +422,37 @@ def silu_f32_scaled(
 def silu_f32_geglu_scaled(a: Union[float, Float32], fastmath: bool = False) -> Union[float, Float32]:
     """Backwards-compatible wrapper for :func:`silu_f32_scaled` with ``alpha=1.702``."""
     return silu_f32_scaled(a, alpha=1.702, fastmath=fastmath)
+
+
+#: Dense GEMM epilogue activations: "none" stores the accumulator; "swiglu" stores silu(gate) * up, C [M, N / 2].
+EPILOGUE_ACTIVATIONS = ("none", "swiglu")
+#: Accumulator columns per gate (then up) block: W1's row interleave, as the grouped GLU kernels read it.
+GLU_BLOCK_COLUMNS = 32
+
+
+def gated_activation(activation: str, gate: Float32, up: Float32) -> Float32:
+    """One FP32 element of a gated epilogue activation."""
+    assert activation == "swiglu", f"no gated activation {activation}"
+    return up * silu_f32(gate, fastmath=True)
+
+
+#: Dense dGLU epilogue activations: dSwiGLU through the forward's H (gate / up GLU_BLOCK_COLUMNS blocks).
+DGLU_ACTIVATIONS = ("dswiglu",)
+
+
+def dswiglu(d_act: Float32, gate: Float32, up: Float32):
+    """(d gate, d up, act) of act = silu(gate) * up in FP32: the grouped dGLU kernels' formula."""
+    sigmoid = sigmoid_f32(gate, fastmath=True)
+    silu = gate * sigmoid
+    return d_act * up * sigmoid * (1.0 + gate * (1.0 - sigmoid)), d_act * silu, silu * up
+
+
+def ring_state(stages: int, count, producer: bool):
+    """The pipeline state at ring position ``count`` (a producer's phase starts flipped)."""
+    phase = (count // stages) % 2
+    if producer:
+        phase = 1 - phase
+    return pipeline.PipelineState(stages, count, count % stages, phase)
 
 
 # ---------------------------------------------------------------------------
