@@ -39,9 +39,12 @@ def my_op(x, *, alpha):
   `CUstream` or a `__cuda_stream__` object. An integer kernel argument is recorded as a constant.
   When a kernel takes torch tensors and reads its stream from the TVM-FFI environment,
   replay sets the stream for that call and restores the previous one on return or error.
-- `launch(fn, *args)` is `fn(*args)` for a compiled kernel (a `tvm_ffi.Function`, or a
-  CuTeDSL function compiled with `--enable-tvm-ffi`). Outside a recording it adds one
-  thread-local check.
+- `launch(fn, *args, **kwargs)` calls the compiled kernel with its usual Python arguments.
+  Pass the kernel positionally to forward a keyword named `fn`. For CuTeDSL kernels compiled
+  with `--enable-tvm-ffi` and kernels reloaded from the compiled cache, the launcher records
+  the positional arguments that reach TVM-FFI after the wrapper applies defaults and keyword
+  arguments. Raw `tvm_ffi.Function` entries take positional arguments. If the launcher cannot
+  observe a wrapper's call, that signature keeps running in Python.
 - `scratch(buffer)` declares a buffer the API keeps across calls, such as a workspace it
   allocated once, as the call's scratch: no kernel reads what an earlier call left in it,
   and nothing reads it once the call's kernels are done. A replay gives the kernels a
@@ -91,8 +94,9 @@ does anything a replay could not reproduce:
 - a tensor the call allocates and keeps;
 - an allocation on a stream other than the current one or a stream argument.
 
-A kernel reloaded by the persistent compile cache (`cudnn.frost.compiled_cache`) is
-watched (`cpp_launcher.watch`), so a direct call of it declines too; any other raw
+The persistent compile cache (`cudnn.frost.compiled_cache`) calls `cpp_launcher.watch`
+once when it reloads a wrapper. A direct call declines the recording even if the wrapper
+was loaded during that call. Starting a recording does not scan cached wrappers. A raw
 `tvm_ffi.Function` called directly cannot be seen. A `cpp_launched` function must launch
 every kernel through `launch()`, and what it does must follow from its arguments
 (and the environment variables it names): a replay does not rerun its Python.
@@ -109,8 +113,9 @@ have behaved differently on it, since a replay skips the API's checks and choice
 The key also holds the current CUDA device and the values of the environment
 variables the function reads per call (`cpp_launched(env=("NAME", ...))`). A call keys the
 same however its arguments are passed (by position, by keyword, or left at their
-defaults); JAX arrays, tensors inside lists, and functions taking `*args` or
-`**kwargs` are not recorded.
+defaults). The decorated API needs a fixed signature. JAX arrays, tensors inside
+lists, and decorated functions taking `*args` or `**kwargs` are not recorded.
+A fixed-signature API can still pass named arguments to a kernel through `launch`.
 
 Each function keeps its 256 most recently used signatures
 (`CUDNN_FRONTEND_CPP_LAUNCHER_MAX`, read at import), so a workload whose shapes keep

@@ -250,6 +250,50 @@ def test_constexpr_dataclasses_do_not_change_the_reloaded_runtime_abi():
 
 
 @pytest.mark.cpu_only_test
+@pytest.mark.parametrize("declared, x, y", [(7, 7, 3), (7, 7, 9), (7, 9, 3), ((3, 5), (3, 5), 3)])
+def test_export_requires_the_wrappers_actual_defaults(declared, x, y):
+    import inspect
+    from types import SimpleNamespace
+
+    from cutlass.base_dsl.jit_executor import ExecutionArgs
+    from tvm_ffi.utils.kwargs_wrapper import make_kwargs_wrapper
+
+    def host(x=declared, *, y=3):
+        pass
+
+    wrapper = make_kwargs_wrapper(lambda *a: a, ["x"], (x,), ["y"], {"y": y})
+    compiled = SimpleNamespace(execution_args=ExecutionArgs(inspect.signature(host), "host"), _kwargs_wrapper=wrapper)
+    spec = cc._wrapper_spec_of(compiled, (), {})
+    assert wrapper() == (x, y)
+    if (x, y) == (7, 3):
+        assert cc._rebuild_wrapper(lambda *a: a, spec)() == wrapper()
+    else:
+        assert spec is None  # Mismatched defaults or a tuple that JSON would turn into a list.
+
+
+@pytest.mark.cpu_only_test
+def test_runtime_dataclass_conversion_is_not_exported():
+    import inspect
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    from cutlass.base_dsl.jit_executor import ExecutionArgs
+    from tvm_ffi.utils.kwargs_wrapper import make_kwargs_wrapper
+
+    @dataclass
+    class Config:
+        tile: int = 64
+
+    def host(config=None):
+        pass
+
+    wrapper = make_kwargs_wrapper(lambda cfg: cfg, ["config"], (None,), map_dataclass_to_tuple=["config"])
+    assert wrapper(Config()) == (64,)
+    compiled = SimpleNamespace(execution_args=ExecutionArgs(inspect.signature(host), "host"), _kwargs_wrapper=wrapper)
+    assert cc._wrapper_spec_of(compiled, (), {}) is None
+
+
+@pytest.mark.cpu_only_test
 def test_template_key_joins_the_digest_with_plain_arguments_only():
     g = {"FROST_SOURCE_DIGEST": "abc123"}
     key = cc.template_key(g, {"b": 2, "qh": 8, "lse_stride": (1, 2, 3), "flag": True, "opt": None}, "compile")
@@ -684,6 +728,7 @@ def _loaded_from(entry):
 def test_a_reloaded_kernel_names_the_kernels_it_launches(tmp_path, monkeypatch):
     """The launch-facts symbols of a compiled host function survive the disk round trip, in launch order."""
     import cutlass
+    import tvm_ffi
 
     from cudnn.frost.launch_facts import kernel_symbols
 
@@ -697,7 +742,8 @@ def test_a_reloaded_kernel_names_the_kernels_it_launches(tmp_path, monkeypatch):
     entry = cc._entry_dir(tmp_path, manifest, "k|kernel|--enable-tvm-ffi")
     spec = {"arg_names": ["a"], "arg_defaults": [], "kwonly_names": [], "kwonly_defaults": {}}
     cc._export(entry, Compiled(), "k", "kernel", manifest, spec)
-    monkeypatch.setattr(cutlass.runtime, "load_module", lambda path, enable_tvm_ffi: type("Module", (), {"kernel": staticmethod(lambda a: a)}))
+    kernel = tvm_ffi.convert(lambda a: a)
+    monkeypatch.setattr(cutlass.runtime, "load_module", lambda path, enable_tvm_ffi: type("Module", (), {"kernel": staticmethod(kernel)}))
     reloaded = cc._try_load(entry, "k", "kernel")
     assert kernel_symbols([reloaded], "test") == ("second_kernel", "first_kernel")
 
@@ -714,6 +760,7 @@ def test_cpu_features_are_the_instruction_set_extensions():
 def test_an_entry_built_for_a_newer_cpu_is_a_miss_and_is_replaced(tmp_path, monkeypatch):
     """Hosts sharing a cache directory (a cluster's home directories) converge on an object all of them can execute."""
     import cutlass
+    import tvm_ffi
 
     class Compiled:
         def __init__(self, code):
@@ -725,7 +772,8 @@ def test_an_entry_built_for_a_newer_cpu_is_a_miss_and_is_replaced(tmp_path, monk
     manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "tier": "portable"}
     entry = cc._entry_dir(tmp_path, manifest, "k|kernel|--enable-tvm-ffi")
     spec = {"arg_names": ["a"], "arg_defaults": [], "kwonly_names": [], "kwonly_defaults": {}}
-    monkeypatch.setattr(cutlass.runtime, "load_module", lambda path, enable_tvm_ffi: type("Module", (), {"kernel": staticmethod(lambda a: a)}))
+    kernel = tvm_ffi.convert(lambda a: a)
+    monkeypatch.setattr(cutlass.runtime, "load_module", lambda path, enable_tvm_ffi: type("Module", (), {"kernel": staticmethod(kernel)}))
     on_host = lambda *features: monkeypatch.setattr(cc, "_HOST_CPU_FEATURES", features)
 
     on_host("avx2", "avx512f")
