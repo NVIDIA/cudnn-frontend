@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The Torch wrapper caches UID order, never execution buffers or streams."""
 
+from collections import OrderedDict
+
 import pytest
 import torch
 
@@ -23,7 +25,7 @@ def test_torch_ordered_bindings_rebind_and_replay(provider, layout, monkeypatch)
             pytest.skip("pinned dense/THD FROST forward smoke requires SM100/SM103")
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     # Isolate provider-specific plans without modifying the shared graph cache.
-    monkeypatch.setattr(torch_op, "_graph_cache", {})
+    monkeypatch.setattr(torch_op, "_graph_cache", OrderedDict())
     original_plans = cudnn.pygraph.create_execution_plans
     original_execute = cudnn.pygraph.execute
     orders = {}
