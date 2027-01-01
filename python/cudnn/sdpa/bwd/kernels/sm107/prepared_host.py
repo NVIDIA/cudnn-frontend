@@ -885,7 +885,9 @@ def _stage3_thd(
             thd_origins=thd_origins,
             thd_origin_rows=(thd_origin_rows[0], -1 if group > 1 else thd_origin_rows[6]),
         )
-    kv_n = hc // group
+    if cutlass.const_expr(hc < group):
+        assert group % hc == 0 and dq_b_head_group == group, "partial groups need one shared K head and a grouped dQ launch"
+    kv_n = max(1, hc // group)
     n_launch = _dq_launches(group, dq_b_head_group)
     heads = hc // n_launch  # Q heads per dQ launch: kv_n * dq_b_head_group
     k_c = _window(k, 2, hb // group, kv_n)  # [1, T_kv, kv_n, D]

@@ -290,6 +290,7 @@ SPIN_RING_WAITS: bool = False
 # Physical origins (bound ragged offsets): slots 0-4 become extent-1 fallbacks for empty / dead units, each input
 # port gets one map per sequence at its own origin (slot 5 + port * B + b), and dV moves to slot 5 * (B + 1) + b.
 _THD = bool(CFG.THD_VARLEN)
+_THD_HEAD_SUBGROUPS = _THD and bool(getattr(PARAMS, "thd_head_subgroups", False))
 THD_Q_SLOT, THD_DO_SLOT, THD_DODV_SLOT, THD_K_SLOT, THD_V_SLOT = 0, 1, 2, 3, 4
 THD_DV_SLOT_BASE = 5  # dV descriptor of sequence b at slot THD_DV_SLOT_BASE + b
 THD_INPUT_SLOTS = 5
@@ -719,6 +720,8 @@ def _thd_decode(linear, meta_t, n_batch, n_qh):
         False,
         cu0=cutlass.Int32(2) * n_batch + cutlass.Int32(1),
         prefix0=THD_BWD_WORK_PREFIX_OFF(n_batch),
+        # Issue each expensive early KV tile across the whole head chunk before lighter work.
+        interleave_heads=_THD_HEAD_SUBGROUPS,
     )
     return cute.arch.make_warp_uniform(kv_blk), cute.arch.make_warp_uniform(head), cute.arch.make_warp_uniform(batch)
 
@@ -1626,6 +1629,15 @@ def _mma_warp_quiet(tmem_ptr_i32, bars) -> None:
 
 
 @cute.jit
+def _load_stats_half(stats, offset):
+    """Each warpgroup reads 64 consecutive FP32 values from a 16-byte-aligned base."""
+    values = []
+    for j in cutlass.range_constexpr(_SMX_CHUNK // 4):
+        values.extend(stats.load(offset + cutlass.Int32(4 * j), vector_size=4, alignment=16).to_elements())
+    return cutlass.Vector.from_elements(tuple(values), cutlass.Float32)
+
+
+@cute.jit
 def _softmax_warp_group(
     warp_idx,
     tmem_ptr_i32,
@@ -1698,14 +1710,18 @@ def _softmax_warp_group(
             stats_base = stats_slot * cutlass.Int32(STATS_SLOT_ELEMS)
 
             # ---- 1) softmax: S[wg q-half] -> P ----
+            # The stats slot is ready. Issue its shared loads before waiting for the MMA.
+            if cutlass.const_expr(_THD_HEAD_SUBGROUPS):
+                lse_vec = _load_stats_half(sStats_raw, stats_base + q_half_off + cutlass.Int32(STATS_LSE_OFF))
             bars.mb_s_acc_full[s_full_state.idx].wait(s_full_state.phase, spin=SPIN_RING_WAITS)
             s_full_state = advance(s_full_state, CFG.STAGES_TMEM_S)
             reg_S = tmem_load_tile(tmem_base + cutlass.Int32(LAYOUT.S_OFF) + q_half_off, num_elems=_SMX_CHUNK, ld_num=_LDTM_NUM)
             nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)
-            lse_vec = cutlass.Vector.from_elements(
-                tuple(sStats_raw.subview(stats_base + cutlass.Int32(STATS_LSE_OFF + i) + q_half_off).load() for i in range(_SMX_CHUNK)),
-                cutlass.Float32,
-            )
+            if cutlass.const_expr(not _THD_HEAD_SUBGROUPS):
+                lse_vec = cutlass.Vector.from_elements(
+                    tuple(sStats_raw.subview(stats_base + cutlass.Int32(STATS_LSE_OFF + i) + q_half_off).load() for i in range(_SMX_CHUNK)),
+                    cutlass.Float32,
+                )
             chunk_P = cute.math.exp2(reg_S.vec * attn_scale_log2e - lse_vec, fastmath=True)
             # Mask (the transpose of the forward): zero P on masked (kv = lane, q = col) cells so the
             # half P (dV) AND dS (dK / dQ) inherit it.  No IR at MASK_NONE.
@@ -1720,6 +1736,8 @@ def _softmax_warp_group(
             p_ready_state = advance(p_ready_state, CFG.STAGES_TMEM_P)
 
             # ---- 3) dSoftmax: dP -> free the slot -> dS = (scale*dP - do_dot) * P -> sdS ring ----
+            if cutlass.const_expr(_THD_HEAD_SUBGROUPS):
+                dot_vec = _load_stats_half(sStats_raw, stats_base + q_half_off + cutlass.Int32(STATS_DOT_OFF))
             bars.mb_dp_full[dp_full_state.idx].wait(dp_full_state.phase, spin=SPIN_RING_WAITS)
             dp_full_state = advance(dp_full_state, CFG.STAGES_TMEM_S)
             reg_dP = tmem_load_tile(tmem_base + cutlass.Int32(LAYOUT.dP_OFF) + q_half_off, num_elems=_SMX_CHUNK, ld_num=_LDTM_NUM)
@@ -1727,10 +1745,11 @@ def _softmax_warp_group(
             # on the loaded registers may otherwise be scheduled between two LDTM chunks).
             nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)
             bars.mb_dp_empty.arrive(leader_cta_id=leader_cta_id, cta_group=CFG.CTA_MMA)
-            dot_vec = cutlass.Vector.from_elements(
-                tuple(sStats_raw.subview(stats_base + cutlass.Int32(STATS_DOT_OFF + i) + q_half_off).load() for i in range(_SMX_CHUNK)),
-                cutlass.Float32,
-            )
+            if cutlass.const_expr(not _THD_HEAD_SUBGROUPS):
+                dot_vec = cutlass.Vector.from_elements(
+                    tuple(sStats_raw.subview(stats_base + cutlass.Int32(STATS_DOT_OFF + i) + q_half_off).load() for i in range(_SMX_CHUNK)),
+                    cutlass.Float32,
+                )
             chunk_dS = (reg_dP.vec * attn_scale - dot_vec) * chunk_P
             chunk_dS_half = chunk_dS.to(DS_STORAGE_DTYPE)
             ds_slot = ds_empty_state.idx

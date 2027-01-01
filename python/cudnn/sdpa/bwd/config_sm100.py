@@ -306,6 +306,8 @@ class MatmulTemplateParams:
     # trim, so the same band arithmetic as the dense rendering runs per (head, sequence) group with that group's own lengths
     # (``_thd_causal_k_range``).  A record built before the field existed renders exactly what it did.
     thd_causal_bottom_right: bool = False
+    # Interleave sequences and heads, visiting the expensive causal tiles first.
+    thd_causal_order: bool = False
 
 
 # The cluster tiles the stage-3 template renders (see ``MatmulTemplateParams.cgrp_tile_mn``).
@@ -456,6 +458,15 @@ def validate_matmul_params(params: MatmulTemplateParams) -> None:
             "SDPA bwd stage 3: thd_rows_kv names the token axis of the THD blocked workspace's rows and means nothing on a dense rendering "
             "-- it requires thd_varlen=True."
         )
+    if getattr(params, "thd_causal_order", False) and not (
+        params.thd_varlen
+        and params.thd_rows_kv
+        and params.causal_diag
+        and params.causal_mode != CAUSAL_K_NONE
+        and params.cgrp_tile_mn == (256, 256)
+        and params.dtype_qkv == DTYPE_BF16
+    ):
+        raise ValueError("THD causal ordering requires the trimmed BF16 256x256 tile with KV-blocked dS")
     thd_br = bool(getattr(params, "thd_causal_bottom_right", False))
     if params.thd_varlen and params.causal_mode != CAUSAL_K_NONE and params.causal_shift != 0:
         # Under THD the diagonal's offset is PER SEQUENCE (``s_kv[b] - s_q[b]``, read from the metadata at tile decode when

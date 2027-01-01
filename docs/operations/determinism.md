@@ -46,6 +46,11 @@ SM120. SM100 also retains the tested D512 THD graph/standalone integration;
 full attention chains at the new boundary remain unverified. See the
 [delta grid qualification record](../../test/python/determinism_goldens/README.md#shared-backward-delta-grid-boundaries-2026-11-16).
 
+On SM107, [packed D256 head-group replay](../../test/python/determinism_goldens/README.md#sm107-packed-d256-head-group-replay)
+covers causal BF16 backward with 16 query heads and one KV head. Moving an empty
+sequence preserved all three gradients. Deterministic THD mode remains unsupported
+on this engine and general batch invariance is unverified.
+
 The four linear-attention APIs are in `cudnn.linear_attention.ops`; bprop uses
 PyTorch autograd through the same API. The two fused GDN step entries
 (`GdnDecodeFused`, `GdnVerifyFused`) are imported from `cudnn` (lazily; also

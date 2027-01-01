@@ -314,7 +314,7 @@ _SM107_TEMPLATE_TAGS = {
 _2X2_KERNEL_FILE = "sm100/d256_f16_2x2/kernel.py"
 _2X2_TEMPLATE_TAG_SM107 = "sdpa_bwd_sm107_main_2x2"
 _SM107_MM_TAGS = {"dk": "sdpa_bwd_sm107_mm_dk", "dq": "sdpa_bwd_sm107_mm_dq"}
-# The stage-2 dS workspace budget EVERY sm107 row chunks against (``_sm107_chunks``): ONE constant for the half row, the
+# Default stage-2 dS budget. The packed BF16 D256 subgroup path overrides it in _ws_budget_bytes. For the half row, the
 # per-tensor fp8 row and both of the MXFP8 row's dS policies.  Above it the (batch, head) chunk shrinks and the chain runs
 # more launches over the same total work; every extra launch costs a pipeline fill / drain and, under a causal mask, the
 # LPT tail of a smaller head set.  Chunk arithmetic at B=1 H=128 (divisor chunks, the largest that fits):
@@ -415,7 +415,7 @@ def _sm107_chunks(
     when even ``group`` heads at the full batch do not fit, and only on the half row
     (``batch_chunking``): the fp8 body walks the whole batch in-grid.  When nothing
     fits the smallest legal chunk is returned and the size is still honest.
-    An explicitly eligible dense chain can then divide a single GQA group:
+    An explicitly eligible chain can then divide a single GQA group:
     preserve every existing choice that fits, and shrink below the group only
     when its one-batch slab exceeds the budget or launch limit. One Q head is the
     minimum, so the budget remains a target, not a hard allocation cap.
@@ -432,9 +432,9 @@ def _sm107_chunks(
             grid_batches = bc if launch_batches is None else launch_batches
             if grid_batches * hc <= GRID_Z_MAX and bc * hc * per <= budget:
                 return bc, hc
-    if allow_subgroups and batch_chunking:
+    if allow_subgroups and (batch_chunking or launch_batches is not None):
         for hc in range(group - 1, 0, -1):
-            if group % hc == 0 and hc <= GRID_Z_MAX and hc * per <= budget:
+            if group % hc == 0 and (launch_batches or 1) * hc <= GRID_Z_MAX and hc * per <= budget:
                 return 1, hc
         return 1, 1
     return batches[-1], group
@@ -784,6 +784,7 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
                 budget=self._ws_budget_bytes(),
                 batch_chunking=False,
                 launch_batches=self.batch_size,
+                allow_subgroups=self._allow_head_subgroups(),
             )
         else:
             self._b_chunk, self._qh_chunk = _sm107_chunks(
@@ -973,13 +974,34 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
         return self._bpe_ds
 
     def _ws_budget_bytes(self) -> int:
-        """The stage-2 dS workspace budget the (batch, head) chunking honours (``_sm107_chunks``): ``_SM107_WS_BUDGET_BYTES`` on
-        every row and every dS policy -- one constant, one place (the MXFP8 row used to carry its own)."""
+        """Stage-2 dS budget for head and batch chunking."""
+        if self.thd and self._allow_head_subgroups():
+            # Allow a wider head chunk only for these two packed graph sizes.
+            if self.batch_size == 4 and self._sq_pad == self._skv_pad and (self._sq_pad, self._t_q_cap) in ((27648, 55296), (45056, 67584)):
+                return 24 << 30
+            return 12 << 30
         return _SM107_WS_BUDGET_BYTES
 
     def _allow_head_subgroups(self) -> bool:
-        """Only an explicitly qualified dense chain may split a GQA group."""
-        return False
+        """Packed dK/dV fold global per-query-head partials once all chunks finish."""
+        return (
+            self.thd
+            and self._THD_SUPPORTED
+            and self.dtype == torch.bfloat16
+            and self.head_dim_qk == self.head_dim_v == 256
+            and self.is_causal
+            and self.window_size_left is None
+            and self.h_q == 16
+            and self.h_kv == 1
+            and not self.causal_bottom_right
+            and self.batch_size <= 4
+            and self._t_q_cap == self._t_kv_cap
+            and 32768 <= self._t_q_cap <= 69632
+            and max(self._sq_pad, self._skv_pad) <= 65536
+            and DQ_SINGLE_LAUNCH
+            and not BWD_D256_2X2
+            and _prepared._sm(self) == 107
+        )
 
     # --- workspace: ONE ordered plan, carved identically by the prepared host ----------
     def _scratch_shapes(self):
@@ -1179,6 +1201,7 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
             thd_varlen=self.thd,
             dtype_o=self._dtype_o_code(),
             datapath_2x2_profile=self._datapath_2x2_profile(),
+            thd_head_subgroups=self.thd and 1 < self._qh_chunk < self._gqa_group and self._allow_head_subgroups(),
             **self._template_params_family(),
         )
         if self._native_half_d192():
@@ -1211,9 +1234,10 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
                 gqa_group=self._gqa_group,
             )
             thd_br = bool(self.is_causal and self.causal_bottom_right) and p_dk.causal_mode != CAUSAL_K_NONE
+            ordered = self._allow_head_subgroups() and tile_mn == (256, 256) and p_dk.causal_mode != CAUSAL_K_NONE
             return (
-                replace(p_dk, thd_varlen=True, thd_rows_kv=True, thd_causal_bottom_right=thd_br),
-                replace(p_dq, thd_varlen=True, thd_rows_kv=True, thd_causal_bottom_right=thd_br),
+                replace(p_dk, thd_varlen=True, thd_rows_kv=True, thd_causal_bottom_right=thd_br, thd_causal_order=ordered),
+                replace(p_dq, thd_varlen=True, thd_rows_kv=True, thd_causal_bottom_right=thd_br, thd_causal_order=ordered),
             )
         shift = (self.s_k_max - self.s_q_max) if (self.is_causal and self.causal_bottom_right) else 0
         # Per-batch kv lengths under bottom-right read the plain bottom-right band: the window edge is the kernel's alone.
