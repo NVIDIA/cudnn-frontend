@@ -14,14 +14,11 @@ per-channel build in two ways, and both matter:
   it is broadcast inside the kernels' shared-memory gate plane, and its
   gradient is reduced over the channels before the one store it gets.
 * nothing is ever divided by the decay, so the gate needs no floor. The
-  per-channel kernels factor the intra-chunk decay ``exp(G_i - G_j)`` into two
-  operand scalings, one of which grows like ``exp(-G)`` and is bounded only by
-  KDA's gate floor of -5 per token. GDN's gate has none --
-  ``-exp(A_log) * softplus(.)`` with ``exp(A_log)`` up to 16 is what a freshly
-  initialised model produces -- and on such a gate the per-channel kernels
-  return NaN. A scalar gate commutes with the channel contraction, so the
-  scalar build takes its Gram products on the raw operands and applies
-  ``exp(G_i - G_j)`` to the small results. A gate below -128, where ``exp`` is
+  per-channel fast path factors the intra-chunk decay ``exp(G_i - G_j)`` into two
+  operand scalings, one of which grows like ``exp(-G)`` and needs its dangerous
+  tiles repaired by direct interval products. GDN's scalar gate commutes with the
+  channel contraction, so this build instead takes its Gram products on the raw
+  operands and applies ``exp(G_i - G_j)`` to the small results. A gate below -128, where ``exp`` is
   already exactly zero in fp32, is read as -128, so a hard reset (-1e8, -inf)
   does not swamp the in-chunk prefix sums those differences are taken from.
   Subtracting inclusive fp32 prefixes is what the decay-factorisation section
@@ -30,7 +27,8 @@ per-channel build in two ways, and both matter:
   and 2e-3; that limits the loss and does not remove it.
 
 So this is not ``kda_hopper_cuda`` behind a gate expansion, and must not be
-turned into one: that path is both slower and wrong for GDN's gate range.
+turned into one: that path is slower and its split forward is not exact for
+every admitted GDN state.
 
 The forward runs unsplit: one chain per (sequence, head), from the start of
 the sequence. The kernel can also cut a sequence into pieces (``kda_hopper_cuda``
