@@ -14,8 +14,17 @@ from gemm.cutedsl.test_grouped_gemm_wgrad_bf16_utils import make_grouped_gemm_wg
 pytestmark = pytest.mark.L0
 
 
+# The SM90 cases of test_warp_role_barriers_are_subset_barriers compile for sm_90a and launch nothing, so an SM90 GPU
+# runs them too.
+SM90_BARRIER_CASES = ("sm90_", "wgrad_sm90_")
+
+
 @pytest.fixture(autouse=True)
-def require_sm100():
+def require_sm100(request):
+    operation = getattr(request.node, "callspec", None)
+    operation = operation.params.get("operation", "") if operation is not None else ""
+    if str(operation).startswith(SM90_BARRIER_CASES) and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9:
+        return
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("SM100 is required")
 
@@ -417,6 +426,23 @@ elif operation == "dglu_signal":
 
     p = bs.make_problem("dglu_bf16", [700, 0, 256, 1])
     bs.Gemm("dglu_bf16", 4, **bs.variant_options("dglu_bf16", p, "signal"))(p)
+elif operation.startswith("wgrad_sm90"):
+    # Compiled for sm_90a (CUTE_DSL_ARCH) on this host: the device reads as SM90 with an H100's resident clusters, and
+    # nothing is launched.
+    import cutlass
+    from cudnn.gemm.cutedsl.grouped.unfused import moe_grouped_gemm_sm90
+    from cudnn.gemm.cutedsl.grouped.wgrad import _bf16_api
+    from cudnn.gemm.cutedsl.grouped.wgrad.api import _GroupedGemmWgradSm90
+
+    _bf16_api.get_compute_capability = lambda *args, **kwargs: (9, 0)
+    cutlass.utils.HardwareInfo.get_max_active_clusters = lambda self, cluster_size: 132 // cluster_size
+    moe_grouped_gemm_sm90._SCHEDULE_OVERRIDE = operation.removeprefix("wgrad_sm90_")
+    p = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 0, 512), m=256, n=384, a_major="m", b_major="n")
+    op = _GroupedGemmWgradSm90(
+        sample_a=p["a"], sample_b=p["b"], sample_sfa=None, sample_sfb=None, sample_offsets=p["offsets"], sample_wgrad=p["output"]
+    )
+    assert op.check_support()
+    op.compile()
 elif operation in ("wgrad_wide_counter", "wgrad_wide_counter_pdl", "wgrad_ready_signal"):
     p = make_grouped_gemm_wgrad_bf16_problem(m=256, n=512)
     if operation == "wgrad_ready_signal":
@@ -465,6 +491,11 @@ ROLE_BARRIERS = {
     "gemm_signal": {2: 128, 3: 160, 4: 32, 9: 32},
     "glu_signal": {2: 128, 3: 160, 4: 32, 9: 32},
     "dglu_signal": {2: 128, 3: 160, 4: 32, 9: 32},
+    # SM90 wgrad (sm_90a): the scheduler warp's barrier and the MMA warp groups' epilogue barrier; pingpong picks each
+    # group's epilogue (128 threads) and math / epilogue order barriers (both groups, 256 threads) by its warp group
+    # index, so their ids are runtime values.
+    "wgrad_sm90_cooperative": {3: 32, 2: 256},
+    "wgrad_sm90_pingpong": {3: 32, "runtime": (128, 256)},
     "wgrad_wide_counter": {1: 256, 2: 288},
     "wgrad_wide_counter_pdl": {1: 256, 2: 288},
     # The readiness wait adds no named barrier.
@@ -501,8 +532,19 @@ BLOCKSCALED_KERNELS = {
 
 
 def role_barrier_pairs(operands):
-    """Every distinct (barrier id, participating threads) pair of the ``barrier.sync id, threads`` operand strings."""
-    return {tuple(int(value) for value in operand.split(",")) for operand in operands}
+    """Every distinct (barrier id, participating threads) pair of the ``barrier.sync id, threads`` operand strings. A
+    barrier id held in a register (``%r...``, chosen at run time) is recorded as ``"runtime"``; an immediate id is read
+    in its own base (``2`` or ``0x2``)."""
+    pairs = set()
+    for operand in operands:
+        barrier_id, threads = operand.split(",")
+        pairs.add(("runtime" if barrier_id.startswith("%") else int(barrier_id, 0), int(threads, 0)))
+    return pairs
+
+
+def expected_role_barrier_pairs(kind):
+    """The (barrier id, participating threads) pairs ``ROLE_BARRIERS[kind]`` expects; a tuple of counts expects each."""
+    return {(barrier_id, count) for barrier_id, counts in ROLE_BARRIERS[kind].items() for count in (counts if isinstance(counts, tuple) else (counts,))}
 
 
 def test_role_barrier_pairs_keep_every_count():
@@ -511,6 +553,10 @@ def test_role_barrier_pairs_keep_every_count():
     assert role_barrier_pairs(["2,128", "3,160", "4,32"]) == expected
     assert role_barrier_pairs(["2,128", "3,128", "3,160", "4,32"]) != expected
     assert role_barrier_pairs(["2,128", "3,160", "4,32", "4,64"]) != expected
+    assert role_barrier_pairs(["3,32", "%r7,128", "%r9,256"]) == expected_role_barrier_pairs("wgrad_sm90_pingpong")
+    # Immediate ids in hexadecimal are fixed barriers, not runtime ones.
+    assert role_barrier_pairs(["3,32", "0x2,128", "0x5,256"]) == {(3, 32), (2, 128), (5, 256)}
+    assert role_barrier_pairs(["3,32", "0x2,128", "0x5,256"]) != expected_role_barrier_pairs("wgrad_sm90_pingpong")
 
 
 @pytest.mark.parametrize(
@@ -526,6 +572,8 @@ def test_role_barrier_pairs_keep_every_count():
                 "gemm_signal",
                 "glu_signal",
                 "dglu_signal",
+                "wgrad_sm90_cooperative",
+                "wgrad_sm90_pingpong",
                 "wgrad_wide_counter",
                 "wgrad_wide_counter_pdl",
                 "wgrad_ready_signal",
@@ -550,8 +598,8 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, arch, tmp
     """A named barrier reached from a warp-role branch is the unaligned ``barrier.sync``; the aligned ``bar.sync``
     appears only for the whole CTA and, in the block-scaled kernels, for the epilogue and scheduler barriers.
 
-    Compiled in a fresh process, so no cache skips the compile. The block-scaled kernels are compiled for ``arch``
-    (sm_107a builds the SM107 kernels) and not launched."""
+    Compiled in a fresh process, so no cache skips the compile. The SM90 cases compile for sm_90a; the block-scaled
+    kernels are compiled for ``arch`` (sm_107a builds the SM107 kernels). None is launched."""
     import json
     import os
     import subprocess
@@ -559,6 +607,7 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, arch, tmp
 
     from cudnn.frost.buffers import cutedsl_arch_requirement_error
 
+    sm90 = {"CUTE_DSL_ARCH": "sm_90a"} if operation.startswith("wgrad_sm90") else {}
     env = dict(
         os.environ,
         CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="1",
@@ -566,6 +615,7 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, arch, tmp
         CUTE_DSL_KEEP_PTX="1",
         CUTE_DSL_DUMP_DIR=str(tmp_path),
         PYTHONPATH=os.pathsep.join(sys.path),
+        **sm90,
     )
     kind = operation
     if arch is not None:
@@ -577,10 +627,9 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, arch, tmp
     assert proc.returncode == 0, proc.stderr[-4000:]
     found = json.loads(proc.stdout.strip().splitlines()[-1])
     cta_threads = found["cta_threads"]
-    expected = ROLE_BARRIERS[kind]
     aligned_role = {f"{bar},{count}" for bar, count in BLOCKSCALED_ALIGNED_BARRIERS.get(kind, {}).items()}
     assert all(operands.split(",")[1:] in ([], [str(cta_threads)]) or operands in aligned_role for operands in found["aligned"]), found
     assert aligned_role <= set(found["aligned"]), found
-    assert role_barrier_pairs(found["unaligned"]) == set(expected.items()), found
+    assert role_barrier_pairs(found["unaligned"]) == expected_role_barrier_pairs(kind), found
     if arch is not None:
         assert found["kernel"] == BLOCKSCALED_KERNELS[kind][arch == "sm_107a"], found
