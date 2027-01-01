@@ -10,7 +10,7 @@ import torch
 import cutlass
 import cutlass.cute as cute
 
-from cudnn.deepseek_sparse_attention.utils.compiler import compile_options
+from cudnn.deepseek_sparse_attention.utils.compiler import compile_dsa, compile_options
 from cudnn.deepseek_sparse_attention.utils.runtime import resolve_stream, torch_stream_context
 
 from .dsa_bwd_sm100_h128_d576_2cta_rank_shard import RANK_KV_RESIDENT_L2_BYTES, rank_max_round_pairs, rank_wave_rounds
@@ -147,6 +147,7 @@ def _deterministic_compact_slots(sm_count: int, rank_rounds: int = 0) -> int:
 
 @lru_cache(maxsize=None)
 def _compile_d576_2cta(
+    device_index: int,
     device_capability,
     max_topk: int,
     has_topk_length: bool,
@@ -163,6 +164,7 @@ def _compile_d576_2cta(
 ):
     """Compile from metadata; sequence extents and scale remain runtime inputs.
 
+    ``device_index`` scopes the LRU to the caller's active CUDA context.
     ``dkv_dtype`` selects the output type independently of BF16 inputs.
     ``logical_dkv`` selects public-order deposits. FP32 output then doubles as
     the accumulator, while BF16 output is rounded from an FP32 workspace.
@@ -255,7 +257,7 @@ def _compile_d576_2cta(
             kernel_kwargs["odo_precompute"] = bool(odo_precompute)
     kernel = kernel_cls(**kernel_kwargs)
     kernel.logical_bf16_scratch = logical_dkv and dkv_dtype == torch.bfloat16
-    return cute.compile(
+    return compile_dsa(
         kernel,
         (cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(576), (cutlass.Int32(num_heads), cutlass.Int32(1))),
         q,
@@ -275,6 +277,21 @@ def _compile_d576_2cta(
         cutlass.Int32(1),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         split_regime and not deterministic,
+        symbol="dsa_bwd_sm100_d576_2cta",
+        specialization=(
+            max_topk,
+            has_topk_length,
+            single_query,
+            split_regime and not deterministic,
+            deterministic,
+            num_heads,
+            compact_slots,
+            wide_addressing,
+            rank_rounds,
+            odo_precompute,
+            str(dkv_dtype),
+            logical_dkv,
+        ),
         options=compile_options(),
     )
 
@@ -420,6 +437,7 @@ def flash_attn_bwd_sm100_d576_2cta(
         rank_rounds = _rank_shard_rounds(skv, max_topk, deterministic, num_heads, dkv_mode)
         compact_slots = _deterministic_compact_slots(sm_count, rank_rounds) if deterministic else 74
         compiled_kernel = _compile_d576_2cta(
+            q.device.index,
             torch.cuda.get_device_capability(q.device),
             max_topk,
             topk_length is not None,

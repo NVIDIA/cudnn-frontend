@@ -14,7 +14,7 @@ import cutlass.cute as cute
 import torch
 
 from cudnn.api_base import check_buffers_disjoint
-from cudnn.deepseek_sparse_attention.utils.compiler import compile_options
+from cudnn.deepseek_sparse_attention.utils.compiler import compile_dsa, compile_options
 from cudnn.deepseek_sparse_attention.utils.tensor_conversion import fake_cute_tensor
 
 from ._interface_sm100 import _check_output, _contiguous_aligned, _launch_context, _record_stream
@@ -70,7 +70,7 @@ def compile_sparse_attention_forward_sm90(
     attn_sink = fake_cute_tensor(cutlass.Float32, 1, assumed_align=4) if has_attn_sink else None
     topk_length = fake_cute_tensor(cutlass.Int32, 1, assumed_align=4) if has_topk_length else None
     with torch.cuda.device(device_index), torch.cuda.nvtx.range("dsa_sparse_attention_forward_sm90_compile"):
-        return cute.compile(
+        return compile_dsa(
             kernel,
             q,
             kv,
@@ -83,6 +83,8 @@ def compile_sparse_attention_forward_sm90(
             topk_length,
             cutlass.Float32(1.0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
+            symbol="dsa_fwd_sm90",
+            specialization=(str(dtype), head_dim, has_attn_sink, has_topk_length, indexer_topk),
             options=compile_options("--opt-level 2", gpu_arch="sm_90a"),
         )
 
