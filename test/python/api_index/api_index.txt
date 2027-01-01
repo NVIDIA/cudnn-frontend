@@ -5,6 +5,7 @@ cudnn.ops.block_sparse_attention_backward_metadata
 cudnn.ops.block_sparse_attention_forward
 cudnn.ops.block_sparse_attention_forward_jax
 cudnn.ops.block_sparse_attention_fp8_forward
+cudnn.ops.block_sparse_attention_nvfp4_forward
 cudnn.ops.causal_conv1d
 cudnn.ops.causal_conv1d_nwh
 cudnn.ops.causal_conv1d_update
