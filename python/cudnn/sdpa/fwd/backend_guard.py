@@ -527,7 +527,6 @@ def _composite_implementation(graph) -> bool:
     outputs. AUTO graphs that the unified node refuses for another reason are not detected; for those the failing engine
     stays listed and auto-build falls through it as before."""
     import cudnn
-    from cudnn import _pybind_module
     from ..graph_analyzer import _single_sdpa_node
 
     node = None if graph is None else _single_sdpa_node(graph)
@@ -536,7 +535,7 @@ def _composite_implementation(graph) -> bool:
         return True
     if impl not in (None, cudnn.attention_implementation.AUTO):
         return False
-    compiled = getattr(_pybind_module, "_compiled_cudnn_version", cudnn.backend_version())
+    compiled = getattr(cudnn._pybind_module, "_compiled_cudnn_version", cudnn.backend_version())
     return min(cudnn.backend_version(), compiled) < UNIFIED_SCORE_OUTPUTS_SINCE
 
 
