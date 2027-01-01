@@ -53,7 +53,7 @@ def native_decline_reason(api):
     return None
 
 
-def build_spec(api, d64_module):
+def build_spec(api, d64_module, *, host_compile=None, extra_key=None):
     """Compile the chain with plan-time strides and dynamic packed capacities."""
     from .kernels.sm80.prepared_host import compile_host, launch_bounds, thd_origins
     from cudnn.sdpa.fwd.kernels.sm80.packed_init import FROST_SOURCE_DIGEST as init_digest
@@ -144,20 +144,19 @@ def build_spec(api, d64_module):
                     shape, strides = (1, api.h_q, -1), (0, api._thd_lse_head_stride or -1, 1)
             normalized[i] = (shape, strides)
         compile_geometry = tuple(normalized)
-    key = template_key(
-        vars(api._kmod),
-        dict(
-            geometry=compile_geometry,
-            d64=api._use_d64,
-            swa_window=api.swa_window_runtime,
-            right_bound=api.right_bound_runtime,
-            thd=(api.batch_size, api._thd_lse_token_major) if api.thd else None,
-            origins=origins,
-            packed_init=init_digest if getattr(api, "_initialize_packed_outputs", False) else None,
-        ),
-        "prepared_pointer",
+    key_args = dict(
+        geometry=compile_geometry,
+        d64=api._use_d64,
+        swa_window=api.swa_window_runtime,
+        right_bound=api.right_bound_runtime,
+        thd=(api.batch_size, api._thd_lse_token_major) if api.thd else None,
+        origins=origins,
+        packed_init=init_digest if getattr(api, "_initialize_packed_outputs", False) else None,
     )
-    artifact, workspace_bytes = compile_host(api, compile_geometry, d64_module, key)
+    if extra_key is not None:
+        key_args.update(extra_key)
+    key = template_key(vars(api._kmod), key_args, "prepared_pointer")
+    artifact, workspace_bytes = (compile_host if host_compile is None else host_compile)(api, compile_geometry, d64_module, key)
     fn = positional_entry(artifact)
     if fn is None:
         raise NotImplementedError("SM80 backward requires a positional tvm-ffi entry")

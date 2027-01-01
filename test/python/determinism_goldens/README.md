@@ -19382,3 +19382,27 @@ With CuTeDSL 4.8.0 on the same GPU types and software stack, the final source
 also passed all six adjacent cases, eight delay cases and 64 determinism
 cases per device. All six adjacent cases failed on `0023fb394f`. Each run
 compared against 60 fresh references recorded with the same DSL version.
+
+## SM120 dense wide 8-warp backward — 2026-12-31
+
+`test_graph_wide_dense_deterministic_batch_and_capture` in `sdpa/frost/test_sdpa_bwd_sm120_wide.py` adds four L0 cases on engine
+20621 (`sdpa_bwd_sm120_f16_two_subgroup`, dense wide path dispatching `sm120/d512_half`): FP16 and BF16 at `(512, 512)` and
+`(576, 512)`, H_Q 6 over H_KV 2, S_q 33 / S_kv 49, bottom-right SWA (`window_left=7`), `use_deterministic_algorithm=True`.
+Each case compares raw bytes of `dQ`, `dK`, and `dV` across three replays into fresh allocations, singleton `[0]`,
+duplicated/reordered `[0, 1, 0]` and `[1, 0, 1]` batches, and changed-neighbor CUDA Graph capture replay, plus the independent
+FP64 CPU reference. No golden was recorded; cc 12.1 (GB10) was not run.
+
+Runtime: NVIDIA GeForce RTX 5070 Laptop GPU (cc 12.0, 36 SMs), driver CUDA 13.5 (`13050`), PyTorch `2.15.0+cu132`, CUDA `13.2`,
+cuDNN `92600`, CuTe DSL `4.8.1` (compiles with CUDA `13.4`), TVM FFI `0.1.16`.
+
+From `test/python`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -m L0 -q -rs \
+  sdpa/frost/test_sdpa_bwd_sm120_wide.py \
+  sdpa/frost/test_sdpa_bwd_explicit_engines.py \
+  sdpa/frost/test_sdpa_bwd_heuristics.py \
+  sdpa/frost/test_sdpa_bwd_thd_sm120_eligibility.py \
+  sdpa/frost/test_frost_no_spill_host_only.py \
+  core/test_import_boundaries.py   # 495 passed, 2 skipped (missing e2df60036627a183 THD goldens)
+```
