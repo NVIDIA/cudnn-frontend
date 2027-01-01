@@ -4,6 +4,57 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 / SM103 / SM107 D64 FP8 swap-AB in-launch split reduction (2026-12-31 PT)
+
+The D64 flavor of the FP8 swap-AB tile (on the D128 physical tile) reduces 2 to 16 KV chunks inside the launch
+(`CLUSTER_K_REDUCE=1`), as the D128 and D256 flavors do; the default plan takes the form for packed plans up to one wave of
+clusters built for two CTAs per SM. The form stores the bytes of the two-launch form; no kernel source changed.
+
+- `test_batch_invariance_and_replay[d64-s4]` (`TestFp8ClusterReduce` on cc 10.0 / 10.3, `TestFp8ClusterReduceSm107` on
+  cc 10.7): four chunks, eight live columns of a G = 8 unit; a sequence alone, among 8 and among 64, relaunched with
+  side-stream work, and the two-launch form.
+- `test_reduction_matches_reference_and_two_launch_bytes` (`TestFp8ClusterReduceSweep`, L1) gains five D64 cells (G = 8 at
+  four chunks over pages of 16, at five chunks, where one rank owns no output columns, and over a dense cache at eight; 24
+  rows on the 32-column unit at eight chunks, token units of eight live columns on cc 10.7; E5M2 at 16 rows over sixteen
+  chunks): the FP64 reference and the two forms' bytes. Cells are seeded by their sorted names, so the new cells give
+  every later FP8 sweep cell new inputs.
+- Outside the suites, FlashInfer-shaped decode (32 cells: G 4 and 8, one to four queries, batch 1 to 256, 1k to 32k keys)
+  on each part: every plan of 1 to 64 chunks matches an FP64 reference (cells of up to 2M keys), and at 2 to 16 chunks the
+  two forms store identical bytes.
+
+Suites on this change over develop 858454300:
+
+| GPU | Runtime | Result |
+|---|---|---|
+| GB200 (cc 10.0, 152 SMs, 1200 W, driver 580.173.02) | cuDNN 9.30.0, Torch 2.13.0+cu130, CuTeDSL 4.9.0 (CUDA 13.4 compiler) | `test_sdpa_fwd_fp8_sm100.py -m L0` 796 passed, 50 skipped; its cluster-reduce and D64 cases at L0 and L1 90 passed, 2 skipped; `test_sdpa_fwd_paged_sm100.py -k fp8` 145 passed; the heuristic, reduction-contract and placement suites 1096 passed, 3 skipped |
+| GB300 (cc 10.3, 152 SMs, 1400 W, driver 620.70.02) | as GB200 | as GB200: 796 passed, 50 skipped; 90 passed, 2 skipped; 145 passed; 1096 passed, 3 skipped |
+| VR200 (cc 10.7, 212 SMs, 2300 W, driver 620.70.10) | as GB200 | `test_sdpa_fp8_sm107.py -k "d64 or D64 or ClusterReduce"` 265 passed, 22 skipped; `test_sdpa_fwd_fp8_sm100.py -k "ClusterReduceSweep or RightBandSm107"` 36 passed; the heuristic, reduction-contract and placement suites 1096 passed, 3 skipped |
+
+Compiler lanes, each with the lane's own Torch and cuDNN 9.20 wheel and empty caches, `-m "L0 or L1" -k "d64 or D64 or
+ClusterReduce"` over `test_sdpa_fwd_fp8_sm100.py` on cc 10.0 and with `test_sdpa_fp8_sm107.py` on cc 10.7:
+
+| CuTeDSL | Compiler | Torch | GB200 | VR200 |
+|---|---|---|---|---|
+| 4.8.0 | CUDA 12.9 (cu12) | 2.13.0+cu129 | 90 passed, 2 skipped | the CUDA 12.9 compiler lacks `sm_107a`: 235 tests fail at a graph decline or an engine refusal that names the CUDA 13.4 compiler, or at a test assertion expecting the plan it withholds; 77 that call the kernel adapter directly fail in the DSL, which rejects the target (the adapter checks the architecture, not the compiler; not changed here) |
+| 4.8.0 | CUDA 13.4 (cu13) | 2.13.0+cu130 | 90 passed, 2 skipped | 313 passed, 66 skipped |
+| 4.9.0 | CUDA 13.4 (cu13) | 2.13.0+cu130 | 90 passed, 2 skipped | 313 passed, 66 skipped |
+
+- **Checked:** replay and batch invariance of the D64 form with side-stream work; both reduction forms on paged and dense
+  caches, E4M3 and E5M2, the 16- and 32-column units and token units; CUDA 12.9 and 13.4 compilers at the CuTeDSL 4.8.0
+  floor.
+- **Not run:** compute-sanitizer (no aarch64 build on these parts); no golden is recorded (the form stores the two-launch
+  form's bytes, which have none for this runtime); sinks, FP8 O, Amax and base-2 Stats keep the two launches and develop's
+  D64 split model; x86 parts.
+
+```bash
+cd test/python
+# cc 10.0 / 10.3
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_fp8_sm100.py sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py sdpa/frost/test_split_kv_heuristic.py
+# cc 10.7
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fp8_sm107.py sdpa/frost/test_flashinfer_shaped_decode_sm107.py
+pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k "ClusterReduceSweep or RightBandSm107"
+```
+
 ### SM103 D128 half in-launch reduction: single-Q and swap-AB (2026-12-31 PT)
 
 The D128 cells of `sdpa/frost/sdpa_decode_cluster_reduce_sm100.py` (collected through

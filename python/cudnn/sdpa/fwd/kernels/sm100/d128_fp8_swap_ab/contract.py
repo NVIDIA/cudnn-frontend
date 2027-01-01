@@ -39,14 +39,14 @@ def cluster_reduce_decline(*, device_cc, d_shape, split_kv, d_v=None, thd=False,
     """Why ``CLUSTER_K_REDUCE=1`` is not served for this FP8 swap-AB plan, or None.
 
     The one statement of the form's domain, read by the engine row (:func:`mismatch`) and the standalone adapter's support
-    check. ``half_o`` says whether O is stored in a half type. Every tile of the D128 and D256 flavors (:func:`d128_tile`,
-    :func:`d256_tile`) serves the form; every token unit of a head group folds its own cluster, and the form keeps the plan's
+    check. ``half_o`` says whether O is stored in a half type. Every tile of the D64, D128 and D256 flavors (:func:`d64_columns`,
+    :func:`d128_tile`, :func:`d256_tile`) serves the form; every token unit of a head group folds its own cluster, and the form keeps the plan's
     programmatic-dependent launch. A graph outside it keeps its two-launch and unsplit plans."""
     lo, hi = CLUSTER_REDUCE_SPLITS
     if tuple(device_cc) not in CLUSTER_REDUCE_VERIFIED_CCS:
         return "CLUSTER_K_REDUCE=1 on the FP8 swap-AB tile is verified on compute capability 10.0, 10.3 and 10.7 only; it is unverified on this device"
-    if tuple(d_shape) not in ((128, 128), (256, 256)):
-        return "CLUSTER_K_REDUCE=1 is implemented on the D128 and D256 FP8 swap-AB flavors"
+    if tuple(d_shape) not in ((64, 64), (128, 128), (256, 256)):
+        return "CLUSTER_K_REDUCE=1 is implemented on the D64, D128 and D256 FP8 swap-AB flavors"
     if not lo <= split_kv <= hi:
         return f"CLUSTER_K_REDUCE=1 needs {lo} to {hi} KV chunks (SPLIT_KV) in one thread-block cluster"
     if d_v is not None and d_v % CLUSTER_REDUCE_WIDTH_STEP:
