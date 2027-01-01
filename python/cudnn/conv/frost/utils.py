@@ -3,12 +3,15 @@
 
 """Shared convolution geometry, layout, and storage helpers."""
 
-from typing import Optional, Sequence
+import ctypes
+from dataclasses import dataclass
+from typing import Any, Optional, Sequence
 
 from cuda.bindings import driver as cuda
 import cudnn
 import cutlass
-from cudnn.datatypes import _cudnn_to_frost_dtype_name
+from cudnn._device import pointer_device
+from cudnn.datatypes import _cudnn_to_frost_dtype_name, _dlpack_code_bits
 from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 from cudnn.frost import buffers
 
@@ -16,12 +19,15 @@ __all__ = [
     "_BLOCK_SCALE_OUTPUT_SPECS",
     "_CUTLASS_STORAGE_DTYPES",
     "_DenseConvPlan",
+    "_HostScalarDescriptor",
     "_ONE",
     "_ZERO",
     "_channels_last_3d_stride",
     "_cutlass_block_scale_output_dtype",
     "_expected_output_shape",
+    "_host_scalar_descriptor",
     "_physical_channel_shape",
+    "_read_host_fp32_scalar",
     "_register_engines",
     "_storage_dtype_name",
     "_tuple_param",
@@ -124,6 +130,78 @@ class _DenseConvPlan(CompiledPlan):
 
     def _launch_stream(self, ctx) -> cuda.CUstream:
         return cuda.CUstream(require_stream(ctx.stream, self._owner))
+
+
+_FP32_DLPACK_DTYPE = _dlpack_code_bits(cudnn.data_type.FLOAT)
+_HOST_DLPACK_DEVICES = (1, 3)  # kDLCPU, kDLCUDAHost
+_UNSET = object()
+
+
+@dataclass(frozen=True)
+class _HostScalarDescriptor:
+    """Immutable graph-time declaration of an optional FP32 host scalar."""
+
+    role: str
+    uid: int | None
+    scalar_type: Any
+    default_value: float | None
+
+
+def _host_scalar_descriptor(role: str, tensor) -> _HostScalarDescriptor:
+    scalar_kind = getattr(tensor, "scalar_type", None)
+    embedded = getattr(tensor, "pass_by_value", None)
+    default_value = float(embedded) if embedded is not None else None
+    return _HostScalarDescriptor(
+        role=role,
+        uid=int(tensor.uid),
+        scalar_type=scalar_kind,
+        default_value=default_value,
+    )
+
+
+def _read_host_fp32_scalar(
+    variant_pack,
+    spec: _HostScalarDescriptor,
+    owner: str = "frost_conv",
+    *,
+    index: Any = _UNSET,
+) -> cutlass.Float32:
+    """Resolve and read an FP32 host scalar from a normalized VariantPack without copies or device sync."""
+    if spec.uid is None or spec.scalar_type == cudnn.scalar_type.COMPILE_TIME_CONST:
+        return cutlass.Float32(spec.default_value)
+
+    if index is _UNSET:
+        index = variant_pack.index_of_uid.get(spec.uid)
+    filled = index is not None and variant_pack.native.is_filled(index)
+    if not filled:
+        if spec.scalar_type == cudnn.scalar_type.RUNTIME_PARAM:
+            return cutlass.Float32(spec.default_value)
+        raise ValueError(f"{owner}: missing host FP32 scalar binding for {spec.role} (uid {spec.uid})")
+
+    ptr = int(variant_pack.native.pointer(index))
+    if not ptr:
+        raise ValueError(f"{owner}: {spec.role} must have a non-null host pointer")
+
+    kind, _ = variant_pack.observed_device(index)
+    if kind == -1:
+        try:
+            device = pointer_device(ptr)
+        except RuntimeError as exc:
+            raise ValueError(f"{owner}: {spec.role} host pointer could not be verified as host memory") from exc
+        if device >= 0:
+            raise ValueError(f"{owner}: {spec.role} must reside in host memory, not CUDA device {device}")
+    elif kind not in _HOST_DLPACK_DEVICES:
+        raise ValueError(f"{owner}: {spec.role} must reside in host memory")
+
+    observed = variant_pack.observed_bytes(index)
+    if 0 <= observed < 4:
+        raise ValueError(f"{owner}: {spec.role} requires at least 4 bytes of host storage; got {observed}")
+
+    dtype = variant_pack.native.dtype(index)
+    if dtype != (0, 0) and dtype != _FP32_DLPACK_DTYPE:
+        raise ValueError(f"{owner}: {spec.role} must have FP32 dtype; got DLPack dtype {dtype}")
+
+    return cutlass.Float32(ctypes.c_float.from_address(ptr).value)
 
 
 def _validate_knobs(owner: str, public: dict, defaults: dict, domains: dict) -> dict:

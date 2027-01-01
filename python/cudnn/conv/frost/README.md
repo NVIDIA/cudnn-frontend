@@ -18,6 +18,69 @@ rest of a partial final tile, and the compiled artifact reuses across aligned
 and partial-tile channel counts. BF16 C96 with K96 or K192 stays limited to
 its qualified causal geometry.
 
+## Dense forward scaling and residual fusion
+
+`frost_conv_fprop` recognizes optional FP32 accumulator scaling and residual
+addition on rank-5 dense convolutions, optionally followed by one supported
+unary epilogue:
+
+```text
+X ───┐
+     CONV_FPROP ── [MUL/SCALE alpha] ──┐
+W ───┘                                 │
+                                     [ADD] ── [UNARY] ── Y
+C ──────────────── [MUL/SCALE beta] ───┘
+```
+
+All six combinations (`conv`, `alpha * conv`, `conv + C`, `conv + beta * C`,
+`alpha * conv + C`, `alpha * conv + beta * C`) are admitted with either `mul`
+or `scale` and either binary operand order. Compilation specializes only on
+coefficient presence `(has_alpha, has_beta)` — four variants total — so
+`conv + C` (implicit `beta = 1.0`) shares the explicit-beta artifact, and
+changing scalar values, declaration types, or `C`/`Y` aliasing causes zero
+recompilation.
+
+- **FP32 host scalars (`alpha`, `beta`)**: Materialized, pass-by-value,
+  singleton rank 1–5 scalars with effective FP32 (`FLOAT`) descriptor dtype and
+  no ragged offset or reordering. Supported declaration forms are explicit
+  `tensor(..., is_pass_by_value=True)` (caller binding required),
+  `tensor_scalar(float_value, RUNTIME_PARAM)` (reads the normalized binding or
+  graph-owned default; an explicitly supplied empty buffer raises `ValueError`
+  instead of substituting the default), and
+  `tensor_scalar(float_value, COMPILE_TIME_CONST)` (uses the declared float
+  value and ignores caller overrides). When graph I/O is BF16/FP16/FP8, call
+  `.set_data_type(cudnn.data_type.FLOAT)` on `tensor_scalar`. Integer embedded
+  values and device-resident scalars decline.
+- **Layouts and precision**: `X`, `W`, `Y`, and residual `C` must be
+  materialized rank-5 compact channels-last device tensors with 16-byte address
+  and channel-row alignment and no ragged offsets or reordering. `C` must match
+  `Y`'s declared shape, dtype, and stride. Convolution, binary pointwise, and
+  unary epilogue compute and all virtual intermediates must be FP32.
+- **Zero-beta semantics**: When a residual is present, `beta * C` always loads
+  and multiplies `C`, including runtime `beta == 0.0`, preserving IEEE NaN
+  propagation (`0 * NaN` and `0 * Inf`) before the unary epilogue. When no
+  residual is present, the source-load path is compiled out and `Y`'s prior
+  contents are unread.
+- **Aliasing and overlap**: `C` and `Y` may use completely disjoint storage or
+  alias identically (same address, shape, dtype, and stride) via distinct graph
+  tensor descriptors. Partial overlap between `C` and `Y`, any overlap between
+  `Y` and `X`/`W`, and any overlap between used workspace and device operands
+  raise `ValueError` before launch. Read-only operands (`X`, `W`, `C`) may
+  share storage, and disjoint views of one allocation are allowed.
+- **CUDA Graph capture**: Host scalars are read directly from host memory at
+  enqueue/capture time with no device-to-host copies or synchronization and
+  passed by value into the kernel. Captured graphs keep the host scalar values
+  observed at capture time; eager execution reads updated host bindings on
+  every call.
+- **Architecture and unsupported variants**: Dense scaling and residual fusion
+  targets SM100 and SM103 with `nvidia-cutlass-dsl >= 4.9`. BF16 C96/K96 and
+  C96/K192 causal 3x3x3 convolutions remain SM100-only and permit scaling and
+  residual addition while continuing to decline unary epilogues. Block-scale
+  (NVFP4) convolutions, terminal block-scale quantization, activation before
+  residual addition, materialized or fanned-out intermediates, broadcast
+  residuals, and execute-time shape/stride overrides decline cleanly so cuDNN
+  remains eligible.
+
 ## Depthwise support
 
 `conv_depthwise` uses FP32 accumulation with FP16 or BF16 input, weight and

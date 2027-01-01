@@ -137,9 +137,7 @@ def _build_frost_kernel(
     flags = torch.empty((workspace_bytes // 4,), dtype=torch.int32, device="cuda") if workspace_bytes else None
 
     def run(a, b, c, stream):
-        if flags is not None:
-            return compiled(a, b, c, stream, *conv_params, flags)
-        return compiled(a, b, c, stream, *conv_params)
+        return compiled(a, b, c, stream, *conv_params, flags, None, None, None)
 
     return run
 

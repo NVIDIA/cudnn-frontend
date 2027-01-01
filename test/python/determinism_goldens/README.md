@@ -193,6 +193,20 @@ The 19 CPU cases cover both gate orders and ungated experts, the inverse permuta
 The existing W4A16 identity case has no committed record for runtime `7a2f74b324cc8da1`.
 It matched a separate recording made on the unmodified `ffa0c0279` base and the input and output hashes in `aa6120c0182e69f6`.
 
+### FROST dense forward convolution scaling and residual fusion (2026-12-29 PT)
+
+`conv/frost/test_frost_conv_fprop_determinism.py` pins `frost_conv_fprop` through the public `cudnn.pygraph` API for dense rank-5 forward convolution with optional FP32 host scaling (`alpha`, `beta`) and residual addition (`C`), covering both separate `C`/`Y` storage and exact in-place `C == Y` aliasing (restoring the original residual before each in-place invocation). Backward scaling integration (`conv_dgrad` / `conv_wgrad`) is outside this forward-only change.
+
+- `test_frost_fprop_scale_residual_replay` (10 L0 cases: BF16, FP16, FP32, FP8 E4M3, FP8 E5M2 × separate/in-place): eight replays with fresh allocations and concurrent GPU stream work (`determinism_utils.assert_replays`), separate FP64 reference validation, and unchanged-input byte checks.
+- `test_frost_fprop_scale_residual_batch_invariance` (10 L0 cases: same five dtypes × separate/in-place, 2-CTA persistent schedule across scheduling boundaries): raw-byte equality of a target sample across batch splitting (`batch=1`), removal (`[1, 3]`), reordering (`[3, 2, 1, 0]`), duplication (`[1, 1, 1, 1]`), and neighbor perturbation.
+- `test_frost_fprop_c96_scale_residual_determinism` (6 L0 cases: SM100 BF16 C96/K96 single-frame `D=1`, multi-frame four-output `D=5`, and C96/K192 `D=3` × separate/in-place): bitwise replay, batch split/reorder invariance, and FP64 reference validation.
+- `test_frost_fprop_scale_residual_graph_warm_refill` (1 L0 `gpu_exclusive` case): `warm_stress.assert_warm_stress` through the public graph API (`alpha * conv + beta * C`), exercising persistent 2-stage `sC_in` TMA refill alongside `conv/frost/test_frost_conv_fprop_release.py::test_frost_fprop_beta_source_warm_refill`.
+
+| GPU | Runtime | Command | Result |
+| --- | --- | --- | --- |
+| SM100 (cc 10.0, 148 SMs) | cuDNN frontend 1.36.0, cuDNN backend 9.26.0, PyTorch 2.15.0+cu132, CuTe DSL 4.9.0 (CUDA 13.4 compiler) | `CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens pytest -m L0 conv/frost/test_frost_conv_fprop_determinism.py -v -rs` | 27 passed, 0 failed, 0 skipped (warm stress: 0/3000 warm, 0/3000 poisoned, cluster-2 unsafe control 200/200) |
+| SM103 | Not available on this host | — | Unverified |
+
 ### SM100 / SM103 / SM107 paged D128 FP8 64-row body: persistent CTAs (2026-12-28 PT)
 
 When a plan's grid runs more than two waves of units of at most 16 KV tiles (`contract.persist_fields`), the paged D128
@@ -6119,6 +6133,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 
 | Suite | API | Forward results | Backward results |
 | --- | --- | --- | --- |
+| `conv/frost/test_frost_conv_fprop_determinism.py` | `graph.conv_fprop` with optional FP32 scaling (`alpha`, `beta`) and residual (`C`), pinned to `frost_conv_fprop` | Separate and exact-alias `Y` bytes across BF16, FP16, FP32, FP8 E4M3, FP8 E5M2, SM100 BF16 C96 schedules, batch split/remove/reorder/duplicate/neighbor checks, and source-stage warm refill | Outside this forward-only change |
 | `conv/cutedsl/test_conv3d_postops_determinism.py` | Conv3D raw, norm/SiLU, prepared norm/SiLU, residual/spatial pad, C12 causal input, standalone norm/SiLU preparation | Output, cache, residual, padding and exposed workspace bytes | Unsupported (inference only) |
 | `gemm/cutedsl/test_grouped_gemm_wgrad_empty.py` | `grouped_gemm_wgrad_wrapper_sm100`, cold-empty compilation | — | exact-zero overwrite and unchanged accumulated dW bytes; nonempty reuse, mixed empty experts and CUDA Graph replay |
 | `gemm/cutedsl/test_grouped_gemm_dglu_activation.py` | `grouped_gemm_dglu_wrapper_sm100` and `GroupedGemmDgluSm100`, `activation_tensor` with `dgeglu` and `dswiglu` | — | activation and D_row: replay under concurrent work, expert reorder, duplicate and neighbor isolation; dSwiGLU activation byte-equal to the BF16 GLU forward D; dprob numerical only |

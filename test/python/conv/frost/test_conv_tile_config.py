@@ -522,6 +522,10 @@ def _run_bf16_config(tile_config: ConvTileConfig) -> None:
         (cutlass.Int32(0),) * 3,
         (cutlass.Int32(1),) * 3,
         (cutlass.Int32(1),) * 3,
+        None,
+        None,
+        None,
+        None,
     )
     torch.cuda.synchronize()
 
