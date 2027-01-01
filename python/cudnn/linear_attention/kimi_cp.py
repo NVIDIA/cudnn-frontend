@@ -61,6 +61,19 @@ def _select_strategy(bounds, size):
     return "doc_boundary"
 
 
+def _prefer_short_chain(bounds, size):
+    """Limit neighbor propagation to short dependency chains at calibrated slab sizes."""
+    slab = bounds[-1] // size
+    # The collective grows with the group, while each hop serializes state transfer.
+    # Larger slabs leave less time for propagation behind the endpoint kernels.
+    # Use global offsets only: every rank must choose the same communication pattern.
+    limit = {(32, 8192): 4, (32, 16384): 2, (64, 4096): 10, (64, 8192): 10}.get((size, slab))
+    if limit is None:
+        return False
+    longest = max((stop - 1) // slab - start // slab for start, stop in zip(bounds, bounds[1:]))
+    return 0 < longest <= limit
+
+
 def _auto_boundary_split(bounds, size):
     """Choose a document grouping for adjacent-rank exchange from the packed offsets."""
     slab = bounds[-1] // size
@@ -141,12 +154,15 @@ class Plan:
 
     def strategy_for_heads(self, heads):
         """Communication route selected for this output head count."""
-        return "pieces" if self.piece_exchange is not None and self.boundary_for_heads(heads) is None else self.strategy
+        if self.boundary_for_heads(heads) is not None:
+            return "doc_boundary"
+        return "pieces" if self.piece_exchange is not None else self.strategy
 
     def close(self):
         """Drop private communication streams after the last backward."""
-        if self.doc_boundary is not None:
-            self.doc_boundary.links.clear()
+        for boundary in (self.doc_boundary, *self.boundaries_by_heads.values()):
+            if boundary is not None:
+                boundary.links.clear()
         self.graphs.clear()
         self.closed = True
 
@@ -249,6 +265,10 @@ def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split):
                 automatic = False
             elif slab >= 4096 or alternative == "baseline":
                 plan.compact_pieces = CrossingPieceExchange(bounds, size, rank, cu.device)
+                if _prefer_short_chain(bounds, size):
+                    from ._kimi_cp_boundary import BoundaryExchange
+
+                    plan.boundaries_by_heads[64] = BoundaryExchange(plan, cu.device, batched=True, middle_pieces=None)
             else:
                 plan.piece_exchange = PieceExchange(bounds, size, rank, 2, cu.device, partition=partition)
         else:
