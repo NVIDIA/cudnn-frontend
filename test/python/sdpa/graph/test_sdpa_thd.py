@@ -31,6 +31,17 @@ from test_utils import torch_fork_set_rng
 from enum import Enum, auto
 
 
+@pytest.fixture(autouse=True)
+def restore_handle_stream(cudnn_handle):
+    """Tests here bind the shared cuDNN handle to PyTorch's stream; give the handle its own stream back afterwards."""
+    if cudnn_handle is None:
+        yield
+        return
+    stream = cudnn.get_stream(cudnn_handle)
+    yield
+    cudnn.set_stream(handle=cudnn_handle, stream=stream)
+
+
 class UIDs(Enum):
     Q_UID = auto()
     K_UID = auto()
@@ -1601,6 +1612,115 @@ def test_sdpa_thd_bwd_q_stride_differs_from_dq(cudnn_handle, request):
     for name, got, ref in (("dQ", dq, q_ref.grad), ("dK", dk, k_ref.grad), ("dV", dv, v_ref.grad)):
         for i, (start, end) in enumerate(zip(docs, docs[1:])):
             torch.testing.assert_close(got[start:end].float(), ref[start:end], atol=5e-2, rtol=2e-2, msg=lambda m: f"{name} document {i}: {m}")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("declare_totals", [False, True], ids=["implicit-totals", "declared-totals"])
+@pytest.mark.parametrize(
+    "h_kv, kv_grad_layout",
+    [(1, "token-major"), (1, "head-major"), (1, "narrow-head-stride"), (2, "token-major"), (2, "head-major")],
+)
+def test_sdpa_thd_bwd_gqa_grad_layouts(cudnn_handle, h_kv, kv_grad_layout, declare_totals):
+    """THD GQA / MQA backward with dK and dV packed as [tokens, h_kv, d] or [h_kv, tokens, d], on the backend's engine.
+
+    With the heads outermost and max_total_seq_len_kv declared, the per-query-head dK / dV buffer had overlapping heads.
+    So did a single KV head whose (unused) head stride is narrower than a row.
+    """
+    heads_outermost = kv_grad_layout == "head-major"
+    if cudnn.backend_version() < 91000:
+        pytest.skip("THD layout requires cuDNN 9.10.0 or higher")
+
+    h, d, docs = 8, 64, [0, 97, 160, 256]
+    t, b = docs[-1], len(docs) - 1
+    s = max(end - start for start, end in zip(docs, docs[1:]))
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    q, d_o = (torch.randn(t, h, d, device="cuda", dtype=torch.bfloat16, generator=gen) for _ in range(2))
+    k, v = (torch.randn(t, h_kv, d, device="cuda", dtype=torch.bfloat16, generator=gen) for _ in range(2))
+    cu_seq = torch.tensor(docs, dtype=torch.int32, device="cuda")
+
+    q_ref, k_ref, v_ref = (x.float().requires_grad_() for x in (q, k, v))
+    outs, lses = [], []
+    for start, end in zip(docs, docs[1:]):
+        qd, kd, vd = (x[start:end].transpose(0, 1) for x in (q_ref, k_ref, v_ref))
+        kd, vd = (x.repeat_interleave(h // h_kv, 0) for x in (kd, vd))
+        scores = (qd @ kd.transpose(1, 2)) * d**-0.5
+        lses.append(torch.logsumexp(scores, -1).transpose(0, 1))
+        outs.append((torch.softmax(scores, -1) @ vd).transpose(0, 1))
+    o_ref = torch.cat(outs)
+    o_ref.backward(d_o.float())
+    o = o_ref.detach().to(torch.bfloat16).contiguous()
+    stats = torch.cat(lses).detach().reshape(t, h, 1).contiguous()
+
+    graph = cudnn.pygraph(
+        io_data_type=cudnn.data_type.BFLOAT16,
+        intermediate_data_type=cudnn.data_type.FLOAT,
+        compute_data_type=cudnn.data_type.FLOAT,
+        handle=cudnn_handle,
+    )
+    seq = graph.tensor(name="seq_len", dim=[b, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32)
+    pack = {seq: cu_seq.diff().reshape(b, 1, 1, 1).contiguous()}
+
+    def ragged(name, data, token_axis=0, tensor=None, head_stride=None):
+        offsets = graph.tensor(name=name + "_offsets", dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32)
+        pack[offsets] = (cu_seq * data.stride(token_axis)).to(torch.int32).contiguous()
+        head_axis = 1 - token_axis
+        dim = [b, data.size(head_axis), s, data.size(2)]
+        stride = [data.numel(), head_stride or data.stride(head_axis), data.stride(token_axis), 1]
+        data_type = cudnn.data_type.FLOAT if data.dtype == torch.float32 else cudnn.data_type.BFLOAT16
+        if tensor is None:
+            tensor = graph.tensor(name=name, dim=dim, stride=stride, data_type=data_type)
+        else:
+            tensor.set_name(name).set_dim(dim).set_stride(stride).set_data_type(data_type)
+        tensor.set_ragged_offset(offsets)
+        pack[tensor] = data
+        return tensor
+
+    Q, K, V, O, dO, Stats = (ragged(n, x) for n, x in zip(("Q", "K", "V", "O", "dO", "Stats"), (q, k, v, o, d_o, stats)))
+    outputs = graph.sdpa_backward(
+        name="sdpa_thd_bwd",
+        q=Q,
+        k=K,
+        v=V,
+        o=O,
+        dO=dO,
+        stats=Stats,
+        attn_scale=d**-0.5,
+        use_padding_mask=True,
+        seq_len_q=seq,
+        seq_len_kv=seq,
+        max_total_seq_len_q=t if declare_totals else None,
+        max_total_seq_len_kv=t if declare_totals else None,
+    )
+    kv_shape = (h_kv, t, d) if heads_outermost else (t, h_kv, d)
+    dq, dk, dv = (torch.full(shape, float("nan"), device="cuda", dtype=torch.bfloat16) for shape in ((t, h, d), kv_shape, kv_shape))
+    for name, tensor, data in zip(("dQ", "dK", "dV"), outputs, (dq, dk, dv)):
+        is_kv = name != "dQ"
+        head_stride = d // 8 if is_kv and kv_grad_layout == "narrow-head-stride" else None
+        ragged(name, data, int(heads_outermost and is_kv), tensor, head_stride).set_output(True)
+
+    try:
+        graph.validate()
+        graph.build_operation_graph()
+        graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        plans = [graph.get_plan_name_at_index(i) for i in range(graph.get_execution_plan_count())]
+        backend_plan = next((i for i, plan in enumerate(plans) if plan.startswith("eng")), None)
+        if backend_plan is None:
+            pytest.skip("the backend offers no plan for this graph")
+        graph.select_plan(backend_plan)
+        graph.check_support()
+        graph.build_plans()
+    except cudnn.cudnnGraphNotSupportedError as e:
+        pytest.skip(f"backward not supported here: {e}")
+
+    workspace = torch.empty(max(int(graph.get_workspace_size()), 1), dtype=torch.uint8, device="cuda")
+    cudnn.set_stream(handle=cudnn_handle, stream=torch.cuda.current_stream().cuda_stream)
+    graph.execute(pack, workspace, handle=cudnn_handle)
+    torch.cuda.synchronize()
+
+    if heads_outermost:
+        dk, dv = dk.transpose(0, 1), dv.transpose(0, 1)
+    for name, got, ref in (("dQ", dq, q_ref.grad), ("dK", dk, k_ref.grad), ("dV", dv, v_ref.grad)):
+        torch.testing.assert_close(got.float(), ref, atol=5e-2, rtol=2e-2, msg=lambda m: f"{name}: {m}")
 
 
 if __name__ == "__main__":
