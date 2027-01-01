@@ -158,9 +158,14 @@ def test_frost_row_gather_declines_unsupported(case, reason):
         _lowered_graph(g)
 
 
-def _row_pitch_graph(*, a_pitch, b_pitch, rows=128, k=128, n=128):
+def _row_pitch_graph(*, a_pitch, b_pitch, rows=128, k=128, n=128, **graph_kwargs):
     """``matmul(gather(source, indices), weight)`` with padded row pitches."""
-    graph = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    graph = cudnn.pygraph(
+        io_data_type=cudnn.data_type.BFLOAT16,
+        intermediate_data_type=cudnn.data_type.FLOAT,
+        compute_data_type=cudnn.data_type.FLOAT,
+        **graph_kwargs,
+    )
     source = graph.tensor(dim=[rows, k], stride=[a_pitch, 1], data_type=cudnn.data_type.BFLOAT16, name="source")
     indices = graph.tensor(dim=[rows], stride=[1], data_type=cudnn.data_type.INT32, name="indices")
     weight = graph.tensor(dim=[k, n], stride=[b_pitch, 1], data_type=cudnn.data_type.BFLOAT16, name="weight")
@@ -172,47 +177,81 @@ def _row_pitch_graph(*, a_pitch, b_pitch, rows=128, k=128, n=128):
 
 
 @pytest.mark.parametrize(
-    "a_pitch,b_pitch,fused",
-    [(136, 128, True), (129, 128, False), (136, 129, False)],
+    "a_pitch,b_pitch,routes",
+    [(136, 128, [0, 1]), (129, 128, [1]), (136, 144, [0, 1]), (136, 129, None)],
 )
-def test_frost_fused_gather_requires_16b_operand_pitches(a_pitch, b_pitch, fused):
-    """A pitch the grouped template cannot bind declines before plan building."""
+def test_frost_gather_route_operand_stride_contract(a_pitch, b_pitch, routes):
+    """Every offered route can bind its projected operand pitches; otherwise preparation declines."""
     from cudnn.gemm.frost.gather_execution import available_routes
 
     graph, *_ = _row_pitch_graph(a_pitch=a_pitch, b_pitch=b_pitch)
-    routes = available_routes(graph)
-    if fused:
-        assert [len(route.gathers) for route in routes] == [0, 1]
-        assert routes[0].chain.has_moe
-        from cudnn.gemm.frost.gather_execution import _fused_operand_pitch_reject
-        from cudnn.gemm.frost.grouped_lowering import lower_gather_state
-        from cudnn.gemm.frost.graph_analyzer import _state_from_graph
+    if routes is None:
+        with pytest.raises(NotImplementedError, match=r"B operand\[0\] K stride 129"):
+            available_routes(graph)
+        return
+    found = available_routes(graph)
+    assert [len(route.gathers) for route in found] == routes
+    if 0 in routes:
+        assert found[0].chain.has_moe
+    if 1 in routes:
+        materialized = found[-1]
+        assert materialized.chain is not None and not materialized.chain.has_moe
 
-        chain, binding = lower_gather_state(_state_from_graph(graph))
-        assert _fused_operand_pitch_reject(chain, binding) is None
+
+def test_frost_gather_row_major_b_pitch_matches_template_contract():
+    """The extra B-stride divisibility comes from the template's ``sym_n``, not the 16-byte rule alone."""
+    from cudnn.gemm.frost import arch_family
+    from cudnn.gemm.frost.gather_execution import available_routes
+
+    graph, *_ = _row_pitch_graph(a_pitch=136, b_pitch=136)
+    if arch_family.active_family() == "sm100":
+        with pytest.raises(NotImplementedError, match=r"B operand\[0\] K stride 136 must be a multiple of 16 elements"):
+            available_routes(graph)
     else:
-        assert [len(route.gathers) for route in routes] == [1]
-        assert routes[0].chain is not None and not routes[0].chain.has_moe
-        from cudnn.gemm.frost.gather_execution import _fused_operand_pitch_reject
-        from cudnn.gemm.frost.grouped_lowering import lower_gather_state
-        from cudnn.gemm.frost.graph_analyzer import _state_from_graph
+        assert [len(route.gathers) for route in available_routes(graph)] == [0, 1]
 
-        chain, binding = lower_gather_state(_state_from_graph(graph))
-        reason = _fused_operand_pitch_reject(chain, binding)
-        assert reason is not None and "16-byte aligned" in reason
+
+@pytest.mark.parametrize("flag", ["is_dynamic_shape_enabled", "is_override_shape_enabled"])
+@pytest.mark.parametrize("a_pitch,b_pitch", [(129, 128), (136, 129)])
+def test_frost_gather_dynamic_or_override_rejects_unaligned_pitches(flag, a_pitch, b_pitch):
+    """Dynamic and override graphs have no materialized route, so an unaligned declaration declines at preparation."""
+    from cudnn.gemm.frost.gather_execution import available_routes
+
+    graph, *_ = _row_pitch_graph(a_pitch=a_pitch, b_pitch=b_pitch, **{flag: True})
+    with pytest.raises(NotImplementedError, match="stride"):
+        available_routes(graph)
+
+
+@pytest.mark.parametrize("flag", ["is_dynamic_shape_enabled", "is_override_shape_enabled"])
+def test_frost_gather_dynamic_or_override_keeps_aligned_fused_route(flag):
+    from cudnn.gemm.frost.gather_execution import available_routes
+
+    graph, *_ = _row_pitch_graph(a_pitch=136, b_pitch=128, **{flag: True})
+    routes = available_routes(graph)
+    assert [len(route.gathers) for route in routes] == [0]
+    assert routes[0].chain.has_moe
 
 
 @pytest.mark.parametrize(
-    "a_pitch,b_pitch",
-    [(136, 128), (129, 128), (136, 129)],
+    "a_pitch,b_pitch,outcome",
+    [(136, 128, "run"), (129, 128, "run"), (136, 144, "run"), (136, 129, "reject"), (136, 136, "family")],
 )
-def test_frost_gather_public_graph_handles_operand_pitches(a_pitch, b_pitch):
-    """The public graph runs padded pitches through the materialized fallback."""
+def test_frost_gather_public_graph_handles_operand_pitches(a_pitch, b_pitch, outcome):
+    """The public graph serves supported pitches natively and declines unsupported ones before execution."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (10, 12):
         pytest.skip("FROST GEMM requires Blackwell")
+    if outcome == "family":
+        from cudnn.gemm.frost import arch_family
+
+        outcome = "reject" if arch_family.active_family() == "sm100" else "run"
     graph, source, indices, weight, out = _row_pitch_graph(a_pitch=a_pitch, b_pitch=b_pitch)
     graph.validate()
     graph.create_execution_plans([cudnn.heur_mode.A])
+    if outcome == "reject":
+        with pytest.raises((NotImplementedError, cudnn.cudnnGraphNotSupportedError)):
+            graph.check_support()
+            graph.build_plans()
+        return
     graph.check_support()
     graph.build_plans()
     src = torch.empty_strided(source.dim, source.stride, device="cuda", dtype=torch.bfloat16).normal_()
@@ -232,6 +271,27 @@ def test_frost_gather_public_graph_handles_operand_pitches(a_pitch, b_pitch):
         torch.testing.assert_close(y, expected, rtol=2e-2, atol=2e-2)
     finally:
         cudnn.destroy_handle(handle)
+
+
+@pytest.mark.no_workspace_shim
+@pytest.mark.parametrize("port", ["source", "weight"])
+def test_frost_fused_gather_runtime_stride_change_rejected(port):
+    """An execute-time stride override reaches the binder with live strides; reject before launch."""
+    if not torch.cuda.is_available():
+        pytest.skip("runtime binding requires CUDA")
+    from cudnn.gemm.frost import compiler
+    from cudnn.gemm.frost.graph_analyzer import _state_from_graph
+    from cudnn.gemm.frost.grouped_lowering import lower_gather_state
+
+    graph, source, indices, weight, out = _row_pitch_graph(a_pitch=128, b_pitch=128)
+    chain, binding = lower_gather_state(_state_from_graph(graph))
+    compiled = SimpleNamespace(chain=chain, binding=binding, _compiler=compiler, device=torch.cuda.current_device())
+    src = torch.empty_strided((128, 128), (129 if port == "source" else 128, 1), device="cuda", dtype=torch.bfloat16)
+    ids = torch.arange(128, device="cuda", dtype=torch.int32)
+    w = torch.empty_strided((128, 128), (129 if port == "weight" else 128, 1), device="cuda", dtype=torch.bfloat16)
+    y = torch.empty((128, 128), device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match=r"can not bind|must be a multiple"):
+        compiler._resolve_moe_variant_pack(compiled, {source: src, indices: ids, weight: w, out: y})
 
 
 @pytest.mark.parametrize("pipeline", ["sm100", "sm120"])
@@ -923,7 +983,11 @@ def test_frost_index_map_composition_and_lowering(indirect):
         IndexMap((2,), (1,), (IndexExpr.coordinate(0),))
 
 
-def _materialization_graph(axis=0, *, side="a", observed=False, index_dtype=cudnn.data_type.INT64, rows=37, source_view=False):
+def _materialization_graph(axis=0, *, side="a", observed=False, index_dtype=cudnn.data_type.INT64, rows=None, source_view=False):
+    if rows is None:
+        # A K-major weight read by the dense B-side GEMM requires an 8-element
+        # multiple M stride; 37 is deliberately unaligned for the A-side row pitch.
+        rows = 32 if (side == "b" or axis == 1) else 37
     graph = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     shape = (71, 128) if axis == 0 else (128, 71)
     source = graph.tensor(dim=list(shape), stride=_stride(shape), data_type=cudnn.data_type.BFLOAT16, name="source")
@@ -963,6 +1027,16 @@ def test_frost_materialization_is_an_independent_route(axis, side, observed):
     assert route.binding.outputs == [result]
     assert before == [(tuple(t.dim), tuple(t.stride), t.is_virtual) for node in graph.nodes for t in node.outputs.values()]
     assert [node.node_type for node in graph.nodes] == [NodeType.GATHER, NodeType.MATMUL]
+
+
+@pytest.mark.parametrize("axis,side", [(1, "a"), (0, "b")])
+def test_frost_materialized_gather_declines_unaligned_dense_operand(axis, side):
+    """If the dense GEMM cannot bind the projected layout, preparation declines before any route is offered."""
+    from cudnn.gemm.frost.gather_execution import available_routes
+
+    graph, *_ = _materialization_graph(axis=axis, side=side, rows=37)
+    with pytest.raises(NotImplementedError, match="stride 37"):
+        available_routes(graph)
 
 
 @pytest.mark.parametrize("axis", [0, 1, 2, -1])
@@ -1125,7 +1199,7 @@ def test_frost_materialized_gather_gemm_transport_on_hopper(observed, padded, so
 
     graph, source, indices, weight, selected, output = _materialization_graph(observed=observed, source_view=source_view, side=side)
     if padded:
-        selected.set_stride([selected.dim[-1] + 8, 1])
+        selected.set_stride([selected.dim[-1] + 16, 1])
     route = available_routes(graph)[0]
     calls = []
     gemm_workspace_bytes = 128
@@ -1170,7 +1244,7 @@ def test_frost_materialized_gather_gemm_transport_on_hopper(observed, padded, so
     gemm = GemmSpy()
     plan = MaterializedGatherPlan(route, gemm)
     src = torch.randn(source.dim, device="cuda", dtype=torch.bfloat16)
-    ids = torch.arange(37, device="cuda", dtype=torch.int64)
+    ids = torch.arange(indices.dim[0], device="cuda", dtype=torch.int64)
     ids[0], ids[-1] = -1, 1 << 40
     weights = torch.randn(weight.dim, device="cuda", dtype=torch.bfloat16)
     out = torch.full(output.dim, float("nan"), device="cuda", dtype=torch.bfloat16)

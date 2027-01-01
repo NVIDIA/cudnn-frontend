@@ -75,22 +75,25 @@ def execution_routes(graph):
         chain, binding = _analyze_state(state)
         yield ExecutionRoute(chain, binding)
         return
+    fused_decline = None
     try:
         from .grouped_lowering import lower_gather_state
 
         chain, binding = lower_gather_state(state)
-        if _graph_shapes_fixed(graph):
-            reason = _fused_operand_pitch_reject(chain, binding)
-            if reason is not None:
-                raise NotImplementedError(reason)
-    except (NotImplementedError, ValueError):
+        reason = _binding_operand_stride_reject(chain, binding)
+        if reason is not None:
+            raise NotImplementedError(reason)
+    except (NotImplementedError, ValueError) as exc:
         # Storage projections can decline a mathematically valid gather. The
         # unmodified snapshot below remains available to the materializer.
-        pass
+        fused_decline = str(exc)
     else:
         yield ExecutionRoute(chain, binding)
     if not _graph_shapes_fixed(graph):
-        raise NotImplementedError("materialized gather currently requires fixed graph shapes; dynamic/override graphs need a workspace shape contract")
+        detail = f"; fused route declined: {fused_decline}" if fused_decline else ""
+        raise NotImplementedError(
+            f"materialized gather currently requires fixed graph shapes; dynamic/override graphs need a workspace shape contract{detail}"
+        )
     meta = {tid: replace(m) for tid, m in state["tensor_meta"].items()}
     producers = {op.output: op for op in state["ops"]}
 
@@ -148,6 +151,9 @@ def execution_routes(graph):
             raise NotImplementedError("materialized gather currently composes with dense GEMM plans, not grouped routing")
         if any(meta[id(t)].dtype not in _BUFFER_DTYPES for t in binding.bound_tensors()):
             raise NotImplementedError("materialized gather GEMM binding currently supports FP16/BF16/FP32/INT32/INT64 buffers only")
+        reason = _binding_operand_stride_reject(chain, binding)
+        if reason is not None:
+            raise NotImplementedError(reason)
     else:
         if not any(stage.observable for stage in stages):
             raise NotImplementedError("materialized gather graph has no observable output")
@@ -155,54 +161,66 @@ def execution_routes(graph):
     yield ExecutionRoute(chain, binding, tuple(stages))
 
 
-def _fused_operand_pitch_reject(chain, binding) -> str | None:
-    """Reject a fused gather route whose projected operand pitch the template cannot bind.
+def _binding_operand_stride_reject(chain, binding) -> str | None:
+    """Reject a route whose declared/projected operand strides the template cannot bind.
 
-    The grouped gather templates declare every non-unit operand stride as a
-    16-byte multiple (``_sym_operand_strides`` in the SM100/SM120 templates).
-    A pitch that breaks this rule passes graph validation and plan building,
-    then fails inside the TVM FFI call on a ``problem_size`` field. Check the
-    projected declared layouts during preparation so the fused route declines
-    and the materialized route can serve the graph.
+    Both the grouped gather templates and the dense templates derive operand
+    stride divisibility from the epilogue vector width and from the 16-byte
+    ``problem_size`` stride contract.  A layout that breaks either contract
+    passes graph validation and plan building, then fails inside the TVM FFI
+    call on a ``problem_size`` or tensor-stride field.  Validate the projected
+    declared layouts during preparation so the route declines before it is
+    offered; dynamic/override graphs have no materialized fallback, so their
+    declared layout must be valid too.
     """
     from .fusion_ir import MoeSwapAbSpec
+    from .layouts import fold_batch_layout
+    from .operand_contracts import kernel_operand_stride_reject, template_stride_contract
 
-    if isinstance(chain.moe, MoeSwapAbSpec):
+    if chain is None or isinstance(chain.moe, MoeSwapAbSpec):
         return None
+    contract = template_stride_contract(chain)
+    if contract is None:
+        return None
+    ab_stride_elems, out_vec_elems = contract
     views = {id(t): view for t, view in binding.operand_views}
+    matrix_batches = {id(t): prefix for t, prefix in binding.matrix_batches}
 
     def projected(tensor, transposed):
+        dim = tuple(int(d) for d in tensor.get_dim())
+        stride = tuple(int(s) for s in tensor.get_stride())
         view = views.get(id(tensor))
         if view is not None:
-            dim, stride = view.target_shape, view.target_stride
-        else:
-            dim = tuple(int(d) for d in tensor.get_dim())
-            stride = tuple(int(s) for s in tensor.get_stride())
+            dim, stride = view.layout(dim, stride)
+        if id(tensor) in matrix_batches:
+            dim, stride = fold_batch_layout(dim, stride)
         if transposed and len(dim) >= 2:
             dim = (*dim[:-2], dim[-1], dim[-2])
             stride = (*stride[:-2], stride[-1], stride[-2])
         return dim, stride
 
-    # Kernel order is (M|N, K, L): the token projection is [1, rows, K] and the
-    # weight projection is [E, K, N], then both are permuted for the launch.
     roles = (
-        ("A", binding.a_operands, binding.a_transposed, chain.matmul.a_major, chain.matmul.a_dtype, (1, 2, 0)),
-        ("B", binding.b_operands, binding.b_transposed, chain.matmul.b_major, chain.matmul.b_dtype, (2, 1, 0)),
+        ("A", binding.a_operands, binding.a_transposed, False, chain.matmul.a_major),
+        ("B", binding.b_operands, binding.b_transposed, True, chain.matmul.b_major),
     )
-    for role, tensors, flags, major, dtype, order in roles:
-        unit = 0 if major in ("m", "n") else 1
+    for role, tensors, flags, is_b, major in roles:
         for i, tensor in enumerate(tensors):
             dim, stride = projected(tensor, bool(flags and flags[i]))
             if len(stride) != 3:
-                return f"fused indirect row loader requires rank-3 {role} operand[{i}], got dim={dim}"
-            kernel_stride = tuple(stride[axis] for axis in order)
-            for mode, value in enumerate(kernel_stride):
-                if mode != unit and (value * DTYPE_BYTES[dtype]) % 16:
-                    name = ("M" if role == "A" else "N") if mode == 0 else ("K" if mode == 1 else "L")
-                    return (
-                        f"fused indirect row loader cannot bind {role} operand[{i}] {name} stride {value}: "
-                        f"the {dtype} template requires non-unit operand strides to be 16-byte aligned"
-                    )
+                return f"gather route requires a rank-3 {role} operand[{i}], got dim={dim}"
+            # Kernel order is (M|N, K, L): A's normalized view is [L, M, K],
+            # B's is [L, K, N].
+            kernel_stride = (stride[2], stride[1], stride[0]) if is_b else (stride[1], stride[2], stride[0])
+            reason = kernel_operand_stride_reject(
+                f"{role} operand[{i}]",
+                is_b=is_b,
+                major=major,
+                strides=kernel_stride,
+                ab_stride_elems=ab_stride_elems,
+                out_vec_elems=out_vec_elems,
+            )
+            if reason is not None:
+                return f"gather route cannot bind {reason}"
     return None
 
 
@@ -347,6 +365,9 @@ class MaterializedGatherPlan(SequentialPlan):
                 validate = getattr(gemm, "validate_operands", None)
                 if validate is not None:
                     validate(list(gemm_values.values()))
+                validate_strides = getattr(gemm, "validate_operand_strides", None)
+                if validate_strides is not None:
+                    validate_strides(list(gemm_values.values()))
                 return partial(gemm, gemm_values, workspace=scratch, stream=stream)
 
             output_keys = tuple(route.binding.outputs)

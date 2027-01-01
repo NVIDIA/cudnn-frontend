@@ -821,6 +821,32 @@ def _resolve_moe_variant_pack(compiled, variant_pack: dict):
     sfa = [pull(t, "token SF") for t in b.sfa_operands]
     sfb = [_kernel_order(pull(t, "weight SF"), t, memo) for t in b.sfb_operands]
     _check_moe_operand_shapes(compiled.chain, a_bufs, b_bufs)
+    if compiled.chain.moe is not None and compiled.chain.moe.mode == "gather" and compiled.chain.source_access is not None:
+        from .operand_contracts import kernel_operand_stride_reject, template_stride_contract
+
+        config = getattr(compiled, "config", None)
+        vec_bytes = compiled._compiler._epi_vec_bytes(compiled.chain, config) if config is not None else None
+        contract = template_stride_contract(compiled.chain, vec_bytes_epi=vec_bytes)
+        if contract is not None:
+            ab_stride_elems, out_vec_elems = contract
+            mm = compiled.chain.matmul
+            for role, bufs, is_b, major in (("A", a_bufs, False, mm.a_major), ("B", b_bufs, True, mm.b_major)):
+                for i, buf in enumerate(bufs):
+                    st = tuple(int(s) for s in buf.stride())
+                    if len(st) != 3:
+                        raise ValueError(f"row gather {role} operand[{i}] must be rank-3 at launch, got shape={tuple(buf.shape)}")
+                    # Both normalized buffers are [L, M|N, K]; the kernel reads (M|N, K, L).
+                    kernel_stride = (st[1], st[2], st[0])
+                    reason = kernel_operand_stride_reject(
+                        f"{role} operand[{i}]",
+                        is_b=is_b,
+                        major=major,
+                        strides=kernel_stride,
+                        ab_stride_elems=ab_stride_elems,
+                        out_vec_elems=out_vec_elems,
+                    )
+                    if reason is not None:
+                        raise ValueError(f"fused indirect row loader cannot bind {reason}")
     if views:
         # Gather inputs remain live throughout the tiled GEMM; output aliasing
         # cannot be made safe by the order of graph nodes.
@@ -1370,6 +1396,37 @@ class _CompiledFusedGemm(_CompiledRuntime, Generic[_ConfigT, _BindingT]):
         self._check_quant_scale_blobs([operands[o.index] for o in recipe.outputs])
         if self._validate_aux_layout:
             backend._check_aux_layout(recipe, operands, int(mnk[0]), int(mnk[1]), self.config.swap_ab)
+
+    def validate_operand_strides(self, operands, graph_order=None):
+        """Validate live operand strides against the selected template's stride contract."""
+        backend = self._compiler
+        recipe = self.recipe
+        if recipe is None:
+            return
+        from .operand_contracts import kernel_operand_stride_reject, template_stride_contract
+        from .recipe import AX_BATCH, AX_K
+
+        vec_bytes = backend._epi_vec_bytes(self.chain, self.config)
+        contract = template_stride_contract(self.chain, vec_bytes_epi=vec_bytes)
+        if contract is None:
+            return
+        ab_stride_elems, out_vec_elems = contract
+        operands = recipe.operand_views(operands)
+        _, axes = recipe.problem(operands, graph_order)
+        for op, ax in zip(recipe.inputs, axes):
+            value = operands[op.index]
+            st = tuple(int(s) for s in value.stride())
+            kernel_stride = (st[ax[AX_MN]], st[ax[AX_K]], st[ax[AX_BATCH]])
+            reason = kernel_operand_stride_reject(
+                op.role,
+                is_b=op.is_b,
+                major=op.major,
+                strides=kernel_stride,
+                ab_stride_elems=ab_stride_elems,
+                out_vec_elems=out_vec_elems,
+            )
+            if reason is not None:
+                raise ValueError(f"runtime operand strides do not match the compiled template: {reason}")
 
     def explain(self, operands, graph_order=None):
         """Say what is wrong with a call the launch path refused, and raise."""
