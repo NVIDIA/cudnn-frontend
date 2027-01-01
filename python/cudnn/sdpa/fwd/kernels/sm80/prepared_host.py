@@ -19,18 +19,19 @@ from cudnn.sdpa.fwd.kernels.sm100.split_combine import (
     DECODE_GRID_OFF,
     DECODE_GRID_ON,
     DECODE_SPLITS_PER_CHAIN,
+    LOG_SUM_STATS_PLANES,
 )
 
 # Past this many lean blocks (B x H x ceil(S_q / 4)) the chain walk outruns the decode-grid kernel on A100.
 SM80_DECODE_GRID_MAX_LEAN_BLOCKS = 64
 
 
-def combine_form(b: int, h: int, s_q: int, d_v: int, splits: int, has_sink: bool) -> int:
+def combine_form(b: int, h: int, s_q: int, d_v: int, splits: int, has_sink: bool, has_bias: bool = False) -> int:
     """The split combine form of an SM80 plan, fixed at trace time.  Up to DECODE_SPLITS_PER_CHAIN splits the module's own
     forms are kept.  Past it a sink-free launch takes the decode-grid kernel on a small grid and the chain walk on a larger
     one.  The two are bitwise equal at every split count, so the batch size may pick between them without changing a row's
-    bytes."""
-    if splits <= DECODE_SPLITS_PER_CHAIN or has_sink or d_v % 4:
+    bytes.  Both read one LSE per split; a bias plan's two-plane Stats slab keeps the module's own forms."""
+    if splits <= DECODE_SPLITS_PER_CHAIN or has_sink or has_bias or d_v % 4:
         return DECODE_GRID_OFF
     return DECODE_GRID_ON if lean_grid_blocks(b, h, s_q) <= SM80_DECODE_GRID_MAX_LEAN_BLOCKS else DECODE_GRID_CHAIN_WALK
 
@@ -45,6 +46,16 @@ def _view(ptr: Optional[cute.Pointer], geometry: cutlass.Constexpr):
 
 
 @cute.jit
+def _bias_view(ptr: Optional[cute.Pointer], geometry: cutlass.Constexpr):
+    if cutlass.const_expr(ptr is None):
+        return None
+    shape, strides = geometry
+    # The kernels address the bias with their own Int64 products, so its strides stay compile-time constants (a
+    # dynamic stride is a launch value held in registers through the main loop). Strides past Int32 stay Int64 values.
+    return cute.make_tensor(ptr, cute.make_layout(shape, stride=tuple(st if st < 2**31 else cutlass.Int64(st) for st in strides)))
+
+
+@cute.jit
 def _host(
     q: cute.Pointer,
     k: cute.Pointer,
@@ -56,7 +67,7 @@ def _host(
     sink: Optional[cute.Pointer],
     bias: Optional[cute.Pointer],
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
     dtype: cutlass.Constexpr,
@@ -86,6 +97,8 @@ def _host(
         partial_o = _view(cute.recast_ptr(workspace, dtype=dtype), ((params.split_kv * b, sq, h, dv), (sq * h * dv, h * dv, dv, 1)))
         partial_stats = _view(cute.recast_ptr(workspace + stats_offset, dtype=cutlass.Float32), ((params.split_kv * b, h, sq), (h * sq, sq, 1)))
         o_view, stats_view = partial_o, partial_stats
+        # A bias split writes ln(sum) one plane past its row maximum; the kernel addresses that plane from the first.
+        stats_planes = LOG_SUM_STATS_PLANES if params.has_bias else 1
         scale_word = None
         if cutlass.const_expr(o_scale is not None):
             # The word after the partial stats: the kernel stores descale_v there and the combine scales the FP32 sum by it.
@@ -100,7 +113,7 @@ def _host(
         _view(seq_kv, geometry[5]),
         _view(seq_q, geometry[6]),
         _view(sink, geometry[7]),
-        _view(bias, geometry[8]),
+        _bias_view(bias, geometry[8]),
         None,
         None,
         None,
@@ -130,7 +143,7 @@ def _host(
         cutlass.Int32(skv),
         cutlass.Int32(d),
         cutlass.Int32(right_bound),
-        inv_scale,
+        scale_natural,
         cutlass.Int32(0),
         cutlass.Int32(1),
         stream,
@@ -145,7 +158,11 @@ def _host(
         if cutlass.const_expr(params.has_sink and params.cu_seq_q_lens):
             # The shared reduction already accepts adjacent prefix pairs.
             combine_q_lens = cute.make_tensor(seq_q, cute.make_layout((b, 2), stride=(1, 1)))
-        decode_grid = combine_form(b, h, sq, dv, params.split_kv, params.has_sink)
+        decode_grid = combine_form(b, h, sq, dv, params.split_kv, params.has_sink, params.has_bias)
+        if cutlass.const_expr(params.has_bias):
+            partial_stats = _view(
+                cute.recast_ptr(workspace + stats_offset, dtype=cutlass.Float32), ((stats_planes * params.split_kv * b, h, sq), (h * sq, sq, 1))
+            )
         _launch_combine(
             partial_o,
             partial_stats,
@@ -166,6 +183,7 @@ def _host(
             stream,
             _view(sink, geometry[7]),
             combine_q_lens,
+            lse_planes=stats_planes,
         )
 
 
@@ -181,7 +199,7 @@ def host(
     sink: Optional[cute.Pointer],
     bias: Optional[cute.Pointer],
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
     dtype: cutlass.Constexpr,
@@ -189,7 +207,7 @@ def host(
     right_bound: cutlass.Constexpr[int],
     stream: driver.CUstream,
 ):
-    _host(q, k, v, o, stats, seq_kv, seq_q, sink, bias, scale_log2, inv_scale, module, geometry, dtype, swa_window, right_bound, stream)
+    _host(q, k, v, o, stats, seq_kv, seq_q, sink, bias, scale_log2, scale_natural, module, geometry, dtype, swa_window, right_bound, stream)
 
 
 @cute.jit
@@ -204,7 +222,7 @@ def split_host(
     sink: Optional[cute.Pointer],
     bias: Optional[cute.Pointer],
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
     dtype: cutlass.Constexpr,
@@ -213,7 +231,9 @@ def split_host(
     stream: driver.CUstream,
     workspace: Optional[cute.Pointer] = None,
 ):
-    _host(q, k, v, o, stats, seq_kv, seq_q, sink, bias, scale_log2, inv_scale, module, geometry, dtype, swa_window, right_bound, stream, workspace=workspace)
+    _host(
+        q, k, v, o, stats, seq_kv, seq_q, sink, bias, scale_log2, scale_natural, module, geometry, dtype, swa_window, right_bound, stream, workspace=workspace
+    )
 
 
 @cute.jit
@@ -230,7 +250,7 @@ def paged_host(
     paged_k: cute.Pointer,
     paged_v: cute.Pointer,
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
     dtype: cutlass.Constexpr,
@@ -250,7 +270,7 @@ def paged_host(
         sink,
         bias,
         scale_log2,
-        inv_scale,
+        scale_natural,
         module,
         geometry[:9],
         dtype,
@@ -278,7 +298,7 @@ def split_paged_host(
     paged_k: cute.Pointer,
     paged_v: cute.Pointer,
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
     dtype: cutlass.Constexpr,
@@ -299,7 +319,7 @@ def split_paged_host(
         sink,
         bias,
         scale_log2,
-        inv_scale,
+        scale_natural,
         module,
         geometry[:9],
         dtype,
@@ -326,7 +346,7 @@ def fp8_host(
     sink: Optional[cute.Pointer],
     bias: Optional[cute.Pointer],
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     o_scale: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
@@ -335,7 +355,7 @@ def fp8_host(
     right_bound: cutlass.Constexpr[int],
     stream: driver.CUstream,
 ):
-    _host(q, k, v, o, stats, seq_kv, seq_q, sink, bias, scale_log2, inv_scale, module, geometry, dtype, swa_window, right_bound, stream, o_scale=o_scale)
+    _host(q, k, v, o, stats, seq_kv, seq_q, sink, bias, scale_log2, scale_natural, module, geometry, dtype, swa_window, right_bound, stream, o_scale=o_scale)
 
 
 @cute.jit
@@ -350,7 +370,7 @@ def fp8_split_host(
     sink: Optional[cute.Pointer],
     bias: Optional[cute.Pointer],
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     o_scale: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
@@ -371,7 +391,7 @@ def fp8_split_host(
         sink,
         bias,
         scale_log2,
-        inv_scale,
+        scale_natural,
         module,
         geometry,
         dtype,
@@ -397,7 +417,7 @@ def fp8_paged_host(
     paged_k: cute.Pointer,
     paged_v: cute.Pointer,
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     o_scale: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
@@ -418,7 +438,7 @@ def fp8_paged_host(
         sink,
         bias,
         scale_log2,
-        inv_scale,
+        scale_natural,
         module,
         geometry[:9],
         dtype,
@@ -448,7 +468,7 @@ def fp8_split_paged_host(
     paged_k: cute.Pointer,
     paged_v: cute.Pointer,
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     o_scale: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
@@ -470,7 +490,7 @@ def fp8_split_paged_host(
         sink,
         bias,
         scale_log2,
-        inv_scale,
+        scale_natural,
         module,
         geometry[:9],
         dtype,
@@ -532,7 +552,7 @@ def _compile_pointer_host(entry, module, params, geometry, swa_window, right_bou
 
 
 def compile_host(module, params, geometry, swa_window, right_bound, cache_key, max_skv=None):
-    """FP8 K/V plans take ``o_scale`` (descale_v) after ``inv_scale``; half plans keep the pointer ABI without it."""
+    """FP8 K/V plans take ``o_scale`` (descale_v) after ``scale_natural``; half plans keep the pointer ABI without it."""
     if params.kv_fp8:
         split = params.split_kv > 1
         entry = (fp8_split_paged_host if split else fp8_paged_host) if params.paged_page_size else (fp8_split_host if split else fp8_host)
@@ -567,7 +587,7 @@ def bounded_host(
     lse_h: cutlass.Int64,
     lse_s: cutlass.Int64,
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     module: cutlass.Constexpr,
     heads: cutlass.Constexpr,
     dimensions: cutlass.Constexpr,
@@ -619,7 +639,7 @@ def bounded_host(
         skv,
         cutlass.Int32(d_qk),
         cutlass.Int32(right_bound),
-        inv_scale,
+        scale_natural,
         cutlass.Int32(0),
         cutlass.Int32(1),
         stream,
@@ -786,7 +806,7 @@ def _thd_host(
         cutlass.Int32(skv),
         cutlass.Int32(d_qk),
         right_bound,
-        inv_scale,
+        inv_scale,  # read by bias plans only, and a THD plan has no bias
         cutlass.Int32((max_sq * p.pack_g + p.tile_m - 1) // p.tile_m),
         cutlass.Int32(n_seq),
         stream,

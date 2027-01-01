@@ -1736,6 +1736,23 @@ KV-mask vector, the one-CTA D192/V128 plan with a bias, other runtimes and
 cross-GPU byte identity are unverified. The backward of a graph with a bias is
 described under the SM100 D256 backward section below.
 
+## SM80 SDPA bias forward
+
+FP16/BF16 dense forward with an FP32 or matching-input additive bias on the
+SM80 owners (K-prefetch 20546, D256 K+V-prefetch 20547, wide cooperative
+20548) is repeatable and batch invariant for the tested D128 unmasked, D128,
+D256 and D512 top-left causal configurations. The bias is per-batch-and-head,
+per-batch or per-head, with a row pitch wider than S_kv. O and FP32 Stats keep
+their bytes across fresh outputs, isolated, reordered and duplicated batches,
+changed neighbors and CUDA Graph replay on A100 (cc 8.0), with partial query
+and key tiles and an empty row.
+
+This covers dense, unpaged forward with the adapter's default plan. Split-KV
+and PackGQA bias plans have FP64 and replay checks but no batch-invariance
+cells; other runtimes and cross-GPU byte identity are unverified; bias
+backward and dBias are unsupported. The bias-free specializations of these
+kernels compile to identical PTX, so their earlier results are unchanged.
+
 ## SM120 D64/D72/D80/D128 additive-bias forward
 
 FP16/BF16 dense D128 forward with FP32 or matching-input bias is repeatable

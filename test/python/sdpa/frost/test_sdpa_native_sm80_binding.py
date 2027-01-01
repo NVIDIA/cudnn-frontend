@@ -6,6 +6,7 @@ import ast
 import math
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import cudnn
 import pytest
@@ -17,6 +18,7 @@ from cudnn.sdpa.fwd.prepared import BufferFacts, _set_native_fact
 
 pytestmark = [pytest.mark.L0]
 _INDICES = tuple(range(9))
+_BIAS_SHAPES = [(b, h, s, 7) for b in (1, 5) for h in (1, 5) for s in (1, 5)]
 
 
 def _fixture(dtype="bfloat16", features=True, wide=0, planned=0.125):
@@ -25,7 +27,7 @@ def _fixture(dtype="bfloat16", features=True, wide=0, planned=0.125):
     names = [a.arg for a in host.args.args if a.annotation is None or "Constexpr" not in ast.unparse(a.annotation)]
     roles = prep.ROLES
     assert tuple(names[:-3]) == roles
-    assert names[-3:] == ["scale_log2", "inv_scale", "stream"]
+    assert names[-3:] == ["scale_log2", "scale_natural", "stream"]
     ops, facts, frames = [], {}, []
     for i, role in enumerate(roles):
         if i >= 4 and not features:
@@ -89,12 +91,33 @@ def test_sm80_actual_host_frame_matches_python(dtype, features, wide, scale, pla
         expected = reference_bind(spec, current, stream, scale=scale)
         actual = spec.native.bind(_pack(current), indices, stream, scale, (), False)
         assert list(actual) == expected
-        assert expected[-3:-1] == [resolved * math.log2(math.e), 1.0 / resolved]
+        assert expected[-3:-1] == [resolved * math.log2(math.e), resolved]
         assert prep.bind(spec, current, stream, scale=scale) == expected
         spec.native.execute(_pack(current), indices, stream, scale, (), False)
         assert list(frames[-1]) == expected
         held.append((actual, tuple(expected)))
     assert all(actual == expected for actual, expected in held)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("scale", [None, 0.5, 4.0])
+@pytest.mark.parametrize("planned", [0.25, -0.25, 0.0])
+def test_sm80_unmarked_spec_keeps_the_reciprocal_bias_scale(scale, planned):
+    """A spec without natural_bias_scale comes from Python whose bias kernels expect 1 / |scale|; only that slot differs."""
+    spec, facts, frames = _fixture(planned=planned)
+    # The fields a LaunchSpec had before the marker.
+    fields = ("artifact", "fn", "operands", "device_index", "scale", "workspace_bytes", "kv_fp8", "bounded")
+    unmarked = SimpleNamespace(**{name: getattr(spec, name) for name in fields})
+    if scale is not None:
+        scale = math.copysign(scale, planned) if planned else 0.0
+    resolved = abs(planned if scale is None else scale) or 1.0
+    expected = reference_bind(spec, facts, 17, scale=scale)
+    assert expected[-2] == resolved
+    expected[-2] = 1.0 / resolved
+    legacy = cudnn._pybind_module._SdpaSm80FwdBinder(unmarked)
+    assert list(legacy.bind(_pack(facts), _INDICES, 17, scale, (), False)) == expected
+    legacy.execute(_pack(facts), _INDICES, 17, scale, (), False)
+    assert list(frames[-1]) == expected
 
 
 @pytest.mark.cpu_only_test
@@ -158,6 +181,67 @@ def test_sm80_standalone_carriers_keep_their_contract(role, valid):
             reference_bind(spec, changed, 17)
         with pytest.raises(ValueError):
             spec.native.bind(_pack(changed), _INDICES, 17, None, (), False)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize(
+    "carrier",
+    ["declared", "one-batch", "wider-batch", "batch-pitch", "plane-pitch"],
+)
+def test_sm80_standalone_per_batch_bias_needs_its_extent_and_pitch(carrier):
+    """A per-batch bias declaration binds exactly its batch extent and pitch; each plane keeps its strides."""
+    spec, facts, _ = _fixture()
+    index = prep.ROLES.index("bias")
+    declared = replace(spec.operands[index], shape=(2, 3, 5, 7), strides=(112, 35, 7, 1), span=1 + 112 + 2 * 35 + 4 * 7 + 6)
+    spec = replace(spec, operands=(*spec.operands[:index], declared, *spec.operands[index + 1 :]))
+    shape, strides = {
+        "declared": ((2, 3, 5, 7), (112, 35, 7, 1)),
+        "one-batch": ((1, 3, 5, 7), (112, 35, 7, 1)),
+        "wider-batch": ((3, 3, 5, 7), (112, 35, 7, 1)),
+        "batch-pitch": ((2, 3, 5, 7), (105, 35, 7, 1)),
+        "plane-pitch": ((2, 3, 5, 7), (112, 35, 8, 1)),
+    }[carrier]
+    changed = dict(facts, bias=facts["bias"]._replace(shape=shape, strides=strides, span=4096))
+    if carrier == "declared":
+        assert list(spec.native.bind(_pack(changed), _INDICES, 17, None, (), False)) == reference_bind(spec, changed, 17)
+    else:
+        with pytest.raises(ValueError, match="bias"):
+            reference_bind(spec, changed, 17)
+        with pytest.raises(ValueError, match="bias"):
+            spec.native.bind(_pack(changed), _INDICES, 17, None, (), False)
+    # Graph storage is raw: the declaration, not the carrier, owns the geometry.
+    assert list(spec.native.bind(_pack(changed), _INDICES, 17, None, (), True)) == reference_bind(spec, changed, 17, raw_storage=True)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize("override", [False, True], ids=["standalone", "graph-override"])
+@pytest.mark.parametrize("exact", [False, True], ids=["first-plane", "exact-batch"])
+@pytest.mark.parametrize("declared", _BIAS_SHAPES, ids=str)
+def test_sm80_bias_carrier_broadcasts_only_the_declared_axes(declared, exact, override):
+    """H == S_q == B: every broadcast form is told from every other by axis position, not by its nonunit extents."""
+    spec, facts, _ = _fixture()
+    index = prep.ROLES.index("bias")
+
+    def strides(shape):
+        return tuple(math.prod(shape[i + 1 :]) if n > 1 else 0 for i, n in enumerate(shape))
+
+    op = replace(spec.operands[index], shape=declared, strides=strides(declared), span=math.prod(declared))
+    spec = replace(spec, operands=(*spec.operands[:index], op, *spec.operands[index + 1 :]), exact_bias_batch=exact)
+    overridden, roles = ((index,), {"bias"}) if override else ((), None)
+    for shape in _BIAS_SHAPES:
+        first_plane = not (exact or override) and declared[0] == 1
+        accepted = shape[1:] == declared[1:] if first_plane else shape == declared
+        carriers = [strides(shape), tuple(st if n > 1 else 999 for n, st in zip(shape, strides(shape)))]
+        for carrier in carriers:
+            changed = dict(facts, bias=facts["bias"]._replace(shape=shape, strides=carrier, span=4096))
+            if accepted:
+                expected = reference_bind(spec, changed, 17, overridden=roles, raw_storage=override)
+                assert list(spec.native.bind(_pack(changed), _INDICES, 17, None, overridden, override)) == expected
+                continue
+            with pytest.raises(ValueError, match="bias"):
+                reference_bind(spec, changed, 17, overridden=roles, raw_storage=override)
+            with pytest.raises(ValueError, match="bias"):
+                spec.native.bind(_pack(changed), _INDICES, 17, None, overridden, override)
 
 
 @pytest.mark.cpu_only_test

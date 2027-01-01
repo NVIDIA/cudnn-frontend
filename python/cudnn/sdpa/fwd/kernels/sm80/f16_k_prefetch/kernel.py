@@ -247,13 +247,13 @@ def _sdpa_kernel(
     # units as row_max).  Consulted only when has_sink;
     # joins the softmax DENOMINATOR only (V_sink = 0).
     # 1-elem dummy when unused.
-    bias: Optional[cute.Tensor],  # [1, H, SQ, SKV] additive attention bias (broadcast
-    # over batch).  io_dtype (fp16/bf16) OR fp32 per
+    bias: Optional[cute.Tensor],  # [1|B, 1|H, 1|SQ, SKV] additive attention bias at
+    # its static element strides; an extent-1 (broadcast)
+    # axis reads index 0.  io_dtype (fp16/bf16) OR fp32 per
     # bias_is_fp32.  Consulted only when has_bias; a
-    # 1-elem dummy otherwise.  Added pre-scale into S_acc
-    # as bias * inv_softmax_scale so the late
-    # * softmax_scale_log2 reproduces the reference's
-    # post-scale ``s += bias`` in the log2 domain.
+    # 1-elem dummy otherwise.  Each score becomes the
+    # natural-unit logit softmax_scale_natural * S + bias
+    # before masking (SDPA Rule S17).
     cu_q: Optional[cute.Tensor],  # [B+1] int32 cumulative Q seqlens (THD/varlen).  Q/O
     # are packed [1,T,H,D]; sequence b owns rows
     # [cu_q[b], cu_q[b+1]).  Consulted only when
@@ -319,8 +319,8 @@ def _sdpa_kernel(
     causal_band_right: cutlass.Int32,  # MASK_CAUSAL: extra right band — admit up to
     # this many future tokens (k <= q + right).
     # Adds to causal_diag; 0 = plain causal / BR.
-    inv_softmax_scale: cutlass.Float32,  # = 1 / scale.  Multiplies the additive bias
-    # before it is added to the un-scaled S_acc
+    softmax_scale_natural: cutlass.Float32,  # = |scale| (1 for a zero scale): the
+    # natural-unit scale of a has_bias plan's logits
     # (consulted only when has_bias).
     paged_k_table: Optional[cute.Tensor] = None,
     paged_v_table: Optional[cute.Tensor] = None,
@@ -520,16 +520,21 @@ def _sdpa_kernel(
     heads_per_kv = H // H_kv  # Python int — folds at trace time
     kv_head_idx = head_idx if heads_per_kv == 1 else (head_idx // cutlass.Int32(heads_per_kv))
 
-    # Additive-bias per-head base pointer (element-addressed).  bias is
-    # [1, H, SQ, SKV] (broadcast over batch): head stride = SQ*SKV, q stride =
-    # SKV, col stride = 1.  Materialize the per-head ELEMENT base here; the
+    # Additive-bias (batch, head) base pointer (element-addressed).  bias is
+    # [1|B, 1|H, 1|SQ, SKV] at its static element strides; an extent-1 axis is a
+    # broadcast and reads index 0.  Materialize the ELEMENT base here; the
     # mainloop loads the per-lane tile frag (overlapped with the QK mma) and
-    # the softmax injects it pre-scale.  bias_dt selects the GMEM load width.
+    # the softmax adds it to the scaled scores.  bias_dt selects the GMEM load width.
     bias_dt = cutlass.Float32 if cutlass.const_expr(bias_is_fp32) else io_dtype
     if cutlass.const_expr(has_bias):
         _bias_ptr0 = cutlass.make_array_view(bias).data_ptr()
-        bias_head_e = cutlass.Int64(head_idx) * cutlass.Int64(SQ) * cutlass.Int64(SKV)
-        bias_base = _bias_ptr0 + bias_head_e  # per-head element ptr
+        BIAS_ROW_E = cutlass.Int64(bias.stride[2])
+        BIAS_COL_E = cutlass.Int64(bias.stride[3])
+        BIAS_HEAD_E = cutlass.Int64(bias.stride[1] if bias.shape[1] > 1 else 0)
+        bias_base = _bias_ptr0 + cutlass.Int64(head_idx) * BIAS_HEAD_E
+        if cutlass.const_expr(bias.shape[0] > 1):
+            bias_base = bias_base + cutlass.Int64(batch_idx) * cutlass.Int64(bias.stride[0])
+        LOG2E_F32 = cutlass.Float32(1.4426950408889634)
 
     # RoPE (cos, sin) table base — shared by all heads/batches (position-only).
     # [max_s, d_qk//2, 2] fp32; element (pos, i, {0,1}) at (pos*d2+i)*2 (+1).
@@ -1271,7 +1276,7 @@ def _sdpa_kernel(
 
             # ---- Bias frag register-prefetch (overlap GMEM read with QK mma) --
             # Load THIS kv-iter's additive-bias tile into a fp32 frag (layout ==
-            # S_acc), folding inv_softmax_scale in at load time.  Issued BEFORE
+            # S_acc) at the bias's declared strides.  Issued BEFORE
             # the QK mma below so the GMEM latency hides behind the mma compute
             # window; injected in the softmax.  OOB on the last uneven tile
             # (q >= SQ / col >= SKV) is clamped to physical bounds — those cells
@@ -1289,20 +1294,20 @@ def _sdpa_kernel(
                     if cutlass.const_expr(not is_even_mn):
                         bq_top = _imin_i32(bq_top, sq_runtime - cutlass.Int32(1))
                         bq_bot = _imin_i32(bq_bot, sq_runtime - cutlass.Int32(1))
-                    bq_top64 = cutlass.Int64(bq_top) * cutlass.Int64(SKV) + cutlass.Int64(bhead_top) * cutlass.Int64(SQ) * cutlass.Int64(SKV)
-                    bq_bot64 = cutlass.Int64(bq_bot) * cutlass.Int64(SKV) + cutlass.Int64(bhead_bot) * cutlass.Int64(SQ) * cutlass.Int64(SKV)
+                    bq_top64 = cutlass.Int64(bq_top) * BIAS_ROW_E + cutlass.Int64(bhead_top) * BIAS_HEAD_E
+                    bq_bot64 = cutlass.Int64(bq_bot) * BIAS_ROW_E + cutlass.Int64(bhead_bot) * BIAS_HEAD_E
                     for k in cutlass.range_constexpr(QK_N_FRAGS):
                         bca = bias_kv_col_base + cutlass.Int32(k * 8) + cutlass.Int32(2) * p_lane
                         bcb = bca + cutlass.Int32(1)
                         if cutlass.const_expr(not is_even_mn):
                             bca = _imin_i32(bca, skv_runtime - cutlass.Int32(1))
                             bcb = _imin_i32(bcb, skv_runtime - cutlass.Int32(1))
-                        bca64 = cutlass.Int64(bca)
-                        bcb64 = cutlass.Int64(bcb)
-                        bias_frag[bbase + k * 4 + 0] = bias_pp[bq_top64 + bca64].to(cutlass.Float32) * inv_softmax_scale
-                        bias_frag[bbase + k * 4 + 1] = bias_pp[bq_top64 + bcb64].to(cutlass.Float32) * inv_softmax_scale
-                        bias_frag[bbase + k * 4 + 2] = bias_pp[bq_bot64 + bca64].to(cutlass.Float32) * inv_softmax_scale
-                        bias_frag[bbase + k * 4 + 3] = bias_pp[bq_bot64 + bcb64].to(cutlass.Float32) * inv_softmax_scale
+                        bca64 = cutlass.Int64(bca) * BIAS_COL_E
+                        bcb64 = cutlass.Int64(bcb) * BIAS_COL_E
+                        bias_frag[bbase + k * 4 + 0] = bias_pp[bq_top64 + bca64].to(cutlass.Float32)
+                        bias_frag[bbase + k * 4 + 1] = bias_pp[bq_top64 + bcb64].to(cutlass.Float32)
+                        bias_frag[bbase + k * 4 + 2] = bias_pp[bq_bot64 + bca64].to(cutlass.Float32)
+                        bias_frag[bbase + k * 4 + 3] = bias_pp[bq_bot64 + bcb64].to(cutlass.Float32)
 
             # Outer k-loop with one-ahead K-frag prefetch: at iter k we already
             # hold K[k]'s frag and issue ldmatrix(K[k+1]) BEFORE calling
@@ -1340,6 +1345,9 @@ def _sdpa_kernel(
             # P_frag layout: m-block major, ``P_frag[m_block * QK_N_FRAGS*2 +
             # k*2 + half]``.
             NEG_MASK_VAL = cutlass.Float32(-3.4028235e38)
+            if cutlass.const_expr(has_bias):
+                # A bias plan's logits can reach -FLT_MAX themselves, so it masks with -inf.
+                NEG_MASK_VAL = cutlass.Float32(-cutlass.Float32.inf)
             kv_col_base = kv_iter * cutlass.Int32(tile_n)
 
             P_frag = [None] * (m_blocks * QK_N_FRAGS * 2)
@@ -1350,12 +1358,12 @@ def _sdpa_kernel(
                 row_state_lo = m_block * 2  # row_max/sum[row_state_lo+0] = top
                 row_state_hi = m_block * 2 + 1  #                    [+1] = bot
 
-                # 0z) Additive attention bias (pre-scale).  bias_frag was loaded
-                #     at top-of-iter (overlapping the QK mma) with inv_softmax_scale
-                #     already folded in; its layout matches S_acc, so a flat add
-                #     over the 4*QK_N_FRAGS lane elements injects the whole tile.
-                #     Added before the mask block (masked cols overwritten to
-                #     -FLT_MAX) — matches the reference order ``s += bias`` then mask.
+                # 0z) Additive attention bias (SDPA Rule S17).  bias_frag was loaded
+                #     at top-of-iter (overlapping the QK mma); its layout matches
+                #     S_acc, so a flat pass over the 4*QK_N_FRAGS lane elements forms
+                #     the natural-unit logit softmax_scale_natural * S + bias before the
+                #     mask block (masked cols overwritten to -inf), the reference order.
+                #     The row max, exponents and LSE then run in natural units.
                 # Non-positive attn_scale: fold its sign into S here, so the raw-score max and mask fill below hold (#1435).
                 if cutlass.const_expr(PARAMS.score_sign != 1):
                     for j in cutlass.range_constexpr(QK_N_FRAGS * 4):
@@ -1365,10 +1373,10 @@ def _sdpa_kernel(
                             S_acc[s_base + j] = cutlass.Float32(0.0) - S_acc[s_base + j]
                 if cutlass.const_expr(has_bias):
                     for j in cutlass.range_constexpr(QK_N_FRAGS * 4):
-                        S_acc[s_base + j] = S_acc[s_base + j] + bias_frag[s_base + j]
+                        S_acc[s_base + j] = S_acc[s_base + j] * softmax_scale_natural + bias_frag[s_base + j]
 
                 # 0) Per-element attention mask (PADDED / CAUSAL / SWA).
-                #    Sets S_acc[masked_col] = -FLT_MAX so the column does not
+                #    Sets S_acc[masked_col] = NEG_MASK_VAL (-FLT_MAX; -inf on a bias plan) so the column does not
                 #    contribute to row max / row sum.  Each branch is gated by
                 #    a Constexpr — fully eliminated when the flag bit is off.
                 #    Traced only into the masked loop phases (loop_phases); the
@@ -1445,15 +1453,23 @@ def _sdpa_kernel(
                 #    one mul each in alpha and in neg_m below.
                 m_top_iter = cutlass.Float32(cute.math.max(m_top_iter, nvvm.shfl_sync(0xFFFFFFFF, m_top_iter, 2, 0x1F, nvvm.Shfl.BFLY), ftz=True))
                 m_top_iter = cutlass.Float32(cute.math.max(m_top_iter, nvvm.shfl_sync(0xFFFFFFFF, m_top_iter, 1, 0x1F, nvvm.Shfl.BFLY), ftz=True))
-                m_top_iter = m_top_iter * softmax_scale_log2
+                if cutlass.const_expr(not has_bias):
+                    m_top_iter = m_top_iter * softmax_scale_log2
                 m_bot_iter = cutlass.Float32(cute.math.max(m_bot_iter, nvvm.shfl_sync(0xFFFFFFFF, m_bot_iter, 2, 0x1F, nvvm.Shfl.BFLY), ftz=True))
                 m_bot_iter = cutlass.Float32(cute.math.max(m_bot_iter, nvvm.shfl_sync(0xFFFFFFFF, m_bot_iter, 1, 0x1F, nvvm.Shfl.BFLY), ftz=True))
-                m_bot_iter = m_bot_iter * softmax_scale_log2
+                if cutlass.const_expr(not has_bias):
+                    m_bot_iter = m_bot_iter * softmax_scale_log2
                 # Under a mask, a fully masked row's -FLT_MAX overflows to -inf once scale_log2 > 1 (attn_scale > ln 2), and
                 # -inf - -inf is NaN in alpha and P below; clamping the scaled max keeps it finite.
-                if cutlass.const_expr(_effective_mask != MASK_NONE and masked_phase):
+                if cutlass.const_expr(_effective_mask != MASK_NONE and masked_phase and not has_bias):
                     m_top_iter = cutlass.Float32(cute.math.max(m_top_iter, NEG_MASK_VAL, ftz=True))
                     m_bot_iter = cutlass.Float32(cute.math.max(m_bot_iter, NEG_MASK_VAL, ftz=True))
+                if cutlass.const_expr(has_bias):
+                    # The natural-unit max (SDPA Rule S17), floored at -FLT_MAX: once a tile has run, every anchor
+                    # is finite, so alpha and the exponents below never form -inf - -inf, and an all -inf row keeps
+                    # P = 0 and row_sum = 0.
+                    m_top_iter = cutlass.Float32(cute.math.max(m_top_iter, cutlass.Float32(-3.4028235e38), ftz=True))
+                    m_bot_iter = cutlass.Float32(cute.math.max(m_bot_iter, cutlass.Float32(-3.4028235e38), ftz=True))
 
                 # 3) Merge with global row-max state under RESCALE_THRESHOLD skip
                 #    (only update the running max when the new iter exceeds it
@@ -1464,6 +1480,9 @@ def _sdpa_kernel(
                 #    `_common.rescale_threshold(...)` value for BF16/FP16/TF32:
                 #    defer the rescale to amortize the α=1 fast path.
                 RESCALE_THRESHOLD = cutlass.Float32(8.0)
+                if cutlass.const_expr(has_bias):
+                    # The same 2**8 bound in natural units.
+                    RESCALE_THRESHOLD = cutlass.Float32(8.0 * 0.6931471805599453)
                 m_top_prev = row_max[row_state_lo]
                 m_bot_prev = row_max[row_state_hi]
                 update_top = (m_top_iter - m_top_prev) > RESCALE_THRESHOLD
@@ -1486,8 +1505,13 @@ def _sdpa_kernel(
                 # exp2(0) = 1 (exact, no rescale needed).  On iter 0, m_prev =
                 # -inf → exp2(-inf) = 0 (zeroes the O acc — already zero-inited
                 # in prologue, so no-op).
-                alpha_top = cute.math.exp2(m_top_prev - m_top_new, fastmath=True)
-                alpha_bot = cute.math.exp2(m_bot_prev - m_bot_new, fastmath=True)
+                if cutlass.const_expr(has_bias):
+                    # Natural-unit anchors: subtract, then convert to base 2.
+                    alpha_top = cute.math.exp2((m_top_prev - m_top_new) * LOG2E_F32, fastmath=True)
+                    alpha_bot = cute.math.exp2((m_bot_prev - m_bot_new) * LOG2E_F32, fastmath=True)
+                else:
+                    alpha_top = cute.math.exp2(m_top_prev - m_top_new, fastmath=True)
+                    alpha_bot = cute.math.exp2(m_bot_prev - m_bot_new, fastmath=True)
                 row_max[row_state_lo] = m_top_new
                 row_max[row_state_hi] = m_bot_new
 
@@ -1512,10 +1536,17 @@ def _sdpa_kernel(
                 l_top_iter = cutlass.Float32(0.0)
                 l_bot_iter = cutlass.Float32(0.0)
                 for k in cutlass.range_constexpr(QK_N_FRAGS):
-                    x_top_0 = S_acc[s_base + k * 4 + 0] * softmax_scale_log2 - m_top_new
-                    x_top_1 = S_acc[s_base + k * 4 + 1] * softmax_scale_log2 - m_top_new
-                    x_bot_0 = S_acc[s_base + k * 4 + 2] * softmax_scale_log2 - m_bot_new
-                    x_bot_1 = S_acc[s_base + k * 4 + 3] * softmax_scale_log2 - m_bot_new
+                    if cutlass.const_expr(has_bias):
+                        # SDPA Rule S17: subtract the anchor in natural units, then convert to base 2.
+                        x_top_0 = (S_acc[s_base + k * 4 + 0] - m_top_new) * LOG2E_F32
+                        x_top_1 = (S_acc[s_base + k * 4 + 1] - m_top_new) * LOG2E_F32
+                        x_bot_0 = (S_acc[s_base + k * 4 + 2] - m_bot_new) * LOG2E_F32
+                        x_bot_1 = (S_acc[s_base + k * 4 + 3] - m_bot_new) * LOG2E_F32
+                    else:
+                        x_top_0 = S_acc[s_base + k * 4 + 0] * softmax_scale_log2 - m_top_new
+                        x_top_1 = S_acc[s_base + k * 4 + 1] * softmax_scale_log2 - m_top_new
+                        x_bot_0 = S_acc[s_base + k * 4 + 2] * softmax_scale_log2 - m_bot_new
+                        x_bot_1 = S_acc[s_base + k * 4 + 3] * softmax_scale_log2 - m_bot_new
                     p_top_0 = cute.math.exp2(x_top_0, fastmath=True)
                     p_top_1 = cute.math.exp2(x_top_1, fastmath=True)
                     p_bot_0 = cute.math.exp2(x_bot_0, fastmath=True)
@@ -1598,8 +1629,9 @@ def _sdpa_kernel(
     # A query with no visible key keeps the scaled mask fill as its running max, and each masked P was exp2 of the
     # fill minus itself: 1, 0 or inf depending on how the scale rounds. Real scaled scores stay far above half the
     # fill, so such a row is reset to the empty-row state (max -inf, sum 0, O 0) that the sink, LSE and split
-    # combine below already handle.
-    if cutlass.const_expr(mask_flags != MASK_NONE or not is_even_mn or has_seq_kv_lens or THD_VARLEN):
+    # combine below already handle. A bias plan masks with -inf, so its empty row already ends at sum 0 and O 0, while a
+    # visible row's natural-unit max may be anywhere down to -FLT_MAX: no threshold separates the two there.
+    if cutlass.const_expr((mask_flags != MASK_NONE or not is_even_mn or has_seq_kv_lens or THD_VARLEN) and not has_bias):
         _fill = cutlass.Float32(-3.4028235e38)
         empty_max = cutlass.Float32(cute.math.max(_fill * softmax_scale_log2, _fill, ftz=True)) * cutlass.Float32(0.5)
         _ninf_row = cutlass.Float32(-cutlass.Float32.inf)
@@ -1626,12 +1658,17 @@ def _sdpa_kernel(
     # O rescale is a no-op there; for a fully-masked row (max = -inf) os = 0
     # zeroes O and the denominator becomes exp2(0) = 1 → O = 0, lse = sink.
     if cutlass.const_expr(has_sink and PARAMS.split_kv == 1 and PARAMS.pack_g > 1):
-        fold_sinks(row_max, row_sum, O_acc, sinks, q_row_base, head_idx, warp_m_base, g_lane, m_blocks, SV_N_FRAGS, PARAMS.pack_g, PARAMS.sink_natural)
+        fold_sinks(
+            row_max, row_sum, O_acc, sinks, q_row_base, head_idx, warp_m_base, g_lane, m_blocks, SV_N_FRAGS, PARAMS.pack_g, PARAMS.sink_natural, has_bias
+        )
     if cutlass.const_expr(has_sink and PARAMS.split_kv == 1 and PARAMS.pack_g == 1):
         _sink_ptr = cutlass.make_array_view(sinks).data_ptr()
         sink_log2_h = cutlass.Float32(Pointer(_sink_ptr, dtype=sinks.element_type)[cutlass.Int64(head_idx) * cutlass.Int64(sinks.stride[0])])
-        if cutlass.const_expr(PARAMS.sink_natural):
+        if cutlass.const_expr(PARAMS.sink_natural and not has_bias):
             sink_log2_h = sink_log2_h * cutlass.Float32(1.4426950408889634)
+        if cutlass.const_expr(has_bias and not PARAMS.sink_natural):
+            # A bias plan's row_max is in natural units (SDPA Rule S17), so its sink is too.
+            sink_log2_h = sink_log2_h * cutlass.Float32(0.6931471805599453)
         # Sink endpoints have no finite exponential origin. A disabled sink
         # leaves empty rows at max=-inf/sum=0; a dominating sink owns all mass.
         # Finite logits retain the established arithmetic and rounding order.
@@ -1648,10 +1685,16 @@ def _sdpa_kernel(
                 sk_hi = m_block * 2 + 1
                 m_top_lift = cutlass.Float32(cute.math.max(row_max[sk_lo], sink_log2_h, ftz=True))
                 m_bot_lift = cutlass.Float32(cute.math.max(row_max[sk_hi], sink_log2_h, ftz=True))
-                os_top = cute.math.exp2(row_max[sk_lo] - m_top_lift, fastmath=True)
-                os_bot = cute.math.exp2(row_max[sk_hi] - m_bot_lift, fastmath=True)
-                row_sum[sk_lo] = row_sum[sk_lo] * os_top + cute.math.exp2(sink_log2_h - m_top_lift, fastmath=True)
-                row_sum[sk_hi] = row_sum[sk_hi] * os_bot + cute.math.exp2(sink_log2_h - m_bot_lift, fastmath=True)
+                if cutlass.const_expr(has_bias):
+                    os_top = cute.math.exp2((row_max[sk_lo] - m_top_lift) * LOG2E_F32, fastmath=True)
+                    os_bot = cute.math.exp2((row_max[sk_hi] - m_bot_lift) * LOG2E_F32, fastmath=True)
+                    row_sum[sk_lo] = row_sum[sk_lo] * os_top + cute.math.exp2((sink_log2_h - m_top_lift) * LOG2E_F32, fastmath=True)
+                    row_sum[sk_hi] = row_sum[sk_hi] * os_bot + cute.math.exp2((sink_log2_h - m_bot_lift) * LOG2E_F32, fastmath=True)
+                else:
+                    os_top = cute.math.exp2(row_max[sk_lo] - m_top_lift, fastmath=True)
+                    os_bot = cute.math.exp2(row_max[sk_hi] - m_bot_lift, fastmath=True)
+                    row_sum[sk_lo] = row_sum[sk_lo] * os_top + cute.math.exp2(sink_log2_h - m_top_lift, fastmath=True)
+                    row_sum[sk_hi] = row_sum[sk_hi] * os_bot + cute.math.exp2(sink_log2_h - m_bot_lift, fastmath=True)
                 row_max[sk_lo] = m_top_lift
                 row_max[sk_hi] = m_bot_lift
                 for n in cutlass.range_constexpr(SV_N_FRAGS):
@@ -1674,14 +1717,31 @@ def _sdpa_kernel(
     # LSE output is None-specialized: no Stats output -> the whole block
     # (compute + stores) is compiled out.
     if cutlass.const_expr(LSE is not None):
+        if cutlass.const_expr(has_bias and PARAMS.split_kv > 1):
+            log_sum_plane = cutlass.Int64(LSE.shape[0]) * cutlass.Int64(LSE.stride[0])
         for m_block in cutlass.range_constexpr(m_blocks):
             block_warp_row = warp_m_base + m_block * 16
             block_row_top = block_warp_row + g_lane
             block_row_bot = block_warp_row + g_lane + 8
             row_state_lo = m_block * 2
             row_state_hi = m_block * 2 + 1
-            lse_top = LN2 * (row_max[row_state_lo] + cute.math.log2(row_sum[row_state_lo]))
-            lse_bot = LN2 * (row_max[row_state_hi] + cute.math.log2(row_sum[row_state_hi]))
+            if cutlass.const_expr(has_bias and PARAMS.split_kv > 1):
+                # A split keeps the row max and ln(sum) apart (split_combine's LOG_SUM_STATS_PLANES): their FP32 sum
+                # would round ln(sum) away at a large max. A row with no live key is dead, -inf.
+                _dead = cutlass.Float32(float("-inf"))
+                live_top = row_sum[row_state_lo] > cutlass.Float32(0.0)
+                live_bot = row_sum[row_state_hi] > cutlass.Float32(0.0)
+                lse_top = cutlass.Float32(arith.select(live_top.ir_value(), row_max[row_state_lo].ir_value(), _dead.ir_value()))
+                lse_bot = cutlass.Float32(arith.select(live_bot.ir_value(), row_max[row_state_hi].ir_value(), _dead.ir_value()))
+                log_sum_top = LN2 * cute.math.log2(row_sum[row_state_lo])
+                log_sum_bot = LN2 * cute.math.log2(row_sum[row_state_hi])
+            elif cutlass.const_expr(has_bias):
+                # A bias plan keeps row_max in natural units (SDPA Rule S17).
+                lse_top = row_max[row_state_lo] + LN2 * cute.math.log2(row_sum[row_state_lo])
+                lse_bot = row_max[row_state_hi] + LN2 * cute.math.log2(row_sum[row_state_hi])
+            else:
+                lse_top = LN2 * (row_max[row_state_lo] + cute.math.log2(row_sum[row_state_lo]))
+                lse_bot = LN2 * (row_max[row_state_hi] + cute.math.log2(row_sum[row_state_hi]))
             # Dense PADDED (per-batch seq_len_q): padded query rows q >= eff_sq are
             # within this batch's [B,SQ,..] slice but don't exist → lse = -inf
             # (log-sum-exp of a fully-masked row; matches cuDNN >= 9.14, and what
@@ -1719,13 +1779,20 @@ def _sdpa_kernel(
             if cutlass.const_expr(is_even_mn):
                 _stf(lse_top_ptr, lse_top)
                 _stf(lse_bot_ptr, lse_bot)
+                if cutlass.const_expr(has_bias and PARAMS.split_kv > 1):
+                    _stf(lse_top_ptr + log_sum_plane, log_sum_top)
+                    _stf(lse_bot_ptr + log_sum_plane, log_sum_bot)
             else:
                 top_abs = q_row_base_i32 + block_row_top
                 bot_abs = q_row_base_i32 + block_row_bot
                 if top_abs < sq_store_bound:
                     _stf(lse_top_ptr, lse_top)
+                    if cutlass.const_expr(has_bias and PARAMS.split_kv > 1):
+                        _stf(lse_top_ptr + log_sum_plane, log_sum_top)
                 if bot_abs < sq_store_bound:
                     _stf(lse_bot_ptr, lse_bot)
+                    if cutlass.const_expr(has_bias and PARAMS.split_kv > 1):
+                        _stf(lse_bot_ptr + log_sum_plane, log_sum_bot)
 
     # ---- Final normalization + SMEM-staged STG.128 epilogue --------------
     # Naïve scalar per-lane STG (the previous epilogue) emits 2-fp16 stores
@@ -1912,7 +1979,7 @@ def _sdpa_host(
     skv_runtime: cutlass.Int32,
     d_runtime: cutlass.Int32,
     causal_band_right: cutlass.Int32,
-    inv_softmax_scale: cutlass.Float32,
+    softmax_scale_natural: cutlass.Float32,
     thd_q_tiles: cutlass.Int32,  # THD: ceil(max_s_q / tile_m) (over-provisioned)
     thd_n_batch: cutlass.Int32,  # THD: logical sequence count B
     stream: cuda.CUstream,
@@ -1993,7 +2060,7 @@ def _sdpa_host(
         skv_runtime,
         d_runtime,
         causal_band_right,
-        inv_softmax_scale,
+        softmax_scale_natural,
         paged_k_table,
         paged_v_table,
         ragged_q,

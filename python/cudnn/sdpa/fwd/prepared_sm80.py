@@ -33,10 +33,14 @@ class LaunchSpec:
     device_index: int
     scale: float
     workspace_bytes: int = 0
-    # FP8 K/V: the frame carries o_scale (descale_v) after inv_scale.
+    # FP8 K/V: the frame carries o_scale (descale_v) after the natural scale.
     kv_fp8: bool = False
     # Dense shape overrides: the binder reads each operand's live extent and strides (within the declaration) into the frame.
     bounded: bool = False
+    # The bias kernels read the frame's second scale as |scale|. The binder gives an unmarked (older) spec 1 / |scale|.
+    natural_bias_scale: bool = True
+    # The bias batch extent was declared (sample_bias). Otherwise a declared batch of one reads the carrier's first plane.
+    exact_bias_batch: bool = False
     native: object = field(init=False, default=None, repr=False, compare=False)
 
     def __post_init__(self):
@@ -52,11 +56,27 @@ def native_layouts(api):
     return forward_adapter_mismatch(api) is None
 
 
+def bias_binder_mismatch():
+    """Why the loaded native binder cannot launch a bias plan, or None.
+
+    The bias kernels read the frame's second scale as |scale|. A binder built before that change passes 1 / |scale| through
+    the same call, which would silently change O and Stats, and does not check which axes a bias broadcasts.
+    """
+    from cudnn import _pybind_module
+
+    if getattr(_pybind_module._SdpaSm80FwdBinder, "supports_bias_declaration", False):
+        return None
+    return "SM80 additive bias requires the matching native cuDNN Frontend extension (its binder predates the natural bias scale); rebuild the extension"
+
+
 def build_spec(api):
     from cudnn.frost.buffers import is_contiguous
     from cudnn.frost.compiled_cache import template_key
     from cudnn.sdpa.fwd.kernels.sm80.prepared_host import compile_bounded_host, compile_host
 
+    # Every graph and standalone bias plan passes here, before anything compiles.
+    if api._bias_present and (reason := bias_binder_mismatch()) is not None:
+        raise NotImplementedError(reason)
     operands, geometry = [], []
 
     def add(shape, strides, dtype, alignment, *, bshd=False):
@@ -87,8 +107,14 @@ def build_spec(api):
             operands.append(None)
             geometry.append(None)
     if api._bias_present:
-        shape = (1, api.h_q, api.s_q_max, api.s_k_max)
-        strides = (api.h_q * api.s_q_max * api.s_k_max, api.s_q_max * api.s_k_max, api.s_k_max, 1)
+        # The declared (1|B, 1|H_q, 1|S_q, S_kv) storage, or the compact (1, H_q, S_q, S_kv) plane without a sample.
+        # Unit axes carry stride 0: the kernel reads index 0 there, and equal layouts share one artifact.
+        if api.bias_desc is not None:
+            shape, strides = tuple(int(n) for n in api.bias_desc.shape), tuple(int(st) for st in api.bias_desc.stride)
+        else:
+            shape = (1, api.h_q, api.s_q_max, api.s_k_max)
+            strides = (api.h_q * api.s_q_max * api.s_k_max, api.s_q_max * api.s_k_max, api.s_k_max, 1)
+        strides = tuple(st if n > 1 else 0 for n, st in zip(shape, strides))
         add(shape, strides, "float32" if api._bias_fp32 else api.dtype, 4 if api._bias_fp32 else 2)
     else:
         operands.append(None)
@@ -132,6 +158,7 @@ def build_spec(api):
         api.scratch_workspace_bytes(),
         kv_fp8=bool(api._params.kv_fp8),
         bounded=bounded,
+        exact_bias_batch=getattr(api, "bias_desc", None) is not None,
     )
 
 
