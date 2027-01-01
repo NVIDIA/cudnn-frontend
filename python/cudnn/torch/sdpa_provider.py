@@ -10,8 +10,8 @@ of
     aten::_scaled_dot_product_cudnn_attention
     aten::_scaled_dot_product_cudnn_attention_backward
 
-with Python implementations that call the cudnn-frontend Python API custom ops
-(``torch.ops.cudnn.sdpa_fwd`` / ``sdpa_bwd`` from ``cudnn.sdpa.fwd.torch_op``).
+with Python implementations that call the cudnn-frontend Python API kernels
+directly (``_sdpa_fwd_impl`` / ``_sdpa_bwd_impl`` in ``cudnn.sdpa.fwd.torch_op``).
 The native Autograd wrapper of the aten op is untouched: it saves our forward's
 outputs and routes grad through the (also overridden) aten backward, so vanilla
 
@@ -111,9 +111,9 @@ def _fwd(
     attn_scale = scale if scale is not None else 1.0 / math.sqrt(query.size(-1))
     served = None
     if dropout_p == 0.0 and not return_debug_mask:
-        # Below-autograd call: runs the raw CUDA impl (graph-cached cuDNN execute).
+        # Below-dispatcher call: runs the raw CUDA impl directly (graph-cached cuDNN execute).
         if attn_bias is None:
-            served = torch.ops.cudnn.sdpa_fwd(query, key, value, attn_scale, is_causal=is_causal, return_lse=compute_log_sumexp)
+            served = _cudnn_ops._sdpa_fwd_impl(query, key, value, attn_scale, is_causal=is_causal, return_lse=compute_log_sumexp, _empty_stats=False)
         else:
             served = _fwd_masked(query, key, value, attn_bias, attn_scale, is_causal, compute_log_sumexp)
     if served is None:
@@ -145,8 +145,10 @@ def _fwd(
 
     # aten contract: (output, logsumexp(B,H,S,1) f32, cum_seq_q, cum_seq_k,
     #                 max_q, max_k, philox_seed, philox_offset, debug_attn_mask)
-    philox_seed = torch.zeros((), dtype=torch.long, device=query.device)
-    philox_offset = torch.zeros((), dtype=torch.long, device=query.device)
+    # Match native aten::_cudnn_attention_forward when dropout_p == 0.0: leave
+    # Philox scalars uninitialized to avoid two cudaMemsetAsync nodes per call.
+    philox_seed = torch.empty((), dtype=torch.long, device=query.device)
+    philox_offset = torch.empty((), dtype=torch.long, device=query.device)
     return (o, stats, None, None, query.size(-2), key.size(-2), philox_seed, philox_offset, None)
 
 
@@ -179,7 +181,7 @@ def _fwd_masked(query, key, value, attn_bias, attn_scale, is_causal, compute_log
         if next(iter(operand.values())) is None:
             continue
         try:
-            return torch.ops.cudnn.sdpa_fwd(query, key, value, attn_scale, is_causal=is_causal, return_lse=compute_log_sumexp, **operand)
+            return _cudnn_ops._sdpa_fwd_impl(query, key, value, attn_scale, is_causal=is_causal, return_lse=compute_log_sumexp, _empty_stats=False, **operand)
         except (cudnn.cudnnGraphNotSupportedError, ValueError):
             continue
     return None
@@ -217,12 +219,12 @@ def _bwd(
         # backward wants, modulo the trailing 1 the descriptor declares.
         lse = logsumexp if logsumexp.dim() == 4 else logsumexp.unsqueeze(-1)
         if attn_bias is None:
-            served = torch.ops.cudnn.sdpa_bwd(grad_out, query, key, value, out, lse, attn_scale, is_causal=is_causal, is_deterministic=deterministic)
+            served = _cudnn_ops._sdpa_bwd_impl(grad_out, query, key, value, out, lse, attn_scale, is_causal=is_causal, is_deterministic=deterministic)
         else:
             mask = _dense_mask(attn_bias, query, key)
             try:
                 if mask is not None:
-                    served = torch.ops.cudnn.sdpa_bwd(
+                    served = _cudnn_ops._sdpa_bwd_impl(
                         grad_out, query, key, value, out, lse, attn_scale,
                         is_causal=is_causal, is_deterministic=deterministic, bias=mask,
                     )  # fmt: skip
@@ -404,7 +406,7 @@ def _varlen_fwd(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_causal=F
         return _varlen_fwd_flash(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_causal, scale, ws, seqused_k, block_table, num_splits)
     q, k, v, kwargs, dense_q = served
     calls["fwd"] += 1
-    o, stats = torch.ops.cudnn.sdpa_fwd(q, k, v, **kwargs)
+    o, stats = _cudnn_ops._sdpa_fwd_impl(q, k, v, **kwargs)
     if dense_q:
         o = o.transpose(1, 2).reshape(query.shape[0], query.shape[1], o.shape[-1])
     rng_state = torch.zeros((2,), dtype=torch.uint64, device=query.device)
@@ -450,7 +452,7 @@ def _varlen_bwd(grad_out, query, key, value, out, lse, cu_seq_q, cu_seq_k, max_q
     # (H, T) flash convention -> (T, H) packed; the bwd op declares it ragged
     # or repads it on device, whichever the backend reads on this GPU.
     window_left = _fa_window_left_to_cudnn(ws[0])
-    dq, dk, dv = torch.ops.cudnn.sdpa_bwd(
+    dq, dk, dv = _cudnn_ops._sdpa_bwd_impl(
         grad_out, query, key, value, out, lse.transpose(0, 1), attn_scale,
         is_causal=is_causal, window_left=window_left, window_right=window_right,
         causal_bottom_right=_anchored_at_the_end(is_causal, window_left, window_right),

@@ -46,6 +46,7 @@ from typing import Dict, Optional, Tuple, Union
 import torch
 
 import cudnn
+from cudnn._torch_stream import caller_stream
 from cudnn.sdpa.varlen_metadata import prepare_varlen_metadata
 
 __all__ = ["sdpa"]
@@ -105,13 +106,16 @@ def _get_handle(device: torch.device):
     handles = getattr(_tls, "handles", None)
     if handles is None:
         handles = _tls.handles = {}
-    if device not in handles:
+    handle = handles.get(device)
+    if handle is None:
         # create_handle() binds to the CURRENT device — pin it explicitly so a
         # tensor on cuda:1 never gets a handle created against cuda:0.
         with torch.cuda.device(device):
-            handles[device] = cudnn.create_handle()
-    cudnn.set_stream(handle=handles[device], stream=torch.cuda.current_stream(device).cuda_stream)
-    return handles[device]
+            handle = handles[device] = cudnn.create_handle()
+    stream = caller_stream(device.index)
+    if handle.stream != stream:
+        cudnn.set_stream(handle=handle, stream=stream)
+    return handle
 
 
 # Configs no plan serves, so an eligibility probe does not rebuild them on every call. Same bound and eviction.
@@ -154,7 +158,8 @@ def _check_io_dtypes(name: str, **tensors: torch.Tensor) -> None:
 
 
 def _stride_order(t: torch.Tensor) -> Tuple[int, ...]:
-    return tuple(sorted(range(t.ndim), key=lambda dim: t.stride()[dim]))
+    strides = t.stride()
+    return tuple(sorted(range(len(strides)), key=strides.__getitem__))
 
 
 def _like_layout_stride(shape: Tuple[int, ...], like: torch.Tensor) -> Tuple[int, ...]:
@@ -162,11 +167,16 @@ def _like_layout_stride(shape: Tuple[int, ...], like: torch.Tensor) -> Tuple[int
     Q's layout (all B/H/S permutations; D innermost stays D innermost).
     Broadcast (stride-0) inputs have no meaningful order: fall back to
     contiguous."""
-    if 0 in like.stride():
+    like_stride = like.stride()
+    if 0 in like_stride:
         return tuple(torch.empty(shape, device="meta").stride())
+    if len(shape) == 4 and like_stride[3] < like_stride[2] < like_stride[1] < like_stride[0]:
+        d0 = shape[3]
+        d1 = shape[2] * d0
+        return (shape[1] * d1, d1, d0, 1)
     stride = [0] * len(shape)
     acc = 1
-    for dim in _stride_order(like):  # innermost outward
+    for dim in sorted(range(len(like_stride)), key=like_stride.__getitem__):  # innermost outward
         stride[dim] = acc
         acc *= shape[dim]
     return tuple(stride)
@@ -497,15 +507,20 @@ def _sdpa_fwd_impl(
     batch_invariant_class: Optional[str] = None,
     _out: Optional[torch.Tensor] = None,
     _probe: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    _empty_stats: bool = True,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """``_out`` (not in the op schema): a caller-owned O to write in place, for the ``*_out`` provider overrides.
     ``_probe``: build (or look up) the graph and return None without executing; raises what the build raises.
+    ``_empty_stats``: when ``return_lse=False``, return a 0-element CUDA placeholder tensor (op schema contract) or ``None``.
 
     Paged KV (``block_table``, ``(B, max_pages)`` int32): K/V are page pools ``(num_pages, page_size, H_kv, D)``,
     each sequence's KV length is ``seq_len_kv`` (``(B,)``), and the declared KV maximum is the table's capacity
     (``max_seqlen_kv``, if given, must not exceed it): paged plans read S_kv off the table at launch. Q is dense BHSD
     (with ``seq_len_q``) or THD (with ``cu_seqlens_q``). Forward only."""
-    _check_io_dtypes("sdpa_fwd", q=q, k=k, v=v)
+    dtype = q.dtype
+    device = q.device
+    if (dtype is not torch.bfloat16 and dtype is not torch.float16) or k.dtype is not dtype or v.dtype is not dtype:
+        _check_io_dtypes("sdpa_fwd", q=q, k=k, v=v)
     is_paged = block_table is not None
     if bias is not None and kv_mask is not None:
         raise ValueError("pass bias or kv_mask, not both")
@@ -575,6 +590,9 @@ def _sdpa_fwd_impl(
             _out = None
         o_stride = _thd_desc_stride(_out, S_q) if _out is not None else _packed_bhsd_stride(B, H_q, S_q, D_v)
         stats_stride = (S_q * H_q, 1, H_q, 1)  # TH1 token-major
+        key_q_stride = q.stride()
+        key_k_stride = k_stride if is_paged else k.stride()
+        key_v_stride = v_stride if is_paged else v.stride()
     else:
         if q.ndim != 4:
             raise ValueError(f"dense path expects BHSD tensors, got q.ndim={q.ndim}")
@@ -592,15 +610,22 @@ def _sdpa_fwd_impl(
         # Same descriptor contract as THD: dense strides are declared as-is,
         # but a strided innermost dim or a misaligned base still has to be
         # repaired before the descriptors are built.
-        q = _normalize_operand(q, "q")
         q_stride = q.stride()
+        if q_stride[-1] != 1 or q.data_ptr() % 16:
+            q = _normalize_operand(q, "q")
+            q_stride = q.stride()
         if not is_paged:
-            k = _normalize_operand(k, "k")
-            v = _normalize_operand(v, "v")
-            k_stride, v_stride = k.stride(), v.stride()
+            k_stride = k.stride()
+            if k_stride[-1] != 1 or k.data_ptr() % 16:
+                k = _normalize_operand(k, "k")
+                k_stride = k.stride()
+            v_stride = v.stride()
+            if v_stride[-1] != 1 or v.data_ptr() % 16:
+                v = _normalize_operand(v, "v")
+                v_stride = v.stride()
         if _out is not None and not _out_bindable(_out, (B, H_q, S_q, D_v), q, (q, k, v, sinks)):
             _out = None
-        o_stride = tuple(_out.stride()) if _out is not None else _like_layout_stride((B, H_q, S_q, D_v), q)  # O adopts Q's layout
+        o_stride = _out.stride() if _out is not None else _like_layout_stride((B, H_q, S_q, D_v), q)  # O adopts Q's layout
         stats_stride = (H_q * S_q, S_q, 1, 1)
         if bias is not None:
             bias = _mask_operand(bias, "bias", (B, H_q, S_q, S_kv), _BIAS_DTYPE_TO_CUDNN, "sdpa_fwd")
@@ -608,11 +633,25 @@ def _sdpa_fwd_impl(
                 raise ValueError(f"bias shape {tuple(bias.shape)} must be (1|B, 1|H_q, S_q={S_q}, S_kv={S_kv})")
         if kv_mask is not None:
             kv_mask = _mask_operand(kv_mask, "kv_mask", (B, 1, 1, S_kv), _KV_MASK_DTYPE_TO_CUDNN, "sdpa_fwd")
+        key_q_stride = q_stride
+        key_k_stride = k_stride
+        key_v_stride = v_stride
 
     if is_paged and k.shape[3] != D_qk:
         raise ValueError(f"paged k pool head width {k.shape[3]} must equal q's D_qk={D_qk}")
-    _check_same_device(q, k=k, v=v, sinks=sinks, seq_len_q=seq_len_q, seq_len_kv=seq_len_kv, block_table=block_table, bias=bias, kv_mask=kv_mask)
-    bias_desc, kv_mask_desc = _mask_desc(bias, _BIAS_DTYPE_TO_CUDNN), _mask_desc(kv_mask, _KV_MASK_DTYPE_TO_CUDNN)
+    if (
+        k.device != device
+        or v.device != device
+        or sinks is not None
+        or seq_len_q is not None
+        or seq_len_kv is not None
+        or block_table is not None
+        or bias is not None
+        or kv_mask is not None
+    ):
+        _check_same_device(q, k=k, v=v, sinks=sinks, seq_len_q=seq_len_q, seq_len_kv=seq_len_kv, block_table=block_table, bias=bias, kv_mask=kv_mask)
+    bias_desc = None if bias is None else _mask_desc(bias, _BIAS_DTYPE_TO_CUDNN)
+    kv_mask_desc = None if kv_mask is None else _mask_desc(kv_mask, _KV_MASK_DTYPE_TO_CUDNN)
     has_sinks = sinks is not None
     has_seq_lens = not is_thd and (seq_len_q is not None or seq_len_kv is not None)
     if has_seq_lens and (seq_len_q is None or seq_len_kv is None):
@@ -620,7 +659,7 @@ def _sdpa_fwd_impl(
 
     key = (
         "sdpa_fwd",
-        q.dtype,
+        dtype,
         B,
         H_q,
         H_k,
@@ -629,10 +668,10 @@ def _sdpa_fwd_impl(
         S_kv,
         D_qk,
         D_v,
-        tuple(q.stride()),
-        k_stride if is_paged else tuple(k.stride()),  # paged: the pool extents (num_pages, page_size) are in the descriptor
-        v_stride if is_paged else tuple(v.stride()),
-        tuple(o_stride),
+        key_q_stride,
+        key_k_stride,  # paged: the pool extents (num_pages, page_size) are in the descriptor
+        key_v_stride,
+        o_stride,
         attn_scale,
         is_causal,
         causal_bottom_right,
@@ -647,15 +686,15 @@ def _sdpa_fwd_impl(
         bias_desc,
         kv_mask_desc,
         batch_invariant_class,
-        q.device,
+        device,
     )
 
-    handle = _get_handle(q.device)
+    handle = _get_handle(device)
     g, ws, tensor_uids = _cached_graph(
         key,
         lambda: _build_graph(
             handle,
-            dtype=q.dtype,
+            dtype=dtype,
             B=B,
             H_q=H_q,
             H_k=H_k,
@@ -689,15 +728,24 @@ def _sdpa_fwd_impl(
         return None
 
     # Outputs + workspace (workspace per call: the torch allocator recycles it).
-    # The no-LSE placeholder is a 0-elem CUDA fp32 tensor (a CUDA op must not
-    # hand back a CPU tensor; the fake kernel mirrors this).
+    # The no-LSE placeholder is a 0-elem CUDA fp32 tensor when called through the
+    # op schema (a CUDA op must not hand back a CPU tensor; the fake kernel mirrors
+    # this). Below-dispatcher callers may opt out via _empty_stats=False.
     if is_thd:
-        o = _out if _out is not None else torch.empty(T_q, H_q, D_v, dtype=q.dtype, device=q.device)
-        stats = torch.empty(T_q, H_q, 1, dtype=torch.float32, device=q.device) if return_lse else torch.empty(0, dtype=torch.float32, device=q.device)
+        o = _out if _out is not None else torch.empty(T_q, H_q, D_v, dtype=dtype, device=device)
+        stats = (
+            torch.empty(T_q, H_q, 1, dtype=torch.float32, device=device)
+            if return_lse
+            else (torch.empty(0, dtype=torch.float32, device=device) if _empty_stats else None)
+        )
     else:
-        o = _out if _out is not None else torch.empty_strided((B, H_q, S_q, D_v), o_stride, dtype=q.dtype, device=q.device)
-        stats = torch.empty(B, H_q, S_q, 1, dtype=torch.float32, device=q.device) if return_lse else torch.empty(0, dtype=torch.float32, device=q.device)
-    workspace = torch.empty(max(ws, 1), dtype=torch.uint8, device=q.device)
+        o = _out if _out is not None else torch.empty_strided((B, H_q, S_q, D_v), o_stride, dtype=dtype, device=device)
+        stats = (
+            torch.empty(B, H_q, S_q, 1, dtype=torch.float32, device=device)
+            if return_lse
+            else (torch.empty(0, dtype=torch.float32, device=device) if _empty_stats else None)
+        )
+    workspace = None if ws == 0 else torch.empty(ws, dtype=torch.uint8, device=device)
 
     buffers = [q, k, v, o]
     if return_lse:
@@ -708,7 +756,10 @@ def _sdpa_fwd_impl(
         len_q_col, len_kv_col, sinks_col = prepare_forward_metadata(seq_len_q, seq_len_kv, sinks, B, H_q)
         if has_sinks:
             buffers.append(sinks_col)
-    buffers.extend(t for t in (bias, kv_mask) if t is not None)
+    if bias is not None:
+        buffers.append(bias)
+    if kv_mask is not None:
+        buffers.append(kv_mask)
     if is_thd:
         # Each ragged offset is an int64 ELEMENT offset using its own tensor's
         # token stride. The shared producer widens prefixes before multiplying.
@@ -970,26 +1021,41 @@ def _sdpa_bwd_dense(
     B, H_q, S_q, D_qk = q.shape
     _, H_v, S_kv, D_v = v.shape
     H_k = k.shape[1]
+    device = q.device
+    dtype = q.dtype
     if k.shape != (B, H_k, S_kv, D_qk):
         raise ValueError(f"k shape {tuple(k.shape)} must be (B={B}, H_k, S_kv={S_kv}, D_qk={D_qk}) to match q and v")
     if H_q % H_k or H_q % H_v:
         raise ValueError(f"GQA head counts must divide H_q={H_q}; got H_k={H_k}, H_v={H_v}")
     if o.shape != (B, H_q, S_q, D_v) or grad_out.shape != o.shape:
         raise ValueError(f"o {tuple(o.shape)} / grad_out {tuple(grad_out.shape)} must be (B={B}, H_q={H_q}, S_q={S_q}, D_v={D_v})")
-    _check_same_device(q, k=k, v=v, o=o, lse=lse, grad_out=grad_out, bias=bias)
+    if k.device != device or v.device != device or o.device != device or lse.device != device or grad_out.device != device or bias is not None:
+        _check_same_device(q, k=k, v=v, o=o, lse=lse, grad_out=grad_out, bias=bias)
     if bias is not None:
         bias = _mask_operand(bias, "bias", (B, H_q, S_q, S_kv), _BIAS_DTYPE_TO_CUDNN, "sdpa_bwd")
         if tuple(bias.shape[2:]) != (S_q, S_kv):
             raise ValueError(f"bias shape {tuple(bias.shape)} must be (1|B, 1|H_q, S_q={S_q}, S_kv={S_kv})")
-    bias_desc = _mask_desc(bias, _BIAS_DTYPE_TO_CUDNN)
+    bias_desc = None if bias is None else _mask_desc(bias, _BIAS_DTYPE_TO_CUDNN)
 
     # Descriptor contract (innermost dense, 16B-aligned base) — before the
     # strides are read and before dO is matched to O, so a repaired O does not
     # leave dO on the old layout.
-    q = _normalize_operand(q, "q", "sdpa_bwd")
-    k = _normalize_operand(k, "k", "sdpa_bwd")
-    v = _normalize_operand(v, "v", "sdpa_bwd")
-    o = _normalize_operand(o, "o", "sdpa_bwd")
+    q_stride = q.stride()
+    if q_stride[-1] != 1 or q.data_ptr() % 16:
+        q = _normalize_operand(q, "q", "sdpa_bwd")
+        q_stride = q.stride()
+    k_stride = k.stride()
+    if k_stride[-1] != 1 or k.data_ptr() % 16:
+        k = _normalize_operand(k, "k", "sdpa_bwd")
+        k_stride = k.stride()
+    v_stride = v.stride()
+    if v_stride[-1] != 1 or v.data_ptr() % 16:
+        v = _normalize_operand(v, "v", "sdpa_bwd")
+        v_stride = v.stride()
+    o_stride = o.stride()
+    if o_stride[-1] != 1 or o.data_ptr() % 16:
+        o = _normalize_operand(o, "o", "sdpa_bwd")
+        o_stride = o.stride()
 
     if lse.dtype != torch.float32:
         raise ValueError(f"lse must be float32, got {lse.dtype}")
@@ -997,6 +1063,7 @@ def _sdpa_bwd_dense(
         lse = lse.clone(memory_format=torch.contiguous_format)
     lse = lse.reshape(B, H_q, S_q, 1)
     grad_out = _grad_out_operand(grad_out, o)
+    do_stride = grad_out.stride()
 
     # Gradients adopt the corresponding input's layout; a broadcast/overlapping
     # input has no usable gradient layout, so fall back to packed there.
@@ -1007,7 +1074,7 @@ def _sdpa_bwd_dense(
 
     key = (
         "sdpa_bwd_dense",
-        q.dtype,
+        dtype,
         B,
         H_q,
         H_k,
@@ -1016,11 +1083,11 @@ def _sdpa_bwd_dense(
         S_kv,
         D_qk,
         D_v,
-        tuple(q.stride()),
-        tuple(k.stride()),
-        tuple(v.stride()),
-        tuple(o.stride()),
-        tuple(grad_out.stride()),
+        q_stride,
+        k_stride,
+        v_stride,
+        o_stride,
+        do_stride,
         dq_stride,
         dk_stride,
         dv_stride,
@@ -1031,15 +1098,15 @@ def _sdpa_bwd_dense(
         window_right,
         is_deterministic,
         bias_desc,
-        q.device,
+        device,
     )
 
-    handle = _get_handle(q.device)
+    handle = _get_handle(device)
     g, ws, tensor_uids = _cached_graph(
         key,
         lambda: _build_bwd_graph(
             handle,
-            dtype=q.dtype,
+            dtype=dtype,
             B=B,
             H_q=H_q,
             H_k=H_k,
@@ -1055,11 +1122,11 @@ def _sdpa_bwd_dense(
             causal_bottom_right=causal_bottom_right,
             window_left=window_left,
             window_right=window_right,
-            q_stride=q.stride(),
-            k_stride=k.stride(),
-            v_stride=v.stride(),
-            o_stride=o.stride(),
-            do_stride=grad_out.stride(),
+            q_stride=q_stride,
+            k_stride=k_stride,
+            v_stride=v_stride,
+            o_stride=o_stride,
+            do_stride=do_stride,
             stats_stride=stats_stride,
             is_deterministic=is_deterministic,
             is_thd=False,
@@ -1070,10 +1137,10 @@ def _sdpa_bwd_dense(
         ),
     )
 
-    dq = torch.empty_strided((B, H_q, S_q, D_qk), dq_stride, dtype=q.dtype, device=q.device)
-    dk = torch.empty_strided((B, H_k, S_kv, D_qk), dk_stride, dtype=q.dtype, device=q.device)
-    dv = torch.empty_strided((B, H_v, S_kv, D_v), dv_stride, dtype=q.dtype, device=q.device)
-    workspace = torch.empty(max(ws, 1), dtype=torch.uint8, device=q.device)
+    dq = torch.empty_strided((B, H_q, S_q, D_qk), dq_stride, dtype=dtype, device=device)
+    dk = torch.empty_strided((B, H_k, S_kv, D_qk), dk_stride, dtype=dtype, device=device)
+    dv = torch.empty_strided((B, H_v, S_kv, D_v), dv_stride, dtype=dtype, device=device)
+    workspace = None if ws == 0 else torch.empty(ws, dtype=torch.uint8, device=device)
 
     buffers = [q, k, v, o, grad_out, lse, dq, dk, dv]
     if bias is not None:
@@ -1123,7 +1190,15 @@ def _sdpa_bwd_impl(
             raise ValueError("bias is dense-only (a packed graph has no [B, H, S_q, S_kv] scores)")
     elif q.ndim != 4:
         raise ValueError(f"dense path expects BHSD tensors, got q.ndim={q.ndim}")
-    _check_io_dtypes("sdpa_bwd", grad_out=grad_out, q=q, k=k, v=v, o=o)
+    dtype = q.dtype
+    if (
+        (dtype is not torch.bfloat16 and dtype is not torch.float16)
+        or grad_out.dtype is not dtype
+        or k.dtype is not dtype
+        or v.dtype is not dtype
+        or o.dtype is not dtype
+    ):
+        _check_io_dtypes("sdpa_bwd", grad_out=grad_out, q=q, k=k, v=v, o=o)
 
     if not is_thd:
         return _sdpa_bwd_dense(
@@ -1202,7 +1277,7 @@ def _sdpa_bwd_impl(
     dq = torch.empty(T_q, H_q, D_qk, dtype=q.dtype, device=q.device)
     dk = torch.empty(T_kv, H_k, D_qk, dtype=q.dtype, device=q.device)
     dv = torch.empty(T_kv, H_v, D_v, dtype=q.dtype, device=q.device)
-    workspace = torch.empty(max(ws, 1), dtype=torch.uint8, device=q.device)
+    workspace = None if ws == 0 else torch.empty(ws, dtype=torch.uint8, device=q.device)
 
     buffers = [q, k, v, o, grad_out, lse, dq, dk, dv]
     metadata = prepare_varlen_metadata(
