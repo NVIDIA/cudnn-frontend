@@ -82,8 +82,8 @@ python cutedsl_fusion_benchmarks.py --output-dir results
 
 The results below were generated with the default shape
 (`experts=8, tokens/expert=4096, K=8192, N=4096`, `bf16`) using
-`torch 2.12.0a0+nv26.05`, `transformer-engine 2.15.0`,
-`nvidia-cudnn-frontend 1.23.0`, and `nvidia-cutlass-dsl 4.4.1`.
+`torch 2.13.0a0+9186a08b2c.nv26.07`, `transformer-engine 2.17.0+2e559f06`,
+`nvidia-cudnn-frontend 1.33.0`, and `nvidia-cutlass-dsl 4.8.1`.
 
 ### B200
 
