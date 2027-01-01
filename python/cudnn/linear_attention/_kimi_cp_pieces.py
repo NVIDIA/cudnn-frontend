@@ -505,37 +505,28 @@ class CrossingPieceExchange:
                 for r in range(first, last + 1):
                     self.frag_counts[r] = 1
 
-        # Partition this rank's slab into wholly-local batches and crossing fragments.
-        lo = rank * self.slab
-        hi = lo + self.slab
-        self.blocks = []  # local PieceBlocks (index 0..len(local)-1) for single-chunk checks & offset_tensors
-        self.local_blocks = []
-        local_bounds = []
-        for a, b in zip(bounds, bounds[1:]):
-            if b <= lo or a >= hi:
-                continue
-            if a >= lo and b <= hi:
-                if not local_bounds:
-                    local_bounds.append(a - lo)
-                local_bounds.append(b - lo)
-            else:
-                if local_bounds:
-                    for batch, short in _local_batches(local_bounds):
-                        cu = torch.tensor([x - batch[0] for x in batch], dtype=torch.int32, device=device)
-                        blk = PieceBlock(slice(batch[0], batch[-1]), cu, None, short)
-                        self.local_blocks.append(blk)
-                        self.blocks.append(blk)
-                    local_bounds = []
-        if local_bounds:
-            for batch, short in _local_batches(local_bounds):
-                cu = torch.tensor([x - batch[0] for x in batch], dtype=torch.int32, device=device)
-                blk = PieceBlock(slice(batch[0], batch[-1]), cu, None, short)
-                self.local_blocks.append(blk)
-                self.blocks.append(blk)
+        # Only the slab endpoints can cross a rank boundary. Everything
+        # between the first and last local document boundaries is independent.
+        self.hopper = hopper
+        self.blocks = self._local_blocks(256)
+        self.max_local_sequences = max((len(b.cu) - 1 for b in self.blocks), default=0)
 
         self._by_heads = {}
         self._by_heads_ready = {}
         self._local_chains = {}
+
+    def _local_blocks(self, limit):
+        lo = self.rank * self.slab
+        start = bisect_left(self.bounds, lo)
+        stop = bisect_right(self.bounds, lo + self.slab)
+        if stop - start < 2:
+            return []
+        local = [x - lo for x in self.bounds[start:stop]]
+        blocks = []
+        for batch, short in _local_batches(local, limit):
+            cu = torch.tensor([x - batch[0] for x in batch], dtype=torch.int32, device=self.device)
+            blocks.append(PieceBlock(slice(batch[0], batch[-1]), cu, None, short))
+        return blocks
 
     def _get_local_chain(self, heads, v, k, pieces, reverse, has_seed, has_tail, emit_summary, emit_states):
         from .frost.common.piece_chain import build_state_chain
@@ -575,6 +566,14 @@ class CrossingPieceExchange:
             return sched
         from ._kimi_cp_boundary import _middle_piece_count
 
+        # Hopper backward launches one grid.y slot per (sequence, head).
+        # Keep the usual blocks when they fit. Cache smaller batches per head
+        # count so backward reuses exactly the same cuts as its forward.
+        limit = 65535 // heads if self.hopper else None
+        blocks = self.blocks
+        if limit is not None and self.max_local_sequences > limit:
+            blocks = self._local_blocks(limit)
+
         slab, rank = self.slab, self.rank
         # The exclusive scan needs only the fragment continuing to the next
         # rank in its direction. Two documents meeting on one rank can share
@@ -591,6 +590,8 @@ class CrossingPieceExchange:
             hi = min(b - rank * slab, slab)
             length = hi - lo
             pieces = _middle_piece_count(length, heads, self.sms) if length >= 4096 else 1
+            if limit is not None:
+                pieces = min(pieces, limit)
             cuts = _fragment_cuts(length, pieces)
             rank_frags.append((lo, hi, cuts))
             # All ranks in this document are active, so only its global row base shifts.
@@ -598,11 +599,11 @@ class CrossingPieceExchange:
             frag_spans.append((first - padding, last + 1 - padding, rank - first, rank - first + 1))
             frag_piece_counts.append(len(cuts) - 1)
 
-        # Merge contiguous crossing fragments on this rank (no local docs in between) into ONE KDA/summary call!
+        # Merge adjacent fragments only when the combined scan fits.
         crossing_runs = []
         for f_lo, f_hi, cuts in rank_frags:
             np = len(cuts) - 1
-            if crossing_runs and crossing_runs[-1][1] == f_lo:
+            if crossing_runs and crossing_runs[-1][1] == f_lo and (limit is None or crossing_runs[-1][3] + np <= limit):
                 prev_lo, prev_hi, prev_cuts, prev_np = crossing_runs[-1]
                 shift = f_lo - prev_lo
                 merged_cuts = prev_cuts + [shift + c for c in cuts[1:]]
@@ -620,9 +621,9 @@ class CrossingPieceExchange:
             scan = HeadExchange(self.frag_counts, frag_spans, self.device, documents, heads, rank)
         else:
             scan = PieceScan(self.frag_counts, frag_spans, self.device)
-        sched = (scan, run_objs, tuple(frag_piece_counts))
+        sched = (scan, run_objs, tuple(frag_piece_counts), blocks)
         self._by_heads[heads] = sched
-        if self.device.type == "cuda" and run_objs:
+        if self.device.type == "cuda" and (run_objs or blocks is not self.blocks):
             init_stream = torch.cuda.current_stream(self.device)
             self._by_heads_ready[heads] = (init_stream, init_stream.record_event())
         return sched
@@ -670,7 +671,7 @@ class CrossingPieceExchange:
 
         q, k, v, g, _ = inputs
         heads = g.shape[1]
-        scan, crossing_runs, frag_piece_counts = self._schedule_for_heads(heads)
+        scan, crossing_runs, frag_piece_counts, blocks = self._schedule_for_heads(heads)
         current = torch.cuda.current_stream(self.device)
         stream_id = current.cuda_stream
         for _, cu, _ in crossing_runs:
@@ -706,7 +707,9 @@ class CrossingPieceExchange:
                 frames["m_loc"] = (m_loc,)
 
         # ---- 2. Run local batches (zero summaries, zero communication) ---------------
-        for i, block in enumerate(self.local_blocks):
+        for i, block in enumerate(blocks):
+            if blocks is not self.blocks:
+                block.cu.record_stream(current)
             interval = 0 if block.single_chunk else cadence
             rq, rk, rv, rg, rbeta = (x[block.tokens] for x in inputs)
             out = run_kda_fwd(
@@ -727,7 +730,7 @@ class CrossingPieceExchange:
 
         # ---- 3. Run crossing fragment(s) with exact boundary states ------------------
         row_off = 0
-        base_idx = len(self.local_blocks)
+        base_idx = len(blocks)
         for j, (tok_slice, cu, np) in enumerate(crossing_runs):
             rq, rk, rv, rg, rbeta = (x[tok_slice] for x in inputs)
             bnd = crossing_boundary[row_off : row_off + np]
@@ -758,7 +761,7 @@ class CrossingPieceExchange:
 
         _, k, v, g, _ = inputs
         heads = g.shape[1]
-        scan, crossing_runs, frag_piece_counts = self._schedule_for_heads(heads)
+        scan, crossing_runs, frag_piece_counts, blocks = self._schedule_for_heads(heads)
         current = torch.cuda.current_stream(self.device)
         stream_id = current.cuda_stream
         for _, cu, _ in crossing_runs:
@@ -803,7 +806,9 @@ class CrossingPieceExchange:
                 crossing_boundary = self._expand_local_frags(g_loc, m_loc, frag_ends, frag_piece_counts, True, stream_id)
 
         # ---- 2. Run local batches (zero summaries, zero communication) ---------------
-        for i, block in enumerate(self.local_blocks):
+        for i, block in enumerate(blocks):
+            if blocks is not self.blocks:
+                block.cu.record_stream(current)
             interval = 0 if block.single_chunk else cadence
             rq, rk, rv, rg, rbeta = (x[block.tokens] for x in inputs)
             _, checkpoints = saved.frames[i]
@@ -828,7 +833,7 @@ class CrossingPieceExchange:
 
         # ---- 3. Run crossing fragment(s) with exact boundary states ------------------
         row_off = 0
-        base_idx = len(self.local_blocks)
+        base_idx = len(blocks)
         for j, (tok_slice, cu, np) in enumerate(crossing_runs):
             rq, rk, rv, rg, rbeta = (x[tok_slice] for x in inputs)
             bnd = crossing_boundary[row_off : row_off + np]

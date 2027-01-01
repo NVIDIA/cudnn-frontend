@@ -22,7 +22,7 @@ def kda_cp_forward(
     Each rank supplies local Q/K/V as [T, H, 128] in the same FP16 or BF16
     dtype. Hout is max(Hq, Hv), the smaller count must divide the larger and
     Hk must equal Hq or Hv. Hout must match across CP ranks.
-    On SM90, Q/K/V must be BF16 with equal head counts. Pass use_qk_l2norm=True
+    SM90 requires BF16 Q/K/V with equal head counts up to 65535. Pass use_qk_l2norm=True
     for raw Q/K. This applies x / sqrt(sum(x**2) + 1e-6) per token and head in
     FP32, then casts back to the input dtype. Backward includes its derivative.
     Otherwise the caller supplies normalized Q/K.
@@ -74,7 +74,8 @@ def kda_cp_backward(dO, saved):
     d_dt_bias. Sum replicated parameter gradients across CP ranks in training.
     dO has the local output's shape, device and dtype. Pass the saved state
     returned by the corresponding forward. Broadcast, non-unit inner strides and TMA-incompatible
-    alignments on dO are materialized; on SM90 padded dO views are also packed. Each newly allocated gradient matches its input's
+    alignments on dO are materialized. SM90 also packs padded dO views.
+    Each newly allocated gradient matches its input's
     shape, device and dtype. Group members call in matching order. A different
     CUDA stream may consume the saved state while the plan remains open.
     """

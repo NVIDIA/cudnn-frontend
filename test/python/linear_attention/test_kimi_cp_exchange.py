@@ -112,6 +112,10 @@ def test_short_chain_dispatch(monkeypatch):
         grouped = q.expand(-1, 2, -1)
         with pytest.raises(ValueError, match="equal head counts"):
             kda_cp_forward(grouped, q, q, grouped, grouped[:, :, 0], plan=plan)
+        too_many = q.expand(-1, 65536, -1)
+        with monkeypatch.context() as check, pytest.raises(ValueError, match="65535"):
+            check.setattr("cudnn.linear_attention.kimi_cp._aligned_thd", Mock(side_effect=AssertionError("unexpected packing")))
+            kda_cp_forward(too_many, too_many, too_many, too_many, too_many[:, :, 0], plan=plan)
         for options, error in (({"checkpoint_every_n_tokens": 16}, "checkpoint_every_n_tokens"), ({"use_qk_l2norm": 1}, "use_qk_l2norm")):
             with pytest.raises((TypeError, ValueError), match=error):
                 kda_cp_forward(q, q, q, q, q[:, :, 0], plan=plan, **options)
@@ -150,7 +154,7 @@ def test_crossing_scan_discards_padding(monkeypatch):
 
     # Ranks 0, 3 and 7 are local-only. Two crossing documents meet on rank 5.
     exchange = CrossingPieceExchange([0, 8, 24, 32, 44, 56, 64], 8, 5, torch.device("cpu"))
-    scan, _, _ = exchange._schedule_for_heads(32)
+    scan, _, _, _ = exchange._schedule_for_heads(32)
 
     def gather(out, local, group):
         assert out.shape[0] == 8 * len(local)
@@ -178,7 +182,7 @@ def test_head_exchange_junction(monkeypatch, heads, rank):
 
     plan = SimpleNamespace(group=None, sent_bytes=0, received_bytes=0)
     exchange = CrossingPieceExchange([0, 8, 20, 32], 4, rank, torch.device("cpu"), head_exchange=True)
-    scan, runs, _ = exchange._schedule_for_heads(heads)
+    scan, runs, _, _ = exchange._schedule_for_heads(heads)
     assert bool(runs) == (rank == 2)
     # Each crossing rank and head has a distinct value. Rank 2 owns heads
     # 5 and 6 in the uneven split, but receives all ten heads in order.
@@ -849,7 +853,7 @@ def test_auto_distributed_replay(monkeypatch):
         try:
             with _collective_checks(group):
                 assert c_plan.strategy == "pieces" and isinstance(c_plan.compact_pieces, CrossingPieceExchange)
-                c_scan, c_crossing_runs, c_frag_pieces = c_plan.compact_pieces._schedule_for_heads(c_heads)
+                c_scan, c_crossing_runs, c_frag_pieces, _ = c_plan.compact_pieces._schedule_for_heads(c_heads)
                 assert len(c_frag_pieces) == c_expected_fragments[dist.get_rank()]
                 assert c_scan.capacity == 1
             # Exercise both routes on one plan even on the smaller CP4/CP8 test groups.
@@ -970,7 +974,7 @@ def test_calibration_rejects_invalid_rank_samples(invalid):
 
 @pytest.mark.L0
 @pytest.mark.cpu_only_test
-def test_head_exchange_benchmark_cp16(tmp_path, monkeypatch):
+def test_head_exchange_benchmark_cp16(tmp_path, monkeypatch, capsys):
     import runpy
     import sys
     from pathlib import Path
@@ -990,6 +994,12 @@ def test_head_exchange_benchmark_cp16(tmp_path, monkeypatch):
     monkeypatch.setattr(torch.cuda, "set_device", device_setup)
     with pytest.raises(RuntimeError, match="reached CUDA setup"):
         runpy.run_path(str(benchmark), run_name="__main__")
+
+    sys.argv.extend(["--heads", "15"])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(benchmark), run_name="__main__")
+    assert exc.value.code == 2
+    assert "at least one output head per rank" in capsys.readouterr().err
 
 
 @pytest.mark.L0
@@ -1376,6 +1386,27 @@ def test_short_boundary_planner_fallbacks():
 
 
 @pytest.mark.L0
+@pytest.mark.cpu_only_test
+def test_hopper_cp_scan_grid():
+    from cudnn.linear_attention._kimi_cp_pieces import CrossingPieceExchange
+
+    # 256 sequences fit at H=255 but exceed the backward grid by one at H=256.
+    device = torch.device("cpu")
+    exchange = CrossingPieceExchange(list(range(1025)), 4, 1, device, hopper=True)
+    for heads, counts in ((255, [256]), (256, [255, 1]), (255, [256])):
+        _, _, _, blocks = exchange._schedule_for_heads(heads)
+        assert [len(block.cu) - 1 for block in blocks] == counts
+        assert [i + block.tokens.start for block in blocks for i in block.cu.tolist()[:-1]] == list(range(256))
+        assert blocks[-1].tokens.stop == 256
+
+    junction = CrossingPieceExchange([0, 12, 24], 3, 1, device, hopper=True)
+    for heads, lengths in ((32767, [2]), (32768, [1, 1])):
+        runs = junction._schedule_for_heads(heads)[1]
+        assert [pieces for _, _, pieces in runs] == lengths
+        assert [i + span.start for span, cu, _ in runs for i in cu.tolist()[:-1]] == [0, 4]
+
+
+@pytest.mark.L0
 def test_crossing_piece_exchange_schedule():
     from cudnn.linear_attention._kimi_cp_pieces import CrossingPieceExchange, _fragment_cuts
 
@@ -1391,22 +1422,22 @@ def test_crossing_piece_exchange_schedule():
     bounds = [0, 16384, 32768, 3 * slab + 32768, size * slab]
     for rank in range(size):
         ex = CrossingPieceExchange(bounds, size, rank, torch.device("cpu"))
-        scan, crossing_runs, frag_piece_counts = ex._schedule_for_heads(96)
+        scan, crossing_runs, frag_piece_counts, blocks = ex._schedule_for_heads(96)
         # Exactly one crossing fragment per rank -> 1 wire row per rank regardless of local piece splits.
         assert list(scan.counts) == [1, 1, 1, 1]
         assert scan.capacity == 1
         assert len(crossing_runs) == 1
         if rank in (0, 3):
-            assert len(ex.local_blocks) == 1
+            assert len(blocks) == 1
             assert frag_piece_counts == (3,)
         else:
-            assert len(ex.local_blocks) == 0
+            assert len(blocks) == 0
             assert frag_piece_counts == (3,)
 
     # Both documents include rank 1 in their scans, but each direction only sends one row.
     bounds_two = [0, slab + 16384, 3 * slab + 16384, size * slab]
     ex_r1 = CrossingPieceExchange(bounds_two, size, 1, torch.device("cpu"))
-    scan, crossing_runs, frag_piece_counts = ex_r1._schedule_for_heads(96)
+    scan, crossing_runs, frag_piece_counts, _ = ex_r1._schedule_for_heads(96)
     assert scan.capacity == 1
     assert scan.spans == [(0, 2, 1, 2), (1, 4, 0, 1)]
     assert len(crossing_runs) == 1
@@ -1418,7 +1449,7 @@ def test_crossing_piece_exchange_schedule():
     bounds_cp8 = [0, 4096, 8192, 15360, 20480, 30720, 31744, 32768]
     for rank in range(8):
         ex = CrossingPieceExchange(bounds_cp8, 8, rank, torch.device("cpu"))
-        scan, crossing_runs, frag_piece_counts = ex._schedule_for_heads(32)
+        scan, crossing_runs, frag_piece_counts, _ = ex._schedule_for_heads(32)
         assert scan.capacity == 1
         if rank in (0, 1):
             assert crossing_runs == [] and frag_piece_counts == () and scan.spans == []
@@ -1479,19 +1510,16 @@ def test_cp_input_gradients(learn_amplitude, learn_bias):
 
 def _require_hopper_cp_runtime(device):
     import torch.distributed as dist
-    from cudnn.linear_attention.cake import compiler
-    from cudnn.linear_attention.frost.engine import check_frost_la_runtime
+    from cudnn.linear_attention.kimi_cp import _check_cp_runtime
 
-    ok = 1
-    try:
-        if check_frost_la_runtime("KDA CP", state_chain_only=True) != 90:
-            ok = 0
-        else:
-            compiler.nvrtc_version()
-            compiler.cuda_include_dirs()
-    except Exception:
-        ok = 0
-    available = torch.tensor(ok, device=device)
+    # All ranks must reach the same skip decision. Unexpected errors should
+    # fail the group before any participant enters plan preparation.
+    with _collective_checks(dist.group.WORLD):
+        try:
+            supported = _check_cp_runtime() == 90
+        except NotImplementedError:
+            supported = False
+    available = torch.tensor(int(supported), device=device)
     dist.all_reduce(available, op=dist.ReduceOp.MIN)
     if not available.item():
         pytest.skip("a participating rank has no compatible SM90 KDA CP environment")
@@ -1513,8 +1541,6 @@ def test_hopper_cp_safe_gate_l2norm(monkeypatch):
     if size not in (4, 8, 16) or "LOCAL_RANK" not in os.environ or not torch.cuda.is_available() or not dist.is_nccl_available():
         pytest.skip("requires torchrun with 4, 8 or 16 NCCL ranks")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
-    if torch.cuda.get_device_capability(device) != (9, 0):
-        pytest.skip("requires SM90 GPUs")
     torch.cuda.set_device(device)
     own_group = not dist.is_initialized()
     if own_group:
@@ -1526,6 +1552,15 @@ def test_hopper_cp_safe_gate_l2norm(monkeypatch):
         slab, heads = 32, 2 * size + 1
         total = size * slab
         bounds = torch.tensor([0, slab + 9, slab + 13, total - 5, total], dtype=torch.int32)
+        # Fail toolchain discovery on one rank, then reuse the communicator.
+        with monkeypatch.context() as missing, _collective_checks(group):
+            if rank == 1:
+                from unittest.mock import Mock
+
+                missing.setattr("cudnn.linear_attention.cake.compiler.nvrtc_version", Mock(side_effect=RuntimeError("missing NVRTC")))
+            with pytest.raises(NotImplementedError if rank == 1 else RuntimeError, match="NVRTC" if rank == 1 else "another rank"):
+                prepare_kda_cp(bounds, group, head_exchange=True)
+
         gen = torch.Generator().manual_seed(335)
 
         def draw(*shape):
@@ -1551,8 +1586,7 @@ def test_hopper_cp_safe_gate_l2norm(monkeypatch):
             return dict(output=out, **kda_cp_backward(dy[sl], saved))
 
         with closing(prepare_kda_cp(bounds, group)) as base, closing(prepare_kda_cp(bounds, group, head_exchange=True)) as exchange:
-            if not exchange.hopper:
-                pytest.skip("requires the SM90 KDA CP route")
+            assert base.hopper and exchange.hopper
             assert exchange.strategy_for_heads(heads) == "head_exchange"
             assert base.strategy_for_heads(heads) == "pieces"
             from cudnn.linear_attention.hopper.summary_engine import KdaSummaryHopperScanPlan

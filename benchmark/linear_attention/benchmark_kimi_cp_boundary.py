@@ -261,6 +261,8 @@ def main():
     if a.compare_head_exchange:
         if size not in (4, 8, 16, 32, 64):
             p.error("launch head exchange with 4, 8, 16, 32 or 64 ranks using torchrun")
+        if a.heads < size:
+            p.error("--compare-head-exchange requires at least one output head per rank")
     elif size not in (4, 8):
         p.error("launch with four or eight ranks using torchrun")
     if min(a.steps, a.repeats, a.heads, a.tokens) < 1 or a.tokens % size:

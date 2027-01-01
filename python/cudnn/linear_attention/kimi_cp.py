@@ -100,13 +100,13 @@ def _fragmented(bounds):
     return documents > 256 or (documents > 16 and 16 * documents >= bounds[-1] - bounds[0])
 
 
-def _local_batches(bounds):
+def _local_batches(bounds, limit=256):
     """Batch fragmented local documents, omitting periodic state for single-chunk documents."""
-    if not _fragmented(bounds):
+    if len(bounds) - 1 <= limit and not _fragmented(bounds):
         yield bounds, False
         return
-    for start in range(0, len(bounds) - 1, 256):
-        batch = bounds[start : start + 257]
+    for start in range(0, len(bounds) - 1, limit):
+        batch = bounds[start : start + limit + 1]
         lengths = [b - a for a, b in zip(batch, batch[1:])]
         long = [n for n in lengths if n > 16]
         if not long:
@@ -180,8 +180,9 @@ def prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, head_exchange=False):
     Set the current CUDA device before calling. Preparation initializes the
     communicator and confirms that all ranks built their plans from matching
     offsets. Each forward must use the same output head count on all ranks.
-    SM90 uses compact pieces for all packs. On SM100, eligible short chains
-    can use neighbor exchange with 64 output heads.
+    SM90 requires NVRTC and CUDA toolkit headers and uses compact pieces
+    for all packs. On SM100, eligible short chains can use neighbor exchange
+    with 64 output heads.
     Set head_exchange=True on every rank to shard compact
     crossing scans by output head using two all-to-alls per direction when
     there is at least one head per rank. Neighbor routes keep priority.
@@ -240,18 +241,24 @@ def _prepare_strategy(strategy=None, pieces_per_rank=None, boundary_split=None):
     return strategy
 
 
-def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split, head_exchange):
+def _check_cp_runtime():
+    """Check the local scan and compilation prerequisites before the readiness vote."""
     from .frost.engine import check_frost_la_runtime
 
-    hopper = check_frost_la_runtime("KDA CP", state_chain_only=True) == 90
-    if hopper:
+    sm = check_frost_la_runtime("KDA CP", state_chain_only=True)
+    if sm == 90:
         try:
             from .cake import compiler
 
             compiler.nvrtc_version()
             compiler.cuda_include_dirs()
-        except Exception as exc:
+        except (ImportError, OSError, RuntimeError) as exc:
             raise NotImplementedError(f"KDA CP on SM90 requires NVRTC and CUDA headers: {exc}") from exc
+    return sm
+
+
+def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split, head_exchange):
+    hopper = _check_cp_runtime() == 90
     size, rank = dist.get_world_size(cp_group), dist.get_rank(cp_group)
     layout = Layout.from_bounds(bounds, size, rank)
     if layout.offsets[-1] > torch.iinfo(torch.int32).max:
@@ -457,7 +464,7 @@ def kda_cp_forward(
     Accepts matching FP16 or BF16 Q/K/V, gate logits (or log gates with safe_gate=False) and activated beta, equal 128-wide
     heads, and checkpoint intervals divisible by 16 (default 16, zero disables periodic checkpoints). The smaller of Hq and Hv must divide the
     larger. Hk must equal either count, and output and dO have max(Hq, Hv) heads.
-    SM90 requires BF16 Q/K/V with equal head counts and no periodic checkpoints
+    SM90 requires BF16 Q/K/V with equal head counts up to 65535 and no periodic checkpoints
     (the default on SM90). Set use_qk_l2norm=True for raw Q/K, including the
     normalization derivative in backward. Otherwise supply normalized Q/K.
     Lazy negative views are materialized before communication.
@@ -484,6 +491,8 @@ def kda_cp_forward(
         raise TypeError("use_qk_l2norm must be a bool")
     if plan.hopper and (q.dtype != torch.bfloat16 or q.shape[1] != v.shape[1]):
         raise ValueError("SM90 KDA CP requires BF16 Q/K/V with equal head counts")
+    if plan.hopper and heads > 65535:
+        raise ValueError("SM90 KDA CP supports at most 65535 heads")
     gate = {}
     if safe_gate:
         for name, param, shape in (("a_log", a_log, (heads,)), ("dt_bias", dt_bias, (heads, 128))):

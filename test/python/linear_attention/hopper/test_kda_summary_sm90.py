@@ -192,6 +192,37 @@ def make_graph(x, backward=False, transition=True, seeded=True):
     return graph, tensors, state_t, transition_t, bindings, state, trans
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+def test_packed_forward_warm_refill():
+    from cudnn.linear_attention.ops.common import get_handle
+    from warm_stress import StressCase, assert_warm_stress
+
+    # A zero seed gives the same recurrence through the general kernel.
+    # Each wide CTA reloads the shared tile twice, ending with one token.
+    lengths, heads = (33,) * 5, 32
+    x = make_case(lengths, heads=heads)
+    x["state"].zero_()
+    expected = outputs(run(x, seeded=True))
+    graph, _, _, _, bindings, state, transition = make_graph(x, seeded=False)
+    workspace = state.new_empty(0, dtype=torch.uint8)
+    handle = get_handle(state.device)
+
+    def launch():
+        graph.execute(bindings, workspace, handle=handle)
+
+    assert_warm_stress(
+        StressCase(
+            "kda-summary-sm90-packed-forward",
+            launch,
+            dict(state=state, transition=transition),
+            thread_blocks=2 * heads * len(lengths),
+            refills_per_launch=2,
+            reference=expected,
+        )
+    )
+
+
 @pytest.mark.parametrize("backward, heads", [(False, 2), (False, 32), (True, 2)], ids=["fwd", "fwd-wide", "bwd"])
 def test_unseeded_summary_dispatch_on_rebind(backward, heads, monkeypatch):
     from cudnn.linear_attention.cake import compiler

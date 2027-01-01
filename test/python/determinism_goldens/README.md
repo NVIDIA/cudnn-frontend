@@ -5402,7 +5402,7 @@ rebinding with strided outputs. Mixed weak, threshold and underflowing
 gates span up to 1,025 tokens. The general and reverse paths retain one
 warp per row.
 
-The direct suite passed 68 cases and the reverse scan suite passed 22,
+At `dc7d15ca6` the direct suite passed 68 cases and the reverse scan suite passed 22,
 with zero failures or skips under a same-runtime comparison. The harness
 selected SM90, supplied the handle fixture and compared payloads separately
 from runtime metadata. All four committed direct summary records matched
@@ -5427,6 +5427,11 @@ Compute Sanitizer memcheck and racecheck reported zero errors or hazards
 on the same cubin with 32 heads, lengths 1/0/17 and padded state outputs.
 The Python binding reported 43 `cuGetProcAddress_v2` API errors under
 memcheck with both versions. Device-memory checks were clean.
+
+Those runs used a standalone launch harness. The separate
+`test_packed_forward_warm_refill` exercises both bound output buffers through
+the graph API. It compares each with a zero-seeded general-kernel reference
+and requires the warm-stress control to reproduce before reporting a pass.
 
 For standard collection, run the following from `test/python`. The measured
 run used `--noconftest` with the fixture and payload checks described above.
@@ -5864,7 +5869,7 @@ torchrun --standalone --nproc-per-node=8 -m pytest --noconftest -q -o addopts=''
 
 Run `torchrun --standalone --nproc-per-node=4 -m pytest -m L0 linear_attention/test_kimi_cp_exchange.py::test_hopper_cp_safe_gate_l2norm` from `test/python`. The test uses an uneven head split, a local document between two crossing fragments, BF16 activations and a non-default gate bound. Compact AllGather supplies the byte reference. The FP64 comparison includes the sum of replicated parameter gradients across the group.
 
-On H200 with CUDA 13.0 and CuTeDSL 4.8.0, this test passed on 4, 8 and 16 ranks. Output and seven local gradients matched compact AllGather byte for byte, including forward replay with padded inputs on another stream, followed by backward on the original stream with a dense misaligned upstream gradient. The test checks that the state-only reverse scan runs. A separate impulse with preactivated gates checked the exact output and five gradients on the same plan. Batch invariance and equality across reverse kernels remain outside this check.
+At `dc7d15ca6` this test passed on 4, 8 and 16 H200s with CUDA 13.0 and CuTeDSL 4.8.0. Output and seven local gradients matched compact AllGather byte for byte, including forward replay with padded inputs on another stream, followed by backward on the original stream with a dense misaligned upstream gradient. The test checks that the state-only reverse scan runs. A separate impulse with preactivated gates checked the exact output and five gradients on the same plan. Batch invariance and equality across reverse kernels remain outside this check.
 
 ### Packed KDA safe-gate replay on SM100
 
