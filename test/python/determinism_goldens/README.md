@@ -16915,6 +16915,201 @@ specific defect. SM103 and untested shapes remain unverified.
 Evidence (logs, XML, provenance, before/after sources and PTX) is under
 `glu_canonical_validation/hadamard_sync_fix_20261119/` in the validation workspace.
 
+### Hadamard SReLU epilogue: two-stage ACT/RHT handoff — SM103, 2026-12-16 (PT)
+
+The `grouped_gemm_glu_hadamard_wrapper_sm100` forward epilogue changed its
+synchronization and its reduction structure, not its formula. The activation
+warps write C and D into one of two shared-memory stages. The RHT store warp
+issues both TMA stores and frees a stage once the stores have read it, behind
+a read of every value its lanes loaded (Rule 11). The post-RHT amax loads two D
+columns per 32-bit word and runs the 16-point transform in packed FP32. Both
+amaxes keep an FP32 maximum and round it once per tile, which equals rounding
+every element (round-to-nearest is monotone and odd and keeps NaN). They then
+reduce per warp into the per-expert atomics. Amax and PostRhtAmax matched
+develop's exactly, and C and D matched by fingerprint, on three MoE FC1 token-count vectors. These had 8
+experts, N=10240, K=3072 and 49K to 115K tokens, with use_dynamic_sched,
+tanh clamp 16 and TE's sign mask `0xD7E8`, and both RHT paths were compared.
+The C and D fingerprints are three sums of the bit patterns (plain, squared
+and position-weighted): strong evidence, not a byte comparison.
+
+Runtime: one NVIDIA GB300 (SM103, 152 SMs), PyTorch 2.14.0a0+b2c75dd062.nv26.09,
+CUDA 13.4, cuDNN backend 9.26.0, CuTe DSL 4.8.0. The source was develop
+`690340523` plus this change, loaded through a source overlay. The overlay
+printed each kernel module's path, and all of them resolved to the change.
+
+```bash
+cd test/python
+python -m pytest -m L0 gemm/cutedsl/test_grouped_gemm_glu_hadamard.py \
+  gemm/cutedsl/test_grouped_gemm_glu_hadamard_determinism.py -rA   # 99 passed, 1 skipped
+```
+
+- Hadamard suite: 76 passed, 1 skipped. This includes the new
+  `test_grouped_gemm_glu_hadamard_srelu_amaxes_match_dsrelu_regeneration`
+  (`no_reuse`, `reuse`). With clamp 16 and sign mask `0xD7E8`, the activation
+  the dSReLU backward regenerates from the saved C equals D byte for byte, and
+  Amax and PostRhtAmax are its amaxes.
+- Determinism suite: 23 passed, covering stage reuse at K=1792/4096 with
+  static and dynamic scheduling, dense and discrete SMEM RHT and dense TMEM
+  RHT, plus asymmetric arrival, warm stress (the unsafe control failed 200 of
+  200 launches) and graph reset on skip.
+- An earlier revision ran the remaining suites with `-m "L0 or L1"`. That
+  revision had the same handoff and per-element scalar transform loads, with
+  per-tile shared-memory amax reductions. The suites were
+  `test_grouped_gemm_glu_hadamard_determinism.py`,
+  `test_grouped_gemm_glu_hadamard_layout.py`, `test_tma_store_buffer_reuse.py`,
+  `test_grouped_gemm_srelu.py` and `test_grouped_gemm_dsrelu.py`, and they gave
+  267 passed and 160 skipped (support skips). The two-GPU wrapper-cache test
+  also passed on that revision.
+- An intermediate revision viewed the swizzled D stage through
+  `cute.recast_tensor`. That view drops the swizzle, so its PostRhtAmax was wrong
+  in all 50 shared-memory-RHT cases, while C, D, Amax and the TMEM path stayed
+  correct. The final revision builds the 32-bit view from the shared-storage
+  member with the swizzle kept. The same check now covers that view.
+- The runs above used a revision that still read two experiment-only
+  environment variables, whose branches are compile-time dead at their
+  defaults. The final source removes them, and its results follow.
+
+Final source, rerun on a second GB300 (SM103, 152 SMs, driver 580.167.08)
+with PyTorch 2.13.0a0+9186a08b2c.nv26.07, CUDA 13.3, cuDNN backend 9.24.0 and
+CuTe DSL 4.8.0. The package was the final source's Python files over the
+native module of the `nvidia-cudnn-frontend` 1.35.1 wheel; conftest printed
+the final source's path. Each command ran with `-p no:cacheprovider -v -rfEs`.
+
+```bash
+cd test/python
+export CUDNN_TEST_NO_ISOLATION=1
+CUDA_VISIBLE_DEVICES=0,1 python -m pytest -m L0 gemm/cutedsl/test_grouped_gemm_glu_hadamard.py \
+  gemm/cutedsl/test_grouped_gemm_glu_hadamard_determinism.py \
+  gemm/cutedsl/test_sm110_amax_reduction.py                     # 120 passed
+CUDA_VISIBLE_DEVICES=0 python -m pytest -m "L0 or L1" gemm/cutedsl/test_grouped_gemm_srelu.py \
+  gemm/cutedsl/test_grouped_gemm_dsrelu.py \
+  gemm/cutedsl/test_grouped_gemm_glu_hadamard_layout.py          # 239 passed, 160 skipped
+CUDA_VISIBLE_DEVICES=0 python -m pytest -m L0 gemm/cutedsl/test_tma_store_buffer_reuse.py   # 5 passed
+CUDA_VISIBLE_DEVICES=0 python -m pytest -m L0 gemm/cutedsl/test_grouped_gemm_glu.py         # 363 passed, 278 skipped
+```
+
+- Hadamard suite: 77 passed, none skipped. With two GPUs visible, the
+  two-device wrapper-cache test ran; the new forward/backward test passed in
+  both of its cases. Determinism suite: 23 passed. SM110 amax-reduction
+  checks: 20 passed.
+- The SReLU, dSReLU and layout suites, the determinism suite and
+  `test_tma_store_buffer_reuse.py` add up to 267 passed and 160 skipped, the
+  same counts as the earlier revision. Every skip is a support skip.
+- `test_grouped_gemm_glu.py`: every skip is a support skip; 8 tests above L0
+  were deselected.
+- `gemm/jax/test_grouped_gemm_glu_hadamard_jax.py` was skipped: the image has
+  no JAX. The JAX entry point is unverified.
+- Amax and PostRhtAmax of the final source equalled develop's, and the C and
+  D fingerprints matched, on all five FC1 token-count vectors
+  timed for `benchmark/nvfp4_fc1`, in every round. In every run, the TMEM path's D
+  fingerprint and PostRhtAmax equalled the shared-memory path's. SM100 is
+  unverified.
+
+Review fixes, same machine and stack, 2026-12-18 (PT). The final source gained
+a logical-N guard on the C/D stores and both amax folds for cluster-N CTAs past
+the output's N. New L0 test
+`test_grouped_gemm_glu_hadamard_srelu_discrete_cluster_n_past_logical_n`
+(both post-RHT paths): discrete weights, one expert, M=N=K=256, cluster (2, 2),
+five launches compared byte for byte with cluster (2, 1). It also passed on the
+unguarded PR head, so the race was not observed on this GB300.
+
+```bash
+cd test/python
+export CUDNN_TEST_NO_ISOLATION=1
+CUDA_VISIBLE_DEVICES=0,1 python -m pytest -m L0 gemm/cutedsl/test_grouped_gemm_glu_hadamard.py \
+  gemm/cutedsl/test_grouped_gemm_glu_hadamard_determinism.py               # 102 passed
+CUDA_VISIBLE_DEVICES=0 python -m pytest -m "L0 or L1" gemm/cutedsl/test_grouped_gemm_glu_hadamard_layout.py \
+  gemm/cutedsl/test_tma_store_buffer_reuse.py                             # 40 passed
+```
+
+- The harness compared the TMEM path's D with the shared-memory path's byte
+  for byte against a NaN-filled destination: equal on `median_total`,
+  `max_total` and `min_total`, both rounds. Amaxes and fingerprints equalled
+  the unguarded PR head's.
+
+Compiled release order (Rule 11), 2026-12-29 (PT). This ran on a GB300
+(SM103) with the same software, and the SASS was disassembled with CUDA 13.3
+`nvdisasm`. Each rendering was compiled through `GroupedGemmGluHadamardSm100`
+without launching it (8 experts, N=10240, K=3072, MMA tile (256, 256), cluster
+(2, 1)). It was compiled twice with `CUTE_DSL_KEEP=ptx,cubin`, once as shipped
+and once with `CUTE_DSL_LINEINFO=1`. In every rendering the two cubins had the
+same instruction stream, so the shipped SASS (`nvdisasm -c`) took its source
+lines from the line-info twin. Two passes ran over the SASS control-flow graph,
+back-edges included:
+
+- A data-flow pass followed every register loaded from shared or tensor memory
+  until an instruction read it. A predicated read did not count.
+- A branch-aware pass checked that no path from a C/D TMA store (`UTMASTG`)
+  reaches a stage release without the store warp's `DEPBAR.LE SB0, 0x0`
+  (`cp.async.bulk.wait_group.read 0`).
+
+There were 17 renderings, all with BF16 C/D, dense weights, the dynamic
+scheduler and sign mask `0xD7E8` unless noted:
+
+- SReLU, with tanh clamp off or 16, on both post-RHT amax paths, with
+  `vector_f32` off and on (8 renderings).
+- At clamp 16, one change each: sign mask 0; FP16 C/D and discrete weights on
+  both paths; the static scheduler.
+- SwiGLU on both paths, with sign mask 0.
+
+Leaving out `post_rht_amax` compiles the same kernel, because the API then
+allocates the buffer itself. The branch with no post-RHT amax is therefore not
+reachable through the API.
+
+Each rendering was compiled under CuTe DSL 4.8.0 and under the container's
+bundled DSL build. Discrete weights with the TMEM path do not compile under the
+bundled build (`cute.derefine` fails to legalize). The PR base fails the same
+way, so this change did not cause it. Every other rendering compiled. The same
+results held under both DSLs:
+
+- **Shared-memory path.** The 16 32-bit `LDS` of `hadamard_smem_load_pairs`
+  feed the `IADD3` chain of `consume_then_arrive`. That chain is masked by a
+  `LOP3` with the release-zero argument and added into the `LEA` of the
+  barrier address. The release (`SYNCS.ARRIVE.TRANS64.A1T0`) is reached with
+  none of them unread. The store warp reaches it only through
+  `DEPBAR.LE SB0, 0x0`. In the GEMM kernel's PTX entry,
+  `warm_stress.release_dependence` finds exactly one arrive whose address goes
+  through the release-zero mask. That address is computed from 16 loaded
+  registers.
+- **TMEM path.** Each `hadamard_tmem_round` issues 16 `LDS.U16` and packs
+  them into one `STTM`. It waits for that store with `FENCE.VIEW.ASYNC.T`
+  (`tcgen05.wait::st`) before its Hadamard-barrier arrive. None of the 16 is
+  unread at that arrive. Every `LDTM` destination is read before those arrives
+  and before the stage release. The stage release (`consumer_release`) is
+  reached with no stage or tensor-memory register unread, and only through the
+  store wait.
+- **Back-edges.** No back-edge carries an unread stage or tensor-memory
+  register. This covers the subtile loop, the tile loop and the barrier-wait
+  retry loops.
+- **Other unread loads.** On the TMEM path, one to three other loaded
+  registers reach the stage release unread. They are tile-info words and the
+  tensor-memory address, read from shared memory that the stage barrier does
+  not guard.
+
+This check covers the stage handoff only. The tile-info credits are older than
+this change, and this change does not touch them.
+
+SM107, 2026-12-30 (PT). One NVIDIA VR NVL72 GPU per suite (SM107, driver
+620.70.10) with PyTorch 2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, cuDNN backend
+9.26.0, CuTe DSL 4.8.0 and TE 2.20.2. The source was develop `0873161c2` plus
+this change, run through a source overlay on the FE 1.32.0 native module. The
+overlay logged that no `cudnn` module loaded from outside the change's tree.
+Each command ran with `-p no:cacheprovider -rfEs` and
+`CUDNN_TEST_NO_ISOLATION=1`.
+
+```bash
+cd test/python
+python -m pytest -m "L0 or L1" gemm/cutedsl/test_grouped_gemm_glu_hadamard.py   # 78 passed, 1 skipped
+python -m pytest gemm/cutedsl/test_grouped_gemm_glu_hadamard_determinism.py      # 23 passed
+python -m pytest -m L0 gemm/cutedsl/test_grouped_gemm_glu_hadamard_layout.py    # 17 passed
+```
+
+- The skip is the two-device wrapper-cache test: each suite saw one GPU.
+- In `benchmark/nvfp4_fc1/bench_fc1.py`, both amaxes equalled TE's on all five
+  vectors. The TMEM path's D equalled the shared-memory path's byte for byte.
+  With `--vector-f32`, C, D, Amax and PostRhtAmax equalled the default path's
+  byte for byte. SM100 is unverified.
+
 ### SM107 D256 per-tensor FP8 two-warpgroup body — 2026-11-19
 
 The two-warpgroup D256 per-tensor FP8 body (Q resident in TMEM, one softmax
