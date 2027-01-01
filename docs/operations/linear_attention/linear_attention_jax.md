@@ -47,6 +47,7 @@ All scalar options are static:
 - `use_beta_sigmoid_in_kernel=True` treats `beta` as logits; `allow_neg_eigval=True` doubles that sigmoid and requires it to be enabled.
 - `gate_domain="log"` interprets `g` as log decay. `"linear"` accepts decay factors and returns their gradients. It cannot be combined with `safe_gate`.
 - `safe_gate=True` accepts raw `g` logits. GDN and GDP use `-exp(a_log) * softplus(g + dt_bias)`; both parameters have shape `[HO]`. KDA and GDN2 use `gate_lower_bound * sigmoid(exp(a_log) * (g + dt_bias))`, with `a_log [HO]`, `dt_bias [HO, K]`, and a lower bound in `[-5, 0)` that defaults to `-5`. Omitted parameters mean unit amplitude and zero bias. Supplying parameters requires safe-gate mode.
+- KDA forward accepts `enable_gate_decay_split=True` to probe eligible SM100 piece summaries for a suffix that suppresses the incoming state below FP32 range. The default is `False`.
 - GDN2 additionally exposes `beta_guard=True`, requiring in-kernel Q/K normalization, with the same straight-through gradient as the PyTorch op.
 - `checkpoint_every_n_tokens=0` saves no checkpoints. Positive cadences must be multiples of 64 for GDN and GDP and of 16 for KDA and GDN2. GDP counts expanded sub-tokens. Checkpoints are retained in the residual for backward reuse.
 

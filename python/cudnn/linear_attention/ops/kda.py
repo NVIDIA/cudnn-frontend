@@ -1730,9 +1730,12 @@ def kimi_delta_attention(
             (zero-size when the plan keeps none).  Autograd gives it to the backward, which then
             does not recompute them; ``torch.ops.cudnn.kimi_delta_attention_bwd`` takes it as
             ``context`` with ``context_from_forward=True``.
-        enable_gate_decay_split: allow eligible SM90 fused CUDA forwards to truncate a segment's history
-            when its retained suffix attenuates incoming state below FP32 range. Requires fused Q/K normalization,
-            safe gate and beta sigmoid. Defaults to False (full history). Batch-invariant calls retain full history.
+        enable_gate_decay_split: allow the forward pass to skip history when the retained suffix
+            attenuates incoming state below FP32 range. Requires in-kernel Q/K normalization,
+            safe gating with a negative lower bound and sigmoid beta. Defaults to False (full history).
+            Batch-invariant calls retain full history. SM90 fused CUDA can truncate a segment's history.
+            On SM100, long single-wave FROST chains can skip private summary chunks only when beta
+            doubling, checkpoints and context output are disabled. An unsuccessful probe can add overhead.
 
     Returns:
         ``(o, final_state)`` with ``o`` shaped ``[total_tokens, HO, V]``, or
