@@ -99,6 +99,12 @@ def test_short_chain_dispatch(monkeypatch):
         assert plan.strategy_for_heads(16) == "pieces"
         assert plan.boundary_for_heads(64) is None
         q = torch.empty(slab, 1, 128, dtype=torch.bfloat16)
+        half = q.half()
+        with pytest.raises(ValueError, match="SM90.*BF16"):
+            kda_cp_forward(half, half, half, half, half[:, :, 0], plan=plan)
+        grouped = q.expand(-1, 2, -1)
+        with pytest.raises(ValueError, match="equal head counts"):
+            kda_cp_forward(grouped, q, q, grouped, grouped[:, :, 0], plan=plan)
         for options, error in (({"checkpoint_every_n_tokens": 16}, "checkpoint_every_n_tokens"), ({"use_qk_l2norm": 1}, "use_qk_l2norm")):
             with pytest.raises((TypeError, ValueError), match=error):
                 kda_cp_forward(q, q, q, q, q[:, :, 0], plan=plan, **options)
@@ -947,14 +953,41 @@ def test_calibration_rejects_invalid_rank_samples(invalid):
 
 
 @pytest.mark.L0
-def test_recipe_rejects_unsupported_gate_before_device_setup(tmp_path, monkeypatch, capsys):
+def test_head_exchange_benchmark_cp16(tmp_path, monkeypatch):
+    import runpy
+    import sys
+    from pathlib import Path
+
+    benchmark = Path(__file__).resolve().parents[3] / "benchmark" / "linear_attention" / "benchmark_kimi_cp_boundary.py"
+    monkeypatch.setenv("WORLD_SIZE", "16")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    output = str(tmp_path / "result.json")
+    monkeypatch.setattr(
+        sys, "argv", [str(benchmark), "--compare-head-exchange", "--case", "five", "--gate", "safe-learned", "--use-qk-l2norm", "--output", output]
+    )
+
+    def device_setup(rank):
+        assert rank == 0
+        raise RuntimeError("reached CUDA setup")
+
+    monkeypatch.setattr(torch.cuda, "set_device", device_setup)
+    with pytest.raises(RuntimeError, match="reached CUDA setup"):
+        runpy.run_path(str(benchmark), run_name="__main__")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "options, error",
+    [('{"gate":"safe-learned"}', "check learned gate parameter gradients"), ('{"use_qk_l2norm":true}', "pre-normalized Q/K")],
+)
+def test_recipe_rejects_unsupported_inputs_before_device_setup(tmp_path, monkeypatch, capsys, options, error):
     import runpy
     import sys
     from pathlib import Path
 
     bench = Path(__file__).resolve().parents[3] / "benchmark" / "linear_attention"
     recipe = tmp_path / "recipe.json"
-    recipe.write_text('{"cp_size":4,"gate":"safe-learned","case":"single","heads":4,"offsets":[0,128],"tuning":{"options":{}}}')
+    recipe.write_text(options)
     monkeypatch.syspath_prepend(str(bench))
     monkeypatch.setenv("WORLD_SIZE", "4")
     monkeypatch.setenv("LOCAL_RANK", "0")
@@ -963,7 +996,7 @@ def test_recipe_rejects_unsupported_gate_before_device_setup(tmp_path, monkeypat
     with pytest.raises(SystemExit) as exc:
         runpy.run_path(str(bench / "check_kimi_cp_boundary.py"), run_name="__main__")
     assert exc.value.code == 2
-    assert "check learned gate parameter gradients" in capsys.readouterr().err
+    assert error in capsys.readouterr().err
 
 
 @pytest.mark.L0
@@ -1454,15 +1487,18 @@ def test_hopper_cp_safe_gate_l2norm(monkeypatch):
         a, bias = draw(heads) * 0.1, draw(heads, 128) * 0.1
         sl = slice(rank * slab, (rank + 1) * slab)
 
-        def run(plan, *, padded=False):
+        def forward(plan, *, padded=False):
             def local(x):
                 # Keep the last stride and base alignment valid while changing the row pitch.
                 return torch.nn.functional.pad(x[sl], (0, 16))[..., :128] if padded else x[sl]
 
-            out, saved = kda_cp_forward(
+            return kda_cp_forward(
                 local(q), local(k), local(v), local(g), beta[sl], plan=plan, safe_gate=True, gate_lower_bound=-3.5, a_log=a, dt_bias=bias, use_qk_l2norm=True
             )
-            return dict(output=out, **kda_cp_backward(local(dy), saved))
+
+        def run(plan):
+            out, saved = forward(plan)
+            return dict(output=out, **kda_cp_backward(dy[sl], saved))
 
         with closing(prepare_kda_cp(bounds, group)) as base, closing(prepare_kda_cp(bounds, group, head_exchange=True)) as exchange:
             if not exchange.hopper:
@@ -1487,11 +1523,15 @@ def test_hopper_cp_safe_gate_l2norm(monkeypatch):
                 assert_bitwise(result, expected, "SM90 compact AllGather")
                 assert 0 < exchange.sent_bytes < base.sent_bytes
 
+            # Hand the saved inputs back to the original stream. Backward must
+            # wait on the saved event, even with a dense but misaligned dO.
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
-                replay = run(exchange, padded=True)
-            torch.cuda.current_stream().wait_stream(stream)
+                out, saved = forward(exchange, padded=True)
+            upstream = dy.new_empty(dy[sl].numel() + 1)[1:].view_as(dy[sl]).copy_(dy[sl])
+            replay = dict(output=out, **kda_cp_backward(upstream, saved))
+            out.record_stream(torch.cuda.current_stream())
             with _collective_checks(group):
                 assert_bitwise(snapshot(replay), result, "SM90 head exchange replay")
                 assert launches >= 3  # Each call must use the state-only reverse scan.

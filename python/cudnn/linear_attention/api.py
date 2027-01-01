@@ -31,10 +31,12 @@ def kda_cp_forward(
     gate_lower_bound * sigmoid(exp(a_log) * (g + dt_bias)), with defaults
     -5.0, zero and zero respectively. Optional contiguous FP32 parameters
     have shapes [Hout] and [Hout,128]. Pass safe_gate=False for activated log gates.
-    Activated beta [T, Hout] accepts the Q dtype or FP32. Half-precision
-    beta with odd Hout uses FP32 storage for four-byte-aligned token cuts.
-    Aligned THD views are retained. Incompatible views are packed before communication. The newly allocated
-    output has shape [T, Hout, 128] and the Q dtype. Scale defaults to 1/sqrt(128).
+    Activated beta [T, Hout] accepts the Q dtype or FP32. On SM90 the
+    wrapper packs Q/K and prepares FP32 log gates and beta. On SM100,
+    half-precision beta with odd Hout also uses FP32 storage for aligned
+    token cuts. The wrapper materializes incompatible input views.
+    The output is newly allocated with shape [T, Hout, 128] and the Q
+    dtype. Scale defaults to 1/sqrt(128).
     SM90 accepts None or zero for checkpoint_every_n_tokens and stores no periodic checkpoints.
     On SM100, checkpoint intervals are multiples of 16 tokens, defaulting to 16. Zero
     disables periodic checkpoints. All ranks call on their current CUDA streams

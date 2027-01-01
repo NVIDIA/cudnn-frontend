@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM100 document-boundary CP benchmark and offline layout calibration."""
+"""KDA head exchange on SM90 and SM100, plus SM100 boundary scheduling and calibration."""
 
 import argparse
 from itertools import accumulate
@@ -54,7 +54,7 @@ def offsets(case, n):
     return bounds
 
 
-def make_inputs(n, heads, rank, stress=False, *, gate_logits=False):
+def make_inputs(n, heads, rank, stress=False, *, gate_logits=False, normalize_qk=True):
     torch.manual_seed(918 + rank)
 
     def rand(normalize=False):
@@ -64,7 +64,7 @@ def make_inputs(n, heads, rank, stress=False, *, gate_logits=False):
             block.copy_(torch.nn.functional.normalize(x, dim=-1) if normalize else x.mul_(0.25))
         return out
 
-    q, k, v = rand(True), rand(True), rand()
+    q, k, v = rand(normalize_qk), rand(normalize_qk), rand()
     g = torch.empty_like(q, dtype=torch.float32)
     if gate_logits:
         g.uniform_(-7, -5)
@@ -212,11 +212,11 @@ def develop_reference(xs, dy, plan, **gate):
     return (output, *gradients[:5])
 
 
-def step(xs, dy, plan, *, safe_gate=False, a_log=None, dt_bias=None):
+def step(xs, dy, plan, *, safe_gate=False, a_log=None, dt_bias=None, use_qk_l2norm=False):
     if plan.strategy == "develop":
         develop_reference(xs, dy, plan, safe_gate=safe_gate, a_log=a_log, dt_bias=dt_bias)
         return 0
-    _, s = kda_cp_forward(*xs, plan=plan, safe_gate=safe_gate, a_log=a_log, dt_bias=dt_bias)
+    _, s = kda_cp_forward(*xs, plan=plan, safe_gate=safe_gate, a_log=a_log, dt_bias=dt_bias, use_qk_l2norm=use_qk_l2norm)
     kda_cp_backward(dy, s)
     saved_bytes = 0 if s.piece_transitions is None else s.piece_transitions.nbytes
     if plan.compact_pieces is not None:
@@ -243,6 +243,7 @@ def main():
         default="log",
         help="Historical log decay, preactivated matching logits, native safe gate, or native safe gate with replicated FP32 parameters",
     )
+    p.add_argument("--use-qk-l2norm", action="store_true", help="Include Q/K normalization and its gradients in the head exchange comparison")
     comparison = p.add_mutually_exclusive_group()
     comparison.add_argument("--compare-head-exchange", action="store_true", help="Compare compact AllGather with head-sharded state exchange")
     comparison.add_argument("--compare-p2p", action="store_true", help="Compare separate and batched sends and receives with identical automatic routing")
@@ -255,9 +256,11 @@ def main():
     p.add_argument("--output", type=Path, required=True)
     a = p.parse_args()
     size = int(os.environ.get("WORLD_SIZE", "0"))
+    if a.use_qk_l2norm and not a.compare_head_exchange:
+        p.error("--use-qk-l2norm requires --compare-head-exchange")
     if a.compare_head_exchange:
-        if size not in (4, 8, 32, 64):
-            p.error("launch head exchange with 4, 8, 32 or 64 ranks using torchrun")
+        if size not in (4, 8, 16, 32, 64):
+            p.error("launch head exchange with 4, 8, 16, 32 or 64 ranks using torchrun")
     elif size not in (4, 8):
         p.error("launch with four or eight ranks using torchrun")
     if min(a.steps, a.repeats, a.heads, a.tokens) < 1 or a.tokens % size:
@@ -271,7 +274,7 @@ def main():
     torch.cuda.set_device(local_rank)
     dist.init_process_group("nccl", device_id=torch.device("cuda", local_rank))
     try:
-        xs, dy = make_inputs(a.tokens // size, a.heads, dist.get_rank(), gate_logits=a.gate != "log")
+        xs, dy = make_inputs(a.tokens // size, a.heads, dist.get_rank(), gate_logits=a.gate != "log", normalize_qk=not a.use_qk_l2norm)
         if a.gate == "matched-log":
             xs[3].sigmoid_().mul_(-5.0)
         benchmark(a, bounds, xs, dy)
@@ -291,6 +294,7 @@ def benchmark(a, bounds, xs, dy):
     candidate = "auto" if a.reference or a.auto or a.compare_p2p else "boundary"
     if a.compare_head_exchange:
         baseline, candidate = "auto", "head_exchange"
+        gate["use_qk_l2norm"] = a.use_qk_l2norm
     options = {}
     if a.compare_middle or a.tune:
         slab = bounds[-1] // size
@@ -410,7 +414,7 @@ def benchmark(a, bounds, xs, dy):
     records = [None] * size
     dist.all_gather_object(records, rows)
     if not rank:
-        report = dict(case=a.case, gate=a.gate, cp_size=size, heads=a.heads, offsets=bounds, ranks=records)
+        report = dict(case=a.case, gate=a.gate, use_qk_l2norm=a.use_qk_l2norm, cp_size=size, heads=a.heads, offsets=bounds, ranks=records)
         if aliases:
             report["schedules"] = aliases
         if a.tune:

@@ -5389,7 +5389,8 @@ an outer opt-in-off result does not establish disabled-mode execution.
 ### SM90 KDA packed forward H/M at 32 or more heads, 2027-01-01
 
 H200, PyTorch 2.13.0+cu130, CUDA and NVRTC 13.0, cuDNN 9.20.0, CUTLASS
-DSL 4.8.0. Compared with `ab7323fe3` using the same build and inputs.
+DSL 4.8.0. The reference kernel source matches `develop` at `858454300`
+byte for byte. Both kernels used the same inputs and compiler settings.
 The tested CUDA source has Git blob `f74c6886dbf4`.
 
 The packed unseeded forward computes H and M in separate blocks. Groups
@@ -5863,7 +5864,7 @@ torchrun --standalone --nproc-per-node=8 -m pytest --noconftest -q -o addopts=''
 
 Run `torchrun --standalone --nproc-per-node=4 -m pytest -m L0 linear_attention/test_kimi_cp_exchange.py::test_hopper_cp_safe_gate_l2norm` from `test/python`. The test uses an uneven head split, a local document between two crossing fragments, BF16 activations and a non-default gate bound. Compact AllGather supplies the byte reference. The FP64 comparison includes the sum of replicated parameter gradients across the group.
 
-On H200 with CUDA 13.0 and CuTeDSL 4.8.0, this test passed on 4, 8 and 16 ranks. Output and seven local gradients matched compact AllGather byte for byte, including a replay with padded inputs on another stream. The test checks that the state-only reverse scan runs. A separate impulse with preactivated gates checked the exact output and five gradients on the same plan. Batch invariance and equality across reverse kernels remain outside this check.
+On H200 with CUDA 13.0 and CuTeDSL 4.8.0, this test passed on 4, 8 and 16 ranks. Output and seven local gradients matched compact AllGather byte for byte, including forward replay with padded inputs on another stream, followed by backward on the original stream with a dense misaligned upstream gradient. The test checks that the state-only reverse scan runs. A separate impulse with preactivated gates checked the exact output and five gradients on the same plan. Batch invariance and equality across reverse kernels remain outside this check.
 
 ### Packed KDA safe-gate replay on SM100
 
