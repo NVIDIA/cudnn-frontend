@@ -181,6 +181,8 @@ def test_outputs_are_allocated_on_the_launch_stream(case):
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
     replayed_outputs = call(run, dict(kwargs, current_stream=cuda.CUstream(side.cuda_stream)), {})
+    # Finish cloning the replay outputs before the reference reuses their storage.
+    side.wait_stream(torch.cuda.current_stream())
     expected = call(plain, dict(kwargs, current_stream=cuda.CUstream(side.cuda_stream)), {})
     try:
         assert_same_outputs(replayed_outputs, expected)
