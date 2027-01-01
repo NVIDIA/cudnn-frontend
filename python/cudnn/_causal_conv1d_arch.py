@@ -36,6 +36,14 @@ F32X2_COMPUTE_CAPABILITIES = frozenset(
 # if the two implementations diverge later.
 SUPPORTED_CAUSAL_CONV1D_UPDATE_COMPUTE_CAPABILITIES = FUNCTIONAL_COMPUTE_CAPABILITIES
 
+INT32_MAX = (1 << 31) - 1
+# Kernels form ``tile_end = first_token + 16`` in Int32. Reserve the largest
+# possible tile overrun so that every accepted launch stays defined.
+MAX_BULK_TOTAL_TOKENS = INT32_MAX - 15
+# Packed kernels use ``(lower + upper) // 2`` during their device-side search.
+MAX_BULK_PACKED_SEQUENCES = INT32_MAX // 2
+MAX_BULK_SCALAR_GRID_CHANNELS = 256 * 65535
+
 
 def is_functional_arch(compute_capability: tuple[int, int]) -> bool:
     return compute_capability in FUNCTIONAL_COMPUTE_CAPABILITIES

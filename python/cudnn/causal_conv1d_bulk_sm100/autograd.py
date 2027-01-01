@@ -26,11 +26,18 @@ from .backward import (
 
 
 def row_major_view(tensor: torch.Tensor) -> torch.Tensor:
-    """A contiguous ``tensor`` with the row-major strides the backend compares exactly.
+    """Return a canonical stride view of ``tensor`` without copying.
 
-    PyTorch leaves the stride of a size-1 dimension free: a ``[B, 1, D]`` tensor with strides ``(D, 1, 1)`` is contiguous, and
-    a channel-last ``[B, D, T]`` input with ``T == 1`` transposes to one.  Flattening and re-viewing gives the canonical strides
-    over the same storage, without a copy."""
+    For contiguous tensors, PyTorch leaves the stride of a size-1 dimension
+    free: a ``[B, 1, D]`` tensor with strides ``(D, 1, 1)`` is contiguous, and
+    a channel-last ``[B, D, T]`` input with ``T == 1`` transposes to one.
+    Flattening and re-viewing gives the canonical strides over the same storage
+    without a copy.  Padded channel-last ``[B, T, D]`` views (e.g. a channel
+    slice from a fused projection) are returned unchanged so no copy or extra
+    autograd view node is introduced.
+    """
+    if not tensor.is_contiguous():
+        return tensor
     expected = []
     running = 1
     for size in reversed(tensor.shape):
@@ -220,7 +227,15 @@ class CausalConv1dBulkAutogradPrototype:
     ) -> torch.Tensor | TupleDict:
         """``forward_output``, when given, is this call's output computed by another implementation of the same
         function; only the backward runs here. The backward reads ``x``, ``weight`` and ``bias``, never the output."""
-        self.backward_backend._validate_runtime_tensor(x, self.backward_backend.x_desc, "X")
+        assert self.backward_backend.x_row_stride is not None
+        self.backward_backend._validate_runtime_btd_tensor(
+            x,
+            self.backward_backend.x_desc.shape,
+            self.backward_backend.x_row_stride,
+            self.backward_backend.x_desc.dtype,
+            self.backward_backend.x_desc.device,
+            "X",
+        )
         self.backward_backend._validate_runtime_tensor(weight, self.backward_backend.weight_desc, "Weight")
         if (cu_seqlens is None) != (self.backward_backend.cu_seqlens_desc is None):
             raise ValueError("cu_seqlens presence must match the compiled signature")

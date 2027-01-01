@@ -493,7 +493,6 @@ def test_rows_at_a_pitch_match_their_contiguous_copy_bitwise(monkeypatch, batch,
 
     wrapper = _load_wrapper()
     api_class = _load_class()
-    from cudnn._causal_conv1d_arch import uses_vec8_schedule
 
     ran = []
     execute = api_class.execute
@@ -523,11 +522,6 @@ def test_rows_at_a_pitch_match_their_contiguous_copy_bitwise(monkeypatch, batch,
     if with_state:
         operands["initial_state_tensor"] = torch.randn(num_sequences, channels, 4, device="cuda", dtype=torch.bfloat16)
 
-    if not uses_vec8_schedule(torch.cuda.get_device_capability(), channels):
-        with pytest.raises(ValueError, match="scalar schedule requires contiguous X rows"):
-            wrapper(pitched, weight, **operands)
-        return
-
     expected = wrapper(values, weight, **operands)
     result = wrapper(pitched, weight, **operands)
 
@@ -549,7 +543,6 @@ def test_class_compiled_for_a_row_pitch_serves_that_pitch_only():
     """The row pitch is a fact of the compiled object: it runs the rows of its pitch and turns every other layout away."""
 
     api_class = _load_class()
-    from cudnn._causal_conv1d_arch import uses_vec8_schedule
 
     torch.manual_seed(20261229)
     batch, tokens, channels, pitch = 2, 9, 264, 272
@@ -560,10 +553,6 @@ def test_class_compiled_for_a_row_pitch_serves_that_pitch_only():
     expected = torch.empty_like(values)
 
     api = api_class(sample_x=pitched, sample_weight=weight, sample_output=output)
-    if not uses_vec8_schedule(torch.cuda.get_device_capability(), channels):
-        with pytest.raises(ValueError, match="scalar schedule requires contiguous X rows"):
-            api.check_support()
-        return
     assert api.check_support()
     assert api.x_row_pitch == pitch
     api.compile()
@@ -731,9 +720,7 @@ def test_token_rows_at_a_pitch_run_where_they_stand(monkeypatch, mode, batch, to
     _load_wrapper()
     import importlib
 
-    from cudnn._causal_conv1d_arch import uses_vec8_schedule
     from cudnn.ops.causal_conv1d import (
-        _can_route_causal_conv1d_bulk,
         _get_causal_conv1d_last_route,
         causal_conv1d,
     )
@@ -757,10 +744,6 @@ def test_token_rows_at_a_pitch_run_where_they_stand(monkeypatch, mode, batch, to
     if "stateful" in mode:
         keywords["initial_states"] = torch.randn((sequences, channels, 3), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
         keywords["return_final_states"] = True
-
-    if not uses_vec8_schedule(torch.cuda.get_device_capability(), channels):
-        assert not _can_route_causal_conv1d_bulk(pitched, weight, None, keywords.get("cu_seqlens"), "silu")
-        return
 
     def run(x):
         result = causal_conv1d(x, weight, None, "silu", **keywords)
@@ -963,3 +946,85 @@ def test_invalid_cu_seqlens_fail_closed_in_fresh_process(case):
     diagnostics = result.stdout + result.stderr
     assert result.returncode == 0, diagnostics
     assert f"EXPECTED_DEVICE_FAILURE:{case}:" in diagnostics, diagnostics
+
+
+@torch.no_grad()
+@pytest.mark.parametrize(
+    "batch,tokens,channels,row_stride,offset,with_bias",
+    [
+        (1, 512, 512, 640, 64, False),
+        (2, 128, 512, 640, 16, True),
+        (1, 64, 257, 320, 8, False),
+    ],
+    ids=["vec8-dense-padded", "vec8-batched-bias-padded", "scalar-padded"],
+)
+def test_padded_channel_last_forward_matches_contiguous_and_captures_cuda_graph(batch, tokens, channels, row_stride, offset, with_bias):
+    api_class = _load_class()
+    generator = torch.Generator(device="cuda").manual_seed(20260910)
+    parent = torch.randn(batch, tokens, row_stride, device="cuda", dtype=torch.bfloat16, generator=generator)
+    x_padded = parent[:, :, offset : offset + channels]
+    x_contig = x_padded.contiguous()
+    weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16, generator=generator)
+    bias = torch.randn(channels, device="cuda", dtype=torch.bfloat16, generator=generator) if with_bias else None
+
+    out_padded = torch.empty(batch, tokens, channels, device="cuda", dtype=torch.bfloat16)
+    out_contig = torch.empty(batch, tokens, channels, device="cuda", dtype=torch.bfloat16)
+
+    api_padded = api_class(x_padded, weight, out_padded, sample_bias=bias)
+    assert api_padded.check_support()
+    api_padded.compile()
+    api_padded.execute(x_padded, weight, out_padded, bias_tensor=bias)
+
+    api_contig = api_class(x_contig, weight, out_contig, sample_bias=bias)
+    assert api_contig.check_support()
+    api_contig.compile()
+    api_contig.execute(x_contig, weight, out_contig, bias_tensor=bias)
+
+    expected, _ = causal_conv1d_bulk_reference(x_contig, weight, bias=bias)
+    torch.testing.assert_close(out_padded, out_contig, atol=0, rtol=0)
+    torch.testing.assert_close(out_padded, expected, atol=3e-2, rtol=3e-2)
+
+    # Verify sync-free CUDA graph capture and changed-input replay on the padded view.
+    capture_stream = torch.cuda.Stream()
+    capture_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(capture_stream):
+        api_padded.execute(x_padded, weight, out_padded, bias_tensor=bias)
+    torch.cuda.current_stream().wait_stream(capture_stream)
+
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph, stream=capture_stream):
+            previous_sync_mode = torch.cuda.get_sync_debug_mode()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                api_padded.execute(x_padded, weight, out_padded, bias_tensor=bias)
+            finally:
+                torch.cuda.set_sync_debug_mode(previous_sync_mode)
+
+        parent.normal_(generator=generator)
+        out_padded.zero_()
+        graph.replay()
+        expected_replay, _ = causal_conv1d_bulk_reference(x_padded.contiguous(), weight, bias=bias)
+        torch.testing.assert_close(out_padded, expected_replay, atol=3e-2, rtol=3e-2)
+    finally:
+        graph.reset()
+
+
+@torch.no_grad()
+def test_pipelined_vec8_forward_handles_more_than_65535_token_tiles():
+    api_class = _load_class()
+    batch, tokens, channels = 128, 32768, 8  # 128 * (32768 / 64) == 65536 token tiles (> grid.y limit)
+    generator = torch.Generator(device="cuda").manual_seed(20260914)
+    x = torch.randn(batch, tokens, channels, device="cuda", dtype=torch.bfloat16, generator=generator)
+    weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16, generator=generator)
+    output = torch.empty_like(x)
+
+    api = api_class(x, weight, output)
+    assert api.check_support()
+    api.compile()
+    api.execute(x, weight, output)
+
+    # Spot-check boundary sequences (first and last, past tile 65535) against reference.
+    for seq_idx in (0, batch - 1):
+        expected, _ = causal_conv1d_bulk_reference(x[seq_idx : seq_idx + 1], weight)
+        torch.testing.assert_close(output[seq_idx : seq_idx + 1], expected, atol=3e-2, rtol=3e-2)

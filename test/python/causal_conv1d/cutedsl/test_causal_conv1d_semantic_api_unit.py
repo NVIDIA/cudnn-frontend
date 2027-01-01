@@ -96,6 +96,7 @@ def test_ops_surface_adds_only_the_semantic_causal_conv_name():
     )
 
     assert lazy_exports["causal_conv1d"] == (".causal_conv1d", "causal_conv1d")
+    assert lazy_exports["causal_conv1d_is_supported"] == (".causal_conv1d", "causal_conv1d_is_supported")
     assert "_get_causal_conv1d_last_route" not in lazy_exports
     assert not any(token in name.lower() for name in lazy_exports for token in ("bulk", "wrapper", "sm100", "prototype"))
 
@@ -780,9 +781,6 @@ def test_route_check_takes_rows_at_a_pitch_on_the_vector_schedule(monkeypatch, c
         ("batch-axis-off-the-pitch", 2),
         ("channel-stride", 1),
         ("unaligned-base", 1),
-        ("scalar-schedule-target", 1),
-        ("scalar-schedule-channels", 1),
-        ("training", 1),
         ("one-token-rows", 2),
     ],
 )
@@ -802,12 +800,6 @@ def test_every_other_layout_stays_off_the_native_route(monkeypatch, case, batch)
         x = torch.randn(batch, 5, 32).to(torch.bfloat16).as_subclass(_OnDevice)[:, :, ::2].transpose(1, 2)
     elif case == "unaligned-base":
         x, weight = _pitched_operands(batch=batch, column=1)
-    elif case == "scalar-schedule-target":
-        capability = (9, 0)
-    elif case == "scalar-schedule-channels":
-        x, weight = _pitched_operands(batch=batch, channels=12)
-    elif case == "training":
-        weight.requires_grad_()
     elif case == "one-token-rows":
         # One token row per sequence: only the batch axis steps, by an extent of the caller's buffer, never a pitch to compile for.
         x, weight = _pitched_operands(batch=batch, tokens=1)
@@ -836,18 +828,32 @@ def test_every_other_layout_stays_off_the_native_route(monkeypatch, case, batch)
             module.causal_conv1d(x, weight, activation="silu", cu_seqlens=torch.tensor([0, 2, 5], dtype=torch.int32))
 
 
-def test_pitched_rows_with_a_differentiable_initial_state_decline(monkeypatch):
+def test_pitched_rows_with_a_differentiable_initial_state_route_to_training(monkeypatch):
     module = _ops_module()
     x, weight = _pitched_operands()
     initial_states = torch.randn(1, 16, 3).to(torch.bfloat16).requires_grad_()
     _device_with_dsl(monkeypatch, module, (10, 0), None)
     seen = []
-    _recording_backend(monkeypatch, seen)
 
-    with pytest.raises(NotImplementedError, match="served for inference only"):
-        module.causal_conv1d(x, weight, activation="silu", initial_states=initial_states, return_final_states=True)
-    assert seen == []
-    assert module._get_causal_conv1d_last_route() is None
+    def fake_training_backend(x_btd, w, bias, cu_seqlens, initial_state, output_final_state, deterministic):
+        def run(x_in, w_in, cu_in, *, bias=None, initial_state=None, output_final_state=False, forward_output=None):
+            seen.append(x_in)
+            batch, tokens, channels = x_in.shape
+            out = torch.empty(batch, tokens, channels, dtype=x_in.dtype)
+            final = torch.zeros(batch, channels, 4, dtype=x_in.dtype)
+            return {"output_tensor": out, "final_state_tensor": final}
+
+        return run
+
+    monkeypatch.setattr(module, "_get_causal_conv1d_training_backend", fake_training_backend)
+
+    output, final_states = module.causal_conv1d(x, weight, activation="silu", initial_states=initial_states, return_final_states=True)
+    assert len(seen) == 1
+    assert seen[0].data_ptr() == x.data_ptr()
+    assert tuple(seen[0].stride()) == (5 * 24, 24, 1)
+    assert tuple(output.shape) == tuple(x.shape)
+    assert tuple(final_states.shape) == (1, 16, 3)
+    assert module._get_causal_conv1d_last_route() == "native-autograd"
 
 
 @pytest.mark.parametrize("case", ["pitched", "pitched-training", "pitched-unaligned", "channel-last"])
@@ -867,9 +873,9 @@ def test_dense_se_leaves_rows_at_a_pitch_to_the_native_route_that_reads_them_in_
     monkeypatch.setattr(dense, "dense_causal_conv1d", lambda *args: ran.append(args) or torch.empty_like(x))
 
     result = module._try_causal_conv1d_se_dense(x, weight, None, "silu")
-    # Native takes pitched rows for inference only, from an aligned base; dense SE keeps every call native declines.
-    assert (result is None) == (case == "pitched")
-    assert len(ran) == (case != "pitched")
+    # Native takes aligned pitched rows in both inference and training; dense SE keeps every call native declines.
+    assert (result is None) == (case in ("pitched", "pitched-training"))
+    assert len(ran) == (case not in ("pitched", "pitched-training"))
 
 
 @pytest.mark.parametrize("operand", ["x-negative", "x-zero", "weight-negative", "bias-zero", "initial-states-negative"])
@@ -1133,12 +1139,13 @@ def test_mixed_fp32_weight_declines_explicitly_when_native_layout_is_unavailable
     assert module._get_causal_conv1d_last_route() is None
 
 
-def test_plain_call_on_pitched_rows_with_an_fp32_filter_that_needs_gradients_declines(monkeypatch):
-    """BF16 activations with an FP32 filter have the native route only. Pitched rows leave it when gradients are needed, and
-    the plain call then declines in front of the library primitive, which takes one dtype."""
+def test_plain_call_on_pitched_rows_with_an_fp32_filter_routes_training_and_declines_unaligned(monkeypatch):
+    """BF16 activations with an FP32 filter have the native route only: aligned pitched rows stay on it for both
+    inference and training, while an unsupported pitch declines in front of the library primitive."""
 
     module = _ops_module()
     x, _ = _pitched_operands()
+    x_unaligned, _ = _pitched_operands(pitch=20)
     weight = torch.randn(x.shape[1], 4, dtype=torch.float32).as_subclass(_OnDevice)
     _device_with_dsl(monkeypatch, module, (10, 0), None)
 
@@ -1151,9 +1158,10 @@ def test_plain_call_on_pitched_rows_with_an_fp32_filter_that_needs_gradients_dec
     with torch.no_grad():
         assert module._can_route_causal_conv1d_bulk(x, weight, None, None, "silu") is True
     weight.requires_grad_()
-    assert module._can_route_causal_conv1d_bulk(x, weight, None, None, "silu") is False
+    assert module._can_route_causal_conv1d_bulk(x, weight, None, None, "silu") is True
+    assert module._can_route_causal_conv1d_bulk(x_unaligned, weight, None, None, "silu") is False
     with pytest.raises(NotImplementedError, match="BF16 activation with FP32 weight requires the native"):
-        module.causal_conv1d(x, weight, activation="silu")
+        module.causal_conv1d(x_unaligned, weight, activation="silu")
     assert module._get_causal_conv1d_last_route() is None
 
 
@@ -1271,6 +1279,128 @@ def test_training_dispatch_keys_and_forwards_torch_deterministic_mode(monkeypatc
     finally:
         torch.use_deterministic_algorithms(previous, warn_only=previous_warn_only)
     assert observed == [False, True]
+
+
+def test_bulk_routing_accepts_aligned_padded_btd_slices_and_keys_on_row_stride(monkeypatch):
+    module = _ops_module()
+    _device_with_dsl(monkeypatch, module, (10, 3), None)
+    properties = SimpleNamespace(major=10, minor=3, multi_processor_count=152)
+    monkeypatch.setattr(module.torch.cuda, "get_device_properties", lambda device: properties)
+
+    parent = torch.randn(1, 16, 64, dtype=torch.bfloat16)
+    x_padded = parent[:, :, 16:48].transpose(1, 2)
+    x_contig = x_padded.transpose(1, 2).contiguous().transpose(1, 2)
+    weight = torch.randn(32, 4, dtype=torch.bfloat16)
+
+    assert module._btd_row_stride_if_supported(x_padded.transpose(1, 2)) == 64
+    assert module._btd_row_stride_if_supported(x_contig.transpose(1, 2)) == 32
+
+    unaligned_row = torch.randn(1, 16, 34, dtype=torch.bfloat16)[:, :, :32]
+    assert module._btd_row_stride_if_supported(unaligned_row) is None
+
+    extra_batch_pad = torch.randn(2, 17, 64, dtype=torch.bfloat16)[:, :16, 16:48]
+    assert module._btd_row_stride_if_supported(extra_batch_pad) is None
+
+    key_padded = module._causal_conv1d_training_key(x_padded.transpose(1, 2), weight, None, None)
+    key_contig = module._causal_conv1d_training_key(x_contig.transpose(1, 2), weight, None, None)
+    assert key_padded != key_contig
+
+
+def test_pitched_b1_training_view_preserves_original_stride_without_as_strided_grad_node(monkeypatch):
+    module = _ops_module()
+    _device_with_dsl(monkeypatch, module, (10, 3), None)
+
+    parent = torch.randn(1, 32, 64, dtype=torch.bfloat16).requires_grad_()
+    x_bdt = parent[:, :16, 16:48].as_subclass(_OnDevice).transpose(1, 2)
+    weight = torch.randn(32, 4, dtype=torch.bfloat16).as_subclass(_OnDevice).requires_grad_()
+    expected_stride = tuple(x_bdt.transpose(1, 2).stride())
+    assert expected_stride == (32 * 64, 64, 1)
+
+    seen = []
+
+    def fake_training_backend(*args, **kwargs):
+        def run(x_in, w_in, cu_in, *, bias=None, initial_state=None, output_final_state=False, forward_output=None):
+            seen.append(x_in)
+            return torch.empty(x_in.shape, dtype=x_in.dtype)
+
+        return run
+
+    monkeypatch.setattr(module, "_get_causal_conv1d_training_backend", fake_training_backend)
+
+    output = module.causal_conv1d(x_bdt, weight, activation="silu")
+    assert tuple(output.shape) == tuple(x_bdt.shape)
+    assert len(seen) == 1
+    assert tuple(seen[0].stride()) == expected_stride
+    assert seen[0].storage_offset() == x_bdt.storage_offset()
+    assert seen[0].data_ptr() == x_bdt.data_ptr()
+    assert seen[0].grad_fn is not None and "AsStrided" not in type(seen[0].grad_fn).__name__
+
+
+def test_causal_conv1d_is_supported_matches_signature_and_native_route_contract(monkeypatch):
+    module = _ops_module()
+    assert inspect.signature(module.causal_conv1d_is_supported).parameters == inspect.signature(module.causal_conv1d).parameters
+
+    _device_with_dsl(monkeypatch, module, (10, 3), None)
+    parent = torch.randn(1, 16, 64, dtype=torch.bfloat16).as_subclass(_OnDevice)
+    x_padded = parent[:, :, 16:48].transpose(1, 2)
+    x_contig = torch.randn(1, 16, 32, dtype=torch.bfloat16).as_subclass(_OnDevice).transpose(1, 2)
+    weight = torch.randn(32, 4, dtype=torch.bfloat16).as_subclass(_OnDevice)
+    bias = torch.randn(32, dtype=torch.bfloat16).as_subclass(_OnDevice)
+    cu_seqlens = torch.tensor([0, 8, 16], dtype=torch.int32).as_subclass(_OnDevice)
+
+    module._record_causal_conv1d_route("sentinel")
+    assert module.causal_conv1d_is_supported(x_contig, weight, bias, activation="silu")
+    assert module.causal_conv1d_is_supported(x_padded, weight, activation="swish")
+    assert module.causal_conv1d_is_supported(x_padded, weight, activation="silu", cu_seqlens=cu_seqlens)
+    assert module.causal_conv1d_is_supported(x_padded, weight, activation="silu", return_final_states=True)
+    assert module._get_causal_conv1d_last_route() == "sentinel"
+
+    # Rejects unsupported layouts, options, dtypes, and invalid states without raising.
+    x_unaligned = torch.randn(1, 16, 34, dtype=torch.bfloat16).as_subclass(_OnDevice)[:, :, :32].transpose(1, 2)
+    assert not module.causal_conv1d_is_supported(x_unaligned, weight, activation="silu")
+    assert not module.causal_conv1d_is_supported(x_contig, weight, activation="identity")
+    assert not module.causal_conv1d_is_supported(x_contig, weight, activation="relu")
+    assert not module.causal_conv1d_is_supported(x_contig, weight, activation="silu", backend="unknown")
+    seq_idx = torch.zeros(1, 16, dtype=torch.int32).as_subclass(_OnDevice)
+    assert not module.causal_conv1d_is_supported(x_contig, weight, activation="silu", seq_idx=seq_idx)
+    bad_state = torch.randn(1, 32, 4, dtype=torch.bfloat16).as_subclass(_OnDevice)
+    assert not module.causal_conv1d_is_supported(x_contig, weight, activation="silu", initial_states=bad_state)
+    assert not module.causal_conv1d_is_supported(x_contig, weight, activation="silu", return_final_states=True, final_states_out=x_contig[..., :3])
+    assert not module.causal_conv1d_is_supported(x_padded, weight, activation="silu", backend="cake")
+
+    # 1-channel weight with noncanonical stride (8, 1) is contiguous to PyTorch but rejected by api.py.
+    x_1ch = torch.randn(1, 16, 1, dtype=torch.bfloat16).as_subclass(_OnDevice).transpose(1, 2)
+    w_1ch_bad = torch.randn(2, 8, dtype=torch.bfloat16).as_subclass(_OnDevice)[:1, :4]
+    assert w_1ch_bad.is_contiguous() and w_1ch_bad.stride() == (8, 1)
+    assert not module.causal_conv1d_is_supported(x_1ch, w_1ch_bad, activation="silu")
+    w_1ch_ok = torch.randn(1, 4, dtype=torch.bfloat16).as_subclass(_OnDevice)
+    assert module.causal_conv1d_is_supported(x_1ch, w_1ch_ok, activation="silu")
+
+    # Span exceeding INT32_MAX is rejected for scalar forward and for training.
+    x_huge_scalar = torch.empty((1, 1 << 24, 129), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice).transpose(1, 2)
+    w_129 = torch.empty((129, 4), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice)
+    assert not module.causal_conv1d_is_supported(x_huge_scalar, w_129, activation="silu")
+
+    x_huge_vec8 = torch.empty((1, 1 << 24, 128), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice).transpose(1, 2)
+    w_128 = torch.empty((128, 4), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice)
+    assert module.causal_conv1d_is_supported(x_huge_vec8, w_128, activation="silu")
+    w_128_grad = w_128.clone().requires_grad_()
+    assert not module.causal_conv1d_is_supported(x_huge_vec8, w_128_grad, activation="silu")
+
+    # Independent forward plan limits (total tokens, channels, packed sequences) are also enforced.
+    from cudnn._causal_conv1d_arch import MAX_BULK_PACKED_SEQUENCES, MAX_BULK_SCALAR_GRID_CHANNELS, MAX_BULK_TOTAL_TOKENS
+
+    x_over_tokens = torch.empty((1, MAX_BULK_TOTAL_TOKENS + 1, 8), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice).transpose(1, 2)
+    w_8 = torch.empty((8, 4), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice)
+    assert not module.causal_conv1d_is_supported(x_over_tokens, w_8, activation="silu")
+
+    x_over_channels = torch.empty((1, 1, MAX_BULK_SCALAR_GRID_CHANNELS + 8), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice).transpose(1, 2)
+    w_over_channels = torch.empty((MAX_BULK_SCALAR_GRID_CHANNELS + 8, 4), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice)
+    assert not module.causal_conv1d_is_supported(x_over_channels, w_over_channels, activation="silu")
+
+    cu_over_seqs = torch.empty((MAX_BULK_PACKED_SEQUENCES + 2,), dtype=torch.int32, device="meta").as_subclass(_OnDevice)
+    x_over_seqs = torch.empty((1, 8, 8), dtype=torch.bfloat16, device="meta").as_subclass(_OnDevice).transpose(1, 2)
+    assert not module.causal_conv1d_is_supported(x_over_seqs, w_8, activation="silu", cu_seqlens=cu_over_seqs)
 
 
 @pytest.mark.parametrize("dsl", ["absent", "below-floor"])

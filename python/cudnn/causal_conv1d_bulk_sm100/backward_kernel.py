@@ -120,6 +120,7 @@ def _causal_conv1d_bulk_bwd_kernel(
     sequence_length: cutlass.Int32,
     tokens_per_cta: cutlass.Int32,
     n_channels: cutlass.Int32,
+    n_partials: cutlass.Int32,
     write_dweight_partials: cutlass.Constexpr[bool],
 ) -> None:
     """Fuse SiLU recompute, ``dx`` stencil, and partial ``dw`` reduction."""
@@ -246,18 +247,30 @@ def _causal_conv1d_bulk_bwd_kernel(
         p += cutlass.Int64(1)
 
     if channel < n_channels:
-        if cutlass.const_expr(db_accum is not None):
-            atomic_add_fp32(db, db_accum.iterator + channel)
         if cutlass.const_expr(write_dweight_partials):
-            # tile_linear uniquely owns this [channel, tap] vector.  The
-            # follow-up kernel reduces the leading partial dimension.
+            # tile_linear uniquely owns this [channel, tap] vector (and optional
+            # dbias scalar appended after the dw partials).  The follow-up
+            # kernel reduces the leading partial dimension in fixed order.
             partial_base = (cutlass.Int64(tile_linear) * cutlass.Int64(n_channels) + cutlass.Int64(channel)) * cutlass.Int64(WIDTH)
             partial_address = dw_accum.iterator.toint() + partial_base * cutlass.Int64(4)
             inline_ptx(
                 "st.global.v4.f32 [$0], {$1, $2, $3, $4};",
                 read_only_args=[partial_address, dw0, dw1, dw2, dw3],
             )
+            if cutlass.const_expr(db_accum is not None):
+                db_partial_index = (
+                    cutlass.Int64(n_partials) * cutlass.Int64(n_channels) * cutlass.Int64(WIDTH)
+                    + cutlass.Int64(tile_linear) * cutlass.Int64(n_channels)
+                    + cutlass.Int64(channel)
+                )
+                db_partial_address = dw_accum.iterator.toint() + db_partial_index * cutlass.Int64(4)
+                inline_ptx(
+                    "st.global.f32 [$0], $1;",
+                    read_only_args=[db_partial_address, db],
+                )
         else:
+            if cutlass.const_expr(db_accum is not None):
+                atomic_add_fp32(db, db_accum.iterator + channel)
             base = channel * cutlass.Int32(WIDTH)
             atomic_add_fp32(dw0, dw_accum.iterator + base)
             atomic_add_fp32(dw1, dw_accum.iterator + base + cutlass.Int32(1))
@@ -374,10 +387,11 @@ def _causal_conv1d_bulk_state_bwd_kernel(
 def _reduce_dweight_partials_kernel(
     dw_partials: cute.Tensor,
     dw_accum: cute.Tensor,
+    db_accum: cute.Tensor | None,
     n_partials: cutlass.Int32,
     n_channels: cutlass.Int32,
 ) -> None:
-    """Reduce one FP32 ``[partial, channel, 4]`` vector per thread."""
+    """Reduce one FP32 ``[partial, channel, 4]`` vector (and optional dbias) per thread."""
 
     tidx = cutlass.Int32(cute.arch.thread_idx()[0])
     channel = cutlass.Int32(cute.arch.block_idx()[0]) * cutlass.Int32(cute.arch.block_dim()[0]) + tidx
@@ -386,6 +400,8 @@ def _reduce_dweight_partials_kernel(
         dw1 = cutlass.Float32(0.0)
         dw2 = cutlass.Float32(0.0)
         dw3 = cutlass.Float32(0.0)
+        db_sum = cutlass.Float32(0.0)
+        db_partial_base = cutlass.Int64(n_partials) * cutlass.Int64(n_channels) * cutlass.Int64(WIDTH)
         partial = cutlass.Int32(0)
         while partial < n_partials:
             partial_base = (cutlass.Int64(partial) * cutlass.Int64(n_channels) + cutlass.Int64(channel)) * cutlass.Int64(WIDTH)
@@ -399,6 +415,15 @@ def _reduce_dweight_partials_kernel(
             dw1 = dw1 + value1
             dw2 = dw2 + value2
             dw3 = dw3 + value3
+            if cutlass.const_expr(db_accum is not None):
+                db_partial_index = db_partial_base + cutlass.Int64(partial) * cutlass.Int64(n_channels) + cutlass.Int64(channel)
+                db_partial_address = dw_partials.iterator.toint() + db_partial_index * cutlass.Int64(4)
+                db_value = inline_ptx(
+                    "ld.global.f32 $0, [$1];",
+                    write_only_types=[cutlass.Float32],
+                    read_only_args=[db_partial_address],
+                )
+                db_sum = db_sum + db_value
             partial += cutlass.Int32(1)
 
         output_address = dw_accum.iterator.toint() + cutlass.Int64(channel) * cutlass.Int64(WIDTH * 4)
@@ -406,6 +431,12 @@ def _reduce_dweight_partials_kernel(
             "st.global.v4.f32 [$0], {$1, $2, $3, $4};",
             read_only_args=[output_address, dw0, dw1, dw2, dw3],
         )
+        if cutlass.const_expr(db_accum is not None):
+            db_output_address = db_accum.iterator.toint() + cutlass.Int64(channel) * cutlass.Int64(4)
+            inline_ptx(
+                "st.global.f32 [$0], $1;",
+                read_only_args=[db_output_address, db_sum],
+            )
 
 
 class CausalConv1dBulkBackwardKernel:
@@ -486,6 +517,7 @@ class CausalConv1dBulkBackwardKernel:
                 cutlass.Int32(self.sequence_length),
                 cutlass.Int32(self.tokens_per_cta),
                 cutlass.Int32(x.shape[1]),
+                n_partials,
                 True,
             ).launch(
                 grid=(n_partials, cute.ceil_div(x.shape[1], self.threads), 1),
@@ -495,6 +527,7 @@ class CausalConv1dBulkBackwardKernel:
             _reduce_dweight_partials_kernel(
                 dw_partials,
                 dw_accum,
+                db_accum,
                 n_partials,
                 cutlass.Int32(x.shape[1]),
             ).launch(
@@ -517,6 +550,7 @@ class CausalConv1dBulkBackwardKernel:
                 cutlass.Int32(self.sequence_length),
                 cutlass.Int32(self.tokens_per_cta),
                 cutlass.Int32(x.shape[1]),
+                n_partials,
                 False,
             ).launch(
                 grid=(n_partials, cute.ceil_div(x.shape[1], self.threads), 1),

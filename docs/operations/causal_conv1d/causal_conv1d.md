@@ -14,29 +14,30 @@ interface:
 - packed state: optional `initial_states[N, D, W - 1]` and returned
   `final_states[N, D, W - 1]`, where `N = len(cu_seqlens) - 1`
 
-Model implementations that already own contiguous `[B, T, D]` storage pass
-its `transpose(1, 2)` view. The public shape stays `[B, D, T]`, while the
-current native implementation receives the original contiguous storage
-without a copy.
+Model implementations that already own contiguous channel-last `[B, T, D]`
+storage pass its `transpose(1, 2)` view. The public shape stays `[B, D, T]`,
+while the current native implementation receives the original storage without
+a copy.
 
 The token rows may also stand at a pitch inside a wider buffer: `x` is then the
-`transpose(1, 2)` view of `buffer[B, T, P][:, :, :D]`, where `P > D` is the
-number of elements from one token row to the next. The optimized inference
-route reads such rows where they are when
+`transpose(1, 2)` view of a 16-byte-aligned slice `buffer[B, T, P][:, :, offset : offset + D]`,
+where `P > D` is the number of elements from one token row to the next (for
+example slicing `VKQ` out of a fused projection `zVKQba`). The optimized route
+reads such rows where they are in both inference and training (forward and
+backward) when
 
 - the channel stride is one, `T > 1`, and every token row, across batch rows as
   well, starts `P` elements after the row before it (the batch axis steps
-  `T * P`);
+  `T * P` when `B > 1`);
 - `P` is a multiple of eight elements and the first row is 16-byte aligned; and
-- the device runs the vector schedule: compute capability 10.0, 10.3, 10.7,
-  11.0, 12.0, or 12.1 with `D` divisible by eight.
+- the addressed span fits the schedule's indexing limits (`B * T * P <= 2**31 - 1`
+  for the scalar forward schedule and for backward).
 
 The result is a dense tensor of the call (`[B, D, T]` over contiguous
 `[B, T, D]` storage), produced without a copy before or after the convolution;
 the wider buffer is left as it is. The pitch is part of the compiled plan, so
-each distinct pitch compiles once. Rows at a pitch are served for inference
-only. A call that needs gradients, and every other non-contiguous layout, is
-not taken by the optimized route: a stateful or packed call then declines with
+each distinct pitch compiles once. Every other non-contiguous layout is not
+taken by the optimized route: a stateful or packed call then declines with
 `NotImplementedError`, and a plain call uses the cuDNN library's primitive.
 That primitive takes activations, filter and bias of one dtype, so a plain call
 with BF16 activations and an FP32 filter has no route left and declines with
@@ -50,9 +51,10 @@ two is not taken by the optimized route either, contiguous or at a pitch: it is
 served or declined as described above.
 
 ```python
-from cudnn.ops import causal_conv1d
+from cudnn.ops import causal_conv1d, causal_conv1d_is_supported
 
-output = causal_conv1d(x, weight, bias, activation="silu")
+if causal_conv1d_is_supported(x, weight, bias, activation="silu"):
+    output = causal_conv1d(x, weight, bias, activation="silu")
 output, final_states = causal_conv1d(
     x,
     weight,
@@ -62,6 +64,11 @@ output, final_states = causal_conv1d(
     activation="silu",
 )
 ```
+
+`cudnn.ops.causal_conv1d_is_supported` mirrors the `causal_conv1d` signature and
+returns whether the native zero-copy route supports the given tensors, strides,
+options, device architecture, and runtime dependencies without triggering
+compilation or reading device memory.
 
 The returned width-four ``final_states[B, D, 3]`` can be passed directly to
 ``cudnn.ops.causal_conv1d_update`` for the next token. The update operation
@@ -112,8 +119,8 @@ route described above. Without initial or final state, their forward runs on SE
 when SE admits it; that backward recomputes the pre-activation from `x`,
 `weight` and `bias` and never reads the output, so the gradients are unchanged.
 They use SE for the backward only for calls that route would reject: packed or
-stateful calls outside BF16 width-four SiLU, and deterministic calls with
-`bias`. Calls that SE does not admit run on the route described above.
+stateful calls outside BF16 width-four SiLU. Calls that SE does not admit run
+on the route described above.
 
 `final_states_out` must not share memory with `x`, `weight`, `bias`,
 `cu_seqlens`, or `initial_states`. The final state is written after the forward
@@ -132,12 +139,12 @@ the runtime token total, or decreasing offsets—executes a device trap. The res
 recoverable Python exception; the process must discard that CUDA context before
 continuing GPU work.
 
-The default backend honors `torch.use_deterministic_algorithms`. Its dweight
-accumulates with FP32 atomics and is not bitwise reproducible across launches.
-When deterministic algorithms are enabled, bias-free calls select a deterministic
-dweight route (unique FP32 partials followed by a fixed-order reduction). Calls
-with `bias` have no deterministic dbias route: they raise `RuntimeError`, or warn
-and run with atomics under `warn_only=True`, mirroring PyTorch's own semantics.
+The default backend honors `torch.use_deterministic_algorithms`. By default
+dweight and dbias accumulate with FP32 atomics in the scalar schedules (while
+the bias-free streaming schedules already use deterministic partial reductions).
+When deterministic algorithms are enabled, both bias-free and biased calls
+select a deterministic partial-reduction route (unique per-tile FP32 partials
+followed by a fixed-order reduction for dweight and optional dbias).
 
 ## Cake backend
 
@@ -191,7 +198,9 @@ scratch, has no device allocation or host synchronization, and supports capture
 and the selected Torch stream. Forward clears its work counters on that stream.
 Every buffer is validated before launch; output/scratch storage must not overlap
 any input or each other. Concurrent calls require separate scratch. The semantic
-wrapper allocates outputs and scratch on the current stream.
+wrapper (`backend="cake"`) caches plans and dense prefix tensors per shape/dtype/device
+so warmed-up calls are also safe to capture in CUDA Graphs; it allocates outputs
+and scratch on the current stream.
 
 The deterministic package is copied unchanged from
 [miles-ext-kernels at f55fb996](https://github.com/radixark/miles-ext-kernels/tree/f55fb99674be5edb0e1f6a0e4d6a911335da86ce/miles_ext_kernels/cake/_vendor/cake_causal_conv1d_det_train),

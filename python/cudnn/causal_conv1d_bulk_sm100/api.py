@@ -26,6 +26,10 @@ from cudnn._torch_stream import as_torch_stream
 from cudnn.api_base import APIBase, TensorDesc, TupleDict
 from cudnn._causal_conv1d_arch import (
     FUNCTIONAL_COMPUTE_CAPABILITIES,
+    INT32_MAX as _INT32_MAX,
+    MAX_BULK_PACKED_SEQUENCES as _MAX_PACKED_SEQUENCES,
+    MAX_BULK_SCALAR_GRID_CHANNELS as _MAX_SCALAR_GRID_CHANNELS,
+    MAX_BULK_TOTAL_TOKENS as _MAX_TOTAL_TOKENS,
     cutedsl_target_requirement_error,
     is_functional_arch,
     uses_vec8_schedule,
@@ -36,13 +40,6 @@ from cudnn.frost.compiled_cache import compile_cached
 _API_CACHE = OrderedDict()
 _API_CACHE_LOCK = threading.Lock()
 _API_CACHE_CAPACITY = 128
-_INT32_MAX = 2**31 - 1
-# Kernels form ``tile_end = first_token + 16`` in Int32.  Reserve the
-# largest possible tile overrun so that every accepted launch stays defined.
-_MAX_TOTAL_TOKENS = _INT32_MAX - 15
-# Packed kernels use ``(lower + upper) // 2`` during their device-side search.
-_MAX_PACKED_SEQUENCES = _INT32_MAX // 2
-_MAX_SCALAR_GRID_CHANNELS = 256 * 65535
 
 
 @contextmanager
@@ -178,6 +175,53 @@ def _make_packed_fake_operands(api: APIBase, cu_seqlens_desc, state_descs, assum
     return fake_cu_seqlens, fake_states
 
 
+def _channel_last_row_stride(
+    shape: tuple[int, int, int],
+    stride: tuple[int, int, int],
+    name: str,
+) -> int:
+    """Validate a dense or pitched channel-last ``[B, T, D]`` layout and return its row pitch.
+
+    Accepts contiguous ``[B, T, D]`` storage (including size-1 dimensions with
+    free PyTorch strides) as well as pitched rows with strides ``(T * P, P, 1)``
+    where ``T > 1``, ``P > D`` is 16-byte aligned (``P % 8 == 0`` for BF16),
+    and the batch axis continues the pitch when ``B > 1``.
+    """
+
+    batch_size, sequence_length, n_channels = shape
+    batch_stride, row_pitch, channel_stride = stride
+    if n_channels > 1 and channel_stride != 1:
+        raise ValueError(f"{name} must be [B, T, D] contiguous or channel-last with strides (T * P, P, 1), got stride {stride}")
+
+    if sequence_length > 1:
+        effective_row_pitch = row_pitch
+    elif batch_size > 1:
+        if batch_stride != n_channels:
+            raise ValueError(f"{name} must be [B, T, D] contiguous or channel-last with strides (T * P, P, 1), got stride {stride}")
+        effective_row_pitch = n_channels
+    else:
+        effective_row_pitch = n_channels
+
+    if effective_row_pitch < n_channels:
+        raise ValueError(f"{name} row pitch P must be at least D={n_channels}, got P={effective_row_pitch}")
+    if batch_size > 1 and batch_stride != sequence_length * effective_row_pitch:
+        raise ValueError(f"{name} must be [B, T, D] contiguous or channel-last with strides (T * P, P, 1), got stride {stride}")
+    if effective_row_pitch > n_channels and effective_row_pitch % 8 != 0:
+        raise ValueError(f"Pitched {name} rows must be 16-byte-aligned (P % 8 == 0), got D={n_channels}, P={effective_row_pitch}")
+    return effective_row_pitch
+
+
+def _flatten_btd_tokens(tensor: torch.Tensor, row_stride: int) -> torch.Tensor:
+    """Return a zero-copy ``[B * T, D]`` view preserving ``row_stride`` and storage offset."""
+
+    batch_size, sequence_length, n_channels = tensor.shape
+    return tensor.as_strided(
+        (batch_size * sequence_length, n_channels),
+        (row_stride, 1),
+        tensor.storage_offset(),
+    )
+
+
 def _tensor_byte_span(tensor: torch.Tensor) -> tuple[int, int]:
     """Half-open device byte range a tensor addresses, the bytes between the rows of a pitched view included."""
 
@@ -194,7 +238,7 @@ def _tensors_overlap(lhs: torch.Tensor, rhs: torch.Tensor) -> bool:
     ``torch._C._overlaps`` only compares PyTorch Storage identity.  DLPack can
     wrap the same device address in a distinct Storage, so compare the byte
     spans addressed through shape and stride.  For an exact-contiguous tensor
-    that span is its element count; for X rows at a pitch it conservatively
+    that span is its element count; for rows at a pitch it conservatively
     includes the bytes between the rows.
     """
 
@@ -208,10 +252,10 @@ class CausalConv1dBulkFwdSm100(APIBase):
 
     The native layout is ``x[B, T, D]`` with strides ``(T * P, P, 1)`` and
     contiguous ``weight[D, 4]``.  ``P`` is the row pitch of ``x`` in elements:
-    ``P == D`` is contiguous storage; the vector schedule also reads rows that
-    stand at a pitch ``P > D`` with ``P % 8 == 0``, where they are.  The pitch is
-    compiled in, so an object serves the pitch of its sample.  The output is
-    always contiguous.  Dense mode treats each batch row as a sequence.  Packed mode requires
+    ``P == D`` is contiguous storage, and pitched rows ``P > D`` with
+    ``P % 8 == 0`` (and ``T > 1``) are read where they stand on both the vector
+    and scalar schedules.  The pitch is compiled in, so an object serves the
+    pitch of its sample.  Dense mode treats each batch row as a sequence.  Packed mode requires
     ``B == 1`` and a CUDA int32 ``cu_seqlens[N + 1]`` tensor.  Optional initial
     and final states use the full-width ``[N, D, 4]`` decode-cache layout.
 
@@ -293,6 +337,7 @@ class CausalConv1dBulkFwdSm100(APIBase):
         self.sample_sequence_length = None
         self.n_channels = None
         self.x_row_pitch = None
+        self.output_row_pitch = None
         self.num_sequences = None
         self.compute_capability = None
         self.use_vec8_schedule = None
@@ -370,18 +415,7 @@ class CausalConv1dBulkFwdSm100(APIBase):
         if self.final_state_desc is not None:
             self._check_tensor_shape(self.final_state_desc, (num_sequences, n_channels, 4), "Final state")
 
-        # The kernel steps x.stride[0] elements a token row over the flat [B * T, D] view, so the batch axis must continue the
-        # same pitch, and a row beside the next (P > D) must still start on the 16-byte boundary of the vector loads.
-        x_batch_stride, x_row_pitch, x_channel_stride = self.x_desc.stride
-        self._value_error_if(
-            x_channel_stride != 1 or x_batch_stride != sequence_length * x_row_pitch,
-            "X must be [B, T, D] with strides (T * P, P, 1), contiguous (P == D) or rows at a pitch P > D, " f"got stride {self.x_desc.stride}",
-        )
-        self._value_error_if(x_row_pitch < n_channels, f"X row pitch P must be at least D={n_channels}, got P={x_row_pitch}")
-        self._value_error_if(
-            x_row_pitch > n_channels and x_row_pitch % 8 != 0,
-            "Pitched X rows must start at 16-byte-aligned addresses (P % 8 == 0), " f"got D={n_channels}, P={x_row_pitch}",
-        )
+        x_row_pitch = _channel_last_row_stride(self.x_desc.shape, self.x_desc.stride, "X")
         self._check_tensor_stride(
             self.weight_desc,
             stride=(4, 1),
@@ -395,12 +429,7 @@ class CausalConv1dBulkFwdSm100(APIBase):
                 name="Bias",
                 extra_error_msg="Bias must be [D] contiguous",
             )
-        self._check_tensor_stride(
-            self.output_desc,
-            stride=(sequence_length * n_channels, n_channels, 1),
-            name="Output",
-            extra_error_msg="Output must be [B, T, D] contiguous",
-        )
+        output_row_pitch = _channel_last_row_stride(self.output_desc.shape, self.output_desc.stride, "Output")
         if self.cu_seqlens_desc is not None:
             self._check_tensor_stride(self.cu_seqlens_desc, stride=(1,), name="cu_seqlens")
         for name, desc in (("Initial state", self.initial_state_desc), ("Final state", self.final_state_desc)):
@@ -470,11 +499,7 @@ class CausalConv1dBulkFwdSm100(APIBase):
         use_vec8_schedule = uses_vec8_schedule(compute_capability, n_channels)
         if not use_vec8_schedule:
             self._value_error_if(
-                x_row_pitch != n_channels,
-                f"The scalar schedule requires contiguous X rows (P == D), got D={n_channels}, P={x_row_pitch}",
-            )
-            self._value_error_if(
-                batch_size * sequence_length * n_channels > _INT32_MAX,
+                batch_size * sequence_length * max(x_row_pitch, output_row_pitch) > _INT32_MAX,
                 "The scalar schedule requires X and Output to contain at most " f"{_INT32_MAX} elements",
             )
             if self.initial_state_desc is not None or self.final_state_desc is not None:
@@ -487,6 +512,7 @@ class CausalConv1dBulkFwdSm100(APIBase):
         self.sample_sequence_length = sequence_length
         self.n_channels = n_channels
         self.x_row_pitch = x_row_pitch
+        self.output_row_pitch = output_row_pitch
         self.num_sequences = num_sequences
         self.compute_capability = compute_capability
         self.use_vec8_schedule = use_vec8_schedule
@@ -522,7 +548,7 @@ class CausalConv1dBulkFwdSm100(APIBase):
         fake_output = self._make_fake_cute_tensor(
             dtype=self.output_desc.dtype,
             shape=(valid_tokens, self.n_channels),
-            stride=(self.n_channels, 1),
+            stride=(self.output_row_pitch, 1),
             assumed_align=16,
         )
         fake_stream = make_fake_stream(use_tvm_ffi_env_stream=False)
@@ -545,6 +571,7 @@ class CausalConv1dBulkFwdSm100(APIBase):
                 self.is_packed,
                 self.n_channels,
                 self.x_row_pitch,
+                self.output_row_pitch,
                 str(self.x_desc.dtype),
                 str(self.output_desc.dtype),
                 descs,
@@ -595,13 +622,13 @@ class CausalConv1dBulkFwdSm100(APIBase):
             raise ValueError(f"{name} T must be positive, got {sequence_length}")
         if batch_size * sequence_length > _MAX_TOTAL_TOKENS:
             raise ValueError(f"{name} B*T exceeds the safe Int32 tiled-indexing limit")
-        if not self.use_vec8_schedule and batch_size * sequence_length * n_channels > _INT32_MAX:
-            raise ValueError(f"The scalar schedule requires {name} to contain at most {_INT32_MAX} elements")
-        expected_stride = (sequence_length * row_pitch, row_pitch, 1)
-        if tuple(tensor.stride()) != expected_stride:
+        actual_row_pitch = _channel_last_row_stride(tuple(tensor.shape), tuple(tensor.stride()), name)
+        if actual_row_pitch != row_pitch:
             if row_pitch == n_channels:
                 raise ValueError(f"{name} must be [B, T, D] contiguous, got stride {tuple(tensor.stride())}")
             raise ValueError(f"{name} must keep the compiled row pitch P={row_pitch} with strides (T * P, P, 1), got stride {tuple(tensor.stride())}")
+        if not self.use_vec8_schedule and batch_size * sequence_length * row_pitch > _INT32_MAX:
+            raise ValueError(f"The scalar schedule requires {name} to contain at most {_INT32_MAX} elements")
         if tensor.dtype != torch.bfloat16:
             raise TypeError(f"{name} dtype mismatch: expected torch.bfloat16, got {tensor.dtype}")
         if tensor.device != self.x_desc.device:
@@ -626,7 +653,7 @@ class CausalConv1dBulkFwdSm100(APIBase):
         )
 
         sequence_length = self._validate_runtime_x_or_output(x_tensor, "X", self.x_row_pitch)
-        output_sequence_length = self._validate_runtime_x_or_output(output_tensor, "Output", self.n_channels)
+        output_sequence_length = self._validate_runtime_x_or_output(output_tensor, "Output", self.output_row_pitch)
         if output_sequence_length != sequence_length:
             raise ValueError(f"Output T must match X T={sequence_length}, got {output_sequence_length}")
         num_sequences = self.batch_size
@@ -702,8 +729,8 @@ class CausalConv1dBulkFwdSm100(APIBase):
             consumer_stream = _as_torch_stream(current_stream, x_tensor.device)
             launch_stream = current_stream
 
-        flat_x = x_tensor.view(-1, self.n_channels)
-        flat_output = output_tensor.view(-1, self.n_channels)
+        flat_x = _flatten_btd_tokens(x_tensor, self.x_row_pitch)
+        flat_output = _flatten_btd_tokens(output_tensor, self.output_row_pitch)
         dense_tokens_per_sequence = sequence_length if not self.is_packed else 0
         self._compiled_kernel(
             flat_x,
@@ -767,10 +794,11 @@ def _cache_key(
         num_sequences = cu_seqlens_tensor.shape[0] - 1
         if num_sequences > _MAX_PACKED_SEQUENCES:
             raise ValueError(f"Packed N exceeds the safe Int32 search limit: {num_sequences}")
+    x_row_pitch = _channel_last_row_stride(tuple(x_tensor.shape), tuple(x_tensor.stride()), "X")
     compute_capability = torch.cuda.get_device_capability(x_tensor.device)
     use_vec8_schedule = uses_vec8_schedule(compute_capability, n_channels)
     if not use_vec8_schedule:
-        if x_tensor.numel() > _INT32_MAX:
+        if total_tokens * x_row_pitch > _INT32_MAX:
             raise ValueError(f"The scalar schedule requires X to contain at most {_INT32_MAX} elements")
         if (initial_state_tensor is not None or output_final_state) and num_sequences * n_channels * 4 > _INT32_MAX:
             raise ValueError(f"The scalar schedule requires each state tensor to contain at most {_INT32_MAX} elements")
@@ -783,7 +811,7 @@ def _cache_key(
         batch_size,
         num_sequences if cu_seqlens_tensor is None else None,
         n_channels,
-        x_tensor.stride(1),  # the row pitch, a compile fact: one object a pitch
+        x_row_pitch,  # the row pitch, a compile fact: one object a pitch
         bias_tensor is not None,
         cu_seqlens_tensor is not None,
         initial_state_tensor is not None,
@@ -810,9 +838,9 @@ def causal_conv1d_bulk_fwd_wrapper_sm100(
     A zero-length sequence's final state is its initial state, or zeros.
 
     ``x_tensor`` is ``[B, T, D]`` with strides ``(T * P, P, 1)``: contiguous
-    (``P == D``) or, on the vector schedule, rows read where they stand at a
-    pitch ``P > D`` with ``P % 8 == 0`` and a 16-byte aligned first row.  The
-    output is a contiguous buffer of the call either way.
+    (``P == D``) or pitched rows ``P > D`` (with ``T > 1``, ``P % 8 == 0``, and
+    a 16-byte aligned first row) read where they stand.  The output is a
+    contiguous buffer of the call either way.
     """
 
     for name, tensor in (("X", x_tensor), ("Weight", weight_tensor)):

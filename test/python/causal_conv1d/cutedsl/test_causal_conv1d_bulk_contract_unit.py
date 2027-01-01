@@ -512,8 +512,6 @@ def test_support_accepts_x_rows_at_a_pitch(monkeypatch, capability, shape, pitch
         ("batch-axis-off-the-pitch", r"strides \(T \* P, P, 1\)"),
         ("channel-stride", r"strides \(T \* P, P, 1\)"),
         ("unaligned-base", r"X data pointer must be 16-byte aligned"),
-        ("scalar-schedule-target", r"scalar schedule requires contiguous X rows"),
-        ("scalar-schedule-channels", r"scalar schedule requires contiguous X rows"),
     ],
 )
 def test_support_rejects_every_other_x_layout(monkeypatch, case, match):
@@ -530,12 +528,6 @@ def test_support_rejects_every_other_x_layout(monkeypatch, case, match):
     elif case == "unaligned-base":
         x = _pitched_rows(batch, tokens, channels, pitch, column=1)
         assert x.data_ptr() % 16 == 2 and tuple(x.stride()) == (tokens * pitch, pitch, 1)
-    elif case == "scalar-schedule-target":
-        capability = (9, 0)
-        x = _device_desc((batch, tokens, channels), (tokens * pitch, pitch, 1))
-    elif case == "scalar-schedule-channels":
-        channels = 60
-        x = _device_desc((batch, tokens, channels), (tokens * pitch, pitch, 1))
     else:
         raise AssertionError(f"unhandled case {case}")
     api, _, _ = _supported_entry(monkeypatch, x, capability)
@@ -951,3 +943,96 @@ for name in (
         capture_output=True,
         text=True,
     )
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_support_accepts_padded_channel_last_row_strides(monkeypatch):
+    api_class = _load_private_backend()[1]
+    import cudnn.causal_conv1d_bulk_sm100.api as api_module
+
+    monkeypatch.setattr(api_module, "cutedsl_state", lambda: (True, None))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 3))
+
+    parent = torch.zeros(2, 16, 64, dtype=torch.bfloat16)
+    x_padded = parent[:, :, 16:48]
+    weight = torch.zeros(32, 4, dtype=torch.bfloat16)
+    output = torch.empty(2, 16, 32, dtype=torch.bfloat16)
+    api = api_class(x_padded, weight, output)
+    monkeypatch.setattr(api, "_require_cuda", lambda desc, name: None)
+    assert api.check_support()
+    assert api.x_row_pitch == 64
+    assert api.output_row_pitch == 32
+
+    bad_stride_parent = torch.zeros(1, 16, 34, dtype=torch.bfloat16)
+    x_unaligned_stride = bad_stride_parent[:, :, :32]
+    api_bad = api_class(x_unaligned_stride, weight, torch.empty(1, 16, 32, dtype=torch.bfloat16))
+    monkeypatch.setattr(api_bad, "_require_cuda", lambda desc, name: None)
+    with pytest.raises(ValueError, match="16-byte-aligned"):
+        api_bad.check_support()
+
+    bad_batch = torch.zeros(2, 17, 64, dtype=torch.bfloat16)[:, :16, 16:48]
+    api_bad_batch = api_class(bad_batch, weight, output)
+    monkeypatch.setattr(api_bad_batch, "_require_cuda", lambda desc, name: None)
+    with pytest.raises(ValueError, match="channel-last"):
+        api_bad_batch.check_support()
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_compile_cached_key_distinguishes_padded_row_strides(monkeypatch):
+    api_class = _load_private_backend()[1]
+    import contextlib
+    import cudnn.causal_conv1d_bulk_sm100.api as api_module
+
+    captured_keys = []
+
+    def fake_compile_cached(*args, **kwargs):
+        captured_keys.append(kwargs["cache_key"])
+        return object()
+
+    monkeypatch.setattr(api_module, "cutedsl_state", lambda: (True, None))
+    monkeypatch.setattr(api_module, "compile_cached", fake_compile_cached)
+    monkeypatch.setattr(api_module, "make_fake_stream", lambda **kwargs: object())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 3))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+
+    weight = torch.zeros(32, 4, dtype=torch.bfloat16)
+    x_contig = torch.zeros(1, 16, 32, dtype=torch.bfloat16)
+    y_contig = torch.empty(1, 16, 32, dtype=torch.bfloat16)
+    x_padded = torch.zeros(1, 16, 64, dtype=torch.bfloat16)[:, :, :32]
+    y_padded = torch.empty(1, 16, 64, dtype=torch.bfloat16)[:, :, :32]
+
+    for sample_x, sample_y in ((x_contig, y_contig), (x_padded, y_contig), (x_contig, y_padded)):
+        api = api_class(sample_x, weight, sample_y)
+        monkeypatch.setattr(api, "_require_cuda", lambda desc, name: None)
+        monkeypatch.setattr(api, "_make_fake_cute_tensor", lambda **kwargs: kwargs)
+        monkeypatch.setattr(api, "_make_fake_cute_tensor_from_desc", lambda desc, **kwargs: desc)
+        assert api.check_support()
+        api.compile()
+
+    assert len(set(captured_keys)) == 3
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_pipelined_final_tile_int32_bounds_do_not_overflow():
+    import numpy as np
+
+    tile = np.int32(64)
+    for tokens in (64, 65, 2**31 - 64, 2**31 - 63, 2**31 - 16, 2**31 - 1):
+        t = np.int32(tokens)
+        tiles_per_seq = np.int32((t - np.int32(1)) // tile + np.int32(1))
+        last_tile = np.int32(tiles_per_seq - np.int32(1))
+        local_first = np.int32(last_tile * tile)
+        remaining = np.int32(t - local_first)
+        tile_len = tile if remaining >= tile else remaining
+        expected_len = tokens - ((tokens - 1) // 64) * 64
+        assert int(tiles_per_seq) == (tokens + 63) // 64
+        assert int(local_first) == ((tokens - 1) // 64) * 64
+        assert int(tile_len) == expected_len
+        assert 1 <= int(tile_len) <= 64

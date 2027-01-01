@@ -308,7 +308,7 @@ def test_dense_training_keeps_native_backward_where_native_streams(case):
     if case == "one-long-sequence":
         assert route == "se-forward-native-backward"
         backend = semantic._get_causal_conv1d_training_backend(x.transpose(1, 2), weight, bias, None, None, False, False)
-        assert backend.backward_backend.schedule in ("v2-cpasync", "v4-stream")
+        assert backend.backward_backend.schedule in ("v2-cpasync", "v2-nc", "v4-stream")
     else:
         assert route == "se"
     expected, expected_gradients = _dense_reference_gradients(x, weight, bias, dy)
@@ -414,9 +414,9 @@ def test_native_trained_call_keeps_native_forward_when_se_declines():
     torch.testing.assert_close(output.float(), expected_output, atol=3e-2, rtol=3e-2)
 
 
-@pytest.mark.parametrize("case", ["fp16", "width-three", "deterministic-with-bias"])
+@pytest.mark.parametrize("case", ["fp16", "width-three"])
 def test_training_uses_se_only_where_native_declines(case):
-    from cudnn.ops import causal_conv1d
+    from cudnn.ops.causal_conv1d import causal_conv1d
 
     semantic = _semantic()
     generator = torch.Generator(device="cuda").manual_seed(20261217)
@@ -427,19 +427,13 @@ def test_training_uses_se_only_where_native_declines(case):
     weight = (torch.randn((channels, width), device="cuda", dtype=dtype, generator=generator) * 0.25).requires_grad_()
     bias = (torch.randn((channels,), device="cuda", dtype=dtype, generator=generator) * 0.25).requires_grad_()
     cu_seqlens = torch.tensor((0, 20, 20, tokens), device="cuda", dtype=torch.int32)
-    deterministic = case == "deterministic-with-bias"
-    previous = torch.are_deterministic_algorithms_enabled()
-    torch.use_deterministic_algorithms(deterministic)
-    try:
-        assert semantic._native_declines_training(x, weight, bias, cu_seqlens, False, "silu")
-        if not _se_admits(x, weight, bias, cu_seqlens):
-            pytest.skip("SE does not admit this call on this GPU")
-        output = causal_conv1d(x, weight, bias, "silu", cu_seqlens=cu_seqlens)
-        assert _route() == "se"
-        dy = torch.randn(output.shape, device="cuda", dtype=dtype, generator=generator) * 0.25
-        output.backward(dy)
-    finally:
-        torch.use_deterministic_algorithms(previous)
+    assert semantic._native_declines_training(x, weight, bias, cu_seqlens, False, "silu")
+    if not _se_admits(x, weight, bias, cu_seqlens):
+        pytest.skip("SE does not admit this call on this GPU")
+    output = causal_conv1d(x, weight, bias, "silu", cu_seqlens=cu_seqlens)
+    assert _route() == "se"
+    dy = torch.randn(output.shape, device="cuda", dtype=dtype, generator=generator) * 0.25
+    output.backward(dy)
 
     reference_x = x.detach().double().requires_grad_()
     reference_weight = weight.detach().double().requires_grad_()

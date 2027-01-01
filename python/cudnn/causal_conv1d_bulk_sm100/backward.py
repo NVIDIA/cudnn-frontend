@@ -15,12 +15,12 @@ Compilation is exact-shape except for packed N, which each call reads from
 ``cu_seqlens``. Packed metadata values stay on device: a small
 pre-kernel validates the prefix sums and builds a bounded per-sequence tile
 map, after which the dense backward math is reused without cross-sequence
-reads. The default schedules accumulate dweight with FP32 atomics; partial
-schedules use caller-owned FP32 partials and a second reduction. With
-``deterministic=True`` (the semantic op passes torch's deterministic-algorithms
-mode) ``auto`` selects a partial schedule, and any remaining atomic
-accumulation (an explicit atomic schedule, or dbias) raises, or warns under
-torch's warn-only mode. ``v4-stream`` is a dense, bias-free FE-native schedule
+reads. The default schedules accumulate dweight and dbias with FP32 atomics; partial
+schedules use caller-owned FP32 partials and a fixed-order second reduction for
+both dweight and optional dbias. With ``deterministic=True`` (the semantic op
+passes torch's deterministic-algorithms mode) ``auto`` selects a partial
+schedule, and any explicit atomic schedule raises, or warns under torch's
+warn-only mode. ``v4-stream`` is a dense, bias-free FE-native schedule
 derived from the operator math: each thread streams four adjacent channels,
 and a single occupancy formula chooses its token tile instead of maintaining a
 config zoo.
@@ -55,6 +55,8 @@ from .api import (
     _MAX_PACKED_SEQUENCES,
     _MAX_SCALAR_GRID_CHANNELS,
     _as_torch_stream,
+    _channel_last_row_stride,
+    _flatten_btd_tokens,
     _make_packed_fake_operands,
     _packed_num_sequences,
     _record_streams,
@@ -70,12 +72,18 @@ _AUTO_SCHEDULE = "auto"
 _SCALAR_KERNEL = "scalar"
 _VEC4_STREAM_KERNEL = "vec4-stream"
 _VEC2_CPASYNC_KERNEL = "vec2-cpasync"
+_VEC2_NC_KERNEL = "vec2-nc"
 _VEC4_CHANNELS_PER_CTA = 128 * 4
 _VEC4_TARGET_CTAS_PER_SM = 5
 _VEC2_CPASYNC_CHANNELS_PER_CTA = 128 * 2
 _VEC2_CPASYNC_TOKENS_PER_STAGE = 8
 _VEC2_CPASYNC_TARGET_CTAS_PER_SM = 4
 _VEC2_CPASYNC_MIN_TOKENS = 64
+_VEC2_NC_CHANNELS_PER_CTA = 128 * 2
+_VEC2_NC_TARGET_CTAS_PER_SM = 6
+_VEC2_NC_TARGET_WAVES = 2
+_VEC2_NC_MIN_TOKENS = 64
+_VEC2_NC_MAX_TOKEN_CTAS = 64
 
 
 class _BulkBwdSchedule(NamedTuple):
@@ -94,6 +102,7 @@ _SCHEDULES = {
     # tokens_per_cta is shape/device-derived during check_support().
     "v4-stream": _BulkBwdSchedule(128, 0, _DWEIGHT_PARTIAL, 128, _VEC4_STREAM_KERNEL),
     "v2-cpasync": _BulkBwdSchedule(128, 0, _DWEIGHT_PARTIAL, 128, _VEC2_CPASYNC_KERNEL),
+    "v2-nc": _BulkBwdSchedule(128, 0, _DWEIGHT_PARTIAL, 128, _VEC2_NC_KERNEL),
 }
 
 
@@ -151,6 +160,23 @@ def _plan_vec2_cpasync(sequence_length: int, n_channels: int, sm_count: int) -> 
     # resident-wave budget established above remains valid.
     while token_ctas > 1 and sequence_length - (token_ctas - 1) * tokens_per_cta < 3:
         tokens_per_cta += _VEC2_CPASYNC_TOKENS_PER_STAGE
+        token_ctas = (sequence_length + tokens_per_cta - 1) // tokens_per_cta
+    return token_ctas, tokens_per_cta
+
+
+def _plan_vec2_nc(sequence_length: int, n_channels: int, sm_count: int) -> tuple[int, int]:
+    """Derive a wave-aligned token grid for the zero-SMEM vec2-nc kernel."""
+
+    channel_ctas = n_channels // _VEC2_NC_CHANNELS_PER_CTA
+    wave_budget = sm_count * _VEC2_NC_TARGET_CTAS_PER_SM * _VEC2_NC_TARGET_WAVES
+    target_token_ctas = max(
+        1,
+        min(_VEC2_NC_MAX_TOKEN_CTAS, sequence_length // _VEC2_NC_MIN_TOKENS, wave_budget // channel_ctas),
+    )
+    tokens_per_cta = (sequence_length + target_token_ctas - 1) // target_token_ctas
+    token_ctas = (sequence_length + tokens_per_cta - 1) // tokens_per_cta
+    while token_ctas > 1 and sequence_length - (token_ctas - 1) * tokens_per_cta < 3:
+        tokens_per_cta += 1
         token_ctas = (sequence_length + tokens_per_cta - 1) // tokens_per_cta
     return token_ctas, tokens_per_cta
 
@@ -222,6 +248,9 @@ class CausalConv1dBulkBwdPrototype(APIBase):
         self.batch_size: int | None = None
         self.sequence_length: int | None = None
         self.n_channels: int | None = None
+        self.x_row_stride: int | None = None
+        self.dy_row_stride: int | None = None
+        self.dx_row_stride: int | None = None
         self.num_sequences: int | None = None
         self.total_tokens: int | None = None
         self.threads: int | None = None
@@ -263,7 +292,8 @@ class CausalConv1dBulkBwdPrototype(APIBase):
         assert self.n_channels is not None
         partials = self.packed_tile_capacity_for(num_sequences) if self.is_packed else self.num_dweight_partials
         assert partials is not None
-        return partials * self.n_channels * _WIDTH
+        lanes = _WIDTH + (1 if self.bias_desc is not None else 0)
+        return partials * self.n_channels * lanes
 
     def runtime_num_sequences(self, cu_seqlens: torch.Tensor | None) -> int:
         """Packed N is read from each call's ``cu_seqlens``; the compiled plan is N-agnostic."""
@@ -295,13 +325,14 @@ class CausalConv1dBulkBwdPrototype(APIBase):
 
     @property
     def dweight_workspace_numel(self) -> int:
-        """Number of FP32 elements required by the selected dweight mode for the sample N."""
+        """Number of FP32 elements required by the selected partial reduction mode for the sample N."""
 
         if self.dweight_mode != _DWEIGHT_PARTIAL:
             return 0
         assert self.num_dweight_partials is not None
         assert self.n_channels is not None
-        return self.num_dweight_partials * self.n_channels * _WIDTH
+        lanes = _WIDTH + (1 if self.bias_desc is not None else 0)
+        return self.num_dweight_partials * self.n_channels * lanes
 
     @property
     def dweight_workspace_bytes(self) -> int:
@@ -383,19 +414,9 @@ class CausalConv1dBulkBwdPrototype(APIBase):
         if self.d_final_state_desc is not None:
             self._check_tensor_shape(self.d_final_state_desc, state_shape, "dFinal state")
 
-        expected_data_stride = (sequence_length * n_channels, n_channels, 1)
-        self._check_tensor_stride(
-            self.x_desc,
-            stride=expected_data_stride,
-            name="X",
-            extra_error_msg="X must be [B, T, D] contiguous",
-        )
-        self._check_tensor_stride(
-            self.dy_desc,
-            stride=expected_data_stride,
-            name="dY",
-            extra_error_msg="dY must be [B, T, D] contiguous",
-        )
+        x_row_stride = _channel_last_row_stride(self.x_desc.shape, self.x_desc.stride, "X")
+        dy_row_stride = _channel_last_row_stride(self.dy_desc.shape, self.dy_desc.stride, "dY")
+        dx_row_stride = n_channels
         self._check_tensor_stride(
             self.weight_desc,
             stride=(_WIDTH, 1),
@@ -479,7 +500,7 @@ class CausalConv1dBulkBwdPrototype(APIBase):
         target_error = cutedsl_target_requirement_error(compute_capability)
         self._runtime_error_if(target_error is not None, f"causal_conv1d_bulk backward: {target_error}")
         self._value_error_if(
-            total_tokens * n_channels > _INT32_MAX,
+            total_tokens * max(x_row_stride, dy_row_stride, dx_row_stride) > _INT32_MAX,
             "The scalar backward schedule requires X, dY, and dX to contain at most " f"{_INT32_MAX} elements",
         )
         if self.initial_state_desc is not None or self.d_final_state_desc is not None:
@@ -498,20 +519,22 @@ class CausalConv1dBulkBwdPrototype(APIBase):
             has_state=self.initial_state_desc is not None or self.d_final_state_desc is not None,
         )
         if auto_streaming:
-            schedule = "v2-cpasync" if compute_capability in F32X2_COMPUTE_CAPABILITIES else "v4-stream"
+            if compute_capability == (10, 7):
+                schedule = "v2-nc"
+            elif compute_capability in F32X2_COMPUTE_CAPABILITIES:
+                schedule = "v2-cpasync"
+            else:
+                schedule = "v4-stream"
         elif self.requested_schedule == _AUTO_SCHEDULE:
             schedule = "t64-partial" if self.deterministic else select_bulk_bwd_schedule(schedule_extent)
         else:
             schedule = self.requested_schedule
         config = _SCHEDULES[schedule]
-        if self.deterministic:
-            if config.dweight_mode == _DWEIGHT_ATOMIC:
-                _alert_nondeterministic(f"schedule {schedule!r} accumulates dweight with FP32 atomics")
-            if self.bias_desc is not None:
-                _alert_nondeterministic("dbias accumulates with FP32 atomics")
+        if self.deterministic and config.dweight_mode == _DWEIGHT_ATOMIC:
+            _alert_nondeterministic(f"schedule {schedule!r} accumulates gradients with FP32 atomics")
         kernel_variant = config.kernel_variant
         sm_count = None
-        if config.kernel_variant in (_VEC4_STREAM_KERNEL, _VEC2_CPASYNC_KERNEL):
+        if config.kernel_variant in (_VEC4_STREAM_KERNEL, _VEC2_CPASYNC_KERNEL, _VEC2_NC_KERNEL):
             self._value_error_if(self.is_packed, f"{schedule} currently supports dense input only")
             self._value_error_if(batch_size != 1, f"{schedule} requires B=1, got B={batch_size}")
             self._value_error_if(self.bias_desc is not None, f"{schedule} does not yet support bias/dbias")
@@ -536,6 +559,23 @@ class CausalConv1dBulkBwdPrototype(APIBase):
                 tiles_per_sequence, tokens_per_cta = _plan_vec2_cpasync(sequence_length, n_channels, sm_count)
                 last_tile_tokens = sequence_length - (tiles_per_sequence - 1) * tokens_per_cta
                 self._value_error_if(last_tile_tokens < 3, f"v2-cpasync planner produced an unsafe final tile of {last_tile_tokens} tokens")
+            elif config.kernel_variant == _VEC2_NC_KERNEL:
+                self._value_error_if(
+                    compute_capability not in F32X2_COMPUTE_CAPABILITIES,
+                    f"v2-nc requires packed-f32x2 support, got compute capability {compute_capability}",
+                )
+                self._value_error_if(
+                    n_channels % _VEC2_NC_CHANNELS_PER_CTA != 0,
+                    f"v2-nc requires D divisible by {_VEC2_NC_CHANNELS_PER_CTA}, got D={n_channels}",
+                )
+                self._value_error_if(
+                    sequence_length < _VEC2_NC_MIN_TOKENS,
+                    f"v2-nc requires T>={_VEC2_NC_MIN_TOKENS}, got T={sequence_length}",
+                )
+                sm_count = torch.cuda.get_device_properties(self.x_desc.device).multi_processor_count
+                tiles_per_sequence, tokens_per_cta = _plan_vec2_nc(sequence_length, n_channels, sm_count)
+                last_tile_tokens = sequence_length - (tiles_per_sequence - 1) * tokens_per_cta
+                self._value_error_if(last_tile_tokens < 3, f"v2-nc planner produced an unsafe final tile of {last_tile_tokens} tokens")
             else:
                 self._value_error_if(
                     n_channels % _VEC4_CHANNELS_PER_CTA != 0,
@@ -577,6 +617,9 @@ class CausalConv1dBulkBwdPrototype(APIBase):
         self.batch_size = batch_size
         self.sequence_length = sequence_length
         self.n_channels = n_channels
+        self.x_row_stride = x_row_stride
+        self.dy_row_stride = dy_row_stride
+        self.dx_row_stride = dx_row_stride
         self.num_sequences = num_sequences
         self.total_tokens = total_tokens
         self.tiles_per_sequence = tiles_per_sequence
@@ -603,7 +646,7 @@ class CausalConv1dBulkBwdPrototype(APIBase):
         fake_x = self._make_fake_cute_tensor(
             dtype=torch.bfloat16,
             shape=(self.total_tokens, self.n_channels),
-            stride=(self.n_channels, 1),
+            stride=(self.x_row_stride, 1),
             assumed_align=16,
         )
         fake_weight = self._make_fake_cute_tensor_from_desc(self.weight_desc, assumed_align=16)
@@ -611,13 +654,13 @@ class CausalConv1dBulkBwdPrototype(APIBase):
         fake_dy = self._make_fake_cute_tensor(
             dtype=torch.bfloat16,
             shape=(self.total_tokens, self.n_channels),
-            stride=(self.n_channels, 1),
+            stride=(self.dy_row_stride, 1),
             assumed_align=16,
         )
         fake_dx = self._make_fake_cute_tensor(
             dtype=torch.bfloat16,
             shape=(self.total_tokens, self.n_channels),
-            stride=(self.n_channels, 1),
+            stride=(self.dx_row_stride, 1),
             assumed_align=16,
         )
         fake_dw = self._make_fake_cute_tensor(
@@ -668,6 +711,16 @@ class CausalConv1dBulkBwdPrototype(APIBase):
             from .backward_kernel_vec2_cpasync import CausalConv1dBulkBackwardVec2CpAsyncKernel
 
             kernel = CausalConv1dBulkBackwardVec2CpAsyncKernel(
+                sequence_length=self.sequence_length,
+                n_channels=self.n_channels,
+                tokens_per_cta=self.tokens_per_cta,
+                n_token_tiles=self.num_dweight_partials,
+                reduction_threads=self.reduction_threads,
+            )
+        elif self.kernel_variant == _VEC2_NC_KERNEL:
+            from .backward_kernel_vec2_nc import CausalConv1dBulkBackwardVec2NcKernel
+
+            kernel = CausalConv1dBulkBackwardVec2NcKernel(
                 sequence_length=self.sequence_length,
                 n_channels=self.n_channels,
                 tokens_per_cta=self.tokens_per_cta,
@@ -728,6 +781,27 @@ class CausalConv1dBulkBwdPrototype(APIBase):
         if tensor.device != desc.device:
             raise ValueError(f"{name} device mismatch: expected {desc.device}, got {tensor.device}")
 
+    @staticmethod
+    def _validate_runtime_btd_tensor(
+        tensor: torch.Tensor,
+        expected_shape: tuple[int, int, int],
+        expected_row_stride: int,
+        expected_dtype: torch.dtype,
+        expected_device: torch.device,
+        name: str,
+    ) -> None:
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+        if tuple(tensor.shape) != expected_shape:
+            raise ValueError(f"{name} shape mismatch: expected {expected_shape}, got {tuple(tensor.shape)}")
+        row_stride = _channel_last_row_stride(tuple(tensor.shape), tuple(tensor.stride()), name)
+        if row_stride != expected_row_stride:
+            raise ValueError(f"{name} stride mismatch: expected row stride {expected_row_stride}, got {tuple(tensor.stride())}")
+        if tensor.dtype != expected_dtype:
+            raise TypeError(f"{name} dtype mismatch: expected {expected_dtype}, got {tensor.dtype}")
+        if tensor.device != expected_device:
+            raise ValueError(f"{name} device mismatch: expected {expected_device}, got {tensor.device}")
+
     def execute(
         self,
         x: torch.Tensor,
@@ -748,10 +822,13 @@ class CausalConv1dBulkBwdPrototype(APIBase):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self._compiled_kernel is None:
             raise RuntimeError("compile() must be called before execute()")
-        self._validate_runtime_tensor(x, self.x_desc, "X")
+        assert self.x_row_stride is not None
+        assert self.dy_row_stride is not None
+        assert self.dx_row_stride is not None
+        self._validate_runtime_btd_tensor(x, self.x_desc.shape, self.x_row_stride, self.x_desc.dtype, self.x_desc.device, "X")
         self._validate_runtime_tensor(weight, self.weight_desc, "Weight")
-        self._validate_runtime_tensor(dy, self.dy_desc, "dY")
-        self._validate_runtime_tensor(dx, self.x_desc, "dX")
+        self._validate_runtime_btd_tensor(dy, self.dy_desc.shape, self.dy_row_stride, self.dy_desc.dtype, self.dy_desc.device, "dY")
+        self._validate_runtime_btd_tensor(dx, self.x_desc.shape, self.dx_row_stride, self.x_desc.dtype, self.x_desc.device, "dX")
         if (bias is None) != (self.bias_desc is None):
             raise ValueError("Bias presence must match the compiled signature")
         if bias is not None:
@@ -880,18 +957,17 @@ class CausalConv1dBulkBwdPrototype(APIBase):
         else:
             launch_stream = current_stream
             torch_stream = _as_torch_stream(current_stream, x.device)
-        if self.dweight_mode == _DWEIGHT_ATOMIC or db_accum is not None:
+        if self.dweight_mode == _DWEIGHT_ATOMIC:
             with torch.cuda.stream(torch_stream):
-                if self.dweight_mode == _DWEIGHT_ATOMIC:
-                    dw_accum.zero_()
+                dw_accum.zero_()
                 if db_accum is not None:
                     db_accum.zero_()
         self._compiled_kernel(
-            x.view(-1, self.n_channels),
+            _flatten_btd_tokens(x, self.x_row_stride),
             weight,
             bias,
-            dy.view(-1, self.n_channels),
-            dx.view(-1, self.n_channels),
+            _flatten_btd_tokens(dy, self.dy_row_stride),
+            _flatten_btd_tokens(dx, self.dx_row_stride),
             dw_accum,
             db_accum,
             dweight_workspace,

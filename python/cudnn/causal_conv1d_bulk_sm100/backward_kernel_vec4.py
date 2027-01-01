@@ -102,13 +102,21 @@ def _causal_conv1d_bulk_bwd_vec4_kernel(
     token_tile = cutlass.Int32(cute.arch.block_idx()[1])
 
     channel_vectors = n_channels // _VEC
-    data_layout = cute.make_layout(
+    x_data_layout = cute.make_layout(
         (sequence_length, channel_vectors, _VEC),
-        stride=(n_channels, _VEC, 1),
+        stride=(x.stride[0], _VEC, 1),
     )
-    global_x = cute.make_tensor(x.iterator, data_layout)
-    global_dy = cute.make_tensor(dy.iterator, data_layout)
-    global_dx = cute.make_tensor(dx.iterator, data_layout)
+    dy_data_layout = cute.make_layout(
+        (sequence_length, channel_vectors, _VEC),
+        stride=(dy.stride[0], _VEC, 1),
+    )
+    dx_data_layout = cute.make_layout(
+        (sequence_length, channel_vectors, _VEC),
+        stride=(dx.stride[0], _VEC, 1),
+    )
+    global_x = cute.make_tensor(x.iterator, x_data_layout)
+    global_dy = cute.make_tensor(dy.iterator, dy_data_layout)
+    global_dx = cute.make_tensor(dx.iterator, dx_data_layout)
     global_weight = cute.make_tensor(
         weight.iterator,
         cute.make_layout((channel_vectors, _WIDTH * _VEC), stride=(_WIDTH * _VEC, 1)),

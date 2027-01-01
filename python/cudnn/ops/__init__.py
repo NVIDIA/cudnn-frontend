@@ -83,6 +83,7 @@ _LAZY_EXPORTS = {
     "qsa_forward": ("cudnn.QSA.api", "qsa_forward"),
     "qsa_backward": ("cudnn.QSA.api", "qsa_backward"),
     "causal_conv1d": (".causal_conv1d", "causal_conv1d"),
+    "causal_conv1d_is_supported": (".causal_conv1d", "causal_conv1d_is_supported"),
     "causal_conv1d_nwh": (".causal_conv1d", "causal_conv1d_nwh"),
     "b2b_causal_conv1d": (".causal_conv1d", "b2b_causal_conv1d"),
     "causal_conv1d_update": ("._causal_conv1d_update", "causal_conv1d_update"),

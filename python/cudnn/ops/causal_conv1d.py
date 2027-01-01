@@ -288,31 +288,6 @@ def _causal_conv1d_native_route(
     return "native-inference"
 
 
-def _causal_conv1d_row_pitch(x_btd: Tensor) -> Optional[int]:
-    """Row pitch ``P > D``, in elements, of a ``[B, T, D]`` view whose rows the native route reads where they stand, else None.
-
-    Such a view keeps a unit channel stride and steps ``P`` elements from each
-    token row to the next, across batch rows as well. ``P`` is a multiple of
-    eight elements, so every row starts on the 16-byte boundary of the vector
-    loads. The stride of a size-1 batch dimension is free and is not compared.
-
-    The pitch is the step of the token axis, so a view of one token row per
-    sequence is not such a view. Its batch stride would have to stand in, and
-    that is an extent of the caller's buffer (the newest token of a history
-    that grows): a compilation for every length.
-    """
-
-    batch, tokens, channels = x_btd.shape
-    batch_stride, pitch, channel_stride = x_btd.stride()
-    if channel_stride != 1 or tokens == 1:
-        return None
-    if batch > 1 and batch_stride != tokens * pitch:
-        return None
-    if pitch <= channels or pitch % 8:
-        return None
-    return pitch
-
-
 def _refuse_lazy_se_operands(**operands: Optional[Tensor]) -> None:
     """SE kernels read raw storage, so a lazily negated view or a zero tensor would be misread; name the first one."""
 
@@ -361,6 +336,43 @@ def _per_sequence_plan_signature(tensor: Optional[Tensor]):
     )
 
 
+def _btd_row_stride_if_supported(x_btd: Tensor) -> Optional[int]:
+    """Return the validated channel-last row pitch of ``x_btd``, or ``None``.
+
+    Admits contiguous ``[B, T, D]`` views (returning ``D``) and 16-byte-aligned
+    pitched slices ``P > D`` (``P % 8 == 0``) whose channel stride is unit,
+    whose token extent is ``T > 1``, and whose batch stride equals ``T * P``
+    when ``B > 1``. A view of one token row per sequence (``T == 1``) is only
+    admitted when contiguous: its batch stride would reflect a growing buffer
+    extent rather than a stable row pitch.
+    """
+
+    batch, tokens, channels = x_btd.shape
+    if x_btd.is_contiguous():
+        return channels
+    batch_stride, row_stride, channel_stride = x_btd.stride()
+    if channel_stride != 1 or tokens == 1:
+        return None
+    if batch > 1 and batch_stride != tokens * row_stride:
+        return None
+    if row_stride <= channels or row_stride % 8 != 0:
+        return None
+    return row_stride
+
+
+def _btd_plan_signature(x_btd: Tensor):
+    row_stride = _btd_row_stride_if_supported(x_btd)
+    if row_stride is None:
+        return _tensor_plan_signature(x_btd)
+    _, tokens, _ = x_btd.shape
+    return (
+        tuple(x_btd.shape),
+        (tokens * row_stride, row_stride, 1),
+        x_btd.dtype,
+        x_btd.device,
+    )
+
+
 def _causal_conv1d_training_key(
     x_btd: Tensor,
     weight: Tensor,
@@ -387,7 +399,7 @@ def _causal_conv1d_training_key(
     return (
         "bf16-width4-silu",
         "packed" if cu_seqlens is not None else "dense",
-        _tensor_plan_signature(x_btd),
+        _btd_plan_signature(x_btd),
         _tensor_plan_signature(weight),
         _tensor_plan_signature(bias),
         _per_sequence_plan_signature(cu_seqlens),
@@ -479,22 +491,12 @@ def _run_causal_conv1d_bulk_backend(
 
     from cudnn.causal_conv1d_bulk_sm100.autograd import row_major_view
 
-    # The route admits any contiguous [B, T, D] view; the backend checks exact row-major strides (T == 1 or D == 1 leaves one free).
-    # It also admits rows that stand at a pitch. Flattening those would copy them, so they keep their storage and get the exact
-    # strides (T * P, P, 1) the backend compares (B == 1 leaves the batch stride free).
-    row_pitch = None if x_btd.is_contiguous() else _causal_conv1d_row_pitch(x_btd)
-    training = _causal_conv1d_native_route(x_btd, weight, bias, initial_state) == "native-autograd"
-    if row_pitch is None:
-        x_btd = row_major_view(x_btd)
-    elif training:
-        raise NotImplementedError("x rows at a pitch are served for inference only; the training route needs contiguous [B, T, D] rows")
-    else:
-        pitched_stride = (x_btd.shape[1] * row_pitch, row_pitch, 1)
-        if tuple(x_btd.stride()) != pitched_stride:
-            x_btd = x_btd.as_strided(x_btd.shape, pitched_stride)
     if initial_state is not None:
         initial_state = row_major_view(initial_state)
-    if training:
+    if _causal_conv1d_native_route(x_btd, weight, bias, initial_state) == "native-autograd":
+        # Keep validated pitched views untouched on the autograd path so PyTorch does
+        # not attach an AsStridedBackward node that allocates a temporary padded buffer.
+        x_btd = row_major_view(x_btd)
         backend = _get_causal_conv1d_training_backend(
             x_btd,
             weight,
@@ -518,6 +520,16 @@ def _run_causal_conv1d_bulk_backend(
         return result
 
     assert forward_output is None, "forward_output is only for differentiable calls"
+    # The route admits any contiguous [B, T, D] view; the inference backend checks exact row-major strides (T == 1 or D == 1 leaves one free).
+    # It also admits rows that stand at a pitch. Flattening those would copy them, so they keep their storage and get the exact
+    # strides (T * P, P, 1) on the inference route (B == 1 leaves the batch stride free).
+    row_pitch = None if x_btd.is_contiguous() else _btd_row_stride_if_supported(x_btd)
+    if row_pitch is None:
+        x_btd = row_major_view(x_btd)
+    else:
+        pitched_stride = (x_btd.shape[1] * row_pitch, row_pitch, 1)
+        if tuple(x_btd.stride()) != pitched_stride:
+            x_btd = x_btd.as_strided(x_btd.shape, pitched_stride)
     from cudnn.causal_conv1d_bulk_sm100.api import (
         causal_conv1d_bulk_fwd_wrapper_sm100 as _forward_backend,
     )
@@ -603,12 +615,100 @@ def _can_route_causal_conv1d_bulk(
         return False
 
     x_btd = x.transpose(1, 2)
-    if x_btd.data_ptr() != x.data_ptr():
+    row_stride = _btd_row_stride_if_supported(x_btd)
+    if row_stride is None or x_btd.data_ptr() != x.data_ptr():
         return False
-    # Rows that stand at a pitch are read where they are, by the vector schedule and for inference only. Every other layout
-    # that is not contiguous [B, T, D] stays off the route.
-    pitched = not x_btd.is_contiguous()
-    if pitched and (_causal_conv1d_row_pitch(x_btd) is None or _causal_conv1d_native_route(x, weight, bias) == "native-autograd"):
+    if tuple(weight.stride()) != (4, 1) or (bias is not None and tuple(bias.stride()) != (1,)):
+        return False
+    if cu_seqlens is not None and tuple(cu_seqlens.stride()) != (1,):
+        return False
+    if any(tensor.data_ptr() % 16 for tensor in tensors):
+        return False
+
+    try:
+        from cudnn._causal_conv1d_arch import (
+            INT32_MAX,
+            MAX_BULK_PACKED_SEQUENCES,
+            MAX_BULK_SCALAR_GRID_CHANNELS,
+            MAX_BULK_TOTAL_TOKENS,
+            cutedsl_target_requirement_error,
+            is_functional_arch,
+            uses_vec8_schedule,
+        )
+        from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
+
+        total_tokens = batch * tokens
+        if total_tokens > MAX_BULK_TOTAL_TOKENS or channels > MAX_BULK_SCALAR_GRID_CHANNELS:
+            return False
+        if cu_seqlens is not None and (int(cu_seqlens.shape[0]) - 1) > MAX_BULK_PACKED_SEQUENCES:
+            return False
+
+        installed, version = cutedsl_state()
+        capability = torch.cuda.get_device_capability(x.device)
+        if not (installed and not cutedsl_too_old(version) and is_functional_arch(capability)):
+            return False
+        # A target the installed DSL cannot compile for stays off the route instead of failing inside kernel compilation.
+        if cutedsl_target_requirement_error(capability) is not None:
+            return False
+        needs_backward = torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors)
+        if (needs_backward or not uses_vec8_schedule(capability, channels)) and total_tokens * row_stride > INT32_MAX:
+            return False
+        return True
+    except (AttributeError, ImportError, OSError, RuntimeError):
+        return False
+
+
+def _can_route_causal_conv1d_cake(
+    x: Tensor,
+    weight: Tensor,
+    bias: Optional[Tensor],
+    cu_seqlens: Optional[Tensor],
+    activation: str,
+) -> bool:
+    """Whether the optional Cake backend can execute this call without copying."""
+
+    if torch.compiler.is_compiling() or activation != "silu":
+        return False
+    if not isinstance(x, torch.Tensor) or not isinstance(weight, torch.Tensor):
+        return False
+    if bias is not None and not isinstance(bias, torch.Tensor):
+        return False
+    if cu_seqlens is not None and not isinstance(cu_seqlens, torch.Tensor):
+        return False
+    if x.ndim != 3 or weight.ndim != 2:
+        return False
+
+    batch, channels, tokens = x.shape
+    total_tokens = batch * tokens
+    if total_tokens <= 0 or total_tokens >= 2**31 or channels <= 0 or channels >= 2**31 or channels % 8 != 0:
+        return False
+    if tuple(weight.shape) != (channels, 4):
+        return False
+    if bias is not None and tuple(bias.shape) != (channels,):
+        return False
+    if cu_seqlens is not None:
+        if batch != 1 or cu_seqlens.ndim != 1 or cu_seqlens.shape[0] < 2:
+            return False
+        if cu_seqlens.dtype != torch.int32 or not cu_seqlens.is_contiguous():
+            return False
+        sequences = int(cu_seqlens.shape[0] - 1)
+    else:
+        sequences = batch
+    if sequences <= 0 or sequences > total_tokens:
+        return False
+    if x.dtype != torch.bfloat16 or weight.dtype not in (torch.float32, torch.bfloat16):
+        return False
+    if bias is not None and bias.dtype not in (torch.float32, torch.bfloat16):
+        return False
+    tensors = (x, weight) if bias is None else (x, weight, bias)
+    if not x.is_cuda or any(tensor.device != x.device for tensor in tensors[1:]):
+        return False
+    if cu_seqlens is not None and cu_seqlens.device != x.device:
+        return False
+    if _has_lazy_operand(*tensors, cu_seqlens):
+        return False
+    x_btd = x.transpose(1, 2)
+    if not x_btd.is_contiguous() or x_btd.data_ptr() != x.data_ptr():
         return False
     if not weight.is_contiguous() or (bias is not None and not bias.is_contiguous()):
         return False
@@ -616,19 +716,108 @@ def _can_route_causal_conv1d_bulk(
         return False
 
     try:
-        from cudnn._causal_conv1d_arch import cutedsl_target_requirement_error, is_functional_arch, uses_vec8_schedule
-        from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
+        from cudnn._cake import loader
 
-        installed, version = cutedsl_state()
-        capability = torch.cuda.get_device_capability(x.device)
-        if not (installed and not cutedsl_too_old(version) and is_functional_arch(capability)):
-            return False
-        if pitched and not uses_vec8_schedule(capability, channels):
-            return False
-        # A target the installed DSL cannot compile for stays off the route instead of failing inside kernel compilation.
-        return cutedsl_target_requirement_error(capability) is None
+        arch = loader.device_arch(x.device)
+        loader.check_toolkit(arch, "causal convolution")
+        package = loader.load_package("cake_causal_conv1d_det_train")
+        jit = package.cake_jit
+        bf16_taps = weight.dtype == torch.bfloat16
+        has_bias = bias is not None
+        package._route(arch, jit.forward_route(bias=has_bias, bf16_taps=bf16_taps), needs="forward", C=channels, S=total_tokens)
+        package._route(
+            arch,
+            jit.backward_route(bias=has_bias, fp32_grad=True, bf16_taps_or_dweight=bf16_taps),
+            needs="backward",
+            C=channels,
+            S=total_tokens,
+        )
+        return True
+    except (AttributeError, ImportError, NotImplementedError, OSError, RuntimeError, ValueError):
+        return False
+
+
+def _causal_conv1d_bulk_state_span_supported(
+    x: Tensor,
+    weight: Tensor,
+    bias: Optional[Tensor],
+    cu_seqlens: Optional[Tensor],
+    initial_states: Optional[Tensor],
+) -> bool:
+    batch, channels, tokens = x.shape
+    row_stride = _btd_row_stride_if_supported(x.transpose(1, 2))
+    if row_stride is None:
+        return False
+    from cudnn._causal_conv1d_arch import INT32_MAX
+
+    num_sequences = batch if cu_seqlens is None else int(cu_seqlens.shape[0]) - 1
+    if batch * tokens * row_stride <= INT32_MAX and num_sequences * channels * 4 <= INT32_MAX:
+        return True
+    tensors = (x, weight) + (() if bias is None else (bias,)) + (() if initial_states is None else (initial_states,))
+    if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors):
+        return False
+    try:
+        from cudnn._causal_conv1d_arch import uses_vec8_schedule
+
+        return uses_vec8_schedule(torch.cuda.get_device_capability(x.device), channels)
     except (AttributeError, ImportError, OSError, RuntimeError):
         return False
+
+
+def causal_conv1d_is_supported(
+    x: Tensor,
+    weight: Tensor,
+    bias: Optional[Tensor] = None,
+    activation: Optional[str] = None,
+    *,
+    seq_idx: Optional[Tensor] = None,
+    cu_seqlens: Optional[Tensor] = None,
+    initial_states: Optional[Tensor] = None,
+    return_final_states: bool = False,
+    final_states_out: Optional[Tensor] = None,
+    backend: str = "auto",
+) -> bool:
+    r"""Return whether ``cudnn.ops.causal_conv1d`` can serve this call natively.
+
+    Checks whether the optimized native route accepts the given tensor shapes,
+    strides (including 16-byte-aligned padded channel-last ``[B, T, D]`` views),
+    dtypes, options, device architecture, and installed runtime dependencies
+    without falling back to a layout copy or raising ``NotImplementedError``.
+    Never reads device memory or triggers kernel compilation.
+    """
+
+    if backend not in ("auto", "cake"):
+        return False
+    if seq_idx is not None:
+        return False
+    try:
+        normalized_activation = _normalize_causal_conv1d_activation(activation)
+    except NotImplementedError:
+        return False
+    if backend == "cake":
+        if initial_states is not None or return_final_states or final_states_out is not None:
+            return False
+        return _can_route_causal_conv1d_cake(x, weight, bias, cu_seqlens, normalized_activation)
+    has_state = initial_states is not None or return_final_states or final_states_out is not None
+    if has_state:
+        try:
+            _validate_causal_conv1d_sequence_contract(
+                x,
+                weight,
+                bias,
+                seq_idx,
+                cu_seqlens,
+                initial_states,
+                return_final_states,
+                final_states_out,
+            )
+        except (TypeError, ValueError):
+            return False
+    if not _can_route_causal_conv1d_bulk(x, weight, bias, cu_seqlens, normalized_activation):
+        return False
+    if has_state and not _causal_conv1d_bulk_state_span_supported(x, weight, bias, cu_seqlens, initial_states):
+        return False
+    return True
 
 
 _BACKEND_STATUS_TEXT = re.compile(r"^(cudnn\w+) failed with status (\d+)$")
@@ -815,7 +1004,9 @@ def _run_causal_conv1d_sequence_backend(
 
     if seq_idx is not None:
         raise NotImplementedError("the current backend does not yet implement seq_idx")
-    if not _can_route_causal_conv1d_bulk(x, weight, bias, cu_seqlens, activation):
+    if not _can_route_causal_conv1d_bulk(x, weight, bias, cu_seqlens, activation) or not _causal_conv1d_bulk_state_span_supported(
+        x, weight, bias, cu_seqlens, initial_states
+    ):
         raise NotImplementedError("the current backend cannot execute this stateful causal_conv1d call")
 
     full_width_initial_state = _to_causal_conv1d_full_width_state(initial_states)
@@ -902,12 +1093,14 @@ def _native_declines_training(
     cu_seqlens: Optional[Tensor],
     stateful: bool,
     activation: str,
+    initial_states: Optional[Tensor] = None,
 ) -> bool:
     """Whether the native auto route would refuse this differentiable call."""
 
     if _can_route_causal_conv1d_bulk(x, weight, bias, cu_seqlens, activation):
-        # The native backward reduces dbias with FP32 atomics.
-        return bias is not None and torch.are_deterministic_algorithms_enabled()
+        if stateful and not _causal_conv1d_bulk_state_span_supported(x, weight, bias, cu_seqlens, initial_states):
+            return True
+        return False
     if stateful or cu_seqlens is not None:
         return True
     return x.dtype == torch.bfloat16 and weight.dtype == torch.float32
@@ -920,7 +1113,7 @@ def _try_causal_conv1d_se_dense(x: Tensor, weight: Tensor, bias: Optional[Tensor
         return None
     # Native reads token rows at a pitch where they stand; dense SE would copy them first.
     x_btd = x.transpose(1, 2)
-    if not x_btd.is_contiguous() and _causal_conv1d_row_pitch(x_btd) is not None and _can_route_causal_conv1d_bulk(x, weight, bias, None, activation):
+    if not x_btd.is_contiguous() and _btd_row_stride_if_supported(x_btd) is not None and _can_route_causal_conv1d_bulk(x, weight, bias, None, activation):
         return None
     try:
         from cudnn.causal_conv1d_se import dense
@@ -1046,8 +1239,9 @@ def causal_conv1d(
     initial/final histories contain exactly ``W - 1`` samples. A channel-last
     physical allocation can be passed as its zero-copy ``[B, D, T]`` transpose
     view. The token rows of that allocation may also stand at a pitch larger
-    than ``D`` (the leading ``D`` columns of a wider buffer): the optimized
-    inference route reads them where they are and returns a dense output.
+    than ``D`` (a 16-byte-aligned slice of a wider buffer): the optimized
+    route reads them where they are in both inference and training and returns
+    a dense output.
     ``seq_idx`` is a reserved compatibility keyword and currently must be
     ``None``; it and ``cu_seqlens`` are mutually exclusive.
 
@@ -1086,9 +1280,8 @@ def causal_conv1d(
     channel-last gradient. See the causal-convolution API guide for details.
 
     ``final_states_out`` must not share memory with any input. The default backend backward
-    honors ``torch.use_deterministic_algorithms``: bias-free calls switch to a
-    deterministic dweight schedule, while calls with ``bias`` raise (or warn
-    under ``warn_only=True``) because dbias accumulates with FP32 atomics.
+    honors ``torch.use_deterministic_algorithms``: deterministic mode selects a
+    fixed-order partial reduction schedule for both dweight and optional dbias.
     """
 
     if backend not in ("auto", "cake", "se"):
@@ -1137,7 +1330,7 @@ def causal_conv1d(
             result = _try_causal_conv1d_se_dense(x, weight, bias, normalized_activation)
             if result is not None:
                 return result
-        if not training or _native_declines_training(x, weight, bias, cu_seqlens, stateful, normalized_activation):
+        if not training or _native_declines_training(x, weight, bias, cu_seqlens, stateful, normalized_activation, initial_states):
             result = _try_causal_conv1d_se(
                 x,
                 weight,
