@@ -6247,12 +6247,18 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
 
             env = units = env * (device_split_max(self._device_cc) if self._device_split() else self.split_kv)
         if getattr(self._k_mod, "THD_PERSISTENT", False):
+            from cudnn.frost.device import build_scope_sm_budget
+
+            budget = build_scope_sm_budget()
             cluster_ctas = int(getattr(self._k_mod, "CGA_SIZE", 0) or getattr(self._k_mod, "CTA_MMA", 1))
-            resident = max(1, _device_sm_count(self.q_desc.device) // max(1, cluster_ctas))
-            initial_waves = max(1, int(getattr(self._k_mod, "THD_INITIAL_WAVES", 1)))
+            avail_sms = _device_sm_count(self.q_desc.device)
+            if budget is not None and avail_sms < max(1, cluster_ctas):
+                raise NotImplementedError(f"sm_count={avail_sms} is below this kernel's {cluster_ctas}-CTA cluster width")
+            resident = max(1, avail_sms // max(1, cluster_ctas))
+            initial_waves = 1 if budget is not None else max(1, int(getattr(self._k_mod, "THD_INITIAL_WAVES", 1)))
             initial_limit = initial_waves * resident
             cfg = self._k_mod.CFG
-            ratio = getattr(self._k_mod, "THD_INITIAL_WORK_RATIO", None)
+            ratio = None if budget is not None else getattr(self._k_mod, "THD_INITIAL_WORK_RATIO", None)
             geometry = None
             if ratio is not None:
                 numerator, denominator = ratio
@@ -6268,7 +6274,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             units = env if env <= initial_limit else resident
             wave_envelope = env
             if (
-                (
+                budget is None
+                and (
                     (self._device_cc == (10, 0) and self.paged)
                     # cc 10.3: GQA4 only (B300 A/B: GQA4 0.80-0.97x the resident-wave count, GQA8 0.996-1.03x)
                     or (self._device_cc == (10, 3) and self.paged and cfg.PACK_G == 4)
@@ -6299,7 +6306,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                     wave_envelope = units
             dbg = int(os.environ.get("FROST_THD_CLUSTERS", "0"))  # debug override
             if dbg > 0:
-                units = min(env, dbg)
+                units = min(env, dbg, resident) if budget is not None else min(env, dbg)
             elif initial_waves > 1:
                 # Re-evaluate the wave choice against each invocation's host-known
                 # capacity. Broad graph declarations must not freeze a one-wave
@@ -8736,13 +8743,19 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         device-side quantity (issue #552), a CTA with nothing left to claim just
         retires, and one with more work loops. So over-launching is harmless and
         under-launching only costs parallelism. One CTA per SM matches the
-        kernel's ``min_blocks_per_mp``.
+        kernel's ``min_blocks_per_mp``. A scoped graph ``sm_count`` budget caps
+        the grid even when ``FROST_THD_CTAS`` or ``FROST_THD_CTAS_PER_SM`` is set.
         """
+        from cudnn.frost.device import build_scope_sm_budget
+
         forced = int(os.environ.get("FROST_THD_CTAS", "0"))
         if forced > 0:
-            return forced
-        per_sm = int(os.environ.get("FROST_THD_CTAS_PER_SM", "1"))
-        return max(1, _device_sm_count(device) * max(1, per_sm))
+            ctas = forced
+        else:
+            per_sm = int(os.environ.get("FROST_THD_CTAS_PER_SM", "1"))
+            ctas = max(1, _device_sm_count(device) * max(1, per_sm))
+        budget = build_scope_sm_budget()
+        return min(ctas, budget) if budget is not None else ctas
 
     def _can_prepare_layout(self):
         operands = (self.q_desc,) + (() if self.paged else (self.k_desc, self.v_desc)) + (() if self.split_kv > 1 else (self.o_desc,))

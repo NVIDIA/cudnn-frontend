@@ -857,6 +857,9 @@ class Capabilities:
     # A device-resident FP32 (1, 1, 1, 1) attn_scale, loaded by the kernel at launch (any sign, no host read).
     # APPENDED after bias_f32_d_shapes (append-only contract above).
     device_scale: bool = False
+    # Graph sm_count carve-out mode: "" = unhonored, "persistent_all" = unsplit dense + THD,
+    # "persistent_thd" = unsplit THD only. APPENDED after device_scale (append-only contract above).
+    sm_carveout_mode: str = ""
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -1064,7 +1067,7 @@ def _thd_decode_leg(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> b
     (unsplittable); a sink rides it (the combine folds it once). Twin of
     ``SdpaFwdDslSm100.thd_decode_leg``; keep in lockstep.
     """
-    if not (facts.thd and facts.has_paged_kv and facts.s_q == 1):
+    if not (facts.thd and facts.has_paged_kv and facts.s_q == 1) or facts.sm_carveout is not None:
         return False
     if facts.is_fp8 or facts.is_mxfp8 or getattr(facts, "has_epilogue_gate", False):
         return False
@@ -2427,6 +2430,31 @@ def sm90_wide_head_mismatch(facts: "ga.SdpaGraphFacts") -> Optional[str]:
     )
 
 
+def _carveout_cga_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs]) -> frozenset[int]:
+    """Admissible unsplit physical cluster widths under a graph ``sm_count`` carve-out."""
+    if knobs is not None and knobs.cga is not None:
+        return frozenset({int(knobs.cga)})
+    domain = effective_cgas(capabilities, facts, split_kv=1, cga=None)
+    if capabilities.sm_lo == 100 and facts.thd and 1 in domain and 2 in domain:
+        shape = _selected_d_shape(capabilities, facts, SdpaFwdKnobs(split_kv=1))
+        if shape == (128, 128) and not capabilities.batch_invariant:
+            paged_cga1 = supports_paged_prefill_cga1(
+                (facts.d_qk, facts.d_v),
+                device_cc=facts.device_cc,
+                fp8=facts.is_fp8 or facts.is_mxfp8,
+                thd=facts.thd,
+                paged=facts.has_paged_kv,
+                split_kv=1,
+                max_q=facts.s_q,
+            )
+            nonpaged_cga1 = sm100_nonpaged_d128_thd_single_cta_leg(capabilities, facts, cga=1, split_kv=1)
+            if not (paged_cga1 or nonpaged_cga1):
+                domain = domain - {1}
+        elif shape == (192, 128) and capabilities.implementation == _d192_half_multi_q.NAME and not facts.has_paged_kv:
+            domain = domain - {1}
+    return domain or frozenset({1})
+
+
 def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> Optional[str]:
     """First reason this engine is not a candidate for these facts and tuning
     knobs, or ``None`` when lowering should perform the final feasibility check.
@@ -2455,6 +2483,15 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             )
     if knobs is not None and not isinstance(knobs, SdpaFwdKnobs):
         return f"knob request is a {type(knobs).__name__}, not SdpaFwdKnobs — wrong operation's vocabulary"
+    if facts.sm_carveout is not None and capabilities.sm_carveout_mode:
+        budget, device_sms = facts.sm_carveout
+        if capabilities.sm_carveout_mode == "persistent_thd" and not facts.thd:
+            return f"sm_count={budget} reserves SMs on a {device_sms}-SM device; this engine is persistent under THD only"
+        if knobs is not None and ((knobs.split_kv or 1) > 1 or bool(knobs.kv_chunk_split)):
+            return f"sm_count={budget} reserves SMs on a {device_sms}-SM device; split-KV combine is non-persistent"
+        req_cga = min(_carveout_cga_domain(capabilities, facts, knobs))
+        if req_cga > budget:
+            return f"sm_count={budget} reserves SMs on a {device_sms}-SM device, below this plan's {req_cga}-CTA cluster width"
     if knobs is not None and knobs.split_kv_runtime and not _device_split_admits(capabilities, facts, knobs):
         return (
             "SPLIT_KV_RUNTIME=1 (the split count chosen on the device) is served by the SM100/SM103 half single-Q D128 THD split, "
@@ -4142,13 +4179,14 @@ def _sm100_d192_half_specs():
         sched_policies_by_d_shape=(),
     )
     # The multi-Q body carries the bias and the per-key kv_mask (dense, unsplit, unpaged, non-PackGQA).
-    multi_q = replace(base, implementation=_d192_half_multi_q.NAME, bias=True, kv_mask=True)
+    multi_q = replace(base, implementation=_d192_half_multi_q.NAME, bias=True, kv_mask=True, sm_carveout_mode="persistent_thd")
     single_shapes = frozenset({(64, 64), (128, 128), (192, 128)})
     single_q = replace(
         _sm100_spec().capabilities,
         delegated_exact=frozenset(),
         delegated_envelope=False,
         implementation=_half_single_q.NAME,
+        sm_carveout_mode="persistent_thd",
         d_shapes=single_shapes,
         d_envelope_floors=(),
         # Preserve the legacy THD envelope; the fixed body contract checks
@@ -4242,6 +4280,7 @@ def _sm100_d192_half_specs():
         thd_pack_gqa_d_shapes=frozenset(),
         key_mask_thd=False,
         bi_classes=frozenset({"decode_optimized"}),
+        sm_carveout_mode="",
     )
     bi_quad_spec = EngineSpec(
         _sm100_bi_quad_owner.NAME,
@@ -4275,11 +4314,13 @@ def _sm100_small_half_specs():
         # The converter warpgroup widens FP8 K/V at the native D64 and D128 widths.
         mixed_fp8_kv_d_shapes=frozenset({(64, 64), (128, 128)}),
         device_scale=True,
+        sm_carveout_mode="persistent_thd",
     )
     quadrant = replace(
         multi_q,
         implementation=_half_quadrant.NAME,
         device_scale=False,
+        sm_carveout_mode="",
         d_shapes=frozenset({(64, 64)}),
         dense_only_d_shapes=frozenset(),
         mixed_fp8_kv_d_shapes=frozenset(),
@@ -4376,8 +4417,9 @@ def _sm100_d512_specs():
         cgas=frozenset({4}),
         pack_gqa_partial_d_shapes=None,
         thd_pack_gqa_d_shapes=frozenset(),
+        sm_carveout_mode="persistent_thd",
     )
-    two_by_two = replace(base, implementation=_D512_TWO_BY_TWO, tile_ms=frozenset({64}), cgas=frozenset({2, 4}))
+    two_by_two = replace(base, implementation=_D512_TWO_BY_TWO, tile_ms=frozenset({64}), cgas=frozenset({2, 4}), sm_carveout_mode="persistent_thd")
     return (
         EngineSpec(
             _D512_ROLE_SPLIT,
@@ -4433,6 +4475,7 @@ def _sm100_d256_specs():
         # FP8 K/V widened in the load and store warps; dense, unpacked, unsplit queries outside the batch-invariant class.
         mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
         device_scale=True,
+        sm_carveout_mode="persistent_thd",
     )
     swap_ab = replace(
         base,
@@ -5434,7 +5477,7 @@ def _sm100_small_fp8_specs():
         swap_abs=frozenset(),
         pack_gqa_requires_divisible=False,
     )
-    multi_q = replace(base, implementation=_small_fp8_multi_q.NAME)
+    multi_q = replace(base, implementation=_small_fp8_multi_q.NAME, sm_carveout_mode="persistent_thd")
     dual_kv = replace(
         base,
         implementation=_small_fp8_dual_kv.NAME,
@@ -5497,6 +5540,7 @@ def _sm100_d192_fp8_spec() -> EngineSpec:
         cgas_by_d_shape=(),
         split_cgas_by_d_shape=(((192, 128), frozenset({2})),),
         swap_abs=frozenset(),
+        sm_carveout_mode="persistent_thd",
     )
     return EngineSpec(_D192_FP8_MULTI_Q, capabilities, partial(lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs))
 
@@ -5519,6 +5563,7 @@ def _sm100_small_mxfp8_specs():
         split_d_shapes=frozenset({(128, 128)}),
         cgas_by_d_shape=tuple((s, v) for s, v in legacy.cgas_by_d_shape if s in small_shapes),
         split_cgas_by_d_shape=(),
+        sm_carveout_mode="persistent_thd",
     )
     mid = replace(
         legacy,
@@ -5535,6 +5580,7 @@ def _sm100_small_mxfp8_specs():
         o_block_scales=frozenset({0}),
         cgas=frozenset({1, 2}),
         cgas_by_d_shape=(),
+        sm_carveout_mode="persistent_thd",
     )
     return tuple(
         EngineSpec(caps.implementation, caps, partial(lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs))
@@ -5566,6 +5612,7 @@ def _sm100_d256_mxfp8_spec() -> EngineSpec:
         # The d256 kernel does not pass qh_per_kh / seqlen_kv to every scheduler decode, which SCHED_LPT_L2 needs.
         sched_policies=frozenset({SCHED_NATURAL, SCHED_LPT}),
         sched_policies_by_d_shape=(),
+        sm_carveout_mode="persistent_thd",
     )
     return EngineSpec(_D256_MXFP8_SINGLE_Q, capabilities, partial(lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs))
 
@@ -5594,6 +5641,7 @@ def _sm100_d256_fp8_spec() -> EngineSpec:
         split_cgas_by_d_shape=(),
         swap_abs=frozenset(),
         pack_gqa_requires_divisible=False,
+        sm_carveout_mode="persistent_thd",
     )
     return EngineSpec(_D256_FP8_SINGLE_Q, capabilities, partial(lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs))
 
@@ -5621,6 +5669,7 @@ def _sm100_d512_fp8_spec() -> EngineSpec:
         cgas_by_d_shape=(),
         split_cgas_by_d_shape=(),
         swap_abs=frozenset(),
+        sm_carveout_mode="persistent_thd",
     )
     return EngineSpec(_D512_FP8_ROLE_SPLIT, capabilities, partial(lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs))
 

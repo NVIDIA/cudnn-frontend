@@ -2522,6 +2522,16 @@ def _auto_sched_cga(spec: EngineSpec, facts, *, split_kv: int, sched_policy: int
     """``pack_gqa`` is the candidate's packing where the width depends on it
     (the d128 f16 SM100 flavor, :func:`_d128_decode_tile_fits`); ``None`` asks
     the graph-level question.  The other flavors' rules ignore it."""
+    sched, cga = _auto_sched_cga_unclamped(spec, facts, split_kv=split_kv, sched_policy=sched_policy, pack_gqa=pack_gqa)
+    if facts.sm_carveout is not None and cga is not None and cga > facts.sm_carveout[0]:
+        domain = effective_cgas(spec.capabilities, facts, split_kv)
+        fitting = [c for c in domain if c <= facts.sm_carveout[0]]
+        if fitting:
+            cga = max(fitting)
+    return sched, cga
+
+
+def _auto_sched_cga_unclamped(spec: EngineSpec, facts, *, split_kv: int, sched_policy: int, pack_gqa: Optional[bool] = None) -> tuple[int, Optional[int]]:
     caps = spec.capabilities
     domain = effective_cgas(caps, facts, split_kv)
     # The leg's knobs ride along: on a row with dense-only tiles (the Rubin d32 / d64) a split or packed leg at D <= 64
@@ -4222,7 +4232,7 @@ def _split_points(
     default build never used the split the model had just computed.
     """
     no_split = 1
-    if not caps.split_kv_supported or _sm90_one_wg_graph(caps, facts):
+    if not caps.split_kv_supported or _sm90_one_wg_graph(caps, facts) or facts.sm_carveout is not None:
         return [no_split]
     # The decode tile's ragged-Q leg (cga=1 on a THD-over-paged-KV graph at
     # S_q(max) == 1): the combine places the ragged O / Stats rows, so the
@@ -5441,7 +5451,7 @@ def _knob_sets(spec: EngineSpec, facts, device_split: Optional[bool] = None) -> 
     if unsplit_leg.cga == 1 and sm100_nonpaged_d128_thd_single_cta_leg(caps, facts, cga=2, split_kv=1) and 2 in effective_cgas(caps, facts, 1):
         # The pair tile stays a runner on the SM100 nonpaged D128 half THD graphs the single-CTA body leads.
         unique.append(replace(unsplit_leg, cga=2))
-    splits, packed = paged_thd_split_choice(caps, facts)
+    splits, packed = (1, False) if facts.sm_carveout is not None else paged_thd_split_choice(caps, facts)
     if splits > 1:
         unique.insert(
             0,
@@ -5459,12 +5469,12 @@ def _knob_sets(spec: EngineSpec, facts, device_split: Optional[bool] = None) -> 
                 1,
                 replace(base, cga=_sole(effective_cgas(caps, facts, first_splits)), pack_gqa=first_packed, split_kv=first_splits, sched_policy=SCHED_NATURAL),
             )
-    nonpaged_splits, nonpaged_packed = nonpaged_thd_split_choice(caps, facts)
+    nonpaged_splits, nonpaged_packed = (1, False) if facts.sm_carveout is not None else nonpaged_thd_split_choice(caps, facts)
     if nonpaged_splits > 1:
         unique.insert(
             0, replace(base, cga=1, pack_gqa=nonpaged_packed, split_kv=nonpaged_splits, sched_policy=SCHED_NATURAL if caps.sm_lo == 107 else SCHED_LPT)
         )
-    if device_split_domain(caps, facts) if device_split is None else device_split:
+    if facts.sm_carveout is None and (device_split_domain(caps, facts) if device_split is None else device_split):
         # The split count is not a placement axis here: the kernel picks it per launch from the live lengths.
         unique = list(dict.fromkeys(replace(knobs, split_kv=2, split_kv_runtime=True) if (knobs.split_kv or 1) > 1 else knobs for knobs in unique))
         if unbounded_override_split(facts):
@@ -6495,8 +6505,8 @@ def _recommend_batch_invariant(kind, facts, offered):
         # The split placement (one absolute chunk per CTA, then the ordered fixup) leads when the fused grid fills at most
         # half the SMs. Past that it stays an alternative only while its FP32 partials fit BI_SPLIT_ALTERNATIVE_BYTES
         # (explicit knobs still reach it).
-        # The prefill-optimized class has no KV split.
-        chunks = owner.chunk_count(facts) if split_domain(facts) and facts.bi_class != "prefill_optimized" else 1
+        # The prefill-optimized class has no KV split; SM carve-out graphs stay unsplit too.
+        chunks = owner.chunk_count(facts) if (facts.sm_carveout is None and split_domain(facts) and facts.bi_class != "prefill_optimized") else 1
         splits = [False]
         folds = (True, False)
         if chunks > 1:

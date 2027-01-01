@@ -508,6 +508,8 @@ class SdpaGraphFacts:
     # Per-tensor FP8 backward only: E4M3 Q/K/V/O with an E5M2 dO, the node rounding dS to dO's dtype. ``uniform_dtype``
     # is False for it, so a row serves this mix only by reading this fact.
     fp8_hybrid: bool = False
+    # Positive (budget, physical_sms) when graph sm_count carves out SMs (cudnn.engines.base.sm_carveout).
+    sm_carveout: Optional[Tuple[int, int]] = None
 
     def __post_init__(self):
         # Facts built directly with batch_invariant=True (not by the analyzer) name the default class.
@@ -1262,6 +1264,14 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
     if node is None:
         return None
     facts = _extract_facts(_record_from_node(node, tail))
+    from cudnn.engines.base import sm_carveout as _sm_carveout
+
+    try:
+        carve = _sm_carveout(graph)
+    except (NotImplementedError, RuntimeError, ValueError):
+        carve = None
+    if carve is not None and carve[0] > 0:
+        facts = replace(facts, sm_carveout=carve)
     if getattr(graph, "_cpp_graph_kwargs", {}).get("is_override_shape_enabled", False):
         facts = replace(facts, shape_overrides=True)
     if getattr(graph, "is_cuda_graph_replay_expected", False):

@@ -445,13 +445,16 @@ def test_fused_clear_memo_releases_compiled_owner(monkeypatch):
 
     monkeypatch.setattr(kernels, "_FAST_MEMO_KEYS", {})
     monkeypatch.setattr(compiled_cache, "_MEMO", {})
-    monkeypatch.setattr(compiled_cache, "_stats", compiled_cache.stats())
+    monkeypatch.setattr(compiled_cache, "_stats", dict.fromkeys(compiled_cache._stats, 0))
     monkeypatch.setattr(compiled_cache, "_memo_device", lambda: (0, 0))
     monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
     monkeypatch.setenv("CUTE_DSL_ARCH", "auto")
 
+    calls = []
+
     def compile_stub(op, *, cache_key, symbol, options):
-        key = (0, 0, "auto", cache_key, symbol, options, False)
+        calls.append(cache_key)
+        key = compiled_cache.make_memo_key(cache_key, symbol, options, False)
         owner = Owner()
         owner._compiled_cache_raw = Owner()
         compiled_cache._MEMO[key] = owner
@@ -463,13 +466,26 @@ def test_fused_clear_memo_releases_compiled_owner(monkeypatch):
         return kernels._resolve_compiled(("release-test",), "release-test", None, (), (10, 0), 0)
 
     owner, entry = resolve()
+    assert len(calls) == 1 and len(kernels._FAST_MEMO_KEYS) == 1
     assert resolve() == (owner, entry)
+    assert len(calls) == 1 and compiled_cache._stats["memo_hits"] == 1
+
+    from cudnn.frost import device as frost_device
+
+    with frost_device.build_sm_budget(32):
+        carved_owner, carved_entry = resolve()
+        assert carved_owner is not owner and len(calls) == 2 and len(kernels._FAST_MEMO_KEYS) == 2
+        assert resolve() == (carved_owner, carved_entry)
+        assert len(calls) == 2 and compiled_cache._stats["memo_hits"] == 2
+    del carved_owner, carved_entry
+
     refs = weakref.ref(owner), weakref.ref(entry)
     compiled_cache.clear_memo()
     assert owner._compiled_cache_raw is entry
     del owner, entry
     assert all(ref() is None for ref in refs)
     new_owner, new_entry = resolve()
+    assert len(calls) == 3
     assert new_owner._compiled_cache_raw is new_entry
 
 

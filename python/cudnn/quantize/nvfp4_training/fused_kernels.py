@@ -1390,9 +1390,10 @@ def _resolve_compiled(spec_key: tuple, cache_key: str, op, fake_args: tuple, arc
 
     memo_on = _cc.memo_enabled()
     scoped_dev = _frost_dev._build_device.get()
+    scoped_budget = _frost_dev.build_scope_sm_budget()
     arch_env = os.environ.get("CUTE_DSL_ARCH", "auto")
+    fast_key = (dev_idx, scoped_dev, scoped_budget, arch_env, spec_key)
     if dev_idx is not None and memo_on and not getattr(_cc._RECORDING, "stack", None):
-        fast_key = (dev_idx, scoped_dev, arch_env, spec_key)
         memo_key = _FAST_MEMO_KEYS.get(fast_key)
         if memo_key is not None:
             with _cc._LOCK:
@@ -1406,10 +1407,10 @@ def _resolve_compiled(spec_key: tuple, cache_key: str, op, fake_args: tuple, arc
     compiled = compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options=options)
     entry = positional_entry(compiled) or compiled
     if dev_idx is not None and memo_on:
-        memo_key = (*_cc._memo_device(), arch_env, cache_key, _FUSED_CACHE_SYMBOL, options, False)
+        memo_key = _cc.make_memo_key(cache_key, _FUSED_CACHE_SYMBOL, options, False)
         with _cc._LOCK:
             if _cc._MEMO.get(memo_key) is compiled:
-                _FAST_MEMO_KEYS[(dev_idx, scoped_dev, arch_env, spec_key)] = memo_key
+                _FAST_MEMO_KEYS[fast_key] = memo_key
     return compiled, entry
 
 
