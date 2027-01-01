@@ -117,7 +117,7 @@ def test_hadamard_sfb_asymmetric_arrival(monkeypatch, discrete, delayed_cta):
 @pytest.mark.parametrize("discrete,tmem", [(False, False), (True, False), (False, True)], ids=["dense-smem", "discrete-smem", "dense-tmem"])
 def test_hadamard_sfb_warm_stress(monkeypatch, discrete, tmem):
     import cutlass
-    from warm_stress import StressCase, assert_warm_stress
+    from warm_stress import StressCase, Validation, assert_warm_stress
 
     monkeypatch.delenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", raising=False)
     # K=4096 refills the AB/SFB ring; the M/N grid also spans persistent tiles.
@@ -138,7 +138,8 @@ def test_hadamard_sfb_warm_stress(monkeypatch, discrete, tmem):
                 outputs=captured,
                 thread_blocks=2 * clusters,
                 refills_per_launch=1,
-            )
+            ),
+            validation=Validation(False, "the calibration control (the unsafe twin ring) is not run in this suite"),
         )
         print(report.text())
     finally:
