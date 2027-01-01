@@ -938,6 +938,61 @@ FlashInfer cache layout the cc 10.0 / 10.3 paged split now serves. The checks ar
 
 Not covered: goldens, SM103 runs, and the multi-Q / D256 bodies over NHD K pools.
 
+### FROST GDN and GDP state-update residuals (2026-12-19)
+
+The cancellation cases in `test_gdn_frost_fp32_residual.py` cover GDN forward, summary and backward,
+plus GDP summary and backward with K=V=64 and two Householder updates per token.
+The two-chunk GDP summary tests exercise both state-only recomputation and
+the fused state and transition path. Each builds a state at expanded row 17
+and checks the cancellation at row 81.
+With a single active update, the GDP final-state coordinate is exactly
+`1 - 1/512` and its derivative with respect to the active beta is `-1/256`
+with either saved or recomputed checkpoints.
+
+Run from `test/python` with `python -m pytest -o addopts= linear_attention/frost/test_gdn_frost_fp32_residual.py`
+and `python -m pytest -m L0 linear_attention/frost/test_gdn_determinism.py linear_attention/frost/test_gdp_determinism.py`.
+The determinism suites check replay and batch invariance for outputs, final
+state and gradients. The four skips per GPU are missing runtime-specific forward
+and backward goldens. No records were regenerated.
+
+For `gdp_step_frost`, the open-chunk replay includes a one-token call between
+prefill calls. All paths keep the same packed BF16 subtraction so splitting a
+sequence preserves the output bytes. Both GPUs also passed the 57
+`linear_attention/test_la.py` cases selected by
+`-k 'gdp_open_chunk or gdp_call_invariant or gdp_step_engine'`, including
+the state pool without open slots. For a pool without slots PyTorch only
+needs to track mutations of the initial state. The slot path also mutates
+the open-chunk buffer.
+
+| GPU | Runtime | Cancellation | GDN determinism | GDP determinism |
+| --- | --- | --- | --- | --- |
+| SM100 | PyTorch 2.11.0+cu130, cuDNN 9.19.0, CuTe DSL 4.8.0 | 40 passed | 26 passed, 2 skipped | 46 passed, 2 skipped |
+| B300 (SM103) | PyTorch 2.12.1+cu130, cuDNN 9.20.0, CuTe DSL 4.8.0 | 40 passed | 26 passed, 2 skipped | 46 passed, 2 skipped |
+
+#### FP16 midpoint and seeded GDP prefix checks (2026-12-25)
+
+On B300 with the same software versions as the B300 row above, `d96de184c` passed all 49 residual
+cases. The nine additions cover the FP16 midpoint `1 + 1/2048` in eight cases and compare the
+first 8,193 output tokens byte for byte between seeded BF16 GDP calls of 8,193 and 33,000 tokens.
+The GDN and GDP V64 backward checks reached the final-state and beta-gradient assertions with both
+checkpoint modes. On `cb4be608f` both saved cases raised `ValueError` while unpacking the extra
+checkpoint result, and both recompute cases passed.
+
+GDN determinism had 26 passes and GDP had 47. Each suite skipped two checks because this runtime
+has no forward or backward golden. No goldens changed. All 125 GDP step, call-invariance and
+open-chunk cases passed, including state pools and CUDA Graph replay. The nine new residual cases
+remain unverified on SM100 and SM107.
+
+Run from `test/python`, with each suite on its own GPU when running concurrently.
+
+```bash
+export CUDNN_TEST_NO_ISOLATION=1 CUDNN_TEST_TIMEOUT=0
+python -m pytest -v -rs --tb=short linear_attention/frost/test_gdn_frost_fp32_residual.py -m 'L0 or L1'
+python -m pytest -v -rs --tb=short -m L0 linear_attention/frost/test_gdn_determinism.py
+python -m pytest -v -rs --tb=short -m L0 linear_attention/frost/test_gdp_determinism.py
+python -m pytest -v -rs --tb=short -m 'L0 or L1' linear_attention/test_la.py -k 'gdp_open_chunk or gdp_call_invariant or gdp_step_engine'
+```
+
 ### Fused GDP block (2026-12-14)
 
 `linear_attention/frost/test_gdp_block_fused.py` has 81 cases on `GdpBlockFused` (fprop, BF16 rows, FP32 gate parameters

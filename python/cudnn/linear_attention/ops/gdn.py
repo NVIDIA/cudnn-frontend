@@ -1511,6 +1511,10 @@ def gated_delta_net(
     and ``final_state`` and the state gradients (``d_final_state``,
     ``d_initial_state``) follow it.
 
+    FROST BF16 paths form the state-update residual ``V - K_decay @ S`` in
+    FP32 and round it once; the backward's residual regeneration follows the
+    same rule.  FP16 keeps its packed residual arithmetic.
+
     Args:
         g: scalar decay per token: log-space by default (``alpha = exp(g) in
             (0, 1]``), the linear decay ``alpha`` itself when
@@ -2350,6 +2354,9 @@ def gated_delta_net_summary(
     M_buf + X_H`` and ``X_dh0 = X_dht @ M_buf^T + X_G``.  Both outputs are non-differentiable.  THD layout and gate
     semantics match :func:`gated_delta_net` (k ``[total_tokens, HK, K]``, v ``[total_tokens, HV, V]``, g/beta
     ``[total_tokens, HO]``, cu_seqlens ``[N+1]`` int32/int64); ``initial_state`` is float32.
+
+    For BF16, ``gdn_summary_frost`` forms the state-update residual for ``H``
+    in FP32 before rounding it once, matching ``gdn_frost``.
 
     Args:
         use_beta_sigmoid_in_kernel: apply ``sigmoid(beta)`` in the kernel; ``beta`` then holds raw logits.
