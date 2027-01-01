@@ -280,6 +280,8 @@ struct Operand {
     int64_t observed_bytes       = -1;  // producer's guaranteed span, in BYTES (its own element width)
     int32_t observed_device_type = -1;
     int32_t observed_device_id   = -1;
+    int64_t observed_numel       = -1;  // producer's logical element count (-1: unknown)
+    int8_t observed_contiguous   = -1;  // -1: unknown, 0: non-contiguous, 1: row-major contiguous
 };
 
 // Emit effective strides into either a native vector or a Python list.
@@ -340,6 +342,40 @@ checked_numel_of(const std::vector<int64_t> &shape, int64_t &count) {
         count *= extent;
     }
     return true;
+}
+
+// Row-major contiguity matching PyTorch is_contiguous() (empty strides mean compact;
+// any zero extent is contiguous; singleton axes are ignored; overflow-safe).
+bool
+is_row_major_contiguous(const std::vector<int64_t> &shape, const std::vector<int64_t> &stride) {
+    if (stride.empty()) return true;
+    if (stride.size() != shape.size()) return false;
+    for (int64_t extent : shape) {
+        if (extent < 0) return false;
+    }
+    for (int64_t extent : shape) {
+        if (extent == 0) return true;
+    }
+    const int64_t limit = std::numeric_limits<int64_t>::max();
+    int64_t running     = 1;
+    for (size_t d = shape.size(); d-- > 0;) {
+        if (shape[d] == 1) continue;
+        if (stride[d] != running || shape[d] > limit / running) return false;
+        running *= shape[d];
+    }
+    return true;
+}
+
+void
+record_observed_layout(Operand &operand) {
+    int64_t count = 0;
+    if (checked_numel_of(operand.shape, count)) {
+        operand.observed_numel      = count;
+        operand.observed_contiguous = is_row_major_contiguous(operand.shape, operand.stride) ? 1 : 0;
+    } else {
+        operand.observed_numel      = -1;
+        operand.observed_contiguous = 0;
+    }
 }
 
 // Bytes of a storage slot whose dtype fills whole bytes (fp4 x 2 lanes is one), else 0: never re-described.
@@ -578,6 +614,16 @@ class OperandBuffer {
     int64_t
     producer_bytes() const {
         return operand_.observed_bytes;
+    }
+
+    int64_t
+    producer_numel() const {
+        return operand_.observed_numel;
+    }
+
+    int8_t
+    producer_contiguous() const {
+        return operand_.observed_contiguous;
     }
 
     int64_t
@@ -1008,7 +1054,13 @@ class VariantPackNative {
         }
         operand.observed_device_type = static_cast<int32_t>(t.device.device_type);
         operand.observed_device_id   = t.device.device_id;
-        pointers_[index]             = operand.data;
+        record_observed_layout(operand);
+        if (api->dltensor_from_py_object_no_sync == buffer_dltensor_from_py_object) {
+            const auto *view = py::cast<OperandBuffer *>(buffer);
+            if (view->producer_contiguous() >= 0) operand.observed_numel = view->producer_numel();
+            if (view->producer_contiguous() == 0) operand.observed_contiguous = 0;
+        }
+        pointers_[index] = operand.data;
         return true;
     }
 
@@ -1063,8 +1115,14 @@ class VariantPackNative {
         operand.ndim                 = static_cast<int32_t>(shape.size());
         operand.dtype                = DLDataType{
             static_cast<uint8_t>(dtype_code), static_cast<uint8_t>(dtype_bits), static_cast<uint16_t>(dtype_lanes)};
-        operand.shape    = std::move(shape);
-        operand.stride   = std::move(stride);
+        operand.shape  = std::move(shape);
+        operand.stride = std::move(stride);
+        if (observed_bytes >= 0) {
+            record_observed_layout(operand);
+        } else {
+            operand.observed_numel      = -1;
+            operand.observed_contiguous = -1;
+        }
         operand.filled   = true;
         pointers_[index] = operand.data;
     }
@@ -1343,13 +1401,20 @@ class VariantPackNative {
                 operand.observed_device_id,
                 operand.filled,
                 operand.shape,
-                operand.stride};
+                operand.stride,
+                operand.observed_numel,
+                operand.observed_contiguous};
     }
 
     // The producer's guaranteed span in BYTES (-1 unknown) and DLPack (device_type, device_id) (-1, -1 unknown).
     int64_t
     observed_bytes(size_t index) const {
         return operands_.at(index).observed_bytes;
+    }
+
+    int64_t
+    observed_numel(size_t index) const {
+        return operands_.at(index).observed_numel;
     }
 
     // Build the consumer's immutable records in one native crossing, without
@@ -2105,6 +2170,7 @@ its parts.
         .def("is_filled", &VariantPackNative::is_filled)
         .def("pointer", &VariantPackNative::pointer)
         .def("observed_bytes", &VariantPackNative::observed_bytes)
+        .def("observed_numel", &VariantPackNative::observed_numel)
         .def("_facts_as", &VariantPackNative::facts_as)
         .def("observed_device", &VariantPackNative::observed_device)
         .def("shape", &VariantPackNative::shape)

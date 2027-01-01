@@ -1144,6 +1144,9 @@ class SdpaDenseBinder {
     }
     static int64_t
     integer_vector(const NativeOperandView &f, size_t role, int64_t b) {
+        if (f.observed_contiguous == 0) invalid(std::string(names[role]) + " must be contiguous");
+        if (f.observed_numel >= 0 && f.observed_numel < b)
+            invalid(std::string(names[role]) + " has too few elements for this plan");
         if (contiguous_elements(f, role) < b) invalid(std::string(names[role]) + " has too few elements for this plan");
         check_span(f, b, role);
         return f.pointer;

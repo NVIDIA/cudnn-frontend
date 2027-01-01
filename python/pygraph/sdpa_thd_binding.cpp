@@ -1114,9 +1114,10 @@ class SdpaThdBinder {
         on_device(f, name);
         if (!dtype_is(f, kDLInt, 32)) invalid(std::string(name) + " must be int32");
         if (numel(f) != n) invalid(std::string(name) + " must have " + std::to_string(n) + " elements");
-        if (!contiguous(f)) invalid(std::string(name) + " must be contiguous (read as a flat operand)");
+        if (!contiguous(f) || f.observed_contiguous == 0)
+            invalid(std::string(name) + " must be contiguous (read as a flat operand)");
         if (f.pointer % 4 != 0) invalid(std::string(name) + " must be 4-byte aligned");
-        if (span(f) >= 0 && span(f) < n)
+        if ((span(f) >= 0 && span(f) < n) || (f.observed_numel >= 0 && f.observed_numel < n))
             invalid(std::string(name) + " observed storage is too small for its effective length");
     }
     Geometry
