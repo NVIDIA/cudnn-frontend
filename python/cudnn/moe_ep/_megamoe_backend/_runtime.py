@@ -427,7 +427,7 @@ class RuntimeHandle:
 
     def __init__(
         self,
-        manager: "RuntimeManager",
+        manager: "RuntimeManager | None",
         token: object,
         device: torch.device,
         world: RuntimeWorld,
@@ -444,9 +444,14 @@ class RuntimeHandle:
         self._closed = False
         self._close_lock = threading.Lock()
 
+    @classmethod
+    def for_process_group(cls, config: ResolvedMoeEpConfig, device: torch.device) -> "RuntimeHandle":
+        """A group-local lease for a provider owning its own peer mappings."""
+        return cls(None, object(), _canonical_cuda_device(device), _resolve_world(config), owns_runtime=False)
+
     @property
     def nvshmem_enabled(self) -> bool:
-        return self.world_size > 1
+        return self._manager is not None and self.world_size > 1
 
     @property
     def closed(self) -> bool:
@@ -464,7 +469,8 @@ class RuntimeHandle:
         with self._close_lock:
             if self._closed:
                 return
-            self._manager._release(self._token)
+            if self._manager is not None:
+                self._manager._release(self._token)
             self._closed = True
 
 

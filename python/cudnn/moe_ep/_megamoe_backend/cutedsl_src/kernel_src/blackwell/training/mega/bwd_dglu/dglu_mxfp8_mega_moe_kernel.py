@@ -31,7 +31,11 @@ from .dglu_mxfp8_fc12_kernel import Sm100Mxfp8DgluDfc21Kernel
 
 
 _AB_DTYPE_TO_QUANT_KIND = {cutlass.Float8E4M3FN: QuantKind.mxfp8_e4m3, cutlass.Float8E5M2: QuantKind.mxfp8_e5m2}
-_QUANT_KIND_TO_AB_DTYPE = {str(k): d for d, k in _AB_DTYPE_TO_QUANT_KIND.items()}
+_QUANT_KIND_TO_DTYPES = {
+    str(QuantKind.mxfp8_e4m3): (cutlass.Float8E4M3FN, cutlass.Float8E4M3FN),
+    str(QuantKind.mxfp8_e5m2): (cutlass.Float8E5M2, cutlass.Float8E5M2),
+    str(QuantKind.mxfp4_mxfp8): (cutlass.Float8E4M3FN, cutlass.Float4E2M1FN),
+}
 
 # TVM-FFI export symbol for the AOT-compiled callable.
 _aot_symbol_prefix = "blackwell_mega_moe_dglu_mxfp8_aot"
@@ -78,6 +82,8 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             # Physical receive-pool rows P; selects the physical capacity mode.
             "data_token_capacity": OptionalRequirement(Optional[int]),
             "gate_up_clamp": Optional[float],
+            "bf16_swiglu_io": OptionalRequirement(bool),
+            "rank_bf16": OptionalRequirement(bool),
         }
 
     @classmethod
@@ -137,6 +143,7 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             "enable_dgrad_optimizations": OptionalRequirement(bool),
             "input_dedup_mode": OptionalRequirement(str),
             "dfc1_m_group": OptionalRequirement(int),
+            "ring_slots": OptionalRequirement(int),
             "gate_up_interleaved": OptionalRequirement(bool),
         }
 
@@ -164,6 +171,9 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             f"l2pf{self.dfc1_weight_l2_prefetch_depth}_"
             f"redtopk{int(self.reduce_topk_in_kernel)}_preactarg1_"
             f"weight{self.weight_storage_mode}"
+            + (f"_ring{self.ring_slots}" if self.ring_slots else "")
+            + ("_bf16swiglu" if self.bf16_swiglu_io else "")
+            + ("_rankbf16" if self.rank_bf16 else "")
             + ("" if self.gate_up_interleaved else "_gusplit")
             + (f"_pool{self.pool_token_capacity}" if self.token_comm.physical_capacity_mode else "")
             + (f"_bf16dispatch{self.token_comm.dispatch_quant_stages}x{self.token_comm.dispatch_quant_chunk_elements}"
@@ -231,13 +241,22 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 Int64, 0, AddressSpace.gmem, assumed_align=8
             )
         else:
-            fc1_weight_arg = fake_tensor(
-                self.ab_dtype,
-                (experts, hidden, inter_half),
-                (2, 0, 1),
-                {0, 2},
-                16,
-            )
+            if self.is_w4a8:
+                fc1_weight_arg = fake_tensor(
+                    cutlass.Uint8,
+                    (experts, inter_half, hidden // 2),
+                    (2, 1, 0),
+                    {0, 1},
+                    16,
+                )
+            else:
+                fc1_weight_arg = fake_tensor(
+                    self.ab_dtype,
+                    (experts, hidden, inter_half),
+                    (2, 0, 1),
+                    {0, 2},
+                    16,
+                )
             fc1_weight_sf_arg = fake_tensor(
                 sf_dtype,
                 (experts, fc1_weight_sf_columns),
@@ -245,13 +264,22 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 {0},
                 16,
             )
-            fc2_weight_arg = fake_tensor(
-                self.ab_dtype,
-                (experts, gate_up, hidden),
-                (2, 0, 1),
-                {0, 2},
-                16,
-            )
+            if self.is_w4a8:
+                fc2_weight_arg = fake_tensor(
+                    cutlass.Uint8,
+                    (experts, hidden, gate_up // 2),
+                    (2, 1, 0),
+                    {0, 1},
+                    16,
+                )
+            else:
+                fc2_weight_arg = fake_tensor(
+                    self.ab_dtype,
+                    (experts, gate_up, hidden),
+                    (2, 0, 1),
+                    {0, 2},
+                    16,
+                )
             fc2_weight_sf_arg = fake_tensor(
                 sf_dtype,
                 (experts, fc2_weight_sf_columns),
@@ -383,14 +411,25 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         gate_up_interleaved: bool = True,
         combine_mode: Literal["in_dgrad", "in_wgrad"] = "in_dgrad",
         push_clusters: Optional[int] = None,
+        weight_dtype: Optional[Type[cutlass.Numeric]] = None,
+        bf16_swiglu_io: bool = False,
+        ring_slots: int = 0,
+        rank_bf16: bool = False,
     ) -> "Sm100MegaMoEMxfp8DgluKernel":
         """Build the ``(ProblemDesc, ImplDesc)`` pair from the legacy flat signature."""
         if static_expert_shape is None:
             raise NotImplementedError("Sm100MegaMoEMxfp8DgluKernel requires a static_expert_shape.")
         if hidden != static_expert_shape[2]:
             raise ValueError(f"hidden ({hidden}) must equal static_expert_shape[2] ({static_expert_shape[2]}).")
-        if ab_dtype not in _AB_DTYPE_TO_QUANT_KIND:
-            raise ValueError(f"ab_dtype {ab_dtype} has no mxfp8 QuantKind.")
+        resolved_weight_dtype = ab_dtype if weight_dtype is None else weight_dtype
+        if resolved_weight_dtype is cutlass.Float4E2M1FN:
+            if ab_dtype is not cutlass.Float8E4M3FN:
+                raise ValueError(f"W4A8 requires ab_dtype=Float8E4M3FN, got {ab_dtype}.")
+            quant_kind = QuantKind.mxfp4_mxfp8
+        elif ab_dtype in _AB_DTYPE_TO_QUANT_KIND and resolved_weight_dtype is ab_dtype:
+            quant_kind = _AB_DTYPE_TO_QUANT_KIND[ab_dtype]
+        else:
+            raise ValueError(f"Unsupported (ab_dtype={ab_dtype}, weight_dtype={resolved_weight_dtype}) pairing.")
         num_experts_per_rank, intermediate_gateup, _hidden = static_expert_shape
         combine_format = CombineFormat.parse("bf16" if combine_format is None else str(combine_format))
         problem_desc = ProblemDesc(
@@ -398,7 +437,7 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 "expert_count": world_size * num_experts_per_rank,
                 "intermediate_gateup_size": intermediate_gateup,
                 "hidden_size": hidden,
-                "quant_kind": str(_AB_DTYPE_TO_QUANT_KIND[ab_dtype]),
+                "quant_kind": str(quant_kind),
                 "combine_format": combine_format,
                 "world_size": world_size,
                 "local_rank": local_rank,
@@ -414,6 +453,8 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 **({"data_token_capacity": data_token_capacity} if data_token_capacity is not None else {}),
                 "gate_up_clamp": gate_up_clamp,
                 "dispatch_dtype": dispatch_dtype,
+                "bf16_swiglu_io": bf16_swiglu_io,
+                "rank_bf16": rank_bf16,
             }
         )
         impl_desc = ImplDesc(
@@ -445,6 +486,7 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 "dfc2_col_output": dfc2_col_output,
                 "schedule_mode": schedule_mode,
                 "dfc2_subtile_publish": dfc2_subtile_publish,
+                "ring_slots": ring_slots,
                 "dfc2_c_pipe_stages": dfc2_c_pipe_stages,
                 "dfc2_d_pipe_stages": dfc2_d_pipe_stages,
                 "phase_interleave_prologue_tiles": phase_interleave_prologue_tiles,
@@ -524,7 +566,9 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         combine_format = problem_desc["combine_format"]
         gate_up_clamp = problem_desc["gate_up_clamp"]
         _quant_kind = problem_desc["quant_kind"]
-        ab_dtype = _QUANT_KIND_TO_AB_DTYPE[_quant_kind]
+        if _quant_kind not in _QUANT_KIND_TO_DTYPES:
+            raise ValueError(f"Unsupported quant_kind {_quant_kind!r} for Blackwell dGLU.")
+        ab_dtype, weight_dtype = _QUANT_KIND_TO_DTYPES[_quant_kind]
         static_expert_shape = (
             problem_desc["expert_count"] // world_size,
             problem_desc["intermediate_gateup_size"],
@@ -587,9 +631,6 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 "MegaMoE phase_interleave is validated only with "
                 "token_back_mode='epi_warps'."
             )
-        if ab_dtype not in _AB_DTYPE_TO_QUANT_KIND:
-            raise ValueError(f"ab_dtype {ab_dtype} has no mxfp8 QuantKind.")
-
         super().__init__(
             mma_tiler_mnk=mma_tiler_mnk,
             cluster_shape_mnk=cluster_shape_mnk,
@@ -622,8 +663,10 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             fc2_in_kernel_topk_reduce=fc2_in_kernel_topk_reduce,
             act_func=act_func,
             gate_up_clamp=gate_up_clamp,
+            bf16_swiglu_io=bool(problem_desc.get("bf16_swiglu_io")),
             weight_storage_mode=weight_storage_mode,
             gate_up_interleaved=impl_desc.get("gate_up_interleaved") is not False,
+            weight_dtype=weight_dtype,
         )
 
         # --- Warp topology for the supported four-transfer-warp configuration. ---
@@ -699,6 +742,7 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         self.intermediate_downproj = static_expert_shape[1]
         self.intermediate_gateup = self.intermediate_downproj * 2
         self.num_total_experts = world_size * self.num_experts_per_rank
+        self.rank_bf16 = bool(problem_desc.get("rank_bf16"))
         self.reduce_topk_in_kernel = fc2_in_kernel_topk_reduce
         self.token_back_schedule_mode = load_balance_mode if load_balance_mode == "atomic_counter" else "static"
 
@@ -713,7 +757,7 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         hidden_per_fc2_cluster_tile = cta_tile_m * cluster_m
         fc2_done_signals_per_token_tile = ceil_div(hidden, hidden_per_fc2_cluster_tile) * cluster_m * cluster_n
         promised_launchable_sm_count = launch_cluster_count * cluster_m * cluster_n
-        quant_kind = _AB_DTYPE_TO_QUANT_KIND[ab_dtype]
+        quant_kind = QuantKind(_quant_kind)
         dispatch_dtype = problem_desc.get("dispatch_dtype", "mxfp8")
         if dispatch_dtype not in ("mxfp8", "bf16"):
             raise ValueError(f"Unsupported MXFP8 dispatch dtype {dispatch_dtype!r}.")
@@ -774,6 +818,12 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         if self.dfc1_m_group != 1 and self.schedule_mode != "phase_interleave":
             raise ValueError("M16 traversal requires the opt-in phase-interleave schedule")
         self.pool_token_capacity = self.token_comm.worst_case_token_count
+        self.ring_slots = impl_desc.get("ring_slots") or 0
+        if self.ring_slots and (
+            not self.is_w4a8 or self.schedule_mode != "phase_interleave" or self.dfc1_m_group != 1
+            or self.phase_interleave_defer_consumers_until_full or self.dfc2_subtile_publish
+        ):
+            raise ValueError("DGrad ring requires bounded W4A8 phase interleave with M1 and completion counts")
 
         # --- SMEM sub-buffer for the token_comm transport. ---
         tc_smem_ws = SmemWorkspace()
@@ -802,7 +852,11 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
 
         # --- Post-kernel top-k reduction (skipped under in-kernel reduce). ---
         self._topk_reduce = (
-            None if rows_to_pool or fc2_in_kernel_topk_reduce else TopkReduce(hidden, num_topk, combine_format)
+            None if rows_to_pool or fc2_in_kernel_topk_reduce else TopkReduce(
+                hidden, num_topk, combine_format,
+                num_experts=self.num_total_experts if self.rank_bf16 else None,
+                experts_per_rank=self.num_experts_per_rank if self.rank_bf16 else None,
+            )
         )
 
         # --- Device workspace (next model): dGLU pools + token_comm regions. ---
@@ -913,11 +967,14 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         counter_slot_count = self.token_comm.max_fc1_ready_slot_count
 
         dw = DeviceWorkspace()
+        # Only the internal rowwise gradient wraps. All metadata and column
+        # operands live through the two grouped weight-gradient consumers.
+        ring_rows = self.ring_slots * self.mma_tiler[0]
         # grad_y1 (dfc2 output), consumed as the dfc1 (fc2) GEMM-B.
         dw.register(
             self.fc1_output_region,
             self.ab_dtype,
-            (data_token_capacity, inter_gateup),
+            (ring_rows or data_token_capacity, inter_gateup),
             buffer_space="local",
             mem_order=(1, 0),
             byte_alignment=128,
@@ -925,7 +982,7 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         dw.register(
             self.fc1_output_sf_region,
             sf_dtype,
-            (sf_token_capacity, sf_block_cols_back),
+            (ring_rows or sf_token_capacity, sf_block_cols_back),
             buffer_space="local",
             mem_order=(1, 0),
             byte_alignment=128,
@@ -1306,7 +1363,8 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
 
         # Post-kernel top-k reduction: dequant + K-sum into the final output.
         if cutlass.const_expr(self._topk_reduce is not None):
-            self._topk_reduce(pre_reduced, pre_reduced_sf, output_activation, None, stream)
+            indices = topk_idx if cutlass.const_expr(self.rank_bf16) else None
+            self._topk_reduce(pre_reduced, pre_reduced_sf, output_activation, None, stream, topk_indices=indices)
 
         # Export the token-axis MXFP8 operand for dW2. BF16 dispatch reads the
         # preserved gradient directly, bypassing the DFC2 row-quantized copy.

@@ -66,10 +66,16 @@ def _require_values(actual, expected, label):
 def resolve_dgrad_config(problem: Mapping, implementation: Mapping) -> dict:
     """Resolve defaults, the optional preset, and explicit tuning overrides.
 
-    ``enable_dgrad_optimizations=True`` selects ``ds3_ep4_v1``. Its initial
-    qualification is T4096/H7168/I2048/E32/K8, EP4, E4M3, quantized combine,
-    unclamped SwiGLU, all three auxiliary outputs, and either weight layout.
-    Unsupported problems/functions raise; there is no automatic partial preset.
+    ``enable_dgrad_optimizations=True`` selects the generic NVLink-domain
+    optimized preset (``ds3_ep4_v1``): rolling phase-interleave with K512
+    subtile publish, double-buffered preactivation loads, M16 dFC1 traversal,
+    rank input deduplication, asynchronous token-in flags, and automatic
+    ``grad_y2`` column-requant grid sizing across arbitrary EP sizes, aligned
+    hidden/intermediate shapes (``I <= 3840``), BF16 or MXFP8 combine,
+    contiguous or discrete weights, and both MXFP8 (E4M3) and W4A8
+    (``mxfp4_mxfp8``). Blackwell uses the portable FP8 conversion path
+    (``use_scaled_cvt=False``). Unsupported configurations raise; there is no
+    automatic partial preset.
 
     Omitted options use the preset; explicitly supplied options take precedence
     and are reported in ``dgrad_optimization_overrides`` when they differ.
@@ -103,20 +109,14 @@ def resolve_dgrad_config(problem: Mapping, implementation: Mapping) -> dict:
         resolved.update(_ROLLING_SCHEDULE)
     preset = {}
     if enabled:
-        if problem.get("max_recv_size_per_rank") is None and problem.get("data_token_capacity") is not None:
-            # The physical capacity mode applies no logical limit, i.e. L equals the raw route count.
-            problem = {
-                **problem,
-                "max_recv_size_per_rank": problem["world_size"] * problem["max_tokens_per_rank"] * problem["topk"],
-            }
-        _require_values(problem, dict(
-            world_size=4, expert_count=32, topk=8, max_tokens_per_rank=4096,
-            max_recv_size_per_rank=131072, hidden_size=7168,
-            intermediate_gateup_size=2048, quant_kind="mxfp8_e4m3",
-            gate_up_clamp=None,
-        ), "ds3_ep4_v1 unsupported problem")
-        if str(problem.get("combine_format")) != "32e4m3xe8m0":
-            raise ValueError("ds3_ep4_v1 requires combine_format='32e4m3xe8m0'")
+        # Generic NVLink-domain optimized preset: supports any EP size, expert count,
+        # aligned hidden/intermediate dimensions (with I <= 3840 for 30-bit ready mask),
+        # BF16 or MXFP8 combine, and both MXFP8 (E4M3) and W4A8 (MXFP4xMXFP8).
+        quant_kind = problem.get("quant_kind")
+        if quant_kind not in ("mxfp8_e4m3", "mxfp4_mxfp8"):
+            raise ValueError(
+                f"dgrad optimized preset requires quant_kind in ('mxfp8_e4m3', 'mxfp4_mxfp8'); got {quant_kind!r}"
+            )
         # These describe tensor/output contracts, not performance choices.
         # Require the validated contract instead of silently enabling outputs.
         _require_values(explicit, dict(
@@ -125,9 +125,9 @@ def resolve_dgrad_config(problem: Mapping, implementation: Mapping) -> dict:
             sf_vec_size=32, drop_on_overflow=True, act_func="swiglu",
             fc2_in_kernel_topk_reduce=False, dfc2_recompute=True,
             dfc2_col_output=True, enable_grad_y2_col_quant=True,
-        ), "ds3_ep4_v1 unsupported functional/layout configuration")
+        ), "dgrad optimized preset unsupported functional/layout configuration")
         if explicit.get("weight_storage_mode", "contiguous") not in ("contiguous", "discrete"):
-            raise ValueError("ds3_ep4_v1 requires contiguous or discrete weights")
+            raise ValueError("dgrad optimized preset requires contiguous or discrete weights")
         preset = dict(_ROLLING_SCHEDULE, num_sched_stages=2,
                       group_hint=explicit["launch_cluster_count"],
                       epi_flag_batch=(4, 2), flag_batch=1, token_in_async_flags=True,

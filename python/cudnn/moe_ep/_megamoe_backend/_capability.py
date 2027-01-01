@@ -173,9 +173,14 @@ def validate_config(config: ResolvedMoeEpConfig) -> None:
 
 def validate_training_config(config: ResolvedMoeEpConfig) -> None:
     """Reject rank-deduplication capacities outside the packed route format."""
-    padded_rows = config.receive_capacity.training_required_padded_rows
-    if config.public_config.training_backward_tuning._effective_input_dedup_mode == "rank" and padded_rows >= 1 << 22:
-        raise NotImplementedError(f"MoeEp training backward rank input deduplication requires padded receive capacity < 2**22 rows, got {padded_rows}")
+    capacity = config.receive_capacity
+    if config.public_config.training_backward_tuning._effective_input_dedup_mode == "rank" and (
+        capacity.physical_recv_pool_rows >= 1 << 22 or capacity.training_required_padded_rows >= 1 << 22 or capacity.training_sf_pool_rows > 1 << 22
+    ):
+        raise NotImplementedError(
+            "MoeEp training backward rank input deduplication requires receive and SF pool capacities within 2**22 rows, "
+            f"got physical={capacity.physical_recv_pool_rows}, padded={capacity.training_required_padded_rows}, sf={capacity.training_sf_pool_rows}"
+        )
 
 
 def validate_request(
@@ -185,6 +190,9 @@ def validate_request(
     """Reject valid requests outside the current MegaMoE input/device family."""
 
     data = config.public_config.data_path
+    operand_format = data.operand_format
+    if operand_format._is_w4a8:
+        raise NotImplementedError("MoeEp MegaMoE inference does not support operand_format='mxfp4_mxfp8'; use training APIs")
     if not data._uses_mxfp8_training_kernel:
         for tensor in (request.activation, request.fc1_weight, request.fc2_weight):
             if isinstance(tensor, BlockScaledTensor) and (tensor.data.is_neg() or tensor.scale.is_neg()):
@@ -204,13 +212,12 @@ def validate_request(
         if data._activation_format is MoeFormat.MXFP4 and torch.cuda.get_device_capability(request.device) != (10, 7):
             raise NotImplementedError("MXFP4 activations require SM107")
         return
-
     for name, tensor in (
         ("activation", request.activation),
         ("fc1_weight", request.fc1_weight),
         ("fc2_weight", request.fc2_weight),
     ):
-        _validate_operand(name, tensor, config.public_config.data_path.operand_format)
+        _validate_operand(name, tensor, operand_format)
 
     _validate_inference_device(request.device, batch_invariant=config.public_config.batch_invariant)
 

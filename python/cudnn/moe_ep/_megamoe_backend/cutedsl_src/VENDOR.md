@@ -32,7 +32,7 @@ documented in the parent backend `README.md`.
   `f9b20e5eb7b8fa8bb587e5a259038a4967d9a963c77dce41bb8d025cb64f341d`.
 - **Expected vendored Python files**: 238 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `c45e398cc733d3aee543ca07795d2216dfe3366c13fda16ed2483652b149e9a9`.
+  `d6c14117b51a9f6197494237662af1ee4ba86ecd54e86022d472fcce75c885ea`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
@@ -340,12 +340,44 @@ are included through import closure. This does not enable internode execution.
   Remove this overlay when upstream provides equivalent row-major output
   or after validating a layout migration with WGrad consumers and paged
   activation storage and restoration.
+- Blackwell W4A8 forward and backward pass expert ownership to
+  `helpers/topk_reduce.py` for optional BF16 rank partials, with explicit
+  guards rejecting unsupported `rank_bf16` transport/scalar/in-kernel paths,
+  `Int64` `topk_indices` range validation before `Int32` narrowing, and
+  register-budget accounting in `min_blocks_per_mp`. Remove this overlay
+  when upstream supports rank-local rounding before summation.
+- Blackwell W4A8 forward and backward accept an optional BF16 rounding
+  boundary around SwiGLU. Both row and column quantization consume
+  the rounded results. Remove this overlay when upstream exposes the
+  same semantics in both kernels.
 - The Blackwell forward MegaMoE path used by FE does not pass
   `previous_expert_token_sizes` to the column requantizer. The clearing path
   supports only K-major output, and MoeEP leaves the row-major capacity tail
   unspecified. The previous-size region remains allocated. The upstream fused
   and PDL column branches are unused by FE. Remove this overlay when upstream supports row-major clearing
   or MoeEP adopts the upstream K-major layout.
+- Blackwell `training/mega/fwd_glu/glu_mxfp8_*` carries W4A8 (`mxfp4_mxfp8`)
+  weight support, phase-interleaved FC1 ring-slot reuse, an `fc1_only`
+  checkpoint/recompute pass (skipping FC1 post-SwiGLU TMA stores when
+  `fc1_only=True`), a separate unwrapped `fc2_output` tensor role so FC2
+  epilogues do not alias ring-wrapped `"d"`, `async.global` acquire/release
+  fences around ring-slot reuse, and FC2-weight-derived reader counts.
+  Retain this overlay until upstream provides W4A8, bounded FC1 ring reuse,
+  and checkpoint/recompute passes.
+- Blackwell `training/mega/bwd_dglu/dglu_mxfp8_*` adds W4A8 (`mxfp4_mxfp8`)
+  weight support and reuses the FC12 scheduler's ring for the W4A8 rowwise
+  dGLU output and scale planes. With M1 phase interleaving, each logical
+  block publishes producer completion with `async` + `async.global` fences
+  and retires every dFC1 reader (derived from `fc2_weight_gemm.shape[0]`)
+  after `async.global` fence before atomic release, while dFC1 epilogues
+  write to the unwrapped `fc2_output` role. The scheduler forwards
+  `fc2_m_group` and `ring_slots`, and lean `phase_interleave` validates
+  `load_balance_counter.shape[0] >= 2`. WGrad column indices and dispatch
+  metadata stay logical. Retain this overlay until upstream supplies W4A8
+  and bounded DGrad with reader retirement.
+- `communication/nvlink_domain/token_comm_deterministic.py` admits the
+  `mxfp4_mxfp8` quant kind (E4M3 activations with E8M0 block scales) for
+  dispatch and rank deduplication. Remove when upstream adds `mxfp4_mxfp8`.
 - `communication/nvlink_domain/token_comm.py` rejects ring configurations
   that hold FC2 output and gate all combine warps on a positive dispatch
   completion count. Dispatch can need a token-back retirement before any

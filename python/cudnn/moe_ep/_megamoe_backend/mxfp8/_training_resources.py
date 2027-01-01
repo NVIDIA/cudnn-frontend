@@ -23,7 +23,7 @@ from ..._contracts import _TrainingCollectiveError, _training_collective, gather
 from ..._config import ResolvedMoeEpConfig
 from ..._math import round_up
 from ..._types import MoeEpNativeWeightLayout
-from .._comm import SymmetricMemoryProvider
+from .._comm import SymmetricMemoryProvider, TorchSymmetricMemoryProvider
 from .._plan import PreparedResources
 from .._runtime import (
     RuntimeHandle,
@@ -51,6 +51,7 @@ from ._wgrad_compile import PreparedMxfp8Wgrad
 
 _SCALE_DTYPE = torch.float8_e8m0fnu
 
+_SHARED_LOCAL = frozenset({"kernel_local_workspace", "local_guard"})
 _ROUTING_SYMMETRIC = frozenset({"topk_weights"})
 _ROUTING_LOCAL = frozenset({"topk_idx"})
 _CALLER_OWNED_FORWARD_LOCAL = frozenset({"col_quant_data", "col_quant_sf"})
@@ -61,8 +62,6 @@ _BACKWARD_PRIVATE_LOCAL = frozenset(
     {
         "overflow_flag",
         "overflow_ok",
-        "backward_aux_data",
-        "backward_aux_scale",
         *_ROUTING_LOCAL,
     }
 )
@@ -149,6 +148,31 @@ def build_training_workspace_requirements(
             ),
         )
     )
+    # prepare_training requires one serialized stream. Both kernels place all
+    # persistent local state before scratch, and GLU skips the dGLU state slot.
+    # Neither the symmetric buffers nor caller-owned WGrad operands overlap.
+    offset = forward.backward_state_offset
+    shared_local = frozenset()
+    if offset is not None:
+        fwd = _region_map(forward_requirements, "local")
+        bwd = _region_map(backward_requirements, "local")
+        name = "kernel_local_workspace"
+        if (
+            offset < forward.local_workspace_zero_bytes
+            or offset % bwd[name].alignment
+            or forward.kernel.backward_state_bytes < backward.local_workspace_zero_bytes
+            or offset + forward.kernel.backward_state_bytes > fwd[name].nbytes
+        ):
+            raise ValueError("invalid backward state reservation in the forward workspace")
+        shared_local = _SHARED_LOCAL
+        local_regions.append(
+            BufferRegion(
+                _resource_name("training", "local", name),
+                max(fwd[name].nbytes, offset + bwd[name].nbytes),
+                max(fwd[name].alignment, bwd[name].alignment),
+            )
+        )
+        local_regions.append(_clone_region("training.local.local_guard", fwd["local_guard"]))
     _add_phase_regions(
         symmetric_regions,
         forward_requirements,
@@ -161,7 +185,7 @@ def build_training_workspace_requirements(
         forward_requirements,
         phase="forward",
         space="local",
-        excluded_names=_FORWARD_PRIVATE_LOCAL,
+        excluded_names=_FORWARD_PRIVATE_LOCAL | shared_local,
     )
     forward_symmetric = _region_map(forward_requirements, "symmetric")
     forward_local = _region_map(forward_requirements, "local")
@@ -180,7 +204,7 @@ def build_training_workspace_requirements(
         assert backward_requirements is not None
         for regions, space, excluded in (
             (symmetric_regions, "symmetric", _BACKWARD_PRIVATE_SYMMETRIC),
-            (local_regions, "local", _BACKWARD_PRIVATE_LOCAL),
+            (local_regions, "local", _BACKWARD_PRIVATE_LOCAL | shared_local),
         ):
             _add_phase_regions(regions, backward_requirements, phase="backward", space=space, excluded_names=excluded)
         backward_symmetric = _region_map(backward_requirements, "symmetric")
@@ -402,7 +426,7 @@ def _build_training_abi_facts(
     topology = config.topology
     capacity = config.receive_capacity
     return {
-        "schema_version": 7,
+        "schema_version": 8,
         "source_tree_sha256": source_tree_digest,
         "ep": {
             "size": topology.ep_size,
@@ -423,12 +447,15 @@ def _build_training_abi_facts(
         },
         "policy": {
             "drop_on_overflow": public.parallel.drop_on_overflow,
+            "symmetric_backend": public.parallel.training_symmetric_backend,
             "combine_format": public.data_path.combine_format.value,
             "output_format": public.data_path.output_format.value,
             "apply_topk_in_fc1": public.data_path.apply_topk_in_fc1,
             "fc1_weight_layout": public.data_path.fc1_weight_layout.value,
             "native_weight_storage_mode": forward.config.weight_storage_mode,
             "gate_up_clamp": public.data_path.gate_up_clamp,
+            "swiglu_io_precision": public.data_path.swiglu_io_precision,
+            "combine_reduction": public.data_path.combine_reduction,
         },
         "resources": {
             "workspace": _workspace_abi(requirements),
@@ -589,6 +616,7 @@ class _Mxfp8TrainingState:
         combine: PreparedCombineWgrad | None = None,
         combine_callable: Any = None,
         standalone: Any = None,
+        plan_only: bool = False,
     ) -> None:
         self.resolved_config = config
         self.device = torch.device(device)
@@ -631,7 +659,7 @@ class _Mxfp8TrainingState:
             else torch.ones(
                 (config.topology.experts_per_rank,),
                 dtype=torch.float32,
-                device=self.device,
+                device="meta" if plan_only else self.device,
             )
         )
         self.requirements = build_training_workspace_requirements(
@@ -652,12 +680,15 @@ class _Mxfp8TrainingState:
 
     def prepare(self) -> None:
         with self._lock:
+            if self.beta is not None and self.beta.is_meta:
+                raise RuntimeError("cannot prepare a layout-only training state")
             if self._closed or self.requires_teardown:
                 raise RuntimeError("private training state is closed or requires teardown")
             if self._runtime is not None and self._workspace is not None and self._workspace.allocated:
                 return
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError("private training state must be prepared before CUDA graph capture")
+            with torch.cuda.device(self.device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("private training state must be prepared before CUDA graph capture")
             _runtime_debug(
                 "training-state.prepare.begin",
                 local_bytes=sum(region.nbytes for region in self.requirements.local_regions),
@@ -665,10 +696,11 @@ class _Mxfp8TrainingState:
             )
             store = _prepare_status_store(self.resolved_config, self.device)
             _runtime_debug("training-state.runtime-acquire.begin")
-            runtime = self._runtime_manager.acquire(
-                self.resolved_config,
-                self.device,
-            )
+            direct = self.resolved_config.public_config.parallel.training_symmetric_backend == "torch"
+            if direct:
+                runtime = RuntimeHandle.for_process_group(self.resolved_config, self.device)
+            else:
+                runtime = self._runtime_manager.acquire(self.resolved_config, self.device)
             _runtime_debug(
                 "training-state.runtime-acquire.end",
                 runtime_ref_count=self._runtime_manager.ref_count,
@@ -729,7 +761,11 @@ class _Mxfp8TrainingState:
                     workspace = WorkspaceOwner(
                         self.requirements,
                         runtime,
-                        symmetric_provider=self._symmetric_provider,
+                        symmetric_provider=(
+                            TorchSymmetricMemoryProvider(runtime, lambda stage: training_preflight(self.resolved_config, device=self.device, stage=stage))
+                            if direct and runtime.world_size > 1
+                            else self._symmetric_provider
+                        ),
                         local_provider=self._local_provider,
                     )
                 _runtime_debug(
@@ -797,8 +833,8 @@ class _Mxfp8TrainingState:
         assert self._workspace is not None
         return self._workspace.views(token_count)
 
-    @staticmethod
     def _phase_workspace(
+        self,
         flat: WorkspaceViews,
         requirements: WorkspaceRequirements,
         *,
@@ -811,11 +847,16 @@ class _Mxfp8TrainingState:
                 symmetric[region.name] = flat.symmetric[_resource_name("routing", "symmetric", "routing_topk_weights")]
                 continue
             symmetric[region.name] = flat.symmetric[_resource_name(phase, "symmetric", region.name)]
+        offset = self.forward_prepared.backward_state_offset
         for region in requirements.local_regions:
             if phase == "forward" and region.name in _CALLER_OWNED_FORWARD_LOCAL:
                 continue
             if region.name in _ROUTING_LOCAL:
                 local[region.name] = flat.local[_resource_name("routing", "local", "routing_topk_idx")]
+                continue
+            if offset is not None and region.name in _SHARED_LOCAL:
+                start = offset if phase == "backward" and region.name == "kernel_local_workspace" else 0
+                local[region.name] = flat.local[_resource_name("training", "local", region.name)].narrow(0, start, region.nbytes)
                 continue
             local[region.name] = flat.local[_resource_name(phase, "local", region.name)]
         return WorkspaceViews(
@@ -1108,14 +1149,20 @@ class _Mxfp8TrainingState:
                 wgrad_workspace=wgrad_workspace,
             )
 
-    def close(self) -> None:
+    def close(self, *, from_finalizer: bool = False) -> None:
         with self._lock:
             if self._closed:
                 return
             self.standalone_buffers = None
             self.combine_buffers = None
             if self._workspace is not None:
-                self._workspace.close()
+                if from_finalizer:
+                    try:
+                        self._workspace.close(from_finalizer=True)
+                    except TypeError:
+                        self._workspace.close()
+                else:
+                    self._workspace.close()
                 self._workspace = None
             if self._runtime is not None:
                 self._runtime.close()

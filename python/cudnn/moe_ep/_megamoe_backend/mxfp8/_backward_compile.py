@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -215,13 +215,43 @@ def prepare_backward_kernel(
     """Instantiate the fixed dGLU specialization for the device architecture."""
 
     from ..cutedsl_src.quant_def import CombineFormat
-    from ._formats import operand_dtype
+    from ._formats import operand_dtype, weight_operand_dtype
 
     kernel_architecture = architecture_for(architecture, batch_invariant=resolved_config.public_config.batch_invariant)
+    if config.operand_format._is_w4a8 and not kernel_architecture.supports_w4a8:
+        raise NotImplementedError(f"MoeEp MegaMoE operand_format='mxfp4_mxfp8' is not supported on {kernel_architecture.name}")
     if kernel_architecture.uses_blackwell_dgrad:
         selector_kwargs = _blackwell_dgrad_selector_kwargs(config)
     else:
         selector_kwargs = _dgrad_selector_kwargs(config)
+
+    # Ring reuse requires a bounded producer lead and M1 consumption.
+    # Normalize requested floors to the actual layout before building the JIT key.
+    requested = config.dgrad_ring_slots
+    slots = 0
+    if requested != 0 and kernel_architecture.uses_blackwell_dgrad and config.dgrad_optimization == "rolling":
+        from ..cutedsl_src.kernel_src.schedulers.fc12_scheduler import minimum_phase_interleave_hint, minimum_phase_interleave_ring_token_blocks
+
+        tile_m, tile_n, _ = config.mma_tiler_mnk
+        schedule = dict(
+            blocks_fc1=(config.intermediate + tile_n - 1) // tile_n,
+            blocks_fc2=(config.hidden + tile_n - 1) // tile_n,
+            launch_cluster_cnt_merge_as_preferred=config.launch_cluster_count,
+        )
+        minimum = minimum_phase_interleave_ring_token_blocks(**schedule, hint=minimum_phase_interleave_hint(**schedule))
+        candidate = max(32, minimum + 8) if requested is None else max(minimum, requested)
+        if candidate * tile_m < config.physical_recv_pool_size:
+            slots = candidate
+            selector_kwargs.update(
+                ring_slots=slots,
+                dfc2_subtile_publish=False,
+                phase_interleave_prologue_tiles=None,
+                phase_interleave_defer_consumers_until_full=False,
+                phase_interleave_fuse_ready_probe_and_producer_claim=False,
+            )
+    elif requested:
+        raise ValueError("explicit dgrad_ring_slots requires Blackwell rolling DGrad")
+    config = replace(config, dgrad_ring_slots=slots)
 
     try:
         kernel = kernel_architecture.backward_kernel_class().from_kwargs(
@@ -257,15 +287,18 @@ def prepare_backward_kernel(
             dfc2_col_output=config.dfc2_col_output,
             enable_grad_y2_col_quant=config.enable_grad_y2_col_quant,
             weight_storage_mode=config.weight_storage_mode,
+            **(
+                {"weight_dtype": weight_operand_dtype(config.operand_format), "bf16_swiglu_io": config.bf16_swiglu_io, "rank_bf16": config.rank_bf16}
+                if kernel_architecture.supports_w4a8
+                else {}
+            ),
             **selector_kwargs,
         )
     except ValueError as error:
-        # Blackwell qualifies the ds3_ep4_v1 preset only for the DS3 EP4 workload,
-        # while Rubin supports it more widely.
         if not kernel_architecture.uses_blackwell_dgrad or config.dgrad_optimization != "ds3_ep4_pattern":
             raise
         raise NotImplementedError(
-            "MoeEp training backward dgrad_optimization='ds3_ep4_pattern' is qualified on " f"{kernel_architecture.name} only for the DS3 EP4 workload: {error}"
+            f"MoeEp training backward dgrad_optimization='ds3_ep4_pattern' is unsupported on {kernel_architecture.name} for this configuration: {error}"
         ) from error
     for name in ("token_back_mode", "input_dedup_mode"):
         actual, expected = getattr(kernel, name), getattr(config, name)
@@ -291,29 +324,11 @@ def prepare_backward_kernel(
         raise RuntimeError("MegaMoE dGLU fc1_preact shape mismatch: " f"{fc1_preact_shape} != {expected_preact_shape}")
     aux_shapes = {name: tuple(int(extent) for extent in shape) for name, shape in kernel.get_aux_output_shapes().items()}
     dprob_bytes = math.prod(aux_shapes["dprob"]) * torch.float32.itemsize
-    aux_data_bytes = (
-        max(
-            math.prod(aux_shapes["fc1_recompute"]),
-            math.prod(aux_shapes["fc1_col_output"]),
-            math.prod(aux_shapes["grad_y2"]),
-        )
-        * config.operand_format._mxfp8_dtype.itemsize
-    )
-    aux_scale_bytes = (
-        max(
-            math.prod(aux_shapes["fc1_recompute_sf"]),
-            math.prod(aux_shapes["fc1_col_output_sf"]),
-            math.prod(aux_shapes["grad_y2_sf"]),
-        )
-        * torch.float8_e8m0fnu.itemsize
-    )
     requirements = WorkspaceRequirements.for_mxfp8(
         resolved_config,
         kernel_local_workspace_bytes=local_bytes,
         kernel_shared_workspace_bytes=shared_bytes,
         backward_dprob_bytes=dprob_bytes,
-        backward_aux_data_bytes=aux_data_bytes,
-        backward_aux_scale_bytes=aux_scale_bytes,
     )
     pre_reduced_offset, pre_reduced_bytes_per_token = None, 0
     pre_reduced_sf_offset, pre_reduced_sf_bytes_per_token = None, 0
@@ -437,17 +452,18 @@ def compile_backward_or_get(
         cached = _COMPILE_CACHE.get(key)
         if cached is not None:
             return cached
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("MXFP8 backward kernel must be compiled before capture")
-        runtime_kwargs = build_backward_runtime_kwargs(
-            inputs,
-            resources,
-            weight_storage_mode=prepared.config.weight_storage_mode,
-        )
-        compiled = CompiledMxfp8BackwardKernel(
-            key=key,
-            callable=_compile_kernel(prepared.kernel, runtime_kwargs),
-        )
+        with torch.cuda.device(prepared.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("MXFP8 backward kernel must be compiled before capture")
+            runtime_kwargs = build_backward_runtime_kwargs(
+                inputs,
+                resources,
+                weight_storage_mode=prepared.config.weight_storage_mode,
+            )
+            compiled = CompiledMxfp8BackwardKernel(
+                key=key,
+                callable=_compile_kernel(prepared.kernel, runtime_kwargs),
+            )
         _COMPILE_CACHE[key] = compiled
         return compiled
 

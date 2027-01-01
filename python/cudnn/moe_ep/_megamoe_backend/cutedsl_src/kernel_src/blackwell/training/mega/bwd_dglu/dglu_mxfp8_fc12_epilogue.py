@@ -23,8 +23,10 @@ from ......helpers.flag_batch import GpuReleaseFlagBatchTracker
 from ......helpers.ptx_helpers import (
     red_add_relaxed_sys_f32 as _red_add_relaxed_sys_f32,
     red_add_relaxed_sys_v2_bf16x2 as _red_add_relaxed_sys_v2_bf16x2,
+    red_add_release_gpu_s32,
     stg_e8m0_from_f32,
     stg_e8m0x8_from_f32,
+    stg_v2_b64,
 )
 from ......helpers.act_quant import swiglu_act, dswiglu_act, quant_sfd_row, quant_sfd_col
 from ......quant_def import CombineFormat
@@ -37,6 +39,8 @@ Fc1EpilogueOutputTileM = 128
 Fc1EpilogueOutputTileN = 128
 WarpThreadCount = 32
 EpiWarpCount = 4
+_TMA_L2_EVICT_FIRST = 0x12F0000000000000
+_TMA_L2_EVICT_LAST = 0x14F0000000000000
 
 
 @cute.jit
@@ -96,6 +100,7 @@ class DgluMxfp8Epilogue:
         act_func: str = "swiglu",
         gate_up_clamp: Optional[float] = None,
         gate_up_interleaved: bool = True,
+        bf16_swiglu_io: bool = False,
     ) -> None:
         self._gate_up_interleaved = gate_up_interleaved
         # The memory/communication options share Rubin's epilogue ABI; the
@@ -111,6 +116,7 @@ class DgluMxfp8Epilogue:
         if tuple(cluster_shape_mn) != (2, 1):
             raise NotImplementedError("Blackwell dGLU requires cluster_shape_mn=(2, 1).")
         self._act_func = act_func
+        self._bf16_swiglu_io = bf16_swiglu_io
         self._gate_up_clamp = (
             cutlass.Float32(gate_up_clamp) if gate_up_clamp is not None else None
         )
@@ -199,6 +205,12 @@ class DgluMxfp8Epilogue:
             and self._hidden_dfc1 > 0
             and (self._hidden_dfc1 % self._cta_tile_n == 0)
             and (self._cta_tile_n // EpilogueTileN == 8)
+        )
+        # Warp-coalesced 64B (4 x stg.v2.b64) peer-write transpose aliased onto sD (0 extra SMEM).
+        self._dfc1_peer_coalesce = (
+            (not self._token_back_by_dispatch)
+            and (not self._reduce_topk_in_epilogue)
+            and ((not self._combine_mxfp8) or (self._hidden_dfc1 > 0 and self._hidden_dfc1 % 64 == 0))
         )
 
         pass
@@ -424,7 +436,10 @@ class DgluMxfp8Epilogue:
 
         # Output col-strips per N-tile.
         n_col_strips_per_tile = (self._cta_tile_n * 2) // EpilogueTileN
-        base_token_tile = work_tile_info.tile_m_idx  # 128-row tile index
+        base_token_tile = work_tile_info.tile_m_idx  # unwrapped WGrad columns
+        row_tile = base_token_tile
+        if cutlass.const_expr(sched_ext.ring_slots > 0):
+            row_tile = base_token_tile % cutlass.Int32(self._atom_thr_size)
 
         _epilog_sync = pipeline.NamedBarrier(
             barrier_id=self._epilog_sync_bar_id,
@@ -523,12 +538,12 @@ class DgluMxfp8Epilogue:
             g_gate = cute.local_tile(
                 real_fc1_output,
                 (self._cta_tile_m, EpilogueTileN, 1),
-                (base_token_tile, gate_col_idx, cutlass.Int32(0)),
+                (row_tile, gate_col_idx, cutlass.Int32(0)),
             )[(None, None, 0)]
             g_up = cute.local_tile(
                 real_fc1_output,
                 (self._cta_tile_m, EpilogueTileN, 1),
-                (base_token_tile, up_col_idx, cutlass.Int32(0)),
+                (row_tile, up_col_idx, cutlass.Int32(0)),
             )[(None, None, 0)]
             g_col_gate = None
             g_col_up = None
@@ -584,7 +599,7 @@ class DgluMxfp8Epilogue:
 
         valid_inter = real_fc1_output.shape[1]
         self._stg_sf_dfc2(
-            rmem_sf, real_fc1_output_sf, work_tile_info, tidx, valid_inter
+            rmem_sf, real_fc1_output_sf, work_tile_info, tidx, valid_inter, row_tile
         )
 
         # MegaMoE maps the receiver-pool row back to the source rank's combine slot.
@@ -735,6 +750,9 @@ class DgluMxfp8Epilogue:
                 r_gate[j] = self.acc_dtype(0.0)
                 r_up[j] = self.acc_dtype(0.0)
 
+        # Round the FC2 input gradient before the activation derivative.
+        if cutlass.const_expr(self._bf16_swiglu_io):
+            r_acc.store(r_acc.load().to(cutlass.BFloat16).to(self.acc_dtype))
         # dswiglu backward: acc(grad_h) x (gate, up) -> (d_gate, d_up) ----
         d_gate = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
         d_up = cute.make_rmem_tensor(r_layout.shape, self.acc_dtype)
@@ -743,6 +761,10 @@ class DgluMxfp8Epilogue:
                 d_gate, d_up, r_acc, r_gate, r_up, beta, prob, self._gate_up_clamp
             )
 
+        # Both row and column quantization consume the same rounded gradient.
+        if cutlass.const_expr(self._bf16_swiglu_io):
+            d_gate.store(d_gate.load().to(cutlass.BFloat16).to(self.acc_dtype))
+            d_up.store(d_up.load().to(cutlass.BFloat16).to(self.acc_dtype))
         # dSwiGLU backward has consumed r_acc. Reuse that fragment for the
         # independent forward recompute now so r_gate/r_up die before the two
         # dgrad quantization paths instead of remaining live across them.
@@ -755,6 +777,9 @@ class DgluMxfp8Epilogue:
                     prob,
                     self._gate_up_clamp,
                 )
+            # WGrad must see the same activation boundary as forward.
+            if cutlass.const_expr(self._bf16_swiglu_io):
+                r_acc.store(r_acc.load().to(cutlass.BFloat16).to(self.acc_dtype))
             qc = quant_sfd_col(
                 r_acc, c_recompute, norm_const,
                 self._sf_vec_size, self.sf_dtype, self.fc1_output_dtype,
@@ -855,11 +880,12 @@ class DgluMxfp8Epilogue:
         work_tile_info,
         tidx,
         valid_inter,
+        row_tile,
     ) -> None:
         """Store the dfc2 grad_y1 E8M0 row SFs, 4 blocks per 128-col region."""
         if tidx < work_tile_info.valid_tokens_in_cta_tile:
             token_idx = (
-                work_tile_info.tile_m_idx * cutlass.Int32(self._cta_tile_m) + tidx
+                row_tile * cutlass.Int32(self._cta_tile_m) + tidx
             )
             n_regions = (self._cta_tile_n * 2) // Fc1EpilogueOutputTileN
             region_col = (
@@ -1030,6 +1056,7 @@ class DgluMxfp8Epilogue:
         smem_tile: cute.Tensor,
         tma_atom: cute.CopyAtom,
         gmem_tile: cute.Tensor,
+        cache_policy=None,
     ) -> None:
         tma_smem_src, tma_gmem_dst = cpasync.tma_partition(
             tma_atom,
@@ -1038,7 +1065,10 @@ class DgluMxfp8Epilogue:
             cute.group_modes(smem_tile, 0, 2),
             cute.group_modes(gmem_tile, 0, 2),
         )
-        cute.copy(tma_atom, tma_smem_src, tma_gmem_dst)
+        if cutlass.const_expr(cache_policy is None):
+            cute.copy(tma_atom, tma_smem_src, tma_gmem_dst)
+        else:
+            cute.copy(tma_atom, tma_smem_src, tma_gmem_dst, cache_policy=cache_policy)
 
     @cute.jit
     def tma_store_dfc2_outputs(
@@ -1059,10 +1089,16 @@ class DgluMxfp8Epilogue:
         """Issue one TMA store group for every dFC2 data plane."""
         tile_is_valid = valid_tokens > cutlass.Int32(0)
         if tile_is_valid:
+            # grad_y1 is consumed immediately by dFC1 in phase_interleave; hint L2 retention.
+            # Write-once WGrad aux planes (col_output, recompute) are not read until after the
+            # megakernel finishes; hint evict_first so they do not displace hot weights or grad_y1.
+            evict_last = Int64(_TMA_L2_EVICT_LAST)
+            evict_first = Int64(_TMA_L2_EVICT_FIRST)
             self._tma_store_tile(
                 cute.slice_(smem_d_buffer, (None, None, d_slot)),
                 tma_atom_grad_y1,
                 g_gate_2d,
+                cache_policy=evict_last,
             )
             self._tma_store_tile(
                 cute.slice_(
@@ -1070,6 +1106,7 @@ class DgluMxfp8Epilogue:
                 ),
                 tma_atom_grad_y1,
                 g_up_2d,
+                cache_policy=evict_last,
             )
             next_slot = d_slot + cutlass.Int32(2)
             if cutlass.const_expr(self._dfc2_col_output):
@@ -1077,6 +1114,7 @@ class DgluMxfp8Epilogue:
                     cute.slice_(smem_d_buffer, (None, None, next_slot)),
                     tma_atom_col_output,
                     g_col_gate_2d,
+                    cache_policy=evict_first,
                 )
                 self._tma_store_tile(
                     cute.slice_(
@@ -1085,6 +1123,7 @@ class DgluMxfp8Epilogue:
                     ),
                     tma_atom_col_output,
                     g_col_up_2d,
+                    cache_policy=evict_first,
                 )
                 next_slot = next_slot + cutlass.Int32(2)
             if cutlass.const_expr(self._dfc2_recompute):
@@ -1092,6 +1131,7 @@ class DgluMxfp8Epilogue:
                     cute.slice_(smem_d_buffer, (None, None, next_slot)),
                     tma_atom_recompute,
                     g_recompute_2d,
+                    cache_policy=evict_first,
                 )
         d_pipeline.producer_commit()
 
@@ -1141,6 +1181,32 @@ class DgluMxfp8Epilogue:
             acc_pipeline.consumer_release(acc_consumer_state)
 
     @cute.jit
+    def _flush_peer_coalesced_64b(
+        self,
+        smem_64b_buf: cute.Tensor,
+        peer_lo: cutlass.Int32,
+        peer_hi: cutlass.Int32,
+        byte_col_start: Int64,
+        warp_idx: int,
+        thread_in_warp,
+    ) -> None:
+        """Re-partition 1 warp (32 rows x 64B in SMEM) so 4 adjacent lanes write 64B contiguous."""
+        s_u64 = cute.recast_tensor(smem_64b_buf, Int64)
+        grp = thread_in_warp >> cutlass.Int32(2)  # 0..7
+        sub = thread_in_warp & cutlass.Int32(3)   # 0..3 (16B chunk)
+        col_byte_off = byte_col_start + Int64(sub * cutlass.Int32(16))
+        for w in cutlass.range_constexpr(4):
+            src_lane = cutlass.Int32(w * 8) + grp
+            r_lo = cute.arch.shuffle_sync(peer_lo, src_lane)
+            r_hi = cute.arch.shuffle_sync(peer_hi, src_lane)
+            row_addr = (Int64(r_hi) << Int64(32)) | (Int64(r_lo) & Int64(0xFFFFFFFF))
+            if row_addr != Int64(0):
+                src_row = cutlass.Int32(warp_idx * WarpThreadCount) + src_lane
+                v0 = s_u64[src_row, sub * cutlass.Int32(2)]
+                v1 = s_u64[src_row, sub * cutlass.Int32(2) + cutlass.Int32(1)]
+                stg_v2_b64(row_addr + col_byte_off, v0, v1)
+
+    @cute.jit
     def _run_dfc1_subtile(
         self,
         subtile_idx,
@@ -1154,8 +1220,11 @@ class DgluMxfp8Epilogue:
         acc_pipeline,
         acc_consumer_state,
         peer_dest_row_addr,
+        peer_lo=cutlass.Int32(0),
+        peer_hi=cutlass.Int32(0),
         token_comm_args=None,
         rmem_sf_dfc1=None,
+        smem_dfc1_coal_buffer=None,
         *,
         preload_acc=None,
     ) -> None:
@@ -1179,8 +1248,6 @@ class DgluMxfp8Epilogue:
             work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n)
             + subtile_idx * cutlass.Int32(EpilogueTileN)
         )
-        r_bf16 = cute.make_rmem_tensor(r_acc_layout.shape, cutlass.BFloat16)
-        r_bf16.store(r_acc.load().to(cutlass.BFloat16))
         thread_in_warp = tidx % WarpThreadCount
         token_row_in_cta = cutlass.Int32(warp_idx * WarpThreadCount) + thread_in_warp
         valid_tokens = work_tile_info.valid_tokens_in_cta_tile
@@ -1198,21 +1265,48 @@ class DgluMxfp8Epilogue:
                 cutlass.Float8E8M0FNU, fp8_dtype,
             )
             r_fp8_flat = cute.make_tensor(r_fp8.iterator, cute.make_layout(32))
-            stg_fp8_atom = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(), fp8_dtype, num_bits_per_copy=256,
-            )
-            dest_fp8_ptr = cute.make_ptr(
-                fp8_dtype,
-                peer_dest_row_addr + Int64(hidden_col_start),
-                cute.AddressSpace.gmem,
-                assumed_align=32,
-            )
-            if is_valid:
-                cute.copy(
-                    stg_fp8_atom, r_fp8_flat,
-                    cute.make_tensor(dest_fp8_ptr, cute.make_layout(32)),
+            if cutlass.const_expr(self._dfc1_peer_coalesce and smem_dfc1_coal_buffer is not None):
+                s_fp8 = cute.recast_tensor(smem_dfc1_coal_buffer, fp8_dtype)
+                half_slot = subtile_idx & cutlass.Int32(1)
+                if is_valid:
+                    smem_half = cute.local_tile(
+                        cute.slice_(s_fp8, (token_row_in_cta, None)),
+                        (EpilogueTileN,),
+                        (half_slot,),
+                    )
+                    sts_fp8_atom = cute.make_copy_atom(
+                        cute.nvgpu.CopyUniversalOp(), fp8_dtype, num_bits_per_copy=256,
+                    )
+                    cute.copy(sts_fp8_atom, r_fp8_flat, smem_half)
+                    self._write_sf_dfc1_buffer(rmem_sf_dfc1, subtile_idx, qpvscale)
+                if (subtile_i & cutlass.Int32(1)) == cutlass.Int32(1):
+                    cute.arch.sync_warp()
+                    pair_col_start = (
+                        work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n)
+                        + (subtile_idx >> cutlass.Int32(1)) * cutlass.Int32(64)
+                    )
+                    if pair_col_start < valid_hidden:
+                        self._flush_peer_coalesced_64b(
+                            smem_dfc1_coal_buffer, peer_lo, peer_hi,
+                            Int64(pair_col_start), warp_idx, thread_in_warp,
+                        )
+                    cute.arch.sync_warp()
+            else:
+                stg_fp8_atom = cute.make_copy_atom(
+                    cute.nvgpu.CopyUniversalOp(), fp8_dtype, num_bits_per_copy=256,
                 )
-                self._write_sf_dfc1_buffer(rmem_sf_dfc1, subtile_idx, qpvscale)
+                dest_fp8_ptr = cute.make_ptr(
+                    fp8_dtype,
+                    peer_dest_row_addr + Int64(hidden_col_start),
+                    cute.AddressSpace.gmem,
+                    assumed_align=32,
+                )
+                if is_valid:
+                    cute.copy(
+                        stg_fp8_atom, r_fp8_flat,
+                        cute.make_tensor(dest_fp8_ptr, cute.make_layout(32)),
+                    )
+                    self._write_sf_dfc1_buffer(rmem_sf_dfc1, subtile_idx, qpvscale)
         elif cutlass.const_expr(
             self._token_back_by_dispatch and self._combine_mxfp8
         ):
@@ -1249,94 +1343,95 @@ class DgluMxfp8Epilogue:
                 )
                 self._write_sf_dfc1_buffer(rmem_sf_dfc1, subtile_idx, qpvscale)
         else:
-            # BF16 path (default): fp32->bf16, two 256-bit STGs.
-            stg_atom = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=256,
-            )
+            # BF16 path (default): fp32->bf16.
+            r_bf16 = cute.make_rmem_tensor(r_acc_layout.shape, cutlass.BFloat16)
+            r_bf16.store(r_acc.load().to(cutlass.BFloat16))
             if cutlass.const_expr(
                 token_comm_args is not None
                 and not self._token_back_by_dispatch
                 and not self._rows_to_pool
+                and self._dfc1_peer_coalesce
+                and smem_dfc1_coal_buffer is not None
             ):
-                pool_token_global = (
-                    work_tile_info.cumulative_data_physical_row
-                    + work_tile_info.tile_m_idx * cutlass.Int32(self._cta_tile_m)
-                    + token_row_in_cta
+                s_bf16 = cute.recast_tensor(smem_dfc1_coal_buffer, cutlass.BFloat16)
+                if is_valid:
+                    cute.autovec_copy(
+                        cute.make_tensor(r_bf16.iterator, cute.make_layout(EpilogueTileN)),
+                        cute.slice_(s_bf16, (token_row_in_cta, None)),
+                    )
+                cute.arch.sync_warp()
+                if hidden_col_start < valid_hidden:
+                    self._flush_peer_coalesced_64b(
+                        smem_dfc1_coal_buffer, peer_lo, peer_hi,
+                        Int64(hidden_col_start) * Int64(2), warp_idx, thread_in_warp,
+                    )
+                cute.arch.sync_warp()
+            else:
+                stg_atom = cute.make_copy_atom(
+                    cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=256,
                 )
-                metadata_u32 = cute.recast_tensor(
-                    token_comm_args.token_src_metadata, cutlass.Uint32,
-                )
-                fc2_output_dest = Fc2OutputDest(
-                    tensor=token_comm_args.combine_output,
-                    metadata=metadata_u32,
-                    peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
-                    # Collapse topk -> src_topk=0 so every contribution of a
-                    # source token resolves to the SAME combine row (red-added
-                    # below).  No-op when reduce is off.
-                    reduce_topk_in_kernel=self._reduce_topk_in_epilogue,
-                )
-                dest_row = fc2_output_dest.resolve_token_row(pool_token_global)
-            for stg_half in cutlass.range(EpilogueTileN // 16, unroll_full=True):
-                reg_view = cute.make_tensor(
-                    r_bf16.iterator + stg_half * 16,
-                    cute.make_layout(16),
-                )
-                if cutlass.const_expr(
-                    token_comm_args is not None
-                    and not self._token_back_by_dispatch
-                    and not self._rows_to_pool
-                ):
-                    # epi_warps: peer-write grad_x directly to combine_output
-                    hidden_off = hidden_col_start + cutlass.Int32(stg_half * 16)
-                    if cutlass.const_expr(self._reduce_topk_in_epilogue):
-                        if is_valid:
-                            reg_u32 = cute.recast_tensor(reg_view, cutlass.Uint32)
-                            for redg_i in cutlass.range_constexpr(16 // 4):
-                                chunk_ptr = cute.make_ptr(
-                                    cutlass.BFloat16,
-                                    dest_row.iterator.toint()
-                                    + (hidden_off + cutlass.Int32(redg_i * 4))
-                                    * cutlass.Int64(2),
-                                    cute.AddressSpace.gmem,
-                                    assumed_align=8,
-                                )
-                                _red_add_relaxed_sys_v2_bf16x2(
-                                    chunk_ptr,
-                                    cutlass.Uint32(reg_u32[2 * redg_i]),
-                                    cutlass.Uint32(reg_u32[2 * redg_i + 1]),
+                for stg_half in cutlass.range(EpilogueTileN // 16, unroll_full=True):
+                    reg_view = cute.make_tensor(
+                        r_bf16.iterator + stg_half * 16,
+                        cute.make_layout(16),
+                    )
+                    if cutlass.const_expr(
+                        token_comm_args is not None
+                        and not self._token_back_by_dispatch
+                        and not self._rows_to_pool
+                    ):
+                        # epi_warps: peer-write grad_x directly to combine_output
+                        # using the tile-hoisted peer_dest_row_addr.
+                        hidden_off = hidden_col_start + cutlass.Int32(stg_half * 16)
+                        if cutlass.const_expr(self._reduce_topk_in_epilogue):
+                            if is_valid:
+                                reg_u32 = cute.recast_tensor(reg_view, cutlass.Uint32)
+                                for redg_i in cutlass.range_constexpr(16 // 4):
+                                    chunk_ptr = cute.make_ptr(
+                                        cutlass.BFloat16,
+                                        peer_dest_row_addr
+                                        + (hidden_off + cutlass.Int32(redg_i * 4))
+                                        * cutlass.Int64(2),
+                                        cute.AddressSpace.gmem,
+                                        assumed_align=8,
+                                    )
+                                    _red_add_relaxed_sys_v2_bf16x2(
+                                        chunk_ptr,
+                                        cutlass.Uint32(reg_u32[2 * redg_i]),
+                                        cutlass.Uint32(reg_u32[2 * redg_i + 1]),
+                                    )
+                        else:
+                            dest_ptr = cute.make_ptr(
+                                cutlass.BFloat16,
+                                peer_dest_row_addr + hidden_off * cutlass.Int64(2),
+                                cute.AddressSpace.gmem,
+                                assumed_align=32,
+                            )
+                            if is_valid:
+                                cute.copy(
+                                    stg_atom, reg_view,
+                                    cute.make_tensor(dest_ptr, cute.make_layout(16)),
                                 )
                     else:
-                        dest_ptr = cute.make_ptr(
+                        # Lean, dispatch-push, and WGrad-combine paths store to the local pool.
+                        g_fc2_output_tile = cute.local_tile(
+                            real_fc2_output,
+                            (self._cta_tile_m, EpilogueTileN, 1),
+                            (work_tile_info.tile_m_idx, hidden_group, 0),
+                        )
+                        g_fc2_slice = cute.slice_(g_fc2_output_tile, (None, None, 0))
+                        g_thread_row = cute.local_tile(
+                            g_fc2_slice, (1, 16), (token_row_in_cta, stg_half),
+                        )
+                        g_flat = cute.coalesce(g_thread_row)
+                        aligned_iter = cute.make_ptr(
                             cutlass.BFloat16,
-                            dest_row.iterator.toint() + hidden_off * cutlass.Int64(2),
+                            g_flat.iterator.toint(),
                             cute.AddressSpace.gmem,
                             assumed_align=32,
                         )
                         if is_valid:
-                            cute.copy(
-                                stg_atom, reg_view,
-                                cute.make_tensor(dest_ptr, cute.make_layout(16)),
-                            )
-                else:
-                    # Lean, dispatch-push, and WGrad-combine paths store to the local pool.
-                    g_fc2_output_tile = cute.local_tile(
-                        real_fc2_output,
-                        (self._cta_tile_m, EpilogueTileN, 1),
-                        (work_tile_info.tile_m_idx, hidden_group, 0),
-                    )
-                    g_fc2_slice = cute.slice_(g_fc2_output_tile, (None, None, 0))
-                    g_thread_row = cute.local_tile(
-                        g_fc2_slice, (1, 16), (token_row_in_cta, stg_half),
-                    )
-                    g_flat = cute.coalesce(g_thread_row)
-                    aligned_iter = cute.make_ptr(
-                        cutlass.BFloat16,
-                        g_flat.iterator.toint(),
-                        cute.AddressSpace.gmem,
-                        assumed_align=32,
-                    )
-                    if is_valid:
-                        cute.copy(stg_atom, reg_view, cute.make_tensor(aligned_iter, g_flat.layout))
+                            cute.copy(stg_atom, reg_view, cute.make_tensor(aligned_iter, g_flat.layout))
 
         iket.range_pop()
 
@@ -1405,40 +1500,46 @@ class DgluMxfp8Epilogue:
         warp_idx: int,
         tidx,
         token_comm_args=None,
+        smem_dfc1_coal_buffer=None,
     ) -> None:
         """fc2 (Linear2) task-tile body following fc1 pattern exactly."""
         real_fc2_output, _ = sched_ext.get_gmem_tensor(
-            "d", gmem_fc2_output, work_tile_info,
+            "fc2_output", gmem_fc2_output, work_tile_info,
         )
 
         peer_dest_row_addr = Int64(0)
+        peer_lo = cutlass.Int32(0)
+        peer_hi = cutlass.Int32(0)
         if cutlass.const_expr(
             token_comm_args is not None
             and not self._token_back_by_dispatch
-            and self._combine_mxfp8
         ):
             thread_in_warp = tidx % WarpThreadCount
             token_row_in_cta = (
                 cutlass.Int32(warp_idx * WarpThreadCount) + thread_in_warp
             )
-            pool_token_global = (
-                work_tile_info.cumulative_data_physical_row
-                + work_tile_info.tile_m_idx * cutlass.Int32(self._cta_tile_m)
-                + token_row_in_cta
-            )
-            metadata_u32 = cute.recast_tensor(
-                token_comm_args.token_src_metadata, cutlass.Uint32,
-            )
-            fc2_output_dest = Fc2OutputDest(
-                tensor=token_comm_args.combine_output,
-                metadata=metadata_u32,
-                peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
-            )
-            peer_dest_row_addr = (
-                fc2_output_dest.resolve_token_row(
-                    pool_token_global
-                ).iterator.toint()
-            )
+            if token_row_in_cta < work_tile_info.valid_tokens_in_cta_tile:
+                pool_token_global = (
+                    work_tile_info.cumulative_data_physical_row
+                    + work_tile_info.tile_m_idx * cutlass.Int32(self._cta_tile_m)
+                    + token_row_in_cta
+                )
+                metadata_u32 = cute.recast_tensor(
+                    token_comm_args.token_src_metadata, cutlass.Uint32,
+                )
+                fc2_output_dest = Fc2OutputDest(
+                    tensor=token_comm_args.combine_output,
+                    metadata=metadata_u32,
+                    peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
+                    reduce_topk_in_kernel=self._reduce_topk_in_epilogue,
+                )
+                peer_dest_row_addr = (
+                    fc2_output_dest.resolve_token_row(
+                        pool_token_global
+                    ).iterator.toint()
+                )
+                peer_lo = cutlass.Int32(peer_dest_row_addr & Int64(0xFFFFFFFF))
+                peer_hi = cutlass.Int32((peer_dest_row_addr >> Int64(32)) & Int64(0xFFFFFFFF))
 
         acc_pipeline.consumer_wait(acc_consumer_state)
         iket.range_push("mxfp8_dfc1_epi_tile")
@@ -1478,8 +1579,11 @@ class DgluMxfp8Epilogue:
                 acc_pipeline=acc_pipeline,
                 acc_consumer_state=acc_consumer_state,
                 peer_dest_row_addr=peer_dest_row_addr,
+                peer_lo=peer_lo,
+                peer_hi=peer_hi,
                 token_comm_args=token_comm_args,
                 rmem_sf_dfc1=rmem_sf_dfc1,
+                smem_dfc1_coal_buffer=smem_dfc1_coal_buffer,
             )
 
             tmem_t = self._advance_fc2_tmem_tensor(tmem_t, tmem_forward_cols)
@@ -1534,6 +1638,7 @@ class DgluMxfp8Epilogue:
         gmem_beta: cute.Tensor,
         gmem_dprob: cute.Tensor,
         token_comm_args=None,
+        smem_dfc1_coal_buffer=None,
     ) -> None:
         """
         Run the full MXFP8 dfc2+dfc1-fused (backward) epilogue task-tile loop.
@@ -1568,6 +1673,8 @@ class DgluMxfp8Epilogue:
             tmem_acc_stage_tesnor = tmem_acc_tensor[(None, None, None, acc_stage_index)]
 
             if work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1):
+                if cutlass.const_expr(sched_ext.ring_slots > 0):
+                    sched_ext.acquire_slot(work_tile_info)
                 c_consumer_state = self._run_dfc2_task_tile(
                     work_tile_info=work_tile_info,
                     tmem_acc_tensor=tmem_acc_stage_tesnor,
@@ -1611,6 +1718,7 @@ class DgluMxfp8Epilogue:
                     warp_idx=warp_idx,
                     tidx=tidx,
                     token_comm_args=token_comm_args,
+                    smem_dfc1_coal_buffer=smem_dfc1_coal_buffer,
                 )
 
             acc_consumer_state.advance()
@@ -1657,6 +1765,19 @@ class DgluMxfp8Epilogue:
                             scope="gpu",
                         )
 
+            # In ring mode the first publications make the row tile ready.
+            # Every dFC1 CTA retires after consuming its accumulator, hence
+            # after the last TMA read. Fence async-proxy reads to global before
+            # releasing the ring slot via generic-proxy atomic add.
+            if cutlass.const_expr(sched_ext.ring_slots > 0):
+                if not cur_was_linear1:
+                    cute.arch.fence_proxy("async.global")
+                if tidx == cutlass.Int32(0):
+                    red_add_release_gpu_s32(
+                        gmem_fc1_done_counter.iterator + cur_fc1_counter_slot,
+                        cutlass.Int32(1),
+                    )
+
             # The rolling scheduler may hold the next consumer descriptor until
             # this task's ready bits are visible.  Publish completion before
             # blocking on that descriptor; phase-dependent flag batching below
@@ -1664,7 +1785,7 @@ class DgluMxfp8Epilogue:
             work_tile_info = sched_consumer.consume_work()
 
             if cur_was_linear1:
-                if cutlass.const_expr(self._dfc2_subtile_publish):
+                if cutlass.const_expr(self._dfc2_subtile_publish or sched_ext.ring_slots > 0):
                     # Suppress the legacy completion ADD but still advance the
                     # batched flag tracker's phase/flush state.
                     flag_tracker = flag_tracker.accumulate(

@@ -555,6 +555,21 @@ def stg_v4_b32(address: Int64, word0: Int32, word1: Int32, word2: Int32, word3: 
 
 
 @dsl_user_op
+def stg_v2_b64(address: Int64, word0: Int64, word1: Int64, *, loc=None, ip=None) -> None:
+    """One 16-byte global store (``st.global.v2.b64``) of two ``Int64`` words."""
+    llvm.inline_asm(
+        None,
+        [address.ir_value(), word0.ir_value(), word1.ir_value()],
+        "st.global.v2.b64 [$0], {$1, $2};",
+        "l,l,l",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def stg_f32(address: Int64, value: Float32, predicate: Optional[Int32] = None, *, loc=None, ip=None) -> None:
     if predicate is None:
         llvm.inline_asm(
@@ -1337,6 +1352,7 @@ __all__ = [
     "stg_f32",
     "stg_u8",
     "stg_u32",
+    "stg_v2_b64",
     "stg_v4_b32",
     "tma_load_1d",
     "fence_acq_rel_gpu",

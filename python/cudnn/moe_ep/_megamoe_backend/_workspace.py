@@ -127,8 +127,6 @@ class WorkspaceRequirements:
         col_quant_data_bytes: int = 0,
         col_quant_sf_bytes: int = 0,
         backward_dprob_bytes: int = 0,
-        backward_aux_data_bytes: int = 0,
-        backward_aux_scale_bytes: int = 0,
     ) -> "WorkspaceRequirements":
         public = config.public_config
         if public.parallel.max_tokens_per_rank is None:
@@ -139,21 +137,11 @@ class WorkspaceRequirements:
             ("col_quant_data_bytes", col_quant_data_bytes),
             ("col_quant_sf_bytes", col_quant_sf_bytes),
             ("backward_dprob_bytes", backward_dprob_bytes),
-            ("backward_aux_data_bytes", backward_aux_data_bytes),
-            ("backward_aux_scale_bytes", backward_aux_scale_bytes),
         ):
             if value < 0:
                 raise ValueError(f"{name} must be non-negative, got {value}")
         if bool(col_quant_data_bytes) != bool(col_quant_sf_bytes):
             raise ValueError("column requant data and scale workspace must be enabled together")
-        backward_sizes = (
-            backward_dprob_bytes,
-            backward_aux_data_bytes,
-            backward_aux_scale_bytes,
-        )
-        if any(backward_sizes) and not all(backward_sizes):
-            raise ValueError("backward dprob, data, and scale workspace must be enabled together")
-
         tokens = public.parallel.max_tokens_per_rank
         hidden = public.model.hidden_size
         top_k = public.model.top_k
@@ -182,28 +170,11 @@ class WorkspaceRequirements:
             if col_quant_data_bytes
             else ()
         )
-        backward_local_regions = (
-            (
-                BufferRegion(
-                    "backward_aux_data",
-                    backward_aux_data_bytes,
-                    alignment=128,
-                ),
-                BufferRegion(
-                    "backward_aux_scale",
-                    backward_aux_scale_bytes,
-                    alignment=128,
-                ),
-            )
-            if backward_aux_data_bytes
-            else ()
-        )
         local_regions = (
             BufferRegion("topk_idx", tokens * top_k * 4),
             BufferRegion("overflow_flag", 4),
             BufferRegion("overflow_ok", torch.bool.itemsize, alignment=16),
             *col_quant_regions,
-            *backward_local_regions,
             BufferRegion("kernel_local_workspace", kernel_local_workspace_bytes),
             BufferRegion("local_guard", 256, alignment=1),
         )
@@ -424,13 +395,19 @@ class WorkspaceOwner:
             with preflight("symmetric workspace initialization and peer mapping"):
                 self._symmetric.initialize_mapping()
 
-    def close(self) -> None:
+    def close(self, *, from_finalizer: bool = False) -> None:
         with self._lock:
             if self._closed:
                 return
             try:
                 if self._symmetric is not None:
-                    self._symmetric.close()
+                    if from_finalizer:
+                        try:
+                            self._symmetric.close(from_finalizer=True)
+                        except TypeError:
+                            self._symmetric.close()
+                    else:
+                        self._symmetric.close()
                     self._symmetric = None
                 if self._local is not None:
                     self._local.close()
