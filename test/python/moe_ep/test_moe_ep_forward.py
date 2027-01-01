@@ -503,7 +503,7 @@ def test_vendored_mega_kernels_accept_physical_capacity(module_name, class_name)
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
-@pytest.mark.parametrize("validation_mode", ["strict", "trusted"])
+@pytest.mark.parametrize("validation_mode", ["strict", "trusted", "async"])
 def test_moe_ep_accepts_validation_modes(validation_mode):
     from cudnn import MoeEp
 
@@ -1948,12 +1948,21 @@ def test_megamoe_architecture_declines_unsupported_forward_tuning_on_blackwell()
         (MoeEpTuningConfig(), "bf16"),
         (MoeEpTuningConfig(scheduling="static"), "bf16"),
         (MoeEpTuningConfig(scheduling="atomic"), "bf16"),
+        (MoeEpTuningConfig(scheduling="phase_interleave"), "bf16"),
+        (MoeEpTuningConfig(scheduling="phase_interleave"), "mxfp8"),
         (MoeEpTuningConfig(fc2_bulk_store="auto"), "mxfp8"),
         (MoeEpTuningConfig(fc2_bulk_store=2), "mxfp8"),
     ):
         BLACKWELL_SM100.validate_forward_tuning(name, tuning, combine_format)
-    with pytest.raises(NotImplementedError, match=r"training_forward_tuning.scheduling='phase_interleave' is not supported on Blackwell SM100"):
-        BLACKWELL_SM100.validate_forward_tuning(name, MoeEpTuningConfig(scheduling="phase_interleave"), "bf16")
+    with pytest.raises(
+        NotImplementedError,
+        match=r"training_forward_tuning.scheduling='phase_interleave' requires token_back_mode='epi_warps' on Blackwell SM100",
+    ):
+        BLACKWELL_SM100.validate_forward_tuning(
+            name,
+            MoeEpTuningConfig(scheduling="phase_interleave", token_back_mode="standalone_warps"),
+            "bf16",
+        )
     with pytest.raises(NotImplementedError, match=r"training_forward_tuning.mixed_cga=True is not supported on Blackwell SM100"):
         BLACKWELL_SM100.validate_forward_tuning(name, MoeEpTuningConfig(mixed_cga=True), "bf16")
     # The Blackwell forward kernel stages FC2 bulk stores only for an MXFP8 combine.
@@ -1971,11 +1980,14 @@ def test_megamoe_architecture_declines_unsupported_forward_tuning_on_blackwell()
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
-@pytest.mark.parametrize("capability", [(9, 0), (10, 3), (12, 0)])
+@pytest.mark.parametrize("capability", [(9, 0), (12, 0)])
 def test_megamoe_architecture_declines_unsupported_devices(capability):
     from cudnn.moe_ep._megamoe_backend.mxfp8._arch import architecture_for
 
-    with pytest.raises(NotImplementedError, match=r"Blackwell SM100 \(compute capability 10\.0\) or Rubin SM107"):
+    with pytest.raises(
+        NotImplementedError,
+        match=r"Blackwell SM100 \(compute capability 10\.0\) or Blackwell SM103 \(compute capability 10\.3\) or Rubin SM107",
+    ):
         architecture_for(capability)
 
 
@@ -2005,6 +2017,7 @@ def test_batch_invariant_device_admission(capability):
     ("capability", "forward_class", "backward_class"),
     [
         ((10, 0), "Sm100MegaMoEMxfp8GluKernel", "Sm100MegaMoEMxfp8DgluKernel"),
+        ((10, 3), "Sm100MegaMoEMxfp8GluKernel", "Sm100MegaMoEMxfp8DgluKernel"),
         ((10, 7), "Sm107MegaMoEMxfp8GluKernel", "Sm107MegaMoEMxfp8DgluKernel"),
     ],
 )

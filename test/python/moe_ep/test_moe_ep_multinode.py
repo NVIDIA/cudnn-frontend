@@ -55,6 +55,7 @@ class _TorchrunWorld:
     local_rank: int
     local_world_size: int
     device: torch.device
+    supports_w4a8: bool
 
 
 def _require_torchrun_environment() -> tuple[int, int, int, int]:
@@ -82,7 +83,7 @@ def torchrun_world():
     from cudnn.moe_ep._megamoe_backend.mxfp8._arch import architecture_for
 
     try:
-        architecture_for(torch.cuda.get_device_capability(device))
+        architecture = architecture_for(torch.cuda.get_device_capability(device))
     except NotImplementedError as error:
         pytest.skip(str(error))
     try:
@@ -109,6 +110,7 @@ def torchrun_world():
         local_rank=local_rank,
         local_world_size=local_world_size,
         device=device,
+        supports_w4a8=architecture.supports_w4a8,
     )
     try:
         yield context
@@ -639,3 +641,302 @@ def test_nvfp4_training_ep8_peer_preparation(torchrun_world, fused):
             scores = dot / (norm_a_sq * norm_b_sq).sqrt()
             for name, values, limit in zip(("y", "dx", "dw1", "dw2", "dprob"), scores.T.tolist(), (0.96, 0.94, 0.94, 0.94, 0.94)):
                 assert all(score > limit for score in values), f"{name} cosine by {group} must exceed {limit}: {values}"
+
+
+@pytest.mark.parametrize("capacity_factor", [None, 2.0], ids=["full", "bounded"])
+def test_w4a8_training_peer_rotation(torchrun_world, capacity_factor):
+    """Every rank both sends and receives, including the wraparound to group rank zero."""
+    from cudnn import MoeEpModelConfig, MoeEpW4A8
+
+    world = torchrun_world
+    if not world.supports_w4a8 or world.world_size < 2:
+        pytest.skip("requires multiple W4A8 peers")
+    local, tokens = 4, 256
+    model = MoeEpModelConfig(num_experts=local * world.world_size, hidden_size=512, intermediate_size=512, top_k=2)
+    torch.manual_seed(700 + world.rank)
+    with MoeEpW4A8.from_model(model, max_tokens_per_rank=tokens, ep_group=dist.group.WORLD, capacity_factor=capacity_factor, device=world.device) as layer:
+        # Identical inputs on every source, distinct weights on each destination.
+        generator = torch.Generator(device=world.device).manual_seed(2301)
+        x = torch.randn(tokens, model.hidden_size, device=world.device, dtype=torch.bfloat16, generator=generator, requires_grad=True)
+        dy = torch.randn(x.shape, device=world.device, dtype=x.dtype, generator=generator)
+        p = torch.rand(tokens, model.top_k, device=world.device, generator=generator, requires_grad=True)
+        slots = torch.arange(tokens * model.top_k, device=world.device, dtype=torch.int32).view(tokens, -1) % local
+
+        def run(dest):
+            x.grad = p.grad = None
+            layer.zero_grad(set_to_none=True)
+            with layer.accumulate_gradients():
+                y = layer(x, slots + dest * local, p)
+                y.backward(dy)
+            return (y.detach(), x.grad, p.grad), (layer.fc1_weight.grad, layer.fc2_weight.grad)
+
+        own, expected_dw = run(world.rank)
+        neighbor = (world.rank + 1) % world.world_size
+        routed, dw = run(neighbor)
+        expected = []
+        for tensor in own:
+            gathered = torch.empty((world.world_size, *tensor.shape), device=world.device, dtype=tensor.dtype)
+            dist.all_gather_into_tensor(gathered.flatten(0, 1), tensor.contiguous())
+            expected.append(gathered[neighbor])
+        for actual, reference in zip((*routed, *dw), (*expected, *expected_dw), strict=True):
+            torch.testing.assert_close(actual, reference, rtol=1e-5, atol=1e-5)
+
+
+def test_w4a8_all_peer_pairs(torchrun_world):
+    """Check every source/destination pair in one step against a separate NCCL exchange."""
+    from cudnn import MoeEpModelConfig, MoeEpW4A8
+
+    world = torchrun_world
+    if not world.supports_w4a8 or world.world_size < 2:
+        pytest.skip("requires multiple W4A8 peers")
+    # Keep whole MXFP8 blocks together when the receive side groups by expert.
+    block, local = 32, 4
+    tokens = block * world.world_size
+    model = MoeEpModelConfig(num_experts=local * world.world_size, hidden_size=512, intermediate_size=512, top_k=2)
+    device = world.device
+
+    def exchange(value):
+        result = torch.empty_like(value)
+        dist.all_to_all_single(result, value.contiguous())
+        return result
+
+    torch.manual_seed(1103 + world.rank)
+    with MoeEpW4A8.from_model(
+        model, max_tokens_per_rank=tokens, ep_group=dist.group.WORLD, device=device, dtype=torch.float32, memory_policy="balanced", swiglu_io_precision="bf16"
+    ) as layer:
+        x = torch.randn(tokens, model.hidden_size, device=device, dtype=torch.bfloat16)
+        dy = torch.randn_like(x)
+        p = torch.rand(tokens, model.top_k, device=device)
+        destinations = torch.arange(world.world_size, dtype=torch.int32, device=device).repeat_interleave(block)
+        slots = torch.arange(model.top_k, dtype=torch.int32, device=device) + (world.rank % 2) * model.top_k
+        ids = destinations[:, None] * local + slots
+
+        def step(inputs, indices, scores, grad):
+            inputs.requires_grad_()
+            scores.requires_grad_()
+            y = layer(inputs, indices, scores)
+            dx, dp, dw1, dw2 = torch.autograd.grad(y, (inputs, scores, *layer.parameters()), grad)
+            return (y.detach(), dx, dp), (dw1, dw2)
+
+        # NCCL transposes the source-major blocks to expert owners. Their
+        # reference calls route entirely locally, with identical weights.
+        owned, expected_dw = step(exchange(x), exchange(ids), exchange(p), exchange(dy))
+        expected = tuple(exchange(t) for t in owned)
+        actual, dw = step(x, ids, p, dy)
+        for result, reference in zip(actual, expected, strict=True):
+            torch.testing.assert_close(result, reference, rtol=1e-5, atol=1e-5)
+        for result, reference in zip(dw, expected_dw, strict=True):
+            # Arrival order permutes entire 32-row blocks in the WGrad
+            # reduction. Check both aggregate and worst-element error
+            # relative to each expert's own scale, including idle experts.
+            for order in (2, float("inf")):
+                scale = torch.linalg.vector_norm(reference, ord=order, dim=(-2, -1))
+                error = torch.linalg.vector_norm(result - reference, ord=order, dim=(-2, -1))
+                assert torch.all(error <= 1e-5 * scale), (order, error, scale)
+
+
+def test_w4a8_rank_partial_combine(torchrun_world):
+    """Each owner contributes one rounded BF16 partial for Y and dX."""
+    from cudnn import MoeEpModelConfig, MoeEpW4A8
+
+    world = torchrun_world
+    if not world.supports_w4a8 or world.world_size < 2:
+        pytest.skip("requires multiple W4A8 peers")
+    device = world.device
+    tokens = 128
+    model = MoeEpModelConfig(num_experts=4 * world.world_size, hidden_size=512, intermediate_size=512, top_k=4)
+    options = dict(max_tokens_per_rank=tokens, ep_group=dist.group.WORLD, device=device, swiglu_io_precision="bf16")
+    torch.manual_seed(913 + world.rank)
+    x = torch.randn(tokens, 512, device=device, dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn_like(x)
+    scores = torch.rand(tokens, 4, device=device)
+    # Non-adjacent choices belong to the same expert owner.
+    ids = torch.tensor([0, 4, 1, 5], device=device, dtype=torch.int32).repeat(tokens, 1)
+    ids.add_(4 * world.rank).remainder_(model.num_experts)
+
+    def evaluate(layer, probs):
+        y = layer(x, ids, probs)
+        return y.detach(), torch.autograd.grad(y, x, dy)[0]
+
+    with MoeEpW4A8.from_model(model, **options) as flat:
+        masters = flat.state_dict()
+        first = evaluate(flat, scores * (ids // 4 == world.rank))
+        second = evaluate(flat, scores * (ids // 4 != world.rank))
+        expected = tuple((a.float() + b.float()).bfloat16() for a, b in zip(first, second))
+        unrounded = evaluate(flat, scores)
+
+    with MoeEpW4A8.from_model(model, **options, combine_reduction="rank_bf16") as grouped:
+        grouped.load_state_dict(masters)
+        result = evaluate(grouped, scores)
+        for value, want, control in zip(result, expected, unrounded, strict=True):
+            assert not torch.equal(want, control)
+            torch.testing.assert_close(value, want, rtol=0, atol=0)
+
+
+def test_w4a8_training_resume(torchrun_world):
+    """Resume AdamW on live shards, including packed-weight invalidation after a later step."""
+    from cudnn import MoeEpModelConfig, MoeEpW4A8
+
+    world = torchrun_world
+    if not world.supports_w4a8 or world.world_size < 2:
+        pytest.skip("requires multiple W4A8 peers")
+    model = MoeEpModelConfig(num_experts=4 * world.world_size, hidden_size=512, intermediate_size=512, top_k=2)
+    device = world.device
+    torch.manual_seed(903 + world.rank)
+    with MoeEpW4A8.from_model(model, max_tokens_per_rank=256, ep_group=dist.group.WORLD, device=device, dtype=torch.float32, memory_policy="balanced") as layer:
+        opt = torch.optim.AdamW(layer.parameters(), lr=0.001)
+        x = torch.randn(128, 512, device=device, dtype=torch.bfloat16)
+        ids = torch.rand(128, model.num_experts, device=device).topk(2).indices.int()
+        p = torch.rand(128, 2, device=device)
+        dy = torch.randn_like(x)
+
+        def step():
+            opt.zero_grad(set_to_none=True)
+            y = layer(x, ids, p)
+            y.backward(dy)
+            opt.step()
+            return y.detach()
+
+        step()
+        saved = layer.training_state_dict(opt)
+        expected = step()
+        reference = layer.training_state_dict(opt)
+        layer.refresh_weights()
+        layer.load_training_state_dict(opt, saved)
+        assert all(param.grad is None for param in layer.parameters())
+        with pytest.raises(RuntimeError, match="stale"):
+            layer(x, ids, p, is_first_microbatch=False)
+        torch.testing.assert_close(step(), expected, rtol=0, atol=0)
+        resumed = layer.training_state_dict(opt)
+        for key in ("weights", "state"):
+            torch.testing.assert_close(resumed[key], reference[key], atol=1e-6, rtol=1e-5)
+
+
+def test_w4a8_training_peer_mapping_failure(torchrun_world, monkeypatch):
+    """One missing peer must abort preparation on every rank before transport."""
+    from cudnn import MoeEpModelConfig, MoeEpW4A8
+    from cudnn.moe_ep._megamoe_backend._comm import SymmetricSlab
+
+    world = torchrun_world
+    if not world.supports_w4a8 or world.world_size < 2:
+        pytest.skip("requires multiple W4A8 peers")
+    model = MoeEpModelConfig(num_experts=4 * world.world_size, hidden_size=512, intermediate_size=512, top_k=2)
+
+    def unavailable(slab):
+        raise RuntimeError("injected missing peer mapping")
+
+    if world.rank == world.world_size - 1:
+        monkeypatch.setattr(SymmetricSlab, "initialize_mapping", unavailable)
+    with MoeEpW4A8.from_model(model, max_tokens_per_rank=256, ep_group=dist.group.WORLD, device=world.device) as layer:
+        with pytest.raises(RuntimeError, match="injected missing peer mapping"):
+            layer.prepare()
+
+
+@pytest.mark.parametrize("policy,backend", [("balanced", "nvshmem"), ("compact", "nvshmem"), ("pipelined", "nvshmem"), ("pipelined", "torch")])
+def test_w4a8_lossless_skew_replay(torchrun_world, policy, backend):
+    """Change from a single window to all routes targeting one rank inside a captured step."""
+    from cudnn import MoeEpModelConfig, MoeEpW4A8
+
+    world = torchrun_world
+    if not world.supports_w4a8 or world.world_size < 2:
+        pytest.skip("requires multiple W4A8 peers")
+    tokens = 513
+    model = MoeEpModelConfig(num_experts=4 * world.world_size, hidden_size=512, intermediate_size=512, top_k=2)
+    options = dict(max_tokens_per_rank=tokens, ep_group=dist.group.WORLD, device=world.device)
+    stream = torch.cuda.Stream(device=world.device)
+    stream.wait_stream(torch.cuda.current_stream(world.device))
+    with torch.cuda.stream(stream):
+        torch.manual_seed(731 + world.rank)
+        x = torch.randn((tokens, 512), device=world.device, dtype=torch.bfloat16, requires_grad=True)
+        p = torch.rand(tokens, 2, device=world.device, requires_grad=True)
+        dy = torch.randn_like(x)
+        hot = torch.arange(2 * tokens, dtype=torch.int32, device=world.device).view(-1, 2) % 4
+        ids = hot + 4 * world.rank
+
+        def step(layer, routes):
+            y = layer(x, routes, p)
+            return y.detach(), *torch.autograd.grad(y, (x, p, *layer.parameters()), dy)
+
+        with MoeEpW4A8.from_model(model, **options, fc1_ring_slots=0) as full:
+            masters = full.state_dict()
+            reference = step(full, hot)
+
+        with MoeEpW4A8.from_model(model, **options, memory_policy=policy, symmetric_backend=backend, combine_reduction="rank_bf16") as layer:
+            layer.load_state_dict(masters)
+            with pytest.raises(ValueError, match="identical expert shards"):
+                layer.make_replica_reducer(dist.group.WORLD)
+            assert layer.route_window_size < layer.receive_capacity
+            step(layer, ids)
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph, stream=stream):
+                    actual = step(layer, ids)
+                ids.copy_(hot)
+                graph.replay()
+                for got, want in zip(actual[:3], reference[:3], strict=True):
+                    torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
+                # Splitting the reduction changes the rounding of each BF16 partial gradient.
+                for got, want in zip(actual[3:], reference[3:], strict=True):
+                    norm = torch.linalg.vector_norm(want.float())
+                    assert torch.linalg.vector_norm(got.float() - want.float()) <= 0.04 * norm
+            finally:
+                graph.reset()
+
+
+@pytest.fixture
+def replica_world(torchrun_world):
+    # This case switches from the suite's WORLD EP group to one EP shard
+    # per process. Release the previous binding before and after the switch.
+    from cudnn.moe_ep._megamoe_backend._runtime import get_runtime_manager
+
+    manager = get_runtime_manager()
+    manager.shutdown()
+    dist.barrier()
+    try:
+        yield torchrun_world
+    finally:
+        manager.shutdown()
+        dist.barrier()
+
+
+def test_w4a8_replica_reduction(replica_world):
+    """Check two optimizer steps and one reduction per step over identical replicas."""
+    from cudnn import MoeEpModelConfig, MoeEpW4A8
+
+    world = replica_world
+    if not world.supports_w4a8 or world.world_size < 2:
+        pytest.skip("requires multiple W4A8 ranks")
+    device = world.device
+    model = MoeEpModelConfig(num_experts=8, hidden_size=512, intermediate_size=512, top_k=2)
+    torch.manual_seed(739)
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), MoeEpW4A8.from_model(model, max_tokens_per_rank=128, device=device, dtype=torch.float32, memory_policy="balanced") as layer:
+        reducer = layer.make_replica_reducer(dist.group.WORLD)
+        params = tuple(layer.parameters())
+        optimizer = torch.optim.SGD(params, lr=0.1)
+        calls = []
+
+        def reduce_once(buffers):
+            calls.append(1)
+            reducer(buffers)
+
+        torch.manual_seed(world.rank + 1)
+        for iteration in range(2):
+            optimizer.zero_grad(set_to_none=True)
+            x = torch.randn(63, 512, dtype=torch.bfloat16, device=device)
+            ids = torch.rand(63, 8, device=device).topk(2).indices.int()
+            scores = torch.rand(63, 2, device=device)
+            dy = torch.randn_like(x)
+            expected = torch.autograd.grad(layer(x, ids, scores), params, dy)
+            for g in expected:
+                dist.all_reduce(g, group=dist.group.WORLD)
+                g.div_(world.world_size)
+            before = [p.detach().clone() for p in params]
+            with layer.accumulate_gradients(reducer=reduce_once):
+                layer(x, ids, scores).backward(dy)
+            assert len(calls) == iteration + 1
+            optimizer.step()
+            for p, initial, grad in zip(params, before, expected):
+                torch.testing.assert_close(p.grad, grad, rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(p, initial - 0.1 * grad, rtol=1e-5, atol=1e-5)

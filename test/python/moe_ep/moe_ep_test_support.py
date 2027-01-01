@@ -495,6 +495,7 @@ def _training_prepared_pair(config, pool_rows: int = 512):
         kernel=SimpleNamespace(get_aux_output_shapes=lambda: forward_shapes),
         col_quant_sizes_offset=0,
         col_quant_sizes_bytes=8,
+        backward_state_offset=None,
     )
     backward = SimpleNamespace(
         pool_token_capacity=pool_rows,
@@ -516,8 +517,6 @@ def _training_prepared_pair(config, pool_rows: int = 512):
             kernel_local_workspace_bytes=3072,
             kernel_shared_workspace_bytes=4096,
             backward_dprob_bytes=4 * 2 * 4,
-            backward_aux_data_bytes=pool_rows * 512,
-            backward_aux_scale_bytes=512 * 8,
         ),
         kernel=SimpleNamespace(
             get_aux_output_shapes=lambda: backward_shapes,

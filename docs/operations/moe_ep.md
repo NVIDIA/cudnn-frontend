@@ -11,7 +11,12 @@ once and use `op.training_forward(...)` to also save auxiliary outputs.
 The call selects the role internally. See [batch-invariant formats](#batch-invariant-formats)
 for the supported combinations.
 
-MXFP8 training is stateless with respect to caller tensors. The operator retains
+- `MoeEp.__call__` and `warmup` for inference;
+- `prepare_training`, `training_forward`, `training_backward`, and
+  `training_backward_with_wgrad` (Blackwell W4A8 inline WGrad and Rubin fused
+  combine-WGrad) for training.
+
+MXFP8 and W4A8 training are stateless with respect to caller tensors. The operator retains
 compiled kernels, runtime state, and one instance-owned NVSHMEM workspace, but it does not
 retain weights, saved forward state, or fallback weight staging. The symmetric
 input and final-output views it does own are handed to the caller explicitly
@@ -26,7 +31,7 @@ MoeEP is distinct from the cuDNN graph
 pip install "nvidia-cudnn-frontend[cutedsl,comm]" torch torch-c-dlpack-ext
 ```
 
-The `comm` extra supplies NVSHMEM and is only needed for EP2+. See
+The `comm` extra supplies the default NVSHMEM backend for EP2+. See
 [Execution support](#execution-support) for the hardware and DSL floor, and
 [Expert-parallel communication](#expert-parallel-communication) for what EP2+
 requires at runtime.
@@ -161,22 +166,23 @@ dgrad configurations:
 - `"baseline"` preserves the grouped schedule and all existing defaults;
 - `"rolling"` selects the upstream phase-interleaved schedule with its tuned
   defaults;
-- `"ds3_ep4_pattern"` selects the upstream preset named for its original DS3
-  EP4 workload. It adds rank input deduplication and asynchronous token-in
-  flags to the `"rolling"` schedule.
+- `"rank_dedup"` adds rank input deduplication and asynchronous token-in
+  flags to the `"rolling"` schedule. The original `"ds3_ep4_pattern"` spelling
+  remains a compatible alias and shares its kernel cache entry.
 
-The tuned defaults of `"rolling"` and `"ds3_ep4_pattern"` depend on the
+The tuned defaults of `"rolling"` and `"rank_dedup"` depend on the
 architecture:
 
 - On Rubin SM107 both use M16 traversal for supported shapes. Compile for
   `sm_107a`, the default when `CUTE_DSL_ARCH` is unset. On this target all
   three profiles use scaled FP8 conversion with E8M0 scales, including
   `"baseline"`. This can change rounding relative to earlier releases.
-- On Blackwell SM100 both keep the portable FP8 conversion and `"rolling"`
-  keeps M1 traversal. `"ds3_ep4_pattern"` requires the qualified DS3 EP4
-  workload with `combine_format="mxfp8"`. For other workloads,
-  `prepare_training()` raises `NotImplementedError` for this preset.
-- SM103 always requires BF16 combine, so it cannot use `"ds3_ep4_pattern"`.
+- On Blackwell SM100 and SM103 both keep the portable FP8 conversion and
+  `"rolling"` keeps M1 traversal. `"rank_dedup"` (alias `"ds3_ep4_pattern"`)
+  supports both BF16 and MXFP8 combine for MXFP8 E4M3 and W4A8
+  (`MoeFormat.MXFP4_MXFP8`) on SM100 and SM103 when `intermediate_size <= 3840`
+  and full receive capacity fits within the 22-bit route fields. For
+  unsupported workloads, `prepare_training()` raises `NotImplementedError`.
 
 For example:
 
@@ -193,13 +199,11 @@ config = replace(
 )
 ```
 
-On Rubin SM107 the name identifies the preset's origin, not an EP4-only runtime
-restriction. Additional topologies and problem shapes are supported, subject
-to the generic kernel resource, layout, output, full-route-capacity, and MXFP8
-constraints.
+The EP process group determines the rank count for all profiles. The
+kernel checks resource, layout, routing capacity and format constraints.
 Both contiguous and discrete native backward weights are supported.
 
-`"rolling"` and `"ds3_ep4_pattern"` both publish dFC2 progress through a ready
+`"rolling"` and `"rank_dedup"` both publish dFC2 progress through a ready
 mask of at most 30 bits, two for each 256-column tile of the intermediate
 dimension, so both profiles require `intermediate_size <= 3840`. This limit is
 the same on Rubin SM107 and Blackwell SM100. For a larger `intermediate_size`,
@@ -207,13 +211,13 @@ the same on Rubin SM107 and Blackwell SM100. For a larger `intermediate_size`,
 depends only on the configuration that all ranks share. Use `"baseline"` for
 such models.
 
-DS3 owns its scheduling and transport preset fields. It requires
+`"rank_dedup"` owns its scheduling and transport preset fields. It requires
 `token_back_mode="epi_warps"`, rank input deduplication,
 `token_in_flag_batch=1`, and `group_hint=None`.
 The default `epi_flag_batch=(1, 1)` is treated
 as handing that field to the preset and is canonicalized to `(4, 2)`;
 explicit `(4, 2)` is equivalent. Other values are rejected instead of
-creating a custom DS3 variant.
+creating a custom preset.
 
 ### Backward combine and dispatch
 
@@ -225,8 +229,8 @@ gradients for combine. Both combine modes support the `"baseline"` and
 `input_dedup_mode="rank"` allows backward dispatch to fetch one input per
 source token and destination rank when several experts on that rank use it.
 Use `"off"` to disable deduplication. Omitting the field or passing `None`
-selects the profile default, which is `"rank"` for `"ds3_ep4_pattern"` and
-`"off"` for the other profiles. The DS3 preset requires `"rank"`.
+selects the profile default, which is `"rank"` for `"rank_dedup"` and
+`"off"` for the other profiles. The `"rank_dedup"` preset requires `"rank"`.
 
 For example, set `training_backward_tuning` to the following on Rubin:
 
@@ -287,11 +291,11 @@ messages name:
   mixed-CGA outputs with the reference for inference at EP4, EP8, EP12 and
   EP16 and for training at EP4, EP8, EP16 and EP32, and replay training
   CUDA Graphs with mixed CGA at EP2, EP4, EP8, EP16 and EP32.
-- The Blackwell SM100 training forward kernel has neither the interleaved
-  schedule nor mixed-CGA launches, and stages FC2 bulk stores only for an
-  MXFP8 combine. `prepare_training()` raises `NotImplementedError` there for
-  `scheduling="phase_interleave"`, `mixed_cga=True`, and an `fc2_bulk_store`
-  other than `"off"` with `combine_format="bf16"`.
+- On Blackwell SM100 and SM103, `scheduling="phase_interleave"` requires
+  `token_back_mode="epi_warps"`. Uncapped W4A8 training with the default
+  flag batch uses rank deduplication when the padded routes fit the
+  kernel's 22-bit field. Mixed-CGA launches are unavailable and FC2 bulk
+  stores require MXFP8 combine.
 
 The forward kernel is persistent: every launched CTA must be co-resident.
 The backend sizes the launch from the device's occupancy, so MoeEp requires
@@ -520,13 +524,18 @@ IDs, including the conventional `-1` dropped-route sentinel, are not
 supported. Private fixed-capacity staging may use `-1` after row `T`; callers
 never pass or consume that tail.
 
-`validation_mode="strict"` checks expert-ID values during eager execution and
-warmup. `"trusted"` skips that device-value check and relies on the caller.
-Structural shape, dtype, device, capacity, aliasing, and output checks stay
-enabled in both modes. CUDA Graph capture and replay perform no semantic
-routing validation, so routing contents updated at captured addresses must
-continue to satisfy the same dense contract. A tensor first seen during
-capture still needs its first strict eager check.
+`validation_mode="strict"` (the default) checks expert-ID values during eager
+execution and warmup. `"trusted"` skips that device-value check and relies on
+the caller. `"async"` checks CUDA expert IDs on device during both eager
+execution and graph replay; an invalid ID in async mode triggers a device
+assertion on the submitting rank before transport, so use a launcher that
+restarts the entire EP worker group on failure and debug malformed routing
+with `"strict"` first. Structural shape, dtype, device, capacity, aliasing,
+and output checks stay enabled in all modes. Under `"strict"` and `"trusted"`,
+CUDA Graph capture and replay perform no semantic routing validation, so
+routing contents updated at captured addresses must continue to satisfy the
+same dense contract. A tensor first seen during capture still needs its first
+strict eager check.
 
 ### First distributed forward
 
@@ -695,7 +704,7 @@ from cudnn import (
 
 Each `MoeEpNativeWeight` contains:
 
-- `payload`: kernel-native FP8 data in the configured operand format;
+- `payload`: kernel-native FP8 data or packed MXFP4 bytes for W4A8;
 - `scale`: contiguous Rubin-blocked E8M0 scales;
 - `layout_id`: the exact versioned payload-and-scale layout.
 
@@ -704,7 +713,7 @@ the kernel without transformation or retention. Eager calls may use different
 weight addresses. CUDA Graph capture pins every referenced address until the
 graph executable is destroyed.
 
-Let `B(R, C) = round_up(R, 128) * round_up(C, 4)`. The native V1 contracts
+Let `B(R, C) = round_up(R, 128) * round_up(C, 4)`. The native MXFP8 V1 contracts
 are:
 
 - forward FC1: payload `(E_local, H, 2I)`, stride `(2HI, 1, H)`, with
@@ -736,6 +745,541 @@ gate-then-up `MoeEpForwardWeights` / `MoeEpBackwardWeights` with compact
 axis-1 scales; already interleaved, blocked producers should construct the
 native packs directly instead of packing them again.
 
+#### W4A8 training on Blackwell
+
+##### PyTorch training
+
+`cudnn.MoeEpW4A8` wraps the existing MegaMoE training kernels in a
+`torch.nn.Module`. Configure contiguous expert storage and
+`operand_format=MoeFormat.MXFP4_MXFP8`. The example assumes initialized
+NCCL and one process per GPU. Every rank must use the same collective order.
+
+```python
+import torch
+import torch.distributed as dist
+import cudnn
+
+model = cudnn.MoeEpModelConfig(num_experts=256, hidden_size=7168, intermediate_size=2048, top_k=8)
+with cudnn.MoeEpW4A8.from_model(
+    model, max_tokens_per_rank=4096, ep_group=dist.group.WORLD, device="cuda"
+) as experts:
+    # Load the local shard before the first forward if resuming.
+    experts.prepare()
+    optimizer = torch.optim.SGD(experts.parameters(), lr=0.00005)
+    for microbatches in steps:
+        optimizer.zero_grad(set_to_none=True)
+        with experts.accumulate_gradients():
+            for x, ids, probabilities, dy in microbatches:
+                experts(x, ids, probabilities).backward(dy)
+        optimizer.step()
+```
+
+`from_model` selects BF16 masters by default, interleaved FC1 storage,
+BF16 combine, async ID checks and a phase-interleaved forward. It uses
+`rank_dedup` DGrad if the actual padded pool can cover every route and
+the route metadata fits. Otherwise it uses rolling DGrad. Above I = 3840
+the ready mask requires baseline DGrad. The explicit `MoeEpW4A8(config, device=..., dtype=...)` constructor
+keeps the supplied validation and layout. Windowing uses rolling DGrad when the physical pool is too small for rank deduplication.
+
+- `capacity_factor=None` supports every route from every rank. A finite factor of at least 1 requests a guarantee of
+  `ceil(factor * max_tokens_per_rank * top_k)` incoming routes per rank,
+  capped at the full topology. Rounding for 128-row expert padding may
+  increase that guarantee. Check `experts.receive_capacity` for the effective
+  limit and `experts.physical_recv_pool_rows` for allocated rows. Use the same
+  factor on every rank. Choose a bound only if the router can meet it. A real
+  [overflow](#overflow) is fatal with this preset.
+- Pass contiguous BF16 or FP32 `x`, int32 expert IDs and FP32 routing
+  probabilities. The adapter produces an owned BF16 output. It copies
+  activation and routing gradients out of shared symmetric buffers and
+  materializes noncontiguous upstream gradients as needed. Gradients reach
+  the master weights directly through the MXFP8 WGrad path. Double backward
+  is unsupported.
+- The first eager call prepares collectively if needed. A pair of native
+  weights stays allocated until `close()`. By default PyTorch version counters,
+  storage addresses and parameter identity detect optimizer updates and
+  checkpoint loads. Call `invalidate_weights()` after external writes that
+  bypass those counters. `refresh_weights()` regenerates both orientations
+  immediately. `is_first_microbatch=True` forces refresh, and `False` checks
+  for valid cached weights before reuse. Use the same policy on every rank.
+- Multiple pending forwards may share one unchanged cache. They each own
+  the saved activations and routing metadata. Finish their backwards before
+  refreshing or updating weights. Serialize on one stream, keep the same
+  device after preparation, and close collectively after completing all work.
+
+##### Scaling the EP group
+
+Pass any compatible EP process group to `from_model`. Group-relative ranks
+determine the local expert shard, peer table and routing. A subgroup can use
+non-contiguous global ranks. The group size must divide the
+global expert count evenly. The kernel specializes for group size and shape and receives the
+rank and peer addresses at launch. Rebuild the config and prepare a new
+instance for a different group. Reshard weights and optimizer state when
+changing the partition.
+
+The current transport requires one peer-addressable NVLink domain. On a
+multi-host NVLink fabric, configure NVSHMEM and peer mappings across the
+whole group. Separate NVLink islands connected only by a network require a
+different transport. A missing peer mapping on one rank fails preparation
+across the group before the first device barrier.
+
+To validate the live group, launch the distributed W4A8 tests from
+`test/python` on every node. Use one process per GPU and a common
+rendezvous address. The product of node count and processes per node
+is the EP size. Set the node rank separately on each host.
+
+```bash
+python -m torch.distributed.run --nnodes="$NNODES" --node-rank="$NODE_RANK" \
+    --nproc-per-node="$GPUS_PER_NODE" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+    -m pytest -q -s -m L1 moe_ep/test_moe_ep_multinode.py -k w4a8
+```
+
+The all-peer test sends a distinct 32-token block to each expert owner
+and checks outputs and gradients against an independent NCCL exchange
+with local expert execution. Confirm that the tests ran on every rank.
+A skipped test or a successful kernel compilation cannot verify peer access.
+
+For lower-level execution or an exact row budget, use the same selector
+without allocating parameters. The following reads the planned sizes before
+allocating device buffers.
+
+```python
+config = cudnn.MoeEpConfig.for_w4a8_training(
+    model, ep_group=ep_group, max_tokens_per_rank=4096, capacity_factor=2.0
+)
+with cudnn.MoeEp(config) as plan:
+    print(plan.experts_per_rank, plan.training_route_capacity, plan.physical_recv_pool_rows)
+```
+
+Choose either `capacity_factor` or `physical_recv_pool_rows`. The latter
+accepts a positive multiple of 128. The table gives illustrative sizes for
+256 experts, top-8 routing and 4,096 tokens per rank.
+
+| EP ranks | Experts per rank | Full rows | Factor 2 rows | Guaranteed routes at factor 2 |
+|---:|---:|---:|---:|---:|
+| 8 | 32 | 266,112 | 69,504 | 65,567 |
+| 16 | 16 | 526,208 | 67,456 | 65,551 |
+| 32 | 8 | 1,049,472 | 66,432 | 65,543 |
+| 64 | 4 | 2,097,536 | 65,920 | 65,539 |
+
+Full capacity scales with the global token count and can exceed available
+memory. A bounded pool saves memory when the router can guarantee its limit.
+The table describes storage geometry. Test every deployment on its target
+fabric before relying on its throughput or available memory.
+
+##### SwiGLU precision
+
+`swiglu_io_precision="fp32"` preserves the fused W4A8 behavior. Forward
+uses FP32 FC1 accumulators and quantizes weighted SwiGLU directly to
+MXFP8. Backward reads saved BF16 preactivations and uses the unrounded
+FC2 input gradient. For compatibility with BF16 module boundaries, set
+`swiglu_io_precision="bf16"` on the W4A8 factory or data-path config.
+Both kernels round SwiGLU inputs and outputs in registers, including
+the recomputed WGrad operand and the two dGLU gradient orientations.
+SwiGLU arithmetic and the routing score remain FP32. The option changes
+numerics, uses separate compile keys, and must agree across EP ranks.
+Record the same setting in the model config when resuming training.
+
+##### Gradient ownership
+
+Omit the accumulation scope for ordinary PyTorch autograd, parameter hooks,
+DDP reducers or `torch.autograd.grad`. The optional scope requires two trainable
+masters and interleaved FC1. The first backward overwrites both buffers and
+later backwards add to them directly in WGrad. Enclose the forwards and
+backwards of one optimizer step in the same scope. On normal exit with at
+least one backward, the module assigns the buffers to the parameters’ `.grad`.
+The input and probability gradients always use ordinary autograd. The scope
+bypasses the usual weight gradient return path. A fused BF16 accumulation
+can round differently from adding two BF16 tensors after GEMM.
+
+For framework-owned buffers, pass `out=(g1, g2)` in the same orientation as
+the masters. Both must be disjoint, contiguous, detached, 16-byte aligned
+and on the same device as the masters, both BF16 or both FP32. The framework
+owns zeroing, reduction and consumption. Explicit outputs are never assigned
+to `.grad`. Use `accumulate=True` to start from initialized values. Discard
+partial results if an exception interrupts the scope.
+
+For ordinary parameter hooks with several microbatches, group the calls
+into one autograd operation. Backpropagate the tuple together. Each rank
+must use the same order and number of batches. This keeps all input
+records live until backward, but returns a single pair of weight gradients.
+
+```python
+optimizer.zero_grad(set_to_none=True)
+outputs = experts.forward_microbatches([(x0, ids0, p0), (x1, ids1, p1)])
+torch.autograd.backward(outputs, (dy0, dy1))
+optimizer.step()
+```
+
+For direct accumulation across replicas of **the same expert shard**,
+construct a reducer collectively before the first training step. It
+checks the partition, model, layout, master dtype and averaging policy.
+Use the data-parallel replica group for this EP rank. All participants
+must enter a nonempty step together and agree on the buffer dtype.
+
+```python
+reduce_grads = experts.make_replica_reducer(replica_group)  # mean, or average=False for sum
+for batches in steps:
+    optimizer.zero_grad(set_to_none=True)
+    with experts.accumulate_gradients(reducer=reduce_grads):
+        for x, ids, p, dy in batches:
+            experts(x, ids, p).backward(dy)
+    optimizer.step()
+```
+
+A custom `reducer(buffers)` may operate on framework-owned `out` as well.
+It runs once on successful nonempty exit, in place on the bound stream,
+before any gradients are published. Avoid a second DDP reduction. During
+graph capture the Python callback runs at capture time. Its recorded
+collectives run on replay. Warm the same collective sequence first.
+
+##### Checkpoints
+
+The version 2 PyTorch state dictionary contains two local expert parameters,
+`fc1_weight` of shape `(E_local, 2I, H)` in gate-then-up order and
+`fc2_weight` of shape `(E_local, H, I)`. Both follow PyTorch linear orientation.
+Loading converts FC1 to the configured master order and invalidates cached
+weights. Keep the state dictionary metadata with `torch.save` and
+`torch.load(..., weights_only=True)`. Layout conversion can temporarily
+allocate one FC1 tensor. The EP partition is unchanged.
+
+Version 1 saved the in-memory order. A plain tensor dictionary also lacks
+layout metadata. Because the shapes coincide, loading either requires
+declaring the source order, even with `strict=False`. For stripped v2 data
+use `GATE_THEN_UP`. For a nested layer pass its full prefix including the
+trailing dot and upgrade each layer before loading the parent.
+
+```python
+layout = cudnn.MoeEpFc1WeightLayout
+state = cudnn.MoeEpW4A8.upgrade_legacy_state_dict(
+    state, fc1_layout=layout.GATE_UP_INTERLEAVED_32, prefix="blocks.0.experts."
+)
+model.load_state_dict(state)
+```
+
+For optimizer resume across FC1 layouts or EP sizes, save one versioned
+training shard per source EP rank at a step boundary. Use one replica per
+shard. Restore into a fresh layer with the target group and an optimizer
+of the same type. Keep the optimizer hyperparameters, scheduler, RNG state
+and other layers in the surrounding training checkpoint.
+
+```python
+shard = experts.training_state_dict(optimizer)
+torch.save(shard, directory / f"experts-{shard['ep_rank']}.pt")
+
+# At restore, source_ep is the checkpoint partition size.
+shards = (torch.load(directory / f"experts-{r}.pt", map_location="cpu", weights_only=True)
+          for r in range(source_ep))
+new_experts.load_training_state_dict(new_optimizer, shards)
+```
+
+The snapshot copies both masters and their dense optimizer slots to CPU
+in canonical order. Scalar counters must agree across overlapping shards.
+The loader also accepts a single shard or just the source ranks covering
+the target's contiguous global expert range. It validates coverage and
+stages the local slice before publishing it, preserving parameter objects,
+clearing stale gradients and invalidating native weights. Restore before
+capturing graphs, since optimizer state addresses may change.
+
+When using plain PyTorch optimizer checkpoints, record the original in-memory layout
+alongside optimizer state. When changing it, convert every same-shaped FC1
+slot, such as an Adam moment, with
+`experts.convert_fc1_layout(slot, source=old_layout, target=experts.config.data_path.fc1_weight_layout)`.
+Leave scalar counters and FC2 state unchanged. Sharded or flattened slots
+require the owning framework to reconstruct the FC1 shape first.
+
+##### CUDA Graph lifecycle
+
+The module binds the CUDA device and stream at preparation. Warm the entire
+step including each WGrad variant on a non-default stream. Keep the callable,
+static inputs and optimizer state alive at fixed addresses on each rank.
+A graph captures one refresh on the first implicit call and reuses weights
+for unchanged microbatches. Capturing a step records it without executing it.
+Replay executes the recorded device work and returns the same output objects.
+Clone any result that must survive the next replay.
+
+```python
+# Enter this stream before the first prepare() or forward.
+stream = torch.cuda.Stream()
+stream.wait_stream(torch.cuda.current_stream())
+with torch.cuda.stream(stream), cudnn.MoeEpW4A8.from_model(
+    model, max_tokens_per_rank=4096, ep_group=dist.group.WORLD, device="cuda"
+) as experts:
+    experts.prepare()
+    step()  # eager warmup, including any optimizer update
+    replay = experts.capture_step(step)
+    for batch in batches:
+        copy_into_static_inputs(batch)
+        result = replay()
+    del replay
+```
+
+`step` must accept no arguments and perform all work needed on each replay
+using graph-compatible operations. Python assignments such as attaching
+`.grad` occur once during capture. Include the optimizer update in the
+graph or explicitly consume the returned gradient buffers. The helper checks
+master storage identity and invalidates the eager cache after capture and
+on replay. Finish pending backwards first. Raw `torch.cuda.graph` users
+must manage replay ordering and invalidate cached weights after any updates
+that bypass version counters. Destroy graphs before releasing their resources.
+`close()` waits for the bound stream and closes the runtime collectively.
+Repeated close calls are safe. A closed module cannot be prepared again.
+
+##### Native weight and saved-state APIs
+
+For explicit buffer ownership, configure `MoeEp` with the native
+`GATE_UP_INTERLEAVED_32` layout. Both H and I must be multiples of 128.
+`quantize_weights` consumes contiguous, 16-byte aligned CUDA masters in
+the shapes above and accepts a separate `fc1_layout` for the input order
+(default `GATE_THEN_UP`). It quantizes both axes independently from the
+original 32-by-32 tile. Warm it once per device, dtype and layout. The
+explicit `out` form preserves every destination address across refreshes.
+
+```python
+weights = op.quantize_weights(w1, w2)
+y = op.training_forward(x, ids, probabilities, weights=weights.forward, out=fwd)
+state = fwd.saved_state()
+dx, dp, operands = op.training_backward(dy, ids, probabilities, weights=weights.backward,
+                                        saved_state=state, out=bwd)
+op.training_wgrad(operands, out=dw, accumulate=False)
+# After the optimizer has updated w1 and w2
+op.quantize_weights(w1, w2, out=weights)
+```
+
+`MoeEpTrainingSavedState` borrows five tensors from `fwd`. Keep their storage
+intact through WGrad. The original individual keyword arguments to backward
+remain supported and cannot be mixed with `saved_state`. Final symmetric
+results still have the lifetimes described below.
+
+For a training comparison with identical starting shards, weight refresh,
+dispatch, combine, autograd and SGD, use
+[`bench_w4a8_megamoe_vs_te.py`](../../benchmark/bench_w4a8_megamoe_vs_te.py).
+The torchrun world is the EP group. Use separate launches for `--backend compare`,
+`--backend mega` and `--backend te`. Memory sampling uses each rank's local
+CUDA device and takes the maximum over the group. The default FC1 order
+is interleaved in memory. `--standard` selects gate-then-up. Numerical checks
+convert dW1 to gate-then-up. For a known load bound use `--capacity-factor`
+or `--recv-rows` on the MegaMoE and comparison runs.
+
+For TE NCCL EP with BF16 payloads, pass `--swiglu-io-precision bf16
+--combine-reduction rank_bf16` to MegaMoE and comparison launches.
+Use `--compact --wgrad-ring-slots 2` to benchmark overlapping windows.
+Select `--symmetric-backend torch` on supported direct peer groups. For the memory-saving module path add `--recompute-fc1` to the MegaMoE
+and comparison runs. `--route-window-size` and `--fc1-ring-slots` use the
+same units as the Python options. Select the same `--te-routing` in the
+TE and comparison commands. `torch` uses a stable sort, `te` uses TE
+permutation and unpermutation with PyTorch all-to-all, and `nccl-ep`
+uses TE dispatch and combine in a build with NCCL EP enabled. All three
+use the same quantization recipe and grouped linears. NCCL EP normally
+transfers BF16. To isolate rounding of rank-local partial sums, set
+`--te-ep-payload fp32` on TE and comparison launches with `--te-routing nccl-ep`.
+This diagnostic uses wider transport buffers and casts back to BF16 at
+the grouped MLP. Report it separately from the BF16 baseline. `--skew 0.5`
+directs half the tokens to rank zero. Use `--microbatches 4 --grouped`
+to measure a joint backward and `--layers 2` to time or compare two distinct layers.
+For one ordinary microbatch use `--profile-phases` in a separate launch.
+CUDA events split forward including weight refresh, backward and SGD.
+The profiling pass follows wall timing and is included in device sampling.
+
+##### W4A8 activation memory
+
+Use `memory_policy="balanced"` for automatic lossless windows and FC1
+recomputation, `"compact"` to also bound DGrad and recycle WGrad storage,
+`"pipelined"` for compact storage with two WGrad slots, or `"full"` for full saves. Omitting the policy preserves the existing defaults. For explicit control, pass a frozen policy instead
+of the individual factory options. With a fixed receive cap, set
+`route_window_size=0` to acknowledge the bound when recomputing.
+
+```python
+# Equivalent to memory_policy="compact"
+policy = cudnn.MoeEpW4A8MemoryPolicy(
+    recompute_fc1=True, fc1_ring_slots=None, dgrad_ring_slots=None, recycle_wgrad=True
+)
+with cudnn.MoeEpW4A8.from_model(
+    model, max_tokens_per_rank=4096, ep_group=ep_group, device="meta",
+    memory_policy=policy,
+) as probe:
+    plan = probe.memory_plan(device=device)
+    print(plan.route_window_size, plan.physical_recv_pool_rows, plan.max_windows)
+    print(plan.overflow_policy, plan.fc1_ring_slots, plan.dgrad_optimization)
+    print(plan.resident_bytes, plan.saved_per_forward_bytes, plan.gradient_bytes)
+    print(plan.dgrad_ring_slots, plan.recycled_wgrad_bytes)
+    print(plan.workspace_bytes, plan.shared_resident_bytes(layers=2))
+    print(dict(plan.buffers))
+```
+
+Planning uses the target CUDA device and the backend's actual layouts
+before allocating the training workspace. Resident bytes cover masters,
+both packed orientations, reusable scratch and replay storage. Add saved
+bytes per outstanding forward and one gradient pair at master precision.
+Account separately for caller inputs retained by autograd, outputs, dX,
+routing gradients, optimizer slots, graph pools, allocator rounding and
+transport heaps. The estimate describes tensor storage. Measure device
+peak on the deployment fabric.
+
+For a BF16 NCCL EP comparison on a directly connected group, use
+
+```python
+experts = cudnn.MoeEpW4A8.from_model(
+    model, max_tokens_per_rank=4096, ep_group=ep_group, device=device,
+    memory_policy="pipelined", swiglu_io_precision="bf16",
+    combine_reduction="rank_bf16", symmetric_backend="torch",
+)
+```
+
+The default `combine_reduction="flat"` accumulates all choices in FP32.
+With `"rank_bf16"`, each source groups its terms by expert owner, sums
+each group in FP32 and rounds it once to BF16 before the final FP32 sum
+and BF16 store. This models the BF16 wire boundary for both output and
+input gradient, even when choices from a rank are nonadjacent. It requires
+W4A8 with BF16 combine. Rounding can propagate through later layers.
+
+The default `symmetric_backend="nvshmem"` uses the process runtime.
+`"torch"` uses PyTorch CUDA symmetric memory for the same slab and peer
+addresses. It skips NVSHMEM initialization for this layer. It requires
+`torch.distributed._symmetric_memory` with CUDA `empty`, `rendezvous`
+and direct mappings to **every** EP peer. Verify group support on the
+deployment fabric. It never changes the process backend or frees a heap
+owned by another application component. All ranks must select the same
+provider. Plan bytes exclude provider overhead. For NVSHMEM, benchmark
+allocator granularity, team count and reduction scratch at process launch.
+Size those settings for all users of the runtime.
+
+The following individual options select the balanced policy.
+
+```python
+experts = cudnn.MoeEpW4A8.from_model(
+    model, max_tokens_per_rank=4096, ep_group=ep_group, device=device,
+    recompute_fc1=True, route_window_size=None, fc1_ring_slots=None,
+)
+```
+
+The factory derives allocation sizes from the EP group, expert partition,
+fan-out and maximum local tokens. Changing the group requires a new plan
+and repartitioned weights. Use the same settings on every rank.
+
+- **FC1 ring.** `fc1_ring_slots=None` in the W4A8 factory selects a bounded
+  post-SwiGLU data and scale pool when it saves space. The phase-interleaved
+  schedule bounds how far FC1 can advance while preserving deferred consumer
+  admission. A slot holds a cluster token tile. The producer waits until all
+  FC2 readers of the previous block have retired. A positive setting is a floor
+  subject to the safe scheduler minimum. Zero selects the unbounded pool.
+  `MoeEpDataPathConfig.fc1_ring_slots` defaults to `None` (automatic for W4A8
+  and NVFP4; disabled/`0` for ordinary MXFP8; pass `0` explicitly to disable
+  the W4A8 ring).
+  The ring shrinks forward scratch. Backward can still determine peak
+  allocation because the two phases share scratch.
+- **DGrad ring.** On Blackwell, `dgrad_ring_slots=None` uses a bounded
+  pool for the rowwise MXFP8 intermediate and its scales when rolling
+  DGrad can reduce storage. Each dFC2 producer waits for the preceding
+  generation's dFC1 readers before reusing its slot. A positive floor
+  requires rolling DGrad and respects the scheduler minimum. Zero disables
+  the ring. The plan reports zero if the full pool is smaller or equal.
+- **WGrad reuse.** `recycle_wgrad=True` requires FC1 recomputation.
+  One slot holds a route window. After dGLU consumes the BF16 preactivation,
+  the column quantizer writes the FC2 output gradient and scales into that
+  space. Column data, scales and expert offsets stay private to the slot
+  until both grouped WGrads retire.
+- **WGrad pipeline.** `wgrad_ring_slots=1` serializes WGrad and the next
+  producer. Positive depths above one require recomputation and windows.
+  The plan caps depth at the maximum number of windows. The device plans
+  a group of successors and forks the next FC1 replay and DGrad from the
+  current WGrad. A single ordered consumer updates the gradient pair.
+  Concurrent WGrad uses persistent tile claims and half the resident
+  cluster budget. Concurrent replay and DGrad also halve their resident
+  cluster counts when router residency and workspace layouts permit.
+  The first producer and final WGrad use full grids. Wrapping a slot
+  waits for its last reader. A partial group drains only
+  the valid windows. Actual overlap depends on kernel occupancy. Each extra
+  slot costs `plan.wgrad_slot_bytes` plus a small GPU schedule. Lowering
+  the route budget reduces per-slot storage and can require extra passes.
+  Prefer `"compact"` if most steps fit one window.
+- **Checkpointing.** `recompute_fc1=True` retains the source activation,
+  IDs, probabilities and a small load table when using windows. The first
+  forward skips the preactivation and column-quantized WGrad saves.
+  Backward redispatches the inputs and runs only FC1 to regenerate those
+  tensors in reusable storage. It then runs dGLU and both grouped WGrads.
+  The additional dispatch and GEMM cost time. The default is full save.
+- **Lossless windows.** With checkpointing and no explicit receive cap,
+  `route_window_size=None` targets 1.25 times the mean route count at
+  maximum input length, with room for at least one whole token from each
+  source. A positive value sets a per-receiver budget in routes before
+  padding. It must be at least `ep_size * top_k`. Zero selects one pass.
+  Expert padding can increase the actual per-pass limit. Inspect
+  `route_window_size`, `physical_recv_pool_rows` and `receive_capacity`
+  on the module for the effective per-pass limit, storage rows and total
+  guaranteed capacity, respectively. A fixed receive cap disables automatic
+  windowing and retains its overflow policy.
+
+One EP all-reduce of counts produces the same schedule on every GPU.
+Each window contains whole source tokens with all of their routes.
+A CUDA Graph conditional loop handles additional windows without reading
+route counts on the host. Forward and backward reuse the same partition.
+The first WGrad respects the caller's accumulation mode and later windows
+add to its destinations. Splitting the reduction can change rounding,
+especially for BF16 gradients. A heavily skewed router takes more passes.
+Use NCCL and a CUDA runtime supporting conditional graph nodes. Warm the
+layer and each requested gradient dtype before capturing a step.
+
+##### Sharing training workspace across layers
+
+Prepare unprepared layers together on every EP rank after placing weights
+on the target device. Each layer keeps its own master weights, quantization
+cache, gradient destinations, saved forward state and captured weight pointers.
+The layers reuse one set of temporary buffers and communication resources.
+
+```python
+layers = [
+    cudnn.MoeEpW4A8.from_model(
+        model, max_tokens_per_rank=4096, ep_group=ep_group, device=device,
+        memory_policy="compact", swiglu_io_precision="bf16",
+    )
+    for _ in range(2)
+]
+try:
+    # Initialize or restore the weights before the first forward.
+    cudnn.MoeEpW4A8.prepare_shared(layers)
+    y = x
+    for layer in layers:
+        y = layer(y, ids, probabilities)
+    y.backward(grad_output)
+finally:
+    for layer in reversed(layers):
+        layer.close()
+```
+
+Use matching configurations, group, dtype, device and memory policy.
+Run the same sequence on all ranks and serialize work on the preparation
+stream. Independent streams or overlapping executions need separate
+workspaces. Finish backward before closing a layer. Closing any member
+invalidates replays captured for that group. The last close releases the
+workspace. For a stack, add per-layer gradients and outstanding forward
+saves to `plan.shared_resident_bytes(layers=depth)`. Benchmark this path
+with `--backend mega --layers 2 --compact --share-workspace`.
+
+##### Already quantized inputs
+
+Set `operand_format=MoeFormat.MXFP4_MXFP8` in `MoeEpDataPathConfig`. The
+activations and gradients use MXFP8 E4M3. For each matrix, pass an axis-1
+`BlockScaledTensor` in `MoeFormat.MXFP4` with two E2M1 values per byte and one
+E8M0 scale per 32 logical values. Quantize the transposed weights separately.
+Packing preserves the input codes and rearranges their scales.
+
+| Matrix | Logical source per expert | Contiguous native uint8 payload per expert | Native scale elements per expert |
+|---|---|---|---|
+| Forward FC1 | `(H, 2I)` | `(2I, H/2)` | `B(2I, H/32)` |
+| Forward FC2 | `(I, H)` | `(H, I/2)` | `B(H, I/32)` |
+| Backward W2 transpose | `(H, I)` | `(I, H/2)` | `B(I, H/32)` |
+| Backward W1 transpose | `(2I, H)` | `(H, I)` | `B(H, 2I/32)` |
+
+Gate and up alternate in strips of 32 logical values. Warm both packers
+before capture to use the fused CUDA payload and scale kernel. Its three
+layouts reuse compiled code across expert counts and matrix sizes. A cold
+capture, a misaligned source, or a partial 128-by-128 byte tile uses PyTorch
+copies. When weights are unchanged, reuse the native packs across steps.
+
+For a training benchmark with WGrad, see
+[`bench_w4a8_megamoe_training.py`](../../benchmark/bench_w4a8_megamoe_training.py).
+Use `--repack` to include layout conversion from pre-quantized weights.
+
 #### Discrete expert allocations
 
 Training also accepts weights whose experts live in independent allocations.
@@ -766,8 +1310,13 @@ native_fw = MoeEpNativeDiscreteForwardWeights(
 ```
 
 For E5M2, pass `operand_format=MoeFormat.MXFP8_E5M2` on each
-`MoeEpNativeDiscreteWeight`. The pointer tables themselves contain only
-addresses. The default format for discrete weights is E4M3.
+`MoeEpNativeDiscreteWeight`. For Blackwell W4A8, pass
+`operand_format=MoeFormat.MXFP4_MXFP8` with the W4A8 layout IDs
+(`FORWARD_FC1_W4A8_GATE_UP_INTERLEAVED_32_V1`, `FORWARD_FC2_W4A8_K_MAJOR_V1`,
+`BACKWARD_W2_W4A8_DGRAD_NK_ROW_MAJOR_V1`, and
+`BACKWARD_W1_W4A8_DGRAD_GATE_UP_INTERLEAVED_32_NK_ROW_MAJOR_V1`). The pointer
+tables themselves contain only addresses. The default format for discrete
+weights is E4M3.
 
 Build the backward bundle analogously with
 `MoeEpNativeDiscreteBackwardWeights` and the discrete-only
@@ -892,7 +1441,7 @@ output bundle.
 corresponding buffers from `training_symmetric_buffers()`; the backward
 kernel writes them directly. `grad_activation` is BF16 and `dprob` is FP32.
 
-All six backward WGrad fields are required. `operands` is always a
+For deferred `training_backward`, all six backward WGrad fields are required. `operands` is always a
 `MoeEpTrainingWgradOperands` containing non-owning views of the exact caller
 buffers. The WGrad result is a fixed-capacity operand bundle, not dense
 optimizer-ready weight gradients. Here `K_pool` is the fixed routed-token pool
@@ -923,6 +1472,31 @@ defined. For local expert `e`, let `begin` be zero when `e == 0` and
 `MoeEp.training_wgrad` (below) and the grouped WGrad API both derive each
 expert's K extent from adjacent `expert_offsets`, so both consume these
 operands directly.
+
+### W4A8 inline WGrad
+
+Prepare contiguous W4A8 with `op.prepare_training(device=device, enable_inline_wgrad=True)`.
+This reserves one reusable set of six backward operands in the plan. The
+PyTorch module uses this path automatically. At the low level, keep the
+forward state live and pass only the two symmetric destinations.
+
+```python
+sym = op.training_symmetric_buffers()
+out = cudnn.MoeEpTrainingBackwardOutputs(grad_activation=sym["grad_activation"], dprob=sym["dprob"])
+dx, dp = op.training_backward_with_wgrad(
+    dy, ids, probabilities, weights=weights.backward,
+    fc1_preact=fwd.fc1_preact, fc1_a=fwd.fc1_a, fc1_sfa=fwd.fc1_sfa,
+    valid_route_counts=fwd.valid_route_counts, expert_offsets=fwd.expert_offsets,
+    out=out, wgrad_out=dw, accumulate=False,
+)
+```
+
+The dGLU kernel writes directly into grouped WGrad inputs. The two
+existing grouped kernels consume them on the same stream before reuse.
+Dense BF16 and FP32 gradient destinations support both layouts described
+below. Use `accumulate=True` for initialized gradients. Deferred execution
+remains available with caller-owned operands. The Rubin combine mode is
+a separate preparation option.
 
 ### Rubin fused backward and WGrad
 
@@ -998,10 +1572,9 @@ op.training_wgrad(
 ```
 
 `training_wgrad` computes `dW1[e] = fc1_a[e]^T @ fc1_b[e]` and
-`dW2[e] = fc2_a[e]^T @ fc2_b[e]` for every local expert with the Rubin MXFP8
-WGrad kernel, one launch per GEMM on the current stream. It reads the
-`operands` returned by `training_backward` in place: no operand is copied,
-transposed, re-padded, or rescaled, and no other kernel runs.
+`dW2[e] = fc2_a[e]^T @ fc2_b[e]` for every local expert on the current stream.
+Blackwell uses the grouped WGrad API and Rubin uses its MXFP8 WGrad kernel.
+Both read the operands returned by `training_backward` in place.
 
 - `operands` must be the caller-owned buffers in the exact shapes, strides,
   dtypes, and alignments that `prepare_training()` returned; any other layout
@@ -1029,13 +1602,12 @@ transposed, re-padded, or rescaled, and no other kernel runs.
   operands, are bitwise reproducible across replays, and an expert's bytes do
   not depend on the other experts' routes.
 
-The kernel issues Rubin TMA descriptor overrides with a residue tensor. Every
+The Rubin kernel issues TMA descriptor overrides with a residue tensor. Every
 supported CUTLASS DSL, public `nvidia-cutlass-dsl` 4.8.0 and later, provides
 them. If an installed DSL lacks them, `prepare_training()` still succeeds for
 forward and backward, and `training_wgrad` raises `RuntimeError` naming the
 missing capability; the grouped WGrad API remains available as the consumer
-of `operands`. Blackwell has no vendored WGrad kernel, so
-`training_wgrad` raises `RuntimeError` there in the same way.
+of `operands`.
 
 The K tile equals the 128-row token padding, so no expert's reduction reads
 past its segment, and every M and N tile is complete, so no TMA box is
@@ -1043,23 +1615,27 @@ clipped.
 
 ### MXFP8 training ownership and lifetime
 
-- The caller owns all native weights, saved forward state, WGrad operands, and
-  optional pack staging.
+- In the low-level API, the caller owns native weights, saved forward state,
+  deferred WGrad operands and optional pack staging. Inline WGrad uses
+  plan-owned backward operands.
 - cuDNN borrows caller-allocated tensors for one call and does not cache their
   Python objects or pointers. Buffers from `training_symmetric_buffers` stay
   cuDNN-owned for the `MoeEp` instance's lifetime.
-- The caller must provide `fc1_preact` to forward and keep it live through the
-  matching backward; cuDNN has no private preactivation fallback or workspace
-  alias.
+- The low-level caller provides `fc1_preact` to forward and keeps it live
+  through the matching backward. The checkpointing module builds its
+  preactivation internally during backward.
 - Forward WGrad outputs, segment metadata, and backward WGrad outputs remain
   live until their WGrad consumer (`training_wgrad` or the grouped WGrad API)
   completes. `training_wgrad` destinations are caller-owned.
-- cuDNN owns one set of local and NVSHMEM symmetric instance storage; only the documented
+- cuDNN owns one set of local and symmetric instance storage; only the documented
   input and final-output views are exposed to the caller.
+- W4A8 forward and backward reuse one local scratch allocation. Each phase
+  keeps its own counters. Saved activations, gradients and peer-visible
+  buffers have separate storage.
 - One `MoeEp` instance does not support overlapping GPU work. Prepare, warmup,
   eager calls, graph capture, and graph replay for that instance must use one
   CUDA stream and execute sequentially.
-- The implementation does not bind or validate the stream. Python locking
+- The low-level `MoeEp` implementation does not bind or validate the stream. Python locking
   serializes host submission only, and graph replay bypasses Python; violating
   this contract may silently corrupt shared state or deadlock.
 - Stable addresses do not imply result retention. A later call may overwrite
@@ -1255,7 +1831,7 @@ The local token count `T` is fixed by the input shapes used during capture.
 Every replay of that graph must use the same `T`, shapes, and addresses.
 Tensor contents, routing, `valid_route_counts`, and `expert_offsets` may
 change at those fixed addresses on each replay, but all routing IDs must stay
-valid and dense because replay performs no value check. Eager invocations may
+valid and dense. Only `validation_mode="async"` checks IDs at replay. Eager invocations may
 use a different `T` and replace addresses between calls, subject to the
 configured capacity.
 
@@ -1271,15 +1847,20 @@ for the supported calls, dimensions and top-k placement.
 - NVIDIA Rubin SM107 GPUs (compute capability 10.7): inference and training,
   including `training_wgrad`, backward standalone combine, and backward rank
   deduplication with `"baseline"` and `"rolling"`.
-- For MXFP8, Blackwell SM100 supports ordinary training. Set
-  `batch_invariant=True` for MXFP8 inference on SM100 and for both MXFP8
-  inference and training on SM103.
+- For MXFP8, Blackwell SM100 and SM103 support ordinary training. Set
+  `batch_invariant=True` for MXFP8 inference on SM100 and SM103.
   Both targets use the Blackwell training kernels. Backward requires
-  epilogue combine and defaults to no rank deduplication. Enabling rank
-  deduplication on Blackwell requires the DS3 preset on SM100 with the
-  qualified EP4 workload, MXFP8 combine and `batch_invariant=False`.
-  Unsupported backward transport modes raise `NotImplementedError`.
-  Neither target has a vendored WGrad kernel.
+  epilogue combine and defaults to no rank deduplication; enabling rank
+  deduplication on Blackwell uses the `"rank_dedup"` preset (alias
+  `"ds3_ep4_pattern"`), which supports BF16 and MXFP8 combine when
+  `intermediate_size <= 3840` and full receive capacity fits within the
+  22-bit route fields. Unsupported backward transport modes raise
+  `NotImplementedError`. Both targets support `training_wgrad` for MXFP8
+  E4M3 operands via the Blackwell grouped WGrad kernel.
+- For W4A8 (`MoeFormat.MXFP4_MXFP8`), Blackwell SM100 and SM103 support
+  training, including `training_wgrad` and `enable_inline_wgrad`. Backward
+  uses epilogue combine, and rank deduplication in backward requires the
+  `"rank_dedup"` preset.
 - Other compute capabilities raise `NotImplementedError`.
 - `CUTE_DSL_ARCH` must name the device's target (`sm_107a`, `sm_100a` or
   `sm_103a`, with or without the `a` suffix). When it is unset, MoeEp sets
@@ -1300,7 +1881,7 @@ for the supported calls, dimensions and top-k placement.
   routing metadata stores the source token index in 16 bits.
 - An expert-parallel group size no greater than 256. The routing metadata
   stores the source rank in 8 bits.
-- `training_wgrad` is currently available on Rubin. It uses TMA descriptor overrides, which public
+- On Rubin, `training_wgrad` uses TMA descriptor overrides, which public
   `nvidia-cutlass-dsl` 4.8.0 and later provide. On a DSL without them the
   method raises and the rest of training remains available.
 
@@ -1316,8 +1897,9 @@ EP ranks; identical host submission order does not establish device order.
 ## MXFP8 data formats
 
 `output_format` and `combine_format` take a `MoeFormat` enum value.
-`operand_format` selects `MoeFormat.MXFP8` (E4M3) or, with
-`batch_invariant=True`, `MoeFormat.MXFP8_E5M2`. Anywhere this page says a
+`operand_format` defaults to `MoeFormat.MXFP8` (E4M3). Blackwell W4A8
+training uses `MoeFormat.MXFP4_MXFP8`. With `batch_invariant=True`, you
+can also select `MoeFormat.MXFP8_E5M2`. Anywhere this page says a
 tensor may be plain or block-scaled, the accepted Python type is
 `MoeTensor`, which is `Union[torch.Tensor, BlockScaledTensor]`.
 
@@ -1334,7 +1916,8 @@ With an explicit `ep_group`, `autotune_inference(...)` raises a collective
 
 MXFP8 training accepts contiguous BF16/FP32 or MXFP8 block-scaled activation and
 gradient inputs. Execution weights use the configured E4M3 or E5M2
-payload and blocked E8M0 scale layouts. The Rubin `training_wgrad` and
+payload and blocked E8M0 scale layouts, or the packed MXFP4 layouts for
+[W4A8 training](#w4a8-training-on-blackwell). The Rubin `training_wgrad` and
 `training_backward_with_wgrad` operations require E4M3. With E5M2, use
 `training_backward` to produce the gradients and WGrad operands.
 
@@ -1498,7 +2081,7 @@ and must not be returned or consumed.
 EP2+ execution requires:
 
 - an initialized NCCL process group;
-- `nvshmem4py` and usable NVSHMEM libraries;
+- `nvshmem4py` and usable NVSHMEM libraries for the default provider, or direct PyTorch CUDA symmetric mappings for W4A8 training,
 - direct peer access among every pair of participating ranks; and
 - consistent rank ordering, buffer schemas, tuning, instance selection, and launch
   ordering across the group.
@@ -1534,18 +2117,10 @@ fit in 512 rows at block size 128. Counts of 129, 127, 128 and 128 require
 Batch invariance and rank input deduplication still require a pool that can
 hold the worst-case distribution.
 
-For the qualified DS3 workload, the backward kernel requires the exact
-logical route limit
-
-```text
-logical = ep_size * max_tokens_per_rank * top_k
-        = 4 * 4096 * 8
-        = 131072
-```
-
-Per-expert padding expands that limit to a physical receive pool of `131968`
-rows. Therefore public `physical_recv_pool_rows` must be omitted (automatic)
-or set to a 128-row-aligned value of at least `131968`; `131072` is the
-kernel's logical limit and is not a valid public physical-pool spelling for
-DS3. Larger physical pools are accepted as exact ABI capacity. Training
-forward and backward both use logical `L=131072`.
+Rank deduplication requires `L = raw`. The quantized routing record
+stores the token row plus one and the zero-based scale row in separate
+22-bit fields. The required token rows must therefore be below `2**22`
+and scale rows at most `2**22`. The W4A8 preset checks these limits after
+per-expert padding. If they fail it disables deduplication while preserving
+the selected pool size and all routes. An explicitly requested incompatible
+rank-deduplicated profile is rejected.

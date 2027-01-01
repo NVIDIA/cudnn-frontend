@@ -223,13 +223,14 @@ def test_wgrad_operand_validation_names_the_operand():
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
 def test_wgrad_declines_architectures_without_a_wgrad_kernel():
+    from cudnn.moe_ep._megamoe_backend.mxfp8._arch import BLACKWELL_SM100, BLACKWELL_SM103, RUBIN_SM107
     from cudnn.moe_ep._megamoe_backend.mxfp8._wgrad_compile import wgrad_unavailable_reason
 
-    # Decided before any DSL probe, so the reason holds on every installation.
-    reason = wgrad_unavailable_reason((10, 0))
-    assert reason is not None and "not supported on Blackwell SM100" in reason
-    with pytest.raises(NotImplementedError, match="compute capability 10.3"):
-        wgrad_unavailable_reason((10, 3))
+    assert BLACKWELL_SM100.supports_training_wgrad is True
+    assert BLACKWELL_SM103.supports_training_wgrad is True
+    assert RUBIN_SM107.supports_training_wgrad is True
+    with pytest.raises(NotImplementedError, match="compute capability 9.0"):
+        wgrad_unavailable_reason((9, 0))
 
 
 @pytest.mark.L0
@@ -402,7 +403,7 @@ def test_training_abi_fingerprint_covers_the_wgrad_plan():
         name: _build_training_abi_facts(config, forward, backward, requirements, source_tree_digest="source", wgrad=wgrad)
         for name, wgrad in (("none", None), ("planned", _fake_wgrad(128)))
     }
-    assert facts["none"]["schema_version"] == 7
+    assert facts["none"]["schema_version"] == 8
     assert facts["none"]["wgrad_kernel"] is None
     planned = facts["planned"]["wgrad_kernel"]
     assert planned["fc2"]["input_order"] == "tensor2d"

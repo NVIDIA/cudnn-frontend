@@ -286,8 +286,8 @@ def _prepare_case(
     expected_schedule = "phase_interleave" if forward_tuning.scheduling == "phase_interleave" else "grouped"
     from cudnn.moe_ep._megamoe_backend.mxfp8._arch import architecture_for
 
-    # Only a forward kernel with schedule options has schedule_mode; the Blackwell SM100 kernel always runs the grouped schedule.
-    if architecture_for(torch.cuda.get_device_capability(device)).supports_forward_schedule_options:
+    arch = architecture_for(torch.cuda.get_device_capability(device))
+    if arch.supports_forward_schedule_options or arch.supports_forward_phase_interleave:
         forward_schedule = forward.kernel.schedule_mode
     else:
         forward_schedule = "grouped"
