@@ -104,7 +104,7 @@ class SinkGradLaunch:
         sit in the unwritten gaps of a strided output (Rule S5), so that pair compares declared addresses, not spans."""
         from cudnn.sdpa.fwd.prepared import facts_of_roles
 
-        from .prepared import _gradients_overlap, bound_bytes
+        from .prepared import _address_runs, _gradients_overlap, bound_bytes
 
         entries = (*self._gradients, self._dsink)
         if self._indices is None:
@@ -118,6 +118,15 @@ class SinkGradLaunch:
             if scratch_bytes > 0 and ptr < scratch_ptr + scratch_bytes and scratch_ptr < ptr + extent:
                 raise ValueError(f"sdpa_bwd_dsink_pass: caller workspace overlaps {name}")
             if dsink[1] > 0 and _gradients_overlap((ptr, extent, op), dsink):
+                # A fixed-address output's pitch gap may contain the entire finite dSink span,
+                # even when the two stride periods have a smaller GCD. Do not extend this
+                # exception to outputs whose device-resident origins can move their runs.
+                if op.min_span < 0:
+                    block, period = _address_runs(op)
+                    if period:
+                        delta = (dsink[0] - ptr) % period
+                        if block <= delta and delta + dsink[1] <= period:
+                            continue
                 raise ValueError(f"sdpa_bwd_dsink_pass: dsink overlaps {name}")
 
 
