@@ -58,6 +58,8 @@ _LOCK = threading.Lock()
 
 PARAMS_GLOBAL = "FROST_TEMPLATE_PARAMS"
 DIGEST_GLOBAL = "FROST_SOURCE_DIGEST"
+# Template modules are named under this package ("cudnn.frost", or a vendored copy's root).
+_TEMPLATES_PACKAGE = __name__.rpartition(".")[0] + "._templates"
 
 
 def load_template(path: str, params: Hashable, tag: str = "template", extra_key: Hashable = None) -> Any:
@@ -81,7 +83,7 @@ def load_template(path: str, params: Hashable, tag: str = "template", extra_key:
         mod = _MODULES.get(key)
         if mod is not None:
             return mod
-        name = f"cudnn.frost._templates.{tag}_{len(_MODULES)}"
+        name = f"{_TEMPLATES_PACKAGE}.{tag}_{len(_MODULES)}"
         spec = importlib.util.spec_from_file_location(name, path)
         mod = importlib.util.module_from_spec(spec)
         setattr(mod, PARAMS_GLOBAL, params)

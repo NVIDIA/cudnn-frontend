@@ -125,3 +125,48 @@ def test_missing_third_party_module_is_not_blamed_on_the_dsl(dsl_state):
     assert "found 4.6.2" in cudnn._optional_dependency_message("GemmSreluSm100", dsl_failure)
     missing_cutlass = ModuleNotFoundError("No module named 'cutlass.experimental'", name="cutlass.experimental")
     assert "found 4.6.2" in cudnn._optional_dependency_message("GemmSreluSm100", missing_cutlass)
+
+
+_TESTED = ".".join(str(x) for x in buffers.CUTEDSL_TESTED_VERSION)
+
+
+@pytest.mark.parametrize(
+    "version, tested",
+    [
+        (("nvidia-cutlass-dsl", _FLOOR), True),
+        (("nvidia-cutlass-dsl", _TESTED + ".7"), True),
+        (("nvidia-cutlass-dsl", "4.6.2"), False),
+        (("nvidia-cutlass-dsl", "99.0.0"), False),
+        (("nvidia-cutlass-dsl-internal", "0.3.0+2026"), False),
+        (None, False),
+    ],
+    ids=["floor", "newest-tested-patch", "below-floor", "above-tested", "internal", "unknown"],
+)
+def test_tested_range(version, tested):
+    assert buffers.cutedsl_tested(version) is tested
+
+
+def test_require_tested_treats_an_untested_dsl_as_absent(monkeypatch):
+    """A vendoring package's policy: outside the tested range, the FROST gates see no DSL and decline."""
+    import importlib.metadata
+    import importlib.util
+    from cudnn import frost
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: object() if name == "cutlass" else None)
+
+    def version(dist):
+        if dist != "nvidia-cutlass-dsl":
+            raise importlib.metadata.PackageNotFoundError(dist)
+        return "99.0.0"
+
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    monkeypatch.setattr(buffers, "_DSL_STATE", None)
+    assert buffers.cutedsl_state()[0] and frost.cutedsl_runtime_available()
+    try:
+        frost.require_tested_cutedsl()
+        assert buffers.cutedsl_state() == (False, ("nvidia-cutlass-dsl", "99.0.0"))
+        assert not frost.cutedsl_runtime_available()
+    finally:
+        frost.require_tested_cutedsl(False)
+    assert buffers.cutedsl_state()[0]
+    assert frost.cutedsl_tested_range() == (_FLOOR, _TESTED)

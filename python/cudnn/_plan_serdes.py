@@ -73,10 +73,14 @@ def _type_path(t: type) -> str:
     return f"{t.__module__}:{t.__qualname__}"
 
 
+# This package's name: "cudnn", or the root of a vendored copy.
+_PACKAGE = __name__.rpartition(".")[0]
+
+
 def _resolve_type(path: str) -> type:
     module, _, qualname = path.partition(":")
-    if module.split(".")[0] not in ("cudnn", "_compiled_module"):
-        raise ValueError(f"serialized plan names a type outside cudnn: {path!r}")
+    if not (module == _PACKAGE or module.startswith(_PACKAGE + ".") or module.split(".")[0] == "_compiled_module"):
+        raise ValueError(f"serialized plan names a type outside {_PACKAGE}: {path!r}")
     obj: Any = importlib.import_module(module)
     for part in qualname.split("."):
         obj = getattr(obj, part)

@@ -17,7 +17,25 @@ asking costs no DSL import.
 
 import operator
 
-__all__ = ["cutedsl_runtime_available"]
+__all__ = ["cutedsl_runtime_available", "cutedsl_tested_range", "require_tested_cutedsl"]
+
+
+def cutedsl_tested_range():
+    """``(floor, newest)`` CuTe DSL versions this release is tested with, as strings: ``("4.8.0", "4.9")``.
+
+    The floor is the dependency floor; the newest is the (major, minor) in the CI image. A package that vendors this
+    one reads the range from its own copy, so the two cannot drift."""
+    from .buffers import CUTEDSL_MIN_VERSION, CUTEDSL_TESTED_VERSION
+
+    return ".".join(map(str, CUTEDSL_MIN_VERSION)), ".".join(map(str, CUTEDSL_TESTED_VERSION))
+
+
+def require_tested_cutedsl(enabled: bool = True) -> None:
+    """Treat a CuTe DSL outside :func:`cutedsl_tested_range` as absent, so the FROST engines decline and the cuDNN
+    backend engines serve. For packages that vendor this one; a pip install leaves it off."""
+    from .buffers import require_tested_cutedsl as _require
+
+    _require(enabled)
 
 
 def cutedsl_runtime_available(device_cc=None) -> bool:
