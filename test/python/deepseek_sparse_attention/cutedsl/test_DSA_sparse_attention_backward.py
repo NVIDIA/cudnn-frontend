@@ -6361,6 +6361,28 @@ def test_h16_dkv_read_acknowledges_every_tmem_word(dtype, has_lengths, monkeypat
         assert site.dependent and site.loaded_registers == words, site
 
 
+@pytest.mark.L1
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("has_lengths", [False, True])
+def test_h32_dkv_read_acknowledges_every_tmem_word(dtype, has_lengths, monkeypatch, tmp_path):
+    """Even lanes with invalid Top-K rows must consume the T2R fragment before slot reuse."""
+    _require_sm100_family()
+    from cudnn.deepseek_sparse_attention.sparse_attention_backward import _interface_sm100 as interface
+    from warm_stress import release_dependence
+
+    options = interface.compile_options
+    monkeypatch.setattr(interface, "compile_options", lambda **kw: options(f'--keep-ptx --dump-dir="{tmp_path}"', **kw))
+    compiled = interface._compile_nondeterministic_sm100.__wrapped__(
+        torch.cuda.current_device(), torch.cuda.get_device_capability(), "h32_m64", dtype, 576, 512, 32, 513, has_lengths, 64
+    )
+    (bwd,) = (entry for entry in compiled.__ptx__.split(".visible .entry") if entry.lstrip().startswith("kernel_cutlass_bwd_"))
+    (site,) = release_dependence(bwd, named_barrier=10)
+    assert site.dependent and site.loaded_registers == 64, site
+    # Both MMA waits (in-loop reuse and final drain) and the reducer arrival must use unaligned subset barriers.
+    bar10_ops = re.findall(r"^\s*(?:@!?%\w+\s+)?((?:bar|barrier)(?:\.cta)?\.(?:sync|arrive)(?:\.aligned)?)\s+10(?:\s*,[^;]+)?\s*;", bwd, re.M)
+    assert sorted(bar10_ops) == ["barrier.arrive", "barrier.sync", "barrier.sync"], bar10_ops
+
+
 @pytest.mark.L0
 @torch_fork_set_rng(seed=434)
 @pytest.mark.parametrize(
