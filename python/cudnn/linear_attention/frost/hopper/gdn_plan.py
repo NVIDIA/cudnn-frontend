@@ -16,7 +16,7 @@ FROST's: min(items, SMs / 2) CTA pairs walk the items longest first. With
 normalized bf16 copies of q / k into the workspace, and the main kernel reads those.
 When the launch leaves most SMs idle and the sequences are long, the sequences are cut into
 pieces that run in parallel (intra-card context parallelism, FROST's piece chain;
-:meth:`CompiledGdn.run_chain`, :func:`choose_pieces_sm90`): FROST's piece table built on the
+:meth:`CompiledGdn.run_chain`, ``common.piece_chain.choose_pieces``): FROST's piece table built on the
 device, one summary launch, FROST's fp32 state chain, then the main pass. Every kernel launches
 through TVM-FFI with the token, sequence and slot counts (and a state pool's strides) as
 launch values, so it compiles once per head / dtype / mode configuration and a new batch
@@ -33,7 +33,7 @@ import math
 import cudnn
 from cudnn.engines.base import require_stream
 from cudnn.frost import buffers
-from cudnn.frost.device import current_device, multiprocessor_count
+from cudnn.frost.device import current_device
 from cudnn.frost.workspace import WorkspaceLayout, carve_plan
 
 from ...graph_analyzer import analyze
@@ -49,7 +49,14 @@ GB = ("g", "beta")  # read one element at a time through launch-value strides: a
 TMA_PORTS = frozenset({"q", "k", "v", "O", "state_checkpoints", "initial_state", "final_state"})
 
 
-def build_gdn_sm90(graph):
+def build_gdn_sm90(
+    graph,
+    *,
+    multiprocessor_count,
+    compute_capability,
+    level_plan_refusal,
+    output_first_refusal,
+):
     """Import the kernel module and wrap the single node; cute.compile is cached inside the kernel modules per static
     config and runs on first execute, when the real buffers are known."""
     nodes = list(graph.nodes)
@@ -57,7 +64,15 @@ def build_gdn_sm90(graph):
         raise ValueError("build_gdn_sm90: graph does not contain exactly one GDN node")
     from .kernel import gdn_prefill_sm90 as kernel_module
 
-    return CompiledGdn(nodes[0], kernel_module, graph._facts_for(analyze))
+    return CompiledGdn(
+        nodes[0],
+        kernel_module,
+        graph._facts_for(analyze),
+        multiprocessor_count=multiprocessor_count,
+        compute_capability=compute_capability,
+        level_plan_refusal=level_plan_refusal,
+        output_first_refusal=output_first_refusal,
+    )
 
 
 def hopper_la_gate(engine: str, facts, op: str) -> None:
@@ -88,12 +103,10 @@ def hopper_la_gate(engine: str, facts, op: str) -> None:
         raise NotImplementedError(f"{engine}: 'cu_seqlens' must be int32, got {facts.cu_dtype}")
 
 
-def gdn_support_gates_sm90(engine: str, facts) -> None:
+def gdn_support_gates_sm90(engine: str, facts, *, gdn_support_gates) -> None:
     """FROST's GDN gates (``frost/gdn_engine.py``, ``gdn_support_gates``), then what the sm90 kernel does not serve: the
     context buffer and composed summaries / state, rows after each block, 16-bit / fp8 states or fp8 checkpoints, and
     int64 state_indices."""
-    from ..gdn_engine import gdn_support_gates
-
     gdn_support_gates(engine, facts)
     if facts.has_composed_summaries or facts.has_composed_state or facts.output_context or facts.input_context:
         raise NotImplementedError(f"{engine}: on SM90, context-parallel summaries, composed state and the context buffer are not served")
@@ -122,7 +135,7 @@ def gdn_support_gates_sm90(engine: str, facts) -> None:
     # cluster P split are bitwise neutral.
 
 
-def check_support_sm90(engine: str, graph, facts) -> None:
+def check_support_sm90(engine: str, graph, facts, *, gdn_support_gates) -> None:
     """``GdnFrostEngine.check_support`` on SM90: what the sm90 kernel serves (head dim 128, bf16, forward)."""
     hopper_la_gate(engine, facts, "GDN")
     if facts.d_qk != HEAD_DIM:
@@ -142,42 +155,34 @@ def check_support_sm90(engine: str, graph, facts) -> None:
     reason = declared_layout_reason(node, engine, skip=QKV)
     if reason is not None:
         raise NotImplementedError(reason)
-    gdn_support_gates_sm90(engine, facts)
-
-
-# H100 piece floor: a piece must cover this many chunks (FROST's rule asks CHAIN_MIN_UNITS_PER_PIECE = 4); the summary
-# launch and the chain cost a fixed ~0.01-0.02 ms here, so shorter pieces lose (P = 4: 768-token pieces win 1.08x,
-# 512-token pieces lose 0.92x) ...
-MIN_CHUNKS_PER_PIECE = 12
-# ... unless the uncut launch fills at most 1/8 of the SMs: then 512-token pieces pay (2/8 2k 1.11x, 1/4 4k 1.15x)
-MIN_CHUNKS_PER_PIECE_IDLE = 8
-
-
-def choose_pieces_sm90(*, num_seqs: int, heads_out: int, total_tokens: int, num_sm: int, b_t: int) -> int:
-    """Pieces per sequence (0: run uncut): FROST's piece rule (``frost/common/piece_chain.py``, ``choose_pieces``) with a
-    (sequence, head) item on a 2-CTA cluster (half the SMs' slots), at most ``CHAIN_MAX_PIECES``, and the H100 piece floor."""
-    from ..common.piece_chain import CHAIN_MAX_PIECES, CHAIN_MIN_PIECES, choose_pieces
-
-    if num_seqs <= 0 or heads_out <= 0:
-        return 0
-    pieces, _ = choose_pieces(num_seqs=num_seqs, heads_out=heads_out, num_sm=num_sm // 2, total_tokens=total_tokens, b_t=b_t,
-                              cadence_tokens=0, batch_invariant=False, expand_num=1)  # fmt: skip
-    idle = 2 * num_seqs * heads_out <= num_sm // 8
-    pieces = min(pieces, CHAIN_MAX_PIECES, int(total_tokens) // (num_seqs * (MIN_CHUNKS_PER_PIECE_IDLE if idle else MIN_CHUNKS_PER_PIECE) * b_t))
-    return pieces if pieces >= CHAIN_MIN_PIECES else 0
+    gdn_support_gates_sm90(engine, facts, gdn_support_gates=gdn_support_gates)
 
 
 class CompiledGdn:
-    """Compiled sm90 GDN plan over the resolved node buffers, run by FROST's ``FrostLaPlan``.  ``choose_pieces_sm90`` fixes the scheme at build: ``uncut``
+    """Compiled sm90 GDN plan over the resolved node buffers, run by FROST's ``FrostLaPlan``.  The shared GDN planner fixes the scheme at build: ``uncut``
     (one item per sequence and head, one persistent launch) or ``chain`` (per-piece H and M from the fused summary, an
     fp32 state chain seeding every piece, the prefill over the pieces as independent sequences; :meth:`run_chain`).
+
+    ``proposed_scheme`` records the shared planner's recommendation, not the SM90 launch contract. Both ``warmup``
+    and ``dv_split`` proposals intentionally dispatch as ``uncut``: the fused SM90 kernel owns the state chain and
+    its two-CTA value-width partition in one persistent launch. Only a ``chain`` proposal selects :meth:`run_chain`.
 
     The kernel is destination-passing: ``O`` and ``final_state`` are written in place.  It always reads a seed and
     writes a final state, so a graph without them gets a zero seed and a scratch final state."""
 
     tma_ports = TMA_PORTS
 
-    def __init__(self, node, kernel_module, facts):
+    def __init__(
+        self,
+        node,
+        kernel_module,
+        facts,
+        *,
+        multiprocessor_count,
+        compute_capability,
+        level_plan_refusal,
+        output_first_refusal,
+    ):
         self.kernel_module = kernel_module
         self.plan_name = "GdnFrostEngine (GDN, sm90)"
         self.device = current_device()
@@ -200,13 +205,135 @@ class CompiledGdn:
         self.state_pool = bool(facts.has_state_indices)
         # state checkpoints are written by the uncut kernel's state chain (no context-parallel split)
         self.checkpoint_every = int(facts.checkpoint_every_n_tokens or 0)
-        # intra-card context parallelism (FROST's piece chain) when the launch leaves most SMs idle and the sequences
-        # are long enough
-        self.pieces = (
-            0 if facts.batch_invariant or self.checkpoint_every
-            else choose_pieces_sm90(num_seqs=N, heads_out=HO, total_tokens=T, num_sm=multiprocessor_count(self.device), b_t=kernel_module.BT)
-        )  # fmt: skip
+        from ..common.piece_chain import DV_SPLIT_TILES, chain_group_pays, chain_pays, choose_pieces, is_dv_split, ragged_pieces
+        from ..common.tail import choose_tail
+
+        self.num_sm = multiprocessor_count(self.device)
+        self.b_t = kernel_module.BT
+        self.batch_invariant = bool(node.params.get("batch_invariant", False))
+        self.overwrite_initial_state = bool(node.params.get("overwrite_initial_state", False))
+        expand_num = max(1, int(node.params.get("num_householder", 1) or 1))
+        self.expand_num = expand_num
+        q_rows = T // expand_num
+        self.pieces, self.unit_chunks = choose_pieces(
+            num_seqs=N,
+            heads_out=HO,
+            num_sm=self.num_sm,
+            total_tokens=q_rows,
+            b_t=self.b_t,
+            cadence_tokens=self.checkpoint_every,
+            batch_invariant=self.batch_invariant,
+            expand_num=expand_num,
+        )
+        if self.checkpoint_every:
+            self.pieces = 0
+        dv_split = not self.batch_invariant and is_dv_split(
+            num_seqs=N,
+            heads_out=HO,
+            dim_v=V,
+            num_sm=self.num_sm,
+            total_tokens=q_rows,
+            b_t=self.b_t,
+            expand_num=expand_num,
+            unit_chunks=self.unit_chunks,
+            uncut=self.overwrite_initial_state,
+        )
+        by_shape = self.batch_invariant or bool(node.params.get("input_context", False)) or bool(node.params.get("output_context", False))
+        chain_by_cost = expand_num == 1 and self.overwrite_initial_state and not by_shape
+        chain_group = 0
+        if not self.batch_invariant and "preceding_state_update" not in node.inputs and "composed_initial_state" not in node.inputs:
+            chain_group = ragged_pieces(heads_out=HO, num_sm=self.num_sm, total_tokens=q_rows)
+            if chain_group and chain_by_cost and not chain_group_pays(pieces=chain_group, num_seqs=N, heads_out=HO, num_sm=self.num_sm, total_tokens=q_rows):
+                chain_group = 0
+        if self.pieces and chain_by_cost and not chain_group and not chain_pays(pieces=self.pieces, num_seqs=N, total_tokens=q_rows, split=dv_split):
+            self.pieces = 0
         self.chain = self.pieces > 0
+        self.proposed_dv_split = not self.chain and dv_split
+        self.proposed_split = not self.chain and not self.proposed_dv_split and not self.batch_invariant and not self.overwrite_initial_state
+        self.proposed_scheme = "chain" if self.chain else "dv_split" if self.proposed_dv_split else "warmup" if self.proposed_split else "uncut"
+        self.dispatch_scheme = "chain" if self.chain else "uncut"
+        self.tiles_per_head = DV_SPLIT_TILES if self.proposed_dv_split else 1
+        self.tail = None
+        self.ragged_pieces = 0 if self.chain else chain_group
+        if not self.chain and not self.proposed_dv_split and not self.batch_invariant:
+            self.tail = choose_tail(
+                num_seqs=N,
+                heads_out=HO,
+                num_sm=self.num_sm,
+                total_tokens=q_rows,
+                b_t=self.b_t,
+                cadence_tokens=self.checkpoint_every,
+                expand_num=expand_num,
+                dim_v=V,
+            )
+            if self.tail is not None and self.tail.batch_base == 0 and ("preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs):
+                self.tail = None
+            if (
+                self.tail is not None
+                and not self.tail.dv_split
+                and chain_by_cost
+                and not chain_pays(pieces=self.tail.pieces, num_seqs=N, total_tokens=q_rows, tail=True)
+            ):
+                self.tail = None
+        self.n_tiles = N * HO * self.tiles_per_head
+        from ..engine import LevelFacts, OutputFirstFacts
+        from ..kernel import gdn_prefill_f16 as planner_kernel
+
+        HK = int(k.dim[1])
+        self.io_name = "float16" if q.get_data_type().name == "HALF" else "bfloat16"
+        scheme = self.proposed_scheme
+        state_in_place = bool(
+            self.overwrite_initial_state
+            and "final_state" in node.outputs
+            and "initial_state" in node.inputs
+            and node.inputs["initial_state"].get_data_type().name == "FLOAT"
+        )
+        folded_seed = "preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs
+        device_compute_capability = compute_capability(self.device)
+        self.level_refusal = level_plan_refusal(
+            planner_kernel,
+            LevelFacts(
+                io_name=self.io_name,
+                dim_k=K,
+                dim_v=V,
+                heads_out=HO,
+                heads_key=HK,
+                num_seqs=N,
+                rows=q_rows,
+                b_t=self.b_t,
+                num_sm=self.num_sm,
+                compute_capability=device_compute_capability,
+                expand_num=expand_num,
+                scheme=scheme,
+                batch_invariant=self.batch_invariant,
+                tail_pieces=self.tail.pieces if self.tail is not None and not self.tail.dv_split else 0,
+                ragged_pieces=bool(self.ragged_pieces),
+                state_in_place=state_in_place,
+                folded_seed=folded_seed,
+                checkpoints=bool(self.checkpoint_every or "state_checkpoints" in node.outputs),
+                context=bool(node.params.get("output_context", False)),
+            ),
+        )
+        self.level_plan = self.level_refusal is None
+        if self.level_plan:
+            self.tail = None
+        self.output_first_refusal = output_first_refusal(
+            OutputFirstFacts(
+                compute_capability=device_compute_capability,
+                num_seqs=N,
+                rows=q_rows,
+                scheme=scheme,
+                expand_num=expand_num,
+                state_in_place=state_in_place and not folded_seed,
+                checkpoints=bool(self.checkpoint_every or "state_checkpoints" in node.outputs),
+                tail=self.tail is not None or bool(self.ragged_pieces),
+                context=bool(node.params.get("input_context", False) or node.params.get("output_context", False)),
+                open_chunk="open_chunk" in node.inputs,
+                io_name=self.io_name,
+                dim_k=K,
+            )
+        )
+        self.output_first = self.output_first_refusal is None
         # always the persistent launch, as FROST: min(items, SMs / 2) CTA pairs walk the (sequence, head) items, longest
         # sequence first (context parallelism: the piece table's slots).  It overlaps each item's start-up with the
         # previous item when there is more than one wave (H100: 16/64 B=2/4/16 8k 1.06-1.09x, MHA 1.06-1.08x); a
@@ -283,13 +410,20 @@ class CompiledGdn:
             final_state = w["scratch_state"]
         q, k = self.run_l2norm(t["q"], t["k"], w, stream) if self.use_qk_l2norm and self.total > 0 else (t["q"], t["k"])
         if self.chain:
+            self.assert_dispatch("chain")
             self.run_chain(t, w, q, k, initial_state, final_state, stream)
             return
+        self.assert_dispatch("uncut")
         self.kernel_module.run(
             q, k, t["v"], t["g"], t["beta"], t["cu_seqlens"], initial_state, t["O"], final_state,
             self.scale, stream, persistent=self.persistent, order_buf=w.get("order"),
             **self.gate_kw(t, w),
         )  # fmt: skip
+
+    def assert_dispatch(self, selected_scheme: str) -> None:
+        planned_scheme = "chain" if self.chain else "uncut"
+        if self.dispatch_scheme != planned_scheme or selected_scheme != self.dispatch_scheme:
+            raise AssertionError(f"{self.plan_name}: plan dispatch {self.dispatch_scheme!r} does not match selected call {selected_scheme!r}")
 
     def run_l2norm(self, q, k, w, stream):
         """FROST's q / k L2-norm pre-pass (frost/common/l2norm.py): normalized bf16 copies into the workspace regions
@@ -315,7 +449,17 @@ class CompiledGdn:
         args = (q, k, t["v"], t["g"], t["beta"], t["cu_seqlens"])
         # the piece table, on the device from cu_seqlens (no host sync)
         run_piece_table(
-            t["cu_seqlens"], w["cu_pieces"], w["main_rows"], w["summary_rows"], stream, heads_out=self.h_o, b_t=self.kernel_module.BT, device=self.device
+            t["cu_seqlens"],
+            w["cu_pieces"],
+            w["main_rows"],
+            w["summary_rows"],
+            stream,
+            heads_out=self.h_o,
+            b_t=self.kernel_module.BT,
+            unit_chunks=self.unit_chunks,
+            expand_num=self.expand_num,
+            length_rule=self.batch_invariant,
+            device=self.device,
         )
         piece_table = (w["cu_pieces"], w["main_rows"])
         # summaries: every piece's H (from zero, as FROST's) and M, one launch; the summary pass writes no output, so it

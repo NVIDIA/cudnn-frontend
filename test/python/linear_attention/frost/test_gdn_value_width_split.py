@@ -17,6 +17,8 @@ and every length that stands beside one of the rule's thresholds comes from its 
 change of those constants moves these tests with it.  The L0 shapes below one chunk, one token past a chunk, over several
 chunks and of the state pool are counted in the suite's chunk size, as are the edges of one chunk in the length sweeps."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -197,6 +199,33 @@ def test_plan_follows_the_split_rule(monkeypatch, path):
     head still fit; it keeps its plan past that head count and where it carries a chain group.  ``batch_invariant``, the
     default call, a narrower value, several sequences and the summary node answer as the rule did without ``uncut``."""
     assert_plans_follow_the_rule(monkeypatch, la.sm_count(), code_paths(la.sm_count())[path])
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="requires SM90")
+@pytest.mark.parametrize("in_place, proposed_scheme", [(False, "warmup"), (True, "dv_split")], ids=["warmup", "dv_split"])
+def test_sm90_proposals_dispatch_uncut(monkeypatch, in_place, proposed_scheme):
+    plan = build_plan(lengths=[CHUNK], heads=1, value_heads=1, in_place=in_place)
+    assert plan.proposed_scheme == proposed_scheme
+    assert plan.dispatch_scheme == "uncut"
+    plan.assert_dispatch("uncut")
+    with pytest.raises(AssertionError, match=f"selected call '{proposed_scheme}'"):
+        plan.assert_dispatch(proposed_scheme)
+
+    launches = []
+    monkeypatch.setattr(plan.kernel_module, "run", lambda *args, **kwargs: launches.append((args, kwargs)))
+    monkeypatch.setattr(plan, "run_chain", lambda *args, **kwargs: pytest.fail("uncut proposal dispatched the chain"))
+    plan.bind(["q", "k", "v", "g", "beta", "cu_seqlens", "initial_state", "O", "final_state"])
+    views = [torch.empty(0) for _ in plan.names]
+    workspace = SimpleNamespace(carve=lambda layout: [object() for _ in plan.carve_names])
+    stream = 1234
+    plan.run(views, workspace, stream)
+
+    assert len(launches) == 1
+    arguments, options = launches[0]
+    assert arguments[0] is views[plan.names.index("q")]
+    assert arguments[10] == stream
+    assert options["persistent"] == plan.persistent
 
 
 @pytest.mark.L1
