@@ -499,6 +499,35 @@ def test_ordered_preserves_frost_observed_metadata_checks(cudnn_handle, invalid)
             )
 
 
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("dtype, width, nbytes", [("bfloat16", 4, 16), ("float4_e2m1fn_x2", 2, 4)])
+def test_torch_dtype_declarations_in_variant_pack(ordered, dtype, width, nbytes):
+    torch_dtype = getattr(torch, dtype, None)
+    if torch_dtype is None:
+        pytest.skip(f"torch lacks {dtype}")
+    graph = cudnn.pygraph()
+    a = graph.tensor(dim=[2, 4]).set_data_type(torch_dtype)
+    b = graph.tensor(dim=[2, 4], data_type=torch_dtype)
+    graph.add(a, b).set_output(True)
+
+    # A bare address borrows the declaration. A flat buffer must also cover its bytes.
+    raw = torch.empty(nbytes, dtype=torch.uint8)
+    flat = torch.empty_like(raw)
+    bindings = {a.uid: raw.data_ptr(), b.uid: flat}
+    if ordered:
+        pack = graph._normalize_ordered(list(bindings.values()), list(bindings), None)
+    else:
+        pack = graph._normalize(bindings, None)
+    for tensor, buffer in ((a, raw), (b, flat)):
+        operand = pack.native.operand(pack.index_of(tensor.uid), 0)
+        assert operand.data_ptr() == buffer.data_ptr()
+        assert operand.dtype == dtype
+        assert operand.shape == [2, width]
+        assert operand.stride() == [width, 1]
+
+
 def _schema():
     native = cudnn._pybind_module
     layout = native.DeclaredLayout(1)
