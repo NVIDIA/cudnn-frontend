@@ -17,8 +17,11 @@ selected more than once by one query take per-slot records in every slot of the 
 Destination codes are computed once per wave and reused by every head block. A slot whose plane row
 holds no data yet, and every record's first writer, stores (the code carries ``RANK_M64_FRESH_FLAG``);
 later writers add. No plane is cleared: row ``r`` of plane ``k`` is first stored by the rank-``k``
-slot of the first wave in which ``r`` has more than ``k`` writers, and the next wave's ``rank_setup_b``
-raises the per-row count of initialized planes, which the fold reads.
+slot of the first wave in which ``r`` has more than ``k`` writers, and that wave's ``rank_setup_b``
+raises the row's 64-bit tagged plane-use entry (storing ``(prev_used << 16) | now_used`` paired with
+the wave step so every reader in the same setup pass sees the same pre-wave count; word 2 records
+``dup_init_step`` when a duplicated row first initializes plane 0 via ``rank_setup_a``). The fold
+reads the final plane-use count and skips untouched rows.
 
 Writer order inside a launch:
 
@@ -52,11 +55,12 @@ programmatic ones may start once every CTA of the preceding grid triggered or ex
     reads only wave ``w - 1``'s lists, counters and records (row-state and counter slot ``w - 1 mod 3``,
     list parity ``w - 1 mod 2``).
   - ``rank_setup_b`` (programmatic): triggers at entry; CTA 0 and the CTAs with segment-merge items wait
-    after their assignment work. Before that wait it touches row-state slots ``w`` and ``w - 1`` (reads),
-    ``w + 1`` (clears), wave ``w``'s lists, codes and offsets, and the initialized-plane counts, which it
-    raises for wave ``w - 1``'s rows and reads for freshness while ``rank_setup_a`` may still store 1 into
-    them for repeated rows (``rank_setup_b`` takes the larger of the stored count and the one wave
-    ``w - 1``'s row state implies). ``rank_setup_a`` touches none of the rest.
+    after their assignment work. Before that wait it touches row-state slot ``w`` (reads), slot ``w - 2``
+    (clears, which wave ``w``'s main kernel reuses for wave ``w + 1``), wave ``w``'s lists, codes and
+    offsets, and the per-row plane-use entries (which it reads and raises for wave ``w``'s touched rows
+    using the 64-bit tagged entry). ``rank_setup_a`` only reads ``dup_init_step`` for wave ``w - 1``'s
+    duplicate rows (which wave ``w - 1``'s ``rank_setup_b`` already finalized) and touches none of the
+    rest.
   - main kernel (programmatic): in-range CTAs trigger after the range check (no effect: the next launch is
     an ordinary ``rank_setup_a``); the reducer warps wait before reading destination codes, and the empty
     warp of head block 0 waits before recording wave ``w + 1``'s ordinals into the row-state slot
@@ -83,8 +87,9 @@ wave's ``W * K`` slots rounded up to 32, ``rank_offsets``): dense planes ``P * p
 ``S * R``; row state, three rotating wave slots ``3 * pitch * 8`` (five ordinal words, a duplicate flag);
 overflow offsets ``pitch``; per-slot duplicate records, two parities ``2 * S``; overflow row lists and
 segment lists, two parities ``2 * 4 * S`` each; duplicate row lists, three slots ``3 * S``; destination
-codes ``S``; counters ``12``; initialized planes per row ``pitch``; completion words
-``RANK_M64_FLAG_WORDS``; for split pairs, then the FP32 dQ partials ``W * 64 * R`` (aligned up to 4 words).
+codes ``S``; counters ``12``; plane-use entries ``4 * pitch`` (64-bit tagged count, ``dup_init_step``,
+padding); completion words ``RANK_M64_FLAG_WORDS``; for split pairs, then the FP32 dQ partials
+``W * 64 * R`` (aligned up to 4 words).
 """
 
 from typing import Optional, Tuple
@@ -93,11 +98,12 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
-from cutlass._mlir.dialects import llvm
+from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.nvgpu import tcgen05
-from cutlass.cute.typing import Float32, Int32, Int64, Uint32
-from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.cute.typing import Float32, Int32, Int64, Uint32, Uint64
+from cutlass.cutlass_dsl import T, dsl_user_op
 
+from ._dkv_writeback_sm100 import store_dkv_quad, transpose_dkv_quad
 from ._rank_common_sm100 import (
     RANK_M64_COMPACT_BYTES,
     RANK_M64_DENSE_BUDGET_BYTES,
@@ -115,6 +121,10 @@ from ._rank_common_sm100 import (
     _rank_load_once_f32x4,
     _rank_load_u32x4,
     _rank_prefetch_l2,
+    _rank_clear_row_x4_relaxed,
+    _rank_load_u64_relaxed,
+    _rank_store_s32_relaxed,
+    _rank_store_u64_relaxed,
     _rank_store_f32x4,
     _rank_store_zero_x4,
     _rank_topk,
@@ -123,6 +133,9 @@ from ._rank_common_sm100 import (
 )
 
 RANK_M64_ORDINAL_WORDS = 5
+# Per-row initialized-plane entry (16 bytes): 64-bit ``(step | (((prev_used << 16) | now_used) << 32))``,
+# 32-bit duplicate-init step, and 32-bit padding.
+RANK_M64_HIGH_WORDS = 4
 # Allocation counters of three rotating wave slots: packed (records, rows, segments), duplicate rows, padding.
 RANK_M64_COUNTER_WORDS = 12
 # Paired head blocks (H96/H128): one completion word per (wave ordinal, reducer thread) that the
@@ -133,7 +146,7 @@ RANK_M64_FLAG_WORDS = RANK_M64_WAVE * RANK_M64_PAIR_THREADS
 # ``rank_setup_b`` CTAs take the SMs its CTAs free.
 RANK_M64_TAIL_CTAS = 296
 RANK_M64_ASSIGN_CTAS = 444
-# Top-k widths up to this use ``RANK_M64_TAIL_CTAS`` assignment CTAs (see ``rank_assign_ctas``).
+# By default, top-k widths up to this use ``RANK_M64_TAIL_CTAS`` assignment CTAs (see ``rank_assign_ctas``).
 RANK_M64_ASSIGN_COMPACT_TOPK = 1024
 # Bits per field of the packed (records, overflow rows, segments) allocation counter;
 # conflict-rank storage is selected only while ``W * K`` fits one field.
@@ -214,13 +227,24 @@ def rank_m64_slot_stride(slots: int) -> int:
 
 
 def rank_m64_metadata_words(pitch: int, record: int, slots: int) -> int:
-    """Return the 32-bit words of everything but the dense planes: records, row state, offsets, slot lists, counters."""
+    """Return the 32-bit words of everything but the dense planes: records, row state, offsets, slot lists, counters, plane-use entries."""
     stride = rank_m64_slot_stride(slots)
-    return stride * record + 3 * pitch * RANK_M64_STATE_WORDS + 2 * pitch + RANK_M64_SLOT_ARRAY_WORDS * stride + RANK_M64_COUNTER_WORDS + RANK_M64_FLAG_WORDS
+    return (
+        stride * record
+        + 3 * pitch * RANK_M64_STATE_WORDS
+        + (1 + RANK_M64_HIGH_WORDS) * pitch
+        + RANK_M64_SLOT_ARRAY_WORDS * stride
+        + RANK_M64_COUNTER_WORDS
+        + RANK_M64_FLAG_WORDS
+    )
 
 
 def rank_m64_planes(total_s_kv: int, head_dim: int, max_topk: int, wave: int = RANK_M64_WAVE) -> int:
-    """Return the dense plane count of one plan (see the plane policy at ``RANK_M64_DENSE_BUDGET_BYTES``)."""
+    """Return the dense plane count for one records plan.
+
+    If a single plane exceeds the dense budget, keep a second plane for
+    top-k >= 2048 when eight waves of slots cover the padded KV extent.
+    """
     pitch = rank_m64_pitch(total_s_kv)
     record = rank_m64_record(head_dim)
     slots = wave * int(max_topk)
@@ -232,6 +256,8 @@ def rank_m64_planes(total_s_kv: int, head_dim: int, max_topk: int, wave: int = R
     planes = max(1, min(wave - 1, density + margin, budget))
     if (planes * pitch * record + rank_m64_metadata_words(pitch, record, slots)) * 4 > RANK_M64_COMPACT_BYTES:
         planes = max(1, min(wave - 1, density, budget))
+    if pitch * record * 4 > RANK_M64_DENSE_BUDGET_BYTES and int(max_topk) >= 2048 and 8 * slots >= pitch:
+        planes = max(planes, min(wave - 1, 2))
     return planes
 
 
@@ -253,6 +279,17 @@ def rank_m64_workspace_rows(total_s_kv: int, head_dim: int, max_topk: int, wave:
 def rank_m64_workspace_bytes(total_s_kv: int, head_dim: int, max_topk: int, wave: int = RANK_M64_WAVE, split: bool = False) -> int:
     """Return the conflict-rank dKV workspace in bytes."""
     return rank_m64_workspace_rows(total_s_kv, head_dim, max_topk, wave, split) * rank_m64_record(head_dim) * 4
+
+
+@dsl_user_op
+def _rank_load_s32_cg(source: cute.Pointer, *, loc=None, ip=None) -> Int32:
+    """Load one 32-bit word at the L2 coherence point."""
+    source_i64 = source.toint(loc=loc, ip=ip).ir_value()
+    return Int32(
+        llvm.inline_asm(
+            T.i32(), [source_i64], "ld.global.cg.s32 $0, [$1];", "=r,l", has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT
+        )
+    )
 
 
 @dsl_user_op
@@ -397,13 +434,16 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
         stride = self.rank_slot_stride()
         metadata = (
             Int64(stride * record)
-            + Int64(3 * RANK_M64_STATE_WORDS + 2) * pitch
+            + Int64(3 * RANK_M64_STATE_WORDS + 1 + RANK_M64_HIGH_WORDS) * pitch
             + Int64(stride * RANK_M64_SLOT_ARRAY_WORDS + RANK_M64_COUNTER_WORDS + RANK_M64_FLAG_WORDS)
         )
         if (planes * pitch * Int64(record) + metadata) * Int64(4) > Int64(RANK_M64_COMPACT_BYTES):
             planes = min(density, budget)
             planes = min(planes, Int64(self.q_wave_ctas - 1))
             planes = max(planes, Int64(1))
+        if cutlass.const_expr(self.max_topk >= 2048):
+            if pitch * Int64(record * 4) > Int64(RANK_M64_DENSE_BUDGET_BYTES) and Int64(8 * slots) >= pitch:
+                planes = max(planes, min(Int64(self.q_wave_ctas - 1), Int64(2)))
         return pitch, Int32(planes)
 
     @cute.jit
@@ -436,7 +476,7 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
     @cute.jit
     def rank_flags(self, pitch: Int64, planes: Int32) -> Int64:
         """Return the word offset of the paired head-block completion words."""
-        return self.rank_high(pitch, planes) + pitch
+        return self.rank_high(pitch, planes) + Int64(RANK_M64_HIGH_WORDS) * pitch
 
     @cute.jit
     def rank_split_dq(self, mdKV_acc: cute.Tensor, seqlen_kv: Int32, token_idx: Int32, total_q: Int32, thread: Int32):
@@ -455,12 +495,25 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
         """Records per tail segment of this plan."""
         return 2 * RANK_M64_SEGMENT if self.q_wave_ctas * self.max_topk <= RANK_M64_LONG_SEGMENT_SLOTS else RANK_M64_SEGMENT
 
+    @property
+    def rank_compact_d576(self) -> bool:
+        """Use a single setup CTA per query for one D576 head block and up to four passes of 512 slots."""
+        return not self.rank_pair_heads and self.head_dim == 576 and self.max_topk <= 2048
+
+    @property
+    def rank_tail_ctas(self) -> int:
+        """A smaller tail grid lets slot assignment start sooner on the compact schedule."""
+        return RANK_M64_WAVE if self.rank_compact_d576 else RANK_M64_TAIL_CTAS
+
+    @property
+    def rank_assign_threads(self) -> int:
+        """Double the compact grid's block width only when a query spans more than one standard block."""
+        return 2 * RANK_M64_THREADS if self.rank_compact_d576 and self.max_topk > RANK_M64_THREADS else RANK_M64_THREADS
+
     def rank_assign_ctas(self) -> int:
-        """Grid of ``rank_setup_b``: with at most ``RANK_M64_ASSIGN_COMPACT_TOPK`` slots per query the
-        assignment fits in one round of resident CTAs, so the merge after ``rank_setup_a`` is not
-        held behind a second round of CTAs that only wait for it."""
-        if self.q_wave_ctas * self.max_topk <= RANK_M64_WAVE * RANK_M64_ASSIGN_COMPACT_TOPK:
-            return RANK_M64_TAIL_CTAS
+        """Limit smaller assignments to one round of resident CTAs so waiting CTAs do not delay the merge."""
+        if self.rank_compact_d576 or self.q_wave_ctas * self.max_topk <= RANK_M64_WAVE * RANK_M64_ASSIGN_COMPACT_TOPK:
+            return self.rank_tail_ctas
         return RANK_M64_ASSIGN_CTAS
 
     @cute.jit
@@ -561,6 +614,7 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
         records: Int64,
         dup_records: Int64,
         high: Int64,
+        prev_step: Int32,
         row: Int32,
         wave_begin: Int32,
         wave_size: Int32,
@@ -569,7 +623,8 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
     ):
         """Add a duplicated row's per-slot records to plane 0 in ascending (query, slot) order.
 
-        A row with no initialized plane (never written) stores the sum and marks plane 0 initialized.
+        If this wave is the row's first touch (recorded in word 2 of its plane-use entry by
+        ``rank_setup_b``), store the sum directly instead of reading uninitialized plane 0.
         """
         record = Int64(rank_m64_record(self.head_dim))
         quads = rank_m64_record(self.head_dim) // 4
@@ -604,20 +659,16 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
                             acc[4 * chunk + 2] = acc[4 * chunk + 2] + v2
                             acc[4 * chunk + 3] = acc[4 * chunk + 3] + v3
                     pending = pending ^ lowest
-        high_ptr = cute.recast_ptr(words + high + Int64(row), dtype=Int32)
-        initialized = cute.arch.load(high_ptr, Int32)
+        dup_init_step = _rank_load_s32_cg(words + high + Int64(row) * Int64(RANK_M64_HIGH_WORDS) + Int64(2))
         for chunk in cutlass.range_constexpr(chunks):
             quad = lane + Int32(32 * chunk)
             if quad < Int32(quads):
                 target = floats + Int64(row) * record + Int64(quad * Int32(4))
-                if initialized == Int32(0):
+                if dup_init_step == prev_step:
                     _rank_store_f32x4(target, acc[4 * chunk], acc[4 * chunk + 1], acc[4 * chunk + 2], acc[4 * chunk + 3])
                 else:
                     p0, p1, p2, p3 = _rank_load_f32x4(target)
                     _rank_store_f32x4(target, p0 + acc[4 * chunk], p1 + acc[4 * chunk + 1], p2 + acc[4 * chunk + 2], p3 + acc[4 * chunk + 3])
-        if initialized == Int32(0):
-            if lane == Int32(0):
-                cute.arch.store(high_ptr, Int32(1))
 
     @cute.jit
     def _rank_mark_slot(self, words: cute.Pointer, state: Int64, dup_list: Int64, counters: Int64, pitch: Int64, parity: Int32, ordinal: Int32, row: Int32):
@@ -708,7 +759,7 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
             _rank_store_zero_x4(words + state + chunk * Int64(4))
             chunk += stride
         chunk = Int64(bidx) * Int64(RANK_M64_THREADS) + Int64(tidx)
-        while chunk < pitch // Int64(4):
+        while chunk < Int64(RANK_M64_HIGH_WORDS // 4) * pitch:
             _rank_store_zero_x4(words + high + chunk * Int64(4))
             chunk += stride
         if bidx == Int32(0) and tidx < Int32(RANK_M64_COUNTER_WORDS // 4):
@@ -801,12 +852,25 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
                     single = Int32(1)
                 self._rank_add_records(floats, Int64(row), records // record + Int64(first), count, Int64(1), single, lane, RANK_M64_TAIL_BATCH)
                 item += nwarps
+            prev_step = prev_begin // Int32(self.q_wave_ctas) + Int32(1)
             duplicate_rows = cute.arch.load(cute.recast_ptr(words + counters + Int64(prev_slot3 * Int32(4) + Int32(2)), dtype=Int32), Int32)
             item = warp
             while item < duplicate_rows:
                 row = cute.arch.load(cute.recast_ptr(words + dup_list + Int64(prev_slot3) * slots + Int64(item), dtype=Int32), Int32)
                 self._rank_add_duplicate_row(
-                    floats, words, mTopkIdxs, mTopkLength, records, dup_records + Int64(prev_parity) * slots, high, row, prev_begin, prev_size, lane, total_q
+                    floats,
+                    words,
+                    mTopkIdxs,
+                    mTopkLength,
+                    records,
+                    dup_records + Int64(prev_parity) * slots,
+                    high,
+                    prev_step,
+                    row,
+                    prev_begin,
+                    prev_size,
+                    lane,
+                    total_q,
                 )
                 item += nwarps
 
@@ -824,14 +888,14 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
     ):
         """Assign the current wave while ``rank_setup_a`` finishes the previous one.
 
-        - Raises the initialized-plane counts with the previous wave's writers (its
-          duplicated rows only initialize plane 0, in ``rank_setup_a``) and clears the
-          row state of the wave before it, whose slot the next wave reuses.
-        - Allocates the current wave's records and segments and writes its destination
-          codes. A slot of rank ``k`` is fresh while plane ``k`` of its row is
-          uninitialized, counting the previous wave's writers (whose counts may be
-          raised concurrently).
-
+        - Clears the older row-state slot (wave ``w - 2``, reused by wave ``w``'s
+          main kernel for wave ``w + 1``) — either sparsely over wave ``w - 2``'s
+          touched slots or densely when the KV extent is short.
+        - Allocates the current wave's records and segments, writes its destination
+          codes, and updates each touched row's 64-bit tagged plane-use entry
+          (and ``dup_init_step`` when a duplicated row first initializes plane 0).
+          A slot of rank ``k`` is fresh while plane ``k`` of its row is
+          uninitialized before this wave.
         - After ``rank_setup_a`` (its programmatic primary) finished, adds each
           multi-segment row's segment sums to plane 0 in segment order.
 
@@ -858,36 +922,37 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
         cur_slot3 = self.rank_slot3(cur_begin)
         prev_slot3 = (cur_slot3 + Int32(2)) % Int32(3)
         old_slot3 = (cur_slot3 + Int32(1)) % Int32(3)
-        thread = bidx * Int32(RANK_M64_THREADS) + tidx
-        nthreads = nblocks * Int32(RANK_M64_THREADS)
+        thread = bidx * Int32(self.rank_assign_threads) + tidx
+        nthreads = nblocks * Int32(self.rank_assign_threads)
         warp = thread // Int32(32)
         nwarps = nthreads // Int32(32)
         lane = tidx % Int32(32)
-        prev_state = words + state + Int64(prev_slot3) * pitch * Int64(RANK_M64_STATE_WORDS)
         cur_state = words + state + Int64(cur_slot3) * pitch * Int64(RANK_M64_STATE_WORDS)
+        cur_step = cur_begin // Int32(self.q_wave_ctas) + Int32(1)
         # Each lane loads its first slot's index before the row pass, then one iteration ahead.
         total_slots = cur_size * topk_width
         upcoming = Int32(-1)
         if thread < total_slots:
             upcoming = mTopkIdxs[thread % topk_width, (self.rank_query(cur_begin, thread // topk_width, total_q), 0)]
-        # Rows: raise the initialized-plane counts with the previous wave's writers (its
-        # duplicated rows only initialize plane 0, above) and clear the older slot's state.
+        # Clear the older slot's row state (wave ``w - 2``), which wave ``w``'s main kernel
+        # reuses for wave ``w + 1``. On wave 0 and wave 1 ``old_slot3`` is still zero from
+        # ``rank_init``; on the final drain (``cur_size == 0``) no future wave reuses it.
+        # For sparse long-KV waves, clear only wave ``w - 2``'s touched rows inside the main
+        # slot loop below; plane-use counts are maintained directly in wave ``w`` via the
+        # 64-bit tagged ``high`` entries, eliminating all ``prev_state`` reads.
         old_state = words + state + Int64(old_slot3) * pitch * Int64(RANK_M64_STATE_WORDS)
-        row = thread
-        while row < seqlen_kv:
-            if prev_size > Int32(0):
-                entry = prev_state + Int64(row) * Int64(RANK_M64_STATE_WORDS)
-                high_ptr = cute.recast_ptr(words + high + Int64(row), dtype=Int32)
-                state_0, state_1, state_2, state_3 = _rank_load_u32x4(entry)
-                state_4, duplicate, _, _ = _rank_load_u32x4(entry + Int64(4))
-                initialized = cute.arch.load(high_ptr, Int32)
-                count = Int32(cute.arch.popc(state_0) + cute.arch.popc(state_1) + cute.arch.popc(state_2) + cute.arch.popc(state_3) + cute.arch.popc(state_4))
-                if count > Int32(0) and duplicate == Uint32(0):
-                    if min(count, planes) > initialized:
-                        cute.arch.store(high_ptr, min(count, planes))
-            _rank_store_zero_x4(old_state + Int64(row) * Int64(RANK_M64_STATE_WORDS))
-            _rank_store_zero_x4(old_state + Int64(row) * Int64(RANK_M64_STATE_WORDS) + Int64(4))
-            row += nthreads
+        need_clear_old = cur_size > Int32(0) and cur_begin >= Int32(2 * self.q_wave_ctas)
+        sparse_slot_clear = need_clear_old and Int64(2 * self.q_wave_ctas * self.max_topk) < Int64(seqlen_kv)
+        old_begin = cur_begin - Int32(2 * self.q_wave_ctas)
+        old_total_slots = Int32(0)
+        if sparse_slot_clear:
+            old_total_slots = self.rank_wave_size(old_begin, total_q) * topk_width
+        elif need_clear_old:
+            row = thread
+            while row < seqlen_kv:
+                _rank_store_zero_x4(old_state + Int64(row) * Int64(RANK_M64_STATE_WORDS))
+                _rank_store_zero_x4(old_state + Int64(row) * Int64(RANK_M64_STATE_WORDS) + Int64(4))
+                row += nthreads
         if thread == Int32(0):
             cute.arch.store(cute.recast_ptr(words + counters + Int64(old_slot3 * Int32(4)), dtype=Int64), Int64(0))
             cute.arch.store(cute.recast_ptr(words + counters + Int64(old_slot3 * Int32(4) + Int32(2)), dtype=Int64), Int64(0))
@@ -898,8 +963,9 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
         cur_dup_records = words + dup_records + Int64(cur_parity) * slots
         # Warp-uniform slot loop: every lane of a warp runs the same iterations so the
         # record, row and segment reservations can be aggregated with one atomic per warp.
+        loop_slots = max(total_slots, old_total_slots)
         base = thread - lane
-        while base < total_slots:
+        while base < loop_slots:
             slot_index = base + lane
             row = Int32(-1)
             duplicate_slot = Int32(0)
@@ -908,38 +974,54 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
             following = slot_index + nthreads
             if following < total_slots:
                 upcoming = mTopkIdxs[following % topk_width, (self.rank_query(cur_begin, following // topk_width, total_q), 0)]
+            if sparse_slot_clear:
+                if slot_index < old_total_slots:
+                    o_ord = slot_index // topk_width
+                    o_slot = slot_index - o_ord * topk_width
+                    o_query = self.rank_query(old_begin, o_ord, total_q)
+                    o_cand = mTopkIdxs[o_slot, (o_query, 0)]
+                    if o_slot < _rank_topk(mTopkIdxs, mTopkLength, o_query):
+                        if o_cand >= Int32(0) and o_cand < seqlen_kv:
+                            old_entry = old_state + Int64(o_cand) * Int64(RANK_M64_STATE_WORDS)
+                            _rank_clear_row_x4_relaxed(old_entry)
+                            _rank_clear_row_x4_relaxed(old_entry + Int64(4))
             if slot_index < total_slots:
                 ordinal = slot_index // topk_width
                 slot = slot_index - ordinal * topk_width
                 query = self.rank_query(cur_begin, ordinal, total_q)
-                # The row-state loads do not wait for the length check.
+                # The row-state and plane-use loads do not wait for the length check.
                 state_0, state_1, state_2, state_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                 state_4, duplicate = Uint32(0), Uint32(0)
-                prev_0, prev_1, prev_2, prev_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                prev_4, prev_duplicate = Uint32(0), Uint32(0)
-                initialized = Int32(0)
+                packed = Uint64(0)
+                use_entry = words + high + Int64(max(candidate, Int32(0))) * Int64(RANK_M64_HIGH_WORDS)
                 if candidate >= Int32(0) and candidate < seqlen_kv:
                     entry = cur_state + Int64(candidate) * Int64(RANK_M64_STATE_WORDS)
                     state_0, state_1, state_2, state_3 = _rank_load_u32x4(entry)
                     state_4, duplicate, _, _ = _rank_load_u32x4(entry + Int64(4))
-                    prev_entry = prev_state + Int64(candidate) * Int64(RANK_M64_STATE_WORDS)
-                    prev_0, prev_1, prev_2, prev_3 = _rank_load_u32x4(prev_entry)
-                    prev_4, prev_duplicate, _, _ = _rank_load_u32x4(prev_entry + Int64(4))
-                    initialized = cute.arch.load(cute.recast_ptr(words + high + Int64(candidate), dtype=Int32), Int32)
+                    packed = _rank_load_u64_relaxed(use_entry)
                 if slot < _rank_topk(mTopkIdxs, mTopkLength, query):
                     if candidate >= Int32(0) and candidate < seqlen_kv:
                         row = candidate
+                        tag = Int32(packed & Uint64(0xFFFFFFFF))
+                        counts = Int32(packed >> Uint64(32))
+                        initialized = counts & Int32(0xFFFF)
+                        if tag == cur_step:
+                            initialized = counts >> Int32(16)
                         if duplicate != Uint32(0):
                             duplicate_slot = Int32(1)
+                            if initialized == Int32(0):
+                                lower = (
+                                    (state_0 & _rank_lower_mask(ordinal, 0))
+                                    | (state_1 & _rank_lower_mask(ordinal, 1))
+                                    | (state_2 & _rank_lower_mask(ordinal, 2))
+                                    | (state_3 & _rank_lower_mask(ordinal, 3))
+                                    | (state_4 & _rank_lower_mask(ordinal, 4))
+                                )
+                                if lower == Uint32(0):
+                                    entry_value = (Uint64(Uint32(1)) << Uint64(32)) | Uint64(Uint32(cur_step))
+                                    _rank_store_u64_relaxed(use_entry, entry_value)
+                                    _rank_store_s32_relaxed(use_entry + Int64(2), cur_step)
                         else:
-                            prev_count = Int32(
-                                cute.arch.popc(prev_0) + cute.arch.popc(prev_1) + cute.arch.popc(prev_2) + cute.arch.popc(prev_3) + cute.arch.popc(prev_4)
-                            )
-                            if prev_count > Int32(0):
-                                if prev_duplicate != Uint32(0):
-                                    initialized = max(initialized, Int32(1))
-                                else:
-                                    initialized = max(initialized, min(prev_count, planes))
                             count = Int32(
                                 cute.arch.popc(state_0) + cute.arch.popc(state_1) + cute.arch.popc(state_2) + cute.arch.popc(state_3) + cute.arch.popc(state_4)
                             )
@@ -958,6 +1040,11 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
                                 cute.arch.store(code_ptr, code)
                             else:
                                 cute.arch.store(code_ptr, Int32(-2) - (conflict - planes))
+                            if conflict == Int32(0):
+                                now_used = max(initialized, min(count, planes))
+                                if now_used > initialized:
+                                    entry_value = (Uint64(Uint32((initialized << Int32(16)) | now_used)) << Uint64(32)) | Uint64(Uint32(cur_step))
+                                    _rank_store_u64_relaxed(use_entry, entry_value)
                             if count > planes and conflict == planes:
                                 overflow = count - planes
             segments = (overflow + Int32(self.rank_segment - 1)) // Int32(self.rank_segment)
@@ -1019,7 +1106,7 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
             if quad < Int32(quads):
                 p0, p1, p2, p3 = _rank_load_f32x4(floats + Int64(row) * record + Int64(quad * Int32(4)))
         # Only CTAs with merge items and CTA 0 (this grid ends after ``rank_setup_a``) wait.
-        if bidx * Int32(RANK_M64_THREADS // 32) < items or bidx == Int32(0):
+        if bidx * Int32(self.rank_assign_threads // 32) < items or bidx == Int32(0):
             cute.arch.griddepcontrol_wait()
         sums = cute.make_rmem_tensor((32,), Float32)
         while item < items:
@@ -1066,80 +1153,100 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
 
         Plane 0 first, then planes ``1 .. initialized - 1``; the folded row is
         converted in registers instead of being written back and read again. The
-        column permutation matches the reducers' FP32 layout (see ``convert``).
+        column permutation matches the reducers' FP32 layout (see ``convert_dkv``).
         """
         cute.arch.griddepcontrol_launch_dependents()
         tidx, tidy, _ = cute.arch.thread_idx()
         seq_block_idx, _, batch_idx = cute.arch.block_idx()
-        seq_id = self.block_seq * seq_block_idx + tidy
+        seq_id = cute.arch.block_dim()[1] * seq_block_idx + tidy
         pitch, planes = self.rank_geometry(seqlen_kv)
         high = self.rank_high(pitch, planes)
         words = cute.recast_ptr(mdKV_acc.iterator, dtype=Uint32)
-        num_128_tiles = self.head_dim_main // 64
-        num_terms = 2 * num_128_tiles + (0 if self.same_hdim_kv else 2)
         if seq_id < seqlen_kv:
-            written = cute.arch.load(cute.recast_ptr(words + high + Int64(seq_id), dtype=Int32), Int32)
-            acc = cute.make_rmem_tensor((num_terms,), Float32)
-            acc.fill(0.0)
-            # A row no slot ever wrote has no initialized plane (plane 0 is not cleared): it folds to zero.
+            packed = _rank_load_u64_relaxed(words + high + Int64(seq_id) * Int64(RANK_M64_HIGH_WORDS))
+            written = Int32(packed >> Uint64(32)) & Int32(0xFFFF)
+            out_row = mdKV[None, seq_id, (0, batch_idx)]
+            record = Int64(rank_m64_record(self.head_dim))
+            num_panels = self.head_dim_main // 128
+            plane_stride = pitch * record
+            row_ptr = mdKV_acc.iterator + Int64(seq_id) * record
+            acc_panels = cute.make_rmem_tensor((num_panels * 4,), Float32)
+            acc_panels.fill(0.0)
+            acc_tail = cute.make_rmem_tensor((2,), Float32)
+            acc_tail.fill(0.0)
             if written > Int32(0):
-                first_row = mdKV_acc[None, seq_id, (0, batch_idx)]
-                first_tile = cute.flat_divide(cute.flat_divide(first_row, (64,)), (32,))
-                for i in cutlass.range_constexpr(num_128_tiles):
-                    for j in cutlass.range_constexpr(2):
-                        acc[2 * i + j] = first_tile[tidx, j, i]
+                for panel in cutlass.range_constexpr(num_panels):
+                    v0, v1, v2, v3 = _rank_load_once_f32x4(row_ptr + Int64(panel * 128) + Int64(tidx * Int32(4)))
+                    acc_panels[4 * panel] = v0
+                    acc_panels[4 * panel + 1] = v1
+                    acc_panels[4 * panel + 2] = v2
+                    acc_panels[4 * panel + 3] = v3
                 if cutlass.const_expr(not self.same_hdim_kv):
+                    first_row = mdKV_acc[None, seq_id, (0, batch_idx)]
                     for j in cutlass.range_constexpr(2):
-                        acc[2 * num_128_tiles + j] = first_tile[tidx, j, num_128_tiles]
-            # Two planes' loads are in flight per step; they are still added in plane order.
-            pair = cute.make_rmem_tensor((2 * num_terms,), Float32)
+                        acc_tail[j] = first_row[self.head_dim_main + j * 32 + tidx]
+            pair_panels = cute.make_rmem_tensor((2 * num_panels * 4,), Float32)
+            pair_tail = cute.make_rmem_tensor((4,), Float32)
             plane = Int32(1)
             while plane + Int32(1) < written:
                 for half in cutlass.range_constexpr(2):
-                    source_row = mdKV_acc[None, (plane + Int32(half)) * Int32(pitch) + seq_id, (0, batch_idx)]
-                    tile = cute.flat_divide(cute.flat_divide(source_row, (64,)), (32,))
-                    for i in cutlass.range_constexpr(num_128_tiles):
+                    p_ptr = row_ptr + Int64(plane + Int32(half)) * plane_stride
+                    for panel in cutlass.range_constexpr(num_panels):
+                        v0, v1, v2, v3 = _rank_load_once_f32x4(p_ptr + Int64(panel * 128) + Int64(tidx * Int32(4)))
+                        base = (half * num_panels + panel) * 4
+                        pair_panels[base] = v0
+                        pair_panels[base + 1] = v1
+                        pair_panels[base + 2] = v2
+                        pair_panels[base + 3] = v3
+                    if cutlass.const_expr(not self.same_hdim_kv):
+                        source_row = mdKV_acc[None, (plane + Int32(half)) * Int32(pitch) + seq_id, (0, batch_idx)]
                         for j in cutlass.range_constexpr(2):
-                            pair[half * num_terms + 2 * i + j] = tile[tidx, j, i]
+                            pair_tail[2 * half + j] = source_row[self.head_dim_main + j * 32 + tidx]
+                for half in cutlass.range_constexpr(2):
+                    for t in cutlass.range_constexpr(num_panels * 4):
+                        acc_panels[t] = acc_panels[t] + pair_panels[half * num_panels * 4 + t]
                     if cutlass.const_expr(not self.same_hdim_kv):
                         for j in cutlass.range_constexpr(2):
-                            pair[half * num_terms + 2 * num_128_tiles + j] = tile[tidx, j, num_128_tiles]
-                for half in cutlass.range_constexpr(2):
-                    for t in cutlass.range_constexpr(num_terms):
-                        acc[t] = acc[t] + pair[half * num_terms + t]
+                            acc_tail[j] = acc_tail[j] + pair_tail[2 * half + j]
                 plane += Int32(2)
             if plane < written:
-                source_row = mdKV_acc[None, plane * Int32(pitch) + seq_id, (0, batch_idx)]
-                tile = cute.flat_divide(cute.flat_divide(source_row, (64,)), (32,))
-                for i in cutlass.range_constexpr(num_128_tiles):
-                    for j in cutlass.range_constexpr(2):
-                        acc[2 * i + j] = acc[2 * i + j] + tile[tidx, j, i]
+                p_ptr = row_ptr + Int64(plane) * plane_stride
+                for panel in cutlass.range_constexpr(num_panels):
+                    v0, v1, v2, v3 = _rank_load_once_f32x4(p_ptr + Int64(panel * 128) + Int64(tidx * Int32(4)))
+                    acc_panels[4 * panel] = acc_panels[4 * panel] + v0
+                    acc_panels[4 * panel + 1] = acc_panels[4 * panel + 1] + v1
+                    acc_panels[4 * panel + 2] = acc_panels[4 * panel + 2] + v2
+                    acc_panels[4 * panel + 3] = acc_panels[4 * panel + 3] + v3
                 if cutlass.const_expr(not self.same_hdim_kv):
+                    source_row = mdKV_acc[None, plane * Int32(pitch) + seq_id, (0, batch_idx)]
                     for j in cutlass.range_constexpr(2):
-                        acc[2 * num_128_tiles + j] = acc[2 * num_128_tiles + j] + tile[tidx, j, num_128_tiles]
-            out_row = mdKV[None, seq_id, (0, batch_idx)]
-            for i in cutlass.range_constexpr(num_128_tiles):
-                for j in cutlass.range_constexpr(2):
-                    dim_idx = tidx // 4 + tidx % 4 * 8 + j * 32 + i * 64
-                    out_row[dim_idx] = mdKV.element_type(acc[2 * i + j])
+                        acc_tail[j] = acc_tail[j] + source_row[self.head_dim_main + j * 32 + tidx]
+            col = (tidx // Int32(8)) * Int32(32) + ((tidx % Int32(8)) // Int32(4)) * Int32(4) + (tidx % Int32(4)) * Int32(8)
+            for panel in cutlass.range_constexpr(num_panels):
+                quad = cute.make_rmem_tensor((4,), Float32)
+                for c in cutlass.range_constexpr(4):
+                    quad[c] = acc_panels[4 * panel + c]
+                transpose_dkv_quad(quad, tidx, 1)
+                store_dkv_quad(out_row, Int32(panel * 128) + col, quad)
             if cutlass.const_expr(not self.same_hdim_kv):
                 for j in cutlass.range_constexpr(2):
                     k = tidx // 2 + j * 16
                     dim_idx = self.head_dim_main + (k // 8) * 16 + k % 8 + (tidx % 2) * 8
-                    out_row[dim_idx] = mdKV.element_type(acc[2 * num_128_tiles + j])
+                    out_row[dim_idx] = mdKV.element_type(acc_tail[j])
 
     @cute.jit
     def launch_rank_fold_convert(self, mdKV_acc: cute.Tensor, mdKV: cute.Tensor, seqlen_kv: Int32, stream: cuda.CUstream):
         """Fold the initialized planes and convert to the public dKV."""
+        fold_rows = 8
         self.rank_fold_convert(mdKV_acc, mdKV, seqlen_kv).launch(
-            grid=[cute.ceil_div(seqlen_kv, self.block_seq), 1, 1],
-            block=[self.num_threads_D_convert, self.num_threads_seq, 1],
+            grid=[cute.ceil_div(seqlen_kv, fold_rows), 1, 1],
+            block=[self.num_threads_D_convert, fold_rows, 1],
             stream=stream,
         )
 
     @cute.jit
     def launch_rank_init(self, mdKV_acc: cute.Tensor, seqlen_kv: Int32, stream: cuda.CUstream):
-        """Clear the conflict-rank workspace once per execution."""
+        """Clear the conflict-rank metadata once per execution, leaving dense planes untouched."""
         self.rank_init(mdKV_acc, seqlen_kv).launch(grid=[RANK_M64_SETUP_CTAS, 1, 1], block=[RANK_M64_THREADS, 1, 1], stream=stream)
 
     @cute.jit
@@ -1158,10 +1265,10 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
         prev_begin = q_offset - prev_size
         prev_size = min(prev_size, self.rank_wave_size(prev_begin, total_q))
         self.rank_setup_a(mdKV_acc, mTopkIdxs, mTopkLength, seqlen_kv, q_offset, prev_begin, prev_size, total_q).launch(
-            grid=[RANK_M64_TAIL_CTAS, 1, 1], block=[RANK_M64_THREADS, 1, 1], stream=stream
+            grid=[self.rank_tail_ctas, 1, 1], block=[RANK_M64_THREADS, 1, 1], stream=stream
         )
         self.rank_setup_b(mdKV_acc, mTopkIdxs, mTopkLength, seqlen_kv, q_offset, self.rank_wave_size(q_offset, total_q), prev_size, total_q).launch(
-            grid=[self.rank_assign_ctas(), 1, 1], block=[RANK_M64_THREADS, 1, 1], stream=stream, use_pdl=True
+            grid=[self.rank_assign_ctas(), 1, 1], block=[self.rank_assign_threads, 1, 1], stream=stream, use_pdl=True
         )
 
     @cute.jit
@@ -1183,15 +1290,15 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
         total_q: Int32,
         stream: cuda.CUstream,
     ):
-        """Add the last wave's records to plane 0 and raise its initialized-plane counts (``finalize_dKV``
+        """Add the last wave's records and multi-segment sums to plane 0 (``finalize_dKV``
         folds the planes while converting)."""
         last_begin = (total_q - Int32(1)) // Int32(self.q_wave_ctas) * Int32(self.q_wave_ctas)
         last_size = self.rank_wave_size(last_begin, total_q)
         self.rank_setup_a(mdKV_acc, mTopkIdxs, mTopkLength, seqlen_kv, last_begin + Int32(self.q_wave_ctas), last_begin, last_size, total_q).launch(
-            grid=[RANK_M64_TAIL_CTAS, 1, 1], block=[RANK_M64_THREADS, 1, 1], stream=stream
+            grid=[self.rank_tail_ctas, 1, 1], block=[RANK_M64_THREADS, 1, 1], stream=stream
         )
         self.rank_setup_b(mdKV_acc, mTopkIdxs, mTopkLength, seqlen_kv, last_begin + Int32(self.q_wave_ctas), Int32(0), last_size, total_q).launch(
-            grid=[self.rank_assign_ctas(), 1, 1], block=[RANK_M64_THREADS, 1, 1], stream=stream, use_pdl=True
+            grid=[self.rank_assign_ctas(), 1, 1], block=[self.rank_assign_threads, 1, 1], stream=stream, use_pdl=True
         )
 
     @cute.jit
@@ -1208,6 +1315,7 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
         problem_shape: Tuple[Int32, Int32, Int32, Tuple[Int32, Int32]],
         mma_reduce_dKV_pipeline,
         slot_begin: Int32 = 0,
+        tail_mask: Optional[Int32] = None,
     ):
         """Conflict-rank records plans: reduce dKV fragments into planes and records (``slot_begin``: first top-k slot of ``mTopkIdxs``)."""
         tdKVtdKV0, tdKVtdKV1, tdKVtdKV2, tdKVtdKV3, tdKVtdKV4 = tdKVtdKV
@@ -1334,15 +1442,24 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
 
                 rdKV4 = self.t2r_dKV_64(tdKVtdKV4)
                 cute.arch.fence_view_async_tmem_load()
-                if blocking:
-                    _partial_cta_sync(self.t2r_dKV4_done_barrier.barrier_id, self.t2r_dKV4_done_barrier.num_threads)
-                else:
-                    self.t2r_dKV4_done_barrier.arrive_unaligned()
+                if cutlass.const_expr(not self.pipelined_qk):
+                    # QK reuses these columns. Make both handoffs consume every loaded word,
+                    # including lanes with no valid KV row. The kernel argument keeps the count unchanged.
+                    barrier = self.t2r_dKV4_done_barrier
+                    words = cute.recast_tensor(rdKV4, Int32)
+                    consumed = Int32(0)
+                    for i in cutlass.range_constexpr(cute.size(words)):
+                        consumed += words[i]
+                    count = Int32(barrier.num_threads) + (consumed & tail_mask)
+                    if blocking:
+                        _partial_cta_sync(barrier.barrier_id, count)
+                    else:
+                        nvvm.barrier_cta_arrive(Int32(barrier.barrier_id).ir_value(), thread_count=count.ir_value(), aligned=False)
 
                 mma_reduce_dKV_pipeline.consumer_release(mma_reduce_dKV_consumer_state)
                 mma_reduce_dKV_consumer_state.advance()
-                # After the dKV4 handoff (it gates the next tile's S MMA): the next tile's record offsets and
-                # head block 0 of a pair publishing the previous tile's adds (the release waits for them).
+                # Prefetch offsets after releasing dKV4. Only the non-pipelined path gates the next S MMA
+                # on this handoff. Head block 0 publishes the previous tile's adds before waiting on its pair.
                 self._prefetch_record_offsets(row_offsets, max_seqlen_kv, rNextIdx, rNextCode, rNextFirst)
                 if cutlass.const_expr(self.rank_pair_heads):
                     if head_block_idx == Int32(0) and tile_index < tile_count - Int32(1):

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Conflict-rank dKV storage for deterministic two-CTA DSA backward (H128 D576).
+"""Conflict-rank dKV storage for deterministic two-CTA DSA backward (H96/H128 D576).
 
 A query wave of ``W`` query pairs (``rounds`` rounds of the cluster pairs the
 device runs at once) accumulates FP32 dKV records. Within one wave, the
@@ -21,14 +21,16 @@ Dense planes. ``P`` is the larger of the expected per-row load of one wave,
 budget), and the planes that fit in the workspace budget ``min(1 GiB - 32 MiB,
 private-plane bytes - 64 KiB)`` next to the fixed regions of the host-sized wave,
 clamped to ``[1, W]`` (``conflict_rank_planes``; ``RankShardReduction.rank_geometry``
-evaluates the same formula). Ranks beyond ``P`` remain exact through the
+evaluates the same formula). Single-round waves with top-k >= 2048 keep at
+least two planes when ``8 * RANK_LOAD_WAVE * K >= S_kv``, subject to the
+same wave clamp. Ranks beyond ``P`` remain exact through the
 overflow records, so ``P`` only trades memory for tail work.
 
-Plane 0 is cleared once per execution. Planes ``k >= 1`` are never cleared:
-each row keeps a high-water mark ``h`` of the planes written so far, the first
-writer of ``(k, row)`` (``k >= h``) stores its record instead of adding it, and
-the fold reads only the row's first ``max(h, 1)`` planes. The mark is one
-64-bit entry per row, ``(h before the stamped wave << 16 | h after it, wave
+No dense plane is cleared per execution: each row keeps a high-water mark ``h``
+of the planes written so far (initialized to 0), the first writer of ``(k, row)``
+(``k >= h``, including plane 0 when ``h == 0``) stores its record instead of
+adding it, and the fold skips unread plane 0 when ``h == 0`` and writes zeros
+directly. The mark is one 64-bit entry per row, ``(h before the stamped wave << 16 | h after it, wave
 stamp)``, updated by the row's rank-0 writer while the other writers of the same
 wave read the ``before`` value, so every writer of one wave sees the same mark.
 
@@ -70,19 +72,22 @@ than top-k 128 that would stride first probe one consecutive wave and take
 consecutive waves when fewer than ``RANK_PROBE_EXCESS_NUM / RANK_PROBE_EXCESS_DEN``
 of its active slots land beyond the dense planes.
 
-Sorted rows. Plans with top-k ``>= RANK_SORT_MIN_TOPK`` sort every query's
-top-k rows by KV range: the leading CTAs of setup launch ``w`` (one per query of
-wave ``w + 1``) write wave ``w + 1``'s rows, and codes, tiles and the duplicate
-tail index slots by sorted position. Plans with top-k lengths and top-k
-``>= RANK_SORT_ROTATE_MIN_TOPK`` rotate the bucket order per wave
-(``RANK_SORT_ROTATE_TILES``); narrower sorting plans alternate the walk direction
-of consecutive waves instead (the kernel's ``_walk_alternates``).
+Sorted rows. Plans with top-k ``>= RANK_SORT_MIN_TOPK`` and KV extent at most
+``RANK_SORT_MAX_KV_ROWS`` sort every query's top-k rows by KV range (beyond
+``RANK_SORT_MAX_KV_ROWS`` the workspace is sparse enough that sorting adds
+setup overhead without improving L2 locality): the leading CTAs of setup launch
+``w`` (one per query of wave ``w + 1``) write wave ``w + 1``'s rows, and codes,
+tiles and the duplicate tail index slots by sorted position. Plans with top-k
+lengths and top-k ``>= RANK_SORT_ROTATE_MIN_TOPK`` rotate the bucket order per
+wave (``RANK_SORT_ROTATE_TILES``); narrower sorting plans alternate the walk
+direction of consecutive waves instead (the kernel's ``_walk_alternates``).
 
-Multi-round waves. ``rank_wave_rounds`` widens top-k 512 waves to three rounds
-of cluster pairs, and top-k 128 waves whose one-round layout keeps fewer than
-``RANK_NARROW_STRIDED_PLANES`` planes to two. (Its three-round top-k 128 case
-needs the three-round layout to keep a round's worth of planes, which no KV
-extent long enough to leave the one-round layout below three planes reaches.)
+Multi-round waves. ``rank_wave_rounds`` widens top-k 512 waves — and sparse
+long-KV top-k 1024/1152 waves with ``S_kv >= 4 * 3 * 74 * K`` — to three
+rounds of cluster pairs, and top-k 128 waves whose one-round layout keeps fewer
+than ``RANK_NARROW_STRIDED_PLANES`` planes to two. (Its three-round top-k 128
+case needs the three-round layout to keep a round's worth of planes, which no
+KV extent long enough to leave the one-round layout below three planes reaches.)
 The ordinal bits of a wave must fit ``RANK_MAX_ORDINAL_WORDS`` words, so the
 interface clamps the pairs per round (``rank_max_round_pairs``).
 
@@ -121,7 +126,8 @@ kernel is a programmatic dependent of the launch before it.
   launches before the first setup).
 
 D576 workspace (32-bit words, ``pitch = round_up(S_kv, 8)``, ``R`` = record width,
-``S = W * K``, regions in this order, see ``rank_offsets``):
+``S = W * K``, ``Sa = rank_aligned_slots(W, K)`` rounded up to 4 words,
+``Ss = W * rank_sorted_stride(K)``, regions in this order, see ``rank_offsets``):
 
 - dense planes: ``P * pitch * R``
 - overflow records: ``S * R`` (the probe counts writers per row in its first ``pitch``
@@ -130,15 +136,16 @@ D576 workspace (32-bit words, ``pitch = round_up(S_kv, 8)``, ``R`` = record widt
 - row state, three wave parities: ``3 * pitch * rank_state_words(W)`` (``ceil(W / 32)``
   ordinal words and one duplicate flag in the last word: 4 words for waves up to
   96 pairs, 8 up to 224)
-- overflow offsets, two parities: ``2 * pitch``
-- per-slot duplicate records, two parities: ``2 * S``
-- overflow row lists, two parities: ``2 * 4 * S`` (row, first record, record count, padding)
-- duplicate row lists, four parities: ``4 * S``
-- per-slot destination codes, two parities: ``2 * S``
+- overflow offsets, two parities: ``2 * pitch`` (also holds the duplicate-row
+  first-write flag when a row has per-slot duplicate records in that wave)
+- per-slot duplicate records, two parities: ``2 * Sa``
+- overflow row lists, two parities: ``2 * 4 * Sa`` (row, first record, record count, padding)
+- duplicate row lists, four parities: ``4 * Sa``
+- per-slot destination codes, two parities: ``2 * Sa``
 - counter region: ``RANK_COUNTER_REGION_WORDS`` (four parities of overflow rows,
   overflow records, duplicate rows and long-chain rows, then the probe's
   beyond-plane and active slot counts and two padding words)
-- sorted top-k rows (sorting plans), three parities: ``3 * S``
+- sorted top-k rows (sorting plans), three parities: ``3 * Ss``
 
 Invariants (asserted by ``conflict_rank_words``): duplicate codes stay below
 ``RANK_FIRST_WRITE`` (``P * pitch + S <= RANK_FIRST_WRITE``), plane counts fit the
@@ -153,6 +160,8 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 from cudnn._cutlass_compat import SmemAllocator
+
+from ._rank_common_sm100 import _rank_clear_row_x4_relaxed, _rank_store_s32_relaxed
 
 RANK_DENSE_BUDGET_BYTES = 1 << 30
 RANK_STATE_WORDS = 4
@@ -179,7 +188,7 @@ RANK_SETUP_NARROW_MIN_CTAS = RANK_TUNED_SM_COUNT // 2
 RANK_SETUP_WIDE_TOPK = 512
 RANK_SETUP_WIDE_MIN_BLOCKS = 4
 RANK_SETUP_WIDE_CTAS = RANK_SETUP_WIDE_MIN_BLOCKS * RANK_TUNED_SM_COUNT
-# From this top-k width on, the wide launch always keeps its tail-only CTAs.
+# From this width on, only unsorted single-round plans with at least two dense planes skip the tail-only CTAs.
 RANK_SETUP_TAIL_TOPK = 2048
 RANK_SETUP_THREADS = 256
 # Long-chain segment sums: four FP32 values per lane and warp.
@@ -237,14 +246,21 @@ RANK_PRIVATE_MARGIN_BYTES = 64 << 10
 # Words of one row's high-water-mark entry (a 64-bit mark and wave stamp).
 RANK_HWM_WORDS = 2
 # Sorted top-k rows: each wave's setup sorts the next wave's queries (one CTA per
-# query) into one of three parities of ``W * K`` words; codes, tiles and the
+# query) into one of three parities of ``W * rank_sorted_stride(K)`` words; codes, tiles and the
 # duplicate tail index slots by sorted position, so a tile's dKV records sit
 # close together in every plane whatever order the caller's top-k uses.
 RANK_SORT_PARITIES = 3
-# Top-k widths that sort (many tiles per query). One sort CTA per wave query
-# precedes the slot-phase CTAs, so the scheduler places the sorts first, on the
-# SMs the previous main kernel frees first, overlapping its last CTAs.
+# Top-k widths that sort (many tiles per query) while KV extents stay small
+# enough for 32 KV-range buckets to retain L2 reuse. Above RANK_SORT_MAX_KV_ROWS
+# each bucket spans tens of MiB of KV and dKV, so the per-wave sort costs more
+# than it saves.
 RANK_SORT_MIN_TOPK = 1024
+RANK_SORT_MAX_KV_ROWS = 131072
+# Wide single-round waves (top-k >= RANK_TWO_PLANE_MIN_TOPK) whose expected
+# per-row collision load stays at least 1 / RANK_TWO_PLANE_LOAD_DEN keep at
+# least two dense planes so rank-1 collisions avoid the exposed overflow tail.
+RANK_TWO_PLANE_MIN_TOPK = 2048
+RANK_TWO_PLANE_LOAD_DEN = 8
 # KV-range buckets of the per-query sort.
 RANK_SORT_BUCKETS = 32
 # Wave v's sort rotates the bucket order by v * RANK_SORT_ROTATE_TILES tiles, so each
@@ -264,11 +280,17 @@ RANK_TAIL_LONG = 16
 RANK_TAIL_GROUP_COLUMNS = 32
 # D576 top-k widths in [RANK_ROUNDS_MIN_TOPK, RANK_ROUNDS_MAX_TOPK] serve
 # RANK_WIDE_ROUNDS rounds of cluster pairs per wave (one setup and one main launch
-# per round group; ordinal masks widen to the larger wave). Wider top-k keeps one
-# round: the doubled overflow area costs dense planes and wave-shared rows (sink
-# prefixes) grow longer overflow chains than the setup saves.
+# per round group; ordinal masks widen to the larger wave). Medium widths up to
+# RANK_SPARSE_ROUNDS_MAX_TOPK (1024/1152) also widen to RANK_WIDE_ROUNDS once the
+# KV extent is sparse enough (``total_s_kv >= RANK_SPARSE_ROUNDS_LOAD_DEN *
+# RANK_WIDE_ROUNDS * RANK_LOAD_WAVE * max_topk``) that the wider wave keeps low
+# per-row collision load and amortizes per-wave setup/drain latency 3x. Wider
+# top-k keeps one round: the tripled overflow area costs dense planes and
+# wave-shared rows grow longer overflow chains than the setup saves.
 RANK_ROUNDS_MIN_TOPK = 512
 RANK_ROUNDS_MAX_TOPK = 512
+RANK_SPARSE_ROUNDS_MAX_TOPK = 1152
+RANK_SPARSE_ROUNDS_LOAD_DEN = 4
 RANK_WIDE_ROUNDS = 3
 # Top-k widths up to this one serve one round per wave when the one-round layout
 # keeps at least RANK_NARROW_STRIDED_PLANES dense planes, with the strided wave
@@ -302,6 +324,12 @@ def rank_d576_record(max_topk: int) -> int:
 def rank_wave_rounds(max_topk: int, total_s_kv: Optional[int] = None) -> int:
     """Return the rounds of cluster pairs one D576 wave serves for a top-k width and KV extent."""
     if RANK_ROUNDS_MIN_TOPK <= int(max_topk) <= RANK_ROUNDS_MAX_TOPK:
+        return RANK_WIDE_ROUNDS
+    if (
+        total_s_kv is not None
+        and RANK_ROUNDS_MAX_TOPK < int(max_topk) <= RANK_SPARSE_ROUNDS_MAX_TOPK
+        and int(total_s_kv) >= RANK_SPARSE_ROUNDS_LOAD_DEN * RANK_WIDE_ROUNDS * RANK_LOAD_WAVE * int(max_topk)
+    ):
         return RANK_WIDE_ROUNDS
     if int(max_topk) <= RANK_NARROW_ROUNDS_TOPK:
         if total_s_kv is not None:
@@ -356,14 +384,34 @@ def rank_load_planes(total_s_kv: int, max_topk: int, record: int, wave: int) -> 
     return max(1, min(wave - 1, RANK_DENSE_BUDGET_BYTES // plane_bytes, load))
 
 
-def _conflict_rank_fixed_words(pitch: int, max_topk: int, record: int, wave: int) -> int:
+def rank_sorted_stride(max_topk: int) -> int:
+    """Return the 16-byte-aligned per-query row stride for sorted top-k rows."""
+    return (int(max_topk) + 3) // 4 * 4
+
+
+def rank_aligned_slots(wave: int, max_topk: int) -> int:
+    """Return the 16-byte-aligned per-parity slot stride (exact wave * max_topk when divisible by 4)."""
+    return (int(wave) * int(max_topk) + 3) // 4 * 4
+
+
+def rank_sort_enabled(max_topk: int, total_s_kv: Optional[int] = None) -> bool:
+    """Return whether D576 conflict-rank waves sort each query's top-k rows."""
+    if int(max_topk) < RANK_SORT_MIN_TOPK:
+        return False
+    return total_s_kv is None or int(total_s_kv) <= RANK_SORT_MAX_KV_ROWS
+
+
+def _conflict_rank_fixed_words(pitch: int, max_topk: int, record: int, wave: int, *, sort_enabled: Optional[bool] = None) -> int:
     """Return the 32-bit words of every D576 region except the dense planes (see the module docstring).
 
     ``RankShardReduction.rank_geometry`` repeats this sum in device arithmetic; keep both in sync.
     """
-    slots = wave * max_topk
+    raw_slots = wave * max_topk
+    slots = rank_aligned_slots(wave, max_topk)
+    sorted_slots = wave * rank_sorted_stride(max_topk)
+    sorts = (max_topk >= RANK_SORT_MIN_TOPK) if sort_enabled is None else bool(sort_enabled)
     return (
-        slots * record
+        raw_slots * record
         + RANK_HWM_WORDS * pitch
         + RANK_STATE_PARITIES * pitch * rank_state_words(wave)
         + 2 * pitch
@@ -372,12 +420,12 @@ def _conflict_rank_fixed_words(pitch: int, max_topk: int, record: int, wave: int
         + RANK_LIST_PARITIES * slots
         + 2 * slots
         + RANK_COUNTER_REGION_WORDS
-        + (RANK_SORT_PARITIES * slots if max_topk >= RANK_SORT_MIN_TOPK else 0)
+        + (RANK_SORT_PARITIES * sorted_slots if sorts else 0)
     )
 
 
 def conflict_rank_planes(total_s_kv: int, max_topk: int, record: int, wave: int) -> int:
-    """Return the D576 dense plane count: the larger of the load estimate and the workspace budget, within ``[1, wave]``.
+    """Return the D576 dense plane count from the load, budget and wide top-k floor, capped at ``rounds * wave``.
 
     The budget fills ``min(RANK_TOTAL_BUDGET_BYTES, private-plane bytes - margin)``
     with the host-wave layout, so the device plane count (same formula, clamped
@@ -397,9 +445,13 @@ def _conflict_rank_planes_for(total_s_kv: int, max_topk: int, record: int, wave:
     plane_bytes = pitch * record * 4
     load = (5 * rounds * RANK_LOAD_WAVE * int(max_topk) + 6 * total_s_kv) // (4 * total_s_kv)
     load = min(load, RANK_DENSE_BUDGET_BYTES // plane_bytes)
+    sorts = rank_sort_enabled(max_topk, total_s_kv)
     budget_bytes = min(RANK_TOTAL_BUDGET_BYTES, pitch * RANK_PRIVATE_ROW_BYTES - RANK_PRIVATE_MARGIN_BYTES)
-    budget = (budget_bytes - 4 * _conflict_rank_fixed_words(pitch, int(max_topk), record, rounds * RANK_HOST_WAVE)) // plane_bytes
-    return max(1, min(rounds * wave, max(load, budget)))
+    budget = (budget_bytes - 4 * _conflict_rank_fixed_words(pitch, int(max_topk), record, rounds * RANK_HOST_WAVE, sort_enabled=sorts)) // plane_bytes
+    min_planes = (
+        2 if (rounds == 1 and int(max_topk) >= RANK_TWO_PLANE_MIN_TOPK and RANK_LOAD_WAVE * int(max_topk) * RANK_TWO_PLANE_LOAD_DEN >= total_s_kv) else 1
+    )
+    return max(1, min(rounds * wave, max(load, budget, min_planes)))
 
 
 def conflict_rank_words(total_s_kv: int, max_topk: int, record: int, wave: int, launch_pairs: Optional[int] = None) -> int:
@@ -426,7 +478,9 @@ def conflict_rank_words(total_s_kv: int, max_topk: int, record: int, wave: int, 
     if rounds == 1 and int(max_topk) > RANK_NARROW_ROUNDS_TOPK and planes > 2:
         # Plans that may stride their waves probe one wave, counting writers per row in the overflow area.
         assert slots * record >= pitch, "the wave-order probe needs an overflow area of at least pitch words"
-    return planes * pitch * record + _conflict_rank_fixed_words(pitch, int(max_topk), record, rounds * slot_wave)
+    return planes * pitch * record + _conflict_rank_fixed_words(
+        pitch, int(max_topk), record, rounds * slot_wave, sort_enabled=rank_sort_enabled(max_topk, total_s_kv)
+    )
 
 
 def conflict_rank_rows(total_s_kv: int, max_topk: int, record: int, wave: int, launch_pairs: Optional[int] = None) -> int:
@@ -762,16 +816,23 @@ class RankShardReduction:
         load = (Int64(5 * rounds * RANK_LOAD_WAVE * self.max_topk) + Int64(6) * Int64(seqlen_kv)) // (Int64(4) * Int64(seqlen_kv))
         load = min(load, Int64(RANK_DENSE_BUDGET_BYTES) // plane_bytes)
         host_wave = rounds * RANK_HOST_WAVE
-        host_slots = Int64(host_wave * self.max_topk)
+        host_raw_slots = Int64(host_wave * self.max_topk)
+        host_slots = Int64(rank_aligned_slots(host_wave, self.max_topk))
+        host_sorted_slots = Int64(host_wave * rank_sorted_stride(self.max_topk))
         fixed_words = (
-            host_slots * record
+            host_raw_slots * record
             + Int64(RANK_HWM_WORDS + RANK_STATE_PARITIES * rank_state_words(host_wave) + 2) * pitch
-            + Int64(2 + 2 * 4 + RANK_LIST_PARITIES + 2 + (RANK_SORT_PARITIES if self.max_topk >= RANK_SORT_MIN_TOPK else 0)) * host_slots
+            + Int64(2 + 2 * 4 + RANK_LIST_PARITIES + 2) * host_slots
+            + (Int64(RANK_SORT_PARITIES) * host_sorted_slots if self.rank_sorts() else Int64(0))
             + Int64(RANK_COUNTER_REGION_WORDS)
         )
         budget_bytes = min(Int64(RANK_TOTAL_BUDGET_BYTES), pitch * Int64(RANK_PRIVATE_ROW_BYTES) - Int64(RANK_PRIVATE_MARGIN_BYTES))
         budget = (budget_bytes - Int64(4) * fixed_words) // plane_bytes
-        planes = max(load, budget)
+        min_planes = Int64(1)
+        if cutlass.const_expr(rounds == 1 and self.max_topk >= RANK_TWO_PLANE_MIN_TOPK):
+            if Int64(RANK_LOAD_WAVE * self.max_topk * RANK_TWO_PLANE_LOAD_DEN) >= Int64(seqlen_kv):
+                min_planes = Int64(2)
+        planes = max(max(load, budget), min_planes)
         planes = min(planes, Int64(self.max_query_pairs_per_wave))
         planes = max(planes, Int64(1))
         return pitch, Int32(planes)
@@ -779,10 +840,11 @@ class RankShardReduction:
     @cute.jit
     def rank_offsets(self, pitch: Int64, planes: Int32):
         """Return the 32-bit word offsets of every workspace region (parity 0 of each rotating buffer)."""
-        slots = Int64(self.max_query_pairs_per_wave * self.max_topk)
+        raw_slots = Int64(self.max_query_pairs_per_wave * self.max_topk)
+        slots = Int64(rank_aligned_slots(self.max_query_pairs_per_wave, self.max_topk))
         record = Int64(self.rank_record)
         records = Int64(planes) * pitch * record
-        marks = records + slots * record
+        marks = records + raw_slots * record
         state = marks + Int64(RANK_HWM_WORDS) * pitch
         offsets = state + Int64(RANK_STATE_PARITIES * rank_state_words(self.max_query_pairs_per_wave)) * pitch
         dup_records = offsets + Int64(2) * pitch
@@ -796,8 +858,8 @@ class RankShardReduction:
     def rank_sorted_base(self, pitch: Int64, planes: Int32, wave_step: Int32) -> Int64:
         """Return the word offset of the sorted top-k rows of the wave with setup step ``wave_step`` (its parity)."""
         counters = self.rank_offsets(pitch, planes)[6]
-        slots = Int64(self.max_query_pairs_per_wave * self.max_topk)
-        return counters + Int64(RANK_COUNTER_REGION_WORDS) + Int64(wave_step % Int32(RANK_SORT_PARITIES)) * slots
+        sorted_slots = Int64(self.max_query_pairs_per_wave * rank_sorted_stride(self.max_topk))
+        return counters + Int64(RANK_COUNTER_REGION_WORDS) + Int64(wave_step % Int32(RANK_SORT_PARITIES)) * sorted_slots
 
     @cute.jit
     def rank_sorted_view(self, mRows: cute.Tensor, mTopkIdxs: cute.Tensor, seqlen_kv: Int32, planes: Int32, wave: Int32, ordinal: Int32):
@@ -812,7 +874,8 @@ class RankShardReduction:
         (``early == 0`` in ``rank_setup``).
         """
         pitch = Int64(cute.round_up(seqlen_kv, 8))
-        base = self.rank_sorted_base(pitch, planes, wave + Int32(RANK_STEP_BIAS)) + Int64(ordinal) * Int64(self.max_topk)
+        sorted_stride = Int64(rank_sorted_stride(self.max_topk))
+        base = self.rank_sorted_base(pitch, planes, wave + Int32(RANK_STEP_BIAS)) + Int64(ordinal) * sorted_stride
         rows = cute.recast_ptr(mRows.iterator, dtype=Int32) + base
         return cute.make_tensor(rows, cute.make_layout((mTopkIdxs.shape[0], mTopkIdxs.shape[1]), stride=(1, (0, 0))))
 
@@ -863,16 +926,19 @@ class RankShardReduction:
             if buckets[item] > buckets[item + 1]:
                 ordered = Int32(0)
         if tidx == Int32(0):
-            sums[RANK_SETUP_THREADS] = Int32(1)
+            sums[RANK_SETUP_THREADS] = Int32(0)
         sums[tidx] = buckets[0]
         cute.arch.barrier()
         if tidx + Int32(1) < Int32(RANK_SETUP_THREADS):
             if buckets[per - 1] > sums[tidx + Int32(1)]:
                 ordered = Int32(0)
-        if ordered == Int32(0):
-            sums[RANK_SETUP_THREADS] = Int32(0)
+        # Several warps may find inversions. Publish one vote per warp to the
+        # CTA-wide disorder flag before choosing the common sort path.
+        inversions = cute.arch.vote_ballot_sync(ordered == Int32(0))
+        if tidx % Int32(32) == Int32(0) and inversions != Uint32(0):
+            cute.arch.atomic_or(sums.iterator + RANK_SETUP_THREADS, Int32(1), sem="relaxed", scope="cta")
         cute.arch.barrier()
-        if sums[RANK_SETUP_THREADS] != Int32(0):
+        if sums[RANK_SETUP_THREADS] == Int32(0):
             for item in cutlass.range_constexpr(per):
                 position = tidx * Int32(per) + Int32(item)
                 if position < Int32(self.max_topk):
@@ -916,7 +982,10 @@ class RankShardReduction:
             cute.arch.barrier()
 
     def rank_sorts(self) -> bool:
-        """Whether this plan sorts each query's top-k rows (``RANK_SORT_MIN_TOPK``)."""
+        """Whether this plan sorts each query's top-k rows (``RANK_SORT_MIN_TOPK`` / ``RANK_SORT_MAX_KV_ROWS``)."""
+        override = getattr(self, "_rank_sort_enabled", None)
+        if override is not None:
+            return bool(override)
         return self.max_topk >= RANK_SORT_MIN_TOPK
 
     def rank_sort_rotates(self, has_length: bool) -> bool:
@@ -989,7 +1058,7 @@ class RankShardReduction:
         pitch = Int64(cute.round_up(seqlen_kv, 8))
         _, _, offsets, _, _, _, _, codes, _ = self.rank_offsets(pitch, planes)
         half = Int64(wave % Int32(2))
-        slots = Int64(self.max_query_pairs_per_wave * self.max_topk)
+        slots = Int64(rank_aligned_slots(self.max_query_pairs_per_wave, self.max_topk))
         code_offset = codes + half * slots + Int64(ordinal * Int32(self.max_topk))
         offset_offset = offsets + half * pitch
         return code_offset, offset_offset, planes * Int32(pitch)
@@ -1203,6 +1272,7 @@ class RankShardReduction:
         mTopkLength: Optional[cute.Tensor],
         records: Int64,
         dup_records: Int64,
+        prev_offsets: Int64,
         row: Int32,
         wave_begin: Int32,
         wave_size: Int32,
@@ -1225,7 +1295,9 @@ class RankShardReduction:
                 if slot < topk:
                     slot_row = Int32(-1)
                     if cutlass.const_expr(self.rank_sorts()):
-                        slot_row = cute.arch.load(cute.recast_ptr(words, dtype=Int32) + sorted_prev + Int64(ordinal * Int32(self.max_topk) + slot), Int32)
+                        slot_row = cute.arch.load(
+                            cute.recast_ptr(words, dtype=Int32) + sorted_prev + Int64(ordinal) * Int64(rank_sorted_stride(self.max_topk)) + Int64(slot), Int32
+                        )
                     else:
                         slot_row = mTopkIdxs[slot, (query, 0)]
                     if slot_row == row:
@@ -1245,12 +1317,16 @@ class RankShardReduction:
                             acc[4 * chunk + 2] = acc[4 * chunk + 2] + v2
                             acc[4 * chunk + 3] = acc[4 * chunk + 3] + v3
                     pending = pending ^ lowest
+        first_write = cute.arch.load(cute.recast_ptr(words + prev_offsets + Int64(row), dtype=Int32), Int32)
         for chunk in cutlass.range_constexpr(chunks):
             if lane + Int32(32 * chunk) < Int32(self.rank_record // 4):
                 column = Int64((lane + Int32(32 * chunk)) * Int32(4))
                 target = floats + Int64(row) * record + column
-                p0, p1, p2, p3 = _rank_load_f32x4(target)
-                rank_store_f32x4(target, p0 + acc[4 * chunk], p1 + acc[4 * chunk + 1], p2 + acc[4 * chunk + 2], p3 + acc[4 * chunk + 3])
+                if first_write != Int32(0):
+                    rank_store_f32x4(target, acc[4 * chunk], acc[4 * chunk + 1], acc[4 * chunk + 2], acc[4 * chunk + 3])
+                else:
+                    p0, p1, p2, p3 = _rank_load_f32x4(target)
+                    rank_store_f32x4(target, p0 + acc[4 * chunk], p1 + acc[4 * chunk + 1], p2 + acc[4 * chunk + 2], p3 + acc[4 * chunk + 3])
 
     def rank_order_probed(self) -> bool:
         """Whether this plan may take consecutive waves after the wave-order probe (one-round waves wider than top-k 128)."""
@@ -1342,9 +1418,11 @@ class RankShardReduction:
 
     @cute.kernel
     def rank_init(self, mRows: cute.Tensor, seqlen_kv: Int32, planes: Int32):
-        """Clear dense plane 0, the high-water marks, every row-state parity and the counters.
+        """Clear the high-water marks, every row-state parity and the counters.
 
-        Planes ``k >= 1`` are not cleared: their first writer stores its record.
+        No dense plane is cleared: every plane (including plane 0) tracks its
+        written rows via the high-water marks so the first writer stores instead
+        of adding, and the fold writes zeros directly for untouched rows.
         """
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -1353,11 +1431,6 @@ class RankShardReduction:
         records, _, _, _, _, _, counters, _, marks = self.rank_offsets(pitch, planes)
         words = cute.recast_ptr(mRows.iterator, dtype=Uint32)
         stride = Int64(nblocks) * Int64(RANK_INIT_THREADS)
-        chunk = Int64(bidx) * Int64(RANK_INIT_THREADS) + Int64(tidx)
-        dense_chunks = pitch * Int64(self.rank_record // 4)
-        while chunk < dense_chunks:
-            _rank_store_zero_x4(words + chunk * Int64(4))
-            chunk += stride
         # Marks and the row-state parities are contiguous.
         chunk = Int64(bidx) * Int64(RANK_INIT_THREADS) + Int64(tidx)
         state_chunks = Int64(RANK_HWM_WORDS + RANK_STATE_PARITIES * rank_state_words(self.max_query_pairs_per_wave)) * pitch // Int64(4)
@@ -1431,7 +1504,8 @@ class RankShardReduction:
                 next_begin = next_begin_alt
                 stride = stride_alt
         topk_width = Int32(self.max_topk)
-        slots = Int64(self.max_query_pairs_per_wave * self.max_topk)
+        slots = Int64(rank_aligned_slots(self.max_query_pairs_per_wave, self.max_topk))
+        sorted_stride = Int64(rank_sorted_stride(self.max_topk))
         state_words = rank_state_words(self.max_query_pairs_per_wave)
         ordinal_words = rank_ordinal_words(self.max_query_pairs_per_wave)
         assert ordinal_words <= RANK_MAX_ORDINAL_WORDS
@@ -1485,7 +1559,7 @@ class RankShardReduction:
                         mTopkLength,
                         rank_wave_query(next_begin, bidx, stride),
                         seqlen_kv,
-                        sorted_rows + sorted_next + Int64(bidx) * Int64(self.max_topk),
+                        sorted_rows + sorted_next + Int64(bidx) * sorted_stride,
                         tidx,
                         ((step + Int32(1 - RANK_STEP_BIAS)) * rotate_step) % Int32(RANK_SORT_BUCKETS),
                     )
@@ -1514,7 +1588,7 @@ class RankShardReduction:
                 if cutlass.const_expr(mTopkLength is not None):
                     cur_extent = Int32(mTopkLength[rank_wave_query(cur_begin, ordinal, stride)])
                 if cutlass.const_expr(self.rank_sorts()):
-                    cur_row = cute.arch.load(sorted_rows + sorted_cur + Int64(slot_index), Int32)
+                    cur_row = cute.arch.load(sorted_rows + sorted_cur + Int64(ordinal) * sorted_stride + Int64(slot), Int32)
                 else:
                     cur_row = mTopkIdxs[slot, (rank_wave_query(cur_begin, ordinal, stride), 0)]
             next_extent = topk_width
@@ -1527,7 +1601,7 @@ class RankShardReduction:
             if slot < prev_extent:
                 if prev_row >= Int32(0) and prev_row < seqlen_kv:
                     for quad in cutlass.range_constexpr(state_words // 4):
-                        _rank_store_zero_x4(words + state_prev + Int64(prev_row) * Int64(state_words) + Int64(4 * quad))
+                        _rank_clear_row_x4_relaxed(words + state_prev + Int64(prev_row) * Int64(state_words) + Int64(4 * quad))
             # Current wave: read its row state and plane marks.
             cur_valid = Int32(0)
             state_0 = Uint32(0)
@@ -1562,10 +1636,23 @@ class RankShardReduction:
             if cur_valid != Int32(0):
                 row = cur_row
                 code_ptr = cute.recast_ptr(words + cur_codes + Int64(slot_index), dtype=Int32)
+                # Planes written before this wave: the stamped entry keeps the
+                # pre-wave mark, so all writers of this row agree on it.
+                written = mark_low & Int32(0xFFFF)
+                if mark_stamp == step:
+                    written = (mark_low >> Int32(16)) & Int32(0xFFFF)
                 if duplicate != Uint32(0):
                     record = cute.arch.atomic_add(records_counter.llvm_ptr, Int32(1), sem="relaxed", scope="gpu")
                     cute.arch.store(cute.recast_ptr(words + cur_dup_records + Int64(slot_index), dtype=Int32), record)
                     cute.arch.store(code_ptr, planes * Int32(pitch) + record)
+                    if written == Int32(0):
+                        # Idempotent across all duplicate slots of this row in this wave:
+                        # record that plane 0 was unwritten before this wave and will be
+                        # populated by this wave's duplicate tail before the next main kernel.
+                        _rank_store_mark(words + marks + Int64(row) * Int64(RANK_HWM_WORDS), Int32(1), step)
+                        _rank_store_s32_relaxed(words + cur_offsets + Int64(row), Int32(1))
+                    else:
+                        _rank_store_s32_relaxed(words + cur_offsets + Int64(row), Int32(0))
                 else:
                     count = Int32(cute.arch.popc(state_0) + cute.arch.popc(state_1) + cute.arch.popc(state_2))
                     conflict = Int32(
@@ -1583,13 +1670,8 @@ class RankShardReduction:
                         conflict = conflict + Int32(
                             cute.arch.popc(state_5 & _rank_lower_mask(ordinal, 5)) + cute.arch.popc(state_6 & _rank_lower_mask(ordinal, 6))
                         )
-                    # Planes written before this wave: the stamped entry keeps the
-                    # pre-wave mark, so all writers of this row agree on it.
-                    written = mark_low & Int32(0xFFFF)
-                    if mark_stamp == step:
-                        written = (mark_low >> Int32(16)) & Int32(0xFFFF)
                     if conflict < planes:
-                        if conflict >= max(written, Int32(1)):
+                        if conflict >= written:
                             cute.arch.store(code_ptr, Int32(RANK_FIRST_WRITE) + conflict * Int32(pitch) + row)
                         else:
                             cute.arch.store(code_ptr, conflict * Int32(pitch) + row)
@@ -1659,6 +1741,7 @@ class RankShardReduction:
                 mTopkIdxs,
                 mTopkLength,
                 records,
+                offsets + half_prev * pitch,
                 dup_records,
                 row_list,
                 dup_list,
@@ -1692,6 +1775,7 @@ class RankShardReduction:
         mTopkIdxs: cute.Tensor,
         mTopkLength: Optional[cute.Tensor],
         records: Int64,
+        prev_offsets: Int64,
         dup_records: Int64,
         row_list: Int64,
         dup_list: Int64,
@@ -1779,6 +1863,7 @@ class RankShardReduction:
                     mTopkLength,
                     records,
                     dup_records + half_prev * slots,
+                    prev_offsets,
                     row,
                     prev_begin,
                     prev_size,
@@ -1857,6 +1942,13 @@ class RankShardReduction:
             # so they skip the tail-only CTAs and size the slot-phase CTAs at
             # about two wave slots per thread.
             wide_ctas = Int32(RANK_SETUP_WIDE_CTAS)
+            # Single-round unsorted plans at large KV extents skip the tail-only
+            # CTAs when dense planes absorb rank-1 collisions (or top-k < 2048):
+            # the slot-phase grid (RANK_SETUP_WORK_CTAS) suffices for the short
+            # tail and lets the next main kernel acquire SMs sooner.
+            if cutlass.const_expr(self.rank_rounds == 1 and not self.rank_sorts()):
+                if planes >= Int32(2) or cutlass.const_expr(self.max_topk < RANK_SETUP_TAIL_TOPK):
+                    wide_ctas = Int32(RANK_SETUP_WORK_CTAS)
             if cutlass.const_expr(self.max_topk < RANK_SETUP_TAIL_TOPK):
                 if planes * Int32(2) >= Int32(self.max_query_pairs_per_wave):
                     wide_ctas = Int32(self.rank_setup_slot_ctas())

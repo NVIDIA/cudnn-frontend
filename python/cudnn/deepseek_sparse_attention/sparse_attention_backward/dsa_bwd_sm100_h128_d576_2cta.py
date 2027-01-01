@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM100 two-CTA sparse-attention backward for BF16 H128 D576/V512.
+"""SM100 two-CTA sparse-attention backward for BF16 H96/H128 D576/V512.
 
 QK and dQ include a D64 tensor-core tail. Gather and relay warps feed the
 cluster-wide score, dP, dQ, and dKV pipelines. Warp tensor cores compute
@@ -47,6 +47,7 @@ from .dsa_bwd_sm100_h128_d576_2cta_rank_shard import (
     RANK_NARROW_ROUNDS_TOPK,
     RANK_RESIDENT_L2_BYTES,
     RANK_RESIDENT_MAX_TOPK,
+    RANK_SORT_MIN_TOPK,
     RANK_STEP_BIAS,
     RankShardReduction,
     rank_reduce_f32x2_evict_first,
@@ -495,6 +496,48 @@ def _load_f32x4(source: cute.Pointer, *, loc=None, ip=None) -> Tuple[Float32, Fl
 
 
 @dsl_user_op
+def _load_f32x4_streaming(source: cute.Pointer, *, loc=None, ip=None) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Load four aligned read-once FP32 accumulator values with a cache-streaming 128-bit load."""
+    source_i64 = source.toint(loc=loc, ip=ip).ir_value()
+    result_type = llvm.StructType.get_literal([T.f32()] * 4)
+    values = llvm.inline_asm(
+        result_type,
+        [source_i64],
+        "ld.global.cs.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), values, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), values, [1], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), values, [2], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), values, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _load_f32x2_streaming(source: cute.Pointer, *, loc=None, ip=None) -> Tuple[Float32, Float32]:
+    """Load two aligned read-once FP32 accumulator values with a cache-streaming 64-bit load."""
+    source_i64 = source.toint(loc=loc, ip=ip).ir_value()
+    result_type = llvm.StructType.get_literal([T.f32()] * 2)
+    values = llvm.inline_asm(
+        result_type,
+        [source_i64],
+        "ld.global.cs.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), values, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), values, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def _load_f32x2(source: cute.Pointer, *, loc=None, ip=None) -> Tuple[Float32, Float32]:
     """Load two aligned FP32 accumulator values with one 64-bit load."""
     source_i64 = source.toint(loc=loc, ip=ip).ir_value()
@@ -699,6 +742,21 @@ def _store_bf16x4_ordinary(destination: cute.Pointer, packed01: cutlass.Uint32, 
     )
 
 
+@dsl_user_op
+def _store_bf16x4_streaming(destination: cute.Pointer, packed01: cutlass.Uint32, packed23: cutlass.Uint32, *, loc=None, ip=None) -> None:
+    """Store four adjacent BF16 outputs with one streaming 64-bit store."""
+    destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
+    llvm.inline_asm(
+        None,
+        [destination_i64, cutlass.Uint32(packed01).ir_value(loc=loc, ip=ip), cutlass.Uint32(packed23).ir_value(loc=loc, ip=ip)],
+        "st.global.cs.v2.b32 [$0], {$1, $2};",
+        "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
 @cute.jit
 def _wave_query_count(total_q: Int32, waves: Int32, wave_width: Int32, strided: Int32, wave: Int32) -> Int32:
     """Queries in ``wave``: strided waves take one query of every block of ``waves`` queries, consecutive waves ``wave_width`` queries.
@@ -856,10 +914,10 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
         # increases TMA pressure and regresses the steady-state schedule.
         self.use_tma_gather4 = TMA_GATHER4_AVAILABLE and num_heads == 96 and not self.deterministic and max_topk != 128
         self.round_head_chunks = num_heads // self.ROUND_K_HEADS
-        # Ordinary H96 only needs three 32-head operands per dV/dK sweep.
-        # Keep the deterministic producer geometry unchanged so its fixed
+        # Ordinary and conflict-rank H96 only need three 32-head operands per dV/dK sweep.
+        # Keep the private-plane deterministic producer geometry unchanged so its fixed
         # reduction schedule remains byte-for-byte equivalent to upstream.
-        self.round_gens_per_group = self.H_TILE_CLUSTER // self.ROUND_K_HEADS if self.deterministic else self.round_head_chunks
+        self.round_gens_per_group = self.H_TILE_CLUSTER // self.ROUND_K_HEADS if (self.deterministic and not self.rank_shard) else self.round_head_chunks
         self.round_gens_per_tile = 4 * self.round_gens_per_group
         assert self.H_TILE_CLUSTER % self.ROUND_K_HEADS == 0
         assert self.ROUND_STAGES in (2, 4, 8)
@@ -1044,16 +1102,16 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
             b_k_half = head_base % self.H_TILE_CTA // self.ROUND_K_HEADS
             accumulate = True if chunk > 0 else first_accumulate
             round_pipeline.consumer_wait(round_consumer_state)
-            if cutlass.const_expr(self.deterministic):
+            if cutlass.const_expr(self.round_gens_per_group != self.round_head_chunks):
                 round_slot = chunk % self.ROUND_STAGES
             else:
                 round_slot = (sweep_index * self.round_head_chunks + chunk) % self.ROUND_STAGES
             self._issue_dkv_pass(dkv_tiled_mma, t_dkv, round_slot_fragments[round_slot], b_fragment, b_k_half, accumulate)
             round_pipeline.consumer_release(round_consumer_state)
             round_consumer_state.advance()
-        if cutlass.const_expr(self.deterministic):
+        if cutlass.const_expr(self.round_gens_per_group != self.round_head_chunks):
             # Preserve the fixed four-generation sweep used by the
-            # deterministic H96 schedule.
+            # deterministic H96 private-plane schedule.
             for _ in cutlass.range_constexpr((-self.round_head_chunks) % self.ROUND_STAGES):
                 round_pipeline.consumer_wait(round_consumer_state)
                 round_pipeline.consumer_release(round_consumer_state)
@@ -1085,8 +1143,8 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
         """Whether the first two dKV ring generations (round-0 dO^T, heads 0-63) stay in TMEM.
 
         The idle second score stage's 32 columns hold them as a K-major TMEM A
-        operand, written once per query by the math warps, so each tile refills
-        the ring 14 times instead of 16 (same MMAs and accumulation order).
+        operand, written once per query by the math warps. This saves two ring
+        refills per tile and preserves the MMAs and accumulation order.
         Two-tile top-k 128 queries keep the full ring.
         """
         return bool(self.deterministic) and bool(self.rank_shard) and self.SCORE_DONE_STAGES == 1 and self.max_topk != 128
@@ -1601,7 +1659,7 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
                 # An ordinary (non-PDL) launch ahead of the workspace init: every later
                 # launch of this execution starts after it completed, so the main
                 # kernels may read the sum-OdO plane before their own dependency waits.
-                odo_rows = problem_shape[0] * Int32(self.H_TILE_CLUSTER)
+                odo_rows = problem_shape[0] * Int32(self.num_heads)
                 self.precompute_odo_kernel(mOut, mdO, sum_odo, problem_shape[0]).launch(
                     grid=[(odo_rows + Int32(self.ODO_PRE_ROWS_PER_BLOCK - 1)) // Int32(self.ODO_PRE_ROWS_PER_BLOCK), 1, 1],
                     block=[32 * self.ODO_PRE_ROWS_PER_BLOCK, 1, 1],
@@ -2714,11 +2772,11 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
         """Whether a separate launch computes every query's O*dO before the main waves.
 
         Two-tile top-k 128 queries would put the O read and reduction on the
-        first tile's dS, so deterministic H128 top-k 128 plans read the folded
+        first tile's dS, so deterministic H96/H128 top-k 128 plans read the folded
         value like the LSE; so do the conflict-rank plans the interface selects
         (``odo_precompute``: KV extents whose gathers stay L2-resident).
         """
-        if not (self.deterministic and self.num_heads == self.H_TILE_CLUSTER):
+        if not (self.deterministic and self.num_heads in (96, self.H_TILE_CLUSTER)):
             return False
         return self.max_topk == 128 or bool(getattr(self, "odo_precompute", False))
 
@@ -2744,8 +2802,8 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
         warp_in_block = tidx // Int32(32)
         lane = tidx % Int32(32)
         row = bidx * Int32(self.ODO_PRE_ROWS_PER_BLOCK) + warp_in_block
-        token = row // Int32(self.H_TILE_CLUSTER)
-        head = row - token * Int32(self.H_TILE_CLUSTER)
+        token = row // Int32(self.num_heads)
+        head = row - token * Int32(self.num_heads)
         if token < total_q:
             dim = lane * Int32(16)
             out_bits = _load_bf16x16_streaming(mOut.iterator + mOut.layout((head, dim, (token, Int32(0)))))
@@ -4095,7 +4153,8 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
             if cutlass.const_expr(self._odo_precomputed()):
                 # Loaded before the LSE fold so both latencies overlap.
                 if rtx < Int32(self.H_TILE_CTA):
-                    neg_sum_odo = sum_odo[odo_head, (token_idx, batch_idx)]
+                    if cutlass.const_expr(self.num_heads == self.H_TILE_CLUSTER) or odo_head < Int32(self.num_heads):
+                        neg_sum_odo = sum_odo[odo_head, (token_idx, batch_idx)]
             self._compute_folded_lse(mLSE, mAttnSink, softmax_stats, token_idx, batch_idx, rank, rtx)
             cute.arch.fence_view_async_shared()
             if my_tile_count > Int32(0):
@@ -4534,14 +4593,18 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
                         )
                         pipe_round.producer_tail(round_tail)
                     if cutlass.const_expr(self._demote_finished_query_operands()):
-                        # Every round load of this query was consumed: return this CTA's head
-                        # half of its evict-last Q and dO lines to the normal eviction priority.
+                        # Every round load of this query was consumed: return this CTA's active head
+                        # rows of its evict-last Q and dO lines to the normal eviction priority.
                         lane = tidx % Int32(32)
                         q_half = mQ_tail.iterator + mQ_tail.layout((rank * Int32(self.H_TILE_CTA), Int32(0), (token_idx, batch_idx)))
                         do_half = mdO.iterator + mdO.layout((rank * Int32(self.H_TILE_CTA), Int32(0), (token_idx, batch_idx)))
-                        for line in cutlass.range(lane, Int32(self.H_TILE_CTA * self.D_QK * 2 // 128), Int32(32), unroll=1):
+                        active_heads = Int32(self.H_TILE_CTA)
+                        if cutlass.const_expr(self.num_heads != self.H_TILE_CLUSTER):
+                            if rank != Int32(0):
+                                active_heads = Int32(self.num_heads - self.H_TILE_CTA)
+                        for line in cutlass.range(lane, active_heads * Int32(self.D_QK * 2 // 128), Int32(32), unroll=1):
                             _l2_demote_line(q_half + line * Int32(64))
-                        for line in cutlass.range(lane, Int32(self.H_TILE_CTA * self.D_HEAD * 2 // 128), Int32(32), unroll=1):
+                        for line in cutlass.range(lane, active_heads * Int32(self.D_HEAD * 2 // 128), Int32(32), unroll=1):
                             _l2_demote_line(do_half + line * Int32(64))
                 elif cutlass.const_expr(mTopkLength is not None and self.max_topk == 128):
                     cute.arch.mbarrier_wait(stationary_tma_mbars, Int32(0))
@@ -6048,7 +6111,7 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministic(TwoCTADeterminis
 
 
 class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard(RankShardReduction, FlashAttentionDSABackwardSm100H128D576TwoCTADeterministic):
-    """Deterministic H128 D576 two-CTA arithmetic with conflict-rank dKV records.
+    """Deterministic H96/H128 D576 two-CTA arithmetic with conflict-rank dKV records.
 
     Each record (``rank_record`` = ``rank_d576_record(K)`` FP32 values, set in
     ``__init__``) holds 512 core values and the D64 dK tail. Top-k widths above
@@ -6067,16 +6130,18 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard(RankSha
         first, so the score GEMM's first two D128 chunks run while D256:512 lands."""
         return self.max_topk != 128 and not self._walk_alternates()
 
-    def __init__(self, *args, rank_rounds: int = 0, odo_precompute: bool = False, **kwargs):
+    def __init__(self, *args, rank_rounds: int = 0, odo_precompute: bool = False, rank_sort: Optional[bool] = None, **kwargs):
         """Widen the wave to ``rank_rounds`` rounds of the device's cluster pairs.
 
         Each cluster's ordinal in the launch indexes its destination codes. The
         plan passes ``rank_wave_rounds(top-k, KV extent)`` as sized for the
         workspace (zero: extent-free default); ``odo_precompute`` selects the
-        O*dO precompute launch for top-k above 128.
+        O*dO precompute launch for top-k above 128; ``rank_sort`` controls
+        per-query KV-range sorting (``None``: default ``max_topk >= RANK_SORT_MIN_TOPK``).
         """
         super().__init__(*args, **kwargs)
         self.odo_precompute = bool(odo_precompute) and self.max_topk != 128
+        self._rank_sort_enabled = None if rank_sort is None else (bool(rank_sort) and self.max_topk >= RANK_SORT_MIN_TOPK)
         self.rank_record = rank_d576_record(self.max_topk)
         self.rank_rounds = int(rank_rounds) if int(rank_rounds) > 0 else rank_wave_rounds(self.max_topk)
         if rank_ordinal_words(self.rank_rounds * self.COMPACT_SLOTS) > RANK_MAX_ORDINAL_WORDS:
@@ -6324,16 +6389,17 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard(RankSha
 
     @cute.jit
     def _fold_load_plane_warp(self, plane_base: cute.Pointer, lane: Int32, core: cute.Tensor, tail: cute.Tensor, item: cutlass.Constexpr[int]):
-        """Load one plane's record slice of this lane: four core float4 columns and the tail float2 pair (of each tail)."""
+        """Load one plane's record slice of this lane: four contiguous core float4s and the tail float2 pair (of each tail)."""
+        source_base = lane * Int32(16)
         for chunk in cutlass.range_constexpr(4):
-            values = _load_f32x4(plane_base + cutlass.Int64(Int32(128 * chunk) + lane * Int32(4)))
+            values = _load_f32x4_streaming(plane_base + cutlass.Int64(source_base + Int32(4 * chunk)))
             for value in cutlass.range_constexpr(4):
                 core[16 * item + 4 * chunk + value] = values[value]
-        tail_0 = _load_f32x2(plane_base + cutlass.Int64(Int32(self.D_HEAD) + lane * Int32(2)))
+        tail_0 = _load_f32x2_streaming(plane_base + cutlass.Int64(Int32(self.D_HEAD) + lane * Int32(2)))
         for value in cutlass.range_constexpr(2):
             tail[4 * item + value] = tail_0[value]
         if cutlass.const_expr(not self.tail_exchange()):
-            tail_1 = _load_f32x2(plane_base + cutlass.Int64(Int32(self.D_QK) + lane * Int32(2)))
+            tail_1 = _load_f32x2_streaming(plane_base + cutlass.Int64(Int32(self.D_QK) + lane * Int32(2)))
             for value in cutlass.range_constexpr(2):
                 tail[4 * item + 2 + value] = tail_1[value]
 
@@ -6351,39 +6417,46 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard(RankSha
     def _fold_row_warp(
         self, floats: cute.Pointer, mdKV: cute.Tensor, marks: cutlass.Int64, plane_stride: cutlass.Int64, row: Int32, planes: Int32, lane: Int32
     ):
-        """Fold one row with one warp: lane ``l`` owns core columns ``128 c + 4 l + v`` and tail columns ``2 l + v``."""
+        """Fold one row with one warp using streaming loads/stores and plane-pair overlap from plane 0; skip unread plane 0 when mark == 0."""
         row_base = floats + cutlass.Int64(row) * cutlass.Int64(self.rank_record)
         acc_core = cute.make_rmem_tensor((16,), Float32)
         acc_core.fill(0.0)
         acc_tail = cute.make_rmem_tensor((2,), Float32)
         acc_tail.fill(0.0)
-        core = cute.make_rmem_tensor((16 * self.FOLD_WARP_PLANE_BATCH,), Float32)
-        tail = cute.make_rmem_tensor((4 * self.FOLD_WARP_PLANE_BATCH,), Float32)
-        # Plane 0 always holds data (it is cleared once per execution).
         mark = cute.arch.load(
             cute.recast_ptr(cute.recast_ptr(floats, dtype=Uint32) + marks + cutlass.Int64(row) * cutlass.Int64(RANK_HWM_WORDS), dtype=Int32), Int32
         )
-        self._fold_load_plane_warp(row_base, lane, core, tail, 0)
-        self._fold_add_plane_warp(acc_core, acc_tail, core, tail, 0)
-        used = min(max(mark & Int32(0xFFFF), Int32(1)), planes)
-        batches = (used - Int32(1)) // Int32(self.FOLD_WARP_PLANE_BATCH)
-        for batch in cutlass.range(batches, unroll=1):
-            batch_base = row_base + cutlass.Int64(Int32(1) + batch * Int32(self.FOLD_WARP_PLANE_BATCH)) * plane_stride
-            for item in cutlass.range_constexpr(self.FOLD_WARP_PLANE_BATCH):
-                self._fold_load_plane_warp(batch_base + cutlass.Int64(item) * plane_stride, lane, core, tail, item)
-            for item in cutlass.range_constexpr(self.FOLD_WARP_PLANE_BATCH):
-                self._fold_add_plane_warp(acc_core, acc_tail, core, tail, item)
-        for plane in cutlass.range(Int32(1) + batches * Int32(self.FOLD_WARP_PLANE_BATCH), used, unroll=1):
-            self._fold_load_plane_warp(row_base + cutlass.Int64(plane) * plane_stride, lane, core, tail, 0)
-            self._fold_add_plane_warp(acc_core, acc_tail, core, tail, 0)
-        for chunk in cutlass.range_constexpr(4):
-            for value in cutlass.range_constexpr(4):
-                # Physical column 128 c + 4 l + v holds logical column
-                # 128 c + 32 (l / 8) + 8 v + 4 ((l % 8) / 4) + l % 4.
-                logical = Int32(128 * chunk + 8 * value) + lane // Int32(8) * Int32(32) + lane % Int32(8) // Int32(4) * Int32(4) + lane % Int32(4)
-                mdKV[logical, row, (0, 0)] = mdKV.element_type(acc_core[4 * chunk + value])
-        for value in cutlass.range_constexpr(2):
-            mdKV[Int32(self.D_HEAD) + lane * Int32(2) + Int32(value), row, (0, 0)] = mdKV.element_type(acc_tail[value])
+        used = min(mark & Int32(0xFFFF), planes)
+        if used > Int32(0):
+            core = cute.make_rmem_tensor((16 * self.FOLD_WARP_PLANE_BATCH,), Float32)
+            tail = cute.make_rmem_tensor((4 * self.FOLD_WARP_PLANE_BATCH,), Float32)
+            batches = used // Int32(self.FOLD_WARP_PLANE_BATCH)
+            for batch in cutlass.range(batches, unroll=1):
+                batch_base = row_base + cutlass.Int64(batch * Int32(self.FOLD_WARP_PLANE_BATCH)) * plane_stride
+                for item in cutlass.range_constexpr(self.FOLD_WARP_PLANE_BATCH):
+                    self._fold_load_plane_warp(batch_base + cutlass.Int64(item) * plane_stride, lane, core, tail, item)
+                for item in cutlass.range_constexpr(self.FOLD_WARP_PLANE_BATCH):
+                    self._fold_add_plane_warp(acc_core, acc_tail, core, tail, item)
+            for plane in cutlass.range(batches * Int32(self.FOLD_WARP_PLANE_BATCH), used, unroll=1):
+                self._fold_load_plane_warp(row_base + cutlass.Int64(plane) * plane_stride, lane, core, tail, 0)
+                self._fold_add_plane_warp(acc_core, acc_tail, core, tail, 0)
+        source_base = lane * Int32(16)
+        chunk = source_base // Int32(32) * Int32(32)
+        a0 = source_base % Int32(32) // Int32(4)
+        out_row = mdKV[None, row, (0, 0)]
+        for b in cutlass.range_constexpr(4):
+            output_base = chunk + a0 + Int32(b * 8)
+            if cutlass.const_expr(mdKV.element_type == Float32):
+                _store_f32x4(out_row.iterator + output_base, acc_core[b], acc_core[b + 4], acc_core[b + 8], acc_core[b + 12])
+            else:
+                packed01 = _dq_pack_bf16x2(acc_core[b], acc_core[b + 4])
+                packed23 = _dq_pack_bf16x2(acc_core[b + 8], acc_core[b + 12])
+                _store_bf16x4_streaming(out_row.iterator + output_base, packed01, packed23)
+        tail_base = Int32(self.D_HEAD) + lane * Int32(2)
+        if cutlass.const_expr(mdKV.element_type == Float32):
+            rank_store_f32x2(out_row.iterator + tail_base, acc_tail[0], acc_tail[1])
+        else:
+            _dq_store_bf16x2_streaming(out_row.iterator + tail_base, _dq_pack_bf16x2(acc_tail[0], acc_tail[1]))
 
     @cute.jit
     def _fold_load_plane(self, plane_base: cute.Pointer, unit: Int32, is_core: cutlass.Boolean, values: cute.Tensor, item: cutlass.Constexpr[int]):
@@ -6432,8 +6505,9 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard(RankSha
         Thread ``u < 128`` of a row owns core columns ``4 u + v``; thread
         ``128 + l`` owns tail columns ``2 l + v`` of both CTA-rank tails.
         Plans with fewer than ``FOLD_SPLIT_MIN_PLANES`` planes fold one row
-        per warp instead. Plane 0 is loaded together with the row's
-        high-water mark, later planes in batches; every element keeps the
+        per warp instead. The row's high-water mark is loaded first: untouched
+        rows (mark == 0) skip plane 0 and store zeros directly, while touched
+        rows load plane 0 and later planes in batches; every element keeps the
         plane order.
         """
         physical_block, _, _ = cute.arch.block_idx()
@@ -6464,23 +6538,24 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard(RankSha
                     acc = cute.make_rmem_tensor((4,), Float32)
                     acc.fill(0.0)
                     values = cute.make_rmem_tensor((4 * self.FOLD_PLANE_BATCH,), Float32)
-                    # Plane 0 always holds data (it is cleared once per execution).
+                    # Skip reading plane 0 when no wave touched this row (mark == 0).
                     mark = cute.arch.load(
                         cute.recast_ptr(cute.recast_ptr(floats, dtype=Uint32) + marks + cutlass.Int64(row) * cutlass.Int64(RANK_HWM_WORDS), dtype=Int32), Int32
                     )
-                    self._fold_load_plane(row_base, unit, is_core, values, 0)
-                    self._fold_add_plane(acc, is_core, values, 0)
-                    used = min(max(mark & Int32(0xFFFF), Int32(1)), planes)
-                    batches = (used - Int32(1) + Int32(self.FOLD_PLANE_BATCH - 1)) // Int32(self.FOLD_PLANE_BATCH)
-                    for batch in cutlass.range(batches, unroll=1):
-                        first = Int32(1) + batch * Int32(self.FOLD_PLANE_BATCH)
-                        batch_base = row_base + cutlass.Int64(first) * plane_stride
-                        for item in cutlass.range_constexpr(self.FOLD_PLANE_BATCH):
-                            if first + Int32(item) < used:
-                                self._fold_load_plane(batch_base + cutlass.Int64(item) * plane_stride, unit, is_core, values, item)
-                        for item in cutlass.range_constexpr(self.FOLD_PLANE_BATCH):
-                            if first + Int32(item) < used:
-                                self._fold_add_plane(acc, is_core, values, item)
+                    used = min(mark & Int32(0xFFFF), planes)
+                    if used > Int32(0):
+                        self._fold_load_plane(row_base, unit, is_core, values, 0)
+                        self._fold_add_plane(acc, is_core, values, 0)
+                        batches = (used - Int32(1) + Int32(self.FOLD_PLANE_BATCH - 1)) // Int32(self.FOLD_PLANE_BATCH)
+                        for batch in cutlass.range(batches, unroll=1):
+                            first = Int32(1) + batch * Int32(self.FOLD_PLANE_BATCH)
+                            batch_base = row_base + cutlass.Int64(first) * plane_stride
+                            for item in cutlass.range_constexpr(self.FOLD_PLANE_BATCH):
+                                if first + Int32(item) < used:
+                                    self._fold_load_plane(batch_base + cutlass.Int64(item) * plane_stride, unit, is_core, values, item)
+                            for item in cutlass.range_constexpr(self.FOLD_PLANE_BATCH):
+                                if first + Int32(item) < used:
+                                    self._fold_add_plane(acc, is_core, values, item)
                     if is_core:
                         chunk = unit // Int32(32)
                         lane = unit % Int32(32)

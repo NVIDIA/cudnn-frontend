@@ -203,7 +203,7 @@ def check_batch(samples, backward, indexer_topk=0, targets=None, *, invariant_na
 # Deterministic dKV storage of SM100/SM103 plans (``deterministic_dkv_mode``). Each layout lists heads, QK
 # dimension, Top-K, dtype, the two sequences' query and KV lengths, the mode, and the backend/layout that the
 # packed batch must select. The packed batches span several waves: records waves hold 148 queries, chain waves
-# 296 query positions, H128 D512 waves up to 74 queries, and H128 D576 waves one query per two-SM cluster.
+# 296 query positions, H128 D512 waves up to 74 queries, and H96/H128 D576 waves one query per two-SM cluster.
 # The KV extents keep fewer dense planes than a wave has queries, so rows shared by many queries of a wave
 # also take overflow records.
 CONFLICT_RANK_CAPABILITIES = ((10, 0), (10, 3))
@@ -216,6 +216,8 @@ DKV_LAYOUTS = {
     "shards-h64-d512-k64-bf16": (64, 512, 64, torch.bfloat16, (17, 300), (1000, 1000), "shards", "generic_m64/shards"),
     "rank-fused-h128-d512-k128-bf16": (128, 512, 128, torch.bfloat16, (40, 60), (8192, 16384), "records", "h128_2cta_m64/rank-fused"),
     "rank-setup-h128-d512-k1024-bf16": (128, 512, 1024, torch.bfloat16, (40, 60), (8192, 16384), "records", "h128_2cta_m64/rank-setup"),
+    "rank-h96-d576-k128-bf16": (96, 576, 128, torch.bfloat16, (17, 60), (8192, 16384), "records", "h96_d576_2cta_m64/rank-1-round"),
+    "rank-sorted-h96-d576-k1024-bf16": (96, 576, 1024, torch.bfloat16, (17, 60), (2200, 2201), "records", "h96_d576_2cta_m64/rank-1-round/sorted"),
     "rank-h128-d576-k128-bf16": (128, 576, 128, torch.bfloat16, (17, 60), (8192, 16384), "records", "h128_d576_2cta_m64/rank-1-round"),
     "rank-sorted-h128-d576-k1024-bf16": (128, 576, 1024, torch.bfloat16, (17, 60), (2200, 2201), "records", "h128_d576_2cta_m64/rank-1-round/sorted"),
 }
@@ -226,6 +228,7 @@ DKV_SELECTION_LAYOUTS = (
     "chain-h64-d512-k128-bf16",
     "rank-fused-h128-d512-k128-bf16",
     "rank-setup-h128-d512-k1024-bf16",
+    "rank-h96-d576-k128-bf16",
     "rank-h128-d576-k128-bf16",
 )
 DKV_REPLAY_CASES = (
@@ -234,8 +237,8 @@ DKV_REPLAY_CASES = (
     + [pytest.param("shards-h64-d512-k64-bf16", "ragged", id="shards-h64-d512-k64-bf16-ragged-bprop")]
 )
 # Results that stay batch invariant while every batch keeps the plan's layout: forward results and dQ, and dSink
-# for the generic M64 kernel, whose single warp per head sees a uniform query shift only as a lane rotation. H128
-# two-CTA plans sum dSink in an order that follows query positions, and H128 D576 plans that sort Top-K rows order
+# for the generic M64 kernel, whose single warp per head sees a uniform query shift only as a lane rotation.
+# Two-CTA plans sum dSink in an order that follows query positions, and H96/H128 D576 plans that sort Top-K rows order
 # a query's dQ terms by the batch's KV extent and the query's wave.
 BATCH_INVARIANT_RESULTS = ("out", "max_logits", "lse", "dq")
 GENERIC_BATCH_INVARIANT_RESULTS = BATCH_INVARIANT_RESULTS + ("d_sink",)
@@ -247,6 +250,7 @@ DKV_MODE_PAIRS = {
     "chain-vs-shards-h64-d512-k128-bf16": ("chain-h64-d512-k128-bf16", "chain", "shards", ("out", "max_logits", "lse", "d_sink")),
     "rank-vs-private-planes-h128-d512-k128-bf16": ("rank-fused-h128-d512-k128-bf16", "records", "shards", BATCH_INVARIANT_RESULTS),
     "rank-vs-private-planes-h128-d512-k1024-bf16": ("rank-setup-h128-d512-k1024-bf16", "records", "shards", BATCH_INVARIANT_RESULTS),
+    "rank-vs-private-planes-h96-d576-k128-bf16": ("rank-h96-d576-k128-bf16", "records", "shards", BATCH_INVARIANT_RESULTS),
     "rank-vs-private-planes-h128-d576-k128-bf16": ("rank-h128-d576-k128-bf16", "records", "shards", BATCH_INVARIANT_RESULTS),
 }
 
@@ -287,10 +291,9 @@ def layout_sequences(layout, selection="full", seed=20261106):
 def dkv_route(inputs, dkv_mode):
     """Return ``backend/layout`` of the deterministic backward plan the wrapper builds for these inputs.
 
-    Records plans that interleave their waves append ``/strided``; H128 D576 plans that sort Top-K rows ``/sorted``.
+    Records plans that interleave their waves append ``/strided``; H96/H128 D576 plans that sort Top-K rows ``/sorted``.
     """
     from cudnn.deepseek_sparse_attention.sparse_attention_backward import _interface_sm100, _interface_sm100_d576
-    from cudnn.deepseek_sparse_attention.sparse_attention_backward.dsa_bwd_sm100_h128_d576_2cta_rank_shard import RANK_SORT_MIN_TOPK
 
     q, kv, idx = inputs["q"], inputs["kv"], inputs["topk_idxs"]
     total_q, heads, dim = q.shape
@@ -317,7 +320,7 @@ def dkv_route(inputs, dkv_mode):
     else:
         rounds = _interface_sm100_d576._rank_shard_rounds(kv.shape[0], idx.shape[1], True, heads, plan._dkv_mode)
         layout = f"rank-{rounds}-round" if rounds else "private-planes"
-        layout += "/sorted" if rounds and idx.shape[1] >= RANK_SORT_MIN_TOPK else ""
+        layout += "/sorted" if _interface_sm100_d576._rank_shard_sort(kv.shape[0], idx.shape[1], True, heads, plan._dkv_mode) else ""
     return f"{backend}/{layout}"
 
 
@@ -444,7 +447,7 @@ class TestDSADeterministicDKV:
 
     Every case runs the public wrappers with ``deterministic=True`` and asserts the backend and dKV layout
     that its batches select: conflict-rank records (consecutive and strided waves), the chain relay and the
-    shard layout of the generic M64 kernel, and the H128 D512 (fused and per-wave-setup) and H128 D576
+    shard layout of the generic M64 kernel, and the H128 D512 (fused and per-wave-setup) and H96/H128 D576
     (Top-K 128, and Top-K 1024 with sorted rows) conflict-rank layouts. Replay compares every forward result
     and dQ, dKV and dSink as raw bytes across fresh outputs, caller workspaces filled with different byte
     patterns, and concurrent side-stream work; an independent numerical reference checks the first
@@ -452,24 +455,24 @@ class TestDSADeterministicDKV:
     with shard layouts.
 
     Neighbor isolation keeps the shapes and changes the other sequence's values, Top-K selection and
-    lengths; every result of the target keeps its bytes. H128 D576 one-round plans wider than Top-K 128
+    lengths; every result of the target keeps its bytes. H96/H128 D576 one-round plans wider than Top-K 128
     that would stride their waves choose the wave order from the batch's indices, so a neighbor can change
     their results; the D576 cases here keep enough dense planes not to stride.
 
     Batch invariance is partial. Moving, packing or duplicating a sequence checks the forward results and
     dQ, and for the generic M64 kernel also dSink, while every batch keeps the plan's layout. The generic
     plans reduce dSink with one warp per head, so a uniform shift of the queries only rotates its lanes;
-    records and chain plans give the shard plans' dSink bits. H128 two-CTA plans sum dSink in an order that
+    records and chain plans give the shard plans' dSink bits. Two-CTA plans sum dSink in an order that
     follows the query positions, as on develop. dKV is not batch invariant on any layout once a batch spans
     several waves (develop's shard layouts change it too): a conflict-rank layout ranks a KV row's writers by
     their wave position and sizes its dense planes from the batch's KV extent, the shard layouts take their
     shard count from the batch's query extent and fold shards in groups, and the default mode picks the
-    layout from the batch's extents. dQ is not batch invariant for H128 D576 plans that sort Top-K rows
-    (Top-K 1024 and wider), which order a query's rows by ranges of the batch's KV extent and alternate the
-    walk direction between waves. Two further dQ gaps are not exercised here: records plans add a query's
+    layout from the batch's extents. H96/H128 D576 conflict-rank plans with Top-K >= 1024 and at most
+    131072 KV rows sort by ranges of the batch's KV extent, so dQ can change. The Top-K 1024 cases here
+    alternate the walk direction between waves. Two further dQ gaps are not exercised here: records plans add a query's
     dQ in two partials once the batch's KV extent selects split pairs, and chain plans order a query's
     tiles by the rows it shares with every active query of its wave. Records plans without split pairs,
-    shard plans and H128 plans without sorting compute the same dQ whichever dKV storage they select.
+    shard plans and two-CTA plans without sorting compute the same dQ whichever dKV storage they select.
     SM107 plans keep the shard layouts (``TestDSA``).
     """
 

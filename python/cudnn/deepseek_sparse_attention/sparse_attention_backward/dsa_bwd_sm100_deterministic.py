@@ -877,17 +877,22 @@ class FlashAttentionDSABackwardSm100DeterministicRankShard(_ConflictRankPlan, Ra
     rank_shard = True
     rank_bits_in_main = True
 
+    @property
+    def pipelined_qk(self) -> bool:
+        """The compact D576 schedule reuses the dKV tail's TMEM for the next QK."""
+        return not self.rank_compact_d576
+
     def __init__(self, *args, num_heads: int, rank_wave: int, rank_mode: int, **kwargs):
         """Take the plan's head count and wave settings (``rank_m64_plan_config``, which also sizes the workspace).
 
         64 < ``num_heads`` <= 128 runs both head blocks of a query as a two-CTA cluster. ``rank_wave`` is the
         wave's query count and ``rank_mode`` the ``rank_m64_mode`` bits (1: interleaved waves, 2: split pairs).
         """
+        # The base constructor selects the TMEM layout from pipelined_qk.
+        self.rank_pair_heads = 64 < int(num_heads) <= 128
         super().__init__(*args, **kwargs)
         if rank_wave not in (RANK_M64_WAVE, RANK_M64_WAVE // 2) or not 0 <= int(rank_mode) <= 3:
             raise ValueError(f"unsupported conflict-rank records wave configuration: wave {rank_wave}, mode {rank_mode}")
-        if 64 < int(num_heads) <= 128:
-            self.rank_pair_heads = True
         self.q_wave_ctas = int(rank_wave)
         self.rank_strided = bool(int(rank_mode) & 1)
         self.rank_split_slots = bool(int(rank_mode) & 2)
@@ -932,7 +937,7 @@ class FlashAttentionDSABackwardSm100DeterministicRankShard(_ConflictRankPlan, Ra
         problem_shape: Tuple[Int32, Int32, Int32, Tuple[Int32, Int32]],
         stream: cuda.CUstream,
     ):
-        """Finish the last wave: add its records to plane 0 and raise its rows' initialized-plane counts (``finalize_dKV``
+        """Finish the last wave: add its records and multi-segment sums to plane 0 (``finalize_dKV``
         folds the planes)."""
         self.launch_rank_final(mdKV_acc, mTopkIdxs, mTopkLength, problem_shape[1], problem_shape[0], stream)
 
