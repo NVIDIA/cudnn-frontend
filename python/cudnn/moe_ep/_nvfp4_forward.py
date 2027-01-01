@@ -388,9 +388,6 @@ class ExpertForward:
         if self.auto_fc1_norm:
             self.prob_all = torch.empty(state.rows, device=dev, dtype=torch.float32)
             self.a_amax_u32 = torch.zeros((e,), device=dev, dtype=torch.uint32)
-            self._e_valid = torch.empty((e,), device=dev, dtype=torch.bool)
-            self._e_pos = torch.empty((e,), device=dev, dtype=torch.bool)
-            self._e_one = torch.ones((e,), device=dev, dtype=torch.float32)
             self.preact_amax = ForwardPreactAmax(state, self.tiles)
             self.act_from_preact = ForwardPackAFromPreact(state, self.tiles, self.act_data, self.act_scales)
         else:
@@ -476,12 +473,10 @@ class ExpertForward:
                     owners, self.bounds, base, self.prob, self.prob_all, alpha1, self.acc1.view(-1), record.fc1_preact.view(-1), self.a_amax_u32, stream
                 )
             a_amax = self.a_amax_u32.view(torch.float32)
-            torch.gt(a_amax, 0.0, out=self._e_valid)
-            torch.le(a_amax, _FP32_MAX, out=self._e_pos)
-            self._e_valid.logical_and_(self._e_pos)
-            torch.where(self._e_valid, a_amax, self._e_one, out=self._rt_fc1_norm)
+            # The reduction only admits finite nonnegative maxima. Give all-zero
+            # experts the largest norm so they are neutral in the WGrad minimum.
+            torch.clamp_min(a_amax, _AUTO_NORM_TARGET / _AUTO_NORM_MAX, out=self._rt_fc1_norm)
             self._rt_fc1_norm.reciprocal_().mul_(_AUTO_NORM_TARGET).clamp_(_AUTO_NORM_MIN, _AUTO_NORM_MAX)
-            torch.where(self._e_valid, self._rt_fc1_norm, self._e_one, out=self._rt_fc1_norm)
             norm2 = self._rt_fc1_norm
             torch.mul(w_alpha2, w_fc1_norm, out=self._rt_fc2_alpha)
             self._rt_fc2_alpha.div_(norm2)

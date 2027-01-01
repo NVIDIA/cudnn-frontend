@@ -235,6 +235,12 @@ class MoeEpNvfp4Function(torch.autograd.Function):
             raise ValueError("accumulate_wgrad=True requires w1_main_grad and w2_main_grad")
         caller_targets: dict[str, torch.Tensor] = {}
         if w1_main_grad is not None:
+            # Bind the same expert tensors for alias validation and backward, even
+            # if the caller subsequently reorders or refills its lists.
+            if isinstance(w1_main_grad, Sequence) and not isinstance(w1_main_grad, (str, bytes)):
+                w1_main_grad = tuple(w1_main_grad)
+            if isinstance(w2_main_grad, Sequence) and not isinstance(w2_main_grad, (str, bytes)):
+                w2_main_grad = tuple(w2_main_grad)
             _, _, mg_named, _ = st._prepare_gradients(w1_main_grad, w2_main_grad)
             validate_training_non_aliasing(mg_named)
             caller_targets.update(mg_named)
@@ -430,7 +436,8 @@ def nvfp4_moe_ep_apply(
           ``Sequence[torch.Tensor]`` of ``E_local`` contiguous 16-byte-aligned non-negative-view
           FP32 expert slices; contiguous slabs are zero-copy, non-contiguous lists stage and
           copy back), WGrad writes/accumulates into them and autograd returns ``None`` for
-          ``grad_w1`` / ``grad_w2``. Eager windowed WGrad may stage gradients as described in
+          ``grad_w1`` / ``grad_w2``. Forward binds the expert tensors. Keep their storage
+          valid through backward. Eager windowed WGrad may stage gradients as described in
           :meth:`MoeEp.training_backward`. ``accumulate_wgrad=True`` requires both
           ``w1_main_grad`` and ``w2_main_grad``.
         - **Dtype conversion**: ``grad_output`` is converted to contiguous BF16 before

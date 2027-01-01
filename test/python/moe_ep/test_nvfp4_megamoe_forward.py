@@ -1319,3 +1319,99 @@ def test_nvfp4_exact_current_scaling_adversarial_paths_and_stability(caplog):
             assert torch.allclose(dx_df, dx_in, atol=1e-3, rtol=1e-3)
             assert torch.allclose(dw1_df, dw1_w, atol=1e-2, rtol=1e-2)
             assert torch.allclose(dw2_df, dw2_w, atol=1e-2, rtol=1e-2)
+
+
+def _small_nvfp4_problem(i=256, *, fused=False):
+    t, e, h = 16, 2, 256
+    cfg = MoeEpConfig(
+        model=MoeEpModelConfig(num_experts=e, hidden_size=h, intermediate_size=i, top_k=2),
+        parallel=MoeEpParallelConfig(max_tokens_per_rank=t),
+        data_path=MoeEpDataPathConfig.nvfp4_training(nvfp4_fused_forward=fused, stochastic_rounding=False),
+    )
+    x = torch.ones((t, h), device="cuda", dtype=torch.bfloat16)
+    ids = torch.arange(e, device="cuda", dtype=torch.int32).repeat(t, 1)
+    probs = torch.full((t, e), 0.5, device="cuda")
+    w1 = torch.full((e, 2 * i, h), 1 / (64 * h), device="cuda")
+    w2 = torch.full((e, h, i), 1 / h, device="cuda")
+    return cfg, x, ids, probs, w1, w2
+
+
+@pytest.mark.parametrize("i", [256, 96])
+def test_nvfp4_zero_weight_route_preserves_small_dw2(i):
+    """A routed expert with zero weighted A must not set the shared WGrad scale."""
+    _require_sm100()
+    from determinism_utils import assert_replays
+
+    cfg, x, ids, probs, w1, w2 = _small_nvfp4_problem(i)
+    probs[:, 0] = 1
+    probs[:, 1] = 0
+    with MoeEp(cfg) as op:
+        op.prepare_training(device="cuda")
+        fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=False)
+
+        def run():
+            rec = op.alloc_training_forward_outputs()
+            y = op.training_forward(x, ids, probs, weights=fw, out=rec)
+            dx, dp, operands = op.training_backward(x, ids, probs, weights=bw, forward_record=rec, rng_offset=0)
+            dw1, dw2 = torch.empty_like(w1), torch.empty_like(w2)
+            op.training_wgrad(operands, dw1=dw1, dw2=dw2)
+            return dict(y=y, dx=dx, dp=dp, dw1=dw1, dw2=dw2, norms=rec.activation_norms, scales=torch.cat(operands.encoding_norms))
+
+        result = assert_replays(run, repeats=3)
+        # g = u = 1/64, dA = 1. A zero probability still has a nonzero derivative.
+        g = torch.tensor(1 / 64, device="cuda")
+        a = F.silu(g) * g
+        torch.testing.assert_close(result["dw2"][0], (len(x) * a).expand_as(w2[0]), rtol=0.1, atol=0)
+        assert not result["dw2"][1].count_nonzero()
+        assert (result["dp"][:, 1] > 0).all()
+        torch.testing.assert_close(result["norms"][0, 1], 672 / a)
+        torch.testing.assert_close(result["scales"][2], 672 / (4 * a))
+        torch.testing.assert_close(result["scales"][1], 672 / (F.silu(g) * (1 + g * torch.sigmoid(-g))))
+
+
+def test_nvfp4_main_grad_list_mutation_cannot_redirect_backward():
+    _require_sm100()
+    from cudnn.moe_ep import nvfp4_moe_ep_apply
+
+    cfg, x, ids, probs, w1, w2 = _small_nvfp4_problem()
+    with MoeEp(cfg) as op:
+        op.prepare_training(device="cuda")
+        before = w1.clone(), w2.clone()
+        dw1 = torch.zeros_like(w1)
+        targets1, targets2 = list(dw1.unbind()), [torch.zeros_like(row) for row in w2]
+        original2 = tuple(targets2)
+        y = nvfp4_moe_ep_apply(x.requires_grad_(), probs, w1, w2, ids, op, w1_main_grad=targets1, w2_main_grad=targets2)
+        targets1[:] = w1.unbind()
+        targets2[:] = w2.unbind()
+        y.backward(torch.ones_like(y))
+        assert torch.equal(w1, before[0]) and torch.equal(w2, before[1])
+        assert (dw1 > 0).all() and (torch.stack(original2) > 0).all()
+
+
+def test_nvfp4_delayed_history_ages_only_on_valid_observations():
+    _require_sm100()
+    from cudnn.moe_ep import MoeEpNvfp4ScaleState
+
+    cfg, x, ids, probs, w1, w2 = _small_nvfp4_problem(fused=True)
+    with MoeEp(cfg) as op:
+        op.prepare_training(device="cuda")
+        fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=True)
+        rec = op.alloc_training_forward_outputs()
+        state = MoeEpNvfp4ScaleState.create(2, "cuda", history_len=2)
+        # An outlier in slot 0 would survive forever if only odd steps have data.
+        state.amax_history[:, 0] = 1e6
+        state.dgu_amax_history.fill_(1e6)
+        state.cursor.fill_(1)
+        state.dgu_cursor.fill_(1)
+        for step in range(3):
+            routes = torch.ones_like(ids) if step == 1 else ids
+            dy = torch.zeros_like(x) if step == 1 else x
+            op.training_forward(x, routes, probs, weights=fw, out=rec, scale_state=state)
+            op.training_backward(dy, routes, probs, weights=bw, forward_record=rec, scale_state=state)
+            maxima = torch.stack((state.amax_history[:, 0].max(), state.dgu_amax_history.max()))
+            if step < 2:
+                assert (maxima == 1e6).all()
+        assert ((maxima > 0) & (maxima < 1)).all()
+        norms = torch.stack((state.fc1_norm_const[0], state.dgu_norm_const[0]))
+        torch.testing.assert_close(norms, 672 / (state.headroom * maxima))
+        assert state.cursor.item() == state.dgu_cursor.item() == 4

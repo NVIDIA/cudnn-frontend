@@ -1461,6 +1461,9 @@ class MoeEpNvfp4ScaleState:
     Tracks per-expert delayed amax history for experimental fused forward FC1
     activations (``nvfp4_fused_forward=True, fc1_norm=None``) and optional
     layer-wide delayed amax history for backward SwiGLU gradients (``dgu_norm=None``).
+    Each history stores the last ``history_len`` positive finite observations,
+    oldest first. Zero or invalid observations preserve that column and norm.
+    The cursors count calls to each update, including skipped observations.
     Unfused NVFP4 training (``nvfp4_fused_forward=False``) uses stateless exact
     current scaling and does not accept ``scale_state``. Multiple transformer layers
     may share one :class:`MoeEp` instance; pass one ``MoeEpNvfp4ScaleState`` per

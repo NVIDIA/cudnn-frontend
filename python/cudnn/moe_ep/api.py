@@ -1336,6 +1336,10 @@ class MoeEp:
         and the unfused path (``nvfp4_fused_forward=False``); NVFP4 environment
         overrides are validated symmetrically across ranks during preflight. The
         prepared mode is fixed for the lifetime of the training instance.
+        Unfused NVFP4 with ``dgu_norm=None`` reserves full-capacity BF16
+        ``dGU[P, 2I]`` and FP32 ``dprob[P]`` scratch per rank in addition to the
+        returned contracts. Here ``P`` is the padded receive capacity. Windowed
+        WGrad and minimal inline outputs do not reduce these allocations.
 
         All training work for this instance must execute sequentially on one
         CUDA stream. This contract is documented but not checked at runtime.
@@ -1527,6 +1531,10 @@ class MoeEp:
         (:class:`MoeEpNvfp4ScaleState`) for delayed ``fc1_norm`` auto scaling when
         ``nvfp4_fused_forward=True`` (rejected with ``ValueError`` on unfused exact
         current-scaling NVFP4 or non-NVFP4). Returns ``out.output[:T]``.
+
+        Automatic scale updates run on GPU. Strict eager validation synchronizes
+        to check nonempty expert IDs. With ``validation_mode="trusted"`` or during
+        graph capture and replay, callers must ensure that all IDs are valid.
         """
 
         with self._lifecycle_lock:

@@ -978,6 +978,19 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/linear_attention/batch_invariant/gdn/goldens" \
 - **Rule 11 PTX pin, shared-memory stage warm stress, contract checks, and sanitizers**: `test_no_deprecation_warnings_and_ptx_pins` compiles `prefill_bt64`, `step`, and `span` to PTX and verifies `warm_stress.release_dependence` across all 15 SMEM/TMEM consumer stage-release arrives (`consume_then_arrive`), register-dependent `barrier.sync.aligned`, and unaligned `barrier.sync` on the subset barrier. `test_warm_stress_stage_handback` ran 3,000 warm + 3,000 SMEM-poisoned launches on `gdn_bi_decode_step` (320 thread blocks = 2.16/SM, 4 stage refills/launch), `gdn_bi_span_commit` (320 thread blocks = 2.16/SM, 6 stage refills/launch), and `gdn_bi_prefill_bt64` with **0 failures** (95% upper rate bound `< 0.0998%`, positive control ring 200/200 failures on SM100). Contract tests cover pre-import DSL/compiler/target declines, disjoint arena views, host-read-free short-span mirror dispatch and captured offset lifetime, PyTorch autograd version tracking (`initial_state`, `output`, `train_states`) and inference-mode transitions, CUDA Graph capture/replay under `torch.cuda.set_sync_debug_mode("error")` with zero allocations, side-stream pool initialization ordered via `cudnn.frost.init_order`, fresh-process `compiled_cache` reload, L1 1,023-step decode sweeps, Lean 4 proofs, and `compute-sanitizer` (`memcheck`, `synccheck`, `racecheck`: `0 errors`, `0 warnings`).
 - **Unverified lanes**: Physical SM103 and SM107 GPU execution were unavailable on this host and remain unverified.
 
+### NVFP4 current scaling with a zero-weight route
+
+From `test/python`, run
+`python -m pytest moe_ep/test_nvfp4_megamoe_forward.py -k zero_weight_route`.
+Both EP1 cases passed on B300 with PyTorch 2.12.1+cu130 and CuTe DSL 4.9.1.
+For 16 tokens, two experts, H=256 and I=96 or 256, the two routes have
+probabilities 1 and 0. Three eager executions with fresh output buffers,
+RHT enabled and stochastic rounding off compare output, dX, dProb, dW1,
+dW2 and forward and backward norms bytewise under concurrent work.
+Constant projections give gate and up values of 1/64 and a unit activation
+gradient on the first route, allowing independent checks of dW2 and scales.
+The maxima depend on the batch.
+
 ### Automatic NVFP4 backward scaling on EP8
 
 From `test/python`, run

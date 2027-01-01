@@ -171,7 +171,7 @@ class Nvfp4Training:
         # Size GroupedWgrad operand storage to one outer window (instead of the
         # full worst-case EP receive pool). Balanced routing completes in a single
         # window using the fast DENSE WGrad path; skewed routing that exceeds one
-        # window flushes and accumulates window-by-window with zero extra VRAM.
+        # window reuses those operands. Exact dGU and dprob still span the pool.
         self.wgrad_slot_tiles = self.window
         self.windowed_wgrad = self.bounded_groups and (self.window < tiles)
         comm_sms = 12 if self.long_recv_overlap else (4 if self.topology.ep_size > 1 else 0)
@@ -223,13 +223,13 @@ class Nvfp4Training:
             )
             for (m, n), norm in zip(((2 * i, h), (h, i)), wgrad_norms)
         ]
-        from ._nvfp4_pack import GatherSwizzleX, PackTile, RepackSaved, SliceCopyBf16, SliceCopyF32, SwiGLUBackward, SwiGLUForward, UpdateDguScaleState
+        from ._nvfp4_pack import GatherSwizzleX, PackTile, RepackSaved, SliceCopyBf16, SliceCopyF32, SwiGLUBackward, SwiGLUForward, UpdateScaleState
 
         self.rng_state = torch.zeros(2, dtype=torch.int32, device=device)
         self._auto_rng_counter = torch.zeros(1, dtype=torch.int32, device=device)
         self._dgu_amax = torch.zeros((1,), dtype=torch.uint32, device=device) if self.path.dgu_norm is None else None
         self._dgu_amax_f32 = self._dgu_amax.view(torch.float32) if self._dgu_amax is not None else None
-        self._update_dgu_scale = UpdateDguScaleState() if (self.path.dgu_norm is None and self.compact_fc1_a) else None
+        self._update_dgu_scale = UpdateScaleState(1) if (self.path.dgu_norm is None and self.compact_fc1_a) else None
         self._w1_norm_slot = torch.ones((1,), dtype=torch.float32, device=device) if self.exact_dgu else None
         self._exact_dgu = torch.empty((self.rows, 2 * i), dtype=torch.bfloat16, device=device) if self.exact_dgu else None
         self._exact_dp = torch.empty((self.rows,), dtype=torch.float32, device=device) if self.exact_dgu else None
@@ -1241,9 +1241,9 @@ class Nvfp4Training:
                 finite_w = torch.where(torch.isfinite(weighted), weighted.abs(), torch.zeros_like(weighted))
                 tile_max = finite_w.amax().to(torch.float32).reshape(1)
                 a_amax.index_reduce_(0, e, tile_max, "amax", include_self=True)
-            valid_a = (a_amax > 0.0) & (a_amax <= 3.4028234663852886e38)
-            safe_a = torch.where(valid_a, a_amax, torch.ones_like(a_amax))
-            fc1_norm = torch.where(valid_a, (_AUTO_NORM_TARGET / safe_a).clamp(_AUTO_NORM_MIN, _AUTO_NORM_MAX), torch.ones_like(a_amax))
+            # Match ExpertForward even for routed experts with all-zero weighted A.
+            a_amax.clamp_min_(_AUTO_NORM_TARGET / _AUTO_NORM_MAX)
+            fc1_norm = (_AUTO_NORM_TARGET / a_amax).clamp_(_AUTO_NORM_MIN, _AUTO_NORM_MAX)
             alpha2 = (w_alpha2 * w_fc1_norm) / fc1_norm
             out.activation_norms[:, 1].copy_(fc1_norm)
             for _, rows, e in tile_list:
@@ -1637,7 +1637,7 @@ class Nvfp4Training:
             eager_main_graph.replay()
             eager_main_done.record(main)
         if self._update_dgu_scale is not None and scale_state is not None and scale_state.dgu_amax_history is not None:
-            self._update_dgu_scale.run(self._dgu_amax, scale_state, cuda.CUstream(main.cuda_stream))
+            self._update_dgu_scale.run(self._dgu_amax, scale_state, cuda.CUstream(main.cuda_stream), dgu=True)
         exchange.reader = exchange.writer = main
         if dw1 is not None:
             worker.wait_stream(main)
@@ -1912,8 +1912,7 @@ class Nvfp4Training:
             self.norm_slots["x_wgrad"].clamp_(_AUTO_NORM_MIN, _AUTO_NORM_MAX)
         need_active_fc1_min = (self.path.a_wgrad_norm is None) or (self.path.dgu_norm is None and not self.exact_dgu and self.path.fc1_norm is None)
         if need_active_fc1_min:
-            # Exclude cold (0-token) experts whose activation_norms[:, 1] defaulted to 1.0
-            # so a single idle expert never collapses a_wgrad_norm (or cold-start dgu_norm) to 1.0.
+            # Experts without routes can carry stale delayed norms or static defaults.
             torch.gt(record.valid_route_counts, 0, out=self._e_has_routes)
             torch.where(self._e_has_routes, record.activation_norms[:, 1], self._inf_f32, out=self._e_fc1_norms)
             torch.amin(self._e_fc1_norms, dim=0, keepdim=True, out=self._auto_tmp)

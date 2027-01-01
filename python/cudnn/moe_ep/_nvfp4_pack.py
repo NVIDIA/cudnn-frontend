@@ -1013,15 +1013,16 @@ class SliceCopyBf16:
         )
 
 
-class UpdateDguScaleState:
-    """Single-thread GPU update of per-layer delayed-scaling dGU amax history (zero sync, CUDA Graph safe)."""
+class UpdateScaleState:
+    """Keep the last history_len positive finite observations per expert (one column for dGU)."""
 
-    def __init__(self):
+    def __init__(self, local: int):
+        self.local = local
         self.launch = cute.compile(
             self,
-            make_fake_compact_tensor(cutlass.Uint32, (1,), stride_order=(0,), assumed_align=4),
+            make_fake_compact_tensor(cutlass.Uint32, (local,), stride_order=(0,), assumed_align=4),
             make_fake_compact_tensor(cutlass.Float32, (cute.sym_int64(),), stride_order=(0,), assumed_align=4),
-            make_fake_compact_tensor(cutlass.Float32, (1,), stride_order=(0,), assumed_align=4),
+            make_fake_compact_tensor(cutlass.Float32, (local,), stride_order=(0,), assumed_align=4),
             make_fake_compact_tensor(cutlass.Int64, (1,), stride_order=(0,), assumed_align=8),
             cutlass.Int32(16),
             cutlass.Float32(2.0),
@@ -1030,44 +1031,42 @@ class UpdateDguScaleState:
         )
 
     @cute.kernel
-    def kernel(self, obs_amax_u32, amax_history, dgu_norm_const, cursor, history_len: cutlass.Int32, headroom: cutlass.Float32):
-        cur = cursor[0]
-        rem = cur % cutlass.Int64(history_len)
-        slot = cutlass.select_(rem < cutlass.Int64(0), rem + cutlass.Int64(history_len), rem).to(cutlass.Int32)
-        obs_u32 = cutlass.Uint32(obs_amax_u32[0])
-        if obs_u32 > cutlass.Uint32(0):
-            if obs_u32 < cutlass.Uint32(0x7F800000):
-                amax_history[slot] = obs_u32.bitcast(cutlass.Float32)
-        hist_max = cutlass.Float32(0.0)
-        s = cutlass.Int32(0)
-        while s < history_len:
-            v = cutlass.Float32(amax_history[s])
-            vb = cutlass.Uint32(v.bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF))
-            if vb < cutlass.Uint32(0x7F800000):
-                hist_max = cutlass.Float32(cute.math.max(hist_max, v))
-            s += 1
-        if hist_max > cutlass.Float32(0.0):
-            norm = cutlass.Float32(_AUTO_NORM_TARGET) / (headroom * hist_max)
-            norm = cute.math.min(cute.math.max(norm, cutlass.Float32(_AUTO_NORM_MIN)), cutlass.Float32(_AUTO_NORM_MAX))
-            dgu_norm_const[0] = norm
-        cursor[0] = cur + cutlass.Int64(1)
+    def kernel(self, obs_amax_u32, history, norms, cursor, history_len: cutlass.Int32, headroom: cutlass.Float32):
+        tid = cute.arch.thread_idx()[0]
+        e = tid
+        while e < self.local:
+            bits = cutlass.Uint32(obs_amax_u32[e])
+            if (bits > cutlass.Uint32(0)) & (bits < cutlass.Uint32(0x7F800000)):
+                # Shift this column during the max scan. A shared step modulo
+                # history_len would keep stale peaks forever on periodic gaps.
+                obs = bits.bitcast(cutlass.Float32)
+                peak = obs
+                s = cutlass.Int32(1)
+                while s < history_len:
+                    at = cutlass.Int64(s) * self.local + e
+                    value = cutlass.Float32(history[at])
+                    history[at - self.local] = value
+                    if value.bitcast(cutlass.Uint32) < cutlass.Uint32(0x7F800000):
+                        peak = cutlass.Float32(cute.math.max(peak, value))
+                    s += 1
+                history[cutlass.Int64(history_len - 1) * self.local + e] = obs
+                norm = cutlass.Float32(_AUTO_NORM_TARGET) / (headroom * peak)
+                norms[e] = cute.math.min(cute.math.max(norm, cutlass.Float32(_AUTO_NORM_MIN)), cutlass.Float32(_AUTO_NORM_MAX))
+            e += 256
+        if tid == 0:
+            cursor[0] = cursor[0] + cutlass.Int64(1)
 
     kernel.set_name_prefix("cudnn")
 
     @cute.jit
-    def __call__(self, obs_amax_u32, amax_history, dgu_norm_const, cursor, history_len: cutlass.Int32, headroom: cutlass.Float32, stream: cuda.CUstream):
-        self.kernel(obs_amax_u32, amax_history, dgu_norm_const, cursor, history_len, headroom).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
+    def __call__(self, obs_amax_u32, history, norms, cursor, history_len: cutlass.Int32, headroom: cutlass.Float32, stream: cuda.CUstream):
+        self.kernel(obs_amax_u32, history, norms, cursor, history_len, headroom).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream)
 
-    def run(self, obs_amax_u32, scale_state, stream):
-        self.launch(
-            obs_amax_u32.view(1),
-            scale_state.dgu_amax_history.view(-1),
-            scale_state.dgu_norm_const.view(1),
-            scale_state.dgu_cursor.view(1),
-            scale_state.history_len,
-            float(scale_state.headroom),
-            stream,
-        )
+    def run(self, obs_amax_u32, scale_state, stream, *, dgu=False):
+        history = scale_state.dgu_amax_history if dgu else scale_state.amax_history
+        norms = scale_state.dgu_norm_const if dgu else scale_state.fc1_norm_const
+        cursor = scale_state.dgu_cursor if dgu else scale_state.cursor
+        self.launch(obs_amax_u32.view(-1), history.view(-1), norms.view(-1), cursor.view(1), scale_state.history_len, float(scale_state.headroom), stream)
 
 
 @cute.jit

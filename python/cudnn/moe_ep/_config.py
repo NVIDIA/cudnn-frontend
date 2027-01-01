@@ -133,7 +133,7 @@ class MoeEpDataPathConfig:
         dgu_norm: Positive finite FP32 global scale for ``dGU`` quantization in NVFP4 backward,
             or ``None`` (default under ``MoeFormat.NVFP4``) for automatic GPU scaling (NVFP4 only).
             On the default stateless unfused path (``nvfp4_fused_forward=False``), computes exact
-            two-pass current scaling ``672 / max(abs(dGU))`` on GPU with zero host sync (and packs
+            two-pass current scaling ``672 / max(abs(dGU))`` on GPU using full-capacity BF16 dGU scratch (and packs
             single-quantized FP32 ``A`` for FC2 WGrad when ``I % 256 == 0``). On the experimental
             fused path (``nvfp4_fused_forward=True``), uses delayed layer-wide observed ``amax(dGU)``
             when an experimental :class:`MoeEpNvfp4ScaleState` is supplied, falling back to an

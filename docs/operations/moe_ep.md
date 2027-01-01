@@ -1145,13 +1145,13 @@ requirements apply.
   NVFP4 training rejects `batch_invariant=True` during setup.
 
 - **Forward paths, stability tiers & geometry**:
-  - `nvfp4_fused_forward=False` (**default, production-ready**): uses the stateless
+  - `nvfp4_fused_forward=False` (**default**): uses the stateless
     exact current-scaling unfused NVFP4 path requiring `H` and `I` divisible by 32
     and logical `MoeEpNvfp4ForwardWeights` (allocating full routed-capacity
-    `fc1_a`/`fc1_sfa`). All four dynamic tensors (`X`, `A`, `dY`, `dGU`) use exact
-    per-step current scaling (`672 / max(abs(T))`) on GPU with zero host sync, and
-    backward packs single-quantized FP32 `A` directly from `fc1_preact` for FC2 WGrad
-    when `I % 256 == 0`. No `MoeEpNvfp4ScaleState` is needed (passing `scale_state`
+    `fc1_a`/`fc1_sfa`). With automatic norms, the GPU computes
+    current scales for `X` and `dY` across ranks, `A` per local expert, and `dGU`
+    across local experts. With `dgu_norm=None` and `I % 256 == 0`, backward packs
+    FP32 `A` directly from `fc1_preact` for FC2 WGrad in one quantization. No `MoeEpNvfp4ScaleState` is needed (passing `scale_state`
     raises `ValueError`).
   - `nvfp4_fused_forward=True` (**experimental**): uses the fused TRT-derived Blackwell
     MegaMoE forward requiring `H` and `I` divisible by 128, `top_k <= 16`, and
@@ -1165,6 +1165,25 @@ requirements apply.
     in order share a 16-byte-aligned slab without copying. Separate allocations,
     reordered, misaligned or lazy-negative slices and non-contiguous views
     use a temporary stack. The factories stage one projection at a time.
+- **Workspace per prepared instance and rank**. Let `P` be the resolved
+  `physical_recv_pool_rows`, including tile padding. Unfused training with
+  `dgu_norm=None` retains BF16 `dGU[P, 2I]` (`4 * P * I` bytes) and FP32
+  `dprob[P]` (`4 * P` bytes) between backward passes. For 32,768 tokens per
+  rank, top-8 routing, EP8 and `I=3072`, the unpadded 2,097,152 rows alone
+  need **24 GiB per rank for dGU**. Budget separately for padding, the forward
+  record, outputs, weights and other scratch. Grouped automatic FC1 scaling
+  also stores `P` FP32 routing weights. Direct packing avoids a separate full
+  FP32 `A` buffer. Windowing bounds grouped WGrad operands only. Neither a
+  minimal inline output bundle nor record compaction shrinks the plan's
+  full-capacity buffers.
+- **Host synchronization**. Scale reductions, delayed history updates and the
+  automatic RNG counter run on the GPU without a host readback. The default
+  `validation_mode="strict"` checks nonempty expert IDs on the host in eager
+  forward, which synchronizes. Use `validation_mode="trusted"` only when the
+  caller guarantees valid routes. During CUDA Graph capture the ID check is
+  skipped, so every replay must also receive valid IDs. Prepare and warm up
+  the intended paths before capture. The synchronization claim excludes
+  setup, warmup and explicit record compaction.
 - **Inputs**: `activation` and `grad_output` must be BF16 `torch.Tensor` of shape
   `(T, H)` (misaligned contiguous views are safely staged); `topk_idx` is
   contiguous `int32` `(T, K)` and `topk_weights` is contiguous `float32` `(T, K)`.
@@ -1203,7 +1222,7 @@ requirements apply.
   when the fused factory produces a swizzled pack. Under
   `compute_format=MoeFormat.NVFP4`, all six quantization scales (`input_norm`,
   `fc1_norm`, `dy_norm`, `dgu_norm`, `x_wgrad_norm`, `a_wgrad_norm`) default to
-  `None` (automatic GPU-side scaling with zero host synchronization). Use
+  `None` (automatic GPU-side scaling). Use
   `MoeEpDataPathConfig.nvfp4_training()` for the default stateless exact
   current-scaling preset (`nvfp4_fused_forward=False`, stochastic rounding,
   16-point WGrad RHT, and exact current scaling on `X`, `A`, `dY`, and `dGU`).
@@ -1243,7 +1262,7 @@ requirements apply.
 
   On the default unfused path (`nvfp4_fused_forward=False`), automatic `dgu_norm`
   runs exact two-pass current scaling (`672 / max(abs(dGU))` computed in FP32
-  from SwiGLU backward and finalized on GPU with zero host sync before packing
+  from SwiGLU backward and finalized on GPU before packing
   BF16 `dGU` for FC1 dgrad and WGrad, while packing single-quantized FP32 `A`
   directly for FC2 WGrad when `I % 256 == 0`). On EP8, exact `dgu_norm` is
   computed rank-locally over each rank's local experts without requiring any
@@ -1258,9 +1277,17 @@ requirements apply.
   `dy_norm * w2_norm / (672 * sqrt(H))` for tensor `w2_norm`, scaled by
   `sqrt(min(fc1_norm) / 672)` when `fc1_norm=None`) before clamping to
   `[2**-30, 2**30]`.
-  Automatic `x_wgrad_norm` and `a_wgrad_norm` use the
-  recorded input norm and minimum FC1 norm respectively, each divided by
-  four when `rht_wgrad=True`. Automatic scales are clamped to
+  Each delayed history keeps the last `history_len` positive finite maxima
+  independently, oldest first. A cold expert or zero maximum leaves its
+  history and norm unchanged. The two cursors count update calls, including
+  skipped observations.
+
+  Automatic `x_wgrad_norm` and `a_wgrad_norm` use the recorded input norm
+  and minimum FC1 norm among routed experts respectively, each divided by
+  four when `rht_wgrad=True`. On the unfused path automatic FC1 scaling
+  assigns `2**30` to zero weighted activations so these experts cannot
+  reduce the shared WGrad norm. A route with zero probability still
+  contributes to the probability gradient. Automatic scales are clamped to
   `[2**-30, 2**30]`. A fixed scale can still underflow on small gradients.
 
   `stochastic_rounding=True` accepts integer `rng_seed` in `[0, 2**31 - 1]` and
@@ -1269,8 +1296,12 @@ requirements apply.
   Hadamard Transform (`rht_sign_mask`, default `0xB4D2`) on WGrad operands.
   `dw1` and `dw2` (and `w1_main_grad`/`w2_main_grad` in `nvfp4_moe_ep_apply`)
   accept either contiguous 3D FP32 tensors or per-expert `Sequence[Tensor]`
-  lists (zero-copy when backed by a contiguous slab, with staging fallback
-  otherwise). Passing
+  slices. Each slice must be contiguous, 16-byte aligned and free of a lazy
+  negative view. Ordered slices of one contiguous slab need no sequence
+  staging. Other sequences lazily allocate a reusable FP32 pair on the plan
+  (`12 * E_local * H * I` bytes). Warm up this path before graph capture.
+  Autograd binds the tensors at forward time. Keep their storage valid
+  through backward. Passing
   `out=None` to NVFP4 `training_backward()` auto-allocates a fresh bundle via
   `op.alloc_training_backward_outputs(inline_wgrad=(dw1 is not None))` (a minimal
   `grad_activation`/`dprob` bundle when `dw1` and `dw2` are supplied, or the full
@@ -1298,7 +1329,7 @@ requirements apply.
   `GEMM_ROW_MAJOR` `(E_local, H, 2I)` / `(E_local, I, H)` or zero-copy transposed
   `WEIGHT_ROW_MAJOR` views) OR direct contiguous 16-byte-aligned non-negative-view
   FP32 master-layout buffers `dw1` `(E_local, 2I, H)` and `dw2` `(E_local, H, I)`
-  (returning `None`) — never both. In-place TMA accumulation is controlled via
+  or the equivalent per-expert sequences described above (returning `None`). In-place TMA accumulation is controlled via
   `accumulate=True` (or NVFP4 alias `accumulate_wgrad=True`; passing
   `accumulate=True` with `accumulate_wgrad=False` raises `ValueError`, and
   accumulation must be warmed up once before CUDA Graph capture). NVFP4-only

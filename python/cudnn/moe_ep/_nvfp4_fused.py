@@ -24,6 +24,7 @@ from cudnn._experimental_warnings import warn_experimental_api_once
 
 _logger = logging.getLogger(__name__)
 from ._math import NVFP4_INVERSE_SPLIT
+from ._nvfp4_pack import UpdateScaleState
 from ._nvfp4_peer import _peer_amax
 from ._trt_blackwell.api import ProblemDesc, ImplDesc
 
@@ -500,72 +501,6 @@ class StageRoutesAndMeta:
             p3,
             n_routes,
         ).launch(grid=(self.grid, 1, 1), block=(256, 1, 1), stream=stream)
-
-
-class UpdateScaleState:
-    """Single-CTA GPU update of per-layer delayed-scaling amax history (zero sync, CUDA Graph safe)."""
-
-    def __init__(self, local: int):
-        self.local = local
-        self.launch = cute.compile(
-            self,
-            _flat_fake(cutlass.Uint32, local, align=4),
-            _flat_fake(cutlass.Float32, cute.sym_int64(), align=4),
-            _flat_fake(cutlass.Float32, local, align=4),
-            _flat_fake(cutlass.Int64, 1, align=8),
-            cutlass.Int32(16),
-            cutlass.Float32(2.0),
-            make_fake_stream(use_tvm_ffi_env_stream=False),
-            options="--enable-tvm-ffi",
-        )
-
-    @cute.kernel
-    def kernel(self, obs_amax_u32, amax_history, fc1_norm_const, cursor, history_len: cutlass.Int32, headroom: cutlass.Float32):
-        tid = cute.arch.thread_idx()[0]
-        cur = cursor[0]
-        rem = cur % cutlass.Int64(history_len)
-        slot = cutlass.select_(rem < cutlass.Int64(0), rem + cutlass.Int64(history_len), rem).to(cutlass.Int32)
-        e_idx = tid
-        while e_idx < self.local:
-            obs_u32 = cutlass.Uint32(obs_amax_u32[e_idx])
-            # Defense #1 + #2: commit only strictly positive finite FP32 bit patterns; skip cold (0-token) experts.
-            if obs_u32 > cutlass.Uint32(0):
-                if obs_u32 < cutlass.Uint32(0x7F800000):
-                    amax_history[cutlass.Int64(slot) * self.local + e_idx] = obs_u32.bitcast(cutlass.Float32)
-            hist_max = cutlass.Float32(0.0)
-            s = cutlass.Int32(0)
-            while s < history_len:
-                v = cutlass.Float32(amax_history[cutlass.Int64(s) * self.local + e_idx])
-                vb = cutlass.Uint32(v.bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF))
-                if vb < cutlass.Uint32(0x7F800000):
-                    hist_max = cutlass.Float32(cute.math.max(hist_max, v))
-                s += 1
-            if hist_max > cutlass.Float32(0.0):
-                # Defense #3 + #4: headroom safety margin and [2^-30, 2^30] clamp.
-                norm = cutlass.Float32(_AUTO_NORM_TARGET) / (headroom * hist_max)
-                norm = cute.math.min(cute.math.max(norm, cutlass.Float32(_AUTO_NORM_MIN)), cutlass.Float32(_AUTO_NORM_MAX))
-                fc1_norm_const[e_idx] = norm
-            e_idx += 256
-        cute.arch.sync_threads()
-        if tid == 0:
-            cursor[0] = cur + cutlass.Int64(1)
-
-    kernel.set_name_prefix("cudnn")
-
-    @cute.jit
-    def __call__(self, obs_amax_u32, amax_history, fc1_norm_const, cursor, history_len: cutlass.Int32, headroom: cutlass.Float32, stream: cuda.CUstream):
-        self.kernel(obs_amax_u32, amax_history, fc1_norm_const, cursor, history_len, headroom).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream)
-
-    def run(self, obs_amax_u32, scale_state, stream):
-        self.launch(
-            obs_amax_u32.view(-1),
-            scale_state.amax_history.view(-1),
-            scale_state.fc1_norm_const.view(-1),
-            scale_state.cursor.view(1),
-            scale_state.history_len,
-            float(scale_state.headroom),
-            stream,
-        )
 
 
 class FastRouteTable:
