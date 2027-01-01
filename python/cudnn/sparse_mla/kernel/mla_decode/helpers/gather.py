@@ -271,6 +271,26 @@ class CachedSparseMask:
 
 
 @cute.jit
+def _sparse_invalid_mask_part(tile_offset, length, routes, request, part: cutlass.Constexpr[int]):
+    return Int32(
+        cute.arch.vote_ballot_sync(
+            invalid_sparse_token(
+                tile_offset + Int32(part * 32) + cute.arch.thread_idx()[0] % 32,
+                length,
+                routes,
+                request,
+                sparse=True,
+            )
+        )
+    )
+
+
+@cute.jit
+def _select_mask_for_column(mask0, mask2, column_half):
+    return mask2 ^ ((mask0 ^ mask2) & (Int32(0) - Int32(column_half == Int32(0))))
+
+
+@cute.jit
 def cache_sparse_mask(
     routes,
     tile_offset,
@@ -281,42 +301,92 @@ def cache_sparse_mask(
     column_half=None,
     tile_size_kv: cutlass.Constexpr[int] = 128,
 ):
-    lane = cute.arch.thread_idx()[0] % 32
-    warp = cute.arch.thread_idx()[0] % 128 // 32
     if cutlass.const_expr(isinstance(routes, SparseSourceTile) and routes.valid_prefix):
-        low, high = Int32(0), Int32(0)
-        if not routes.tile_is_full(tile_offset, length):
-            if cutlass.const_expr(swaps):
-                low = routes.prefix_mask32(tile_offset + warp * Int32(32), length)
-                high = low
-            else:
-                if cutlass.const_expr(column_half is None):
-                    column_half = lane >> Int32(4)
-                start = tile_offset
-                if cutlass.const_expr(tile_size_kv == 128):
-                    start += column_half * Int32(64)
-                low = routes.prefix_mask32(start, length)
-                high = routes.prefix_mask32(start + Int32(32), length)
-        return CachedSparseMask((low, high), swaps)
+        if cutlass.const_expr(swaps):
+            return CachedSparseMask(
+                (
+                    (
+                        routes.prefix_mask32(tile_offset + (cute.arch.thread_idx()[0] % 128 // 32) * Int32(32), length)
+                        if not routes.tile_is_full(tile_offset, length)
+                        else Int32(0)
+                    ),
+                )
+                * 2,
+                True,
+            )
+        return CachedSparseMask(
+            (
+                (
+                    routes.prefix_mask32(
+                        (
+                            tile_offset
+                            + (column_half if cutlass.const_expr(column_half is not None) else cute.arch.thread_idx()[0] % 32 >> Int32(4)) * Int32(64)
+                            if cutlass.const_expr(tile_size_kv == 128)
+                            else tile_offset
+                        ),
+                        length,
+                    )
+                    if not routes.tile_is_full(tile_offset, length)
+                    else Int32(0)
+                ),
+                (
+                    routes.prefix_mask32(
+                        (
+                            tile_offset
+                            + (column_half if cutlass.const_expr(column_half is not None) else cute.arch.thread_idx()[0] % 32 >> Int32(4)) * Int32(64)
+                            if cutlass.const_expr(tile_size_kv == 128)
+                            else tile_offset
+                        )
+                        + Int32(32),
+                        length,
+                    )
+                    if not routes.tile_is_full(tile_offset, length)
+                    else Int32(0)
+                ),
+            ),
+            False,
+        )
     if cutlass.const_expr(swaps):
-        token = tile_offset + warp * Int32(32) + lane
-        invalid = invalid_sparse_token(token, length, routes, request, sparse=True)
-        bits = Int32(cute.arch.vote_ballot_sync(invalid))
-        return CachedSparseMask((bits, bits), True)
-    else:
-        masks = cutlass.Array(Int32, tile_size_kv // 32, space=cutlass.AddressSpace.rmem)
-        for part in cutlass.range_constexpr(tile_size_kv // 32):
-            token = tile_offset + Int32(part * 32) + lane
-            invalid = invalid_sparse_token(token, length, routes, request, sparse=True)
-            masks[part] = Int32(cute.arch.vote_ballot_sync(invalid))
-        if cutlass.const_expr(column_half is None):
-            column_half = lane >> Int32(4)
-        if cutlass.const_expr(tile_size_kv == 64):
-            low, high = masks[0], masks[1]
-        else:
-            low = masks[0] if column_half == Int32(0) else masks[2]
-            high = masks[1] if column_half == Int32(0) else masks[3]
-        return CachedSparseMask((low, high), False)
+        return CachedSparseMask(
+            (
+                Int32(
+                    cute.arch.vote_ballot_sync(
+                        invalid_sparse_token(
+                            tile_offset + (cute.arch.thread_idx()[0] % 128 // 32) * Int32(32) + cute.arch.thread_idx()[0] % 32,
+                            length,
+                            routes,
+                            request,
+                            sparse=True,
+                        )
+                    )
+                ),
+            )
+            * 2,
+            True,
+        )
+    if cutlass.const_expr(tile_size_kv == 64):
+        return CachedSparseMask(
+            (
+                _sparse_invalid_mask_part(tile_offset, length, routes, request, 0),
+                _sparse_invalid_mask_part(tile_offset, length, routes, request, 1),
+            ),
+            False,
+        )
+    return CachedSparseMask(
+        (
+            _select_mask_for_column(
+                _sparse_invalid_mask_part(tile_offset, length, routes, request, 0),
+                _sparse_invalid_mask_part(tile_offset, length, routes, request, 2),
+                column_half if cutlass.const_expr(column_half is not None) else cute.arch.thread_idx()[0] % 32 >> Int32(4),
+            ),
+            _select_mask_for_column(
+                _sparse_invalid_mask_part(tile_offset, length, routes, request, 1),
+                _sparse_invalid_mask_part(tile_offset, length, routes, request, 3),
+                column_half if cutlass.const_expr(column_half is not None) else cute.arch.thread_idx()[0] % 32 >> Int32(4),
+            ),
+        ),
+        False,
+    )
 
 
 @dsl_user_op
@@ -336,19 +406,21 @@ def _gather4_slices(
     # All callers broadcast the quad before entering this collective. Keep
     # feature slices in one asm block so election/uniformization is shared.
     instruction = "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2 "
-    asm = [
-        "{ .reg .b32 slice_dst, slice_col; .reg .pred issue; elect.sync _|issue, 0xffffffff;",
-        "mov.b32 slice_dst, {$r0};",
-        "mov.b32 slice_col, {$r2};",
-    ]
-    for i in range(num_slices):
-        asm.append("@issue " + instruction + "[slice_dst], [{$r1}, {slice_col, {$r3}, {$r4}, {$r5}, {$r6}}], [{$r7}];")
-        if i + 1 < num_slices:
-            asm.append(f"add.s32 slice_dst, slice_dst, {dst_stride};")
-            asm.append(f"add.s32 slice_col, slice_col, {col_stride};")
-    asm.append("}")
+    asm = (
+        "{ .reg .b32 slice_dst, slice_col; .reg .pred issue; elect.sync _|issue, 0xffffffff;\n"
+        "mov.b32 slice_dst, {$r0};\n"
+        "mov.b32 slice_col, {$r2};\n"
+        + "".join(
+            "@issue "
+            + instruction
+            + "[slice_dst], [{$r1}, {slice_col, {$r3}, {$r4}, {$r5}, {$r6}}], [{$r7}];\n"
+            + (f"add.s32 slice_dst, slice_dst, {dst_stride};\nadd.s32 slice_col, slice_col, {col_stride};\n" if i + 1 < num_slices else "")
+            for i in range(num_slices)
+        )
+        + "}"
+    )
     cute.arch.inline_ptx(
-        "\n".join(asm),
+        asm,
         read_only_args=[
             _address(dst, Int32),
             _address(tensor_map, Int64),
