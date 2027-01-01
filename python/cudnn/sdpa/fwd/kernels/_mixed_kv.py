@@ -94,6 +94,43 @@ def _strided_asm(src_dtype, out_dtype, chunks: int, src_step: int, dst_step: int
 
 
 @cute.jit
+def fp8_slab_lane_offsets(dst, part, parts: cutlass.Constexpr[int]):
+    """(source, destination) element offsets of this lane's first eight-element group in a slab laid out as ``dst``, for
+    :func:`convert_fp8_slab`. Warp ``part`` of ``parts`` takes the 256-element groups ``part``, ``part + parts``, ...; a
+    lane's later groups sit whole 8-row swizzle periods after its first in both layouts. Depends on the lane and the warp
+    only, so a converter computes it once rather than per tile."""
+    width = cutlass.const_expr(dst.tma_granu_elems)
+    rows = cutlass.const_expr(dst.tma_subtile_stride_elems // width)
+    if cutlass.const_expr((256 * parts) % (8 * width) != 0):
+        raise ValueError("mixed FP8 KV: a warp's group step must be whole 8-row swizzle periods")
+    lane = cute.arch.thread_idx()[0] % cutlass.Int32(32)
+    logical = part * cutlass.Int32(256) + lane * cutlass.Int32(8)
+    col = logical % cutlass.Int32(width)
+    row = (logical // cutlass.Int32(width)) % cutlass.Int32(rows)
+    outer = (logical // cutlass.Int32(width * rows)) * cutlass.Int32(width * rows) + row * cutlass.Int32(width)
+    return outer + swizzle_xor(row, col, width, 1), outer + swizzle_xor(row, col, width, 2)
+
+
+@cute.jit
+def convert_fp8_slab(
+    src, src_off, dst, dst_off, dst_swizzle: cutlass.Constexpr[int], out_dtype: cutlass.Constexpr, chunks: cutlass.Constexpr[int], parts: cutlass.Constexpr[int]
+):
+    """Widen this warp's groups of the raw FP8 slab ``src`` (shared, one byte per element) into the half stage ``dst``, from
+    the offsets of :func:`fp8_slab_lane_offsets`: ``chunks`` groups per asm block, every address an immediate from the two
+    bases. Writes the bytes the strided :func:`convert_fp8_smem_tile` writes. Called by all 32 lanes of each of the
+    ``parts`` converting warps; the caller owns publication and the raw-slot release."""
+    if cutlass.const_expr(dst.tma_granu_elems * 2 != dst_swizzle):
+        raise ValueError("mixed FP8 KV: destination swizzle must match the half-width TMA subtile")
+    step = cutlass.const_expr(256 * parts)
+    if cutlass.const_expr(dst.elems_per_stage % (chunks * step) != 0):
+        raise ValueError("mixed FP8 KV: a slab must split into whole asm blocks of the converter warps' groups")
+    for b in cutlass.range_constexpr(dst.elems_per_stage // (chunks * step)):
+        s_ptr = src.subview(src_off + cutlass.Int32(b * chunks * step)).data_ptr()
+        d_ptr = dst.base.subview(dst_off + cutlass.Int32(b * chunks * step)).data_ptr()
+        inline_ptx(_strided_asm(src.dtype, out_dtype, chunks, step, 2 * step), read_only_args=[s_ptr, d_ptr])
+
+
+@cute.jit
 def convert_fp8_smem_tile(
     src,
     dst,
