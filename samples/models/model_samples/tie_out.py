@@ -244,6 +244,11 @@ of the state's largest value (of 1 when that is larger), every value finite, the
 slot untouched.  And per cell -- one value head of one sequence in one layer, which is one block of the step's launch grid
 and so its natural unit of failure: over the run, more than 99 % of the cell's output bytes equal and more than 99.9 % of
 the cell's state within 1e-4.  The null slot is in no share.
+The per-cell shares are taken over the token steps the checks judge, so what a bar lets through follows the length of the
+run: where a value head is 128 output bytes wide, a run of 2 judged decode steps lets 2 differing bytes of a cell through,
+fewer than one move of a head at one step (below) can be, and so can fail a correct kernel, while a run of 15 lets 19
+through. The check applies to shorter runs too; use at least 15 judged decode steps to interpret the result of the
+per-cell bar.
 
 Why the state band has a share and a cap: the fused step rounds its beta / alpha projection, its conv taps and its SiLU to
 bf16 as the reference chain does, and it accumulates them in fp32 in its own order.  Against an fp64-accumulated reference a few of
