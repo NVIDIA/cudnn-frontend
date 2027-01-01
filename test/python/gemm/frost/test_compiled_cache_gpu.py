@@ -72,7 +72,7 @@ def test_second_process_reloads_the_exported_kernel(tmp_path):
     entries = list((tmp_path / cc._SCHEMA).glob("*/*/entry.json"))
     assert entries, "no entry committed"
     record = json.loads(entries[0].read_text())
-    assert record["schema"] == cc._SCHEMA and record["symbol"] == "frost_gemm" and (entries[0].parent / "kernel.o").stat().st_size > 0
+    assert record["schema"] == cc._SCHEMA and record["symbol"] == "frost_gemm" and cc._object_path(entries[0].parent, record["host_cpu"]).stat().st_size > 0
     assert json.loads((entries[0].parent.parent / "manifest.json").read_text())["schema"] == cc._SCHEMA
 
     second = _run(tmp_path)

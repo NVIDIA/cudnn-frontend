@@ -511,9 +511,12 @@ def test_additive_bias_fully_masked_rows(dt, causal, lead):
     """Query rows whose bias masks every key: the forward writes LSE = -inf and O = 0 there, and the rows must contribute zero to
     every gradient. A per-key bias masks all rows of batch 0, a per-cell bias its first 64."""
     sq = 300
-    bias = _additive_bias(lead, (2, 1), sq, sq, dt).clone()
-    dead_rows = sq if lead[2] == 1 else 64
-    bias[0, :, :dead_rows] = float("-inf")
+    per_key = lead[2] == 1
+    bias = _additive_bias(lead, (2, 1), sq, sq, dt)
+    dead_rows = sq if per_key else 64
+    # The rows of a per-key bias share one row of storage (stride 0), so masking the first masks them all.
+    bias[0, :, : 1 if per_key else dead_rows].fill_(float("-inf"))
+    assert (bias.stride(2) == 0) == per_key
     masks = dict(keep=_causal_keep(sq, sq, causal=True), use_causal_mask=True) if causal else {}
     run = _run(dt=dt, sq=sq, skv=sq, bias=bias, **masks).check()
     assert not run.outs[0][0][0, :, :dead_rows].any(), "dQ of a fully masked row must be zero"

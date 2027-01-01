@@ -46,7 +46,7 @@ def load(entry, expected_key, symbol):
         (root / ('ready-' + rank)).touch()
         wait(root / 'start')
     record = cc._read_json(entry / cc._ENTRY)
-    if record and record['key'] == expected_key and (entry / cc._OBJECT).read_text() == expected_key:
+    if record and record['key'] == expected_key and cc._object_path(entry, record['host_cpu']).read_text() == expected_key:
         return 'reloaded'
     return None
 cc._try_load = load
