@@ -883,3 +883,54 @@ def test_bi_merged_o_scratch_overlap_rejects_before_resetting_locks(observed, mo
     assert fills == [] and frame == [None]
     prep._bind_bi_om(spec, frame, {"key_mask": mask}, 0x100000 + 520 * 4 + 16, 17)
     assert frame == [0x100000 + 520 * 4 + 16] and len(fills) == 1
+
+
+@pytest.mark.cpu_only_test
+def test_shape_fixed_paged_checks_table_capacity_not_equality():
+    def _paged_case(s_k_max, page_size, max_pages, s_q_max=1):
+        s, facts, _ = _fixture(paged=True, sq=1)
+        s.s_q_max, s.s_k_max, s.page_size, s.shape_fixed = s_q_max, s_k_max, page_size, True
+        k_strides = (page_size * 2 * 128, 128, 2 * 128, 1)
+        for role in ("k", "v"):
+            facts[role] = facts[role]._replace(shape=(32, 2, page_size, 128), strides=k_strides, span=32 * k_strides[0])
+        for role in ("block_table", "block_table_v"):
+            facts[role] = facts[role]._replace(shape=(4, max_pages), strides=(max_pages, 1), span=4 * max_pages)
+        s.native = cudnn._pybind_module._SdpaDenseBinder(s)
+        return s, facts
+
+    def _assert_all_match(s, facts):
+        actual = _equal(s, facts)
+        assert list(actual) == prep.bind_dense(s, facts, 17, 17)
+        return actual
+
+    def _assert_all_reject(s, facts, match):
+        for fn in (_native, lambda sp, f: binding_reference.bind_dense(sp, f, 17, 17), lambda sp, f: prep.bind_dense(sp, f, 17, 17)):
+            with pytest.raises(ValueError, match=match):
+                fn(s, facts)
+
+    # Capacity above and equal to declared max pass, keeping the real table stride and capacity.
+    for max_pages in (17, 16):
+        s, facts = _paged_case(1024, 64, max_pages)
+        frame = _assert_all_match(s, facts)
+        assert frame[s.index["table_strides"]] == (max_pages, 1)
+        assert frame[s.index["problem_size"]][4] == max_pages * 64
+
+    # Capacity below declared max is rejected.
+    _assert_all_reject(*_paged_case(1024, 64, 15), "page-table capacity must be at least 1024")
+
+    # Non-page-multiple declared max: 4*16=64 >= 61 passes; 3*16=48 < 61 rejects.
+    _assert_all_match(*_paged_case(61, 16, 4))
+    _assert_all_reject(*_paged_case(61, 16, 3), "page-table capacity must be at least 61")
+
+    # Query length remains exact even when paged table capacity covers s_k_max.
+    _assert_all_reject(*_paged_case(1024, 64, 17, s_q_max=2), r"S_q=2, S_kv=1024 .* it does not serve \(1, 1088\)")
+
+    # Non-paged fixed-shape plans keep exact S_kv equality.
+    s, facts, _ = _fixture(paged=False, sq=1)
+    s.shape_fixed = True
+    s.native = cudnn._pybind_module._SdpaDenseBinder(s)
+    shorter = dict(facts)
+    for role in ("k", "v"):
+        st = (64 * 2 * 128, 128, 2 * 128, 1)
+        shorter[role] = facts[role]._replace(shape=(4, 2, 64, 128), strides=st, span=4 * st[0])
+    _assert_all_reject(s, shorter, "lowered for exactly S_q=1, S_kv=128")
