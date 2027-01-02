@@ -2316,22 +2316,23 @@ class MoeEp:
         with self._lifecycle_lock:
             if self._closed:
                 return
-            if self._training_state is not None:
+            state = self._execution_state
+            # The torch backend owns the training state. Its finalizer must
+            # synchronize locally without entering a barrier on the EP group.
+            torch_symmetric = state.resolved_config.public_config.parallel.training_symmetric_backend == "torch"
+            cleanup = {"from_finalizer": True} if torch_symmetric and from_finalizer else {}
+            if self._training_state is not None and not torch_symmetric:
                 close_training = getattr(self._training_state, "close", None)
                 if close_training is not None:
                     close_training()
-            state = self._execution_state
             if self._failed_training_backend is not None:
                 if self._failed_training_backend is not state.backend:
-                    self._failed_training_backend.close()
+                    self._failed_training_backend.close(**cleanup)
                 self._failed_training_backend = None
             if state.backend is not None:
                 close_backend = getattr(state.backend, "close", None)
                 if close_backend is not None:
-                    if from_finalizer and state.resolved_config.public_config.parallel.training_symmetric_backend == "torch":
-                        close_backend(from_finalizer=True)
-                    else:
-                        close_backend()
+                    close_backend(**cleanup)
                 self._execution_state = replace(state, backend=None)
             self._validated_topk = None
             self._validated_discrete_pointer_tables.clear()

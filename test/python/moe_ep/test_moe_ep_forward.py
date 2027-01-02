@@ -2525,6 +2525,33 @@ def test_shared_forward_contract(monkeypatch):
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
+@pytest.mark.parametrize("failed", [False, True])
+def test_torch_symmetric_finalizer_skips_collective_close(monkeypatch, failed):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from cudnn import MoeEp, MoeEpConfig, MoeEpModelConfig
+    from cudnn.moe_ep._megamoe_backend.mxfp8._backend import Mxfp8Backend
+
+    monkeypatch.setattr(torch.cuda, "device", nullcontext)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    model = MoeEpModelConfig(num_experts=2, hidden_size=128, intermediate_size=128, top_k=1)
+    op = MoeEp(MoeEpConfig.for_w4a8_training(model, max_tokens_per_rank=8, symmetric_backend="torch"))
+    backend = Mxfp8Backend(op._execution_state.resolved_config, torch.device("cuda:0"))
+    training = Mock()
+    if failed:
+        op._failed_training_backend = backend
+        backend._failed_training_state = training
+    else:
+        op._execution_state = replace(op._execution_state, backend=backend)
+        op._training_state = backend._training_state = training
+    op.__del__()
+    training.close.assert_called_once_with(from_finalizer=True)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
 def test_torch_symmetric_mapping_survives_failed_close(monkeypatch):
     from contextlib import nullcontext
     from unittest.mock import Mock

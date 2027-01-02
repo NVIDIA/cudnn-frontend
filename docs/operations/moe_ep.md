@@ -4,17 +4,14 @@ The MoeEP operation fuses token routing, expert computation, and
 expert-parallel communication. Global experts are sharded contiguously across
 the ranks of an expert-parallel process group.
 
-Use the same `cudnn.MoeEp` API for ordinary and batch-invariant execution.
-Set `MoeEpConfig(batch_invariant=True, ...)` to enable batch invariance.
-Call `op(...)` for rollout. For training, call `op.prepare_training(...)`
-once and use `op.training_forward(...)` to also save auxiliary outputs.
-The call selects the role internally. See [batch-invariant formats](#batch-invariant-formats)
-for the supported combinations.
+Use `cudnn.MoeEp` for inference and training. Set
+`MoeEpConfig(batch_invariant=True, ...)` for
+[supported batch-invariant formats](#batch-invariant-formats).
 
-- `MoeEp.__call__` and `warmup` for inference;
-- `prepare_training`, `training_forward`, `training_backward`, and
-  `training_backward_with_wgrad` (Blackwell W4A8 inline WGrad and Rubin fused
-  combine-WGrad) for training.
+- For inference, use `warmup` and call `op(...)`.
+- For training, call `prepare_training` once. Use `training_forward` to
+  save state for `training_backward`. Use `training_backward_with_wgrad`
+  for Blackwell W4A8 inline WGrad or Rubin fused combine-WGrad.
 
 `MoeEp` borrows caller tensors for each MXFP8 or W4A8 training call. It
 retains compiled kernels, runtime state and a symmetric workspace.

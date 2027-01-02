@@ -273,8 +273,12 @@ def parity_metrics(left, right, device):
     cosine = torch.where(empty, 1.0, ab / (aa * bb).sqrt())
     relative = torch.where(empty, 0.0, (dd / bb).sqrt())
     v = torch.stack([-cosine, relative, peak])
+    # Preserve any rank's failure across MAX, including a one-sided zero.
+    v.masked_fill_(~torch.isfinite(v), math.inf)
     dist.all_reduce(v, op=dist.ReduceOp.MAX)
     negcos, rel, absolute = v.tolist()
+    if not all(map(math.isfinite, (negcos, rel, absolute))):
+        raise AssertionError("non-finite comparison metric on an EP rank")
     return dict(min_cosine=-negcos, max_relative_l2=rel, max_abs=absolute)
 
 

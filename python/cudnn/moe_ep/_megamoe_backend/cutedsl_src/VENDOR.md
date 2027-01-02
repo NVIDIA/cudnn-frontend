@@ -32,7 +32,7 @@ documented in the parent backend `README.md`.
   `f9b20e5eb7b8fa8bb587e5a259038a4967d9a963c77dce41bb8d025cb64f341d`.
 - **Expected vendored Python files**: 238 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `e919e4180c631d82b2c82f8f49e34ed7b13be5d688ff087043bf5690021fdaaa`.
+  `c62f7625cd3ca5154bbb4b020b02e9f0814c406726db83eded3b0eee82ef01d4`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 

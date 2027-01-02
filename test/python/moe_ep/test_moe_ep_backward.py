@@ -2273,8 +2273,8 @@ def test_training_weight_staging_uses_singleton_expert_abi_strides():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("payload_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("batch_invariant", [False, True], ids=["ordinary", "batch-invariant"])
-@pytest.mark.parametrize("hidden", [128, 640])
-def test_batch_invariant_activation_staging_bytes_and_route_tail(dtype, payload_dtype, batch_invariant, hidden):
+@pytest.mark.parametrize("hidden,offset", [(128, 1), (1152, 0)], ids=["unaligned", "aligned-partial-cta"])
+def test_batch_invariant_activation_staging_bytes_and_route_tail(dtype, payload_dtype, batch_invariant, hidden, offset):
     from unittest.mock import patch
 
     import cutlass.cute as cute
@@ -2286,11 +2286,11 @@ def test_batch_invariant_activation_staging_bytes_and_route_tail(dtype, payload_
     limit = torch.finfo(payload_dtype).max
     ulp = torch.finfo(payload_dtype).eps
     block = torch.tensor([limit, -limit, 1.0 + ulp / 2, -(1.0 + 1.5 * ulp)], device=device).repeat(8)
-    source = torch.empty(capacity * hidden + 1, device=device, dtype=dtype)[1:].view(capacity, hidden)
+    source = torch.empty(capacity * hidden + offset, device=device, dtype=dtype)[offset:].view(capacity, hidden)
     # Tiny scales distinguish the unified BI input arithmetic from the ordinary FC1 soft mask.
     last_scale = 2.0**-120 if batch_invariant else 32
     source.copy_(torch.cat((torch.zeros_like(block), block, block * 2, block * last_scale)).repeat(hidden // 128))
-    assert source.data_ptr() % 16 == source.element_size()
+    assert source.data_ptr() % 16 == offset * source.element_size()
     payload = torch.empty((capacity, hidden), device=device, dtype=payload_dtype)
     scales = torch.empty((256, ((hidden + 511) // 512) * 16), device=device, dtype=torch.float8_e8m0fnu)
     ids = torch.ones((capacity, top_k), device=device, dtype=torch.int32)

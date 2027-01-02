@@ -84,11 +84,10 @@ def minimum_phase_interleave_ring_token_blocks(
     the FC2 count of a cluster each stay within one claim of their share. In token blocks the FC1 stream
     therefore leads the FC2 stream by at most
 
-        clusters * hint / blocks_fc1 + clusters * (1 / blocks_fc1 + 1 / blocks_fc2) + (fc2_m_group - 1)
+        clusters * hint / blocks_fc1 + clusters * (1 / blocks_fc1 + 1 / blocks_fc2)
 
-    and the bound is that many blocks, rounded up, plus two (the block an id falls into, and one block of
-    margin). Grouped M traversal (``fc2_m_group > 1``) delays the last FC2 tile of a block within a strip by
-    up to ``fc2_m_group - 1`` additional token blocks.
+    Round up and add two blocks for the current block and a margin. Grouped M traversal also needs
+    room for deferred admission across ragged strips. Take the larger of the two bounds.
     """
     if blocks_fc1 <= 0 or blocks_fc2 <= 0 or launch_cluster_cnt_merge_as_preferred <= 0 or hint < 0 or fc2_m_group <= 0:
         raise ValueError("The ring bound needs positive block/group/cluster counts and a non-negative hint.")

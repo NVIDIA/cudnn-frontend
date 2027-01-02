@@ -483,20 +483,13 @@ def _max_safe_logical_route_capacity(
 ) -> int:
     """Return the largest topology-valid L whose padded rows fit in P."""
 
-    lower = 0
-    upper = raw_route_count
-    while lower < upper:
-        candidate = (lower + upper + 1) // 2
-        required_rows = _required_padded_rows(
-            candidate,
-            experts_per_rank=experts_per_rank,
-            padding_block=padding_block,
-        )
-        if required_rows <= physical_rows:
-            lower = candidate
-        else:
-            upper = candidate - 1
-    return lower
+    blocks = physical_rows // padding_block
+    # In the worst case each expert takes a block for its first route.
+    # After that, every padding_block additional routes cost one more block.
+    if blocks < experts_per_rank:
+        return min(raw_route_count, blocks)
+    extra = (blocks - experts_per_rank + 1) * padding_block - 1
+    return min(raw_route_count, experts_per_rank + extra)
 
 
 @dataclass(frozen=True)

@@ -46,7 +46,7 @@ from ......helpers.ptx_helpers import (
     red_add_release_gpu_s32,
     stg_e8m0_from_f32,
     stg_e8m0x8_from_f32,
-    stg_v2_b64,
+    flush_peer_coalesced_64b,
 )
 from ......helpers.act_quant import quant_sfd_row, swiglu_act
 from ......quant_def import CombineFormat
@@ -1201,32 +1201,6 @@ class GluMxfp8Epilogue:
             acc_pipeline.consumer_release(acc_consumer_state)
 
     @cute.jit
-    def _flush_peer_coalesced_64b(
-        self,
-        smem_64b_buf: cute.Tensor,
-        peer_lo: cutlass.Int32,
-        peer_hi: cutlass.Int32,
-        byte_col_start: Int64,
-        warp_idx: int,
-        thread_in_warp,
-    ) -> None:
-        """Re-partition 1 warp (32 rows x 64B in SMEM) so 4 adjacent lanes write 64B contiguous."""
-        s_u64 = cute.recast_tensor(smem_64b_buf, Int64)
-        grp = thread_in_warp >> cutlass.Int32(2)  # 0..7
-        sub = thread_in_warp & cutlass.Int32(3)   # 0..3 (16B chunk)
-        col_byte_off = byte_col_start + Int64(sub * cutlass.Int32(16))
-        for w in cutlass.range_constexpr(4):
-            src_lane = cutlass.Int32(w * 8) + grp
-            r_lo = cute.arch.shuffle_sync(peer_lo, src_lane)
-            r_hi = cute.arch.shuffle_sync(peer_hi, src_lane)
-            row_addr = (Int64(r_hi) << Int64(32)) | (Int64(r_lo) & Int64(0xFFFFFFFF))
-            if row_addr != Int64(0):
-                src_row = cutlass.Int32(warp_idx * WarpThreadCount) + src_lane
-                v0 = s_u64[src_row, sub * cutlass.Int32(2)]
-                v1 = s_u64[src_row, sub * cutlass.Int32(2) + cutlass.Int32(1)]
-                stg_v2_b64(row_addr + col_byte_off, v0, v1)
-
-    @cute.jit
     def _run_fc2_subtile(
         self,
         subtile_idx,
@@ -1554,7 +1528,7 @@ class GluMxfp8Epilogue:
                         + (subtile_idx >> cutlass.Int32(1)) * cutlass.Int32(64)
                     )
                     if pair_col_start < valid_hidden:
-                        self._flush_peer_coalesced_64b(
+                        flush_peer_coalesced_64b(
                             smem_fc2_reduce_buffer, peer_lo, peer_hi,
                             Int64(pair_col_start), warp_idx, thread_in_warp,
                         )
@@ -1562,7 +1536,7 @@ class GluMxfp8Epilogue:
             else:
                 cute.arch.sync_warp()
                 if hidden_col_start < valid_hidden:
-                    self._flush_peer_coalesced_64b(
+                    flush_peer_coalesced_64b(
                         smem_fc2_reduce_buffer, peer_lo, peer_hi,
                         Int64(hidden_col_start) * Int64(2), warp_idx, thread_in_warp,
                     )

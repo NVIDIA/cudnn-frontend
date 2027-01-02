@@ -71,7 +71,7 @@ backend even when its weights are MXFP8.
   Blackwell SM100 and SM103 support training. The same H, I, EP and top-k
   placement limits apply. Combine may use BF16 or MXFP8 with BF16 output.
 - SM107 with E4M3 supports `training_wgrad` and
-  [fused Combine–WGrad](#fused-backward-and-wgrad). Blackwell SM100 and SM103
+  [fused Combine–WGrad](#rubin-fused-backward-and-wgrad). Blackwell SM100 and SM103
   support `training_wgrad` for MXFP8 E4M3 and W4A8 operands via the Blackwell
   grouped WGrad kernel, plus W4A8 `enable_inline_wgrad`.
 - Rubin Shared Expert training forward accepts EP4 or EP32
