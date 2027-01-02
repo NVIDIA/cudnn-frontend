@@ -402,7 +402,12 @@ class MoeEpW4A8(torch.nn.Module):
         with torch.inference_mode(False):
             self._op.prepare_training(device=device)
         try:
-            with torch.inference_mode(False), torch.cuda.device(device), training_preflight(resolved, device=device, stage="W4A8 execution plan"):
+            with (
+                torch.inference_mode(False),
+                torch.cuda.device(device),
+                self._op._guard_training_preparation(),
+                training_preflight(resolved, device=device, stage="W4A8 execution plan"),
+            ):
                 self._executor = self._op._w4a8_executor(
                     recompute=self.recompute_fc1,
                     windowed=self.route_window_size < self.receive_capacity,

@@ -32,7 +32,7 @@ documented in the parent backend `README.md`.
   `f9b20e5eb7b8fa8bb587e5a259038a4967d9a963c77dce41bb8d025cb64f341d`.
 - **Expected vendored Python files**: 238 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `c62f7625cd3ca5154bbb4b020b02e9f0814c406726db83eded3b0eee82ef01d4`.
+  `6d902f886de3e931747da7acc3566f113d10a67504a7549843e88bfa085e187b`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
@@ -363,6 +363,9 @@ are included through import closure. This does not enable internode execution.
 - `kernel_src/schedulers/work_id_claim.py` orders mailbox reads before
   async refill and uses compare-and-swap to keep FC1 claims below each
   deferred FC2 reader's limit. Retain until upstream provides both guarantees.
+- Blackwell FC2 and dFC1 epilogues wait for the accumulator before reading
+  peer destinations. Retain until upstream orders these reads after the
+  dispatch metadata acquire, including for clusters starting on Linear2.
 - Blackwell `training/mega/fwd_glu/glu_mxfp8_*` carries W4A8 (`mxfp4_mxfp8`)
   weight support, guarded score loads for partial CTAs, phase-interleaved
   FC1 ring-slot reuse, an `fc1_only`

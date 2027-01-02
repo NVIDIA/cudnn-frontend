@@ -1476,7 +1476,8 @@ class DgluMxfp8Epilogue:
         token_comm_args=None,
         smem_dfc1_coal_buffer=None,
     ) -> None:
-        """fc2 (Linear2) task-tile body following fc1 pattern exactly."""
+        """Run the dFC1 epilogue after dispatch has published peer metadata."""
+        acc_pipeline.consumer_wait(acc_consumer_state)
         real_fc2_output, _ = sched_ext.get_gmem_tensor(
             "fc2_output", gmem_fc2_output, work_tile_info,
         )
@@ -1515,7 +1516,6 @@ class DgluMxfp8Epilogue:
                 peer_lo = cutlass.Int32(peer_dest_row_addr & Int64(0xFFFFFFFF))
                 peer_hi = cutlass.Int32((peer_dest_row_addr >> Int64(32)) & Int64(0xFFFFFFFF))
 
-        acc_pipeline.consumer_wait(acc_consumer_state)
         iket.range_push("mxfp8_dfc1_epi_tile")
 
         dfc1_subtile_cnt = self._cta_tile_n // EpilogueTileN  # = 8

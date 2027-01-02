@@ -313,6 +313,7 @@ class MoeEp:
             tuple[weakref.ReferenceType[torch.Tensor], int, int],
         ] = {}
         self._failed_training_backend = None
+        self._training_group_failed = False
         self._poisoned = False
         self._closed = False
 
@@ -1279,7 +1280,7 @@ class MoeEp:
             yield
         except _TrainingCollectiveError:
             # Releasing local resources does not restore a failed process group.
-            self._poisoned = True
+            self._training_group_failed = self._poisoned = True
             raise
 
     def prepare_training(
@@ -1474,7 +1475,7 @@ class MoeEp:
                         }
             except BaseException as exc:
                 self._inline_operands = None
-                if backend is execution_state.backend and training_state is not None:
+                if backend is execution_state.backend and training_state is not None and not isinstance(exc, _TrainingCollectiveError):
                     reset_training = getattr(backend, "reset_training_state", None)
                     if reset_training is not None:
                         with contextlib.suppress(Exception):
@@ -1492,6 +1493,12 @@ class MoeEp:
         """Keep a close-only owner for failed initialization, even for temporary candidates."""
         from ._backend import _note_cleanup_error
 
+        if isinstance(primary, _TrainingCollectiveError):
+            # A final preflight can fail after publishing the peer slab.
+            # Keep ownership for close without entering the failed group again.
+            self._training_group_failed = self._poisoned = True
+            self._failed_training_backend = backend
+            return
         if backend is None:
             return
         if getattr(backend, "_failed_training_state", None) is None:
@@ -2232,10 +2239,10 @@ class MoeEp:
             if self._closed:
                 return
             state = self._execution_state
-            # The torch backend owns the training state. Its finalizer must
-            # synchronize locally without entering a barrier on the EP group.
+            # The torch backend synchronizes locally on finalization and
+            # after a failed preparation exchange. Neither can use a barrier.
             torch_symmetric = state.resolved_config.public_config.parallel.training_symmetric_backend == "torch"
-            cleanup = {"from_finalizer": True} if torch_symmetric and from_finalizer else {}
+            cleanup = {"from_finalizer": True} if torch_symmetric and (from_finalizer or self._training_group_failed) else {}
             if self._training_state is not None and not torch_symmetric:
                 close_training = getattr(self._training_state, "close", None)
                 if close_training is not None:

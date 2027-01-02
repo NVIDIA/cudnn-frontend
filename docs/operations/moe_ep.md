@@ -1613,7 +1613,8 @@ on every rank only if rollback succeeded and the group is healthy.
 This includes local errors rebuilding the agreed workspace layout before
 the training ABI check. If a training preparation collective itself fails,
 close the affected instance and recover the process group before preparing
-a new instance. A successful local release alone cannot establish that
+a new instance. After a failed exchange the PyTorch symmetric backend
+synchronizes locally on close and skips the group barrier. Local release cannot establish that
 the group is usable. If stream synchronization, final status exchange or
 rollback fails, stop using the instance. Call `close()` in the same order on all participating
 ranks once teardown is safe. A failed close retains the resources still

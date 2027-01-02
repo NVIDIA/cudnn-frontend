@@ -743,6 +743,53 @@ def _attach_mock_training_group(op, group):
 
 @pytest.mark.cpu_only_test
 @pytest.mark.L0
+@pytest.mark.parametrize("inline", [True, False], ids=["inline", "module"])
+def test_w4a8_failed_final_exchange_closes_locally(monkeypatch, inline):
+    from unittest.mock import Mock
+
+    from cudnn.moe_ep import _backend, api, w4a8
+    from cudnn.moe_ep._contracts import _TrainingCollectiveError
+    from cudnn.moe_ep._megamoe_backend.mxfp8._backend import Mxfp8Backend
+
+    model = cudnn.MoeEpModelConfig(num_experts=2, hidden_size=128, intermediate_size=256, top_k=1)
+    layer = cudnn.MoeEpW4A8.from_model(model, max_tokens_per_rank=8, device="cpu", symmetric_backend="torch")
+    op = layer._op
+    _attach_mock_training_group(op, object())
+    device = torch.device("cuda:0")
+    backend = Mxfp8Backend(op._execution_state.resolved_config, device)
+    training = Mock()
+    training.public_requirements.return_value = {name: ((1,), (1,), torch.float32, 1) for name in api._BACKWARD_OPERANDS}
+    monkeypatch.setattr(_backend, "create_backend", lambda *args: backend)
+    monkeypatch.setattr(api, "_resolve_training_device", lambda _: device)
+    monkeypatch.setattr(torch.cuda, "device", contextlib.nullcontext)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    monkeypatch.setattr(torch, "empty_strided", Mock())
+    monkeypatch.setattr(layer, "_check_masters", Mock())
+    monkeypatch.setattr(w4a8, "_capture_id", lambda _: None)
+    monkeypatch.setattr(op, "_w4a8_executor", Mock())
+
+    def prepared():
+        backend._training_state = training
+        return training
+
+    def gather(output, value, *, group):
+        if backend._training_state is not None:
+            raise RuntimeError("lost final exchange")
+        output[:] = [value, value]
+
+    monkeypatch.setattr(backend, "prepare_training", prepared)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    with pytest.raises(_TrainingCollectiveError, match="lost final exchange"), layer:
+        if inline:
+            op.prepare_training(enable_inline_wgrad=True)
+        else:
+            layer.prepare()
+    training.close.assert_called_once_with(from_finalizer=True)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
 def test_prepare_training_collective_failure_blocks_retry(monkeypatch):
     op = MoeEp(_training_public_config(physical_recv_pool_rows=256))
     _attach_mock_training_group(op, object())

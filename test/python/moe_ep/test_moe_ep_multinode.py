@@ -653,24 +653,29 @@ def test_nvfp4_training_ep8_peer_preparation(torchrun_world, fused):
                 assert all(score > limit for score in values), f"{name} cosine by {group} must exceed {limit}: {values}"
 
 
-@pytest.mark.parametrize("capacity_factor", [None, 2.0], ids=["full", "bounded"])
-def test_w4a8_training_peer_rotation(torchrun_world, capacity_factor):
+@pytest.mark.parametrize("tokens,capacity_factor", [(256, None), (256, 2.0), (16, None)], ids=["full", "bounded", "sparse-static"])
+def test_w4a8_training_peer_rotation(torchrun_world, tokens, capacity_factor):
     """Every rank both sends and receives, including the wraparound to group rank zero."""
-    from cudnn import MoeEpModelConfig, MoeEpW4A8
+    from cudnn import MoeEpConfig, MoeEpModelConfig, MoeEpTuningConfig, MoeEpW4A8
 
     world = torchrun_world
     if not world.supports_w4a8 or world.world_size < 2:
         pytest.skip("requires multiple W4A8 peers")
-    local, tokens = 4, 256
-    model = MoeEpModelConfig(num_experts=local * world.world_size, hidden_size=512, intermediate_size=512, top_k=2)
+    local = 4
+    sparse = tokens == 16
+    model = MoeEpModelConfig(num_experts=local * world.world_size, hidden_size=512, intermediate_size=512, top_k=1 if sparse else 2)
+    config = MoeEpConfig.for_w4a8_training(model, max_tokens_per_rank=tokens, ep_group=dist.group.WORLD, capacity_factor=capacity_factor)
+    if sparse:
+        # With one active expert a cluster can start directly on Linear2.
+        config = replace(config, training_forward_tuning=MoeEpTuningConfig(), training_backward_tuning=MoeEpTuningConfig())
     torch.manual_seed(700 + world.rank)
-    with MoeEpW4A8.from_model(model, max_tokens_per_rank=tokens, ep_group=dist.group.WORLD, capacity_factor=capacity_factor, device=world.device) as layer:
+    with MoeEpW4A8(config, device=world.device) as layer:
         # Identical inputs on every source, distinct weights on each destination.
         generator = torch.Generator(device=world.device).manual_seed(2301)
         x = torch.randn(tokens, model.hidden_size, device=world.device, dtype=torch.bfloat16, generator=generator, requires_grad=True)
         dy = torch.randn(x.shape, device=world.device, dtype=x.dtype, generator=generator)
         p = torch.rand(tokens, model.top_k, device=world.device, generator=generator, requires_grad=True)
-        slots = torch.arange(tokens * model.top_k, device=world.device, dtype=torch.int32).view(tokens, -1) % local
+        slots = torch.arange(tokens * model.top_k, device=world.device, dtype=torch.int32).view(tokens, -1) % (1 if sparse else local)
 
         def run(dest):
             x.grad = p.grad = None
@@ -682,14 +687,18 @@ def test_w4a8_training_peer_rotation(torchrun_world, capacity_factor):
 
         own, expected_dw = run(world.rank)
         neighbor = (world.rank + 1) % world.world_size
-        routed, dw = run(neighbor)
         expected = []
         for tensor in own:
             gathered = torch.empty((world.world_size, *tensor.shape), device=world.device, dtype=tensor.dtype)
             dist.all_gather_into_tensor(gathered.flatten(0, 1), tensor.contiguous())
             expected.append(gathered[neighbor])
-        for actual, reference in zip((*routed, *dw), (*expected, *expected_dw), strict=True):
-            torch.testing.assert_close(actual, reference, rtol=1e-5, atol=1e-5)
+        # Finish every collective before a rank-local numerical assertion.
+        destinations = [neighbor, world.rank] * 4 if sparse else [neighbor]
+        results = [run(dest) for dest in destinations]
+        for dest, (routed, dw) in zip(destinations, results, strict=True):
+            reference = own if dest == world.rank else expected
+            for actual, target in zip((*routed, *dw), (*reference, *expected_dw), strict=True):
+                torch.testing.assert_close(actual, target, rtol=1e-5, atol=1e-5)
 
 
 def test_w4a8_all_peer_pairs(torchrun_world):

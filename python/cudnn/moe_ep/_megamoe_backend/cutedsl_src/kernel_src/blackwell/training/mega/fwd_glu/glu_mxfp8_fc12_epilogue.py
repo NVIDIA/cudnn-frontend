@@ -1765,6 +1765,9 @@ class GluMxfp8Epilogue:
         smem_fc2_reduce_buffer=None,
     ) -> None:
         """FC2 task tile with the SM100 alternating overlap-first TMEM walk."""
+        # Tile sizes can precede peer metadata. The accumulator depends on
+        # token_in's metadata acquire, even for a cluster starting on FC2.
+        acc_pipeline.consumer_wait(acc_consumer_state)
         peer_row_address = Int64(0)
         if cutlass.const_expr(self.fc2_prefetch_peer):
             row = cutlass.Int32(warp_idx * WarpThreadCount) + tidx % cutlass.Int32(WarpThreadCount)
@@ -1805,7 +1808,6 @@ class GluMxfp8Epilogue:
                 peer_dest_row_addr = fc2_output_dest.resolve_token_row(pool_token_global).iterator.toint()
                 peer_lo = cutlass.Int32(peer_dest_row_addr & Int64(0xFFFFFFFF))
                 peer_hi = cutlass.Int32((peer_dest_row_addr >> Int64(32)) & Int64(0xFFFFFFFF))
-        acc_pipeline.consumer_wait(acc_consumer_state)
         if warp_idx == 0:
             iket.range_push("fc2_epi_tile")
 
