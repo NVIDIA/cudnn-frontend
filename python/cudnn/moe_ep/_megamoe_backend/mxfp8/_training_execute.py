@@ -236,6 +236,9 @@ def launch_training_forward(
         token_count=token_count,
     )
     _runtime_debug("training-forward.compile.begin")
+    scan = None
+    if out is not None:
+        scan = state.stager.bind_expert_scan(execution.forward_expert_size_snapshot, valid_route_counts, expert_offsets, config.token_padding_block)
     if shared_weights is not None:
         from ._shared_forward import launch_shared_forward
 
@@ -257,9 +260,8 @@ def launch_training_forward(
         compiled.callable(**kwargs)
     _runtime_debug("training-forward.launch.end")
     _runtime_debug("training-forward.offsets.begin")
-    if out is not None:
-        # Use the single-launch, scratch-free warp scan for both save and recompute paths.
-        state.stager.scan_experts(execution.forward_expert_size_snapshot, valid_route_counts, expert_offsets, config.token_padding_block)
+    if scan is not None:
+        scan()
     _runtime_debug("training-forward.offsets.end")
     state.apply_overflow(phase="forward")
 

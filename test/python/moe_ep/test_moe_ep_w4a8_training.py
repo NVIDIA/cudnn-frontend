@@ -654,7 +654,8 @@ def test_w4a8_checkpoint_expert_scan():
         snapshot = torch.tensor([0, 1, 127, 128, 129, 1024, 4097], device=device, dtype=torch.int32).repeat(10)[:experts]
         counts = torch.empty_like(snapshot)
         ends = torch.empty_like(snapshot)
-        stager.scan_experts(snapshot, counts, ends, 128)
+        scan = stager.bind_expert_scan(snapshot, counts, ends, 128)
+        scan()
         torch.testing.assert_close(counts, snapshot)
         torch.testing.assert_close(ends, ((snapshot + 127) // 128 * 128).cumsum(0, dtype=torch.int32))
 
@@ -851,6 +852,16 @@ def test_w4a8_memory_plan(monkeypatch, ep):
         MoeEpW4A8.from_model(model, **options, memory_policy="balanced", capacity_factor=2.0)
     with pytest.raises(ValueError, match="individual"):
         MoeEpW4A8.from_model(model, **options, memory_policy=MoeEpW4A8MemoryPolicy(), route_window_size=0)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.L0
+def test_w4a8_checkpoint_rejects_duplicate_parameter():
+    with MoeEpW4A8(_config(1, 128, 128), device="cpu") as layer:
+        opt = torch.optim.SGD(layer.parameters(), lr=0.01)
+        opt.param_groups[0]["params"].append(layer.fc1_weight)
+        with pytest.raises(ValueError, match="fc1_weight exactly once"):
+            layer.training_state_dict(opt)
 
 
 @pytest.mark.cpu_only_test

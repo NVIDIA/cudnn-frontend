@@ -458,9 +458,11 @@ class MoeEpW4A8(torch.nn.Module):
         returned through ordinary parameter edges exactly once. Every EP rank
         must supply the same positive number of batches in the same order.
         """
-        self.prepare()
+        cold = "forward" in self._cold_roles
+        if self._device is None or not cold:
+            self.prepare()
         with torch.cuda.device(self._device):
-            if "forward" in self._cold_roles:
+            if cold:
                 # A rank-local input or quantization error must reach the other
                 # ranks before they enter the count reduction or peer kernel.
                 if _capture_id(self._device) is not None:
@@ -468,6 +470,10 @@ class MoeEpW4A8(torch.nn.Module):
                 error = None
                 inputs = ()
                 try:
+                    # A previously prepared layer still needs stream and master
+                    # checks. Exchange those failures with the input checks.
+                    self._check_stream()
+                    self._check_masters(self.fc1_weight.device)
                     inputs = self._prepare_batches(batches, is_first_microbatch)
                 except BaseException as exc:
                     error = exc
@@ -483,8 +489,10 @@ class MoeEpW4A8(torch.nn.Module):
     def _first_launch(self, role):
         if role not in self._cold_roles:
             return nullcontext()
-        if _capture_id(self._device) is not None:
-            raise RuntimeError(f"warm up the first EP {role} before graph capture")
+        # An autograd worker may not have a current CUDA driver context yet.
+        with torch.cuda.device(self._device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(f"warm up the first EP {role} before graph capture")
         local = ExitStack()
         local.enter_context(training_preflight(self._executor.state.resolved_config, device=self._device, stage=f"first W4A8 {role}"))
         return local

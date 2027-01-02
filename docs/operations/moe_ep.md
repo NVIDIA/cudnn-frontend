@@ -16,11 +16,10 @@ for the supported combinations.
   `training_backward_with_wgrad` (Blackwell W4A8 inline WGrad and Rubin fused
   combine-WGrad) for training.
 
-MXFP8 and W4A8 training are stateless with respect to caller tensors. The operator retains
-compiled kernels, runtime state, and one instance-owned NVSHMEM workspace, but it does not
-retain weights, saved forward state, or fallback weight staging. The symmetric
-input and final-output views it does own are handed to the caller explicitly
-by `training_symmetric_buffers`.
+`MoeEp` borrows caller tensors for each MXFP8 or W4A8 training call. It
+retains compiled kernels, runtime state and a symmetric workspace.
+`training_symmetric_buffers()` exposes its input and final-output views.
+The higher-level `MoeEpW4A8` module also caches packed weights.
 
 MoeEP is distinct from the cuDNN graph
 [MoE Grouped Matmul](/operations/MoeGroupedMatmul) operation.
@@ -1106,9 +1105,10 @@ before allocating the training workspace. Resident bytes cover masters,
 both packed orientations, reusable scratch and replay storage. Add saved
 bytes per outstanding forward and one gradient pair at master precision.
 Account separately for caller inputs retained by autograd, outputs, dX,
-routing gradients, optimizer slots, graph pools, allocator rounding and
-transport heaps. The estimate describes tensor storage. Measure device
-peak on the deployment fabric.
+routing gradients, optimizer slots, graph pools, allocator rounding,
+transport heaps and compilation caches. Each cached discrete Blackwell
+WGrad variant retains one expert-sized output placeholder per GEMM.
+Measure device peak on the deployment fabric.
 
 For a BF16 NCCL EP comparison on a directly connected group, use
 
@@ -1433,7 +1433,7 @@ operands directly.
 
 Prepare contiguous W4A8 with `op.prepare_training(device=device, enable_inline_wgrad=True)`.
 This reserves one reusable set of six backward operands in the plan. The
-PyTorch module uses this path automatically. At the low level, keep the
+PyTorch module manages these operands internally. At the low level, keep the
 forward state live and pass only the two symmetric destinations.
 
 ```python

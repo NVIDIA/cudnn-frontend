@@ -555,6 +555,24 @@ def _compute_ring_max_fc1_id(
 
 
 @cute.jit
+def _claim_below(counter: cute.Pointer, limit: Int32) -> Int32:
+    """Claim one ID below this leader's limit, or skip without advancing."""
+    # Another cluster can advance past a held FC2 reader's private limit
+    # between the load and an unconditional add. A wrapped FC1 would then
+    # wait for the very reader that this leader has yet to publish.
+    current = cute.arch.load(counter, Int32, sem="relaxed", scope="gpu")
+    claimed = Int32(-2)
+    while current < limit:
+        previous = cute.arch.atomic_cas(counter, cmp=current, val=current + Int32(1), sem="relaxed", scope="gpu")
+        if previous == current:
+            claimed = current
+            current = limit
+        else:
+            current = previous
+    return claimed
+
+
+@cute.jit
 def claim_atomic_counter_ring_bounded_work_id(
     work_id_state: AtomicCounterWorkIdState,
     ring_limit_params: Tuple[int, int, int, int],
@@ -583,11 +601,10 @@ def claim_atomic_counter_ring_bounded_work_id(
                 ring_limit_params,
                 consumer_block=consumer_block,
             )
-            current_id = cute.arch.load(fc1_counter_pointer, Int32, sem="relaxed", scope="gpu")
-            if current_id < max_fc1_id:
-                payload = cute.arch.atomic_add(fc1_counter_pointer, Int32(1))
-            elif cutlass.const_expr(fallback_to_fc2):
-                payload = Int32(-1) - cute.arch.atomic_add(fc2_counter_pointer, Int32(1))
+            payload = _claim_below(fc1_counter_pointer, max_fc1_id)
+            if cutlass.const_expr(fallback_to_fc2):
+                if payload < Int32(0):
+                    payload = Int32(-1) - cute.arch.atomic_add(fc2_counter_pointer, Int32(1))
         payload = Int32(cute.arch.shuffle_sync(payload, offset=0, mask=0xFFFFFFFF, mask_and_clamp=31))
         if lane_idx < Int32(work_id_state.cluster_size):
             store_i32_to_peer_cluster_smem_async(
@@ -677,15 +694,7 @@ def broadcast_atomic_counter_ready_or_claim(
                         ring_limit_params,
                         consumer_block=consumer_block,
                     )
-                    current_id = cute.arch.load(
-                        selected_counter_pointer, Int32, sem="relaxed", scope="gpu"
-                    )
-                    if current_id < max_fc1_id:
-                        payload = cute.arch.atomic_add(
-                            selected_counter_pointer, Int32(1)
-                        )
-                    else:
-                        payload = Int32(-2)
+                    payload = _claim_below(selected_counter_pointer, max_fc1_id)
                 else:
                     payload = cute.arch.atomic_add(
                         selected_counter_pointer, Int32(1)

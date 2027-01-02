@@ -2089,27 +2089,28 @@ class GluMxfp8Epilogue:
             )
             cur_fc2_expert_idx = work_tile_info.expert_idx
 
-            if cutlass.const_expr(self._fc1_immediate_publish):
-                # Under deferred consumer admission, the rolling scheduler may hold
-                # the next Linear2 descriptor until this Linear1 task's completion
-                # is visible. Drain stores, synchronize epilogue warps, and publish
-                # fc1_done_counter unbatched before blocking in consume_work().
-                if cur_was_linear1 or cutlass.const_expr(
-                    self._fc2_use_tma or self._fc2_use_ublk
-                ):
-                    cute.arch.cp_async_bulk_commit_group()
-                    if cutlass.const_expr(self.defer_fc2_remote and self._bf16_bulk_combine):
-                        if cur_was_linear1:
-                            cute.arch.cp_async_bulk_wait_group(0)
-                        else:
-                            cute.arch.cp_async_bulk_wait_group(0, read=True)
-                    else:
+            # Deferred admission can hold the next FC2 tile until we publish
+            # FC1 completion. Only the batched path can fetch work before draining.
+            if cutlass.const_expr(not self._fc1_immediate_publish):
+                work_tile_info = sched_consumer.consume_work()
+
+            if cur_was_linear1 or cutlass.const_expr(
+                self._fc2_use_tma or self._fc2_use_ublk
+            ):
+                cute.arch.cp_async_bulk_commit_group()
+                if cutlass.const_expr(self.defer_fc2_remote and self._bf16_bulk_combine):
+                    if cur_was_linear1:
                         cute.arch.cp_async_bulk_wait_group(0)
-                    cute.arch.fence_proxy("async")
-                    cute.arch.fence_acq_rel_gpu()
+                    else:
+                        cute.arch.cp_async_bulk_wait_group(0, read=True)
+                else:
+                    cute.arch.cp_async_bulk_wait_group(0)
+                cute.arch.fence_proxy("async")
+                cute.arch.fence_acq_rel_gpu()
 
-                task_tile_boundary_bar.arrive_and_wait()
+            task_tile_boundary_bar.arrive_and_wait()
 
+            if cutlass.const_expr(self._fc1_immediate_publish):
                 # The same monotonic counter publishes FC1 readiness and then
                 # retires each FC2 reader before a future FC1 reuses the slot.
                 # Bridge async-proxy TMA reads to generic-proxy atomic release.
@@ -2124,25 +2125,6 @@ class GluMxfp8Epilogue:
                         )
 
                 work_tile_info = sched_consumer.consume_work()
-            else:
-                work_tile_info = sched_consumer.consume_work()
-
-                # Drain in-flight bulk stores before publishing the done counter.
-                if cur_was_linear1 or cutlass.const_expr(
-                    self._fc2_use_tma or self._fc2_use_ublk
-                ):
-                    cute.arch.cp_async_bulk_commit_group()
-                    if cutlass.const_expr(self.defer_fc2_remote and self._bf16_bulk_combine):
-                        if cur_was_linear1:
-                            cute.arch.cp_async_bulk_wait_group(0)
-                        else:
-                            cute.arch.cp_async_bulk_wait_group(0, read=True)
-                    else:
-                        cute.arch.cp_async_bulk_wait_group(0)
-                    cute.arch.fence_proxy("async")
-                    cute.arch.fence_acq_rel_gpu()
-
-                task_tile_boundary_bar.arrive_and_wait()
 
             if cur_was_linear1:
                 fc1_counter = gmem_fc1_done_counter.iterator + cur_fc1_counter_slot

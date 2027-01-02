@@ -277,6 +277,12 @@ padding row the producers write has a zero payload and finite scales.
 
 ### Training WGrad
 
+Blackwell uses the grouped CuTe DSL WGrad kernels for MXFP8 E4M3 and W4A8.
+Contiguous W4A8 can keep the operands in the plan with
+[`enable_inline_wgrad=True`](../../../../docs/operations/moe_ep.md#w4a8-inline-wgrad).
+
+#### Rubin WGrad
+
 `mxfp8/_wgrad_compile.py` runs the vendored Rubin MXFP8 WGrad kernel
 (`BlockScaledMoeWgradKernel`) over those operands in place, one launch per
 GEMM.
@@ -300,7 +306,7 @@ descriptor overrides (`_cutedsl.rubin_wgrad_cutedsl_error`). Kernels compile
 lazily per output specialization through `aot_compile()` (dynamic token
 extent), and a first compile during capture raises.
 
-### Fused backward and WGrad
+### Rubin fused backward and WGrad
 
 `training_backward_with_wgrad` requires CuTe DSL Rubin TMA overrides, a
 CUDA 13.4 or newer compiler, contiguous native E4M3 weights,

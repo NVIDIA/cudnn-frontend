@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 import threading
 
 import torch
@@ -90,8 +91,8 @@ class Mxfp8TrainingStager:
             raise ValueError("all training staging tensors must share one device")
         return token_count
 
-    def scan_experts(self, snapshot: torch.Tensor, counts: torch.Tensor, ends: torch.Tensor, padding: int) -> None:
-        """Run the replay scan on the active stream without allocating device scratch."""
+    def bind_expert_scan(self, snapshot: torch.Tensor, counts: torch.Tensor, ends: torch.Tensor, padding: int):
+        """Bind the scan before peer launch. Run it on the bound stream after the expert counts are written."""
         if padding <= 0:
             raise ValueError(f"expert scan padding must be positive, got {padding}")
         for name, tensor in (("snapshot", snapshot), ("counts", counts), ("ends", ends)):
@@ -121,7 +122,7 @@ class Mxfp8TrainingStager:
 
                     compiled = cute.compile(PaddedExpertScan(snapshot.numel(), padding), *args)
                     self._compiled[key] = compiled
-            compiled(*args)
+            return partial(compiled, *args)
 
     def stage(
         self,

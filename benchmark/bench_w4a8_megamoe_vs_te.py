@@ -519,11 +519,12 @@ def measure(args, device, data):
                     train()
                 torch.cuda.synchronize()
                 times.append((time.perf_counter() - start) * 1000 / args.iters)
-            stats = reduce_max([cold, torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved(), *times], device)
-            cold, steady, reserved, *times = stats
+            memory = (cold, torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved())
             values = [*layers.parameters(), *(w.grad for w in layers.parameters()), *(v.grad for x, _, p, _ in data for v in (x, p))]
-            if not all(torch.isfinite(torch.linalg.vector_norm(v, dtype=torch.float32)).item() for v in values):
-                raise RuntimeError("non-finite values detected in parameters or gradients")
+            failed = any(v is None or not torch.isfinite(torch.linalg.vector_norm(v, dtype=torch.float32)).item() for v in values)
+            failed, cold, steady, reserved, *times = reduce_max([int(failed), *memory, *times], device)
+            if failed:
+                raise RuntimeError("missing or non-finite parameters or gradients on an EP rank")
             del values
             if args.profile_phases:
                 profile_phases(layer, opt, data, device, args.iters * args.rounds)

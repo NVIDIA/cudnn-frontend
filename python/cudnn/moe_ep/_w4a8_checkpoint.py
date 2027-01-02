@@ -54,7 +54,7 @@ def _optimizer_groups(layer, optimizer):
     groups = {}
     for name in _NAMES:
         param = getattr(layer, name)
-        matches = [group for group in optimizer.param_groups if any(p is param for p in group["params"])]
+        matches = [group for group in optimizer.param_groups for p in group["params"] if p is param]
         if len(matches) != 1:
             raise ValueError(f"optimizer must own {name} exactly once")
         groups[name] = matches[0]

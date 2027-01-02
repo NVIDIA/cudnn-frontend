@@ -836,6 +836,9 @@ def test_w4a8_first_forward_preflight(torchrun_world, monkeypatch):
         p = torch.full((8, 2), 0.5, device=world.device)
         with monkeypatch.context() as patch:
             patch.setattr(layer._executor, "forward", lambda *args, **kwargs: pytest.fail("dispatched before preflight"))
+            stream = torch.cuda.Stream() if world.rank == 0 else torch.cuda.current_stream()
+            with torch.cuda.stream(stream), pytest.raises(RuntimeError, match="stream bound"):
+                layer(x, ids, p)
             with pytest.raises(TypeError if world.rank == 0 else RuntimeError, match="contiguous torch.int32"):
                 layer.forward_microbatches([(x, ids, p), (x, ids.long() if world.rank == 0 else ids, p)])
             with pytest.raises(RuntimeError, match="microbatch count"):

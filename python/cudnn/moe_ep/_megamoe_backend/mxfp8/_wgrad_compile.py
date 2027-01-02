@@ -6,9 +6,9 @@
 The kernel reads the WGrad operands that training forward/backward already
 wrote, in place: no operand is copied, transposed or re-padded.
 
-- ``fc1_a`` / ``fc1_b`` / ``fc2_a`` are token-major (MN-major in the GEMM view)
-  and every expert segment is one contiguous block, so dW1 uses the
-  ``tensor_ragged`` input order (per-expert TMA bounds).
+- Blackwell uses ``tensor2d`` for both GEMMs. Rubin uses ``tensor_ragged``
+  for dW1 because each expert occupies one contiguous block in both
+  token-major operands (``fc1_a`` and ``fc1_b``).
 - ``fc2_b`` is ``(P, H)`` with stride ``(1, P)``: K-major with the global pool
   pitch. Only ``tensor2d`` can address that, and ``tensor2d`` lets the last K
   tile of an expert run past the segment end. The K tile is therefore pinned
@@ -344,7 +344,7 @@ def _build_blackwell_wgrad_api(
         api = GroupedGemmWgradBlockScaledAPI(**common, sample_wgrad=output)
     else:
         expert_stride = (n, 1) if variant.n_major else (1, m)
-        sample_expert = torch.empty_strided((m, n), expert_stride, dtype=variant.output_dtype, device=prepared.device)
+        sample_expert = torch.empty_strided((m, n), expert_stride, dtype=variant.output_dtype, device="meta")
         api = GroupedGemmWgradBlockScaledAPI(
             **common,
             sample_wgrad_expert=sample_expert,

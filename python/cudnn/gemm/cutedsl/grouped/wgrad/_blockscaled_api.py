@@ -710,7 +710,8 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
             self.single_expert_wgrad_desc.shape,
             self.single_expert_wgrad_desc.stride,
             dtype=self.single_expert_wgrad_desc.dtype,
-            device=self.single_expert_wgrad_desc.device,
+            # The layout sample may be a metadata-only tensor.
+            device=self.a_desc.device,
         )
         cached_single_expert = from_dlpack(
             single_expert_placeholder,

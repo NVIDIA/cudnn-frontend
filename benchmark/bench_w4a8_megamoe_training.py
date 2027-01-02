@@ -139,15 +139,14 @@ def run(args):
                 finally:
                     graph.reset()
                 free, total = torch.cuda.mem_get_info(device)
-                stats = torch.tensor(
-                    [(total - free) / 2**20, cold / 2**20, torch.cuda.max_memory_allocated() / 2**20, torch.cuda.max_memory_reserved() / 2**20, *timings],
-                    device=device,
-                )
+                memory = (total - free, cold, torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved())
+                values = (f.output, b.grad_activation, b.dprob, dw.fc1, dw.fc2)
+                failed = any(not torch.isfinite(torch.linalg.vector_norm(v, dtype=torch.float32)).item() for v in values)
+                stats = torch.tensor([int(failed), *(size / 2**20 for size in memory), *timings], device=device)
                 dist.all_reduce(stats, op=dist.ReduceOp.MAX)
-                used, peak, steady, reserved, *times = stats.tolist()
-                for value in (f.output, b.grad_activation, b.dprob, dw.fc1, dw.fc2):
-                    if not torch.isfinite(torch.linalg.vector_norm(value, dtype=torch.float32)).item():
-                        raise RuntimeError("non-finite values detected in benchmark outputs")
+                failed, used, peak, steady, reserved, *times = stats.tolist()
+                if failed:
+                    raise RuntimeError("non-finite benchmark outputs on an EP rank")
                 if rank == 0:
                     print(
                         json.dumps(
@@ -195,4 +194,7 @@ if __name__ == "__main__":
     parser.add_argument("--iters", type=int, default=30)
     parser.add_argument("--scheduling", choices=["phase_interleave", "static"], default="phase_interleave")
     parser.add_argument("--repack", action="store_true")
-    run(parser.parse_args())
+    args = parser.parse_args()
+    if min(args.iters, args.rounds) < 1:
+        parser.error("--iters and --rounds must be positive")
+    run(args)

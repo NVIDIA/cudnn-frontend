@@ -59,7 +59,7 @@ def resolve_policy(policy, recompute, window):
 
 @dataclass(frozen=True)
 class MoeEpW4A8MemoryPlan:
-    """Immutable per-rank layout. Byte counts exclude allocator rounding, transport heaps and optimizer state."""
+    """Immutable per-rank layout. Byte counts exclude compilation caches, allocator rounding, transport heaps and optimizer state."""
 
     ep_size: int
     experts_per_rank: int

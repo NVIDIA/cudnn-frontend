@@ -32,7 +32,7 @@ documented in the parent backend `README.md`.
   `f9b20e5eb7b8fa8bb587e5a259038a4967d9a963c77dce41bb8d025cb64f341d`.
 - **Expected vendored Python files**: 238 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `b54d107b09373662d076e936dd2fbad8646d457d61804d852eacd3afcb08e8f6`.
+  `e919e4180c631d82b2c82f8f49e34ed7b13be5d688ff087043bf5690021fdaaa`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
@@ -360,6 +360,9 @@ are included through import closure. This does not enable internode execution.
   unspecified. The previous-size region remains allocated. The upstream fused
   and PDL column branches are unused by FE. Remove this overlay when upstream supports row-major clearing
   or MoeEP adopts the upstream K-major layout.
+- `kernel_src/schedulers/work_id_claim.py` orders mailbox reads before
+  async refill and uses compare-and-swap to keep FC1 claims below each
+  deferred FC2 reader's limit. Retain until upstream provides both guarantees.
 - Blackwell `training/mega/fwd_glu/glu_mxfp8_*` carries W4A8 (`mxfp4_mxfp8`)
   weight support, guarded score loads for partial CTAs, phase-interleaved
   FC1 ring-slot reuse, an `fc1_only`

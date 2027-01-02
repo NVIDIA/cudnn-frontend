@@ -102,18 +102,6 @@ class DgluMxFp8Fc12SchedExtension(GluMxFp8Fc12SchedExtension):
         )
 
     @cute.jit
-    def fc2_readiness_counter_slot(
-        self, work_tile_info: NonSwapAbFc12WorkTileInfo
-    ) -> Int32:
-        """Return the dense token-cell slot used by the dFC2 ready mask."""
-        return self._counter_slot(work_tile_info)
-
-    @cute.jit
-    def fc2_readiness_counter_pointer_for_slot(self, counter_slot: Int32) -> Pointer:
-        """Return the dFC2 ready-mask pointer for one dense token-cell slot."""
-        return self.fc1_done_counter_pointer + counter_slot
-
-    @cute.jit
     def fc2_readiness_counter_pointer(
         self, work_tile_info: NonSwapAbFc12WorkTileInfo
     ) -> Pointer:
